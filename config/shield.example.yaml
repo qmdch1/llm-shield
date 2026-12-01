@@ -1,0 +1,81 @@
+# LLM Shield 설정 예시 (설계 단계, 키 이름은 바뀔 수 있음)
+
+listen:
+  api: "0.0.0.0:8443"
+  egress: "10.0.0.5:3128"
+  admin: "127.0.0.1:9000"
+
+tls:
+  cert: /etc/shield/tls/cert.pem
+  key: /etc/shield/tls/key.pem
+  min_version: "1.2"
+  client_ca: null                # mTLS를 쓰면 CA 경로 지정
+
+upstream:
+  url: "http://127.0.0.1:8000"
+  timeout_s: 120
+
+mode: enforce                    # enforce | shadow
+failure_policy: closed           # closed | open
+
+inbound:
+  max_body_kb: 512
+  max_messages: 100
+  max_input_tokens: 32000
+  allowed_paths: ["/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/models"]
+  rate_limit: { per_key_rpm: 60, per_ip_rpm: 120 }
+  quota: { per_key_daily_tokens: 2000000 }
+  params:
+    max_tokens_cap: 4096
+    deny: [logprobs, top_logprobs, logit_bias]
+  detectors:
+    rules:      { enabled: true, weight: 1.0, files: ["rules/injection_ko.yaml", "rules/injection_en.yaml"] }
+    classifier: { enabled: false, weight: 1.2, model: "models/prompt_guard.onnx", threshold: 0.8 }
+  thresholds: { alert: 0.4, block: 0.7, quarantine: 0.9 }
+
+response_dlp:
+  holdback_chars: 64
+  pii: { rrn: redact, phone: redact, card: block, account: redact, email: redact }
+  secrets: block
+  canary: { tokens_file: "/etc/shield/canary.txt", action: block, severity: critical }
+  markdown_exfil: { action: block, url_allowlist: ["*.corp.local"] }
+
+egress:
+  default: deny
+  allow: ["huggingface.internal.corp", "*.mirror.corp"]
+  require_request_context: true
+  dns_guard: { max_label_len: 50 }
+
+auto_block:
+  mode: enforce
+  identity_priority: [signed_user, api_key, ip]
+  signed_user_header: X-Shield-User
+  trusted_proxies: ["10.0.1.5/32"]
+  never_block_ip: ["10.0.1.0/24"]
+  instant_triggers:
+    - http_smuggling
+    - admin_endpoint_probe
+    - known_exploit
+    - special_token_injection
+    - unicode_tag_smuggling
+    - auth_bruteforce
+  no_auto_block_stages: [tool_result, rag_context]
+  escalation: [10m, 1h, 24h, manual]
+  window: 24h
+  kernel_drop: { enabled: false, ipset: "shield_block", after_level: 3 }
+
+notify:
+  dedup_window_s: 300
+  targets:
+    - url: https://alert.corp.local/shield
+    - url: https://soc.corp.local/hooks/llm
+      min_severity: high
+      types: ["inbound.*", "egress.*"]
+      secret: ${SOC_HOOK_SECRET}
+
+history:
+  driver: sqlite                 # sqlite | postgres
+  url: "sqlite:///var/lib/shield/history.db"
+  retention: { events_days: 365, request_log_days: 90 }
+  store_raw: false
+  raw_encryption_key_file: /etc/shield/raw.key
