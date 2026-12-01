@@ -514,6 +514,9 @@ async fn handle_inner(
     );
     let mut rctx = ictx.clone();
     rctx.prompt_text = Some(result.prompt_text.into());
+    if !result.system_text.is_empty() {
+        rctx.system_prompt = Some(result.system_text.into());
+    }
     forward_generation(
         state,
         endpoint,

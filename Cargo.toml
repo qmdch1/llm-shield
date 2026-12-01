@@ -8,6 +8,9 @@ members = [
     "crates/shield-policy",
     "crates/shield-history",
     "crates/shield-notify",
+    "crates/shield-dlp",
+    "crates/shield-block",
+    "crates/shield-admin",
     "bin/shield",
 ]
 
@@ -27,6 +30,9 @@ shield-detect = { path = "crates/shield-detect" }
 shield-policy = { path = "crates/shield-policy" }
 shield-history = { path = "crates/shield-history" }
 shield-notify = { path = "crates/shield-notify" }
+shield-dlp = { path = "crates/shield-dlp" }
+shield-block = { path = "crates/shield-block" }
+shield-admin = { path = "crates/shield-admin" }
 
 # async / runtime
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }

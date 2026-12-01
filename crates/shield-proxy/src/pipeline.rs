@@ -16,6 +16,8 @@ pub struct InboundResult {
     pub failures: Vec<(&'static str, DetectorError)>,
     /// Normalized user-visible prompt text (for response correlation).
     pub prompt_text: String,
+    /// Raw text of `system` role segments (for response leakage checks).
+    pub system_text: String,
 }
 
 struct Job {
@@ -33,6 +35,12 @@ pub async fn run_inbound(
     let mut jobs = Vec::with_capacity(segments.len());
 
     for seg in segments {
+        if seg.role.as_deref() == Some("system") {
+            if !result.system_text.is_empty() {
+                result.system_text.push('\n');
+            }
+            result.system_text.push_str(&seg.text);
+        }
         let normalized = registry.normalizer.normalize(&seg.text);
         let mut ctx = base.with_stage(seg.stage);
         ctx.role = seg.role.clone();

@@ -452,6 +452,9 @@ pub struct InspectCtx {
     /// Normalized prompt text of the request, available to response
     /// inspectors for request/response correlation.
     pub prompt_text: Option<Arc<str>>,
+    /// System prompt text of the request (from `system` role messages),
+    /// available to response inspectors for leakage detection.
+    pub system_prompt: Option<Arc<str>>,
 }
 
 impl InspectCtx {
@@ -466,6 +469,7 @@ impl InspectCtx {
             message_index: None,
             shadow: false,
             prompt_text: None,
+            system_prompt: None,
         }
     }
 
