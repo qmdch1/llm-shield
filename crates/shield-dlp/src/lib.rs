@@ -1,2 +1,18 @@
-//! Response DLP: PII, secrets, canary, exfil-link and leakage inspectors.
-#![forbid(unsafe_code)]
+//! Response-side DLP for llm-shield.
+//!
+//! Entry points: [`DlpFactory::new`] and [`register`].
+
+pub mod canary;
+pub mod engine;
+pub mod exfil;
+pub mod leak;
+pub mod pii;
+pub mod sanitize;
+pub mod secrets;
+pub mod smuggle;
+pub mod util;
+pub mod validators;
+
+mod factory;
+
+pub use factory::{register, DlpFactory, DlpOptions};
