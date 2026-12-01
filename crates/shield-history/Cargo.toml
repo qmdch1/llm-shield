@@ -6,4 +6,30 @@ license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# PostgreSQL backend (SQLite is always available).
+postgres = ["sqlx/postgres", "sqlx/tls-rustls-ring-webpki"]
+
 [dependencies]
+shield-core.workspace = true
+shield-config.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+ipnet.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "any", "sqlite"] }
+aes-gcm = "0.10.3"
+base64 = "0.22.1"
+metrics = "0.24.2"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tempfile = "3.10"

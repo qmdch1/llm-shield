@@ -7,3 +7,17 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+shield-core.workspace = true
+shield-config.workspace = true
+shield-history.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+ipnet.workspace = true
+tracing.workspace = true
+serde.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+tempfile = "3.10"
+serde_yaml.workspace = true
