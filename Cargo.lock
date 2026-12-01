@@ -2010,6 +2010,24 @@ dependencies = [
 [[package]]
 name = "shield-admin"
 version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "http-body-util",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "shield-block",
+ "shield-config",
+ "shield-core",
+ "shield-history",
+ "shield-notify",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tower",
+ "tracing",
+]
 
 [[package]]
 name = "shield-block"
