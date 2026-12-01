@@ -9,8 +9,8 @@ use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use shield_config::NotifyTarget;
 use shield_core::Severity;
-use sqlx::any::{AnyConnection, AnyRow};
-use sqlx::{AnyPool, Row};
+use sqlx::any::AnyRow;
+use sqlx::{AnyConnection, AnyPool, Row};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -438,7 +438,11 @@ impl HistoryStore {
             .collect()
     }
 
-    pub async fn top_attackers(&self, days: u32, limit: u32) -> Result<Vec<AttackerRow>, HistoryError> {
+    pub async fn top_attackers(
+        &self,
+        days: u32,
+        limit: u32,
+    ) -> Result<Vec<AttackerRow>, HistoryError> {
         let since = self.now() - chrono::Duration::days(days.max(1) as i64);
         let rows = sqlx::query(
             "SELECT client_ip, COUNT(*) AS n, \
@@ -757,7 +761,11 @@ impl HistoryStore {
     }
 
     /// Moves a delivery's next attempt without counting an attempt (circuit open).
-    pub async fn postpone_delivery(&self, id: &str, next: DateTime<Utc>) -> Result<(), HistoryError> {
+    pub async fn postpone_delivery(
+        &self,
+        id: &str,
+        next: DateTime<Utc>,
+    ) -> Result<(), HistoryError> {
         sqlx::query("UPDATE deliveries SET next_attempt_at = $1 WHERE id = $2")
             .bind(to_ms(next))
             .bind(id.to_string())
@@ -781,7 +789,9 @@ impl HistoryStore {
         match &self.inner.cipher {
             Some(c) => c.seal_str(secret, SECRET_AAD),
             None => {
-                tracing::warn!("no encryption key configured; notify target secret stored unencrypted");
+                tracing::warn!(
+                    "no encryption key configured; notify target secret stored unencrypted"
+                );
                 Ok(format!("plain:{secret}"))
             }
         }
@@ -801,7 +811,10 @@ impl HistoryStore {
 
     /// Decrypted secret of a target.
     pub fn target_secret(&self, t: &NotifyTargetRow) -> Result<Option<String>, HistoryError> {
-        t.secret_enc.as_deref().map(|e| self.open_secret(e)).transpose()
+        t.secret_enc
+            .as_deref()
+            .map(|e| self.open_secret(e))
+            .transpose()
     }
 
     pub async fn reload_targets(&self) -> Result<(), HistoryError> {
@@ -814,7 +827,11 @@ impl HistoryStore {
         .iter()
         .map(target_from_row)
         .collect::<Result<Vec<_>, _>>()?;
-        *self.inner.targets.write().unwrap_or_else(|e| e.into_inner()) = rows;
+        *self
+            .inner
+            .targets
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = rows;
         Ok(())
     }
 
@@ -859,7 +876,11 @@ impl HistoryStore {
         t: &NewTarget,
         source: TargetSource,
     ) -> Result<(), HistoryError> {
-        let secret = t.secret.as_deref().map(|s| self.seal_secret(s)).transpose()?;
+        let secret = t
+            .secret
+            .as_deref()
+            .map(|s| self.seal_secret(s))
+            .transpose()?;
         sqlx::query(
             "INSERT INTO notify_targets (id, url, secret_enc, min_severity, types, enabled, created_at, source) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
@@ -1062,13 +1083,18 @@ impl HistoryStore {
         let Some(c) = &self.inner.cipher else {
             return Err(HistoryError::Config("no encryption key configured".into()));
         };
-        let row = sqlx::query("SELECT request_id, nonce, ciphertext FROM raw_requests WHERE id = $1")
-            .bind(raw_ref.to_string())
-            .fetch_optional(&self.inner.pool)
-            .await?;
+        let row =
+            sqlx::query("SELECT request_id, nonce, ciphertext FROM raw_requests WHERE id = $1")
+                .bind(raw_ref.to_string())
+                .fetch_optional(&self.inner.pool)
+                .await?;
         let Some(r) = row else { return Ok(None) };
         let rid = s(&r, "request_id")?;
-        Ok(Some(c.decrypt(&s(&r, "nonce")?, &s(&r, "ciphertext")?, rid.as_bytes())?))
+        Ok(Some(c.decrypt(
+            &s(&r, "nonce")?,
+            &s(&r, "ciphertext")?,
+            rid.as_bytes(),
+        )?))
     }
 
     // ------------------------------------------------------------ verification
@@ -1117,17 +1143,26 @@ impl HistoryStore {
                 };
                 if let Some(es) = expect_seq {
                     if ev.row.seq != es {
-                        fail(format!("sequence gap: expected {es}, found {}", ev.row.seq), &mut report);
+                        fail(
+                            format!("sequence gap: expected {es}, found {}", ev.row.seq),
+                            &mut report,
+                        );
                         return Ok(report);
                     }
                 }
                 if ev.prev_hash != expect_prev {
-                    fail("prev_hash does not match the previous event".into(), &mut report);
+                    fail(
+                        "prev_hash does not match the previous event".into(),
+                        &mut report,
+                    );
                     return Ok(report);
                 }
                 let h = chain_hash(&ev.prev_hash, &ev.row, &fs);
                 if h != ev.hash {
-                    fail("content hash mismatch (row or findings modified)".into(), &mut report);
+                    fail(
+                        "content hash mismatch (row or findings modified)".into(),
+                        &mut report,
+                    );
                     return Ok(report);
                 }
                 expect_prev = ev.hash.clone();
@@ -1138,7 +1173,10 @@ impl HistoryStore {
         Ok(report)
     }
 
-    async fn findings_for(&self, events: &[StoredEvent]) -> Result<Vec<Vec<FindingRow>>, HistoryError> {
+    async fn findings_for(
+        &self,
+        events: &[StoredEvent],
+    ) -> Result<Vec<Vec<FindingRow>>, HistoryError> {
         let mut w = Where::default();
         let phs: Vec<String> = events
             .iter()

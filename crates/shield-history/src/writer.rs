@@ -103,9 +103,7 @@ impl Writer {
         match cmd {
             WriteCmd::Event(ev) => {
                 let (row, findings) = build_row(&ev, &self.cx);
-                let targets = self
-                    .store
-                    .matching_targets(&row.kind, ev.severity);
+                let targets = self.store.matching_targets(&row.kind, ev.severity);
                 let request_id = ev.request_id;
                 let block_target = ev.block.as_ref().map(|b| b.target.to_string());
                 self.write_with_retry(row, findings, targets, request_id, block_target)
@@ -114,7 +112,8 @@ impl Writer {
             WriteCmd::Digest(d) => {
                 let (row, findings) = self.digest_row(&d);
                 let targets = vec![d.target_id.clone()];
-                self.write_with_retry(row, findings, targets, None, None).await;
+                self.write_with_retry(row, findings, targets, None, None)
+                    .await;
             }
             WriteCmd::Block(op) => {
                 if let Err(e) = self.apply_block(&op).await {
@@ -212,7 +211,13 @@ impl Writer {
     ) {
         for attempt in 1..=WRITE_RETRIES {
             match self
-                .write_event(&mut row, &findings, &targets, request_id, block_target.as_deref())
+                .write_event(
+                    &mut row,
+                    &findings,
+                    &targets,
+                    request_id,
+                    block_target.as_deref(),
+                )
                 .await
             {
                 Ok(()) => {
@@ -380,7 +385,9 @@ impl Writer {
 
     async fn store_raw(&self, request_id: Uuid, body: &[u8]) -> Result<(), HistoryError> {
         let Some(cipher) = &self.store.inner.cipher else {
-            return Err(HistoryError::Config("store_raw requires an encryption key".into()));
+            return Err(HistoryError::Config(
+                "store_raw requires an encryption key".into(),
+            ));
         };
         let rid = request_id_str(&request_id);
         let (nonce, ct) = cipher.encrypt(body, rid.as_bytes())?;
@@ -406,16 +413,18 @@ impl Writer {
         let log_cut = to_ms(now - chrono::Duration::days(self.request_log_days as i64));
         let mut tx = self.store.pool().begin().await?;
 
-        let keep_from: Option<i64> = sqlx::query("SELECT MIN(seq) AS s FROM events WHERE ts_ms >= $1")
-            .bind(ev_cut)
-            .fetch_one(&mut *tx)
-            .await?
-            .try_get::<Option<i64>, _>("s")?;
+        let keep_from: Option<i64> =
+            sqlx::query("SELECT MIN(seq) AS s FROM events WHERE ts_ms >= $1")
+                .bind(ev_cut)
+                .fetch_one(&mut *tx)
+                .await?
+                .try_get::<Option<i64>, _>("s")?;
         let delete_below = keep_from.unwrap_or(self.last_seq + 1);
-        let last_deleted = sqlx::query("SELECT seq, hash FROM events WHERE seq < $1 ORDER BY seq DESC LIMIT 1")
-            .bind(delete_below)
-            .fetch_optional(&mut *tx)
-            .await?;
+        let last_deleted =
+            sqlx::query("SELECT seq, hash FROM events WHERE seq < $1 ORDER BY seq DESC LIMIT 1")
+                .bind(delete_below)
+                .fetch_optional(&mut *tx)
+                .await?;
         let mut removed = 0u64;
         if let Some(r) = last_deleted {
             let seq: i64 = r.try_get("seq")?;
@@ -424,7 +433,10 @@ impl Writer {
                 "DELETE FROM deliveries WHERE event_id IN (SELECT id FROM events WHERE seq < $1)",
                 "DELETE FROM findings WHERE event_id IN (SELECT id FROM events WHERE seq < $1)",
             ] {
-                sqlx::query(sql).bind(delete_below).execute(&mut *tx).await?;
+                sqlx::query(sql)
+                    .bind(delete_below)
+                    .execute(&mut *tx)
+                    .await?;
             }
             removed = sqlx::query("DELETE FROM events WHERE seq < $1")
                 .bind(delete_below)
@@ -478,21 +490,22 @@ pub(crate) async fn run_request_log_writer(
     loop {
         let Some(cmd) = rx.recv().await else { break };
         let mut done: Option<oneshot::Sender<()>> = None;
-        let mut push = |cmd: LogCmd, done: &mut Option<oneshot::Sender<()>>| match cmd {
-            LogCmd::Entry(e) => batch.push(*e),
-            LogCmd::Flush(tx) => *done = Some(tx),
-        };
-        push(cmd, &mut done);
-        while batch.len() < 256 && done.is_none() {
-            match rx.try_recv() {
-                Ok(c) => push(c, &mut done),
-                Err(_) => break,
+        let mut next = Some(cmd);
+        while let Some(cmd) = next.take() {
+            match cmd {
+                LogCmd::Entry(e) => batch.push(*e),
+                LogCmd::Flush(tx) => done = Some(tx),
+            }
+            if batch.len() < 256 && done.is_none() {
+                next = rx.try_recv().ok();
             }
         }
         if !batch.is_empty() {
             if let Err(e) = store.insert_request_logs(&batch).await {
                 tracing::error!(error = %e, n = batch.len(), "request_log write failed");
-                stats.request_log_dropped.fetch_add(batch.len() as u64, Ordering::Relaxed);
+                stats
+                    .request_log_dropped
+                    .fetch_add(batch.len() as u64, Ordering::Relaxed);
             }
             batch.clear();
         }

@@ -29,7 +29,8 @@ pub(crate) async fn connect(url: &str, max_connections: u32) -> Result<AnyPool, 
     sqlx::any::install_default_drivers();
     if url.starts_with("postgres") && !cfg!(feature = "postgres") {
         return Err(HistoryError::Config(
-            "PostgreSQL URL given but shield-history was built without the `postgres` feature".into(),
+            "PostgreSQL URL given but shield-history was built without the `postgres` feature"
+                .into(),
         ));
     }
     let sqlite = is_sqlite_url(url);
@@ -38,8 +39,16 @@ pub(crate) async fn connect(url: &str, max_connections: u32) -> Result<AnyPool, 
         // In-memory SQLite is per connection: keep exactly one.
         .max_connections(if memory { 1 } else { max_connections.max(1) })
         .min_connections(if memory { 1 } else { 0 })
-        .idle_timeout(if memory { None } else { Some(Duration::from_secs(600)) })
-        .max_lifetime(if memory { None } else { Some(Duration::from_secs(1800)) })
+        .idle_timeout(if memory {
+            None
+        } else {
+            Some(Duration::from_secs(600))
+        })
+        .max_lifetime(if memory {
+            None
+        } else {
+            Some(Duration::from_secs(1800))
+        })
         .acquire_timeout(Duration::from_secs(30))
         .test_before_acquire(false)
         .after_connect(move |conn, _meta| {
@@ -56,7 +65,9 @@ pub(crate) async fn connect(url: &str, max_connections: u32) -> Result<AnyPool, 
         .await?;
     if sqlite && !memory {
         // Persistent per database file.
-        sqlx::query("PRAGMA journal_mode = WAL").fetch_optional(&pool).await?;
+        sqlx::query("PRAGMA journal_mode = WAL")
+            .fetch_optional(&pool)
+            .await?;
     }
     migrate(&pool).await?;
     Ok(pool)
@@ -174,7 +185,8 @@ mod tests {
 
     #[test]
     fn splits() {
-        let s = split_statements("-- c\nCREATE TABLE a (x TEXT); -- t\n\nCREATE INDEX i ON a (x);\n");
+        let s =
+            split_statements("-- c\nCREATE TABLE a (x TEXT); -- t\n\nCREATE INDEX i ON a (x);\n");
         assert_eq!(s.len(), 2);
     }
 
@@ -182,7 +194,10 @@ mod tests {
     fn where_builder() {
         let mut w = Where::default();
         w.push("a = {}", vec![Bind::I64(1)]);
-        w.push("(b = {} OR c = {})", vec![Bind::Str("x".into()), Bind::Str("x".into())]);
+        w.push(
+            "(b = {} OR c = {})",
+            vec![Bind::Str("x".into()), Bind::Str("x".into())],
+        );
         assert_eq!(w.sql(), " WHERE a = $1 AND (b = $2 OR c = $3)");
     }
 }

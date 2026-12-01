@@ -1,0 +1,356 @@
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use shield_config::{HistoryConfig, NotifyTarget};
+use shield_core::{Action, Category, EventKind, Finding, SecurityEvent, Severity, Source, Stage};
+use shield_history::{
+    start_with, BlockOp, Clock, EventFilter, HistoryOptions, HistorySink, ManualClock,
+    RequestLogEntry,
+};
+use uuid::Uuid;
+
+struct Env {
+    _dir: tempfile::TempDir,
+    cfg: HistoryConfig,
+    clock: ManualClock,
+}
+
+fn env() -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = HistoryConfig {
+        url: format!("sqlite://{}", dir.path().join("h.db").display()),
+        ..Default::default()
+    };
+    Env {
+        _dir: dir,
+        cfg,
+        clock: ManualClock::fixed(),
+    }
+}
+
+fn opts(clock: &ManualClock) -> HistoryOptions {
+    HistoryOptions {
+        retention_interval: None,
+        clock: Arc::new(clock.clone()),
+        node: "test-node".into(),
+        admin_base_url: Some("https://shield.local:9000".into()),
+        ..Default::default()
+    }
+}
+
+fn event(kind: EventKind, ip: &str, clock: &ManualClock) -> SecurityEvent {
+    let mut src = Source::from_peer(ip.parse::<IpAddr>().unwrap());
+    src.key_id = Some("team-a".into());
+    let mut ev = SecurityEvent::new(
+        kind,
+        src,
+        Stage::RequestPrompt,
+        Action::Block {
+            reason: "injection".into(),
+        },
+    )
+    .with_severity(Severity::High)
+    .with_request(Uuid::now_v7(), "/v1/chat/completions")
+    .with_findings(vec![Finding::deterministic(
+        "rules.injection",
+        "special_token_injection",
+        Category::SpecialTokenInjection,
+    )
+    .with_evidence("<|im_start|>system")]);
+    ev.ts = shield_history::clock::from_ms(shield_history::clock::to_ms(clock.now()));
+    ev
+}
+
+async fn publish(sink: &HistorySink, ev: &SecurityEvent) {
+    use shield_core::EventSink;
+    sink.publish(ev).await;
+}
+
+#[tokio::test]
+async fn hash_chain_verifies_and_detects_tampering() {
+    let e = env();
+    let (sink, handle) = start_with(&e.cfg, opts(&e.clock)).await.unwrap();
+    for i in 0..5 {
+        publish(
+            &sink,
+            &event(EventKind::InboundBlocked, &format!("10.0.0.{i}"), &e.clock),
+        )
+        .await;
+    }
+    sink.flush().await.unwrap();
+    let store = sink.store().clone();
+    let rep = store.verify_chain().await.unwrap();
+    assert!(rep.ok, "{rep:?}");
+    assert_eq!(rep.checked, 5);
+    assert_eq!(rep.first_seq, Some(1));
+    assert_eq!(rep.last_seq, Some(5));
+
+    // Modify one row's content.
+    sqlx::query("UPDATE events SET client_ip = '1.2.3.4' WHERE seq = 3")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let rep = store.verify_chain().await.unwrap();
+    assert!(!rep.ok);
+    assert_eq!(rep.broken_seq, Some(3));
+
+    // Restore it, then tamper with a finding instead.
+    sqlx::query("UPDATE events SET client_ip = '10.0.0.2' WHERE seq = 3")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    assert!(store.verify_chain().await.unwrap().ok);
+    sqlx::query(
+        "UPDATE findings SET evidence = 'x' WHERE event_id = (SELECT id FROM events WHERE seq = 2)",
+    )
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let rep = store.verify_chain().await.unwrap();
+    assert!(!rep.ok);
+    assert_eq!(rep.broken_seq, Some(2));
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn deleted_row_breaks_chain_and_chain_survives_restart() {
+    let e = env();
+    {
+        let (sink, handle) = start_with(&e.cfg, opts(&e.clock)).await.unwrap();
+        for _ in 0..3 {
+            publish(
+                &sink,
+                &event(EventKind::InboundBlocked, "10.0.0.1", &e.clock),
+            )
+            .await;
+        }
+        sink.flush().await.unwrap();
+        handle.shutdown().await;
+    }
+    // Restart: chain continues from the stored head.
+    let (sink, handle) = start_with(&e.cfg, opts(&e.clock)).await.unwrap();
+    publish(&sink, &event(EventKind::InboundAlert, "10.0.0.1", &e.clock)).await;
+    sink.flush().await.unwrap();
+    let store = sink.store().clone();
+    let rep = store.verify_chain().await.unwrap();
+    assert!(rep.ok, "{rep:?}");
+    assert_eq!(rep.checked, 4);
+
+    sqlx::query("DELETE FROM findings WHERE event_id = (SELECT id FROM events WHERE seq = 2)")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM events WHERE seq = 2")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let rep = store.verify_chain().await.unwrap();
+    assert!(!rep.ok);
+    assert_eq!(rep.broken_seq, Some(3));
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn outbox_rows_created_for_matching_targets() {
+    let e = env();
+    let (sink, handle) = start_with(&e.cfg, opts(&e.clock)).await.unwrap();
+    let store = sink.store().clone();
+    store
+        .sync_config_targets(&[
+            NotifyTarget {
+                url: "https://all.example/hook".into(),
+                min_severity: None,
+                types: vec![],
+                secret: Some("s3cret".into()),
+            },
+            NotifyTarget {
+                url: "https://egress.example/hook".into(),
+                min_severity: Some(Severity::Critical),
+                types: vec!["egress.*".into()],
+                secret: None,
+            },
+        ])
+        .await
+        .unwrap();
+    assert_eq!(store.targets().len(), 2);
+
+    let ev = event(EventKind::InboundBlocked, "10.0.0.9", &e.clock);
+    publish(&sink, &ev).await;
+    sink.flush().await.unwrap();
+
+    let due = store.due_deliveries(e.clock.now(), 10).await.unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].target_url, "https://all.example/hook");
+    assert_eq!(due[0].secret.as_deref(), Some("s3cret"));
+    assert_eq!(due[0].event_type, "inbound.blocked");
+    let payload: serde_json::Value = serde_json::from_str(&due[0].payload).unwrap();
+    assert_eq!(payload["type"], "inbound.blocked");
+    assert_eq!(payload["node"], "test-node");
+    assert_eq!(payload["request"]["key_id"], "team-a");
+    assert_eq!(payload["findings"][0]["rule_id"], "special_token_injection");
+    assert!(payload["history_url"]
+        .as_str()
+        .unwrap()
+        .starts_with("https://shield.local:9000/admin/events/evt_"));
+
+    // Consume it.
+    store
+        .update_delivery(
+            &due[0].id,
+            &shield_history::DeliveryUpdate {
+                status: shield_history::status::DELIVERED,
+                attempts: 1,
+                next_attempt_at_ms: 0,
+                last_http_status: Some(200),
+                last_error: None,
+                delivered_at_ms: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(store
+        .due_deliveries(e.clock.now(), 10)
+        .await
+        .unwrap()
+        .is_empty());
+    let detail = store.get_event(&due[0].event_id).await.unwrap().unwrap();
+    assert_eq!(detail.deliveries.len(), 1);
+    assert_eq!(detail.deliveries[0].status, "delivered");
+    assert_eq!(detail.findings.len(), 1);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn queries_blocks_and_request_log() {
+    let e = env();
+    let (sink, handle) = start_with(&e.cfg, opts(&e.clock)).await.unwrap();
+    let store = sink.store().clone();
+    publish(
+        &sink,
+        &event(EventKind::InboundBlocked, "10.0.0.1", &e.clock),
+    )
+    .await;
+    publish(&sink, &event(EventKind::InboundAlert, "10.0.0.2", &e.clock)).await;
+    sink.record_block(BlockOp::Apply {
+        target: "key:team-a".into(),
+        action: "blocked",
+        level: 1,
+        until: Some(e.clock.now() + chrono::Duration::minutes(10)),
+        strike_count: 1,
+        request_id: None,
+        actor: "auto".into(),
+        note: None,
+        at: e.clock.now(),
+    })
+    .unwrap();
+    sink.log_request(RequestLogEntry {
+        request_id: Uuid::now_v7(),
+        ts: e.clock.now(),
+        key_id: Some("team-a".into()),
+        user_id: None,
+        client_ip: None,
+        model: None,
+        path: None,
+        prompt_tokens: Some(10),
+        completion_tokens: None,
+        latency_ms: Some(3),
+        status: Some(200),
+        verdict: "allow".into(),
+    });
+    sink.flush().await.unwrap();
+
+    let page = store
+        .list_events(&EventFilter {
+            ip: Some("10.0.0.2".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].row.kind, "inbound.alert");
+    let page = store
+        .list_events(&EventFilter {
+            limit: Some(1),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert!(page.next_cursor.is_some());
+
+    let blocks = store.active_blocks().await.unwrap();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].target, "key:team-a");
+    assert_eq!(store.request_log_count().await.unwrap(), 1);
+    assert_eq!(sink.stats().snapshot().dropped, 0);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn retention_keeps_chain_verifiable() {
+    let e = env();
+    let (sink, handle) = start_with(&e.cfg, opts(&e.clock)).await.unwrap();
+    let store = sink.store().clone();
+    for _ in 0..3 {
+        publish(
+            &sink,
+            &event(EventKind::InboundBlocked, "10.0.0.1", &e.clock),
+        )
+        .await;
+    }
+    sink.flush().await.unwrap();
+    e.clock.advance(std::time::Duration::from_secs(400 * 86400));
+    publish(
+        &sink,
+        &event(EventKind::InboundBlocked, "10.0.0.1", &e.clock),
+    )
+    .await;
+    sink.run_retention().unwrap();
+    publish(
+        &sink,
+        &event(EventKind::InboundBlocked, "10.0.0.1", &e.clock),
+    )
+    .await;
+    sink.flush().await.unwrap();
+    assert_eq!(store.event_count().await.unwrap(), 2);
+    let rep = store.verify_chain().await.unwrap();
+    assert!(rep.ok, "{rep:?}");
+    assert_eq!(rep.first_seq, Some(4));
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn raw_requests_are_encrypted() {
+    let mut e = env();
+    let key = e._dir.path().join("raw.key");
+    std::fs::write(&key, hex::encode([9u8; 32])).unwrap();
+    e.cfg.store_raw = true;
+    e.cfg.raw_encryption_key_file = Some(key);
+    let (sink, handle) = start_with(&e.cfg, opts(&e.clock)).await.unwrap();
+    let ev = event(EventKind::InboundBlocked, "10.0.0.1", &e.clock);
+    let rid = ev.request_id.unwrap();
+    sink.store_raw(rid, b"secret prompt").unwrap();
+    publish(&sink, &ev).await;
+    sink.flush().await.unwrap();
+    let store = sink.store().clone();
+    let stored: String = sqlx::query_scalar("SELECT ciphertext FROM raw_requests")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert!(!stored.contains("secret"));
+    let page = store.list_events(&EventFilter::default()).await.unwrap();
+    let raw_ref = page.items[0].row.raw_ref.clone().unwrap();
+    assert_eq!(
+        store.read_raw(&raw_ref).await.unwrap().unwrap(),
+        b"secret prompt"
+    );
+    handle.shutdown().await;
+
+    // store_raw without a key is rejected.
+    let mut cfg = e.cfg.clone();
+    cfg.raw_encryption_key_file = None;
+    assert!(start_with(&cfg, opts(&e.clock)).await.is_err());
+}

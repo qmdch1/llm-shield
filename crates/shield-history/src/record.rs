@@ -175,7 +175,14 @@ pub fn build_row(ev: &SecurityEvent, cx: &RowContext) -> (EventRow, Vec<FindingR
             b.until.map(fmt_ts),
             Some(b.strike_count as i64),
         ),
-        (None, Action::Quarantine { target, level, until }) => (
+        (
+            None,
+            Action::Quarantine {
+                target,
+                level,
+                until,
+            },
+        ) => (
             Some(target.to_string()),
             Some(*level as i64),
             Some(fmt_ts(*until)),
@@ -300,7 +307,12 @@ fn summary(kind: EventKind, row: &EventRow) -> String {
 }
 
 /// The webhook body (docs/04 section 2).
-pub fn payload(row: &EventRow, findings: &[FindingRow], ts: DateTime<Utc>, cx: &RowContext) -> Value {
+pub fn payload(
+    row: &EventRow,
+    findings: &[FindingRow],
+    ts: DateTime<Utc>,
+    cx: &RowContext,
+) -> Value {
     let mut body = json!({
         "version": PAYLOAD_VERSION,
         "event_id": row.id,

@@ -38,7 +38,12 @@ impl Cipher {
         Ok((B64.encode(nonce), B64.encode(ct)))
     }
 
-    pub fn decrypt(&self, nonce_b64: &str, ct_b64: &str, aad: &[u8]) -> Result<Vec<u8>, HistoryError> {
+    pub fn decrypt(
+        &self,
+        nonce_b64: &str,
+        ct_b64: &str,
+        aad: &[u8],
+    ) -> Result<Vec<u8>, HistoryError> {
         let nonce = B64
             .decode(nonce_b64)
             .map_err(|_| HistoryError::Crypto("bad nonce".into()))?;
@@ -76,8 +81,12 @@ pub fn load_key_file(path: &Path) -> Result<[u8; 32], HistoryError> {
     let bytes = std::fs::read(path).map_err(|e| {
         HistoryError::Config(format!("cannot read key file {}: {e}", path.display()))
     })?;
-    parse_key(&bytes)
-        .ok_or_else(|| HistoryError::Config(format!("key file {} must contain 32 bytes (raw, hex or base64)", path.display())))
+    parse_key(&bytes).ok_or_else(|| {
+        HistoryError::Config(format!(
+            "key file {} must contain 32 bytes (raw, hex or base64)",
+            path.display()
+        ))
+    })
 }
 
 fn parse_key(bytes: &[u8]) -> Option<[u8; 32]> {
