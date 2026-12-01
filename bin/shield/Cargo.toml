@@ -1,0 +1,25 @@
+[package]
+name = "shield"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "shield"
+path = "src/main.rs"
+
+[dependencies]
+shield-core.workspace = true
+shield-config.workspace = true
+shield-proxy.workspace = true
+shield-detect.workspace = true
+shield-policy.workspace = true
+shield-history.workspace = true
+shield-notify.workspace = true
+tokio.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

@@ -1,0 +1,39 @@
+[package]
+name = "shield-proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+shield-core.workspace = true
+shield-config.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+axum.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+tower.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+governor.workspace = true
+subtle.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+hex.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+ipnet.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

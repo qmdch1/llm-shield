@@ -1,0 +1,99 @@
+//! The set of pluggable components used by the proxy.
+
+use std::sync::Arc;
+
+use crate::active::ActiveRequestTable;
+use crate::blocklist::{BlockList, NoopBlockList};
+use crate::detector::Detector;
+use crate::event::SecurityEvent;
+use crate::inspect::ResponseInspectorFactory;
+use crate::normalize::{IdentityNormalizer, Normalizer};
+use crate::policy::{PolicyEngine, ThresholdPolicy};
+use crate::sink::EventSink;
+
+/// All extension points in one place. Built in `bin/shield` (or tests) and
+/// passed to `shield_proxy::AppState::new`.
+///
+/// ```
+/// use std::sync::Arc;
+/// use shield_core::{MemorySink, Registry};
+/// let sink = MemorySink::new();
+/// let registry = Registry::new().with_sink(Arc::new(sink.clone()));
+/// assert_eq!(registry.sinks.len(), 1);
+/// ```
+#[derive(Clone)]
+pub struct Registry {
+    pub normalizer: Arc<dyn Normalizer>,
+    pub detectors: Vec<Arc<dyn Detector>>,
+    pub policy: Arc<dyn PolicyEngine>,
+    pub response_inspectors: Vec<Arc<dyn ResponseInspectorFactory>>,
+    pub sinks: Vec<Arc<dyn EventSink>>,
+    pub blocklist: Arc<dyn BlockList>,
+    /// Shared with the egress guard.
+    pub active_requests: ActiveRequestTable,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            normalizer: Arc::new(IdentityNormalizer),
+            detectors: Vec::new(),
+            policy: Arc::new(ThresholdPolicy::default()),
+            response_inspectors: Vec::new(),
+            sinks: Vec::new(),
+            blocklist: Arc::new(NoopBlockList),
+            active_requests: ActiveRequestTable::new(),
+        }
+    }
+}
+
+impl Registry {
+    /// No detectors, no inspectors, no sinks, threshold policy, no-op block list.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_normalizer(mut self, n: Arc<dyn Normalizer>) -> Self {
+        self.normalizer = n;
+        self
+    }
+
+    pub fn with_detector(mut self, d: Arc<dyn Detector>) -> Self {
+        self.detectors.push(d);
+        self
+    }
+
+    pub fn with_policy(mut self, p: Arc<dyn PolicyEngine>) -> Self {
+        self.policy = p;
+        self
+    }
+
+    /// Inspectors run in registration order (output of one feeds the next).
+    pub fn with_response_inspector(mut self, f: Arc<dyn ResponseInspectorFactory>) -> Self {
+        self.response_inspectors.push(f);
+        self
+    }
+
+    /// Sinks are called in registration order (register history first).
+    pub fn with_sink(mut self, s: Arc<dyn EventSink>) -> Self {
+        self.sinks.push(s);
+        self
+    }
+
+    pub fn with_blocklist(mut self, b: Arc<dyn BlockList>) -> Self {
+        self.blocklist = b;
+        self
+    }
+
+    pub fn with_active_requests(mut self, t: ActiveRequestTable) -> Self {
+        self.active_requests = t;
+        self
+    }
+
+    /// Publishes an event to every sink, in order.
+    pub async fn publish(&self, event: &SecurityEvent) {
+        for sink in &self.sinks {
+            sink.publish(event).await;
+        }
+    }
+}

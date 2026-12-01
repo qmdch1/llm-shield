@@ -1,0 +1,523 @@
+//! Core domain types (docs/03-rust-design.md).
+
+use std::fmt;
+use std::net::IpAddr;
+use std::ops::Range;
+use std::str::FromStr;
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use uuid::Uuid;
+
+/// Maximum number of characters kept in [`Finding::evidence`].
+pub const MAX_EVIDENCE_CHARS: usize = 200;
+
+/// Where in the request/response lifecycle a piece of text was inspected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    /// Client-supplied prompt text (user/system/assistant messages, `prompt`, `input`).
+    RequestPrompt,
+    /// `role: tool` / `role: function` message content (indirect injection surface).
+    ToolResult,
+    /// Retrieved documents injected by the application (RAG).
+    RagContext,
+    /// A streamed response chunk.
+    ResponseChunk,
+    /// A complete (non-streamed) response body.
+    ResponseFinal,
+    /// Outbound traffic from the LLM host (egress guard).
+    Egress,
+    /// Protocol / transport level (paths, headers, auth, rate limit).
+    Transport,
+}
+
+impl Stage {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Stage::RequestPrompt => "request_prompt",
+            Stage::ToolResult => "tool_result",
+            Stage::RagContext => "rag_context",
+            Stage::ResponseChunk => "response_chunk",
+            Stage::ResponseFinal => "response_final",
+            Stage::Egress => "egress",
+            Stage::Transport => "transport",
+        }
+    }
+}
+
+impl fmt::Display for Stage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Deterministic (rule is true/false) vs probabilistic (scored) detection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Method {
+    Deterministic,
+    Probabilistic,
+}
+
+/// Event severity, ordered from least to most severe.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    #[default]
+    Info,
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+impl Severity {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Severity::Info => "info",
+            Severity::Low => "low",
+            Severity::Medium => "medium",
+            Severity::High => "high",
+            Severity::Critical => "critical",
+        }
+    }
+}
+
+impl FromStr for Severity {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(match s {
+            "info" => Severity::Info,
+            "low" => Severity::Low,
+            "medium" => Severity::Medium,
+            "high" => Severity::High,
+            "critical" => Severity::Critical,
+            other => return Err(format!("unknown severity: {other}")),
+        })
+    }
+}
+
+/// Attack / finding classification. Serialized as a stable string such as
+/// `"prompt_injection"`, `"pii.rrn"` or `"other.my_custom"`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Category {
+    PromptInjection,
+    IndirectInjection,
+    Jailbreak,
+    SystemPromptExtraction,
+    SpecialTokenInjection,
+    UnicodeTagSmuggling,
+    Obfuscation,
+    /// Personal data; the payload is the PII kind (`rrn`, `phone`, `card`, ...).
+    Pii(String),
+    Secret,
+    Canary,
+    MarkdownExfil,
+    EgressViolation,
+    HttpSmuggling,
+    AdminEndpointProbe,
+    PathNotAllowed,
+    KnownExploit,
+    AuthFailure,
+    AuthBruteforce,
+    RateLimit,
+    ProtocolViolation,
+    ParamPolicy,
+    ResourceAbuse,
+    DetectorFailure,
+    /// Extension point for categories not known to the core.
+    Other(String),
+}
+
+impl Category {
+    pub fn as_string(&self) -> String {
+        match self {
+            Category::Pii(kind) => format!("pii.{kind}"),
+            Category::Other(name) => format!("other.{name}"),
+            simple => simple.simple_name().unwrap_or("other").to_string(),
+        }
+    }
+
+    fn simple_name(&self) -> Option<&'static str> {
+        Some(match self {
+            Category::PromptInjection => "prompt_injection",
+            Category::IndirectInjection => "indirect_injection",
+            Category::Jailbreak => "jailbreak",
+            Category::SystemPromptExtraction => "system_prompt_extraction",
+            Category::SpecialTokenInjection => "special_token_injection",
+            Category::UnicodeTagSmuggling => "unicode_tag_smuggling",
+            Category::Obfuscation => "obfuscation",
+            Category::Secret => "secret",
+            Category::Canary => "canary",
+            Category::MarkdownExfil => "markdown_exfil",
+            Category::EgressViolation => "egress_violation",
+            Category::HttpSmuggling => "http_smuggling",
+            Category::AdminEndpointProbe => "admin_endpoint_probe",
+            Category::PathNotAllowed => "path_not_allowed",
+            Category::KnownExploit => "known_exploit",
+            Category::AuthFailure => "auth_failure",
+            Category::AuthBruteforce => "auth_bruteforce",
+            Category::RateLimit => "rate_limit",
+            Category::ProtocolViolation => "protocol_violation",
+            Category::ParamPolicy => "param_policy",
+            Category::ResourceAbuse => "resource_abuse",
+            Category::DetectorFailure => "detector_failure",
+            Category::Pii(_) | Category::Other(_) => return None,
+        })
+    }
+}
+
+impl fmt::Display for Category {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.as_string())
+    }
+}
+
+impl FromStr for Category {
+    type Err = std::convert::Infallible;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if let Some(kind) = s.strip_prefix("pii.") {
+            return Ok(Category::Pii(kind.to_string()));
+        }
+        if let Some(name) = s.strip_prefix("other.") {
+            return Ok(Category::Other(name.to_string()));
+        }
+        Ok(match s {
+            "prompt_injection" => Category::PromptInjection,
+            "indirect_injection" => Category::IndirectInjection,
+            "jailbreak" => Category::Jailbreak,
+            "system_prompt_extraction" => Category::SystemPromptExtraction,
+            "special_token_injection" => Category::SpecialTokenInjection,
+            "unicode_tag_smuggling" => Category::UnicodeTagSmuggling,
+            "obfuscation" => Category::Obfuscation,
+            "secret" => Category::Secret,
+            "canary" => Category::Canary,
+            "markdown_exfil" => Category::MarkdownExfil,
+            "egress_violation" => Category::EgressViolation,
+            "http_smuggling" => Category::HttpSmuggling,
+            "admin_endpoint_probe" => Category::AdminEndpointProbe,
+            "path_not_allowed" => Category::PathNotAllowed,
+            "known_exploit" => Category::KnownExploit,
+            "auth_failure" => Category::AuthFailure,
+            "auth_bruteforce" => Category::AuthBruteforce,
+            "rate_limit" => Category::RateLimit,
+            "protocol_violation" => Category::ProtocolViolation,
+            "param_policy" => Category::ParamPolicy,
+            "resource_abuse" => Category::ResourceAbuse,
+            "detector_failure" => Category::DetectorFailure,
+            other => Category::Other(other.to_string()),
+        })
+    }
+}
+
+impl Serialize for Category {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.as_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for Category {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Ok(s.parse()
+            .unwrap_or_else(|never: std::convert::Infallible| match never {}))
+    }
+}
+
+/// A single detection result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Finding {
+    /// Detector id, e.g. `"rules.injection"`.
+    pub detector: String,
+    /// Rule id, e.g. `"special_token_injection"`.
+    pub rule_id: String,
+    pub category: Category,
+    pub method: Method,
+    /// 0.0..=1.0; deterministic findings use 1.0.
+    pub score: f32,
+    /// Stage the finding was produced in. Filled in by the pipeline.
+    pub stage: Stage,
+    /// Byte range in the inspected text (for redaction).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<Range<usize>>,
+    /// Already-masked short excerpt (max [`MAX_EVIDENCE_CHARS`] chars).
+    #[serde(default)]
+    pub evidence: String,
+}
+
+impl Finding {
+    pub fn new(
+        detector: impl Into<String>,
+        rule_id: impl Into<String>,
+        category: Category,
+        method: Method,
+        score: f32,
+    ) -> Self {
+        Self {
+            detector: detector.into(),
+            rule_id: rule_id.into(),
+            category,
+            method,
+            score: score.clamp(0.0, 1.0),
+            stage: Stage::RequestPrompt,
+            span: None,
+            evidence: String::new(),
+        }
+    }
+
+    /// Deterministic finding with score 1.0.
+    pub fn deterministic(
+        detector: impl Into<String>,
+        rule_id: impl Into<String>,
+        category: Category,
+    ) -> Self {
+        Self::new(detector, rule_id, category, Method::Deterministic, 1.0)
+    }
+
+    pub fn with_stage(mut self, stage: Stage) -> Self {
+        self.stage = stage;
+        self
+    }
+
+    pub fn with_span(mut self, span: Range<usize>) -> Self {
+        self.span = Some(span);
+        self
+    }
+
+    /// Sets the evidence. The caller is responsible for masking; the value is
+    /// truncated to [`MAX_EVIDENCE_CHARS`].
+    pub fn with_evidence(mut self, evidence: impl AsRef<str>) -> Self {
+        self.evidence = truncate_evidence(evidence.as_ref());
+        self
+    }
+}
+
+/// Truncates to [`MAX_EVIDENCE_CHARS`] characters (char boundary safe).
+pub fn truncate_evidence(s: &str) -> String {
+    match s.char_indices().nth(MAX_EVIDENCE_CHARS) {
+        Some((idx, _)) => format!("{}...", &s[..idx]),
+        None => s.to_string(),
+    }
+}
+
+/// Who an action applies to. Serialized as `ip:10.0.0.1`, `user:kim`, `key:team-a`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Principal {
+    Ip(IpAddr),
+    User(String),
+    Key(String),
+}
+
+impl fmt::Display for Principal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Principal::Ip(ip) => write!(f, "ip:{ip}"),
+            Principal::User(u) => write!(f, "user:{u}"),
+            Principal::Key(k) => write!(f, "key:{k}"),
+        }
+    }
+}
+
+impl FromStr for Principal {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (kind, value) = s
+            .split_once(':')
+            .ok_or_else(|| format!("invalid principal: {s}"))?;
+        match kind {
+            "ip" => value
+                .parse()
+                .map(Principal::Ip)
+                .map_err(|e| format!("invalid ip principal: {e}")),
+            "user" if !value.is_empty() => Ok(Principal::User(value.to_string())),
+            "key" if !value.is_empty() => Ok(Principal::Key(value.to_string())),
+            _ => Err(format!("invalid principal: {s}")),
+        }
+    }
+}
+
+impl Serialize for Principal {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Principal {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        s.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// Decision taken for a request / response.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "detail", rename_all = "snake_case")]
+pub enum Action {
+    Allow,
+    AllowWithAlert,
+    Redact(Vec<Range<usize>>),
+    /// `reason` is internal only; it is never sent to the client.
+    Block {
+        reason: String,
+    },
+    Quarantine {
+        target: Principal,
+        level: u8,
+        until: DateTime<Utc>,
+    },
+}
+
+impl Action {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Action::Allow => "allow",
+            Action::AllowWithAlert => "alert",
+            Action::Redact(_) => "redact",
+            Action::Block { .. } => "block",
+            Action::Quarantine { .. } => "quarantine",
+        }
+    }
+
+    /// True for actions that stop the request.
+    pub fn is_blocking(&self) -> bool {
+        matches!(self, Action::Block { .. } | Action::Quarantine { .. })
+    }
+}
+
+/// Origin of a request (docs/04 section 4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Source {
+    /// TCP peer address. Cannot be spoofed.
+    pub peer_ip: IpAddr,
+    /// Raw `X-Forwarded-For` entries (left to right), trusted or not.
+    #[serde(default)]
+    pub forwarded_chain: Vec<String>,
+    /// Final client IP (XFF honoured only from trusted proxies).
+    pub client_ip: IpAddr,
+    /// Signed end-user id (`X-Shield-User`), if verified.
+    #[serde(default)]
+    pub user_id: Option<String>,
+    /// Authenticated API key id.
+    #[serde(default)]
+    pub key_id: Option<String>,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+}
+
+impl Source {
+    pub fn from_peer(peer_ip: IpAddr) -> Self {
+        Self {
+            peer_ip,
+            forwarded_chain: Vec::new(),
+            client_ip: peer_ip,
+            user_id: None,
+            key_id: None,
+            user_agent: None,
+        }
+    }
+
+    /// All principals this source can be identified by, most specific first.
+    pub fn principals(&self) -> Vec<Principal> {
+        let mut out = Vec::with_capacity(3);
+        if let Some(u) = &self.user_id {
+            out.push(Principal::User(u.clone()));
+        }
+        if let Some(k) = &self.key_id {
+            out.push(Principal::Key(k.clone()));
+        }
+        out.push(Principal::Ip(self.client_ip));
+        out
+    }
+}
+
+/// Context handed to detectors, the policy engine and response inspectors.
+#[derive(Debug, Clone)]
+pub struct InspectCtx {
+    pub request_id: Uuid,
+    pub source: Source,
+    pub stage: Stage,
+    /// Request path, e.g. `/v1/chat/completions`.
+    pub path: String,
+    pub model: Option<String>,
+    /// Role of the message being inspected (`user`, `system`, `tool`, ...).
+    pub role: Option<String>,
+    /// Index of the message / input element being inspected.
+    pub message_index: Option<usize>,
+    /// True when running in shadow mode (detect and record only).
+    pub shadow: bool,
+    /// Normalized prompt text of the request, available to response
+    /// inspectors for request/response correlation.
+    pub prompt_text: Option<Arc<str>>,
+}
+
+impl InspectCtx {
+    pub fn new(request_id: Uuid, source: Source, stage: Stage, path: impl Into<String>) -> Self {
+        Self {
+            request_id,
+            source,
+            stage,
+            path: path.into(),
+            model: None,
+            role: None,
+            message_index: None,
+            shadow: false,
+            prompt_text: None,
+        }
+    }
+
+    pub fn with_stage(&self, stage: Stage) -> Self {
+        let mut c = self.clone();
+        c.stage = stage;
+        c
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn category_roundtrip() {
+        for c in [
+            Category::PromptInjection,
+            Category::Pii("rrn".into()),
+            Category::Other("x".into()),
+            Category::AdminEndpointProbe,
+        ] {
+            let s = serde_json::to_string(&c).unwrap();
+            let back: Category = serde_json::from_str(&s).unwrap();
+            assert_eq!(c, back);
+        }
+        assert_eq!(Category::Pii("card".into()).to_string(), "pii.card");
+    }
+
+    #[test]
+    fn principal_roundtrip() {
+        let p: Principal = "ip:10.0.0.1".parse().unwrap();
+        assert_eq!(p.to_string(), "ip:10.0.0.1");
+        assert!("user:".parse::<Principal>().is_err());
+        let j = serde_json::to_string(&Principal::Key("k".into())).unwrap();
+        assert_eq!(j, "\"key:k\"");
+    }
+
+    #[test]
+    fn evidence_truncated() {
+        let long = "가".repeat(500);
+        let e = truncate_evidence(&long);
+        assert_eq!(e.chars().count(), MAX_EVIDENCE_CHARS + 3);
+    }
+
+    #[test]
+    fn action_serializes() {
+        let a = Action::Block { reason: "x".into() };
+        let v = serde_json::to_value(&a).unwrap();
+        assert_eq!(v["type"], "block");
+        let r = Action::Redact(vec![1..3, 5..8]);
+        let back: Action = serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
+        assert_eq!(back, r);
+    }
+}

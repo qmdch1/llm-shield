@@ -1,0 +1,33 @@
+//! LLM Shield reverse proxy (axum 0.8 / hyper 1).
+//!
+//! ```no_run
+//! # async fn run() -> std::io::Result<()> {
+//! use std::sync::Arc;
+//! let config = Arc::new(shield_config::Config::load("shield.yaml").unwrap());
+//! let state = shield_proxy::AppState::new(config, shield_core::Registry::new()).unwrap();
+//! let listener = tokio::net::TcpListener::bind("127.0.0.1:8443").await?;
+//! shield_proxy::serve(listener, state, None, std::future::pending()).await
+//! # }
+//! ```
+#![forbid(unsafe_code)]
+
+pub mod auth;
+pub mod client_ip;
+pub mod error;
+mod handler;
+mod pipeline;
+pub mod probe;
+mod ratelimit;
+pub mod request;
+mod response;
+mod server;
+pub mod sse;
+mod state;
+pub mod strict_json;
+pub mod tls;
+
+pub use auth::hash_key;
+pub use error::{ApiError, BLOCKED_MESSAGE, RESPONSE_BLOCKED_MESSAGE};
+pub use handler::ConnInfo;
+pub use server::serve;
+pub use state::{AppState, BuildError};

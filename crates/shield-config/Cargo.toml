@@ -1,0 +1,17 @@
+[package]
+name = "shield-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+shield-core.workspace = true
+serde.workspace = true
+serde_yaml.workspace = true
+ipnet.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+hex.workspace = true

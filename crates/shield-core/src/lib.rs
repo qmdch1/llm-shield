@@ -1,0 +1,32 @@
+//! Shared types and extension-point traits for LLM Shield.
+//!
+//! Every pluggable component (detectors, normalizer, policy engine, response
+//! inspectors, event sinks, block list) is a trait object defined here and
+//! collected in a [`Registry`]. `bin/shield` builds the registry and hands it
+//! to `shield-proxy`; feature crates only depend on `shield-core`.
+#![forbid(unsafe_code)]
+
+pub mod active;
+pub mod blocklist;
+pub mod detector;
+pub mod event;
+pub mod inspect;
+pub mod normalize;
+pub mod policy;
+pub mod registry;
+pub mod sink;
+pub mod types;
+
+pub use active::{ActiveRequest, ActiveRequestGuard, ActiveRequestTable};
+pub use blocklist::{BlockInfo, BlockList, NoopBlockList, Violation};
+pub use detector::{Cost, Detector, DetectorError};
+pub use event::{severity_for, EventKind, SecurityEvent};
+pub use inspect::{InspectOutcome, InspectorChain, ResponseInspector, ResponseInspectorFactory};
+pub use normalize::{IdentityNormalizer, NormalizedText, Normalizer};
+pub use policy::{PolicyEngine, ThresholdPolicy, Thresholds};
+pub use registry::Registry;
+pub use sink::{EventSink, MemorySink, TracingSink};
+pub use types::{
+    truncate_evidence, Action, Category, Finding, InspectCtx, Method, Principal, Severity, Source,
+    Stage, MAX_EVIDENCE_CHARS,
+};

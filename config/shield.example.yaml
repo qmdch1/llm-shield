@@ -1,39 +1,70 @@
-# LLM Shield 설정 예시 (설계 단계, 키 이름은 바뀔 수 있음)
+# LLM Shield 설정 예시
+# 문자열 값의 ${VAR}는 환경변수로 치환됩니다 ($$는 리터럴 $). 정의되지 않은 변수는 기동 오류입니다.
 
 listen:
   api: "0.0.0.0:8443"
-  egress: "10.0.0.5:3128"
-  admin: "127.0.0.1:9000"
+  egress: "10.0.0.5:3128"        # v1 (egress guard)
+  admin: "127.0.0.1:9000"        # 관리 API는 localhost 전용
 
-tls:
+tls:                             # 생략하거나 enabled: false면 평문 HTTP (테스트용)
+  enabled: true
   cert: /etc/shield/tls/cert.pem
   key: /etc/shield/tls/key.pem
-  min_version: "1.2"
-  client_ca: null                # mTLS를 쓰면 CA 경로 지정
+  min_version: "1.2"             # "1.2" | "1.3"
+  client_ca: null                # mTLS를 쓰면 CA 경로 지정 (v1)
 
 upstream:
   url: "http://127.0.0.1:8000"
   timeout_s: 120
+  connect_timeout_s: 5
+  api_key: ${UPSTREAM_API_KEY}   # 업스트림 내부 자격증명. 클라이언트 키는 전달하지 않음
 
-mode: enforce                    # enforce | shadow
-failure_policy: closed           # closed | open
+mode: enforce                    # enforce | shadow (탐지·기록만, 차단 안 함)
+failure_policy: closed           # closed | open (탐지기 오류·타임아웃 시)
+
+auth:
+  required: true
+  keys:
+    - id: team-a-prod
+      sha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"  # echo -n KEY | sha256sum
+      models: ["*"]              # 키별 허용 모델 (RBAC)
+      expires_at: null           # RFC3339
+    - id: rnd-team-key
+      key: ${RND_TEAM_KEY}       # 평문 키는 로드 시 SHA-256으로 바꾸고 버림
+      models: ["llama-3.3-70b"]
+  signed_user_secret: ${SHIELD_USER_HMAC_SECRET}   # X-Shield-User 서명(HMAC-SHA256) 검증 키
 
 inbound:
   max_body_kb: 512
   max_messages: 100
-  max_input_tokens: 32000
+  max_input_tokens: 32000        # 추정치 기반 상한
+  json_max_depth: 32             # JSON 깊이 제한 (중복 키는 항상 거부)
+  unknown_fields: reject         # reject | strip | allow (모르는 최상위 필드)
+  client_system_role: allow      # allow | reject | replace
+  system_prompt: null            # replace일 때 강제로 넣을 시스템 프롬프트
   allowed_paths: ["/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/models"]
   rate_limit: { per_key_rpm: 60, per_ip_rpm: 120 }
   quota: { per_key_daily_tokens: 2000000 }
   params:
-    max_tokens_cap: 4096
+    max_tokens_cap: 4096         # 초과 시 cap으로 낮추고, 없으면 cap을 넣음
+    max_n: 4
     deny: [logprobs, top_logprobs, logit_bias]
-  detectors:
+    strip_response_logprobs: true
+  http:
+    max_header_bytes: 16384
+    max_headers: 64
+    header_read_timeout_s: 10    # slowloris
+    body_read_timeout_s: 30      # slow POST
+    http2_max_concurrent_streams: 64
+    max_concurrent_requests: 1024
+  detector_timeout_ms: 200
+  detectors:                     # enabled/weight 외의 키는 탐지기별 설정
     rules:      { enabled: true, weight: 1.0, files: ["rules/injection_ko.yaml", "rules/injection_en.yaml"] }
     classifier: { enabled: false, weight: 1.2, model: "models/prompt_guard.onnx", threshold: 0.8 }
   thresholds: { alert: 0.4, block: 0.7, quarantine: 0.9 }
 
 response_dlp:
+  enabled: true
   holdback_chars: 64
   pii: { rrn: redact, phone: redact, card: block, account: redact, email: redact }
   secrets: block
@@ -49,7 +80,7 @@ egress:
 auto_block:
   mode: enforce
   identity_priority: [signed_user, api_key, ip]
-  signed_user_header: X-Shield-User
+  signed_user_header: X-Shield-User   # 서명 헤더는 X-Shield-User-Signature
   trusted_proxies: ["10.0.1.5/32"]
   never_block_ip: ["10.0.1.0/24"]
   instant_triggers:
@@ -62,10 +93,12 @@ auto_block:
   no_auto_block_stages: [tool_result, rag_context]
   escalation: [10m, 1h, 24h, manual]
   window: 24h
+  auth_failure_threshold: 10
   kernel_drop: { enabled: false, ipset: "shield_block", after_level: 3 }
 
 notify:
   dedup_window_s: 300
+  node: shield-01
   targets:
     - url: https://alert.corp.local/shield
     - url: https://soc.corp.local/hooks/llm
