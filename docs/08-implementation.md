@@ -9,10 +9,13 @@
 | `shield-core` | 공통 타입(`Stage`, `Finding`, `Action`, `Source`, `SecurityEvent`, `InspectCtx`...), 확장 trait, `Registry`, 활성 요청 테이블 | 구현 |
 | `shield-config` | YAML 스키마(serde), `${VAR}` 치환, 검증, 평문 키 → SHA-256 변환 | 구현 |
 | `shield-proxy` | axum/hyper 리버스 프록시, 인증·rate limit·요청 검증, 탐지 파이프라인, SSE 스트림 검사, TLS | 구현 |
-| `shield-detect` | 정규화, 룰/PII/시크릿/canary 탐지기 | 빈 크레이트 |
-| `shield-policy` | 점수 합산 정책, 자동 차단(strike) | 빈 크레이트 |
-| `shield-history` | 히스토리 DB, 해시 체인, outbox | 빈 크레이트 |
-| `shield-notify` | webhook 전송, 재시도 | 빈 크레이트 |
+| `shield-detect` | 정규화(NFKC·제로폭·confusables·한글·디코딩 변형), 룰 탐지기(injection EN/KO, special token, structure) | 구현 |
+| `shield-policy` | `WeightedPolicy`(탐지기·단계 가중치, 카테고리별 합산) | 구현 |
+| `shield-history` | 히스토리 DB(SQLite), 해시 체인, outbox, 비차단 `EventSink` | 구현 |
+| `shield-notify` | webhook 전송(HMAC 서명), 재시도, circuit breaker, digest | 구현 |
+| `shield-dlp` | 응답 DLP(PII·시크릿·canary·system prompt 유출·exfil 링크·유니코드 밀수) | 구현 |
+| `shield-block` | 자동 차단 `BlockList`(신원 우선순위, strike, 단계적 차단, 재시작 복원) | 구현 |
+| `shield-admin` | 관리 API(`listen.admin`, Bearer 토큰 = `SHIELD_ADMIN_TOKEN` 환경변수) | 구현 |
 | `bin/shield` | CLI(`--config`, `--check`, `--hash-key`), 조립, graceful shutdown | 구현 |
 
 ## 요청 처리 순서 (`shield-proxy/src/handler.rs`)

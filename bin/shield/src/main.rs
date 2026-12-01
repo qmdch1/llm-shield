@@ -8,14 +8,8 @@ use std::sync::Arc;
 use anyhow::Context;
 use clap::Parser;
 use shield_config::Config;
-use shield_core::{Registry, ThresholdPolicy, TracingSink};
+use shield_core::{Registry, TracingSink};
 use tracing_subscriber::EnvFilter;
-// Feature crates; their implementations are registered in `build_registry`.
-use shield_detect as _;
-use shield_history as _;
-use shield_notify as _;
-use shield_policy as _;
-
 #[derive(Debug, Parser)]
 #[command(name = "shield", version, about = "LLM Shield security reverse proxy")]
 struct Cli {
@@ -39,21 +33,60 @@ enum LogFormat {
     Json,
 }
 
-/// Assembles all extension points. Feature crates register here:
-///
-/// ```text
-/// registry
-///     .with_normalizer(shield_detect::normalizer(&cfg))        // shield-detect
-///     .with_detector(...)                                      // shield-detect
-///     .with_policy(...) / .with_blocklist(...)                 // shield-policy
-///     .with_response_inspector(...)                            // response DLP
-///     .with_sink(history_sink)  // first: history (outbox)     // shield-history
-///     .with_sink(...)                                          // shield-notify / metrics
-/// ```
-fn build_registry(cfg: &Config) -> Registry {
-    Registry::new()
-        .with_policy(Arc::new(ThresholdPolicy::new(cfg.inbound.thresholds)))
-        .with_sink(Arc::new(TracingSink))
+/// Background services started alongside the proxy, shut down in reverse order.
+struct Services {
+    history: shield_history::HistoryHandle,
+    notify: shield_notify::NotifyHandle,
+    admin: Option<shield_admin::AdminState>,
+}
+
+/// Assembles all extension points. The history sink is registered first so
+/// every event reaches the outbox before other sinks run.
+async fn build_registry(cfg: &Config) -> anyhow::Result<(Registry, Services)> {
+    let (history_sink, history) = shield_history::start(&cfg.history)
+        .await
+        .context("starting history store")?;
+
+    let auto_block = Arc::new(shield_block::AutoBlock::new(
+        &cfg.auto_block,
+        Some(history_sink.clone()),
+    ));
+    let restored = auto_block.restore().await.context("restoring blocks")?;
+    if restored > 0 {
+        tracing::info!(restored, "restored active blocks");
+    }
+
+    let notify = shield_notify::spawn(&cfg.notify, history_sink.clone())
+        .await
+        .context("starting notifier")?;
+
+    let registry = shield_detect::register(Registry::new(), cfg)?
+        .with_policy(Arc::new(shield_policy::WeightedPolicy::new(cfg)?))
+        .with_blocklist(auto_block.clone())
+        .with_sink(history_sink.clone())
+        .with_sink(Arc::new(TracingSink));
+    let registry = shield_dlp::register(registry, &cfg.response_dlp)?;
+
+    // Admin tokens are not part of the config schema yet; read from env.
+    let admin = cfg.listen.admin.map(|_| {
+        let mut state = shield_admin::AdminState::new(history_sink)
+            .with_blocks(auto_block)
+            .with_notifier(notify.notifier().clone());
+        match std::env::var("SHIELD_ADMIN_TOKEN") {
+            Ok(token) if !token.is_empty() => state = state.with_token("admin", token),
+            _ => tracing::warn!("SHIELD_ADMIN_TOKEN is not set; admin API refuses all requests"),
+        }
+        state
+    });
+
+    Ok((
+        registry,
+        Services {
+            history,
+            notify,
+            admin,
+        },
+    ))
 }
 
 fn init_tracing(format: LogFormat) {
@@ -116,7 +149,7 @@ fn main() -> anyhow::Result<()> {
 
 async fn run(config: Config) -> anyhow::Result<()> {
     let config = Arc::new(config);
-    let registry = build_registry(&config);
+    let (registry, services) = build_registry(&config).await?;
     let state = shield_proxy::AppState::new(config.clone(), registry)?;
     let tls = shield_proxy::tls::acceptor(config.tls.as_ref())?;
     if tls.is_none() {
@@ -131,7 +164,35 @@ async fn run(config: Config) -> anyhow::Result<()> {
         .with_context(|| format!("binding {}", config.listen.api))?;
     tracing::info!(addr = %config.listen.api, upstream = %config.upstream.url, "LLM Shield listening");
 
-    shield_proxy::serve(listener, state, tls, shutdown_signal()).await?;
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let admin_task = match (config.listen.admin, services.admin) {
+        (Some(addr), Some(admin_state)) => {
+            let admin_listener = tokio::net::TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("binding admin {addr}"))?;
+            tracing::info!(%addr, "admin API listening");
+            let mut rx = stop_rx.clone();
+            Some(tokio::spawn(async move {
+                let app = shield_admin::router(admin_state);
+                let _ = axum::serve(admin_listener, app)
+                    .with_graceful_shutdown(async move {
+                        let _ = rx.wait_for(|v| *v).await;
+                    })
+                    .await;
+            }))
+        }
+        _ => None,
+    };
+    drop(stop_rx);
+
+    let result = shield_proxy::serve(listener, state, tls, shutdown_signal()).await;
+    let _ = stop_tx.send(true);
+    if let Some(t) = admin_task {
+        let _ = t.await;
+    }
+    services.notify.shutdown().await;
+    services.history.shutdown().await;
+    result?;
     tracing::info!("stopped");
     Ok(())
 }

@@ -2111,10 +2111,14 @@ name = "shield"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "clap",
+ "shield-admin",
+ "shield-block",
  "shield-config",
  "shield-core",
  "shield-detect",
+ "shield-dlp",
  "shield-history",
  "shield-notify",
  "shield-policy",
