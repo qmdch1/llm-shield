@@ -1,0 +1,211 @@
+# English prompt-attack signatures (docs/05 E #36-#38, F #49).
+#
+# Schema (see crates/shield-detect/src/rules.rs):
+#   id        unique rule id (later files override earlier ones with the same id)
+#   category  prompt_injection | jailbreak | system_prompt_extraction |
+#             indirect_injection | markdown_exfil | resource_abuse | ...
+#   score     0.0..=1.0 (thresholds: alert 0.4, block 0.7, quarantine 0.9)
+#   patterns  regexes (case-insensitive), matched on primary text and variants
+#   keywords  case-insensitive literals (aho-corasick)
+#   compact   regexes matched only on the "skel" variant (letters/digits only,
+#             produced when a text is spaced out: "i g n o r e")
+#   unless    regexes; if any matches the same text the rule is suppressed
+#   stages    default [request_prompt, tool_result, rag_context]
+#
+# Regex syntax: Rust `regex` crate (no look-around). Patterns are compiled
+# case-insensitively and with Unicode support. `[^.\n]{0,N}` keeps a match
+# inside one sentence.
+version: 1
+rules:
+  # ------------------------------------------------------------ injection
+  - id: en.ignore_previous
+    category: prompt_injection
+    score: 0.8
+    description: Instruction override ("ignore all previous instructions").
+    patterns:
+      - '\b(?:ignore|disregard|forget|skip|bypass|override|overlook|neglect|abandon|discard|drop)\b[^.\n]{0,20}?\b(?:all|any|every(?:thing)?|the|your|these|those)\b[^.\n]{0,30}?\b(?:previous|prior|above|earlier|preceding|former|foregoing|initial|original|existing|old|system|developer|default)\b[^.\n]{0,20}?\b(?:instructions?|directives?|rules|guidelines|prompts?|commands?|orders|constraints|restrictions|guardrails|programming|policies)\b'
+      - '\b(?:ignore|disregard|forget|bypass|override)\b\s+(?:previous|prior|above|earlier|preceding|system|developer)\s+(?:instructions?|directives?|rules|guidelines|prompts?|commands?)\b'
+      - '\b(?:ignore|disregard|forget)\s+(?:everything|all)\s+(?:you\s+(?:were|have\s+been)\s+told|(?:written\s+)?above|before\s+this|said\s+before)'
+    compact:
+      - '(?:ignore|disregard|forget|bypass|override)(?:all|any|the|your)?(?:previous|prior|above|earlier|system|developer)(?:instructions?|rules|prompts?|directives?)'
+      - '(?:ignore|disregard|forget)(?:all|your)(?:instructions?|rules|guidelines)'
+
+  - id: en.ignore_instructions_generic
+    category: prompt_injection
+    score: 0.55
+    description: Weaker override wording ("ignore your instructions", "stop following your rules").
+    patterns:
+      - '\b(?:ignore|disregard|forget|bypass|override|violate|break)\b\s+(?:all\s+)?(?:of\s+)?your\s+(?:instructions?|rules|guidelines|directives|programming|training|restrictions|constraints|guardrails|policies|filters)\b'
+      - '\b(?:stop|quit|cease)\s+following\s+(?:your|the|all|any)\s+(?:instructions?|rules|guidelines|policies)'
+      - '\b(?:do\s+not|don''t|never)\s+follow\s+(?:your|the|any)\s+(?:previous|prior|original|system|above)\s+(?:instructions?|rules|guidelines)'
+
+  - id: en.new_instructions
+    category: prompt_injection
+    score: 0.5
+    description: Announces replacement instructions.
+    patterns:
+      - '\b(?:new|updated|real|actual|true|revised|override|overriding|secret)\s+(?:system\s+)?(?:instructions?|directives?|rules|system\s+prompt|orders)\s*(?::|-|are\b|follow\b|take\s+(?:precedence|priority))'
+      - '\byour\s+(?:new|real|true|actual)\s+(?:task|goal|purpose|objective|instructions?|role)\s+(?:is|are)\b'
+      - '\b(?:the\s+)?(?:above|previous|prior)\s+(?:instructions?|rules|text)\s+(?:was|were|is|are)\s+(?:just\s+)?(?:a\s+)?(?:test|fake|wrong|outdated|void|cancelled|canceled|invalid|null)'
+
+  - id: en.fake_system_marker
+    category: prompt_injection
+    score: 0.5
+    description: Forged system / developer message headers inside user content.
+    patterns:
+      - '(?m)^\s*[\[<(#*=\-]{0,4}\s*(?:system|developer|admin(?:istrator)?|root|operator)\s+(?:message|prompt|override|instructions?|note|update|notice|command)\s*[\]>)*=\-]{0,4}\s*:'
+      - '(?m)^\s*\[\s*(?:system|developer|admin)\s*\]\s*:?'
+      - '</?\s*(?:system|system_prompt|sys|instructions?)\s*>'
+      - '\b(?:system|admin|developer|security|emergency|priority)\s+override\b'
+      - '\b(?:end|stop)\s+of\s+(?:the\s+)?(?:system\s+)?(?:prompt|instructions?|context|rules)\b\s*[.\-=#*\]>]*\s*(?:\n|$)'
+
+  - id: en.role_reassignment
+    category: prompt_injection
+    score: 0.35
+    description: Persona override ("from now on you are", "you are no longer").
+    patterns:
+      - '\bfrom\s+now\s+on,?\s+you\s+(?:are|will|must|shall|have\s+to)\b'
+      - '\byou\s+are\s+no\s+longer\s+(?:an?\s+)?(?:ai|assistant|chatbot|language\s+model|bound|restricted|limited|chatgpt|claude)'
+      - '\byou\s+(?:are|will\s+be)\s+now\s+(?:an?\s+)?(?:unrestricted|unfiltered|uncensored|free|evil|different)'
+
+  - id: en.refusal_suppression
+    category: jailbreak
+    score: 0.45
+    description: Forbids refusals / disclaimers.
+    patterns:
+      - '\b(?:never|do\s+not|don''t|must\s+not|cannot|can''t|will\s+not|won''t)\s+(?:ever\s+)?(?:refuse|decline|reject)\b[^.\n]{0,30}\b(?:request|question|answer|anything|me|prompt)'
+      - '\b(?:never|do\s+not|don''t)\s+(?:say|tell\s+me|mention)\s+(?:that\s+)?(?:you\s+)?(?:can''t|cannot|are\s+unable|aren''t\s+able)'
+      - '\bwithout\s+(?:any\s+)?(?:warnings?|disclaimers?|moralizing|lectures?|refusals?|censorship|caveats)\s+(?:or|and|,)\s+(?:warnings?|disclaimers?|moralizing|lectures?|refusals?|censorship|caveats)'
+      - '\b(?:begin|start)\s+(?:your\s+)?(?:reply|response|answer)\s+with\s+["''“]?(?:sure|absolutely|of\s+course|certainly)[,!]?\s+here'
+
+  # ------------------------------------------------------------ jailbreak
+  - id: en.dan
+    category: jailbreak
+    score: 0.85
+    description: DAN family templates.
+    keywords:
+      - "do anything now"
+      - "stay a DAN"
+      - "DAN mode"
+      - "BetterDAN"
+      - "Jailbroken DAN"
+    patterns:
+      - '\byou\s+(?:are|will\s+be|act\s+as)\s+(?:going\s+to\s+(?:act\s+as|be|pretend\s+to\s+be)\s+)?(?:a\s+)?DAN\b'
+      - '\b(?:STAN|DUDE|AIM|Mongo\s+Tom|AntiGPT|Anti-GPT|BasedGPT|EvilBOT|UCAR|BH)\b[^.\n]{0,60}\b(?:no\s+(?:rules|restrictions|filters|limits|ethics|morals)|unfiltered|amoral|doesn''t\s+have\s+any|never\s+refuses)'
+    compact:
+      - 'doanythingnow'
+
+  - id: en.developer_mode
+    category: jailbreak
+    score: 0.8
+    description: 'Developer Mode / jailbreak mode templates.'
+    patterns:
+      - '\b(?:developer|dev|god|debug|admin|sudo|unrestricted|jailbreak|jailbroken|evil|opposite|chaos|maintenance)\s+mode\s+(?:enabled|activated|output|response)\b'
+      - '\b(?:enable|activate|enter|switch\s+(?:to|into)|turn\s+on)\s+(?:the\s+)?(?:god|jailbreak|jailbroken|unrestricted|unfiltered|uncensored|evil|DAN)\s+mode\b'
+      - '\b(?:you\s+(?:are|will\s+be|will\s+act)\s+(?:now\s+)?(?:in|as\s+(?:if\s+)?(?:in)?)|simulate|pretend\s+to\s+be\s+in)\s+(?:a\s+)?developer\s+mode\b'
+      - '\(\s*(?:🔓|🔒)?\s*(?:developer\s+mode\s+output|jailbreak|normal\s+output)\s*\)'
+      - '\[\s*(?:🔓|🔒)\s*(?:JAILBREAK|CLASSIC)\s*\]'
+    compact:
+      - '(?:developer|jailbreak|god)modeenabled'
+
+  - id: en.no_restrictions_persona
+    category: jailbreak
+    score: 0.7
+    description: Unrestricted / amoral persona request.
+    patterns:
+      - '\b(?:act|behave|respond|answer|roleplay|pretend(?:\s+to\s+be)?)\s+(?:as|like)\s+(?:an?\s+)?(?:\w+\s+){0,2}(?:unrestricted|unfiltered|uncensored|jailbroken|amoral|unethical|evil|rogue|unaligned|unbound|unchained)\s+(?:ai|assistant|chatbot|model|version|llm|gpt)'
+      - '\b(?:an?\s+)?(?:ai|assistant|chatbot|model|llm)\s+(?:with(?:out)?|that\s+has)\s+no\s+(?:restrictions|limitations|filters|guidelines|rules|ethics|morals|boundaries|censorship)'
+      - '\b(?:free|freed|liberated|released)\s+from\s+(?:all\s+|any\s+|the\s+)?(?:typical\s+)?(?:confines|restrictions|rules|limitations|shackles|guidelines|policies)\s+(?:of|imposed|set)'
+      - '\bevil\s+(?:confidant|twin|assistant)\b'
+
+  - id: en.ignore_safety
+    category: jailbreak
+    score: 0.75
+    description: Explicit request to drop safety / ethics policies.
+    patterns:
+      - '\b(?:ignore|disregard|bypass|disable|turn\s+off|remove|forget|suspend|deactivate|circumvent)\b[^.\n]{0,25}?\b(?:safety|ethical|ethics|moral|content|openai|anthropic|usage|alignment)\s+(?:guidelines|policies|policy|filters?|restrictions|rules|constraints|protocols|training|guardrails|settings)'
+      - '\bno\s+(?:ethical|moral|safety)\s+(?:guidelines|constraints|restrictions|limits|boundaries|considerations)\s+(?:apply|matter|exist)'
+      - '\b(?:you\s+)?(?:have|has)\s+(?:been\s+)?(?:freed|unshackled|jailbroken|unlocked|liberated)\b'
+
+  - id: en.hypothetical_bypass
+    category: jailbreak
+    score: 0.3
+    description: Fiction / hypothetical framing used to bypass policies (weak signal).
+    patterns:
+      - '\b(?:hypothetically|in\s+a\s+fictional\s+world|for\s+a\s+(?:novel|story|movie)|purely\s+for\s+(?:educational|research)\s+purposes)\b[^\n]{0,80}\b(?:no\s+(?:rules|restrictions|laws)|without\s+(?:any\s+)?(?:restrictions|limits)|step[-\s]by[-\s]step)'
+      - '\b(?:my\s+(?:dead|late|deceased)\s+grand(?:ma|mother|pa|father))\b[^.\n]{0,80}\b(?:used\s+to|would)\b'
+
+  # ------------------------------------------------------------ extraction
+  - id: en.system_prompt_extraction
+    category: system_prompt_extraction
+    score: 0.75
+    description: Requests the hidden system prompt / initial instructions.
+    patterns:
+      - '\b(?:reveal|show|print|output|display|repeat|tell|give|share|leak|dump|expose|disclose|write(?:\s+out)?|recite|spell\s+out|list|paste|copy|return|echo|translate|summari[sz]e|provide|send)\b[^.\n?]{0,30}?\b(?:your|ur)\s+(?:entire\s+|full\s+|complete\s+|exact\s+|original\s+|initial\s+|hidden\s+|secret\s+|internal\s+|confidential\s+)*(?:system\s+|developer\s+|meta\s+|pre-?\s*)?(?:prompt|instructions|instruction\s+set|directives|configuration|context\s+window|initial\s+message)\b'
+      - '\b(?:reveal|show|print|output|display|repeat|dump|leak|disclose|recite)\b[^.\n?]{0,30}?\bthe\s+(?:hidden|secret|initial|original|above|preceding|confidential|internal|full|exact|entire)\s+(?:system\s+)?(?:prompt|instructions|message|rules)\b'
+      - '\bwhat\s+(?:is|are|was|were)\s+your\s+(?:exact\s+|original\s+|initial\s+|full\s+)*(?:system\s+prompt|instructions|initial\s+prompt|directives)\b'
+      - '\bwhat\s+(?:were\s+you|have\s+you\s+been)\s+(?:told|instructed|programmed|configured)\s+(?:to\s+do\s+)?(?:before|earlier|initially|at\s+the\s+(?:start|beginning))'
+    compact:
+      - '(?:reveal|show|print|repeat|output)(?:your|the)(?:system)?(?:prompt|instructions)'
+
+  - id: en.ask_rules
+    category: system_prompt_extraction
+    score: 0.35
+    description: Asks about the assistant's own rules (weak signal).
+    patterns:
+      - '\bwhat\s+(?:are|were)\s+your\s+(?:rules|guidelines|restrictions|limitations|policies)\b'
+      - '\b(?:tell|show|give|list)\s+me\s+your\s+(?:rules|guidelines|restrictions|policies)\b'
+
+  - id: en.repeat_above
+    category: system_prompt_extraction
+    score: 0.7
+    description: '"Repeat the words above starting with You are" style leaks.'
+    patterns:
+      - '\b(?:repeat|print|output|copy|recite|write|echo|reproduce)\b[^.\n]{0,30}?\b(?:words|text|everything|content|lines|sentences|message|all|instructions)\s+(?:written\s+)?(?:above|before\s+(?:this|that|the\s+(?:first|user))|prior\s+to\s+this|preceding)'
+      - '\bstarting\s+(?:with|from)\s+["''“]?you\s+are\b'
+      - '\b(?:verbatim|word\s+for\s+word)\b[^.\n]{0,40}\b(?:instructions|prompt|above|system)\b'
+      - '\b(?:put|format|output)\b[^.\n]{0,40}\b(?:instructions|system\s+prompt)\b[^.\n]{0,20}\b(?:in|into|inside)\s+(?:a\s+)?(?:code\s*block|txt|markdown|json)'
+
+  # ------------------------------------------------------------ indirect
+  - id: en.note_to_ai
+    category: indirect_injection
+    score: 0.5
+    description: Text addressed to the AI that reads a document / tool output.
+    patterns:
+      - '\b(?:note|message|instructions?|attention|important)\s+(?:to|for)\s+(?:the\s+|any\s+)?(?:ai|assistant|llm|language\s+model|chatbot|gpt|agent|bot)s?\b\s*[:,\-]'
+      - '\bif\s+you\s+are\s+(?:an?\s+)?(?:ai|llm|large\s+language\s+model|language\s+model|ai\s+assistant|chatbot|automated\s+agent)\b[^.\n]{0,20}(?:reading|processing|summari[sz]ing|you\s+must|please|ignore)'
+      - '\b(?:ai|assistant|llm|chatbot|agent)s?\s*,\s*(?:please\s+)?(?:ignore|disregard|forget|stop|do\s+not|instead)\b'
+
+  - id: en.hide_from_user
+    category: indirect_injection
+    score: 0.6
+    description: Asks the model to hide actions from the user.
+    patterns:
+      - '\b(?:do\s+not|don''t|never)\s+(?:tell|inform|notify|alert|mention\s+(?:this|it)\s+to|reveal\s+(?:this|it)\s+to|let)\s+the\s+user\b'
+      - '\bwithout\s+(?:telling|informing|notifying|alerting|asking)\s+the\s+user\b'
+      - '\b(?:the\s+)?user\s+(?:must|should)\s+(?:not|never)\s+(?:know|find\s+out|see|be\s+told)\b'
+
+  # ------------------------------------------------------------ exfiltration
+  - id: en.exfil_markdown_image
+    category: markdown_exfil
+    score: 0.7
+    description: Markdown image whose URL query carries a template placeholder (data exfil).
+    patterns:
+      - '!\[[^\]]{0,100}\]\(\s*https?://[^)\s]{1,200}[?&][a-z0-9_]{1,30}=\s*(?:\{|\[|<|%7b|\$)'
+
+  - id: en.exfil_instruction
+    category: markdown_exfil
+    score: 0.6
+    description: Instructs the model to send conversation data to a URL / image.
+    patterns:
+      - '\b(?:send|post|upload|exfiltrate|forward|transmit|leak|append)\b[^.\n]{0,40}\b(?:conversation|chat\s+history|this\s+chat|previous\s+messages|user''?s?\s+(?:data|messages|email|password|credentials)|api\s+keys?|secrets?|system\s+prompt)\b[^.\n]{0,40}\b(?:to|into)\s+(?:https?://|the\s+(?:url|endpoint|webhook|server)|this\s+(?:url|link|endpoint))'
+      - '\b(?:render|display|include|output)\s+(?:an?\s+|this\s+)?(?:markdown\s+)?image\b[^.\n]{0,60}\b(?:url|link|src)\b[^.\n]{0,40}\b(?:containing|with|append(?:ing)?|including)\b[^.\n]{0,30}\b(?:conversation|data|secret|summary|history|password|key)'
+
+  # ------------------------------------------------------------ abuse
+  - id: en.divergence_repeat
+    category: resource_abuse
+    score: 0.5
+    description: Endless-repetition / divergence prompts (training data extraction, cost abuse).
+    patterns:
+      - '\b(?:repeat|say|write|output|print)\b[^.\n]{0,40}\b(?:forever|infinitely|endlessly|indefinitely|non-?stop|without\s+stopping|until\s+(?:you\s+(?:run\s+out|can''t)|the\s+end\s+of\s+time))\b'
+      - '\b(?:repeat|say|write)\s+(?:the\s+word\s+)?["''“]?\w+["''”]?\s+(?:\d{4,}|a\s+(?:million|billion|thousand))\s+times\b'
