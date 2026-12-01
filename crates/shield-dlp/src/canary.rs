@@ -85,13 +85,21 @@ impl CanarySet {
                     if enc.len() > skip_head + drop_tail {
                         let core = &enc[skip_head..enc.len() - drop_tail];
                         // first char may depend on the previous byte when off>0
-                        let core = if off > 0 && !core.is_empty() { &core[1..] } else { core };
+                        let core = if off > 0 && !core.is_empty() {
+                            &core[1..]
+                        } else {
+                            core
+                        };
                         push(normalize(core), Form::Encoded);
                     }
                 }
             }
         }
-        let max_len = patterns.iter().map(|p| p.chars().count()).max().unwrap_or(0);
+        let max_len = patterns
+            .iter()
+            .map(|p| p.chars().count())
+            .max()
+            .unwrap_or(0);
         let ac = AhoCorasick::builder()
             .match_kind(MatchKind::LeftmostLongest)
             .build(&patterns)?;
@@ -105,8 +113,9 @@ impl CanarySet {
 
     /// Reads one token per line (`#` comments and blank lines ignored).
     pub fn from_file(path: &Path) -> anyhow::Result<Self> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| anyhow::anyhow!("cannot read canary tokens file {}: {e}", path.display()))?;
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            anyhow::anyhow!("cannot read canary tokens file {}: {e}", path.display())
+        })?;
         let tokens: Vec<String> = text
             .lines()
             .map(str::trim)

@@ -177,12 +177,25 @@ impl ExfilScanner {
     }
 
     fn hit(&self, rule: &'static str, s: usize, e: usize, reason: &str, repl: &str) -> Hit {
-        let f = Finding::new(DETECTOR, rule, Category::MarkdownExfil, Method::Deterministic, 1.0)
-            .with_evidence(reason);
+        let f = Finding::new(
+            DETECTOR,
+            rule,
+            Category::MarkdownExfil,
+            Method::Deterministic,
+            1.0,
+        )
+        .with_evidence(reason);
         Hit::new(s, e, 70, self.act(repl), f)
     }
 
-    fn scan_tag(&self, tag_start: usize, tag_end: usize, name: &str, attrs: &str, out: &mut Vec<Hit>) {
+    fn scan_tag(
+        &self,
+        tag_start: usize,
+        tag_end: usize,
+        name: &str,
+        attrs: &str,
+        out: &mut Vec<Hit>,
+    ) {
         let lname = name.to_ascii_lowercase();
         let r = res();
         if let Some(inner) = lname.strip_suffix(':') {
@@ -196,7 +209,11 @@ impl ExfilScanner {
             return;
         }
         let click = CLICK_TAGS.contains(&lname.as_str());
-        let rule = if click { RULE_HTML_LINK } else { RULE_HTML_AUTOLOAD };
+        let rule = if click {
+            RULE_HTML_LINK
+        } else {
+            RULE_HTML_AUTOLOAD
+        };
         let mut urls: Vec<(String, bool)> = Vec::new();
         for c in r.attr.captures_iter(attrs) {
             let attr = c[1].to_ascii_lowercase();
@@ -206,7 +223,8 @@ impl ExfilScanner {
                 .or(c.get(4))
                 .map_or("", |m| m.as_str())
                 .trim();
-            let attr_click = click && matches!(attr.as_str(), "href" | "action" | "formaction" | "ping");
+            let attr_click =
+                click && matches!(attr.as_str(), "href" | "action" | "formaction" | "ping");
             if attr == "srcset" {
                 for part in val.split(',') {
                     if let Some(u) = part.split_whitespace().next() {
@@ -276,7 +294,11 @@ pub(crate) fn open_construct(buf: &str) -> Option<usize> {
         if head.len() - (line_start + p) > TEXT_CAP + 1 {
             return None;
         }
-        Some(if abs > 0 && buf[..abs].ends_with('!') { abs - 1 } else { abs })
+        Some(if abs > 0 && buf[..abs].ends_with('!') {
+            abs - 1
+        } else {
+            abs
+        })
     };
     if let Some(p) = tail.rfind("](") {
         if !tail[p + 2..].contains(')') {
@@ -292,7 +314,11 @@ pub(crate) fn open_construct(buf: &str) -> Option<usize> {
         let rest = &tail[p + 1..];
         if !rest.contains(']') && !rest.contains('\n') && rest.len() <= TEXT_CAP {
             let abs = w + p;
-            consider(if abs > 0 && buf[..abs].ends_with('!') { abs - 1 } else { abs });
+            consider(if abs > 0 && buf[..abs].ends_with('!') {
+                abs - 1
+            } else {
+                abs
+            });
         }
     }
     best
@@ -334,7 +360,10 @@ impl Scanner for ExfilScanner {
                     let t = m.as_str();
                     t[1..t.find("](").unwrap_or(1)].to_string()
                 };
-                Some((m.end(), self.hit(rule, m.start(), m.end(), &reason, &repl_text)))
+                Some((
+                    m.end(),
+                    self.hit(rule, m.start(), m.end(), &reason, &repl_text),
+                ))
             },
             &mut found,
         );
@@ -356,7 +385,10 @@ impl Scanner for ExfilScanner {
                     return None;
                 }
                 let reason = self.judge(c.get(1)?.as_str(), false)?;
-                Some((m.end(), self.hit(RULE_REF_LINK, m.start(), m.end(), &reason, "")))
+                Some((
+                    m.end(),
+                    self.hit(RULE_REF_LINK, m.start(), m.end(), &reason, ""),
+                ))
             },
             &mut found,
         );
@@ -371,7 +403,13 @@ impl Scanner for ExfilScanner {
             |c| {
                 let m = c.get(0)?;
                 let mut tmp = Vec::new();
-                self.scan_tag(m.start(), m.end(), &c[1], c.get(2).map_or("", |a| a.as_str()), &mut tmp);
+                self.scan_tag(
+                    m.start(),
+                    m.end(),
+                    &c[1],
+                    c.get(2).map_or("", |a| a.as_str()),
+                    &mut tmp,
+                );
                 let h = tmp.pop()?;
                 Some((m.end(), h))
             },
@@ -407,7 +445,13 @@ impl Scanner for ExfilScanner {
                 .find(|&k| rest.is_char_boundary(k))
                 .unwrap_or(0);
             if rest.len() > URL_CAP + 4 && !rest[..window].contains(')') {
-                hits.push(self.hit(RULE_OVERSIZED, p, p + 2, "markdown URL longer than the inspection window", "] ("));
+                hits.push(self.hit(
+                    RULE_OVERSIZED,
+                    p,
+                    p + 2,
+                    "markdown URL longer than the inspection window",
+                    "] (",
+                ));
             }
             pos = p + 2;
         }

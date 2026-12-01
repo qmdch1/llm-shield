@@ -209,8 +209,26 @@ fn pem_header() -> &'static Regex {
 
 const PEM_CAP: usize = 16 * 1024;
 const PLACEHOLDERS: &[&str] = &[
-    "example", "your", "xxxx", "****", "changeme", "placeholder", "<", ">", "${", "{{", "redacted",
-    "123456789", "abcdefgh", "password", "secret", "token", "null", "none", "true", "false",
+    "example",
+    "your",
+    "xxxx",
+    "****",
+    "changeme",
+    "placeholder",
+    "<",
+    ">",
+    "${",
+    "{{",
+    "redacted",
+    "123456789",
+    "abcdefgh",
+    "password",
+    "secret",
+    "token",
+    "null",
+    "none",
+    "true",
+    "false",
 ];
 
 fn generic_value_ok(val: &str, keyword: &str) -> bool {
@@ -224,7 +242,11 @@ fn generic_value_ok(val: &str, keyword: &str) -> bool {
     let ent = entropy(val);
     let n = val.chars().count();
     let kw = keyword.to_lowercase();
-    let is_pw = kw.contains("pass") || kw.contains("pwd") || kw.contains("비밀번호") || kw.contains("패스워드") || kw.contains("암호");
+    let is_pw = kw.contains("pass")
+        || kw.contains("pwd")
+        || kw.contains("비밀번호")
+        || kw.contains("패스워드")
+        || kw.contains("암호");
     if n >= 20 && ent >= 3.5 {
         return true;
     }
@@ -256,9 +278,10 @@ impl SecretScanner {
         match self.action {
             DlpAction::Block => Act::Block,
             DlpAction::Alert => Act::Alert,
-            DlpAction::Redact => {
-                Act::Replace(format!("[REDACTED:{}]", id.trim_start_matches("dlp.secret.")))
-            }
+            DlpAction::Redact => Act::Replace(format!(
+                "[REDACTED:{}]",
+                id.trim_start_matches("dlp.secret.")
+            )),
         }
     }
 
@@ -329,9 +352,14 @@ impl Scanner for SecretScanner {
             let s = m.start();
             let tail = &buf[m.end()..];
             let limit = tail.len().min(PEM_CAP);
-            let limit = (0..=limit).rev().find(|&i| tail.is_char_boundary(i)).unwrap_or(0);
+            let limit = (0..=limit)
+                .rev()
+                .find(|&i| tail.is_char_boundary(i))
+                .unwrap_or(0);
             let footer = find_ci(&tail[..limit], "-----end ", 0).and_then(|i| {
-                tail[i + 9..limit].find("-----").map(|j| m.end() + i + 9 + j + 5)
+                tail[i + 9..limit]
+                    .find("-----")
+                    .map(|j| m.end() + i + 9 + j + 5)
             });
             match footer {
                 Some(end) => {
@@ -343,7 +371,14 @@ impl Scanner for SecretScanner {
                         open_from = Some(s);
                         break;
                     }
-                    hits.push(self.hit("dlp.secret.private_key", 95, s, m.end(), m.end(), "PRIVATE KEY"));
+                    hits.push(self.hit(
+                        "dlp.secret.private_key",
+                        95,
+                        s,
+                        m.end(),
+                        m.end(),
+                        "PRIVATE KEY",
+                    ));
                     pos = m.end();
                 }
             }

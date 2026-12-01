@@ -1706,11 +1706,13 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "serde_yaml",
  "shield-config",
  "shield-core",
  "shield-proxy",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

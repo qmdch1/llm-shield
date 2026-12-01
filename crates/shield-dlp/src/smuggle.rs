@@ -100,7 +100,11 @@ impl Scanner for SmuggleScanner {
                 j += 1;
             }
             let s = chars[i].0;
-            let e = if j < chars.len() { chars[j].0 } else { buf.len() };
+            let e = if j < chars.len() {
+                chars[j].0
+            } else {
+                buf.len()
+            };
             if k == 1 {
                 // subdivision flag emoji (U+1F3F4 + tags) is legitimate
                 let flag = prev_of(i) == Some('\u{1F3F4}');
@@ -139,6 +143,7 @@ impl Scanner for SmuggleScanner {
     }
 }
 
+#[allow(clippy::type_complexity)]
 pub fn factory(
     tags: Option<DlpAction>,
     invisible: Option<DlpAction>,

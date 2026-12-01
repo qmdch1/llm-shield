@@ -119,13 +119,19 @@ impl<S: Scanner> Windowed<S> {
         let from = self.tail_len;
         let len = self.buf.len();
         let mut scan = self.scanner.scan(&self.buf, from, final_);
-        scan.hits.retain(|h| h.start >= from && h.start < h.end && h.end <= len);
+        scan.hits
+            .retain(|h| h.start >= from && h.start < h.end && h.end <= len);
         let hits = select(scan.hits);
 
         let mut b = if final_ {
             len
         } else {
-            let mut b = match self.buf.char_indices().rev().nth(self.holdback.saturating_sub(1)) {
+            let mut b = match self
+                .buf
+                .char_indices()
+                .rev()
+                .nth(self.holdback.saturating_sub(1))
+            {
                 Some((i, _)) if self.holdback > 0 => i,
                 _ if self.holdback == 0 => len,
                 _ => 0,

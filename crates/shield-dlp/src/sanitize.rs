@@ -167,7 +167,16 @@ impl Scanner for SanitizeScanner {
             from,
             |c| {
                 let g = c.get(1)?;
-                Some((g.end(), self.hit(RULE_JS_URL, g.start(), g.end(), "#", "script URL in markdown link")))
+                Some((
+                    g.end(),
+                    self.hit(
+                        RULE_JS_URL,
+                        g.start(),
+                        g.end(),
+                        "#",
+                        "script URL in markdown link",
+                    ),
+                ))
             },
             &mut found,
         );

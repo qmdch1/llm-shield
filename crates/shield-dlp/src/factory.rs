@@ -1,0 +1,140 @@
+//! Combines all DLP scanners into one [`ResponseInspectorFactory`].
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use shield_config::{DlpAction, ResponseDlpConfig};
+use shield_core::{
+    InspectCtx, InspectorChain, Registry, ResponseInspector, ResponseInspectorFactory,
+};
+
+use crate::canary::{self, CanarySet};
+use crate::exfil::{self, Allowlist};
+use crate::pii::{self, Kind};
+use crate::{leak, sanitize, secrets, smuggle};
+
+/// Settings that have no counterpart in `response_dlp` yet.
+#[derive(Debug, Clone)]
+pub struct DlpOptions {
+    /// Unicode Tag characters in output.
+    pub smuggle_tags: Option<DlpAction>,
+    /// Zero-width / bidi / other invisible characters in output.
+    pub smuggle_invisible: Option<DlpAction>,
+    /// `<script>`, `on*=` handlers, `javascript:` URLs.
+    pub sanitize: Option<DlpAction>,
+    /// System prompt overlap.
+    pub leak: Option<DlpAction>,
+    /// Minimum overlap (chars) to count as a leak.
+    pub leak_min_chars: usize,
+    /// Number of unknown PII values in one response that counts as bulk exposure (0 = off).
+    pub pii_bulk_threshold: usize,
+}
+
+impl Default for DlpOptions {
+    fn default() -> Self {
+        Self {
+            smuggle_tags: Some(DlpAction::Block),
+            smuggle_invisible: Some(DlpAction::Redact),
+            sanitize: Some(DlpAction::Redact),
+            leak: Some(DlpAction::Redact),
+            leak_min_chars: 48,
+            pii_bulk_threshold: 5,
+        }
+    }
+}
+
+/// Runs every enabled DLP detector over the response.
+pub struct DlpFactory {
+    factories: Vec<Box<dyn ResponseInspectorFactory>>,
+}
+
+impl DlpFactory {
+    /// Builds the factory from the config with default [`DlpOptions`].
+    pub fn new(cfg: &ResponseDlpConfig) -> anyhow::Result<Self> {
+        Self::with_options(cfg, &DlpOptions::default())
+    }
+
+    pub fn with_options(cfg: &ResponseDlpConfig, opts: &DlpOptions) -> anyhow::Result<Self> {
+        let mut factories: Vec<Box<dyn ResponseInspectorFactory>> = Vec::new();
+        if !cfg.enabled {
+            return Ok(Self { factories });
+        }
+        let hb = cfg.holdback_chars;
+
+        // Order: strip invisible/active content first so later detectors see clean text.
+        if let Some(f) = smuggle::factory(opts.smuggle_tags, opts.smuggle_invisible, hb) {
+            factories.push(Box::new(f));
+        }
+        if let Some(a) = opts.sanitize {
+            factories.push(Box::new(sanitize::factory(a, hb)));
+        }
+        if let Some(c) = &cfg.canary {
+            let set = Arc::new(CanarySet::from_file(&c.tokens_file)?);
+            if !set.is_empty() {
+                factories.push(Box::new(canary::factory(set, c.action, hb)));
+            }
+        }
+        if let Some(a) = opts.leak {
+            factories.push(Box::new(leak::factory(opts.leak_min_chars, a, hb)));
+        }
+        if let Some(m) = &cfg.markdown_exfil {
+            let allow = Arc::new(Allowlist::new(&m.url_allowlist));
+            factories.push(Box::new(exfil::factory(allow, m.action, hb)));
+        }
+        if let Some(a) = cfg.secrets {
+            factories.push(Box::new(secrets::factory(a, hb)));
+        }
+        let mut actions: HashMap<Kind, DlpAction> = HashMap::new();
+        for (k, a) in &cfg.pii {
+            let kind = Kind::from_key(k)
+                .ok_or_else(|| anyhow::anyhow!("unknown response_dlp.pii kind: {k}"))?;
+            actions.insert(kind, *a);
+        }
+        if let Some(f) = pii::factory(actions, hb, opts.pii_bulk_threshold) {
+            factories.push(Box::new(f));
+        }
+        Ok(Self { factories })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.factories.is_empty()
+    }
+}
+
+impl ResponseInspectorFactory for DlpFactory {
+    fn id(&self) -> &'static str {
+        "dlp"
+    }
+
+    fn create(&self, ctx: &InspectCtx) -> Option<Box<dyn ResponseInspector>> {
+        let inspectors: Vec<_> = self
+            .factories
+            .iter()
+            .filter_map(|f| f.create(ctx))
+            .collect();
+        if inspectors.is_empty() {
+            return None;
+        }
+        Some(Box::new(Chain(InspectorChain::new(inspectors))))
+    }
+}
+
+struct Chain(InspectorChain);
+
+impl ResponseInspector for Chain {
+    fn feed(&mut self, chunk: &str) -> shield_core::InspectOutcome {
+        self.0.feed(chunk)
+    }
+    fn finish(&mut self) -> shield_core::InspectOutcome {
+        self.0.finish()
+    }
+}
+
+/// One-line integration: adds the DLP inspector to the registry.
+pub fn register(registry: Registry, cfg: &ResponseDlpConfig) -> anyhow::Result<Registry> {
+    let f = DlpFactory::new(cfg)?;
+    if f.is_empty() {
+        return Ok(registry);
+    }
+    Ok(registry.with_response_inspector(Arc::new(f)))
+}

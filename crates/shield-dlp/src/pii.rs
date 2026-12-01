@@ -110,8 +110,26 @@ fn res() -> &'static Res {
 }
 
 const ACCOUNT_KEYWORDS: &[&str] = &[
-    "계좌", "입금", "송금", "이체", "은행", "뱅크", "account", "acct", "bank", "국민", "신한", "우리",
-    "하나", "농협", "기업", "카카오", "토스", "새마을", "우체국", "수협",
+    "계좌",
+    "입금",
+    "송금",
+    "이체",
+    "은행",
+    "뱅크",
+    "account",
+    "acct",
+    "bank",
+    "국민",
+    "신한",
+    "우리",
+    "하나",
+    "농협",
+    "기업",
+    "카카오",
+    "토스",
+    "새마을",
+    "우체국",
+    "수협",
 ];
 const PASSPORT_KEYWORDS: &[&str] = &["여권", "passport"];
 
@@ -376,7 +394,7 @@ pub fn find_all(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Vec<Cand> {
                 if !(10..=14).contains(&total) {
                     return None;
                 }
-                let known = ACCOUNT_FORMATS.iter().any(|f| *f == groups.as_slice());
+                let known = ACCOUNT_FORMATS.contains(&groups.as_slice());
                 Some(Cand {
                     kind: Kind::Account,
                     rule: RULE_ACCOUNT,
@@ -461,7 +479,8 @@ pub fn find_all(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Vec<Cand> {
             |c| {
                 let g = c.get(1)?;
                 let (s, e) = (g.start(), g.end());
-                if s < from || !not_digit_after(buf, e) || !v::brn_checksum(&v::digits(g.as_str())) {
+                if s < from || !not_digit_after(buf, e) || !v::brn_checksum(&v::digits(g.as_str()))
+                {
                     return None;
                 }
                 Some(Cand {
@@ -637,8 +656,14 @@ impl Scanner for PiiScanner {
                 DlpAction::Block => Act::Block,
                 DlpAction::Alert => Act::Alert,
             };
-            let f = Finding::new(DETECTOR, c.rule, Category::Pii(c.kind.key().into()), c.method, c.score)
-                .with_evidence(&c.masked);
+            let f = Finding::new(
+                DETECTOR,
+                c.rule,
+                Category::Pii(c.kind.key().into()),
+                c.method,
+                c.score,
+            )
+            .with_evidence(&c.masked);
             hits.push(Hit::new(c.start, c.end, c.prio, act, f).with_reach(c.reach));
         }
         let open_from = if final_ {
@@ -663,7 +688,7 @@ impl Scanner for PiiScanner {
                 Method::Probabilistic,
                 0.95,
             )
-            .with_evidence(&format!(
+            .with_evidence(format!(
                 "{} PII values not present in the request",
                 self.count
             ));
@@ -674,6 +699,7 @@ impl Scanner for PiiScanner {
 }
 
 /// Builds the PII inspector factory. Returns `None` when no kind is enabled.
+#[allow(clippy::type_complexity)]
 pub fn factory(
     actions: HashMap<Kind, DlpAction>,
     holdback: usize,

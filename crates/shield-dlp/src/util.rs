@@ -92,29 +92,6 @@ pub fn entropy(s: &str) -> f64 {
         .sum()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn masks() {
-        assert_eq!(mask_digits("900101-1234567", 7, 0), "900101-1******");
-        assert_eq!(mask_digits("010-1234-5678", 0, 4), "***-****-5678");
-    }
-
-    #[test]
-    fn look_back_unicode() {
-        assert_eq!(look_back("가나다라", "가나다".len(), 2), "나다");
-        assert_eq!(look_back("ab", 2, 10), "ab");
-    }
-
-    #[test]
-    fn ci_find() {
-        assert_eq!(find_ci("xx</ScRiPt>", "</script", 0), Some(2));
-        assert_eq!(find_ci("abc", "abcd", 0), None);
-    }
-}
-
 /// Regex driver: tries every start position at or after `pos`. `accept`
 /// returns the consumed end offset and a value; rejected matches advance by
 /// one char so overlapping candidates are still tried.
@@ -148,4 +125,27 @@ pub fn word_start(buf: &str, pos: usize) -> bool {
 /// Char at `pos` is not `[A-Za-z0-9_]`.
 pub fn word_end(buf: &str, pos: usize) -> bool {
     !char_at(buf, pos).is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn masks() {
+        assert_eq!(mask_digits("900101-1234567", 7, 0), "900101-1******");
+        assert_eq!(mask_digits("010-1234-5678", 0, 4), "***-****-5678");
+    }
+
+    #[test]
+    fn look_back_unicode() {
+        assert_eq!(look_back("가나다라", "가나다".len(), 2), "나다");
+        assert_eq!(look_back("ab", 2, 10), "ab");
+    }
+
+    #[test]
+    fn ci_find() {
+        assert_eq!(find_ci("xx</ScRiPt>", "</script", 0), Some(2));
+        assert_eq!(find_ci("abc", "abcd", 0), None);
+    }
 }
