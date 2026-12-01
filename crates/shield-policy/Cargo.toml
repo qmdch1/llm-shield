@@ -7,3 +7,10 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+shield-core.workspace = true
+shield-config.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true
+serde_yaml.workspace = true

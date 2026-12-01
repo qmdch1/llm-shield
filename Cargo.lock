@@ -1259,6 +1259,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "regex"
+version = "1.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "regex-automata"
 version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1547,6 +1559,25 @@ dependencies = [
 [[package]]
 name = "shield-detect"
 version = "0.1.0"
+dependencies = [
+ "aho-corasick",
+ "anyhow",
+ "async-trait",
+ "axum",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "shield-config",
+ "shield-core",
+ "shield-policy",
+ "shield-proxy",
+ "tokio",
+ "tracing",
+ "unicode-normalization",
+ "uuid",
+]
 
 [[package]]
 name = "shield-dlp"
@@ -1563,6 +1594,13 @@ version = "0.1.0"
 [[package]]
 name = "shield-policy"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde_yaml",
+ "shield-config",
+ "shield-core",
+ "uuid",
+]
 
 [[package]]
 name = "shield-proxy"
@@ -1936,6 +1974,15 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unsafe-libyaml"
