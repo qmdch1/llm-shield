@@ -9,7 +9,8 @@ publish.workspace = true
 [dependencies]
 shield-core.workspace = true
 shield-config.workspace = true
-anyhow.workspace = true
+serde.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 uuid.workspace = true

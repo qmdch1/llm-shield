@@ -12,17 +12,13 @@ shield-config.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 serde_yaml.workspace = true
-serde_json.workspace = true
-anyhow.workspace = true
 tracing.workspace = true
-uuid.workspace = true
+thiserror.workspace = true
 regex = "1.11"
 aho-corasick = "1.1"
 unicode-normalization = "0.1.24"
 
 [dev-dependencies]
-shield-proxy.workspace = true
 shield-policy.workspace = true
 tokio.workspace = true
-axum.workspace = true
-reqwest.workspace = true
+uuid.workspace = true
