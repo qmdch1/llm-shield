@@ -197,11 +197,10 @@ async fn retries_with_backoff_then_succeeds() {
     assert_eq!(status_of(&e).await, vec![("delivered".into(), 3)]);
     assert_eq!(mock.calls.load(Ordering::SeqCst), 3);
     // Same event id on every attempt (receiver dedups by it).
-    let hits = mock.hits.lock().unwrap();
+    let hits = mock.hits.lock().unwrap().clone();
     assert!(hits
         .windows(2)
         .all(|w| w[0].0["x-shield-event-id"] == w[1].0["x-shield-event-id"]));
-    drop(hits);
     e.handle.shutdown().await;
 }
 
