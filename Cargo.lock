@@ -2093,6 +2093,24 @@ dependencies = [
 [[package]]
 name = "shield-notify"
 version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "hex",
+ "hmac",
+ "ipnet",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "shield-config",
+ "shield-core",
+ "shield-history",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
 
 [[package]]
 name = "shield-policy"
