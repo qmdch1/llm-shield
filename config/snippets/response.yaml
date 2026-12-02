@@ -1,0 +1,48 @@
+# Response-side hardening: tool-call guard (D51-D56), stream shaping (D113),
+# output loop breaker (D63) and response moderators (guard models).
+# Merge the sections you need into shield.yaml; values shown are defaults
+# unless noted.
+
+tool_guard:
+  enabled: true
+  # D51: response calls a tool the request did not declare
+  # (tool_choice "none" allows none, a named tool_choice only that name).
+  undeclared_tool_calls: block          # off | alert | block
+  # Treat any tool call as undeclared when the request declared no tools.
+  # Off by default: some model servers inject server-side tools.
+  require_declared_tools: false
+  # D51: arguments must be a JSON object satisfying the declared schema's
+  # `required` keys, top-level property types and additionalProperties:false.
+  invalid_arguments: block
+  # D52: URLs in arguments that point to loopback/private/link-local/CGNAT/
+  # ULA/metadata hosts (incl. decimal/octal/hex IPv4 encodings).
+  private_url_arguments: block
+  # D53: shell chaining, $( ), backticks, SQL tautologies / UNION SELECT,
+  # path traversal, file:// in arguments.
+  injection_arguments: alert
+  # D55: maximum tool calls in one response (0 = unlimited) and the action.
+  max_tool_calls_per_response: 16
+  max_tool_calls_action: block
+  # D56: calls to the injected decoy tool are always blocked (critical).
+  decoy_tool: false
+
+stream:
+  # D113: add a random-length `obfuscation` field to every SSE data event so
+  # event sizes are quantized to 32 bytes and do not reveal token lengths.
+  padding: true
+  # D113: merge consecutive text deltas for up to this many ms before
+  # inspection/emission (0 = off). The first delta of each choice is sent
+  # at once; role/tool/finish chunks flush the merged delta.
+  coalesce_ms: 0                        # e.g. 30
+  coalesce_max_chars: 64
+  # Timeout of one response moderator (guard model) call; errors and
+  # timeouts follow failure_policy (closed = block, open = pass).
+  moderation_timeout_ms: 2000
+  # D63: degenerate repetition (a 1-64 char unit repeated back to back).
+  loop_breaker:
+    action: alert                       # off | alert | block (cut with content_filter)
+    window_chars: 4096
+    min_repeats: 32
+    # The repeated run must also span this many chars (4x for units
+    # without letters/digits such as indentation or ---- rules).
+    min_span_chars: 128

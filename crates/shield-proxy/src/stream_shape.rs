@@ -1,10 +1,221 @@
 //! Stream shaping (D113): SSE padding and delta coalescing helpers, and the
 //! output repetition loop breaker (D63).
+//!
+//! * Padding: every JSON `data:` event gets an `obfuscation` string field
+//!   of random alphanumeric characters (from a per-stream CSPRNG seeded by
+//!   the OS) so that the serialized event length is a multiple of
+//!   [`PAD_BUCKET`] bytes, chosen at random among the next two buckets.
+//!   Event sizes then no longer reveal token lengths.
+//! * Coalescing: consecutive plain text deltas of the same choice and the
+//!   same fields are merged for up to `coalesce_ms` before inspection and
+//!   emission. The first text delta of each choice is passed at once (time
+//!   to first token is unchanged); the merged delta is flushed by the
+//!   timer, when it reaches `coalesce_max_chars`, and before any other
+//!   chunk (role, tool calls, finish, usage, another choice or field).
 
-use shield_config::{GuardAction, LoopBreakerConfig};
+use std::time::{Duration, Instant};
+
+use rand::distr::{Alphanumeric, Distribution};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use serde_json::{Map, Value};
+use shield_config::{GuardAction, LoopBreakerConfig, StreamConfig};
 use shield_core::{Category, Finding};
 
-use crate::response::{Blocked, ResponseTracker};
+use crate::response::{Blocked, ResponseTracker, TEXT_FIELDS};
+
+// ------------------------------------------------------------- padding
+
+/// Padded event bodies are a multiple of this many bytes.
+pub(crate) const PAD_BUCKET: usize = 32;
+const PAD_FIELD: &[u8] = b"\"obfuscation\":\"";
+
+/// Writes SSE `data:` events, optionally padded.
+pub(crate) struct EventWriter {
+    rng: Option<StdRng>,
+}
+
+impl EventWriter {
+    pub fn new(padding: bool) -> Self {
+        Self {
+            rng: padding.then(StdRng::from_os_rng),
+        }
+    }
+
+    /// Appends `data: <json>\n\n` for a JSON object to `out`.
+    pub fn write(&mut self, v: &Value, out: &mut Vec<u8>) {
+        out.extend_from_slice(b"data: ");
+        let start = out.len();
+        serde_json::to_writer(&mut *out, v).expect("serializing a JSON value cannot fail");
+        if let (Some(rng), true) = (self.rng.as_mut(), out.last() == Some(&b'}')) {
+            out.pop();
+            let empty = out.len() - start == 1;
+            let base = out.len() - start + usize::from(!empty) + PAD_FIELD.len() + 2;
+            let extra = rng.random_range(1..=PAD_BUCKET);
+            let pad = (base + extra).div_ceil(PAD_BUCKET) * PAD_BUCKET - base;
+            if !empty {
+                out.push(b',');
+            }
+            out.extend_from_slice(PAD_FIELD);
+            out.extend(Alphanumeric.sample_iter(&mut *rng).take(pad));
+            out.extend_from_slice(b"\"}");
+        }
+        out.extend_from_slice(b"\n\n");
+    }
+}
+
+// ------------------------------------------------------------- coalescing
+
+/// Merges consecutive text deltas (see module docs).
+pub(crate) struct Coalescer {
+    window: Duration,
+    max_chars: usize,
+    chat: bool,
+    pending: Option<Pending>,
+    /// Choices whose first text delta was already passed through.
+    started: Vec<u64>,
+}
+
+struct Pending {
+    chunk: Map<String, Value>,
+    index: u64,
+    fields: u8,
+    chars: usize,
+    deadline: Instant,
+}
+
+const CHUNK_META: &[&str] = &[
+    "id",
+    "object",
+    "created",
+    "model",
+    "system_fingerprint",
+    "service_tier",
+    "choices",
+];
+
+impl Coalescer {
+    /// `None` when coalescing is off.
+    pub fn new(cfg: &StreamConfig, chat: bool) -> Option<Self> {
+        (cfg.coalesce_ms > 0).then(|| Self {
+            window: Duration::from_millis(cfg.coalesce_ms),
+            max_chars: cfg.coalesce_max_chars.max(1),
+            chat,
+            pending: None,
+            started: Vec::new(),
+        })
+    }
+
+    /// When the pending merged delta must be flushed.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.pending.as_ref().map(|p| p.deadline)
+    }
+
+    /// Takes the pending merged chunk.
+    pub fn flush(&mut self) -> Option<Map<String, Value>> {
+        self.pending.take().map(|p| p.chunk)
+    }
+
+    /// Feeds a sanitized chunk; appends the chunks to process now to `out`.
+    pub fn push(
+        &mut self,
+        chunk: Map<String, Value>,
+        now: Instant,
+        out: &mut Vec<Map<String, Value>>,
+    ) {
+        let Some((index, fields, chars)) = self.mergeable(&chunk) else {
+            out.extend(self.flush());
+            out.push(chunk);
+            return;
+        };
+        if !self.started.contains(&index) {
+            self.started.push(index);
+            out.extend(self.flush());
+            out.push(chunk);
+            return;
+        }
+        if let Some(p) = self.pending.as_mut() {
+            if p.index == index && p.fields == fields {
+                merge_text(&mut p.chunk, &chunk, self.chat);
+                p.chars += chars;
+                if p.chars >= self.max_chars {
+                    out.extend(self.flush());
+                }
+                return;
+            }
+            out.extend(self.flush());
+        }
+        if chars >= self.max_chars {
+            out.push(chunk);
+            return;
+        }
+        self.pending = Some(Pending {
+            chunk,
+            index,
+            fields,
+            chars,
+            deadline: now + self.window,
+        });
+    }
+
+    /// (choice index, field set, chars) of a plain text delta chunk.
+    fn mergeable(&self, chunk: &Map<String, Value>) -> Option<(u64, u8, usize)> {
+        if !chunk.keys().all(|k| CHUNK_META.contains(&k.as_str())) {
+            return None;
+        }
+        let [Value::Object(c)] = chunk.get("choices")?.as_array()?.as_slice() else {
+            return None;
+        };
+        let body = if self.chat { "delta" } else { "text" };
+        for (k, v) in c {
+            match k.as_str() {
+                "index" => {}
+                "finish_reason" | "logprobs" | "stop_reason" if v.is_null() => {}
+                k if k == body => {}
+                _ => return None,
+            }
+        }
+        let index = c.get("index").and_then(Value::as_u64).unwrap_or(0);
+        if !self.chat {
+            let t = c.get("text")?.as_str()?;
+            return (!t.is_empty()).then(|| (index, 1, t.chars().count()));
+        }
+        let d = c.get("delta")?.as_object()?;
+        let mut fields = 0u8;
+        let mut chars = 0;
+        for (k, v) in d {
+            let bit = TEXT_FIELDS.iter().position(|(n, _)| n == k)?;
+            chars += v.as_str()?.chars().count();
+            fields |= 1 << bit;
+        }
+        (fields != 0 && chars > 0).then_some((index, fields, chars))
+    }
+}
+
+/// Appends the text fields of `from`'s only choice to `into`'s.
+fn merge_text(into: &mut Map<String, Value>, from: &Map<String, Value>, chat: bool) {
+    let (Some(Value::Array(a)), Some(Value::Array(b))) =
+        (into.get_mut("choices"), from.get("choices"))
+    else {
+        return;
+    };
+    let (Some(Value::Object(dst)), Some(Value::Object(src))) = (a.first_mut(), b.first()) else {
+        return;
+    };
+    let (dst, src) = if chat {
+        match (dst.get_mut("delta"), src.get("delta")) {
+            (Some(Value::Object(d)), Some(Value::Object(s))) => (d, s),
+            _ => return,
+        }
+    } else {
+        (dst, src)
+    };
+    for (k, v) in src {
+        if let (Some(Value::String(d)), Value::String(s)) = (dst.get_mut(k), v) {
+            d.push_str(s);
+        }
+    }
+}
 
 // ------------------------------------------------------------- D63
 
@@ -240,5 +451,133 @@ mod tests {
         let mut tracker = ResponseTracker::default();
         assert!(d.check(&loop_text, true, &mut tracker).is_ok(), "shadow");
         assert!(tracker.blocked);
+    }
+
+    fn content_chunk(i: u64, text: &str) -> Map<String, Value> {
+        serde_json::json!({"id":"c","object":"chat.completion.chunk","created":1,"model":"m",
+            "choices":[{"index":i,"delta":{"content":text},"logprobs":null,"finish_reason":null}]})
+        .as_object()
+        .unwrap()
+        .clone()
+    }
+
+    fn texts(chunks: &[Map<String, Value>]) -> Vec<String> {
+        chunks
+            .iter()
+            .map(|c| {
+                c["choices"][0]["delta"]["content"]
+                    .as_str()
+                    .unwrap_or("<other>")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn padding_quantizes_and_keeps_json_valid() {
+        let mut w = EventWriter::new(true);
+        let mut sizes = std::collections::BTreeSet::new();
+        for text in ["a", "ab", "abcdef", "가나다"] {
+            let mut out = Vec::new();
+            w.write(&Value::Object(content_chunk(0, text)), &mut out);
+            let s = std::str::from_utf8(&out).unwrap();
+            let body = s
+                .strip_prefix("data: ")
+                .unwrap()
+                .strip_suffix("\n\n")
+                .unwrap();
+            assert_eq!(body.len() % PAD_BUCKET, 0, "{body}");
+            let v: Value = serde_json::from_str(body).unwrap();
+            let pad = v["obfuscation"].as_str().unwrap();
+            assert!(!pad.is_empty() && pad.bytes().all(|b| b.is_ascii_alphanumeric()));
+            assert_eq!(v["choices"][0]["delta"]["content"], text);
+            sizes.insert(body.len());
+        }
+        assert!(sizes.len() <= 3, "{sizes:?}");
+        let mut out = Vec::new();
+        w.write(&serde_json::json!({}), &mut out);
+        let s = std::str::from_utf8(&out).unwrap();
+        let v: Value = serde_json::from_str(&s[6..s.len() - 2]).unwrap();
+        assert!(v["obfuscation"].is_string());
+        let mut plain = Vec::new();
+        EventWriter::new(false).write(&serde_json::json!({"a":1}), &mut plain);
+        assert_eq!(plain, b"data: {\"a\":1}\n\n");
+    }
+
+    #[test]
+    fn coalescer_merges_after_first_delta() {
+        let cfg = StreamConfig {
+            coalesce_ms: 50,
+            coalesce_max_chars: 8,
+            ..Default::default()
+        };
+        let mut c = Coalescer::new(&cfg, true).unwrap();
+        let now = Instant::now();
+        let mut out = Vec::new();
+        c.push(content_chunk(0, "He"), now, &mut out);
+        assert_eq!(texts(&out), ["He"], "first delta passes at once");
+        out.clear();
+        c.push(content_chunk(0, "ll"), now, &mut out);
+        c.push(content_chunk(0, "o "), now, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(c.deadline(), Some(now + Duration::from_millis(50)));
+        // Size limit: 4 + 4 chars reaches 8.
+        c.push(content_chunk(0, "worl"), now, &mut out);
+        assert_eq!(texts(&out), ["llo worl"]);
+        out.clear();
+        c.push(content_chunk(0, "d"), now, &mut out);
+        // A boundary (finish) flushes first, then passes through.
+        let mut fin = content_chunk(0, "");
+        fin["choices"][0]["finish_reason"] = "stop".into();
+        c.push(fin, now, &mut out);
+        assert_eq!(texts(&out), ["d", ""]);
+        assert_eq!(out[1]["choices"][0]["finish_reason"], "stop");
+        assert!(c.flush().is_none());
+    }
+
+    #[test]
+    fn coalescer_respects_choice_and_field_boundaries() {
+        let cfg = StreamConfig {
+            coalesce_ms: 50,
+            ..Default::default()
+        };
+        let mut c = Coalescer::new(&cfg, true).unwrap();
+        let now = Instant::now();
+        let mut out = Vec::new();
+        c.push(content_chunk(0, "a"), now, &mut out);
+        c.push(content_chunk(1, "b"), now, &mut out);
+        c.push(content_chunk(0, "c"), now, &mut out);
+        c.push(content_chunk(1, "d"), now, &mut out);
+        let mut reasoning = content_chunk(1, "");
+        reasoning["choices"][0]["delta"] = serde_json::json!({"reasoning_content": "r"});
+        c.push(reasoning, now, &mut out);
+        c.push(content_chunk(1, "e"), now, &mut out);
+        let mut tool = content_chunk(1, "");
+        tool["choices"][0]["delta"] = serde_json::json!({"tool_calls": []});
+        c.push(tool, now, &mut out);
+        let got: Vec<(u64, String)> = out
+            .iter()
+            .map(|ch| {
+                let choice = &ch["choices"][0];
+                let d = &choice["delta"];
+                let t = d["content"]
+                    .as_str()
+                    .or(d["reasoning_content"].as_str())
+                    .unwrap_or("<tool>");
+                (choice["index"].as_u64().unwrap(), t.to_string())
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (0, "a".into()),
+                (1, "b".into()),
+                (0, "c".into()),
+                (1, "d".into()),
+                (1, "r".into()),
+                (1, "e".into()),
+                (1, "<tool>".into()),
+            ]
+        );
     }
 }

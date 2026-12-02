@@ -1,8 +1,9 @@
 //! Server-Sent Events parsing and the streaming response inspector.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::pin::Pin;
+use std::time::Instant;
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
@@ -18,7 +19,7 @@ use crate::response::{
     FieldKey, IdentKey, ResponseTracker, TEXT_FIELDS,
 };
 use crate::state::AppState;
-use crate::stream_shape::LoopDetector;
+use crate::stream_shape::{Coalescer, EventWriter, LoopDetector};
 use crate::toolguard::{self, CallKey, StreamCalls, ToolPolicy};
 
 const MAX_EVENT_BYTES: usize = 1024 * 1024;
@@ -92,7 +93,10 @@ pub(crate) struct StreamInspector {
     strip_logprobs: bool,
     choices: BTreeMap<u64, ChoiceState>,
     meta: Map<String, Value>,
-    out: VecDeque<Bytes>,
+    /// Serialized output not yet handed to the client.
+    out: Vec<u8>,
+    writer: EventWriter,
+    coalescer: Option<Coalescer>,
     done: bool,
     saw_done: bool,
     /// Upstream finished (or sent `[DONE]`); waiting for final checks.
@@ -128,6 +132,8 @@ impl StreamInspector {
         let moderation =
             Moderation::for_request(&state, &ctx).map(|m| StreamModeration::new(m, &ctx));
         let loops_on = state.config().stream.loop_breaker.action != GuardAction::Off;
+        let writer = EventWriter::new(state.config().stream.padding);
+        let coalescer = Coalescer::new(&state.config().stream, endpoint != Endpoint::Completions);
         let tool_policy = match endpoint {
             Endpoint::Completions => None,
             _ => ToolPolicy::new(&state.config().tool_guard, &ctx),
@@ -142,7 +148,9 @@ impl StreamInspector {
             strip_logprobs,
             choices: BTreeMap::new(),
             meta: Map::new(),
-            out: VecDeque::new(),
+            out: Vec::new(),
+            writer,
+            coalescer,
             done: false,
             saw_done: false,
             closing: false,
@@ -163,7 +171,8 @@ impl StreamInspector {
         futures::stream::unfold(Some(self), |st| async move {
             let mut st = st?;
             loop {
-                if let Some(b) = st.out.pop_front() {
+                if !st.out.is_empty() {
+                    let b = Bytes::from(std::mem::take(&mut st.out));
                     return Some((Ok(b), Some(st)));
                 }
                 if st.done {
@@ -176,9 +185,11 @@ impl StreamInspector {
                 }
                 let reading = !st.closing;
                 let checking = st.moderation.as_ref().is_some_and(|m| m.has_inflight());
+                let deadline = st.coalescer.as_ref().and_then(Coalescer::deadline);
                 tokio::select! {
                     biased;
                     r = next_check(&mut st.moderation), if checking => st.on_check(r).await,
+                    _ = sleep_until(deadline), if deadline.is_some() => st.flush_coalesced(),
                     item = st.upstream.next(), if reading => st.on_upstream(item),
                 }
             }
@@ -247,6 +258,10 @@ impl StreamInspector {
     /// Upstream is finished: flush held text, start final checks and end
     /// the stream once they pass (`with_done`: send `[DONE]`).
     fn close(&mut self, with_done: bool) {
+        self.flush_coalesced();
+        if self.done {
+            return;
+        }
         self.flush_all();
         self.closing = true;
         self.close_with_done = with_done;
@@ -270,10 +285,7 @@ impl StreamInspector {
     }
 
     fn push_data(&mut self, v: &Value) {
-        let mut s = String::from("data: ");
-        s.push_str(&v.to_string());
-        s.push_str("\n\n");
-        self.out.push_back(Bytes::from(s));
+        self.writer.write(v, &mut self.out);
     }
 
     /// Emits a chunk carrying one choice object.
@@ -285,7 +297,7 @@ impl StreamInspector {
 
     fn push_done(&mut self) {
         self.saw_done = true;
-        self.out.push_back(Bytes::from_static(b"data: [DONE]\n\n"));
+        self.out.extend_from_slice(b"data: [DONE]\n\n");
     }
 
     fn chunk_template(&self) -> Map<String, Value> {
@@ -371,16 +383,67 @@ impl StreamInspector {
         };
         for k in ["id", "object", "created", "model", "system_fingerprint"] {
             if let Some(v) = chunk.get(k) {
-                self.meta.insert(k.to_string(), v.clone());
+                if self.meta.get(k) != Some(v) {
+                    self.meta.insert(k.to_string(), v.clone());
+                }
             }
         }
+        self.sanitize_chunk(&mut chunk);
+        match self.coalescer.as_mut() {
+            None => self.process_chunk(chunk),
+            Some(c) => {
+                let mut ready = Vec::new();
+                c.push(chunk, Instant::now(), &mut ready);
+                for chunk in ready {
+                    self.process_chunk(chunk);
+                    if self.done {
+                        return;
+                    }
+                }
+            }
+        }
+    }
 
-        sanitize_top_level(&mut chunk);
-        let Some(Value::Array(mut choices)) = chunk.remove("choices") else {
-            self.push_data(&Value::Object(chunk));
+    /// Emits the pending coalesced delta (timer or end of stream).
+    fn flush_coalesced(&mut self) {
+        if let Some(chunk) = self.coalescer.as_mut().and_then(Coalescer::flush) {
+            if !self.done {
+                self.process_chunk(chunk);
+            }
+        }
+    }
+
+    /// Drops non-allowlisted fields of a chunk and of its choices.
+    fn sanitize_chunk(&self, chunk: &mut Map<String, Value>) {
+        sanitize_top_level(chunk);
+        let chat = self.endpoint != Endpoint::Completions;
+        let Some(Value::Array(choices)) = chunk.get_mut("choices") else {
             return;
         };
         choices.retain(Value::is_object);
+        for choice in choices.iter_mut() {
+            let Value::Object(c) = choice else { continue };
+            sanitize_choice(c, self.endpoint, true, self.strip_logprobs);
+            if chat {
+                match c.get_mut("delta") {
+                    Some(Value::Object(d)) => sanitize_message(d),
+                    Some(_) => {
+                        c.insert("delta".into(), Value::Object(Map::new()));
+                    }
+                    None => {}
+                }
+            } else if !c.get("text").is_none_or(Value::is_string) {
+                c.remove("text");
+            }
+        }
+    }
+
+    /// Inspects a sanitized chunk and emits what may be released.
+    fn process_chunk(&mut self, mut chunk: Map<String, Value>) {
+        let Some(Value::Array(choices)) = chunk.remove("choices") else {
+            self.push_data(&Value::Object(chunk));
+            return;
+        };
         let had_choices = !choices.is_empty();
         let mut kept = Vec::with_capacity(choices.len());
         for mut choice in choices {
@@ -408,21 +471,9 @@ impl StreamInspector {
         self.push_data(&Value::Object(chunk));
     }
 
-    /// Sanitizes and inspects one streamed choice in place.
+    /// Inspects one sanitized streamed choice in place.
     fn process_choice(&mut self, c: &mut Map<String, Value>) -> Result<Emit, Blocked> {
-        sanitize_choice(c, self.endpoint, true, self.strip_logprobs);
         let chat = self.endpoint != Endpoint::Completions;
-        if chat {
-            match c.get_mut("delta") {
-                Some(Value::Object(d)) => sanitize_message(d),
-                Some(_) => {
-                    c.insert("delta".into(), Value::Object(Map::new()));
-                }
-                None => {}
-            }
-        } else if !c.get("text").is_none_or(Value::is_string) {
-            c.remove("text");
-        }
         let index = c.get("index").and_then(Value::as_u64).unwrap_or(0);
         let finished = c.get("finish_reason").is_some_and(|v| !v.is_null());
 
@@ -636,6 +687,13 @@ enum Emit {
     Skip,
     /// Finishing choice that waits for its final moderation.
     Stash(u64),
+}
+
+async fn sleep_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(d.into()).await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn next_check(m: &mut Option<StreamModeration>) -> CheckResult {
