@@ -3,7 +3,7 @@
 
 listen:
   api: "0.0.0.0:8443"
-  egress: "10.0.0.5:3128"        # v1 (egress guard)
+  egress: "10.0.0.5:3128"        # Egress Guard 포워드 프록시 (docs/09). LLM 호스트에서만 도달 가능한 주소
   admin: "127.0.0.1:9000"        # 관리 API는 localhost 전용
 
 tls:                             # 생략하거나 enabled: false면 평문 HTTP (테스트용)
@@ -11,13 +11,18 @@ tls:                             # 생략하거나 enabled: false면 평문 HTTP
   cert: /etc/shield/tls/cert.pem
   key: /etc/shield/tls/key.pem
   min_version: "1.2"             # "1.2" | "1.3"
-  client_ca: null                # mTLS를 쓰면 CA 경로 지정 (v1)
+  client_ca: null                # D2 mTLS: CA 경로를 지정하면 클라이언트 인증서 검증
+  # client_auth: required        # required | optional (인증서 없는 클라이언트도 API 키로 허용)
+  # client_allowed_identities: ["billing-app.svc.corp"]   # SAN/CN 정확 일치. 비우면 CA 발급 전부
+  # client_identity_as_user: false                         # 인증서 신원을 end-user id로 사용
 
 upstream:
   url: "http://127.0.0.1:8000"
   timeout_s: 120
   connect_timeout_s: 5
   api_key: ${UPSTREAM_API_KEY}   # 업스트림 내부 자격증명. 클라이언트 키는 전달하지 않음
+  cache_isolation: off           # D112 (vLLM 전용): off | per_key | per_user. 테넌트별 prefix-cache 분리
+  # cache_salt_secret: ${SHIELD_CACHE_SALT_SECRET}   # 16바이트 이상. 미지정 시 기동마다 랜덤
 
 mode: enforce                    # enforce | shadow (탐지·기록만, 차단 안 함)
 failure_policy: closed           # closed | open (탐지기 오류·타임아웃 시)
@@ -33,6 +38,15 @@ auth:
       key: ${RND_TEAM_KEY}       # 평문 키는 로드 시 SHA-256으로 바꾸고 버림
       models: ["llama-3.3-70b"]
   signed_user_secret: ${SHIELD_USER_HMAC_SECRET}   # X-Shield-User 서명(HMAC-SHA256) 검증 키
+  # jwt:                         # D13 JWT 베어러 (API 키와 병행). none/HS* 는 항상 거부
+  #   issuer: "https://idp.corp.example/realms/main"
+  #   audience: ["llm-shield"]
+  #   jwks_url: "https://idp.corp.example/realms/main/protocol/openid-connect/certs"   # 또는 public_keys: [pem...]
+  #   algorithms: [RS256, ES256, EdDSA]
+  #   user_claim: sub
+  #   key: team-a-prod           # 권한·한도를 적용할 auth.keys id
+  #   leeway_s: 60
+  #   jwks_refresh_s: 300
 
 inbound:
   max_body_kb: 512
@@ -71,11 +85,34 @@ response_dlp:
   canary: { tokens_file: "/etc/shield/canary.txt", action: block, severity: critical }
   markdown_exfil: { action: block, url_allowlist: ["*.corp.local"] }
 
+# Egress Guard (docs/09-egress-guard.md). HTTP_PROXY/HTTPS_PROXY를 listen.egress로 두고
+# 나머지 외부 연결은 deploy/egress/nftables.nft 로 차단 (D76).
 egress:
-  default: deny
-  allow: ["huggingface.internal.corp", "*.mirror.corp"]
-  require_request_context: true
-  dns_guard: { max_label_len: 50 }
+  default: deny                    # D77: only `allow` destinations
+  allow:
+    - "huggingface.internal.corp"  # ports 80/443 (default_ports)
+    - "*.mirror.corp"              # any name below mirror.corp, not mirror.corp itself
+    - "pypi.corp:8443"             # one explicit port
+    - "10.20.0.0/16:443"           # literal-IP destinations (also needs allow_private)
+  default_ports: [80, 443]
+  require_request_context: true    # D78: deny (critical) when no request is in flight
+  binding: any_active              # or `token`: Proxy-Authorization: Bearer <request id>
+  allow_private:                   # D119: internal ranges that may be reached
+    - "10.20.0.0/16"
+  allow_non_tls_connect: false     # D79: CONNECT must start with a TLS ClientHello
+  max_upload_bytes: 10485760       # client -> remote per connection (10 MiB)
+  # max_total_bytes: 21474836480   # both directions per connection (unset = unlimited)
+  connect_timeout: 10s
+  idle_timeout: 2m
+  header_timeout: 10s              # request head + ClientHello (slowloris)
+  max_header_bytes: 16384
+  max_tunnels: 256                 # concurrent client connections
+  event_window: 60s                # identical denials within the window -> one event with a count
+  dns_guard:                       # D80 (partial)
+    max_label_len: 50
+    entropy_check: true            # flag encoded labels under *.suffix entries
+    entropy_min_len: 12
+    max_entropy: 4.0
 
 auto_block:
   mode: enforce
@@ -128,3 +165,87 @@ integrity_probe:
   max_tokens: 96
   timeout: 30s
   on_failure: alert              # alert | block (block: 해당 모델 요청 503, 재통과 시 해제)
+
+# 가드 모델 (docs/10-guard-model.md). 별도 Llama Guard / TEI 서버가 필요하므로 기본 주석 처리.
+# guard:
+#   enabled: true
+#   kind: llama_guard                 # llama_guard | tei_classifier
+#   endpoint: http://127.0.0.1:8000   # vLLM / Ollama(:11434) / TGI; TEI for tei_classifier
+#   model: llama-guard3               # ollama: llama-guard3, vLLM: meta-llama/Llama-Guard-3-8B
+#   api_key: ${GUARD_API_KEY}         # optional Bearer token
+#   timeout: 10s
+#   stages: [request_prompt, tool_result, rag_context]
+#   categories: []                    # empty = every hazard code blocks; e.g. [S1, S2, S9, S10]
+#   cache_size: 1024
+#   cache_ttl: 10m
+#   max_concurrency: 8
+#   circuit_breaker: { failures: 5, cooldown: 30s }
+#   output:                           # llama_guard only: judge responses (abliterated upstream!)
+#     enabled: true
+#     interval_chars: 1000            # streaming: re-check every N new chars (0 = at end only)
+#     hold_back: false                # true = release text only after moderation (strict, slower)
+
+# Classifier alternative (Llama Prompt Guard 2 / protectai deberta-v3 via TEI):
+# guard:
+#   enabled: true
+#   kind: tei_classifier
+#   endpoint: http://127.0.0.1:8080
+#   labels: [injection, jailbreak, malicious, label_1]
+#   threshold: 0.8
+#   max_window_chars: 2000
+#   max_windows: 8
+
+# Response-side hardening: tool-call guard (D51-D56), stream shaping (D113),
+# output loop breaker (D63) and response moderators (guard models).
+# Values shown are defaults unless noted.
+
+tool_guard:
+  enabled: true
+  # D51: response calls a tool the request did not declare
+  # (tool_choice "none" allows none, a named tool_choice only that name).
+  undeclared_tool_calls: block          # off | alert | block
+  # Treat any tool call as undeclared when the request declared no tools.
+  # Off by default: some model servers inject server-side tools.
+  require_declared_tools: false
+  # D51: arguments must be a JSON object satisfying the declared schema's
+  # `required` keys, top-level property types and additionalProperties:false.
+  invalid_arguments: block
+  # D52: URLs in arguments that point to loopback/private/link-local/CGNAT/
+  # ULA/metadata hosts (incl. decimal/octal/hex IPv4 encodings).
+  private_url_arguments: block
+  # D53: shell chaining, $( ), backticks, SQL tautologies / UNION SELECT,
+  # path traversal, file:// in arguments.
+  injection_arguments: alert
+  # D55: maximum tool calls in one response (0 = unlimited) and the action.
+  max_tool_calls_per_response: 16
+  max_tool_calls_action: block
+  # D56: calls to the injected decoy tool are always blocked (critical).
+  decoy_tool: false             # true: inject a decoy tool into requests that declare tools
+  # Request-side hygiene (D55, D89, D90)
+  max_tool_rounds: 32            # assistant tool-call rounds already in the conversation
+  max_tools_declared: 128
+  duplicate_tool_names: block
+  confusable_tool_names: block   # names outside [A-Za-z0-9_.-]{1,64} / mixed scripts
+  definition_change: alert       # first-seen definition hash per principal changed (D89)
+  pinned: []                     # [{ name, sha256 }] operator pins; mismatch always blocks
+
+stream:
+  # D113: add a random-length `obfuscation` field to every SSE data event so
+  # event sizes are quantized to 32 bytes and do not reveal token lengths.
+  padding: true
+  # D113: merge consecutive text deltas for up to this many ms before
+  # inspection/emission (0 = off). The first delta of each choice is sent
+  # at once; role/tool/finish chunks flush the merged delta.
+  coalesce_ms: 0                        # e.g. 30
+  coalesce_max_chars: 64
+  # Timeout of one response moderator (guard model) call; errors and
+  # timeouts follow failure_policy (closed = block, open = pass).
+  moderation_timeout_ms: 2000
+  # D63: degenerate repetition (a 1-64 char unit repeated back to back).
+  loop_breaker:
+    action: alert                       # off | alert | block (cut with content_filter)
+    window_chars: 4096
+    min_repeats: 32
+    # The repeated run must also span this many chars (4x for units
+    # without letters/digits such as indentation or ---- rules).
+    min_span_chars: 128

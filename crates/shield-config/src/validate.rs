@@ -328,10 +328,10 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
             ));
         }
     }
-    if cfg.listen.egress.is_some() || !is_default(&cfg.egress, &EgressConfig::default()) {
+    if cfg.listen.egress.is_none() && !is_default(&cfg.egress, &EgressConfig::default()) {
         w.push(
-            "listen.egress / egress.* are configured but the egress forward proxy is not \
-             implemented yet; these settings have no effect"
+            "egress.* is configured but listen.egress is not set; the egress guard is not \
+             running (D76)"
                 .into(),
         );
     }
