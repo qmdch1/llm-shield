@@ -1,0 +1,28 @@
+# Guard model integration (docs/10-guard-model.md). Merge into shield.yaml.
+guard:
+  enabled: true
+  kind: llama_guard                 # llama_guard | tei_classifier
+  endpoint: http://127.0.0.1:8000   # vLLM / Ollama(:11434) / TGI; TEI for tei_classifier
+  model: llama-guard3               # ollama: llama-guard3, vLLM: meta-llama/Llama-Guard-3-8B
+  api_key: ${GUARD_API_KEY}         # optional Bearer token
+  timeout: 10s
+  stages: [request_prompt, tool_result, rag_context]
+  categories: []                    # empty = every hazard code blocks; e.g. [S1, S2, S9, S10]
+  cache_size: 1024
+  cache_ttl: 10m
+  max_concurrency: 8
+  circuit_breaker: { failures: 5, cooldown: 30s }
+  output:                           # llama_guard only: judge responses (abliterated upstream!)
+    enabled: true
+    interval_chars: 1000            # streaming: re-check every N new chars (0 = at end only)
+    hold_back: false                # true = release text only after moderation (strict, slower)
+
+# Classifier alternative (Llama Prompt Guard 2 / protectai deberta-v3 via TEI):
+# guard:
+#   enabled: true
+#   kind: tei_classifier
+#   endpoint: http://127.0.0.1:8080
+#   labels: [injection, jailbreak, malicious, label_1]
+#   threshold: 0.8
+#   max_window_chars: 2000
+#   max_windows: 8
