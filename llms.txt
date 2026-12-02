@@ -1,6 +1,6 @@
 # LLM Shield
 
-> Rust security reverse proxy for on-prem LLM servers (Ollama, vLLM, llama.cpp, TGI, LM Studio, SGLang). Blocks prompt injection and abuse, filters responses (DLP), alerts via webhook, and keeps a tamper-evident history. Single binary `shield`; install with `install.sh`, then `shield init --detect` and `shield doctor --self-test`.
+> Rust security reverse proxy for on-prem LLM servers (Ollama, vLLM, llama.cpp, TGI, LM Studio, SGLang). Blocks prompt injection and abuse, filters responses (DLP), alerts via webhook, and keeps a tamper-evident history. Single binary `shield`; install with `install.sh`, then `shield start --upstream <LLM URL>` (settings via `shield set input|output|alert|mode`, check with `shield status`).
 
 ## Install and operate
 

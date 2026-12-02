@@ -6,17 +6,30 @@ A **Rust security proxy** that sits in front of on-prem LLMs (vLLM, Ollama, llam
 - **Stops data from leaking out on its own**: response DLP, a default-deny egress guard, and request-context binding stop data from leaving when no request asked for it.
 - **Alerts and history**: blocked events are sent to registered webhook hosts and stored in a tamper-evident (hash-chained) history database.
 
-> **Status**: the proxy, inbound detection and policy, response DLP, history (hash chain), webhook alerts, auto-block, admin API, Egress Guard, guard-model integration (Llama Guard / TEI), tool-call guard, mTLS / JWT auth, and the `shield init` / `shield doctor` installer are implemented. See [08. Implementation](docs/08-implementation.md).
+> **Status**: the proxy, inbound detection and policy, response DLP, history (hash chain), webhook alerts, auto-block, admin API, Egress Guard, guard-model integration (Llama Guard / TEI), tool-call guard, mTLS / JWT auth, and the one-command setup (`shield start`, `shield set`, `shield status`) are implemented. See [08. Implementation](docs/08-implementation.md).
 
 ## Quick start
 
+Shield sits between your clients and the LLM server. The only thing you have to tell it is where the LLM is:
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/qmdch1/llm-shield/main/install.sh | sh   # install
-shield init --detect                                                                    # generate config and API key
-shield --config ./shield.yaml                                                           # run (as root, use --systemd)
+shield start --upstream http://127.0.0.1:11434                                          # run (creates ./shield.yaml on first run)
 ```
 
-Then verify with `shield doctor --self-test` and point your clients' `base_url` at `http://<host>:8443/v1`. For Docker, building from source, and client examples, see the [install guide](docs/INSTALL.md).
+Point your clients' `base_url` at `http://<shield-host>:8443/v1` instead of the LLM server. Networking, port forwarding and client authentication are left to your infrastructure (enable API keys with `shield init` if you want Shield to check them).
+
+Everything else is one command, no YAML editing:
+
+```sh
+shield set alert https://hooks.slack.com/services/...   # where alerts go (Slack format is detected automatically)
+shield set input  block | alert | off                   # attacks in requests: block (default), only alert, or ignore
+shield set output block | mask  | alert | off           # PII/secrets in responses: block, mask (default), only alert, or ignore
+shield status                                           # one-screen summary, upstream reachability
+shield test alert                                       # send a test event to every alert target
+```
+
+Restart Shield after a change (`systemctl restart shield`, or run `shield start` again). For Docker, systemd, building from source and client examples, see the [install guide](docs/INSTALL.md).
 
 ## Install with an AI agent
 

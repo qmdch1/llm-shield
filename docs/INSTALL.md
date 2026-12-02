@@ -15,32 +15,36 @@ shield --version
 - Options: `--version vX.Y.Z` (a specific version), `--prefix DIR` (install into `DIR/bin`), `--from-source` (build with cargo; requires Rust 1.94 or later).
 - Example: `curl -fsSL .../install.sh | sh -s -- --version v0.1.0 --prefix /opt/shield`
 
-### Generating the Configuration
+### Configure and Run (one command)
 
 ```sh
-shield init --detect          # find the LLM server on localhost and generate the config, API key, and admin token
+shield start --upstream http://127.0.0.1:11434    # LLM server URL; omit to auto-detect one on localhost
 ```
 
-- If the server is elsewhere, use `--upstream http://HOST:PORT`.
-- Main options: `--listen 0.0.0.0:8443`, `--admin 127.0.0.1:9000`, `--out PATH`, `--data-dir DIR`, `--shadow`(log only, do not block), `--webhook URL [--webhook-secret S]`, `--tls-cert/--tls-key`, `--json`, `--print` (preview without saving), `--force` (overwrite; a new key and token are issued).
-- Run as root, it creates `/etc/shield/shield.yaml` and `/var/lib/shield`; as a regular user, it creates `./shield.yaml` and `./shield-data`.
-- The client API key and admin token are shown **only once in the output** (files are under `secrets/`, with permissions 0600). Only SHA-256 hashes are stored in the config file.
+- On first run this creates a minimal config (`/etc/shield/shield.yaml` as root, otherwise `./shield.yaml`) and starts serving on `0.0.0.0:8443`. Clients then use `base_url = http://<shield-host>:8443/v1`.
+- Client authentication is off by default: networking and access control are left to your infrastructure. To have Shield check API keys, generate the config with `shield init` instead (advanced: API key, TLS, systemd; see `shield init --help`).
+- Change settings without editing YAML, then restart Shield:
+
+```sh
+shield set upstream http://10.0.0.5:8000
+shield set alert https://hooks.slack.com/services/...    # Slack URLs get Slack formatting
+shield set input  block | alert | off                    # request attacks
+shield set output block | mask  | alert | off            # PII/secrets in responses
+shield set mode   enforce | shadow                       # shadow: record only, never block
+shield unset alert <URL>|all
+shield status                                            # summary + upstream reachability
+shield test alert                                        # test event to every alert target
+```
 
 ### Running
 
-systemd (root):
+systemd (root): create a unit whose `ExecStart` is `shield start --config /etc/shield/shield.yaml` (or let `shield init --systemd` write one), then:
 
 ```sh
-shield init --detect --systemd        # creates /etc/systemd/system/shield.service
 systemctl daemon-reload && systemctl enable --now shield
 ```
 
-Run directly:
-
-```sh
-shield --config ./shield.yaml --check     # confirm "configuration OK"
-shield --config ./shield.yaml
-```
+Run directly: `shield start` (uses the config created on first run).
 
 ### Checking
 

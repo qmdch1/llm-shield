@@ -47,6 +47,18 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// Every supported PII kind.
+    pub const ALL: [Kind; 8] = [
+        Kind::Rrn,
+        Kind::Phone,
+        Kind::Card,
+        Kind::Account,
+        Kind::Brn,
+        Kind::Passport,
+        Kind::DriverLicense,
+        Kind::Email,
+    ];
+
     pub fn from_key(k: &str) -> Option<Kind> {
         Some(match k {
             "rrn" | "frn" => Kind::Rrn,

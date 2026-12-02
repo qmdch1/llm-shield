@@ -1,0 +1,386 @@
+//! CLI tests for `shield start / set / unset / status / test alert`.
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+use shield_config::{Config, DlpAction, InboundAction, Mode, NotifyFormat};
+
+static N: AtomicU32 = AtomicU32::new(0);
+
+struct Tmp(PathBuf);
+impl Tmp {
+    fn new() -> Self {
+        let p = std::env::temp_dir().join(format!(
+            "shield-setup-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        Tmp(p)
+    }
+    fn cfg(&self) -> PathBuf {
+        self.0.join("shield.yaml")
+    }
+    /// Runs `shield` in this directory with SHIELD_CONFIG pointing at ./shield.yaml.
+    fn run(&self, args: &[&str]) -> Output {
+        self.run_env(args, &[])
+    }
+    fn run_env(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_shield"));
+        c.args(args)
+            .current_dir(&self.0)
+            .env("SHIELD_CONFIG", self.cfg())
+            .env_remove("SHIELD_NOTIFY_ALLOW_HTTP")
+            .env_remove("SHIELD_NOTIFY_ALLOWED_NETS");
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        c.output().unwrap()
+    }
+    fn ok(&self, args: &[&str]) -> String {
+        let o = self.run(args);
+        assert!(
+            o.status.success(),
+            "{args:?} failed: {}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    }
+    fn text(&self) -> String {
+        std::fs::read_to_string(self.cfg()).unwrap()
+    }
+    fn load(&self) -> Config {
+        Config::load(self.cfg()).unwrap()
+    }
+    fn init(&self) -> String {
+        self.ok(&["start", "--upstream", "http://127.0.0.1:9/", "--no-run"])
+    }
+}
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(unix)]
+fn mode(p: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
+
+#[test]
+fn start_creates_minimal_config() {
+    let t = Tmp::new();
+    let out = t.init();
+    assert!(out.contains("base_url to http://"), "{out}");
+    assert!(out.contains(":8443/v1"), "{out}");
+    let token = out
+        .split_whitespace()
+        .find(|w| w.starts_with("shield-admin-"))
+        .expect("admin token printed");
+    let text = t.text();
+    assert!(!text.contains(token), "only the token hash is stored");
+
+    let cfg = t.load();
+    assert_eq!(cfg.upstream.url, "http://127.0.0.1:9");
+    assert_eq!(cfg.listen.api.to_string(), "0.0.0.0:8443");
+    assert_eq!(cfg.listen.admin.unwrap().to_string(), "127.0.0.1:9000");
+    assert!(!cfg.auth.required);
+    assert_eq!(cfg.mode, Mode::Enforce);
+    assert_eq!(cfg.admin.tokens.len(), 1);
+    assert_eq!(cfg.admin.tokens[0].sha256, shield_proxy::hash_key(token));
+    let data = t.0.join("shield-data");
+    assert!(cfg.history.url.contains(&*data.to_string_lossy()));
+    #[cfg(unix)]
+    {
+        assert_eq!(mode(&t.cfg()), 0o600);
+        assert_eq!(mode(&data), 0o700);
+    }
+
+    // Later runs keep the config; --upstream updates it.
+    let before = t.text();
+    t.ok(&["start", "--no-run"]);
+    assert_eq!(t.text(), before);
+    t.ok(&["start", "--upstream", "http://10.0.0.7:8000", "--no-run"]);
+    assert_eq!(t.load().upstream.url, "http://10.0.0.7:8000");
+    assert_eq!(
+        t.load().admin.tokens[0].sha256,
+        shield_proxy::hash_key(token)
+    );
+}
+
+#[test]
+fn start_without_upstream_or_detection_explains() {
+    let t = Tmp::new();
+    let o = t.run(&["start", "--no-run", "--detect-ports", "ollama:1"]);
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("shield start --upstream <URL>"), "{err}");
+    assert!(!t.cfg().exists());
+}
+
+#[test]
+fn config_flag_and_env_resolution() {
+    let t = Tmp::new();
+    // --config beats SHIELD_CONFIG
+    let other = t.0.join("other.yaml");
+    t.ok(&[
+        "start",
+        "--config",
+        &other.to_string_lossy(),
+        "--upstream",
+        "http://127.0.0.1:9",
+        "--no-run",
+    ]);
+    assert!(other.exists() && !t.cfg().exists());
+    // existing run path honours SHIELD_CONFIG
+    t.init();
+    let out = t.ok(&["--check"]);
+    assert!(out.contains("configuration OK"));
+    // top-level --config also applies to subcommands
+    t.ok(&[
+        "--config",
+        &other.to_string_lossy(),
+        "set",
+        "mode",
+        "shadow",
+    ]);
+    assert_eq!(Config::load(&other).unwrap().mode, Mode::Shadow);
+    assert_eq!(t.load().mode, Mode::Enforce);
+}
+
+#[test]
+fn set_input_output_mode_and_status() {
+    let t = Tmp::new();
+    t.init();
+    let status = t.ok(&["status"]);
+    for want in [
+        "input     block",
+        "output    custom",
+        "mode      enforce",
+        "alerts    none",
+    ] {
+        assert!(status.contains(want), "{want}: {status}");
+    }
+
+    let out = t.ok(&["set", "input", "alert"]);
+    assert!(
+        out.contains("input set to alert") && out.contains("restart"),
+        "{out}"
+    );
+    assert_eq!(t.load().inbound.action, InboundAction::Alert);
+    t.ok(&["set", "input", "off"]);
+    assert_eq!(t.load().inbound.action, InboundAction::Off);
+
+    for (v, action) in [
+        ("block", Some(DlpAction::Block)),
+        ("mask", Some(DlpAction::Redact)),
+        ("alert", Some(DlpAction::Alert)),
+        ("off", None),
+    ] {
+        t.ok(&["set", "output", v]);
+        let cfg = t.load();
+        assert_eq!(cfg.response_dlp.enabled, action.is_some(), "{v}");
+        if let Some(a) = action {
+            assert_eq!(cfg.response_dlp.pii.len(), 8);
+            assert!(cfg.response_dlp.pii.values().all(|x| *x == a));
+            assert_eq!(cfg.response_dlp.secrets, Some(a));
+            assert!(cfg.response_dlp.canary.is_some(), "canary kept");
+        }
+        let status = t.ok(&["status"]);
+        assert!(
+            status.contains(&format!("output    {v}\n")),
+            "{v}: {status}"
+        );
+    }
+
+    t.ok(&["set", "mode", "shadow"]);
+    assert_eq!(t.load().mode, Mode::Shadow);
+    t.ok(&["set", "upstream", "http://10.0.0.7:8000/"]);
+    let cfg = t.load();
+    assert_eq!(cfg.upstream.url, "http://10.0.0.7:8000");
+    // unrelated keys survive the rewrite; header comment kept
+    assert!(!cfg.auth.required);
+    assert_eq!(cfg.admin.tokens.len(), 1);
+    assert!(t.text().starts_with("# Generated by `shield start`"));
+    #[cfg(unix)]
+    assert_eq!(mode(&t.cfg()), 0o600);
+
+    let status = t.ok(&["status"]);
+    for want in [
+        "input     off",
+        "output    off",
+        "mode      shadow",
+        "upstream  http://10.0.0.7:8000",
+    ] {
+        assert!(status.contains(want), "{want}: {status}");
+    }
+}
+
+#[test]
+fn invalid_values_leave_file_untouched() {
+    let t = Tmp::new();
+    t.init();
+    let before = t.text();
+    for args in [
+        &["set", "input", "maybe"][..],
+        &["set", "output", "redact-all"],
+        &["set", "mode", "loud"],
+        &["set", "upstream", "ftp://x"],
+        &["set", "alert", "http://hooks.example.com/x"],
+        &["set", "alert", "https://127.0.0.1/x"],
+        &[
+            "set",
+            "alert",
+            "https://hooks.example.com/x",
+            "--min-severity",
+            "huge",
+        ],
+        &["unset", "alert", "https://nope.example/x"],
+    ] {
+        let o = t.run(args);
+        assert!(!o.status.success(), "{args:?} must fail");
+        assert_eq!(t.text(), before, "{args:?} must not touch the file");
+    }
+    let o = t.run(&["set", "alert", "http://hooks.example.com/x"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("https required") && err.contains("SHIELD_NOTIFY_ALLOW_HTTP=1"),
+        "{err}"
+    );
+    let o = t.run(&["set", "upstream", "ftp://x"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("upstream.url") && err.contains("unchanged"),
+        "{err}"
+    );
+}
+
+#[test]
+fn alert_set_unset_round_trip() {
+    let t = Tmp::new();
+    t.init();
+    let out = t.ok(&[
+        "set",
+        "alert",
+        "https://hooks.example.com/shield",
+        "--secret",
+        "s$cret",
+        "--min-severity",
+        "high",
+    ]);
+    assert!(out.contains("alert target added"), "{out}");
+    t.ok(&["set", "alert", "https://hooks.slack.com/services/T0/B0/xyz"]);
+    // same URL again updates instead of duplicating
+    t.ok(&[
+        "set",
+        "alert",
+        "https://hooks.example.com/shield",
+        "--min-severity",
+        "critical",
+    ]);
+    let cfg = t.load();
+    let ts = &cfg.notify.targets;
+    assert_eq!(ts.len(), 2);
+    assert_eq!(ts[0].url, "https://hooks.example.com/shield");
+    assert_eq!(ts[0].secret.as_deref(), Some("s$cret"));
+    assert_eq!(ts[0].min_severity, Some(shield_core::Severity::Critical));
+    assert_eq!(ts[0].effective_format(), NotifyFormat::Generic);
+    assert_eq!(ts[1].format, Some(NotifyFormat::Slack));
+    let status = t.ok(&["status"]);
+    assert!(
+        status.contains("hooks.slack.com") && status.contains("slack"),
+        "{status}"
+    );
+
+    t.ok(&["unset", "alert", "https://hooks.example.com/shield"]);
+    assert_eq!(t.load().notify.targets.len(), 1);
+    t.ok(&["set", "alert", "https://hooks.example.com/b"]);
+    t.ok(&["unset", "alert", "all"]);
+    assert!(t.load().notify.targets.is_empty());
+}
+
+/// Records each request (head, body) and answers 200.
+/// Received (path, body) pairs.
+type Received = Arc<Mutex<Vec<(String, String)>>>;
+
+fn receiver() -> (u16, Received) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let h = hits.clone();
+    std::thread::spawn(move || {
+        for mut s in l.incoming().flatten() {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = s.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..i]).to_ascii_lowercase();
+                    let cl = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if buf.len() >= i + 4 + cl {
+                        let body = String::from_utf8_lossy(&buf[i + 4..i + 4 + cl]).into_owned();
+                        h.lock().unwrap().push((head, body));
+                        break;
+                    }
+                }
+            }
+            let _ =
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    (port, hits)
+}
+
+#[test]
+fn test_alert_reports_per_target() {
+    let t = Tmp::new();
+    t.init();
+    let o = t.run(&["test", "alert"]);
+    assert!(!o.status.success(), "no targets -> failure");
+
+    let (port, hits) = receiver();
+    let env = [
+        ("SHIELD_NOTIFY_ALLOW_HTTP", "1"),
+        ("SHIELD_NOTIFY_ALLOWED_NETS", "127.0.0.0/8"),
+    ];
+    let url = format!("http://127.0.0.1:{port}/hook");
+    let o = t.run_env(&["set", "alert", &url, "--secret", "k"], &env);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+
+    let o = t.run_env(&["test", "alert"], &env);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        o.status.success(),
+        "{out}{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(out.contains(&format!("OK    {url} (HTTP 200)")), "{out}");
+    let hits = hits.lock().unwrap().clone();
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].0.contains("x-shield-event-type: system.test"));
+    assert!(hits[0].0.contains("x-shield-signature:"));
+    assert!(hits[0].1.contains("\"system.test\""));
+
+    // Without the env allowance the same vetting as the notifier refuses it.
+    let o = t.run(&["test", "alert"]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(!o.status.success());
+    assert!(
+        out.contains("FAIL") && out.contains("https required"),
+        "{out}"
+    );
+}

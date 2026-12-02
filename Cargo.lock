@@ -2333,6 +2333,7 @@ dependencies = [
  "rand 0.9.5",
  "reqwest",
  "serde_json",
+ "serde_yaml",
  "shield-admin",
  "shield-block",
  "shield-config",

@@ -7,6 +7,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod doctor;
 mod init;
+mod setup;
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -18,11 +19,17 @@ use shield_config::Config;
 use shield_core::{Registry, TracingSink};
 use tracing_subscriber::EnvFilter;
 #[derive(Debug, Parser)]
-#[command(name = "shield", version, about = "LLM Shield security reverse proxy")]
+#[command(
+    name = "shield",
+    version,
+    about = "LLM Shield security reverse proxy",
+    after_help = "Quick start:\n  shield start --upstream http://127.0.0.1:11434\n  shield set alert https://hooks.example.com/shield\n  shield set input block|alert|off\n  shield set output block|mask|alert|off\n  shield status"
+)]
 struct Cli {
-    /// Path to the YAML configuration file.
-    #[arg(short, long, default_value = "/etc/shield/shield.yaml")]
-    config: PathBuf,
+    /// Path to the YAML configuration file (default: $SHIELD_CONFIG,
+    /// /etc/shield/shield.yaml if it exists or as root, else ./shield.yaml).
+    #[arg(short, long)]
+    config: Option<PathBuf>,
     /// Validate the configuration and exit.
     #[arg(long)]
     check: bool,
@@ -38,9 +45,19 @@ struct Cli {
 
 #[derive(Debug, clap::Subcommand)]
 enum Command {
-    /// Generate a minimal config, API key, admin token and canary file.
+    /// Run Shield; on first run create a config for `--upstream` (or a detected local LLM).
+    Start(setup::StartArgs),
+    /// Change a setting: upstream, alert, input, output, mode.
+    Set(setup::SetArgs),
+    /// Remove a setting: alert <URL>|all.
+    Unset(setup::UnsetArgs),
+    /// One-screen summary of the configuration.
+    Status(setup::ConfigArg),
+    /// Send a test event to every alert target (`shield test alert`).
+    Test(setup::TestArgs),
+    /// Advanced: generate a config with API key, admin token and canary file.
     Init(init::InitArgs),
-    /// Check configuration, upstream, permissions; optionally self-test a running Shield.
+    /// Advanced: check configuration, upstream, permissions; optionally self-test a running Shield.
     Doctor(doctor::DoctorArgs),
 }
 
@@ -165,11 +182,34 @@ async fn shutdown_signal() {
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
-    match cli.command {
+    let config_path = match cli.command {
         Some(Command::Init(args)) => return init::run(args),
-        Some(Command::Doctor(args)) => std::process::exit(doctor::run(args)?),
-        None => {}
-    }
+        Some(Command::Doctor(mut args)) => {
+            args.config = Some(setup::resolve_config_path(
+                args.config.as_deref().or(cli.config.as_deref()),
+            ));
+            std::process::exit(doctor::run(args)?)
+        }
+        Some(Command::Set(args)) => return setup::set(args),
+        Some(Command::Unset(args)) => return setup::unset(args),
+        Some(Command::Status(mut args)) => {
+            args.config = args.config.or(cli.config);
+            return setup::status(args);
+        }
+        Some(Command::Test(mut args)) => {
+            args.cfg.config = args.cfg.config.or(cli.config);
+            std::process::exit(setup::test(args)?)
+        }
+        Some(Command::Start(mut args)) => {
+            args.config = args.config.or(cli.config);
+            let Some((path, config)) = setup::start(args)? else {
+                return Ok(());
+            };
+            init_tracing(cli.log_format);
+            return serve(&path, config);
+        }
+        None => setup::resolve_config_path(cli.config.as_deref()),
+    };
 
     if cli.hash_key {
         let mut key = String::new();
@@ -183,12 +223,16 @@ fn main() -> anyhow::Result<()> {
 
     init_tracing(cli.log_format);
     let config =
-        Config::load(&cli.config).with_context(|| format!("loading {}", cli.config.display()))?;
+        Config::load(&config_path).with_context(|| format!("loading {}", config_path.display()))?;
     if cli.check {
         println!("configuration OK");
         return Ok(());
     }
+    serve(&config_path, config)
+}
 
+fn serve(path: &std::path::Path, config: Config) -> anyhow::Result<()> {
+    tracing::info!(config = %path.display(), "configuration loaded");
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
