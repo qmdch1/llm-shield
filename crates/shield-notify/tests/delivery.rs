@@ -95,6 +95,7 @@ fn notify_cfg(targets: Vec<NotifyTarget>, dedup: u64) -> NotifyConfig {
         dedup_window_s: dedup,
         node: Some("n1".into()),
         targets,
+        admin_base_url: None,
     }
 }
 

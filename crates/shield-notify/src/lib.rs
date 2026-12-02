@@ -836,6 +836,9 @@ pub async fn spawn_with(
     // Config targets get the same SSRF policy as runtime-added ones. A name
     // that does not resolve yet is only a warning (send-time checks still
     // apply); one that resolves to a disallowed address is fatal.
+    // DNS checks share one startup budget so unreachable resolvers cannot
+    // stall startup; a target not vetted in time is checked at send time.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
     for t in &cfg.targets {
         if let Err(e) = validate_target_url(&t.url, &opts.url_policy) {
             return Err(HistoryError::Config(format!(
@@ -843,7 +846,13 @@ pub async fn spawn_with(
                 t.url
             )));
         }
-        match vet_target_url(&t.url, &opts.url_policy, opts.lookup.as_ref()).await {
+        let vetted = tokio::time::timeout_at(
+            deadline,
+            vet_target_url(&t.url, &opts.url_policy, opts.lookup.as_ref()),
+        )
+        .await
+        .unwrap_or_else(|_| Err(VetError::Unresolved("startup DNS check timed out".into())));
+        match vetted {
             Ok(()) => {}
             Err(VetError::Unresolved(e)) => {
                 tracing::warn!(url = %t.url, error = %e, "notify target does not resolve at startup");

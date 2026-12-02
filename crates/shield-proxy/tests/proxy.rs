@@ -613,3 +613,60 @@ async fn xff_honoured_from_trusted_proxy() {
     assert_eq!(evs[0].source.client_ip.to_string(), "7.7.7.7");
     assert_eq!(evs[0].source.user_id.as_deref(), Some("kim"));
 }
+
+/// Blocks only unauthenticated traffic from an IP, like an auto-block
+/// "anon from this IP" entry earned by probes from a shared NAT address.
+#[derive(Default)]
+struct AnonOnlyBlockList;
+
+#[async_trait::async_trait]
+impl shield_core::BlockList for AnonOnlyBlockList {
+    async fn is_blocked(&self, source: &shield_core::Source) -> Option<shield_core::BlockInfo> {
+        (source.key_id.is_none() && source.user_id.is_none()).then_some(shield_core::BlockInfo {
+            target: shield_core::Principal::Ip(source.client_ip),
+            level: 1,
+            until: None,
+            strike_count: 3,
+        })
+    }
+    async fn record_violation(
+        &self,
+        _v: &shield_core::Violation,
+    ) -> Option<shield_core::BlockInfo> {
+        None
+    }
+    async fn record_auth_failure(
+        &self,
+        _source: &shield_core::Source,
+    ) -> Option<shield_core::BlockInfo> {
+        None
+    }
+}
+
+#[tokio::test]
+async fn anon_ip_block_does_not_lock_out_valid_key() {
+    let s = start(no_tweak, |r| r.with_blocklist(Arc::new(AnonOnlyBlockList))).await;
+    // valid key on the same IP still works
+    let resp = s.chat(chat_body("hi", false)).await;
+    assert_eq!(resp.status(), 200);
+    // unauthenticated request from that IP is refused before anything else
+    let resp = s
+        .client
+        .post(format!("{}/v1/chat/completions", s.url))
+        .json(&chat_body("hi", false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+    // a bogus token does not get past auth either
+    let resp = s
+        .client
+        .post(format!("{}/v1/chat/completions", s.url))
+        .bearer_auth("not-a-real-key")
+        .json(&chat_body("hi", false))
+        .send()
+        .await
+        .unwrap();
+    assert!(matches!(resp.status().as_u16(), 401 | 403));
+    assert_eq!(s.mock.hits(), 1);
+}

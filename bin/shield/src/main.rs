@@ -43,13 +43,24 @@ struct Services {
 /// Assembles all extension points. The history sink is registered first so
 /// every event reaches the outbox before other sinks run.
 async fn build_registry(cfg: &Config) -> anyhow::Result<(Registry, Services)> {
-    let (history_sink, history) = shield_history::start(&cfg.history)
+    let history_opts = shield_history::HistoryOptions {
+        queue_capacity: cfg.history.queue_size,
+        node: cfg.notify.node.clone().unwrap_or_else(|| "shield".into()),
+        admin_base_url: cfg.notify.admin_base_url.clone(),
+        trusted_proxies: cfg.auto_block.trusted_proxies.clone(),
+        ..Default::default()
+    };
+    let (history_sink, history) = shield_history::start_with(&cfg.history, history_opts)
         .await
         .context("starting history store")?;
 
-    let auto_block = Arc::new(shield_block::AutoBlock::new(
+    let auto_block = Arc::new(shield_block::AutoBlock::with_options(
         &cfg.auto_block,
         Some(history_sink.clone()),
+        shield_block::AutoBlockOptions {
+            strike_threshold: cfg.auto_block.strike_threshold,
+            ..Default::default()
+        },
     ));
     let restored = auto_block.restore().await.context("restoring blocks")?;
     if restored > 0 {
@@ -67,17 +78,30 @@ async fn build_registry(cfg: &Config) -> anyhow::Result<(Registry, Services)> {
         .with_sink(Arc::new(TracingSink));
     let registry = shield_dlp::register(registry, &cfg.response_dlp)?;
 
-    // Admin tokens are not part of the config schema yet; read from env.
-    let admin = cfg.listen.admin.map(|_| {
-        let mut state = shield_admin::AdminState::new(history_sink)
-            .with_blocks(auto_block)
-            .with_notifier(notify.notifier().clone());
-        match std::env::var("SHIELD_ADMIN_TOKEN") {
-            Ok(token) if !token.is_empty() => state = state.with_token("admin", token),
-            _ => tracing::warn!("SHIELD_ADMIN_TOKEN is not set; admin API refuses all requests"),
+    // Admin tokens come from `admin.tokens` (SHA-256 hashes); the
+    // SHIELD_ADMIN_TOKEN environment variable is still accepted.
+    let admin = match cfg.listen.admin {
+        None => None,
+        Some(_) => {
+            let mut state = shield_admin::AdminState::new(history_sink)
+                .with_blocks(auto_block)
+                .with_notifier(notify.notifier().clone())
+                .with_hashed_tokens(
+                    cfg.admin
+                        .tokens
+                        .iter()
+                        .map(|t| (t.id.clone(), t.sha256.clone())),
+                )
+                .map_err(|e| anyhow::anyhow!("admin.tokens: {e}"))?;
+            if let Ok(token) = std::env::var("SHIELD_ADMIN_TOKEN") {
+                state = state.with_token("env", token);
+            }
+            if cfg.admin.tokens.is_empty() && std::env::var("SHIELD_ADMIN_TOKEN").is_err() {
+                tracing::warn!("no admin tokens configured; admin API refuses all requests");
+            }
+            Some(state)
         }
-        state
-    });
+    };
 
     Ok((
         registry,
@@ -190,7 +214,16 @@ async fn run(config: Config) -> anyhow::Result<()> {
     if let Some(t) = admin_task {
         let _ = t.await;
     }
-    services.notify.shutdown().await;
+    // Pending deliveries stay in the outbox and resume on the next start.
+    if tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        services.notify.shutdown(),
+    )
+    .await
+    .is_err()
+    {
+        tracing::warn!("notifier did not stop within 5s; pending deliveries remain queued");
+    }
     services.history.shutdown().await;
     result?;
     tracing::info!("stopped");

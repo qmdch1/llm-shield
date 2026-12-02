@@ -66,7 +66,9 @@ Registry::new()
 
 ## 아직 안 된 것
 
-- 토큰 쿼터(`inbound.quota`), 정확한 토큰 수 계산(현재 입력 토큰은 글자 수 기반 추정)
-- mTLS(`tls.client_ca`), JWT, hot reload, 관리 API, Prometheus
-- tool-call 인자 검사(스트리밍 `tool_calls` delta는 검사 없이 통과)
-- 이미지 등 텍스트가 아닌 content part는 거부
+- Egress forward proxy(v1), nftables 연동(`auto_block.kernel_drop`), PostgreSQL 드라이버
+- mTLS(`tls.client_ca`), JWT, hot reload, Prometheus 형식 지표(현재 `/admin/metrics`는 JSON)
+- 정확한 토큰 수 계산(입력 토큰은 글자 수 기반 추정, 쿼터는 업스트림 `usage`로 보정)
+- 이미지 등 텍스트가 아닌 content part는 거부(D25 매직 바이트 검증은 허용 시 적용할 규칙으로 문서화)
+
+2026-12 점검에서 확인된 부분 구현·누락 항목과 조치 내용은 [05. 방어 기법](05-defense-techniques.md)의 "구현 점검" 절을 참고하세요.

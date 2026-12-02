@@ -207,12 +207,21 @@ async fn handle_inner(
         .await;
         return Err(ApiError::blocked());
     }
-    if state
-        .registry()
-        .blocklist
-        .is_blocked(&source)
-        .await
-        .is_some()
+    // A request that presents a bearer token is checked after
+    // authentication (step 6), with its identity, so blocks earned by
+    // unauthenticated traffic from a shared IP (NAT, proxy) never lock out
+    // valid keys. A bogus token still ends in 401 at step 5.
+    let presents_token = req
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .is_some();
+    if !presents_token
+        && state
+            .registry()
+            .blocklist
+            .is_blocked(&source)
+            .await
+            .is_some()
     {
         return Err(ApiError::blocked());
     }
@@ -311,7 +320,7 @@ async fn handle_inner(
     cx.source = source.clone();
 
     // 6. Block list with identity.
-    if (source.key_id.is_some() || source.user_id.is_some())
+    if (presents_token || source.key_id.is_some() || source.user_id.is_some())
         && state
             .registry()
             .blocklist
