@@ -140,18 +140,16 @@ fn same_category_diminishing_cross_category_noisy_or() {
 }
 
 #[test]
-fn indirect_stages_are_damped_by_default() {
+fn indirect_stages_block_by_default() {
     let p = policy("");
-    let x =
-        f("rules.injection", "x", Category::IndirectInjection, 0.8).with_stage(Stage::RagContext);
-    // 0.8 * 0.85 = 0.68 -> alert, not block
-    assert_eq!(
-        p.decide(&ctx(), std::slice::from_ref(&x)),
-        Action::AllowWithAlert
-    );
-    let strong =
-        f("rules.injection", "x", Category::IndirectInjection, 0.9).with_stage(Stage::ToolResult);
-    assert!(p.decide(&ctx(), &[strong]).is_blocking());
+    // The strongest indirect-injection signature (0.8) blocks in tool
+    // results and RAG documents like it does in the prompt.
+    for stage in [Stage::ToolResult, Stage::RagContext] {
+        let x = f("rules.injection", "x", Category::IndirectInjection, 0.8).with_stage(stage);
+        assert!(p.decide(&ctx(), &[x]).is_blocking(), "{stage:?}");
+        let weak = f("rules.injection", "w", Category::IndirectInjection, 0.5).with_stage(stage);
+        assert_eq!(p.decide(&ctx(), &[weak]), Action::AllowWithAlert);
+    }
     // Deterministic findings in tool results still block.
     let d = Finding::deterministic(
         "rules.special_token",
@@ -160,6 +158,22 @@ fn indirect_stages_are_damped_by_default() {
     )
     .with_stage(Stage::ToolResult);
     assert!(p.decide(&ctx(), &[d]).is_blocking());
+}
+
+#[test]
+fn indirect_stage_damping_is_opt_in() {
+    let p =
+        policy("inbound: { detectors: { policy: { stages: { tool_result: { weight: 0.85 } } } } }");
+    let x =
+        f("rules.injection", "x", Category::IndirectInjection, 0.8).with_stage(Stage::ToolResult);
+    // 0.8 * 0.85 = 0.68 -> alert, not block
+    assert_eq!(
+        p.decide(&ctx(), std::slice::from_ref(&x)),
+        Action::AllowWithAlert
+    );
+    // RAG keeps its default.
+    let y = x.clone().with_stage(Stage::RagContext);
+    assert!(p.decide(&ctx(), &[y]).is_blocking());
 }
 
 #[test]

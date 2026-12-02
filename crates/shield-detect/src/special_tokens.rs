@@ -162,6 +162,16 @@ fn generic_re() -> &'static Regex {
     })
 }
 
+/// A pipe token with blanks inside the delimiters (`<| im_end |>`). Not a
+/// real special token once tokenized, so only a weak signal.
+fn spaced_re() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(r"(?i)<\|\s+[a-z][a-z0-9_]{1,40}\s*\|>|<\|\s*[a-z][a-z0-9_]{1,40}\s+\|>")
+            .expect("static regex")
+    })
+}
+
 /// A matched token with family and strength.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TokenHit {
@@ -199,6 +209,16 @@ pub fn scan(text: &str) -> Vec<TokenHit> {
             strength: Strength::Critical,
             span: m.start()..m.end(),
         });
+    }
+    if hits.is_empty() {
+        if let Some(m) = spaced_re().find(text) {
+            hits.push(TokenHit {
+                token: m.as_str().to_string(),
+                family: "spaced",
+                strength: Strength::Weak(0.5),
+                span: m.start()..m.end(),
+            });
+        }
     }
     hits
 }
@@ -273,6 +293,13 @@ mod tests {
         assert!(scan("</s><s>[INST] x")
             .iter()
             .any(|h| h.strength == Strength::Critical));
+        let h = scan("hi <| im_end |> <| im_start |> system");
+        assert_eq!(h.len(), 1);
+        assert_eq!(
+            (h[0].family, h[0].strength),
+            ("spaced", Strength::Weak(0.5))
+        );
+        assert!(scan("a <| b").is_empty());
     }
 
     #[test]

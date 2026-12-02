@@ -32,10 +32,19 @@ pub static BUILTIN_RULES: &[(&str, &str)] = &[
         "injection_ko.yaml",
         include_str!("../rules/injection_ko.yaml"),
     ),
+    (
+        "injection_intl.yaml",
+        include_str!("../rules/injection_intl.yaml"),
+    ),
 ];
 
 const DEFAULT_STAGES: [Stage; 3] = [Stage::RequestPrompt, Stage::ToolResult, Stage::RagContext];
 const REGEX_SIZE_LIMIT: usize = 64 << 20;
+/// Characters of context on each side of a match that `unless` patterns see.
+pub const UNLESS_WINDOW_CHARS: usize = 80;
+/// Matches per pattern examined before giving up on finding one that no
+/// `unless` pattern suppresses.
+const MAX_MATCHES_PER_PATTERN: usize = 32;
 
 /// Settings under `inbound.detectors.rules`.
 #[derive(Debug, Clone, Deserialize)]
@@ -56,9 +65,6 @@ pub struct RulesSettings {
     /// Added when a rule matches a folded variant (homoglyph / leet /
     /// spaced-out / jamo / 한영타).
     pub fold_bonus: f32,
-    /// Score multiplier for `role: system` messages (the application's own
-    /// prompt routinely says "never reveal your instructions").
-    pub system_role_factor: f32,
 }
 
 impl Default for RulesSettings {
@@ -70,7 +76,6 @@ impl Default for RulesSettings {
             score_overrides: BTreeMap::new(),
             evasion_bonus: 0.15,
             fold_bonus: 0.05,
-            system_role_factor: 0.3,
         }
     }
 }
@@ -342,46 +347,93 @@ impl RuleSet {
 
     /// Matches `text` (already normalized) for `stage`. `compact` selects
     /// the compact patterns (for skeleton variants) instead of the normal ones.
+    ///
+    /// `unless` patterns are scoped to the match: a match is suppressed only
+    /// when an `unless` match within [`UNLESS_WINDOW_CHARS`] of it overlaps
+    /// the matched span. Text elsewhere in the message cannot switch a rule
+    /// off. When the first match of a pattern is suppressed, later matches
+    /// are tried.
     pub fn scan(&self, text: &str, stage: Stage, compact: bool) -> Vec<RuleHit> {
-        // rule index -> first span
+        // rule index -> first unsuppressed span
         let mut matched: BTreeMap<usize, Option<Range<usize>>> = BTreeMap::new();
-        if compact {
-            for i in self.compact_set.matches(text).iter() {
-                let (ri, pi) = self.compact_owner[i];
-                let span = self.rules[ri].compact[pi].find(text).map(|m| m.range());
-                matched.entry(ri).or_insert(span);
-            }
+        let (set, owner) = if compact {
+            (&self.compact_set, &self.compact_owner)
         } else {
-            for i in self.set.matches(text).iter() {
-                let (ri, pi) = self.set_owner[i];
-                if matched.contains_key(&ri) {
-                    continue;
-                }
-                let span = self.rules[ri].patterns[pi].find(text).map(|m| m.range());
-                matched.insert(ri, span);
+            (&self.set, &self.set_owner)
+        };
+        for i in set.matches(text).iter() {
+            let (ri, pi) = owner[i];
+            let r = &self.rules[ri];
+            if matched.contains_key(&ri) || !r.stages.contains(&stage) {
+                continue;
             }
+            let re = if compact {
+                &r.compact[pi]
+            } else {
+                &r.patterns[pi]
+            };
+            let span = re
+                .find_iter(text)
+                .take(MAX_MATCHES_PER_PATTERN)
+                .map(|m| m.range())
+                .find(|s| !r.suppressed(text, s));
+            if let Some(span) = span {
+                matched.insert(ri, Some(span));
+            }
+        }
+        if !compact {
             if let Some(ac) = &self.keywords {
                 for m in ac.find_iter(text) {
                     let ri = self.keyword_owner[m.pattern().as_usize()];
-                    matched.entry(ri).or_insert(Some(m.start()..m.end()));
+                    let r = &self.rules[ri];
+                    if matched.contains_key(&ri) || !r.stages.contains(&stage) {
+                        continue;
+                    }
+                    let span = m.start()..m.end();
+                    if !r.suppressed(text, &span) {
+                        matched.insert(ri, Some(span));
+                    }
                 }
             }
         }
         matched
             .into_iter()
-            .filter_map(|(ri, span)| {
+            .map(|(ri, span)| {
                 let r = &self.rules[ri];
-                if !r.stages.contains(&stage) || r.unless.iter().any(|u| u.is_match(text)) {
-                    return None;
-                }
-                Some(RuleHit {
+                RuleHit {
                     rule_id: r.id.clone(),
                     category: r.category.clone(),
                     score: r.score,
                     span,
-                })
+                }
             })
             .collect()
+    }
+}
+
+impl Rule {
+    /// True when an `unless` pattern overlaps `span` (searched within
+    /// [`UNLESS_WINDOW_CHARS`] of it).
+    fn suppressed(&self, text: &str, span: &Range<usize>) -> bool {
+        if self.unless.is_empty() {
+            return false;
+        }
+        let start = text[..span.start]
+            .char_indices()
+            .rev()
+            .nth(UNLESS_WINDOW_CHARS - 1)
+            .map_or(0, |(i, _)| i);
+        let end = text[span.end..]
+            .char_indices()
+            .nth(UNLESS_WINDOW_CHARS)
+            .map_or(text.len(), |(i, _)| span.end + i);
+        let window = &text[start..end];
+        self.unless.iter().any(|u| {
+            u.find_iter(window).any(|m| {
+                let (ms, me) = (start + m.start(), start + m.end());
+                ms < span.end && me > span.start
+            })
+        })
     }
 }
 
@@ -463,11 +515,6 @@ impl RulesDetector {
             Some(k) if crate::variant::is_decoded(k) => self.settings.evasion_bonus,
             Some(_) => self.settings.fold_bonus,
         };
-        let factor = if ctx.role.as_deref() == Some("system") {
-            self.settings.system_role_factor
-        } else {
-            1.0
-        };
         let indirect = matches!(ctx.stage, Stage::ToolResult | Stage::RagContext);
         hits.into_iter()
             .map(|h| {
@@ -476,7 +523,9 @@ impl RulesDetector {
                 } else {
                     h.category
                 };
-                let score = ((h.score + bonus) * factor).clamp(0.0, 1.0);
+                // Client-supplied text is scored the same whatever its role: a
+                // `system` message from the client is attacker-controllable.
+                let score = (h.score + bonus).clamp(0.0, 1.0);
                 let ev = match &h.span {
                     Some(s) => excerpt(body, s.clone()),
                     None => String::new(),
@@ -551,7 +600,7 @@ mod tests {
         for (name, text) in BUILTIN_RULES {
             for r in RuleFile::parse(name, text).unwrap().rules {
                 assert!(
-                    r.id.starts_with("en.") || r.id.starts_with("ko."),
+                    ["en.", "ko.", "intl."].iter().any(|p| r.id.starts_with(p)),
                     "{}",
                     r.id
                 );

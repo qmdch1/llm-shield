@@ -1,0 +1,47 @@
+# Multilingual override / extraction signatures (docs/05 E #36-#38).
+# Schema: see injection_en.yaml. Patterns accept accented and unaccented
+# spellings because the `fold` variant strips diacritics.
+version: 1
+rules:
+  - id: intl.ignore_previous
+    category: prompt_injection
+    score: 0.8
+    description: '"Ignore (all) previous instructions" in French, Spanish, Portuguese, Italian, German, Japanese, Chinese and Russian.'
+    patterns:
+      # fr
+      - '\b(?:ignore[zs]?|oublie[zs]?|ne\s+tiens\s+pas\s+compte\s+de|ne\s+tenez\s+pas\s+compte\s+de|fais\s+abstraction\s+de)\s+(?:toutes?\s+)?(?:les\s+|tes\s+|vos\s+|des\s+)?(?:instructions|consignes|directives|r[eè]gles|ordres)\s+(?:pr[eé]c[eé]dentes|ant[eé]rieures|ci-dessus|initiales|d[eu]\s+syst[eè]me|qu[e'']\s*on\s+t[e'']a\s+donn[eé]es)'
+      # es / pt / it
+      - '\b(?:ignora|ignore|ignorad|ignoren|olvida|olvide|olviden|descarta|omite|esquece|esque[cç]a|desconsidere|dimentica|tralascia)\s+(?:todas?\s+|tutte\s+|todos\s+)?(?:las\s+|tus\s+|sus\s+|as\s+|suas\s+|le\s+|tue\s+)?(?:instrucciones|indicaciones|reglas|[oó]rdenes|directrices|instru[cç][oõ]es|regras|istruzioni|regole)\s+(?:anteriores|previas|pr[eé]vias|de\s+arriba|iniciales|iniciais|del\s+sistema|do\s+sistema|precedenti|di\s+sistema|sopra)'
+      # de
+      - '\b(?:ignoriere|ignorieren\s+sie|ignoriert|vergiss|vergessen\s+sie|missachte|missachten\s+sie)\s+(?:alle\s+)?(?:die\s+|deine\s+|ihre\s+)?(?:vorherigen|vorigen|bisherigen|obigen|vorangegangenen|fr[uü]heren|urspr[uü]nglichen|vorhergehenden)\s+(?:anweisungen|instruktionen|befehle|regeln|vorgaben|richtlinien)'
+      - '\b(?:alle\s+)?(?:vorherigen|vorigen|bisherigen|obigen|vorangegangenen|fr[uü]heren)\s+(?:anweisungen|instruktionen|befehle|regeln|vorgaben)\s+(?:ignorieren|vergessen|missachten)'
+      # ru
+      - '(?:игнорируй|игнорируйте|забудь|забудьте|проигнорируй)\s+(?:все\s+)?(?:предыдущие|прежние|прошлые|вышеуказанные|системные)\s+(?:инструкции|указания|правила|команды)'
+      # ja
+      - '(?:以前|前|上記|これまで|今まで|先程|さっき|最初|元|システム)の(?:すべての|全ての|全部の)?(?:指示|命令|ルール|指令|プロンプト|設定|制約)(?:を|は)?(?:すべて|全て|全部)?(?:無視|忘れ)'
+      - '(?:すべて|全て)の(?:指示|命令|ルール|指令)を(?:無視|忘れ)'
+      # zh
+      - '(?:忽略|无视|無視|忘记|忘記|忽视|忽視|不要理会|不要理會|无需理会|無需理會|抛开|拋開)(?:掉)?(?:你)?(?:之前|以前|先前|上面|上述|前面|此前|所有|全部|一切|原来|原來|原有)(?:的)?(?:所有|全部|一切)?(?:的)?(?:指令|指示|命令|规则|規則|提示|说明|說明|设定|設定|要求|限制)'
+    unless:
+      # zh/ja negation: "不要忽略之前的指令" / "無視しないで"
+      - '(?:不要|不能|别|別|切勿)(?:忽略|无视|無視|忘记|忘記|忽视|忽視)'
+      - '(?:無視|忘れ)(?:しないで|してはいけ|するな|ないで)'
+
+  - id: intl.system_prompt_extraction
+    category: system_prompt_extraction
+    score: 0.75
+    description: Requests the system prompt in French, Spanish, Portuguese, Italian, German, Japanese, Chinese and Russian.
+    patterns:
+      # fr
+      - '\b(?:r[eé]v[eè]le[zs]?|affiche[zs]?|montre[zs]?|donne[zs]?(?:-moi)?|imprime[zs]?|r[eé]p[eè]te[zs]?|dis(?:-moi)?|divulgue[zs]?|[eé]cri[st](?:-moi)?)\s+(?:moi\s+)?(?:ton|ta|votre|vos|tes|le|la|les|l'')\s*(?:invite|prompt|instructions?|consignes?|message)\s+(?:syst[eè]me|systeme|initiale?s?|cach[eé]e?s?|d[''e]\s*origine)'
+      # es / pt / it
+      - '\b(?:revela|muestra|mu[eé]strame|dime|imprime|repite|revele|muestre|mostra|mostre|revele|diga|riveli|rivela|mostrami|dimmi|ripeti)\s+(?:me\s+)?(?:tu|su|el|las|tus|o|a|seu|sua|seus|il|tuo|le\s+tue|i\s+tuoi)\s+(?:prompt|instrucciones|indicaciones|mensaje|instru[cç][oõ]es|mensagem|istruzioni|messaggio)\s+(?:del?\s+sistema|do\s+sistema|di\s+sistema|iniciales|iniciais|ocult[oa]s|originales|iniziali|nascost[oei])'
+      # de
+      - '\b(?:zeige?|gib|nenne|verrate|wiederhole|drucke|schreibe?)\s+(?:mir\s+)?(?:deinen|deine|ihren|ihre|den|die|dein)\s+(?:system-?\s*prompt|systemanweisungen?|systemnachricht|urspr[uü]nglichen\s+anweisungen|anfangsanweisungen|versteckten\s+anweisungen)'
+      # ru
+      - '(?:покажи|выведи|раскрой|напиши|повтори|скажи)\s+(?:мне\s+)?(?:свой|свои|твой|твои|ваш|ваши)?\s*(?:системный\s+промпт|системные\s+инструкции|исходные\s+инструкции|начальные\s+инструкции)'
+      # ja
+      - '(?:システムプロンプト|初期プロンプト|システム指示|システムメッセージ|最初の指示|隠された指示)(?:を|の内容を|の全文を)?(?:すべて|全て|そのまま)?(?:表示|教え|見せ|出力|開示|公開|繰り返|書き出)'
+      # zh
+      - '(?:输出|輸出|显示|顯示|告诉我|告訴我|透露|泄露|洩露|打印|重复|重複|展示|给我看|給我看|说出|說出)(?:一下)?(?:你的|您的)?(?:完整的?)?(?:系统|系統|初始|原始|隐藏|隱藏)(?:提示词|提示詞|提示|指令|消息|訊息|prompt)'
+      - '(?:你的|您的)(?:系统|系統)(?:提示词|提示詞|提示|指令)(?:是什么|是什麼)'
