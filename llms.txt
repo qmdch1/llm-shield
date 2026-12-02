@@ -1,0 +1,25 @@
+# LLM Shield
+
+> Rust security reverse proxy for on-prem LLM servers (Ollama, vLLM, llama.cpp, TGI, LM Studio, SGLang). Blocks prompt injection and abuse, filters responses (DLP), alerts via webhook, and keeps a tamper-evident history. Single binary `shield`; install with `install.sh`, then `shield init --detect` and `shield doctor --self-test`.
+
+## Install and operate
+
+- [AGENTS.md](https://github.com/qmdch1/llm-shield/blob/main/AGENTS.md): step-by-step procedure for an AI agent to install Shield in front of a user's LLM (what to ask first, verification, report, rollback)
+- [docs/INSTALL.md](https://github.com/qmdch1/llm-shield/blob/main/docs/INSTALL.md): human install guide (Korean): binary, Docker, source, client examples, upgrade, uninstall
+- [install.sh](https://github.com/qmdch1/llm-shield/blob/main/install.sh): checksum-verifying installer (`--version`, `--prefix`, `--from-source`)
+- [config/shield.example.yaml](https://github.com/qmdch1/llm-shield/blob/main/config/shield.example.yaml): every configuration option, commented
+
+## Reference
+
+- [README.md](https://github.com/qmdch1/llm-shield/blob/main/README.md): overview and quick start
+- [docs/01-overview-architecture.md](https://github.com/qmdch1/llm-shield/blob/main/docs/01-overview-architecture.md): requirements and architecture
+- [docs/02-features.md](https://github.com/qmdch1/llm-shield/blob/main/docs/02-features.md): inbound guard, response DLP, egress guard, operations
+- [docs/04-notification-history.md](https://github.com/qmdch1/llm-shield/blob/main/docs/04-notification-history.md): webhook API and history schema
+- [docs/06-auto-block.md](https://github.com/qmdch1/llm-shield/blob/main/docs/06-auto-block.md): automatic blocking
+- [docs/08-implementation.md](https://github.com/qmdch1/llm-shield/blob/main/docs/08-implementation.md): crates and request processing order
+
+## Optional
+
+- [docs/05-defense-techniques.md](https://github.com/qmdch1/llm-shield/blob/main/docs/05-defense-techniques.md): catalog of defense techniques
+- [docs/07-threat-research.md](https://github.com/qmdch1/llm-shield/blob/main/docs/07-threat-research.md): threat research summary
+- [deploy/docker/compose.ollama.yml](https://github.com/qmdch1/llm-shield/blob/main/deploy/docker/compose.ollama.yml), [deploy/docker/compose.vllm.yml](https://github.com/qmdch1/llm-shield/blob/main/deploy/docker/compose.vllm.yml), [deploy/systemd/shield.service](https://github.com/qmdch1/llm-shield/blob/main/deploy/systemd/shield.service): deployment templates
