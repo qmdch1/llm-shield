@@ -1,0 +1,729 @@
+//! `shield init`: generates a minimal, validated configuration, secrets and
+//! (optionally) a systemd unit, non-interactively.
+
+use std::fs;
+use std::io::Write as _;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use anyhow::{bail, Context};
+use rand::RngCore;
+use serde_json::json;
+use shield_config::Config;
+
+const UNIT_TEMPLATE: &str = include_str!("../../../deploy/systemd/shield.service");
+const SYSTEMD_PATH: &str = "/etc/systemd/system/shield.service";
+
+#[derive(Debug, clap::Args)]
+pub struct InitArgs {
+    /// Upstream LLM server base URL, e.g. http://127.0.0.1:11434.
+    #[arg(long, conflicts_with = "detect")]
+    pub upstream: Option<String>,
+    /// Probe localhost for a known LLM server (Ollama, vLLM, llama.cpp, TGI, LM Studio, SGLang).
+    #[arg(long)]
+    pub detect: bool,
+    /// Override the probed endpoints as `kind:port,...` (for tests).
+    #[arg(long, hide = true, value_delimiter = ',')]
+    pub detect_ports: Vec<String>,
+    /// Address Shield listens on for clients.
+    #[arg(long, default_value = "0.0.0.0:8443")]
+    pub listen: SocketAddr,
+    /// Admin API address (keep it on loopback).
+    #[arg(long, default_value = "127.0.0.1:9000")]
+    pub admin: SocketAddr,
+    /// Config output path (default: /etc/shield/shield.yaml as root, else ./shield.yaml).
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    /// Data directory (default: /var/lib/shield as root, else ./shield-data).
+    #[arg(long)]
+    pub data_dir: Option<PathBuf>,
+    /// Shadow mode: detect and record, never block.
+    #[arg(long)]
+    pub shadow: bool,
+    /// Webhook URL that receives block notifications.
+    #[arg(long)]
+    pub webhook: Option<String>,
+    /// HMAC secret for the webhook.
+    #[arg(long, requires = "webhook")]
+    pub webhook_secret: Option<String>,
+    /// TLS certificate (PEM). Requires --tls-key.
+    #[arg(long, requires = "tls_key")]
+    pub tls_cert: Option<PathBuf>,
+    /// TLS private key (PEM). Requires --tls-cert.
+    #[arg(long, requires = "tls_cert")]
+    pub tls_key: Option<PathBuf>,
+    /// Overwrite existing files.
+    #[arg(long)]
+    pub force: bool,
+    /// Install the systemd unit (root) or print it.
+    #[arg(long)]
+    pub systemd: bool,
+    /// Machine-readable summary on stdout.
+    #[arg(long)]
+    pub json: bool,
+    /// Print the config to stdout and write nothing (dry run).
+    #[arg(long)]
+    pub print: bool,
+}
+
+// ---------------------------------------------------------------- detection
+
+struct Probe {
+    kind: &'static str,
+    port: u16,
+    path: &'static str,
+    /// Substring the body must contain ("" = any 2xx).
+    expect: &'static str,
+}
+
+const PROBES: &[Probe] = &[
+    Probe {
+        kind: "ollama",
+        port: 11434,
+        path: "/api/version",
+        expect: "version",
+    },
+    Probe {
+        kind: "vllm",
+        port: 8000,
+        path: "/v1/models",
+        expect: "data",
+    },
+    Probe {
+        kind: "llama.cpp",
+        port: 8080,
+        path: "/props",
+        expect: "",
+    },
+    Probe {
+        kind: "tgi",
+        port: 8080,
+        path: "/info",
+        expect: "model_id",
+    },
+    Probe {
+        kind: "llama.cpp",
+        port: 8080,
+        path: "/health",
+        expect: "",
+    },
+    Probe {
+        kind: "tgi",
+        port: 3000,
+        path: "/info",
+        expect: "model_id",
+    },
+    Probe {
+        kind: "lmstudio",
+        port: 1234,
+        path: "/v1/models",
+        expect: "data",
+    },
+    Probe {
+        kind: "sglang",
+        port: 30000,
+        path: "/v1/models",
+        expect: "data",
+    },
+];
+
+#[derive(Debug, Clone)]
+pub struct Detected {
+    pub kind: String,
+    pub url: String,
+}
+
+fn normalize_kind(k: &str) -> String {
+    match k.to_ascii_lowercase().as_str() {
+        "llamacpp" | "llama.cpp" | "llama-cpp" => "llama.cpp".into(),
+        "lm-studio" | "lmstudio" => "lmstudio".into(),
+        other => other.into(),
+    }
+}
+
+pub fn http_client(timeout: Duration, insecure: bool) -> anyhow::Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(timeout)
+        .danger_accept_invalid_certs(insecure)
+        .no_proxy()
+        .build()?)
+}
+
+/// Probes localhost; the first match wins.
+pub async fn detect(overrides: &[String]) -> anyhow::Result<Option<Detected>> {
+    let mut probes: Vec<(String, u16, &str, &str)> = Vec::new();
+    if overrides.is_empty() {
+        for p in PROBES {
+            probes.push((p.kind.into(), p.port, p.path, p.expect));
+        }
+    } else {
+        for o in overrides {
+            let (kind, port) = o
+                .split_once(':')
+                .with_context(|| format!("--detect-ports entry {o:?} must be kind:port"))?;
+            let kind = normalize_kind(kind);
+            let port: u16 = port.parse().with_context(|| format!("bad port in {o:?}"))?;
+            let before = probes.len();
+            for p in PROBES.iter().filter(|p| p.kind == kind) {
+                probes.push((kind.clone(), port, p.path, p.expect));
+            }
+            if probes.len() == before {
+                bail!("unknown kind {kind:?} in --detect-ports");
+            }
+        }
+    }
+    let client = http_client(Duration::from_millis(800), false)?;
+    for (kind, port, path, expect) in probes {
+        let base = format!("http://127.0.0.1:{port}");
+        let Ok(resp) = client.get(format!("{base}{path}")).send().await else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let body = resp.text().await.unwrap_or_default();
+        if body.contains(expect) {
+            return Ok(Some(Detected { kind, url: base }));
+        }
+    }
+    Ok(None)
+}
+
+// ------------------------------------------------------------------ helpers
+
+pub fn b64url(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |acc, (i, b)| acc | (u32::from(*b) << (16 - 8 * i)));
+        let chars = chunk.len() + 1;
+        for i in 0..chars {
+            out.push(A[((n >> (18 - 6 * i)) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+fn random_token(prefix: &str) -> String {
+    let mut b = [0u8; 32];
+    rand::rng().fill_bytes(&mut b);
+    format!("{prefix}{}", b64url(&b))
+}
+
+pub fn is_root() -> bool {
+    Command::new("id")
+        .arg("-u")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+        .unwrap_or(false)
+}
+
+/// Primary outbound IPv4 address (no packet is sent).
+pub fn primary_ip() -> Option<IpAddr> {
+    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("192.0.2.1:9").ok()?;
+    let ip = s.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
+/// `(host, port)` of an http(s) URL; IPv6 brackets removed.
+pub fn split_host_port(url: &str) -> Option<(String, u16)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let default = if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else {
+        80
+    };
+    if let Some(v6) = authority.strip_prefix('[') {
+        let (h, tail) = v6.split_once(']')?;
+        let port = tail
+            .strip_prefix(':')
+            .map_or(Some(default), |p| p.parse().ok())?;
+        return Some((h.to_string(), port));
+    }
+    match authority.rsplit_once(':') {
+        Some((h, p)) => Some((h.to_ascii_lowercase(), p.parse().ok()?)),
+        None => Some((authority.to_ascii_lowercase(), default)),
+    }
+}
+
+pub fn host_is_loopback(host: &str) -> bool {
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Quotes a value as a YAML double-quoted scalar with `$` escaped for `${VAR}` interpolation.
+fn q(s: &str) -> String {
+    serde_json::to_string(s)
+        .unwrap_or_else(|_| "\"\"".into())
+        .replace('$', "$$")
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+#[cfg(not(unix))]
+fn set_mode(_: &Path, _: u32) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn ensure_dir(path: &Path, mode: u32) -> anyhow::Result<()> {
+    fs::create_dir_all(path).with_context(|| format!("creating {}", path.display()))?;
+    set_mode(path, mode).with_context(|| format!("chmod {}", path.display()))
+}
+
+/// Writes a file readable only by its owner.
+fn write_private(path: &Path, contents: &str) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(path)
+        .with_context(|| format!("writing {}", path.display()))?;
+    f.write_all(contents.as_bytes())?;
+    set_mode(path, 0o600)?;
+    Ok(())
+}
+
+fn run_ok(cmd: &str, args: &[&str]) -> bool {
+    Command::new(cmd)
+        .args(args)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn kind_hint(kind: &str) -> &'static str {
+    match kind {
+        "ollama" => "Ollama: set OLLAMA_HOST=127.0.0.1:11434 and restart it",
+        "vllm" => "vLLM: start it with --host 127.0.0.1",
+        "llama.cpp" => "llama.cpp: start llama-server with --host 127.0.0.1",
+        "tgi" => "TGI: start it with --hostname 127.0.0.1 (or publish the Docker port as 127.0.0.1:PORT:PORT)",
+        "lmstudio" => "LM Studio: disable \"Serve on local network\"",
+        "sglang" => "SGLang: start it with --host 127.0.0.1",
+        _ => "bind your LLM server to 127.0.0.1 (or a private interface) and firewall its port",
+    }
+}
+
+// ---------------------------------------------------------------- generation
+
+struct Plan {
+    config_path: PathBuf,
+    data_dir: PathBuf,
+    secrets_dir: PathBuf,
+    canary_path: PathBuf,
+    key_file: PathBuf,
+    admin_file: PathBuf,
+}
+
+fn render_config(
+    args: &InitArgs,
+    plan: &Plan,
+    upstream: &str,
+    key_hash: &str,
+    admin_hash: &str,
+) -> String {
+    let mut y = String::new();
+    y.push_str("# Generated by `shield init`. Only secret hashes are stored here; every other\n");
+    y.push_str("# setting uses a safe default (see config/shield.example.yaml for all options).\n");
+    y.push_str("listen:\n");
+    y.push_str(&format!("  api: {}\n", q(&args.listen.to_string())));
+    y.push_str(&format!(
+        "  admin: {}   # keep on loopback\n",
+        q(&args.admin.to_string())
+    ));
+    match (&args.tls_cert, &args.tls_key) {
+        (Some(c), Some(k)) => {
+            y.push_str("tls:\n  enabled: true\n");
+            y.push_str(&format!("  cert: {}\n  key: {}\n", q(&c.to_string_lossy()), q(&k.to_string_lossy())));
+        }
+        _ => y.push_str(
+            "# TLS is off. Terminate TLS in front of Shield, or add:\n# tls: { enabled: true, cert: /etc/shield/tls/cert.pem, key: /etc/shield/tls/key.pem }\n",
+        ),
+    }
+    y.push_str("upstream:\n");
+    y.push_str(&format!("  url: {}\n", q(upstream)));
+    y.push_str(&format!(
+        "mode: {}   # enforce | shadow (record only)\n",
+        if args.shadow { "shadow" } else { "enforce" }
+    ));
+    y.push_str("auth:\n  required: true\n  keys:\n    - id: default\n");
+    y.push_str(&format!(
+        "      sha256: {}   # client API key hash (key is not stored)\n",
+        q(key_hash)
+    ));
+    y.push_str("admin:\n  tokens:\n    - id: default\n");
+    y.push_str(&format!("      sha256: {}\n", q(admin_hash)));
+    y.push_str("response_dlp:\n  canary:\n");
+    y.push_str(&format!(
+        "    tokens_file: {}\n",
+        q(&plan.canary_path.to_string_lossy())
+    ));
+    y.push_str("history:\n");
+    y.push_str(&format!(
+        "  url: {}\n",
+        q(&format!(
+            "sqlite://{}",
+            plan.data_dir.join("history.db").to_string_lossy()
+        ))
+    ));
+    if let Some(w) = &args.webhook {
+        y.push_str("notify:\n  targets:\n");
+        y.push_str(&format!("    - url: {}\n", q(w)));
+        if let Some(s) = &args.webhook_secret {
+            y.push_str(&format!("      secret: {}\n", q(s)));
+        }
+    }
+    y
+}
+
+fn render_unit(config: &Path, data_dir: &Path) -> String {
+    let exe = std::env::current_exe()
+        .ok()
+        .filter(|p| p.is_absolute())
+        .map_or_else(
+            || "/usr/local/bin/shield".to_string(),
+            |p| p.to_string_lossy().into_owned(),
+        );
+    UNIT_TEMPLATE
+        .replace("/usr/local/bin/shield", &exe)
+        .replace("/etc/shield/shield.yaml", &config.to_string_lossy())
+        .replace("/var/lib/shield", &data_dir.to_string_lossy())
+}
+
+// ----------------------------------------------------------------------- run
+
+pub fn run(args: InitArgs) -> anyhow::Result<()> {
+    let root = is_root();
+
+    // 1. upstream
+    let (upstream, kind, detected) = match (&args.upstream, args.detect) {
+        (Some(u), _) => (
+            u.trim_end_matches('/').to_string(),
+            "unspecified".into(),
+            false,
+        ),
+        (None, true) => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            match rt.block_on(detect(&args.detect_ports))? {
+                Some(d) => (d.url, d.kind, true),
+                None => bail!(
+                    "no LLM server detected on localhost (probed Ollama 11434, vLLM 8000, llama.cpp 8080, \
+                     TGI 8080/3000, LM Studio 1234, SGLang 30000). Start it, or pass --upstream URL"
+                ),
+            }
+        }
+        (None, false) => bail!("specify --upstream URL or --detect"),
+    };
+
+    // 2. paths
+    let config_path = std::path::absolute(args.out.clone().unwrap_or_else(|| {
+        PathBuf::from(if root {
+            "/etc/shield/shield.yaml"
+        } else {
+            "./shield.yaml"
+        })
+    }))?;
+    let data_dir = std::path::absolute(args.data_dir.clone().unwrap_or_else(|| {
+        PathBuf::from(if root {
+            "/var/lib/shield"
+        } else {
+            "./shield-data"
+        })
+    }))?;
+    let base = config_path
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let secrets_dir = base.join("secrets");
+    let plan = Plan {
+        canary_path: base.join("canary.txt"),
+        key_file: secrets_dir.join("client-api-key"),
+        admin_file: secrets_dir.join("admin-token"),
+        config_path,
+        data_dir,
+        secrets_dir,
+    };
+
+    if !args.force && !args.print {
+        let existing: Vec<_> = [
+            &plan.config_path,
+            &plan.canary_path,
+            &plan.key_file,
+            &plan.admin_file,
+        ]
+        .into_iter()
+        .filter(|p| p.exists())
+        .map(|p| p.display().to_string())
+        .collect();
+        if !existing.is_empty() {
+            bail!(
+                "refusing to overwrite existing file(s): {}. Re-run with --force to replace them \
+                 (this rotates the API key and admin token)",
+                existing.join(", ")
+            );
+        }
+    }
+
+    // 3. secrets + config, validated before anything is written
+    let api_key = random_token("sk-shield-");
+    let admin_token = random_token("shield-admin-");
+    let yaml = render_config(
+        &args,
+        &plan,
+        &upstream,
+        &shield_proxy::hash_key(&api_key),
+        &shield_proxy::hash_key(&admin_token),
+    );
+    let cfg = Config::from_yaml_str(&yaml).map_err(|e| {
+        anyhow::anyhow!("generated configuration is invalid (bug or bad flag): {e}")
+    })?;
+    let mut warnings = cfg.warnings();
+    warnings.retain(|w| !w.contains("TLS is disabled") || args.tls_cert.is_none());
+
+    // 4. systemd unit text
+    let unit = args
+        .systemd
+        .then(|| render_unit(&plan.config_path, &plan.data_dir));
+
+    // 5. client-facing endpoints
+    let scheme = if args.tls_cert.is_some() {
+        "https"
+    } else {
+        "http"
+    };
+    let port = args.listen.port();
+    let local_url = format!("{scheme}://127.0.0.1:{port}");
+    let net_ip = if args.listen.ip().is_unspecified() {
+        primary_ip()
+    } else if args.listen.ip().is_loopback() {
+        None
+    } else {
+        Some(args.listen.ip())
+    };
+    let net_url = net_ip.map(|ip| format!("{scheme}://{ip}:{port}"));
+    let client_base = format!("{}/v1", net_url.as_deref().unwrap_or(&local_url));
+
+    if args.print {
+        print!("{yaml}");
+        eprintln!(
+            "# dry run: nothing written. Client API key for this config (shown once): {api_key}\n\
+             # admin token: {admin_token}"
+        );
+        return Ok(());
+    }
+
+    // 6. write
+    ensure_dir(&plan.data_dir, 0o700)?;
+    ensure_dir(&plan.secrets_dir, 0o700)?;
+    let mut canary =
+        String::from("# Canary tokens: planted strings that must never appear in model output.\n");
+    for _ in 0..3 {
+        let mut b = [0u8; 12];
+        rand::rng().fill_bytes(&mut b);
+        canary.push_str(&format!("CANARY-{}\n", b64url(&b)));
+    }
+    write_private(&plan.canary_path, &canary)?;
+    write_private(&plan.key_file, &format!("{api_key}\n"))?;
+    write_private(&plan.admin_file, &format!("{admin_token}\n"))?;
+    write_private(&plan.config_path, &yaml)?;
+    // Re-load from disk: this is what the service will do.
+    Config::load(&plan.config_path).context("written configuration failed to load")?;
+
+    let mut unit_path: Option<String> = None;
+    let mut notes: Vec<String> = Vec::new();
+    if let Some(unit) = &unit {
+        if root {
+            if !run_ok("id", &["-u", "shield"]) {
+                if run_ok(
+                    "useradd",
+                    &[
+                        "--system",
+                        "--no-create-home",
+                        "--shell",
+                        "/usr/sbin/nologin",
+                        "shield",
+                    ],
+                ) {
+                    notes.push("created system user 'shield'".into());
+                } else {
+                    notes.push("could not create user 'shield'; run: useradd --system --no-create-home --shell /usr/sbin/nologin shield".into());
+                }
+            }
+            for p in [&plan.config_path, &plan.canary_path] {
+                run_ok("chown", &["shield:shield", &p.to_string_lossy()]);
+            }
+            run_ok(
+                "chown",
+                &["-R", "shield:shield", &plan.data_dir.to_string_lossy()],
+            );
+            write_private(Path::new(SYSTEMD_PATH), unit)?;
+            set_mode(Path::new(SYSTEMD_PATH), 0o644)?;
+            unit_path = Some(SYSTEMD_PATH.into());
+        } else {
+            notes.push(format!(
+                "not root: systemd unit not installed; save the unit below as {SYSTEMD_PATH}"
+            ));
+        }
+    }
+
+    // 7. next commands
+    let cfg_s = plan.config_path.to_string_lossy().into_owned();
+    let mut next = Vec::new();
+    if unit_path.is_some() {
+        next.push("systemctl daemon-reload && systemctl enable --now shield".to_string());
+    } else {
+        next.push(format!("shield --config {cfg_s}"));
+    }
+    next.push(format!(
+        "SHIELD_API_KEY=$(cat {}) shield doctor --config {cfg_s} --self-test",
+        plan.key_file.display()
+    ));
+    let mut advice = vec![format!(
+        "Make Shield the only way in: {}. Firewall the LLM server port so only Shield can reach it.",
+        kind_hint(&kind)
+    )];
+    if args.tls_cert.is_none() && !args.listen.ip().is_loopback() {
+        advice.push(
+            "TLS is off: put Shield behind a TLS terminator or pass --tls-cert/--tls-key.".into(),
+        );
+    }
+
+    if args.json {
+        let summary = json!({
+            "config_path": cfg_s,
+            "data_dir": plan.data_dir,
+            "canary_file": plan.canary_path,
+            "mode": if args.shadow { "shadow" } else { "enforce" },
+            "listen": {
+                "address": args.listen.to_string(),
+                "tls": args.tls_cert.is_some(),
+                "local_url": local_url,
+                "network_url": net_url,
+                "openai_base_url": client_base,
+            },
+            "admin": { "address": args.admin.to_string(), "token": admin_token, "token_file": plan.admin_file },
+            "upstream": { "url": upstream, "kind": kind, "detected": detected },
+            "client_api_key": api_key,
+            "client_api_key_file": plan.key_file,
+            "systemd": { "requested": args.systemd, "unit_path": unit_path, "unit": if unit_path.is_none() { unit.clone() } else { None } },
+            "warnings": warnings,
+            "notes": notes,
+            "advice": advice,
+            "next_commands": next,
+        });
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+        return Ok(());
+    }
+
+    println!("LLM Shield initialized.");
+    println!("  config:    {cfg_s} (0600)");
+    println!("  data dir:  {} (0700)", plan.data_dir.display());
+    println!(
+        "  upstream:  {upstream} ({})",
+        if detected {
+            format!("detected {kind}")
+        } else {
+            kind.clone()
+        }
+    );
+    println!(
+        "  mode:      {}",
+        if args.shadow {
+            "shadow (record only)"
+        } else {
+            "enforce"
+        }
+    );
+    println!("  listen:    {} -> {client_base}", args.listen);
+    println!("  admin:     {} (token below, hash stored)", args.admin);
+    println!();
+    println!(
+        "Client API key (shown once; also saved to {}):",
+        plan.key_file.display()
+    );
+    println!("  {api_key}");
+    println!("Admin token (also saved to {}):", plan.admin_file.display());
+    println!("  {admin_token}");
+    println!();
+    println!("Point clients at Shield instead of the LLM server:");
+    println!("  OpenAI SDK: base_url=\"{client_base}\", api_key=\"{api_key}\"");
+    println!(
+        "  curl {client_base}/chat/completions -H \"Authorization: Bearer {api_key}\" -H 'Content-Type: application/json' -d '{{\"model\":\"MODEL\",\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]}}'"
+    );
+    println!();
+    for a in &advice {
+        println!("! {a}");
+    }
+    for n in &notes {
+        println!("note: {n}");
+    }
+    for w in &warnings {
+        eprintln!("warning: {w}");
+    }
+    println!();
+    println!("Next:");
+    for n in &next {
+        println!("  {n}");
+    }
+    if let (Some(unit), None) = (&unit, &unit_path) {
+        println!("\n--- {SYSTEMD_PATH} ---\n{unit}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64url_matches_known_vectors() {
+        assert_eq!(b64url(b""), "");
+        assert_eq!(b64url(b"f"), "Zg");
+        assert_eq!(b64url(b"fo"), "Zm8");
+        assert_eq!(b64url(b"foo"), "Zm9v");
+        assert_eq!(b64url(&[0xfb, 0xff]), "-_8");
+        assert_eq!(random_token("x-").len(), 2 + 43);
+    }
+
+    #[test]
+    fn host_port_parsing() {
+        assert_eq!(
+            split_host_port("http://127.0.0.1:8000/v1"),
+            Some(("127.0.0.1".into(), 8000))
+        );
+        assert_eq!(
+            split_host_port("https://Model.corp"),
+            Some(("model.corp".into(), 443))
+        );
+        assert_eq!(
+            split_host_port("http://[::1]:11434"),
+            Some(("::1".into(), 11434))
+        );
+        assert!(host_is_loopback("localhost") && host_is_loopback("::1"));
+        assert!(!host_is_loopback("10.0.0.2"));
+    }
+
+    #[test]
+    fn quoting_escapes_interpolation() {
+        assert_eq!(q("a$b\"c"), "\"a$$b\\\"c\"");
+    }
+}

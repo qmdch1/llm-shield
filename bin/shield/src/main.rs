@@ -1,6 +1,9 @@
 //! `shield` binary: loads config, assembles the registry, runs listeners.
 #![forbid(unsafe_code)]
 
+mod doctor;
+mod init;
+
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,6 +28,16 @@ struct Cli {
     /// Log format.
     #[arg(long, value_enum, default_value_t = LogFormat::Text)]
     log_format: LogFormat,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, clap::Subcommand)]
+enum Command {
+    /// Generate a minimal config, API key, admin token and canary file.
+    Init(init::InitArgs),
+    /// Check configuration, upstream, permissions; optionally self-test a running Shield.
+    Doctor(doctor::DoctorArgs),
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -146,6 +159,12 @@ async fn shutdown_signal() {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+
+    match cli.command {
+        Some(Command::Init(args)) => return init::run(args),
+        Some(Command::Doctor(args)) => std::process::exit(doctor::run(args)?),
+        None => {}
+    }
 
     if cli.hash_key {
         let mut key = String::new();

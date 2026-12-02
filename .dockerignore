@@ -1,0 +1,11 @@
+target
+.git
+.github
+.claude
+docs
+*.md
+!README.md
+shield-data
+shield.yaml
+secrets
+.env
