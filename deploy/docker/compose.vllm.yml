@@ -1,0 +1,54 @@
+# Shield in front of vLLM (OpenAI-compatible server on :8000). vLLM sits on an
+# internal-only network: the only published port is Shield's.
+#
+#   1. docker compose -f deploy/docker/compose.vllm.yml up -d vllm
+#   2. docker compose -f deploy/docker/compose.vllm.yml run --rm --no-deps shield \
+#        init --upstream http://vllm:8000 --out /etc/shield/shield.yaml \
+#             --data-dir /var/lib/shield --json
+#      (prints the client API key and admin token once; save them)
+#   3. docker compose -f deploy/docker/compose.vllm.yml up -d shield
+#   4. SHIELD_API_KEY=... docker compose -f deploy/docker/compose.vllm.yml exec -e SHIELD_API_KEY shield \
+#        shield doctor --config /etc/shield/shield.yaml --self-test --url http://127.0.0.1:8443
+#
+# Clients: base_url=http://<host>:8443/v1, api_key=<key from step 2>
+services:
+  shield:
+    image: ghcr.io/qmdch1/llm-shield:latest
+    # build: { context: ../.., dockerfile: Dockerfile }   # build locally instead
+    restart: unless-stopped
+    ports:
+      - "8443:8443"
+    volumes:
+      - shield-etc:/etc/shield
+      - shield-data:/var/lib/shield
+    networks: [frontend, llm]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  vllm:
+    image: vllm/vllm-openai:latest
+    restart: unless-stopped
+    command: ["--model", "${VLLM_MODEL:-Qwen/Qwen2.5-7B-Instruct}"]
+    ipc: host
+    volumes:
+      - hf-cache:/root/.cache/huggingface
+    networks: [llm]          # no published ports
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+networks:
+  frontend: {}
+  llm:
+    internal: true
+
+volumes:
+  shield-etc: {}
+  shield-data: {}
+  hf-cache: {}

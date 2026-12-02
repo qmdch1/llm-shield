@@ -1,0 +1,46 @@
+# Shield in front of Ollama. Ollama sits on an internal-only network: the only
+# published port is Shield's.
+#
+#   1. docker compose -f deploy/docker/compose.ollama.yml up -d ollama
+#   2. docker compose -f deploy/docker/compose.ollama.yml run --rm --no-deps shield \
+#        init --upstream http://ollama:11434 --out /etc/shield/shield.yaml \
+#             --data-dir /var/lib/shield --json
+#      (prints the client API key and admin token once; save them)
+#   3. docker compose -f deploy/docker/compose.ollama.yml up -d shield
+#   4. SHIELD_API_KEY=... docker compose -f deploy/docker/compose.ollama.yml exec -e SHIELD_API_KEY shield \
+#        shield doctor --config /etc/shield/shield.yaml --self-test --url http://127.0.0.1:8443
+#
+# Clients: base_url=http://<host>:8443/v1, api_key=<key from step 2>
+services:
+  shield:
+    image: ghcr.io/qmdch1/llm-shield:latest
+    # build: { context: ../.., dockerfile: Dockerfile }   # build locally instead
+    restart: unless-stopped
+    ports:
+      - "8443:8443"          # the ONLY published port; admin (9000) stays inside
+    volumes:
+      - shield-etc:/etc/shield
+      - shield-data:/var/lib/shield
+    networks: [frontend, llm]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    volumes:
+      - ollama-models:/root/.ollama
+    networks: [llm]          # no published ports: unreachable except through Shield
+    # GPU: add `deploy.resources.reservations.devices` (nvidia) here.
+
+networks:
+  frontend: {}
+  llm:
+    internal: true           # no route to the outside world or the host
+
+volumes:
+  shield-etc: {}
+  shield-data: {}
+  ollama-models: {}
