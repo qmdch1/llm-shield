@@ -1,64 +1,64 @@
-# 09. Egress Guard (자동 유출 차단)
+# 09. Egress Guard (Automatic Exfiltration Blocking)
 
-"요청이 없으면 데이터는 나가지 않는다"를 지키는 부분입니다. LLM 서버와 그 위의 툴 실행기·플러그인이 외부로 나가는 유일한 길을 Shield의 forward proxy(`listen.egress`)로 만들고, 기본은 전부 차단합니다. 기능 명세는 [02. 기능 명세 §3](02-features.md), 방어 기법은 [05 §J](05-defense-techniques.md)의 D76–D80과 D119입니다. 배포(방화벽, systemd, Docker, K8s)는 [deploy/egress/README.md](../deploy/egress/README.md)를 보세요.
+This is the part that enforces "no request, no outbound data." The only path by which the LLM server, and the tool runners and plugins on top of it, can reach the outside is Shield's forward proxy (`listen.egress`), and everything is blocked by default. For the feature specification see [02. Feature Specification §3](02-features.md); for the defense techniques see D76–D80 and D119 in [05 §J](05-defense-techniques.md). For deployment (firewall, systemd, Docker, K8s) see [deploy/egress/README.md](../deploy/egress/README.md).
 
-## 1. 동작
+## 1. Behavior
 
-`crates/shield-egress`. 연결 하나마다 아래 순서로 검사하고, 하나라도 걸리면 거부하고 `egress.blocked` 이벤트를 남깁니다.
+`crates/shield-egress`. Each connection is checked in the order below. If any check fails, the connection is rejected and an `egress.blocked` event is recorded.
 
-| 순서 | 검사 | 기법 | 거부 시 |
+| Order | Check | Technique | On rejection |
 |---|---|---|---|
-| 1 | 요청 헤더 읽기: `max_header_bytes`, `header_timeout` 안에 끝나야 함 (slowloris) | | 431 / 408 |
-| 2 | 형식: `CONNECT host:port` 또는 `GET http://host/path` 같은 absolute-form만. origin-form(`GET /`), `https://` absolute-form, 그 밖의 스킴은 거부 | | 400 |
-| 3 | **요청 컨텍스트 바인딩**: 진행 중인 사용자 요청이 없으면 거부. `binding: token`이면 진행 중인 요청 ID를 직접 대야 함 | D78 | 403 (critical) / 407 |
-| 4 | **호스트 정규화**: 소문자, 끝의 `.` 제거, 비ASCII 거부(punycode `xn--`는 그대로), `2130706433`·`0x7f.1`·`0177.0.0.1`·`127.1` 같은 비정규 숫자 IP 거부 | D119 | 403 |
-| 5 | **라벨 가드**: 라벨 길이 `dns_guard.max_label_len` 초과 거부 | D80 | 403 |
-| 6 | **allowlist**: `egress.allow`에 맞는 호스트·포트만 허용 (`default: deny`) | D77 | 403 |
-| 7 | **인코딩 라벨**: `*.suffix` 와일드카드로 허용된 경우, 접미사 왼쪽 라벨이 인코딩된 데이터처럼 보이면 거부 | D80 | 403 |
-| 8 | **DNS 고정**: 한 번만 해석하고 모든 주소를 검사. 하나라도 내부 주소(loopback, 사설, link-local, CGNAT, ULA, multicast, unspecified, 메타데이터 `169.254.169.254`·`fd00:ec2::254`, IPv4-mapped 등)이고 `allow_private`에 없으면 거부. 연결은 검사한 IP로만 (재해석 없음 → DNS rebinding 불가) | D119 | 403 |
-| 9 | CONNECT: `200` 응답 후 **업스트림에 붙기 전에** 클라이언트의 첫 바이트를 읽음. TLS ClientHello가 아니면 거부(`allow_non_tls_connect`로 완화), SNI가 있는데 CONNECT 호스트와 다르면 거부(도메인 프론팅). IP로 CONNECT한 터널에 SNI가 있으면 역시 불일치 | D79 | 연결 종료 |
-| 9' | 평문 HTTP: `Host` 헤더가 요청 URL의 호스트·포트와 다르면 거부. `Transfer-Encoding` 본문은 받지 않음(411), `Content-Length`가 업로드 한도를 넘으면 413 | D79 | 403 / 411 / 413 |
-| 10 | 연결 후: 클라이언트→원격 바이트 `max_upload_bytes`, 양방향 합계 `max_total_bytes`, 무통신 `idle_timeout`. 한도를 넘으면 즉시 끊고 이벤트 | | 연결 종료 |
-| 11 | 연결 중 바인딩한 요청이 끝나면(any_active: 진행 중 요청이 0개, token: 지정한 요청 종료) 0.5초 안에 연결을 끊음 | D78 | 연결 종료 |
+| 1 | Read request headers: must finish within `max_header_bytes` and `header_timeout` (slowloris) | | 431 / 408 |
+| 2 | Format: only absolute-form such as `CONNECT host:port` or `GET http://host/path`. origin-form (`GET /`), `https://` absolute-form, and any other scheme are rejected | | 400 |
+| 3 | **Request-context binding**: reject if there is no user request in flight. With `binding: token`, the client must present the ID of an in-flight request | D78 | 403 (critical) / 407 |
+| 4 | **Host normalization**: lowercase, strip trailing `.`, reject non-ASCII (punycode `xn--` is kept as is), reject non-canonical numeric IPs such as `2130706433`, `0x7f.1`, `0177.0.0.1`, and `127.1` | D119 | 403 |
+| 5 | **Label guard**: reject labels longer than `dns_guard.max_label_len` | D80 | 403 |
+| 6 | **allowlist**: only hosts and ports matching `egress.allow` are allowed (`default: deny`) | D77 | 403 |
+| 7 | **Encoded label**: when allowed via a `*.suffix` wildcard, reject if a label to the left of the suffix looks like encoded data | D80 | 403 |
+| 8 | **DNS pinning**: resolve once and check every address. Reject if any address is internal (loopback, private, link-local, CGNAT, ULA, multicast, unspecified, metadata `169.254.169.254` and `fd00:ec2::254`, IPv4-mapped, etc.) and not in `allow_private`. Connect only to the checked IP (no re-resolution, so DNS rebinding is impossible) | D119 | 403 |
+| 9 | CONNECT: after the `200` response, **before connecting upstream**, read the client's first bytes. Reject if it is not a TLS ClientHello (relaxable with `allow_non_tls_connect`), and reject if an SNI is present but differs from the CONNECT host (domain fronting). A tunnel CONNECTed by IP that carries an SNI is likewise a mismatch | D79 | Connection closed |
+| 9' | Plaintext HTTP: reject if the `Host` header differs from the host and port of the request URL. A `Transfer-Encoding` body is not accepted (411), and a `Content-Length` over the upload limit returns 413 | D79 | 403 / 411 / 413 |
+| 10 | After connecting: client→remote bytes are capped at `max_upload_bytes`, the two-way total at `max_total_bytes`, and inactivity at `idle_timeout`. When a limit is exceeded, the connection is cut immediately and an event is emitted | | Connection closed |
+| 11 | When the request bound to the connection ends while it is open (any_active: zero requests in flight; token: the designated request ends), the connection is cut within 0.5 seconds | D78 | Connection closed |
 
-- 동시 연결(헤더 대기 포함)은 `max_tunnels`개까지. 넘으면 503 + 이벤트(`max_tunnels`).
-- 평문 HTTP는 연결당 요청 하나만 처리합니다. 업스트림에는 `Connection: close`를 붙이고, hop-by-hop 헤더와 `Proxy-Authorization`, `X-Shield-Request-Id`는 빼고 보냅니다.
-- 거부 응답 본문에는 이유를 쓰지 않습니다(`403 Forbidden`). 이유는 이벤트와 로그에만 남습니다.
-- 허용된 연결은 닫힐 때 `tracing` info 로그(`target=shield::egress`)로 목적지, 연결한 IP, 송수신 바이트, 지속 시간, 종료 사유, 바인딩된 request_id를 남깁니다.
+- Concurrent connections (including those waiting for headers) are capped at `max_tunnels`. Beyond that, 503 plus an event (`max_tunnels`).
+- Plaintext HTTP handles only one request per connection. `Connection: close` is added to the upstream request, and hop-by-hop headers, `Proxy-Authorization`, and `X-Shield-Request-Id` are stripped before sending.
+- The rejection response body does not state the reason (`403 Forbidden`). The reason is recorded only in events and logs.
+- When an allowed connection closes, it writes a `tracing` info log (`target=shield::egress`) with the destination, the IP connected to, bytes sent and received, duration, close reason, and the bound request_id.
 
-### 요청 컨텍스트 바인딩 (D78)
+### Request-context binding (D78)
 
-`shield-proxy`가 요청을 처리하는 동안 `ActiveRequestTable`(`Registry::active_requests`)에 요청을 등록하고, 응답(스트리밍 포함)이 끝나면 지웁니다. Egress Guard는 같은 테이블을 봅니다.
+While `shield-proxy` is handling a request, it registers the request in the `ActiveRequestTable` (`Registry::active_requests`) and removes it when the response (including streaming) finishes. The Egress Guard consults the same table.
 
-- `require_request_context: true`(기본)이고 테이블이 비어 있으면 **무조건 거부, severity critical** (`unsolicited_egress`). 아무도 묻지 않았는데 호스트가 밖으로 말을 거는 상황 — 백도어, 텔레메트리, 비콘입니다.
-- `binding: any_active`(기본): 진행 중인 요청이 하나라도 있으면 통과. 이벤트에는 클라이언트가 댄 요청 ID, 또는 진행 중 요청이 하나뿐이면 그 ID를 붙입니다.
-- `binding: token`: 클라이언트가 진행 중인 요청 ID를 대야 합니다. `Proxy-Authorization: Bearer <id>`, `X-Shield-Request-Id: <id>`, 또는 `Proxy-Authorization: Basic`의 사용자 이름이나 비밀번호(`HTTPS_PROXY=http://<id>@shield:3128`). 없으면 407(`missing_request_token`), 끝났거나 모르는 ID면 403(`unknown_request_token`). Shield는 업스트림 요청에 `X-Request-Id: <id>`를 붙이므로 툴 실행기가 이 값을 받아 쓰면 됩니다.
+- If `require_request_context: true` (the default) and the table is empty, the connection is **always rejected, with severity critical** (`unsolicited_egress`). This is the situation where the host reaches out although nobody asked it to: a backdoor, telemetry, or a beacon.
+- `binding: any_active` (default): passes if at least one request is in flight. The event carries the request ID the client presented, or the ID of the single in-flight request if there is exactly one.
+- `binding: token`: the client must present the ID of an in-flight request. Via `Proxy-Authorization: Bearer <id>`, `X-Shield-Request-Id: <id>`, or the username or password of `Proxy-Authorization: Basic` (`HTTPS_PROXY=http://<id>@shield:3128`). If it is missing, 407 (`missing_request_token`); if the ID has ended or is unknown, 403 (`unknown_request_token`). Shield adds `X-Request-Id: <id>` to the upstream request, so a tool runner can pick up and reuse this value.
 
-### 라벨 가드 (D80, 일부)
+### Label guard (D80, partial)
 
-- 모든 호스트: 라벨이 `max_label_len`(기본 50)보다 길면 거부.
-- `*.suffix`로만 허용된 호스트: 접미사 왼쪽 라벨 중 하나라도 아래에 해당하면 거부(`entropy_min_len` 미만 라벨은 제외).
-  - 16자 이상의 16진수 문자열(숫자·문자 섞임)
-  - 문자↔숫자 전환이 4번 이상(base32/base64 형태, `xn--` 라벨은 제외)
-  - 20자 이상이고 Shannon 엔트로피가 `max_entropy`(기본 4.0 bit/char) 이상
-- 정확히 일치하는 항목(`api.example.com`)으로 허용된 호스트에는 엔트로피 검사를 하지 않습니다.
+- All hosts: reject if a label is longer than `max_label_len` (default 50).
+- Hosts allowed only via `*.suffix`: reject if any label to the left of the suffix matches one of the following (labels shorter than `entropy_min_len` are excluded).
+  - A hexadecimal string of 16 or more characters (mixed digits and letters)
+  - 4 or more letter↔digit transitions (base32/base64 shapes; `xn--` labels excluded)
+  - 20 or more characters with Shannon entropy at or above `max_entropy` (default 4.0 bit/char)
+- Hosts allowed by an exact entry (`api.example.com`) are not entropy-checked.
 
-### 이벤트
+### Events
 
-| 필드 | 값 |
+| Field | Value |
 |---|---|
 | `kind` | `egress.blocked` |
 | `stage` | `egress` |
-| `findings[0]` | detector `egress`, rule `egress.<reason>`, category `egress_violation`, evidence `host:port <reason> (상세)` |
-| `severity` | `unsolicited_egress` critical, `malformed_client_hello`·`total_cap`·`max_tunnels` medium, 나머지 high |
-| `request_id`, `path`, `model` | 바인딩된 요청이 있으면 |
-| `source.client_ip` | 프록시에 붙은 주소(LLM 호스트) |
+| `findings[0]` | detector `egress`, rule `egress.<reason>`, category `egress_violation`, evidence `host:port <reason> (details)` |
+| `severity` | `unsolicited_egress` is critical; `malformed_client_hello`, `total_cap`, and `max_tunnels` are medium; the rest are high |
+| `request_id`, `path`, `model` | If there is a bound request |
+| `source.client_ip` | The address connected to the proxy (the LLM host) |
 
 reason: `unsolicited_egress`, `missing_request_token`, `unknown_request_token`, `invalid_host`, `not_allowlisted`, `private_address`, `dns_label_too_long`, `dns_label_encoded`, `sni_mismatch`, `non_tls_tunnel`, `malformed_client_hello`, `host_header_mismatch`, `upload_cap`, `total_cap`, `max_tunnels`.
 
-**폭주 집계**: 같은 목적지(`host:port`)와 같은 reason은 `event_window`(기본 60초) 안에서 첫 건만 바로 발행하고, 나머지는 세어 두었다가 창이 닫힐 때 "repeated N more time(s) within 60s"가 붙은 요약 이벤트 한 건으로 발행합니다. 비콘이 초당 수십 번 시도해도 알림은 창마다 최대 두 건입니다.
+**Burst aggregation**: for the same destination (`host:port`) and the same reason, only the first occurrence within `event_window` (default 60 seconds) is emitted immediately. The rest are counted and, when the window closes, emitted as a single summary event with "repeated N more time(s) within 60s" attached. Even if a beacon tries dozens of times per second, there are at most two alerts per window.
 
-## 2. 설정
+## 2. Configuration
 
 ```yaml
 listen:
@@ -70,52 +70,52 @@ egress:
   require_request_context: true
 ```
 
-예시 전체: [config/snippets/egress.yaml](../config/snippets/egress.yaml).
+Full example: [config/snippets/egress.yaml](../config/snippets/egress.yaml).
 
-| 키 | 기본값 | 설명 |
+| Key | Default | Description |
 |---|---|---|
-| `default` | `deny` | `allow`로 바꾸면 allowlist 검사를 건너뜀(다른 검사는 유지). 경고 출력 |
-| `allow` | `[]` | 허용 목적지 목록 (아래 문법) |
-| `default_ports` | `[80, 443]` | 포트를 적지 않은 항목이 허용하는 포트 |
-| `require_request_context` | `true` | 진행 중인 요청이 없으면 거부(critical) |
-| `binding` | `any_active` | `any_active` 또는 `token` |
-| `allow_private` | `[]` | 접속을 허용할 내부 대역(CIDR). 사내 미러가 사설 IP면 여기에 넣음 |
-| `allow_non_tls_connect` | `false` | TLS가 아닌 CONNECT 터널 허용(SNI 검사 불가). 첫 바이트를 1초 기다린 뒤 서버가 먼저 말하는 프로토콜도 통과 |
-| `max_upload_bytes` | `10485760` (10 MiB) | 연결당 클라이언트→원격 바이트 한도 |
-| `max_total_bytes` | 없음(무제한) | 연결당 양방향 합계 한도 |
-| `connect_timeout` | `10s` | DNS 해석과 업스트림 TCP 연결 각각의 제한 |
-| `idle_timeout` | `2m` | 양방향 모두 무통신이면 종료 |
-| `header_timeout` | `10s` | 요청 헤더(CONNECT는 ClientHello까지) 수신 제한 |
-| `max_header_bytes` | `16384` | 요청 헤더 최대 크기(최대 64개 헤더) |
-| `max_tunnels` | `256` | 동시 연결 수 |
-| `event_window` | `60s` | 이벤트 집계 창 |
-| `dns_guard.max_label_len` | `50` | 라벨 최대 길이(1–63) |
-| `dns_guard.entropy_check` | `true` | 와일드카드 아래 인코딩 라벨 검사 |
-| `dns_guard.entropy_min_len` | `12` | 이보다 짧은 라벨은 엔트로피 검사 제외 |
-| `dns_guard.max_entropy` | `4.0` | 20자 이상 라벨의 엔트로피 기준(bit/char) |
+| `default` | `deny` | Setting it to `allow` skips the allowlist check (other checks remain). Prints a warning |
+| `allow` | `[]` | List of allowed destinations (syntax below) |
+| `default_ports` | `[80, 443]` | Ports allowed for entries that do not specify a port |
+| `require_request_context` | `true` | Reject if no request is in flight (critical) |
+| `binding` | `any_active` | `any_active` or `token` |
+| `allow_private` | `[]` | Internal ranges (CIDR) that may be connected to. If an internal mirror has a private IP, put it here |
+| `allow_non_tls_connect` | `false` | Allow non-TLS CONNECT tunnels (SNI cannot be checked). Waits 1 second for the first bytes, then also lets through protocols where the server speaks first |
+| `max_upload_bytes` | `10485760` (10 MiB) | Client→remote byte limit per connection |
+| `max_total_bytes` | none (unlimited) | Two-way total limit per connection |
+| `connect_timeout` | `10s` | Limit for each of DNS resolution and the upstream TCP connection |
+| `idle_timeout` | `2m` | Close when there is no traffic in either direction |
+| `header_timeout` | `10s` | Limit for receiving request headers (for CONNECT, up to the ClientHello) |
+| `max_header_bytes` | `16384` | Maximum request header size (up to 64 headers) |
+| `max_tunnels` | `256` | Number of concurrent connections |
+| `event_window` | `60s` | Event aggregation window |
+| `dns_guard.max_label_len` | `50` | Maximum label length (1–63) |
+| `dns_guard.entropy_check` | `true` | Check for encoded labels under a wildcard |
+| `dns_guard.entropy_min_len` | `12` | Labels shorter than this are excluded from the entropy check |
+| `dns_guard.max_entropy` | `4.0` | Entropy threshold (bit/char) for labels of 20 or more characters |
 
-### allow 문법
+### allow syntax
 
-| 항목 | 의미 |
+| Entry | Meaning |
 |---|---|
-| `api.example.com` | 정확히 그 호스트, `default_ports` |
-| `*.mirror.corp` | `mirror.corp` **아래의** 모든 이름(`a.mirror.corp`, `a.b.mirror.corp`). `mirror.corp` 자체는 아님 |
-| `pypi.corp:8443` | 지정 포트만 |
-| `files.corp:*` | 모든 포트 |
-| `203.0.113.7`, `10.20.0.0/16:443` | IP로 직접 접속하는 목적지(CONNECT 10.20.1.5:443). 이름으로 접속한 경우에는 쓰이지 않음 |
-| `[2001:db8::/32]:443`, `2001:db8::1` | IPv6 (포트를 붙이려면 대괄호) |
+| `api.example.com` | Exactly that host, on `default_ports` |
+| `*.mirror.corp` | Every name **under** `mirror.corp` (`a.mirror.corp`, `a.b.mirror.corp`). Not `mirror.corp` itself |
+| `pypi.corp:8443` | Only the specified port |
+| `files.corp:*` | All ports |
+| `203.0.113.7`, `10.20.0.0/16:443` | Destinations reached directly by IP (CONNECT 10.20.1.5:443). Not used when the connection is made by name |
+| `[2001:db8::/32]:443`, `2001:db8::1` | IPv6 (use brackets to attach a port) |
 
-- 내부 IP를 목적지로 허용하려면 `allow`(목적지)와 `allow_private`(SSRF 예외) **둘 다** 필요합니다. 이름이 내부 IP로 해석되는 사내 미러도 `allow_private`가 필요합니다.
-- 검증 오류(시작 실패): 잘못된 allow 항목(URL, 중간 와일드카드, 포트 0 등), 빈 `default_ports`, 0인 한도·타임아웃, `max_label_len` 범위 밖.
-- 경고: `default: allow`, `require_request_context: false`, `allow_non_tls_connect: true`, `allow_private`에 `/0`, TLD 전체 와일드카드(`*.com`), 엔트로피 검사 끔.
+- To allow an internal IP as a destination, you need **both** `allow` (the destination) and `allow_private` (the SSRF exception). An internal mirror whose name resolves to an internal IP also needs `allow_private`.
+- Validation errors (startup fails): invalid allow entries (a URL, a mid-string wildcard, port 0, etc.), an empty `default_ports`, a limit or timeout of 0, `max_label_len` out of range.
+- Warnings: `default: allow`, `require_request_context: false`, `allow_non_tls_connect: true`, `/0` in `allow_private`, a whole-TLD wildcard (`*.com`), entropy check turned off.
 
-## 3. 한계
+## 3. Limitations
 
-- **TLS를 가로채지 않습니다.** CONNECT 터널 안은 암호문이라 본문 DLP(D82)는 불가능합니다. 허용 도메인으로의 유출은 업로드 한도(`max_upload_bytes`)와 컨텍스트 바인딩으로만 줄입니다. 본문 검사는 v2(D82, TLS 가로채기 허용 시)입니다.
-- **DNS 터널링은 프록시만으로 못 막습니다.** Shield는 프록시로 들어온 이름만 봅니다. LLM 호스트가 53번으로 직접 질의하면 Shield를 거치지 않으므로 nftables/NetworkPolicy로 **직접 DNS를 막아야** 합니다([deploy/egress](../deploy/egress/README.md)). 라벨 가드는 허용 도메인 아래 서브도메인에 실어 보내는 유출만 다룹니다(D80 일부; 질의 빈도 탐지와 내장 DNS 리졸버는 v2).
-- **ECH(Encrypted ClientHello)**: 바깥 SNI만 보입니다. 바깥 SNI가 CONNECT 호스트와 다르면 불일치로 거부되고, 같으면 안쪽 이름은 확인하지 못합니다.
-- SNI가 없는 ClientHello는 통과합니다(CONNECT 호스트가 allowlist를 통과한 뒤이므로). 업스트림 인증서가 그 호스트의 것인지는 클라이언트의 TLS 검증에 맡깁니다.
-- 평문 HTTP는 연결당 요청 하나, `Content-Length` 본문만 지원합니다(chunked 업로드는 411). keep-alive 파이프라이닝은 지원하지 않습니다.
-- `any_active` 바인딩은 "누군가의 요청이 진행 중"인지만 봅니다. 동시 요청이 많은 서버에서는 요청과 아웃바운드의 대응을 보장하지 않으므로, 툴 실행기처럼 요청 ID를 전달할 수 있는 구성에서는 `token`을 쓰세요.
-- 시스템 리졸버(`getaddrinfo`)를 씁니다. `/etc/hosts`와 시스템 DNS 설정을 따르고, 해석 결과는 매 연결 검사합니다.
-- 프록시를 거치지 않는 트래픽은 Shield가 볼 수 없습니다. 호스트 방화벽(D76)이 빠지면 Egress Guard는 협조적인 클라이언트만 막습니다.
+- **TLS is not intercepted.** The inside of a CONNECT tunnel is ciphertext, so body DLP (D82) is not possible. Exfiltration to an allowed domain is reduced only by the upload limit (`max_upload_bytes`) and context binding. Body inspection arrives in v2 (D82, when TLS interception is permitted).
+- **DNS tunneling cannot be stopped by the proxy alone.** Shield sees only names that come in through the proxy. If the LLM host queries port 53 directly, it bypasses Shield, so you must **block direct DNS** with nftables/NetworkPolicy ([deploy/egress](../deploy/egress/README.md)). The label guard covers only exfiltration carried in subdomains under an allowed domain (part of D80; query-frequency detection and a built-in DNS resolver are v2).
+- **ECH (Encrypted ClientHello)**: only the outer SNI is visible. If the outer SNI differs from the CONNECT host, it is rejected as a mismatch; if it matches, the inner name cannot be verified.
+- A ClientHello without an SNI passes (because the CONNECT host has already passed the allowlist). Whether the upstream certificate belongs to that host is left to the client's TLS verification.
+- Plaintext HTTP supports one request per connection and only `Content-Length` bodies (chunked uploads get 411). Keep-alive pipelining is not supported.
+- `any_active` binding only checks whether "someone's request is in flight." On a server with many concurrent requests it does not guarantee a mapping between requests and outbound connections, so where the setup can pass the request ID, such as a tool runner, use `token`.
+- It uses the system resolver (`getaddrinfo`). It follows `/etc/hosts` and the system DNS settings, and the resolution result is checked on every connection.
+- Shield cannot see traffic that does not go through the proxy. Without the host firewall (D76), the Egress Guard only stops cooperative clients.

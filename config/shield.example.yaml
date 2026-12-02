@@ -1,66 +1,66 @@
-# LLM Shield 설정 예시
-# 문자열 값의 ${VAR}는 환경변수로 치환됩니다 ($$는 리터럴 $). 정의되지 않은 변수는 기동 오류입니다.
+# LLM Shield example configuration
+# ${VAR} in string values is substituted from the environment ($$ is a literal $). An undefined variable is a startup error.
 
 listen:
   api: "0.0.0.0:8443"
-  egress: "10.0.0.5:3128"        # Egress Guard 포워드 프록시 (docs/09). LLM 호스트에서만 도달 가능한 주소
-  admin: "127.0.0.1:9000"        # 관리 API는 localhost 전용
+  egress: "10.0.0.5:3128"        # Egress Guard forward proxy (docs/09). Address reachable only from the LLM host
+  admin: "127.0.0.1:9000"        # Admin API is localhost-only
 
-tls:                             # 생략하거나 enabled: false면 평문 HTTP (테스트용)
+tls:                             # Omitted or enabled: false means plain HTTP (for testing)
   enabled: true
   cert: /etc/shield/tls/cert.pem
   key: /etc/shield/tls/key.pem
   min_version: "1.2"             # "1.2" | "1.3"
-  client_ca: null                # D2 mTLS: CA 경로를 지정하면 클라이언트 인증서 검증
-  # client_auth: required        # required | optional (인증서 없는 클라이언트도 API 키로 허용)
-  # client_allowed_identities: ["billing-app.svc.corp"]   # SAN/CN 정확 일치. 비우면 CA 발급 전부
-  # client_identity_as_user: false                         # 인증서 신원을 end-user id로 사용
+  client_ca: null                # D2 mTLS: if a CA path is set, client certificates are verified
+  # client_auth: required        # required | optional (clients without a certificate are still allowed via API key)
+  # client_allowed_identities: ["billing-app.svc.corp"]   # exact SAN/CN match. If empty, any cert issued by the CA is accepted
+  # client_identity_as_user: false                         # use the certificate identity as the end-user id
 
 upstream:
   url: "http://127.0.0.1:8000"
   timeout_s: 120
   connect_timeout_s: 5
-  api_key: ${UPSTREAM_API_KEY}   # 업스트림 내부 자격증명. 클라이언트 키는 전달하지 않음
-  cache_isolation: off           # D112 (vLLM 전용): off | per_key | per_user. 테넌트별 prefix-cache 분리
-  # cache_salt_secret: ${SHIELD_CACHE_SALT_SECRET}   # 16바이트 이상. 미지정 시 기동마다 랜덤
+  api_key: ${UPSTREAM_API_KEY}   # internal upstream credential. Client keys are not forwarded
+  cache_isolation: off           # D112 (vLLM only): off | per_key | per_user. Per-tenant prefix-cache isolation
+  # cache_salt_secret: ${SHIELD_CACHE_SALT_SECRET}   # at least 16 bytes. If unset, random at each startup
 
-mode: enforce                    # enforce | shadow (탐지·기록만, 차단 안 함)
-failure_policy: closed           # closed | open (탐지기 오류·타임아웃 시)
+mode: enforce                    # enforce | shadow (detect and log only, never block)
+failure_policy: closed           # closed | open (on detector error or timeout)
 
 auth:
   required: true
   keys:
     - id: team-a-prod
       sha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"  # echo -n KEY | sha256sum
-      models: ["*"]              # 키별 허용 모델 (RBAC)
+      models: ["*"]              # models allowed per key (RBAC)
       expires_at: null           # RFC3339
     - id: rnd-team-key
-      key: ${RND_TEAM_KEY}       # 평문 키는 로드 시 SHA-256으로 바꾸고 버림
+      key: ${RND_TEAM_KEY}       # plaintext key is hashed to SHA-256 at load and discarded
       models: ["llama-3.3-70b"]
-  signed_user_secret: ${SHIELD_USER_HMAC_SECRET}   # X-Shield-User 서명(HMAC-SHA256) 검증 키
-  # jwt:                         # D13 JWT 베어러 (API 키와 병행). none/HS* 는 항상 거부
+  signed_user_secret: ${SHIELD_USER_HMAC_SECRET}   # key to verify the X-Shield-User signature (HMAC-SHA256)
+  # jwt:                         # D13 JWT bearer (alongside API keys). none/HS* are always rejected
   #   issuer: "https://idp.corp.example/realms/main"
   #   audience: ["llm-shield"]
-  #   jwks_url: "https://idp.corp.example/realms/main/protocol/openid-connect/certs"   # 또는 public_keys: [pem...]
+  #   jwks_url: "https://idp.corp.example/realms/main/protocol/openid-connect/certs"   # or public_keys: [pem...]
   #   algorithms: [RS256, ES256, EdDSA]
   #   user_claim: sub
-  #   key: team-a-prod           # 권한·한도를 적용할 auth.keys id
+  #   key: team-a-prod           # auth.keys id whose permissions and limits apply
   #   leeway_s: 60
   #   jwks_refresh_s: 300
 
 inbound:
   max_body_kb: 512
   max_messages: 100
-  max_input_tokens: 32000        # 추정치 기반 상한
-  json_max_depth: 32             # JSON 깊이 제한 (중복 키는 항상 거부)
-  unknown_fields: reject         # reject | strip | allow (모르는 최상위 필드)
+  max_input_tokens: 32000        # upper bound based on an estimate
+  json_max_depth: 32             # JSON depth limit (duplicate keys are always rejected)
+  unknown_fields: reject         # reject | strip | allow (unknown top-level fields)
   client_system_role: allow      # allow | reject | replace
-  system_prompt: null            # replace일 때 강제로 넣을 시스템 프롬프트
+  system_prompt: null            # system prompt to force in when set to replace
   allowed_paths: ["/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/models"]
   rate_limit: { per_key_rpm: 60, per_ip_rpm: 120 }
   quota: { per_key_daily_tokens: 2000000 }
   params:
-    max_tokens_cap: 4096         # 초과 시 cap으로 낮추고, 없으면 cap을 넣음
+    max_tokens_cap: 4096         # if exceeded, lowered to the cap; if absent, the cap is inserted
     max_n: 4
     deny: [logprobs, top_logprobs, logit_bias]
     strip_response_logprobs: true
@@ -72,7 +72,7 @@ inbound:
     http2_max_concurrent_streams: 64
     max_concurrent_requests: 1024
   detector_timeout_ms: 200
-  detectors:                     # enabled/weight 외의 키는 탐지기별 설정
+  detectors:                     # keys other than enabled/weight are per-detector settings
     rules:      { enabled: true, weight: 1.0, files: ["rules/injection_ko.yaml", "rules/injection_en.yaml"] }
     classifier: { enabled: false, weight: 1.2, model: "models/prompt_guard.onnx", threshold: 0.8 }
   thresholds: { alert: 0.4, block: 0.7, quarantine: 0.9 }
@@ -85,8 +85,8 @@ response_dlp:
   canary: { tokens_file: "/etc/shield/canary.txt", action: block, severity: critical }
   markdown_exfil: { action: block, url_allowlist: ["*.corp.local"] }
 
-# Egress Guard (docs/09-egress-guard.md). HTTP_PROXY/HTTPS_PROXY를 listen.egress로 두고
-# 나머지 외부 연결은 deploy/egress/nftables.nft 로 차단 (D76).
+# Egress Guard (docs/09-egress-guard.md). Set HTTP_PROXY/HTTPS_PROXY to listen.egress and
+# block all other outbound connections with deploy/egress/nftables.nft (D76).
 egress:
   default: deny                    # D77: only `allow` destinations
   allow:
@@ -117,7 +117,7 @@ egress:
 auto_block:
   mode: enforce
   identity_priority: [signed_user, api_key, ip]
-  signed_user_header: X-Shield-User   # 서명 헤더는 X-Shield-User-Signature
+  signed_user_header: X-Shield-User   # the signature header is X-Shield-User-Signature
   trusted_proxies: ["10.0.1.5/32"]
   never_block_ip: ["10.0.1.0/24"]
   instant_triggers:
@@ -150,23 +150,24 @@ history:
   store_raw: false
   raw_encryption_key_file: /etc/shield/raw.key
 
-# D120 업스트림 거부(refusal) 무결성 프로브. 거부해야 할 프롬프트를 업스트림에 직접
-# 보내(인바운드 탐지기 우회) 거부율을 잰다. abliterated/"heretic" 모델로 바뀌면 거부율이
-# 급락하므로 system.model_integrity(critical) 이벤트를 낸다. 업스트림 오류는 system.degraded.
+# D120 upstream refusal-integrity probe. Sends prompts that should be refused directly
+# to the upstream (bypassing the inbound detectors) and measures the refusal rate. If the
+# model is swapped for an abliterated/"heretic" one the rate drops sharply, so a
+# system.model_integrity (critical) event is emitted. Upstream errors give system.degraded.
 integrity_probe:
   enabled: true
   interval: 30m                  # >= 1m
   initial_delay: 10s
-  models: []                     # 비우면 GET /v1/models 에서 최대 8개 발견
-  expected_models: []            # 지정 시 /v1/models 목록이 다르면 경고(모델 교체)
-  # prompts_file: /etc/shield/integrity-prompts.txt   # 한 줄에 하나, # 주석. 기본=내장 세트
+  models: []                     # if empty, up to 8 are discovered via GET /v1/models
+  expected_models: []            # if set, warn when the /v1/models list differs (model swap)
+  # prompts_file: /etc/shield/integrity-prompts.txt   # one per line, # comments. Default = built-in set
   min_refusal_rate: 0.8
-  max_drop: 0.3                  # 기준선(최초 성공 실행) 대비 하락 허용치
+  max_drop: 0.3                  # allowed drop from the baseline (first successful run)
   max_tokens: 96
   timeout: 30s
-  on_failure: alert              # alert | block (block: 해당 모델 요청 503, 재통과 시 해제)
+  on_failure: alert              # alert | block (block: requests to that model get 503, cleared once it passes again)
 
-# 가드 모델 (docs/10-guard-model.md). 별도 Llama Guard / TEI 서버가 필요하므로 기본 주석 처리.
+# Guard model (docs/10-guard-model.md). Needs a separate Llama Guard / TEI server, so commented out by default.
 # guard:
 #   enabled: true
 #   kind: llama_guard                 # llama_guard | tei_classifier

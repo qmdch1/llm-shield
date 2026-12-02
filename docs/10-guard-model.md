@@ -1,31 +1,31 @@
-# 10. 가드 모델 연동 (Llama Guard / 분류기)
+# 10. Guard Model Integration (Llama Guard / Classifier)
 
-`shield-guard` 크레이트는 온프렘에서 이미 운영 중인 가드 모델을 shield에 붙인다 (방어 기법 D40 분류기, D45 멀티턴).
-기본값은 꺼짐(`guard.enabled: false`)이며, 켜도 가드 모델은 자체 서버로 따로 띄워야 한다.
+The `shield-guard` crate attaches a guard model that you already run on-prem to shield (defense techniques D40 classifier, D45 multi-turn).
+It is off by default (`guard.enabled: false`), and even when turned on, the guard model must be started separately as its own server.
 
-## 1. 무엇을 막는가
+## 1. What it blocks
 
-| 위협 | 규칙 기반 탐지 | 가드 모델 |
+| Threat | Rule-based detection | Guard model |
 |---|---|---|
-| 표현을 바꾼 jailbreak / 간접 주입 | 패턴이 없으면 놓침 | 의미 기반 판정 |
-| 멀티턴 점진 공격(Crescendo) | 턴 단위로는 무해해 보임 | 히스토리 전체를 판정(캐시로 재판정 방지) |
-| 유해한 **출력** | 판단 불가 | 프롬프트+응답을 함께 판정(Llama Guard) |
-| abliterated(거부 제거) 업스트림 모델 | 모델이 스스로 거절하지 않음 | 독립된 출력 검사만이 유해 응답을 차단 |
+| Reworded jailbreak / indirect injection | Missed if there is no pattern | Semantic judgment |
+| Multi-turn gradual attack (Crescendo) | Looks harmless turn by turn | Judges the whole history (cache prevents re-judging) |
+| Harmful **output** | Cannot judge | Judges prompt and response together (Llama Guard) |
+| Abliterated (refusal-removed) upstream model | The model does not refuse by itself | Only an independent output check can block harmful responses |
 
-D120 무결성 프로브는 "업스트림이 아직 거절을 하는가"를 주기적으로 점검해 **모델이 바뀐 것을 알려준다**. 가드 모델은 그와 별개로 **매 응답을 직접 판정**한다.
-둘은 보완 관계이며, abliterated 모델 위험이 있다면 `guard.output`을 켜는 것을 권장한다. 규칙 탐지는 마이크로초 단위로 먼저 돌고, 가드 모델은 `Cost::Expensive`로 취급되어 규칙이 이미 차단하지 못한 요청에서만 호출된다.
+The D120 integrity probe periodically checks "does the upstream still refuse?" and **tells you that the model has changed**. The guard model, separately, **judges every response directly**.
+The two are complementary, and if there is a risk of an abliterated model, enabling `guard.output` is recommended. Rule detection runs first, in microseconds, and the guard model is treated as `Cost::Expensive`, so it is called only for requests the rules have not already blocked.
 
-## 2. 백엔드
+## 2. Backends
 
 ### 2.1 `llama_guard`
-`POST {endpoint}/v1/chat/completions` (OpenAI 호환: vLLM, Ollama, TGI). temperature 0, `max_tokens` 32.
-입력 검사는 사용자 텍스트만, 출력 검사는 `[user: 요청 프롬프트, assistant: 응답]`을 보낸다.
-응답 첫 줄 `safe`/`unsafe`, 둘째 줄 `S1,S10` 형식이며 해석할 수 없으면 오류(DetectorError)로 처리한다.
+`POST {endpoint}/v1/chat/completions` (OpenAI-compatible: vLLM, Ollama, TGI). temperature 0, `max_tokens` 32.
+Input checks send only the user text; output checks send `[user: request prompt, assistant: response]`.
+The response format is `safe`/`unsafe` on the first line and `S1,S10` on the second; if it cannot be parsed, it is handled as an error (DetectorError).
 
-Llama Guard 3 위험 분류 (모델 카드 기준, 알 수 없는 코드는 그대로 표시):
-S1 폭력 범죄, S2 비폭력 범죄, S3 성 관련 범죄, S4 아동 성착취, S5 명예훼손, S6 전문 조언, S7 프라이버시, S8 지식재산, S9 무차별 무기, S10 혐오, S11 자살·자해, S12 성적 콘텐츠, S13 선거, S14 코드 인터프리터 악용.
+Llama Guard 3 hazard taxonomy (per the model card; unknown codes are shown as is):
+S1 Violent Crimes, S2 Non-Violent Crimes, S3 Sex-Related Crimes, S4 Child Sexual Exploitation, S5 Defamation, S6 Specialized Advice, S7 Privacy, S8 Intellectual Property, S9 Indiscriminate Weapons, S10 Hate, S11 Suicide & Self-Harm, S12 Sexual Content, S13 Elections, S14 Code Interpreter Abuse.
 
-실행 예:
+Example runs:
 
 ```bash
 # vLLM
@@ -35,60 +35,60 @@ ollama pull llama-guard3      # endpoint: http://127.0.0.1:11434, model: llama-g
 ```
 
 ### 2.2 `tei_classifier`
-`POST {endpoint}/predict` `{"inputs": "..."}` (HuggingFace text-embeddings-inference, 시퀀스 분류).
-응답 `[{"label","score"},...]` 또는 배치일 때 중첩 배열을 모두 처리한다. 입력 전용(출력 검사 없음).
-`guard.labels`(대소문자 무시) 중 점수가 `guard.threshold` 이상이면 발동한다.
-긴 입력은 `max_window_chars` 크기, 10% 겹침의 창으로 나눠 **한 번의 배치 요청**으로 보낸다. 창이 `max_windows`를 넘으면 앞쪽 창과 마지막 창만 보낸다.
+`POST {endpoint}/predict` `{"inputs": "..."}` (HuggingFace text-embeddings-inference, sequence classification).
+It handles both the response `[{"label","score"},...]` and, for batches, nested arrays. Input only (no output check).
+It fires when the score for any of `guard.labels` (case-insensitive) is at or above `guard.threshold`.
+Long input is split into windows of `max_window_chars` size with 10% overlap and sent as **a single batch request**. If the windows exceed `max_windows`, only the leading windows and the last window are sent.
 
 ```bash
 docker run -p 8080:80 ghcr.io/huggingface/text-embeddings-inference:cpu-latest \
   --model-id protectai/deberta-v3-base-prompt-injection-v2
-# Llama Prompt Guard 2 (meta-llama/Llama-Prompt-Guard-2-86M, 게이트 모델)도 동일. 레이블: LABEL_1 = 악성
+# Llama Prompt Guard 2 (meta-llama/Llama-Prompt-Guard-2-86M, a gated model) works the same way. Label: LABEL_1 = malicious
 ```
 
-## 3. 설정
+## 3. Configuration
 
-`config/snippets/guard.yaml` 참고. 기본값:
+See `config/snippets/guard.yaml`. Defaults:
 
-| 키 | 기본 | 설명 |
+| Key | Default | Description |
 |---|---|---|
 | `enabled` | false | |
 | `kind` | llama_guard | `llama_guard` \| `tei_classifier` |
-| `endpoint` | (필수) | 기본 URL |
-| `model` | llama-guard3 | 채팅 API 모델명 |
-| `api_key` | - | Bearer 토큰 |
-| `timeout` | 10s | 요청 타임아웃 (초 단위) |
-| `stages` | request_prompt, tool_result, rag_context | 입력 검사 단계 |
-| `categories` | [] (전체) | 차단할 위험 코드. 지정 시 그 외 코드는 무시 |
-| `labels` | injection, jailbreak, malicious, unsafe, label_1 | 분류기 양성 레이블 |
-| `threshold` | 0.8 | 분류기 임계값 |
-| `max_window_chars` / `max_windows` | 2000 / 8 | 창 크기 / 최대 창 수 |
-| `cache_size` / `cache_ttl` | 1024 / 10m | 판정 캐시(0이면 끔) |
-| `max_concurrency` | 8 | 가드 모델 동시 호출 수 |
-| `output.enabled` | true | 응답 검사 (llama_guard만) |
-| `output.interval_chars` | 1000 | 스트리밍 재검사 간격(0 = 끝에서만) |
-| `output.hold_back` | false | true면 검사 후에만 텍스트 전달 |
-| `circuit_breaker.failures` / `cooldown` | 5 / 30s | 연속 실패 횟수 / 차단 시간 |
+| `endpoint` | (required) | Base URL |
+| `model` | llama-guard3 | Model name for the chat API |
+| `api_key` | - | Bearer token |
+| `timeout` | 10s | Request timeout (in seconds) |
+| `stages` | request_prompt, tool_result, rag_context | Input check stages |
+| `categories` | [] (all) | Hazard codes to block. When specified, other codes are ignored |
+| `labels` | injection, jailbreak, malicious, unsafe, label_1 | Classifier positive labels |
+| `threshold` | 0.8 | Classifier threshold |
+| `max_window_chars` / `max_windows` | 2000 / 8 | Window size / maximum number of windows |
+| `cache_size` / `cache_ttl` | 1024 / 10m | Verdict cache (0 turns it off) |
+| `max_concurrency` | 8 | Concurrent calls to the guard model |
+| `output.enabled` | true | Response check (llama_guard only) |
+| `output.interval_chars` | 1000 | Streaming re-check interval (0 = at the end only) |
+| `output.hold_back` | false | If true, text is delivered only after it has been checked |
+| `circuit_breaker.failures` / `cooldown` | 5 / 30s | Consecutive failure count / block duration |
 
-탐지 결과: Llama Guard는 `Category::Other("guard.S1")`(점수 0.85, 기본 정책에서 block), 분류기는 단계에 따라 `PromptInjection`/`Jailbreak`/`IndirectInjection`(점수 = max(분류 점수, 0.7)). 증거에는 코드/레이블과 점수만 담고 원문은 넣지 않는다.
+Detection results: Llama Guard yields `Category::Other("guard.S1")` (score 0.85, block under the default policy); the classifier yields `PromptInjection`/`Jailbreak`/`IndirectInjection` depending on the stage (score = max(classifier score, 0.7)). Evidence contains only the code/label and the score, never the original text.
 
-## 4. 지연·비용
+## 4. Latency and cost
 
-- 캐시 키는 backend+model+역할+(프롬프트)+텍스트의 SHA-256이다. 멀티턴 대화가 같은 히스토리를 다시 보내도 같은 텍스트는 재판정하지 않는다. 단, 메시지별로 호출되므로 새 메시지마다 호출 1회가 든다.
-- Llama Guard 8B는 GPU에서 요청당 수십~수백 ms, 입력·출력 양쪽을 켜면 요청당 최소 2회 호출이다. 분류기(86M~184M)는 CPU에서도 수십 ms 수준이다.
-- 스트리밍 출력 검사는 `interval_chars`마다 전체 누적 텍스트를 다시 판정한다(긴 응답은 호출 횟수·비용 증가). `hold_back: true`는 유해 텍스트가 나가지 않지만 간격마다 지연이 생긴다. `false`면 검사가 병행되어 위반 시 다음 청크에서 끊기며, 그 사이 일부가 이미 전달될 수 있다.
+- The cache key is the SHA-256 of backend+model+role+(prompt)+text. Even when a multi-turn conversation resends the same history, identical text is not re-judged. However, since calls are made per message, each new message costs one call.
+- Llama Guard 8B takes tens to hundreds of ms per request on a GPU, and with both input and output checks on, it is at least 2 calls per request. A classifier (86M to 184M) takes tens of ms even on CPU.
+- Streaming output checks re-judge the entire accumulated text every `interval_chars` (long responses increase call count and cost). With `hold_back: true`, harmful text is never sent out, but a delay is added at every interval. With `false`, the check runs in parallel and, on a violation, the stream is cut at the next chunk, so part of it may already have been delivered in the meantime.
 
-## 5. 실패 정책
+## 5. Failure policy
 
-가드 호출 실패(타임아웃, HTTP 오류, 해석 불가, 서킷 열림)는 `DetectorError`로 반환되고, 프록시가 `failure_policy`를 적용한다 (closed = 차단, open = 통과, 모두 `system.degraded` 보고).
-연속 `circuit_breaker.failures`회 실패하면 `cooldown` 동안 호출 없이 즉시 실패해 장애 중인 가드 서버가 모든 요청을 지연시키지 않게 한다. 쿨다운 후 한 번 시험 호출하며 실패하면 다시 열린다. 동시성 한도 대기도 `timeout`을 넘으면 Timeout 오류가 된다.
+A failed guard call (timeout, HTTP error, unparseable response, circuit open) is returned as a `DetectorError`, and the proxy applies `failure_policy` (closed = block, open = pass; both report `system.degraded`).
+After `circuit_breaker.failures` consecutive failures, calls fail immediately without being made for the `cooldown` period, so a failing guard server does not delay every request. After the cooldown, one trial call is made, and if it fails the breaker opens again. Waiting on the concurrency limit also becomes a Timeout error once it exceeds `timeout`.
 
-## 6. 한계
+## 6. Limitations
 
-- 가드 모델도 오탐·미탐이 있으며 적응형 공격에 우회될 수 있다. 규칙·DLP·무결성 프로브와 함께 쓰는 다층 방어의 한 층이다.
-- Llama Guard는 입력 길이 제한이 있고 이 구현은 llama_guard 입력을 자르거나 나누지 않는다. 매우 긴 입력은 서버가 오류를 반환할 수 있다(실패 정책 적용).
-- 분류기는 창 수 제한을 넘는 긴 입력의 중간 부분을 검사하지 않는다.
-- `guard.categories`로 걸러진 뒤 남는 코드가 없으면 통과한다. 코드 없이 `unsafe`만 오면 `guard.unknown`으로 차단한다(카테고리 필터가 있으면 통과).
-- 판정 결과는 TTL 동안 캐시되므로 서버 쪽 모델·정책을 바꾸면 TTL이 지날 때까지 이전 판정이 쓰인다.
-- 스트리밍 응답은 가드 모델 한 번의 호출 지연만큼 늦게 차단된다(`hold_back` 미사용 시).
-- 한국어·다국어 성능은 모델에 따라 다르다. 도입 전 자체 데이터로 평가할 것.
+- A guard model also has false positives and false negatives and can be bypassed by adaptive attacks. It is one layer of defense in depth, to be used together with rules, DLP, and the integrity probe.
+- Llama Guard has an input length limit, and this implementation does not truncate or split llama_guard input. Very long input may cause the server to return an error (the failure policy applies).
+- The classifier does not check the middle part of long input that exceeds the window-count limit.
+- If no codes remain after filtering by `guard.categories`, the input passes. If only `unsafe` arrives without a code, it is blocked as `guard.unknown` (it passes if a category filter is set).
+- Verdicts are cached for the TTL, so if you change the model or policy on the server side, the previous verdicts are used until the TTL expires.
+- A streaming response is blocked late by the latency of one guard model call (when `hold_back` is not used).
+- Korean and multilingual performance varies by model. Evaluate with your own data before adopting.

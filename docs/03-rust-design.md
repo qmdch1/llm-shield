@@ -1,31 +1,31 @@
-# 03. Rust 설계
+# 03. Rust Design
 
-## 워크스페이스 구조
+## Workspace Layout
 
 ```
 llm-shield/
 ├── crates/
-│   ├── shield-core/      # 공통 타입: Request/Response 모델, Finding, Event, Stage, Action
-│   ├── shield-detect/    # Detector trait와 구현체(rules, pii, secrets, canary, onnx)
-│   ├── shield-policy/    # 점수 합산, 정책 평가, 액션 결정, 자동 차단(strike)
-│   ├── shield-proxy/     # axum/hyper 리버스 프록시, SSE 스트림 검사
-│   ├── shield-egress/    # CONNECT forward proxy, DNS 가드, 컨텍스트 바인딩
-│   ├── shield-notify/    # outbox 소비, webhook 전송, 재시도, circuit breaker
-│   ├── shield-history/   # 히스토리 DB(sqlx: SQLite/PostgreSQL), 해시 체인, 조회 API
-│   └── shield-config/    # YAML 스키마(serde), 검증, hot reload
-├── bin/shield/           # main: 리스너 조립, 런타임 기동
-├── rules/                # 기본 시그니처 (ko/en)
-├── deploy/               # systemd, nftables 템플릿, docker-compose
-└── models/               # ONNX 분류기 (선택)
+│   ├── shield-core/      # Common types: Request/Response models, Finding, Event, Stage, Action
+│   ├── shield-detect/    # Detector trait and implementations (rules, pii, secrets, canary, onnx)
+│   ├── shield-policy/    # Score aggregation, policy evaluation, action decision, auto-block (strike)
+│   ├── shield-proxy/     # axum/hyper reverse proxy, SSE stream inspection
+│   ├── shield-egress/    # CONNECT forward proxy, DNS guard, context binding
+│   ├── shield-notify/    # outbox consumption, webhook delivery, retry, circuit breaker
+│   ├── shield-history/   # History DB (sqlx: SQLite/PostgreSQL), hash chain, query API
+│   └── shield-config/    # YAML schema (serde), validation, hot reload
+├── bin/shield/           # main: listener assembly, runtime startup
+├── rules/                # Default signatures (ko/en)
+├── deploy/               # systemd, nftables templates, docker-compose
+└── models/               # ONNX classifier (optional)
 ```
 
-## 주요 크레이트
+## Key Crates
 
-`tokio`, `axum`, `hyper` 1.x, `hyper-util`, `tower`/`tower-http`, `rustls`/`tokio-rustls`, `reqwest`(webhook 전송), `serde`/`serde_yaml`, `sqlx`, `regex`, `aho-corasick`, `ort`, `tokenizers`, `governor`, `arc-swap`, `notify`(파일 watch), `tracing`, `metrics` + `metrics-exporter-prometheus`, `sha2`, `hmac`, `uuid`, `hickory-dns`(DNS 가드)
+`tokio`, `axum`, `hyper` 1.x, `hyper-util`, `tower`/`tower-http`, `rustls`/`tokio-rustls`, `reqwest` (webhook delivery), `serde`/`serde_yaml`, `sqlx`, `regex`, `aho-corasick`, `ort`, `tokenizers`, `governor`, `arc-swap`, `notify` (file watch), `tracing`, `metrics` + `metrics-exporter-prometheus`, `sha2`, `hmac`, `uuid`, `hickory-dns` (DNS guard)
 
-보안 원칙: `#![forbid(unsafe_code)]`, CI에서 `cargo-audit`/`cargo-deny` 실행.
+Security principles: `#![forbid(unsafe_code)]`, and run `cargo-audit`/`cargo-deny` in CI.
 
-## 핵심 trait
+## Core Traits
 
 ```rust
 pub enum Stage { RequestPrompt, ToolResult, ResponseChunk, ResponseFinal, Egress, Transport }
@@ -34,19 +34,19 @@ pub enum Method { Deterministic, Probabilistic }
 
 pub struct Finding {
     pub detector: &'static str,
-    pub rule_id: String,             // 예: "special_token_injection"
+    pub rule_id: String,             // e.g. "special_token_injection"
     pub category: Category,          // Injection, Jailbreak, Pii(Kind), Secret, Canary, EgressViolation...
     pub method: Method,
-    pub score: f32,                  // 결정적 탐지는 1.0
-    pub span: Option<Range<usize>>,  // redact용
-    pub evidence: String,            // 이미 마스킹된 짧은 발췌
+    pub score: f32,                  // 1.0 for deterministic detection
+    pub span: Option<Range<usize>>,  // for redact
+    pub evidence: String,            // short excerpt, already masked
 }
 
 #[async_trait]
 pub trait Detector: Send + Sync {
     fn id(&self) -> &'static str;
     fn stages(&self) -> &[Stage];
-    fn cost(&self) -> Cost;          // Cheap(룰) / Expensive(ML) → 저비용 먼저 실행, 확정 시 short-circuit
+    fn cost(&self) -> Cost;          // Cheap (rules) / Expensive (ML) → run cheap ones first, short-circuit once confirmed
     async fn inspect(&self, ctx: &InspectCtx, text: &str) -> Vec<Finding>;
 }
 
@@ -62,7 +62,7 @@ pub trait PolicyEngine: Send + Sync {
     fn decide(&self, ctx: &InspectCtx, findings: &[Finding]) -> Action;
 }
 
-pub struct SecurityEvent {           // → History DB(outbox) → Notifier / Metrics
+pub struct SecurityEvent {           // → History DB (outbox) → Notifier / Metrics
     pub id: Uuid,
     pub ts: DateTime<Utc>,
     pub severity: Severity,
@@ -74,12 +74,12 @@ pub struct SecurityEvent {           // → History DB(outbox) → Notifier / Me
 }
 ```
 
-## 요청 처리 흐름
+## Request Processing Flow
 
-1. `axum` 핸들러가 `/v1/chat/completions` 요청을 받습니다. request_id를 발급하고 활성 요청 테이블(`DashMap`)에 등록합니다. 이 테이블은 egress 컨텍스트 바인딩에도 씁니다.
-2. 차단 목록(IP·사용자·키)을 확인합니다.
-3. 메시지를 정규화한 뒤 저비용 탐지기를 병렬로 돌리고(`join_all`) 필요할 때만 고비용 탐지기를 실행합니다.
-4. `PolicyEngine::decide` 결과가 Block이면 `403` + OpenAI 형식 에러 JSON을 반환하고 이벤트를 발행합니다. 차단 응답 문구는 고정해서 탐지 이유를 노출하지 않습니다.
-5. 업스트림으로 전달합니다. 클라이언트 인증 헤더는 제거하고 내부 자격증명으로 교체합니다.
-6. 스트리밍 응답은 `StreamInspector`가 SSE 이벤트를 파싱하고 hold-back 버퍼를 거쳐 DLP를 적용한 뒤 다시 직렬화합니다. Block이 나오면 스트림을 끊고 `finish_reason: "content_filter"` 청크를 보냅니다.
-7. 완료되면 활성 요청 테이블에서 제거하고 `request_log`에 메타데이터를 기록합니다.
+1. The `axum` handler receives the `/v1/chat/completions` request. It issues a request_id and registers it in the active request table (`DashMap`). This table is also used for egress context binding.
+2. Check the block list (IP, user, key).
+3. Normalize the messages, run the cheap detectors in parallel (`join_all`), and run the expensive detectors only when needed.
+4. If the `PolicyEngine::decide` result is Block, return `403` + an OpenAI-format error JSON and emit an event. The block response text is fixed so the detection reason is not exposed.
+5. Forward to the upstream. The client's authentication header is removed and replaced with internal credentials.
+6. For streaming responses, `StreamInspector` parses SSE events, applies DLP through the hold-back buffer, and then re-serializes them. If a Block occurs, it cuts the stream and sends a `finish_reason: "content_filter"` chunk.
+7. On completion, remove the entry from the active request table and record metadata in `request_log`.

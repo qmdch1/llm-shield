@@ -5,7 +5,7 @@
 ## Install and operate
 
 - [AGENTS.md](https://github.com/qmdch1/llm-shield/blob/main/AGENTS.md): step-by-step procedure for an AI agent to install Shield in front of a user's LLM (what to ask first, verification, report, rollback)
-- [docs/INSTALL.md](https://github.com/qmdch1/llm-shield/blob/main/docs/INSTALL.md): human install guide (Korean): binary, Docker, source, client examples, upgrade, uninstall
+- [docs/INSTALL.md](https://github.com/qmdch1/llm-shield/blob/main/docs/INSTALL.md): human install guide: binary, Docker, source, client examples, upgrade, uninstall
 - [install.sh](https://github.com/qmdch1/llm-shield/blob/main/install.sh): checksum-verifying installer (`--version`, `--prefix`, `--from-source`)
 - [config/shield.example.yaml](https://github.com/qmdch1/llm-shield/blob/main/config/shield.example.yaml): every configuration option, commented
 

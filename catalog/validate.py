@@ -1,10 +1,10 @@
-"""카탈로그 검증: python3 -I catalog/validate.py [catalog_dedup.jsonl 경로]
+"""Catalog validation: python3 -I catalog/validate.py [path to catalog_dedup.jsonl]
 
-- JSONL 형식, 필드 집합, 열거값, uid 고유
-- parent_uid 존재, 자기 참조 없음
-- defenses가 docs/05에 있는 번호만 참조
-- coverage가 defenses·proxy_stage와 일치
-- (선택) catalog_dedup.jsonl의 모든 uid가 존재
+- JSONL format, field set, enum values, unique uid
+- parent_uid exists and is not self-referential
+- defenses reference only numbers present in docs/05
+- coverage matches defenses and proxy_stage
+- (optional) every uid in catalog_dedup.jsonl is present
 """
 import json, re, sys, os
 from collections import Counter
@@ -66,7 +66,7 @@ for r in rows:
     if r["coverage"] != exp: err(f"{u}: coverage {r['coverage']} != expected {exp}")
     if (r["coverage"] == "gap") != bool(r["gap_reason"]): err(f"{u}: gap_reason mismatch")
 
-# 참조된 방어 기법 번호는 1부터 연속이어야 한다
+# Defense technique numbers must be contiguous starting from 1
 if sorted(dstage) != list(range(1, max(dstage) + 1)): err("docs/05 defense numbers are not contiguous")
 
 if len(sys.argv) > 1:

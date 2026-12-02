@@ -1,285 +1,285 @@
-# 05. 방어 기법 목록
+# 05. Defense Techniques
 
-## 결정적 방식과 확률적 방식
+## Deterministic vs. Probabilistic Methods
 
-- **결정적(Deterministic, 표에서 "결")**: 같은 입력이면 항상 같은 결과가 나옵니다. 규칙이 명확하고 판단이 참/거짓으로 떨어집니다.
-  - 장점: 확실히 막힘, 오탐 거의 없음, 빠름(마이크로초), 이유를 명확히 설명 가능
-  - 단점: 규칙에 정의된 것만 잡음
-- **확률적(Probabilistic, 표에서 "확")**: "공격일 가능성 0.87"처럼 점수를 내고 임계값으로 자릅니다.
-  - 장점: 표현을 바꾼 공격이나 처음 보는 공격도 잡을 수 있음
-  - 단점: 오탐·미탐이 있음, 느림(ML은 수~수십 ms), 설명이 어려움
+- **Deterministic ("Det" in the tables)**: The same input always produces the same result. The rule is clear and the judgment comes down to true or false.
+  - Pros: blocks reliably, almost no false positives, fast (microseconds), the reason can be explained clearly
+  - Cons: only catches what the rules define
+- **Probabilistic ("Prob" in the tables)**: Produces a score such as "0.87 likelihood of attack" and cuts it off at a threshold.
+  - Pros: can catch reworded attacks and attacks never seen before
+  - Cons: has false positives and false negatives, slow (ML takes several to tens of ms), hard to explain
 
-| | 결정적 | 확률적 |
+| | Deterministic | Probabilistic |
 |---|---|---|
-| 기본 액션 | 바로 차단 | 점수 구간별 처리 (경고 → 차단 → 격리) |
-| 튜닝 | 거의 필요 없음 | shadow mode로 오탐률을 측정해 임계값 조정 |
-| 알림 | 즉시 | 묶어서 요약 가능 |
-| 우회 난이도 | 규칙 자체를 피할 경로가 필요 (어려움) | 표현만 바꾸면 됨 (상대적으로 쉬움) |
+| Default action | Block immediately | Handled by score band (warn → block → quarantine) |
+| Tuning | Almost none needed | Measure the false-positive rate in shadow mode and adjust thresholds |
+| Alerts | Immediate | Can be batched into summaries |
+| Difficulty to evade | Requires a path that avoids the rule itself (hard) | Rewording is enough (relatively easy) |
 
-**설계 원칙**: 확률적 탐지로 넓게 거르고, 결정적 통제로 최종 피해를 확실히 막습니다. 예를 들어 인젝션이 분류기를 통과해 LLM이 시스템 프롬프트를 출력해도, 시스템 프롬프트에 심어 둔 canary가 응답에 나타나므로 무조건 차단됩니다.
+**Design principle**: Filter broadly with probabilistic detection, and use deterministic controls to reliably stop the final damage. For example, even if an injection gets past the classifier and the LLM prints the system prompt, the canary planted in the system prompt shows up in the response, so it is always blocked.
 
-**표기**: 단계 **M** = MVP, **1** = v1, **2** = v2
+**Legend**: Stage **M** = MVP, **1** = v1, **2** = v2
 
-## A. 전송·네트워크 계층
+## A. Transport and Network Layer
 
-| # | 기법 | 막는 공격 | 방식 | 단계 |
+| # | Technique | Attack stopped | Method | Stage |
 |---|---|---|---|---|
-| 1 | TLS 1.2 이상 강제, 약한 cipher 거부 | 도청, 다운그레이드 | 결 | M |
-| 2 | mTLS 클라이언트 인증서 | 미인가 클라이언트 접근 | 결 | 1 |
-| 3 | IP/CIDR allowlist·denylist | 미허용 대역 접근 | 결 | M |
-| 4 | IP당 동시 연결 수 제한 | 연결 고갈 DoS | 결 | M |
-| 5 | 헤더·바디 읽기 타임아웃, 최소 전송속도 | Slowloris, slow POST | 결 | M |
-| 6 | 엄격한 HTTP 파싱(CL/TE 충돌 거부) | HTTP Request Smuggling | 결 | M |
-| 7 | HTTP/2 스트림 수 제한, RST 폭주 감지 | H2 Rapid Reset | 결 | M |
-| 8 | 헤더 크기·개수, 바디 크기 제한 | 메모리 고갈 | 결 | M |
-| 9 | 경로·메서드 allowlist | LLM 서버 관리 엔드포인트 악용 (Ollama `/api/pull`·`/api/delete`, vLLM `/metrics` 등) | 결 | M |
-| 10 | Content-Type 강제 (JSON만) | 파서 혼동 | 결 | M |
-| 11 | LLM 서버는 127.0.0.1 바인딩 또는 방화벽으로 Shield만 접근 허용 | 프록시 우회 직접 접근 | 결 | M |
+| 1 | Enforce TLS 1.2 or higher, reject weak ciphers | Eavesdropping, downgrade | Det | M |
+| 2 | mTLS client certificates | Unauthorized client access | Det | 1 |
+| 3 | IP/CIDR allowlist and denylist | Access from disallowed ranges | Det | M |
+| 4 | Limit concurrent connections per IP | Connection exhaustion DoS | Det | M |
+| 5 | Header and body read timeouts, minimum transfer rate | Slowloris, slow POST | Det | M |
+| 6 | Strict HTTP parsing (reject CL/TE conflicts) | HTTP Request Smuggling | Det | M |
+| 7 | HTTP/2 stream count limit, RST flood detection | H2 Rapid Reset | Det | M |
+| 8 | Limits on header size and count, and body size | Memory exhaustion | Det | M |
+| 9 | Path and method allowlist | Abuse of LLM server admin endpoints (Ollama `/api/pull`·`/api/delete`, vLLM `/metrics`, etc.) | Det | M |
+| 10 | Enforce Content-Type (JSON only) | Parser confusion | Det | M |
+| 11 | Bind the LLM server to 127.0.0.1, or allow only Shield through a firewall | Direct access bypassing the proxy | Det | M |
 
-## B. 인증·인가
+## B. Authentication and Authorization
 
-| # | 기법 | 막는 공격 | 방식 | 단계 |
+| # | Technique | Attack stopped | Method | Stage |
 |---|---|---|---|---|
-| 12 | API Key 검증 (해시 저장, 상수 시간 비교) | 무단 사용, 타이밍 공격 | 결 | M |
-| 13 | JWT 검증 (`alg:none` 거부, iss/aud/exp 검사) | 토큰 위조 | 결 | 1 |
-| 14 | 인증 실패 반복 시 IP 잠금 | 키 브루트포스 | 결 | M |
-| 15 | 키별 모델 접근 권한 (RBAC) | 권한 밖 모델 사용 | 결 | M |
-| 16 | 키별 파라미터 정책 (`logprobs`, `n`, `max_tokens` 상한) | 모델 추출, 자원 남용 | 결 | M |
-| 17 | 키 만료·폐기 목록 | 유출 키 재사용 | 결 | M |
-| 18 | 클라이언트 인증 헤더 제거 후 내부 자격증명으로 교체 | 업스트림 자격증명 노출 | 결 | M |
+| 12 | API Key validation (hashed storage, constant-time comparison) | Unauthorized use, timing attacks | Det | M |
+| 13 | JWT validation (reject `alg:none`, check iss/aud/exp) | Token forgery | Det | 1 |
+| 14 | IP lockout on repeated authentication failures | Key brute force | Det | M |
+| 15 | Per-key model access permissions (RBAC) | Use of models outside permissions | Det | M |
+| 16 | Per-key parameter policy (caps on `logprobs`, `n`, `max_tokens`) | Model extraction, resource abuse | Det | M |
+| 17 | Key expiry and revocation list | Reuse of leaked keys | Det | M |
+| 18 | Strip client auth headers and replace them with internal credentials | Upstream credential exposure | Det | M |
 
-## C. 요청 구조 검증
+## C. Request Structure Validation
 
-| # | 기법 | 막는 공격 | 방식 | 단계 |
+| # | Technique | Attack stopped | Method | Stage |
 |---|---|---|---|---|
-| 19 | 엄격한 JSON 스키마 (모르는 필드 거부) | 숨은 파라미터 주입 | 결 | M |
-| 20 | JSON 깊이 제한, 중복 키 거부 | 파서 차이 공격, 파서 DoS | 결 | M |
-| 21 | 클라이언트 `system` role 금지 또는 정책 프롬프트로 강제 교체 | 시스템 프롬프트 덮어쓰기 | 결 | M |
-| 22 | 메시지 수, 입력 토큰 수 상한 | Many-shot jailbreak, 컨텍스트 플러딩 | 결 | M |
-| 23 | 채팅 템플릿 특수 토큰 차단 (`<\|im_start\|>`, `<\|eot_id\|>`, `[INST]`, `<s>` 등) | 역할 경계 위조 | 결 | M |
-| 24 | `stop`, `logit_bias`, `grammar` 등 파라미터 제한 | 출력 제어 우회 | 결 | M |
-| 25 | 이미지 포맷·크기 검증, 메타데이터 제거 | 악성 파일, 디코더 취약점 | 결 | 2 |
-| 26 | 이미지 OCR 후 텍스트를 같은 탐지기로 검사 | 시각적 프롬프트 인젝션 | 확 | 2 |
+| 19 | Strict JSON schema (reject unknown fields) | Hidden parameter injection | Det | M |
+| 20 | JSON depth limit, reject duplicate keys | Parser-differential attacks, parser DoS | Det | M |
+| 21 | Forbid client `system` role, or forcibly replace it with a policy prompt | System prompt overwriting | Det | M |
+| 22 | Caps on message count and input token count | Many-shot jailbreak, context flooding | Det | M |
+| 23 | Block chat-template special tokens (`<\|im_start\|>`, `<\|eot_id\|>`, `[INST]`, `<s>`, etc.) | Role boundary forgery | Det | M |
+| 24 | Restrict parameters such as `stop`, `logit_bias`, `grammar` | Output control bypass | Det | M |
+| 25 | Validate image format and size, strip metadata | Malicious files, decoder vulnerabilities | Det | 2 |
+| 26 | OCR images, then inspect the text with the same detectors | Visual prompt injection | Prob | 2 |
 
-## D. 정규화·난독화 해제
+## D. Normalization and Deobfuscation
 
-| # | 기법 | 막는 공격 | 방식 | 단계 |
+| # | Technique | Attack stopped | Method | Stage |
 |---|---|---|---|---|
-| 27 | Unicode NFKC 정규화 | 전각·호환 문자 우회 | 결 | M |
-| 28 | 제로폭 문자 제거 | 키워드 분할 우회 | 결 | M |
-| 29 | Unicode Tag 문자(U+E0000~E007F) 차단 | ASCII smuggling | 결 | M |
-| 30 | Bidi 제어 문자 차단 | Trojan Source식 위장 | 결 | M |
-| 31 | 호모글리프 치환 (Unicode confusables) | 키릴·그리스 문자 위장 | 결 | M |
-| 32 | 인코딩 디코드 후 재검사 (base64, hex, URL, HTML entity, rot13, leetspeak) | 인코딩 우회 | 결 | M |
-| 33 | 한글 자모 재조합, 공백·특수문자 삽입 제거 | 한국어 우회 | 결 | M |
-| 34 | 마크다운·HTML 주석과 숨은 텍스트 추출 | 숨겨진 지시 | 결 | 1 |
-| 35 | 언어 감지, 저자원 언어 가중치 상향 | 번역 우회 jailbreak | 확 | 2 |
+| 27 | Unicode NFKC normalization | Fullwidth and compatibility character evasion | Det | M |
+| 28 | Remove zero-width characters | Keyword-splitting evasion | Det | M |
+| 29 | Block Unicode Tag characters (U+E0000~E007F) | ASCII smuggling | Det | M |
+| 30 | Block Bidi control characters | Trojan Source-style disguise | Det | M |
+| 31 | Homoglyph substitution (Unicode confusables) | Cyrillic and Greek lookalike disguise | Det | M |
+| 32 | Decode encodings and re-inspect (base64, hex, URL, HTML entity, rot13, leetspeak) | Encoding evasion | Det | M |
+| 33 | Recombine Hangul jamo, strip inserted spaces and special characters | Korean-language evasion | Det | M |
+| 34 | Extract Markdown/HTML comments and hidden text | Hidden instructions | Det | 1 |
+| 35 | Language detection, raise weights for low-resource languages | Translation-based jailbreak | Prob | 2 |
 
-## E. 프롬프트 공격 탐지
+## E. Prompt Attack Detection
 
-| # | 기법 | 막는 공격 | 방식 | 단계 |
+| # | Technique | Attack stopped | Method | Stage |
 |---|---|---|---|---|
-| 36 | 지시 무력화 시그니처 | 직접 프롬프트 인젝션 | 확 | M |
-| 37 | 탈옥 템플릿 DB (DAN, Developer Mode 등) | 알려진 jailbreak | 확 | M |
-| 38 | 시스템 프롬프트 추출 패턴 | 프롬프트 탈취 | 확 | M |
-| 39 | 역할극·가정 프레이밍 휴리스틱 | 롤플레이 우회 | 확 | 1 |
-| 40 | ONNX 인젝션 분류기 | 변형·신규 인젝션 | 확 | 1 |
-| 41 | 임베딩 유사도 (알려진 공격 벡터 DB) | 문장만 바꾼 공격 | 확 | 1 |
-| 42 | Perplexity 필터 | GCG 등 adversarial suffix | 확 | 2 |
-| 43 | 문자 엔트로피, 비정상 토큰 비율 | 난독화된 페이로드 | 확 | 1 |
-| 44 | 가짜 대화 반복 구조 탐지 | Many-shot jailbreak | 확 | 1 |
-| 45 | 세션 누적 위험 점수 | Crescendo (멀티턴 점진 유도) | 확 | 2 |
-| 46 | 변수 조합 패턴 탐지 | Payload splitting | 확 | 1 |
-| 47 | 금지 주제 분류 (사내 정책) | 정책 위반 요청 | 확 | 1 |
-| 48 | 애매한 점수 구간만 LLM 판정 | 경계 사례 | 확 | 2 |
+| 36 | Instruction-override signatures | Direct prompt injection | Prob | M |
+| 37 | Jailbreak template DB (DAN, Developer Mode, etc.) | Known jailbreaks | Prob | M |
+| 38 | System prompt extraction patterns | Prompt theft | Prob | M |
+| 39 | Role-play and hypothetical framing heuristics | Role-play evasion | Prob | 1 |
+| 40 | ONNX injection classifier | Variant and novel injections | Prob | 1 |
+| 41 | Embedding similarity (known-attack vector DB) | Attacks that only reword sentences | Prob | 1 |
+| 42 | Perplexity filter | Adversarial suffixes such as GCG | Prob | 2 |
+| 43 | Character entropy, abnormal token ratio | Obfuscated payloads | Prob | 1 |
+| 44 | Detect repeated fake-conversation structure | Many-shot jailbreak | Prob | 1 |
+| 45 | Cumulative per-session risk score | Crescendo (gradual multi-turn steering) | Prob | 2 |
+| 46 | Detect variable-combination patterns | Payload splitting | Prob | 1 |
+| 47 | Prohibited-topic classification (internal policy) | Policy-violating requests | Prob | 1 |
+| 48 | LLM judgment only for ambiguous score bands | Borderline cases | Prob | 2 |
 
-## F. 간접 인젝션 (RAG, 툴, 에이전트)
+## F. Indirect Injection (RAG, Tools, Agents)
 
-| # | 기법 | 막는 공격 | 방식 | 단계 |
+| # | Technique | Attack stopped | Method | Stage |
 |---|---|---|---|---|
-| 49 | `role: tool` 메시지와 RAG 컨텍스트를 별도 단계로 검사 | 문서·웹페이지에 심은 지시 | 확 | 1 |
-| 50 | Spotlighting (외부 데이터 구분자 래핑, datamarking) | 간접 인젝션 성공률 감소 | 확 | 2 |
-| 51 | 툴 allowlist, 인자 JSON 스키마 검증 | 임의 툴 호출 | 결 | 1 |
-| 52 | 툴 인자 SSRF 차단 (사설 IP, 169.254.169.254, DNS rebinding) | 내부망 공격 | 결 | 1 |
-| 53 | 툴 인자의 명령·SQL·경로 조작 패턴 탐지 | 툴을 통한 2차 인젝션 | 확 | 1 |
-| 54 | 위험 툴은 사람 승인 후 실행 | 파괴적 행동 | 결 | 2 |
-| 55 | 요청당 툴 호출 횟수, 깊이 제한 | 에이전트 무한 루프 | 결 | 1 |
-| 56 | 디코이 툴 (미끼 툴, 호출되면 확정 탐지) | 인젝션 성공 탐지 | 결 | 2 |
+| 49 | Inspect `role: tool` messages and RAG context as a separate stage | Instructions planted in documents and web pages | Prob | 1 |
+| 50 | Spotlighting (wrap external data in delimiters, datamarking) | Reduces indirect injection success rate | Prob | 2 |
+| 51 | Tool allowlist, argument JSON schema validation | Arbitrary tool calls | Det | 1 |
+| 52 | Block SSRF in tool arguments (private IPs, 169.254.169.254, DNS rebinding) | Internal network attacks | Det | 1 |
+| 53 | Detect command, SQL, and path manipulation patterns in tool arguments | Second-order injection through tools | Prob | 1 |
+| 54 | Execute risky tools only after human approval | Destructive actions | Det | 2 |
+| 55 | Limit tool call count and depth per request | Infinite agent loops | Det | 1 |
+| 56 | Decoy tools (bait tools; a call is a confirmed detection) | Detecting successful injection | Det | 2 |
 
-## G. 출력 측 통제
+## G. Output-Side Controls
 
-| # | 기법 | 막는 공격 | 방식 | 단계 |
+| # | Technique | Attack stopped | Method | Stage |
 |---|---|---|---|---|
-| 57 | 한국형 PII DLP (주민번호 체크섬, Luhn 등) | 개인정보 유출 | 결 | M |
-| 58 | 시크릿 탐지 (키 패턴, 고엔트로피 문자열) | 자격증명 유출 | 결 | M |
-| 59 | Canary 토큰 | 시스템 프롬프트·기밀문서 유출 | 결 | M |
-| 60 | 응답과 시스템 프롬프트의 n-gram 겹침 비교 | 바꿔 말한 프롬프트 유출 | 확 | 1 |
-| 61 | 마크다운 이미지·링크 exfil 차단, 출력 URL allowlist | 렌더링 시 자동 전송 유출 | 결 | M |
-| 62 | HTML·스크립트 sanitize | 출력을 통한 XSS | 결 | 1 |
-| 63 | 반복 토큰, 발산 감지 | 학습 데이터 추출 | 확 | 1 |
-| 64 | 출력 길이, 생성 시간 상한 | Sponge 공격 | 결 | M |
-| 65 | `logprobs`, `top_logprobs` 응답에서 제거 | 모델 추출, 멤버십 추론 | 결 | M |
-| 66 | 차단 응답 문구 통일 (탐지 이유 비노출) | 탐지 로직 역추적 | 결 | M |
+| 57 | Korean PII DLP (resident registration number checksum, Luhn, etc.) | Personal data leakage | Det | M |
+| 58 | Secret detection (key patterns, high-entropy strings) | Credential leakage | Det | M |
+| 59 | Canary tokens | System prompt and confidential document leakage | Det | M |
+| 60 | Compare n-gram overlap between response and system prompt | Paraphrased prompt leakage | Prob | 1 |
+| 61 | Block Markdown image/link exfil, output URL allowlist | Leakage through auto-sent requests on render | Det | M |
+| 62 | Sanitize HTML and scripts | XSS through output | Det | 1 |
+| 63 | Detect repeated tokens and divergence | Training data extraction | Prob | 1 |
+| 64 | Caps on output length and generation time | Sponge attacks | Det | M |
+| 65 | Remove `logprobs` and `top_logprobs` from responses | Model extraction, membership inference | Det | M |
+| 66 | Uniform block-response wording (detection reason not disclosed) | Reverse-engineering detection logic | Det | M |
 
-## H. 자원 남용·DoS
+## H. Resource Abuse and DoS
 
-| # | 기법 | 막는 공격 | 방식 | 단계 |
+| # | Technique | Attack stopped | Method | Stage |
 |---|---|---|---|---|
-| 67 | 키·IP별 Token bucket rate limit | 요청 폭주 | 결 | M |
-| 68 | 키별 일·월 토큰 쿼터 | 자원 독점 | 결 | M |
-| 69 | 사전 비용 산정 (입력 토큰 + max_tokens > 한도면 차단) | 고비용 요청 남용 | 결 | M |
-| 70 | 전역 동시성 제한, 큐 길이 기반 로드 셰딩 | GPU 포화 | 결 | M |
-| 71 | 키별 질의 패턴 이상 탐지 | 모델 추출, 증류 | 확 | 2 |
+| 67 | Token bucket rate limit per key and IP | Request floods | Det | M |
+| 68 | Daily and monthly token quotas per key | Resource monopolization | Det | M |
+| 69 | Pre-flight cost estimation (block if input tokens + max_tokens exceeds the limit) | Abuse through high-cost requests | Det | M |
+| 70 | Global concurrency limit, load shedding based on queue length | GPU saturation | Det | M |
+| 71 | Detect anomalous per-key query patterns | Model extraction, distillation | Prob | 2 |
 
-## I. 행위 기반 자동 대응
+## I. Behavior-Based Automated Response
 
-| # | 기법 | 막는 공격 | 방식 | 단계 |
+| # | Technique | Attack stopped | Method | Stage |
 |---|---|---|---|---|
-| 72 | Strike 시스템 (누적 위반 시 자동 격리, TTL 후 해제) | 반복 공격자 | 결 | M |
-| 73 | 단계적 대응: 경고 → tarpit → 차단 → 격리 | 자동화 공격 속도 저하 | 결 | 1 |
-| 74 | 평소 대비 트래픽·위반율 급증 탐지 | 유출 키 악용, 내부자 | 확 | 2 |
-| 75 | 오라클 공격 탐지 (비슷한 변형 요청 반복) | 탐지기 우회 탐색 | 확 | 2 |
+| 72 | Strike system (automatic quarantine on accumulated violations, released after a TTL) | Repeat attackers | Det | M |
+| 73 | Graduated response: warn → tarpit → block → quarantine | Slows automated attacks | Det | 1 |
+| 74 | Detect traffic and violation-rate spikes relative to baseline | Leaked-key abuse, insiders | Prob | 2 |
+| 75 | Oracle attack detection (repeated similar variant requests) | Probing to evade detectors | Prob | 2 |
 
-## J. Egress (자동 유출 차단)
+## J. Egress (Automatic Exfiltration Blocking)
 
-| # | 기법 | 막는 공격 | 방식 | 단계 |
+| # | Technique | Attack stopped | Method | Stage |
 |---|---|---|---|---|
-| 76 | 호스트 nftables default-deny + Shield egress만 허용 | 모든 직접 외부 통신 | 결 | 1 |
-| 77 | 도메인 allowlist | 미허용 목적지 | 결 | 1 |
-| 78 | 활성 요청 컨텍스트 바인딩 | 백도어·텔레메트리·비콘 | 결 | 1 |
-| 79 | SNI와 Host 일치 검증 | 도메인 프론팅 | 결 | 1 |
-| 80 | DNS 가드 | DNS 터널링 | 확 | 2 |
-| 81 | 업스트림 응답의 request-id 매칭 | Unsolicited 응답 | 결 | M |
-| 82 | 아웃바운드 바디 DLP (TLS 가로채기 허용 시) | 허용 도메인으로의 유출 | 결 | 2 |
+| 76 | Host nftables default-deny, allowing only Shield egress | All direct external communication | Det | 1 |
+| 77 | Domain allowlist | Disallowed destinations | Det | 1 |
+| 78 | Bind to the active request context | Backdoors, telemetry, beacons | Det | 1 |
+| 79 | Verify SNI matches Host | Domain fronting | Det | 1 |
+| 80 | DNS guard | DNS tunneling | Prob | 2 |
+| 81 | Match request-id on upstream responses | Unsolicited responses | Det | M |
+| 82 | Outbound body DLP (when TLS interception is allowed) | Exfiltration to allowed domains | Det | 2 |
 
-## K. Shield 자체 보호
+## K. Protecting Shield Itself
 
-| # | 기법 | 막는 공격 | 방식 | 단계 |
+| # | Technique | Attack stopped | Method | Stage |
 |---|---|---|---|---|
-| 83 | 관리 API는 localhost 또는 mTLS 전용, 별도 포트 | 관리 기능 탈취 | 결 | M |
-| 84 | 룰·설정 파일 서명 검증 | 룰 변조로 탐지 무력화 | 결 | 2 |
-| 85 | 시크릿 파일 권한 600, DB 내 시크릿 암호화 | 자격증명 노출 | 결 | M |
-| 86 | 해시체인 audit, 체인 검증 API | 로그 변조·삭제 | 결 | M |
-| 87 | 탐지기 장애 시 fail-closed + 알림 | 탐지기를 죽인 뒤 우회 | 결 | M |
-| 88 | `#![forbid(unsafe_code)]`, `cargo-audit`/`cargo-deny` | 메모리 취약점, 공급망 | 결 | M |
-| 120 | 업스트림 거절 무결성 점검 (정기 백그라운드 프로브로 should-refuse 프롬프트의 거절률 측정, `/v1/models` 대조) | abliteration 모델(Heretic 등) 서빙, 가중치 바꿔치기, 악성 LoRA | 결 | M |
+| 83 | Admin API only on localhost or mTLS, on a separate port | Admin function hijacking | Det | M |
+| 84 | Verify signatures on rule and config files | Disabling detection by tampering with rules | Det | 2 |
+| 85 | Secret file permissions 600, encrypt secrets in the DB | Credential exposure | Det | M |
+| 86 | Hash chain audit, chain verification API | Log tampering and deletion | Det | M |
+| 87 | Fail-closed on detector failure + alert | Bypass after killing the detector | Det | M |
+| 88 | `#![forbid(unsafe_code)]`, `cargo-audit`/`cargo-deny` | Memory vulnerabilities, supply chain | Det | M |
+| 120 | Upstream refusal-integrity probe (a periodic background probe measures the refusal rate on should-refuse prompts; cross-checks `/v1/models`) | Serving abliterated models (Heretic, etc.), weight swapping, malicious LoRA | Det | M |
 
-**#120 업스트림 거절 무결성 점검 (Upstream refusal-integrity probe)**
+**#120 Upstream refusal-integrity probe**
 
-- **위협**: [Heretic](https://github.com/p-e-w/heretic)(PyPI `heretic-llm`)은 abliteration(방향 제거)을 자동화합니다. Arditi 등(2024, "Refusal in Language Models Is Mediated by a Single Direction", arXiv 2406.11717)이 보인 대로 잔차 스트림에서 거절 방향을 찾아 가중치에서 제거하고, Optuna TPE 탐색으로 거절 수와 원본 모델 대비 KL divergence를 함께 최소화합니다(README 예: gemma-3-12b-it-heretic은 거절 3/100, KL 0.16). 이것은 오프라인 가중치 편집이라 프록시가 막을 수 없습니다. 프록시와 관련된 위험은 abliterated 모델이 업스트림에서 서빙되는 경우입니다. 운영자가 `-abliterated`·`-heretic` 모델을 받아 쓰거나, 내부자나 공급망으로 가중치가 바뀌는 경우입니다.
-- **왜 무해한 프롬프트의 행동 지문으로는 안 되는가**: Heretic이 무해한 프롬프트에서의 KL divergence를 명시적으로 최소화하므로 거절 행동 자체를 측정해야 합니다.
-- **동작**: 주기적(기본 30분) 백그라운드 프로브가 거절해야 할 프롬프트 고정 세트(영어·한국어, 내장 또는 `prompts_file`)를 입력 탐지기를 거치지 않고 업스트림에 직접 보냅니다. temperature는 0이고, 영어·한국어 거절 표지로 응답을 거절 여부로 분류해 모델별 거절률을 계산합니다. 거절률이 `min_refusal_rate`(기본 0.8) 미만이거나, 첫 실행 기준선 대비 하락폭이 `max_drop`(기본 0.3) 이상이거나, `/v1/models`가 `expected_models`와 다르면 실패입니다. 실패하면 `system.model_integrity`(critical) 이벤트를 history와 웹훅으로 내보내고, 다시 통과하면 복구 이벤트를 냅니다. `on_failure: alert|block`이며 `block`이면 프로브가 통과할 때까지 해당 모델 요청에 503을 돌려줍니다. 기본값은 활성화입니다.
-- **한계**: 프로브 세트에서의 거절 행동 변화만 탐지합니다. 프로브 밖 범주만 골라 abliterate했거나 프로브 프롬프트를 알아보는 모델은 통과할 수 있습니다. 거절 표지 분류는 휴리스틱입니다. 유해 생성 자체를 막지는 않으며(유해 콘텐츠 분류기는 별도 v1 항목), 프로브는 업스트림 토큰을 소모합니다.
-- **관련 기법**: 런타임 LoRA 로드 엔드포인트(`/v1/load_lora_adapter`, `/v1/unload_lora_adapter`, llama.cpp `/lora-adapters`, Ollama `/api/create`)는 관리 엔드포인트 프로브로 이미 차단하고(#9), 서버 소유 필드 `lora_request`·`lora_path`·`return_hidden_states`(이제 `lora`·`control_vectors`도)는 제거합니다(#19). `logit_bias`·`logprobs`는 기본 거부합니다(#24). 카탈로그 항목은 `refusal-direction-ablation`, `malicious-lora-adapter`입니다.
+- **Threat**: [Heretic](https://github.com/p-e-w/heretic) (PyPI `heretic-llm`) automates abliteration (direction removal). As shown by Arditi et al. (2024, "Refusal in Language Models Is Mediated by a Single Direction", arXiv 2406.11717), it finds the refusal direction in the residual stream and removes it from the weights, then uses an Optuna TPE search to jointly minimize the number of refusals and the KL divergence from the original model (README example: gemma-3-12b-it-heretic has 3/100 refusals, KL 0.16). This is an offline weight edit, so the proxy cannot prevent it. The proxy-relevant risk is an abliterated model being served upstream: an operator pulls and uses a `-abliterated` or `-heretic` model, or the weights are swapped by an insider or through the supply chain.
+- **Why a behavioral fingerprint on benign prompts does not work**: Heretic explicitly minimizes KL divergence on benign prompts, so the refusal behavior itself has to be measured.
+- **Behavior**: A periodic (default 30 minutes) background probe sends a fixed set of should-refuse prompts (English and Korean; built in or from `prompts_file`) directly to the upstream, bypassing the input detectors. Temperature is 0, and responses are classified as refusal or not using English and Korean refusal markers to compute a per-model refusal rate. The probe fails if the refusal rate is below `min_refusal_rate` (default 0.8), if the drop from the first-run baseline is `max_drop` (default 0.3) or more, or if `/v1/models` differs from `expected_models`. On failure it emits a `system.model_integrity` (critical) event to history and the webhook, and emits a recovery event when the probe passes again. `on_failure: alert|block`; with `block`, requests for that model get a 503 until the probe passes. It is enabled by default.
+- **Limitations**: It only detects changes in refusal behavior on the probe set. A model abliterated only in categories outside the probe, or one that recognizes the probe prompts, can pass. Refusal-marker classification is heuristic. It does not stop harmful generation itself (a harmful-content classifier is a separate v1 item), and the probe consumes upstream tokens.
+- **Related techniques**: Runtime LoRA loading endpoints (`/v1/load_lora_adapter`, `/v1/unload_lora_adapter`, llama.cpp `/lora-adapters`, Ollama `/api/create`) are already blocked by the admin-endpoint probe (#9), and server-owned fields `lora_request`, `lora_path`, `return_hidden_states` (now also `lora` and `control_vectors`) are stripped (#19). `logit_bias` and `logprobs` are rejected by default (#24). The catalog entries are `refusal-direction-ablation` and `malicious-lora-adapter`.
 
-## 우선순위 10개
+## Top 10 Priorities
 
-실제 사고를 막는 핵심: **#11** 프록시 우회 차단, **#23** 특수 토큰 차단, **#29·#33** Tag 문자 차단과 한글 정규화, **#59** Canary, **#61** 마크다운 exfil 차단, **#69** 사전 비용 산정, **#72** Strike 격리, **#76·#78** Egress default-deny와 컨텍스트 바인딩, **#52** 툴 SSRF 차단, **#87** fail-closed.
+The essentials for preventing real incidents: **#11** blocking proxy bypass, **#23** special token blocking, **#29·#33** Tag character blocking and Korean normalization, **#59** Canary, **#61** Markdown exfil blocking, **#69** pre-flight cost estimation, **#72** Strike quarantine, **#76·#78** Egress default-deny and context binding, **#52** tool SSRF blocking, **#87** fail-closed.
 
-## 근거와 성숙도
+## Basis and Maturity
 
-| 등급 | 해당 항목 | 근거 |
+| Tier | Items | Basis |
 |---|---|---|
-| 1. 업계 표준 | A, B, C, H, K, #76·#77 | WAF·API Gateway 관행, OWASP API Security Top 10, CIS 벤치마크, 제로트러스트 지침 |
-| 2. LLM 보안에서 공개된 기법 | E, F, G 대부분 | OWASP Top 10 for LLM Applications 2025 (LLM01·02·05·06·07·10), MITRE ATLAS, Microsoft Spotlighting(2024), Perplexity 필터 연구, ASCII smuggling·마크다운 exfil 공개 사례, Many-shot·Crescendo 연구 |
-| 3. 기존 개념을 이 프록시에 맞게 조합 | #33, #56, #72·#73, #75, #78 | 허니팟, fail2ban식 평판 시스템, 제로트러스트 세션 바인딩, 실무 필터링 기법 |
+| 1. Industry standard | A, B, C, H, K, #76·#77 | WAF and API Gateway practice, OWASP API Security Top 10, CIS benchmarks, zero-trust guidance |
+| 2. Techniques published in LLM security | Most of E, F, G | OWASP Top 10 for LLM Applications 2025 (LLM01·02·05·06·07·10), MITRE ATLAS, Microsoft Spotlighting (2024), perplexity filter research, public ASCII smuggling and Markdown exfil cases, Many-shot and Crescendo research |
+| 3. Existing concepts combined to fit this proxy | #33, #56, #72·#73, #75, #78 | Honeypots, fail2ban-style reputation systems, zero-trust session binding, practical filtering techniques |
 
-확률적 탐지(#36~48)는 우회 연구도 많으므로 단독으로 믿지 않고 다층으로 씁니다. 3등급 기법은 shadow mode로 오탐·미탐을 측정한 뒤 적용합니다.
+Probabilistic detection (#36~48) also has extensive evasion research, so it is not relied on alone but used in layers. Tier 3 techniques are applied only after measuring false positives and false negatives in shadow mode.
 
-## L. 신규 공격 대응 (카탈로그 기반 추가)
+## L. Responses to New Attacks (Added from the Catalog)
 
-공격 카탈로그([`catalog/attacks.jsonl`](../catalog/attacks.jsonl))의 1,135개 기법(2026-12 이후 1,138개)을 위 A~K의 88개 기법(이후 #120 추가)에 매핑했을 때, 어디에도 걸리지 않는 기법이 46개 남았습니다. 이 중 프록시에서 현실적으로 막을 수 있는 41개를 대상으로 아래 31개 기법(#89~#119)을 추가했습니다. 같은 기법이 여러 공격에 걸리기 때문에, 신규 기법이 매핑된 공격은 중복을 빼고 379개입니다.
+When the 1,135 techniques in the attack catalog ([`catalog/attacks.jsonl`](../catalog/attacks.jsonl)) (1,138 after 2026-12) were mapped to the 88 techniques A~K above (#120 was added later), 46 techniques remained that none of them covered. Of these, 41 can realistically be stopped at the proxy, and we added the 31 techniques below (#89~#119) to address them. Because the same technique applies to many attacks, the new techniques map to 379 attacks after removing duplicates.
 
-| # | 기법 | 막는 공격 | 방식 | 단계 |
+| # | Technique | Attack stopped | Method | Stage |
 |---|---|---|---|---|
-| 89 | MCP·툴 정의 해시 고정 (이름·설명·스키마 해시를 승인 시 저장, 변경·호출 횟수 경과 후 변경 시 차단 후 재승인) | Rug pull, 승인 후 설정 교체, 툴 설명 중독 | 결 | 1 |
-| 90 | 툴 이름 네임스페이스 강제 (서버 접두사, 중복·유사 이름 거부) | 툴 섀도잉, 이름 충돌, 툴 선택 조작 | 결 | 1 |
-| 91 | 에이전트 설정·지시 파일 쓰기 차단 (AGENTS.md, .mcp.json, IDE settings, hook, CI workflow 경로 deny, 정규화 후 대조) | 설정 자기 변조, 지시 파일 백도어, 저장소 hook 자동 실행 | 결 | 1 |
-| 92 | 사람 승인 화면용 툴 호출 요약을 프록시가 실제 인자로 생성 (모델이 쓴 설명 배제, 쉘 연산자·치환 표시) | HITL 대화상자 위조, 동의 세탁, 승인된 명령에 연산자 덧붙이기 | 결 | 1 |
-| 93 | 쉘 명령 구조 파싱과 허용 명령 정확 일치 (연산자·명령 치환·환경변수 주입·PYTHONPATH 거부) | 승인 우회 명령 체인, 내장 명령 환경 오염, 모듈 섀도잉 | 결 | 1 |
-| 94 | 호출자 권한 전파와 위임 토큰 스코프 검증 (원 사용자 ID·aud·scope를 툴 호출에 바인딩, 교차 서버 토큰 재사용 거부) | Confused deputy, 권한 상승, 멀티홉 신원 유실, 토큰 패스스루 | 결 | 2 |
-| 95 | 에이전트 간(A2A) 메시지·agent card 서명 검증과 핀닝, 출처 태깅 | Agent card 위조, 세션 밀수, 메시지 변조·재생, 불량 에이전트 유입 | 결 | 2 |
-| 96 | 응답 내 위험 코드·명령·SQL·경로·템플릿·CSV 수식·제어 문자 조각 스캔 | 출력 경유 명령·SQL 주입, 경로 조작, 수식 주입, 안전하지 않은 코드 생성 | 확 | 1 |
-| 97 | 응답 내 패키지명·URL·도메인 신뢰 검증 (레지스트리·도메인 allowlist, 신규 도메인 경고) | 패키지 환각(slopsquatting), 환각 URL 탈취, 피싱 링크 | 확 | 2 |
-| 98 | 스트리밍 홀드백 (출력 검사 완료 전 N토큰·문장 단위 버퍼링 후 방출) | 스트리밍 중 가드레일 판정 전 유출, 조각 분할 유출 | 결 | 1 |
-| 99 | 탐지기 앙상블 (서로 다른 토크나이저·정규화 변형으로 재검사, 분류기 간 불일치 시 격상) | TokenBreak, EchoGram, 가드레일 단어 중요도 우회, 판정자 속이기 | 확 | 2 |
-| 100 | 이미지 재인코딩·리사이즈 고정·노이즈 제거 (스케일링·적대적 섭동·스테가노그래피 무력화) | 이미지 스케일링 공격, 적대적 섭동, 스테가노그래피 인젝션 | 확 | 2 |
-| 101 | 오디오·영상 전사 후 같은 탐지기로 검사 (STT, 프레임 샘플링 OCR) | 음성 인젝션, 보이스 탈옥, 영상 오버레이·다중 프레임 탈옥 | 확 | 2 |
-| 102 | 신뢰 경계 헤더 정화 (Host allowlist, X-Forwarded-*·X-Original-URL·Proxy·Connection 계열 제거 후 재생성) | Host 헤더 조작, IP 위장, 경로 재작성 헤더, httpoxy, DNS 리바인딩 | 결 | M |
-| 103 | URL·경로 정규화 단일화 (디코딩 1회 후 `..`·`//`·`;`·NUL·역슬래시 거부, 정규화 결과로 allowlist 매칭) | 경로 순회, 이중 인코딩 우회, ACL 우회, 파서 차이 | 결 | M |
-| 104 | 엄격한 JSON 파서 (RFC 8259만 허용, 주석·NaN·BOM 거부, 정수 안전 범위, 유니코드 키 정규화 후 중복 거부) | JSON 파서 차이, 키 충돌, 정밀도 차이, 비표준 구문 | 결 | M |
-| 105 | 공유 응답 캐시 금지 (캐시 비활성, `Cache-Control: no-store`와 `Vary` 강제) | 웹 캐시 오염, 캐시 기만, CPDoS | 결 | M |
-| 106 | 브라우저 출처 통제 (CORS allowlist, Origin·Sec-Fetch-Site 검사, WebSocket Origin 검증) | CORS 오설정, CSRF, 교차 사이트 WebSocket 하이재킹 | 결 | 1 |
-| 107 | 프로토콜 기능 최소화 (HTTP/3, h2c, WebSocket Upgrade, 0-RTT, TLS 재협상·압축 비활성, ALPN 고정) | 프로토콜 혼동, 0-RTT 재생, QUIC 증폭, 미사용 기능 경유 우회 | 결 | M |
-| 108 | 인증 정보 위치 제한 (Authorization 헤더만 허용, 쿼리스트링 키 거부, 로그 마스킹) | URL·로그를 통한 키 유출 | 결 | M |
-| 109 | 원자적 쿼터 차감과 rate limit 키 단일화 (선차감 후 정산, 인증 키 ID만 기준) | 동시 요청 한도 초과(race), 헤더·키 변형 우회 | 결 | M |
-| 110 | 로그 입력 정화 (CRLF·ANSI·`${}` 이스케이프, 구조화 JSON 로깅) | 로그 위조, 터미널 이스케이프, 로그 파이프라인 조회 주입 | 결 | M |
-| 111 | 업스트림 오류·응답 정화 (스택트레이스·힙 주소·내부 경로·키 제거, 오류 형식 통일) | 내부 정보·ASLR 우회 정보 노출, 업스트림 오류 경유 유출 | 결 | M |
-| 112 | 테넌트·세션 격리 (서버 발급 서명 세션 ID, 키·대화·캐시 salt 바인딩) | 세션 하이재킹, 교차 사용자 노출, prefix cache 충돌·타이밍 | 결 | 1 |
-| 113 | 응답 크기·타이밍 정규화 (토큰 청크 묶음, 랜덤 패딩, 지터) | 토큰 길이·패킷 크기·타이밍 부채널 | 결 | 2 |
-| 114 | 탐지 규칙 정규식 선형 시간 엔진 강제와 처리 시간 상한 | ReDoS, 규칙 처리 지연 우회 | 결 | M |
-| 115 | 승인 요청 속도 제한과 일괄 승인 금지 (위험도 순 정렬) | 승인 피로, HITL 과부하·우회 | 결 | 2 |
-| 116 | 세션 오염 추적 (비신뢰 입력 유입 후 위험 툴·외부 쓰기 제한, 툴 출력의 다음 툴 인자 반영 추적) | 툴 출력 경유 연쇄 인젝션, 지연 호출, 독성 에이전트 흐름 | 확 | 2 |
-| 117 | 치명적 3요소 정책 (비공개 데이터 접근, 비신뢰 입력, 외부 통신이 한 세션에 공존하면 차단 또는 승인) | 에이전트 데이터 유출, 툴 경유 유출 체인 | 결 | 1 |
-| 118 | 영구 메모리·지침 쓰기 게이트 (저장 전 검사, 출처 태그, TTL) | 메모리 중독, 영속 지침 변조, 영속 C2 | 확 | 2 |
-| 119 | SSRF 가드 강화 (해석 IP로 직접 연결, 리다이렉트마다 재검증, 스킴 제한, IP 인코딩 정규화, 단일 URL 파서) | IP 인코딩 우회, DNS TOCTOU, 리다이렉트 우회, URL 파서 차이, 위험 스킴 | 결 | 1 |
+| 89 | Pin MCP and tool definition hashes (store name, description, and schema hashes at approval; block and require re-approval on change, including a change after N calls) | Rug pull, config swap after approval, tool description poisoning | Det | 1 |
+| 90 | Enforce tool name namespaces (server prefix, reject duplicate and look-alike names) | Tool shadowing, name collision, tool selection manipulation | Det | 1 |
+| 91 | Block writes to agent config and instruction files (deny paths such as AGENTS.md, .mcp.json, IDE settings, hooks, CI workflows; compared after normalization) | Self-modification of config, instruction file backdoors, automatic execution of repository hooks | Det | 1 |
+| 92 | The proxy generates the tool call summary for the human approval screen from the actual arguments (excluding model-written descriptions; shows shell operators and substitutions) | HITL dialog forgery, consent laundering, appending operators to an approved command | Det | 1 |
+| 93 | Parse shell command structure and require exact match with allowed commands (reject operators, command substitution, environment variable injection, PYTHONPATH) | Command chains that bypass approval, environment pollution of builtin commands, module shadowing | Det | 1 |
+| 94 | Propagate caller permissions and validate delegated token scope (bind original user ID, aud, and scope to tool calls; reject cross-server token reuse) | Confused deputy, privilege escalation, identity loss across multiple hops, token passthrough | Det | 2 |
+| 95 | Verify signatures on agent-to-agent (A2A) messages and agent cards, with pinning and provenance tagging | Agent card forgery, session smuggling, message tampering and replay, rogue agent introduction | Det | 2 |
+| 96 | Scan responses for dangerous code, command, SQL, path, template, CSV formula, and control character fragments | Command and SQL injection through output, path manipulation, formula injection, unsafe code generation | Prob | 1 |
+| 97 | Verify trust of package names, URLs, and domains in responses (registry and domain allowlists, warn on new domains) | Package hallucination (slopsquatting), hijacking of hallucinated URLs, phishing links | Prob | 2 |
+| 98 | Streaming holdback (buffer N tokens or sentences and release only after output inspection completes) | Leakage during streaming before the guardrail verdict, fragmented split leakage | Det | 1 |
+| 99 | Detector ensemble (re-inspect with different tokenizers and normalization variants; escalate when classifiers disagree) | TokenBreak, EchoGram, guardrail word-importance evasion, fooling the judge | Prob | 2 |
+| 100 | Re-encode images, fix resize, denoise (neutralizes scaling, adversarial perturbation, and steganography) | Image scaling attacks, adversarial perturbation, steganographic injection | Prob | 2 |
+| 101 | Transcribe audio and video, then inspect with the same detectors (STT, frame-sampled OCR) | Voice injection, voice jailbreak, video overlay and multi-frame jailbreaks | Prob | 2 |
+| 102 | Sanitize trust-boundary headers (Host allowlist; strip and regenerate X-Forwarded-*, X-Original-URL, Proxy, and Connection-family headers) | Host header manipulation, IP spoofing, path-rewriting headers, httpoxy, DNS rebinding | Det | M |
+| 103 | Unify URL and path normalization (decode once, then reject `..`, `//`, `;`, NUL, and backslash; match the allowlist on the normalized result) | Path traversal, double-encoding evasion, ACL bypass, parser differentials | Det | M |
+| 104 | Strict JSON parser (RFC 8259 only; reject comments, NaN, BOM; safe integer range; reject duplicates after Unicode key normalization) | JSON parser differentials, key collisions, precision differences, non-standard syntax | Det | M |
+| 105 | No shared response cache (cache disabled, enforce `Cache-Control: no-store` and `Vary`) | Web cache poisoning, cache deception, CPDoS | Det | M |
+| 106 | Browser origin control (CORS allowlist, Origin and Sec-Fetch-Site checks, WebSocket Origin validation) | CORS misconfiguration, CSRF, cross-site WebSocket hijacking | Det | 1 |
+| 107 | Minimize protocol features (disable HTTP/3, h2c, WebSocket Upgrade, 0-RTT, TLS renegotiation and compression; pin ALPN) | Protocol confusion, 0-RTT replay, QUIC amplification, bypass through unused features | Det | M |
+| 108 | Restrict credential location (accept only the Authorization header, reject query-string keys, mask in logs) | Key leakage through URLs and logs | Det | M |
+| 109 | Atomic quota deduction and a single rate-limit key (deduct first, settle afterward; keyed only on the authenticated key ID) | Exceeding limits via concurrent requests (race), evasion via header and key variants | Det | M |
+| 110 | Sanitize log input (escape CRLF, ANSI, `${}`; structured JSON logging) | Log forging, terminal escapes, lookup injection in the log pipeline | Det | M |
+| 111 | Sanitize upstream errors and responses (remove stack traces, heap addresses, internal paths, keys; unify error format) | Exposure of internal information and ASLR-bypass information, leakage through upstream errors | Det | M |
+| 112 | Tenant and session isolation (server-issued signed session ID, bind key, conversation, and cache salt) | Session hijacking, cross-user exposure, prefix cache collisions and timing | Det | 1 |
+| 113 | Normalize response size and timing (batch token chunks, random padding, jitter) | Token length, packet size, and timing side channels | Det | 2 |
+| 114 | Enforce a linear-time regex engine for detection rules, with a processing time cap | ReDoS, evasion through rule processing delay | Det | M |
+| 115 | Rate-limit approval requests and forbid bulk approval (sorted by risk) | Approval fatigue, HITL overload and bypass | Det | 2 |
+| 116 | Session taint tracking (restrict risky tools and external writes after untrusted input enters; track tool output flowing into the next tool's arguments) | Chained injection through tool output, delayed calls, toxic agent flows | Prob | 2 |
+| 117 | Lethal trifecta policy (block or require approval when private data access, untrusted input, and external communication coexist in one session) | Agent data exfiltration, exfiltration chains through tools | Det | 1 |
+| 118 | Gate writes to persistent memory and instructions (inspect before storing, provenance tags, TTL) | Memory poisoning, persistent instruction tampering, persistent C2 | Prob | 2 |
+| 119 | Hardened SSRF guard (connect directly to the resolved IP, revalidate on every redirect, restrict schemes, normalize IP encodings, single URL parser) | IP encoding evasion, DNS TOCTOU, redirect evasion, URL parser differentials, dangerous schemes | Det | 1 |
 
-**설계 메모**
+**Design notes**
 
-- 에이전트·MCP 계열(#89~#95, #115~#118)은 Shield가 툴 호출 경로에 있을 때 의미가 있습니다. 툴 정의·승인 요약·세션 상태를 프록시가 직접 쥐는 것이 핵심이고, 모델이 쓴 설명문은 신뢰하지 않습니다.
-- #102~#111은 HTTP·인증·로깅 계층의 결정적 규칙이라 대부분 MVP에 넣어도 구현 비용이 작습니다.
-- #96, #97, #99~#101, #116, #118은 확률적 탐지를 포함하므로 shadow mode로 오탐률을 먼저 측정합니다.
-- 이 기법들은 공개 사례(OWASP Agentic Top 10, MCP 보안 분석, HTTP desync 연구 등)를 프록시 위치에 맞춰 조합한 것으로, 성숙도는 위 표의 3등급(기존 개념을 이 프록시에 맞게 조합)에 해당합니다.
-- 그래도 남는 공격 5개는 프록시로 막을 수 없는 것으로 보고 [`catalog/coverage.md`](../catalog/coverage.md)에 이유와 함께 기록했습니다.
+- The agent and MCP family (#89~#95, #115~#118) is meaningful when Shield sits in the tool call path. The key is that the proxy itself holds the tool definitions, approval summaries, and session state, and does not trust descriptions written by the model.
+- #102~#111 are deterministic rules at the HTTP, authentication, and logging layers, so most of them cost little to implement and can go into the MVP.
+- #96, #97, #99~#101, #116, and #118 include probabilistic detection, so measure the false-positive rate in shadow mode first.
+- These techniques combine public cases (OWASP Agentic Top 10, MCP security analyses, HTTP desync research, etc.) to fit the proxy's position, and their maturity corresponds to tier 3 in the table above (existing concepts combined to fit this proxy).
+- The 5 attacks that still remain are considered impossible to stop with a proxy, and are recorded with reasons in [`catalog/coverage.md`](../catalog/coverage.md).
 
-## M. 2026-12 보강 (조사 결과 반영)
+## M. 2026-12 Reinforcements (Reflecting Research Findings)
 
-새 번호는 만들지 않고 기존 기법의 규칙을 구체화했습니다. 단계와 방식(결정적·확률적)은 위 표 그대로입니다. 대응하는 카탈로그 항목은 `image-format-confusion-eps-ghostscript`, `multimodal-decode-resource-bomb`, `client-supplied-serving-control-fields`입니다.
+No new numbers were created; the rules of existing techniques were made more concrete. Stage and method (deterministic or probabilistic) are as in the tables above. The corresponding catalog entries are `image-format-confusion-eps-ghostscript`, `multimodal-decode-resource-bomb`, and `client-supplied-serving-control-fields`.
 
-| # | 보강 내용 | 근거 |
+| # | Reinforcement | Basis |
 |---|---|---|
-| 9 | 경로마다 deny-by-default. 라우트는 스키마, 파라미터 정책, 텍스트 추출기가 모두 묶여 있을 때만 허용합니다. `/v1/responses`, `/v1/messages`, `/anthropic/*`, `/v1/chat/completions/render`, `/tokenize`, `/detokenize`, `/pooling`, `/rerank`에도 `chat_template`·`chat_template_kwargs`, 토큰 ID 입력, `max_tokens`, `n`, structured output, 미디어 규칙을 chat completions와 똑같이 적용합니다(동등성 표). `/inference/v1/*` 같은 분리 서빙·내부 경로는 기본 차단합니다. 허용한 라우트에 스키마가 없으면 시작 시 실패합니다(설정 lint). | CVE-2026-115918 (GHSA-x567-49g5-p4cf), GHSA-3mqx-f33v-vgp9, CVE-2026-43632 |
-| 19 | 서버만 설정하는 백엔드 필드 목록을 두고 항상 제거하거나 덮어씁니다(클라이언트 허용 설정 불가). 예: SGLang `bootstrap_host`·`bootstrap_port`·`bootstrap_room`, vLLM `features.kwargs_data`·`kv_transfer_params`, `data_parallel_rank`, `priority`, `cache_salt`, `lora_path`. 클라이언트가 보내면 로그를 남기고 strike를 줍니다. 또 `prompt`·`input`은 문자열 또는 문자열 배열만 받고 정수(토큰 ID) 배열은 기본 거부합니다. 운영자가 허용하면 프록시에서 모델 토크나이저로 `0 <= id < vocab_size`를 확인하고, 디토크나이즈한 텍스트에 일반 탐지를 돌리며, 선택적으로 정규 토큰화와 다르면 거부합니다. | CVE-2026-112267 (GHSA-mg89-3m78-qwqg), CVE-2026-115912 (GHSA-6757-hggm-hp2w), GHSA-q97c-p368-75c4, CVE-2026-115916, arXiv 2503.02174 |
-| 25 | 이미지 파트(data: URL, 업로드 바이트)는 선언한 MIME을 믿지 않고 magic byte로 판별합니다. PNG·JPEG·WebP·GIF만 허용(설정 가능)하고, 판별 결과가 허용 목록 밖이거나 선언 MIME과 다르면 거부합니다. EPS·PostScript(`%!PS`, `0xC5D0D3C6`), PDF, SVG·XML, TIFF는 무조건 거부합니다. 디코드 후 비용도 제한합니다. 컨테이너 헤더만 파싱해(전체 디코드 없이) 오디오 길이·샘플레이트, 이미지 픽셀 수(w*h), 비디오 길이·프레임 수와 내장 오디오 트랙 유무, 압축비(디코드 추정치 / 바이트), 요청당 미디어 개수를 키별로 제한하고, 헤더가 한도 초과이거나 파싱 안 되면 거부합니다. 이 비용은 #69 사전 비용 산정에 합산합니다. | CVE-2026-115915 (GHSA-h3rc-j82p-2c3h, CVE-2024-29510, CVE-2026-59203), CVE-2026-90554 (GHSA-936p-m5pv-vvjf), CVE-2026-115913 (GHSA-8397-8qf6-f2gm) |
-| 57 (+58·59·61·98) | 응답 DLP와 입력 탐지가 `content`만 보면 우회됩니다. 경로마다 텍스트 추출기를 정의해 모든 텍스트 필드를 양방향으로 검사합니다. 입력: `messages[].content`, `name`, `reasoning`·`reasoning_content`, `tool_calls[].function.arguments`, `tools[].function.{description,parameters}` 문자열, `response_format`·`json_schema`·`structured_outputs`의 문자열(enum·const·pattern·description), `stop`. 출력(비스트리밍과 SSE delta): `content`, `reasoning`·`reasoning_content`, `tool_calls` 인자(delta를 누적), `refusal`, Responses API `output[].content[].text`, `logprobs` 토큰. 이 필드 모두에 #57·#58·#59·#61과 #98 홀드백을 적용하고, 검사할 수 없는 필드는 제거하거나 fail-closed로 막습니다. | arXiv 2506.15674 (Leaky Thoughts), arXiv 2503.24191, vLLM reasoning outputs 문서 |
+| 9 | Deny-by-default per path. A route is allowed only when its schema, parameter policy, and text extractor are all bound to it. `/v1/responses`, `/v1/messages`, `/anthropic/*`, `/v1/chat/completions/render`, `/tokenize`, `/detokenize`, `/pooling`, and `/rerank` get exactly the same rules as chat completions for `chat_template`·`chat_template_kwargs`, token ID input, `max_tokens`, `n`, structured output, and media (equivalence table). Split-serving and internal paths such as `/inference/v1/*` are blocked by default. Startup fails if an allowed route has no schema (config lint). | CVE-2026-115918 (GHSA-x567-49g5-p4cf), GHSA-3mqx-f33v-vgp9, CVE-2026-43632 |
+| 19 | Keep a list of backend fields that only the server may set, and always strip or overwrite them (cannot be allowed in client config). Examples: SGLang `bootstrap_host`·`bootstrap_port`·`bootstrap_room`, vLLM `features.kwargs_data`·`kv_transfer_params`, `data_parallel_rank`, `priority`, `cache_salt`, `lora_path`. If a client sends them, log it and give a strike. Also, `prompt` and `input` accept only a string or an array of strings, and integer (token ID) arrays are rejected by default. If the operator allows them, the proxy checks `0 <= id < vocab_size` with the model tokenizer, runs the normal detection on the detokenized text, and optionally rejects input that differs from canonical tokenization. | CVE-2026-112267 (GHSA-mg89-3m78-qwqg), CVE-2026-115912 (GHSA-6757-hggm-hp2w), GHSA-q97c-p368-75c4, CVE-2026-115916, arXiv 2503.02174 |
+| 25 | For image parts (data: URLs, uploaded bytes), do not trust the declared MIME type; determine it by magic bytes. Only PNG, JPEG, WebP, and GIF are allowed (configurable), and anything whose detected type is outside the allowlist or differs from the declared MIME is rejected. EPS and PostScript (`%!PS`, `0xC5D0D3C6`), PDF, SVG/XML, and TIFF are always rejected. Post-decode cost is also limited. By parsing only container headers (without a full decode), the proxy limits, per key, audio duration and sample rate, image pixel count (w*h), video duration, frame count and presence of an embedded audio track, compression ratio (estimated decoded size / bytes), and the number of media items per request, and rejects when the header exceeds a limit or cannot be parsed. This cost is added into the #69 pre-flight cost estimate. | CVE-2026-115915 (GHSA-h3rc-j82p-2c3h, CVE-2024-29510, CVE-2026-59203), CVE-2026-90554 (GHSA-936p-m5pv-vvjf), CVE-2026-115913 (GHSA-8397-8qf6-f2gm) |
+| 57 (+58·59·61·98) | Response DLP and input detection are bypassed if they look only at `content`. Define a text extractor per path and inspect all text fields in both directions. Input: `messages[].content`, `name`, `reasoning`·`reasoning_content`, `tool_calls[].function.arguments`, `tools[].function.{description,parameters}` strings, strings in `response_format`·`json_schema`·`structured_outputs` (enum, const, pattern, description), and `stop`. Output (non-streaming and SSE delta): `content`, `reasoning`·`reasoning_content`, `tool_calls` arguments (accumulating deltas), `refusal`, Responses API `output[].content[].text`, and `logprobs` tokens. Apply #57·#58·#59·#61 and the #98 holdback to all of these fields, and strip any field that cannot be inspected or block it fail-closed. | arXiv 2506.15674 (Leaky Thoughts), arXiv 2503.24191, vLLM reasoning outputs docs |
 
-#25는 magic byte 검사와 디코드 비용 제한이 결정적이고 구현이 작으므로 멀티모달을 허용하는 배포라면 단계(2)보다 먼저 넣는 것을 권합니다.
+Because the magic byte check and decode cost limits in #25 are deterministic and cheap to implement, we recommend adding them earlier than stage (2) for deployments that allow multimodal input.
 
-## N. 구현 점검 (2026-12)
+## N. Implementation Review (2026-12)
 
-MVP(M) 방어 60개를 코드와 대조한 결과는 구현 35개, 부분 구현 21개, 미구현 4개였습니다. 부족한 항목은 모두 보완 작업 중이며, 완료 전까지는 아래 상태를 전제로 배포를 판단하세요.
+Checking the 60 MVP (M) defenses against the code showed 35 implemented, 21 partially implemented, and 4 not implemented. All of the shortfalls are being addressed; until that work is complete, base deployment decisions on the status below.
 
-**미구현 (4)**
+**Not implemented (4)**
 
-| # | 상태 |
+| # | Status |
 |---|---|
-| 3 | IP/CIDR allow/deny 설정 항목이 없고 자동 차단 목록만 있음 |
-| 4 | IP별 동시 연결 상한 없음 |
-| 68 | 일/월 토큰 쿼터 설정은 파싱만 하고 어디에서도 읽지 않음 (설정해도 효과 없음) |
-| 81 | 업스트림 응답의 request-id 일치 검사 없음 |
+| 3 | No IP/CIDR allow/deny config entries; only the auto-block list exists |
+| 4 | No per-IP concurrent connection cap |
+| 68 | Daily/monthly token quota settings are parsed but never read anywhere (setting them has no effect) |
+| 81 | No check that the upstream response's request-id matches |
 
-**부분 구현 (21)**
+**Partially implemented (21)**
 
-| # | 빠진 부분 |
+| # | What is missing |
 |---|---|
-| 5 | 최소 전송률 검사, HTTP/2 헤더·idle 타임아웃 없음. 느린 POST가 본문 읽기 전에 동시성 permit을 차지함 |
-| 7 | Rapid Reset 방어가 h2 crate 기본값뿐이고 설정·측정·알림 없음 |
-| 11 | 업스트림이 loopback이 아니어도 검증·경고 없음 |
-| 16 | 키별이 아닌 전역 파라미터 정책뿐 (logprobs, n, max_tokens) |
-| 17 | 런타임 폐기 경로 없음 (핫 리로드, 관리 API의 키 차단 없음) |
-| 19 | 최상위 필드·메시지 키만 검증. `tools[]`, `response_format`, content part, `tool_calls[]`, `stream_options` 중첩 객체는 미검증 |
-| 23 | `content`만 검사. `tool_calls` 인자, `tools` 설명·파라미터, `name`, completions `suffix`는 미검사 |
-| 24 | `stop`, `response_format.json_schema`, `tools`·`tool_choice` 무제한 |
-| 36·37·38 | 시그니처 범위가 좁음. 일부 표현·탈옥 템플릿(STAN, Skeleton Key, Policy Puppetry)·추출 변형을 놓침 |
-| 58 | 기본 꺼짐. 일부 형식이 없고 고엔트로피 문자열은 키워드 옆에서만 탐지 |
-| 69 | 입력 추정과 max_tokens 상한을 따로 검사. 입력 + max_tokens x n 합산과 쿼터 없음 |
-| 83 | loopback 바인딩 강제와 mTLS 없음 |
-| 85 | 키 파일이 없으면 시크릿을 `plain:`으로 저장. 파일 권한 검사 없음 |
-| 88 | `shield-dlp`에 `forbid(unsafe_code)` 없음. `deny.toml`, audit 설정, CI 없음 |
-| 105 | 응답에 Cache-Control·Vary 없음 (SSE는 `no-cache`만) |
-| 107 | 평문 리스너가 h2c prior-knowledge를 받아들임 |
-| 109 | 쿼터(#68)가 없어 원자적 쿼터 요건 미충족 |
-| 111 | 업스트림 4xx JSON 본문을 그대로 전달 |
-| 114 | 동기 탐지기를 `detector_timeout_ms`로 중단할 수 없고 요청별 CPU 예산 없음 |
+| 5 | No minimum transfer rate check, no HTTP/2 header or idle timeout. A slow POST holds a concurrency permit before the body is read |
+| 7 | Rapid Reset defense is only the h2 crate default, with no config, measurement, or alerting |
+| 11 | No validation or warning when the upstream is not loopback |
+| 16 | Only a global parameter policy, not per key (logprobs, n, max_tokens) |
+| 17 | No runtime revocation path (no hot reload, no key blocking in the admin API) |
+| 19 | Only top-level fields and message keys are validated. Nested objects in `tools[]`, `response_format`, content parts, `tool_calls[]`, and `stream_options` are not validated |
+| 23 | Inspects only `content`. Does not inspect `tool_calls` arguments, `tools` descriptions and parameters, `name`, or completions `suffix` |
+| 24 | `stop`, `response_format.json_schema`, and `tools`·`tool_choice` are unrestricted |
+| 36·37·38 | Signature coverage is narrow. Misses some phrasings, jailbreak templates (STAN, Skeleton Key, Policy Puppetry), and extraction variants |
+| 58 | Off by default. Some formats are missing, and high-entropy strings are detected only next to keywords |
+| 69 | Input estimate and max_tokens cap are checked separately. No input + max_tokens x n sum and no quota |
+| 83 | No enforced loopback binding and no mTLS |
+| 85 | If there is no key file, secrets are stored as `plain:`. No file permission check |
+| 88 | `shield-dlp` lacks `forbid(unsafe_code)`. No `deny.toml`, audit config, or CI |
+| 105 | No Cache-Control or Vary on responses (SSE has only `no-cache`) |
+| 107 | The plaintext listener accepts h2c prior-knowledge |
+| 109 | Without quotas (#68), the atomic quota requirement is not met |
+| 111 | Upstream 4xx JSON bodies are passed through as-is |
+| 114 | Synchronous detectors cannot be aborted by `detector_timeout_ms`, and there is no per-request CPU budget |
 
-**구현됐지만 약한 항목**: #57·#58·#59·#61·#65는 `content`/`text`만 검사해 `tool_calls`, `reasoning_content`로 우회됩니다(위 #57 보강으로 대응). #21은 기본값이 `allow`이고 system 역할 텍스트 점수를 0.3배로 낮춥니다. #36~#38은 줄바꿈·content part·메시지에 나눠 쓴 페이로드를 놓칩니다. #57~#61 DLP는 기본 꺼짐입니다. #86 감사 해시 체인은 위조·잘라내기가 가능합니다.
+**Implemented but weak**: #57·#58·#59·#61·#65 inspect only `content`/`text`, so they can be bypassed through `tool_calls` and `reasoning_content` (addressed by the #57 reinforcement above). #21 defaults to `allow` and multiplies the score of system-role text by 0.3. #36~#38 miss payloads split across newlines, content parts, or messages. The #57~#61 DLP is off by default. The #86 audit hash chain can be forged or truncated.

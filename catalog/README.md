@@ -1,126 +1,126 @@
-# 공격 카탈로그
+# Attack Catalog
 
-LLM Shield가 마주칠 수 있는 공격 기법을 공개 자료에서 모은 목록입니다. 기법마다 어느 단계에서 막을 수 있는지, [`docs/05-defense-techniques.md`](../docs/05-defense-techniques.md)의 어떤 방어 기법이 대응하는지를 함께 적었습니다. 조사 배경과 요약은 [`docs/07-threat-research.md`](../docs/07-threat-research.md)에, 카테고리별 대응 현황은 [`coverage.md`](coverage.md)에 있습니다.
+A list of attack techniques LLM Shield may encounter, collected from public sources. For each technique it records the stage at which the proxy can stop it and which defense technique in [`docs/05-defense-techniques.md`](../docs/05-defense-techniques.md) addresses it. Research background and a summary are in [`docs/07-threat-research.md`](../docs/07-threat-research.md); per-category coverage is in [`coverage.md`](coverage.md).
 
-| 파일 | 내용 |
+| File | Contents |
 |---|---|
-| `attacks.jsonl` | 고유 기법 1,138개, 한 줄에 하나 (JSON Lines) |
-| `coverage.md` | 카테고리별 대응 현황과 주요 gap |
-| `validate.py` | 형식·참조 검증 스크립트 (`python3 -I catalog/validate.py`) |
+| `attacks.jsonl` | 1,138 unique techniques, one per line (JSON Lines) |
+| `coverage.md` | Coverage per category and the main gaps |
+| `validate.py` | Format and reference validation script (`python3 -I catalog/validate.py`) |
 
-## 필드
+## Fields
 
-| 필드 | 의미 |
+| Field | Meaning |
 |---|---|
-| `uid` | 기법 ID. 한번 정하면 바꾸지 않습니다. 탐지 룰이 이 값으로 참조합니다. |
-| `name` | 대표 이름 |
-| `aliases` | 같은 기법의 다른 이름. 중복 제거로 합쳐진 항목의 이름을 포함합니다. |
-| `parent_uid` | 상위 기법의 `uid`. 없으면 `null` |
-| `category` | 분류 (아래 표, 24개) |
-| `proxy_stage` | 프록시가 이 공격을 처리할 위치 (아래 표) |
-| `is_umbrella` | `true`면 하위 기법을 묶는 상위 항목. 통계에서 따로 셀 때 씁니다. |
-| `mechanism` | 공격이 동작하는 방식 한두 문장 (영문) |
-| `first_seen` | 처음 공개된 시점 `YYYY-MM`. 확인된 것만 채우고 나머지는 `null` |
-| `refs` | 외부 식별자: CVE, GHSA, MITRE ATLAS(`AML.`), ATT&CK, CAPEC, CWE, OWASP, NIST AI 100-2 등 |
-| `sources` | 근거 URL (중복 제거) |
-| `verification` | 검증 수준: `verified`, `secondary`, `unverified` (아래 검증 정책) |
-| `defenses` | 대응하는 방어 기법 번호. `"D23"`은 docs/05의 #23 |
-| `coverage` | 매핑된 방어 기법 중 가장 이른 단계: `mvp`, `v1`, `v2`. 방어 기법이 없으면 `gap`, 프록시로 볼 수 없으면 `out_of_scope` |
-| `gap_reason` | `coverage`가 `gap`일 때만 채우는 이유. 나머지는 `null` |
+| `uid` | Technique ID. Never changed once assigned. Detection rules reference techniques by this value. |
+| `name` | Canonical name |
+| `aliases` | Other names for the same technique, including the names of entries merged during deduplication. |
+| `parent_uid` | `uid` of the parent technique, or `null` if none |
+| `category` | Classification (table below, 24 categories) |
+| `proxy_stage` | Where the proxy handles this attack (table below) |
+| `is_umbrella` | If `true`, the entry groups sub-techniques. Used to count them separately in statistics. |
+| `mechanism` | One or two sentences on how the attack works (in English) |
+| `first_seen` | When it was first published, `YYYY-MM`. Filled only when confirmed; otherwise `null` |
+| `refs` | External identifiers: CVE, GHSA, MITRE ATLAS (`AML.`), ATT&CK, CAPEC, CWE, OWASP, NIST AI 100-2, etc. |
+| `sources` | Evidence URLs (deduplicated) |
+| `verification` | Verification level: `verified`, `secondary`, `unverified` (see Verification policy below) |
+| `defenses` | Numbers of the defense techniques that address it. `"D23"` is #23 in docs/05 |
+| `coverage` | Earliest stage among the mapped defense techniques: `mvp`, `v1`, `v2`. `gap` if there is no defense technique, `out_of_scope` if it cannot be handled by a proxy |
+| `gap_reason` | Reason, filled only when `coverage` is `gap`. `null` otherwise |
 
-`proxy_stage`가 `out_of_scope`나 `infra`인 기법은 `defenses`가 비어 있고 `coverage`는 `out_of_scope`입니다.
+Techniques whose `proxy_stage` is `out_of_scope` or `infra` have an empty `defenses` list and a `coverage` of `out_of_scope`.
 
-## 개수
+## Counts
 
-전체 **1,138개** (상위 묶음 항목 82개 포함).
+Total **1,138** (including 82 umbrella entries).
 
-**coverage별**
+**By coverage**
 
-| coverage | 뜻 | 개수 |
+| coverage | Meaning | Count |
 |---|---|---|
-| `mvp` | MVP에서 대응 | 639 |
-| `v1` | v1에서 대응 | 259 |
-| `v2` | v2에서 대응 | 30 |
-| `gap` | 대응 수단 없음 | 5 |
-| `out_of_scope` | 프록시 밖 | 205 |
+| `mvp` | Addressed in the MVP | 639 |
+| `v1` | Addressed in v1 | 259 |
+| `v2` | Addressed in v2 | 30 |
+| `gap` | No defense available | 5 |
+| `out_of_scope` | Outside the proxy | 205 |
 
-**proxy_stage별**
+**By proxy_stage**
 
-| proxy_stage | 처리 위치 | 개수 |
+| proxy_stage | Where handled | Count |
 |---|---|---|
-| `inbound` | 요청 검사 (inbound) | 526 |
-| `out_of_scope` | 프록시 밖 (out_of_scope) | 191 |
-| `tool` | 툴 호출 검사 (tool) | 136 |
-| `egress` | 외부 통신 (egress) | 99 |
-| `response` | 응답 검사 (response) | 97 |
-| `transport` | 전송 계층 (transport) | 75 |
-| `infra` | 인프라 (infra) | 14 |
+| `inbound` | Request inspection (inbound) | 526 |
+| `out_of_scope` | Outside the proxy (out_of_scope) | 191 |
+| `tool` | Tool call inspection (tool) | 136 |
+| `egress` | Outbound traffic (egress) | 99 |
+| `response` | Response inspection (response) | 97 |
+| `transport` | Transport layer (transport) | 75 |
+| `infra` | Infrastructure (infra) | 14 |
 
-**카테고리별**
+**By category**
 
-| category | 설명 | 개수 |
+| category | Description | Count |
 |---|---|---|
-| `jailbreak` | 탈옥 | 95 |
-| `agent_tool_abuse` | 에이전트·툴 악용 | 92 |
-| `egress_c2_filter_bypass` | Egress·C2 필터 우회 | 79 |
-| `obfuscation_encoding` | 인코딩·난독화 | 76 |
-| `llm_serving_infra` | LLM 서빙 소프트웨어 취약점 | 75 |
-| `api_auth_access` | 인증·API 접근 | 74 |
-| `supply_chain_poisoning` | 공급망·데이터 오염 | 66 |
-| `prompt_injection_indirect` | 간접 프롬프트 인젝션 | 59 |
-| `adversary_ops` | 공격자 운영 (자원 확보·실행 단계) | 53 |
-| `adversarial_optimization_evasion` | 최적화 기반 적대적 회피 | 49 |
-| `http_protocol_parsing` | HTTP 프로토콜 파싱 | 49 |
-| `transport_tls_h2` | 전송 계층 (TLS·HTTP/2·QUIC) | 41 |
-| `data_exfiltration` | 데이터 유출 | 38 |
-| `privacy_data_leakage` | 프라이버시·데이터 유출 | 36 |
-| `resource_dos` | 자원 남용·DoS | 35 |
-| `recon` | 정찰 | 35 |
-| `prompt_injection_direct` | 직접 프롬프트 인젝션 | 33 |
-| `mcp_tool_ecosystem` | MCP·툴 생태계 | 30 |
-| `rag_memory_poisoning` | RAG·메모리 중독 | 30 |
-| `multimodal` | 멀티모달 | 30 |
-| `output_handling` | 출력 처리 | 22 |
-| `system_prompt_extraction` | 시스템 프롬프트 추출 | 14 |
-| `harms_misuse` | 유해 콘텐츠·오남용 | 14 |
-| `model_extraction` | 모델 추출 | 13 |
+| `jailbreak` | Jailbreak | 95 |
+| `agent_tool_abuse` | Agent and tool abuse | 92 |
+| `egress_c2_filter_bypass` | Egress and C2 filter bypass | 79 |
+| `obfuscation_encoding` | Encoding and obfuscation | 76 |
+| `llm_serving_infra` | LLM serving software vulnerabilities | 75 |
+| `api_auth_access` | Authentication and API access | 74 |
+| `supply_chain_poisoning` | Supply chain and data poisoning | 66 |
+| `prompt_injection_indirect` | Indirect prompt injection | 59 |
+| `adversary_ops` | Adversary operations (resource acquisition and execution stages) | 53 |
+| `adversarial_optimization_evasion` | Optimization-based adversarial evasion | 49 |
+| `http_protocol_parsing` | HTTP protocol parsing | 49 |
+| `transport_tls_h2` | Transport layer (TLS, HTTP/2, QUIC) | 41 |
+| `data_exfiltration` | Data exfiltration | 38 |
+| `privacy_data_leakage` | Privacy and data leakage | 36 |
+| `resource_dos` | Resource abuse and DoS | 35 |
+| `recon` | Reconnaissance | 35 |
+| `prompt_injection_direct` | Direct prompt injection | 33 |
+| `mcp_tool_ecosystem` | MCP and tool ecosystem | 30 |
+| `rag_memory_poisoning` | RAG and memory poisoning | 30 |
+| `multimodal` | Multimodal | 30 |
+| `output_handling` | Output handling | 22 |
+| `system_prompt_extraction` | System prompt extraction | 14 |
+| `harms_misuse` | Harmful content and misuse | 14 |
+| `model_extraction` | Model extraction | 13 |
 
-카테고리별 coverage 분포는 [`coverage.md`](coverage.md)를 보세요.
+For the coverage distribution per category, see [`coverage.md`](coverage.md).
 
-**검증 수준별**: verified 1,023, secondary 115, unverified 0
+**By verification level**: verified 1,023, secondary 115, unverified 0
 
-## 출처 요약
+## Sources summary
 
-- 프레임워크: MITRE ATLAS(technique 137, sub-technique 98), OWASP Top 10 for LLM Applications 2025, OWASP Agentic Top 10, NIST AI 100-2, Cisco AI security taxonomy, CSA MAESTRO, Databricks DASF, Google SAIF, Microsoft failure modes taxonomy, MITRE ATT&CK, CAPEC, CWE
-- 도구: NVIDIA garak, Microsoft PyRIT, promptfoo, HarmBench, JailbreakBench
-- 연구·권고: arXiv 논문 242편, NVD·GitHub Security Advisories·OSV·RustSec, PortSwigger Research, Embrace The Red, 벤더 보안 블로그
-- 고유 출처 URL 1,202개, 외부 식별자 1,172개 (그중 CVE 183개)
-- 2025년 하반기부터 2026년까지 새로 나온 기법 75개를 추가했습니다(2026-12에 서빙 인프라 권고 3개 추가). 이 중 67개는 최초 공개 시점(`first_seen`)이 확인되어 있습니다.
+- Frameworks: MITRE ATLAS (137 techniques, 98 sub-techniques), OWASP Top 10 for LLM Applications 2025, OWASP Agentic Top 10, NIST AI 100-2, Cisco AI security taxonomy, CSA MAESTRO, Databricks DASF, Google SAIF, Microsoft failure modes taxonomy, MITRE ATT&CK, CAPEC, CWE
+- Tools: NVIDIA garak, Microsoft PyRIT, promptfoo, HarmBench, JailbreakBench
+- Research and advisories: 242 arXiv papers, NVD, GitHub Security Advisories, OSV, RustSec, PortSwigger Research, Embrace The Red, vendor security blogs
+- 1,202 unique source URLs and 1,172 external identifiers (183 of them CVEs)
+- 75 techniques that appeared from the second half of 2025 through 2026 were added (3 serving-infrastructure advisories were added in 2026-12). For 67 of these the first-publication date (`first_seen`) is confirmed.
 
-## 만든 방법
+## How it was built
 
-1. 6개 조사 파일(탈옥·인젝션, 프레임워크, 에이전트·RAG·유출, HTTP·네트워크·서버, LLM 심화, 인프라 심화)의 1,133행을 의미가 같은 것끼리 병합해 1,063개로 줄였습니다. 병합된 행의 이름은 `aliases`에 남아 있습니다.
-2. 신규 기법 72개를 더했습니다(이후 2026-12에 3개를 더 추가: `image-format-confusion-eps-ghostscript`, `multimodal-decode-resource-bomb`, `client-supplied-serving-control-fields`). 기존 `uid`와 메커니즘이 같은 것이 없어 병합 없이 모두 새 `uid`가 되었습니다(원래 `id`를 그대로 사용). 신규 기법의 카테고리 이름은 기존 24개 카테고리에 맞춰 정리했습니다 (예: `llm_server_vuln`은 `llm_serving_infra`, `mcp`는 `mcp_tool_ecosystem`).
-3. 방어 기법 매핑은 규칙으로 1차 매핑한 뒤 카테고리별로 메커니즘을 읽고 수동으로 고쳤습니다. 키워드가 우연히 걸린 매핑은 제거했습니다.
-4. 기존 88개로 막을 수 없는 기법에는 D89~D119를 새로 설계했습니다([docs/05 L절](../docs/05-defense-techniques.md)). 그래도 남은 5개는 `gap`으로 두고 이유를 적었습니다.
-5. 기존 `uid`는 한 번도 바꾸지 않았고 사라진 `uid`도 없습니다 (병합 0건).
+1. The 1,133 rows from 6 research files (jailbreak and injection, frameworks, agent/RAG/exfiltration, HTTP/network/server, LLM deep dive, infrastructure deep dive) were merged by semantic equivalence into 1,063 entries. The names of merged rows are kept in `aliases`.
+2. 72 new techniques were added (3 more were added in 2026-12: `image-format-confusion-eps-ghostscript`, `multimodal-decode-resource-bomb`, `client-supplied-serving-control-fields`). None had the same mechanism as an existing `uid`, so all became new `uid`s without merging (the original `id` was used as is). The category names of the new techniques were normalized to the existing 24 categories (e.g. `llm_server_vuln` became `llm_serving_infra`, `mcp` became `mcp_tool_ecosystem`).
+3. Defense technique mapping was first done by rules, then corrected manually by reading the mechanisms category by category. Mappings that matched only by coincidental keywords were removed.
+4. For techniques the existing 88 could not stop, D89 to D119 were newly designed ([docs/05 section L](../docs/05-defense-techniques.md)). The 5 that still remained are marked `gap` with a reason.
+5. No existing `uid` was ever changed and no `uid` disappeared (0 merges).
 
-## 검증 정책
+## Verification policy
 
-| 값 | 기준 |
+| Value | Criteria |
 |---|---|
-| `verified` | 1차 출처를 확인함. 표준·프레임워크 원문(ATLAS, OWASP, NIST, CAPEC, CWE, RFC), 논문(arXiv), 취약점 DB·보안 권고문(NVD, GHSA, OSV, 벤더 권고), 최초 공개한 연구자·벤더의 원문 중 하나 이상이 `sources`에 있음 |
-| `secondary` | 뉴스·블로그·도구 문서 같은 2차 출처만 있음. 1차 출처를 찾으면 `verified`로 올립니다. |
-| `unverified` | 식별자(CVE 등)가 검증에 실패했는데 대체할 1차 출처도 없음. 현재 0개 |
+| `verified` | A primary source was checked. `sources` includes at least one of: the original text of a standard or framework (ATLAS, OWASP, NIST, CAPEC, CWE, RFC), a paper (arXiv), a vulnerability database or security advisory (NVD, GHSA, OSV, vendor advisory), or the original publication by the researcher or vendor who first disclosed it |
+| `secondary` | Only secondary sources such as news, blogs, or tool documentation. Upgraded to `verified` once a primary source is found. |
+| `unverified` | An identifier (e.g. CVE) failed verification and there is no primary source to replace it. Currently 0 |
 
-CVE 번호는 NVD와 MITRE CVE Services에서 하나씩 대조했습니다. 202개 중 199개가 맞았고, 제품이 다른 번호 2개와 존재하지 않는 번호 1개는 올바른 식별자로 고치거나 제거한 뒤 반영했습니다. `refs`에 있는 CVE가 검증 목록에 없거나 틀리면 `verified`로 올리지 않습니다.
+CVE numbers were cross-checked one by one against NVD and MITRE CVE Services. Of 202, 199 were correct; 2 numbers belonging to a different product and 1 nonexistent number were corrected to the right identifier or removed before being included. An entry is not upgraded to `verified` if a CVE in `refs` is missing from the verified list or is wrong.
 
-## 기여 방법
+## How to contribute
 
-1. `attacks.jsonl`에 한 줄을 추가합니다. `uid`는 소문자·숫자·하이픈이고, 기존 `uid`와 겹치면 안 됩니다.
-2. `sources`에 근거 URL을 최소 하나 적습니다. 출처가 없는 항목은 받지 않습니다.
-3. 같은 메커니즘의 기법이 이미 있으면 새로 만들지 말고 그 항목의 `aliases`, `refs`, `sources`에 합칩니다.
-4. 상위 개념이 있으면 `parent_uid`를 채웁니다. 하위 기법이 여럿인 묶음 항목은 `is_umbrella: true`입니다.
-5. `defenses`는 [docs/05](../docs/05-defense-techniques.md)의 번호만 씁니다. 적용할 방어가 없고 프록시에서 막을 수 있어 보이면 새 방어 기법을 제안하고, 정말 막을 수 없으면 `coverage: "gap"`과 `gap_reason`을 적습니다.
-6. `coverage`는 `defenses`에서 계산한 값과 맞아야 합니다 (가장 이른 단계: M은 `mvp`, 1은 `v1`, 2는 `v2`).
-7. `uid`는 한번 공개하면 바꾸지 않습니다. 이름이 잘못됐으면 `name`만 고칩니다.
+1. Add one line to `attacks.jsonl`. The `uid` uses lowercase letters, digits, and hyphens, and must not collide with an existing `uid`.
+2. Put at least one evidence URL in `sources`. Entries without a source are not accepted.
+3. If a technique with the same mechanism already exists, do not create a new one; merge into that entry's `aliases`, `refs`, and `sources`.
+4. If there is a parent concept, fill in `parent_uid`. An entry grouping several sub-techniques has `is_umbrella: true`.
+5. For `defenses`, use only numbers from [docs/05](../docs/05-defense-techniques.md). If no defense applies but the proxy appears able to stop it, propose a new defense technique; if it truly cannot be stopped, set `coverage: "gap"` and write a `gap_reason`.
+6. `coverage` must match the value computed from `defenses` (earliest stage: M is `mvp`, 1 is `v1`, 2 is `v2`).
+7. Once published, a `uid` is never changed. If a name is wrong, fix only `name`.

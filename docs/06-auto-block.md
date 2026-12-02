@@ -1,60 +1,60 @@
-# 06. 자동 차단
+# 06. Auto-Block
 
-명백한 공격은 자동으로 차단합니다. 다만 막는 대상은 **IP가 아니라 실제 공격 주체**여야 합니다.
+Clear-cut attacks are blocked automatically. However, the target of a block must be **the actual attacking party, not the IP**.
 
-## IP 차단이 문제가 되는 경우
+## When IP Blocking Becomes a Problem
 
-1. **요청이 앱 서버를 거쳐 들어오는 경우**: Shield 입장에서는 모든 요청의 IP가 앱 서버 IP입니다. IP를 막으면 서비스 전체가 죽습니다.
-2. **NAT, VDI, 프록시 뒤의 사용자**: 한 명 때문에 부서 전체가 막힙니다.
-3. **간접 인젝션**: 문서 안에 숨은 공격 문구 때문에 걸린 요청자는 공격자가 아니라 피해자입니다.
-4. **자동 차단 역이용**: 공유 문서에 공격 문구를 심어 동료들을 줄줄이 차단시킬 수 있습니다.
-5. **IP 위조**: `X-Forwarded-For`를 그대로 믿으면 다른 사람 IP를 차단시킬 수 있습니다.
+1. **Requests arrive through an app server**: From Shield's point of view, every request comes from the app server's IP. Blocking that IP takes down the entire service.
+2. **Users behind NAT, VDI, or a proxy**: One person gets an entire department blocked.
+3. **Indirect injection**: A requester caught because of an attack string hidden inside a document is a victim, not the attacker.
+4. **Abusing auto-block**: An attacker can plant an attack string in a shared document and get colleagues blocked one after another.
+5. **IP spoofing**: If `X-Forwarded-For` is trusted blindly, someone else's IP can be blocked.
 
-## 차단 대상 선정
+## Choosing the Block Target
 
-| 상황 | 막을 대상 |
+| Situation | What to block |
 |---|---|
-| 사용자가 Shield에 직접 접속 | IP |
-| 앱 서버를 거쳐 들어옴 | 최종 사용자 ID (앱이 서명한 헤더로 전달) |
-| 앱이 사용자 ID를 안 넘겨줌 | API 키 단위 격리 + 관리자 알림 (IP 자동 차단 안 함) |
-| 앱 서버, 모니터링 서버 | IP 차단 금지 목록, 사용자 단위로만 차단 |
+| User connects to Shield directly | IP |
+| Request arrives through an app server | End-user ID (passed in an app-signed header) |
+| App does not pass the user ID | Quarantine at the API key level + admin notification (no automatic IP block) |
+| App server, monitoring server | On the never-block IP list; block only at the user level |
 
-앱 서버는 요청에 `X-Shield-User: <사용자ID>`와 HMAC 서명 헤더를 붙입니다. `X-Forwarded-For`는 `trusted_proxies`에 등록된 IP에서 온 경우에만 신뢰합니다.
+The app server attaches `X-Shield-User: <user ID>` and an HMAC signature header to each request. `X-Forwarded-For` is trusted only when it comes from an IP registered in `trusted_proxies`.
 
-## 즉시 차단 신호
+## Immediate-Block Signals
 
-**즉시 차단해도 되는 것** (프로토콜 레벨, 정상 사용자가 낼 일이 없음)
-- HTTP Request Smuggling 시도, 비정상 헤더 조작
-- LLM 서버 관리 엔드포인트 스캔 (`/api/pull`, `/api/delete`, `/metrics` 등)
-- 알려진 CVE 익스플로잇 페이로드
-- 인증 실패 반복
-- 채팅 템플릿 특수 토큰 주입
-- Unicode Tag 문자 숨김 지시
-- H2 Rapid Reset 등 DoS 패턴
+**Safe to block immediately** (protocol level; a legitimate user would never produce these)
+- HTTP Request Smuggling attempts, abnormal header manipulation
+- Scans of LLM server admin endpoints (`/api/pull`, `/api/delete`, `/metrics`, etc.)
+- Known CVE exploit payloads
+- Repeated authentication failures
+- Chat-template special token injection
+- Instructions hidden with Unicode Tag characters
+- DoS patterns such as H2 Rapid Reset
 
-**자동 차단하면 안 되는 것** (요청자가 피해자일 수 있음)
-- RAG 문서나 툴 결과에서 발견된 인젝션 → 문서 출처를 격리하고 알림만
-- Canary 유출 → 응답만 차단, 원인 판단은 사람이
-- 확률적 탐지 점수 → 누적 strike로만 반영
+**Must not be auto-blocked** (the requester may be the victim)
+- Injection found in RAG documents or tool results → quarantine the document source and send an alert only
+- Canary leak → block only the response; let a human determine the cause
+- Probabilistic detection scores → reflect them only through accumulated strikes
 
-## 단계적 차단
+## Graduated Blocking
 
-| 위반 횟수 | 조치 |
+| Violation count | Action |
 |---|---|
-| 1회 | 10분 차단 |
-| 2회 (24시간 내) | 1시간 차단 |
-| 3회 | 24시간 차단 |
-| 4회 이상 | 무기한, 관리자가 수동 해제 |
+| 1st | Blocked for 10 minutes |
+| 2nd (within 24 hours) | Blocked for 1 hour |
+| 3rd | Blocked for 24 hours |
+| 4th or more | Indefinite; an admin must release it manually |
 
-- 차단할 때마다 `principal.quarantined` 알림을 보내고, 알림에 해제 API 링크를 넣습니다.
-- 차단과 해제는 모두 `block_history`에 기록합니다([04. 알림과 히스토리](04-notification-history.md)).
-- 반복 공격하는 IP는 nftables ipset에 넣어 커널 단에서 패킷을 버립니다.
+- Each time a block is applied, send a `principal.quarantined` notification and include a link to the release API in it.
+- Both blocks and releases are recorded in `block_history` ([04. Notifications and History](04-notification-history.md)).
+- IPs that attack repeatedly are added to an nftables ipset so packets are dropped at the kernel level.
 
-## 설정 예시
+## Configuration Example
 
 ```yaml
 auto_block:
-  mode: enforce                  # 처음엔 shadow로 시작 권장
+  mode: enforce                  # recommended to start with shadow
   identity_priority: [signed_user, api_key, ip]
   trusted_proxies: ["10.0.1.5/32"]
   never_block_ip: ["10.0.1.0/24", "10.0.9.10"]

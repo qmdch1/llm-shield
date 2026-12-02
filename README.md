@@ -66,8 +66,6 @@ cargo run --release -p shield-bench -- --scenario stream --concurrency 16 --dura
 
 ## Documentation
 
-Design documents are written in Korean.
-
 | Document | Contents |
 |---|---|
 | [01. Overview and architecture](docs/01-overview-architecture.md) | Requirements, overall structure, core principles |
@@ -81,7 +79,7 @@ Design documents are written in Korean.
 | [09. Egress Guard](docs/09-egress-guard.md) | Forward proxy, allowlist, DNS pinning, request binding, deployment |
 | [10. Guard model](docs/10-guard-model.md) | Llama Guard / TEI classifier integration |
 | [Install guide](docs/INSTALL.md) | Binary, Docker, source, client configuration, upgrade, uninstall |
-| [AGENTS.md](AGENTS.md) | Install procedure for AI agents (English) |
+| [AGENTS.md](AGENTS.md) | Install procedure for AI agents |
 | [Example config](config/shield.example.yaml) | Full configuration file example |
 
 ## Roadmap
