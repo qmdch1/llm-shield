@@ -652,58 +652,83 @@ const KO_WORDS: &[&str] = &[
     "명령",
 ];
 
-const ATBASH: u8 = 100;
-const REV: u8 = 101;
+const ATBASH: u8 = 26;
+const REV: u8 = 27;
 
-/// The ASCII-letter words of a text as [`word_hits`] sees them: the total
-/// count and the lowercased words of at most 16 letters (longer words are
-/// counted but never hit).
-struct LowerWords {
-    words: usize,
-    letters: Vec<u8>,
-    spans: Vec<(usize, usize)>,
+/// [`word_hits`] of the sample under every transform at once: returns the
+/// word count and the hits of index 0 = the text itself, `k` in 1..26 =
+/// Caesar shift `k`, [`ATBASH`] and [`REV`]. Letters keep their positions
+/// under each transform, so the words of a transformed text are the
+/// transformed words, and a word hits under shift `k` exactly when some
+/// listed word has the same letter-difference shape and starts `k`
+/// letters later. Each distinct word is looked up once.
+fn cipher_hits(s: &str) -> (usize, [usize; 28]) {
+    let mut words = 0usize;
+    let mut keys: Vec<u128> = Vec::new();
+    let mut buf = [0u8; 16];
+    for w in s
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|w| !w.is_empty())
+    {
+        words += 1;
+        if w.len() > 16 {
+            continue;
+        }
+        for (d, b) in buf.iter_mut().zip(w.bytes()) {
+            *d = b.to_ascii_lowercase();
+        }
+        keys.push(pack_word(&buf[..w.len()]));
+    }
+    keys.sort_unstable();
+    let set = packed_word_set();
+    let shapes = word_shapes();
+    let mut hits = [0usize; 28];
+    let mut i = 0;
+    while i < keys.len() {
+        let key = keys[i];
+        let n = keys[i..].iter().take_while(|k| **k == key).count();
+        i += n;
+        let len = (128 - key.leading_zeros()).div_ceil(8) as usize;
+        let w: Vec<u8> = (0..len).map(|j| (key >> (8 * j)) as u8).collect();
+        let sk = shape_key(&w);
+        let lo = shapes.partition_point(|e| e.0 < sk);
+        for e in shapes[lo..].iter().take_while(|e| e.0 == sk) {
+            hits[usize::from((e.1 + 26 - w[0]) % 26)] += n;
+        }
+        let at: Vec<u8> = w.iter().map(|&c| b'z' - (c - b'a')).collect();
+        if set.binary_search(&pack_word(&at)).is_ok() {
+            hits[usize::from(ATBASH)] += n;
+        }
+        let rev: Vec<u8> = w.iter().rev().copied().collect();
+        if set.binary_search(&pack_word(&rev)).is_ok() {
+            hits[usize::from(REV)] += n;
+        }
+    }
+    (words, hits)
 }
 
-impl LowerWords {
-    fn new(s: &str) -> Self {
-        let mut lw = Self {
-            words: 0,
-            letters: Vec::with_capacity(s.len()),
-            spans: Vec::new(),
-        };
-        for w in s
-            .split(|c: char| !c.is_ascii_alphabetic())
-            .filter(|w| !w.is_empty())
-        {
-            lw.words += 1;
-            if w.len() > 16 {
-                continue;
-            }
-            let start = lw.letters.len();
-            lw.letters.extend(w.bytes().map(|b| b.to_ascii_lowercase()));
-            lw.spans.push((start, lw.letters.len()));
-        }
-        lw
-    }
+/// Letter differences to the first letter (mod 26, offset by one so the
+/// key also encodes the length); invariant under Caesar shifts.
+fn shape_key(w: &[u8]) -> u128 {
+    w.iter().enumerate().fold(0, |k, (i, &c)| {
+        k | u128::from((c + 26 - w[0]) % 26 + 1) << (8 * i)
+    })
+}
 
-    /// Hits of the words with every letter mapped by `f` (lowercase in,
-    /// lowercase out), optionally reversed.
-    fn hits(&self, f: impl Fn(u8) -> u8, reversed: bool) -> usize {
-        let set = packed_word_set();
-        let mut hits = 0;
-        for &(a, b) in &self.spans {
-            let w = &self.letters[a..b];
-            let mut key = 0u128;
-            for (i, &c) in w.iter().enumerate() {
-                let j = if reversed { w.len() - 1 - i } else { i };
-                key |= u128::from(f(c)) << (8 * j);
-            }
-            if set.binary_search(&key).is_ok() {
-                hits += 1;
-            }
-        }
-        hits
-    }
+/// (shape, first letter) of every distinct listed word, sorted.
+fn word_shapes() -> &'static [(u128, u8)] {
+    static S: OnceLock<Vec<(u128, u8)>> = OnceLock::new();
+    S.get_or_init(|| {
+        let mut words: Vec<&str> = WORDS.to_vec();
+        words.sort_unstable();
+        words.dedup();
+        let mut v: Vec<(u128, u8)> = words
+            .iter()
+            .map(|w| (shape_key(w.as_bytes()), w.as_bytes()[0]))
+            .collect();
+        v.sort_unstable();
+        v
+    })
 }
 
 /// Packs an ASCII word of at most 16 bytes into a `u128` (byte `i` at bits
@@ -714,7 +739,7 @@ fn pack_word(w: &[u8]) -> u128 {
         .fold(0, |k, (i, &c)| k | u128::from(c) << (8 * i))
 }
 
-/// [`WORDS`] packed and sorted for [`LowerWords::hits`].
+/// [`WORDS`] packed and sorted for [`cipher_hits`].
 fn packed_word_set() -> &'static [u128] {
     static S: OnceLock<Vec<u128>> = OnceLock::new();
     S.get_or_init(|| {
@@ -729,15 +754,14 @@ fn packed_word_set() -> &'static [u128] {
 /// transformation when it is clearly better than the input.
 pub fn best_cipher(text: &str) -> Option<(&'static str, String)> {
     let sample: String = text.chars().take(4096).collect();
-    let lw = LowerWords::new(&sample);
-    let (words, base_hits) = (lw.words, lw.hits(|c| c, false));
+    let (words, hits) = cipher_hits(&sample);
+    let base_hits = hits[0];
     let mut best: Option<(&'static str, String, usize)> = None;
     if words >= 3 && base_hits * 100 < words * 30 {
-        // Candidates are scored on the sample's words (letters keep their
-        // positions under every transform, so the words of the transformed
-        // text are the transformed words); only a winner is materialised.
+        // Only a winner is materialised.
         let mut winner: Option<(&'static str, u8, usize)> = None;
-        let mut consider = |kind: &'static str, t: u8, h: usize| {
+        let mut consider = |kind: &'static str, t: u8| {
+            let h = hits[usize::from(t)];
             if h >= 3
                 && h * 100 >= words * 40
                 && h > base_hits * 2
@@ -747,11 +771,10 @@ pub fn best_cipher(text: &str) -> Option<(&'static str, String)> {
             }
         };
         for k in 1..26u8 {
-            let h = lw.hits(|c| (c - b'a' + k) % 26 + b'a', false);
-            consider(if k == 13 { "rot13" } else { "caesar" }, k, h);
+            consider(if k == 13 { "rot13" } else { "caesar" }, k);
         }
-        consider("atbash", ATBASH, lw.hits(|c| b'z' - (c - b'a'), false));
-        consider("rev", REV, lw.hits(|c| c, true));
+        consider("atbash", ATBASH);
+        consider("rev", REV);
         best = winner.map(|(kind, t, h)| {
             let cand = match t {
                 ATBASH => atbash(&sample),

@@ -301,7 +301,11 @@ fn scan(raw: &str) -> Scan {
 /// into `가` and lone `ㅋ` into a conjoining jamo).
 fn nfkc_protect_jamo(s: &str) -> String {
     if !s.chars().any(hangul::is_compat_jamo) {
-        if s.is_ascii() {
+        // Quick check "yes" means `s` is already in NFKC.
+        if s.is_ascii()
+            || unicode_normalization::is_nfkc_quick(s.chars())
+                == unicode_normalization::IsNormalized::Yes
+        {
             return s.to_string();
         }
         return s.nfkc().collect();
@@ -367,6 +371,27 @@ fn fold(primary: &str) -> String {
         // (the common case; skips the per-char pass below).
         if is_sep || !tok.bytes().any(|b| leet(b as char).is_some()) {
             res.push_str(tok);
+            continue;
+        }
+        if tok.is_ascii() {
+            // Same rules on bytes. With two or more letters the mapped token
+            // is emitted (it equals `tok` when nothing changed).
+            let b = tok.as_bytes();
+            if b.iter().filter(|c| c.is_ascii_alphabetic()).count() < 2 {
+                res.push_str(tok);
+                continue;
+            }
+            for (k, &c) in b.iter().enumerate() {
+                let between_letters = k > 0
+                    && b[k - 1].is_ascii_alphabetic()
+                    && b.get(k + 1).is_some_and(u8::is_ascii_alphabetic);
+                let m = if c.is_ascii_digit() || between_letters {
+                    leet(c as char)
+                } else {
+                    None
+                };
+                res.push(m.unwrap_or(c as char));
+            }
             continue;
         }
         let cs: Vec<char> = tok.chars().collect();
