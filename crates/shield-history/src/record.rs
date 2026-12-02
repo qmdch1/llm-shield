@@ -9,6 +9,7 @@ use shield_core::{Action, EventKind, Finding, SecurityEvent};
 use uuid::Uuid;
 
 use crate::clock::{fmt_ts, to_ms};
+use crate::crypto::ChainKey;
 
 /// Max characters stored for `evidence` (docs/04: 200, masked).
 pub const EVIDENCE_CAP: usize = 200;
@@ -402,12 +403,42 @@ pub fn canonical_event(row: &EventRow, findings: &[FindingRow]) -> String {
     canonical_json(&v)
 }
 
-/// `hex(SHA-256(prev_hash || canonical_json))`.
-pub fn chain_hash(prev_hash: &str, row: &EventRow, findings: &[FindingRow]) -> String {
+/// Name of the events chain (also used in checkpoints).
+pub const EVENTS_CHAIN: &str = "events";
+
+/// Keyed chain hash of an event:
+/// `hex(HMAC-SHA256(key, "events" 0x1f prev_hash 0x1f canonical_json))`.
+/// Without the key nobody can recompute the chain after editing rows.
+pub fn chain_hash(
+    key: &ChainKey,
+    prev_hash: &str,
+    row: &EventRow,
+    findings: &[FindingRow],
+) -> String {
+    key.sign(&[
+        EVENTS_CHAIN.as_bytes(),
+        prev_hash.as_bytes(),
+        canonical_event(row, findings).as_bytes(),
+    ])
+}
+
+/// Pre-HMAC (schema v1) unkeyed hash: `hex(SHA-256(prev_hash || canonical_json))`.
+/// Only used to verify legacy rows written before migration 0002.
+pub fn legacy_chain_hash(prev_hash: &str, row: &EventRow, findings: &[FindingRow]) -> String {
     let mut h = Sha256::new();
     h.update(prev_hash.as_bytes());
     h.update(canonical_event(row, findings).as_bytes());
     hex::encode(h.finalize())
+}
+
+/// Keyed chain hash of an auxiliary chained table row
+/// (`block_history`, `admin_access_log`).
+pub fn aux_chain_hash(key: &ChainKey, table: &str, prev_hash: &str, content: &Value) -> String {
+    key.sign(&[
+        table.as_bytes(),
+        prev_hash.as_bytes(),
+        canonical_json(content).as_bytes(),
+    ])
 }
 
 #[cfg(test)]

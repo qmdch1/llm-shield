@@ -2,8 +2,9 @@
 //! targets, deliveries, admin access log). Event rows are only written by
 //! the single writer task (see `writer.rs`).
 
+use std::collections::HashMap;
 use std::str::FromStr;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
@@ -14,11 +15,15 @@ use sqlx::{AnyConnection, AnyPool, Row};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+use crate::chain::{
+    admin_access_content, anchor_key, block_history_content, parse_anchor, ADMIN_ACCESS_CHAIN,
+    BLOCK_HISTORY_CHAIN,
+};
 use crate::clock::{fmt_ms, fmt_ts, to_ms, SharedClock};
-use crate::crypto::Cipher;
+use crate::crypto::{ChainKey, Cipher};
 use crate::db::{self, Bind, Where};
 use crate::model::*;
-use crate::record::{chain_hash, EventRow, FindingRow, GENESIS_HASH};
+use crate::record::{aux_chain_hash, EventRow, FindingRow, EVENTS_CHAIN, GENESIS_HASH};
 use crate::HistoryError;
 
 const SECRET_AAD: &[u8] = b"shield.notify_target.secret";
@@ -38,6 +43,10 @@ const DELIVERY_COLS: &str = "d.id, d.event_id, d.target_id, d.status, d.attempts
 pub struct StoreOptions {
     pub max_connections: u32,
     pub cipher: Option<Cipher>,
+    /// HMAC key of the audit chains. `None` uses a random per-process key
+    /// (only sensible for in-memory databases and tests: the chain cannot
+    /// be verified after a restart).
+    pub chain_key: Option<ChainKey>,
     pub clock: SharedClock,
 }
 
@@ -46,10 +55,14 @@ impl Default for StoreOptions {
         Self {
             max_connections: 8,
             cipher: None,
+            chain_key: None,
             clock: Arc::new(crate::clock::SystemClock),
         }
     }
 }
+
+/// `(seq, hash)` of a chain head.
+pub(crate) type Head = (i64, String);
 
 /// Handle to the history database. Cheap to clone.
 #[derive(Clone)]
@@ -61,6 +74,12 @@ pub(crate) struct StoreInner {
     pub pool: AnyPool,
     pub cipher: Option<Cipher>,
     pub clock: SharedClock,
+    pub chain_key: ChainKey,
+    /// Heads of the auxiliary chains. The lock is held across each chained
+    /// insert, so it also serializes writers of those tables.
+    pub aux_heads: tokio::sync::Mutex<HashMap<String, Head>>,
+    /// Events-chain head as last committed by this process' writer.
+    live_events_head: Mutex<Option<Head>>,
     targets: RwLock<Vec<NotifyTargetRow>>,
     /// Signalled when new deliveries are committed.
     pub wake: Notify,
@@ -242,17 +261,54 @@ impl HistoryStore {
     /// for tools and tests that only read.
     pub async fn connect(url: &str, opts: StoreOptions) -> Result<Self, HistoryError> {
         let pool = db::connect(url, opts.max_connections).await?;
+        let chain_key = match opts.chain_key {
+            Some(k) => k,
+            None => {
+                if !url.contains(":memory:") {
+                    tracing::warn!(
+                        "history store opened without a chain key: using a random key, the audit \
+                         chain will not verify after a restart"
+                    );
+                }
+                ChainKey::random()
+            }
+        };
         let store = Self {
             inner: Arc::new(StoreInner {
                 pool,
                 cipher: opts.cipher,
                 clock: opts.clock,
+                chain_key,
+                aux_heads: tokio::sync::Mutex::new(HashMap::new()),
+                live_events_head: Mutex::new(None),
                 targets: RwLock::new(Vec::new()),
                 wake: Notify::new(),
             }),
         };
         store.reload_targets().await?;
+        store.init_aux_heads().await?;
         Ok(store)
+    }
+
+    pub(crate) fn chain_key(&self) -> Result<&ChainKey, HistoryError> {
+        Ok(&self.inner.chain_key)
+    }
+
+    /// Events-chain head last committed by this process (if any).
+    pub(crate) fn live_events_head(&self) -> Option<Head> {
+        self.inner
+            .live_events_head
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn set_live_events_head(&self, head: Head) {
+        *self
+            .inner
+            .live_events_head
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(head);
     }
 
     pub fn pool(&self) -> &AnyPool {
@@ -539,8 +595,12 @@ impl HistoryStore {
         .collect::<Result<Vec<_>, _>>()?)
     }
 
+    /// Writes the `block_history` row (chained after `head`, which is
+    /// advanced on success) and updates `active_blocks`.
     pub(crate) async fn apply_block_op(
         conn: &mut AnyConnection,
+        key: &ChainKey,
+        head: &mut Head,
         op: &BlockOp,
     ) -> Result<(), sqlx::Error> {
         match op {
@@ -557,20 +617,22 @@ impl HistoryStore {
             } => {
                 let until_s = until.map(fmt_ts);
                 let until_ms = until.map(to_ms);
-                sqlx::query(
-                    "INSERT INTO block_history (id, target, event_id, request_id, action, level, until, actor, note, ts) \
-                     VALUES ($1, $2, NULL, $3, $4, $5, $6, $7, $8, $9)",
+                let rid = request_id.as_ref().map(crate::record::request_id_str);
+                insert_block_history(
+                    conn,
+                    key,
+                    head,
+                    BlockHistoryInsert {
+                        target,
+                        request_id: rid.as_deref(),
+                        action,
+                        level: Some(*level as i64),
+                        until: until_s.as_deref(),
+                        actor,
+                        note: note.as_deref(),
+                        ts: to_ms(*at),
+                    },
                 )
-                .bind(Uuid::now_v7().to_string())
-                .bind(target.clone())
-                .bind(request_id.as_ref().map(crate::record::request_id_str))
-                .bind(action.to_string())
-                .bind(*level as i64)
-                .bind(until_s.clone())
-                .bind(actor.clone())
-                .bind(note.clone())
-                .bind(to_ms(*at))
-                .execute(&mut *conn)
                 .await?;
                 sqlx::query(
                     "INSERT INTO active_blocks (target, level, until, until_ms, strike_count, last_event_id, created_at) \
@@ -601,18 +663,21 @@ impl HistoryStore {
                         .await?
                         .map(|r| r.try_get::<i64, _>("level"))
                         .transpose()?;
-                sqlx::query(
-                    "INSERT INTO block_history (id, target, event_id, request_id, action, level, until, actor, note, ts) \
-                     VALUES ($1, $2, NULL, NULL, $3, $4, NULL, $5, $6, $7)",
+                insert_block_history(
+                    conn,
+                    key,
+                    head,
+                    BlockHistoryInsert {
+                        target,
+                        request_id: None,
+                        action,
+                        level,
+                        until: None,
+                        actor,
+                        note: note.as_deref(),
+                        ts: to_ms(*at),
+                    },
                 )
-                .bind(Uuid::now_v7().to_string())
-                .bind(target.clone())
-                .bind(action.to_string())
-                .bind(level)
-                .bind(actor.clone())
-                .bind(note.clone())
-                .bind(to_ms(*at))
-                .execute(&mut *conn)
                 .await?;
                 sqlx::query("DELETE FROM active_blocks WHERE target = $1")
                     .bind(target.clone())
@@ -1001,17 +1066,39 @@ impl HistoryStore {
         query: Option<&str>,
         status: Option<u16>,
     ) -> Result<(), HistoryError> {
+        // Holding the head lock across the insert keeps the chain ordered.
+        let mut heads = self.inner.aux_heads.lock().await;
+        let (prev_seq, prev_hash) = heads
+            .get(ADMIN_ACCESS_CHAIN)
+            .cloned()
+            .unwrap_or((0, GENESIS_HASH.to_string()));
+        let id = Uuid::now_v7().to_string();
+        let ts = to_ms(self.now());
+        let seq = prev_seq + 1;
+        let status = status.map(i64::from);
+        let content = admin_access_content(&id, ts, admin_id, endpoint, query, status, seq);
+        let hash = aux_chain_hash(
+            &self.inner.chain_key,
+            ADMIN_ACCESS_CHAIN,
+            &prev_hash,
+            &content,
+        );
         sqlx::query(
-            "INSERT INTO admin_access_log (id, ts, admin_id, endpoint, query, status) VALUES ($1, $2, $3, $4, $5, $6)",
+            "INSERT INTO admin_access_log (id, ts, admin_id, endpoint, query, status, seq, prev_hash, hash) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
-        .bind(Uuid::now_v7().to_string())
-        .bind(to_ms(self.now()))
+        .bind(id)
+        .bind(ts)
         .bind(admin_id.to_string())
         .bind(endpoint.to_string())
         .bind(query.map(str::to_string))
-        .bind(status.map(i64::from))
+        .bind(status)
+        .bind(seq)
+        .bind(prev_hash)
+        .bind(hash.clone())
         .execute(&self.inner.pool)
         .await?;
+        heads.insert(ADMIN_ACCESS_CHAIN.to_string(), (seq, hash));
         Ok(())
     }
 
@@ -1099,81 +1186,14 @@ impl HistoryStore {
 
     // ------------------------------------------------------------ verification
 
-    /// Re-computes the hash chain over all stored events.
+    /// Re-computes every audit chain (events, `block_history`,
+    /// `admin_access_log`) and checks it against the live heads and the
+    /// last stored checkpoint. See [`Self::verify_chain_against`].
     pub async fn verify_chain(&self) -> Result<VerifyReport, HistoryError> {
-        let anchor = self.chain_anchor().await?;
-        let (mut expect_prev, mut expect_seq) = match &anchor {
-            Some((seq, hash)) => (hash.clone(), Some(seq + 1)),
-            None => (GENESIS_HASH.to_string(), Some(1)),
-        };
-        let mut report = VerifyReport {
-            ok: true,
-            checked: 0,
-            first_seq: None,
-            last_seq: None,
-            broken_event_id: None,
-            broken_seq: None,
-            reason: None,
-        };
-        let mut after = i64::MIN;
-        loop {
-            let rows = sqlx::query(&format!(
-                "SELECT {EVENT_COLS} FROM events WHERE seq > $1 ORDER BY seq LIMIT 500"
-            ))
-            .bind(after)
-            .fetch_all(&self.inner.pool)
-            .await?;
-            if rows.is_empty() {
-                break;
-            }
-            let events = rows
-                .iter()
-                .map(event_from_row)
-                .collect::<Result<Vec<_>, _>>()?;
-            let findings = self.findings_for(&events).await?;
-            for (ev, fs) in events.iter().zip(findings) {
-                report.checked += 1;
-                report.first_seq.get_or_insert(ev.row.seq);
-                report.last_seq = Some(ev.row.seq);
-                let fail = |reason: String, report: &mut VerifyReport| {
-                    report.ok = false;
-                    report.broken_event_id = Some(ev.row.id.clone());
-                    report.broken_seq = Some(ev.row.seq);
-                    report.reason = Some(reason);
-                };
-                if let Some(es) = expect_seq {
-                    if ev.row.seq != es {
-                        fail(
-                            format!("sequence gap: expected {es}, found {}", ev.row.seq),
-                            &mut report,
-                        );
-                        return Ok(report);
-                    }
-                }
-                if ev.prev_hash != expect_prev {
-                    fail(
-                        "prev_hash does not match the previous event".into(),
-                        &mut report,
-                    );
-                    return Ok(report);
-                }
-                let h = chain_hash(&ev.prev_hash, &ev.row, &fs);
-                if h != ev.hash {
-                    fail(
-                        "content hash mismatch (row or findings modified)".into(),
-                        &mut report,
-                    );
-                    return Ok(report);
-                }
-                expect_prev = ev.hash.clone();
-                expect_seq = Some(ev.row.seq + 1);
-                after = ev.row.seq;
-            }
-        }
-        Ok(report)
+        self.verify_chain_against(None).await
     }
 
-    async fn findings_for(
+    pub(crate) async fn findings_for(
         &self,
         events: &[StoredEvent],
     ) -> Result<Vec<Vec<FindingRow>>, HistoryError> {
@@ -1202,19 +1222,6 @@ impl HistoryStore {
             .collect())
     }
 
-    /// `(seq, hash)` of the last event removed by retention, if any.
-    pub(crate) async fn chain_anchor(&self) -> Result<Option<(i64, String)>, HistoryError> {
-        let v = sqlx::query("SELECT value FROM meta WHERE key = 'chain_anchor'")
-            .fetch_optional(&self.inner.pool)
-            .await?
-            .map(|r| r.try_get::<String, _>("value"))
-            .transpose()?;
-        Ok(v.and_then(|v| {
-            let (seq, hash) = v.split_once(':')?;
-            Some((seq.parse().ok()?, hash.to_string()))
-        }))
-    }
-
     /// `(seq, hash)` of the newest event (or the anchor / genesis).
     pub(crate) async fn chain_head(&self) -> Result<(i64, String), HistoryError> {
         let row = sqlx::query("SELECT seq, hash FROM events ORDER BY seq DESC LIMIT 1")
@@ -1223,9 +1230,70 @@ impl HistoryStore {
         if let Some(r) = row {
             return Ok((i(&r, "seq")?, s(&r, "hash")?));
         }
-        Ok(self
-            .chain_anchor()
+        let anchor = sqlx::query("SELECT value FROM meta WHERE key = $1")
+            .bind(anchor_key(EVENTS_CHAIN))
+            .fetch_optional(&self.inner.pool)
             .await?
+            .map(|r| r.try_get::<String, _>("value"))
+            .transpose()?;
+        Ok(anchor
+            .and_then(|v| parse_anchor(&self.inner.chain_key, EVENTS_CHAIN, &v))
+            .map(|a| (a.seq, a.hash))
             .unwrap_or((0, GENESIS_HASH.to_string())))
     }
+}
+
+/// Fields of a new `block_history` row.
+struct BlockHistoryInsert<'a> {
+    target: &'a str,
+    request_id: Option<&'a str>,
+    action: &'a str,
+    level: Option<i64>,
+    until: Option<&'a str>,
+    actor: &'a str,
+    note: Option<&'a str>,
+    ts: i64,
+}
+
+async fn insert_block_history(
+    conn: &mut AnyConnection,
+    key: &ChainKey,
+    head: &mut Head,
+    b: BlockHistoryInsert<'_>,
+) -> Result<(), sqlx::Error> {
+    let id = Uuid::now_v7().to_string();
+    let seq = head.0 + 1;
+    let content = block_history_content(
+        &id,
+        b.target,
+        b.request_id,
+        b.action,
+        b.level,
+        b.until,
+        b.actor,
+        b.note,
+        b.ts,
+        seq,
+    );
+    let hash = aux_chain_hash(key, BLOCK_HISTORY_CHAIN, &head.1, &content);
+    sqlx::query(
+        "INSERT INTO block_history (id, target, event_id, request_id, action, level, until, actor, note, ts, \
+         seq, prev_hash, hash) VALUES ($1, $2, NULL, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+    )
+    .bind(id)
+    .bind(b.target.to_string())
+    .bind(b.request_id.map(str::to_string))
+    .bind(b.action.to_string())
+    .bind(b.level)
+    .bind(b.until.map(str::to_string))
+    .bind(b.actor.to_string())
+    .bind(b.note.map(str::to_string))
+    .bind(b.ts)
+    .bind(seq)
+    .bind(head.1.clone())
+    .bind(hash.clone())
+    .execute(&mut *conn)
+    .await?;
+    *head = (seq, hash);
+    Ok(())
 }

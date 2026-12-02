@@ -9,7 +9,9 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -65,19 +67,116 @@ pub fn verify(secret: &str, timestamp: i64, body: &[u8], header: &str) -> bool {
     mac.verify_slice(&sig).is_ok()
 }
 
-/// SSRF policy for runtime-registered target URLs.
+/// SSRF policy for webhook targets (config-defined and runtime-added).
+///
+/// Enforced three times: when a target is registered (static URL checks
+/// plus a DNS lookup), at startup for `notify.targets`, and at send time,
+/// where the HTTP client resolves the host through [`VettingResolver`] and
+/// connects only to the addresses it vetted (no second lookup, so DNS
+/// rebinding cannot swap in an internal address). Proxies are disabled.
 #[derive(Debug, Clone, Default)]
 pub struct UrlPolicy {
     /// Allow `http://` (default: https only).
     pub allow_http: bool,
-    /// Literal-IP hosts in these ranges are accepted even if private/loopback.
+    /// Addresses in these ranges are accepted even if private/loopback
+    /// (explicit allow-list for internal webhook receivers).
     pub allowed_nets: Vec<IpNet>,
-    /// Accept any literal IP (tests).
+    /// Accept any address (tests only).
     pub allow_any_ip: bool,
 }
 
-/// Validates a webhook URL: scheme, no credentials, and literal IP hosts
-/// must not be loopback / link-local / private / unspecified unless allowed.
+impl UrlPolicy {
+    /// Policy from the environment (until the config schema carries it):
+    /// `SHIELD_NOTIFY_ALLOW_HTTP=1` and `SHIELD_NOTIFY_ALLOWED_NETS=10.0.0.0/8,fd00::/8`.
+    pub fn from_env() -> Result<Self, String> {
+        let allow_http = std::env::var("SHIELD_NOTIFY_ALLOW_HTTP")
+            .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+        let mut allowed_nets = Vec::new();
+        if let Ok(v) = std::env::var("SHIELD_NOTIFY_ALLOWED_NETS") {
+            for part in v.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                let net = part
+                    .parse::<IpNet>()
+                    .or_else(|_| part.parse::<IpAddr>().map(IpNet::from))
+                    .map_err(|_| format!("SHIELD_NOTIFY_ALLOWED_NETS: invalid network {part:?}"))?;
+                allowed_nets.push(net);
+            }
+        }
+        Ok(Self {
+            allow_http,
+            allowed_nets,
+            allow_any_ip: false,
+        })
+    }
+
+    /// True when the policy lets the client connect to `ip`.
+    pub fn ip_allowed(&self, ip: IpAddr) -> bool {
+        self.allow_any_ip
+            || self.allowed_nets.iter().any(|n| n.contains(&ip))
+            || !is_internal_ip(ip)
+    }
+}
+
+fn v4_internal(v: Ipv4Addr) -> bool {
+    let o = v.octets();
+    v.is_loopback()
+        || v.is_private()
+        || v.is_link_local() // 169.254.0.0/16, incl. cloud metadata 169.254.169.254
+        || v.is_unspecified()
+        || v.is_broadcast()
+        || v.is_multicast()
+        || v.is_documentation()
+        || o[0] == 0 // 0.0.0.0/8 "this network"
+        || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10 CGNAT
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24 IETF protocol
+        || (o[0] == 198 && (o[1] & 0xfe) == 18) // 198.18.0.0/15 benchmarking
+        || o[0] >= 240 // 240.0.0.0/4 reserved
+}
+
+/// Loopback, private, link-local, metadata, CGNAT, multicast, reserved,
+/// documentation and IPv6 equivalents (ULA `fc00::/7` incl. `fd00::/8`,
+/// link-local, site-local, multicast). IPv4 embedded in IPv6 (mapped,
+/// compatible, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`) is checked as IPv4.
+pub fn is_internal_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => v4_internal(v),
+        IpAddr::V6(v) => {
+            let seg = v.segments();
+            if let Some(v4) = v.to_ipv4_mapped() {
+                return v4_internal(v4);
+            }
+            let embedded = |hi: u16, lo: u16| Ipv4Addr::from(((hi as u32) << 16) | lo as u32);
+            if seg[..6] == [0, 0, 0, 0, 0, 0] && !v.is_loopback() && !v.is_unspecified() {
+                // Deprecated IPv4-compatible ::a.b.c.d
+                return v4_internal(embedded(seg[6], seg[7]));
+            }
+            if seg[0] == 0x64 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0] {
+                return v4_internal(embedded(seg[6], seg[7]));
+            }
+            if seg[0] == 0x2002 {
+                return v4_internal(embedded(seg[1], seg[2]));
+            }
+            v.is_loopback()
+                || v.is_unspecified()
+                || v.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 unique local
+                || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || (seg[0] & 0xffc0) == 0xfec0 // fec0::/10 site-local
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation
+                || (seg[0] == 0x2001 && seg[1] == 0) // Teredo
+                || (seg[0] == 0x0100 && seg[1..4] == [0, 0, 0]) // discard 100::/64
+        }
+    }
+}
+
+fn is_localhost_name(host: &str) -> bool {
+    let h = host.trim_end_matches('.');
+    h.eq_ignore_ascii_case("localhost") || h.to_ascii_lowercase().ends_with(".localhost")
+}
+
+/// Validates a webhook URL statically: scheme, no credentials, no
+/// `localhost` names, and literal IP hosts must pass the policy. Hostnames
+/// are vetted at resolution time ([`vet_target_url`], [`VettingResolver`]).
 pub fn validate_target_url(url: &str, policy: &UrlPolicy) -> Result<(), String> {
     let u = reqwest::Url::parse(url).map_err(|e| format!("invalid url: {e}"))?;
     match u.scheme() {
@@ -88,44 +187,160 @@ pub fn validate_target_url(url: &str, policy: &UrlPolicy) -> Result<(), String> 
     if !u.username().is_empty() || u.password().is_some() {
         return Err("credentials in url are not allowed".into());
     }
-    let host = u.host_str().ok_or("url has no host")?;
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    if host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost") {
-        if policy.allow_any_ip {
-            return Ok(());
-        }
-        return Err("localhost targets are not allowed".into());
-    }
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        if policy.allow_any_ip || policy.allowed_nets.iter().any(|n| n.contains(&ip)) {
-            return Ok(());
-        }
-        let bad = match ip {
-            IpAddr::V4(v) => {
-                v.is_loopback()
-                    || v.is_private()
-                    || v.is_link_local()
-                    || v.is_unspecified()
-                    || v.is_broadcast()
-                    || v.octets()[0] == 100 && (v.octets()[1] & 0xc0) == 64
+    match u.host().ok_or("url has no host")? {
+        url::Host::Domain(d) => {
+            if is_localhost_name(d) && !policy.allow_any_ip {
+                return Err("localhost targets are not allowed".into());
             }
-            IpAddr::V6(v) => {
-                v.is_loopback()
-                    || v.is_unspecified()
-                    || (v.segments()[0] & 0xfe00) == 0xfc00
-                    || (v.segments()[0] & 0xffc0) == 0xfe80
-                    || v.to_ipv4_mapped().is_some()
-            }
-        };
-        if bad {
-            return Err(format!("target address {ip} is not allowed"));
         }
+        url::Host::Ipv4(v) => check_ip(IpAddr::V4(v), policy)?,
+        url::Host::Ipv6(v) => check_ip(IpAddr::V6(v), policy)?,
     }
     Ok(())
 }
 
+fn check_ip(ip: IpAddr, policy: &UrlPolicy) -> Result<(), String> {
+    if policy.ip_allowed(ip) {
+        Ok(())
+    } else {
+        Err(format!("target address {ip} is not allowed"))
+    }
+}
+
+/// Future returned by [`HostLookup::lookup`].
+pub type LookupFuture = Pin<Box<dyn Future<Output = std::io::Result<Vec<IpAddr>>> + Send>>;
+
+/// Name resolution used by the notifier (pluggable for tests).
+pub trait HostLookup: Send + Sync + 'static {
+    fn lookup(&self, host: String) -> LookupFuture;
+}
+
+/// System resolver (`getaddrinfo` via tokio).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemLookup;
+
+impl HostLookup for SystemLookup {
+    fn lookup(&self, host: String) -> LookupFuture {
+        Box::pin(async move {
+            Ok(tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .map(|a| a.ip())
+                .collect())
+        })
+    }
+}
+
+/// Resolves `host` and checks every address against the policy. Any
+/// disallowed address rejects the whole answer.
+pub async fn resolve_vetted(
+    host: &str,
+    policy: &UrlPolicy,
+    lookup: &dyn HostLookup,
+) -> Result<Vec<IpAddr>, String> {
+    if is_localhost_name(host) && !policy.allow_any_ip {
+        return Err("localhost targets are not allowed".into());
+    }
+    let ips = lookup
+        .lookup(host.to_string())
+        .await
+        .map_err(|e| format!("cannot resolve {host}: {e}"))?;
+    if ips.is_empty() {
+        return Err(format!("cannot resolve {host}: no addresses"));
+    }
+    if let Some(bad) = ips.iter().find(|ip| !policy.ip_allowed(**ip)) {
+        return Err(format!(
+            "{host} resolves to {bad}, which is not allowed (internal address; allow-list it explicitly)"
+        ));
+    }
+    Ok(ips)
+}
+
+/// Outcome of a failed [`vet_target_url`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VetError {
+    /// The URL or an address it resolves to violates the policy.
+    Rejected(String),
+    /// The host does not resolve (right now). Not an SSRF risk by itself:
+    /// the send-time resolver re-checks whatever it resolves to later.
+    Unresolved(String),
+}
+
+impl std::fmt::Display for VetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VetError::Rejected(m) | VetError::Unresolved(m) => f.write_str(m),
+        }
+    }
+}
+
+/// Static checks plus DNS resolution of the host (for target registration
+/// and startup validation).
+pub async fn vet_target_url(
+    url: &str,
+    policy: &UrlPolicy,
+    lookup: &dyn HostLookup,
+) -> Result<(), VetError> {
+    validate_target_url(url, policy).map_err(VetError::Rejected)?;
+    let u =
+        reqwest::Url::parse(url).map_err(|e| VetError::Rejected(format!("invalid url: {e}")))?;
+    if let Some(url::Host::Domain(d)) = u.host() {
+        resolve_vetted(d, policy, lookup).await.map_err(|e| {
+            if e.starts_with("cannot resolve") {
+                VetError::Unresolved(e)
+            } else {
+                VetError::Rejected(e)
+            }
+        })?;
+    }
+    Ok(())
+}
+
+/// reqwest resolver that vets every resolved address and hands the client
+/// only those, so the connection goes to the address that was checked.
+pub struct VettingResolver {
+    policy: UrlPolicy,
+    lookup: Arc<dyn HostLookup>,
+}
+
+impl VettingResolver {
+    pub fn new(policy: UrlPolicy, lookup: Arc<dyn HostLookup>) -> Self {
+        Self { policy, lookup }
+    }
+}
+
+impl reqwest::dns::Resolve for VettingResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        let policy = self.policy.clone();
+        let lookup = self.lookup.clone();
+        Box::pin(async move {
+            let ips = resolve_vetted(&host, &policy, lookup.as_ref())
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+            let addrs: reqwest::dns::Addrs =
+                Box::new(ips.into_iter().map(|ip| SocketAddr::new(ip, 0)));
+            Ok(addrs)
+        })
+    }
+}
+
+/// Full error chain of a reqwest error (the resolver's reason is a source).
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut cur = e.source();
+    while let Some(s) = cur {
+        let m = s.to_string();
+        if !out.contains(&m) {
+            out.push_str(": ");
+            out.push_str(&m);
+        }
+        cur = s.source();
+    }
+    out
+}
+
 /// Options not (yet) present in [`NotifyConfig`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct NotifyOptions {
     pub timeout: Duration,
     /// Deliveries older than this become `dead`.
@@ -138,6 +353,22 @@ pub struct NotifyOptions {
     pub poll_interval: Duration,
     pub batch_size: u32,
     pub url_policy: UrlPolicy,
+    /// Name resolution (system resolver by default).
+    pub lookup: Arc<dyn HostLookup>,
+}
+
+impl std::fmt::Debug for NotifyOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotifyOptions")
+            .field("timeout", &self.timeout)
+            .field("give_up_after", &self.give_up_after)
+            .field("breaker_threshold", &self.breaker_threshold)
+            .field("breaker_cooldown", &self.breaker_cooldown)
+            .field("poll_interval", &self.poll_interval)
+            .field("batch_size", &self.batch_size)
+            .field("url_policy", &self.url_policy)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for NotifyOptions {
@@ -150,6 +381,7 @@ impl Default for NotifyOptions {
             poll_interval: Duration::from_secs(1),
             batch_size: 100,
             url_policy: UrlPolicy::default(),
+            lookup: Arc::new(SystemLookup),
         }
     }
 }
@@ -221,6 +453,13 @@ impl Notifier {
         let client = reqwest::Client::builder()
             .timeout(opts.timeout)
             .redirect(reqwest::redirect::Policy::none())
+            // Connect only to addresses the policy vetted (no DNS rebinding),
+            // and never through an environment-configured proxy.
+            .no_proxy()
+            .dns_resolver(Arc::new(VettingResolver::new(
+                opts.url_policy.clone(),
+                opts.lookup.clone(),
+            )))
             .user_agent("llm-shield-notify/1")
             .build()
             .map_err(|e| HistoryError::Config(format!("http client: {e}")))?;
@@ -240,6 +479,17 @@ impl Notifier {
 
     pub fn url_policy(&self) -> &UrlPolicy {
         &self.inner.opts.url_policy
+    }
+
+    /// Full SSRF check of a target URL (static checks + DNS) with this
+    /// notifier's policy and resolver. Use before registering a target.
+    pub async fn vet_url(&self, url: &str) -> Result<(), VetError> {
+        vet_target_url(
+            url,
+            &self.inner.opts.url_policy,
+            self.inner.opts.lookup.as_ref(),
+        )
+        .await
     }
 
     pub fn circuits(&self) -> Vec<CircuitState> {
@@ -466,6 +716,10 @@ impl Notifier {
         event_type: &str,
         body: &str,
     ) -> Result<u16, String> {
+        // Literal-IP hosts bypass the resolver: check them (and the scheme)
+        // here. Hostnames are vetted by `VettingResolver` at connect time.
+        validate_target_url(url, &self.inner.opts.url_policy)
+            .map_err(|e| format!("target rejected by url policy: {e}"))?;
         let ts = self.now().timestamp();
         let mut req = self
             .inner
@@ -481,7 +735,7 @@ impl Notifier {
         match req.body(body.to_string()).send().await {
             Ok(r) => Ok(r.status().as_u16()),
             Err(e) if e.is_timeout() => Err("timeout".into()),
-            Err(e) => Err(format!("request failed: {e}")),
+            Err(e) => Err(format!("request failed: {}", error_chain(&e))),
         }
     }
 
@@ -561,7 +815,16 @@ pub async fn spawn(
     cfg: &NotifyConfig,
     history: Arc<HistorySink>,
 ) -> Result<NotifyHandle, HistoryError> {
-    spawn_with(cfg, history, NotifyOptions::default()).await
+    let url_policy = UrlPolicy::from_env().map_err(HistoryError::Config)?;
+    spawn_with(
+        cfg,
+        history,
+        NotifyOptions {
+            url_policy,
+            ..NotifyOptions::default()
+        },
+    )
+    .await
 }
 
 /// [`spawn`] with explicit options.
@@ -570,6 +833,29 @@ pub async fn spawn_with(
     history: Arc<HistorySink>,
     opts: NotifyOptions,
 ) -> Result<NotifyHandle, HistoryError> {
+    // Config targets get the same SSRF policy as runtime-added ones. A name
+    // that does not resolve yet is only a warning (send-time checks still
+    // apply); one that resolves to a disallowed address is fatal.
+    for t in &cfg.targets {
+        if let Err(e) = validate_target_url(&t.url, &opts.url_policy) {
+            return Err(HistoryError::Config(format!(
+                "notify target {:?}: {e}",
+                t.url
+            )));
+        }
+        match vet_target_url(&t.url, &opts.url_policy, opts.lookup.as_ref()).await {
+            Ok(()) => {}
+            Err(VetError::Unresolved(e)) => {
+                tracing::warn!(url = %t.url, error = %e, "notify target does not resolve at startup");
+            }
+            Err(VetError::Rejected(e)) => {
+                return Err(HistoryError::Config(format!(
+                    "notify target {:?}: {e}",
+                    t.url
+                )));
+            }
+        }
+    }
     history.store().sync_config_targets(&cfg.targets).await?;
     let notifier = Notifier::new(cfg, history, opts)?;
     let (stop, rx) = tokio::sync::watch::channel(false);
@@ -630,5 +916,77 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_target_url("https://10.0.0.1/x", &p).is_ok());
+        let p = UrlPolicy::default();
+        assert!(validate_target_url("https://[fd00::1]/x", &p).is_err());
+        assert!(validate_target_url("https://[::ffff:127.0.0.1]/x", &p).is_err());
+        assert!(validate_target_url("https://[64:ff9b::a9fe:a9fe]/x", &p).is_err());
+        assert!(validate_target_url("https://0.0.0.0/x", &p).is_err());
+        assert!(validate_target_url("https://LOCALHOST./x", &p).is_err());
+        assert!(validate_target_url("https://93.184.215.14/x", &p).is_ok());
+    }
+
+    #[test]
+    fn internal_ranges() {
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.1.2.3",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "::",
+            "fd00::1",
+            "fc00::1",
+            "fe80::1",
+            "ff02::1",
+            "::ffff:10.0.0.1",
+            "2002:a00:1::1",
+            "64:ff9b::7f00:1",
+        ] {
+            assert!(is_internal_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "93.184.215.14",
+            "1.1.1.1",
+            "2606:4700::1111",
+            "2002:5db8:d70e::1",
+        ] {
+            assert!(!is_internal_ip(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    struct Fixed(Vec<IpAddr>);
+    impl HostLookup for Fixed {
+        fn lookup(&self, _host: String) -> LookupFuture {
+            let v = self.0.clone();
+            Box::pin(async move { Ok(v) })
+        }
+    }
+
+    #[tokio::test]
+    async fn resolution_is_vetted() {
+        let p = UrlPolicy::default();
+        let public = Fixed(vec!["93.184.215.14".parse().unwrap()]);
+        assert!(vet_target_url("https://hook.example/x", &p, &public)
+            .await
+            .is_ok());
+        let mixed = Fixed(vec![
+            "93.184.215.14".parse().unwrap(),
+            "169.254.169.254".parse().unwrap(),
+        ]);
+        assert!(vet_target_url("https://hook.example/x", &p, &mixed)
+            .await
+            .is_err());
+        let p = UrlPolicy {
+            allowed_nets: vec!["169.254.169.254/32".parse().unwrap()],
+            ..Default::default()
+        };
+        assert!(vet_target_url("https://hook.example/x", &p, &mixed)
+            .await
+            .is_ok());
     }
 }

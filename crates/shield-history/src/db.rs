@@ -9,7 +9,10 @@ use sqlx::{AnyPool, Arguments, Executor, Row};
 use crate::HistoryError;
 
 /// Embedded migrations, applied in order. Each statement is separated by `;`.
-const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("../migrations/0001_init.sql"))];
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("../migrations/0001_init.sql")),
+    (2, include_str!("../migrations/0002_hmac_chain.sql")),
+];
 
 pub(crate) fn is_sqlite_url(url: &str) -> bool {
     url.starts_with("sqlite:")

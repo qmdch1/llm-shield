@@ -20,6 +20,7 @@ hex.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 ipnet.workspace = true
+url = "2.5"
 tracing.workspace = true
 
 [dev-dependencies]

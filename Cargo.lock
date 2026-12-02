@@ -2134,10 +2134,12 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "chrono",
+ "hex",
  "http-body-util",
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2",
  "shield-block",
  "shield-config",
  "shield-core",
@@ -2250,6 +2252,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "hex",
+ "hmac",
  "ipnet",
  "metrics",
  "serde",
@@ -2284,6 +2287,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "url",
  "uuid",
 ]
 

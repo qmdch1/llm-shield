@@ -4,8 +4,12 @@
 //! Entry point: [`start`] opens the database, spawns the single writer task
 //! and returns an [`EventSink`] that only enqueues (bounded channel, never
 //! blocks the request path) plus a [`HistoryHandle`] for shutdown.
+//!
+//! The audit chains are keyed (HMAC-SHA256) with a key loaded from a 0600
+//! key file and anchored by signed checkpoints; see [`chain`].
 #![forbid(unsafe_code)]
 
+pub mod chain;
 pub mod clock;
 pub mod crypto;
 mod db;
@@ -14,6 +18,7 @@ pub mod record;
 mod store;
 mod writer;
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,12 +31,13 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+pub use chain::{ChainHead, Checkpoint, TableReport};
 pub use clock::{Clock, ManualClock, SharedClock, SystemClock, TokioClock};
-pub use crypto::Cipher;
+pub use crypto::{ChainKey, Cipher};
 pub use model::*;
 pub use record::{RowContext, GENESIS_HASH};
 pub use store::{config_target_id, normalize_event_id, HistoryStore, StoreOptions};
-pub use writer::{raw_ref_for, DigestRecord};
+pub use writer::{raw_ref_for, DigestRecord, CHECKPOINT_EVENT};
 
 use writer::{LogCmd, WriteCmd, Writer};
 
@@ -104,6 +110,15 @@ pub struct HistoryOptions {
     pub trusted_proxies: Vec<IpNet>,
     /// How often retention runs (`None` disables the periodic run).
     pub retention_interval: Option<Duration>,
+    /// How often a signed chain checkpoint is emitted when the chains
+    /// changed (`None` disables the periodic run; one is still written at
+    /// shutdown).
+    pub checkpoint_interval: Option<Duration>,
+    /// Dedicated HMAC key file of the audit chains (created with mode 0600
+    /// when missing; must not be group/world accessible). When `None`, the
+    /// key is derived from `history.raw_encryption_key_file`, else a
+    /// `<db file>.chain.key` next to a SQLite database is used.
+    pub chain_key_file: Option<PathBuf>,
     pub clock: SharedClock,
 }
 
@@ -117,6 +132,8 @@ impl Default for HistoryOptions {
             admin_base_url: None,
             trusted_proxies: Vec::new(),
             retention_interval: Some(Duration::from_secs(3600)),
+            checkpoint_interval: Some(Duration::from_secs(900)),
+            chain_key_file: None,
             clock: Arc::new(SystemClock),
         }
     }
@@ -210,6 +227,28 @@ impl HistorySink {
         }
     }
 
+    /// Emits a signed checkpoint of every chain head now (logs, `meta`,
+    /// `system.checkpoint` notify event) and returns it once written.
+    pub async fn checkpoint(&self) -> Result<Checkpoint, HistoryError> {
+        let (tx, rx) = oneshot::channel();
+        self.stats.queue_depth.fetch_add(1, Ordering::Relaxed);
+        if self
+            .tx
+            .send(WriteCmd::Checkpoint {
+                force: true,
+                reply: Some(tx),
+            })
+            .await
+            .is_err()
+        {
+            self.stats.queue_depth.fetch_sub(1, Ordering::Relaxed);
+            return Err(HistoryError::Closed);
+        }
+        rx.await
+            .map_err(|_| HistoryError::Closed)?
+            .ok_or_else(|| HistoryError::Internal("checkpoint failed".into()))
+    }
+
     /// Triggers a retention run now.
     pub fn run_retention(&self) -> Result<(), HistoryError> {
         self.enqueue(WriteCmd::Retention)
@@ -253,11 +292,15 @@ pub struct HistoryHandle {
     writer: JoinHandle<()>,
     log_writer: JoinHandle<()>,
     ticker: Option<JoinHandle<()>>,
+    checkpoint_ticker: Option<JoinHandle<()>>,
 }
 
 impl HistoryHandle {
     pub async fn shutdown(self) {
-        if let Some(t) = &self.ticker {
+        for t in [&self.ticker, &self.checkpoint_ticker]
+            .into_iter()
+            .flatten()
+        {
             t.abort();
         }
         let (done_tx, done_rx) = oneshot::channel();
@@ -280,10 +323,12 @@ pub async fn start_with(
     cfg: &HistoryConfig,
     opts: HistoryOptions,
 ) -> Result<(Arc<HistorySink>, HistoryHandle), HistoryError> {
-    let cipher = match &cfg.raw_encryption_key_file {
-        Some(p) => Some(Cipher::new(&crypto::load_key_file(p)?)),
+    let raw_key = match &cfg.raw_encryption_key_file {
+        Some(p) => Some(crypto::load_key_file(p)?),
         None => None,
     };
+    let cipher = raw_key.as_ref().map(Cipher::new);
+    let chain_key = resolve_chain_key(cfg, &opts, raw_key.as_ref())?;
     if cfg.store_raw && cipher.is_none() {
         return Err(HistoryError::Config(
             "history.store_raw requires history.raw_encryption_key_file".into(),
@@ -294,6 +339,7 @@ pub async fn start_with(
         StoreOptions {
             max_connections: opts.max_connections,
             cipher,
+            chain_key: Some(chain_key),
             clock: opts.clock.clone(),
         },
     )
@@ -340,6 +386,29 @@ pub async fn start_with(
             }
         })
     });
+    let checkpoint_ticker = opts.checkpoint_interval.map(|every| {
+        let tx = tx.clone();
+        let stats = stats.clone();
+        tokio::spawn(async move {
+            let mut iv = tokio::time::interval(every);
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            iv.tick().await;
+            loop {
+                iv.tick().await;
+                stats.queue_depth.fetch_add(1, Ordering::Relaxed);
+                let cmd = WriteCmd::Checkpoint {
+                    force: false,
+                    reply: None,
+                };
+                if tx.try_send(cmd).is_err() {
+                    stats.queue_depth.fetch_sub(1, Ordering::Relaxed);
+                    if tx.is_closed() {
+                        return;
+                    }
+                }
+            }
+        })
+    });
     Ok((
         sink,
         HistoryHandle {
@@ -348,6 +417,49 @@ pub async fn start_with(
             writer,
             log_writer,
             ticker,
+            checkpoint_ticker,
         },
     ))
+}
+
+/// Chain key: dedicated key file, else derived from the raw-body key, else
+/// a key file next to a SQLite database file, else (in-memory) random.
+fn resolve_chain_key(
+    cfg: &HistoryConfig,
+    opts: &HistoryOptions,
+    raw_key: Option<&[u8; 32]>,
+) -> Result<ChainKey, HistoryError> {
+    if let Some(p) = &opts.chain_key_file {
+        return Ok(ChainKey::new(crypto::load_or_create_key_file(p)?));
+    }
+    if let Some(k) = raw_key {
+        return Ok(ChainKey::derive_from(k));
+    }
+    if cfg.url.contains(":memory:") {
+        return Ok(ChainKey::random());
+    }
+    if let Some(db) = sqlite_file_path(&cfg.url) {
+        let mut name = db.as_os_str().to_owned();
+        name.push(".chain.key");
+        let p = PathBuf::from(name);
+        tracing::warn!(
+            path = %p.display(),
+            "no dedicated audit chain key configured; using a key file next to the database \
+             (keep the key off the database host to make the chain tamper-evident against DB-level access)"
+        );
+        return Ok(ChainKey::new(crypto::load_or_create_key_file(&p)?));
+    }
+    Err(HistoryError::Config(
+        "the audit chain needs a key: set history.raw_encryption_key_file or a chain key file"
+            .into(),
+    ))
+}
+
+/// File path of a `sqlite://path?query` URL.
+fn sqlite_file_path(url: &str) -> Option<&Path> {
+    let rest = url
+        .strip_prefix("sqlite://")
+        .or_else(|| url.strip_prefix("sqlite:"))?;
+    let path = rest.split('?').next().unwrap_or(rest);
+    (!path.is_empty()).then(|| Path::new(path))
 }

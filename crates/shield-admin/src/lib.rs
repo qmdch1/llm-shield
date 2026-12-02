@@ -9,15 +9,16 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{Extension, Path, Query, Request, State};
 use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use shield_block::AutoBlock;
 use shield_core::{
     Action, BlockInfo, EventKind, Principal, SecurityEvent, Severity, Source, Stage,
@@ -25,8 +26,48 @@ use shield_core::{
 use shield_history::{
     BlockOp, EventFilter, HistoryError, HistorySink, NewTarget, StatsGroup, TargetPatch,
 };
-use shield_notify::{validate_target_url, Notifier, UrlPolicy};
+use shield_notify::{vet_target_url, Notifier, SystemLookup, UrlPolicy, VetError};
 use subtle::ConstantTimeEq;
+
+/// One accepted admin token, stored only as its SHA-256.
+#[derive(Clone)]
+pub struct AdminToken {
+    pub id: String,
+    sha256: [u8; 32],
+}
+
+impl std::fmt::Debug for AdminToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminToken")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AdminToken {
+    /// From a plaintext token (hashed immediately; the plaintext is not kept).
+    pub fn from_plain(id: impl Into<String>, token: &str) -> Self {
+        Self {
+            id: id.into(),
+            sha256: Sha256::digest(token.as_bytes()).into(),
+        }
+    }
+
+    /// From a pre-hashed token: 64 hex chars of SHA-256(token)
+    /// (the `admin.tokens[].sha256` config format).
+    pub fn from_sha256_hex(id: impl Into<String>, sha256_hex: &str) -> Result<Self, String> {
+        let id = id.into();
+        let bytes = hex::decode(sha256_hex.trim())
+            .map_err(|_| format!("admin token {id:?}: sha256 must be hex"))?;
+        let sha256: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| format!("admin token {id:?}: sha256 must be 32 bytes (64 hex chars)"))?;
+        if id.is_empty() {
+            return Err("admin token id must not be empty".into());
+        }
+        Ok(Self { id, sha256 })
+    }
+}
 
 /// Shared state of the admin API.
 #[derive(Clone)]
@@ -34,9 +75,9 @@ pub struct AdminState {
     pub history: Arc<HistorySink>,
     pub blocks: Option<Arc<AutoBlock>>,
     pub notifier: Option<Notifier>,
-    /// Bearer tokens accepted as `(admin_id, token)`. Empty = every request
-    /// is rejected (the API is never open by default).
-    pub tokens: Vec<(String, String)>,
+    /// Accepted tokens (hashed). Empty = every request is rejected (the API
+    /// is never open by default).
+    pub tokens: Vec<AdminToken>,
 }
 
 impl AdminState {
@@ -59,22 +100,65 @@ impl AdminState {
         self
     }
 
+    /// Adds a plaintext token (stored hashed). Empty tokens are ignored.
     pub fn with_token(mut self, admin_id: impl Into<String>, token: impl Into<String>) -> Self {
-        self.tokens.push((admin_id.into(), token.into()));
+        let token = token.into();
+        if !token.is_empty() {
+            self.tokens.push(AdminToken::from_plain(admin_id, &token));
+        }
         self
     }
 
+    /// Adds one pre-hashed token (`sha256` = hex SHA-256 of the token).
+    pub fn with_token_sha256(
+        mut self,
+        admin_id: impl Into<String>,
+        sha256_hex: &str,
+    ) -> Result<Self, String> {
+        self.tokens
+            .push(AdminToken::from_sha256_hex(admin_id, sha256_hex)?);
+        Ok(self)
+    }
+
+    /// Adds pre-hashed tokens as `(id, sha256_hex)` pairs, e.g. from the
+    /// `admin.tokens: [{id, sha256}]` config section. Ids must be unique.
+    pub fn with_hashed_tokens<I, A, B>(mut self, tokens: I) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = (A, B)>,
+        A: Into<String>,
+        B: AsRef<str>,
+    {
+        for (id, h) in tokens {
+            let t = AdminToken::from_sha256_hex(id, h.as_ref())?;
+            if self.tokens.iter().any(|x| x.id == t.id) {
+                return Err(format!("duplicate admin token id {:?}", t.id));
+            }
+            self.tokens.push(t);
+        }
+        Ok(self)
+    }
+
+    /// Hashes the presented token and compares it in constant time against
+    /// every configured hash (no early exit, no length leak).
     fn authenticate(&self, header: Option<&str>) -> Option<String> {
-        let presented = header?.strip_prefix("Bearer ")?.trim().as_bytes();
+        let presented = header?.strip_prefix("Bearer ")?.trim();
+        if presented.is_empty() {
+            return None;
+        }
+        let digest: [u8; 32] = Sha256::digest(presented.as_bytes()).into();
         let mut found = None;
-        for (id, tok) in &self.tokens {
-            if !tok.is_empty() && bool::from(tok.as_bytes().ct_eq(presented)) {
-                found = Some(id.clone());
+        for t in &self.tokens {
+            if bool::from(t.sha256.ct_eq(&digest)) {
+                found = Some(t.id.clone());
             }
         }
         found
     }
 }
+
+/// Authenticated admin id, put into request extensions by the auth layer.
+#[derive(Debug, Clone)]
+pub struct AdminId(pub String);
 
 /// API error -> JSON `{"error": "..."}`. Internal details are logged, not returned.
 #[derive(Debug)]
@@ -122,12 +206,17 @@ pub fn router(state: AdminState) -> Router {
         .route("/admin/events/{id}", get(get_event))
         .route("/admin/stats", get(stats))
         .route("/admin/stats/top-attackers", get(top_attackers))
-        .route("/admin/blocks", get(list_blocks))
+        .route("/admin/blocks", get(list_blocks).post(create_block))
+        .route("/admin/blocks/{target}", delete(revoke_block))
         .route("/admin/blocks/history", get(block_history))
         .route("/admin/blocks/{target}/release", post(release_block))
         .route("/admin/deliveries", get(list_deliveries))
         .route("/admin/deliveries/{id}/retry", post(retry_delivery))
-        .route("/admin/audit/verify", get(verify_chain))
+        .route(
+            "/admin/audit/verify",
+            get(verify_chain).post(verify_chain_against),
+        )
+        .route("/admin/audit/checkpoint", post(create_checkpoint))
         .route("/admin/audit/access-log", get(access_log))
         .route(
             "/admin/notify/targets",
@@ -146,7 +235,7 @@ pub fn router(state: AdminState) -> Router {
         .with_state(state)
 }
 
-async fn auth_and_audit(State(st): State<AdminState>, req: Request, next: Next) -> Response {
+async fn auth_and_audit(State(st): State<AdminState>, mut req: Request, next: Next) -> Response {
     let auth = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -159,6 +248,7 @@ async fn auth_and_audit(State(st): State<AdminState>, req: Request, next: Next) 
         )
             .into_response();
     };
+    req.extensions_mut().insert(AdminId(admin_id.clone()));
     let endpoint = format!("{} {}", req.method(), req.uri().path());
     let query = req.uri().query().map(str::to_string);
     let resp = next.run(req).await;
@@ -241,7 +331,7 @@ struct BlocksQuery {
 async fn list_blocks(State(st): State<AdminState>, Query(_q): Query<BlocksQuery>) -> ApiResult {
     // Only active blocks are listed here; past ones are in /admin/blocks/history.
     let items = match &st.blocks {
-        Some(b) => to_value(&b.active()),
+        Some(b) => to_value(&b.active_entries()),
         None => to_value(&st.history.store().active_blocks().await?),
     };
     Ok(Json(json!({ "items": items })))
@@ -268,18 +358,56 @@ struct ReleaseBody {
     note: Option<String>,
 }
 
+/// Max length of a free-text reason / note.
+const MAX_NOTE: usize = 500;
+/// Longest manual block with an explicit duration (10 years).
+const MAX_BLOCK_SECS: u64 = 10 * 365 * 24 * 3600;
+
+fn check_note(note: Option<String>) -> Result<Option<String>, ApiError> {
+    match note {
+        Some(n) if n.chars().count() > MAX_NOTE => Err(ApiError::BadRequest(format!(
+            "reason/note longer than {MAX_NOTE} characters"
+        ))),
+        other => Ok(other.filter(|n| !n.trim().is_empty())),
+    }
+}
+
+fn principal_ip(p: &Principal) -> IpAddr {
+    match p {
+        Principal::Ip(ip) => *ip,
+        _ => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+    }
+}
+
 async fn release_block(
     State(st): State<AdminState>,
+    Extension(admin): Extension<AdminId>,
     Path(target): Path<String>,
     body: Option<Json<ReleaseBody>>,
 ) -> ApiResult {
+    let note = check_note(body.and_then(|b| b.0.note))?;
+    do_release(&st, &admin.0, &target, note).await
+}
+
+/// `DELETE /admin/blocks/{target}`: revoke a block (same as release).
+async fn revoke_block(
+    State(st): State<AdminState>,
+    Extension(admin): Extension<AdminId>,
+    Path(target): Path<String>,
+    body: Option<Json<ReleaseBody>>,
+) -> ApiResult {
+    let note = check_note(body.and_then(|b| b.0.note))?;
+    do_release(&st, &admin.0, &target, note).await
+}
+
+async fn do_release(st: &AdminState, actor: &str, target: &str, note: Option<String>) -> ApiResult {
     let principal: Principal = target.parse().map_err(ApiError::BadRequest)?;
-    let note = body.and_then(|b| b.0.note);
-    let level = match &st.blocks {
+    let (principal, level) = match &st.blocks {
         Some(b) => {
-            b.release(&principal, "admin", note)
-                .ok_or(ApiError::NotFound)?
-                .level
+            let r = b
+                .release(&principal, actor, note)
+                .ok_or(ApiError::NotFound)?;
+            (r.target, r.level)
         }
         None => {
             let key = principal.to_string();
@@ -294,20 +422,16 @@ async fn release_block(
             st.history.record_block(BlockOp::Remove {
                 target: key,
                 action: "released",
-                actor: "admin".into(),
+                actor: actor.to_string(),
                 note,
                 at: st.history.store().now(),
             })?;
-            row.level.clamp(1, 255) as u8
+            (principal, row.level.clamp(1, 255) as u8)
         }
-    };
-    let ip = match &principal {
-        Principal::Ip(ip) => *ip,
-        _ => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
     };
     let ev = SecurityEvent::new(
         EventKind::PrincipalReleased,
-        Source::from_peer(ip),
+        Source::from_peer(principal_ip(&principal)),
         Stage::Transport,
         Action::Allow,
     )
@@ -322,6 +446,85 @@ async fn release_block(
     let _ = st.history.try_record(&ev);
     Ok(Json(
         json!({ "released": principal.to_string(), "level": level }),
+    ))
+}
+
+/// Body of `POST /admin/blocks`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateBlock {
+    /// `key:<id>`, `user:<id>` or `ip:<addr>`.
+    target: String,
+    /// Block duration in seconds; omit (and omit `until`) for an indefinite
+    /// block that needs an explicit release (key/user revocation).
+    duration_secs: Option<u64>,
+    /// Absolute expiry (RFC 3339), alternative to `duration_secs`.
+    until: Option<DateTime<Utc>>,
+    reason: Option<String>,
+}
+
+/// `POST /admin/blocks`: manual block of a key, user or IP.
+async fn create_block(
+    State(st): State<AdminState>,
+    Extension(admin): Extension<AdminId>,
+    Json(b): Json<CreateBlock>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let blocks = st
+        .blocks
+        .as_ref()
+        .ok_or(ApiError::Unavailable("auto-block is not running"))?;
+    let principal: Principal = b.target.parse().map_err(ApiError::BadRequest)?;
+    let reason = check_note(b.reason)?;
+    let now = st.history.store().now();
+    let until = match (b.duration_secs, b.until) {
+        (Some(_), Some(_)) => {
+            return Err(ApiError::BadRequest(
+                "give either duration_secs or until, not both".into(),
+            ))
+        }
+        (Some(0), None) => return Err(ApiError::BadRequest("duration_secs must be > 0".into())),
+        (Some(s), None) if s > MAX_BLOCK_SECS => {
+            return Err(ApiError::BadRequest(format!(
+                "duration_secs must be <= {MAX_BLOCK_SECS} (omit it for an indefinite block)"
+            )))
+        }
+        (Some(s), None) => Some(now + chrono::Duration::seconds(s as i64)),
+        (None, Some(u)) if u <= now => {
+            return Err(ApiError::BadRequest("until must be in the future".into()))
+        }
+        (None, Some(u)) => Some(u),
+        (None, None) => None,
+    };
+    let info = blocks.block_manual(principal, until, &admin.0, reason.clone());
+    let action = match info.until {
+        Some(until) => Action::Quarantine {
+            target: info.target.clone(),
+            level: info.level,
+            until,
+        },
+        None => Action::Block {
+            reason: "blocked by admin".into(),
+        },
+    };
+    let ev = SecurityEvent::new(
+        EventKind::PrincipalQuarantined,
+        Source::from_peer(principal_ip(&info.target)),
+        Stage::Transport,
+        action,
+    )
+    .with_severity(Severity::Medium)
+    .with_reason(reason.as_deref().unwrap_or("blocked by admin"))
+    .with_block(Some(info.clone()));
+    let _ = st.history.try_record(&ev);
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "target": info.target.to_string(),
+            "level": info.level,
+            "until": info.until,
+            "actor": admin.0,
+            "reason": reason,
+        })),
     ))
 }
 
@@ -360,6 +563,23 @@ async fn verify_chain(State(st): State<AdminState>) -> ApiResult {
     Ok(Json(to_value(&st.history.store().verify_chain().await?)))
 }
 
+/// `POST /admin/audit/verify` with a checkpoint kept outside the DB (from
+/// the webhook receiver or the `shield::audit` log) as the body: verifies
+/// that the chains still contain that signed head.
+async fn verify_chain_against(
+    State(st): State<AdminState>,
+    Json(cp): Json<shield_history::Checkpoint>,
+) -> ApiResult {
+    Ok(Json(to_value(
+        &st.history.store().verify_chain_against(Some(&cp)).await?,
+    )))
+}
+
+/// `POST /admin/audit/checkpoint`: emit a signed checkpoint now.
+async fn create_checkpoint(State(st): State<AdminState>) -> ApiResult {
+    Ok(Json(to_value(&st.history.checkpoint().await?)))
+}
+
 #[derive(Deserialize)]
 struct LimitQuery {
     limit: Option<u32>,
@@ -387,11 +607,29 @@ async fn list_targets(State(st): State<AdminState>) -> ApiResult {
     Ok(Json(json!({ "items": st.history.store().targets() })))
 }
 
+/// Full SSRF vetting (static checks + DNS resolution) of a target URL. A
+/// host that does not resolve yet is accepted: the send-time resolver
+/// vets whatever it resolves to later and pins that address.
+async fn vet_url(st: &AdminState, url: &str) -> Result<(), ApiError> {
+    let r = match &st.notifier {
+        Some(n) => n.vet_url(url).await,
+        None => vet_target_url(url, &url_policy(st), &SystemLookup).await,
+    };
+    match r {
+        Ok(()) => Ok(()),
+        Err(VetError::Unresolved(e)) => {
+            tracing::warn!(url, error = %e, "notify target does not resolve yet");
+            Ok(())
+        }
+        Err(VetError::Rejected(e)) => Err(ApiError::BadRequest(e)),
+    }
+}
+
 async fn create_target(
     State(st): State<AdminState>,
     Json(t): Json<NewTarget>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    validate_target_url(&t.url, &url_policy(&st)).map_err(ApiError::BadRequest)?;
+    vet_url(&st, &t.url).await?;
     let row = st.history.store().create_target(&t).await?;
     Ok((StatusCode::CREATED, Json(to_value(&row))))
 }
@@ -402,7 +640,7 @@ async fn update_target(
     Json(p): Json<TargetPatch>,
 ) -> ApiResult {
     if let Some(url) = &p.url {
-        validate_target_url(url, &url_policy(&st)).map_err(ApiError::BadRequest)?;
+        vet_url(&st, url).await?;
     }
     let row = st
         .history
