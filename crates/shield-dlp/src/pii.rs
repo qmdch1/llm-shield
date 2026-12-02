@@ -3,6 +3,12 @@
 //! Kinds: `rrn` (resident / foreigner registration number), `phone`, `card`,
 //! `account`, `brn` (business registration number), `passport`,
 //! `driver_license`, `email`.
+//!
+//! Besides the strict ASCII regexes, a tolerant "digit view" finds numbers
+//! written with fullwidth / other-script digits and with arbitrary separators
+//! (spaces, dots, hyphens, slashes, middle dots, mixed, digit-by-digit). The
+//! tolerant pass keeps every checksum (RRN, Luhn + IIN) and, where there is no
+//! checksum (phone, account), restricts the accepted group layouts.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
@@ -86,22 +92,22 @@ struct Res {
 fn res() -> &'static Res {
     static R: OnceLock<Res> = OnceLock::new();
     R.get_or_init(|| Res {
-        rrn: Regex::new(r"\d{6}[- ]?[1-8]\d{6}").unwrap(),
-        mobile: Regex::new(r"(?:\+82[- ]?0?|0)1[016789][- ]?\d{3,4}[- ]?\d{4}").unwrap(),
+        rrn: Regex::new(r"[0-9]{6}[- ]?[1-8][0-9]{6}").unwrap(),
+        mobile: Regex::new(r"(?:\+82[- ]?0?|0)1[016789][- ]?[0-9]{3,4}[- ]?[0-9]{4}").unwrap(),
         landline: Regex::new(
-            r"(?:\+82[- ]?0?|0)(?:2|3[1-3]|4[1-4]|5[1-5]|6[1-4]|70)[- .]\d{3,4}[- .]\d{4}",
+            r"(?:\+82[- ]?0?|0)(?:2|3[1-3]|4[1-4]|5[1-5]|6[1-4]|70)[- .][0-9]{3,4}[- .][0-9]{4}",
         )
         .unwrap(),
-        card: Regex::new(r"\d(?:[ -]?\d){12,18}").unwrap(),
-        account_fmt: Regex::new(r"\d{2,6}(?:-\d{2,7}){2,3}").unwrap(),
+        card: Regex::new(r"[0-9](?:[ -]?[0-9]){12,18}").unwrap(),
+        account_fmt: Regex::new(r"[0-9]{2,6}(?:-[0-9]{2,7}){2,3}").unwrap(),
         account_plain: Regex::new(
-            r"(?i)(?:계좌(?:번호)?|account(?: number| no\.?)?)\s{0,3}[:：은는이가]?\s{0,3}(\d{10,14})",
+            r"(?i)(?:계좌(?:번호)?|account(?: number| no\.?)?)\s{0,3}[:：은는이가]?\s{0,3}([0-9]{10,14})",
         )
         .unwrap(),
-        brn_dash: Regex::new(r"\d{3}-\d{2}-\d{5}").unwrap(),
-        brn_plain: Regex::new(r"(?i)사업자(?:등록)?(?:번호)?\s{0,3}[:：은는이가]?\s{0,3}(\d{10})").unwrap(),
-        passport: Regex::new(r"[MSROD]\d{8}|[MS]\d{3}[A-Z]\d{4}").unwrap(),
-        license: Regex::new(r"(?:1[1-9]|2[0-6]|28)-\d{2}-\d{6}-\d{2}").unwrap(),
+        brn_dash: Regex::new(r"[0-9]{3}-[0-9]{2}-[0-9]{5}").unwrap(),
+        brn_plain: Regex::new(r"(?i)사업자(?:등록)?(?:번호)?\s{0,3}[:：은는이가]?\s{0,3}([0-9]{10})").unwrap(),
+        passport: Regex::new(r"[MSROD][0-9]{8}|[MS][0-9]{3}[A-Z][0-9]{4}").unwrap(),
+        license: Regex::new(r"(?:1[1-9]|2[0-6]|28)-[0-9]{2}-[0-9]{6}-[0-9]{2}").unwrap(),
         email: Regex::new(
             r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,6}\.[A-Za-z]{2,24}",
         )
@@ -228,8 +234,389 @@ fn digit_str(s: &str) -> String {
     s.chars().filter(char::is_ascii_digit).collect()
 }
 
+// ---------------------------------------------------------------------------
+// tolerant digit view
+
+/// Decimal value of ASCII, fullwidth, Arabic-Indic and mathematical digits.
+fn digit_val(c: char) -> Option<u8> {
+    let cp = c as u32;
+    let base = match cp {
+        0x30..=0x39 => 0x30,
+        0xFF10..=0xFF19 => 0xFF10,
+        0x0660..=0x0669 => 0x0660,
+        0x06F0..=0x06F9 => 0x06F0,
+        0x1D7CE..=0x1D7FF => return Some(((cp - 0x1D7CE) % 10) as u8),
+        _ => return None,
+    };
+    Some((cp - base) as u8)
+}
+
+fn is_sep(c: char) -> bool {
+    matches!(
+        c,
+        ' ' | '\t' | '.' | '-' | '_' | '/' | '\u{00A0}' | '\u{00B7}' | '\u{2022}' | '\u{2010}'
+            ..='\u{2015}'
+                | '\u{2212}'
+                | '\u{3000}'
+                | '\u{FF0D}'
+                | '\u{FF0E}'
+                | '\u{FF0F}'
+                | '\u{FF65}'
+                | '\u{30FB}'
+    )
+}
+
+/// Zero-width / formatting chars that are skipped without ending a group.
+fn is_skip(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}' | '\u{00AD}'
+    )
+}
+
+fn is_digitish(c: char) -> bool {
+    digit_val(c).is_some() || is_sep(c) || is_skip(c)
+}
+
+const MAX_SEP: usize = 3;
+const MAX_GROUPS: usize = 40;
+const MAX_RUN_CHARS: usize = 120;
+
+#[derive(Debug, Clone)]
+struct Group {
+    s: usize,
+    e: usize,
+    digits: Vec<u8>,
+}
+
+/// A maximal digit/separator run, as digit groups.
+#[derive(Debug, Clone)]
+struct Run {
+    groups: Vec<Group>,
+    /// End of the run including trailing separators.
+    reach: usize,
+}
+
+/// Splits `buf[start..]` into runs. `start` must not be inside a run.
+fn digit_runs(buf: &str, start: usize) -> Vec<Run> {
+    let mut runs = Vec::new();
+    let mut cur: Vec<Group> = Vec::new();
+    let mut sep = 0usize;
+    let mut run_chars = 0usize;
+    let mut open_group = false;
+    let mut last_end = start;
+    let flush = |cur: &mut Vec<Group>, reach: usize, runs: &mut Vec<Run>| {
+        if !cur.is_empty() {
+            runs.push(Run {
+                groups: std::mem::take(cur),
+                reach,
+            });
+        }
+    };
+    for (i, c) in buf[start..].char_indices() {
+        let i = start + i;
+        let len = c.len_utf8();
+        if let Some(d) = digit_val(c) {
+            if !open_group {
+                if !cur.is_empty() && (sep == 0 || sep > MAX_SEP) {
+                    flush(&mut cur, last_end, &mut runs);
+                    run_chars = 0;
+                }
+                if cur.len() >= MAX_GROUPS || run_chars > MAX_RUN_CHARS {
+                    flush(&mut cur, last_end, &mut runs);
+                    run_chars = 0;
+                }
+                cur.push(Group {
+                    s: i,
+                    e: i + len,
+                    digits: vec![d],
+                });
+                open_group = true;
+            } else if let Some(g) = cur.last_mut() {
+                g.e = i + len;
+                g.digits.push(d);
+            }
+            sep = 0;
+            last_end = i + len;
+            run_chars += 1;
+        } else if is_skip(c) {
+            if open_group {
+                last_end = i + len;
+            }
+        } else if is_sep(c) && !cur.is_empty() {
+            open_group = false;
+            sep += 1;
+            run_chars += 1;
+            last_end = i + len;
+        } else {
+            open_group = false;
+            let reach = last_end;
+            flush(&mut cur, reach, &mut runs);
+            sep = 0;
+            run_chars = 0;
+        }
+    }
+    let reach = last_end;
+    flush(&mut cur, reach, &mut runs);
+    runs
+}
+
+/// Start of the digit/separator run that touches `pos` from the left (so runs
+/// that begin in already released look-behind text are seen whole).
+fn run_back_start(buf: &str, pos: usize) -> usize {
+    let mut start = pos;
+    let mut n = 0;
+    for (i, c) in buf[..pos].char_indices().rev() {
+        if !is_digitish(c) {
+            break;
+        }
+        n += 1;
+        if n > MAX_RUN_CHARS {
+            break;
+        }
+        start = i;
+    }
+    // begin at a digit, not at a separator
+    while start < pos {
+        match buf[start..].chars().next() {
+            Some(c) if digit_val(c).is_some() => break,
+            Some(c) => start += c.len_utf8(),
+            None => break,
+        }
+    }
+    start
+}
+
+/// Start (first digit) of a digit/separator run that ends at the end of `buf`.
+fn digit_tail_start(buf: &str) -> Option<usize> {
+    let mut start = buf.len();
+    for (n, (i, c)) in buf.char_indices().rev().enumerate() {
+        if !is_digitish(c) || n >= MAX_RUN_CHARS {
+            break;
+        }
+        start = i;
+    }
+    while start < buf.len() {
+        let c = buf[start..].chars().next()?;
+        if digit_val(c).is_some() {
+            return Some(start);
+        }
+        start += c.len_utf8();
+    }
+    None
+}
+
+fn mask_any(s: &str, keep_prefix: usize, keep_suffix: usize) -> String {
+    let total = s.chars().filter(|c| digit_val(*c).is_some()).count();
+    let mut seen = 0;
+    s.chars()
+        .filter(|c| !is_skip(*c))
+        .map(|c| {
+            if digit_val(c).is_some() {
+                seen += 1;
+                if seen <= keep_prefix || seen > total.saturating_sub(keep_suffix) {
+                    char::from(b'0' + digit_val(c).unwrap_or(0))
+                } else {
+                    '*'
+                }
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn ascii_digits(d: &[u8]) -> String {
+    d.iter().map(|x| char::from(b'0' + x)).collect()
+}
+
+fn phone_layout_ok(lens: &[usize], d: &[u8]) -> bool {
+    let all_single = lens.iter().all(|&l| l == 1);
+    match lens {
+        [a, b, c] => (2..=3).contains(a) && (3..=4).contains(b) && *c == 4,
+        // `010 12345678` / `02 12345678`
+        [a, b] => (2..=3).contains(a) && (7..=8).contains(b),
+        _ => all_single && lens.len() >= 9 && d.starts_with(&[0, 1, 0]),
+    }
+}
+
+fn phone_digits_ok(d: &[u8]) -> bool {
+    let t = ascii_digits(d);
+    let n = t.len();
+    if t.starts_with("01") {
+        return matches!(
+            t.as_bytes().get(2),
+            Some(b'0' | b'1' | b'6' | b'7' | b'8' | b'9')
+        ) && (10..=11).contains(&n);
+    }
+    let area = [
+        "02", "031", "032", "033", "041", "042", "043", "044", "051", "052", "053", "054", "055",
+        "061", "062", "063", "064", "070",
+    ];
+    area.iter()
+        .any(|a| t.starts_with(a) && (n == a.len() + 7 || n == a.len() + 8))
+}
+
+fn card_layout_ok(lens: &[usize], whole_run: bool) -> bool {
+    if whole_run {
+        return true;
+    }
+    matches!(
+        lens,
+        [4, 4, 4, 4] | [4, 4, 4, 4, 3] | [4, 6, 5] | [4, 6, 4] | [16] | [15]
+    )
+}
+
+/// Candidates found through the tolerant digit view.
+fn find_tolerant(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Vec<Cand> {
+    let want_rrn = kinds.contains(&Kind::Rrn);
+    let want_phone = kinds.contains(&Kind::Phone);
+    let want_card = kinds.contains(&Kind::Card);
+    let want_acct = kinds.contains(&Kind::Account);
+    if !(want_rrn || want_phone || want_card || want_acct) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let begin = run_back_start(buf, from).min(from);
+    for run in digit_runs(buf, begin) {
+        let g = &run.groups;
+        if g.last().map_or(true, |l| l.e <= from) {
+            continue;
+        }
+        for i in 0..g.len() {
+            if g[i].s < from {
+                continue;
+            }
+            let mut digits: Vec<u8> = Vec::new();
+            let mut lens: Vec<usize> = Vec::new();
+            for (j, grp) in g.iter().enumerate().skip(i) {
+                digits.extend_from_slice(&grp.digits);
+                lens.push(grp.digits.len());
+                if digits.len() > 19 {
+                    break;
+                }
+                let whole_run = i == 0 && j + 1 == g.len();
+                let (s, e) = (g[i].s, grp.e);
+                let text = &buf[s..e];
+                let n = digits.len();
+                let mk = |kind: Kind,
+                          rule: &'static str,
+                          score: f32,
+                          method: Method,
+                          masked: String,
+                          prio: u8| Cand {
+                    kind,
+                    rule,
+                    start: s,
+                    end: e,
+                    reach: run.reach.max(e),
+                    score,
+                    method,
+                    canon: ascii_digits(&digits),
+                    masked,
+                    prio,
+                    low: false,
+                };
+                if want_rrn
+                    && n == 13
+                    && (whole_run || lens == [6, 7])
+                    && (1..=8).contains(&digits[6])
+                {
+                    let (yy, mm, dd) = (
+                        u32::from(digits[0]) * 10 + u32::from(digits[1]),
+                        u32::from(digits[2]) * 10 + u32::from(digits[3]),
+                        u32::from(digits[4]) * 10 + u32::from(digits[5]),
+                    );
+                    let foreign = digits[6] >= 5;
+                    let ok = v::valid_birth_date(digits[6], yy, mm, dd)
+                        && if foreign {
+                            v::frn_checksum(&digits)
+                        } else {
+                            v::rrn_checksum(&digits)
+                        };
+                    if ok {
+                        out.push(mk(
+                            Kind::Rrn,
+                            if foreign { RULE_FRN } else { RULE_RRN },
+                            1.0,
+                            Method::Deterministic,
+                            mask_any(text, 7, 0),
+                            90,
+                        ));
+                    }
+                }
+                if want_card
+                    && (13..=19).contains(&n)
+                    && card_layout_ok(&lens, whole_run)
+                    && v::luhn(&digits)
+                    && v::card_iin_ok(&digits)
+                {
+                    out.push(mk(
+                        Kind::Card,
+                        RULE_CARD,
+                        1.0,
+                        Method::Deterministic,
+                        mask_any(text, 0, 4),
+                        70,
+                    ));
+                }
+                if want_phone
+                    && (9..=11).contains(&n)
+                    && digits[0] == 0
+                    && (whole_run || lens.len() >= 2)
+                    && phone_layout_ok(&lens, &digits)
+                    && phone_digits_ok(&digits)
+                {
+                    let mobile = digits[1] == 1;
+                    out.push(mk(
+                        Kind::Phone,
+                        if mobile {
+                            RULE_PHONE_MOBILE
+                        } else {
+                            RULE_PHONE_LANDLINE
+                        },
+                        if mobile { 0.9 } else { 0.7 },
+                        Method::Deterministic,
+                        mask_any(text, 0, 4),
+                        80,
+                    ));
+                }
+                if want_acct && (10..=14).contains(&n) && kw_before(buf, s, ACCOUNT_KEYWORDS, 30) {
+                    let all_single = lens.iter().all(|&l| l == 1) && lens.len() >= 10;
+                    let layout = lens.len() >= 3 && ACCOUNT_FORMATS.contains(&lens.as_slice());
+                    let wide_single = lens.len() == 1 && !text.is_ascii();
+                    if layout || (whole_run && all_single) || wide_single {
+                        out.push(mk(
+                            Kind::Account,
+                            RULE_ACCOUNT,
+                            if layout { 0.85 } else { 0.7 },
+                            Method::Probabilistic,
+                            mask_any(text, 0, 3),
+                            60,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Finds all candidates of the enabled kinds starting at or after `from`.
 pub fn find_all(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Vec<Cand> {
+    let mut out = find_strict(kinds, buf, from);
+    for c in find_tolerant(kinds, buf, from) {
+        if !out
+            .iter()
+            .any(|o| o.kind == c.kind && o.start == c.start && o.end == c.end)
+        {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn find_strict(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Vec<Cand> {
     let r = res();
     let mut out = Vec::new();
 
@@ -640,7 +1027,8 @@ impl PiiScanner {
 
 impl Scanner for PiiScanner {
     fn holdback(&self) -> usize {
-        48
+        // longest tolerant candidate: 19 digits with up to 3 separators each
+        96
     }
 
     fn scan(&mut self, buf: &str, from: usize, final_: bool) -> Scan {
@@ -669,7 +1057,12 @@ impl Scanner for PiiScanner {
         let open_from = if final_ {
             None
         } else {
-            trailing_run_start(buf, 320, |c| !c.is_whitespace())
+            let a = trailing_run_start(buf, 320, |c| !c.is_whitespace());
+            let b = digit_tail_start(buf);
+            match (a, b) {
+                (Some(x), Some(y)) => Some(x.min(y)),
+                (x, y) => x.or(y),
+            }
         };
         Scan { hits, open_from }
     }

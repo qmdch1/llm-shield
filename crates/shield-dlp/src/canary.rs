@@ -4,6 +4,11 @@
 //! whitespace are removed and case is folded. Besides the literal token, its
 //! base64 (std / url-safe, all three byte alignments) and hex encodings are
 //! searched.
+//!
+//! A second "skeleton" view keeps only alphanumerics (separators such as
+//! `-`, `.`, `,`, `_` removed, case folded, fullwidth ASCII folded). The
+//! token's skeleton, its reverse, its rot13 and the reversed rot13 are matched
+//! on that view.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -20,6 +25,38 @@ pub const DETECTOR: &str = "dlp.canary";
 pub const RULE_EXACT: &str = "dlp.canary.exact";
 pub const RULE_NORMALIZED: &str = "dlp.canary.normalized";
 pub const RULE_ENCODED: &str = "dlp.canary.encoded";
+pub const RULE_SKELETON: &str = "dlp.canary.skeleton";
+pub const RULE_REVERSED: &str = "dlp.canary.reversed";
+pub const RULE_ROT13: &str = "dlp.canary.rot13";
+
+/// Skeleton patterns shorter than this are not matched (false positives).
+const MIN_SKELETON: usize = 8;
+/// Longest original span (bytes) a skeleton match may cover.
+const SKELETON_SPAN_CAP: usize = 2048;
+
+/// Folds fullwidth ASCII (U+FF01..U+FF5E) to ASCII.
+fn fold_width(c: char) -> char {
+    match c {
+        '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+        _ => c,
+    }
+}
+
+fn rot13(c: char) -> char {
+    match c {
+        'a'..='z' => (((c as u8 - b'a') + 13) % 26 + b'a') as char,
+        _ => c,
+    }
+}
+
+/// Alphanumeric-only, case-folded form of `s`.
+pub fn skeleton(s: &str) -> String {
+    s.chars()
+        .map(fold_width)
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
 
 /// Chars dropped by normalisation.
 pub fn is_ignorable(c: char) -> bool {
@@ -43,8 +80,19 @@ enum Form {
     Encoded,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum SkelForm {
+    Plain,
+    Reversed,
+    Rot13,
+}
+
 pub struct CanarySet {
     ac: AhoCorasick,
+    skel_ac: Option<AhoCorasick>,
+    skel_forms: Vec<SkelForm>,
+    skel_patterns: Vec<String>,
+    skel_max: usize,
     /// pattern index -> (form, original token index)
     forms: Vec<(Form, usize)>,
     patterns: Vec<String>,
@@ -95,6 +143,38 @@ impl CanarySet {
                 }
             }
         }
+        let mut skel_patterns: Vec<String> = Vec::new();
+        let mut skel_forms: Vec<SkelForm> = Vec::new();
+        for t in tokens {
+            let sk = skeleton(t);
+            if sk.chars().count() < MIN_SKELETON {
+                continue;
+            }
+            let rev: String = sk.chars().rev().collect();
+            let r13: String = sk.chars().map(rot13).collect();
+            let r13rev: String = r13.chars().rev().collect();
+            for (p, f) in [
+                (sk, SkelForm::Plain),
+                (rev, SkelForm::Reversed),
+                (r13, SkelForm::Rot13),
+                (r13rev, SkelForm::Rot13),
+            ] {
+                if !skel_patterns.contains(&p) {
+                    skel_patterns.push(p);
+                    skel_forms.push(f);
+                }
+            }
+        }
+        let skel_max = skel_patterns.iter().map(String::len).max().unwrap_or(0);
+        let skel_ac = if skel_patterns.is_empty() {
+            None
+        } else {
+            Some(
+                AhoCorasick::builder()
+                    .match_kind(MatchKind::LeftmostLongest)
+                    .build(&skel_patterns)?,
+            )
+        };
         let max_len = patterns
             .iter()
             .map(|p| p.chars().count())
@@ -105,6 +185,10 @@ impl CanarySet {
             .build(&patterns)?;
         Ok(Self {
             ac,
+            skel_ac,
+            skel_forms,
+            skel_patterns,
+            skel_max,
             forms,
             patterns,
             max_len,
@@ -191,7 +275,71 @@ impl Scanner for CanaryScanner {
             hits.push(Hit::new(s, e, 100, act, f).with_reach(reach));
         }
 
+        // skeleton view: alphanumerics only
+        let mut skel = String::new();
+        let mut smap: Vec<(usize, usize)> = Vec::new();
+        if let Some(ac) = &self.set.skel_ac {
+            for (i, c) in buf[from..].char_indices() {
+                let c = fold_width(c);
+                if !c.is_alphanumeric() {
+                    continue;
+                }
+                let (s, e) = (
+                    from + i,
+                    from + i + buf[from + i..].chars().next().map_or(1, char::len_utf8),
+                );
+                for lc in c.to_lowercase() {
+                    let before = skel.len();
+                    skel.push(lc);
+                    for _ in before..skel.len() {
+                        smap.push((s, e));
+                    }
+                }
+            }
+            for m in ac.find_iter(&skel) {
+                let (s, e) = (smap[m.start()].0, smap[m.end() - 1].1);
+                if e - s > SKELETON_SPAN_CAP || hits.iter().any(|h| h.start < e && s < h.end) {
+                    continue;
+                }
+                let rule = match self.set.skel_forms[m.pattern().as_usize()] {
+                    SkelForm::Plain => RULE_SKELETON,
+                    SkelForm::Reversed => RULE_REVERSED,
+                    SkelForm::Rot13 => RULE_ROT13,
+                };
+                let act = match self.action {
+                    DlpAction::Block => Act::Block,
+                    DlpAction::Alert => Act::Alert,
+                    DlpAction::Redact => Act::Replace("[REDACTED:canary]".into()),
+                };
+                let f = Finding::new(DETECTOR, rule, Category::Canary, Method::Deterministic, 1.0)
+                    .with_evidence("canary token observed in output (transformed)");
+                let reach = if m.end() == skel.len() { buf.len() } else { e };
+                hits.push(Hit::new(s, e, 100, act, f).with_reach(reach));
+            }
+        }
+
         // hold back a suffix that is a proper prefix of some pattern
+        let mut skel_open: Option<usize> = None;
+        if !final_ && !skel.is_empty() {
+            let max = self.set.skel_max.min(skel.len());
+            for k in (1..=max).rev() {
+                let Some(suffix) = skel.get(skel.len() - k..) else {
+                    continue;
+                };
+                if self
+                    .set
+                    .skel_patterns
+                    .iter()
+                    .any(|p| p.len() > k && p.starts_with(suffix))
+                {
+                    let o = smap[skel.len() - k].0;
+                    if buf.len() - o <= SKELETON_SPAN_CAP {
+                        skel_open = Some(o);
+                        break;
+                    }
+                }
+            }
+        }
         let open_from = if final_ || norm.is_empty() {
             None
         } else {
@@ -212,6 +360,10 @@ impl Scanner for CanaryScanner {
                 }
             }
             best.map(|i| map[i].0)
+        };
+        let open_from = match (open_from, skel_open) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         };
         Scan { hits, open_from }
     }
