@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use shield_config::{DlpAction, ResponseDlpConfig};
 use shield_core::{
-    InspectCtx, InspectorChain, Registry, ResponseInspector, ResponseInspectorFactory,
+    InspectCtx, InspectOutcome, InspectorChain, Registry, ResponseInspector,
+    ResponseInspectorFactory,
 };
 
 use crate::canary::{self, CanarySet};
@@ -124,18 +125,61 @@ impl ResponseInspectorFactory for DlpFactory {
         if inspectors.is_empty() {
             return None;
         }
-        Some(Box::new(Chain(InspectorChain::new(inspectors))))
+        Some(Box::new(Chain {
+            inner: InspectorChain::new(inspectors),
+            pending: String::new(),
+            pending_chars: 0,
+        }))
     }
 }
 
-struct Chain(InspectorChain);
+/// Streamed text is handed to the scanners in pieces of at least this many
+/// chars. Every scanner re-scans its whole hold-back window on each feed,
+/// so feeding token-sized (2..6 char) chunks one by one costs ~10x more
+/// than necessary. Coalescing is equivalent to the upstream sending larger
+/// chunks (results do not depend on chunking) and adds at most this many
+/// chars to the hold-back delay (64+ chars).
+pub const COALESCE_CHARS: usize = 32;
+
+struct Chain {
+    inner: InspectorChain,
+    pending: String,
+    pending_chars: usize,
+}
 
 impl ResponseInspector for Chain {
-    fn feed(&mut self, chunk: &str) -> shield_core::InspectOutcome {
-        self.0.feed(chunk)
+    fn feed(&mut self, chunk: &str) -> InspectOutcome {
+        if self.inner.is_blocked() {
+            return InspectOutcome::blocked(Vec::new());
+        }
+        self.pending.push_str(chunk);
+        self.pending_chars += chunk.chars().count();
+        if self.pending_chars < COALESCE_CHARS {
+            return InspectOutcome::default();
+        }
+        self.pending_chars = 0;
+        let text = std::mem::take(&mut self.pending);
+        self.inner.feed(&text)
     }
-    fn finish(&mut self) -> shield_core::InspectOutcome {
-        self.0.finish()
+
+    fn finish(&mut self) -> InspectOutcome {
+        if self.pending.is_empty() {
+            return self.inner.finish();
+        }
+        self.pending_chars = 0;
+        let text = std::mem::take(&mut self.pending);
+        let mut o = self.inner.feed(&text);
+        if o.block {
+            return o;
+        }
+        let f = self.inner.finish();
+        o.emit_text.push_str(&f.emit_text);
+        o.findings.extend(f.findings);
+        o.block = f.block;
+        if o.block {
+            o.emit_text.clear();
+        }
+        o
     }
 }
 
