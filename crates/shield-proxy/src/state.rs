@@ -9,12 +9,18 @@ use shield_core::{ActiveRequestTable, Registry};
 use tokio::sync::Semaphore;
 
 use crate::auth::Authenticator;
-use crate::ratelimit::RateLimits;
+use crate::quota::QuotaTracker;
+use crate::ratelimit::{Counter, RateLimits};
+use crate::request::Endpoint;
 
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
     #[error("failed to build upstream HTTP client: {0}")]
     Client(#[from] reqwest::Error),
+    /// Deny-by-default: every allowed route needs its own request schema,
+    /// parameter policy and text extractor.
+    #[error("inbound.allowed_paths: {0:?} has no request schema in this build")]
+    UnschemedRoute(String),
 }
 
 /// Cheap to clone; all state is behind an `Arc`.
@@ -31,10 +37,27 @@ pub(crate) struct Inner {
     pub client: reqwest::Client,
     pub upstream_base: String,
     pub concurrency: Arc<Semaphore>,
+    /// Open connections per peer address.
+    pub connections: Arc<Counter>,
+    /// In-flight requests per client address.
+    pub inflight: Arc<Counter>,
+    pub quota: Arc<QuotaTracker>,
 }
 
 impl AppState {
     pub fn new(config: Arc<Config>, registry: Registry) -> Result<Self, BuildError> {
+        for path in &config.inbound.allowed_paths {
+            if Endpoint::from_path(path).is_none() {
+                return Err(BuildError::UnschemedRoute(path.clone()));
+            }
+        }
+        for w in config.warnings() {
+            tracing::warn!(target: "shield::config", "{w}");
+        }
+        let http = &config.inbound.http;
+        let v6 = config.inbound.rate_limit.ipv6_prefix;
+        let connections = Counter::new(http.max_connections_per_ip, v6);
+        let inflight = Counter::new(http.max_inflight_per_client, v6);
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(config.upstream.connect_timeout_s))
             .pool_idle_timeout(Duration::from_secs(90))
@@ -47,6 +70,9 @@ impl AppState {
                 limits: RateLimits::new(&config.inbound.rate_limit),
                 upstream_base: config.upstream.url.trim_end_matches('/').to_string(),
                 concurrency: Arc::new(Semaphore::new(config.inbound.http.max_concurrent_requests)),
+                connections,
+                inflight,
+                quota: QuotaTracker::new(),
                 client,
                 registry,
                 config,
@@ -83,8 +109,9 @@ impl AppState {
         self.inner.config.failure_policy == FailurePolicy::Closed
     }
 
-    /// Periodic maintenance (rate limiter state cleanup).
+    /// Periodic maintenance (rate limiter / quota state cleanup).
     pub fn housekeeping(&self) {
         self.inner.limits.housekeeping();
+        self.inner.quota.housekeeping();
     }
 }

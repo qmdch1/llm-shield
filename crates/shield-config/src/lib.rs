@@ -58,6 +58,12 @@ impl Config {
         Ok(cfg)
     }
 
+    /// Non-fatal configuration warnings (insecure settings, keys that are
+    /// parsed but not implemented). Callers should log these at startup.
+    pub fn warnings(&self) -> Vec<String> {
+        validate::warnings(self)
+    }
+
     /// Hashes plaintext keys and validates. Called by the loaders.
     pub fn finalize(&mut self) -> Result<(), ConfigError> {
         for key in &mut self.auth.keys {

@@ -1,7 +1,9 @@
 //! Endpoint-specific request validation and text extraction.
 
 use serde_json::{Map, Value};
-use shield_config::{InboundConfig, SystemRolePolicy, UnknownFieldsPolicy};
+use shield_config::{
+    field_matches, InboundConfig, ServerOwnedAction, SystemRolePolicy, UnknownFieldsPolicy,
+};
 use shield_core::{Category, Stage};
 
 use crate::error::ApiError;
@@ -125,6 +127,28 @@ const ROLES: &[&str] = &[
     "function",
 ];
 
+/// Keys accepted inside a text content part.
+const CONTENT_PART_FIELDS: &[&str] = &["type", "text"];
+const TOOL_CALL_FIELDS: &[&str] = &["id", "type", "function", "index"];
+const FUNCTION_CALL_FIELDS: &[&str] = &["name", "arguments"];
+const TOOL_FIELDS: &[&str] = &["type", "function"];
+const FUNCTION_DEF_FIELDS: &[&str] = &["name", "description", "parameters", "strict"];
+const RESPONSE_FORMAT_FIELDS: &[&str] = &["type", "json_schema"];
+const JSON_SCHEMA_FIELDS: &[&str] = &["name", "description", "schema", "strict"];
+const STREAM_OPTIONS_FIELDS: &[&str] = &["include_usage", "continuous_usage_stats"];
+const TOOL_CHOICE_FIELDS: &[&str] = &["type", "function"];
+const TOOL_CHOICE_FN_FIELDS: &[&str] = &["name"];
+
+const MAX_TOOLS: usize = 128;
+const MAX_STOP: usize = 16;
+const MAX_NAME_LEN: usize = 256;
+const MAX_METADATA_KEYS: usize = 16;
+
+/// Role given to segments built from top-level tool / function definitions.
+pub const TOOL_DEFINITION_ROLE: &str = "tool_definition";
+/// Role given to segments built from `response_format` schema strings.
+pub const RESPONSE_FORMAT_ROLE: &str = "response_format";
+
 /// A piece of client text to run detectors on.
 #[derive(Debug, Clone)]
 pub struct Segment {
@@ -134,6 +158,33 @@ pub struct Segment {
     pub text: String,
 }
 
+/// Generation limits for one request (global config, tightened per key).
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub max_tokens_cap: u64,
+    pub max_n: u64,
+}
+
+impl Limits {
+    pub fn from_config(cfg: &InboundConfig) -> Self {
+        Self {
+            max_tokens_cap: cfg.params.max_tokens_cap,
+            max_n: cfg.params.max_n,
+        }
+    }
+
+    /// Applies optional per-key overrides (only ever tightens).
+    pub fn tighten(mut self, max_tokens_cap: Option<u64>, max_n: Option<u64>) -> Self {
+        if let Some(c) = max_tokens_cap {
+            self.max_tokens_cap = self.max_tokens_cap.min(c);
+        }
+        if let Some(n) = max_n {
+            self.max_n = self.max_n.min(n);
+        }
+        self
+    }
+}
+
 /// A validated request ready to forward.
 #[derive(Debug)]
 pub struct Prepared {
@@ -141,6 +192,14 @@ pub struct Prepared {
     pub model: Option<String>,
     pub stream: bool,
     pub segments: Vec<Segment>,
+    /// Function names declared in `tools` / `functions`.
+    pub tool_names: Vec<String>,
+    /// Estimated prompt tokens (all scanned text, ~2 chars per token).
+    pub input_tokens: u64,
+    /// Upper bound on generated tokens: effective `max_tokens` x `n`.
+    pub max_output_tokens: u64,
+    /// Server-owned fields removed under `server_owned_action: strip`.
+    pub stripped_server_fields: Vec<String>,
 }
 
 /// A validation failure. `client` is returned to the caller; category /
@@ -151,6 +210,8 @@ pub struct Rejection {
     pub message: String,
     pub category: Category,
     pub rule_id: &'static str,
+    /// Record a violation (strike) against the client.
+    pub strike: bool,
 }
 
 impl Rejection {
@@ -170,6 +231,7 @@ fn reject(
         message: msg.into(),
         category,
         rule_id,
+        strike: false,
     }
 }
 
@@ -177,11 +239,21 @@ fn protocol(rule_id: &'static str, msg: impl Into<String>) -> Rejection {
     reject("invalid_request", rule_id, Category::ProtocolViolation, msg)
 }
 
-/// Validates and normalizes a parsed JSON body for the endpoint.
+/// Validates and normalizes a parsed JSON body with the global limits.
 pub fn prepare(
     endpoint: Endpoint,
     body: Value,
     cfg: &InboundConfig,
+) -> Result<Prepared, Rejection> {
+    prepare_with(endpoint, body, cfg, Limits::from_config(cfg))
+}
+
+/// Validates and normalizes a parsed JSON body for the endpoint.
+pub fn prepare_with(
+    endpoint: Endpoint,
+    body: Value,
+    cfg: &InboundConfig,
+    limits: Limits,
 ) -> Result<Prepared, Rejection> {
     let Value::Object(mut body) = body else {
         return Err(protocol(
@@ -190,11 +262,41 @@ pub fn prepare(
         ));
     };
 
+    // Server-owned backend fields: never forwarded, whatever the
+    // unknown-field policy or `allow_extra` say.
+    let owned: Vec<String> = body
+        .keys()
+        .filter(|k| field_matches(&cfg.server_owned_fields, k))
+        .cloned()
+        .collect();
+    let mut stripped_server_fields = Vec::new();
+    if let Some(first) = owned.first() {
+        match cfg.server_owned_action {
+            ServerOwnedAction::Reject => {
+                return Err(Rejection {
+                    strike: true,
+                    ..reject(
+                        "parameter_not_allowed",
+                        "server_owned_field",
+                        Category::ParamPolicy,
+                        format!("Parameter '{first}' is not allowed."),
+                    )
+                })
+            }
+            ServerOwnedAction::Strip => {
+                for k in owned {
+                    body.remove(&k);
+                    stripped_server_fields.push(k);
+                }
+            }
+        }
+    }
+
     // Unknown top-level fields.
     let known = endpoint.known_fields();
     let unknown: Vec<String> = body
         .keys()
-        .filter(|k| !known.contains(&k.as_str()))
+        .filter(|k| !known.contains(&k.as_str()) && !field_matches(&cfg.params.allow_extra, k))
         .cloned()
         .collect();
     if !unknown.is_empty() {
@@ -246,21 +348,37 @@ pub fn prepare(
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(protocol("invalid_stream", "'stream' must be a boolean.")),
     };
-
-    if endpoint.generates_text() {
-        apply_generation_limits(&mut body, cfg)?;
+    if let Some(user) = body.get("user") {
+        if !matches!(user, Value::Null | Value::String(_)) {
+            return Err(protocol("invalid_user", "'user' must be a string."));
+        }
     }
 
-    let segments = match endpoint {
-        Endpoint::ChatCompletions => chat_segments(&mut body, cfg)?,
-        Endpoint::Completions => string_or_strings(&body, "prompt")?,
-        Endpoint::Embeddings => string_or_strings(&body, "input")?,
-        Endpoint::Models => Vec::new(),
-    };
+    let mut max_output_tokens = 0;
+    if endpoint.generates_text() {
+        max_output_tokens = apply_generation_limits(&mut body, limits)?;
+        validate_common_generation(&mut body, cfg)?;
+    }
 
-    let chars: usize = segments.iter().map(|s| s.text.chars().count()).sum();
+    let mut ex = Extract::default();
+    match endpoint {
+        Endpoint::ChatCompletions => chat_segments(&mut body, cfg, &mut ex)?,
+        Endpoint::Completions => {
+            ex.segments = string_or_strings(&body, "prompt")?;
+            match body.get("suffix") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(s)) => ex.push(Stage::RequestPrompt, None, 0, s.clone()),
+                Some(_) => return Err(protocol("invalid_suffix", "'suffix' must be a string.")),
+            }
+        }
+        Endpoint::Embeddings => ex.segments = string_or_strings(&body, "input")?,
+        Endpoint::Models => {}
+    }
+
+    let chars: usize = ex.segments.iter().map(|s| s.text.chars().count()).sum();
     // Heuristic: ~2 chars per token across Korean/English text.
-    if chars.div_ceil(2) > cfg.max_input_tokens {
+    let input_tokens = chars.div_ceil(2);
+    if input_tokens > cfg.max_input_tokens {
         return Err(reject(
             "context_length_exceeded",
             "max_input_tokens",
@@ -273,16 +391,22 @@ pub fn prepare(
         body,
         model,
         stream,
-        segments,
+        segments: ex.segments,
+        tool_names: ex.tool_names,
+        input_tokens: input_tokens as u64,
+        max_output_tokens,
+        stripped_server_fields,
     })
 }
 
+/// Clamps / inserts `max_tokens`, checks `n` / `best_of`. Returns the
+/// generation budget (`max_tokens x max(n, best_of)`).
 fn apply_generation_limits(
     body: &mut Map<String, Value>,
-    cfg: &InboundConfig,
-) -> Result<(), Rejection> {
-    let cap = cfg.params.max_tokens_cap;
-    let mut any = false;
+    limits: Limits,
+) -> Result<u64, Rejection> {
+    let cap = limits.max_tokens_cap;
+    let mut effective: Option<u64> = None;
     for key in ["max_tokens", "max_completion_tokens"] {
         match body.get(key) {
             None | Some(Value::Null) => {}
@@ -293,10 +417,13 @@ fn apply_generation_limits(
                         format!("'{key}' must be a positive integer."),
                     )
                 })?;
-                any = true;
-                if v > cap {
+                let v = if v > cap {
                     body.insert(key.to_string(), Value::from(cap));
-                }
+                    cap
+                } else {
+                    v
+                };
+                effective = Some(effective.map_or(v, |e: u64| e.max(v)));
             }
             Some(_) => {
                 return Err(protocol(
@@ -306,32 +433,175 @@ fn apply_generation_limits(
             }
         }
     }
-    if !any {
+    if effective.is_none() {
         body.insert("max_tokens".into(), Value::from(cap));
     }
+    let mut copies = 1;
     for key in ["n", "best_of"] {
         if let Some(v) = body.get(key) {
             match v.as_u64() {
-                Some(n) if n >= 1 && n <= cfg.params.max_n => {}
+                Some(n) if n >= 1 && n <= limits.max_n => copies = copies.max(n),
                 None if v.is_null() => {}
                 _ => {
                     return Err(reject(
                         "parameter_not_allowed",
                         "n_limit",
                         Category::ParamPolicy,
-                        format!("'{key}' must be between 1 and {}.", cfg.params.max_n),
+                        format!("'{key}' must be between 1 and {}.", limits.max_n),
                     ))
                 }
             }
         }
     }
+    Ok(effective.unwrap_or(cap).saturating_mul(copies))
+}
+
+/// Shape checks shared by chat and completions (`stop`, `stream_options`).
+fn validate_common_generation(
+    body: &mut Map<String, Value>,
+    cfg: &InboundConfig,
+) -> Result<(), Rejection> {
+    match body.get("stop") {
+        None | Some(Value::Null) | Some(Value::String(_)) => {}
+        Some(Value::Array(a)) if a.len() <= MAX_STOP && a.iter().all(Value::is_string) => {}
+        Some(_) => {
+            return Err(protocol(
+                "invalid_stop",
+                format!("'stop' must be a string or up to {MAX_STOP} strings."),
+            ))
+        }
+    }
+    match body.get_mut("stream_options") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(o)) => {
+            enforce_keys(o, STREAM_OPTIONS_FIELDS, "stream_options", cfg)?;
+            if !o.values().all(|v| v.is_boolean() || v.is_null()) {
+                return Err(protocol(
+                    "invalid_stream_options",
+                    "'stream_options' values must be booleans.",
+                ));
+            }
+        }
+        Some(_) => {
+            return Err(protocol(
+                "invalid_stream_options",
+                "'stream_options' must be an object.",
+            ))
+        }
+    }
     Ok(())
+}
+
+/// Rejects (or strips, per `unknown_fields`) keys of a nested object.
+fn enforce_keys(
+    obj: &mut Map<String, Value>,
+    allowed: &[&str],
+    what: &str,
+    cfg: &InboundConfig,
+) -> Result<(), Rejection> {
+    match cfg.unknown_fields {
+        UnknownFieldsPolicy::Allow => Ok(()),
+        UnknownFieldsPolicy::Strip => {
+            obj.retain(|k, _| allowed.contains(&k.as_str()));
+            Ok(())
+        }
+        UnknownFieldsPolicy::Reject => match obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+            Some(k) => Err(reject(
+                "unknown_parameter",
+                "unknown_nested_field",
+                Category::ParamPolicy,
+                format!("Unrecognized field in {what}: {k}"),
+            )),
+            None => Ok(()),
+        },
+    }
+}
+
+/// Optional string field (`null` / missing -> `None`).
+fn opt_str<'a>(
+    obj: &'a Map<String, Value>,
+    key: &str,
+    rule_id: &'static str,
+    what: &str,
+) -> Result<Option<&'a str>, Rejection> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(_) => Err(protocol(rule_id, format!("'{what}' must be a string."))),
+    }
+}
+
+fn req_str<'a>(
+    obj: &'a Map<String, Value>,
+    key: &str,
+    rule_id: &'static str,
+    what: &str,
+) -> Result<&'a str, Rejection> {
+    opt_str(obj, key, rule_id, what)?
+        .ok_or_else(|| protocol(rule_id, format!("'{what}' is required.")))
+}
+
+fn as_object_mut<'a>(
+    v: &'a mut Value,
+    rule_id: &'static str,
+    what: &str,
+) -> Result<&'a mut Map<String, Value>, Rejection> {
+    match v {
+        Value::Object(o) => Ok(o),
+        _ => Err(protocol(rule_id, format!("'{what}' must be an object."))),
+    }
+}
+
+/// Appends every object key and string value under `v` (schema text that a
+/// chat template renders into the prompt).
+fn collect_strings(v: &Value, out: &mut String) {
+    match v {
+        Value::String(s) => push_line(out, s),
+        Value::Array(a) => a.iter().for_each(|x| collect_strings(x, out)),
+        Value::Object(o) => {
+            for (k, x) in o {
+                push_line(out, k);
+                collect_strings(x, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn push_line(out: &mut String, s: &str) {
+    if s.is_empty() {
+        return;
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(s);
+}
+
+#[derive(Default)]
+struct Extract {
+    segments: Vec<Segment>,
+    tool_names: Vec<String>,
+}
+
+impl Extract {
+    fn push(&mut self, stage: Stage, role: Option<&str>, index: usize, text: String) {
+        if !text.is_empty() {
+            self.segments.push(Segment {
+                stage,
+                role: role.map(str::to_string),
+                index,
+                text,
+            });
+        }
+    }
 }
 
 fn chat_segments(
     body: &mut Map<String, Value>,
     cfg: &InboundConfig,
-) -> Result<Vec<Segment>, Rejection> {
+    ex: &mut Extract,
+) -> Result<(), Rejection> {
     let Some(Value::Array(messages)) = body.get_mut("messages") else {
         return Err(protocol("invalid_messages", "'messages' must be an array."));
     };
@@ -376,8 +646,11 @@ fn chat_segments(
         }
     }
 
-    let mut segments = Vec::new();
-    for (index, msg) in messages.iter().enumerate() {
+    for (index, msg) in messages.iter_mut().enumerate() {
+        // Injected system prompt from `replace` policy is trusted: skip.
+        if index == 0 && cfg.client_system_role == SystemRolePolicy::Replace {
+            continue;
+        }
         let Value::Object(m) = msg else {
             return Err(protocol(
                 "invalid_message",
@@ -398,59 +671,338 @@ fn chat_segments(
             Some(Value::String(r)) if ROLES.contains(&r.as_str()) => r.clone(),
             _ => return Err(protocol("invalid_role", "Invalid message role.")),
         };
-        // Injected system prompt from `replace` policy is trusted: skip.
-        if index == 0 && cfg.client_system_role == SystemRolePolicy::Replace {
-            continue;
-        }
         let stage = match role.as_str() {
             "tool" | "function" => Stage::ToolResult,
             _ => Stage::RequestPrompt,
         };
-        let text = match m.get("content") {
-            None | Some(Value::Null) => String::new(),
-            Some(Value::String(s)) => s.clone(),
-            Some(Value::Array(parts)) => {
-                let mut out = String::new();
-                for p in parts {
-                    match (p.get("type").and_then(Value::as_str), p.get("text")) {
-                        (Some("text"), Some(Value::String(t))) => {
-                            if !out.is_empty() {
-                                out.push('\n');
-                            }
-                            out.push_str(t);
-                        }
-                        _ => {
-                            return Err(reject(
-                                "unsupported_content",
-                                "unsupported_content_part",
-                                Category::ProtocolViolation,
-                                "Only text content parts are supported.",
-                            ))
-                        }
+        let text = message_text(m, &role, cfg)?;
+        ex.push(stage, Some(&role), index, text);
+    }
+
+    // Top-level tool / function definitions (rendered into the prompt by
+    // the chat template).
+    let mut defs = String::new();
+    if let Some(tools) = body.get_mut("tools") {
+        match tools {
+            Value::Null => {}
+            Value::Array(items) if items.len() <= MAX_TOOLS => {
+                for t in items.iter_mut() {
+                    let t = as_object_mut(t, "invalid_tools", "tools[]")?;
+                    enforce_keys(t, TOOL_FIELDS, "tools[]", cfg)?;
+                    if opt_str(t, "type", "invalid_tools", "tools[].type")? != Some("function") {
+                        return Err(protocol(
+                            "invalid_tools",
+                            "'tools[].type' must be \"function\".",
+                        ));
                     }
+                    let f = t.get_mut("function").ok_or_else(|| {
+                        protocol("invalid_tools", "'tools[].function' is required.")
+                    })?;
+                    let f = as_object_mut(f, "invalid_tools", "tools[].function")?;
+                    function_def(f, cfg, &mut defs, &mut ex.tool_names)?;
                 }
-                out
             }
-            Some(_) => return Err(protocol("invalid_content", "Invalid message content.")),
-        };
-        if !text.is_empty() {
-            segments.push(Segment {
-                stage,
-                role: Some(role),
-                index,
-                text,
-            });
+            _ => {
+                return Err(protocol(
+                    "invalid_tools",
+                    format!("'tools' must be an array of at most {MAX_TOOLS} tools."),
+                ))
+            }
         }
     }
-    Ok(segments)
+    if let Some(functions) = body.get_mut("functions") {
+        match functions {
+            Value::Null => {}
+            Value::Array(items) if items.len() <= MAX_TOOLS => {
+                for f in items.iter_mut() {
+                    let f = as_object_mut(f, "invalid_functions", "functions[]")?;
+                    function_def(f, cfg, &mut defs, &mut ex.tool_names)?;
+                }
+            }
+            _ => {
+                return Err(protocol(
+                    "invalid_functions",
+                    format!("'functions' must be an array of at most {MAX_TOOLS} functions."),
+                ))
+            }
+        }
+    }
+    ex.push(Stage::RequestPrompt, Some(TOOL_DEFINITION_ROLE), 0, defs);
+
+    for key in ["tool_choice", "function_call"] {
+        if let Some(tc) = body.get_mut(key) {
+            tool_choice(tc, key, cfg)?;
+        }
+    }
+
+    if let Some(rf) = body.get_mut("response_format") {
+        let mut text = String::new();
+        response_format(rf, cfg, &mut text)?;
+        ex.push(Stage::RequestPrompt, Some(RESPONSE_FORMAT_ROLE), 0, text);
+    }
+
+    if let Some(md) = body.get("metadata") {
+        match md {
+            Value::Null => {}
+            Value::Object(o)
+                if o.len() <= MAX_METADATA_KEYS && o.values().all(Value::is_string) => {}
+            _ => {
+                return Err(protocol(
+                    "invalid_metadata",
+                    format!("'metadata' must map up to {MAX_METADATA_KEYS} keys to strings."),
+                ))
+            }
+        }
+    }
+    Ok(())
 }
 
+/// All client text of one message: content, name, tool calls, refusal,
+/// reasoning. Validates nested shapes.
+fn message_text(
+    m: &mut Map<String, Value>,
+    role: &str,
+    cfg: &InboundConfig,
+) -> Result<String, Rejection> {
+    let mut text = String::new();
+    match m.get_mut("content") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) => push_line(&mut text, s),
+        Some(Value::Array(parts)) => {
+            for p in parts.iter_mut() {
+                let unsupported = || {
+                    reject(
+                        "unsupported_content",
+                        "unsupported_content_part",
+                        Category::ProtocolViolation,
+                        "Only text content parts are supported.",
+                    )
+                };
+                let Value::Object(po) = p else {
+                    return Err(unsupported());
+                };
+                if po.get("type").and_then(Value::as_str) != Some("text") {
+                    return Err(unsupported());
+                }
+                enforce_keys(po, CONTENT_PART_FIELDS, "content part", cfg)?;
+                match po.get("text") {
+                    Some(Value::String(t)) => push_line(&mut text, t),
+                    _ => return Err(unsupported()),
+                }
+            }
+        }
+        Some(_) => return Err(protocol("invalid_content", "Invalid message content.")),
+    }
+
+    if let Some(name) = opt_str(m, "name", "invalid_name", "messages[].name")? {
+        if name.chars().count() > MAX_NAME_LEN {
+            return Err(protocol("invalid_name", "'messages[].name' is too long."));
+        }
+        push_line(&mut text, name);
+    }
+    opt_str(
+        m,
+        "tool_call_id",
+        "invalid_tool_call_id",
+        "messages[].tool_call_id",
+    )?;
+    for key in ["refusal", "reasoning_content"] {
+        if let Some(s) = opt_str(m, key, "invalid_message", key)? {
+            push_line(&mut text, s);
+        }
+    }
+
+    match m.get_mut("tool_calls") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(calls)) if role == "assistant" && calls.len() <= MAX_TOOLS => {
+            for c in calls.iter_mut() {
+                let c = as_object_mut(c, "invalid_tool_calls", "tool_calls[]")?;
+                enforce_keys(c, TOOL_CALL_FIELDS, "tool_calls[]", cfg)?;
+                opt_str(c, "id", "invalid_tool_calls", "tool_calls[].id")?;
+                if let Some(t) = opt_str(c, "type", "invalid_tool_calls", "tool_calls[].type")? {
+                    if t != "function" {
+                        return Err(protocol(
+                            "invalid_tool_calls",
+                            "'tool_calls[].type' must be \"function\".",
+                        ));
+                    }
+                }
+                let f = c.get_mut("function").ok_or_else(|| {
+                    protocol("invalid_tool_calls", "'tool_calls[].function' is required.")
+                })?;
+                let f = as_object_mut(f, "invalid_tool_calls", "tool_calls[].function")?;
+                function_call_text(f, cfg, &mut text)?;
+            }
+        }
+        Some(_) => {
+            return Err(protocol(
+                "invalid_tool_calls",
+                "'tool_calls' must be an array on assistant messages.",
+            ))
+        }
+    }
+    match m.get_mut("function_call") {
+        None | Some(Value::Null) => {}
+        Some(f) => {
+            let f = as_object_mut(f, "invalid_function_call", "function_call")?;
+            function_call_text(f, cfg, &mut text)?;
+        }
+    }
+    Ok(text)
+}
+
+/// `{name, arguments}` of a tool call.
+fn function_call_text(
+    f: &mut Map<String, Value>,
+    cfg: &InboundConfig,
+    out: &mut String,
+) -> Result<(), Rejection> {
+    enforce_keys(f, FUNCTION_CALL_FIELDS, "function call", cfg)?;
+    push_line(
+        out,
+        req_str(f, "name", "invalid_tool_calls", "function.name")?,
+    );
+    if let Some(a) = opt_str(f, "arguments", "invalid_tool_calls", "function.arguments")? {
+        push_line(out, a);
+    }
+    Ok(())
+}
+
+/// `{name, description?, parameters?, strict?}` of a tool definition.
+fn function_def(
+    f: &mut Map<String, Value>,
+    cfg: &InboundConfig,
+    out: &mut String,
+    names: &mut Vec<String>,
+) -> Result<(), Rejection> {
+    enforce_keys(f, FUNCTION_DEF_FIELDS, "function definition", cfg)?;
+    let name = req_str(f, "name", "invalid_tools", "function.name")?;
+    if name.is_empty() || name.chars().count() > MAX_NAME_LEN {
+        return Err(protocol("invalid_tools", "'function.name' is invalid."));
+    }
+    names.push(name.to_string());
+    push_line(out, name);
+    if let Some(d) = opt_str(f, "description", "invalid_tools", "function.description")? {
+        push_line(out, d);
+    }
+    match f.get("parameters") {
+        None | Some(Value::Null) => {}
+        Some(p @ Value::Object(_)) => collect_strings(p, out),
+        Some(_) => {
+            return Err(protocol(
+                "invalid_tools",
+                "'function.parameters' must be an object.",
+            ))
+        }
+    }
+    match f.get("strict") {
+        None | Some(Value::Null) | Some(Value::Bool(_)) => Ok(()),
+        Some(_) => Err(protocol(
+            "invalid_tools",
+            "'function.strict' must be a boolean.",
+        )),
+    }
+}
+
+fn tool_choice(v: &mut Value, key: &str, cfg: &InboundConfig) -> Result<(), Rejection> {
+    let bad = || protocol("invalid_tool_choice", format!("Invalid '{key}'."));
+    match v {
+        Value::Null => Ok(()),
+        Value::String(s) if matches!(s.as_str(), "none" | "auto" | "required") => Ok(()),
+        Value::Object(o) if key == "function_call" => {
+            enforce_keys(o, TOOL_CHOICE_FN_FIELDS, key, cfg)?;
+            req_str(o, "name", "invalid_tool_choice", "function_call.name").map(|_| ())
+        }
+        Value::Object(o) => {
+            enforce_keys(o, TOOL_CHOICE_FIELDS, key, cfg)?;
+            if o.get("type").and_then(Value::as_str) != Some("function") {
+                return Err(bad());
+            }
+            let f = o.get_mut("function").ok_or_else(bad)?;
+            let f = as_object_mut(f, "invalid_tool_choice", "tool_choice.function")?;
+            enforce_keys(f, TOOL_CHOICE_FN_FIELDS, key, cfg)?;
+            req_str(
+                f,
+                "name",
+                "invalid_tool_choice",
+                "tool_choice.function.name",
+            )
+            .map(|_| ())
+        }
+        _ => Err(bad()),
+    }
+}
+
+fn response_format(v: &mut Value, cfg: &InboundConfig, out: &mut String) -> Result<(), Rejection> {
+    let o = match v {
+        Value::Null => return Ok(()),
+        Value::Object(o) => o,
+        _ => {
+            return Err(protocol(
+                "invalid_response_format",
+                "'response_format' must be an object.",
+            ))
+        }
+    };
+    enforce_keys(o, RESPONSE_FORMAT_FIELDS, "response_format", cfg)?;
+    match opt_str(o, "type", "invalid_response_format", "response_format.type")? {
+        Some("text") | Some("json_object") => {
+            if o.get("json_schema").is_some_and(|v| !v.is_null()) {
+                return Err(protocol(
+                    "invalid_response_format",
+                    "'json_schema' requires type json_schema.",
+                ));
+            }
+            Ok(())
+        }
+        Some("json_schema") => {
+            let js = o
+                .get_mut("json_schema")
+                .ok_or_else(|| protocol("invalid_response_format", "'json_schema' is required."))?;
+            let js = as_object_mut(js, "invalid_response_format", "response_format.json_schema")?;
+            enforce_keys(js, JSON_SCHEMA_FIELDS, "response_format.json_schema", cfg)?;
+            req_str(js, "name", "invalid_response_format", "json_schema.name")?;
+            if js
+                .get("schema")
+                .is_some_and(|s| !(s.is_object() || s.is_null()))
+            {
+                return Err(protocol(
+                    "invalid_response_format",
+                    "'json_schema.schema' must be an object.",
+                ));
+            }
+            collect_strings(&Value::Object(js.clone()), out);
+            Ok(())
+        }
+        _ => Err(protocol(
+            "invalid_response_format",
+            "'response_format.type' must be text, json_object or json_schema.",
+        )),
+    }
+}
+
+/// `prompt` / `input`: a string or a non-empty array of strings. Token-ID
+/// prompts (integer arrays) are always rejected: detectors cannot see
+/// their content (D19).
 fn string_or_strings(body: &Map<String, Value>, key: &str) -> Result<Vec<Segment>, Rejection> {
-    let bad = || Rejection {
-        code: "invalid_request",
-        message: format!("'{key}' must be a string or an array of strings."),
-        category: Category::ProtocolViolation,
-        rule_id: "invalid_input",
+    let bad = || {
+        protocol(
+            "invalid_input",
+            format!("'{key}' must be a string or an array of strings."),
+        )
+    };
+    let token_ids = || {
+        reject(
+            "invalid_request",
+            "token_id_prompt",
+            Category::ProtocolViolation,
+            format!("Token-ID input in '{key}' is not supported; send text."),
+        )
+    };
+    let is_token_ids = |v: &Value| match v {
+        Value::Number(_) => true,
+        Value::Array(a) => !a.is_empty() && a.iter().all(Value::is_number),
+        _ => false,
     };
     let seg = |index, text: &str| Segment {
         stage: Stage::RequestPrompt,
@@ -460,11 +1012,16 @@ fn string_or_strings(body: &Map<String, Value>, key: &str) -> Result<Vec<Segment
     };
     match body.get(key) {
         Some(Value::String(s)) => Ok(vec![seg(0, s)]),
-        Some(Value::Array(items)) if !items.is_empty() => items
-            .iter()
-            .enumerate()
-            .map(|(i, v)| v.as_str().map(|s| seg(i, s)).ok_or_else(bad))
-            .collect(),
+        Some(Value::Array(items)) if !items.is_empty() => {
+            if items.iter().any(is_token_ids) {
+                return Err(token_ids());
+            }
+            items
+                .iter()
+                .enumerate()
+                .map(|(i, v)| v.as_str().map(|s| seg(i, s)).ok_or_else(bad))
+                .collect()
+        }
         _ => Err(bad()),
     }
 }
@@ -559,5 +1116,185 @@ mod tests {
             &cfg()
         )
         .is_err());
+    }
+
+    fn all_text(p: &Prepared) -> String {
+        p.segments
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn tool_calls_tools_name_and_schema_are_extracted() {
+        let p = prepare(
+            Endpoint::ChatCompletions,
+            json!({"model":"m",
+                "messages":[
+                    {"role":"user","content":"hi","name":"NAMEPAYLOAD"},
+                    {"role":"assistant","content":null,"tool_calls":[
+                        {"id":"c1","type":"function","function":{"name":"lookup","arguments":"{\"q\":\"ARGPAYLOAD\"}"}}]},
+                    {"role":"tool","tool_call_id":"c1","content":"TOOLRESULT"}],
+                "tools":[{"type":"function","function":{"name":"lookup","description":"DESCPAYLOAD",
+                    "parameters":{"type":"object","properties":{"q":{"type":"string","description":"PARAMPAYLOAD"}}}}}],
+                "response_format":{"type":"json_schema","json_schema":{"name":"x","description":"RFPAYLOAD","schema":{"type":"object"}}}}),
+            &cfg(),
+        )
+        .unwrap();
+        let text = all_text(&p);
+        for needle in [
+            "NAMEPAYLOAD",
+            "ARGPAYLOAD",
+            "DESCPAYLOAD",
+            "PARAMPAYLOAD",
+            "RFPAYLOAD",
+            "TOOLRESULT",
+        ] {
+            assert!(text.contains(needle), "{needle} not extracted: {text}");
+        }
+        assert_eq!(p.tool_names, vec!["lookup"]);
+        let tool_seg = p
+            .segments
+            .iter()
+            .find(|s| s.text.contains("TOOLRESULT"))
+            .unwrap();
+        assert_eq!(tool_seg.stage, Stage::ToolResult);
+        let arg_seg = p
+            .segments
+            .iter()
+            .find(|s| s.text.contains("ARGPAYLOAD"))
+            .unwrap();
+        assert_eq!(arg_seg.role.as_deref(), Some("assistant"));
+    }
+
+    #[test]
+    fn tools_count_toward_input_tokens() {
+        let mut c = cfg();
+        c.max_input_tokens = 50;
+        let long = "x".repeat(200);
+        let e = prepare(
+            Endpoint::ChatCompletions,
+            json!({"model":"m","messages":[{"role":"user","content":"hi"}],
+                   "tools":[{"type":"function","function":{"name":"f","description":long}}]}),
+            &c,
+        )
+        .unwrap_err();
+        assert_eq!(e.rule_id, "max_input_tokens");
+    }
+
+    #[test]
+    fn nested_shapes_are_strict() {
+        let cases = [
+            json!({"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"a","x":1}]}]}),
+            json!({"model":"m","messages":[{"role":"assistant","tool_calls":[{"id":"1","type":"function","function":{"name":"f","arguments":"{}","extra":1}}]}]}),
+            json!({"model":"m","messages":[{"role":"user","tool_calls":[]}]}),
+            json!({"model":"m","messages":[{"role":"user","content":"a","name":5}]}),
+            json!({"model":"m","messages":[{"role":"user","content":"a"}],"tools":[{"type":"function","function":{"name":"f"},"x":1}]}),
+            json!({"model":"m","messages":[{"role":"user","content":"a"}],"tools":[{"type":"retrieval"}]}),
+            json!({"model":"m","messages":[{"role":"user","content":"a"}],"tools":[{"type":"function","function":{"name":"f","parameters":"x"}}]}),
+            json!({"model":"m","messages":[{"role":"user","content":"a"}],"response_format":{"type":"json_schema","json_schema":{"name":"x","extra":1}}}),
+            json!({"model":"m","messages":[{"role":"user","content":"a"}],"response_format":{"type":"grammar"}}),
+            json!({"model":"m","messages":[{"role":"user","content":"a"}],"stream_options":{"include_usage":true,"x":1}}),
+            json!({"model":"m","messages":[{"role":"user","content":"a"}],"tool_choice":"sometimes"}),
+            json!({"model":"m","messages":[{"role":"user","content":"a"}],"stop":[1]}),
+            json!({"model":"m","messages":[{"role":"user","content":"a"}],"metadata":{"k":{"x":1}}}),
+        ];
+        for body in cases {
+            assert!(
+                prepare(Endpoint::ChatCompletions, body.clone(), &cfg()).is_err(),
+                "accepted: {body}"
+            );
+        }
+        // Valid shapes still pass.
+        prepare(
+            Endpoint::ChatCompletions,
+            json!({"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"a"}]}],
+                   "tool_choice":{"type":"function","function":{"name":"f"}},
+                   "stream_options":{"include_usage":true},"stop":["x"],"metadata":{"a":"b"},
+                   "response_format":{"type":"json_object"}}),
+            &cfg(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn completions_suffix_scanned_and_token_ids_rejected() {
+        let p = prepare(
+            Endpoint::Completions,
+            json!({"model":"m","prompt":"a","suffix":"SUFFIXPAYLOAD"}),
+            &cfg(),
+        )
+        .unwrap();
+        assert!(all_text(&p).contains("SUFFIXPAYLOAD"));
+        for body in [
+            json!({"model":"m","prompt":[1,2,3]}),
+            json!({"model":"m","prompt":[[1,2],[3]]}),
+        ] {
+            let e = prepare(Endpoint::Completions, body, &cfg()).unwrap_err();
+            assert_eq!(e.rule_id, "token_id_prompt");
+        }
+        let e = prepare(
+            Endpoint::Embeddings,
+            json!({"model":"e","input":[[5,6]]}),
+            &cfg(),
+        )
+        .unwrap_err();
+        assert_eq!(e.rule_id, "token_id_prompt");
+    }
+
+    #[test]
+    fn server_owned_fields() {
+        let body = |field: &str| {
+            let mut b = json!({"model":"m","messages":[{"role":"user","content":"hi"}]});
+            b[field] = json!({"x":1});
+            b
+        };
+        for f in [
+            "bootstrap_host",
+            "kv_transfer_params",
+            "chat_template_kwargs",
+            "guided_json",
+            "priority",
+        ] {
+            let e = prepare(Endpoint::ChatCompletions, body(f), &cfg()).unwrap_err();
+            assert_eq!(e.rule_id, "server_owned_field", "{f}");
+            assert!(e.strike);
+        }
+        // Even with unknown_fields: allow, server-owned fields never pass.
+        let mut c = cfg();
+        c.unknown_fields = UnknownFieldsPolicy::Allow;
+        assert!(prepare(Endpoint::ChatCompletions, body("bootstrap_port"), &c).is_err());
+        c.server_owned_action = ServerOwnedAction::Strip;
+        let p = prepare(Endpoint::ChatCompletions, body("bootstrap_port"), &c).unwrap();
+        assert!(!p.body.contains_key("bootstrap_port"));
+        assert_eq!(p.stripped_server_fields, vec!["bootstrap_port"]);
+        // allow_extra admits extra fields.
+        let mut c = cfg();
+        c.params.allow_extra = vec!["ignore_eos".into()];
+        prepare(Endpoint::ChatCompletions, body("ignore_eos"), &c).unwrap();
+    }
+
+    #[test]
+    fn per_key_limits_and_budget() {
+        let limits = Limits::from_config(&cfg()).tighten(Some(100), Some(2));
+        let p = prepare_with(
+            Endpoint::ChatCompletions,
+            json!({"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":500,"n":2}),
+            &cfg(),
+            limits,
+        )
+        .unwrap();
+        assert_eq!(p.body["max_tokens"], 100);
+        assert_eq!(p.max_output_tokens, 200);
+        assert_eq!(p.input_tokens, 1);
+        let e = prepare_with(
+            Endpoint::ChatCompletions,
+            json!({"model":"m","messages":[{"role":"user","content":"hi"}],"n":3}),
+            &cfg(),
+            limits,
+        )
+        .unwrap_err();
+        assert_eq!(e.rule_id, "n_limit");
     }
 }

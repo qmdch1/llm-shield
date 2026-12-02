@@ -17,6 +17,7 @@ pub mod error;
 mod handler;
 mod pipeline;
 pub mod probe;
+mod quota;
 mod ratelimit;
 pub mod request;
 mod response;

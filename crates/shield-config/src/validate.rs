@@ -49,6 +49,29 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
         if k.models.is_empty() {
             e.push(format!("auth key {:?}: models must not be empty", k.id));
         }
+        if k.max_tokens_cap == Some(0) || k.max_n == Some(0) || k.daily_tokens == Some(0) {
+            e.push(format!(
+                "auth key {:?}: max_tokens_cap / max_n / daily_tokens must be > 0",
+                k.id
+            ));
+        }
+    }
+
+    // admin
+    let mut admin_ids = HashSet::new();
+    for t in &cfg.admin.tokens {
+        if t.id.is_empty() {
+            e.push("admin.tokens[].id must not be empty".into());
+        }
+        if !admin_ids.insert(&t.id) {
+            e.push(format!("duplicate admin token id {:?}", t.id));
+        }
+        if t.sha256.len() != 64 || !t.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+            e.push(format!(
+                "admin token {:?}: sha256 must be 64 hex chars",
+                t.id
+            ));
+        }
     }
 
     // inbound
@@ -72,6 +95,19 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     if ib.rate_limit.per_key_rpm == 0 || ib.rate_limit.per_ip_rpm == 0 {
         e.push("inbound.rate_limit values must be > 0".into());
     }
+    if ib.rate_limit.ipv6_prefix == 0 || ib.rate_limit.ipv6_prefix > 128 {
+        e.push("inbound.rate_limit.ipv6_prefix must be in 1..=128".into());
+    }
+    for f in &ib.params.allow_extra {
+        if field_matches(&ib.server_owned_fields, f) {
+            e.push(format!(
+                "inbound.params.allow_extra: {f:?} is a server-owned field; remove it from inbound.server_owned_fields first"
+            ));
+        }
+    }
+    if ib.quota.per_key_daily_tokens == Some(0) {
+        e.push("inbound.quota.per_key_daily_tokens must be > 0".into());
+    }
     if ib.rate_limit.burst == Some(0) {
         e.push("inbound.rate_limit.burst must be > 0".into());
     }
@@ -91,8 +127,14 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     if ib.http.max_header_bytes < 8192 {
         e.push("inbound.http.max_header_bytes must be >= 8192".into());
     }
-    if ib.http.max_concurrent_requests == 0 {
-        e.push("inbound.http.max_concurrent_requests must be > 0".into());
+    if ib.http.max_concurrent_requests == 0
+        || ib.http.max_connections_per_ip == 0
+        || ib.http.max_inflight_per_client == 0
+    {
+        e.push(
+            "inbound.http.max_concurrent_requests / max_connections_per_ip / max_inflight_per_client must be > 0"
+                .into(),
+        );
     }
     for (name, d) in &ib.detectors {
         if !(d.weight.is_finite() && d.weight >= 0.0) {
@@ -114,6 +156,116 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
             e.push(format!("notify target url must be http(s): {:?}", t.url));
         }
     }
+    if let Some(u) = &cfg.notify.admin_base_url {
+        if !(u.starts_with("https://") || u.starts_with("http://")) {
+            e.push(format!("notify.admin_base_url must be http(s): {u:?}"));
+        }
+    }
+
+    // history
+    if cfg.history.queue_size == 0 {
+        e.push("history.queue_size must be > 0".into());
+    }
 
     e
+}
+
+/// Non-fatal findings: insecure-but-legal settings and configured keys
+/// that are not implemented yet.
+pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
+    let mut w = Vec::new();
+    let ib = &cfg.inbound;
+
+    if ib.client_system_role == SystemRolePolicy::Allow {
+        w.push(
+            "inbound.client_system_role is allow: client-supplied system/developer messages are \
+             forwarded and get a lower injection score; prefer reject or replace"
+                .into(),
+        );
+    }
+    if let Some(admin) = cfg.listen.admin {
+        if !admin.ip().is_loopback() {
+            w.push(format!(
+                "listen.admin {admin} is not a loopback address; expose the admin API only on \
+                 localhost or a management network (D83)"
+            ));
+        }
+    }
+    if let Some(host) = url_host(&cfg.upstream.url) {
+        if !is_loopback_host(&host) {
+            w.push(format!(
+                "upstream.url host {host:?} is not loopback; make sure the model server is \
+                 reachable only through Shield (D11)"
+            ));
+        }
+    }
+    if cfg.listen.egress.is_some() || !is_default(&cfg.egress, &EgressConfig::default()) {
+        w.push(
+            "listen.egress / egress.* are configured but the egress forward proxy is not \
+             implemented yet; these settings have no effect"
+                .into(),
+        );
+    }
+    if cfg.auto_block.kernel_drop.enabled {
+        w.push("auto_block.kernel_drop is not implemented yet; the setting has no effect".into());
+    }
+    if cfg.history.driver == HistoryDriver::Postgres {
+        w.push("history.driver postgres is not implemented yet".into());
+    }
+    if !matches!(&cfg.tls, Some(t) if t.enabled) {
+        w.push("TLS is disabled; API keys and prompts travel in plaintext".into());
+    }
+    if !cfg.response_dlp.enabled {
+        w.push("response_dlp.enabled is false: responses are not inspected".into());
+    }
+    if ib.unknown_fields == UnknownFieldsPolicy::Allow {
+        w.push("inbound.unknown_fields is allow: unvalidated fields reach the backend".into());
+    }
+    w
+}
+
+fn is_default<T: serde::Serialize>(a: &T, b: &T) -> bool {
+    serde_yaml::to_value(a).ok() == serde_yaml::to_value(b).ok()
+}
+
+/// Host part of an http(s) URL (brackets removed for IPv6).
+fn url_host(url: &str) -> Option<String> {
+    let rest = url.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        v6.split(']').next()?
+    } else {
+        authority.split(':').next()?
+    };
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosts() {
+        assert_eq!(
+            url_host("http://127.0.0.1:8000/v1").as_deref(),
+            Some("127.0.0.1")
+        );
+        assert_eq!(
+            url_host("https://u:p@Model.corp/x").as_deref(),
+            Some("model.corp")
+        );
+        assert_eq!(url_host("http://[::1]:80").as_deref(), Some("::1"));
+        assert!(is_loopback_host("::1"));
+        assert!(is_loopback_host("localhost"));
+        assert!(!is_loopback_host("10.0.0.2"));
+    }
 }
