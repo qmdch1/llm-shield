@@ -27,22 +27,6 @@
 
 모든 차단 이벤트는 History DB(SHA-256 해시 체인)에 먼저 기록되고, outbox를 거쳐 HMAC 서명된 webhook으로 등록된 host에 전달됩니다.
 
-<details>
-<summary>텍스트 구조도</summary>
-
-```
- Client ──TLS──▶ Ingress ─▶ Auth ─▶ RateLimit ─▶ Normalize ─▶ Inbound Detectors ─▶ Policy
-                                                                                      │
- Client ◀── Response DLP ◀── Stream Inspector ◀── Upstream client ◀───────────────────┘──▶ LLM 서버
-                                                                                             │
-             Egress Proxy (default-deny, 요청 컨텍스트 바인딩) ◀── LLM 서버의 모든 외부 통신 ─┘
-             Event Bus ─▶ History DB (해시 체인) ─▶ Webhook Notifier ─▶ 등록된 host들
-```
-
-</details>
-
-> 애니메이션은 `python3 scripts/gen_flow_svg.py`로 다시 생성합니다.
-
 ## 문서
 
 | 문서 | 내용 |
