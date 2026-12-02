@@ -1,19 +1,108 @@
 //! Response inspection helpers shared by the JSON and SSE paths.
+//!
+//! Every text-bearing field of a choice is inspected, not only `content`:
+//! `reasoning_content`, `reasoning`, `refusal`, legacy `function_call` and
+//! each `tool_calls[i]`. Each streamed field gets its own [`InspectorChain`]
+//! (per choice, and per tool-call index for arguments) so hold-back buffers
+//! of different fields never mix and a pattern split across deltas of the
+//! same field is still seen whole.
+//!
+//! Short identifier-like fields (`function.name`, tool-call `id`) are not
+//! held back: the accumulated value is re-inspected as a whole each time a
+//! fragment arrives, and any finding that would redact or block it blocks
+//! the response (a rewritten function name is never legitimate).
+//!
+//! Fields outside a conservative allowlist are dropped from the top-level
+//! object, from choices and from `delta`/`message`, so text cannot ride in
+//! uninspected extension fields.
+//!
+//! `logprobs` carry the generated tokens (and top alternatives) as plain
+//! strings, which would bypass DLP. They are dropped entirely whenever
+//! `strip_response_logprobs` is set *or* any response inspector is
+//! registered. Redacting token strings in place is not attempted: tokens
+//! split secrets arbitrarily, so a per-token scan cannot be made sound.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use shield_core::{
-    severity_for, Action, EventKind, Finding, InspectCtx, InspectorChain, ResponseInspectorFactory,
-    SecurityEvent, Stage,
+    severity_for, Action, Category, EventKind, Finding, InspectCtx, InspectorChain,
+    ResponseInspectorFactory, SecurityEvent, Stage,
 };
 
 use crate::error::RESPONSE_BLOCKED_MESSAGE;
 use crate::request::Endpoint;
 use crate::state::AppState;
 
-/// Inspector chain for one choice index, plus bookkeeping to detect redaction.
+/// Upper bound for an accumulated identifier field (tool name / call id).
+const MAX_IDENT_BYTES: usize = 4096;
+
+const TOP_LEVEL_KEYS: &[&str] = &[
+    "id",
+    "object",
+    "created",
+    "model",
+    "system_fingerprint",
+    "choices",
+    "usage",
+    "service_tier",
+];
+const CHAT_STREAM_CHOICE_KEYS: &[&str] =
+    &["index", "delta", "finish_reason", "logprobs", "stop_reason"];
+const CHAT_CHOICE_KEYS: &[&str] = &[
+    "index",
+    "message",
+    "finish_reason",
+    "logprobs",
+    "stop_reason",
+];
+const COMPLETION_CHOICE_KEYS: &[&str] =
+    &["index", "text", "finish_reason", "logprobs", "stop_reason"];
+/// Allowed keys of a chat `delta` (stream) or `message` (non-stream).
+const MESSAGE_KEYS: &[&str] = &[
+    "role",
+    "content",
+    "tool_calls",
+    "function_call",
+    "refusal",
+    "reasoning",
+    "reasoning_content",
+];
+/// Free-text fields of a chat message that are inspected with hold-back.
+pub(crate) const TEXT_FIELDS: &[(&str, FieldKey)] = &[
+    ("content", FieldKey::Content),
+    ("reasoning_content", FieldKey::ReasoningContent),
+    ("reasoning", FieldKey::Reasoning),
+    ("refusal", FieldKey::Refusal),
+];
+const ROLES: &[&str] = &["assistant", "tool", "user", "system", "developer"];
+
+/// A free-text field of one choice, inspected by its own chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum FieldKey {
+    Content,
+    ReasoningContent,
+    Reasoning,
+    Refusal,
+    FunctionCallArgs,
+    ToolArgs(u64),
+}
+
+/// An identifier-like field, re-inspected whole on every fragment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum IdentKey {
+    FunctionCallName,
+    ToolName(u64),
+    ToolId(u64),
+}
+
+/// The response must be blocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Blocked;
+
+/// Inspector chain for one field of one choice, plus bookkeeping to detect
+/// redaction.
 pub(crate) struct ChoiceInspect {
     chain: InspectorChain,
     input: String,
@@ -29,10 +118,6 @@ impl ChoiceInspect {
             output: String::new(),
             finished: false,
         }
-    }
-
-    pub fn is_passthrough(&self) -> bool {
-        self.chain.is_empty()
     }
 
     fn redacted(&self) -> bool {
@@ -86,6 +171,314 @@ impl ChoiceInspect {
     }
 }
 
+/// All inspection state of one choice: one chain per free-text field and the
+/// accumulated identifier fields.
+pub(crate) struct ChoiceState {
+    factories: Vec<Arc<dyn ResponseInspectorFactory>>,
+    ctx: InspectCtx,
+    passthrough: bool,
+    fields: BTreeMap<FieldKey, ChoiceInspect>,
+    idents: BTreeMap<IdentKey, String>,
+    /// Identifier keys whose shadow-mode findings were already recorded.
+    ident_reported: Vec<IdentKey>,
+    pub finished: bool,
+}
+
+impl ChoiceState {
+    pub fn new(factories: &[Arc<dyn ResponseInspectorFactory>], ctx: &InspectCtx) -> Self {
+        let passthrough = InspectorChain::from_factories(factories, ctx).is_empty();
+        Self {
+            factories: factories.to_vec(),
+            ctx: ctx.clone(),
+            passthrough,
+            fields: BTreeMap::new(),
+            idents: BTreeMap::new(),
+            ident_reported: Vec::new(),
+            finished: false,
+        }
+    }
+
+    pub fn is_passthrough(&self) -> bool {
+        self.passthrough
+    }
+
+    pub fn redacted(&self) -> bool {
+        self.fields.values().any(ChoiceInspect::redacted)
+    }
+
+    /// Feeds a fragment of a free-text field; returns the text to emit now.
+    pub fn feed(
+        &mut self,
+        key: FieldKey,
+        text: &str,
+        shadow: bool,
+        tracker: &mut ResponseTracker,
+    ) -> Result<String, Blocked> {
+        let ci = self
+            .fields
+            .entry(key)
+            .or_insert_with(|| ChoiceInspect::new(&self.factories, &self.ctx));
+        if ci.finished {
+            // Data after the field was flushed: it could complete a pattern
+            // whose prefix was already released, so fail closed.
+            protocol_finding(tracker, "response_data_after_finish");
+            return if shadow {
+                Ok(text.to_string())
+            } else {
+                Err(Blocked)
+            };
+        }
+        let (out, block) = ci.feed(text, shadow, tracker);
+        if block {
+            Err(Blocked)
+        } else {
+            Ok(out)
+        }
+    }
+
+    /// Inspects a complete field value (non-streaming) with a fresh chain.
+    pub fn whole(
+        &mut self,
+        key: FieldKey,
+        text: &str,
+        shadow: bool,
+        tracker: &mut ResponseTracker,
+    ) -> Result<String, Blocked> {
+        let mut out = self.feed(key, text, shadow, tracker)?;
+        let ci = self.fields.get_mut(&key).expect("created by feed");
+        let (rest, block) = ci.finish(shadow, tracker);
+        if block {
+            return Err(Blocked);
+        }
+        out.push_str(&rest);
+        Ok(out)
+    }
+
+    /// Appends a fragment to an identifier field and re-inspects the whole
+    /// accumulated value. Any redaction or block blocks the response; the
+    /// fragment itself is emitted unchanged.
+    pub fn ident(
+        &mut self,
+        key: IdentKey,
+        fragment: &str,
+        shadow: bool,
+        tracker: &mut ResponseTracker,
+    ) -> Result<(), Blocked> {
+        let acc = self.idents.entry(key).or_default();
+        acc.push_str(fragment);
+        if acc.len() > MAX_IDENT_BYTES {
+            protocol_finding(tracker, "response_identifier_too_long");
+            return if shadow { Ok(()) } else { Err(Blocked) };
+        }
+        let acc = acc.clone();
+        let mut chain = InspectorChain::from_factories(&self.factories, &self.ctx);
+        let mut o = chain.feed(&acc);
+        let mut emitted = std::mem::take(&mut o.emit_text);
+        let mut findings = o.findings;
+        let mut block = o.block;
+        if !block {
+            let f = chain.finish();
+            emitted.push_str(&f.emit_text);
+            findings.extend(f.findings);
+            block = f.block;
+        }
+        if !block && emitted == acc {
+            // Clean (or alert-only): keep alert findings once.
+            if !findings.is_empty() && !self.ident_reported.contains(&key) {
+                self.ident_reported.push(key);
+                tracker.findings.extend(findings);
+            }
+            return Ok(());
+        }
+        if shadow {
+            if !self.ident_reported.contains(&key) {
+                self.ident_reported.push(key);
+                tracker.findings.extend(findings);
+                tracker.blocked = true;
+            }
+            return Ok(());
+        }
+        tracker.findings.extend(findings);
+        Err(Blocked)
+    }
+
+    /// Flushes every unfinished field; returns the released text per field.
+    pub fn finish_all(
+        &mut self,
+        shadow: bool,
+        tracker: &mut ResponseTracker,
+    ) -> Result<Vec<(FieldKey, String)>, Blocked> {
+        self.finished = true;
+        let mut out = Vec::new();
+        for (key, ci) in self.fields.iter_mut() {
+            if ci.finished {
+                continue;
+            }
+            let (text, block) = ci.finish(shadow, tracker);
+            if block {
+                return Err(Blocked);
+            }
+            if !text.is_empty() {
+                out.push((*key, text));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Records a proxy-side protocol finding (the response is treated as blocked).
+fn protocol_finding(tracker: &mut ResponseTracker, rule: &str) {
+    tracker.findings.push(Finding::deterministic(
+        "shield.proxy",
+        rule.to_string(),
+        Category::ProtocolViolation,
+    ));
+    tracker.blocked = true;
+}
+
+// ------------------------------------------------------------- sanitizing
+
+fn retain_keys(m: &mut Map<String, Value>, allowed: &[&str]) {
+    m.retain(|k, _| allowed.contains(&k.as_str()));
+}
+
+/// Keeps only numeric leaves (and objects of them) in `usage`.
+fn sanitize_numeric(v: &mut Value) -> bool {
+    match v {
+        Value::Number(_) | Value::Null => true,
+        Value::Object(m) => {
+            m.retain(|_, x| sanitize_numeric(x));
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Drops non-allowlisted top-level fields of a completion or chunk.
+pub(crate) fn sanitize_top_level(obj: &mut Map<String, Value>) {
+    retain_keys(obj, TOP_LEVEL_KEYS);
+    if let Some(u) = obj.get_mut("usage") {
+        if !sanitize_numeric(u) {
+            obj.remove("usage");
+        }
+    }
+    if !obj.get("choices").map_or(true, Value::is_array) {
+        obj.remove("choices");
+    }
+}
+
+/// Drops non-allowlisted choice fields and normalizes scalar ones.
+pub(crate) fn sanitize_choice(
+    c: &mut Map<String, Value>,
+    endpoint: Endpoint,
+    stream: bool,
+    drop_logprobs: bool,
+) {
+    let allowed = match (endpoint, stream) {
+        (Endpoint::Completions, _) => COMPLETION_CHOICE_KEYS,
+        (_, true) => CHAT_STREAM_CHOICE_KEYS,
+        (_, false) => CHAT_CHOICE_KEYS,
+    };
+    retain_keys(c, allowed);
+    if drop_logprobs {
+        c.remove("logprobs");
+    }
+    if !c.get("index").map_or(true, Value::is_u64) {
+        c.remove("index");
+    }
+    // vLLM `stop_reason` may echo a stop string; keep token ids only.
+    if !c
+        .get("stop_reason")
+        .map_or(true, |v| v.is_null() || v.is_number())
+    {
+        c.remove("stop_reason");
+    }
+    let finish_ok = c.get("finish_reason").map_or(true, |v| match v {
+        Value::Null => true,
+        Value::String(s) => s.len() <= 32 && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+        _ => false,
+    });
+    if !finish_ok {
+        c.insert("finish_reason".into(), Value::from("stop"));
+    }
+}
+
+/// Drops non-allowlisted keys of a chat `delta`/`message` and of its nested
+/// `function_call` / `tool_calls` objects; removes wrongly typed values.
+pub(crate) fn sanitize_message(m: &mut Map<String, Value>) {
+    retain_keys(m, MESSAGE_KEYS);
+    if !m
+        .get("role")
+        .map_or(true, |r| r.as_str().is_some_and(|r| ROLES.contains(&r)))
+    {
+        m.remove("role");
+    }
+    for (name, _) in TEXT_FIELDS {
+        if !m.get(*name).map_or(true, |v| v.is_string() || v.is_null()) {
+            m.remove(*name);
+        }
+    }
+    match m.get_mut("function_call") {
+        Some(Value::Object(f)) => sanitize_function(f),
+        Some(Value::Null) | None => {}
+        Some(_) => {
+            m.remove("function_call");
+        }
+    }
+    match m.get_mut("tool_calls") {
+        Some(Value::Array(calls)) => {
+            calls.retain_mut(|tc| {
+                let Value::Object(t) = tc else { return false };
+                retain_keys(t, &["index", "id", "type", "function"]);
+                if !t.get("index").map_or(true, Value::is_u64) {
+                    t.remove("index");
+                }
+                if !t.get("id").map_or(true, Value::is_string) {
+                    t.remove("id");
+                }
+                if t.get("type").is_some_and(|v| v != "function") {
+                    t.remove("type");
+                }
+                match t.get_mut("function") {
+                    Some(Value::Object(f)) => sanitize_function(f),
+                    None => {}
+                    Some(_) => {
+                        t.remove("function");
+                    }
+                }
+                true
+            });
+        }
+        Some(Value::Null) | None => {}
+        Some(_) => {
+            m.remove("tool_calls");
+        }
+    }
+}
+
+fn sanitize_function(f: &mut Map<String, Value>) {
+    retain_keys(f, &["name", "arguments"]);
+    if !f.get("name").map_or(true, Value::is_string) {
+        f.remove("name");
+    }
+    match f.get("arguments") {
+        None | Some(Value::String(_)) => {}
+        // Some servers emit arguments as a JSON object; the spec says string.
+        Some(other) => {
+            let s = other.to_string();
+            f.insert("arguments".into(), Value::String(s));
+        }
+    }
+}
+
+/// Whether `logprobs` must be removed from responses (see module docs).
+pub(crate) fn drop_logprobs(state: &AppState) -> bool {
+    state.config().inbound.params.strip_response_logprobs
+        || !state.registry().response_inspectors.is_empty()
+}
+
+// ------------------------------------------------------------- tracker
+
 #[derive(Debug, Default)]
 pub(crate) struct ResponseTracker {
     pub findings: Vec<Finding>,
@@ -94,17 +487,14 @@ pub(crate) struct ResponseTracker {
 }
 
 impl ResponseTracker {
-    /// Builds the response event once (if anything was found).
-    pub fn take_event(
-        &mut self,
-        ctx: &InspectCtx,
-        choices: &BTreeMap<u64, ChoiceInspect>,
-    ) -> Option<SecurityEvent> {
+    /// Builds the response event once (if anything was found). `redacted`
+    /// tells whether any inspected text was rewritten.
+    pub fn take_event(&mut self, ctx: &InspectCtx, redacted: bool) -> Option<SecurityEvent> {
         if self.published || self.findings.is_empty() {
             return None;
         }
         self.published = true;
-        let redacted = !ctx.shadow && choices.values().any(ChoiceInspect::redacted);
+        let redacted = !ctx.shadow && redacted;
         let (kind, action) = if self.blocked {
             (
                 EventKind::ResponseBlocked,
@@ -138,6 +528,48 @@ impl ResponseTracker {
     }
 }
 
+// ------------------------------------------------------------- non-stream
+
+/// Inspects every text field of a non-streamed chat message in place.
+fn inspect_message(
+    st: &mut ChoiceState,
+    m: &mut Map<String, Value>,
+    shadow: bool,
+    tracker: &mut ResponseTracker,
+) -> Result<(), Blocked> {
+    for (name, key) in TEXT_FIELDS {
+        if let Some(Value::String(s)) = m.get_mut(*name) {
+            *s = st.whole(*key, s, shadow, tracker)?;
+        }
+    }
+    if let Some(Value::Object(f)) = m.get_mut("function_call") {
+        if let Some(Value::String(n)) = f.get("name") {
+            st.ident(IdentKey::FunctionCallName, n, shadow, tracker)?;
+        }
+        if let Some(Value::String(a)) = f.get_mut("arguments") {
+            *a = st.whole(FieldKey::FunctionCallArgs, a, shadow, tracker)?;
+        }
+    }
+    if let Some(Value::Array(calls)) = m.get_mut("tool_calls") {
+        for (pos, tc) in calls.iter_mut().enumerate() {
+            let Value::Object(t) = tc else { continue };
+            let i = pos as u64;
+            if let Some(Value::String(id)) = t.get("id") {
+                st.ident(IdentKey::ToolId(i), id, shadow, tracker)?;
+            }
+            if let Some(Value::Object(f)) = t.get_mut("function") {
+                if let Some(Value::String(n)) = f.get("name") {
+                    st.ident(IdentKey::ToolName(i), n, shadow, tracker)?;
+                }
+                if let Some(Value::String(a)) = f.get_mut("arguments") {
+                    *a = st.whole(FieldKey::ToolArgs(i), a, shadow, tracker)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Inspects a non-streaming completion body in place.
 pub(crate) async fn inspect_json_response(
     state: &AppState,
@@ -145,57 +577,79 @@ pub(crate) async fn inspect_json_response(
     ctx: &InspectCtx,
     body: &mut Value,
 ) {
-    let strip = state.config().inbound.params.strip_response_logprobs;
+    let drop_lp = drop_logprobs(state);
     let factories = &state.registry().response_inspectors;
     let ctx = ctx.with_stage(Stage::ResponseFinal);
     let mut tracker = ResponseTracker::default();
-    let mut inspected = BTreeMap::new();
+    let mut redacted = false;
 
-    let Some(choices) = body.get_mut("choices").and_then(Value::as_array_mut) else {
+    let Some(obj) = body.as_object_mut() else {
         return;
     };
+    sanitize_top_level(obj);
+    let Some(choices) = obj.get_mut("choices").and_then(Value::as_array_mut) else {
+        return;
+    };
+    choices.retain(Value::is_object);
     for (pos, choice) in choices.iter_mut().enumerate() {
         let Some(c) = choice.as_object_mut() else {
             continue;
         };
-        if strip {
-            c.remove("logprobs");
+        sanitize_choice(c, endpoint, false, drop_lp);
+        if endpoint != Endpoint::Completions {
+            match c.get_mut("message") {
+                Some(Value::Object(m)) => sanitize_message(m),
+                Some(_) => {
+                    c.remove("message");
+                }
+                None => {}
+            }
+        } else if !c.get("text").map_or(true, Value::is_string) {
+            c.remove("text");
         }
         if factories.is_empty() {
             continue;
         }
         let index = c.get("index").and_then(Value::as_u64).unwrap_or(pos as u64);
-        let slot = match endpoint {
-            Endpoint::Completions => c.get_mut("text"),
-            _ => c.get_mut("message").and_then(|m| m.get_mut("content")),
-        };
-        let Some(Value::String(text)) = slot else {
-            continue;
-        };
-
         let mut cctx = ctx.clone();
         cctx.message_index = Some(index as usize);
-        let mut ci = ChoiceInspect::new(factories, &cctx);
-        if ci.is_passthrough() {
+        let mut st = ChoiceState::new(factories, &cctx);
+        if st.is_passthrough() {
             continue;
         }
-        let (mut out, mut block) = ci.feed(text, ctx.shadow, &mut tracker);
-        if !block {
-            let (rest, b) = ci.finish(ctx.shadow, &mut tracker);
-            out.push_str(&rest);
-            block = b;
-        }
-        if block {
+        let res = match endpoint {
+            Endpoint::Completions => match c.get_mut("text") {
+                Some(Value::String(t)) => st
+                    .whole(FieldKey::Content, t, ctx.shadow, &mut tracker)
+                    .map(|out| *t = out),
+                _ => Ok(()),
+            },
+            _ => match c.get_mut("message") {
+                Some(Value::Object(m)) => inspect_message(&mut st, m, ctx.shadow, &mut tracker),
+                _ => Ok(()),
+            },
+        };
+        if res.is_err() {
             tracker.blocked = true;
-            *text = RESPONSE_BLOCKED_MESSAGE.to_string();
+            match endpoint {
+                Endpoint::Completions => {
+                    c.insert("text".into(), Value::from(RESPONSE_BLOCKED_MESSAGE));
+                }
+                _ => {
+                    // Replace the whole message: tool calls, reasoning etc.
+                    // of a blocked choice must not leak either.
+                    let mut m = Map::new();
+                    m.insert("role".into(), Value::from("assistant"));
+                    m.insert("content".into(), Value::from(RESPONSE_BLOCKED_MESSAGE));
+                    c.insert("message".into(), Value::Object(m));
+                }
+            }
             c.insert("finish_reason".into(), Value::from("content_filter"));
-        } else if !ctx.shadow {
-            *text = out;
         }
-        inspected.insert(index, ci);
+        redacted |= st.redacted();
     }
 
-    if let Some(ev) = tracker.take_event(&ctx, &inspected) {
+    if let Some(ev) = tracker.take_event(&ctx, redacted) {
         state.registry().publish(&ev).await;
     }
 }
