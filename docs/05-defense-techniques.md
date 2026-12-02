@@ -179,7 +179,7 @@
 
 ## L. 신규 공격 대응 (카탈로그 기반 추가)
 
-공격 카탈로그([`catalog/attacks.jsonl`](../catalog/attacks.jsonl))의 1,135개 기법을 위 A~K의 88개 기법에 매핑했을 때, 어디에도 걸리지 않는 기법이 46개 남았습니다. 이 중 프록시에서 현실적으로 막을 수 있는 41개를 대상으로 아래 31개 기법(#89~#119)을 추가했습니다. 같은 기법이 여러 공격에 걸리기 때문에, 신규 기법이 매핑된 공격은 중복을 빼고 379개입니다.
+공격 카탈로그([`catalog/attacks.jsonl`](../catalog/attacks.jsonl))의 1,135개 기법(2026-12 이후 1,138개)을 위 A~K의 88개 기법에 매핑했을 때, 어디에도 걸리지 않는 기법이 46개 남았습니다. 이 중 프록시에서 현실적으로 막을 수 있는 41개를 대상으로 아래 31개 기법(#89~#119)을 추가했습니다. 같은 기법이 여러 공격에 걸리기 때문에, 신규 기법이 매핑된 공격은 중복을 빼고 379개입니다.
 
 | # | 기법 | 막는 공격 | 방식 | 단계 |
 |---|---|---|---|---|
@@ -222,3 +222,55 @@
 - #96, #97, #99~#101, #116, #118은 확률적 탐지를 포함하므로 shadow mode로 오탐률을 먼저 측정합니다.
 - 이 기법들은 공개 사례(OWASP Agentic Top 10, MCP 보안 분석, HTTP desync 연구 등)를 프록시 위치에 맞춰 조합한 것으로, 성숙도는 위 표의 3등급(기존 개념을 이 프록시에 맞게 조합)에 해당합니다.
 - 그래도 남는 공격 5개는 프록시로 막을 수 없는 것으로 보고 [`catalog/coverage.md`](../catalog/coverage.md)에 이유와 함께 기록했습니다.
+
+## M. 2026-12 보강 (조사 결과 반영)
+
+새 번호는 만들지 않고 기존 기법의 규칙을 구체화했습니다. 단계와 방식(결정적·확률적)은 위 표 그대로입니다. 대응하는 카탈로그 항목은 `image-format-confusion-eps-ghostscript`, `multimodal-decode-resource-bomb`, `client-supplied-serving-control-fields`입니다.
+
+| # | 보강 내용 | 근거 |
+|---|---|---|
+| 9 | 경로마다 deny-by-default. 라우트는 스키마, 파라미터 정책, 텍스트 추출기가 모두 묶여 있을 때만 허용합니다. `/v1/responses`, `/v1/messages`, `/anthropic/*`, `/v1/chat/completions/render`, `/tokenize`, `/detokenize`, `/pooling`, `/rerank`에도 `chat_template`·`chat_template_kwargs`, 토큰 ID 입력, `max_tokens`, `n`, structured output, 미디어 규칙을 chat completions와 똑같이 적용합니다(동등성 표). `/inference/v1/*` 같은 분리 서빙·내부 경로는 기본 차단합니다. 허용한 라우트에 스키마가 없으면 시작 시 실패합니다(설정 lint). | CVE-2026-115918 (GHSA-x567-49g5-p4cf), GHSA-3mqx-f33v-vgp9, CVE-2026-43632 |
+| 19 | 서버만 설정하는 백엔드 필드 목록을 두고 항상 제거하거나 덮어씁니다(클라이언트 허용 설정 불가). 예: SGLang `bootstrap_host`·`bootstrap_port`·`bootstrap_room`, vLLM `features.kwargs_data`·`kv_transfer_params`, `data_parallel_rank`, `priority`, `cache_salt`, `lora_path`. 클라이언트가 보내면 로그를 남기고 strike를 줍니다. 또 `prompt`·`input`은 문자열 또는 문자열 배열만 받고 정수(토큰 ID) 배열은 기본 거부합니다. 운영자가 허용하면 프록시에서 모델 토크나이저로 `0 <= id < vocab_size`를 확인하고, 디토크나이즈한 텍스트에 일반 탐지를 돌리며, 선택적으로 정규 토큰화와 다르면 거부합니다. | CVE-2026-112267 (GHSA-mg89-3m78-qwqg), CVE-2026-115912 (GHSA-6757-hggm-hp2w), GHSA-q97c-p368-75c4, CVE-2026-115916, arXiv 2503.02174 |
+| 25 | 이미지 파트(data: URL, 업로드 바이트)는 선언한 MIME을 믿지 않고 magic byte로 판별합니다. PNG·JPEG·WebP·GIF만 허용(설정 가능)하고, 판별 결과가 허용 목록 밖이거나 선언 MIME과 다르면 거부합니다. EPS·PostScript(`%!PS`, `0xC5D0D3C6`), PDF, SVG·XML, TIFF는 무조건 거부합니다. 디코드 후 비용도 제한합니다. 컨테이너 헤더만 파싱해(전체 디코드 없이) 오디오 길이·샘플레이트, 이미지 픽셀 수(w*h), 비디오 길이·프레임 수와 내장 오디오 트랙 유무, 압축비(디코드 추정치 / 바이트), 요청당 미디어 개수를 키별로 제한하고, 헤더가 한도 초과이거나 파싱 안 되면 거부합니다. 이 비용은 #69 사전 비용 산정에 합산합니다. | CVE-2026-115915 (GHSA-h3rc-j82p-2c3h, CVE-2024-29510, CVE-2026-59203), CVE-2026-90554 (GHSA-936p-m5pv-vvjf), CVE-2026-115913 (GHSA-8397-8qf6-f2gm) |
+| 57 (+58·59·61·98) | 응답 DLP와 입력 탐지가 `content`만 보면 우회됩니다. 경로마다 텍스트 추출기를 정의해 모든 텍스트 필드를 양방향으로 검사합니다. 입력: `messages[].content`, `name`, `reasoning`·`reasoning_content`, `tool_calls[].function.arguments`, `tools[].function.{description,parameters}` 문자열, `response_format`·`json_schema`·`structured_outputs`의 문자열(enum·const·pattern·description), `stop`. 출력(비스트리밍과 SSE delta): `content`, `reasoning`·`reasoning_content`, `tool_calls` 인자(delta를 누적), `refusal`, Responses API `output[].content[].text`, `logprobs` 토큰. 이 필드 모두에 #57·#58·#59·#61과 #98 홀드백을 적용하고, 검사할 수 없는 필드는 제거하거나 fail-closed로 막습니다. | arXiv 2506.15674 (Leaky Thoughts), arXiv 2503.24191, vLLM reasoning outputs 문서 |
+
+#25는 magic byte 검사와 디코드 비용 제한이 결정적이고 구현이 작으므로 멀티모달을 허용하는 배포라면 단계(2)보다 먼저 넣는 것을 권합니다.
+
+## N. 구현 점검 (2026-12)
+
+MVP(M) 방어 60개를 코드와 대조한 결과는 구현 35개, 부분 구현 21개, 미구현 4개였습니다. 부족한 항목은 모두 보완 작업 중이며, 완료 전까지는 아래 상태를 전제로 배포를 판단하세요.
+
+**미구현 (4)**
+
+| # | 상태 |
+|---|---|
+| 3 | IP/CIDR allow/deny 설정 항목이 없고 자동 차단 목록만 있음 |
+| 4 | IP별 동시 연결 상한 없음 |
+| 68 | 일/월 토큰 쿼터 설정은 파싱만 하고 어디에서도 읽지 않음 (설정해도 효과 없음) |
+| 81 | 업스트림 응답의 request-id 일치 검사 없음 |
+
+**부분 구현 (21)**
+
+| # | 빠진 부분 |
+|---|---|
+| 5 | 최소 전송률 검사, HTTP/2 헤더·idle 타임아웃 없음. 느린 POST가 본문 읽기 전에 동시성 permit을 차지함 |
+| 7 | Rapid Reset 방어가 h2 crate 기본값뿐이고 설정·측정·알림 없음 |
+| 11 | 업스트림이 loopback이 아니어도 검증·경고 없음 |
+| 16 | 키별이 아닌 전역 파라미터 정책뿐 (logprobs, n, max_tokens) |
+| 17 | 런타임 폐기 경로 없음 (핫 리로드, 관리 API의 키 차단 없음) |
+| 19 | 최상위 필드·메시지 키만 검증. `tools[]`, `response_format`, content part, `tool_calls[]`, `stream_options` 중첩 객체는 미검증 |
+| 23 | `content`만 검사. `tool_calls` 인자, `tools` 설명·파라미터, `name`, completions `suffix`는 미검사 |
+| 24 | `stop`, `response_format.json_schema`, `tools`·`tool_choice` 무제한 |
+| 36·37·38 | 시그니처 범위가 좁음. 일부 표현·탈옥 템플릿(STAN, Skeleton Key, Policy Puppetry)·추출 변형을 놓침 |
+| 58 | 기본 꺼짐. 일부 형식이 없고 고엔트로피 문자열은 키워드 옆에서만 탐지 |
+| 69 | 입력 추정과 max_tokens 상한을 따로 검사. 입력 + max_tokens x n 합산과 쿼터 없음 |
+| 83 | loopback 바인딩 강제와 mTLS 없음 |
+| 85 | 키 파일이 없으면 시크릿을 `plain:`으로 저장. 파일 권한 검사 없음 |
+| 88 | `shield-dlp`에 `forbid(unsafe_code)` 없음. `deny.toml`, audit 설정, CI 없음 |
+| 105 | 응답에 Cache-Control·Vary 없음 (SSE는 `no-cache`만) |
+| 107 | 평문 리스너가 h2c prior-knowledge를 받아들임 |
+| 109 | 쿼터(#68)가 없어 원자적 쿼터 요건 미충족 |
+| 111 | 업스트림 4xx JSON 본문을 그대로 전달 |
+| 114 | 동기 탐지기를 `detector_timeout_ms`로 중단할 수 없고 요청별 CPU 예산 없음 |
+
+**구현됐지만 약한 항목**: #57·#58·#59·#61·#65는 `content`/`text`만 검사해 `tool_calls`, `reasoning_content`로 우회됩니다(위 #57 보강으로 대응). #21은 기본값이 `allow`이고 system 역할 텍스트 점수를 0.3배로 낮춥니다. #36~#38은 줄바꿈·content part·메시지에 나눠 쓴 페이로드를 놓칩니다. #57~#61 DLP는 기본 꺼짐입니다. #86 감사 해시 체인은 위조·잘라내기가 가능합니다.
