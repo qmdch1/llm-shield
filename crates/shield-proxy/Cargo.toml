@@ -35,6 +35,17 @@ chrono.workspace = true
 ipnet.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+# JWT verification (D13): ring is already used by rustls.
+ring = "0.17"
+base64 = "0.22"
+# mTLS client certificate identities (SAN / CN), JWT SPKI keys.
+x509-parser = { version = "0.18", default-features = false }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "request_path"
+harness = false

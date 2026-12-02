@@ -1,0 +1,53 @@
+# Snippets for the request-side hardening keys (merged into
+# config/shield.example.yaml by hand; each block lives under the named
+# top-level section).
+
+upstream:
+  # D112 tenant prefix-cache isolation (vLLM V1 engine only). When not
+  # `off`, Shield sets the vLLM `cache_salt` request field to
+  #   hex(HMAC-SHA256(cache_salt_secret, principal))[..32]
+  # so only requests of the same principal share prefix-cache entries
+  # (closes the cache-hit timing side channel between tenants).
+  #   off      - no salt (default)
+  #   per_key  - one cache domain per API key (anonymous: per client IP)
+  #   per_user - per (API key, signed X-Shield-User); no user -> per_key
+  # `cache_salt` is a server-owned field, so clients cannot set it.
+  cache_isolation: off
+  # >= 16 bytes. Unset = random key at startup (salts change on restart
+  # and differ between replicas, lowering the cache hit rate across them).
+  cache_salt_secret: ${SHIELD_CACHE_SALT_SECRET}
+
+tls:
+  enabled: true
+  cert: /etc/shield/tls/server.pem
+  key: /etc/shield/tls/server.key
+  # D2 mTLS: client certificates are verified only when client_ca is set.
+  client_ca: /etc/shield/tls/client-ca.pem
+  # required (default): handshake fails without a valid client certificate.
+  # optional: clients without a certificate are accepted (API key auth
+  # still applies); presented certificates must chain to client_ca.
+  client_auth: required
+  # Exact-match allowlist over SAN emails / DNS names / URIs and the
+  # subject CN. Empty = any certificate issued by client_ca. Others: 403.
+  client_allowed_identities: ["billing-app.svc.corp", "ops@corp.example"]
+  # Use the certificate identity as the end-user id (overrides
+  # X-Shield-User): first allowed identity, else first SAN email/DNS/URI/CN.
+  client_identity_as_user: false
+
+auth:
+  # D13 JWT bearer tokens, accepted alongside API keys. A bearer token
+  # shaped like a compact JWS is verified (signature, iss, aud, exp, nbf)
+  # instead of being looked up as an API key. Asymmetric algorithms only:
+  # `none` and HS* are always rejected; key type must match the algorithm.
+  jwt:
+    issuer: "https://idp.corp.example/realms/main"
+    audience: ["llm-shield"]
+    # Exactly one of jwks_url (https, or http on loopback) / public_keys
+    # (PEM files with -----BEGIN PUBLIC KEY----- blocks).
+    jwks_url: "https://idp.corp.example/realms/main/protocol/openid-connect/certs"
+    # public_keys: [/etc/shield/jwt/idp.pem]
+    algorithms: [RS256, ES256, EdDSA]   # also RS384/RS512/PS256/PS384/PS512/ES384
+    user_claim: sub          # string claim -> end-user id (beats mTLS / X-Shield-User)
+    key: team-a              # auth.keys id whose models/tools/limits/quota apply
+    leeway_s: 60             # clock skew for exp / nbf (<= 600)
+    jwks_refresh_s: 300      # JWKS cache lifetime (>= 30); unknown kid refetches at most every 30s

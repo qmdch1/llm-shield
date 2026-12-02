@@ -21,11 +21,32 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     if cfg.upstream.timeout_s == 0 {
         e.push("upstream.timeout_s must be > 0".into());
     }
+    if cfg
+        .upstream
+        .cache_salt_secret
+        .as_ref()
+        .is_some_and(|s| s.len() < 16)
+    {
+        e.push("upstream.cache_salt_secret must be at least 16 bytes".into());
+    }
 
     // tls
     if let Some(tls) = &cfg.tls {
         if tls.enabled && (tls.cert.as_os_str().is_empty() || tls.key.as_os_str().is_empty()) {
             e.push("tls.cert and tls.key are required when tls.enabled".into());
+        }
+        if tls.client_ca.is_none()
+            && (tls.client_auth != ClientAuthMode::Required
+                || !tls.client_allowed_identities.is_empty()
+                || tls.client_identity_as_user)
+        {
+            e.push(
+                "tls.client_auth / client_allowed_identities / client_identity_as_user require tls.client_ca"
+                    .into(),
+            );
+        }
+        if tls.client_allowed_identities.iter().any(|i| i.is_empty()) {
+            e.push("tls.client_allowed_identities must not contain empty names".into());
         }
     }
 
@@ -60,6 +81,48 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
                 "auth key {:?}: max_tokens_cap / max_n / daily_tokens must be > 0",
                 k.id
             ));
+        }
+    }
+
+    if let Some(jwt) = &cfg.auth.jwt {
+        if jwt.issuer.is_empty() {
+            e.push("auth.jwt.issuer must not be empty".into());
+        }
+        if jwt.audience.is_empty() || jwt.audience.iter().any(String::is_empty) {
+            e.push("auth.jwt.audience must list at least one non-empty value".into());
+        }
+        if jwt.algorithms.is_empty() {
+            e.push("auth.jwt.algorithms must not be empty".into());
+        }
+        if jwt.user_claim.is_empty() {
+            e.push("auth.jwt.user_claim must not be empty".into());
+        }
+        match (&jwt.jwks_url, jwt.public_keys.is_empty()) {
+            (Some(_), false) | (None, true) => {
+                e.push("auth.jwt: set exactly one of jwks_url or public_keys".into())
+            }
+            (Some(u), true) => {
+                let loopback_http =
+                    u.starts_with("http://") && url_host(u).is_some_and(|h| is_loopback_host(&h));
+                if !(u.starts_with("https://") || loopback_http) {
+                    e.push(format!(
+                        "auth.jwt.jwks_url must be https:// (http only on loopback): {u:?}"
+                    ));
+                }
+            }
+            (None, false) => {}
+        }
+        if !cfg.auth.keys.iter().any(|k| k.id == jwt.key) {
+            e.push(format!(
+                "auth.jwt.key {:?} must name an entry of auth.keys",
+                jwt.key
+            ));
+        }
+        if jwt.leeway_s > 600 {
+            e.push("auth.jwt.leeway_s must be <= 600".into());
+        }
+        if jwt.jwks_refresh_s < 30 {
+            e.push("auth.jwt.jwks_refresh_s must be >= 30".into());
         }
     }
 
@@ -216,9 +279,38 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
     if ib.client_system_role == SystemRolePolicy::Allow {
         w.push(
             "inbound.client_system_role is allow: client-supplied system/developer messages are \
-             forwarded and get a lower injection score; prefer reject or replace"
+             forwarded with system authority and can override the operator's instructions; \
+             prefer reject or replace"
                 .into(),
         );
+    }
+    if cfg.upstream.cache_isolation != CacheIsolation::Off {
+        w.push(
+            "upstream.cache_isolation sets the vLLM-specific `cache_salt` field; other \
+             backends may reject or ignore it"
+                .into(),
+        );
+        if cfg.upstream.cache_salt_secret.is_none() {
+            w.push(
+                "upstream.cache_salt_secret is not set: a random key is generated at startup, \
+                 so cache salts change on restart and differ between replicas"
+                    .into(),
+            );
+        }
+    }
+    if let Some(tls) = cfg
+        .tls
+        .as_ref()
+        .filter(|t| t.enabled && t.client_ca.is_some())
+    {
+        if tls.client_auth == ClientAuthMode::Optional && !tls.client_allowed_identities.is_empty()
+        {
+            w.push(
+                "tls.client_auth is optional: clients without a certificate are not subject to \
+                 tls.client_allowed_identities"
+                    .into(),
+            );
+        }
     }
     if let Some(admin) = cfg.listen.admin {
         if !admin.ip().is_loopback() {

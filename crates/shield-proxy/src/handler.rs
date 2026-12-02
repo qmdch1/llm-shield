@@ -1,11 +1,17 @@
 //! The request entry point. Check order:
 //!
-//! 1. request id, source (peer / trusted XFF)    7. per-key rate limit
-//! 2. ip_deny / ip_allow, block list (IP)        8. body limits, strict JSON, validation,
-//! 3. per-client in-flight cap                      global concurrency (after the body), RBAC
-//! 4. path/method allowlist (probe events)       9. inbound detectors -> policy
-//! 5. per-IP rate limit, API key auth            10. token quota reservation
-//! 6. block list (key/user)                      11. forward upstream (+ response inspection)
+//! 1. request id, source (peer / trusted XFF)
+//! 2. ip_deny / ip_allow, mTLS identity allowlist, block list (IP)
+//! 3. per-client in-flight cap
+//! 4. path/method allowlist (probe events)
+//! 5. per-IP rate limit, API key auth
+//! 6. block list (key/user)
+//! 7. per-key rate limit
+//! 8. body limits, strict JSON, validation, global concurrency (after the
+//!    body), RBAC
+//! 9. tool hygiene + inbound detectors -> policy
+//! 10. token quota reservation
+//! 11. forward upstream (cache salt, decoy tool, response inspection)
 //!
 //! Every response gets `Cache-Control: no-store` and `Vary` (D105).
 
@@ -207,6 +213,43 @@ async fn handle_inner(
         .await;
         return Err(ApiError::blocked());
     }
+    // mTLS identity allowlist (D2). The certificate chain was verified in
+    // the handshake; without a certificate (`client_auth: optional`) the
+    // request continues with API key auth only.
+    let client_cert = req
+        .extensions()
+        .get::<std::sync::Arc<crate::mtls::ClientCert>>()
+        .cloned();
+    let mtls = cfg
+        .tls
+        .as_ref()
+        .filter(|t| t.enabled && t.client_ca.is_some());
+    let mut cert_user = None;
+    if let (Some(tls), Some(cert)) = (mtls, &client_cert) {
+        match cert.allowed_identity(&tls.client_allowed_identities) {
+            Some(id) => {
+                if tls.client_identity_as_user {
+                    cert_user = Some(id.to_string());
+                }
+            }
+            None => {
+                cx.transport_event(
+                    Category::AuthFailure,
+                    "client_cert_not_allowed",
+                    Severity::Medium,
+                    "client certificate identity not allowed",
+                    false,
+                )
+                .await;
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "invalid_request_error",
+                    "client_certificate_not_allowed",
+                    "The client certificate is not allowed.",
+                ));
+            }
+        }
+    }
     // A request that presents a bearer token is checked after
     // authentication (step 6), with its identity, so blocks earned by
     // unauthenticated traffic from a shared IP (NAT, proxy) never lock out
@@ -288,7 +331,33 @@ async fn handle_inner(
         .await;
         return Err(ApiError::rate_limited(retry));
     }
-    let key = match state.inner.auth.authenticate(req.headers()) {
+    // JWT bearer tokens (D13) carry the policy of `auth.jwt.key`.
+    let mut jwt_user = None;
+    let outcome = match (
+        &state.inner.jwt,
+        crate::auth::Authenticator::bearer(req.headers()),
+    ) {
+        (Some(jwt), Some(token)) if crate::jwt::looks_like_jwt(token) => {
+            match jwt.verify(token).await {
+                Ok(user) => {
+                    let policy = cfg.auth.jwt.as_ref().map(|j| j.key.as_str());
+                    match policy.and_then(|id| state.inner.auth.usable_key(id)) {
+                        Some(idx) => {
+                            jwt_user = Some(user);
+                            AuthOutcome::Ok(idx)
+                        }
+                        None => AuthOutcome::Failed,
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, "JWT rejected");
+                    AuthOutcome::Failed
+                }
+            }
+        }
+        _ => state.inner.auth.authenticate(req.headers()),
+    };
+    let key = match outcome {
         AuthOutcome::Ok(idx) => Some(state.inner.auth.key(idx).clone()),
         AuthOutcome::Anonymous => None,
         AuthOutcome::Failed => {
@@ -316,7 +385,10 @@ async fn handle_inner(
         }
     };
     source.key_id = key.as_ref().map(|k| k.id.clone());
-    source.user_id = signed_user(state, req.headers(), &source);
+    // End-user identity: JWT claim > mTLS certificate > signed header.
+    source.user_id = jwt_user
+        .or(cert_user)
+        .or_else(|| signed_user(state, req.headers(), &source));
     cx.source = source.clone();
 
     // 6. Block list with identity.
@@ -434,7 +506,7 @@ async fn handle_inner(
         Some(k) => Limits::from_config(&cfg.inbound).tighten(k.max_tokens_cap, k.max_n),
         None => Limits::from_config(&cfg.inbound),
     };
-    let prepared = match prepare_with(endpoint, parsed, &cfg.inbound, limits) {
+    let mut prepared = match prepare_with(endpoint, parsed, &cfg.inbound, limits) {
         Ok(p) => p,
         Err(rej) => {
             let severity = if rej.strike {
@@ -512,6 +584,20 @@ async fn handle_inner(
         .active_requests()
         .update(&request_id, |r| r.model = prepared.model.clone());
 
+    // Request-side tool hygiene (D55, D89, D90): blocking findings join the
+    // detector findings below, alert-only findings go into an alert event.
+    let tool_guard = &cfg.tool_guard;
+    let hygiene = if endpoint == Endpoint::ChatCompletions && tool_guard.enabled {
+        crate::tool_hygiene::check(
+            tool_guard,
+            &prepared.body,
+            &crate::tenant::principal(&source),
+            &state.inner.tool_pins,
+        )
+    } else {
+        Default::default()
+    };
+
     // 9. Inbound detectors -> policy.
     let shadow = state.shadow();
     let mut ictx = InspectCtx::new(
@@ -569,6 +655,8 @@ async fn handle_inner(
         }
     }
 
+    findings.extend(hygiene.block);
+    let tool_alerts = hygiene.alert;
     let mut action = state.registry().policy.decide(&ictx, &findings);
     if state.fail_closed() && !result.failures.is_empty() && !action.is_blocking() {
         action = Action::Block {
@@ -581,6 +669,7 @@ async fn handle_inner(
             .record_violation(Stage::RequestPrompt, findings.clone(), enforced)
             .await;
         let severity = severity_for(&findings, &action);
+        findings.extend(tool_alerts);
         let ev = cx
             .event(
                 EventKind::InboundBlocked,
@@ -597,7 +686,13 @@ async fn handle_inner(
         if enforced {
             return Err(ApiError::blocked());
         }
-    } else if matches!(action, Action::AllowWithAlert | Action::Redact(_)) && !findings.is_empty() {
+    } else if (matches!(action, Action::AllowWithAlert | Action::Redact(_)) && !findings.is_empty())
+        || !tool_alerts.is_empty()
+    {
+        if !matches!(action, Action::AllowWithAlert | Action::Redact(_)) {
+            findings.clear();
+        }
+        findings.extend(tool_alerts);
         let severity = severity_for(&findings, &Action::AllowWithAlert);
         let ev = cx
             .event(
@@ -640,10 +735,29 @@ async fn handle_inner(
     };
 
     // 11. Forward.
-    let request_tools = crate::toolguard::request_tools(&prepared.body);
-    let body = Bytes::from(
-        serde_json::to_vec(&Value::Object(prepared.body)).map_err(|_| ApiError::internal())?,
-    );
+    let mut request_tools = crate::toolguard::request_tools(&prepared.body);
+    // Decoy tool (D56): added after detection and RBAC, so it is neither
+    // scanned nor subject to `allow_tools`; the response guard blocks calls.
+    if endpoint == Endpoint::ChatCompletions && tool_guard.enabled && tool_guard.decoy_tool {
+        if let Some(t) =
+            crate::tool_hygiene::inject_decoy(&mut prepared.body, request_tools.as_ref())
+        {
+            request_tools = Some(t);
+            prepared.modified = true;
+        }
+    }
+    // Prefix-cache isolation (D112): the salt always comes from Shield
+    // (client values were rejected/stripped as a server-owned field).
+    if endpoint.generates_text() {
+        if let Some(salt) = state.inner.cache_salt.salt(&source) {
+            prepared.add_field(crate::tenant::CACHE_SALT_FIELD, Value::String(salt));
+        }
+    }
+    // Unchanged bodies are forwarded as received (no re-serialization).
+    let body = prepared
+        .body_bytes(&bytes)
+        .map_err(|_| ApiError::internal())?;
+    drop(prepared.body);
     let mut rctx = ictx.clone();
     rctx.prompt_text = Some(result.prompt_text.into());
     rctx.tools = request_tools;

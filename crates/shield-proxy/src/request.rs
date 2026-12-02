@@ -200,6 +200,83 @@ pub struct Prepared {
     pub max_output_tokens: u64,
     /// Server-owned fields removed under `server_owned_action: strip`.
     pub stripped_server_fields: Vec<String>,
+    /// `body` differs from the client's JSON other than by the top-level
+    /// fields added with [`Prepared::add_field`] (fields stripped or
+    /// clamped, system prompt replaced, nested changes). Callers that
+    /// change `body` directly after preparation must set this. While false
+    /// the original request bytes are forwarded (they parsed strictly to
+    /// exactly `body` minus the added fields), which saves re-serializing
+    /// large prompts.
+    pub modified: bool,
+    /// Top-level keys absent from the client body and added by Shield.
+    added: Vec<String>,
+}
+
+impl Prepared {
+    /// Sets a top-level field. A key the client did not send is spliced
+    /// into the original bytes on forwarding; replacing a client value
+    /// marks the body as modified.
+    pub fn add_field(&mut self, key: &str, value: Value) {
+        add_field(
+            &mut self.body,
+            &mut self.added,
+            &mut self.modified,
+            key,
+            value,
+        );
+    }
+
+    /// The bytes to forward upstream: the original bytes (plus spliced
+    /// added fields) when the body is otherwise unchanged, else `body`
+    /// re-serialized.
+    pub fn body_bytes(&self, original: &bytes::Bytes) -> serde_json::Result<bytes::Bytes> {
+        if self.modified {
+            return serde_json::to_vec(&self.body).map(bytes::Bytes::from);
+        }
+        if self.added.is_empty() {
+            return Ok(original.clone());
+        }
+        // `original` is a strictly parsed JSON object: find its `{`.
+        let Some(open) = original.iter().position(|&b| b == b'{') else {
+            return serde_json::to_vec(&self.body).map(bytes::Bytes::from);
+        };
+        let rest = &original[open + 1..];
+        let empty = rest
+            .iter()
+            .find(|b| !b.is_ascii_whitespace())
+            .is_some_and(|&b| b == b'}');
+        let mut out = Vec::with_capacity(original.len() + 32 * self.added.len());
+        out.extend_from_slice(&original[..=open]);
+        for (i, k) in self.added.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            serde_json::to_writer(&mut out, k)?;
+            out.push(b':');
+            serde_json::to_writer(&mut out, &self.body[k])?;
+        }
+        if !empty {
+            out.push(b',');
+        }
+        out.extend_from_slice(rest);
+        Ok(bytes::Bytes::from(out))
+    }
+}
+
+fn add_field(
+    body: &mut Map<String, Value>,
+    added: &mut Vec<String>,
+    modified: &mut bool,
+    key: &str,
+    value: Value,
+) {
+    if body.insert(key.to_string(), value).is_some() {
+        if !added.iter().any(|k| k == key) {
+            *modified = true;
+        }
+    } else {
+        added.push(key.to_string());
+    }
 }
 
 /// A validation failure. `client` is returned to the caller; category /
@@ -270,6 +347,9 @@ pub fn prepare_with(
         .cloned()
         .collect();
     let mut stripped_server_fields = Vec::new();
+    // Nested `enforce_keys` may strip keys in `strip` mode: assume changed.
+    let mut modified = cfg.unknown_fields == UnknownFieldsPolicy::Strip;
+    let mut added = Vec::new();
     if let Some(first) = owned.first() {
         match cfg.server_owned_action {
             ServerOwnedAction::Reject => {
@@ -284,6 +364,7 @@ pub fn prepare_with(
                 })
             }
             ServerOwnedAction::Strip => {
+                modified = true;
                 for k in owned {
                     body.remove(&k);
                     stripped_server_fields.push(k);
@@ -310,6 +391,7 @@ pub fn prepare_with(
                 ))
             }
             UnknownFieldsPolicy::Strip => {
+                modified = true;
                 for k in &unknown {
                     body.remove(k);
                 }
@@ -330,6 +412,7 @@ pub fn prepare_with(
                 ));
             }
             body.remove(p);
+            modified = true;
         }
     }
 
@@ -356,13 +439,22 @@ pub fn prepare_with(
 
     let mut max_output_tokens = 0;
     if endpoint.generates_text() {
-        max_output_tokens = apply_generation_limits(&mut body, limits)?;
+        let (budget, changed, insert) = apply_generation_limits(&mut body, limits)?;
+        max_output_tokens = budget;
+        modified |= changed;
+        if insert {
+            let cap = Value::from(limits.max_tokens_cap);
+            add_field(&mut body, &mut added, &mut modified, "max_tokens", cap);
+        }
         validate_common_generation(&mut body, cfg)?;
     }
 
     let mut ex = Extract::default();
     match endpoint {
-        Endpoint::ChatCompletions => chat_segments(&mut body, cfg, &mut ex)?,
+        Endpoint::ChatCompletions => {
+            chat_segments(&mut body, cfg, &mut ex)?;
+            modified |= cfg.client_system_role == SystemRolePolicy::Replace;
+        }
         Endpoint::Completions => {
             ex.segments = string_or_strings(&body, "prompt")?;
             match body.get("suffix") {
@@ -396,16 +488,20 @@ pub fn prepare_with(
         input_tokens: input_tokens as u64,
         max_output_tokens,
         stripped_server_fields,
+        modified,
+        added,
     })
 }
 
-/// Clamps / inserts `max_tokens`, checks `n` / `best_of`. Returns the
-/// generation budget (`max_tokens x max(n, best_of)`).
+/// Clamps `max_tokens`, checks `n` / `best_of`. Returns the generation
+/// budget (`max_tokens x max(n, best_of)`), whether the body was changed
+/// and whether `max_tokens` (= cap) must be inserted.
 fn apply_generation_limits(
     body: &mut Map<String, Value>,
     limits: Limits,
-) -> Result<u64, Rejection> {
+) -> Result<(u64, bool, bool), Rejection> {
     let cap = limits.max_tokens_cap;
+    let mut changed = false;
     let mut effective: Option<u64> = None;
     for key in ["max_tokens", "max_completion_tokens"] {
         match body.get(key) {
@@ -419,6 +515,7 @@ fn apply_generation_limits(
                 })?;
                 let v = if v > cap {
                     body.insert(key.to_string(), Value::from(cap));
+                    changed = true;
                     cap
                 } else {
                     v
@@ -433,9 +530,7 @@ fn apply_generation_limits(
             }
         }
     }
-    if effective.is_none() {
-        body.insert("max_tokens".into(), Value::from(cap));
-    }
+    let insert = effective.is_none();
     let mut copies = 1;
     for key in ["n", "best_of"] {
         if let Some(v) = body.get(key) {
@@ -453,7 +548,11 @@ fn apply_generation_limits(
             }
         }
     }
-    Ok(effective.unwrap_or(cap).saturating_mul(copies))
+    Ok((
+        effective.unwrap_or(cap).saturating_mul(copies),
+        changed,
+        insert,
+    ))
 }
 
 /// Shape checks shared by chat and completions (`stop`, `stream_options`).
@@ -558,13 +657,15 @@ fn collect_strings(v: &Value, out: &mut String) {
     match v {
         Value::String(s) => push_line(out, s),
         Value::Array(a) => a.iter().for_each(|x| collect_strings(x, out)),
-        Value::Object(o) => {
-            for (k, x) in o {
-                push_line(out, k);
-                collect_strings(x, out);
-            }
-        }
+        Value::Object(o) => collect_object_strings(o, out),
         _ => {}
+    }
+}
+
+fn collect_object_strings(o: &Map<String, Value>, out: &mut String) {
+    for (k, x) in o {
+        push_line(out, k);
+        collect_strings(x, out);
     }
 }
 
@@ -971,7 +1072,7 @@ fn response_format(v: &mut Value, cfg: &InboundConfig, out: &mut String) -> Resu
                     "'json_schema.schema' must be an object.",
                 ));
             }
-            collect_strings(&Value::Object(js.clone()), out);
+            collect_object_strings(js, out);
             Ok(())
         }
         _ => Err(protocol(
@@ -1273,6 +1374,112 @@ mod tests {
         let mut c = cfg();
         c.params.allow_extra = vec!["ignore_eos".into()];
         prepare(Endpoint::ChatCompletions, body("ignore_eos"), &c).unwrap();
+    }
+
+    #[test]
+    fn modified_flag() {
+        let unchanged = json!({"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":10,
+            "tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]});
+        let p = prepare(Endpoint::ChatCompletions, unchanged.clone(), &cfg()).unwrap();
+        assert!(!p.modified);
+        let original = bytes::Bytes::from(serde_json::to_vec(&unchanged).unwrap());
+        assert_eq!(p.body_bytes(&original).unwrap().as_ptr(), original.as_ptr());
+        assert!(
+            !prepare(
+                Endpoint::Embeddings,
+                json!({"model":"e","input":"x"}),
+                &cfg()
+            )
+            .unwrap()
+            .modified
+        );
+
+        let changed = |body: Value, c: &InboundConfig| {
+            let p = prepare(Endpoint::ChatCompletions, body, c).unwrap();
+            assert!(p.modified);
+            let bytes = p.body_bytes(&bytes::Bytes::new()).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                Value::Object(p.body)
+            );
+        };
+        // Clamped max_tokens, or replacing an explicit null.
+        changed(
+            json!({"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":null}),
+            &cfg(),
+        );
+        changed(
+            json!({"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":999999}),
+            &cfg(),
+        );
+        // Denied parameter present as false is removed.
+        changed(
+            json!({"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":1,"logprobs":false}),
+            &cfg(),
+        );
+        // Strip policies and system prompt replacement.
+        let mut c = cfg();
+        c.unknown_fields = UnknownFieldsPolicy::Strip;
+        changed(
+            json!({"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":1}),
+            &c,
+        );
+        let mut c = cfg();
+        c.server_owned_action = ServerOwnedAction::Strip;
+        changed(
+            json!({"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":1,"priority":1}),
+            &c,
+        );
+        let mut c = cfg();
+        c.client_system_role = SystemRolePolicy::Replace;
+        c.system_prompt = Some("p".into());
+        changed(
+            json!({"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":1}),
+            &c,
+        );
+    }
+
+    #[test]
+    fn added_fields_are_spliced_into_original_bytes() {
+        let check = |raw: &str, extra: Option<(&str, Value)>| {
+            let original = bytes::Bytes::from(raw.to_string());
+            let v = crate::strict_json::parse(&original, 32).unwrap();
+            let mut p = prepare(Endpoint::ChatCompletions, v, &cfg()).unwrap();
+            if let Some((k, v)) = extra {
+                p.add_field(k, v);
+            }
+            assert!(!p.modified, "{raw}");
+            let out = p.body_bytes(&original).unwrap();
+            let reparsed = crate::strict_json::parse(&out, 32).expect("valid, no duplicates");
+            assert_eq!(reparsed, Value::Object(p.body.clone()), "{raw}");
+            String::from_utf8(out.to_vec()).unwrap()
+        };
+        let out = check(
+            r#" {"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+            None,
+        );
+        assert!(out.starts_with(r#" {"max_tokens":4096,"model""#), "{out}");
+        let out = check(
+            "{\n  \"model\": \"m\",\n  \"messages\": [{\"role\":\"user\",\"content\":\"hi\"}]\n}",
+            Some(("cache_salt", json!("abc"))),
+        );
+        assert!(
+            out.starts_with(r#"{"max_tokens":4096,"cache_salt":"abc","#),
+            "{out}"
+        );
+        // Unchanged except for an explicit max_tokens: original bytes.
+        let raw = r#"{"model":"m","max_tokens":5,"messages":[{"role":"user","content":"hi"}]}"#;
+        assert_eq!(check(raw, None), raw);
+
+        // Re-adding a key that was already added stays a splice; replacing
+        // a client value is a modification.
+        let v = json!({"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":5,"user":"u"});
+        let mut p = prepare(Endpoint::ChatCompletions, v, &cfg()).unwrap();
+        p.add_field("cache_salt", json!("a"));
+        p.add_field("cache_salt", json!("b"));
+        assert!(!p.modified);
+        p.add_field("user", json!("x"));
+        assert!(p.modified);
     }
 
     #[test]

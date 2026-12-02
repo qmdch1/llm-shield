@@ -16,8 +16,10 @@ pub mod client_ip;
 pub mod error;
 mod handler;
 pub mod integrity;
+pub mod jwt;
 #[allow(dead_code)]
 mod moderation;
+pub mod mtls;
 mod pipeline;
 pub mod probe;
 mod quota;
@@ -30,7 +32,9 @@ mod state;
 #[allow(dead_code)]
 mod stream_shape;
 pub mod strict_json;
+mod tenant;
 pub mod tls;
+pub mod tool_hygiene;
 mod toolguard;
 
 pub use auth::hash_key;

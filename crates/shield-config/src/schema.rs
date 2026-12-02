@@ -192,9 +192,34 @@ pub struct TlsConfig {
     pub key: PathBuf,
     #[serde(default)]
     pub min_version: TlsVersion,
-    /// mTLS client CA bundle (v1).
+    /// mTLS (D2): PEM bundle of the CAs that issue client certificates.
+    /// Client certificates are verified only when this is set.
     #[serde(default)]
     pub client_ca: Option<PathBuf>,
+    /// `required`: the TLS handshake fails without a valid client
+    /// certificate. `optional`: clients without a certificate are accepted
+    /// (API key auth still applies); presented certificates must be valid.
+    #[serde(default)]
+    pub client_auth: ClientAuthMode,
+    /// Allowed client certificate identities (exact match against SAN
+    /// DNS names, SAN emails, SAN URIs and the subject CN). Empty = any
+    /// certificate that chains to `client_ca`. Others get 403.
+    #[serde(default)]
+    pub client_allowed_identities: Vec<String>,
+    /// Use the client certificate identity as the end-user id (the first
+    /// allowed identity, or the first SAN email / DNS / URI / CN when no
+    /// allowlist is set). Takes precedence over the signed user header.
+    #[serde(default)]
+    pub client_identity_as_user: bool,
+}
+
+/// Client certificate requirement (`tls.client_auth`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientAuthMode {
+    #[default]
+    Required,
+    Optional,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -218,6 +243,33 @@ pub struct UpstreamConfig {
     /// client's credential is never forwarded.
     #[serde(default)]
     pub api_key: Option<String>,
+    /// Tenant prefix-cache isolation (D112). When not `off`, Shield sets
+    /// the vLLM `cache_salt` request field to
+    /// `hex(HMAC-SHA256(cache_salt_secret, principal))[..32]`, so only
+    /// requests of the same principal can reuse each other's cached KV
+    /// blocks (prefix-cache timing side channel). vLLM (V1 engine) only:
+    /// other backends may reject or ignore the field.
+    #[serde(default)]
+    pub cache_isolation: CacheIsolation,
+    /// HMAC key for `cache_isolation`, at least 16 bytes (e.g.
+    /// `${SHIELD_CACHE_SALT_SECRET}`). When unset a random key is generated at startup, so
+    /// salts change on restart and differ between Shield replicas.
+    #[serde(default, skip_serializing)]
+    pub cache_salt_secret: Option<String>,
+}
+
+/// Prefix-cache isolation granularity (`upstream.cache_isolation`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheIsolation {
+    /// No salt is set (requests of all tenants share the prefix cache).
+    #[default]
+    Off,
+    /// One cache domain per API key (anonymous requests: per client IP).
+    PerKey,
+    /// One cache domain per (API key, signed end user); requests without a
+    /// user fall back to `per_key`.
+    PerUser,
 }
 
 fn d_upstream_timeout() -> u64 {
@@ -258,6 +310,9 @@ pub struct AuthConfig {
     /// (signature header: `<signed_user_header>-Signature`, hex).
     #[serde(default)]
     pub signed_user_secret: Option<String>,
+    /// JWT bearer tokens (D13), accepted alongside API keys.
+    #[serde(default)]
+    pub jwt: Option<JwtConfig>,
 }
 
 impl Default for AuthConfig {
@@ -266,8 +321,93 @@ impl Default for AuthConfig {
             required: true,
             keys: Vec::new(),
             signed_user_secret: None,
+            jwt: None,
         }
     }
+}
+
+/// JWT bearer authentication (D13). A bearer token that looks like a
+/// compact JWS is verified (signature, `iss`, `aud`, `exp`, `nbf`) instead
+/// of being looked up as an API key; the policy of the API key `key`
+/// (models, tools, limits, quota, rate limit) applies and the `user_claim`
+/// becomes the end-user id. Only asymmetric algorithms are supported:
+/// `none` and HMAC (`HS*`) are always rejected.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JwtConfig {
+    /// Required `iss` value.
+    pub issuer: String,
+    /// Accepted `aud` values (the token must contain at least one).
+    pub audience: Vec<String>,
+    /// JWKS endpoint (https, or http on loopback). Exactly one of
+    /// `jwks_url` / `public_keys` must be set.
+    #[serde(default)]
+    pub jwks_url: Option<String>,
+    /// PEM files with SPKI public keys (`-----BEGIN PUBLIC KEY-----`).
+    #[serde(default)]
+    pub public_keys: Vec<PathBuf>,
+    #[serde(default = "d_jwt_algorithms")]
+    pub algorithms: Vec<JwtAlgorithm>,
+    /// Claim used as the end-user id (string).
+    #[serde(default = "d_user_claim")]
+    pub user_claim: String,
+    /// `auth.keys[].id` whose policy applies to JWT-authenticated requests.
+    pub key: String,
+    /// Clock skew allowed for `exp` / `nbf`, in seconds.
+    #[serde(default = "d_jwt_leeway")]
+    pub leeway_s: u64,
+    /// JWKS cache lifetime in seconds. Unknown `kid`s trigger an earlier
+    /// refresh (at most every 30s).
+    #[serde(default = "d_jwks_refresh")]
+    pub jwks_refresh_s: u64,
+}
+
+/// Asymmetric JWS algorithms accepted for JWT bearer tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum JwtAlgorithm {
+    RS256,
+    RS384,
+    RS512,
+    PS256,
+    PS384,
+    PS512,
+    ES256,
+    ES384,
+    EdDSA,
+}
+
+impl JwtAlgorithm {
+    /// The JOSE `alg` name.
+    pub fn name(&self) -> &'static str {
+        match self {
+            JwtAlgorithm::RS256 => "RS256",
+            JwtAlgorithm::RS384 => "RS384",
+            JwtAlgorithm::RS512 => "RS512",
+            JwtAlgorithm::PS256 => "PS256",
+            JwtAlgorithm::PS384 => "PS384",
+            JwtAlgorithm::PS512 => "PS512",
+            JwtAlgorithm::ES256 => "ES256",
+            JwtAlgorithm::ES384 => "ES384",
+            JwtAlgorithm::EdDSA => "EdDSA",
+        }
+    }
+}
+
+fn d_jwt_algorithms() -> Vec<JwtAlgorithm> {
+    vec![
+        JwtAlgorithm::RS256,
+        JwtAlgorithm::ES256,
+        JwtAlgorithm::EdDSA,
+    ]
+}
+fn d_user_claim() -> String {
+    "sub".into()
+}
+fn d_jwt_leeway() -> u64 {
+    60
+}
+fn d_jwks_refresh() -> u64 {
+    300
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

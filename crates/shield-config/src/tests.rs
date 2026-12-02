@@ -164,3 +164,129 @@ fn llama_cpp_runtime_steering_fields_are_server_owned() {
     assert!(field_matches(owned, "control_vectors"));
     assert!(!field_matches(owned, "loras"));
 }
+
+/// `config/snippets/proxy.yaml` (merged into the example by hand) must
+/// stay loadable on top of a minimal config.
+#[test]
+fn proxy_snippet_parses() {
+    let text = include_str!("../../../config/snippets/proxy.yaml");
+    let mut snippet: serde_yaml::Mapping = serde_yaml::from_str(text).unwrap();
+    let mut base: serde_yaml::Mapping = serde_yaml::from_str(MIN).unwrap();
+    for (k, v) in std::mem::take(&mut snippet) {
+        match (base.get_mut(&k), v) {
+            (Some(serde_yaml::Value::Mapping(b)), serde_yaml::Value::Mapping(s)) => b.extend(s),
+            (_, v) => {
+                base.insert(k, v);
+            }
+        }
+    }
+    // The JWT policy key must exist.
+    let auth = base
+        .get_mut("auth")
+        .and_then(serde_yaml::Value::as_mapping_mut)
+        .unwrap();
+    auth.insert(
+        "keys".into(),
+        serde_yaml::from_str("[{id: team-a, sha256: '0000000000000000000000000000000000000000000000000000000000000000'}]").unwrap(),
+    );
+    let yaml = serde_yaml::to_string(&base).unwrap();
+    let cfg = Config::from_yaml_str_with(&yaml, |k| Some(format!("value-of-{k}-0123456789")))
+        .expect("snippet must load");
+    assert_eq!(cfg.upstream.cache_isolation, CacheIsolation::Off);
+}
+
+#[test]
+fn cache_isolation_config() {
+    let cfg = Config::from_yaml_str_with(
+        "auth: { required: false }\nupstream:\n  url: http://127.0.0.1:8000\n  cache_isolation: per_user\n",
+        |_| None,
+    )
+    .unwrap();
+    assert_eq!(cfg.upstream.cache_isolation, CacheIsolation::PerUser);
+    let w = cfg.warnings().join("\n");
+    assert!(w.contains("cache_isolation") && w.contains("cache_salt_secret"));
+    let err = Config::from_yaml_str_with(
+        "auth: { required: false }\nupstream:\n  url: http://127.0.0.1:8000\n  cache_isolation: per_key\n  cache_salt_secret: short\n",
+        |_| None,
+    )
+    .unwrap_err();
+    assert!(matches!(err, ConfigError::Invalid(_)));
+}
+
+#[test]
+fn mtls_keys_require_client_ca() {
+    let base = "auth: { required: false }\nupstream: { url: 'http://127.0.0.1:1' }\ntls:\n  cert: c.pem\n  key: k.pem\n";
+    for bad in [
+        "  client_auth: optional\n",
+        "  client_allowed_identities: [a]\n",
+        "  client_identity_as_user: true\n",
+        "  client_ca: ca.pem\n  client_allowed_identities: ['']\n",
+    ] {
+        let err = Config::from_yaml_str_with(&format!("{base}{bad}"), |_| None).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)), "{bad}: {err}");
+    }
+    let cfg = Config::from_yaml_str_with(
+        &format!("{base}  client_ca: ca.pem\n  client_auth: optional\n  client_allowed_identities: [a]\n"),
+        |_| None,
+    )
+    .unwrap();
+    assert_eq!(
+        cfg.tls.as_ref().unwrap().client_auth,
+        ClientAuthMode::Optional
+    );
+    assert!(cfg
+        .warnings()
+        .iter()
+        .any(|w| w.contains("client_auth is optional")));
+}
+
+#[test]
+fn jwt_config_validation() {
+    let base = |jwt: &str| {
+        format!(
+            "upstream: {{ url: 'http://127.0.0.1:1' }}\nauth:\n  keys: [{{id: k, key: x}}]\n  jwt:\n    issuer: i\n    audience: [a]\n    key: k\n{jwt}"
+        )
+    };
+    let cfg =
+        Config::from_yaml_str_with(&base("    jwks_url: https://idp/jwks\n"), |_| None).unwrap();
+    let jwt = cfg.auth.jwt.unwrap();
+    assert_eq!(jwt.user_claim, "sub");
+    assert_eq!(
+        jwt.algorithms,
+        vec![
+            JwtAlgorithm::RS256,
+            JwtAlgorithm::ES256,
+            JwtAlgorithm::EdDSA
+        ]
+    );
+    Config::from_yaml_str_with(&base("    jwks_url: http://127.0.0.1:9/jwks\n"), |_| None).unwrap();
+    for bad in [
+        "",                                // no key source
+        "    jwks_url: http://idp/jwks\n", // plaintext, not loopback
+        "    jwks_url: https://idp/jwks\n    public_keys: [k.pem]\n",
+        "    public_keys: [k.pem]\n    algorithms: []\n",
+        "    public_keys: [k.pem]\n    leeway_s: 3600\n",
+        "    public_keys: [k.pem]\n    jwks_refresh_s: 1\n",
+    ] {
+        let err = Config::from_yaml_str_with(&base(bad), |_| None).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)), "{bad:?}: {err}");
+    }
+    // HMAC / none are not even parseable.
+    for alg in ["HS256", "none"] {
+        let err = Config::from_yaml_str_with(
+            &base(&format!(
+                "    public_keys: [k.pem]\n    algorithms: [{alg}]\n"
+            )),
+            |_| None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::Yaml(_)), "{alg}");
+    }
+    // Unknown policy key.
+    let err = Config::from_yaml_str_with(
+        &base("    public_keys: [k.pem]\n").replace("key: k\n", "key: nope\n"),
+        |_| None,
+    )
+    .unwrap_err();
+    assert!(matches!(err, ConfigError::Invalid(_)));
+}
