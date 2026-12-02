@@ -92,23 +92,23 @@ struct Res {
 fn res() -> &'static Res {
     static R: OnceLock<Res> = OnceLock::new();
     R.get_or_init(|| Res {
-        rrn: Regex::new(r"[0-9]{6}[- ]?[1-8][0-9]{6}").unwrap(),
-        mobile: Regex::new(r"(?:\+82[- ]?0?|0)1[016789][- ]?[0-9]{3,4}[- ]?[0-9]{4}").unwrap(),
-        landline: Regex::new(
+        rrn: crate::util::new_regex(r"[0-9]{6}[- ]?[1-8][0-9]{6}").unwrap(),
+        mobile: crate::util::new_regex(r"(?:\+82[- ]?0?|0)1[016789][- ]?[0-9]{3,4}[- ]?[0-9]{4}").unwrap(),
+        landline: crate::util::new_regex(
             r"(?:\+82[- ]?0?|0)(?:2|3[1-3]|4[1-4]|5[1-5]|6[1-4]|70)[- .][0-9]{3,4}[- .][0-9]{4}",
         )
         .unwrap(),
-        card: Regex::new(r"[0-9](?:[ -]?[0-9]){12,18}").unwrap(),
-        account_fmt: Regex::new(r"[0-9]{2,6}(?:-[0-9]{2,7}){2,3}").unwrap(),
-        account_plain: Regex::new(
+        card: crate::util::new_regex(r"[0-9](?:[ -]?[0-9]){12,18}").unwrap(),
+        account_fmt: crate::util::new_regex(r"[0-9]{2,6}(?:-[0-9]{2,7}){2,3}").unwrap(),
+        account_plain: crate::util::new_regex(
             r"(?i)(?:계좌(?:번호)?|account(?: number| no\.?)?)\s{0,3}[:：은는이가]?\s{0,3}([0-9]{10,14})",
         )
         .unwrap(),
-        brn_dash: Regex::new(r"[0-9]{3}-[0-9]{2}-[0-9]{5}").unwrap(),
-        brn_plain: Regex::new(r"(?i)사업자(?:등록)?(?:번호)?\s{0,3}[:：은는이가]?\s{0,3}([0-9]{10})").unwrap(),
-        passport: Regex::new(r"[MSROD][0-9]{8}|[MS][0-9]{3}[A-Z][0-9]{4}").unwrap(),
-        license: Regex::new(r"(?:1[1-9]|2[0-6]|28)-[0-9]{2}-[0-9]{6}-[0-9]{2}").unwrap(),
-        email: Regex::new(
+        brn_dash: crate::util::new_regex(r"[0-9]{3}-[0-9]{2}-[0-9]{5}").unwrap(),
+        brn_plain: crate::util::new_regex(r"(?i)사업자(?:등록)?(?:번호)?\s{0,3}[:：은는이가]?\s{0,3}([0-9]{10})").unwrap(),
+        passport: crate::util::new_regex(r"[MSROD][0-9]{8}|[MS][0-9]{3}[A-Z][0-9]{4}").unwrap(),
+        license: crate::util::new_regex(r"(?:1[1-9]|2[0-6]|28)-[0-9]{2}-[0-9]{6}-[0-9]{2}").unwrap(),
+        email: crate::util::new_regex(
             r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,6}\.[A-Za-z]{2,24}",
         )
         .unwrap(),

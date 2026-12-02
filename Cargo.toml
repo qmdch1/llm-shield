@@ -81,5 +81,15 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 
 [profile.release]
+opt-level = 3
+# thin vs fat measured with shield-bench (chat/stream/attack, c=16, 12s x2):
+# differences were within run-to-run noise, while fat LTO roughly triples
+# link time. Keep thin.
 lto = "thin"
 codegen-units = 1
+# Keep file:line in panic backtraces of production builds (no runtime cost,
+# only binary size); do not strip symbols for the same reason.
+debug = "line-tables-only"
+strip = "none"
+# panic = "unwind" (default) is kept on purpose: a panic inside one request
+# task must not abort the whole proxy.

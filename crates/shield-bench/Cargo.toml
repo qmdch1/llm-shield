@@ -7,3 +7,28 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+shield-core.workspace = true
+shield-config.workspace = true
+shield-proxy.workspace = true
+shield-detect.workspace = true
+shield-policy.workspace = true
+shield-history.workspace = true
+shield-dlp.workspace = true
+shield-block.workspace = true
+axum.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+futures.workspace = true
+tempfile = "3.10"
+mimalloc = { version = "0.1.48", optional = true, default-features = false }
+
+[features]
+# Use mimalloc as the global allocator (to evaluate it for bin/shield).
+mimalloc = ["dep:mimalloc"]
+
+[[bin]]
+name = "shield-bench"
+path = "src/main.rs"

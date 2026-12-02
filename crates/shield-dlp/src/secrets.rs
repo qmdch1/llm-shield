@@ -26,7 +26,7 @@ struct Rule {
 fn rule(id: &'static str, pat: &str, group: usize, strict_end: bool, prio: u8) -> Rule {
     Rule {
         id,
-        re: Regex::new(pat).unwrap_or_else(|e| panic!("bad regex for {id}: {e}")),
+        re: crate::util::new_regex(pat).unwrap_or_else(|e| panic!("bad regex for {id}: {e}")),
         group,
         strict_end,
         prio,
@@ -336,7 +336,8 @@ fn rules() -> &'static Vec<Rule> {
 fn pem_header() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
-        Regex::new(r"-----BEGIN (?:[A-Z0-9]{2,12} ){0,3}PRIVATE KEY(?: BLOCK)?-----").unwrap()
+        crate::util::new_regex(r"-----BEGIN (?:[A-Z0-9]{2,12} ){0,3}PRIVATE KEY(?: BLOCK)?-----")
+            .unwrap()
     })
 }
 
@@ -571,7 +572,7 @@ impl Scanner for SecretScanner {
 
 fn entropy_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"[A-Za-z0-9+/_=-]{16,1024}").unwrap())
+    R.get_or_init(|| crate::util::new_regex(r"[A-Za-z0-9+/_=-]{16,1024}").unwrap())
 }
 
 /// Builds the secret inspector factory.
