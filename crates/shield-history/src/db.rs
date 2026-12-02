@@ -92,7 +92,10 @@ async fn migrate(pool: &AnyPool) -> Result<(), HistoryError> {
         }
         let mut tx = pool.begin().await?;
         for stmt in split_statements(sql) {
-            sqlx::query(&stmt).execute(&mut *tx).await?;
+            // Statements come from the embedded migration files.
+            sqlx::query(sqlx::AssertSqlSafe(stmt.to_string()))
+                .execute(&mut *tx)
+                .await?;
         }
         sqlx::query("INSERT INTO schema_version (version, applied_at) VALUES ($1, $2)")
             .bind(*version)
@@ -146,7 +149,7 @@ impl Where {
 
     /// Pushes a clause; `{}` occurrences are replaced by fresh placeholders
     /// for each bind in `binds`, in order.
-    pub fn push(&mut self, template: &str, binds: Vec<Bind>) {
+    pub fn push(&mut self, template: &'static str, binds: Vec<Bind>) {
         let mut out = String::new();
         let mut parts = template.split("{}");
         if let Some(first) = parts.next() {
@@ -169,7 +172,7 @@ impl Where {
         }
     }
 
-    pub fn args(&self) -> AnyArguments<'static> {
+    pub fn args(&self) -> AnyArguments {
         let mut a = AnyArguments::default();
         for b in &self.binds {
             // Encoding these primitive types into Any arguments cannot fail.

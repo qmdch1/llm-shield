@@ -596,13 +596,13 @@ impl Writer {
             .await?;
         // Auxiliary chains: remove a contiguous prefix and sign an anchor.
         for chain in AUX_CHAINS {
-            sqlx::query(&format!(
+            sqlx::query(safe_sql!(
                 "DELETE FROM {chain} WHERE seq IS NULL AND ts < $1"
             ))
             .bind(ev_cut)
             .execute(&mut *tx)
             .await?;
-            let keep_from: Option<i64> = sqlx::query(&format!(
+            let keep_from: Option<i64> = sqlx::query(safe_sql!(
                 "SELECT MIN(seq) AS s FROM {chain} WHERE seq IS NOT NULL AND ts >= $1"
             ))
             .bind(ev_cut)
@@ -613,7 +613,7 @@ impl Writer {
                 Some(s) => s,
                 None => aux.get(chain).map(|h| h.0).unwrap_or(0) + 1,
             };
-            let last = sqlx::query(&format!(
+            let last = sqlx::query(safe_sql!(
                 "SELECT seq, hash FROM {chain} WHERE seq IS NOT NULL AND seq < $1 ORDER BY seq DESC LIMIT 1"
             ))
             .bind(delete_below)
@@ -622,7 +622,7 @@ impl Writer {
             if let Some(r) = last {
                 let seq: i64 = r.try_get("seq")?;
                 let hash: String = r.try_get("hash")?;
-                sqlx::query(&format!(
+                sqlx::query(safe_sql!(
                     "DELETE FROM {chain} WHERE seq IS NOT NULL AND seq < $1"
                 ))
                 .bind(delete_below)

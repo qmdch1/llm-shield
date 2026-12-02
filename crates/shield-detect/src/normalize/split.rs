@@ -79,7 +79,7 @@ pub fn reconstruct(text: &str) -> Option<Split> {
             .collect();
         if names.len() >= 2 && names.iter().all(|n| vars.contains_key(*n)) {
             let joined: String = names.iter().map(|n| vars[*n].as_str()).collect();
-            if best.as_ref().map_or(true, |b| joined.len() > b.len()) {
+            if best.as_ref().is_none_or(|b| joined.len() > b.len()) {
                 best = Some(joined);
             }
         }

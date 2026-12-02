@@ -209,7 +209,7 @@ impl WeightedPolicy {
                     deterministic.get_or_insert_with(|| format!("{}/{}", f.detector, f.rule_id));
                 }
                 let id = format!("{}/{}", f.detector, f.rule_id);
-                if top.as_ref().map_or(true, |t| t.1 < 1.0) {
+                if top.as_ref().is_none_or(|t| t.1 < 1.0) {
                     top = Some((id, 1.0));
                 }
                 // Still contributes to score_all (for alert-capped stages).
@@ -223,7 +223,7 @@ impl WeightedPolicy {
             if eff < self.options.min_score {
                 continue;
             }
-            if top.as_ref().map_or(true, |t| eff > t.1) {
+            if top.as_ref().is_none_or(|t| eff > t.1) {
                 top = Some((format!("{}/{}", f.detector, f.rule_id), eff));
             }
             let e = best

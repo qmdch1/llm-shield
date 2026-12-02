@@ -26,7 +26,10 @@ chrono.workspace = true
 ipnet.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "any", "sqlite"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "any", "sqlite"] }
+# Not used directly: pins the SQLite C library to a release with the
+# RUSTSEC-2026-0459 (CVE-2026-119375) fix. Range must stay within sqlx's.
+libsqlite3-sys = { version = ">=0.39, <0.41", default-features = false }
 aes-gcm = "0.10.3"
 base64 = "0.22.1"
 metrics = "0.24.2"

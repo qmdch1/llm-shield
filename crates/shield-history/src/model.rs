@@ -112,7 +112,7 @@ impl NotifyTargetRow {
     /// Severity and type-glob filter.
     pub fn accepts(&self, kind: &str, severity: Severity) -> bool {
         self.enabled
-            && self.min_severity.map_or(true, |m| severity >= m)
+            && self.min_severity.is_none_or(|m| severity >= m)
             && (self.types.is_empty() || self.types.iter().any(|g| glob_match(g, kind)))
     }
 }

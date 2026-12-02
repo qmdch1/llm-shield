@@ -92,7 +92,7 @@ pub fn register(registry: Registry, cfg: &Config) -> Result<Registry, DetectErro
         .inbound
         .detectors
         .get("special_token")
-        .map_or(true, |d| d.enabled);
+        .is_none_or(|d| d.enabled);
     if tokens_on {
         registry = registry.with_detector(Arc::new(SpecialTokenDetector));
     }

@@ -186,7 +186,7 @@ fn decode_hex_tokens(text: &str) -> Option<String> {
         } else {
             tok.bytes().filter(u8::is_ascii_hexdigit).collect()
         };
-        if digits.len() % 2 != 0 {
+        if !digits.len().is_multiple_of(2) {
             continue;
         }
         let bytes: Option<Vec<u8>> = digits
@@ -589,7 +589,7 @@ pub fn best_cipher(text: &str) -> Option<(&'static str, String)> {
             if h >= 3
                 && h * 100 >= words * 40
                 && h > base_hits * 2
-                && best.as_ref().map_or(true, |b| h > b.2)
+                && best.as_ref().is_none_or(|b| h > b.2)
             {
                 best = Some((kind, cand, h));
             }

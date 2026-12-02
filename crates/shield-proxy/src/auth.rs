@@ -26,7 +26,7 @@ impl KeyEntry {
     pub fn allows_tool(&self, name: &str) -> bool {
         self.allow_tools
             .as_ref()
-            .map_or(true, |list| list.iter().any(|t| t == name))
+            .is_none_or(|list| list.iter().any(|t| t == name))
     }
 
     pub fn allows_model(&self, model: &str) -> bool {

@@ -362,7 +362,7 @@ pub(crate) fn sanitize_top_level(obj: &mut Map<String, Value>) {
             obj.remove("usage");
         }
     }
-    if !obj.get("choices").map_or(true, Value::is_array) {
+    if !obj.get("choices").is_none_or(Value::is_array) {
         obj.remove("choices");
     }
 }
@@ -383,17 +383,17 @@ pub(crate) fn sanitize_choice(
     if drop_logprobs {
         c.remove("logprobs");
     }
-    if !c.get("index").map_or(true, Value::is_u64) {
+    if !c.get("index").is_none_or(Value::is_u64) {
         c.remove("index");
     }
     // vLLM `stop_reason` may echo a stop string; keep token ids only.
     if !c
         .get("stop_reason")
-        .map_or(true, |v| v.is_null() || v.is_number())
+        .is_none_or(|v| v.is_null() || v.is_number())
     {
         c.remove("stop_reason");
     }
-    let finish_ok = c.get("finish_reason").map_or(true, |v| match v {
+    let finish_ok = c.get("finish_reason").is_none_or(|v| match v {
         Value::Null => true,
         Value::String(s) => s.len() <= 32 && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
         _ => false,
@@ -409,12 +409,12 @@ pub(crate) fn sanitize_message(m: &mut Map<String, Value>) {
     retain_keys(m, MESSAGE_KEYS);
     if !m
         .get("role")
-        .map_or(true, |r| r.as_str().is_some_and(|r| ROLES.contains(&r)))
+        .is_none_or(|r| r.as_str().is_some_and(|r| ROLES.contains(&r)))
     {
         m.remove("role");
     }
     for (name, _) in TEXT_FIELDS {
-        if !m.get(*name).map_or(true, |v| v.is_string() || v.is_null()) {
+        if !m.get(*name).is_none_or(|v| v.is_string() || v.is_null()) {
             m.remove(*name);
         }
     }
@@ -430,10 +430,10 @@ pub(crate) fn sanitize_message(m: &mut Map<String, Value>) {
             calls.retain_mut(|tc| {
                 let Value::Object(t) = tc else { return false };
                 retain_keys(t, &["index", "id", "type", "function"]);
-                if !t.get("index").map_or(true, Value::is_u64) {
+                if !t.get("index").is_none_or(Value::is_u64) {
                     t.remove("index");
                 }
-                if !t.get("id").map_or(true, Value::is_string) {
+                if !t.get("id").is_none_or(Value::is_string) {
                     t.remove("id");
                 }
                 if t.get("type").is_some_and(|v| v != "function") {
@@ -458,7 +458,7 @@ pub(crate) fn sanitize_message(m: &mut Map<String, Value>) {
 
 fn sanitize_function(f: &mut Map<String, Value>) {
     retain_keys(f, &["name", "arguments"]);
-    if !f.get("name").map_or(true, Value::is_string) {
+    if !f.get("name").is_none_or(Value::is_string) {
         f.remove("name");
     }
     match f.get("arguments") {
@@ -604,7 +604,7 @@ pub(crate) async fn inspect_json_response(
                 }
                 None => {}
             }
-        } else if !c.get("text").map_or(true, Value::is_string) {
+        } else if !c.get("text").is_none_or(Value::is_string) {
             c.remove("text");
         }
         if factories.is_empty() {

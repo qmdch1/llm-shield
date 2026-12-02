@@ -786,7 +786,7 @@ async fn upstream_error(resp: reqwest::Response) -> ApiError {
     let mut code = None;
     if resp
         .content_length()
-        .map_or(true, |n| n <= MAX_UPSTREAM_ERROR_BODY as u64)
+        .is_none_or(|n| n <= MAX_UPSTREAM_ERROR_BODY as u64)
     {
         if let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(5), resp.bytes()).await {
             if bytes.len() <= MAX_UPSTREAM_ERROR_BODY {

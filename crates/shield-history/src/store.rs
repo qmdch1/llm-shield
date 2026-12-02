@@ -392,7 +392,7 @@ impl HistoryStore {
             "SELECT {EVENT_COLS} FROM events{} ORDER BY seq DESC LIMIT {lp}",
             w.sql()
         );
-        let rows = sqlx::query_with(&sql, w.args())
+        let rows = sqlx::query_with(sqlx::AssertSqlSafe(sql), w.args())
             .fetch_all(&self.inner.pool)
             .await?;
         let mut items = rows
@@ -410,14 +410,14 @@ impl HistoryStore {
 
     pub async fn get_event(&self, id: &str) -> Result<Option<EventDetail>, HistoryError> {
         let id = normalize_event_id(id);
-        let row = sqlx::query(&format!("SELECT {EVENT_COLS} FROM events WHERE id = $1"))
+        let row = sqlx::query(safe_sql!("SELECT {EVENT_COLS} FROM events WHERE id = $1"))
             .bind(id.clone())
             .fetch_optional(&self.inner.pool)
             .await?;
         let Some(row) = row else { return Ok(None) };
         let event = event_from_row(&row)?;
         let findings = self.findings_of(&id).await?;
-        let deliveries = sqlx::query(&format!(
+        let deliveries = sqlx::query(safe_sql!(
             "SELECT {DELIVERY_COLS} FROM deliveries d \
              LEFT JOIN notify_targets t ON t.id = d.target_id \
              LEFT JOIN events e ON e.id = d.event_id \
@@ -481,7 +481,7 @@ impl HistoryStore {
             "SELECT {expr} AS k, COUNT(*) AS n FROM events{} GROUP BY {expr} ORDER BY {order}",
             w.sql()
         );
-        let rows = sqlx::query_with(&sql, w.args())
+        let rows = sqlx::query_with(sqlx::AssertSqlSafe(sql), w.args())
             .fetch_all(&self.inner.pool)
             .await?;
         rows.iter()
@@ -562,7 +562,7 @@ impl HistoryStore {
              FROM block_history{} ORDER BY ts DESC, id DESC LIMIT {lp}",
             w.sql()
         );
-        let mut items = sqlx::query_with(&sql, w.args())
+        let mut items = sqlx::query_with(sqlx::AssertSqlSafe(sql), w.args())
             .fetch_all(&self.inner.pool)
             .await?
             .iter()
@@ -719,7 +719,7 @@ impl HistoryStore {
              ORDER BY d.created_at DESC, d.id DESC LIMIT {lp}",
             w.sql()
         );
-        let rows = sqlx::query_with(&sql, w.args())
+        let rows = sqlx::query_with(sqlx::AssertSqlSafe(sql), w.args())
             .fetch_all(&self.inner.pool)
             .await?;
         let mut items = Vec::with_capacity(rows.len());
@@ -1207,7 +1207,7 @@ impl HistoryStore {
              FROM findings WHERE event_id IN ({}) ORDER BY event_id, idx",
             phs.join(", ")
         );
-        let rows = sqlx::query_with(&sql, w.args())
+        let rows = sqlx::query_with(sqlx::AssertSqlSafe(sql), w.args())
             .fetch_all(&self.inner.pool)
             .await?;
         let mut map: std::collections::HashMap<String, Vec<FindingRow>> = Default::default();

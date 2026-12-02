@@ -9,6 +9,15 @@
 //! key file and anchored by signed checkpoints; see [`chain`].
 #![forbid(unsafe_code)]
 
+/// `format!` for SQL whose dynamic parts are only compile-time constants
+/// (table/column names) and `$n` placeholders; every value is bound.
+/// Wraps the string in `sqlx::AssertSqlSafe` (sqlx 0.9).
+macro_rules! safe_sql {
+    ($($t:tt)*) => {
+        ::sqlx::AssertSqlSafe(format!($($t)*))
+    };
+}
+
 pub mod chain;
 pub mod clock;
 pub mod crypto;

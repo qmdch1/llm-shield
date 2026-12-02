@@ -480,7 +480,7 @@ fn find_tolerant(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Vec<Cand> {
     let begin = run_back_start(buf, from).min(from);
     for run in digit_runs(buf, begin) {
         let g = &run.groups;
-        if g.last().map_or(true, |l| l.e <= from) {
+        if g.last().is_none_or(|l| l.e <= from) {
             continue;
         }
         for i in 0..g.len() {

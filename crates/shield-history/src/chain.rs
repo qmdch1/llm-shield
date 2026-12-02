@@ -323,7 +323,7 @@ impl HistoryStore {
 
     /// `(seq, hash)` head of an auxiliary chain as stored in the DB.
     pub(crate) async fn load_aux_head(&self, chain: &str) -> Result<(i64, String), HistoryError> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(safe_sql!(
             "SELECT seq, hash FROM {chain} WHERE seq IS NOT NULL ORDER BY seq DESC LIMIT 1"
         ))
         .fetch_optional(self.pool())
@@ -542,7 +542,7 @@ impl HistoryStore {
         let mut seen: HashMap<i64, String> = HashMap::new();
         let mut after = i64::MIN;
         loop {
-            let rows = sqlx::query(&format!(
+            let rows = sqlx::query(safe_sql!(
                 "SELECT {EVENT_COLS} FROM events WHERE seq > $1 ORDER BY seq LIMIT 500"
             ))
             .bind(after)
@@ -623,7 +623,7 @@ impl HistoryStore {
         chain: &str,
         expected: Vec<Expected>,
     ) -> Result<TableReport, HistoryError> {
-        let legacy_unchained: i64 = sqlx::query(&format!(
+        let legacy_unchained: i64 = sqlx::query(safe_sql!(
             "SELECT COUNT(*) AS n FROM {chain} WHERE seq IS NULL"
         ))
         .fetch_one(self.pool())
@@ -663,7 +663,7 @@ impl HistoryStore {
         let cols = aux_cols(chain);
         let mut after = i64::MIN;
         loop {
-            let rows = sqlx::query(&format!(
+            let rows = sqlx::query(safe_sql!(
                 "SELECT {cols} FROM {chain} WHERE seq IS NOT NULL AND seq > $1 ORDER BY seq LIMIT 500"
             ))
             .bind(after)

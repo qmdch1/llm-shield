@@ -313,7 +313,7 @@ impl StreamInspector {
                 }
                 None => {}
             }
-        } else if !c.get("text").map_or(true, Value::is_string) {
+        } else if !c.get("text").is_none_or(Value::is_string) {
             c.remove("text");
         }
         let index = c.get("index").and_then(Value::as_u64).unwrap_or(0);
