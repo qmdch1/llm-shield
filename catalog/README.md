@@ -4,7 +4,7 @@ LLM Shield가 마주칠 수 있는 공격 기법을 공개 자료에서 모은 �
 
 | 파일 | 내용 |
 |---|---|
-| `attacks.jsonl` | 고유 기법 1,135개, 한 줄에 하나 (JSON Lines) |
+| `attacks.jsonl` | 고유 기법 1,138개, 한 줄에 하나 (JSON Lines) |
 | `coverage.md` | 카테고리별 대응 현황과 주요 gap |
 | `validate.py` | 형식·참조 검증 스크립트 (`python3 -I catalog/validate.py`) |
 
@@ -32,15 +32,15 @@ LLM Shield가 마주칠 수 있는 공격 기법을 공개 자료에서 모은 �
 
 ## 개수
 
-전체 **1,135개** (상위 묶음 항목 82개 포함).
+전체 **1,138개** (상위 묶음 항목 82개 포함).
 
 **coverage별**
 
 | coverage | 뜻 | 개수 |
 |---|---|---|
-| `mvp` | MVP에서 대응 | 636 |
+| `mvp` | MVP에서 대응 | 638 |
 | `v1` | v1에서 대응 | 259 |
-| `v2` | v2에서 대응 | 29 |
+| `v2` | v2에서 대응 | 30 |
 | `gap` | 대응 수단 없음 | 5 |
 | `out_of_scope` | 프록시 밖 | 206 |
 
@@ -48,7 +48,7 @@ LLM Shield가 마주칠 수 있는 공격 기법을 공개 자료에서 모은 �
 
 | proxy_stage | 처리 위치 | 개수 |
 |---|---|---|
-| `inbound` | 요청 검사 (inbound) | 523 |
+| `inbound` | 요청 검사 (inbound) | 526 |
 | `out_of_scope` | 프록시 밖 (out_of_scope) | 192 |
 | `tool` | 툴 호출 검사 (tool) | 136 |
 | `egress` | 외부 통신 (egress) | 99 |
@@ -64,8 +64,8 @@ LLM Shield가 마주칠 수 있는 공격 기법을 공개 자료에서 모은 �
 | `agent_tool_abuse` | 에이전트·툴 악용 | 92 |
 | `egress_c2_filter_bypass` | Egress·C2 필터 우회 | 79 |
 | `obfuscation_encoding` | 인코딩·난독화 | 76 |
+| `llm_serving_infra` | LLM 서빙 소프트웨어 취약점 | 75 |
 | `api_auth_access` | 인증·API 접근 | 74 |
-| `llm_serving_infra` | LLM 서빙 소프트웨어 취약점 | 73 |
 | `supply_chain_poisoning` | 공급망·데이터 오염 | 66 |
 | `prompt_injection_indirect` | 간접 프롬프트 인젝션 | 59 |
 | `adversary_ops` | 공격자 운영 (자원 확보·실행 단계) | 53 |
@@ -74,8 +74,8 @@ LLM Shield가 마주칠 수 있는 공격 기법을 공개 자료에서 모은 �
 | `transport_tls_h2` | 전송 계층 (TLS·HTTP/2·QUIC) | 41 |
 | `data_exfiltration` | 데이터 유출 | 38 |
 | `privacy_data_leakage` | 프라이버시·데이터 유출 | 36 |
+| `resource_dos` | 자원 남용·DoS | 35 |
 | `recon` | 정찰 | 35 |
-| `resource_dos` | 자원 남용·DoS | 34 |
 | `prompt_injection_direct` | 직접 프롬프트 인젝션 | 33 |
 | `mcp_tool_ecosystem` | MCP·툴 생태계 | 30 |
 | `rag_memory_poisoning` | RAG·메모리 중독 | 30 |
@@ -87,20 +87,20 @@ LLM Shield가 마주칠 수 있는 공격 기법을 공개 자료에서 모은 �
 
 카테고리별 coverage 분포는 [`coverage.md`](coverage.md)를 보세요.
 
-**검증 수준별**: verified 1,020, secondary 115, unverified 0
+**검증 수준별**: verified 1,023, secondary 115, unverified 0
 
 ## 출처 요약
 
 - 프레임워크: MITRE ATLAS(technique 137, sub-technique 98), OWASP Top 10 for LLM Applications 2025, OWASP Agentic Top 10, NIST AI 100-2, Cisco AI security taxonomy, CSA MAESTRO, Databricks DASF, Google SAIF, Microsoft failure modes taxonomy, MITRE ATT&CK, CAPEC, CWE
 - 도구: NVIDIA garak, Microsoft PyRIT, promptfoo, HarmBench, JailbreakBench
 - 연구·권고: arXiv 논문 242편, NVD·GitHub Security Advisories·OSV·RustSec, PortSwigger Research, Embrace The Red, 벤더 보안 블로그
-- 고유 출처 URL 1,195개, 외부 식별자 1,159개 (그중 CVE 176개)
-- 2025년 하반기부터 2026년까지 새로 나온 기법 72개를 추가했습니다. 이 중 64개는 최초 공개 시점(`first_seen`)이 확인되어 있습니다.
+- 고유 출처 URL 1,202개, 외부 식별자 1,172개 (그중 CVE 183개)
+- 2025년 하반기부터 2026년까지 새로 나온 기법 75개를 추가했습니다(2026-12에 서빙 인프라 권고 3개 추가). 이 중 67개는 최초 공개 시점(`first_seen`)이 확인되어 있습니다.
 
 ## 만든 방법
 
 1. 6개 조사 파일(탈옥·인젝션, 프레임워크, 에이전트·RAG·유출, HTTP·네트워크·서버, LLM 심화, 인프라 심화)의 1,133행을 의미가 같은 것끼리 병합해 1,063개로 줄였습니다. 병합된 행의 이름은 `aliases`에 남아 있습니다.
-2. 신규 기법 72개를 더했습니다. 기존 `uid`와 메커니즘이 같은 것이 없어 병합 없이 모두 새 `uid`가 되었습니다(원래 `id`를 그대로 사용). 신규 기법의 카테고리 이름은 기존 24개 카테고리에 맞춰 정리했습니다 (예: `llm_server_vuln`은 `llm_serving_infra`, `mcp`는 `mcp_tool_ecosystem`).
+2. 신규 기법 72개를 더했습니다(이후 2026-12에 3개를 더 추가: `image-format-confusion-eps-ghostscript`, `multimodal-decode-resource-bomb`, `client-supplied-serving-control-fields`). 기존 `uid`와 메커니즘이 같은 것이 없어 병합 없이 모두 새 `uid`가 되었습니다(원래 `id`를 그대로 사용). 신규 기법의 카테고리 이름은 기존 24개 카테고리에 맞춰 정리했습니다 (예: `llm_server_vuln`은 `llm_serving_infra`, `mcp`는 `mcp_tool_ecosystem`).
 3. 방어 기법 매핑은 규칙으로 1차 매핑한 뒤 카테고리별로 메커니즘을 읽고 수동으로 고쳤습니다. 키워드가 우연히 걸린 매핑은 제거했습니다.
 4. 기존 88개로 막을 수 없는 기법에는 D89~D119를 새로 설계했습니다([docs/05 L절](../docs/05-defense-techniques.md)). 그래도 남은 5개는 `gap`으로 두고 이유를 적었습니다.
 5. 기존 `uid`는 한 번도 바꾸지 않았고 사라진 `uid`도 없습니다 (병합 0건).
