@@ -714,20 +714,21 @@ async fn handle_inner(
             crate::tool_hygiene::inject_decoy(&mut prepared.body, request_tools.as_ref())
         {
             request_tools = Some(t);
+            prepared.modified = true;
         }
     }
     // Prefix-cache isolation (D112): the salt always comes from Shield
     // (client values were rejected/stripped as a server-owned field).
     if endpoint.generates_text() {
         if let Some(salt) = state.inner.cache_salt.salt(&source) {
-            prepared
-                .body
-                .insert(crate::tenant::CACHE_SALT_FIELD.into(), Value::String(salt));
+            prepared.add_field(crate::tenant::CACHE_SALT_FIELD, Value::String(salt));
         }
     }
-    let body = Bytes::from(
-        serde_json::to_vec(&Value::Object(prepared.body)).map_err(|_| ApiError::internal())?,
-    );
+    // Unchanged bodies are forwarded as received (no re-serialization).
+    let body = prepared
+        .body_bytes(&bytes)
+        .map_err(|_| ApiError::internal())?;
+    drop(prepared.body);
     let mut rctx = ictx.clone();
     rctx.prompt_text = Some(result.prompt_text.into());
     rctx.tools = request_tools;

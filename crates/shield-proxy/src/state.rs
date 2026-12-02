@@ -69,9 +69,15 @@ impl AppState {
         let v6 = config.inbound.rate_limit.ipv6_prefix;
         let connections = Counter::new(http.max_connections_per_ip, v6);
         let inflight = Counter::new(http.max_inflight_per_client, v6);
+        // Upstream connections are pooled and kept alive (reqwest keeps
+        // idle connections per host, unbounded count); small request
+        // writes and SSE reads must not wait for Nagle; TCP keepalive
+        // detects dead model servers on idle pooled connections.
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(config.upstream.connect_timeout_s))
             .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()?;
