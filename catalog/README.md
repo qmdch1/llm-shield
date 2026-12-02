@@ -38,21 +38,21 @@ LLM Shield가 마주칠 수 있는 공격 기법을 공개 자료에서 모은 �
 
 | coverage | 뜻 | 개수 |
 |---|---|---|
-| `mvp` | MVP에서 대응 | 638 |
+| `mvp` | MVP에서 대응 | 639 |
 | `v1` | v1에서 대응 | 259 |
 | `v2` | v2에서 대응 | 30 |
 | `gap` | 대응 수단 없음 | 5 |
-| `out_of_scope` | 프록시 밖 | 206 |
+| `out_of_scope` | 프록시 밖 | 205 |
 
 **proxy_stage별**
 
 | proxy_stage | 처리 위치 | 개수 |
 |---|---|---|
 | `inbound` | 요청 검사 (inbound) | 526 |
-| `out_of_scope` | 프록시 밖 (out_of_scope) | 192 |
+| `out_of_scope` | 프록시 밖 (out_of_scope) | 191 |
 | `tool` | 툴 호출 검사 (tool) | 136 |
 | `egress` | 외부 통신 (egress) | 99 |
-| `response` | 응답 검사 (response) | 96 |
+| `response` | 응답 검사 (response) | 97 |
 | `transport` | 전송 계층 (transport) | 75 |
 | `infra` | 인프라 (infra) | 14 |
 

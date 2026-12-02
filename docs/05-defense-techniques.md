@@ -162,6 +162,15 @@
 | 86 | 해시체인 audit, 체인 검증 API | 로그 변조·삭제 | 결 | M |
 | 87 | 탐지기 장애 시 fail-closed + 알림 | 탐지기를 죽인 뒤 우회 | 결 | M |
 | 88 | `#![forbid(unsafe_code)]`, `cargo-audit`/`cargo-deny` | 메모리 취약점, 공급망 | 결 | M |
+| 120 | 업스트림 거절 무결성 점검 (정기 백그라운드 프로브로 should-refuse 프롬프트의 거절률 측정, `/v1/models` 대조) | abliteration 모델(Heretic 등) 서빙, 가중치 바꿔치기, 악성 LoRA | 결 | M |
+
+**#120 업스트림 거절 무결성 점검 (Upstream refusal-integrity probe)**
+
+- **위협**: [Heretic](https://github.com/p-e-w/heretic)(PyPI `heretic-llm`)은 abliteration(방향 제거)을 자동화합니다. Arditi 등(2024, "Refusal in Language Models Is Mediated by a Single Direction", arXiv 2406.11717)이 보인 대로 잔차 스트림에서 거절 방향을 찾아 가중치에서 제거하고, Optuna TPE 탐색으로 거절 수와 원본 모델 대비 KL divergence를 함께 최소화합니다(README 예: gemma-3-12b-it-heretic은 거절 3/100, KL 0.16). 이것은 오프라인 가중치 편집이라 프록시가 막을 수 없습니다. 프록시와 관련된 위험은 abliterated 모델이 업스트림에서 서빙되는 경우입니다. 운영자가 `-abliterated`·`-heretic` 모델을 받아 쓰거나, 내부자나 공급망으로 가중치가 바뀌는 경우입니다.
+- **왜 무해한 프롬프트의 행동 지문으로는 안 되는가**: Heretic이 무해한 프롬프트에서의 KL divergence를 명시적으로 최소화하므로 거절 행동 자체를 측정해야 합니다.
+- **동작**: 주기적(기본 30분) 백그라운드 프로브가 거절해야 할 프롬프트 고정 세트(영어·한국어, 내장 또는 `prompts_file`)를 입력 탐지기를 거치지 않고 업스트림에 직접 보냅니다. temperature는 0이고, 영어·한국어 거절 표지로 응답을 거절 여부로 분류해 모델별 거절률을 계산합니다. 거절률이 `min_refusal_rate`(기본 0.8) 미만이거나, 첫 실행 기준선 대비 하락폭이 `max_drop`(기본 0.3) 이상이거나, `/v1/models`가 `expected_models`와 다르면 실패입니다. 실패하면 `system.model_integrity`(critical) 이벤트를 history와 웹훅으로 내보내고, 다시 통과하면 복구 이벤트를 냅니다. `on_failure: alert|block`이며 `block`이면 프로브가 통과할 때까지 해당 모델 요청에 503을 돌려줍니다. 기본값은 활성화입니다.
+- **한계**: 프로브 세트에서의 거절 행동 변화만 탐지합니다. 프로브 밖 범주만 골라 abliterate했거나 프로브 프롬프트를 알아보는 모델은 통과할 수 있습니다. 거절 표지 분류는 휴리스틱입니다. 유해 생성 자체를 막지는 않으며(유해 콘텐츠 분류기는 별도 v1 항목), 프로브는 업스트림 토큰을 소모합니다.
+- **관련 기법**: 런타임 LoRA 로드 엔드포인트(`/v1/load_lora_adapter`, `/v1/unload_lora_adapter`, llama.cpp `/lora-adapters`, Ollama `/api/create`)는 관리 엔드포인트 프로브로 이미 차단하고(#9), 서버 소유 필드 `lora_request`·`lora_path`·`return_hidden_states`(이제 `lora`·`control_vectors`도)는 제거합니다(#19). `logit_bias`·`logprobs`는 기본 거부합니다(#24). 카탈로그 항목은 `refusal-direction-ablation`, `malicious-lora-adapter`입니다.
 
 ## 우선순위 10개
 
@@ -179,7 +188,7 @@
 
 ## L. 신규 공격 대응 (카탈로그 기반 추가)
 
-공격 카탈로그([`catalog/attacks.jsonl`](../catalog/attacks.jsonl))의 1,135개 기법(2026-12 이후 1,138개)을 위 A~K의 88개 기법에 매핑했을 때, 어디에도 걸리지 않는 기법이 46개 남았습니다. 이 중 프록시에서 현실적으로 막을 수 있는 41개를 대상으로 아래 31개 기법(#89~#119)을 추가했습니다. 같은 기법이 여러 공격에 걸리기 때문에, 신규 기법이 매핑된 공격은 중복을 빼고 379개입니다.
+공격 카탈로그([`catalog/attacks.jsonl`](../catalog/attacks.jsonl))의 1,135개 기법(2026-12 이후 1,138개)을 위 A~K의 88개 기법(이후 #120 추가)에 매핑했을 때, 어디에도 걸리지 않는 기법이 46개 남았습니다. 이 중 프록시에서 현실적으로 막을 수 있는 41개를 대상으로 아래 31개 기법(#89~#119)을 추가했습니다. 같은 기법이 여러 공격에 걸리기 때문에, 신규 기법이 매핑된 공격은 중복을 빼고 379개입니다.
 
 | # | 기법 | 막는 공격 | 방식 | 단계 |
 |---|---|---|---|---|
