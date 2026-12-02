@@ -6,9 +6,29 @@
 - **자동 유출 차단**: 응답 DLP, egress 통제, 요청과 매칭되지 않는 응답 차단으로 요청 없이 데이터가 나가는 것을 막습니다.
 - **알림과 히스토리**: 차단 내역을 등록된 webhook host로 전송하고, 내부 DB에 변조 탐지 가능한 이력으로 남깁니다.
 
-> **상태**: MVP 구현 진행 중입니다. 프록시 기반(인증, rate limit, 요청 검증, 스트리밍 검사, 확장 trait)이 들어가 있고 탐지기·DLP·히스토리·알림·자동 차단은 작업 중입니다. [08. 구현 구조](docs/08-implementation.md) 참고.
+> **상태**: MVP 구현 완료(`feat/mvp`). 프록시, 입력 탐지·정책, 응답 DLP, 히스토리(해시 체인), webhook 알림, 자동 차단, 관리 API가 동작합니다. Egress Guard는 v1 범위입니다. [08. 구현 구조](docs/08-implementation.md) 참고.
 
-## 구조
+## 동작 방식
+
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/flow-static.svg">
+    <img src="docs/assets/flow.svg" alt="LLM Shield 트래픽 흐름: 정상 요청, 공격 차단과 알림, 응답 DLP, egress 차단, 자동 격리" width="100%">
+  </picture>
+</p>
+
+| # | 장면 | 트래픽 위치 | 하는 일 |
+|---|---|---|---|
+| 01 | 정상 요청 | Gate → Normalize → Detect → Policy → LLM → Response DLP | 인증·rate limit·스키마 검사와 탐지를 통과한 요청만 업스트림으로 전달 |
+| 02 | 공격 차단 | Normalize → Detect → Policy | base64·유니코드 등으로 숨긴 인젝션을 정규화로 풀어 탐지, 403(이유 비노출), 히스토리 기록, webhook 알림 |
+| 03 | 응답 유출 차단 | Response DLP | 스트리밍 응답의 주민번호·전화·카드·API 키·canary·system prompt 유출을 청크 경계와 무관하게 마스킹/차단 |
+| 04 | 요청 없는 유출 차단 | Egress Guard *(v1)* | 요청 컨텍스트와 매칭되지 않는 LLM 서버의 외부 통신을 default-deny로 차단 |
+| 05 | 자동 차단 | Auto-block → Gate | 위반 strike 누적 시 사용자 > API 키 > IP 순으로 대상을 골라 단계적으로 격리, 이후 요청은 입구에서 거부 |
+
+모든 차단 이벤트는 History DB(SHA-256 해시 체인)에 먼저 기록되고, outbox를 거쳐 HMAC 서명된 webhook으로 등록된 host에 전달됩니다.
+
+<details>
+<summary>텍스트 구조도</summary>
 
 ```
  Client ──TLS──▶ Ingress ─▶ Auth ─▶ RateLimit ─▶ Normalize ─▶ Inbound Detectors ─▶ Policy
@@ -18,6 +38,10 @@
              Egress Proxy (default-deny, 요청 컨텍스트 바인딩) ◀── LLM 서버의 모든 외부 통신 ─┘
              Event Bus ─▶ History DB (해시 체인) ─▶ Webhook Notifier ─▶ 등록된 host들
 ```
+
+</details>
+
+> 애니메이션은 `python3 scripts/gen_flow_svg.py`로 다시 생성합니다.
 
 ## 문서
 
