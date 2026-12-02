@@ -49,6 +49,15 @@ pub struct ToolGuardConfig {
     /// Max tool calls in one response (D55).
     #[serde(default = "d_max_calls")]
     pub max_tool_calls_per_response: u32,
+    /// What to do when a response exceeds `max_tool_calls_per_response` (D55).
+    #[serde(default = "d_block")]
+    pub max_tool_calls_action: GuardAction,
+    /// Treat any response tool call as undeclared when the request declared
+    /// no tools at all (and no `tool_choice`). Off by default because some
+    /// model servers inject server-side tools; requests that declare tools
+    /// are always checked against their declaration (D51).
+    #[serde(default)]
+    pub require_declared_tools: bool,
     /// Max assistant tool-call rounds already present in the request
     /// conversation (agent loop depth) (D55).
     #[serde(default = "d_max_rounds")]
@@ -84,6 +93,8 @@ impl Default for ToolGuardConfig {
             private_url_arguments: GuardAction::Block,
             injection_arguments: GuardAction::Alert,
             max_tool_calls_per_response: d_max_calls(),
+            max_tool_calls_action: GuardAction::Block,
+            require_declared_tools: false,
             max_tool_rounds: d_max_rounds(),
             max_tools_declared: d_max_tools(),
             duplicate_tool_names: GuardAction::Block,
