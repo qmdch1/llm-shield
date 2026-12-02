@@ -87,6 +87,7 @@ fn target(url: &str, secret: Option<&str>, types: &[&str]) -> NotifyTarget {
         min_severity: None,
         types: types.iter().map(|s| s.to_string()).collect(),
         secret: secret.map(Into::into),
+        format: None,
     }
 }
 
@@ -468,4 +469,67 @@ async fn hostname_resolving_to_loopback_is_rejected_at_send_time() {
     assert!(r.ok, "{r:?}");
     assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
     e.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn slack_format_sends_text_and_keeps_signature() {
+    let e = env().await;
+    let (url, mock) = mock_server(0).await;
+    let mut t = target(&url, Some("topsecret"), &[]);
+    t.format = Some(shield_config::NotifyFormat::Slack);
+    let n = setup(&e, vec![t], 0, opts()).await;
+    e.sink
+        .publish(&event(
+            EventKind::InboundBlocked,
+            "team-a",
+            Category::PromptInjection,
+        ))
+        .await;
+    e.sink.flush().await.unwrap();
+    assert_eq!(n.process_due().await.unwrap(), 1);
+
+    let hits = mock.hits.lock().unwrap().clone();
+    assert_eq!(hits.len(), 1);
+    let (h, body) = &hits[0];
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    let obj = v.as_object().unwrap();
+    assert_eq!(obj.len(), 1, "slack body has only `text`: {body}");
+    let text = v["text"].as_str().unwrap();
+    assert!(text.starts_with("[HIGH] inbound.blocked"), "{text}");
+    assert!(
+        text.contains("key_id=team-a") && text.contains("rules=r1"),
+        "{text}"
+    );
+    let ts: i64 = h["x-shield-timestamp"].to_str().unwrap().parse().unwrap();
+    let sig = h["x-shield-signature"].to_str().unwrap();
+    assert!(verify("topsecret", ts, body.as_bytes(), sig));
+    e.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn standalone_test_event_uses_policy_and_signing() {
+    let (url, mock) = mock_server(0).await;
+    let t = target(&url, Some("k"), &[]);
+    let r = shield_notify::send_test_event(&t, "node-x", &opts()).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.http_status, Some(200));
+    let hits = mock.hits.lock().unwrap().clone();
+    let (h, body) = &hits[0];
+    assert_eq!(h["x-shield-event-type"], "system.test");
+    let ts: i64 = h["x-shield-timestamp"].to_str().unwrap().parse().unwrap();
+    assert!(verify(
+        "k",
+        ts,
+        body.as_bytes(),
+        h["x-shield-signature"].to_str().unwrap()
+    ));
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(v["type"], "system.test");
+    assert_eq!(v["node"], "node-x");
+
+    // Default policy: plain-http loopback target is refused before sending.
+    let r = shield_notify::send_test_event(&t, "n", &NotifyOptions::default()).await;
+    assert!(!r.ok);
+    assert!(r.error.unwrap().contains("https required"));
+    assert_eq!(mock.hits.lock().unwrap().len(), 1);
 }

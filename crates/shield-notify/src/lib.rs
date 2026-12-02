@@ -19,7 +19,7 @@ use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use ipnet::IpNet;
 use sha2::Sha256;
-use shield_config::NotifyConfig;
+use shield_config::{NotifyConfig, NotifyFormat, NotifyTarget};
 use shield_core::Severity;
 use shield_history::{
     status, DeliveryUpdate, DigestRecord, DueDelivery, HistoryError, HistorySink, HistoryStore,
@@ -339,6 +339,179 @@ fn error_chain(e: &dyn std::error::Error) -> String {
     out
 }
 
+/// Slack incoming-webhook body (`{"text": ...}`) for a Shield event payload.
+/// Falls back to the raw payload text if it is not JSON.
+pub fn slack_body(payload: &str) -> String {
+    let text = match serde_json::from_str::<serde_json::Value>(payload) {
+        Ok(v) => {
+            let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("");
+            let mut t = format!(
+                "[{}] {} {}",
+                s("severity").to_ascii_uppercase(),
+                s("type"),
+                s("summary")
+            );
+            let mut extra = Vec::new();
+            if !s("action").is_empty() {
+                extra.push(format!("action={}", s("action")));
+            }
+            if v.get("shadow").and_then(|x| x.as_bool()) == Some(true) {
+                extra.push("shadow".into());
+            }
+            if let Some(r) = v.get("request") {
+                for k in ["client_ip", "key_id", "user_id", "model"] {
+                    if let Some(x) = r.get(k).and_then(|x| x.as_str()) {
+                        extra.push(format!("{k}={x}"));
+                    }
+                }
+            }
+            let rules: Vec<&str> = v
+                .get("findings")
+                .and_then(|f| f.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|f| f.get("rule_id").and_then(|x| x.as_str()))
+                        .take(5)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !rules.is_empty() {
+                extra.push(format!("rules={}", rules.join(",")));
+            }
+            if !s("node").is_empty() {
+                extra.push(format!("node={}", s("node")));
+            }
+            if !extra.is_empty() {
+                t.push_str(" (");
+                t.push_str(&extra.join(" "));
+                t.push(')');
+            }
+            if !s("history_url").is_empty() {
+                t.push(' ');
+                t.push_str(s("history_url"));
+            }
+            t
+        }
+        Err(_) => payload.to_string(),
+    };
+    serde_json::json!({ "text": text }).to_string()
+}
+
+/// Synthetic low-risk `system.test` event payload.
+pub fn test_event_body(event_id: &str, now: DateTime<Utc>, node: &str) -> String {
+    serde_json::json!({
+        "version": shield_history::record::PAYLOAD_VERSION,
+        "event_id": event_id,
+        "occurred_at": shield_history::clock::fmt_ts(now),
+        "type": "system.test",
+        "severity": "info",
+        "action": "allow",
+        "node": node,
+        "findings": [],
+        "summary": "LLM Shield 테스트 알림",
+    })
+    .to_string()
+}
+
+/// Webhook HTTP client: vetted resolver, no redirects, no proxies.
+fn build_client(opts: &NotifyOptions) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(opts.timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        // Connect only to addresses the policy vetted (no DNS rebinding),
+        // and never through an environment-configured proxy.
+        .no_proxy()
+        .dns_resolver(Arc::new(VettingResolver::new(
+            opts.url_policy.clone(),
+            opts.lookup.clone(),
+        )))
+        .user_agent("llm-shield-notify/1")
+        .build()
+        .map_err(|e| format!("http client: {e}"))
+}
+
+/// One signed POST of an event payload (formatted per `format`).
+#[allow(clippy::too_many_arguments)]
+async fn post_event(
+    client: &reqwest::Client,
+    policy: &UrlPolicy,
+    url: &str,
+    secret: Option<&str>,
+    event_id: &str,
+    event_type: &str,
+    payload: &str,
+    format: NotifyFormat,
+    ts: i64,
+) -> Result<u16, String> {
+    // Literal-IP hosts bypass the resolver: check them (and the scheme)
+    // here. Hostnames are vetted by `VettingResolver` at connect time.
+    validate_target_url(url, policy).map_err(|e| format!("target rejected by url policy: {e}"))?;
+    let body = match format {
+        NotifyFormat::Generic => payload.to_string(),
+        NotifyFormat::Slack => slack_body(payload),
+    };
+    let mut req = client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("X-Shield-Event-Id", event_id)
+        .header("X-Shield-Event-Type", event_type)
+        .header("X-Shield-Timestamp", ts.to_string());
+    if let Some(s) = secret.filter(|s| !s.is_empty()) {
+        req = req.header("X-Shield-Signature", sign(s, ts, body.as_bytes()));
+    }
+    match req.body(body).send().await {
+        Ok(r) => Ok(r.status().as_u16()),
+        Err(e) if e.is_timeout() => Err("timeout".into()),
+        Err(e) => Err(format!("request failed: {}", error_chain(&e))),
+    }
+}
+
+fn test_result(res: Result<u16, String>) -> TestResult {
+    match res {
+        Ok(code) => TestResult {
+            ok: (200..300).contains(&code),
+            http_status: Some(code),
+            error: None,
+        },
+        Err(e) => TestResult {
+            ok: false,
+            http_status: None,
+            error: Some(e),
+        },
+    }
+}
+
+/// Sends a synthetic `system.test` event to a configured target without a
+/// running Shield (no history store): same URL policy, resolver, payload
+/// format and HMAC signing as real deliveries. Used by `shield test alert`.
+pub async fn send_test_event(
+    target: &NotifyTarget,
+    node: &str,
+    opts: &NotifyOptions,
+) -> TestResult {
+    let client = match build_client(opts) {
+        Ok(c) => c,
+        Err(e) => return test_result(Err(e)),
+    };
+    let id = format!("evt_test_{}", uuid::Uuid::now_v7().simple());
+    let now = Utc::now();
+    let body = test_event_body(&id, now, node);
+    test_result(
+        post_event(
+            &client,
+            &opts.url_policy,
+            &target.url,
+            target.secret.as_deref(),
+            &id,
+            "system.test",
+            &body,
+            target.effective_format(),
+            now.timestamp(),
+        )
+        .await,
+    )
+}
+
 /// Options not (yet) present in [`NotifyConfig`].
 #[derive(Clone)]
 pub struct NotifyOptions {
@@ -416,6 +589,8 @@ struct Inner {
     dedup_window: chrono::Duration,
     opts: NotifyOptions,
     breakers: Mutex<HashMap<String, Breaker>>,
+    /// Payload format of config targets by URL (others: by URL host).
+    formats: HashMap<String, NotifyFormat>,
     /// (target_id, dedup key) -> window.
     dedup: Mutex<HashMap<(String, String), DedupWindow>>,
 }
@@ -450,19 +625,12 @@ impl Notifier {
         history: Arc<HistorySink>,
         opts: NotifyOptions,
     ) -> Result<Self, HistoryError> {
-        let client = reqwest::Client::builder()
-            .timeout(opts.timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            // Connect only to addresses the policy vetted (no DNS rebinding),
-            // and never through an environment-configured proxy.
-            .no_proxy()
-            .dns_resolver(Arc::new(VettingResolver::new(
-                opts.url_policy.clone(),
-                opts.lookup.clone(),
-            )))
-            .user_agent("llm-shield-notify/1")
-            .build()
-            .map_err(|e| HistoryError::Config(format!("http client: {e}")))?;
+        let client = build_client(&opts).map_err(HistoryError::Config)?;
+        let formats = cfg
+            .targets
+            .iter()
+            .map(|t| (t.url.clone(), t.effective_format()))
+            .collect();
         Ok(Self {
             inner: Arc::new(Inner {
                 store: history.store().clone(),
@@ -472,6 +640,7 @@ impl Notifier {
                 dedup_window: chrono::Duration::seconds(cfg.dedup_window_s as i64),
                 opts,
                 breakers: Mutex::new(HashMap::new()),
+                formats,
                 dedup: Mutex::new(HashMap::new()),
             }),
         })
@@ -716,27 +885,24 @@ impl Notifier {
         event_type: &str,
         body: &str,
     ) -> Result<u16, String> {
-        // Literal-IP hosts bypass the resolver: check them (and the scheme)
-        // here. Hostnames are vetted by `VettingResolver` at connect time.
-        validate_target_url(url, &self.inner.opts.url_policy)
-            .map_err(|e| format!("target rejected by url policy: {e}"))?;
-        let ts = self.now().timestamp();
-        let mut req = self
+        let format = self
             .inner
-            .client
-            .post(url)
-            .header("Content-Type", "application/json")
-            .header("X-Shield-Event-Id", event_id)
-            .header("X-Shield-Event-Type", event_type)
-            .header("X-Shield-Timestamp", ts.to_string());
-        if let Some(s) = secret.filter(|s| !s.is_empty()) {
-            req = req.header("X-Shield-Signature", sign(s, ts, body.as_bytes()));
-        }
-        match req.body(body.to_string()).send().await {
-            Ok(r) => Ok(r.status().as_u16()),
-            Err(e) if e.is_timeout() => Err("timeout".into()),
-            Err(e) => Err(format!("request failed: {}", error_chain(&e))),
-        }
+            .formats
+            .get(url)
+            .copied()
+            .unwrap_or_else(|| NotifyFormat::for_url(url));
+        post_event(
+            &self.inner.client,
+            &self.inner.opts.url_policy,
+            url,
+            secret,
+            event_id,
+            event_type,
+            body,
+            format,
+            self.now().timestamp(),
+        )
+        .await
     }
 
     /// Sends a synthetic `system.test` event straight to a target (not via
@@ -744,36 +910,11 @@ impl Notifier {
     pub async fn send_test(&self, target: &NotifyTargetRow) -> Result<TestResult, HistoryError> {
         let secret = self.inner.store.target_secret(target)?;
         let id = format!("evt_test_{}", uuid::Uuid::now_v7().simple());
-        let now = self.now();
-        let body = serde_json::json!({
-            "version": shield_history::record::PAYLOAD_VERSION,
-            "event_id": id,
-            "occurred_at": shield_history::clock::fmt_ts(now),
-            "type": "system.test",
-            "severity": "info",
-            "action": "allow",
-            "node": self.inner.node,
-            "findings": [],
-            "summary": "LLM Shield 테스트 알림",
-        })
-        .to_string();
-        Ok(
-            match self
-                .post(&target.url, secret.as_deref(), &id, "system.test", &body)
-                .await
-            {
-                Ok(code) => TestResult {
-                    ok: (200..300).contains(&code),
-                    http_status: Some(code),
-                    error: None,
-                },
-                Err(e) => TestResult {
-                    ok: false,
-                    http_status: None,
-                    error: Some(e),
-                },
-            },
-        )
+        let body = test_event_body(&id, self.now(), &self.inner.node);
+        Ok(test_result(
+            self.post(&target.url, secret.as_deref(), &id, "system.test", &body)
+                .await,
+        ))
     }
 
     async fn run(self, mut stop: tokio::sync::watch::Receiver<bool>) {

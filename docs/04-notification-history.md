@@ -81,7 +81,15 @@ notify:
       min_severity: high                 # optional
       types: ["inbound.*", "egress.*"]   # optional, default is all
       secret: ${SOC_HOOK_SECRET}         # optional, adds a signature header if present
+      format: generic                    # optional: generic | slack (default: slack for hooks.slack.com)
 ```
+
+Or from the command line (edits the config file; restart to apply):
+`shield set alert https://alert.corp.local/shield [--secret S] [--min-severity high]`,
+`shield unset alert <url>|all`, `shield test alert`.
+
+`format: slack` sends a Slack incoming-webhook body (`{"text": "[HIGH] inbound.blocked ..."}`)
+instead of the event JSON; the `X-Shield-*` headers and HMAC signature are unchanged.
 
 **Runtime registration** (stored in the DB, applied without a restart)
 
