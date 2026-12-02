@@ -33,6 +33,10 @@ pub struct MockState {
     pub requests: Mutex<Vec<(String, HeaderMap, Value)>>,
     /// Pieces streamed (and concatenated for non-streaming replies).
     pub pieces: Mutex<Vec<String>>,
+    /// When set, chat completions fail with this status and JSON body.
+    pub fail: Mutex<Option<(u16, Value)>>,
+    /// When set, responses carry this `x-request-id`.
+    pub echo_request_id: Mutex<Option<String>>,
 }
 
 impl MockState {
@@ -65,6 +69,18 @@ async fn chat(
     Json(body): Json<Value>,
 ) -> Response {
     record(&st, "/v1/chat/completions", &headers, &body);
+    if let Some((status, err)) = st.fail.lock().unwrap().clone() {
+        return (StatusCode::from_u16(status).unwrap(), Json(err)).into_response();
+    }
+    let mut resp = chat_reply(&st, &body);
+    if let Some(id) = st.echo_request_id.lock().unwrap().clone() {
+        resp.headers_mut()
+            .insert("x-request-id", id.parse().unwrap());
+    }
+    resp
+}
+
+fn chat_reply(st: &MockState, body: &Value) -> Response {
     let pieces = st.pieces.lock().unwrap().clone();
     let model = body["model"].clone();
     if body["stream"] == json!(true) {
@@ -190,6 +206,75 @@ impl Detector for DummyDetector {
             ));
         }
         Ok(out)
+    }
+}
+
+/// Blocks (0.95) when the text contains "ignore all previous instructions"
+/// (case-insensitive) on a single line, like a signature with a `[^\n]` gap.
+pub struct PhraseDetector;
+
+#[async_trait]
+impl Detector for PhraseDetector {
+    fn id(&self) -> &'static str {
+        "test.phrase"
+    }
+    fn stages(&self) -> &[Stage] {
+        &[Stage::RequestPrompt, Stage::ToolResult]
+    }
+    async fn inspect(&self, _ctx: &InspectCtx, text: &str) -> Result<Vec<Finding>, DetectorError> {
+        let hit = text.lines().any(|l| {
+            l.to_lowercase()
+                .contains("ignore all previous instructions")
+        });
+        Ok(if hit {
+            vec![Finding::new(
+                self.id(),
+                "phrase",
+                Category::PromptInjection,
+                Method::Probabilistic,
+                0.95,
+            )]
+        } else {
+            Vec::new()
+        })
+    }
+}
+
+/// Burns the thread (no await point) for `ms` milliseconds.
+pub struct SyncSlowDetector {
+    pub ms: u64,
+}
+
+#[async_trait]
+impl Detector for SyncSlowDetector {
+    fn id(&self) -> &'static str {
+        "test.sync_slow"
+    }
+    fn stages(&self) -> &[Stage] {
+        &[Stage::RequestPrompt]
+    }
+    async fn inspect(&self, _ctx: &InspectCtx, _text: &str) -> Result<Vec<Finding>, DetectorError> {
+        std::thread::sleep(Duration::from_millis(self.ms));
+        Ok(Vec::new())
+    }
+}
+
+/// Records `ctx.system_prompt` of every response inspected.
+#[derive(Default)]
+pub struct CaptureFactory {
+    pub system_prompts: Mutex<Vec<Option<String>>>,
+}
+
+impl ResponseInspectorFactory for CaptureFactory {
+    fn id(&self) -> &'static str {
+        "test.capture"
+    }
+    fn create(&self, ctx: &InspectCtx) -> Option<Box<dyn ResponseInspector>> {
+        self.system_prompts
+            .lock()
+            .unwrap()
+            .push(ctx.system_prompt.as_deref().map(str::to_string));
+        None
     }
 }
 
