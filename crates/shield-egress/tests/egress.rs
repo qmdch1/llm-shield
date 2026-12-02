@@ -1,0 +1,603 @@
+//! End-to-end tests against local listeners. A test resolver maps every
+//! name to 127.0.0.1; positive cases put 127.0.0.1/32 in `allow_private`.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chrono::Utc;
+use shield_config::EgressConfig;
+use shield_core::{
+    ActiveRequest, ActiveRequestGuard, ActiveRequestTable, Category, EventKind, MemorySink,
+    Registry, SecurityEvent, Severity, Stage,
+};
+use shield_egress::{EgressProxy, ResolveFuture, Resolver};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+use tokio_rustls::rustls;
+use uuid::Uuid;
+
+const LOCAL: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
+/// Every name resolves to 127.0.0.1.
+struct AllLocal;
+
+impl Resolver for AllLocal {
+    fn resolve(&self, _host: &str) -> ResolveFuture {
+        Box::pin(async { Ok(vec![LOCAL]) })
+    }
+}
+
+struct Harness {
+    addr: SocketAddr,
+    sink: MemorySink,
+    table: ActiveRequestTable,
+    _stop: oneshot::Sender<()>,
+}
+
+impl Harness {
+    fn activate(&self) -> ActiveRequestGuard {
+        self.table.register(ActiveRequest {
+            request_id: Uuid::now_v7(),
+            started_at: Utc::now(),
+            client_ip: LOCAL,
+            key_id: Some("team-a".into()),
+            user_id: None,
+            path: "/v1/chat/completions".into(),
+            model: Some("llama".into()),
+        })
+    }
+
+    async fn events(&self, n: usize) -> Vec<SecurityEvent> {
+        for _ in 0..300 {
+            let ev = self.sink.events();
+            if ev.len() >= n {
+                return ev;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        self.sink.events()
+    }
+}
+
+fn base_cfg() -> EgressConfig {
+    EgressConfig {
+        allow: vec!["api.test:*".into(), "*.mirror.test:*".into()],
+        allow_private: vec!["127.0.0.1/32".parse().unwrap()],
+        ..EgressConfig::default()
+    }
+}
+
+async fn start_with(cfg: EgressConfig, window: Option<Duration>) -> Harness {
+    let sink = MemorySink::new();
+    let table = ActiveRequestTable::new();
+    let registry = Registry::new()
+        .with_sink(Arc::new(sink.clone()))
+        .with_active_requests(table.clone());
+    let mut b = EgressProxy::builder(&cfg, registry).resolver(Arc::new(AllLocal));
+    if let Some(w) = window {
+        b = b.event_window(w);
+    }
+    let proxy = b.build().expect("valid config");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    tokio::spawn(proxy.serve(listener, async move {
+        let _ = rx.await;
+    }));
+    Harness {
+        addr,
+        sink,
+        table,
+        _stop: tx,
+    }
+}
+
+async fn start(cfg: EgressConfig) -> Harness {
+    start_with(cfg, None).await
+}
+
+/// Echo server; returns its port and an accept counter.
+async fn echo_server() -> (u16, Arc<AtomicUsize>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = accepted.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let (mut r, mut w) = s.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+    (port, accepted)
+}
+
+/// Minimal HTTP server: records the raw request (head + Content-Length
+/// body) and answers `200` with the body echoed after "hello:".
+async fn http_server() -> (u16, Arc<Mutex<Vec<String>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let log = log.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    let n = s.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break p + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                let cl: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse().unwrap())
+                    })
+                    .unwrap_or(0);
+                while buf.len() < head_end + cl {
+                    let n = s.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let body = String::from_utf8_lossy(&buf[head_end..]).to_string();
+                log.lock().unwrap().push(format!("{head}{body}"));
+                let reply = format!("hello:{body}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    (port, seen)
+}
+
+/// Sends a CONNECT and returns the stream plus the response head.
+async fn connect(addr: SocketAddr, target: &str, extra: &str) -> (TcpStream, String) {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{extra}\r\n");
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        match s.read(&mut b).await {
+            Ok(1) => head.push(b[0]),
+            _ => break,
+        }
+    }
+    (s, String::from_utf8_lossy(&head).to_string())
+}
+
+fn status(head: &str) -> u16 {
+    head.split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
+
+async fn read_to_end(s: &mut TcpStream) -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out)).await;
+    out
+}
+
+fn tls_config() -> Arc<rustls::ClientConfig> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    Arc::new(
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth(),
+    )
+}
+
+/// A real ClientHello (first flight) produced by rustls.
+fn client_hello(sni: &str) -> Vec<u8> {
+    let name = rustls::pki_types::ServerName::try_from(sni.to_string()).unwrap();
+    let mut conn = rustls::ClientConnection::new(tls_config(), name).unwrap();
+    let mut out = Vec::new();
+    conn.write_tls(&mut out).unwrap();
+    out
+}
+
+fn rule(ev: &SecurityEvent) -> &str {
+    ev.findings[0].rule_id.as_str()
+}
+
+fn assert_egress_event(ev: &SecurityEvent, rule_id: &str, severity: Severity) {
+    assert_eq!(ev.kind, EventKind::EgressBlocked);
+    assert_eq!(ev.stage, Stage::Egress);
+    assert_eq!(ev.findings[0].category, Category::EgressViolation);
+    assert_eq!(rule(ev), rule_id);
+    assert_eq!(ev.severity, severity);
+}
+
+#[tokio::test]
+async fn deny_without_active_request_is_critical() {
+    let (port, accepted) = echo_server().await;
+    let h = start(base_cfg()).await;
+    let (_s, head) = connect(h.addr, &format!("api.test:{port}"), "").await;
+    assert_eq!(status(&head), 403, "{head}");
+    let ev = h.events(1).await;
+    assert_eq!(ev.len(), 1);
+    assert_egress_event(&ev[0], "egress.unsolicited_egress", Severity::Critical);
+    assert!(ev[0].findings[0]
+        .evidence
+        .contains(&format!("api.test:{port}")));
+    assert_eq!(ev[0].request_id, None);
+    assert_eq!(accepted.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn connect_tunnel_flows_both_ways() {
+    let (port, accepted) = echo_server().await;
+    let h = start(base_cfg()).await;
+    let _req = h.activate();
+    let (mut s, head) = connect(h.addr, &format!("API.test.:{port}"), "").await;
+    assert_eq!(status(&head), 200, "{head}");
+    let mut payload = client_hello("api.test");
+    payload.extend_from_slice(b"after-hello payload");
+    s.write_all(&payload).await.unwrap();
+    let mut back = vec![0u8; payload.len()];
+    tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut back))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(back, payload);
+    s.write_all(b"more").await.unwrap();
+    let mut more = [0u8; 4];
+    s.read_exact(&mut more).await.unwrap();
+    assert_eq!(&more, b"more");
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    drop(s);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(h.sink.events().is_empty());
+}
+
+#[tokio::test]
+async fn plain_http_is_forwarded() {
+    let (port, seen) = http_server().await;
+    let h = start(base_cfg()).await;
+    let req = h.activate();
+    let mut s = TcpStream::connect(h.addr).await.unwrap();
+    let msg = format!(
+        "POST http://api.test:{port}/v1/x?q=1 HTTP/1.1\r\nHost: api.test:{port}\r\n\
+         Proxy-Authorization: Bearer {}\r\nProxy-Connection: keep-alive\r\nX-Custom: 1\r\n\
+         Content-Length: 3\r\n\r\nabc",
+        req.id()
+    );
+    s.write_all(msg.as_bytes()).await.unwrap();
+    let resp = String::from_utf8(read_to_end(&mut s).await).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    assert!(resp.ends_with("hello:abc"), "{resp}");
+    let got = seen.lock().unwrap().pop().unwrap();
+    assert!(got.starts_with("POST /v1/x?q=1 HTTP/1.1\r\n"), "{got}");
+    assert!(got.contains(&format!("Host: api.test:{port}\r\n")), "{got}");
+    assert!(got.contains("X-Custom: 1\r\n"));
+    assert!(got.contains("Connection: close\r\n"));
+    assert!(!got.to_ascii_lowercase().contains("proxy-"), "{got}");
+    assert!(got.ends_with("\r\n\r\nabc"));
+    assert!(h.sink.events().is_empty());
+}
+
+#[tokio::test]
+async fn plain_http_rejects_bad_forms() {
+    let (port, seen) = http_server().await;
+    let h = start(base_cfg()).await;
+    let _req = h.activate();
+    for (msg, want) in [
+        ("GET / HTTP/1.1\r\nHost: api.test\r\n\r\n".to_string(), 400),
+        (
+            format!("GET https://api.test:{port}/ HTTP/1.1\r\n\r\n"),
+            400,
+        ),
+        (
+            format!("POST http://api.test:{port}/ HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"),
+            411,
+        ),
+        (
+            format!("GET http://api.test:{port}/ HTTP/1.1\r\nHost: evil.test\r\n\r\n"),
+            403,
+        ),
+    ] {
+        let mut s = TcpStream::connect(h.addr).await.unwrap();
+        s.write_all(msg.as_bytes()).await.unwrap();
+        let resp = String::from_utf8(read_to_end(&mut s).await).unwrap();
+        assert_eq!(status(&resp), want, "{msg:?} -> {resp}");
+    }
+    assert!(seen.lock().unwrap().is_empty());
+    let ev = h.events(1).await;
+    assert_eq!(rule(&ev[0]), "egress.host_header_mismatch");
+}
+
+#[tokio::test]
+async fn deny_not_allowlisted_and_ip_forms() {
+    let (port, accepted) = echo_server().await;
+    let h = start(base_cfg()).await;
+    let req = h.activate();
+    let (_s, head) = connect(h.addr, &format!("other.test:{port}"), "").await;
+    assert_eq!(status(&head), 403);
+    // literal IP that is not allowlisted
+    let (_s, head) = connect(h.addr, &format!("127.0.0.1:{port}"), "").await;
+    assert_eq!(status(&head), 403);
+    // numeric encodings of 127.0.0.1 (D119)
+    let (_s, head) = connect(h.addr, &format!("2130706433:{port}"), "").await;
+    assert_eq!(status(&head), 403);
+    let (_s, head) = connect(h.addr, &format!("0x7f.1:{port}"), "").await;
+    assert_eq!(status(&head), 403);
+    // allowlisted host on a port outside default_ports
+    let mut cfg = base_cfg();
+    cfg.allow = vec!["api.test".into()];
+    let h2 = start(cfg).await;
+    let _r2 = h2.activate();
+    let (_s, head) = connect(h2.addr, &format!("api.test:{port}"), "").await;
+    assert_eq!(status(&head), 403);
+
+    let ev = h.events(4).await;
+    let rules: Vec<&str> = ev.iter().map(rule).collect();
+    assert_eq!(
+        rules,
+        [
+            "egress.not_allowlisted",
+            "egress.not_allowlisted",
+            "egress.invalid_host",
+            "egress.invalid_host"
+        ]
+    );
+    assert_eq!(ev[0].severity, Severity::High);
+    assert_eq!(ev[0].request_id, Some(req.id()));
+    assert_eq!(ev[0].path.as_deref(), Some("/v1/chat/completions"));
+    assert_eq!(rule(&h2.events(1).await[0]), "egress.not_allowlisted");
+    assert_eq!(accepted.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn literal_ip_allowed_when_allowlisted() {
+    let (port, _) = echo_server().await;
+    let mut cfg = base_cfg();
+    cfg.allow = vec![format!("127.0.0.0/8:{port}")];
+    let h = start(cfg).await;
+    let _req = h.activate();
+    let (mut s, head) = connect(h.addr, &format!("127.0.0.1:{port}"), "").await;
+    assert_eq!(status(&head), 200, "{head}");
+    // An SNI on a literal-IP tunnel is fronting.
+    s.write_all(&client_hello("api.test")).await.unwrap();
+    assert!(read_to_end(&mut s).await.is_empty());
+    assert_eq!(rule(&h.events(1).await[0]), "egress.sni_mismatch");
+}
+
+#[tokio::test]
+async fn deny_private_resolution_without_allow_private() {
+    let (port, accepted) = echo_server().await;
+    let mut cfg = base_cfg();
+    cfg.allow_private.clear();
+    let h = start(cfg).await;
+    let _req = h.activate();
+    let (_s, head) = connect(h.addr, &format!("api.test:{port}"), "").await;
+    assert_eq!(status(&head), 403);
+    let ev = h.events(1).await;
+    assert_egress_event(&ev[0], "egress.private_address", Severity::High);
+    assert!(ev[0].findings[0].evidence.contains("127.0.0.1"));
+    assert_eq!(accepted.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn deny_sni_mismatch_with_rustls_client() {
+    let (port, accepted) = echo_server().await;
+    let h = start(base_cfg()).await;
+    let _req = h.activate();
+    let (s, head) = connect(h.addr, &format!("api.test:{port}"), "").await;
+    assert_eq!(status(&head), 200);
+    let connector = tokio_rustls::TlsConnector::from(tls_config());
+    let name = rustls::pki_types::ServerName::try_from("blocked.example").unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(5), connector.connect(name, s))
+        .await
+        .unwrap();
+    assert!(res.is_err(), "handshake must not complete");
+    let ev = h.events(1).await;
+    assert_egress_event(&ev[0], "egress.sni_mismatch", Severity::High);
+    assert!(ev[0].findings[0].evidence.contains("blocked.example"));
+    assert_eq!(accepted.load(Ordering::SeqCst), 0, "no upstream dial");
+}
+
+#[tokio::test]
+async fn deny_non_tls_connect() {
+    let (port, accepted) = echo_server().await;
+    let h = start(base_cfg()).await;
+    let _req = h.activate();
+    let (mut s, head) = connect(h.addr, &format!("api.test:{port}"), "").await;
+    assert_eq!(status(&head), 200);
+    s.write_all(b"GET /exfil HTTP/1.1\r\n\r\n").await.unwrap();
+    assert!(read_to_end(&mut s).await.is_empty());
+    let ev = h.events(1).await;
+    assert_egress_event(&ev[0], "egress.non_tls_tunnel", Severity::High);
+    assert_eq!(accepted.load(Ordering::SeqCst), 0);
+
+    // Opt-in: plain tunnels pass.
+    let mut cfg = base_cfg();
+    cfg.allow_non_tls_connect = true;
+    let h2 = start(cfg).await;
+    let _r2 = h2.activate();
+    let (mut s, head) = connect(h2.addr, &format!("api.test:{port}"), "").await;
+    assert_eq!(status(&head), 200);
+    s.write_all(b"plain").await.unwrap();
+    let mut back = [0u8; 5];
+    s.read_exact(&mut back).await.unwrap();
+    assert_eq!(&back, b"plain");
+}
+
+#[tokio::test]
+async fn label_guard() {
+    let (port, _) = echo_server().await;
+    let h = start(base_cfg()).await;
+    let _req = h.activate();
+    let long = format!("{}.mirror.test:{port}", "a".repeat(55));
+    let (_s, head) = connect(h.addr, &long, "").await;
+    assert_eq!(status(&head), 403);
+    let encoded = format!("mfrggzdfmztwq2lknnwg23tpobyxe43u.mirror.test:{port}");
+    let (_s, head) = connect(h.addr, &encoded, "").await;
+    assert_eq!(status(&head), 403);
+    let fine = format!("huggingface-models.mirror.test:{port}");
+    let (_s, head) = connect(h.addr, &fine, "").await;
+    assert_eq!(status(&head), 200);
+    let ev = h.events(2).await;
+    let rules: Vec<&str> = ev.iter().map(rule).collect();
+    assert_eq!(
+        rules,
+        ["egress.dns_label_too_long", "egress.dns_label_encoded"]
+    );
+}
+
+#[tokio::test]
+async fn upload_cap_closes_tunnel() {
+    let (port, _) = echo_server().await;
+    let mut cfg = base_cfg();
+    cfg.max_upload_bytes = 4096;
+    let h = start(cfg).await;
+    let req = h.activate();
+    let (mut s, head) = connect(h.addr, &format!("api.test:{port}"), "").await;
+    assert_eq!(status(&head), 200);
+    let hello = client_hello("api.test");
+    s.write_all(&hello).await.unwrap();
+    let mut back = vec![0u8; hello.len()];
+    s.read_exact(&mut back).await.unwrap();
+    let big = vec![b'x'; 16 * 1024];
+    let _ = s.write_all(&big).await;
+    let rest = read_to_end(&mut s).await;
+    assert!(
+        hello.len() + rest.len() <= 4096,
+        "echoed {} bytes",
+        rest.len()
+    );
+    let ev = h.events(1).await;
+    assert_egress_event(&ev[0], "egress.upload_cap", Severity::High);
+    assert_eq!(ev[0].request_id, Some(req.id()));
+
+    // Plain HTTP with a declared body over the cap is refused up front.
+    let mut s = TcpStream::connect(h.addr).await.unwrap();
+    let msg = format!(
+        "POST http://api.test:{port}/ HTTP/1.1\r\nHost: api.test:{port}\r\nContent-Length: 5000\r\n\r\n"
+    );
+    s.write_all(msg.as_bytes()).await.unwrap();
+    let resp = String::from_utf8(read_to_end(&mut s).await).unwrap();
+    assert_eq!(status(&resp), 413, "{resp}");
+}
+
+#[tokio::test]
+async fn token_binding() {
+    let (port, _) = echo_server().await;
+    let mut cfg = base_cfg();
+    cfg.binding = shield_config::EgressBinding::Token;
+    let h = start(cfg).await;
+    let req = h.activate();
+    let target = format!("api.test:{port}");
+
+    let (_s, head) = connect(h.addr, &target, "").await;
+    assert_eq!(status(&head), 407, "{head}");
+    assert!(head.contains("Proxy-Authenticate: Bearer"));
+    let stale = format!("Proxy-Authorization: Bearer {}\r\n", Uuid::now_v7());
+    let (_s, head) = connect(h.addr, &target, &stale).await;
+    assert_eq!(status(&head), 403);
+
+    let bearer = format!("Proxy-Authorization: Bearer {}\r\n", req.id());
+    let (_s, head) = connect(h.addr, &target, &bearer).await;
+    assert_eq!(status(&head), 200);
+    let header = format!("X-Shield-Request-Id: {}\r\n", req.id());
+    let (_s, head) = connect(h.addr, &target, &header).await;
+    assert_eq!(status(&head), 200);
+
+    let ev = h.events(2).await;
+    let rules: Vec<&str> = ev.iter().map(rule).collect();
+    assert_eq!(
+        rules,
+        [
+            "egress.missing_request_token",
+            "egress.unknown_request_token"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn event_aggregation() {
+    let (port, _) = echo_server().await;
+    let h = start_with(base_cfg(), Some(Duration::from_millis(300))).await;
+    let target = format!("api.test:{port}");
+    for _ in 0..5 {
+        let (_s, head) = connect(h.addr, &target, "").await;
+        assert_eq!(status(&head), 403);
+    }
+    // A different destination is a separate key.
+    let (_s, _) = connect(h.addr, &format!("other.test:{port}"), "").await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(h.sink.events().len(), 2, "first denial per key only");
+
+    let ev = h.events(3).await;
+    assert_eq!(ev.len(), 3);
+    let summary = &ev[2];
+    assert_eq!(rule(summary), "egress.unsolicited_egress");
+    let text = summary.reason_text.as_deref().unwrap();
+    assert!(text.contains("repeated 4 more"), "{text}");
+}
+
+#[tokio::test]
+async fn max_tunnels_rejects_excess() {
+    let mut cfg = base_cfg();
+    cfg.max_tunnels = 1;
+    let h = start(cfg).await;
+    let _idle = TcpStream::connect(h.addr).await.unwrap(); // holds the only slot
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut s = TcpStream::connect(h.addr).await.unwrap();
+    let resp = String::from_utf8(read_to_end(&mut s).await).unwrap();
+    assert_eq!(status(&resp), 503, "{resp}");
+    let ev = h.events(1).await;
+    assert_eq!(rule(&ev[0]), "egress.max_tunnels");
+}
+
+#[tokio::test]
+async fn slow_header_times_out() {
+    let mut cfg = base_cfg();
+    cfg.header_timeout = shield_config::DurationSpec(Duration::from_secs(1));
+    let h = start(cfg).await;
+    let mut s = TcpStream::connect(h.addr).await.unwrap();
+    s.write_all(b"CONNECT api.test:443 HTTP/1.1\r\n")
+        .await
+        .unwrap();
+    let resp = String::from_utf8(read_to_end(&mut s).await).unwrap();
+    assert_eq!(status(&resp), 408, "{resp}");
+}
+
+#[tokio::test]
+async fn tunnel_closes_when_request_ends() {
+    let (port, _) = echo_server().await;
+    let h = start(base_cfg()).await;
+    let req = h.activate();
+    let (mut s, head) = connect(h.addr, &format!("api.test:{port}"), "").await;
+    assert_eq!(status(&head), 200);
+    let hello = client_hello("api.test");
+    s.write_all(&hello).await.unwrap();
+    let mut back = vec![0u8; hello.len()];
+    s.read_exact(&mut back).await.unwrap();
+    drop(req); // the user request finished
+    let started = std::time::Instant::now();
+    assert!(read_to_end(&mut s).await.is_empty());
+    assert!(started.elapsed() < Duration::from_secs(3));
+}

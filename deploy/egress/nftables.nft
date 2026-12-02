@@ -1,0 +1,62 @@
+#!/usr/sbin/nft -f
+# LLM Shield Egress Guard: host default-deny for outbound traffic (D76).
+#
+# The LLM server (vLLM / Ollama / llama.cpp / TGI) and its tool runners may
+# open new outbound connections ONLY to Shield's egress listener. Shield's
+# own user may connect out (it dials the vetted destinations). Replies to
+# inbound connections (clients -> LLM API) are unaffected (ct established).
+#
+# Adjust the defines, then:  nft -c -f nftables.nft && nft -f nftables.nft
+# Persist: include it from /etc/nftables.conf (Debian/RHEL) and enable
+# nftables.service. Test from the LLM user:  sudo -u vllm curl -m3 https://example.com
+# must fail; with HTTPS_PROXY set it must go through Shield.
+
+define SHIELD_UID     = 990          # uid of the shield service (id -u shield)
+define LLM_UID        = 991          # uid of the LLM server / tool runner
+define EGRESS_ADDR4   = 127.0.0.1    # listen.egress address (IPv4)
+define EGRESS_PORT    = 3128         # listen.egress port
+define SHIELD_ADMIN   = 9090         # listen.admin port (never reachable from the LLM)
+
+table inet llm_shield_egress
+delete table inet llm_shield_egress
+
+table inet llm_shield_egress {
+    chain output {
+        type filter hook output priority filter; policy accept;
+
+        # Replies on connections that were accepted before (inbound API
+        # traffic, or outbound connections already allowed below).
+        ct state established,related accept
+
+        # Shield itself dials the destinations it has vetted.
+        meta skuid $SHIELD_UID accept
+
+        # Everything the LLM user starts goes through the egress chain.
+        meta skuid $LLM_UID jump llm_egress
+
+        # Alternatively (or additionally) match the systemd unit's cgroup;
+        # the unit must be running when this file is loaded:
+        # socket cgroupv2 level 2 "system.slice/vllm.service" jump llm_egress
+        # socket cgroupv2 level 2 "system.slice/ollama.service" jump llm_egress
+    }
+
+    chain llm_egress {
+        # The only way out: Shield's forward proxy.
+        ip daddr $EGRESS_ADDR4 tcp dport $EGRESS_PORT accept
+        # ip6 daddr ::1 tcp dport $EGRESS_PORT accept
+
+        # Shield's admin API is never reachable from the model host user.
+        oifname "lo" tcp dport $SHIELD_ADMIN counter drop
+
+        # Loopback for the runtime's own IPC (vLLM multiprocess / ZMQ, NCCL,
+        # torch.distributed). Remove if your runtime does not need it.
+        oifname "lo" accept
+
+        # Direct DNS is blocked on purpose: with HTTP(S)_PROXY set, clients
+        # send host names to the proxy and never resolve locally. Allowing
+        # port 53 would reopen DNS tunnelling (D80).
+
+        limit rate 10/minute burst 20 packets log prefix "llm-egress-deny " level warn
+        counter reject with icmpx admin-prohibited
+    }
+}
