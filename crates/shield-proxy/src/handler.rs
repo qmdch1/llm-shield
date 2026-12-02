@@ -501,6 +501,13 @@ async fn handle_inner(
             ));
         }
     }
+    // Refusal-integrity hold (D120): no per-request event (avoid floods).
+    if endpoint != Endpoint::Embeddings
+        && state.inner.integrity.is_blocked(prepared.model.as_deref())
+    {
+        tracing::debug!(model = ?prepared.model, "model held by integrity probe");
+        return Err(ApiError::model_integrity());
+    }
     state
         .active_requests()
         .update(&request_id, |r| r.model = prepared.model.clone());

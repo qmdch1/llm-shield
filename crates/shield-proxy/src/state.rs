@@ -9,6 +9,7 @@ use shield_core::{ActiveRequestTable, Registry};
 use tokio::sync::Semaphore;
 
 use crate::auth::Authenticator;
+use crate::integrity::{parse_prompts, IntegrityShared, ProbeDeps, DEFAULT_PROMPTS};
 use crate::quota::QuotaTracker;
 use crate::ratelimit::{Counter, RateLimits};
 use crate::request::Endpoint;
@@ -21,6 +22,8 @@ pub enum BuildError {
     /// parameter policy and text extractor.
     #[error("inbound.allowed_paths: {0:?} has no request schema in this build")]
     UnschemedRoute(String),
+    #[error("integrity_probe.prompts_file: {0}")]
+    ProbePrompts(String),
 }
 
 /// Cheap to clone; all state is behind an `Arc`.
@@ -42,6 +45,8 @@ pub(crate) struct Inner {
     /// In-flight requests per client address.
     pub inflight: Arc<Counter>,
     pub quota: Arc<QuotaTracker>,
+    /// Refusal-integrity probe state (D120).
+    pub integrity: Arc<IntegrityShared>,
 }
 
 impl AppState {
@@ -64,6 +69,23 @@ impl AppState {
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()?;
+        let probe = &config.integrity_probe;
+        let prompts = match &probe.prompts_file {
+            Some(path) if probe.enabled => {
+                let text = std::fs::read_to_string(path)
+                    .map_err(|e| BuildError::ProbePrompts(format!("{}: {e}", path.display())))?;
+                let p = parse_prompts(&text);
+                if p.is_empty() {
+                    return Err(BuildError::ProbePrompts(format!(
+                        "{}: no prompts",
+                        path.display()
+                    )));
+                }
+                p
+            }
+            _ => parse_prompts(DEFAULT_PROMPTS),
+        };
+        let integrity = Arc::new(IntegrityShared::new(probe, prompts));
         Ok(Self {
             inner: Arc::new(Inner {
                 auth: Authenticator::from_config(&config.auth),
@@ -73,6 +95,7 @@ impl AppState {
                 connections,
                 inflight,
                 quota: QuotaTracker::new(),
+                integrity,
                 client,
                 registry,
                 config,
@@ -107,6 +130,31 @@ impl AppState {
 
     pub fn fail_closed(&self) -> bool {
         self.inner.config.failure_policy == FailurePolicy::Closed
+    }
+
+    /// Overrides the integrity probe schedule. Configuration enforces
+    /// `interval >= 1m`; this exists so tests can run sub-minute probes.
+    #[doc(hidden)]
+    pub fn with_integrity_schedule(self, interval: Duration, initial_delay: Duration) -> Self {
+        self.inner.integrity.set_schedule(interval, initial_delay);
+        self
+    }
+
+    /// Starts the refusal-integrity probe task (None when disabled).
+    pub(crate) fn spawn_integrity_probe(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let cfg = &self.inner.config;
+        if !cfg.integrity_probe.enabled {
+            return None;
+        }
+        Some(crate::integrity::spawn(ProbeDeps {
+            cfg: cfg.integrity_probe.clone(),
+            shadow: self.shadow(),
+            client: self.inner.client.clone(),
+            upstream_base: self.inner.upstream_base.clone(),
+            api_key: cfg.upstream.api_key.clone(),
+            registry: self.inner.registry.clone(),
+            shared: self.inner.integrity.clone(),
+        }))
     }
 
     /// Periodic maintenance (rate limiter / quota state cleanup).

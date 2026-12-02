@@ -15,6 +15,7 @@ pub mod auth;
 pub mod client_ip;
 pub mod error;
 mod handler;
+pub mod integrity;
 mod pipeline;
 pub mod probe;
 mod quota;
@@ -28,7 +29,7 @@ pub mod strict_json;
 pub mod tls;
 
 pub use auth::hash_key;
-pub use error::{ApiError, BLOCKED_MESSAGE, RESPONSE_BLOCKED_MESSAGE};
+pub use error::{ApiError, BLOCKED_MESSAGE, MODEL_UNAVAILABLE_MESSAGE, RESPONSE_BLOCKED_MESSAGE};
 pub use handler::ConnInfo;
 pub use server::serve;
 pub use state::{AppState, BuildError};

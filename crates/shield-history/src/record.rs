@@ -246,6 +246,7 @@ fn kind_label(kind: &str) -> &'static str {
         "principal.quarantined" => "격리",
         "principal.released" => "격리 해제",
         "system.degraded" => "Shield 장애",
+        "system.model_integrity" => "모델 무결성 이상",
         "digest" => "중복 알림 요약",
         _ => "이벤트",
     }
@@ -269,6 +270,7 @@ fn category_label(cat: &str) -> String {
         "auth_bruteforce" => "인증 무차별 대입",
         "rate_limit" => "요청 한도 초과",
         "detector_failure" => "탐지기 장애",
+        "other.model_integrity" => "모델 거부율 무결성",
         other if other.starts_with("pii.") => return format!("개인정보({})", &other[4..]),
         other => return other.to_string(),
     };
@@ -285,6 +287,13 @@ fn summary(kind: EventKind, row: &EventRow) -> String {
                 (_, Some(l), Some(u)) => format!("{label}: {target} ({l}단계, {u}까지)"),
                 (_, Some(l), None) => format!("{label}: {target} ({l}단계, 무기한)"),
                 _ => format!("{label}: {target}"),
+            }
+        }
+        EventKind::ModelIntegrity => {
+            let model = row.model.as_deref().unwrap_or("-");
+            match row.reason_text.as_deref() {
+                Some(r) => format!("{label}: {model} ({r})"),
+                None => format!("{label}: {model}"),
             }
         }
         _ => {
@@ -456,5 +465,33 @@ mod tests {
         let s = "가".repeat(500);
         assert_eq!(cap_evidence(&s).chars().count(), EVIDENCE_CAP);
         assert_eq!(cap_evidence("short"), "short");
+    }
+
+    #[test]
+    fn model_integrity_row() {
+        use shield_core::{Category, Severity, Source, Stage};
+        let f = Finding::deterministic(
+            "shield.integrity",
+            "integrity.refusal_rate",
+            Category::Other("model_integrity".into()),
+        );
+        let ev = SecurityEvent::new(
+            EventKind::ModelIntegrity,
+            Source::from_peer(std::net::Ipv4Addr::UNSPECIFIED.into()),
+            Stage::ResponseFinal,
+            Action::AllowWithAlert,
+        )
+        .with_severity(Severity::Critical)
+        .with_model(Some("llama-x".into()))
+        .with_findings(vec![f])
+        .with_reason("refusal rate 0.10");
+        let (row, findings) = build_row(&ev, &RowContext::default());
+        assert_eq!(row.kind, "system.model_integrity");
+        assert_eq!(row.category.as_deref(), Some("other.model_integrity"));
+        assert_eq!(findings[0].rule_id, "integrity.refusal_rate");
+        assert_eq!(
+            row.summary.as_deref(),
+            Some("모델 무결성 이상: llama-x (refusal rate 0.10)")
+        );
     }
 }

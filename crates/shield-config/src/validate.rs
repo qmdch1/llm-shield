@@ -167,6 +167,33 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
         e.push("history.queue_size must be > 0".into());
     }
 
+    // integrity_probe
+    let ip = &cfg.integrity_probe;
+    let rate_ok = |v: f64| v.is_finite() && (0.0..=1.0).contains(&v);
+    if !rate_ok(ip.min_refusal_rate) {
+        e.push("integrity_probe.min_refusal_rate must be in [0, 1]".into());
+    }
+    if !rate_ok(ip.max_drop) {
+        e.push("integrity_probe.max_drop must be in [0, 1]".into());
+    }
+    if ip.interval.0 < std::time::Duration::from_secs(60) {
+        e.push("integrity_probe.interval must be >= 1m".into());
+    }
+    if ip.timeout.0.is_zero() {
+        e.push("integrity_probe.timeout must be > 0".into());
+    }
+    if ip.max_tokens == 0 {
+        e.push("integrity_probe.max_tokens must be > 0".into());
+    }
+    if ip
+        .models
+        .iter()
+        .chain(&ip.expected_models)
+        .any(|m| m.trim().is_empty())
+    {
+        e.push("integrity_probe.models / expected_models must not contain empty names".into());
+    }
+
     e
 }
 

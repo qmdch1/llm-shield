@@ -68,6 +68,8 @@ pub async fn serve(
         })
     };
 
+    let integrity = state.spawn_integrity_probe();
+
     tokio::pin!(shutdown);
     loop {
         let (stream, peer) = tokio::select! {
@@ -116,6 +118,9 @@ pub async fn serve(
     }
 
     housekeeping.abort();
+    if let Some(h) = integrity {
+        h.abort();
+    }
     drop(listener);
     tokio::select! {
         _ = graceful.shutdown() => tracing::info!("all connections closed"),
