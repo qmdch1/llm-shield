@@ -2,6 +2,8 @@
 //!
 //! Entry points: [`DlpFactory::new`] and [`register`].
 
+#![forbid(unsafe_code)]
+
 pub mod canary;
 pub mod engine;
 pub mod exfil;
@@ -16,3 +18,4 @@ pub mod validators;
 mod factory;
 
 pub use factory::{register, DlpFactory, DlpOptions};
+pub use secrets::HighEntropy;

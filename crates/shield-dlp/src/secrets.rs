@@ -7,7 +7,9 @@ use shield_config::DlpAction;
 use shield_core::{Category, Finding, InspectCtx, Method};
 
 use crate::engine::{Act, Hit, Scan, ScanFactory, Scanner};
-use crate::util::{drive_regex, entropy, find_ci, trailing_run_start, word_end, word_start};
+use crate::util::{
+    char_before, drive_regex, entropy, find_ci, trailing_run_start, word_end, word_start,
+};
 
 pub const DETECTOR: &str = "dlp.secrets";
 
@@ -54,8 +56,76 @@ pub const RULE_IDS: &[&str] = &[
     "dlp.secret.putty_key",
     "dlp.secret.db_password",
     "dlp.secret.url_credentials",
+    "dlp.secret.huggingface_token",
+    "dlp.secret.npm_token",
+    "dlp.secret.sendgrid_key",
+    "dlp.secret.telegram_bot_token",
+    "dlp.secret.google_oauth_client_secret",
+    "dlp.secret.google_oauth_refresh_token",
+    "dlp.secret.vault_token",
+    "dlp.secret.digitalocean_token",
     "dlp.secret.generic_high_entropy",
+    "dlp.secret.password_phrase",
+    "dlp.secret.high_entropy",
 ];
+
+/// Opt-in keyword-free high-entropy rule (docs/05 D58). Off unless set in
+/// `DlpOptions::secrets_high_entropy`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HighEntropy {
+    /// Minimum run length in chars.
+    pub min_len: usize,
+    /// Minimum Shannon entropy (bits/char) for mixed base64-like runs. Pure
+    /// hex runs use `0.8 *` this value because hex tops out at 4 bits.
+    pub min_entropy: f64,
+}
+
+impl Default for HighEntropy {
+    fn default() -> Self {
+        Self {
+            min_len: 32,
+            min_entropy: 4.0,
+        }
+    }
+}
+
+const ENTROPY_RUN_CAP: usize = 1024;
+
+fn entropy_class(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '_' | '=' | '-')
+}
+
+fn entropy_run_ok(run: &str, cfg: &HighEntropy) -> bool {
+    let n = run.chars().count();
+    if n < cfg.min_len || run.starts_with('/') || run.matches('/').count() > 3 {
+        return false;
+    }
+    // word-like slugs (`this-is-a-long-title-2024`)
+    let pieces: Vec<&str> = run.split(['-', '_']).collect();
+    if pieces.len() >= 4 {
+        let wordy = pieces
+            .iter()
+            .filter(|p| {
+                (p.len() >= 2 && p.bytes().all(|b| b.is_ascii_lowercase()))
+                    || (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            })
+            .count();
+        if wordy * 2 > pieces.len() {
+            return false;
+        }
+    }
+    let has_digit = run.chars().any(|c| c.is_ascii_digit());
+    let has_alpha = run.chars().any(|c| c.is_ascii_alphabetic());
+    if !has_digit || !has_alpha {
+        return false;
+    }
+    let ent = entropy(run);
+    if run.chars().all(|c| c.is_ascii_hexdigit()) {
+        ent >= cfg.min_entropy * 0.8
+    } else {
+        ent >= cfg.min_entropy
+    }
+}
 
 fn rules() -> &'static Vec<Rule> {
     static R: OnceLock<Vec<Rule>> = OnceLock::new();
@@ -190,6 +260,69 @@ fn rules() -> &'static Vec<Rule> {
                 70,
             ),
             rule(
+                "dlp.secret.huggingface_token",
+                r"hf_[A-Za-z0-9]{30,64}",
+                0,
+                false,
+                85,
+            ),
+            rule(
+                "dlp.secret.npm_token",
+                r"npm_[A-Za-z0-9]{30,64}",
+                0,
+                false,
+                85,
+            ),
+            rule(
+                "dlp.secret.sendgrid_key",
+                r"SG\.[A-Za-z0-9_-]{16,32}\.[A-Za-z0-9_-]{32,64}",
+                0,
+                false,
+                85,
+            ),
+            rule(
+                "dlp.secret.telegram_bot_token",
+                r"[0-9]{8,10}:A[A-Za-z0-9_-]{34}",
+                0,
+                true,
+                80,
+            ),
+            rule(
+                "dlp.secret.google_oauth_client_secret",
+                r"GOCSPX-[A-Za-z0-9_-]{24,40}",
+                0,
+                false,
+                85,
+            ),
+            rule(
+                "dlp.secret.google_oauth_refresh_token",
+                r"1//0[A-Za-z0-9_-]{30,200}",
+                0,
+                false,
+                80,
+            ),
+            rule(
+                "dlp.secret.vault_token",
+                r"hv[sb]\.[A-Za-z0-9_-]{24,200}",
+                0,
+                false,
+                85,
+            ),
+            rule(
+                "dlp.secret.digitalocean_token",
+                r"do[por]_v1_[a-f0-9]{64}",
+                0,
+                true,
+                85,
+            ),
+            rule(
+                "dlp.secret.password_phrase",
+                r#"(?i)(?:password|passwd|pwd|passphrase|비밀번호|패스워드)[ \t]{1,3}([A-Za-z0-9_\-+/.!@#$%^&*~]{8,128})"#,
+                1,
+                false,
+                40,
+            ),
+            rule(
                 "dlp.secret.generic_high_entropy",
                 r#"(?i)(?:secret|api[_-]?key|apikey|access[_-]?key|access[_-]?token|auth[_-]?token|bearer|token|password|passwd|pwd|passphrase|private[_-]?key|client[_-]?secret|비밀번호|패스워드|암호|시크릿|토큰)["']?(?:\s{0,3}[:=]\s{0,3}|\s{0,3}(?:는|은)\s{0,3}|\s{1,3}is\s{1,3})["']?([A-Za-z0-9_\-+/=.!@#$%^&*~]{8,128})"#,
                 1,
@@ -271,6 +404,7 @@ fn evidence(id: &str, val: &str) -> String {
 
 pub struct SecretScanner {
     action: DlpAction,
+    entropy: Option<HighEntropy>,
 }
 
 impl SecretScanner {
@@ -300,7 +434,7 @@ impl Scanner for SecretScanner {
     fn scan(&mut self, buf: &str, from: usize, final_: bool) -> Scan {
         let mut hits = Vec::new();
         for r in rules() {
-            let start_pos = if r.group > 0 || r.id.ends_with("generic_high_entropy") {
+            let start_pos = if r.group > 0 {
                 // keyword prefixes may live in the look-behind context
                 from - crate::util::look_back(buf, from, 48).len()
             } else {
@@ -322,7 +456,9 @@ impl Scanner for SecretScanner {
                         return None;
                     }
                     let mut val = g.as_str();
-                    if r.id == "dlp.secret.generic_high_entropy" {
+                    if r.id == "dlp.secret.generic_high_entropy"
+                        || r.id == "dlp.secret.password_phrase"
+                    {
                         let kw = whole.as_str();
                         let trimmed = val.trim_end_matches(['.', ',', ';', ':', '!']);
                         e -= val.len() - trimmed.len();
@@ -339,6 +475,32 @@ impl Scanner for SecretScanner {
                     }
                     let h = self.hit(r.id, r.prio, s, e, whole.end(), val);
                     Some((whole.end().max(e), h))
+                },
+                &mut found,
+            );
+            hits.extend(found);
+        }
+
+        // opt-in keyword-free high-entropy runs
+        if let Some(cfg) = self.entropy {
+            let re = entropy_re();
+            let start_pos = from - crate::util::look_back(buf, from, 1).len();
+            let mut found: Vec<Hit> = Vec::new();
+            drive_regex(
+                re,
+                buf,
+                start_pos,
+                |c| {
+                    let m = c.get(0)?;
+                    let (s, e) = (m.start(), m.end());
+                    if s < from || char_before(buf, s).is_some_and(entropy_class) {
+                        return None;
+                    }
+                    if buf[..s].ends_with("base64,") || !entropy_run_ok(m.as_str(), &cfg) {
+                        return None;
+                    }
+                    let h = self.hit("dlp.secret.high_entropy", 30, s, e, e, m.as_str());
+                    Some((e, h))
                 },
                 &mut found,
             );
@@ -398,8 +560,18 @@ impl Scanner for SecretScanner {
                 }
             }
         }
+        if !final_ && self.entropy.is_some() {
+            if let Some(rs) = trailing_run_start(buf, ENTROPY_RUN_CAP, entropy_class) {
+                open_from = Some(open_from.map_or(rs, |o: usize| o.min(rs)));
+            }
+        }
         Scan { hits, open_from }
     }
+}
+
+fn entropy_re() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r"[A-Za-z0-9+/_=-]{16,1024}").unwrap())
 }
 
 /// Builds the secret inspector factory.
@@ -407,7 +579,16 @@ pub fn factory(
     action: DlpAction,
     holdback: usize,
 ) -> ScanFactory<impl Fn(&InspectCtx) -> Option<Box<dyn Scanner>> + Send + Sync> {
+    factory_with(action, holdback, None)
+}
+
+/// Like [`factory`], with the optional high-entropy rule.
+pub fn factory_with(
+    action: DlpAction,
+    holdback: usize,
+    entropy: Option<HighEntropy>,
+) -> ScanFactory<impl Fn(&InspectCtx) -> Option<Box<dyn Scanner>> + Send + Sync> {
     ScanFactory::new("dlp.secrets", holdback, move |_| {
-        Some(Box::new(SecretScanner { action }))
+        Some(Box::new(SecretScanner { action, entropy }))
     })
 }

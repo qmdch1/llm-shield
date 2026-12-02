@@ -11,6 +11,7 @@ use shield_core::{
 use crate::canary::{self, CanarySet};
 use crate::exfil::{self, Allowlist};
 use crate::pii::{self, Kind};
+use crate::secrets::HighEntropy;
 use crate::{leak, sanitize, secrets, smuggle};
 
 /// Settings that have no counterpart in `response_dlp` yet.
@@ -28,6 +29,9 @@ pub struct DlpOptions {
     pub leak_min_chars: usize,
     /// Number of unknown PII values in one response that counts as bulk exposure (0 = off).
     pub pii_bulk_threshold: usize,
+    /// Opt-in keyword-free high-entropy secret rule (off by default). Only
+    /// used when `response_dlp.secrets` is enabled; it reuses that action.
+    pub secrets_high_entropy: Option<HighEntropy>,
 }
 
 impl Default for DlpOptions {
@@ -39,6 +43,7 @@ impl Default for DlpOptions {
             leak: Some(DlpAction::Redact),
             leak_min_chars: 48,
             pii_bulk_threshold: 5,
+            secrets_high_entropy: None,
         }
     }
 }
@@ -82,7 +87,11 @@ impl DlpFactory {
             factories.push(Box::new(exfil::factory(allow, m.action, hb)));
         }
         if let Some(a) = cfg.secrets {
-            factories.push(Box::new(secrets::factory(a, hb)));
+            factories.push(Box::new(secrets::factory_with(
+                a,
+                hb,
+                opts.secrets_high_entropy,
+            )));
         }
         let mut actions: HashMap<Kind, DlpAction> = HashMap::new();
         for (k, a) in &cfg.pii {
