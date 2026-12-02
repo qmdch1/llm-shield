@@ -1,0 +1,32 @@
+# Egress Guard (docs/09-egress-guard.md): forward proxy for every outbound
+# connection of the LLM host. Point HTTP_PROXY/HTTPS_PROXY at listen.egress and
+# block everything else with deploy/egress/nftables.nft (D76).
+listen:
+  egress: "10.0.0.5:3128"          # address reachable from the LLM host only
+
+egress:
+  default: deny                    # D77: only `allow` destinations
+  allow:
+    - "huggingface.internal.corp"  # ports 80/443 (default_ports)
+    - "*.mirror.corp"              # any name below mirror.corp, not mirror.corp itself
+    - "pypi.corp:8443"             # one explicit port
+    - "10.20.0.0/16:443"           # literal-IP destinations (also needs allow_private)
+  default_ports: [80, 443]
+  require_request_context: true    # D78: deny (critical) when no request is in flight
+  binding: any_active              # or `token`: Proxy-Authorization: Bearer <request id>
+  allow_private:                   # D119: internal ranges that may be reached
+    - "10.20.0.0/16"
+  allow_non_tls_connect: false     # D79: CONNECT must start with a TLS ClientHello
+  max_upload_bytes: 10485760       # client -> remote per connection (10 MiB)
+  # max_total_bytes: 21474836480   # both directions per connection (unset = unlimited)
+  connect_timeout: 10s
+  idle_timeout: 2m
+  header_timeout: 10s              # request head + ClientHello (slowloris)
+  max_header_bytes: 16384
+  max_tunnels: 256                 # concurrent client connections
+  event_window: 60s                # identical denials within the window -> one event with a count
+  dns_guard:                       # D80 (partial)
+    max_label_len: 50
+    entropy_check: true            # flag encoded labels under *.suffix entries
+    entropy_min_len: 12
+    max_entropy: 3.5
