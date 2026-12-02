@@ -30,6 +30,10 @@ pub enum EventKind {
     PrincipalReleased,
     #[serde(rename = "system.degraded")]
     SystemDegraded,
+    /// The upstream model failed (or recovered on) the refusal-integrity
+    /// probe, or its model set changed (D120).
+    #[serde(rename = "system.model_integrity")]
+    ModelIntegrity,
 }
 
 impl EventKind {
@@ -44,6 +48,7 @@ impl EventKind {
             EventKind::PrincipalQuarantined => "principal.quarantined",
             EventKind::PrincipalReleased => "principal.released",
             EventKind::SystemDegraded => "system.degraded",
+            EventKind::ModelIntegrity => "system.model_integrity",
         }
     }
 }
@@ -166,5 +171,22 @@ pub fn severity_for(findings: &[Finding], action: &Action) -> Severity {
         Action::Redact(_) => Severity::Medium,
         Action::AllowWithAlert => Severity::Low,
         Action::Allow => Severity::Info,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_integrity_kind_strings() {
+        let k = EventKind::ModelIntegrity;
+        assert_eq!(k.as_str(), "system.model_integrity");
+        assert_eq!(
+            serde_json::to_string(&k).unwrap(),
+            "\"system.model_integrity\""
+        );
+        let back: EventKind = serde_json::from_str("\"system.model_integrity\"").unwrap();
+        assert_eq!(back, k);
     }
 }

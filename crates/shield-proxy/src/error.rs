@@ -9,6 +9,8 @@ use uuid::Uuid;
 pub const BLOCKED_MESSAGE: &str = "The request was blocked by the security policy.";
 /// Fixed text that replaces a blocked (non-streaming) response.
 pub const RESPONSE_BLOCKED_MESSAGE: &str = "The response was blocked by the security policy.";
+/// Fixed message while a model is held back by the integrity probe (D120).
+pub const MODEL_UNAVAILABLE_MESSAGE: &str = "The requested model is temporarily unavailable.";
 
 #[derive(Debug, Clone)]
 pub struct ApiError {
@@ -117,6 +119,16 @@ impl ApiError {
             "server_error",
             "overloaded",
             "Server is overloaded, retry later.",
+        )
+    }
+
+    /// The model failed the refusal-integrity probe (`on_failure: block`).
+    pub fn model_integrity() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "model_integrity",
+            MODEL_UNAVAILABLE_MESSAGE,
         )
     }
 

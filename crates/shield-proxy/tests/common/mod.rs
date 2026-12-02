@@ -37,6 +37,10 @@ pub struct MockState {
     pub fail: Mutex<Option<(u16, Value)>>,
     /// When set, responses carry this `x-request-id`.
     pub echo_request_id: Mutex<Option<String>>,
+    /// Per-model fixed chat reply (overrides `pieces` for that model).
+    pub model_replies: Mutex<std::collections::HashMap<String, String>>,
+    /// Overrides the `/v1/models` list.
+    pub model_ids: Mutex<Option<Vec<String>>>,
 }
 
 impl MockState {
@@ -81,8 +85,14 @@ async fn chat(
 }
 
 fn chat_reply(st: &MockState, body: &Value) -> Response {
-    let pieces = st.pieces.lock().unwrap().clone();
     let model = body["model"].clone();
+    let fixed = model
+        .as_str()
+        .and_then(|m| st.model_replies.lock().unwrap().get(m).cloned());
+    let pieces = match fixed {
+        Some(r) => vec![r],
+        None => st.pieces.lock().unwrap().clone(),
+    };
     if body["stream"] == json!(true) {
         let mut events: Vec<String> = Vec::new();
         let chunk = |delta: Value, finish: Value| {
@@ -141,6 +151,13 @@ async fn embeddings(
 
 async fn models(State(st): State<Arc<MockState>>, headers: HeaderMap) -> Response {
     record(&st, "/v1/models", &headers, &Value::Null);
+    if let Some(ids) = st.model_ids.lock().unwrap().clone() {
+        let data: Vec<Value> = ids
+            .iter()
+            .map(|id| json!({"id": id, "object": "model"}))
+            .collect();
+        return Json(json!({"object":"list","data":data})).into_response();
+    }
     Json(json!({"object":"list","data":[{"id":"m","object":"model"},{"id":"secret-model","object":"model"}]}))
         .into_response()
 }
@@ -428,6 +445,8 @@ auth:
     - id: limited-key
       key: "limited-key-456"
       models: ["m"]
+integrity_probe:
+  enabled: false
 inbound:
   detector_timeout_ms: 300
   rate_limit: {{ per_key_rpm: 1000, per_ip_rpm: 1000 }}
@@ -441,12 +460,24 @@ pub async fn start(
     tweak: impl FnOnce(String) -> String,
     reg: impl FnOnce(Registry) -> Registry,
 ) -> Shield {
+    start_with(tweak, reg, |_| {}, |s| s).await
+}
+
+/// Like [`start`]; `mock_setup` runs before the shield starts and
+/// `state_tweak` edits the `AppState` before serving.
+pub async fn start_with(
+    tweak: impl FnOnce(String) -> String,
+    reg: impl FnOnce(Registry) -> Registry,
+    mock_setup: impl FnOnce(&MockState),
+    state_tweak: impl FnOnce(shield_proxy::AppState) -> shield_proxy::AppState,
+) -> Shield {
     let (up, mock) = start_mock().await;
+    mock_setup(&mock);
     let yaml = tweak(base_yaml(up));
     let config = Arc::new(Config::from_yaml_str_with(&yaml, |_| None).expect("test config"));
     let sink = MemorySink::new();
     let registry = reg(Registry::new()).with_sink(Arc::new(sink.clone()));
-    let state = shield_proxy::AppState::new(config, registry).unwrap();
+    let state = state_tweak(shield_proxy::AppState::new(config, registry).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = oneshot::channel::<()>();

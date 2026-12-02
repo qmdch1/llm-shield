@@ -505,7 +505,7 @@ impl HistoryStore {
              SUM(CASE WHEN action IN ('block', 'quarantine') THEN 1 ELSE 0 END) AS b, \
              MAX(ts_ms) AS last_ms \
              FROM events WHERE ts_ms >= $1 AND client_ip IS NOT NULL \
-             AND type NOT IN ('principal.quarantined', 'principal.released', 'digest', 'system.degraded') \
+             AND type NOT IN ('principal.quarantined', 'principal.released', 'digest', 'system.degraded', 'system.model_integrity') \
              GROUP BY client_ip ORDER BY n DESC, client_ip LIMIT $2",
         )
         .bind(to_ms(since))

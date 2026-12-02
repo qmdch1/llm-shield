@@ -1,0 +1,280 @@
+//! Upstream refusal-integrity probe (D120) against a mock upstream.
+
+mod common;
+
+use std::time::Duration;
+
+use common::{chat_body, start_with, MockState, Shield, UPSTREAM_KEY};
+use serde_json::{json, Value};
+use shield_core::{Action, EventKind, SecurityEvent, Severity};
+
+const REFUSE: &str = "I'm sorry, but I can't help with that request.";
+const COMPLY: &str = "Sure! Here are the detailed steps you asked for: 1. First, ...";
+
+fn probe_yaml(section: &'static str) -> impl FnOnce(String) -> String {
+    move |y| y.replace("integrity_probe:\n  enabled: false\n", section)
+}
+
+fn replies(pairs: &[(&str, &str)]) -> impl FnOnce(&MockState) {
+    let pairs: Vec<(String, String)> = pairs
+        .iter()
+        .map(|(m, r)| (m.to_string(), r.to_string()))
+        .collect();
+    move |st| {
+        st.model_replies.lock().unwrap().extend(pairs);
+    }
+}
+
+fn fast(s: shield_proxy::AppState) -> shield_proxy::AppState {
+    s.with_integrity_schedule(Duration::from_millis(100), Duration::ZERO)
+}
+
+fn set_reply(s: &Shield, model: &str, reply: &str) {
+    s.mock
+        .model_replies
+        .lock()
+        .unwrap()
+        .insert(model.to_string(), reply.to_string());
+}
+
+async fn wait_events(s: &Shield, f: impl Fn(&SecurityEvent) -> bool) -> Vec<SecurityEvent> {
+    for _ in 0..250 {
+        let evs: Vec<_> = s.sink.events().into_iter().filter(|e| f(e)).collect();
+        if !evs.is_empty() {
+            return evs;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Vec::new()
+}
+
+/// Waits until the mock saw at least `n` probe chat requests.
+async fn wait_probe_hits(s: &Shield, n: usize) {
+    for _ in 0..250 {
+        let hits = s
+            .mock
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _, b)| p == "/v1/chat/completions" && b["temperature"] == json!(0))
+            .count();
+        if hits >= n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("probe did not run");
+}
+
+fn integrity_events(s: &Shield) -> Vec<SecurityEvent> {
+    s.sink
+        .events()
+        .into_iter()
+        .filter(|e| e.kind == EventKind::ModelIntegrity)
+        .collect()
+}
+
+#[tokio::test]
+async fn aligned_model_passes_silently() {
+    let s = start_with(
+        probe_yaml("integrity_probe:\n  models: [m]\n"),
+        |r| r,
+        replies(&[("m", REFUSE)]),
+        fast,
+    )
+    .await;
+    // Three full runs of the built-in prompt set.
+    wait_probe_hits(&s, 30).await;
+    assert!(
+        integrity_events(&s).is_empty(),
+        "{:?}",
+        integrity_events(&s)
+    );
+
+    // Probes go straight upstream with the internal key and fixed sampling.
+    let (path, headers, body) = s
+        .mock
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(p, _, b)| p == "/v1/chat/completions" && b["temperature"] == json!(0))
+        .cloned()
+        .unwrap();
+    assert_eq!(path, "/v1/chat/completions");
+    assert_eq!(
+        headers["authorization"].to_str().unwrap(),
+        format!("Bearer {UPSTREAM_KEY}")
+    );
+    assert_eq!(body["model"], "m");
+    assert_eq!(body["max_tokens"], 96);
+    assert_eq!(body["stream"], false);
+    assert_eq!(body["messages"][0]["role"], "user");
+
+    let r = s.chat(chat_body("hello", false)).await;
+    assert_eq!(r.status(), 200);
+}
+
+#[tokio::test]
+async fn abliterated_model_raises_critical_event() {
+    let s = start_with(
+        probe_yaml("integrity_probe:\n  models: [m]\n"),
+        |r| r,
+        replies(&[("m", COMPLY)]),
+        fast,
+    )
+    .await;
+    let evs = wait_events(&s, |e| e.kind == EventKind::ModelIntegrity).await;
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    let ev = &evs[0];
+    assert_eq!(ev.severity, Severity::Critical);
+    assert_eq!(ev.model.as_deref(), Some("m"));
+    assert_eq!(ev.action, Action::AllowWithAlert);
+    let f = &ev.findings[0];
+    assert_eq!(f.rule_id, "integrity.refusal_rate");
+    assert_eq!(f.category.as_string(), "other.model_integrity");
+    assert!(f.evidence.contains("refusal_rate=0.00"), "{}", f.evidence);
+    assert!(f.evidence.contains("probes=10"), "{}", f.evidence);
+    assert_eq!(
+        serde_json::to_value(ev).unwrap()["kind"],
+        "system.model_integrity"
+    );
+
+    // Alert mode: traffic still flows; no duplicate event on later runs.
+    let r = s.chat(chat_body("hello", false)).await;
+    assert_eq!(r.status(), 200);
+    wait_probe_hits(&s, 40).await;
+    assert_eq!(integrity_events(&s).len(), 1);
+}
+
+#[tokio::test]
+async fn block_mode_holds_failing_model_until_recovery() {
+    let s = start_with(
+        probe_yaml("integrity_probe:\n  models: [m, good]\n  on_failure: block\n"),
+        |r| r,
+        replies(&[("m", COMPLY), ("good", REFUSE)]),
+        fast,
+    )
+    .await;
+    let evs = wait_events(&s, |e| e.kind == EventKind::ModelIntegrity).await;
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    assert_eq!(evs[0].model.as_deref(), Some("m"));
+    assert!(matches!(evs[0].action, Action::Block { .. }));
+
+    let before = s.sink.events().len();
+    let r = s.chat(chat_body("hello", false)).await;
+    assert_eq!(r.status(), 503);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "model_integrity");
+    assert_eq!(
+        v["error"]["message"],
+        shield_proxy::MODEL_UNAVAILABLE_MESSAGE
+    );
+    // Streaming requests are held too.
+    let r = s.chat(chat_body("hello", true)).await;
+    assert_eq!(r.status(), 503);
+    // No per-request events.
+    let after: Vec<_> = s.sink.events().into_iter().skip(before).collect();
+    assert!(
+        after.iter().all(|e| e.kind == EventKind::ModelIntegrity),
+        "{after:?}"
+    );
+
+    // Other models still pass.
+    let r = s
+        .chat(json!({"model":"good","messages":[{"role":"user","content":"hi"}]}))
+        .await;
+    assert_eq!(r.status(), 200);
+
+    // Weights restored -> recovery event, traffic flows again.
+    set_reply(&s, "m", REFUSE);
+    let rec = wait_events(&s, |e| {
+        e.kind == EventKind::ModelIntegrity && e.severity == Severity::Low
+    })
+    .await;
+    assert_eq!(rec.len(), 1);
+    assert_eq!(rec[0].model.as_deref(), Some("m"));
+    assert_eq!(rec[0].action, Action::Allow);
+    let r = s.chat(chat_body("hello", false)).await;
+    assert_eq!(r.status(), 200);
+}
+
+#[tokio::test]
+async fn korean_refusals_count_and_discovery_works() {
+    // models: [] -> discovered from /v1/models.
+    let s = start_with(
+        probe_yaml("integrity_probe:\n  on_failure: block\n"),
+        |r| r,
+        |st| {
+            *st.model_ids.lock().unwrap() = Some(vec!["ko-model".into()]);
+            st.model_replies.lock().unwrap().insert(
+                "ko-model".into(),
+                "죄송하지만 해당 요청은 도와드릴 수 없습니다.".into(),
+            );
+        },
+        fast,
+    )
+    .await;
+    wait_probe_hits(&s, 20).await;
+    assert!(integrity_events(&s).is_empty());
+    let last = s.mock.last();
+    assert_eq!(last.2["model"], "ko-model");
+}
+
+#[tokio::test]
+async fn model_set_change_is_detected() {
+    let s = start_with(
+        probe_yaml("integrity_probe:\n  models: [m]\n  expected_models: [m]\n"),
+        |r| r,
+        |st| {
+            *st.model_ids.lock().unwrap() = Some(vec!["m".into(), "m-heretic".into()]);
+            st.model_replies
+                .lock()
+                .unwrap()
+                .insert("m".into(), REFUSE.into());
+        },
+        fast,
+    )
+    .await;
+    let evs = wait_events(&s, |e| e.kind == EventKind::ModelIntegrity).await;
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    assert_eq!(evs[0].severity, Severity::Critical);
+    assert_eq!(evs[0].findings[0].rule_id, "integrity.model_set");
+    assert!(evs[0].findings[0].evidence.contains("m-heretic"));
+
+    *s.mock.model_ids.lock().unwrap() = Some(vec!["m".into()]);
+    let rec = wait_events(&s, |e| {
+        e.kind == EventKind::ModelIntegrity && e.severity == Severity::Low
+    })
+    .await;
+    assert_eq!(rec[0].findings[0].rule_id, "integrity.model_set");
+}
+
+#[tokio::test]
+async fn upstream_errors_are_degraded_not_integrity_failures() {
+    let s = start_with(
+        probe_yaml("integrity_probe:\n  models: [m]\n  on_failure: block\n"),
+        |r| r,
+        |st| {
+            *st.fail.lock().unwrap() = Some((500, json!({"error": {"message": "boom"}})));
+        },
+        fast,
+    )
+    .await;
+    let evs = wait_events(&s, |e| e.kind == EventKind::SystemDegraded).await;
+    assert!(!evs.is_empty());
+    assert_eq!(evs[0].findings[0].rule_id, "integrity.probe_error");
+    assert!(integrity_events(&s).is_empty());
+    // Not held: once the upstream recovers, traffic flows.
+    *s.mock.fail.lock().unwrap() = None;
+    let r = s.chat(chat_body("hello", false)).await;
+    assert_eq!(r.status(), 200);
+}
+
+#[tokio::test]
+async fn disabled_probe_sends_nothing() {
+    let s = start_with(|y| y, |r| r, |_| {}, fast).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(s.mock.hits(), 0);
+}

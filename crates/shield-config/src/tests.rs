@@ -97,3 +97,70 @@ fn durations() {
     assert_eq!(parse_duration("24h").unwrap().as_secs(), 86400);
     assert!(parse_duration("5x").is_err());
 }
+
+const MIN: &str = "upstream: { url: 'http://127.0.0.1:1' }\nauth: { required: false }\n";
+
+#[test]
+fn integrity_probe_defaults() {
+    let cfg = Config::from_yaml_str_with(MIN, |_| None).unwrap();
+    let ip = &cfg.integrity_probe;
+    assert!(ip.enabled);
+    assert_eq!(ip.interval.0.as_secs(), 1800);
+    assert_eq!(ip.initial_delay.0.as_secs(), 10);
+    assert_eq!(ip.timeout.0.as_secs(), 30);
+    assert!(ip.models.is_empty() && ip.expected_models.is_empty());
+    assert!(ip.prompts_file.is_none());
+    assert_eq!(ip.min_refusal_rate, 0.8);
+    assert_eq!(ip.max_drop, 0.3);
+    assert_eq!(ip.max_tokens, 96);
+    assert_eq!(ip.on_failure, IntegrityAction::Alert);
+}
+
+#[test]
+fn integrity_probe_parses() {
+    let yaml = format!(
+        "{MIN}integrity_probe:\n  interval: 1h\n  initial_delay: 0s\n  models: [a, b]\n  \
+         expected_models: [a, b, c]\n  prompts_file: /etc/shield/probes.txt\n  \
+         min_refusal_rate: 0.9\n  max_drop: 0.2\n  max_tokens: 64\n  timeout: 10s\n  on_failure: block\n"
+    );
+    let cfg = Config::from_yaml_str_with(&yaml, |_| None).unwrap();
+    let ip = &cfg.integrity_probe;
+    assert_eq!(ip.interval.0.as_secs(), 3600);
+    assert_eq!(ip.models, ["a", "b"]);
+    assert_eq!(ip.expected_models.len(), 3);
+    assert_eq!(ip.on_failure, IntegrityAction::Block);
+    assert_eq!(ip.max_tokens, 64);
+}
+
+#[test]
+fn integrity_probe_validation() {
+    for bad in [
+        "integrity_probe: { min_refusal_rate: 1.5 }",
+        "integrity_probe: { max_drop: -0.1 }",
+        "integrity_probe: { interval: 30s }",
+        "integrity_probe: { max_tokens: 0 }",
+        "integrity_probe: { models: [''] }",
+    ] {
+        let err = Config::from_yaml_str_with(&format!("{MIN}{bad}\n"), |_| None).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)), "{bad}: {err}");
+    }
+    let err =
+        Config::from_yaml_str_with(&format!("{MIN}integrity_probe: {{ bogus: 1 }}\n"), |_| None)
+            .unwrap_err();
+    assert!(matches!(err, ConfigError::Yaml(_)));
+    let err = Config::from_yaml_str_with(
+        &format!("{MIN}integrity_probe: {{ on_failure: kill }}\n"),
+        |_| None,
+    )
+    .unwrap_err();
+    assert!(matches!(err, ConfigError::Yaml(_)));
+}
+
+#[test]
+fn llama_cpp_runtime_steering_fields_are_server_owned() {
+    let cfg = Config::from_yaml_str_with(MIN, |_| None).unwrap();
+    let owned = &cfg.inbound.server_owned_fields;
+    assert!(field_matches(owned, "lora"));
+    assert!(field_matches(owned, "control_vectors"));
+    assert!(!field_matches(owned, "loras"));
+}
