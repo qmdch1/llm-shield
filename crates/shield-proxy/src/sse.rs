@@ -11,7 +11,10 @@ use shield_core::{ActiveRequestGuard, InspectCtx, Stage};
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::request::Endpoint;
-use crate::response::{ChoiceInspect, ResponseTracker};
+use crate::response::{
+    drop_logprobs, sanitize_choice, sanitize_message, sanitize_top_level, Blocked, ChoiceState,
+    FieldKey, IdentKey, ResponseTracker, TEXT_FIELDS,
+};
 use crate::state::AppState;
 
 const MAX_EVENT_BYTES: usize = 1024 * 1024;
@@ -83,7 +86,7 @@ pub(crate) struct StreamInspector {
     ctx: InspectCtx,
     shadow: bool,
     strip_logprobs: bool,
-    choices: BTreeMap<u64, ChoiceInspect>,
+    choices: BTreeMap<u64, ChoiceState>,
     meta: Map<String, Value>,
     out: VecDeque<Bytes>,
     done: bool,
@@ -103,7 +106,7 @@ impl StreamInspector {
         permit: Option<OwnedSemaphorePermit>,
     ) -> Self {
         let shadow = ctx.shadow;
-        let strip_logprobs = state.config().inbound.params.strip_response_logprobs;
+        let strip_logprobs = drop_logprobs(&state);
         Self {
             state,
             endpoint,
@@ -172,7 +175,8 @@ impl StreamInspector {
     }
 
     async fn publish(&mut self) {
-        if let Some(ev) = self.tracker.take_event(&self.ctx, &self.choices) {
+        let redacted = self.choices.values().any(ChoiceState::redacted);
+        if let Some(ev) = self.tracker.take_event(&self.ctx, redacted) {
             self.state.registry().publish(&ev).await;
         }
     }
@@ -206,28 +210,40 @@ impl StreamInspector {
         m
     }
 
-    fn choice_value(&self, index: u64, text: Option<&str>, finish: Option<&str>) -> Value {
+    fn choice_value(
+        &self,
+        index: u64,
+        flushed: &[(FieldKey, String)],
+        finish: Option<&str>,
+    ) -> Value {
         match self.endpoint {
-            Endpoint::Completions => json!({
-                "index": index,
-                "text": text.unwrap_or(""),
-                "logprobs": null,
-                "finish_reason": finish,
-            }),
+            Endpoint::Completions => {
+                let text: String = flushed
+                    .iter()
+                    .filter(|(k, _)| *k == FieldKey::Content)
+                    .map(|(_, t)| t.as_str())
+                    .collect();
+                json!({
+                    "index": index,
+                    "text": text,
+                    "logprobs": null,
+                    "finish_reason": finish,
+                })
+            }
             _ => {
-                let delta = match text {
-                    Some(t) => json!({ "content": t }),
-                    None => json!({}),
-                };
+                let mut delta = Map::new();
+                for (k, t) in flushed {
+                    merge_emit(&mut delta, *k, t);
+                }
                 json!({ "index": index, "delta": delta, "finish_reason": finish })
             }
         }
     }
 
-    fn new_choice(&self, index: u64) -> ChoiceInspect {
+    fn new_choice(&self, index: u64) -> ChoiceState {
         let mut ctx = self.ctx.clone();
         ctx.message_index = Some(index as usize);
-        ChoiceInspect::new(&self.state.registry().response_inspectors, &ctx)
+        ChoiceState::new(&self.state.registry().response_inspectors, &ctx)
     }
 
     /// Terminates the stream with a `content_filter` finish for every choice.
@@ -240,7 +256,7 @@ impl StreamInspector {
         let mut chunk = self.chunk_template();
         let choices: Vec<Value> = indices
             .iter()
-            .map(|i| self.choice_value(*i, None, Some("content_filter")))
+            .map(|i| self.choice_value(*i, &[], Some("content_filter")))
             .collect();
         chunk.insert("choices".into(), Value::Array(choices));
         self.push_data(&Value::Object(chunk));
@@ -267,69 +283,82 @@ impl StreamInspector {
             }
         }
 
+        sanitize_top_level(&mut chunk);
         let Some(Value::Array(mut choices)) = chunk.remove("choices") else {
             self.push_data(&Value::Object(chunk));
             return;
         };
+        choices.retain(Value::is_object);
         for choice in choices.iter_mut() {
             let Value::Object(c) = choice else { continue };
-            if self.strip_logprobs {
-                c.remove("logprobs");
-            }
-            let index = c.get("index").and_then(Value::as_u64).unwrap_or(0);
-            let finished = c.get("finish_reason").is_some_and(|v| !v.is_null());
-            let text = match self.endpoint {
-                Endpoint::Completions => c.get("text").and_then(Value::as_str),
-                _ => c
-                    .get("delta")
-                    .and_then(|d| d.get("content"))
-                    .and_then(Value::as_str),
-            }
-            .map(str::to_owned);
-
-            if !self.choices.contains_key(&index) {
-                let ci = self.new_choice(index);
-                self.choices.insert(index, ci);
-            }
-            let shadow = self.shadow;
-            let ci = self.choices.get_mut(&index).expect("inserted");
-            if ci.is_passthrough() {
-                continue;
-            }
-            let mut emit = String::new();
-            let mut block = false;
-            if let Some(t) = &text {
-                let (e, b) = ci.feed(t, shadow, &mut self.tracker);
-                emit.push_str(&e);
-                block |= b;
-            }
-            if finished && !block {
-                let (e, b) = ci.finish(shadow, &mut self.tracker);
-                emit.push_str(&e);
-                block |= b;
-            }
-            if block {
+            if let Err(Blocked) = self.process_choice(c) {
+                let index = c.get("index").and_then(Value::as_u64).unwrap_or(0);
                 self.block_now(index);
                 return;
             }
-            if text.is_some() || !emit.is_empty() {
-                match self.endpoint {
-                    Endpoint::Completions => {
-                        c.insert("text".into(), Value::String(emit));
+        }
+        chunk.insert("choices".into(), Value::Array(choices));
+        self.push_data(&Value::Object(chunk));
+    }
+
+    /// Sanitizes and inspects one streamed choice in place.
+    fn process_choice(&mut self, c: &mut Map<String, Value>) -> Result<(), Blocked> {
+        sanitize_choice(c, self.endpoint, true, self.strip_logprobs);
+        let chat = self.endpoint != Endpoint::Completions;
+        if chat {
+            match c.get_mut("delta") {
+                Some(Value::Object(d)) => sanitize_message(d),
+                Some(_) => {
+                    c.insert("delta".into(), Value::Object(Map::new()));
+                }
+                None => {}
+            }
+        } else if !c.get("text").map_or(true, Value::is_string) {
+            c.remove("text");
+        }
+        let index = c.get("index").and_then(Value::as_u64).unwrap_or(0);
+        let finished = c.get("finish_reason").is_some_and(|v| !v.is_null());
+
+        if !self.choices.contains_key(&index) {
+            let st = self.new_choice(index);
+            self.choices.insert(index, st);
+        }
+        let shadow = self.shadow;
+        let st = self.choices.get_mut(&index).expect("inserted");
+        if st.is_passthrough() {
+            return Ok(());
+        }
+        let tracker = &mut self.tracker;
+        if chat {
+            if let Some(Value::Object(d)) = c.get_mut("delta") {
+                inspect_delta(st, d, shadow, tracker)?;
+            }
+        } else if let Some(Value::String(t)) = c.get_mut("text") {
+            *t = st.feed(FieldKey::Content, t, shadow, tracker)?;
+        }
+        if finished {
+            let flushed = st.finish_all(shadow, tracker)?;
+            if chat {
+                let d = c
+                    .entry("delta")
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Value::Object(d) = d {
+                    for (k, t) in &flushed {
+                        merge_emit(d, *k, t);
                     }
-                    _ => {
-                        let delta = c
-                            .entry("delta")
-                            .or_insert_with(|| Value::Object(Map::new()));
-                        if let Value::Object(d) = delta {
-                            d.insert("content".into(), Value::String(emit));
+                }
+            } else {
+                for (_, t) in &flushed {
+                    match c.get_mut("text") {
+                        Some(Value::String(s)) => s.push_str(t),
+                        _ => {
+                            c.insert("text".into(), Value::String(t.clone()));
                         }
                     }
                 }
             }
         }
-        chunk.insert("choices".into(), Value::Array(choices));
-        self.push_data(&Value::Object(chunk));
+        Ok(())
     }
 
     /// Flushes held-back text of choices that did not finish yet.
@@ -340,20 +369,19 @@ impl StreamInspector {
         let indices: Vec<u64> = self.choices.keys().copied().collect();
         for index in indices {
             let shadow = self.shadow;
-            let ci = self.choices.get_mut(&index).expect("exists");
-            if ci.is_passthrough() || ci.finished {
+            let st = self.choices.get_mut(&index).expect("exists");
+            if st.is_passthrough() || st.finished {
                 continue;
             }
-            let (emit, block) = ci.finish(shadow, &mut self.tracker);
-            if block {
+            let Ok(flushed) = st.finish_all(shadow, &mut self.tracker) else {
                 self.block_now(index);
                 return;
-            }
-            if !emit.is_empty() {
+            };
+            if !flushed.is_empty() {
                 let mut chunk = self.chunk_template();
                 chunk.insert(
                     "choices".into(),
-                    Value::Array(vec![self.choice_value(index, Some(&emit), None)]),
+                    Value::Array(vec![self.choice_value(index, &flushed, None)]),
                 );
                 self.push_data(&Value::Object(chunk));
             }
@@ -361,10 +389,103 @@ impl StreamInspector {
     }
 }
 
+/// Inspects every text field of a streamed chat `delta` in place. Each
+/// field (and each tool-call index) has its own chain inside `st`.
+fn inspect_delta(
+    st: &mut ChoiceState,
+    d: &mut Map<String, Value>,
+    shadow: bool,
+    tracker: &mut ResponseTracker,
+) -> Result<(), Blocked> {
+    for (name, key) in TEXT_FIELDS {
+        if let Some(Value::String(s)) = d.get_mut(*name) {
+            *s = st.feed(*key, s, shadow, tracker)?;
+        }
+    }
+    if let Some(Value::Object(f)) = d.get_mut("function_call") {
+        if let Some(Value::String(n)) = f.get("name") {
+            st.ident(IdentKey::FunctionCallName, n, shadow, tracker)?;
+        }
+        if let Some(Value::String(a)) = f.get_mut("arguments") {
+            *a = st.feed(FieldKey::FunctionCallArgs, a, shadow, tracker)?;
+        }
+    }
+    if let Some(Value::Array(calls)) = d.get_mut("tool_calls") {
+        for (pos, tc) in calls.iter_mut().enumerate() {
+            let Value::Object(t) = tc else { continue };
+            let i = t.get("index").and_then(Value::as_u64).unwrap_or(pos as u64);
+            t.insert("index".into(), Value::from(i));
+            if let Some(Value::String(id)) = t.get("id") {
+                st.ident(IdentKey::ToolId(i), id, shadow, tracker)?;
+            }
+            if let Some(Value::Object(f)) = t.get_mut("function") {
+                if let Some(Value::String(n)) = f.get("name") {
+                    st.ident(IdentKey::ToolName(i), n, shadow, tracker)?;
+                }
+                if let Some(Value::String(a)) = f.get_mut("arguments") {
+                    *a = st.feed(FieldKey::ToolArgs(i), a, shadow, tracker)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Appends released (held-back) text of `key` to a chat `delta`.
+fn merge_emit(delta: &mut Map<String, Value>, key: FieldKey, text: &str) {
+    fn append(slot: &mut Map<String, Value>, name: &str, text: &str) {
+        match slot.get_mut(name) {
+            Some(Value::String(s)) => s.push_str(text),
+            _ => {
+                slot.insert(name.to_string(), Value::String(text.to_string()));
+            }
+        }
+    }
+    fn object<'a>(m: &'a mut Map<String, Value>, name: &str) -> &'a mut Map<String, Value> {
+        let v = m
+            .entry(name.to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !v.is_object() {
+            *v = Value::Object(Map::new());
+        }
+        v.as_object_mut().expect("object")
+    }
+    match key {
+        FieldKey::FunctionCallArgs => append(object(delta, "function_call"), "arguments", text),
+        FieldKey::ToolArgs(i) => {
+            let calls = delta
+                .entry("tool_calls")
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if !calls.is_array() {
+                *calls = Value::Array(Vec::new());
+            }
+            let calls = calls.as_array_mut().expect("array");
+            let pos = calls
+                .iter()
+                .position(|tc| tc.get("index").and_then(Value::as_u64) == Some(i));
+            let pos = pos.unwrap_or_else(|| {
+                calls.push(json!({ "index": i }));
+                calls.len() - 1
+            });
+            let entry = calls[pos].as_object_mut().expect("tool call object");
+            append(object(entry, "function"), "arguments", text);
+        }
+        other => {
+            let name = TEXT_FIELDS
+                .iter()
+                .find(|(_, k)| *k == other)
+                .map(|(n, _)| *n)
+                .unwrap_or("content");
+            append(delta, name, text);
+        }
+    }
+}
+
 impl Drop for StreamInspector {
     fn drop(&mut self) {
         // Client disconnected before the end: still record what was found.
-        if let Some(ev) = self.tracker.take_event(&self.ctx, &self.choices) {
+        let redacted = self.choices.values().any(ChoiceState::redacted);
+        if let Some(ev) = self.tracker.take_event(&self.ctx, redacted) {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let state = self.state.clone();
                 handle.spawn(async move { state.registry().publish(&ev).await });
