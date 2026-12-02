@@ -13,10 +13,16 @@
 //! `--duration S`, `--warmup S`, `--upstream-latency-ms MS`,
 //! `--response-bytes N`, `--token-chars N`.
 //!
+//! `--features mimalloc` swaps the global allocator (allocator evaluation).
+//!
 //! Auto-block runs in `shadow` mode with a huge strike threshold and rate
 //! limits are effectively disabled, so the attack scenario keeps being
 //! blocked per request (4xx) instead of getting the client banned.
 #![forbid(unsafe_code)]
+
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;

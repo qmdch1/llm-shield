@@ -23,6 +23,11 @@ serde_json.workspace = true
 anyhow.workspace = true
 futures.workspace = true
 tempfile = "3.10"
+mimalloc = { version = "0.1.48", optional = true, default-features = false }
+
+[features]
+# Use mimalloc as the global allocator (to evaluate it for bin/shield).
+mimalloc = ["dep:mimalloc"]
 
 [[bin]]
 name = "shield-bench"
