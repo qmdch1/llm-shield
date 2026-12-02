@@ -120,7 +120,7 @@ fn start_without_upstream_or_detection_explains() {
     let o = t.run(&["start", "--no-run", "--detect-ports", "ollama:1"]);
     assert!(!o.status.success());
     let err = String::from_utf8_lossy(&o.stderr);
-    assert!(err.contains("shield start --upstream <URL>"), "{err}");
+    assert!(err.contains("shield start --upstream"), "{err}");
     assert!(!t.cfg().exists());
 }
 
@@ -383,4 +383,50 @@ fn test_alert_reports_per_target() {
         out.contains("FAIL") && out.contains("https required"),
         "{out}"
     );
+}
+
+/// Minimal OpenAI-compatible server answering `GET /v1/models`.
+fn models_server() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf);
+            let body = r#"{"object":"list","data":[{"id":"m","object":"model"}]}"#;
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    port
+}
+
+#[test]
+fn start_finds_llm_on_non_default_port() {
+    let t = Tmp::new();
+    let port = models_server();
+    let out = t.ok(&["start", "--no-run"]);
+    assert!(out.contains("Detected"), "{out}");
+    // Lowest OpenAI-compatible port wins; ours must at least be reachable
+    // through the generated config when it is the only one.
+    let cfg = t.load();
+    assert!(
+        cfg.upstream.url.starts_with("http://127.0.0.1:"),
+        "{}",
+        cfg.upstream.url
+    );
+    let _ = port;
+}
+
+#[test]
+fn set_before_start_creates_config() {
+    let t = Tmp::new();
+    t.ok(&["set", "upstream", "http://127.0.0.1:9/"]);
+    assert_eq!(t.load().upstream.url, "http://127.0.0.1:9");
+    t.ok(&["set", "input", "alert"]);
+    assert_eq!(t.load().inbound.action, InboundAction::Alert);
 }

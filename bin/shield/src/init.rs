@@ -176,6 +176,7 @@ pub async fn detect(overrides: &[String]) -> anyhow::Result<Option<Detected>> {
         }
     }
     let client = http_client(Duration::from_millis(800), false)?;
+    let probed: Vec<u16> = probes.iter().map(|p| p.1).collect();
     for (kind, port, path, expect) in probes {
         let base = format!("http://127.0.0.1:{port}");
         let Ok(resp) = client.get(format!("{base}{path}")).send().await else {
@@ -189,7 +190,110 @@ pub async fn detect(overrides: &[String]) -> anyhow::Result<Option<Detected>> {
             return Ok(Some(Detected { kind, url: base }));
         }
     }
-    Ok(None)
+    if !overrides.is_empty() {
+        return Ok(None);
+    }
+    // Not on a well-known port: try every local listening TCP port for an
+    // OpenAI-compatible `/v1/models` endpoint.
+    let mut ports: Vec<u16> = listening_ports()
+        .into_iter()
+        .filter(|p| !probed.contains(p) && !SHIELD_PORTS.contains(p))
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports.truncate(MAX_SCAN_PORTS);
+    let client = http_client(Duration::from_millis(500), false)?;
+    let mut set = tokio::task::JoinSet::new();
+    for port in ports {
+        let client = client.clone();
+        set.spawn(async move { openai_models_at(&client, port).await.then_some(port) });
+    }
+    let mut found: Vec<u16> = Vec::new();
+    while let Some(r) = set.join_next().await {
+        if let Ok(Some(p)) = r {
+            found.push(p);
+        }
+    }
+    found.sort_unstable();
+    let Some(&port) = found.first() else {
+        return Ok(None);
+    };
+    if found.len() > 1 {
+        println!(
+            "Several OpenAI-compatible servers found on ports {found:?}; using {port} \
+             (choose another with `shield set upstream http://127.0.0.1:<port>`)"
+        );
+    }
+    Ok(Some(Detected {
+        kind: "openai-compatible".into(),
+        url: format!("http://127.0.0.1:{port}"),
+    }))
+}
+
+/// Shield's own default listen/admin ports, never taken as the upstream.
+const SHIELD_PORTS: [u16; 2] = [8443, 9000];
+/// Upper bound on ports probed by the listening-port scan.
+const MAX_SCAN_PORTS: usize = 256;
+
+/// True if `GET /v1/models` on the port answers with an OpenAI-style list.
+async fn openai_models_at(client: &reqwest::Client, port: u16) -> bool {
+    let Ok(resp) = client
+        .get(format!("http://127.0.0.1:{port}/v1/models"))
+        .send()
+        .await
+    else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Ok(v) = resp.json::<serde_json::Value>().await else {
+        return false;
+    };
+    v.get("data").is_some_and(serde_json::Value::is_array)
+}
+
+/// TCP ports with a listening socket on this machine (best effort):
+/// `/proc/net/tcp{,6}` on Linux, `lsof` elsewhere.
+pub fn listening_ports() -> Vec<u16> {
+    let mut ports = Vec::new();
+    for f in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        if let Ok(text) = fs::read_to_string(f) {
+            ports.extend(parse_proc_net_tcp(&text));
+        }
+    }
+    if ports.is_empty() {
+        if let Ok(out) = Command::new("lsof")
+            .args(["-nP", "-iTCP", "-sTCP:LISTEN", "-Fn"])
+            .output()
+        {
+            ports.extend(parse_lsof(&String::from_utf8_lossy(&out.stdout)));
+        }
+    }
+    ports
+}
+
+/// Listening ports from `/proc/net/tcp` text (state `0A` = LISTEN).
+fn parse_proc_net_tcp(text: &str) -> Vec<u16> {
+    text.lines()
+        .skip(1)
+        .filter_map(|l| {
+            let mut cols = l.split_whitespace();
+            let local = cols.nth(1)?;
+            let state = cols.nth(1)?;
+            if state != "0A" {
+                return None;
+            }
+            u16::from_str_radix(local.rsplit_once(':')?.1, 16).ok()
+        })
+        .collect()
+}
+
+/// Listening ports from `lsof -Fn` output (`n*:8000`, `n[::1]:8080`).
+fn parse_lsof(text: &str) -> Vec<u16> {
+    text.lines()
+        .filter_map(|l| l.strip_prefix('n')?.rsplit_once(':')?.1.parse().ok())
+        .collect()
 }
 
 // ------------------------------------------------------------------ helpers
@@ -780,5 +884,22 @@ mod tests {
     #[test]
     fn quoting_escapes_interpolation() {
         assert_eq!(q("a$b\"c"), "\"a$$b\\\"c\"");
+    }
+}
+
+#[cfg(test)]
+mod port_scan_tests {
+    use super::*;
+
+    #[test]
+    fn parses_proc_net_tcp() {
+        let text = "  sl  local_address rem_address   st tx_queue rx_queue\n   0: 0100007F:1F40 00000000:0000 0A 00000000:00000000\n   1: 0100007F:D431 0100007F:1F40 01 00000000:00000000\n";
+        assert_eq!(parse_proc_net_tcp(text), vec![8000]);
+    }
+
+    #[test]
+    fn parses_lsof() {
+        let text = "p123\nf5\nn*:8000\np456\nf7\nn[::1]:8080\nn127.0.0.1:11434\n";
+        assert_eq!(parse_lsof(text), vec![8000, 8080, 11434]);
     }
 }

@@ -40,7 +40,8 @@ shield --version
 The only required setting is the LLM server URL. One command creates a minimal config on first run and starts serving:
 
 ```sh
-shield start --upstream http://127.0.0.1:11434      # omit --upstream to auto-detect a local LLM server
+shield start          # auto-detects the LLM server on this machine (default ports, then every listening port with /v1/models)
+# remote or ambiguous LLM: shield set upstream http://<host>:<port>   (before or after start)
 ```
 
 - Config path: `--config` > `$SHIELD_CONFIG` > `/etc/shield/shield.yaml` (exists or root) > `./shield.yaml`. The file contains only hashes (admin token); it is mode 0600, the data dir 0700.

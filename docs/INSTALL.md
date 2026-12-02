@@ -18,7 +18,7 @@ shield --version
 ### Configure and Run (one command)
 
 ```sh
-shield start --upstream http://127.0.0.1:11434    # LLM server URL; omit to auto-detect one on localhost
+shield start    # finds the LLM server on this machine (default ports, then every listening port); remote LLM: shield set upstream http://<host>:<port>
 ```
 
 - On first run this creates a minimal config (`/etc/shield/shield.yaml` as root, otherwise `./shield.yaml`) and starts serving on `0.0.0.0:8443`. Clients then use `base_url = http://<shield-host>:8443/v1`.

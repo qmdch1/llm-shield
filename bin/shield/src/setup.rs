@@ -178,7 +178,7 @@ impl ConfigDoc {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let text = fs::read_to_string(path).with_context(|| {
             format!(
-                "cannot read {} (create one with `shield start --upstream <URL>`)",
+                "cannot read {} (create one with `shield start`)",
                 path.display()
             )
         })?;
@@ -380,6 +380,15 @@ fn vet_alert_url(url: &str) -> anyhow::Result<()> {
 
 pub fn set(args: SetArgs) -> anyhow::Result<()> {
     let path = resolve_config_path(args.cfg.config.as_deref());
+    if !path.exists() {
+        // First command on a fresh machine: create the config the same way
+        // `shield start` would (auto-detecting the LLM unless this sets it).
+        let upstream = match &args.what {
+            SetCmd::Upstream { url } => Some(url.trim_end_matches('/').to_string()),
+            _ => None,
+        };
+        create_config(&path, upstream, &[])?;
+    }
     let mut doc = ConfigDoc::open(&path)?;
     let msg = match args.what {
         SetCmd::Upstream { url } => {
@@ -495,7 +504,7 @@ pub fn unset(args: UnsetArgs) -> anyhow::Result<()> {
 fn load(path: &Path) -> anyhow::Result<Config> {
     if !path.exists() {
         bail!(
-            "no config at {} (create one with `shield start --upstream <URL>`, or pass --config / set {CONFIG_ENV})",
+            "no config at {} (create one with `shield start`, or pass --config / set {CONFIG_ENV})",
             path.display()
         );
     }
@@ -710,9 +719,11 @@ fn create_config(
                     d.url
                 }
                 None => bail!(
-                    "no config at {} and no LLM server detected on localhost (probed Ollama 11434, \
-                     vLLM 8000, llama.cpp 8080, TGI 8080/3000, LM Studio 1234, SGLang 30000).\n\
-                     Run: shield start --upstream <URL>   (e.g. http://127.0.0.1:11434)",
+                    "no config at {} and no LLM server found on this machine (checked the default \
+                     ports of Ollama, vLLM, llama.cpp, TGI, LM Studio, SGLang and every local \
+                     listening port for an OpenAI-compatible /v1/models).\n\
+                     Is the LLM server running? If it runs on another host, give its address: \
+                     shield start --upstream http://<host>:<port>",
                     path.display()
                 ),
             }
