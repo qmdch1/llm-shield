@@ -10,6 +10,7 @@ use tokio::sync::Semaphore;
 
 use crate::auth::Authenticator;
 use crate::integrity::{parse_prompts, IntegrityShared, ProbeDeps, DEFAULT_PROMPTS};
+use crate::jwt::JwtVerifier;
 use crate::quota::QuotaTracker;
 use crate::ratelimit::{Counter, RateLimits};
 use crate::request::Endpoint;
@@ -26,6 +27,8 @@ pub enum BuildError {
     UnschemedRoute(String),
     #[error("integrity_probe.prompts_file: {0}")]
     ProbePrompts(String),
+    #[error("auth.jwt: {0}")]
+    Jwt(String),
 }
 
 /// Cheap to clone; all state is behind an `Arc`.
@@ -53,6 +56,8 @@ pub(crate) struct Inner {
     pub cache_salt: CacheSalter,
     /// First-seen tool definition hashes per principal (D89).
     pub tool_pins: DefinitionPins,
+    /// JWT bearer verification (D13).
+    pub jwt: Option<JwtVerifier>,
 }
 
 impl AppState {
@@ -98,6 +103,13 @@ impl AppState {
             _ => parse_prompts(DEFAULT_PROMPTS),
         };
         let integrity = Arc::new(IntegrityShared::new(probe, prompts));
+        let jwt = config
+            .auth
+            .jwt
+            .as_ref()
+            .map(JwtVerifier::new)
+            .transpose()
+            .map_err(BuildError::Jwt)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 auth: Authenticator::from_config(&config.auth),
@@ -113,6 +125,7 @@ impl AppState {
                     config.upstream.cache_salt_secret.as_deref(),
                 ),
                 tool_pins: DefinitionPins::default(),
+                jwt,
                 client,
                 registry,
                 config,

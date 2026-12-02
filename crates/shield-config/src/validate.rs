@@ -84,6 +84,48 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
         }
     }
 
+    if let Some(jwt) = &cfg.auth.jwt {
+        if jwt.issuer.is_empty() {
+            e.push("auth.jwt.issuer must not be empty".into());
+        }
+        if jwt.audience.is_empty() || jwt.audience.iter().any(String::is_empty) {
+            e.push("auth.jwt.audience must list at least one non-empty value".into());
+        }
+        if jwt.algorithms.is_empty() {
+            e.push("auth.jwt.algorithms must not be empty".into());
+        }
+        if jwt.user_claim.is_empty() {
+            e.push("auth.jwt.user_claim must not be empty".into());
+        }
+        match (&jwt.jwks_url, jwt.public_keys.is_empty()) {
+            (Some(_), false) | (None, true) => {
+                e.push("auth.jwt: set exactly one of jwks_url or public_keys".into())
+            }
+            (Some(u), true) => {
+                let loopback_http =
+                    u.starts_with("http://") && url_host(u).is_some_and(|h| is_loopback_host(&h));
+                if !(u.starts_with("https://") || loopback_http) {
+                    e.push(format!(
+                        "auth.jwt.jwks_url must be https:// (http only on loopback): {u:?}"
+                    ));
+                }
+            }
+            (None, false) => {}
+        }
+        if !cfg.auth.keys.iter().any(|k| k.id == jwt.key) {
+            e.push(format!(
+                "auth.jwt.key {:?} must name an entry of auth.keys",
+                jwt.key
+            ));
+        }
+        if jwt.leeway_s > 600 {
+            e.push("auth.jwt.leeway_s must be <= 600".into());
+        }
+        if jwt.jwks_refresh_s < 30 {
+            e.push("auth.jwt.jwks_refresh_s must be >= 30".into());
+        }
+    }
+
     // admin
     let mut admin_ids = HashSet::new();
     for t in &cfg.admin.tokens {

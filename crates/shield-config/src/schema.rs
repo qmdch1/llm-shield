@@ -310,6 +310,9 @@ pub struct AuthConfig {
     /// (signature header: `<signed_user_header>-Signature`, hex).
     #[serde(default)]
     pub signed_user_secret: Option<String>,
+    /// JWT bearer tokens (D13), accepted alongside API keys.
+    #[serde(default)]
+    pub jwt: Option<JwtConfig>,
 }
 
 impl Default for AuthConfig {
@@ -318,8 +321,93 @@ impl Default for AuthConfig {
             required: true,
             keys: Vec::new(),
             signed_user_secret: None,
+            jwt: None,
         }
     }
+}
+
+/// JWT bearer authentication (D13). A bearer token that looks like a
+/// compact JWS is verified (signature, `iss`, `aud`, `exp`, `nbf`) instead
+/// of being looked up as an API key; the policy of the API key `key`
+/// (models, tools, limits, quota, rate limit) applies and the `user_claim`
+/// becomes the end-user id. Only asymmetric algorithms are supported:
+/// `none` and HMAC (`HS*`) are always rejected.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JwtConfig {
+    /// Required `iss` value.
+    pub issuer: String,
+    /// Accepted `aud` values (the token must contain at least one).
+    pub audience: Vec<String>,
+    /// JWKS endpoint (https, or http on loopback). Exactly one of
+    /// `jwks_url` / `public_keys` must be set.
+    #[serde(default)]
+    pub jwks_url: Option<String>,
+    /// PEM files with SPKI public keys (`-----BEGIN PUBLIC KEY-----`).
+    #[serde(default)]
+    pub public_keys: Vec<PathBuf>,
+    #[serde(default = "d_jwt_algorithms")]
+    pub algorithms: Vec<JwtAlgorithm>,
+    /// Claim used as the end-user id (string).
+    #[serde(default = "d_user_claim")]
+    pub user_claim: String,
+    /// `auth.keys[].id` whose policy applies to JWT-authenticated requests.
+    pub key: String,
+    /// Clock skew allowed for `exp` / `nbf`, in seconds.
+    #[serde(default = "d_jwt_leeway")]
+    pub leeway_s: u64,
+    /// JWKS cache lifetime in seconds. Unknown `kid`s trigger an earlier
+    /// refresh (at most every 30s).
+    #[serde(default = "d_jwks_refresh")]
+    pub jwks_refresh_s: u64,
+}
+
+/// Asymmetric JWS algorithms accepted for JWT bearer tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum JwtAlgorithm {
+    RS256,
+    RS384,
+    RS512,
+    PS256,
+    PS384,
+    PS512,
+    ES256,
+    ES384,
+    EdDSA,
+}
+
+impl JwtAlgorithm {
+    /// The JOSE `alg` name.
+    pub fn name(&self) -> &'static str {
+        match self {
+            JwtAlgorithm::RS256 => "RS256",
+            JwtAlgorithm::RS384 => "RS384",
+            JwtAlgorithm::RS512 => "RS512",
+            JwtAlgorithm::PS256 => "PS256",
+            JwtAlgorithm::PS384 => "PS384",
+            JwtAlgorithm::PS512 => "PS512",
+            JwtAlgorithm::ES256 => "ES256",
+            JwtAlgorithm::ES384 => "ES384",
+            JwtAlgorithm::EdDSA => "EdDSA",
+        }
+    }
+}
+
+fn d_jwt_algorithms() -> Vec<JwtAlgorithm> {
+    vec![
+        JwtAlgorithm::RS256,
+        JwtAlgorithm::ES256,
+        JwtAlgorithm::EdDSA,
+    ]
+}
+fn d_user_claim() -> String {
+    "sub".into()
+}
+fn d_jwt_leeway() -> u64 {
+    60
+}
+fn d_jwks_refresh() -> u64 {
+    300
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

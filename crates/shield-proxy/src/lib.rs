@@ -16,6 +16,7 @@ pub mod client_ip;
 pub mod error;
 mod handler;
 pub mod integrity;
+pub mod jwt;
 #[allow(dead_code)]
 mod moderation;
 pub mod mtls;

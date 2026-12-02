@@ -331,7 +331,33 @@ async fn handle_inner(
         .await;
         return Err(ApiError::rate_limited(retry));
     }
-    let key = match state.inner.auth.authenticate(req.headers()) {
+    // JWT bearer tokens (D13) carry the policy of `auth.jwt.key`.
+    let mut jwt_user = None;
+    let outcome = match (
+        &state.inner.jwt,
+        crate::auth::Authenticator::bearer(req.headers()),
+    ) {
+        (Some(jwt), Some(token)) if crate::jwt::looks_like_jwt(token) => {
+            match jwt.verify(token).await {
+                Ok(user) => {
+                    let policy = cfg.auth.jwt.as_ref().map(|j| j.key.as_str());
+                    match policy.and_then(|id| state.inner.auth.usable_key(id)) {
+                        Some(idx) => {
+                            jwt_user = Some(user);
+                            AuthOutcome::Ok(idx)
+                        }
+                        None => AuthOutcome::Failed,
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, "JWT rejected");
+                    AuthOutcome::Failed
+                }
+            }
+        }
+        _ => state.inner.auth.authenticate(req.headers()),
+    };
+    let key = match outcome {
         AuthOutcome::Ok(idx) => Some(state.inner.auth.key(idx).clone()),
         AuthOutcome::Anonymous => None,
         AuthOutcome::Failed => {
@@ -359,7 +385,10 @@ async fn handle_inner(
         }
     };
     source.key_id = key.as_ref().map(|k| k.id.clone());
-    source.user_id = cert_user.or_else(|| signed_user(state, req.headers(), &source));
+    // End-user identity: JWT claim > mTLS certificate > signed header.
+    source.user_id = jwt_user
+        .or(cert_user)
+        .or_else(|| signed_user(state, req.headers(), &source));
     cx.source = source.clone();
 
     // 6. Block list with identity.

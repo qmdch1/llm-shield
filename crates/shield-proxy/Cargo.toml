@@ -35,7 +35,10 @@ chrono.workspace = true
 ipnet.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-# mTLS client certificate identities (SAN / CN).
+# JWT verification (D13): ring is already used by rustls.
+ring = "0.17"
+base64 = "0.22"
+# mTLS client certificate identities (SAN / CN), JWT SPKI keys.
 x509-parser = { version = "0.18", default-features = false }
 
 [dev-dependencies]

@@ -89,17 +89,28 @@ impl Authenticator {
         &self.keys[idx]
     }
 
-    /// Extracts `Authorization: Bearer <key>` and verifies it.
-    pub fn authenticate(&self, headers: &HeaderMap) -> AuthOutcome {
-        let token = headers
+    /// Index of an enabled, unexpired key by id (JWT key policy).
+    pub fn usable_key(&self, id: &str) -> Option<usize> {
+        let idx = self.keys.iter().position(|k| k.id == id)?;
+        let k = &self.keys[idx];
+        (k.enabled && k.expires_at.is_none_or(|t| t > Utc::now())).then_some(idx)
+    }
+
+    /// The bearer token of the request, if any.
+    pub fn bearer(headers: &HeaderMap) -> Option<&str> {
+        headers
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| {
                 let (scheme, rest) = v.split_once(' ')?;
                 scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
             })
-            .filter(|t| !t.is_empty());
-        let Some(token) = token else {
+            .filter(|t| !t.is_empty())
+    }
+
+    /// Extracts `Authorization: Bearer <key>` and verifies it.
+    pub fn authenticate(&self, headers: &HeaderMap) -> AuthOutcome {
+        let Some(token) = Self::bearer(headers) else {
             return if self.required {
                 AuthOutcome::Failed
             } else {
@@ -188,6 +199,7 @@ mod tests {
                 },
             ],
             signed_user_secret: Some("s".into()),
+            jwt: None,
         })
     }
 
