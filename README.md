@@ -47,15 +47,13 @@ Every block event is first written to the History DB (SHA-256 hash chain), then 
 
 ## Performance
 
-End-to-end throughput measured with the bundled `shield-bench` harness (mock OpenAI-compatible upstream, 16 concurrent clients, release build).
+End-to-end results from the bundled `shield-bench` harness: full inspection pipeline (detection, policy, response DLP, history), mock OpenAI-compatible upstream, 16 concurrent clients, release build with mimalloc, Apple M4 Pro.
 
-| Scenario | Before | After |
-|---|---|---|
-| Chat | ~39k req/s | ~50k req/s (with mimalloc) |
-| Streaming throughput | ~1,260 req/s | ~1,470 req/s |
-| Streaming p99 latency | ~22 ms | ~15 ms |
-
-Component speedups: streaming DLP inspection ~7.3×, history writes ~2.5×, input normalization 1.6–4.6×. Detection results are unchanged by the optimizations.
+| Scenario | Throughput | p50 latency | p99 latency |
+|---|---|---|---|
+| Chat (2 KB response) | ~50,000 req/s | 0.31 ms | 0.46 ms |
+| Streaming (4-char deltas, 2 KB) | ~1,450 req/s | 11 ms | 15 ms |
+| Attack (blocked with 403) | ~87,000 req/s | — | — |
 
 Reproduce:
 
