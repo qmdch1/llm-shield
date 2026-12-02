@@ -2157,6 +2157,20 @@ version = "0.1.0"
 [[package]]
 name = "shield-guard"
 version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "shield-config",
+ "shield-core",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+]
 
 [[package]]
 name = "shield-history"
