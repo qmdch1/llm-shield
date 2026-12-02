@@ -53,7 +53,7 @@ End-to-end results from the bundled `shield-bench` harness: full inspection pipe
 |---|---|---|---|
 | Chat (2 KB response) | ~50,000 req/s | 0.31 ms | 0.46 ms |
 | Streaming (4-char deltas, 2 KB) | ~1,450 req/s | 11 ms | 15 ms |
-| Attack (blocked with 403) | ~87,000 req/s | — | — |
+| Attack (blocked with 403) | ~87,000 req/s | 0.17 ms | 0.35 ms |
 
 Reproduce:
 
