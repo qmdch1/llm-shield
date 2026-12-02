@@ -584,3 +584,20 @@ async fn slow_header_times_out() {
     let resp = String::from_utf8(read_to_end(&mut s).await).unwrap();
     assert_eq!(status(&resp), 408, "{resp}");
 }
+
+#[tokio::test]
+async fn tunnel_closes_when_request_ends() {
+    let (port, _) = echo_server().await;
+    let h = start(base_cfg()).await;
+    let req = h.activate();
+    let (mut s, head) = connect(h.addr, &format!("api.test:{port}"), "").await;
+    assert_eq!(status(&head), 200);
+    let hello = client_hello("api.test");
+    s.write_all(&hello).await.unwrap();
+    let mut back = vec![0u8; hello.len()];
+    s.read_exact(&mut back).await.unwrap();
+    drop(req); // the user request finished
+    let started = std::time::Instant::now();
+    assert!(read_to_end(&mut s).await.is_empty());
+    assert!(started.elapsed() < Duration::from_secs(3));
+}

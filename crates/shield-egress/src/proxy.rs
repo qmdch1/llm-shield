@@ -20,6 +20,9 @@ use crate::resolver::Resolver;
 use crate::sni::{inspect_client_hello, ClientHello, MAX_HELLO_BYTES};
 use crate::splice::{pump, splice, Counters, Dir, End, Limits};
 
+/// How often an open connection re-checks its request context.
+const CONTEXT_POLL: Duration = Duration::from_millis(500);
+
 /// Request headers never forwarded upstream (hop-by-hop and Shield-internal).
 const DROP_HEADERS: &[&str] = &[
     "host",
@@ -325,6 +328,31 @@ impl Inner {
         }
     }
 
+    /// Resolves once the request context that allowed the connection is gone
+    /// (D78: egress only while a request is in flight). With `token`
+    /// binding that is the named request; otherwise "no request at all".
+    async fn context_lost(&self, auth: &Authorized) {
+        if !self.cfg.require_request_context {
+            return std::future::pending().await;
+        }
+        let table = &self.registry.active_requests;
+        let named = match self.cfg.binding {
+            EgressBinding::Token => auth.bound.as_ref().map(|b| b.request_id),
+            EgressBinding::AnyActive => None,
+        };
+        let mut tick = tokio::time::interval(CONTEXT_POLL);
+        loop {
+            tick.tick().await;
+            let lost = match named {
+                Some(id) => !table.contains(&id),
+                None => table.is_empty(),
+            };
+            if lost {
+                return;
+            }
+        }
+    }
+
     /// Connects to the first reachable vetted address (no second lookup).
     async fn dial(&self, ips: &[IpAddr], port: u16) -> Option<(TcpStream, IpAddr)> {
         for ip in ips {
@@ -463,7 +491,10 @@ impl Inner {
         if upstream.write_all(&first).await.is_err() {
             return;
         }
-        let end = splice(client, upstream, &counters, &limits).await;
+        let end = tokio::select! {
+            e = splice(client, upstream, &counters, &limits) => e,
+            _ = self.context_lost(&auth) => End::ContextEnded,
+        };
         self.end_event(peer, &target, &end, &counters, &auth).await;
         self.log_close(peer, &target, ip, &counters, &end, &auth);
     }
@@ -646,7 +677,10 @@ impl Inner {
             }
         }
 
-        let end = pump(&mut upstream, &mut client, Dir::Down, &counters, &limits).await;
+        let end = tokio::select! {
+            e = pump(&mut upstream, &mut client, Dir::Down, &counters, &limits) => e,
+            _ = self.context_lost(&auth) => End::ContextEnded,
+        };
         self.end_event(peer, &target, &end, &counters, &auth).await;
         self.log_close(peer, &target, ip, &counters, &end, &auth);
     }

@@ -95,6 +95,8 @@ pub enum End {
     Idle,
     UploadCap,
     TotalCap,
+    /// The request the connection was bound to is no longer in flight.
+    ContextEnded,
     Error(io::Error),
 }
 
@@ -105,6 +107,7 @@ impl End {
             End::Idle => "idle_timeout".into(),
             End::UploadCap => "upload_cap".into(),
             End::TotalCap => "total_cap".into(),
+            End::ContextEnded => "request_context_ended".into(),
             End::Error(e) => format!("error: {e}"),
         }
     }
