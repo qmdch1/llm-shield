@@ -47,6 +47,25 @@ pub struct Config {
     pub notify: NotifyConfig,
     #[serde(default)]
     pub history: HistoryConfig,
+    #[serde(default)]
+    pub admin: AdminConfig,
+}
+
+/// Admin API settings (`listen.admin`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminConfig {
+    /// Bearer tokens accepted by the admin API (hex SHA-256 of the token).
+    #[serde(default)]
+    pub tokens: Vec<AdminTokenConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminTokenConfig {
+    pub id: String,
+    /// Hex SHA-256 of the token (`shield --hash-key`).
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,6 +197,19 @@ pub struct ApiKeyConfig {
     pub enabled: bool,
     #[serde(default)]
     pub expires_at: Option<DateTime<Utc>>,
+    /// Allowed tool / function names in `tools` / `functions`. `None` = any,
+    /// `[]` = tool definitions are not allowed for this key.
+    #[serde(default)]
+    pub allow_tools: Option<Vec<String>>,
+    /// Per-key `max_tokens` cap (the lower of this and the global cap applies).
+    #[serde(default)]
+    pub max_tokens_cap: Option<u64>,
+    /// Per-key `n` / `best_of` limit (the lower of this and the global one applies).
+    #[serde(default)]
+    pub max_n: Option<u64>,
+    /// Per-key daily token quota; overrides `inbound.quota.per_key_daily_tokens`.
+    #[serde(default)]
+    pub daily_tokens: Option<u64>,
 }
 
 impl ApiKeyConfig {
@@ -220,6 +252,19 @@ pub struct InboundConfig {
     pub system_prompt: Option<String>,
     #[serde(default = "d_allowed_paths")]
     pub allowed_paths: Vec<String>,
+    /// Client IP allowlist (CIDR). Empty = every address is allowed.
+    #[serde(default)]
+    pub ip_allow: Vec<IpNet>,
+    /// Client IP denylist (CIDR). Checked before `ip_allow`.
+    #[serde(default)]
+    pub ip_deny: Vec<IpNet>,
+    /// Backend fields that only an internal router may set (disaggregated
+    /// serving, KV transfer, scheduler hints...). A trailing `*` matches a
+    /// prefix. Never forwarded from clients, whatever `unknown_fields` says.
+    #[serde(default = "d_server_owned")]
+    pub server_owned_fields: Vec<String>,
+    #[serde(default)]
+    pub server_owned_action: ServerOwnedAction,
     #[serde(default)]
     pub rate_limit: RateLimitConfig,
     #[serde(default)]
@@ -263,6 +308,52 @@ fn d_allowed_paths() -> Vec<String> {
     SUPPORTED_PATHS.iter().map(|s| s.to_string()).collect()
 }
 
+/// Default server-owned field list (SGLang / vLLM / TGI internals).
+pub fn d_server_owned() -> Vec<String> {
+    [
+        "bootstrap_host",
+        "bootstrap_port",
+        "bootstrap_room",
+        "kv_transfer_params",
+        "prompt_embeds",
+        "prompt_token_ids",
+        "features",
+        "priority",
+        "data_parallel_rank",
+        "cache_salt",
+        "request_id",
+        "lora_path",
+        "lora_request",
+        "chat_template",
+        "chat_template_kwargs",
+        "mm_processor_kwargs",
+        "return_hidden_states",
+        "custom_logit_processor",
+        "guided_*",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// True if `field` matches one of `patterns` (exact, or prefix for `x*`).
+pub fn field_matches(patterns: &[String], field: &str) -> bool {
+    patterns.iter().any(|p| match p.strip_suffix('*') {
+        Some(prefix) => field.starts_with(prefix),
+        None => p == field,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerOwnedAction {
+    /// 400 + strike when a client sends a server-owned field.
+    #[default]
+    Reject,
+    /// Drop the field before forwarding (an event is still recorded).
+    Strip,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnknownFieldsPolicy {
@@ -296,6 +387,10 @@ pub struct RateLimitConfig {
     /// Burst size; defaults to the rpm value.
     #[serde(default)]
     pub burst: Option<u32>,
+    /// IPv6 clients are rate-limited per prefix of this length (one /64 is
+    /// usually one subscriber).
+    #[serde(default = "d_ipv6_prefix")]
+    pub ipv6_prefix: u8,
 }
 
 impl Default for RateLimitConfig {
@@ -304,8 +399,13 @@ impl Default for RateLimitConfig {
             per_key_rpm: d_key_rpm(),
             per_ip_rpm: d_ip_rpm(),
             burst: None,
+            ipv6_prefix: d_ipv6_prefix(),
         }
     }
+}
+
+fn d_ipv6_prefix() -> u8 {
+    64
 }
 
 fn d_key_rpm() -> u32 {
@@ -315,6 +415,9 @@ fn d_ip_rpm() -> u32 {
     120
 }
 
+/// Token quota (in-memory, resets at 00:00 UTC). Each request reserves
+/// `input estimate + max_tokens * n` before forwarding; the reservation is
+/// settled with the upstream `usage` when available.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuotaConfig {
@@ -337,6 +440,10 @@ pub struct ParamsConfig {
     /// Remove `logprobs` from upstream responses.
     #[serde(default = "d_true")]
     pub strip_response_logprobs: bool,
+    /// Extra top-level fields accepted on every generation/embedding route
+    /// (e.g. backend sampling knobs). Must not overlap `server_owned_fields`.
+    #[serde(default)]
+    pub allow_extra: Vec<String>,
 }
 
 impl Default for ParamsConfig {
@@ -346,6 +453,7 @@ impl Default for ParamsConfig {
             max_n: d_max_n(),
             deny: d_deny(),
             strip_response_logprobs: true,
+            allow_extra: Vec::new(),
         }
     }
 }
@@ -378,9 +486,23 @@ pub struct HttpLimitsConfig {
     pub body_read_timeout_s: u64,
     #[serde(default = "d_h2_streams")]
     pub http2_max_concurrent_streams: u32,
-    /// Global concurrent in-flight request limit (load shedding).
+    /// Global concurrent in-flight request limit (load shedding). Taken
+    /// after the request body has been read.
     #[serde(default = "d_max_concurrent")]
     pub max_concurrent_requests: usize,
+    /// Open TCP connections per peer IP (IPv6: per `rate_limit.ipv6_prefix`).
+    /// `trusted_proxies` peers are exempt.
+    #[serde(default = "d_conn_per_ip")]
+    pub max_connections_per_ip: usize,
+    /// In-flight requests per client IP (after `X-Forwarded-For` resolution).
+    #[serde(default = "d_inflight_per_client")]
+    pub max_inflight_per_client: usize,
+    /// HTTP/2 PING ack timeout; idle/dead connections are closed after it.
+    #[serde(default = "d_h2_keepalive_timeout")]
+    pub http2_keep_alive_timeout_s: u64,
+    /// Accept HTTP/2 prior-knowledge (h2c) on a plaintext listener.
+    #[serde(default)]
+    pub allow_h2c: bool,
 }
 
 impl Default for HttpLimitsConfig {
@@ -392,8 +514,22 @@ impl Default for HttpLimitsConfig {
             body_read_timeout_s: d_body_timeout(),
             http2_max_concurrent_streams: d_h2_streams(),
             max_concurrent_requests: d_max_concurrent(),
+            max_connections_per_ip: d_conn_per_ip(),
+            max_inflight_per_client: d_inflight_per_client(),
+            http2_keep_alive_timeout_s: d_h2_keepalive_timeout(),
+            allow_h2c: false,
         }
     }
+}
+
+fn d_conn_per_ip() -> usize {
+    128
+}
+fn d_inflight_per_client() -> usize {
+    64
+}
+fn d_h2_keepalive_timeout() -> u64 {
+    20
 }
 
 fn d_max_header_bytes() -> usize {
@@ -454,13 +590,17 @@ pub struct ResponseDlpConfig {
     #[serde(default = "d_holdback")]
     pub holdback_chars: usize,
     /// PII kind (`rrn`, `phone`, `card`, `account`, `email`, ...) -> action.
-    #[serde(default)]
+    /// Default: `{rrn: redact, card: block}`; `{}` turns PII checks off.
+    #[serde(default = "d_pii")]
     pub pii: BTreeMap<String, DlpAction>,
-    #[serde(default)]
+    /// Default `block`; `null` turns secret checks off.
+    #[serde(default = "d_secrets")]
     pub secrets: Option<DlpAction>,
+    /// Needs a tokens file, so there is no default.
     #[serde(default)]
     pub canary: Option<CanaryConfig>,
-    #[serde(default)]
+    /// Default `{action: block, url_allowlist: []}`; `null` turns it off.
+    #[serde(default = "d_markdown_exfil")]
     pub markdown_exfil: Option<MarkdownExfilConfig>,
 }
 
@@ -469,12 +609,28 @@ impl Default for ResponseDlpConfig {
         Self {
             enabled: true,
             holdback_chars: d_holdback(),
-            pii: BTreeMap::new(),
-            secrets: None,
+            pii: d_pii(),
+            secrets: d_secrets(),
             canary: None,
-            markdown_exfil: None,
+            markdown_exfil: d_markdown_exfil(),
         }
     }
+}
+
+fn d_pii() -> BTreeMap<String, DlpAction> {
+    BTreeMap::from([
+        ("rrn".to_string(), DlpAction::Redact),
+        ("card".to_string(), DlpAction::Block),
+    ])
+}
+fn d_secrets() -> Option<DlpAction> {
+    Some(DlpAction::Block)
+}
+fn d_markdown_exfil() -> Option<MarkdownExfilConfig> {
+    Some(MarkdownExfilConfig {
+        action: DlpAction::Block,
+        url_allowlist: Vec::new(),
+    })
 }
 
 fn d_holdback() -> usize {
@@ -594,6 +750,9 @@ pub struct AutoBlockConfig {
     /// Failed auth attempts per IP within `window` treated as brute force.
     #[serde(default = "d_auth_fail")]
     pub auth_failure_threshold: u32,
+    /// Strikes within `window` before the first block.
+    #[serde(default = "d_strike_threshold")]
+    pub strike_threshold: u32,
 }
 
 impl Default for AutoBlockConfig {
@@ -628,6 +787,9 @@ fn d_window() -> DurationSpec {
 }
 fn d_auth_fail() -> u32 {
     10
+}
+fn d_strike_threshold() -> u32 {
+    3
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -668,6 +830,9 @@ pub struct NotifyConfig {
     pub node: Option<String>,
     #[serde(default)]
     pub targets: Vec<NotifyTarget>,
+    /// Base URL of the admin API, used for links in notifications.
+    #[serde(default)]
+    pub admin_base_url: Option<String>,
 }
 
 impl Default for NotifyConfig {
@@ -676,6 +841,7 @@ impl Default for NotifyConfig {
             dedup_window_s: d_dedup(),
             node: None,
             targets: Vec::new(),
+            admin_base_url: None,
         }
     }
 }
@@ -718,6 +884,9 @@ pub struct HistoryConfig {
     pub store_raw: bool,
     #[serde(default)]
     pub raw_encryption_key_file: Option<PathBuf>,
+    /// Capacity of the in-memory event queue in front of the writer.
+    #[serde(default = "d_queue_size")]
+    pub queue_size: usize,
 }
 
 impl Default for HistoryConfig {
@@ -728,8 +897,13 @@ impl Default for HistoryConfig {
             retention: RetentionConfig::default(),
             store_raw: false,
             raw_encryption_key_file: None,
+            queue_size: d_queue_size(),
         }
     }
+}
+
+fn d_queue_size() -> usize {
+    10_000
 }
 
 fn d_history_url() -> String {
