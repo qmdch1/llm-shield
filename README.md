@@ -8,6 +8,24 @@
 
 > **상태**: MVP 구현 완료(`feat/mvp`). 프록시, 입력 탐지·정책, 응답 DLP, 히스토리(해시 체인), webhook 알림, 자동 차단, 관리 API가 동작합니다. Egress Guard는 v1 범위입니다. [08. 구현 구조](docs/08-implementation.md) 참고.
 
+## 빠른 시작
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/qmdch1/llm-shield/main/install.sh | sh   # 설치
+shield init --detect                                                                    # 설정, API 키 생성
+shield --config ./shield.yaml                                                           # 실행 (root면 --systemd 사용)
+```
+
+이후 `shield doctor --self-test`로 확인하고, 클라이언트의 `base_url`을 `http://<호스트>:8443/v1`로 바꿉니다. Docker, 소스 빌드, 클라이언트 예제는 [설치 가이드](docs/INSTALL.md)를 참고하세요.
+
+## AI 에이전트로 설치하기
+
+Claude Code, Codex, Cursor 같은 AI 코딩 에이전트에게 아래 문장을 그대로 전달하세요. 에이전트는 [AGENTS.md](AGENTS.md)의 절차(설치, 설정 생성, 검증, 보고)를 따르고, 방화벽 변경이나 LLM 서버 재시작처럼 시스템에 영향을 주는 작업은 먼저 물어봅니다.
+
+```text
+https://github.com/qmdch1/llm-shield 를 내 서버의 LLM 앞에 설치해줘. AGENTS.md 절차를 따라줘.
+```
+
 ## 동작 방식
 
 <p align="center">
