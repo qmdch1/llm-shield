@@ -10,6 +10,10 @@
 #   4. SHIELD_API_KEY=... docker compose -f deploy/docker/compose.vllm.yml exec -e SHIELD_API_KEY shield \
 #        shield doctor --config /etc/shield/shield.yaml --self-test --url http://127.0.0.1:8443
 #
+# Model download: the internal network has no internet. Pre-populate the hf-cache
+# volume (e.g. `docker run --rm -v hf-cache:/root/.cache/huggingface vllm/vllm-openai ... huggingface-cli download <model>`)
+# or temporarily add the default network to the vllm service for the first start.
+#
 # Clients: base_url=http://<host>:8443/v1, api_key=<key from step 2>
 services:
   shield:
