@@ -2056,6 +2056,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "shield-bench"
+version = "0.1.0"
+
+[[package]]
 name = "shield-block"
 version = "0.1.0"
 dependencies = [
@@ -2147,6 +2151,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "shield-egress"
+version = "0.1.0"
+
+[[package]]
+name = "shield-guard"
+version = "0.1.0"
+
+[[package]]
 name = "shield-history"
 version = "0.1.0"
 dependencies = [
@@ -2224,6 +2236,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ipnet",
+ "rand 0.9.5",
  "reqwest",
  "rustls",
  "serde",

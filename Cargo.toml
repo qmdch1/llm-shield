@@ -11,6 +11,9 @@ members = [
     "crates/shield-dlp",
     "crates/shield-block",
     "crates/shield-admin",
+    "crates/shield-egress",
+    "crates/shield-guard",
+    "crates/shield-bench",
     "bin/shield",
 ]
 
@@ -33,6 +36,8 @@ shield-notify = { path = "crates/shield-notify" }
 shield-dlp = { path = "crates/shield-dlp" }
 shield-block = { path = "crates/shield-block" }
 shield-admin = { path = "crates/shield-admin" }
+shield-egress = { path = "crates/shield-egress" }
+shield-guard = { path = "crates/shield-guard" }
 
 # async / runtime
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
@@ -47,6 +52,7 @@ http = "1"
 http-body-util = "0.1"
 bytes = "1"
 tower = { version = "0.5", features = ["util"] }
+rand = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }

@@ -4,15 +4,23 @@
 #![forbid(unsafe_code)]
 
 mod duration;
+mod egress;
+mod guard;
 mod interpolate;
 mod schema;
+mod stream;
+mod tools;
 mod validate;
 
 use std::path::Path;
 
 pub use duration::{parse_duration, DurationSpec, EscalationStep};
+pub use egress::*;
+pub use guard::*;
 pub use interpolate::interpolate_env;
 pub use schema::*;
+pub use stream::*;
+pub use tools::*;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {

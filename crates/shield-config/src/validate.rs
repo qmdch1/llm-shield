@@ -1,9 +1,15 @@
 use std::collections::HashSet;
 
 use crate::schema::*;
+use crate::EgressConfig;
 
 pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     let mut e = Vec::new();
+    // Per-section validation of the modular sections.
+    e.extend(cfg.egress.validate());
+    e.extend(cfg.guard.validate());
+    e.extend(cfg.tool_guard.validate());
+    e.extend(cfg.stream.validate());
 
     // upstream
     if !(cfg.upstream.url.starts_with("http://") || cfg.upstream.url.starts_with("https://")) {
@@ -201,6 +207,10 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
 /// that are not implemented yet.
 pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
     let mut w = Vec::new();
+    w.extend(cfg.egress.warnings());
+    w.extend(cfg.guard.warnings());
+    w.extend(cfg.tool_guard.warnings());
+    w.extend(cfg.stream.warnings());
     let ib = &cfg.inbound;
 
     if ib.client_system_role == SystemRolePolicy::Allow {

@@ -11,6 +11,7 @@ pub mod blocklist;
 pub mod detector;
 pub mod event;
 pub mod inspect;
+pub mod moderate;
 pub mod normalize;
 pub mod policy;
 pub mod registry;
@@ -22,11 +23,12 @@ pub use blocklist::{BlockInfo, BlockList, NoopBlockList, Violation};
 pub use detector::{Cost, Detector, DetectorError};
 pub use event::{severity_for, EventKind, SecurityEvent};
 pub use inspect::{InspectOutcome, InspectorChain, ResponseInspector, ResponseInspectorFactory};
+pub use moderate::ResponseModerator;
 pub use normalize::{IdentityNormalizer, NormalizedText, Normalizer};
 pub use policy::{PolicyEngine, ThresholdPolicy, Thresholds};
 pub use registry::Registry;
 pub use sink::{EventSink, MemorySink, TracingSink};
 pub use types::{
-    truncate_evidence, Action, Category, Finding, InspectCtx, Method, Principal, Severity, Source,
-    Stage, MAX_EVIDENCE_CHARS,
+    truncate_evidence, Action, Category, DeclaredTool, Finding, InspectCtx, Method, Principal,
+    RequestTools, Severity, Source, Stage, ToolChoiceSpec, MAX_EVIDENCE_CHARS,
 };

@@ -1,5 +1,6 @@
 //! Serde schema mirroring `config/shield.example.yaml`.
 
+use crate::{EgressConfig, GuardConfig, StreamConfig, ToolGuardConfig};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -51,6 +52,15 @@ pub struct Config {
     pub admin: AdminConfig,
     #[serde(default)]
     pub integrity_probe: IntegrityProbeConfig,
+    /// External guard model (Llama Guard / classifier) — see `guard.rs`.
+    #[serde(default)]
+    pub guard: GuardConfig,
+    /// Tool definition and tool-call policy (D51–D56, D89, D90) — see `tools.rs`.
+    #[serde(default)]
+    pub tool_guard: ToolGuardConfig,
+    /// Stream shaping and output loop breaker (D63, D113) — see `stream.rs`.
+    #[serde(default)]
+    pub stream: StreamConfig,
 }
 
 /// Upstream refusal-integrity probe (D120): periodically sends should-refuse
@@ -745,57 +755,6 @@ pub struct MarkdownExfilConfig {
     pub action: DlpAction,
     #[serde(default)]
     pub url_allowlist: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EgressDefault {
-    #[default]
-    Deny,
-    Allow,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EgressConfig {
-    #[serde(default)]
-    pub default: EgressDefault,
-    #[serde(default)]
-    pub allow: Vec<String>,
-    #[serde(default = "d_true")]
-    pub require_request_context: bool,
-    #[serde(default)]
-    pub dns_guard: DnsGuardConfig,
-}
-
-impl Default for EgressConfig {
-    fn default() -> Self {
-        Self {
-            default: EgressDefault::Deny,
-            allow: Vec::new(),
-            require_request_context: true,
-            dns_guard: DnsGuardConfig::default(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DnsGuardConfig {
-    #[serde(default = "d_label_len")]
-    pub max_label_len: usize,
-}
-
-impl Default for DnsGuardConfig {
-    fn default() -> Self {
-        Self {
-            max_label_len: d_label_len(),
-        }
-    }
-}
-
-fn d_label_len() -> usize {
-    50
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

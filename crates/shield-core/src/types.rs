@@ -455,6 +455,49 @@ pub struct InspectCtx {
     /// System prompt text of the request (from `system` role messages),
     /// available to response inspectors for leakage detection.
     pub system_prompt: Option<Arc<str>>,
+    /// Tools declared by the request (`tools` / `functions`) and its
+    /// `tool_choice`, for the response-side tool-call guard. `None` when the
+    /// request declares no tools.
+    pub tools: Option<Arc<RequestTools>>,
+}
+
+/// One tool declared by a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredTool {
+    pub name: String,
+    pub description: Option<String>,
+    /// The tool's `parameters` JSON schema, serialized (compact JSON).
+    pub parameters_json: Option<String>,
+}
+
+/// `tool_choice` of a request.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ToolChoiceSpec {
+    /// Absent or `"auto"`.
+    #[default]
+    Auto,
+    /// `"none"`: the response must not call tools.
+    None,
+    /// `"required"`: the response must call some tool.
+    Required,
+    /// A specific function name.
+    Named(String),
+}
+
+/// Tool information of a request, shared with response inspection.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RequestTools {
+    pub declared: Vec<DeclaredTool>,
+    pub choice: ToolChoiceSpec,
+    /// Name of a decoy tool the proxy injected into the forwarded request
+    /// (D56); a call to it is a confirmed injection.
+    pub decoy: Option<String>,
+}
+
+impl RequestTools {
+    pub fn is_declared(&self, name: &str) -> bool {
+        self.declared.iter().any(|t| t.name == name)
+    }
 }
 
 impl InspectCtx {
@@ -470,6 +513,7 @@ impl InspectCtx {
             shadow: false,
             prompt_text: None,
             system_prompt: None,
+            tools: None,
         }
     }
 

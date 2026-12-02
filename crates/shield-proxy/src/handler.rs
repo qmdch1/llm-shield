@@ -640,11 +640,13 @@ async fn handle_inner(
     };
 
     // 11. Forward.
+    let request_tools = crate::toolguard::request_tools(&prepared.body);
     let body = Bytes::from(
         serde_json::to_vec(&Value::Object(prepared.body)).map_err(|_| ApiError::internal())?,
     );
     let mut rctx = ictx.clone();
     rctx.prompt_text = Some(result.prompt_text.into());
+    rctx.tools = request_tools;
     // Leakage checks compare the output with the prompt the operator
     // protects: the injected prompt in replace mode, otherwise the
     // system/developer text of the request (M12).

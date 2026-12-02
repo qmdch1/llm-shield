@@ -7,6 +7,7 @@ use crate::blocklist::{BlockList, NoopBlockList};
 use crate::detector::Detector;
 use crate::event::SecurityEvent;
 use crate::inspect::ResponseInspectorFactory;
+use crate::moderate::ResponseModerator;
 use crate::normalize::{IdentityNormalizer, Normalizer};
 use crate::policy::{PolicyEngine, ThresholdPolicy};
 use crate::sink::EventSink;
@@ -27,6 +28,9 @@ pub struct Registry {
     pub detectors: Vec<Arc<dyn Detector>>,
     pub policy: Arc<dyn PolicyEngine>,
     pub response_inspectors: Vec<Arc<dyn ResponseInspectorFactory>>,
+    /// Asynchronous response moderators (guard models), run after the
+    /// inspector chain.
+    pub response_moderators: Vec<Arc<dyn ResponseModerator>>,
     pub sinks: Vec<Arc<dyn EventSink>>,
     pub blocklist: Arc<dyn BlockList>,
     /// Shared with the egress guard.
@@ -40,6 +44,7 @@ impl Default for Registry {
             detectors: Vec::new(),
             policy: Arc::new(ThresholdPolicy::default()),
             response_inspectors: Vec::new(),
+            response_moderators: Vec::new(),
             sinks: Vec::new(),
             blocklist: Arc::new(NoopBlockList),
             active_requests: ActiveRequestTable::new(),
@@ -71,6 +76,12 @@ impl Registry {
     /// Inspectors run in registration order (output of one feeds the next).
     pub fn with_response_inspector(mut self, f: Arc<dyn ResponseInspectorFactory>) -> Self {
         self.response_inspectors.push(f);
+        self
+    }
+
+    /// Moderators run in registration order after the inspector chain.
+    pub fn with_response_moderator(mut self, m: Arc<dyn ResponseModerator>) -> Self {
+        self.response_moderators.push(m);
         self
     }
 

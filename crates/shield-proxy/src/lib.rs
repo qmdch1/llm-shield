@@ -16,6 +16,8 @@ pub mod client_ip;
 pub mod error;
 mod handler;
 pub mod integrity;
+#[allow(dead_code)]
+mod moderation;
 mod pipeline;
 pub mod probe;
 mod quota;
@@ -25,8 +27,11 @@ mod response;
 mod server;
 pub mod sse;
 mod state;
+#[allow(dead_code)]
+mod stream_shape;
 pub mod strict_json;
 pub mod tls;
+mod toolguard;
 
 pub use auth::hash_key;
 pub use error::{ApiError, BLOCKED_MESSAGE, MODEL_UNAVAILABLE_MESSAGE, RESPONSE_BLOCKED_MESSAGE};
