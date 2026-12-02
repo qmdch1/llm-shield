@@ -15,9 +15,8 @@
 
 use std::time::{Duration, Instant};
 
-use rand::distr::{Alphanumeric, Distribution};
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{Rng, RngCore, SeedableRng};
 use serde_json::{Map, Value};
 use shield_config::{GuardAction, LoopBreakerConfig, StreamConfig};
 use shield_core::{Category, Finding};
@@ -29,6 +28,7 @@ use crate::response::{Blocked, ResponseTracker, TEXT_FIELDS};
 /// Padded event bodies are a multiple of this many bytes.
 pub(crate) const PAD_BUCKET: usize = 32;
 const PAD_FIELD: &[u8] = b"\"obfuscation\":\"";
+const ALPHANUMERIC: &[u8; 62] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
 /// Writes SSE `data:` events, optionally padded.
 pub(crate) struct EventWriter {
@@ -57,7 +57,13 @@ impl EventWriter {
                 out.push(b',');
             }
             out.extend_from_slice(PAD_FIELD);
-            out.extend(Alphanumeric.sample_iter(&mut *rng).take(pad));
+            let mut buf = [0u8; 2 * PAD_BUCKET];
+            let buf = &mut buf[..pad];
+            rng.fill_bytes(buf);
+            for b in buf.iter_mut() {
+                *b = ALPHANUMERIC[usize::from(*b) % ALPHANUMERIC.len()];
+            }
+            out.extend_from_slice(buf);
             out.extend_from_slice(b"\"}");
         }
         out.extend_from_slice(b"\n\n");
@@ -229,16 +235,18 @@ const SYMBOL_SPAN_FACTOR: usize = 4;
 ///
 /// For every period `p` it keeps the length of the current run of positions
 /// `i` with `c[i] == c[i - p]`; a unit of length `p` repeated `k` times
-/// produces a run of `(k - 1) * p`. Each new character costs `O(64)`
-/// regardless of the window size; only the last 64 characters are kept.
+/// produces a run of `(k - 1) * p`. Each new character costs one branch-free
+/// pass over 64 counters (vectorized) regardless of the window size; only
+/// the last 64 characters are kept.
 pub(crate) struct LoopDetector {
-    ring: [char; MAX_PERIOD],
-    seen: usize,
-    run: [usize; MAX_PERIOD + 1],
-    /// Run length that fires for units with a letter/digit (0 = never).
-    need: [usize; MAX_PERIOD + 1],
-    /// Run length that fires for units without one (0 = never).
-    need_symbols: [usize; MAX_PERIOD + 1],
+    /// `last[k]` = the character `k + 1` positions back.
+    last: [char; MAX_PERIOD],
+    /// `run[p - 1]` = current run length for period `p`.
+    run: [u32; MAX_PERIOD],
+    /// Run length that fires for units with a letter/digit (MAX = never).
+    need: [u32; MAX_PERIOD],
+    /// Run length that fires for units without one (MAX = never).
+    need_symbols: [u32; MAX_PERIOD],
     action: GuardAction,
     fired: bool,
 }
@@ -252,21 +260,22 @@ impl LoopDetector {
         let threshold = |p: usize, span: usize| {
             let repeats = cfg.min_repeats.max(span.div_ceil(p)).max(2);
             if repeats.saturating_mul(p) > cfg.window_chars {
-                0
+                u32::MAX
             } else {
-                (repeats - 1) * p
+                u32::try_from((repeats - 1) * p).unwrap_or(u32::MAX)
             }
         };
-        let mut need = [0; MAX_PERIOD + 1];
-        let mut need_symbols = [0; MAX_PERIOD + 1];
+        let mut need = [u32::MAX; MAX_PERIOD];
+        let mut need_symbols = [u32::MAX; MAX_PERIOD];
         for p in 1..=MAX_PERIOD {
-            need[p] = threshold(p, cfg.min_span_chars);
-            need_symbols[p] = threshold(p, cfg.min_span_chars.saturating_mul(SYMBOL_SPAN_FACTOR));
+            need[p - 1] = threshold(p, cfg.min_span_chars);
+            need_symbols[p - 1] =
+                threshold(p, cfg.min_span_chars.saturating_mul(SYMBOL_SPAN_FACTOR));
         }
         Some(Self {
-            ring: ['\0'; MAX_PERIOD],
-            seen: 0,
-            run: [0; MAX_PERIOD + 1],
+            // A sentinel no text contains in a long run.
+            last: ['\u{FFFF}'; MAX_PERIOD],
+            run: [0; MAX_PERIOD],
             need,
             need_symbols,
             action: cfg.action,
@@ -281,37 +290,32 @@ impl LoopDetector {
             return None;
         }
         for c in text.chars() {
-            let n = self.seen;
-            let max_p = MAX_PERIOD.min(n);
-            for p in 1..=max_p {
-                if self.ring[(n - p) % MAX_PERIOD] == c {
-                    self.run[p] += 1;
-                } else {
-                    self.run[p] = 0;
-                }
+            // `hot`: some period reached its (letter/digit) threshold.
+            let mut hot = false;
+            for k in 0..MAX_PERIOD {
+                let same = u32::from(self.last[k] == c);
+                self.run[k] = self.run[k].saturating_add(1) * same;
+                hot |= self.run[k] >= self.need[k];
             }
-            self.ring[n % MAX_PERIOD] = c;
-            self.seen += 1;
-            for p in 1..=max_p {
-                let run = self.run[p];
-                let need = self.need[p];
-                if need == 0 || run < need {
+            self.last.copy_within(0..MAX_PERIOD - 1, 1);
+            self.last[0] = c;
+            if !hot {
+                continue;
+            }
+            for k in 0..MAX_PERIOD {
+                let run = self.run[k];
+                if run < self.need[k] {
                     continue;
                 }
-                let need_sym = self.need_symbols[p];
-                if (need_sym != 0 && run >= need_sym) || self.unit_has_alnum(p) {
+                let p = k + 1;
+                if run >= self.need_symbols[k] || self.last[..p].iter().any(|c| c.is_alphanumeric())
+                {
                     self.fired = true;
-                    return Some((p, run / p + 1));
+                    return Some((p, run as usize / p + 1));
                 }
             }
         }
         None
-    }
-
-    /// Whether the last `p` characters (the repeated unit) contain a letter
-    /// or digit.
-    fn unit_has_alnum(&self, p: usize) -> bool {
-        (1..=p).any(|k| self.ring[(self.seen - k) % MAX_PERIOD].is_alphanumeric())
     }
 
     /// Feeds text and applies the configured action to a detection.

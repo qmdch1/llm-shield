@@ -32,6 +32,8 @@ pub struct SseOverflow;
 #[derive(Debug, Default)]
 pub struct SseParser {
     buf: Vec<u8>,
+    /// Bytes of `buf` already searched for an event terminator.
+    scanned: usize,
 }
 
 impl SseParser {
@@ -40,12 +42,20 @@ impl SseParser {
         self.buf
             .extend(chunk.iter().copied().filter(|b| *b != b'\r'));
         let mut out = Vec::new();
-        while let Some(pos) = find(&self.buf, b"\n\n") {
-            let event: Vec<u8> = self.buf.drain(..pos + 2).collect();
-            if let Some(data) = parse_event(&event[..pos]) {
+        // Events are cut out by offset and the buffer is compacted once, so
+        // a read carrying many small events costs O(read), not O(read²).
+        let mut start = 0;
+        let mut from = self.scanned.saturating_sub(1);
+        while let Some(rel) = find(&self.buf[from..], b"\n\n") {
+            let pos = from + rel;
+            if let Some(data) = parse_event(&self.buf[start..pos]) {
                 out.push(data);
             }
+            start = pos + 2;
+            from = start;
         }
+        self.buf.drain(..start);
+        self.scanned = self.buf.len();
         if self.buf.len() > MAX_EVENT_BYTES {
             return Err(SseOverflow);
         }
@@ -55,12 +65,23 @@ impl SseParser {
     /// Returns a trailing event not terminated by a blank line.
     pub fn finish(&mut self) -> Option<String> {
         let rest = std::mem::take(&mut self.buf);
+        self.scanned = 0;
         parse_event(&rest)
     }
 }
 
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    hay.windows(needle.len()).position(|w| w == needle)
+/// Position of `needle` (2 bytes) in `hay`.
+fn find(hay: &[u8], needle: &[u8; 2]) -> Option<usize> {
+    let mut i = 0;
+    while let Some(p) = hay[i..].iter().position(|b| *b == needle[0]) {
+        let at = i + p;
+        match hay.get(at + 1) {
+            Some(b) if *b == needle[1] => return Some(at),
+            Some(_) => i = at + 1,
+            None => return None,
+        }
+    }
+    None
 }
 
 fn parse_event(raw: &[u8]) -> Option<String> {
@@ -885,6 +906,19 @@ mod tests {
         assert_eq!(ev, vec!["{\"a\":1}"]);
         let ev = p.push(b"\n\r\n").unwrap();
         assert_eq!(ev, vec!["[DONE]"]);
+    }
+
+    #[test]
+    fn parser_terminator_split_across_reads_and_many_events() {
+        let mut p = SseParser::default();
+        assert!(p.push(b"data: a\n").unwrap().is_empty());
+        assert_eq!(p.push(b"\ndata: b\n\nda").unwrap(), vec!["a", "b"]);
+        assert_eq!(p.push(b"ta: c\n\n").unwrap(), vec!["c"]);
+        let many: String = (0..500).map(|i| format!("data: {i}\n\n")).collect();
+        let ev = p.push(many.as_bytes()).unwrap();
+        assert_eq!(ev.len(), 500);
+        assert_eq!(ev[499], "499");
+        assert!(p.finish().is_none());
     }
 
     #[test]

@@ -108,8 +108,11 @@ pub(crate) struct Blocked;
 /// redaction.
 pub(crate) struct ChoiceInspect {
     chain: InspectorChain,
-    input: String,
-    output: String,
+    /// Input not yet matched by released output. Released text is compared
+    /// with the input as it goes, so only the held-back tail is kept.
+    unmatched: String,
+    /// Released text differed from the input.
+    rewritten: bool,
     pub finished: bool,
 }
 
@@ -117,14 +120,32 @@ impl ChoiceInspect {
     pub fn new(factories: &[Arc<dyn ResponseInspectorFactory>], ctx: &InspectCtx) -> Self {
         Self {
             chain: InspectorChain::from_factories(factories, ctx),
-            input: String::new(),
-            output: String::new(),
+            unmatched: String::new(),
+            rewritten: false,
             finished: false,
         }
     }
 
     fn redacted(&self) -> bool {
-        self.input != self.output
+        self.rewritten || (self.finished && !self.unmatched.is_empty())
+    }
+
+    fn take_input(&mut self, text: &str) {
+        if !self.rewritten {
+            self.unmatched.push_str(text);
+        }
+    }
+
+    fn released(&mut self, text: &str) {
+        if self.rewritten || text.is_empty() {
+            return;
+        }
+        if self.unmatched.starts_with(text) {
+            self.unmatched.drain(..text.len());
+        } else {
+            self.rewritten = true;
+            self.unmatched = String::new();
+        }
     }
 
     /// Returns (text to emit, block?). In shadow mode the original text is
@@ -135,22 +156,21 @@ impl ChoiceInspect {
         shadow: bool,
         tracker: &mut ResponseTracker,
     ) -> (String, bool) {
-        self.input.push_str(text);
         if shadow {
             if !self.chain.is_blocked() {
                 let o = self.chain.feed(text);
                 tracker.findings.extend(o.findings);
                 tracker.blocked |= o.block;
             }
-            self.output.push_str(text);
             return (text.to_string(), false);
         }
+        self.take_input(text);
         let o = self.chain.feed(text);
         tracker.findings.extend(o.findings);
         if o.block {
             return (String::new(), true);
         }
-        self.output.push_str(&o.emit_text);
+        self.released(&o.emit_text);
         (o.emit_text, false)
     }
 
@@ -169,7 +189,7 @@ impl ChoiceInspect {
         if o.block {
             return (String::new(), true);
         }
-        self.output.push_str(&o.emit_text);
+        self.released(&o.emit_text);
         (o.emit_text, false)
     }
 }

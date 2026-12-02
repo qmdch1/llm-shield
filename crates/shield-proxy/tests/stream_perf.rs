@@ -139,6 +139,33 @@ async fn best_of(client: &reqwest::Client, url: &str, auth: bool) -> (Duration, 
     (best, len)
 }
 
+/// Lower bound for any proxy that re-serializes chunks: parse each event
+/// into a `serde_json::Value` and write it back.
+fn serde_floor(parts: &[Bytes]) {
+    let body: Vec<u8> = parts.iter().flat_map(|b| b.iter().copied()).collect();
+    let text = std::str::from_utf8(&body).unwrap();
+    let events: Vec<&str> = text
+        .split("\n\n")
+        .filter_map(|e| e.strip_prefix("data: "))
+        .filter(|e| *e != "[DONE]")
+        .collect();
+    let mut best = Duration::MAX;
+    for _ in 0..RUNS {
+        let start = Instant::now();
+        let mut out = Vec::with_capacity(body.len());
+        for e in &events {
+            let v: serde_json::Value = serde_json::from_str(e).unwrap();
+            serde_json::to_writer(&mut out, &v).unwrap();
+        }
+        best = best.min(start.elapsed());
+        assert!(!out.is_empty());
+    }
+    println!(
+        "stream_perf: serde parse+serialize floor {:.2} us/chunk",
+        best.as_secs_f64() * 1e6 / events.len() as f64
+    );
+}
+
 fn dlp_registry() -> Registry {
     Registry::new()
         .with_response_inspector(Arc::new(NeedleFactory {
@@ -159,6 +186,7 @@ fn dlp_registry() -> Registry {
 #[ignore = "performance measurement; run explicitly with --release"]
 async fn stream_per_chunk_cost() {
     let (parts, chars) = build_body(CHUNKS);
+    serde_floor(&parts);
     let up = start_upstream(parts).await;
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let (direct, direct_len) = best_of(&client, &format!("http://{up}"), false).await;
@@ -172,6 +200,11 @@ async fn stream_per_chunk_cost() {
         (
             "no inspectors, no padding",
             "stream:\n  padding: false\n",
+            Registry::new(),
+        ),
+        (
+            "no inspectors, all shaping/guards off",
+            "stream:\n  padding: false\n  loop_breaker:\n    action: off\ntool_guard:\n  enabled: false\n",
             Registry::new(),
         ),
         ("3 DLP-like inspectors", "", dlp_registry()),
