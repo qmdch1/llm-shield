@@ -4,18 +4,60 @@
 //! Entry point: [`AutoBlock::new`] (then optionally [`AutoBlock::restore`]
 //! to reload active blocks after a restart). It implements
 //! [`shield_core::BlockList`].
+//!
+//! # Hardening (audit M13)
+//!
+//! - **IPv6 aggregation.** IPv6 clients are tracked per prefix (default
+//!   `/64`, see [`AutoBlock::with_ipv6_prefix`]) for strikes, auth-failure
+//!   counters and blocks, so rotating addresses inside one allocation does
+//!   not reset anything. IPv4-mapped IPv6 addresses are folded to IPv4.
+//! - **Bounded state.** Every per-principal map is capped
+//!   ([`AutoBlock::with_max_tracked`], default [`DEFAULT_MAX_TRACKED`]).
+//!   When a map overflows, stale entries are pruned first and then the
+//!   least recently touched ones are evicted. Active blocks that came from
+//!   authenticated evidence or an admin are never evicted; only
+//!   unauthenticated-IP blocks are.
+//! - **Shared-NAT safety.** Strikes and auth failures produced by requests
+//!   that carry no key and no signed user only create an
+//!   *unauthenticated-IP* block ([`BlockScope::Unauthenticated`]). Such a
+//!   block applies to [`BlockList::is_blocked`] calls whose source has no
+//!   `key_id` / `user_id`, and never to a source that authenticated. IP
+//!   blocks that come from an authenticated request (when
+//!   `identity_priority` resolves to the IP) or from an admin are
+//!   [`BlockScope::All`] and apply to everyone behind that IP.
+//!
+//!   Note for the proxy: `handler.rs` currently performs the pre-auth
+//!   check (step 2) with only IP data, so it cannot tell a client that is
+//!   about to authenticate from one that will not. To let valid keys
+//!   through a shared NAT, step 2 must be skipped for requests that carry
+//!   credentials, and step 6 must run for every request after
+//!   authentication (see the crate report / `docs`).
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, VecDeque};
-use std::net::IpAddr;
+use std::hash::Hash;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ipnet::IpNet;
+use serde::Serialize;
 use shield_config::{AutoBlockConfig, EscalationStep, Identity, Mode};
 use shield_core::{BlockInfo, BlockList, Category, Finding, Principal, Source, Stage, Violation};
 use shield_history::{BlockOp, HistoryError, HistorySink, SharedClock, SystemClock};
+
+/// Default cap on each per-principal state map.
+pub const DEFAULT_MAX_TRACKED: usize = 100_000;
+
+/// Default IPv6 aggregation prefix.
+pub const DEFAULT_IPV6_PREFIX: u8 = 64;
+
+/// Persisted target prefix of unauthenticated-IP blocks (`unauth-ip:<ip>`).
+pub const UNAUTH_IP_PREFIX: &str = "unauth-ip:";
+
+/// How often the whole active-block map is swept for expired entries.
+const SWEEP_EVERY_SECS: i64 = 30;
 
 /// Options not (yet) present in [`AutoBlockConfig`].
 #[derive(Clone)]
@@ -35,6 +77,64 @@ impl Default for AutoBlockOptions {
     }
 }
 
+/// Who an active block applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockScope {
+    /// Every request matching the principal.
+    All,
+    /// Only requests from the IP that carry no API key and no signed user.
+    Unauthenticated,
+}
+
+/// An active block with its scope (admin view).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ActiveEntry {
+    #[serde(flatten)]
+    pub info: BlockInfo,
+    pub scope: BlockScope,
+}
+
+/// Internal state key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Key {
+    /// Key / user blocks, and IP blocks from authenticated evidence or an admin.
+    P(Principal),
+    /// Evidence from unauthenticated requests from this (aggregated) IP.
+    Anon(IpAddr),
+}
+
+impl Key {
+    fn principal(&self) -> Principal {
+        match self {
+            Key::P(p) => p.clone(),
+            Key::Anon(ip) => Principal::Ip(*ip),
+        }
+    }
+
+    fn scope(&self) -> BlockScope {
+        match self {
+            Key::P(_) => BlockScope::All,
+            Key::Anon(_) => BlockScope::Unauthenticated,
+        }
+    }
+
+    /// String stored in `active_blocks.target` / `block_history.target`.
+    fn persisted(&self) -> String {
+        match self {
+            Key::P(p) => p.to_string(),
+            Key::Anon(ip) => format!("{UNAUTH_IP_PREFIX}{ip}"),
+        }
+    }
+
+    fn parse_persisted(s: &str) -> Option<Key> {
+        if let Some(ip) = s.strip_prefix(UNAUTH_IP_PREFIX) {
+            return ip.parse().ok().map(Key::Anon);
+        }
+        s.parse().ok().map(Key::P)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ActiveBlock {
     level: u8,
@@ -42,14 +142,28 @@ struct ActiveBlock {
     strike_count: u32,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct State {
-    active: HashMap<Principal, ActiveBlock>,
-    /// Violation timestamps per principal (within `window`).
-    strikes: HashMap<Principal, VecDeque<DateTime<Utc>>>,
-    /// Times a block was applied per principal (drives escalation).
-    blocks: HashMap<Principal, VecDeque<DateTime<Utc>>>,
+    active: HashMap<Key, ActiveBlock>,
+    /// Violation timestamps per key (within `window`).
+    strikes: HashMap<Key, VecDeque<DateTime<Utc>>>,
+    /// Times a block was applied per key (drives escalation).
+    blocks: HashMap<Key, VecDeque<DateTime<Utc>>>,
+    /// Failed authentications per aggregated IP.
     auth_failures: HashMap<IpAddr, VecDeque<DateTime<Utc>>>,
+    last_sweep: Option<DateTime<Utc>>,
+}
+
+impl State {
+    fn new() -> Self {
+        Self {
+            active: HashMap::new(),
+            strikes: HashMap::new(),
+            blocks: HashMap::new(),
+            auth_failures: HashMap::new(),
+            last_sweep: None,
+        }
+    }
 }
 
 /// Auto-block [`BlockList`] implementation.
@@ -64,6 +178,8 @@ pub struct AutoBlock {
     window: chrono::Duration,
     auth_failure_threshold: u32,
     strike_threshold: u32,
+    ipv6_prefix: u8,
+    max_tracked: usize,
     clock: SharedClock,
     history: Option<Arc<HistorySink>>,
     state: Mutex<State>,
@@ -74,6 +190,8 @@ impl std::fmt::Debug for AutoBlock {
         f.debug_struct("AutoBlock")
             .field("mode", &self.mode)
             .field("escalation", &self.escalation)
+            .field("ipv6_prefix", &self.ipv6_prefix)
+            .field("max_tracked", &self.max_tracked)
             .finish_non_exhaustive()
     }
 }
@@ -88,6 +206,55 @@ pub struct Released {
 fn prune(q: &mut VecDeque<DateTime<Utc>>, since: DateTime<Utc>) {
     while q.front().is_some_and(|t| *t < since) {
         q.pop_front();
+    }
+}
+
+/// Folds IPv4-mapped IPv6 to IPv4 and masks IPv6 to `prefix` bits.
+pub fn aggregate_ip(ip: IpAddr, ipv6_prefix: u8) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return IpAddr::V4(v4);
+            }
+            let prefix = u32::from(ipv6_prefix.min(128));
+            let bits = u128::from(v6);
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u128::MAX << (128 - prefix)
+            };
+            IpAddr::V6(Ipv6Addr::from(bits & mask))
+        }
+    }
+}
+
+/// Keeps a timestamp-queue map under `cap`: drops empty / stale entries,
+/// then evicts the least recently touched until 90% of `cap`.
+fn cap_queue_map<K: Clone + Eq + Hash>(
+    map: &mut HashMap<K, VecDeque<DateTime<Utc>>>,
+    cap: usize,
+    since: DateTime<Utc>,
+) {
+    if map.len() <= cap {
+        return;
+    }
+    map.retain(|_, q| {
+        prune(q, since);
+        !q.is_empty()
+    });
+    if map.len() <= cap {
+        return;
+    }
+    let target = cap - cap / 10;
+    let mut by_age: Vec<(DateTime<Utc>, K)> = map
+        .iter()
+        .map(|(k, q)| (q.back().copied().unwrap_or(since), k.clone()))
+        .collect();
+    by_age.sort_by_key(|(t, _)| *t);
+    let excess = map.len().saturating_sub(target);
+    for (_, k) in by_age.into_iter().take(excess) {
+        map.remove(&k);
     }
 }
 
@@ -119,10 +286,24 @@ impl AutoBlock {
                 .unwrap_or_else(|_| chrono::Duration::days(1)),
             auth_failure_threshold: cfg.auth_failure_threshold.max(1),
             strike_threshold: opts.strike_threshold.max(1),
+            ipv6_prefix: DEFAULT_IPV6_PREFIX,
+            max_tracked: DEFAULT_MAX_TRACKED,
             clock: opts.clock,
             history,
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State::new()),
         }
+    }
+
+    /// IPv6 aggregation prefix length (clamped to 1..=128; default 64).
+    pub fn with_ipv6_prefix(mut self, prefix: u8) -> Self {
+        self.ipv6_prefix = prefix.clamp(1, 128);
+        self
+    }
+
+    /// Cap on each per-principal state map (minimum 16).
+    pub fn with_max_tracked(mut self, max: usize) -> Self {
+        self.max_tracked = max.max(16);
+        self
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -131,6 +312,19 @@ impl AutoBlock {
 
     fn now(&self) -> DateTime<Utc> {
         self.clock.now()
+    }
+
+    /// The bucket an IP is tracked under (IPv6 aggregated to the prefix).
+    pub fn ip_bucket(&self, ip: IpAddr) -> IpAddr {
+        aggregate_ip(ip, self.ipv6_prefix)
+    }
+
+    /// Canonical form of a principal (IPs aggregated).
+    fn canonical(&self, p: &Principal) -> Principal {
+        match p {
+            Principal::Ip(ip) => Principal::Ip(self.ip_bucket(*ip)),
+            other => other.clone(),
+        }
     }
 
     /// Reloads active blocks and recent escalation history from the DB.
@@ -145,7 +339,7 @@ impl AutoBlock {
         let mut st = self.lock();
         let mut n = 0;
         for r in rows {
-            let Ok(target) = r.target.parse::<Principal>() else {
+            let Some(key) = Key::parse_persisted(&r.target) else {
                 continue;
             };
             let until = r.until_ms.map(shield_history::clock::from_ms);
@@ -153,7 +347,7 @@ impl AutoBlock {
                 continue;
             }
             st.active.insert(
-                target,
+                key,
                 ActiveBlock {
                     level: r.level.clamp(1, u8::MAX as i64) as u8,
                     until,
@@ -166,13 +360,14 @@ impl AutoBlock {
             if r.action != "blocked" && r.action != "extended" {
                 continue;
             }
-            if let Ok(target) = r.target.parse::<Principal>() {
+            if let Some(key) = Key::parse_persisted(&r.target) {
                 st.blocks
-                    .entry(target)
+                    .entry(key)
                     .or_default()
                     .push_back(shield_history::clock::from_ms(r.ts_ms));
             }
         }
+        cap_queue_map(&mut st.blocks, self.max_tracked, since);
         Ok(n)
     }
 
@@ -182,7 +377,8 @@ impl AutoBlock {
     }
 
     /// Picks the principal to block following `identity_priority`.
-    /// IPs in `never_block_ip` / `trusted_proxies` are never chosen.
+    /// IPs in `never_block_ip` / `trusted_proxies` are never chosen; IPv6
+    /// addresses are returned aggregated to the configured prefix.
     pub fn resolve_target(&self, source: &Source) -> Option<Principal> {
         for id in &self.identity_priority {
             match id {
@@ -198,7 +394,7 @@ impl AutoBlock {
                 }
                 Identity::Ip => {
                     if !self.ip_exempt(&source.client_ip) {
-                        return Some(Principal::Ip(source.client_ip));
+                        return Some(Principal::Ip(self.ip_bucket(source.client_ip)));
                     }
                 }
             }
@@ -230,18 +426,44 @@ impl AutoBlock {
         self.escalation[idx]
     }
 
+    /// Keeps the active map under the cap by evicting unauthenticated-IP
+    /// blocks that expire soonest. Hard blocks are never evicted.
+    fn cap_active(&self, st: &mut State) {
+        if st.active.len() <= self.max_tracked {
+            return;
+        }
+        let target = self.max_tracked - self.max_tracked / 10;
+        let mut soft: Vec<(Option<DateTime<Utc>>, Key)> = st
+            .active
+            .iter()
+            .filter(|(k, _)| matches!(k, Key::Anon(_)))
+            .map(|(k, b)| (b.until, k.clone()))
+            .collect();
+        // Timed blocks first (soonest expiry), indefinite ones last.
+        soft.sort_by_key(|(u, _)| (u.is_none(), *u));
+        let excess = st.active.len().saturating_sub(target);
+        let mut evicted = 0usize;
+        for (_, k) in soft.into_iter().take(excess) {
+            st.active.remove(&k);
+            evicted += 1;
+        }
+        if evicted > 0 {
+            tracing::warn!(target: "shield::block", evicted, cap = self.max_tracked, "active block map over capacity; evicted unauthenticated-IP blocks");
+        }
+    }
+
     /// Applies a block (the caller decided one is due).
     fn apply(
         &self,
         st: &mut State,
-        target: Principal,
+        key: Key,
         strike_count: u32,
         request_id: Option<uuid::Uuid>,
         note: Option<String>,
     ) -> Option<BlockInfo> {
         let now = self.now();
         let since = now - self.window;
-        let blocks = st.blocks.entry(target.clone()).or_default();
+        let blocks = st.blocks.entry(key.clone()).or_default();
         prune(blocks, since);
         let level = (blocks.len() + 1).min(u8::MAX as usize) as u8;
         let until = match self.step_for(level) {
@@ -250,6 +472,7 @@ impl AutoBlock {
             }
             EscalationStep::Manual => None,
         };
+        let target = key.principal();
         let info = BlockInfo {
             target: target.clone(),
             level,
@@ -257,27 +480,29 @@ impl AutoBlock {
             strike_count,
         };
         if self.mode == Mode::Shadow {
-            tracing::info!(target: "shield::block", principal = %target, level, "shadow: would block");
+            tracing::info!(target: "shield::block", principal = %target, scope = ?key.scope(), level, "shadow: would block");
             return None;
         }
         blocks.push_back(now);
         let prev = st.active.insert(
-            target.clone(),
+            key.clone(),
             ActiveBlock {
                 level,
                 until,
                 strike_count,
             },
         );
+        cap_queue_map(&mut st.blocks, self.max_tracked, since);
+        self.cap_active(st);
         let action = if prev.is_some() {
             "extended"
         } else {
             "blocked"
         };
-        tracing::warn!(target: "shield::block", principal = %target, level, until = ?until, strike_count, "principal blocked");
+        tracing::warn!(target: "shield::block", principal = %target, scope = ?key.scope(), level, until = ?until, strike_count, "principal blocked");
         if let Some(h) = &self.history {
             let op = BlockOp::Apply {
-                target: target.to_string(),
+                target: key.persisted(),
                 action,
                 level,
                 until,
@@ -294,47 +519,91 @@ impl AutoBlock {
         Some(info)
     }
 
-    /// Currently active blocks (expired ones are pruned).
+    /// Currently active blocks (expired ones are pruned). Unauthenticated-IP
+    /// blocks are reported as `Principal::Ip`; see [`Self::active_entries`]
+    /// for the scope.
     pub fn active(&self) -> Vec<BlockInfo> {
+        self.active_entries().into_iter().map(|e| e.info).collect()
+    }
+
+    /// Currently active blocks with their scope.
+    pub fn active_entries(&self) -> Vec<ActiveEntry> {
         let now = self.now();
         let mut st = self.lock();
-        self.expire(&mut st, now);
-        let mut v: Vec<BlockInfo> = st
+        self.sweep(&mut st, now, true);
+        let mut v: Vec<ActiveEntry> = st
             .active
             .iter()
-            .map(|(p, b)| BlockInfo {
-                target: p.clone(),
-                level: b.level,
-                until: b.until,
-                strike_count: b.strike_count,
+            .map(|(k, b)| ActiveEntry {
+                info: BlockInfo {
+                    target: k.principal(),
+                    level: b.level,
+                    until: b.until,
+                    strike_count: b.strike_count,
+                },
+                scope: k.scope(),
             })
             .collect();
-        v.sort_by_key(|b| b.target.to_string());
+        v.sort_by_key(|e| {
+            (
+                e.info.target.to_string(),
+                e.scope == BlockScope::Unauthenticated,
+            )
+        });
         v
     }
 
-    fn expire(&self, st: &mut State, now: DateTime<Utc>) {
-        let expired: Vec<Principal> = st
-            .active
-            .iter()
-            .filter(|(_, b)| b.until.is_some_and(|u| u <= now))
-            .map(|(p, _)| p.clone())
-            .collect();
-        for p in expired {
-            st.active.remove(&p);
-            if let Some(h) = &self.history {
-                let _ = h.record_block(BlockOp::Remove {
-                    target: p.to_string(),
-                    action: "expired",
-                    actor: "auto".into(),
-                    note: None,
-                    at: now,
-                });
-            }
+    fn record_expired(&self, key: &Key, now: DateTime<Utc>) {
+        if let Some(h) = &self.history {
+            let _ = h.record_block(BlockOp::Remove {
+                target: key.persisted(),
+                action: "expired",
+                actor: "auto".into(),
+                note: None,
+                at: now,
+            });
         }
     }
 
-    /// Manual release (admin API). Clears strikes for the principal.
+    /// Full expiry sweep; rate-limited unless `force`.
+    fn sweep(&self, st: &mut State, now: DateTime<Utc>, force: bool) {
+        if !force
+            && st
+                .last_sweep
+                .is_some_and(|t| now - t < chrono::Duration::seconds(SWEEP_EVERY_SECS))
+        {
+            return;
+        }
+        st.last_sweep = Some(now);
+        let expired: Vec<Key> = st
+            .active
+            .iter()
+            .filter(|(_, b)| b.until.is_some_and(|u| u <= now))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in expired {
+            st.active.remove(&k);
+            self.record_expired(&k, now);
+        }
+        let since = now - self.window;
+        cap_queue_map(&mut st.strikes, self.max_tracked, since);
+        cap_queue_map(&mut st.blocks, self.max_tracked, since);
+        cap_queue_map(&mut st.auth_failures, self.max_tracked, since);
+    }
+
+    /// Looks up one key, expiring it lazily.
+    fn lookup(&self, st: &mut State, key: &Key, now: DateTime<Utc>) -> Option<ActiveBlock> {
+        let b = st.active.get(key)?;
+        if b.until.is_some_and(|u| u <= now) {
+            st.active.remove(key);
+            self.record_expired(key, now);
+            return None;
+        }
+        Some(b.clone())
+    }
+
+    /// Manual release (admin API). Clears strikes for the principal. For an
+    /// IP this removes both the all-scope and the unauthenticated-IP block.
     pub fn release(
         &self,
         target: &Principal,
@@ -342,27 +611,40 @@ impl AutoBlock {
         note: Option<String>,
     ) -> Option<Released> {
         let now = self.now();
+        let target = self.canonical(target);
+        let mut keys = vec![Key::P(target.clone())];
+        if let Principal::Ip(ip) = &target {
+            keys.push(Key::Anon(*ip));
+        }
         let mut st = self.lock();
-        st.strikes.remove(target);
-        let removed = st.active.remove(target)?;
-        if let Some(h) = &self.history {
-            if let Err(e) = h.record_block(BlockOp::Remove {
-                target: target.to_string(),
-                action: "released",
-                actor: actor.to_string(),
-                note,
-                at: now,
-            }) {
-                tracing::error!(error = %e, "failed to queue block release");
+        let mut level = None;
+        for k in keys {
+            st.strikes.remove(&k);
+            if let Principal::Ip(ip) = &target {
+                st.auth_failures.remove(ip);
+            }
+            let Some(removed) = st.active.remove(&k) else {
+                continue;
+            };
+            level = Some(level.map_or(removed.level, |l: u8| l.max(removed.level)));
+            if let Some(h) = &self.history {
+                if let Err(e) = h.record_block(BlockOp::Remove {
+                    target: k.persisted(),
+                    action: "released",
+                    actor: actor.to_string(),
+                    note: note.clone(),
+                    at: now,
+                }) {
+                    tracing::error!(error = %e, "failed to queue block release");
+                }
             }
         }
-        Some(Released {
-            target: target.clone(),
-            level: removed.level,
-        })
+        level.map(|level| Released { target, level })
     }
 
-    /// Manual block (admin API) at an explicit level.
+    /// Manual block (admin API). The block applies to every request of the
+    /// principal (an IP block also hits authenticated requests from it).
+    /// `until = None` blocks until released (key / user revocation).
     pub fn block_manual(
         &self,
         target: Principal,
@@ -371,21 +653,30 @@ impl AutoBlock {
         note: Option<String>,
     ) -> BlockInfo {
         let now = self.now();
+        let target = self.canonical(&target);
+        let key = Key::P(target.clone());
         let mut st = self.lock();
-        let level = st.active.get(&target).map_or(1, |b| b.level);
-        let strike_count = st.strikes.get(&target).map_or(0, |q| q.len() as u32);
+        let prev = st.active.get(&key).map(|b| b.level);
+        let level = prev.unwrap_or(1);
+        let strike_count = st.strikes.get(&key).map_or(0, |q| q.len() as u32);
         st.active.insert(
-            target.clone(),
+            key.clone(),
             ActiveBlock {
                 level,
                 until,
                 strike_count,
             },
         );
+        self.cap_active(&mut st);
+        tracing::warn!(target: "shield::block", principal = %target, until = ?until, actor, "manual block");
         if let Some(h) = &self.history {
-            let _ = h.record_block(BlockOp::Apply {
-                target: target.to_string(),
-                action: "blocked",
+            if let Err(e) = h.record_block(BlockOp::Apply {
+                target: key.persisted(),
+                action: if prev.is_some() {
+                    "extended"
+                } else {
+                    "blocked"
+                },
                 level,
                 until,
                 strike_count,
@@ -393,7 +684,9 @@ impl AutoBlock {
                 actor: actor.to_string(),
                 note,
                 at: now,
-            });
+            }) {
+                tracing::error!(error = %e, "failed to queue manual block");
+            }
         }
         BlockInfo {
             target,
@@ -402,26 +695,54 @@ impl AutoBlock {
             strike_count,
         }
     }
+
+    /// Number of tracked entries per map `(active, strikes, blocks, auth_failures)`.
+    pub fn tracked(&self) -> (usize, usize, usize, usize) {
+        let st = self.lock();
+        (
+            st.active.len(),
+            st.strikes.len(),
+            st.blocks.len(),
+            st.auth_failures.len(),
+        )
+    }
+}
+
+fn authenticated(source: &Source) -> bool {
+    source.key_id.as_ref().is_some_and(|k| !k.is_empty())
+        || source.user_id.as_ref().is_some_and(|u| !u.is_empty())
 }
 
 #[async_trait]
 impl BlockList for AutoBlock {
+    /// Checks user, key and IP blocks. Unauthenticated-IP blocks only apply
+    /// when the source carries neither a key nor a signed user.
     async fn is_blocked(&self, source: &Source) -> Option<BlockInfo> {
         if self.mode == Mode::Shadow {
             return None;
         }
         let now = self.now();
+        let authed = authenticated(source);
         let mut st = self.lock();
-        self.expire(&mut st, now);
-        for p in source.principals() {
-            if let Principal::Ip(ip) = &p {
-                if self.ip_exempt(ip) {
-                    continue;
-                }
+        self.sweep(&mut st, now, false);
+        let mut keys: Vec<Key> = Vec::with_capacity(4);
+        if let Some(u) = source.user_id.as_ref().filter(|u| !u.is_empty()) {
+            keys.push(Key::P(Principal::User(u.clone())));
+        }
+        if let Some(k) = source.key_id.as_ref().filter(|k| !k.is_empty()) {
+            keys.push(Key::P(Principal::Key(k.clone())));
+        }
+        if !self.ip_exempt(&source.client_ip) {
+            let ip = self.ip_bucket(source.client_ip);
+            keys.push(Key::P(Principal::Ip(ip)));
+            if !authed {
+                keys.push(Key::Anon(ip));
             }
-            if let Some(b) = st.active.get(&p) {
+        }
+        for k in keys {
+            if let Some(b) = self.lookup(&mut st, &k, now) {
                 return Some(BlockInfo {
-                    target: p,
+                    target: k.principal(),
                     level: b.level,
                     until: b.until,
                     strike_count: b.strike_count,
@@ -440,44 +761,106 @@ impl BlockList for AutoBlock {
             return None;
         }
         let target = self.resolve_target(&v.source)?;
+        // Evidence from an unauthenticated request only counts against
+        // "unauthenticated requests from this IP".
+        let key = match target {
+            Principal::Ip(ip) if !authenticated(&v.source) => Key::Anon(ip),
+            p => Key::P(p),
+        };
         let instant = countable.iter().any(|f| self.is_instant(f));
         let now = self.now();
+        let since = now - self.window;
         let mut st = self.lock();
-        self.expire(&mut st, now);
-        let q = st.strikes.entry(target.clone()).or_default();
-        prune(q, now - self.window);
+        self.sweep(&mut st, now, false);
+        let q = st.strikes.entry(key.clone()).or_default();
+        prune(q, since);
         q.push_back(now);
         let strikes = q.len() as u32;
+        cap_queue_map(&mut st.strikes, self.max_tracked, since);
         if !instant && strikes < self.strike_threshold {
             return None;
         }
         let note = countable.first().map(|f| f.rule_id.clone());
-        self.apply(&mut st, target, strikes, v.request_id, note)
+        self.apply(&mut st, key, strikes, v.request_id, note)
     }
 
     async fn record_auth_failure(&self, source: &Source) -> Option<BlockInfo> {
-        let ip = source.client_ip;
-        if self.ip_exempt(&ip) {
+        let raw = source.client_ip;
+        if self.ip_exempt(&raw) {
             return None;
         }
+        let ip = self.ip_bucket(raw);
         let now = self.now();
+        let since = now - self.window;
         let mut st = self.lock();
-        self.expire(&mut st, now);
+        self.sweep(&mut st, now, false);
         let q = st.auth_failures.entry(ip).or_default();
-        prune(q, now - self.window);
+        prune(q, since);
         q.push_back(now);
         let n = q.len() as u32;
         if n < self.auth_failure_threshold {
+            cap_queue_map(&mut st.auth_failures, self.max_tracked, since);
             return None;
         }
-        q.clear();
-        // Failed auth carries no key/user identity: the IP is the only target.
+        st.auth_failures.remove(&ip);
+        // Failed auth carries no key/user identity: block unauthenticated
+        // requests from the IP; a client with a valid key is unaffected.
         self.apply(
             &mut st,
-            Principal::Ip(ip),
+            Key::Anon(ip),
             n,
             None,
             Some("auth_bruteforce".into()),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aggregates_ipv6_and_mapped() {
+        let a: IpAddr = "2001:db8:1:2:aaaa::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:ffff:1:2:3".parse().unwrap();
+        assert_eq!(aggregate_ip(a, 64), aggregate_ip(b, 64));
+        assert_eq!(
+            aggregate_ip(a, 64),
+            "2001:db8:1:2::".parse::<IpAddr>().unwrap()
+        );
+        assert_ne!(
+            aggregate_ip(a, 64),
+            aggregate_ip("2001:db8:1:3::1".parse().unwrap(), 64)
+        );
+        assert_eq!(
+            aggregate_ip("::ffff:192.0.2.1".parse().unwrap(), 64),
+            "192.0.2.1".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(aggregate_ip(a, 128), a);
+    }
+
+    #[test]
+    fn persisted_keys_roundtrip() {
+        let k = Key::Anon("192.0.2.1".parse().unwrap());
+        assert_eq!(k.persisted(), "unauth-ip:192.0.2.1");
+        assert_eq!(Key::parse_persisted(&k.persisted()), Some(k));
+        let k = Key::P(Principal::Key("a".into()));
+        assert_eq!(Key::parse_persisted(&k.persisted()), Some(k));
+    }
+
+    #[test]
+    fn queue_map_cap_evicts_oldest() {
+        let t0 = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+        let mut m: HashMap<u32, VecDeque<DateTime<Utc>>> = HashMap::new();
+        for i in 0..100u32 {
+            m.insert(
+                i,
+                VecDeque::from([t0 + chrono::Duration::seconds(i as i64)]),
+            );
+        }
+        cap_queue_map(&mut m, 50, t0);
+        assert!(m.len() <= 50);
+        assert!(m.contains_key(&99));
+        assert!(!m.contains_key(&0));
     }
 }

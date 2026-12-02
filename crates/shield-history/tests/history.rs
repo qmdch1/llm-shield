@@ -327,6 +327,11 @@ async fn raw_requests_are_encrypted() {
     let mut e = env();
     let key = e._dir.path().join("raw.key");
     std::fs::write(&key, hex::encode([9u8; 32])).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     e.cfg.store_raw = true;
     e.cfg.raw_encryption_key_file = Some(key);
     let (sink, handle) = start_with(&e.cfg, opts(&e.clock)).await.unwrap();

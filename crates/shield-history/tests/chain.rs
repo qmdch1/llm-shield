@@ -1,0 +1,363 @@
+//! Keyed audit chains, checkpoints and auxiliary chains (audit M14).
+
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use shield_config::{HistoryConfig, NotifyTarget};
+use shield_core::{Action, EventKind, EventSink, SecurityEvent, Severity, Source, Stage};
+use shield_history::{
+    start_with, BlockOp, Checkpoint, Clock, HistoryHandle, HistoryOptions, HistorySink,
+    ManualClock, CHECKPOINT_EVENT,
+};
+use uuid::Uuid;
+
+struct Env {
+    dir: tempfile::TempDir,
+    cfg: HistoryConfig,
+    clock: ManualClock,
+}
+
+fn env() -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = HistoryConfig {
+        url: format!("sqlite://{}", dir.path().join("h.db").display()),
+        ..Default::default()
+    };
+    Env {
+        dir,
+        cfg,
+        clock: ManualClock::fixed(),
+    }
+}
+
+impl Env {
+    fn key_path(&self) -> PathBuf {
+        self.dir.path().join("chain.key")
+    }
+
+    fn opts(&self) -> HistoryOptions {
+        HistoryOptions {
+            retention_interval: None,
+            checkpoint_interval: None,
+            chain_key_file: Some(self.key_path()),
+            clock: Arc::new(self.clock.clone()),
+            node: "n1".into(),
+            ..Default::default()
+        }
+    }
+
+    async fn start(&self) -> (Arc<HistorySink>, HistoryHandle) {
+        start_with(&self.cfg, self.opts()).await.unwrap()
+    }
+}
+
+fn event(ip: &str, clock: &ManualClock) -> SecurityEvent {
+    let src = Source::from_peer(ip.parse::<IpAddr>().unwrap());
+    let mut ev = SecurityEvent::new(
+        EventKind::InboundBlocked,
+        src,
+        Stage::RequestPrompt,
+        Action::Block {
+            reason: "injection".into(),
+        },
+    )
+    .with_severity(Severity::High)
+    .with_request(Uuid::now_v7(), "/v1/chat/completions");
+    ev.ts = shield_history::clock::from_ms(shield_history::clock::to_ms(clock.now()));
+    ev
+}
+
+async fn publish_n(sink: &HistorySink, n: usize, clock: &ManualClock) {
+    for i in 0..n {
+        sink.publish(&event(&format!("10.0.0.{i}"), clock)).await;
+    }
+    sink.flush().await.unwrap();
+}
+
+fn block(target: &str, clock: &ManualClock) -> BlockOp {
+    BlockOp::Apply {
+        target: target.into(),
+        action: "blocked",
+        level: 1,
+        until: Some(clock.now() + chrono::Duration::minutes(10)),
+        strike_count: 1,
+        request_id: None,
+        actor: "auto".into(),
+        note: None,
+        at: clock.now(),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn chain_key_file_is_created_0600_and_loose_modes_are_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = env();
+    let (sink, handle) = e.start().await;
+    drop(sink);
+    handle.shutdown().await;
+    let mode = std::fs::metadata(e.key_path())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+    std::fs::set_permissions(e.key_path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+    let err = start_with(&e.cfg, e.opts())
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("chmod 600"), "{err}");
+}
+
+#[tokio::test]
+async fn recomputed_unkeyed_hash_does_not_verify() {
+    let e = env();
+    let (sink, handle) = e.start().await;
+    publish_n(&sink, 3, &e.clock).await;
+    let store = sink.store().clone();
+    assert!(store.verify_chain().await.unwrap().ok);
+    // An attacker without the key rewrites row 3 and recomputes an unkeyed hash.
+    let (prev,): (String,) = sqlx::query_as("SELECT prev_hash FROM events WHERE seq = 3")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    use sha2::{Digest, Sha256};
+    let fake = hex::encode(Sha256::digest(format!("{prev}forged").as_bytes()));
+    sqlx::query("UPDATE events SET client_ip = '1.2.3.4', hash = $1 WHERE seq = 3")
+        .bind(fake)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let rep = store.verify_chain().await.unwrap();
+    assert!(!rep.ok);
+    assert_eq!(rep.broken_seq, Some(3));
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn wrong_key_fails_verification() {
+    let e = env();
+    {
+        let (sink, handle) = e.start().await;
+        publish_n(&sink, 2, &e.clock).await;
+        handle.shutdown().await;
+    }
+    std::fs::remove_file(e.key_path()).unwrap();
+    // A new key is generated: the old rows no longer verify.
+    let (sink, handle) = e.start().await;
+    let rep = sink.store().verify_chain().await.unwrap();
+    assert!(!rep.ok, "{rep:?}");
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn truncating_newest_rows_is_detected_live() {
+    let e = env();
+    let (sink, handle) = e.start().await;
+    publish_n(&sink, 5, &e.clock).await;
+    let store = sink.store().clone();
+    sqlx::query("DELETE FROM events WHERE seq >= 4")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let rep = store.verify_chain().await.unwrap();
+    assert!(!rep.ok);
+    assert!(
+        rep.reason.as_deref().unwrap().contains("truncated"),
+        "{rep:?}"
+    );
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn truncation_across_restart_is_detected_by_checkpoints() {
+    let e = env();
+    let external: Checkpoint;
+    {
+        let (sink, handle) = e.start().await;
+        publish_n(&sink, 4, &e.clock).await;
+        external = sink.checkpoint().await.unwrap();
+        assert!(external.head("events").unwrap().seq >= 4);
+        handle.shutdown().await;
+    }
+    // Truncate the newest rows while Shield is stopped.
+    sqlx::any::install_default_drivers();
+    let pool = sqlx::AnyPool::connect(&e.cfg.url).await.unwrap();
+    sqlx::query("DELETE FROM events WHERE seq >= 3")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+
+    let (sink, handle) = e.start().await;
+    let store = sink.store().clone();
+    // The stored (shutdown) checkpoint catches it.
+    let rep = store.verify_chain().await.unwrap();
+    assert!(!rep.ok, "{rep:?}");
+    // Even if the attacker also deletes the stored checkpoint, the
+    // externally kept one still catches it.
+    sqlx::query("DELETE FROM meta WHERE key = 'chain_checkpoint'")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let rep = store.verify_chain_against(Some(&external)).await.unwrap();
+    assert!(!rep.ok, "{rep:?}");
+    assert!(
+        rep.reason.as_deref().unwrap().contains("external"),
+        "{rep:?}"
+    );
+
+    // A forged checkpoint is rejected.
+    let mut forged = external.clone();
+    forged.heads[0].seq = 1;
+    let rep = store.verify_chain_against(Some(&forged)).await.unwrap();
+    assert!(!rep.ok);
+    assert!(
+        rep.reason.as_deref().unwrap().contains("signature"),
+        "{rep:?}"
+    );
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn checkpoint_is_verified_and_queued_for_webhooks() {
+    let e = env();
+    let (sink, handle) = e.start().await;
+    let store = sink.store().clone();
+    store
+        .sync_config_targets(&[NotifyTarget {
+            url: "https://receiver.example/hook".into(),
+            min_severity: Some(Severity::Critical),
+            types: vec![],
+            secret: None,
+        }])
+        .await
+        .unwrap();
+    publish_n(&sink, 2, &e.clock).await;
+    let cp = sink.checkpoint().await.unwrap();
+    sink.flush().await.unwrap();
+    assert_eq!(cp.head("events").unwrap().seq, 2);
+    let stored = store.latest_checkpoint().await.unwrap().unwrap();
+    assert_eq!(stored, cp);
+
+    let (kind, payload): (String, String) =
+        sqlx::query_as("SELECT type, payload FROM events ORDER BY seq DESC LIMIT 1")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(kind, CHECKPOINT_EVENT);
+    let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    let from_hook: Checkpoint = serde_json::from_value(v["checkpoint"].clone()).unwrap();
+    assert_eq!(from_hook, cp);
+    // Checkpoints bypass severity filters so receivers always get them.
+    let n: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM deliveries d JOIN events e ON e.id = d.event_id WHERE e.type = $1",
+    )
+    .bind(CHECKPOINT_EVENT)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(n, 1);
+
+    let rep = store.verify_chain_against(Some(&from_hook)).await.unwrap();
+    assert!(rep.ok, "{rep:?}");
+    assert_eq!(rep.checkpoint_seq, Some(2));
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn block_history_and_admin_log_are_chained() {
+    let e = env();
+    let (sink, handle) = e.start().await;
+    let store = sink.store().clone();
+    sink.record_block(block("key:a", &e.clock)).unwrap();
+    sink.record_block(block("ip:10.0.0.1", &e.clock)).unwrap();
+    sink.flush().await.unwrap();
+    for i in 0..3 {
+        store
+            .log_admin_access("admin", &format!("/admin/x{i}"), None, Some(200))
+            .await
+            .unwrap();
+    }
+    let rep = store.verify_chain().await.unwrap();
+    assert!(rep.ok, "{rep:?}");
+    let t: Vec<_> = rep
+        .tables
+        .iter()
+        .map(|t| (t.chain.as_str(), t.checked))
+        .collect();
+    assert_eq!(t, vec![("block_history", 2), ("admin_access_log", 3)]);
+
+    sqlx::query("UPDATE block_history SET actor = 'someone' WHERE seq = 1")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let rep = store.verify_chain().await.unwrap();
+    assert!(!rep.ok);
+    assert!(
+        rep.reason.as_deref().unwrap().starts_with("block_history"),
+        "{rep:?}"
+    );
+    sqlx::query("UPDATE block_history SET actor = 'auto' WHERE seq = 1")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    assert!(store.verify_chain().await.unwrap().ok);
+
+    // Deleting the newest admin log row is caught by the live head.
+    sqlx::query("DELETE FROM admin_access_log WHERE seq = 3")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let rep = store.verify_chain().await.unwrap();
+    assert!(!rep.ok);
+    assert!(
+        rep.reason
+            .as_deref()
+            .unwrap()
+            .starts_with("admin_access_log"),
+        "{rep:?}"
+    );
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn retention_signs_anchors_for_all_chains() {
+    let e = env();
+    let (sink, handle) = e.start().await;
+    let store = sink.store().clone();
+    publish_n(&sink, 3, &e.clock).await;
+    sink.record_block(block("key:a", &e.clock)).unwrap();
+    sink.flush().await.unwrap();
+    store
+        .log_admin_access("admin", "/admin/old", None, Some(200))
+        .await
+        .unwrap();
+    e.clock.advance(std::time::Duration::from_secs(400 * 86400));
+    publish_n(&sink, 1, &e.clock).await;
+    sink.record_block(block("key:b", &e.clock)).unwrap();
+    sink.run_retention().unwrap();
+    sink.flush().await.unwrap();
+    store
+        .log_admin_access("admin", "/admin/new", None, Some(200))
+        .await
+        .unwrap();
+    let rep = store.verify_chain().await.unwrap();
+    assert!(rep.ok, "{rep:?}");
+    assert_eq!(rep.first_seq, Some(4));
+    for t in &rep.tables {
+        assert_eq!(t.first_seq, Some(2), "{t:?}");
+    }
+
+    // Replacing an anchor with an unsigned / forged one is detected.
+    sqlx::query("UPDATE meta SET value = '1:abcd' WHERE key = 'chain_anchor:block_history'")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let rep = store.verify_chain().await.unwrap();
+    assert!(!rep.ok);
+    handle.shutdown().await;
+}

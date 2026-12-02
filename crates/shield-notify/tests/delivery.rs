@@ -12,7 +12,9 @@ use shield_core::{
     Action, Category, EventKind, EventSink, Finding, SecurityEvent, Severity, Source, Stage,
 };
 use shield_history::{Clock, HistoryHandle, HistoryOptions, HistorySink, ManualClock};
-use shield_notify::{verify, Notifier, NotifyOptions};
+use shield_notify::{
+    verify, vet_target_url, HostLookup, LookupFuture, Notifier, NotifyOptions, UrlPolicy, VetError,
+};
 
 #[derive(Clone, Default)]
 struct Mock {
@@ -96,10 +98,27 @@ fn notify_cfg(targets: Vec<NotifyTarget>, dedup: u64) -> NotifyConfig {
     }
 }
 
+/// The mock receiver listens on loopback over plain HTTP, so the tests
+/// explicitly allow-list it (the default policy would refuse it).
 fn opts() -> NotifyOptions {
     NotifyOptions {
         timeout: Duration::from_secs(2),
+        url_policy: UrlPolicy {
+            allow_http: true,
+            allowed_nets: vec!["127.0.0.0/8".parse().unwrap()],
+            allow_any_ip: false,
+        },
         ..Default::default()
+    }
+}
+
+/// Resolves every name to 127.0.0.1 (simulates a public-looking hostname
+/// whose DNS points at loopback / a rebinding attack).
+struct LoopbackLookup;
+
+impl HostLookup for LoopbackLookup {
+    fn lookup(&self, _host: String) -> LookupFuture {
+        Box::pin(async { Ok(vec!["127.0.0.1".parse::<IpAddr>().unwrap()]) })
     }
 }
 
@@ -348,5 +367,104 @@ async fn spawned_worker_delivers_on_wake() {
     let r = h.notifier().send_test(&t).await.unwrap();
     assert!(r.ok);
     h.shutdown().await;
+    e.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn hostname_resolving_to_loopback_is_rejected_at_send_time() {
+    let e = env().await;
+    let (url, mock) = mock_server(0).await;
+    // Same mock server, addressed through a hostname that "resolves" to 127.0.0.1.
+    let port = url.rsplit(':').next().unwrap().trim_end_matches("/hook");
+    let named = format!("http://hooks.example.com:{port}/hook");
+    let strict = NotifyOptions {
+        timeout: Duration::from_secs(2),
+        url_policy: UrlPolicy {
+            allow_http: true,
+            ..Default::default()
+        },
+        lookup: Arc::new(LoopbackLookup),
+        ..Default::default()
+    };
+    // Registration-time / startup check.
+    let err = vet_target_url(&named, &strict.url_policy, &LoopbackLookup)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, VetError::Rejected(m) if m.contains("127.0.0.1")),
+        "{err}"
+    );
+    let cfg = notify_cfg(vec![target(&named, None, &[])], 0);
+    assert!(
+        shield_notify::spawn_with(&cfg, e.sink.clone(), strict.clone())
+            .await
+            .is_err()
+    );
+
+    // Send time: even if the target got into the DB, nothing is sent.
+    let n = setup(&e, vec![target(&named, None, &[])], 0, strict.clone()).await;
+    e.sink
+        .publish(&event(
+            EventKind::InboundBlocked,
+            "k",
+            Category::PromptInjection,
+        ))
+        .await;
+    e.sink.flush().await.unwrap();
+    n.process_due().await.unwrap();
+    assert_eq!(mock.calls.load(Ordering::SeqCst), 0);
+    let page = e
+        .sink
+        .store()
+        .list_deliveries(None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(page.items[0].status, "failed");
+    let err = page.items[0].last_error.clone().unwrap();
+    assert!(err.contains("not allowed"), "{err}");
+    let t = e.sink.store().targets()[0].clone();
+    let r = n.send_test(&t).await.unwrap();
+    assert!(!r.ok);
+    assert_eq!(mock.calls.load(Ordering::SeqCst), 0);
+
+    // Literal loopback / metadata IPs are refused too.
+    let lit = setup(
+        &e,
+        vec![target("http://169.254.169.254/latest", None, &[])],
+        0,
+        strict.clone(),
+    )
+    .await;
+    let t = e
+        .sink
+        .store()
+        .targets()
+        .into_iter()
+        .find(|t| t.url.contains("169.254"))
+        .unwrap();
+    let r = lit.send_test(&t).await.unwrap();
+    assert!(r.error.unwrap().contains("not allowed"));
+
+    // Explicitly allow-listed: the connection goes to the vetted address
+    // (the hostname does not exist in real DNS, so this proves pinning).
+    let allowed = NotifyOptions {
+        url_policy: UrlPolicy {
+            allow_http: true,
+            allowed_nets: vec!["127.0.0.1/32".parse().unwrap()],
+            allow_any_ip: false,
+        },
+        ..strict
+    };
+    let n = setup(&e, vec![target(&named, None, &[])], 0, allowed).await;
+    let t = e
+        .sink
+        .store()
+        .targets()
+        .into_iter()
+        .find(|t| t.url == named)
+        .unwrap();
+    let r = n.send_test(&t).await.unwrap();
+    assert!(r.ok, "{r:?}");
+    assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
     e.handle.shutdown().await;
 }

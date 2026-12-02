@@ -301,6 +301,14 @@ pub struct VerifyReport {
     pub broken_event_id: Option<String>,
     pub broken_seq: Option<i64>,
     pub reason: Option<String>,
+    /// Events up to this seq predate the keyed chain (migration 0002) and are
+    /// verified with unkeyed SHA-256 up to their sealed head.
+    pub legacy_until_seq: Option<i64>,
+    /// Events-chain seq of the newest checkpoint verified against.
+    pub checkpoint_seq: Option<i64>,
+    pub checkpoint_ts: Option<String>,
+    /// Auxiliary chains (`block_history`, `admin_access_log`).
+    pub tables: Vec<crate::chain::TableReport>,
 }
 
 /// One `request_log` row (metadata only, never the prompt).

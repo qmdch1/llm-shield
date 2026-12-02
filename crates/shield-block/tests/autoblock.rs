@@ -274,3 +274,186 @@ async fn blocks_persist_and_restore() {
     assert!(actions.contains(&"released"));
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn ipv6_rotation_inside_a_64_is_aggregated() {
+    let clock = ManualClock::fixed();
+    let b = ab(&cfg(BASE), &clock);
+    // Auth failures from three different addresses of one /64.
+    for host in [
+        "2001:db8:5:6::1",
+        "2001:db8:5:6::abcd",
+        "2001:db8:5:6:ffff::9",
+    ] {
+        let _ = b.record_auth_failure(&src(host, None, None)).await;
+    }
+    let info = b
+        .is_blocked(&src("2001:db8:5:6:1234::77", None, None))
+        .await
+        .expect("whole /64 blocked for unauthenticated requests");
+    assert_eq!(
+        info.target,
+        Principal::Ip("2001:db8:5:6::".parse().unwrap())
+    );
+    // A neighbouring /64 is not affected.
+    assert!(b
+        .is_blocked(&src("2001:db8:5:7::1", None, None))
+        .await
+        .is_none());
+
+    // Strikes aggregate too: probabilistic findings from rotating addresses.
+    let c = cfg("identity_priority: [ip]\nescalation: [10m]\n");
+    let b = ab(&c, &clock);
+    let mut last = None;
+    for host in ["2001:db8:9:9::1", "2001:db8:9:9::2", "2001:db8:9:9::3"] {
+        last = b
+            .record_violation(&viol(src(host, None, None), Stage::RequestPrompt, prob()))
+            .await;
+    }
+    assert_eq!(last.expect("third strike blocks").strike_count, 3);
+
+    // Release with any address of the prefix.
+    assert!(b
+        .release(
+            &Principal::Ip("2001:db8:9:9::42".parse().unwrap()),
+            "admin",
+            None
+        )
+        .is_some());
+    assert!(b
+        .is_blocked(&src("2001:db8:9:9::1", None, None))
+        .await
+        .is_none());
+}
+
+#[tokio::test]
+async fn unauthenticated_probes_from_shared_nat_do_not_block_valid_keys() {
+    let clock = ManualClock::fixed();
+    let b = ab(&cfg(BASE), &clock);
+    let nat = "198.51.100.7";
+    // Unauthenticated admin-path probe (instant trigger) and brute force.
+    let info = b
+        .record_violation(&viol(
+            src(nat, None, None),
+            Stage::Transport,
+            instant(Stage::Transport),
+        ))
+        .await
+        .expect("probe blocks unauthenticated traffic");
+    assert_eq!(info.target, Principal::Ip(nat.parse().unwrap()));
+    for _ in 0..3 {
+        let _ = b.record_auth_failure(&src(nat, None, None)).await;
+    }
+    // Unauthenticated requests from the NAT IP are blocked...
+    assert!(b.is_blocked(&src(nat, None, None)).await.is_some());
+    // ...but a request that authenticated with a valid key / user is not.
+    assert!(b
+        .is_blocked(&src(nat, Some("team-a"), None))
+        .await
+        .is_none());
+    assert!(b.is_blocked(&src(nat, None, Some("kim"))).await.is_none());
+    let scopes: Vec<_> = b.active_entries().into_iter().map(|e| e.scope).collect();
+    assert_eq!(scopes, vec![shield_block::BlockScope::Unauthenticated]);
+
+    // An authenticated key misbehaving is blocked on its own evidence only.
+    let info = b
+        .record_violation(&viol(
+            src(nat, Some("team-b"), None),
+            Stage::Transport,
+            instant(Stage::Transport),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(info.target, Principal::Key("team-b".into()));
+    assert!(b
+        .is_blocked(&src(nat, Some("team-b"), None))
+        .await
+        .is_some());
+    assert!(b
+        .is_blocked(&src(nat, Some("team-a"), None))
+        .await
+        .is_none());
+
+    // A manual (admin) IP block applies to everyone behind the IP.
+    b.block_manual(Principal::Ip(nat.parse().unwrap()), None, "ops", None);
+    assert!(b
+        .is_blocked(&src(nat, Some("team-a"), None))
+        .await
+        .is_some());
+    let r = b
+        .release(&Principal::Ip(nat.parse().unwrap()), "ops", None)
+        .unwrap();
+    assert!(r.level >= 1);
+    assert!(b.is_blocked(&src(nat, None, None)).await.is_none());
+    assert!(b
+        .is_blocked(&src(nat, Some("team-a"), None))
+        .await
+        .is_none());
+}
+
+#[tokio::test]
+async fn state_maps_are_capped() {
+    let clock = ManualClock::fixed();
+    let b = ab(&cfg(BASE), &clock).with_max_tracked(100);
+    for i in 0..1000u32 {
+        let ip = format!("2001:db8:{:x}:{:x}::1", i / 256, i % 256);
+        let _ = b.record_auth_failure(&src(&ip, None, None)).await;
+        let _ = b
+            .record_violation(&viol(
+                src(&format!("203.0.{}.{}", i / 256, i % 256), None, None),
+                Stage::RequestPrompt,
+                prob(),
+            ))
+            .await;
+    }
+    let (active, strikes, blocks, auth) = b.tracked();
+    assert!(strikes <= 100, "strikes {strikes}");
+    assert!(blocks <= 100, "blocks {blocks}");
+    assert!(auth <= 100, "auth {auth}");
+    assert!(active <= 100, "active {active}");
+}
+
+#[tokio::test]
+async fn unauthenticated_ip_blocks_restore_with_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let hcfg = HistoryConfig {
+        url: format!("sqlite://{}", dir.path().join("h.db").display()),
+        ..Default::default()
+    };
+    let clock = ManualClock::fixed();
+    let hopts = || HistoryOptions {
+        retention_interval: None,
+        clock: Arc::new(clock.clone()),
+        ..Default::default()
+    };
+    let c = cfg(BASE);
+    let opts = AutoBlockOptions {
+        strike_threshold: 3,
+        clock: Arc::new(clock.clone()),
+    };
+    let s = src("192.0.2.50", None, None);
+    {
+        let (sink, handle) = shield_history::start_with(&hcfg, hopts()).await.unwrap();
+        let b = AutoBlock::with_options(&c, Some(sink.clone()), opts.clone());
+        b.record_violation(&viol(
+            s.clone(),
+            Stage::Transport,
+            instant(Stage::Transport),
+        ))
+        .await
+        .unwrap();
+        sink.flush().await.unwrap();
+        let rows = sink.store().active_blocks().await.unwrap();
+        assert_eq!(rows[0].target, "unauth-ip:192.0.2.50");
+        handle.shutdown().await;
+    }
+    let (sink, handle) = shield_history::start_with(&hcfg, hopts()).await.unwrap();
+    let b = AutoBlock::with_options(&c, Some(sink.clone()), opts);
+    assert_eq!(b.restore().await.unwrap(), 1);
+    assert!(b.is_blocked(&s).await.is_some());
+    assert!(b
+        .is_blocked(&src("192.0.2.50", Some("team-a"), None))
+        .await
+        .is_none());
+    handle.shutdown().await;
+}

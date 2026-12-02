@@ -12,9 +12,16 @@ use sqlx::Row;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
+use crate::chain::{
+    anchor_key, sign_anchor, ChainHead, Checkpoint, AUX_CHAINS, BLOCK_HISTORY_CHAIN,
+    META_CHECKPOINT,
+};
 use crate::clock::{fmt_ts, to_ms};
 use crate::model::{BlockOp, RequestLogEntry};
-use crate::record::{build_row, chain_hash, request_id_str, EventRow, FindingRow, RowContext};
+use crate::record::{
+    build_row, chain_hash, request_id_str, EventRow, FindingRow, RowContext, EVENTS_CHAIN,
+    GENESIS_HASH,
+};
 use crate::store::HistoryStore;
 use crate::{HistoryError, Stats};
 
@@ -23,8 +30,19 @@ pub(crate) enum WriteCmd {
     Event(Box<SecurityEvent>),
     Digest(Box<DigestRecord>),
     Block(BlockOp),
-    Raw { request_id: Uuid, body: Vec<u8> },
+    Raw {
+        request_id: Uuid,
+        body: Vec<u8>,
+    },
     Retention,
+    /// Emits a signed checkpoint of every chain head (logs, `meta`, and a
+    /// `system.checkpoint` event for the notify outbox). The reply carries
+    /// the checkpoint, or `None` when nothing changed since the last one
+    /// and `force` is false.
+    Checkpoint {
+        force: bool,
+        reply: Option<oneshot::Sender<Option<Checkpoint>>>,
+    },
     Flush(oneshot::Sender<()>),
     Shutdown(oneshot::Sender<()>),
 }
@@ -51,7 +69,12 @@ pub(crate) struct Writer {
     pub raw_enabled: bool,
     last_seq: i64,
     last_hash: String,
+    /// Heads right after the last checkpoint event (skip unchanged ones).
+    last_checkpoint_heads: Option<Vec<ChainHead>>,
 }
+
+/// Event type of checkpoint events.
+pub const CHECKPOINT_EVENT: &str = "system.checkpoint";
 
 const WRITE_RETRIES: u32 = 3;
 
@@ -65,6 +88,9 @@ impl Writer {
         raw_enabled: bool,
     ) -> Result<Self, HistoryError> {
         let (last_seq, last_hash) = store.chain_head().await?;
+        store.seal_legacy().await?;
+        store.init_aux_heads().await?;
+        store.set_live_events_head((last_seq, last_hash.clone()));
         Ok(Self {
             store,
             cx,
@@ -74,6 +100,7 @@ impl Writer {
             raw_enabled,
             last_seq,
             last_hash,
+            last_checkpoint_heads: None,
         })
     }
 
@@ -87,6 +114,11 @@ impl Writer {
                     while let Ok(cmd) = rx.try_recv() {
                         self.stats.queue_depth.fetch_sub(1, Ordering::Relaxed);
                         self.handle(cmd).await;
+                    }
+                    // Final checkpoint (logs + meta only: notify is already
+                    // stopped), so truncation while stopped is detectable.
+                    if let Err(e) = self.checkpoint(false, false).await {
+                        tracing::error!(error = %e, "final audit checkpoint failed");
                     }
                     let _ = done.send(());
                     tracing::info!("history writer stopped");
@@ -129,6 +161,18 @@ impl Writer {
             WriteCmd::Retention => {
                 if let Err(e) = self.retention().await {
                     tracing::error!(error = %e, "retention run failed");
+                }
+            }
+            WriteCmd::Checkpoint { force, reply } => {
+                let cp = match self.checkpoint(force, true).await {
+                    Ok(cp) => cp,
+                    Err(e) => {
+                        tracing::error!(error = %e, "audit checkpoint failed");
+                        None
+                    }
+                };
+                if let Some(r) = reply {
+                    let _ = r.send(cp);
                 }
             }
             WriteCmd::Flush(done) => {
@@ -264,7 +308,7 @@ impl Writer {
 
         row.seq = self.last_seq + 1;
         let prev = self.last_hash.clone();
-        let hash = chain_hash(&prev, row, findings);
+        let hash = chain_hash(self.store.chain_key()?, &prev, row, findings);
 
         sqlx::query(
             "INSERT INTO events (id, seq, ts, ts_ms, type, severity, action, stage, method, request_id, \
@@ -366,10 +410,102 @@ impl Writer {
         tx.commit().await?;
         self.last_seq = row.seq;
         self.last_hash = hash;
+        self.store
+            .set_live_events_head((self.last_seq, self.last_hash.clone()));
         Ok(())
     }
 
+    fn current_heads(
+        &self,
+        aux: &std::collections::HashMap<String, (i64, String)>,
+    ) -> Vec<ChainHead> {
+        let mut heads = vec![ChainHead {
+            chain: EVENTS_CHAIN.into(),
+            seq: self.last_seq,
+            head: self.last_hash.clone(),
+        }];
+        for c in AUX_CHAINS {
+            let (seq, head) = aux.get(c).cloned().unwrap_or((0, GENESIS_HASH.to_string()));
+            heads.push(ChainHead {
+                chain: c.into(),
+                seq,
+                head,
+            });
+        }
+        heads
+    }
+
+    /// Signs the current heads, stores the checkpoint in `meta`, logs it
+    /// (`target: shield::audit`) and, with `emit_event`, writes a
+    /// `system.checkpoint` event for the notify outbox.
+    async fn checkpoint(
+        &mut self,
+        force: bool,
+        emit_event: bool,
+    ) -> Result<Option<Checkpoint>, HistoryError> {
+        let heads = {
+            let aux = self.store.inner.aux_heads.lock().await;
+            self.current_heads(&aux)
+        };
+        if !force && self.last_checkpoint_heads.as_ref() == Some(&heads) {
+            return Ok(None);
+        }
+        let now = self.store.now();
+        let cp = Checkpoint::sign(self.store.chain_key()?, &self.cx.node, &fmt_ts(now), heads);
+        let json = serde_json::to_string(&cp)
+            .map_err(|e| HistoryError::Internal(format!("checkpoint encode: {e}")))?;
+        HistoryStore::set_meta(self.store.pool(), META_CHECKPOINT, &json).await?;
+        tracing::info!(target: "shield::audit", checkpoint = %json, "audit chain checkpoint");
+        if !emit_event {
+            return Ok(Some(cp));
+        }
+
+        let (row, findings) = self.checkpoint_row(&cp);
+        // Checkpoints pass every severity filter; type filters still apply.
+        let targets = self
+            .store
+            .matching_targets(CHECKPOINT_EVENT, Severity::Critical);
+        self.write_with_retry(row, findings, targets, None, None)
+            .await;
+        let after = {
+            let aux = self.store.inner.aux_heads.lock().await;
+            self.current_heads(&aux)
+        };
+        self.last_checkpoint_heads = Some(after);
+        metrics::counter!("shield_history_checkpoints_total").increment(1);
+        Ok(Some(cp))
+    }
+
+    fn checkpoint_row(&self, cp: &Checkpoint) -> (EventRow, Vec<FindingRow>) {
+        let (mut row, _) = self.digest_row(&DigestRecord {
+            target_id: String::new(),
+            severity: Severity::Info,
+            dedup_key: String::new(),
+            suppressed: 0,
+            window_start: self.store.now(),
+            window_end: self.store.now(),
+            sample_event_ids: Vec::new(),
+        });
+        let ev_seq = cp.head(EVENTS_CHAIN).map(|h| h.seq).unwrap_or_default();
+        row.kind = CHECKPOINT_EVENT.into();
+        row.action = "log".into();
+        row.stage = "system".into();
+        row.summary = Some(format!("감사 체인 체크포인트 (events seq {ev_seq})"));
+        let mut payload = crate::record::payload(&row, &[], self.store.now(), &self.cx);
+        if let Value::Object(m) = &mut payload {
+            m.remove("request");
+        }
+        payload["checkpoint"] = serde_json::to_value(cp).unwrap_or(Value::Null);
+        row.payload = payload.to_string();
+        (row, Vec::new())
+    }
+
     async fn apply_block(&self, op: &BlockOp) -> Result<(), HistoryError> {
+        let mut aux = self.store.inner.aux_heads.lock().await;
+        let mut head = aux
+            .get(BLOCK_HISTORY_CHAIN)
+            .cloned()
+            .unwrap_or((0, GENESIS_HASH.to_string()));
         let mut tx = self.store.pool().begin().await?;
         // A new block for the same target starts a fresh link to its cause event.
         if let BlockOp::Apply { target, .. } = op {
@@ -378,8 +514,9 @@ impl Writer {
                 .execute(&mut *tx)
                 .await?;
         }
-        HistoryStore::apply_block_op(&mut tx, op).await?;
+        HistoryStore::apply_block_op(&mut tx, self.store.chain_key()?, &mut head, op).await?;
         tx.commit().await?;
+        aux.insert(BLOCK_HISTORY_CHAIN.to_string(), head);
         Ok(())
     }
 
@@ -411,6 +548,9 @@ impl Writer {
         let now = self.store.now();
         let ev_cut = to_ms(now - chrono::Duration::days(self.events_days as i64));
         let log_cut = to_ms(now - chrono::Duration::days(self.request_log_days as i64));
+        // Lock order everywhere: aux head lock first, then the transaction.
+        // Holding it keeps admin-log inserts out while the chains are cut.
+        let aux = self.store.inner.aux_heads.lock().await;
         let mut tx = self.store.pool().begin().await?;
 
         let keep_from: Option<i64> =
@@ -443,13 +583,8 @@ impl Writer {
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
-            sqlx::query(
-                "INSERT INTO meta (key, value) VALUES ('chain_anchor', $1) \
-                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-            )
-            .bind(format!("{seq}:{hash}"))
-            .execute(&mut *tx)
-            .await?;
+            let anchor = sign_anchor(self.store.chain_key()?, EVENTS_CHAIN, seq, &hash);
+            HistoryStore::set_meta(&mut *tx, &anchor_key(EVENTS_CHAIN), &anchor).await?;
         }
         sqlx::query("DELETE FROM request_log WHERE ts < $1")
             .bind(log_cut)
@@ -459,15 +594,46 @@ impl Writer {
             .bind(log_cut)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM block_history WHERE ts < $1")
+        // Auxiliary chains: remove a contiguous prefix and sign an anchor.
+        for chain in AUX_CHAINS {
+            sqlx::query(&format!(
+                "DELETE FROM {chain} WHERE seq IS NULL AND ts < $1"
+            ))
             .bind(ev_cut)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM admin_access_log WHERE ts < $1")
+            let keep_from: Option<i64> = sqlx::query(&format!(
+                "SELECT MIN(seq) AS s FROM {chain} WHERE seq IS NOT NULL AND ts >= $1"
+            ))
             .bind(ev_cut)
-            .execute(&mut *tx)
+            .fetch_one(&mut *tx)
+            .await?
+            .try_get::<Option<i64>, _>("s")?;
+            let delete_below = match keep_from {
+                Some(s) => s,
+                None => aux.get(chain).map(|h| h.0).unwrap_or(0) + 1,
+            };
+            let last = sqlx::query(&format!(
+                "SELECT seq, hash FROM {chain} WHERE seq IS NOT NULL AND seq < $1 ORDER BY seq DESC LIMIT 1"
+            ))
+            .bind(delete_below)
+            .fetch_optional(&mut *tx)
             .await?;
+            if let Some(r) = last {
+                let seq: i64 = r.try_get("seq")?;
+                let hash: String = r.try_get("hash")?;
+                sqlx::query(&format!(
+                    "DELETE FROM {chain} WHERE seq IS NOT NULL AND seq < $1"
+                ))
+                .bind(delete_below)
+                .execute(&mut *tx)
+                .await?;
+                let anchor = sign_anchor(self.store.chain_key()?, chain, seq, &hash);
+                HistoryStore::set_meta(&mut *tx, &anchor_key(chain), &anchor).await?;
+            }
+        }
         tx.commit().await?;
+        drop(aux);
         if removed > 0 {
             tracing::info!(removed, "retention removed old events");
         }

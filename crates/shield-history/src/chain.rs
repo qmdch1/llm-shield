@@ -1,0 +1,765 @@
+//! Keyed tamper-evident chains (audit M14).
+//!
+//! Three chains are kept, all HMAC-SHA256 with the chain key
+//! ([`crate::crypto::ChainKey`], loaded from a 0600 key file):
+//!
+//! - `events` (with findings), see [`crate::record::chain_hash`];
+//! - `block_history` and `admin_access_log`, see
+//!   [`crate::record::aux_chain_hash`]. `block_history.event_id` is a
+//!   back-link filled in after the row is written and is not covered.
+//!
+//! Retention deletes a contiguous prefix of each chain and stores a signed
+//! anchor (`seq:hash:mac`), so a deleted prefix cannot be replaced by a
+//! forged genesis. Truncation of the newest rows is caught by comparing
+//! against chain heads the attacker cannot forge:
+//!
+//! - the live heads held in memory by the running process;
+//! - signed [`Checkpoint`]s, emitted periodically to the logs
+//!   (`target: shield::audit`), to the notify outbox as a
+//!   `system.checkpoint` event and to the `meta` table; an operator can
+//!   also pass a checkpoint taken from the logs / webhook receiver to
+//!   [`crate::HistoryStore::verify_chain_against`].
+//!
+//! Someone with DB write access can still roll the stored checkpoint back
+//! to an older signed one; only an externally kept checkpoint (webhook
+//! receiver, log archive) detects truncation across a restart in that case.
+
+use std::collections::{HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sqlx::any::AnyRow;
+use sqlx::Row;
+
+use crate::crypto::ChainKey;
+use crate::record::{
+    aux_chain_hash, canonical_json, chain_hash, legacy_chain_hash, EVENTS_CHAIN, GENESIS_HASH,
+};
+use crate::store::{event_from_row, HistoryStore, EVENT_COLS};
+use crate::HistoryError;
+
+/// Chain name of `block_history`.
+pub const BLOCK_HISTORY_CHAIN: &str = "block_history";
+/// Chain name of `admin_access_log`.
+pub const ADMIN_ACCESS_CHAIN: &str = "admin_access_log";
+/// Auxiliary chained tables.
+pub const AUX_CHAINS: [&str; 2] = [BLOCK_HISTORY_CHAIN, ADMIN_ACCESS_CHAIN];
+
+pub(crate) const META_CHECKPOINT: &str = "chain_checkpoint";
+pub(crate) const META_LEGACY_SEQ: &str = "legacy_chain_seq";
+pub(crate) const META_LEGACY_SEAL: &str = "legacy_chain_seal";
+
+/// Meta key of a chain's retention anchor.
+pub(crate) fn anchor_key(chain: &str) -> String {
+    if chain == EVENTS_CHAIN {
+        "chain_anchor".into()
+    } else {
+        format!("chain_anchor:{chain}")
+    }
+}
+
+/// `seq:hash:mac` with `mac = HMAC(key, "anchor" | chain | seq | hash)`.
+pub(crate) fn sign_anchor(key: &ChainKey, chain: &str, seq: i64, hash: &str) -> String {
+    let s = seq.to_string();
+    let mac = key.sign(&[b"anchor", chain.as_bytes(), s.as_bytes(), hash.as_bytes()]);
+    format!("{seq}:{hash}:{mac}")
+}
+
+/// A parsed anchor. `signed` is `Some(valid)` for the 3-part form and
+/// `None` for the unsigned pre-HMAC form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Anchor {
+    pub seq: i64,
+    pub hash: String,
+    pub signed: Option<bool>,
+}
+
+pub(crate) fn parse_anchor(key: &ChainKey, chain: &str, v: &str) -> Option<Anchor> {
+    let mut parts = v.splitn(3, ':');
+    let seq: i64 = parts.next()?.parse().ok()?;
+    let hash = parts.next()?.to_string();
+    let signed = parts.next().map(|mac| {
+        let s = seq.to_string();
+        key.verify(
+            &[b"anchor", chain.as_bytes(), s.as_bytes(), hash.as_bytes()],
+            mac,
+        )
+    });
+    Some(Anchor { seq, hash, signed })
+}
+
+pub(crate) fn legacy_seal(key: &ChainKey, seq: i64, hash: &str) -> String {
+    let s = seq.to_string();
+    key.sign(&[
+        b"legacy",
+        EVENTS_CHAIN.as_bytes(),
+        s.as_bytes(),
+        hash.as_bytes(),
+    ])
+}
+
+fn legacy_seal_ok(key: &ChainKey, seq: i64, hash: &str, seal: &str) -> bool {
+    let s = seq.to_string();
+    key.verify(
+        &[
+            b"legacy",
+            EVENTS_CHAIN.as_bytes(),
+            s.as_bytes(),
+            hash.as_bytes(),
+        ],
+        seal,
+    )
+}
+
+/// Head of one chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainHead {
+    pub chain: String,
+    pub seq: i64,
+    pub head: String,
+}
+
+/// Signed snapshot of every chain head.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checkpoint {
+    pub version: u32,
+    pub node: String,
+    /// RFC 3339 time of the checkpoint.
+    pub ts: String,
+    pub heads: Vec<ChainHead>,
+    /// `hex(HMAC-SHA256(key, "checkpoint" | canonical_json({version, node, ts, heads})))`.
+    pub mac: String,
+}
+
+impl Checkpoint {
+    fn content(version: u32, node: &str, ts: &str, heads: &[ChainHead]) -> String {
+        canonical_json(&json!({
+            "version": version,
+            "node": node,
+            "ts": ts,
+            "heads": heads,
+        }))
+    }
+
+    pub fn sign(key: &ChainKey, node: &str, ts: &str, heads: Vec<ChainHead>) -> Self {
+        let mac = key.sign(&[b"checkpoint", Self::content(1, node, ts, &heads).as_bytes()]);
+        Self {
+            version: 1,
+            node: node.to_string(),
+            ts: ts.to_string(),
+            heads,
+            mac,
+        }
+    }
+
+    pub fn verify_mac(&self, key: &ChainKey) -> bool {
+        key.verify(
+            &[
+                b"checkpoint",
+                Self::content(self.version, &self.node, &self.ts, &self.heads).as_bytes(),
+            ],
+            &self.mac,
+        )
+    }
+
+    pub fn head(&self, chain: &str) -> Option<&ChainHead> {
+        self.heads.iter().find(|h| h.chain == chain)
+    }
+}
+
+/// Verification result of one auxiliary chain.
+#[derive(Debug, Clone, Serialize)]
+pub struct TableReport {
+    pub chain: String,
+    pub ok: bool,
+    pub checked: u64,
+    pub first_seq: Option<i64>,
+    pub last_seq: Option<i64>,
+    pub broken_id: Option<String>,
+    pub broken_seq: Option<i64>,
+    pub reason: Option<String>,
+    /// Rows written before the chain existed (migration 0002); not covered.
+    pub legacy_unchained: i64,
+}
+
+/// A head the chain must contain (live head or checkpoint).
+#[derive(Debug, Clone)]
+pub(crate) struct Expected {
+    pub source: String,
+    pub seq: i64,
+    pub head: String,
+}
+
+// ------------------------------------------------------------------ aux rows
+
+/// Canonical content of a `block_history` row (everything but `event_id`
+/// and the chain columns).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn block_history_content(
+    id: &str,
+    target: &str,
+    request_id: Option<&str>,
+    action: &str,
+    level: Option<i64>,
+    until: Option<&str>,
+    actor: &str,
+    note: Option<&str>,
+    ts: i64,
+    seq: i64,
+) -> Value {
+    json!({
+        "id": id, "target": target, "request_id": request_id, "action": action,
+        "level": level, "until": until, "actor": actor, "note": note, "ts": ts, "seq": seq,
+    })
+}
+
+pub(crate) fn admin_access_content(
+    id: &str,
+    ts: i64,
+    admin_id: &str,
+    endpoint: &str,
+    query: Option<&str>,
+    status: Option<i64>,
+    seq: i64,
+) -> Value {
+    json!({
+        "id": id, "ts": ts, "admin_id": admin_id, "endpoint": endpoint,
+        "query": query, "status": status, "seq": seq,
+    })
+}
+
+struct AuxRow {
+    id: String,
+    seq: i64,
+    prev_hash: String,
+    hash: String,
+    content: Value,
+}
+
+fn aux_row(chain: &str, r: &AnyRow) -> Result<AuxRow, sqlx::Error> {
+    let seq: i64 = r.try_get("seq")?;
+    let id: String = r.try_get("id")?;
+    let content = if chain == BLOCK_HISTORY_CHAIN {
+        block_history_content(
+            &id,
+            &r.try_get::<String, _>("target")?,
+            r.try_get::<Option<String>, _>("request_id")?.as_deref(),
+            &r.try_get::<String, _>("action")?,
+            r.try_get::<Option<i64>, _>("level")?,
+            r.try_get::<Option<String>, _>("until")?.as_deref(),
+            &r.try_get::<String, _>("actor")?,
+            r.try_get::<Option<String>, _>("note")?.as_deref(),
+            r.try_get::<i64, _>("ts")?,
+            seq,
+        )
+    } else {
+        admin_access_content(
+            &id,
+            r.try_get::<i64, _>("ts")?,
+            &r.try_get::<String, _>("admin_id")?,
+            &r.try_get::<String, _>("endpoint")?,
+            r.try_get::<Option<String>, _>("query")?.as_deref(),
+            r.try_get::<Option<i64>, _>("status")?,
+            seq,
+        )
+    };
+    Ok(AuxRow {
+        id,
+        seq,
+        prev_hash: r
+            .try_get::<Option<String>, _>("prev_hash")?
+            .unwrap_or_default(),
+        hash: r.try_get::<Option<String>, _>("hash")?.unwrap_or_default(),
+        content,
+    })
+}
+
+fn aux_cols(chain: &str) -> &'static str {
+    if chain == BLOCK_HISTORY_CHAIN {
+        "id, target, request_id, action, level, until, actor, note, ts, seq, prev_hash, hash"
+    } else {
+        "id, ts, admin_id, endpoint, query, status, seq, prev_hash, hash"
+    }
+}
+
+// ------------------------------------------------------------------ store side
+
+impl HistoryStore {
+    async fn meta(&self, key: &str) -> Result<Option<String>, HistoryError> {
+        Ok(sqlx::query("SELECT value FROM meta WHERE key = $1")
+            .bind(key.to_string())
+            .fetch_optional(self.pool())
+            .await?
+            .map(|r| r.try_get::<String, _>("value"))
+            .transpose()?)
+    }
+
+    pub(crate) async fn set_meta<'c, E>(
+        executor: E,
+        key: &str,
+        value: &str,
+    ) -> Result<(), sqlx::Error>
+    where
+        E: sqlx::Executor<'c, Database = sqlx::Any>,
+    {
+        sqlx::query(
+            "INSERT INTO meta (key, value) VALUES ($1, $2) \
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(key.to_string())
+        .bind(value.to_string())
+        .execute(executor)
+        .await?;
+        Ok(())
+    }
+
+    /// Latest checkpoint stored in the DB (signature not checked here).
+    pub async fn latest_checkpoint(&self) -> Result<Option<Checkpoint>, HistoryError> {
+        Ok(self
+            .meta(META_CHECKPOINT)
+            .await?
+            .and_then(|v| serde_json::from_str(&v).ok()))
+    }
+
+    /// `(seq, hash)` head of an auxiliary chain as stored in the DB.
+    pub(crate) async fn load_aux_head(&self, chain: &str) -> Result<(i64, String), HistoryError> {
+        let row = sqlx::query(&format!(
+            "SELECT seq, hash FROM {chain} WHERE seq IS NOT NULL ORDER BY seq DESC LIMIT 1"
+        ))
+        .fetch_optional(self.pool())
+        .await?;
+        if let Some(r) = row {
+            return Ok((r.try_get("seq")?, r.try_get("hash")?));
+        }
+        let key = self.chain_key()?;
+        Ok(self
+            .meta(&anchor_key(chain))
+            .await?
+            .and_then(|v| parse_anchor(key, chain, &v))
+            .map(|a| (a.seq, a.hash))
+            .unwrap_or((0, GENESIS_HASH.to_string())))
+    }
+
+    /// Loads the auxiliary chain heads into memory (start-up).
+    pub(crate) async fn init_aux_heads(&self) -> Result<(), HistoryError> {
+        let mut heads = self.inner.aux_heads.lock().await;
+        for c in AUX_CHAINS {
+            if !heads.contains_key(c) {
+                let h = self.load_aux_head(c).await?;
+                heads.insert(c.to_string(), h);
+            }
+        }
+        Ok(())
+    }
+
+    /// Seals rows chained before the keyed chain existed (migration 0002):
+    /// signs the legacy head and re-signs an unsigned retention anchor.
+    /// Trust-on-first-use: whatever is in the DB at this moment is sealed.
+    pub(crate) async fn seal_legacy(&self) -> Result<(), HistoryError> {
+        let key = self.chain_key()?.clone();
+        let Some(legacy_seq) = self
+            .meta(META_LEGACY_SEQ)
+            .await?
+            .and_then(|v| v.parse::<i64>().ok())
+        else {
+            return Ok(());
+        };
+        if self.meta(META_LEGACY_SEAL).await?.is_none() {
+            let hash: Option<String> = sqlx::query("SELECT hash FROM events WHERE seq = $1")
+                .bind(legacy_seq)
+                .fetch_optional(self.pool())
+                .await?
+                .map(|r| r.try_get::<String, _>("hash"))
+                .transpose()?;
+            let hash = match hash {
+                Some(h) => h,
+                None => self
+                    .meta(&anchor_key(EVENTS_CHAIN))
+                    .await?
+                    .and_then(|v| parse_anchor(&key, EVENTS_CHAIN, &v))
+                    .filter(|a| a.seq == legacy_seq)
+                    .map(|a| a.hash)
+                    .unwrap_or_default(),
+            };
+            Self::set_meta(
+                self.pool(),
+                META_LEGACY_SEAL,
+                &legacy_seal(&key, legacy_seq, &hash),
+            )
+            .await?;
+            tracing::warn!(
+                legacy_seq,
+                "history rows written before the keyed audit chain were sealed with the chain key \
+                 (trust on first use); they are verified with unkeyed SHA-256 up to this seq"
+            );
+        }
+        if let Some(v) = self.meta(&anchor_key(EVENTS_CHAIN)).await? {
+            if let Some(a) = parse_anchor(&key, EVENTS_CHAIN, &v) {
+                if a.signed.is_none() && a.seq <= legacy_seq {
+                    Self::set_meta(
+                        self.pool(),
+                        &anchor_key(EVENTS_CHAIN),
+                        &sign_anchor(&key, EVENTS_CHAIN, a.seq, &a.hash),
+                    )
+                    .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Verifies the events chain and the auxiliary chains against the live
+    /// heads, the stored checkpoint and (optionally) an externally kept
+    /// checkpoint.
+    pub async fn verify_chain_against(
+        &self,
+        external: Option<&Checkpoint>,
+    ) -> Result<crate::VerifyReport, HistoryError> {
+        let key = self.chain_key()?.clone();
+        let mut report = crate::VerifyReport {
+            ok: true,
+            checked: 0,
+            first_seq: None,
+            last_seq: None,
+            broken_event_id: None,
+            broken_seq: None,
+            reason: None,
+            legacy_until_seq: None,
+            checkpoint_seq: None,
+            checkpoint_ts: None,
+            tables: Vec::new(),
+        };
+
+        // Heads the chains must reach.
+        let mut expected: HashMap<String, Vec<Expected>> = HashMap::new();
+        if let Some((seq, head)) = self.live_events_head() {
+            expected
+                .entry(EVENTS_CHAIN.into())
+                .or_default()
+                .push(Expected {
+                    source: "live".into(),
+                    seq,
+                    head,
+                });
+        }
+        for (c, (seq, head)) in self.inner.aux_heads.lock().await.iter() {
+            expected.entry(c.clone()).or_default().push(Expected {
+                source: "live".into(),
+                seq: *seq,
+                head: head.clone(),
+            });
+        }
+        let stored = self.latest_checkpoint().await?;
+        let mut checkpoints: Vec<(&str, Checkpoint)> = Vec::new();
+        if let Some(cp) = stored {
+            checkpoints.push(("stored", cp));
+        } else if self.meta(META_CHECKPOINT).await?.is_some() {
+            return Ok(fail_report(report, "stored checkpoint is malformed"));
+        }
+        if let Some(cp) = external {
+            checkpoints.push(("external", cp.clone()));
+        }
+        for (src, cp) in &checkpoints {
+            if !cp.verify_mac(&key) {
+                return Ok(fail_report(
+                    report,
+                    &format!("{src} checkpoint signature is invalid (forged or wrong key)"),
+                ));
+            }
+            for h in &cp.heads {
+                expected.entry(h.chain.clone()).or_default().push(Expected {
+                    source: format!("{src} checkpoint ({})", cp.ts),
+                    seq: h.seq,
+                    head: h.head.clone(),
+                });
+            }
+            let ev_seq = cp.head(EVENTS_CHAIN).map(|h| h.seq);
+            if ev_seq >= report.checkpoint_seq {
+                report.checkpoint_seq = ev_seq;
+                report.checkpoint_ts = Some(cp.ts.clone());
+            }
+        }
+
+        self.verify_events(
+            &key,
+            &mut report,
+            expected.remove(EVENTS_CHAIN).unwrap_or_default(),
+        )
+        .await?;
+        for c in AUX_CHAINS {
+            let t = self
+                .verify_aux(&key, c, expected.remove(c).unwrap_or_default())
+                .await?;
+            if !t.ok {
+                report.ok = false;
+                if report.reason.is_none() {
+                    report.reason = Some(format!("{c}: {}", t.reason.clone().unwrap_or_default()));
+                }
+            }
+            report.tables.push(t);
+        }
+        Ok(report)
+    }
+
+    async fn verify_events(
+        &self,
+        key: &ChainKey,
+        report: &mut crate::VerifyReport,
+        expected: Vec<Expected>,
+    ) -> Result<(), HistoryError> {
+        let legacy_seq = self
+            .meta(META_LEGACY_SEQ)
+            .await?
+            .and_then(|v| v.parse::<i64>().ok());
+        let legacy_seal = self.meta(META_LEGACY_SEAL).await?;
+        report.legacy_until_seq = legacy_seq;
+        let anchor = match self.meta(&anchor_key(EVENTS_CHAIN)).await? {
+            None => None,
+            Some(v) => match parse_anchor(key, EVENTS_CHAIN, &v) {
+                Some(a) if a.signed == Some(true) => Some(a),
+                Some(a) => {
+                    report.ok = false;
+                    report.broken_seq = Some(a.seq + 1);
+                    report.reason = Some(
+                        "retention anchor is unsigned or its signature is invalid \
+                         (deleted prefix / forged genesis)"
+                            .into(),
+                    );
+                    return Ok(());
+                }
+                None => {
+                    report.ok = false;
+                    report.reason = Some("retention anchor is malformed".into());
+                    return Ok(());
+                }
+            },
+        };
+        let (mut expect_prev, mut expect_seq) = match &anchor {
+            Some(a) => (a.hash.clone(), a.seq + 1),
+            None => (GENESIS_HASH.to_string(), 1),
+        };
+        let wanted: HashSet<i64> = expected.iter().map(|e| e.seq).collect();
+        let mut seen: HashMap<i64, String> = HashMap::new();
+        let mut after = i64::MIN;
+        loop {
+            let rows = sqlx::query(&format!(
+                "SELECT {EVENT_COLS} FROM events WHERE seq > $1 ORDER BY seq LIMIT 500"
+            ))
+            .bind(after)
+            .fetch_all(self.pool())
+            .await?;
+            if rows.is_empty() {
+                break;
+            }
+            let events = rows
+                .iter()
+                .map(event_from_row)
+                .collect::<Result<Vec<_>, _>>()?;
+            let findings = self.findings_for(&events).await?;
+            for (ev, fs) in events.iter().zip(findings) {
+                report.checked += 1;
+                report.first_seq.get_or_insert(ev.row.seq);
+                report.last_seq = Some(ev.row.seq);
+                let mut fail = |reason: String| {
+                    report.ok = false;
+                    report.broken_event_id = Some(ev.row.id.clone());
+                    report.broken_seq = Some(ev.row.seq);
+                    report.reason = Some(reason);
+                };
+                if ev.row.seq != expect_seq {
+                    fail(format!(
+                        "sequence gap: expected {expect_seq}, found {}",
+                        ev.row.seq
+                    ));
+                    return Ok(());
+                }
+                if ev.prev_hash != expect_prev {
+                    fail("prev_hash does not match the previous event".into());
+                    return Ok(());
+                }
+                let legacy = legacy_seq.is_some_and(|l| ev.row.seq <= l);
+                let h = if legacy {
+                    legacy_chain_hash(&ev.prev_hash, &ev.row, &fs)
+                } else {
+                    chain_hash(key, &ev.prev_hash, &ev.row, &fs)
+                };
+                if h != ev.hash {
+                    fail("content hash mismatch (row or findings modified)".into());
+                    return Ok(());
+                }
+                if legacy_seq == Some(ev.row.seq) {
+                    let ok = legacy_seal
+                        .as_deref()
+                        .is_some_and(|s| legacy_seal_ok(key, ev.row.seq, &ev.hash, s));
+                    if !ok {
+                        fail("legacy chain head does not match its seal".into());
+                        return Ok(());
+                    }
+                }
+                if wanted.contains(&ev.row.seq) {
+                    seen.insert(ev.row.seq, ev.hash.clone());
+                }
+                expect_prev = ev.hash.clone();
+                expect_seq = ev.row.seq + 1;
+                after = ev.row.seq;
+            }
+        }
+        let head_seq = expect_seq - 1;
+        let first = report.first_seq.unwrap_or(expect_seq);
+        for e in expected {
+            if let Some(reason) = check_expected(&e, head_seq, first, &anchor, &seen) {
+                report.ok = false;
+                report.broken_seq = Some(head_seq + 1);
+                report.reason = Some(reason);
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    async fn verify_aux(
+        &self,
+        key: &ChainKey,
+        chain: &str,
+        expected: Vec<Expected>,
+    ) -> Result<TableReport, HistoryError> {
+        let legacy_unchained: i64 = sqlx::query(&format!(
+            "SELECT COUNT(*) AS n FROM {chain} WHERE seq IS NULL"
+        ))
+        .fetch_one(self.pool())
+        .await?
+        .try_get("n")?;
+        let mut t = TableReport {
+            chain: chain.to_string(),
+            ok: true,
+            checked: 0,
+            first_seq: None,
+            last_seq: None,
+            broken_id: None,
+            broken_seq: None,
+            reason: None,
+            legacy_unchained,
+        };
+        let anchor = match self.meta(&anchor_key(chain)).await? {
+            None => None,
+            Some(v) => match parse_anchor(key, chain, &v) {
+                Some(a) if a.signed == Some(true) => Some(a),
+                _ => {
+                    t.ok = false;
+                    t.reason = Some(
+                        "retention anchor is unsigned, malformed or has an invalid signature"
+                            .into(),
+                    );
+                    return Ok(t);
+                }
+            },
+        };
+        let (mut expect_prev, mut expect_seq) = match &anchor {
+            Some(a) => (a.hash.clone(), a.seq + 1),
+            None => (GENESIS_HASH.to_string(), 1),
+        };
+        let wanted: HashSet<i64> = expected.iter().map(|e| e.seq).collect();
+        let mut seen: HashMap<i64, String> = HashMap::new();
+        let cols = aux_cols(chain);
+        let mut after = i64::MIN;
+        loop {
+            let rows = sqlx::query(&format!(
+                "SELECT {cols} FROM {chain} WHERE seq IS NOT NULL AND seq > $1 ORDER BY seq LIMIT 500"
+            ))
+            .bind(after)
+            .fetch_all(self.pool())
+            .await?;
+            if rows.is_empty() {
+                break;
+            }
+            for r in &rows {
+                let row = aux_row(chain, r)?;
+                t.checked += 1;
+                t.first_seq.get_or_insert(row.seq);
+                t.last_seq = Some(row.seq);
+                let reason = if row.seq != expect_seq {
+                    Some(format!(
+                        "sequence gap: expected {expect_seq}, found {}",
+                        row.seq
+                    ))
+                } else if row.prev_hash != expect_prev {
+                    Some("prev_hash does not match the previous row".into())
+                } else if aux_chain_hash(key, chain, &row.prev_hash, &row.content) != row.hash {
+                    Some("content hash mismatch (row modified)".into())
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    t.ok = false;
+                    t.broken_id = Some(row.id);
+                    t.broken_seq = Some(row.seq);
+                    t.reason = Some(reason);
+                    return Ok(t);
+                }
+                if wanted.contains(&row.seq) {
+                    seen.insert(row.seq, row.hash.clone());
+                }
+                expect_prev = row.hash;
+                expect_seq = row.seq + 1;
+                after = row.seq;
+            }
+        }
+        let head_seq = expect_seq - 1;
+        let first = t.first_seq.unwrap_or(expect_seq);
+        for e in expected {
+            if let Some(reason) = check_expected(&e, head_seq, first, &anchor, &seen) {
+                t.ok = false;
+                t.broken_seq = Some(head_seq + 1);
+                t.reason = Some(reason);
+                return Ok(t);
+            }
+        }
+        Ok(t)
+    }
+}
+
+fn fail_report(mut r: crate::VerifyReport, reason: &str) -> crate::VerifyReport {
+    r.ok = false;
+    r.reason = Some(reason.to_string());
+    r
+}
+
+/// Checks that the walked chain contains an expected head. Returns the
+/// failure reason, if any.
+fn check_expected(
+    e: &Expected,
+    head_seq: i64,
+    first_seq: i64,
+    anchor: &Option<Anchor>,
+    seen: &HashMap<i64, String>,
+) -> Option<String> {
+    if e.seq > head_seq {
+        return Some(format!(
+            "chain truncated: newest seq is {head_seq} but the {} head is at seq {}",
+            e.source, e.seq
+        ));
+    }
+    if let Some(a) = anchor.as_ref().filter(|a| a.seq == e.seq) {
+        return (a.hash != e.head).then(|| {
+            format!(
+                "{} head at seq {} does not match the retention anchor",
+                e.source, e.seq
+            )
+        });
+    }
+    if e.seq == 0 {
+        return (e.head != GENESIS_HASH)
+            .then(|| format!("{} head at seq 0 is not the genesis hash", e.source));
+    }
+    if e.seq < first_seq {
+        // Removed by retention (covered by the signed anchor).
+        return None;
+    }
+    match seen.get(&e.seq) {
+        Some(h) if *h == e.head => None,
+        _ => Some(format!(
+            "{} head at seq {} does not match the stored chain (rewritten history)",
+            e.source, e.seq
+        )),
+    }
+}
