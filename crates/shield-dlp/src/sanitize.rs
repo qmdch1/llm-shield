@@ -36,18 +36,18 @@ struct Res {
 fn res() -> &'static Res {
     static R: OnceLock<Res> = OnceLock::new();
     R.get_or_init(|| Res {
-        script_open: Regex::new(r"(?i)<script\b").unwrap(),
-        tag: Regex::new(r#"<([A-Za-z][A-Za-z0-9:-]{0,31})((?:[^>"']|"[^"]*"|'[^']*'){0,2048})>"#)
+        script_open: crate::util::new_regex(r"(?i)<script\b").unwrap(),
+        tag: crate::util::new_regex(r#"<([A-Za-z][A-Za-z0-9:-]{0,31})((?:[^>"']|"[^"]*"|'[^']*'){0,2048})>"#)
             .unwrap(),
-        on_attr: Regex::new(
+        on_attr: crate::util::new_regex(
             r#"(?is)[\s/"']((?:on[a-z]{2,30})\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))"#,
         )
         .unwrap(),
-        js_attr: Regex::new(&format!(
+        js_attr: crate::util::new_regex(&format!(
             r#"(?is)[\s/"']((href|src|action|formaction|xlink:href|data|poster)\s*=\s*(?:"\s*{JS_SCHEME}[^"]*"|'\s*{JS_SCHEME}[^']*'|{JS_SCHEME}[^\s>]*))"#
         ))
         .unwrap(),
-        md_js: Regex::new(&format!(r"(?i)\]\(\s{{0,3}}({JS_SCHEME}[^)\s]{{0,2048}})")).unwrap(),
+        md_js: crate::util::new_regex(&format!(r"(?i)\]\(\s{{0,3}}({JS_SCHEME}[^)\s]{{0,2048}})")).unwrap(),
     })
 }
 

@@ -127,6 +127,21 @@ pub fn word_end(buf: &str, pos: usize) -> bool {
     !char_at(buf, pos).is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// Lazy-DFA cache cap for the DLP regexes (the regex crate default is
+/// 2 MiB). Patterns with long bounded repetitions of Unicode classes
+/// (`[^\s>]{1,2048}`, `(?:...){0,2048}`) compile to NFAs too large for the
+/// default cache, so the regex crate silently skips its lazy DFA and runs
+/// every search on the PikeVM (5-10x slower). The cache only grows as states
+/// are actually built; matching semantics are unaffected.
+pub const REGEX_DFA_SIZE_LIMIT: usize = 8 << 20;
+
+/// `Regex::new` with [`REGEX_DFA_SIZE_LIMIT`].
+pub fn new_regex(pat: &str) -> Result<regex::Regex, regex::Error> {
+    regex::RegexBuilder::new(pat)
+        .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
+        .build()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

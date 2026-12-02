@@ -71,26 +71,26 @@ struct Res {
 fn res() -> &'static Res {
     static R: OnceLock<Res> = OnceLock::new();
     R.get_or_init(|| Res {
-        refdef: Regex::new(
+        refdef: crate::util::new_regex(
             r"\[[^\]\n]{1,64}\]:[ \t]{0,4}\n?[ \t]{0,4}<?((?:https?:)?//[^\s>]{1,2048})>?",
         )
         .unwrap(),
-        tag: Regex::new(r#"<([A-Za-z][A-Za-z0-9:-]{0,31})((?:[^>"']|"[^"]*"|'[^']*'){0,2048})>"#)
+        tag: crate::util::new_regex(r#"<([A-Za-z][A-Za-z0-9:-]{0,31})((?:[^>"']|"[^"]*"|'[^']*'){0,2048})>"#)
             .unwrap(),
-        attr: Regex::new(
+        attr: crate::util::new_regex(
             r#"(?is)(?:^|[\s/"'])(src|href|xlink:href|data|action|formaction|poster|background|srcset|ping)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#,
         )
         .unwrap(),
-        css: Regex::new(
+        css: crate::util::new_regex(
             r#"(?i)(?:@import\s{0,4}(?:url\(\s{0,4})?|url\(\s{0,4})["']?(https?://[^\s"')]{1,2048})"#,
         )
         .unwrap(),
-        mermaid: Regex::new(
+        mermaid: crate::util::new_regex(
             r#"(?im)^[ \t]{0,16}click[ \t]{1,8}\S{1,64}[ \t]{1,8}(?:href[ \t]{1,8})?["']?(https?://[^\s"']{1,2048})"#,
         )
         .unwrap(),
-        style_url: Regex::new(r#"(?i)url\(\s{0,4}["']?([^"')\s]{1,2048})"#).unwrap(),
-        refresh: Regex::new(r#"(?i)http-equiv\s*=\s*["']?refresh"#).unwrap(),
+        style_url: crate::util::new_regex(r#"(?i)url\(\s{0,4}["']?([^"')\s]{1,2048})"#).unwrap(),
+        refresh: crate::util::new_regex(r#"(?i)http-equiv\s*=\s*["']?refresh"#).unwrap(),
     })
 }
 
