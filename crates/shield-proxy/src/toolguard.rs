@@ -883,7 +883,7 @@ impl StreamCalls {
                 }
             }
             if let Some(a) = args.filter(|a| !a.is_empty()) {
-                if c.complete || completed.contains(&key) {
+                if c.complete {
                     out.push(violation(
                         "tool_args_after_complete",
                         Category::ProtocolViolation,

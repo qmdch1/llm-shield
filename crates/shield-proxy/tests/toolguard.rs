@@ -348,6 +348,30 @@ async fn stream_next_index_completes_previous_call() {
 }
 
 #[tokio::test]
+async fn stream_tail_and_next_call_in_one_delta() {
+    let h = start("").await;
+    h.set_stream(vec![
+        tool_start(0, "call_1", "get_weather"),
+        tool_args(0, "{\"city\": \"Se"),
+        chunk(
+            json!({"tool_calls":[
+                {"index":0,"function":{"arguments":"oul\"}"}},
+                {"index":1,"id":"call_2","type":"function",
+                 "function":{"name":"search","arguments":"{}"}}]}),
+            Value::Null,
+        ),
+        finish(),
+    ]);
+    let (text, chunks, done) = h.stream(None).await;
+    assert!(done, "{text}");
+    assert_eq!(last_finish(&chunks), "tool_calls", "{text}");
+    let c = calls(&chunks);
+    assert_eq!(c[&0].args, "{\"city\": \"Seoul\"}");
+    assert_eq!(c[&1].args, "{}");
+    assert!(h.sink.events().is_empty());
+}
+
+#[tokio::test]
 async fn stream_args_after_completion_blocked() {
     let h = start("").await;
     h.set_stream(vec![

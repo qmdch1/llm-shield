@@ -508,20 +508,15 @@ impl StreamInspector {
             self.check_loop(index, c, chat)?;
         }
 
-        // Tool calls: names, call count and completion of earlier calls,
-        // on the raw delta.
+        // Tool calls: names, call count and which earlier calls a new call
+        // completes, on the raw delta.
+        let mut completed = Vec::new();
         if let (Some(policy), Some(Value::Object(d))) = (self.tool_policy.as_ref(), c.get("delta"))
         {
             let calls = self.calls.entry(index).or_default();
             let mut v = Vec::new();
-            let completed = calls.observe(policy, d, &mut v);
+            completed = calls.observe(policy, d, &mut v);
             toolguard::apply(v, shadow, &mut self.tracker)?;
-            if !completed.is_empty() {
-                let pieces = self.complete_calls(index, &completed)?;
-                if !pieces.is_empty() {
-                    self.push_choice_value(self.choice_value(index, &pieces, None));
-                }
-            }
         }
 
         let st = self.choices.get_mut(&index).expect("inserted");
@@ -539,6 +534,14 @@ impl StreamInspector {
         if self.tool_policy.is_some() {
             if let Some(Value::Object(d)) = c.get_mut("delta") {
                 stripped |= self.calls.entry(index).or_default().strip(d);
+            }
+        }
+        // Completed calls go out before this chunk (which starts a new
+        // call); their inspected text from this delta is already held.
+        if !completed.is_empty() {
+            let pieces = self.complete_calls(index, &completed)?;
+            if !pieces.is_empty() {
+                self.push_choice_value(self.choice_value(index, &pieces, None));
             }
         }
         if let Some(m) = self.moderation.as_mut() {
