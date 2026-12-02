@@ -216,7 +216,8 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
     if ib.client_system_role == SystemRolePolicy::Allow {
         w.push(
             "inbound.client_system_role is allow: client-supplied system/developer messages are \
-             forwarded and get a lower injection score; prefer reject or replace"
+             forwarded with system authority and can override the operator's instructions; \
+             prefer reject or replace"
                 .into(),
         );
     }
