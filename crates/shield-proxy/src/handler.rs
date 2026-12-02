@@ -3,9 +3,10 @@
 //! 1. request id, source (peer / trusted XFF)    7. per-key rate limit
 //! 2. ip_deny / ip_allow, block list (IP)        8. body limits, strict JSON, validation,
 //! 3. per-client in-flight cap                      global concurrency (after the body), RBAC
-//! 4. path/method allowlist (probe events)       9. inbound detectors -> policy
+//! 4. path/method allowlist (probe events)       9. tool hygiene + inbound detectors -> policy
 //! 5. per-IP rate limit, API key auth            10. token quota reservation
-//! 6. block list (key/user)                      11. forward upstream (+ response inspection)
+//! 6. block list (key/user)                      11. forward upstream (+ cache salt, decoy
+//!                                                   tool, response inspection)
 //!
 //! Every response gets `Cache-Control: no-store` and `Vary` (D105).
 
@@ -512,6 +513,20 @@ async fn handle_inner(
         .active_requests()
         .update(&request_id, |r| r.model = prepared.model.clone());
 
+    // Request-side tool hygiene (D55, D89, D90): blocking findings join the
+    // detector findings below, alert-only findings go into an alert event.
+    let tool_guard = &cfg.tool_guard;
+    let hygiene = if endpoint == Endpoint::ChatCompletions && tool_guard.enabled {
+        crate::tool_hygiene::check(
+            tool_guard,
+            &prepared.body,
+            &crate::tenant::principal(&source),
+            &state.inner.tool_pins,
+        )
+    } else {
+        Default::default()
+    };
+
     // 9. Inbound detectors -> policy.
     let shadow = state.shadow();
     let mut ictx = InspectCtx::new(
@@ -569,6 +584,8 @@ async fn handle_inner(
         }
     }
 
+    findings.extend(hygiene.block);
+    let tool_alerts = hygiene.alert;
     let mut action = state.registry().policy.decide(&ictx, &findings);
     if state.fail_closed() && !result.failures.is_empty() && !action.is_blocking() {
         action = Action::Block {
@@ -581,6 +598,7 @@ async fn handle_inner(
             .record_violation(Stage::RequestPrompt, findings.clone(), enforced)
             .await;
         let severity = severity_for(&findings, &action);
+        findings.extend(tool_alerts);
         let ev = cx
             .event(
                 EventKind::InboundBlocked,
@@ -597,7 +615,13 @@ async fn handle_inner(
         if enforced {
             return Err(ApiError::blocked());
         }
-    } else if matches!(action, Action::AllowWithAlert | Action::Redact(_)) && !findings.is_empty() {
+    } else if (matches!(action, Action::AllowWithAlert | Action::Redact(_)) && !findings.is_empty())
+        || !tool_alerts.is_empty()
+    {
+        if !matches!(action, Action::AllowWithAlert | Action::Redact(_)) {
+            findings.clear();
+        }
+        findings.extend(tool_alerts);
         let severity = severity_for(&findings, &Action::AllowWithAlert);
         let ev = cx
             .event(
@@ -640,7 +664,16 @@ async fn handle_inner(
     };
 
     // 11. Forward.
-    let request_tools = crate::toolguard::request_tools(&prepared.body);
+    let mut request_tools = crate::toolguard::request_tools(&prepared.body);
+    // Decoy tool (D56): added after detection and RBAC, so it is neither
+    // scanned nor subject to `allow_tools`; the response guard blocks calls.
+    if endpoint == Endpoint::ChatCompletions && tool_guard.enabled && tool_guard.decoy_tool {
+        if let Some(t) =
+            crate::tool_hygiene::inject_decoy(&mut prepared.body, request_tools.as_ref())
+        {
+            request_tools = Some(t);
+        }
+    }
     // Prefix-cache isolation (D112): the salt always comes from Shield
     // (client values were rejected/stripped as a server-owned field).
     if endpoint.generates_text() {

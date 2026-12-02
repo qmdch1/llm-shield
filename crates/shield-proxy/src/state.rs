@@ -14,6 +14,7 @@ use crate::quota::QuotaTracker;
 use crate::ratelimit::{Counter, RateLimits};
 use crate::request::Endpoint;
 use crate::tenant::CacheSalter;
+use crate::tool_hygiene::DefinitionPins;
 
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
@@ -50,6 +51,8 @@ pub(crate) struct Inner {
     pub integrity: Arc<IntegrityShared>,
     /// Prefix-cache salt derivation (D112).
     pub cache_salt: CacheSalter,
+    /// First-seen tool definition hashes per principal (D89).
+    pub tool_pins: DefinitionPins,
 }
 
 impl AppState {
@@ -103,6 +106,7 @@ impl AppState {
                     config.upstream.cache_isolation,
                     config.upstream.cache_salt_secret.as_deref(),
                 ),
+                tool_pins: DefinitionPins::default(),
                 client,
                 registry,
                 config,

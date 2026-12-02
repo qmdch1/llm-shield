@@ -32,6 +32,7 @@ mod stream_shape;
 pub mod strict_json;
 mod tenant;
 pub mod tls;
+pub mod tool_hygiene;
 mod toolguard;
 
 pub use auth::hash_key;

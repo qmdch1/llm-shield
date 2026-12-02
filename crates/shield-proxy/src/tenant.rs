@@ -19,7 +19,6 @@ const SALT_HEX_LEN: usize = 32;
 
 /// The most specific principal of a request (user > key > client IP).
 /// Used to key per-principal state such as tool definition pins.
-#[allow(dead_code)]
 pub(crate) fn principal(source: &Source) -> String {
     match (&source.key_id, &source.user_id) {
         (key, Some(user)) => format!("user:{}:{user}", key.as_deref().unwrap_or("-")),
