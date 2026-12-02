@@ -35,6 +35,7 @@ use crate::error::RESPONSE_BLOCKED_MESSAGE;
 use crate::moderation::Moderation;
 use crate::request::Endpoint;
 use crate::state::AppState;
+use crate::stream_shape::LoopDetector;
 use crate::toolguard::{self, ToolPolicy};
 
 /// Upper bound for an accumulated identifier field (tool name / call id).
@@ -709,6 +710,11 @@ pub(crate) async fn inspect_json_response(
             let mut v = Vec::new();
             p.check_message(m, &mut v);
             res = toolguard::apply(v, ctx.shadow, &mut tracker);
+        }
+        if res.is_ok() {
+            if let Some(mut det) = LoopDetector::new(&state.config().stream.loop_breaker) {
+                res = det.check(&moderated_text(endpoint, c), ctx.shadow, &mut tracker);
+            }
         }
         if res.is_err() {
             tracker.blocked = true;

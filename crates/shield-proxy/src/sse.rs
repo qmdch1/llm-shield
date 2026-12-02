@@ -7,6 +7,7 @@ use std::pin::Pin;
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use serde_json::{json, Map, Value};
+use shield_config::GuardAction;
 use shield_core::{ActiveRequestGuard, InspectCtx, Stage};
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -17,6 +18,7 @@ use crate::response::{
     FieldKey, IdentKey, ResponseTracker, TEXT_FIELDS,
 };
 use crate::state::AppState;
+use crate::stream_shape::LoopDetector;
 use crate::toolguard::{self, CallKey, StreamCalls, ToolPolicy};
 
 const MAX_EVENT_BYTES: usize = 1024 * 1024;
@@ -104,6 +106,9 @@ pub(crate) struct StreamInspector {
     tool_policy: Option<ToolPolicy>,
     /// Tool calls per choice (argument text held until complete).
     calls: BTreeMap<u64, StreamCalls>,
+    /// Repetition loop detectors per choice (D63); empty when off.
+    loops: BTreeMap<u64, LoopDetector>,
+    loops_on: bool,
     _guard: Option<ActiveRequestGuard>,
     _permit: Option<OwnedSemaphorePermit>,
 }
@@ -122,6 +127,7 @@ impl StreamInspector {
         let ctx = ctx.with_stage(Stage::ResponseChunk);
         let moderation =
             Moderation::for_request(&state, &ctx).map(|m| StreamModeration::new(m, &ctx));
+        let loops_on = state.config().stream.loop_breaker.action != GuardAction::Off;
         let tool_policy = match endpoint {
             Endpoint::Completions => None,
             _ => ToolPolicy::new(&state.config().tool_guard, &ctx),
@@ -144,8 +150,10 @@ impl StreamInspector {
             tracker: ResponseTracker::default(),
             moderation,
             stash: BTreeMap::new(),
+            loops_on,
             tool_policy,
             calls: BTreeMap::new(),
+            loops: BTreeMap::new(),
             _guard: guard,
             _permit: permit,
         }
@@ -424,6 +432,10 @@ impl StreamInspector {
         }
         let shadow = self.shadow;
 
+        if self.loops_on {
+            self.check_loop(index, c, chat)?;
+        }
+
         // Tool calls: names, call count and completion of earlier calls,
         // on the raw delta.
         if let (Some(policy), Some(Value::Object(d))) = (self.tool_policy.as_ref(), c.get("delta"))
@@ -492,6 +504,39 @@ impl StreamInspector {
             return Ok(Emit::Skip);
         }
         Ok(Emit::Yes)
+    }
+
+    /// Feeds the raw free text of a choice to its loop detector (D63).
+    fn check_loop(
+        &mut self,
+        index: u64,
+        c: &Map<String, Value>,
+        chat: bool,
+    ) -> Result<(), Blocked> {
+        let cfg = &self.state.config().stream.loop_breaker;
+        let Some(det) = (match self.loops.entry(index) {
+            std::collections::btree_map::Entry::Occupied(e) => Some(e.into_mut()),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                LoopDetector::new(cfg).map(|d| e.insert(d))
+            }
+        }) else {
+            return Ok(());
+        };
+        let (slot, names): (Option<&Map<String, Value>>, &[&str]) = if chat {
+            (
+                c.get("delta").and_then(Value::as_object),
+                &["reasoning_content", "reasoning", "content", "refusal"],
+            )
+        } else {
+            (Some(c), &["text"])
+        };
+        let Some(slot) = slot else { return Ok(()) };
+        for name in names {
+            if let Some(Value::String(t)) = slot.get(*name) {
+                det.check(t, self.shadow, &mut self.tracker)?;
+            }
+        }
+        Ok(())
     }
 
     /// Completes tool calls of a choice: flushes their inspector fields,
