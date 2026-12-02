@@ -367,16 +367,16 @@ def fade_tail(stops, extra):
 # ---------------------------------------------------------------- scenes
 SCENES = [
     # (t0, t1, number, title, caption, color)
-    (0.0, 6.4, "01", "정상 요청",
-     "인증 · rate limit · 스키마 검사 → 정규화 → 탐지 → 정책을 통과한 요청만 로컬 LLM에 도달", GREEN),
-    (6.4, 13.6, "02", "공격 차단 + 알림",
-     "base64로 숨긴 프롬프트 인젝션을 정규화로 풀어 탐지 → 403 차단 → 해시 체인 기록 → webhook 알림", RED),
-    (13.6, 20.2, "03", "응답 유출 차단 (DLP)",
-     "스트리밍 응답 속 전화번호 · API 키를 실시간으로 마스킹하고 이벤트를 기록", AMBER),
-    (20.2, 26.4, "04", "요청 없는 외부 유출 차단",
-     "요청과 연결되지 않은 LLM 서버의 외부 통신을 Egress Guard가 default-deny로 차단", VIOLET),
-    (26.4, 34.0, "05", "자동 차단 (격리)",
-     "반복 공격 3회 → 해당 API 키를 단계적으로 격리, 이후 요청은 입구에서 즉시 거부", RED),
+    (0.0, 6.4, "01", "Normal request",
+     "Only requests that pass auth · rate limit · schema → normalize → detect → policy reach the local LLM", GREEN),
+    (6.4, 13.6, "02", "Attack blocked + alert",
+     "A base64-hidden prompt injection is decoded and detected → 403 → hash-chained record → webhook alert", RED),
+    (13.6, 20.2, "03", "Response leak blocked (DLP)",
+     "Phone numbers · API keys in a streaming response are masked in real time and logged", AMBER),
+    (20.2, 26.4, "04", "Unsolicited egress blocked",
+     "Egress Guard default-denies outbound traffic from the LLM host that no request asked for", VIOLET),
+    (26.4, 34.0, "05", "Auto-block (quarantine)",
+     "3 repeated attacks → the API key is quarantined; later requests are refused at the gate", RED),
 ]
 
 
@@ -385,7 +385,7 @@ def build():
     a = out.append
     a(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" '
       f'role="img" aria-label="LLM Shield traffic flow animation">')
-    a("<title>LLM Shield — 트래픽 흐름</title>")
+    a("<title>LLM Shield — traffic flow</title>")
     a("<defs>")
     a(f'<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="{BG0}"/>'
       f'<stop offset="1" stop-color="{BG1}"/></linearGradient>')
@@ -417,13 +417,13 @@ def build():
 
     # ---- header
     a(text(56, 66, "LLM Shield", 30, TEXT, 700))
-    a(text(56, 92, "온프레미스 LLM 최앞단 보안 프록시 · Rust", 15, MUTED, 500))
+    a(text(56, 92, "Security proxy in front of on-prem LLMs · Rust", 15, MUTED, 500))
 
     # ---- shield boundary
     x, y, w, h = SHIELD
     a(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="22" fill="url(#shieldFill)" '
       f'stroke="url(#shieldStroke)" stroke-width="1.8" filter="url(#soft)"/>')
-    a(f'<rect x="{x + 18}" y="{y - 13}" width="214" height="26" rx="13" fill="{BG1}" '
+    a(f'<rect x="{x + 18}" y="{y - 13}" width="232" height="26" rx="13" fill="{BG1}" '
       f'stroke="url(#shieldStroke)" stroke-width="1.4"/>')
     a(f'<path d="M{x + 36},{y - 6} l7,3 v5 c0,4 -3,6.5 -7,8 c-4,-1.5 -7,-4 -7,-8 v-5 z" fill="{CYAN}"/>')
     a(text(x + 52, y + 5, "LLM SHIELD  ·  reverse proxy", 12.5, TEXT, 700, extra='letter-spacing="0.6"'))
@@ -461,8 +461,8 @@ def build():
                 f'stroke="{c}" stroke-width="2" stroke-linejoin="round"/>'
                 f'<circle cx="{x - 3.2}" cy="{y}" r="2" fill="{c}"/><circle cx="{x + 3.2}" cy="{y}" r="2" fill="{c}"/>')
 
-    a(node(APP, "App / 사용자", "OpenAI 호환 API", BLUE, ic_user))
-    a(node(ATK, "공격자", "injection · 탈옥 · 남용", RED, ic_skull))
+    a(node(APP, "App / User", "OpenAI API", BLUE, ic_user))
+    a(node(ATK, "Attacker", "injection · jailbreak", RED, ic_skull))
 
     # ---- stage boxes
     def stage(b, title, sub, color=CYAN, num=None):
@@ -477,7 +477,7 @@ def build():
         return "".join(s)
 
     a(stage(GATE, "Gate", "auth · rate · schema"))
-    a(stage(NORM, "Normalize", "NFKC · decode · 한글"))
+    a(stage(NORM, "Normalize", "NFKC · decode · KO"))
     a(stage(DET, "Detect", "rules EN/KO · tokens"))
     a(stage(POL, "Policy", "weighted score"))
     a(stage(DLP, "Response DLP", "PII · secret · canary · leak · exfil", AMBER))
@@ -514,16 +514,14 @@ def build():
     a(f'<path d="M{x + 24},{y + 18} l9,4 v7 c0,5 -4,8.5 -9,10.5 c-5,-2 -9,-5.5 -9,-10.5 v-7 z" fill="none" '
       f'stroke="{VIOLET}" stroke-width="1.8"/>')
     a(text(x + 46, y + 26, "Egress Guard", 15, TEXT, 650))
-    a(text(x + 46, y + 45, "default-deny · 요청 바인딩", 11.2, MUTED, 500))
-    a(f'<rect x="{x + w - 40}" y="{y + 10}" width="28" height="17" rx="8.5" fill="none" stroke="#5b4e93"/>')
-    a(text(x + w - 26, y + 22, "v1", 10, VIOLET, 700, "middle"))
+    a(text(x + 46, y + 45, "default-deny · request binding", 11.2, MUTED, 500))
 
     # ---- internet
     x, y, w, h = NET
     a(f'<path d="M{x + 46},{y + 50} a16,16 0 0 1 4,-31 a22,22 0 0 1 40,-4 a16,16 0 0 1 22,15 a12,12 0 0 1 -2,20 z" '
       f'fill="none" stroke="#56628a" stroke-width="1.8"/>')
     a(text(x + 128, y + 32, "Internet", 15, "#aab6d3", 650))
-    a(text(x + 128, y + 50, "외부 호스트", 11.5, MUTED, 500))
+    a(text(x + 128, y + 50, "External host", 11.5, MUTED, 500))
 
     # ---- webhook target
     x, y, w, h = HOOK
@@ -532,7 +530,7 @@ def build():
     a(f'<path d="M{bx - 9},{by + 6} h18 l-2.5,-3.5 v-6 a6.5,6.5 0 0 0 -13,0 v6 z" fill="none" stroke="{GREEN}" '
       f'stroke-width="2" stroke-linejoin="round"/><circle cx="{bx}" cy="{by + 9.5}" r="2.2" fill="{GREEN}"/>')
     a(text(x + 62, y + h / 2 - 3, "Slack · SOC · SIEM", 15, TEXT, 650))
-    a(text(x + 62, y + h / 2 + 17, "등록된 webhook host", 12, MUTED, 500))
+    a(text(x + 62, y + h / 2 + 17, "Registered webhook host", 12, MUTED, 500))
 
     # ================================================================ dynamic layer
     if not STATIC:
@@ -559,7 +557,7 @@ def dynamic():
     s = timed(R_RESP, 4.0, 5.75, {3: 0.25})
     a(packet(R_RESP, fade_tail(s, 0.05), [("200 · stream", GREEN, 0, T)], GREEN))
     a(flash(DLP, GREEN, [(4.45, 5.05)]))
-    a(badge(cx(APP), APP[1] - 18, "200 OK · 안전한 응답", GREEN, [(5.75, 6.25)], "check", 12, mono=False))
+    a(badge(cx(APP), APP[1] - 18, "200 OK · safe response", GREEN, [(5.75, 6.25)], "check", 12, mono=False))
 
     # ---------------- S2: attack blocked + notify (6.4 – 13.6)
     s = timed(R_ATK, 6.7, 9.55, {3: 0.7, 4: 0.75, 5: 0.6})
@@ -573,14 +571,14 @@ def dynamic():
     a(flash(GATE, GREEN, [(tg[1], tg[2])]))
     a(badge(cx(GATE), GATE[1] - 16, "protocol ok", GREEN, [(tg[1], 9.9)], "check", 11.5))
     a(flash(NORM, AMBER, [(tn[1], tn[2] + 0.1)]))
-    a(badge(cx(NORM), NORM[1] - 16, "base64 → 해독", AMBER, [(tn[1] + 0.1, 11.0)], None, 11.5, mono=False))
+    a(badge(cx(NORM), NORM[1] - 16, "base64 → decoded", AMBER, [(tn[1] + 0.1, 11.0)], None, 11.5, mono=False))
     a(flash(DET, RED, [(td[1], 10.6)]))
     a(badge(cx(DET), DET[1] - 16, "prompt_injection 0.94", RED, [(td[1] + 0.1, 11.6)], None, 11.5))
     a(flash(POL, RED, [(tp[1] - 0.05, 11.0)]))
     a(badge(cx(POL), POL[1] - 16, "BLOCK", RED, [(tp[1], 11.6)], "cross", 12))
     back = timed(R_ATK_BACK, 9.75, 11.0)
     a(packet(R_ATK_BACK, fade_tail(back, 0.05), [("403 Forbidden", RED, 0, T)], RED, glow=False))
-    a(badge(cx(ATK), ATK[1] + ATK[3] + 20, "403 · 이유 비노출", RED, [(11.05, 12.9)], "cross", 12, mono=False))
+    a(badge(cx(ATK), ATK[1] + ATK[3] + 20, "403 · reason hidden", RED, [(11.05, 12.9)], "cross", 12, mono=False))
     # event → history → notify → webhook
     a(dot(R_POL_HIST, timed(R_POL_HIST, 9.8, 10.75), AMBER))
     a(flash(HIST, BLUE, [(10.75, 11.4)]))
@@ -592,7 +590,7 @@ def dynamic():
 
     # ---------------- S3: response DLP (13.6 – 20.2)
     s = timed(R_APP_LLM, 13.8, 15.3, {1: 0.08, 2: 0.08, 3: 0.08, 4: 0.08})
-    a(packet(R_APP_LLM, s, [("고객 연락처 요약해줘", BLUE, 0, T)], BLUE))
+    a(packet(R_APP_LLM, s, [("Summarize customer contacts", BLUE, 0, T)], BLUE))
     for b, i in ((GATE, 1), (NORM, 2), (DET, 3), (POL, 4)):
         t = [st for st in s if st[0] == i][0]
         a(flash(b, GREEN, [(t[1] - 0.05, t[2] + 0.15)]))
@@ -609,8 +607,8 @@ def dynamic():
         a(f'<g clip-path="url(#dlpClip)"><g opacity="0">{visible([(t_in, 17.45)], fade=0.1)}'
           f'<rect x="0" y="{y}" width="70" height="{h}" fill="url(#scan)"/>'
           f'{motion([(x + w, 0), (x - 70, 0)], [(0, t_in, t_in), (1, 17.45, 17.45)])}</g></g>')
-    a(badge(cx(DLP), DLP[1] + DLP[3] + 20, "phone · api_key 마스킹", AMBER, [(16.7, 19.2)], None, 11.5, mono=False))
-    a(badge(cx(APP), APP[1] - 18, "마스킹된 응답 수신", GREEN, [(18.4, 19.7)], "check", 12, mono=False))
+    a(badge(cx(DLP), DLP[1] + DLP[3] + 20, "phone · api_key masked", AMBER, [(16.7, 19.2)], None, 11.5, mono=False))
+    a(badge(cx(APP), APP[1] - 18, "Masked response received", GREEN, [(18.4, 19.7)], "check", 12, mono=False))
     a(dot(R_DLP_HIST, timed(R_DLP_HIST, 17.1, 17.6), AMBER))
     a(flash(HIST, BLUE, [(17.6, 18.2)]))
     a(dot(R_HIST_NOTI_HOOK, timed(R_HIST_NOTI_HOOK, 18.1, 19.0, {2: 0.12}), AMBER))
@@ -620,10 +618,10 @@ def dynamic():
 
     # ---------------- S4: egress (20.2 – 26.4)
     a(flash(LLM, VIOLET, [(20.5, 21.4)], rx=20, fill_op=0.2))
-    a(badge(cx(LLM), LLM[1] + LLM[3] + 20, "요청 없음 · 자발적 송신", VIOLET, [(20.6, 23.4)], None, 11.5, mono=False))
+    a(badge(cx(LLM), LLM[1] + LLM[3] + 20, "No request · self-initiated send", VIOLET, [(20.6, 23.4)], None, 11.5, mono=False))
     s = fade_tail(timed(R_LLM_EGR, 21.0, 21.6), 2.4)
     a(packet(R_LLM_EGR, s, [("POST evil.example/?d=…", VIOLET, 0, 21.9),
-                             ("DENIED · 매칭 요청 없음", RED, 21.9, T)], VIOLET))
+                             ("DENIED · no matching request", RED, 21.9, T)], VIOLET))
     a(flash(EGR, RED, [(21.75, 23.6)]))
     if not STATIC:
         # red dashed attempt toward the internet, then blocked
@@ -653,7 +651,7 @@ def dynamic():
         end = (27.5, 28.3)[k] + 1.75 if k < 2 else 33.5
         a(badge(cx(ABLK), ABLK[1] - 16, f"strike {k + 1}/3", RED, [(t0 + 1.8, end)], None, 11.5))
     a(flash(ABLK, RED, [(30.1, 33.5)]))
-    a(badge(cx(ABLK), ABLK[1] + ABLK[3] + 20, "key 격리 · 10분", RED, [(30.15, 33.5)], "lock", 11.5, mono=False))
+    a(badge(cx(ABLK), ABLK[1] + ABLK[3] + 20, "key quarantined · 10 min", RED, [(30.15, 33.5)], "lock", 11.5, mono=False))
     if not STATIC:
         x0, y0 = R_ABLK_GATE[0]
         x1, y1 = R_ABLK_GATE[1]
@@ -662,11 +660,11 @@ def dynamic():
           f'<animate attributeName="stroke-dashoffset" from="0" to="20" dur="0.6s" repeatCount="indefinite"/></path></g>')
     a(flash(GATE, RED, [(30.6, 33.5)]))
     a(badge(cx(GATE), GATE[1] - 16, "blocklist", RED, [(30.6, 33.5)], "lock", 11.5))
-    a(badge(cx(ATK), ATK[1] - 18, "격리됨", RED, [(30.6, 33.5)], "lock", 12, mono=False))
+    a(badge(cx(ATK), ATK[1] - 18, "Quarantined", RED, [(30.6, 33.5)], "lock", 12, mono=False))
     s = timed(R_ATK[:4], 31.0, 31.75)
     a(packet(R_ATK[:4], fade_tail(s, 0.05), [("retry", RED, 0, T)], RED, glow=False, size=11.5))
     back = timed(list(reversed(R_ATK[:4])), 31.85, 32.6)
-    a(packet(list(reversed(R_ATK[:4])), back, [("403 즉시 거부", RED, 0, T)], RED, glow=False, size=11.5))
+    a(packet(list(reversed(R_ATK[:4])), back, [("403 refused at gate", RED, 0, T)], RED, glow=False, size=11.5))
     a(dot(R_HIST_NOTI_HOOK, timed(R_HIST_NOTI_HOOK, 30.3, 31.2, {2: 0.12}), AMBER))
     a(flash(NOTI, GREEN, [(30.6, 31.0)]))
     a(flash(HOOK, GREEN, [(31.2, 32.2)], rx=16))
@@ -695,7 +693,7 @@ def scene_bar():
     y = 650
     x0 = 56
     if STATIC:
-        a(text(x0, y + 6, "요청 검사 · 응답 DLP · egress 차단 · 해시 체인 기록 · webhook 알림 · 자동 격리", 16, TEXT, 600))
+        a(text(x0, y + 6, "Request inspection · response DLP · egress blocking · hash-chained history · webhook alerts · auto-quarantine", 16, TEXT, 600))
         return "".join(out)
     # progress track
     a(f'<rect x="{x0}" y="{y + 36}" width="{W - 2 * x0}" height="3" rx="1.5" fill="#1d2742"/>')
