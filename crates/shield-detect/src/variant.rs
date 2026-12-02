@@ -32,7 +32,10 @@ pub fn split_variant(text: &str) -> (Option<&str>, &str) {
 /// Variants produced by decoding / deciphering (as opposed to folding).
 /// Attack text found only after decoding indicates deliberate evasion.
 pub fn is_decoded(kind: &str) -> bool {
-    !matches!(kind, "fold" | "skel" | "hangul" | "kbd" | "split")
+    !matches!(
+        kind,
+        "fold" | "skel" | "hangul" | "kbd" | "split" | "nl" | "words" | "join"
+    )
 }
 
 #[cfg(test)]

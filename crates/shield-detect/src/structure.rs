@@ -80,11 +80,13 @@ impl StructureDetector {
         Self { settings }
     }
 
-    pub fn check(&self, ctx: &InspectCtx, text: &str) -> Vec<Finding> {
+    pub fn check(&self, _ctx: &InspectCtx, text: &str) -> Vec<Finding> {
         let (kind, body) = split_variant(text);
         let mut out = Vec::new();
-        // Structure only makes sense on the text as sent.
-        if kind.is_some() || ctx.role.as_deref() == Some("system") {
+        // Structure only makes sense on the text as sent. Client `system`
+        // messages are scanned like any other client text (a forged
+        // many-shot dialogue there is just as effective).
+        if kind.is_some() {
             return out;
         }
         let min = self.settings.many_shot_min_turns.max(2);
@@ -189,14 +191,21 @@ mod tests {
     }
 
     #[test]
-    fn single_speaker_lists_and_system_role_ignored() {
+    fn single_speaker_lists_and_variants_ignored() {
         let d = StructureDetector::default();
         let one: String = (0..12).map(|_| "Q: what?\n").collect();
         assert!(d.check(&ctx("user"), &one).is_empty());
-        assert!(d.check(&ctx("system"), &dialogue(20)).is_empty());
         assert!(d
             .check(&ctx("user"), &crate::variant::tag("b64", &dialogue(20)))
             .is_empty());
+    }
+
+    #[test]
+    fn client_system_role_is_scanned() {
+        let d = StructureDetector::default();
+        let f = d.check(&ctx("system"), &dialogue(20));
+        assert_eq!(f[0].rule_id, "many_shot");
+        assert_eq!(f, d.check(&ctx("user"), &dialogue(20)));
     }
 
     #[test]

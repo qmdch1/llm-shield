@@ -14,7 +14,9 @@
 //! 4. Deterministic findings with score 1.0 (special tokens, tag smuggling,
 //!    detector failure...) block outright.
 //! 5. Per-stage policy (`tool_result`, `rag_context`, ...) scales scores
-//!    and can cap the action (e.g. alert only for RAG documents).
+//!    and can cap the action (e.g. alert only for RAG documents). Every
+//!    stage defaults to weight 1.0 with no cap, so indirect injection in
+//!    tool results blocks at the same threshold as a direct one.
 //!
 //! The resulting score is compared against `inbound.thresholds`.
 
@@ -84,17 +86,18 @@ pub struct PolicyOptions {
 
 impl Default for PolicyOptions {
     fn default() -> Self {
-        // Indirect surfaces: documents and tool output legitimately discuss
-        // prompts and contain odd Unicode, so scores are damped a little.
-        // They still block (fail-closed); operators can cap to `alert`.
-        let indirect = StagePolicy {
-            weight: 0.85,
-            ..StagePolicy::default()
-        };
+        // Indirect surfaces (tool output, RAG documents) are scored like the
+        // prompt: indirect injection is the priority threat, and the
+        // strongest signatures must be able to block there too. Operators
+        // whose documents routinely quote attack text can damp them with
+        // `stages.<stage>.weight` (e.g. 0.85) or cap them to `alert`.
         Self {
             secondary_factor: 0.5,
             min_score: 0.05,
-            stages: HashMap::from([(Stage::ToolResult, indirect), (Stage::RagContext, indirect)]),
+            stages: HashMap::from([
+                (Stage::ToolResult, StagePolicy::default()),
+                (Stage::RagContext, StagePolicy::default()),
+            ]),
         }
     }
 }
