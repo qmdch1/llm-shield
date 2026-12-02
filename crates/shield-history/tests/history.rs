@@ -359,3 +359,27 @@ async fn raw_requests_are_encrypted() {
     cfg.raw_encryption_key_file = None;
     assert!(start_with(&cfg, opts(&e.clock)).await.is_err());
 }
+
+#[tokio::test]
+async fn batched_writes_keep_the_chain_and_isolate_a_bad_event() {
+    let e = env();
+    let (sink, handle) = start_with(&e.cfg, opts(&e.clock)).await.unwrap();
+    // Queued back to back, so the writer commits them in batches; the
+    // duplicate id makes its batch fail, which must fall back to per-event
+    // writes and drop only the duplicate.
+    let mut evs: Vec<SecurityEvent> = (0..60)
+        .map(|i| event(EventKind::InboundBlocked, &format!("10.0.1.{i}"), &e.clock))
+        .collect();
+    evs[40].id = evs[10].id;
+    for ev in &evs {
+        sink.try_record(ev).unwrap();
+    }
+    sink.flush().await.unwrap();
+    let st = sink.stats().snapshot();
+    assert_eq!(st.write_failures, 1, "{st:?}");
+    let rep = sink.store().verify_chain().await.unwrap();
+    assert!(rep.ok, "{rep:?}");
+    assert_eq!(rep.checked, 59);
+    assert_eq!(rep.last_seq, Some(59));
+    handle.shutdown().await;
+}

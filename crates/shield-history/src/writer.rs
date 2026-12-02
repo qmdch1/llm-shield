@@ -78,6 +78,18 @@ pub const CHECKPOINT_EVENT: &str = "system.checkpoint";
 
 const WRITE_RETRIES: u32 = 3;
 
+/// Most events written in one transaction.
+const MAX_EVENT_BATCH: usize = 256;
+
+/// An event turned into rows, waiting to be written.
+struct PendingEvent {
+    row: EventRow,
+    findings: Vec<FindingRow>,
+    targets: Vec<String>,
+    request_id: Option<Uuid>,
+    block_target: Option<String>,
+}
+
 impl Writer {
     pub async fn new(
         store: HistoryStore,
@@ -105,8 +117,20 @@ impl Writer {
     }
 
     pub async fn run(mut self, mut rx: mpsc::Receiver<WriteCmd>) {
-        while let Some(cmd) = rx.recv().await {
-            self.stats.queue_depth.fetch_sub(1, Ordering::Relaxed);
+        // A command taken from the queue while collecting an event batch
+        // that is not an event itself; handled next, keeping queue order.
+        let mut stash: Option<WriteCmd> = None;
+        loop {
+            let cmd = match stash.take() {
+                Some(c) => c,
+                None => match rx.recv().await {
+                    Some(c) => {
+                        self.stats.queue_depth.fetch_sub(1, Ordering::Relaxed);
+                        c
+                    }
+                    None => break,
+                },
+            };
             match cmd {
                 WriteCmd::Shutdown(done) => {
                     // Drain whatever is already queued, then stop.
@@ -124,11 +148,102 @@ impl Writer {
                     tracing::info!("history writer stopped");
                     return;
                 }
+                WriteCmd::Event(ev) => {
+                    // Events already queued behind this one are written in
+                    // the same transaction (one commit instead of one per
+                    // event); collection stops at the first other command.
+                    let mut batch = vec![ev];
+                    while batch.len() < MAX_EVENT_BATCH {
+                        match rx.try_recv() {
+                            Ok(c) => {
+                                self.stats.queue_depth.fetch_sub(1, Ordering::Relaxed);
+                                match c {
+                                    WriteCmd::Event(e) => batch.push(e),
+                                    other => {
+                                        stash = Some(other);
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    self.write_events(&batch).await;
+                }
                 other => self.handle(other).await,
             }
             metrics::gauge!("shield_history_queue_depth")
                 .set(self.stats.queue_depth.load(Ordering::Relaxed) as f64);
         }
+    }
+
+    /// Writes queued events, several per transaction. If a batched
+    /// transaction fails, nothing of it is kept and every event is retried
+    /// on its own (so one bad row cannot drop the others).
+    async fn write_events(&mut self, batch: &[Box<SecurityEvent>]) {
+        let mut rows: Vec<PendingEvent> = batch
+            .iter()
+            .map(|ev| {
+                let (row, findings) = build_row(ev, &self.cx);
+                PendingEvent {
+                    targets: self.store.matching_targets(&row.kind, ev.severity),
+                    request_id: ev.request_id,
+                    block_target: ev.block.as_ref().map(|b| b.target.to_string()),
+                    row,
+                    findings,
+                }
+            })
+            .collect();
+        if rows.len() > 1 {
+            match self.write_event_batch(&mut rows).await {
+                Ok(()) => {
+                    metrics::counter!("shield_history_events_written_total")
+                        .increment(rows.len() as u64);
+                    if rows.iter().any(|p| !p.targets.is_empty()) {
+                        self.store.wake();
+                    }
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        n = rows.len(),
+                        error = %e,
+                        "batched history write failed; writing events one by one"
+                    );
+                }
+            }
+        }
+        for p in rows {
+            self.write_with_retry(p.row, p.findings, p.targets, p.request_id, p.block_target)
+                .await;
+        }
+    }
+
+    async fn write_event_batch(&mut self, rows: &mut [PendingEvent]) -> Result<(), HistoryError> {
+        let mut tx = self.store.pool().begin().await?;
+        let mut seq = self.last_seq;
+        let mut head = self.last_hash.clone();
+        for p in rows.iter_mut() {
+            p.row.seq = seq + 1;
+            head = self
+                .insert_event(
+                    &mut tx,
+                    &mut p.row,
+                    &p.findings,
+                    &p.targets,
+                    p.request_id,
+                    p.block_target.as_deref(),
+                    &head,
+                )
+                .await?;
+            seq = p.row.seq;
+        }
+        tx.commit().await?;
+        self.last_seq = seq;
+        self.last_hash = head;
+        self.store
+            .set_live_events_head((self.last_seq, self.last_hash.clone()));
+        Ok(())
     }
 
     async fn handle(&mut self, cmd: WriteCmd) {
@@ -293,22 +408,54 @@ impl Writer {
         block_target: Option<&str>,
     ) -> Result<(), HistoryError> {
         let mut tx = self.store.pool().begin().await?;
+        row.seq = self.last_seq + 1;
+        let prev = self.last_hash.clone();
+        let hash = self
+            .insert_event(
+                &mut tx,
+                row,
+                findings,
+                targets,
+                request_id,
+                block_target,
+                &prev,
+            )
+            .await?;
+        tx.commit().await?;
+        self.last_seq = row.seq;
+        self.last_hash = hash;
+        self.store
+            .set_live_events_head((self.last_seq, self.last_hash.clone()));
+        Ok(())
+    }
 
+    /// Inserts one event (row, findings, deliveries, block links) chained
+    /// after `prev` with sequence `row.seq`; returns its hash. Does not
+    /// commit and does not touch the writer's chain head.
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_event(
+        &self,
+        tx: &mut sqlx::Transaction<'static, sqlx::Any>,
+        row: &mut EventRow,
+        findings: &[FindingRow],
+        targets: &[String],
+        request_id: Option<Uuid>,
+        block_target: Option<&str>,
+        prev: &str,
+    ) -> Result<String, HistoryError> {
         if self.raw_enabled {
             if let Some(rid) = request_id {
                 let raw_id = raw_ref_for(&rid);
                 let exists = sqlx::query("SELECT id FROM raw_requests WHERE id = $1")
                     .bind(raw_id.clone())
-                    .fetch_optional(&mut *tx)
+                    .fetch_optional(&mut **tx)
                     .await?
                     .is_some();
                 row.raw_ref = exists.then_some(raw_id);
             }
         }
 
-        row.seq = self.last_seq + 1;
-        let prev = self.last_hash.clone();
-        let hash = chain_hash(self.store.chain_key()?, &prev, row, findings);
+        let hash = chain_hash(self.store.chain_key()?, prev, row, findings);
 
         sqlx::query(
             "INSERT INTO events (id, seq, ts, ts_ms, type, severity, action, stage, method, request_id, \
@@ -351,9 +498,9 @@ impl Writer {
         .bind(row.prompt_tokens)
         .bind(row.raw_ref.clone())
         .bind(row.payload.clone())
-        .bind(prev.clone())
+        .bind(prev.to_string())
         .bind(hash.clone())
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
         for f in findings {
@@ -370,7 +517,7 @@ impl Writer {
             .bind(f.score)
             .bind(f.stage.clone())
             .bind(f.evidence.clone())
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         }
 
@@ -385,7 +532,7 @@ impl Writer {
             .bind(row.id.clone())
             .bind(t.clone())
             .bind(now)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         }
 
@@ -398,21 +545,16 @@ impl Writer {
             .bind(row.id.clone())
             .bind(target.to_string())
             .bind(rid)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
             sqlx::query("UPDATE active_blocks SET last_event_id = $1 WHERE target = $2 AND last_event_id IS NULL")
                 .bind(row.id.clone())
                 .bind(target.to_string())
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
         }
 
-        tx.commit().await?;
-        self.last_seq = row.seq;
-        self.last_hash = hash;
-        self.store
-            .set_live_events_head((self.last_seq, self.last_hash.clone()));
-        Ok(())
+        Ok(hash)
     }
 
     fn current_heads(

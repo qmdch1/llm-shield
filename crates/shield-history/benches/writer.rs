@@ -84,8 +84,19 @@ fn bench(c: &mut Criterion) {
                     rt.block_on(async {
                         let mut total = Duration::ZERO;
                         for _ in 0..iters {
+                            // Event ids are primary keys: every write needs
+                            // a fresh one (a duplicate fails and is retried).
+                            let fresh: Vec<SecurityEvent> = evs
+                                .iter()
+                                .map(|e| {
+                                    let mut e = e.clone();
+                                    e.id = Uuid::now_v7();
+                                    e.request_id = Some(Uuid::now_v7());
+                                    e
+                                })
+                                .collect();
                             let t = Instant::now();
-                            for ev in evs.iter() {
+                            for ev in &fresh {
                                 sink.publish(ev).await;
                             }
                             sink.flush().await.unwrap();
@@ -98,8 +109,9 @@ fn bench(c: &mut Criterion) {
         );
     }
     g.finish();
-    let dropped = sink.stats().snapshot().dropped;
-    assert_eq!(dropped, 0, "events dropped during the bench");
+    let st = sink.stats().snapshot();
+    assert_eq!(st.dropped, 0, "events dropped during the bench");
+    assert_eq!(st.write_failures, 0, "event writes failed during the bench");
     rt.block_on(handle.shutdown());
 }
 
