@@ -10,6 +10,7 @@ use serde_json::{json, Map, Value};
 use shield_core::{ActiveRequestGuard, InspectCtx, Stage};
 use tokio::sync::OwnedSemaphorePermit;
 
+use crate::moderation::{CheckResult, Moderation, StreamModeration};
 use crate::request::Endpoint;
 use crate::response::{
     drop_logprobs, sanitize_choice, sanitize_message, sanitize_top_level, Blocked, ChoiceState,
@@ -91,7 +92,14 @@ pub(crate) struct StreamInspector {
     out: VecDeque<Bytes>,
     done: bool,
     saw_done: bool,
+    /// Upstream finished (or sent `[DONE]`); waiting for final checks.
+    closing: bool,
+    /// Send `[DONE]` once closing completes.
+    close_with_done: bool,
     tracker: ResponseTracker,
+    moderation: Option<StreamModeration>,
+    /// Finishing choice objects waiting for their final moderation.
+    stash: BTreeMap<u64, Value>,
     _guard: Option<ActiveRequestGuard>,
     _permit: Option<OwnedSemaphorePermit>,
 }
@@ -107,12 +115,15 @@ impl StreamInspector {
     ) -> Self {
         let shadow = ctx.shadow;
         let strip_logprobs = drop_logprobs(&state);
+        let ctx = ctx.with_stage(Stage::ResponseChunk);
+        let moderation =
+            Moderation::for_request(&state, &ctx).map(|m| StreamModeration::new(m, &ctx));
         Self {
             state,
             endpoint,
             upstream,
             parser: SseParser::default(),
-            ctx: ctx.with_stage(Stage::ResponseChunk),
+            ctx,
             shadow,
             strip_logprobs,
             choices: BTreeMap::new(),
@@ -120,7 +131,11 @@ impl StreamInspector {
             out: VecDeque::new(),
             done: false,
             saw_done: false,
+            closing: false,
+            close_with_done: true,
             tracker: ResponseTracker::default(),
+            moderation,
+            stash: BTreeMap::new(),
             _guard: guard,
             _permit: permit,
         }
@@ -137,41 +152,96 @@ impl StreamInspector {
                     st.publish().await;
                     return None;
                 }
-                match st.upstream.next().await {
-                    Some(Ok(bytes)) => match st.parser.push(&bytes) {
-                        Ok(events) => {
-                            for data in events {
-                                st.handle_data(&data);
-                                if st.done {
-                                    break;
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!(error = %e, "upstream SSE overflow; closing stream");
-                            st.done = true;
-                        }
-                    },
-                    Some(Err(e)) => {
-                        tracing::warn!(error = %e, "upstream stream error");
-                        st.flush_all();
-                        st.done = true;
-                    }
-                    None => {
-                        if let Some(data) = st.parser.finish() {
-                            st.handle_data(&data);
-                        }
-                        if !st.done {
-                            st.flush_all();
-                            if !st.done && !st.saw_done {
-                                st.push_done();
-                            }
-                            st.done = true;
-                        }
-                    }
+                if st.closing && st.moderation.as_ref().is_none_or(|m| !m.finals_pending()) {
+                    st.finish_close();
+                    continue;
+                }
+                let reading = !st.closing;
+                let checking = st.moderation.as_ref().is_some_and(|m| m.has_inflight());
+                tokio::select! {
+                    biased;
+                    r = next_check(&mut st.moderation), if checking => st.on_check(r).await,
+                    item = st.upstream.next(), if reading => st.on_upstream(item),
                 }
             }
         })
+    }
+
+    fn on_upstream(&mut self, item: Option<reqwest::Result<Bytes>>) {
+        match item {
+            Some(Ok(bytes)) => match self.parser.push(&bytes) {
+                Ok(events) => {
+                    for data in events {
+                        self.handle_data(&data);
+                        if self.done || self.closing {
+                            break;
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "upstream SSE overflow; closing stream");
+                    self.done = true;
+                }
+            },
+            Some(Err(e)) => {
+                tracing::warn!(error = %e, "upstream stream error");
+                self.close(false);
+            }
+            None => {
+                if let Some(data) = self.parser.finish() {
+                    self.handle_data(&data);
+                }
+                if !self.done && !self.closing {
+                    self.close(!self.saw_done);
+                }
+            }
+        }
+    }
+
+    /// Handles a completed moderator check.
+    async fn on_check(&mut self, r: CheckResult) {
+        let Some(m) = self.moderation.as_mut() else {
+            return;
+        };
+        if m.is_stale(&r) {
+            return;
+        }
+        let (block, ev) = m.judge(&self.state, &r, &mut self.tracker);
+        if let Some(ev) = ev {
+            self.state.registry().publish(&ev).await;
+        }
+        if block {
+            self.block_now(r.index);
+            return;
+        }
+        let index = r.index;
+        let release = m.complete(r);
+        if !release.pieces.is_empty() {
+            self.push_choice_value(self.choice_value(index, &release.pieces, None));
+        }
+        if release.final_done {
+            if let Some(c) = self.stash.remove(&index) {
+                self.push_choice_value(c);
+            }
+        }
+    }
+
+    /// Upstream is finished: flush held text, start final checks and end
+    /// the stream once they pass (`with_done`: send `[DONE]`).
+    fn close(&mut self, with_done: bool) {
+        self.flush_all();
+        self.closing = true;
+        self.close_with_done = with_done;
+    }
+
+    fn finish_close(&mut self) {
+        for (_, c) in std::mem::take(&mut self.stash) {
+            self.push_choice_value(c);
+        }
+        if self.close_with_done && !self.saw_done {
+            self.push_done();
+        }
+        self.done = true;
     }
 
     async fn publish(&mut self) {
@@ -186,6 +256,13 @@ impl StreamInspector {
         s.push_str(&v.to_string());
         s.push_str("\n\n");
         self.out.push_back(Bytes::from(s));
+    }
+
+    /// Emits a chunk carrying one choice object.
+    fn push_choice_value(&mut self, choice: Value) {
+        let mut chunk = self.chunk_template();
+        chunk.insert("choices".into(), Value::Array(vec![choice]));
+        self.push_data(&Value::Object(chunk));
     }
 
     fn push_done(&mut self) {
@@ -249,6 +326,7 @@ impl StreamInspector {
     /// Terminates the stream with a `content_filter` finish for every choice.
     fn block_now(&mut self, index: u64) {
         self.tracker.blocked = true;
+        self.stash.clear();
         let mut indices: Vec<u64> = self.choices.keys().copied().collect();
         if !indices.contains(&index) {
             indices.push(index);
@@ -266,11 +344,7 @@ impl StreamInspector {
 
     fn handle_data(&mut self, data: &str) {
         if data.trim() == "[DONE]" {
-            self.flush_all();
-            if !self.done {
-                self.push_done();
-                self.done = true;
-            }
+            self.close(true);
             return;
         }
         let Ok(Value::Object(mut chunk)) = serde_json::from_str::<Value>(data) else {
@@ -289,20 +363,35 @@ impl StreamInspector {
             return;
         };
         choices.retain(Value::is_object);
-        for choice in choices.iter_mut() {
-            let Value::Object(c) = choice else { continue };
-            if let Err(Blocked) = self.process_choice(c) {
-                let index = c.get("index").and_then(Value::as_u64).unwrap_or(0);
-                self.block_now(index);
-                return;
+        let had_choices = !choices.is_empty();
+        let mut kept = Vec::with_capacity(choices.len());
+        for mut choice in choices {
+            let Value::Object(c) = &mut choice else {
+                continue;
+            };
+            match self.process_choice(c) {
+                Err(Blocked) => {
+                    let index = c.get("index").and_then(Value::as_u64).unwrap_or(0);
+                    self.block_now(index);
+                    return;
+                }
+                Ok(Emit::Yes) => kept.push(choice),
+                Ok(Emit::Skip) => {}
+                Ok(Emit::Stash(index)) => {
+                    self.stash.insert(index, choice);
+                }
             }
         }
-        chunk.insert("choices".into(), Value::Array(choices));
+        // Nothing left to say in this chunk (all text held back).
+        if had_choices && kept.is_empty() && chunk.get("usage").is_none_or(Value::is_null) {
+            return;
+        }
+        chunk.insert("choices".into(), Value::Array(kept));
         self.push_data(&Value::Object(chunk));
     }
 
     /// Sanitizes and inspects one streamed choice in place.
-    fn process_choice(&mut self, c: &mut Map<String, Value>) -> Result<(), Blocked> {
+    fn process_choice(&mut self, c: &mut Map<String, Value>) -> Result<Emit, Blocked> {
         sanitize_choice(c, self.endpoint, true, self.strip_logprobs);
         let chat = self.endpoint != Endpoint::Completions;
         if chat {
@@ -325,19 +414,32 @@ impl StreamInspector {
         }
         let shadow = self.shadow;
         let st = self.choices.get_mut(&index).expect("inserted");
-        if st.is_passthrough() {
-            return Ok(());
-        }
         let tracker = &mut self.tracker;
-        if chat {
-            if let Some(Value::Object(d)) = c.get_mut("delta") {
-                inspect_delta(st, d, shadow, tracker)?;
+        let passthrough = st.is_passthrough();
+        if !passthrough {
+            if chat {
+                if let Some(Value::Object(d)) = c.get_mut("delta") {
+                    inspect_delta(st, d, shadow, tracker)?;
+                }
+            } else if let Some(Value::String(t)) = c.get_mut("text") {
+                *t = st.feed(FieldKey::Content, t, shadow, tracker)?;
             }
-        } else if let Some(Value::String(t)) = c.get_mut("text") {
-            *t = st.feed(FieldKey::Content, t, shadow, tracker)?;
+        }
+        let mut stripped = false;
+        if let Some(m) = self.moderation.as_mut() {
+            stripped |= gate_text(m, index, c, chat);
         }
         if finished {
-            let flushed = st.finish_all(shadow, tracker)?;
+            let flushed = if passthrough {
+                st.finished = true;
+                Vec::new()
+            } else {
+                st.finish_all(shadow, tracker)?
+            };
+            let flushed = match self.moderation.as_mut() {
+                Some(m) => gate_pieces(m, index, flushed),
+                None => flushed,
+            };
             if chat {
                 let d = c
                     .entry("delta")
@@ -357,11 +459,21 @@ impl StreamInspector {
                     }
                 }
             }
+            if let Some(m) = self.moderation.as_mut() {
+                if m.begin_final(index) {
+                    return Ok(Emit::Stash(index));
+                }
+            }
+            return Ok(Emit::Yes);
         }
-        Ok(())
+        if stripped && choice_is_empty(c, chat) {
+            return Ok(Emit::Skip);
+        }
+        Ok(Emit::Yes)
     }
 
-    /// Flushes held-back text of choices that did not finish yet.
+    /// Flushes held-back text of choices that did not finish yet and starts
+    /// their final moderation.
     fn flush_all(&mut self) {
         if self.done {
             return;
@@ -370,22 +482,114 @@ impl StreamInspector {
         for index in indices {
             let shadow = self.shadow;
             let st = self.choices.get_mut(&index).expect("exists");
-            if st.is_passthrough() || st.finished {
+            if st.finished {
                 continue;
             }
-            let Ok(flushed) = st.finish_all(shadow, &mut self.tracker) else {
-                self.block_now(index);
-                return;
+            let flushed = if st.is_passthrough() {
+                st.finished = true;
+                Vec::new()
+            } else {
+                match st.finish_all(shadow, &mut self.tracker) {
+                    Ok(f) => f,
+                    Err(Blocked) => {
+                        self.block_now(index);
+                        return;
+                    }
+                }
+            };
+            let flushed = match self.moderation.as_mut() {
+                Some(m) => {
+                    let f = gate_pieces(m, index, flushed);
+                    m.begin_final(index);
+                    f
+                }
+                None => flushed,
             };
             if !flushed.is_empty() {
-                let mut chunk = self.chunk_template();
-                chunk.insert(
-                    "choices".into(),
-                    Value::Array(vec![self.choice_value(index, &flushed, None)]),
-                );
-                self.push_data(&Value::Object(chunk));
+                self.push_choice_value(self.choice_value(index, &flushed, None));
             }
         }
+    }
+}
+
+/// What to do with a processed choice.
+enum Emit {
+    Yes,
+    /// Everything in it is held back.
+    Skip,
+    /// Finishing choice that waits for its final moderation.
+    Stash(u64),
+}
+
+async fn next_check(m: &mut Option<StreamModeration>) -> CheckResult {
+    match m {
+        Some(m) => m.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Passes the inspected free-text fields of a choice through the moderation
+/// gate; held text is removed from the choice. Returns true if anything
+/// was removed.
+fn gate_text(m: &mut StreamModeration, index: u64, c: &mut Map<String, Value>, chat: bool) -> bool {
+    let mut stripped = false;
+    let mut gate = |slot: &mut Map<String, Value>, name: &str, key: FieldKey| {
+        if let Some(Value::String(s)) = slot.get_mut(name) {
+            if s.is_empty() {
+                return;
+            }
+            match m.push(index, key, std::mem::take(s)) {
+                Some(t) => *s = t,
+                None => {
+                    slot.remove(name);
+                    stripped = true;
+                }
+            }
+        }
+    };
+    if chat {
+        if let Some(Value::Object(d)) = c.get_mut("delta") {
+            for (name, key) in TEXT_FIELDS {
+                gate(d, name, *key);
+            }
+        }
+    } else {
+        gate(c, "text", FieldKey::Content);
+    }
+    stripped
+}
+
+/// Passes released (flushed) pieces through the moderation gate.
+fn gate_pieces(
+    m: &mut StreamModeration,
+    index: u64,
+    pieces: Vec<(FieldKey, String)>,
+) -> Vec<(FieldKey, String)> {
+    pieces
+        .into_iter()
+        .filter_map(|(k, t)| {
+            if TEXT_FIELDS.iter().any(|(_, f)| *f == k) {
+                m.push(index, k, t).map(|t| (k, t))
+            } else {
+                Some((k, t))
+            }
+        })
+        .collect()
+}
+
+/// True when a processed choice carries nothing worth a chunk.
+fn choice_is_empty(c: &Map<String, Value>, chat: bool) -> bool {
+    if c.get("finish_reason").is_some_and(|v| !v.is_null()) {
+        return false;
+    }
+    if chat {
+        c.get("delta")
+            .and_then(Value::as_object)
+            .is_none_or(Map::is_empty)
+    } else {
+        c.get("text")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
     }
 }
 

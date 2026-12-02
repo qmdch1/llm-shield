@@ -114,7 +114,9 @@ async fn start_shield(
 async fn time_request(client: &reqwest::Client, url: &str, auth: bool) -> (Duration, usize) {
     let body = json!({"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true});
     let start = Instant::now();
-    let mut req = client.post(format!("{url}/v1/chat/completions")).json(&body);
+    let mut req = client
+        .post(format!("{url}/v1/chat/completions"))
+        .json(&body);
     if auth {
         req = req.bearer_auth(CLIENT_KEY);
     }

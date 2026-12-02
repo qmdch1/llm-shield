@@ -32,6 +32,7 @@ use shield_core::{
 };
 
 use crate::error::RESPONSE_BLOCKED_MESSAGE;
+use crate::moderation::Moderation;
 use crate::request::Endpoint;
 use crate::state::AppState;
 
@@ -302,6 +303,28 @@ impl ChoiceState {
         Err(Blocked)
     }
 
+    /// Flushes one field (no-op when it was never fed or already finished).
+    #[allow(dead_code)] // used by the tool-call guard
+    pub fn finish_field(
+        &mut self,
+        key: FieldKey,
+        shadow: bool,
+        tracker: &mut ResponseTracker,
+    ) -> Result<String, Blocked> {
+        let Some(ci) = self.fields.get_mut(&key) else {
+            return Ok(String::new());
+        };
+        if ci.finished {
+            return Ok(String::new());
+        }
+        let (text, block) = ci.finish(shadow, tracker);
+        if block {
+            Err(Blocked)
+        } else {
+            Ok(text)
+        }
+    }
+
     /// Flushes every unfinished field; returns the released text per field.
     pub fn finish_all(
         &mut self,
@@ -475,6 +498,7 @@ fn sanitize_function(f: &mut Map<String, Value>) {
 pub(crate) fn drop_logprobs(state: &AppState) -> bool {
     state.config().inbound.params.strip_response_logprobs
         || !state.registry().response_inspectors.is_empty()
+        || !state.registry().response_moderators.is_empty()
 }
 
 // ------------------------------------------------------------- tracker
@@ -570,6 +594,46 @@ fn inspect_message(
     Ok(())
 }
 
+/// Visible text of a (non-streamed) choice for the response moderators.
+fn moderated_text(endpoint: Endpoint, c: &Map<String, Value>) -> String {
+    let mut out = String::new();
+    match endpoint {
+        Endpoint::Completions => {
+            if let Some(Value::String(t)) = c.get("text") {
+                out.push_str(t);
+            }
+        }
+        _ => {
+            if let Some(Value::Object(m)) = c.get("message") {
+                for name in ["reasoning_content", "reasoning", "content", "refusal"] {
+                    if let Some(Value::String(t)) = m.get(name) {
+                        out.push_str(t);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Replaces a blocked choice with the blocked message.
+fn block_choice(endpoint: Endpoint, c: &mut Map<String, Value>) {
+    match endpoint {
+        Endpoint::Completions => {
+            c.insert("text".into(), Value::from(RESPONSE_BLOCKED_MESSAGE));
+        }
+        _ => {
+            // Replace the whole message: tool calls, reasoning etc.
+            // of a blocked choice must not leak either.
+            let mut m = Map::new();
+            m.insert("role".into(), Value::from("assistant"));
+            m.insert("content".into(), Value::from(RESPONSE_BLOCKED_MESSAGE));
+            c.insert("message".into(), Value::Object(m));
+        }
+    }
+    c.insert("finish_reason".into(), Value::from("content_filter"));
+}
+
 /// Inspects a non-streaming completion body in place.
 pub(crate) async fn inspect_json_response(
     state: &AppState,
@@ -580,6 +644,7 @@ pub(crate) async fn inspect_json_response(
     let drop_lp = drop_logprobs(state);
     let factories = &state.registry().response_inspectors;
     let ctx = ctx.with_stage(Stage::ResponseFinal);
+    let moderation = Moderation::for_request(state, &ctx);
     let mut tracker = ResponseTracker::default();
     let mut redacted = false;
 
@@ -591,6 +656,8 @@ pub(crate) async fn inspect_json_response(
         return;
     };
     choices.retain(Value::is_object);
+    // (position, index, moderated text) of choices that were not blocked.
+    let mut to_moderate: Vec<(usize, u64, String)> = Vec::new();
     for (pos, choice) in choices.iter_mut().enumerate() {
         let Some(c) = choice.as_object_mut() else {
             continue;
@@ -607,46 +674,51 @@ pub(crate) async fn inspect_json_response(
         } else if !c.get("text").is_none_or(Value::is_string) {
             c.remove("text");
         }
-        if factories.is_empty() {
-            continue;
-        }
         let index = c.get("index").and_then(Value::as_u64).unwrap_or(pos as u64);
-        let mut cctx = ctx.clone();
-        cctx.message_index = Some(index as usize);
-        let mut st = ChoiceState::new(factories, &cctx);
-        if st.is_passthrough() {
-            continue;
+        let mut res = Ok(());
+        if !factories.is_empty() {
+            let mut cctx = ctx.clone();
+            cctx.message_index = Some(index as usize);
+            let mut st = ChoiceState::new(factories, &cctx);
+            if !st.is_passthrough() {
+                res = match endpoint {
+                    Endpoint::Completions => match c.get_mut("text") {
+                        Some(Value::String(t)) => st
+                            .whole(FieldKey::Content, t, ctx.shadow, &mut tracker)
+                            .map(|out| *t = out),
+                        _ => Ok(()),
+                    },
+                    _ => match c.get_mut("message") {
+                        Some(Value::Object(m)) => {
+                            inspect_message(&mut st, m, ctx.shadow, &mut tracker)
+                        }
+                        _ => Ok(()),
+                    },
+                };
+                redacted |= st.redacted();
+            }
         }
-        let res = match endpoint {
-            Endpoint::Completions => match c.get_mut("text") {
-                Some(Value::String(t)) => st
-                    .whole(FieldKey::Content, t, ctx.shadow, &mut tracker)
-                    .map(|out| *t = out),
-                _ => Ok(()),
-            },
-            _ => match c.get_mut("message") {
-                Some(Value::Object(m)) => inspect_message(&mut st, m, ctx.shadow, &mut tracker),
-                _ => Ok(()),
-            },
-        };
         if res.is_err() {
             tracker.blocked = true;
-            match endpoint {
-                Endpoint::Completions => {
-                    c.insert("text".into(), Value::from(RESPONSE_BLOCKED_MESSAGE));
-                }
-                _ => {
-                    // Replace the whole message: tool calls, reasoning etc.
-                    // of a blocked choice must not leak either.
-                    let mut m = Map::new();
-                    m.insert("role".into(), Value::from("assistant"));
-                    m.insert("content".into(), Value::from(RESPONSE_BLOCKED_MESSAGE));
-                    c.insert("message".into(), Value::Object(m));
+            block_choice(endpoint, c);
+        } else if moderation.is_some() {
+            to_moderate.push((pos, index, moderated_text(endpoint, c)));
+        }
+    }
+
+    if let Some(m) = &moderation {
+        let texts = to_moderate
+            .iter()
+            .map(|(_, i, t)| (*i, t.clone()))
+            .collect();
+        let blocked = m.moderate_final(state, &ctx, texts, &mut tracker).await;
+        for (pos, index, _) in &to_moderate {
+            if blocked.contains(index) {
+                if let Some(c) = choices[*pos].as_object_mut() {
+                    block_choice(endpoint, c);
                 }
             }
-            c.insert("finish_reason".into(), Value::from("content_filter"));
         }
-        redacted |= st.redacted();
     }
 
     if let Some(ev) = tracker.take_event(&ctx, redacted) {
