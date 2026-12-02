@@ -16,3 +16,20 @@ upstream:
   # >= 16 bytes. Unset = random key at startup (salts change on restart
   # and differ between replicas, lowering the cache hit rate across them).
   cache_salt_secret: ${SHIELD_CACHE_SALT_SECRET}
+
+tls:
+  enabled: true
+  cert: /etc/shield/tls/server.pem
+  key: /etc/shield/tls/server.key
+  # D2 mTLS: client certificates are verified only when client_ca is set.
+  client_ca: /etc/shield/tls/client-ca.pem
+  # required (default): handshake fails without a valid client certificate.
+  # optional: clients without a certificate are accepted (API key auth
+  # still applies); presented certificates must chain to client_ca.
+  client_auth: required
+  # Exact-match allowlist over SAN emails / DNS names / URIs and the
+  # subject CN. Empty = any certificate issued by client_ca. Others: 403.
+  client_allowed_identities: ["billing-app.svc.corp", "ops@corp.example"]
+  # Use the certificate identity as the end-user id (overrides
+  # X-Shield-User): first allowed identity, else first SAN email/DNS/URI/CN.
+  client_identity_as_user: false

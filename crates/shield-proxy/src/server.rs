@@ -6,6 +6,7 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -18,6 +19,7 @@ use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 
 use crate::handler::ConnInfo;
+use crate::mtls::ClientCert;
 use crate::state::AppState;
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
@@ -139,14 +141,20 @@ async fn serve_conn(
     handshake_timeout: Duration,
 ) {
     let is_tls = tls.is_some();
-    let svc = hyper::service::service_fn(move |req: hyper::Request<Incoming>| {
-        let router = router.clone();
-        async move {
-            let mut req = req.map(Body::new);
-            req.extensions_mut().insert(ConnInfo { peer, tls: is_tls });
-            router.oneshot(req).await
-        }
-    });
+    let make_svc = move |client_cert: Option<Arc<ClientCert>>| {
+        hyper::service::service_fn(move |req: hyper::Request<Incoming>| {
+            let router = router.clone();
+            let client_cert = client_cert.clone();
+            async move {
+                let mut req = req.map(Body::new);
+                req.extensions_mut().insert(ConnInfo { peer, tls: is_tls });
+                if let Some(c) = client_cert {
+                    req.extensions_mut().insert(c);
+                }
+                router.oneshot(req).await
+            }
+        })
+    };
     let result = match tls {
         Some(acceptor) => {
             let tls_stream =
@@ -161,11 +169,19 @@ async fn serve_conn(
                         return;
                     }
                 };
-            let conn = builder.serve_connection(TokioIo::new(tls_stream), svc);
+            // Verified by rustls during the handshake (mTLS).
+            let client_cert = tls_stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|c| c.first())
+                .and_then(|der| ClientCert::from_der(der))
+                .map(Arc::new);
+            let conn = builder.serve_connection(TokioIo::new(tls_stream), make_svc(client_cert));
             watcher.watch(conn.into_owned()).await
         }
         None => {
-            let conn = builder.serve_connection(TokioIo::new(stream), svc);
+            let conn = builder.serve_connection(TokioIo::new(stream), make_svc(None));
             watcher.watch(conn.into_owned()).await
         }
     };

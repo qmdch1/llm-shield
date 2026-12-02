@@ -203,3 +203,30 @@ fn cache_isolation_config() {
     .unwrap_err();
     assert!(matches!(err, ConfigError::Invalid(_)));
 }
+
+#[test]
+fn mtls_keys_require_client_ca() {
+    let base = "auth: { required: false }\nupstream: { url: 'http://127.0.0.1:1' }\ntls:\n  cert: c.pem\n  key: k.pem\n";
+    for bad in [
+        "  client_auth: optional\n",
+        "  client_allowed_identities: [a]\n",
+        "  client_identity_as_user: true\n",
+        "  client_ca: ca.pem\n  client_allowed_identities: ['']\n",
+    ] {
+        let err = Config::from_yaml_str_with(&format!("{base}{bad}"), |_| None).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)), "{bad}: {err}");
+    }
+    let cfg = Config::from_yaml_str_with(
+        &format!("{base}  client_ca: ca.pem\n  client_auth: optional\n  client_allowed_identities: [a]\n"),
+        |_| None,
+    )
+    .unwrap();
+    assert_eq!(
+        cfg.tls.as_ref().unwrap().client_auth,
+        ClientAuthMode::Optional
+    );
+    assert!(cfg
+        .warnings()
+        .iter()
+        .any(|w| w.contains("client_auth is optional")));
+}

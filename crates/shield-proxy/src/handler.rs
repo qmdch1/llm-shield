@@ -1,12 +1,17 @@
 //! The request entry point. Check order:
 //!
-//! 1. request id, source (peer / trusted XFF)    7. per-key rate limit
-//! 2. ip_deny / ip_allow, block list (IP)        8. body limits, strict JSON, validation,
-//! 3. per-client in-flight cap                      global concurrency (after the body), RBAC
-//! 4. path/method allowlist (probe events)       9. tool hygiene + inbound detectors -> policy
-//! 5. per-IP rate limit, API key auth            10. token quota reservation
-//! 6. block list (key/user)                      11. forward upstream (+ cache salt, decoy
-//!                                                   tool, response inspection)
+//! 1. request id, source (peer / trusted XFF)
+//! 2. ip_deny / ip_allow, mTLS identity allowlist, block list (IP)
+//! 3. per-client in-flight cap
+//! 4. path/method allowlist (probe events)
+//! 5. per-IP rate limit, API key auth
+//! 6. block list (key/user)
+//! 7. per-key rate limit
+//! 8. body limits, strict JSON, validation, global concurrency (after the
+//!    body), RBAC
+//! 9. tool hygiene + inbound detectors -> policy
+//! 10. token quota reservation
+//! 11. forward upstream (cache salt, decoy tool, response inspection)
 //!
 //! Every response gets `Cache-Control: no-store` and `Vary` (D105).
 
@@ -208,6 +213,43 @@ async fn handle_inner(
         .await;
         return Err(ApiError::blocked());
     }
+    // mTLS identity allowlist (D2). The certificate chain was verified in
+    // the handshake; without a certificate (`client_auth: optional`) the
+    // request continues with API key auth only.
+    let client_cert = req
+        .extensions()
+        .get::<std::sync::Arc<crate::mtls::ClientCert>>()
+        .cloned();
+    let mtls = cfg
+        .tls
+        .as_ref()
+        .filter(|t| t.enabled && t.client_ca.is_some());
+    let mut cert_user = None;
+    if let (Some(tls), Some(cert)) = (mtls, &client_cert) {
+        match cert.allowed_identity(&tls.client_allowed_identities) {
+            Some(id) => {
+                if tls.client_identity_as_user {
+                    cert_user = Some(id.to_string());
+                }
+            }
+            None => {
+                cx.transport_event(
+                    Category::AuthFailure,
+                    "client_cert_not_allowed",
+                    Severity::Medium,
+                    "client certificate identity not allowed",
+                    false,
+                )
+                .await;
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "invalid_request_error",
+                    "client_certificate_not_allowed",
+                    "The client certificate is not allowed.",
+                ));
+            }
+        }
+    }
     // A request that presents a bearer token is checked after
     // authentication (step 6), with its identity, so blocks earned by
     // unauthenticated traffic from a shared IP (NAT, proxy) never lock out
@@ -317,7 +359,7 @@ async fn handle_inner(
         }
     };
     source.key_id = key.as_ref().map(|k| k.id.clone());
-    source.user_id = signed_user(state, req.headers(), &source);
+    source.user_id = cert_user.or_else(|| signed_user(state, req.headers(), &source));
     cx.source = source.clone();
 
     // 6. Block list with identity.

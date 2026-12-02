@@ -35,6 +35,9 @@ chrono.workspace = true
 ipnet.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+# mTLS client certificate identities (SAN / CN).
+x509-parser = { version = "0.18", default-features = false }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }

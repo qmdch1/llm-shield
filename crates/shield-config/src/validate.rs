@@ -35,6 +35,19 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
         if tls.enabled && (tls.cert.as_os_str().is_empty() || tls.key.as_os_str().is_empty()) {
             e.push("tls.cert and tls.key are required when tls.enabled".into());
         }
+        if tls.client_ca.is_none()
+            && (tls.client_auth != ClientAuthMode::Required
+                || !tls.client_allowed_identities.is_empty()
+                || tls.client_identity_as_user)
+        {
+            e.push(
+                "tls.client_auth / client_allowed_identities / client_identity_as_user require tls.client_ca"
+                    .into(),
+            );
+        }
+        if tls.client_allowed_identities.iter().any(|i| i.is_empty()) {
+            e.push("tls.client_allowed_identities must not contain empty names".into());
+        }
     }
 
     // auth
@@ -239,6 +252,20 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
             w.push(
                 "upstream.cache_salt_secret is not set: a random key is generated at startup, \
                  so cache salts change on restart and differ between replicas"
+                    .into(),
+            );
+        }
+    }
+    if let Some(tls) = cfg
+        .tls
+        .as_ref()
+        .filter(|t| t.enabled && t.client_ca.is_some())
+    {
+        if tls.client_auth == ClientAuthMode::Optional && !tls.client_allowed_identities.is_empty()
+        {
+            w.push(
+                "tls.client_auth is optional: clients without a certificate are not subject to \
+                 tls.client_allowed_identities"
                     .into(),
             );
         }

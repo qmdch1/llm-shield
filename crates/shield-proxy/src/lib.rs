@@ -18,6 +18,7 @@ mod handler;
 pub mod integrity;
 #[allow(dead_code)]
 mod moderation;
+pub mod mtls;
 mod pipeline;
 pub mod probe;
 mod quota;

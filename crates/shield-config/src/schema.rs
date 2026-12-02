@@ -192,9 +192,34 @@ pub struct TlsConfig {
     pub key: PathBuf,
     #[serde(default)]
     pub min_version: TlsVersion,
-    /// mTLS client CA bundle (v1).
+    /// mTLS (D2): PEM bundle of the CAs that issue client certificates.
+    /// Client certificates are verified only when this is set.
     #[serde(default)]
     pub client_ca: Option<PathBuf>,
+    /// `required`: the TLS handshake fails without a valid client
+    /// certificate. `optional`: clients without a certificate are accepted
+    /// (API key auth still applies); presented certificates must be valid.
+    #[serde(default)]
+    pub client_auth: ClientAuthMode,
+    /// Allowed client certificate identities (exact match against SAN
+    /// DNS names, SAN emails, SAN URIs and the subject CN). Empty = any
+    /// certificate that chains to `client_ca`. Others get 403.
+    #[serde(default)]
+    pub client_allowed_identities: Vec<String>,
+    /// Use the client certificate identity as the end-user id (the first
+    /// allowed identity, or the first SAN email / DNS / URI / CN when no
+    /// allowlist is set). Takes precedence over the signed user header.
+    #[serde(default)]
+    pub client_identity_as_user: bool,
+}
+
+/// Client certificate requirement (`tls.client_auth`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientAuthMode {
+    #[default]
+    Required,
+    Optional,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
