@@ -36,7 +36,7 @@
 
 **많은 영역**: 탈옥 95, 에이전트·툴 악용 92, Egress·C2 필터 우회 79, 인코딩·난독화 76, LLM 서빙 소프트웨어 취약점 75, 인증·API 접근 74, 간접 프롬프트 인젝션 59
 
-카탈로그를 매핑하면서 기존 88개 방어 기법으로 막을 수 없는 공격이 나와 31개(#89~#119)를 추가했습니다. [docs/05 L절](05-defense-techniques.md)을 보세요. 그래도 남는 5개의 이유는 [`catalog/coverage.md`](../catalog/coverage.md)에 적었습니다.
+카탈로그를 매핑하면서 기존 88개 방어 기법으로 막을 수 없는 공격이 나와 31개(#89~#119)를 추가했습니다. [docs/05 L절](05-defense-techniques.md)을 보세요. 그래도 남는 5개의 이유는 [`catalog/coverage.md`](../catalog/coverage.md)에 적었습니다. 이후 abliteration(Heretic)처럼 변조된 모델이 업스트림에 서빙되는 위험에 대응하는 #120(업스트림 거절 무결성 점검)을 더해 방어 기법은 총 120개이고, `refusal-direction-ablation`은 `out_of_scope`에서 `mvp`로 바뀌었습니다(mvp 639, out_of_scope 205).
 
 ## 출처
 

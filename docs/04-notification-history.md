@@ -65,6 +65,7 @@ X-Shield-Signature: v1=<hex(HMAC_SHA256(secret, timestamp + "." + body))>   # se
 | `principal.quarantined` / `principal.released` | IP·사용자·키를 격리했거나 해제함 |
 | `digest` | 중복 제거 윈도우 동안 묶인 요약 |
 | `system.degraded` | 탐지기 장애, fail-open 전환 등 Shield 자체 문제 |
+| `system.model_integrity` | 업스트림 거절 무결성 점검(D120) 실패(critical) 또는 복구. 거절률 급락, 기준선 대비 하락, `/v1/models` 불일치 |
 
 `evidence`는 항상 마스킹된 발췌(최대 200자)만 담습니다.
 
