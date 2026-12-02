@@ -1,5 +1,8 @@
 //! Accept loop with hyper-util (HTTP/1 + HTTP/2), header limits, timeouts,
-//! optional TLS and graceful shutdown.
+//! per-IP connection cap, optional TLS and graceful shutdown.
+//!
+//! Plaintext listeners speak HTTP/1 only unless `inbound.http.allow_h2c`
+//! is set (D107); HTTP/2 over TLS is negotiated with ALPN.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -28,6 +31,7 @@ pub async fn serve(
     shutdown: impl Future<Output = ()> + Send,
 ) -> std::io::Result<()> {
     let limits = state.config().inbound.http.clone();
+    let trusted = state.config().auto_block.trusted_proxies.clone();
     let mut builder = auto::Builder::new(TokioExecutor::new());
     builder
         .http1()
@@ -41,7 +45,13 @@ pub async fn serve(
         .timer(TokioTimer::new())
         .max_concurrent_streams(limits.http2_max_concurrent_streams)
         .max_header_list_size(limits.max_header_bytes as u32)
-        .keep_alive_interval(Some(Duration::from_secs(30)));
+        .keep_alive_interval(Some(Duration::from_secs(30)))
+        .keep_alive_timeout(Duration::from_secs(
+            limits.http2_keep_alive_timeout_s.max(1),
+        ));
+    if tls.is_none() && !limits.allow_h2c {
+        builder = builder.http1_only();
+    }
 
     let router = state.router();
     let graceful = GracefulShutdown::new();
@@ -71,12 +81,27 @@ pub async fn serve(
             },
             _ = &mut shutdown => break,
         };
+        // Per-IP connection cap (D4). Trusted reverse proxies carry many
+        // clients over their connections and are exempt.
+        let conn_guard = if crate::client_ip::is_trusted(&peer.ip(), &trusted) {
+            None
+        } else {
+            match state.inner.connections.try_acquire(&peer.ip()) {
+                Some(g) => Some(g),
+                None => {
+                    tracing::debug!(%peer, "per-ip connection limit reached");
+                    drop(stream);
+                    continue;
+                }
+            }
+        };
         let _ = stream.set_nodelay(true);
         let builder = builder.clone();
         let router = router.clone();
         let tls = tls.clone();
         let watcher = graceful.watcher();
         tokio::spawn(async move {
+            let _conn_guard = conn_guard;
             serve_conn(
                 stream,
                 peer,

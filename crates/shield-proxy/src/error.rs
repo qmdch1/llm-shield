@@ -82,6 +82,22 @@ impl ApiError {
         e
     }
 
+    /// Daily token quota exhausted; retry after the next UTC midnight.
+    pub fn quota_exceeded() -> Self {
+        let now = chrono::Utc::now();
+        let next = (now.date_naive() + chrono::Days::new(1))
+            .and_hms_opt(0, 0, 0)
+            .map(|t| t.and_utc());
+        let mut e = Self::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+            "quota_exceeded",
+            "Daily token quota exceeded.",
+        );
+        e.retry_after_s = Some(next.map_or(3600, |t| (t - now).num_seconds().max(1) as u64));
+        e
+    }
+
     pub fn bad_request(code: &'static str, msg: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, "invalid_request_error", code, msg)
     }

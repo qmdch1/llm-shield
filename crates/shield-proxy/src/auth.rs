@@ -14,9 +14,21 @@ pub struct KeyEntry {
     pub models: Vec<String>,
     pub enabled: bool,
     pub expires_at: Option<DateTime<Utc>>,
+    /// Allowed tool names (`None` = any).
+    pub allow_tools: Option<Vec<String>>,
+    pub max_tokens_cap: Option<u64>,
+    pub max_n: Option<u64>,
+    /// Daily token quota override.
+    pub daily_tokens: Option<u64>,
 }
 
 impl KeyEntry {
+    pub fn allows_tool(&self, name: &str) -> bool {
+        self.allow_tools
+            .as_ref()
+            .map_or(true, |list| list.iter().any(|t| t == name))
+    }
+
     pub fn allows_model(&self, model: &str) -> bool {
         self.models.iter().any(|m| m == "*" || m == model)
     }
@@ -56,6 +68,10 @@ impl Authenticator {
                     models: k.models.clone(),
                     enabled: k.enabled,
                     expires_at: k.expires_at,
+                    allow_tools: k.allow_tools.clone(),
+                    max_tokens_cap: k.max_tokens_cap,
+                    max_n: k.max_n,
+                    daily_tokens: k.daily_tokens,
                 })
             })
             .collect();

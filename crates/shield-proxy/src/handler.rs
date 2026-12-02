@@ -1,10 +1,13 @@
 //! The request entry point. Check order:
 //!
-//! 1. request id, source (peer / trusted XFF)    6. block list (key/user)
-//! 2. block list (IP)                            7. per-key rate limit, model RBAC
-//! 3. global concurrency                         8. body limits, strict JSON, validation
+//! 1. request id, source (peer / trusted XFF)    7. per-key rate limit
+//! 2. ip_deny / ip_allow, block list (IP)        8. body limits, strict JSON, validation,
+//! 3. per-client in-flight cap                      global concurrency (after the body), RBAC
 //! 4. path/method allowlist (probe events)       9. inbound detectors -> policy
-//! 5. per-IP rate limit, API key auth            10. forward upstream (+ response inspection)
+//! 5. per-IP rate limit, API key auth            10. token quota reservation
+//! 6. block list (key/user)                      11. forward upstream (+ response inspection)
+//!
+//! Every response gets `Cache-Control: no-store` and `Vary` (D105).
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -25,7 +28,9 @@ use crate::auth::AuthOutcome;
 use crate::client_ip::{is_trusted, resolve_source};
 use crate::error::ApiError;
 use crate::pipeline::run_inbound;
-use crate::request::{prepare, Endpoint};
+use crate::quota::{Reservation, StreamMeter};
+use crate::ratelimit::CounterGuard;
+use crate::request::{prepare_with, Endpoint, Limits};
 use crate::response::inspect_json_response;
 use crate::sse::StreamInspector;
 use crate::state::AppState;
@@ -47,9 +52,19 @@ pub async fn handle(State(state): State<AppState>, req: Request) -> Response {
         Ok(r) => r,
         Err(e) => e.into_response(),
     };
+    let h = resp.headers_mut();
     if let Ok(v) = HeaderValue::from_str(&request_id.to_string()) {
-        resp.headers_mut().insert("x-request-id", v);
+        h.insert("x-request-id", v);
     }
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        header::VARY,
+        HeaderValue::from_static("Authorization, X-Shield-User"),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     resp
 }
 
@@ -173,7 +188,25 @@ async fn handle_inner(
         source: source.clone(),
     };
 
-    // 2. Block list (IP only).
+    // 2. Static IP allow/deny lists (D3), then the block list (IP only).
+    let ib = &cfg.inbound;
+    let denied = ib
+        .ip_deny
+        .iter()
+        .any(|n| n.contains(&source.client_ip) || n.contains(&source.peer_ip));
+    let not_allowed =
+        !ib.ip_allow.is_empty() && !ib.ip_allow.iter().any(|n| n.contains(&source.client_ip));
+    if denied || not_allowed {
+        cx.transport_event(
+            Category::Other("ip_denied".into()),
+            "ip_denied",
+            Severity::Low,
+            "client ip not allowed",
+            false,
+        )
+        .await;
+        return Err(ApiError::blocked());
+    }
     if state
         .registry()
         .blocklist
@@ -184,13 +217,19 @@ async fn handle_inner(
         return Err(ApiError::blocked());
     }
 
-    // 3. Global concurrency (load shedding).
-    let permit = state
-        .inner
-        .concurrency
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| ApiError::overloaded())?;
+    // 3. Per-client in-flight cap (D4). The global permit is taken only
+    // after the body has been read, so slow uploads cannot exhaust it.
+    let Some(inflight) = state.inner.inflight.try_acquire(&source.client_ip) else {
+        cx.transport_event(
+            Category::RateLimit,
+            "inflight_per_client",
+            Severity::Low,
+            "per-client in-flight limit",
+            false,
+        )
+        .await;
+        return Err(ApiError::rate_limited(1));
+    };
 
     // 4. Path / method allowlist.
     let endpoint = Endpoint::from_path(&path).filter(|_| cfg.inbound.allowed_paths.contains(&path));
@@ -309,6 +348,7 @@ async fn handle_inner(
     });
 
     if endpoint == Endpoint::Models {
+        let _permit = global_permit(state)?;
         return forward_models(state, request_id, key.as_ref()).await;
     }
 
@@ -357,6 +397,7 @@ async fn handle_inner(
         Ok(Err(_)) => return Err(ApiError::payload_too_large()),
         Ok(Ok(b)) => b,
     };
+    let permit = global_permit(state)?;
 
     let parsed = match crate::strict_json::parse(&bytes, cfg.inbound.json_max_depth) {
         Ok(v) => v,
@@ -380,20 +421,48 @@ async fn handle_inner(
             ));
         }
     };
-    let prepared = match prepare(endpoint, parsed, &cfg.inbound) {
+    let limits = match &key {
+        Some(k) => Limits::from_config(&cfg.inbound).tighten(k.max_tokens_cap, k.max_n),
+        None => Limits::from_config(&cfg.inbound),
+    };
+    let prepared = match prepare_with(endpoint, parsed, &cfg.inbound, limits) {
         Ok(p) => p,
         Err(rej) => {
+            let severity = if rej.strike {
+                Severity::Medium
+            } else {
+                Severity::Low
+            };
             cx.transport_event(
                 rej.category.clone(),
                 rej.rule_id,
-                Severity::Low,
+                severity,
                 rej.rule_id,
-                false,
+                rej.strike,
             )
             .await;
             return Err(rej.into_error());
         }
     };
+    if !prepared.stripped_server_fields.is_empty() {
+        let finding = Finding::deterministic(
+            DETECTOR,
+            "server_owned_field_stripped",
+            Category::ParamPolicy,
+        )
+        .with_stage(Stage::Transport)
+        .with_evidence(prepared.stripped_server_fields.join(","));
+        let ev = cx
+            .event(
+                EventKind::InboundAlert,
+                Stage::Transport,
+                Action::AllowWithAlert,
+            )
+            .with_severity(Severity::Low)
+            .with_findings(vec![finding])
+            .with_reason("server-owned field stripped");
+        state.registry().publish(&ev).await;
+    }
     if let (Some(k), Some(m)) = (&key, &prepared.model) {
         if !k.allows_model(m) {
             return Err(ApiError::new(
@@ -401,6 +470,25 @@ async fn handle_inner(
                 "invalid_request_error",
                 "model_not_allowed",
                 "The API key is not allowed to use this model.",
+            ));
+        }
+    }
+    if let Some(k) = &key {
+        if let Some(t) = prepared.tool_names.iter().find(|t| !k.allows_tool(t)) {
+            cx.transport_event(
+                Category::ParamPolicy,
+                "tool_not_allowed",
+                Severity::Low,
+                "tool not allowed for key",
+                false,
+            )
+            .await;
+            tracing::debug!(tool = %t, key = %k.id, "tool not allowed");
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "invalid_request_error",
+                "tool_not_allowed",
+                "The API key is not allowed to use one of the requested tools.",
             ));
         }
     }
@@ -508,14 +596,48 @@ async fn handle_inner(
         state.registry().publish(&ev).await;
     }
 
-    // 10. Forward.
+    // 10. Token quota (D68/D69): input estimate + max_tokens x n must fit.
+    let reservation = match &key {
+        Some(k) => match k.daily_tokens.or(cfg.inbound.quota.per_key_daily_tokens) {
+            Some(limit) => {
+                let amount = prepared
+                    .input_tokens
+                    .saturating_add(prepared.max_output_tokens);
+                match state.inner.quota.reserve(&k.id, amount, limit) {
+                    Some(r) => Some(r),
+                    None => {
+                        cx.transport_event(
+                            Category::ResourceAbuse,
+                            "token_quota",
+                            Severity::Low,
+                            "daily token quota exceeded",
+                            false,
+                        )
+                        .await;
+                        return Err(ApiError::quota_exceeded());
+                    }
+                }
+            }
+            None => None,
+        },
+        None => None,
+    };
+
+    // 11. Forward.
     let body = Bytes::from(
         serde_json::to_vec(&Value::Object(prepared.body)).map_err(|_| ApiError::internal())?,
     );
     let mut rctx = ictx.clone();
     rctx.prompt_text = Some(result.prompt_text.into());
-    if !result.system_text.is_empty() {
-        rctx.system_prompt = Some(result.system_text.into());
+    // Leakage checks compare the output with the prompt the operator
+    // protects: the injected prompt in replace mode, otherwise the
+    // system/developer text of the request (M12).
+    let system_text = match (&cfg.inbound.client_system_role, &cfg.inbound.system_prompt) {
+        (shield_config::SystemRolePolicy::Replace, Some(p)) if !p.is_empty() => p.clone(),
+        _ => result.system_text,
+    };
+    if !system_text.is_empty() {
+        rctx.system_prompt = Some(system_text.into());
     }
     forward_generation(
         state,
@@ -524,10 +646,33 @@ async fn handle_inner(
         body,
         prepared.stream,
         rctx,
-        guard,
-        permit,
+        Held {
+            guard,
+            permit,
+            inflight,
+            reservation,
+            input_tokens: prepared.input_tokens,
+        },
     )
     .await
+}
+
+fn global_permit(state: &AppState) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
+    state
+        .inner
+        .concurrency
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError::overloaded())
+}
+
+/// Resources a forwarded request holds until its response is finished.
+struct Held {
+    guard: ActiveRequestGuard,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    inflight: CounterGuard,
+    reservation: Option<Reservation>,
+    input_tokens: u64,
 }
 
 /// Resolves the signed end-user id (`X-Shield-User`).
@@ -617,19 +762,107 @@ fn json_response(status: StatusCode, v: &Value) -> Response {
         .into_response()
 }
 
-/// Maps a non-2xx upstream response: 4xx JSON bodies are passed through
-/// (re-serialized), everything else becomes a generic error.
-async fn upstream_error(resp: reqwest::Response) -> Result<Response, ApiError> {
-    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    if status.is_client_error() {
-        if let Ok(bytes) = read_limited(resp).await {
-            if let Ok(v @ Value::Object(_)) = serde_json::from_slice::<Value>(&bytes) {
-                return Ok(json_response(status, &v));
+/// Upstream 4xx bodies are never echoed (they can carry prompt fragments,
+/// model paths and limits, and skip DLP); only this many bytes are read to
+/// look for an allowlisted `error.code`.
+const MAX_UPSTREAM_ERROR_BODY: usize = 16 * 1024;
+
+/// Maps a non-2xx upstream response to a fixed error (D111). Only the
+/// status class and an allowlisted `error.code` survive.
+async fn upstream_error(resp: reqwest::Response) -> ApiError {
+    let status = resp.status().as_u16();
+    if !(400..500).contains(&status) {
+        return ApiError::upstream(StatusCode::BAD_GATEWAY);
+    }
+    let mut code = None;
+    if resp
+        .content_length()
+        .map_or(true, |n| n <= MAX_UPSTREAM_ERROR_BODY as u64)
+    {
+        if let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(5), resp.bytes()).await {
+            if bytes.len() <= MAX_UPSTREAM_ERROR_BODY {
+                code = serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| {
+                    v.pointer("/error/code")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                });
             }
         }
-        return Err(ApiError::upstream(status));
     }
-    Err(ApiError::upstream(StatusCode::BAD_GATEWAY))
+    sanitized_client_error(status, code.as_deref())
+}
+
+fn sanitized_client_error(status: u16, code: Option<&str>) -> ApiError {
+    match (status, code) {
+        (_, Some("context_length_exceeded")) | (413, _) => ApiError::bad_request(
+            "context_length_exceeded",
+            "The request exceeds the model's context length.",
+        ),
+        (404, _) | (_, Some("model_not_found")) => ApiError::new(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "model_not_found",
+            "The requested model is not available.",
+        ),
+        (429, _) => {
+            let mut e = ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "upstream_busy",
+                "The model server is busy, retry later.",
+            );
+            e.retry_after_s = Some(1);
+            e
+        }
+        (408, _) => ApiError::upstream(StatusCode::GATEWAY_TIMEOUT),
+        // Credential / routing problems between Shield and the backend are
+        // not the client's business.
+        (401 | 403 | 405 | 407, _) => ApiError::upstream(StatusCode::BAD_GATEWAY),
+        _ => ApiError::bad_request(
+            "upstream_rejected",
+            "The model server rejected the request.",
+        ),
+    }
+}
+
+/// D81: an upstream that echoes `x-request-id` must echo ours (a mismatch
+/// means a cross-wired or spoofed response).
+fn check_request_id(resp: &reqwest::Response, request_id: Uuid) -> Result<(), ApiError> {
+    match resp.headers().get("x-request-id") {
+        Some(v) if v.as_bytes() != request_id.to_string().as_bytes() => {
+            tracing::warn!(%request_id, "upstream x-request-id mismatch");
+            Err(ApiError::upstream(StatusCode::BAD_GATEWAY))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Output tokens estimated from a non-streaming response (~2 chars/token).
+fn estimate_output_tokens(v: &Value) -> u64 {
+    let chars: usize = v
+        .get("choices")
+        .and_then(Value::as_array)
+        .map(|cs| {
+            cs.iter()
+                .map(|c| {
+                    let msg = c
+                        .pointer("/message/content")
+                        .or_else(|| c.get("text"))
+                        .and_then(Value::as_str)
+                        .map_or(0, |s| s.chars().count());
+                    let tools = c
+                        .pointer("/message/tool_calls")
+                        .map_or(0, |t| t.to_string().chars().count());
+                    msg + tools
+                })
+                .sum()
+        })
+        .unwrap_or(0);
+    chars.div_ceil(2) as u64
+}
+
+fn usage_total(v: &Value) -> Option<u64> {
+    v.pointer("/usage/total_tokens").and_then(Value::as_u64)
 }
 
 async fn forward_models(
@@ -641,8 +874,9 @@ async fn forward_models(
         .send()
         .await
         .map_err(|e| map_send_error(&e))?;
+    check_request_id(&resp, request_id)?;
     if !resp.status().is_success() {
-        return upstream_error(resp).await;
+        return Err(upstream_error(resp).await);
     }
     let bytes = read_limited(resp).await?;
     let mut v: Value =
@@ -659,7 +893,6 @@ async fn forward_models(
     Ok(json_response(StatusCode::OK, &v))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn forward_generation(
     state: &AppState,
     endpoint: Endpoint,
@@ -667,10 +900,15 @@ async fn forward_generation(
     body: Bytes,
     stream: bool,
     ctx: InspectCtx,
-    guard: ActiveRequestGuard,
-    permit: tokio::sync::OwnedSemaphorePermit,
+    mut held: Held,
 ) -> Result<Response, ApiError> {
-    let resp = upstream_request(state, Method::POST, path, ctx.request_id)
+    // Upstream failures before any output: charge nothing.
+    let release = |held: &mut Held| {
+        if let Some(r) = held.reservation.take() {
+            r.release();
+        }
+    };
+    let sent = upstream_request(state, Method::POST, path, ctx.request_id)
         .header(header::CONTENT_TYPE, "application/json")
         .header(
             header::ACCEPT,
@@ -682,10 +920,21 @@ async fn forward_generation(
         )
         .body(body)
         .send()
-        .await
-        .map_err(|e| map_send_error(&e))?;
+        .await;
+    let resp = match sent {
+        Ok(r) => r,
+        Err(e) => {
+            release(&mut held);
+            return Err(map_send_error(&e));
+        }
+    };
+    if let Err(e) = check_request_id(&resp, ctx.request_id) {
+        release(&mut held);
+        return Err(e);
+    }
     if !resp.status().is_success() {
-        return upstream_error(resp).await;
+        release(&mut held);
+        return Err(upstream_error(resp).await);
     }
     let is_sse = resp
         .headers()
@@ -694,6 +943,13 @@ async fn forward_generation(
         .is_some_and(|v| v.starts_with("text/event-stream"));
 
     if stream && is_sse && endpoint.generates_text() {
+        let Held {
+            guard,
+            permit,
+            inflight,
+            reservation,
+            input_tokens,
+        } = held;
         let inspector = StreamInspector::new(
             state.clone(),
             endpoint,
@@ -702,33 +958,44 @@ async fn forward_generation(
             Some(guard),
             Some(permit),
         );
-        let body = Body::from_stream(inspector.into_body_stream());
+        // The meter settles the quota from what was actually streamed and
+        // the in-flight slot is held until the body is done.
+        let mut meter = StreamMeter::new(reservation, input_tokens);
+        let body = inspector.into_body_stream().map(move |item| {
+            let _ = &inflight;
+            if let Ok(bytes) = &item {
+                meter.observe(bytes);
+            }
+            item
+        });
         return Ok((
             StatusCode::OK,
-            [
-                (
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("text/event-stream"),
-                ),
-                (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
-            ],
-            body,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/event-stream"),
+            )],
+            Body::from_stream(body),
         )
             .into_response());
     }
     if is_sse {
         // SSE where none was requested (or for embeddings): refuse rather
         // than forwarding uninspected content.
+        release(&mut held);
         return Err(ApiError::upstream(StatusCode::BAD_GATEWAY));
     }
 
     let bytes = read_limited(resp).await?;
     let mut v: Value =
         serde_json::from_slice(&bytes).map_err(|_| ApiError::upstream(StatusCode::BAD_GATEWAY))?;
+    if let Some(r) = held.reservation.take() {
+        let actual = usage_total(&v)
+            .unwrap_or_else(|| held.input_tokens.saturating_add(estimate_output_tokens(&v)));
+        r.settle(actual);
+    }
     if endpoint.generates_text() {
         inspect_json_response(state, endpoint, &ctx, &mut v).await;
     }
-    drop(guard);
-    drop(permit);
+    drop(held);
     Ok(json_response(StatusCode::OK, &v))
 }
