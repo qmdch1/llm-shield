@@ -2153,6 +2153,19 @@ dependencies = [
 [[package]]
 name = "shield-egress"
 version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "httparse",
+ "ipnet",
+ "shield-config",
+ "shield-core",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "uuid",
+]
 
 [[package]]
 name = "shield-guard"

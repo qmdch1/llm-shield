@@ -125,8 +125,9 @@ pub struct DnsGuardConfig {
     /// Labels shorter than this are never flagged by the entropy check.
     #[serde(default = "d_entropy_min_len")]
     pub entropy_min_len: usize,
-    /// Shannon entropy (bits per character) at or above which a label is
-    /// treated as encoded data.
+    /// Shannon entropy (bits per character) at or above which a label of 20+
+    /// characters is treated as encoded data. Hex runs (16+ chars) and labels
+    /// that alternate letters and digits are flagged regardless.
     #[serde(default = "d_max_entropy")]
     pub max_entropy: f64,
 }
@@ -149,7 +150,7 @@ fn d_entropy_min_len() -> usize {
     12
 }
 fn d_max_entropy() -> f64 {
-    3.5
+    4.0
 }
 fn d_true() -> bool {
     true

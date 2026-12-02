@@ -29,4 +29,4 @@ egress:
     max_label_len: 50
     entropy_check: true            # flag encoded labels under *.suffix entries
     entropy_min_len: 12
-    max_entropy: 3.5
+    max_entropy: 4.0

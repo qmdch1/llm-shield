@@ -7,3 +7,16 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+shield-core.workspace = true
+shield-config.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+ipnet.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+httparse = "1.10"
+base64 = "0.22"
+
+[dev-dependencies]
+tokio-rustls.workspace = true
