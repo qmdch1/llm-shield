@@ -28,13 +28,14 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 use shield_core::{
     severity_for, Action, Category, EventKind, Finding, InspectCtx, InspectorChain,
-    ResponseInspectorFactory, SecurityEvent, Stage,
+    ResponseInspectorFactory, SecurityEvent, Severity, Stage,
 };
 
 use crate::error::RESPONSE_BLOCKED_MESSAGE;
 use crate::moderation::Moderation;
 use crate::request::Endpoint;
 use crate::state::AppState;
+use crate::toolguard::{self, ToolPolicy};
 
 /// Upper bound for an accumulated identifier field (tool name / call id).
 const MAX_IDENT_BYTES: usize = 4096;
@@ -304,7 +305,6 @@ impl ChoiceState {
     }
 
     /// Flushes one field (no-op when it was never fed or already finished).
-    #[allow(dead_code)] // used by the tool-call guard
     pub fn finish_field(
         &mut self,
         key: FieldKey,
@@ -508,9 +508,15 @@ pub(crate) struct ResponseTracker {
     pub findings: Vec<Finding>,
     pub blocked: bool,
     published: bool,
+    /// Minimum severity of the response event (e.g. a decoy tool call).
+    severity_floor: Severity,
 }
 
 impl ResponseTracker {
+    pub fn raise_severity(&mut self, s: Severity) {
+        self.severity_floor = self.severity_floor.max(s);
+    }
+
     /// Builds the response event once (if anything was found). `redacted`
     /// tells whether any inspected text was rewritten.
     pub fn take_event(&mut self, ctx: &InspectCtx, redacted: bool) -> Option<SecurityEvent> {
@@ -540,7 +546,7 @@ impl ResponseTracker {
             .into_iter()
             .map(|f| f.with_stage(ctx.stage))
             .collect();
-        let severity = severity_for(&findings, &action);
+        let severity = severity_for(&findings, &action).max(self.severity_floor);
         Some(
             SecurityEvent::new(kind, ctx.source.clone(), ctx.stage, action)
                 .with_severity(severity)
@@ -645,6 +651,7 @@ pub(crate) async fn inspect_json_response(
     let factories = &state.registry().response_inspectors;
     let ctx = ctx.with_stage(Stage::ResponseFinal);
     let moderation = Moderation::for_request(state, &ctx);
+    let tool_policy = ToolPolicy::new(&state.config().tool_guard, &ctx);
     let mut tracker = ResponseTracker::default();
     let mut redacted = false;
 
@@ -697,6 +704,11 @@ pub(crate) async fn inspect_json_response(
                 };
                 redacted |= st.redacted();
             }
+        }
+        if let (Ok(()), Some(p), Some(Value::Object(m))) = (&res, &tool_policy, c.get("message")) {
+            let mut v = Vec::new();
+            p.check_message(m, &mut v);
+            res = toolguard::apply(v, ctx.shadow, &mut tracker);
         }
         if res.is_err() {
             tracker.blocked = true;

@@ -17,6 +17,7 @@ use crate::response::{
     FieldKey, IdentKey, ResponseTracker, TEXT_FIELDS,
 };
 use crate::state::AppState;
+use crate::toolguard::{self, CallKey, StreamCalls, ToolPolicy};
 
 const MAX_EVENT_BYTES: usize = 1024 * 1024;
 
@@ -100,6 +101,9 @@ pub(crate) struct StreamInspector {
     moderation: Option<StreamModeration>,
     /// Finishing choice objects waiting for their final moderation.
     stash: BTreeMap<u64, Value>,
+    tool_policy: Option<ToolPolicy>,
+    /// Tool calls per choice (argument text held until complete).
+    calls: BTreeMap<u64, StreamCalls>,
     _guard: Option<ActiveRequestGuard>,
     _permit: Option<OwnedSemaphorePermit>,
 }
@@ -118,6 +122,10 @@ impl StreamInspector {
         let ctx = ctx.with_stage(Stage::ResponseChunk);
         let moderation =
             Moderation::for_request(&state, &ctx).map(|m| StreamModeration::new(m, &ctx));
+        let tool_policy = match endpoint {
+            Endpoint::Completions => None,
+            _ => ToolPolicy::new(&state.config().tool_guard, &ctx),
+        };
         Self {
             state,
             endpoint,
@@ -136,6 +144,8 @@ impl StreamInspector {
             tracker: ResponseTracker::default(),
             moderation,
             stash: BTreeMap::new(),
+            tool_policy,
+            calls: BTreeMap::new(),
             _guard: guard,
             _permit: permit,
         }
@@ -413,10 +423,26 @@ impl StreamInspector {
             self.choices.insert(index, st);
         }
         let shadow = self.shadow;
+
+        // Tool calls: names, call count and completion of earlier calls,
+        // on the raw delta.
+        if let (Some(policy), Some(Value::Object(d))) = (self.tool_policy.as_ref(), c.get("delta"))
+        {
+            let calls = self.calls.entry(index).or_default();
+            let mut v = Vec::new();
+            let completed = calls.observe(policy, d, &mut v);
+            toolguard::apply(v, shadow, &mut self.tracker)?;
+            if !completed.is_empty() {
+                let pieces = self.complete_calls(index, &completed)?;
+                if !pieces.is_empty() {
+                    self.push_choice_value(self.choice_value(index, &pieces, None));
+                }
+            }
+        }
+
         let st = self.choices.get_mut(&index).expect("inserted");
         let tracker = &mut self.tracker;
-        let passthrough = st.is_passthrough();
-        if !passthrough {
+        if !st.is_passthrough() {
             if chat {
                 if let Some(Value::Object(d)) = c.get_mut("delta") {
                     inspect_delta(st, d, shadow, tracker)?;
@@ -426,20 +452,16 @@ impl StreamInspector {
             }
         }
         let mut stripped = false;
+        if self.tool_policy.is_some() {
+            if let Some(Value::Object(d)) = c.get_mut("delta") {
+                stripped |= self.calls.entry(index).or_default().strip(d);
+            }
+        }
         if let Some(m) = self.moderation.as_mut() {
             stripped |= gate_text(m, index, c, chat);
         }
         if finished {
-            let flushed = if passthrough {
-                st.finished = true;
-                Vec::new()
-            } else {
-                st.finish_all(shadow, tracker)?
-            };
-            let flushed = match self.moderation.as_mut() {
-                Some(m) => gate_pieces(m, index, flushed),
-                None => flushed,
-            };
+            let flushed = self.finish_fields(index)?;
             if chat {
                 let d = c
                     .entry("delta")
@@ -472,6 +494,68 @@ impl StreamInspector {
         Ok(Emit::Yes)
     }
 
+    /// Completes tool calls of a choice: flushes their inspector fields,
+    /// runs the per-call checks and returns the argument text to release.
+    fn complete_calls(
+        &mut self,
+        index: u64,
+        keys: &[CallKey],
+    ) -> Result<Vec<(FieldKey, String)>, Blocked> {
+        let shadow = self.shadow;
+        let Some(policy) = self.tool_policy.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let st = self.choices.get_mut(&index).expect("exists");
+        let calls = self.calls.entry(index).or_default();
+        let mut out = Vec::new();
+        let mut v = Vec::new();
+        for k in keys {
+            if !st.is_passthrough() {
+                let tail = st.finish_field(k.field(), shadow, &mut self.tracker)?;
+                calls.hold(*k, &tail);
+            }
+            let args = calls.complete(*k, policy, &mut v);
+            if !args.is_empty() {
+                out.push((k.field(), args));
+            }
+        }
+        toolguard::apply(v, shadow, &mut self.tracker)?;
+        Ok(out)
+    }
+
+    /// Finishes a choice: flushes every inspector field, completes its tool
+    /// calls and passes the released text through the moderation gate.
+    fn finish_fields(&mut self, index: u64) -> Result<Vec<(FieldKey, String)>, Blocked> {
+        let shadow = self.shadow;
+        let st = self.choices.get_mut(&index).expect("exists");
+        let mut flushed = if st.is_passthrough() {
+            st.finished = true;
+            Vec::new()
+        } else {
+            st.finish_all(shadow, &mut self.tracker)?
+        };
+        if self.tool_policy.is_some() {
+            if let Some(calls) = self.calls.get_mut(&index) {
+                flushed.retain(|(k, t)| match CallKey::of_field(*k) {
+                    Some(ck) => {
+                        calls.hold(ck, t);
+                        false
+                    }
+                    None => true,
+                });
+                let keys = calls.incomplete();
+                // Inspector fields are already flushed: completing only
+                // runs the checks and takes the held text.
+                let released = self.complete_calls(index, &keys)?;
+                flushed.extend(released);
+            }
+        }
+        if let Some(m) = self.moderation.as_mut() {
+            flushed = gate_pieces(m, index, flushed);
+        }
+        Ok(flushed)
+    }
+
     /// Flushes held-back text of choices that did not finish yet and starts
     /// their final moderation.
     fn flush_all(&mut self) {
@@ -480,31 +564,19 @@ impl StreamInspector {
         }
         let indices: Vec<u64> = self.choices.keys().copied().collect();
         for index in indices {
-            let shadow = self.shadow;
-            let st = self.choices.get_mut(&index).expect("exists");
-            if st.finished {
+            if self.choices.get(&index).is_some_and(|st| st.finished) {
                 continue;
             }
-            let flushed = if st.is_passthrough() {
-                st.finished = true;
-                Vec::new()
-            } else {
-                match st.finish_all(shadow, &mut self.tracker) {
-                    Ok(f) => f,
-                    Err(Blocked) => {
-                        self.block_now(index);
-                        return;
-                    }
+            let flushed = match self.finish_fields(index) {
+                Ok(f) => f,
+                Err(Blocked) => {
+                    self.block_now(index);
+                    return;
                 }
             };
-            let flushed = match self.moderation.as_mut() {
-                Some(m) => {
-                    let f = gate_pieces(m, index, flushed);
-                    m.begin_final(index);
-                    f
-                }
-                None => flushed,
-            };
+            if let Some(m) = self.moderation.as_mut() {
+                m.begin_final(index);
+            }
             if !flushed.is_empty() {
                 self.push_choice_value(self.choice_value(index, &flushed, None));
             }
