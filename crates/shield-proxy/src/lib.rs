@@ -30,6 +30,7 @@ mod state;
 #[allow(dead_code)]
 mod stream_shape;
 pub mod strict_json;
+mod tenant;
 pub mod tls;
 mod toolguard;
 

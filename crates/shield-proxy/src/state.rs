@@ -13,6 +13,7 @@ use crate::integrity::{parse_prompts, IntegrityShared, ProbeDeps, DEFAULT_PROMPT
 use crate::quota::QuotaTracker;
 use crate::ratelimit::{Counter, RateLimits};
 use crate::request::Endpoint;
+use crate::tenant::CacheSalter;
 
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
@@ -47,6 +48,8 @@ pub(crate) struct Inner {
     pub quota: Arc<QuotaTracker>,
     /// Refusal-integrity probe state (D120).
     pub integrity: Arc<IntegrityShared>,
+    /// Prefix-cache salt derivation (D112).
+    pub cache_salt: CacheSalter,
 }
 
 impl AppState {
@@ -96,6 +99,10 @@ impl AppState {
                 inflight,
                 quota: QuotaTracker::new(),
                 integrity,
+                cache_salt: CacheSalter::new(
+                    config.upstream.cache_isolation,
+                    config.upstream.cache_salt_secret.as_deref(),
+                ),
                 client,
                 registry,
                 config,

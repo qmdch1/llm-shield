@@ -218,6 +218,33 @@ pub struct UpstreamConfig {
     /// client's credential is never forwarded.
     #[serde(default)]
     pub api_key: Option<String>,
+    /// Tenant prefix-cache isolation (D112). When not `off`, Shield sets
+    /// the vLLM `cache_salt` request field to
+    /// `hex(HMAC-SHA256(cache_salt_secret, principal))[..32]`, so only
+    /// requests of the same principal can reuse each other's cached KV
+    /// blocks (prefix-cache timing side channel). vLLM (V1 engine) only:
+    /// other backends may reject or ignore the field.
+    #[serde(default)]
+    pub cache_isolation: CacheIsolation,
+    /// HMAC key for `cache_isolation`, at least 16 bytes (e.g.
+    /// `${SHIELD_CACHE_SALT_SECRET}`). When unset a random key is generated at startup, so
+    /// salts change on restart and differ between Shield replicas.
+    #[serde(default, skip_serializing)]
+    pub cache_salt_secret: Option<String>,
+}
+
+/// Prefix-cache isolation granularity (`upstream.cache_isolation`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheIsolation {
+    /// No salt is set (requests of all tenants share the prefix cache).
+    #[default]
+    Off,
+    /// One cache domain per API key (anonymous requests: per client IP).
+    PerKey,
+    /// One cache domain per (API key, signed end user); requests without a
+    /// user fall back to `per_key`.
+    PerUser,
 }
 
 fn d_upstream_timeout() -> u64 {

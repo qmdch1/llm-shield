@@ -434,7 +434,7 @@ async fn handle_inner(
         Some(k) => Limits::from_config(&cfg.inbound).tighten(k.max_tokens_cap, k.max_n),
         None => Limits::from_config(&cfg.inbound),
     };
-    let prepared = match prepare_with(endpoint, parsed, &cfg.inbound, limits) {
+    let mut prepared = match prepare_with(endpoint, parsed, &cfg.inbound, limits) {
         Ok(p) => p,
         Err(rej) => {
             let severity = if rej.strike {
@@ -641,6 +641,15 @@ async fn handle_inner(
 
     // 11. Forward.
     let request_tools = crate::toolguard::request_tools(&prepared.body);
+    // Prefix-cache isolation (D112): the salt always comes from Shield
+    // (client values were rejected/stripped as a server-owned field).
+    if endpoint.generates_text() {
+        if let Some(salt) = state.inner.cache_salt.salt(&source) {
+            prepared
+                .body
+                .insert(crate::tenant::CACHE_SALT_FIELD.into(), Value::String(salt));
+        }
+    }
     let body = Bytes::from(
         serde_json::to_vec(&Value::Object(prepared.body)).map_err(|_| ApiError::internal())?,
     );

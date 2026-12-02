@@ -1,0 +1,18 @@
+# Snippets for the request-side hardening keys (merged into
+# config/shield.example.yaml by hand; each block lives under the named
+# top-level section).
+
+upstream:
+  # D112 tenant prefix-cache isolation (vLLM V1 engine only). When not
+  # `off`, Shield sets the vLLM `cache_salt` request field to
+  #   hex(HMAC-SHA256(cache_salt_secret, principal))[..32]
+  # so only requests of the same principal share prefix-cache entries
+  # (closes the cache-hit timing side channel between tenants).
+  #   off      - no salt (default)
+  #   per_key  - one cache domain per API key (anonymous: per client IP)
+  #   per_user - per (API key, signed X-Shield-User); no user -> per_key
+  # `cache_salt` is a server-owned field, so clients cannot set it.
+  cache_isolation: off
+  # >= 16 bytes. Unset = random key at startup (salts change on restart
+  # and differ between replicas, lowering the cache hit rate across them).
+  cache_salt_secret: ${SHIELD_CACHE_SALT_SECRET}

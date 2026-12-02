@@ -21,6 +21,14 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     if cfg.upstream.timeout_s == 0 {
         e.push("upstream.timeout_s must be > 0".into());
     }
+    if cfg
+        .upstream
+        .cache_salt_secret
+        .as_ref()
+        .is_some_and(|s| s.len() < 16)
+    {
+        e.push("upstream.cache_salt_secret must be at least 16 bytes".into());
+    }
 
     // tls
     if let Some(tls) = &cfg.tls {
@@ -220,6 +228,20 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
              prefer reject or replace"
                 .into(),
         );
+    }
+    if cfg.upstream.cache_isolation != CacheIsolation::Off {
+        w.push(
+            "upstream.cache_isolation sets the vLLM-specific `cache_salt` field; other \
+             backends may reject or ignore it"
+                .into(),
+        );
+        if cfg.upstream.cache_salt_secret.is_none() {
+            w.push(
+                "upstream.cache_salt_secret is not set: a random key is generated at startup, \
+                 so cache salts change on restart and differ between replicas"
+                    .into(),
+            );
+        }
     }
     if let Some(admin) = cfg.listen.admin {
         if !admin.ip().is_loopback() {
