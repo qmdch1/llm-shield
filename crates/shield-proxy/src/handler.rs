@@ -33,13 +33,14 @@ use uuid::Uuid;
 use crate::auth::AuthOutcome;
 use crate::client_ip::{is_trusted, resolve_source};
 use crate::error::ApiError;
-use crate::pipeline::run_inbound;
+use crate::pipeline::{inbound_text_only, run_inbound};
 use crate::quota::{Reservation, StreamMeter};
 use crate::ratelimit::CounterGuard;
 use crate::request::{prepare_with, Endpoint, Limits};
 use crate::response::inspect_json_response;
 use crate::sse::StreamInspector;
 use crate::state::AppState;
+use shield_config::InboundAction;
 
 /// Upstream non-streaming responses larger than this are rejected.
 const MAX_UPSTREAM_BODY: usize = 32 * 1024 * 1024;
@@ -587,7 +588,9 @@ async fn handle_inner(
     // Request-side tool hygiene (D55, D89, D90): blocking findings join the
     // detector findings below, alert-only findings go into an alert event.
     let tool_guard = &cfg.tool_guard;
-    let hygiene = if endpoint == Endpoint::ChatCompletions && tool_guard.enabled {
+    let inbound_action = cfg.inbound.action;
+    let inbound_on = inbound_action != InboundAction::Off;
+    let hygiene = if inbound_on && endpoint == Endpoint::ChatCompletions && tool_guard.enabled {
         crate::tool_hygiene::check(
             tool_guard,
             &prepared.body,
@@ -598,8 +601,10 @@ async fn handle_inner(
         Default::default()
     };
 
-    // 9. Inbound detectors -> policy.
-    let shadow = state.shadow();
+    // 9. Inbound detectors -> policy. `inbound.action: alert` makes the
+    // inbound verdict shadow-only; `off` skips detectors and policy.
+    let response_shadow = state.shadow();
+    let shadow = response_shadow || inbound_action == InboundAction::Alert;
     let mut ictx = InspectCtx::new(
         request_id,
         source.clone(),
@@ -609,7 +614,11 @@ async fn handle_inner(
     ictx.model = prepared.model.clone();
     ictx.shadow = shadow;
     let timeout = Duration::from_millis(cfg.inbound.detector_timeout_ms);
-    let result = run_inbound(state.registry(), &ictx, &prepared.segments, timeout).await;
+    let result = if inbound_on {
+        run_inbound(state.registry(), &ictx, &prepared.segments, timeout).await
+    } else {
+        inbound_text_only(state.registry(), &prepared.segments)
+    };
     let mut findings = result.findings;
 
     if !result.failures.is_empty() {
@@ -657,7 +666,11 @@ async fn handle_inner(
 
     findings.extend(hygiene.block);
     let tool_alerts = hygiene.alert;
-    let mut action = state.registry().policy.decide(&ictx, &findings);
+    let mut action = if inbound_on {
+        state.registry().policy.decide(&ictx, &findings)
+    } else {
+        Action::Allow
+    };
     if state.fail_closed() && !result.failures.is_empty() && !action.is_blocking() {
         action = Action::Block {
             reason: "detector_failure".into(),
@@ -759,6 +772,8 @@ async fn handle_inner(
         .map_err(|_| ApiError::internal())?;
     drop(prepared.body);
     let mut rctx = ictx.clone();
+    // The response side follows the global mode, not the inbound action.
+    rctx.shadow = response_shadow;
     rctx.prompt_text = Some(result.prompt_text.into());
     rctx.tools = request_tools;
     // Leakage checks compare the output with the prompt the operator

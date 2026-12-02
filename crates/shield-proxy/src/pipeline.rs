@@ -69,6 +69,29 @@ fn is_system_role(role: Option<&str>) -> bool {
     matches!(role, Some("system") | Some("developer"))
 }
 
+/// Prompt / system text for response correlation without running any
+/// detector (`inbound.action: off`).
+pub fn inbound_text_only(registry: &Registry, segments: &[Segment]) -> InboundResult {
+    let mut result = InboundResult::default();
+    for seg in segments {
+        if is_system_role(seg.role.as_deref()) {
+            if !result.system_text.is_empty() {
+                result.system_text.push('\n');
+            }
+            result.system_text.push_str(&seg.text);
+        }
+        if seg.stage == Stage::RequestPrompt {
+            if !result.prompt_text.is_empty() {
+                result.prompt_text.push('\n');
+            }
+            result
+                .prompt_text
+                .push_str(&registry.normalizer.normalize(&seg.text).primary);
+        }
+    }
+    result
+}
+
 pub async fn run_inbound(
     registry: &Registry,
     base: &InspectCtx,
