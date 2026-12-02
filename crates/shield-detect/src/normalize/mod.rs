@@ -363,7 +363,9 @@ fn fold(primary: &str) -> String {
     // Leetspeak: digits anywhere in a token, symbols only between letters.
     let mut res = String::with_capacity(out.len());
     for (tok, is_sep) in tokens(&out) {
-        if is_sep {
+        // Tokens without any leetspeak character are kept as they are
+        // (the common case; skips the per-char pass below).
+        if is_sep || !tok.bytes().any(|b| leet(b as char).is_some()) {
             res.push_str(tok);
             continue;
         }

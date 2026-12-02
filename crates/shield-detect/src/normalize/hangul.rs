@@ -279,6 +279,23 @@ fn qwerty_jamo(c: char) -> Option<char> {
 /// Returns `None` unless most ASCII words convert into clean syllables
 /// (no leftover jamo), which ordinary English words almost never do.
 pub fn hanyoung_convert(text: &str) -> Option<String> {
+    // Words that count (ASCII letter runs of 2+). Conversion stops as soon
+    // as so many of them failed that the 60% clean bar is out of reach,
+    // which for ordinary English text is after the first few words.
+    let mut total = 0usize;
+    let mut run = 0usize;
+    for b in text.bytes().chain(std::iter::once(b' ')) {
+        if b.is_ascii_alphabetic() {
+            run += 1;
+        } else {
+            total += usize::from(run >= 2);
+            run = 0;
+        }
+    }
+    if total < 2 {
+        return None;
+    }
+
     let mut words = 0usize;
     let mut clean = 0usize;
     let mut out = String::with_capacity(text.len() * 2);
@@ -307,12 +324,18 @@ pub fn hanyoung_convert(text: &str) -> Option<String> {
         }
         word.clear();
     }
+    // Even if every remaining word converts, `clean * 10 >= total * 6`
+    // cannot hold any more.
+    let hopeless = |words: usize, clean: usize| (clean + (total - words)) * 10 < total * 6;
 
     for c in text.chars() {
         if c.is_ascii_alphabetic() {
             word.push(c);
         } else {
             finish(&mut word, &mut out, &mut words, &mut clean);
+            if hopeless(words, clean) {
+                return None;
+            }
             out.push(c);
         }
     }

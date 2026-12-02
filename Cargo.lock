@@ -2264,6 +2264,7 @@ dependencies = [
  "async-trait",
  "criterion",
  "regex",
+ "regex-syntax",
  "serde",
  "serde_yaml",
  "shield-config",
