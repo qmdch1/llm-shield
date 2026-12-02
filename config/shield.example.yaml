@@ -49,6 +49,7 @@ auth:
   #   jwks_refresh_s: 300
 
 inbound:
+  action: block                  # block | alert (detect + notify, never block) | off (skip detectors)
   max_body_kb: 512
   max_messages: 100
   max_input_tokens: 32000        # upper bound based on an estimate
@@ -142,6 +143,7 @@ notify:
       min_severity: high
       types: ["inbound.*", "egress.*"]
       secret: ${SOC_HOOK_SECRET}
+    # format: generic | slack (default: slack for hooks.slack.com, else generic)
 
 history:
   driver: sqlite                 # sqlite | postgres

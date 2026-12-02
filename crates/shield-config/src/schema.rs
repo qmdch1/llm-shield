@@ -464,6 +464,12 @@ fn d_all_models() -> Vec<String> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InboundConfig {
+    /// What inbound attack detection does with its verdict:
+    /// `block` (default) enforces it, `alert` records/notifies without
+    /// blocking (inbound only; responses keep the global `mode`), `off`
+    /// skips the inbound detectors and policy (gate checks still run).
+    #[serde(default)]
+    pub action: InboundAction,
     #[serde(default = "d_max_body_kb")]
     pub max_body_kb: usize,
     #[serde(default = "d_max_messages")]
@@ -576,6 +582,19 @@ pub fn field_matches(patterns: &[String], field: &str) -> bool {
         Some(prefix) => field.starts_with(prefix),
         None => p == field,
     })
+}
+
+/// `inbound.action`: how inbound attack detection is applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboundAction {
+    /// Detect and block per the policy (subject to the global `mode`).
+    #[default]
+    Block,
+    /// Detect, record and notify, never block (inbound shadow).
+    Alert,
+    /// Inbound detectors and policy are skipped.
+    Off,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1044,6 +1063,51 @@ pub struct NotifyTarget {
     pub types: Vec<String>,
     #[serde(default)]
     pub secret: Option<String>,
+    /// Payload format. Default: `slack` for `hooks.slack.com` URLs,
+    /// otherwise `generic` (the Shield event JSON).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<NotifyFormat>,
+}
+
+impl NotifyTarget {
+    /// Configured format, or the one implied by the URL host.
+    pub fn effective_format(&self) -> NotifyFormat {
+        self.format
+            .unwrap_or_else(|| NotifyFormat::for_url(&self.url))
+    }
+}
+
+/// Webhook payload format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifyFormat {
+    /// Shield event JSON (docs/04).
+    #[default]
+    Generic,
+    /// Slack incoming-webhook JSON: `{"text": "..."}`.
+    Slack,
+}
+
+impl NotifyFormat {
+    /// `slack` for `hooks.slack.com` URLs, otherwise `generic`.
+    pub fn for_url(url: &str) -> Self {
+        let host = url
+            .split_once("://")
+            .map_or(url, |(_, r)| r)
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("");
+        let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+        let host = host.split(':').next().unwrap_or("");
+        if host
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case("hooks.slack.com")
+        {
+            Self::Slack
+        } else {
+            Self::Generic
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

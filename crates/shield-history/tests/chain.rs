@@ -233,6 +233,7 @@ async fn checkpoint_is_verified_and_queued_for_webhooks() {
             min_severity: Some(Severity::Critical),
             types: vec![],
             secret: None,
+            format: None,
         }])
         .await
         .unwrap();

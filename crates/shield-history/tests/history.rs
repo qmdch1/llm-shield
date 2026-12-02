@@ -163,12 +163,14 @@ async fn outbox_rows_created_for_matching_targets() {
                 min_severity: None,
                 types: vec![],
                 secret: Some("s3cret".into()),
+                format: None,
             },
             NotifyTarget {
                 url: "https://egress.example/hook".into(),
                 min_severity: Some(Severity::Critical),
                 types: vec!["egress.*".into()],
                 secret: None,
+                format: None,
             },
         ])
         .await

@@ -290,3 +290,54 @@ fn jwt_config_validation() {
     .unwrap_err();
     assert!(matches!(err, ConfigError::Invalid(_)));
 }
+
+#[test]
+fn inbound_action_and_notify_format() {
+    let base = "upstream: { url: \"http://127.0.0.1:8000\" }\nauth: { required: false }\n";
+    let cfg = Config::from_yaml_str_with(base, |_| None).unwrap();
+    assert_eq!(cfg.inbound.action, InboundAction::Block);
+    for (v, want) in [
+        ("block", InboundAction::Block),
+        ("alert", InboundAction::Alert),
+        ("off", InboundAction::Off),
+    ] {
+        let cfg =
+            Config::from_yaml_str_with(&format!("{base}inbound: {{ action: {v} }}\n"), |_| None)
+                .unwrap();
+        assert_eq!(cfg.inbound.action, want);
+    }
+    assert!(
+        Config::from_yaml_str_with(&format!("{base}inbound: {{ action: maybe }}\n"), |_| None)
+            .is_err()
+    );
+
+    let cfg = Config::from_yaml_str_with(
+        &format!(
+            "{base}notify:\n  targets:\n    - url: https://hooks.slack.com/services/T/B/x\n    - url: https://hook.example/a\n    - url: https://hook.example/b\n      format: slack\n"
+        ),
+        |_| None,
+    )
+    .unwrap();
+    let f: Vec<_> = cfg
+        .notify
+        .targets
+        .iter()
+        .map(|t| t.effective_format())
+        .collect();
+    assert_eq!(
+        f,
+        [
+            NotifyFormat::Slack,
+            NotifyFormat::Generic,
+            NotifyFormat::Slack
+        ]
+    );
+    assert_eq!(
+        NotifyFormat::for_url("https://HOOKS.slack.com:443/x"),
+        NotifyFormat::Slack
+    );
+    assert_eq!(
+        NotifyFormat::for_url("https://hooks.slack.com.evil.example/x"),
+        NotifyFormat::Generic
+    );
+}
