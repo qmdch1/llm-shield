@@ -875,6 +875,7 @@ async fn handle_inner(
             inflight,
             reservation,
             input_tokens: prepared.input_tokens,
+            client_usage: prepared.client_usage,
         },
     )
     .await
@@ -896,6 +897,8 @@ struct Held {
     inflight: CounterGuard,
     reservation: Option<Reservation>,
     input_tokens: u64,
+    /// The client asked for the stream usage chunk (ING-5).
+    client_usage: bool,
 }
 
 /// Resolves the signed end-user id (`X-Shield-User`). The header is
@@ -1181,7 +1184,11 @@ async fn forward_generation(
             inflight,
             reservation,
             input_tokens,
+            client_usage,
         } = held;
+        // The meter settles the quota from the upstream chunks (ING-5) and
+        // the in-flight slot is held until the body is done.
+        let meter = StreamMeter::new(reservation, input_tokens);
         let inspector = StreamInspector::new(
             state.clone(),
             endpoint,
@@ -1189,15 +1196,10 @@ async fn forward_generation(
             ctx,
             Some(guard),
             Some(permit),
-        );
-        // The meter settles the quota from what was actually streamed and
-        // the in-flight slot is held until the body is done.
-        let mut meter = StreamMeter::new(reservation, input_tokens);
+        )
+        .with_meter(meter, client_usage);
         let body = inspector.into_body_stream().map(move |item| {
             let _ = &inflight;
-            if let Ok(bytes) = &item {
-                meter.observe(bytes);
-            }
             item
         });
         return Ok((

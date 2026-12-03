@@ -200,6 +200,10 @@ pub struct Prepared {
     pub max_output_tokens: u64,
     /// Server-owned fields removed under `server_owned_action: strip`.
     pub stripped_server_fields: Vec<String>,
+    /// Streaming request whose client asked for the usage chunk
+    /// (`stream_options.include_usage: true`). Shield always requests it
+    /// upstream for quota accounting and strips it otherwise (ING-5).
+    pub client_usage: bool,
     /// `body` differs from the client's JSON other than by the top-level
     /// fields added with [`Prepared::add_field`] (fields stripped or
     /// clamped, system prompt replaced, nested changes). Callers that
@@ -438,6 +442,7 @@ pub fn prepare_with(
     }
 
     let mut max_output_tokens = 0;
+    let mut client_usage = false;
     if endpoint.generates_text() {
         let (budget, changed, insert) = apply_generation_limits(&mut body, limits)?;
         max_output_tokens = budget;
@@ -447,6 +452,9 @@ pub fn prepare_with(
             add_field(&mut body, &mut added, &mut modified, "max_tokens", cap);
         }
         validate_common_generation(&mut body, cfg)?;
+        if stream {
+            client_usage = force_stream_usage(&mut body, &mut added, &mut modified);
+        }
     }
 
     let mut ex = Extract::default();
@@ -488,9 +496,31 @@ pub fn prepare_with(
         input_tokens: input_tokens as u64,
         max_output_tokens,
         stripped_server_fields,
+        client_usage,
         modified,
         added,
     })
+}
+
+/// Sets `stream_options.include_usage: true` so the upstream always ends a
+/// stream with its token usage (quota settlement, ING-5). Returns whether
+/// the client had asked for it itself.
+fn force_stream_usage(
+    body: &mut Map<String, Value>,
+    added: &mut Vec<String>,
+    modified: &mut bool,
+) -> bool {
+    if let Some(Value::Object(o)) = body.get_mut("stream_options") {
+        let asked = o.get("include_usage") == Some(&Value::Bool(true));
+        if !asked {
+            o.insert("include_usage".into(), Value::Bool(true));
+            *modified = true;
+        }
+        return asked;
+    }
+    let opts = serde_json::json!({ "include_usage": true });
+    add_field(body, added, modified, "stream_options", opts);
+    false
 }
 
 /// Clamps `max_tokens`, checks `n` / `best_of`. Returns the generation
@@ -1480,6 +1510,35 @@ mod tests {
         assert!(!p.modified);
         p.add_field("user", json!("x"));
         assert!(p.modified);
+    }
+
+    #[test]
+    fn stream_usage_is_always_requested_upstream() {
+        let base = json!({"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true});
+        let p = prepare(Endpoint::ChatCompletions, base.clone(), &cfg()).unwrap();
+        assert_eq!(p.body["stream_options"]["include_usage"], true);
+        assert!(!p.client_usage);
+        assert!(!p.modified, "added field is spliced");
+        let mut b = base.clone();
+        b["stream_options"] = json!({"include_usage": false});
+        let p = prepare(Endpoint::ChatCompletions, b, &cfg()).unwrap();
+        assert_eq!(p.body["stream_options"]["include_usage"], true);
+        assert!(!p.client_usage);
+        assert!(p.modified);
+        let mut b = base;
+        b["stream_options"] = json!({"include_usage": true});
+        assert!(
+            prepare(Endpoint::ChatCompletions, b, &cfg())
+                .unwrap()
+                .client_usage
+        );
+        let p = prepare(
+            Endpoint::ChatCompletions,
+            json!({"model":"m","messages":[{"role":"user","content":"hi"}]}),
+            &cfg(),
+        )
+        .unwrap();
+        assert!(!p.body.contains_key("stream_options"));
     }
 
     #[test]

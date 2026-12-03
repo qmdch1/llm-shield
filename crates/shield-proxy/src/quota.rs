@@ -113,64 +113,59 @@ impl Drop for Reservation {
     }
 }
 
-/// Settles a streaming request's reservation from the SSE frames sent to
-/// the client: `usage.total_tokens` when the stream carries it, otherwise
-/// the input estimate plus ~2 output chars per token.
+/// Settles a streaming request's reservation from the upstream SSE chunks
+/// (ING-5). Shield always asks the upstream for a usage chunk
+/// (`stream_options.include_usage`), whatever the client asked, so the
+/// charge is the upstream `usage.total_tokens`. When the stream ends
+/// without one (upstream ignored the option, stream cut short, client
+/// disconnected) the full reservation is charged, or more if the output
+/// seen so far (every string in `delta` / `text`, ~2 chars per token)
+/// already exceeds it.
 pub struct StreamMeter {
     reservation: Option<Reservation>,
     input_tokens: u64,
-    line: Vec<u8>,
     out_chars: u64,
     usage: Option<u64>,
 }
 
-/// Longest SSE line the meter buffers; longer lines are skipped.
-const MAX_LINE: usize = 1 << 20;
+/// Characters of every string value under `v` (keys excluded).
+fn string_chars(v: &serde_json::Value) -> u64 {
+    match v {
+        serde_json::Value::String(s) => s.chars().count() as u64,
+        serde_json::Value::Array(a) => a.iter().map(string_chars).sum(),
+        serde_json::Value::Object(o) => o.values().map(string_chars).sum(),
+        _ => 0,
+    }
+}
 
 impl StreamMeter {
     pub fn new(reservation: Option<Reservation>, input_tokens: u64) -> Self {
         Self {
             reservation,
             input_tokens,
-            line: Vec::new(),
             out_chars: 0,
             usage: None,
         }
     }
 
-    pub fn observe(&mut self, bytes: &[u8]) {
+    /// Accounts one parsed upstream chunk (before any sanitizing).
+    pub fn observe_chunk(&mut self, chunk: &serde_json::Map<String, serde_json::Value>) {
         if self.reservation.is_none() {
             return;
         }
-        for &b in bytes {
-            if b == b'\n' {
-                let line = std::mem::take(&mut self.line);
-                self.line_done(&line);
-            } else if self.line.len() < MAX_LINE {
-                self.line.push(b);
-            }
-        }
-    }
-
-    fn line_done(&mut self, line: &[u8]) {
-        let Some(data) = line.strip_prefix(b"data:") else {
-            return;
-        };
-        let Ok(v) = serde_json::from_slice::<serde_json::Value>(data.trim_ascii()) else {
-            return;
-        };
-        if let Some(t) = v.pointer("/usage/total_tokens").and_then(|t| t.as_u64()) {
+        if let Some(t) = chunk
+            .get("usage")
+            .and_then(|u| u.get("total_tokens"))
+            .and_then(serde_json::Value::as_u64)
+        {
             self.usage = Some(t);
         }
-        if let Some(choices) = v.get("choices").and_then(|c| c.as_array()) {
+        if let Some(choices) = chunk.get("choices").and_then(|c| c.as_array()) {
             for c in choices {
-                for p in ["/delta/content", "/text", "/delta/reasoning_content"] {
-                    if let Some(s) = c.pointer(p).and_then(|s| s.as_str()) {
-                        self.out_chars += s.chars().count() as u64;
+                for k in ["delta", "text", "message"] {
+                    if let Some(v) = c.get(k) {
+                        self.out_chars = self.out_chars.saturating_add(string_chars(v));
                     }
-                }
-                if let Some(t) = c.pointer("/delta/tool_calls") {
-                    self.out_chars += t.to_string().len() as u64;
                 }
             }
         }
@@ -180,9 +175,10 @@ impl StreamMeter {
 impl Drop for StreamMeter {
     fn drop(&mut self) {
         if let Some(r) = self.reservation.take() {
-            let actual = self
-                .usage
-                .unwrap_or_else(|| self.input_tokens + self.out_chars.div_ceil(2));
+            let actual = self.usage.unwrap_or_else(|| {
+                r.amount
+                    .max(self.input_tokens.saturating_add(self.out_chars.div_ceil(2)))
+            });
             r.settle(actual);
         }
     }
@@ -207,17 +203,48 @@ mod tests {
         assert!(q.reserve("other", 100, 100).is_some());
     }
 
+    fn chunk(v: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        v.as_object().unwrap().clone()
+    }
+
     #[test]
-    fn stream_meter_settles() {
+    fn stream_meter_settles_with_usage() {
         let q = QuotaTracker::new();
-        let mut m = StreamMeter::new(q.reserve("k", 1000, 10_000), 10);
-        m.observe(b"data: {\"choices\":[{\"delta\":{\"content\":\"abcd\"}}]}\n\nda");
-        m.observe(b"ta: {\"choices\":[{\"delta\":{\"content\":\"ef\"}}]}\n\ndata: [DONE]\n\n");
-        drop(m);
-        assert_eq!(q.used("k"), 13);
         let mut m = StreamMeter::new(q.reserve("u", 1000, 10_000), 10);
-        m.observe(b"data: {\"choices\":[],\"usage\":{\"total_tokens\":77}}\n\n");
+        m.observe_chunk(&chunk(
+            serde_json::json!({"choices":[{"delta":{"content":"abcd"}}]}),
+        ));
+        m.observe_chunk(&chunk(
+            serde_json::json!({"choices":[],"usage":{"total_tokens":77}}),
+        ));
         drop(m);
         assert_eq!(q.used("u"), 77);
+    }
+
+    /// ING-5: without a usage chunk the full reservation is charged, not a
+    /// chars/2 estimate of the fields the meter happened to know.
+    #[test]
+    fn stream_meter_without_usage_charges_full_reservation() {
+        let q = QuotaTracker::new();
+        let mut m = StreamMeter::new(q.reserve("k", 1000, 10_000), 10);
+        m.observe_chunk(&chunk(
+            serde_json::json!({"choices":[{"delta":{"reasoning":"x".repeat(10)}}]}),
+        ));
+        drop(m);
+        assert_eq!(q.used("k"), 1000);
+    }
+
+    /// Every string field of `delta` counts (`reasoning`, unknown fields,
+    /// tool calls), so output beyond the reservation is charged.
+    #[test]
+    fn stream_meter_counts_every_delta_string() {
+        let q = QuotaTracker::new();
+        let mut m = StreamMeter::new(q.reserve("k", 100, 10_000), 10);
+        let big = "y".repeat(1000);
+        m.observe_chunk(&chunk(serde_json::json!({"choices":[
+            {"delta":{"reasoning":big,"x_custom":{"a":[big]},
+                      "tool_calls":[{"function":{"arguments":big}}]}}]})));
+        drop(m);
+        assert_eq!(q.used("k"), 10 + 1500);
     }
 }

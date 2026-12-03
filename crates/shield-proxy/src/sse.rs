@@ -13,6 +13,7 @@ use shield_core::{ActiveRequestGuard, InspectCtx, Stage};
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::moderation::{CheckResult, Moderation, StreamModeration};
+use crate::quota::StreamMeter;
 use crate::request::Endpoint;
 use crate::response::{
     drop_logprobs, sanitize_choice, sanitize_message, sanitize_top_level, Blocked, ChoiceState,
@@ -135,6 +136,11 @@ pub(crate) struct StreamInspector {
     /// Repetition loop detectors per choice (D63); empty when off.
     loops: BTreeMap<u64, LoopDetector>,
     loops_on: bool,
+    /// Quota meter fed with every upstream chunk (ING-5).
+    meter: Option<StreamMeter>,
+    /// The client asked for the usage chunk; otherwise Shield's forced
+    /// `include_usage` chunk is consumed by the meter and not forwarded.
+    client_usage: bool,
     _guard: Option<ActiveRequestGuard>,
     _permit: Option<OwnedSemaphorePermit>,
 }
@@ -185,9 +191,19 @@ impl StreamInspector {
             tool_policy,
             calls: BTreeMap::new(),
             loops: BTreeMap::new(),
+            meter: None,
+            client_usage: true,
             _guard: guard,
             _permit: permit,
         }
+    }
+
+    /// Feeds every upstream chunk to `meter`; strips `usage` from the
+    /// client stream unless `client_usage`.
+    pub(crate) fn with_meter(mut self, meter: StreamMeter, client_usage: bool) -> Self {
+        self.meter = Some(meter);
+        self.client_usage = client_usage;
+        self
     }
 
     pub(crate) fn into_body_stream(self) -> impl Stream<Item = Result<Bytes, Infallible>> + Send {
@@ -393,6 +409,19 @@ impl StreamInspector {
             tracing::debug!("dropping non-JSON SSE event from upstream");
             return;
         };
+        if let Some(m) = self.meter.as_mut() {
+            m.observe_chunk(&chunk);
+        }
+        if !self.client_usage && chunk.remove("usage").is_some_and(|u| !u.is_null()) {
+            // Shield-requested usage chunk: consumed, not forwarded.
+            let no_choices = chunk
+                .get("choices")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty);
+            if no_choices {
+                return;
+            }
+        }
         self.sanitize_chunk(&mut chunk);
         match self.coalescer.as_mut() {
             None => self.process_chunk(chunk),

@@ -274,7 +274,14 @@ async fn stream_metadata_is_shield_owned_and_stable() {
             c.to_string()
         },
     ];
-    let resp = h.chat(true).await;
+    // The usage chunk only reaches clients that ask for it (ING-5).
+    let resp = h
+        .post(
+            "/v1/chat/completions",
+            json!({"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true,
+                   "stream_options":{"include_usage":true}}),
+        )
+        .await;
     assert_eq!(resp.status(), 200);
     let text = resp.text().await.unwrap();
     assert_no_leak(&text);
