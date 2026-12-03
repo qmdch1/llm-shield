@@ -12,7 +12,8 @@
 //! 7. per-key rate limit
 //! 8. body limits, strict JSON, validation, global concurrency (after the
 //!    body), RBAC
-//! 9. tool hygiene + inbound detectors -> policy
+//! 9. cumulative principal risk (D45), tool hygiene + inbound detectors,
+//!    oracle-probing check (D75) -> policy
 //! 10. token quota reservation
 //! 11. forward upstream (cache salt, decoy tool, response inspection)
 //!
@@ -686,8 +687,26 @@ async fn handle_inner(
     );
     ictx.model = prepared.model.clone();
     ictx.shadow = shadow;
+    // Cumulative risk (D45): a tripped principal is blocked before any
+    // detector runs (in alert/shadow mode it is only recorded).
+    let risk = &state.inner.risk;
+    let risk_on = inbound_on && risk.enabled();
+    let principal = crate::tenant::principal(&source);
+    let mut risk_findings = Vec::new();
+    let mut skip_detectors = false;
+    if risk_on {
+        if let Some(score) = risk.assess(&principal, None).cumulative {
+            risk_findings.push(risk_finding(
+                crate::risk::CUMULATIVE,
+                format!("cumulative risk {score:.2}"),
+            ));
+            skip_detectors = !shadow;
+        }
+    }
     let timeout = Duration::from_millis(cfg.inbound.detector_timeout_ms);
-    let result = if inbound_on {
+    let result = if skip_detectors {
+        Default::default()
+    } else if inbound_on {
         run_inbound(
             state.registry(),
             &ictx,
@@ -745,15 +764,54 @@ async fn handle_inner(
 
     findings.extend(hygiene.block);
     let tool_alerts = hygiene.alert;
+    // Oracle probing (D75): the prompt is a variant of recently blocked ones.
+    let sketch = if risk_on {
+        risk.sketch(&result.last_user_text)
+    } else {
+        None
+    };
+    if let Some(n) = sketch
+        .as_ref()
+        .and_then(|s| risk.assess(&principal, Some(s)).oracle_matches)
+    {
+        risk_findings.push(risk_finding(
+            crate::risk::ORACLE,
+            format!("similar to {n} recently blocked prompts"),
+        ));
+    }
     let mut action = if inbound_on {
         state.registry().policy.decide(&ictx, &findings)
     } else {
         Action::Allow
     };
+    // Alert-level, non-blocking verdicts feed the cumulative score.
+    let near_miss = (!action.is_blocking())
+        .then(|| findings.iter().map(|f| f.score).fold(0.0f32, f32::max))
+        .filter(|&m| {
+            m >= cfg.inbound.thresholds.alert
+                || (m > 0.0 && matches!(action, Action::AllowWithAlert | Action::Redact(_)))
+        });
+    if let Some(first) = risk_findings.first() {
+        if !action.is_blocking() {
+            action = Action::Block {
+                reason: first.rule_id.clone(),
+            };
+        }
+        findings.extend(risk_findings);
+    }
     if state.fail_closed() && !result.failures.is_empty() && !action.is_blocking() {
         action = Action::Block {
             reason: "detector_failure".into(),
         };
+    }
+    if risk_on {
+        if action.is_blocking() {
+            risk.record_blocked(&principal, sketch);
+        } else if let Some(score) = near_miss {
+            if risk.record_alert(&principal, score) {
+                tracing::info!(principal = %principal, "cumulative risk threshold reached");
+            }
+        }
     }
     if action.is_blocking() {
         let enforced = !shadow;
@@ -883,6 +941,14 @@ async fn handle_inner(
         },
     )
     .await
+}
+
+/// A block-level finding of the risk tracker (`risk.cumulative` /
+/// `risk.oracle`).
+fn risk_finding(rule: &'static str, evidence: String) -> Finding {
+    Finding::deterministic(crate::risk::DETECTOR, rule, Category::Other(rule.into()))
+        .with_stage(Stage::RequestPrompt)
+        .with_evidence(evidence)
 }
 
 fn global_permit(state: &AppState) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {

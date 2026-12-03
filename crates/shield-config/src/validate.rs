@@ -202,6 +202,27 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     {
         e.push("inbound.thresholds must satisfy 0 <= alert <= block <= quarantine <= 1".into());
     }
+    let r = &ib.risk;
+    if r.enabled {
+        if r.window.0.is_zero() {
+            e.push("inbound.risk.window must be > 0".into());
+        }
+        if !(r.block_threshold.is_finite() && r.block_threshold > 0.0) {
+            e.push("inbound.risk.block_threshold must be > 0".into());
+        }
+        if !(r.oracle_similarity > 0.0 && r.oracle_similarity <= 1.0) {
+            e.push("inbound.risk.oracle_similarity must be in (0, 1]".into());
+        }
+        if r.oracle_min_matches == 0 || r.oracle_ring < r.oracle_min_matches {
+            e.push("inbound.risk: need 1 <= oracle_min_matches <= oracle_ring".into());
+        }
+        if r.oracle_ring > 64 {
+            e.push("inbound.risk.oracle_ring must be <= 64".into());
+        }
+        if r.max_principals == 0 {
+            e.push("inbound.risk.max_principals must be > 0".into());
+        }
+    }
     if ib.http.max_header_bytes < 8192 {
         e.push("inbound.http.max_header_bytes must be >= 8192".into());
     }

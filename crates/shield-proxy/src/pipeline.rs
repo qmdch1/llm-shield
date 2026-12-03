@@ -76,6 +76,9 @@ pub struct InboundResult {
     pub failures: Vec<(&'static str, DetectorError)>,
     /// Normalized user-visible prompt text (for response correlation).
     pub prompt_text: String,
+    /// Normalized text of the latest user message (or completion prompt):
+    /// what a prober varies between attempts (oracle detection, D75).
+    pub last_user_text: String,
     /// Raw text of client `system` / `developer` segments (for response
     /// leakage checks).
     pub system_text: String,
@@ -198,6 +201,31 @@ struct Prepared {
     jobs: Vec<Job>,
     findings: Vec<Finding>,
     prompt_text: String,
+    last_user: LastUser,
+}
+
+/// Collects the text of the highest-index user / prompt segment (content
+/// parts of one message share an index and are joined).
+#[derive(Default)]
+struct LastUser {
+    index: Option<usize>,
+    text: String,
+}
+
+impl LastUser {
+    fn push(&mut self, seg: &Segment, text: &str) {
+        if seg.stage != Stage::RequestPrompt || !matches!(seg.role.as_deref(), None | Some("user"))
+        {
+            return;
+        }
+        match self.index {
+            Some(i) if i > seg.index => return,
+            Some(i) if i == seg.index => self.text.push('\n'),
+            _ => self.text.clear(),
+        }
+        self.index = Some(seg.index);
+        self.text.push_str(text);
+    }
 }
 
 fn make_texts(normalized: shield_core::NormalizedText) -> Vec<String> {
@@ -253,6 +281,7 @@ fn prepare(normalizer: &dyn Normalizer, base: &InspectCtx, segments: &[Segment])
             }
             p.prompt_text.push_str(&normalized.primary);
         }
+        p.last_user.push(seg, &normalized.primary);
         p.jobs.push(Job {
             ctx: segment_ctx(base, seg),
             texts: make_texts(normalized),
@@ -283,6 +312,7 @@ fn prepare_raw(base: &InspectCtx, segments: &[Segment]) -> Prepared {
             }
             p.prompt_text.push_str(&seg.text);
         }
+        p.last_user.push(seg, &seg.text);
         p.jobs.push(Job {
             ctx: segment_ctx(base, seg),
             texts: vec![seg.text.clone()],
@@ -346,6 +376,7 @@ pub async fn run_inbound(
     };
     result.findings.extend(prepared.findings);
     result.prompt_text = prepared.prompt_text;
+    result.last_user_text = prepared.last_user.text;
 
     let jobs = Arc::new(prepared.jobs);
     run_pass(registry, &jobs, Cost::Cheap, timeouts.cheap, &mut result).await;
