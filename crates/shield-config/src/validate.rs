@@ -218,6 +218,14 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     if cfg.auto_block.escalation.is_empty() {
         e.push("auto_block.escalation must not be empty".into());
     }
+    for n in &cfg.auto_block.trusted_proxies {
+        if n.prefix_len() == 0 {
+            e.push(format!(
+                "auto_block.trusted_proxies must not contain {n}: every client could forge \
+                 X-Forwarded-For and choose its own client IP; list your proxies' addresses"
+            ));
+        }
+    }
 
     // notify
     for t in &cfg.notify.targets {
