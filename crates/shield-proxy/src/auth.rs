@@ -108,10 +108,14 @@ impl Authenticator {
             .filter(|t| !t.is_empty())
     }
 
-    /// Extracts `Authorization: Bearer <key>` and verifies it.
+    /// Extracts `Authorization: Bearer <key>` and verifies it. A present
+    /// but invalid (or non-Bearer) `Authorization` header always fails,
+    /// whatever `auth.required` says: only a request without credentials
+    /// can be anonymous, so a bad key never falls back to keyless access
+    /// that skips per-key RBAC (ING-4).
     pub fn authenticate(&self, headers: &HeaderMap) -> AuthOutcome {
         let Some(token) = Self::bearer(headers) else {
-            return if self.required {
+            return if self.required || headers.contains_key(axum::http::header::AUTHORIZATION) {
                 AuthOutcome::Failed
             } else {
                 AuthOutcome::Anonymous
@@ -218,6 +222,35 @@ mod tests {
         assert_eq!(a.authenticate(&hdr("Bearer nope")), AuthOutcome::Failed);
         assert_eq!(a.authenticate(&hdr("Basic ka")), AuthOutcome::Failed);
         assert_eq!(a.authenticate(&HeaderMap::new()), AuthOutcome::Failed);
+    }
+
+    /// ING-4: with `required: false`, a bad or non-Bearer credential must
+    /// not degrade to anonymous access.
+    #[test]
+    fn optional_auth_rejects_bad_credentials() {
+        let mut cfg = AuthConfig {
+            required: false,
+            ..AuthConfig::default()
+        };
+        cfg.keys.push(ApiKeyConfig {
+            id: "a".into(),
+            sha256: Some(hash_key("ka")),
+            key: None,
+            models: vec!["m".into()],
+            enabled: true,
+            expires_at: None,
+            allow_tools: None,
+            max_tokens_cap: None,
+            max_n: None,
+            daily_tokens: None,
+        });
+        let a = Authenticator::from_config(&cfg);
+        assert_eq!(a.authenticate(&HeaderMap::new()), AuthOutcome::Anonymous);
+        assert_eq!(a.authenticate(&hdr("Bearer ka")), AuthOutcome::Ok(0));
+        assert_eq!(a.authenticate(&hdr("Basic ka")), AuthOutcome::Failed);
+        assert_eq!(a.authenticate(&hdr("Basic x")), AuthOutcome::Failed);
+        assert_eq!(a.authenticate(&hdr("Bearer nope")), AuthOutcome::Failed);
+        assert_eq!(a.authenticate(&hdr("Bearer")), AuthOutcome::Failed);
     }
 
     #[test]

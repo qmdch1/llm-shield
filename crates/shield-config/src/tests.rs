@@ -355,3 +355,20 @@ fn trusted_proxies_catch_all_rejected() {
     let ok = "upstream: { url: 'http://127.0.0.1:1' }\nauth: { keys: [ { id: a, key: secret } ] }\nauto_block: { trusted_proxies: ['10.0.0.0/8'] }\n";
     Config::from_yaml_str_with(ok, |_| None).unwrap();
 }
+
+/// ING-4: optional auth with keys configured warns that RBAC is skippable.
+#[test]
+fn optional_auth_with_keys_warns() {
+    let cfg = Config::from_yaml_str_with(
+        "upstream: { url: 'http://127.0.0.1:1' }\nauth: { required: false, keys: [ { id: a, key: secret } ] }\n",
+        |_| None,
+    )
+    .unwrap();
+    assert!(cfg.warnings().iter().any(|w| w.contains("skip per-key RBAC")));
+    let cfg = Config::from_yaml_str_with(
+        "upstream: { url: 'http://127.0.0.1:1' }\nauth: { keys: [ { id: a, key: secret } ] }\n",
+        |_| None,
+    )
+    .unwrap();
+    assert!(!cfg.warnings().iter().any(|w| w.contains("skip per-key RBAC")));
+}
