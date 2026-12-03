@@ -27,7 +27,7 @@ pub mod record;
 mod store;
 mod writer;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -46,7 +46,7 @@ pub use crypto::{ChainKey, Cipher};
 pub use model::*;
 pub use record::{RowContext, GENESIS_HASH};
 pub use store::{config_target_id, normalize_event_id, HistoryStore, StoreOptions};
-pub use writer::{raw_ref_for, DigestRecord, CHECKPOINT_EVENT};
+pub use writer::{raw_ref_for, DigestRecord, CHECKPOINT_EVENT, DEGRADED_EVENT};
 
 use writer::{LogCmd, WriteCmd, Writer};
 
@@ -349,6 +349,7 @@ pub async fn start_with(
             max_connections: opts.max_connections,
             cipher,
             chain_key: Some(chain_key),
+            checkpoint_file: checkpoint_file_path(cfg, &opts),
             clock: opts.clock.clone(),
         },
     )
@@ -431,6 +432,23 @@ pub async fn start_with(
     ))
 }
 
+/// Where the latest signed checkpoint is kept outside the database: next to
+/// the chain key (`<key file>.checkpoint`); with a key derived from the
+/// raw-body key, next to the SQLite file. `None` for in-memory databases.
+fn checkpoint_file_path(cfg: &HistoryConfig, opts: &HistoryOptions) -> Option<PathBuf> {
+    let base = match &opts.chain_key_file {
+        Some(p) => p.clone(),
+        None => {
+            let mut name = db::sqlite_file_path(&cfg.url)?.as_os_str().to_owned();
+            name.push(".chain.key");
+            PathBuf::from(name)
+        }
+    };
+    let mut name = base.into_os_string();
+    name.push(".checkpoint");
+    Some(PathBuf::from(name))
+}
+
 /// Chain key: dedicated key file, else derived from the raw-body key, else
 /// a key file next to a SQLite database file, else (in-memory) random.
 fn resolve_chain_key(
@@ -447,7 +465,7 @@ fn resolve_chain_key(
     if cfg.url.contains(":memory:") {
         return Ok(ChainKey::random());
     }
-    if let Some(db) = sqlite_file_path(&cfg.url) {
+    if let Some(db) = db::sqlite_file_path(&cfg.url) {
         let mut name = db.as_os_str().to_owned();
         name.push(".chain.key");
         let p = PathBuf::from(name);
@@ -462,13 +480,4 @@ fn resolve_chain_key(
         "the audit chain needs a key: set history.raw_encryption_key_file or a chain key file"
             .into(),
     ))
-}
-
-/// File path of a `sqlite://path?query` URL.
-fn sqlite_file_path(url: &str) -> Option<&Path> {
-    let rest = url
-        .strip_prefix("sqlite://")
-        .or_else(|| url.strip_prefix("sqlite:"))?;
-    let path = rest.split('?').next().unwrap_or(rest);
-    (!path.is_empty()).then(|| Path::new(path))
 }

@@ -107,6 +107,16 @@ impl ChainKey {
         Self(m.finalize().into_bytes().into())
     }
 
+    /// AES-256-GCM cipher for notify target secrets, derived from the chain
+    /// key with its own domain separation (used when no raw-body
+    /// encryption key is configured).
+    pub fn derive_secret_cipher(&self) -> Cipher {
+        let mut m = self.mac();
+        m.update(b"shield.notify-secret.v1");
+        let key: [u8; 32] = m.finalize().into_bytes().into();
+        Cipher::new(&key)
+    }
+
     /// A fresh random key (in-memory databases and tests).
     pub fn random() -> Self {
         Self(random_key())

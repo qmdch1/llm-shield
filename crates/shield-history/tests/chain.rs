@@ -36,6 +36,10 @@ impl Env {
         self.dir.path().join("chain.key")
     }
 
+    fn checkpoint_path(&self) -> PathBuf {
+        self.dir.path().join("chain.key.checkpoint")
+    }
+
     fn opts(&self) -> HistoryOptions {
         HistoryOptions {
             retention_interval: None,
@@ -197,12 +201,13 @@ async fn truncation_across_restart_is_detected_by_checkpoints() {
     // The stored (shutdown) checkpoint catches it.
     let rep = store.verify_chain().await.unwrap();
     assert!(!rep.ok, "{rep:?}");
-    // Even if the attacker also deletes the stored checkpoint, the
-    // externally kept one still catches it.
+    // Even if the attacker also deletes the stored checkpoint and the
+    // checkpoint file, the externally kept one still catches it.
     sqlx::query("DELETE FROM meta WHERE key = 'chain_checkpoint'")
         .execute(store.pool())
         .await
         .unwrap();
+    std::fs::remove_file(e.checkpoint_path()).unwrap();
     let rep = store.verify_chain_against(Some(&external)).await.unwrap();
     assert!(!rep.ok, "{rep:?}");
     assert!(
@@ -360,5 +365,163 @@ async fn retention_signs_anchors_for_all_chains() {
         .unwrap();
     let rep = store.verify_chain().await.unwrap();
     assert!(!rep.ok);
+    handle.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn db_wal_and_shm_files_are_0600() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = env();
+    let db = e.dir.path().join("h.db");
+    // A database left behind by an older version with loose modes.
+    std::fs::write(&db, b"").unwrap();
+    std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (sink, handle) = e.start().await;
+    publish_n(&sink, 3, &e.clock).await;
+    for suffix in ["", "-wal", "-shm"] {
+        let mut name = db.as_os_str().to_owned();
+        name.push(suffix);
+        let p = PathBuf::from(name);
+        if let Ok(m) = std::fs::metadata(&p) {
+            assert_eq!(m.permissions().mode() & 0o777, 0o600, "{}", p.display());
+        } else {
+            assert_ne!(suffix, "", "main db file must exist");
+        }
+    }
+    handle.shutdown().await;
+}
+
+async fn raw_pool(e: &Env) -> sqlx::AnyPool {
+    sqlx::any::install_default_drivers();
+    sqlx::AnyPool::connect(&e.cfg.url).await.unwrap()
+}
+
+async fn count(pool: &sqlx::AnyPool, sql: &str) -> i64 {
+    use sqlx::Row;
+    sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+        .get::<i64, _>("n")
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn checkpoint_file_is_written_0600() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = env();
+    let (sink, handle) = e.start().await;
+    publish_n(&sink, 3, &e.clock).await;
+    let cp = sink.checkpoint().await.unwrap();
+    handle.shutdown().await;
+    let text = std::fs::read_to_string(e.checkpoint_path()).unwrap();
+    let on_disk: Checkpoint = serde_json::from_str(&text).unwrap();
+    assert!(on_disk.head("events").unwrap().seq >= cp.head("events").unwrap().seq);
+    let mode = std::fs::metadata(e.checkpoint_path())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+}
+
+/// OPS-5: tail + `meta` checkpoint row deleted while stopped.
+#[tokio::test]
+async fn tail_and_meta_checkpoint_deletion_is_detected_and_not_laundered() {
+    let e = env();
+    {
+        let (sink, handle) = e.start().await;
+        publish_n(&sink, 25, &e.clock).await;
+        handle.shutdown().await;
+    }
+    let pool = raw_pool(&e).await;
+    sqlx::query("DELETE FROM events WHERE seq > 20")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM meta WHERE key = 'chain_checkpoint'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // First restart: verification fails, loudly (critical event).
+    let (sink, handle) = e.start().await;
+    sink.flush().await.unwrap();
+    let rep = sink.store().verify_chain().await.unwrap();
+    assert!(!rep.ok, "{rep:?}");
+    assert!(rep.reason.as_deref().unwrap().contains("file"), "{rep:?}");
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) AS n FROM events WHERE type = 'system.degraded'"
+        )
+        .await,
+        1
+    );
+    // No new checkpoint may be written while verification fails.
+    assert!(sink.checkpoint().await.is_err());
+    handle.shutdown().await;
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) AS n FROM meta WHERE key = 'chain_checkpoint'"
+        )
+        .await,
+        0
+    );
+
+    // Second restart does not launder the truncation.
+    let (sink, handle) = e.start().await;
+    let rep = sink.store().verify_chain().await.unwrap();
+    assert!(
+        !rep.ok,
+        "second restart re-anchored the truncation: {rep:?}"
+    );
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn missing_checkpoint_file_with_chained_rows_fails_verification() {
+    let e = env();
+    {
+        let (sink, handle) = e.start().await;
+        publish_n(&sink, 5, &e.clock).await;
+        handle.shutdown().await;
+    }
+    let pool = raw_pool(&e).await;
+    sqlx::query("DELETE FROM events WHERE seq > 3")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM meta WHERE key = 'chain_checkpoint'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    std::fs::remove_file(e.checkpoint_path()).unwrap();
+
+    let (sink, handle) = e.start().await;
+    let rep = sink.store().verify_chain().await.unwrap();
+    assert!(!rep.ok, "{rep:?}");
+    assert!(
+        rep.reason.as_deref().unwrap().contains("missing"),
+        "{rep:?}"
+    );
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn existing_db_without_checkpoint_file_adopts_the_stored_checkpoint() {
+    let e = env();
+    {
+        let (sink, handle) = e.start().await;
+        publish_n(&sink, 5, &e.clock).await;
+        handle.shutdown().await;
+    }
+    // Database from before the checkpoint file existed.
+    std::fs::remove_file(e.checkpoint_path()).unwrap();
+    let (sink, handle) = e.start().await;
+    assert!(sink.store().verify_chain().await.unwrap().ok);
+    assert!(e.checkpoint_path().exists());
     handle.shutdown().await;
 }
