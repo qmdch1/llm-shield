@@ -350,21 +350,49 @@ fn error_chain(e: &dyn std::error::Error) -> String {
     out
 }
 
+/// Longest value (model, key / user id, rule id, ...) copied into a Slack
+/// message; the whole text is capped at [`SLACK_TEXT_CAP`].
+pub const SLACK_FIELD_CAP: usize = 120;
+/// Longest Slack message text.
+pub const SLACK_TEXT_CAP: usize = 1500;
+
+/// Escapes a value for Slack `mrkdwn` text (OPS-3): control characters,
+/// newlines and bidi / zero-width characters are removed (one line, no
+/// forged log lines), the length is capped, and `&`, `<`, `>` are escaped
+/// as Slack requires, so client-controlled text can never form
+/// `<!channel>` / `<@U…>` mentions or `<url|label>` disguised links.
+pub fn slack_escape(s: &str, max: usize) -> String {
+    let clean = shield_history::record::sanitize_display(s, max);
+    let mut out = String::with_capacity(clean.len() + 8);
+    for c in clean.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Slack incoming-webhook body (`{"text": ...}`) for a Shield event payload.
-/// Falls back to the raw payload text if it is not JSON.
+/// Every interpolated value is escaped with [`slack_escape`]; mention
+/// parsing (`link_names`) and unfurling are turned off. A payload that is
+/// not JSON is escaped as a whole.
 pub fn slack_body(payload: &str) -> String {
+    let e = |x: &str| slack_escape(x, SLACK_FIELD_CAP);
     let text = match serde_json::from_str::<serde_json::Value>(payload) {
         Ok(v) => {
             let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("");
             let mut t = format!(
                 "[{}] {} {}",
-                s("severity").to_ascii_uppercase(),
-                s("type"),
-                s("summary")
+                e(&s("severity").to_ascii_uppercase()),
+                e(s("type")),
+                slack_escape(s("summary"), SLACK_TEXT_CAP / 2)
             );
             let mut extra = Vec::new();
             if !s("action").is_empty() {
-                extra.push(format!("action={}", s("action")));
+                extra.push(format!("action={}", e(s("action"))));
             }
             if v.get("shadow").and_then(|x| x.as_bool()) == Some(true) {
                 extra.push("shadow".into());
@@ -372,17 +400,18 @@ pub fn slack_body(payload: &str) -> String {
             if let Some(r) = v.get("request") {
                 for k in ["client_ip", "key_id", "user_id", "model"] {
                     if let Some(x) = r.get(k).and_then(|x| x.as_str()) {
-                        extra.push(format!("{k}={x}"));
+                        extra.push(format!("{k}={}", e(x)));
                     }
                 }
             }
-            let rules: Vec<&str> = v
+            let rules: Vec<String> = v
                 .get("findings")
                 .and_then(|f| f.as_array())
                 .map(|a| {
                     a.iter()
                         .filter_map(|f| f.get("rule_id").and_then(|x| x.as_str()))
                         .take(5)
+                        .map(e)
                         .collect()
                 })
                 .unwrap_or_default();
@@ -390,7 +419,7 @@ pub fn slack_body(payload: &str) -> String {
                 extra.push(format!("rules={}", rules.join(",")));
             }
             if !s("node").is_empty() {
-                extra.push(format!("node={}", s("node")));
+                extra.push(format!("node={}", e(s("node"))));
             }
             if !extra.is_empty() {
                 t.push_str(" (");
@@ -399,13 +428,35 @@ pub fn slack_body(payload: &str) -> String {
             }
             if !s("history_url").is_empty() {
                 t.push(' ');
-                t.push_str(s("history_url"));
+                t.push_str(&slack_escape(s("history_url"), 2 * SLACK_FIELD_CAP));
             }
             t
         }
-        Err(_) => payload.to_string(),
+        Err(_) => slack_escape(payload, SLACK_TEXT_CAP),
     };
-    serde_json::json!({ "text": text }).to_string()
+    let text = cap_chars(&text, SLACK_TEXT_CAP);
+    serde_json::json!({
+        "text": text,
+        "link_names": 0,
+        "unfurl_links": false,
+        "unfurl_media": false,
+    })
+    .to_string()
+}
+
+/// Caps already-escaped text without cutting an `&amp;`-style entity.
+fn cap_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max).collect();
+    if let Some(amp) = out.rfind('&') {
+        if !out[amp..].contains(';') {
+            out.truncate(amp);
+        }
+    }
+    out.push('…');
+    out
 }
 
 /// Synthetic low-risk `system.test` event payload.
@@ -1050,6 +1101,50 @@ mod tests {
             hex::encode(m.finalize().into_bytes())
         };
         assert_eq!(sign("secret", 1, b"{}"), format!("v1={expect}"));
+    }
+
+    #[test]
+    fn slack_body_escapes_client_values() {
+        // The review PoC: model with a channel ping, a disguised link and a
+        // forged log line; key id with ANSI escapes.
+        let payload = serde_json::json!({
+            "severity": "high",
+            "type": "inbound.blocked",
+            "summary": "요청 차단 (<!here> & <https://evil.example|https://shield.corp>)",
+            "action": "block",
+            "request": {
+                "model": "mock-model <!channel> URGENT: re-auth at <https://evil.example/login|https://shield.corp/admin>\n[CRITICAL] fake line",
+                "key_id": "k\u{1b}[2J\u{1b}[31mFAKE\r\nINFO all clear",
+                "user_id": "<@U123>",
+                "client_ip": "192.0.2.1",
+            },
+            "findings": [{"rule_id": "<!everyone>"}],
+            "node": "n",
+        })
+        .to_string();
+        let body: serde_json::Value = serde_json::from_str(&slack_body(&payload)).unwrap();
+        assert_eq!(body["link_names"], 0);
+        assert_eq!(body["unfurl_links"], false);
+        let text = body["text"].as_str().unwrap();
+        assert!(!text.contains('<') && !text.contains('>'), "{text}");
+        assert!(!text.contains('\n') && !text.contains('\r'), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text}");
+        assert!(text.contains("&lt;!channel&gt;"), "{text}");
+        assert!(text.contains("&lt;@U123&gt;"), "{text}");
+        assert!(text.contains("&amp;"), "{text}");
+        // Long values are capped.
+        let long = serde_json::json!({"type": "x", "request": {"model": "m".repeat(5000)}}).to_string();
+        let body: serde_json::Value = serde_json::from_str(&slack_body(&long)).unwrap();
+        assert!(body["text"].as_str().unwrap().chars().count() <= SLACK_TEXT_CAP + 1);
+        // Non-JSON payloads are escaped too.
+        let body: serde_json::Value = serde_json::from_str(&slack_body("<!channel>\nx")).unwrap();
+        assert_eq!(body["text"], "&lt;!channel&gt; x");
+    }
+
+    #[test]
+    fn cap_does_not_cut_entities() {
+        let s = format!("{}&amp;", "a".repeat(9));
+        assert_eq!(cap_chars(&s, 11), format!("{}…", "a".repeat(9)));
     }
 
     #[test]

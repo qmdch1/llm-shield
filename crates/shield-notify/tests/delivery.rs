@@ -493,7 +493,14 @@ async fn slack_format_sends_text_and_keeps_signature() {
     let (h, body) = &hits[0];
     let v: serde_json::Value = serde_json::from_str(body).unwrap();
     let obj = v.as_object().unwrap();
-    assert_eq!(obj.len(), 1, "slack body has only `text`: {body}");
+    let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        ["link_names", "text", "unfurl_links", "unfurl_media"],
+        "slack body: {body}"
+    );
+    assert_eq!(v["link_names"], 0);
     let text = v["text"].as_str().unwrap();
     assert!(text.starts_with("[HIGH] inbound.blocked"), "{text}");
     assert!(

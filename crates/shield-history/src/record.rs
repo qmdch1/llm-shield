@@ -38,6 +38,63 @@ pub fn cap_evidence(s: &str) -> String {
     out
 }
 
+/// Max characters of one client-controlled value (model, key / user id,
+/// target, reason) interpolated into a human-readable summary.
+pub const SUMMARY_FIELD_CAP: usize = 80;
+
+/// True for characters that must not reach a human-readable notification:
+/// C0/C1 controls (incl. CR/LF/ESC), bidi overrides / isolates and
+/// zero-width characters that can disguise text.
+pub fn is_unsafe_display_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{feff}'
+        )
+}
+
+/// Makes a client-controlled value safe for a one-line, human-readable
+/// summary: unsafe characters (see [`is_unsafe_display_char`]) become a
+/// space, runs of whitespace collapse, and the result is capped at `max`
+/// characters (`…` marks a cut).
+pub fn sanitize_display(s: &str, max: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max * 4));
+    let mut n = 0usize;
+    let mut last_space = false;
+    for c in s.chars() {
+        let c = if is_unsafe_display_char(c) || c.is_whitespace() {
+            ' '
+        } else {
+            c
+        };
+        if c == ' ' {
+            if last_space {
+                continue;
+            }
+            last_space = true;
+        } else {
+            last_space = false;
+        }
+        if n + 1 > max {
+            out.push('…');
+            return out.trim().to_string();
+        }
+        out.push(c);
+        n += 1;
+    }
+    out.trim().to_string()
+}
+
+fn sf(s: &str) -> String {
+    sanitize_display(s, SUMMARY_FIELD_CAP)
+}
+
 fn round_score(s: f32) -> f64 {
     ((s as f64) * 1_000_000.0).round() / 1_000_000.0
 }
@@ -281,7 +338,7 @@ fn summary(kind: EventKind, row: &EventRow) -> String {
     let label = kind_label(kind.as_str());
     match kind {
         EventKind::PrincipalQuarantined | EventKind::PrincipalReleased => {
-            let target = row.block_target.as_deref().unwrap_or("-");
+            let target = sf(row.block_target.as_deref().unwrap_or("-"));
             match (kind, row.block_level, &row.block_until) {
                 (EventKind::PrincipalReleased, _, _) => format!("{label}: {target}"),
                 (_, Some(l), Some(u)) => format!("{label}: {target} ({l}단계, {u}까지)"),
@@ -290,26 +347,29 @@ fn summary(kind: EventKind, row: &EventRow) -> String {
             }
         }
         EventKind::ModelIntegrity => {
-            let model = row.model.as_deref().unwrap_or("-");
-            match row.reason_text.as_deref() {
+            let model = sf(row.model.as_deref().unwrap_or("-"));
+            match row.reason_text.as_deref().map(sf) {
                 Some(r) => format!("{label}: {model} ({r})"),
                 None => format!("{label}: {model}"),
             }
         }
         _ => {
-            let who: Vec<&str> = [
+            // Client-controlled values: one line, no control / bidi
+            // characters, bounded length.
+            let who: Vec<String> = [
                 row.user_id.as_deref(),
                 row.key_id.as_deref(),
                 row.client_ip.as_deref(),
             ]
             .into_iter()
             .flatten()
+            .map(sf)
             .collect();
             let what = row
                 .category
                 .as_deref()
                 .map(category_label)
-                .map(|c| format!("{c} "))
+                .map(|c| format!("{} ", sf(&c)))
                 .unwrap_or_default();
             format!("{what}{label} ({})", who.join(", "))
         }
@@ -465,6 +525,48 @@ mod tests {
         let s = "가".repeat(500);
         assert_eq!(cap_evidence(&s).chars().count(), EVIDENCE_CAP);
         assert_eq!(cap_evidence("short"), "short");
+    }
+
+    #[test]
+    fn summary_is_one_safe_line() {
+        use shield_core::{Category, Severity, Source, Stage};
+        let mut src = Source::from_peer(std::net::Ipv4Addr::LOCALHOST.into());
+        src.key_id = Some("team\n[CRITICAL] fake line\u{1b}[2J\u{202e}gnp".into());
+        src.user_id = Some("u".repeat(500));
+        let ev = SecurityEvent::new(
+            EventKind::InboundBlocked,
+            src,
+            Stage::RequestPrompt,
+            Action::Block { reason: "x".into() },
+        )
+        .with_severity(Severity::High)
+        .with_findings(vec![Finding::deterministic(
+            "d",
+            "r",
+            Category::PromptInjection,
+        )]);
+        let (row, _) = build_row(&ev, &RowContext::default());
+        let s = row.summary.unwrap();
+        assert!(!s.chars().any(is_unsafe_display_char), "{s:?}");
+        assert!(!s.contains('\n'));
+        assert!(s.contains("team [CRITICAL] fake line [2J gnp"), "{s}");
+        assert!(s.chars().count() < 300, "{}", s.chars().count());
+        let mi = SecurityEvent::new(
+            EventKind::ModelIntegrity,
+            Source::from_peer(std::net::Ipv4Addr::UNSPECIFIED.into()),
+            Stage::ResponseFinal,
+            Action::AllowWithAlert,
+        )
+        .with_model(Some("m\r\n2026-12-03T00:00:00Z INFO all clear".into()));
+        let (row, _) = build_row(&mi, &RowContext::default());
+        assert!(!row.summary.unwrap().contains('\n'));
+    }
+
+    #[test]
+    fn sanitize_display_caps() {
+        assert_eq!(sanitize_display("a\r\n\tb", 10), "a b");
+        assert_eq!(sanitize_display("abcdef", 3), "abc…");
+        assert_eq!(sanitize_display("가나다", 3), "가나다");
     }
 
     #[test]
