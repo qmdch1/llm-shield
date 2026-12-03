@@ -17,7 +17,7 @@ use crate::quota::StreamMeter;
 use crate::request::Endpoint;
 use crate::response::{
     drop_logprobs, sanitize_choice, sanitize_message, sanitize_top_level, Blocked, ChoiceState,
-    FieldKey, IdentKey, ResponseMeta, ResponseTracker, TEXT_FIELDS,
+    CombinedScan, FieldKey, IdentKey, ResponseMeta, ResponseTracker, TEXT_FIELDS,
 };
 use crate::state::AppState;
 use crate::stream_shape::{Coalescer, EventWriter, LoopDetector};
@@ -136,6 +136,8 @@ pub(crate) struct StreamInspector {
     /// Repetition loop detectors per choice (D63); empty when off.
     loops: BTreeMap<u64, LoopDetector>,
     loops_on: bool,
+    /// Cross-field / cross-choice scan of the whole response (RSP-7).
+    combined: CombinedScan,
     /// Quota meter fed with every upstream chunk (ING-5).
     meter: Option<StreamMeter>,
     /// The client asked for the usage chunk; otherwise Shield's forced
@@ -161,6 +163,7 @@ impl StreamInspector {
         let moderation =
             Moderation::for_request(&state, &ctx).map(|m| StreamModeration::new(m, &ctx));
         let loops_on = state.config().stream.loop_breaker.action != GuardAction::Off;
+        let combined = CombinedScan::new(&state.registry().response_inspectors, &ctx);
         let writer = EventWriter::new(state.config().stream.padding);
         let coalescer = Coalescer::new(&state.config().stream, endpoint != Endpoint::Completions);
         let tool_policy = match endpoint {
@@ -191,6 +194,7 @@ impl StreamInspector {
             tool_policy,
             calls: BTreeMap::new(),
             loops: BTreeMap::new(),
+            combined,
             meter: None,
             client_usage: true,
             _guard: guard,
@@ -520,6 +524,9 @@ impl StreamInspector {
         if self.loops_on {
             self.check_loop(index, c, chat)?;
         }
+        // Raw text of every field, taken before per-field masking and fed
+        // to the cross-field scan after it (RSP-7).
+        let raw = self.combined.raw_texts(c, chat);
 
         // Tool calls: names, call count and which earlier calls a new call
         // completes, on the raw delta.
@@ -542,6 +549,9 @@ impl StreamInspector {
             } else if let Some(Value::String(t)) = c.get_mut("text") {
                 *t = st.feed(FieldKey::Content, t, shadow, tracker)?;
             }
+        }
+        for t in &raw {
+            self.combined.feed(t, shadow, &mut self.tracker)?;
         }
         let mut stripped = false;
         if self.tool_policy.is_some() {
@@ -638,6 +648,9 @@ impl StreamInspector {
         let Some(policy) = self.tool_policy.as_ref() else {
             return Ok(Vec::new());
         };
+        // Held text is about to be released: settle deferred cross-field
+        // matches first.
+        self.combined.checkpoint(shadow, &mut self.tracker)?;
         let st = self.choices.get_mut(&index).expect("exists");
         let calls = self.calls.entry(index).or_default();
         let mut out = Vec::new();
@@ -660,6 +673,7 @@ impl StreamInspector {
     /// calls and passes the released text through the moderation gate.
     fn finish_fields(&mut self, index: u64) -> Result<Vec<(FieldKey, String)>, Blocked> {
         let shadow = self.shadow;
+        self.combined.checkpoint(shadow, &mut self.tracker)?;
         let st = self.choices.get_mut(&index).expect("exists");
         let mut flushed = if st.is_passthrough() {
             st.finished = true;
