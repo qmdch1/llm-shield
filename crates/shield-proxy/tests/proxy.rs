@@ -428,7 +428,9 @@ async fn stream_blocked_mid_stream() {
     );
     let last = chunks.last().unwrap();
     assert_eq!(last["choices"][0]["finish_reason"], "content_filter");
-    assert_eq!(last["id"], "chatcmpl-1");
+    // Shield-owned, stable response id (RSP-2), never the upstream one.
+    assert!(last["id"].as_str().unwrap().starts_with("chatcmpl-"));
+    assert_eq!(last["id"], chunks[0]["id"]);
 
     let evs = s
         .events_where(|e| e.kind == EventKind::ResponseBlocked)

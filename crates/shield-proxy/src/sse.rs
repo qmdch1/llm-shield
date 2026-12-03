@@ -16,7 +16,7 @@ use crate::moderation::{CheckResult, Moderation, StreamModeration};
 use crate::request::Endpoint;
 use crate::response::{
     drop_logprobs, sanitize_choice, sanitize_message, sanitize_top_level, Blocked, ChoiceState,
-    FieldKey, IdentKey, ResponseTracker, TEXT_FIELDS,
+    FieldKey, IdentKey, ResponseMeta, ResponseTracker, TEXT_FIELDS,
 };
 use crate::state::AppState;
 use crate::stream_shape::{Coalescer, EventWriter, LoopDetector};
@@ -113,7 +113,8 @@ pub(crate) struct StreamInspector {
     shadow: bool,
     strip_logprobs: bool,
     choices: BTreeMap<u64, ChoiceState>,
-    meta: Map<String, Value>,
+    /// Shield-owned id/object/created/model of every chunk.
+    meta: ResponseMeta,
     /// Serialized output not yet handed to the client.
     out: Vec<u8>,
     writer: EventWriter,
@@ -150,6 +151,7 @@ impl StreamInspector {
         let shadow = ctx.shadow;
         let strip_logprobs = drop_logprobs(&state);
         let ctx = ctx.with_stage(Stage::ResponseChunk);
+        let meta = ResponseMeta::new(endpoint, true, &ctx);
         let moderation =
             Moderation::for_request(&state, &ctx).map(|m| StreamModeration::new(m, &ctx));
         let loops_on = state.config().stream.loop_breaker.action != GuardAction::Off;
@@ -168,7 +170,7 @@ impl StreamInspector {
             shadow,
             strip_logprobs,
             choices: BTreeMap::new(),
-            meta: Map::new(),
+            meta,
             out: Vec::new(),
             writer,
             coalescer,
@@ -323,18 +325,7 @@ impl StreamInspector {
 
     fn chunk_template(&self) -> Map<String, Value> {
         let mut m = Map::new();
-        for k in ["id", "object", "created", "model", "system_fingerprint"] {
-            if let Some(v) = self.meta.get(k) {
-                m.insert(k.to_string(), v.clone());
-            }
-        }
-        if !m.contains_key("object") {
-            let obj = match self.endpoint {
-                Endpoint::Completions => "text_completion",
-                _ => "chat.completion.chunk",
-            };
-            m.insert("object".into(), obj.into());
-        }
+        self.meta.apply(&mut m);
         m
     }
 
@@ -402,13 +393,6 @@ impl StreamInspector {
             tracing::debug!("dropping non-JSON SSE event from upstream");
             return;
         };
-        for k in ["id", "object", "created", "model", "system_fingerprint"] {
-            if let Some(v) = chunk.get(k) {
-                if self.meta.get(k) != Some(v) {
-                    self.meta.insert(k.to_string(), v.clone());
-                }
-            }
-        }
         self.sanitize_chunk(&mut chunk);
         match self.coalescer.as_mut() {
             None => self.process_chunk(chunk),
@@ -436,7 +420,7 @@ impl StreamInspector {
 
     /// Drops non-allowlisted fields of a chunk and of its choices.
     fn sanitize_chunk(&self, chunk: &mut Map<String, Value>) {
-        sanitize_top_level(chunk);
+        sanitize_top_level(chunk, &self.meta);
         let chat = self.endpoint != Endpoint::Completions;
         let Some(Value::Array(choices)) = chunk.get_mut("choices") else {
             return;

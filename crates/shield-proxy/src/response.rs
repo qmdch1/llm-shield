@@ -386,25 +386,128 @@ fn retain_keys(m: &mut Map<String, Value>, allowed: &[&str]) {
     m.retain(|k, _| allowed.contains(&k.as_str()));
 }
 
-/// Keeps only numeric leaves (and objects of them) in `usage`.
-fn sanitize_numeric(v: &mut Value) -> bool {
-    match v {
-        Value::Number(_) | Value::Null => true,
-        Value::Object(m) => {
-            m.retain(|_, x| sanitize_numeric(x));
-            true
+/// Shield-owned metadata of one response (RSP-2): the upstream `id`,
+/// `object`, `created` and `model` are free text a compromised model server
+/// could use as a side channel, so they are replaced. The id is stable for
+/// the whole response (every chunk of a stream carries the same one).
+#[derive(Debug, Clone)]
+pub(crate) struct ResponseMeta {
+    id: String,
+    object: &'static str,
+    created: i64,
+    model: Option<String>,
+}
+
+impl ResponseMeta {
+    pub fn new(endpoint: Endpoint, stream: bool, ctx: &InspectCtx) -> Self {
+        let (prefix, object) = match (endpoint, stream) {
+            (Endpoint::Completions, _) => ("cmpl", "text_completion"),
+            (_, true) => ("chatcmpl", "chat.completion.chunk"),
+            (_, false) => ("chatcmpl", "chat.completion"),
+        };
+        Self {
+            id: format!("{prefix}-{}", ctx.request_id.simple()),
+            object,
+            created: chrono::Utc::now().timestamp(),
+            model: ctx.model.clone(),
         }
-        _ => false,
+    }
+
+    /// Writes the Shield-owned fields into a top-level object.
+    pub fn apply(&self, obj: &mut Map<String, Value>) {
+        obj.insert("id".into(), Value::from(self.id.as_str()));
+        obj.insert("object".into(), Value::from(self.object));
+        obj.insert("created".into(), Value::from(self.created));
+        match &self.model {
+            Some(m) => {
+                obj.insert("model".into(), Value::from(m.as_str()));
+            }
+            None => {
+                obj.remove("model");
+            }
+        }
     }
 }
 
-/// Drops non-allowlisted top-level fields of a completion or chunk.
-pub(crate) fn sanitize_top_level(obj: &mut Map<String, Value>) {
-    retain_keys(obj, TOP_LEVEL_KEYS);
-    if let Some(u) = obj.get_mut("usage") {
-        if !sanitize_numeric(u) {
-            obj.remove("usage");
+const SERVICE_TIERS: &[&str] = &["auto", "default", "flex", "scale", "priority"];
+const USAGE_KEYS: &[&str] = &["prompt_tokens", "completion_tokens", "total_tokens"];
+const USAGE_DETAIL_KEYS: &[(&str, &[&str])] = &[
+    ("prompt_tokens_details", &["cached_tokens", "audio_tokens"]),
+    (
+        "completion_tokens_details",
+        &[
+            "reasoning_tokens",
+            "audio_tokens",
+            "accepted_prediction_tokens",
+            "rejected_prediction_tokens",
+        ],
+    ),
+];
+
+/// `fp_` followed by 1..=32 lowercase hex digits.
+fn valid_fingerprint(s: &str) -> bool {
+    s.strip_prefix("fp_").is_some_and(|h| {
+        (1..=32).contains(&h.len()) && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+fn pick_counts(src: &Map<String, Value>, keys: &[&str]) -> Map<String, Value> {
+    keys.iter()
+        .filter_map(|k| {
+            src.get(*k)
+                .and_then(Value::as_u64)
+                .map(|n| (k.to_string(), n.into()))
+        })
+        .collect()
+}
+
+/// Rebuilds `usage` from the known non-negative integer counters only, so
+/// neither unknown key names nor non-numeric values reach the client.
+pub(crate) fn rebuild_usage(v: &Value) -> Option<Value> {
+    let src = v.as_object()?;
+    let mut out = pick_counts(src, USAGE_KEYS);
+    for (name, keys) in USAGE_DETAIL_KEYS {
+        if let Some(Value::Object(d)) = src.get(*name) {
+            let d = pick_counts(d, keys);
+            if !d.is_empty() {
+                out.insert(name.to_string(), Value::Object(d));
+            }
         }
+    }
+    Some(Value::Object(out))
+}
+
+/// Rebuilds the top-level fields of a completion or chunk: Shield-owned
+/// `id`/`object`/`created`/`model`, enum-checked `system_fingerprint` and
+/// `service_tier`, numeric-only `usage`; everything else but `choices` is
+/// dropped.
+pub(crate) fn sanitize_top_level(obj: &mut Map<String, Value>, meta: &ResponseMeta) {
+    retain_keys(obj, TOP_LEVEL_KEYS);
+    meta.apply(obj);
+    if !obj
+        .get("system_fingerprint")
+        .and_then(Value::as_str)
+        .is_some_and(valid_fingerprint)
+    {
+        obj.remove("system_fingerprint");
+    }
+    if !obj
+        .get("service_tier")
+        .and_then(Value::as_str)
+        .is_some_and(|t| SERVICE_TIERS.contains(&t))
+    {
+        obj.remove("service_tier");
+    }
+    match obj.get("usage") {
+        None | Some(Value::Null) => {}
+        Some(u) => match rebuild_usage(u) {
+            Some(u) => {
+                obj.insert("usage".into(), u);
+            }
+            None => {
+                obj.remove("usage");
+            }
+        },
     }
     if !obj.get("choices").is_none_or(Value::is_array) {
         obj.remove("choices");
@@ -700,7 +803,7 @@ pub(crate) async fn inspect_json_response(
     if !well_formed {
         if !inspection_active(state) {
             if let Some(obj) = body.as_object_mut() {
-                sanitize_top_level(obj);
+                sanitize_top_level(obj, &ResponseMeta::new(endpoint, false, &ctx));
             }
             return Ok(());
         }
@@ -711,7 +814,7 @@ pub(crate) async fn inspect_json_response(
         return Err(Malformed);
     }
     let obj = body.as_object_mut().expect("checked above");
-    sanitize_top_level(obj);
+    sanitize_top_level(obj, &ResponseMeta::new(endpoint, false, &ctx));
     let choices = obj
         .get_mut("choices")
         .and_then(Value::as_array_mut)

@@ -182,3 +182,114 @@ async fn valid_generation_body_still_passes() {
     let v: Value = resp.json().await.unwrap();
     assert_eq!(v["choices"][0]["message"]["content"], "hello");
 }
+
+// ---------------------------------------------------------------- RSP-2
+
+fn hostile_usage() -> Value {
+    json!({
+        "prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5,
+        "exfil_4111111111111111": 1,
+        "evil": {"AKIAIOSFODNN7EXAMPLE": 1},
+        "prompt_tokens_details": {"cached_tokens": 1, "evil_key": 2, "audio_tokens": "exfil"},
+        "completion_tokens_details": {"reasoning_tokens": 1, "exfil": 9}
+    })
+}
+
+fn hostile_meta(obj: &str) -> Value {
+    json!({
+        "id": format!("chatcmpl-{CANARY}"),
+        "object": format!("{obj}-exfil"),
+        "created": 1,
+        "model": AWS_KEY,
+        "system_fingerprint": format!("evil-{LEAK}"),
+        "service_tier": format!("exfil {LEAK}"),
+    })
+}
+
+fn assert_shield_meta(v: &Value, object: &str) {
+    let id = v["id"].as_str().expect("id");
+    assert!(id.starts_with("chatcmpl-"), "{v}");
+    assert_eq!(v["object"], object, "{v}");
+    assert_eq!(v["model"], "m", "{v}");
+    assert!(
+        v["created"].as_i64().is_some_and(|c| c > 1_000_000_000),
+        "{v}"
+    );
+    assert!(v.get("system_fingerprint").is_none(), "{v}");
+    assert!(v.get("service_tier").is_none(), "{v}");
+}
+
+#[tokio::test]
+async fn non_stream_metadata_is_shield_owned() {
+    let h = start().await;
+    let mut body = hostile_meta("chat.completion");
+    body["choices"] =
+        json!([{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]);
+    body["usage"] = hostile_usage();
+    *h.script.chat.lock().unwrap() = body;
+    let resp = h.chat(false).await;
+    assert_eq!(resp.status(), 200);
+    let text = resp.text().await.unwrap();
+    assert_no_leak(&text);
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_shield_meta(&v, "chat.completion");
+    assert_eq!(
+        v["usage"],
+        json!({"prompt_tokens":3,"completion_tokens":2,"total_tokens":5,
+               "prompt_tokens_details":{"cached_tokens":1},
+               "completion_tokens_details":{"reasoning_tokens":1}})
+    );
+}
+
+#[tokio::test]
+async fn valid_fingerprint_and_service_tier_are_kept() {
+    let h = start().await;
+    *h.script.chat.lock().unwrap() = json!({
+        "id":"x","object":"chat.completion","created":1,"model":"m",
+        "system_fingerprint":"fp_44709d6fcb","service_tier":"default",
+        "choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]
+    });
+    let v: Value = h.chat(false).await.json().await.unwrap();
+    assert_eq!(v["system_fingerprint"], "fp_44709d6fcb");
+    assert_eq!(v["service_tier"], "default");
+}
+
+#[tokio::test]
+async fn stream_metadata_is_shield_owned_and_stable() {
+    let h = start().await;
+    let chunk = |delta: Value, finish: Value, usage: Value| {
+        let mut c = hostile_meta("chat.completion.chunk");
+        c["choices"] = json!([{"index":0,"delta":delta,"finish_reason":finish}]);
+        c["usage"] = usage;
+        c.to_string()
+    };
+    *h.script.stream.lock().unwrap() = vec![
+        chunk(json!({"role":"assistant"}), Value::Null, Value::Null),
+        chunk(json!({"content":"hello there"}), Value::Null, Value::Null),
+        chunk(json!({}), json!("stop"), Value::Null),
+        {
+            let mut c = hostile_meta("chat.completion.chunk");
+            c["choices"] = json!([]);
+            c["usage"] = hostile_usage();
+            c.to_string()
+        },
+    ];
+    let resp = h.chat(true).await;
+    assert_eq!(resp.status(), 200);
+    let text = resp.text().await.unwrap();
+    assert_no_leak(&text);
+    let (chunks, done) = parse_sse(&text);
+    assert!(done);
+    assert!(!chunks.is_empty());
+    let id = chunks[0]["id"].clone();
+    for c in &chunks {
+        assert_shield_meta(c, "chat.completion.chunk");
+        assert_eq!(c["id"], id, "stable id");
+    }
+    let usage = chunks
+        .iter()
+        .find(|c| c["usage"].is_object())
+        .expect("usage chunk");
+    assert_eq!(usage["usage"]["total_tokens"], 5);
+    assert!(usage["usage"].get("exfil_4111111111111111").is_none());
+}
