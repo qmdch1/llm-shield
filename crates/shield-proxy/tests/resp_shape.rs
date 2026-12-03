@@ -338,7 +338,7 @@ async fn embeddings_response_is_rebuilt_from_allowlist() {
 async fn embeddings_with_text_payload_are_rejected() {
     let h = start().await;
     let bad = [
-        json!(format!("{CANARY}")),
+        json!(CANARY),
         json!({"object":"list","data": CANARY}),
         json!({"object":"list","data":[{"index":0,"embedding":[0.1, CANARY]}]}),
         json!({"object":"list","data":[{"index":0,"embedding":format!("{CANARY} {AWS_KEY}")}]}),

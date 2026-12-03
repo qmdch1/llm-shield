@@ -89,7 +89,10 @@ async fn client_cannot_choose_the_salt() {
 async fn per_user_separates_signed_users() {
     // X-Shield-User is honoured only with a valid signature (ING-2).
     let s = start(
-        |y| isolation("per_user")(y).replace("auth:\n", "auth:\n  signed_user_secret: \"user-secret\"\n"),
+        |y| {
+            isolation("per_user")(y)
+                .replace("auth:\n", "auth:\n  signed_user_secret: \"user-secret\"\n")
+        },
         |r| r,
     )
     .await;

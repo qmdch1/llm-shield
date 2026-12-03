@@ -364,11 +364,17 @@ fn optional_auth_with_keys_warns() {
         |_| None,
     )
     .unwrap();
-    assert!(cfg.warnings().iter().any(|w| w.contains("skip per-key RBAC")));
+    assert!(cfg
+        .warnings()
+        .iter()
+        .any(|w| w.contains("skip per-key RBAC")));
     let cfg = Config::from_yaml_str_with(
         "upstream: { url: 'http://127.0.0.1:1' }\nauth: { keys: [ { id: a, key: secret } ] }\n",
         |_| None,
     )
     .unwrap();
-    assert!(!cfg.warnings().iter().any(|w| w.contains("skip per-key RBAC")));
+    assert!(!cfg
+        .warnings()
+        .iter()
+        .any(|w| w.contains("skip per-key RBAC")));
 }

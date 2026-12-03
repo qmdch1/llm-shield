@@ -47,7 +47,10 @@ async fn unsigned_user_header_ignored_from_trusted_proxy() {
     let user = blocked_user(&s, &[("x-shield-user", "victim".into())]).await;
     assert_eq!(user, None);
 
-    let s = start(with_user_secret, |r| r.with_detector(Arc::new(DummyDetector))).await;
+    let s = start(with_user_secret, |r| {
+        r.with_detector(Arc::new(DummyDetector))
+    })
+    .await;
     let user = blocked_user(&s, &[("x-shield-user", "victim".into())]).await;
     assert_eq!(user, None);
 }
@@ -55,14 +58,20 @@ async fn unsigned_user_header_ignored_from_trusted_proxy() {
 /// ING-2: the signature is timestamped and bound to the API key.
 #[tokio::test]
 async fn signed_user_header_requires_fresh_key_bound_signature() {
-    let s = start(with_user_secret, |r| r.with_detector(Arc::new(DummyDetector))).await;
+    let s = start(with_user_secret, |r| {
+        r.with_detector(Arc::new(DummyDetector))
+    })
+    .await;
     let secret = USER_SECRET.as_bytes();
     let sign = |t, key: Option<&str>, user| shield_proxy::auth::sign_user(secret, t, key, user);
 
     let ok = sign(now(), Some("test-key"), "kim");
     let user = blocked_user(
         &s,
-        &[("x-shield-user", "kim".into()), ("x-shield-user-signature", ok)],
+        &[
+            ("x-shield-user", "kim".into()),
+            ("x-shield-user-signature", ok),
+        ],
     )
     .await;
     assert_eq!(user.as_deref(), Some("kim"));
@@ -75,7 +84,10 @@ async fn signed_user_header_requires_fresh_key_bound_signature() {
     ] {
         let user = blocked_user(
             &s,
-            &[("x-shield-user", "kim".into()), ("x-shield-user-signature", bad)],
+            &[
+                ("x-shield-user", "kim".into()),
+                ("x-shield-user-signature", bad),
+            ],
         )
         .await;
         assert_eq!(user, None);
@@ -192,18 +204,13 @@ async fn unauthenticated_flood_is_rate_limited_and_aggregated() {
 async fn trickled_body_does_not_open_egress_window() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let slot: Arc<std::sync::Mutex<Option<shield_proxy::AppState>>> = Default::default();
-    let s = start_with(
-        |y| y,
-        |r| r,
-        |_| {},
-        {
-            let slot = slot.clone();
-            move |st| {
-                *slot.lock().unwrap() = Some(st.clone());
-                st
-            }
-        },
-    )
+    let s = start_with(|y| y, |r| r, |_| {}, {
+        let slot = slot.clone();
+        move |st| {
+            *slot.lock().unwrap() = Some(st.clone());
+            st
+        }
+    })
     .await;
     let state = slot.lock().unwrap().clone().unwrap();
     let body = serde_json::to_vec(&chat_body("hi", false)).unwrap();

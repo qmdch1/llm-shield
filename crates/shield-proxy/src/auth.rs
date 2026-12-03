@@ -347,14 +347,23 @@ mod tests {
         let a = auth();
         let now = 1_700_000_000;
         let sig = sign_user(b"s", now, Some("a"), "kim");
-        assert_eq!(a.verify_user_signature("kim", Some("a"), &sig, now), Some(true));
+        assert_eq!(
+            a.verify_user_signature("kim", Some("a"), &sig, now),
+            Some(true)
+        );
         assert_eq!(
             a.verify_user_signature("kim", Some("a"), &sig, now + 300),
             Some(true)
         );
         // Bound to user, key and time.
-        assert_eq!(a.verify_user_signature("lee", Some("a"), &sig, now), Some(false));
-        assert_eq!(a.verify_user_signature("kim", Some("b"), &sig, now), Some(false));
+        assert_eq!(
+            a.verify_user_signature("lee", Some("a"), &sig, now),
+            Some(false)
+        );
+        assert_eq!(
+            a.verify_user_signature("kim", Some("b"), &sig, now),
+            Some(false)
+        );
         assert_eq!(a.verify_user_signature("kim", None, &sig, now), Some(false));
         assert_eq!(
             a.verify_user_signature("kim", Some("a"), &sig, now + 301),
@@ -367,7 +376,10 @@ mod tests {
         );
         let anon = sign_user(b"s", now, None, "kim");
         assert_eq!(a.verify_user_signature("kim", None, &anon, now), Some(true));
-        assert_eq!(a.verify_user_signature("kim", None, "garbage", now), Some(false));
+        assert_eq!(
+            a.verify_user_signature("kim", None, "garbage", now),
+            Some(false)
+        );
     }
 
     #[test]
@@ -376,7 +388,10 @@ mod tests {
         mac.update(b"kim");
         let legacy = hex::encode(mac.finalize().into_bytes());
         let a = auth();
-        assert_eq!(a.verify_user_signature("kim", None, &legacy, 0), Some(false));
+        assert_eq!(
+            a.verify_user_signature("kim", None, &legacy, 0),
+            Some(false)
+        );
         let mut cfg = AuthConfig {
             signed_user_secret: Some("s".into()),
             ..AuthConfig::default()
@@ -384,7 +399,10 @@ mod tests {
         cfg.legacy_user_signature = true;
         let a = Authenticator::from_config(&cfg);
         assert_eq!(a.verify_user_signature("kim", None, &legacy, 0), Some(true));
-        assert_eq!(a.verify_user_signature("lee", None, &legacy, 0), Some(false));
+        assert_eq!(
+            a.verify_user_signature("lee", None, &legacy, 0),
+            Some(false)
+        );
         let none = Authenticator::from_config(&AuthConfig::default());
         assert_eq!(none.verify_user_signature("kim", None, &legacy, 0), None);
     }

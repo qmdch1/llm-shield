@@ -133,11 +133,7 @@ impl Ctx<'_> {
         violation: bool,
     ) {
         let gated = AGGREGATED_RULES.contains(&rule_id);
-        let admitted = if gated {
-            self.gate(rule_id)
-        } else {
-            Some(0)
-        };
+        let admitted = if gated { self.gate(rule_id) } else { Some(0) };
         let mut finding = Finding::deterministic(DETECTOR, rule_id, category)
             .with_stage(Stage::Transport)
             .with_evidence(truncate_path(&self.path));
