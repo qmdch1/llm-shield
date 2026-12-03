@@ -615,6 +615,33 @@ mod tests {
         assert_eq!(covered, t.len());
     }
 
+    /// DET-8: with default settings a 64k prompt is covered end to end (no
+    /// gap, nothing skipped); beyond the hard cap the plan is refused.
+    #[test]
+    fn default_config_covers_a_64k_prompt_and_refuses_beyond_the_cap() {
+        let cfg = GuardConfig {
+            endpoint: "http://127.0.0.1:1".into(),
+            kind: GuardKind::TeiClassifier,
+            ..GuardConfig::default()
+        };
+        let b = Backend::new(&cfg).unwrap();
+        let t: String = (0..64_000)
+            .map(|i| char::from(b'a' + (i % 26) as u8))
+            .collect();
+        let w = b.window_plan(&t).expect("64k chars must be judged in full");
+        let mut covered = 0;
+        for win in &w {
+            let at = win.as_ptr() as usize - t.as_ptr() as usize;
+            assert!(at <= covered, "gap of {} bytes before {at}", at - covered);
+            assert!(win.len() <= cfg.max_window_chars);
+            covered = covered.max(at + win.len());
+        }
+        assert_eq!(covered, t.len());
+        let huge = "a".repeat(HARD_MAX_WINDOWS * cfg.max_window_chars * 2);
+        assert!(b.window_plan(&huge).is_none());
+        assert!(b.too_long(&huge));
+    }
+
     #[test]
     fn merge_any_unsafe() {
         let safe = Verdict {
