@@ -1,29 +1,37 @@
 #!/bin/sh
 # LLM Shield installer. Non-interactive; safe to run from an AI agent.
 #
-#   curl -fsSL https://raw.githubusercontent.com/qmdch1/llm-shield/main/install.sh | sh
-#   sh install.sh [--version vX.Y.Z] [--prefix DIR] [--from-source]
+#   curl --proto '=https' --tlsv1.2 -fsSL \
+#     https://raw.githubusercontent.com/qmdch1/llm-shield/vX.Y.Z/install.sh | sh -s -- --version vX.Y.Z
+#   sh install.sh [--version vX.Y.Z] [--prefix DIR] [--from-source [--rev SHA]]
 #
 # Installs the `shield` binary to PREFIX/bin (default: /usr/local as root,
-# ~/.local otherwise). Prefers a verified GitHub release binary and falls back
-# to building from source with cargo.
+# ~/.local otherwise) from a GitHub release, verified against its SHA-256
+# checksum (and its build-provenance attestation when `gh` is installed).
+# If the download or any integrity check fails, the install FAILS: there is no
+# automatic fallback. `--from-source` builds with cargo, pinned to the release
+# tag (--version, or the latest release tag) or to an explicit --rev commit.
 #
 # Environment (mainly for tests): SHIELD_REPO (default qmdch1/llm-shield),
-# SHIELD_DOWNLOAD_BASE (directory URL that holds the release assets).
+# SHIELD_DOWNLOAD_BASE (directory URL that holds the release assets; must be
+# https:// unless SHIELD_ALLOW_INSECURE_BASE=1; provenance check is skipped).
 set -eu
 
 REPO="${SHIELD_REPO:-qmdch1/llm-shield}"
 VERSION=""
 PREFIX=""
 FROM_SOURCE=0
+REV=""
 
 usage() {
     cat <<USAGE
-Usage: install.sh [--version vX.Y.Z] [--prefix DIR] [--from-source] [--help]
+Usage: install.sh [--version vX.Y.Z] [--prefix DIR] [--from-source [--rev SHA]] [--help]
 
-  --version TAG    install a specific release tag (default: latest)
+  --version TAG    install a specific release tag (default: latest release)
   --prefix DIR     install to DIR/bin (default: /usr/local as root, ~/.local otherwise)
-  --from-source    skip the release binary and build with cargo
+  --from-source    skip the release binary and build with cargo, pinned to the
+                   release tag (never an unpinned branch)
+  --rev SHA        with --from-source: build this exact commit instead of a tag
 USAGE
 }
 
@@ -42,10 +50,19 @@ while [ $# -gt 0 ]; do
             PREFIX="$2"; shift 2 ;;
         --prefix=*) PREFIX="${1#--prefix=}"; shift ;;
         --from-source) FROM_SOURCE=1; shift ;;
+        --rev)
+            [ $# -ge 2 ] || die "--rev needs a value"
+            REV="$2"; shift 2 ;;
+        --rev=*) REV="${1#--rev=}"; shift ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; die "unknown argument: $1" ;;
     esac
 done
+
+[ -z "$REV" ] || [ "$FROM_SOURCE" = 1 ] || die "--rev only makes sense with --from-source"
+case "$VERSION$REV" in
+    *[!A-Za-z0-9._+-]*) die "--version/--rev contain unexpected characters" ;;
+esac
 
 if [ -z "$PREFIX" ]; then
     if [ "$(id -u)" = "0" ]; then
@@ -78,9 +95,17 @@ detect_target() {
 
 fetch() { # fetch URL DEST
     if have curl; then
-        curl -fsSL --retry 2 -o "$2" "$1"
+        if [ "${SHIELD_ALLOW_INSECURE_BASE:-0}" = 1 ]; then
+            curl -fsSL --retry 2 -o "$2" "$1"
+        else
+            curl --proto '=https' --tlsv1.2 -fsSL --retry 2 -o "$2" "$1"
+        fi
     elif have wget; then
-        wget -q -O "$2" "$1"
+        case "$1" in
+            https://*|file://*) ;;
+            *) [ "${SHIELD_ALLOW_INSECURE_BASE:-0}" = 1 ] || die "refusing non-https URL: $1" ;;
+        esac
+        wget -q --secure-protocol=TLSv1_2 -O "$2" "$1"
     else
         die "curl or wget is required"
     fi
@@ -106,8 +131,35 @@ install_binary() { # install_binary SRC
     mv -f "$BINDIR/shield.new" "$BINDIR/shield"
 }
 
+# Resolve the latest release tag (follows the /releases/latest redirect).
+resolve_latest_tag() {
+    have curl || return 1
+    url="$(curl --proto '=https' --tlsv1.2 -fsSL --retry 2 -o /dev/null -w '%{url_effective}' \
+        "https://github.com/${REPO}/releases/latest" 2>/dev/null)" || return 1
+    tag="${url##*/}"
+    case "$tag" in
+        v[0-9]*) echo "$tag" ;;
+        *) return 1 ;;
+    esac
+}
+
+# Verify the build-provenance attestation when `gh` is available.
+verify_provenance() { # verify_provenance FILE
+    if [ -n "${SHIELD_DOWNLOAD_BASE:-}" ]; then
+        log "provenance check skipped (custom SHIELD_DOWNLOAD_BASE)"
+    elif have gh; then
+        if gh attestation verify "$1" --repo "$REPO" >/dev/null 2>&1; then
+            log "provenance attestation OK (gh attestation verify)"
+        else
+            die "provenance attestation did not verify for $(basename "$1"); refusing to install. Check with: gh attestation verify <file> --repo $REPO (older releases have no attestation: use --version of a newer one)"
+        fi
+    else
+        log "provenance check SKIPPED: gh is not installed (only the SHA-256 checksum was verified; install gh and run: gh attestation verify <archive> --repo $REPO)"
+    fi
+}
+
 from_release() {
-    target="$(detect_target)" || { log "no prebuilt binary for $(uname -s)/$(uname -m)"; return 1; }
+    target="$(detect_target)" || die "no prebuilt binary for $(uname -s)/$(uname -m); re-run with --from-source"
     asset="shield-${target}.tar.gz"
     if [ -n "${SHIELD_DOWNLOAD_BASE:-}" ]; then
         base="$SHIELD_DOWNLOAD_BASE"
@@ -116,15 +168,16 @@ from_release() {
     else
         base="https://github.com/${REPO}/releases/latest/download"
     fi
-    log "downloading $asset"
-    fetch "$base/$asset" "$TMP/$asset" 2>/dev/null || { log "release asset not found: $base/$asset"; return 1; }
-    fetch "$base/$asset.sha256" "$TMP/$asset.sha256" 2>/dev/null || { log "checksum file not found: $base/$asset.sha256"; return 1; }
+    log "downloading $asset from $base"
+    fetch "$base/$asset" "$TMP/$asset" 2>/dev/null || die "release asset not found: $base/$asset (no automatic fallback; pass --from-source to build the release tag with cargo)"
+    fetch "$base/$asset.sha256" "$TMP/$asset.sha256" 2>/dev/null || die "checksum file not found: $base/$asset.sha256; refusing to install an unverified binary (no automatic fallback; --from-source builds the release tag)"
     want="$(cut -d' ' -f1 <"$TMP/$asset.sha256" | tr -d '[:space:]')"
     got="$(sha256_of "$TMP/$asset")"
     if [ -z "$want" ] || [ "$want" != "$got" ]; then
         die "checksum mismatch for $asset (expected ${want:-none}, got $got); refusing to install"
     fi
     log "checksum OK"
+    verify_provenance "$TMP/$asset"
     mkdir -p "$TMP/x"
     tar -xzf "$TMP/$asset" -C "$TMP/x" || die "cannot extract $asset"
     bin="$(find "$TMP/x" -type f -name shield | head -n 1)"
@@ -133,21 +186,27 @@ from_release() {
 }
 
 from_source() {
-    have cargo || die "no prebuilt binary available and cargo not found. Install Rust (https://rustup.rs) and re-run with --from-source"
-    log "building from source with cargo (this takes a few minutes)"
-    if [ -n "$VERSION" ]; then
-        cargo install --locked --git "https://github.com/${REPO}" --tag "$VERSION" --root "$TMP/root" shield
+    have cargo || die "cargo not found. Install Rust (https://rustup.rs) and re-run with --from-source"
+    if [ -n "$REV" ]; then
+        ref="--rev $REV"; what="commit $REV"
     else
-        cargo install --locked --git "https://github.com/${REPO}" --root "$TMP/root" shield
+        tag="$VERSION"
+        if [ -z "$tag" ]; then
+            tag="$(resolve_latest_tag)" || die "cannot resolve the latest release tag; pass --version vX.Y.Z or --rev SHA (refusing to build an unpinned branch)"
+        fi
+        ref="--tag $tag"; what="tag $tag"
     fi
+    log "building $what from source with cargo (this takes a few minutes)"
+    # shellcheck disable=SC2086
+    cargo install --locked --git "https://github.com/${REPO}" $ref --root "$TMP/root" shield
+    log "note: a source build is not checked against a published checksum or attestation"
     install_binary "$TMP/root/bin/shield"
 }
 
 if [ "$FROM_SOURCE" = 1 ]; then
     from_source
-elif ! from_release; then
-    log "falling back to a source build"
-    from_source
+else
+    from_release
 fi
 
 log "installed $BINDIR/shield"
@@ -156,7 +215,8 @@ case ":${PATH:-}:" in
     *) log "note: $BINDIR is not on PATH; add: export PATH=\"$BINDIR:\$PATH\"" ;;
 esac
 
-"$BINDIR/shield" --version || die "installed binary does not run"
+log "installed version: $("$BINDIR/shield" --version 2>&1)" || true
+"$BINDIR/shield" --version >/dev/null || die "installed binary does not run"
 
 cat <<NEXT
 
