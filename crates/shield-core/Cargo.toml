@@ -12,6 +12,7 @@ serde.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 dashmap.workspace = true
+rand.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

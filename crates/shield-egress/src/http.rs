@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use uuid::Uuid;
 
 const MAX_HEADERS: usize = 64;
 
@@ -35,32 +34,44 @@ impl Head {
             .map(str::trim)
     }
 
-    /// Request id named by the client: `X-Shield-Request-Id: <id>`,
-    /// `Proxy-Authorization: Bearer <id>`, or Basic with the id as user name
-    /// or password (what `HTTP_PROXY=http://<id>@proxy` produces).
-    pub fn request_token(&self) -> Option<Uuid> {
-        if let Some(id) = self.header_str("x-shield-request-id") {
-            if let Ok(u) = Uuid::parse_str(id) {
-                return Some(u);
+    /// Egress-token candidates presented by the client:
+    /// `X-Shield-Egress-Token: <token>`, `Proxy-Authorization: Bearer
+    /// <token>`, or Basic with the token as user name or password (what
+    /// `HTTP_PROXY=http://<token>@proxy` produces). Empty when none was
+    /// presented. Candidates are opaque; only a table lookup (constant-time)
+    /// decides whether one is valid. The request id is never a token.
+    pub fn egress_tokens(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push = |v: &str| {
+            let v = v.trim();
+            if !v.is_empty() && v.len() <= 256 {
+                out.push(v.to_string());
             }
+        };
+        if let Some(t) = self.header_str("x-shield-egress-token") {
+            push(t);
         }
-        let auth = self.header_str("proxy-authorization")?;
-        let (scheme, value) = auth.split_once(' ')?;
+        let Some(auth) = self.header_str("proxy-authorization") else {
+            return out;
+        };
+        let Some((scheme, value)) = auth.split_once(' ') else {
+            return out;
+        };
         let value = value.trim();
         if scheme.eq_ignore_ascii_case("bearer") {
-            return Uuid::parse_str(value).ok();
-        }
-        if scheme.eq_ignore_ascii_case("basic") {
-            let decoded = base64::engine::general_purpose::STANDARD
+            push(value);
+        } else if scheme.eq_ignore_ascii_case("basic") {
+            if let Some(text) = base64::engine::general_purpose::STANDARD
                 .decode(value)
-                .ok()?;
-            let text = String::from_utf8(decoded).ok()?;
-            let (user, pass) = text.split_once(':').unwrap_or((&text, ""));
-            return Uuid::parse_str(user)
-                .or_else(|_| Uuid::parse_str(pass))
-                .ok();
+                .ok()
+                .and_then(|d| String::from_utf8(d).ok())
+            {
+                let (user, pass) = text.split_once(':').unwrap_or((&text, ""));
+                push(user);
+                push(pass);
+            }
         }
-        None
+        out
     }
 }
 
@@ -208,6 +219,7 @@ pub fn reason_phrase(status: u16) -> &'static str {
         407 => "Proxy Authentication Required",
         408 => "Request Timeout",
         411 => "Length Required",
+        429 => "Too Many Requests",
         413 => "Content Too Large",
         431 => "Request Header Fields Too Large",
         502 => "Bad Gateway",
@@ -273,7 +285,7 @@ mod tests {
 
     #[test]
     fn tokens() {
-        let id = Uuid::now_v7();
+        let tok = "0123456789abcdef0123456789abcdef";
         let mk = |n: &str, v: String| Head {
             method: "CONNECT".into(),
             target: "a:1".into(),
@@ -281,21 +293,24 @@ mod tests {
             rest: vec![],
         };
         assert_eq!(
-            mk("Proxy-Authorization", format!("Bearer {id}")).request_token(),
-            Some(id)
+            mk("Proxy-Authorization", format!("Bearer {tok}")).egress_tokens(),
+            [tok]
         );
         assert_eq!(
-            mk("X-Shield-Request-Id", id.to_string()).request_token(),
-            Some(id)
+            mk("X-Shield-Egress-Token", tok.to_string()).egress_tokens(),
+            [tok]
         );
-        let basic = base64::engine::general_purpose::STANDARD.encode(format!("{id}:x"));
+        let basic = base64::engine::general_purpose::STANDARD.encode(format!("{tok}:x"));
         assert_eq!(
-            mk("proxy-authorization", format!("Basic {basic}")).request_token(),
-            Some(id)
+            mk("proxy-authorization", format!("Basic {basic}")).egress_tokens(),
+            [tok, "x"]
         );
-        assert_eq!(
-            mk("Proxy-Authorization", "Bearer nope".into()).request_token(),
-            None
-        );
+        // The old request-id header is not a credential any more.
+        assert!(mk("X-Shield-Request-Id", tok.to_string())
+            .egress_tokens()
+            .is_empty());
+        assert!(mk("Proxy-Authorization", "Bearer".into())
+            .egress_tokens()
+            .is_empty());
     }
 }

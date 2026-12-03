@@ -10,6 +10,7 @@
 //! `egress.blocked` events (aggregated per destination and reason).
 #![forbid(unsafe_code)]
 
+mod budget;
 mod events;
 mod http;
 mod ipcheck;
@@ -23,7 +24,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shield_config::{AllowEntry, EgressConfig};
-use shield_core::Registry;
+use shield_core::{ActiveRequestTable, Registry};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -32,6 +33,7 @@ pub use ipcheck::is_internal_ip;
 pub use resolver::{ResolveFuture, Resolver, StaticResolver, SystemResolver};
 pub use sni::{inspect_client_hello, ClientHello};
 
+use crate::budget::Budgets;
 use crate::events::Aggregator;
 use crate::proxy::Inner;
 
@@ -75,6 +77,10 @@ impl Builder {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| EgressError::Config(vec![e]))?;
         let window = self.event_window.unwrap_or(self.cfg.event_window.0);
+        let budgets = Budgets::new(
+            self.cfg.max_tunnels_per_request,
+            self.cfg.max_upload_bytes_per_request,
+        );
         Ok(EgressProxy {
             inner: Arc::new(Inner {
                 cfg: self.cfg,
@@ -82,6 +88,7 @@ impl Builder {
                 registry: self.registry,
                 resolver: self.resolver,
                 events: Aggregator::new(window),
+                budgets,
             }),
         })
     }
@@ -154,6 +161,25 @@ impl EgressProxy {
         tracing::info!(target: "shield::egress", "egress guard stopped");
         Ok(())
     }
+}
+
+/// Header carrying the per-request egress token.
+pub const EGRESS_TOKEN_HEADER: &str = shield_core::active::EGRESS_TOKEN_HEADER;
+
+/// Header to add to the upstream request for request `id` when
+/// `egress.token_delivery: upstream_header` is set; `None` otherwise (the
+/// default) or once the request has ended. Delivering the token upstream
+/// hands it to the LLM host, so only use it when the egress caller is a
+/// trusted tool runner in front of the model (docs/09-egress-guard.md).
+pub fn upstream_token_header(
+    cfg: &EgressConfig,
+    table: &ActiveRequestTable,
+    id: &uuid::Uuid,
+) -> Option<(::http::HeaderName, ::http::HeaderValue)> {
+    let (_, token) = table.upstream_egress_header(id, cfg.deliver_token_upstream())?;
+    let mut value = ::http::HeaderValue::from_str(&token).ok()?;
+    value.set_sensitive(true);
+    Some((::http::HeaderName::from_static(EGRESS_TOKEN_HEADER), value))
 }
 
 /// Runs the egress guard with `cfg.egress` and the system resolver.

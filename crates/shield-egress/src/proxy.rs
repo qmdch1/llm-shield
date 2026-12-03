@@ -12,8 +12,10 @@ use shield_config::{
 use shield_core::{ActiveRequest, Registry};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use uuid::Uuid;
 
-use crate::events::{deny_event, Aggregator, Reason};
+use crate::budget::{Budgets, Exhausted, Lease};
+use crate::events::{candidates_text, deny_event, Aggregator, Reason};
 use crate::http::{read_head, respond, split_absolute_http, split_authority, Head};
 use crate::ipcheck::is_internal_ip;
 use crate::resolver::Resolver;
@@ -36,6 +38,7 @@ const DROP_HEADERS: &[&str] = &[
     "upgrade",
     "transfer-encoding",
     "x-shield-request-id",
+    "x-shield-egress-token",
 ];
 
 pub(crate) struct Inner {
@@ -44,12 +47,23 @@ pub(crate) struct Inner {
     pub registry: Registry,
     pub resolver: Arc<dyn Resolver>,
     pub events: Aggregator,
+    pub budgets: Budgets,
+}
+
+/// The request a connection is attributed to (D78, EGR-1).
+struct Context {
+    bound: Option<ActiveRequest>,
+    /// Every in-flight request that could have authorized the connection.
+    candidates: Vec<Uuid>,
+    lease: Option<Lease>,
 }
 
 struct Authorized {
     host: Host,
     ips: Vec<IpAddr>,
     bound: Option<ActiveRequest>,
+    candidates: Vec<Uuid>,
+    lease: Option<Lease>,
 }
 
 struct Denial {
@@ -57,6 +71,7 @@ struct Denial {
     reason: Reason,
     detail: String,
     bound: Option<ActiveRequest>,
+    candidates: Vec<Uuid>,
 }
 
 enum AuthError {
@@ -149,6 +164,7 @@ impl Inner {
         reason: Reason,
         detail: &str,
         bound: Option<&ActiveRequest>,
+        candidates: &[Uuid],
     ) {
         tracing::warn!(
             target: "shield::egress",
@@ -157,9 +173,10 @@ impl Inner {
             reason = reason.code(),
             detail,
             request_id = ?bound.map(|b| b.request_id),
+            candidates = %candidates_text(candidates),
             "egress denied"
         );
-        let ev = deny_event(peer, target, reason, detail, bound);
+        let ev = deny_event(peer, target, reason, detail, bound, candidates);
         for e in self.events.record(target.to_string(), reason, ev) {
             self.registry.publish(&e).await;
         }
@@ -171,29 +188,57 @@ impl Inner {
         }
     }
 
-    /// D78: tie the connection to an in-flight request.
-    fn context(&self, head: &Head) -> Result<Option<ActiveRequest>, Reason> {
+    /// D78 + EGR-1: attribute the connection to exactly one in-flight
+    /// request and take one of its tunnel slots. A valid egress token picks
+    /// that request; otherwise (`any_active`) the candidate with the most
+    /// remaining budget is chosen. Every candidate id is kept for events.
+    fn context(&self, head: &Head) -> Result<Context, (Reason, Vec<Uuid>)> {
         let table = &self.registry.active_requests;
-        let named = head.request_token().and_then(|t| table.get(&t));
+        let tokens = head.egress_tokens();
+        let named = tokens.iter().find_map(|t| table.find_by_egress_token(t));
+        let snapshot = table.snapshot();
+        let all: Vec<Uuid> = snapshot.iter().map(|r| r.request_id).collect();
+        let pool: Vec<ActiveRequest> = match (&named, self.cfg.binding) {
+            (Some(r), _) => vec![r.clone()],
+            (None, EgressBinding::AnyActive) => snapshot,
+            (None, EgressBinding::Token) => Vec::new(),
+        };
         if !self.cfg.require_request_context {
-            return Ok(named);
+            // No context required: only a named request is charged.
+            if named.is_none() {
+                return Ok(Context {
+                    bound: None,
+                    candidates: all,
+                    lease: None,
+                });
+            }
+        } else if all.is_empty() {
+            return Err((Reason::Unsolicited, all));
+        } else if pool.is_empty() {
+            let reason = if tokens.is_empty() {
+                Reason::MissingToken
+            } else {
+                Reason::UnknownToken
+            };
+            return Err((reason, all));
         }
-        if table.is_empty() {
-            return Err(Reason::Unsolicited);
-        }
-        match self.cfg.binding {
-            EgressBinding::AnyActive => Ok(named.or_else(|| {
-                if table.len() == 1 {
-                    table.snapshot().pop()
-                } else {
-                    None
-                }
-            })),
-            EgressBinding::Token => match (head.request_token(), named) {
-                (None, _) => Err(Reason::MissingToken),
-                (Some(_), None) => Err(Reason::UnknownToken),
-                (Some(_), Some(r)) => Ok(Some(r)),
-            },
+        let candidates = if named.is_some() {
+            pool.iter().map(|r| r.request_id).collect()
+        } else {
+            all
+        };
+        match self.budgets.acquire(table, &pool) {
+            Ok((bound, lease)) => Ok(Context {
+                bound: Some(bound),
+                candidates,
+                lease: Some(lease),
+            }),
+            Err(Exhausted::Tunnels) => Err((Reason::RequestTunnelCap, candidates)),
+            Err(Exhausted::Upload) => Err((Reason::RequestUploadCap, candidates)),
+            Err(Exhausted::Gone) if self.cfg.binding == EgressBinding::Token => {
+                Err((Reason::UnknownToken, candidates))
+            }
+            Err(Exhausted::Gone) => Err((Reason::Unsolicited, candidates)),
         }
     }
 
@@ -204,12 +249,27 @@ impl Inner {
         port: u16,
     ) -> Result<Authorized, AuthError> {
         let raw_target = format!("{}:{port}", sanitize(raw_host));
-        let bound = self.context(head).map_err(|reason| {
+        let Context {
+            bound,
+            candidates,
+            lease,
+        } = self.context(head).map_err(|(reason, candidates)| {
+            let detail = match reason {
+                Reason::RequestTunnelCap => {
+                    format!("limit {} per request", self.cfg.max_tunnels_per_request)
+                }
+                Reason::RequestUploadCap => format!(
+                    "limit {} bytes per request",
+                    self.cfg.max_upload_bytes_per_request
+                ),
+                _ => String::new(),
+            };
             AuthError::Deny(Box::new(Denial {
                 target: raw_target.clone(),
                 reason,
-                detail: String::new(),
+                detail,
                 bound: None,
+                candidates,
             }))
         })?;
         let host = match normalize_host(raw_host) {
@@ -220,6 +280,7 @@ impl Inner {
                     reason: Reason::InvalidHost,
                     detail: e,
                     bound,
+                    candidates,
                 })))
             }
         };
@@ -230,6 +291,7 @@ impl Inner {
                 reason,
                 detail,
                 bound,
+                candidates: candidates.clone(),
             }))
         };
         let guard = &self.cfg.dns_guard;
@@ -303,7 +365,13 @@ impl Inner {
                 bound,
             ));
         }
-        Ok(Authorized { host, ips, bound })
+        Ok(Authorized {
+            host,
+            ips,
+            bound,
+            candidates,
+            lease,
+        })
     }
 
     async fn refuse(&self, client: &mut TcpStream, peer: IpAddr, e: AuthError) {
@@ -314,8 +382,9 @@ impl Inner {
                     reason,
                     detail,
                     bound,
+                    candidates,
                 } = *d;
-                self.report(peer, &target, reason, &detail, bound.as_ref())
+                self.report(peer, &target, reason, &detail, bound.as_ref(), &candidates)
                     .await;
                 let extra = if reason == Reason::MissingToken {
                     "Proxy-Authenticate: Bearer realm=\"shield-egress\"\r\n"
@@ -328,18 +397,15 @@ impl Inner {
         }
     }
 
-    /// Resolves once the request context that allowed the connection is gone
-    /// (D78: egress only while a request is in flight). With `token`
-    /// binding that is the named request; otherwise "no request at all".
+    /// Resolves once the request the connection is attributed to has ended
+    /// (D78: egress only while that request is in flight), with either
+    /// binding. Another request still being open does not keep it alive.
     async fn context_lost(&self, auth: &Authorized) {
         if !self.cfg.require_request_context {
             return std::future::pending().await;
         }
         let table = &self.registry.active_requests;
-        let named = match self.cfg.binding {
-            EgressBinding::Token => auth.bound.as_ref().map(|b| b.request_id),
-            EgressBinding::AnyActive => None,
-        };
+        let named = auth.bound.as_ref().map(|b| b.request_id);
         let mut tick = tokio::time::interval(CONTEXT_POLL);
         loop {
             tick.tick().await;
@@ -399,6 +465,7 @@ impl Inner {
             Reason::TooManyConnections,
             &format!("limit {}", self.cfg.max_tunnels),
             None,
+            &[],
         )
         .await;
         respond(&mut client, Reason::TooManyConnections.status(), "").await;
@@ -415,11 +482,22 @@ impl Inner {
         let reason = match end {
             End::UploadCap => Reason::UploadCap,
             End::TotalCap => Reason::TotalCap,
+            End::RequestUploadCap => Reason::RequestUploadCap,
             _ => return,
         };
-        let detail = format!("closed after {} bytes up / {} bytes down", c.up(), c.down());
-        self.report(peer, target, reason, &detail, auth.bound.as_ref())
-            .await;
+        let mut detail = format!("closed after {} bytes up / {} bytes down", c.up(), c.down());
+        if let Some(total) = c.request_up() {
+            detail.push_str(&format!(", {total} bytes up for the request"));
+        }
+        self.report(
+            peer,
+            target,
+            reason,
+            &detail,
+            auth.bound.as_ref(),
+            &auth.candidates,
+        )
+        .await;
     }
 
     fn log_close(
@@ -441,6 +519,7 @@ impl Inner {
             duration_ms = c.elapsed().as_millis() as u64,
             end = %end.describe(),
             request_id = ?auth.bound.as_ref().map(|b| b.request_id),
+            candidates = %candidates_text(&auth.candidates),
             "egress connection closed"
         );
     }
@@ -451,10 +530,11 @@ impl Inner {
             return;
         };
         let raw_host = raw_host.to_string();
-        let auth = match self.authorize(&head, &raw_host, port).await {
+        let mut auth = match self.authorize(&head, &raw_host, port).await {
             Ok(a) => a,
             Err(e) => return self.refuse(&mut client, peer, e).await,
         };
+        let counters = Counters::new(auth.lease.take());
         let target = format!("{}:{port}", auth.host);
         if client
             .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
@@ -468,8 +548,15 @@ impl Inner {
         match self.check_hello(&mut client, &mut first, &auth.host).await {
             Ok(()) => {}
             Err(Some((reason, detail))) => {
-                self.report(peer, &target, reason, &detail, auth.bound.as_ref())
-                    .await;
+                self.report(
+                    peer,
+                    &target,
+                    reason,
+                    &detail,
+                    auth.bound.as_ref(),
+                    &auth.candidates,
+                )
+                .await;
                 return; // dropping the socket closes the tunnel
             }
             Err(None) => {
@@ -482,7 +569,6 @@ impl Inner {
             tracing::warn!(target: "shield::egress", %peer, dest = %target, "egress connect failed");
             return;
         };
-        let counters = Counters::new();
         let limits = self.limits();
         if let Err(end) = counters.account(Dir::Up, first.len() as u64, &limits) {
             self.end_event(peer, &target, &end, &counters, &auth).await;
@@ -558,10 +644,11 @@ impl Inner {
             return;
         };
         let raw_host = raw_host.to_string();
-        let auth = match self.authorize(&head, &raw_host, port).await {
+        let mut auth = match self.authorize(&head, &raw_host, port).await {
             Ok(a) => a,
             Err(e) => return self.refuse(&mut client, peer, e).await,
         };
+        let counters = Counters::new(auth.lease.take());
         let target = format!("{}:{port}", auth.host);
 
         // Host header must agree with the request target (no vhost fronting).
@@ -584,6 +671,7 @@ impl Inner {
                     Reason::HostMismatch,
                     &detail,
                     auth.bound.as_ref(),
+                    &auth.candidates,
                 )
                 .await;
                 respond(&mut client, Reason::HostMismatch.status(), "").await;
@@ -606,21 +694,6 @@ impl Inner {
             respond(&mut client, 400, "").await;
             return;
         };
-        let counters = Counters::new();
-        let limits = self.limits();
-        if let Err(end) = counters.account(Dir::Up, body_len, &limits) {
-            let reason = if matches!(end, End::UploadCap) {
-                Reason::UploadCap
-            } else {
-                Reason::TotalCap
-            };
-            let detail = format!("content-length {body_len}");
-            self.report(peer, &target, reason, &detail, auth.bound.as_ref())
-                .await;
-            respond(&mut client, reason.status(), "").await;
-            return;
-        }
-
         let listed: Vec<String> = head
             .header_values("connection")
             .into_iter()
@@ -649,6 +722,30 @@ impl Inner {
             out.extend_from_slice(b"\r\n");
         }
         out.extend_from_slice(b"Connection: close\r\n\r\n");
+
+        // The forwarded head carries client data too: charge head + declared
+        // body up front (per connection and against the request budget).
+        let limits = self.limits();
+        let charged = body_len.saturating_add(out.len() as u64);
+        if let Err(end) = counters.account(Dir::Up, charged, &limits) {
+            let reason = match end {
+                End::UploadCap => Reason::UploadCap,
+                End::RequestUploadCap => Reason::RequestUploadCap,
+                _ => Reason::TotalCap,
+            };
+            let detail = format!("content-length {body_len}, head {} bytes", out.len());
+            self.report(
+                peer,
+                &target,
+                reason,
+                &detail,
+                auth.bound.as_ref(),
+                &auth.candidates,
+            )
+            .await;
+            respond(&mut client, reason.status(), "").await;
+            return;
+        }
 
         let Some((mut upstream, ip)) = self.dial(&auth.ips, port).await else {
             tracing::warn!(target: "shield::egress", %peer, dest = %target, "egress connect failed");

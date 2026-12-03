@@ -29,7 +29,7 @@ For the full example, see [config/snippets/egress.yaml](../../config/snippets/eg
 
 Some libraries in some languages read only one of the two cases, so set **both**.
 
-With `binding: token`, the tool runner must take the `X-Request-Id` value that Shield attaches to the upstream request and carry it on proxy requests as `Proxy-Authorization: Bearer <id>` or `X-Shield-Request-Id: <id>`. A client that can only use environment variables can also use `HTTPS_PROXY=http://<id>@127.0.0.1:3128` (the username of Basic auth).
+With `binding: token`, the egress caller must present the request's **egress token** (a 128-bit random secret, not the `X-Request-Id`, which is sent to the LLM host and is always rejected) as `Proxy-Authorization: Bearer <token>` or `X-Shield-Egress-Token: <token>`. A client that can only use environment variables can also use `HTTPS_PROXY=http://<token>@127.0.0.1:3128` (the username of Basic auth). The token reaches the caller either through a trusted in-process integration (`ActiveRequestTable::egress_token`, `token_delivery: none`, the default) or, with `token_delivery: upstream_header`, as an `X-Shield-Egress-Token` header on the upstream request. Use `upstream_header` only when a trusted tool runner sits in front of the model and strips the header; otherwise the model server receives the token too.
 
 ### Notes by Runtime
 

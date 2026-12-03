@@ -7,12 +7,17 @@ use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use uuid::Uuid;
+
 use shield_core::{
     Action, ActiveRequest, Category, EventKind, Finding, SecurityEvent, Severity, Source, Stage,
 };
 
 /// Distinct keys tracked at once; beyond this, events are not aggregated.
 const MAX_KEYS: usize = 10_000;
+
+/// Candidate request ids listed in one event at most.
+const MAX_CANDIDATES: usize = 16;
 
 /// Why a connection was refused or closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -32,6 +37,10 @@ pub enum Reason {
     UploadCap,
     TotalCap,
     TooManyConnections,
+    /// The attributed request already holds `max_tunnels_per_request`.
+    RequestTunnelCap,
+    /// The attributed request used up `max_upload_bytes_per_request`.
+    RequestUploadCap,
 }
 
 impl Reason {
@@ -52,6 +61,8 @@ impl Reason {
             Reason::UploadCap => "upload_cap",
             Reason::TotalCap => "total_cap",
             Reason::TooManyConnections => "max_tunnels",
+            Reason::RequestTunnelCap => "request_tunnel_cap",
+            Reason::RequestUploadCap => "request_upload_cap",
         }
     }
 
@@ -69,20 +80,42 @@ impl Reason {
     pub fn status(self) -> u16 {
         match self {
             Reason::MissingToken => 407,
-            Reason::UploadCap | Reason::TotalCap => 413,
+            Reason::UploadCap | Reason::TotalCap | Reason::RequestUploadCap => 413,
+            Reason::RequestTunnelCap => 429,
             Reason::TooManyConnections => 503,
             _ => 403,
         }
     }
 }
 
+/// `candidate_requests=[id, ...]` (bounded), or empty.
+pub fn candidates_text(candidates: &[Uuid]) -> String {
+    if candidates.is_empty() {
+        return String::new();
+    }
+    let mut s = candidates
+        .iter()
+        .take(MAX_CANDIDATES)
+        .map(Uuid::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    if candidates.len() > MAX_CANDIDATES {
+        s.push_str(&format!(",+{} more", candidates.len() - MAX_CANDIDATES));
+    }
+    format!("candidate_requests=[{s}]")
+}
+
 /// Builds the event for a denial. `target` is `host:port` (sanitized).
+/// `candidates` are the in-flight requests that could have authorized the
+/// connection (all of them under `any_active`); they go into the reason
+/// text so an operator can tell which users' requests were open.
 pub fn deny_event(
     peer: IpAddr,
     target: &str,
     reason: Reason,
     detail: &str,
     bound: Option<&ActiveRequest>,
+    candidates: &[Uuid],
 ) -> SecurityEvent {
     let evidence = if detail.is_empty() {
         format!("{target} {}", reason.code())
@@ -106,7 +139,10 @@ pub fn deny_event(
     )
     .with_findings(vec![finding])
     .with_severity(reason.severity())
-    .with_reason(format!("egress denied: {evidence}"));
+    .with_reason(match candidates_text(candidates) {
+        c if c.is_empty() => format!("egress denied: {evidence}"),
+        c => format!("egress denied: {evidence}; {c}"),
+    });
     if let Some(r) = bound {
         ev = ev
             .with_request(r.request_id, r.path.clone())
