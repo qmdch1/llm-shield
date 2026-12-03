@@ -185,3 +185,47 @@ async fn unauthenticated_flood_is_rate_limited_and_aggregated() {
     let n = s.sink.events().len();
     assert!(n <= 3, "{n} events for one flooding address");
 }
+
+/// EGR-1: a request whose body is still being trickled in must not hold an
+/// active-request entry (which opens the egress window).
+#[tokio::test]
+async fn trickled_body_does_not_open_egress_window() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let slot: Arc<std::sync::Mutex<Option<shield_proxy::AppState>>> = Default::default();
+    let s = start_with(
+        |y| y,
+        |r| r,
+        |_| {},
+        {
+            let slot = slot.clone();
+            move |st| {
+                *slot.lock().unwrap() = Some(st.clone());
+                st
+            }
+        },
+    )
+    .await;
+    let state = slot.lock().unwrap().clone().unwrap();
+    let body = serde_json::to_vec(&chat_body("hi", false)).unwrap();
+    let mut tcp = tokio::net::TcpStream::connect(s.url.trim_start_matches("http://"))
+        .await
+        .unwrap();
+    let head = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {CLIENT_KEY}\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    tcp.write_all(head.as_bytes()).await.unwrap();
+    tcp.write_all(&body[..5]).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(
+        state.active_requests().len(),
+        0,
+        "egress window opened before the body was read"
+    );
+    tcp.write_all(&body[5..]).await.unwrap();
+    let mut resp = String::new();
+    tcp.read_to_string(&mut resp).await.unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    assert_eq!(state.active_requests().len(), 0);
+}

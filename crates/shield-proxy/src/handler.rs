@@ -488,18 +488,25 @@ async fn handle_inner(
         }
     }
 
-    let guard = state.active_requests().register(ActiveRequest {
-        request_id,
-        started_at: chrono::Utc::now(),
-        client_ip: source.client_ip,
-        key_id: source.key_id.clone(),
-        user_id: source.user_id.clone(),
-        path: path.clone(),
-        model: None,
-    });
+    // The active-request entry opens the egress window (EGR-1): it is
+    // registered only right before forwarding upstream, after the body
+    // was read, authenticated, validated and passed inbound policy, and
+    // dropped when the upstream response is complete.
+    let register = |model: Option<String>| {
+        state.active_requests().register(ActiveRequest {
+            request_id,
+            started_at: chrono::Utc::now(),
+            client_ip: source.client_ip,
+            key_id: source.key_id.clone(),
+            user_id: source.user_id.clone(),
+            path: path.clone(),
+            model,
+        })
+    };
 
     if endpoint == Endpoint::Models {
         let _permit = global_permit(state)?;
+        let _guard = register(None);
         return forward_models(state, request_id, key.as_ref()).await;
     }
 
@@ -650,9 +657,6 @@ async fn handle_inner(
         tracing::debug!(model = ?prepared.model, "model held by integrity probe");
         return Err(ApiError::model_integrity());
     }
-    state
-        .active_requests()
-        .update(&request_id, |r| r.model = prepared.model.clone());
 
     // Request-side tool hygiene (D55, D89, D90): blocking findings join the
     // detector findings below, alert-only findings go into an alert event.
@@ -855,6 +859,7 @@ async fn handle_inner(
     if !system_text.is_empty() {
         rctx.system_prompt = Some(system_text.into());
     }
+    let guard = register(prepared.model.clone());
     forward_generation(
         state,
         endpoint,
