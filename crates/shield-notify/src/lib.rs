@@ -675,9 +675,33 @@ fn dur(d: Duration) -> chrono::Duration {
     chrono::Duration::from_std(d).unwrap_or(chrono::Duration::MAX)
 }
 
-/// Event types folded by the dedup window (alerts, not state changes).
+/// Event types folded by the dedup window. `system.*` (checkpoints,
+/// degradation, integrity) and digests are always delivered.
 fn dedupable(kind: &str) -> bool {
-    !(kind.starts_with("principal.") || kind.starts_with("system.") || kind == "digest")
+    !(kind.starts_with("system.") || kind == "digest")
+}
+
+/// Dedup key of a delivery (OPS-6). `principal.*` events are keyed by
+/// event type, blocked principal and level, so each new block and each
+/// level change notifies once per target and window while repeats are
+/// folded into the digest; alerts are keyed by requester and category.
+fn dedup_key(d: &DueDelivery) -> String {
+    if d.event_type.starts_with("principal.") {
+        return format!(
+            "{}|{}|level:{}",
+            d.event_type,
+            d.block_target.as_deref().unwrap_or("-"),
+            d.block_level.map_or_else(|| "-".to_string(), |l| l.to_string())
+        );
+    }
+    let who = d
+        .user_id
+        .as_ref()
+        .map(|u| format!("user:{u}"))
+        .or_else(|| d.key_id.as_ref().map(|k| format!("key:{k}")))
+        .or_else(|| d.client_ip.as_ref().map(|i| format!("ip:{i}")))
+        .unwrap_or_else(|| "-".into());
+    format!("{who}|{}", d.category.as_deref().unwrap_or("-"))
 }
 
 impl Notifier {
@@ -870,14 +894,7 @@ impl Notifier {
         {
             return false;
         }
-        let who = d
-            .user_id
-            .as_ref()
-            .map(|u| format!("user:{u}"))
-            .or_else(|| d.key_id.as_ref().map(|k| format!("key:{k}")))
-            .or_else(|| d.client_ip.as_ref().map(|i| format!("ip:{i}")))
-            .unwrap_or_else(|| "-".into());
-        let key = format!("{who}|{}", d.category.as_deref().unwrap_or("-"));
+        let key = dedup_key(d);
         let sev = d.severity.parse::<Severity>().unwrap_or_default();
         let mut g = self.inner.dedup.lock().unwrap_or_else(|e| e.into_inner());
         let k = (d.target_id.clone(), key);

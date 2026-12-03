@@ -343,6 +343,64 @@ async fn type_filters_and_dedup_digest() {
     e.handle.shutdown().await;
 }
 
+fn quarantined(target: &str, level: u8) -> SecurityEvent {
+    let src = Source::from_peer("10.1.2.33".parse::<IpAddr>().unwrap());
+    let until = chrono::Utc::now() + chrono::Duration::hours(1);
+    let p: shield_core::Principal = target.parse().unwrap();
+    SecurityEvent::new(
+        EventKind::PrincipalQuarantined,
+        src,
+        Stage::Transport,
+        Action::Quarantine {
+            target: p.clone(),
+            level,
+            until,
+        },
+    )
+    .with_severity(Severity::High)
+    .with_block(Some(shield_core::BlockInfo {
+        target: p,
+        level,
+        until: Some(until),
+        strike_count: 3,
+    }))
+}
+
+/// OPS-6: a flood of `principal.quarantined` events for the same block
+/// sends one webhook per (principal, level) and window; a level change or
+/// another principal still notifies, and the rest is folded into a digest.
+#[tokio::test]
+async fn principal_events_are_deduplicated_per_block_and_level() {
+    let e = env().await;
+    let (url, mock) = mock_server(0).await;
+    let n = setup(&e, vec![target(&url, None, &[])], 300, opts()).await;
+    for _ in 0..50 {
+        e.sink.publish(&quarantined("key:default", 1)).await;
+    }
+    e.sink.publish(&quarantined("key:default", 2)).await;
+    e.sink.publish(&quarantined("ip:192.0.2.7", 1)).await;
+    e.sink.flush().await.unwrap();
+    while n.process_due().await.unwrap() > 0 {}
+    assert_eq!(
+        mock.calls.load(Ordering::SeqCst),
+        3,
+        "first block, level change, other principal"
+    );
+    e.clock.advance(Duration::from_secs(301));
+    n.process_due().await.unwrap();
+    e.sink.flush().await.unwrap();
+    n.process_due().await.unwrap();
+    let hits = mock.hits.lock().unwrap().clone();
+    assert_eq!(hits.len(), 4);
+    let v: serde_json::Value = serde_json::from_str(&hits[3].1).unwrap();
+    assert_eq!(v["digest"]["suppressed"], 49);
+    assert_eq!(
+        v["digest"]["dedup_key"],
+        "principal.quarantined|key:default|level:1"
+    );
+    e.handle.shutdown().await;
+}
+
 #[tokio::test]
 async fn spawned_worker_delivers_on_wake() {
     let e = env().await;

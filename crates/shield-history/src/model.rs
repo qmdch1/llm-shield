@@ -201,6 +201,10 @@ pub struct DueDelivery {
     pub user_id: Option<String>,
     pub client_ip: Option<String>,
     pub category: Option<String>,
+    /// `block.target` of the event (`principal.*` events).
+    pub block_target: Option<String>,
+    /// `block.level` of the event (`principal.*` events).
+    pub block_level: Option<i64>,
 }
 
 /// Result of one delivery attempt.
