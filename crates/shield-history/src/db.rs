@@ -28,8 +28,63 @@ fn normalize_url(url: &str) -> String {
     }
 }
 
+/// File path of a `sqlite://path?query` URL (`None` for in-memory).
+pub(crate) fn sqlite_file_path(url: &str) -> Option<&std::path::Path> {
+    let rest = url
+        .strip_prefix("sqlite://")
+        .or_else(|| url.strip_prefix("sqlite:"))?;
+    let path = rest.split('?').next().unwrap_or(rest);
+    (!path.is_empty() && !path.contains(":memory:")).then(|| std::path::Path::new(path))
+}
+
+/// Creates the SQLite file with mode 0600 before SQLite opens it (SQLite
+/// gives `-wal` / `-shm` the mode of the main file), unix only.
+fn precreate_private(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path);
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Sets the database file and its `-wal` / `-shm` side files to 0600
+/// (unix). Existing files created with a looser umask are fixed too.
+pub(crate) fn restrict_db_files(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for suffix in ["", "-wal", "-shm"] {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            let p = std::path::PathBuf::from(name);
+            if let Ok(meta) = std::fs::metadata(&p) {
+                if meta.permissions().mode() & 0o077 != 0 {
+                    if let Err(e) =
+                        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))
+                    {
+                        tracing::warn!(path = %p.display(), error = %e, "cannot restrict history file mode to 0600");
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 pub(crate) async fn connect(url: &str, max_connections: u32) -> Result<AnyPool, HistoryError> {
     sqlx::any::install_default_drivers();
+    let db_file = sqlite_file_path(url);
+    if let Some(p) = db_file {
+        precreate_private(p);
+    }
     if url.starts_with("postgres") && !cfg!(feature = "postgres") {
         return Err(HistoryError::Config(
             "PostgreSQL URL given but shield-history was built without the `postgres` feature"
@@ -73,6 +128,9 @@ pub(crate) async fn connect(url: &str, max_connections: u32) -> Result<AnyPool, 
             .await?;
     }
     migrate(&pool).await?;
+    if let Some(p) = db_file {
+        restrict_db_files(p);
+    }
     Ok(pool)
 }
 

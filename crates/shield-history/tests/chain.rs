@@ -362,3 +362,27 @@ async fn retention_signs_anchors_for_all_chains() {
     assert!(!rep.ok);
     handle.shutdown().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn db_wal_and_shm_files_are_0600() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = env();
+    let db = e.dir.path().join("h.db");
+    // A database left behind by an older version with loose modes.
+    std::fs::write(&db, b"").unwrap();
+    std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (sink, handle) = e.start().await;
+    publish_n(&sink, 3, &e.clock).await;
+    for suffix in ["", "-wal", "-shm"] {
+        let mut name = db.as_os_str().to_owned();
+        name.push(suffix);
+        let p = PathBuf::from(name);
+        if let Ok(m) = std::fs::metadata(&p) {
+            assert_eq!(m.permissions().mode() & 0o777, 0o600, "{}", p.display());
+        } else {
+            assert_ne!(suffix, "", "main db file must exist");
+        }
+    }
+    handle.shutdown().await;
+}

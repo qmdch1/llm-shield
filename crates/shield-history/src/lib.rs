@@ -27,7 +27,7 @@ pub mod record;
 mod store;
 mod writer;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -447,7 +447,7 @@ fn resolve_chain_key(
     if cfg.url.contains(":memory:") {
         return Ok(ChainKey::random());
     }
-    if let Some(db) = sqlite_file_path(&cfg.url) {
+    if let Some(db) = db::sqlite_file_path(&cfg.url) {
         let mut name = db.as_os_str().to_owned();
         name.push(".chain.key");
         let p = PathBuf::from(name);
@@ -462,13 +462,4 @@ fn resolve_chain_key(
         "the audit chain needs a key: set history.raw_encryption_key_file or a chain key file"
             .into(),
     ))
-}
-
-/// File path of a `sqlite://path?query` URL.
-fn sqlite_file_path(url: &str) -> Option<&Path> {
-    let rest = url
-        .strip_prefix("sqlite://")
-        .or_else(|| url.strip_prefix("sqlite:"))?;
-    let path = rest.split('?').next().unwrap_or(rest);
-    (!path.is_empty()).then(|| Path::new(path))
 }
