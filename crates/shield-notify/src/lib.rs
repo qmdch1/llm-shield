@@ -136,7 +136,9 @@ fn v4_internal(v: Ipv4Addr) -> bool {
 /// Loopback, private, link-local, metadata, CGNAT, multicast, reserved,
 /// documentation and IPv6 equivalents (ULA `fc00::/7` incl. `fd00::/8`,
 /// link-local, site-local, multicast). IPv4 embedded in IPv6 (mapped,
-/// compatible, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`) is checked as IPv4.
+/// compatible, NAT64 `64:ff9b::/96`, IPv4-translated `::ffff:0:0/96`, 6to4
+/// `2002::/16`) is checked as IPv4; the local-use NAT64 prefix
+/// `64:ff9b:1::/48` (RFC 8215) is always internal.
 pub fn is_internal_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => v4_internal(v),
@@ -151,6 +153,15 @@ pub fn is_internal_ip(ip: IpAddr) -> bool {
                 return v4_internal(embedded(seg[6], seg[7]));
             }
             if seg[0] == 0x64 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0] {
+                return v4_internal(embedded(seg[6], seg[7]));
+            }
+            if seg[0] == 0x64 && seg[1] == 0xff9b && seg[2] == 1 {
+                // 64:ff9b:1::/48 local-use NAT64 (RFC 8215): translates into
+                // a private network by definition, whatever IPv4 it embeds.
+                return true;
+            }
+            if seg[..4] == [0, 0, 0, 0] && seg[4] == 0xffff && seg[5] == 0 {
+                // IPv4-translated ::ffff:0:a.b.c.d (RFC 2765 / SIIT).
                 return v4_internal(embedded(seg[6], seg[7]));
             }
             if seg[0] == 0x2002 {
@@ -1070,6 +1081,8 @@ mod tests {
         assert!(validate_target_url("https://[fd00::1]/x", &p).is_err());
         assert!(validate_target_url("https://[::ffff:127.0.0.1]/x", &p).is_err());
         assert!(validate_target_url("https://[64:ff9b::a9fe:a9fe]/x", &p).is_err());
+        assert!(validate_target_url("https://[64:ff9b:1::a9fe:a9fe]/x", &p).is_err());
+        assert!(validate_target_url("https://[::ffff:0:a9fe:a9fe]/x", &p).is_err());
         assert!(validate_target_url("https://0.0.0.0/x", &p).is_err());
         assert!(validate_target_url("https://LOCALHOST./x", &p).is_err());
         assert!(validate_target_url("https://93.184.215.14/x", &p).is_ok());
@@ -1096,6 +1109,14 @@ mod tests {
             "::ffff:10.0.0.1",
             "2002:a00:1::1",
             "64:ff9b::7f00:1",
+            // RFC 8215 local-use NAT64, any embedded address.
+            "64:ff9b:1::a00:1",
+            "64:ff9b:1::5db8:d70e",
+            "64:ff9b:1:ffff::1",
+            // IPv4-translated ::ffff:0:a.b.c.d.
+            "::ffff:0:7f00:1",
+            "::ffff:0:a9fe:a9fe",
+            "::ffff:0:a00:1",
         ] {
             assert!(is_internal_ip(ip.parse().unwrap()), "{ip}");
         }
@@ -1104,6 +1125,8 @@ mod tests {
             "1.1.1.1",
             "2606:4700::1111",
             "2002:5db8:d70e::1",
+            "::ffff:0:5db8:d70e",
+            "64:ff9b::5db8:d70e",
         ] {
             assert!(!is_internal_ip(ip.parse().unwrap()), "{ip}");
         }
