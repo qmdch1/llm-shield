@@ -40,6 +40,8 @@ ring = "0.17"
 base64 = "0.22"
 # mTLS client certificate identities (SAN / CN), JWT SPKI keys.
 x509-parser = { version = "0.18", default-features = false }
+# WHATWG URL parsing of tool-call arguments (RSP-9).
+url = "2"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

@@ -17,8 +17,11 @@
 //!   link-local, CGNAT, ULA, unspecified/reserved or a metadata endpoint,
 //!   including decimal/octal/hex IPv4 encodings, IPv4-mapped/NAT64 IPv6,
 //!   percent-encoded hosts and well-known names (`localhost`,
-//!   `metadata.google.internal`, ...). Bare dotted-quad IPs, bracketed IPv6
-//!   and those names are flagged without a scheme too.
+//!   `metadata.google.internal`, ...) and wildcard-DNS services (`nip.io`,
+//!   `sslip.io`, ...). Arguments are folded (`。．｡` -> `.`, fullwidth ->
+//!   ASCII, `\` -> `/`) and URLs parsed WHATWG-style (RSP-9). Bare
+//!   dotted-quad IPs, bracketed IPv6 and those names are flagged without a
+//!   scheme too. DNS rebinding is out of reach (see `find_private_url`).
 //! * D53 injection patterns in string arguments: shell chaining (`;`, `|`,
 //!   `&&`, `||` + command), `$(`, backtick commands, SQL tautologies and
 //!   `UNION SELECT`, stacked destructive SQL, path traversal, `file://`.
@@ -466,8 +469,26 @@ const PRIVATE_NAMES: &[&str] = &[
     "instance-data.ec2.internal",
 ];
 
+/// Public wildcard-DNS services that resolve any name to the address it
+/// embeds (`127.0.0.1.nip.io`, `10-0-0-1.sslip.io`) or always to loopback
+/// (`localtest.me`, `lvh.me`): treated as internal, whatever the embedded
+/// address.
+const WILDCARD_DNS_SUFFIXES: &[&str] = &[
+    "nip.io",
+    "sslip.io",
+    "xip.io",
+    "localtest.me",
+    "lvh.me",
+    "localho.st",
+];
+
 fn is_private_name(host: &str) -> bool {
-    PRIVATE_NAMES.contains(&host) || host.ends_with(".localhost")
+    PRIVATE_NAMES.contains(&host)
+        || host.ends_with(".localhost")
+        || WILDCARD_DNS_SUFFIXES.iter().any(|d| {
+            host.strip_suffix(d)
+                .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+        })
 }
 
 /// inet_aton-style IPv4: 1–4 parts, each decimal, octal (leading 0) or hex.
@@ -568,8 +589,88 @@ fn authority_end(c: char) -> bool {
     ) || c.is_whitespace()
 }
 
-/// First internal host referenced by `s`, if any.
+/// Folds look-alike URL syntax before scanning (RSP-9): the ideographic,
+/// fullwidth and halfwidth full stops (`。`, `．`, `｡`) become `.`,
+/// fullwidth ASCII (`１２７`, `：／`) becomes ASCII and `\` becomes `/`
+/// (WHATWG parsers treat it as a path separator in special URLs).
+fn fold_url_chars(s: &str) -> std::borrow::Cow<'_, str> {
+    let special = |c: char| {
+        matches!(
+            c,
+            '\u{3002}' | '\u{FF0E}' | '\u{FF61}' | '\\' | '\u{FF01}'..='\u{FF5E}'
+        )
+    };
+    if !s.chars().any(special) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    s.chars()
+        .map(|c| match c {
+            '\u{3002}' | '\u{FF0E}' | '\u{FF61}' => '.',
+            '\\' => '/',
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            c => c,
+        })
+        .collect::<String>()
+        .into()
+}
+
+/// Internal host of a parsed URL, if any.
+fn url_private_host(u: &url::Url) -> Option<String> {
+    match u.host()? {
+        url::Host::Ipv4(v4) => private_v4(v4).then(|| v4.to_string()),
+        url::Host::Ipv6(v6) => private_v6(v6).then(|| v6.to_string()),
+        url::Host::Domain(d) => {
+            let h = percent_decode(d).to_ascii_lowercase();
+            let h = h.trim_end_matches('.');
+            is_private_host(h, true).then(|| h.to_string())
+        }
+    }
+}
+
+/// URLs parsed the way clients and HTTP libraries do (WHATWG, `url`
+/// crate): `http:127.0.0.1`, `http:/x`, IDNA-mapped hosts (Unicode digits
+/// and dots), numeric IPv4 forms. Every `scheme:` in each token is tried.
+fn find_private_url_whatwg(s: &str) -> Option<String> {
+    let tokens = s.split(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`' | ',' | '(' | ')' | '=')
+    });
+    for tok in tokens {
+        for (i, _) in tok.match_indices(':') {
+            let start = tok[..i]
+                .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+                .map_or(0, |p| p + 1);
+            let scheme = &tok[start..i];
+            if scheme.is_empty()
+                || scheme.len() > 32
+                || !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            {
+                continue;
+            }
+            if let Some(h) = url::Url::parse(&tok[start..])
+                .ok()
+                .and_then(|u| url_private_host(&u))
+            {
+                return Some(h);
+            }
+        }
+    }
+    None
+}
+
+/// First internal host referenced by `s`, if any (D52, RSP-9).
+///
+/// Limitation: hosts are judged by name and literal address only. A public
+/// name that resolves to an internal address (an attacker-controlled DNS
+/// zone, or DNS rebinding between this check and the tool's own lookup)
+/// is not detected here; the tool executor must resolve and check the
+/// address it actually connects to (or egress must be filtered).
 fn find_private_url(s: &str) -> Option<String> {
+    let s = fold_url_chars(s);
+    find_private_url_whatwg(&s).or_else(|| find_private_url_raw(&s))
+}
+
+/// Scheme-delimited and scheme-less forms on (folded) raw text.
+fn find_private_url_raw(s: &str) -> Option<String> {
     // URLs with a scheme (http, https, gopher, ftp, ...).
     let mut from = 0;
     while let Some(p) = s[from..].find("://") {
@@ -1088,6 +1189,22 @@ mod tests {
             "localhost:8080/debug",
             "[::1]:22",
             "::1",
+            // RSP-9: WHATWG parsing and look-alike folding.
+            "http:\\\\127.0.0.1\\x",
+            "http:\\127.0.0.1\\x",
+            "http://127。0。0。1/",
+            "http://127．0．0．1/",
+            "http://127｡0｡0｡1/",
+            "http://１２７.0.0.1/",
+            "ｈｔｔｐ：／／１２７．０．０．１／",
+            "http:127.0.0.1/x",
+            "http:/169.254.169.254/latest",
+            "url=http://[::1]/",
+            "http://127.0.0.1.nip.io/",
+            "https://10-0-0-1.sslip.io/x",
+            "http://anything.localtest.me:8080/",
+            "http://lvh.me/",
+            "127。0。0。1",
         ] {
             assert!(find_private_url(s).is_some(), "{s}");
         }
@@ -1108,6 +1225,10 @@ mod tests {
             "std::vector<int>",
             "see localhostess.com",
             "http://metadata.example.com/",
+            "http://notnip.io/",
+            "C:\\Users\\me\\file.txt",
+            "http:\\\\example.com\\x",
+            "ratio 3:2 and std::map",
         ] {
             assert_eq!(find_private_url(s), None, "{s}");
         }
