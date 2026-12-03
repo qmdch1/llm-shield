@@ -515,6 +515,17 @@ fn sanitize_function(f: &mut Map<String, Value>) {
     }
 }
 
+/// Whether any response-side inspection runs (inspectors, moderators, tool
+/// guard or loop breaker). When it does, a generation body that is not a
+/// completion object is refused instead of forwarded uninspected.
+pub(crate) fn inspection_active(state: &AppState) -> bool {
+    let cfg = state.config();
+    !state.registry().response_inspectors.is_empty()
+        || !state.registry().response_moderators.is_empty()
+        || cfg.tool_guard.enabled
+        || cfg.stream.loop_breaker.action != shield_config::GuardAction::Off
+}
+
 /// Whether `logprobs` must be removed from responses (see module docs).
 pub(crate) fn drop_logprobs(state: &AppState) -> bool {
     state.config().inbound.params.strip_response_logprobs
@@ -661,13 +672,20 @@ fn block_choice(endpoint: Endpoint, c: &mut Map<String, Value>) {
     c.insert("finish_reason".into(), Value::from("content_filter"));
 }
 
-/// Inspects a non-streaming completion body in place.
+/// The upstream body is not a completion object and must not be forwarded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Malformed;
+
+/// Inspects a non-streaming completion body in place. Fails when inspection
+/// is active and the body is not an object with a `choices` array: such a
+/// body carries nothing the inspectors would look at, so forwarding it would
+/// bypass them (RSP-1).
 pub(crate) async fn inspect_json_response(
     state: &AppState,
     endpoint: Endpoint,
     ctx: &InspectCtx,
     body: &mut Value,
-) {
+) -> Result<(), Malformed> {
     let drop_lp = drop_logprobs(state);
     let factories = &state.registry().response_inspectors;
     let ctx = ctx.with_stage(Stage::ResponseFinal);
@@ -676,13 +694,28 @@ pub(crate) async fn inspect_json_response(
     let mut tracker = ResponseTracker::default();
     let mut redacted = false;
 
-    let Some(obj) = body.as_object_mut() else {
-        return;
-    };
+    let well_formed = body
+        .as_object()
+        .is_some_and(|o| o.get("choices").is_some_and(Value::is_array));
+    if !well_formed {
+        if !inspection_active(state) {
+            if let Some(obj) = body.as_object_mut() {
+                sanitize_top_level(obj);
+            }
+            return Ok(());
+        }
+        protocol_finding(&mut tracker, "response_malformed_body");
+        if let Some(ev) = tracker.take_event(&ctx, false) {
+            state.registry().publish(&ev).await;
+        }
+        return Err(Malformed);
+    }
+    let obj = body.as_object_mut().expect("checked above");
     sanitize_top_level(obj);
-    let Some(choices) = obj.get_mut("choices").and_then(Value::as_array_mut) else {
-        return;
-    };
+    let choices = obj
+        .get_mut("choices")
+        .and_then(Value::as_array_mut)
+        .expect("checked above");
     choices.retain(Value::is_object);
     // (position, index, moderated text) of choices that were not blocked.
     let mut to_moderate: Vec<(usize, u64, String)> = Vec::new();
@@ -762,4 +795,5 @@ pub(crate) async fn inspect_json_response(
     if let Some(ev) = tracker.take_event(&ctx, redacted) {
         state.registry().publish(&ev).await;
     }
+    Ok(())
 }

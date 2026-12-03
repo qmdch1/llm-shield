@@ -1140,8 +1140,13 @@ async fn forward_generation(
             .unwrap_or_else(|| held.input_tokens.saturating_add(estimate_output_tokens(&v)));
         r.settle(actual);
     }
-    if endpoint.generates_text() {
-        inspect_json_response(state, endpoint, &ctx, &mut v).await;
+    if endpoint.generates_text()
+        && inspect_json_response(state, endpoint, &ctx, &mut v)
+            .await
+            .is_err()
+    {
+        drop(held);
+        return Err(ApiError::upstream(StatusCode::BAD_GATEWAY));
     }
     drop(held);
     Ok(json_response(StatusCode::OK, &v))
