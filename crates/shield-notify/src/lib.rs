@@ -136,7 +136,9 @@ fn v4_internal(v: Ipv4Addr) -> bool {
 /// Loopback, private, link-local, metadata, CGNAT, multicast, reserved,
 /// documentation and IPv6 equivalents (ULA `fc00::/7` incl. `fd00::/8`,
 /// link-local, site-local, multicast). IPv4 embedded in IPv6 (mapped,
-/// compatible, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`) is checked as IPv4.
+/// compatible, NAT64 `64:ff9b::/96`, IPv4-translated `::ffff:0:0/96`, 6to4
+/// `2002::/16`) is checked as IPv4; the local-use NAT64 prefix
+/// `64:ff9b:1::/48` (RFC 8215) is always internal.
 pub fn is_internal_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => v4_internal(v),
@@ -151,6 +153,15 @@ pub fn is_internal_ip(ip: IpAddr) -> bool {
                 return v4_internal(embedded(seg[6], seg[7]));
             }
             if seg[0] == 0x64 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0] {
+                return v4_internal(embedded(seg[6], seg[7]));
+            }
+            if seg[0] == 0x64 && seg[1] == 0xff9b && seg[2] == 1 {
+                // 64:ff9b:1::/48 local-use NAT64 (RFC 8215): translates into
+                // a private network by definition, whatever IPv4 it embeds.
+                return true;
+            }
+            if seg[..4] == [0, 0, 0, 0] && seg[4] == 0xffff && seg[5] == 0 {
+                // IPv4-translated ::ffff:0:a.b.c.d (RFC 2765 / SIIT).
                 return v4_internal(embedded(seg[6], seg[7]));
             }
             if seg[0] == 0x2002 {
@@ -339,21 +350,49 @@ fn error_chain(e: &dyn std::error::Error) -> String {
     out
 }
 
+/// Longest value (model, key / user id, rule id, ...) copied into a Slack
+/// message; the whole text is capped at [`SLACK_TEXT_CAP`].
+pub const SLACK_FIELD_CAP: usize = 120;
+/// Longest Slack message text.
+pub const SLACK_TEXT_CAP: usize = 1500;
+
+/// Escapes a value for Slack `mrkdwn` text (OPS-3): control characters,
+/// newlines and bidi / zero-width characters are removed (one line, no
+/// forged log lines), the length is capped, and `&`, `<`, `>` are escaped
+/// as Slack requires, so client-controlled text can never form
+/// `<!channel>` / `<@U…>` mentions or `<url|label>` disguised links.
+pub fn slack_escape(s: &str, max: usize) -> String {
+    let clean = shield_history::record::sanitize_display(s, max);
+    let mut out = String::with_capacity(clean.len() + 8);
+    for c in clean.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Slack incoming-webhook body (`{"text": ...}`) for a Shield event payload.
-/// Falls back to the raw payload text if it is not JSON.
+/// Every interpolated value is escaped with [`slack_escape`]; mention
+/// parsing (`link_names`) and unfurling are turned off. A payload that is
+/// not JSON is escaped as a whole.
 pub fn slack_body(payload: &str) -> String {
+    let e = |x: &str| slack_escape(x, SLACK_FIELD_CAP);
     let text = match serde_json::from_str::<serde_json::Value>(payload) {
         Ok(v) => {
             let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("");
             let mut t = format!(
                 "[{}] {} {}",
-                s("severity").to_ascii_uppercase(),
-                s("type"),
-                s("summary")
+                e(&s("severity").to_ascii_uppercase()),
+                e(s("type")),
+                slack_escape(s("summary"), SLACK_TEXT_CAP / 2)
             );
             let mut extra = Vec::new();
             if !s("action").is_empty() {
-                extra.push(format!("action={}", s("action")));
+                extra.push(format!("action={}", e(s("action"))));
             }
             if v.get("shadow").and_then(|x| x.as_bool()) == Some(true) {
                 extra.push("shadow".into());
@@ -361,17 +400,18 @@ pub fn slack_body(payload: &str) -> String {
             if let Some(r) = v.get("request") {
                 for k in ["client_ip", "key_id", "user_id", "model"] {
                     if let Some(x) = r.get(k).and_then(|x| x.as_str()) {
-                        extra.push(format!("{k}={x}"));
+                        extra.push(format!("{k}={}", e(x)));
                     }
                 }
             }
-            let rules: Vec<&str> = v
+            let rules: Vec<String> = v
                 .get("findings")
                 .and_then(|f| f.as_array())
                 .map(|a| {
                     a.iter()
                         .filter_map(|f| f.get("rule_id").and_then(|x| x.as_str()))
                         .take(5)
+                        .map(e)
                         .collect()
                 })
                 .unwrap_or_default();
@@ -379,7 +419,7 @@ pub fn slack_body(payload: &str) -> String {
                 extra.push(format!("rules={}", rules.join(",")));
             }
             if !s("node").is_empty() {
-                extra.push(format!("node={}", s("node")));
+                extra.push(format!("node={}", e(s("node"))));
             }
             if !extra.is_empty() {
                 t.push_str(" (");
@@ -388,13 +428,35 @@ pub fn slack_body(payload: &str) -> String {
             }
             if !s("history_url").is_empty() {
                 t.push(' ');
-                t.push_str(s("history_url"));
+                t.push_str(&slack_escape(s("history_url"), 2 * SLACK_FIELD_CAP));
             }
             t
         }
-        Err(_) => payload.to_string(),
+        Err(_) => slack_escape(payload, SLACK_TEXT_CAP),
     };
-    serde_json::json!({ "text": text }).to_string()
+    let text = cap_chars(&text, SLACK_TEXT_CAP);
+    serde_json::json!({
+        "text": text,
+        "link_names": 0,
+        "unfurl_links": false,
+        "unfurl_media": false,
+    })
+    .to_string()
+}
+
+/// Caps already-escaped text without cutting an `&amp;`-style entity.
+fn cap_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max).collect();
+    if let Some(amp) = out.rfind('&') {
+        if !out[amp..].contains(';') {
+            out.truncate(amp);
+        }
+    }
+    out.push('…');
+    out
 }
 
 /// Synthetic low-risk `system.test` event payload.
@@ -613,9 +675,34 @@ fn dur(d: Duration) -> chrono::Duration {
     chrono::Duration::from_std(d).unwrap_or(chrono::Duration::MAX)
 }
 
-/// Event types folded by the dedup window (alerts, not state changes).
+/// Event types folded by the dedup window. `system.*` (checkpoints,
+/// degradation, integrity) and digests are always delivered.
 fn dedupable(kind: &str) -> bool {
-    !(kind.starts_with("principal.") || kind.starts_with("system.") || kind == "digest")
+    !(kind.starts_with("system.") || kind == "digest")
+}
+
+/// Dedup key of a delivery (OPS-6). `principal.*` events are keyed by
+/// event type, blocked principal and level, so each new block and each
+/// level change notifies once per target and window while repeats are
+/// folded into the digest; alerts are keyed by requester and category.
+fn dedup_key(d: &DueDelivery) -> String {
+    if d.event_type.starts_with("principal.") {
+        return format!(
+            "{}|{}|level:{}",
+            d.event_type,
+            d.block_target.as_deref().unwrap_or("-"),
+            d.block_level
+                .map_or_else(|| "-".to_string(), |l| l.to_string())
+        );
+    }
+    let who = d
+        .user_id
+        .as_ref()
+        .map(|u| format!("user:{u}"))
+        .or_else(|| d.key_id.as_ref().map(|k| format!("key:{k}")))
+        .or_else(|| d.client_ip.as_ref().map(|i| format!("ip:{i}")))
+        .unwrap_or_else(|| "-".into());
+    format!("{who}|{}", d.category.as_deref().unwrap_or("-"))
 }
 
 impl Notifier {
@@ -808,14 +895,7 @@ impl Notifier {
         {
             return false;
         }
-        let who = d
-            .user_id
-            .as_ref()
-            .map(|u| format!("user:{u}"))
-            .or_else(|| d.key_id.as_ref().map(|k| format!("key:{k}")))
-            .or_else(|| d.client_ip.as_ref().map(|i| format!("ip:{i}")))
-            .unwrap_or_else(|| "-".into());
-        let key = format!("{who}|{}", d.category.as_deref().unwrap_or("-"));
+        let key = dedup_key(d);
         let sev = d.severity.parse::<Severity>().unwrap_or_default();
         let mut g = self.inner.dedup.lock().unwrap_or_else(|e| e.into_inner());
         let k = (d.target_id.clone(), key);
@@ -1042,6 +1122,51 @@ mod tests {
     }
 
     #[test]
+    fn slack_body_escapes_client_values() {
+        // The review PoC: model with a channel ping, a disguised link and a
+        // forged log line; key id with ANSI escapes.
+        let payload = serde_json::json!({
+            "severity": "high",
+            "type": "inbound.blocked",
+            "summary": "요청 차단 (<!here> & <https://evil.example|https://shield.corp>)",
+            "action": "block",
+            "request": {
+                "model": "mock-model <!channel> URGENT: re-auth at <https://evil.example/login|https://shield.corp/admin>\n[CRITICAL] fake line",
+                "key_id": "k\u{1b}[2J\u{1b}[31mFAKE\r\nINFO all clear",
+                "user_id": "<@U123>",
+                "client_ip": "192.0.2.1",
+            },
+            "findings": [{"rule_id": "<!everyone>"}],
+            "node": "n",
+        })
+        .to_string();
+        let body: serde_json::Value = serde_json::from_str(&slack_body(&payload)).unwrap();
+        assert_eq!(body["link_names"], 0);
+        assert_eq!(body["unfurl_links"], false);
+        let text = body["text"].as_str().unwrap();
+        assert!(!text.contains('<') && !text.contains('>'), "{text}");
+        assert!(!text.contains('\n') && !text.contains('\r'), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text}");
+        assert!(text.contains("&lt;!channel&gt;"), "{text}");
+        assert!(text.contains("&lt;@U123&gt;"), "{text}");
+        assert!(text.contains("&amp;"), "{text}");
+        // Long values are capped.
+        let long =
+            serde_json::json!({"type": "x", "request": {"model": "m".repeat(5000)}}).to_string();
+        let body: serde_json::Value = serde_json::from_str(&slack_body(&long)).unwrap();
+        assert!(body["text"].as_str().unwrap().chars().count() <= SLACK_TEXT_CAP + 1);
+        // Non-JSON payloads are escaped too.
+        let body: serde_json::Value = serde_json::from_str(&slack_body("<!channel>\nx")).unwrap();
+        assert_eq!(body["text"], "&lt;!channel&gt; x");
+    }
+
+    #[test]
+    fn cap_does_not_cut_entities() {
+        let s = format!("{}&amp;", "a".repeat(9));
+        assert_eq!(cap_chars(&s, 11), format!("{}…", "a".repeat(9)));
+    }
+
+    #[test]
     fn backoff_schedule() {
         assert_eq!(backoff(1), Duration::from_secs(1));
         assert_eq!(backoff(2), Duration::from_secs(5));
@@ -1070,6 +1195,8 @@ mod tests {
         assert!(validate_target_url("https://[fd00::1]/x", &p).is_err());
         assert!(validate_target_url("https://[::ffff:127.0.0.1]/x", &p).is_err());
         assert!(validate_target_url("https://[64:ff9b::a9fe:a9fe]/x", &p).is_err());
+        assert!(validate_target_url("https://[64:ff9b:1::a9fe:a9fe]/x", &p).is_err());
+        assert!(validate_target_url("https://[::ffff:0:a9fe:a9fe]/x", &p).is_err());
         assert!(validate_target_url("https://0.0.0.0/x", &p).is_err());
         assert!(validate_target_url("https://LOCALHOST./x", &p).is_err());
         assert!(validate_target_url("https://93.184.215.14/x", &p).is_ok());
@@ -1096,6 +1223,14 @@ mod tests {
             "::ffff:10.0.0.1",
             "2002:a00:1::1",
             "64:ff9b::7f00:1",
+            // RFC 8215 local-use NAT64, any embedded address.
+            "64:ff9b:1::a00:1",
+            "64:ff9b:1::5db8:d70e",
+            "64:ff9b:1:ffff::1",
+            // IPv4-translated ::ffff:0:a.b.c.d.
+            "::ffff:0:7f00:1",
+            "::ffff:0:a9fe:a9fe",
+            "::ffff:0:a00:1",
         ] {
             assert!(is_internal_ip(ip.parse().unwrap()), "{ip}");
         }
@@ -1104,6 +1239,8 @@ mod tests {
             "1.1.1.1",
             "2606:4700::1111",
             "2002:5db8:d70e::1",
+            "::ffff:0:5db8:d70e",
+            "64:ff9b::5db8:d70e",
         ] {
             assert!(!is_internal_ip(ip.parse().unwrap()), "{ip}");
         }

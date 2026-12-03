@@ -765,7 +765,7 @@ impl HistoryStore {
         let rows = sqlx::query(
             "SELECT d.id, d.event_id, d.target_id, d.attempts, d.created_at, \
              e.type, e.severity, e.payload, e.key_id, e.user_id, e.client_ip, e.category, \
-             t.url, t.secret_enc \
+             e.block_target, e.block_level, t.url, t.secret_enc \
              FROM deliveries d \
              JOIN events e ON e.id = d.event_id \
              JOIN notify_targets t ON t.id = d.target_id \
@@ -803,6 +803,8 @@ impl HistoryStore {
                 user_id: os(r, "user_id")?,
                 client_ip: os(r, "client_ip")?,
                 category: os(r, "category")?,
+                block_target: os(r, "block_target")?,
+                block_level: oi(r, "block_level")?,
             });
         }
         Ok(out)

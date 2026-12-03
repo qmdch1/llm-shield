@@ -213,6 +213,10 @@ async fn blocks_list_and_release() {
 
     let (_, v) = call(&e.app, Method::GET, "/admin/blocks?active=true", None).await;
     assert_eq!(v["items"][0]["target"], "key:team-a");
+    // Shared key without a signed user: blocked from that IP only (OPS-2).
+    assert_eq!(v["items"][0]["scope"], "key_from_ip");
+    assert_eq!(v["items"][0]["ip"], "192.168.1.1");
+    assert_eq!(v["items"][0]["suppressed_hits"], 0);
 
     let (s, v) = call(
         &e.app,
@@ -238,7 +242,7 @@ async fn blocks_list_and_release() {
     let (_, v) = call(
         &e.app,
         Method::GET,
-        "/admin/blocks/history?target=key:team-a",
+        "/admin/blocks/history?target=key-ip:192.168.1.1/team-a",
         None,
     )
     .await;
