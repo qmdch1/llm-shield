@@ -121,6 +121,9 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
         if jwt.leeway_s > 600 {
             e.push("auth.jwt.leeway_s must be <= 600".into());
         }
+        if jwt.jwks_max_age_s < jwt.jwks_refresh_s {
+            e.push("auth.jwt.jwks_max_age_s must be >= jwks_refresh_s".into());
+        }
         if jwt.jwks_refresh_s < 30 {
             e.push("auth.jwt.jwks_refresh_s must be >= 30".into());
         }

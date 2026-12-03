@@ -12,7 +12,9 @@
 //!
 //! Keys come from PEM files (SPKI) or a JWKS URL cached for
 //! `jwks_refresh_s`; an unknown `kid` triggers an early refresh at most
-//! every [`MIN_REFETCH`].
+//! every [`MIN_REFETCH`]. Refreshes are single-flight and never block
+//! requests that can be verified with the current keys; keys older than
+//! `jwks_max_age_s` are dropped (fail closed) (ING-7).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -243,11 +245,25 @@ fn parse_jwks(bytes: &[u8]) -> Result<Vec<PublicKey>, String> {
         .collect())
 }
 
+/// JWKS keys with a single-flight refresh (ING-7).
+///
+/// The state lock is a plain mutex held only to read or swap the key set,
+/// never across the fetch. Of the requests that find the keys due for a
+/// refresh, one fetches; with current keys in hand the others (and the
+/// periodic refresh itself, which runs in the background) keep verifying
+/// with them. Only requests that cannot be served without new keys (no
+/// keys yet, keys past `max_age`, unknown `kid`) wait for the fetch in
+/// flight. Keys older than `max_age` are never used: JWT auth fails closed
+/// while the JWKS endpoint stays unreachable.
 struct JwksCache {
     url: String,
     refresh: Duration,
+    max_age: Duration,
+    min_refetch: Duration,
     client: reqwest::Client,
-    state: tokio::sync::Mutex<JwksState>,
+    state: std::sync::Mutex<JwksState>,
+    /// Held by the one fetch in flight.
+    refreshing: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -257,25 +273,104 @@ struct JwksState {
     attempted_at: Option<Instant>,
 }
 
+/// What a request needs from the cache.
+struct Snapshot {
+    /// Keys usable now (`None`: none, or past the max age).
+    keys: Option<Arc<Vec<PublicKey>>>,
+    stale: bool,
+    unknown_kid: bool,
+    may_retry: bool,
+}
+
 impl JwksCache {
-    /// Current keys; refreshes when stale or when `kid` is unknown.
-    async fn keys(&self, kid: Option<&str>) -> Arc<Vec<PublicKey>> {
-        let mut st = self.state.lock().await;
-        let stale = st.fetched_at.is_none_or(|t| t.elapsed() >= self.refresh);
-        let unknown = kid.is_some_and(|k| !st.keys.iter().any(|p| p.kid.as_deref() == Some(k)));
-        let may_retry = st.attempted_at.is_none_or(|t| t.elapsed() >= MIN_REFETCH);
-        if (stale || unknown) && may_retry {
-            st.attempted_at = Some(Instant::now());
-            match self.fetch().await {
-                Ok(keys) => {
-                    st.keys = Arc::new(keys);
-                    st.fetched_at = Some(Instant::now());
+    fn new(
+        url: &str,
+        refresh: Duration,
+        max_age: Duration,
+        min_refetch: Duration,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            url: url.to_string(),
+            refresh,
+            max_age,
+            min_refetch,
+            client: reqwest::Client::builder()
+                .timeout(JWKS_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .build()
+                .map_err(|e| e.to_string())?,
+            state: Default::default(),
+            refreshing: Default::default(),
+        })
+    }
+
+    fn snapshot(&self, kid: Option<&str>) -> Snapshot {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh_enough = st.fetched_at.is_some_and(|t| t.elapsed() < self.max_age);
+        Snapshot {
+            keys: fresh_enough.then(|| st.keys.clone()),
+            stale: st.fetched_at.is_none_or(|t| t.elapsed() >= self.refresh),
+            unknown_kid: kid.is_some_and(|k| !st.keys.iter().any(|p| p.kid.as_deref() == Some(k))),
+            may_retry: st
+                .attempted_at
+                .is_none_or(|t| t.elapsed() >= self.min_refetch),
+        }
+    }
+
+    /// Current keys; refreshes when stale or when `kid` is unknown. An
+    /// empty set when no keys younger than `max_age` are available.
+    async fn keys(self: &Arc<Self>, kid: Option<&str>) -> Arc<Vec<PublicKey>> {
+        let snap = self.snapshot(kid);
+        match snap.keys {
+            Some(keys) if !snap.unknown_kid => {
+                if snap.stale && snap.may_retry {
+                    // Background refresh; this request goes on with `keys`.
+                    if let Ok(guard) = self.refreshing.clone().try_lock_owned() {
+                        let this = self.clone();
+                        tokio::spawn(async move {
+                            this.refresh_locked().await;
+                            drop(guard);
+                        });
+                    }
                 }
-                // Keep serving the previous keys.
-                Err(e) => tracing::warn!(url = %self.url, error = %e, "JWKS fetch failed"),
+                keys
+            }
+            _ => {
+                if snap.may_retry {
+                    // Join the fetch in flight (or start one), then look again.
+                    let _guard = self.refreshing.lock().await;
+                    let again = self.snapshot(kid);
+                    if (again.keys.is_none() || again.unknown_kid) && again.may_retry {
+                        self.refresh_locked().await;
+                    }
+                }
+                self.snapshot(kid).keys.unwrap_or_default()
             }
         }
-        st.keys.clone()
+    }
+
+    /// Fetches and installs new keys. The caller holds `refreshing`.
+    async fn refresh_locked(&self) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st
+                .attempted_at
+                .is_some_and(|t| t.elapsed() < self.min_refetch)
+            {
+                return;
+            }
+            st.attempted_at = Some(Instant::now());
+        }
+        match self.fetch().await {
+            Ok(keys) => {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.keys = Arc::new(keys);
+                st.fetched_at = Some(Instant::now());
+            }
+            // Keep serving the previous keys until they reach `max_age`.
+            Err(e) => tracing::warn!(url = %self.url, error = %e, "JWKS fetch failed"),
+        }
     }
 
     async fn fetch(&self) -> Result<Vec<PublicKey>, String> {
@@ -304,7 +399,7 @@ impl JwksCache {
 
 enum KeySource {
     Static(Arc<Vec<PublicKey>>),
-    Jwks(JwksCache),
+    Jwks(Arc<JwksCache>),
 }
 
 /// Verifies JWT bearer tokens for `auth.jwt`.
@@ -334,17 +429,12 @@ impl JwtVerifier {
     /// Loads static keys (PEM files) or prepares the JWKS cache.
     pub fn new(cfg: &JwtConfig) -> Result<Self, String> {
         let keys = match &cfg.jwks_url {
-            Some(url) => KeySource::Jwks(JwksCache {
-                url: url.clone(),
-                refresh: Duration::from_secs(cfg.jwks_refresh_s),
-                client: reqwest::Client::builder()
-                    .timeout(JWKS_TIMEOUT)
-                    .redirect(reqwest::redirect::Policy::none())
-                    .no_proxy()
-                    .build()
-                    .map_err(|e| e.to_string())?,
-                state: Default::default(),
-            }),
+            Some(url) => KeySource::Jwks(Arc::new(JwksCache::new(
+                url,
+                Duration::from_secs(cfg.jwks_refresh_s),
+                Duration::from_secs(cfg.jwks_max_age_s),
+                MIN_REFETCH,
+            )?)),
             None => {
                 use rustls::pki_types::pem::{PemObject, SectionKind};
                 let mut keys = Vec::new();
@@ -489,6 +579,7 @@ mod tests {
             key: "k".into(),
             leeway_s: 60,
             jwks_refresh_s: 300,
+            jwks_max_age_s: 86400,
         }
     }
 
@@ -688,5 +779,97 @@ mod tests {
         let kids: Vec<_> = keys.iter().map(|k| k.kid.clone().unwrap()).collect();
         assert_eq!(kids, ["a", "r"]);
         assert!(matches!(&keys[0].material, KeyMaterial::Raw(p) if p == point));
+    }
+
+    /// JWKS test server: the first fetch answers at once with `k1`; later
+    /// fetches wait `delay` and answer `status`.
+    async fn jwks_server(
+        delay: Duration,
+        status: u16,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let es = Es::new();
+        let p = es.pair.public_key().as_ref().to_vec();
+        let jwks = json!({"keys":[{"kty":"EC","crv":"P-256","kid":"k1",
+            "x":URL_SAFE_NO_PAD.encode(&p[1..33]),"y":URL_SAFE_NO_PAD.encode(&p[33..])}]});
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        let app = axum::Router::new().route(
+            "/jwks",
+            axum::routing::get(move || {
+                let n = h.fetch_add(1, Ordering::SeqCst);
+                let jwks = jwks.clone();
+                async move {
+                    if n > 0 {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let code = if n == 0 { 200 } else { status };
+                    (
+                        axum::http::StatusCode::from_u16(code).unwrap(),
+                        axum::Json(jwks),
+                    )
+                }
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        (format!("http://{addr}/jwks"), hits)
+    }
+
+    /// ING-7: a slow refresh does not stall requests that hold valid keys,
+    /// and concurrent requests share one fetch.
+    #[tokio::test]
+    async fn jwks_refresh_does_not_block_and_is_single_flight() {
+        use std::sync::atomic::Ordering;
+        let (url, hits) = jwks_server(Duration::from_secs(3), 200).await;
+        let cache = Arc::new(
+            JwksCache::new(
+                &url,
+                Duration::from_millis(50),
+                Duration::from_secs(60),
+                Duration::ZERO,
+            )
+            .unwrap(),
+        );
+        assert_eq!(cache.keys(Some("k1")).await.len(), 1);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let start = Instant::now();
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let c = cache.clone();
+            tasks.push(tokio::spawn(async move { c.keys(Some("k1")).await.len() }));
+        }
+        for t in tasks {
+            assert_eq!(t.await.unwrap(), 1);
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "requests waited for the JWKS fetch: {:?}",
+            start.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "one refresh in flight");
+    }
+
+    /// ING-7: when refreshes keep failing, keys are dropped at max age.
+    #[tokio::test]
+    async fn jwks_keys_expire_after_max_age() {
+        let (url, _) = jwks_server(Duration::ZERO, 500).await;
+        let cache = Arc::new(
+            JwksCache::new(
+                &url,
+                Duration::from_millis(50),
+                Duration::from_millis(300),
+                Duration::ZERO,
+            )
+            .unwrap(),
+        );
+        assert_eq!(cache.keys(Some("k1")).await.len(), 1);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Refresh fails: previous keys still served (younger than max age).
+        assert_eq!(cache.keys(Some("k1")).await.len(), 1);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(cache.keys(Some("k1")).await.is_empty(), "stale keys served");
     }
 }

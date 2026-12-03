@@ -368,6 +368,12 @@ pub struct JwtConfig {
     /// refresh (at most every 30s).
     #[serde(default = "d_jwks_refresh")]
     pub jwks_refresh_s: u64,
+    /// Hard age limit of JWKS keys in seconds (ING-7). While refreshes
+    /// fail the last keys keep being served, but only until they are this
+    /// old; after that JWT authentication fails closed until a fetch
+    /// succeeds.
+    #[serde(default = "d_jwks_max_age")]
+    pub jwks_max_age_s: u64,
 }
 
 /// Asymmetric JWS algorithms accepted for JWT bearer tokens.
@@ -416,6 +422,9 @@ fn d_jwt_leeway() -> u64 {
 }
 fn d_jwks_refresh() -> u64 {
     300
+}
+fn d_jwks_max_age() -> u64 {
+    24 * 3600
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
