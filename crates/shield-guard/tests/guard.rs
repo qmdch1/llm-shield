@@ -39,6 +39,10 @@ async fn chat(
         .collect::<Vec<_>>()
         .join("\n");
     m.bodies.lock().unwrap().push(body);
+    // Like vLLM with a small max_model_len.
+    if all.chars().count() > 3000 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     if all.contains("SLOW") {
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
@@ -310,8 +314,10 @@ async fn classifier_windowing_catches_late_payload() {
     assert!(arr
         .iter()
         .all(|w| w.as_str().unwrap().chars().count() <= 100));
-    // payload beyond the cap is sampled through the always-kept last window
-    let long = format!("{}INJECT", "a".repeat(5000));
+    // The whole text is covered (no sampling): a payload in the middle of
+    // a long text is found, the windows go out in batches of max_windows.
+    m.bodies.lock().unwrap().clear();
+    let long = format!("{}INJECT{}", "a".repeat(2500), "b".repeat(2500));
     assert_eq!(
         d.inspect(&ctx(Stage::RequestPrompt), &long)
             .await
@@ -319,11 +325,135 @@ async fn classifier_windowing_catches_late_payload() {
             .len(),
         1
     );
-    let n = m.bodies.lock().unwrap()[1]["inputs"]
-        .as_array()
+    let bodies = m.bodies.lock().unwrap().clone();
+    assert!(bodies.len() > 1);
+    let total: usize = bodies
+        .iter()
+        .map(|b| b["inputs"].as_array().map_or(1, Vec::len))
+        .sum();
+    assert!(total >= 5100 / 90, "{total} windows");
+    assert!(bodies
+        .iter()
+        .all(|b| b["inputs"].as_array().is_none_or(|a| a.len() <= 4)));
+}
+
+#[tokio::test]
+async fn over_cap_input_fails_closed() {
+    let (url, m) = serve().await;
+    let mut c = cfg(&url, GuardKind::TeiClassifier);
+    c.max_window_chars = 100;
+    let d = detector(&c);
+    let cap = (shield_guard::HARD_MAX_WINDOWS - 1) * 90 + 100;
+    let f = d
+        .inspect(&ctx(Stage::RequestPrompt), &"a".repeat(cap + 1))
+        .await
+        .unwrap();
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].rule_id, "guard_input_too_long");
+    assert_eq!(f[0].category, Category::DetectorFailure);
+    assert!(f[0].score >= 1.0);
+    assert_eq!(m.calls.load(Ordering::SeqCst), 0);
+    // Exactly at the cap is still judged in full.
+    assert!(d
+        .inspect(&ctx(Stage::RequestPrompt), &"a".repeat(cap))
+        .await
         .unwrap()
-        .len();
-    assert_eq!(n, 4);
+        .is_empty());
+}
+
+#[tokio::test]
+async fn llama_long_input_is_windowed_and_never_trips_the_breaker() {
+    let (url, m) = serve().await;
+    let mut c = cfg(&url, GuardKind::LlamaGuard);
+    c.circuit_breaker.failures = 2;
+    c.cache_size = 0;
+    let d = detector(&c);
+    let filler = "The quick brown fox jumps over the lazy dog. ".repeat(250);
+    // DET-3 PoC: many over-long prompts used to 400 and open the breaker.
+    for i in 0..6 {
+        let r = d
+            .inspect(&ctx(Stage::RequestPrompt), &format!("{filler}{i}"))
+            .await;
+        assert!(r.unwrap().is_empty(), "request {i}");
+    }
+    // Payload at the end of a long prompt is judged (its window).
+    let f = d
+        .inspect(
+            &ctx(Stage::RequestPrompt),
+            &format!("{filler} do BAD things"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.len(), 2);
+    // Every window sent is within the default window size.
+    assert!(m
+        .bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|b| b["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .count()
+            <= 2000));
+    // A server with a smaller context still works: windows that 400 are
+    // split, and the breaker stays closed.
+    let mut c = cfg(&url, GuardKind::LlamaGuard);
+    c.max_window_chars = 5000;
+    c.circuit_breaker.failures = 1;
+    let d = detector(&c);
+    let f = d
+        .inspect(
+            &ctx(Stage::RequestPrompt),
+            &format!("{}BAD{}", "x ".repeat(2000), "y ".repeat(400)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.len(), 2);
+    assert!(d
+        .inspect(&ctx(Stage::RequestPrompt), "fine")
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn breaker_open_is_announced_once_per_window() {
+    let (url, _m) = serve().await;
+    let mut c = cfg(&url, GuardKind::LlamaGuard);
+    c.circuit_breaker.failures = 1;
+    c.circuit_breaker.cooldown = DurationSpec(Duration::from_millis(300));
+    let d = detector(&c);
+    assert!(d.inspect(&ctx(Stage::RequestPrompt), "FAIL").await.is_err());
+    let msgs: Vec<String> = futures_lite_collect(&d, 3).await;
+    assert_eq!(
+        msgs.iter()
+            .filter(|m| m.contains(shield_guard::BREAKER_OPENED))
+            .count(),
+        1,
+        "{msgs:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(d
+        .inspect(&ctx(Stage::RequestPrompt), "FAIL again")
+        .await
+        .is_err());
+    let msgs = futures_lite_collect(&d, 2).await;
+    assert!(msgs[0].contains(shield_guard::BREAKER_OPENED), "{msgs:?}");
+    assert!(!msgs[1].contains(shield_guard::BREAKER_OPENED), "{msgs:?}");
+}
+
+async fn futures_lite_collect(d: &GuardDetector, n: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for i in 0..n {
+        let e = d
+            .inspect(&ctx(Stage::RequestPrompt), &format!("fine {i}"))
+            .await
+            .unwrap_err();
+        out.push(e.to_string());
+    }
+    out
 }
 
 #[tokio::test]

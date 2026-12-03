@@ -38,10 +38,32 @@ impl Detector for GuardDetector {
     }
 
     async fn inspect(&self, ctx: &InspectCtx, text: &str) -> Result<Vec<Finding>, DetectorError> {
-        if text.trim().is_empty() {
+        let (kind, text) = split_variant(text);
+        // Re-spaced / re-joined copies of the primary text carry nothing a
+        // language model does not already read in the primary; judging them
+        // would only multiply guard calls for long inputs.
+        if kind.is_some_and(|k| SKIP_VARIANTS.contains(&k)) || text.trim().is_empty() {
             return Ok(Vec::new());
         }
         let id = self.id();
+        if self.backend.too_long(text) {
+            // Judging a sample would let a payload hide in the unjudged
+            // part: fail closed for this request instead.
+            return Ok(vec![Finding::new(
+                id,
+                "guard_input_too_long",
+                Category::DetectorFailure,
+                Method::Deterministic,
+                1.0,
+            )
+            .with_stage(ctx.stage)
+            .with_evidence(format!(
+                "{} chars exceed the guard input cap ({} windows of {} chars)",
+                text.chars().count(),
+                self.backend.window_cap(),
+                self.backend.cfg.max_window_chars
+            ))]);
+        }
         match self.backend.kind() {
             GuardKind::LlamaGuard => {
                 let v = self.backend.judge_llama("user", None, text).await?;
@@ -80,6 +102,20 @@ impl Detector for GuardDetector {
     }
 }
 
+/// Variant kinds (see `shield_detect::variant`) the guard does not judge.
+const SKIP_VARIANTS: &[&str] = &["nl", "words", "join", "skel"];
+
+/// Splits a `U+FDD0 kind U+FDD1 body` tagged variant (see
+/// `shield_detect::variant`); untagged text is returned as is.
+fn split_variant(text: &str) -> (Option<&str>, &str) {
+    if let Some(rest) = text.strip_prefix('\u{FDD0}') {
+        if let Some(end) = rest.find('\u{FDD1}') {
+            return (Some(&rest[..end]), &rest[end + '\u{FDD1}'.len_utf8()..]);
+        }
+    }
+    (None, text)
+}
+
 /// Default policy blocks at 0.7; Llama Guard verdicts use 0.85 (block, below quarantine).
 pub(crate) const BLOCK_SCORE: f32 = 0.7;
 const LLAMA_SCORE: f32 = 0.85;
@@ -111,4 +147,18 @@ pub(crate) fn unsafe_findings(
             .with_evidence(format!("guard model flagged {}", describe(c)))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn variant_tags_are_stripped() {
+        assert_eq!(
+            split_variant("\u{FDD0}b64\u{FDD1}hello"),
+            (Some("b64"), "hello")
+        );
+        assert_eq!(split_variant("plain"), (None, "plain"));
+    }
 }

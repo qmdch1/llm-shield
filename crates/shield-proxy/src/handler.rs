@@ -615,7 +615,13 @@ async fn handle_inner(
     ictx.shadow = shadow;
     let timeout = Duration::from_millis(cfg.inbound.detector_timeout_ms);
     let result = if inbound_on {
-        run_inbound(state.registry(), &ictx, &prepared.segments, timeout).await
+        run_inbound(
+            state.registry(),
+            &ictx,
+            &prepared.segments,
+            (timeout, cfg.guard.timeout.0),
+        )
+        .await
     } else {
         inbound_text_only(state.registry(), &prepared.segments)
     };

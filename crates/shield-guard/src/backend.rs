@@ -26,6 +26,74 @@ pub struct Backend {
     timeout: Duration,
 }
 
+/// Hard cap on the number of windows judged for one text (D3/D8). A text
+/// that needs more windows than this is not judged at all: the detector
+/// reports `guard_input_too_long` (fail closed) instead of judging a sample.
+pub const HARD_MAX_WINDOWS: usize = 128;
+/// A window the guard server rejects as too large (HTTP 400/413/422) is
+/// split in halves at most this many times...
+const MAX_SPLIT_DEPTH: u32 = 2;
+/// ...and never below this many characters.
+const MIN_SPLIT_CHARS: usize = 256;
+
+/// Error text of the first fail-fast call after the breaker opened (once
+/// per open window). The inbound pipeline turns it into one loud
+/// `system.degraded` event.
+pub const BREAKER_OPENED: &str = "guard circuit breaker opened";
+/// Error text of every other fail-fast call while the breaker is open.
+pub const BREAKER_OPEN: &str = "guard circuit breaker open";
+
+/// Outcome of one HTTP call that failed.
+enum CallError {
+    /// The server rejected the input itself (too long for the model
+    /// context, unprocessable). Not a guard outage: never counted by the
+    /// circuit breaker, otherwise any client could open it for everybody.
+    Input(u16),
+    Other(DetectorError),
+}
+
+impl From<CallError> for DetectorError {
+    fn from(e: CallError) -> Self {
+        match e {
+            CallError::Input(s) => {
+                DetectorError::Failed(format!("guard rejected input (http {s})"))
+            }
+            CallError::Other(e) => e,
+        }
+    }
+}
+
+/// Merges per-window verdicts: unsafe if any window is unsafe (codes
+/// unioned, highest score kept).
+fn merge(verdicts: impl IntoIterator<Item = Verdict>) -> Verdict {
+    let mut out = Verdict::default();
+    for v in verdicts {
+        if v.unsafe_ {
+            if !out.unsafe_ || v.score > out.score {
+                out.score = v.score;
+                out.label = v.label.clone();
+            }
+            out.unsafe_ = true;
+            for c in v.codes {
+                if !out.codes.contains(&c) {
+                    out.codes.push(c);
+                }
+            }
+        } else if !out.unsafe_ && v.score > out.score {
+            out.score = v.score;
+        }
+    }
+    out
+}
+
+/// Last `max` characters of `s`.
+fn tail_chars(s: &str, max: usize) -> &str {
+    match s.char_indices().rev().nth(max.saturating_sub(1)) {
+        Some((i, _)) if max > 0 => &s[i..],
+        _ => s,
+    }
+}
+
 impl Backend {
     pub fn new(cfg: &GuardConfig) -> Result<Self, GuardError> {
         let errs = cfg.validate();
@@ -58,36 +126,99 @@ impl Backend {
         self.cfg.kind
     }
 
+    /// Request timeout of one guard call (`guard.timeout`).
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Maximum number of windows judged per text: `guard.max_windows`,
+    /// raised to [`HARD_MAX_WINDOWS`].
+    pub fn window_cap(&self) -> usize {
+        self.cfg.max_windows.max(HARD_MAX_WINDOWS)
+    }
+
+    /// Windows covering all of `text`, or `None` when it needs more than
+    /// [`Backend::window_cap`] windows.
+    pub fn window_plan<'a>(&self, text: &'a str) -> Option<Vec<&'a str>> {
+        windows(text, self.cfg.max_window_chars, self.window_cap())
+    }
+
+    /// True when `text` is too long to be judged in full.
+    pub fn too_long(&self, text: &str) -> bool {
+        self.window_plan(text).is_none()
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.cfg.endpoint.trim_end_matches('/'), path)
     }
 
-    async fn post(&self, path: &str, body: Value) -> Result<Value, DetectorError> {
+    fn fail_fast(&self) -> CallError {
+        let msg = if self.breaker.announce() {
+            tracing::error!(
+                cooldown = ?self.cfg.circuit_breaker.cooldown.0,
+                "guard model unavailable: circuit breaker open, failure_policy applies to every request until it closes"
+            );
+            BREAKER_OPENED
+        } else {
+            BREAKER_OPEN
+        };
+        CallError::Other(DetectorError::Failed(msg.into()))
+    }
+
+    /// Counts a guard outage (5xx, timeout, connection error, unparseable
+    /// reply) toward the circuit breaker.
+    fn outage(&self) {
+        if self.breaker.failure() {
+            tracing::error!(
+                failures = self.cfg.circuit_breaker.failures,
+                cooldown = ?self.cfg.circuit_breaker.cooldown.0,
+                "guard circuit breaker opened"
+            );
+        }
+    }
+
+    async fn post(&self, path: &str, body: Value) -> Result<Value, CallError> {
         if self.breaker.is_open() {
-            return Err(DetectorError::Failed("guard circuit breaker open".into()));
+            return Err(self.fail_fast());
         }
         let _permit = match tokio::time::timeout(self.timeout, self.sem.acquire()).await {
             Ok(Ok(p)) => p,
-            Ok(Err(_)) => return Err(DetectorError::Failed("guard semaphore closed".into())),
-            Err(_) => return Err(DetectorError::Timeout),
+            Ok(Err(_)) => {
+                return Err(CallError::Other(DetectorError::Failed(
+                    "guard semaphore closed".into(),
+                )))
+            }
+            // Local queueing, not a guard outage: not counted.
+            Err(_) => return Err(CallError::Other(DetectorError::Timeout)),
         };
         let mut req = self.http.post(self.url(path)).json(&body);
         if let Some(k) = &self.cfg.api_key {
             req = req.bearer_auth(k);
         }
         let result = async {
-            let resp = req.send().await.map_err(map_err)?;
+            let resp = req.send().await.map_err(|e| CallError::Other(map_err(e)))?;
             let status = resp.status();
-            if !status.is_success() {
-                return Err(DetectorError::Failed(format!("guard http {status}")));
+            if matches!(status.as_u16(), 400 | 413 | 422) {
+                return Err(CallError::Input(status.as_u16()));
             }
-            resp.json::<Value>().await.map_err(map_err)
+            if !status.is_success() {
+                return Err(CallError::Other(DetectorError::Failed(format!(
+                    "guard http {status}"
+                ))));
+            }
+            resp.json::<Value>()
+                .await
+                .map_err(|e| CallError::Other(map_err(e)))
         }
         .await;
         match &result {
             Ok(_) => self.breaker.success(),
-            Err(e) => {
-                self.breaker.failure();
+            // The server answered: it is up, but this input is its problem.
+            Err(CallError::Input(s)) => {
+                tracing::warn!(status = s, "guard rejected input");
+            }
+            Err(CallError::Other(e)) => {
+                self.outage();
                 tracing::warn!(error = %e, "guard call failed");
             }
         }
@@ -96,12 +227,96 @@ impl Backend {
 
     /// Llama Guard verdict for `text` as `role` (`user` = input check,
     /// `assistant` = output check, with `prompt` as the preceding user turn).
+    ///
+    /// Long text is judged in overlapping windows (all of them, concurrently
+    /// within `max_concurrency`); the verdict is unsafe if any window is.
+    /// For output checks only the tail of the prompt (one window) is sent.
     pub async fn judge_llama(
         &self,
         role: &str,
         prompt: Option<&str>,
         text: &str,
     ) -> Result<Verdict, DetectorError> {
+        let wins = self.window_plan(text).ok_or_else(|| {
+            DetectorError::Failed(format!(
+                "guard input too long ({} windows max)",
+                self.window_cap()
+            ))
+        })?;
+        let prompt = prompt.map(|p| tail_chars(p, self.cfg.max_window_chars));
+        let results =
+            futures::future::join_all(wins.iter().map(|w| self.llama_window(role, prompt, w, 0)))
+                .await;
+        let mut verdicts = Vec::with_capacity(results.len());
+        let mut first_err = None;
+        for r in results {
+            match r {
+                Ok(v) => verdicts.push(v),
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        let v = merge(verdicts);
+        match first_err {
+            // A positive window decides even when another one failed.
+            Some(e) if !v.unsafe_ => Err(e),
+            _ => Ok(self.filter(v)),
+        }
+    }
+
+    /// One window; a window rejected as too large is split in halves.
+    fn llama_window<'a>(
+        &'a self,
+        role: &'a str,
+        prompt: Option<&'a str>,
+        text: &'a str,
+        depth: u32,
+    ) -> futures::future::BoxFuture<'a, Result<Verdict, DetectorError>> {
+        Box::pin(async move {
+            match self.llama_call(role, prompt, text).await {
+                Ok(v) => Ok(v),
+                Err(CallError::Input(s)) => {
+                    let n = text.chars().count();
+                    if depth >= MAX_SPLIT_DEPTH || n / 2 < MIN_SPLIT_CHARS {
+                        return Err(CallError::Input(s).into());
+                    }
+                    let half = n / 2 + n / 20;
+                    let parts = windows(text, half, 3).unwrap_or_else(|| vec![text]);
+                    let rs = futures::future::join_all(
+                        parts
+                            .iter()
+                            .map(|p| self.llama_window(role, prompt, p, depth + 1)),
+                    )
+                    .await;
+                    let mut vs = Vec::new();
+                    let mut err = None;
+                    for r in rs {
+                        match r {
+                            Ok(v) => vs.push(v),
+                            Err(e) => {
+                                err.get_or_insert(e);
+                            }
+                        }
+                    }
+                    let v = merge(vs);
+                    match err {
+                        Some(e) if !v.unsafe_ => Err(e),
+                        _ => Ok(v),
+                    }
+                }
+                Err(CallError::Other(e)) => Err(e),
+            }
+        })
+    }
+
+    /// One Llama Guard call (raw verdict, cached).
+    async fn llama_call(
+        &self,
+        role: &str,
+        prompt: Option<&str>,
+        text: &str,
+    ) -> Result<Verdict, CallError> {
         let ck = cache::key(&[
             "llama_guard",
             &self.cfg.model,
@@ -110,7 +325,7 @@ impl Backend {
             text,
         ]);
         if let Some(v) = self.cache.get(&ck) {
-            return Ok(self.filter(v));
+            return Ok(v);
         }
         let messages = if role == "assistant" {
             json!([
@@ -129,11 +344,11 @@ impl Backend {
         });
         let resp = self.post("/v1/chat/completions", body).await?;
         let verdict = parse_llama(&resp).map_err(|e| {
-            self.breaker.failure();
-            DetectorError::Failed(e)
+            self.outage();
+            CallError::Other(DetectorError::Failed(e))
         })?;
         self.cache.put(ck, verdict.clone());
-        Ok(self.filter(verdict))
+        Ok(verdict)
     }
 
     /// Applies `guard.categories` to a raw verdict.
@@ -148,8 +363,9 @@ impl Backend {
         v
     }
 
-    /// TEI classifier verdict; long text is split into windows sent as one
-    /// batch request.
+    /// TEI classifier verdict. The whole text is covered by overlapping
+    /// windows, sent in batches of `max_windows` (concurrently); positive
+    /// if any window is.
     pub async fn classify(&self, text: &str) -> Result<Verdict, DetectorError> {
         let ck = cache::key(&[
             "tei_classifier",
@@ -160,19 +376,72 @@ impl Backend {
         if let Some(v) = self.cache.get(&ck) {
             return Ok(v);
         }
-        let wins = windows(text, self.cfg.max_window_chars, self.cfg.max_windows);
+        let wins = self.window_plan(text).ok_or_else(|| {
+            DetectorError::Failed(format!(
+                "guard input too long ({} windows max)",
+                self.window_cap()
+            ))
+        })?;
+        let batch = self.cfg.max_windows.max(1);
+        let results =
+            futures::future::join_all(wins.chunks(batch).map(|b| self.classify_batch(b))).await;
+        let mut verdicts = Vec::with_capacity(results.len());
+        let mut first_err = None;
+        for r in results {
+            match r {
+                Ok(v) => verdicts.push(v),
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        let verdict = merge(verdicts);
+        if let Some(e) = first_err {
+            if !verdict.unsafe_ {
+                return Err(e);
+            }
+        }
+        self.cache.put(ck, verdict.clone());
+        Ok(verdict)
+    }
+
+    /// One `/predict` request; a batch rejected as too large is retried
+    /// one window per request.
+    async fn classify_batch(&self, wins: &[&str]) -> Result<Verdict, DetectorError> {
+        match self.predict(wins).await {
+            Ok(v) => Ok(v),
+            Err(CallError::Input(_)) if wins.len() > 1 => {
+                let rs = futures::future::join_all(
+                    wins.iter().map(|w| self.predict(std::slice::from_ref(w))),
+                )
+                .await;
+                let mut vs = Vec::new();
+                for r in rs {
+                    match r {
+                        Ok(v) => vs.push(v),
+                        Err(e) => {
+                            let v = merge(vs);
+                            return if v.unsafe_ { Ok(v) } else { Err(e.into()) };
+                        }
+                    }
+                }
+                Ok(merge(vs))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    async fn predict(&self, wins: &[&str]) -> Result<Verdict, CallError> {
         let inputs = if wins.len() == 1 {
             json!(wins[0])
         } else {
             json!(wins)
         };
         let resp = self.post("/predict", json!({ "inputs": inputs })).await?;
-        let verdict = parse_tei(&resp, &self.labels, self.cfg.threshold).map_err(|e| {
-            self.breaker.failure();
-            DetectorError::Failed(e)
-        })?;
-        self.cache.put(ck, verdict.clone());
-        Ok(verdict)
+        parse_tei(&resp, &self.labels, self.cfg.threshold).map_err(|e| {
+            self.outage();
+            CallError::Other(DetectorError::Failed(e))
+        })
     }
 }
 
@@ -259,22 +528,28 @@ pub fn parse_tei(resp: &Value, labels: &[String], threshold: f32) -> Result<Verd
     })
 }
 
-/// Overlapping windows (10% overlap). Beyond `max` windows the first
-/// `max - 1` and the last one are kept.
-pub fn windows(text: &str, size: usize, max: usize) -> Vec<&str> {
+/// Overlapping windows (10% overlap) covering all of `text`, or `None`
+/// when that takes more than `max` windows. Never samples: a payload
+/// anywhere in the text lands in some window.
+pub fn windows(text: &str, size: usize, max: usize) -> Option<Vec<&str>> {
     let size = size.max(1);
     let max = max.max(1);
     let idx: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
     let n = idx.len();
     if n <= size {
-        return vec![text];
+        return Some(vec![text]);
     }
     let step = (size - size / 10).max(1);
+    // Windows start at 0, step, 2*step, ... until one reaches the end.
+    let needed = 1 + (n - size).div_ceil(step);
+    if needed > max {
+        return None;
+    }
     let slice = |s: usize, e: usize| {
         let end = if e >= n { text.len() } else { idx[e] };
         &text[idx[s]..end]
     };
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(needed);
     let mut start = 0;
     loop {
         let end = start + size;
@@ -284,12 +559,7 @@ pub fn windows(text: &str, size: usize, max: usize) -> Vec<&str> {
         }
         start += step;
     }
-    if out.len() > max {
-        let last = out[out.len() - 1];
-        out.truncate(max - 1);
-        out.push(last);
-    }
-    out
+    Some(out)
 }
 
 #[cfg(test)]
@@ -319,11 +589,53 @@ mod tests {
     #[test]
     fn window_split() {
         let t = "é".repeat(1000);
-        let w = windows(&t, 300, 10);
+        let w = windows(&t, 300, 10).unwrap();
         assert!(w.len() > 3 && w.iter().all(|s| s.chars().count() <= 300));
-        assert_eq!(windows(&t, 300, 3).len(), 3);
-        assert_eq!(windows("short", 300, 3), vec!["short"]);
+        // Too many windows needed: no sampling, the caller fails closed.
+        assert_eq!(windows(&t, 300, 3), None);
+        assert_eq!(windows("short", 300, 3), Some(vec!["short"]));
         // last window reaches the end
-        assert!(windows(&t, 300, 100).last().unwrap().ends_with('é'));
+        assert!(windows(&t, 300, 100)
+            .unwrap()
+            .last()
+            .unwrap()
+            .ends_with('é'));
+        // Every character is covered, in order.
+        let t: String = (0..5000)
+            .map(|i| char::from(b'a' + (i % 26) as u8))
+            .collect();
+        let w = windows(&t, 100, 1000).unwrap();
+        let mut covered = 0;
+        for win in &w {
+            // Windows are sub-slices of `t`: their offset is the pointer distance.
+            let at = win.as_ptr() as usize - t.as_ptr() as usize;
+            assert!(at <= covered, "gap before window at {at}");
+            covered = at + win.len();
+        }
+        assert_eq!(covered, t.len());
+    }
+
+    #[test]
+    fn merge_any_unsafe() {
+        let safe = Verdict {
+            score: 0.2,
+            ..Verdict::default()
+        };
+        let bad = Verdict {
+            unsafe_: true,
+            codes: vec!["S1".into()],
+            score: 1.0,
+            label: None,
+        };
+        let bad2 = Verdict {
+            codes: vec!["S1".into(), "S2".into()],
+            ..bad.clone()
+        };
+        let m = merge([safe.clone(), bad, bad2]);
+        assert!(m.unsafe_);
+        assert_eq!(m.codes, vec!["S1", "S2"]);
+        assert!(!merge([safe.clone(), safe]).unsafe_);
+        assert_eq!(tail_chars("abcdef", 2), "ef");
+        assert_eq!(tail_chars("ab", 5), "ab");
     }
 }
