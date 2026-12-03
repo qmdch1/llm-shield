@@ -147,6 +147,10 @@ resolve_latest_tag() {
 verify_provenance() { # verify_provenance FILE
     if [ -n "${SHIELD_DOWNLOAD_BASE:-}" ]; then
         log "provenance check skipped (custom SHIELD_DOWNLOAD_BASE)"
+    elif have gh && ! gh auth status >/dev/null 2>&1 && [ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]; then
+        # `gh attestation verify` needs an authenticated gh; without it the
+        # check cannot run at all, which is not a verification failure.
+        log "provenance check SKIPPED: gh is not logged in (only the SHA-256 checksum was verified; run: gh auth login && gh attestation verify <archive> --repo $REPO)"
     elif have gh; then
         if gh attestation verify "$1" --repo "$REPO" >/dev/null 2>&1; then
             log "provenance attestation OK (gh attestation verify)"
@@ -221,7 +225,7 @@ log "installed version: $("$BINDIR/shield" --version 2>&1)" || true
 cat <<NEXT
 
 Next steps:
-  shield init --detect          # find the local LLM server, write config + keys
-  shield --config ./shield.yaml # or: shield init --detect --systemd (as root)
-  shield doctor --self-test     # verify (set SHIELD_API_KEY from init output)
+  shield start                  # finds the local LLM, creates the config, serves on :8443
+  shield status                 # settings and whether the LLM is reachable
+  shield set alert <URL>        # send block alerts to a webhook (Slack URLs work as-is)
 NEXT
