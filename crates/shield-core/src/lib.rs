@@ -30,5 +30,6 @@ pub use registry::Registry;
 pub use sink::{EventSink, MemorySink, TracingSink};
 pub use types::{
     truncate_evidence, Action, Category, DeclaredTool, Finding, InspectCtx, Method, Principal,
-    RequestTools, Severity, Source, Stage, ToolChoiceSpec, MAX_EVIDENCE_CHARS,
+    RequestTools, SessionTaint, Severity, Source, Stage, ToolChoiceSpec, MAX_EVIDENCE_CHARS,
+    UNKNOWN_TOOL_RESULT,
 };
