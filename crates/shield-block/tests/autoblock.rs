@@ -27,6 +27,21 @@ fn ab(c: &AutoBlockConfig, clock: &ManualClock) -> AutoBlock {
         AutoBlockOptions {
             strike_threshold: 3,
             clock: Arc::new(clock.clone()),
+            ..Default::default()
+        },
+    )
+}
+
+/// Like [`ab`] with whole-key blocking (`block_shared_keys: true`).
+fn ab_keys(c: &AutoBlockConfig, clock: &ManualClock) -> AutoBlock {
+    AutoBlock::with_options(
+        c,
+        None,
+        AutoBlockOptions {
+            strike_threshold: 3,
+            clock: Arc::new(clock.clone()),
+            block_shared_keys: true,
+            ..Default::default()
         },
     )
 }
@@ -66,7 +81,7 @@ fn viol(source: Source, stage: Stage, f: Finding) -> Violation {
 #[tokio::test]
 async fn instant_trigger_escalates_through_steps() {
     let clock = ManualClock::fixed();
-    let b = ab(&cfg(BASE), &clock);
+    let b = ab(&cfg(&BASE.replace("window: 24h", "window: 30d")), &clock);
     let s = src("192.168.0.7", None, None);
     let mut levels = Vec::new();
     for _ in 0..5 {
@@ -79,22 +94,185 @@ async fn instant_trigger_escalates_through_steps() {
             .await
             .expect("blocked");
         assert_eq!(info.target, Principal::Ip(s.client_ip));
-        levels.push((
-            info.level,
-            info.until.map(|u| (u - clock.now()).num_minutes()),
-        ));
+        let mins = info.until.map(|u| (u - clock.now()).num_minutes());
+        levels.push((info.level, mins));
+        // Re-offend only after the block ended.
+        clock.advance(Duration::from_secs(mins.unwrap_or(0) as u64 * 60 + 1));
     }
+    // Automatic escalation stops at the last timed step (24h): the
+    // `manual` (indefinite) step needs an admin.
     assert_eq!(
         levels,
         vec![
             (1, Some(10)),
             (2, Some(60)),
             (3, Some(1440)),
-            (4, None),
-            (5, None)
+            (3, Some(1440)),
+            (3, Some(1440))
         ]
     );
-    assert!(b.is_blocked(&s).await.is_some());
+    assert!(b.is_blocked(&s).await.is_none(), "last block expired");
+}
+
+/// OPS-1: while a principal is blocked, further violations do not
+/// re-apply the block (no new block row / `principal.quarantined`), do
+/// not escalate, and are counted as suppressed hits on the block.
+#[tokio::test]
+async fn violations_while_blocked_are_suppressed_not_reapplied() {
+    let dir = tempfile::tempdir().unwrap();
+    let hcfg = HistoryConfig {
+        url: format!("sqlite://{}", dir.path().join("h.db").display()),
+        ..Default::default()
+    };
+    let clock = ManualClock::fixed();
+    let (sink, handle) = shield_history::start_with(
+        &hcfg,
+        HistoryOptions {
+            retention_interval: None,
+            clock: Arc::new(clock.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let b = AutoBlock::with_options(
+        &cfg(BASE),
+        Some(sink.clone()),
+        AutoBlockOptions {
+            clock: Arc::new(clock.clone()),
+            ..Default::default()
+        },
+    );
+    let s = src("192.168.0.77", None, None);
+    let v = viol(s.clone(), Stage::Transport, instant(Stage::Transport));
+    assert_eq!(b.record_violation(&v).await.unwrap().level, 1);
+    for _ in 0..500 {
+        assert!(b.record_violation(&v).await.is_none());
+        assert!(b.record_auth_failure(&s).await.is_none());
+    }
+    let e = b.active_entries();
+    assert_eq!(e.len(), 1);
+    assert_eq!(e[0].info.level, 1, "no escalation while blocked");
+    assert!(e[0].suppressed_hits >= 500, "{}", e[0].suppressed_hits);
+    sink.flush().await.unwrap();
+    let hist = sink.store().block_history(None, None, None).await.unwrap();
+    assert_eq!(hist.items.len(), 1, "one block row, not one per violation");
+    // After expiry the next offence escalates by one level.
+    clock.advance(Duration::from_secs(11 * 60));
+    assert_eq!(b.record_violation(&v).await.unwrap().level, 2);
+    handle.shutdown().await;
+}
+
+/// OPS-2: one client misusing a shared API key (no signed user) does not
+/// get the key blocked for everyone, only that key from that client IP.
+#[tokio::test]
+async fn shared_key_is_blocked_only_from_the_offending_ip() {
+    let clock = ManualClock::fixed();
+    let b = ab(&cfg(BASE), &clock);
+    let bad = src("192.168.3.3", Some("default"), None);
+    let info = b
+        .record_violation(&viol(
+            bad.clone(),
+            Stage::Transport,
+            instant(Stage::Transport),
+        ))
+        .await
+        .expect("blocked");
+    assert_eq!(info.target, Principal::Key("default".into()));
+    assert!(b.is_blocked(&bad).await.is_some());
+    // Everyone else with the key keeps working, and the IP without the key too.
+    assert!(b
+        .is_blocked(&src("192.168.3.4", Some("default"), None))
+        .await
+        .is_none());
+    assert!(b
+        .is_blocked(&src("192.168.3.3", Some("other"), None))
+        .await
+        .is_none());
+    let e = b.active_entries();
+    assert_eq!(e.len(), 1);
+    assert_eq!(e[0].scope, shield_block::BlockScope::KeyFromIp);
+    assert_eq!(e[0].ip, Some("192.168.3.3".parse().unwrap()));
+    // From a trusted proxy / never-block address only the request is rejected.
+    let via_proxy = src("10.0.9.5", Some("default"), None);
+    assert!(b
+        .record_violation(&viol(
+            via_proxy.clone(),
+            Stage::Transport,
+            instant(Stage::Transport)
+        ))
+        .await
+        .is_none());
+    assert!(b.is_blocked(&via_proxy).await.is_none());
+    // Releasing the key releases its key-from-IP blocks.
+    assert!(b
+        .release(&Principal::Key("default".into()), "admin", None)
+        .is_some());
+    assert!(b.is_blocked(&bad).await.is_none());
+    // A signed user behind the key is blocked as the user.
+    let u = src("192.168.3.3", Some("default"), Some("kim"));
+    let info = b
+        .record_violation(&viol(u, Stage::Transport, instant(Stage::Transport)))
+        .await
+        .unwrap();
+    assert_eq!(info.target, Principal::User("kim".into()));
+    // Opt-in: whole-key blocking.
+    let b = ab_keys(&cfg(BASE), &clock);
+    b.record_violation(&viol(bad, Stage::Transport, instant(Stage::Transport)))
+        .await
+        .unwrap();
+    assert!(b
+        .is_blocked(&src("192.168.3.4", Some("default"), None))
+        .await
+        .is_some());
+}
+
+/// OPS-2: `max_auto_level` caps automatic escalation; an explicit value
+/// may reach the `manual` step.
+#[tokio::test]
+async fn max_auto_level_is_configurable() {
+    let clock = ManualClock::fixed();
+    let c = cfg(&BASE.replace("window: 24h", "window: 30d"));
+    let mk = |max| {
+        AutoBlock::with_options(
+            &c,
+            None,
+            AutoBlockOptions {
+                clock: Arc::new(clock.clone()),
+                max_auto_level: max,
+                ..Default::default()
+            },
+        )
+    };
+    let s = src("192.168.4.4", None, None);
+    let v = viol(s.clone(), Stage::Transport, instant(Stage::Transport));
+    let b = mk(Some(1));
+    for _ in 0..3 {
+        let i = b.record_violation(&v).await.unwrap();
+        assert_eq!(i.level, 1);
+        clock.advance(Duration::from_secs(11 * 60));
+    }
+    let b = mk(Some(4));
+    let mut last = None;
+    for _ in 0..4 {
+        last = b.record_violation(&v).await;
+        clock.advance(Duration::from_secs(25 * 3600 - 60));
+    }
+    let last = last.unwrap();
+    assert_eq!((last.level, last.until), (4, None));
+    // Only manual steps configured: automatic blocks are still bounded.
+    let c = cfg("escalation: [manual]\ninstant_triggers: [admin_endpoint_probe]\n");
+    let b = AutoBlock::with_options(
+        &c,
+        None,
+        AutoBlockOptions {
+            clock: Arc::new(clock.clone()),
+            ..Default::default()
+        },
+    );
+    let i = b.record_violation(&v).await.unwrap();
+    assert_eq!(i.level, 1);
+    assert!(i.until.is_some());
 }
 
 #[tokio::test]
@@ -114,7 +292,7 @@ async fn block_expires_and_window_resets_escalation() {
 #[tokio::test]
 async fn probabilistic_findings_accumulate_strikes() {
     let clock = ManualClock::fixed();
-    let b = ab(&cfg(BASE), &clock);
+    let b = ab_keys(&cfg(BASE), &clock);
     let s = src("192.168.0.9", Some("team-a"), None);
     let v = viol(s.clone(), Stage::RequestPrompt, prob());
     assert!(b.record_violation(&v).await.is_none());
@@ -241,6 +419,8 @@ async fn blocks_persist_and_restore() {
     let opts = AutoBlockOptions {
         strike_threshold: 3,
         clock: Arc::new(clock.clone()),
+        block_shared_keys: true,
+        ..Default::default()
     };
     let s = src("192.168.0.40", Some("team-b"), None);
     {
@@ -430,6 +610,8 @@ async fn unauthenticated_ip_blocks_restore_with_scope() {
     let opts = AutoBlockOptions {
         strike_threshold: 3,
         clock: Arc::new(clock.clone()),
+        block_shared_keys: true,
+        ..Default::default()
     };
     let s = src("192.0.2.50", None, None);
     {

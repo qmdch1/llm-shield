@@ -691,7 +691,8 @@ fn dedup_key(d: &DueDelivery) -> String {
             "{}|{}|level:{}",
             d.event_type,
             d.block_target.as_deref().unwrap_or("-"),
-            d.block_level.map_or_else(|| "-".to_string(), |l| l.to_string())
+            d.block_level
+                .map_or_else(|| "-".to_string(), |l| l.to_string())
         );
     }
     let who = d
@@ -1150,7 +1151,8 @@ mod tests {
         assert!(text.contains("&lt;@U123&gt;"), "{text}");
         assert!(text.contains("&amp;"), "{text}");
         // Long values are capped.
-        let long = serde_json::json!({"type": "x", "request": {"model": "m".repeat(5000)}}).to_string();
+        let long =
+            serde_json::json!({"type": "x", "request": {"model": "m".repeat(5000)}}).to_string();
         let body: serde_json::Value = serde_json::from_str(&slack_body(&long)).unwrap();
         assert!(body["text"].as_str().unwrap().chars().count() <= SLACK_TEXT_CAP + 1);
         // Non-JSON payloads are escaped too.
