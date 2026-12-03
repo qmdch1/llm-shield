@@ -67,6 +67,7 @@ sudo -u vllm env HTTPS_PROXY=http://127.0.0.1:3128 curl -m3 https://example.com 
 ```
 
 - Instead of the uid, you can match on the systemd service cgroup (`socket cgroupv2 level 2 "system.slice/vllm.service"`).
+- **Loopback is restricted, too.** Only Shield's egress port and the runtime's IPC ports (`LLM_IPC_PORTS`) are reachable on `lo` for the LLM user; DNS (53/853/5353) on loopback is dropped first, because a local stub resolver such as systemd-resolved (127.0.0.53) forwards queries to the network and would reopen DNS exfiltration. The rest of the host is unaffected (the chain policy stays `accept`, only the LLM uid is scoped). Set `LLM_IPC_PORTS` to the narrowest ports your runtime needs and test it. `IPAddressAllow=localhost` in the systemd drop-in above does not close this hole by itself: it still allows 127.0.0.53.
 - **DNS (53/udp and tcp) is blocked too.** When a proxy is used, the client does not resolve names itself. If you leave DNS open, data leaks out straight through DNS tunneling (D80).
 - Environments with only iptables: `iptables -A OUTPUT -m owner --uid-owner vllm -d 127.0.0.1 -p tcp --dport 3128 -j ACCEPT`, `-o lo -j ACCEPT`, and finally `-m owner --uid-owner vllm -j REJECT`. Add the same rules with ip6tables as well.
 

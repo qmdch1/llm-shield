@@ -6,6 +6,8 @@
 # own user may connect out (it dials the vetted destinations). Replies to
 # inbound connections (clients -> LLM API) are unaffected (ct established).
 #
+# Scope: only traffic of the LLM uid is restricted (policy accept for everyone else);
+# a host-wide default-deny would break unrelated services, so it is not used here.
 # Adjust the defines, then:  nft -c -f nftables.nft && nft -f nftables.nft
 # Persist: include it from /etc/nftables.conf (Debian/RHEL) and enable
 # nftables.service. Test from the LLM user:  sudo -u vllm curl -m3 https://example.com
@@ -16,6 +18,11 @@ define LLM_UID        = 991          # uid of the LLM server / tool runner
 define EGRESS_ADDR4   = 127.0.0.1    # listen.egress address (IPv4)
 define EGRESS_PORT    = 3128         # listen.egress port
 define SHIELD_ADMIN   = 9090         # listen.admin port (never reachable from the LLM)
+# Loopback ports the LLM runtime legitimately uses for its OWN IPC (vLLM multiprocess /
+# ZMQ, torch.distributed, NCCL bootstrap). Keep this list as short as your runtime allows.
+# NEVER add 53, 853 or 5353 here (local resolvers such as systemd-resolved on 127.0.0.53
+# would forward the LLM's queries upstream = DNS exfiltration).
+define LLM_IPC_PORTS = { 29500-29600 }
 
 table inet llm_shield_egress
 delete table inet llm_shield_egress
@@ -48,9 +55,16 @@ table inet llm_shield_egress {
         # Shield's admin API is never reachable from the model host user.
         oifname "lo" tcp dport $SHIELD_ADMIN counter drop
 
-        # Loopback for the runtime's own IPC (vLLM multiprocess / ZMQ, NCCL,
-        # torch.distributed). Remove if your runtime does not need it.
-        oifname "lo" accept
+        # DNS on loopback is dropped BEFORE any loopback allowance: a local stub resolver
+        # (systemd-resolved 127.0.0.53:53, dnsmasq, unbound) forwards queries to the
+        # network, which would reopen DNS tunnelling (D80). Clients use the proxy and
+        # never resolve names themselves.
+        oifname "lo" meta l4proto { tcp, udp } th dport { 53, 853, 5353 } counter drop
+
+        # Loopback only for the runtime's own IPC ports (LLM_IPC_PORTS above). Any other
+        # loopback service (databases, resolvers, other daemons) stays unreachable for
+        # the LLM user. If your runtime needs more, add the specific ports, not all of lo.
+        oifname "lo" meta l4proto { tcp, udp } th dport $LLM_IPC_PORTS accept
 
         # Direct DNS is blocked on purpose: with HTTP(S)_PROXY set, clients
         # send host names to the proxy and never resolve locally. Allowing
