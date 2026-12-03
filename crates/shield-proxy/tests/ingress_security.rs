@@ -136,3 +136,52 @@ async fn ip_block_applies_to_requests_with_bogus_credentials() {
     assert_eq!(*bl.auth_failures.lock().unwrap(), 0);
     assert_eq!(s.mock.hits(), 0);
 }
+
+/// OPS-1: an unauthenticated flood of admin-path probes and bad keys is
+/// rate limited before any event, and the events are aggregated.
+#[tokio::test]
+async fn unauthenticated_flood_is_rate_limited_and_aggregated() {
+    let bl = Arc::new(TestBlockList::default());
+    let s = start(
+        |y| {
+            y.replace(
+                "per_key_rpm: 1000, per_ip_rpm: 1000",
+                "per_key_rpm: 1000, per_ip_rpm: 5",
+            )
+        },
+        {
+            let bl = bl.clone();
+            |r| r.with_blocklist(bl)
+        },
+    )
+    .await;
+    let mut statuses = Vec::new();
+    for i in 0..40 {
+        let resp = s
+            .client
+            .get(format!("{}/api/pull?x={i}", s.url))
+            .send()
+            .await
+            .unwrap();
+        statuses.push(resp.status().as_u16());
+        let resp = s
+            .client
+            .post(format!("{}/v1/chat/completions", s.url))
+            .bearer_auth("bogus")
+            .json(&chat_body("hi", false))
+            .send()
+            .await
+            .unwrap();
+        statuses.push(resp.status().as_u16());
+    }
+    assert!(
+        statuses.iter().filter(|&&c| c == 429).count() >= 70,
+        "{statuses:?}"
+    );
+    // Only requests within the rate limit reached the probe / auth checks.
+    assert!(bl.violations.lock().unwrap().len() <= 5);
+    assert!(*bl.auth_failures.lock().unwrap() <= 5);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let n = s.sink.events().len();
+    assert!(n <= 3, "{n} events for one flooding address");
+}

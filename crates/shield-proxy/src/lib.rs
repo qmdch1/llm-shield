@@ -14,6 +14,7 @@
 pub mod auth;
 pub mod client_ip;
 pub mod error;
+mod event_gate;
 mod handler;
 pub mod integrity;
 pub mod jwt;

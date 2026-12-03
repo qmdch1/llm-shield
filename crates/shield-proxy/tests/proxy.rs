@@ -113,7 +113,8 @@ async fn auth_failure() {
                 .any(|f| f.category == Category::AuthFailure)
         })
         .await;
-    assert_eq!(evs.len(), 2);
+    // Repeated 401s from one address are aggregated (OPS-1).
+    assert_eq!(evs.len(), 1);
 }
 
 #[tokio::test]
@@ -227,7 +228,8 @@ async fn path_not_allowed_and_admin_probe() {
                 .any(|f| f.category == Category::AdminEndpointProbe)
         })
         .await;
-    assert_eq!(probes.len(), 3);
+    // One event per address per window; every probe is still a violation.
+    assert_eq!(probes.len(), 1);
     assert_eq!(probes[0].kind, EventKind::InboundBlocked);
     assert_eq!(probes[0].stage, Stage::Transport);
     assert_eq!(
