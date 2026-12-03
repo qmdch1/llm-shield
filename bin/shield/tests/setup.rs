@@ -278,10 +278,7 @@ fn invalid_values_leave_file_untouched() {
     );
     let o = t.run(&["set", "upstream", "ftp://x"]);
     let err = String::from_utf8_lossy(&o.stderr);
-    assert!(
-        err.contains("upstream.url") && err.contains("unchanged"),
-        "{err}"
-    );
+    assert!(err.contains("upstream") && err.contains("http://"), "{err}");
 }
 
 #[test]

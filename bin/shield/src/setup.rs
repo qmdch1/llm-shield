@@ -398,7 +398,7 @@ pub fn set(args: SetArgs) -> anyhow::Result<()> {
         // First command on a fresh machine: create the config the same way
         // `shield start` would (auto-detecting the LLM unless this sets it).
         let upstream = match &args.what {
-            SetCmd::Upstream { url } => Some(url.trim_end_matches('/').to_string()),
+            SetCmd::Upstream { url } => Some(init::normalize_upstream(url)?),
             _ => None,
         };
         create_config(
@@ -444,7 +444,7 @@ pub fn set(args: SetArgs) -> anyhow::Result<()> {
             msg
         }
         SetCmd::Upstream { url } => {
-            let url = url.trim_end_matches('/').to_string();
+            let url = init::normalize_upstream(&url)?;
             doc.set(&["upstream"], "url", lit(&url));
             format!("upstream set to {url}")
         }
@@ -483,6 +483,7 @@ pub fn set(args: SetArgs) -> anyhow::Result<()> {
             secret,
             min_severity,
         } => {
+            init::check_url("alert", &url, false)?;
             vet_alert_url(&url)?;
             let mut entry = Mapping::new();
             entry.insert(key("url"), lit(&url));
@@ -693,7 +694,7 @@ pub fn status(args: ConfigArg) -> anyhow::Result<()> {
             };
             row(
                 if i == 0 { "alerts" } else { "" },
-                format!("{}{extra}", t.url),
+                format!("{}{extra}", init::redact_url(&t.url)),
             );
         }
     }
@@ -740,7 +741,7 @@ pub fn test(args: TestArgs) -> anyhow::Result<i32> {
         if r.ok {
             println!(
                 "OK    {} (HTTP {})",
-                t.url,
+                init::redact_url(&t.url),
                 r.http_status.unwrap_or_default()
             );
         } else {
@@ -748,7 +749,7 @@ pub fn test(args: TestArgs) -> anyhow::Result<i32> {
             let why = r
                 .error
                 .unwrap_or_else(|| format!("HTTP {}", r.http_status.unwrap_or_default()));
-            println!("FAIL  {}: {why}", t.url);
+            println!("FAIL  {}: {why}", init::redact_url(&t.url));
         }
     }
     Ok(i32::from(failed > 0))
@@ -762,7 +763,8 @@ pub fn start(args: StartArgs) -> anyhow::Result<Option<(PathBuf, Config)>> {
     let upstream = args
         .upstream
         .as_deref()
-        .map(|u| u.trim_end_matches('/').to_string());
+        .map(init::normalize_upstream)
+        .transpose()?;
     if path.exists() {
         let current = Config::load(&path).ok();
         let mut doc = ConfigDoc::open(&path)?;
