@@ -23,7 +23,7 @@ use tracing_subscriber::EnvFilter;
     name = "shield",
     version,
     about = "LLM Shield security reverse proxy",
-    after_help = "Quick start:\n  shield start                      (finds the local LLM automatically)\n  shield set alert https://hooks.example.com/shield\n  shield set input block|alert|off\n  shield set output block|mask|alert|off\n  shield status"
+    after_help = "Quick start:\n  shield start                      (finds the local LLM automatically; LAN clients only)\n  shield set allow 203.0.113.0/24   (allow another client network)\n  shield set alert https://hooks.example.com/shield\n  shield set input block|alert|off\n  shield set output block|mask|alert|off\n  shield status"
 )]
 struct Cli {
     /// Path to the YAML configuration file (default: $SHIELD_CONFIG,
@@ -47,9 +47,9 @@ struct Cli {
 enum Command {
     /// Run Shield; on first run create a config for `--upstream` (or a detected local LLM).
     Start(setup::StartArgs),
-    /// Change a setting: upstream, alert, input, output, mode.
+    /// Change a setting: upstream, alert, input, output, mode, allow.
     Set(setup::SetArgs),
-    /// Remove a setting: alert <URL>|all.
+    /// Remove a setting: alert <URL>|all, allow <CIDR>|all.
     Unset(setup::UnsetArgs),
     /// One-screen summary of the configuration.
     Status(setup::ConfigArg),

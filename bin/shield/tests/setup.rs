@@ -91,6 +91,25 @@ fn start_creates_minimal_config() {
     assert_eq!(cfg.listen.api.to_string(), "0.0.0.0:8443");
     assert_eq!(cfg.listen.admin.unwrap().to_string(), "127.0.0.1:9000");
     assert!(!cfg.auth.required);
+    // LAN only by default: not an open relay.
+    let allow: Vec<String> = cfg.inbound.ip_allow.iter().map(|n| n.to_string()).collect();
+    for net in [
+        "127.0.0.0/8",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "100.64.0.0/10",
+        "::1/128",
+        "fc00::/7",
+        "fe80::/10",
+    ] {
+        assert!(allow.contains(&net.to_string()), "{net}: {allow:?}");
+    }
+    assert_eq!(allow.len(), 8, "{allow:?}");
+    assert!(
+        out.contains("LAN only") && out.contains("shield set allow"),
+        "{out}"
+    );
     assert_eq!(cfg.mode, Mode::Enforce);
     assert_eq!(cfg.admin.tokens.len(), 1);
     assert_eq!(cfg.admin.tokens[0].sha256, shield_proxy::hash_key(token));
@@ -491,4 +510,146 @@ fn rewrites_leave_no_temp_files() {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     assert!(names.iter().all(|n| !n.contains(".tmp")), "{names:?}");
+}
+
+fn doctor_exposure(t: &Tmp) -> String {
+    let o = t.run(&["doctor", "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "exposure")
+        .map(|c| c["status"].as_str().unwrap().to_string())
+        .expect("exposure check")
+}
+
+#[test]
+fn allow_list_set_unset_and_doctor_exposure() {
+    let t = Tmp::new();
+    t.init();
+    assert_eq!(doctor_exposure(&t), "ok");
+
+    let out = t.ok(&["set", "allow", "198.51.100.7"]);
+    assert!(
+        out.contains("198.51.100.7/32") && out.contains("public"),
+        "{out}"
+    );
+    assert!(t
+        .load()
+        .inbound
+        .ip_allow
+        .iter()
+        .any(|n| n.to_string() == "198.51.100.7/32"));
+    assert_eq!(doctor_exposure(&t), "fail", "public range without auth");
+    // idempotent
+    t.ok(&["set", "allow", "198.51.100.7/32"]);
+    assert_eq!(t.load().inbound.ip_allow.len(), 9);
+    t.ok(&["unset", "allow", "198.51.100.7"]);
+    assert_eq!(t.load().inbound.ip_allow.len(), 8);
+    assert_eq!(doctor_exposure(&t), "ok");
+
+    let before = t.text();
+    for bad in [
+        &["set", "allow", "nope"][..],
+        &["unset", "allow", "203.0.113.0/24"],
+    ] {
+        assert!(!t.run(bad).status.success(), "{bad:?}");
+        assert_eq!(t.text(), before);
+    }
+
+    // removing entries one by one never silently opens the list
+    let nets: Vec<String> = t
+        .load()
+        .inbound
+        .ip_allow
+        .iter()
+        .map(|n| n.to_string())
+        .collect();
+    for n in &nets[..nets.len() - 1] {
+        t.ok(&["unset", "allow", n]);
+    }
+    let o = t.run(&["unset", "allow", &nets[nets.len() - 1]]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("unset allow all"));
+    assert_eq!(t.load().inbound.ip_allow.len(), 1);
+
+    let o = t.run(&["unset", "allow", "all"]);
+    assert!(o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("open relay"));
+    assert!(t.load().inbound.ip_allow.is_empty());
+    assert_eq!(doctor_exposure(&t), "fail", "open to every address");
+    // start warns about it every time
+    let o = t.run(&["start", "--no-run"]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("every client address"));
+}
+
+#[test]
+fn start_listen_loopback_and_require_key() {
+    let t = Tmp::new();
+    let out = t.ok(&[
+        "start",
+        "--upstream",
+        "http://127.0.0.1:9",
+        "--listen",
+        "127.0.0.1:8443",
+        "--no-run",
+    ]);
+    assert!(out.contains("this machine only"), "{out}");
+    let cfg = t.load();
+    assert_eq!(cfg.listen.api.to_string(), "127.0.0.1:8443");
+    assert!(cfg.inbound.ip_allow.is_empty());
+    assert_eq!(doctor_exposure(&t), "ok");
+
+    // --require-key on a new config
+    let t = Tmp::new();
+    let out = t.ok(&[
+        "start",
+        "--upstream",
+        "http://127.0.0.1:9",
+        "--require-key",
+        "--no-run",
+    ]);
+    let key_file = t.0.join("secrets/client-api-key");
+    assert!(out.contains(&*key_file.to_string_lossy()), "{out}");
+    let key = std::fs::read_to_string(&key_file)
+        .unwrap()
+        .trim()
+        .to_string();
+    assert!(key.starts_with("sk-shield-"));
+    assert!(!out.contains(&key), "key value not printed: {out}");
+    assert!(!t.text().contains(&key));
+    let cfg = t.load();
+    assert!(cfg.auth.required);
+    assert_eq!(cfg.auth.keys[0].sha256, Some(shield_proxy::hash_key(&key)));
+    #[cfg(unix)]
+    {
+        assert_eq!(mode(&key_file), 0o600);
+        assert_eq!(mode(&t.0.join("secrets")), 0o700);
+    }
+
+    // --require-key and --listen on an existing config
+    let t = Tmp::new();
+    t.init();
+    t.ok(&[
+        "start",
+        "--require-key",
+        "--listen",
+        "0.0.0.0:9443",
+        "--no-run",
+    ]);
+    let cfg = t.load();
+    assert!(cfg.auth.required && cfg.auth.keys.len() == 1);
+    assert_eq!(cfg.listen.api.port(), 9443);
+    let key = std::fs::read_to_string(t.0.join("secrets/client-api-key")).unwrap();
+    assert_eq!(
+        cfg.auth.keys[0].sha256,
+        Some(shield_proxy::hash_key(key.trim()))
+    );
+    // again: no rotation
+    t.ok(&["start", "--require-key", "--no-run"]);
+    assert_eq!(
+        std::fs::read_to_string(t.0.join("secrets/client-api-key")).unwrap(),
+        key
+    );
 }

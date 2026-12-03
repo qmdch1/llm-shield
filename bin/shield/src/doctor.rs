@@ -254,9 +254,74 @@ pub fn check_files(cfg: &Config, config_path: &Path) -> Vec<Check> {
     out
 }
 
+/// Open-relay check: a non-loopback listener without client authentication
+/// must restrict clients to private networks (`inbound.ip_allow`).
+pub fn check_exposure(cfg: &Config) -> Check {
+    let api = cfg.listen.api;
+    let mtls = cfg.tls.as_ref().is_some_and(|t| {
+        t.enabled
+            && t.client_ca.is_some()
+            && t.client_auth == shield_config::ClientAuthMode::Required
+    });
+    if api.ip().is_loopback() {
+        return check(
+            "exposure",
+            Status::Ok,
+            format!("api {api} is loopback only"),
+        );
+    }
+    if cfg.auth.required || mtls {
+        return check(
+            "exposure",
+            Status::Ok,
+            format!(
+                "api {api} requires client authentication ({})",
+                if mtls { "mTLS" } else { "API key" }
+            ),
+        );
+    }
+    let allow = &cfg.inbound.ip_allow;
+    if allow.is_empty() {
+        return check(
+            "exposure",
+            Status::Fail,
+            format!(
+                "api {api} accepts every client address with no client authentication: anyone who \
+                 can reach this port can use the LLM. Fix one of: `shield set allow <your LAN cidr>`, \
+                 `shield start --listen 127.0.0.1:8443`, `shield start --require-key`"
+            ),
+        );
+    }
+    let public: Vec<String> = allow
+        .iter()
+        .filter(|n| !crate::init::is_lan_net(n))
+        .map(ToString::to_string)
+        .collect();
+    if public.is_empty() {
+        check(
+            "exposure",
+            Status::Ok,
+            format!(
+                "api {api}: no client auth, clients limited to private networks (inbound.ip_allow)"
+            ),
+        )
+    } else {
+        check(
+            "exposure",
+            Status::Fail,
+            format!(
+                "api {api} has no client authentication and inbound.ip_allow includes public \
+                 range(s) {}: anyone there can use the LLM. Remove them (`shield unset allow <cidr>`) \
+                 or require keys (`shield start --require-key`)",
+                public.join(", ")
+            ),
+        )
+    }
+}
+
 /// Static address checks (no I/O).
 pub fn check_addresses(cfg: &Config) -> Vec<Check> {
-    let mut out = Vec::new();
+    let mut out = vec![check_exposure(cfg)];
     let tls = cfg.tls.as_ref().is_some_and(|t| t.enabled);
     out.push(check(
         "listen",

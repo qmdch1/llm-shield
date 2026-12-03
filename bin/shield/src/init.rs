@@ -517,6 +517,52 @@ pub struct ConfigSpec<'a> {
     pub data_dir: &'a Path,
     /// Webhook URL and optional HMAC secret.
     pub webhook: Option<(&'a str, Option<&'a str>)>,
+    /// `inbound.ip_allow` entries (empty = every address allowed).
+    pub ip_allow: &'a [String],
+}
+
+/// Client networks allowed by default by `shield start` (LAN only):
+/// loopback, RFC 1918, CGNAT/Tailscale, IPv6 ULA and link-local.
+pub const LAN_NETS: [&str; 8] = [
+    "127.0.0.0/8",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "100.64.0.0/10",
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+];
+
+/// `LAN_NETS` as IPv4-mapped IPv6 (clients seen by a dual-stack `[::]` listener).
+pub const LAN_NETS_V4_MAPPED: [&str; 5] = [
+    "::ffff:127.0.0.0/104",
+    "::ffff:10.0.0.0/104",
+    "::ffff:172.16.0.0/108",
+    "::ffff:192.168.0.0/112",
+    "::ffff:100.64.0.0/106",
+];
+
+/// Default `inbound.ip_allow` for a listen address: none on loopback (only
+/// local clients can connect anyway), else the LAN ranges.
+pub fn default_ip_allow(listen: SocketAddr) -> Vec<String> {
+    if listen.ip().is_loopback() {
+        return Vec::new();
+    }
+    let mut v: Vec<String> = LAN_NETS.iter().map(|s| (*s).to_string()).collect();
+    if listen.is_ipv6() {
+        v.extend(LAN_NETS_V4_MAPPED.iter().map(|s| (*s).to_string()));
+    }
+    v
+}
+
+/// True if `net` lies entirely inside the default LAN ranges.
+pub fn is_lan_net(net: &ipnet::IpNet) -> bool {
+    LAN_NETS
+        .iter()
+        .chain(LAN_NETS_V4_MAPPED.iter())
+        .filter_map(|s| s.parse::<ipnet::IpNet>().ok())
+        .any(|lan| lan.contains(net))
 }
 
 /// Default config path when none is given: /etc/shield/shield.yaml as root,
@@ -579,6 +625,14 @@ pub fn render_config(spec: &ConfigSpec<'_>) -> String {
         "mode: {}   # enforce | shadow (record only)\n",
         if spec.shadow { "shadow" } else { "enforce" }
     ));
+    if !spec.ip_allow.is_empty() {
+        y.push_str("inbound:\n");
+        y.push_str(
+            "  # Only clients from these networks may connect (default: LAN only).\n  # Widen: `shield set allow <cidr>`; remove: `shield unset allow <cidr>`.\n",
+        );
+        let nets: Vec<String> = spec.ip_allow.iter().map(|n| q(n)).collect();
+        y.push_str(&format!("  ip_allow: [{}]\n", nets.join(", ")));
+    }
     match spec.client_key_hash {
         Some(key_hash) => {
             y.push_str("auth:\n  required: true\n  keys:\n    - id: default\n");
@@ -721,6 +775,7 @@ pub fn run(args: InitArgs) -> anyhow::Result<()> {
             .webhook
             .as_deref()
             .map(|w| (w, args.webhook_secret.as_deref())),
+        ip_allow: &[],
     });
     let cfg = Config::from_yaml_str(&yaml).map_err(|e| {
         anyhow::anyhow!("generated configuration is invalid (bug or bad flag): {e}")
