@@ -58,6 +58,12 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     for k in &cfg.auth.keys {
         if k.id.is_empty() {
             e.push("auth.keys[].id must not be empty".into());
+        } else if !valid_principal_id(&k.id) {
+            e.push(format!(
+                "auth key id {:?}: must be at most 128 chars without ':', '|', control \
+                 chars or surrounding whitespace (it is part of principal strings)",
+                k.id
+            ));
         }
         if !ids.insert(&k.id) {
             e.push(format!("duplicate auth key id {:?}", k.id));
@@ -120,6 +126,9 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
         }
         if jwt.leeway_s > 600 {
             e.push("auth.jwt.leeway_s must be <= 600".into());
+        }
+        if jwt.jwks_max_age_s < jwt.jwks_refresh_s {
+            e.push("auth.jwt.jwks_max_age_s must be >= jwks_refresh_s".into());
         }
         if jwt.jwks_refresh_s < 30 {
             e.push("auth.jwt.jwks_refresh_s must be >= 30".into());
@@ -403,9 +412,31 @@ fn is_loopback_host(host: &str) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
+/// Key ids are embedded in principal strings (`key:<id>`,
+/// `user:<key>:<user>`, block targets): `:` / `|` would make them
+/// ambiguous. Same rule as the proxy's user ids.
+fn valid_principal_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().count() <= 128
+        && s.trim() == s
+        && !s.chars().any(|c| c == ':' || c == '|' || c.is_control())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_ids_must_be_principal_safe() {
+        let yaml = |id: &str| {
+            format!("upstream: {{ url: 'http://127.0.0.1:1' }}\nauth: {{ keys: [ {{ id: {id:?}, key: secret }} ] }}\n")
+        };
+        for bad in ["a:b", "team|x", " a", "a\tb"] {
+            let err = crate::Config::from_yaml_str_with(&yaml(bad), |_| None).unwrap_err();
+            assert!(err.to_string().contains("principal"), "{bad:?}: {err}");
+        }
+        crate::Config::from_yaml_str_with(&yaml("team-a_1.prod@x"), |_| None).unwrap();
+    }
 
     #[test]
     fn hosts() {

@@ -368,6 +368,12 @@ pub struct JwtConfig {
     /// refresh (at most every 30s).
     #[serde(default = "d_jwks_refresh")]
     pub jwks_refresh_s: u64,
+    /// Hard age limit of JWKS keys in seconds (ING-7). While refreshes
+    /// fail the last keys keep being served, but only until they are this
+    /// old; after that JWT authentication fails closed until a fetch
+    /// succeeds.
+    #[serde(default = "d_jwks_max_age")]
+    pub jwks_max_age_s: u64,
 }
 
 /// Asymmetric JWS algorithms accepted for JWT bearer tokens.
@@ -416,6 +422,9 @@ fn d_jwt_leeway() -> u64 {
 }
 fn d_jwks_refresh() -> u64 {
     300
+}
+fn d_jwks_max_age() -> u64 {
+    24 * 3600
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -496,10 +505,13 @@ pub struct InboundConfig {
     pub system_prompt: Option<String>,
     #[serde(default = "d_allowed_paths")]
     pub allowed_paths: Vec<String>,
-    /// Client IP allowlist (CIDR). Empty = every address is allowed.
+    /// Client IP allowlist (CIDR). Empty = every address is allowed. Both
+    /// the client address and the connecting peer (e.g. a trusted proxy)
+    /// must be listed.
     #[serde(default)]
     pub ip_allow: Vec<IpNet>,
-    /// Client IP denylist (CIDR). Checked before `ip_allow`.
+    /// Client IP denylist (CIDR), matched against the client address and
+    /// the connecting peer. Checked before `ip_allow`.
     #[serde(default)]
     pub ip_deny: Vec<IpNet>,
     /// Backend fields that only an internal router may set (disaggregated

@@ -13,10 +13,11 @@ use shield_core::{ActiveRequestGuard, InspectCtx, Stage};
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::moderation::{CheckResult, Moderation, StreamModeration};
+use crate::quota::StreamMeter;
 use crate::request::Endpoint;
 use crate::response::{
     drop_logprobs, sanitize_choice, sanitize_message, sanitize_top_level, Blocked, ChoiceState,
-    FieldKey, IdentKey, ResponseMeta, ResponseTracker, TEXT_FIELDS,
+    CombinedScan, FieldKey, IdentKey, ResponseMeta, ResponseTracker, TEXT_FIELDS,
 };
 use crate::state::AppState;
 use crate::stream_shape::{Coalescer, EventWriter, LoopDetector};
@@ -135,6 +136,13 @@ pub(crate) struct StreamInspector {
     /// Repetition loop detectors per choice (D63); empty when off.
     loops: BTreeMap<u64, LoopDetector>,
     loops_on: bool,
+    /// Cross-field / cross-choice scan of the whole response (RSP-7).
+    combined: CombinedScan,
+    /// Quota meter fed with every upstream chunk (ING-5).
+    meter: Option<StreamMeter>,
+    /// The client asked for the usage chunk; otherwise Shield's forced
+    /// `include_usage` chunk is consumed by the meter and not forwarded.
+    client_usage: bool,
     _guard: Option<ActiveRequestGuard>,
     _permit: Option<OwnedSemaphorePermit>,
 }
@@ -155,6 +163,7 @@ impl StreamInspector {
         let moderation =
             Moderation::for_request(&state, &ctx).map(|m| StreamModeration::new(m, &ctx));
         let loops_on = state.config().stream.loop_breaker.action != GuardAction::Off;
+        let combined = CombinedScan::new(&state.registry().response_inspectors, &ctx);
         let writer = EventWriter::new(state.config().stream.padding);
         let coalescer = Coalescer::new(&state.config().stream, endpoint != Endpoint::Completions);
         let tool_policy = match endpoint {
@@ -185,9 +194,20 @@ impl StreamInspector {
             tool_policy,
             calls: BTreeMap::new(),
             loops: BTreeMap::new(),
+            combined,
+            meter: None,
+            client_usage: true,
             _guard: guard,
             _permit: permit,
         }
+    }
+
+    /// Feeds every upstream chunk to `meter`; strips `usage` from the
+    /// client stream unless `client_usage`.
+    pub(crate) fn with_meter(mut self, meter: StreamMeter, client_usage: bool) -> Self {
+        self.meter = Some(meter);
+        self.client_usage = client_usage;
+        self
     }
 
     pub(crate) fn into_body_stream(self) -> impl Stream<Item = Result<Bytes, Infallible>> + Send {
@@ -393,6 +413,19 @@ impl StreamInspector {
             tracing::debug!("dropping non-JSON SSE event from upstream");
             return;
         };
+        if let Some(m) = self.meter.as_mut() {
+            m.observe_chunk(&chunk);
+        }
+        if !self.client_usage && chunk.remove("usage").is_some_and(|u| !u.is_null()) {
+            // Shield-requested usage chunk: consumed, not forwarded.
+            let no_choices = chunk
+                .get("choices")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty);
+            if no_choices {
+                return;
+            }
+        }
         self.sanitize_chunk(&mut chunk);
         match self.coalescer.as_mut() {
             None => self.process_chunk(chunk),
@@ -491,6 +524,9 @@ impl StreamInspector {
         if self.loops_on {
             self.check_loop(index, c, chat)?;
         }
+        // Raw text of every field, taken before per-field masking and fed
+        // to the cross-field scan after it (RSP-7).
+        let raw = self.combined.raw_texts(c, chat);
 
         // Tool calls: names, call count and which earlier calls a new call
         // completes, on the raw delta.
@@ -513,6 +549,9 @@ impl StreamInspector {
             } else if let Some(Value::String(t)) = c.get_mut("text") {
                 *t = st.feed(FieldKey::Content, t, shadow, tracker)?;
             }
+        }
+        for t in &raw {
+            self.combined.feed(t, shadow, &mut self.tracker)?;
         }
         let mut stripped = false;
         if self.tool_policy.is_some() {
@@ -609,6 +648,9 @@ impl StreamInspector {
         let Some(policy) = self.tool_policy.as_ref() else {
             return Ok(Vec::new());
         };
+        // Held text is about to be released: settle deferred cross-field
+        // matches first.
+        self.combined.checkpoint(shadow, &mut self.tracker)?;
         let st = self.choices.get_mut(&index).expect("exists");
         let calls = self.calls.entry(index).or_default();
         let mut out = Vec::new();
@@ -631,6 +673,7 @@ impl StreamInspector {
     /// calls and passes the released text through the moderation gate.
     fn finish_fields(&mut self, index: u64) -> Result<Vec<(FieldKey, String)>, Blocked> {
         let shadow = self.shadow;
+        self.combined.checkpoint(shadow, &mut self.tracker)?;
         let st = self.choices.get_mut(&index).expect("exists");
         let mut flushed = if st.is_passthrough() {
             st.finished = true;

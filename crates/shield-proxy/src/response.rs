@@ -370,6 +370,151 @@ impl ChoiceState {
     }
 }
 
+/// Bytes of combined response text re-scanned whole at a checkpoint.
+const COMBINED_TAIL_BYTES: usize = 8 * 1024;
+
+/// Cross-field scan of a whole response (RSP-7). The per-field chains of
+/// [`ChoiceState`] never see a secret split across fields (`reasoning` +
+/// `content`), choices or tool calls, which a client can trivially join
+/// again. This scanner runs the same inspector factories over the raw text
+/// of every field of the response in arrival order (within one delta:
+/// reasoning, content, refusal, function call and tool call arguments by
+/// position; see [`message_texts`]). Its
+/// output text is discarded: only a block counts, and it blocks the whole
+/// response. Per-field masking is unchanged.
+///
+/// Inspectors may defer a match until more text or `finish` arrives, while
+/// the per-field chains release everything they hold when a field
+/// finishes. So before any field is flushed the caller runs a
+/// [`CombinedScan::checkpoint`]: a fresh chain fed (and finished) with the
+/// last [`COMBINED_TAIL_BYTES`] of combined text.
+pub(crate) struct CombinedScan {
+    factories: Vec<Arc<dyn ResponseInspectorFactory>>,
+    ctx: InspectCtx,
+    /// `None` without inspectors or once a verdict was reached.
+    chain: Option<InspectorChain>,
+    tail: String,
+    /// Text was fed since the last checkpoint.
+    dirty: bool,
+}
+
+impl CombinedScan {
+    pub fn new(factories: &[Arc<dyn ResponseInspectorFactory>], ctx: &InspectCtx) -> Self {
+        let chain = InspectorChain::from_factories(factories, ctx);
+        Self {
+            factories: factories.to_vec(),
+            ctx: ctx.clone(),
+            chain: (!chain.is_empty()).then_some(chain),
+            tail: String::new(),
+            dirty: false,
+        }
+    }
+
+    pub fn feed(
+        &mut self,
+        text: &str,
+        shadow: bool,
+        tracker: &mut ResponseTracker,
+    ) -> Result<(), Blocked> {
+        let Some(chain) = self.chain.as_mut() else {
+            return Ok(());
+        };
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.tail.push_str(text);
+        if self.tail.len() > 2 * COMBINED_TAIL_BYTES {
+            let mut cut = self.tail.len() - COMBINED_TAIL_BYTES;
+            while !self.tail.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.tail.drain(..cut);
+        }
+        self.dirty = true;
+        let o = chain.feed(text);
+        self.verdict(o.block, o.findings, shadow, tracker)
+    }
+
+    /// The raw text fields of a sanitized streamed choice, in scan order
+    /// (empty when the scan is off).
+    pub fn raw_texts(&self, c: &Map<String, Value>, chat: bool) -> Vec<String> {
+        if self.chain.is_none() {
+            return Vec::new();
+        }
+        let texts = if chat {
+            match c.get("delta") {
+                Some(Value::Object(d)) => message_texts(d),
+                _ => Vec::new(),
+            }
+        } else {
+            c.get("text").and_then(Value::as_str).into_iter().collect()
+        };
+        texts.into_iter().map(str::to_string).collect()
+    }
+
+    /// Re-scans the recent combined text with a fresh, finished chain so a
+    /// match the long-lived chain still defers is seen before per-field
+    /// text is flushed.
+    pub fn checkpoint(
+        &mut self,
+        shadow: bool,
+        tracker: &mut ResponseTracker,
+    ) -> Result<(), Blocked> {
+        if !self.dirty || self.chain.is_none() {
+            return Ok(());
+        }
+        self.dirty = false;
+        let mut start = self.tail.len().saturating_sub(COMBINED_TAIL_BYTES);
+        while !self.tail.is_char_boundary(start) {
+            start += 1;
+        }
+        let mut probe = InspectorChain::from_factories(&self.factories, &self.ctx);
+        let mut o = probe.feed(&self.tail[start..]);
+        if !o.block {
+            let f = probe.finish();
+            o.findings.extend(f.findings);
+            o.block = f.block;
+        }
+        self.verdict(o.block, o.findings, shadow, tracker)
+    }
+
+    /// End of a complete (non-streamed) text: finishes the chain.
+    pub fn finish(&mut self, shadow: bool, tracker: &mut ResponseTracker) -> Result<(), Blocked> {
+        let Some(chain) = self.chain.as_mut() else {
+            return Ok(());
+        };
+        let o = chain.finish();
+        self.verdict(o.block, o.findings, shadow, tracker)
+    }
+
+    fn verdict(
+        &mut self,
+        block: bool,
+        findings: Vec<Finding>,
+        shadow: bool,
+        tracker: &mut ResponseTracker,
+    ) -> Result<(), Blocked> {
+        if !block {
+            // Alert/redaction findings are reported by the per-field chains.
+            return Ok(());
+        }
+        self.chain = None;
+        self.tail = String::new();
+        tracker.findings.extend(findings);
+        tracker.findings.push(Finding::deterministic(
+            "shield.proxy",
+            "response_cross_field_leak",
+            Category::ProtocolViolation,
+        ));
+        tracker.blocked = true;
+        if shadow {
+            Ok(())
+        } else {
+            Err(Blocked)
+        }
+    }
+}
+
 /// Records a proxy-side protocol finding (the response is treated as blocked).
 fn protocol_finding(tracker: &mut ResponseTracker, rule: &str) {
     tracker.findings.push(Finding::deterministic(
@@ -820,6 +965,44 @@ fn inspect_message(
     Ok(())
 }
 
+/// Raw text fields of a sanitized non-streamed choice, in the order the
+/// cross-field scan reads them.
+fn raw_choice_text(endpoint: Endpoint, c: &Map<String, Value>) -> Vec<String> {
+    match endpoint {
+        Endpoint::Completions => c
+            .get("text")
+            .and_then(Value::as_str)
+            .map(|t| vec![t.to_string()])
+            .unwrap_or_default(),
+        _ => match c.get("message") {
+            Some(Value::Object(m)) => message_texts(m).into_iter().map(str::to_string).collect(),
+            _ => Vec::new(),
+        },
+    }
+}
+
+/// Text fields of a chat `message` / `delta` in cross-field scan order:
+/// reasoning, content, refusal, function call and tool call arguments by
+/// position. Tool names and call ids are left out: they are inspected whole
+/// on their own (any finding blocks), and interleaving them would break up
+/// a secret split across the arguments of consecutive calls.
+fn message_texts(m: &Map<String, Value>) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec::new();
+    for name in ["reasoning_content", "reasoning", "content", "refusal"] {
+        if let Some(Value::String(t)) = m.get(name) {
+            out.push(t);
+        }
+    }
+    fn args(f: Option<&Value>) -> Option<&str> {
+        f.and_then(|f| f.get("arguments")).and_then(Value::as_str)
+    }
+    out.extend(args(m.get("function_call")));
+    if let Some(Value::Array(calls)) = m.get("tool_calls") {
+        out.extend(calls.iter().filter_map(|t| args(t.get("function"))));
+    }
+    out
+}
+
 /// Visible text of a (non-streamed) choice for the response moderators.
 fn moderated_text(endpoint: Endpoint, c: &Map<String, Value>) -> String {
     let mut out = String::new();
@@ -907,6 +1090,9 @@ pub(crate) async fn inspect_json_response(
     choices.retain(Value::is_object);
     // (position, index, moderated text) of choices that were not blocked.
     let mut to_moderate: Vec<(usize, u64, String)> = Vec::new();
+    // (position, raw text fields) for the cross-field scan.
+    let mut raw: Vec<(usize, Vec<String>)> = Vec::new();
+    let mut blocked_pos: Vec<usize> = Vec::new();
     for (pos, choice) in choices.iter_mut().enumerate() {
         let Some(c) = choice.as_object_mut() else {
             continue;
@@ -924,6 +1110,10 @@ pub(crate) async fn inspect_json_response(
             c.remove("text");
         }
         let index = c.get("index").and_then(Value::as_u64).unwrap_or(pos as u64);
+        // Raw text for the cross-field scan, taken before per-field masking.
+        if !factories.is_empty() {
+            raw.push((pos, raw_choice_text(endpoint, c)));
+        }
         let mut res = Ok(());
         if !factories.is_empty() {
             let mut cctx = ctx.clone();
@@ -959,9 +1149,31 @@ pub(crate) async fn inspect_json_response(
         }
         if res.is_err() {
             tracker.blocked = true;
+            blocked_pos.push(pos);
             block_choice(endpoint, c);
         } else if moderation.is_some() {
             to_moderate.push((pos, index, moderated_text(endpoint, c)));
+        }
+    }
+
+    // Cross-field / cross-choice scan (RSP-7) of the choices still served.
+    if !raw.is_empty() {
+        let mut combined = CombinedScan::new(factories, &ctx);
+        let mut res = Ok(());
+        for (_, texts) in raw.iter().filter(|(p, _)| !blocked_pos.contains(p)) {
+            for t in texts {
+                res = res.and_then(|()| combined.feed(t, ctx.shadow, &mut tracker));
+            }
+        }
+        res = res.and_then(|()| combined.finish(ctx.shadow, &mut tracker));
+        if res.is_err() {
+            for (pos, _) in &raw {
+                if let Some(c) = choices[*pos].as_object_mut() {
+                    block_choice(endpoint, c);
+                }
+            }
+            blocked_pos.extend(raw.iter().map(|(p, _)| *p));
+            to_moderate.clear();
         }
     }
 
@@ -984,4 +1196,86 @@ pub(crate) async fn inspect_json_response(
         state.registry().publish(&ev).await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shield_core::{InspectOutcome, ResponseInspector, Source};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    /// Like a coalescing DLP chain: only judges the text at `finish`.
+    struct FinishOnly(String);
+
+    impl ResponseInspector for FinishOnly {
+        fn feed(&mut self, chunk: &str) -> InspectOutcome {
+            self.0.push_str(chunk);
+            InspectOutcome::default()
+        }
+        fn finish(&mut self) -> InspectOutcome {
+            if self.0.contains("CANARY-7f3a9") {
+                return InspectOutcome::blocked(vec![Finding::deterministic(
+                    "t",
+                    "canary",
+                    Category::Canary,
+                )]);
+            }
+            InspectOutcome::pass(std::mem::take(&mut self.0))
+        }
+    }
+
+    struct FinishOnlyFactory;
+
+    impl ResponseInspectorFactory for FinishOnlyFactory {
+        fn id(&self) -> &'static str {
+            "t"
+        }
+        fn create(&self, _ctx: &InspectCtx) -> Option<Box<dyn ResponseInspector>> {
+            Some(Box::new(FinishOnly(String::new())))
+        }
+    }
+
+    fn ctx() -> InspectCtx {
+        InspectCtx::new(
+            uuid::Uuid::nil(),
+            Source::from_peer(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            Stage::ResponseChunk,
+            "/v1/chat/completions",
+        )
+    }
+
+    /// RSP-7: a match the long-lived combined chain still defers is caught
+    /// by the checkpoint taken before per-field text is flushed.
+    #[test]
+    fn combined_checkpoint_catches_deferred_cross_field_match() {
+        let factories: Vec<Arc<dyn ResponseInspectorFactory>> = vec![Arc::new(FinishOnlyFactory)];
+        let mut scan = CombinedScan::new(&factories, &ctx());
+        let mut tracker = ResponseTracker::default();
+        let reasoning = json_map(serde_json::json!({"reasoning_content":"x CANARY-7f"}));
+        for t in scan.raw_texts(&reasoning, true) {
+            scan.feed(&t, false, &mut tracker).unwrap();
+        }
+        let content = json_map(serde_json::json!({"delta":{"content":"3a9 y"}}));
+        for t in scan.raw_texts(&content, true) {
+            scan.feed(&t, false, &mut tracker).unwrap();
+        }
+        assert_eq!(scan.checkpoint(false, &mut tracker), Err(Blocked));
+        assert!(tracker.blocked);
+        assert!(tracker
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "response_cross_field_leak"));
+    }
+
+    fn json_map(v: Value) -> Map<String, Value> {
+        // `raw_texts` reads `delta` of a choice; wrap bare deltas.
+        let m = v.as_object().unwrap().clone();
+        if m.contains_key("delta") {
+            m
+        } else {
+            let mut c = Map::new();
+            c.insert("delta".into(), Value::Object(m));
+            c
+        }
+    }
 }
