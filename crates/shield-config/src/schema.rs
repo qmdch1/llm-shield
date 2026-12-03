@@ -505,10 +505,13 @@ pub struct InboundConfig {
     pub system_prompt: Option<String>,
     #[serde(default = "d_allowed_paths")]
     pub allowed_paths: Vec<String>,
-    /// Client IP allowlist (CIDR). Empty = every address is allowed.
+    /// Client IP allowlist (CIDR). Empty = every address is allowed. Both
+    /// the client address and the connecting peer (e.g. a trusted proxy)
+    /// must be listed.
     #[serde(default)]
     pub ip_allow: Vec<IpNet>,
-    /// Client IP denylist (CIDR). Checked before `ip_allow`.
+    /// Client IP denylist (CIDR), matched against the client address and
+    /// the connecting peer. Checked before `ip_allow`.
     #[serde(default)]
     pub ip_deny: Vec<IpNet>,
     /// Backend fields that only an internal router may set (disaggregated

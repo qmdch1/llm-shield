@@ -246,8 +246,12 @@ async fn handle_inner(
         .ip_deny
         .iter()
         .any(|n| n.contains(&source.client_ip) || n.contains(&source.peer_ip));
-    let not_allowed =
-        !ib.ip_allow.is_empty() && !ib.ip_allow.iter().any(|n| n.contains(&source.client_ip));
+    // Both the (XFF-derived) client and the peer must be allowed: a client
+    // behind a trusted proxy cannot choose an allowlisted address, and a
+    // direct peer cannot pass on a forged client address alone.
+    let not_allowed = !ib.ip_allow.is_empty()
+        && !(ib.ip_allow.iter().any(|n| n.contains(&source.client_ip))
+            && ib.ip_allow.iter().any(|n| n.contains(&source.peer_ip)));
     if denied || not_allowed {
         cx.transport_event(
             Category::Other("ip_denied".into()),

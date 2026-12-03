@@ -219,6 +219,30 @@ async fn ip_deny_and_allow_lists() {
     assert_eq!(status_of(&s, chat_body("hi", false)).await, 200);
 }
 
+/// ip_allow applies to the peer as well as to the XFF client: an
+/// allowlisted client address relayed by a non-allowlisted (trusted) proxy
+/// is refused.
+#[tokio::test]
+async fn ip_allow_checks_peer_and_client() {
+    let tweak = |allow: &'static str| {
+        move |y: String| inbound(allow)(y) + "auto_block:\n  trusted_proxies: [\"127.0.0.1/32\"]\n"
+    };
+    let send = |s: &Shield| {
+        s.post("/v1/chat/completions")
+            .header("x-forwarded-for", "10.1.2.3")
+            .json(&chat_body("hi", false))
+            .send()
+    };
+    let s = start(tweak("  ip_allow: [\"10.0.0.0/8\"]\n"), |r| r).await;
+    assert_eq!(send(&s).await.unwrap().status(), 403, "peer not allowed");
+    let s = start(
+        tweak("  ip_allow: [\"10.0.0.0/8\", \"127.0.0.1/32\"]\n"),
+        |r| r,
+    )
+    .await;
+    assert_eq!(send(&s).await.unwrap().status(), 200);
+}
+
 #[tokio::test]
 async fn per_key_tool_allowlist() {
     let s = start(
