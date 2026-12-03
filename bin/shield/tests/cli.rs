@@ -104,7 +104,7 @@ fn mock(handler: impl Fn(&Req) -> (u16, String) + Send + Sync + 'static) -> u16 
 fn models_upstream() -> u16 {
     mock(|r| {
         if r.path == "/v1/models" {
-            (200, r#"{"data":[{"id":"m"}]}"#.into())
+            (200, r#"{"object":"list","data":[{"id":"m"}]}"#.into())
         } else {
             (404, "{}".into())
         }
@@ -333,6 +333,54 @@ fn detect_finds_mock_ollama_then_vllm() {
     let out = shield(&["init", "--detect", "--detect-ports", &spec, "--print"]);
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains(&format!("127.0.0.1:{vllm}")));
+}
+
+#[test]
+fn detect_refuses_to_choose_between_several_servers() {
+    let ollama = mock(|r| match r.path.as_str() {
+        "/api/version" => (200, r#"{"version":"0.5.1"}"#.into()),
+        _ => (404, "{}".into()),
+    });
+    let vllm = models_upstream();
+    let t = Tmp::new();
+    let spec = format!("ollama:{ollama},vllm:{vllm}");
+    let out = shield(&[
+        "init",
+        "--detect",
+        "--detect-ports",
+        &spec,
+        "--out",
+        &t.s("shield.yaml"),
+        "--data-dir",
+        &t.s("data"),
+    ]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(&format!("127.0.0.1:{ollama}"))
+            && err.contains(&format!("127.0.0.1:{vllm}"))
+            && err.contains("--upstream"),
+        "{err}"
+    );
+    assert!(!t.path("shield.yaml").exists());
+}
+
+#[test]
+fn detect_ignores_servers_without_llm_markers() {
+    // Any 2xx (or the right key name in some other JSON) is not enough.
+    let web = mock(|_| (200, r#"{"status":"ok","data":"version"}"#.into()));
+    let t = Tmp::new();
+    let spec = format!("llama.cpp:{web},vllm:{web},ollama:{web},tgi:{web}");
+    let out = shield(&[
+        "init",
+        "--detect",
+        "--detect-ports",
+        &spec,
+        "--out",
+        &t.s("shield.yaml"),
+    ]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no LLM server detected"));
 }
 
 #[test]

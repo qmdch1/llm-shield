@@ -432,17 +432,23 @@ fn models_server() -> u16 {
 fn start_finds_llm_on_non_default_port() {
     let t = Tmp::new();
     let port = models_server();
-    let out = t.ok(&["start", "--no-run"]);
-    assert!(out.contains("Detected"), "{out}");
-    // Lowest OpenAI-compatible port wins; ours must at least be reachable
-    // through the generated config when it is the only one.
-    let cfg = t.load();
-    assert!(
-        cfg.upstream.url.starts_with("http://127.0.0.1:"),
-        "{}",
-        cfg.upstream.url
+    let o = t.run(&["start", "--no-run"]);
+    let (out, err) = (
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr),
     );
-    let _ = port;
+    if o.status.success() {
+        // Our server was the only LLM on this machine.
+        assert!(out.contains("Detected"), "{out}");
+        assert_eq!(t.load().upstream.url, format!("http://127.0.0.1:{port}"));
+    } else {
+        // Other LLM servers run on this machine: never pick one silently.
+        assert!(
+            err.contains("several LLM servers") && err.contains(&format!(":{port}")),
+            "{err}"
+        );
+        assert!(!t.cfg().exists());
+    }
 }
 
 #[test]

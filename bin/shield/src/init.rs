@@ -70,12 +70,52 @@ pub struct InitArgs {
 
 // ---------------------------------------------------------------- detection
 
+/// Checks a probe's JSON response body.
+type Marker = fn(&serde_json::Value) -> bool;
+
 struct Probe {
     kind: &'static str,
     port: u16,
     path: &'static str,
-    /// Substring the body must contain ("" = any 2xx).
-    expect: &'static str,
+    /// The JSON body must pass this check (a bare 2xx is not enough: any
+    /// web server answers that).
+    valid: Marker,
+}
+
+/// Ollama `/api/version`: `{"version": "0.5.1"}`.
+fn is_ollama_version(v: &serde_json::Value) -> bool {
+    v.get("version")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+}
+
+/// OpenAI `/v1/models`: `{"object": "list", "data": [{"id": ...}, ...]}`.
+fn is_openai_model_list(v: &serde_json::Value) -> bool {
+    v.get("object").and_then(serde_json::Value::as_str) == Some("list")
+        && v.get("data")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|d| {
+                d.iter().all(|m| {
+                    m.get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|id| !id.is_empty())
+                })
+            })
+}
+
+/// llama.cpp `/props`: `{"default_generation_settings": {...}, "total_slots": N, ...}`.
+fn is_llamacpp_props(v: &serde_json::Value) -> bool {
+    v.get("default_generation_settings")
+        .is_some_and(serde_json::Value::is_object)
+        && (v.get("total_slots").is_some() || v.get("model_path").is_some())
+}
+
+/// TGI `/info`: `{"model_id": "...", "version": "...", ...}`.
+fn is_tgi_info(v: &serde_json::Value) -> bool {
+    v.get("model_id")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+        && v.get("version").is_some()
 }
 
 const PROBES: &[Probe] = &[
@@ -83,49 +123,43 @@ const PROBES: &[Probe] = &[
         kind: "ollama",
         port: 11434,
         path: "/api/version",
-        expect: "version",
+        valid: is_ollama_version,
     },
     Probe {
         kind: "vllm",
         port: 8000,
         path: "/v1/models",
-        expect: "data",
+        valid: is_openai_model_list,
     },
     Probe {
         kind: "llama.cpp",
         port: 8080,
         path: "/props",
-        expect: "",
+        valid: is_llamacpp_props,
     },
     Probe {
         kind: "tgi",
         port: 8080,
         path: "/info",
-        expect: "model_id",
-    },
-    Probe {
-        kind: "llama.cpp",
-        port: 8080,
-        path: "/health",
-        expect: "",
+        valid: is_tgi_info,
     },
     Probe {
         kind: "tgi",
         port: 3000,
         path: "/info",
-        expect: "model_id",
+        valid: is_tgi_info,
     },
     Probe {
         kind: "lmstudio",
         port: 1234,
         path: "/v1/models",
-        expect: "data",
+        valid: is_openai_model_list,
     },
     Probe {
         kind: "sglang",
         port: 30000,
         path: "/v1/models",
-        expect: "data",
+        valid: is_openai_model_list,
     },
 ];
 
@@ -152,12 +186,27 @@ pub fn http_client(timeout: Duration, insecure: bool) -> anyhow::Result<reqwest:
         .build()?)
 }
 
-/// Probes localhost; the first match wins.
+/// JSON body of `GET http://127.0.0.1:{port}{path}` if it answers 2xx.
+async fn get_json(client: &reqwest::Client, port: u16, path: &str) -> Option<serde_json::Value> {
+    let resp = client
+        .get(format!("http://127.0.0.1:{port}{path}"))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<serde_json::Value>().await.ok()
+}
+
+/// Probes localhost for LLM servers. Exactly one candidate is returned;
+/// several are an error that lists them (another local user's process could
+/// otherwise be picked silently and receive every prompt).
 pub async fn detect(overrides: &[String]) -> anyhow::Result<Option<Detected>> {
-    let mut probes: Vec<(String, u16, &str, &str)> = Vec::new();
+    let mut probes: Vec<(String, u16, &str, Marker)> = Vec::new();
     if overrides.is_empty() {
         for p in PROBES {
-            probes.push((p.kind.into(), p.port, p.path, p.expect));
+            probes.push((p.kind.into(), p.port, p.path, p.valid));
         }
     } else {
         for o in overrides {
@@ -168,7 +217,7 @@ pub async fn detect(overrides: &[String]) -> anyhow::Result<Option<Detected>> {
             let port: u16 = port.parse().with_context(|| format!("bad port in {o:?}"))?;
             let before = probes.len();
             for p in PROBES.iter().filter(|p| p.kind == kind) {
-                probes.push((kind.clone(), port, p.path, p.expect));
+                probes.push((kind.clone(), port, p.path, p.valid));
             }
             if probes.len() == before {
                 bail!("unknown kind {kind:?} in --detect-ports");
@@ -177,81 +226,72 @@ pub async fn detect(overrides: &[String]) -> anyhow::Result<Option<Detected>> {
     }
     let client = http_client(Duration::from_millis(800), false)?;
     let probed: Vec<u16> = probes.iter().map(|p| p.1).collect();
-    for (kind, port, path, expect) in probes {
-        let base = format!("http://127.0.0.1:{port}");
-        let Ok(resp) = client.get(format!("{base}{path}")).send().await else {
-            continue;
-        };
-        if !resp.status().is_success() {
+    let mut found: Vec<(u16, String)> = Vec::new();
+    for (kind, port, path, valid) in probes {
+        if found.iter().any(|(p, _)| *p == port) {
             continue;
         }
-        let body = resp.text().await.unwrap_or_default();
-        if body.contains(expect) {
-            return Ok(Some(Detected { kind, url: base }));
+        if get_json(&client, port, path)
+            .await
+            .is_some_and(|v| valid(&v))
+        {
+            found.push((port, kind));
         }
     }
-    if !overrides.is_empty() {
-        return Ok(None);
+    if overrides.is_empty() {
+        // Not on a well-known port: try every local listening TCP port for an
+        // OpenAI-compatible `/v1/models` endpoint.
+        let mut ports: Vec<u16> = listening_ports()
+            .into_iter()
+            .filter(|p| !probed.contains(p) && !SHIELD_PORTS.contains(p))
+            .collect();
+        ports.sort_unstable();
+        ports.dedup();
+        ports.truncate(MAX_SCAN_PORTS);
+        let client = http_client(Duration::from_millis(500), false)?;
+        let mut set = tokio::task::JoinSet::new();
+        for port in ports {
+            let client = client.clone();
+            set.spawn(async move {
+                get_json(&client, port, "/v1/models")
+                    .await
+                    .is_some_and(|v| is_openai_model_list(&v))
+                    .then_some(port)
+            });
+        }
+        let mut scanned = Vec::new();
+        while let Some(r) = set.join_next().await {
+            if let Ok(Some(p)) = r {
+                scanned.push(p);
+            }
+        }
+        scanned.sort_unstable();
+        found.extend(scanned.into_iter().map(|p| (p, "openai-compatible".into())));
     }
-    // Not on a well-known port: try every local listening TCP port for an
-    // OpenAI-compatible `/v1/models` endpoint.
-    let mut ports: Vec<u16> = listening_ports()
-        .into_iter()
-        .filter(|p| !probed.contains(p) && !SHIELD_PORTS.contains(p))
-        .collect();
-    ports.sort_unstable();
-    ports.dedup();
-    ports.truncate(MAX_SCAN_PORTS);
-    let client = http_client(Duration::from_millis(500), false)?;
-    let mut set = tokio::task::JoinSet::new();
-    for port in ports {
-        let client = client.clone();
-        set.spawn(async move { openai_models_at(&client, port).await.then_some(port) });
-    }
-    let mut found: Vec<u16> = Vec::new();
-    while let Some(r) = set.join_next().await {
-        if let Ok(Some(p)) = r {
-            found.push(p);
+    match found.as_slice() {
+        [] => Ok(None),
+        [(port, kind)] => Ok(Some(Detected {
+            kind: kind.clone(),
+            url: format!("http://127.0.0.1:{port}"),
+        })),
+        many => {
+            let list: Vec<String> = many
+                .iter()
+                .map(|(p, k)| format!("  {k:<18} http://127.0.0.1:{p}"))
+                .collect();
+            bail!(
+                "several LLM servers answer on this machine; not choosing one automatically:\n{}\n\
+                 Pick the right one: shield start --upstream http://127.0.0.1:<port>",
+                list.join("\n")
+            )
         }
     }
-    found.sort_unstable();
-    let Some(&port) = found.first() else {
-        return Ok(None);
-    };
-    if found.len() > 1 {
-        println!(
-            "Several OpenAI-compatible servers found on ports {found:?}; using {port} \
-             (choose another with `shield set upstream http://127.0.0.1:<port>`)"
-        );
-    }
-    Ok(Some(Detected {
-        kind: "openai-compatible".into(),
-        url: format!("http://127.0.0.1:{port}"),
-    }))
 }
 
 /// Shield's own default listen/admin ports, never taken as the upstream.
 const SHIELD_PORTS: [u16; 2] = [8443, 9000];
 /// Upper bound on ports probed by the listening-port scan.
 const MAX_SCAN_PORTS: usize = 256;
-
-/// True if `GET /v1/models` on the port answers with an OpenAI-style list.
-async fn openai_models_at(client: &reqwest::Client, port: u16) -> bool {
-    let Ok(resp) = client
-        .get(format!("http://127.0.0.1:{port}/v1/models"))
-        .send()
-        .await
-    else {
-        return false;
-    };
-    if !resp.status().is_success() {
-        return false;
-    }
-    let Ok(v) = resp.json::<serde_json::Value>().await else {
-        return false;
-    };
-    v.get("data").is_some_and(serde_json::Value::is_array)
-}
 
 /// TCP ports with a listening socket on this machine (best effort):
 /// `/proc/net/tcp{,6}` on Linux, `lsof` elsewhere.
@@ -1001,6 +1041,31 @@ mod tests {
         );
         assert!(host_is_loopback("localhost") && host_is_loopback("::1"));
         assert!(!host_is_loopback("10.0.0.2"));
+    }
+
+    #[test]
+    fn probe_markers_are_strict() {
+        use serde_json::json;
+        assert!(is_ollama_version(&json!({"version": "0.5.1"})));
+        assert!(!is_ollama_version(&json!({"versions": []})));
+        assert!(!is_ollama_version(&json!("version")));
+        assert!(is_openai_model_list(
+            &json!({"object": "list", "data": [{"id": "m", "object": "model"}]})
+        ));
+        assert!(is_openai_model_list(&json!({"object": "list", "data": []})));
+        assert!(!is_openai_model_list(&json!({"data": [{"id": "m"}]})));
+        assert!(!is_openai_model_list(
+            &json!({"object": "list", "data": "x"})
+        ));
+        assert!(!is_openai_model_list(
+            &json!({"object": "list", "data": [{"name": "m"}]})
+        ));
+        assert!(is_llamacpp_props(
+            &json!({"default_generation_settings": {}, "total_slots": 1})
+        ));
+        assert!(!is_llamacpp_props(&json!({"status": "ok"})));
+        assert!(is_tgi_info(&json!({"model_id": "m", "version": "2.0"})));
+        assert!(!is_tgi_info(&json!({"model_id": "m"})));
     }
 
     #[test]
