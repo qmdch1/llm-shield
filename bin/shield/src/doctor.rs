@@ -189,8 +189,13 @@ pub fn check_files(cfg: &Config, config_path: &Path) -> Vec<Check> {
             )),
             Some(dir) => {
                 let probe = dir.join(format!(".shield-doctor-{}", std::process::id()));
-                match std::fs::write(&probe, b"") {
-                    Ok(()) => {
+                // create_new: never follows (or truncates) an existing file or symlink.
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&probe)
+                {
+                    Ok(_) => {
                         let _ = std::fs::remove_file(&probe);
                         let mode_note = match mode_of(&dir) {
                             Some(m) if m & 0o007 != 0 => {

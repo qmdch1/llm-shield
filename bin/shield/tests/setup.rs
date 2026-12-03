@@ -430,3 +430,65 @@ fn set_before_start_creates_config() {
     t.ok(&["set", "input", "alert"]);
     assert_eq!(t.load().inbound.action, InboundAction::Alert);
 }
+
+#[cfg(unix)]
+#[test]
+fn refuses_symlinks_and_world_writable_dirs() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    // config path is a dangling symlink planted by someone else: never
+    // written through.
+    let t = Tmp::new();
+    let victim = t.0.join("victim.txt");
+    symlink(&victim, t.cfg()).unwrap();
+    let o = t.run(&["start", "--upstream", "http://127.0.0.1:9", "--no-run"]);
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("symbolic link"), "{err}");
+    assert!(!victim.exists());
+
+    // data dir is a symlink.
+    let t = Tmp::new();
+    let elsewhere = t.0.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    symlink(&elsewhere, t.0.join("shield-data")).unwrap();
+    let o = t.run(&["start", "--upstream", "http://127.0.0.1:9", "--no-run"]);
+    assert!(!o.status.success());
+    assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none());
+
+    // set on an existing config: a symlinked config is refused, target kept.
+    let t = Tmp::new();
+    t.init();
+    let real = t.0.join("real.yaml");
+    std::fs::rename(t.cfg(), &real).unwrap();
+    symlink(&real, t.cfg()).unwrap();
+    let before = std::fs::read_to_string(&real).unwrap();
+    let o = t.run(&["set", "mode", "shadow"]);
+    assert!(!o.status.success());
+    assert_eq!(std::fs::read_to_string(&real).unwrap(), before);
+    assert!(std::fs::symlink_metadata(t.cfg())
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    // world-writable config directory.
+    let t = Tmp::new();
+    std::fs::set_permissions(&t.0, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let o = t.run(&["start", "--upstream", "http://127.0.0.1:9", "--no-run"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("writable by every user"));
+    assert!(!t.cfg().exists());
+}
+
+#[test]
+fn rewrites_leave_no_temp_files() {
+    let t = Tmp::new();
+    t.init();
+    t.ok(&["set", "mode", "shadow"]);
+    t.ok(&["set", "input", "alert"]);
+    let names: Vec<String> = std::fs::read_dir(&t.0)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(names.iter().all(|n| !n.contains(".tmp")), "{names:?}");
+}

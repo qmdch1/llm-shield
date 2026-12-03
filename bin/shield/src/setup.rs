@@ -246,32 +246,9 @@ impl ConfigDoc {
                 self.path.display()
             )
         })?;
-        write_atomic(&self.path, &text)?;
+        init::write_private(&self.path, &text)?;
         Ok(cfg)
     }
-}
-
-fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "shield.yaml".into());
-    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
-    init::write_private(&tmp, text)?;
-    #[cfg(unix)]
-    if let Ok(meta) = fs::metadata(path) {
-        // Keep the owner (e.g. shield:shield when edited as root).
-        use std::os::unix::fs::MetadataExt;
-        let _ = std::os::unix::fs::chown(&tmp, Some(meta.uid()), Some(meta.gid()));
-    }
-    fs::rename(&tmp, path).with_context(|| {
-        let _ = fs::remove_file(&tmp);
-        format!("replacing {}", path.display())
-    })
 }
 
 // ------------------------------------------------------------ value mapping

@@ -382,28 +382,91 @@ pub fn set_mode(_: &Path, _: u32) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Refuses `path` if it is a symbolic link (writing through it could
+/// clobber an unrelated file).
+pub fn refuse_symlink(path: &Path) -> anyhow::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => bail!(
+            "{} is a symbolic link; refusing to use it (replace it with a regular file or directory)",
+            path.display()
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// Refuses a directory that every user can write: another local user could
+/// swap or pre-create files in it.
+pub fn refuse_world_writable(dir: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::metadata(dir).with_context(|| format!("reading {}", dir.display()))?;
+        if meta.permissions().mode() & 0o002 != 0 {
+            bail!(
+                "{} is writable by every user; refusing to keep Shield files there \
+                 (use a private directory, e.g. --config /etc/shield/shield.yaml or one under $HOME)",
+                dir.display()
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// Creates a private directory (mode `mode`); refuses symlinks and
+/// world-writable parents.
 pub fn ensure_dir(path: &Path, mode: u32) -> anyhow::Result<()> {
-    fs::create_dir_all(path).with_context(|| format!("creating {}", path.display()))?;
+    refuse_symlink(path)?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        refuse_world_writable(parent)?;
+    }
+    match fs::create_dir(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+    }
+    refuse_symlink(path)?;
+    if !path.is_dir() {
+        bail!("{} exists and is not a directory", path.display());
+    }
     set_mode(path, mode).with_context(|| format!("chmod {}", path.display()))
 }
 
-/// Writes a file readable only by its owner.
+/// Writes a file readable only by its owner, atomically: the content goes to
+/// a fresh randomly named temp file (`O_CREAT|O_EXCL`, mode 0600) in the same
+/// directory, which then replaces `path` by rename. Never follows a symlink
+/// at `path` (refused) and refuses a world-writable directory. The owner of
+/// an existing file is kept when possible (e.g. shield:shield edited as root).
 pub fn write_private(path: &Path, contents: &str) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    }
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    refuse_world_writable(dir)?;
+    refuse_symlink(path)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".shield-")
+        .suffix(".tmp")
+        .tempfile_in(dir)
+        .with_context(|| format!("creating a temp file in {}", dir.display()))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            let _ = std::os::unix::fs::fchown(tmp.as_file(), Some(meta.uid()), Some(meta.gid()));
+        }
     }
-    let mut f = opts
-        .open(path)
+    tmp.write_all(contents.as_bytes())
+        .and_then(|()| tmp.as_file().sync_all())
         .with_context(|| format!("writing {}", path.display()))?;
-    f.write_all(contents.as_bytes())?;
-    set_mode(path, 0o600)?;
+    tmp.persist(path)
+        .map_err(|e| e.error)
+        .with_context(|| format!("replacing {}", path.display()))?;
     Ok(())
 }
 
