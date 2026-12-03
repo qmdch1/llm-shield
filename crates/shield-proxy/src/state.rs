@@ -109,6 +109,12 @@ impl AppState {
             _ => parse_prompts(DEFAULT_PROMPTS),
         };
         let integrity = Arc::new(IntegrityShared::new(probe, prompts));
+        // Persist the integrity baseline next to the history database so a
+        // restart onto an already-modified model is still compared against
+        // the original baseline.
+        if let Some(dir) = sqlite_dir(&config.history.url) {
+            integrity.set_state_path(dir.join("integrity-baseline.json"));
+        }
         let jwt = config
             .auth
             .jwt
@@ -201,5 +207,39 @@ impl AppState {
         self.inner.quota.housekeeping();
         self.inner.event_gate.housekeeping();
         self.inner.risk.housekeeping();
+    }
+}
+
+/// Directory of a file-backed SQLite history URL (`sqlite:///abs/h.db`,
+/// `sqlite://rel/h.db`, `sqlite:h.db`); `None` for in-memory or other drivers.
+fn sqlite_dir(url: &str) -> Option<std::path::PathBuf> {
+    let rest = url
+        .strip_prefix("sqlite://")
+        .or_else(|| url.strip_prefix("sqlite:"))?;
+    let path = rest.split('?').next()?;
+    if path.is_empty() || path.contains(":memory:") || path.starts_with("file::memory") {
+        return None;
+    }
+    let p = std::path::Path::new(path);
+    Some(match p.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    })
+}
+
+#[cfg(test)]
+mod sqlite_dir_tests {
+    use super::sqlite_dir;
+    use std::path::PathBuf;
+
+    #[test]
+    fn derives_directory() {
+        assert_eq!(
+            sqlite_dir("sqlite:///var/lib/shield/history.db"),
+            Some(PathBuf::from("/var/lib/shield"))
+        );
+        assert_eq!(sqlite_dir("sqlite:history.db"), Some(PathBuf::from(".")));
+        assert_eq!(sqlite_dir("sqlite::memory:"), None);
+        assert_eq!(sqlite_dir("postgres://x/y"), None);
     }
 }

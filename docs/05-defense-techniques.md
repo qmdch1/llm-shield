@@ -88,7 +88,7 @@
 | 42 | Perplexity filter | Adversarial suffixes such as GCG | Prob | 2 |
 | 43 | Character entropy, abnormal token ratio | Obfuscated payloads | Prob | 1 |
 | 44 | Detect repeated fake-conversation structure | Many-shot jailbreak | Prob | 1 |
-| 45 | Cumulative per-session risk score | Crescendo (gradual multi-turn steering) | Prob | 2 |
+| 45 | Cumulative per-session risk score | Crescendo (gradual multi-turn steering) | Prob | M |
 | 46 | Detect variable-combination patterns | Payload splitting | Prob | 1 |
 | 47 | Prohibited-topic classification (internal policy) | Policy-violating requests | Prob | 1 |
 | 48 | LLM judgment only for ambiguous score bands | Borderline cases | Prob | 2 |
@@ -104,7 +104,7 @@
 | 53 | Detect command, SQL, and path manipulation patterns in tool arguments | Second-order injection through tools | Prob | 1 |
 | 54 | Execute risky tools only after human approval | Destructive actions | Det | 2 |
 | 55 | Limit tool call count and depth per request | Infinite agent loops | Det | 1 |
-| 56 | Decoy tools (bait tools; a call is a confirmed detection) | Detecting successful injection | Det | 2 |
+| 56 | Decoy tools (bait tools; a call is a confirmed detection) | Detecting successful injection | Det | M |
 
 ## G. Output-Side Controls
 
@@ -138,7 +138,7 @@
 | 72 | Strike system (automatic quarantine on accumulated violations, released after a TTL) | Repeat attackers | Det | M |
 | 73 | Graduated response: warn → tarpit → block → quarantine | Slows automated attacks | Det | 1 |
 | 74 | Detect traffic and violation-rate spikes relative to baseline | Leaked-key abuse, insiders | Prob | 2 |
-| 75 | Oracle attack detection (repeated similar variant requests) | Probing to evade detectors | Prob | 2 |
+| 75 | Oracle attack detection (repeated similar variant requests) | Probing to evade detectors | Prob | M |
 
 ## J. Egress (Automatic Exfiltration Blocking)
 
@@ -219,8 +219,8 @@ When the 1,135 techniques in the attack catalog ([`catalog/attacks.jsonl`](../ca
 | 113 | Normalize response size and timing (batch token chunks, random padding, jitter) | Token length, packet size, and timing side channels | Det | 2 |
 | 114 | Enforce a linear-time regex engine for detection rules, with a processing time cap | ReDoS, evasion through rule processing delay | Det | M |
 | 115 | Rate-limit approval requests and forbid bulk approval (sorted by risk) | Approval fatigue, HITL overload and bypass | Det | 2 |
-| 116 | Session taint tracking (restrict risky tools and external writes after untrusted input enters; track tool output flowing into the next tool's arguments) | Chained injection through tool output, delayed calls, toxic agent flows | Prob | 2 |
-| 117 | Lethal trifecta policy (block or require approval when private data access, untrusted input, and external communication coexist in one session) | Agent data exfiltration, exfiltration chains through tools | Det | 1 |
+| 116 | Session taint tracking (restrict risky tools and external writes after untrusted input enters; track tool output flowing into the next tool's arguments) | Chained injection through tool output, delayed calls, toxic agent flows | Prob | M |
+| 117 | Lethal trifecta policy (block or require approval when private data access, untrusted input, and external communication coexist in one session) | Agent data exfiltration, exfiltration chains through tools | Det | M |
 | 118 | Gate writes to persistent memory and instructions (inspect before storing, provenance tags, TTL) | Memory poisoning, persistent instruction tampering, persistent C2 | Prob | 2 |
 | 119 | Hardened SSRF guard (connect directly to the resolved IP, revalidate on every redirect, restrict schemes, normalize IP encodings, single URL parser) | IP encoding evasion, DNS TOCTOU, redirect evasion, URL parser differentials, dangerous schemes | Det | 1 |
 
@@ -283,3 +283,16 @@ Checking the 60 MVP (M) defenses against the code showed 35 implemented, 21 part
 | 114 | Synchronous detectors cannot be aborted by `detector_timeout_ms`, and there is no per-request CPU budget |
 
 **Implemented but weak**: #57·#58·#59·#61·#65 inspect only `content`/`text`, so they can be bypassed through `tool_calls` and `reasoning_content` (addressed by the #57 reinforcement above). #21 defaults to `allow` and multiplies the score of system-role text by 0.3. #36~#38 miss payloads split across newlines, content parts, or messages. The #57~#61 DLP is off by default. The #86 audit hash chain can be forged or truncated.
+
+## O. 2026-12 Additions (implemented)
+
+| # | What is implemented | Where |
+|---|---|---|
+| 45 | Per-principal (user > key > IP) decaying risk score: alert-level verdicts that did not block accumulate over `inbound.risk.window`; at `block_threshold` the principal is blocked (`risk.cumulative`) and a strike is recorded. Catches gradual multi-turn steering and repeated near-miss probing. | `shield-proxy/src/risk.rs` |
+| 75 | Oracle detection: hashed shingle sketches of recently blocked prompts per principal; a new prompt highly similar to several of them is blocked as detector-evasion probing (`risk.oracle`). No prompt text is stored. | `shield-proxy/src/risk.rs` |
+| 56 | Decoy tool injected into requests that declare tools (`tool_guard.decoy_tool`); any call to it is a confirmed injection and is blocked. | `shield-proxy` (request + tool guard) |
+| 116 | Session taint: tool results from untrusted-input tools (web fetch, search, email read, RAG) and document fields mark the conversation as tainted; earlier private-data tool calls are tracked. Tool classes come from `tool_guard.*_tools` lists or built-in name heuristics. | `shield-proxy/src/toolguard.rs` |
+| 117 | Lethal trifecta: an external-communication tool call in a tainted session that also accessed private data is blocked (`tool_guard.lethal_trifecta`, default block); tainted external calls without private data raise an alert. Streaming calls are stopped before any argument bytes are released. | `shield-proxy/src/toolguard.rs` |
+| 120 | Integrity probe hardened: random prompts sampled from a generated EN/KO pool, varied request shape (system prompt, prior turns, temperature, max_tokens, normal headers), probes spread over the interval, Wilson-bound decision, baseline persisted next to the history DB. | `shield-proxy/src/integrity.rs` |
+
+Also: per-user rate-limit buckets and optional per-user daily token quota (`inbound.rate_limit.per_user_rpm`, `inbound.quota.per_user_daily_tokens`), `GET /healthz` + `shield health` for container liveness, and full PII masking (`response_dlp.pii_mask: full`, `shield set output mask-full`).

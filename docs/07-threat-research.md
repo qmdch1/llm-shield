@@ -29,14 +29,14 @@ The 1,208 raw rows consist of 1,133 previously collected rows, 72 rows from new 
 
 | Earliest response | Count |
 |---|---|
-| MVP | 638 |
-| v1 | 259 |
-| v2 | 30 |
+| MVP | 680 |
+| v1 | 221 |
+| v2 | 27 |
 | No response (gap) | 5 |
 
 **Largest areas**: jailbreaks 95, agent/tool abuse 92, egress/C2 filter evasion 79, encoding/obfuscation 76, LLM serving software vulnerabilities 75, authentication/API access 74, indirect prompt injection 59
 
-While mapping the catalog, we found attacks that the existing 88 defense techniques could not stop, so we added 31 more (#89~#119). See [section L of docs/05](05-defense-techniques.md). The reasons for the 5 that still remain are written up in [`catalog/coverage.md`](../catalog/coverage.md). We later added #120 (upstream refusal-integrity probe), which addresses the risk of a tampered model, such as an abliterated one (Heretic), being served upstream, bringing the total to 120 defense techniques; `refusal-direction-ablation` moved from `out_of_scope` to `mvp` (mvp 639, out_of_scope 205).
+While mapping the catalog, we found attacks that the existing 88 defense techniques could not stop, so we added 31 more (#89~#119). See [section L of docs/05](05-defense-techniques.md). The reasons for the 5 that still remain are written up in [`catalog/coverage.md`](../catalog/coverage.md). We later added #120 (upstream refusal-integrity probe), which addresses the risk of a tampered model, such as an abliterated one (Heretic), being served upstream, bringing the total to 120 defense techniques; `refusal-direction-ablation` moved from `out_of_scope` to `mvp` (mvp 639, out_of_scope 205). In 2026-12, #45, #56, #75, #116 and #117 were implemented, moving 41 more attacks to `mvp` (mvp 680, v1 221, v2 27).
 
 ## Sources
 

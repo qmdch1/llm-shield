@@ -58,7 +58,14 @@ inbound:
   client_system_role: allow      # allow | reject | replace
   system_prompt: null            # system prompt to force in when set to replace
   allowed_paths: ["/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/models"]
-  rate_limit: { per_key_rpm: 60, per_ip_rpm: 120 }
+  rate_limit: { per_key_rpm: 60, per_ip_rpm: 120 }   # per_user_rpm: default half of per_key_rpm
+  risk:                          # D45/D75: cumulative per-principal risk and oracle (probing) detection
+    enabled: true
+    window: 30m
+    block_threshold: 2.5         # sum of decaying near-miss alert scores that triggers a block
+    oracle: true
+    oracle_similarity: 0.6
+    oracle_min_matches: 3
   quota: { per_key_daily_tokens: 2000000 }
   params:
     max_tokens_cap: 4096         # if exceeded, lowered to the cap; if absent, the cap is inserted
@@ -82,6 +89,7 @@ response_dlp:
   enabled: true
   holdback_chars: 64
   pii: { rrn: redact, phone: redact, card: block, account: redact, email: redact }
+  pii_mask: partial              # partial | full (mask every digit)
   secrets: block
   canary: { tokens_file: "/etc/shield/canary.txt", action: block, severity: critical }
   markdown_exfil: { action: block, url_allowlist: ["*.corp.local"] }
@@ -224,6 +232,13 @@ tool_guard:
   max_tool_calls_action: block
   # D56: calls to the injected decoy tool are always blocked (critical).
   decoy_tool: false             # true: inject a decoy tool into requests that declare tools
+  # D116/D117: classify tools; heuristics cover common names when lists are empty
+  private_data_tools: []         # e.g. ["db_query", "read_file*"]
+  external_comm_tools: []        # e.g. ["send_email", "http_*"]
+  untrusted_input_tools: []      # e.g. ["web_fetch", "search*"]
+  capability_heuristics: true
+  lethal_trifecta: block         # untrusted input + private data + external call in one session
+  tainted_external_calls: alert
   # Request-side hygiene (D55, D89, D90)
   max_tool_rounds: 32            # assistant tool-call rounds already in the conversation
   max_tools_declared: 128

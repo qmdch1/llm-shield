@@ -432,8 +432,14 @@ fn rot13(s: &str) -> String {
 }
 
 fn canary(action: &str) -> (DlpFactory, std::path::PathBuf) {
-    let dir =
-        std::env::temp_dir().join(format!("shield-dlp-hard-{}-{}", std::process::id(), action));
+    // Unique per call: tests run in parallel and must not share the file.
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "shield-dlp-hard-{}-{}-{n}",
+        std::process::id(),
+        action
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("canary.txt");
     std::fs::write(&file, "CANARY-7f3a9c21-zeta\n").unwrap();
