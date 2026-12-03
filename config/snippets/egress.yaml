@@ -13,7 +13,7 @@ egress:
     - "10.20.0.0/16:443"           # literal-IP destinations (also needs allow_private)
   default_ports: [80, 443]
   require_request_context: true    # D78: deny (critical) when no request is in flight
-  binding: any_active              # or `token`: Proxy-Authorization: Bearer <egress token> (never the request id)
+  binding: any_active              # unsafe on multi-tenant hosts; or `token`: Proxy-Authorization: Bearer <egress token> (never the request id)
   token_delivery: none             # or `upstream_header`: X-Shield-Egress-Token on upstream requests (hands it to the LLM host)
   allow_private:                   # D119: internal ranges that may be reached
     - "10.20.0.0/16"
@@ -24,7 +24,9 @@ egress:
   idle_timeout: 2m
   header_timeout: 10s              # request head + ClientHello (slowloris)
   max_header_bytes: 16384
-  max_tunnels: 256                 # concurrent client connections
+  max_tunnels: 32                  # concurrent client connections
+  max_tunnels_per_request: 4       # concurrent connections attributed to one in-flight request
+  max_upload_bytes_per_request: 10485760  # client -> remote over all of a request's connections
   event_window: 60s                # identical denials within the window -> one event with a count
   dns_guard:                       # D80 (partial)
     max_label_len: 50

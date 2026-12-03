@@ -28,7 +28,10 @@ pub enum EgressDefault {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EgressBinding {
-    /// Allowed while at least one request is in flight.
+    /// Allowed while at least one request is in flight. Each connection is
+    /// attributed to one in-flight request (per-request tunnel and upload
+    /// caps), but *which* request cannot be verified: unsafe on multi-tenant
+    /// hosts, where one tenant's request opens egress for everyone's code.
     #[default]
     AnyActive,
     /// The client must present the in-flight request's **egress token** (a
@@ -98,6 +101,13 @@ pub struct EgressConfig {
     /// Concurrent client connections (including open tunnels).
     #[serde(default = "d_tunnels")]
     pub max_tunnels: usize,
+    /// Concurrent egress connections attributed to one in-flight request.
+    #[serde(default = "d_tunnels_per_request")]
+    pub max_tunnels_per_request: usize,
+    /// Client -> remote bytes over all connections attributed to one
+    /// in-flight request.
+    #[serde(default = "d_upload")]
+    pub max_upload_bytes_per_request: u64,
     /// Identical denials (same destination and reason) within this window
     /// are reported as one event with a count.
     #[serde(default = "d_event_window")]
@@ -124,6 +134,8 @@ impl Default for EgressConfig {
             header_timeout: d_header_timeout(),
             max_header_bytes: d_header_bytes(),
             max_tunnels: d_tunnels(),
+            max_tunnels_per_request: d_tunnels_per_request(),
+            max_upload_bytes_per_request: d_upload(),
             event_window: d_event_window(),
             dns_guard: DnsGuardConfig::default(),
         }
@@ -193,7 +205,10 @@ fn d_header_bytes() -> usize {
     16 * 1024
 }
 fn d_tunnels() -> usize {
-    256
+    32
+}
+fn d_tunnels_per_request() -> usize {
+    4
 }
 fn d_event_window() -> DurationSpec {
     DurationSpec(Duration::from_secs(60))
@@ -242,6 +257,12 @@ impl EgressConfig {
         if self.max_tunnels == 0 {
             e.push("egress.max_tunnels must be > 0".into());
         }
+        if self.max_tunnels_per_request == 0 {
+            e.push("egress.max_tunnels_per_request must be > 0".into());
+        }
+        if self.max_upload_bytes_per_request == 0 {
+            e.push("egress.max_upload_bytes_per_request must be > 0".into());
+        }
         let g = &self.dns_guard;
         if g.max_label_len == 0 || g.max_label_len > 63 {
             e.push("egress.dns_guard.max_label_len must be within 1..=63".into());
@@ -274,6 +295,15 @@ impl EgressConfig {
                         .into(),
                 );
             }
+        }
+        if self.require_request_context && self.binding == EgressBinding::AnyActive {
+            w.push(
+                "egress.binding is any_active: any in-flight request authorizes egress for every \
+                 process on the LLM host (capped per request by max_tunnels_per_request and \
+                 max_upload_bytes_per_request); unsafe on multi-tenant hosts, use binding: token \
+                 there (D78)"
+                    .into(),
+            );
         }
         if self.token_delivery == EgressTokenDelivery::UpstreamHeader {
             w.push(
@@ -658,10 +688,17 @@ mod tests {
         assert_eq!(c.validate().len(), 1);
         c.allow.pop();
         assert!(c.validate().is_empty());
+        // Default any_active binding: the multi-tenant caveat (EGR-1).
+        assert_eq!(c.warnings().len(), 1);
+        assert!(c.warnings()[0].contains("multi-tenant"));
+        c.binding = EgressBinding::Token;
         assert!(c.warnings().is_empty());
         c.default = EgressDefault::Allow;
         c.allow_private = vec!["0.0.0.0/0".parse().unwrap()];
         assert_eq!(c.warnings().len(), 2);
+        c.max_tunnels_per_request = 0;
+        c.max_upload_bytes_per_request = 0;
+        assert_eq!(c.validate().len(), 2);
     }
 
     #[test]
@@ -672,6 +709,9 @@ mod tests {
         assert_eq!(c.max_upload_bytes, 10 * 1024 * 1024);
         assert_eq!(c.default_ports, vec![80, 443]);
         assert_eq!(c.token_delivery, EgressTokenDelivery::None);
+        assert_eq!(c.max_tunnels, 32);
+        assert_eq!(c.max_tunnels_per_request, 4);
+        assert_eq!(c.max_upload_bytes_per_request, 10 * 1024 * 1024);
         assert!(!c.deliver_token_upstream());
     }
 

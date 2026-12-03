@@ -1,4 +1,6 @@
-//! Byte relay with per-connection upload/total caps and a shared idle timer.
+//! Byte relay with per-connection upload/total caps, the per-request upload
+//! budget (shared by all connections attributed to one request) and a shared
+//! idle timer.
 
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -6,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+
+use crate::budget::Lease;
 
 const BUF: usize = 16 * 1024;
 
@@ -23,16 +27,25 @@ pub struct Counters {
     pub down: AtomicU64,
     start: Instant,
     last_ms: AtomicU64,
+    /// The request this connection is attributed to (tunnel slot + upload
+    /// budget); released when the counters are dropped.
+    lease: Option<Lease>,
 }
 
 impl Counters {
-    pub fn new() -> Self {
+    pub fn new(lease: Option<Lease>) -> Self {
         Self {
             up: AtomicU64::new(0),
             down: AtomicU64::new(0),
             start: Instant::now(),
             last_ms: AtomicU64::new(0),
+            lease,
         }
+    }
+
+    /// Bytes uploaded by every connection of the attributed request.
+    pub fn request_up(&self) -> Option<u64> {
+        self.lease.as_ref().map(|l| l.usage.uploaded())
     }
 
     fn now_ms(&self) -> u64 {
@@ -71,6 +84,13 @@ impl Counters {
         if lim.total.is_some_and(|t| up + down + n > t) {
             return Err(End::TotalCap);
         }
+        if dir == Dir::Up {
+            if let Some(l) = &self.lease {
+                if !l.usage.try_upload(n, l.upload_cap) {
+                    return Err(End::RequestUploadCap);
+                }
+            }
+        }
         match dir {
             Dir::Up => self.up.fetch_add(n, Ordering::Relaxed),
             Dir::Down => self.down.fetch_add(n, Ordering::Relaxed),
@@ -95,6 +115,8 @@ pub enum End {
     Idle,
     UploadCap,
     TotalCap,
+    /// The attributed request's upload budget is used up.
+    RequestUploadCap,
     /// The request the connection was bound to is no longer in flight.
     ContextEnded,
     Error(io::Error),
@@ -107,6 +129,7 @@ impl End {
             End::Idle => "idle_timeout".into(),
             End::UploadCap => "upload_cap".into(),
             End::TotalCap => "total_cap".into(),
+            End::RequestUploadCap => "request_upload_cap".into(),
             End::ContextEnded => "request_context_ended".into(),
             End::Error(e) => format!("error: {e}"),
         }

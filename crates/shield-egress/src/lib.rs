@@ -10,6 +10,7 @@
 //! `egress.blocked` events (aggregated per destination and reason).
 #![forbid(unsafe_code)]
 
+mod budget;
 mod events;
 mod http;
 mod ipcheck;
@@ -32,6 +33,7 @@ pub use ipcheck::is_internal_ip;
 pub use resolver::{ResolveFuture, Resolver, StaticResolver, SystemResolver};
 pub use sni::{inspect_client_hello, ClientHello};
 
+use crate::budget::Budgets;
 use crate::events::Aggregator;
 use crate::proxy::Inner;
 
@@ -75,6 +77,10 @@ impl Builder {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| EgressError::Config(vec![e]))?;
         let window = self.event_window.unwrap_or(self.cfg.event_window.0);
+        let budgets = Budgets::new(
+            self.cfg.max_tunnels_per_request,
+            self.cfg.max_upload_bytes_per_request,
+        );
         Ok(EgressProxy {
             inner: Arc::new(Inner {
                 cfg: self.cfg,
@@ -82,6 +88,7 @@ impl Builder {
                 registry: self.registry,
                 resolver: self.resolver,
                 events: Aggregator::new(window),
+                budgets,
             }),
         })
     }

@@ -680,3 +680,145 @@ async fn tunnel_closes_when_request_ends() {
     assert!(read_to_end(&mut s).await.is_empty());
     assert!(started.elapsed() < Duration::from_secs(3));
 }
+
+/// Opens a CONNECT tunnel, sends a ClientHello and waits for its echo.
+async fn open_tunnel(addr: SocketAddr, target: &str, extra: &str) -> (TcpStream, u16) {
+    let (mut s, head) = connect(addr, target, extra).await;
+    let st = status(&head);
+    if st == 200 {
+        let hello = client_hello("api.test");
+        s.write_all(&hello).await.unwrap();
+        let mut back = vec![0u8; hello.len()];
+        tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut back))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    (s, st)
+}
+
+fn reason_text(ev: &SecurityEvent) -> &str {
+    ev.reason_text.as_deref().unwrap_or("")
+}
+
+/// EGR-1: one in-flight request (e.g. a trickled body) must not authorize an
+/// unbounded number of tunnels under the default `any_active` binding.
+#[tokio::test]
+async fn any_active_caps_tunnels_per_request() {
+    let (port, accepted) = echo_server().await;
+    let h = start(base_cfg()).await;
+    let req = h.activate();
+    let target = format!("api.test:{port}");
+    let mut open = Vec::new();
+    for i in 0..4 {
+        let (s, st) = open_tunnel(h.addr, &target, "").await;
+        assert_eq!(st, 200, "tunnel {i}");
+        open.push(s);
+    }
+    let (_s, st) = open_tunnel(h.addr, &target, "").await;
+    assert_eq!(st, 429, "5th tunnel for the same request");
+    let ev = h.events(1).await;
+    assert_egress_event(&ev[0], "egress.request_tunnel_cap", Severity::High);
+    assert!(reason_text(&ev[0]).contains(&format!("candidate_requests=[{}]", req.id())));
+    assert_eq!(accepted.load(Ordering::SeqCst), 4);
+    // Closing one frees a slot.
+    drop(open.pop());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (_s, st) = open_tunnel(h.addr, &target, "").await;
+    assert_eq!(st, 200);
+}
+
+/// EGR-1: the upload budget is shared by every connection of a request.
+#[tokio::test]
+async fn upload_budget_shared_across_tunnels() {
+    let (port, _) = echo_server().await;
+    let mut cfg = base_cfg();
+    cfg.max_upload_bytes_per_request = 8 * 1024;
+    let h = start(cfg).await;
+    let req = h.activate();
+    let target = format!("api.test:{port}");
+    let (mut a, st) = open_tunnel(h.addr, &target, "").await;
+    assert_eq!(st, 200);
+    let (mut b, st) = open_tunnel(h.addr, &target, "").await;
+    assert_eq!(st, 200);
+    // Each tunnel alone is far below max_upload_bytes (10 MiB).
+    let chunk = vec![b'x'; 3 * 1024];
+    a.write_all(&chunk).await.unwrap();
+    let mut back = vec![0u8; chunk.len()];
+    a.read_exact(&mut back).await.unwrap();
+    let _ = b.write_all(&chunk).await;
+    let mut back = vec![0u8; chunk.len()];
+    let _ = b.read_exact(&mut back).await;
+    // Together they now exceed the request budget: the next write is cut.
+    let _ = b.write_all(&chunk).await;
+    let rest = read_to_end(&mut b).await;
+    assert!(rest.len() < chunk.len(), "echoed {} bytes", rest.len());
+    let ev = h.events(1).await;
+    assert_egress_event(&ev[0], "egress.request_upload_cap", Severity::High);
+    assert_eq!(ev[0].request_id, Some(req.id()));
+    // Plain HTTP is charged against the same budget: a body that would
+    // fit the per-connection cap but not what is left of the request's
+    // budget is refused up front.
+    let mut s = TcpStream::connect(h.addr).await.unwrap();
+    let msg = format!(
+        "POST http://api.test:{port}/ HTTP/1.1\r\nHost: api.test:{port}\r\nContent-Length: 3072\r\n\r\n"
+    );
+    s.write_all(msg.as_bytes()).await.unwrap();
+    let resp = String::from_utf8(read_to_end(&mut s).await).unwrap();
+    assert_eq!(status(&resp), 413, "{resp}");
+}
+
+/// EGR-1: with several requests in flight each connection is attributed to
+/// one of them (most remaining budget), events list every candidate, and the
+/// combined cap is per request, not per host.
+#[tokio::test]
+async fn any_active_attribution_with_several_requests() {
+    let (port, _) = echo_server().await;
+    let mut cfg = base_cfg();
+    cfg.max_tunnels_per_request = 2;
+    let h = start(cfg).await;
+    let a = h.activate();
+    let b = h.activate();
+    let target = format!("api.test:{port}");
+    let mut open = Vec::new();
+    for _ in 0..4 {
+        let (s, st) = open_tunnel(h.addr, &target, "").await;
+        assert_eq!(st, 200);
+        open.push(s);
+    }
+    let (_s, st) = open_tunnel(h.addr, &target, "").await;
+    assert_eq!(st, 429);
+    let ev = h.events(1).await;
+    let text = reason_text(&ev[0]);
+    assert!(
+        text.contains(&a.id().to_string()) && text.contains(&b.id().to_string()),
+        "{text}"
+    );
+
+    // A tunnel dies when *its* request ends, even though another request is
+    // still in flight. The older request (a) took the first tunnel.
+    drop(a);
+    let started = std::time::Instant::now();
+    let mut closed = 0;
+    for s in &mut open {
+        let mut one = [0u8; 1];
+        if let Ok(Ok(0)) = tokio::time::timeout(Duration::from_millis(1500), s.read(&mut one)).await
+        {
+            closed += 1;
+        }
+    }
+    assert_eq!(closed, 2, "a's two tunnels close, b's stay open");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    for s in &mut open {
+        if s.write_all(b"ping").await.is_ok() {
+            let mut back = [0u8; 4];
+            if tokio::time::timeout(Duration::from_secs(1), s.read_exact(&mut back))
+                .await
+                .is_ok_and(|r| r.is_ok())
+            {
+                assert_eq!(&back, b"ping");
+            }
+        }
+    }
+    drop(b);
+}
