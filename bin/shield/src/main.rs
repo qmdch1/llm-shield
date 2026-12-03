@@ -6,6 +6,7 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod doctor;
+mod health;
 mod init;
 mod setup;
 
@@ -59,6 +60,9 @@ enum Command {
     Init(init::InitArgs),
     /// Advanced: check configuration, upstream, permissions; optionally self-test a running Shield.
     Doctor(doctor::DoctorArgs),
+    /// Liveness probe for container health checks: GET /healthz, exit 0/1.
+    #[command(hide = true)]
+    Health(health::HealthArgs),
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -184,6 +188,7 @@ fn main() -> anyhow::Result<()> {
 
     let config_path = match cli.command {
         Some(Command::Init(args)) => return init::run(args),
+        Some(Command::Health(args)) => std::process::exit(health::run(args, cli.config.as_deref())),
         Some(Command::Doctor(mut args)) => {
             args.config = Some(setup::resolve_config_path(
                 args.config.as_deref().or(cli.config.as_deref()),

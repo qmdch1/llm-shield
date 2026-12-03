@@ -22,12 +22,11 @@ USER shield
 WORKDIR /var/lib/shield
 VOLUME ["/etc/shield", "/var/lib/shield"]
 EXPOSE 8443 9000
-# NOTE: Shield has no /healthz endpoint and the image has no curl. This check only
-# validates that the configuration loads (`--check`); it does NOT prove the listener
-# is serving. Monitor liveness externally (TCP connect to 8443, or an authenticated
-# request through Shield) and use `shield doctor --self-test` for an end-to-end test.
+# Liveness: `shield health` GETs /healthz on the API listener derived from the config
+# (no auth, no upstream call, no event; the image has no curl). It proves the listener
+# is serving, not that the model answers: use `shield doctor --self-test` for that.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD ["shield", "--config", "/etc/shield/shield.yaml", "--check"]
+    CMD ["shield", "--config", "/etc/shield/shield.yaml", "health"]
 ENTRYPOINT ["shield"]
 # First run: `docker run --rm -v shield-etc:/etc/shield -v shield-data:/var/lib/shield IMAGE init
 #   --upstream http://host:11434 --out /etc/shield/shield.yaml --data-dir /var/lib/shield`

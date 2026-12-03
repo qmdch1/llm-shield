@@ -602,3 +602,26 @@ fn existing_flags_still_work() {
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
 }
+
+#[test]
+fn health_exit_codes() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 1024];
+        let n = s.read(&mut buf).unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).starts_with("GET /healthz "));
+        let _ =
+            s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\nconnection: close\r\n\r\nok\n");
+    });
+    let url = format!("http://{addr}");
+    let out = shield(&["health", "--url", &url]);
+    assert!(out.status.success(), "{out:?}");
+    server.join().unwrap();
+    let out = shield(&["health", "--url", &url, "--timeout", "1"]);
+    assert_eq!(out.status.code(), Some(1));
+    // Hidden from the help text.
+    let help = String::from_utf8_lossy(&shield(&["--help"]).stdout).into_owned();
+    assert!(!help.contains("health"), "{help}");
+}

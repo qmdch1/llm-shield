@@ -1,5 +1,7 @@
 //! The request entry point. Check order:
 //!
+//! 0. `GET /healthz` liveness (no auth, no upstream, no event; only the
+//!    listener's connection limits apply)
 //! 1. request id, source (peer / trusted XFF)
 //! 2. ip_deny / ip_allow, block list (IP; every request, a credential
 //!    only continues to be proven), per-IP rate limit, mTLS identity
@@ -50,6 +52,8 @@ use shield_config::InboundAction;
 /// Upstream non-streaming responses larger than this are rejected.
 const MAX_UPSTREAM_BODY: usize = 32 * 1024 * 1024;
 const DETECTOR: &str = "shield.proxy";
+/// Liveness endpoint path (also used by `shield health`).
+pub const HEALTH_PATH: &str = "/healthz";
 
 /// Transport rejections that unauthenticated or flooding clients can
 /// trigger once per request (404, probes, 401, 405, 429, IP deny). Their
@@ -229,6 +233,16 @@ async fn handle_inner(
     request_id: Uuid,
     req: Request,
 ) -> Result<Response, ApiError> {
+    // 0. Liveness: answered before anything that can emit an event or
+    // touch per-client state, so container health checks (from loopback,
+    // whatever `ip_allow` says) never create noise.
+    if req.uri().path() == HEALTH_PATH && matches!(*req.method(), Method::GET | Method::HEAD) {
+        return Ok((
+            [(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"))],
+            "ok\n",
+        )
+            .into_response());
+    }
     let cfg = state.config();
     let peer = peer_of(&req);
     let path = req.uri().path().to_string();
