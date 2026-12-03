@@ -1,4 +1,5 @@
-//! Per-key and per-IP token-bucket rate limiting (governor), plus per-IP
+//! Per-IP, per-key and per-(key, user) token-bucket rate limiting
+//! (governor), plus per-IP
 //! concurrency counters (connections, in-flight requests).
 //!
 //! IPv6 clients are keyed by a prefix (default /64): one subscriber
@@ -40,6 +41,8 @@ pub fn ip_key(ip: &IpAddr, v6_prefix: u8) -> IpAddr {
 pub struct RateLimits {
     per_ip: Keyed<IpAddr>,
     per_key: Keyed<String>,
+    /// (key id or `-`, user id).
+    per_user: Keyed<(String, String)>,
     clock: DefaultClock,
     v6_prefix: u8,
 }
@@ -55,6 +58,10 @@ impl RateLimits {
         Self {
             per_ip: RateLimiter::keyed(quota(cfg.per_ip_rpm, cfg.burst)),
             per_key: RateLimiter::keyed(quota(cfg.per_key_rpm, cfg.burst)),
+            per_user: RateLimiter::keyed(quota(
+                cfg.user_rpm(),
+                cfg.burst.map(|b| b.min(cfg.user_rpm())),
+            )),
             clock: DefaultClock::default(),
             v6_prefix: cfg.ipv6_prefix,
         }
@@ -69,6 +76,12 @@ impl RateLimits {
         self.check(&self.per_key, &key.to_string())
     }
 
+    /// Bucket of one end user of a key (`key == None`: keyless identity).
+    pub fn check_user(&self, key: Option<&str>, user: &str) -> Result<(), u64> {
+        let k = (key.unwrap_or("-").to_string(), user.to_string());
+        self.check(&self.per_user, &k)
+    }
+
     fn check<K: Hash + Eq + Clone>(&self, l: &Keyed<K>, k: &K) -> Result<(), u64> {
         l.check_key(k).map_err(|nu| {
             let wait = nu.wait_time_from(self.clock.now());
@@ -80,8 +93,10 @@ impl RateLimits {
     pub fn housekeeping(&self) {
         self.per_ip.retain_recent();
         self.per_key.retain_recent();
+        self.per_user.retain_recent();
         self.per_ip.shrink_to_fit();
         self.per_key.shrink_to_fit();
+        self.per_user.shrink_to_fit();
     }
 }
 
@@ -167,6 +182,32 @@ mod tests {
         assert!(rl.check_ip(&"2001:db8::2".parse().unwrap()).is_ok());
         assert!(rl.check_ip(&"2001:db8::3".parse().unwrap()).is_err());
         assert!(rl.check_ip(&"2001:db8:0:1::3".parse().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn per_user_buckets_under_key_ceiling() {
+        let rl = RateLimits::new(&RateLimitConfig {
+            per_key_rpm: 4,
+            ..Default::default()
+        });
+        // Default per-user rate: half the key's.
+        assert!(rl.check_user(Some("k"), "alice").is_ok());
+        assert!(rl.check_user(Some("k"), "alice").is_ok());
+        assert!(rl.check_user(Some("k"), "alice").is_err(), "alice limited");
+        assert!(rl.check_user(Some("k"), "bob").is_ok(), "bob unaffected");
+        assert!(rl.check_user(Some("other"), "alice").is_ok(), "per key");
+        assert!(rl.check_user(None, "alice").is_ok(), "keyless identity");
+        let rl = RateLimits::new(&RateLimitConfig {
+            per_key_rpm: 2,
+            per_user_rpm: Some(10),
+            ..Default::default()
+        });
+        assert!(rl.check_user(Some("k"), "a").is_ok());
+        assert!(rl.check_key("k").is_ok());
+        assert!(rl.check_user(Some("k"), "b").is_ok());
+        assert!(rl.check_key("k").is_ok());
+        assert!(rl.check_user(Some("k"), "c").is_ok());
+        assert!(rl.check_key("k").is_err(), "key ceiling still applies");
     }
 
     #[test]

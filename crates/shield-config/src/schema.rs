@@ -537,6 +537,9 @@ pub struct InboundConfig {
     pub detectors: BTreeMap<String, DetectorConfig>,
     #[serde(default)]
     pub thresholds: Thresholds,
+    /// Cumulative per-principal risk (D45) and oracle-probing detection (D75).
+    #[serde(default)]
+    pub risk: RiskConfig,
 }
 
 impl Default for InboundConfig {
@@ -604,6 +607,73 @@ pub fn field_matches(patterns: &[String], field: &str) -> bool {
     })
 }
 
+/// `inbound.risk`: cumulative per-principal risk (D45) and detector-oracle
+/// probing detection (D75). Principals are the most specific identity of a
+/// request (signed/JWT user > API key > client IP).
+///
+/// * Every request whose inbound verdict is alert-level but not blocking
+///   adds its highest finding score to the principal's risk score. The
+///   score decays exponentially with time constant `window` (to 37% after
+///   one window). Once it reaches `block_threshold`, the principal's
+///   requests are blocked (`risk.cumulative`, one block-list strike per
+///   blocked request) until the score has decayed below half the
+///   threshold.
+/// * A short fingerprint (MinHash of character shingles, no text) of each
+///   blocked prompt is kept per principal (`oracle_ring` most recent,
+///   within `window`). A prompt at least `oracle_similarity` similar
+///   (Jaccard) to `oracle_min_matches` of them is blocked as detector
+///   probing (`risk.oracle`).
+///
+/// Follows `inbound.action` / `mode` (alert or shadow only records).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RiskConfig {
+    #[serde(default = "d_true")]
+    pub enabled: bool,
+    #[serde(default = "d_risk_window")]
+    pub window: DurationSpec,
+    #[serde(default = "d_risk_block_threshold")]
+    pub block_threshold: f32,
+    /// Oracle-probing detection on/off (cumulative risk stays on).
+    #[serde(default = "d_true")]
+    pub oracle: bool,
+    #[serde(default = "d_oracle_similarity")]
+    pub oracle_similarity: f32,
+    #[serde(default = "d_oracle_min_matches")]
+    pub oracle_min_matches: usize,
+    /// Blocked-prompt fingerprints kept per principal.
+    #[serde(default = "d_oracle_ring")]
+    pub oracle_ring: usize,
+    /// Principals tracked at once (least recently seen are evicted).
+    #[serde(default = "d_risk_max_principals")]
+    pub max_principals: usize,
+}
+
+impl Default for RiskConfig {
+    fn default() -> Self {
+        serde_yaml::from_str("{}").expect("defaults")
+    }
+}
+
+fn d_risk_window() -> DurationSpec {
+    DurationSpec(std::time::Duration::from_secs(30 * 60))
+}
+fn d_risk_block_threshold() -> f32 {
+    2.5
+}
+fn d_oracle_similarity() -> f32 {
+    0.6
+}
+fn d_oracle_min_matches() -> usize {
+    3
+}
+fn d_oracle_ring() -> usize {
+    8
+}
+fn d_risk_max_principals() -> usize {
+    100_000
+}
+
 /// `inbound.action`: how inbound attack detection is applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -657,6 +727,12 @@ pub struct RateLimitConfig {
     pub per_key_rpm: u32,
     #[serde(default = "d_ip_rpm")]
     pub per_ip_rpm: u32,
+    /// Per end user of a key (JWT / mTLS / signed user, bucket = key + user),
+    /// checked before the key's own bucket, which stays the ceiling for all
+    /// its users together. Default: half of `per_key_rpm` (at least 1), so
+    /// one user cannot exhaust the key for everybody else.
+    #[serde(default)]
+    pub per_user_rpm: Option<u32>,
     /// Burst size; defaults to the rpm value.
     #[serde(default)]
     pub burst: Option<u32>,
@@ -671,9 +747,17 @@ impl Default for RateLimitConfig {
         Self {
             per_key_rpm: d_key_rpm(),
             per_ip_rpm: d_ip_rpm(),
+            per_user_rpm: None,
             burst: None,
             ipv6_prefix: d_ipv6_prefix(),
         }
+    }
+}
+
+impl RateLimitConfig {
+    /// Effective per-user rate (see [`RateLimitConfig::per_user_rpm`]).
+    pub fn user_rpm(&self) -> u32 {
+        self.per_user_rpm.unwrap_or((self.per_key_rpm / 2).max(1))
     }
 }
 
@@ -696,6 +780,10 @@ fn d_ip_rpm() -> u32 {
 pub struct QuotaConfig {
     #[serde(default)]
     pub per_key_daily_tokens: Option<u64>,
+    /// Daily tokens per end user of a key (key + user), on top of the
+    /// key's quota. Off by default.
+    #[serde(default)]
+    pub per_user_daily_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -875,6 +963,20 @@ pub struct ResponseDlpConfig {
     /// Default `{action: block, url_allowlist: []}`; `null` turns it off.
     #[serde(default = "d_markdown_exfil")]
     pub markdown_exfil: Option<MarkdownExfilConfig>,
+    /// How much of a redacted PII value is kept: `partial` (default,
+    /// e.g. `900101-1******`, last four card digits) or `full` (every
+    /// digit and the whole e-mail local part masked).
+    #[serde(default)]
+    pub pii_mask: PiiMaskMode,
+}
+
+/// `response_dlp.pii_mask`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PiiMaskMode {
+    #[default]
+    Partial,
+    Full,
 }
 
 impl Default for ResponseDlpConfig {
@@ -886,6 +988,7 @@ impl Default for ResponseDlpConfig {
             secrets: d_secrets(),
             canary: None,
             markdown_exfil: d_markdown_exfil(),
+            pii_mask: PiiMaskMode::Partial,
         }
     }
 }

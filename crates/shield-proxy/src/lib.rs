@@ -27,6 +27,7 @@ mod quota;
 mod ratelimit;
 pub mod request;
 mod response;
+mod risk;
 mod server;
 pub mod sse;
 mod state;
@@ -40,6 +41,6 @@ mod toolguard;
 
 pub use auth::hash_key;
 pub use error::{ApiError, BLOCKED_MESSAGE, MODEL_UNAVAILABLE_MESSAGE, RESPONSE_BLOCKED_MESSAGE};
-pub use handler::ConnInfo;
+pub use handler::{ConnInfo, HEALTH_PATH};
 pub use server::serve;
 pub use state::{AppState, BuildError};

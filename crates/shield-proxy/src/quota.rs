@@ -1,4 +1,5 @@
-//! Per-key daily token quota (in-memory, resets at 00:00 UTC) (D68/D69).
+//! Per-key (and optional per-user) daily token quota (in-memory, resets at
+//! 00:00 UTC) (D68/D69).
 //!
 //! Before forwarding, a request reserves `input estimate + max_tokens x n`.
 //! The reservation is settled with the upstream `usage.total_tokens` when
@@ -26,7 +27,8 @@ pub struct QuotaTracker {
 /// charge something else.
 pub struct Reservation {
     tracker: Arc<QuotaTracker>,
-    key: String,
+    /// Every quota bucket charged (key, and key + user).
+    keys: Vec<String>,
     amount: u64,
     done: bool,
 }
@@ -40,34 +42,53 @@ impl QuotaTracker {
         Arc::new(Self::default())
     }
 
+    #[cfg(test)]
     fn with<R>(&self, key: &str, f: impl FnOnce(&mut Usage) -> R) -> R {
         let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        f(Self::entry(&mut map, key, today()))
+    }
+
+    /// Reserves `amount` tokens for `key` if it fits in `limit`.
+    #[cfg(test)]
+    pub fn reserve(self: &Arc<Self>, key: &str, amount: u64, limit: u64) -> Option<Reservation> {
+        self.reserve_all(&[(key.to_string(), limit)], amount)
+    }
+
+    /// Reserves `amount` tokens in every `(bucket, limit)` if it fits in all
+    /// of them (all or nothing, under one lock).
+    pub fn reserve_all(
+        self: &Arc<Self>,
+        buckets: &[(String, u64)],
+        amount: u64,
+    ) -> Option<Reservation> {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
         let day = today();
+        let fits = buckets.iter().all(|(key, limit)| {
+            let u = Self::entry(&mut map, key, day);
+            u.used.saturating_add(u.reserved).saturating_add(amount) <= *limit
+        });
+        if !fits {
+            return None;
+        }
+        for (key, _) in buckets {
+            Self::entry(&mut map, key, day).reserved += amount;
+        }
+        Some(Reservation {
+            tracker: self.clone(),
+            keys: buckets.iter().map(|(k, _)| k.clone()).collect(),
+            amount,
+            done: false,
+        })
+    }
+
+    fn entry<'a>(map: &'a mut HashMap<String, Usage>, key: &str, day: NaiveDate) -> &'a mut Usage {
         let u = map.entry(key.to_string()).or_default();
         if u.day != Some(day) {
             u.day = Some(day);
             u.used = 0;
             // Reservations made before midnight are settled against the new day.
         }
-        f(u)
-    }
-
-    /// Reserves `amount` tokens for `key` if it fits in `limit`.
-    pub fn reserve(self: &Arc<Self>, key: &str, amount: u64, limit: u64) -> Option<Reservation> {
-        let ok = self.with(key, |u| {
-            if u.used.saturating_add(u.reserved).saturating_add(amount) > limit {
-                false
-            } else {
-                u.reserved += amount;
-                true
-            }
-        });
-        ok.then(|| Reservation {
-            tracker: self.clone(),
-            key: key.to_string(),
-            amount,
-            done: false,
-        })
+        u
     }
 
     /// Tokens charged today (settled only).
@@ -83,11 +104,14 @@ impl QuotaTracker {
         map.retain(|_, u| u.day == Some(day) || u.reserved > 0);
     }
 
-    fn finish(&self, key: &str, reserved: u64, charge: u64) {
-        self.with(key, |u| {
+    fn finish(&self, keys: &[String], reserved: u64, charge: u64) {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        let day = today();
+        for key in keys {
+            let u = Self::entry(&mut map, key, day);
             u.reserved = u.reserved.saturating_sub(reserved);
             u.used = u.used.saturating_add(charge);
-        });
+        }
     }
 }
 
@@ -95,20 +119,20 @@ impl Reservation {
     /// Charges the actual usage reported by the upstream.
     pub fn settle(mut self, actual: u64) {
         self.done = true;
-        self.tracker.finish(&self.key, self.amount, actual);
+        self.tracker.finish(&self.keys, self.amount, actual);
     }
 
     /// Charges nothing (the upstream did not process the request).
     pub fn release(mut self) {
         self.done = true;
-        self.tracker.finish(&self.key, self.amount, 0);
+        self.tracker.finish(&self.keys, self.amount, 0);
     }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
         if !self.done {
-            self.tracker.finish(&self.key, self.amount, self.amount);
+            self.tracker.finish(&self.keys, self.amount, self.amount);
         }
     }
 }
@@ -201,6 +225,26 @@ mod tests {
         drop(q.reserve("k", 30, 100).unwrap());
         assert_eq!(q.used("k"), 40, "dropped reservation charged in full");
         assert!(q.reserve("other", 100, 100).is_some());
+    }
+
+    #[test]
+    fn per_user_buckets_share_the_key_quota() {
+        let q = QuotaTracker::new();
+        let both = |user: &str| vec![("k".to_string(), 100), (format!("k|{user}"), 60)];
+        let a = q.reserve_all(&both("alice"), 50).unwrap();
+        assert!(
+            q.reserve_all(&both("alice"), 20).is_none(),
+            "alice's own cap"
+        );
+        let b = q.reserve_all(&both("bob"), 40).unwrap();
+        assert!(q.reserve_all(&both("carol"), 20).is_none(), "key ceiling");
+        assert_eq!(q.used("k|carol"), 0, "nothing reserved on failure");
+        a.settle(10);
+        b.release();
+        assert_eq!(q.used("k"), 10);
+        assert_eq!(q.used("k|alice"), 10);
+        assert_eq!(q.used("k|bob"), 0);
+        assert!(q.reserve_all(&both("carol"), 60).is_some());
     }
 
     fn chunk(v: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {

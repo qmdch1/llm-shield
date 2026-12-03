@@ -15,6 +15,7 @@ use crate::jwt::JwtVerifier;
 use crate::quota::QuotaTracker;
 use crate::ratelimit::{Counter, RateLimits};
 use crate::request::Endpoint;
+use crate::risk::RiskTracker;
 use crate::tenant::CacheSalter;
 use crate::tool_hygiene::DefinitionPins;
 
@@ -61,6 +62,8 @@ pub(crate) struct Inner {
     pub jwt: Option<JwtVerifier>,
     /// Per-address aggregation of low-value transport events (OPS-1).
     pub event_gate: EventGate,
+    /// Cumulative principal risk and oracle detection (D45, D75).
+    pub risk: RiskTracker,
 }
 
 impl AppState {
@@ -130,6 +133,7 @@ impl AppState {
                 tool_pins: DefinitionPins::default(),
                 jwt,
                 event_gate: EventGate::new(),
+                risk: RiskTracker::new(&config.inbound.risk),
                 client,
                 registry,
                 config,
@@ -196,5 +200,6 @@ impl AppState {
         self.inner.limits.housekeeping();
         self.inner.quota.housekeeping();
         self.inner.event_gate.housekeeping();
+        self.inner.risk.housekeeping();
     }
 }

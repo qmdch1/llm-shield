@@ -6,6 +6,7 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod doctor;
+mod health;
 mod init;
 mod setup;
 
@@ -23,7 +24,7 @@ use tracing_subscriber::EnvFilter;
     name = "shield",
     version,
     about = "LLM Shield security reverse proxy",
-    after_help = "Quick start:\n  shield start                      (finds the local LLM automatically; LAN clients only)\n  shield set allow 203.0.113.0/24   (allow another client network)\n  shield set alert https://hooks.example.com/shield\n  shield set input block|alert|off\n  shield set output block|mask|alert|off\n  shield status"
+    after_help = "Quick start:\n  shield start                      (finds the local LLM automatically; LAN clients only)\n  shield set allow 203.0.113.0/24   (allow another client network)\n  shield set alert https://hooks.example.com/shield\n  shield set input block|alert|off\n  shield set output block|mask|mask-full|alert|off\n  shield status"
 )]
 struct Cli {
     /// Path to the YAML configuration file (default: $SHIELD_CONFIG,
@@ -59,6 +60,9 @@ enum Command {
     Init(init::InitArgs),
     /// Advanced: check configuration, upstream, permissions; optionally self-test a running Shield.
     Doctor(doctor::DoctorArgs),
+    /// Liveness probe for container health checks: GET /healthz, exit 0/1.
+    #[command(hide = true)]
+    Health(health::HealthArgs),
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -110,7 +114,7 @@ async fn build_registry(cfg: &Config) -> anyhow::Result<(Registry, Services)> {
         .with_blocklist(auto_block.clone())
         .with_sink(history_sink.clone())
         .with_sink(Arc::new(TracingSink));
-    let registry = shield_dlp::register(registry, &cfg.response_dlp)?;
+    let registry = register_dlp(registry, &cfg.response_dlp)?;
     let registry = shield_guard::register(registry, cfg).context("guard model")?;
 
     // Admin tokens come from `admin.tokens` (SHA-256 hashes); the
@@ -146,6 +150,29 @@ async fn build_registry(cfg: &Config) -> anyhow::Result<(Registry, Services)> {
             admin,
         },
     ))
+}
+
+/// Response DLP with the options the config exposes (`pii_mask`).
+fn register_dlp(
+    registry: Registry,
+    cfg: &shield_config::ResponseDlpConfig,
+) -> anyhow::Result<Registry> {
+    let opts = dlp_options(cfg);
+    let f = shield_dlp::DlpFactory::with_options(cfg, &opts)?;
+    if f.is_empty() {
+        return Ok(registry);
+    }
+    Ok(registry.with_response_inspector(Arc::new(f)))
+}
+
+fn dlp_options(cfg: &shield_config::ResponseDlpConfig) -> shield_dlp::DlpOptions {
+    shield_dlp::DlpOptions {
+        pii_mask: match cfg.pii_mask {
+            shield_config::PiiMaskMode::Partial => shield_dlp::PiiMask::Partial,
+            shield_config::PiiMaskMode::Full => shield_dlp::PiiMask::Full,
+        },
+        ..Default::default()
+    }
 }
 
 fn init_tracing(format: LogFormat) {
@@ -184,6 +211,7 @@ fn main() -> anyhow::Result<()> {
 
     let config_path = match cli.command {
         Some(Command::Init(args)) => return init::run(args),
+        Some(Command::Health(args)) => std::process::exit(health::run(args, cli.config.as_deref())),
         Some(Command::Doctor(mut args)) => {
             args.config = Some(setup::resolve_config_path(
                 args.config.as_deref().or(cli.config.as_deref()),
@@ -317,4 +345,30 @@ async fn run(config: Config) -> anyhow::Result<()> {
     result?;
     tracing::info!("stopped");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pii_mask_reaches_dlp_options() {
+        let base =
+            "upstream: { url: 'http://127.0.0.1:1' }\nauth: { keys: [ { id: a, key: secret } ] }\n";
+        let cfg = Config::from_yaml_str_with(base, |_| None).unwrap();
+        assert_eq!(
+            dlp_options(&cfg.response_dlp).pii_mask,
+            shield_dlp::PiiMask::Partial
+        );
+        let full = format!("{base}response_dlp: {{ pii_mask: full }}\n");
+        let cfg = Config::from_yaml_str_with(&full, |_| None).unwrap();
+        assert_eq!(
+            dlp_options(&cfg.response_dlp).pii_mask,
+            shield_dlp::PiiMask::Full
+        );
+        let reg = register_dlp(Registry::new(), &cfg.response_dlp).unwrap();
+        assert_eq!(reg.response_inspectors.len(), 1);
+        let bad = format!("{base}response_dlp: {{ pii_mask: none }}\n");
+        assert!(Config::from_yaml_str_with(&bad, |_| None).is_err());
+    }
 }

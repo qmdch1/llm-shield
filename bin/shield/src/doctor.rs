@@ -466,7 +466,12 @@ fn self_test_url(cfg: Option<&Config>, args: &DoctorArgs) -> Option<String> {
     if let Some(u) = &args.url {
         return Some(u.trim_end_matches('/').to_string());
     }
-    let cfg = cfg?;
+    Some(api_base_url(cfg?))
+}
+
+/// Base URL of the API listener as seen from this host (unspecified bind
+/// addresses become loopback).
+pub fn api_base_url(cfg: &Config) -> String {
     let tls = cfg.tls.as_ref().is_some_and(|t| t.enabled);
     let ip = match cfg.listen.api.ip() {
         IpAddr::V4(v) if v.is_unspecified() => IpAddr::from([127, 0, 0, 1]),
@@ -478,11 +483,11 @@ fn self_test_url(cfg: Option<&Config>, args: &DoctorArgs) -> Option<String> {
     } else {
         ip.to_string()
     };
-    Some(format!(
+    format!(
         "{}://{host}:{}",
         if tls { "https" } else { "http" },
         cfg.listen.api.port()
-    ))
+    )
 }
 
 /// End-to-end test against a running Shield.

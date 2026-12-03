@@ -378,3 +378,66 @@ fn optional_auth_with_keys_warns() {
         .iter()
         .any(|w| w.contains("skip per-key RBAC")));
 }
+
+/// D45/D75: `inbound.risk` defaults and validation.
+#[test]
+fn inbound_risk_defaults_and_validation() {
+    let base =
+        "upstream: { url: 'http://127.0.0.1:1' }\nauth: { keys: [ { id: a, key: secret } ] }\n";
+    let cfg = Config::from_yaml_str_with(base, |_| None).unwrap();
+    let r = &cfg.inbound.risk;
+    assert!(r.enabled && r.oracle);
+    assert_eq!(r.window.0, std::time::Duration::from_secs(1800));
+    assert_eq!(r.block_threshold, 2.5);
+    assert_eq!(r.oracle_similarity, 0.6);
+    assert_eq!((r.oracle_min_matches, r.oracle_ring), (3, 8));
+    assert_eq!(r.max_principals, 100_000);
+    let ok = format!(
+        "{base}inbound: {{ risk: {{ window: 10m, block_threshold: 4, oracle: false }} }}\n"
+    );
+    let cfg = Config::from_yaml_str_with(&ok, |_| None).unwrap();
+    assert_eq!(cfg.inbound.risk.window.0.as_secs(), 600);
+    for bad in [
+        "window: 0s",
+        "block_threshold: 0",
+        "oracle_similarity: 1.5",
+        "oracle_min_matches: 0",
+        "{ oracle_min_matches: 9, oracle_ring: 8 }",
+        "oracle_ring: 100",
+        "max_principals: 0",
+    ] {
+        let inner = if bad.starts_with('{') {
+            bad.to_string()
+        } else {
+            format!("{{ {bad} }}")
+        };
+        let yaml = format!("{base}inbound: {{ risk: {inner} }}\n");
+        let err = Config::from_yaml_str_with(&yaml, |_| None).unwrap_err();
+        assert!(err.to_string().contains("inbound.risk"), "{bad}: {err}");
+    }
+    // Disabled sections are not validated.
+    let off = format!("{base}inbound: {{ risk: {{ enabled: false, max_principals: 0 }} }}\n");
+    Config::from_yaml_str_with(&off, |_| None).unwrap();
+}
+
+#[test]
+fn per_user_rate_and_quota() {
+    let base =
+        "upstream: { url: 'http://127.0.0.1:1' }\nauth: { keys: [ { id: a, key: secret } ] }\n";
+    let cfg = Config::from_yaml_str_with(base, |_| None).unwrap();
+    assert_eq!(cfg.inbound.rate_limit.user_rpm(), 30, "half of per_key_rpm");
+    assert_eq!(cfg.inbound.quota.per_user_daily_tokens, None);
+    let y = format!("{base}inbound: {{ rate_limit: {{ per_key_rpm: 1, per_user_rpm: 5 }} }}\n");
+    let cfg = Config::from_yaml_str_with(&y, |_| None).unwrap();
+    assert_eq!(cfg.inbound.rate_limit.user_rpm(), 5);
+    let y = format!("{base}inbound: {{ rate_limit: {{ per_key_rpm: 1 }} }}\n");
+    let cfg = Config::from_yaml_str_with(&y, |_| None).unwrap();
+    assert_eq!(cfg.inbound.rate_limit.user_rpm(), 1);
+    for bad in [
+        "rate_limit: { per_user_rpm: 0 }",
+        "quota: { per_user_daily_tokens: 0 }",
+    ] {
+        let y = format!("{base}inbound: {{ {bad} }}\n");
+        assert!(Config::from_yaml_str_with(&y, |_| None).is_err(), "{bad}");
+    }
+}

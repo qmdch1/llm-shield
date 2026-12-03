@@ -1,5 +1,7 @@
 //! The request entry point. Check order:
 //!
+//! 0. `GET /healthz` liveness (no auth, no upstream, no event; only the
+//!    listener's connection limits apply)
 //! 1. request id, source (peer / trusted XFF)
 //! 2. ip_deny / ip_allow, block list (IP; every request, a credential
 //!    only continues to be proven), per-IP rate limit, mTLS identity
@@ -9,10 +11,11 @@
 //! 4. path/method allowlist (probe events)
 //! 5. API key / JWT auth
 //! 6. block list (key/user)
-//! 7. per-key rate limit
+//! 7. per-user (key + user) and per-key rate limits
 //! 8. body limits, strict JSON, validation, global concurrency (after the
 //!    body), RBAC
-//! 9. tool hygiene + inbound detectors -> policy
+//! 9. cumulative principal risk (D45), tool hygiene + inbound detectors,
+//!    oracle-probing check (D75) -> policy
 //! 10. token quota reservation
 //! 11. forward upstream (cache salt, decoy tool, response inspection)
 //!
@@ -49,6 +52,8 @@ use shield_config::InboundAction;
 /// Upstream non-streaming responses larger than this are rejected.
 const MAX_UPSTREAM_BODY: usize = 32 * 1024 * 1024;
 const DETECTOR: &str = "shield.proxy";
+/// Liveness endpoint path (also used by `shield health`).
+pub const HEALTH_PATH: &str = "/healthz";
 
 /// Transport rejections that unauthenticated or flooding clients can
 /// trigger once per request (404, probes, 401, 405, 429, IP deny). Their
@@ -57,6 +62,7 @@ const AGGREGATED_RULES: &[&str] = &[
     "ip_denied",
     "rate_limit_ip",
     "rate_limit_key",
+    "rate_limit_user",
     "inflight_per_client",
     "path_not_allowed",
     "admin_endpoint_probe",
@@ -227,6 +233,16 @@ async fn handle_inner(
     request_id: Uuid,
     req: Request,
 ) -> Result<Response, ApiError> {
+    // 0. Liveness: answered before anything that can emit an event or
+    // touch per-client state, so container health checks (from loopback,
+    // whatever `ip_allow` says) never create noise.
+    if req.uri().path() == HEALTH_PATH && matches!(*req.method(), Method::GET | Method::HEAD) {
+        return Ok((
+            [(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"))],
+            "ok\n",
+        )
+            .into_response());
+    }
     let cfg = state.config();
     let peer = peer_of(&req);
     let path = req.uri().path().to_string();
@@ -473,7 +489,24 @@ async fn handle_inner(
         return Err(ApiError::blocked());
     }
 
-    // 7. Per-key rate limit.
+    // 7. Per-user rate limit (key + user), then the key's own ceiling.
+    if let Some(user) = &source.user_id {
+        if let Err(retry) = state
+            .inner
+            .limits
+            .check_user(source.key_id.as_deref(), user)
+        {
+            cx.transport_event(
+                Category::RateLimit,
+                "rate_limit_user",
+                Severity::Low,
+                "per-user rate limit",
+                false,
+            )
+            .await;
+            return Err(ApiError::rate_limited(retry));
+        }
+    }
     if let Some(k) = &key {
         if let Err(retry) = state.inner.limits.check_key(&k.id) {
             cx.transport_event(
@@ -686,8 +719,26 @@ async fn handle_inner(
     );
     ictx.model = prepared.model.clone();
     ictx.shadow = shadow;
+    // Cumulative risk (D45): a tripped principal is blocked before any
+    // detector runs (in alert/shadow mode it is only recorded).
+    let risk = &state.inner.risk;
+    let risk_on = inbound_on && risk.enabled();
+    let principal = crate::tenant::principal(&source);
+    let mut risk_findings = Vec::new();
+    let mut skip_detectors = false;
+    if risk_on {
+        if let Some(score) = risk.assess(&principal, None).cumulative {
+            risk_findings.push(risk_finding(
+                crate::risk::CUMULATIVE,
+                format!("cumulative risk {score:.2}"),
+            ));
+            skip_detectors = !shadow;
+        }
+    }
     let timeout = Duration::from_millis(cfg.inbound.detector_timeout_ms);
-    let result = if inbound_on {
+    let result = if skip_detectors {
+        Default::default()
+    } else if inbound_on {
         run_inbound(
             state.registry(),
             &ictx,
@@ -745,15 +796,54 @@ async fn handle_inner(
 
     findings.extend(hygiene.block);
     let tool_alerts = hygiene.alert;
+    // Oracle probing (D75): the prompt is a variant of recently blocked ones.
+    let sketch = if risk_on {
+        risk.sketch(&result.last_user_text)
+    } else {
+        None
+    };
+    if let Some(n) = sketch
+        .as_ref()
+        .and_then(|s| risk.assess(&principal, Some(s)).oracle_matches)
+    {
+        risk_findings.push(risk_finding(
+            crate::risk::ORACLE,
+            format!("similar to {n} recently blocked prompts"),
+        ));
+    }
     let mut action = if inbound_on {
         state.registry().policy.decide(&ictx, &findings)
     } else {
         Action::Allow
     };
+    // Alert-level, non-blocking verdicts feed the cumulative score.
+    let near_miss = (!action.is_blocking())
+        .then(|| findings.iter().map(|f| f.score).fold(0.0f32, f32::max))
+        .filter(|&m| {
+            m >= cfg.inbound.thresholds.alert
+                || (m > 0.0 && matches!(action, Action::AllowWithAlert | Action::Redact(_)))
+        });
+    if let Some(first) = risk_findings.first() {
+        if !action.is_blocking() {
+            action = Action::Block {
+                reason: first.rule_id.clone(),
+            };
+        }
+        findings.extend(risk_findings);
+    }
     if state.fail_closed() && !result.failures.is_empty() && !action.is_blocking() {
         action = Action::Block {
             reason: "detector_failure".into(),
         };
+    }
+    if risk_on {
+        if action.is_blocking() {
+            risk.record_blocked(&principal, sketch);
+        } else if let Some(score) = near_miss {
+            if risk.record_alert(&principal, score) {
+                tracing::info!(principal = %principal, "cumulative risk threshold reached");
+            }
+        }
     }
     if action.is_blocking() {
         let enforced = !shadow;
@@ -799,31 +889,38 @@ async fn handle_inner(
         state.registry().publish(&ev).await;
     }
 
-    // 10. Token quota (D68/D69): input estimate + max_tokens x n must fit.
-    let reservation = match &key {
-        Some(k) => match k.daily_tokens.or(cfg.inbound.quota.per_key_daily_tokens) {
-            Some(limit) => {
-                let amount = prepared
-                    .input_tokens
-                    .saturating_add(prepared.max_output_tokens);
-                match state.inner.quota.reserve(&k.id, amount, limit) {
-                    Some(r) => Some(r),
-                    None => {
-                        cx.transport_event(
-                            Category::ResourceAbuse,
-                            "token_quota",
-                            Severity::Low,
-                            "daily token quota exceeded",
-                            false,
-                        )
-                        .await;
-                        return Err(ApiError::quota_exceeded());
-                    }
-                }
+    // 10. Token quota (D68/D69): input estimate + max_tokens x n must fit
+    // in the key's quota and, when configured, the user's (key + user).
+    let mut buckets = Vec::new();
+    if let Some(k) = &key {
+        if let Some(limit) = k.daily_tokens.or(cfg.inbound.quota.per_key_daily_tokens) {
+            buckets.push((k.id.clone(), limit));
+        }
+    }
+    if let (Some(user), Some(limit)) = (&source.user_id, cfg.inbound.quota.per_user_daily_tokens) {
+        let k = source.key_id.as_deref().unwrap_or("-");
+        buckets.push((format!("{k}|{user}"), limit));
+    }
+    let reservation = if buckets.is_empty() {
+        None
+    } else {
+        let amount = prepared
+            .input_tokens
+            .saturating_add(prepared.max_output_tokens);
+        match state.inner.quota.reserve_all(&buckets, amount) {
+            Some(r) => Some(r),
+            None => {
+                cx.transport_event(
+                    Category::ResourceAbuse,
+                    "token_quota",
+                    Severity::Low,
+                    "daily token quota exceeded",
+                    false,
+                )
+                .await;
+                return Err(ApiError::quota_exceeded());
             }
-            None => None,
-        },
-        None => None,
+        }
     };
 
     // 11. Forward.
@@ -883,6 +980,14 @@ async fn handle_inner(
         },
     )
     .await
+}
+
+/// A block-level finding of the risk tracker (`risk.cumulative` /
+/// `risk.oracle`).
+fn risk_finding(rule: &'static str, evidence: String) -> Finding {
+    Finding::deterministic(crate::risk::DETECTOR, rule, Category::Other(rule.into()))
+        .with_stage(Stage::RequestPrompt)
+        .with_evidence(evidence)
 }
 
 fn global_permit(state: &AppState) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
