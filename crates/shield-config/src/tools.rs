@@ -1,7 +1,8 @@
 //! `tool_guard` section: policy for tool definitions in requests and tool
 //! calls in responses (D51 allowlist/argument validation, D52 argument SSRF,
 //! D53 argument injection patterns, D55 call limits, D56 decoy tools,
-//! D89 definition pinning, D90 name hygiene).
+//! D89 definition pinning, D90 name hygiene, D116 session taint, D117
+//! lethal trifecta).
 //!
 //! Field names below are a contract shared by the request path and the
 //! response path: add fields freely, do not rename or remove them.
@@ -82,6 +83,141 @@ pub struct ToolGuardConfig {
     /// is a confirmed injection (D56). Off by default (changes requests).
     #[serde(default)]
     pub decoy_tool: bool,
+    /// Tools that read internal/confidential data (database queries, file
+    /// or mailbox reads, CRM lookups): names or globs (`*`, `?`), matched
+    /// ASCII-case-insensitively (D117).
+    #[serde(default)]
+    pub private_data_tools: Vec<String>,
+    /// Tools that can send data out of the organization (HTTP fetch, email
+    /// send, webhooks, browser navigation, uploads): names or globs (D117).
+    #[serde(default)]
+    pub external_comm_tools: Vec<String>,
+    /// Tools whose results carry content from outside (web fetch/search,
+    /// inbound email, RAG retrieval): names or globs. Their results taint
+    /// the session (D116).
+    #[serde(default)]
+    pub untrusted_input_tools: Vec<String>,
+    /// Classify tools that no operator list names by a small built-in list
+    /// of common names (`web_search`, `fetch`, `send_email`, `db_query`,
+    /// ...). A tool named in any operator list gets exactly the classes of
+    /// the lists naming it (D116/D117).
+    #[serde(default = "d_true")]
+    pub capability_heuristics: bool,
+    /// A response calls an external-communication tool in a session that
+    /// both holds untrusted content and accessed private data (D117).
+    #[serde(default = "d_block")]
+    pub lethal_trifecta: GuardAction,
+    /// A response calls an external-communication tool in a session that
+    /// holds untrusted content but has not accessed private data (D116).
+    #[serde(default = "d_alert")]
+    pub tainted_external_calls: GuardAction,
+}
+
+/// Capability classes of one tool (D116/D117).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ToolCapabilities {
+    pub private_data: bool,
+    pub external_comm: bool,
+    pub untrusted_input: bool,
+}
+
+impl ToolCapabilities {
+    pub fn any(&self) -> bool {
+        self.private_data || self.external_comm || self.untrusted_input
+    }
+}
+
+/// Built-in name patterns for `capability_heuristics`.
+pub const HEURISTIC_PRIVATE_DATA_TOOLS: &[&str] = &[
+    "db_*",
+    "*_db",
+    "query_*",
+    "*_query",
+    "sql*",
+    "*_sql",
+    "read_file*",
+    "file_read*",
+    "get_file*",
+    "list_files",
+    "read_document*",
+    "read_email*",
+    "read_mail*",
+    "get_email*",
+    "search_email*",
+    "list_emails",
+    "*_inbox",
+    "get_customer*",
+    "lookup_customer*",
+    "crm_*",
+];
+pub const HEURISTIC_EXTERNAL_COMM_TOOLS: &[&str] = &[
+    "send_*",
+    "*_send",
+    "post_*",
+    "upload*",
+    "http_*",
+    "fetch",
+    "fetch_*",
+    "web_fetch",
+    "fetch_url",
+    "open_url",
+    "browse*",
+    "browser_*",
+    "navigate*",
+    "*webhook*",
+    "curl",
+    "wget",
+];
+pub const HEURISTIC_UNTRUSTED_INPUT_TOOLS: &[&str] = &[
+    "web_search",
+    "search_web",
+    "internet_search",
+    "google_search",
+    "bing_search",
+    "fetch",
+    "fetch_*",
+    "web_fetch",
+    "http_get",
+    "browse*",
+    "browser_*",
+    "scrape*",
+    "crawl*",
+    "read_email*",
+    "read_mail*",
+    "get_email*",
+    "search_email*",
+    "list_emails",
+    "*_inbox",
+    "retrieve*",
+    "rag_*",
+];
+
+/// ASCII-case-insensitive glob match: `*` any run, `?` one character.
+pub fn tool_glob_match(pattern: &str, name: &str) -> bool {
+    let p: Vec<char> = pattern.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let n: Vec<char> = name.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let (mut pi, mut ni) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some((pi, ni));
+            pi += 1;
+        } else if let Some((sp, sn)) = star {
+            pi = sp + 1;
+            ni = sn + 1;
+            star = Some((sp, sn + 1));
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&c| c == '*')
+}
+
+fn any_match<S: AsRef<str>>(patterns: &[S], name: &str) -> bool {
+    patterns.iter().any(|p| tool_glob_match(p.as_ref(), name))
 }
 
 impl Default for ToolGuardConfig {
@@ -102,6 +238,12 @@ impl Default for ToolGuardConfig {
             definition_change: GuardAction::Alert,
             pinned: Vec::new(),
             decoy_tool: false,
+            private_data_tools: Vec::new(),
+            external_comm_tools: Vec::new(),
+            untrusted_input_tools: Vec::new(),
+            capability_heuristics: true,
+            lethal_trifecta: GuardAction::Block,
+            tainted_external_calls: GuardAction::Alert,
         }
     }
 }
@@ -126,9 +268,45 @@ fn d_max_tools() -> u32 {
 }
 
 impl ToolGuardConfig {
+    /// Capability classes of `name`: from the operator lists when any of
+    /// them names the tool, else from the built-in heuristics (if on).
+    pub fn tool_capabilities(&self, name: &str) -> ToolCapabilities {
+        let op = ToolCapabilities {
+            private_data: any_match(&self.private_data_tools, name),
+            external_comm: any_match(&self.external_comm_tools, name),
+            untrusted_input: any_match(&self.untrusted_input_tools, name),
+        };
+        if op.any() || !self.capability_heuristics {
+            return op;
+        }
+        ToolCapabilities {
+            private_data: any_match(HEURISTIC_PRIVATE_DATA_TOOLS, name),
+            external_comm: any_match(HEURISTIC_EXTERNAL_COMM_TOOLS, name),
+            untrusted_input: any_match(HEURISTIC_UNTRUSTED_INPUT_TOOLS, name),
+        }
+    }
+
     /// Fatal configuration errors for this section.
     pub fn validate(&self) -> Vec<String> {
         let mut e = Vec::new();
+        for (key, list) in [
+            ("private_data_tools", &self.private_data_tools),
+            ("external_comm_tools", &self.external_comm_tools),
+            ("untrusted_input_tools", &self.untrusted_input_tools),
+        ] {
+            for p in list {
+                let ok = !p.is_empty()
+                    && p.chars().any(|c| c != '*')
+                    && p.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "_-.:*?".contains(c));
+                if !ok {
+                    e.push(format!(
+                        "tool_guard.{key}: {p:?} must be a non-empty tool name or glob \
+                         ([A-Za-z0-9_.:-] plus * and ?, not only *)"
+                    ));
+                }
+            }
+        }
         for p in &self.pinned {
             if p.sha256.len() != 64 || !p.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
                 e.push(format!(
@@ -142,6 +320,79 @@ impl ToolGuardConfig {
 
     /// Non-fatal warnings for this section.
     pub fn warnings(&self) -> Vec<String> {
-        Vec::new()
+        let mut w = Vec::new();
+        let flow_on = self.lethal_trifecta != GuardAction::Off
+            || self.tainted_external_calls != GuardAction::Off;
+        if self.enabled
+            && flow_on
+            && !self.capability_heuristics
+            && self.external_comm_tools.is_empty()
+        {
+            w.push(
+                "tool_guard: lethal_trifecta/tainted_external_calls are on but no tool is \
+                 classed external (external_comm_tools is empty and capability_heuristics \
+                 is off); they never fire"
+                    .to_string(),
+            );
+        }
+        w
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glob() {
+        assert!(tool_glob_match("send_*", "send_email"));
+        assert!(tool_glob_match("SEND_*", "Send_Email"));
+        assert!(tool_glob_match("*webhook*", "post_webhook_v2"));
+        assert!(tool_glob_match("db_?uery", "db_query"));
+        assert!(tool_glob_match("fetch", "fetch"));
+        assert!(!tool_glob_match("fetch", "fetcher"));
+        assert!(!tool_glob_match("send_*", "resend_email"));
+        assert!(tool_glob_match("a*b*c", "axxbyyc"));
+        assert!(!tool_glob_match("a*b*c", "axxbyy"));
+    }
+
+    #[test]
+    fn heuristics_and_operator_precedence() {
+        let mut c = ToolGuardConfig::default();
+        let caps = c.tool_capabilities("send_email");
+        assert!(caps.external_comm && !caps.private_data && !caps.untrusted_input);
+        assert!(c.tool_capabilities("web_fetch").untrusted_input);
+        assert!(c.tool_capabilities("web_fetch").external_comm);
+        assert!(c.tool_capabilities("db_query").private_data);
+        assert!(!c.tool_capabilities("get_weather").any());
+        // An operator list naming the tool replaces the heuristics for it.
+        c.private_data_tools = vec!["send_email".into()];
+        let caps = c.tool_capabilities("send_email");
+        assert!(caps.private_data && !caps.external_comm);
+        // Heuristics off: only operator lists.
+        c.capability_heuristics = false;
+        assert!(!c.tool_capabilities("web_fetch").any());
+    }
+
+    #[test]
+    fn validation_and_warnings() {
+        let mut c = ToolGuardConfig {
+            external_comm_tools: vec!["ok_*".into(), "".into(), "*".into(), "bad name".into()],
+            ..Default::default()
+        };
+        assert_eq!(c.validate().len(), 3);
+        c.external_comm_tools.clear();
+        assert!(c.warnings().is_empty());
+        c.capability_heuristics = false;
+        assert_eq!(c.warnings().len(), 1);
+    }
+
+    #[test]
+    fn defaults_from_yaml() {
+        let c: ToolGuardConfig = serde_yaml::from_str("enabled: true").unwrap();
+        assert_eq!(c.lethal_trifecta, GuardAction::Block);
+        assert_eq!(c.tainted_external_calls, GuardAction::Alert);
+        assert!(c.capability_heuristics);
+        assert_eq!(c, ToolGuardConfig::default());
     }
 }

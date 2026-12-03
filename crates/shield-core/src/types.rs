@@ -492,11 +492,65 @@ pub struct RequestTools {
     /// Name of a decoy tool the proxy injected into the forwarded request
     /// (D56); a call to it is a confirmed injection.
     pub decoy: Option<String>,
+    /// Names of tools that assistant turns already in the conversation
+    /// called (`tool_calls` / legacy `function_call`), first-seen order,
+    /// deduplicated (D116).
+    pub called_tools: Vec<String>,
+    /// Names of the tools whose results (`role: tool` matched by
+    /// `tool_call_id`, legacy `role: function` by `name`) are in the
+    /// conversation, deduplicated. [`UNKNOWN_TOOL_RESULT`] stands for a
+    /// result whose call id matches no earlier call (D116).
+    pub tool_results: Vec<String>,
+    /// RAG / document fields present in the request (e.g. `documents`,
+    /// `messages[].documents`, `content[].type=file`) (D116).
+    pub untrusted_fields: Vec<String>,
+}
+
+/// Placeholder in [`RequestTools::tool_results`] for a tool result whose
+/// call id matches no assistant call in the conversation.
+pub const UNKNOWN_TOOL_RESULT: &str = "<unknown>";
+
+/// Taint state of an agent session derived from the request conversation
+/// and the operator's tool classes (D116).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionTaint {
+    /// Untrusted content (an untrusted tool's result, an unknown tool
+    /// result or RAG/document fields) entered the session.
+    pub tainted: bool,
+    /// A private-data tool was already called in the session.
+    pub private_data_accessed: bool,
+    /// What tainted the session: tool names, [`UNKNOWN_TOOL_RESULT`] or
+    /// `field:<name>`; never content.
+    pub taint_sources: Vec<String>,
+    /// Private-data tools already called (names only).
+    pub private_sources: Vec<String>,
 }
 
 impl RequestTools {
     pub fn is_declared(&self, name: &str) -> bool {
         self.declared.iter().any(|t| t.name == name)
+    }
+
+    /// Session taint given a classifier `(name) -> (private_data,
+    /// untrusted_input)`. Results of unknown tool calls always taint.
+    pub fn session_taint(&self, classify: impl Fn(&str) -> (bool, bool)) -> SessionTaint {
+        let mut t = SessionTaint::default();
+        for name in &self.tool_results {
+            if name == UNKNOWN_TOOL_RESULT || classify(name).1 {
+                t.taint_sources.push(name.clone());
+            }
+        }
+        for f in &self.untrusted_fields {
+            t.taint_sources.push(format!("field:{f}"));
+        }
+        for name in &self.called_tools {
+            if classify(name).0 {
+                t.private_sources.push(name.clone());
+            }
+        }
+        t.tainted = !t.taint_sources.is_empty();
+        t.private_data_accessed = !t.private_sources.is_empty();
+        t
     }
 }
 
