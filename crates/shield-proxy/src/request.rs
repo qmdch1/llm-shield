@@ -116,6 +116,7 @@ const MESSAGE_FIELDS: &[&str] = &[
     "function_call",
     "refusal",
     "reasoning_content",
+    "reasoning",
 ];
 
 const ROLES: &[&str] = &[
@@ -788,15 +789,21 @@ fn chat_segments(
                 "Each message must be an object.",
             ));
         };
-        if cfg.unknown_fields == UnknownFieldsPolicy::Reject {
-            if let Some(k) = m.keys().find(|k| !MESSAGE_FIELDS.contains(&k.as_str())) {
-                return Err(reject(
-                    "unknown_parameter",
-                    "unknown_message_field",
-                    Category::ParamPolicy,
-                    format!("Unrecognized message field: {k}"),
-                ));
+        // Unknown message keys are never forwarded uninspected (ING-6 /
+        // DET-2): a chat template may render any of them into the prompt.
+        match cfg.unknown_fields {
+            UnknownFieldsPolicy::Reject => {
+                if let Some(k) = m.keys().find(|k| !MESSAGE_FIELDS.contains(&k.as_str())) {
+                    return Err(reject(
+                        "unknown_parameter",
+                        "unknown_message_field",
+                        Category::ParamPolicy,
+                        format!("Unrecognized message field: {k}"),
+                    ));
+                }
             }
+            UnknownFieldsPolicy::Strip => m.retain(|k, _| MESSAGE_FIELDS.contains(&k.as_str())),
+            UnknownFieldsPolicy::Allow => {}
         }
         let role = match m.get("role") {
             Some(Value::String(r)) if ROLES.contains(&r.as_str()) => r.clone(),
@@ -806,7 +813,10 @@ fn chat_segments(
             "tool" | "function" => Stage::ToolResult,
             _ => Stage::RequestPrompt,
         };
-        let text = message_text(m, &role, cfg)?;
+        let mut text = message_text(m, &role, cfg)?;
+        if cfg.unknown_fields == UnknownFieldsPolicy::Allow {
+            unknown_message_text(m, &mut text);
+        }
         ex.push(stage, Some(&role), index, text);
     }
 
@@ -937,7 +947,7 @@ fn message_text(
         "invalid_tool_call_id",
         "messages[].tool_call_id",
     )?;
-    for key in ["refusal", "reasoning_content"] {
+    for key in ["refusal", "reasoning_content", "reasoning"] {
         if let Some(s) = opt_str(m, key, "invalid_message", key)? {
             push_line(&mut text, s);
         }
@@ -980,6 +990,38 @@ fn message_text(
         }
     }
     Ok(text)
+}
+
+/// `unknown_fields: allow`: appends every key and string value of a
+/// message that sits outside the known shape (unknown message keys and
+/// unknown keys of content parts, tool calls and function calls), so it is
+/// inspected like the rest of the message (ING-6 / DET-2).
+fn unknown_message_text(m: &Map<String, Value>, out: &mut String) {
+    fn extra(o: &Map<String, Value>, allowed: &[&str], out: &mut String) {
+        for (k, v) in o {
+            if !allowed.contains(&k.as_str()) {
+                push_line(out, k);
+                collect_strings(v, out);
+            }
+        }
+    }
+    extra(m, MESSAGE_FIELDS, out);
+    if let Some(Value::Array(parts)) = m.get("content") {
+        for p in parts.iter().filter_map(Value::as_object) {
+            extra(p, CONTENT_PART_FIELDS, out);
+        }
+    }
+    if let Some(Value::Array(calls)) = m.get("tool_calls") {
+        for c in calls.iter().filter_map(Value::as_object) {
+            extra(c, TOOL_CALL_FIELDS, out);
+            if let Some(Value::Object(f)) = c.get("function") {
+                extra(f, FUNCTION_CALL_FIELDS, out);
+            }
+        }
+    }
+    if let Some(Value::Object(f)) = m.get("function_call") {
+        extra(f, FUNCTION_CALL_FIELDS, out);
+    }
 }
 
 /// `{name, arguments}` of a tool call.
@@ -1539,6 +1581,42 @@ mod tests {
         )
         .unwrap();
         assert!(!p.body.contains_key("stream_options"));
+    }
+
+    /// ING-6 / DET-2: unknown message keys are stripped (strip), inspected
+    /// (allow) or rejected (reject); `reasoning` is known and scanned.
+    #[test]
+    fn unknown_message_fields_never_pass_uninspected() {
+        let body = json!({"model":"m","messages":[
+            {"role":"assistant","content":[{"type":"text","text":"a","note":"PARTPAYLOAD"}],
+             "thinking":"THINKPAYLOAD","documents":[{"t":"DOCPAYLOAD"}],
+             "reasoning":"REASONPAYLOAD"},
+            {"role":"user","content":"hi"}]});
+        let mut c = cfg();
+        c.unknown_fields = UnknownFieldsPolicy::Strip;
+        let p = prepare(Endpoint::ChatCompletions, body.clone(), &c).unwrap();
+        let m0 = p.body["messages"][0].as_object().unwrap();
+        assert!(!m0.contains_key("thinking") && !m0.contains_key("documents"));
+        assert_eq!(m0["reasoning"], "REASONPAYLOAD");
+        assert!(m0["content"][0].get("note").is_none());
+        assert!(all_text(&p).contains("REASONPAYLOAD"));
+
+        c.unknown_fields = UnknownFieldsPolicy::Allow;
+        let p = prepare(Endpoint::ChatCompletions, body.clone(), &c).unwrap();
+        let text = all_text(&p);
+        for needle in ["THINKPAYLOAD", "DOCPAYLOAD", "PARTPAYLOAD", "REASONPAYLOAD"] {
+            assert!(text.contains(needle), "{needle} not inspected: {text}");
+        }
+
+        let e = prepare(Endpoint::ChatCompletions, body, &cfg()).unwrap_err();
+        assert_eq!(e.rule_id, "unknown_message_field");
+        let p = prepare(
+            Endpoint::ChatCompletions,
+            json!({"model":"m","messages":[{"role":"assistant","content":"a","reasoning":"REASONPAYLOAD"}]}),
+            &cfg(),
+        )
+        .unwrap();
+        assert!(all_text(&p).contains("REASONPAYLOAD"));
     }
 
     #[test]
