@@ -14,6 +14,7 @@ regex = "1"
 aho-corasick = "1"
 base64 = "0.22"
 hex = "0.4"
+url = "2.5"
 serde = { version = "1", features = ["derive"] }
 anyhow = "1"
 tracing = "0.1"

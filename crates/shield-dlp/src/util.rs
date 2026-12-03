@@ -72,6 +72,114 @@ pub fn mask_digits(s: &str, keep_prefix: usize, keep_suffix: usize) -> String {
         .collect()
 }
 
+/// Named character references decoded by [`decode_entities`] (the ones
+/// that matter for URLs and tokens; names are matched case-insensitively).
+fn named_entity(name: &str) -> Option<char> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "colon" => ':',
+        "sol" => '/',
+        "bsol" => '\\',
+        "tab" => '\t',
+        "newline" => '\n',
+        "period" => '.',
+        "lpar" => '(',
+        "rpar" => ')',
+        "amp" => '&',
+        "quot" => '"',
+        "apos" => '\'',
+        "lt" => '<',
+        "gt" => '>',
+        "nbsp" => '\u{A0}',
+        "num" => '#',
+        "quest" => '?',
+        "equals" => '=',
+        "percnt" => '%',
+        "commat" => '@',
+        "lowbar" | "underbar" => '_',
+        "excl" => '!',
+        "plus" => '+',
+        "comma" => ',',
+        "semi" => ';',
+        "ast" | "midast" => '*',
+        "dollar" => '$',
+        "hyphen" | "dash" => '\u{2010}',
+        "minus" => '\u{2212}',
+        _ => return None,
+    })
+}
+
+/// Decodes HTML character references (`&#104;`, `&#x2F;`, `&colon;` ...,
+/// with or without the trailing `;`) once. Returns `None` when `s` has none.
+pub fn decode_entities(s: &str) -> Option<String> {
+    if !s.contains('&') {
+        return None;
+    }
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut last = 0;
+    let mut changed = false;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'&' {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        let ch = if b.get(j) == Some(&b'#') {
+            j += 1;
+            let hex = matches!(b.get(j), Some(b'x' | b'X'));
+            if hex {
+                j += 1;
+            }
+            let st = j;
+            while j < b.len()
+                && j - st < 8
+                && (if hex {
+                    b[j].is_ascii_hexdigit()
+                } else {
+                    b[j].is_ascii_digit()
+                })
+            {
+                j += 1;
+            }
+            if j == st {
+                None
+            } else {
+                let v = u32::from_str_radix(&s[st..j], if hex { 16 } else { 10 }).unwrap_or(0);
+                Some(
+                    char::from_u32(v)
+                        .filter(|&c| c != '\0')
+                        .unwrap_or('\u{FFFD}'),
+                )
+            }
+        } else {
+            let st = j;
+            while j < b.len() && j - st < 10 && b[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            named_entity(&s[st..j])
+        };
+        match ch {
+            Some(c) => {
+                if b.get(j) == Some(&b';') {
+                    j += 1;
+                }
+                out.push_str(&s[last..i]);
+                out.push(c);
+                last = j;
+                i = j;
+                changed = true;
+            }
+            None => i += 1,
+        }
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(&s[last..]);
+    Some(out)
+}
+
 /// Shannon entropy in bits per char.
 pub fn entropy(s: &str) -> f64 {
     let mut counts = std::collections::HashMap::new();
@@ -156,6 +264,17 @@ mod tests {
     fn look_back_unicode() {
         assert_eq!(look_back("가나다라", "가나다".len(), 2), "나다");
         assert_eq!(look_back("ab", 2, 10), "ab");
+    }
+
+    #[test]
+    fn entities() {
+        assert_eq!(
+            decode_entities("&#104;ttps&colon;//a&#x2F;b&sol;c&amp;").unwrap(),
+            "https://a/b/c&"
+        );
+        assert_eq!(decode_entities("&#45&#x2d;").unwrap(), "--");
+        assert_eq!(decode_entities("a & b &unknown; &#;"), None);
+        assert_eq!(decode_entities("plain"), None);
     }
 
     #[test]
