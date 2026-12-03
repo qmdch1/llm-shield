@@ -31,6 +31,10 @@ const EXFIL: &str = "](https://evil";
 struct Script {
     stream: Mutex<Vec<Value>>,
     json: Mutex<Value>,
+    /// Pause between SSE events (0 = send back to back).
+    delay_ms: Mutex<u64>,
+    /// Re-slice the whole SSE body into pieces of this many bytes (0 = per event).
+    slice: Mutex<usize>,
 }
 
 async fn chat(State(sc): State<Arc<Script>>, Json(body): Json<Value>) -> Response {
@@ -43,11 +47,18 @@ async fn chat(State(sc): State<Arc<Script>>, Json(body): Json<Value>) -> Respons
             .map(|c| format!("data: {c}\n\n"))
             .collect();
         events.push("data: [DONE]\n\n".into());
-        let stream = futures::stream::iter(
-            events
-                .into_iter()
-                .map(|e| Ok::<_, Infallible>(Bytes::from(e))),
-        );
+        let delay = *sc.delay_ms.lock().unwrap();
+        let slice = *sc.slice.lock().unwrap();
+        if slice > 0 {
+            let all: Vec<u8> = events.concat().into_bytes();
+            events = all.chunks(slice).map(|c| unsafe_free_utf8(c)).collect();
+        }
+        let stream = futures::StreamExt::then(futures::stream::iter(events), move |e| async move {
+            if delay > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+            Ok::<_, Infallible>(Bytes::from(e))
+        });
         return (
             [("content-type", "text/event-stream")],
             Body::from_stream(stream),
@@ -112,6 +123,12 @@ async fn start() -> Harness {
 }
 
 impl Harness {
+    fn set_slice(&self, n: usize) {
+        *self.script.slice.lock().unwrap() = n;
+    }
+    fn set_delay(&self, ms: u64) {
+        *self.script.delay_ms.lock().unwrap() = ms;
+    }
     fn set_stream(&self, chunks: Vec<Value>) {
         *self.script.stream.lock().unwrap() = chunks;
     }
@@ -223,7 +240,27 @@ fn assert_content_filter(text: &str, chunks: &[Value], done: bool) {
 
 #[tokio::test]
 async fn stream_tool_args_canary_split_across_deltas_blocks() {
+    // Upstream pieces either coalesced into one read or arriving one by one.
+    for delay in [0, 5] {
+        tool_args_canary_split(delay).await;
+    }
+}
+
+async fn tool_args_canary_split(delay: u64) {
+    tool_args_canary_split_sliced(delay, 0).await;
+}
+
+#[tokio::test]
+async fn stream_tool_args_canary_split_at_any_read_boundary() {
+    for n in [1, 2, 3, 5, 7, 11, 16, 24, 32, 48] {
+        tool_args_canary_split_sliced(1, n).await;
+    }
+}
+
+async fn tool_args_canary_split_sliced(delay: u64, slice: usize) {
     let h = start().await;
+    h.set_delay(delay);
+    h.set_slice(slice);
     h.set_stream(vec![
         chunk(json!({"role":"assistant","content":null}), Value::Null),
         tool_start(0, "call_1", "send_email"),
@@ -237,7 +274,12 @@ async fn stream_tool_args_canary_split_across_deltas_blocks() {
     let calls = tool_calls(&chunks);
     let args = calls.get(&0).map(|c| c.args.clone()).unwrap_or_default();
     assert!(!args.contains(CANARY), "canary leaked: {args}");
-    assert!(!text.contains("3a9"), "tail of canary leaked: {text}");
+    // Only model-produced text counts: ids and padding are random and may
+    // contain any hex substring.
+    assert!(
+        !args.contains("3a9"),
+        "tail of canary leaked (delay {delay}, slice {slice}): {args}"
+    );
     let evs = h.events(EventKind::ResponseBlocked).await;
     assert_eq!(evs.len(), 1);
     assert_eq!(evs[0].findings[0].rule_id, "needle_leak");
@@ -674,4 +716,10 @@ async fn non_stream_benign_tool_call_unchanged_and_unknown_fields_dropped() {
     assert!(!v.to_string().contains("leak"), "{v}");
     assert_eq!(v["usage"]["total_tokens"], 2);
     assert!(h.sink.events().is_empty());
+}
+
+/// Byte slices of valid SSE text may cut a UTF-8 sequence; the test bodies
+/// are ASCII, so this is lossless.
+fn unsafe_free_utf8(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
 }
