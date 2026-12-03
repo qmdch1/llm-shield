@@ -51,7 +51,7 @@ async fn chat(State(sc): State<Arc<Script>>, Json(body): Json<Value>) -> Respons
         let slice = *sc.slice.lock().unwrap();
         if slice > 0 {
             let all: Vec<u8> = events.concat().into_bytes();
-            events = all.chunks(slice).map(|c| unsafe_free_utf8(c)).collect();
+            events = all.chunks(slice).map(lossy_utf8).collect();
         }
         let stream = futures::StreamExt::then(futures::stream::iter(events), move |e| async move {
             if delay > 0 {
@@ -720,6 +720,6 @@ async fn non_stream_benign_tool_call_unchanged_and_unknown_fields_dropped() {
 
 /// Byte slices of valid SSE text may cut a UTF-8 sequence; the test bodies
 /// are ASCII, so this is lossless.
-fn unsafe_free_utf8(b: &[u8]) -> String {
+fn lossy_utf8(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
