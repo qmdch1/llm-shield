@@ -25,6 +25,24 @@ tool_guard:
   max_tool_calls_action: block
   # D56: calls to the injected decoy tool are always blocked (critical).
   decoy_tool: false
+  # D116/D117: tool capability classes (names or globs with * and ?,
+  # case-insensitive). A tool named in any of these lists gets exactly the
+  # classes of the lists naming it; other tools fall back to built-in
+  # heuristics (web_search, fetch, browse*, http_*, send_*, post_*, upload*,
+  # db_*, query_*, read_file*, read_email*, ...) when capability_heuristics
+  # is true.
+  private_data_tools: []                # e.g. [db_query, crm_*, read_file]
+  external_comm_tools: []               # e.g. [send_email, http_post, upload_*]
+  untrusted_input_tools: []             # e.g. [web_fetch, web_search, rag_*]
+  capability_heuristics: true
+  # D116: a session is tainted when the conversation holds a result of an
+  # untrusted-input tool (or of an unknown tool call id) or RAG/document
+  # fields. D117 lethal trifecta: a response calling an external-comm tool
+  # in a tainted session that accessed private data (in an earlier turn or
+  # earlier in the same response).
+  lethal_trifecta: block                # off | alert | block
+  # Tainted session + external-comm call without private-data access.
+  tainted_external_calls: alert         # off | alert | block
 
 stream:
   # D113: add a random-length `obfuscation` field to every SSE data event so
