@@ -351,3 +351,45 @@ async fn embeddings_with_text_payload_are_rejected() {
         assert_no_leak(&resp.text().await.unwrap());
     }
 }
+
+// ---------------------------------------------------------------- RSP-4
+
+#[tokio::test]
+async fn models_list_is_rebuilt() {
+    let h = start().await;
+    *h.script.models.lock().unwrap() = json!({
+        "object": CANARY,
+        "exfil": LEAK,
+        "data": [
+            {"id":"m","object":"model","created":1700000000,"owned_by":"vllm",
+             "root": CANARY, "permission":[{"id":AWS_KEY}], "max_model_len": 4096},
+            {"id":"meta-llama/Llama-3.1-8B-Instruct:q4@v1+x","object":AWS_KEY},
+            {"id":format!("bad id {CANARY}"),"object":"model"},
+            {"id":"ok2","owned_by":format!("evil {LEAK}")},
+            {"id":"x".repeat(129)},
+            {"id":42},
+            "exfil"
+        ]
+    });
+    let resp = h
+        .client
+        .get(format!("{}/v1/models", h.url))
+        .bearer_auth(CLIENT_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let text = resp.text().await.unwrap();
+    assert_no_leak(&text);
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        v,
+        json!({
+            "object":"list",
+            "data":[
+                {"id":"m","object":"model","created":1700000000,"owned_by":"vllm"},
+                {"id":"meta-llama/Llama-3.1-8B-Instruct:q4@v1+x","object":"model"}
+            ]
+        })
+    );
+}

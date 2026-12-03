@@ -558,6 +558,47 @@ pub(crate) fn rebuild_embeddings(v: &Value, model: Option<&str>) -> Option<Value
     Some(Value::Object(out))
 }
 
+/// Model id / owner charset of a rebuilt `/v1/models` entry.
+fn valid_model_token(s: &str) -> bool {
+    (1..=128).contains(&s.len())
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'+' | b'-')
+        })
+}
+
+/// Rebuilds a `/v1/models` list (RSP-4): `{object:"list", data}` with
+/// entries `{id, object:"model", created, owned_by}`. Entries whose `id` (or
+/// a present `owned_by`) is outside `[A-Za-z0-9._:/@+-]{1,128}` are dropped.
+/// `None` when the body is not a list object.
+pub(crate) fn rebuild_models(v: &Value) -> Option<Value> {
+    let data = v.as_object()?.get("data")?.as_array()?;
+    let entries = data
+        .iter()
+        .filter_map(|m| {
+            let m = m.as_object()?;
+            let id = m.get("id")?.as_str().filter(|s| valid_model_token(s))?;
+            let mut e = Map::new();
+            e.insert("id".into(), Value::from(id));
+            e.insert("object".into(), Value::from("model"));
+            if let Some(c) = m.get("created").and_then(Value::as_u64) {
+                e.insert("created".into(), Value::from(c));
+            }
+            match m.get("owned_by") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(o)) if valid_model_token(o) => {
+                    e.insert("owned_by".into(), Value::from(o.as_str()));
+                }
+                Some(_) => return None,
+            }
+            Some(Value::Object(e))
+        })
+        .collect();
+    let mut out = Map::new();
+    out.insert("object".into(), Value::from("list"));
+    out.insert("data".into(), Value::Array(entries));
+    Some(Value::Object(out))
+}
+
 /// Drops non-allowlisted choice fields and normalizes scalar ones.
 pub(crate) fn sanitize_choice(
     c: &mut Map<String, Value>,
