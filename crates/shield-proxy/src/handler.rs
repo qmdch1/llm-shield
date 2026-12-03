@@ -1106,8 +1106,11 @@ async fn forward_models(
         return Err(upstream_error(resp).await);
     }
     let bytes = read_limited(resp).await?;
-    let mut v: Value =
+    let v: Value =
         serde_json::from_slice(&bytes).map_err(|_| ApiError::upstream(StatusCode::BAD_GATEWAY))?;
+    // Only allowlisted fields of each entry reach the client (RSP-4).
+    let mut v = crate::response::rebuild_models(&v)
+        .ok_or_else(|| ApiError::upstream(StatusCode::BAD_GATEWAY))?;
     if let Some(k) = key.filter(|k| !k.allows_all_models()) {
         if let Some(data) = v.get_mut("data").and_then(Value::as_array_mut) {
             data.retain(|m| {
@@ -1220,8 +1223,23 @@ async fn forward_generation(
             .unwrap_or_else(|| held.input_tokens.saturating_add(estimate_output_tokens(&v)));
         r.settle(actual);
     }
-    if endpoint.generates_text() {
-        inspect_json_response(state, endpoint, &ctx, &mut v).await;
+    if endpoint == Endpoint::Embeddings {
+        // Rebuilt from the allowlist: no upstream free text (RSP-3).
+        match crate::response::rebuild_embeddings(&v, ctx.model.as_deref()) {
+            Some(rebuilt) => v = rebuilt,
+            None => {
+                drop(held);
+                return Err(ApiError::upstream(StatusCode::BAD_GATEWAY));
+            }
+        }
+    }
+    if endpoint.generates_text()
+        && inspect_json_response(state, endpoint, &ctx, &mut v)
+            .await
+            .is_err()
+    {
+        drop(held);
+        return Err(ApiError::upstream(StatusCode::BAD_GATEWAY));
     }
     drop(held);
     Ok(json_response(StatusCode::OK, &v))

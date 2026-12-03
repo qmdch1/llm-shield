@@ -386,29 +386,217 @@ fn retain_keys(m: &mut Map<String, Value>, allowed: &[&str]) {
     m.retain(|k, _| allowed.contains(&k.as_str()));
 }
 
-/// Keeps only numeric leaves (and objects of them) in `usage`.
-fn sanitize_numeric(v: &mut Value) -> bool {
-    match v {
-        Value::Number(_) | Value::Null => true,
-        Value::Object(m) => {
-            m.retain(|_, x| sanitize_numeric(x));
-            true
+/// Shield-owned metadata of one response (RSP-2): the upstream `id`,
+/// `object`, `created` and `model` are free text a compromised model server
+/// could use as a side channel, so they are replaced. The id is stable for
+/// the whole response (every chunk of a stream carries the same one).
+#[derive(Debug, Clone)]
+pub(crate) struct ResponseMeta {
+    id: String,
+    object: &'static str,
+    created: i64,
+    model: Option<String>,
+}
+
+impl ResponseMeta {
+    pub fn new(endpoint: Endpoint, stream: bool, ctx: &InspectCtx) -> Self {
+        let (prefix, object) = match (endpoint, stream) {
+            (Endpoint::Completions, _) => ("cmpl", "text_completion"),
+            (_, true) => ("chatcmpl", "chat.completion.chunk"),
+            (_, false) => ("chatcmpl", "chat.completion"),
+        };
+        Self {
+            id: format!("{prefix}-{}", ctx.request_id.simple()),
+            object,
+            created: chrono::Utc::now().timestamp(),
+            model: ctx.model.clone(),
         }
-        _ => false,
+    }
+
+    /// Writes the Shield-owned fields into a top-level object.
+    pub fn apply(&self, obj: &mut Map<String, Value>) {
+        obj.insert("id".into(), Value::from(self.id.as_str()));
+        obj.insert("object".into(), Value::from(self.object));
+        obj.insert("created".into(), Value::from(self.created));
+        match &self.model {
+            Some(m) => {
+                obj.insert("model".into(), Value::from(m.as_str()));
+            }
+            None => {
+                obj.remove("model");
+            }
+        }
     }
 }
 
-/// Drops non-allowlisted top-level fields of a completion or chunk.
-pub(crate) fn sanitize_top_level(obj: &mut Map<String, Value>) {
-    retain_keys(obj, TOP_LEVEL_KEYS);
-    if let Some(u) = obj.get_mut("usage") {
-        if !sanitize_numeric(u) {
-            obj.remove("usage");
+const SERVICE_TIERS: &[&str] = &["auto", "default", "flex", "scale", "priority"];
+const USAGE_KEYS: &[&str] = &["prompt_tokens", "completion_tokens", "total_tokens"];
+const USAGE_DETAIL_KEYS: &[(&str, &[&str])] = &[
+    ("prompt_tokens_details", &["cached_tokens", "audio_tokens"]),
+    (
+        "completion_tokens_details",
+        &[
+            "reasoning_tokens",
+            "audio_tokens",
+            "accepted_prediction_tokens",
+            "rejected_prediction_tokens",
+        ],
+    ),
+];
+
+/// `fp_` followed by 1..=32 lowercase hex digits.
+fn valid_fingerprint(s: &str) -> bool {
+    s.strip_prefix("fp_").is_some_and(|h| {
+        (1..=32).contains(&h.len()) && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+fn pick_counts(src: &Map<String, Value>, keys: &[&str]) -> Map<String, Value> {
+    keys.iter()
+        .filter_map(|k| {
+            src.get(*k)
+                .and_then(Value::as_u64)
+                .map(|n| (k.to_string(), n.into()))
+        })
+        .collect()
+}
+
+/// Rebuilds `usage` from the known non-negative integer counters only, so
+/// neither unknown key names nor non-numeric values reach the client.
+pub(crate) fn rebuild_usage(v: &Value) -> Option<Value> {
+    let src = v.as_object()?;
+    let mut out = pick_counts(src, USAGE_KEYS);
+    for (name, keys) in USAGE_DETAIL_KEYS {
+        if let Some(Value::Object(d)) = src.get(*name) {
+            let d = pick_counts(d, keys);
+            if !d.is_empty() {
+                out.insert(name.to_string(), Value::Object(d));
+            }
         }
+    }
+    Some(Value::Object(out))
+}
+
+/// Rebuilds the top-level fields of a completion or chunk: Shield-owned
+/// `id`/`object`/`created`/`model`, enum-checked `system_fingerprint` and
+/// `service_tier`, numeric-only `usage`; everything else but `choices` is
+/// dropped.
+pub(crate) fn sanitize_top_level(obj: &mut Map<String, Value>, meta: &ResponseMeta) {
+    retain_keys(obj, TOP_LEVEL_KEYS);
+    meta.apply(obj);
+    if !obj
+        .get("system_fingerprint")
+        .and_then(Value::as_str)
+        .is_some_and(valid_fingerprint)
+    {
+        obj.remove("system_fingerprint");
+    }
+    if !obj
+        .get("service_tier")
+        .and_then(Value::as_str)
+        .is_some_and(|t| SERVICE_TIERS.contains(&t))
+    {
+        obj.remove("service_tier");
+    }
+    match obj.get("usage") {
+        None | Some(Value::Null) => {}
+        Some(u) => match rebuild_usage(u) {
+            Some(u) => {
+                obj.insert("usage".into(), u);
+            }
+            None => {
+                obj.remove("usage");
+            }
+        },
     }
     if !obj.get("choices").is_none_or(Value::is_array) {
         obj.remove("choices");
     }
+}
+
+// ------------------------------------------------------------- embeddings / models
+
+/// Rebuilds an embeddings response from the allowlist (RSP-3): `object`,
+/// `data[].{object,index,embedding}` where `embedding` is a number array or
+/// a base64 string, Shield-owned `model` and numeric `usage`. `None` when
+/// the body does not have that shape (the caller answers 502).
+pub(crate) fn rebuild_embeddings(v: &Value, model: Option<&str>) -> Option<Value> {
+    let src = v.as_object()?;
+    let data = src.get("data")?.as_array()?;
+    let mut out_data = Vec::with_capacity(data.len());
+    for (pos, item) in data.iter().enumerate() {
+        let item = item.as_object()?;
+        let embedding = match item.get("embedding")? {
+            Value::Array(xs) if xs.iter().all(Value::is_number) => Value::Array(xs.clone()),
+            Value::String(b)
+                if b.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'=')) =>
+            {
+                Value::String(b.clone())
+            }
+            _ => return None,
+        };
+        let index = match item.get("index") {
+            None => pos as u64,
+            Some(i) => i.as_u64()?,
+        };
+        let mut e = Map::new();
+        e.insert("object".into(), Value::from("embedding"));
+        e.insert("index".into(), Value::from(index));
+        e.insert("embedding".into(), embedding);
+        out_data.push(Value::Object(e));
+    }
+    let mut out = Map::new();
+    out.insert("object".into(), Value::from("list"));
+    out.insert("data".into(), Value::Array(out_data));
+    if let Some(m) = model {
+        out.insert("model".into(), Value::from(m));
+    }
+    if let Some(u) = src.get("usage").and_then(rebuild_usage) {
+        out.insert("usage".into(), u);
+    }
+    Some(Value::Object(out))
+}
+
+/// Model id / owner charset of a rebuilt `/v1/models` entry.
+fn valid_model_token(s: &str) -> bool {
+    (1..=128).contains(&s.len())
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'+' | b'-')
+        })
+}
+
+/// Rebuilds a `/v1/models` list (RSP-4): `{object:"list", data}` with
+/// entries `{id, object:"model", created, owned_by}`. Entries whose `id` (or
+/// a present `owned_by`) is outside `[A-Za-z0-9._:/@+-]{1,128}` are dropped.
+/// `None` when the body is not a list object.
+pub(crate) fn rebuild_models(v: &Value) -> Option<Value> {
+    let data = v.as_object()?.get("data")?.as_array()?;
+    let entries = data
+        .iter()
+        .filter_map(|m| {
+            let m = m.as_object()?;
+            let id = m.get("id")?.as_str().filter(|s| valid_model_token(s))?;
+            let mut e = Map::new();
+            e.insert("id".into(), Value::from(id));
+            e.insert("object".into(), Value::from("model"));
+            if let Some(c) = m.get("created").and_then(Value::as_u64) {
+                e.insert("created".into(), Value::from(c));
+            }
+            match m.get("owned_by") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(o)) if valid_model_token(o) => {
+                    e.insert("owned_by".into(), Value::from(o.as_str()));
+                }
+                Some(_) => return None,
+            }
+            Some(Value::Object(e))
+        })
+        .collect();
+    let mut out = Map::new();
+    out.insert("object".into(), Value::from("list"));
+    out.insert("data".into(), Value::Array(entries));
+    Some(Value::Object(out))
 }
 
 /// Drops non-allowlisted choice fields and normalizes scalar ones.
@@ -513,6 +701,17 @@ fn sanitize_function(f: &mut Map<String, Value>) {
             f.insert("arguments".into(), Value::String(s));
         }
     }
+}
+
+/// Whether any response-side inspection runs (inspectors, moderators, tool
+/// guard or loop breaker). When it does, a generation body that is not a
+/// completion object is refused instead of forwarded uninspected.
+pub(crate) fn inspection_active(state: &AppState) -> bool {
+    let cfg = state.config();
+    !state.registry().response_inspectors.is_empty()
+        || !state.registry().response_moderators.is_empty()
+        || cfg.tool_guard.enabled
+        || cfg.stream.loop_breaker.action != shield_config::GuardAction::Off
 }
 
 /// Whether `logprobs` must be removed from responses (see module docs).
@@ -661,13 +860,20 @@ fn block_choice(endpoint: Endpoint, c: &mut Map<String, Value>) {
     c.insert("finish_reason".into(), Value::from("content_filter"));
 }
 
-/// Inspects a non-streaming completion body in place.
+/// The upstream body is not a completion object and must not be forwarded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Malformed;
+
+/// Inspects a non-streaming completion body in place. Fails when inspection
+/// is active and the body is not an object with a `choices` array: such a
+/// body carries nothing the inspectors would look at, so forwarding it would
+/// bypass them (RSP-1).
 pub(crate) async fn inspect_json_response(
     state: &AppState,
     endpoint: Endpoint,
     ctx: &InspectCtx,
     body: &mut Value,
-) {
+) -> Result<(), Malformed> {
     let drop_lp = drop_logprobs(state);
     let factories = &state.registry().response_inspectors;
     let ctx = ctx.with_stage(Stage::ResponseFinal);
@@ -676,13 +882,28 @@ pub(crate) async fn inspect_json_response(
     let mut tracker = ResponseTracker::default();
     let mut redacted = false;
 
-    let Some(obj) = body.as_object_mut() else {
-        return;
-    };
-    sanitize_top_level(obj);
-    let Some(choices) = obj.get_mut("choices").and_then(Value::as_array_mut) else {
-        return;
-    };
+    let well_formed = body
+        .as_object()
+        .is_some_and(|o| o.get("choices").is_some_and(Value::is_array));
+    if !well_formed {
+        if !inspection_active(state) {
+            if let Some(obj) = body.as_object_mut() {
+                sanitize_top_level(obj, &ResponseMeta::new(endpoint, false, &ctx));
+            }
+            return Ok(());
+        }
+        protocol_finding(&mut tracker, "response_malformed_body");
+        if let Some(ev) = tracker.take_event(&ctx, false) {
+            state.registry().publish(&ev).await;
+        }
+        return Err(Malformed);
+    }
+    let obj = body.as_object_mut().expect("checked above");
+    sanitize_top_level(obj, &ResponseMeta::new(endpoint, false, &ctx));
+    let choices = obj
+        .get_mut("choices")
+        .and_then(Value::as_array_mut)
+        .expect("checked above");
     choices.retain(Value::is_object);
     // (position, index, moderated text) of choices that were not blocked.
     let mut to_moderate: Vec<(usize, u64, String)> = Vec::new();
@@ -762,4 +983,5 @@ pub(crate) async fn inspect_json_response(
     if let Some(ev) = tracker.take_event(&ctx, redacted) {
         state.registry().publish(&ev).await;
     }
+    Ok(())
 }
