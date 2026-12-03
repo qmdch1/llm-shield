@@ -7,11 +7,13 @@
 //! replaced) so the common settings never require opening the file.
 
 use std::fs;
-use std::net::{SocketAddr, TcpStream};
+use std::io::IsTerminal as _;
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context};
+use ipnet::IpNet;
 use serde_yaml::{Mapping, Value};
 use shield_config::{Config, DlpAction, InboundAction, Mode, NotifyFormat};
 use shield_core::Severity;
@@ -58,6 +60,15 @@ pub struct StartArgs {
     /// Override the probed endpoints as `kind:port,...` (for tests).
     #[arg(long, hide = true, value_delimiter = ',')]
     pub detect_ports: Vec<String>,
+    /// Client-facing address (default 0.0.0.0:8443, LAN clients only;
+    /// 127.0.0.1:8443 = this machine only). Updates the config when given later.
+    #[arg(long)]
+    pub listen: Option<SocketAddr>,
+    /// Require a client API key: one is generated and saved to
+    /// secrets/client-api-key (mode 0600) next to the config; only its hash
+    /// is stored in the config.
+    #[arg(long)]
+    pub require_key: bool,
 }
 
 /// Common `--config` for set/unset/status/test.
@@ -100,6 +111,8 @@ pub enum SetCmd {
     Output { value: OutputSetting },
     /// enforce | shadow (record only, never block anything).
     Mode { value: ModeSetting },
+    /// Allow clients from a network (CIDR or IP) in addition to the listed ones.
+    Allow { cidr: String },
 }
 
 #[derive(Debug, clap::Args)]
@@ -118,6 +131,8 @@ pub struct UnsetArgs {
 pub enum UnsetCmd {
     /// Remove a webhook alert target (`all` removes every target).
     Alert { url: String },
+    /// Remove an allowed client network (`all` removes the list: every address may connect).
+    Allow { cidr: String },
 }
 
 #[derive(Debug, clap::Args)]
@@ -174,6 +189,16 @@ fn key(k: &str) -> Value {
     Value::String(k.into())
 }
 
+/// Parses `10.0.0.0/8` or a bare IP (`203.0.113.7` -> `/32`).
+fn parse_net(s: &str) -> anyhow::Result<IpNet> {
+    s.parse::<IpNet>()
+        .or_else(|_| s.parse::<IpAddr>().map(IpNet::from))
+        .map(|n| n.trunc())
+        .map_err(|_| {
+            anyhow::anyhow!("{s:?} is not an IP address or CIDR (e.g. 10.0.0.0/8, 203.0.113.7)")
+        })
+}
+
 impl ConfigDoc {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let text = fs::read_to_string(path).with_context(|| {
@@ -220,6 +245,18 @@ impl ConfigDoc {
         self.map_mut(path).insert(key(field), v);
     }
 
+    /// `inbound.ip_allow`, created as an empty list if missing.
+    fn ip_allow_mut(&mut self) -> &mut Vec<Value> {
+        let inbound = self.map_mut(&["inbound"]);
+        let v = inbound
+            .entry(key("ip_allow"))
+            .or_insert_with(|| Value::Sequence(Vec::new()));
+        if !v.is_sequence() {
+            *v = Value::Sequence(Vec::new());
+        }
+        v.as_sequence_mut().expect("sequence")
+    }
+
     fn targets_mut(&mut self) -> &mut Vec<Value> {
         let notify = self.map_mut(&["notify"]);
         let t = notify
@@ -246,32 +283,9 @@ impl ConfigDoc {
                 self.path.display()
             )
         })?;
-        write_atomic(&self.path, &text)?;
+        init::write_private(&self.path, &text)?;
         Ok(cfg)
     }
-}
-
-fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "shield.yaml".into());
-    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
-    init::write_private(&tmp, text)?;
-    #[cfg(unix)]
-    if let Ok(meta) = fs::metadata(path) {
-        // Keep the owner (e.g. shield:shield when edited as root).
-        use std::os::unix::fs::MetadataExt;
-        let _ = std::os::unix::fs::chown(&tmp, Some(meta.uid()), Some(meta.gid()));
-    }
-    fs::rename(&tmp, path).with_context(|| {
-        let _ = fs::remove_file(&tmp);
-        format!("replacing {}", path.display())
-    })
 }
 
 // ------------------------------------------------------------ value mapping
@@ -384,15 +398,53 @@ pub fn set(args: SetArgs) -> anyhow::Result<()> {
         // First command on a fresh machine: create the config the same way
         // `shield start` would (auto-detecting the LLM unless this sets it).
         let upstream = match &args.what {
-            SetCmd::Upstream { url } => Some(url.trim_end_matches('/').to_string()),
+            SetCmd::Upstream { url } => Some(init::normalize_upstream(url)?),
             _ => None,
         };
-        create_config(&path, upstream, &[])?;
+        create_config(
+            &path,
+            &NewConfig {
+                upstream,
+                ..NewConfig::default()
+            },
+        )?;
     }
     let mut doc = ConfigDoc::open(&path)?;
     let msg = match args.what {
+        SetCmd::Allow { cidr } => {
+            let net = parse_net(&cidr)?;
+            let list = doc.ip_allow_mut();
+            let was_open = list.is_empty();
+            let present = list
+                .iter()
+                .any(|v| v.as_str().and_then(|s| parse_net(s).ok()) == Some(net));
+            if !present {
+                list.push(key(&net.to_string()));
+            }
+            let mut msg = format!(
+                "clients from {net} {}",
+                if present {
+                    "were already allowed"
+                } else {
+                    "are now allowed"
+                }
+            );
+            if was_open {
+                msg.push_str(
+                    " (the allow list was empty, i.e. every address could connect; now only \
+                     listed networks can)",
+                );
+            }
+            if !init::is_lan_net(&net) {
+                msg.push_str(&format!(
+                    ".\nwarning: {net} includes public addresses; without client auth anyone \
+                     there can use your LLM. Prefer a firewall/VPN, or `shield start --require-key`"
+                ));
+            }
+            msg
+        }
         SetCmd::Upstream { url } => {
-            let url = url.trim_end_matches('/').to_string();
+            let url = init::normalize_upstream(&url)?;
             doc.set(&["upstream"], "url", lit(&url));
             format!("upstream set to {url}")
         }
@@ -431,6 +483,7 @@ pub fn set(args: SetArgs) -> anyhow::Result<()> {
             secret,
             min_severity,
         } => {
+            init::check_url("alert", &url, false)?;
             vet_alert_url(&url)?;
             let mut entry = Mapping::new();
             entry.insert(key("url"), lit(&url));
@@ -494,6 +547,35 @@ pub fn unset(args: UnsetArgs) -> anyhow::Result<()> {
                 );
             }
             format!("removed {removed} alert target(s)")
+        }
+        UnsetCmd::Allow { cidr } => {
+            if cidr == "all" {
+                doc.map_mut(&["inbound"]).remove("ip_allow");
+                eprintln!(
+                    "warning: every client address may now connect. Unless a firewall or client \
+                     API keys (`shield start --require-key`) protect Shield, this is an open relay \
+                     to your LLM."
+                );
+                "removed the client allow list".to_string()
+            } else {
+                let net = parse_net(&cidr)?;
+                let list = doc.ip_allow_mut();
+                let before = list.len();
+                list.retain(|v| v.as_str().and_then(|s| parse_net(s).ok()) != Some(net));
+                if list.len() == before {
+                    bail!(
+                        "{net} is not in the allow list of {}; nothing changed",
+                        path.display()
+                    );
+                }
+                if list.is_empty() {
+                    bail!(
+                        "removing {net} would empty the allow list, which lets EVERY address \
+                         connect; nothing changed. If that is intended: shield unset allow all"
+                    );
+                }
+                format!("clients from {net} are no longer allowed")
+            }
         }
     };
     doc.save()?;
@@ -612,7 +694,7 @@ pub fn status(args: ConfigArg) -> anyhow::Result<()> {
             };
             row(
                 if i == 0 { "alerts" } else { "" },
-                format!("{}{extra}", t.url),
+                format!("{}{extra}", init::redact_url(&t.url)),
             );
         }
     }
@@ -659,7 +741,7 @@ pub fn test(args: TestArgs) -> anyhow::Result<i32> {
         if r.ok {
             println!(
                 "OK    {} (HTTP {})",
-                t.url,
+                init::redact_url(&t.url),
                 r.http_status.unwrap_or_default()
             );
         } else {
@@ -667,53 +749,131 @@ pub fn test(args: TestArgs) -> anyhow::Result<i32> {
             let why = r
                 .error
                 .unwrap_or_else(|| format!("HTTP {}", r.http_status.unwrap_or_default()));
-            println!("FAIL  {}: {why}", t.url);
+            println!("FAIL  {}: {why}", init::redact_url(&t.url));
         }
     }
     Ok(i32::from(failed > 0))
 }
 
 /// `shield start`: creates the config on first run, applies `--upstream`,
-/// and returns the config to serve (None with `--no-run`).
+/// `--listen` and `--require-key`, and returns the config to serve (None
+/// with `--no-run`).
 pub fn start(args: StartArgs) -> anyhow::Result<Option<(PathBuf, Config)>> {
     let path = resolve_config_path(args.config.as_deref());
     let upstream = args
         .upstream
         .as_deref()
-        .map(|u| u.trim_end_matches('/').to_string());
+        .map(init::normalize_upstream)
+        .transpose()?;
     if path.exists() {
+        let current = Config::load(&path).ok();
+        let mut doc = ConfigDoc::open(&path)?;
+        let mut changes = Vec::new();
         if let Some(u) = &upstream {
-            let mut doc = ConfigDoc::open(&path)?;
-            let current = Config::load(&path).ok().map(|c| c.upstream.url);
-            if current.as_deref() != Some(u.as_str()) {
+            if current.as_ref().map(|c| c.upstream.url.as_str()) != Some(u.as_str()) {
                 doc.set(&["upstream"], "url", lit(u));
-                doc.save()?;
-                println!("upstream set to {u} in {}", path.display());
+                changes.push(format!("upstream set to {u}"));
             }
         }
+        if let Some(l) = args.listen {
+            if current.as_ref().map(|c| c.listen.api) != Some(l) {
+                doc.set(&["listen"], "api", key(&l.to_string()));
+                changes.push(format!("listen set to {l}"));
+            }
+        }
+        let mut new_key = None;
+        if args.require_key && !current.as_ref().is_some_and(|c| c.auth.required) {
+            let (k, file) = new_client_key(&path)?;
+            let mut entry = Mapping::new();
+            entry.insert(key("id"), key("default"));
+            entry.insert(key("sha256"), key(&shield_proxy::hash_key(&k)));
+            doc.set(&["auth"], "required", Value::Bool(true));
+            doc.set(
+                &["auth"],
+                "keys",
+                Value::Sequence(vec![Value::Mapping(entry)]),
+            );
+            changes.push("client API key required".into());
+            new_key = Some((k, file));
+        }
+        if let Some((k, file)) = &new_key {
+            // Key file first: the config never requires a key nobody has.
+            init::write_private(file, &format!("{k}\n"))?;
+        }
+        if !changes.is_empty() {
+            doc.save()?;
+            println!("{} in {}", changes.join(", "), path.display());
+        }
+        if let Some((_, file)) = new_key {
+            println!("Client API key saved to {} (mode 0600).", file.display());
+        }
     } else {
-        create_config(&path, upstream, &args.detect_ports)?;
+        create_config(
+            &path,
+            &NewConfig {
+                upstream,
+                detect_ports: args.detect_ports.clone(),
+                listen: args.listen,
+                require_key: args.require_key,
+            },
+        )?;
     }
     let cfg = load(&path)?;
+    let exposure = crate::doctor::check_exposure(&cfg);
+    if exposure.status == crate::doctor::Status::Fail {
+        eprintln!("warning: {}", exposure.message);
+    }
+    if init::is_root() && !args.no_run {
+        eprintln!(
+            "warning: running as root. For a long-running service use the systemd unit, which runs \
+             Shield as the unprivileged user `shield` (see deploy/systemd/shield.service)."
+        );
+    }
     if args.no_run {
         return Ok(None);
     }
     Ok(Some((path, cfg)))
 }
 
-fn create_config(
-    path: &Path,
+/// Options for a config created by `start` (or the first `set`).
+#[derive(Default)]
+struct NewConfig {
     upstream: Option<String>,
-    detect_ports: &[String],
-) -> anyhow::Result<()> {
+    detect_ports: Vec<String>,
+    listen: Option<SocketAddr>,
+    require_key: bool,
+}
+
+/// Default client-facing address of `shield start`.
+pub const DEFAULT_LISTEN: &str = "0.0.0.0:8443";
+
+/// `secrets/` next to the config (created, mode 0700).
+fn secrets_dir(config_path: &Path) -> anyhow::Result<PathBuf> {
+    let base = std::path::absolute(config_path)?
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let secrets = base.join("secrets");
+    init::ensure_dir(&secrets, 0o700)?;
+    Ok(secrets)
+}
+
+/// A fresh client API key and the file it belongs in.
+fn new_client_key(config_path: &Path) -> anyhow::Result<(String, PathBuf)> {
+    Ok((
+        init::random_token("sk-shield-"),
+        secrets_dir(config_path)?.join("client-api-key"),
+    ))
+}
+
+fn create_config(path: &Path, opts: &NewConfig) -> anyhow::Result<()> {
     let root = init::is_root();
-    let upstream = match upstream {
-        Some(u) => u,
+    let upstream = match &opts.upstream {
+        Some(u) => u.clone(),
         None => {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            match rt.block_on(init::detect(detect_ports))? {
+            match rt.block_on(init::detect(&opts.detect_ports))? {
                 Some(d) => {
                     println!("Detected {} at {}", d.kind, d.url);
                     d.url
@@ -732,10 +892,21 @@ fn create_config(
     let config_path = std::path::absolute(path)?;
     let data_dir = std::path::absolute(init::default_data_dir(root))?;
     let canary_path = data_dir.join("canary.txt");
-    let listen: SocketAddr = "0.0.0.0:8443".parse()?;
+    let listen: SocketAddr = match opts.listen {
+        Some(l) => l,
+        None => DEFAULT_LISTEN.parse()?,
+    };
     let admin: SocketAddr = "127.0.0.1:9000".parse()?;
     let admin_token = init::random_token("shield-admin-");
     let admin_hash = shield_proxy::hash_key(&admin_token);
+    let admin_file = secrets_dir(&config_path)?.join("admin-token");
+    let client_key = if opts.require_key {
+        Some(new_client_key(&config_path)?)
+    } else {
+        None
+    };
+    let key_hash = client_key.as_ref().map(|(k, _)| shield_proxy::hash_key(k));
+    let ip_allow = init::default_ip_allow(listen);
     let yaml = init::render_config(&ConfigSpec {
         generator: "shield start",
         listen,
@@ -743,21 +914,30 @@ fn create_config(
         tls: None,
         upstream: &upstream,
         shadow: false,
-        client_key_hash: None,
+        client_key_hash: key_hash.as_deref(),
         admin_hash: &admin_hash,
         canary_path: &canary_path,
         data_dir: &data_dir,
         webhook: None,
+        ip_allow: &ip_allow,
     });
     Config::from_yaml_str(&yaml).map_err(|e| {
         anyhow::anyhow!("generated configuration is invalid (check --upstream): {e}")
     })?;
     init::ensure_dir(&data_dir, 0o700)?;
     init::write_private(&canary_path, &init::new_canary_file())?;
+    if let Some((k, file)) = &client_key {
+        init::write_private(file, &format!("{k}\n"))?;
+    }
+    init::write_private(&admin_file, &format!("{admin_token}\n"))?;
     init::write_private(&config_path, &yaml)?;
     Config::load(&config_path).context("written configuration failed to load")?;
 
-    let host = init::primary_ip().map_or_else(|| "<this-host>".to_string(), |ip| ip.to_string());
+    let host = if listen.ip().is_unspecified() {
+        init::primary_ip().map_or_else(|| "<this-host>".to_string(), |ip| ip.to_string())
+    } else {
+        listen.ip().to_string()
+    };
     println!(
         "Created {} (data: {})",
         config_path.display(),
@@ -767,7 +947,33 @@ fn create_config(
         "Clients: set base_url to http://{host}:{}/v1 (upstream: {upstream})",
         listen.port()
     );
-    println!("Admin token for http://{admin} (shown once; only its hash is stored): {admin_token}");
+    if listen.ip().is_loopback() {
+        println!("Access: this machine only (listening on {listen}).");
+    } else {
+        println!(
+            "Access: LAN only (loopback and private networks 10/8, 172.16/12, 192.168/16, \
+             100.64/10, fc00::/7, fe80::/10). Allow another network: shield set allow <cidr>"
+        );
+    }
+    match &client_key {
+        Some((_, file)) => println!(
+            "Client API key required: saved to {} (mode 0600); clients send it as \
+             `Authorization: Bearer <key>`.",
+            file.display()
+        ),
+        None => println!(
+            "No client API key (client auth left to the network; add one: shield start --require-key)."
+        ),
+    }
+    println!(
+        "Admin token for http://{admin}: saved to {} (mode 0600; only its hash is in the config).",
+        admin_file.display()
+    );
+    // The value is shown on an interactive terminal only (never in service
+    // logs or redirected output).
+    if std::io::stdout().is_terminal() {
+        println!("  {admin_token}");
+    }
     Ok(())
 }
 

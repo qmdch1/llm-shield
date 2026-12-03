@@ -2329,6 +2329,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "ipnet",
  "mimalloc",
  "rand 0.9.5",
  "reqwest",
@@ -2346,9 +2347,11 @@ dependencies = [
  "shield-notify",
  "shield-policy",
  "shield-proxy",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]

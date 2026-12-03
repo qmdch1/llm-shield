@@ -104,7 +104,7 @@ fn mock(handler: impl Fn(&Req) -> (u16, String) + Send + Sync + 'static) -> u16 
 fn models_upstream() -> u16 {
     mock(|r| {
         if r.path == "/v1/models" {
-            (200, r#"{"data":[{"id":"m"}]}"#.into())
+            (200, r#"{"object":"list","data":[{"id":"m"}]}"#.into())
         } else {
             (404, "{}".into())
         }
@@ -131,8 +131,23 @@ fn init_generates_loadable_config_with_only_hashes() {
         String::from_utf8_lossy(&out.stderr)
     );
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    let key = v["client_api_key"].as_str().unwrap();
-    let admin = v["admin"]["token"].as_str().unwrap();
+    // Secret values are never in stdout, only in 0600 files.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let key_file = v["client_api_key_file"].as_str().unwrap();
+    let admin_file = v["admin"]["token_file"].as_str().unwrap();
+    let key = std::fs::read_to_string(key_file)
+        .unwrap()
+        .trim()
+        .to_string();
+    let admin = std::fs::read_to_string(admin_file)
+        .unwrap()
+        .trim()
+        .to_string();
+    assert!(
+        !stdout.contains(&key) && !stdout.contains(&admin),
+        "{stdout}"
+    );
+    let (key, admin) = (key.as_str(), admin.as_str());
     assert!(key.starts_with("sk-shield-") && key.len() == "sk-shield-".len() + 43);
     assert_eq!(v["upstream"]["url"], "http://127.0.0.1:11434");
     assert_eq!(v["mode"], "enforce");
@@ -257,6 +272,29 @@ fn init_print_writes_nothing() {
 }
 
 #[test]
+fn init_text_output_has_paths_not_secrets() {
+    let t = Tmp::new();
+    let out = shield(&[
+        "init",
+        "--upstream",
+        "http://127.0.0.1:8000",
+        "--out",
+        &t.s("shield.yaml"),
+        "--data-dir",
+        &t.s("data"),
+    ]);
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    let key = std::fs::read_to_string(t.path("secrets/client-api-key")).unwrap();
+    let admin = std::fs::read_to_string(t.path("secrets/admin-token")).unwrap();
+    assert!(
+        !text.contains(key.trim()) && !text.contains(admin.trim()),
+        "{text}"
+    );
+    assert!(text.contains("secrets/client-api-key"), "{text}");
+}
+
+#[test]
 fn init_requires_upstream_or_detect() {
     assert!(!shield(&["init"]).status.success());
 }
@@ -298,6 +336,54 @@ fn detect_finds_mock_ollama_then_vllm() {
 }
 
 #[test]
+fn detect_refuses_to_choose_between_several_servers() {
+    let ollama = mock(|r| match r.path.as_str() {
+        "/api/version" => (200, r#"{"version":"0.5.1"}"#.into()),
+        _ => (404, "{}".into()),
+    });
+    let vllm = models_upstream();
+    let t = Tmp::new();
+    let spec = format!("ollama:{ollama},vllm:{vllm}");
+    let out = shield(&[
+        "init",
+        "--detect",
+        "--detect-ports",
+        &spec,
+        "--out",
+        &t.s("shield.yaml"),
+        "--data-dir",
+        &t.s("data"),
+    ]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(&format!("127.0.0.1:{ollama}"))
+            && err.contains(&format!("127.0.0.1:{vllm}"))
+            && err.contains("--upstream"),
+        "{err}"
+    );
+    assert!(!t.path("shield.yaml").exists());
+}
+
+#[test]
+fn detect_ignores_servers_without_llm_markers() {
+    // Any 2xx (or the right key name in some other JSON) is not enough.
+    let web = mock(|_| (200, r#"{"status":"ok","data":"version"}"#.into()));
+    let t = Tmp::new();
+    let spec = format!("llama.cpp:{web},vllm:{web},ollama:{web},tgi:{web}");
+    let out = shield(&[
+        "init",
+        "--detect",
+        "--detect-ports",
+        &spec,
+        "--out",
+        &t.s("shield.yaml"),
+    ]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no LLM server detected"));
+}
+
+#[test]
 fn detect_fails_when_nothing_listens() {
     let t = Tmp::new();
     let out = shield(&[
@@ -332,7 +418,8 @@ fn init_with_upstream(t: &Tmp, upstream: &str) -> (String, String) {
         String::from_utf8_lossy(&out.stderr)
     );
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    (cfg, v["client_api_key"].as_str().unwrap().to_string())
+    let key = std::fs::read_to_string(v["client_api_key_file"].as_str().unwrap()).unwrap();
+    (cfg, key.trim().to_string())
 }
 
 fn doctor_json(args: &[&str]) -> (bool, serde_json::Value) {

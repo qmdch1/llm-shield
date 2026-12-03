@@ -79,10 +79,14 @@ fn start_creates_minimal_config() {
     let out = t.init();
     assert!(out.contains("base_url to http://"), "{out}");
     assert!(out.contains(":8443/v1"), "{out}");
-    let token = out
-        .split_whitespace()
-        .find(|w| w.starts_with("shield-admin-"))
-        .expect("admin token printed");
+    // Not a TTY: the admin token is only in secrets/admin-token (0600).
+    assert!(!out.contains("shield-admin-"), "{out}");
+    let token_file = t.0.join("secrets/admin-token");
+    assert!(out.contains(&*token_file.to_string_lossy()), "{out}");
+    let token = std::fs::read_to_string(&token_file).unwrap();
+    let token = token.trim();
+    #[cfg(unix)]
+    assert_eq!(mode(&token_file), 0o600);
     let text = t.text();
     assert!(!text.contains(token), "only the token hash is stored");
 
@@ -91,6 +95,25 @@ fn start_creates_minimal_config() {
     assert_eq!(cfg.listen.api.to_string(), "0.0.0.0:8443");
     assert_eq!(cfg.listen.admin.unwrap().to_string(), "127.0.0.1:9000");
     assert!(!cfg.auth.required);
+    // LAN only by default: not an open relay.
+    let allow: Vec<String> = cfg.inbound.ip_allow.iter().map(|n| n.to_string()).collect();
+    for net in [
+        "127.0.0.0/8",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "100.64.0.0/10",
+        "::1/128",
+        "fc00::/7",
+        "fe80::/10",
+    ] {
+        assert!(allow.contains(&net.to_string()), "{net}: {allow:?}");
+    }
+    assert_eq!(allow.len(), 8, "{allow:?}");
+    assert!(
+        out.contains("LAN only") && out.contains("shield set allow"),
+        "{out}"
+    );
     assert_eq!(cfg.mode, Mode::Enforce);
     assert_eq!(cfg.admin.tokens.len(), 1);
     assert_eq!(cfg.admin.tokens[0].sha256, shield_proxy::hash_key(token));
@@ -255,10 +278,7 @@ fn invalid_values_leave_file_untouched() {
     );
     let o = t.run(&["set", "upstream", "ftp://x"]);
     let err = String::from_utf8_lossy(&o.stderr);
-    assert!(
-        err.contains("upstream.url") && err.contains("unchanged"),
-        "{err}"
-    );
+    assert!(err.contains("upstream") && err.contains("http://"), "{err}");
 }
 
 #[test]
@@ -409,17 +429,23 @@ fn models_server() -> u16 {
 fn start_finds_llm_on_non_default_port() {
     let t = Tmp::new();
     let port = models_server();
-    let out = t.ok(&["start", "--no-run"]);
-    assert!(out.contains("Detected"), "{out}");
-    // Lowest OpenAI-compatible port wins; ours must at least be reachable
-    // through the generated config when it is the only one.
-    let cfg = t.load();
-    assert!(
-        cfg.upstream.url.starts_with("http://127.0.0.1:"),
-        "{}",
-        cfg.upstream.url
+    let o = t.run(&["start", "--no-run"]);
+    let (out, err) = (
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr),
     );
-    let _ = port;
+    if o.status.success() {
+        // Our server was the only LLM on this machine.
+        assert!(out.contains("Detected"), "{out}");
+        assert_eq!(t.load().upstream.url, format!("http://127.0.0.1:{port}"));
+    } else {
+        // Other LLM servers run on this machine: never pick one silently.
+        assert!(
+            err.contains("several LLM servers") && err.contains(&format!(":{port}")),
+            "{err}"
+        );
+        assert!(!t.cfg().exists());
+    }
 }
 
 #[test]
@@ -429,4 +455,208 @@ fn set_before_start_creates_config() {
     assert_eq!(t.load().upstream.url, "http://127.0.0.1:9");
     t.ok(&["set", "input", "alert"]);
     assert_eq!(t.load().inbound.action, InboundAction::Alert);
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_symlinks_and_world_writable_dirs() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    // config path is a dangling symlink planted by someone else: never
+    // written through.
+    let t = Tmp::new();
+    let victim = t.0.join("victim.txt");
+    symlink(&victim, t.cfg()).unwrap();
+    let o = t.run(&["start", "--upstream", "http://127.0.0.1:9", "--no-run"]);
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("symbolic link"), "{err}");
+    assert!(!victim.exists());
+
+    // data dir is a symlink.
+    let t = Tmp::new();
+    let elsewhere = t.0.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    symlink(&elsewhere, t.0.join("shield-data")).unwrap();
+    let o = t.run(&["start", "--upstream", "http://127.0.0.1:9", "--no-run"]);
+    assert!(!o.status.success());
+    assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none());
+
+    // set on an existing config: a symlinked config is refused, target kept.
+    let t = Tmp::new();
+    t.init();
+    let real = t.0.join("real.yaml");
+    std::fs::rename(t.cfg(), &real).unwrap();
+    symlink(&real, t.cfg()).unwrap();
+    let before = std::fs::read_to_string(&real).unwrap();
+    let o = t.run(&["set", "mode", "shadow"]);
+    assert!(!o.status.success());
+    assert_eq!(std::fs::read_to_string(&real).unwrap(), before);
+    assert!(std::fs::symlink_metadata(t.cfg())
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    // world-writable config directory.
+    let t = Tmp::new();
+    std::fs::set_permissions(&t.0, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let o = t.run(&["start", "--upstream", "http://127.0.0.1:9", "--no-run"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("writable by every user"));
+    assert!(!t.cfg().exists());
+}
+
+#[test]
+fn rewrites_leave_no_temp_files() {
+    let t = Tmp::new();
+    t.init();
+    t.ok(&["set", "mode", "shadow"]);
+    t.ok(&["set", "input", "alert"]);
+    let names: Vec<String> = std::fs::read_dir(&t.0)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(names.iter().all(|n| !n.contains(".tmp")), "{names:?}");
+}
+
+fn doctor_exposure(t: &Tmp) -> String {
+    let o = t.run(&["doctor", "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "exposure")
+        .map(|c| c["status"].as_str().unwrap().to_string())
+        .expect("exposure check")
+}
+
+#[test]
+fn allow_list_set_unset_and_doctor_exposure() {
+    let t = Tmp::new();
+    t.init();
+    assert_eq!(doctor_exposure(&t), "ok");
+
+    let out = t.ok(&["set", "allow", "198.51.100.7"]);
+    assert!(
+        out.contains("198.51.100.7/32") && out.contains("public"),
+        "{out}"
+    );
+    assert!(t
+        .load()
+        .inbound
+        .ip_allow
+        .iter()
+        .any(|n| n.to_string() == "198.51.100.7/32"));
+    assert_eq!(doctor_exposure(&t), "fail", "public range without auth");
+    // idempotent
+    t.ok(&["set", "allow", "198.51.100.7/32"]);
+    assert_eq!(t.load().inbound.ip_allow.len(), 9);
+    t.ok(&["unset", "allow", "198.51.100.7"]);
+    assert_eq!(t.load().inbound.ip_allow.len(), 8);
+    assert_eq!(doctor_exposure(&t), "ok");
+
+    let before = t.text();
+    for bad in [
+        &["set", "allow", "nope"][..],
+        &["unset", "allow", "203.0.113.0/24"],
+    ] {
+        assert!(!t.run(bad).status.success(), "{bad:?}");
+        assert_eq!(t.text(), before);
+    }
+
+    // removing entries one by one never silently opens the list
+    let nets: Vec<String> = t
+        .load()
+        .inbound
+        .ip_allow
+        .iter()
+        .map(|n| n.to_string())
+        .collect();
+    for n in &nets[..nets.len() - 1] {
+        t.ok(&["unset", "allow", n]);
+    }
+    let o = t.run(&["unset", "allow", &nets[nets.len() - 1]]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("unset allow all"));
+    assert_eq!(t.load().inbound.ip_allow.len(), 1);
+
+    let o = t.run(&["unset", "allow", "all"]);
+    assert!(o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("open relay"));
+    assert!(t.load().inbound.ip_allow.is_empty());
+    assert_eq!(doctor_exposure(&t), "fail", "open to every address");
+    // start warns about it every time
+    let o = t.run(&["start", "--no-run"]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("every client address"));
+}
+
+#[test]
+fn start_listen_loopback_and_require_key() {
+    let t = Tmp::new();
+    let out = t.ok(&[
+        "start",
+        "--upstream",
+        "http://127.0.0.1:9",
+        "--listen",
+        "127.0.0.1:8443",
+        "--no-run",
+    ]);
+    assert!(out.contains("this machine only"), "{out}");
+    let cfg = t.load();
+    assert_eq!(cfg.listen.api.to_string(), "127.0.0.1:8443");
+    assert!(cfg.inbound.ip_allow.is_empty());
+    assert_eq!(doctor_exposure(&t), "ok");
+
+    // --require-key on a new config
+    let t = Tmp::new();
+    let out = t.ok(&[
+        "start",
+        "--upstream",
+        "http://127.0.0.1:9",
+        "--require-key",
+        "--no-run",
+    ]);
+    let key_file = t.0.join("secrets/client-api-key");
+    assert!(out.contains(&*key_file.to_string_lossy()), "{out}");
+    let key = std::fs::read_to_string(&key_file)
+        .unwrap()
+        .trim()
+        .to_string();
+    assert!(key.starts_with("sk-shield-"));
+    assert!(!out.contains(&key), "key value not printed: {out}");
+    assert!(!t.text().contains(&key));
+    let cfg = t.load();
+    assert!(cfg.auth.required);
+    assert_eq!(cfg.auth.keys[0].sha256, Some(shield_proxy::hash_key(&key)));
+    #[cfg(unix)]
+    {
+        assert_eq!(mode(&key_file), 0o600);
+        assert_eq!(mode(&t.0.join("secrets")), 0o700);
+    }
+
+    // --require-key and --listen on an existing config
+    let t = Tmp::new();
+    t.init();
+    t.ok(&[
+        "start",
+        "--require-key",
+        "--listen",
+        "0.0.0.0:9443",
+        "--no-run",
+    ]);
+    let cfg = t.load();
+    assert!(cfg.auth.required && cfg.auth.keys.len() == 1);
+    assert_eq!(cfg.listen.api.port(), 9443);
+    let key = std::fs::read_to_string(t.0.join("secrets/client-api-key")).unwrap();
+    assert_eq!(
+        cfg.auth.keys[0].sha256,
+        Some(shield_proxy::hash_key(key.trim()))
+    );
+    // again: no rotation
+    t.ok(&["start", "--require-key", "--no-run"]);
+    assert_eq!(
+        std::fs::read_to_string(t.0.join("secrets/client-api-key")).unwrap(),
+        key
+    );
 }
