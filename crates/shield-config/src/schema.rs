@@ -727,6 +727,12 @@ pub struct RateLimitConfig {
     pub per_key_rpm: u32,
     #[serde(default = "d_ip_rpm")]
     pub per_ip_rpm: u32,
+    /// Per end user of a key (JWT / mTLS / signed user, bucket = key + user),
+    /// checked before the key's own bucket, which stays the ceiling for all
+    /// its users together. Default: half of `per_key_rpm` (at least 1), so
+    /// one user cannot exhaust the key for everybody else.
+    #[serde(default)]
+    pub per_user_rpm: Option<u32>,
     /// Burst size; defaults to the rpm value.
     #[serde(default)]
     pub burst: Option<u32>,
@@ -741,9 +747,17 @@ impl Default for RateLimitConfig {
         Self {
             per_key_rpm: d_key_rpm(),
             per_ip_rpm: d_ip_rpm(),
+            per_user_rpm: None,
             burst: None,
             ipv6_prefix: d_ipv6_prefix(),
         }
+    }
+}
+
+impl RateLimitConfig {
+    /// Effective per-user rate (see [`RateLimitConfig::per_user_rpm`]).
+    pub fn user_rpm(&self) -> u32 {
+        self.per_user_rpm.unwrap_or((self.per_key_rpm / 2).max(1))
     }
 }
 
@@ -766,6 +780,10 @@ fn d_ip_rpm() -> u32 {
 pub struct QuotaConfig {
     #[serde(default)]
     pub per_key_daily_tokens: Option<u64>,
+    /// Daily tokens per end user of a key (key + user), on top of the
+    /// key's quota. Off by default.
+    #[serde(default)]
+    pub per_user_daily_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

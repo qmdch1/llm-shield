@@ -183,6 +183,12 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
             ));
         }
     }
+    if ib.rate_limit.per_user_rpm == Some(0) {
+        e.push("inbound.rate_limit.per_user_rpm must be > 0".into());
+    }
+    if ib.quota.per_user_daily_tokens == Some(0) {
+        e.push("inbound.quota.per_user_daily_tokens must be > 0".into());
+    }
     if ib.quota.per_key_daily_tokens == Some(0) {
         e.push("inbound.quota.per_key_daily_tokens must be > 0".into());
     }

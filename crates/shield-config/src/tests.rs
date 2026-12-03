@@ -419,3 +419,25 @@ fn inbound_risk_defaults_and_validation() {
     let off = format!("{base}inbound: {{ risk: {{ enabled: false, max_principals: 0 }} }}\n");
     Config::from_yaml_str_with(&off, |_| None).unwrap();
 }
+
+#[test]
+fn per_user_rate_and_quota() {
+    let base =
+        "upstream: { url: 'http://127.0.0.1:1' }\nauth: { keys: [ { id: a, key: secret } ] }\n";
+    let cfg = Config::from_yaml_str_with(base, |_| None).unwrap();
+    assert_eq!(cfg.inbound.rate_limit.user_rpm(), 30, "half of per_key_rpm");
+    assert_eq!(cfg.inbound.quota.per_user_daily_tokens, None);
+    let y = format!("{base}inbound: {{ rate_limit: {{ per_key_rpm: 1, per_user_rpm: 5 }} }}\n");
+    let cfg = Config::from_yaml_str_with(&y, |_| None).unwrap();
+    assert_eq!(cfg.inbound.rate_limit.user_rpm(), 5);
+    let y = format!("{base}inbound: {{ rate_limit: {{ per_key_rpm: 1 }} }}\n");
+    let cfg = Config::from_yaml_str_with(&y, |_| None).unwrap();
+    assert_eq!(cfg.inbound.rate_limit.user_rpm(), 1);
+    for bad in [
+        "rate_limit: { per_user_rpm: 0 }",
+        "quota: { per_user_daily_tokens: 0 }",
+    ] {
+        let y = format!("{base}inbound: {{ {bad} }}\n");
+        assert!(Config::from_yaml_str_with(&y, |_| None).is_err(), "{bad}");
+    }
+}

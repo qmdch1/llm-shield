@@ -9,7 +9,7 @@
 //! 4. path/method allowlist (probe events)
 //! 5. API key / JWT auth
 //! 6. block list (key/user)
-//! 7. per-key rate limit
+//! 7. per-user (key + user) and per-key rate limits
 //! 8. body limits, strict JSON, validation, global concurrency (after the
 //!    body), RBAC
 //! 9. cumulative principal risk (D45), tool hygiene + inbound detectors,
@@ -58,6 +58,7 @@ const AGGREGATED_RULES: &[&str] = &[
     "ip_denied",
     "rate_limit_ip",
     "rate_limit_key",
+    "rate_limit_user",
     "inflight_per_client",
     "path_not_allowed",
     "admin_endpoint_probe",
@@ -474,7 +475,24 @@ async fn handle_inner(
         return Err(ApiError::blocked());
     }
 
-    // 7. Per-key rate limit.
+    // 7. Per-user rate limit (key + user), then the key's own ceiling.
+    if let Some(user) = &source.user_id {
+        if let Err(retry) = state
+            .inner
+            .limits
+            .check_user(source.key_id.as_deref(), user)
+        {
+            cx.transport_event(
+                Category::RateLimit,
+                "rate_limit_user",
+                Severity::Low,
+                "per-user rate limit",
+                false,
+            )
+            .await;
+            return Err(ApiError::rate_limited(retry));
+        }
+    }
     if let Some(k) = &key {
         if let Err(retry) = state.inner.limits.check_key(&k.id) {
             cx.transport_event(
@@ -857,31 +875,38 @@ async fn handle_inner(
         state.registry().publish(&ev).await;
     }
 
-    // 10. Token quota (D68/D69): input estimate + max_tokens x n must fit.
-    let reservation = match &key {
-        Some(k) => match k.daily_tokens.or(cfg.inbound.quota.per_key_daily_tokens) {
-            Some(limit) => {
-                let amount = prepared
-                    .input_tokens
-                    .saturating_add(prepared.max_output_tokens);
-                match state.inner.quota.reserve(&k.id, amount, limit) {
-                    Some(r) => Some(r),
-                    None => {
-                        cx.transport_event(
-                            Category::ResourceAbuse,
-                            "token_quota",
-                            Severity::Low,
-                            "daily token quota exceeded",
-                            false,
-                        )
-                        .await;
-                        return Err(ApiError::quota_exceeded());
-                    }
-                }
+    // 10. Token quota (D68/D69): input estimate + max_tokens x n must fit
+    // in the key's quota and, when configured, the user's (key + user).
+    let mut buckets = Vec::new();
+    if let Some(k) = &key {
+        if let Some(limit) = k.daily_tokens.or(cfg.inbound.quota.per_key_daily_tokens) {
+            buckets.push((k.id.clone(), limit));
+        }
+    }
+    if let (Some(user), Some(limit)) = (&source.user_id, cfg.inbound.quota.per_user_daily_tokens) {
+        let k = source.key_id.as_deref().unwrap_or("-");
+        buckets.push((format!("{k}|{user}"), limit));
+    }
+    let reservation = if buckets.is_empty() {
+        None
+    } else {
+        let amount = prepared
+            .input_tokens
+            .saturating_add(prepared.max_output_tokens);
+        match state.inner.quota.reserve_all(&buckets, amount) {
+            Some(r) => Some(r),
+            None => {
+                cx.transport_event(
+                    Category::ResourceAbuse,
+                    "token_quota",
+                    Severity::Low,
+                    "daily token quota exceeded",
+                    false,
+                )
+                .await;
+                return Err(ApiError::quota_exceeded());
             }
-            None => None,
-        },
-        None => None,
+        }
     };
 
     // 11. Forward.
