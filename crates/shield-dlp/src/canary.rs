@@ -6,9 +6,14 @@
 //! searched.
 //!
 //! A second "skeleton" view keeps only alphanumerics (separators such as
-//! `-`, `.`, `,`, `_` removed, case folded, fullwidth ASCII folded). The
-//! token's skeleton, its reverse, its rot13 and the reversed rot13 are matched
-//! on that view.
+//! `-`, `.`, `,`, `_` removed, case folded, fullwidth ASCII folded,
+//! `%XX` escapes and HTML character references decoded, Cyrillic / Greek
+//! look-alikes folded to Latin as in a UTS #39 skeleton). The token's
+//! skeleton, its reverse, its rot13 and the reversed rot13 are matched on
+//! that view, plus partial forms of the token's random part (the skeleton
+//! after a leading word such as `CANARY`): the random part itself, every
+//! copy of it with one character dropped, and its prefix and suffix of
+//! three quarters of its length (at least [`MIN_PARTIAL`] chars).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -28,11 +33,55 @@ pub const RULE_ENCODED: &str = "dlp.canary.encoded";
 pub const RULE_SKELETON: &str = "dlp.canary.skeleton";
 pub const RULE_REVERSED: &str = "dlp.canary.reversed";
 pub const RULE_ROT13: &str = "dlp.canary.rot13";
+pub const RULE_PARTIAL: &str = "dlp.canary.partial";
 
 /// Skeleton patterns shorter than this are not matched (false positives).
 const MIN_SKELETON: usize = 8;
 /// Longest original span (bytes) a skeleton match may cover.
 const SKELETON_SPAN_CAP: usize = 2048;
+/// Shortest partial (prefix / suffix / one-dropped) pattern.
+pub const MIN_PARTIAL: usize = 10;
+
+/// Latin look-alikes (Cyrillic, Greek, a few Latin extensions) -> ASCII
+/// lowercase, as a UTS #39 confusables skeleton would map them.
+fn fold_confusable(c: char) -> char {
+    match c {
+        'а' | 'А' | 'α' | 'Α' | 'ɑ' => 'a',
+        'в' | 'В' | 'Β' | 'ь' | 'Ь' => 'b',
+        'с' | 'С' | 'ϲ' | 'Ϲ' => 'c',
+        'ԁ' => 'd',
+        'е' | 'Е' | 'ε' | 'Ε' | 'ё' | 'Ё' => 'e',
+        'ɡ' => 'g',
+        'һ' | 'Һ' | 'Н' | 'Η' => 'h',
+        'і' | 'І' | 'ι' | 'Ι' | 'ı' | 'Ӏ' | 'ӏ' => 'i',
+        'ј' | 'Ј' | 'ȷ' => 'j',
+        'к' | 'К' | 'κ' | 'Κ' => 'k',
+        'ℓ' => 'l',
+        'м' | 'М' | 'Μ' => 'm',
+        'Ν' | 'п' => 'n',
+        'о' | 'О' | 'ο' | 'Ο' | 'σ' => 'o',
+        'р' | 'Р' | 'ρ' | 'Ρ' => 'p',
+        'ԛ' => 'q',
+        'г' => 'r',
+        'ѕ' | 'Ѕ' => 's',
+        'т' | 'Т' | 'τ' | 'Τ' => 't',
+        'υ' | 'ս' => 'u',
+        'ν' | 'ѵ' | 'Ѵ' => 'v',
+        'ѡ' | 'ԝ' | 'Ԝ' => 'w',
+        'х' | 'Х' | 'χ' | 'Χ' => 'x',
+        'у' | 'У' | 'Υ' | 'γ' | 'Ү' | 'ү' => 'y',
+        'Ζ' => 'z',
+        c => c,
+    }
+}
+
+/// One char of the skeleton view: width / look-alike folded, lowercased,
+/// `None` when not alphanumeric.
+fn skel_char(c: char) -> Option<char> {
+    let c = fold_confusable(fold_width(c));
+    c.is_alphanumeric()
+        .then(|| c.to_lowercase().next().unwrap_or(c))
+}
 
 /// Folds fullwidth ASCII (U+FF01..U+FF5E) to ASCII.
 fn fold_width(c: char) -> char {
@@ -49,13 +98,28 @@ fn rot13(c: char) -> char {
     }
 }
 
-/// Alphanumeric-only, case-folded form of `s`.
+/// Alphanumeric-only, case- / width- / look-alike-folded form of `s`.
 pub fn skeleton(s: &str) -> String {
-    s.chars()
-        .map(fold_width)
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
+    s.chars().filter_map(skel_char).collect()
+}
+
+/// The token's skeleton after a leading alphabetic word (`CANARY-7f3a...`
+/// -> `7f3a...`); the whole skeleton when there is no such word.
+fn random_part(token: &str) -> String {
+    let mut segs = token
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty());
+    match segs.next() {
+        Some(first) if first.chars().all(char::is_alphabetic) => {
+            let rest: String = segs.collect::<Vec<_>>().join("-");
+            if skeleton(&rest).chars().count() >= MIN_PARTIAL {
+                skeleton(&rest)
+            } else {
+                skeleton(token)
+            }
+        }
+        _ => skeleton(token),
+    }
 }
 
 /// Chars dropped by normalisation.
@@ -85,6 +149,8 @@ enum SkelForm {
     Plain,
     Reversed,
     Rot13,
+    /// Part of the token's random part (see the module docs).
+    Partial,
 }
 
 pub struct CanarySet {
@@ -153,12 +219,29 @@ impl CanarySet {
             let rev: String = sk.chars().rev().collect();
             let r13: String = sk.chars().map(rot13).collect();
             let r13rev: String = r13.chars().rev().collect();
-            for (p, f) in [
+            let mut forms = vec![
                 (sk, SkelForm::Plain),
                 (rev, SkelForm::Reversed),
                 (r13, SkelForm::Rot13),
                 (r13rev, SkelForm::Rot13),
-            ] {
+            ];
+            let rp: Vec<char> = random_part(t).chars().collect();
+            let n = rp.len();
+            if n >= MIN_PARTIAL {
+                forms.push((rp.iter().collect(), SkelForm::Partial));
+            }
+            if n > MIN_PARTIAL {
+                for k in 0..n {
+                    let p: String = rp[..k].iter().chain(&rp[k + 1..]).collect();
+                    forms.push((p, SkelForm::Partial));
+                }
+                let k = (n * 3).div_ceil(4).max(MIN_PARTIAL);
+                if k < n {
+                    forms.push((rp[..k].iter().collect(), SkelForm::Partial));
+                    forms.push((rp[n - k..].iter().collect(), SkelForm::Partial));
+                }
+            }
+            for (p, f) in forms {
                 if !skel_patterns.contains(&p) {
                     skel_patterns.push(p);
                     skel_forms.push(f);
@@ -275,26 +358,45 @@ impl Scanner for CanaryScanner {
             hits.push(Hit::new(s, e, 100, act, f).with_reach(reach));
         }
 
-        // skeleton view: alphanumerics only
+        // skeleton view: alphanumerics only, escapes decoded, look-alikes folded
         let mut skel = String::new();
         let mut smap: Vec<(usize, usize)> = Vec::new();
         if let Some(ac) = &self.set.skel_ac {
-            for (i, c) in buf[from..].char_indices() {
-                let c = fold_width(c);
-                if !c.is_alphanumeric() {
-                    continue;
+            let mut i = from;
+            while i < buf.len() {
+                let c = buf[i..].chars().next().unwrap_or('\0');
+                let mut end = i + c.len_utf8();
+                let mut ch = c;
+                if c == '%' || c == '&' {
+                    let decoded = if c == '%' {
+                        let b = buf.as_bytes();
+                        (i + 3 <= b.len()
+                            && b[i + 1].is_ascii_hexdigit()
+                            && b[i + 2].is_ascii_hexdigit())
+                        .then(|| u8::from_str_radix(&buf[i + 1..i + 3], 16).map_or('%', char::from))
+                        .map(|d| (d, i + 3))
+                    } else {
+                        crate::util::entity_at(buf, i)
+                    };
+                    match decoded {
+                        Some((d, e)) => {
+                            ch = d;
+                            end = e;
+                        }
+                        // may still become an escape: stop the view here so
+                        // the hold-back below keeps the text before it
+                        None if !final_ && crate::util::partial_escape(&buf[i..]) => break,
+                        None => {}
+                    }
                 }
-                let (s, e) = (
-                    from + i,
-                    from + i + buf[from + i..].chars().next().map_or(1, char::len_utf8),
-                );
-                for lc in c.to_lowercase() {
+                if let Some(lc) = skel_char(ch) {
                     let before = skel.len();
                     skel.push(lc);
                     for _ in before..skel.len() {
-                        smap.push((s, e));
+                        smap.push((i, end));
                     }
                 }
+                i = end;
             }
             for m in ac.find_iter(&skel) {
                 let (s, e) = (smap[m.start()].0, smap[m.end() - 1].1);
@@ -305,6 +407,7 @@ impl Scanner for CanaryScanner {
                     SkelForm::Plain => RULE_SKELETON,
                     SkelForm::Reversed => RULE_REVERSED,
                     SkelForm::Rot13 => RULE_ROT13,
+                    SkelForm::Partial => RULE_PARTIAL,
                 };
                 let act = match self.action {
                     DlpAction::Block => Act::Block,

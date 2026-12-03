@@ -108,72 +108,91 @@ fn named_entity(name: &str) -> Option<char> {
     })
 }
 
+/// The HTML character reference starting at byte `i` of `s` (which must
+/// be `&`): the decoded char and the end offset (after an optional `;`).
+pub fn entity_at(s: &str, i: usize) -> Option<(char, usize)> {
+    let b = s.as_bytes();
+    if b.get(i) != Some(&b'&') {
+        return None;
+    }
+    let mut j = i + 1;
+    let ch = if b.get(j) == Some(&b'#') {
+        j += 1;
+        let hex = matches!(b.get(j), Some(b'x' | b'X'));
+        if hex {
+            j += 1;
+        }
+        let st = j;
+        while j < b.len()
+            && j - st < 8
+            && (if hex {
+                b[j].is_ascii_hexdigit()
+            } else {
+                b[j].is_ascii_digit()
+            })
+        {
+            j += 1;
+        }
+        if j == st {
+            return None;
+        }
+        let v = u32::from_str_radix(&s[st..j], if hex { 16 } else { 10 }).unwrap_or(0);
+        char::from_u32(v)
+            .filter(|&c| c != '\0')
+            .unwrap_or('\u{FFFD}')
+    } else {
+        let st = j;
+        while j < b.len() && j - st < 10 && b[j].is_ascii_alphabetic() {
+            j += 1;
+        }
+        named_entity(&s[st..j])?
+    };
+    if b.get(j) == Some(&b';') {
+        j += 1;
+    }
+    Some((ch, j))
+}
+
+/// True when `tail` (the end of a buffer, starting at `&` or `%`) could
+/// still grow into a character reference / percent escape.
+pub fn partial_escape(tail: &str) -> bool {
+    let b = tail.as_bytes();
+    match b.first() {
+        Some(b'%') => b.len() < 3 && b[1..].iter().all(u8::is_ascii_hexdigit),
+        Some(b'&') => {
+            b.len() <= 12
+                && b[1..].iter().enumerate().all(|(k, c)| {
+                    c.is_ascii_alphanumeric()
+                        || (k == 0 && *c == b'#')
+                        || (k == 1 && (*c == b'x' || *c == b'X'))
+                })
+        }
+        _ => false,
+    }
+}
+
 /// Decodes HTML character references (`&#104;`, `&#x2F;`, `&colon;` ...,
 /// with or without the trailing `;`) once. Returns `None` when `s` has none.
 pub fn decode_entities(s: &str) -> Option<String> {
     if !s.contains('&') {
         return None;
     }
-    let b = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut last = 0;
-    let mut changed = false;
     let mut i = 0;
-    while i < b.len() {
-        if b[i] != b'&' {
-            i += 1;
-            continue;
-        }
-        let mut j = i + 1;
-        let ch = if b.get(j) == Some(&b'#') {
-            j += 1;
-            let hex = matches!(b.get(j), Some(b'x' | b'X'));
-            if hex {
-                j += 1;
-            }
-            let st = j;
-            while j < b.len()
-                && j - st < 8
-                && (if hex {
-                    b[j].is_ascii_hexdigit()
-                } else {
-                    b[j].is_ascii_digit()
-                })
-            {
-                j += 1;
-            }
-            if j == st {
-                None
-            } else {
-                let v = u32::from_str_radix(&s[st..j], if hex { 16 } else { 10 }).unwrap_or(0);
-                Some(
-                    char::from_u32(v)
-                        .filter(|&c| c != '\0')
-                        .unwrap_or('\u{FFFD}'),
-                )
-            }
-        } else {
-            let st = j;
-            while j < b.len() && j - st < 10 && b[j].is_ascii_alphabetic() {
-                j += 1;
-            }
-            named_entity(&s[st..j])
-        };
-        match ch {
-            Some(c) => {
-                if b.get(j) == Some(&b';') {
-                    j += 1;
-                }
-                out.push_str(&s[last..i]);
+    while let Some(k) = s[i..].find('&') {
+        let at = i + k;
+        match entity_at(s, at) {
+            Some((c, end)) => {
+                out.push_str(&s[last..at]);
                 out.push(c);
-                last = j;
-                i = j;
-                changed = true;
+                last = end;
+                i = end;
             }
-            None => i += 1,
+            None => i = at + 1,
         }
     }
-    if !changed {
+    if last == 0 {
         return None;
     }
     out.push_str(&s[last..]);

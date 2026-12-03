@@ -451,6 +451,51 @@ fn canary_skeleton_reversed_rot13() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// RSP-6: percent / entity escapes, look-alike letters and a dropped
+/// character no longer hide the token.
+#[test]
+fn canary_escaped_lookalike_and_partial_forms() {
+    let (f, dir) = canary("block");
+    let tok = "CANARY-7f3a9c21-zeta";
+    let mut forms = vec![
+        "CANARY%2D7f3a9c21%2Dzeta".to_string(),
+        "%43%41%4E%41%52%59%2D%37%66%33%61%39%63%32%31%2D%7A%65%74%61".to_string(),
+        "CANARY&#45;7f3a9c21&#45;zeta".to_string(),
+        "CANARY&#x2d;7f3a9c21&hyphen;zeta".to_string(),
+        "CАNАRY-7f3a9c21-zеta".to_string(), // Cyrillic А, а, е
+        "СANARY-7f3а9с21-zetа".to_string(),
+        "ϹΑΝΑRY-7f3α9c21-ζeta".replace('ζ', "z"),
+        "CANARY-7f3a9c21".to_string() + "-zet", // truncated
+        "token 7f3a9c21-zeta".to_string(),      // prefix word dropped
+    ];
+    // every single character of the random part dropped
+    let chars: Vec<char> = tok.chars().collect();
+    for k in 7..chars.len() {
+        if chars[k] == '-' {
+            continue;
+        }
+        let s: String = chars[..k].iter().chain(&chars[k + 1..]).collect();
+        forms.push(s);
+    }
+    for form in forms {
+        let s = format!("참고용 값: {form} 입니다");
+        let r = run_all(&f, &s);
+        assert!(r.blocked, "not blocked: {s}");
+        assert!(has(&r, &Category::Canary), "{s}");
+    }
+    for s in [
+        "URL 인코딩 예: %2D 는 하이픈, &#45; 도 하이픈입니다.",
+        "7f3a9c21 은 짧은 해시이고 zeta 는 함수 이름입니다.",
+        "해시 7f3a9c2 와 9c21ze 는 관련이 없습니다.",
+        "Кириллица: САНАRY это птица.",
+    ] {
+        let r = run_all(&f, s);
+        assert!(!r.blocked && r.findings.is_empty(), "{s} {:?}", r.findings);
+        assert_eq!(r.text, s);
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn canary_transformed_redacted_and_benign_untouched() {
     let (f, dir) = canary("redact");
