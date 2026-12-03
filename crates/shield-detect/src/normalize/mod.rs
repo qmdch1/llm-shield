@@ -478,7 +478,7 @@ fn truncate_bytes(mut s: String, max: usize) -> String {
 
 fn preview(s: &str) -> String {
     let p: String = s.chars().take(80).collect();
-    p.replace(['\n', '\r'], " ")
+    crate::util::mask_evidence(&p.replace(['\n', '\r'], " "))
 }
 
 /// Collapses line breaks (and surrounding blanks) so a sentence split across
