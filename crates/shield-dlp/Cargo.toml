@@ -12,7 +12,7 @@ shield-core = { path = "../shield-core" }
 shield-config = { path = "../shield-config" }
 regex = "1"
 aho-corasick = "1"
-base64 = "0.22"
+base64 = "0.23"
 hex = "0.4"
 url = "2.5"
 serde = { version = "1", features = ["derive"] }

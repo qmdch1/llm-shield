@@ -37,7 +37,7 @@ thiserror.workspace = true
 tracing.workspace = true
 # JWT verification (D13): ring is already used by rustls.
 ring = "0.17"
-base64 = "0.22"
+base64 = "0.23"
 # mTLS client certificate identities (SAN / CN), JWT SPKI keys.
 x509-parser = { version = "0.18", default-features = false }
 # WHATWG URL parsing of tool-call arguments (RSP-9).

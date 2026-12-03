@@ -17,7 +17,7 @@ uuid.workspace = true
 chrono.workspace = true
 http.workspace = true
 httparse = "1.10"
-base64 = "0.22"
+base64 = "0.23"
 
 [dev-dependencies]
 tokio-rustls.workspace = true
