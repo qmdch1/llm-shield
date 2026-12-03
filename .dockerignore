@@ -9,3 +9,11 @@ shield-data
 shield.yaml
 secrets
 .env
+*.pem
+*.key
+canary.txt
+shield-data/
+secrets/
+.env.*
+*.sqlite
+*.db

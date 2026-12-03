@@ -7,13 +7,16 @@ Layout: client -> **Shield (8443)** -> LLM server (127.0.0.1). Installation incl
 ## 1. Binary Installation (Linux, macOS)
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/qmdch1/llm-shield/main/install.sh | sh
+# Pin to a released tag (https://github.com/qmdch1/llm-shield/releases), not to `main`
+TAG=vX.Y.Z
+curl --proto '=https' --tlsv1.2 -fsSL "https://raw.githubusercontent.com/qmdch1/llm-shield/$TAG/install.sh" | sh -s -- --version "$TAG"
 shield --version
 ```
 
-- Installs to `/usr/local/bin` if run as root, otherwise to `~/.local/bin`. Release binaries are installed after SHA-256 verification.
-- Options: `--version vX.Y.Z` (a specific version), `--prefix DIR` (install into `DIR/bin`), `--from-source` (build with cargo; requires Rust 1.94 or later).
-- Example: `curl -fsSL .../install.sh | sh -s -- --version v0.1.0 --prefix /opt/shield`
+- Installs to `/usr/local/bin` if run as root, otherwise to `~/.local/bin`. Release binaries are installed only after SHA-256 verification; if `gh` is installed the build-provenance attestation is verified too (the installer says when that was skipped).
+- If the download or a check fails, the installer **stops with an error**. It never falls back to building an unpinned branch.
+- Options: `--version vX.Y.Z` (a specific version), `--prefix DIR` (install into `DIR/bin`), `--from-source` (build the same release tag with cargo; requires Rust 1.94 or later), `--rev SHA` (with `--from-source`: build an exact commit). Source builds are not checked against a published checksum.
+- Example: `... | sh -s -- --version v0.1.0 --prefix /opt/shield`
 
 ### Configure and Run (one command)
 
@@ -63,6 +66,10 @@ docker compose -f deploy/docker/compose.ollama.yml run --rm --no-deps shield \
   init --upstream http://ollama:11434 --out /etc/shield/shield.yaml --data-dir /var/lib/shield --json
 docker compose -f deploy/docker/compose.ollama.yml up -d shield
 ```
+
+> **Docker bypasses ufw.** A published port (`ports: "8443:8443"`) is routed by Docker's own firewall rules (the `DOCKER` chain), so `ufw deny 8443` or firewalld INPUT rules do **not** block it. Bind the port to a specific address (`"10.0.0.5:8443:8443"`, or `"127.0.0.1:8443:8443"` behind a reverse proxy) and/or filter in the `DOCKER-USER` chain. Never publish the LLM server's own port.
+>
+> The image's `HEALTHCHECK` only validates that the configuration loads (`shield --check`); Shield has no `/healthz` endpoint, so monitor liveness with a TCP check on 8443 and use `shield doctor --self-test` for an end-to-end test. Base images in the Dockerfile and the Ollama/vLLM compose files are pinned by digest; for production also pin the Shield image to a release tag or digest.
 
 For vLLM, use `compose.vllm.yml`. In both files the LLM server is attached only to the internal network, and only Shield's 8443 is published externally. Image: `ghcr.io/qmdch1/llm-shield:latest`. For detailed steps and how to download models, see the comments at the top of each compose file.
 
