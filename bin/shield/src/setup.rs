@@ -15,7 +15,7 @@ use std::time::Duration;
 use anyhow::{bail, Context};
 use ipnet::IpNet;
 use serde_yaml::{Mapping, Value};
-use shield_config::{Config, DlpAction, InboundAction, Mode, NotifyFormat};
+use shield_config::{Config, DlpAction, InboundAction, Mode, NotifyFormat, PiiMaskMode};
 use shield_core::Severity;
 use shield_dlp::pii::Kind;
 
@@ -107,7 +107,8 @@ pub enum SetCmd {
     },
     /// Inbound attack detection: block (default) | alert (detect + notify only) | off.
     Input { value: InputSetting },
-    /// Response DLP: block | mask (redact PII/secrets) | alert (notify only) | off.
+    /// Response DLP: block | mask (redact PII/secrets) | mask-full (redact all
+    /// digits) | alert (notify only) | off.
     Output { value: OutputSetting },
     /// enforce | shadow (record only, never block anything).
     Mode { value: ModeSetting },
@@ -160,6 +161,8 @@ pub enum InputSetting {
 pub enum OutputSetting {
     Block,
     Mask,
+    /// Mask, keeping no part of PII values (`response_dlp.pii_mask: full`).
+    MaskFull,
     Alert,
     Off,
 }
@@ -318,6 +321,7 @@ pub fn output_setting(cfg: &Config) -> &'static str {
     }
     match first {
         DlpAction::Block => "block",
+        DlpAction::Redact if dlp.pii_mask == PiiMaskMode::Full => "mask-full",
         DlpAction::Redact => "mask",
         DlpAction::Alert => "alert",
     }
@@ -338,9 +342,14 @@ fn apply_output(doc: &mut ConfigDoc, v: OutputSetting) {
             return;
         }
         OutputSetting::Block => DlpAction::Block,
-        OutputSetting::Mask => DlpAction::Redact,
+        OutputSetting::Mask | OutputSetting::MaskFull => DlpAction::Redact,
         OutputSetting::Alert => DlpAction::Alert,
     };
+    match v {
+        OutputSetting::MaskFull => doc.set(&["response_dlp"], "pii_mask", key("full")),
+        OutputSetting::Mask => doc.set(&["response_dlp"], "pii_mask", key("partial")),
+        _ => {}
+    }
     let name = dlp_action_name(action);
     doc.set(&["response_dlp"], "enabled", Value::Bool(true));
     let mut pii = Mapping::new();
@@ -459,16 +468,17 @@ pub fn set(args: SetArgs) -> anyhow::Result<()> {
         }
         SetCmd::Output { value } => {
             apply_output(&mut doc, value);
-            let what = match value {
-                OutputSetting::Block => "responses leaking PII/secrets are blocked",
-                OutputSetting::Mask => "PII/secrets in responses are masked",
-                OutputSetting::Alert => "PII/secrets in responses are alerted only",
-                OutputSetting::Off => "response DLP disabled",
+            let (name, what) = match value {
+                OutputSetting::Block => ("block", "responses leaking PII/secrets are blocked"),
+                OutputSetting::Mask => ("mask", "PII/secrets in responses are masked"),
+                OutputSetting::MaskFull => (
+                    "mask-full",
+                    "PII/secrets in responses are masked, PII values entirely",
+                ),
+                OutputSetting::Alert => ("alert", "PII/secrets in responses are alerted only"),
+                OutputSetting::Off => ("off", "response DLP disabled"),
             };
-            format!(
-                "output set to {} ({what})",
-                format!("{value:?}").to_lowercase()
-            )
+            format!("output set to {name} ({what})")
         }
         SetCmd::Mode { value } => {
             let v = match value {
@@ -1005,6 +1015,7 @@ mod tests {
         for (v, want) in [
             (OutputSetting::Block, "block"),
             (OutputSetting::Mask, "mask"),
+            (OutputSetting::MaskFull, "mask-full"),
             (OutputSetting::Alert, "alert"),
             (OutputSetting::Off, "off"),
         ] {
@@ -1016,6 +1027,15 @@ mod tests {
             assert_eq!(output_setting(&cfg), want, "{text}");
             assert_eq!(cfg.response_dlp.holdback_chars, 32, "other keys kept");
         }
+        // mask-full sets pii_mask; mask goes back to partial.
+        let mut d = doc(BASE);
+        apply_output(&mut d, OutputSetting::MaskFull);
+        let cfg = Config::from_yaml_str_with(&d.render().unwrap(), |_| None).unwrap();
+        assert_eq!(cfg.response_dlp.pii_mask, PiiMaskMode::Full);
+        apply_output(&mut d, OutputSetting::Mask);
+        let cfg = Config::from_yaml_str_with(&d.render().unwrap(), |_| None).unwrap();
+        assert_eq!(cfg.response_dlp.pii_mask, PiiMaskMode::Partial);
+        assert_eq!(output_setting(&cfg), "mask");
         // defaults (rrn redact, card block) are mixed
         let cfg = Config::from_yaml_str_with(BASE, |_| None).unwrap();
         assert_eq!(output_setting(&cfg), "custom");

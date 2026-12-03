@@ -963,6 +963,20 @@ pub struct ResponseDlpConfig {
     /// Default `{action: block, url_allowlist: []}`; `null` turns it off.
     #[serde(default = "d_markdown_exfil")]
     pub markdown_exfil: Option<MarkdownExfilConfig>,
+    /// How much of a redacted PII value is kept: `partial` (default,
+    /// e.g. `900101-1******`, last four card digits) or `full` (every
+    /// digit and the whole e-mail local part masked).
+    #[serde(default)]
+    pub pii_mask: PiiMaskMode,
+}
+
+/// `response_dlp.pii_mask`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PiiMaskMode {
+    #[default]
+    Partial,
+    Full,
 }
 
 impl Default for ResponseDlpConfig {
@@ -974,6 +988,7 @@ impl Default for ResponseDlpConfig {
             secrets: d_secrets(),
             canary: None,
             markdown_exfil: d_markdown_exfil(),
+            pii_mask: PiiMaskMode::Partial,
         }
     }
 }
