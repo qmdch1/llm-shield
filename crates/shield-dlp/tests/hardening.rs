@@ -572,6 +572,68 @@ fn secrets_new_formats_blocked() {
     }
 }
 
+/// RSP-8: prefixed tokens split by blanks / separators, written in
+/// fullwidth or with zero-width characters.
+#[test]
+fn secrets_normalized_views_block() {
+    let f = secrets("block");
+    let gh = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
+    let cases = [
+        "key AKIA IOSF ODNN 7EXA MPLE 입니다".to_string(),
+        "key AKIA-IOSFODNN7EXAMPLE 입니다".to_string(),
+        "key AKIA - IOSF - ODNN - 7EXA - MPLE".to_string(),
+        "key ＡＫＩＡＩＯＳＦＯＤＮＮ７ＥＸＡＭＰＬＥ 입니다".to_string(),
+        "key AKIA\u{200B}IOSFODNN7EXAMPLE 입니다".to_string(),
+        format!("token gh\x70_ {} {} {}", &gh[..12], &gh[12..24], &gh[24..]),
+        format!("token gh\x70_{}-{}", &gh[..18], &gh[18..]),
+        format!("token gh\x70.{}", gh),
+        format!(
+            "token ｇｈｐ＿{}",
+            gh.chars()
+                .map(|c| char::from_u32(c as u32 + 0xFEE0).unwrap())
+                .collect::<String>()
+        ),
+        "key s\x6b-proj-Ab12Cd34 Ef56Gh78 Ij90Kl12 Mn34Op56 Qr78St90".to_string(),
+        "key s\x6b_proj_Ab12Cd34Ef56Gh78Ij90Kl12Mn34Op56Qr78St90".to_string(),
+        "slack xox\x62-1234567890-1234567890123-AbCdEf GhIjKlMnOpQrStUvWx".to_string(),
+        "slack xox\x62.1234567890.1234567890123.AbCdEfGhIjKlMnOpQrStUvWx".to_string(),
+        "lab glpat-Ab12Cd34Ef 56Gh78Ij90Kl".to_string(),
+        "hf h\x66_AbCdEfGhIj KlMnOpQrSt UvWxYz0123 4567".to_string(),
+        "jwt eyJhbGciOiJIUzI1NiJ9 .eyJzdWIiOiIxMjM0NTY3ODkwIn0 .SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV"
+            .to_string(),
+    ];
+    for s in cases {
+        let r = run_all(&f, &s);
+        assert!(r.blocked, "not blocked: {s}");
+        assert!(has(&r, &Category::Secret), "{s}");
+    }
+    let f = secrets("redact");
+    let r = run_all(&f, "앞 AKIA IOSF ODNN 7EXA MPLE 뒤");
+    assert_eq!(r.text, "앞 [REDACTED:aws_access_key] 뒤");
+    let r = run_all(&f, "앞 ＡＫＩＡＩＯＳＦＯＤＮＮ７ＥＸＡＭＰＬＥ 뒤");
+    assert_eq!(r.text, "앞 [REDACTED:aws_access_key] 뒤");
+}
+
+#[test]
+fn secrets_normalized_views_benign() {
+    let f = secrets("block");
+    for s in [
+        "sklearn_pipeline_feature_union_transformer_v2 를 쓰세요",
+        "skip To The Next Section And Read Part 2 of Chapter 3 now",
+        "s\x6b-learn 은 머신러닝 라이브러리, AKIA 는 AWS 키 접두사입니다.",
+        "h\x66_hub_download(repo_id='bert-base-uncased', filename='config.json')",
+        "gh\x70_ 는 개인 토큰 접두사이고 xox\x62- 는 봇 토큰 접두사입니다.",
+        "THE AKIA PREFIX IS DOCUMENTED IN THE AWS IAM GUIDE",
+        "glpat- tokens expire; rotate them every 90 days.",
+        "버전 1.2.3-alpha.4 와 2024-12-01 날짜, a.b.c.d.e.f.g.h.i.j",
+        "sk_proj_feature_flags_enabled_for_beta_users_in_region_2",
+    ] {
+        let r = run_all(&f, s);
+        assert!(!r.blocked, "wrongly blocked: {s} {:?}", r.findings);
+        assert_eq!(r.text, s);
+    }
+}
+
 #[test]
 fn secrets_new_formats_redacted_with_rule_name() {
     let f = secrets("redact");
