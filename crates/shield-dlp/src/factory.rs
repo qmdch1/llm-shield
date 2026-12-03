@@ -11,7 +11,7 @@ use shield_core::{
 
 use crate::canary::{self, CanarySet};
 use crate::exfil::{self, Allowlist};
-use crate::pii::{self, Kind};
+use crate::pii::{self, Kind, PiiMask};
 use crate::secrets::HighEntropy;
 use crate::{leak, sanitize, secrets, smuggle};
 
@@ -33,6 +33,9 @@ pub struct DlpOptions {
     /// Opt-in keyword-free high-entropy secret rule (off by default). Only
     /// used when `response_dlp.secrets` is enabled; it reuses that action.
     pub secrets_high_entropy: Option<HighEntropy>,
+    /// Redacted PII keeps its non-identifying part (`Partial`, default:
+    /// `900101-1******`) or loses every digit (`Full`: `******-*******`).
+    pub pii_mask: PiiMask,
 }
 
 impl Default for DlpOptions {
@@ -45,6 +48,7 @@ impl Default for DlpOptions {
             leak_min_chars: 48,
             pii_bulk_threshold: 5,
             secrets_high_entropy: None,
+            pii_mask: PiiMask::Partial,
         }
     }
 }
@@ -100,7 +104,7 @@ impl DlpFactory {
                 .ok_or_else(|| anyhow::anyhow!("unknown response_dlp.pii kind: {k}"))?;
             actions.insert(kind, *a);
         }
-        if let Some(f) = pii::factory(actions, hb, opts.pii_bulk_threshold) {
+        if let Some(f) = pii::factory_with(actions, hb, opts.pii_bulk_threshold, opts.pii_mask) {
             factories.push(Box::new(f));
         }
         Ok(Self { factories })

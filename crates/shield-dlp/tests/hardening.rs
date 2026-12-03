@@ -6,7 +6,7 @@ use shield_config::ResponseDlpConfig;
 use shield_core::{
     Category, Finding, InspectCtx, InspectOutcome, ResponseInspectorFactory, Source, Stage,
 };
-use shield_dlp::{DlpFactory, DlpOptions, HighEntropy};
+use shield_dlp::{DlpFactory, DlpOptions, HighEntropy, PiiMask};
 use uuid::Uuid;
 
 fn ctx() -> InspectCtx {
@@ -337,6 +337,30 @@ fn pii_separator_and_fullwidth_variants_redacted() {
         );
         assert!(!r.text.contains("１２３４５６７８９"), "{s}: {}", r.text);
     }
+}
+
+#[test]
+fn pii_fullwidth_at_email_and_full_mask_option() {
+    let f = DlpFactory::new(&cfg("pii: { rrn: redact, email: redact }")).unwrap();
+    let r = run_all(&f, "메일 hong.gildong＠example.com 입니다");
+    assert!(!r.text.contains("hong.gildong"), "{}", r.text);
+    assert!(r.text.contains("h***@example.com"), "{}", r.text);
+    let opts = DlpOptions {
+        pii_mask: PiiMask::Full,
+        ..Default::default()
+    };
+    let full =
+        DlpFactory::with_options(&cfg("pii: { rrn: redact, email: redact }"), &opts).unwrap();
+    let r = run_all(&full, "주민번호 900101-1234568, 메일 kim@example.com 끝");
+    assert!(r.text.contains("******-*******"), "{}", r.text);
+    assert!(
+        r.text.contains("***@example.com") && !r.text.contains("k***"),
+        "{}",
+        r.text
+    );
+    // default stays partial
+    let r = run_all(&f, "주민번호 900101-1234568 끝");
+    assert!(r.text.contains("900101-1******"), "{}", r.text);
 }
 
 #[test]

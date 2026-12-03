@@ -121,7 +121,7 @@ fn res() -> &'static Res {
         passport: crate::util::new_regex(r"[MSROD][0-9]{8}|[MS][0-9]{3}[A-Z][0-9]{4}").unwrap(),
         license: crate::util::new_regex(r"(?:1[1-9]|2[0-6]|28)-[0-9]{2}-[0-9]{6}-[0-9]{2}").unwrap(),
         email: crate::util::new_regex(
-            r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,6}\.[A-Za-z]{2,24}",
+            r"[A-Za-z0-9._%+-]{1,64}[@＠][A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,6}\.[A-Za-z]{2,24}",
         )
         .unwrap(),
     })
@@ -981,7 +981,8 @@ fn find_strict(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Vec<Cand> {
                 {
                     return None;
                 }
-                let t = m.as_str();
+                // fullwidth `＠` reads as `@` (canonical form, mask)
+                let t = m.as_str().replace('＠', "@");
                 let (local, domain) = t.split_once('@')?;
                 let first: String = local.chars().take(1).collect();
                 Some(Cand {
@@ -1004,8 +1005,34 @@ fn find_strict(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Vec<Cand> {
     out
 }
 
+/// How much of a redacted PII value is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PiiMask {
+    /// Keep the non-identifying part (RRN birth date + gender digit, last
+    /// four card / phone digits, first letter of an e-mail ...). Default.
+    #[default]
+    Partial,
+    /// Mask every digit (and the whole e-mail local part).
+    Full,
+}
+
+/// Applies [`PiiMask::Full`] to a partially masked value.
+fn mask_fully(kind: Kind, masked: &str) -> String {
+    if kind == Kind::Email {
+        return match masked.split_once('@') {
+            Some((_, domain)) => format!("***@{domain}"),
+            None => "***".into(),
+        };
+    }
+    masked
+        .chars()
+        .map(|c| if c.is_ascii_digit() { '*' } else { c })
+        .collect()
+}
+
 /// Request-scoped PII scanner.
 pub struct PiiScanner {
+    mask: PiiMask,
     actions: Arc<HashMap<Kind, DlpAction>>,
     kinds: Arc<HashSet<Kind>>,
     /// (kind, canonical value) pairs present in the user's request.
@@ -1020,6 +1047,7 @@ impl PiiScanner {
         kinds: Arc<HashSet<Kind>>,
         prompt: Option<&str>,
         bulk_threshold: usize,
+        mask: PiiMask,
     ) -> Self {
         let mut allowed = HashSet::new();
         if let Some(p) = prompt {
@@ -1028,6 +1056,7 @@ impl PiiScanner {
             }
         }
         Self {
+            mask,
             actions,
             kinds,
             allowed,
@@ -1045,9 +1074,12 @@ impl Scanner for PiiScanner {
 
     fn scan(&mut self, buf: &str, from: usize, final_: bool) -> Scan {
         let mut hits = Vec::new();
-        for c in find_all(&self.kinds, buf, from) {
+        for mut c in find_all(&self.kinds, buf, from) {
             if self.allowed.contains(&(c.kind, c.canon.clone())) {
                 continue;
+            }
+            if self.mask == PiiMask::Full {
+                c.masked = mask_fully(c.kind, &c.masked);
             }
             let action = self.actions[&c.kind];
             let act = match action {
@@ -1110,6 +1142,17 @@ pub fn factory(
     holdback: usize,
     bulk_threshold: usize,
 ) -> Option<ScanFactory<impl Fn(&InspectCtx) -> Option<Box<dyn Scanner>> + Send + Sync>> {
+    factory_with(actions, holdback, bulk_threshold, PiiMask::Partial)
+}
+
+/// Like [`factory`], with the masking style for redacted values.
+#[allow(clippy::type_complexity)]
+pub fn factory_with(
+    actions: HashMap<Kind, DlpAction>,
+    holdback: usize,
+    bulk_threshold: usize,
+    mask: PiiMask,
+) -> Option<ScanFactory<impl Fn(&InspectCtx) -> Option<Box<dyn Scanner>> + Send + Sync>> {
     if actions.is_empty() {
         return None;
     }
@@ -1121,6 +1164,7 @@ pub fn factory(
             kinds.clone(),
             ctx.prompt_text.as_deref(),
             bulk_threshold,
+            mask,
         )))
     }))
 }
