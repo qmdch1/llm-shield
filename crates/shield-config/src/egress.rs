@@ -31,10 +31,25 @@ pub enum EgressBinding {
     /// Allowed while at least one request is in flight.
     #[default]
     AnyActive,
-    /// The client must name an in-flight request id in
-    /// `Proxy-Authorization: Bearer <id>` (or Basic with the id as user or
-    /// password) or `X-Shield-Request-Id: <id>`.
+    /// The client must present the in-flight request's **egress token** (a
+    /// 128-bit random secret, never the request id, which is forwarded to the
+    /// LLM host) in `Proxy-Authorization: Bearer <token>` (or Basic with the
+    /// token as user or password) or `X-Shield-Egress-Token: <token>`.
     Token,
+}
+
+/// How the per-request egress token reaches the egress caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EgressTokenDelivery {
+    /// Not sent anywhere; trusted integrations read it from the active
+    /// request table (`ActiveRequestTable::egress_token`).
+    #[default]
+    None,
+    /// Added to the upstream request as `X-Shield-Egress-Token`. This hands
+    /// the token to the LLM host; only useful when the egress caller is a
+    /// trusted tool runner in front of the model, not the model server.
+    UpstreamHeader,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,6 +69,9 @@ pub struct EgressConfig {
     pub require_request_context: bool,
     #[serde(default)]
     pub binding: EgressBinding,
+    /// Where the per-request egress token is delivered (`binding: token`).
+    #[serde(default)]
+    pub token_delivery: EgressTokenDelivery,
     /// Internal ranges (loopback, RFC 1918, link-local, ULA, ...) that may
     /// be reached. Everything internal is denied by default (D119).
     #[serde(default)]
@@ -96,6 +114,7 @@ impl Default for EgressConfig {
             default_ports: d_ports(),
             require_request_context: true,
             binding: EgressBinding::default(),
+            token_delivery: EgressTokenDelivery::default(),
             allow_private: Vec::new(),
             allow_non_tls_connect: false,
             max_upload_bytes: d_upload(),
@@ -181,6 +200,12 @@ fn d_event_window() -> DurationSpec {
 }
 
 impl EgressConfig {
+    /// True when the API proxy must add `X-Shield-Egress-Token` to upstream
+    /// requests (`token_delivery: upstream_header`).
+    pub fn deliver_token_upstream(&self) -> bool {
+        self.token_delivery == EgressTokenDelivery::UpstreamHeader
+    }
+
     /// Fatal configuration errors for this section.
     pub fn validate(&self) -> Vec<String> {
         let mut e = Vec::new();
@@ -249,6 +274,14 @@ impl EgressConfig {
                         .into(),
                 );
             }
+        }
+        if self.token_delivery == EgressTokenDelivery::UpstreamHeader {
+            w.push(
+                "egress.token_delivery is upstream_header: every upstream request carries its \
+                 egress token, so the LLM host itself can authorize egress; use it only when the \
+                 egress caller is a trusted tool runner in front of the model"
+                    .into(),
+            );
         }
         if self.allow_non_tls_connect {
             w.push(
@@ -638,5 +671,19 @@ mod tests {
         assert_eq!(c.idle_timeout.0, Duration::from_secs(300));
         assert_eq!(c.max_upload_bytes, 10 * 1024 * 1024);
         assert_eq!(c.default_ports, vec![80, 443]);
+        assert_eq!(c.token_delivery, EgressTokenDelivery::None);
+        assert!(!c.deliver_token_upstream());
+    }
+
+    #[test]
+    fn token_delivery() {
+        let c: EgressConfig =
+            serde_yaml::from_str("binding: token\ntoken_delivery: upstream_header\n").unwrap();
+        assert!(c.deliver_token_upstream());
+        assert!(c
+            .warnings()
+            .iter()
+            .any(|w| w.contains("token_delivery is upstream_header")));
+        assert!(serde_yaml::from_str::<EgressConfig>("token_delivery: request_id\n").is_err());
     }
 }

@@ -36,6 +36,7 @@ const DROP_HEADERS: &[&str] = &[
     "upgrade",
     "transfer-encoding",
     "x-shield-request-id",
+    "x-shield-egress-token",
 ];
 
 pub(crate) struct Inner {
@@ -174,7 +175,8 @@ impl Inner {
     /// D78: tie the connection to an in-flight request.
     fn context(&self, head: &Head) -> Result<Option<ActiveRequest>, Reason> {
         let table = &self.registry.active_requests;
-        let named = head.request_token().and_then(|t| table.get(&t));
+        let tokens = head.egress_tokens();
+        let named = tokens.iter().find_map(|t| table.find_by_egress_token(t));
         if !self.cfg.require_request_context {
             return Ok(named);
         }
@@ -189,10 +191,10 @@ impl Inner {
                     None
                 }
             })),
-            EgressBinding::Token => match (head.request_token(), named) {
-                (None, _) => Err(Reason::MissingToken),
-                (Some(_), None) => Err(Reason::UnknownToken),
-                (Some(_), Some(r)) => Ok(Some(r)),
+            EgressBinding::Token => match named {
+                None if tokens.is_empty() => Err(Reason::MissingToken),
+                None => Err(Reason::UnknownToken),
+                Some(r) => Ok(Some(r)),
             },
         }
     }

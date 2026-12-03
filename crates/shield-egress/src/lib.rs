@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shield_config::{AllowEntry, EgressConfig};
-use shield_core::Registry;
+use shield_core::{ActiveRequestTable, Registry};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -154,6 +154,25 @@ impl EgressProxy {
         tracing::info!(target: "shield::egress", "egress guard stopped");
         Ok(())
     }
+}
+
+/// Header carrying the per-request egress token.
+pub const EGRESS_TOKEN_HEADER: &str = shield_core::active::EGRESS_TOKEN_HEADER;
+
+/// Header to add to the upstream request for request `id` when
+/// `egress.token_delivery: upstream_header` is set; `None` otherwise (the
+/// default) or once the request has ended. Delivering the token upstream
+/// hands it to the LLM host, so only use it when the egress caller is a
+/// trusted tool runner in front of the model (docs/09-egress-guard.md).
+pub fn upstream_token_header(
+    cfg: &EgressConfig,
+    table: &ActiveRequestTable,
+    id: &uuid::Uuid,
+) -> Option<(::http::HeaderName, ::http::HeaderValue)> {
+    let (_, token) = table.upstream_egress_header(id, cfg.deliver_token_upstream())?;
+    let mut value = ::http::HeaderValue::from_str(&token).ok()?;
+    value.set_sensitive(true);
+    Some((::http::HeaderName::from_static(EGRESS_TOKEN_HEADER), value))
 }
 
 /// Runs the egress guard with `cfg.egress` and the system resolver.

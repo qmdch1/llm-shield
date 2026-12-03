@@ -10,7 +10,7 @@ This is the part that enforces "no request, no outbound data." The only path by 
 |---|---|---|---|
 | 1 | Read request headers: must finish within `max_header_bytes` and `header_timeout` (slowloris) | | 431 / 408 |
 | 2 | Format: only absolute-form such as `CONNECT host:port` or `GET http://host/path`. origin-form (`GET /`), `https://` absolute-form, and any other scheme are rejected | | 400 |
-| 3 | **Request-context binding**: reject if there is no user request in flight. With `binding: token`, the client must present the ID of an in-flight request | D78 | 403 (critical) / 407 |
+| 3 | **Request-context binding**: reject if there is no user request in flight. With `binding: token`, the client must present the **egress token** of an in-flight request (never the request ID) | D78 | 403 (critical) / 407 |
 | 4 | **Host normalization**: lowercase, strip trailing `.`, reject non-ASCII (punycode `xn--` is kept as is), reject non-canonical numeric IPs such as `2130706433`, `0x7f.1`, `0177.0.0.1`, and `127.1` | D119 | 403 |
 | 5 | **Label guard**: reject labels longer than `dns_guard.max_label_len` | D80 | 403 |
 | 6 | **allowlist**: only hosts and ports matching `egress.allow` are allowed (`default: deny`) | D77 | 403 |
@@ -22,7 +22,7 @@ This is the part that enforces "no request, no outbound data." The only path by 
 | 11 | When the request bound to the connection ends while it is open (any_active: zero requests in flight; token: the designated request ends), the connection is cut within 0.5 seconds | D78 | Connection closed |
 
 - Concurrent connections (including those waiting for headers) are capped at `max_tunnels`. Beyond that, 503 plus an event (`max_tunnels`).
-- Plaintext HTTP handles only one request per connection. `Connection: close` is added to the upstream request, and hop-by-hop headers, `Proxy-Authorization`, and `X-Shield-Request-Id` are stripped before sending.
+- Plaintext HTTP handles only one request per connection. `Connection: close` is added to the upstream request, and hop-by-hop headers, `Proxy-Authorization`, `X-Shield-Egress-Token`, and `X-Shield-Request-Id` are stripped before sending.
 - The rejection response body does not state the reason (`403 Forbidden`). The reason is recorded only in events and logs.
 - When an allowed connection closes, it writes a `tracing` info log (`target=shield::egress`) with the destination, the IP connected to, bytes sent and received, duration, close reason, and the bound request_id.
 
@@ -32,7 +32,9 @@ While `shield-proxy` is handling a request, it registers the request in the `Act
 
 - If `require_request_context: true` (the default) and the table is empty, the connection is **always rejected, with severity critical** (`unsolicited_egress`). This is the situation where the host reaches out although nobody asked it to: a backdoor, telemetry, or a beacon.
 - `binding: any_active` (default): passes if at least one request is in flight. The event carries the request ID the client presented, or the ID of the single in-flight request if there is exactly one.
-- `binding: token`: the client must present the ID of an in-flight request. Via `Proxy-Authorization: Bearer <id>`, `X-Shield-Request-Id: <id>`, or the username or password of `Proxy-Authorization: Basic` (`HTTPS_PROXY=http://<id>@shield:3128`). If it is missing, 407 (`missing_request_token`); if the ID has ended or is unknown, 403 (`unknown_request_token`). Shield adds `X-Request-Id: <id>` to the upstream request, so a tool runner can pick up and reuse this value.
+- `binding: token`: the client must present the **egress token** of an in-flight request: a 128-bit random secret (32 hex characters) generated when the request is registered, stored only in the `ActiveRequestTable`, and never derived from or equal to the request ID. Via `Proxy-Authorization: Bearer <token>`, `X-Shield-Egress-Token: <token>`, or the username or password of `Proxy-Authorization: Basic` (`HTTPS_PROXY=http://<token>@shield:3128`). Tokens are compared in constant time. If it is missing, 407 (`missing_request_token`); if the token is wrong or its request has ended, 403 (`unknown_request_token`).
+  - **The request ID is not a credential.** Shield sends it to the LLM host as `X-Request-Id` (D81), i.e. to the party the egress guard is meant to contain, so a request ID (or the old `X-Shield-Request-Id` header) is always rejected.
+  - **Token delivery** (`token_delivery`): `none` (default) sends the token nowhere; a trusted integration in the same process reads it with `ActiveRequestTable::egress_token(request_id)`. `upstream_header` adds `X-Shield-Egress-Token: <token>` to the upstream request (`shield_egress::upstream_token_header`). That hands the token to the LLM host, so it only adds protection when the egress caller is a **trusted tool runner in front of the model** that strips the header before the model server sees it; if the model server itself receives the header, `token` binding is no stronger than `any_active` with the per-request caps.
 
 ### Label guard (D80, partial)
 
@@ -79,6 +81,7 @@ Full example: [config/snippets/egress.yaml](../config/snippets/egress.yaml).
 | `default_ports` | `[80, 443]` | Ports allowed for entries that do not specify a port |
 | `require_request_context` | `true` | Reject if no request is in flight (critical) |
 | `binding` | `any_active` | `any_active` or `token` |
+| `token_delivery` | `none` | `none` or `upstream_header` (adds `X-Shield-Egress-Token` to the upstream request; hands the token to the LLM host, prints a warning) |
 | `allow_private` | `[]` | Internal ranges (CIDR) that may be connected to. If an internal mirror has a private IP, put it here |
 | `allow_non_tls_connect` | `false` | Allow non-TLS CONNECT tunnels (SNI cannot be checked). Waits 1 second for the first bytes, then also lets through protocols where the server speaks first |
 | `max_upload_bytes` | `10485760` (10 MiB) | Client→remote byte limit per connection |

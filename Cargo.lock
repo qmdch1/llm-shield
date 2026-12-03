@@ -2437,6 +2437,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "dashmap",
+ "rand 0.9.5",
  "serde",
  "serde_json",
  "thiserror",
@@ -2498,6 +2499,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "http",
  "httparse",
  "ipnet",
  "shield-config",

@@ -13,7 +13,8 @@ egress:
     - "10.20.0.0/16:443"           # literal-IP destinations (also needs allow_private)
   default_ports: [80, 443]
   require_request_context: true    # D78: deny (critical) when no request is in flight
-  binding: any_active              # or `token`: Proxy-Authorization: Bearer <request id>
+  binding: any_active              # or `token`: Proxy-Authorization: Bearer <egress token> (never the request id)
+  token_delivery: none             # or `upstream_header`: X-Shield-Egress-Token on upstream requests (hands it to the LLM host)
   allow_private:                   # D119: internal ranges that may be reached
     - "10.20.0.0/16"
   allow_non_tls_connect: false     # D79: CONNECT must start with a TLS ClientHello

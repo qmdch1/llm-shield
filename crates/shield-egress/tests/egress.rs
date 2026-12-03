@@ -219,6 +219,25 @@ fn client_hello(sni: &str) -> Vec<u8> {
     out
 }
 
+fn base64_encode(s: &str) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let b = s.as_bytes();
+    let mut out = String::new();
+    for c in b.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(char::from(T[((n >> (18 - 6 * i)) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
 fn rule(ev: &SecurityEvent) -> &str {
     ev.findings[0].rule_id.as_str()
 }
@@ -518,11 +537,20 @@ async fn token_binding() {
     let (_s, head) = connect(h.addr, &target, &stale).await;
     assert_eq!(status(&head), 403);
 
-    let bearer = format!("Proxy-Authorization: Bearer {}\r\n", req.id());
+    let token = h.table.egress_token(&req.id()).unwrap();
+    let bearer = format!("Proxy-Authorization: Bearer {token}\r\n");
     let (_s, head) = connect(h.addr, &target, &bearer).await;
     assert_eq!(status(&head), 200);
-    let header = format!("X-Shield-Request-Id: {}\r\n", req.id());
+    let header = format!("X-Shield-Egress-Token: {token}\r\n");
     let (_s, head) = connect(h.addr, &target, &header).await;
+    assert_eq!(status(&head), 200);
+    let basic = base64_encode(&format!("{token}:"));
+    let (_s, head) = connect(
+        h.addr,
+        &target,
+        &format!("Proxy-Authorization: Basic {basic}\r\n"),
+    )
+    .await;
     assert_eq!(status(&head), 200);
 
     let ev = h.events(2).await;
@@ -534,6 +562,57 @@ async fn token_binding() {
             "egress.unknown_request_token"
         ]
     );
+}
+
+/// EGR-2: the request id is forwarded to the LLM host as `x-request-id`, so
+/// it must never authorize egress under `binding: token`, in any form.
+#[tokio::test]
+async fn token_binding_rejects_request_id() {
+    let (port, accepted) = echo_server().await;
+    let mut cfg = base_cfg();
+    cfg.binding = shield_config::EgressBinding::Token;
+    let h = start(cfg).await;
+    let req = h.activate();
+    let target = format!("api.test:{port}");
+    let id = req.id();
+    let basic = base64_encode(&format!("{id}:"));
+    for extra in [
+        format!("Proxy-Authorization: Bearer {id}\r\n"),
+        format!("Proxy-Authorization: Bearer {}\r\n", id.simple()),
+        format!("Proxy-Authorization: Basic {basic}\r\n"),
+        format!("X-Shield-Egress-Token: {id}\r\n"),
+    ] {
+        let (_s, head) = connect(h.addr, &target, &extra).await;
+        assert_eq!(status(&head), 403, "{extra:?} -> {head}");
+    }
+    // The legacy id header is not a credential at all.
+    let (_s, head) = connect(h.addr, &target, &format!("X-Shield-Request-Id: {id}\r\n")).await;
+    assert_eq!(status(&head), 407, "{head}");
+    assert_eq!(accepted.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn upstream_token_header_follows_token_delivery() {
+    let table = ActiveRequestTable::new();
+    let id = Uuid::now_v7();
+    let _g = table.register(ActiveRequest {
+        request_id: id,
+        started_at: Utc::now(),
+        client_ip: LOCAL,
+        key_id: None,
+        user_id: None,
+        path: "/v1/chat/completions".into(),
+        model: None,
+    });
+    let mut cfg = EgressConfig::default();
+    assert!(shield_egress::upstream_token_header(&cfg, &table, &id).is_none());
+    cfg.token_delivery = shield_config::EgressTokenDelivery::UpstreamHeader;
+    let (name, value) = shield_egress::upstream_token_header(&cfg, &table, &id).unwrap();
+    assert_eq!(name.as_str(), "x-shield-egress-token");
+    assert_eq!(value.to_str().unwrap(), table.egress_token(&id).unwrap());
+    assert_ne!(value.to_str().unwrap(), id.to_string());
+    assert!(value.is_sensitive());
+    assert!(shield_egress::upstream_token_header(&cfg, &table, &Uuid::now_v7()).is_none());
 }
 
 #[tokio::test]
