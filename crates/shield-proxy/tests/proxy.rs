@@ -113,7 +113,8 @@ async fn auth_failure() {
                 .any(|f| f.category == Category::AuthFailure)
         })
         .await;
-    assert_eq!(evs.len(), 2);
+    // Repeated 401s from one address are aggregated (OPS-1).
+    assert_eq!(evs.len(), 1);
 }
 
 #[tokio::test]
@@ -227,7 +228,8 @@ async fn path_not_allowed_and_admin_probe() {
                 .any(|f| f.category == Category::AdminEndpointProbe)
         })
         .await;
-    assert_eq!(probes.len(), 3);
+    // One event per address per window; every probe is still a violation.
+    assert_eq!(probes.len(), 1);
     assert_eq!(probes[0].kind, EventKind::InboundBlocked);
     assert_eq!(probes[0].stage, Stage::Transport);
     assert_eq!(
@@ -596,13 +598,24 @@ async fn xff_ignored_from_untrusted_peer() {
 #[tokio::test]
 async fn xff_honoured_from_trusted_proxy() {
     let s = start(
-        |y| y + "auto_block:\n  trusted_proxies: [\"127.0.0.1/32\"]\n",
+        |y| {
+            y.replace("auth:\n", "auth:\n  signed_user_secret: \"user-secret\"\n")
+                + "auto_block:\n  trusted_proxies: [\"127.0.0.1/32\"]\n"
+        },
         |r| r.with_detector(Arc::new(DummyDetector)),
     )
     .await;
+    // The user header needs a signature bound to the API key (ING-2).
+    let sig = shield_proxy::auth::sign_user(
+        b"user-secret",
+        chrono::Utc::now().timestamp(),
+        Some("test-key"),
+        "kim",
+    );
     s.post("/v1/chat/completions")
         .header("x-forwarded-for", "6.6.6.6, 7.7.7.7")
         .header("x-shield-user", "kim")
+        .header("x-shield-user-signature", sig)
         .json(&chat_body("BADWORD", false))
         .send()
         .await

@@ -1,10 +1,13 @@
 //! The request entry point. Check order:
 //!
 //! 1. request id, source (peer / trusted XFF)
-//! 2. ip_deny / ip_allow, mTLS identity allowlist, block list (IP)
+//! 2. ip_deny / ip_allow, block list (IP; every request, a credential
+//!    only continues to be proven), per-IP rate limit, mTLS identity
+//!    allowlist. Nothing before the rate limit emits more than one event
+//!    per address and rule per minute (OPS-1).
 //! 3. per-client in-flight cap
 //! 4. path/method allowlist (probe events)
-//! 5. per-IP rate limit, API key auth
+//! 5. API key / JWT auth
 //! 6. block list (key/user)
 //! 7. per-key rate limit
 //! 8. body limits, strict JSON, validation, global concurrency (after the
@@ -31,8 +34,9 @@ use shield_core::{
 use uuid::Uuid;
 
 use crate::auth::AuthOutcome;
-use crate::client_ip::{is_trusted, resolve_source};
+use crate::client_ip::resolve_source;
 use crate::error::ApiError;
+
 use crate::pipeline::{inbound_text_only, run_inbound};
 use crate::quota::{Reservation, StreamMeter};
 use crate::ratelimit::CounterGuard;
@@ -45,6 +49,20 @@ use shield_config::InboundAction;
 /// Upstream non-streaming responses larger than this are rejected.
 const MAX_UPSTREAM_BODY: usize = 32 * 1024 * 1024;
 const DETECTOR: &str = "shield.proxy";
+
+/// Transport rejections that unauthenticated or flooding clients can
+/// trigger once per request (404, probes, 401, 405, 429, IP deny). Their
+/// events are aggregated per client address and rule (OPS-1).
+const AGGREGATED_RULES: &[&str] = &[
+    "ip_denied",
+    "rate_limit_ip",
+    "rate_limit_key",
+    "inflight_per_client",
+    "path_not_allowed",
+    "admin_endpoint_probe",
+    "method_not_allowed",
+    "auth_failure",
+];
 
 /// Connection metadata inserted by the server for every request.
 #[derive(Debug, Clone, Copy)]
@@ -101,16 +119,26 @@ impl Ctx<'_> {
             .with_request(self.request_id, self.path.clone())
     }
 
-    /// Publishes a transport-level rejection event; optionally records a violation.
+    /// Publishes a transport-level rejection event; optionally records a
+    /// violation. Events of [`AGGREGATED_RULES`] are aggregated
+    /// per client address and rule (one event per window, carrying the
+    /// number suppressed since the last one); a violation is always
+    /// recorded and a resulting block is always published (OPS-1).
     async fn transport_event(
         &self,
         category: Category,
-        rule_id: &str,
+        rule_id: &'static str,
         severity: Severity,
         reason: &str,
         violation: bool,
     ) {
-        let finding = Finding::deterministic(DETECTOR, rule_id, category)
+        let gated = AGGREGATED_RULES.contains(&rule_id);
+        let admitted = if gated {
+            self.gate(rule_id)
+        } else {
+            Some(0)
+        };
+        let mut finding = Finding::deterministic(DETECTOR, rule_id, category)
             .with_stage(Stage::Transport)
             .with_evidence(truncate_path(&self.path));
         let block = if violation {
@@ -119,12 +147,25 @@ impl Ctx<'_> {
         } else {
             None
         };
+        if admitted.is_none() && block.is_none() {
+            return;
+        }
+        let suppressed = admitted.unwrap_or(0);
+        let reason = if suppressed > 0 {
+            finding = finding.with_evidence(format!(
+                "{} (+{suppressed} similar suppressed)",
+                truncate_path(&self.path)
+            ));
+            format!("{reason} (+{suppressed} similar suppressed)")
+        } else {
+            reason.to_string()
+        };
         let ev = self
             .event(
                 EventKind::InboundBlocked,
                 Stage::Transport,
                 Action::Block {
-                    reason: reason.into(),
+                    reason: reason.clone(),
                 },
             )
             .with_severity(severity)
@@ -133,6 +174,13 @@ impl Ctx<'_> {
             .with_block(block.clone());
         self.state.registry().publish(&ev).await;
         self.publish_quarantine(block).await;
+    }
+
+    /// Aggregation gate for (client address, rule); see `event_gate::EventGate`.
+    fn gate(&self, rule_id: &'static str) -> Option<u64> {
+        let v6 = self.state.config().inbound.rate_limit.ipv6_prefix;
+        let addr = crate::ratelimit::ip_key(&self.source.client_ip, v6);
+        self.state.inner.event_gate.admit(addr, rule_id)
     }
 
     async fn record_violation(
@@ -195,7 +243,8 @@ async fn handle_inner(
         source: source.clone(),
     };
 
-    // 2. Static IP allow/deny lists (D3), then the block list (IP only).
+    // 2. Static IP allow/deny lists (D3), the block list (IP only), the
+    // per-IP rate limit.
     let ib = &cfg.inbound;
     let denied = ib
         .ip_deny
@@ -214,6 +263,40 @@ async fn handle_inner(
         .await;
         return Err(ApiError::blocked());
     }
+    // Pre-auth block list check (IP principal) for every request. A
+    // request that presents credentials may continue only to prove them:
+    // a VALID credential is then checked against its own identity (step 6),
+    // so blocks earned by unauthenticated traffic from a shared IP (NAT,
+    // proxy) never lock out valid keys. Any invalid credential (bogus key,
+    // `Basic ...`) on a blocked IP ends in 403 at step 5.
+    let presents_token = req
+        .headers()
+        .contains_key(axum::http::header::AUTHORIZATION);
+    let ip_blocked = state
+        .registry()
+        .blocklist
+        .is_blocked(&source)
+        .await
+        .is_some();
+    if ip_blocked && !presents_token {
+        return Err(ApiError::blocked());
+    }
+
+    // Per-IP rate limit, before anything that can emit an event, so an
+    // unauthenticated flood is throttled before it reaches the event
+    // pipeline (OPS-1).
+    if let Err(retry) = state.inner.limits.check_ip(&source.client_ip) {
+        cx.transport_event(
+            Category::RateLimit,
+            "rate_limit_ip",
+            Severity::Low,
+            "per-ip rate limit",
+            false,
+        )
+        .await;
+        return Err(ApiError::rate_limited(retry));
+    }
+
     // mTLS identity allowlist (D2). The certificate chain was verified in
     // the handshake; without a certificate (`client_auth: optional`) the
     // request continues with API key auth only.
@@ -251,25 +334,6 @@ async fn handle_inner(
             }
         }
     }
-    // A request that presents a bearer token is checked after
-    // authentication (step 6), with its identity, so blocks earned by
-    // unauthenticated traffic from a shared IP (NAT, proxy) never lock out
-    // valid keys. A bogus token still ends in 401 at step 5.
-    let presents_token = req
-        .headers()
-        .get(axum::http::header::AUTHORIZATION)
-        .is_some();
-    if !presents_token
-        && state
-            .registry()
-            .blocklist
-            .is_blocked(&source)
-            .await
-            .is_some()
-    {
-        return Err(ApiError::blocked());
-    }
-
     // 3. Per-client in-flight cap (D4). The global permit is taken only
     // after the body has been read, so slow uploads cannot exhaust it.
     let Some(inflight) = state.inner.inflight.try_acquire(&source.client_ip) else {
@@ -320,18 +384,7 @@ async fn handle_inner(
         return Err(ApiError::method_not_allowed());
     }
 
-    // 5. Per-IP rate limit, then authentication.
-    if let Err(retry) = state.inner.limits.check_ip(&source.client_ip) {
-        cx.transport_event(
-            Category::RateLimit,
-            "rate_limit_ip",
-            Severity::Low,
-            "per-ip rate limit",
-            false,
-        )
-        .await;
-        return Err(ApiError::rate_limited(retry));
-    }
+    // 5. Authentication.
     // JWT bearer tokens (D13) carry the policy of `auth.jwt.key`.
     let mut jwt_user = None;
     let outcome = match (
@@ -360,13 +413,19 @@ async fn handle_inner(
     };
     let key = match outcome {
         AuthOutcome::Ok(idx) => Some(state.inner.auth.key(idx).clone()),
+        AuthOutcome::Anonymous if ip_blocked => return Err(ApiError::blocked()),
         AuthOutcome::Anonymous => None,
+        AuthOutcome::Failed if ip_blocked => return Err(ApiError::blocked()),
         AuthOutcome::Failed => {
             let block = state
                 .registry()
                 .blocklist
                 .record_auth_failure(&source)
                 .await;
+            let admitted = cx.gate("auth_failure");
+            if admitted.is_none() && block.is_none() {
+                return Err(ApiError::unauthorized());
+            }
             let finding = Finding::deterministic(DETECTOR, "auth_failure", Category::AuthFailure)
                 .with_stage(Stage::Transport);
             let ev = cx
@@ -380,6 +439,12 @@ async fn handle_inner(
                 .with_severity(Severity::Low)
                 .with_findings(vec![finding])
                 .with_block(block.clone());
+            let ev = match admitted {
+                Some(n) if n > 0 => {
+                    ev.with_reason(format!("authentication failed (+{n} similar suppressed)"))
+                }
+                _ => ev,
+            };
             state.registry().publish(&ev).await;
             cx.publish_quarantine(block).await;
             return Err(ApiError::unauthorized());
@@ -387,13 +452,17 @@ async fn handle_inner(
     };
     source.key_id = key.as_ref().map(|k| k.id.clone());
     // End-user identity: JWT claim > mTLS certificate > signed header.
+    // Externally verified identities are escaped into unambiguous
+    // principal ids; the signed header must already be one.
     source.user_id = jwt_user
         .or(cert_user)
+        .map(|u| crate::auth::escape_principal_id(&u))
+        .filter(|u| !u.is_empty())
         .or_else(|| signed_user(state, req.headers(), &source));
     cx.source = source.clone();
 
     // 6. Block list with identity.
-    if (presents_token || source.key_id.is_some() || source.user_id.is_some())
+    if (source.key_id.is_some() || source.user_id.is_some())
         && state
             .registry()
             .blocklist
@@ -419,18 +488,25 @@ async fn handle_inner(
         }
     }
 
-    let guard = state.active_requests().register(ActiveRequest {
-        request_id,
-        started_at: chrono::Utc::now(),
-        client_ip: source.client_ip,
-        key_id: source.key_id.clone(),
-        user_id: source.user_id.clone(),
-        path: path.clone(),
-        model: None,
-    });
+    // The active-request entry opens the egress window (EGR-1): it is
+    // registered only right before forwarding upstream, after the body
+    // was read, authenticated, validated and passed inbound policy, and
+    // dropped when the upstream response is complete.
+    let register = |model: Option<String>| {
+        state.active_requests().register(ActiveRequest {
+            request_id,
+            started_at: chrono::Utc::now(),
+            client_ip: source.client_ip,
+            key_id: source.key_id.clone(),
+            user_id: source.user_id.clone(),
+            path: path.clone(),
+            model,
+        })
+    };
 
     if endpoint == Endpoint::Models {
         let _permit = global_permit(state)?;
+        let _guard = register(None);
         return forward_models(state, request_id, key.as_ref()).await;
     }
 
@@ -581,9 +657,6 @@ async fn handle_inner(
         tracing::debug!(model = ?prepared.model, "model held by integrity probe");
         return Err(ApiError::model_integrity());
     }
-    state
-        .active_requests()
-        .update(&request_id, |r| r.model = prepared.model.clone());
 
     // Request-side tool hygiene (D55, D89, D90): blocking findings join the
     // detector findings below, alert-only findings go into an alert event.
@@ -786,6 +859,7 @@ async fn handle_inner(
     if !system_text.is_empty() {
         rctx.system_prompt = Some(system_text.into());
     }
+    let guard = register(prepared.model.clone());
     forward_generation(
         state,
         endpoint,
@@ -822,7 +896,10 @@ struct Held {
     input_tokens: u64,
 }
 
-/// Resolves the signed end-user id (`X-Shield-User`).
+/// Resolves the signed end-user id (`X-Shield-User`). The header is
+/// honoured only with a valid, fresh signature bound to the request's API
+/// key (`auth.signed_user_secret`); otherwise it is ignored, whatever the
+/// peer address (ING-2). The header is never forwarded upstream.
 fn signed_user(state: &AppState, headers: &HeaderMap, source: &Source) -> Option<String> {
     let cfg = state.config();
     let name = cfg.auto_block.signed_user_header.as_str();
@@ -830,23 +907,26 @@ fn signed_user(state: &AppState, headers: &HeaderMap, source: &Source) -> Option
         .get(name)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
-        .filter(|u| !u.is_empty() && u.len() <= 128)?;
+        .filter(|u| !u.is_empty())?;
     let auth = &state.inner.auth;
-    if auth.has_user_secret() {
-        let sig = headers
-            .get(format!("{name}-Signature"))
-            .and_then(|v| v.to_str().ok())?;
-        match auth.verify_user_signature(user, sig) {
-            Some(true) => Some(user.to_string()),
-            _ => {
-                tracing::warn!(peer = %source.peer_ip, "invalid signed user header");
-                None
-            }
+    if !auth.has_user_secret() {
+        tracing::debug!(peer = %source.peer_ip, "user header ignored: no signed_user_secret");
+        return None;
+    }
+    if !crate::auth::valid_principal_id(user) {
+        tracing::warn!(peer = %source.peer_ip, "invalid user id in signed user header");
+        return None;
+    }
+    let sig = headers
+        .get(format!("{name}-Signature"))
+        .and_then(|v| v.to_str().ok())?;
+    let now = chrono::Utc::now().timestamp();
+    match auth.verify_user_signature(user, source.key_id.as_deref(), sig, now) {
+        Some(true) => Some(user.to_string()),
+        _ => {
+            tracing::warn!(peer = %source.peer_ip, "invalid signed user header");
+            None
         }
-    } else if is_trusted(&source.peer_ip, &cfg.auto_block.trusted_proxies) {
-        Some(user.to_string())
-    } else {
-        None
     }
 }
 

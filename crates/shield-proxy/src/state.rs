@@ -9,6 +9,7 @@ use shield_core::{ActiveRequestTable, Registry};
 use tokio::sync::Semaphore;
 
 use crate::auth::Authenticator;
+use crate::event_gate::EventGate;
 use crate::integrity::{parse_prompts, IntegrityShared, ProbeDeps, DEFAULT_PROMPTS};
 use crate::jwt::JwtVerifier;
 use crate::quota::QuotaTracker;
@@ -58,6 +59,8 @@ pub(crate) struct Inner {
     pub tool_pins: DefinitionPins,
     /// JWT bearer verification (D13).
     pub jwt: Option<JwtVerifier>,
+    /// Per-address aggregation of low-value transport events (OPS-1).
+    pub event_gate: EventGate,
 }
 
 impl AppState {
@@ -126,6 +129,7 @@ impl AppState {
                 ),
                 tool_pins: DefinitionPins::default(),
                 jwt,
+                event_gate: EventGate::new(),
                 client,
                 registry,
                 config,
@@ -191,5 +195,6 @@ impl AppState {
     pub fn housekeeping(&self) {
         self.inner.limits.housekeeping();
         self.inner.quota.housekeeping();
+        self.inner.event_gate.housekeeping();
     }
 }

@@ -341,3 +341,34 @@ fn inbound_action_and_notify_format() {
         NotifyFormat::Generic
     );
 }
+
+/// ING-1: a catch-all trusted proxy lets any client forge its IP.
+#[test]
+fn trusted_proxies_catch_all_rejected() {
+    for net in ["0.0.0.0/0", "::/0"] {
+        let yaml = format!(
+            "upstream: {{ url: 'http://127.0.0.1:1' }}\nauth: {{ keys: [ {{ id: a, key: secret }} ] }}\nauto_block: {{ trusted_proxies: ['{net}'] }}\n"
+        );
+        let err = Config::from_yaml_str_with(&yaml, |_| None).unwrap_err();
+        assert!(err.to_string().contains("trusted_proxies"), "{err}");
+    }
+    let ok = "upstream: { url: 'http://127.0.0.1:1' }\nauth: { keys: [ { id: a, key: secret } ] }\nauto_block: { trusted_proxies: ['10.0.0.0/8'] }\n";
+    Config::from_yaml_str_with(ok, |_| None).unwrap();
+}
+
+/// ING-4: optional auth with keys configured warns that RBAC is skippable.
+#[test]
+fn optional_auth_with_keys_warns() {
+    let cfg = Config::from_yaml_str_with(
+        "upstream: { url: 'http://127.0.0.1:1' }\nauth: { required: false, keys: [ { id: a, key: secret } ] }\n",
+        |_| None,
+    )
+    .unwrap();
+    assert!(cfg.warnings().iter().any(|w| w.contains("skip per-key RBAC")));
+    let cfg = Config::from_yaml_str_with(
+        "upstream: { url: 'http://127.0.0.1:1' }\nauth: { keys: [ { id: a, key: secret } ] }\n",
+        |_| None,
+    )
+    .unwrap();
+    assert!(!cfg.warnings().iter().any(|w| w.contains("skip per-key RBAC")));
+}

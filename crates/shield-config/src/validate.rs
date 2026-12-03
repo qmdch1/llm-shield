@@ -218,6 +218,14 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     if cfg.auto_block.escalation.is_empty() {
         e.push("auto_block.escalation must not be empty".into());
     }
+    for n in &cfg.auto_block.trusted_proxies {
+        if n.prefix_len() == 0 {
+            e.push(format!(
+                "auto_block.trusted_proxies must not contain {n}: every client could forge \
+                 X-Forwarded-For and choose its own client IP; list your proxies' addresses"
+            ));
+        }
+    }
 
     // notify
     for t in &cfg.notify.targets {
@@ -346,6 +354,23 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
     }
     if !cfg.response_dlp.enabled {
         w.push("response_dlp.enabled is false: responses are not inspected".into());
+    }
+    if cfg.auth.legacy_user_signature {
+        w.push(
+            "auth.legacy_user_signature is true: unsigned-timestamp X-Shield-User signatures \
+             are accepted and can be replayed with any key; migrate app servers to \
+             t=<unix>,v1=<hmac> and turn it off"
+                .into(),
+        );
+    }
+    if !cfg.auth.required && !cfg.auth.keys.is_empty() {
+        w.push(
+            "auth.required is false but auth.keys are configured: requests without an \
+             Authorization header are accepted anonymously and skip per-key RBAC (models, \
+             allow_tools, max_tokens_cap, max_n, daily_tokens); set auth.required: true to \
+             enforce key policies"
+                .into(),
+        );
     }
     if ib.unknown_fields == UnknownFieldsPolicy::Allow {
         w.push("inbound.unknown_fields is allow: unvalidated fields reach the backend".into());

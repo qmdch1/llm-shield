@@ -87,23 +87,24 @@ async fn client_cannot_choose_the_salt() {
 
 #[tokio::test]
 async fn per_user_separates_signed_users() {
-    // Without a user secret, X-Shield-User is trusted from trusted proxies
-    // (the test client connects from 127.0.0.1).
+    // X-Shield-User is honoured only with a valid signature (ING-2).
     let s = start(
-        |y| {
-            isolation("per_user")(y).replace(
-                "integrity_probe:",
-                "auto_block:\n  trusted_proxies: [\"127.0.0.1/32\"]\nintegrity_probe:",
-            )
-        },
+        |y| isolation("per_user")(y).replace("auth:\n", "auth:\n  signed_user_secret: \"user-secret\"\n"),
         |r| r,
     )
     .await;
     let mut salts = Vec::new();
     for user in ["alice", "bob", "alice"] {
+        let sig = shield_proxy::auth::sign_user(
+            b"user-secret",
+            chrono::Utc::now().timestamp(),
+            Some("test-key"),
+            user,
+        );
         let resp = s
             .post("/v1/chat/completions")
             .header("X-Shield-User", user)
+            .header("X-Shield-User-Signature", sig)
             .json(&chat_body("hi", false))
             .send()
             .await

@@ -1,5 +1,12 @@
 //! Client IP resolution. `X-Forwarded-For` is honoured only when the TCP
 //! peer is a trusted proxy.
+//!
+//! The chain is walked from the right (the entries appended by our own
+//! proxies) to the left (entries the client wrote itself). The first
+//! untrusted address is the client. The walk is bounded; if the bound is
+//! reached before an untrusted address is found, the last trusted hop is
+//! used. A client-written entry is never chosen just because the chain is
+//! long.
 
 use std::net::IpAddr;
 
@@ -7,27 +14,53 @@ use axum::http::HeaderMap;
 use ipnet::IpNet;
 use shield_core::Source;
 
+/// Most `X-Forwarded-For` bytes examined (all header values together).
+pub const MAX_XFF_BYTES: usize = 8 * 1024;
+/// Most hops walked from the right.
+pub const MAX_XFF_HOPS: usize = 64;
+/// Rightmost entries kept in `Source::forwarded_chain` (for events).
+const KEPT_CHAIN: usize = 32;
+
 pub fn is_trusted(ip: &IpAddr, trusted: &[IpNet]) -> bool {
     trusted.iter().any(|n| n.contains(ip))
 }
 
+/// `X-Forwarded-For` entries right-to-left, bounded by [`MAX_XFF_BYTES`] and
+/// [`MAX_XFF_HOPS`]. A header value that is not visible ASCII becomes an
+/// empty (unparsable) entry, which stops the walk.
+fn entries_rev(headers: &HeaderMap) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut bytes = 0usize;
+    let values: Vec<_> = headers.get_all("x-forwarded-for").iter().collect();
+    for v in values.into_iter().rev() {
+        let Ok(s) = v.to_str() else {
+            out.push(String::new());
+            return out;
+        };
+        for e in s.rsplit(',') {
+            let e = e.trim();
+            bytes += e.len() + 1;
+            if bytes > MAX_XFF_BYTES || out.len() >= MAX_XFF_HOPS {
+                return out;
+            }
+            if !e.is_empty() {
+                out.push(e.to_string());
+            }
+        }
+    }
+    out
+}
+
 /// Builds the [`Source`] for a request (no auth info yet).
 pub fn resolve_source(peer_ip: IpAddr, headers: &HeaderMap, trusted: &[IpNet]) -> Source {
-    let forwarded_chain: Vec<String> = headers
-        .get_all("x-forwarded-for")
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .take(32)
-        .collect();
+    let rev = entries_rev(headers);
 
     let mut client_ip = peer_ip;
     if is_trusted(&peer_ip, trusted) {
-        // Walk right-to-left, skipping trusted hops; the first untrusted
-        // (or unparsable -> stop) entry is the client.
-        for entry in forwarded_chain.iter().rev() {
+        // Right-to-left, skipping trusted hops; the first untrusted entry is
+        // the client. An unparsable entry (or the end of the bounded walk)
+        // leaves the last trusted hop as the client.
+        for entry in &rev {
             match entry.parse::<IpAddr>() {
                 Ok(ip) => {
                     client_ip = ip;
@@ -39,6 +72,14 @@ pub fn resolve_source(peer_ip: IpAddr, headers: &HeaderMap, trusted: &[IpNet]) -
             }
         }
     }
+
+    let mut forwarded_chain: Vec<String> = rev
+        .into_iter()
+        .filter(|e| !e.is_empty())
+        .take(KEPT_CHAIN)
+        .map(|e| e.chars().take(64).collect())
+        .collect();
+    forwarded_chain.reverse();
 
     let user_agent = headers
         .get(axum::http::header::USER_AGENT)
@@ -81,5 +122,38 @@ mod tests {
             &trusted,
         );
         assert_eq!(s.client_ip.to_string(), "7.7.7.7");
+    }
+
+    /// ING-1: 32+ client-written entries must not push the entry our proxy
+    /// appended out of the walk.
+    #[test]
+    fn long_spoofed_prefix_does_not_hide_real_client() {
+        let trusted: Vec<IpNet> = vec!["10.0.1.0/24".parse().unwrap()];
+        let fake: Vec<String> = (0..40).map(|i| format!("1.1.1.{i}")).collect();
+        let xff = format!("{}, 203.0.113.7", fake.join(", "));
+        let s = resolve_source("10.0.1.5".parse().unwrap(), &h(&xff), &trusted);
+        assert_eq!(s.client_ip.to_string(), "203.0.113.7");
+        assert_eq!(s.forwarded_chain.last().unwrap(), "203.0.113.7");
+        assert!(s.forwarded_chain.len() <= KEPT_CHAIN);
+
+        // Multiple header lines: the proxy's own line is the last one.
+        let mut m = HeaderMap::new();
+        m.append("x-forwarded-for", fake.join(", ").parse().unwrap());
+        m.append("x-forwarded-for", "203.0.113.8".parse().unwrap());
+        let s = resolve_source("10.0.1.5".parse().unwrap(), &m, &trusted);
+        assert_eq!(s.client_ip.to_string(), "203.0.113.8");
+    }
+
+    /// Past the bound, the last trusted hop is used, never a client entry.
+    #[test]
+    fn chain_over_bound_falls_back_to_last_trusted_hop() {
+        let trusted: Vec<IpNet> = vec!["10.0.0.0/8".parse().unwrap()];
+        let hops: Vec<String> = (0..MAX_XFF_HOPS + 5)
+            .map(|i| format!("10.0.{}.{}", i / 250, i % 250 + 1))
+            .collect();
+        let xff = format!("6.6.6.6, {}", hops.join(", "));
+        let s = resolve_source("10.9.9.9".parse().unwrap(), &h(&xff), &trusted);
+        assert_ne!(s.client_ip.to_string(), "6.6.6.6");
+        assert!(is_trusted(&s.client_ip, &trusted));
     }
 }
