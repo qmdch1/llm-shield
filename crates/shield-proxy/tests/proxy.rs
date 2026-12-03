@@ -596,13 +596,24 @@ async fn xff_ignored_from_untrusted_peer() {
 #[tokio::test]
 async fn xff_honoured_from_trusted_proxy() {
     let s = start(
-        |y| y + "auto_block:\n  trusted_proxies: [\"127.0.0.1/32\"]\n",
+        |y| {
+            y.replace("auth:\n", "auth:\n  signed_user_secret: \"user-secret\"\n")
+                + "auto_block:\n  trusted_proxies: [\"127.0.0.1/32\"]\n"
+        },
         |r| r.with_detector(Arc::new(DummyDetector)),
     )
     .await;
+    // The user header needs a signature bound to the API key (ING-2).
+    let sig = shield_proxy::auth::sign_user(
+        b"user-secret",
+        chrono::Utc::now().timestamp(),
+        Some("test-key"),
+        "kim",
+    );
     s.post("/v1/chat/completions")
         .header("x-forwarded-for", "6.6.6.6, 7.7.7.7")
         .header("x-shield-user", "kim")
+        .header("x-shield-user-signature", sig)
         .json(&chat_body("BADWORD", false))
         .send()
         .await

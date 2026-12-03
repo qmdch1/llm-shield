@@ -43,6 +43,51 @@ pub struct Authenticator {
     required: bool,
     keys: Vec<KeyEntry>,
     user_secret: Option<Vec<u8>>,
+    legacy_user_signature: bool,
+}
+
+/// Largest accepted |now - t| of a user signature, seconds.
+pub const USER_SIGNATURE_MAX_SKEW_S: u64 = 300;
+
+/// The signed string of a user signature: `"<t>.<key_id or ->.<user>"`.
+pub fn user_signature_payload(t: i64, key_id: Option<&str>, user: &str) -> String {
+    format!("{t}.{}.{user}", key_id.unwrap_or("-"))
+}
+
+/// Builds a `<signed_user_header>-Signature` value (for app servers and
+/// tests): `t=<t>,v1=<hex HMAC-SHA256(secret, payload)>`.
+pub fn sign_user(secret: &[u8], t: i64, key_id: Option<&str>, user: &str) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("HMAC accepts any key length");
+    mac.update(user_signature_payload(t, key_id, user).as_bytes());
+    format!("t={t},v1={}", hex::encode(mac.finalize().into_bytes()))
+}
+
+/// A principal id (user or key id) is unambiguous inside principal strings
+/// (`user:<key>:<user>`, `key:<k>|user:<u>`, block targets): non-empty, at
+/// most 128 chars, no `:`, `|`, whitespace at the ends or control chars.
+pub fn valid_principal_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().count() <= 128
+        && s.trim() == s
+        && !s.chars().any(|c| c == ':' || c == '|' || c.is_control())
+}
+
+/// Escapes an identity that came from a verified source we do not control
+/// (JWT claim, certificate SAN) so it is a valid principal id: `%`, `:`,
+/// `|` and control chars are percent-encoded, length capped at 128.
+pub fn escape_principal_id(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.trim().chars() {
+        if c == '%' || c == ':' || c == '|' || c.is_control() {
+            let mut buf = [0u8; 4];
+            for b in c.encode_utf8(&mut buf).bytes() {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out.chars().take(128).collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +127,7 @@ impl Authenticator {
                 .signed_user_secret
                 .as_ref()
                 .map(|s| s.as_bytes().to_vec()),
+            legacy_user_signature: cfg.legacy_user_signature,
         }
     }
 
@@ -146,16 +192,58 @@ impl Authenticator {
         (found != u64::MAX).then_some(found as usize)
     }
 
-    /// Verifies `<header>-Signature: hex(HMAC_SHA256(secret, user))`.
-    /// Returns `None` if no secret is configured.
-    pub fn verify_user_signature(&self, user: &str, signature_hex: &str) -> Option<bool> {
+    /// Verifies the end-user signature header
+    /// `t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<key_id or ->.<user>")>`
+    /// at `now` (unix seconds). The timestamp must be within
+    /// [`USER_SIGNATURE_MAX_SKEW_S`] of `now`. With `legacy_user_signature`
+    /// a bare `hex(HMAC-SHA256(secret, user))` is also accepted. Returns
+    /// `None` if no secret is configured.
+    pub fn verify_user_signature(
+        &self,
+        user: &str,
+        key_id: Option<&str>,
+        header: &str,
+        now: i64,
+    ) -> Option<bool> {
         let secret = self.user_secret.as_ref()?;
-        let Ok(sig) = hex::decode(signature_hex.trim()) else {
+        let header = header.trim();
+        let mut t = None;
+        let mut sigs = Vec::new();
+        let mut structured = false;
+        for part in header.split(',') {
+            let Some((k, v)) = part.trim().split_once('=') else {
+                continue;
+            };
+            structured = true;
+            match k.trim() {
+                "t" => t = v.trim().parse::<i64>().ok(),
+                "v1" => sigs.push(v.trim()),
+                _ => {}
+            }
+        }
+        if !structured {
+            if !self.legacy_user_signature {
+                return Some(false);
+            }
+            let Ok(sig) = hex::decode(header) else {
+                return Some(false);
+            };
+            let mut mac = Hmac::<Sha256>::new_from_slice(secret).ok()?;
+            mac.update(user.as_bytes());
+            return Some(mac.verify_slice(&sig).is_ok());
+        }
+        let Some(t) = t else { return Some(false) };
+        if now.abs_diff(t) > USER_SIGNATURE_MAX_SKEW_S {
             return Some(false);
-        };
-        let mut mac = Hmac::<Sha256>::new_from_slice(secret).ok()?;
-        mac.update(user.as_bytes());
-        Some(mac.verify_slice(&sig).is_ok())
+        }
+        let mut ok = false;
+        for sig in sigs {
+            let Ok(sig) = hex::decode(sig) else { continue };
+            let mut mac = Hmac::<Sha256>::new_from_slice(secret).ok()?;
+            mac.update(user_signature_payload(t, key_id, user).as_bytes());
+            ok |= mac.verify_slice(&sig).is_ok();
+        }
+        Some(ok)
     }
 
     pub fn has_user_secret(&self) -> bool {
@@ -203,6 +291,7 @@ mod tests {
                 },
             ],
             signed_user_secret: Some("s".into()),
+            legacy_user_signature: false,
             jwt: None,
         })
     }
@@ -256,10 +345,58 @@ mod tests {
     #[test]
     fn user_signature() {
         let a = auth();
+        let now = 1_700_000_000;
+        let sig = sign_user(b"s", now, Some("a"), "kim");
+        assert_eq!(a.verify_user_signature("kim", Some("a"), &sig, now), Some(true));
+        assert_eq!(
+            a.verify_user_signature("kim", Some("a"), &sig, now + 300),
+            Some(true)
+        );
+        // Bound to user, key and time.
+        assert_eq!(a.verify_user_signature("lee", Some("a"), &sig, now), Some(false));
+        assert_eq!(a.verify_user_signature("kim", Some("b"), &sig, now), Some(false));
+        assert_eq!(a.verify_user_signature("kim", None, &sig, now), Some(false));
+        assert_eq!(
+            a.verify_user_signature("kim", Some("a"), &sig, now + 301),
+            Some(false),
+            "stale signature"
+        );
+        assert_eq!(
+            a.verify_user_signature("kim", Some("a"), &sig.replace("t=", "t=1"), now),
+            Some(false)
+        );
+        let anon = sign_user(b"s", now, None, "kim");
+        assert_eq!(a.verify_user_signature("kim", None, &anon, now), Some(true));
+        assert_eq!(a.verify_user_signature("kim", None, "garbage", now), Some(false));
+    }
+
+    #[test]
+    fn legacy_user_signature_only_when_enabled() {
         let mut mac = Hmac::<Sha256>::new_from_slice(b"s").unwrap();
         mac.update(b"kim");
-        let sig = hex::encode(mac.finalize().into_bytes());
-        assert_eq!(a.verify_user_signature("kim", &sig), Some(true));
-        assert_eq!(a.verify_user_signature("lee", &sig), Some(false));
+        let legacy = hex::encode(mac.finalize().into_bytes());
+        let a = auth();
+        assert_eq!(a.verify_user_signature("kim", None, &legacy, 0), Some(false));
+        let mut cfg = AuthConfig {
+            signed_user_secret: Some("s".into()),
+            ..AuthConfig::default()
+        };
+        cfg.legacy_user_signature = true;
+        let a = Authenticator::from_config(&cfg);
+        assert_eq!(a.verify_user_signature("kim", None, &legacy, 0), Some(true));
+        assert_eq!(a.verify_user_signature("lee", None, &legacy, 0), Some(false));
+        let none = Authenticator::from_config(&AuthConfig::default());
+        assert_eq!(none.verify_user_signature("kim", None, &legacy, 0), None);
+    }
+
+    #[test]
+    fn principal_ids() {
+        assert!(valid_principal_id("kim"));
+        assert!(valid_principal_id("user@corp.example"));
+        for bad in ["", "a:b", "a|b", "a\nb", " a", &"x".repeat(129)] {
+            assert!(!valid_principal_id(bad), "{bad:?}");
+        }
+        assert_eq!(escape_principal_id("spiffe://a|b%"), "spiffe%3A//a%7Cb%25");
+        assert!(valid_principal_id(&escape_principal_id("a:b\u{7}|c")));
     }
 }

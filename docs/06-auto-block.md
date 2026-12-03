@@ -21,6 +21,37 @@ Clear-cut attacks are blocked automatically. However, the target of a block must
 
 The app server attaches `X-Shield-User: <user ID>` and an HMAC signature header to each request. `X-Forwarded-For` is trusted only when it comes from an IP registered in `trusted_proxies`.
 
+### Signed user header
+
+`X-Shield-User` is honoured **only** with a valid signature (`auth.signed_user_secret`). It is never trusted because of the peer address: without a secret, or with a missing, stale or wrong signature, the header is ignored and the request is attributed to its API key / IP. (An unsigned header would let an attacker rotate random user ids to dodge auto-block, or send a colleague's id to get them blocked.)
+
+```
+X-Shield-User: kim
+X-Shield-User-Signature: t=<unix seconds>,v1=<hex(HMAC_SHA256(secret, "<t>.<key_id>.<user>"))>
+```
+
+- `t` must be within 300 seconds of Shield's clock.
+- `<key_id>` is the `id` of the API key the request authenticates with (`-` for a request without a key), so a signature cannot be replayed with another key.
+- The user id must be 1-128 characters without `:`, `|`, control characters or surrounding spaces.
+- The old format `hex(HMAC_SHA256(secret, user))` (no timestamp, not key-bound, replayable) is accepted only with `auth.legacy_user_signature: true` (default `false`); use it only while migrating app servers.
+
+Example (Python app server):
+
+```python
+import hashlib, hmac, time
+
+def shield_user_headers(secret: bytes, key_id: str, user: str) -> dict:
+    t = str(int(time.time()))
+    mac = hmac.new(secret, f"{t}.{key_id}.{user}".encode(), hashlib.sha256).hexdigest()
+    return {"X-Shield-User": user, "X-Shield-User-Signature": f"t={t},v1={mac}"}
+```
+
+### Trusted proxies and IP blocks
+
+- `X-Forwarded-For` is walked from the right: hops in `trusted_proxies` are skipped and the first untrusted address is the client. At most 64 hops / 8 KiB are examined; if no untrusted address is found within that bound, the last trusted hop is used (never an entry the client wrote). `0.0.0.0/0` and `::/0` are rejected in `trusted_proxies`.
+- The IP block list is checked before authentication for **every** request. A request on a blocked IP gets through only with a **valid** credential (API key or JWT), which is then checked against its own key / user block. Any invalid credential (bogus key, `Authorization: Basic ...`) on a blocked IP is refused with 403.
+- Rejections of unauthenticated traffic (404, admin-endpoint probes, 401, 429, IP deny) are rate limited per IP before any event is emitted, and summarized: at most one event per IP and rule per 60 seconds, with the number of suppressed repeats in the finding evidence.
+
 ## Immediate-Block Signals
 
 **Safe to block immediately** (protocol level; a legitimate user would never produce these)

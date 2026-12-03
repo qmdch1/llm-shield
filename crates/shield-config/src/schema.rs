@@ -306,10 +306,17 @@ pub struct AuthConfig {
     pub required: bool,
     #[serde(default)]
     pub keys: Vec<ApiKeyConfig>,
-    /// HMAC-SHA256 secret used to verify `X-Shield-User` from app servers
-    /// (signature header: `<signed_user_header>-Signature`, hex).
+    /// HMAC-SHA256 secret used to verify `X-Shield-User` from app servers.
+    /// Signature header `<signed_user_header>-Signature`:
+    /// `t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<key_id or ->.<user>")>`,
+    /// accepted within 300 s of the proxy clock. Without a secret the user
+    /// header is ignored (it is never trusted by peer address).
     #[serde(default)]
     pub signed_user_secret: Option<String>,
+    /// Also accept the old signature format `hex(HMAC-SHA256(secret, user))`
+    /// (no timestamp, not bound to the API key: replayable). Migration only.
+    #[serde(default)]
+    pub legacy_user_signature: bool,
     /// JWT bearer tokens (D13), accepted alongside API keys.
     #[serde(default)]
     pub jwt: Option<JwtConfig>,
@@ -321,6 +328,7 @@ impl Default for AuthConfig {
             required: true,
             keys: Vec::new(),
             signed_user_secret: None,
+            legacy_user_signature: false,
             jwt: None,
         }
     }

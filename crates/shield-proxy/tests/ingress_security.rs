@@ -1,0 +1,138 @@
+//! Ingress security regressions: signed end-user header, pre-auth IP
+//! blocks, event floods, egress window, message fields, ids and names.
+mod common;
+
+use std::sync::Arc;
+
+use common::*;
+use shield_core::EventKind;
+
+const USER_SECRET: &str = "user-hmac-secret-0123456789";
+
+fn with_user_secret(y: String) -> String {
+    y.replace(
+        "auth:\n",
+        &format!("auth:\n  signed_user_secret: \"{USER_SECRET}\"\n"),
+    ) + "auto_block:\n  trusted_proxies: [\"127.0.0.1/32\"]\n"
+}
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+/// The user id recorded on the event of a request blocked by the detector.
+async fn blocked_user(s: &Shield, headers: &[(&str, String)]) -> Option<String> {
+    s.sink.clear();
+    let mut rb = s.post("/v1/chat/completions");
+    for (k, v) in headers {
+        rb = rb.header(*k, v);
+    }
+    let resp = rb.json(&chat_body("BADWORD", false)).send().await.unwrap();
+    assert_eq!(resp.status(), 403);
+    let evs = s
+        .events_where(|e| e.kind == EventKind::InboundBlocked)
+        .await;
+    evs[0].source.user_id.clone()
+}
+
+/// ING-2: an unsigned `X-Shield-User` is ignored, even from a trusted
+/// proxy, with or without a secret configured.
+#[tokio::test]
+async fn unsigned_user_header_ignored_from_trusted_proxy() {
+    let s = start(
+        |y| y + "auto_block:\n  trusted_proxies: [\"127.0.0.1/32\"]\n",
+        |r| r.with_detector(Arc::new(DummyDetector)),
+    )
+    .await;
+    let user = blocked_user(&s, &[("x-shield-user", "victim".into())]).await;
+    assert_eq!(user, None);
+
+    let s = start(with_user_secret, |r| r.with_detector(Arc::new(DummyDetector))).await;
+    let user = blocked_user(&s, &[("x-shield-user", "victim".into())]).await;
+    assert_eq!(user, None);
+}
+
+/// ING-2: the signature is timestamped and bound to the API key.
+#[tokio::test]
+async fn signed_user_header_requires_fresh_key_bound_signature() {
+    let s = start(with_user_secret, |r| r.with_detector(Arc::new(DummyDetector))).await;
+    let secret = USER_SECRET.as_bytes();
+    let sign = |t, key: Option<&str>, user| shield_proxy::auth::sign_user(secret, t, key, user);
+
+    let ok = sign(now(), Some("test-key"), "kim");
+    let user = blocked_user(
+        &s,
+        &[("x-shield-user", "kim".into()), ("x-shield-user-signature", ok)],
+    )
+    .await;
+    assert_eq!(user.as_deref(), Some("kim"));
+
+    for bad in [
+        sign(now() - 301, Some("test-key"), "kim"),
+        sign(now(), Some("limited-key"), "kim"),
+        sign(now(), None, "kim"),
+        sign(now(), Some("test-key"), "lee"),
+    ] {
+        let user = blocked_user(
+            &s,
+            &[("x-shield-user", "kim".into()), ("x-shield-user-signature", bad)],
+        )
+        .await;
+        assert_eq!(user, None);
+    }
+
+    // Legacy format is off by default.
+    use hmac::{Hmac, Mac};
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret).unwrap();
+    mac.update(b"kim");
+    let legacy = hex::encode(mac.finalize().into_bytes());
+    let user = blocked_user(
+        &s,
+        &[
+            ("x-shield-user", "kim".into()),
+            ("x-shield-user-signature", legacy.clone()),
+        ],
+    )
+    .await;
+    assert_eq!(user, None);
+
+    let s = start(
+        |y| with_user_secret(y).replace("auth:\n", "auth:\n  legacy_user_signature: true\n"),
+        |r| r.with_detector(Arc::new(DummyDetector)),
+    )
+    .await;
+    let user = blocked_user(
+        &s,
+        &[
+            ("x-shield-user", "kim".into()),
+            ("x-shield-user-signature", legacy),
+        ],
+    )
+    .await;
+    assert_eq!(user.as_deref(), Some("kim"));
+}
+
+/// OPS-8: any Authorization header used to skip the pre-auth IP block.
+#[tokio::test]
+async fn ip_block_applies_to_requests_with_bogus_credentials() {
+    let bl = Arc::new(TestBlockList::default());
+    *bl.blocked_ip.lock().unwrap() = Some("127.0.0.1".parse().unwrap());
+    let s = start(|y| y, {
+        let bl = bl.clone();
+        |r| r.with_blocklist(bl)
+    })
+    .await;
+    for auth in ["Basic eA==", "Bearer not-a-real-key", "Bearer"] {
+        let resp = s
+            .client
+            .post(format!("{}/v1/chat/completions", s.url))
+            .header("authorization", auth)
+            .json(&chat_body("hi", false))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403, "{auth}");
+    }
+    assert_eq!(*bl.auth_failures.lock().unwrap(), 0);
+    assert_eq!(s.mock.hits(), 0);
+}

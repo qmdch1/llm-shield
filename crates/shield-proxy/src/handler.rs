@@ -31,7 +31,7 @@ use shield_core::{
 use uuid::Uuid;
 
 use crate::auth::AuthOutcome;
-use crate::client_ip::{is_trusted, resolve_source};
+use crate::client_ip::resolve_source;
 use crate::error::ApiError;
 use crate::pipeline::{inbound_text_only, run_inbound};
 use crate::quota::{Reservation, StreamMeter};
@@ -251,22 +251,22 @@ async fn handle_inner(
             }
         }
     }
-    // A request that presents a bearer token is checked after
-    // authentication (step 6), with its identity, so blocks earned by
-    // unauthenticated traffic from a shared IP (NAT, proxy) never lock out
-    // valid keys. A bogus token still ends in 401 at step 5.
+    // Pre-auth block list check (IP principal) for every request. A
+    // request that presents credentials may continue only to prove them:
+    // a VALID credential is then checked against its own identity (step 6),
+    // so blocks earned by unauthenticated traffic from a shared IP (NAT,
+    // proxy) never lock out valid keys. Any invalid credential (bogus key,
+    // `Basic ...`) on a blocked IP ends in 403 at step 5.
     let presents_token = req
         .headers()
-        .get(axum::http::header::AUTHORIZATION)
+        .contains_key(axum::http::header::AUTHORIZATION);
+    let ip_blocked = state
+        .registry()
+        .blocklist
+        .is_blocked(&source)
+        .await
         .is_some();
-    if !presents_token
-        && state
-            .registry()
-            .blocklist
-            .is_blocked(&source)
-            .await
-            .is_some()
-    {
+    if ip_blocked && !presents_token {
         return Err(ApiError::blocked());
     }
 
@@ -360,7 +360,9 @@ async fn handle_inner(
     };
     let key = match outcome {
         AuthOutcome::Ok(idx) => Some(state.inner.auth.key(idx).clone()),
+        AuthOutcome::Anonymous if ip_blocked => return Err(ApiError::blocked()),
         AuthOutcome::Anonymous => None,
+        AuthOutcome::Failed if ip_blocked => return Err(ApiError::blocked()),
         AuthOutcome::Failed => {
             let block = state
                 .registry()
@@ -387,13 +389,17 @@ async fn handle_inner(
     };
     source.key_id = key.as_ref().map(|k| k.id.clone());
     // End-user identity: JWT claim > mTLS certificate > signed header.
+    // Externally verified identities are escaped into unambiguous
+    // principal ids; the signed header must already be one.
     source.user_id = jwt_user
         .or(cert_user)
+        .map(|u| crate::auth::escape_principal_id(&u))
+        .filter(|u| !u.is_empty())
         .or_else(|| signed_user(state, req.headers(), &source));
     cx.source = source.clone();
 
     // 6. Block list with identity.
-    if (presents_token || source.key_id.is_some() || source.user_id.is_some())
+    if (source.key_id.is_some() || source.user_id.is_some())
         && state
             .registry()
             .blocklist
@@ -822,7 +828,10 @@ struct Held {
     input_tokens: u64,
 }
 
-/// Resolves the signed end-user id (`X-Shield-User`).
+/// Resolves the signed end-user id (`X-Shield-User`). The header is
+/// honoured only with a valid, fresh signature bound to the request's API
+/// key (`auth.signed_user_secret`); otherwise it is ignored, whatever the
+/// peer address (ING-2). The header is never forwarded upstream.
 fn signed_user(state: &AppState, headers: &HeaderMap, source: &Source) -> Option<String> {
     let cfg = state.config();
     let name = cfg.auto_block.signed_user_header.as_str();
@@ -830,23 +839,26 @@ fn signed_user(state: &AppState, headers: &HeaderMap, source: &Source) -> Option
         .get(name)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
-        .filter(|u| !u.is_empty() && u.len() <= 128)?;
+        .filter(|u| !u.is_empty())?;
     let auth = &state.inner.auth;
-    if auth.has_user_secret() {
-        let sig = headers
-            .get(format!("{name}-Signature"))
-            .and_then(|v| v.to_str().ok())?;
-        match auth.verify_user_signature(user, sig) {
-            Some(true) => Some(user.to_string()),
-            _ => {
-                tracing::warn!(peer = %source.peer_ip, "invalid signed user header");
-                None
-            }
+    if !auth.has_user_secret() {
+        tracing::debug!(peer = %source.peer_ip, "user header ignored: no signed_user_secret");
+        return None;
+    }
+    if !crate::auth::valid_principal_id(user) {
+        tracing::warn!(peer = %source.peer_ip, "invalid user id in signed user header");
+        return None;
+    }
+    let sig = headers
+        .get(format!("{name}-Signature"))
+        .and_then(|v| v.to_str().ok())?;
+    let now = chrono::Utc::now().timestamp();
+    match auth.verify_user_signature(user, source.key_id.as_deref(), sig, now) {
+        Some(true) => Some(user.to_string()),
+        _ => {
+            tracing::warn!(peer = %source.peer_ip, "invalid signed user header");
+            None
         }
-    } else if is_trusted(&source.peer_ip, &cfg.auto_block.trusted_proxies) {
-        Some(user.to_string())
-    } else {
-        None
     }
 }
 

@@ -355,6 +355,14 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
     if !cfg.response_dlp.enabled {
         w.push("response_dlp.enabled is false: responses are not inspected".into());
     }
+    if cfg.auth.legacy_user_signature {
+        w.push(
+            "auth.legacy_user_signature is true: unsigned-timestamp X-Shield-User signatures \
+             are accepted and can be replayed with any key; migrate app servers to \
+             t=<unix>,v1=<hmac> and turn it off"
+                .into(),
+        );
+    }
     if !cfg.auth.required && !cfg.auth.keys.is_empty() {
         w.push(
             "auth.required is false but auth.keys are configured: requests without an \
