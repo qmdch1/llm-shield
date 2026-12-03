@@ -333,6 +333,241 @@ fn rules() -> &'static Vec<Rule> {
     })
 }
 
+// ------------------------------------------------------------------ normalized views
+
+/// High-value prefixed rules that are re-run on normalized views (RSP-8).
+const VIEW_RULE_IDS: &[&str] = &[
+    "dlp.secret.aws_access_key",
+    "dlp.secret.github_token",
+    "dlp.secret.gitlab_token",
+    "dlp.secret.slack_token",
+    "dlp.secret.anthropic_key",
+    "dlp.secret.openai_key",
+    "dlp.secret.jwt",
+    "dlp.secret.huggingface_token",
+];
+
+/// Zero-width / format characters dropped by every view.
+fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{2069}' | '\u{FEFF}' | '\u{00AD}' | '\u{180E}' | '\u{034F}'
+        | '\u{061C}' | '\u{E0000}'..='\u{E007F}' | '\u{FE00}'..='\u{FE0F}')
+}
+
+/// Separators inserted inside a token (`AKIA-IOSF...`, `ghp_ab.cd...`).
+fn is_token_separator(c: char) -> bool {
+    matches!(
+        c,
+        '-' | '_' | '.' | ',' | ':' | ';' | '|' | '/' | '\\' | '·' | '•' | '‐'..='―' | '⁃' | '−'
+    )
+}
+
+/// Fullwidth ASCII (U+FF01..U+FF5E) and the ideographic space folded.
+fn fold_width(c: char) -> char {
+    match c {
+        '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+        '\u{3000}' => ' ',
+        c => c,
+    }
+}
+
+/// Bytes after a candidate prefix that the normalized views cover.
+const VIEW_WINDOW: usize = 512;
+
+/// `buf[from..to]` width-folded with format chars and `drop` chars
+/// removed, and the source byte range of every view byte.
+fn view(
+    buf: &str,
+    from: usize,
+    to: usize,
+    drop: impl Fn(char) -> bool,
+) -> (String, Vec<(usize, usize)>) {
+    let mut v = String::new();
+    let mut map = Vec::new();
+    for (i, c) in buf[from..to].char_indices() {
+        let f = fold_width(c);
+        if is_format_char(c) || drop(f) {
+            continue;
+        }
+        let (s, e) = (from + i, from + i + c.len_utf8());
+        let before = v.len();
+        v.push(f);
+        for _ in before..v.len() {
+            map.push((s, e));
+        }
+    }
+    (v, map)
+}
+
+/// Separator-free forms of the prefixed rules for the view without
+/// in-token separators: `(rule id, regex, prio)`.
+fn joined_rules() -> &'static [(&'static str, Regex, u8)] {
+    static R: OnceLock<Vec<(&'static str, Regex, u8)>> = OnceLock::new();
+    R.get_or_init(|| {
+        [
+            (
+                "dlp.secret.aws_access_key",
+                r"(?:AKIA|ASIA|AGPA|AIDA|AROA|ANPA|ANVA|AIPA)[A-Z0-9]{16}",
+                80,
+            ),
+            (
+                "dlp.secret.github_token",
+                r"gh[pousr][A-Za-z0-9]{36,100}|githubpat[A-Za-z0-9]{40,120}",
+                85,
+            ),
+            ("dlp.secret.gitlab_token", r"glpat[A-Za-z0-9]{20,100}", 85),
+            (
+                "dlp.secret.slack_token",
+                r"xox[abeprs][A-Za-z0-9]{10,120}",
+                85,
+            ),
+            ("dlp.secret.anthropic_key", r"skant[A-Za-z0-9]{20,160}", 90),
+            (
+                "dlp.secret.openai_key",
+                r"sk(?:proj|svcacct|admin)?[A-Za-z0-9]{32,160}",
+                80,
+            ),
+            ("dlp.secret.huggingface_token", r"hf[A-Za-z0-9]{30,64}", 85),
+        ]
+        .into_iter()
+        .map(|(id, pat, prio)| (id, crate::util::new_regex(pat).expect("static regex"), prio))
+        .collect()
+    })
+}
+
+/// A prefix of a [`VIEW_RULE_IDS`] token at a word start (lowercase
+/// prefixes must be followed by a separator: `sk-`, `ghp_`, `hf_` ...).
+fn view_prefix_re() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        crate::util::new_regex(
+            r"(?:^|[^A-Za-z0-9])(?:AKIA|ASIA|AGPA|AIDA|AROA|ANPA|ANVA|AIPA|eyJ|(?:gh[pousr]|github|glpat|xox[abeprs]|sk|hf)[^A-Za-z0-9])",
+        )
+        .expect("static regex")
+    })
+}
+
+/// Random-looking enough for a token found only in a normalized view
+/// (keeps separator-free identifiers and merged words out).
+fn view_value_ok(id: &str, val: &str) -> bool {
+    let count = |f: fn(&char) -> bool| val.chars().filter(f).count();
+    let (up, lo, dg) = (
+        count(char::is_ascii_uppercase),
+        count(char::is_ascii_lowercase),
+        count(char::is_ascii_digit),
+    );
+    match id {
+        "dlp.secret.aws_access_key" => true,
+        "dlp.secret.slack_token" => dg >= 6,
+        "dlp.secret.jwt" => true,
+        _ => dg >= 2 && up >= 2 && lo >= 2,
+    }
+}
+
+impl SecretScanner {
+    /// The high-value prefixed rules on three normalized views of
+    /// `buf[from..]`: blanks removed (`AKIA IOSF ODNN ...`, fullwidth,
+    /// zero-width), in-token separators removed but blanks kept
+    /// (`AKIA-IOSFODNN7...`, `ghp_ab-cd...`), and for AWS keys both removed.
+    /// Matches are mapped back to the original span.
+    fn scan_views(&self, buf: &str, from: usize, hits: &mut Vec<Hit>) {
+        if from >= buf.len() {
+            return;
+        }
+        // Cheap gate: an intact prefix at a word start, or fullwidth /
+        // format characters that could hide one.
+        let tail = &buf[from..];
+        let hidden = !tail.is_ascii()
+            && tail
+                .chars()
+                .any(|c| is_format_char(c) || ('\u{FF01}'..='\u{FF5E}').contains(&c));
+        // views only around candidate prefixes (found on the width-folded,
+        // format-char-free text when the window has such characters)
+        let folded = hidden.then(|| view(buf, from, buf.len(), |_| false));
+        let starts: Vec<usize> = match &folded {
+            Some((v, map)) => view_prefix_re()
+                .find_iter(v)
+                .map(|m| map[m.start()].0)
+                .collect(),
+            None => view_prefix_re()
+                .find_iter(tail)
+                .map(|m| from + m.start())
+                .collect(),
+        };
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for s in starts {
+            let mut e = (s + VIEW_WINDOW).min(buf.len());
+            while !buf.is_char_boundary(e) {
+                e += 1;
+            }
+            match ranges.last_mut() {
+                Some(last) if s <= last.1 => last.1 = last.1.max(e),
+                _ => ranges.push((s, e)),
+            }
+        }
+        for (s, e) in ranges {
+            self.scan_views_in(buf, s, e, hits);
+        }
+    }
+
+    fn scan_views_in(&self, buf: &str, from: usize, to: usize, hits: &mut Vec<Hit>) {
+        let overlaps =
+            |hits: &Vec<Hit>, s: usize, e: usize| hits.iter().any(|h| h.start < e && s < h.end);
+        // boundaries are checked on the original text (views merge words)
+        let bounded = |s: usize, e: usize, strict_end: bool| {
+            let alnum = |c: char| fold_width(c).is_ascii_alphanumeric();
+            !buf[..s].chars().next_back().is_some_and(alnum)
+                && (!strict_end || !buf[e..].chars().next().is_some_and(alnum))
+        };
+
+        // 1. blanks removed: the original regexes
+        let (v, map) = view(buf, from, to, char::is_whitespace);
+        if v.len() != to - from || !buf[from..to].is_ascii() {
+            for r in rules().iter().filter(|r| VIEW_RULE_IDS.contains(&r.id)) {
+                for m in r.re.find_iter(&v) {
+                    let (s, e) = (map[m.start()].0, map[m.end() - 1].1);
+                    if !bounded(s, e, r.strict_end) || !view_value_ok(r.id, m.as_str()) {
+                        continue;
+                    }
+                    if !overlaps(hits, s, e) {
+                        hits.push(self.hit(r.id, r.prio, s, e, e, m.as_str()));
+                    }
+                }
+            }
+        }
+
+        // 2. in-token separators removed (blanks kept), 3. both removed
+        let has_sep = buf[from..to].chars().any(is_token_separator);
+        if !has_sep {
+            return;
+        }
+        for both in [false, true] {
+            let (v, map) = if both {
+                view(buf, from, to, |c| {
+                    c.is_whitespace() || is_token_separator(c)
+                })
+            } else {
+                view(buf, from, to, is_token_separator)
+            };
+            for (id, re, prio) in joined_rules() {
+                if both && *id != "dlp.secret.aws_access_key" {
+                    continue;
+                }
+                for m in re.find_iter(&v) {
+                    let (s, e) = (map[m.start()].0, map[m.end() - 1].1);
+                    if !bounded(s, e, true) || !view_value_ok(id, m.as_str()) {
+                        continue;
+                    }
+                    if !overlaps(hits, s, e) {
+                        hits.push(self.hit(id, *prio, s, e, e, m.as_str()));
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn pem_header() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
@@ -481,6 +716,8 @@ impl Scanner for SecretScanner {
             );
             hits.extend(found);
         }
+
+        self.scan_views(buf, from, &mut hits);
 
         // opt-in keyword-free high-entropy runs
         if let Some(cfg) = self.entropy {

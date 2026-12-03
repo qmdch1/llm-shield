@@ -18,4 +18,5 @@ pub mod validators;
 mod factory;
 
 pub use factory::{register, DlpFactory, DlpOptions};
+pub use pii::PiiMask;
 pub use secrets::HighEntropy;
