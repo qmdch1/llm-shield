@@ -385,3 +385,43 @@ async fn batched_writes_keep_the_chain_and_isolate_a_bad_event() {
     assert_eq!(rep.last_seq, Some(59));
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn webhook_secret_is_encrypted_at_rest_without_a_raw_key() {
+    use sqlx::Row;
+    let e = env();
+    let (sink, handle) = start_with(&e.cfg, opts(&e.clock)).await.unwrap();
+    let store = sink.store().clone();
+    store
+        .sync_config_targets(&[NotifyTarget {
+            url: "https://all.example/hook".into(),
+            min_severity: None,
+            types: vec![],
+            secret: Some("s3cret-value".into()),
+            format: None,
+        }])
+        .await
+        .unwrap();
+    let stored: String = sqlx::query("SELECT secret_enc FROM notify_targets")
+        .fetch_one(store.pool())
+        .await
+        .unwrap()
+        .get("secret_enc");
+    assert!(!stored.contains("s3cret-value"), "{stored}");
+    assert!(!stored.starts_with("plain:"), "{stored}");
+    let t = store.targets().remove(0);
+    assert_eq!(
+        store.target_secret(&t).unwrap().as_deref(),
+        Some("s3cret-value")
+    );
+
+    // Values written by older versions are still readable.
+    sqlx::query("UPDATE notify_targets SET secret_enc = 'plain:legacy'")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    store.reload_targets().await.unwrap();
+    let t = store.targets().remove(0);
+    assert_eq!(store.target_secret(&t).unwrap().as_deref(), Some("legacy"));
+    handle.shutdown().await;
+}

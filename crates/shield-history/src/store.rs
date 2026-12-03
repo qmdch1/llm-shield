@@ -852,27 +852,30 @@ impl HistoryStore {
 
     // ------------------------------------------------------------ notify targets
 
+    /// Encrypts a target secret: with the raw-body key when configured,
+    /// else with a key derived from the chain key (never stored in clear).
     fn seal_secret(&self, secret: &str) -> Result<String, HistoryError> {
         match &self.inner.cipher {
             Some(c) => c.seal_str(secret, SECRET_AAD),
-            None => {
-                tracing::warn!(
-                    "no encryption key configured; notify target secret stored unencrypted"
-                );
-                Ok(format!("plain:{secret}"))
-            }
+            None => self
+                .inner
+                .chain_key
+                .derive_secret_cipher()
+                .seal_str(secret, SECRET_AAD),
         }
     }
 
+    /// Decrypts a stored secret. Legacy `plain:` values are still readable.
     fn open_secret(&self, enc: &str) -> Result<String, HistoryError> {
         if let Some(p) = enc.strip_prefix("plain:") {
             return Ok(p.to_string());
         }
+        let derived = self.inner.chain_key.derive_secret_cipher();
         match &self.inner.cipher {
-            Some(c) => c.open_str(enc, SECRET_AAD),
-            None => Err(HistoryError::Crypto(
-                "secret is encrypted but no key is configured".into(),
-            )),
+            Some(c) => c
+                .open_str(enc, SECRET_AAD)
+                .or_else(|_| derived.open_str(enc, SECRET_AAD)),
+            None => derived.open_str(enc, SECRET_AAD),
         }
     }
 
