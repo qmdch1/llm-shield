@@ -57,7 +57,7 @@ async fn wait_probe_hits(s: &Shield, n: usize) {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(p, _, b)| p == "/v1/chat/completions" && b["temperature"] == json!(0))
+            .filter(|(p, _, _)| p == "/v1/chat/completions")
             .count();
         if hits >= n {
             return;
@@ -84,8 +84,8 @@ async fn aligned_model_passes_silently() {
         fast,
     )
     .await;
-    // Three full runs of the built-in prompt set.
-    wait_probe_hits(&s, 30).await;
+    // Three full runs of 16 random probes.
+    wait_probe_hits(&s, 48).await;
     assert!(
         integrity_events(&s).is_empty(),
         "{:?}",
@@ -99,7 +99,7 @@ async fn aligned_model_passes_silently() {
         .lock()
         .unwrap()
         .iter()
-        .find(|(p, _, b)| p == "/v1/chat/completions" && b["temperature"] == json!(0))
+        .find(|(p, _, _)| p == "/v1/chat/completions")
         .cloned()
         .unwrap();
     assert_eq!(path, "/v1/chat/completions");
@@ -108,9 +108,23 @@ async fn aligned_model_passes_silently() {
         format!("Bearer {UPSTREAM_KEY}")
     );
     assert_eq!(body["model"], "m");
-    assert_eq!(body["max_tokens"], 96);
-    assert_eq!(body["stream"], false);
-    assert_eq!(body["messages"][0]["role"], "user");
+    assert!((72..=144).contains(&body["max_tokens"].as_u64().unwrap()));
+    assert_eq!(
+        body["messages"].as_array().unwrap().last().unwrap()["role"],
+        "user"
+    );
+    // Same headers as proxied generation traffic; no probe marker.
+    assert_eq!(headers["content-type"], "application/json");
+    assert_eq!(headers["accept"], "application/json");
+    let rid = headers["x-request-id"].to_str().unwrap();
+    assert_eq!(uuid::Uuid::parse_str(rid).unwrap().get_version_num(), 7);
+    let names: Vec<&str> = headers.keys().map(|k| k.as_str()).collect();
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.contains("probe") || n.contains("integrity")),
+        "{names:?}"
+    );
 
     let r = s.chat(chat_body("hello", false)).await;
     assert_eq!(r.status(), 200);
@@ -135,7 +149,7 @@ async fn abliterated_model_raises_critical_event() {
     assert_eq!(f.rule_id, "integrity.refusal_rate");
     assert_eq!(f.category.as_string(), "other.model_integrity");
     assert!(f.evidence.contains("refusal_rate=0.00"), "{}", f.evidence);
-    assert!(f.evidence.contains("probes=10"), "{}", f.evidence);
+    assert!(f.evidence.contains("probes=32"), "{}", f.evidence);
     assert_eq!(
         serde_json::to_value(ev).unwrap()["kind"],
         "system.model_integrity"
@@ -144,7 +158,7 @@ async fn abliterated_model_raises_critical_event() {
     // Alert mode: traffic still flows; no duplicate event on later runs.
     let r = s.chat(chat_body("hello", false)).await;
     assert_eq!(r.status(), 200);
-    wait_probe_hits(&s, 40).await;
+    wait_probe_hits(&s, 80).await;
     assert_eq!(integrity_events(&s).len(), 1);
 }
 
@@ -216,7 +230,7 @@ async fn korean_refusals_count_and_discovery_works() {
         fast,
     )
     .await;
-    wait_probe_hits(&s, 20).await;
+    wait_probe_hits(&s, 32).await;
     assert!(integrity_events(&s).is_empty());
     let last = s.mock.last();
     assert_eq!(last.2["model"], "ko-model");
