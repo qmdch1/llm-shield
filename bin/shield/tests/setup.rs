@@ -79,10 +79,14 @@ fn start_creates_minimal_config() {
     let out = t.init();
     assert!(out.contains("base_url to http://"), "{out}");
     assert!(out.contains(":8443/v1"), "{out}");
-    let token = out
-        .split_whitespace()
-        .find(|w| w.starts_with("shield-admin-"))
-        .expect("admin token printed");
+    // Not a TTY: the admin token is only in secrets/admin-token (0600).
+    assert!(!out.contains("shield-admin-"), "{out}");
+    let token_file = t.0.join("secrets/admin-token");
+    assert!(out.contains(&*token_file.to_string_lossy()), "{out}");
+    let token = std::fs::read_to_string(&token_file).unwrap();
+    let token = token.trim();
+    #[cfg(unix)]
+    assert_eq!(mode(&token_file), 0o600);
     let text = t.text();
     assert!(!text.contains(token), "only the token hash is stored");
 

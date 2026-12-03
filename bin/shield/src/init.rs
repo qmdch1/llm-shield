@@ -2,7 +2,7 @@
 //! (optionally) a systemd unit, non-interactively.
 
 use std::fs;
-use std::io::Write as _;
+use std::io::{IsTerminal as _, Write as _};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -897,9 +897,8 @@ pub fn run(args: InitArgs) -> anyhow::Result<()> {
                 "network_url": net_url,
                 "openai_base_url": client_base,
             },
-            "admin": { "address": args.admin.to_string(), "token": admin_token, "token_file": plan.admin_file },
+            "admin": { "address": args.admin.to_string(), "token_file": plan.admin_file },
             "upstream": { "url": upstream, "kind": kind, "detected": detected },
-            "client_api_key": api_key,
             "client_api_key_file": plan.key_file,
             "systemd": { "requested": args.systemd, "unit_path": unit_path, "unit": if unit_path.is_none() { unit.clone() } else { None } },
             "warnings": warnings,
@@ -931,20 +930,25 @@ pub fn run(args: InitArgs) -> anyhow::Result<()> {
         }
     );
     println!("  listen:    {} -> {client_base}", args.listen);
-    println!("  admin:     {} (token below, hash stored)", args.admin);
+    println!("  admin:     {} (token hash stored)", args.admin);
     println!();
-    println!(
-        "Client API key (shown once; also saved to {}):",
-        plan.key_file.display()
-    );
-    println!("  {api_key}");
-    println!("Admin token (also saved to {}):", plan.admin_file.display());
-    println!("  {admin_token}");
+    // Secret values go to the terminal only, never to logs or pipes.
+    let tty = std::io::stdout().is_terminal();
+    println!("Client API key: {} (mode 0600)", plan.key_file.display());
+    println!("Admin token:    {} (mode 0600)", plan.admin_file.display());
+    if tty {
+        println!("  client API key: {api_key}");
+        println!("  admin token:    {admin_token}");
+    }
     println!();
     println!("Point clients at Shield instead of the LLM server:");
-    println!("  OpenAI SDK: base_url=\"{client_base}\", api_key=\"{api_key}\"");
     println!(
-        "  curl {client_base}/chat/completions -H \"Authorization: Bearer {api_key}\" -H 'Content-Type: application/json' -d '{{\"model\":\"MODEL\",\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]}}'"
+        "  OpenAI SDK: base_url=\"{client_base}\", api_key=<contents of {}>",
+        plan.key_file.display()
+    );
+    println!(
+        "  curl {client_base}/chat/completions -H \"Authorization: Bearer $(cat {})\" -H 'Content-Type: application/json' -d '{{\"model\":\"MODEL\",\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]}}'",
+        plan.key_file.display()
     );
     println!();
     for a in &advice {

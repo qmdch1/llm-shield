@@ -7,6 +7,7 @@
 //! replaced) so the common settings never require opening the file.
 
 use std::fs;
+use std::io::IsTerminal as _;
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -844,16 +845,21 @@ struct NewConfig {
 /// Default client-facing address of `shield start`.
 pub const DEFAULT_LISTEN: &str = "0.0.0.0:8443";
 
-/// A fresh client API key and the file it belongs in (`secrets/` next to the config).
-fn new_client_key(config_path: &Path) -> anyhow::Result<(String, PathBuf)> {
+/// `secrets/` next to the config (created, mode 0700).
+fn secrets_dir(config_path: &Path) -> anyhow::Result<PathBuf> {
     let base = std::path::absolute(config_path)?
         .parent()
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let secrets = base.join("secrets");
     init::ensure_dir(&secrets, 0o700)?;
+    Ok(secrets)
+}
+
+/// A fresh client API key and the file it belongs in.
+fn new_client_key(config_path: &Path) -> anyhow::Result<(String, PathBuf)> {
     Ok((
         init::random_token("sk-shield-"),
-        secrets.join("client-api-key"),
+        secrets_dir(config_path)?.join("client-api-key"),
     ))
 }
 
@@ -891,6 +897,7 @@ fn create_config(path: &Path, opts: &NewConfig) -> anyhow::Result<()> {
     let admin: SocketAddr = "127.0.0.1:9000".parse()?;
     let admin_token = init::random_token("shield-admin-");
     let admin_hash = shield_proxy::hash_key(&admin_token);
+    let admin_file = secrets_dir(&config_path)?.join("admin-token");
     let client_key = if opts.require_key {
         Some(new_client_key(&config_path)?)
     } else {
@@ -920,6 +927,7 @@ fn create_config(path: &Path, opts: &NewConfig) -> anyhow::Result<()> {
     if let Some((k, file)) = &client_key {
         init::write_private(file, &format!("{k}\n"))?;
     }
+    init::write_private(&admin_file, &format!("{admin_token}\n"))?;
     init::write_private(&config_path, &yaml)?;
     Config::load(&config_path).context("written configuration failed to load")?;
 
@@ -955,7 +963,15 @@ fn create_config(path: &Path, opts: &NewConfig) -> anyhow::Result<()> {
             "No client API key (client auth left to the network; add one: shield start --require-key)."
         ),
     }
-    println!("Admin token for http://{admin} (shown once; only its hash is stored): {admin_token}");
+    println!(
+        "Admin token for http://{admin}: saved to {} (mode 0600; only its hash is in the config).",
+        admin_file.display()
+    );
+    // The value is shown on an interactive terminal only (never in service
+    // logs or redirected output).
+    if std::io::stdout().is_terminal() {
+        println!("  {admin_token}");
+    }
     Ok(())
 }
 
