@@ -1140,6 +1140,16 @@ async fn forward_generation(
             .unwrap_or_else(|| held.input_tokens.saturating_add(estimate_output_tokens(&v)));
         r.settle(actual);
     }
+    if endpoint == Endpoint::Embeddings {
+        // Rebuilt from the allowlist: no upstream free text (RSP-3).
+        match crate::response::rebuild_embeddings(&v, ctx.model.as_deref()) {
+            Some(rebuilt) => v = rebuilt,
+            None => {
+                drop(held);
+                return Err(ApiError::upstream(StatusCode::BAD_GATEWAY));
+            }
+        }
+    }
     if endpoint.generates_text()
         && inspect_json_response(state, endpoint, &ctx, &mut v)
             .await

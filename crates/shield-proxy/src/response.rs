@@ -514,6 +514,50 @@ pub(crate) fn sanitize_top_level(obj: &mut Map<String, Value>, meta: &ResponseMe
     }
 }
 
+// ------------------------------------------------------------- embeddings / models
+
+/// Rebuilds an embeddings response from the allowlist (RSP-3): `object`,
+/// `data[].{object,index,embedding}` where `embedding` is a number array or
+/// a base64 string, Shield-owned `model` and numeric `usage`. `None` when
+/// the body does not have that shape (the caller answers 502).
+pub(crate) fn rebuild_embeddings(v: &Value, model: Option<&str>) -> Option<Value> {
+    let src = v.as_object()?;
+    let data = src.get("data")?.as_array()?;
+    let mut out_data = Vec::with_capacity(data.len());
+    for (pos, item) in data.iter().enumerate() {
+        let item = item.as_object()?;
+        let embedding = match item.get("embedding")? {
+            Value::Array(xs) if xs.iter().all(Value::is_number) => Value::Array(xs.clone()),
+            Value::String(b)
+                if b.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'=')) =>
+            {
+                Value::String(b.clone())
+            }
+            _ => return None,
+        };
+        let index = match item.get("index") {
+            None => pos as u64,
+            Some(i) => i.as_u64()?,
+        };
+        let mut e = Map::new();
+        e.insert("object".into(), Value::from("embedding"));
+        e.insert("index".into(), Value::from(index));
+        e.insert("embedding".into(), embedding);
+        out_data.push(Value::Object(e));
+    }
+    let mut out = Map::new();
+    out.insert("object".into(), Value::from("list"));
+    out.insert("data".into(), Value::Array(out_data));
+    if let Some(m) = model {
+        out.insert("model".into(), Value::from(m));
+    }
+    if let Some(u) = src.get("usage").and_then(rebuild_usage) {
+        out.insert("usage".into(), u);
+    }
+    Some(Value::Object(out))
+}
+
 /// Drops non-allowlisted choice fields and normalizes scalar ones.
 pub(crate) fn sanitize_choice(
     c: &mut Map<String, Value>,

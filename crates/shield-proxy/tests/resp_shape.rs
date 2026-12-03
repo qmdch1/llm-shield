@@ -293,3 +293,61 @@ async fn stream_metadata_is_shield_owned_and_stable() {
     assert_eq!(usage["usage"]["total_tokens"], 5);
     assert!(usage["usage"].get("exfil_4111111111111111").is_none());
 }
+
+// ---------------------------------------------------------------- RSP-3
+
+async fn embed(h: &Harness) -> reqwest::Response {
+    h.post("/v1/embeddings", json!({"model":"m","input":"hello"}))
+        .await
+}
+
+#[tokio::test]
+async fn embeddings_response_is_rebuilt_from_allowlist() {
+    let h = start().await;
+    *h.script.embeddings.lock().unwrap() = json!({
+        "object": format!("list {CANARY}"),
+        "data": [
+            {"object":"embedding","index":0,"embedding":[0.1,-0.2,3],"note":CANARY},
+            {"object":AWS_KEY,"index":1,"embedding":"AAAAAD8AAIA/","extra":{"x":LEAK}}
+        ],
+        "model": AWS_KEY,
+        "usage": {"prompt_tokens":2,"total_tokens":2,"exfil":LEAK, "evil": 1},
+        "id": CANARY,
+        "exfil": LEAK
+    });
+    let resp = embed(&h).await;
+    assert_eq!(resp.status(), 200);
+    let text = resp.text().await.unwrap();
+    assert_no_leak(&text);
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        v,
+        json!({
+            "object":"list",
+            "data":[
+                {"object":"embedding","index":0,"embedding":[0.1,-0.2,3]},
+                {"object":"embedding","index":1,"embedding":"AAAAAD8AAIA/"}
+            ],
+            "model":"m",
+            "usage":{"prompt_tokens":2,"total_tokens":2}
+        })
+    );
+}
+
+#[tokio::test]
+async fn embeddings_with_text_payload_are_rejected() {
+    let h = start().await;
+    let bad = [
+        json!(format!("{CANARY}")),
+        json!({"object":"list","data": CANARY}),
+        json!({"object":"list","data":[{"index":0,"embedding":[0.1, CANARY]}]}),
+        json!({"object":"list","data":[{"index":0,"embedding":format!("{CANARY} {AWS_KEY}")}]}),
+        json!({"object":"list","data":[{"index":0}]}),
+    ];
+    for b in bad {
+        *h.script.embeddings.lock().unwrap() = b.clone();
+        let resp = embed(&h).await;
+        assert_eq!(resp.status(), 502, "{b}");
+        assert_no_leak(&resp.text().await.unwrap());
+    }
+}
