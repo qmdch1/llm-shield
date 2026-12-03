@@ -47,6 +47,9 @@ pub struct StoreOptions {
     /// (only sensible for in-memory databases and tests: the chain cannot
     /// be verified after a restart).
     pub chain_key: Option<ChainKey>,
+    /// File holding the latest signed checkpoint outside the database
+    /// (normally `<chain key file>.checkpoint`). `None` disables it.
+    pub checkpoint_file: Option<std::path::PathBuf>,
     pub clock: SharedClock,
 }
 
@@ -56,6 +59,7 @@ impl Default for StoreOptions {
             max_connections: 8,
             cipher: None,
             chain_key: None,
+            checkpoint_file: None,
             clock: Arc::new(crate::clock::SystemClock),
         }
     }
@@ -75,6 +79,10 @@ pub(crate) struct StoreInner {
     pub cipher: Option<Cipher>,
     pub clock: SharedClock,
     pub chain_key: ChainKey,
+    pub checkpoint_file: Option<std::path::PathBuf>,
+    /// Set at start-up when the DB holds chained rows but neither a stored
+    /// checkpoint nor a checkpoint file exists (tail + checkpoint deleted).
+    pub baseline_missing: std::sync::atomic::AtomicBool,
     /// Heads of the auxiliary chains. The lock is held across each chained
     /// insert, so it also serializes writers of those tables.
     pub aux_heads: tokio::sync::Mutex<HashMap<String, Head>>,
@@ -279,6 +287,8 @@ impl HistoryStore {
                 cipher: opts.cipher,
                 clock: opts.clock,
                 chain_key,
+                checkpoint_file: opts.checkpoint_file,
+                baseline_missing: std::sync::atomic::AtomicBool::new(false),
                 aux_heads: tokio::sync::Mutex::new(HashMap::new()),
                 live_events_head: Mutex::new(None),
                 targets: RwLock::new(Vec::new()),

@@ -71,7 +71,12 @@ pub(crate) struct Writer {
     last_hash: String,
     /// Heads right after the last checkpoint event (skip unchanged ones).
     last_checkpoint_heads: Option<Vec<ChainHead>>,
+    /// A failed integrity check was already reported (log + event).
+    degraded_reported: bool,
 }
+
+/// Event type emitted when the audit chain fails verification.
+pub const DEGRADED_EVENT: &str = "system.degraded";
 
 /// Event type of checkpoint events.
 pub const CHECKPOINT_EVENT: &str = "system.checkpoint";
@@ -103,7 +108,7 @@ impl Writer {
         store.seal_legacy().await?;
         store.init_aux_heads().await?;
         store.set_live_events_head((last_seq, last_hash.clone()));
-        Ok(Self {
+        let mut w = Self {
             store,
             cx,
             stats,
@@ -113,7 +118,93 @@ impl Writer {
             last_seq,
             last_hash,
             last_checkpoint_heads: None,
-        })
+            degraded_reported: false,
+        };
+        // Verify before any new checkpoint can re-anchor a truncated chain.
+        if let Err(e) = w.store.check_baseline().await {
+            tracing::error!(error = %e, "cannot check the checkpoint baseline");
+        }
+        if w.check_integrity("startup").await {
+            w.adopt_stored_checkpoint().await;
+        }
+        Ok(w)
+    }
+
+    /// Verifies the audit chains. On failure logs an error and (once)
+    /// emits a critical `system.degraded` event; returns whether it is ok.
+    async fn check_integrity(&mut self, phase: &str) -> bool {
+        let reason = match self.store.verify_chain().await {
+            Ok(rep) if rep.ok => {
+                self.degraded_reported = false;
+                return true;
+            }
+            Ok(rep) => rep
+                .reason
+                .unwrap_or_else(|| "audit chain verification failed".into()),
+            Err(e) => format!("audit chain verification could not run: {e}"),
+        };
+        tracing::error!(
+            target: "shield::audit",
+            phase,
+            reason = %reason,
+            "AUDIT CHAIN INTEGRITY FAILURE: the audit log was truncated or tampered with; \
+             no new checkpoint will be written until this is resolved \
+             (restore the database, or remove the checkpoint file after investigating)"
+        );
+        metrics::counter!("shield_history_integrity_failures_total").increment(1);
+        if !self.degraded_reported {
+            self.degraded_reported = true;
+            let (row, findings) = self.degraded_row(&reason);
+            let targets = self
+                .store
+                .matching_targets(DEGRADED_EVENT, Severity::Critical);
+            self.write_with_retry(row, findings, targets, None, None)
+                .await;
+        }
+        false
+    }
+
+    /// Upgrade path: a DB with a valid stored checkpoint but no checkpoint
+    /// file gets the file written from it.
+    async fn adopt_stored_checkpoint(&self) {
+        if !self.store.checkpoint_file_enabled()
+            || !matches!(
+                self.store.read_checkpoint_file(),
+                crate::chain::CheckpointFile::Missing
+            )
+        {
+            return;
+        }
+        let Ok(Some(cp)) = self.store.latest_checkpoint().await else {
+            return;
+        };
+        if let Err(e) = self.store.write_checkpoint_file(&cp) {
+            tracing::error!(error = %e, "cannot write the checkpoint file");
+        }
+    }
+
+    fn degraded_row(&self, reason: &str) -> (EventRow, Vec<FindingRow>) {
+        let (mut row, _) = self.digest_row(&DigestRecord {
+            target_id: String::new(),
+            severity: Severity::Critical,
+            dedup_key: String::new(),
+            suppressed: 0,
+            window_start: self.store.now(),
+            window_end: self.store.now(),
+            sample_event_ids: Vec::new(),
+        });
+        row.kind = DEGRADED_EVENT.into();
+        row.action = "alert".into();
+        row.stage = "system".into();
+        row.severity = Severity::Critical.as_str().into();
+        row.summary = Some(format!("감사 체인 무결성 실패: {reason}"));
+        let mut payload = crate::record::payload(&row, &[], self.store.now(), &self.cx);
+        if let Value::Object(m) = &mut payload {
+            m.remove("request");
+        }
+        payload["degraded"] = serde_json::json!({ "component": "audit_chain", "reason": reason });
+        row.payload = payload.to_string();
+        (row, Vec::new())
     }
 
     pub async fn run(mut self, mut rx: mpsc::Receiver<WriteCmd>) {
@@ -592,11 +683,20 @@ impl Writer {
         if !force && self.last_checkpoint_heads.as_ref() == Some(&heads) {
             return Ok(None);
         }
+        // Never anchor a chain that fails verification (a restart would
+        // otherwise launder the truncation).
+        if !self.check_integrity("checkpoint").await {
+            return Ok(None);
+        }
         let now = self.store.now();
         let cp = Checkpoint::sign(self.store.chain_key()?, &self.cx.node, &fmt_ts(now), heads);
         let json = serde_json::to_string(&cp)
             .map_err(|e| HistoryError::Internal(format!("checkpoint encode: {e}")))?;
         HistoryStore::set_meta(self.store.pool(), META_CHECKPOINT, &json).await?;
+        // After the DB write, so the file is never ahead of the database.
+        if let Err(e) = self.store.write_checkpoint_file(&cp) {
+            tracing::error!(error = %e, "cannot write the checkpoint file; truncation across a restart will not be detected");
+        }
         tracing::info!(target: "shield::audit", checkpoint = %json, "audit chain checkpoint");
         if !emit_event {
             return Ok(Some(cp));

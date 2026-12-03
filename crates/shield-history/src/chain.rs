@@ -20,9 +20,17 @@
 //!   also pass a checkpoint taken from the logs / webhook receiver to
 //!   [`crate::HistoryStore::verify_chain_against`].
 //!
-//! Someone with DB write access can still roll the stored checkpoint back
-//! to an older signed one; only an externally kept checkpoint (webhook
-//! receiver, log archive) detects truncation across a restart in that case.
+//! The latest checkpoint is also kept in a file next to the chain key
+//! (`<chain key file>.checkpoint`, mode 0600, written atomically). Start-up
+//! and every verification compare the DB against it, so deleting the chain
+//! tail together with the `meta` row is detected; a missing file next to a
+//! DB with chained rows and no stored checkpoint fails verification too.
+//! No new checkpoint is written while verification fails, so a truncated
+//! chain is never re-anchored.
+//!
+//! Someone with write access to both the DB and the key/checkpoint files
+//! can still roll everything back; only an externally kept checkpoint
+//! (webhook receiver, log archive) detects that.
 
 use std::collections::{HashMap, HashSet};
 
@@ -284,7 +292,93 @@ fn aux_cols(chain: &str) -> &'static str {
 
 // ------------------------------------------------------------------ store side
 
+/// State of the checkpoint file kept outside the database.
+pub(crate) enum CheckpointFile {
+    /// No file configured (in-memory DB, no key file).
+    Disabled,
+    Missing,
+    Present(Checkpoint),
+    Invalid(String),
+}
+
 impl HistoryStore {
+    pub(crate) fn checkpoint_file_enabled(&self) -> bool {
+        self.inner.checkpoint_file.is_some()
+    }
+
+    pub(crate) fn read_checkpoint_file(&self) -> CheckpointFile {
+        let Some(path) = &self.inner.checkpoint_file else {
+            return CheckpointFile::Disabled;
+        };
+        match std::fs::read_to_string(path) {
+            Ok(text) => match serde_json::from_str::<Checkpoint>(&text) {
+                Ok(cp) => CheckpointFile::Present(cp),
+                Err(e) => CheckpointFile::Invalid(format!(
+                    "checkpoint file {} is malformed: {e}",
+                    path.display()
+                )),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => CheckpointFile::Missing,
+            Err(e) => CheckpointFile::Invalid(format!(
+                "cannot read checkpoint file {}: {e}",
+                path.display()
+            )),
+        }
+    }
+
+    /// Atomically replaces the checkpoint file (temp file, mode 0600,
+    /// fsync, rename).
+    pub(crate) fn write_checkpoint_file(&self, cp: &Checkpoint) -> Result<(), HistoryError> {
+        use std::io::Write;
+        let Some(path) = &self.inner.checkpoint_file else {
+            return Ok(());
+        };
+        let json = serde_json::to_string(cp)
+            .map_err(|e| HistoryError::Internal(format!("checkpoint encode: {e}")))?;
+        let mut tmp_name = path.as_os_str().to_owned();
+        tmp_name.push(".tmp");
+        let tmp = std::path::PathBuf::from(tmp_name);
+        let io = |e: std::io::Error| {
+            HistoryError::Config(format!("checkpoint file {}: {e}", path.display()))
+        };
+        let _ = std::fs::remove_file(&tmp);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp).map_err(io)?;
+        f.write_all(json.as_bytes())
+            .and_then(|_| f.sync_all())
+            .map_err(io)?;
+        drop(f);
+        std::fs::rename(&tmp, path).map_err(io)
+    }
+
+    /// Start-up check: chained rows without any checkpoint outside the
+    /// chain itself (no stored checkpoint, no checkpoint file) mean the
+    /// tail and its checkpoints may have been deleted. Sets a flag that
+    /// makes [`Self::verify_chain_against`] fail until a baseline exists.
+    pub(crate) async fn check_baseline(&self) -> Result<(), HistoryError> {
+        let missing = matches!(self.read_checkpoint_file(), CheckpointFile::Missing)
+            && self.latest_checkpoint().await?.is_none()
+            && self.has_chained_rows().await?;
+        self.inner
+            .baseline_missing
+            .store(missing, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// True when any chain has rows (or a retention anchor) in the DB.
+    async fn has_chained_rows(&self) -> Result<bool, HistoryError> {
+        if self.chain_head().await?.0 > 0 {
+            return Ok(true);
+        }
+        Ok(self.inner.aux_heads.lock().await.values().any(|h| h.0 > 0))
+    }
+
     async fn meta(&self, key: &str) -> Result<Option<String>, HistoryError> {
         Ok(sqlx::query("SELECT value FROM meta WHERE key = $1")
             .bind(key.to_string())
@@ -451,10 +545,30 @@ impl HistoryStore {
         }
         let stored = self.latest_checkpoint().await?;
         let mut checkpoints: Vec<(&str, Checkpoint)> = Vec::new();
+        let have_stored = stored.is_some();
         if let Some(cp) = stored {
             checkpoints.push(("stored", cp));
         } else if self.meta(META_CHECKPOINT).await?.is_some() {
             return Ok(fail_report(report, "stored checkpoint is malformed"));
+        }
+        match self.read_checkpoint_file() {
+            CheckpointFile::Disabled => {}
+            CheckpointFile::Present(cp) => checkpoints.push(("file", cp)),
+            CheckpointFile::Invalid(msg) => return Ok(fail_report(report, &msg)),
+            CheckpointFile::Missing => {
+                if !have_stored
+                    && self
+                        .inner
+                        .baseline_missing
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    return Ok(fail_report(
+                        report,
+                        "checkpoint file is missing and the database holds no signed checkpoint \
+                         (chain tail and checkpoint may have been deleted)",
+                    ));
+                }
+            }
         }
         if let Some(cp) = external {
             checkpoints.push(("external", cp.clone()));
