@@ -1,12 +1,16 @@
 //! The request entry point. Check order:
 //!
 //! 0. `GET /healthz` liveness (no auth, no upstream, no event; only the
-//!    listener's connection limits apply)
+//!    listener's connection limits apply; an upgrade request gets 426)
 //! 1. request id, source (peer / trusted XFF)
 //! 2. ip_deny / ip_allow, block list (IP; every request, a credential
 //!    only continues to be proven), per-IP rate limit, mTLS identity
 //!    allowlist. Nothing before the rate limit emits more than one event
 //!    per address and rule per minute (OPS-1).
+//!    Protocol upgrade requests (`Upgrade:`, incl. `h2c`, or
+//!    `Connection: upgrade`) get 426, an aggregated event and (HTTP/1) a
+//!    closed connection (D107; after the per-IP rate limit). HTTP/2 never
+//!    gets here: connection-specific headers make the stream malformed.
 //!    Browser origin control + DNS-rebinding Host check (D106, after the
 //!    per-IP rate limit; `/healthz` gets the Host check only); CORS
 //!    preflights from allowlisted origins are answered here.
@@ -41,7 +45,7 @@ use shield_core::{
 use uuid::Uuid;
 
 use crate::auth::AuthOutcome;
-use crate::client_ip::resolve_source;
+use crate::client_ip::{in_nets, resolve_source};
 use crate::error::ApiError;
 use crate::origin::{BrowserGuard, Rejection};
 
@@ -60,9 +64,20 @@ const DETECTOR: &str = "shield.proxy";
 /// Liveness endpoint path (also used by `shield health`).
 pub const HEALTH_PATH: &str = "/healthz";
 
+/// Listener-level rules (no request): global connection cap reached,
+/// per-IP connection cap reached (D4), HTTP/2 stream flood (D7).
+pub(crate) const RULE_MAX_CONNECTIONS: &str = "max_connections";
+pub(crate) const RULE_MAX_CONNECTIONS_PER_IP: &str = "max_connections_per_ip";
+pub(crate) const RULE_H2_STREAM_FLOOD: &str = "h2_stream_flood";
+/// Request body below `inbound.http.min_body_rate_bps` (slow POST, D5).
+pub(crate) const RULE_SLOW_BODY: &str = "body_rate_too_low";
+/// Protocol upgrade request refused (D107).
+pub(crate) const RULE_UPGRADE: &str = "protocol_upgrade";
+
 /// Transport rejections that unauthenticated or flooding clients can
-/// trigger once per request (404, probes, 401, 405, 429, IP deny). Their
-/// events are aggregated per client address and rule (OPS-1).
+/// trigger once per request or connection (404, probes, 401, 405, 429, IP
+/// deny, connection caps, slow bodies). Their events are aggregated per
+/// client address and rule (OPS-1).
 const AGGREGATED_RULES: &[&str] = &[
     "ip_denied",
     "rate_limit_ip",
@@ -76,7 +91,200 @@ const AGGREGATED_RULES: &[&str] = &[
     crate::origin::RULE_CROSS_SITE,
     crate::origin::RULE_NULL,
     crate::origin::RULE_HOST,
+    RULE_MAX_CONNECTIONS,
+    RULE_MAX_CONNECTIONS_PER_IP,
+    RULE_H2_STREAM_FLOOD,
+    RULE_SLOW_BODY,
+    RULE_UPGRADE,
 ];
+
+/// Grace period before `inbound.http.min_body_rate_bps` is enforced.
+const BODY_RATE_GRACE: Duration = Duration::from_secs(5);
+
+/// Transport events raised by the listener outside any request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConnEvent {
+    /// `inbound.http.max_connections` reached: accepting is paused.
+    MaxConnections,
+    /// `inbound.http.max_connections_per_ip` reached: connection dropped.
+    MaxConnectionsPerIp,
+    /// More than `http2_max_streams_per_sec` streams on one connection:
+    /// connection dropped, block-list violation (D7, Rapid Reset).
+    H2StreamFlood,
+}
+
+impl ConnEvent {
+    fn spec(self) -> (&'static str, Category, Severity, &'static str, bool) {
+        match self {
+            ConnEvent::MaxConnections => (
+                RULE_MAX_CONNECTIONS,
+                Category::ResourceAbuse,
+                Severity::Medium,
+                "connection limit reached",
+                false,
+            ),
+            ConnEvent::MaxConnectionsPerIp => (
+                RULE_MAX_CONNECTIONS_PER_IP,
+                Category::RateLimit,
+                Severity::Low,
+                "per-ip connection limit",
+                false,
+            ),
+            ConnEvent::H2StreamFlood => (
+                RULE_H2_STREAM_FLOOD,
+                Category::ResourceAbuse,
+                Severity::High,
+                "http/2 stream flood",
+                true,
+            ),
+        }
+    }
+}
+
+/// Publishes a listener event for `peer` in the background (the accept loop
+/// and connection tasks never wait for sinks). Aggregated per address and
+/// rule like request-level rejections; a violation is always recorded and
+/// a resulting block always published (OPS-1). `detail` is built only when
+/// the event is published.
+pub(crate) fn spawn_connection_event(
+    state: &AppState,
+    peer: IpAddr,
+    ev: ConnEvent,
+    detail: impl FnOnce() -> String,
+) {
+    let (rule_id, category, severity, reason, violation) = ev.spec();
+    let admitted = gate_addr(state, &peer, rule_id);
+    if admitted.is_none() && !violation {
+        return;
+    }
+    let state = state.clone();
+    let evidence = detail();
+    tokio::spawn(async move {
+        emit_transport(
+            &state,
+            &Source::from_peer(peer),
+            None,
+            DETECTOR,
+            category,
+            rule_id,
+            severity,
+            reason,
+            evidence,
+            admitted,
+            violation,
+            false,
+        )
+        .await;
+    });
+}
+
+/// Aggregation gate for (client address, rule); see `event_gate::EventGate`.
+fn gate_addr(state: &AppState, ip: &IpAddr, rule_id: &'static str) -> Option<u64> {
+    let v6 = state.config().inbound.rate_limit.ipv6_prefix;
+    let addr = crate::ratelimit::ip_key(ip, v6);
+    state.inner.event_gate.admit(addr, rule_id)
+}
+
+/// A transport event, tied to a request (`request`: id and path) or not.
+fn transport_ev(
+    source: &Source,
+    request: Option<(Uuid, &str)>,
+    kind: EventKind,
+    action: Action,
+) -> SecurityEvent {
+    let ev = SecurityEvent::new(kind, source.clone(), Stage::Transport, action);
+    match request {
+        Some((id, path)) => ev.with_request(id, path),
+        None => ev,
+    }
+}
+
+/// Publishes a transport rejection; `admitted` is the aggregation gate's
+/// verdict (`None`: suppressed). With `violation`, a block-list violation
+/// is recorded first, and a resulting block is published even when the
+/// event itself is suppressed.
+#[allow(clippy::too_many_arguments)]
+async fn emit_transport(
+    state: &AppState,
+    source: &Source,
+    request: Option<(Uuid, &str)>,
+    detector: &'static str,
+    category: Category,
+    rule_id: &'static str,
+    severity: Severity,
+    reason: &str,
+    evidence: String,
+    admitted: Option<u64>,
+    violation: bool,
+    shadow: bool,
+) {
+    let mut finding = Finding::deterministic(detector, rule_id, category)
+        .with_stage(Stage::Transport)
+        .with_evidence(evidence.clone());
+    let block = if violation {
+        state
+            .registry()
+            .blocklist
+            .record_violation(&Violation {
+                request_id: request.map(|r| r.0),
+                source: source.clone(),
+                stage: Stage::Transport,
+                findings: vec![finding.clone()],
+                enforced: true,
+            })
+            .await
+    } else {
+        None
+    };
+    if admitted.is_none() && block.is_none() {
+        return;
+    }
+    let suppressed = admitted.unwrap_or(0);
+    let reason = if suppressed > 0 {
+        finding = finding.with_evidence(format!("{evidence} (+{suppressed} similar suppressed)"));
+        format!("{reason} (+{suppressed} similar suppressed)")
+    } else {
+        reason.to_string()
+    };
+    let ev = transport_ev(
+        source,
+        request,
+        EventKind::InboundBlocked,
+        Action::Block {
+            reason: reason.clone(),
+        },
+    )
+    .with_severity(severity)
+    .with_findings(vec![finding])
+    .with_reason(reason)
+    .with_shadow(shadow)
+    .with_block(block.clone());
+    state.registry().publish(&ev).await;
+    publish_quarantine(state, source, request, block).await;
+}
+
+async fn publish_quarantine(
+    state: &AppState,
+    source: &Source,
+    request: Option<(Uuid, &str)>,
+    block: Option<BlockInfo>,
+) {
+    let Some(block) = block else { return };
+    let action = match block.until {
+        Some(until) => Action::Quarantine {
+            target: block.target.clone(),
+            level: block.level,
+            until,
+        },
+        None => Action::Block {
+            reason: format!("manual_release:{}", block.target),
+        },
+    };
+    let ev = transport_ev(source, request, EventKind::PrincipalQuarantined, action)
+        .with_severity(Severity::High)
+        .with_block(Some(block));
+    state.registry().publish(&ev).await;
+}
 
 /// Connection metadata inserted by the server for every request.
 #[derive(Debug, Clone, Copy)]
@@ -118,17 +326,20 @@ pub async fn handle(State(state): State<AppState>, req: Request) -> Response {
     resp
 }
 
+/// The TCP peer, canonical (an IPv4-mapped peer of a dual-stack listener
+/// is its IPv4 address, so IPv4 lists match it).
 fn peer_of(req: &Request) -> IpAddr {
-    if let Some(ci) = req.extensions().get::<ConnInfo>() {
-        return ci.peer.ip();
-    }
-    if let Some(ci) = req
+    let ip = if let Some(ci) = req.extensions().get::<ConnInfo>() {
+        ci.peer.ip()
+    } else if let Some(ci) = req
         .extensions()
         .get::<axum::extract::ConnectInfo<SocketAddr>>()
     {
-        return ci.0.ip();
-    }
-    IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        ci.0.ip()
+    } else {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    };
+    ip.to_canonical()
 }
 
 struct Ctx<'a> {
@@ -203,48 +414,26 @@ impl Ctx<'_> {
             Some(d) => format!("{} {d}", truncate_path(&self.path)),
             None => truncate_path(&self.path),
         };
-        let mut finding = Finding::deterministic(detector, rule_id, category)
-            .with_stage(Stage::Transport)
-            .with_evidence(evidence.clone());
-        let block = if violation {
-            self.record_violation(Stage::Transport, vec![finding.clone()], true)
-                .await
-        } else {
-            None
-        };
-        if admitted.is_none() && block.is_none() {
-            return;
-        }
-        let suppressed = admitted.unwrap_or(0);
-        let reason = if suppressed > 0 {
-            finding =
-                finding.with_evidence(format!("{evidence} (+{suppressed} similar suppressed)"));
-            format!("{reason} (+{suppressed} similar suppressed)")
-        } else {
-            reason.to_string()
-        };
-        let ev = self
-            .event(
-                EventKind::InboundBlocked,
-                Stage::Transport,
-                Action::Block {
-                    reason: reason.clone(),
-                },
-            )
-            .with_severity(severity)
-            .with_findings(vec![finding])
-            .with_reason(reason)
-            .with_shadow(shadow)
-            .with_block(block.clone());
-        self.state.registry().publish(&ev).await;
-        self.publish_quarantine(block).await;
+        emit_transport(
+            self.state,
+            &self.source,
+            Some((self.request_id, &self.path)),
+            detector,
+            category,
+            rule_id,
+            severity,
+            reason,
+            evidence,
+            admitted,
+            violation,
+            shadow,
+        )
+        .await;
     }
 
     /// Aggregation gate for (client address, rule); see `event_gate::EventGate`.
     fn gate(&self, rule_id: &'static str) -> Option<u64> {
-        let v6 = self.state.config().inbound.rate_limit.ipv6_prefix;
-        let addr = crate::ratelimit::ip_key(&self.source.client_ip, v6);
-        self.state.inner.event_gate.admit(addr, rule_id)
+        gate_addr(self.state, &self.source.client_ip, rule_id)
     }
 
     async fn record_violation(
@@ -267,22 +456,13 @@ impl Ctx<'_> {
     }
 
     async fn publish_quarantine(&self, block: Option<BlockInfo>) {
-        let Some(block) = block else { return };
-        let action = match block.until {
-            Some(until) => Action::Quarantine {
-                target: block.target.clone(),
-                level: block.level,
-                until,
-            },
-            None => Action::Block {
-                reason: format!("manual_release:{}", block.target),
-            },
-        };
-        let ev = self
-            .event(EventKind::PrincipalQuarantined, Stage::Transport, action)
-            .with_severity(Severity::High)
-            .with_block(Some(block));
-        self.state.registry().publish(&ev).await;
+        publish_quarantine(
+            self.state,
+            &self.source,
+            Some((self.request_id, &self.path)),
+            block,
+        )
+        .await;
     }
 }
 
@@ -316,6 +496,9 @@ async fn handle_inner(
         {
             return Err(origin_rejected());
         }
+        if wants_upgrade(req.headers()) {
+            return Ok(refuse_upgrade(req.version()));
+        }
         return Ok((
             [(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"))],
             "ok\n",
@@ -336,17 +519,15 @@ async fn handle_inner(
 
     // 2. Static IP allow/deny lists (D3), the block list (IP only), the
     // per-IP rate limit.
+    // Addresses are canonical and nets in IPv4-mapped form match their
+    // IPv4 addresses (`client_ip::net_contains`).
     let ib = &cfg.inbound;
-    let denied = ib
-        .ip_deny
-        .iter()
-        .any(|n| n.contains(&source.client_ip) || n.contains(&source.peer_ip));
+    let denied = in_nets(&source.client_ip, &ib.ip_deny) || in_nets(&source.peer_ip, &ib.ip_deny);
     // Both the (XFF-derived) client and the peer must be allowed: a client
     // behind a trusted proxy cannot choose an allowlisted address, and a
     // direct peer cannot pass on a forged client address alone.
     let not_allowed = !ib.ip_allow.is_empty()
-        && !(ib.ip_allow.iter().any(|n| n.contains(&source.client_ip))
-            && ib.ip_allow.iter().any(|n| n.contains(&source.peer_ip)));
+        && !(in_nets(&source.client_ip, &ib.ip_allow) && in_nets(&source.peer_ip, &ib.ip_allow));
     if denied || not_allowed {
         cx.transport_event(
             Category::Other("ip_denied".into()),
@@ -390,6 +571,22 @@ async fn handle_inner(
         )
         .await;
         return Err(ApiError::rate_limited(retry));
+    }
+
+    // Protocol upgrades (D107): never performed, so never silently ignored
+    // either (a client that switches protocols anyway would have its next
+    // bytes parsed as a request). HTTP/1 connections are closed after the
+    // refusal; HTTP/2 forbids these headers (h2 rejects such streams).
+    if wants_upgrade(req.headers()) {
+        cx.transport_event(
+            Category::ProtocolViolation,
+            RULE_UPGRADE,
+            Severity::Low,
+            "protocol upgrade refused",
+            false,
+        )
+        .await;
+        return Ok(refuse_upgrade(req.version()));
     }
 
     // Browser origin control and DNS-rebinding Host check (D106). After
@@ -677,23 +874,34 @@ async fn handle_inner(
     if declared.is_some_and(|n| n > limit) {
         return Err(ApiError::payload_too_large());
     }
-    let body_timeout = Duration::from_secs(cfg.inbound.http.body_read_timeout_s);
-    let bytes = match tokio::time::timeout(
-        body_timeout,
-        axum::body::to_bytes(req.into_body(), limit),
+    // Total timeout plus a minimum average rate after a grace period, so
+    // a slow POST cannot hold a connection and an in-flight slot for the
+    // whole timeout (D5).
+    let http = &cfg.inbound.http;
+    let bytes = match read_body(
+        req.into_body(),
+        limit,
+        declared,
+        Duration::from_secs(http.body_read_timeout_s),
+        http.min_body_rate_bps,
+        BODY_RATE_GRACE,
     )
     .await
     {
-        Err(_) => {
-            return Err(ApiError::new(
-                StatusCode::REQUEST_TIMEOUT,
-                "invalid_request_error",
-                "request_timeout",
-                "Request body read timed out.",
-            ))
+        Ok(b) => b,
+        Err(BodyError::TooLarge) => return Err(ApiError::payload_too_large()),
+        Err(BodyError::Timeout) => return Err(ApiError::request_timeout()),
+        Err(BodyError::TooSlow) => {
+            cx.transport_event(
+                Category::ResourceAbuse,
+                RULE_SLOW_BODY,
+                Severity::Low,
+                "request body below minimum rate",
+                false,
+            )
+            .await;
+            return Err(ApiError::request_timeout());
         }
-        Ok(Err(_)) => return Err(ApiError::payload_too_large()),
-        Ok(Ok(b)) => b,
     };
     let permit = global_permit(state)?;
 
@@ -1089,6 +1297,107 @@ async fn handle_inner(
     .await
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum BodyError {
+    /// Over the size limit, or the body stream failed.
+    TooLarge,
+    /// `body_read_timeout_s` elapsed.
+    Timeout,
+    /// Average rate below `min_body_rate_bps` after the grace period.
+    TooSlow,
+}
+
+/// Reads a request body of at most `limit` bytes within `timeout`. With
+/// `min_rate_bps > 0`, the average rate since the start must stay at or
+/// above it once `grace` has passed (checked while waiting, so a stalled
+/// client is cut at the moment its average drops below the floor). A body
+/// that arrives in one chunk is returned without copying.
+async fn read_body(
+    body: Body,
+    limit: usize,
+    size_hint: Option<usize>,
+    timeout: Duration,
+    min_rate_bps: u64,
+    grace: Duration,
+) -> Result<Bytes, BodyError> {
+    let start = tokio::time::Instant::now();
+    let deadline = start + timeout;
+    let mut stream = body.into_data_stream();
+    let mut first: Option<Bytes> = None;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut received: u64 = 0;
+    let sleep = tokio::time::sleep_until(deadline);
+    tokio::pin!(sleep);
+    loop {
+        // The instant at which `received` bytes fall below the floor.
+        let slow_at = (min_rate_bps > 0).then(|| {
+            let needed = Duration::from_millis(received.saturating_mul(1000) / min_rate_bps);
+            start + grace.max(needed)
+        });
+        let rate_bound = slow_at.filter(|t| *t < deadline);
+        sleep.as_mut().reset(rate_bound.unwrap_or(deadline));
+        tokio::select! {
+            chunk = stream.next() => match chunk {
+                None => break,
+                Some(Err(_)) => return Err(BodyError::TooLarge),
+                Some(Ok(c)) => {
+                    received = received.saturating_add(c.len() as u64);
+                    if received > limit as u64 {
+                        return Err(BodyError::TooLarge);
+                    }
+                    match first.take() {
+                        None if buf.is_empty() => first = Some(c),
+                        prev => {
+                            if let Some(f) = prev {
+                                let want = size_hint.unwrap_or(0).max(f.len() + c.len());
+                                buf.reserve(want.min(limit));
+                                buf.extend_from_slice(&f);
+                            }
+                            buf.extend_from_slice(&c);
+                        }
+                    }
+                }
+            },
+            () = &mut sleep => {
+                return Err(if rate_bound.is_some() {
+                    BodyError::TooSlow
+                } else {
+                    BodyError::Timeout
+                });
+            }
+        }
+    }
+    Ok(if buf.is_empty() {
+        first.unwrap_or_default()
+    } else {
+        Bytes::from(buf)
+    })
+}
+
+/// An `Upgrade` header (any protocol, `h2c` included) or a `Connection`
+/// header listing the `upgrade` token (comma lists, any case, repeated
+/// headers). A request without either costs two header lookups.
+fn wants_upgrade(headers: &HeaderMap) -> bool {
+    headers.contains_key(header::UPGRADE)
+        || headers.get_all(header::CONNECTION).iter().any(|v| {
+            v.as_bytes()
+                .split(|b| *b == b',')
+                .any(|t| t.trim_ascii().eq_ignore_ascii_case(b"upgrade"))
+        })
+}
+
+/// 426 for a refused upgrade (D107). On HTTP/1 the connection is closed
+/// after the response (`Connection: close`), so bytes a client sends in the
+/// new protocol are never parsed as further requests.
+fn refuse_upgrade(version: axum::http::Version) -> Response {
+    let mut resp = ApiError::upgrade_refused().into_response();
+    if version <= axum::http::Version::HTTP_11 {
+        resp.headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    resp
+}
+
 /// A block-level finding of the risk tracker (`risk.cumulative` /
 /// `risk.oracle`).
 fn risk_finding(rule: &'static str, evidence: String) -> Finding {
@@ -1274,14 +1583,25 @@ fn sanitized_client_error(status: u16, code: Option<&str>) -> ApiError {
 }
 
 /// D81: an upstream that echoes `x-request-id` must echo ours (a mismatch
-/// means a cross-wired or spoofed response).
-fn check_request_id(resp: &reqwest::Response, request_id: Uuid) -> Result<(), ApiError> {
-    match resp.headers().get("x-request-id") {
-        Some(v) if v.as_bytes() != request_id.to_string().as_bytes() => {
-            tracing::warn!(%request_id, "upstream x-request-id mismatch");
+/// means a cross-wired or spoofed response). With `require`
+/// (`upstream.require_request_id_echo`) a response without the header
+/// fails the same way (502, before the status check, on every forwarded
+/// path, streaming or not).
+fn check_request_id(headers: &HeaderMap, request_id: Uuid, require: bool) -> Result<(), ApiError> {
+    match headers.get("x-request-id") {
+        Some(v) => {
+            let mut buf = Uuid::encode_buffer();
+            if v.as_bytes() != request_id.hyphenated().encode_lower(&mut buf).as_bytes() {
+                tracing::warn!(%request_id, "upstream x-request-id mismatch");
+                return Err(ApiError::upstream(StatusCode::BAD_GATEWAY));
+            }
+            Ok(())
+        }
+        None if require => {
+            tracing::warn!(%request_id, "upstream x-request-id missing (require_request_id_echo)");
             Err(ApiError::upstream(StatusCode::BAD_GATEWAY))
         }
-        _ => Ok(()),
+        None => Ok(()),
     }
 }
 
@@ -1322,7 +1642,11 @@ async fn forward_models(
         .send()
         .await
         .map_err(|e| map_send_error(&e))?;
-    check_request_id(&resp, request_id)?;
+    check_request_id(
+        resp.headers(),
+        request_id,
+        state.config().upstream.require_request_id_echo,
+    )?;
     if !resp.status().is_success() {
         return Err(upstream_error(resp).await);
     }
@@ -1379,7 +1703,11 @@ async fn forward_generation(
             return Err(map_send_error(&e));
         }
     };
-    if let Err(e) = check_request_id(&resp, ctx.request_id) {
+    if let Err(e) = check_request_id(
+        resp.headers(),
+        ctx.request_id,
+        state.config().upstream.require_request_id_echo,
+    ) {
         release(&mut held);
         return Err(e);
     }
@@ -1463,4 +1791,119 @@ async fn forward_generation(
     }
     drop(held);
     Ok(json_response(StatusCode::OK, &v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::channel::mpsc;
+    use futures::SinkExt;
+    use std::convert::Infallible;
+
+    type Tx = mpsc::Sender<Result<Bytes, Infallible>>;
+
+    fn channel_body() -> (Tx, Body) {
+        let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(16);
+        (tx, Body::from_stream(rx))
+    }
+
+    const S: Duration = Duration::from_secs(1);
+    const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn request_id_echo() {
+        let id = Uuid::now_v7();
+        let with = |v: &str| {
+            let mut m = HeaderMap::new();
+            m.insert("x-request-id", HeaderValue::from_str(v).unwrap());
+            m
+        };
+        let ours = with(&id.to_string());
+        let other = with(&Uuid::now_v7().to_string());
+        let upper = with(&id.to_string().to_uppercase());
+        for require in [false, true] {
+            assert!(check_request_id(&ours, id, require).is_ok());
+            assert!(check_request_id(&other, id, require).is_err());
+            assert!(check_request_id(&upper, id, require).is_err());
+        }
+        assert!(check_request_id(&HeaderMap::new(), id, false).is_ok());
+        let e = check_request_id(&HeaderMap::new(), id, true).unwrap_err();
+        assert_eq!(e.status, StatusCode::BAD_GATEWAY);
+    }
+
+    #[test]
+    fn upgrade_requests_detected() {
+        let h = |pairs: &[(&'static str, &'static str)]| {
+            let mut m = HeaderMap::new();
+            for (k, v) in pairs {
+                m.append(*k, HeaderValue::from_static(v));
+            }
+            m
+        };
+        assert!(wants_upgrade(&h(&[("upgrade", "h2c")])));
+        assert!(wants_upgrade(&h(&[("upgrade", "websocket")])));
+        assert!(wants_upgrade(&h(&[("connection", "keep-alive, Upgrade")])));
+        assert!(wants_upgrade(&h(&[
+            ("connection", "keep-alive"),
+            ("connection", " UPGRADE ")
+        ])));
+        assert!(!wants_upgrade(&h(&[("connection", "keep-alive")])));
+        assert!(!wants_upgrade(&h(&[("connection", "upgraded-thing")])));
+        assert!(!wants_upgrade(&HeaderMap::new()));
+    }
+
+    #[tokio::test]
+    async fn body_single_chunk_and_split() {
+        let b = read_body(Body::from("hello"), 10, None, S, 0, S).await;
+        assert_eq!(b.unwrap(), Bytes::from_static(b"hello"));
+        let (mut tx, body) = channel_body();
+        tokio::spawn(async move {
+            for p in ["ab", "cd", "e"] {
+                tx.send(Ok(Bytes::from_static(p.as_bytes()))).await.unwrap();
+            }
+        });
+        let b = read_body(body, 10, Some(5), S, 0, S).await;
+        assert_eq!(b.unwrap(), Bytes::from_static(b"abcde"));
+        let b = read_body(Body::from("0123456789x"), 10, None, S, 0, S).await;
+        assert_eq!(b.unwrap_err(), BodyError::TooLarge);
+    }
+
+    #[tokio::test]
+    async fn body_total_timeout() {
+        let (_tx, body) = channel_body();
+        let b = read_body(body, 10, None, 100 * MS, 0, S).await;
+        assert_eq!(b.unwrap_err(), BodyError::Timeout);
+    }
+
+    /// Below the floor after the grace period: cut while waiting, before
+    /// the total timeout.
+    #[tokio::test]
+    async fn body_below_min_rate_after_grace() {
+        let (mut tx, body) = channel_body();
+        tokio::spawn(async move {
+            tx.send(Ok(Bytes::from_static(b"x"))).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop(tx);
+        });
+        let t0 = std::time::Instant::now();
+        // 1 byte at >= 1000 B/s: below the floor as soon as the grace ends.
+        let b = read_body(body, 100, None, 5 * S, 1000, 150 * MS).await;
+        assert_eq!(b.unwrap_err(), BodyError::TooSlow);
+        assert!(t0.elapsed() < 2 * S, "{:?}", t0.elapsed());
+    }
+
+    /// A trickle that keeps the average above the floor completes.
+    #[tokio::test]
+    async fn body_trickle_above_min_rate_completes() {
+        let (mut tx, body) = channel_body();
+        tokio::spawn(async move {
+            for _ in 0..6 {
+                tx.send(Ok(Bytes::from(vec![b'a'; 100]))).await.unwrap();
+                tokio::time::sleep(50 * MS).await;
+            }
+        });
+        // 100 B / 50 ms = 2000 B/s against a 500 B/s floor.
+        let b = read_body(body, 1000, None, 5 * S, 500, 100 * MS).await;
+        assert_eq!(b.unwrap().len(), 600);
+    }
 }

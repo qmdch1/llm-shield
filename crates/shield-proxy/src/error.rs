@@ -113,6 +113,28 @@ impl ApiError {
         )
     }
 
+    /// The request body did not arrive in time (total timeout, or below the
+    /// minimum transfer rate: slow POST).
+    pub fn request_timeout() -> Self {
+        Self::new(
+            StatusCode::REQUEST_TIMEOUT,
+            "invalid_request_error",
+            "request_timeout",
+            "Request body read timed out.",
+        )
+    }
+
+    /// The request asked for a protocol upgrade (`Upgrade:`, including
+    /// `h2c`, or `Connection: upgrade`), which Shield never performs (D107).
+    pub fn upgrade_refused() -> Self {
+        Self::new(
+            StatusCode::UPGRADE_REQUIRED,
+            "invalid_request_error",
+            "upgrade_not_supported",
+            "Protocol upgrades are not supported.",
+        )
+    }
+
     pub fn overloaded() -> Self {
         Self::new(
             StatusCode::SERVICE_UNAVAILABLE,
