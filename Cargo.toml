@@ -67,7 +67,7 @@ governor = "0.10"
 dashmap = "6"
 subtle = "2.6"
 sha2 = "0.10"
-hmac = "0.12"
+hmac = "0.13"
 hex = "0.4"
 uuid = { version = "1.10", features = ["v7", "serde", "fast-rng"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
