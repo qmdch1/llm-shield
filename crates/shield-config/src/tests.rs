@@ -461,7 +461,16 @@ fn kernel_drop_ipset_names_are_validated() {
     ] {
         let c = cfg(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
         assert!(!c.warnings().iter().any(|w| w.contains("not implemented")));
+        assert!(c.disabled_components().is_empty(), "{ok}");
     }
+    // A bad name loads (0.1.0 accepted any value) but disables kernel_drop.
+    let disabled = |ab: &str| {
+        let c = cfg(ab).unwrap_or_else(|e| panic!("{ab}: {e}"));
+        c.disabled_components()
+            .into_iter()
+            .find(|(what, _)| *what == "kernel_drop")
+            .map(|(_, why)| why)
+    };
     for bad in [
         "{ enabled: true, ipset: 'x;y' }",
         "{ enabled: true, ipset: '1set' }",
@@ -469,11 +478,14 @@ fn kernel_drop_ipset_names_are_validated() {
         "{ enabled: true, ipset: 'inet t' }",
         "{ enabled: true, ipset: '' }",
     ] {
-        let err = cfg(bad).unwrap_err().to_string();
-        assert!(err.contains("kernel_drop.ipset"), "{bad}: {err}");
+        let why = disabled(bad).unwrap_or_else(|| panic!("{bad}: not disabled"));
+        assert!(why.contains("kernel_drop.ipset"), "{bad}: {why}");
     }
     let long = format!("{{ enabled: true, ipset: '{}' }}", "s".repeat(64));
-    assert!(cfg(&long).is_err(), "IPv6 set name would exceed 64 chars");
+    assert!(
+        disabled(&long).is_some(),
+        "IPv6 set name would exceed 64 chars"
+    );
     let w = cfg("{ enabled: true, after_level: 1 }").unwrap().warnings();
     assert!(w.iter().any(|w| w.contains("after_level")), "{w:?}");
 }
