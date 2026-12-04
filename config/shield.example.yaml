@@ -64,8 +64,9 @@ inbound:
     window: 30m
     block_threshold: 2.5         # sum of decaying near-miss alert scores that triggers a block
     oracle: true
-    oracle_similarity: 0.6
+    oracle_similarity: 0.6       # Jaccard or containment (a blocked prompt padded with filler still matches)
     oracle_min_matches: 3
+    persist: true                # keep scores and fingerprints across restarts (risk-state.json, 0600, next to the history DB)
   quota: { per_key_daily_tokens: 2000000 }
   params:
     max_tokens_cap: 4096         # if exceeded, lowered to the cap; if absent, the cap is inserted
@@ -86,10 +87,14 @@ inbound:
     #   allowed_origins: []          # exact scheme://host[:port], e.g. "https://chat.example.internal";
     #                                # "null" allows Origin: null; "*" needs allow_any_origin: true
     #   allow_any_origin: false
-    #   # Browser requests (Origin or Sec-Fetch-* present) only. Host / :authority accepted: IP literals, localhost, *.localhost, dotless names,
-    #   # this machine's host name, the TLS certificate's DNS names, plus:
+    #   # Host check for browser requests: Origin, Sec-Fetch-*, or a header only browsers send (Mozilla/ User-Agent,
+    #   # Referer, Cookie, Accept-Language other than "*", Upgrade-Insecure-Requests, Sec-CH-UA*, Sec-GPC, DNT).
+    #   # Host / :authority accepted: IP literals, localhost, *.localhost, dotless names, this machine's host name,
+    #   # the TLS certificate's DNS names, plus:
     #   allowed_hosts: []            # e.g. ["shield.corp.example", "*.llm.corp.example"]
     #   allow_single_label_hosts: true   # "shield", Docker service names
+    #   strict_host: false           # true: Host check for every request (also SDKs/curl); closes rebinding even
+    #                                # against a page that forges its User-Agent (Firefox allows that)
   detector_timeout_ms: 200
   detectors:                     # keys other than enabled/weight are per-detector settings
     rules:      { enabled: true, weight: 1.0, files: ["rules/injection_ko.yaml", "rules/injection_en.yaml"] }
@@ -105,6 +110,13 @@ response_dlp:
   terminal_control:
     raw: redact                  # redact | alert | block
     escaped_text: alert          # "\u001b", "\x1b[" as text; null = off
+  # D96: dangerous code fragments in model output. Per category: alert (default) | block | redact | null (off)
+  dangerous_code:
+    shell: alert                 # reverse shells, curl|sh from raw IP / http / paste hosts, base64|sh, rm -rf /, disabling security
+    sql: alert                   # DROP DATABASE, xp_cmdshell, INTO OUTFILE, DELETE/UPDATE without WHERE, injection payloads
+    path: alert                  # ../../etc/shadow, /proc/self/environ, SAM hive
+    template: alert              # SSTI ({{ ...__class__ }}), ${jndi:, <%= system %>, Spring T(java.lang.Runtime)
+    csv_formula: alert           # =cmd|, HYPERLINK(, IMPORTXML(, WEBSERVICE( in CSV-like output
   secrets: block
   canary: { tokens_file: "/etc/shield/canary.txt", action: block, severity: critical }
   markdown_exfil: { action: block, url_allowlist: ["*.corp.local"] }
