@@ -625,3 +625,149 @@ fn health_exit_codes() {
     let help = String::from_utf8_lossy(&shield(&["--help"]).stdout).into_owned();
     assert!(!help.contains("health"), "{help}");
 }
+
+/// Rewrites the generated config through `f` (YAML mapping).
+fn edit_config(cfg: &str, f: impl FnOnce(&mut serde_yaml::Value)) {
+    let mut v: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(cfg).unwrap()).unwrap();
+    f(&mut v);
+    std::fs::write(cfg, serde_yaml::to_string(&v).unwrap()).unwrap();
+}
+
+fn admin_cfg(t: &Tmp, listen: &str, tls: Option<bool>) -> String {
+    let (cfg, _) = init_with_upstream(t, "http://127.0.0.1:1");
+    std::fs::write(t.path("a.pem"), "x").unwrap();
+    edit_config(&cfg, |v| {
+        let m = v.as_mapping_mut().unwrap();
+        m["listen"]["admin"] = listen.into();
+        let admin = m["admin"].as_mapping_mut().unwrap();
+        admin.insert("allow_non_loopback".into(), true.into());
+        if let Some(mtls) = tls {
+            let mut tls = serde_yaml::Mapping::new();
+            tls.insert("cert".into(), t.s("a.pem").into());
+            tls.insert("key".into(), t.s("a.pem").into());
+            if mtls {
+                tls.insert("client_ca".into(), t.s("a.pem").into());
+            }
+            admin.insert("tls".into(), tls.into());
+        }
+    });
+    cfg
+}
+
+fn admin_check(cfg: &str) -> Vec<(String, String)> {
+    let (_, v) = doctor_json(&["doctor", "--config", cfg, "--json"]);
+    v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["name"] == "admin")
+        .map(|c| {
+            (
+                c["status"].as_str().unwrap().to_string(),
+                c["message"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn doctor_admin_statuses_loopback_tls_and_plaintext() {
+    let t = Tmp::new();
+    let cfg = admin_cfg(&t, "127.0.0.1:9000", None);
+    assert_eq!(admin_check(&cfg)[0].0, "ok");
+
+    let t = Tmp::new();
+    let cfg = admin_cfg(&t, "0.0.0.0:9000", None);
+    let c = admin_check(&cfg);
+    assert_eq!(c[0].0, "warn", "{c:?}");
+    assert!(c[0].1.contains("clear text"), "{c:?}");
+
+    let t = Tmp::new();
+    let cfg = admin_cfg(&t, "0.0.0.0:9000", Some(false));
+    let c = admin_check(&cfg);
+    assert_eq!(c[0].0, "ok", "{c:?}");
+    assert!(c[0].1.contains("mTLS off"), "{c:?}");
+
+    let t = Tmp::new();
+    let cfg = admin_cfg(&t, "0.0.0.0:9000", Some(true));
+    let c = admin_check(&cfg);
+    assert_eq!(c[0].0, "ok", "{c:?}");
+    assert!(c[0].1.contains("mTLS on"), "{c:?}");
+}
+
+/// Starts `shield` on `cfg`, collects its log output for `wait`, kills it.
+/// Returns (exited early with failure, collected stdout+stderr).
+fn run_briefly(cfg: &str, wait: std::time::Duration) -> (bool, String) {
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_shield"))
+        .args(["--config", cfg])
+        .env_remove("SHIELD_API_KEY")
+        .env("NO_COLOR", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + wait;
+    let failed = loop {
+        match child.try_wait().unwrap() {
+            Some(st) => break !st.success(),
+            None if std::time::Instant::now() > deadline => {
+                let _ = child.kill();
+                break false;
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    };
+    let out = child.wait_with_output().unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (failed, text)
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_warns_on_loose_config_and_canary_modes_but_fails_on_world_writable() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = Tmp::new();
+    let (cfg, _) = init_with_upstream(&t, "http://127.0.0.1:1");
+    edit_config(&cfg, |v| {
+        let m = v.as_mapping_mut().unwrap();
+        m["listen"]["api"] = "127.0.0.1:0".into();
+        m["listen"]["admin"] = serde_yaml::Value::Null;
+    });
+    let secs = std::time::Duration::from_secs;
+
+    // Private files: no warning.
+    std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (failed, log) = run_briefly(&cfg, secs(2));
+    assert!(!failed, "{log}");
+    assert!(!log.contains("accessible to group/other"), "{log}");
+
+    // Group/other readable: warn, keep running.
+    std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let (failed, log) = run_briefly(&cfg, secs(2));
+    assert!(!failed, "{log}");
+    assert!(log.contains("accessible to group/other"), "{log}");
+
+    // A loose canary file warns too (config private again).
+    std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let v: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    if let Some(canary) = v["response_dlp"]["canary"]["tokens_file"].as_str() {
+        std::fs::set_permissions(canary, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let (failed, log) = run_briefly(&cfg, secs(2));
+        assert!(!failed, "{log}");
+        assert!(log.contains("accessible to group/other"), "{log}");
+        assert!(log.contains(canary), "{log}");
+    }
+
+    // World-writable: refuse to start.
+    std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let (failed, log) = run_briefly(&cfg, secs(5));
+    assert!(failed, "{log}");
+    assert!(log.contains("world-writable"), "{log}");
+}
