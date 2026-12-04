@@ -39,6 +39,13 @@ pub struct PinnedTool {
 /// `/` means everything under that directory. `AGENTS.md` matches
 /// `AGENTS.md` and `a/b/agents.md` but not `docs/agents.md.bak`;
 /// `.github/workflows/` matches every file under any `.github/workflows`.
+///
+/// Also flagged: glob, variable-built and 8.3 short-name targets that could
+/// name a protected path, links to protected paths, writes under links
+/// created earlier in the conversation, and protected writes inside
+/// scripts written for later execution or run from an earlier write
+/// (`toolguard.config_write.staged`). `allow_patterns` apply to all of
+/// them (for a glob target: when an allow pattern covers its text).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigWriteGuardConfig {
