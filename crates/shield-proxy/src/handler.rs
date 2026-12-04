@@ -1055,7 +1055,11 @@ async fn handle_inner(
             state.registry(),
             &ictx,
             &prepared.segments,
-            (timeout, cfg.guard.timeout.0),
+            (
+                timeout,
+                cfg.guard.timeout.0,
+                cfg.inbound.detect_budget_bytes,
+            ),
         )
         .await
     } else {
@@ -1103,6 +1107,28 @@ async fn handle_inner(
         state.registry().publish(&ev).await;
         if state.fail_closed() {
             findings.extend(failed);
+        } else if result
+            .failures
+            .iter()
+            .any(|(_, e)| shield_core::budget::is_exhausted_error(e))
+        {
+            // D114: fail-open lets an input that exhausts the detection
+            // budget through with partial detection. Count it as a strike
+            // so padding requests to dodge the detectors ends in a block
+            // (fail-closed already blocks it as a detector failure).
+            let finding = Finding::new(
+                DETECTOR,
+                "detect_budget_exhausted",
+                Category::ResourceAbuse,
+                DetMethod::Deterministic,
+                1.0,
+            )
+            .with_stage(Stage::RequestPrompt)
+            .with_evidence("detection budget exhausted (fail-open)");
+            let block = cx
+                .record_violation(Stage::RequestPrompt, vec![finding], !shadow)
+                .await;
+            cx.publish_quarantine(block).await;
         }
     }
 

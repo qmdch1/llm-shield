@@ -182,7 +182,6 @@ async fn flood_of_slow_requests_does_not_saturate_the_workers() {
 /// passes only the two timeouts, so the 32 MiB default applies); the
 /// pipeline side is covered by its unit tests.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs handler.rs to pass inbound.detect_budget_bytes to run_inbound (D114)"]
 async fn byte_allowance_fails_closed() {
     let (s, _norm) = start_costly(tight).await;
     let resp = s.chat(chat_body("BIGVARIANTS please", false)).await;
@@ -191,4 +190,35 @@ async fn byte_allowance_fails_closed() {
     assert!(ev.iter().any(|e| e.contains("byte allowance")), "{ev:?}");
     let resp = s.chat(chat_body("hello there", false)).await;
     assert_eq!(resp.status(), 200);
+}
+
+/// Fail-open lets a budget-exhausting request through, but it is a
+/// block-list strike, so padding requests to dodge detection ends in a
+/// block. A detector timeout or an ordinary request is not a strike.
+#[tokio::test(flavor = "multi_thread")]
+async fn exhausted_budget_in_fail_open_is_a_strike() {
+    let bl = Arc::new(TestBlockList::default());
+    let norm = Arc::new(CostlyNormalizer::default());
+    let s = start(
+        |y| tight(y).replace("failure_policy: closed", "failure_policy: open"),
+        {
+            let (bl, n) = (bl.clone(), norm.clone());
+            move |r| {
+                r.with_normalizer(n)
+                    .with_detector(Arc::new(DummyDetector))
+                    .with_blocklist(bl)
+            }
+        },
+    )
+    .await;
+    assert_eq!(s.chat(chat_body("hello there", false)).await.status(), 200);
+    assert!(bl.violations.lock().unwrap().is_empty());
+    let resp = s.chat(chat_body("SLOWBOMB tell me a story", false)).await;
+    assert_eq!(resp.status(), 200);
+    let v = bl.violations.lock().unwrap().clone();
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(v[0].findings[0].rule_id, "detect_budget_exhausted");
+    assert_eq!(v[0].stage, shield_core::Stage::RequestPrompt);
+    assert!(v[0].enforced);
+    assert!(drained(&norm).await);
 }
