@@ -845,3 +845,29 @@ async fn rejections_are_audited_without_the_token_and_throttled() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(v["ok"], true, "{v}");
 }
+
+#[tokio::test]
+async fn every_response_carries_hardening_headers() {
+    let e = env().await;
+    let cases: [(&str, bool, &[(&str, &str)], StatusCode); 5] = [
+        ("/admin/events", true, &[], StatusCode::OK),
+        ("/admin/events", false, &[], StatusCode::UNAUTHORIZED),
+        (
+            "/admin/events",
+            true,
+            &[("origin", "http://evil.example")],
+            StatusCode::FORBIDDEN,
+        ),
+        ("/admin/events/nope", true, &[], StatusCode::NOT_FOUND),
+        ("/not/a/route", true, &[], StatusCode::NOT_FOUND),
+    ];
+    for (uri, token, hdrs, want) in cases {
+        let (st, h, _) = raw(&e.app, Method::GET, uri, token, hdrs).await;
+        assert_eq!(st, want, "{uri}");
+        assert_eq!(h["cache-control"], "no-store", "{uri} {st}");
+        assert_eq!(h["x-content-type-options"], "nosniff", "{uri} {st}");
+        let ct = h["content-type"].to_str().unwrap();
+        assert!(!ct.contains("html"), "{uri} {ct}");
+        assert!(ct.starts_with("application/json"), "{uri} {ct}");
+    }
+}

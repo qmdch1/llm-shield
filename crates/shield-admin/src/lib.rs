@@ -13,6 +13,9 @@
 //! `*.localhost`, a single-label name, the machine's host name or an
 //! [`AdminState::with_allowed_hosts`] entry (DNS rebinding). No CORS header
 //! is ever sent; preflights (`OPTIONS` with `Origin`) get 403.
+//!
+//! Every response (including 401/403/404) carries `Cache-Control: no-store`,
+//! `X-Content-Type-Options: nosniff` and a non-HTML `Content-Type` (D105).
 #![forbid(unsafe_code)]
 
 use std::net::{IpAddr, Ipv4Addr};
@@ -21,7 +24,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use axum::extract::{Extension, Path, Query, Request, State};
-use axum::http::{header, HeaderMap, StatusCode, Uri};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -263,6 +266,35 @@ pub fn router(state: AdminState) -> Router {
         // Outermost: runs before the token check.
         .layer(middleware::from_fn_with_state(guard, browser_guard))
         .with_state(state)
+        // Very outermost, also for unrouted paths and 401/403/404.
+        .layer(middleware::from_fn(harden_headers))
+}
+
+/// D105: no caching of admin responses, no MIME sniffing, and a
+/// `Content-Type` that a browser cannot render as HTML.
+async fn harden_headers(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    let safe = h
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| {
+            let v = v.trim().to_ascii_lowercase();
+            v.starts_with("application/json") || v.starts_with("text/plain")
+        })
+        .unwrap_or(false);
+    if !safe {
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+    }
+    resp
 }
 
 // ------------------------------------------------------- browser guard
