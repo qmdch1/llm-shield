@@ -2,7 +2,7 @@
 # LLM Shield image. Build: docker build -t llm-shield .
 # Base images are pinned by digest (tag kept for readability). Refresh with Dependabot
 # (docker ecosystem) or: curl the registry manifest digest for the tag.
-FROM rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS builder
+FROM rust:1.100-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS builder
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
