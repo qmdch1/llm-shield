@@ -1,14 +1,14 @@
 //! The request entry point. Check order:
 //!
 //! 0. `GET /healthz` liveness (no auth, no upstream, no event; only the
-//!    listener's connection limits apply; an upgrade request gets 426)
+//!    listener's connection limits apply; an upgrade request gets 400)
 //! 1. request id, source (peer / trusted XFF)
 //! 2. ip_deny / ip_allow, block list (IP; every request, a credential
 //!    only continues to be proven), per-IP rate limit, mTLS identity
 //!    allowlist. Nothing before the rate limit emits more than one event
 //!    per address and rule per minute (OPS-1).
 //!    Protocol upgrade requests (`Upgrade:`, incl. `h2c`, or
-//!    `Connection: upgrade`) get 426, an aggregated event and (HTTP/1) a
+//!    `Connection: upgrade`) get 400, an aggregated event and (HTTP/1) a
 //!    closed connection (D107; after the per-IP rate limit). HTTP/2 never
 //!    gets here: connection-specific headers make the stream malformed.
 //!    Browser origin control + DNS-rebinding Host check (D106, after the
@@ -1384,7 +1384,8 @@ fn wants_upgrade(headers: &HeaderMap) -> bool {
         })
 }
 
-/// 426 for a refused upgrade (D107). On HTTP/1 the connection is closed
+/// 400 `upgrade_not_supported` for a refused upgrade (D107; not 426,
+/// which would have to name a protocol to upgrade to). On HTTP/1 the connection is closed
 /// after the response (`Connection: close`), so bytes a client sends in the
 /// new protocol are never parsed as further requests.
 fn refuse_upgrade(version: axum::http::Version) -> Response {

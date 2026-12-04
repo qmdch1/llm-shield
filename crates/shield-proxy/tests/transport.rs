@@ -559,11 +559,12 @@ async fn h2_rapid_reset_hits_pending_accept_limit() {
 
 // ---------------------------------------------------------------- 4. protocol upgrades
 
-/// `Upgrade:` (incl. h2c) or `Connection: upgrade` gets 426, an aggregated
+/// `Upgrade:` (incl. h2c) or `Connection: upgrade` gets 400 (not 426, which
+/// must name a protocol to switch to), an aggregated
 /// event and (HTTP/1) a closed connection; nothing reaches the upstream, and
 /// a request pipelined behind the refused one is never served.
 #[tokio::test]
-async fn upgrade_requests_get_426() {
+async fn upgrade_requests_get_400() {
     // `allow_h2c` enables HTTP/2 prior knowledge only, never the HTTP/1
     // `Upgrade: h2c` dance.
     let s = start(inbound("  http: { allow_h2c: true }\n"), |r| r).await;
@@ -582,7 +583,11 @@ async fn upgrade_requests_get_426() {
         );
         c.write_all(req.as_bytes()).await.unwrap();
         let (reply, closed) = read_until_close(&mut c, Duration::from_secs(2)).await;
-        assert!(reply.starts_with("HTTP/1.1 426"), "{extra:?}: {reply}");
+        assert!(reply.starts_with("HTTP/1.1 400"), "{extra:?}: {reply}");
+        assert!(
+            !reply.to_ascii_lowercase().contains("\r\nupgrade:"),
+            "no Upgrade header on the refusal: {reply}"
+        );
         assert!(reply.contains("upgrade_not_supported"), "{reply}");
         assert!(
             reply.to_ascii_lowercase().contains("connection: close"),
@@ -605,7 +610,8 @@ async fn upgrade_requests_get_426() {
     .await
     .unwrap();
     let (reply, closed) = read_until_close(&mut c, Duration::from_secs(2)).await;
-    assert!(reply.starts_with("HTTP/1.1 426"), "{reply}");
+    assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+    assert!(reply.contains("upgrade_not_supported"), "{reply}");
     assert!(closed);
     assert_eq!(rule_events(&s.sink, "protocol_upgrade").len(), 1);
 

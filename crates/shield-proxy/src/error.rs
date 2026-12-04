@@ -141,10 +141,12 @@ impl ApiError {
 
     /// The request asked for a protocol upgrade (`Upgrade:`, including
     /// `h2c`, or `Connection: upgrade`), which Shield never performs (D107).
+    ///
+    /// 400, not 426: RFC 9110 §15.5.22 requires a 426 to carry an `Upgrade`
+    /// header naming a protocol the client must switch to, and Shield
+    /// supports none.
     pub fn upgrade_refused() -> Self {
-        Self::new(
-            StatusCode::UPGRADE_REQUIRED,
-            "invalid_request_error",
+        Self::bad_request(
             "upgrade_not_supported",
             "Protocol upgrades are not supported.",
         )
