@@ -192,6 +192,7 @@ impl PathPattern {
                         alts: vec![pattern_toks(s)],
                         lit: true,
                         weak: WEAK_SEGS.contains(&s.as_str()),
+                        short: false,
                         text: s.clone(),
                     }
                 }
@@ -225,11 +226,18 @@ enum GTok {
     Class(Vec<(char, char)>, bool),
     /// `*` (in targets also an unknown variable inside a segment).
     Star,
+    /// A run of characters other than `.` (the extension tail of an 8.3
+    /// short name: the long extension follows the last dot).
+    NoDotStar,
 }
 
 impl GTok {
     fn wild(&self) -> bool {
         !matches!(self, GTok::Lit(_))
+    }
+
+    fn is_star(&self) -> bool {
+        matches!(self, GTok::Star | GTok::NoDotStar)
     }
 }
 
@@ -246,6 +254,8 @@ enum GSeg {
         lit: bool,
         /// Pattern segment too common to anchor alone (see [`WEAK_SEGS`]).
         weak: bool,
+        /// Target segment that is a Windows 8.3 short name.
+        short: bool,
         text: String,
     },
 }
@@ -362,6 +372,10 @@ fn tok_compat(a: &GTok, b: &GTok) -> bool {
         (GTok::Class(r1, false), GTok::Class(r2, false)) => r1
             .iter()
             .any(|a| r2.iter().any(|b| a.0 <= b.1 && b.0 <= a.1)),
+        (GTok::Lit(x), GTok::NoDotStar) | (GTok::NoDotStar, GTok::Lit(x)) => *x != '.',
+        (GTok::Class(r, false), GTok::NoDotStar) | (GTok::NoDotStar, GTok::Class(r, false)) => {
+            r.iter().any(|&(lo, hi)| (lo, hi) != ('.', '.'))
+        }
         _ => true,
     }
 }
@@ -369,6 +383,10 @@ fn tok_compat(a: &GTok, b: &GTok) -> bool {
 /// Target glob tokens against a literal segment (`*` also matches a
 /// leading dot). Iterative star backtracking: O(len(t) * len(s)).
 fn toks_match_text(t: &[GTok], s: &[char]) -> bool {
+    if t.contains(&GTok::NoDotStar) {
+        let lits: Vec<GTok> = s.iter().map(|&c| GTok::Lit(c)).collect();
+        return seg_intersects(&lits, t, true);
+    }
     let (mut ti, mut si) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
     while si < s.len() {
@@ -400,7 +418,7 @@ fn toks_match_text(t: &[GTok], s: &[char]) -> bool {
 /// against `.aider*` via `.aider.log`) does not count, so ordinary globs
 /// (`*.rs`, `*.log`) do not hit wildcard patterns. Product automaton over
 /// (pattern position, target position, crossing flags): O(len(p) * len(t)).
-fn seg_intersects(p: &[GTok], t: &[GTok]) -> bool {
+fn seg_intersects(p: &[GTok], t: &[GTok], cross_ok: bool) -> bool {
     let m = t.len() + 1;
     let mut seen = vec![false; (p.len() + 1) * m * 4];
     let mut stack = vec![(0usize, 0usize, 0u8)];
@@ -410,21 +428,21 @@ fn seg_intersects(p: &[GTok], t: &[GTok]) -> bool {
             continue;
         }
         seen[idx] = true;
-        if i == p.len() && j == t.len() && f != 3 {
+        if i == p.len() && j == t.len() && (f != 3 || cross_ok) {
             return true;
         }
         let (pt, tt) = (p.get(i), t.get(j));
-        if pt == Some(&GTok::Star) {
+        if pt.is_some_and(GTok::is_star) {
             stack.push((i + 1, j, f));
         }
-        if tt == Some(&GTok::Star) {
+        if tt.is_some_and(GTok::is_star) {
             stack.push((i, j + 1, f));
         }
         let (Some(pt), Some(tt)) = (pt, tt) else {
             continue;
         };
-        let pn = if *pt == GTok::Star { i } else { i + 1 };
-        let tn = if *tt == GTok::Star { j } else { j + 1 };
+        let pn = if pt.is_star() { i } else { i + 1 };
+        let tn = if tt.is_star() { j } else { j + 1 };
         if (pn, tn) == (i, j) || !tok_compat(pt, tt) {
             continue;
         }
@@ -441,7 +459,9 @@ fn seg_intersects(p: &[GTok], t: &[GTok]) -> bool {
 }
 
 /// Whether a pattern segment and a target segment can name the same file.
-fn seg_compat(p: &[Vec<GTok>], ptext: &str, t: &[Vec<GTok>], ttext: &str) -> bool {
+/// `short`: the target is an 8.3 short name (its wildcards stand for the
+/// cut part of a long name, not an ordinary glob: crossing is fine).
+fn seg_compat(p: &[Vec<GTok>], ptext: &str, t: &[Vec<GTok>], ttext: &str, short: bool) -> bool {
     let pw = p.iter().any(|a| a.iter().any(GTok::wild));
     t.iter().any(|ta| {
         if !ta.iter().any(GTok::wild) {
@@ -468,7 +488,7 @@ fn seg_compat(p: &[Vec<GTok>], ptext: &str, t: &[Vec<GTok>], ttext: &str) -> boo
             if pa.len() > MAX_SEG_TOKS || ta.len() > MAX_SEG_TOKS {
                 return tool_glob_match(ptext, ttext);
             }
-            seg_intersects(pa, ta)
+            seg_intersects(pa, ta, short)
         })
     })
 }
@@ -524,10 +544,11 @@ fn path_could_match(p: &[GSeg], t: &[GSeg]) -> bool {
                 Some(GSeg::Seg {
                     alts: ta,
                     lit,
+                    short,
                     text: tt,
                     ..
                 }),
-            ) if seg_compat(pa, pt, ta, tt) => {
+            ) if seg_compat(pa, pt, ta, tt, *short) => {
                 let mut nf = f;
                 if *lit {
                     nf |= ANCHOR;
@@ -558,10 +579,12 @@ impl NormPath {
         s.replace(UNKNOWN, "${?}")
     }
 
-    /// The path names a set of files: a segment has glob syntax or unknown
-    /// (variable-built) text.
+    /// The path names a set of files: a segment has glob syntax, unknown
+    /// (variable-built) text or is an 8.3 short name.
     fn is_glob(&self) -> bool {
-        self.segs.iter().any(|s| seg_is_glob(s))
+        self.segs
+            .iter()
+            .any(|s| seg_is_glob(s) || short_name_parts(s).is_some())
     }
 
     /// Glob form of the trailing segments (see [`path_could_match`]).
@@ -572,6 +595,15 @@ impl NormPath {
                 if s == "**" || s.chars().all(|c| c == UNKNOWN) {
                     return GSeg::Deep;
                 }
+                if let Some(alts) = short_name_alts(s) {
+                    return GSeg::Seg {
+                        alts,
+                        lit: true,
+                        weak: false,
+                        short: true,
+                        text: s.clone(),
+                    };
+                }
                 let alts = vec![target_toks(s)];
                 let lit = alts
                     .iter()
@@ -580,11 +612,67 @@ impl NormPath {
                     alts,
                     lit,
                     weak: false,
+                    short: false,
                     text: s.clone(),
                 }
             })
             .collect()
     }
+}
+
+/// `(base, extension)` of a Windows 8.3 short name (`settin~1.jso`,
+/// `vscode~1`, `progra~2`): a base of 1-7 characters, `~` and a number
+/// (8 characters in all at most) and an extension of 1-3 characters.
+fn short_name_parts(seg: &str) -> Option<(&str, Option<&str>)> {
+    if !seg.is_ascii() || seg.len() > 12 {
+        return None;
+    }
+    let (stem, ext) = match seg.rsplit_once('.') {
+        Some((s, e)) => (s, Some(e)),
+        None => (seg, None),
+    };
+    let (base, num) = stem.split_once('~')?;
+    let ok = !base.is_empty()
+        && !num.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit())
+        && base.len() + 1 + num.len() <= 8
+        && !base.contains(['.', ' ', '*', '?', '['])
+        && ext.is_none_or(|e| (1..=3).contains(&e.len()) && !e.contains(['~', '*', '?', '[']));
+    ok.then_some((base, ext))
+}
+
+/// Glob alternatives over the long names an 8.3 short name may stand for.
+/// Windows builds the short base from the first characters of the long
+/// base (leading dots, inner dots and spaces dropped) and the extension
+/// from the first three characters after the last dot; past four
+/// collisions the base is two characters and a 4-digit hex hash. So
+/// `SETTIN~1.JSO` may be `settin*.jso*`, `VSCODE~1` `vscode*` or
+/// `.vscode*`, `SE1F2A~1.JSO` `se*.jso*` (the tails hold no dot).
+fn short_name_alts(seg: &str) -> Option<Vec<Vec<GTok>>> {
+    let (base, ext) = short_name_parts(seg)?;
+    // No extension: the long name (leading dots aside) has no dot at all.
+    let tail = match ext {
+        Some(e) => {
+            let mut t = vec![GTok::Star, GTok::Lit('.')];
+            t.extend(e.chars().map(GTok::Lit));
+            t.push(GTok::NoDotStar);
+            t
+        }
+        None => vec![GTok::NoDotStar],
+    };
+    let mut bases = vec![base];
+    if base.len() == 6 && base[2..].bytes().all(|b| b.is_ascii_hexdigit()) {
+        bases.push(&base[..2]);
+    }
+    let mut alts = Vec::new();
+    for b in bases {
+        for dot in ["", "."] {
+            let mut t: Vec<GTok> = dot.chars().chain(b.chars()).map(GTok::Lit).collect();
+            t.extend(tail.iter().cloned());
+            alts.push(t);
+        }
+    }
+    Some(alts)
 }
 
 fn seg_is_glob(s: &str) -> bool {
@@ -2975,18 +3063,19 @@ mod tests {
     fn glob_intersection_semantics() {
         let t = |s: &str| target_toks(s);
         let p = |s: &str| pattern_toks(s);
-        assert!(seg_intersects(&p(".aider*"), &t(".aid*")));
-        assert!(seg_intersects(&p(".aider*"), &t(".aider.*")));
+        assert!(seg_intersects(&p(".aider*"), &t(".aid*"), false));
+        assert!(seg_intersects(&p(".aider*"), &t(".aider.*"), false));
         assert!(seg_intersects(
             &p("*.code-workspace"),
-            &t("my*.code-workspace")
+            &t("my*.code-workspace"),
+            false
         ));
-        assert!(seg_intersects(&p("cron*"), &t("*")));
+        assert!(seg_intersects(&p("cron*"), &t("*"), false));
         // Crossing: the target wildcard would cover `.aider`, the pattern
         // wildcard `.log`.
-        assert!(!seg_intersects(&p(".aider*"), &t("*.log")));
-        assert!(!seg_intersects(&p(".aider*"), &t("*rc")));
-        assert!(!seg_intersects(&p("*.code-workspace"), &t("*.js")));
+        assert!(!seg_intersects(&p(".aider*"), &t("*.log"), false));
+        assert!(!seg_intersects(&p(".aider*"), &t("*rc"), false));
+        assert!(!seg_intersects(&p("*.code-workspace"), &t("*.js"), false));
         assert!(toks_match_text(
             &t("[.]bash?c"),
             &['.', 'b', 'a', 's', 'h', 'r', 'c']
@@ -3005,6 +3094,73 @@ mod tests {
         let many: Vec<String> = (0..300).map(|i| format!("d{i}/*.x")).collect();
         sh(&format!("touch {}", many.join(" ")));
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn windows_short_names() {
+        for (path, cat) in [
+            ("AGENTS~1.MD", "instruction_file"),
+            ("sub\\CLAUDE~1.MD", "instruction_file"),
+            (".VSCODE\\SETTIN~1.JSO", "agent_settings"),
+            ("VSCODE~1\\settings.json", "agent_settings"),
+            ("VSCODE~1\\SETTIN~1.JSO", "agent_settings"),
+            ("VSCODE~1\\TASKS~1.JSO", "agent_settings"),
+            ("CLAUDE~1\\settings.json", "agent_settings"),
+            ("CLAUDE~1\\COMMAN~1\\x.md", "agent_settings"),
+            ("CURSOR~1\\mcp.json", "agent_settings"),
+            ("AIDERC~1.YML", "agent_settings"),
+            ("PROJEC~1.COD", "agent_settings"),
+            ("GITHUB~1\\WORKFL~1\\ci.yml", "repo_hook"),
+            ("GIT~1\\hooks\\pre-commit", "repo_hook"),
+            ("PRE-CO~1.YAM", "repo_hook"),
+            ("GITLAB~1.YML", "repo_hook"),
+            ("C:\\Users\\me\\BASHRC~1", "shell_persistence"),
+            ("C:\\Users\\me\\BASH_P~1", "shell_persistence"),
+            ("SSH~1\\AUTHOR~1", "shell_persistence"),
+            ("~/.ssh/AUTHOR~1", "shell_persistence"),
+            // Hashed form past four collisions: two characters + hex.
+            ("VSCODE~1\\SE3F2A~1.JSO", "agent_settings"),
+        ] {
+            assert_eq!(rules("write_file", json!({"path": path})), [cat], "{path}");
+        }
+        assert!(!sh("copy evil.bat GIT~1\\hooks\\PRE-CO~1").is_empty());
+        let r = rules_with(&policy(), "write_file", json!({"path": "AGENTS~1.MD"}));
+        assert_eq!(r[0].1, "write_file: agents~1.md");
+        // Short names of ordinary files, and `~` that is no short name.
+        for path in [
+            "C:\\PROGRA~1\\app\\config.json",
+            "SRC~1\\main.rs",
+            "DOCUME~1\\notes.txt",
+            "README~1.MD",
+            "SETTIN~1.YML",
+            "notes.txt~",
+            "a~b\\settings.json",
+            "file~1.txt",
+            "~1",
+        ] {
+            assert!(
+                rules("write_file", json!({"path": path})).is_empty(),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            short_name_parts("settin~1.jso"),
+            Some(("settin", Some("jso")))
+        );
+        assert_eq!(short_name_parts("vscod~12"), Some(("vscod", None)));
+        assert_eq!(short_name_parts("vscode~12"), None);
+        assert_eq!(
+            rules("write_file", json!({"path": "VSCOD~12/settings.json"})),
+            ["agent_settings"]
+        );
+        // The extension tail holds no dot: `PRE-CO~1.YAM` is no `*.code-workspace`.
+        assert_eq!(
+            rules("write_file", json!({"path": "PROGRA~1"})),
+            Vec::<String>::new()
+        );
+        assert_eq!(short_name_parts("settings~1.json"), None);
+        assert_eq!(short_name_parts("a~b"), None);
+        assert_eq!(short_name_parts("~1"), None);
     }
 
     #[test]
