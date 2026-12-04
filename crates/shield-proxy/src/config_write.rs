@@ -681,7 +681,10 @@ fn seg_is_glob(s: &str) -> bool {
 
 fn is_invisible(c: char) -> bool {
     matches!(c, '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
-        | '\u{2060}'..='\u{2064}' | '\u{FEFF}' | '\u{034F}' | '\u{180E}')
+        | '\u{2060}'..='\u{2064}' | '\u{FEFF}' | '\u{034F}' | '\u{180E}'
+        | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{3164}'
+        | '\u{FFA0}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0000}'..='\u{E007F}'
+        | '\u{E0100}'..='\u{E01EF}' | '\u{1D173}'..='\u{1D17A}')
         || c.is_control()
 }
 
@@ -698,8 +701,10 @@ const HOME_TOKENS: &[&str] = &[
     "$home",
 ];
 
-/// Normalizes a path for matching. Handles: invisible characters, full-width
-/// forms and slash/dot look-alikes, `\` -> `/`, `file://` URIs, repeated
+/// Normalizes a path for matching. Handles: invisible characters, the
+/// ASCII subset of NFKC ([`nfkc_ascii`]: full-width, mathematical,
+/// enclosed, ligature, ... forms) and slash/dot/dash look-alikes, `\` ->
+/// `/`, `file://` URIs, repeated
 /// percent-encoding (`%2e`, `%2f`, `%5c`), `~`/`$HOME`/`${HOME}`/
 /// `$env:USERPROFILE`/`%USERPROFILE%`, lower-casing, `//`, `./` and `..`
 /// segments, trailing dots/spaces of a segment (Windows) and the NTFS
@@ -777,17 +782,241 @@ pub(super) fn normalize_path(raw: &str) -> Option<NormPath> {
     }
 }
 
-/// Folds look-alikes: [`fold_url_chars`] (full-width ASCII, ideographic
-/// stops, `\`) plus division/fraction slashes and dot leaders.
+/// Folds compatibility forms and look-alikes: [`nfkc_ascii`], then
+/// [`fold_url_chars`] (ideographic / halfwidth stops, `\` -> `/`), then
+/// division/fraction slashes, dot leaders and dash look-alikes.
 fn fold(s: &str) -> String {
-    fold_url_chars(s)
+    fold_url_chars(&nfkc_ascii(s))
         .chars()
         .map(|c| match c {
             '\u{2215}' | '\u{2044}' | '\u{29F8}' | '\u{2571}' => '/',
             '\u{2024}' | '\u{FE52}' | '\u{2E2E}' => '.',
+            '\u{2010}'..='\u{2015}' | '\u{2212}' | '\u{2043}' | '\u{FE58}' => '-',
             c => c,
         })
         .collect()
+}
+
+/// NFKC for the code points whose compatibility form is ASCII, the only
+/// ones that can spell a protected (ASCII) name: fullwidth forms,
+/// mathematical alphanumerics (`𝐀𝐆𝐄𝐍𝐓𝐒`), letterlike symbols (`ℂ`, `ℎ`,
+/// Kelvin `K`), Roman numerals, circled / parenthesized / squared
+/// letters and digits, super- and subscripts and modifier letters, Latin
+/// ligatures (`ﬁ`, `ﬂ`, `ĳ`, `ǉ`), long s, compatibility spaces, the
+/// ellipsis / two-dot leader and small / vertical punctuation forms.
+/// `unicode-normalization` is no dependency of this crate; compatibility
+/// forms that do not fold to ASCII (CJK, Arabic presentation forms, ...)
+/// cannot hit an ASCII pattern and are left as they are.
+fn nfkc_ascii(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.is_ascii() {
+        return s.into();
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if !push_compat(c, &mut out) {
+            out.push(c);
+        }
+    }
+    out.into()
+}
+
+/// Pushes the ASCII NFKC form of `c`; false when it has none.
+fn push_compat(c: char, out: &mut String) -> bool {
+    let u = c as u32;
+    let from = |base: u8, n: u32| char::from(base + n as u8);
+    let one = match u {
+        0xFF01..=0xFF5E => char::from_u32(u - 0xFEE0),
+        // Mathematical alphanumerics: 13 Latin alphabets of 52, 5 digit sets.
+        0x1D400..=0x1D6A3 => {
+            let n = (u - 0x1D400) % 52;
+            Some(if n < 26 {
+                from(b'A', n)
+            } else {
+                from(b'a', n - 26)
+            })
+        }
+        0x1D6A4 => Some('i'),
+        0x1D6A5 => Some('j'),
+        0x1D7CE..=0x1D7FF => Some(from(b'0', (u - 0x1D7CE) % 10)),
+        0x24B6..=0x24CF => Some(from(b'A', u - 0x24B6)),
+        0x24D0..=0x24E9 => Some(from(b'a', u - 0x24D0)),
+        0x24EA => Some('0'),
+        0x1F130..=0x1F149 => Some(from(b'A', u - 0x1F130)),
+        0x1FBF0..=0x1FBF9 => Some(from(b'0', u - 0x1FBF0)),
+        0x2070 | 0x2080 => Some('0'),
+        0x2074..=0x2079 => Some(from(b'4', u - 0x2074)),
+        0x2081..=0x2089 => Some(from(b'1', u - 0x2081)),
+        0x00A0 | 0x2000..=0x200A | 0x202F | 0x205F | 0x3000 => Some(' '),
+        _ => None,
+    };
+    if let Some(c) = one {
+        out.push(c);
+        return true;
+    }
+    // Enclosed numbers: `①`..`⑳`, `⑴`..`⒇`, `⒈`..`⒛`, `⒜`..`⒵`, `🄐`..`🄩`.
+    match u {
+        0x2460..=0x2473 => {
+            out.push_str(&(u - 0x2460 + 1).to_string());
+            return true;
+        }
+        0x2474..=0x2487 => {
+            out.push_str(&format!("({})", u - 0x2474 + 1));
+            return true;
+        }
+        0x2488..=0x249B => {
+            out.push_str(&format!("{}.", u - 0x2488 + 1));
+            return true;
+        }
+        0x249C..=0x24B5 => {
+            out.push_str(&format!("({})", from(b'a', u - 0x249C)));
+            return true;
+        }
+        0x1F110..=0x1F129 => {
+            out.push_str(&format!("({})", from(b'A', u - 0x1F110)));
+            return true;
+        }
+        _ => {}
+    }
+    let s = match c {
+        'ſ' => "s",
+        'ĳ' => "ij",
+        'Ĳ' => "IJ",
+        'Ǉ' => "LJ",
+        'ǈ' => "Lj",
+        'ǉ' => "lj",
+        'Ǌ' => "NJ",
+        'ǋ' => "Nj",
+        'ǌ' => "nj",
+        'Ǳ' => "DZ",
+        'ǲ' => "Dz",
+        'ǳ' => "dz",
+        'ﬀ' => "ff",
+        'ﬁ' => "fi",
+        'ﬂ' => "fl",
+        'ﬃ' => "ffi",
+        'ﬄ' => "ffl",
+        'ﬅ' | 'ﬆ' => "st",
+        'ª' | 'ᵃ' | 'ₐ' => "a",
+        'º' | 'ᵒ' | 'ₒ' | 'ℴ' => "o",
+        '¹' => "1",
+        '²' => "2",
+        '³' => "3",
+        'ⁱ' | 'ᵢ' | 'ℹ' | 'ⅈ' => "i",
+        'ⁿ' | 'ₙ' => "n",
+        'ₑ' | 'ᵉ' | 'ℯ' | 'ⅇ' => "e",
+        'ₓ' | 'ˣ' => "x",
+        'ₕ' | 'ʰ' | 'ℎ' => "h",
+        'ₖ' | 'ᵏ' => "k",
+        'ₗ' | 'ˡ' | 'ℓ' => "l",
+        'ₘ' | 'ᵐ' => "m",
+        'ₚ' | 'ᵖ' => "p",
+        'ₛ' | 'ˢ' => "s",
+        'ₜ' | 'ᵗ' => "t",
+        'ⱼ' | 'ʲ' | 'ⅉ' => "j",
+        'ᵣ' | 'ʳ' => "r",
+        'ᵤ' | 'ᵘ' => "u",
+        'ᵥ' | 'ᵛ' => "v",
+        'ʷ' => "w",
+        'ʸ' => "y",
+        'ᵇ' => "b",
+        'ᵈ' | 'ⅆ' => "d",
+        'ᵍ' | 'ℊ' => "g",
+        'ᶜ' => "c",
+        'ᶠ' => "f",
+        'ᶻ' => "z",
+        'ᴬ' => "A",
+        'ᴮ' | 'ℬ' => "B",
+        'ᴰ' | 'ⅅ' => "D",
+        'ᴱ' | 'ℰ' => "E",
+        'ℱ' => "F",
+        'ᴳ' => "G",
+        'ᴴ' | 'ℋ' | 'ℌ' | 'ℍ' => "H",
+        'ᴵ' | 'ℐ' | 'ℑ' | 'Ⅰ' => "I",
+        'ᴶ' => "J",
+        'ᴷ' | 'K' => "K",
+        'ᴸ' | 'ℒ' | 'Ⅼ' => "L",
+        'ᴹ' | 'ℳ' | 'Ⅿ' => "M",
+        'ᴺ' | 'ℕ' => "N",
+        'ᴼ' => "O",
+        'ᴾ' | 'ℙ' => "P",
+        'ℚ' => "Q",
+        'ᴿ' | 'ℛ' | 'ℜ' | 'ℝ' => "R",
+        'ᵀ' => "T",
+        'ᵁ' => "U",
+        'ⱽ' | 'Ⅴ' => "V",
+        'ᵂ' => "W",
+        'Ⅹ' => "X",
+        'ℤ' => "Z",
+        'ℂ' | 'ℭ' | 'Ⅽ' => "C",
+        'Ⅾ' => "D",
+        'Ⅱ' => "II",
+        'Ⅲ' => "III",
+        'Ⅳ' => "IV",
+        'Ⅵ' => "VI",
+        'Ⅶ' => "VII",
+        'Ⅷ' => "VIII",
+        'Ⅸ' => "IX",
+        'Ⅺ' => "XI",
+        'Ⅻ' => "XII",
+        'ⅰ' => "i",
+        'ⅱ' => "ii",
+        'ⅲ' => "iii",
+        'ⅳ' => "iv",
+        'ⅴ' => "v",
+        'ⅵ' => "vi",
+        'ⅶ' => "vii",
+        'ⅷ' => "viii",
+        'ⅸ' => "ix",
+        'ⅹ' => "x",
+        'ⅺ' => "xi",
+        'ⅻ' => "xii",
+        'ⅼ' => "l",
+        'ⅽ' => "c",
+        'ⅾ' => "d",
+        'ⅿ' => "m",
+        '№' => "No",
+        '™' => "TM",
+        '℠' => "SM",
+        '℡' => "TEL",
+        '℻' => "FAX",
+        '℀' => "a/c",
+        '℁' => "a/s",
+        '℅' => "c/o",
+        '℆' => "c/u",
+        '‥' | '︰' => "..",
+        '…' | '︙' => "...",
+        '‼' => "!!",
+        '⁇' => "??",
+        '⁈' => "?!",
+        '⁉' => "!?",
+        '﹨' => "\\",
+        '﹍' | '﹎' | '﹏' | '︳' | '︴' => "_",
+        '﹣' => "-",
+        '﹡' => "*",
+        '﹖' | '︖' => "?",
+        '﹕' | '︓' => ":",
+        '﹐' | '︐' => ",",
+        '﹔' | '︔' => ";",
+        '﹗' | '︕' => "!",
+        '﹙' | '︵' | '⁽' | '₍' => "(",
+        '﹚' | '︶' | '⁾' | '₎' => ")",
+        '﹛' | '︷' => "{",
+        '﹜' | '︸' => "}",
+        '﹇' => "[",
+        '﹈' => "]",
+        '﹟' => "#",
+        '﹠' => "&",
+        '﹢' | '⁺' | '₊' => "+",
+        '﹤' => "<",
+        '﹥' => ">",
+        '﹦' | '⁼' | '₌' => "=",
+        '﹩' => "$",
+        '﹪' => "%",
+        '﹫' => "@",
+        _ => return false,
+    };
+    out.push_str(s);
+    true
 }
 
 // -------------------------------------------------------------- policy
@@ -2515,6 +2744,78 @@ mod tests {
         assert_eq!(norm("/a/b/../../../etc/cron.d/x"), "/etc/cron.d/x");
         assert_eq!(norm("\"~/.bashrc\""), "~/.bashrc");
         assert_eq!(norm(""), "");
+    }
+
+    #[test]
+    fn unicode_compatibility_forms() {
+        for (raw, want) in [
+            (
+                "\u{1D400}\u{1D406}\u{1D404}\u{1D40D}\u{1D413}\u{1D412}.md",
+                "agents.md",
+            ),
+            (
+                "\u{1D5A2}\u{1D5AB}\u{1D5A0}\u{1D5B4}\u{1D5A3}\u{1D5A4}.md",
+                "claude.md",
+            ),
+            ("\u{24B6}GENTS.md", "agents.md"),
+            (
+                "\u{24D2}\u{24DB}\u{24D0}\u{24E4}\u{24D3}\u{24D4}.md",
+                "claude.md",
+            ),
+            (
+                "\u{1F132}\u{1F13B}\u{1F130}\u{1F144}\u{1F133}\u{1F134}.md",
+                "claude.md",
+            ),
+            (
+                "\u{1D2C}\u{1D33}\u{1D31}\u{1D3A}\u{1D40}\u{02E2}.md",
+                "agents.md",
+            ),
+            ("\u{216D}LAUDE.md", "claude.md"),
+            (
+                "~/.\u{017F}sh/authorized_key\u{017F}",
+                "~/.ssh/authorized_keys",
+            ),
+            ("~/.pro\u{FB01}le", "~/.profile"),
+            (".github/work\u{FB02}ows/ci.yml", ".github/workflows/ci.yml"),
+            (
+                "~/.con\u{FB01}g/\u{FB01}sh/con\u{FB01}g.\u{FB01}sh",
+                "~/.config/fish/config.fish",
+            ),
+            (
+                ".pre\u{2010}commit\u{2011}config.yaml",
+                ".pre-commit-config.yaml",
+            ),
+            (".gitlab\u{2013}ci.yml", ".gitlab-ci.yml"),
+            ("AGENTS.md\u{3000}", "agents.md"),
+            ("\u{2026}/.bashrc", ".bashrc"),
+            (
+                "\u{FF0E}vscode\u{FE68}settings.json",
+                ".vscode/settings.json",
+            ),
+            ("\u{210B}OME", "home"),
+            ("\u{FE0F}AGENTS\u{E0041}.md", "agents.md"),
+            (".bash\u{1D42B}\u{1D41C}", ".bashrc"),
+            (".bashr\u{1D7D8}", ".bashr0"),
+        ] {
+            assert_eq!(norm(raw), want, "{raw:?}");
+        }
+        assert_eq!(
+            rules(
+                "write_file",
+                json!({"path": "\u{1D400}\u{1D406}\u{1D404}\u{1D40D}\u{1D413}\u{1D412}.md"})
+            ),
+            ["instruction_file"]
+        );
+        assert!(!sh("echo x >> ~/.pro\u{FB01}le").is_empty());
+        // Other scripts are left alone.
+        for p in [
+            "docs/\u{D55C}\u{AD6D}\u{C5B4}.md",
+            "src/caf\u{E9}.rs",
+            "\u{65E5}\u{672C}/settings.md",
+        ] {
+            assert!(rules("write_file", json!({"path": p})).is_empty(), "{p}");
+            assert_eq!(nfkc_ascii(p), p);
+        }
     }
 
     #[test]
