@@ -65,7 +65,7 @@ impl Default for DlpOptions {
 
 impl DlpOptions {
     /// Defaults plus the options `response_dlp` exposes (`pii_mask`,
-    /// `terminal_control`, `dangerous_code`).
+    /// `terminal_control`, `dangerous_code`, `secrets_high_entropy`).
     pub fn from_config(cfg: &ResponseDlpConfig) -> Self {
         Self {
             pii_mask: match cfg.pii_mask {
@@ -75,6 +75,11 @@ impl DlpOptions {
             ctrl_raw: cfg.terminal_control.raw,
             ctrl_text: cfg.terminal_control.escaped_text,
             code: cfg.dangerous_code,
+            secrets_high_entropy: cfg.secrets_high_entropy.as_ref().map(|h| HighEntropy {
+                min_len: h.min_len,
+                min_entropy: h.min_entropy,
+                action: Some(h.action),
+            }),
             ..Self::default()
         }
     }

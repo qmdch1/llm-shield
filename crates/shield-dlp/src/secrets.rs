@@ -78,6 +78,10 @@ pub struct HighEntropy {
     /// Minimum Shannon entropy (bits/char) for mixed base64-like runs. Pure
     /// hex runs use `0.8 *` this value because hex tops out at 4 bits.
     pub min_entropy: f64,
+    /// Action for this rule; `None` uses the secret scanner's action.
+    /// Config sets it from `response_dlp.secrets_high_entropy.action`
+    /// (default `alert`: hashes and base64 blobs are common in code).
+    pub action: Option<DlpAction>,
 }
 
 impl Default for HighEntropy {
@@ -85,6 +89,7 @@ impl Default for HighEntropy {
         Self {
             min_len: 32,
             min_entropy: 4.0,
+            action: None,
         }
     }
 }
@@ -645,7 +650,16 @@ pub struct SecretScanner {
 
 impl SecretScanner {
     fn act(&self, id: &str) -> Act {
-        match self.action {
+        let action = match (id, self.entropy) {
+            (
+                "dlp.secret.high_entropy",
+                Some(HighEntropy {
+                    action: Some(a), ..
+                }),
+            ) => a,
+            _ => self.action,
+        };
+        match action {
             DlpAction::Block => Act::Block,
             DlpAction::Alert => Act::Alert,
             DlpAction::Redact => Act::Replace(format!(

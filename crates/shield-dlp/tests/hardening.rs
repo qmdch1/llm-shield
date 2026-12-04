@@ -724,13 +724,43 @@ fn high_entropy_rule_is_opt_in() {
     let strict = entropy_factory(Some(HighEntropy {
         min_len: 64,
         min_entropy: 4.0,
+        ..Default::default()
     }));
     assert!(!run_all(&strict, &s).blocked);
     let loose = entropy_factory(Some(HighEntropy {
         min_len: 20,
         min_entropy: 3.0,
+        ..Default::default()
     }));
     assert!(run_all(&loose, "x abcDEF123456ghiJKL789mno 끝").blocked);
+}
+
+#[test]
+fn high_entropy_rule_is_wired_from_config_with_its_own_action() {
+    let s = format!("값은 {RANDOM_RUN} 입니다");
+    // Not configured: off.
+    let off = DlpFactory::new(&cfg("secrets: block")).unwrap();
+    assert!(!run_all(&off, &s).blocked);
+    // Configured with the default action (alert): reported, not blocked,
+    // even though other secrets block.
+    let alert = DlpFactory::new(&cfg("secrets: block\nsecrets_high_entropy: {}")).unwrap();
+    let r = run_all(&alert, &s);
+    assert!(!r.blocked);
+    assert!(r
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "dlp.secret.high_entropy"));
+    // action: block, thresholds from config.
+    let block = DlpFactory::new(&cfg(
+        "secrets: alert\nsecrets_high_entropy: { action: block, min_len: 20 }",
+    ))
+    .unwrap();
+    assert!(run_all(&block, &s).blocked);
+    let strict = DlpFactory::new(&cfg(
+        "secrets: block\nsecrets_high_entropy: { action: block, min_len: 64 }",
+    ))
+    .unwrap();
+    assert!(!run_all(&strict, &s).blocked);
 }
 
 #[test]
