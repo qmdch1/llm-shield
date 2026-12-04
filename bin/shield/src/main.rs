@@ -288,13 +288,39 @@ async fn run(config: Config) -> anyhow::Result<()> {
                 .with_context(|| format!("binding admin {addr}"))?;
             tracing::info!(%addr, "admin API listening");
             let mut rx = stop_rx.clone();
+            let admin_tls = config.admin.tls.as_ref().filter(|t| t.enabled);
+            let acceptor = shield_proxy::tls::acceptor(admin_tls).context("admin.tls")?;
+            let mtls_allow = admin_tls
+                .filter(|t| t.client_ca.is_some())
+                .map(|t| t.client_allowed_identities.clone());
+            let timeout =
+                std::time::Duration::from_secs(config.inbound.http.header_read_timeout_s.max(1));
+            if acceptor.is_none() && !addr.ip().is_loopback() {
+                tracing::warn!(%addr, "admin API on a non-loopback address without admin.tls: the admin token travels in clear text");
+            }
             Some(tokio::spawn(async move {
                 let app = shield_admin::router(admin_state);
-                let _ = axum::serve(admin_listener, app)
-                    .with_graceful_shutdown(async move {
-                        let _ = rx.wait_for(|v| *v).await;
-                    })
-                    .await;
+                let stop = async move {
+                    let _ = rx.wait_for(|v| *v).await;
+                };
+                match acceptor {
+                    Some(acceptor) => {
+                        shield_proxy::tls::serve_router_tls(
+                            admin_listener,
+                            app,
+                            acceptor,
+                            mtls_allow,
+                            timeout,
+                            stop,
+                        )
+                        .await
+                    }
+                    None => {
+                        let _ = axum::serve(admin_listener, app)
+                            .with_graceful_shutdown(stop)
+                            .await;
+                    }
+                }
             }))
         }
         _ => None,
