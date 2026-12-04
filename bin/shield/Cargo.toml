@@ -24,7 +24,6 @@ shield-admin.workspace = true
 shield-egress.workspace = true
 shield-guard.workspace = true
 mimalloc = { version = "0.1.48", default-features = false }
-axum.workspace = true
 tokio.workspace = true
 clap.workspace = true
 anyhow.workspace = true

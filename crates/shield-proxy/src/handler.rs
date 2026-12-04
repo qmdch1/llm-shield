@@ -12,8 +12,10 @@
 //!    closed connection (D107; after the per-IP rate limit). HTTP/2 never
 //!    gets here: connection-specific headers make the stream malformed.
 //!    `CONNECT` and `TRACE` get 405 with `Allow`, an aggregated event
-//!    (`protocol_connect` / `method_not_allowed`), a block-list strike and
-//!    (HTTP/1) a closed connection.
+//!    (`protocol_connect` / `method_not_allowed`) and (HTTP/1) a closed
+//!    connection. Like refused upgrades they are not block-list strikes: a
+//!    client with `HTTPS_PROXY` pointed at the API port by mistake must not
+//!    lock itself out, and a refused tunnel gains an attacker nothing.
 //!    Browser origin control + DNS-rebinding Host check (D106, after the
 //!    per-IP rate limit; `/healthz` gets the Host check only); CORS
 //!    preflights from allowlisted origins are answered here.
@@ -599,9 +601,9 @@ async fn handle_inner(
 
     // CONNECT (tunnel / open-proxy attempt; authority-form target, so it
     // never matches a served path) and TRACE (cross-site tracing) are
-    // refused for every target: 405 with `Allow`, an aggregated event and a
-    // block-list strike, and (HTTP/1) a closed connection so tunnel bytes
-    // sent after the request are never parsed.
+    // refused for every target: 405 with `Allow`, an aggregated event (no
+    // strike, see the module docs) and (HTTP/1) a closed connection so
+    // tunnel bytes sent after the request are never parsed.
     if method == Method::CONNECT || method == Method::TRACE {
         let (rule, reason) = if method == Method::CONNECT {
             (RULE_CONNECT, "connect (tunnel) refused")
@@ -613,7 +615,7 @@ async fn handle_inner(
             rule,
             Severity::Medium,
             reason,
-            true,
+            false,
         )
         .await;
         return Ok(refuse_method(req.version(), guard.enabled()));

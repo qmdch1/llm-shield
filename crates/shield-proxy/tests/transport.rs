@@ -632,7 +632,8 @@ async fn upgrade_requests_get_400() {
 
 /// `CONNECT host:443` (authority-form target, raw over TCP) gets 405 with
 /// `Allow`, a closed connection (tunnel bytes sent after it are never parsed
-/// as requests), a `protocol_connect` event and a block-list strike; nothing
+/// as requests) and a `protocol_connect` event, but no block-list strike (a
+/// misconfigured `HTTPS_PROXY` client must not lock itself out); nothing
 /// reaches the upstream. `TRACE` is refused the same way (rule
 /// `method_not_allowed`).
 #[tokio::test]
@@ -668,13 +669,10 @@ async fn connect_and_trace_get_405() {
     assert_eq!(evs.len(), 1, "aggregated per address: {evs:?}");
     assert_eq!(evs[0].stage, shield_core::Stage::Transport);
     assert_eq!(evs[0].source.peer_ip.to_string(), "127.0.0.1");
-    {
-        let v = bl.violations.lock().unwrap();
-        assert_eq!(v.len(), 2, "every refused CONNECT is a strike: {v:?}");
-        assert!(v
-            .iter()
-            .all(|v| v.enforced && v.findings[0].rule_id == "protocol_connect"));
-    }
+    assert!(
+        bl.violations.lock().unwrap().is_empty(),
+        "a refused CONNECT is not a strike"
+    );
 
     let mut c = TcpStream::connect(addr(&s)).await.unwrap();
     c.write_all(b"TRACE /v1/models HTTP/1.1\r\nHost: x\r\n\r\n")
@@ -688,7 +686,7 @@ async fn connect_and_trace_get_405() {
     );
     assert!(closed);
     assert_eq!(rule_events(&s.sink, "method_not_allowed").len(), 1);
-    assert_eq!(bl.violations.lock().unwrap().len(), 3);
+    assert!(bl.violations.lock().unwrap().is_empty());
     assert_eq!(s.mock.hits(), 0);
 
     // A plain request is unaffected.
