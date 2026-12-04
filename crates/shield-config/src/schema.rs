@@ -647,6 +647,10 @@ pub struct RiskConfig {
     /// Principals tracked at once (least recently seen are evicted).
     #[serde(default = "d_risk_max_principals")]
     pub max_principals: usize,
+    /// Keep risk scores and oracle fingerprints across restarts in
+    /// `risk-state.json` (mode 0600) next to the history database.
+    #[serde(default = "d_true")]
+    pub persist: bool,
 }
 
 impl Default for RiskConfig {
@@ -922,6 +926,12 @@ pub struct BrowserConfig {
     /// be registered in public DNS, so rebinding cannot use them. Numeric
     /// dotless names (`2130706433`, `0x7f000001`) are never accepted.
     pub allow_single_label_hosts: bool,
+    /// Apply the Host check to every request, not only to requests that
+    /// carry a browser signal. Closes DNS rebinding even for a page that
+    /// forges every header a script may set, but every client must then
+    /// use an accepted Host (IP, `localhost`, single-label name, machine
+    /// host name, TLS certificate name or `allowed_hosts`).
+    pub strict_host: bool,
 }
 
 impl Default for BrowserConfig {
@@ -932,6 +942,7 @@ impl Default for BrowserConfig {
             allow_any_origin: false,
             allowed_hosts: Vec::new(),
             allow_single_label_hosts: true,
+            strict_host: false,
         }
     }
 }
@@ -949,6 +960,8 @@ struct BrowserConfigRaw {
     allowed_hosts: Vec<String>,
     #[serde(default = "d_true")]
     allow_single_label_hosts: bool,
+    #[serde(default)]
+    strict_host: bool,
 }
 
 impl TryFrom<BrowserConfigRaw> for BrowserConfig {
@@ -986,6 +999,7 @@ impl TryFrom<BrowserConfigRaw> for BrowserConfig {
             allow_any_origin: r.allow_any_origin,
             allowed_hosts: r.allowed_hosts,
             allow_single_label_hosts: r.allow_single_label_hosts,
+            strict_host: r.strict_host,
         })
     }
 }
@@ -1164,6 +1178,60 @@ pub struct ResponseDlpConfig {
     /// Terminal control sequences in model output (docs/05 D96).
     #[serde(default)]
     pub terminal_control: TerminalControlConfig,
+    /// Dangerous code fragments in model output (docs/05 D96, code part).
+    #[serde(default)]
+    pub dangerous_code: DangerousCodeConfig,
+}
+
+/// `response_dlp.dangerous_code` (docs/05 D96, code part): fragments in
+/// model output that hurt whoever runs, pastes or stores the output.
+/// Per category: `alert` (default; models legitimately explain such
+/// commands), `block`, `redact` (the fragment is replaced by a marker) or
+/// `null` (off).
+///
+/// * `shell`: reverse / bind shells, download-and-execute from raw IPs,
+///   plain HTTP or paste/short-link hosts, encoded execution
+///   (`base64 -d | sh`, `powershell -enc`, `IEX(...DownloadString)`),
+///   destructive commands (`rm -rf /`, `mkfs`, `dd of=/dev/sdX`, fork
+///   bombs), disabling security tooling, credential theft piped to the
+///   network, history wiping.
+/// * `sql`: destructive or exfiltrating statements (`DROP DATABASE`,
+///   `xp_cmdshell`, `INTO OUTFILE`, `LOAD_FILE`) and injection payloads.
+/// * `path`: traversal into sensitive files (`../../etc/shadow`,
+///   `/proc/self/environ`, `SAM` hive).
+/// * `template`: template / expression-language injection (`{{
+///   ...__class__ }}`, `${jndi:`, `<%= system(...) %>`, Spring `T(...)`).
+/// * `csv_formula`: spreadsheet formula injection (DDE `cmd|`,
+///   `HYPERLINK`, `IMPORTXML`, `WEBSERVICE`, ...) in CSV-like output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DangerousCodeConfig {
+    #[serde(default = "d_code_alert")]
+    pub shell: Option<DlpAction>,
+    #[serde(default = "d_code_alert")]
+    pub sql: Option<DlpAction>,
+    #[serde(default = "d_code_alert")]
+    pub path: Option<DlpAction>,
+    #[serde(default = "d_code_alert")]
+    pub template: Option<DlpAction>,
+    #[serde(default = "d_code_alert")]
+    pub csv_formula: Option<DlpAction>,
+}
+
+impl Default for DangerousCodeConfig {
+    fn default() -> Self {
+        Self {
+            shell: d_code_alert(),
+            sql: d_code_alert(),
+            path: d_code_alert(),
+            template: d_code_alert(),
+            csv_formula: d_code_alert(),
+        }
+    }
+}
+
+fn d_code_alert() -> Option<DlpAction> {
+    Some(DlpAction::Alert)
 }
 
 /// `response_dlp.terminal_control`: raw ANSI/VT escape sequences and C0/C1
@@ -1214,6 +1282,7 @@ impl Default for ResponseDlpConfig {
             markdown_exfil: d_markdown_exfil(),
             pii_mask: PiiMaskMode::Partial,
             terminal_control: TerminalControlConfig::default(),
+            dangerous_code: DangerousCodeConfig::default(),
         }
     }
 }
