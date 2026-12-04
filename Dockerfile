@@ -21,7 +21,7 @@ COPY --from=builder /out/shield /usr/local/bin/shield
 USER shield
 WORKDIR /var/lib/shield
 VOLUME ["/etc/shield", "/var/lib/shield"]
-EXPOSE 8443 9000
+EXPOSE 8443
 # Liveness: `shield health` GETs /healthz on the API listener derived from the config
 # (no auth, no upstream call, no event; the image has no curl). It proves the listener
 # is serving, not that the model answers: use `shield doctor --self-test` for that.
