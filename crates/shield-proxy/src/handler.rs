@@ -733,7 +733,17 @@ async fn handle_inner(
             false,
         )
         .await;
-        return Err(ApiError::method_not_allowed());
+        // RFC 9110 15.5.6: a 405 carries the methods the target accepts.
+        let allow = match (endpoint.method() == Method::GET, guard.enabled()) {
+            (true, false) => "GET",
+            (true, true) => "GET, OPTIONS",
+            (false, false) => "POST",
+            (false, true) => "POST, OPTIONS",
+        };
+        let mut resp = ApiError::method_not_allowed().into_response();
+        resp.headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static(allow));
+        return Ok(resp);
     }
 
     // 5. Authentication.

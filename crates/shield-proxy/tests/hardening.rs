@@ -450,3 +450,27 @@ async fn per_key_monthly_quota_and_policy_over_http() {
     // The unrestricted key is not charged to the limited key's bucket.
     assert_eq!(status_of(&s, body(35)).await, 200);
 }
+
+#[tokio::test]
+async fn wrong_method_on_a_served_path_gets_405_with_allow() {
+    let s = start(|y| y, |r| r).await;
+    let resp = s
+        .client
+        .get(format!("{}/v1/chat/completions", s.url))
+        .bearer_auth(CLIENT_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 405);
+    // Browser origin control is on by default, so CORS preflights are answered.
+    assert_eq!(resp.headers()["allow"], "POST, OPTIONS");
+    let resp = s
+        .client
+        .post(format!("{}/v1/models", s.url))
+        .bearer_auth(CLIENT_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 405);
+    assert_eq!(resp.headers()["allow"], "GET, OPTIONS");
+}
