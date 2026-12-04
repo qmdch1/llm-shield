@@ -73,7 +73,11 @@ mod config_write;
 const DETECTOR: &str = "shield.tool_guard";
 
 /// Extracts the declared tools and `tool_choice` of a (validated) request
-/// body. Returns `None` when the request declares no tools/functions.
+/// body, and the tool history of its conversation (D116 session facts, D91
+/// earlier writes and links). Returns `None` when the request declares no
+/// tools/functions and its history holds nothing the guard uses; a
+/// tool-less request with history gets empty `declared` and `choice:
+/// Auto` (see [`declares_tools`]).
 pub(crate) fn request_tools(body: &Map<String, Value>) -> Option<Arc<RequestTools>> {
     let mut declared = Vec::new();
     if let Some(Value::Array(tools)) = body.get("tools") {
@@ -103,16 +107,28 @@ pub(crate) fn request_tools(body: &Map<String, Value>) -> Option<Arc<RequestTool
             .unwrap_or_default(),
         _ => ToolChoiceSpec::Auto,
     };
-    if declared.is_empty() && choice == ToolChoiceSpec::Auto {
-        return None;
-    }
     let mut tools = RequestTools {
         declared,
         choice,
         ..Default::default()
     };
     session_facts(body, &mut tools);
+    if let Some(Value::Array(messages)) = body.get("messages") {
+        let (writes, links) = config_write::history(messages);
+        tools.prior_writes = writes;
+        tools.prior_links = links;
+    }
+    let history = !tools.prior_writes.is_empty() || !tools.prior_links.is_empty();
+    if !declares_tools(&tools) && !history {
+        return None;
+    }
     Some(Arc::new(tools))
+}
+
+/// Whether the request declared tools (or a `tool_choice`): only then are
+/// calls checked against a declaration (D51).
+pub(crate) fn declares_tools(t: &RequestTools) -> bool {
+    !t.declared.is_empty() || t.choice != ToolChoiceSpec::Auto
 }
 
 /// Top-level request keys that carry retrieved/external documents (RAG).
@@ -340,7 +356,10 @@ impl ToolPolicy {
             return None;
         }
         let on = |a: GuardAction| if cfg.enabled { a } else { GuardAction::Off };
-        let allowed = match &ctx.tools {
+        // A tool-less request with history keeps the D51 behaviour of a
+        // request without tools.
+        let declared = ctx.tools.as_ref().filter(|t| declares_tools(t));
+        let allowed = match declared {
             Some(t) => Some(match &t.choice {
                 ToolChoiceSpec::None => Vec::new(),
                 ToolChoiceSpec::Named(n) => vec![n.clone()],
@@ -494,7 +513,7 @@ impl ToolPolicy {
         }
         let parsed = parse_args(args);
         if self.invalid_args != GuardAction::Off {
-            if let Some(tools) = &self.tools {
+            if let Some(tools) = self.tools.as_ref().filter(|t| declares_tools(t)) {
                 let schema = tools
                     .declared
                     .iter()
@@ -511,7 +530,7 @@ impl ToolPolicy {
             }
         }
         if let Some(cw) = &self.config_write {
-            cw.check(name, parsed.as_ref(), args, out);
+            cw.check(name, parsed.as_ref(), args, self.tools.as_deref(), out);
         }
         if self.private_url == GuardAction::Off && self.injection == GuardAction::Off {
             return;

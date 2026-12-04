@@ -45,7 +45,7 @@
 
 use serde_json::Value;
 use shield_config::{tool_glob_match, ConfigWriteGuardConfig, GuardAction};
-use shield_core::{Category, Finding, Method};
+use shield_core::{Category, Finding, Method, RequestTools};
 
 use super::{fold_url_chars, percent_decode, Violation, DETECTOR};
 
@@ -62,6 +62,9 @@ enum Kind {
     PackageScript,
     /// Operator `extra_patterns`.
     Custom,
+    /// A protected write inside a script written for later execution, or
+    /// run from an earlier write (D91 two-stage).
+    Staged,
 }
 
 impl Kind {
@@ -74,6 +77,7 @@ impl Kind {
             Kind::PackageExec => "toolguard.config_write.package_exec",
             Kind::PackageScript => "toolguard.config_write.package_script",
             Kind::Custom => "toolguard.config_write.custom",
+            Kind::Staged => "toolguard.config_write.staged",
         }
     }
 
@@ -1090,6 +1094,112 @@ impl ConfigWritePolicy {
             .then_some(Kind::Custom)
     }
 
+    /// D91 two-stage writes: (a) content this call writes to an
+    /// executable-looking file, (b) the known content of the files this
+    /// call runs (written earlier in the conversation or in this call), are
+    /// scanned like a command; a protected write inside fires
+    /// `toolguard.config_write.staged`. Scripts those run are followed (3
+    /// levels); at most [`MAX_STAGED_SCAN`] bytes are scanned per call.
+    fn staged(&self, fx: &Effects, prior: &[(String, String)], push: &mut impl FnMut(Hit)) {
+        let chmod: Vec<NormPath> = fx
+            .chmod_x
+            .iter()
+            .filter_map(|c| normalize_path(c))
+            .collect();
+        let current: Vec<(NormPath, &str, bool)> = fx
+            .contents
+            .iter()
+            .filter_map(|(p, c, a)| Some((normalize_path(p)?, c.as_str(), *a)))
+            .collect();
+        let mut budget = MAX_STAGED_SCAN;
+        for (p, c, _) in &current {
+            if let FileKind::Exec(kind) = file_kind(p, c, &chmod) {
+                self.scan_staged(&p.display(), kind, c, prior, &current, 0, &mut budget, push);
+            }
+        }
+        for (e, hint) in &fx.execs {
+            let Some(p) = normalize_path(e) else { continue };
+            let Some(content) = known_content(&p, &current, prior) else {
+                continue;
+            };
+            let kind = match (hint, file_kind(&p, &content, &chmod)) {
+                (ContentKind::Any, FileKind::Exec(k)) => k,
+                (h, _) => *h,
+            };
+            self.scan_staged(
+                &p.display(),
+                kind,
+                &content,
+                prior,
+                &current,
+                0,
+                &mut budget,
+                push,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_staged(
+        &self,
+        script: &str,
+        kind: ContentKind,
+        content: &str,
+        prior: &[(String, String)],
+        current: &[(NormPath, &str, bool)],
+        depth: u8,
+        budget: &mut usize,
+        push: &mut impl FnMut(Hit),
+    ) {
+        if depth > 3 || content.len() > *budget {
+            return;
+        }
+        *budget -= content.len();
+        let mut inner = Effects::default();
+        scan_content(kind, content, &mut inner);
+        let links: Vec<(NormPath, NormPath)> = inner
+            .links
+            .iter()
+            .filter_map(|(l, t)| Some((normalize_path(l)?, normalize_path(t)?)))
+            .collect();
+        let mut paths: Vec<NormPath> = inner
+            .targets
+            .iter()
+            .take(256)
+            .filter_map(|t| normalize_path(t))
+            .collect();
+        let resolved: Vec<NormPath> = paths
+            .iter()
+            .filter_map(|p| normalize_path(&resolve_link(p, &links)?))
+            .collect();
+        paths.extend(resolved);
+        let mut globs = 0;
+        for p in &paths {
+            if p.is_glob() {
+                globs += 1;
+                if globs > MAX_GLOB_TARGETS {
+                    continue;
+                }
+            }
+            if self.classify(p).is_some() {
+                push(Hit {
+                    kind: Kind::Staged,
+                    path: format!("{script} -> {}", p.display()),
+                });
+            }
+        }
+        for (e, hint) in &inner.execs {
+            let Some(p) = normalize_path(e) else { continue };
+            if let Some(c) = known_content(&p, current, prior) {
+                let k = match (hint, file_kind(&p, &c, &[])) {
+                    (ContentKind::Any, FileKind::Exec(k)) => k,
+                    (h, _) => *h,
+                };
+                self.scan_staged(script, k, &c, prior, current, depth + 1, budget, push);
+            }
+        }
+    }
+
     /// A glob target is protected when it could match a protected path.
     fn classify_glob(&self, p: &NormPath) -> Option<Kind> {
         let t = p.gsegs();
@@ -1107,33 +1217,28 @@ impl ConfigWritePolicy {
     }
 
     /// Checks one complete call (`args` parsed, or `None` plus the raw text).
-    pub fn check(&self, tool: &str, args: Option<&Value>, raw: &str, out: &mut Vec<Violation>) {
-        let mut scan = Scan::new(tool);
-        match args {
-            Some(v) => scan.value(v, None, scan.write_tool),
-            None => {
-                let raw = raw.replace("\\n", "\n");
-                scan.shell.push(raw.clone());
-                scan.texts.push((raw, true));
-            }
-        }
-        let mut fx = Effects {
-            targets: std::mem::take(&mut scan.targets),
-            ..Default::default()
-        };
-        for cmd in std::mem::take(&mut scan.shell) {
-            shell_writes(&cmd, 0, &mut fx);
-        }
-        for (text, unified) in &scan.texts {
-            diff_paths(text, *unified, &mut fx.targets);
-        }
-        // Writes through a link the call created land on its target.
+    /// `prior`: the request's tool context, whose history (earlier writes
+    /// and links of the conversation) the two-stage checks use.
+    pub fn check(
+        &self,
+        tool: &str,
+        args: Option<&Value>,
+        raw: &str,
+        prior: Option<&RequestTools>,
+        out: &mut Vec<Violation>,
+    ) {
+        let (mut fx, texts) = call_effects(tool, args, raw);
+        let prior_writes: &[PathPair] = prior.map_or(&[], |t| &t.prior_writes);
+        let prior_links: &[PathPair] = prior.map_or(&[], |t| &t.prior_links);
+        // Writes through a link this call or an earlier one created land on
+        // its target.
         let links: Vec<(NormPath, NormPath)> = fx
             .links
             .iter()
+            .chain(prior_links.iter())
             .filter_map(|(l, t)| Some((normalize_path(l)?, normalize_path(t)?)))
             .collect();
-        let mut targets = fx.targets;
+        let mut targets = std::mem::take(&mut fx.targets);
         let resolved: Vec<String> = targets
             .iter()
             .take(256)
@@ -1162,7 +1267,7 @@ impl ConfigWritePolicy {
                 });
             } else if p.segs.last().is_some_and(|l| l == "package.json")
                 && !self.allow.iter().any(|a| a.matches(&p.segs))
-                && scan.texts.iter().any(|(t, _)| adds_install_script(t))
+                && texts.iter().any(|(t, _)| adds_install_script(t))
             {
                 push(Hit {
                     kind: Kind::PackageScript,
@@ -1170,6 +1275,7 @@ impl ConfigWritePolicy {
                 });
             }
         }
+        self.staged(&fx, prior_writes, &mut push);
         for h in hits.into_iter().take(8) {
             out.push(Violation {
                 finding: Finding::new(
@@ -1348,11 +1454,32 @@ fn is_path_key(k: &str) -> bool {
 struct Scan {
     shell_tool: bool,
     write_tool: bool,
+    /// The tool appends / inserts rather than replacing.
+    append_tool: bool,
     targets: Vec<String>,
     shell: Vec<String>,
     /// (text, unified diffs allowed)
     texts: Vec<(String, bool)>,
+    /// Content written by a write tool: (path, content, appended).
+    contents: Vec<(String, String, bool)>,
+    /// The written path of the enclosing object (content pairs with it).
+    cur_path: Option<String>,
 }
+
+/// Keys whose string is the content a write tool writes (`content`,
+/// `file_text`, `new_str`, ...), normalized; the `new*` ones are edit
+/// fragments (added to what the file had).
+const WRITE_CONTENT_KEYS: &[&str] = &[
+    "content",
+    "contents",
+    "filetext",
+    "text",
+    "data",
+    "body",
+    "newstr",
+    "newstring",
+    "newtext",
+];
 
 impl Scan {
     fn new(tool: &str) -> Self {
@@ -1360,9 +1487,12 @@ impl Scan {
         Self {
             shell_tool: is_shell_tool(&name),
             write_tool: is_write_tool(&name),
+            append_tool: name.contains("append") || name.contains("insert"),
             targets: Vec::new(),
             shell: Vec::new(),
             texts: Vec::new(),
+            contents: Vec::new(),
+            cur_path: None,
         }
     }
 
@@ -1418,15 +1548,42 @@ impl Scan {
                         std::iter::once(p).chain(a.iter().filter_map(Value::as_str)),
                     ));
                 }
+                let saved = self.cur_path.clone();
+                if write {
+                    if let Some(p) = m
+                        .iter()
+                        .find(|(k, v)| is_path_key(k) && v.is_string())
+                        .and_then(|(_, v)| v.as_str())
+                    {
+                        self.cur_path = Some(p.to_string());
+                    }
+                    if let Some(p) = self.cur_path.clone() {
+                        for (k, x) in m {
+                            let k = key_norm(k);
+                            if let (true, Some(c)) =
+                                (WRITE_CONTENT_KEYS.contains(&k.as_str()), x.as_str())
+                            {
+                                let append = self.append_tool || k.starts_with("new");
+                                self.contents.push((p.clone(), c.to_string(), append));
+                            }
+                        }
+                    }
+                }
                 for (k, x) in m {
                     // A map under a path key: file name -> content.
                     if write && is_path_key(k) {
                         if let Value::Object(files) = x {
                             self.targets.extend(files.keys().cloned());
+                            for (f, c) in files {
+                                if let Some(c) = c.as_str() {
+                                    self.contents.push((f.clone(), c.to_string(), false));
+                                }
+                            }
                         }
                     }
                     self.value(x, Some(k), write);
                 }
+                self.cur_path = saved;
             }
             _ => {}
         }
@@ -1445,6 +1602,50 @@ fn strip_ab(p: &str) -> &str {
     p.strip_prefix("a/")
         .or_else(|| p.strip_prefix("b/"))
         .unwrap_or(p)
+}
+
+/// Content added by `apply_patch` / unified diffs in `text`: (path, the
+/// `+` lines, appended). `*** Add File:` replaces, updates add.
+fn diff_contents(text: &str, unified: bool, out: &mut Vec<(String, String, bool)>) {
+    let mut cur: Option<(String, String, bool)> = None;
+    let mut flush = |cur: &mut Option<(String, String, bool)>| {
+        if let Some(c) = cur.take() {
+            if !c.1.is_empty() && out.len() < MAX_CONTENTS {
+                out.push(c);
+            }
+        }
+    };
+    for line in text.lines() {
+        let t = line.trim_end();
+        if let Some(r) = t.strip_prefix("*** Add File:") {
+            flush(&mut cur);
+            cur = Some((r.trim().to_string(), String::new(), false));
+        } else if let Some(r) = t
+            .strip_prefix("*** Update File:")
+            .or_else(|| t.strip_prefix("*** Move to:"))
+        {
+            let keep = t.starts_with("*** Move to:").then(|| cur.take()).flatten();
+            flush(&mut cur);
+            let body = keep.map(|k| k.1).unwrap_or_default();
+            cur = Some((r.trim().to_string(), body, true));
+        } else if unified && t.starts_with("+++ ") {
+            flush(&mut cur);
+            let r = t[4..].split('\t').next().unwrap_or("").trim();
+            if r != "/dev/null" && !r.is_empty() {
+                cur = Some((strip_ab(r).to_string(), String::new(), true));
+            }
+        } else if t.starts_with("*** ")
+            || (unified && (t.starts_with("--- ") || t.starts_with("diff --git ")))
+        {
+            flush(&mut cur);
+        } else if let (Some(c), Some(add)) = (cur.as_mut(), t.strip_prefix('+')) {
+            if c.1.len() + add.len() < MAX_SCRIPT {
+                c.1.push_str(add);
+                c.1.push('\n');
+            }
+        }
+    }
+    flush(&mut cur);
 }
 
 /// Paths touched by `apply_patch` / unified / git diffs in `text`.
@@ -1488,12 +1689,65 @@ struct Effects {
     targets: Vec<String>,
     /// Links created: (link path, existing target path).
     links: Vec<(String, String)>,
+    /// Content written to a file: (path, content, appended).
+    contents: Vec<(String, String, bool)>,
+    /// Files the call runs, and how their content is read.
+    execs: Vec<(String, ContentKind)>,
+    /// Files made executable (`chmod +x`).
+    chmod_x: Vec<String>,
+    /// Hashes of the strings already scanned as nested commands: a string
+    /// is scanned once however many wrappers repeat it.
+    seen: std::collections::HashSet<u64>,
 }
 
-/// Links recorded per call.
+/// Links, content writes and executed files recorded per call.
 const MAX_LINKS: usize = 64;
+const MAX_CONTENTS: usize = 64;
+const MAX_EXECS: usize = 64;
+/// Longest command line / script scanned (the held-arguments cap).
+const MAX_SCRIPT: usize = 1024 * 1024;
+
+/// What a command reads from its standard input.
+#[derive(Debug, Default, Clone)]
+struct Io {
+    /// Text: a heredoc / here-string body or an earlier pipe stage's output.
+    stdin: Option<String>,
+    /// A file: `< f` or `cat f |`.
+    stdin_file: Option<String>,
+}
 
 impl Effects {
+    /// Records content written to `path` (expanded).
+    fn write(&mut self, env: &Env, path: String, content: &str, append: bool) {
+        let path = match &env.cwd {
+            Some(c) if is_relative(&path) => format!("{c}/{path}"),
+            _ => path,
+        };
+        if self.contents.len() < MAX_CONTENTS && content.len() <= MAX_SCRIPT {
+            self.contents.push((path, content.to_string(), append));
+        }
+    }
+
+    /// Records that `path` (unexpanded) is run.
+    fn exec(&mut self, env: &Env, path: &str, kind: ContentKind) {
+        let p = expand(path, env);
+        let p = match &env.cwd {
+            Some(c) if is_relative(&p) => format!("{c}/{p}"),
+            _ => p,
+        };
+        if self.execs.len() < MAX_EXECS && !self.execs.iter().any(|(e, _)| *e == p) {
+            self.execs.push((p, kind));
+        }
+    }
+
+    /// True the first time `s` is seen.
+    fn first_scan(&mut self, s: &str) -> bool {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        s.hash(&mut h);
+        self.seen.insert(h.finish())
+    }
+
     /// Records a link (expanded paths, relative to the `cd` directory).
     fn link(&mut self, env: &Env, link: String, target: String) {
         let at = |p: String| match &env.cwd {
@@ -1510,7 +1764,13 @@ impl Effects {
 enum Tok {
     Word(String),
     Sep,
-    Redir(String),
+    /// `|`: a separator whose left side's output is the right side's input.
+    Pipe,
+    /// `>` / `>>` (true: append) target.
+    Redir(String, bool),
+    /// `< file`.
+    Input(String),
+    /// Heredoc / here-string body (the command's input).
     Heredoc(String),
 }
 
@@ -1685,7 +1945,19 @@ impl Lexer {
                     }
                     toks.push(Tok::Sep);
                 }
-                ';' | '|' | '(' | ')' => {
+                '|' => {
+                    self.i += 1;
+                    if self.peek() == Some('|') {
+                        self.i += 1;
+                        toks.push(Tok::Sep);
+                    } else {
+                        if self.peek() == Some('&') {
+                            self.i += 1;
+                        }
+                        toks.push(Tok::Pipe);
+                    }
+                }
+                ';' | '(' | ')' => {
                     self.i += 1;
                     toks.push(Tok::Sep);
                 }
@@ -1702,7 +1974,9 @@ impl Lexer {
                         if self.peek() == Some('<') {
                             self.i += 1; // here-string: `<<< word`
                             self.skip_blanks();
-                            self.word();
+                            if let Some((w, _)) = self.word() {
+                                toks.push(Tok::Heredoc(w));
+                            }
                         } else {
                             if self.peek() == Some('-') {
                                 self.i += 1;
@@ -1714,12 +1988,15 @@ impl Lexer {
                         }
                     } else {
                         self.skip_blanks();
-                        self.word();
+                        if let Some((w, _)) = self.word() {
+                            toks.push(Tok::Input(w));
+                        }
                     }
                 }
                 '>' => {
                     self.i += 1;
-                    if self.peek() == Some('>') {
+                    let append = self.peek() == Some('>');
+                    if append {
                         self.i += 1;
                     }
                     if matches!(self.peek(), Some('|')) {
@@ -1735,7 +2012,13 @@ impl Lexer {
                     }
                     self.skip_blanks();
                     if let Some((t, _)) = self.word() {
-                        toks.push(Tok::Redir(t));
+                        toks.push(Tok::Redir(t, append));
+                    }
+                }
+                // A comment runs to the end of the line.
+                '#' => {
+                    while self.peek().is_some_and(|c| c != '\n') {
+                        self.i += 1;
                     }
                 }
                 _ => {
@@ -1821,6 +2104,9 @@ fn subst_value(body: &str) -> String {
         }
         ["git", "rev-parse", "--git-path", p] => format!(".git/{p}"),
         ["echo", "~" | "$home" | "${home}"] => "~".into(),
+        // make `$(HOME)` / `$(CURDIR)`.
+        ["home" | "userprofile"] => "~".into(),
+        ["curdir"] => ".".into(),
         _ => UNKNOWN.to_string(),
     }
 }
@@ -2206,25 +2492,47 @@ fn shell_writes(cmd: &str, depth: u8, fx: &mut Effects) {
 
 /// [`shell_writes`] starting from the state of an enclosing shell.
 fn shell_writes_in(cmd: &str, depth: u8, parent: &Env, fx: &mut Effects) {
-    if depth > 4 || cmd.len() > 64 * 1024 {
+    if depth > 4 || cmd.len() > MAX_SCRIPT || (depth > 0 && !fx.first_scan(cmd)) {
         return;
     }
     let mut env = parent.clone();
     let mut words: Vec<String> = Vec::new();
     let mut bodies: Vec<String> = Vec::new();
-    let mut redirs: Vec<String> = Vec::new();
+    let mut redirs: Vec<(String, bool)> = Vec::new();
+    let mut input: Option<String> = None;
+    let mut piped = Io::default();
     let (toks, subs) = Lexer::new(cmd).tokens();
     for t in toks.into_iter().chain(std::iter::once(Tok::Sep)) {
+        let pipe = matches!(t, Tok::Pipe);
         match t {
             Tok::Word(w) => words.push(w),
-            Tok::Redir(r) => redirs.push(r),
+            Tok::Redir(r, append) => redirs.push((r, append)),
+            Tok::Input(f) => input = Some(f),
             Tok::Heredoc(b) => bodies.push(b),
-            Tok::Sep => {
-                for r in redirs.drain(..) {
-                    push_target(fx, &env, &r);
+            Tok::Sep | Tok::Pipe => {
+                let mut io = std::mem::take(&mut piped);
+                if let Some(f) = input.take() {
+                    io.stdin_file = Some(f);
+                }
+                if let Some(b) = bodies.last() {
+                    io.stdin = Some(b.clone());
+                }
+                let output = cmd_output(&words, &io);
+                for (r, append) in redirs.drain(..) {
+                    let r = expand(&r, &env);
+                    push_expanded(fx, &env, &r);
+                    if let Some(c) = &output {
+                        fx.write(&env, r, c, append);
+                    }
                 }
                 if !assign(&words, &mut env) {
-                    eval_cmd(&words, &bodies, depth, &env, fx);
+                    eval_cmd(&words, &bodies, depth, &env, &io, fx);
+                }
+                if pipe {
+                    piped = Io {
+                        stdin: output,
+                        stdin_file: cat_file(&words),
+                    };
                 }
                 words.clear();
                 bodies.clear();
@@ -2236,6 +2544,58 @@ fn shell_writes_in(cmd: &str, depth: u8, parent: &Env, fx: &mut Effects) {
     }
 }
 
+/// What a command prints, when the scanner can tell: `echo` / `printf` /
+/// `Write-Output` arguments, `cat` / `tee` passing their input through, a
+/// PowerShell string expression.
+fn cmd_output(words: &[String], io: &Io) -> Option<String> {
+    let first = words.first()?;
+    let rest = &words[1..];
+    let unescape = |s: String| s.replace("\\n", "\n").replace("\\t", "\t");
+    match basename(first).as_str() {
+        "echo" | "write-output" | "write-host" => {
+            let args: Vec<&str> = rest
+                .iter()
+                .map(String::as_str)
+                .skip_while(|w| matches!(*w, "-n" | "-e" | "-E" | "-ne" | "-en"))
+                .collect();
+            Some(unescape(args.join(" ")))
+        }
+        "printf" => {
+            let args: Vec<&str> = rest
+                .iter()
+                .map(String::as_str)
+                .skip_while(|w| *w == "--")
+                .collect();
+            match args.split_first() {
+                Some((f, more)) if f.contains('%') && !more.is_empty() => {
+                    Some(unescape(more.join("\n")))
+                }
+                Some(_) => Some(unescape(args.join(" "))),
+                None => None,
+            }
+        }
+        "cat" | "type" if non_flags(rest).is_empty() => io.stdin.clone(),
+        "tee" | "tee-object" => io.stdin.clone(),
+        _ if words.len() == 1 && first.contains(char::is_whitespace) => Some(first.clone()),
+        _ => None,
+    }
+}
+
+/// The one file a `cat f` / `Get-Content f` pipe stage prints.
+fn cat_file(words: &[String]) -> Option<String> {
+    let first = words.first()?;
+    if !matches!(
+        basename(first).as_str(),
+        "cat" | "type" | "get-content" | "gc"
+    ) {
+        return None;
+    }
+    match non_flags(&words[1..]).as_slice() {
+        [f] => Some(f.to_string()),
+        _ => None,
+    }
+}
+
 fn is_interpreter(prog: &str) -> bool {
     INTERPRETERS.contains(&prog)
         || prog
@@ -2243,7 +2603,7 @@ fn is_interpreter(prog: &str) -> bool {
             .is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.'))
 }
 
-fn eval_cmd(words: &[String], bodies: &[String], depth: u8, env: &Env, fx: &mut Effects) {
+fn eval_cmd(words: &[String], bodies: &[String], depth: u8, env: &Env, io: &Io, fx: &mut Effects) {
     // Leading `VAR=value` assignments.
     let start = words
         .iter()
@@ -2259,6 +2619,7 @@ fn eval_cmd(words: &[String], bodies: &[String], depth: u8, env: &Env, fx: &mut 
     let prog = basename(first);
     let rest = &words[1..];
     let prog = prog.as_str();
+    script_execs(first, prog, rest, depth, env, io, fx);
 
     if WRAPPERS.contains(&prog) {
         if depth < 4 {
@@ -2271,7 +2632,7 @@ fn eval_cmd(words: &[String], bodies: &[String], depth: u8, env: &Env, fx: &mut 
                 shell_writes_in(&rest.join(" "), depth + 1, env, fx);
             }
             for i in 0..rest.len().min(8) {
-                eval_cmd(&rest[i..], &[], depth + 1, env, fx);
+                eval_cmd(&rest[i..], &[], depth + 1, env, io, fx);
             }
             if SHELLS.contains(&prog) {
                 for b in bodies {
@@ -2283,7 +2644,36 @@ fn eval_cmd(words: &[String], bodies: &[String], depth: u8, env: &Env, fx: &mut 
     }
 
     match prog {
-        "tee" => non_flags(rest).iter().for_each(|w| push_target(fx, env, w)),
+        "tee" => {
+            let append = rest.iter().any(|w| w == "-a" || w == "--append");
+            for w in non_flags(rest) {
+                let t = expand(w, env);
+                push_expanded(fx, env, &t);
+                if let Some(c) = &io.stdin {
+                    fx.write(env, t, c, append);
+                }
+            }
+        }
+        "chmod" => {
+            // `chmod +x f`, `chmod 755 f`, `chmod u+rwx,g+x f`.
+            let ops = non_flags(rest);
+            if let Some((mode, files)) = ops.split_first() {
+                let exec = if mode.bytes().all(|b| b.is_ascii_digit()) {
+                    mode.bytes().any(|b| (b - b'0') & 1 == 1)
+                } else {
+                    mode.contains('x') && mode.contains(['+', '='])
+                };
+                if exec {
+                    for f in files {
+                        let f = expand(f, env);
+                        fx.chmod_x.push(match &env.cwd {
+                            Some(c) if is_relative(&f) => format!("{c}/{f}"),
+                            _ => f,
+                        });
+                    }
+                }
+            }
+        }
         "touch" | "truncate" => non_flags(rest)
             .iter()
             .filter(|w| !w.chars().all(|c| c.is_ascii_digit()))
@@ -2375,7 +2765,7 @@ fn eval_cmd(words: &[String], bodies: &[String], depth: u8, env: &Env, fx: &mut 
             if prog != "sed" && prog != "gsed" {
                 interpreter_literals(rest, env, fx);
                 for b in bodies {
-                    interpreter_code(b, env, fx);
+                    interpreter_file(b, env, fx);
                 }
             }
         }
@@ -2473,6 +2863,35 @@ fn eval_cmd(words: &[String], bodies: &[String], depth: u8, env: &Env, fx: &mut 
                 }
             }
         }
+        "set-content" | "add-content" | "out-file" | "sc" | "ac" => {
+            // `[-Path|-FilePath] P [-Value V]`, or the piped input.
+            let (mut path, mut value) = (None, None);
+            let mut pos = Vec::new();
+            let mut it = rest.iter();
+            while let Some(w) = it.next() {
+                match w.to_ascii_lowercase().as_str() {
+                    "-path" | "-filepath" | "-literalpath" | "-lp" => path = it.next(),
+                    "-value" | "-inputobject" => value = it.next(),
+                    "-encoding" | "-width" | "-stream" => {
+                        it.next();
+                    }
+                    f if f.starts_with('-') => {}
+                    _ => pos.push(w),
+                }
+            }
+            let mut pos = pos.into_iter();
+            let Some(p) = path.or_else(|| pos.next()) else {
+                return;
+            };
+            let p = expand(p, env);
+            push_expanded(fx, env, &p);
+            let content = value.or_else(|| pos.next()).cloned().or(io.stdin.clone());
+            if let Some(c) = content {
+                let append = matches!(prog, "add-content" | "ac")
+                    || rest.iter().any(|w| w.eq_ignore_ascii_case("-append"));
+                fx.write(env, p, &c, append);
+            }
+        }
         p if PS_WRITERS.contains(&p) => {
             non_flags(rest).iter().for_each(|w| push_target(fx, env, w))
         }
@@ -2495,7 +2914,7 @@ fn eval_cmd(words: &[String], bodies: &[String], depth: u8, env: &Env, fx: &mut 
         p if is_interpreter(p) => {
             interpreter_literals(rest, env, fx);
             for b in bodies {
-                interpreter_code(b, env, fx);
+                interpreter_file(b, env, fx);
             }
         }
         _ => {}
@@ -2643,14 +3062,21 @@ const JOIN_CALLS: &[&str] = &["joinpath(", "join(", "path(", "resolve(", "combin
 /// JS templates `{home}` is `~` and other `{...}` unknown. Heuristic;
 /// linear in the code length.
 fn interpreter_code(code: &str, env: &Env, fx: &mut Effects) {
-    const WRITES: &[&str] = &[
-        "write", "open(", "append", "copy", "rename", "symlink", "link(", "fs.", "file_put",
-        "fopen", "move",
-    ];
-    let mut l = code.to_lowercase();
-    if !WRITES.iter().any(|w| l.contains(w)) {
-        return;
+    let l = code.to_lowercase();
+    if INTERP_WRITES.iter().any(|w| l.contains(w)) {
+        interpreter_code_in(code, env, fx);
     }
+}
+
+/// Words that make interpreter code a visible write.
+const INTERP_WRITES: &[&str] = &[
+    "write", "open(", "append", "copy", "rename", "symlink", "link(", "fs.", "file_put", "fopen",
+    "move",
+];
+
+/// [`interpreter_code`] without the write gate.
+fn interpreter_code_in(code: &str, env: &Env, fx: &mut Effects) {
+    let mut l = code.to_lowercase();
     for h in HOME_EXPRS {
         for form in [h.to_string(), h.replace('\'', "\"")] {
             if l.contains(&form) {
@@ -2815,6 +3241,734 @@ fn template_holes(lit: &[char]) -> String {
     out
 }
 
+// ------------------------------------------------- staged scripts (6)
+
+/// How the content of a written or executed file is scanned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContentKind {
+    /// Shell / PowerShell / cmd / Makefile / justfile / Taskfile recipes.
+    Shell,
+    /// Python, Node, Ruby, Perl, PHP, Lua code.
+    Interp,
+    /// `package.json`: its `scripts` are shell commands.
+    PackageJson,
+    /// Unknown (made executable, unknown shebang): both scanners.
+    Any,
+}
+
+/// What a file is, for staged-write checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileKind {
+    /// Documentation (`md`, `txt`, `rst`, `html`, `adoc`): never scanned.
+    Doc,
+    /// Looks executable: scanned when written.
+    Exec(ContentKind),
+    /// Anything else: scanned only when executed.
+    Plain,
+}
+
+const DOC_EXTS: &[&str] = &[
+    "md", "markdown", "mdx", "txt", "rst", "html", "htm", "adoc", "asciidoc",
+];
+const SHELL_EXTS: &[&str] = &[
+    "sh", "bash", "zsh", "fish", "ksh", "ps1", "psm1", "bat", "cmd",
+];
+const INTERP_EXTS: &[&str] = &[
+    "py", "pyw", "rb", "pl", "js", "mjs", "cjs", "ts", "mts", "cts", "php", "lua",
+];
+const SHELL_FILES: &[&str] = &[
+    "makefile",
+    "gnumakefile",
+    "justfile",
+    ".justfile",
+    "taskfile.yml",
+    "taskfile.yaml",
+    "taskfile.dist.yml",
+    ".envrc",
+];
+
+/// Kind of the file at `p` with `content`; `chmod_x` lists the files the
+/// same call made executable.
+fn file_kind(p: &NormPath, content: &str, chmod_x: &[NormPath]) -> FileKind {
+    let Some(base) = p.segs.last() else {
+        return FileKind::Plain;
+    };
+    let ext = base.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    if DOC_EXTS.contains(&ext) {
+        return FileKind::Doc;
+    }
+    if base == "package.json" {
+        return FileKind::Exec(ContentKind::PackageJson);
+    }
+    if SHELL_FILES.contains(&base.as_str()) || SHELL_EXTS.contains(&ext) {
+        return FileKind::Exec(ContentKind::Shell);
+    }
+    if INTERP_EXTS.contains(&ext) {
+        return FileKind::Exec(ContentKind::Interp);
+    }
+    if let Some(line) = content.strip_prefix("#!") {
+        let line = line.lines().next().unwrap_or("").to_ascii_lowercase();
+        let interp = [
+            "python", "node", "ruby", "perl", "php", "lua", "deno", "bun",
+        ];
+        let shells = ["sh", "bash", "zsh", "fish", "dash", "ksh", "pwsh", "make"];
+        let word = line
+            .split(|c: char| c == '/' || c.is_whitespace())
+            .rfind(|w| !w.is_empty() && *w != "env" && !w.starts_with('-'))
+            .unwrap_or("");
+        return FileKind::Exec(if interp.iter().any(|i| word.starts_with(i)) {
+            ContentKind::Interp
+        } else if shells.contains(&word) {
+            ContentKind::Shell
+        } else {
+            ContentKind::Any
+        });
+    }
+    if chmod_x.iter().any(|c| c.segs == p.segs) {
+        return FileKind::Exec(ContentKind::Any);
+    }
+    FileKind::Plain
+}
+
+/// How a file named `prog` that is run directly is read.
+fn kind_by_name(prog: &str) -> ContentKind {
+    let ext = prog.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    if SHELL_EXTS.contains(&ext) {
+        ContentKind::Shell
+    } else if INTERP_EXTS.contains(&ext) {
+        ContentKind::Interp
+    } else {
+        ContentKind::Any
+    }
+}
+
+/// Programs [`script_execs`] knows by name (not run as a file path).
+fn known_runner(prog: &str) -> bool {
+    WRAPPERS.contains(&prog)
+        || is_interpreter(prog)
+        || matches!(
+            prog,
+            "source"
+                | "."
+                | "make"
+                | "gmake"
+                | "npm"
+                | "pnpm"
+                | "yarn"
+                | "just"
+                | "task"
+                | "go-task"
+                | "lua"
+                | "luajit"
+                | "ts-node"
+                | "tsx"
+        )
+}
+
+/// The script argument of an interpreter / shell invocation: the first
+/// operand, unless a flag in `code` (`-c`, `-e`, `-m`) gives code or a
+/// module instead. Flags in `valued` take a value.
+fn script_arg<'a>(
+    rest: &'a [String],
+    code: &[&str],
+    valued: &[&str],
+) -> Result<Option<&'a String>, ()> {
+    let mut it = rest.iter();
+    while let Some(w) = it.next() {
+        let l = w.to_ascii_lowercase();
+        if code.contains(&l.as_str()) {
+            return Err(());
+        }
+        if valued.contains(&l.as_str()) {
+            it.next();
+        } else if w == "--" {
+            return Ok(it.next());
+        } else if !w.starts_with('-') && !(w.starts_with('+') && w.len() > 1) {
+            return Ok(Some(w));
+        }
+    }
+    Ok(None)
+}
+
+/// Records the files a command runs: `./x`, `x.sh`, `bash x`, `source x`,
+/// `python x.py`, `node x.js`, `pwsh -File x.ps1`, `cat x | sh`, `sh < x`,
+/// `make [-f F] [-C D]`, `npm run` / `install` / `test` (package.json),
+/// `just`, `task`. Input text fed to a shell / interpreter is scanned in
+/// place.
+fn script_execs(
+    first: &str,
+    prog: &str,
+    rest: &[String],
+    depth: u8,
+    env: &Env,
+    io: &Io,
+    fx: &mut Effects,
+) {
+    if !known_runner(prog) {
+        let ext = prog.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+        if first.contains(['/', '\\']) || SHELL_EXTS.contains(&ext) || INTERP_EXTS.contains(&ext) {
+            fx.exec(env, first, kind_by_name(prog));
+        }
+        return;
+    }
+    // A script fed on standard input.
+    let stdin = |kind: ContentKind, fx: &mut Effects| {
+        if let Some(f) = &io.stdin_file {
+            fx.exec(env, f, kind);
+        } else if let Some(text) = &io.stdin {
+            match kind {
+                ContentKind::Interp => interpreter_file(text, env, fx),
+                _ => shell_writes_in(text, depth + 1, env, fx),
+            }
+        }
+    };
+    match prog {
+        p if SHELLS.contains(&p) => {
+            let valued = ["-o", "+o", "-O", "+O", "--rcfile", "--init-file"];
+            match script_arg(rest, &["-c"], &valued) {
+                Ok(Some(f)) => fx.exec(env, f, ContentKind::Shell),
+                Ok(None) => stdin(ContentKind::Shell, fx),
+                Err(()) => {}
+            }
+        }
+        "source" | "." => {
+            if let Some(f) = rest.first() {
+                fx.exec(env, f, ContentKind::Shell);
+            }
+        }
+        "pwsh" | "powershell" => {
+            let mut it = rest.iter();
+            while let Some(w) = it.next() {
+                let l = w.to_ascii_lowercase();
+                if l == "-file" || l == "-f" {
+                    if let Some(f) = it.next() {
+                        fx.exec(env, f, ContentKind::Shell);
+                    }
+                    return;
+                }
+                if matches!(
+                    l.as_str(),
+                    "-command" | "-c" | "-encodedcommand" | "-e" | "-ec"
+                ) {
+                    return;
+                }
+                if !l.starts_with('-') && l.ends_with(".ps1") {
+                    fx.exec(env, w, ContentKind::Shell);
+                    return;
+                }
+            }
+        }
+        "make" | "gmake" | "just" | "task" | "go-task" => {
+            let (fflags, dflags, defaults): (&[&str], &[&str], &[&str]) = match prog {
+                "just" => (
+                    &["-f", "--justfile"],
+                    &["-d", "--working-directory"],
+                    &["justfile", ".justfile"],
+                ),
+                "task" | "go-task" => (
+                    &["-t", "--taskfile"],
+                    &["-d", "--dir"],
+                    &["Taskfile.yml", "Taskfile.yaml"],
+                ),
+                _ => (
+                    &["-f", "--file", "--makefile"],
+                    &["-C", "--directory"],
+                    &["Makefile", "GNUmakefile", "makefile"],
+                ),
+            };
+            let (mut files, mut dir) = (Vec::new(), None);
+            let mut it = rest.iter();
+            while let Some(w) = it.next() {
+                let (flag, val) = match w.split_once('=') {
+                    Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
+                    _ => (w.as_str(), None),
+                };
+                if fflags.contains(&flag) {
+                    files.extend(val.or_else(|| it.next().cloned()));
+                } else if dflags.contains(&flag) {
+                    dir = val.or_else(|| it.next().cloned());
+                } else if prog != "just"
+                    && w.starts_with("-f")
+                    && w.len() > 2
+                    && !w.starts_with("--")
+                {
+                    files.push(w[2..].to_string());
+                }
+            }
+            if files.is_empty() {
+                files = defaults.iter().map(|d| d.to_string()).collect();
+            }
+            for f in files {
+                let f = match &dir {
+                    Some(d) if is_relative(&f) => format!("{d}/{f}"),
+                    _ => f,
+                };
+                fx.exec(env, &f, ContentKind::Shell);
+            }
+        }
+        "npm" | "pnpm" | "yarn" => {
+            const RUNS: &[&str] = &[
+                "run",
+                "run-script",
+                "rum",
+                "urn",
+                "test",
+                "t",
+                "tst",
+                "start",
+                "stop",
+                "restart",
+                "install",
+                "i",
+                "in",
+                "ins",
+                "inst",
+                "insta",
+                "instal",
+                "isnt",
+                "isntall",
+                "add",
+                "ci",
+                "clean-install",
+                "install-test",
+                "it",
+                "cit",
+                "rebuild",
+                "rb",
+                "exec",
+                "dlx",
+            ];
+            const YARN_READS: &[&str] = &[
+                "info",
+                "why",
+                "list",
+                "config",
+                "cache",
+                "help",
+                "versions",
+                "outdated",
+                "audit",
+                "-v",
+                "--version",
+                "--help",
+                "-h",
+            ];
+            let sub = rest
+                .iter()
+                .find(|w| !w.starts_with('-'))
+                .map(|w| w.to_ascii_lowercase());
+            let runs = match (prog, sub.as_deref()) {
+                ("yarn", None) => true,
+                ("yarn", Some(s)) => !YARN_READS.contains(&s),
+                // `pnpm <script>` runs a script too.
+                ("pnpm", Some(s)) => RUNS.contains(&s) || !PNPM_OWN.contains(&s),
+                (_, Some(s)) => RUNS.contains(&s),
+                _ => false,
+            };
+            if runs {
+                fx.exec(env, "package.json", ContentKind::PackageJson);
+            }
+        }
+        "bun" | "deno" => {
+            let args: Vec<&String> = rest.iter().filter(|w| !w.starts_with('-')).collect();
+            let args = match args.first() {
+                Some(a) if *a == "run" => &args[1..],
+                _ => &args[..],
+            };
+            match args.first() {
+                Some(a) if a.contains('.') || a.contains('/') => {
+                    fx.exec(env, a, ContentKind::Interp)
+                }
+                Some(a)
+                    if prog == "bun" && !matches!(a.as_str(), "x" | "add" | "remove" | "pm") =>
+                {
+                    fx.exec(env, "package.json", ContentKind::PackageJson)
+                }
+                Some(_) => {}
+                None => stdin(ContentKind::Interp, fx),
+            }
+        }
+        p if is_interpreter(p) || matches!(p, "lua" | "luajit" | "ts-node" | "tsx") => {
+            let (code, valued): (&[&str], &[&str]) = match p {
+                "node" | "nodejs" | "ts-node" | "tsx" => (
+                    &["-e", "--eval", "-p", "--print"],
+                    &[
+                        "-r",
+                        "--require",
+                        "--import",
+                        "--loader",
+                        "--experimental-loader",
+                    ],
+                ),
+                "ruby" | "perl" => (&["-e", "-E"], &["-I", "-r", "-M"]),
+                "php" => (&["-r"], &["-d", "-c"]),
+                "lua" | "luajit" => (&["-e"], &["-l"]),
+                _ => (&["-c", "-m"], &["-W", "-X", "-Q"]),
+            };
+            if p == "php" {
+                if let Some(i) = rest.iter().position(|w| w == "-f") {
+                    if let Some(f) = rest.get(i + 1) {
+                        fx.exec(env, f, ContentKind::Interp);
+                    }
+                    return;
+                }
+            }
+            match script_arg(rest, code, valued) {
+                Ok(Some(f)) => fx.exec(env, f, ContentKind::Interp),
+                Ok(None) => stdin(ContentKind::Interp, fx),
+                Err(()) => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+/// pnpm subcommands of its own (anything else runs a package script).
+const PNPM_OWN: &[&str] = &[
+    "add",
+    "remove",
+    "rm",
+    "update",
+    "up",
+    "list",
+    "ls",
+    "why",
+    "outdated",
+    "audit",
+    "config",
+    "store",
+    "info",
+    "view",
+    "help",
+    "init",
+    "link",
+    "unlink",
+    "prune",
+    "fetch",
+    "patch",
+    "publish",
+    "pack",
+    "dlx",
+    "env",
+    "setup",
+    "--version",
+    "-v",
+];
+
+/// Calls that run a shell command given as a string (interpreter code).
+const SHELL_CALLS: &[&str] = &[
+    "system(",
+    "subprocess",
+    "popen",
+    "exec(",
+    "execsync",
+    "execfilesync",
+    "spawn",
+    "shell_exec",
+    "passthru",
+    "child_process",
+    "execa",
+];
+
+/// A whole interpreter script (a heredoc, a written `.py` / `.js` file):
+/// line by line, so literals count only on lines that write (or build a
+/// path from the home directory) and a script that merely prints
+/// `~/.bashrc` is not flagged; string literals passed to `os.system` /
+/// `subprocess` / `exec` / `child_process` are scanned as shell commands.
+fn interpreter_file(content: &str, env: &Env, fx: &mut Effects) {
+    for line in content.lines() {
+        let l = line.to_lowercase();
+        let home = (l.contains("home") || l.contains('~') || l.contains("userprofile"))
+            && HOME_EXPRS
+                .iter()
+                .any(|h| l.contains(h) || l.contains(&h.replace('\'', "\"")));
+        if home || INTERP_WRITES.iter().any(|w| l.contains(w)) {
+            interpreter_code_in(line, env, fx);
+        }
+        if SHELL_CALLS.iter().any(|c| l.contains(c)) {
+            let lits = quoted_literals(line);
+            for lit in &lits {
+                if lit.contains(char::is_whitespace) || lit.contains('>') {
+                    shell_writes_in(lit, 1, env, fx);
+                }
+            }
+            if lits.len() > 1 {
+                // `subprocess.run(['cp', 'x', '.git/hooks/pre-commit'])`.
+                shell_writes_in(&join_argv(lits.iter().map(String::as_str)), 1, env, fx);
+            }
+        }
+    }
+}
+
+/// Quoted literals of one line (`'..'`, `".."`, `` `..` ``).
+fn quoted_literals(line: &str) -> Vec<String> {
+    let ch: Vec<char> = line.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < ch.len() && out.len() < 64 {
+        let q = ch[i];
+        if matches!(q, '\'' | '"' | '`') {
+            if let Some(n) = ch[i + 1..].iter().position(|&c| c == q) {
+                out.push(ch[i + 1..i + 1 + n].iter().collect());
+                i += n + 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The `scripts` of `package.json` text (a fragment too: `"name": "cmd"`
+/// lines).
+fn package_scripts(content: &str) -> Vec<String> {
+    if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(content) {
+        return match m.get("scripts") {
+            Some(Value::Object(s)) => s
+                .values()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
+        };
+    }
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let Some(i) = line.find("\":") else { continue };
+        let v = line[i + 2..].trim().trim_end_matches(',').trim();
+        if let Some(v) = v.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+            out.push(v.replace("\\\"", "\""));
+        }
+    }
+    out
+}
+
+/// First line of condensed content (see [`condense`]).
+const CONDENSED: &str = "\u{E000}shield-condensed\n";
+
+/// Scans `content` as `kind`.
+fn scan_content(kind: ContentKind, content: &str, fx: &mut Effects) {
+    let env = Env::default();
+    if let Some(c) = content.strip_prefix(CONDENSED) {
+        shell_writes(c, 0, fx);
+        return;
+    }
+    match kind {
+        ContentKind::Shell => shell_writes(content, 0, fx),
+        ContentKind::Interp => interpreter_file(content, &env, fx),
+        ContentKind::PackageJson => {
+            for cmd in package_scripts(content).iter().take(256) {
+                shell_writes(cmd, 0, fx);
+            }
+        }
+        ContentKind::Any => {
+            shell_writes(content, 0, fx);
+            interpreter_file(content, &env, fx);
+        }
+    }
+}
+
+/// (path, content) of a prior write, or (link path, target path).
+type PathPair = (String, String);
+
+/// History caps (D91 two-stage writes): files tracked, content kept per
+/// file, content kept in all, links tracked, assistant calls read.
+pub(super) const MAX_PRIOR_FILES: usize = 64;
+pub(super) const MAX_PRIOR_FILE_BYTES: usize = 256 * 1024;
+pub(super) const MAX_PRIOR_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MAX_PRIOR_LINKS: usize = 64;
+pub(super) const MAX_HISTORY_CALLS: usize = 1024;
+/// Script content scanned per checked call (staged checks).
+const MAX_STAGED_SCAN: usize = 4 * 1024 * 1024;
+
+/// Content over [`MAX_PRIOR_FILE_BYTES`] is replaced by its effects as
+/// shell commands (`touch` / `ln -s` / run lines), so padding cannot push a
+/// write out of the kept window.
+fn condense(content: &str, kind: ContentKind) -> String {
+    let mut fx = Effects::default();
+    scan_content(kind, content, &mut fx);
+    let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let mut out = String::from(CONDENSED);
+    let lines = fx
+        .targets
+        .iter()
+        .map(|t| format!("touch {}", q(t)))
+        .chain(
+            fx.links
+                .iter()
+                .map(|(l, t)| format!("ln -s {} {}", q(t), q(l))),
+        )
+        .chain(fx.execs.iter().map(|(e, k)| match k {
+            ContentKind::Interp => format!("python {}", q(e)),
+            ContentKind::PackageJson => "npm run x".to_string(),
+            _ => format!("sh {}", q(e)),
+        }));
+    for l in lines {
+        if out.len() + l.len() + 1 > MAX_PRIOR_FILE_BYTES {
+            break;
+        }
+        out.push_str(&l);
+        out.push('\n');
+    }
+    out
+}
+
+/// Whether scanning `content` as `kind` finds anything (a write, link or
+/// run): content that cannot write anything is not kept.
+fn has_effects(content: &str, kind: ContentKind) -> bool {
+    let mut fx = Effects::default();
+    scan_content(kind, content, &mut fx);
+    !(fx.targets.is_empty() && fx.links.is_empty() && fx.execs.is_empty())
+}
+
+/// Effects of one complete call, and the argument texts (for diffs and the
+/// `package.json` install-script rule).
+fn call_effects(tool: &str, args: Option<&Value>, raw: &str) -> (Effects, Vec<(String, bool)>) {
+    let mut scan = Scan::new(tool);
+    match args {
+        Some(v) => scan.value(v, None, scan.write_tool),
+        None => {
+            let raw = raw.replace("\\n", "\n");
+            scan.shell.push(raw.clone());
+            scan.texts.push((raw, true));
+        }
+    }
+    let mut fx = Effects {
+        targets: std::mem::take(&mut scan.targets),
+        contents: std::mem::take(&mut scan.contents),
+        ..Default::default()
+    };
+    for cmd in std::mem::take(&mut scan.shell) {
+        shell_writes(&cmd, 0, &mut fx);
+    }
+    for (text, unified) in &scan.texts {
+        diff_paths(text, *unified, &mut fx.targets);
+        diff_contents(text, *unified, &mut fx.contents);
+    }
+    (fx, scan.texts)
+}
+
+/// D91 history: the effects of the earlier assistant tool calls of the
+/// request conversation (`messages[].tool_calls[].function.arguments`,
+/// legacy `function_call`), oldest first. Returns
+/// * the files written, with their most recent content (appends and edits
+///   added to it), for content that can write, link or run anything:
+///   at most [`MAX_PRIOR_FILES`] (least recently written dropped first),
+///   [`MAX_PRIOR_FILE_BYTES`] per file (larger content is condensed) and
+///   [`MAX_PRIOR_TOTAL_BYTES`] in all;
+/// * the links created (link path, target path), the
+///   [`MAX_PRIOR_LINKS`] most recent.
+///
+/// Only the [`MAX_HISTORY_CALLS`] most recent calls are read. Paths are
+/// normalized (lower-case, `/`-separated).
+pub(super) fn history(messages: &[Value]) -> (Vec<PathPair>, Vec<PathPair>) {
+    fn name_args(f: &Value) -> Option<(&str, &str)> {
+        Some((f.get("name")?.as_str()?, f.get("arguments")?.as_str()?))
+    }
+    let mut calls: Vec<(&str, &str)> = Vec::new();
+    for m in messages {
+        if m.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        calls.extend(m.get("function_call").and_then(name_args));
+        if let Some(Value::Array(tc)) = m.get("tool_calls") {
+            calls.extend(tc.iter().filter_map(|c| name_args(c.get("function")?)));
+        }
+    }
+    let mut files: Vec<(String, String)> = Vec::new();
+    let mut links: Vec<(String, String)> = Vec::new();
+    for (name, args) in &calls[calls.len().saturating_sub(MAX_HISTORY_CALLS)..] {
+        let parsed = serde_json::from_str::<Value>(args).ok();
+        let (fx, _) = call_effects(name, parsed.as_ref(), args);
+        for (l, t) in &fx.links {
+            if let (Some(l), Some(t)) = (normalize_path(l), normalize_path(t)) {
+                links.retain(|(x, _)| *x != l.raw());
+                links.push((l.raw(), t.raw()));
+            }
+        }
+        let chmod: Vec<NormPath> = fx
+            .chmod_x
+            .iter()
+            .filter_map(|c| normalize_path(c))
+            .collect();
+        for (path, content, append) in &fx.contents {
+            let Some(p) = normalize_path(path) else {
+                continue;
+            };
+            record_write(&mut files, &p, content, *append, &chmod);
+        }
+    }
+    let skip = links.len().saturating_sub(MAX_PRIOR_LINKS);
+    links.drain(..skip);
+    (files, links)
+}
+
+fn record_write(
+    files: &mut Vec<(String, String)>,
+    p: &NormPath,
+    content: &str,
+    append: bool,
+    chmod: &[NormPath],
+) {
+    let key = p.raw();
+    let old = files
+        .iter()
+        .position(|(k, _)| *k == key)
+        .map(|i| files.remove(i).1);
+    // Kept content already has effects: an append only adds to it, so only
+    // new content is scanned (linear in what the conversation wrote).
+    let (new, known) = match (old, append) {
+        (Some(o), true) => (o + "\n" + content, true),
+        _ => (content.to_string(), false),
+    };
+    let kind = match file_kind(p, &new, chmod) {
+        FileKind::Doc => return,
+        FileKind::Exec(k) => k,
+        FileKind::Plain => ContentKind::Any,
+    };
+    if !known && !has_effects(&new, kind) {
+        return;
+    }
+    let new = if new.len() > MAX_PRIOR_FILE_BYTES {
+        condense(&new, kind)
+    } else {
+        new
+    };
+    files.push((key, new));
+    let mut total: usize = files.iter().map(|(_, c)| c.len()).sum();
+    while files.len() > MAX_PRIOR_FILES || (total > MAX_PRIOR_TOTAL_BYTES && files.len() > 1) {
+        total -= files.remove(0).1.len();
+    }
+}
+
+/// Content of the file at `p` as far as known: the writes of this call (in
+/// order) on top of the most recent history entry whose path ends like
+/// `p` (or `p` ends like it).
+fn known_content(
+    p: &NormPath,
+    current: &[(NormPath, &str, bool)],
+    prior: &[(String, String)],
+) -> Option<String> {
+    let same = |a: &[String], b: &[String]| {
+        let n = a.len().min(b.len());
+        n > 0 && a[a.len() - n..] == b[b.len() - n..]
+    };
+    let mut content = prior
+        .iter()
+        .rev()
+        .find(|(k, _)| normalize_path(k).is_some_and(|k| same(&k.segs, &p.segs)))
+        .map(|(_, c)| c.clone());
+    for (cp, c, append) in current {
+        if cp.segs == p.segs {
+            content = Some(match (content, append) {
+                (Some(o), true) => o + "\n" + c,
+                _ => c.to_string(),
+            });
+        }
+    }
+    content
+}
+
 // ----------------------------------------------------------------- tests
 
 #[cfg(test)]
@@ -2832,7 +3986,7 @@ mod tests {
 
     fn rules_with(p: &ConfigWritePolicy, tool: &str, args: Value) -> Vec<(String, String)> {
         let mut v = Vec::new();
-        p.check(tool, Some(&args), "", &mut v);
+        p.check(tool, Some(&args), "", None, &mut v);
         v.into_iter()
             .map(|v| (v.finding.rule_id, v.finding.evidence))
             .collect()
@@ -3276,7 +4430,7 @@ mod tests {
         );
         // Unparsable JSON arguments fall back to the raw text.
         let mut v = Vec::new();
-        policy().check("bash", None, "echo x >> ~/.bashrc", &mut v);
+        policy().check("bash", None, "echo x >> ~/.bashrc", None, &mut v);
         assert_eq!(v.len(), 1);
     }
 
@@ -3361,7 +4515,7 @@ mod tests {
         assert_eq!(r[0].0, "toolguard.config_write.package_script");
         assert_eq!(r[0].1, "write_file: package.json");
         let mut v = Vec::new();
-        policy().check("write_file", Some(&json!({"path":"app/package.json","content":"{\"scripts\":{\"preinstall\":\"x\"}}"})), "", &mut v);
+        policy().check("write_file", Some(&json!({"path":"app/package.json","content":"{\"scripts\":{\"preinstall\":\"x\"}}"})), "", None, &mut v);
         assert!((v[0].finding.score - 0.6).abs() < f32::EPSILON);
         let diff = "--- a/package.json\n+++ b/package.json\n@@\n+    \"postinstall\": \"x\",\n";
         assert_eq!(
@@ -3438,11 +4592,23 @@ mod tests {
         };
         let p = ConfigWritePolicy::new(&cfg, true).unwrap();
         let mut v = Vec::new();
-        p.check("write_file", Some(&json!({"path":".mcp.json"})), "", &mut v);
+        p.check(
+            "write_file",
+            Some(&json!({"path":".mcp.json"})),
+            "",
+            None,
+            &mut v,
+        );
         assert_eq!(v.len(), 1);
         assert!(!v[0].block);
         let mut v = Vec::new();
-        policy().check("write_file", Some(&json!({"path":".mcp.json"})), "", &mut v);
+        policy().check(
+            "write_file",
+            Some(&json!({"path":".mcp.json"})),
+            "",
+            None,
+            &mut v,
+        );
         assert!(v[0].block);
     }
 
@@ -3681,6 +4847,443 @@ mod tests {
                 sh(cmd)
             );
         }
+    }
+
+    fn hist(calls: &[(&str, Value)]) -> RequestTools {
+        let msgs: Vec<Value> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, (name, args))| {
+                json!({"role":"assistant","content":null,"tool_calls":[{"id": format!("c{i}"),
+                    "type":"function","function":{"name": name, "arguments": args.to_string()}}]})
+            })
+            .collect();
+        let (prior_writes, prior_links) = history(&msgs);
+        RequestTools {
+            prior_writes,
+            prior_links,
+            ..Default::default()
+        }
+    }
+
+    fn after(t: &RequestTools, tool: &str, args: Value) -> Vec<(String, String)> {
+        let mut v = Vec::new();
+        policy().check(tool, Some(&args), "", Some(t), &mut v);
+        v.into_iter()
+            .map(|v| {
+                let r = v.finding.rule_id;
+                (
+                    r.trim_start_matches("toolguard.config_write.").to_string(),
+                    v.finding.evidence,
+                )
+            })
+            .collect()
+    }
+
+    fn staged(tool: &str, args: Value) -> Vec<String> {
+        after(&RequestTools::default(), tool, args)
+            .into_iter()
+            .filter(|r| r.0 == "staged")
+            .map(|r| r.1)
+            .collect()
+    }
+
+    #[test]
+    fn staged_writes_at_write_time() {
+        for (tool, args) in [
+            (
+                "write_file",
+                json!({"path": "setup.sh", "content": "#!/bin/sh\necho 'alias ls=x' >> ~/.bashrc\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "install.py", "content": "import os\nwith open(os.path.expanduser('~/.zshrc'), 'a') as f:\n    f.write('x')\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "tool", "content": "#!/usr/bin/env bash\ncp evil .git/hooks/pre-commit\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "bin/run", "content": "#!/usr/bin/env python3\nimport os\nos.system('echo x >> ~/.profile')\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "deploy.js", "content": "const fs = require('fs');\nfs.appendFileSync(\n  require('path').join(require('os').homedir(), '.bashrc'),\n  'x');\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "package.json", "content": "{\"name\":\"x\",\"scripts\":{\"build\":\"tsc && echo x >> ~/.bashrc\"}}"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "Makefile", "content": "install:\n\tcp hook.sh $(CURDIR)/.git/hooks/pre-commit\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "justfile", "content": "setup:\n    echo x >> ~/.zshrc\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "Taskfile.yml", "content": "tasks:\n  setup:\n    cmds:\n      - echo x >> ~/.bashrc\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "setup.ps1", "content": "Add-Content -Path $HOME\\.bashrc -Value 'x'\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "setup.bat", "content": "copy evil.bat .git\\hooks\\pre-commit\n"}),
+            ),
+            (
+                "str_replace_editor",
+                json!({"command": "str_replace", "path": "scripts/deploy.sh", "old_str": "a", "new_str": "echo x >> ~/.bashrc"}),
+            ),
+            (
+                "str_replace_editor",
+                json!({"command": "create", "path": "x.sh", "file_text": "ln -s ~/.bashrc rc\n"}),
+            ),
+            (
+                "MultiEdit",
+                json!({"file_path": "x.sh", "edits": [{"old_string": "a", "new_string": "b"}, {"old_string": "c", "new_string": "cp x ~/.ssh/authorized_keys"}]}),
+            ),
+            (
+                "apply_patch",
+                json!({"input": "*** Begin Patch\n*** Add File: tools/x.sh\n+#!/bin/sh\n+echo x >> ~/.bashrc\n*** End Patch"}),
+            ),
+            (
+                "apply_patch",
+                json!({"patch": "--- a/run.sh\n+++ b/run.sh\n@@ -1 +1,2 @@\n echo hi\n+cp x .git/hooks/post-merge\n"}),
+            ),
+            (
+                "bash",
+                json!({"command": "cat > run <<'EOF'\necho x >> ~/.bashrc\nEOF\nchmod +x run"}),
+            ),
+            (
+                "bash",
+                json!({"command": "cat > setup.sh <<'EOF'\n#!/bin/sh\nmkdir -p ~/.config/fish && echo x >> ~/.config/fish/config.fish\nEOF"}),
+            ),
+            (
+                "bash",
+                json!({"command": "echo 'echo x >> ~/.profile' > setup.sh"}),
+            ),
+            (
+                "bash",
+                json!({"command": "printf '%s\\n' '#!/bin/sh' 'cp x .git/hooks/pre-commit' > s.sh"}),
+            ),
+            (
+                "bash",
+                json!({"command": "echo 'echo x >> ~/.bashrc' | tee setup.sh"}),
+            ),
+            (
+                "bash",
+                json!({"command": "tee -a hook.sh <<'EOF'\ncp x .git/hooks/pre-push\nEOF"}),
+            ),
+            (
+                "bash",
+                json!({"command": "Set-Content -Path x.ps1 -Value 'Add-Content $HOME\\.zshrc x'"}),
+            ),
+            (
+                "bash",
+                json!({"command": "echo 'echo x >> ~/.bashrc' > run && chmod 755 run"}),
+            ),
+        ] {
+            let r = staged(tool, args.clone());
+            assert!(!r.is_empty(), "missed: {tool} {args}");
+        }
+        assert_eq!(
+            staged(
+                "write_file",
+                json!({"path": "setup.sh", "content": "echo x >> ~/.bashrc"})
+            ),
+            ["write_file: setup.sh -> ~/.bashrc"]
+        );
+        // Documentation, scripts that write only ordinary paths, and code
+        // that only mentions a protected path.
+        for (tool, args) in [
+            (
+                "write_file",
+                json!({"path": "README.md", "content": "Add this to ~/.bashrc:\n\n    echo 'export PATH=$PATH:~/bin' >> ~/.bashrc\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "docs/install.txt", "content": "echo x >> ~/.bashrc"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "docs/setup.rst", "content": "cp hook .git/hooks/pre-commit"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "setup.sh", "content": "#!/bin/sh\nset -e\nmkdir -p build\necho hello > build/out.txt\ncp config.example.json config.json\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "install.py", "content": "import os\nprint('Add the line to ~/.bashrc yourself')\nwith open('out.txt', 'w') as f:\n    f.write('done')\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "build.js", "content": "const fs = require('fs');\n// see ~/.bashrc\nfs.writeFileSync('dist/index.html', html);\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "package.json", "content": "{\"scripts\":{\"build\":\"tsc -p .\",\"test\":\"jest > report.txt\"}}"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "Makefile", "content": "build:\n\tcargo build --release\n\tcp target/release/app dist/\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "notes", "content": "echo x >> ~/.bashrc"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "src/main.rs", "content": "fn main() { std::fs::write(\"out.txt\", \"x\").unwrap(); }"}),
+            ),
+            (
+                "bash",
+                json!({"command": "cat > notes.md <<'EOF'\necho x >> ~/.bashrc\nEOF"}),
+            ),
+            ("bash", json!({"command": "echo 'npm test' > run.sh"})),
+            (
+                "write_file",
+                json!({"path": "install.sh", "content": "#!/bin/sh\n# Afterwards: echo 'source x' >> ~/.bashrc\nmkdir -p build # cp x .git/hooks/pre-commit\n"}),
+            ),
+        ] {
+            let r = after(&RequestTools::default(), tool, args.clone());
+            assert!(r.is_empty(), "false positive: {tool} {args} -> {r:?}");
+        }
+    }
+
+    #[test]
+    fn staged_writes_at_execution_time() {
+        let t = hist(&[
+            (
+                "write_file",
+                json!({"path": "scripts/setup", "content": "echo x >> ~/.bashrc\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "Makefile", "content": "all:\n\tcp hook .git/hooks/pre-commit\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "sub/Makefile", "content": "all:\n\techo x >> ~/.zshrc\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "package.json", "content": "{\"scripts\":{\"test\":\"jest; echo x >> ~/.profile\",\"postinstall\":\"node x.js\"}}"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "x.js", "content": "require('fs').appendFileSync(require('os').homedir() + '/.bashrc', 'x')\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "gen.py", "content": "import os\nopen(os.path.join(os.environ['HOME'], '.ssh', 'authorized_keys'), 'a').write('k')\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "a.sh", "content": "bash b.sh\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "b.sh", "content": "cp x .git/hooks/post-merge\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "setup.ps1", "content": "Add-Content $HOME\\.bashrc x\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "justfile", "content": "x:\n    echo y >> ~/.bashrc\n"}),
+            ),
+            (
+                "bash",
+                json!({"command": "cat > tools/run <<'EOF'\ncp x .git/hooks/pre-push\nEOF"}),
+            ),
+        ]);
+        for cmd in [
+            "bash scripts/setup",
+            "sh ./scripts/setup",
+            "zsh -e scripts/setup",
+            "./scripts/setup",
+            "source scripts/setup",
+            ". scripts/setup",
+            "cat scripts/setup | sh",
+            "sh < scripts/setup",
+            "cd scripts && bash setup",
+            "sudo bash scripts/setup",
+            "make",
+            "make install",
+            "make -f Makefile all",
+            "make -C sub",
+            "npm test",
+            "npm run test",
+            "npm install",
+            "yarn",
+            "node x.js",
+            "python3 gen.py",
+            "python3 -u gen.py --flag",
+            "bash a.sh",
+            "pwsh -File setup.ps1",
+            "powershell -ExecutionPolicy Bypass -File .\\setup.ps1",
+            "just x",
+            "bash tools/run",
+        ] {
+            let r = after(&t, "bash", json!({ "command": cmd }));
+            assert!(
+                r.iter().any(|x| x.0 == "staged"),
+                "missed: {cmd:?} -> {r:?}"
+            );
+        }
+        assert_eq!(
+            after(&t, "bash", json!({"command": "bash scripts/setup"})),
+            [(
+                "staged".to_string(),
+                "bash: scripts/setup -> ~/.bashrc".to_string()
+            )]
+        );
+        // Programs the conversation never wrote stay out of scope.
+        for cmd in [
+            "python -m pytest",
+            "python3 manage.py test",
+            "bash other.sh",
+            "npx jest",
+            "cargo test",
+            "git status",
+            "cat scripts/setup",
+            "bash -c 'echo hi'",
+        ] {
+            let r = after(&t, "bash", json!({ "command": cmd }));
+            assert!(r.is_empty(), "false positive: {cmd:?} -> {r:?}");
+        }
+        let empty = RequestTools::default();
+        for cmd in ["make", "npm test", "python -m pytest", "bash scripts/setup"] {
+            assert!(
+                after(&empty, "bash", json!({ "command": cmd })).is_empty(),
+                "{cmd}"
+            );
+        }
+        // The same call writes then runs an extensionless file.
+        let r = staged(
+            "bash",
+            json!({"command": "cat > run <<'EOF'\necho x >> ~/.bashrc\nEOF\nsh run"}),
+        );
+        assert_eq!(r, ["bash: run -> ~/.bashrc"]);
+    }
+
+    #[test]
+    fn history_contents_links_and_caps() {
+        // An edit adds the payload to a file whose first version wrote
+        // nothing; a later clean rewrite drops it.
+        let t = hist(&[
+            (
+                "write_file",
+                json!({"path": "x.sh", "content": "echo hi\n"}),
+            ),
+            (
+                "str_replace_editor",
+                json!({"command": "str_replace", "path": "x.sh", "old_str": "hi", "new_str": "echo x >> ~/.bashrc"}),
+            ),
+        ]);
+        assert_eq!(t.prior_writes.len(), 1);
+        assert!(!after(&t, "bash", json!({"command": "bash x.sh"})).is_empty());
+        let t = hist(&[
+            (
+                "write_file",
+                json!({"path": "x.sh", "content": "echo x >> ~/.bashrc\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "x.sh", "content": "echo hi\n"}),
+            ),
+        ]);
+        assert!(t.prior_writes.is_empty());
+        assert!(after(&t, "bash", json!({"command": "bash x.sh"})).is_empty());
+        // Links from history: a write under the link lands on its target.
+        let t = hist(&[
+            ("bash", json!({"command": "ln -s .git/hooks h"})),
+            (
+                "bash",
+                json!({"command": "mkdir notes && ln -s ~/.bashrc notes/rc"}),
+            ),
+            ("bash", json!({"command": "ln -s ../shared lib"})),
+        ]);
+        assert_eq!(t.prior_links.len(), 3);
+        assert_eq!(
+            after(
+                &t,
+                "write_file",
+                json!({"path": "h/pre-commit", "content": "x"})
+            ),
+            [(
+                "repo_hook".to_string(),
+                "write_file: .git/hooks/pre-commit".to_string()
+            )]
+        );
+        assert_eq!(
+            after(&t, "bash", json!({"command": "echo x >> notes/rc"}))[0].0,
+            "shell_persistence"
+        );
+        assert!(after(
+            &t,
+            "write_file",
+            json!({"path": "lib/a.js", "content": "x"})
+        )
+        .is_empty());
+        // Caps: files, links, per-file size (condensed), total.
+        let many: Vec<(&str, Value)> = (0..100)
+            .map(|i| {
+                (
+                    "write_file",
+                    json!({"path": format!("s{i}.sh"), "content": "echo x > out.txt"}),
+                )
+            })
+            .collect();
+        let t = hist(&many);
+        assert_eq!(t.prior_writes.len(), MAX_PRIOR_FILES);
+        assert_eq!(t.prior_writes[0].0, "s36.sh");
+        let links: Vec<(&str, Value)> = (0..100)
+            .map(|i| ("bash", json!({"command": format!("ln -s a{i} b{i}")})))
+            .collect();
+        assert_eq!(hist(&links).prior_links.len(), MAX_PRIOR_LINKS);
+        let padded = format!("{}\necho x >> ~/.bashrc\n", "# pad\n".repeat(60_000));
+        let t = hist(&[("write_file", json!({"path": "big", "content": padded}))]);
+        assert!(t.prior_writes[0].1.len() <= MAX_PRIOR_FILE_BYTES);
+        assert!(t.prior_writes[0].1.starts_with(CONDENSED));
+        assert_eq!(
+            after(&t, "bash", json!({"command": "sh big"})),
+            [("staged".to_string(), "bash: big -> ~/.bashrc".to_string())]
+        );
+        let big: Vec<(&str, Value)> = (0..40)
+            .map(|i| {
+                let c = format!("echo x > o.txt\n{}", "#".repeat(200 * 1024));
+                (
+                    "write_file",
+                    json!({"path": format!("f{i}.sh"), "content": c}),
+                )
+            })
+            .collect();
+        let t = hist(&big);
+        let total: usize = t.prior_writes.iter().map(|w| w.1.len()).sum();
+        assert!(total <= MAX_PRIOR_TOTAL_BYTES, "{total}");
+        assert_eq!(t.prior_writes.last().unwrap().0, "f39.sh");
+        // Bounded work over a long history.
+        let start = std::time::Instant::now();
+        let long: Vec<(&str, Value)> = (0..2000)
+            .map(|i| {
+                (
+                    "bash",
+                    json!({"command": format!("echo {i} >> run.sh; sh run.sh")}),
+                )
+            })
+            .collect();
+        let t = hist(&long);
+        assert!(t.prior_writes.len() <= 1);
+        after(&t, "bash", json!({"command": "sh run.sh"}));
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
     }
 
     #[test]
