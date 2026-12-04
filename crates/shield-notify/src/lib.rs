@@ -8,7 +8,7 @@
 //! Entry point: [`spawn`].
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
@@ -23,7 +23,7 @@ use shield_config::{NotifyConfig, NotifyFormat, NotifyTarget};
 use shield_core::Severity;
 use shield_history::{
     status, DeliveryUpdate, DigestRecord, DueDelivery, HistoryError, HistorySink, HistoryStore,
-    NotifyTargetRow,
+    LogThrottle, NotifyTargetRow,
 };
 use tokio::task::JoinHandle;
 
@@ -109,12 +109,79 @@ impl UrlPolicy {
         })
     }
 
+    /// Adds `notify.allowed_nets` from the (trusted) config file. Entries
+    /// that would open loopback, link-local or cloud-metadata addresses
+    /// (or everything) are refused unless they name loopback exactly;
+    /// returns one message per refused entry.
+    pub fn with_config_nets(mut self, nets: &[IpNet]) -> (Self, Vec<String>) {
+        let mut refused = Vec::new();
+        for n in nets {
+            match config_net_problem(n) {
+                None => self.allowed_nets.push(*n),
+                Some(why) => refused.push(format!(
+                    "notify.allowed_nets entry {n} ignored: {why}; list the receiver's network \
+                     more narrowly"
+                )),
+            }
+        }
+        (self, refused)
+    }
+
+    /// [`Self::from_env`] plus `notify.allowed_nets` (see
+    /// [`Self::with_config_nets`]), for tools that vet target URLs outside
+    /// the running notifier (`shield set alert`, `shield test alert`).
+    pub fn from_env_and_config(cfg: &NotifyConfig) -> Result<(Self, Vec<String>), String> {
+        Ok(Self::from_env()?.with_config_nets(&cfg.allowed_nets))
+    }
+
     /// True when the policy lets the client connect to `ip`.
     pub fn ip_allowed(&self, ip: IpAddr) -> bool {
         self.allow_any_ip
             || self.allowed_nets.iter().any(|n| n.contains(&ip))
             || !is_internal_ip(ip)
     }
+}
+
+/// Why a `notify.allowed_nets` entry is refused, if it is.
+fn config_net_problem(n: &IpNet) -> Option<String> {
+    if n.prefix_len() == 0 {
+        return Some("it allows every address".into());
+    }
+    const METADATA: &[&str] = &[
+        "169.254.169.254",
+        "169.254.170.2",
+        "169.254.0.1",
+        "fe80::1",
+        "fd00:ec2::254",
+        "::ffff:169.254.169.254",
+        "64:ff9b::a9fe:a9fe",
+        "::ffff:0:a9fe:a9fe",
+        "2002:a9fe:a9fe::1",
+    ];
+    for m in METADATA {
+        let ip: IpAddr = m.parse().expect("static address");
+        if n.contains(&ip) {
+            return Some(format!(
+                "it contains the link-local / cloud metadata address {ip}, which always stays refused"
+            ));
+        }
+    }
+    const LOOPBACK: &[&str] = &["127.0.0.1", "::1", "::ffff:127.0.0.1", "64:ff9b::7f00:1"];
+    let loopback_only = match n {
+        IpNet::V4(v) => v.network().octets()[0] == 127 && v.prefix_len() >= 8,
+        IpNet::V6(v) => v.prefix_len() == 128 && v.network().is_loopback(),
+    };
+    if !loopback_only {
+        for m in LOOPBACK {
+            let ip: IpAddr = m.parse().expect("static address");
+            if n.contains(&ip) {
+                return Some(format!(
+                    "it contains the loopback address {ip} (list loopback on its own, e.g. 127.0.0.1/32, if a local receiver is intended)"
+                ));
+            }
+        }
+    }
+    None
 }
 
 fn v4_internal(v: Ipv4Addr) -> bool {
@@ -492,7 +559,8 @@ fn build_client(opts: &NotifyOptions) -> Result<reqwest::Client, String> {
         .map_err(|e| format!("http client: {e}"))
 }
 
-/// One signed POST of an event payload (formatted per `format`).
+/// One signed POST of an event payload (formatted per `format`). Errors
+/// never contain the target URL (webhook paths are often credentials).
 #[allow(clippy::too_many_arguments)]
 async fn post_event(
     client: &reqwest::Client,
@@ -524,7 +592,10 @@ async fn post_event(
     match req.body(body).send().await {
         Ok(r) => Ok(r.status().as_u16()),
         Err(e) if e.is_timeout() => Err("timeout".into()),
-        Err(e) => Err(format!("request failed: {}", error_chain(&e))),
+        Err(e) => Err(shield_history::scrub_urls(&format!(
+            "request failed: {}",
+            error_chain(&e.without_url())
+        ))),
     }
 }
 
@@ -577,6 +648,7 @@ pub async fn send_test_event(
 /// Options not (yet) present in [`NotifyConfig`].
 #[derive(Clone)]
 pub struct NotifyOptions {
+    /// Per-request timeout of a webhook POST.
     pub timeout: Duration,
     /// Deliveries older than this become `dead`.
     pub give_up_after: Duration,
@@ -586,10 +658,19 @@ pub struct NotifyOptions {
     pub breaker_cooldown: Duration,
     /// Fallback poll interval when nothing wakes the worker.
     pub poll_interval: Duration,
+    /// Deliveries one target lane sends before yielding.
     pub batch_size: u32,
     pub url_policy: UrlPolicy,
     /// Name resolution (system resolver by default).
     pub lookup: Arc<dyn HostLookup>,
+    /// Targets worked on at the same time (one sequential lane per target,
+    /// so a slow receiver only delays its own deliveries).
+    pub max_concurrent_targets: usize,
+    /// How long a delivery claimed for sending stays leased; after a crash
+    /// mid-send it becomes due again after this (at most one duplicate).
+    pub lease: Duration,
+    /// How often the per-target backlog cap is enforced.
+    pub backlog_check_interval: Duration,
 }
 
 impl std::fmt::Debug for NotifyOptions {
@@ -602,6 +683,8 @@ impl std::fmt::Debug for NotifyOptions {
             .field("poll_interval", &self.poll_interval)
             .field("batch_size", &self.batch_size)
             .field("url_policy", &self.url_policy)
+            .field("max_concurrent_targets", &self.max_concurrent_targets)
+            .field("lease", &self.lease)
             .finish_non_exhaustive()
     }
 }
@@ -617,6 +700,9 @@ impl Default for NotifyOptions {
             batch_size: 100,
             url_policy: UrlPolicy::default(),
             lookup: Arc::new(SystemLookup),
+            max_concurrent_targets: 8,
+            lease: Duration::from_secs(120),
+            backlog_check_interval: Duration::from_secs(60),
         }
     }
 }
@@ -635,12 +721,39 @@ struct DedupWindow {
     samples: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Bucket {
+    tokens: f64,
+    last: DateTime<Utc>,
+}
+
 /// Circuit state of a target (admin view).
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct CircuitState {
     pub target_id: String,
     pub consecutive_failures: u32,
     pub open_until: Option<DateTime<Utc>>,
+}
+
+/// Worker counters (admin view).
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct NotifyStats {
+    /// Undelivered rows dropped by the per-target backlog cap.
+    pub backlog_dropped: u64,
+    /// Rows given up while a target was unreachable (budget exhausted).
+    pub given_up: u64,
+    /// Deliveries folded into a rate-limit digest.
+    pub rate_limited: u64,
+    /// Failed outbox bookkeeping (DB) operations; the worker backs off.
+    pub bookkeeping_failures: u64,
+    /// Seconds the worker still waits before touching the DB again.
+    pub backoff_remaining_s: u64,
+}
+
+#[derive(Debug, Default)]
+struct DbBackoff {
+    streak: u32,
+    until: Option<std::time::Instant>,
 }
 
 struct Inner {
@@ -655,6 +768,19 @@ struct Inner {
     formats: HashMap<String, NotifyFormat>,
     /// (target_id, dedup key) -> window.
     dedup: Mutex<HashMap<(String, String), DedupWindow>>,
+    /// Per-target rate limit: (tokens per second, burst); `None` = off.
+    rate: Option<(f64, f64)>,
+    buckets: Mutex<HashMap<String, Bucket>>,
+    /// (target_id, event type) -> rate-limited deliveries of the window.
+    overflow: Mutex<HashMap<(String, String), DedupWindow>>,
+    overflow_window: chrono::Duration,
+    max_pending: u32,
+    last_backlog_check: Mutex<Option<std::time::Instant>>,
+    backoff: Mutex<DbBackoff>,
+    /// Targets with a running lane.
+    busy: Mutex<HashSet<String>>,
+    stats: Mutex<NotifyStats>,
+    log_throttle: LogThrottle,
 }
 
 /// Delivery worker. Cheap to clone.
@@ -675,8 +801,8 @@ fn dur(d: Duration) -> chrono::Duration {
     chrono::Duration::from_std(d).unwrap_or(chrono::Duration::MAX)
 }
 
-/// Event types folded by the dedup window. `system.*` (checkpoints,
-/// degradation, integrity) and digests are always delivered.
+/// Event types folded by the dedup window and the rate limit. `system.*`
+/// (checkpoints, degradation, integrity) and digests are always delivered.
 fn dedupable(kind: &str) -> bool {
     !(kind.starts_with("system.") || kind == "digest")
 }
@@ -705,30 +831,78 @@ fn dedup_key(d: &DueDelivery) -> String {
     format!("{who}|{}", d.category.as_deref().unwrap_or("-"))
 }
 
+/// Host of a URL for messages (never the path: it can be a credential).
+fn host_of(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_else(|| "?".into())
+}
+
+/// Removes a target from the busy set when its lane ends (also on abort).
+struct BusyGuard {
+    inner: Arc<Inner>,
+    target: String,
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.inner
+            .busy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.target);
+    }
+}
+
 impl Notifier {
-    /// Builds a notifier (does not spawn anything; see [`spawn`]).
+    /// Builds a notifier (does not spawn anything; see [`spawn`]). Adds
+    /// `notify.allowed_nets` to the URL policy.
     pub fn new(
         cfg: &NotifyConfig,
         history: Arc<HistorySink>,
-        opts: NotifyOptions,
+        mut opts: NotifyOptions,
     ) -> Result<Self, HistoryError> {
+        let (policy, refused) = opts.url_policy.clone().with_config_nets(&cfg.allowed_nets);
+        for msg in refused {
+            history.report_degraded("notify_allowed_nets", &msg, Severity::High);
+        }
+        opts.url_policy = policy;
         let client = build_client(&opts).map_err(HistoryError::Config)?;
         let formats = cfg
             .targets
             .iter()
             .map(|t| (t.url.clone(), t.effective_format()))
             .collect();
+        let rate = (cfg.rate_per_minute > 0).then(|| {
+            (
+                f64::from(cfg.rate_per_minute) / 60.0,
+                f64::from(cfg.rate_burst.max(1)),
+            )
+        });
+        let dedup_window =
+            chrono::Duration::seconds(cfg.dedup_window_s.min(i64::MAX as u64) as i64);
         Ok(Self {
             inner: Arc::new(Inner {
                 store: history.store().clone(),
                 history,
                 client,
                 node: cfg.node.clone().unwrap_or_else(|| "shield".into()),
-                dedup_window: chrono::Duration::seconds(cfg.dedup_window_s as i64),
+                dedup_window,
                 opts,
                 breakers: Mutex::new(HashMap::new()),
                 formats,
                 dedup: Mutex::new(HashMap::new()),
+                rate,
+                buckets: Mutex::new(HashMap::new()),
+                overflow: Mutex::new(HashMap::new()),
+                overflow_window: dedup_window.max(chrono::Duration::seconds(60)),
+                max_pending: cfg.max_pending_per_target,
+                last_backlog_check: Mutex::new(None),
+                backoff: Mutex::new(DbBackoff::default()),
+                busy: Mutex::new(HashSet::new()),
+                stats: Mutex::new(NotifyStats::default()),
+                log_throttle: LogThrottle::new(Duration::from_secs(30)),
             }),
         })
     }
@@ -766,63 +940,291 @@ impl Notifier {
         v
     }
 
+    /// Worker counters.
+    pub fn stats(&self) -> NotifyStats {
+        let mut s = self
+            .inner
+            .stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        s.backoff_remaining_s = self.backoff_remaining().map_or(0, |d| d.as_secs().max(1));
+        s
+    }
+
+    fn stat(&self, f: impl FnOnce(&mut NotifyStats)) {
+        f(&mut self.inner.stats.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
     fn now(&self) -> DateTime<Utc> {
         self.inner.store.now()
     }
 
-    /// Processes every due delivery once. Returns how many were handled.
-    pub async fn process_due(&self) -> Result<usize, HistoryError> {
+    /// Remaining back-off after outbox bookkeeping failures.
+    fn backoff_remaining(&self) -> Option<Duration> {
+        let g = self.inner.backoff.lock().unwrap_or_else(|e| e.into_inner());
+        g.until
+            .and_then(|u| u.checked_duration_since(std::time::Instant::now()))
+            .filter(|d| !d.is_zero())
+    }
+
+    /// An outbox read/write failed: stop touching the DB (and sending) for
+    /// an exponentially growing time (1 s .. 60 s).
+    fn bookkeeping_failed(&self, e: &HistoryError) {
+        let wait = {
+            let mut g = self.inner.backoff.lock().unwrap_or_else(|e| e.into_inner());
+            g.streak = g.streak.saturating_add(1);
+            let wait = Duration::from_secs((1u64 << (g.streak - 1).min(6)).min(60));
+            g.until = Some(std::time::Instant::now() + wait);
+            wait
+        };
+        self.stat(|s| s.bookkeeping_failures += 1);
+        if let Some(suppressed) = self.inner.log_throttle.admit() {
+            tracing::error!(
+                error = %e,
+                retry_in_s = wait.as_secs(),
+                suppressed,
+                "notify outbox bookkeeping failed; webhook sending paused (nothing is sent while \
+                 the history database is not writable)"
+            );
+        }
+        self.inner.history.report_degraded(
+            "notify_outbox",
+            "webhook outbox cannot be updated (history database not writable); sending paused",
+            Severity::High,
+        );
+    }
+
+    fn bookkeeping_ok(&self) {
+        let mut g = self.inner.backoff.lock().unwrap_or_else(|e| e.into_inner());
+        if g.streak > 0 {
+            g.streak = 0;
+            g.until = None;
+            drop(g);
+            self.inner.history.clear_degraded("notify_outbox");
+        }
+    }
+
+    /// Targets whose circuit is open at `now`.
+    fn open_targets(&self, now: DateTime<Utc>) -> Vec<String> {
+        self.inner
+            .breakers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, b)| b.open_until.is_some_and(|u| u > now))
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    fn circuit_open(&self, target: &str, now: DateTime<Utc>) -> bool {
+        self.inner
+            .breakers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(target)
+            .and_then(|b| b.open_until)
+            .is_some_and(|u| u > now)
+    }
+
+    /// Housekeeping shared by [`Self::process_due`] and the worker loop:
+    /// digests of closed windows, backlog caps. Returns false when the DB
+    /// is backed off.
+    async fn housekeeping(&self) -> bool {
         self.flush_digests();
-        let now = self.now();
-        let due = self
-            .inner
-            .store
-            .due_deliveries(now, self.inner.opts.batch_size)
-            .await?;
-        let n = due.len();
-        for d in due {
-            if let Err(e) = self.handle(d).await {
-                tracing::error!(error = %e, "delivery bookkeeping failed");
+        if self.backoff_remaining().is_some() {
+            return false;
+        }
+        if let Err(e) = self.enforce_backlog().await {
+            self.bookkeeping_failed(&e);
+            return false;
+        }
+        true
+    }
+
+    /// Caps undelivered rows per target (drops the oldest lowest-severity).
+    async fn enforce_backlog(&self) -> Result<(), HistoryError> {
+        if self.inner.max_pending == 0 {
+            return Ok(());
+        }
+        {
+            let mut g = self
+                .inner
+                .last_backlog_check
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if g.is_some_and(|t| t.elapsed() < self.inner.opts.backlog_check_interval) {
+                return Ok(());
             }
+            *g = Some(std::time::Instant::now());
+        }
+        let cap = i64::from(self.inner.max_pending);
+        for (target, n) in self.inner.store.pending_per_target().await? {
+            if n <= cap {
+                continue;
+            }
+            let dropped = self.inner.store.drop_backlog(&target, n - cap).await?;
+            self.stat(|s| s.backlog_dropped += dropped);
+            tracing::warn!(
+                target_id = %target,
+                dropped,
+                cap,
+                "webhook backlog above notify.max_pending_per_target; dropped the oldest \
+                 lowest-severity deliveries"
+            );
+        }
+        Ok(())
+    }
+
+    /// Processes every due delivery once (one concurrent lane per target)
+    /// and waits for it. Returns how many deliveries were handled.
+    pub async fn process_due(&self) -> Result<usize, HistoryError> {
+        if !self.housekeeping().await {
+            return Ok(0);
+        }
+        let now = self.now();
+        let mut exclude = self.open_targets(now);
+        exclude.extend(
+            self.inner
+                .busy
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .cloned(),
+        );
+        let targets = match self.inner.store.due_targets(now, &exclude, 256).await {
+            Ok(t) => t,
+            Err(e) => {
+                self.bookkeeping_failed(&e);
+                return Err(e);
+            }
+        };
+        let limit = Arc::new(tokio::sync::Semaphore::new(
+            self.inner.opts.max_concurrent_targets.max(1),
+        ));
+        let mut set = tokio::task::JoinSet::new();
+        for t in targets {
+            let Some(guard) = self.mark_busy(&t) else {
+                continue;
+            };
+            let (me, limit) = (self.clone(), limit.clone());
+            set.spawn(async move {
+                let _permit = limit.acquire_owned().await;
+                me.lane(guard).await
+            });
+        }
+        let mut n = 0;
+        while let Some(r) = set.join_next().await {
+            n += r.unwrap_or(0);
         }
         Ok(n)
     }
 
-    async fn handle(&self, d: DueDelivery) -> Result<(), HistoryError> {
-        let now = self.now();
-        // Circuit breaker: postpone without counting an attempt.
-        let open_until = {
-            let g = self
-                .inner
-                .breakers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            g.get(&d.target_id).and_then(|b| b.open_until)
+    fn mark_busy(&self, target: &str) -> Option<BusyGuard> {
+        let mut g = self.inner.busy.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.insert(target.to_string()) {
+            return None;
+        }
+        Some(BusyGuard {
+            inner: self.inner.clone(),
+            target: target.to_string(),
+        })
+    }
+
+    /// Sends one target's due deliveries in order. Stops at the first
+    /// bookkeeping failure or when the target's circuit opens.
+    async fn lane(&self, guard: BusyGuard) -> usize {
+        let target = guard.target.clone();
+        let rows = match self
+            .inner
+            .store
+            .due_deliveries_for(self.now(), self.inner.opts.batch_size, Some(&target), &[])
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                self.bookkeeping_failed(&e);
+                return 0;
+            }
         };
-        if let Some(until) = open_until {
-            if until > now {
-                return self.inner.store.postpone_delivery(&d.id, until).await;
+        let mut n = 0;
+        for d in rows {
+            if self.circuit_open(&target, self.now()) || self.backoff_remaining().is_some() {
+                break;
+            }
+            match self.handle(d).await {
+                Ok(()) => {
+                    self.bookkeeping_ok();
+                    n += 1;
+                }
+                Err(e) => {
+                    self.bookkeeping_failed(&e);
+                    break;
+                }
             }
         }
+        drop(guard);
+        n
+    }
 
-        if self.suppress(&d, now) {
+    async fn handle(&self, d: DueDelivery) -> Result<(), HistoryError> {
+        let now = self.now();
+        let created = shield_history::clock::from_ms(d.created_at_ms);
+        let give_up_after = dur(self.inner.opts.give_up_after);
+        let gave_up = |next: DateTime<Utc>| next - created >= give_up_after;
+        // A secret that cannot be decrypted: never send unsigned.
+        if let Some(err) = &d.secret_error {
+            let attempts = d.attempts + 1;
+            let next = now + dur(backoff(attempts));
+            let dead = gave_up(next);
+            if let Some(suppressed) = self.inner.log_throttle.admit() {
+                tracing::error!(
+                    target_id = %d.target_id,
+                    error = %err,
+                    suppressed,
+                    "notify target signing secret cannot be decrypted (key changed?); delivery \
+                     failed instead of sending it unsigned"
+                );
+            }
             return self
                 .inner
                 .store
                 .update_delivery(
                     &d.id,
                     &DeliveryUpdate {
-                        status: status::SUPPRESSED,
-                        attempts: d.attempts,
-                        next_attempt_at_ms: now.timestamp_millis(),
+                        status: if dead { status::DEAD } else { status::FAILED },
+                        attempts,
+                        next_attempt_at_ms: next.timestamp_millis(),
                         last_http_status: None,
-                        last_error: Some("deduplicated".into()),
+                        last_error: Some(
+                            "signing secret cannot be decrypted; not sent unsigned".into(),
+                        ),
                         delivered_at_ms: None,
                     },
                 )
                 .await;
         }
 
+        if self.suppress(&d, now) {
+            return self.mark_suppressed(&d, now, "deduplicated").await;
+        }
+        if self.rate_limited(&d, now) {
+            self.stat(|s| s.rate_limited += 1);
+            return self
+                .mark_suppressed(&d, now, "rate limited (folded into a digest)")
+                .await;
+        }
+
+        // Claim before sending: if this bookkeeping fails nothing is sent,
+        // and a failure after the send cannot make the row due right away.
+        if !self
+            .inner
+            .store
+            .claim_delivery(&d, now + dur(self.inner.opts.lease))
+            .await?
+        {
+            return Ok(());
+        }
         let res = self
             .post(
                 &d.target_url,
@@ -834,42 +1236,101 @@ impl Notifier {
             .await;
         let attempts = d.attempts + 1;
         let now = self.now();
-        let update = match res {
+        let (update, opened) = match res {
             Ok(code) if (200..300).contains(&code) => {
                 self.record_result(&d.target_id, true, now);
-                DeliveryUpdate {
-                    status: status::DELIVERED,
-                    attempts,
-                    next_attempt_at_ms: now.timestamp_millis(),
-                    last_http_status: Some(code as i64),
-                    last_error: None,
-                    delivered_at_ms: Some(now.timestamp_millis()),
-                }
+                (
+                    DeliveryUpdate {
+                        status: status::DELIVERED,
+                        attempts,
+                        next_attempt_at_ms: now.timestamp_millis(),
+                        last_http_status: Some(code as i64),
+                        last_error: None,
+                        delivered_at_ms: Some(now.timestamp_millis()),
+                    },
+                    None,
+                )
             }
             other => {
-                self.record_result(&d.target_id, false, now);
+                let opened = self.record_result(&d.target_id, false, now);
                 let (code, err) = match other {
                     Ok(code) => (Some(code as i64), format!("HTTP {code}")),
                     Err(e) => (None, e),
                 };
-                let created = shield_history::clock::from_ms(d.created_at_ms);
                 let next = now + dur(backoff(attempts));
-                let dead = next - created >= dur(self.inner.opts.give_up_after);
+                let dead = gave_up(next);
                 tracing::warn!(target_id = %d.target_id, event_id = %d.event_id, attempts, error = %err, dead, "webhook delivery failed");
-                DeliveryUpdate {
-                    status: if dead { status::DEAD } else { status::FAILED },
-                    attempts,
-                    next_attempt_at_ms: next.timestamp_millis(),
-                    last_http_status: code,
-                    last_error: Some(err),
-                    delivered_at_ms: None,
-                }
+                (
+                    DeliveryUpdate {
+                        status: if dead { status::DEAD } else { status::FAILED },
+                        attempts,
+                        next_attempt_at_ms: next.timestamp_millis(),
+                        last_http_status: code,
+                        last_error: Some(err),
+                        delivered_at_ms: None,
+                    },
+                    opened,
+                )
             }
         };
-        self.inner.store.update_delivery(&d.id, &update).await
+        self.inner.store.update_delivery(&d.id, &update).await?;
+        if let Some(until) = opened {
+            self.on_circuit_open(&d.target_id, now, until).await?;
+        }
+        Ok(())
     }
 
-    fn record_result(&self, target: &str, ok: bool, now: DateTime<Utc>) {
+    async fn mark_suppressed(
+        &self,
+        d: &DueDelivery,
+        now: DateTime<Utc>,
+        why: &str,
+    ) -> Result<(), HistoryError> {
+        self.inner
+            .store
+            .update_delivery(
+                &d.id,
+                &DeliveryUpdate {
+                    status: status::SUPPRESSED,
+                    attempts: d.attempts,
+                    next_attempt_at_ms: now.timestamp_millis(),
+                    last_http_status: None,
+                    last_error: Some(why.into()),
+                    delivered_at_ms: None,
+                },
+            )
+            .await
+    }
+
+    /// A target's circuit just opened: give up rows past the delivery
+    /// budget, then move the rest past the cooldown, one UPDATE each, so
+    /// the due query does not keep returning them.
+    async fn on_circuit_open(
+        &self,
+        target: &str,
+        now: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Result<(), HistoryError> {
+        let cutoff = now - dur(self.inner.opts.give_up_after);
+        let gave_up = self
+            .inner
+            .store
+            .give_up_target(
+                target,
+                cutoff,
+                "gave up: delivery budget exhausted while the target was unreachable",
+            )
+            .await?;
+        if gave_up > 0 {
+            self.stat(|s| s.given_up += gave_up);
+        }
+        let moved = self.inner.store.postpone_target(target, until).await?;
+        tracing::warn!(target_id = %target, postponed = moved, gave_up, "notify circuit open; deliveries postponed until it closes");
+        Ok(())
+    }
+
+    /// Records an attempt; returns the cooldown end when the circuit opened.
+    fn record_result(&self, target: &str, ok: bool, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
         let mut g = self
             .inner
             .breakers
@@ -878,13 +1339,16 @@ impl Notifier {
         let b = g.entry(target.to_string()).or_default();
         if ok {
             *b = Breaker::default();
-        } else {
-            b.failures += 1;
-            if b.failures >= self.inner.opts.breaker_threshold {
-                b.open_until = Some(now + dur(self.inner.opts.breaker_cooldown));
-                tracing::warn!(target_id = %target, failures = b.failures, "notify circuit opened");
-            }
+            return None;
         }
+        b.failures = b.failures.saturating_add(1);
+        if b.failures >= self.inner.opts.breaker_threshold {
+            let until = now + dur(self.inner.opts.breaker_cooldown);
+            b.open_until = Some(until);
+            tracing::warn!(target_id = %target, failures = b.failures, "notify circuit opened");
+            return Some(until);
+        }
+        None
     }
 
     /// True when this delivery falls into an open dedup window.
@@ -923,34 +1387,88 @@ impl Notifier {
         }
     }
 
-    /// Emits digests for closed dedup windows that suppressed something.
+    /// Per-target token bucket for first attempts of foldable events;
+    /// over-budget deliveries are counted into a digest per event type.
+    fn rate_limited(&self, d: &DueDelivery, now: DateTime<Utc>) -> bool {
+        let Some((per_sec, burst)) = self.inner.rate else {
+            return false;
+        };
+        if d.attempts > 0 || !dedupable(&d.event_type) {
+            return false;
+        }
+        {
+            let mut g = self.inner.buckets.lock().unwrap_or_else(|e| e.into_inner());
+            let b = g.entry(d.target_id.clone()).or_insert(Bucket {
+                tokens: burst,
+                last: now,
+            });
+            let elapsed = (now - b.last).num_milliseconds().max(0) as f64 / 1000.0;
+            b.tokens = (b.tokens + elapsed * per_sec).min(burst);
+            b.last = now;
+            if b.tokens >= 1.0 {
+                b.tokens -= 1.0;
+                return false;
+            }
+        }
+        let sev = d.severity.parse::<Severity>().unwrap_or_default();
+        let mut g = self
+            .inner
+            .overflow
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let w = g
+            .entry((d.target_id.clone(), d.event_type.clone()))
+            .or_insert(DedupWindow {
+                start: now,
+                severity: sev,
+                suppressed: 0,
+                samples: Vec::new(),
+            });
+        w.suppressed += 1;
+        w.severity = w.severity.max(sev);
+        if w.samples.len() < 10 {
+            w.samples.push(d.event_id.clone());
+        }
+        true
+    }
+
+    /// Emits digests for closed dedup and rate-limit windows that
+    /// suppressed something.
     fn flush_digests(&self) {
         let now = self.now();
-        let window = self.inner.dedup_window;
-        let closed: Vec<((String, String), DedupWindow)> = {
-            let mut g = self.inner.dedup.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<DigestRecord> = Vec::new();
+        let mut take = |map: &Mutex<HashMap<(String, String), DedupWindow>>,
+                        window: chrono::Duration,
+                        key: &dyn Fn(&str) -> String| {
+            let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
             let keys: Vec<_> = g
                 .iter()
                 .filter(|(_, w)| now - w.start >= window)
                 .map(|(k, _)| k.clone())
                 .collect();
-            keys.into_iter()
-                .filter_map(|k| g.remove(&k).map(|w| (k, w)))
-                .collect()
-        };
-        for ((target_id, dedup_key), w) in closed {
-            if w.suppressed == 0 {
-                continue;
+            for k in keys {
+                let Some(w) = g.remove(&k) else { continue };
+                if w.suppressed == 0 {
+                    continue;
+                }
+                out.push(DigestRecord {
+                    target_id: k.0,
+                    severity: w.severity,
+                    dedup_key: key(&k.1),
+                    suppressed: w.suppressed,
+                    window_start: w.start,
+                    window_end: w.start + window,
+                    sample_event_ids: w.samples,
+                });
             }
-            let rec = DigestRecord {
-                target_id,
-                severity: w.severity,
-                dedup_key,
-                suppressed: w.suppressed,
-                window_start: w.start,
-                window_end: w.start + window,
-                sample_event_ids: w.samples,
-            };
+        };
+        take(&self.inner.dedup, self.inner.dedup_window, &|k| {
+            k.to_string()
+        });
+        take(&self.inner.overflow, self.inner.overflow_window, &|t| {
+            format!("rate_limit|{t}")
+        });
+        for rec in out {
             if let Err(e) = self.inner.history.record_digest(rec) {
                 tracing::error!(error = %e, "failed to queue digest");
             }
@@ -986,7 +1504,8 @@ impl Notifier {
     }
 
     /// Sends a synthetic `system.test` event straight to a target (not via
-    /// the outbox) — `POST /admin/notify/targets/{id}/test`.
+    /// the outbox) — `POST /admin/notify/targets/{id}/test`. A signing
+    /// secret that cannot be decrypted is an error (never sent unsigned).
     pub async fn send_test(&self, target: &NotifyTargetRow) -> Result<TestResult, HistoryError> {
         let secret = self.inner.store.target_secret(target)?;
         let id = format!("evt_test_{}", uuid::Uuid::now_v7().simple());
@@ -997,19 +1516,84 @@ impl Notifier {
         ))
     }
 
-    async fn run(self, mut stop: tokio::sync::watch::Receiver<bool>) {
+    /// Worker loop: dispatches one lane per target with due deliveries
+    /// (busy targets and open circuits excluded), without waiting for slow
+    /// lanes; sleeps on back-off after bookkeeping failures; never spins.
+    async fn run(self, mut stop: tokio::sync::watch::Receiver<bool>) -> Result<(), String> {
+        let mut lanes = tokio::task::JoinSet::new();
         loop {
-            match self.process_due().await {
-                Ok(n) if n >= self.inner.opts.batch_size as usize => continue,
-                Ok(_) => {}
-                Err(e) => tracing::error!(error = %e, "notify worker poll failed"),
+            if *stop.borrow() {
+                break;
+            }
+            if let Some(wait) = self.backoff_remaining() {
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = stop.changed() => break,
+                }
+                continue;
+            }
+            if self.housekeeping().await {
+                let now = self.now();
+                let mut exclude = self.open_targets(now);
+                exclude.extend(
+                    self.inner
+                        .busy
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .cloned(),
+                );
+                let room = self
+                    .inner
+                    .opts
+                    .max_concurrent_targets
+                    .max(1)
+                    .saturating_sub(lanes.len());
+                if room > 0 {
+                    match self
+                        .inner
+                        .store
+                        .due_targets(now, &exclude, room as u32)
+                        .await
+                    {
+                        Ok(targets) => {
+                            for t in targets {
+                                if let Some(guard) = self.mark_busy(&t) {
+                                    let me = self.clone();
+                                    lanes.spawn(async move { me.lane(guard).await });
+                                }
+                            }
+                        }
+                        Err(e) => self.bookkeeping_failed(&e),
+                    }
+                }
             }
             tokio::select! {
                 _ = self.inner.store.wait_for_deliveries() => {}
                 _ = tokio::time::sleep(self.inner.opts.poll_interval) => {}
-                _ = stop.changed() => return,
+                Some(r) = lanes.join_next(), if !lanes.is_empty() => {
+                    if let Err(e) = r {
+                        if e.is_panic() {
+                            tracing::error!(error = %e, "notify lane panicked");
+                        }
+                    }
+                }
+                _ = stop.changed() => break,
             }
         }
+        // Let in-flight sends finish briefly; leased rows retry after the lease.
+        let grace = tokio::time::sleep(Duration::from_secs(3));
+        tokio::pin!(grace);
+        while !lanes.is_empty() {
+            tokio::select! {
+                _ = lanes.join_next() => {}
+                _ = &mut grace => {
+                    lanes.abort_all();
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1017,6 +1601,7 @@ impl Notifier {
 pub struct NotifyHandle {
     notifier: Notifier,
     stop: tokio::sync::watch::Sender<bool>,
+    supervisor_stop: tokio::sync::watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
@@ -1027,7 +1612,14 @@ impl NotifyHandle {
 
     pub async fn shutdown(self) {
         let _ = self.stop.send(true);
-        let _ = self.task.await;
+        let mut task = self.task;
+        if tokio::time::timeout(Duration::from_secs(4), &mut task)
+            .await
+            .is_err()
+        {
+            let _ = self.supervisor_stop.send(true);
+            let _ = task.await;
+        }
     }
 }
 
@@ -1049,50 +1641,82 @@ pub async fn spawn(
 }
 
 /// [`spawn`] with explicit options.
+///
+/// Never fails because of a target: a config target whose URL or resolved
+/// address the SSRF policy refuses is disabled (ERROR log, `system.degraded`
+/// event with the remedy), and storing the config targets is best effort.
 pub async fn spawn_with(
     cfg: &NotifyConfig,
     history: Arc<HistorySink>,
     opts: NotifyOptions,
 ) -> Result<NotifyHandle, HistoryError> {
+    let store = history.store().clone();
+    if let Err(e) = store.sync_config_targets(&cfg.targets).await {
+        history.report_degraded(
+            "notify_targets_sync",
+            &format!(
+                "cannot store notify.targets in the history database ({e}); targets already \
+                 stored keep working, new or changed ones apply once the database is writable \
+                 and Shield restarts"
+            ),
+            Severity::High,
+        );
+    }
+    let notifier = Notifier::new(cfg, history.clone(), opts)?;
     // Config targets get the same SSRF policy as runtime-added ones. A name
     // that does not resolve yet is only a warning (send-time checks still
-    // apply); one that resolves to a disallowed address is fatal.
+    // apply); one that resolves to a refused address disables the target.
     // DNS checks share one startup budget so unreachable resolvers cannot
     // stall startup; a target not vetted in time is checked at send time.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    let policy = notifier.url_policy().clone();
+    let lookup = notifier.inner.opts.lookup.clone();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     for t in &cfg.targets {
-        if let Err(e) = validate_target_url(&t.url, &opts.url_policy) {
-            return Err(HistoryError::Config(format!(
-                "notify target {:?}: {e}",
-                t.url
-            )));
-        }
-        let vetted = tokio::time::timeout_at(
-            deadline,
-            vet_target_url(&t.url, &opts.url_policy, opts.lookup.as_ref()),
-        )
-        .await
-        .unwrap_or_else(|_| Err(VetError::Unresolved("startup DNS check timed out".into())));
+        let vetted = match validate_target_url(&t.url, &policy) {
+            Err(e) => Err(VetError::Rejected(e)),
+            Ok(()) => {
+                tokio::time::timeout_at(deadline, vet_target_url(&t.url, &policy, lookup.as_ref()))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(VetError::Unresolved("startup DNS check timed out".into()))
+                    })
+            }
+        };
         match vetted {
             Ok(()) => {}
             Err(VetError::Unresolved(e)) => {
-                tracing::warn!(url = %t.url, error = %e, "notify target does not resolve at startup");
+                tracing::warn!(host = %host_of(&t.url), error = %e, "notify target does not resolve at startup");
             }
             Err(VetError::Rejected(e)) => {
-                return Err(HistoryError::Config(format!(
-                    "notify target {:?}: {e}",
-                    t.url
-                )));
+                let id = shield_history::config_target_id(&t.url);
+                let reason = format!(
+                    "notify target {id} ({}) disabled: {e}. To use an internal webhook \
+                     receiver, add its network to notify.allowed_nets (or \
+                     SHIELD_NOTIFY_ALLOWED_NETS) and restart; loopback, link-local and cloud \
+                     metadata addresses stay refused",
+                    host_of(&t.url)
+                );
+                store.disable_target(&id, &e);
+                history.report_degraded(&format!("notify_target:{id}"), &reason, Severity::High);
             }
         }
     }
-    history.store().sync_config_targets(&cfg.targets).await?;
-    let notifier = Notifier::new(cfg, history, opts)?;
+    history.targets_ready();
     let (stop, rx) = tokio::sync::watch::channel(false);
-    let task = tokio::spawn(notifier.clone().run(rx));
+    let (supervisor_stop, supervisor_rx) = tokio::sync::watch::channel(false);
+    let task = {
+        let n = notifier.clone();
+        shield_history::supervise(
+            "notify_worker",
+            history.health().clone(),
+            supervisor_rx,
+            move || n.clone().run(rx.clone()),
+        )
+    };
     Ok(NotifyHandle {
         notifier,
         stop,
+        supervisor_stop,
         task,
     })
 }

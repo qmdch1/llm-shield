@@ -97,6 +97,7 @@ fn notify_cfg(targets: Vec<NotifyTarget>, dedup: u64) -> NotifyConfig {
         node: Some("n1".into()),
         targets,
         admin_base_url: None,
+        ..Default::default()
     }
 }
 
@@ -454,12 +455,52 @@ async fn hostname_resolving_to_loopback_is_rejected_at_send_time() {
         matches!(&err, VetError::Rejected(m) if m.contains("127.0.0.1")),
         "{err}"
     );
+    // Startup never fails because of a target: it is disabled instead,
+    // with a degraded event naming the remedy.
     let cfg = notify_cfg(vec![target(&named, None, &[])], 0);
+    let h = shield_notify::spawn_with(&cfg, e.sink.clone(), strict.clone())
+        .await
+        .unwrap();
+    h.shutdown().await;
+    let t = e.sink.store().targets()[0].clone();
     assert!(
-        shield_notify::spawn_with(&cfg, e.sink.clone(), strict.clone())
-            .await
-            .is_err()
+        t.disabled_reason.as_deref().unwrap().contains("127.0.0.1"),
+        "{t:?}"
     );
+    e.sink.flush().await.unwrap();
+    let degraded = e
+        .sink
+        .store()
+        .list_events(&shield_history::EventFilter {
+            kind: Some("system.degraded".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let summary = degraded.items[0].row.summary.clone().unwrap();
+    assert!(summary.contains("notify.allowed_nets"), "{summary}");
+    assert!(
+        !summary.contains("/hook"),
+        "no URL path in alerts: {summary}"
+    );
+    // A disabled target gets no deliveries.
+    e.sink
+        .publish(&event(EventKind::InboundBlocked, "k0", Category::Jailbreak))
+        .await;
+    e.sink.flush().await.unwrap();
+    assert!(status_of(&e).await.is_empty());
+    // An admin update re-enables it.
+    e.sink
+        .store()
+        .update_target(
+            &t.id,
+            &shield_history::TargetPatch {
+                enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
 
     // Send time: even if the target got into the DB, nothing is sent.
     let n = setup(&e, vec![target(&named, None, &[])], 0, strict.clone()).await;
