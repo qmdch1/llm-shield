@@ -20,7 +20,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use shield_config::RiskConfig;
@@ -40,8 +41,8 @@ const SHINGLE: usize = 4;
 const MIN_SHINGLES: usize = 12;
 /// Only the first this many folded characters are sketched.
 const MAX_SKETCH_CHARS: usize = 32 * 1024;
-/// Entry shards (lock striping).
-const SHARDS: usize = 16;
+/// Entry shards (lock striping; principals are spread by a keyed hash).
+const SHARDS: usize = 64;
 /// Scores below this are treated as zero (the entry can be dropped).
 const NEGLIGIBLE: f64 = 0.01;
 const EMPTY: u16 = u16::MAX;
@@ -135,13 +136,63 @@ impl Entry {
     }
 }
 
+/// One lock stripe. `len` mirrors the map's size (written under the lock
+/// whenever a guard is released) so lookups of absent principals in an
+/// empty shard need no lock.
+#[derive(Default)]
+struct Shard {
+    map: Mutex<HashMap<String, Entry>>,
+    len: AtomicUsize,
+}
+
+impl Shard {
+    fn lock(&self) -> ShardGuard<'_> {
+        ShardGuard {
+            map: self.map.lock().unwrap_or_else(|e| e.into_inner()),
+            len: &self.len,
+        }
+    }
+
+    /// No entries. Racing a concurrent insert is equivalent to running
+    /// just before it (the lookup would have missed under the lock too).
+    fn is_empty(&self) -> bool {
+        self.len.load(Ordering::Acquire) == 0
+    }
+}
+
+/// Locked shard map; publishes the map size on release.
+struct ShardGuard<'a> {
+    map: MutexGuard<'a, HashMap<String, Entry>>,
+    len: &'a AtomicUsize,
+}
+
+impl std::ops::Deref for ShardGuard<'_> {
+    type Target = HashMap<String, Entry>;
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl std::ops::DerefMut for ShardGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.map
+    }
+}
+
+impl Drop for ShardGuard<'_> {
+    fn drop(&mut self) {
+        // Still holding the lock: stores are ordered with the map writes.
+        self.len.store(self.map.len(), Ordering::Release);
+    }
+}
+
 pub(crate) struct RiskTracker {
     cfg: RiskConfig,
     /// Shard selection.
     hasher: RandomState,
     /// Shingle hash key (random per process).
     seed: u64,
-    shards: Vec<Mutex<HashMap<String, Entry>>>,
+    shards: Vec<Shard>,
     shard_cap: usize,
 }
 
@@ -152,7 +203,7 @@ impl RiskTracker {
             cfg: cfg.clone(),
             hasher: RandomState::new(),
             seed: rand::random(),
-            shards: (0..n).map(|_| Mutex::new(HashMap::new())).collect(),
+            shards: (0..n).map(|_| Shard::default()).collect(),
             shard_cap: (cfg.max_principals / n).max(1),
         }
     }
@@ -174,7 +225,7 @@ impl RiskTracker {
         f64::from(self.cfg.block_threshold)
     }
 
-    fn shard(&self, principal: &str) -> &Mutex<HashMap<String, Entry>> {
+    fn shard(&self, principal: &str) -> &Shard {
         let i = (self.hasher.hash_one(principal) as usize) % self.shards.len();
         &self.shards[i]
     }
@@ -198,10 +249,13 @@ impl RiskTracker {
         if !self.cfg.enabled {
             return out;
         }
-        let mut map = self
-            .shard(principal)
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let shard = self.shard(principal);
+        // Benign traffic never creates entries: skip the lock when the
+        // shard is empty (the common case on every request).
+        if shard.is_empty() {
+            return out;
+        }
+        let mut map = shard.lock();
         let Some(e) = map.get_mut(principal) else {
             return out;
         };
@@ -266,10 +320,7 @@ impl RiskTracker {
     }
 
     fn with_entry<R>(&self, principal: &str, now: Instant, f: impl FnOnce(&mut Entry) -> R) -> R {
-        let mut map = self
-            .shard(principal)
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut map = self.shard(principal).lock();
         if !map.contains_key(principal) && map.len() >= self.shard_cap {
             self.evict(&mut map, now);
         }
@@ -312,7 +363,7 @@ impl RiskTracker {
         let now = Instant::now();
         let (window, threshold) = (self.cfg.window.0, self.threshold());
         for shard in &self.shards {
-            let mut map = shard.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = shard.lock();
             map.retain(|_, e| {
                 e.refresh(now, window, threshold);
                 !e.is_idle()
@@ -322,7 +373,7 @@ impl RiskTracker {
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.shards.iter().map(|s| s.lock().unwrap().len()).sum()
+        self.shards.iter().map(|s| s.lock().len()).sum()
     }
 }
 
@@ -519,7 +570,7 @@ mod tests {
             t.record_blocked_at("key:a", t.sketch(ATTACK), now + Duration::from_secs(i));
         }
         {
-            let map = t.shard("key:a").lock().unwrap();
+            let map = t.shard("key:a").lock();
             assert_eq!(map["key:a"].blocked.len(), 4);
         }
         for i in 0..10_000u64 {
@@ -528,8 +579,29 @@ mod tests {
         assert!(t.len() <= 32, "{}", t.len());
         // Recently seen principals survive eviction.
         let last = format!("ip:{}", 9_999);
-        let map = t.shard(&last).lock().unwrap();
+        let map = t.shard(&last).lock();
         assert!(map.contains_key(&last));
+    }
+
+    #[test]
+    fn empty_shard_fast_path_tracks_the_map() {
+        let t = tracker(&cfg());
+        let now = Instant::now();
+        assert!(t.shard("key:a").is_empty());
+        t.record_blocked_at("key:a", t.sketch(ATTACK), now);
+        assert!(!t.shard("key:a").is_empty());
+        let a = t.assess_at("key:a", t.sketch(ATTACK).as_ref(), now);
+        assert_eq!(a.oracle_matches, None, "one block is below min matches");
+        // The sketch expires; the lookup drops the idle entry and the
+        // shard is lock-free again.
+        t.assess_at("key:a", None, now + Duration::from_secs(31 * 60));
+        assert!(t.shard("key:a").is_empty());
+        assert_eq!(t.len(), 0);
+        // Eviction and housekeeping keep the mirror in sync too.
+        t.record_alert_at("key:b", 0.5, now);
+        assert!(!t.shard("key:b").is_empty());
+        t.assess_at("key:b", None, now + Duration::from_secs(3 * 3600));
+        assert!(t.shard("key:b").is_empty());
     }
 
     #[test]

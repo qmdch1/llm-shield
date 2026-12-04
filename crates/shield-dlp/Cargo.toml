@@ -21,7 +21,7 @@ tracing = "0.1"
 
 [dev-dependencies]
 proptest = "1"
-uuid = "1.10"
+uuid.workspace = true
 shield-proxy = { path = "../shield-proxy" }
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
