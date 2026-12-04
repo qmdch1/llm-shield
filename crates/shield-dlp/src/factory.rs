@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use shield_config::{DlpAction, ResponseDlpConfig};
+use shield_config::{DangerousCodeConfig, DlpAction, ResponseDlpConfig};
 use shield_core::{
     InspectCtx, InspectOutcome, InspectorChain, Registry, ResponseInspector,
     ResponseInspectorFactory,
@@ -13,7 +13,7 @@ use crate::canary::{self, CanarySet};
 use crate::exfil::{self, Allowlist};
 use crate::pii::{self, Kind, PiiMask};
 use crate::secrets::HighEntropy;
-use crate::{ctrl, leak, sanitize, secrets, smuggle};
+use crate::{code, ctrl, leak, sanitize, secrets, smuggle};
 
 /// Settings that have no counterpart in `response_dlp` yet.
 #[derive(Debug, Clone)]
@@ -26,6 +26,9 @@ pub struct DlpOptions {
     pub ctrl_raw: DlpAction,
     /// Textual escaped forms (`\u001b`, `\x1b[`, `\033[`, `\e[`); `None` = off.
     pub ctrl_text: Option<DlpAction>,
+    /// Dangerous code fragments (shell, SQL, path traversal, template
+    /// injection, CSV formulas), one action per category (D96, code part).
+    pub code: DangerousCodeConfig,
     /// `<script>`, `on*=` handlers, `javascript:` URLs.
     pub sanitize: Option<DlpAction>,
     /// System prompt overlap.
@@ -49,6 +52,7 @@ impl Default for DlpOptions {
             smuggle_invisible: Some(DlpAction::Redact),
             ctrl_raw: DlpAction::Redact,
             ctrl_text: Some(DlpAction::Alert),
+            code: DangerousCodeConfig::default(),
             sanitize: Some(DlpAction::Redact),
             leak: Some(DlpAction::Redact),
             leak_min_chars: 48,
@@ -61,7 +65,7 @@ impl Default for DlpOptions {
 
 impl DlpOptions {
     /// Defaults plus the options `response_dlp` exposes (`pii_mask`,
-    /// `terminal_control`).
+    /// `terminal_control`, `dangerous_code`).
     pub fn from_config(cfg: &ResponseDlpConfig) -> Self {
         Self {
             pii_mask: match cfg.pii_mask {
@@ -70,6 +74,7 @@ impl DlpOptions {
             },
             ctrl_raw: cfg.terminal_control.raw,
             ctrl_text: cfg.terminal_control.escaped_text,
+            code: cfg.dangerous_code,
             ..Self::default()
         }
     }
@@ -100,6 +105,9 @@ impl DlpFactory {
         factories.push(Box::new(ctrl::factory(opts.ctrl_raw, opts.ctrl_text, hb)));
         if let Some(a) = opts.sanitize {
             factories.push(Box::new(sanitize::factory(a, hb)));
+        }
+        if let Some(f) = code::factory(opts.code, hb) {
+            factories.push(Box::new(f));
         }
         if let Some(c) = &cfg.canary {
             let set = Arc::new(CanarySet::from_file(&c.tokens_file)?);
