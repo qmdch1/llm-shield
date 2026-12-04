@@ -782,18 +782,59 @@ pub fn render_config(spec: &ConfigSpec<'_>) -> String {
     y
 }
 
-fn render_unit(config: &Path, data_dir: &Path) -> String {
-    let exe = std::env::current_exe()
+/// Directories the shipped unit hides from the service: `ProtectHome=yes`
+/// (/home, /root, /run/user) and `PrivateTmp=yes` (/tmp, /var/tmp, each
+/// replaced by an empty private directory).
+const UNIT_HIDDEN_DIRS: &[&str] = &["/home", "/root", "/run/user", "/tmp", "/var/tmp"];
+
+/// The hidden directory `p` is in, if any.
+fn hidden_from_unit(p: &Path) -> Option<&'static str> {
+    UNIT_HIDDEN_DIRS.iter().copied().find(|d| p.starts_with(d))
+}
+
+/// The running binary for `ExecStart` (symlinks resolved, so a link in
+/// /usr/local/bin to a binary in a home directory is caught too).
+fn unit_exe() -> PathBuf {
+    std::env::current_exe()
         .ok()
+        .and_then(|p| p.canonicalize().ok().or(Some(p)))
         .filter(|p| p.is_absolute())
-        .map_or_else(
-            || "/usr/local/bin/shield".to_string(),
-            |p| p.to_string_lossy().into_owned(),
+        .unwrap_or_else(|| PathBuf::from("/usr/local/bin/shield"))
+}
+
+/// The systemd unit for `exe`, `config` and `data_dir`. Refuses paths the
+/// unit's sandbox hides: the service would fail with 203/EXEC (binary),
+/// or could not read its config / write its data directory. Copying the
+/// binary somewhere else silently is not done (it could replace another
+/// installed version); the error says how to install it.
+fn render_unit(exe: &Path, config: &Path, data_dir: &Path) -> anyhow::Result<String> {
+    if let Some(dir) = hidden_from_unit(exe) {
+        bail!(
+            "--systemd: the shield binary is {} (under {dir}), which the unit's \
+             ProtectHome=yes / PrivateTmp=yes hide from the service (it would fail with \
+             203/EXEC). Install it first, as root: install -m 0755 {} /usr/local/bin/shield \
+             (or use install.sh), then run /usr/local/bin/shield init --systemd",
+            exe.display(),
+            exe.display()
         );
-    UNIT_TEMPLATE
-        .replace("/usr/local/bin/shield", &exe)
+    }
+    for (what, p, fix) in [
+        ("config file", config, "--out /etc/shield/shield.yaml"),
+        ("data directory", data_dir, "--data-dir /var/lib/shield"),
+    ] {
+        if let Some(dir) = hidden_from_unit(p) {
+            bail!(
+                "--systemd: the {what} {} is under {dir}, which the unit's ProtectHome=yes / \
+                 PrivateTmp=yes hide from the service; run as root with {fix} (the defaults \
+                 as root)",
+                p.display()
+            );
+        }
+    }
+    Ok(UNIT_TEMPLATE
+        .replace("/usr/local/bin/shield", &exe.to_string_lossy())
         .replace("/etc/shield/shield.yaml", &config.to_string_lossy())
-        .replace("/var/lib/shield", &data_dir.to_string_lossy())
+        .replace("/var/lib/shield", &data_dir.to_string_lossy()))
 }
 
 // ----------------------------------------------------------------------- run
@@ -898,7 +939,8 @@ pub fn run(args: InitArgs) -> anyhow::Result<()> {
     // 4. systemd unit text
     let unit = args
         .systemd
-        .then(|| render_unit(&plan.config_path, &plan.data_dir));
+        .then(|| render_unit(&unit_exe(), &plan.config_path, &plan.data_dir))
+        .transpose()?;
 
     // 5. client-facing endpoints
     let scheme = if args.tls_cert.is_some() {
@@ -1086,6 +1128,52 @@ pub fn run(args: InitArgs) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn systemd_unit_refuses_paths_the_sandbox_hides() {
+        let ok = |exe: &str| {
+            render_unit(
+                Path::new(exe),
+                Path::new("/etc/shield/shield.yaml"),
+                Path::new("/var/lib/shield"),
+            )
+        };
+        let unit = ok("/usr/local/bin/shield").unwrap();
+        assert!(unit.contains("ExecStart=/usr/local/bin/shield --config /etc/shield/shield.yaml"));
+        let unit = ok("/opt/shield/bin/shield").unwrap();
+        assert!(unit.contains("ExecStart=/opt/shield/bin/shield "), "{unit}");
+        for hidden in [
+            "/home/alice/.local/bin/shield",
+            "/root/.cargo/bin/shield",
+            "/tmp/shield",
+            "/var/tmp/x/shield",
+            "/run/user/1000/shield",
+        ] {
+            let err = ok(hidden).unwrap_err().to_string();
+            assert!(
+                err.contains("203/EXEC") && err.contains("/usr/local/bin/shield"),
+                "{err}"
+            );
+        }
+        // "/homeland" is not "/home".
+        assert!(ok("/homeland/shield").is_ok());
+        let err = render_unit(
+            Path::new("/usr/local/bin/shield"),
+            Path::new("/home/alice/shield.yaml"),
+            Path::new("/var/lib/shield"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--out /etc/shield/shield.yaml"), "{err}");
+        let err = render_unit(
+            Path::new("/usr/local/bin/shield"),
+            Path::new("/etc/shield/shield.yaml"),
+            Path::new("/tmp/data"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--data-dir"), "{err}");
+    }
 
     #[test]
     fn base64url_matches_known_vectors() {
