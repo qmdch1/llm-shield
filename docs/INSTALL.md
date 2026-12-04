@@ -126,6 +126,17 @@ curl http://<HOST>:8443/v1/chat/completions \
 
 Tools that use environment variables: `OPENAI_BASE_URL=http://<HOST>:8443/v1`, `OPENAI_API_KEY=<KEY>`.
 
+**Browser frontends and DNS names.** Shield rejects (403) requests that a web page sends from a browser, so a malicious site cannot use the API through the user's browser (CSRF, DNS rebinding). This does not affect SDKs, curl or frontends that call Shield from their own server; most chat UIs (Open WebUI, LibreChat, ...) do that. If your frontend calls Shield **from the browser** (JavaScript in the page), list its origin:
+
+```yaml
+inbound:
+  http:
+    browser:
+      allowed_origins: ["https://chat.example.internal"]   # scheme://host[:port], no path
+```
+
+Browser requests are also checked against DNS rebinding. A browser that reaches Shield by IP address, `localhost`, a single-label name (`shield`, a Docker service name), the machine's host name or a DNS name in the TLS certificate is accepted. If browsers reach Shield through any other DNS name (for example `http://llm.corp.example:8443`), add that name to `allowed_hosts: ["llm.corp.example"]` (or `"*.corp.example"`). SDKs, curl and backend servers are not affected and may use any name. To try the checks out first, set `action: alert`, which records `shield.origin` events without blocking.
+
 ## 6. Upgrading
 
 - Binary: re-run `install.sh` (same options), then `systemctl restart shield`. The config and keys are kept (re-running `shield init` without `--force` refuses rather than overwriting).

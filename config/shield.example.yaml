@@ -79,6 +79,17 @@ inbound:
     body_read_timeout_s: 30      # slow POST
     http2_max_concurrent_streams: 64
     max_concurrent_requests: 1024
+    # Browser origin control + DNS-rebinding Host check (D106). Defaults shown.
+    # Requests without an Origin header (SDKs, curl, app backends) are unaffected.
+    # browser:
+    #   action: block                # block (403) | alert (record only) | off
+    #   allowed_origins: []          # exact scheme://host[:port], e.g. "https://chat.example.internal";
+    #                                # "null" allows Origin: null; "*" needs allow_any_origin: true
+    #   allow_any_origin: false
+    #   # Browser requests (Origin or Sec-Fetch-* present) only. Host / :authority accepted: IP literals, localhost, *.localhost, dotless names,
+    #   # this machine's host name, the TLS certificate's DNS names, plus:
+    #   allowed_hosts: []            # e.g. ["shield.corp.example", "*.llm.corp.example"]
+    #   allow_single_label_hosts: true   # "shield", Docker service names
   detector_timeout_ms: 200
   detectors:                     # keys other than enabled/weight are per-detector settings
     rules:      { enabled: true, weight: 1.0, files: ["rules/injection_ko.yaml", "rules/injection_en.yaml"] }

@@ -7,6 +7,9 @@
 //!    only continues to be proven), per-IP rate limit, mTLS identity
 //!    allowlist. Nothing before the rate limit emits more than one event
 //!    per address and rule per minute (OPS-1).
+//!    Browser origin control + DNS-rebinding Host check (D106, after the
+//!    per-IP rate limit; `/healthz` gets the Host check only); CORS
+//!    preflights from allowlisted origins are answered here.
 //! 3. per-client in-flight cap
 //! 4. path/method allowlist (probe events)
 //! 5. API key / JWT auth
@@ -22,6 +25,7 @@
 //! Every response gets `Cache-Control: no-store` and `Vary` (D105).
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
@@ -39,6 +43,7 @@ use uuid::Uuid;
 use crate::auth::AuthOutcome;
 use crate::client_ip::resolve_source;
 use crate::error::ApiError;
+use crate::origin::{BrowserGuard, Rejection};
 
 use crate::pipeline::{inbound_text_only, run_inbound};
 use crate::quota::{Reservation, StreamMeter};
@@ -68,6 +73,9 @@ const AGGREGATED_RULES: &[&str] = &[
     "admin_endpoint_probe",
     "method_not_allowed",
     "auth_failure",
+    crate::origin::RULE_CROSS_SITE,
+    crate::origin::RULE_NULL,
+    crate::origin::RULE_HOST,
 ];
 
 /// Connection metadata inserted by the server for every request.
@@ -79,7 +87,15 @@ pub struct ConnInfo {
 
 pub async fn handle(State(state): State<AppState>, req: Request) -> Response {
     let request_id = Uuid::now_v7();
-    let mut resp = match handle_inner(&state, request_id, req).await {
+    // Compiled once by `serve`; built on the fly when the router is used
+    // without it.
+    let guard = req
+        .extensions()
+        .get::<Arc<BrowserGuard>>()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(BrowserGuard::from_config(state.config())));
+    let cors = guard.cors_origin(req.headers());
+    let mut resp = match handle_inner(&state, request_id, &guard, req).await {
         Ok(r) => r,
         Err(e) => e.into_response(),
     };
@@ -90,8 +106,11 @@ pub async fn handle(State(state): State<AppState>, req: Request) -> Response {
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(
         header::VARY,
-        HeaderValue::from_static("Authorization, X-Shield-User"),
+        HeaderValue::from_static("Authorization, X-Shield-User, Origin"),
     );
+    if let Some(origin) = cors {
+        crate::origin::apply_cors(h, origin);
+    }
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -138,11 +157,55 @@ impl Ctx<'_> {
         reason: &str,
         violation: bool,
     ) {
+        self.transport_event_full(
+            DETECTOR, category, rule_id, severity, reason, None, violation, false,
+        )
+        .await;
+    }
+
+    /// Origin / Host rejection (D106). Never a block-list strike: the
+    /// client address is the victim's browser, not the attacker. `shadow`
+    /// in `action: alert` (recorded, not enforced).
+    async fn origin_event(&self, rej: &Rejection, shadow: bool) {
+        let (category, reason) = match rej.rule {
+            crate::origin::RULE_HOST => ("dns_rebinding", "host not allowed (dns rebinding)"),
+            crate::origin::RULE_NULL => ("cross_origin", "null origin not allowed"),
+            _ => ("cross_origin", "cross-site browser request"),
+        };
+        self.transport_event_full(
+            crate::origin::DETECTOR,
+            Category::Other(category.into()),
+            rej.rule,
+            Severity::Medium,
+            reason,
+            Some(&rej.evidence),
+            false,
+            shadow,
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn transport_event_full(
+        &self,
+        detector: &'static str,
+        category: Category,
+        rule_id: &'static str,
+        severity: Severity,
+        reason: &str,
+        detail: Option<&str>,
+        violation: bool,
+        shadow: bool,
+    ) {
         let gated = AGGREGATED_RULES.contains(&rule_id);
         let admitted = if gated { self.gate(rule_id) } else { Some(0) };
-        let mut finding = Finding::deterministic(DETECTOR, rule_id, category)
+        let evidence = match detail {
+            Some(d) => format!("{} {d}", truncate_path(&self.path)),
+            None => truncate_path(&self.path),
+        };
+        let mut finding = Finding::deterministic(detector, rule_id, category)
             .with_stage(Stage::Transport)
-            .with_evidence(truncate_path(&self.path));
+            .with_evidence(evidence.clone());
         let block = if violation {
             self.record_violation(Stage::Transport, vec![finding.clone()], true)
                 .await
@@ -154,10 +217,8 @@ impl Ctx<'_> {
         }
         let suppressed = admitted.unwrap_or(0);
         let reason = if suppressed > 0 {
-            finding = finding.with_evidence(format!(
-                "{} (+{suppressed} similar suppressed)",
-                truncate_path(&self.path)
-            ));
+            finding =
+                finding.with_evidence(format!("{evidence} (+{suppressed} similar suppressed)"));
             format!("{reason} (+{suppressed} similar suppressed)")
         } else {
             reason.to_string()
@@ -173,6 +234,7 @@ impl Ctx<'_> {
             .with_severity(severity)
             .with_findings(vec![finding])
             .with_reason(reason)
+            .with_shadow(shadow)
             .with_block(block.clone());
         self.state.registry().publish(&ev).await;
         self.publish_quarantine(block).await;
@@ -228,15 +290,32 @@ fn truncate_path(p: &str) -> String {
     p.chars().take(120).collect()
 }
 
+fn origin_rejected() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "invalid_request_error",
+        "origin_not_allowed",
+        "Browser requests from this origin or host are not allowed.",
+    )
+}
+
 async fn handle_inner(
     state: &AppState,
     request_id: Uuid,
+    guard: &BrowserGuard,
     req: Request,
 ) -> Result<Response, ApiError> {
     // 0. Liveness: answered before anything that can emit an event or
     // touch per-client state, so container health checks (from loopback,
     // whatever `ip_allow` says) never create noise.
     if req.uri().path() == HEALTH_PATH && matches!(*req.method(), Method::GET | Method::HEAD) {
+        // Host check only (no Origin check, no event): a rebound name must
+        // not even learn that a shield answers here.
+        if guard.action == InboundAction::Block
+            && guard.check_host(req.uri(), req.headers()).is_err()
+        {
+            return Err(origin_rejected());
+        }
         return Ok((
             [(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"))],
             "ok\n",
@@ -311,6 +390,34 @@ async fn handle_inner(
         )
         .await;
         return Err(ApiError::rate_limited(retry));
+    }
+
+    // Browser origin control and DNS-rebinding Host check (D106). After
+    // the per-IP rate limit; events are aggregated per address and rule.
+    if guard.enabled() {
+        let alert = guard.action == InboundAction::Alert;
+        let verdict = guard
+            .check_host(req.uri(), req.headers())
+            .and_then(|()| guard.check_origin(req.headers()));
+        let cors = match verdict {
+            Ok(origin) => origin,
+            Err(rej) => {
+                cx.origin_event(&rej, alert).await;
+                if !alert {
+                    return Err(origin_rejected());
+                }
+                None
+            }
+        };
+        // CORS preflight (carries no credentials): answered before auth
+        // for the served API paths. Without an allowlisted origin (alert
+        // mode) the answer has no CORS headers, so the browser fails it.
+        if crate::origin::is_preflight(&method, req.headers())
+            && Endpoint::from_path(&path).is_some()
+            && cfg.inbound.allowed_paths.contains(&path)
+        {
+            return Ok(guard.preflight_response(cors));
+        }
     }
 
     // mTLS identity allowlist (D2). The certificate chain was verified in
