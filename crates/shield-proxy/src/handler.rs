@@ -1632,26 +1632,59 @@ fn sanitized_client_error(status: u16, code: Option<&str>) -> ApiError {
     }
 }
 
+/// Why an upstream response failed the `x-request-id` echo check (D81).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EchoFailure {
+    /// An `x-request-id` that is not ours: cross-wired or spoofed.
+    Mismatch,
+    /// No `x-request-id` although `upstream.require_request_id_echo` is set.
+    Missing,
+}
+
 /// D81: an upstream that echoes `x-request-id` must echo ours (a mismatch
-/// means a cross-wired or spoofed response). With `require`
-/// (`upstream.require_request_id_echo`) a response without the header
-/// fails the same way (502, before the status check, on every forwarded
-/// path, streaming or not).
-fn check_request_id(headers: &HeaderMap, request_id: Uuid, require: bool) -> Result<(), ApiError> {
+/// means a cross-wired or spoofed response), whatever the status. With
+/// `require` (`upstream.require_request_id_echo`) a successful (2xx)
+/// response without the header fails too. A non-2xx response without it is
+/// accepted: its body is replaced by a sanitized error anyway, and many
+/// servers emit error replies from a layer that does not echo headers.
+/// Shared by the request path and the integrity probe.
+pub(crate) fn request_id_echo(
+    headers: &HeaderMap,
+    request_id: Uuid,
+    require: bool,
+    success: bool,
+) -> Result<(), EchoFailure> {
     match headers.get("x-request-id") {
         Some(v) => {
             let mut buf = Uuid::encode_buffer();
             if v.as_bytes() != request_id.hyphenated().encode_lower(&mut buf).as_bytes() {
-                tracing::warn!(%request_id, "upstream x-request-id mismatch");
-                return Err(ApiError::upstream(StatusCode::BAD_GATEWAY));
+                return Err(EchoFailure::Mismatch);
             }
             Ok(())
         }
-        None if require => {
+        None if require && success => Err(EchoFailure::Missing),
+        None => Ok(()),
+    }
+}
+
+/// [`request_id_echo`] for a proxied request: a failure is a 502 (before
+/// the status check, on every forwarded path, streaming or not).
+fn check_request_id(
+    headers: &HeaderMap,
+    status: reqwest::StatusCode,
+    request_id: Uuid,
+    require: bool,
+) -> Result<(), ApiError> {
+    match request_id_echo(headers, request_id, require, status.is_success()) {
+        Ok(()) => Ok(()),
+        Err(EchoFailure::Mismatch) => {
+            tracing::warn!(%request_id, "upstream x-request-id mismatch");
+            Err(ApiError::upstream(StatusCode::BAD_GATEWAY))
+        }
+        Err(EchoFailure::Missing) => {
             tracing::warn!(%request_id, "upstream x-request-id missing (require_request_id_echo)");
             Err(ApiError::upstream(StatusCode::BAD_GATEWAY))
         }
-        None => Ok(()),
     }
 }
 
@@ -1694,6 +1727,7 @@ async fn forward_models(
         .map_err(|e| map_send_error(&e))?;
     check_request_id(
         resp.headers(),
+        resp.status(),
         request_id,
         state.config().upstream.require_request_id_echo,
     )?;
@@ -1755,6 +1789,7 @@ async fn forward_generation(
     };
     if let Err(e) = check_request_id(
         resp.headers(),
+        resp.status(),
         ctx.request_id,
         state.config().upstream.require_request_id_echo,
     ) {
@@ -1861,7 +1896,8 @@ mod tests {
     const MS: Duration = Duration::from_millis(1);
 
     #[test]
-    fn request_id_echo() {
+    fn request_id_echo_rules() {
+        use reqwest::StatusCode as S;
         let id = Uuid::now_v7();
         let with = |v: &str| {
             let mut m = HeaderMap::new();
@@ -1871,14 +1907,39 @@ mod tests {
         let ours = with(&id.to_string());
         let other = with(&Uuid::now_v7().to_string());
         let upper = with(&id.to_string().to_uppercase());
+        let none = HeaderMap::new();
+        let statuses = [
+            S::OK,
+            S::BAD_REQUEST,
+            S::NOT_FOUND,
+            S::INTERNAL_SERVER_ERROR,
+        ];
         for require in [false, true] {
-            assert!(check_request_id(&ours, id, require).is_ok());
-            assert!(check_request_id(&other, id, require).is_err());
-            assert!(check_request_id(&upper, id, require).is_err());
+            for st in statuses {
+                assert!(check_request_id(&ours, st, id, require).is_ok());
+                // A present but wrong id fails on every status.
+                assert!(check_request_id(&other, st, id, require).is_err());
+                assert!(check_request_id(&upper, st, id, require).is_err());
+            }
         }
-        assert!(check_request_id(&HeaderMap::new(), id, false).is_ok());
-        let e = check_request_id(&HeaderMap::new(), id, true).unwrap_err();
+        for st in statuses {
+            assert!(check_request_id(&none, st, id, false).is_ok());
+        }
+        // Required: a 2xx without the id fails; an error status without it
+        // passes on to the sanitized upstream error.
+        let e = check_request_id(&none, S::OK, id, true).unwrap_err();
         assert_eq!(e.status, StatusCode::BAD_GATEWAY);
+        for st in &statuses[1..] {
+            assert!(check_request_id(&none, *st, id, true).is_ok(), "{st}");
+        }
+        assert_eq!(
+            request_id_echo(&none, id, true, true),
+            Err(EchoFailure::Missing)
+        );
+        assert_eq!(
+            request_id_echo(&other, id, false, false),
+            Err(EchoFailure::Mismatch)
+        );
     }
 
     #[test]
