@@ -67,11 +67,11 @@ End-to-end results from the bundled `shield-bench` harness: full inspection pipe
 
 | Scenario | Throughput | p50 latency | p99 latency |
 |---|---|---|---|
-| Chat (2 KB response) | ~35,000 req/s | 0.45 ms | 0.65 ms |
-| Streaming (4-char deltas, 2 KB) | ~1,450 req/s | 10.6 ms | 15 ms |
-| Attack (blocked with 403) | ~87,000 req/s | 0.17 ms | 0.31 ms |
+| Chat (2 KB response) | ~31,000 req/s | 0.51 ms | 0.85 ms |
+| Streaming (4-char deltas, 2 KB) | ~1,500 req/s | 10.3 ms | 15.6 ms |
+| Attack (blocked with 403) | ~80,000 req/s | 0.19 ms | 0.38 ms |
 
-Streaming latency is the total for 512 deltas sent back to back by a zero-latency mock (about 20 µs of inspection per delta); against a real model generating tokens it adds only that per-token cost.
+Streaming latency is the total for 512 deltas sent back to back by a zero-latency mock (about 20 µs of inspection per delta); against a real model generating tokens it adds only that per-token cost. The dangerous-code scanner in response DLP (D96, on by default in alert mode) accounts for about 6% of the chat figure.
 
 Reproduce:
 
@@ -102,7 +102,7 @@ cargo run --release -p shield-bench --features mimalloc -- --scenario stream --c
 
 | Stage | Scope |
 |---|---|
-| Done | Reverse proxy (incl. streaming), auth (API keys, mTLS, JWT), rate limits, rule detection, Korean PII / secret DLP, canaries, webhook alerts, history DB, auto-block, shadow mode, Egress Guard + request-context binding, nftables templates, guard models, tool-call guard, tenant prefix-cache isolation, stream shaping |
+| Done | Reverse proxy (incl. streaming), auth (API keys, mTLS, JWT), rate limits, rule detection, Korean PII / secret DLP, canaries, webhook alerts, history DB, auto-block, shadow mode, Egress Guard + request-context binding, nftables templates, guard models, tool-call guard, tenant prefix-cache isolation, stream shaping, daily/monthly token quotas, dangerous-code output scanning, detection CPU budget, kernel-level drop of repeat attackers (nftables), admin TLS/mTLS |
 | Next | ONNX classifier, hot reload, Prometheus metrics |
 | Later | Indirect-injection inspection, full DNS guard, admin UI, multi-tenant policies |
 
