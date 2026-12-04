@@ -84,17 +84,32 @@ impl ApiError {
         e
     }
 
-    /// Daily token quota exhausted; retry after the next UTC midnight.
-    pub fn quota_exceeded() -> Self {
+    /// Token quota exhausted; retry after the next UTC midnight (daily) or
+    /// the first of the next UTC month (monthly).
+    pub fn quota_exceeded(period: crate::quota::QuotaPeriod) -> Self {
+        use chrono::Datelike;
         let now = chrono::Utc::now();
-        let next = (now.date_naive() + chrono::Days::new(1))
-            .and_hms_opt(0, 0, 0)
+        let today = now.date_naive();
+        let (next_day, msg) = match period {
+            crate::quota::QuotaPeriod::Daily => (
+                today.checked_add_days(chrono::Days::new(1)),
+                "Daily token quota exceeded.",
+            ),
+            crate::quota::QuotaPeriod::Monthly => (
+                today
+                    .with_day(1)
+                    .and_then(|d| d.checked_add_months(chrono::Months::new(1))),
+                "Monthly token quota exceeded.",
+            ),
+        };
+        let next = next_day
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
             .map(|t| t.and_utc());
         let mut e = Self::new(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limit_error",
             "quota_exceeded",
-            "Daily token quota exceeded.",
+            msg,
         );
         e.retry_after_s = Some(next.map_or(3600, |t| (t - now).num_seconds().max(1) as u64));
         e

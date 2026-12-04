@@ -217,11 +217,11 @@ pub async fn serve(
         _ = stop_tx.closed() => tracing::info!("all connections closed"),
         _ = tokio::time::sleep(SHUTDOWN_GRACE) => tracing::warn!("graceful shutdown timed out"),
     }
-    // D45/D75: save risk scores after the last requests, so a restart does
-    // not hand a probing principal a clean slate.
+    // D45/D75/D68: save risk scores and quota counters after the last
+    // requests, so a restart neither hands a probing principal a clean slate
+    // nor refills a spent token quota.
     let st = state.clone();
-    // lead: switch to flush_state()
-    let _ = tokio::task::spawn_blocking(move || st.flush_risk_state()).await;
+    let _ = tokio::task::spawn_blocking(move || st.flush_state()).await;
     Ok(())
 }
 

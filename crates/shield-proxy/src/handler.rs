@@ -927,10 +927,7 @@ async fn handle_inner(
             ));
         }
     };
-    let limits = match &key {
-        Some(k) => Limits::from_config(&cfg.inbound).tighten(k.max_tokens_cap, k.max_n),
-        None => Limits::from_config(&cfg.inbound),
-    };
+    let limits = Limits::for_key(&cfg.inbound, key.as_ref());
     let mut prepared = match prepare_with(endpoint, parsed, &cfg.inbound, limits) {
         Ok(p) => p,
         Err(rej) => {
@@ -1205,35 +1202,36 @@ async fn handle_inner(
     }
 
     // 10. Token quota (D68/D69): input estimate + max_tokens x n must fit
-    // in the key's quota and, when configured, the user's (key + user).
-    let mut buckets = Vec::new();
-    if let Some(k) = &key {
-        if let Some(limit) = k.daily_tokens.or(cfg.inbound.quota.per_key_daily_tokens) {
-            buckets.push((k.id.clone(), limit));
-        }
-    }
-    if let (Some(user), Some(limit)) = (&source.user_id, cfg.inbound.quota.per_user_daily_tokens) {
-        let k = source.key_id.as_deref().unwrap_or("-");
-        buckets.push((format!("{k}|{user}"), limit));
-    }
+    // in the key's daily/monthly quota (per-key overrides first) and, when
+    // configured, the user's (key + user).
+    let buckets = crate::quota::buckets_for(
+        &cfg.inbound.quota,
+        key.as_ref(),
+        source.key_id.as_deref(),
+        source.user_id.as_deref(),
+    );
     let reservation = if buckets.is_empty() {
         None
     } else {
         let amount = prepared
             .input_tokens
             .saturating_add(prepared.max_output_tokens);
-        match state.inner.quota.reserve_all(&buckets, amount) {
-            Some(r) => Some(r),
-            None => {
+        match state.inner.quota.reserve_limits(&buckets, amount) {
+            Ok(r) => Some(r),
+            Err(period) => {
+                let what = match period {
+                    crate::quota::QuotaPeriod::Daily => "daily token quota exceeded",
+                    crate::quota::QuotaPeriod::Monthly => "monthly token quota exceeded",
+                };
                 cx.transport_event(
                     Category::ResourceAbuse,
                     "token_quota",
                     Severity::Low,
-                    "daily token quota exceeded",
+                    what,
                     false,
                 )
                 .await;
-                return Err(ApiError::quota_exceeded());
+                return Err(ApiError::quota_exceeded(period));
             }
         }
     };

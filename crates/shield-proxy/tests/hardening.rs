@@ -401,3 +401,52 @@ async fn plaintext_listener_refuses_h2c() {
     // Either closed, or an HTTP/1 error; never an HTTP/2 SETTINGS frame.
     assert!(n == 0 || reply.starts_with("HTTP/1.1"), "{reply:?}");
 }
+
+#[tokio::test]
+async fn per_key_monthly_quota_and_policy_over_http() {
+    let s = start(
+        |y| {
+            y.replace(
+                "models: [\"m\"]",
+                "models: [\"m\"]\n      monthly_tokens: 40\n      deny: [\"logprobs\"]\n      max_input_tokens: 64",
+            )
+        },
+        |r| r,
+    )
+    .await;
+    let req = |body: Value| {
+        s.client
+            .post(format!("{}/v1/chat/completions", s.url))
+            .bearer_auth("limited-key-456")
+            .json(&body)
+            .send()
+    };
+    let body = |max: u64| json!({"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":max});
+    // Per-key deny on top of the global list.
+    let mut denied = body(5);
+    denied["logprobs"] = json!(true);
+    assert_eq!(req(denied).await.unwrap().status(), 400);
+    // Per-key input cap.
+    let long = json!({"model":"m","messages":[{"role":"user","content":"word ".repeat(400)}],"max_tokens":5});
+    assert_eq!(req(long).await.unwrap().status(), 400);
+    // Monthly budget: ~21 reserved, 2 settled per call.
+    for _ in 0..3 {
+        assert_eq!(req(body(20)).await.unwrap().status(), 200);
+    }
+    let resp = req(body(35)).await.unwrap();
+    assert_eq!(resp.status(), 429);
+    let retry: u64 = resp.headers()["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(retry >= 1);
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "quota_exceeded");
+    assert!(
+        v["error"]["message"].as_str().unwrap().contains("Monthly"),
+        "{v}"
+    );
+    // The unrestricted key is not charged to the limited key's bucket.
+    assert_eq!(status_of(&s, body(35)).await, 200);
+}

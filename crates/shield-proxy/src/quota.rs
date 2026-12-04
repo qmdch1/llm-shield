@@ -73,7 +73,6 @@ pub enum QuotaPeriod {
 /// `monthly_tokens` override the global per-key budgets) and, with a user,
 /// `<key>|<user>` (per-user budgets). Buckets without any budget are left out.
 /// Feed the result to [`QuotaTracker::reserve_limits`].
-#[allow(dead_code)] // the handler still builds daily-only buckets
 pub fn buckets_for(
     cfg: &QuotaConfig,
     key: Option<&KeyEntry>,
@@ -193,6 +192,7 @@ impl QuotaTracker {
 
     /// Reserves `amount` tokens in every `(bucket, daily limit)` if it fits
     /// in all of them (all or nothing, under one lock).
+    #[cfg(test)]
     pub fn reserve_all(
         self: &Arc<Self>,
         buckets: &[(String, u64)],
