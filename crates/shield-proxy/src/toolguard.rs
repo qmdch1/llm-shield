@@ -8,7 +8,8 @@
 //! * D51 undeclared tool: the call's name must be one the request declared
 //!   (`tool_choice: none` allows none, `tool_choice: {function: x}` only
 //!   `x`). Requests that declare no tools are only checked with
-//!   `require_declared_tools`.
+//!   `require_declared_tools` (also when their history gives them a tool
+//!   context, see [`declares_tools`]).
 //! * D51 invalid arguments (requests that declare tools): arguments must be
 //!   a JSON object with the declared schema's `required` keys, matching
 //!   top-level `properties` types and no extra keys when
@@ -28,7 +29,9 @@
 //! * D55 more than `max_tool_calls_per_response` calls.
 //! * D56 a call to the decoy tool injected by the request path: always
 //!   blocked (also when the guard is disabled), severity critical.
-//! * D116/D117 session flow (requests that declare tools): the request
+//! * D116/D117 session flow (also for requests that declare no tools: the
+//!   classes then come from the tool names in the conversation history and
+//!   the response's calls): the request
 //!   conversation is tainted when it holds a result of an untrusted-input
 //!   tool (`tool_call_id` matched to the earlier assistant call; results of
 //!   unknown call ids count as untrusted) or RAG/document fields. In a
@@ -42,7 +45,10 @@
 //!
 //! * D91 config-write guard (`config_write_guard`, module `config_write`):
 //!   a call that writes to agent config / instruction / hook / CI / shell
-//!   persistence files (rules `toolguard.config_write.*`). Reads pass.
+//!   persistence files (rules `toolguard.config_write.*`), directly, through
+//!   a link, or through a script written for later execution
+//!   (`toolguard.config_write.staged`; the earlier writes and links of the
+//!   conversation come from [`request_tools`]). Reads pass.
 //!
 //! Streaming: names are checked as soon as a fragment arrives (a name that
 //! is no prefix of an allowed name fires at once) and exactly when the call
@@ -118,7 +124,11 @@ pub(crate) fn request_tools(body: &Map<String, Value>) -> Option<Arc<RequestTool
         tools.prior_writes = writes;
         tools.prior_links = links;
     }
-    let history = !tools.prior_writes.is_empty() || !tools.prior_links.is_empty();
+    let history = !tools.prior_writes.is_empty()
+        || !tools.prior_links.is_empty()
+        || !tools.called_tools.is_empty()
+        || !tools.tool_results.is_empty()
+        || !tools.untrusted_fields.is_empty();
     if !declares_tools(&tools) && !history {
         return None;
     }
@@ -1415,6 +1425,37 @@ mod tests {
             request_tools(body.as_object().unwrap()).unwrap().choice,
             ToolChoiceSpec::None
         );
+    }
+
+    #[test]
+    fn tool_less_request_with_history() {
+        let mut body = agent_body();
+        body.as_object_mut().unwrap().remove("tools");
+        let t = request_tools(body.as_object().unwrap()).unwrap();
+        assert!(!declares_tools(&t));
+        assert_eq!(t.called_tools, ["web_fetch", "db_query"]);
+        let cfg = ToolGuardConfig::default();
+        let p = ToolPolicy::new(&cfg, &ctx_with(Some((*t).clone()))).unwrap();
+        // D117 runs on the history's tool names and the response's call.
+        let mut v = Vec::new();
+        p.check_flow("send_email", false, &mut v);
+        assert_eq!(v[0].finding.rule_id, "lethal_trifecta");
+        // D51 stays as for a request without tools.
+        let mut v = Vec::new();
+        p.check_name_prefix("anything", &mut v);
+        p.check_call("anything", "not json", false, &mut v);
+        assert!(v.is_empty(), "{v:?}");
+        let strict = ToolGuardConfig {
+            require_declared_tools: true,
+            ..Default::default()
+        };
+        let p = ToolPolicy::new(&strict, &ctx_with(Some((*t).clone()))).unwrap();
+        let mut v = Vec::new();
+        p.check_call("anything", "{}", false, &mut v);
+        assert_eq!(v[0].finding.rule_id, "undeclared_tool_call");
+        // A conversation without tool history still gets no context.
+        let body = json!({"messages": [{"role": "user", "content": "hi"}]});
+        assert!(request_tools(body.as_object().unwrap()).is_none());
     }
 
     /// A realistic agent conversation: web_fetch returned attacker text,

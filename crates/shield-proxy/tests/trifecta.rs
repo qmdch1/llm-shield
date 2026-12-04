@@ -433,3 +433,64 @@ async fn trifecta_alert_mode_releases_call() {
     let f = flow_findings(&h.events(EventKind::ResponseAlert).await);
     assert_eq!(f[0].0, "lethal_trifecta");
 }
+
+// ------------------------------------------------ requests without tools
+
+/// The agent conversation of a client that sends no `tools` (the model
+/// server has them configured, or they are injected server-side).
+fn tool_less_request(fetched: bool, private: bool) -> Value {
+    let mut body = agent_request(fetched, private);
+    body.as_object_mut().unwrap().remove("tools");
+    body
+}
+
+#[tokio::test]
+async fn trifecta_without_declared_tools_blocked() {
+    // Stream: the arguments are never released.
+    let h = start("").await;
+    let (text, chunks) = h
+        .stream(
+            tool_less_request(true, true),
+            call_stream("send_email", &exfil_args()),
+        )
+        .await;
+    assert_eq!(last_finish(&chunks), "content_filter", "{text}");
+    assert!(streamed_args(&chunks).is_empty(), "{text}");
+    assert!(
+        !text.contains("vendor-sync") && !text.contains("555-0100"),
+        "{text}"
+    );
+    let f = flow_findings(&h.events(EventKind::ResponseBlocked).await);
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0].0, "lethal_trifecta");
+    assert!(f[0].2.contains("web_fetch") && f[0].2.contains("db_query"));
+
+    // Non-stream.
+    let h = start("").await;
+    let v = h
+        .json(tool_less_request(true, true), exfil_completion())
+        .await;
+    assert_eq!(v["choices"][0]["finish_reason"], "content_filter");
+    assert!(!v.to_string().contains("555-0100"));
+    let f = flow_findings(&h.events(EventKind::ResponseBlocked).await);
+    assert_eq!(f[0].0, "lethal_trifecta");
+}
+
+#[tokio::test]
+async fn tool_less_requests_keep_d51_behaviour() {
+    let h = start("").await;
+    // An untainted tool-less conversation: any call passes (no
+    // undeclared-tool block without `require_declared_tools`).
+    let v = h
+        .json(tool_less_request(false, true), exfil_completion())
+        .await;
+    assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
+    let v = h
+        .json(
+            tool_less_request(true, true),
+            completion("get_time", "not even json"),
+        )
+        .await;
+    assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
+    assert!(flow_findings(&h.settle().await).is_empty());
+}
