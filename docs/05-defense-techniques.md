@@ -199,7 +199,7 @@ When the 1,135 techniques in the attack catalog ([`catalog/attacks.jsonl`](../ca
 | 93 | Parse shell command structure and require exact match with allowed commands (reject operators, command substitution, environment variable injection, PYTHONPATH) | Command chains that bypass approval, environment pollution of builtin commands, module shadowing | Det | 1 |
 | 94 | Propagate caller permissions and validate delegated token scope (bind original user ID, aud, and scope to tool calls; reject cross-server token reuse) | Confused deputy, privilege escalation, identity loss across multiple hops, token passthrough | Det | 2 |
 | 95 | Verify signatures on agent-to-agent (A2A) messages and agent cards, with pinning and provenance tagging | Agent card forgery, session smuggling, message tampering and replay, rogue agent introduction | Det | 2 |
-| 96 | Scan responses for dangerous code, command, SQL, path, template, CSV formula, and control character fragments | Command and SQL injection through output, path manipulation, formula injection, unsafe code generation | Prob | 1 |
+| 96 | Scan responses for dangerous code, command, SQL, path, template, CSV formula, and control character fragments | Command and SQL injection through output, path manipulation, formula injection, unsafe code generation | Prob | M |
 | 97 | Verify trust of package names, URLs, and domains in responses (registry and domain allowlists, warn on new domains) | Package hallucination (slopsquatting), hijacking of hallucinated URLs, phishing links | Prob | 2 |
 | 98 | Streaming holdback (buffer N tokens or sentences and release only after output inspection completes) | Leakage during streaming before the guardrail verdict, fragmented split leakage | Det | M |
 | 99 | Detector ensemble (re-inspect with different tokenizers and normalization variants; escalate when classifiers disagree) | TokenBreak, EchoGram, guardrail word-importance evasion, fooling the judge | Prob | 2 |
@@ -247,42 +247,35 @@ Because the magic byte check and decode cost limits in #25 are deterministic and
 
 ## N. Implementation Review (2026-12)
 
-Checking the 60 MVP (M) defenses against the code showed 35 implemented, 21 partially implemented, and 4 not implemented. All of the shortfalls are being addressed; until that work is complete, base deployment decisions on the status below.
+The first review of the 60 MVP (M) defenses against the code found 35 implemented, 21 partially implemented and 4 not implemented. Every shortfall it listed has since been closed; the table keeps the original finding next to the current state so the history stays readable.
 
-**Not implemented (4)**
+| # | Finding at review time | Now |
+|---|---|---|
+| 3 | No IP/CIDR allow/deny config | `inbound.ip_allow` / `ip_deny`, matched on the peer and the resolved client IP, IPv4-mapped IPv6 canonicalized |
+| 4 | No per-IP concurrent connection cap | `inbound.http.max_connections_per_ip` and a global `max_connections`; refusals are aggregated into one event per window |
+| 5 | No minimum transfer rate, no HTTP/2 idle timeout, slow POST held a permit | `min_body_rate_bps` (408 `body_rate_too_low`), `http2_idle_timeout_s`, `max_connection_age_s`; the global permit is taken only after the body is read |
+| 7 | Rapid Reset defense was the h2 crate default only | Configurable reset-stream limits and a per-connection streams-per-second limit; over it the connection is closed, an event is recorded and the peer gets a strike |
+| 11 | No warning for a non-loopback upstream | Config validation warns when `upstream.url` is not loopback |
+| 16 | Global parameter policy only | Per key: `max_tokens_cap`, `max_n`, `deny`, `max_input_tokens`, `client_system_role`, `allow_tools` |
+| 17 | No runtime revocation | `POST /admin/blocks {"target":"key:<id>"}` blocks a key at once (indefinitely when no duration is given); config edits still need a restart |
+| 19 | Only top-level fields validated | Strict JSON (duplicate keys, depth, trailing data) plus allowed-key and type checks of nested `tools[]`, `response_format`, content parts, `tool_calls[]`, `stream_options`; server-owned backend fields are stripped or rejected |
+| 23 | Only `content` inspected | Special-token and injection detection run on every text field: tool arguments, tool descriptions and schemas, `name`, `suffix`, `stop`, `metadata`, `user` |
+| 24 | `stop`, schemas, tools unrestricted | `max_stop_len`, `max_schema_bytes`, sampling parameter ranges (`invalid_parameter_value`), per-key tool allowlists |
+| 36·37·38 | Narrow signatures | Rules cover STAN, Skeleton Key, Policy Puppetry and split payloads; signatures remain a first layer only (see D45/D75 and the guard model) |
+| 58 | Off by default; high-entropy strings only next to keywords | Response DLP is on by default; keyword-free `response_dlp.secrets_high_entropy` is opt-in with its own action |
+| 68 | Quota settings parsed but never read | Daily and monthly (UTC) quotas per key and per user, per-key overrides, counters persisted in `quota-state.json` |
+| 69 | Input and max_tokens checked separately | Input estimate + `max_tokens` x `n` is reserved against every applicable quota before forwarding |
+| 81 | No request-id check | `upstream.require_request_id_echo` (opt-in; vLLM echoes `x-request-id`, Ollama and llama.cpp do not) |
+| 83 | No loopback enforcement, no mTLS | A non-loopback `listen.admin` is a startup error unless `admin.allow_non_loopback`; `admin.tls` with `client_ca` gives TLS/mTLS |
+| 85 | `plain:` secrets without a key file, no permission check | Secrets are sealed with the raw-body key or a key derived from the chain key; legacy `plain:` rows are re-sealed on open; key files must not be group/world accessible; startup refuses a world-writable or foreign-owned config file and warns on loose config and canary files |
+| 88 | No `forbid(unsafe_code)`, `deny.toml`, audit or CI | All crates forbid unsafe code; `cargo deny`, `cargo audit`, MSRV and SHA-pinned CI actions |
+| 105 | No Cache-Control/Vary | Proxy and admin responses carry `Cache-Control: no-store`, `Vary`, `X-Content-Type-Options: nosniff`; admin responses are never HTML |
+| 107 | h2c prior knowledge accepted | h2c and protocol upgrades (WebSocket, `Upgrade: h2c`) are refused and the connection closed |
+| 109 | Atomicity impossible without quotas | Reserve-then-settle under one lock across key and user buckets |
+| 111 | Upstream 4xx bodies passed through | Upstream errors are replaced by sanitized errors that keep only known codes |
+| 114 | Detectors could not be aborted, no CPU budget | See section Q |
 
-| # | Status |
-|---|---|
-| 3 | No IP/CIDR allow/deny config entries; only the auto-block list exists |
-| 4 | No per-IP concurrent connection cap |
-| 68 | Daily/monthly token quota settings are parsed but never read anywhere (setting them has no effect) |
-| 81 | No check that the upstream response's request-id matches |
-
-**Partially implemented (21)**
-
-| # | What is missing |
-|---|---|
-| 5 | No minimum transfer rate check, no HTTP/2 header or idle timeout. A slow POST holds a concurrency permit before the body is read |
-| 7 | Rapid Reset defense is only the h2 crate default, with no config, measurement, or alerting |
-| 11 | No validation or warning when the upstream is not loopback |
-| 16 | Only a global parameter policy, not per key (logprobs, n, max_tokens) |
-| 17 | No runtime revocation path (no hot reload, no key blocking in the admin API) |
-| 19 | Only top-level fields and message keys are validated. Nested objects in `tools[]`, `response_format`, content parts, `tool_calls[]`, and `stream_options` are not validated |
-| 23 | Inspects only `content`. Does not inspect `tool_calls` arguments, `tools` descriptions and parameters, `name`, or completions `suffix` |
-| 24 | `stop`, `response_format.json_schema`, and `tools`·`tool_choice` are unrestricted |
-| 36·37·38 | Signature coverage is narrow. Misses some phrasings, jailbreak templates (STAN, Skeleton Key, Policy Puppetry), and extraction variants |
-| 58 | Off by default. Some formats are missing, and high-entropy strings are detected only next to keywords |
-| 69 | Input estimate and max_tokens cap are checked separately. No input + max_tokens x n sum and no quota |
-| 83 | No enforced loopback binding and no mTLS |
-| 85 | If there is no key file, secrets are stored as `plain:`. No file permission check |
-| 88 | `shield-dlp` lacks `forbid(unsafe_code)`. No `deny.toml`, audit config, or CI |
-| 105 | No Cache-Control or Vary on responses (SSE has only `no-cache`) |
-| 107 | The plaintext listener accepts h2c prior-knowledge |
-| 109 | Without quotas (#68), the atomic quota requirement is not met |
-| 111 | Upstream 4xx JSON bodies are passed through as-is |
-| 114 | Synchronous detectors cannot be aborted by `detector_timeout_ms`, and there is no per-request CPU budget |
-
-**Implemented but weak**: #57·#58·#59·#61·#65 inspect only `content`/`text`, so they can be bypassed through `tool_calls` and `reasoning_content` (addressed by the #57 reinforcement above). #21 defaults to `allow` and multiplies the score of system-role text by 0.3. #36~#38 miss payloads split across newlines, content parts, or messages. The #57~#61 DLP is off by default. The #86 audit hash chain can be forged or truncated.
+**Still weak by design**: #21 defaults to `allow` for compatibility; set `client_system_role: reject` globally or per key for untrusted callers. The #86 audit chain is HMAC-keyed and can be checkpointed (`/admin/audit/checkpoint`), but a party holding the chain key can still rewrite it, so ship checkpoints off the host.
 
 ## O. 2026-12 Additions (implemented)
 
@@ -302,7 +295,7 @@ Also: per-user rate-limit buckets and optional per-user daily token quota (`inbo
 | # | What is implemented | Where |
 |---|---|---|
 | 91 | Tool calls that **write** agent instruction/settings files, repository hooks and CI, shell-persistence files or package auto-exec config are blocked (`tool_guard.config_write_guard`, default block). Write intent comes from write-like tool names, editor verbs, shell redirections and write commands (through `sh -c`, `sudo`, `env`, heredocs), and `apply_patch`/diff headers. Paths are normalized (case, `..`, percent-encoding, `file://`, `~`/`$HOME`/`%USERPROFILE%`, trailing dots, `::$DATA`, look-alike slashes). Reads are never blocked. Covers CVE-2025-53773 (`.vscode/settings.json` auto-approve) and CVE-2025-54135 (`.cursor/mcp.json`). | `shield-proxy/src/config_write.rs` |
-| 96 (part) | Terminal control injection in model output: ANSI/VT escape sequences (CSI, OSC incl. OSC 8 links and OSC 52 clipboard writes, DCS/APC/PM/SOS), their single-byte C1 forms, and stray C0/C1 controls are removed from text and tool arguments, including sequences split across stream chunks. Escaped textual forms (`\u001b`, `\x1b[`, `\033[`) raise an alert only. The dangerous-code part of #96 remains v1. | `shield-dlp/src/ctrl.rs` |
+| 96 (part) | Terminal control injection in model output: ANSI/VT escape sequences (CSI, OSC incl. OSC 8 links and OSC 52 clipboard writes, DCS/APC/PM/SOS), their single-byte C1 forms, and stray C0/C1 controls are removed from text and tool arguments, including sequences split across stream chunks. Escaped textual forms (`\u001b`, `\x1b[`, `\033[`) raise an alert only. The dangerous-code part of #96 followed in round 3 (section Q). | `shield-dlp/src/ctrl.rs` |
 | 106 | Browser origin control on the inbound listener: requests with a non-allowlisted `Origin`, `Origin: null` or `Sec-Fetch-Site: cross-site` are refused; browser requests whose Host is an unlisted DNS name are refused (DNS rebinding, cf. Ollama CVE-2024-28224); strict CORS for `inbound.http.browser.allowed_origins`. Non-browser clients (no Origin / Sec-Fetch headers) are unaffected. Refusals are events but never block-list strikes. | `shield-proxy/src/origin.rs` |
 
 Stage labels of #2, #13, #51–53, #55, #62, #63, #77–79, #89, #90, #98, #112 and #119 were changed from v1 to M: they were already implemented (see the code references) but the table had not been updated.
