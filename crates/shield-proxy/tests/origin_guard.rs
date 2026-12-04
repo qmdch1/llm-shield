@@ -1,0 +1,350 @@
+//! Browser origin control and DNS-rebinding Host check (D106).
+mod common;
+
+use std::time::Duration;
+
+use common::*;
+use serde_json::Value;
+use shield_core::{EventKind, SecurityEvent};
+
+const ALLOWED: &str = "https://chat.example.internal";
+
+/// Inserts an `inbound.http.browser` block (`body` lines indented by 6).
+fn browser(body: &'static str) -> impl FnOnce(String) -> String {
+    move |y| {
+        let indented: String = body.lines().map(|l| format!("      {l}\n")).collect();
+        y.replace(
+            "inbound:\n",
+            &format!("inbound:\n  http:\n    browser:\n{indented}"),
+        )
+    }
+}
+
+fn allow_chat() -> impl FnOnce(String) -> String {
+    browser("allowed_origins: [\"https://chat.example.internal\"]")
+}
+
+async fn origin_events(s: &Shield, rule: &str) -> Vec<SecurityEvent> {
+    let rule = rule.to_string();
+    s.events_where(move |e| {
+        e.findings
+            .iter()
+            .any(|f| f.detector == "shield.origin" && f.rule_id == rule)
+    })
+    .await
+}
+
+fn no_origin_events(s: &Shield) -> bool {
+    !s.sink
+        .events()
+        .iter()
+        .any(|e| e.findings.iter().any(|f| f.detector == "shield.origin"))
+}
+
+async fn error_code(resp: reqwest::Response) -> String {
+    let v: Value = resp.json().await.unwrap();
+    v["error"]["code"].as_str().unwrap_or_default().to_string()
+}
+
+fn chat_with(s: &Shield, headers: &[(&str, &str)]) -> reqwest::RequestBuilder {
+    let mut rb = s.post("/v1/chat/completions").json(&chat_body("hi", false));
+    for (k, v) in headers {
+        rb = rb.header(*k, *v);
+    }
+    rb
+}
+
+fn port(s: &Shield) -> String {
+    s.url.rsplit(':').next().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn curl_style_request_without_origin_passes() {
+    let s = start(|y| y, |r| r).await;
+    let resp = s.chat(chat_body("hi", false)).await;
+    assert_eq!(resp.status(), 200);
+    assert!(!resp.headers().contains_key("access-control-allow-origin"));
+    assert!(resp.headers()["vary"].to_str().unwrap().contains("Origin"));
+    // Same-origin / user-initiated fetch metadata is fine too.
+    let resp = chat_with(&s, &[("sec-fetch-site", "same-origin")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(s.mock.hits(), 2);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(no_origin_events(&s));
+}
+
+#[tokio::test]
+async fn evil_origin_is_rejected_with_event() {
+    let s = start(allow_chat(), |r| r).await;
+    let resp = chat_with(&s, &[("origin", "https://evil.example")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+    assert!(!resp.headers().contains_key("access-control-allow-origin"));
+    assert_eq!(error_code(resp).await, "origin_not_allowed");
+    assert_eq!(s.mock.hits(), 0, "never forwarded");
+
+    let evs = origin_events(&s, "origin.cross_site").await;
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].kind, EventKind::InboundBlocked);
+    assert!(!evs[0].shadow);
+    assert!(evs[0].findings[0].evidence.contains("evil.example"));
+
+    // Repeats from the same address are aggregated (one event per minute).
+    for _ in 0..3 {
+        let r = chat_with(&s, &[("origin", "https://evil.example")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403);
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(origin_events(&s, "origin.cross_site").await.len(), 1);
+}
+
+#[tokio::test]
+async fn null_origin_and_cross_site_fetch_metadata_are_rejected() {
+    let s = start(allow_chat(), |r| r).await;
+    let resp = chat_with(&s, &[("origin", "null")]).send().await.unwrap();
+    assert_eq!(resp.status(), 403);
+    assert_eq!(origin_events(&s, "origin.null").await.len(), 1);
+
+    let resp = chat_with(&s, &[("sec-fetch-site", "cross-site")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+    assert_eq!(origin_events(&s, "origin.cross_site").await.len(), 1);
+    assert_eq!(s.mock.hits(), 0);
+}
+
+#[tokio::test]
+async fn null_origin_allowed_when_listed() {
+    let s = start(browser("allowed_origins: [\"null\"]"), |r| r).await;
+    let resp = chat_with(&s, &[("origin", "null")]).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["access-control-allow-origin"], "null");
+}
+
+#[tokio::test]
+async fn allowlisted_origin_passes_with_cors_headers() {
+    let s = start(allow_chat(), |r| r).await;
+    let resp = chat_with(&s, &[("origin", ALLOWED), ("sec-fetch-site", "cross-site")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let h = resp.headers();
+    assert_eq!(h["access-control-allow-origin"], ALLOWED);
+    assert!(h["vary"].to_str().unwrap().contains("Origin"));
+    assert!(h["access-control-expose-headers"]
+        .to_str()
+        .unwrap()
+        .contains("x-request-id"));
+    assert!(!h.contains_key("access-control-allow-credentials"));
+
+    // Streaming responses and errors (e.g. 401) carry it too, so the page
+    // can read the error.
+    let resp = s
+        .post("/v1/chat/completions")
+        .header("origin", ALLOWED)
+        .json(&chat_body("hi", true))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["access-control-allow-origin"], ALLOWED);
+    let resp = s
+        .client
+        .post(format!("{}/v1/chat/completions", s.url))
+        .header("origin", ALLOWED)
+        .json(&chat_body("hi", false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    assert_eq!(resp.headers()["access-control-allow-origin"], ALLOWED);
+    assert!(no_origin_events(&s));
+}
+
+#[tokio::test]
+async fn preflight() {
+    let s = start(allow_chat(), |r| r).await;
+    let preflight = |origin: &'static str| {
+        s.client
+            .request(
+                reqwest::Method::OPTIONS,
+                format!("{}/v1/chat/completions", s.url),
+            )
+            .header("origin", origin)
+            .header("access-control-request-method", "POST")
+            .header(
+                "access-control-request-headers",
+                "authorization, content-type",
+            )
+    };
+
+    let resp = preflight(ALLOWED).send().await.unwrap();
+    assert_eq!(resp.status(), 204);
+    let h = resp.headers();
+    assert_eq!(h["access-control-allow-origin"], ALLOWED);
+    assert_eq!(h["access-control-allow-methods"], "GET, POST, OPTIONS");
+    let allow_headers = h["access-control-allow-headers"].to_str().unwrap();
+    for name in ["authorization", "content-type", "x-shield-user"] {
+        assert!(allow_headers.contains(name), "{allow_headers}");
+    }
+    assert_eq!(h["access-control-max-age"], "600");
+    assert!(h["vary"].to_str().unwrap().contains("Origin"));
+    assert!(!h.contains_key("access-control-allow-credentials"));
+
+    let resp = preflight("https://evil.example").send().await.unwrap();
+    assert_eq!(resp.status(), 403);
+    assert!(!resp.headers().contains_key("access-control-allow-origin"));
+    assert!(!resp.headers().contains_key("access-control-allow-methods"));
+    assert_eq!(origin_events(&s, "origin.cross_site").await.len(), 1);
+    assert_eq!(s.mock.hits(), 0);
+
+    // A plain OPTIONS (no preflight headers) is still not an API method.
+    let resp = s
+        .client
+        .request(
+            reqwest::Method::OPTIONS,
+            format!("{}/v1/chat/completions", s.url),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 405);
+}
+
+#[tokio::test]
+async fn rebinding_host_is_rejected() {
+    let s = start(|y| y, |r| r).await;
+    let p = port(&s);
+    for host in [
+        format!("attacker.example:{p}"),
+        format!("localhost.attacker.com:{p}"),
+        format!("2130706433:{p}"),
+        format!("0x7f000001:{p}"),
+        format!("127.0.0.1.nip.io:{p}"),
+    ] {
+        let resp = s
+            .client
+            .get(format!("{}/v1/models", s.url))
+            .bearer_auth(CLIENT_KEY)
+            .header("host", &host)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403, "{host}");
+        assert_eq!(error_code(resp).await, "origin_not_allowed");
+    }
+    assert_eq!(s.mock.hits(), 0);
+    let evs = origin_events(&s, "host.rebinding").await;
+    assert!(!evs.is_empty());
+    assert_eq!(evs[0].kind, EventKind::InboundBlocked);
+
+    // Liveness: Host check applies, no Origin check.
+    let health = |host: String| {
+        s.client
+            .get(format!("{}/healthz", s.url))
+            .header("host", host)
+            .header("origin", "https://evil.example")
+            .send()
+    };
+    assert_eq!(
+        health(format!("attacker.example:{p}"))
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        health(format!("127.0.0.1:{p}")).await.unwrap().status(),
+        200
+    );
+}
+
+#[tokio::test]
+async fn ip_localhost_and_listed_hosts_pass() {
+    let s = start(browser("allowed_hosts: [\"*.corp.example\"]"), |r| r).await;
+    let p = port(&s);
+    for host in [
+        format!("127.0.0.1:{p}"),
+        "127.0.0.1".to_string(),
+        format!("[::1]:{p}"),
+        format!("10.0.0.5:{p}"),
+        format!("localhost:{p}"),
+        format!("LOCALHOST.:{p}"),
+        format!("shield:{p}"),
+        format!("shield.corp.example:{p}"),
+        format!("SHIELD.Corp.Example.:{p}"),
+    ] {
+        let resp = s
+            .client
+            .get(format!("{}/v1/models", s.url))
+            .bearer_auth(CLIENT_KEY)
+            .header("host", &host)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "{host}");
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(no_origin_events(&s));
+}
+
+#[tokio::test]
+async fn alert_mode_passes_but_records() {
+    let s = start(
+        browser("action: alert\nallowed_origins: [\"https://chat.example.internal\"]"),
+        |r| r,
+    )
+    .await;
+    let resp = chat_with(&s, &[("origin", "https://evil.example")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "alert mode forwards");
+    assert!(
+        !resp.headers().contains_key("access-control-allow-origin"),
+        "but never grants CORS to an unlisted origin"
+    );
+    assert_eq!(s.mock.hits(), 1);
+    let evs = origin_events(&s, "origin.cross_site").await;
+    assert_eq!(evs.len(), 1);
+    assert!(evs[0].shadow, "recorded, not enforced");
+
+    let resp = s
+        .client
+        .get(format!("{}/v1/models", s.url))
+        .bearer_auth(CLIENT_KEY)
+        .header("host", "attacker.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(origin_events(&s, "host.rebinding").await[0].shadow);
+}
+
+#[tokio::test]
+async fn off_mode_disables_checks() {
+    let s = start(browser("action: off"), |r| r).await;
+    let resp = chat_with(
+        &s,
+        &[
+            ("origin", "https://evil.example"),
+            ("host", "attacker.example"),
+        ],
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 200);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(no_origin_events(&s));
+}

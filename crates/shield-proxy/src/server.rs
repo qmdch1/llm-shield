@@ -20,6 +20,7 @@ use tower::ServiceExt;
 
 use crate::handler::ConnInfo;
 use crate::mtls::ClientCert;
+use crate::origin::BrowserGuard;
 use crate::state::AppState;
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
@@ -55,7 +56,10 @@ pub async fn serve(
         builder = builder.http1_only();
     }
 
-    let router = state.router();
+    // Browser origin / Host policy (D106), compiled once (reads the host
+    // name and TLS certificate) and attached to every request.
+    let browser = Arc::new(BrowserGuard::from_config(state.config()));
+    let router = state.router().layer(axum::Extension(browser));
     let graceful = GracefulShutdown::new();
     let handshake_timeout = Duration::from_secs(limits.header_read_timeout_s);
 

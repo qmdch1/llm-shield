@@ -864,6 +864,9 @@ pub struct HttpLimitsConfig {
     /// Accept HTTP/2 prior-knowledge (h2c) on a plaintext listener.
     #[serde(default)]
     pub allow_h2c: bool,
+    /// Browser origin control and DNS-rebinding Host check (D106).
+    #[serde(default)]
+    pub browser: BrowserConfig,
 }
 
 impl Default for HttpLimitsConfig {
@@ -879,7 +882,195 @@ impl Default for HttpLimitsConfig {
             max_inflight_per_client: d_inflight_per_client(),
             http2_keep_alive_timeout_s: d_h2_keepalive_timeout(),
             allow_h2c: false,
+            browser: BrowserConfig::default(),
         }
+    }
+}
+
+/// `inbound.http.browser` (D106): stops web pages the user visits from
+/// driving the API (cross-site `fetch()` / form POSTs) and from reading
+/// responses through DNS rebinding.
+///
+/// * A request with an `Origin` header must come from `allowed_origins`
+///   (requests without one, i.e. SDKs and curl, are unaffected).
+///   `Origin: null` is rejected unless `null` is listed.
+///   `Sec-Fetch-Site: cross-site` is rejected unless the origin is listed.
+/// * The `Host` (or HTTP/2 `:authority`) must be an IP literal,
+///   `localhost` / `*.localhost`, a single-label name
+///   (`allow_single_label_hosts`), the machine's host name, a DNS name of
+///   the TLS certificate, or match `allowed_hosts` (exact or `*.suffix`).
+///
+/// Validated at load time (deserialization fails on a bad entry).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "BrowserConfigRaw")]
+pub struct BrowserConfig {
+    /// `block` (default) answers 403, `alert` records and lets the
+    /// request through, `off` disables the checks (and CORS answers).
+    pub action: InboundAction,
+    /// Exact origins (`scheme://host[:port]`, no path) allowed to call the
+    /// API from a browser; `null` allows `Origin: null`; `*` (only with
+    /// `allow_any_origin`) allows every non-null origin.
+    pub allowed_origins: Vec<String>,
+    /// Accept every (non-null) Origin. Defeats the CSRF protection.
+    pub allow_any_origin: bool,
+    /// Extra accepted Host names: exact (`shield.corp.example`) or
+    /// `*.suffix` (subdomains only).
+    pub allowed_hosts: Vec<String>,
+    /// Accept dotless names (`shield`, Docker service names). They cannot
+    /// be registered in public DNS, so rebinding cannot use them. Numeric
+    /// dotless names (`2130706433`, `0x7f000001`) are never accepted.
+    pub allow_single_label_hosts: bool,
+}
+
+impl Default for BrowserConfig {
+    fn default() -> Self {
+        Self {
+            action: InboundAction::Block,
+            allowed_origins: Vec::new(),
+            allow_any_origin: false,
+            allowed_hosts: Vec::new(),
+            allow_single_label_hosts: true,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrowserConfigRaw {
+    #[serde(default)]
+    action: InboundAction,
+    #[serde(default)]
+    allowed_origins: Vec<String>,
+    #[serde(default)]
+    allow_any_origin: bool,
+    #[serde(default)]
+    allowed_hosts: Vec<String>,
+    #[serde(default = "d_true")]
+    allow_single_label_hosts: bool,
+}
+
+impl TryFrom<BrowserConfigRaw> for BrowserConfig {
+    type Error = String;
+
+    fn try_from(r: BrowserConfigRaw) -> Result<Self, String> {
+        let mut errs = Vec::new();
+        for o in &r.allowed_origins {
+            if o == "*" {
+                if !r.allow_any_origin {
+                    errs.push(
+                        "inbound.http.browser.allowed_origins: '*' requires allow_any_origin: true"
+                            .to_string(),
+                    );
+                }
+            } else if let Err(e) = validate_origin_entry(o) {
+                errs.push(format!(
+                    "inbound.http.browser.allowed_origins entry {o:?}: {e}"
+                ));
+            }
+        }
+        for h in &r.allowed_hosts {
+            if let Err(e) = validate_host_entry(h) {
+                errs.push(format!(
+                    "inbound.http.browser.allowed_hosts entry {h:?}: {e}"
+                ));
+            }
+        }
+        if !errs.is_empty() {
+            return Err(errs.join("; "));
+        }
+        Ok(Self {
+            action: r.action,
+            allowed_origins: r.allowed_origins,
+            allow_any_origin: r.allow_any_origin,
+            allowed_hosts: r.allowed_hosts,
+            allow_single_label_hosts: r.allow_single_label_hosts,
+        })
+    }
+}
+
+/// `scheme://host[:port]` (or `null`), ASCII, no path / query / userinfo.
+fn validate_origin_entry(o: &str) -> Result<(), String> {
+    if o == "null" {
+        return Ok(());
+    }
+    let (scheme, rest) = o.split_once("://").ok_or("expected scheme://host[:port]")?;
+    let mut sc = scheme.chars();
+    if !sc.next().is_some_and(|c| c.is_ascii_alphabetic())
+        || !sc.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return Err("invalid scheme".into());
+    }
+    if rest.contains(['/', '?', '#']) {
+        return Err("an origin has no path (remove the trailing '/' and anything after it)".into());
+    }
+    if rest.contains('@') {
+        return Err("an origin has no user info".into());
+    }
+    let host = match rest.strip_prefix('[') {
+        Some(v6) => {
+            let (addr, after) = v6.split_once(']').ok_or("unterminated '['")?;
+            addr.parse::<std::net::Ipv6Addr>()
+                .map_err(|_| "invalid IPv6 address")?;
+            if !after.is_empty() {
+                validate_port(after.strip_prefix(':').ok_or("junk after ']'")?)?;
+            }
+            return Ok(());
+        }
+        None => match rest.rsplit_once(':') {
+            Some((h, p)) => {
+                validate_port(p)?;
+                h
+            }
+            None => rest,
+        },
+    };
+    validate_host_name(host)
+}
+
+/// A host name (or IP literal) or `*.suffix`, without a port.
+fn validate_host_entry(h: &str) -> Result<(), String> {
+    if h.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(());
+    }
+    if h.contains(':') {
+        return Err("write the host name without a port".into());
+    }
+    let name = h.strip_prefix("*.").unwrap_or(h);
+    if name.contains('*') {
+        return Err("only a leading '*.' wildcard is supported".into());
+    }
+    validate_host_name(name)
+}
+
+fn validate_host_name(h: &str) -> Result<(), String> {
+    let h = h.strip_suffix('.').unwrap_or(h);
+    if h.is_empty() {
+        return Err("empty host".into());
+    }
+    if !h.is_ascii() {
+        return Err("non-ASCII host; use the punycode (xn--) form".into());
+    }
+    if h.len() > 253 {
+        return Err("host longer than 253 characters".into());
+    }
+    for label in h.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err("empty or over-long label in host".into());
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(format!("invalid character in host label {label:?}"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_port(p: &str) -> Result<(), String> {
+    match p.parse::<u16>() {
+        Ok(n) if n > 0 && p.bytes().all(|b| b.is_ascii_digit()) => Ok(()),
+        _ => Err(format!("invalid port {p:?}")),
     }
 }
 
@@ -1307,4 +1498,65 @@ fn d_reqlog_days() -> u32 {
 
 fn d_true() -> bool {
     true
+}
+
+#[cfg(test)]
+mod browser_config_tests {
+    use super::*;
+
+    fn parse(y: &str) -> Result<BrowserConfig, String> {
+        serde_yaml::from_str::<BrowserConfig>(y).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn defaults() {
+        let b = InboundConfig::default().http.browser;
+        assert_eq!(b.action, InboundAction::Block);
+        assert!(b.allowed_origins.is_empty());
+        assert!(b.allowed_hosts.is_empty());
+        assert!(!b.allow_any_origin);
+        assert!(b.allow_single_label_hosts);
+        assert!(parse("{}").unwrap().allow_single_label_hosts);
+    }
+
+    #[test]
+    fn accepts_valid_entries() {
+        let b = parse(
+            "action: alert\nallowed_origins: [\"https://chat.example.internal\", \"http://10.0.0.5:3000\", \"null\", \"https://[::1]:8080\", \"chrome-extension://abc\"]\nallowed_hosts: [\"shield.corp.example\", \"*.corp.example\", \"10.0.0.5\", \"Host.Example.\"]",
+        )
+        .unwrap();
+        assert_eq!(b.action, InboundAction::Alert);
+        assert_eq!(b.allowed_origins.len(), 5);
+    }
+
+    #[test]
+    fn rejects_bad_entries() {
+        for bad in [
+            "allowed_origins: [\"*\"]",
+            "allowed_origins: [\"https://a.example/\"]",
+            "allowed_origins: [\"https://a.example/path\"]",
+            "allowed_origins: [\"a.example\"]",
+            "allowed_origins: [\"https://user@a.example\"]",
+            "allowed_origins: [\"https://a.example:99999\"]",
+            "allowed_origins: [\"https://a.example:0\"]",
+            "allowed_origins: [\"https://bücher.example\"]",
+            "allowed_origins: [\"https://[zz]:1\"]",
+            "allowed_origins: [\"1https://a.example\"]",
+            "allowed_hosts: [\"a.example:8443\"]",
+            "allowed_hosts: [\"a.*.example\"]",
+            "allowed_hosts: [\"*\"]",
+            "allowed_hosts: [\"\"]",
+            "allowed_hosts: [\"bad host\"]",
+            "unknown_key: 1",
+        ] {
+            assert!(parse(bad).is_err(), "{bad} should be rejected");
+        }
+        assert!(parse("allow_any_origin: true\nallowed_origins: [\"*\"]").is_ok());
+    }
+
+    #[test]
+    fn full_config_path() {
+        let y = "upstream: { url: \"http://127.0.0.1:1\" }\nauth: { required: false }\ninbound:\n  http:\n    browser:\n      allowed_origins: [\"https://a.example/\"]\n";
+        assert!(crate::Config::from_yaml_str(y).is_err());
+    }
 }

@@ -21,6 +21,7 @@ pub mod jwt;
 #[allow(dead_code)]
 mod moderation;
 pub mod mtls;
+pub mod origin;
 mod pipeline;
 pub mod probe;
 mod quota;
