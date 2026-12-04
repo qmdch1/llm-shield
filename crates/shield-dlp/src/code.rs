@@ -329,8 +329,11 @@ impl Rule {
             };
             let Some(whole) = c.get(0) else { break };
             let core = c.get(group).unwrap_or(whole);
-            let step =
-                whole.start() + buf[whole.start()..].chars().next().map_or(1, char::len_utf8);
+            let step = whole.start()
+                + buf[whole.start()..]
+                    .chars()
+                    .next()
+                    .map_or(1, char::len_utf8);
             let acc = match check {
                 Some(f) => f(cx, &c),
                 None => Some(Accept::default()),
@@ -1028,12 +1031,9 @@ fn build_rules() -> Vec<Rule> {
             "path traversal to a sensitive file",
             ["../", "..\\", "..%", "%2e"],
             &format!(
-                r"((?:{UNIT}){{3,12}}{SENS_PATH})",
-                UNIT = r"(?:\.{2,4}[/\\]{1,2}|(?:\.\.|%2e%2e|\.%2e|%2e\.)(?:/|\\|%2f|%5c))",
-                SENS_PATH = format!(
-                    r"(?:etc{S}(?:passwd|shadow)|proc{S}self{S}environ|windows{S}win\.ini|windows{S}system32{S}config{S}sam|\.ssh{S}id_[a-z0-9_]*|\.aws{S}credentials)",
-                    S = r"(?:/|\\|%2f|%5c)"
-                )
+                r"((?:{unit}){{3,12}}(?:etc{s}(?:passwd|shadow)|proc{s}self{s}environ|windows{s}win\.ini|windows{s}system32{s}config{s}sam|\.ssh{s}id_[a-z0-9_]*|\.aws{s}credentials))",
+                unit = r"(?:\.{2,4}[/\\]{1,2}|(?:\.\.|%2e%2e|\.%2e|%2e\.)(?:/|\\|%2f|%5c))",
+                s = r"(?:/|\\|%2f|%5c)"
             )
         ),
         r!(
@@ -1223,8 +1223,8 @@ fn chk_iptables(cx: &Cx<'_>, c: &Captures<'_>) -> Option<Accept> {
     let (s, e) = (m.start(), m.end());
     let before_from = floor_boundary(cx.buf, s.saturating_sub(LOOK));
     let after_to = floor_boundary(cx.buf, (e + LOOK).min(cx.buf.len()));
-    let found = policy_re().is_match(&cx.buf[before_from..s])
-        || policy_re().is_match(&cx.buf[e..after_to]);
+    let found =
+        policy_re().is_match(&cx.buf[before_from..s]) || policy_re().is_match(&cx.buf[e..after_to]);
     found.then(|| Accept {
         reach: if after_to < e + LOOK && !cx.final_ {
             e + LOOK
@@ -1277,9 +1277,10 @@ fn chk_drop_table(cx: &Cx<'_>, c: &Captures<'_>) -> Option<Accept> {
     }
     let e = c.get(1)?.end();
     let to = floor_boundary(cx.buf, (e + LOOK).min(cx.buf.len()));
-    let recreated = create_table_re()
-        .captures_iter(&cx.buf[e..to])
-        .any(|m| m.get(1).is_some_and(|n| n.as_str().eq_ignore_ascii_case(name)));
+    let recreated = create_table_re().captures_iter(&cx.buf[e..to]).any(|m| {
+        m.get(1)
+            .is_some_and(|n| n.as_str().eq_ignore_ascii_case(name))
+    });
     if recreated {
         return None;
     }
@@ -1336,7 +1337,11 @@ fn stmt_end(cx: &Cx<'_>, p: usize) -> Option<Option<usize>> {
     }
     if lim < p + STMT_CAP || lim == buf.len() {
         // reached the end of the text
-        return if cx.final_ { Some(Some(lim)) } else { Some(None) };
+        return if cx.final_ {
+            Some(Some(lim))
+        } else {
+            Some(None)
+        };
     }
     None
 }
@@ -1382,7 +1387,7 @@ fn chk_delete(cx: &Cx<'_>, c: &Captures<'_>) -> Option<Accept> {
             }
             true
         }
-        Some(ch) if matches!(ch, ';' | '\n' | '\r' | ')' | '\'' | '"' | '`') => true,
+        Some(';' | '\n' | '\r' | ')' | '\'' | '"' | '`') => true,
         Some(_) if t.starts_with("--") => true,
         Some(_) => {
             let word: String = t
@@ -1447,7 +1452,11 @@ fn host_matches(host: &str, dom: &str) -> bool {
 /// paste / short-link host. Loopback is never risky.
 fn url_risky(s: &str) -> bool {
     let seps = |c: char| {
-        c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '(' | ')' | '|' | ';' | '<' | '>' | ',')
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\'' | '"' | '`' | '(' | ')' | '|' | ';' | '<' | '>' | ','
+            )
     };
     for tok in s.split(seps) {
         if tok.is_empty() || tok.starts_with('-') {
@@ -1775,13 +1784,7 @@ pub struct CodeScanner {
 impl CodeScanner {
     /// `None` when every category is off.
     pub fn new(cfg: DangerousCodeConfig) -> Option<Self> {
-        let acts = [
-            cfg.shell,
-            cfg.sql,
-            cfg.path,
-            cfg.template,
-            cfg.csv_formula,
-        ];
+        let acts = [cfg.shell, cfg.sql, cfg.path, cfg.template, cfg.csv_formula];
         if acts.iter().all(Option::is_none) {
             return None;
         }
