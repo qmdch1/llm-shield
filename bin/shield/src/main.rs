@@ -255,7 +255,29 @@ fn main() -> anyhow::Result<()> {
     serve(&config_path, config)
 }
 
+/// Startup file-permission checks: warns when the config file or the
+/// canary file is accessible to group/other; refuses to run with a
+/// world-writable config file or one owned by another non-root user.
+fn check_startup_files(path: &std::path::Path, config: &Config) -> anyhow::Result<()> {
+    if let Some(problem) = doctor::config_file_violation(path) {
+        anyhow::bail!("refusing to start: {problem}");
+    }
+    let canary = config.response_dlp.canary.as_ref().map(|c| &c.tokens_file);
+    for f in std::iter::once(path).chain(canary.map(|p| p.as_path())) {
+        if let Some(m) = doctor::loose_mode(f) {
+            tracing::warn!(
+                file = %f.display(),
+                mode = format!("{m:04o}"),
+                "file is accessible to group/other; run: chmod 600 {}",
+                f.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 fn serve(path: &std::path::Path, config: Config) -> anyhow::Result<()> {
+    check_startup_files(path, &config)?;
     tracing::info!(config = %path.display(), "configuration loaded");
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()

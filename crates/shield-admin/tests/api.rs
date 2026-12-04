@@ -849,7 +849,8 @@ async fn rejections_are_audited_without_the_token_and_throttled() {
 #[tokio::test]
 async fn every_response_carries_hardening_headers() {
     let e = env().await;
-    let cases: [(&str, bool, &[(&str, &str)], StatusCode); 5] = [
+    type Case<'a> = (&'a str, bool, &'a [(&'a str, &'a str)], StatusCode);
+    let cases: [Case; 5] = [
         ("/admin/events", true, &[], StatusCode::OK),
         ("/admin/events", false, &[], StatusCode::UNAUTHORIZED),
         (

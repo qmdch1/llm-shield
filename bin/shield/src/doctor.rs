@@ -90,6 +90,44 @@ fn mode_of(_: &Path) -> Option<u32> {
     None
 }
 
+/// The mode of `p` when group or other can read or write it (Unix).
+pub fn loose_mode(p: &Path) -> Option<u32> {
+    mode_of(p).filter(|m| m & 0o077 != 0)
+}
+
+/// Problems that make a config file untrustworthy: world-writable, or
+/// owned by another non-root user (Unix). `None` when fine or not checkable.
+pub fn config_file_violation(p: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let md = std::fs::metadata(p).ok()?;
+        if md.mode() & 0o002 != 0 {
+            return Some(format!(
+                "{} is world-writable (mode {:04o}); run: chmod 600 {}",
+                p.display(),
+                md.mode() & 0o777,
+                p.display()
+            ));
+        }
+        // The effective uid is the owner of a file we create ourselves.
+        let me = tempfile::NamedTempFile::new()
+            .ok()
+            .and_then(|f| f.as_file().metadata().ok())
+            .map(|m| m.uid())?;
+        if md.uid() != me && md.uid() != 0 {
+            return Some(format!(
+                "{} is owned by uid {} (not this user or root)",
+                p.display(),
+                md.uid()
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = p;
+    None
+}
+
 /// Data directory implied by a `sqlite://path` history URL.
 pub fn history_dir(url: &str) -> Option<PathBuf> {
     let path = url.strip_prefix("sqlite://")?.split('?').next()?;
@@ -140,10 +178,16 @@ pub fn check_files(cfg: &Config, config_path: &Path) -> Vec<Check> {
     if let Some(t) = cfg.tls.as_ref().filter(|t| t.enabled) {
         secret_files.push(t.key.clone());
     }
+    if let Some(t) = cfg.admin.tls.as_ref().filter(|t| t.enabled) {
+        secret_files.push(t.key.clone());
+    }
     if let Some(dir) = config_path.parent().map(|p| p.join("secrets")) {
         if let Ok(rd) = std::fs::read_dir(dir) {
             secret_files.extend(rd.flatten().map(|e| e.path()));
         }
+    }
+    if let Some(m) = config_file_violation(config_path) {
+        out.push(check("config_file", Status::Fail, m));
     }
     for f in secret_files {
         match (f.exists(), mode_of(&f)) {
@@ -229,7 +273,13 @@ pub fn check_files(cfg: &Config, config_path: &Path) -> Vec<Check> {
         }
     }
 
-    if let Some(t) = cfg.tls.as_ref().filter(|t| t.enabled) {
+    for (section, tls) in [
+        ("tls", cfg.tls.as_ref()),
+        ("admin.tls", cfg.admin.tls.as_ref()),
+    ] {
+        let Some(t) = tls.filter(|t| t.enabled) else {
+            continue;
+        };
         for (what, p) in [
             ("cert", Some(&t.cert)),
             ("key", Some(&t.key)),
@@ -240,12 +290,12 @@ pub fn check_files(cfg: &Config, config_path: &Path) -> Vec<Check> {
                     Ok(_) => out.push(check(
                         "tls",
                         Status::Ok,
-                        format!("tls.{what} {} readable", p.display()),
+                        format!("{section}.{what} {} readable", p.display()),
                     )),
                     Err(e) => out.push(check(
                         "tls",
                         Status::Fail,
-                        format!("tls.{what} {}: {e}", p.display()),
+                        format!("{section}.{what} {}: {e}", p.display()),
                     )),
                 }
             }
@@ -319,6 +369,34 @@ pub fn check_exposure(cfg: &Config) -> Check {
     }
 }
 
+/// Admin listener exposure: loopback is fine; a non-loopback listener is
+/// fine with `admin.tls` (mTLS noted) and a warning without (the token
+/// travels in clear text).
+pub fn check_admin_exposure(cfg: &Config) -> Option<Check> {
+    let tls = cfg.admin.tls.as_ref().filter(|t| t.enabled);
+    Some(match cfg.listen.admin {
+        None => check("admin", Status::Info, "admin API disabled"),
+        Some(a) if a.ip().is_loopback() => {
+            check("admin", Status::Ok, format!("admin {a} (loopback)"))
+        }
+        Some(a) => match tls {
+            Some(t) => check(
+                "admin",
+                Status::Ok,
+                format!(
+                    "admin {a} is not loopback; served over TLS, mTLS {}",
+                    if t.client_ca.is_some() { "on" } else { "off" }
+                ),
+            ),
+            None => check(
+                "admin",
+                Status::Warn,
+                format!("admin {a} is not loopback and has no admin.tls: the admin token travels in clear text; enable admin.tls (and client_ca) or use loopback + SSH"),
+            ),
+        },
+    })
+}
+
 /// Static address checks (no I/O).
 pub fn check_addresses(cfg: &Config) -> Vec<Check> {
     let mut out = vec![check_exposure(cfg)];
@@ -337,15 +415,7 @@ pub fn check_addresses(cfg: &Config) -> Vec<Check> {
             }
         ),
     ));
-    match cfg.listen.admin {
-        None => out.push(check("admin", Status::Info, "admin API disabled")),
-        Some(a) if !a.ip().is_loopback() => out.push(check(
-            "admin",
-            Status::Warn,
-            format!("admin {a} is not loopback; expose it only on a management network"),
-        )),
-        Some(a) => out.push(check("admin", Status::Ok, format!("admin {a} (loopback)"))),
-    }
+    out.extend(check_admin_exposure(cfg));
     if cfg.auth.required && cfg.auth.keys.is_empty() {
         out.push(check("auth", Status::Fail, "auth.required but no keys"));
     }
