@@ -60,9 +60,17 @@ const DETECTOR: &str = "shield.proxy";
 /// Liveness endpoint path (also used by `shield health`).
 pub const HEALTH_PATH: &str = "/healthz";
 
+/// Listener-level rules (no request): global connection cap reached,
+/// per-IP connection cap reached (D4).
+pub(crate) const RULE_MAX_CONNECTIONS: &str = "max_connections";
+pub(crate) const RULE_MAX_CONNECTIONS_PER_IP: &str = "max_connections_per_ip";
+/// Request body below `inbound.http.min_body_rate_bps` (slow POST, D5).
+pub(crate) const RULE_SLOW_BODY: &str = "body_rate_too_low";
+
 /// Transport rejections that unauthenticated or flooding clients can
-/// trigger once per request (404, probes, 401, 405, 429, IP deny). Their
-/// events are aggregated per client address and rule (OPS-1).
+/// trigger once per request or connection (404, probes, 401, 405, 429, IP
+/// deny, connection caps, slow bodies). Their events are aggregated per
+/// client address and rule (OPS-1).
 const AGGREGATED_RULES: &[&str] = &[
     "ip_denied",
     "rate_limit_ip",
@@ -76,7 +84,188 @@ const AGGREGATED_RULES: &[&str] = &[
     crate::origin::RULE_CROSS_SITE,
     crate::origin::RULE_NULL,
     crate::origin::RULE_HOST,
+    RULE_MAX_CONNECTIONS,
+    RULE_MAX_CONNECTIONS_PER_IP,
+    RULE_SLOW_BODY,
 ];
+
+/// Grace period before `inbound.http.min_body_rate_bps` is enforced.
+const BODY_RATE_GRACE: Duration = Duration::from_secs(5);
+
+/// Transport events raised by the listener outside any request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConnEvent {
+    /// `inbound.http.max_connections` reached: accepting is paused.
+    MaxConnections,
+    /// `inbound.http.max_connections_per_ip` reached: connection dropped.
+    MaxConnectionsPerIp,
+}
+
+impl ConnEvent {
+    fn spec(self) -> (&'static str, Category, Severity, &'static str, bool) {
+        match self {
+            ConnEvent::MaxConnections => (
+                RULE_MAX_CONNECTIONS,
+                Category::ResourceAbuse,
+                Severity::Medium,
+                "connection limit reached",
+                false,
+            ),
+            ConnEvent::MaxConnectionsPerIp => (
+                RULE_MAX_CONNECTIONS_PER_IP,
+                Category::RateLimit,
+                Severity::Low,
+                "per-ip connection limit",
+                false,
+            ),
+        }
+    }
+}
+
+/// Publishes a listener event for `peer` in the background (the accept loop
+/// and connection tasks never wait for sinks). Aggregated per address and
+/// rule like request-level rejections; a violation is always recorded and
+/// a resulting block always published (OPS-1). `detail` is built only when
+/// the event is published.
+pub(crate) fn spawn_connection_event(
+    state: &AppState,
+    peer: IpAddr,
+    ev: ConnEvent,
+    detail: impl FnOnce() -> String,
+) {
+    let (rule_id, category, severity, reason, violation) = ev.spec();
+    let admitted = gate_addr(state, &peer, rule_id);
+    if admitted.is_none() && !violation {
+        return;
+    }
+    let state = state.clone();
+    let evidence = detail();
+    tokio::spawn(async move {
+        emit_transport(
+            &state,
+            &Source::from_peer(peer),
+            None,
+            DETECTOR,
+            category,
+            rule_id,
+            severity,
+            reason,
+            evidence,
+            admitted,
+            violation,
+            false,
+        )
+        .await;
+    });
+}
+
+/// Aggregation gate for (client address, rule); see `event_gate::EventGate`.
+fn gate_addr(state: &AppState, ip: &IpAddr, rule_id: &'static str) -> Option<u64> {
+    let v6 = state.config().inbound.rate_limit.ipv6_prefix;
+    let addr = crate::ratelimit::ip_key(ip, v6);
+    state.inner.event_gate.admit(addr, rule_id)
+}
+
+/// A transport event, tied to a request (`request`: id and path) or not.
+fn transport_ev(
+    source: &Source,
+    request: Option<(Uuid, &str)>,
+    kind: EventKind,
+    action: Action,
+) -> SecurityEvent {
+    let ev = SecurityEvent::new(kind, source.clone(), Stage::Transport, action);
+    match request {
+        Some((id, path)) => ev.with_request(id, path),
+        None => ev,
+    }
+}
+
+/// Publishes a transport rejection; `admitted` is the aggregation gate's
+/// verdict (`None`: suppressed). With `violation`, a block-list violation
+/// is recorded first, and a resulting block is published even when the
+/// event itself is suppressed.
+#[allow(clippy::too_many_arguments)]
+async fn emit_transport(
+    state: &AppState,
+    source: &Source,
+    request: Option<(Uuid, &str)>,
+    detector: &'static str,
+    category: Category,
+    rule_id: &'static str,
+    severity: Severity,
+    reason: &str,
+    evidence: String,
+    admitted: Option<u64>,
+    violation: bool,
+    shadow: bool,
+) {
+    let mut finding = Finding::deterministic(detector, rule_id, category)
+        .with_stage(Stage::Transport)
+        .with_evidence(evidence.clone());
+    let block = if violation {
+        state
+            .registry()
+            .blocklist
+            .record_violation(&Violation {
+                request_id: request.map(|r| r.0),
+                source: source.clone(),
+                stage: Stage::Transport,
+                findings: vec![finding.clone()],
+                enforced: true,
+            })
+            .await
+    } else {
+        None
+    };
+    if admitted.is_none() && block.is_none() {
+        return;
+    }
+    let suppressed = admitted.unwrap_or(0);
+    let reason = if suppressed > 0 {
+        finding = finding.with_evidence(format!("{evidence} (+{suppressed} similar suppressed)"));
+        format!("{reason} (+{suppressed} similar suppressed)")
+    } else {
+        reason.to_string()
+    };
+    let ev = transport_ev(
+        source,
+        request,
+        EventKind::InboundBlocked,
+        Action::Block {
+            reason: reason.clone(),
+        },
+    )
+    .with_severity(severity)
+    .with_findings(vec![finding])
+    .with_reason(reason)
+    .with_shadow(shadow)
+    .with_block(block.clone());
+    state.registry().publish(&ev).await;
+    publish_quarantine(state, source, request, block).await;
+}
+
+async fn publish_quarantine(
+    state: &AppState,
+    source: &Source,
+    request: Option<(Uuid, &str)>,
+    block: Option<BlockInfo>,
+) {
+    let Some(block) = block else { return };
+    let action = match block.until {
+        Some(until) => Action::Quarantine {
+            target: block.target.clone(),
+            level: block.level,
+            until,
+        },
+        None => Action::Block {
+            reason: format!("manual_release:{}", block.target),
+        },
+    };
+    let ev = transport_ev(source, request, EventKind::PrincipalQuarantined, action)
+        .with_severity(Severity::High)
+        .with_block(Some(block));
+    state.registry().publish(&ev).await;
+}
 
 /// Connection metadata inserted by the server for every request.
 #[derive(Debug, Clone, Copy)]
@@ -206,48 +395,26 @@ impl Ctx<'_> {
             Some(d) => format!("{} {d}", truncate_path(&self.path)),
             None => truncate_path(&self.path),
         };
-        let mut finding = Finding::deterministic(detector, rule_id, category)
-            .with_stage(Stage::Transport)
-            .with_evidence(evidence.clone());
-        let block = if violation {
-            self.record_violation(Stage::Transport, vec![finding.clone()], true)
-                .await
-        } else {
-            None
-        };
-        if admitted.is_none() && block.is_none() {
-            return;
-        }
-        let suppressed = admitted.unwrap_or(0);
-        let reason = if suppressed > 0 {
-            finding =
-                finding.with_evidence(format!("{evidence} (+{suppressed} similar suppressed)"));
-            format!("{reason} (+{suppressed} similar suppressed)")
-        } else {
-            reason.to_string()
-        };
-        let ev = self
-            .event(
-                EventKind::InboundBlocked,
-                Stage::Transport,
-                Action::Block {
-                    reason: reason.clone(),
-                },
-            )
-            .with_severity(severity)
-            .with_findings(vec![finding])
-            .with_reason(reason)
-            .with_shadow(shadow)
-            .with_block(block.clone());
-        self.state.registry().publish(&ev).await;
-        self.publish_quarantine(block).await;
+        emit_transport(
+            self.state,
+            &self.source,
+            Some((self.request_id, &self.path)),
+            detector,
+            category,
+            rule_id,
+            severity,
+            reason,
+            evidence,
+            admitted,
+            violation,
+            shadow,
+        )
+        .await;
     }
 
     /// Aggregation gate for (client address, rule); see `event_gate::EventGate`.
     fn gate(&self, rule_id: &'static str) -> Option<u64> {
-        let v6 = self.state.config().inbound.rate_limit.ipv6_prefix;
-        let addr = crate::ratelimit::ip_key(&self.source.client_ip, v6);
-        self.state.inner.event_gate.admit(addr, rule_id)
+        gate_addr(self.state, &self.source.client_ip, rule_id)
     }
 
     async fn record_violation(
@@ -270,22 +437,13 @@ impl Ctx<'_> {
     }
 
     async fn publish_quarantine(&self, block: Option<BlockInfo>) {
-        let Some(block) = block else { return };
-        let action = match block.until {
-            Some(until) => Action::Quarantine {
-                target: block.target.clone(),
-                level: block.level,
-                until,
-            },
-            None => Action::Block {
-                reason: format!("manual_release:{}", block.target),
-            },
-        };
-        let ev = self
-            .event(EventKind::PrincipalQuarantined, Stage::Transport, action)
-            .with_severity(Severity::High)
-            .with_block(Some(block));
-        self.state.registry().publish(&ev).await;
+        publish_quarantine(
+            self.state,
+            &self.source,
+            Some((self.request_id, &self.path)),
+            block,
+        )
+        .await;
     }
 }
 
@@ -678,23 +836,34 @@ async fn handle_inner(
     if declared.is_some_and(|n| n > limit) {
         return Err(ApiError::payload_too_large());
     }
-    let body_timeout = Duration::from_secs(cfg.inbound.http.body_read_timeout_s);
-    let bytes = match tokio::time::timeout(
-        body_timeout,
-        axum::body::to_bytes(req.into_body(), limit),
+    // Total timeout plus a minimum average rate after a grace period, so
+    // a slow POST cannot hold a connection and an in-flight slot for the
+    // whole timeout (D5).
+    let http = &cfg.inbound.http;
+    let bytes = match read_body(
+        req.into_body(),
+        limit,
+        declared,
+        Duration::from_secs(http.body_read_timeout_s),
+        http.min_body_rate_bps,
+        BODY_RATE_GRACE,
     )
     .await
     {
-        Err(_) => {
-            return Err(ApiError::new(
-                StatusCode::REQUEST_TIMEOUT,
-                "invalid_request_error",
-                "request_timeout",
-                "Request body read timed out.",
-            ))
+        Ok(b) => b,
+        Err(BodyError::TooLarge) => return Err(ApiError::payload_too_large()),
+        Err(BodyError::Timeout) => return Err(ApiError::request_timeout()),
+        Err(BodyError::TooSlow) => {
+            cx.transport_event(
+                Category::ResourceAbuse,
+                RULE_SLOW_BODY,
+                Severity::Low,
+                "request body below minimum rate",
+                false,
+            )
+            .await;
+            return Err(ApiError::request_timeout());
         }
-        Ok(Err(_)) => return Err(ApiError::payload_too_large()),
-        Ok(Ok(b)) => b,
     };
     let permit = global_permit(state)?;
 
@@ -1090,6 +1259,83 @@ async fn handle_inner(
     .await
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum BodyError {
+    /// Over the size limit, or the body stream failed.
+    TooLarge,
+    /// `body_read_timeout_s` elapsed.
+    Timeout,
+    /// Average rate below `min_body_rate_bps` after the grace period.
+    TooSlow,
+}
+
+/// Reads a request body of at most `limit` bytes within `timeout`. With
+/// `min_rate_bps > 0`, the average rate since the start must stay at or
+/// above it once `grace` has passed (checked while waiting, so a stalled
+/// client is cut at the moment its average drops below the floor). A body
+/// that arrives in one chunk is returned without copying.
+async fn read_body(
+    body: Body,
+    limit: usize,
+    size_hint: Option<usize>,
+    timeout: Duration,
+    min_rate_bps: u64,
+    grace: Duration,
+) -> Result<Bytes, BodyError> {
+    let start = tokio::time::Instant::now();
+    let deadline = start + timeout;
+    let mut stream = body.into_data_stream();
+    let mut first: Option<Bytes> = None;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut received: u64 = 0;
+    let sleep = tokio::time::sleep_until(deadline);
+    tokio::pin!(sleep);
+    loop {
+        // The instant at which `received` bytes fall below the floor.
+        let slow_at = (min_rate_bps > 0).then(|| {
+            let needed = Duration::from_millis(received.saturating_mul(1000) / min_rate_bps);
+            start + grace.max(needed)
+        });
+        let rate_bound = slow_at.filter(|t| *t < deadline);
+        sleep.as_mut().reset(rate_bound.unwrap_or(deadline));
+        tokio::select! {
+            chunk = stream.next() => match chunk {
+                None => break,
+                Some(Err(_)) => return Err(BodyError::TooLarge),
+                Some(Ok(c)) => {
+                    received = received.saturating_add(c.len() as u64);
+                    if received > limit as u64 {
+                        return Err(BodyError::TooLarge);
+                    }
+                    match first.take() {
+                        None if buf.is_empty() => first = Some(c),
+                        prev => {
+                            if let Some(f) = prev {
+                                let want = size_hint.unwrap_or(0).max(f.len() + c.len());
+                                buf.reserve(want.min(limit));
+                                buf.extend_from_slice(&f);
+                            }
+                            buf.extend_from_slice(&c);
+                        }
+                    }
+                }
+            },
+            () = &mut sleep => {
+                return Err(if rate_bound.is_some() {
+                    BodyError::TooSlow
+                } else {
+                    BodyError::Timeout
+                });
+            }
+        }
+    }
+    Ok(if buf.is_empty() {
+        first.unwrap_or_default()
+    } else {
+        Bytes::from(buf)
+    })
+}
+
 /// A block-level finding of the risk tracker (`risk.cumulative` /
 /// `risk.oracle`).
 fn risk_finding(rule: &'static str, evidence: String) -> Finding {
@@ -1464,4 +1710,77 @@ async fn forward_generation(
     }
     drop(held);
     Ok(json_response(StatusCode::OK, &v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::channel::mpsc;
+    use futures::SinkExt;
+    use std::convert::Infallible;
+
+    type Tx = mpsc::Sender<Result<Bytes, Infallible>>;
+
+    fn channel_body() -> (Tx, Body) {
+        let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(16);
+        (tx, Body::from_stream(rx))
+    }
+
+    const S: Duration = Duration::from_secs(1);
+    const MS: Duration = Duration::from_millis(1);
+
+    #[tokio::test]
+    async fn body_single_chunk_and_split() {
+        let b = read_body(Body::from("hello"), 10, None, S, 0, S).await;
+        assert_eq!(b.unwrap(), Bytes::from_static(b"hello"));
+        let (mut tx, body) = channel_body();
+        tokio::spawn(async move {
+            for p in ["ab", "cd", "e"] {
+                tx.send(Ok(Bytes::from_static(p.as_bytes()))).await.unwrap();
+            }
+        });
+        let b = read_body(body, 10, Some(5), S, 0, S).await;
+        assert_eq!(b.unwrap(), Bytes::from_static(b"abcde"));
+        let b = read_body(Body::from("0123456789x"), 10, None, S, 0, S).await;
+        assert_eq!(b.unwrap_err(), BodyError::TooLarge);
+    }
+
+    #[tokio::test]
+    async fn body_total_timeout() {
+        let (_tx, body) = channel_body();
+        let b = read_body(body, 10, None, 100 * MS, 0, S).await;
+        assert_eq!(b.unwrap_err(), BodyError::Timeout);
+    }
+
+    /// Below the floor after the grace period: cut while waiting, before
+    /// the total timeout.
+    #[tokio::test]
+    async fn body_below_min_rate_after_grace() {
+        let (mut tx, body) = channel_body();
+        tokio::spawn(async move {
+            tx.send(Ok(Bytes::from_static(b"x"))).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop(tx);
+        });
+        let t0 = std::time::Instant::now();
+        // 1 byte at >= 1000 B/s: below the floor as soon as the grace ends.
+        let b = read_body(body, 100, None, 5 * S, 1000, 150 * MS).await;
+        assert_eq!(b.unwrap_err(), BodyError::TooSlow);
+        assert!(t0.elapsed() < 2 * S, "{:?}", t0.elapsed());
+    }
+
+    /// A trickle that keeps the average above the floor completes.
+    #[tokio::test]
+    async fn body_trickle_above_min_rate_completes() {
+        let (mut tx, body) = channel_body();
+        tokio::spawn(async move {
+            for _ in 0..6 {
+                tx.send(Ok(Bytes::from(vec![b'a'; 100]))).await.unwrap();
+                tokio::time::sleep(50 * MS).await;
+            }
+        });
+        // 100 B / 50 ms = 2000 B/s against a 500 B/s floor.
+        let b = read_body(body, 1000, None, 5 * S, 500, 100 * MS).await;
+        assert_eq!(b.unwrap().len(), 600);
+    }
 }

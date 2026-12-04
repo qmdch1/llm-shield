@@ -113,6 +113,17 @@ impl ApiError {
         )
     }
 
+    /// The request body did not arrive in time (total timeout, or below the
+    /// minimum transfer rate: slow POST).
+    pub fn request_timeout() -> Self {
+        Self::new(
+            StatusCode::REQUEST_TIMEOUT,
+            "invalid_request_error",
+            "request_timeout",
+            "Request body read timed out.",
+        )
+    }
+
     pub fn overloaded() -> Self {
         Self::new(
             StatusCode::SERVICE_UNAVAILABLE,
