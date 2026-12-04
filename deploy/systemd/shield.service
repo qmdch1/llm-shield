@@ -8,6 +8,9 @@ Description=LLM Shield security reverse proxy
 Documentation=https://github.com/qmdch1/llm-shield
 After=network-online.target
 Wants=network-online.target
+# Never give up restarting: without this, ~5 failed starts in 10 s leave the unit
+# in start-limit-hit and the LLM unreachable until an operator intervenes.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -15,8 +18,9 @@ User=shield
 Group=shield
 ExecStart=/usr/local/bin/shield --config /etc/shield/shield.yaml --log-format json
 Restart=on-failure
-RestartSec=2s
-TimeoutStopSec=15s
+RestartSec=5s
+# Graceful drain of in-flight streams takes up to ~25-30 s.
+TimeoutStopSec=45s
 LimitNOFILE=65536
 
 # Hardening: the process only needs to write its data directory.
