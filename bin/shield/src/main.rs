@@ -92,18 +92,24 @@ async fn build_registry(cfg: &Config) -> anyhow::Result<(Registry, Services)> {
         .await
         .context("starting history store")?;
 
-    let auto_block = Arc::new(shield_block::AutoBlock::with_options(
+    let mut auto_block = shield_block::AutoBlock::with_options(
         &cfg.auto_block,
         Some(history_sink.clone()),
         shield_block::AutoBlockOptions {
             strike_threshold: cfg.auto_block.strike_threshold,
             ..Default::default()
         },
-    ));
+    );
+    if let Some(kd) = kernel_drop(&cfg.auto_block.kernel_drop, &history_sink)? {
+        auto_block = auto_block.with_kernel_drop(kd);
+    }
+    let auto_block = Arc::new(auto_block);
     let restored = auto_block.restore().await.context("restoring blocks")?;
     if restored > 0 {
         tracing::info!(restored, "restored active blocks");
     }
+    // Flush the nft sets and re-add the restored blocks (kernel_drop).
+    auto_block.kernel_drop_resync();
 
     let notify = shield_notify::spawn(&cfg.notify, history_sink.clone())
         .await
@@ -151,6 +157,42 @@ async fn build_registry(cfg: &Config) -> anyhow::Result<(Registry, Services)> {
             admin,
         },
     ))
+}
+
+/// Starts the nft worker for `auto_block.kernel_drop` (Linux nftables).
+/// Invalid set/table names refuse startup; a missing `nft` binary only
+/// warns (failures are logged and reported as `system.degraded`).
+fn kernel_drop(
+    cfg: &shield_config::KernelDropConfig,
+    events: &Arc<shield_history::HistorySink>,
+) -> anyhow::Result<Option<shield_block::kernel::KernelDrop>> {
+    use shield_block::kernel::{find_nft, CommandRunner, KernelDrop, KernelDropOptions};
+    if !cfg.enabled {
+        return Ok(None);
+    }
+    if find_nft().is_none() {
+        tracing::warn!("auto_block.kernel_drop is enabled but the nft binary was not found; blocked IPs will not be dropped in the kernel (install nftables, see deploy/kernel-drop/README.md)");
+    }
+    let events: Arc<dyn shield_core::EventSink> = events.clone();
+    let kd = KernelDrop::spawn(
+        cfg,
+        Arc::new(CommandRunner::system()),
+        KernelDropOptions {
+            events: Some(events),
+            ..Default::default()
+        },
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let t = kd.target();
+    tracing::info!(
+        family = t.family.as_str(),
+        table = %t.table,
+        set_v4 = %t.set_v4,
+        set_v6 = %t.set_v6,
+        after_level = kd.after_level(),
+        "kernel_drop enabled"
+    );
+    Ok(Some(kd))
 }
 
 /// Response DLP with the options the config exposes (`pii_mask`,

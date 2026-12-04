@@ -1,0 +1,919 @@
+//! Kernel-level drop of repeatedly blocked IPs (`auto_block.kernel_drop`,
+//! docs/06) through nftables sets.
+//!
+//! [`crate::AutoBlock`] decides *which* addresses belong in the kernel
+//! sets (see [`crate::AutoBlock::with_kernel_drop`]); this module owns the
+//! nftables side: set naming, command construction, and one background
+//! task that runs `nft`.
+//!
+//! # Set naming
+//!
+//! `auto_block.kernel_drop.ipset` is either a set name (`shield_block`,
+//! table `inet shield`) or `"<family> <table> <set>"` (family `inet`, `ip`
+//! or `ip6`). IPv4 and IPv6 need separately typed sets:
+//!
+//! | set | type | flags | elements |
+//! |---|---|---|---|
+//! | `<set>` | `ipv4_addr` | `timeout` | single addresses |
+//! | `<set>6` | `ipv6_addr` | `interval, timeout` | the IPv6 block bucket (`/64` by default, see [`crate::AutoBlock::with_ipv6_prefix`]) |
+//!
+//! With family `ip` only the IPv4 set is managed, with `ip6` only the IPv6
+//! set. `deploy/kernel-drop/shield-block.nft` creates the default table,
+//! both sets and the input-chain drop rules.
+//!
+//! # Commands
+//!
+//! `nft` is spawned directly with an argument vector (never a shell). Every
+//! token is a fixed keyword, a name validated by [`NftTarget::parse`]
+//! (`[A-Za-z_][A-Za-z0-9_]{0,63}`), or an address / number formatted by
+//! Rust. An upsert is the transaction
+//!
+//! ```text
+//! add element inet shield shield_block { 192.0.2.7 } ;
+//! delete element inet shield shield_block { 192.0.2.7 } ;
+//! add element inet shield shield_block { 192.0.2.7 timeout 600s }
+//! ```
+//!
+//! (the leading add/delete pair removes a possibly existing element without
+//! failing when it does not exist, so the timeout is always replaced; this
+//! works on kernels without `destroy element`). A removal is the add/delete
+//! pair alone. Many operations are coalesced into one invocation. Timed
+//! blocks get an element timeout so the kernel expires them even if Shield
+//! dies; indefinite blocks get none.
+//!
+//! # Flow control
+//!
+//! Operations go through a bounded channel ([`KernelDropOptions::queue_capacity`])
+//! to a single task, which coalesces them per element (last write wins) into
+//! batches of at most [`KernelDropOptions::max_batch`] and runs one `nft` at a
+//! time with a 5 s timeout. When the queue is full the operation is dropped,
+//! counted ([`KernelDropStats::dropped`]) and a full re-sync is scheduled
+//! (the next block-map sweep sends a snapshot), so a flood never spawns
+//! unbounded processes and a dropped removal is repaired. Failures are
+//! logged at most once a minute and reported once per failure streak as a
+//! `system.degraded` event.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use shield_config::KernelDropConfig;
+use shield_core::{
+    Action, Category, EventKind, EventSink, Finding, SecurityEvent, Severity, Source, Stage,
+};
+use tokio::sync::{mpsc, oneshot};
+
+/// Table used when `ipset` is a bare set name.
+pub const DEFAULT_TABLE: &str = "shield";
+/// Timeout of one `nft` invocation.
+pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default queue capacity (operations waiting for the worker).
+pub const DEFAULT_QUEUE_CAPACITY: usize = 4096;
+/// Default maximum number of element operations per `nft` invocation.
+pub const DEFAULT_MAX_BATCH: usize = 128;
+/// Elements per `nft` invocation during a re-sync.
+pub const RESYNC_CHUNK: usize = 512;
+/// Longest element timeout written. Older kernels / nft releases reject
+/// timeouts above 2^31 ms (~24.8 days); a longer timed block is dropped in
+/// the kernel for 23 days and stays blocked by Shield afterwards.
+pub const MAX_ELEMENT_TIMEOUT: Duration = Duration::from_secs(23 * 24 * 3600);
+/// Minimum interval between two failure log lines.
+const LOG_EVERY: Duration = Duration::from_secs(60);
+/// Longest name accepted for a table or set.
+const MAX_NAME: usize = 64;
+
+/// Invalid `kernel_drop` configuration or missing runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelDropError(pub String);
+
+impl fmt::Display for KernelDropError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for KernelDropError {}
+
+/// nftables address family of the table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Family {
+    Inet,
+    Ip,
+    Ip6,
+}
+
+impl Family {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Family::Inet => "inet",
+            Family::Ip => "ip",
+            Family::Ip6 => "ip6",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "inet" => Some(Family::Inet),
+            "ip" => Some(Family::Ip),
+            "ip6" => Some(Family::Ip6),
+            _ => None,
+        }
+    }
+
+    /// The IPv4 set is managed (a rule in this family sees IPv4 packets).
+    pub fn has_v4(self) -> bool {
+        matches!(self, Family::Inet | Family::Ip)
+    }
+
+    /// The IPv6 set is managed.
+    pub fn has_v6(self) -> bool {
+        matches!(self, Family::Inet | Family::Ip6)
+    }
+}
+
+/// `[A-Za-z_][A-Za-z0-9_]{0,63}`: nft identifiers cannot start with a
+/// digit, and nothing outside this charset ever reaches the command line.
+pub fn valid_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= MAX_NAME
+        && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+}
+
+/// Where elements go: `<family> <table>`, `set_v4` (IPv4) and `set_v6`
+/// (`<set>6`, IPv6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NftTarget {
+    pub family: Family,
+    pub table: String,
+    pub set_v4: String,
+    pub set_v6: String,
+}
+
+impl NftTarget {
+    /// Parses `auto_block.kernel_drop.ipset`: `"<set>"` (table `inet
+    /// shield`) or `"<family> <table> <set>"`.
+    pub fn parse(ipset: &str) -> Result<Self, KernelDropError> {
+        let parts: Vec<&str> = ipset.split_whitespace().collect();
+        let (family, table, set) = match parts.as_slice() {
+            [set] => (Family::Inet, DEFAULT_TABLE, *set),
+            [fam, table, set] => {
+                let family = Family::parse(fam).ok_or_else(|| {
+                    KernelDropError(format!(
+                        "auto_block.kernel_drop.ipset: family {fam:?} must be inet, ip or ip6"
+                    ))
+                })?;
+                (family, *table, *set)
+            }
+            _ => {
+                return Err(KernelDropError(format!(
+                    "auto_block.kernel_drop.ipset {ipset:?}: expected \"<set>\" or \"<family> <table> <set>\""
+                )))
+            }
+        };
+        for (what, name) in [("table", table), ("set", set)] {
+            if !valid_name(name) {
+                return Err(KernelDropError(format!(
+                    "auto_block.kernel_drop.ipset: {what} name {name:?} must match [A-Za-z_][A-Za-z0-9_]{{0,63}}"
+                )));
+            }
+        }
+        let set_v6 = format!("{set}6");
+        if !valid_name(&set_v6) {
+            return Err(KernelDropError(format!(
+                "auto_block.kernel_drop.ipset: set name {set:?} is too long (the IPv6 set {set_v6:?} must fit in {MAX_NAME} characters)"
+            )));
+        }
+        Ok(Self {
+            family,
+            table: table.to_string(),
+            set_v4: set.to_string(),
+            set_v6,
+        })
+    }
+
+    /// The sets this target manages: `(set, is_v6)`.
+    pub fn managed_sets(&self) -> Vec<(&str, bool)> {
+        let mut v = Vec::with_capacity(2);
+        if self.family.has_v4() {
+            v.push((self.set_v4.as_str(), false));
+        }
+        if self.family.has_v6() {
+            v.push((self.set_v6.as_str(), true));
+        }
+        v
+    }
+
+    fn set_for(&self, e: &Element) -> &str {
+        match e {
+            Element::V4(_) => &self.set_v4,
+            Element::V6(_) => &self.set_v6,
+        }
+    }
+
+    /// The element for a blocked address, or `None` when it must never be
+    /// dropped in the kernel or the family does not carry it. IPv4-mapped
+    /// IPv6 is folded to IPv4; IPv6 becomes its `/v6_prefix` network.
+    /// Loopback, unspecified, multicast and broadcast addresses (and IPv6
+    /// networks containing `::1` or starting at `::`) are refused.
+    pub fn element(&self, ip: IpAddr, v6_prefix: u8) -> Option<Element> {
+        match ip.to_canonical() {
+            IpAddr::V4(v4) => {
+                if !self.family.has_v4()
+                    || v4.is_loopback()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || v4.is_multicast()
+                {
+                    return None;
+                }
+                Some(Element::V4(v4))
+            }
+            IpAddr::V6(v6) => {
+                if !self.family.has_v6() || v6.is_multicast() {
+                    return None;
+                }
+                let net = Ipv6Net::new(v6, v6_prefix.clamp(1, 128)).ok()?.trunc();
+                if net.contains(&Ipv6Addr::LOCALHOST) || net.network().is_unspecified() {
+                    return None;
+                }
+                Some(Element::V6(net))
+            }
+        }
+    }
+
+    fn command(&self, out: &mut Vec<String>, verb: &str, set: &str, body: Vec<String>) {
+        if !out.is_empty() {
+            out.push(";".into());
+        }
+        out.extend(
+            [verb, "element", self.family.as_str(), &self.table, set, "{"]
+                .into_iter()
+                .map(String::from),
+        );
+        out.extend(body);
+        out.push("}".into());
+    }
+
+    fn flush(&self, out: &mut Vec<String>, set: &str) {
+        if !out.is_empty() {
+            out.push(";".into());
+        }
+        out.extend(
+            ["flush", "set", self.family.as_str(), &self.table, set]
+                .into_iter()
+                .map(String::from),
+        );
+    }
+
+    /// Arguments of one `nft` invocation applying `ops` in one transaction.
+    pub fn batch_args(&self, ops: &[Op]) -> Vec<String> {
+        let mut out = Vec::new();
+        for op in ops {
+            let e = op.element();
+            let set = self.set_for(&e);
+            // add + delete: removes an existing element, never fails on a missing one.
+            self.command(&mut out, "add", set, vec![e.to_string()]);
+            self.command(&mut out, "delete", set, vec![e.to_string()]);
+            if let Op::Add { timeout, .. } = op {
+                self.command(&mut out, "add", set, element_tokens(&e, *timeout));
+            }
+        }
+        out
+    }
+
+    /// Arguments of the `nft` invocations of a re-sync: the first flushes
+    /// the managed sets, every invocation adds up to [`RESYNC_CHUNK`]
+    /// elements.
+    pub fn resync_args(&self, entries: &[(Element, Option<Duration>)]) -> Vec<Vec<String>> {
+        let mut first = Vec::new();
+        for (set, _) in self.managed_sets() {
+            self.flush(&mut first, set);
+        }
+        let mut invocations = vec![first];
+        let mut chunks = entries.chunks(RESYNC_CHUNK);
+        if let Some(c) = chunks.next() {
+            self.add_many(&mut invocations[0], c);
+        }
+        for c in chunks {
+            let mut v = Vec::new();
+            self.add_many(&mut v, c);
+            invocations.push(v);
+        }
+        invocations
+    }
+
+    fn add_many(&self, out: &mut Vec<String>, entries: &[(Element, Option<Duration>)]) {
+        for v6 in [false, true] {
+            let mut body = Vec::new();
+            for (e, t) in entries.iter().filter(|(e, _)| e.is_v6() == v6) {
+                if !body.is_empty() {
+                    body.push(",".into());
+                }
+                body.extend(element_tokens(e, *t));
+            }
+            if !body.is_empty() {
+                let set = if v6 { &self.set_v6 } else { &self.set_v4 };
+                self.command(out, "add", set, body);
+            }
+        }
+    }
+
+    /// `nft list set <family> <table> <set>` (doctor).
+    pub fn list_args(&self, set: &str) -> Vec<String> {
+        ["list", "set", self.family.as_str(), &self.table, set]
+            .into_iter()
+            .map(String::from)
+            .collect()
+    }
+}
+
+/// The `timeout` of an element: whole seconds rounded up, 1 s ..
+/// [`MAX_ELEMENT_TIMEOUT`].
+pub fn timeout_secs(d: Duration) -> u64 {
+    let ms = d.as_millis().min(u128::from(u64::MAX)) as u64;
+    ms.div_ceil(1000).clamp(1, MAX_ELEMENT_TIMEOUT.as_secs())
+}
+
+fn element_tokens(e: &Element, timeout: Option<Duration>) -> Vec<String> {
+    let mut v = vec![e.to_string()];
+    if let Some(t) = timeout {
+        v.push("timeout".into());
+        v.push(format!("{}s", timeout_secs(t)));
+    }
+    v
+}
+
+/// One set element: an IPv4 address or an IPv6 network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Element {
+    V4(Ipv4Addr),
+    V6(Ipv6Net),
+}
+
+impl Element {
+    pub fn is_v6(&self) -> bool {
+        matches!(self, Element::V6(_))
+    }
+
+    /// The addresses this element covers.
+    pub fn net(&self) -> IpNet {
+        match self {
+            Element::V4(a) => IpNet::V4(Ipv4Net::from(*a)),
+            Element::V6(n) => IpNet::V6(*n),
+        }
+    }
+}
+
+impl fmt::Display for Element {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Element::V4(a) => write!(f, "{a}"),
+            Element::V6(n) if n.prefix_len() == 128 => write!(f, "{}", n.addr()),
+            Element::V6(n) => write!(f, "{n}"),
+        }
+    }
+}
+
+/// An element change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    /// Add or replace; `timeout: None` = until removed.
+    Add {
+        element: Element,
+        timeout: Option<Duration>,
+    },
+    Remove {
+        element: Element,
+    },
+}
+
+impl Op {
+    pub fn element(&self) -> Element {
+        match self {
+            Op::Add { element, .. } | Op::Remove { element } => *element,
+        }
+    }
+}
+
+/// Failure of one `nft` invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NftError {
+    /// The program could not be started (missing binary, permissions).
+    Spawn(String),
+    /// No exit within the timeout (the process was killed).
+    Timeout,
+    /// Non-zero exit; `stderr` truncated.
+    Failed { status: Option<i32>, stderr: String },
+}
+
+impl fmt::Display for NftError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NftError::Spawn(e) => write!(f, "cannot run nft: {e}"),
+            NftError::Timeout => write!(f, "nft timed out after {}s", COMMAND_TIMEOUT.as_secs()),
+            NftError::Failed { status, stderr } => match status {
+                Some(c) => write!(f, "nft exited with {c}: {stderr}"),
+                None => write!(f, "nft killed by a signal: {stderr}"),
+            },
+        }
+    }
+}
+
+impl NftError {
+    /// The failure looks like a missing capability (EPERM).
+    pub fn is_permission(&self) -> bool {
+        let s = match self {
+            NftError::Spawn(s) => s,
+            NftError::Failed { stderr, .. } => stderr,
+            NftError::Timeout => return false,
+        };
+        let s = s.to_ascii_lowercase();
+        s.contains("operation not permitted") || s.contains("permission denied")
+    }
+}
+
+/// Runs one `nft` invocation. The real implementation is
+/// [`CommandRunner`]; tests inject a recorder.
+#[async_trait]
+pub trait NftRunner: Send + Sync {
+    async fn run(&self, args: Vec<String>) -> Result<(), NftError>;
+}
+
+/// Runs the `nft` program directly (no shell), with an empty environment,
+/// stdin/stdout closed and a timeout after which the child is killed.
+#[derive(Debug, Clone)]
+pub struct CommandRunner {
+    program: PathBuf,
+    timeout: Duration,
+}
+
+/// Locations searched for `nft` before `$PATH`.
+const NFT_PATHS: [&str; 4] = ["/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft", "/bin/nft"];
+
+/// The `nft` binary: the standard locations, then `$PATH`.
+pub fn find_nft() -> Option<PathBuf> {
+    let fixed = NFT_PATHS.iter().map(PathBuf::from);
+    let path: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).map(|d| d.join("nft")).collect())
+        .unwrap_or_default();
+    fixed.chain(path).find(|p| p.is_file())
+}
+
+impl CommandRunner {
+    pub fn new(program: impl Into<PathBuf>) -> Self {
+        Self {
+            program: program.into(),
+            timeout: COMMAND_TIMEOUT,
+        }
+    }
+
+    /// [`find_nft`], else plain `nft` (fails at run time, logged).
+    pub fn system() -> Self {
+        Self::new(find_nft().unwrap_or_else(|| PathBuf::from("nft")))
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+}
+
+#[async_trait]
+impl NftRunner for CommandRunner {
+    async fn run(&self, args: Vec<String>) -> Result<(), NftError> {
+        let child = tokio::process::Command::new(&self.program)
+            .args(&args)
+            .env_clear()
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| NftError::Spawn(format!("{}: {e}", self.program.display())))?;
+        let out = tokio::time::timeout(self.timeout, child.wait_with_output())
+            .await
+            .map_err(|_| NftError::Timeout)?
+            .map_err(|e| NftError::Spawn(e.to_string()))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let mut stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if stderr.len() > 512 {
+            let mut cut = 512;
+            while !stderr.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            stderr.truncate(cut);
+        }
+        Err(NftError::Failed {
+            status: out.status.code(),
+            stderr,
+        })
+    }
+}
+
+/// Counters (admin / tests).
+#[derive(Debug, Default)]
+pub struct KernelDropStats {
+    /// Operations accepted into the queue.
+    pub queued: AtomicU64,
+    /// Operations dropped because the queue was full (or the worker gone).
+    pub dropped: AtomicU64,
+    /// Successful / failed `nft` invocations.
+    pub commands_ok: AtomicU64,
+    pub commands_failed: AtomicU64,
+    /// Full re-syncs executed.
+    pub resyncs: AtomicU64,
+}
+
+/// Point-in-time copy of [`KernelDropStats`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KernelDropCounters {
+    pub queued: u64,
+    pub dropped: u64,
+    pub commands_ok: u64,
+    pub commands_failed: u64,
+    pub resyncs: u64,
+}
+
+/// Tunables of [`KernelDrop::spawn`].
+#[derive(Clone)]
+pub struct KernelDropOptions {
+    pub queue_capacity: usize,
+    pub max_batch: usize,
+    /// Receives one `system.degraded` event per failure streak (the
+    /// history sink in production, which feeds the notifier).
+    pub events: Option<Arc<dyn EventSink>>,
+}
+
+impl Default for KernelDropOptions {
+    fn default() -> Self {
+        Self {
+            queue_capacity: DEFAULT_QUEUE_CAPACITY,
+            max_batch: DEFAULT_MAX_BATCH,
+            events: None,
+        }
+    }
+}
+
+enum Msg {
+    Op(Op),
+    Resync(Vec<(Element, Option<Duration>)>),
+    Barrier(oneshot::Sender<()>),
+}
+
+/// Handle to the nft worker. Cheap to call from the request path: every
+/// method is non-blocking except [`KernelDrop::idle`].
+pub struct KernelDrop {
+    target: NftTarget,
+    after_level: u8,
+    tx: mpsc::Sender<Msg>,
+    stats: Arc<KernelDropStats>,
+    /// An operation was dropped: a full re-sync is due.
+    dirty: AtomicBool,
+}
+
+impl fmt::Debug for KernelDrop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KernelDrop")
+            .field("target", &self.target)
+            .field("after_level", &self.after_level)
+            .finish_non_exhaustive()
+    }
+}
+
+impl KernelDrop {
+    /// Validates the config and starts the worker on the current Tokio
+    /// runtime. Invalid names are an error (the operator enabled the
+    /// feature; silently running without it would hide that). A missing
+    /// `nft` or capability is not: it is logged and reported at run time.
+    pub fn spawn(
+        cfg: &KernelDropConfig,
+        runner: Arc<dyn NftRunner>,
+        opts: KernelDropOptions,
+    ) -> Result<Self, KernelDropError> {
+        let target = NftTarget::parse(&cfg.ipset)?;
+        let rt = tokio::runtime::Handle::try_current()
+            .map_err(|_| KernelDropError("auto_block.kernel_drop needs a Tokio runtime".into()))?;
+        let (tx, rx) = mpsc::channel(opts.queue_capacity.max(1));
+        let stats = Arc::new(KernelDropStats::default());
+        let worker = Worker {
+            target: target.clone(),
+            runner,
+            stats: stats.clone(),
+            events: opts.events,
+            max_batch: opts.max_batch.max(1),
+            failures: 0,
+            suppressed_logs: 0,
+            last_log: None,
+            notified: false,
+        };
+        rt.spawn(worker.run(rx));
+        Ok(Self {
+            target,
+            after_level: cfg.after_level.max(1),
+            tx,
+            stats,
+            dirty: AtomicBool::new(false),
+        })
+    }
+
+    pub fn target(&self) -> &NftTarget {
+        &self.target
+    }
+
+    /// Lowest escalation level that is dropped in the kernel (>= 1).
+    pub fn after_level(&self) -> u8 {
+        self.after_level
+    }
+
+    pub fn counters(&self) -> KernelDropCounters {
+        KernelDropCounters {
+            queued: self.stats.queued.load(Ordering::Relaxed),
+            dropped: self.stats.dropped.load(Ordering::Relaxed),
+            commands_ok: self.stats.commands_ok.load(Ordering::Relaxed),
+            commands_failed: self.stats.commands_failed.load(Ordering::Relaxed),
+            resyncs: self.stats.resyncs.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Queues one element change; drops it (counted, re-sync scheduled)
+    /// when the queue is full. Never blocks.
+    pub fn submit(&self, op: Op) {
+        match self.tx.try_send(Msg::Op(op)) {
+            Ok(()) => {
+                self.stats.queued.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(e) => {
+                self.dirty.store(true, Ordering::Relaxed);
+                let n = self.stats.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    let closed = matches!(e, mpsc::error::TrySendError::Closed(_));
+                    tracing::warn!(target: "shield::block", dropped = n, closed, "kernel_drop queue full; element change dropped (a full re-sync follows)");
+                }
+            }
+        }
+    }
+
+    /// Queues a full re-sync (flush, then add `entries`). `false` when the
+    /// queue is full; the re-sync stays due ([`Self::take_resync_due`]).
+    pub fn try_resync(&self, entries: Vec<(Element, Option<Duration>)>) -> bool {
+        match self.tx.try_send(Msg::Resync(entries)) {
+            Ok(()) => true,
+            Err(_) => {
+                self.dirty.store(true, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    /// True (and cleared) when an operation was dropped since the last
+    /// call, so the caller should send a snapshot with [`Self::try_resync`].
+    pub fn take_resync_due(&self) -> bool {
+        self.dirty.swap(false, Ordering::Relaxed)
+    }
+
+    /// Waits until everything queued before this call has been executed
+    /// (tests, shutdown).
+    pub async fn idle(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.tx.send(Msg::Barrier(tx)).await.is_ok() {
+            let _ = rx.await;
+        }
+    }
+}
+
+struct Worker {
+    target: NftTarget,
+    runner: Arc<dyn NftRunner>,
+    stats: Arc<KernelDropStats>,
+    events: Option<Arc<dyn EventSink>>,
+    max_batch: usize,
+    failures: u64,
+    suppressed_logs: u64,
+    last_log: Option<Instant>,
+    notified: bool,
+}
+
+impl Worker {
+    async fn run(mut self, mut rx: mpsc::Receiver<Msg>) {
+        while let Some(first) = rx.recv().await {
+            let mut pending: HashMap<Element, Op> = HashMap::new();
+            let mut resync = None;
+            let mut barrier = None;
+            let mut next = Some(first);
+            // Bounded drain: a continuous flood of one element cannot keep
+            // this loop from executing.
+            let mut budget = self.max_batch.saturating_mul(8);
+            while let Some(msg) = next.take() {
+                match msg {
+                    Msg::Op(op) => {
+                        pending.insert(op.element(), op);
+                    }
+                    // A snapshot supersedes everything queued before it.
+                    Msg::Resync(entries) => {
+                        pending.clear();
+                        resync = Some(entries);
+                    }
+                    Msg::Barrier(tx) => {
+                        barrier = Some(tx);
+                        break;
+                    }
+                }
+                budget = budget.saturating_sub(1);
+                if pending.len() >= self.max_batch || budget == 0 {
+                    break;
+                }
+                next = rx.try_recv().ok();
+            }
+            if let Some(entries) = resync {
+                self.resync(entries).await;
+            }
+            if !pending.is_empty() {
+                let mut ops: Vec<Op> = pending.into_values().collect();
+                ops.sort_by_key(Op::element);
+                let args = self.target.batch_args(&ops);
+                if self.exec(args).await {
+                    tracing::debug!(target: "shield::block", ops = ops.len(), "kernel_drop sets updated");
+                }
+            }
+            if let Some(tx) = barrier {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    async fn resync(&mut self, mut entries: Vec<(Element, Option<Duration>)>) {
+        entries.sort_by_key(|(e, _)| *e);
+        let n = entries.len();
+        let mut ok = true;
+        for args in self.target.resync_args(&entries) {
+            if !self.exec(args).await {
+                ok = false;
+                break;
+            }
+        }
+        self.stats.resyncs.fetch_add(1, Ordering::Relaxed);
+        if ok {
+            tracing::info!(target: "shield::block", elements = n, table = %self.target.table, "kernel_drop sets re-synced");
+        }
+    }
+
+    async fn exec(&mut self, args: Vec<String>) -> bool {
+        match self.runner.run(args).await {
+            Ok(()) => {
+                self.stats.commands_ok.fetch_add(1, Ordering::Relaxed);
+                if self.failures > 0 {
+                    tracing::info!(target: "shield::block", failures = self.failures, "kernel_drop: nft works again");
+                }
+                self.failures = 0;
+                self.notified = false;
+                true
+            }
+            Err(e) => {
+                self.stats.commands_failed.fetch_add(1, Ordering::Relaxed);
+                self.failures += 1;
+                self.log_failure(&e);
+                if !self.notified {
+                    self.notified = true;
+                    if let Some(sink) = &self.events {
+                        sink.publish(&failure_event(&self.target, &e)).await;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    fn log_failure(&mut self, e: &NftError) {
+        let now = Instant::now();
+        if self
+            .last_log
+            .is_some_and(|t| now.duration_since(t) < LOG_EVERY)
+        {
+            self.suppressed_logs += 1;
+            return;
+        }
+        self.last_log = Some(now);
+        let suppressed = std::mem::take(&mut self.suppressed_logs);
+        let hint = if e.is_permission() {
+            " (Shield needs CAP_NET_ADMIN, see deploy/kernel-drop/README.md)"
+        } else {
+            ""
+        };
+        tracing::error!(
+            target: "shield::block",
+            error = %e,
+            suppressed,
+            table = %self.target.table,
+            "kernel_drop: nft command failed; blocked IPs are not dropped in the kernel{hint}"
+        );
+    }
+}
+
+fn failure_event(target: &NftTarget, e: &NftError) -> SecurityEvent {
+    let finding = Finding::deterministic(
+        "kernel_drop",
+        "kernel_drop_failure",
+        Category::DetectorFailure,
+    )
+    .with_stage(Stage::Transport)
+    .with_evidence(e.to_string());
+    SecurityEvent::new(
+        EventKind::SystemDegraded,
+        Source::from_peer(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+        Stage::Transport,
+        Action::Allow,
+    )
+    .with_severity(Severity::High)
+    .with_findings(vec![finding])
+    .with_reason(format!(
+        "auto_block.kernel_drop: nft failed for table {} {} ({e}); Shield still blocks these \
+         clients itself, but their packets are not dropped in the kernel",
+        target.family.as_str(),
+        target.table
+    ))
+}
+
+/// `CAP_NET_ADMIN` in the effective set of this process (Linux
+/// `/proc/self/status`); `None` when unknown.
+pub fn has_cap_net_admin() -> Option<bool> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    cap_eff_has_net_admin(&status)
+}
+
+/// Parses the `CapEff:` line of a `/proc/<pid>/status` text.
+pub fn cap_eff_has_net_admin(status: &str) -> Option<bool> {
+    const CAP_NET_ADMIN: u32 = 12;
+    let hex = status
+        .lines()
+        .find_map(|l| l.strip_prefix("CapEff:"))?
+        .trim();
+    let bits = u64::from_str_radix(hex, 16).ok()?;
+    Some(bits & (1 << CAP_NET_ADMIN) != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names() {
+        assert!(valid_name("shield_block"));
+        assert!(valid_name("_x9"));
+        assert!(valid_name(&"a".repeat(64)));
+        for bad in [
+            "",
+            "9abc",
+            "a-b",
+            "a b",
+            "a;b",
+            "a}",
+            "ä",
+            "a\n",
+            &"a".repeat(65),
+        ] {
+            assert!(!valid_name(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn cap_eff_parsing() {
+        let s = "Name:\tshield\nCapEff:\t0000000000001000\n";
+        assert_eq!(cap_eff_has_net_admin(s), Some(true));
+        let s = "CapEff:\t0000000000000000\n";
+        assert_eq!(cap_eff_has_net_admin(s), Some(false));
+        assert_eq!(
+            cap_eff_has_net_admin("CapEff:\t000001ffffffffff\n"),
+            Some(true)
+        );
+        assert_eq!(cap_eff_has_net_admin("Name: x\n"), None);
+    }
+
+    #[test]
+    fn timeouts_round_up_and_cap() {
+        assert_eq!(timeout_secs(Duration::from_millis(1)), 1);
+        assert_eq!(timeout_secs(Duration::ZERO), 1);
+        assert_eq!(timeout_secs(Duration::from_millis(600_000)), 600);
+        assert_eq!(timeout_secs(Duration::from_millis(600_001)), 601);
+        assert_eq!(
+            timeout_secs(Duration::from_secs(365 * 86400)),
+            MAX_ELEMENT_TIMEOUT.as_secs()
+        );
+        assert_eq!(timeout_secs(Duration::MAX), MAX_ELEMENT_TIMEOUT.as_secs());
+    }
+}

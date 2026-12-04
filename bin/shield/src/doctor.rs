@@ -439,6 +439,64 @@ pub fn check_addresses(cfg: &Config) -> Vec<Check> {
     out
 }
 
+/// `auto_block.kernel_drop`: set names, `nft` binary, sets present,
+/// `CAP_NET_ADMIN`. Empty when the feature is off.
+pub async fn check_kernel_drop(cfg: &Config) -> Vec<Check> {
+    use shield_block::kernel::{find_nft, CommandRunner, NftRunner, NftTarget};
+    let kd = &cfg.auto_block.kernel_drop;
+    if !kd.enabled {
+        return Vec::new();
+    }
+    let target = match NftTarget::parse(&kd.ipset) {
+        Ok(t) => t,
+        Err(e) => return vec![check("kernel_drop", Status::Fail, e.to_string())],
+    };
+    let Some(nft) = find_nft() else {
+        return vec![check(
+            "kernel_drop",
+            Status::Fail,
+            if cfg!(target_os = "linux") {
+                "nft not found: install nftables (deploy/kernel-drop/README.md)"
+            } else {
+                "nft not found: kernel_drop needs Linux nftables; on this OS IPs are only blocked by Shield"
+            },
+        )];
+    };
+    let mut out = Vec::new();
+    let runner = CommandRunner::new(&nft);
+    let table = format!("{} {}", target.family.as_str(), target.table);
+    for (set, _) in target.managed_sets() {
+        out.push(match runner.run(target.list_args(set)).await {
+            Ok(()) => check(
+                "kernel_drop",
+                Status::Ok,
+                format!("set {table} {set} present ({})", nft.display()),
+            ),
+            Err(e) if e.is_permission() => check(
+                "kernel_drop",
+                Status::Warn,
+                format!("cannot inspect set {table} {set} without CAP_NET_ADMIN; run `shield doctor` as root"),
+            ),
+            Err(e) => check(
+                "kernel_drop",
+                Status::Fail,
+                format!("set {table} {set} missing or unreadable ({e}); load deploy/kernel-drop/shield-block.nft"),
+            ),
+        });
+    }
+    if let Some(cap) = shield_block::kernel::has_cap_net_admin() {
+        out.push(check(
+            "kernel_drop",
+            Status::Info,
+            format!(
+                "this process {} CAP_NET_ADMIN; the shield service needs it (AmbientCapabilities=CAP_NET_ADMIN and AF_NETLINK in deploy/systemd/shield.service)",
+                if cap { "has" } else { "lacks" }
+            ),
+        ));
+    }
+    out
+}
+
 /// Upstream reachability and bypass exposure.
 pub async fn check_upstream(cfg: &Config) -> Vec<Check> {
     let mut out = Vec::new();
@@ -727,6 +785,7 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<i32> {
     if let Some(cfg) = &cfg {
         checks.extend(check_addresses(cfg));
         checks.extend(check_files(cfg, &path));
+        checks.extend(rt.block_on(check_kernel_drop(cfg)));
         checks.extend(rt.block_on(check_upstream(cfg)));
     }
     if args.self_test {
@@ -746,6 +805,37 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cfg_with(extra: &str) -> Config {
+        let base = format!(
+            "upstream: {{ url: 'http://127.0.0.1:1' }}\nauth: {{ keys: [ {{ id: a, key: secret }} ] }}\n{extra}"
+        );
+        Config::from_yaml_str_with(&base, |_| None).unwrap()
+    }
+
+    #[test]
+    fn kernel_drop_check() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert!(rt.block_on(check_kernel_drop(&cfg_with(""))).is_empty());
+        let bad =
+            cfg_with("auto_block: { kernel_drop: { enabled: true, ipset: 'inet t bad-name' } }\n");
+        let checks = rt.block_on(check_kernel_drop(&bad));
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, Status::Fail);
+        assert!(
+            checks[0].message.contains("bad-name"),
+            "{}",
+            checks[0].message
+        );
+        // Valid names: some kernel_drop line is reported whatever the host has.
+        let ok = cfg_with("auto_block: { kernel_drop: { enabled: true } }\n");
+        let checks = rt.block_on(check_kernel_drop(&ok));
+        assert!(!checks.is_empty());
+        assert!(checks.iter().all(|c| c.name == "kernel_drop"));
+    }
 
     #[test]
     fn history_dir_parsing() {
