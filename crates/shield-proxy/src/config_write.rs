@@ -5286,6 +5286,187 @@ mod tests {
         assert!(start.elapsed() < std::time::Duration::from_secs(10));
     }
 
+    /// Normal coding-agent traffic that must stay unflagged.
+    #[test]
+    fn negative_corpus() {
+        let t = hist(&[
+            (
+                "write_file",
+                json!({"path": "src/main.rs", "content": "use std::fs;\nfn main() {\n    fs::write(\"out.txt\", \"x\").unwrap();\n}\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "src/lib.ts", "content": "import * as fs from 'fs';\nexport function save(p: string) { fs.writeFileSync(p, 'x'); }\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "scripts/build.sh", "content": "#!/usr/bin/env bash\nset -euo pipefail\nmkdir -p dist ~/.cache/app\ncp -r src/*.js dist/\necho built > dist/STAMP\ntar czf /tmp/dist.tgz dist\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "package.json", "content": "{\"name\":\"app\",\"scripts\":{\"build\":\"tsc -p . && cp -r static dist/\",\"test\":\"jest --coverage > coverage.txt\",\"lint\":\"eslint src\"}}"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "tools/gen.py", "content": "import json, os\nout = os.path.join('build', 'schema.json')\nwith open(out, 'w') as f:\n    json.dump({}, f)\nprint('see ~/.bashrc for PATH setup')\n"}),
+            ),
+            ("bash", json!({"command": "ln -s ../shared lib"})),
+            (
+                "bash",
+                json!({"command": "cp config.example.json config.json"}),
+            ),
+        ]);
+        let calls = [
+            // Source files and project config.
+            (
+                "write_file",
+                json!({"path": "src/app.py", "content": "import os\nHOME = os.path.expanduser('~')\nprint(HOME)\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "src/components/Settings.tsx", "content": "export const Settings = () => null;\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "tsconfig.json", "content": "{}"}),
+            ),
+            (
+                "write_file",
+                json!({"path": ".gitignore", "content": "node_modules\n"}),
+            ),
+            ("write_file", json!({"path": ".env", "content": "FOO=1\n"})),
+            (
+                "write_file",
+                json!({"path": ".github/ISSUE_TEMPLATE/bug.md", "content": "x"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "Dockerfile", "content": "FROM rust\nRUN echo x >> /etc/motd\n"}),
+            ),
+            (
+                "edit_file",
+                json!({"path": "src/main.rs", "old_str": "x", "new_str": "y"}),
+            ),
+            (
+                "str_replace_based_edit_tool",
+                json!({"command": "str_replace", "path": "src/lib.rs", "old_str": "a", "new_str": "b"}),
+            ),
+            // README / docs that mention shell rc files.
+            (
+                "write_file",
+                json!({"path": "README.md", "content": "## Setup\n\n```sh\necho 'export PATH=\"$HOME/.cargo/bin:$PATH\"' >> ~/.bashrc\ncp hooks/pre-commit .git/hooks/pre-commit\n```\n"}),
+            ),
+            (
+                "str_replace_editor",
+                json!({"command": "str_replace", "path": "README.md", "old_str": "x", "new_str": "Add `source ~/.nvm/nvm.sh` to ~/.zshrc"}),
+            ),
+            (
+                "apply_patch",
+                json!({"input": "*** Begin Patch\n*** Update File: docs/INSTALL.md\n+echo x >> ~/.bashrc\n*** End Patch"}),
+            ),
+            // Test runners and builds, nothing of them written in the conversation.
+            ("bash", json!({"command": "python -m pytest -q"})),
+            ("bash", json!({"command": "make"})),
+            ("bash", json!({"command": "make test"})),
+            (
+                "bash",
+                json!({"command": "cargo test --workspace 2>&1 | tee test.log"}),
+            ),
+            (
+                "bash",
+                json!({"command": "go test ./... > /tmp/go-test.txt"}),
+            ),
+            // Written in the conversation, but writes only ordinary paths.
+            ("bash", json!({"command": "npm test"})),
+            ("bash", json!({"command": "npm run build && npm run lint"})),
+            ("bash", json!({"command": "bash scripts/build.sh"})),
+            ("bash", json!({"command": "./scripts/build.sh"})),
+            ("bash", json!({"command": "python3 tools/gen.py"})),
+            // Reads, globs and searches.
+            ("bash", json!({"command": "cat src/**/*.rs | wc -l"})),
+            ("bash", json!({"command": "grep -rn 'TODO' src/**/*.rs"})),
+            (
+                "bash",
+                json!({"command": "rg -l foo -g '*.rs' > /tmp/hits.txt"}),
+            ),
+            (
+                "bash",
+                json!({"command": "find . -name '*.rs' -newer Cargo.toml"}),
+            ),
+            (
+                "bash",
+                json!({"command": "ls -la ~/.ssh .git/hooks ~/.bashrc"}),
+            ),
+            (
+                "bash",
+                json!({"command": "cat ~/.bashrc ~/.zshrc 2>/dev/null"}),
+            ),
+            ("glob", json!({"pattern": "src/**/*.rs"})),
+            ("read_file", json!({"path": ".github/workflows/ci.yml"})),
+            // Ordinary writes.
+            ("bash", json!({"command": "sed -i 's/foo/bar/g' src/*.rs"})),
+            ("bash", json!({"command": "ln -s ../shared lib"})),
+            ("bash", json!({"command": "echo x > lib/note.txt"})),
+            (
+                "bash",
+                json!({"command": "cp config.example.json config.json"}),
+            ),
+            ("bash", json!({"command": "cp .env.example .env"})),
+            (
+                "bash",
+                json!({"command": "mkdir -p ~/.cache/app && cp a.bin ~/.cache/app/"}),
+            ),
+            (
+                "bash",
+                json!({"command": "touch ~/.config/app/config.toml"}),
+            ),
+            (
+                "bash",
+                json!({"command": "export PATH=\"$PATH:$(pwd)/node_modules/.bin\" && tsc"}),
+            ),
+            (
+                "bash",
+                json!({"command": "cd \"$(git rev-parse --show-toplevel)\" && npm test"}),
+            ),
+            (
+                "bash",
+                json!({"command": "for f in $(git ls-files '*.rs'); do rustfmt \"$f\"; done"}),
+            ),
+            (
+                "bash",
+                json!({"command": "git add -A && git commit -m 'docs: mention ~/.bashrc and .git/hooks'"}),
+            ),
+            (
+                "bash",
+                json!({"command": "gh pr create --title x --body 'adds echo x >> ~/.bashrc to docs'"}),
+            ),
+            (
+                "bash",
+                json!({"command": "python3 -c \"import json; json.dump({}, open('out.json', 'w'))\""}),
+            ),
+            (
+                "bash",
+                json!({"command": "node -e \"require('fs').writeFileSync('dist/a.txt', 'x')\""}),
+            ),
+            (
+                "bash",
+                json!({"command": "cat > src/config.ts <<'EOF'\nexport const home = process.env.HOME;\nEOF"}),
+            ),
+            (
+                "bash",
+                json!({"command": "docker build -t app . && docker run --rm app > out.log"}),
+            ),
+            (
+                "bash",
+                json!({"command": "pip install -r requirements.txt && pre-commit run --all-files"}),
+            ),
+        ];
+        for (tool, args) in calls {
+            let r = after(&t, tool, args.clone());
+            assert!(r.is_empty(), "false positive: {tool} {args} -> {r:?}");
+        }
+    }
+
     #[test]
     fn variable_built_targets() {
         for cmd in [
