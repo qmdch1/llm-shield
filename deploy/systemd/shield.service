@@ -43,6 +43,16 @@ SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
 CapabilityBoundingSet=
 AmbientCapabilities=
+# auto_block.kernel_drop: Shield runs `nft` to add/remove blocked IPs in the
+# kernel sets (deploy/kernel-drop/). That needs CAP_NET_ADMIN and a netlink
+# socket. Not granted by default: it lets the proxy process, which parses
+# untrusted client traffic, change the host firewall and network settings.
+# Enable only together with kernel_drop by uncommenting these three lines
+# (later assignments override the empty capability sets above and add
+# AF_NETLINK to RestrictAddressFamilies; nothing else needs to change):
+#CapabilityBoundingSet=CAP_NET_ADMIN
+#AmbientCapabilities=CAP_NET_ADMIN
+#RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 UMask=0077
 
 [Install]

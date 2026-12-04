@@ -55,12 +55,27 @@
 //!   through a shared NAT, step 2 must be skipped for requests that carry
 //!   credentials, and step 6 must run for every request after
 //!   authentication (see the crate report / `docs`).
+//!
+//! # Kernel drop
+//!
+//! With [`AutoBlock::with_kernel_drop`] (`auto_block.kernel_drop`), IP
+//! blocks at escalation level `>= after_level`, and indefinite IP blocks,
+//! are also added to an nftables set so their packets are dropped by the
+//! kernel ([`kernel`]). Only [`Principal::Ip`] and unauthenticated-IP blocks
+//! qualify; key / user blocks and key-from-IP blocks never do (other users
+//! may share the IP), nor addresses in (or overlapping) `never_block_ip` /
+//! `trusted_proxies`, loopback or unspecified addresses, nor anything in
+//! shadow mode. Every change of a qualifying block (apply, manual block,
+//! release, expiry, eviction) recomputes the kernel element of that IP.
 #![forbid(unsafe_code)]
+
+pub mod kernel;
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -69,6 +84,8 @@ use serde::Serialize;
 use shield_config::{AutoBlockConfig, EscalationStep, Identity, Mode};
 use shield_core::{BlockInfo, BlockList, Category, Finding, Principal, Source, Stage, Violation};
 use shield_history::{BlockOp, HistoryError, HistorySink, SharedClock, SystemClock};
+
+use kernel::{Element, KernelDrop, Op};
 
 /// Default cap on each per-principal state map.
 pub const DEFAULT_MAX_TRACKED: usize = 100_000;
@@ -180,6 +197,14 @@ impl Key {
         }
     }
 
+    /// The IP of an IP-scoped block (all-scope IP or unauthenticated-IP).
+    fn block_ip(&self) -> Option<IpAddr> {
+        match self {
+            Key::P(Principal::Ip(ip)) | Key::Anon(ip) => Some(*ip),
+            _ => None,
+        }
+    }
+
     /// String stored in `active_blocks.target` / `block_history.target`.
     fn persisted(&self) -> String {
         match self {
@@ -257,6 +282,7 @@ pub struct AutoBlock {
     max_tracked: usize,
     clock: SharedClock,
     history: Option<Arc<HistorySink>>,
+    kernel: Option<KernelDrop>,
     state: Mutex<State>,
 }
 
@@ -282,6 +308,11 @@ fn prune(q: &mut VecDeque<DateTime<Utc>>, since: DateTime<Utc>) {
     while q.front().is_some_and(|t| *t < since) {
         q.pop_front();
     }
+}
+
+/// Time left until `until` (zero when past).
+fn remaining(until: DateTime<Utc>, now: DateTime<Utc>) -> Duration {
+    (until - now).to_std().unwrap_or(Duration::ZERO)
 }
 
 /// Folds IPv4-mapped IPv6 to IPv4 and masks IPv6 to `prefix` bits.
@@ -401,6 +432,7 @@ impl AutoBlock {
             max_tracked: DEFAULT_MAX_TRACKED,
             clock: opts.clock,
             history,
+            kernel: None,
             state: Mutex::new(State::new()),
         }
     }
@@ -415,6 +447,135 @@ impl AutoBlock {
     pub fn with_max_tracked(mut self, max: usize) -> Self {
         self.max_tracked = max.max(16);
         self
+    }
+
+    /// Drops qualifying IP blocks in the kernel (`auto_block.kernel_drop`).
+    /// Call [`Self::kernel_drop_resync`] after [`Self::restore`] so the
+    /// kernel sets match the restored blocks.
+    pub fn with_kernel_drop(mut self, kd: KernelDrop) -> Self {
+        self.kernel = Some(kd);
+        self
+    }
+
+    /// The kernel-drop handle, if enabled.
+    pub fn kernel_drop(&self) -> Option<&KernelDrop> {
+        self.kernel.as_ref()
+    }
+
+    /// Flushes the kernel sets and re-adds every active qualifying block.
+    /// Returns `false` when kernel drop is off or the queue is full (the
+    /// re-sync is then retried by the next sweep).
+    pub fn kernel_drop_resync(&self) -> bool {
+        let Some(kd) = &self.kernel else { return false };
+        let now = self.now();
+        let st = self.lock();
+        let entries = self.kernel_snapshot(kd, &st, now);
+        // Sent under the lock: no element change can slip in between the
+        // snapshot and the re-sync message.
+        kd.try_resync(entries)
+    }
+
+    /// The kernel element of a block, when the block qualifies for
+    /// kernel drop (see the crate docs).
+    fn kernel_element(&self, kd: &KernelDrop, key: &Key, b: &ActiveBlock) -> Option<Element> {
+        if self.mode == Mode::Shadow {
+            return None;
+        }
+        let ip = match key {
+            Key::P(Principal::Ip(ip)) | Key::Anon(ip) => *ip,
+            Key::P(_) | Key::Shared(..) => return None,
+        };
+        if b.level < kd.after_level() && b.until.is_some() {
+            return None;
+        }
+        let e = kd.target().element(ip, self.ipv6_prefix)?;
+        if self.net_exempt(&e.net()) {
+            return None;
+        }
+        Some(e)
+    }
+
+    /// `net` overlaps `never_block_ip` or `trusted_proxies` (an IPv6 bucket
+    /// containing one exempt address is exempt as a whole).
+    fn net_exempt(&self, net: &IpNet) -> bool {
+        self.never_block_ip
+            .iter()
+            .chain(&self.trusted_proxies)
+            .any(|n| n.contains(net) || net.contains(n))
+    }
+
+    /// Re-evaluates the kernel element of `key`'s IP after its block went
+    /// from `old` to `new` (either may be absent). No-op unless one of
+    /// them qualifies.
+    fn kernel_touch(
+        &self,
+        st: &State,
+        key: &Key,
+        old: Option<&ActiveBlock>,
+        new: Option<&ActiveBlock>,
+        now: DateTime<Utc>,
+    ) {
+        let Some(kd) = &self.kernel else { return };
+        let element = [old, new]
+            .into_iter()
+            .flatten()
+            .find_map(|b| self.kernel_element(kd, key, b));
+        let (Some(element), Some(ip)) = (element, key.block_ip()) else {
+            return;
+        };
+        // Union of the IP's qualifying blocks: indefinite wins, else the
+        // latest expiry.
+        let mut want: Option<Option<DateTime<Utc>>> = None;
+        for k in [Key::P(Principal::Ip(ip)), Key::Anon(ip)] {
+            let Some(b) = st.active.get(&k) else { continue };
+            if b.until.is_some_and(|u| u <= now) || self.kernel_element(kd, &k, b).is_none() {
+                continue;
+            }
+            want = Some(match want {
+                None => b.until,
+                Some(None) => None,
+                Some(Some(a)) => b.until.map(|u| a.max(u)),
+            });
+        }
+        kd.submit(match want {
+            None => Op::Remove { element },
+            Some(until) => Op::Add {
+                element,
+                timeout: until.map(|u| remaining(u, now)),
+            },
+        });
+    }
+
+    /// Every active qualifying block as `(element, timeout)`.
+    fn kernel_snapshot(
+        &self,
+        kd: &KernelDrop,
+        st: &State,
+        now: DateTime<Utc>,
+    ) -> Vec<(Element, Option<Duration>)> {
+        let mut m: HashMap<Element, Option<DateTime<Utc>>> = HashMap::new();
+        for (k, b) in &st.active {
+            if b.until.is_some_and(|u| u <= now) {
+                continue;
+            }
+            let Some(e) = self.kernel_element(kd, k, b) else {
+                continue;
+            };
+            m.entry(e)
+                .and_modify(|cur| {
+                    *cur = match (*cur, b.until) {
+                        (Some(a), Some(u)) => Some(a.max(u)),
+                        _ => None,
+                    }
+                })
+                .or_insert(b.until);
+        }
+        let mut v: Vec<(Element, Option<Duration>)> = m
+            .into_iter()
+            .map(|(e, u)| (e, u.map(|u| remaining(u, now))))
+            .collect();
+        v.sort_by_key(|(e, _)| *e);
+        v
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -559,8 +720,11 @@ impl AutoBlock {
         soft.sort_by_key(|(u, _)| (u.is_none(), *u));
         let excess = st.active.len().saturating_sub(target);
         let mut evicted = 0usize;
+        let now = self.now();
         for (_, k) in soft.into_iter().take(excess) {
-            st.active.remove(&k);
+            if let Some(b) = st.active.remove(&k) {
+                self.kernel_touch(st, &k, Some(&b), None, now);
+            }
             evicted += 1;
         }
         if evicted > 0 {
@@ -610,15 +774,14 @@ impl AutoBlock {
             return None;
         }
         blocks.push_back(now);
-        let prev = st.active.insert(
-            key.clone(),
-            ActiveBlock {
-                level,
-                until,
-                strike_count,
-                suppressed: 0,
-            },
-        );
+        let block = ActiveBlock {
+            level,
+            until,
+            strike_count,
+            suppressed: 0,
+        };
+        let prev = st.active.insert(key.clone(), block.clone());
+        self.kernel_touch(st, &key, prev.as_ref(), Some(&block), now);
         cap_queue_map(&mut st.blocks, self.max_tracked, since);
         self.cap_active(st);
         let action = if prev.is_some() {
@@ -739,8 +902,17 @@ impl AutoBlock {
             .map(|(k, _)| k.clone())
             .collect();
         for k in expired {
-            st.active.remove(&k);
+            if let Some(b) = st.active.remove(&k) {
+                self.kernel_touch(st, &k, Some(&b), None, now);
+            }
             self.record_expired(&k, now);
+        }
+        // An element change was dropped (queue full): repair with a snapshot.
+        if let Some(kd) = &self.kernel {
+            if kd.take_resync_due() {
+                let entries = self.kernel_snapshot(kd, st, now);
+                kd.try_resync(entries);
+            }
         }
         let since = now - self.window;
         cap_queue_map(&mut st.strikes, self.max_tracked, since);
@@ -752,7 +924,9 @@ impl AutoBlock {
     fn lookup(&self, st: &mut State, key: &Key, now: DateTime<Utc>) -> Option<ActiveBlock> {
         let b = st.active.get(key)?;
         if b.until.is_some_and(|u| u <= now) {
-            st.active.remove(key);
+            if let Some(b) = st.active.remove(key) {
+                self.kernel_touch(st, key, Some(&b), None, now);
+            }
             self.record_expired(key, now);
             return None;
         }
@@ -800,6 +974,7 @@ impl AutoBlock {
             let Some(removed) = st.active.remove(&k) else {
                 continue;
             };
+            self.kernel_touch(&st, &k, Some(&removed), None, now);
             level = Some(level.map_or(removed.level, |l: u8| l.max(removed.level)));
             if let Some(h) = &self.history {
                 if let Err(e) = h.record_block(BlockOp::Remove {
@@ -833,15 +1008,14 @@ impl AutoBlock {
         let prev = st.active.get(&key).map(|b| (b.level, b.suppressed));
         let level = prev.map_or(1, |p| p.0);
         let strike_count = st.strikes.get(&key).map_or(0, |q| q.len() as u32);
-        st.active.insert(
-            key.clone(),
-            ActiveBlock {
-                level,
-                until,
-                strike_count,
-                suppressed: prev.map_or(0, |p| p.1),
-            },
-        );
+        let block = ActiveBlock {
+            level,
+            until,
+            strike_count,
+            suppressed: prev.map_or(0, |p| p.1),
+        };
+        let old = st.active.insert(key.clone(), block.clone());
+        self.kernel_touch(&st, &key, old.as_ref(), Some(&block), now);
         self.cap_active(&mut st);
         tracing::warn!(target: "shield::block", principal = %target, until = ?until, actor, "manual block");
         if let Some(h) = &self.history {

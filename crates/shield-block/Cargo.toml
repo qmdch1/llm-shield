@@ -16,8 +16,9 @@ ipnet.workspace = true
 tracing.workspace = true
 serde.workspace = true
 uuid.workspace = true
+# kernel_drop: one background task runs `nft` (tokio::process, bounded mpsc).
+tokio = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
-tokio.workspace = true
 tempfile = "3.10"
 serde_yaml.workspace = true
