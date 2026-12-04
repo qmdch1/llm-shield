@@ -139,7 +139,11 @@ impl AppState {
                 tool_pins: DefinitionPins::default(),
                 jwt,
                 event_gate: EventGate::new(),
-                risk: RiskTracker::new(&config.inbound.risk),
+                risk: RiskTracker::new(
+                    &config.inbound.risk,
+                    config.inbound.thresholds,
+                    sqlite_dir(&config.history.url).map(|d| d.join(crate::risk::STATE_FILE)),
+                ),
                 client,
                 registry,
                 config,
@@ -207,6 +211,24 @@ impl AppState {
         self.inner.quota.housekeeping();
         self.inner.event_gate.housekeeping();
         self.inner.risk.housekeeping();
+        // Persist risk state (D45/D75) when it changed; the write happens
+        // off the async worker threads.
+        if self.inner.risk.needs_save() {
+            let inner = self.inner.clone();
+            match tokio::runtime::Handle::try_current() {
+                Ok(rt) => {
+                    rt.spawn_blocking(move || inner.risk.persist(false));
+                }
+                Err(_) => inner.risk.persist(false),
+            }
+        }
+    }
+
+    /// Writes risk scores and oracle fingerprints to `risk-state.json` if
+    /// they changed (no-op unless `inbound.risk.persist` and the history
+    /// database is file-backed). Call on clean shutdown.
+    pub fn flush_risk_state(&self) {
+        self.inner.risk.persist(true);
     }
 }
 
