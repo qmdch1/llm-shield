@@ -149,7 +149,8 @@ pub struct AdminConfig {
     #[serde(default)]
     pub tokens: Vec<AdminTokenConfig>,
     /// Allow `listen.admin` on a non-loopback address. Off by default: such
-    /// a listener is a startup error unless this is true (D83). Use it with
+    /// a listener is not started unless this is true (D83); the proxy itself
+    /// still runs and the refusal is logged as an error. Use it with
     /// `admin.tls` (and preferably `client_ca`), or keep the admin API on
     /// loopback and reach it through SSH.
     #[serde(default)]
@@ -214,6 +215,16 @@ pub struct ListenConfig {
     pub egress: Option<SocketAddr>,
     #[serde(default)]
     pub admin: Option<SocketAddr>,
+    /// Seconds from the first SIGTERM/SIGINT to exit (1..=3600, default 25).
+    /// New connections are refused at once and risk/quota state is saved
+    /// first; in-flight requests on all listeners then get most of this
+    /// time to finish (see [`ListenConfig::drain_timeout`]), the rest is
+    /// kept for the notifier and the history store. Keep it below the
+    /// supervisor's stop timeout (systemd `TimeoutStopSec`, Docker
+    /// `stop_grace_period`), which then never has to SIGKILL Shield. A
+    /// second signal exits at once.
+    #[serde(default = "d_shutdown_grace")]
+    pub shutdown_grace_s: u64,
 }
 
 impl Default for ListenConfig {
@@ -222,12 +233,35 @@ impl Default for ListenConfig {
             api: d_api_addr(),
             egress: None,
             admin: None,
+            shutdown_grace_s: d_shutdown_grace(),
         }
+    }
+}
+
+impl ListenConfig {
+    /// Total shutdown budget (`shutdown_grace_s`).
+    pub fn shutdown_grace(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.shutdown_grace_s)
+    }
+
+    /// Part of [`ListenConfig::shutdown_grace`] that listeners wait for
+    /// in-flight connections. The rest (a fifth, between 1 s and 5 s) is
+    /// reserved for stopping the notifier and the history store.
+    pub fn drain_timeout(&self) -> std::time::Duration {
+        let grace = self.shutdown_grace();
+        let reserve = (grace / 5).clamp(
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(5),
+        );
+        grace.saturating_sub(reserve)
     }
 }
 
 fn d_api_addr() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 8443))
+}
+fn d_shutdown_grace() -> u64 {
+    25
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -367,6 +367,8 @@ async fn per_client_inflight_cap() {
     assert_eq!(status_of(&s, chat_body("hi", false)).await, 200);
 }
 
+/// Over the per-IP cap: a minimal 429 with Retry-After (not a reset), then
+/// the connection is closed.
 #[tokio::test]
 async fn per_ip_connection_cap() {
     let s = start(inbound("  http: { max_connections_per_ip: 1 }\n"), |r| r).await;
@@ -376,12 +378,21 @@ async fn per_ip_connection_cap() {
     let _ = second
         .write_all(b"GET /v1/models HTTP/1.1\r\nHost: x\r\n\r\n")
         .await;
-    let mut buf = [0u8; 64];
-    let n = tokio::time::timeout(Duration::from_secs(2), second.read(&mut buf))
-        .await
-        .expect("connection should be closed")
-        .unwrap_or(0);
-    assert_eq!(n, 0, "second connection must be dropped");
+    let mut out = Vec::new();
+    let mut buf = [0u8; 512];
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match second.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+            }
+        }
+    })
+    .await
+    .expect("connection should be closed");
+    let reply = String::from_utf8_lossy(&out).to_ascii_lowercase();
+    assert!(reply.starts_with("http/1.1 429"), "{reply}");
+    assert!(reply.contains("retry-after: 1"), "{reply}");
 }
 
 #[tokio::test]

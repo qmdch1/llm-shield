@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use shield_config::{Config, FailurePolicy, Mode};
+use shield_config::{Config, FailurePolicy, IntegrityProbeConfig, Mode};
 use shield_core::{ActiveRequestTable, Registry};
 use tokio::sync::Semaphore;
 
@@ -27,6 +27,8 @@ pub enum BuildError {
     /// parameter policy and text extractor.
     #[error("inbound.allowed_paths: {0:?} has no request schema in this build")]
     UnschemedRoute(String),
+    /// No longer returned by [`AppState::new`]: an unusable prompts file
+    /// disables the probe instead (see [`AppState::disabled_components`]).
     #[error("integrity_probe.prompts_file: {0}")]
     ProbePrompts(String),
     #[error("auth.jwt: {0}")]
@@ -64,6 +66,33 @@ pub(crate) struct Inner {
     pub event_gate: EventGate,
     /// Cumulative principal risk and oracle detection (D45, D75).
     pub risk: RiskTracker,
+    /// Optional components disabled at startup: `(component, reason)`.
+    pub disabled: Vec<(&'static str, String)>,
+}
+
+/// Component name of the refusal-integrity probe in
+/// [`AppState::disabled_components`].
+pub const INTEGRITY_PROBE: &str = "integrity_probe";
+
+/// The probe prompts: `integrity_probe.prompts_file` when the probe is
+/// enabled and a file is set, else the built-in set. Errors name the file
+/// (unreadable, or no prompts in it).
+pub fn integrity_prompts(probe: &IntegrityProbeConfig) -> Result<Vec<String>, String> {
+    match &probe.prompts_file {
+        Some(path) if probe.enabled => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("integrity_probe.prompts_file {}: {e}", path.display()))?;
+            let p = parse_prompts(&text);
+            if p.is_empty() {
+                return Err(format!(
+                    "integrity_probe.prompts_file {}: no prompts",
+                    path.display()
+                ));
+            }
+            Ok(p)
+        }
+        _ => Ok(parse_prompts(DEFAULT_PROMPTS)),
+    }
 }
 
 impl AppState {
@@ -93,21 +122,20 @@ impl AppState {
             .no_proxy()
             .build()?;
         let probe = &config.integrity_probe;
-        let prompts = match &probe.prompts_file {
-            Some(path) if probe.enabled => {
-                let text = std::fs::read_to_string(path)
-                    .map_err(|e| BuildError::ProbePrompts(format!("{}: {e}", path.display())))?;
-                let p = parse_prompts(&text);
-                if p.is_empty() {
-                    return Err(BuildError::ProbePrompts(format!(
-                        "{}: no prompts",
-                        path.display()
-                    )));
-                }
-                p
-            }
-            _ => parse_prompts(DEFAULT_PROMPTS),
-        };
+        let mut disabled = Vec::new();
+        // An unusable prompts file disables the probe, not the proxy (the
+        // built-in prompts are not substituted: operator prompts tune the
+        // baseline, and a different pool could raise false integrity alarms
+        // or, with `on_failure: block`, hold every model).
+        let prompts = integrity_prompts(probe).unwrap_or_else(|e| {
+            let reason = format!(
+                "{e}; the refusal-integrity probe is disabled (the proxy runs normally; fix \
+                 the file and restart to re-enable it)"
+            );
+            tracing::error!(target: "shield::integrity", "{reason}");
+            disabled.push((INTEGRITY_PROBE, reason));
+            parse_prompts(DEFAULT_PROMPTS)
+        });
         let integrity = Arc::new(IntegrityShared::new(probe, prompts));
         // Persist the integrity baseline next to the history database so a
         // restart onto an already-modified model is still compared against
@@ -151,8 +179,25 @@ impl AppState {
                 client,
                 registry,
                 config,
+                disabled,
             }),
         })
+    }
+
+    /// Optional components this state runs without, as `(component,
+    /// reason)` (e.g. [`INTEGRITY_PROBE`] when its prompts file cannot be
+    /// read). [`crate::serve`] announces each as a `system.degraded` event.
+    pub fn disabled_components(&self) -> &[(&'static str, String)] {
+        &self.inner.disabled
+    }
+
+    pub(crate) fn integrity_probe_runs(&self) -> bool {
+        self.inner.config.integrity_probe.enabled
+            && !self
+                .inner
+                .disabled
+                .iter()
+                .any(|(c, _)| *c == INTEGRITY_PROBE)
     }
 
     /// The API router (all requests go through one entry handler so the
@@ -195,7 +240,7 @@ impl AppState {
     /// Starts the refusal-integrity probe task (None when disabled).
     pub(crate) fn spawn_integrity_probe(&self) -> Option<tokio::task::JoinHandle<()>> {
         let cfg = &self.inner.config;
-        if !cfg.integrity_probe.enabled {
+        if !self.integrity_probe_runs() {
             return None;
         }
         Some(crate::integrity::spawn(ProbeDeps {
@@ -285,5 +330,30 @@ mod sqlite_dir_tests {
         assert_eq!(sqlite_dir("sqlite:history.db"), Some(PathBuf::from(".")));
         assert_eq!(sqlite_dir("sqlite::memory:"), None);
         assert_eq!(sqlite_dir("postgres://x/y"), None);
+    }
+}
+
+#[cfg(test)]
+mod degraded_tests {
+    use super::*;
+
+    /// An unreadable integrity prompts file disables the probe, not the
+    /// proxy (it used to fail `AppState::new`, i.e. the whole startup).
+    #[tokio::test]
+    async fn unreadable_prompts_file_disables_only_the_probe() {
+        let cfg = Config::from_yaml_str_with(
+            "upstream: { url: 'http://127.0.0.1:1' }\nauth: { keys: [ { id: a, key: secret } ] }\n\
+             history: { url: 'sqlite::memory:' }\n\
+             integrity_probe: { enabled: true, prompts_file: /nonexistent/prompts.txt }\n",
+            |_| None,
+        )
+        .unwrap();
+        let state = AppState::new(Arc::new(cfg), Registry::new()).unwrap();
+        let d = state.disabled_components();
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert_eq!(d[0].0, INTEGRITY_PROBE);
+        assert!(d[0].1.contains("/nonexistent/prompts.txt"), "{}", d[0].1);
+        assert!(!state.integrity_probe_runs());
+        assert!(state.spawn_integrity_probe().is_none());
     }
 }
