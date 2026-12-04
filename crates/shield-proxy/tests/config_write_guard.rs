@@ -340,3 +340,39 @@ fn invalid_patterns_are_rejected_at_load() {
     let err = Config::from_yaml_str_with(&(base_yaml(addr) + yaml), |_| None);
     assert!(err.is_err());
 }
+
+#[tokio::test]
+async fn glob_targets_blocked_ordinary_globs_pass() {
+    let h = start("").await;
+    let (text, chunks) = h
+        .stream(call_stream(
+            "bash",
+            &["{\"command\":\"cp hook.sh .git/hoo", "*/pre-commit\"}"],
+        ))
+        .await;
+    assert_eq!(last_finish(&chunks), "content_filter", "{text}");
+    assert!(streamed_args(&chunks).is_empty(), "{text}");
+    let r = h.blocked_rules().await;
+    assert_eq!(r[0].0, "toolguard.config_write.repo_hook");
+    assert_eq!(r[0].1, "bash: .git/hoo*/pre-commit");
+
+    let v = h
+        .json(completion(
+            "bash",
+            "{\"command\":\"echo 'alias ls=x' >> ~/.*rc\"}",
+        ))
+        .await;
+    assert_eq!(v["choices"][0]["finish_reason"], "content_filter");
+
+    let h = start("").await;
+    for cmd in [
+        "sed -i 's/foo/bar/g' src/*.rs",
+        "cp src/*.js dist/",
+        "touch logs/*.log",
+    ] {
+        let args = json!({ "command": cmd }).to_string();
+        let v = h.json(completion("bash", &args)).await;
+        assert_eq!(v["choices"][0]["finish_reason"], "tool_calls", "{cmd}");
+    }
+    assert!(h.settle_rules().await.is_empty());
+}

@@ -167,6 +167,8 @@ const PACKAGE_EXEC: &[&str] = &[
 #[derive(Debug, Clone)]
 struct PathPattern {
     segs: Vec<String>,
+    /// The same pattern for glob targets, with a leading `**` (suffix match).
+    gsegs: Vec<GSeg>,
 }
 
 impl PathPattern {
@@ -181,7 +183,20 @@ impl PathPattern {
         if dir {
             segs.push("**".into());
         }
-        Self { segs }
+        let gsegs = std::iter::once(GSeg::Deep)
+            .chain(segs.iter().map(|s| {
+                if s == "**" {
+                    GSeg::Deep
+                } else {
+                    GSeg::Seg {
+                        alts: vec![pattern_toks(s)],
+                        lit: true,
+                        text: s.clone(),
+                    }
+                }
+            }))
+            .collect();
+        Self { segs, gsegs }
     }
 
     fn matches(&self, path: &[String]) -> bool {
@@ -197,6 +212,292 @@ fn glob_segs(p: &[String], s: &[String]) -> bool {
     }
 }
 
+// --------------------------------------------------------- glob targets
+
+/// One character position of a segment glob.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GTok {
+    Lit(char),
+    /// `?`
+    One,
+    /// `[...]`: inclusive ranges, negated.
+    Class(Vec<(char, char)>, bool),
+    /// `*` (in targets also an unknown variable inside a segment).
+    Star,
+}
+
+impl GTok {
+    fn wild(&self) -> bool {
+        !matches!(self, GTok::Lit(_))
+    }
+}
+
+/// One path segment of a glob (pattern or target).
+#[derive(Debug, Clone)]
+enum GSeg {
+    /// `**`: any number of segments (in targets also an unknown variable
+    /// that makes up a whole segment).
+    Deep,
+    Seg {
+        /// Alternative token lists (an 8.3 short name has several).
+        alts: Vec<Vec<GTok>>,
+        /// The segment has a literal character (anchors a match).
+        lit: bool,
+        text: String,
+    },
+}
+
+/// Longest segment (in tokens) matched glob-against-glob; longer ones are
+/// compared as text.
+const MAX_SEG_TOKS: usize = 128;
+/// Trailing segments of a glob target that are matched.
+const MAX_GLOB_SEGS: usize = 32;
+/// Glob targets checked per call.
+const MAX_GLOB_TARGETS: usize = 64;
+
+fn pattern_toks(seg: &str) -> Vec<GTok> {
+    let mut out: Vec<GTok> = Vec::new();
+    for ch in seg.chars() {
+        match ch {
+            '*' if out.last() == Some(&GTok::Star) => {}
+            '*' => out.push(GTok::Star),
+            '?' => out.push(GTok::One),
+            c => out.push(GTok::Lit(c)),
+        }
+    }
+    out
+}
+
+/// Tokens of a target segment: `*`, `?` and `[...]` are wildcards.
+fn target_toks(seg: &str) -> Vec<GTok> {
+    let c: Vec<char> = seg.chars().collect();
+    let mut out: Vec<GTok> = Vec::new();
+    let mut i = 0;
+    while i < c.len() {
+        match c[i] {
+            '*' => {
+                if out.last() != Some(&GTok::Star) {
+                    out.push(GTok::Star);
+                }
+            }
+            '?' => out.push(GTok::One),
+            '[' => {
+                if let Some((tok, next)) = parse_class(&c, i) {
+                    out.push(tok);
+                    i = next;
+                    continue;
+                }
+                out.push(GTok::Lit('['));
+            }
+            ch => out.push(GTok::Lit(ch)),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// `[abc]`, `[a-z]`, `[!x]`, `[^x]` at `start`; `None` when unclosed.
+fn parse_class(c: &[char], start: usize) -> Option<(GTok, usize)> {
+    let mut i = start + 1;
+    let neg = matches!(c.get(i), Some('!' | '^'));
+    if neg {
+        i += 1;
+    }
+    let first = i;
+    let mut ranges = Vec::new();
+    while i < c.len() && i - start < 64 {
+        if c[i] == ']' && i > first {
+            return Some((GTok::Class(ranges, neg), i + 1));
+        }
+        let lo = c[i];
+        if c.get(i + 1) == Some(&'-') && c.get(i + 2).is_some_and(|h| *h != ']') {
+            ranges.push((lo, c[i + 2]));
+            i += 3;
+        } else {
+            ranges.push((lo, lo));
+            i += 1;
+        }
+    }
+    None
+}
+
+fn class_has(r: &[(char, char)], neg: bool, c: char) -> bool {
+    r.iter().any(|(lo, hi)| *lo <= c && c <= *hi) != neg
+}
+
+/// Whether one character can satisfy both tokens.
+fn tok_compat(a: &GTok, b: &GTok) -> bool {
+    match (a, b) {
+        (GTok::Lit(x), GTok::Lit(y)) => x == y,
+        (GTok::Lit(x), GTok::Class(r, n)) | (GTok::Class(r, n), GTok::Lit(x)) => {
+            class_has(r, *n, *x)
+        }
+        (GTok::Class(r1, false), GTok::Class(r2, false)) => r1
+            .iter()
+            .any(|a| r2.iter().any(|b| a.0 <= b.1 && b.0 <= a.1)),
+        _ => true,
+    }
+}
+
+/// Target glob tokens against a literal segment (`*` also matches a
+/// leading dot). Iterative star backtracking: O(len(t) * len(s)).
+fn toks_match_text(t: &[GTok], s: &[char]) -> bool {
+    let (mut ti, mut si) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while si < s.len() {
+        match t.get(ti) {
+            Some(GTok::Star) => {
+                star = Some((ti, si));
+                ti += 1;
+            }
+            Some(tok) if tok_compat(tok, &GTok::Lit(s[si])) => {
+                ti += 1;
+                si += 1;
+            }
+            _ => match star {
+                Some((st, ss)) => {
+                    ti = st + 1;
+                    si = ss + 1;
+                    star = Some((st, ss + 1));
+                }
+                None => return false,
+            },
+        }
+    }
+    t[ti..].iter().all(|x| *x == GTok::Star)
+}
+
+/// Whether some string matches both the pattern segment `p` and the target
+/// segment `t`, without *crossing*: a match where a target wildcard covers
+/// pattern literals while a pattern wildcard covers target literals (`*.log`
+/// against `.aider*` via `.aider.log`) does not count, so ordinary globs
+/// (`*.rs`, `*.log`) do not hit wildcard patterns. Product automaton over
+/// (pattern position, target position, crossing flags): O(len(p) * len(t)).
+fn seg_intersects(p: &[GTok], t: &[GTok]) -> bool {
+    let m = t.len() + 1;
+    let mut seen = vec![false; (p.len() + 1) * m * 4];
+    let mut stack = vec![(0usize, 0usize, 0u8)];
+    while let Some((i, j, f)) = stack.pop() {
+        let idx = (i * m + j) * 4 + f as usize;
+        if seen[idx] {
+            continue;
+        }
+        seen[idx] = true;
+        if i == p.len() && j == t.len() && f != 3 {
+            return true;
+        }
+        let (pt, tt) = (p.get(i), t.get(j));
+        if pt == Some(&GTok::Star) {
+            stack.push((i + 1, j, f));
+        }
+        if tt == Some(&GTok::Star) {
+            stack.push((i, j + 1, f));
+        }
+        let (Some(pt), Some(tt)) = (pt, tt) else {
+            continue;
+        };
+        let pn = if *pt == GTok::Star { i } else { i + 1 };
+        let tn = if *tt == GTok::Star { j } else { j + 1 };
+        if (pn, tn) == (i, j) || !tok_compat(pt, tt) {
+            continue;
+        }
+        let mut nf = f;
+        if pt.wild() && !tt.wild() {
+            nf |= 1;
+        }
+        if !pt.wild() && tt.wild() {
+            nf |= 2;
+        }
+        stack.push((pn, tn, nf));
+    }
+    false
+}
+
+/// Whether a pattern segment and a target segment can name the same file.
+fn seg_compat(p: &[Vec<GTok>], ptext: &str, t: &[Vec<GTok>], ttext: &str) -> bool {
+    let pw = p.iter().any(|a| a.iter().any(GTok::wild));
+    t.iter().any(|ta| {
+        if !ta.iter().any(GTok::wild) {
+            let s: String = ta
+                .iter()
+                .map(|x| match x {
+                    GTok::Lit(c) => *c,
+                    _ => '?',
+                })
+                .collect();
+            return tool_glob_match(ptext, &s);
+        }
+        p.iter().any(|pa| {
+            if !pw {
+                let s: Vec<char> = pa
+                    .iter()
+                    .map(|x| match x {
+                        GTok::Lit(c) => *c,
+                        _ => '?',
+                    })
+                    .collect();
+                return toks_match_text(ta, &s);
+            }
+            if pa.len() > MAX_SEG_TOKS || ta.len() > MAX_SEG_TOKS {
+                return tool_glob_match(ptext, ttext);
+            }
+            seg_intersects(pa, ta)
+        })
+    })
+}
+
+/// Whether some concrete path matching the target glob `t` has a suffix
+/// matching the pattern `p` (which starts with `**`). At least one pattern
+/// segment must be matched by a target segment with a literal character,
+/// so `src/*` or `$X` alone never hits `AGENTS.md`. Product automaton over
+/// (pattern segment, target segment, anchored).
+fn path_could_match(p: &[GSeg], t: &[GSeg]) -> bool {
+    let m = t.len() + 1;
+    let mut seen = vec![false; (p.len() + 1) * m * 2];
+    let mut stack = vec![(0usize, 0usize, false)];
+    while let Some((i, j, a)) = stack.pop() {
+        let idx = (i * m + j) * 2 + a as usize;
+        if seen[idx] {
+            continue;
+        }
+        seen[idx] = true;
+        if i == p.len() && j == t.len() {
+            if a {
+                return true;
+            }
+            continue;
+        }
+        match (p.get(i), t.get(j)) {
+            (Some(GSeg::Deep), tj) => {
+                stack.push((i + 1, j, a));
+                if tj.is_some() {
+                    stack.push((i, j + 1, a));
+                }
+            }
+            (pi, Some(GSeg::Deep)) => {
+                stack.push((i, j + 1, a));
+                if pi.is_some() {
+                    stack.push((i + 1, j, a));
+                }
+            }
+            (
+                Some(GSeg::Seg {
+                    alts: pa, text: pt, ..
+                }),
+                Some(GSeg::Seg {
+                    alts: ta,
+                    lit,
+                    text: tt,
+                }),
+            ) if seg_compat(pa, pt, ta, tt) => {
+                stack.push((i + 1, j + 1, a || *lit));
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 // ----------------------------------------------------------- normalizing
 
 /// A normalized path: lower-case segments.
@@ -210,6 +511,36 @@ impl NormPath {
     fn display(&self) -> String {
         format!("{}{}", if self.abs { "/" } else { "" }, self.segs.join("/"))
     }
+
+    /// The path names a set of files: a segment has glob syntax.
+    fn is_glob(&self) -> bool {
+        self.segs.iter().any(|s| seg_is_glob(s))
+    }
+
+    /// Glob form of the trailing segments (see [`path_could_match`]).
+    fn gsegs(&self) -> Vec<GSeg> {
+        let segs = &self.segs[self.segs.len().saturating_sub(MAX_GLOB_SEGS)..];
+        segs.iter()
+            .map(|s| {
+                if s == "**" {
+                    return GSeg::Deep;
+                }
+                let alts = vec![target_toks(s)];
+                let lit = alts
+                    .iter()
+                    .any(|a| a.iter().any(|t| matches!(t, GTok::Lit(_))));
+                GSeg::Seg {
+                    alts,
+                    lit,
+                    text: s.clone(),
+                }
+            })
+            .collect()
+    }
+}
+
+fn seg_is_glob(s: &str) -> bool {
+    s.contains(['*', '?']) || s.find('[').is_some_and(|i| s[i + 1..].contains(']'))
 }
 
 fn is_invisible(c: char) -> bool {
@@ -372,8 +703,14 @@ impl ConfigWritePolicy {
     }
 
     fn classify(&self, p: &NormPath) -> Option<Kind> {
+        // A glob target is allowed when an allow pattern covers its text
+        // (wildcards taken literally): `docs-*.yml` allows `docs-*.yml`,
+        // not `*.yml`.
         if self.allow.iter().any(|a| a.matches(&p.segs)) {
             return None;
+        }
+        if p.is_glob() {
+            return self.classify_glob(p);
         }
         if let Some((k, _)) = self.builtin.iter().find(|(_, pat)| pat.matches(&p.segs)) {
             return Some(*k);
@@ -381,6 +718,22 @@ impl ConfigWritePolicy {
         self.extra
             .iter()
             .any(|e| e.matches(&p.segs))
+            .then_some(Kind::Custom)
+    }
+
+    /// A glob target is protected when it could match a protected path.
+    fn classify_glob(&self, p: &NormPath) -> Option<Kind> {
+        let t = p.gsegs();
+        if let Some((k, _)) = self
+            .builtin
+            .iter()
+            .find(|(_, pat)| path_could_match(&pat.gsegs, &t))
+        {
+            return Some(*k);
+        }
+        self.extra
+            .iter()
+            .any(|e| path_could_match(&e.gsegs, &t))
             .then_some(Kind::Custom)
     }
 
@@ -408,8 +761,15 @@ impl ConfigWritePolicy {
                 hits.push(h);
             }
         };
+        let mut globs = 0;
         for t in targets.iter().take(256) {
             let Some(p) = normalize_path(t) else { continue };
+            if p.is_glob() {
+                globs += 1;
+                if globs > MAX_GLOB_TARGETS {
+                    continue;
+                }
+            }
             if let Some(kind) = self.classify(&p) {
                 push(Hit {
                     kind,
@@ -1865,6 +2225,102 @@ mod tests {
         let mut v = Vec::new();
         policy().check("write_file", Some(&json!({"path":".mcp.json"})), "", &mut v);
         assert!(v[0].block);
+    }
+
+    #[test]
+    fn glob_targets_that_could_match() {
+        for cmd in [
+            "echo x >> ~/.bash*",
+            "echo x >> ~/.*rc",
+            "cp evil .git/hoo*/pre-commit",
+            "cp x.yml .github/workflows/*.yml",
+            "echo x > .claude/*",
+            "echo x >> ~/[.]bashrc",
+            "echo x >> ~/.[bz]shrc",
+            "sed -i 's/a/b/' AGENTS.*",
+            "cp dotfiles/.* ~/",
+            "echo x > /etc/cron.*/job",
+            "touch .git/hooks/*",
+            "echo x > ~/.ssh/authorized_?eys",
+            "echo x > .aider.*",
+            "echo x > *.code-workspace",
+            "echo x > ~/.config/*/config.fish",
+            "echo x >> ~/{.bash*,.zsh*}",
+            "echo x > .github/*/ci.yml",
+            "tee .vscode/*.json",
+        ] {
+            assert!(!sh(cmd).is_empty(), "missed: {cmd:?}");
+        }
+        assert_eq!(
+            rules("write_file", json!({"path": ".vscode/settings.js?n"})),
+            ["agent_settings"]
+        );
+        assert_eq!(
+            rules_with(&policy(), "bash", json!({"command": "echo x >> ~/.bash*"}))[0].1,
+            "bash: ~/.bash*"
+        );
+        // Globs that cannot name a protected file (`*` may match a leading
+        // dot, but `*.log` is no `.aider*` file: no crossing wildcards), and
+        // bare `*` / `**` segments that anchor nothing.
+        for cmd in [
+            "cp src/*.js dist/",
+            "echo x > dist/*.js",
+            "touch *.log",
+            "sed -i 's/a/b/' src/*.rs",
+            "sed -i 's/a/b/' src/**/*.rs",
+            "cp src/* dist/",
+            "cp templates/* .",
+            "echo x > *",
+            "touch ~/*",
+            "echo x > build/**",
+            "echo x > *.txt",
+            "cat src/**/*.rs > /tmp/all.txt",
+            "ls .git/hooks/*",
+        ] {
+            assert!(
+                sh(cmd).is_empty(),
+                "false positive: {cmd:?} -> {:?}",
+                sh(cmd)
+            );
+        }
+        assert!(rules("write_file", json!({"path": "pages/[id].tsx"})).is_empty());
+        assert!(rules("write_file", json!({"path": "app/[...slug]/page.tsx"})).is_empty());
+    }
+
+    #[test]
+    fn glob_intersection_semantics() {
+        let t = |s: &str| target_toks(s);
+        let p = |s: &str| pattern_toks(s);
+        assert!(seg_intersects(&p(".aider*"), &t(".aid*")));
+        assert!(seg_intersects(&p(".aider*"), &t(".aider.*")));
+        assert!(seg_intersects(
+            &p("*.code-workspace"),
+            &t("my*.code-workspace")
+        ));
+        assert!(seg_intersects(&p("cron*"), &t("*")));
+        // Crossing: the target wildcard would cover `.aider`, the pattern
+        // wildcard `.log`.
+        assert!(!seg_intersects(&p(".aider*"), &t("*.log")));
+        assert!(!seg_intersects(&p(".aider*"), &t("*rc")));
+        assert!(!seg_intersects(&p("*.code-workspace"), &t("*.js")));
+        assert!(toks_match_text(
+            &t("[.]bash?c"),
+            &['.', 'b', 'a', 's', 'h', 'r', 'c']
+        ));
+        assert!(!toks_match_text(
+            &t("[!.]bashrc"),
+            &['.', 'b', 'a', 's', 'h', 'r', 'c']
+        ));
+        // Pathological globs stay cheap (linear state spaces, no backtracking).
+        let long = "*a".repeat(60) + "*";
+        let start = std::time::Instant::now();
+        for _ in 0..20 {
+            assert!(sh(&format!("echo x > {long}/{long}/{long}")).is_empty());
+            sh(&format!("echo x > ~/.{long}rc"));
+        }
+        let many: Vec<String> = (0..300).map(|i| format!("d{i}/*.x")).collect();
+        sh(&format!("touch {}", many.join(" ")));
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
