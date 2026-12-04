@@ -16,12 +16,25 @@
 //! rule detectors) uses `inbound.detector_timeout_ms`; the expensive pass
 //! (guard model) uses its own timeout (`guard.timeout`), see
 //! [`PassTimeouts`].
+//!
+//! The request task cannot stop a job it stopped waiting for, so each job
+//! also runs inside a detection budget ([`shield_core::budget`], D114): the
+//! same deadline, measured from when the job was handed off, plus a byte
+//! allowance (`inbound.detect_budget_bytes`) for the text the detectors
+//! scan (every job text, normalization variants included). Normalization
+//! and the detectors check it cooperatively and stop early; the pipeline
+//! skips the remaining (detector, text) pairs and reports the exhausted
+//! budget as a failure (`failure_policy` applies, like a timeout). A job
+//! the request gave up on therefore ends soon after its deadline instead
+//! of keeping its thread busy, so a flood of slow inputs cannot leave the
+//! workers saturated after it stops.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use futures::future::join_all;
+use shield_core::budget::{self, Exhausted};
 use shield_core::{
     Action, Cost, Detector, DetectorError, EventKind, Finding, InspectCtx, Normalizer, Registry,
     SecurityEvent, Severity, Stage,
@@ -46,28 +59,51 @@ const GUARD_BREAKER_OPENED: &str = "guard circuit breaker opened";
 const MAX_JOINED_ALL_BYTES: usize = 256 * 1024;
 const JOIN_EDGE_BYTES: usize = 4 * 1024;
 
-/// Deadlines of the inbound passes.
+/// Deadlines and byte allowance of the inbound passes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PassTimeouts {
     /// Normalizer and cheap detectors (`inbound.detector_timeout_ms`).
     pub cheap: Duration,
     /// Expensive detectors such as the guard model (`guard.timeout`).
     pub expensive: Duration,
+    /// Bytes of normalized text (all jobs, variants included) the detectors
+    /// may scan for one request (`inbound.detect_budget_bytes`, D114).
+    pub budget_bytes: usize,
+}
+
+/// `inbound.detect_budget_bytes` default, for callers that pass only
+/// timeouts.
+fn default_budget_bytes() -> usize {
+    static BYTES: OnceLock<usize> = OnceLock::new();
+    *BYTES.get_or_init(|| shield_config::InboundConfig::default().detect_budget_bytes)
 }
 
 impl From<Duration> for PassTimeouts {
     fn from(d: Duration) -> Self {
-        Self {
-            cheap: d,
-            expensive: d,
-        }
+        Self::from((d, d))
     }
 }
 
 impl From<(Duration, Duration)> for PassTimeouts {
     fn from((cheap, expensive): (Duration, Duration)) -> Self {
-        Self { cheap, expensive }
+        Self::from((cheap, expensive, default_budget_bytes()))
     }
+}
+
+/// `(cheap, expensive, budget_bytes)`.
+impl From<(Duration, Duration, usize)> for PassTimeouts {
+    fn from((cheap, expensive, budget_bytes): (Duration, Duration, usize)) -> Self {
+        Self {
+            cheap,
+            expensive,
+            budget_bytes,
+        }
+    }
+}
+
+/// Deadline `timeout` after `from` (`None`: too far to represent).
+fn deadline(from: Instant, timeout: Duration) -> Option<Instant> {
+    from.checked_add(timeout)
 }
 
 #[derive(Debug, Default)]
@@ -203,6 +239,9 @@ struct Prepared {
     findings: Vec<Finding>,
     prompt_text: String,
     last_user: LastUser,
+    /// Set when normalization stopped early on the detection budget (the
+    /// jobs are then incomplete and the caller falls back to the raw text).
+    exhausted: Option<Exhausted>,
 }
 
 /// Collects the text of the highest-index user / prompt segment (content
@@ -263,11 +302,29 @@ fn joined_jobs(segments: &[Segment]) -> Vec<(Stage, &'static str, String)> {
     .collect()
 }
 
+/// Bytes the detectors will scan for `texts` (charged to the budget).
+fn text_bytes(texts: &[String]) -> usize {
+    texts.iter().map(String::len).sum()
+}
+
 /// Normalizes every segment and joined text (synchronous; run under the
-/// cheap deadline).
+/// cheap deadline). Inside a detection budget, the texts of each job are
+/// charged to it, and normalization stops at the first exhausted check
+/// (see [`Prepared::exhausted`]).
 fn prepare(normalizer: &dyn Normalizer, base: &InspectCtx, segments: &[Segment]) -> Prepared {
     let mut p = Prepared::default();
+    p.exhausted = prepare_into(&mut p, normalizer, base, segments).err();
+    p
+}
+
+fn prepare_into(
+    p: &mut Prepared,
+    normalizer: &dyn Normalizer,
+    base: &InspectCtx,
+    segments: &[Segment],
+) -> Result<(), Exhausted> {
     for seg in segments {
+        budget::check()?;
         let normalized = normalizer.normalize(&seg.text);
         p.findings.extend(
             normalized
@@ -283,23 +340,27 @@ fn prepare(normalizer: &dyn Normalizer, base: &InspectCtx, segments: &[Segment])
             p.prompt_text.push_str(&normalized.primary);
         }
         p.last_user.push(seg, &normalized.primary);
+        let texts = make_texts(normalized);
+        // A normalizer that stopped early on the budget left `texts` partial.
+        budget::charge(text_bytes(&texts))?;
         p.jobs.push(Job {
             ctx: segment_ctx(base, seg),
-            texts: make_texts(normalized),
+            texts,
         });
     }
+    budget::check()?;
     for (stage, role, joined) in joined_jobs(segments) {
+        budget::check()?;
         // Normalizer findings were already reported per segment.
         let normalized = normalizer.normalize(&joined);
         let mut ctx = base.with_stage(stage);
         ctx.role = Some(role.to_string());
         ctx.message_index = None;
-        p.jobs.push(Job {
-            ctx,
-            texts: make_texts(normalized),
-        });
+        let texts = make_texts(normalized);
+        budget::charge(text_bytes(&texts))?;
+        p.jobs.push(Job { ctx, texts });
     }
-    p
+    Ok(())
 }
 
 /// Fallback when normalization missed its deadline: detectors still see
@@ -342,7 +403,9 @@ fn prepare_raw(base: &InspectCtx, segments: &[Segment]) -> Prepared {
 /// third-party detector) the job overflows to `spawn_blocking`, so the
 /// capacity is never lower than before and a few slow requests cannot
 /// starve the others. Deadlines are enforced by the caller on the request
-/// task, independent of where the job runs.
+/// task, independent of where the job runs, and inside the job by the
+/// detection budget the job installs (see the module docs), so a job the
+/// caller abandoned frees its thread soon after the deadline.
 mod offload {
     use std::future::Future;
     use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -464,6 +527,8 @@ fn expected_results(dets: &[Arc<dyn Detector>], jobs: &[Job]) -> HashMap<&'stati
 
 /// Runs every (job, detector, text) of a pass to completion on the current
 /// (blocking) thread, pushing each outcome into `collected` as it finishes.
+/// Once the detection budget of the thread is exhausted, the remaining
+/// pairs are reported as such without running.
 fn detect_blocking(
     handle: &tokio::runtime::Handle,
     jobs: &[Job],
@@ -477,7 +542,10 @@ fn detect_blocking(
             for det in dets.iter().filter(|d| d.stages().contains(&job.ctx.stage)) {
                 for text in &job.texts {
                     futs.push(async move {
-                        let out = run_one(det.as_ref(), &job.ctx, text, timeout).await;
+                        let out = match budget::check() {
+                            Ok(()) => run_one(det.as_ref(), &job.ctx, text, timeout).await,
+                            Err(e) => Outcome::failed(det.id(), job.ctx.stage, e.into()),
+                        };
                         if let Ok(mut c) = collected.lock() {
                             c.push(out);
                         }
@@ -512,10 +580,14 @@ type PrepMsg = Option<(Prepared, Arc<Vec<Job>>)>;
 /// sent back over a channel the moment normalization finishes, and the
 /// pass deadline starts when they arrive.
 ///
-/// On a normalizer timeout or panic this returns the error and the caller
-/// falls back to the raw text (running the cheap pass itself). A timed-out
-/// normalization keeps its blocking thread until it returns, then sees the
-/// closed channel and skips the detector pass.
+/// On a normalizer timeout, panic or exhausted detection budget this
+/// returns the error and the caller falls back to the raw text (running the
+/// cheap pass itself); with an exhausted budget, the normalizer findings of
+/// the segments done so far come along. Normalization stops at the budget
+/// deadline (the same `timeout`, counted from the hand-off), so a job the
+/// request gave up on frees its thread soon after; then it sees the closed
+/// channel and skips the detector pass. The pass gets its own deadline and
+/// the bytes left.
 ///
 /// Cheap-pass findings and failures go to `cheap`.
 async fn prepare_and_cheap_pass(
@@ -523,8 +595,9 @@ async fn prepare_and_cheap_pass(
     base: &InspectCtx,
     segments: &[Segment],
     timeout: Duration,
+    budget_bytes: usize,
     cheap: &mut InboundResult,
-) -> Result<(Prepared, Arc<Vec<Job>>), DetectorError> {
+) -> Result<(Prepared, Arc<Vec<Job>>), (DetectorError, Vec<Finding>)> {
     let normalizer = registry.normalizer.clone();
     let dets = detectors_of(registry, Cost::Cheap);
     let collected: Arc<Mutex<Vec<Outcome>>> = Arc::default();
@@ -535,7 +608,9 @@ async fn prepare_and_cheap_pass(
         let collected = collected.clone();
         let dets = dets.clone();
         let handle = tokio::runtime::Handle::current();
+        let handed_off = Instant::now();
         offload::run(move || {
+            let scope = budget::Scope::enter(deadline(handed_off, timeout), budget_bytes);
             // Contained here so a normalizer panic is told apart from a
             // detector panic (which fails the task, see `await_pass`).
             let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -545,12 +620,15 @@ async fn prepare_and_cheap_pass(
                 let _ = tx.send(None);
                 return;
             };
+            let exhausted = p.exhausted.is_some();
             let jobs = Arc::new(std::mem::take(&mut p.jobs));
-            if tx.send(Some((p, jobs.clone()))).is_err() {
-                // The request task gave up waiting for normalization.
+            if tx.send(Some((p, jobs.clone()))).is_err() || exhausted {
+                // The request task gave up waiting for normalization, or
+                // falls back to the raw text.
                 return;
             }
             if !dets.is_empty() {
+                scope.set_deadline(deadline(Instant::now(), timeout));
                 detect_blocking(&handle, &jobs, &dets, timeout, &collected);
             }
         })
@@ -558,9 +636,15 @@ async fn prepare_and_cheap_pass(
     let (prepared, jobs) = match tokio::time::timeout(timeout + PASS_GRACE, rx).await {
         Ok(Ok(Some(p))) => p,
         // Panicked (caught, or the sender dropped while unwinding).
-        Ok(_) => return Err(DetectorError::Failed("normalizer panicked".into())),
-        Err(_) => return Err(DetectorError::Timeout),
+        Ok(_) => {
+            let e = DetectorError::Failed("normalizer panicked".into());
+            return Err((e, Vec::new()));
+        }
+        Err(_) => return Err((DetectorError::Timeout, Vec::new())),
     };
+    if let Some(e) = prepared.exhausted {
+        return Err((e.into(), prepared.findings));
+    }
     let expected = expected_results(&dets, &jobs);
     if !expected.is_empty() {
         let pass_failure = await_pass(task, timeout).await;
@@ -592,13 +676,21 @@ pub async fn run_inbound(
     // The cheap pass reports into a side result, merged after the
     // normalizer outputs so findings / failures keep their order.
     let mut cheap = InboundResult::default();
-    let prepared =
-        prepare_and_cheap_pass(registry, base, segments, timeouts.cheap, &mut cheap).await;
+    let prepared = prepare_and_cheap_pass(
+        registry,
+        base,
+        segments,
+        timeouts.cheap,
+        timeouts.budget_bytes,
+        &mut cheap,
+    )
+    .await;
     let (prepared, jobs) = match prepared {
         Ok(p) => p,
-        Err(e) => {
+        Err((e, findings)) => {
             push_failure(&mut result, NORMALIZER_ID, e);
             let mut p = prepare_raw(base, segments);
+            p.findings = findings;
             let jobs = Arc::new(std::mem::take(&mut p.jobs));
             run_pass(registry, &jobs, Cost::Cheap, timeouts.cheap, &mut cheap).await;
             (p, jobs)
@@ -661,10 +753,32 @@ async fn announce_guard_outage(registry: &Registry, base: &InspectCtx, id: &'sta
     registry.publish(&ev).await;
 }
 
-type Outcome = (&'static str, Stage, Result<Vec<Finding>, DetectorError>);
+/// Result of one detector on one text.
+struct Outcome {
+    id: &'static str,
+    stage: Stage,
+    /// Findings, partial when `error` is set.
+    findings: Vec<Finding>,
+    /// Failure, timeout, or a detection budget exhausted during the call
+    /// (the detector stopped early) or before it (the call was skipped).
+    error: Option<DetectorError>,
+}
 
-/// One detector pass on the blocking pool under `timeout` (+ grace).
-/// Returns the detectors whose guard circuit breaker opened.
+impl Outcome {
+    fn failed(id: &'static str, stage: Stage, e: DetectorError) -> Self {
+        Self {
+            id,
+            stage,
+            findings: Vec::new(),
+            error: Some(e),
+        }
+    }
+}
+
+/// One detector pass on the blocking pool under `timeout` (+ grace), in a
+/// detection budget with the same deadline. The texts were charged when
+/// they were normalized (raw fallback texts are not variants and are not
+/// charged). Returns the detectors whose guard circuit breaker opened.
 async fn run_pass(
     registry: &Registry,
     jobs: &Arc<Vec<Job>>,
@@ -682,7 +796,9 @@ async fn run_pass(
         let jobs = jobs.clone();
         let collected = collected.clone();
         let handle = tokio::runtime::Handle::current();
+        let handed_off = Instant::now();
         offload::run(move || {
+            let _scope = budget::Scope::enter(deadline(handed_off, timeout), usize::MAX);
             detect_blocking(&handle, &jobs, &dets, timeout, &collected);
         })
     };
@@ -702,20 +818,24 @@ fn collect_pass(
     let mut opened = Vec::new();
     let outcomes = std::mem::take(&mut *collected.lock().unwrap_or_else(|e| e.into_inner()));
     let mut got: HashMap<&'static str, usize> = HashMap::new();
-    for (id, stage, outcome) in outcomes {
+    for Outcome {
+        id,
+        stage,
+        findings,
+        error,
+    } in outcomes
+    {
         *got.entry(id).or_default() += 1;
-        match outcome {
-            Ok(findings) => result
-                .findings
-                .extend(findings.into_iter().map(|f| f.with_stage(stage))),
-            Err(e) => {
-                if matches!(&e, DetectorError::Failed(m) if m.starts_with(GUARD_BREAKER_OPENED))
-                    && !opened.contains(&id)
-                {
-                    opened.push(id);
-                }
-                push_failure(result, id, e)
+        result
+            .findings
+            .extend(findings.into_iter().map(|f| f.with_stage(stage)));
+        if let Some(e) = error {
+            if matches!(&e, DetectorError::Failed(m) if m.starts_with(GUARD_BREAKER_OPENED))
+                && !opened.contains(&id)
+            {
+                opened.push(id);
             }
+            push_failure(result, id, e)
         }
     }
     if let Some(timed_out) = pass_failure {
@@ -745,11 +865,18 @@ fn push_failure(result: &mut InboundResult, id: &'static str, e: DetectorError) 
 
 async fn run_one(det: &dyn Detector, ctx: &InspectCtx, text: &str, timeout: Duration) -> Outcome {
     let id = det.id();
-    let out = match tokio::time::timeout(timeout, det.inspect(ctx, text)).await {
-        Ok(r) => r,
-        Err(_) => Err(DetectorError::Timeout),
-    };
-    (id, ctx.stage, out)
+    match tokio::time::timeout(timeout, det.inspect(ctx, text)).await {
+        // A detector that observes the budget stops early and returns what
+        // it found so far: keep it, and report the exhausted budget.
+        Ok(Ok(findings)) => Outcome {
+            id,
+            stage: ctx.stage,
+            findings,
+            error: budget::exhausted().map(DetectorError::from),
+        },
+        Ok(Err(e)) => Outcome::failed(id, ctx.stage, e),
+        Err(_) => Outcome::failed(id, ctx.stage, DetectorError::Timeout),
+    }
 }
 
 #[cfg(test)]

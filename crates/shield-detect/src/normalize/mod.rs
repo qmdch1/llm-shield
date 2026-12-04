@@ -15,6 +15,12 @@
 //!   binary, decimal byte codes, UTF-16, Morse, Caesar/ROT13, Atbash,
 //!   reversal, upside-down text, reversed word order).
 //! * `findings`: deterministic obfuscation signals seen while normalizing.
+//!
+//! Inside a detection budget ([`shield_core::budget`], D114) the variant
+//! passes check it between steps and per decode layer / queued variant, and
+//! stop adding variants once it is exhausted (the pipeline then reports the
+//! request as degraded). The primary text and the Unicode findings are
+//! always complete.
 
 pub mod confusables;
 pub mod decode;
@@ -26,7 +32,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 use serde::Deserialize;
-use shield_core::{Category, Finding, Method, NormalizedText, Normalizer};
+use shield_core::{budget, Category, Finding, Method, NormalizedText, Normalizer};
 use unicode_normalization::char::is_combining_mark;
 use unicode_normalization::UnicodeNormalization;
 
@@ -733,107 +739,139 @@ impl Normalizer for ShieldNormalizer {
             ));
         }
 
-        // ---- fold / skeleton
-        let folded = fold(&primary);
-        let lower = primary.to_lowercase();
-        let fold_differs = folded != lower;
-        if fold_differs {
-            add("fold", folded.clone(), &mut variants);
-        }
-        if split_chars_re().is_match(&folded) {
-            add("skel", skeleton(&folded), &mut variants);
-        }
-        // ---- misspelled attack keywords (English), Hanja / typos (Korean)
-        if let Some(f) = fuzzy::correct_en(&folded) {
-            let f = collapse_newlines(&f).unwrap_or(f);
-            add("fuzzy", f, &mut variants);
-        }
-        if let Some(k) = fuzzy::correct_ko(&primary) {
-            let k = fuzzy::correct_en(&k.to_lowercase()).unwrap_or(k);
-            add("ko", k, &mut variants);
-        }
+        // Past the detection budget, stop adding variants (D114).
+        let spent = || budget::check().is_err();
+        'variants: {
+            if spent() {
+                break 'variants;
+            }
+            // ---- fold / skeleton
+            let folded = fold(&primary);
+            let lower = primary.to_lowercase();
+            let fold_differs = folded != lower;
+            if fold_differs {
+                add("fold", folded.clone(), &mut variants);
+            }
+            if split_chars_re().is_match(&folded) {
+                add("skel", skeleton(&folded), &mut variants);
+            }
+            if spent() {
+                break 'variants;
+            }
+            // ---- misspelled attack keywords (English), Hanja / typos (Korean)
+            if let Some(f) = fuzzy::correct_en(&folded) {
+                let f = collapse_newlines(&f).unwrap_or(f);
+                add("fuzzy", f, &mut variants);
+            }
+            if let Some(k) = fuzzy::correct_ko(&primary) {
+                let k = fuzzy::correct_en(&k.to_lowercase()).unwrap_or(k);
+                add("ko", k, &mut variants);
+            }
+            if spent() {
+                break 'variants;
+            }
 
-        // ---- word-boundary tricks: line breaks, camelCase / snake_case,
-        // hyphen- or dot-split words. Built on the folded text so they
-        // combine with homoglyph / leet folding.
-        let base = if fold_differs { &folded } else { &primary };
-        if let Some(nl) = collapse_newlines(base) {
-            add("nl", nl, &mut variants);
-        }
-        if let Some(w) = split_words(&primary) {
-            let w = fold(&w);
-            let w = collapse_newlines(&w).unwrap_or(w);
-            add("words", w, &mut variants);
-        }
-        if let Some(j) = join_split_letters(base) {
-            let j = collapse_newlines(&j).unwrap_or(j);
-            add("join", j, &mut variants);
-        }
+            // ---- word-boundary tricks: line breaks, camelCase / snake_case,
+            // hyphen- or dot-split words. Built on the folded text so they
+            // combine with homoglyph / leet folding.
+            let base = if fold_differs { &folded } else { &primary };
+            if let Some(nl) = collapse_newlines(base) {
+                add("nl", nl, &mut variants);
+            }
+            if spent() {
+                break 'variants;
+            }
+            if let Some(w) = split_words(&primary) {
+                let w = fold(&w);
+                let w = collapse_newlines(&w).unwrap_or(w);
+                add("words", w, &mut variants);
+            }
+            if let Some(j) = join_split_letters(base) {
+                let j = collapse_newlines(&j).unwrap_or(j);
+                add("join", j, &mut variants);
+            }
+            if spent() {
+                break 'variants;
+            }
 
-        // ---- Korean
-        let (cons, vows) = hangul::jamo_counts(&primary);
-        if cons + vows >= 3 {
-            if vows >= 2 {
-                let (composed, _) = hangul::compose_jamo(&primary);
-                if composed != primary {
-                    let sk: String = composed.chars().filter(|c| !c.is_whitespace()).collect();
-                    add("hangul", composed, &mut variants);
-                    add("hangul", sk, &mut variants);
+            // ---- Korean
+            let (cons, vows) = hangul::jamo_counts(&primary);
+            if cons + vows >= 3 {
+                if vows >= 2 {
+                    let (composed, _) = hangul::compose_jamo(&primary);
+                    if composed != primary {
+                        let sk: String = composed.chars().filter(|c| !c.is_whitespace()).collect();
+                        add("hangul", composed, &mut variants);
+                        add("hangul", sk, &mut variants);
+                    }
+                }
+                let score = hangul::chosung_only_score(&primary);
+                if score >= 6 && vows * 4 < cons {
+                    findings.push(finding(
+                        "korean_chosung_only",
+                        Category::Obfuscation,
+                        Method::Probabilistic,
+                        0.3,
+                        format!("{score} initial-consonant-only jamo"),
+                    ));
+                    let sk: String = primary.chars().filter(|c| !c.is_whitespace()).collect();
+                    add("skel", sk, &mut variants);
                 }
             }
-            let score = hangul::chosung_only_score(&primary);
-            if score >= 6 && vows * 4 < cons {
-                findings.push(finding(
-                    "korean_chosung_only",
-                    Category::Obfuscation,
-                    Method::Probabilistic,
-                    0.3,
-                    format!("{score} initial-consonant-only jamo"),
-                ));
-                let sk: String = primary.chars().filter(|c| !c.is_whitespace()).collect();
-                add("skel", sk, &mut variants);
+            if spent() {
+                break 'variants;
             }
-        }
-        if primary.bytes().any(|b| b.is_ascii_alphabetic()) {
-            if let Some(k) = hangul::hanyoung_convert(&primary) {
-                add("kbd", k, &mut variants);
+            if primary.bytes().any(|b| b.is_ascii_alphabetic()) {
+                if let Some(k) = hangul::hanyoung_convert(&primary) {
+                    add("kbd", k, &mut variants);
+                }
             }
-        }
+            if spent() {
+                break 'variants;
+            }
 
-        // ---- payload splitting
-        if let Some(s) = split::reconstruct(&primary) {
-            add("split", s.text, &mut variants);
-        }
+            // ---- payload splitting
+            if let Some(s) = split::reconstruct_bounded(&primary, st.max_variant_bytes) {
+                add("split", s.text, &mut variants);
+            }
 
-        // ---- recursive decoding (BFS)
-        let mut queue: Vec<(String, String, usize)> = vec![(String::new(), primary.clone(), 0)];
-        for v in variants.clone() {
-            let (k, body) = variant::split_variant(&v);
-            if matches!(k, Some("tags" | "vs" | "bits")) {
-                queue.push((k.unwrap_or_default().to_string(), body.to_string(), 1));
+            // ---- recursive decoding (BFS)
+            let mut queue: Vec<(String, String, usize)> = vec![(String::new(), primary.clone(), 0)];
+            for v in variants.clone() {
+                let (k, body) = variant::split_variant(&v);
+                if matches!(k, Some("tags" | "vs" | "bits")) {
+                    queue.push((k.unwrap_or_default().to_string(), body.to_string(), 1));
+                }
             }
-        }
-        let mut qi = 0;
-        while qi < queue.len() && variants.len() < st.max_variants {
-            let (path, body, depth) = queue[qi].clone();
-            qi += 1;
-            if depth >= st.max_depth {
-                continue;
-            }
-            let decoded_all = decode::decode_all_chunked(
-                &body,
-                st.max_decode_input_bytes,
-                st.max_decode_total_bytes,
-            );
-            for (kind, decoded) in decoded_all {
-                let decoded = nfkc_protect_jamo(&scan(&decoded).cleaned);
-                let kp = if path.is_empty() {
-                    kind.to_string()
-                } else {
-                    format!("{path}>{kind}")
-                };
-                if add(&kp, decoded.clone(), &mut variants) {
-                    queue.push((kp, decoded, depth + 1));
+            let mut qi = 0;
+            while qi < queue.len() && variants.len() < st.max_variants {
+                let (path, body, depth) = queue[qi].clone();
+                qi += 1;
+                if depth >= st.max_depth {
+                    continue;
+                }
+                if spent() {
+                    break 'variants;
+                }
+                let decoded_all = decode::decode_all_chunked(
+                    &body,
+                    st.max_decode_input_bytes,
+                    st.max_decode_total_bytes,
+                );
+                for (kind, decoded) in decoded_all {
+                    // A decode pass cut short by the budget: drop its output.
+                    if spent() {
+                        break 'variants;
+                    }
+                    let decoded = nfkc_protect_jamo(&scan(&decoded).cleaned);
+                    let kp = if path.is_empty() {
+                        kind.to_string()
+                    } else {
+                        format!("{path}>{kind}")
+                    };
+                    if add(&kp, decoded.clone(), &mut variants) {
+                        queue.push((kp, decoded, depth + 1));
+                    }
                 }
             }
         }
