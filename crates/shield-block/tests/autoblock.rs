@@ -639,3 +639,59 @@ async fn unauthenticated_ip_blocks_restore_with_scope() {
         .is_none());
     handle.shutdown().await;
 }
+
+/// A dual-stack listener reports IPv4 clients as `::ffff:a.b.c.d`:
+/// `never_block_ip` / `trusted_proxies` written as IPv4 (or in mapped form)
+/// must still exempt them, and blocks land on the IPv4 bucket.
+#[tokio::test]
+async fn mapped_ipv4_clients_follow_ipv4_lists() {
+    let clock = ManualClock::fixed();
+    let b = ab(&cfg(BASE), &clock);
+    assert_eq!(b.resolve_target(&src("::ffff:10.0.1.20", None, None)), None);
+    assert_eq!(b.resolve_target(&src("::ffff:10.0.9.5", None, None)), None);
+    let v = viol(
+        src("::ffff:10.0.1.20", None, None),
+        Stage::Transport,
+        instant(Stage::Transport),
+    );
+    assert!(b.record_violation(&v).await.is_none(), "never_block_ip");
+    assert!(b
+        .record_auth_failure(&src("::ffff:10.0.9.5", None, None))
+        .await
+        .is_none());
+
+    // Lists written in mapped form exempt plain IPv4 clients.
+    let mapped = cfg(r#"
+never_block_ip: ["::ffff:10.0.1.0/120"]
+trusted_proxies: ["::ffff:10.0.9.5/128"]
+instant_triggers: [admin_endpoint_probe]
+escalation: [10m, manual]
+"#);
+    let b = ab(&mapped, &clock);
+    assert_eq!(b.resolve_target(&src("10.0.1.20", None, None)), None);
+    assert_eq!(b.resolve_target(&src("10.0.9.5", None, None)), None);
+    let v = viol(
+        src("10.0.1.20", None, None),
+        Stage::Transport,
+        instant(Stage::Transport),
+    );
+    assert!(b.record_violation(&v).await.is_none());
+
+    // Not exempt: a mapped client is blocked under its IPv4 address, and
+    // the block applies to both spellings.
+    let v = viol(
+        src("::ffff:192.0.2.9", None, None),
+        Stage::Transport,
+        instant(Stage::Transport),
+    );
+    let info = b.record_violation(&v).await.expect("instant block");
+    assert_eq!(
+        info.target,
+        Principal::Ip("192.0.2.9".parse::<IpAddr>().unwrap())
+    );
+    assert!(b.is_blocked(&src("192.0.2.9", None, None)).await.is_some());
+    assert!(b
+        .is_blocked(&src("::ffff:192.0.2.9", None, None))
+        .await
+        .is_some());
+}

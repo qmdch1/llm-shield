@@ -89,6 +89,9 @@ pub async fn serve(
             },
             _ = &mut shutdown => break,
         };
+        // Canonical peer: a dual-stack (`[::]`) listener reports IPv4
+        // clients as `::ffff:a.b.c.d`; every list and counter sees IPv4.
+        let peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
         // Per-IP connection cap (D4). Trusted reverse proxies carry many
         // clients over their connections and are exempt.
         let conn_guard = if crate::client_ip::is_trusted(&peer.ip(), &trusted) {

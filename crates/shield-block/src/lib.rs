@@ -39,6 +39,11 @@
 //!   only counts a suppressed hit on the existing block
 //!   ([`ActiveEntry::suppressed_hits`], admin API). Escalation happens
 //!   when the principal re-offends after the block ended.
+//! - **Canonical addresses.** IPv4-mapped IPv6 client addresses
+//!   (`::ffff:a.b.c.d`, from a dual-stack listener) are folded to IPv4
+//!   before `never_block_ip` / `trusted_proxies` are checked, and nets
+//!   written in mapped form (`::ffff:10.0.0.0/104`) are compiled to their
+//!   IPv4 net, so IPv4 exemptions hold on any listener.
 //! - **Bounded automatic escalation (OPS-2).** Automatic blocks stop at
 //!   [`AutoBlockOptions::max_auto_level`] (default: the last timed step
 //!   before the first `manual` step), so an indefinite block always needs
@@ -59,7 +64,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net};
 use serde::Serialize;
 use shield_config::{AutoBlockConfig, EscalationStep, Identity, Mode};
 use shield_core::{BlockInfo, BlockList, Category, Finding, Principal, Source, Stage, Violation};
@@ -299,6 +304,23 @@ pub fn aggregate_ip(ip: IpAddr, ipv6_prefix: u8) -> IpAddr {
     }
 }
 
+/// An IPv6 net inside `::ffff:0:0/96` (IPv4-mapped form, e.g.
+/// `::ffff:10.0.0.0/104`) as the IPv4 net it maps (`10.0.0.0/8`); other
+/// nets unchanged. With canonical addresses (see [`aggregate_ip`]) a mapped
+/// net would otherwise never match.
+pub fn canonical_net(net: IpNet) -> IpNet {
+    if let IpNet::V6(n) = net {
+        if n.prefix_len() >= 96 {
+            if let Some(v4) = n.network().to_ipv4_mapped() {
+                if let Ok(v4net) = Ipv4Net::new(v4, n.prefix_len() - 96) {
+                    return IpNet::V4(v4net);
+                }
+            }
+        }
+    }
+    net
+}
+
 /// Keeps a timestamp-queue map under `cap`: drops empty / stale entries,
 /// then evicts the least recently touched until 90% of `cap`.
 fn cap_queue_map<K: Clone + Eq + Hash>(
@@ -353,8 +375,18 @@ impl AutoBlock {
         Self {
             mode: cfg.mode,
             identity_priority: cfg.identity_priority.clone(),
-            never_block_ip: cfg.never_block_ip.clone(),
-            trusted_proxies: cfg.trusted_proxies.clone(),
+            never_block_ip: cfg
+                .never_block_ip
+                .iter()
+                .copied()
+                .map(canonical_net)
+                .collect(),
+            trusted_proxies: cfg
+                .trusted_proxies
+                .iter()
+                .copied()
+                .map(canonical_net)
+                .collect(),
             instant_triggers: cfg.instant_triggers.clone(),
             no_auto_block_stages: cfg.no_auto_block_stages.clone(),
             escalation,
@@ -451,9 +483,12 @@ impl AutoBlock {
         Ok(n)
     }
 
+    /// `ip` (canonical: IPv4-mapped folded to IPv4) is in `never_block_ip`
+    /// or `trusted_proxies` (compiled with [`canonical_net`]).
     fn ip_exempt(&self, ip: &IpAddr) -> bool {
-        self.never_block_ip.iter().any(|n| n.contains(ip))
-            || self.trusted_proxies.iter().any(|n| n.contains(ip))
+        let ip = ip.to_canonical();
+        self.never_block_ip.iter().any(|n| n.contains(&ip))
+            || self.trusted_proxies.iter().any(|n| n.contains(&ip))
     }
 
     /// Picks the principal to block following `identity_priority`.
@@ -994,6 +1029,45 @@ mod tests {
             "192.0.2.1".parse::<IpAddr>().unwrap()
         );
         assert_eq!(aggregate_ip(a, 128), a);
+    }
+
+    #[test]
+    fn mapped_nets_compile_to_ipv4() {
+        let n = |s: &str| s.parse::<IpNet>().unwrap();
+        assert_eq!(canonical_net(n("::ffff:10.0.0.0/104")), n("10.0.0.0/8"));
+        assert_eq!(canonical_net(n("::ffff:192.0.2.7/128")), n("192.0.2.7/32"));
+        assert_eq!(canonical_net(n("::ffff:0:0/96")), n("0.0.0.0/0"));
+        // Not inside the mapped range: unchanged.
+        assert_eq!(canonical_net(n("::/0")), n("::/0"));
+        assert_eq!(canonical_net(n("2001:db8::/32")), n("2001:db8::/32"));
+        assert_eq!(canonical_net(n("10.0.0.0/8")), n("10.0.0.0/8"));
+    }
+
+    #[test]
+    fn exemptions_match_mapped_addresses_and_nets() {
+        let cfg: AutoBlockConfig = serde_yaml::from_str(
+            r#"{"never_block_ip": ["10.0.1.0/24", "::ffff:172.16.0.0/108"],
+                "trusted_proxies": ["::ffff:10.0.9.5/128", "192.168.5.0/24"]}"#,
+        )
+        .unwrap();
+        let b = AutoBlock::new(&cfg, None);
+        for ip in [
+            "::ffff:10.0.1.20",
+            "10.0.1.20",
+            "172.16.3.4",
+            "::ffff:172.16.3.4",
+            "10.0.9.5",
+            "::ffff:10.0.9.5",
+            "::ffff:192.168.5.1",
+        ] {
+            assert!(b.ip_exempt(&ip.parse().unwrap()), "{ip} must be exempt");
+        }
+        for ip in ["10.0.2.1", "::ffff:10.0.2.1", "2001:db8::1"] {
+            assert!(
+                !b.ip_exempt(&ip.parse().unwrap()),
+                "{ip} must not be exempt"
+            );
+        }
     }
 
     #[test]

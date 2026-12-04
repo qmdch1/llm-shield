@@ -41,7 +41,7 @@ use shield_core::{
 use uuid::Uuid;
 
 use crate::auth::AuthOutcome;
-use crate::client_ip::resolve_source;
+use crate::client_ip::{in_nets, resolve_source};
 use crate::error::ApiError;
 use crate::origin::{BrowserGuard, Rejection};
 
@@ -118,17 +118,20 @@ pub async fn handle(State(state): State<AppState>, req: Request) -> Response {
     resp
 }
 
+/// The TCP peer, canonical (an IPv4-mapped peer of a dual-stack listener
+/// is its IPv4 address, so IPv4 lists match it).
 fn peer_of(req: &Request) -> IpAddr {
-    if let Some(ci) = req.extensions().get::<ConnInfo>() {
-        return ci.peer.ip();
-    }
-    if let Some(ci) = req
+    let ip = if let Some(ci) = req.extensions().get::<ConnInfo>() {
+        ci.peer.ip()
+    } else if let Some(ci) = req
         .extensions()
         .get::<axum::extract::ConnectInfo<SocketAddr>>()
     {
-        return ci.0.ip();
-    }
-    IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        ci.0.ip()
+    } else {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    };
+    ip.to_canonical()
 }
 
 struct Ctx<'a> {
@@ -336,17 +339,15 @@ async fn handle_inner(
 
     // 2. Static IP allow/deny lists (D3), the block list (IP only), the
     // per-IP rate limit.
+    // Addresses are canonical and nets in IPv4-mapped form match their
+    // IPv4 addresses (`client_ip::net_contains`).
     let ib = &cfg.inbound;
-    let denied = ib
-        .ip_deny
-        .iter()
-        .any(|n| n.contains(&source.client_ip) || n.contains(&source.peer_ip));
+    let denied = in_nets(&source.client_ip, &ib.ip_deny) || in_nets(&source.peer_ip, &ib.ip_deny);
     // Both the (XFF-derived) client and the peer must be allowed: a client
     // behind a trusted proxy cannot choose an allowlisted address, and a
     // direct peer cannot pass on a forged client address alone.
     let not_allowed = !ib.ip_allow.is_empty()
-        && !(ib.ip_allow.iter().any(|n| n.contains(&source.client_ip))
-            && ib.ip_allow.iter().any(|n| n.contains(&source.peer_ip)));
+        && !(in_nets(&source.client_ip, &ib.ip_allow) && in_nets(&source.peer_ip, &ib.ip_allow));
     if denied || not_allowed {
         cx.transport_event(
             Category::Other("ip_denied".into()),

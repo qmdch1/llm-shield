@@ -7,6 +7,14 @@
 //! reached before an untrusted address is found, the last trusted hop is
 //! used. A client-written entry is never chosen just because the chain is
 //! long.
+//!
+//! Addresses are canonical everywhere: an IPv4-mapped IPv6 address
+//! (`::ffff:a.b.c.d`, how a dual-stack `[::]` listener reports IPv4 peers)
+//! is folded to IPv4 where it enters (the TCP peer, every parsed
+//! `X-Forwarded-For` entry), and IP lists also match nets written in mapped
+//! form (`::ffff:10.0.0.0/104` is `10.0.0.0/8`). Otherwise IPv4 lists would
+//! silently never match on a dual-stack listener: `ip_deny` bypassed,
+//! `ip_allow` rejecting every IPv4 client, trusted proxies ignored.
 
 use std::net::IpAddr;
 
@@ -21,8 +29,33 @@ pub const MAX_XFF_HOPS: usize = 64;
 /// Rightmost entries kept in `Source::forwarded_chain` (for events).
 const KEPT_CHAIN: usize = 32;
 
+/// Folds an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) to IPv4.
+#[inline]
+pub fn canonical_ip(ip: IpAddr) -> IpAddr {
+    ip.to_canonical()
+}
+
+/// `net` contains `ip`, with both taken in canonical form: an IPv4-mapped
+/// address is IPv4, and an IPv6 net inside `::ffff:0:0/96` is the IPv4 net
+/// it maps (`::ffff:10.0.0.0/104` = `10.0.0.0/8`). A wider IPv6 net
+/// (`::/0`) matches IPv6 addresses only.
+pub fn net_contains(net: &IpNet, ip: &IpAddr) -> bool {
+    match (net, ip.to_canonical()) {
+        (IpNet::V4(n), IpAddr::V4(a)) => n.contains(&a),
+        (IpNet::V6(n), IpAddr::V6(a)) => n.contains(&a),
+        // Only a net of prefix >= 96 can lie inside `::ffff:0:0/96`.
+        (IpNet::V6(n), IpAddr::V4(a)) => n.prefix_len() >= 96 && n.contains(&a.to_ipv6_mapped()),
+        (IpNet::V4(_), IpAddr::V6(_)) => false,
+    }
+}
+
+/// `ip` is in one of `nets` (see [`net_contains`]).
+pub fn in_nets(ip: &IpAddr, nets: &[IpNet]) -> bool {
+    nets.iter().any(|n| net_contains(n, ip))
+}
+
 pub fn is_trusted(ip: &IpAddr, trusted: &[IpNet]) -> bool {
-    trusted.iter().any(|n| n.contains(ip))
+    in_nets(ip, trusted)
 }
 
 /// `X-Forwarded-For` entries right-to-left, bounded by [`MAX_XFF_BYTES`] and
@@ -51,8 +84,10 @@ fn entries_rev(headers: &HeaderMap) -> Vec<String> {
     out
 }
 
-/// Builds the [`Source`] for a request (no auth info yet).
+/// Builds the [`Source`] for a request (no auth info yet). The peer and
+/// the chosen client address are canonical (IPv4-mapped folded to IPv4).
 pub fn resolve_source(peer_ip: IpAddr, headers: &HeaderMap, trusted: &[IpNet]) -> Source {
+    let peer_ip = peer_ip.to_canonical();
     let rev = entries_rev(headers);
 
     let mut client_ip = peer_ip;
@@ -63,6 +98,7 @@ pub fn resolve_source(peer_ip: IpAddr, headers: &HeaderMap, trusted: &[IpNet]) -
         for entry in &rev {
             match entry.parse::<IpAddr>() {
                 Ok(ip) => {
+                    let ip = ip.to_canonical();
                     client_ip = ip;
                     if !is_trusted(&ip, trusted) {
                         break;
@@ -155,5 +191,56 @@ mod tests {
         let s = resolve_source("10.9.9.9".parse().unwrap(), &h(&xff), &trusted);
         assert_ne!(s.client_ip.to_string(), "6.6.6.6");
         assert!(is_trusted(&s.client_ip, &trusted));
+    }
+
+    #[test]
+    fn mapped_addresses_and_nets_match_ipv4() {
+        let v4: IpAddr = "10.0.1.5".parse().unwrap();
+        let mapped: IpAddr = "::ffff:10.0.1.5".parse().unwrap();
+        assert_eq!(canonical_ip(mapped), v4);
+        let v4_net: IpNet = "10.0.0.0/8".parse().unwrap();
+        let mapped_net: IpNet = "::ffff:10.0.0.0/104".parse().unwrap();
+        for net in [&v4_net, &mapped_net] {
+            assert!(net_contains(net, &v4), "{net} / {v4}");
+            assert!(net_contains(net, &mapped), "{net} / {mapped}");
+            assert!(!net_contains(net, &"11.0.0.1".parse().unwrap()));
+            assert!(!net_contains(net, &"::ffff:11.0.0.1".parse().unwrap()));
+        }
+        // A wide IPv6 net is IPv6 only; IPv6 still matches IPv6.
+        let all6: IpNet = "::/0".parse().unwrap();
+        assert!(!net_contains(&all6, &v4));
+        assert!(!net_contains(&all6, &mapped));
+        assert!(net_contains(&all6, &"2001:db8::1".parse().unwrap()));
+        assert!(!net_contains(&v4_net, &"2001:db8::1".parse().unwrap()));
+        let host: IpNet = "::ffff:10.0.1.5/128".parse().unwrap();
+        assert!(net_contains(&host, &v4));
+    }
+
+    /// A dual-stack listener reports IPv4 peers as `::ffff:a.b.c.d`; the
+    /// trusted-proxy check and the client address must not depend on it.
+    #[test]
+    fn mapped_peer_and_xff_entries_are_canonical() {
+        let trusted: Vec<IpNet> = vec!["10.0.1.0/24".parse().unwrap()];
+        let s = resolve_source(
+            "::ffff:10.0.1.5".parse().unwrap(),
+            &h("6.6.6.6, ::ffff:7.7.7.7"),
+            &trusted,
+        );
+        assert_eq!(s.peer_ip.to_string(), "10.0.1.5");
+        assert_eq!(s.client_ip.to_string(), "7.7.7.7");
+        // A mapped trusted hop is skipped like its IPv4 form.
+        let s = resolve_source(
+            "10.0.1.5".parse().unwrap(),
+            &h("6.6.6.6, ::ffff:10.0.1.9"),
+            &trusted,
+        );
+        assert_eq!(s.client_ip.to_string(), "6.6.6.6");
+        // Trusted proxies written in mapped form.
+        let mapped_trusted: Vec<IpNet> = vec!["::ffff:10.0.1.0/120".parse().unwrap()];
+        let s = resolve_source("10.0.1.5".parse().unwrap(), &h("7.7.7.7"), &mapped_trusted);
+        assert_eq!(s.client_ip.to_string(), "7.7.7.7");
+        // Untrusted mapped peer: XFF ignored, the peer is the client.
+        let s = resolve_source("::ffff:1.2.3.4".parse().unwrap(), &h("9.9.9.9"), &trusted);
+        assert_eq!(s.client_ip.to_string(), "1.2.3.4");
     }
 }
