@@ -59,15 +59,31 @@ impl Default for DlpOptions {
     }
 }
 
+impl DlpOptions {
+    /// Defaults plus the options `response_dlp` exposes (`pii_mask`,
+    /// `terminal_control`).
+    pub fn from_config(cfg: &ResponseDlpConfig) -> Self {
+        Self {
+            pii_mask: match cfg.pii_mask {
+                shield_config::PiiMaskMode::Partial => PiiMask::Partial,
+                shield_config::PiiMaskMode::Full => PiiMask::Full,
+            },
+            ctrl_raw: cfg.terminal_control.raw,
+            ctrl_text: cfg.terminal_control.escaped_text,
+            ..Self::default()
+        }
+    }
+}
+
 /// Runs every enabled DLP detector over the response.
 pub struct DlpFactory {
     factories: Vec<Box<dyn ResponseInspectorFactory>>,
 }
 
 impl DlpFactory {
-    /// Builds the factory from the config with default [`DlpOptions`].
+    /// Builds the factory from the config ([`DlpOptions::from_config`]).
     pub fn new(cfg: &ResponseDlpConfig) -> anyhow::Result<Self> {
-        Self::with_options(cfg, &DlpOptions::default())
+        Self::with_options(cfg, &DlpOptions::from_config(cfg))
     }
 
     pub fn with_options(cfg: &ResponseDlpConfig, opts: &DlpOptions) -> anyhow::Result<Self> {

@@ -152,7 +152,8 @@ async fn build_registry(cfg: &Config) -> anyhow::Result<(Registry, Services)> {
     ))
 }
 
-/// Response DLP with the options the config exposes (`pii_mask`).
+/// Response DLP with the options the config exposes (`pii_mask`,
+/// `terminal_control`).
 fn register_dlp(
     registry: Registry,
     cfg: &shield_config::ResponseDlpConfig,
@@ -166,13 +167,7 @@ fn register_dlp(
 }
 
 fn dlp_options(cfg: &shield_config::ResponseDlpConfig) -> shield_dlp::DlpOptions {
-    shield_dlp::DlpOptions {
-        pii_mask: match cfg.pii_mask {
-            shield_config::PiiMaskMode::Partial => shield_dlp::PiiMask::Partial,
-            shield_config::PiiMaskMode::Full => shield_dlp::PiiMask::Full,
-        },
-        ..Default::default()
-    }
+    shield_dlp::DlpOptions::from_config(cfg)
 }
 
 fn init_tracing(format: LogFormat) {

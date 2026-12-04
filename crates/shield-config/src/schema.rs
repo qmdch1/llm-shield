@@ -1161,6 +1161,37 @@ pub struct ResponseDlpConfig {
     /// digit and the whole e-mail local part masked).
     #[serde(default)]
     pub pii_mask: PiiMaskMode,
+    /// Terminal control sequences in model output (docs/05 D96).
+    #[serde(default)]
+    pub terminal_control: TerminalControlConfig,
+}
+
+/// `response_dlp.terminal_control`: raw ANSI/VT escape sequences and C0/C1
+/// controls (`raw`, default `redact`) and escaped textual forms such as
+/// `\u001b` or `\x1b[` (`escaped_text`, default `alert`; `null` = off).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalControlConfig {
+    #[serde(default = "d_ctrl_raw")]
+    pub raw: DlpAction,
+    #[serde(default = "d_ctrl_text")]
+    pub escaped_text: Option<DlpAction>,
+}
+
+impl Default for TerminalControlConfig {
+    fn default() -> Self {
+        Self {
+            raw: d_ctrl_raw(),
+            escaped_text: d_ctrl_text(),
+        }
+    }
+}
+
+fn d_ctrl_raw() -> DlpAction {
+    DlpAction::Redact
+}
+fn d_ctrl_text() -> Option<DlpAction> {
+    Some(DlpAction::Alert)
 }
 
 /// `response_dlp.pii_mask`.
@@ -1182,6 +1213,7 @@ impl Default for ResponseDlpConfig {
             canary: None,
             markdown_exfil: d_markdown_exfil(),
             pii_mask: PiiMaskMode::Partial,
+            terminal_control: TerminalControlConfig::default(),
         }
     }
 }

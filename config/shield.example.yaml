@@ -101,6 +101,10 @@ response_dlp:
   holdback_chars: 64
   pii: { rrn: redact, phone: redact, card: block, account: redact, email: redact }
   pii_mask: partial              # partial | full (mask every digit)
+  # D96: ANSI/VT escapes (CSI, OSC 8 links, OSC 52 clipboard) and C0/C1 controls
+  terminal_control:
+    raw: redact                  # redact | alert | block
+    escaped_text: alert          # "\u001b", "\x1b[" as text; null = off
   secrets: block
   canary: { tokens_file: "/etc/shield/canary.txt", action: block, severity: critical }
   markdown_exfil: { action: block, url_allowlist: ["*.corp.local"] }
@@ -257,6 +261,14 @@ tool_guard:
   confusable_tool_names: block   # names outside [A-Za-z0-9_.-]{1,64} / mixed scripts
   definition_change: alert       # first-seen definition hash per principal changed (D89)
   pinned: []                     # [{ name, sha256 }] operator pins; mismatch always blocks
+  # D91: block tool calls that WRITE agent instruction/settings files, repo hooks
+  # and CI, shell-persistence or package auto-exec files (AGENTS.md, CLAUDE.md,
+  # .vscode/settings.json, .cursor/**, .claude/**, .mcp.json, .git/hooks/**,
+  # .github/workflows/**, ~/.bashrc, .npmrc, ...). Reads are never blocked.
+  config_write_guard:
+    action: block                # block | alert | off
+    extra_patterns: []           # e.g. ["deploy/", "*.secrets.yml"]
+    allow_patterns: []           # e.g. ["AGENTS.md"] where the agent may edit it
 
 stream:
   # D113: add a random-length `obfuscation` field to every SSE data event so
