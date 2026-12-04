@@ -820,8 +820,10 @@ mod tests {
             .build()
             .unwrap();
         assert!(rt.block_on(check_kernel_drop(&cfg_with(""))).is_empty());
-        let bad =
-            cfg_with("auto_block: { kernel_drop: { enabled: true, ipset: 'inet t bad-name' } }\n");
+        // Config validation rejects this name too; doctor must still say why
+        // when it sees one (e.g. a config edited after the last check).
+        let mut bad = cfg_with("auto_block: { kernel_drop: { enabled: true } }\n");
+        bad.auto_block.kernel_drop.ipset = "inet t bad-name".into();
         let checks = rt.block_on(check_kernel_drop(&bad));
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].status, Status::Fail);

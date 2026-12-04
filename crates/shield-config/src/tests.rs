@@ -441,3 +441,39 @@ fn per_user_rate_and_quota() {
         assert!(Config::from_yaml_str_with(&y, |_| None).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn kernel_drop_ipset_names_are_validated() {
+    let cfg = |ab: &str| {
+        Config::from_yaml_str_with(
+            &format!(
+                "upstream: {{ url: 'http://127.0.0.1:1' }}\nauth: {{ keys: [ {{ id: a, key: secret }} ] }}\nauto_block: {{ kernel_drop: {ab} }}\n"
+            ),
+            |_| None,
+        )
+    };
+    for ok in [
+        "{ enabled: true }",
+        "{ enabled: true, ipset: 'inet filter blocked' }",
+        "{ enabled: true, ipset: 'ip6 shield _b6' }",
+        // Disabled: not checked.
+        "{ enabled: false, ipset: 'x; rm -rf /' }",
+    ] {
+        let c = cfg(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
+        assert!(!c.warnings().iter().any(|w| w.contains("not implemented")));
+    }
+    for bad in [
+        "{ enabled: true, ipset: 'x;y' }",
+        "{ enabled: true, ipset: '1set' }",
+        "{ enabled: true, ipset: 'bridge t s' }",
+        "{ enabled: true, ipset: 'inet t' }",
+        "{ enabled: true, ipset: '' }",
+    ] {
+        let err = cfg(bad).unwrap_err().to_string();
+        assert!(err.contains("kernel_drop.ipset"), "{bad}: {err}");
+    }
+    let long = format!("{{ enabled: true, ipset: '{}' }}", "s".repeat(64));
+    assert!(cfg(&long).is_err(), "IPv6 set name would exceed 64 chars");
+    let w = cfg("{ enabled: true, after_level: 1 }").unwrap().warnings();
+    assert!(w.iter().any(|w| w.contains("after_level")), "{w:?}");
+}

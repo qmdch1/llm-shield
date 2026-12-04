@@ -181,6 +181,13 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
             ));
         }
     }
+    // auto_block.kernel_drop.ipset reaches the nft command line: same rule
+    // as shield-block's parser (which cannot be called from here).
+    if cfg.auto_block.kernel_drop.enabled {
+        if let Some(msg) = kernel_drop_ipset_error(&cfg.auto_block.kernel_drop.ipset) {
+            e.push(msg);
+        }
+    }
     if cfg.admin.max_connections == 0 || cfg.admin.max_connections_per_ip == 0 {
         e.push("admin.max_connections / admin.max_connections_per_ip must be > 0".into());
     }
@@ -446,8 +453,13 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
                 .into(),
         );
     }
-    if cfg.auto_block.kernel_drop.enabled {
-        w.push("auto_block.kernel_drop is not implemented yet; the setting has no effect".into());
+    if cfg.auto_block.kernel_drop.enabled && cfg.auto_block.kernel_drop.after_level < 3 {
+        w.push(format!(
+            "auto_block.kernel_drop.after_level {} drops an IP in the kernel early; an \
+             unauthenticated-IP block there also cuts off authenticated users behind the same \
+             NAT, so keep it at 3 or more (or list shared addresses in never_block_ip)",
+            cfg.auto_block.kernel_drop.after_level
+        ));
     }
     if cfg.history.driver == HistoryDriver::Postgres {
         w.push("history.driver postgres is not implemented yet".into());
@@ -509,6 +521,35 @@ fn is_loopback_host(host: &str) -> bool {
 /// Key ids are embedded in principal strings (`key:<id>`,
 /// `user:<key>:<user>`, block targets): `:` / `|` would make them
 /// ambiguous. Same rule as the proxy's user ids.
+/// `"<set>"` or `"<family> <table> <set>"`, family in inet/ip/ip6, names
+/// `[A-Za-z_][A-Za-z0-9_]{0,63}` and `<set>6` (the IPv6 set) within 64.
+fn kernel_drop_ipset_error(ipset: &str) -> Option<String> {
+    fn valid(s: &str) -> bool {
+        let b = s.as_bytes();
+        !b.is_empty()
+            && b.len() <= 64
+            && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+            && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+    }
+    let parts: Vec<&str> = ipset.split_whitespace().collect();
+    let (table, set) = match parts.as_slice() {
+        [set] => ("shield", *set),
+        [fam, table, set] if matches!(*fam, "inet" | "ip" | "ip6") => (*table, *set),
+        _ => {
+            return Some(format!(
+                "auto_block.kernel_drop.ipset {ipset:?}: expected \"<set>\" or \
+                 \"<inet|ip|ip6> <table> <set>\""
+            ))
+        }
+    };
+    (!valid(table) || !valid(set) || !valid(&format!("{set}6"))).then(|| {
+        format!(
+            "auto_block.kernel_drop.ipset {ipset:?}: table and set names must match \
+             [A-Za-z_][A-Za-z0-9_]{{0,62}}"
+        )
+    })
+}
+
 fn valid_principal_id(s: &str) -> bool {
     !s.is_empty()
         && s.chars().count() <= 128
