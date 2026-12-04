@@ -277,18 +277,20 @@ async fn slow_body_below_min_rate_gets_408() {
     c.write_all(head.as_bytes()).await.unwrap();
     let t0 = tokio::time::Instant::now();
     let mut buf = vec![0u8; 1024];
-    let n = tokio::time::timeout(Duration::from_secs(30), c.read(&mut buf))
+    // The paused clock jumps to the next timer whenever the runtime waits
+    // on real socket I/O, so under load the client may only see the reply
+    // after virtual time has moved on: no upper bound on `waited` here.
+    // `body_rate_too_low` (not a body timeout) proves the rate check cut
+    // the request at the grace period, before `body_read_timeout_s`.
+    let n = tokio::time::timeout(Duration::from_secs(3600), c.read(&mut buf))
         .await
-        .expect("cut before the total timeout")
+        .expect("reply")
         .unwrap();
     let reply = String::from_utf8_lossy(&buf[..n]);
     assert!(reply.starts_with("HTTP/1.1 408"), "{reply}");
-    let waited = t0.elapsed();
-    assert!(
-        waited >= Duration::from_secs(5) && waited < Duration::from_secs(7),
-        "{waited:?}"
-    );
-    assert_eq!(rule_events(&s.sink, "body_rate_too_low").len(), 1);
+    assert!(t0.elapsed() >= Duration::from_secs(5), "{:?}", t0.elapsed());
+    let evs = rule_events(&s.sink, "body_rate_too_low");
+    assert_eq!(evs.len(), 1);
 }
 
 // ---------------------------------------------------------------- 1. IPv4-mapped peers

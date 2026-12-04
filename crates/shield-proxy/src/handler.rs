@@ -1305,7 +1305,13 @@ async fn handle_inner(
     };
 
     // 11. Forward.
-    let mut request_tools = crate::toolguard::request_tools(&prepared.body);
+    // Only the tool guard reads these (declared tools, session facts and
+    // the D91 write history, which scans the whole conversation).
+    let mut request_tools = if tool_guard.enabled {
+        crate::toolguard::request_tools(&prepared.body)
+    } else {
+        None
+    };
     // Decoy tool (D56): added after detection and RBAC, so it is neither
     // scanned nor subject to `allow_tools`; the response guard blocks calls.
     if endpoint == Endpoint::ChatCompletions && tool_guard.enabled && tool_guard.decoy_tool {
