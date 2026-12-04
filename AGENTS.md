@@ -41,11 +41,15 @@ shield --version
 
 ### Step 2: configure and start Shield
 
-The only required setting is the LLM server URL. One command creates a minimal config on first run and starts serving:
+**systemd path (Linux, the user agreed to a service): skip this step and go to Step 3.** `shield init --systemd` creates the config itself with the right owner. Do not run `shield start` as root first: it writes a root-owned 0600 config that the unprivileged `shield` service user cannot read.
+
+For a quick test or the no-root path, run it as a **normal user** (never root). `shield start` runs in the foreground and does not return, so run it in the background and stop it afterwards:
 
 ```sh
-shield start          # auto-detects the LLM server on this machine (default ports, then every listening port with /v1/models)
-# remote or ambiguous LLM: shield set upstream http://<host>:<port>   (before or after start)
+nohup shield start > shield.log 2>&1 &  echo $! > shield.pid     # auto-detects the LLM server (default ports, then every listening port with /v1/models)
+# remote or ambiguous LLM: shield set upstream http://<host>:<port>   (then restart)
+# ... test (Step 4) ...
+kill "$(cat shield.pid)"                  # stop the test instance when done, unless this is the no-root deployment
 ```
 
 - Config path: `--config` > `$SHIELD_CONFIG` > `/etc/shield/shield.yaml` (exists or root) > `./shield.yaml`. The file contains only hashes; it is mode 0600, the data dir 0700.
@@ -59,7 +63,7 @@ shield start          # auto-detects the LLM server on this machine (default por
 
 Choose one:
 
-- **systemd (Linux, root).** **ASK FIRST** (installs a service). `useradd --system --no-create-home --shell /usr/sbin/nologin shield`, then `shield init --systemd --upstream <URL>` writes `/etc/systemd/system/shield.service` (or copy `deploy/systemd/shield.service`). Always use the shipped unit: it runs as the unprivileged `shield` user with sandboxing. **Do not write your own unit with `ExecStart=shield start`**: without `User=` it runs as root with full privileges. Then `systemctl daemon-reload && systemctl enable --now shield`.
+- **systemd (Linux, root).** **ASK FIRST** (installs a service). Do this instead of Step 2's `shield start`. `useradd --system --no-create-home --shell /usr/sbin/nologin shield`, then `shield init --systemd --upstream <URL>` writes `/etc/systemd/system/shield.service` (or copy `deploy/systemd/shield.service`). Always use the shipped unit: it runs as the unprivileged `shield` user with sandboxing. **Do not write your own unit with `ExecStart=shield start`**: without `User=` it runs as root with full privileges. Then `systemctl daemon-reload && systemctl enable --now shield`.
 - **Background (no root, or the user declined a service):** `nohup shield start > shield.log 2>&1 &` as a normal user, never as root.
 - **Docker:** `deploy/docker/compose.ollama.yml` or `compose.vllm.yml` (instructions at the top of each file).
 
@@ -83,7 +87,7 @@ Shield only protects traffic that goes through it. Clients must not be able to r
 
 1. Rebinding or restarting the user's LLM server to `127.0.0.1` (Ollama: `OLLAMA_HOST=127.0.0.1:11434`; vLLM / SGLang / llama.cpp: `--host 127.0.0.1`; TGI: `--hostname 127.0.0.1`; LM Studio: turn off "Serve on local network").
 2. Any firewall change (ufw, firewalld, nftables, iptables, cloud security groups). Propose the exact rule and wait for approval. Example: `ufw deny 11434/tcp`.
-3. Exposing a port to the network or the internet (the default `0.0.0.0:8443` listens on all interfaces). Without `--tls-cert/--tls-key` traffic is plain HTTP: recommend TLS or a TLS-terminating proxy before exposing it beyond a trusted network.
+3. Exposing a port to the network or the internet (the default `0.0.0.0:8443` listens on all interfaces). Without TLS (`shield init --tls-cert FILE --tls-key FILE`; `shield start` has no TLS flags) traffic is plain HTTP: recommend TLS or a TLS-terminating proxy before exposing it beyond a trusted network.
 4. Changing existing clients/apps to use Shield's URL.
 5. Installing a systemd service, creating users, or running `--force` over an existing config.
 

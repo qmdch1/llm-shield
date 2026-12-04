@@ -1,4 +1,9 @@
 # LLM Shield example configuration
+#
+# This is a REFERENCE of all options, not a ready-to-run config. Values such as
+# tls.cert/key (nonexistent paths), listen.egress (10.0.0.5), upstream.url and the
+# ${VAR} secrets must be edited for your environment before use. `shield init`
+# (or `shield start`) generates a minimal config that works out of the box.
 # ${VAR} in string values is substituted from the environment ($$ is a literal $). An undefined variable is a startup error.
 
 listen:

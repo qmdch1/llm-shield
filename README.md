@@ -13,7 +13,8 @@ A **Rust security proxy** that sits in front of on-prem LLMs (vLLM, Ollama, llam
 Run on the machine where your LLM server (Ollama, vLLM, llama.cpp, TGI, LM Studio, SGLang, any OpenAI-compatible API) runs. Shield finds it automatically: no ports or config files to write.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/qmdch1/llm-shield/main/install.sh | sh   # install the shield binary
+TAG=vX.Y.Z   # a released tag: https://github.com/qmdch1/llm-shield/releases (not `main`)
+curl --proto '=https' --tlsv1.2 -fsSL "https://raw.githubusercontent.com/qmdch1/llm-shield/$TAG/install.sh" | sh -s -- --version "$TAG"   # install the shield binary
 shield set alert https://hooks.slack.com/services/XXX                                  # (optional) where alerts go; Slack format is automatic
 shield set input block                                                                  # (optional) attacks in requests: block (default) | alert | off
 shield set output mask                                                                  # (optional) PII/secrets in responses: mask (default) | block | alert | off
