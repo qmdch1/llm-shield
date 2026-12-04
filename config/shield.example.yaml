@@ -21,6 +21,7 @@ upstream:
   timeout_s: 120
   connect_timeout_s: 5
   api_key: ${UPSTREAM_API_KEY}   # internal upstream credential. Client keys are not forwarded
+  require_request_id_echo: false # D81: true = 502 unless a 2xx response echoes Shield's x-request-id (vLLM does; Ollama/llama.cpp do not)
   cache_isolation: off           # D112 (vLLM only): off | per_key | per_user. Per-tenant prefix-cache isolation
   # cache_salt_secret: ${SHIELD_CACHE_SALT_SECRET}   # at least 16 bytes. If unset, random at each startup
 
@@ -37,6 +38,15 @@ auth:
     - id: rnd-team-key
       key: ${RND_TEAM_KEY}       # plaintext key is hashed to SHA-256 at load and discarded
       models: ["llama-3.3-70b"]
+      # Per-key policy (all optional; only ever tightens, except client_system_role which replaces the global one):
+      # max_tokens_cap: 1024
+      # max_n: 1
+      # daily_tokens: 500000         # overrides inbound.quota.per_key_daily_tokens
+      # monthly_tokens: 10000000     # overrides inbound.quota.per_key_monthly_tokens
+      # deny: [tools, response_format]   # parameters denied on top of inbound.params.deny
+      # max_input_tokens: 8000       # lower of this and inbound.max_input_tokens
+      # client_system_role: reject   # e.g. keys used by untrusted end users
+      # allow_tools: ["lookup"]      # tool names this key may declare
   signed_user_secret: ${SHIELD_USER_HMAC_SECRET}   # key to verify the X-Shield-User signature (HMAC-SHA256)
   # jwt:                         # D13 JWT bearer (alongside API keys). none/HS* are always rejected
   #   issuer: "https://idp.corp.example/realms/main"
@@ -67,19 +77,38 @@ inbound:
     oracle_similarity: 0.6       # Jaccard or containment (a blocked prompt padded with filler still matches)
     oracle_min_matches: 3
     persist: true                # keep scores and fingerprints across restarts (risk-state.json, 0600, next to the history DB)
-  quota: { per_key_daily_tokens: 2000000 }
+  quota:                         # D68/D69/D109: input estimate + max_tokens x n is reserved atomically, then settled to actual usage
+    per_key_daily_tokens: 2000000
+    # per_key_monthly_tokens: 40000000   # UTC calendar month
+    # per_user_daily_tokens: 200000      # per end user of a key (signed X-Shield-User / JWT / mTLS identity)
+    # per_user_monthly_tokens: 4000000
+    persist: true                # keep counters across restarts (quota-state.json, 0600, next to the history DB)
+  detect_budget_bytes: 33554432  # D114: text bytes (all normalization variants) the detectors may scan per request; past it failure_policy applies
   params:
     max_tokens_cap: 4096         # if exceeded, lowered to the cap; if absent, the cap is inserted
     max_n: 4
     deny: [logprobs, top_logprobs, logit_bias]
     strip_response_logprobs: true
+    max_stop_len: 256            # chars per stop string (stop strings are also inspected like prompt text)
+    max_schema_bytes: 65536      # response_format json_schema / tools[].function.parameters, serialized
   http:
     max_header_bytes: 16384
     max_headers: 64
     header_read_timeout_s: 10    # slowloris
     body_read_timeout_s: 30      # slow POST
+    min_body_rate_bps: 1024      # D5: average body rate after a 5 s grace period (408 below it); 0 = off
     http2_max_concurrent_streams: 64
     max_concurrent_requests: 1024
+    max_connections: 8192        # D4: open TCP connections in total; 0 = no limit
+    max_connections_per_ip: 128  # D4
+    max_inflight_per_client: 64  # in-flight requests per client IP (after X-Forwarded-For resolution)
+    http2_idle_timeout_s: 300    # D5: GOAWAY after this long with no open stream; 0 = never
+    max_connection_age_s: 0      # D5: graceful close of older connections; 0 = never
+    # D7 HTTP/2 Rapid Reset (CVE-2023-44487): over a limit the connection is closed, an event is recorded
+    # and the peer gets a strike.
+    http2_max_pending_accept_reset_streams: 20
+    http2_max_local_error_reset_streams: 256
+    http2_max_streams_per_sec: 500   # 0 = off
     # Browser origin control + DNS-rebinding Host check (D106). Defaults shown.
     # Requests without an Origin header (SDKs, curl, app backends) are unaffected.
     # browser:
@@ -118,8 +147,24 @@ response_dlp:
     template: alert              # SSTI ({{ ...__class__ }}), ${jndi:, <%= system %>, Spring T(java.lang.Runtime)
     csv_formula: alert           # =cmd|, HYPERLINK(, IMPORTXML(, WEBSERVICE( in CSV-like output
   secrets: block
+  # D58: keyword-free detection of long high-entropy tokens (secrets of unknown formats). Off by default;
+  # hashes, UUIDs and base64 blobs are common in code output, so start with alert.
+  # secrets_high_entropy: { action: alert, min_len: 32, min_entropy: 4.0 }
   canary: { tokens_file: "/etc/shield/canary.txt", action: block, severity: critical }
   markdown_exfil: { action: block, url_allowlist: ["*.corp.local"] }
+
+# Admin API (listen.admin). Keep it on loopback and reach it through SSH, or turn on TLS/mTLS.
+admin:
+  tokens: []                     # [{ id, sha256 }] bearer tokens (`shield --hash-key`)
+  allow_non_loopback: false      # D83: a non-loopback listen.admin is a startup error unless true
+  # tls:                         # D83: same fields as the top-level tls section; client_ca + client_auth: required = mTLS
+  #   enabled: true
+  #   cert: /etc/shield/tls/admin-cert.pem
+  #   key: /etc/shield/tls/admin-key.pem
+  #   client_ca: /etc/shield/tls/admin-ca.pem
+  #   client_auth: required
+  #   client_allowed_identities: ["ops-laptop.corp"]
+  allowed_hosts: []              # D106: extra Host names (exact or *.suffix) the admin API accepts
 
 # Egress Guard (docs/09-egress-guard.md). Set HTTP_PROXY/HTTPS_PROXY to listen.egress and
 # block all other outbound connections with deploy/egress/nftables.nft (D76).
