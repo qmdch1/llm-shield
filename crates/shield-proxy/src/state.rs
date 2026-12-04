@@ -130,7 +130,11 @@ impl AppState {
                 concurrency: Arc::new(Semaphore::new(config.inbound.http.max_concurrent_requests)),
                 connections,
                 inflight,
-                quota: QuotaTracker::new(),
+                quota: QuotaTracker::with_state_path(
+                    sqlite_dir(&config.history.url)
+                        .filter(|_| config.inbound.quota.persist)
+                        .map(|d| d.join(crate::quota::STATE_FILE)),
+                ),
                 integrity,
                 cache_salt: CacheSalter::new(
                     config.upstream.cache_isolation,
@@ -222,6 +226,16 @@ impl AppState {
                 Err(_) => inner.risk.persist(false),
             }
         }
+        // Same for the quota counters.
+        if self.inner.quota.needs_save() {
+            let inner = self.inner.clone();
+            match tokio::runtime::Handle::try_current() {
+                Ok(rt) => {
+                    rt.spawn_blocking(move || inner.quota.persist(false));
+                }
+                Err(_) => inner.quota.persist(false),
+            }
+        }
     }
 
     /// Writes risk scores and oracle fingerprints to `risk-state.json` if
@@ -229,6 +243,13 @@ impl AppState {
     /// database is file-backed). Call on clean shutdown.
     pub fn flush_risk_state(&self) {
         self.inner.risk.persist(true);
+    }
+
+    /// Flushes all persisted state (risk scores and quota counters). Call
+    /// on clean shutdown.
+    pub fn flush_state(&self) {
+        self.inner.risk.persist(true);
+        self.inner.quota.persist(true);
     }
 }
 
