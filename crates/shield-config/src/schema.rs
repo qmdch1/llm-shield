@@ -148,6 +148,16 @@ pub struct AdminConfig {
     /// Bearer tokens accepted by the admin API (hex SHA-256 of the token).
     #[serde(default)]
     pub tokens: Vec<AdminTokenConfig>,
+    /// Allow `listen.admin` on a non-loopback address. Off by default: such
+    /// a listener is a startup error unless this is true (D83). Use it with
+    /// `admin.tls` (and preferably `client_ca`), or keep the admin API on
+    /// loopback and reach it through SSH.
+    #[serde(default)]
+    pub allow_non_loopback: bool,
+    /// TLS for the admin listener; `client_ca` + `client_auth: required`
+    /// turns on mTLS. Same fields as the top-level `tls` section.
+    #[serde(default)]
+    pub tls: Option<TlsConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -256,6 +266,10 @@ pub struct UpstreamConfig {
     /// salts change on restart and differ between Shield replicas.
     #[serde(default, skip_serializing)]
     pub cache_salt_secret: Option<String>,
+    /// Require the upstream to echo Shield's `x-request-id` (D81). Off by
+    /// default because Ollama and llama.cpp do not echo it; vLLM does.
+    #[serde(default)]
+    pub require_request_id_echo: bool,
 }
 
 /// Prefix-cache isolation granularity (`upstream.cache_isolation`).
@@ -457,6 +471,21 @@ pub struct ApiKeyConfig {
     /// Per-key daily token quota; overrides `inbound.quota.per_key_daily_tokens`.
     #[serde(default)]
     pub daily_tokens: Option<u64>,
+    /// Per-key monthly token quota; overrides `inbound.quota.per_key_monthly_tokens`.
+    #[serde(default)]
+    pub monthly_tokens: Option<u64>,
+    /// Parameters this key may not send, on top of `inbound.params.deny`.
+    #[serde(default)]
+    pub deny: Vec<String>,
+    /// Per-key cap on the estimated input tokens (the lower of this and
+    /// `inbound.max_input_tokens` applies).
+    #[serde(default)]
+    pub max_input_tokens: Option<u64>,
+    /// Client system/developer message policy for this key; overrides
+    /// `inbound.client_system_role` (e.g. `reject` for a key used by
+    /// untrusted end users while internal keys keep `allow`).
+    #[serde(default)]
+    pub client_system_role: Option<SystemRolePolicy>,
 }
 
 impl ApiKeyConfig {
@@ -531,6 +560,11 @@ pub struct InboundConfig {
     pub http: HttpLimitsConfig,
     #[serde(default = "d_detector_timeout")]
     pub detector_timeout_ms: u64,
+    /// Most bytes of text (all normalization variants together) the
+    /// detectors scan for one request. Past it, detection stops early and
+    /// the request follows `failure_policy` (D114).
+    #[serde(default = "d_detect_budget")]
+    pub detect_budget_bytes: usize,
     /// Detector sections keyed by detector name. `enabled`/`weight` are
     /// common; everything else is detector-specific (see [`DetectorConfig::settings`]).
     #[serde(default)]
@@ -562,6 +596,9 @@ fn d_json_depth() -> usize {
 }
 fn d_detector_timeout() -> u64 {
     200
+}
+fn d_detect_budget() -> usize {
+    32 * 1024 * 1024
 }
 fn d_allowed_paths() -> Vec<String> {
     SUPPORTED_PATHS.iter().map(|s| s.to_string()).collect()
@@ -779,7 +816,7 @@ fn d_ip_rpm() -> u32 {
 /// Token quota (in-memory, resets at 00:00 UTC). Each request reserves
 /// `input estimate + max_tokens * n` before forwarding; the reservation is
 /// settled with the upstream `usage` when available.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuotaConfig {
     #[serde(default)]
@@ -788,6 +825,28 @@ pub struct QuotaConfig {
     /// key's quota. Off by default.
     #[serde(default)]
     pub per_user_daily_tokens: Option<u64>,
+    /// Monthly (calendar month, UTC) tokens per key.
+    #[serde(default)]
+    pub per_key_monthly_tokens: Option<u64>,
+    /// Monthly tokens per end user of a key.
+    #[serde(default)]
+    pub per_user_monthly_tokens: Option<u64>,
+    /// Keep quota counters across restarts in `quota-state.json` (mode
+    /// 0600) next to the history database.
+    #[serde(default = "d_true")]
+    pub persist: bool,
+}
+
+impl Default for QuotaConfig {
+    fn default() -> Self {
+        Self {
+            per_key_daily_tokens: None,
+            per_user_daily_tokens: None,
+            per_key_monthly_tokens: None,
+            per_user_monthly_tokens: None,
+            persist: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -809,6 +868,14 @@ pub struct ParamsConfig {
     /// (e.g. backend sampling knobs). Must not overlap `server_owned_fields`.
     #[serde(default)]
     pub allow_extra: Vec<String>,
+    /// Longest accepted `stop` string, in chars (stop strings are also
+    /// inspected like prompt text).
+    #[serde(default = "d_max_stop_len")]
+    pub max_stop_len: usize,
+    /// Largest accepted JSON schema (`response_format.json_schema.schema`,
+    /// `tools[].function.parameters`), in serialized bytes.
+    #[serde(default = "d_max_schema_bytes")]
+    pub max_schema_bytes: usize,
 }
 
 impl Default for ParamsConfig {
@@ -819,8 +886,17 @@ impl Default for ParamsConfig {
             deny: d_deny(),
             strip_response_logprobs: true,
             allow_extra: Vec::new(),
+            max_stop_len: d_max_stop_len(),
+            max_schema_bytes: d_max_schema_bytes(),
         }
     }
+}
+
+fn d_max_stop_len() -> usize {
+    256
+}
+fn d_max_schema_bytes() -> usize {
+    64 * 1024
 }
 
 fn d_max_tokens_cap() -> u64 {
@@ -871,6 +947,35 @@ pub struct HttpLimitsConfig {
     /// Browser origin control and DNS-rebinding Host check (D106).
     #[serde(default)]
     pub browser: BrowserConfig,
+    /// Open TCP connections in total (all peers, trusted proxies included).
+    /// At the limit new connections wait in the kernel backlog. `0` = no
+    /// limit (D4).
+    #[serde(default = "d_max_connections")]
+    pub max_connections: usize,
+    /// HTTP/2: close (GOAWAY) a connection that has had no open stream for
+    /// this long. `0` = never (D5).
+    #[serde(default = "d_h2_idle_timeout")]
+    pub http2_idle_timeout_s: u64,
+    /// Gracefully close any connection older than this (in-flight requests
+    /// finish first). `0` = never (D5).
+    #[serde(default)]
+    pub max_connection_age_s: u64,
+    /// Minimum average request-body rate (bytes/s), enforced after a 5 s
+    /// grace period, on top of `body_read_timeout_s` (slow POST). `0` = off.
+    #[serde(default = "d_min_body_rate")]
+    pub min_body_rate_bps: u64,
+    /// HTTP/2 Rapid Reset (CVE-2023-44487) limits (D7): streams reset by the
+    /// client before Shield accepted them, and streams Shield had to reset
+    /// for protocol errors, per connection.
+    #[serde(default = "d_h2_pending_reset")]
+    pub http2_max_pending_accept_reset_streams: usize,
+    #[serde(default = "d_h2_local_error_reset")]
+    pub http2_max_local_error_reset_streams: usize,
+    /// HTTP/2 streams a client may open per connection per second; above it
+    /// the connection is closed, an event is recorded and the peer gets a
+    /// strike. `0` = off (D7).
+    #[serde(default = "d_h2_streams_per_sec")]
+    pub http2_max_streams_per_sec: u32,
 }
 
 impl Default for HttpLimitsConfig {
@@ -887,8 +992,34 @@ impl Default for HttpLimitsConfig {
             http2_keep_alive_timeout_s: d_h2_keepalive_timeout(),
             allow_h2c: false,
             browser: BrowserConfig::default(),
+            max_connections: d_max_connections(),
+            http2_idle_timeout_s: d_h2_idle_timeout(),
+            max_connection_age_s: 0,
+            min_body_rate_bps: d_min_body_rate(),
+            http2_max_pending_accept_reset_streams: d_h2_pending_reset(),
+            http2_max_local_error_reset_streams: d_h2_local_error_reset(),
+            http2_max_streams_per_sec: d_h2_streams_per_sec(),
         }
     }
+}
+
+fn d_max_connections() -> usize {
+    8192
+}
+fn d_h2_idle_timeout() -> u64 {
+    300
+}
+fn d_min_body_rate() -> u64 {
+    1024
+}
+fn d_h2_pending_reset() -> usize {
+    20
+}
+fn d_h2_local_error_reset() -> usize {
+    256
+}
+fn d_h2_streams_per_sec() -> u32 {
+    500
 }
 
 /// `inbound.http.browser` (D106): stops web pages the user visits from
@@ -1181,6 +1312,35 @@ pub struct ResponseDlpConfig {
     /// Dangerous code fragments in model output (docs/05 D96, code part).
     #[serde(default)]
     pub dangerous_code: DangerousCodeConfig,
+    /// Keyword-free detection of long high-entropy tokens (secrets of
+    /// unknown formats, D58). Off by default: hashes, UUIDs and base64 blobs
+    /// are common in code output, so start with `action: alert`.
+    #[serde(default)]
+    pub secrets_high_entropy: Option<HighEntropyConfig>,
+}
+
+/// `response_dlp.secrets_high_entropy`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HighEntropyConfig {
+    #[serde(default = "d_he_action")]
+    pub action: DlpAction,
+    /// Minimum run length in chars.
+    #[serde(default = "d_he_min_len")]
+    pub min_len: usize,
+    /// Minimum Shannon entropy in bits/char (hex runs use 0.8x this).
+    #[serde(default = "d_he_min_entropy")]
+    pub min_entropy: f64,
+}
+
+fn d_he_action() -> DlpAction {
+    DlpAction::Alert
+}
+fn d_he_min_len() -> usize {
+    32
+}
+fn d_he_min_entropy() -> f64 {
+    4.0
 }
 
 /// `response_dlp.dangerous_code` (docs/05 D96, code part): fragments in
@@ -1283,6 +1443,7 @@ impl Default for ResponseDlpConfig {
             pii_mask: PiiMaskMode::Partial,
             terminal_control: TerminalControlConfig::default(),
             dangerous_code: DangerousCodeConfig::default(),
+            secrets_high_entropy: None,
         }
     }
 }

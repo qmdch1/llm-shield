@@ -82,9 +82,29 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
         if k.models.is_empty() {
             e.push(format!("auth key {:?}: models must not be empty", k.id));
         }
-        if k.max_tokens_cap == Some(0) || k.max_n == Some(0) || k.daily_tokens == Some(0) {
+        if k.max_tokens_cap == Some(0)
+            || k.max_n == Some(0)
+            || k.daily_tokens == Some(0)
+            || k.monthly_tokens == Some(0)
+            || k.max_input_tokens == Some(0)
+        {
             e.push(format!(
-                "auth key {:?}: max_tokens_cap / max_n / daily_tokens must be > 0",
+                "auth key {:?}: max_tokens_cap / max_n / daily_tokens / monthly_tokens / \
+                 max_input_tokens must be > 0",
+                k.id
+            ));
+        }
+        if k.deny.iter().any(|d| d.trim().is_empty()) {
+            e.push(format!(
+                "auth key {:?}: deny entries must not be empty",
+                k.id
+            ));
+        }
+        if k.client_system_role == Some(SystemRolePolicy::Replace)
+            && cfg.inbound.system_prompt.is_none()
+        {
+            e.push(format!(
+                "auth key {:?}: client_system_role replace needs inbound.system_prompt",
                 k.id
             ));
         }
@@ -151,6 +171,24 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
             ));
         }
     }
+    // D83: the admin API stays on loopback unless the operator opts in.
+    if let Some(admin) = cfg.listen.admin {
+        if !admin.ip().to_canonical().is_loopback() && !cfg.admin.allow_non_loopback {
+            e.push(format!(
+                "listen.admin {admin} is not a loopback address: keep the admin API on \
+                 127.0.0.1 (reach it through SSH), or set admin.allow_non_loopback: true \
+                 together with admin.tls (D83)"
+            ));
+        }
+    }
+    if let Some(tls) = cfg.admin.tls.as_ref().filter(|t| t.enabled) {
+        if tls.cert.as_os_str().is_empty() || tls.key.as_os_str().is_empty() {
+            e.push("admin.tls.cert and admin.tls.key are required when admin.tls.enabled".into());
+        }
+        if tls.client_ca.is_none() && !tls.client_allowed_identities.is_empty() {
+            e.push("admin.tls.client_allowed_identities needs admin.tls.client_ca".into());
+        }
+    }
 
     // inbound
     let ib = &cfg.inbound;
@@ -191,6 +229,18 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     }
     if ib.quota.per_key_daily_tokens == Some(0) {
         e.push("inbound.quota.per_key_daily_tokens must be > 0".into());
+    }
+    if ib.quota.per_key_monthly_tokens == Some(0) || ib.quota.per_user_monthly_tokens == Some(0) {
+        e.push("inbound.quota monthly token limits must be > 0".into());
+    }
+    if ib.params.max_stop_len == 0 {
+        e.push("inbound.params.max_stop_len must be > 0".into());
+    }
+    if ib.params.max_schema_bytes < 1024 {
+        e.push("inbound.params.max_schema_bytes must be >= 1024".into());
+    }
+    if ib.detect_budget_bytes < 1024 * 1024 {
+        e.push("inbound.detect_budget_bytes must be >= 1048576 (1 MiB)".into());
     }
     if ib.rate_limit.burst == Some(0) {
         e.push("inbound.rate_limit.burst must be > 0".into());
@@ -244,6 +294,14 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     for (name, d) in &ib.detectors {
         if !(d.weight.is_finite() && d.weight >= 0.0) {
             e.push(format!("inbound.detectors.{name}.weight must be >= 0"));
+        }
+    }
+    if let Some(he) = &cfg.response_dlp.secrets_high_entropy {
+        if he.min_len < 16 {
+            e.push("response_dlp.secrets_high_entropy.min_len must be >= 16".into());
+        }
+        if !(he.min_entropy.is_finite() && he.min_entropy > 0.0 && he.min_entropy <= 6.0) {
+            e.push("response_dlp.secrets_high_entropy.min_entropy must be in (0, 6]".into());
         }
     }
 
@@ -357,10 +415,11 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
         }
     }
     if let Some(admin) = cfg.listen.admin {
-        if !admin.ip().is_loopback() {
+        let tls = cfg.admin.tls.as_ref().is_some_and(|t| t.enabled);
+        if !admin.ip().to_canonical().is_loopback() && !tls {
             w.push(format!(
-                "listen.admin {admin} is not a loopback address; expose the admin API only on \
-                 localhost or a management network (D83)"
+                "listen.admin {admin} is not loopback and admin.tls is off: the admin token \
+                 travels in plaintext; enable admin.tls or keep the admin API on 127.0.0.1 (D83)"
             ));
         }
     }

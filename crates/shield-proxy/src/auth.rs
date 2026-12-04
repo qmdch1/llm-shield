@@ -276,6 +276,10 @@ mod tests {
                     max_tokens_cap: None,
                     max_n: None,
                     daily_tokens: None,
+                    monthly_tokens: None,
+                    deny: Vec::new(),
+                    max_input_tokens: None,
+                    client_system_role: None,
                 },
                 ApiKeyConfig {
                     id: "b".into(),
@@ -288,6 +292,10 @@ mod tests {
                     max_tokens_cap: None,
                     max_n: None,
                     daily_tokens: None,
+                    monthly_tokens: None,
+                    deny: Vec::new(),
+                    max_input_tokens: None,
+                    client_system_role: None,
                 },
             ],
             signed_user_secret: Some("s".into()),
@@ -332,6 +340,10 @@ mod tests {
             max_tokens_cap: None,
             max_n: None,
             daily_tokens: None,
+            monthly_tokens: None,
+            deny: Vec::new(),
+            max_input_tokens: None,
+            client_system_role: None,
         });
         let a = Authenticator::from_config(&cfg);
         assert_eq!(a.authenticate(&HeaderMap::new()), AuthOutcome::Anonymous);

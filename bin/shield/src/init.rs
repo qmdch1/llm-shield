@@ -751,7 +751,13 @@ pub fn render_config(spec: &ConfigSpec<'_>) -> String {
             "auth:\n  required: false   # client auth is left to the network; add keys to require API keys\n",
         ),
     }
-    y.push_str("admin:\n  tokens:\n    - id: default\n");
+    y.push_str("admin:\n");
+    if !spec.admin.ip().to_canonical().is_loopback() {
+        // `--admin` with a non-loopback address is the operator's explicit
+        // opt-in (D83); `shield doctor` keeps warning until admin.tls is set.
+        y.push_str("  allow_non_loopback: true   # set by --admin; add admin.tls or move it back to 127.0.0.1\n");
+    }
+    y.push_str("  tokens:\n    - id: default\n");
     y.push_str(&format!("      sha256: {}\n", q(spec.admin_hash)));
     y.push_str("response_dlp:\n  canary:\n");
     y.push_str(&format!(
