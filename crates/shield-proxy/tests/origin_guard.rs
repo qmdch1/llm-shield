@@ -237,6 +237,7 @@ async fn rebinding_host_is_rejected() {
             .get(format!("{}/v1/models", s.url))
             .bearer_auth(CLIENT_KEY)
             .header("host", &host)
+            .header("sec-fetch-mode", "cors")
             .send()
             .await
             .unwrap();
@@ -247,6 +248,21 @@ async fn rebinding_host_is_rejected() {
     let evs = origin_events(&s, "host.rebinding").await;
     assert!(!evs.is_empty());
     assert_eq!(evs[0].kind, EventKind::InboundBlocked);
+
+    // Same-origin rebinding: the page's Origin equals the attacker Host.
+    let resp = chat_with(
+        &s,
+        &[
+            ("host", &format!("attacker.example:{p}")),
+            ("origin", &format!("http://attacker.example:{p}")),
+        ],
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 403);
+    assert_eq!(error_code(resp).await, "origin_not_allowed");
+    assert_eq!(s.mock.hits(), 0);
 
     // Liveness: Host check applies, no Origin check.
     let health = |host: String| {
@@ -270,6 +286,64 @@ async fn rebinding_host_is_rejected() {
 }
 
 #[tokio::test]
+async fn unlisted_dns_host_without_browser_signal_passes() {
+    let s = start(|y| y, |r| r).await;
+    let p = port(&s);
+    let host = format!("llm.corp.example:{p}");
+    // SDK / curl / app backend: no Origin, no Sec-Fetch-* -> no Host check.
+    let resp = chat_with(&s, &[("host", &host)]).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let resp = s
+        .client
+        .get(format!("{}/healthz", s.url))
+        .header("host", &host)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(no_origin_events(&s));
+
+    // The same Host from a browser is a rebinding attempt.
+    let resp = chat_with(&s, &[("host", &host), ("sec-fetch-mode", "cors")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+    assert_eq!(error_code(resp).await, "origin_not_allowed");
+    assert_eq!(origin_events(&s, "host.rebinding").await.len(), 1);
+    // With an Origin (even an allowlisted-looking one): checked as well.
+    let resp = chat_with(
+        &s,
+        &[("host", &host), ("origin", "https://chat.example.internal")],
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 403);
+    assert_eq!(s.mock.hits(), 1);
+}
+
+#[tokio::test]
+async fn host_rebinding_with_origin_is_rejected_even_if_origin_listed() {
+    let s = start(allow_chat(), |r| r).await;
+    let p = port(&s);
+    let resp = chat_with(
+        &s,
+        &[
+            ("host", &format!("attacker.example:{p}")),
+            ("origin", ALLOWED),
+        ],
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 403);
+    assert_eq!(origin_events(&s, "host.rebinding").await.len(), 1);
+    assert_eq!(s.mock.hits(), 0);
+}
+
+#[tokio::test]
 async fn ip_localhost_and_listed_hosts_pass() {
     let s = start(browser("allowed_hosts: [\"*.corp.example\"]"), |r| r).await;
     let p = port(&s);
@@ -289,6 +363,7 @@ async fn ip_localhost_and_listed_hosts_pass() {
             .get(format!("{}/v1/models", s.url))
             .bearer_auth(CLIENT_KEY)
             .header("host", &host)
+            .header("sec-fetch-mode", "cors")
             .send()
             .await
             .unwrap();
@@ -324,6 +399,7 @@ async fn alert_mode_passes_but_records() {
         .get(format!("{}/v1/models", s.url))
         .bearer_auth(CLIENT_KEY)
         .header("host", "attacker.example")
+        .header("sec-fetch-site", "same-origin")
         .send()
         .await
         .unwrap();

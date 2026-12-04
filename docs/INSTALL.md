@@ -135,7 +135,7 @@ inbound:
       allowed_origins: ["https://chat.example.internal"]   # scheme://host[:port], no path
 ```
 
-Clients may address Shield by IP address, `localhost`, a single-label name (`shield`, a Docker service name), the machine's host name or a DNS name in the TLS certificate. For any other DNS name (for example `http://llm.corp.example:8443`), add it to `allowed_hosts: ["llm.corp.example"]` (or `"*.corp.example"`), otherwise requests fail with `403 origin_not_allowed`. To try it out first, set `action: alert`, which records `shield.origin` events without blocking.
+Browser requests are also checked against DNS rebinding. A browser that reaches Shield by IP address, `localhost`, a single-label name (`shield`, a Docker service name), the machine's host name or a DNS name in the TLS certificate is accepted. If browsers reach Shield through any other DNS name (for example `http://llm.corp.example:8443`), add that name to `allowed_hosts: ["llm.corp.example"]` (or `"*.corp.example"`). SDKs, curl and backend servers are not affected and may use any name. To try the checks out first, set `action: alert`, which records `shield.origin` events without blocking.
 
 ## 6. Upgrading
 

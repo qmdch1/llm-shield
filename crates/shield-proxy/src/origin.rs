@@ -14,11 +14,14 @@
 //! * `Origin` present -> must be allowlisted (`Origin: null` only when
 //!   `null` is listed). Requests without `Origin` (SDKs, curl) pass.
 //! * `Sec-Fetch-Site: cross-site` -> rejected unless the Origin is listed.
-//! * `Host` / `:authority` -> IP literals, `localhost`, `*.localhost`,
+//! * `Host` / `:authority` of browser requests (an `Origin` or any
+//!   `Sec-Fetch-Site/Mode/Dest` header) -> IP literals, `localhost`, `*.localhost`,
 //!   dotless names, the machine's host names, the TLS certificate's DNS
 //!   names and `allowed_hosts` pass; any other DNS name is a rebinding
 //!   attempt. Names are compared ASCII-lowercased without trailing dot and
 //!   port; only canonical dotted-quad / bracketed IPv6 count as IPs.
+//!   Requests without a browser signal (curl, SDKs, server-to-server)
+//!   skip the Host check: rebinding always comes through a browser.
 //! * Preflights from listed origins get a strict CORS answer; actual
 //!   responses to listed origins carry `Access-Control-Allow-Origin`.
 //!
@@ -313,9 +316,14 @@ impl BrowserGuard {
         self.action != InboundAction::Off
     }
 
-    /// Host header(s) and the request-target authority (HTTP/2 `:authority`,
-    /// absolute-form) must all be acceptable. No authority at all passes.
+    /// For browser requests ([`is_browser_request`]), the Host header(s)
+    /// and the request-target authority (HTTP/2 `:authority`,
+    /// absolute-form) must all be acceptable. Non-browser requests and
+    /// requests without any authority pass.
     pub fn check_host(&self, uri: &Uri, headers: &HeaderMap) -> Result<(), Rejection> {
+        if !is_browser_request(headers) {
+            return Ok(());
+        }
         if let Some(a) = uri.authority() {
             if !parse_host(a.as_str()).is_some_and(|h| self.hosts.allows(&h)) {
                 return Err(Rejection::new(
@@ -402,6 +410,20 @@ impl BrowserGuard {
         }
         resp
     }
+}
+
+/// True when the request carries a browser signal: an `Origin` header or
+/// any `Sec-Fetch-Site` / `Sec-Fetch-Mode` / `Sec-Fetch-Dest` header.
+/// Non-browser clients (curl, SDKs, app backends) send none of them.
+///
+/// Limitation: browsers send neither `Origin` nor `Sec-Fetch-*` on a
+/// same-origin GET to a plain-HTTP, non-localhost origin, so a rebound
+/// page can still issue such GETs (POSTs always carry `Origin`).
+pub fn is_browser_request(headers: &HeaderMap) -> bool {
+    headers.contains_key(header::ORIGIN)
+        || ["sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest"]
+            .iter()
+            .any(|h| headers.contains_key(*h))
 }
 
 /// CORS preflight: `OPTIONS` with `Origin` and
@@ -509,8 +531,15 @@ mod tests {
         h
     }
 
+    /// Headers of a browser request (`Sec-Fetch-Mode: cors`) plus `pairs`.
+    fn bhdrs(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = hdrs(pairs);
+        h.insert("sec-fetch-mode", HeaderValue::from_static("cors"));
+        h
+    }
+
     fn host_ok(g: &BrowserGuard, host: &str) -> bool {
-        g.check_host(&Uri::from_static("/v1/models"), &hdrs(&[("host", host)]))
+        g.check_host(&Uri::from_static("/v1/models"), &bhdrs(&[("host", host)]))
             .is_ok()
     }
 
@@ -724,26 +753,54 @@ mod tests {
         let g = guard("{}");
         let uri: Uri = "http://evil.example:8443/v1/models".parse().unwrap();
         let e = g
-            .check_host(&uri, &hdrs(&[("host", "127.0.0.1")]))
+            .check_host(&uri, &bhdrs(&[("host", "127.0.0.1")]))
             .unwrap_err();
         assert_eq!(e.rule, RULE_HOST);
         let uri: Uri = "http://127.0.0.1:8443/v1/models".parse().unwrap();
-        assert!(g.check_host(&uri, &HeaderMap::new()).is_ok());
+        assert!(g.check_host(&uri, &bhdrs(&[])).is_ok());
         // HTTP/2 :authority fine, Host header rebinding -> rejected.
         assert!(g
-            .check_host(&uri, &hdrs(&[("host", "evil.example")]))
+            .check_host(&uri, &bhdrs(&[("host", "evil.example")]))
             .is_err());
         // Duplicate Host headers: every one must pass.
         assert!(g
             .check_host(
                 &Uri::from_static("/"),
-                &hdrs(&[("host", "127.0.0.1"), ("host", "evil.example")])
+                &bhdrs(&[("host", "127.0.0.1"), ("host", "evil.example")])
             )
             .is_err());
         // No authority at all (HTTP/1.0) passes.
+        assert!(g.check_host(&Uri::from_static("/"), &bhdrs(&[])).is_ok());
+    }
+
+    #[test]
+    fn host_check_only_for_browser_requests() {
+        let g = guard("{}");
+        let root = Uri::from_static("/v1/models");
+        let host = ("host", "llm.corp.example:8080");
+        // curl / SDK / backend: no browser signal -> Host not checked.
+        assert!(g.check_host(&root, &hdrs(&[host])).is_ok());
+        let abs: Uri = "http://llm.corp.example:8080/v1/models".parse().unwrap();
+        assert!(g.check_host(&abs, &HeaderMap::new()).is_ok());
         assert!(g
-            .check_host(&Uri::from_static("/"), &HeaderMap::new())
+            .check_host(&root, &hdrs(&[host, ("user-agent", "Mozilla/5.0")]))
             .is_ok());
+        // Any browser signal -> checked.
+        for signal in [
+            ("origin", "https://chat.example.internal"),
+            ("origin", "null"),
+            ("sec-fetch-site", "same-origin"),
+            ("sec-fetch-mode", "cors"),
+            ("sec-fetch-dest", "empty"),
+        ] {
+            let e = g.check_host(&root, &hdrs(&[host, signal])).unwrap_err();
+            assert_eq!(e.rule, RULE_HOST, "{signal:?}");
+            assert!(g
+                .check_host(&root, &hdrs(&[("host", "10.0.0.5:8080"), signal]))
+                .is_ok());
+        }
+        assert!(!is_browser_request(&hdrs(&[host])));
+        assert!(is_browser_request(&hdrs(&[("Sec-Fetch-Dest", "document")])));
     }
 
     #[test]
@@ -751,7 +808,7 @@ mod tests {
         let g = guard("{}");
         let long = format!("{}.evil.example", "a".repeat(60));
         let e = g
-            .check_host(&Uri::from_static("/"), &hdrs(&[("host", &long)]))
+            .check_host(&Uri::from_static("/"), &bhdrs(&[("host", &long)]))
             .unwrap_err();
         assert!(e.evidence.starts_with("host="));
         assert!(e.evidence.len() <= MAX_EVIDENCE + 5);

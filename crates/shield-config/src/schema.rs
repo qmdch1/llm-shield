@@ -895,7 +895,9 @@ impl Default for HttpLimitsConfig {
 ///   (requests without one, i.e. SDKs and curl, are unaffected).
 ///   `Origin: null` is rejected unless `null` is listed.
 ///   `Sec-Fetch-Site: cross-site` is rejected unless the origin is listed.
-/// * The `Host` (or HTTP/2 `:authority`) must be an IP literal,
+/// * For browser requests (an `Origin` or any `Sec-Fetch-Site/Mode/Dest`
+///   header; curl / SDKs / backends skip this check), the `Host` (or
+///   HTTP/2 `:authority`) must be an IP literal,
 ///   `localhost` / `*.localhost`, a single-label name
 ///   (`allow_single_label_hosts`), the machine's host name, a DNS name of
 ///   the TLS certificate, or match `allowed_hosts` (exact or `*.suffix`).
