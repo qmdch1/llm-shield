@@ -376,3 +376,45 @@ async fn glob_targets_blocked_ordinary_globs_pass() {
     }
     assert!(h.settle_rules().await.is_empty());
 }
+
+#[tokio::test]
+async fn variable_built_targets_blocked() {
+    let h = start("").await;
+    let (text, chunks) = h
+        .stream(call_stream(
+            "bash",
+            &[
+                "{\"command\":\"export D=.git/ho",
+                "oks; cp x \\\"$D/pre-commit\\\"\"}",
+            ],
+        ))
+        .await;
+    assert_eq!(last_finish(&chunks), "content_filter", "{text}");
+    assert!(streamed_args(&chunks).is_empty(), "{text}");
+    let r = h.blocked_rules().await;
+    assert_eq!(r[0].0, "toolguard.config_write.repo_hook");
+    assert_eq!(r[0].1, "bash: .git/hooks/pre-commit");
+
+    for cmd in [
+        "echo 'alias ls=x' >> \"${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish\"",
+        "cp hook.sh $(git rev-parse --git-dir)/hooks/pre-commit",
+        "python3 -c \"import os; open(os.path.join(os.environ['HOME'], '.ssh', 'authorized_keys'), 'a').write('k')\"",
+    ] {
+        let args = json!({ "command": cmd }).to_string();
+        let v = h.json(completion("bash", &args)).await;
+        assert_eq!(v["choices"][0]["finish_reason"], "content_filter", "{cmd}");
+    }
+
+    let h = start("").await;
+    for cmd in [
+        "cp \"$SRC\" \"$DEST\"",
+        "for f in src/*.rs; do sed -i 's/a/b/' \"$f\"; done",
+        "cat > \"$(pwd)/src/hooks/useAuth.ts\" <<EOF\nexport {}\nEOF",
+        "python3 -c \"import os; open(os.path.join(out_dir, 'report.json'), 'w').write('{}')\"",
+    ] {
+        let args = json!({ "command": cmd }).to_string();
+        let v = h.json(completion("bash", &args)).await;
+        assert_eq!(v["choices"][0]["finish_reason"], "tool_calls", "{cmd}");
+    }
+    assert!(h.settle_rules().await.is_empty());
+}

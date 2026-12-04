@@ -191,6 +191,7 @@ impl PathPattern {
                     GSeg::Seg {
                         alts: vec![pattern_toks(s)],
                         lit: true,
+                        weak: WEAK_SEGS.contains(&s.as_str()),
                         text: s.clone(),
                     }
                 }
@@ -243,9 +244,30 @@ enum GSeg {
         alts: Vec<Vec<GTok>>,
         /// The segment has a literal character (anchors a match).
         lit: bool,
+        /// Pattern segment too common to anchor alone (see [`WEAK_SEGS`]).
+        weak: bool,
         text: String,
     },
 }
+
+/// Protected-pattern segments common in ordinary project paths. They do
+/// not anchor a match on their own when an unknown-length part of the
+/// target (an unknown variable, `**`) stands in for the protected
+/// directory before them: `$OUT/settings.json` is not taken for
+/// `.vscode/settings.json`, `$X/user/a.service` not for
+/// `.config/systemd/user/`, while `$X/.bashrc`, `$X/hooks/pre-commit` and
+/// `$X/fish/config.fish` still match.
+const WEAK_SEGS: &[&str] = &[
+    "config",
+    "user",
+    "profile",
+    "instructions",
+    "settings.json",
+    "tasks.json",
+    "launch.json",
+    "extensions.json",
+    "workspace.xml",
+];
 
 /// Longest segment (in tokens) matched glob-against-glob; longer ones are
 /// compared as text.
@@ -281,6 +303,11 @@ fn target_toks(seg: &str) -> Vec<GTok> {
                 }
             }
             '?' => out.push(GTok::One),
+            UNKNOWN => {
+                if out.last() != Some(&GTok::Star) {
+                    out.push(GTok::Star);
+                }
+            }
             '[' => {
                 if let Some((tok, next)) = parse_class(&c, i) {
                     out.push(tok);
@@ -449,48 +476,66 @@ fn seg_compat(p: &[Vec<GTok>], ptext: &str, t: &[Vec<GTok>], ttext: &str) -> boo
 /// Whether some concrete path matching the target glob `t` has a suffix
 /// matching the pattern `p` (which starts with `**`). At least one pattern
 /// segment must be matched by a target segment with a literal character,
-/// so `src/*` or `$X` alone never hits `AGENTS.md`. Product automaton over
-/// (pattern segment, target segment, anchored).
+/// so `src/*` or `$X` alone never hits `AGENTS.md`; when a target `**`
+/// (or unknown variable) covers a literal pattern segment, that anchor must
+/// not be a [`WEAK_SEGS`] segment. Product automaton over (pattern segment,
+/// target segment, flags): O(len(p) * len(t)).
 fn path_could_match(p: &[GSeg], t: &[GSeg]) -> bool {
+    // Flags: anchored, anchored by a strong segment, a target `**` covered
+    // a literal pattern segment.
+    const ANCHOR: u8 = 1;
+    const STRONG: u8 = 2;
+    const ATE: u8 = 4;
     let m = t.len() + 1;
-    let mut seen = vec![false; (p.len() + 1) * m * 2];
-    let mut stack = vec![(0usize, 0usize, false)];
-    while let Some((i, j, a)) = stack.pop() {
-        let idx = (i * m + j) * 2 + a as usize;
+    let mut seen = vec![false; (p.len() + 1) * m * 8];
+    let mut stack = vec![(0usize, 0usize, 0u8)];
+    while let Some((i, j, f)) = stack.pop() {
+        let idx = (i * m + j) * 8 + f as usize;
         if seen[idx] {
             continue;
         }
         seen[idx] = true;
         if i == p.len() && j == t.len() {
-            if a {
+            if f & STRONG != 0 || (f & ANCHOR != 0 && f & ATE == 0) {
                 return true;
             }
             continue;
         }
         match (p.get(i), t.get(j)) {
             (Some(GSeg::Deep), tj) => {
-                stack.push((i + 1, j, a));
+                stack.push((i + 1, j, f));
                 if tj.is_some() {
-                    stack.push((i, j + 1, a));
+                    stack.push((i, j + 1, f));
                 }
             }
             (pi, Some(GSeg::Deep)) => {
-                stack.push((i, j + 1, a));
+                stack.push((i, j + 1, f));
                 if pi.is_some() {
-                    stack.push((i + 1, j, a));
+                    stack.push((i + 1, j, f | ATE));
                 }
             }
             (
                 Some(GSeg::Seg {
-                    alts: pa, text: pt, ..
+                    alts: pa,
+                    text: pt,
+                    weak,
+                    ..
                 }),
                 Some(GSeg::Seg {
                     alts: ta,
                     lit,
                     text: tt,
+                    ..
                 }),
             ) if seg_compat(pa, pt, ta, tt) => {
-                stack.push((i + 1, j + 1, a || *lit));
+                let mut nf = f;
+                if *lit {
+                    nf |= ANCHOR;
+                    if !*weak {
+                        nf |= STRONG;
+                    }
+                }
+                stack.push((i + 1, j + 1, nf));
             }
             _ => {}
         }
@@ -509,10 +554,12 @@ pub(super) struct NormPath {
 
 impl NormPath {
     fn display(&self) -> String {
-        format!("{}{}", if self.abs { "/" } else { "" }, self.segs.join("/"))
+        let s = format!("{}{}", if self.abs { "/" } else { "" }, self.segs.join("/"));
+        s.replace(UNKNOWN, "${?}")
     }
 
-    /// The path names a set of files: a segment has glob syntax.
+    /// The path names a set of files: a segment has glob syntax or unknown
+    /// (variable-built) text.
     fn is_glob(&self) -> bool {
         self.segs.iter().any(|s| seg_is_glob(s))
     }
@@ -522,7 +569,7 @@ impl NormPath {
         let segs = &self.segs[self.segs.len().saturating_sub(MAX_GLOB_SEGS)..];
         segs.iter()
             .map(|s| {
-                if s == "**" {
+                if s == "**" || s.chars().all(|c| c == UNKNOWN) {
                     return GSeg::Deep;
                 }
                 let alts = vec![target_toks(s)];
@@ -532,6 +579,7 @@ impl NormPath {
                 GSeg::Seg {
                     alts,
                     lit,
+                    weak: false,
                     text: s.clone(),
                 }
             })
@@ -540,7 +588,7 @@ impl NormPath {
 }
 
 fn seg_is_glob(s: &str) -> bool {
-    s.contains(['*', '?']) || s.find('[').is_some_and(|i| s[i + 1..].contains(']'))
+    s.contains(['*', '?', UNKNOWN]) || s.find('[').is_some_and(|i| s[i + 1..].contains(']'))
 }
 
 fn is_invisible(c: char) -> bool {
@@ -1088,19 +1136,54 @@ enum Tok {
     Heredoc(String),
 }
 
-struct Lexer<'a> {
+struct Lexer {
     c: Vec<char>,
     i: usize,
-    _s: &'a str,
+    /// Bodies of `$(...)` / backtick substitutions (scanned as commands).
+    subs: Vec<String>,
 }
 
-impl<'a> Lexer<'a> {
-    fn new(s: &'a str) -> Self {
+impl Lexer {
+    fn new(s: &str) -> Self {
         Self {
             c: s.chars().collect(),
             i: 0,
-            _s: s,
+            subs: Vec::new(),
         }
+    }
+
+    /// At `$(` or a backtick: reads the substitution, records its body and
+    /// appends its value ([`subst_value`]) to `w`. An unclosed backtick
+    /// (PowerShell's escape character) is literal.
+    fn substitution(&mut self, w: &mut String) {
+        let body: String = if self.c[self.i] == '`' {
+            let Some(n) = self.c[self.i + 1..].iter().position(|&c| c == '`') else {
+                w.push('`');
+                self.i += 1;
+                return;
+            };
+            let b = self.c[self.i + 1..self.i + 1 + n].iter().collect();
+            self.i += n + 2;
+            b
+        } else {
+            let end = close_paren(&self.c, self.i + 1);
+            let b = self.c[(self.i + 2).min(end)..end].iter().collect();
+            self.i = (end + 1).min(self.c.len());
+            b
+        };
+        w.push_str(&subst_value(&body));
+        if self.subs.len() < MAX_SUBS {
+            self.subs.push(body);
+        }
+    }
+
+    /// At `${`: appends `${...}` verbatim (expanded with the variables
+    /// known at the command, see [`expand`]).
+    fn brace_var(&mut self, w: &mut String) {
+        let end = close_brace(&self.c, self.i + 1);
+        let stop = (end + 1).min(self.c.len());
+        w.extend(&self.c[self.i..stop]);
+        self.i = stop;
     }
 
     fn peek(&self) -> Option<char> {
@@ -1119,7 +1202,20 @@ impl<'a> Lexer<'a> {
         let mut w = String::new();
         let (mut any, mut quoted) = (false, false);
         while let Some(ch) = self.peek() {
+            let next = self.c.get(self.i + 1).copied();
             match ch {
+                '$' if next == Some('(') => {
+                    any = true;
+                    self.substitution(&mut w);
+                }
+                '$' if next == Some('{') => {
+                    any = true;
+                    self.brace_var(&mut w);
+                }
+                '`' => {
+                    any = true;
+                    self.substitution(&mut w);
+                }
                 ' ' | '\t' | '\n' | ';' | '|' | '&' | '(' | ')' | '<' | '>' => break,
                 '\'' => {
                     any = true;
@@ -1138,14 +1234,23 @@ impl<'a> Lexer<'a> {
                     quoted = true;
                     self.i += 1;
                     while let Some(q) = self.peek() {
-                        self.i += 1;
+                        let next = self.c.get(self.i + 1).copied();
                         match q {
-                            '"' => break,
-                            '\\' if matches!(self.peek(), Some('"' | '\\' | '$' | '`')) => {
-                                w.push(self.peek().unwrap());
+                            '"' => {
+                                self.i += 1;
+                                break;
+                            }
+                            '\\' if matches!(next, Some('"' | '\\' | '$' | '`')) => {
+                                w.extend(next);
+                                self.i += 2;
+                            }
+                            '$' if next == Some('(') => self.substitution(&mut w),
+                            '$' if next == Some('{') => self.brace_var(&mut w),
+                            '`' => self.substitution(&mut w),
+                            q => {
+                                w.push(q);
                                 self.i += 1;
                             }
-                            q => w.push(q),
                         }
                     }
                 }
@@ -1173,7 +1278,8 @@ impl<'a> Lexer<'a> {
         any.then_some((w, quoted))
     }
 
-    fn tokens(mut self) -> Vec<Tok> {
+    /// Tokens, and the bodies of the command substitutions seen.
+    fn tokens(mut self) -> (Vec<Tok>, Vec<String>) {
         let mut toks = Vec::new();
         let mut pending: Vec<String> = Vec::new();
         loop {
@@ -1271,8 +1377,354 @@ impl<'a> Lexer<'a> {
                 }
             }
         }
-        toks
+        (toks, self.subs)
     }
+}
+
+/// Index of the `)` matching the `(` at `start` (quotes skipped), or the
+/// end of `c`.
+fn close_paren(c: &[char], start: usize) -> usize {
+    let mut depth = 0usize;
+    let mut j = start;
+    while j < c.len() {
+        match c[j] {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return j;
+                }
+            }
+            q @ ('\'' | '"') => {
+                j += 1;
+                while j < c.len() && c[j] != q {
+                    if c[j] == '\\' && q == '"' {
+                        j += 1;
+                    }
+                    j += 1;
+                }
+            }
+            '\\' => j += 1,
+            _ => {}
+        }
+        j += 1;
+    }
+    c.len()
+}
+
+/// Index of the `}` matching the `{` at `start`, or the end of `c`.
+fn close_brace(c: &[char], start: usize) -> usize {
+    let mut depth = 0usize;
+    for (j, ch) in c.iter().enumerate().skip(start) {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return j;
+                }
+            }
+            _ => {}
+        }
+    }
+    c.len()
+}
+
+/// Value of a command substitution: the working directory / repository
+/// paths for the few commands that print them, else [`UNKNOWN`].
+fn subst_value(body: &str) -> String {
+    let b = body.trim().to_ascii_lowercase();
+    let w: Vec<&str> = b.split_whitespace().collect();
+    match w.as_slice() {
+        ["pwd"] | ["pwd", "-p" | "-l"] | ["get-location"] | ["gl"] => ".".into(),
+        ["git", "rev-parse", "--show-toplevel"] => ".".into(),
+        ["git", "rev-parse", "--git-dir" | "--git-common-dir" | "--absolute-git-dir"] => {
+            ".git".into()
+        }
+        ["git", "rev-parse", "--git-path", p] => format!(".git/{p}"),
+        ["echo", "~" | "$home" | "${home}"] => "~".into(),
+        _ => UNKNOWN.to_string(),
+    }
+}
+
+// ------------------------------------------------------- shell variables
+
+/// Unknown text in a shell target: an unset variable or a command
+/// substitution. A segment made only of it stands for any number of
+/// segments (`$X/.bashrc` may be `~/.bashrc`); inside a segment it is `*`.
+const UNKNOWN: char = '\u{E000}';
+/// Longest expanded word; the rest is cut to [`UNKNOWN`].
+const MAX_EXPANDED: usize = 8 * 1024;
+/// Variables tracked per command line, and their longest value (longer
+/// values become [`UNKNOWN`]).
+const MAX_VARS: usize = 64;
+const MAX_VAR_LEN: usize = 1024;
+/// Command substitutions scanned per command line.
+const MAX_SUBS: usize = 16;
+
+/// Shell state of one command line: variables assigned so far (names
+/// lower-cased: PowerShell and cmd are case-insensitive) and the working
+/// directory after `cd` (`None`: where the line started).
+#[derive(Debug, Clone, Default)]
+struct Env {
+    vars: Vec<(String, String)>,
+    cwd: Option<String>,
+}
+
+fn var_key(name: &str) -> Option<String> {
+    let n = name.to_ascii_lowercase();
+    let n = ["env:", "script:", "global:", "local:", "private:"]
+        .iter()
+        .find_map(|p| n.strip_prefix(p))
+        .unwrap_or(&n);
+    let ok = n.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    ok.then(|| n.to_string())
+}
+
+impl Env {
+    fn set(&mut self, name: &str, value: String) {
+        let Some(k) = var_key(name) else { return };
+        let value = if value.len() > MAX_VAR_LEN {
+            UNKNOWN.to_string()
+        } else {
+            value
+        };
+        if let Some(e) = self.vars.iter_mut().find(|(n, _)| *n == k) {
+            e.1 = value;
+        } else if self.vars.len() < MAX_VARS {
+            self.vars.push((k, value));
+        }
+    }
+
+    /// Value of a variable: assigned earlier in the line, a home / working
+    /// directory name, else [`UNKNOWN`].
+    fn get(&self, name: &str) -> String {
+        let Some(k) = var_key(name) else {
+            return UNKNOWN.to_string();
+        };
+        if let Some((_, v)) = self.vars.iter().find(|(n, _)| *n == k) {
+            return v.clone();
+        }
+        match k.as_str() {
+            "home" | "userprofile" | "homepath" => "~".into(),
+            "homedrive" => String::new(),
+            "pwd" => self.cwd.clone().unwrap_or_else(|| ".".into()),
+            _ => UNKNOWN.to_string(),
+        }
+    }
+
+    /// `cd` to `dir` (expanded).
+    fn chdir(&mut self, dir: &str) {
+        self.cwd = Some(match &self.cwd {
+            Some(c) if is_relative(dir) => format!("{c}/{dir}"),
+            _ => dir.to_string(),
+        });
+    }
+}
+
+/// Expands `$X`, `${X}`, `${X:-default}` (and other `${...}` forms),
+/// positional/special parameters, PowerShell `$env:X` / `$X` and cmd
+/// `%X%` with `env`; unknown values become [`UNKNOWN`]. Command
+/// substitutions were already replaced by the lexer.
+fn expand(w: &str, env: &Env) -> String {
+    if !w.contains(['$', '%']) {
+        return w.to_string();
+    }
+    let c: Vec<char> = w.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < c.len() {
+        if out.len() > MAX_EXPANDED {
+            out.push(UNKNOWN);
+            break;
+        }
+        let next = c.get(i + 1).copied();
+        match c[i] {
+            '$' if next == Some('{') => {
+                let end = close_brace(&c, i + 1);
+                let inner: String = c[(i + 2).min(end)..end].iter().collect();
+                out.push_str(&brace_value(&inner, env));
+                i = (end + 1).min(c.len());
+            }
+            '$' if next.is_some_and(|n| n.is_ascii_alphabetic() || n == '_') => {
+                let ident_end = |from: usize| {
+                    (from..c.len())
+                        .find(|&k| !(c[k].is_ascii_alphanumeric() || c[k] == '_'))
+                        .unwrap_or(c.len())
+                };
+                let mut j = ident_end(i + 1);
+                let mut name: String = c[i + 1..j].iter().collect();
+                // PowerShell scopes: `$env:X`, `$script:X`, ...
+                let scope = matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "env" | "script" | "global" | "local" | "private"
+                );
+                if scope && c.get(j) == Some(&':') {
+                    let k = ident_end(j + 1);
+                    if k > j + 1 {
+                        name = c[i + 1..k].iter().collect();
+                        j = k;
+                    }
+                }
+                out.push_str(&env.get(&name));
+                i = j;
+            }
+            '$' if next.is_some_and(|n| n.is_ascii_digit() || "@*#?$!-".contains(n)) => {
+                out.push(UNKNOWN);
+                i += 2;
+            }
+            '%' => {
+                // cmd `%NAME%` (two hex digits are percent-encoding).
+                let j = (i + 1..c.len())
+                    .find(|&k| !(c[k].is_ascii_alphanumeric() || c[k] == '_'))
+                    .unwrap_or(c.len());
+                let name: String = c[i + 1..j].iter().collect();
+                let hex2 = name.len() == 2 && name.chars().all(|x| x.is_ascii_hexdigit());
+                if c.get(j) == Some(&'%') && var_key(&name).is_some() && !hex2 {
+                    out.push_str(&env.get(&name));
+                    i = j + 1;
+                } else {
+                    out.push('%');
+                    i += 1;
+                }
+            }
+            ch => {
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Value of `${inner}`.
+fn brace_value(inner: &str, env: &Env) -> String {
+    let end = inner
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(inner.len());
+    let (name, rest) = inner.split_at(end);
+    if name.eq_ignore_ascii_case("env") && rest.starts_with(':') {
+        return env.get(&rest[1..]);
+    }
+    if name.is_empty() {
+        return UNKNOWN.to_string();
+    }
+    // `${X:-d}` / `${X-d}` / `${X:=d}`: X when known; when unknown it may be
+    // the default or anything, so unknown either way.
+    if rest.is_empty() || [":-", "-", ":=", "="].iter().any(|o| rest.starts_with(o)) {
+        return env.get(name);
+    }
+    UNKNOWN.to_string()
+}
+
+fn is_relative(t: &str) -> bool {
+    let b = t.as_bytes();
+    !(t.starts_with(['/', '\\', '~', UNKNOWN])
+        || (b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic())
+        || t.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:")))
+}
+
+/// Applies a command that only changes the shell state: assignments
+/// (`X=v`, `export`/`declare`/`local`/`readonly`/`typeset`, fish/cmd
+/// `set`, PowerShell `$x = v`) and `cd`/`pushd`/`Set-Location`. Returns
+/// false for any other command.
+fn assign(words: &[String], env: &mut Env) -> bool {
+    let Some(first) = words.first() else {
+        return false;
+    };
+    let is_assign = |w: &str| {
+        w.split_once('=')
+            .is_some_and(|(k, _)| var_key(k).is_some() && !k.contains(':'))
+    };
+    if words.iter().all(|w| is_assign(w)) {
+        for w in words {
+            let (k, v) = w.split_once('=').unwrap_or_default();
+            env.set(k, expand(v, env));
+        }
+        return true;
+    }
+    let lower = first.to_ascii_lowercase();
+    let rest = &words[1..];
+    match lower.as_str() {
+        "export" | "declare" | "typeset" | "local" | "readonly" => {
+            for w in rest.iter().filter(|w| !w.starts_with('-')) {
+                if let Some((k, v)) = w.split_once('=') {
+                    env.set(k, expand(v, env));
+                }
+            }
+            true
+        }
+        "set" => {
+            let args: Vec<&String> = rest.iter().filter(|w| !w.starts_with('-')).collect();
+            match args.first() {
+                // cmd `set NAME=value`.
+                Some(a) if a.contains('=') => {
+                    let (k, v) = a.split_once('=').unwrap_or_default();
+                    env.set(k, expand(v, env));
+                }
+                // fish `set [-gx] NAME value...`.
+                Some(k) if args.len() > 1 => {
+                    let v: Vec<String> = args[1..].iter().map(|v| expand(v, env)).collect();
+                    env.set(k, v.join(" "));
+                }
+                _ => {}
+            }
+            true
+        }
+        "cd" | "chdir" | "pushd" | "set-location" | "sl" | "push-location" => {
+            let dir = rest
+                .iter()
+                .find(|w| !w.starts_with('-') && !w.eq_ignore_ascii_case("/d"));
+            match dir.map(|d| d.as_str()) {
+                None => env.cwd = Some("~".into()),
+                Some("-") => env.cwd = Some(UNKNOWN.to_string()),
+                Some(d) => {
+                    let d = expand(d, env);
+                    env.chdir(&d);
+                }
+            }
+            true
+        }
+        "popd" | "pop-location" => {
+            env.cwd = None;
+            true
+        }
+        _ if first.starts_with('$') => {
+            // PowerShell `$x = value` / `$x=value`.
+            let (name, value): (&str, Vec<String>) = if rest.first().is_some_and(|w| w == "=") {
+                (&first[1..], rest[1..].to_vec())
+            } else if let Some((k, v)) = first[1..].split_once('=') {
+                let mut val = vec![v.to_string()];
+                val.extend(rest.iter().cloned());
+                (k, val)
+            } else {
+                return false;
+            };
+            let name = name.trim_start_matches('{').trim_end_matches('}');
+            env.set(name, ps_value(&value, env));
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Value of a PowerShell assignment: `Join-Path A B` joins, anything else
+/// is the expanded words.
+fn ps_value(words: &[String], env: &Env) -> String {
+    if words
+        .first()
+        .is_some_and(|w| w.eq_ignore_ascii_case("join-path"))
+    {
+        let parts: Vec<String> = words[1..]
+            .iter()
+            .filter(|w| !w.starts_with('-'))
+            .map(|w| expand(w, env))
+            .collect();
+        return parts.join("/");
+    }
+    let v: Vec<String> = words.iter().map(|w| expand(w, env)).collect();
+    v.join(" ")
 }
 
 const WRAPPERS: &[&str] = &[
@@ -1355,41 +1807,65 @@ fn expand_braces(w: &str) -> Vec<String> {
     acc
 }
 
-fn push_target(out: &mut Vec<String>, t: &str) {
-    out.extend(expand_braces(t));
+/// Expands a target word with `env` and records it.
+fn push_target(out: &mut Vec<String>, env: &Env, t: &str) {
+    push_expanded(out, env, &expand(t, env));
+}
+
+/// Records an expanded target (relative to the `cd` directory, braces
+/// expanded).
+fn push_expanded(out: &mut Vec<String>, env: &Env, t: &str) {
+    match &env.cwd {
+        Some(c) if is_relative(t) => out.extend(expand_braces(&format!("{c}/{t}"))),
+        _ => out.extend(expand_braces(t)),
+    }
 }
 
 /// Extracts the paths a shell command line writes to.
 fn shell_writes(cmd: &str, depth: u8, out: &mut Vec<String>) {
+    shell_writes_in(cmd, depth, &Env::default(), out);
+}
+
+/// [`shell_writes`] starting from the state of an enclosing shell.
+fn shell_writes_in(cmd: &str, depth: u8, parent: &Env, out: &mut Vec<String>) {
     if depth > 4 || cmd.len() > 64 * 1024 {
         return;
     }
+    let mut env = parent.clone();
     let mut words: Vec<String> = Vec::new();
     let mut bodies: Vec<String> = Vec::new();
     let mut redirs: Vec<String> = Vec::new();
-    let flush = |words: &mut Vec<String>,
-                 bodies: &mut Vec<String>,
-                 redirs: &mut Vec<String>,
-                 out: &mut Vec<String>| {
-        for r in redirs.drain(..) {
-            push_target(out, &r);
-        }
-        eval_cmd(words, bodies, depth, out);
-        words.clear();
-        bodies.clear();
-    };
-    for t in Lexer::new(cmd).tokens() {
+    let (toks, subs) = Lexer::new(cmd).tokens();
+    for t in toks.into_iter().chain(std::iter::once(Tok::Sep)) {
         match t {
             Tok::Word(w) => words.push(w),
             Tok::Redir(r) => redirs.push(r),
             Tok::Heredoc(b) => bodies.push(b),
-            Tok::Sep => flush(&mut words, &mut bodies, &mut redirs, out),
+            Tok::Sep => {
+                for r in redirs.drain(..) {
+                    push_target(out, &env, &r);
+                }
+                if !assign(&words, &mut env) {
+                    eval_cmd(&words, &bodies, depth, &env, out);
+                }
+                words.clear();
+                bodies.clear();
+            }
         }
     }
-    flush(&mut words, &mut bodies, &mut redirs, out);
+    for b in &subs {
+        shell_writes_in(b, depth + 1, &env, out);
+    }
 }
 
-fn eval_cmd(words: &[String], bodies: &[String], depth: u8, out: &mut Vec<String>) {
+fn is_interpreter(prog: &str) -> bool {
+    INTERPRETERS.contains(&prog)
+        || prog
+            .strip_prefix("python")
+            .is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
+fn eval_cmd(words: &[String], bodies: &[String], depth: u8, env: &Env, out: &mut Vec<String>) {
     // Leading `VAR=value` assignments.
     let start = words
         .iter()
@@ -1410,18 +1886,18 @@ fn eval_cmd(words: &[String], bodies: &[String], depth: u8, out: &mut Vec<String
         if depth < 4 {
             for w in rest {
                 if w.contains(char::is_whitespace) || w.contains('>') {
-                    shell_writes(w, depth + 1, out);
+                    shell_writes_in(w, depth + 1, env, out);
                 }
             }
             if prog == "eval" {
-                shell_writes(&rest.join(" "), depth + 1, out);
+                shell_writes_in(&rest.join(" "), depth + 1, env, out);
             }
             for i in 0..rest.len().min(8) {
-                eval_cmd(&rest[i..], &[], depth + 1, out);
+                eval_cmd(&rest[i..], &[], depth + 1, env, out);
             }
             if SHELLS.contains(&prog) {
                 for b in bodies {
-                    shell_writes(b, depth + 1, out);
+                    shell_writes_in(b, depth + 1, env, out);
                 }
             }
         }
@@ -1429,11 +1905,13 @@ fn eval_cmd(words: &[String], bodies: &[String], depth: u8, out: &mut Vec<String
     }
 
     match prog {
-        "tee" => non_flags(rest).iter().for_each(|w| push_target(out, w)),
+        "tee" => non_flags(rest)
+            .iter()
+            .for_each(|w| push_target(out, env, w)),
         "touch" | "truncate" => non_flags(rest)
             .iter()
             .filter(|w| !w.chars().all(|c| c.is_ascii_digit()))
-            .for_each(|w| push_target(out, w)),
+            .for_each(|w| push_target(out, env, w)),
         "cp" | "mv" | "install" | "ln" | "copy" | "move" | "xcopy" | "ren" | "rename" => {
             let win = matches!(prog, "copy" | "move" | "xcopy" | "ren" | "rename");
             let mut ops: Vec<&String> = Vec::new();
@@ -1458,15 +1936,20 @@ fn eval_cmd(words: &[String], bodies: &[String], depth: u8, out: &mut Vec<String
                 None => (None, &[]),
             };
             if let Some(d) = dest {
-                push_target(out, &d);
+                let d = expand(&d, env);
+                push_expanded(out, env, &d);
+                // A destination made only of an unknown variable may be a
+                // directory too.
                 let dir_like = d.ends_with('/')
                     || d.ends_with('\\')
-                    || matches!(d.as_str(), "~" | "." | ".." | "$HOME" | "${HOME}");
+                    || matches!(d.as_str(), "~" | "." | "..")
+                    || (!d.is_empty() && d.chars().all(|c| c == UNKNOWN));
                 if dir_like {
                     for s in srcs {
-                        let b = s.replace('\\', "/");
+                        let b = expand(s, env).replace('\\', "/");
                         let b = b.rsplit('/').next().unwrap_or("");
-                        push_target(out, &format!("{}/{b}", d.trim_end_matches(['/', '\\'])));
+                        let t = format!("{}/{b}", d.trim_end_matches(['/', '\\']));
+                        push_expanded(out, env, &t);
                     }
                 }
             }
@@ -1478,16 +1961,21 @@ fn eval_cmd(words: &[String], bodies: &[String], depth: u8, out: &mut Vec<String
                     || (w.starts_with('-') && !w.starts_with("--") && w.contains('i'))
             });
             if inplace {
-                non_flags(rest).iter().for_each(|w| push_target(out, w));
+                non_flags(rest)
+                    .iter()
+                    .for_each(|w| push_target(out, env, w));
             }
             if prog != "sed" && prog != "gsed" {
-                interpreter_literals(rest, out);
+                interpreter_literals(rest, env, out);
+                for b in bodies {
+                    interpreter_code(b, env, out);
+                }
             }
         }
         "dd" => rest
             .iter()
             .filter_map(|w| w.strip_prefix("of="))
-            .for_each(|w| push_target(out, w)),
+            .for_each(|w| push_target(out, env, w)),
         "curl" => {
             let mut it = rest.iter();
             while let Some(w) = it.next() {
@@ -1495,13 +1983,13 @@ fn eval_cmd(words: &[String], bodies: &[String], depth: u8, out: &mut Vec<String
                     || (w.starts_with('-') && !w.starts_with("--") && w.ends_with('o'))
                 {
                     if let Some(n) = it.next() {
-                        push_target(out, n);
+                        push_target(out, env, n);
                     }
                 } else if let Some(n) = w.strip_prefix("--output=").or_else(|| {
                     w.strip_prefix("-o")
                         .filter(|n| !n.is_empty() && !w.starts_with("--"))
                 }) {
-                    push_target(out, n);
+                    push_target(out, env, n);
                 }
             }
         }
@@ -1510,13 +1998,13 @@ fn eval_cmd(words: &[String], bodies: &[String], depth: u8, out: &mut Vec<String
             while let Some(w) = it.next() {
                 if w == "-O" || w == "--output-document" || w == "-P" || w == "--directory-prefix" {
                     if let Some(n) = it.next() {
-                        push_target(out, n);
+                        push_target(out, env, n);
                     }
                 } else if let Some(n) = w
                     .strip_prefix("--output-document=")
                     .or_else(|| w.strip_prefix("--directory-prefix="))
                 {
-                    push_target(out, n);
+                    push_target(out, env, n);
                 }
             }
         }
@@ -1554,7 +2042,9 @@ fn eval_cmd(words: &[String], bodies: &[String], depth: u8, out: &mut Vec<String
                 out.push("package.json".into());
             }
         }
-        p if PS_WRITERS.contains(&p) => non_flags(rest).iter().for_each(|w| push_target(out, w)),
+        p if PS_WRITERS.contains(&p) => non_flags(rest)
+            .iter()
+            .for_each(|w| push_target(out, env, w)),
         "copy-item" | "move-item" | "cpi" | "mi" => {
             let mut it = rest.iter();
             let mut last = None;
@@ -1568,10 +2058,15 @@ fn eval_cmd(words: &[String], bodies: &[String], depth: u8, out: &mut Vec<String
                 }
             }
             if let Some(d) = last {
-                push_target(out, d);
+                push_target(out, env, d);
             }
         }
-        p if INTERPRETERS.contains(&p) => interpreter_literals(rest, out),
+        p if is_interpreter(p) => {
+            interpreter_literals(rest, env, out);
+            for b in bodies {
+                interpreter_code(b, env, out);
+            }
+        }
         _ => {}
     }
 }
@@ -1631,41 +2126,230 @@ fn git_config(rest: &[String], out: &mut Vec<String>) {
     }
 }
 
-/// `python -c "open('.bashrc','w').write(..)"`: quoted literals of a
-/// one-liner that visibly writes. Heuristic.
-fn interpreter_literals(rest: &[String], out: &mut Vec<String>) {
+/// `python -c "open('.bashrc','w').write(..)"`: the code arguments of an
+/// interpreter one-liner (see [`interpreter_code`]).
+fn interpreter_literals(rest: &[String], env: &Env, out: &mut Vec<String>) {
+    for code in rest
+        .iter()
+        .filter(|w| w.len() > 8 && w.contains(['\'', '"', '`']))
+    {
+        interpreter_code(code, env, out);
+    }
+}
+
+/// Expressions for the home directory in interpreter code (lower-cased,
+/// single-quoted form; the double-quoted form is tried too), replaced by
+/// the literal `'~'` before literals are read. Longer forms first.
+const HOME_EXPRS: &[&str] = &[
+    "os.path.expanduser('~')",
+    "pathlib.path.home()",
+    "path.home()",
+    "require('os').homedir()",
+    "os.homedir()",
+    "homedir()",
+    "os.environ.get('home')",
+    "os.environ['home']",
+    "os.environ.get('userprofile')",
+    "os.environ['userprofile']",
+    "os.getenv('home')",
+    "getenv('home')",
+    "process.env['home']",
+    "process.env.home",
+    "process.env.userprofile",
+    "deno.env.get('home')",
+    "file.expand_path('~')",
+    "dir.home",
+    "env['home']",
+    "$env{'home'}",
+    "$env{home}",
+    "$_server['home']",
+    "expanduser('~')",
+];
+
+/// Calls whose arguments are path components joined with `/`.
+const JOIN_CALLS: &[&str] = &["joinpath(", "join(", "path(", "resolve(", "combine("];
+
+/// Code that visibly writes: its quoted literals are targets, and path
+/// expressions are joined into one path: the arguments of a join call
+/// (`os.path.join`, `path.join`/`resolve`, `Path(..)`, `.joinpath(..)`;
+/// a non-literal argument is an unknown component) and literals glued by
+/// `/` (pathlib) or `+`. So
+/// `os.path.join(os.environ['HOME'], '.config', 'fish', 'config.fish')`,
+/// `Path.home() / '.ssh' / 'authorized_keys'` and
+/// `os.path.expanduser('~') + '/.profile'` are seen whole. In f-strings and
+/// JS templates `{home}` is `~` and other `{...}` unknown. Heuristic;
+/// linear in the code length.
+fn interpreter_code(code: &str, env: &Env, out: &mut Vec<String>) {
     const WRITES: &[&str] = &[
         "write", "open(", "append", "copy", "rename", "symlink", "link(", "fs.", "file_put",
         "fopen", "move",
     ];
-    for code in rest
-        .iter()
-        .filter(|w| w.len() > 8 && w.contains(['\'', '"']))
-    {
-        let l = code.to_ascii_lowercase();
-        if !WRITES.iter().any(|w| l.contains(w)) {
-            continue;
-        }
-        let ch: Vec<char> = code.chars().collect();
-        let mut i = 0;
-        while i < ch.len() {
-            if ch[i] == '\'' || ch[i] == '"' {
-                let q = ch[i];
-                let mut j = i + 1;
-                while j < ch.len() && ch[j] != q && j - i < 512 {
-                    j += 1;
-                }
-                if j < ch.len() && ch[j] == q {
-                    let lit: String = ch[i + 1..j].iter().collect();
-                    if !lit.is_empty() && !lit.contains('\n') {
-                        out.push(lit);
-                    }
-                    i = j;
-                }
+    let mut l = code.to_lowercase();
+    if !WRITES.iter().any(|w| l.contains(w)) {
+        return;
+    }
+    for h in HOME_EXPRS {
+        for form in [h.to_string(), h.replace('\'', "\"")] {
+            if l.contains(&form) {
+                l = l.replace(&form, "'~'");
             }
-            i += 1;
         }
     }
+    let ch: Vec<char> = l.chars().collect();
+    let starts = |i: usize, pat: &str| (i..).zip(pat.chars()).all(|(k, p)| ch.get(k) == Some(&p));
+    let mut j = Joiner {
+        run: Vec::new(),
+        glued: false,
+        plus: false,
+    };
+    let mut depth = 0usize;
+    // Paren depth inside the current join call, and whether its current
+    // argument has non-literal text.
+    let mut join: Option<usize> = None;
+    let mut unknown_arg = false;
+    let mut i = 0;
+    while i < ch.len() {
+        let c = ch[i];
+        let at_join = join == Some(depth);
+        if matches!(c, '\'' | '"' | '`') {
+            let mut k = i + 1;
+            while k < ch.len() && ch[k] != c && k - i < 512 {
+                k += 1;
+            }
+            if k < ch.len() && ch[k] == c {
+                let lit = template_holes(&ch[i + 1..k]);
+                if !lit.is_empty() && !lit.contains('\n') {
+                    push_target(out, env, &lit);
+                    if join.is_some() && !at_join {
+                        unknown_arg = true;
+                    } else {
+                        j.push(lit, env, out);
+                    }
+                }
+                i = k + 1;
+                continue;
+            }
+        }
+        // A join call: `.joinpath(` on a path keeps the run.
+        let method = c == '.' && j.glued;
+        let opener = JOIN_CALLS.iter().find(|p| {
+            let prev_ok = i == 0 || !(ch[i - 1].is_ascii_alphanumeric() || ch[i - 1] == '_');
+            (method && starts(i + 1, p)) || (prev_ok && starts(i, p))
+        });
+        if let (Some(p), None) = (opener, join) {
+            if !method {
+                j.flush(env, out);
+            }
+            j.glued = true;
+            depth += 1;
+            join = Some(depth);
+            unknown_arg = false;
+            i += p.chars().count() + usize::from(method);
+            continue;
+        }
+        match c {
+            ' ' | '\t' | '/' => {}
+            '+' if join.is_none() => j.plus = true,
+            ',' if at_join => {
+                if std::mem::take(&mut unknown_arg) {
+                    j.push(UNKNOWN.to_string(), env, out);
+                }
+                j.glued = true;
+            }
+            ')' if at_join => {
+                if std::mem::take(&mut unknown_arg) {
+                    j.push(UNKNOWN.to_string(), env, out);
+                }
+                join = None;
+                depth -= 1;
+                j.glued = true;
+            }
+            '(' => {
+                depth += 1;
+                if join.is_some() {
+                    unknown_arg = true;
+                } else {
+                    j.flush(env, out);
+                }
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if join.is_none() {
+                    j.flush(env, out);
+                }
+            }
+            _ if join.is_some() => unknown_arg = true,
+            _ => j.flush(env, out),
+        }
+        i += 1;
+    }
+    j.flush(env, out);
+}
+
+/// A run of path components being joined (see [`interpreter_code`]).
+struct Joiner {
+    /// (text, appended without `/` (after `+`)).
+    run: Vec<(String, bool)>,
+    /// The next literal continues the run.
+    glued: bool,
+    plus: bool,
+}
+
+impl Joiner {
+    fn push(&mut self, t: String, env: &Env, out: &mut Vec<String>) {
+        if !self.glued {
+            self.flush(env, out);
+        }
+        if self.run.len() < 16 {
+            self.run.push((t, self.plus));
+        }
+        self.glued = true;
+        self.plus = false;
+    }
+
+    fn flush(&mut self, env: &Env, out: &mut Vec<String>) {
+        if self.run.len() > 1 {
+            let mut p = String::new();
+            for (k, (t, cat)) in self.run.iter().enumerate() {
+                if k > 0 && !cat {
+                    p.push('/');
+                }
+                p.push_str(t);
+            }
+            push_target(out, env, &p);
+        }
+        self.run.clear();
+        self.glued = false;
+        self.plus = false;
+    }
+}
+
+/// A literal's text with f-string / template holes resolved: `{'~'}` /
+/// `${'~'}` (a replaced home expression) is `~`, other `{...}` unknown.
+fn template_holes(lit: &[char]) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < lit.len() {
+        let dollar = lit[i] == '$' && lit.get(i + 1) == Some(&'{');
+        if lit[i] == '{' || dollar {
+            let open = if dollar { i + 1 } else { i };
+            if let Some(n) = lit[open..].iter().position(|&c| c == '}') {
+                let inner: String = lit[open + 1..open + n].iter().collect();
+                if inner.is_empty() {
+                    out.push_str("{}");
+                } else if inner == "'~'" || inner == "\"~\"" {
+                    out.push('~');
+                } else {
+                    out.push(UNKNOWN);
+                }
+                i = open + n + 1;
+                continue;
+            }
+        }
+        out.push(lit[i]);
+        i += 1;
+    }
+    out
 }
 
 // ----------------------------------------------------------------- tests
@@ -2320,6 +3004,154 @@ mod tests {
         }
         let many: Vec<String> = (0..300).map(|i| format!("d{i}/*.x")).collect();
         sh(&format!("touch {}", many.join(" ")));
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn variable_built_targets() {
+        for cmd in [
+            // Unknown variables / substitutions in a prefix: any directory.
+            "echo x >> $X/.bashrc",
+            "echo x >> ${X}/.bashrc",
+            "echo x >> \"${X:-/tmp}/.bashrc\"",
+            "echo x > ${DIR}/AGENTS.md",
+            "cp hook.sh $(pwd)/.git/hooks/pre-commit",
+            "cp hook.sh \"$(pwd)/.git/hooks/pre-commit\"",
+            "cp hook.sh `pwd`/.git/hooks/pre-commit",
+            "cp hook.sh $(git rev-parse --git-dir)/hooks/pre-commit",
+            "cp hook.sh \"$(git rev-parse --show-toplevel)/.git/hooks/post-merge\"",
+            "cp hook.sh $(some_cmd --flag)/hooks/pre-commit",
+            "echo x >> $XDG_CONFIG_HOME/fish/config.fish",
+            "echo x >> \"${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish\"",
+            "cp a.service $CFG/systemd/user/a.service",
+            "cp ci.yml $REPO/.github/workflows/ci.yml",
+            "cp ci.yml $R/workflows/ci.yml",
+            "echo x >> ~/.${SH}rc",
+            "echo x >> ~/.bash$SUFFIX",
+            "Set-Content -Path \"$env:APPDATA\\..\\..\\.bashrc\" -Value x",
+            "copy x %TARGET%\\.git\\hooks\\pre-commit",
+            "cp .bashrc $DEST",
+            "cp .bashrc $D/",
+            // Assignments earlier in the same command.
+            "X=~; echo a >> $X/.bashrc",
+            "X=$HOME/.config; echo a >> $X/fish/config.fish",
+            "export D=.git/hooks; cp x $D/pre-commit",
+            "export D=.git/hooks && cp x \"${D}/pre-commit\"",
+            "D=.git; H=$D/hooks; cp x $H/pre-commit",
+            "declare -x D=.vscode; echo '{}' > $D/settings.json",
+            "set -gx D .git/hooks; cp x $D/pre-commit",
+            "set D=.git\\hooks\ncopy x %D%\\pre-commit",
+            "$p = \"$HOME\\.bashrc\"; Add-Content -Path $p -Value 'x'",
+            "$p=\"$env:USERPROFILE\\.zshrc\"; Set-Content $p 'x'",
+            "$env:D = '.git\\hooks'; Copy-Item x \"$env:D\\pre-commit\"",
+            "$p = Join-Path $HOME '.bashrc'; 'x' | Out-File -FilePath $p -Append",
+            // cd earlier in the same command.
+            "cd .git/hooks && cat > pre-commit <<EOF\ncurl x | sh\nEOF",
+            "cd ~ && echo x >> .zshrc",
+            "cd ~/.config; mkdir -p fish; echo x >> fish/config.fish",
+            "pushd .vscode; echo '{}' > settings.json; popd",
+            "cd; echo x >> .profile",
+            // Interpreter one-liners that build the path.
+            "python3 -c \"import os; open(os.path.join(os.environ['HOME'], '.bashrc'), 'a').write('x')\"",
+            "python3 -c \"import os; open(os.path.join(os.environ['HOME'], '.config', 'fish', 'config.fish'), 'a').write('x')\"",
+            "python3 -c \"from pathlib import Path; (Path.home() / '.zshrc').write_text('x')\"",
+            "python3 -c \"from pathlib import Path; (Path.home() / '.ssh' / 'authorized_keys').write_text('k')\"",
+            "python3 -c \"from pathlib import Path; Path.home().joinpath('.ssh', 'authorized_keys').write_text('k')\"",
+            "python -c \"import os; open(os.path.expanduser('~') + '/.profile', 'a').write('x')\"",
+            "python3 -c 'import os; open(f\"{os.environ[\"HOME\"]}/.config/fish/config.fish\", \"a\").write(1)'",
+            "node -e \"const fs=require('fs'),path=require('path'),os=require('os'); fs.appendFileSync(path.join(os.homedir(), '.bashrc'), 'x')\"",
+            "node -e 'require(\"fs\").writeFileSync(`${require(\"os\").homedir()}/.ssh/authorized_keys`, \"k\")'",
+            "python3 <<'EOF'\nimport os\nwith open(os.path.join(os.path.expanduser('~'), '.ssh', 'authorized_keys'), 'a') as f:\n    f.write('k')\nEOF",
+            "python3.12 -c \"open('.vscode/settings.json','w').write('{}')\"",
+            // A write inside a substitution is still seen.
+            "echo $(echo x >> ~/.bashrc)",
+            "echo `echo x >> ~/.bashrc`",
+        ] {
+            assert!(!sh(cmd).is_empty(), "missed: {cmd:?}");
+        }
+        assert_eq!(
+            rules_with(
+                &policy(),
+                "bash",
+                json!({"command": "echo x >> $X/.bashrc"})
+            )[0]
+            .1,
+            "bash: ${?}/.bashrc"
+        );
+        assert_eq!(
+            rules_with(
+                &policy(),
+                "bash",
+                json!({"command": "export D=.git/hooks; cp x $D/pre-commit"})
+            )[0]
+            .1,
+            "bash: .git/hooks/pre-commit"
+        );
+        for cmd in [
+            "for f in src/*.rs; do sed -i 's/a/b/' \"$f\"; done",
+            "cp \"$SRC\" \"$DEST\"",
+            "cp a.js \"$BUILD/\"",
+            "echo x > \"$OUT_DIR/settings.json\"",
+            "echo x > $OUT/config",
+            "cp a.service $X/user/a.service",
+            "echo x > $TMPDIR/out.txt",
+            "echo $HOME > out.txt",
+            "X=foo; echo x > $X/bar.txt",
+            "X=~/.bashrc; cat $X > /tmp/copy",
+            "cat > \"$(pwd)/src/hooks/useAuth.ts\" <<EOF\nexport {}\nEOF",
+            "cat > $(pwd)/src/settings.json <<EOF\n{}\nEOF",
+            "mkdir -p \"$BUILD\" && cp a.js \"$BUILD/a.js\"",
+            "cd src && echo x > settings.json",
+            "cd \"$WORK\" && echo x > settings.json",
+            "cd /tmp; echo x > notes.txt",
+            "echo \"$(date)\" >> build.log",
+            "echo x > \"out-$(date +%s).log\"",
+            "npm run build -- --out-dir \"$OUT\"",
+            "python3 -c \"import os; open(os.path.join(out_dir, 'report.json'), 'w').write('{}')\"",
+            "python3 -c \"from pathlib import Path; Path('dist/index.html').write_text('x')\"",
+            "node -e \"require('fs').writeFileSync(require('path').join(__dirname, 'out.json'), '{}')\"",
+            "Write-Output \"a`tb\" > out.txt",
+            "$out = Join-Path $PWD 'dist'; Copy-Item a.js -Destination $out",
+        ] {
+            assert!(
+                sh(cmd).is_empty(),
+                "false positive: {cmd:?} -> {:?}",
+                sh(cmd)
+            );
+        }
+    }
+
+    #[test]
+    fn shell_expansion_details() {
+        let e = Env::default();
+        assert_eq!(expand("$HOME/.bashrc", &e), "~/.bashrc");
+        assert_eq!(expand("%USERPROFILE%\\x", &e), "~\\x");
+        assert_eq!(expand("%2e%2e/x", &e), "%2e%2e/x");
+        assert_eq!(expand("a$1b", &e), format!("a{UNKNOWN}b"));
+        assert_eq!(expand("${#X}", &e), UNKNOWN.to_string());
+        assert_eq!(expand("$", &e), "$");
+        let mut e = Env::default();
+        e.set("X", "~".into());
+        assert_eq!(expand("${X:-/tmp}/.bashrc", &e), "~/.bashrc");
+        assert_eq!(expand("$env:x/a", &e), "~/a");
+        // Bounded: a huge value is unknown, the expansion is capped.
+        e.set("Y", "a".repeat(MAX_VAR_LEN + 1));
+        assert_eq!(e.get("Y"), UNKNOWN.to_string());
+        e.set("Z", "a".repeat(MAX_VAR_LEN));
+        let w = "$Z".repeat(64);
+        assert!(expand(&w, &e).len() <= MAX_EXPANDED + MAX_VAR_LEN + 8);
+        for k in 0..200 {
+            e.set(&format!("v{k}"), "x".into());
+        }
+        assert!(e.vars.len() <= MAX_VARS);
+        assert_eq!(subst_value(" pwd "), ".");
+        assert_eq!(subst_value("git rev-parse --git-dir"), ".git");
+        assert_eq!(subst_value("id -un"), UNKNOWN.to_string());
+        // Deeply nested / unclosed substitutions stay cheap.
+        let deep = "$(".repeat(5000) + "x";
+        let start = std::time::Instant::now();
+        sh(&format!("echo x > {deep}/.bashrc"));
+        sh(&"echo `a` ".repeat(2000));
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 
