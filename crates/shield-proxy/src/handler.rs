@@ -1583,14 +1583,25 @@ fn sanitized_client_error(status: u16, code: Option<&str>) -> ApiError {
 }
 
 /// D81: an upstream that echoes `x-request-id` must echo ours (a mismatch
-/// means a cross-wired or spoofed response).
-fn check_request_id(resp: &reqwest::Response, request_id: Uuid) -> Result<(), ApiError> {
-    match resp.headers().get("x-request-id") {
-        Some(v) if v.as_bytes() != request_id.to_string().as_bytes() => {
-            tracing::warn!(%request_id, "upstream x-request-id mismatch");
+/// means a cross-wired or spoofed response). With `require`
+/// (`upstream.require_request_id_echo`) a response without the header
+/// fails the same way (502, before the status check, on every forwarded
+/// path, streaming or not).
+fn check_request_id(headers: &HeaderMap, request_id: Uuid, require: bool) -> Result<(), ApiError> {
+    match headers.get("x-request-id") {
+        Some(v) => {
+            let mut buf = Uuid::encode_buffer();
+            if v.as_bytes() != request_id.hyphenated().encode_lower(&mut buf).as_bytes() {
+                tracing::warn!(%request_id, "upstream x-request-id mismatch");
+                return Err(ApiError::upstream(StatusCode::BAD_GATEWAY));
+            }
+            Ok(())
+        }
+        None if require => {
+            tracing::warn!(%request_id, "upstream x-request-id missing (require_request_id_echo)");
             Err(ApiError::upstream(StatusCode::BAD_GATEWAY))
         }
-        _ => Ok(()),
+        None => Ok(()),
     }
 }
 
@@ -1631,7 +1642,11 @@ async fn forward_models(
         .send()
         .await
         .map_err(|e| map_send_error(&e))?;
-    check_request_id(&resp, request_id)?;
+    check_request_id(
+        resp.headers(),
+        request_id,
+        state.config().upstream.require_request_id_echo,
+    )?;
     if !resp.status().is_success() {
         return Err(upstream_error(resp).await);
     }
@@ -1688,7 +1703,11 @@ async fn forward_generation(
             return Err(map_send_error(&e));
         }
     };
-    if let Err(e) = check_request_id(&resp, ctx.request_id) {
+    if let Err(e) = check_request_id(
+        resp.headers(),
+        ctx.request_id,
+        state.config().upstream.require_request_id_echo,
+    ) {
         release(&mut held);
         return Err(e);
     }
@@ -1790,6 +1809,27 @@ mod tests {
 
     const S: Duration = Duration::from_secs(1);
     const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn request_id_echo() {
+        let id = Uuid::now_v7();
+        let with = |v: &str| {
+            let mut m = HeaderMap::new();
+            m.insert("x-request-id", HeaderValue::from_str(v).unwrap());
+            m
+        };
+        let ours = with(&id.to_string());
+        let other = with(&Uuid::now_v7().to_string());
+        let upper = with(&id.to_string().to_uppercase());
+        for require in [false, true] {
+            assert!(check_request_id(&ours, id, require).is_ok());
+            assert!(check_request_id(&other, id, require).is_err());
+            assert!(check_request_id(&upper, id, require).is_err());
+        }
+        assert!(check_request_id(&HeaderMap::new(), id, false).is_ok());
+        let e = check_request_id(&HeaderMap::new(), id, true).unwrap_err();
+        assert_eq!(e.status, StatusCode::BAD_GATEWAY);
+    }
 
     #[test]
     fn upgrade_requests_detected() {

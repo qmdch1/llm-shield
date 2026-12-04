@@ -693,3 +693,212 @@ async fn h2_upgrade_headers_are_malformed() {
     assert_eq!(s.mock.hits(), 1);
     assert!(rule_events(&s.sink, "protocol_upgrade").is_empty());
 }
+
+// ---------------------------------------------------------------- 5. upstream request id
+
+/// What the echo upstream puts in `x-request-id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Echo {
+    /// The id Shield sent.
+    Ours,
+    /// Somebody else's id.
+    Other,
+    /// No header (Ollama, llama.cpp).
+    Missing,
+}
+
+type EchoMode = Arc<std::sync::Mutex<Echo>>;
+
+fn with_echo(
+    mode: &EchoMode,
+    req: &axum::http::HeaderMap,
+    mut resp: axum::response::Response,
+) -> axum::response::Response {
+    let id = match *mode.lock().unwrap() {
+        Echo::Ours => req.get("x-request-id").cloned(),
+        Echo::Other => Some(axum::http::HeaderValue::from_static(
+            "00000000-0000-7000-8000-000000000000",
+        )),
+        Echo::Missing => None,
+    };
+    if let Some(id) = id {
+        resp.headers_mut().insert("x-request-id", id);
+    }
+    resp
+}
+
+/// A minimal upstream (chat, streaming or not, and models) whose
+/// `x-request-id` behaviour is switched through the returned handle.
+async fn echo_upstream() -> (SocketAddr, EchoMode, Arc<std::sync::atomic::AtomicUsize>) {
+    use axum::extract::State;
+    use axum::response::IntoResponse;
+    use serde_json::{json, Value};
+    type St = (EchoMode, Arc<std::sync::atomic::AtomicUsize>);
+
+    async fn chat(
+        State((mode, hits)): State<St>,
+        headers: axum::http::HeaderMap,
+        body: Bytes,
+    ) -> axum::response::Response {
+        hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let resp = if body["stream"] == json!(true) {
+            let chunk = |delta: Value, finish: Value| {
+                json!({"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"m",
+                       "choices":[{"index":0,"delta":delta,"logprobs":null,"finish_reason":finish}]})
+            };
+            let sse = format!(
+                "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                chunk(json!({"role":"assistant"}), Value::Null),
+                chunk(json!({"content":"Hello"}), Value::Null),
+                chunk(json!({}), json!("stop")),
+            );
+            ([("content-type", "text/event-stream")], sse).into_response()
+        } else {
+            axum::Json(json!({
+                "id":"chatcmpl-1","object":"chat.completion","created":1,"model":"m",
+                "choices":[{"index":0,"message":{"role":"assistant","content":"Hello"},
+                            "logprobs":null,"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+            }))
+            .into_response()
+        };
+        with_echo(&mode, &headers, resp)
+    }
+
+    async fn models(
+        State((mode, hits)): State<St>,
+        headers: axum::http::HeaderMap,
+    ) -> axum::response::Response {
+        hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let resp = axum::Json(json!({"object":"list","data":[{"id":"m","object":"model"}]}))
+            .into_response();
+        with_echo(&mode, &headers, resp)
+    }
+
+    let mode: EchoMode = Arc::new(std::sync::Mutex::new(Echo::Ours));
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let app = axum::Router::new()
+        .route("/v1/chat/completions", axum::routing::post(chat))
+        .route("/v1/models", axum::routing::get(models))
+        .with_state((mode.clone(), hits.clone()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (addr, mode, hits)
+}
+
+/// Shield (router only) over the echo upstream, with or without
+/// `upstream.require_request_id_echo`.
+async fn echo_app(
+    require: Option<bool>,
+) -> (
+    AppState,
+    EchoMode,
+    Arc<std::sync::atomic::AtomicUsize>,
+    MemorySink,
+) {
+    let (up, mode, hits) = echo_upstream().await;
+    let mut y = yaml(up, "", "");
+    if let Some(r) = require {
+        y = y.replace(
+            "upstream:\n",
+            &format!("upstream:\n  require_request_id_echo: {r}\n"),
+        );
+    }
+    let config = Arc::new(Config::from_yaml_str_with(&y, |_| None).expect("config"));
+    assert_eq!(
+        config.upstream.require_request_id_echo,
+        require.unwrap_or(false)
+    );
+    let sink = MemorySink::new();
+    let state = AppState::new(config, Registry::new().with_sink(Arc::new(sink.clone()))).unwrap();
+    (state, mode, hits, sink)
+}
+
+/// Sends `POST /v1/chat/completions` (or `GET /v1/models` when `stream`
+/// is `None`) through the router; returns status, body and the
+/// `x-request-id` Shield answered with.
+async fn send_echo(state: &AppState, stream: Option<bool>) -> (StatusCode, String, String) {
+    let req = match stream {
+        Some(stream) => Request::post("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {CLIENT_KEY}"))
+            .body(Body::from(chat_body("hi", stream).to_string())),
+        None => Request::get("/v1/models")
+            .header("authorization", format!("Bearer {CLIENT_KEY}"))
+            .body(Body::empty()),
+    };
+    let mut req = req.unwrap();
+    req.extensions_mut().insert(ConnInfo {
+        peer: "127.0.0.1:40000".parse().unwrap(),
+        tls: false,
+    });
+    let resp = state.router().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let rid = resp.headers()["x-request-id"].to_str().unwrap().to_string();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, String::from_utf8_lossy(&body).into_owned(), rid)
+}
+
+/// `require_request_id_echo: true`: a missing echo fails like a mismatch
+/// (502 `upstream_error`, no output forwarded), streaming or not and on
+/// `/v1/models`; a correct echo passes.
+#[tokio::test]
+async fn required_request_id_echo_missing_or_mismatched_is_502() {
+    let (state, mode, hits, sink) = echo_app(Some(true)).await;
+    let paths = [Some(false), Some(true), None];
+    for echo in [Echo::Missing, Echo::Other] {
+        *mode.lock().unwrap() = echo;
+        for stream in paths {
+            let before = hits.load(std::sync::atomic::Ordering::SeqCst);
+            let (status, body, _) = send_echo(&state, stream).await;
+            assert_eq!(status, 502, "{echo:?} stream={stream:?}: {body}");
+            assert!(body.contains("upstream_error"), "{body}");
+            assert!(!body.contains("Hello"), "{body}");
+            assert_eq!(
+                hits.load(std::sync::atomic::Ordering::SeqCst),
+                before + 1,
+                "upstream was asked"
+            );
+        }
+    }
+    *mode.lock().unwrap() = Echo::Ours;
+    for stream in paths {
+        let (status, body, _) = send_echo(&state, stream).await;
+        assert_eq!(status, 200, "stream={stream:?}: {body}");
+    }
+    let (_, body, _) = send_echo(&state, Some(true)).await;
+    assert!(body.contains("Hello") && body.contains("[DONE]"), "{body}");
+    // Like a mismatch: an upstream failure (logged), not a transport event.
+    assert!(sink
+        .events()
+        .iter()
+        .all(|e| e.stage != shield_core::Stage::Transport));
+}
+
+/// Default (`false`, unset or explicit): a missing echo is accepted
+/// (Ollama, llama.cpp); a mismatch is still a 502.
+#[tokio::test]
+async fn request_id_echo_default_off_accepts_missing() {
+    for require in [None, Some(false)] {
+        let (state, mode, _hits, _sink) = echo_app(require).await;
+        let paths = [Some(false), Some(true), None];
+        *mode.lock().unwrap() = Echo::Missing;
+        for stream in paths {
+            let (status, body, rid) = send_echo(&state, stream).await;
+            assert_eq!(status, 200, "{require:?} stream={stream:?}: {body}");
+            assert!(!rid.is_empty());
+        }
+        *mode.lock().unwrap() = Echo::Other;
+        for stream in paths {
+            let (status, body, _) = send_echo(&state, stream).await;
+            assert_eq!(status, 502, "{require:?} stream={stream:?}: {body}");
+            assert!(body.contains("upstream_error"), "{body}");
+        }
+    }
+}
