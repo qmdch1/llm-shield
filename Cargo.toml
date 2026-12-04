@@ -67,7 +67,7 @@ serde_yaml = { package = "serde_norway", version = "0.9.42" }
 governor = "0.10"
 dashmap = "6"
 subtle = "2.6"
-sha2 = "0.10"
+sha2 = "0.11"
 hmac = "0.12"
 hex = "0.4"
 uuid = { version = "1.10", features = ["v7", "serde", "fast-rng"] }
