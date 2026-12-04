@@ -409,3 +409,150 @@ async fn dual_stack_listener_applies_ipv4_lists() {
     let ev = &rule_events(&sink, "ip_denied")[0];
     assert_eq!(ev.source.peer_ip.to_string(), "127.0.0.1");
 }
+
+// ---------------------------------------------------------------- 3. HTTP/2 Rapid Reset
+
+const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+const FRAME_HEADERS: u8 = 0x1;
+const FRAME_RST_STREAM: u8 = 0x3;
+const FRAME_SETTINGS: u8 = 0x4;
+const FRAME_GOAWAY: u8 = 0x7;
+const ENHANCE_YOUR_CALM: u32 = 0xb;
+
+fn h2_frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+    let len = payload.len() as u32;
+    let mut f = vec![(len >> 16) as u8, (len >> 8) as u8, len as u8, kind, flags];
+    f.extend_from_slice(&stream.to_be_bytes());
+    f.extend_from_slice(payload);
+    f
+}
+
+/// HEADERS (END_STREAM | END_HEADERS) for `GET /healthz`. HPACK: static
+/// `:method GET` (2), `:scheme http` (6), literal `:path` (name index 4).
+fn h2_get_healthz(stream: u32) -> Vec<u8> {
+    let mut block = vec![0x82, 0x86, 0x04, 8];
+    block.extend_from_slice(b"/healthz");
+    h2_frame(FRAME_HEADERS, 0x5, stream, &block)
+}
+
+/// Client preface + empty SETTINGS, then `streams` GET requests (each
+/// followed by RST_STREAM(CANCEL) when `reset`), all in one write.
+fn h2_burst(streams: u32, reset: bool) -> Vec<u8> {
+    let mut out = H2_PREFACE.to_vec();
+    out.extend(h2_frame(FRAME_SETTINGS, 0, 0, &[]));
+    for i in 0..streams {
+        let id = 2 * i + 1;
+        out.extend(h2_get_healthz(id));
+        if reset {
+            out.extend(h2_frame(FRAME_RST_STREAM, 0, id, &8u32.to_be_bytes()));
+        }
+    }
+    out
+}
+
+/// Error code of the first GOAWAY frame in a server byte stream.
+fn goaway_code(bytes: &[u8]) -> Option<u32> {
+    let mut i = 0;
+    while i + 9 <= bytes.len() {
+        let len = (usize::from(bytes[i]) << 16)
+            | (usize::from(bytes[i + 1]) << 8)
+            | usize::from(bytes[i + 2]);
+        let kind = bytes[i + 3];
+        let payload = bytes.get(i + 9..i + 9 + len)?;
+        if kind == FRAME_GOAWAY && payload.len() >= 8 {
+            return Some(u32::from_be_bytes(payload[4..8].try_into().unwrap()));
+        }
+        i += 9 + len;
+    }
+    None
+}
+
+async fn read_all(c: &mut TcpStream, wait: Duration) -> (Vec<u8>, bool) {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        match tokio::time::timeout_at(deadline, c.read(&mut buf)).await {
+            Err(_) => return (out, false),
+            Ok(Ok(0)) | Ok(Err(_)) => return (out, true),
+            Ok(Ok(n)) => out.extend_from_slice(&buf[..n]),
+        }
+    }
+}
+
+/// More streams per second than `http2_max_streams_per_sec` on one
+/// connection: dropped, `h2_stream_flood` event, block-list violation.
+#[tokio::test]
+async fn h2_stream_flood_drops_connection_and_strikes_peer() {
+    let bl = Arc::new(TestBlockList::default());
+    let s = start(
+        inbound("  http: { allow_h2c: true, http2_max_streams_per_sec: 5 }\n"),
+        {
+            let bl = bl.clone();
+            |r| r.with_blocklist(bl)
+        },
+    )
+    .await;
+    let mut c = TcpStream::connect(addr(&s)).await.unwrap();
+    c.write_all(&h2_burst(20, false)).await.unwrap();
+    let (_, closed) = read_all(&mut c, Duration::from_secs(3)).await;
+    assert!(closed, "flooding connection must be dropped");
+    let evs = s
+        .events_where(|e| e.findings.iter().any(|f| f.rule_id == "h2_stream_flood"))
+        .await;
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].source.peer_ip.to_string(), "127.0.0.1");
+    assert_eq!(evs[0].severity, shield_core::Severity::High);
+    let v = bl.violations.lock().unwrap().clone();
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(v[0].stage, shield_core::Stage::Transport);
+    assert_eq!(v[0].findings[0].rule_id, "h2_stream_flood");
+    assert!(v[0].enforced);
+
+    // Under the limit the same burst is served and the connection stays.
+    let s = start(
+        inbound("  http: { allow_h2c: true, http2_max_streams_per_sec: 50 }\n"),
+        |r| r,
+    )
+    .await;
+    let mut c = TcpStream::connect(addr(&s)).await.unwrap();
+    c.write_all(&h2_burst(20, false)).await.unwrap();
+    let (bytes, closed) = read_all(&mut c, Duration::from_millis(500)).await;
+    assert!(!closed);
+    assert_eq!(goaway_code(&bytes), None);
+    assert!(rule_events(&s.sink, "h2_stream_flood").is_empty());
+}
+
+/// Rapid Reset: streams reset before they are accepted count against
+/// `http2_max_pending_accept_reset_streams` (GOAWAY ENHANCE_YOUR_CALM).
+#[tokio::test]
+async fn h2_rapid_reset_hits_pending_accept_limit() {
+    let s = start(
+        inbound(
+            "  http: { allow_h2c: true, http2_max_streams_per_sec: 0, \
+             http2_max_pending_accept_reset_streams: 2 }\n",
+        ),
+        |r| r,
+    )
+    .await;
+    let mut c = TcpStream::connect(addr(&s)).await.unwrap();
+    c.write_all(&h2_burst(30, true)).await.unwrap();
+    let (bytes, closed) = read_all(&mut c, Duration::from_secs(3)).await;
+    assert!(closed);
+    assert_eq!(goaway_code(&bytes), Some(ENHANCE_YOUR_CALM));
+
+    // With a high limit the same resets are tolerated.
+    let s = start(
+        inbound(
+            "  http: { allow_h2c: true, http2_max_streams_per_sec: 0, \
+             http2_max_pending_accept_reset_streams: 1000 }\n",
+        ),
+        |r| r,
+    )
+    .await;
+    let mut c = TcpStream::connect(addr(&s)).await.unwrap();
+    c.write_all(&h2_burst(30, true)).await.unwrap();
+    let (bytes, closed) = read_all(&mut c, Duration::from_millis(500)).await;
+    assert!(!closed);
+    assert_eq!(goaway_code(&bytes), None);
+}

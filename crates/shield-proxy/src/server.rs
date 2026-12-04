@@ -22,26 +22,38 @@
 //! - `max_connection_age_s`: a connection older than this is closed
 //!   gracefully; in-flight requests finish first.
 //!
+//! HTTP/2 Rapid Reset (CVE-2023-44487, D7): hyper's limits on streams the
+//! client resets before they are accepted
+//! (`http2_max_pending_accept_reset_streams`) and on streams Shield resets
+//! for protocol errors (`http2_max_local_error_reset_streams`) end the
+//! connection with GOAWAY. On top of that, a connection that opens more
+//! than `http2_max_streams_per_sec` streams within a second is dropped, an
+//! `h2_stream_flood` event is emitted and the peer gets a block-list
+//! violation. The rate is checked in fixed windows: a burst can reach up
+//! to twice the limit before it is caught.
+//!
 //! Peer addresses are canonical: a dual-stack listener's `::ffff:a.b.c.d`
 //! is handled as `a.b.c.d` by every list and counter.
 //!
 //! Per request the connection only touches two atomic counters (streams
-//! opened, streams open); timers and checks are per connection.
+//! opened, streams open) and compares the first with the rate window;
+//! timers and the rest of the checks are per connection.
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
+use axum::response::IntoResponse;
 use hyper::body::{Frame, Incoming, SizeHint};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, Notify, Semaphore};
 use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
@@ -83,7 +95,9 @@ pub async fn serve(
         .keep_alive_interval(Some(Duration::from_secs(30)))
         .keep_alive_timeout(Duration::from_secs(
             limits.http2_keep_alive_timeout_s.max(1),
-        ));
+        ))
+        .max_pending_accept_reset_streams(limits.http2_max_pending_accept_reset_streams)
+        .max_local_error_reset_streams(limits.http2_max_local_error_reset_streams);
     if tls.is_none() && !limits.allow_h2c {
         builder = builder.http1_only();
     }
@@ -98,6 +112,7 @@ pub async fn serve(
             .then(|| Duration::from_secs(limits.http2_idle_timeout_s)),
         max_age: (limits.max_connection_age_s > 0)
             .then(|| Duration::from_secs(limits.max_connection_age_s)),
+        max_streams_per_sec: u64::from(limits.http2_max_streams_per_sec),
     };
     // Global open-connection cap (D4); `0` = none.
     let slots =
@@ -182,6 +197,7 @@ pub async fn serve(
             limits: conn_limits,
             stop: stop_rx.clone(),
             accepted: Instant::now(),
+            state: state.clone(),
         };
         tokio::spawn(async move {
             let _slot = slot;
@@ -217,23 +233,78 @@ struct ConnLimits {
     idle: Option<Duration>,
     /// Close gracefully at this age.
     max_age: Option<Duration>,
+    /// HTTP/2 streams per connection per second (`0` = no limit).
+    max_streams_per_sec: u64,
 }
 
 /// Stream counters of one connection, shared with its request service.
-#[derive(Default)]
 struct ConnStats {
     /// Requests (HTTP/2 streams) received so far.
     opened: AtomicU64,
     /// Requests whose response has not been fully sent (or reset) yet.
     active: AtomicUsize,
+    /// HTTP/2 streams allowed per rate window (`0` = no limit).
+    max_per_window: u64,
+    /// `opened` when the current rate window started.
+    window_base: AtomicU64,
+    /// Start of the current rate window (touched only when the count in
+    /// the window exceeds the limit).
+    window_start: std::sync::Mutex<Instant>,
+    /// Set once the stream rate was exceeded; wakes the connection task.
+    flooded: AtomicBool,
+    flood: Notify,
 }
 
+/// Length of the HTTP/2 stream-rate window.
+const STREAM_WINDOW: Duration = Duration::from_secs(1);
+
 impl ConnStats {
-    /// Counts a new stream; it stays open until the guard is dropped.
-    fn open(self: &Arc<Self>) -> StreamGuard {
-        self.opened.fetch_add(1, Ordering::Relaxed);
+    fn new(max_streams_per_sec: u64) -> Self {
+        Self {
+            opened: AtomicU64::new(0),
+            active: AtomicUsize::new(0),
+            max_per_window: max_streams_per_sec,
+            window_base: AtomicU64::new(0),
+            window_start: std::sync::Mutex::new(Instant::now()),
+            flooded: AtomicBool::new(false),
+            flood: Notify::new(),
+        }
+    }
+
+    /// Counts a new stream; it stays open until the guard is dropped. The
+    /// flag is true when the HTTP/2 stream rate is exceeded (the stream is
+    /// refused and the connection dropped).
+    fn open(self: &Arc<Self>, h2: bool) -> (StreamGuard, bool) {
+        let n = self.opened.fetch_add(1, Ordering::Relaxed) + 1;
         self.active.fetch_add(1, Ordering::Relaxed);
-        StreamGuard(self.clone())
+        let guard = StreamGuard(self.clone());
+        if !h2 || self.max_per_window == 0 {
+            return (guard, false);
+        }
+        if self.flooded.load(Ordering::Relaxed) {
+            return (guard, true);
+        }
+        let in_window = n.saturating_sub(self.window_base.load(Ordering::Relaxed));
+        if in_window > self.max_per_window && self.window_exceeded(n) {
+            self.flooded.store(true, Ordering::Relaxed);
+            self.flood.notify_one();
+            return (guard, true);
+        }
+        (guard, false)
+    }
+
+    /// More than the limit since the window started: true when that was
+    /// within one window, otherwise a new window starts at this stream.
+    #[cold]
+    fn window_exceeded(&self, n: u64) -> bool {
+        let now = Instant::now();
+        let mut start = self.window_start.lock().unwrap_or_else(|e| e.into_inner());
+        if now.duration_since(*start) < STREAM_WINDOW {
+            return true;
+        }
+        *start = now;
+        self.window_base.store(n - 1, Ordering::Relaxed);
+        false
     }
 }
 
@@ -279,6 +350,8 @@ enum End<E> {
     /// The connection future finished (client closed, error, or a
     /// graceful close completed).
     Closed(Result<(), E>),
+    /// HTTP/2 stream flood: dropped without waiting for in-flight streams.
+    Flood,
 }
 
 /// Idle detection: closes after [`IDLE_CHECKS`] consecutive checks that saw
@@ -325,6 +398,7 @@ async fn idle_tick(w: &mut Option<IdleWatch>) {
 
 /// Drives one connection: completes it, or starts a graceful close on
 /// server shutdown, idle timeout or max age (in-flight requests finish).
+/// A stream flood ends it at once (the connection is dropped).
 async fn drive<C, E>(
     conn: C,
     graceful: fn(Pin<&mut C>),
@@ -349,6 +423,7 @@ where
     loop {
         tokio::select! {
             res = conn.as_mut() => return End::Closed(res),
+            () = stats.flood.notified() => return End::Flood,
             _ = stop.changed(), if !closing => {
                 closing = true;
                 graceful(conn.as_mut());
@@ -377,6 +452,7 @@ struct Conn {
     limits: ConnLimits,
     stop: watch::Receiver<()>,
     accepted: Instant,
+    state: AppState,
 }
 
 impl Conn {
@@ -388,16 +464,25 @@ impl Conn {
             limits,
             stop,
             accepted,
+            state,
         } = self;
         let is_tls = tls.is_some();
-        let stats = Arc::new(ConnStats::default());
+        let stats = Arc::new(ConnStats::new(limits.max_streams_per_sec));
         let make_svc = |client_cert: Option<Arc<ClientCert>>| {
             let stats = stats.clone();
             hyper::service::service_fn(move |req: hyper::Request<Incoming>| {
                 let router = router.clone();
                 let client_cert = client_cert.clone();
-                let stream = stats.open();
+                let (stream, flood) = stats.open(req.version() == http::Version::HTTP_2);
                 async move {
+                    if flood {
+                        // The connection is being dropped; do no work.
+                        let resp = crate::error::ApiError::rate_limited(1).into_response();
+                        return Ok(resp.map(|inner| CountedBody {
+                            inner,
+                            _stream: stream,
+                        }));
+                    }
                     let mut req = req.map(Body::new);
                     req.extensions_mut().insert(ConnInfo { peer, tls: is_tls });
                     if let Some(c) = client_cert {
@@ -463,6 +548,15 @@ impl Conn {
         match end {
             End::Closed(Err(e)) => tracing::debug!(%peer, error = %e, "connection error"),
             End::Closed(Ok(())) => {}
+            End::Flood => {
+                spawn_connection_event(&state, peer.ip(), ConnEvent::H2StreamFlood, || {
+                    format!(
+                        "more than {} streams in {}s",
+                        limits.max_streams_per_sec,
+                        STREAM_WINDOW.as_secs()
+                    )
+                });
+            }
         }
     }
 }

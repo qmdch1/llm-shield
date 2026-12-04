@@ -61,9 +61,10 @@ const DETECTOR: &str = "shield.proxy";
 pub const HEALTH_PATH: &str = "/healthz";
 
 /// Listener-level rules (no request): global connection cap reached,
-/// per-IP connection cap reached (D4).
+/// per-IP connection cap reached (D4), HTTP/2 stream flood (D7).
 pub(crate) const RULE_MAX_CONNECTIONS: &str = "max_connections";
 pub(crate) const RULE_MAX_CONNECTIONS_PER_IP: &str = "max_connections_per_ip";
+pub(crate) const RULE_H2_STREAM_FLOOD: &str = "h2_stream_flood";
 /// Request body below `inbound.http.min_body_rate_bps` (slow POST, D5).
 pub(crate) const RULE_SLOW_BODY: &str = "body_rate_too_low";
 
@@ -86,6 +87,7 @@ const AGGREGATED_RULES: &[&str] = &[
     crate::origin::RULE_HOST,
     RULE_MAX_CONNECTIONS,
     RULE_MAX_CONNECTIONS_PER_IP,
+    RULE_H2_STREAM_FLOOD,
     RULE_SLOW_BODY,
 ];
 
@@ -99,6 +101,9 @@ pub(crate) enum ConnEvent {
     MaxConnections,
     /// `inbound.http.max_connections_per_ip` reached: connection dropped.
     MaxConnectionsPerIp,
+    /// More than `http2_max_streams_per_sec` streams on one connection:
+    /// connection dropped, block-list violation (D7, Rapid Reset).
+    H2StreamFlood,
 }
 
 impl ConnEvent {
@@ -117,6 +122,13 @@ impl ConnEvent {
                 Severity::Low,
                 "per-ip connection limit",
                 false,
+            ),
+            ConnEvent::H2StreamFlood => (
+                RULE_H2_STREAM_FLOOD,
+                Category::ResourceAbuse,
+                Severity::High,
+                "http/2 stream flood",
+                true,
             ),
         }
     }
