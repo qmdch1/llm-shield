@@ -158,6 +158,12 @@ pub struct AdminConfig {
     /// turns on mTLS. Same fields as the top-level `tls` section.
     #[serde(default)]
     pub tls: Option<TlsConfig>,
+    /// Extra Host names the admin API accepts (exact or `*.suffix`), e.g.
+    /// behind a named reverse proxy. IP literals, `localhost`, single-label
+    /// names and the machine's host name are always accepted; any other
+    /// DNS name is refused (DNS rebinding, D106).
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1175,7 +1181,7 @@ fn validate_origin_entry(o: &str) -> Result<(), String> {
 }
 
 /// A host name (or IP literal) or `*.suffix`, without a port.
-fn validate_host_entry(h: &str) -> Result<(), String> {
+pub(crate) fn validate_host_entry(h: &str) -> Result<(), String> {
     if h.parse::<std::net::IpAddr>().is_ok() {
         return Ok(());
     }

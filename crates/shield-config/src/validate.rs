@@ -181,6 +181,11 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
             ));
         }
     }
+    for h in &cfg.admin.allowed_hosts {
+        if let Err(err) = validate_host_entry(h) {
+            e.push(format!("admin.allowed_hosts entry {h:?}: {err}"));
+        }
+    }
     if let Some(tls) = cfg.admin.tls.as_ref().filter(|t| t.enabled) {
         if tls.cert.as_os_str().is_empty() || tls.key.as_os_str().is_empty() {
             e.push("admin.tls.cert and admin.tls.key are required when admin.tls.enabled".into());

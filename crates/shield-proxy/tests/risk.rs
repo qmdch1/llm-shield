@@ -7,11 +7,11 @@ use common::*;
 use shield_core::{Category, EventKind, Registry, SecurityEvent};
 use shield_proxy::AppState;
 
-/// The harness config has no history database, which would default to
-/// `./shield-history.db` and put `risk-state.json` in the working
-/// directory: keep the risk state in memory unless a test says otherwise.
+/// The shared harness uses an in-memory history database, so no test puts
+/// `risk-state.json` in the working directory unless it asks for a file
+/// history ([`file_history`]).
 fn mem(y: String) -> String {
-    format!("{y}\nhistory:\n  url: \"sqlite::memory:\"\n")
+    y
 }
 
 fn has_category(e: &SecurityEvent, name: &str) -> bool {
@@ -234,7 +234,11 @@ impl Drop for TempDir {
 
 fn file_history(dir: &TempDir) -> impl Fn(String) -> String {
     let url = format!("sqlite://{}/history.db", dir.0.display());
-    move |y| format!("{y}\nhistory:\n  url: \"{url}\"\n")
+    move |y| {
+        let out = y.replace("url: \"sqlite::memory:\"", &format!("url: \"{url}\""));
+        assert_ne!(out, y, "harness history url not found");
+        out
+    }
 }
 
 /// Starts a shield whose history database (and so risk state) lives in

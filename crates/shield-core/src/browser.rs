@@ -190,8 +190,12 @@ pub fn system_hostnames() -> &'static [String] {
 ///
 /// Signals (headers browsers add and SDKs, curl and server backends do not):
 ///
-/// * `Origin`, any `Sec-Fetch-*` (Fetch Metadata; browsers send it only to
-///   secure contexts, so a plain-HTTP same-origin GET has neither);
+/// * `Origin`, `Sec-Fetch-*` (Fetch Metadata; browsers send it only to
+///   secure contexts, so a plain-HTTP same-origin GET has neither) except
+///   a lone `Sec-Fetch-Mode`: Node's undici `fetch` (the OpenAI Node SDK,
+///   LangChain.js, ...) sends `sec-fetch-mode: cors` and nothing else of
+///   Fetch Metadata, while browsers always send `Sec-Fetch-Site` and
+///   `Sec-Fetch-Dest` with it, so ignoring `Mode` loses no browser;
 /// * `User-Agent` starting with `Mozilla/` (Chromium and WebKit do not let
 ///   scripts change it; Firefox does);
 /// * `Referer`, `Cookie`, `Upgrade-Insecure-Requests`, `Sec-CH-UA*`,
@@ -212,10 +216,12 @@ pub fn header_signal(name: &str, value: &[u8]) -> Option<&'static str> {
         b's' if starts("sec-fetch-") => {
             let rest = &n[10..];
             let eq = |s: &str| rest.eq_ignore_ascii_case(s.as_bytes());
+            if eq("mode") {
+                // undici `fetch` sends this alone; browsers add Site/Dest.
+                return None;
+            }
             Some(if eq("site") {
                 "sec-fetch-site"
-            } else if eq("mode") {
-                "sec-fetch-mode"
             } else if eq("dest") {
                 "sec-fetch-dest"
             } else if eq("user") {
@@ -263,7 +269,6 @@ mod tests {
             ("origin", "http://a.example", "origin"),
             ("Origin", "null", "origin"),
             ("sec-fetch-site", "same-origin", "sec-fetch-site"),
-            ("Sec-Fetch-Mode", "cors", "sec-fetch-mode"),
             ("sec-fetch-dest", "empty", "sec-fetch-dest"),
             ("sec-fetch-user", "?1", "sec-fetch-user"),
             ("sec-fetch-storage-access", "none", "sec-fetch-*"),
@@ -296,6 +301,8 @@ mod tests {
     #[test]
     fn non_signals() {
         for (name, value) in [
+            // Node's undici fetch: Mode alone, never Site/Dest.
+            ("Sec-Fetch-Mode", "cors"),
             ("user-agent", "curl/8.4.0"),
             ("user-agent", "Moz"),
             ("user-agent", "Mozilla"),
@@ -346,12 +353,14 @@ mod tests {
             ("x-stainless-runtime", "CPython"),
             ("authorization", "Bearer sk-x"),
         ];
-        // Node's undici fetch (without Fetch Metadata): `accept-language: *`.
+        // Node's undici fetch: `accept-language: *` and a lone
+        // `sec-fetch-mode: cors` (no Site / Dest).
         let undici = [
             ("host", "llm.corp.example:8443"),
             ("connection", "keep-alive"),
             ("accept", "*/*"),
             ("accept-language", "*"),
+            ("sec-fetch-mode", "cors"),
             ("user-agent", "node"),
             ("accept-encoding", "gzip, deflate"),
             ("authorization", "Bearer sk-x"),

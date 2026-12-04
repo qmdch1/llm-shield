@@ -125,6 +125,7 @@ async fn build_registry(cfg: &Config) -> anyhow::Result<(Registry, Services)> {
             let mut state = shield_admin::AdminState::new(history_sink)
                 .with_blocks(auto_block)
                 .with_notifier(notify.notifier().clone())
+                .with_allowed_hosts(cfg.admin.allowed_hosts.iter().cloned())
                 .with_hashed_tokens(
                     cfg.admin
                         .tokens

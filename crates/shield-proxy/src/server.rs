@@ -132,6 +132,10 @@ pub async fn serve(
         _ = graceful.shutdown() => tracing::info!("all connections closed"),
         _ = tokio::time::sleep(SHUTDOWN_GRACE) => tracing::warn!("graceful shutdown timed out"),
     }
+    // D45/D75: save risk scores after the last requests, so a restart does
+    // not hand a probing principal a clean slate.
+    let st = state.clone();
+    let _ = tokio::task::spawn_blocking(move || st.flush_risk_state()).await;
     Ok(())
 }
 

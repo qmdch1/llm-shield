@@ -395,10 +395,12 @@ mod tests {
         h
     }
 
-    /// Headers of a browser request (`Sec-Fetch-Mode: cors`) plus `pairs`.
+    /// Headers of a browser request (`Sec-Fetch-Site/Mode/Dest`) plus `pairs`.
     fn bhdrs(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut h = hdrs(pairs);
+        h.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
         h.insert("sec-fetch-mode", HeaderValue::from_static("cors"));
+        h.insert("sec-fetch-dest", HeaderValue::from_static("empty"));
         h
     }
 
@@ -672,7 +674,6 @@ mod tests {
             ("origin", "https://chat.example.internal", "origin"),
             ("origin", "null", "origin"),
             ("sec-fetch-site", "same-origin", "sec-fetch-site"),
-            ("sec-fetch-mode", "cors", "sec-fetch-mode"),
             ("sec-fetch-dest", "empty", "sec-fetch-dest"),
             (
                 "user-agent",
@@ -769,8 +770,8 @@ mod tests {
             .check_host(&Uri::from_static("/"), &bhdrs(&[("host", &long)]))
             .unwrap_err();
         assert!(e.evidence.starts_with("host="));
-        assert!(e.evidence.ends_with("[browser signal: sec-fetch-mode]"));
-        assert!(e.evidence.len() <= MAX_EVIDENCE + 5 + " [browser signal: sec-fetch-mode]".len());
+        assert!(e.evidence.ends_with("[browser signal: sec-fetch-site]"));
+        assert!(e.evidence.len() <= MAX_EVIDENCE + 5 + " [browser signal: sec-fetch-site]".len());
     }
 
     // ------------------------------------------------------------ origin

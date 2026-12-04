@@ -447,6 +447,8 @@ auth:
       models: ["m"]
 integrity_probe:
   enabled: false
+history:
+  url: "sqlite::memory:"
 inbound:
   detector_timeout_ms: 300
   rate_limit: {{ per_key_rpm: 1000, per_ip_rpm: 1000 }}

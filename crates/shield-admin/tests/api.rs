@@ -610,7 +610,6 @@ async fn browser_signals_are_rejected_even_with_a_valid_token() {
         ("origin", "http://127.0.0.1:9000"),
         ("origin", "null"),
         ("sec-fetch-site", "same-origin"),
-        ("sec-fetch-mode", "cors"),
         ("sec-fetch-dest", "empty"),
         (
             "user-agent",

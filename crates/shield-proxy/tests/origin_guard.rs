@@ -237,7 +237,9 @@ async fn rebinding_host_is_rejected() {
             .get(format!("{}/v1/models", s.url))
             .bearer_auth(CLIENT_KEY)
             .header("host", &host)
+            .header("sec-fetch-site", "same-origin")
             .header("sec-fetch-mode", "cors")
+            .header("sec-fetch-dest", "empty")
             .send()
             .await
             .unwrap();
@@ -305,10 +307,18 @@ async fn unlisted_dns_host_without_browser_signal_passes() {
     assert!(no_origin_events(&s));
 
     // The same Host from a browser is a rebinding attempt.
-    let resp = chat_with(&s, &[("host", &host), ("sec-fetch-mode", "cors")])
-        .send()
-        .await
-        .unwrap();
+    let resp = chat_with(
+        &s,
+        &[
+            ("host", &host),
+            ("sec-fetch-site", "same-origin"),
+            ("sec-fetch-mode", "cors"),
+            ("sec-fetch-dest", "empty"),
+        ],
+    )
+    .send()
+    .await
+    .unwrap();
     assert_eq!(resp.status(), 403);
     assert_eq!(error_code(resp).await, "origin_not_allowed");
     assert_eq!(origin_events(&s, "host.rebinding").await.len(), 1);
@@ -363,7 +373,9 @@ async fn ip_localhost_and_listed_hosts_pass() {
             .get(format!("{}/v1/models", s.url))
             .bearer_auth(CLIENT_KEY)
             .header("host", &host)
+            .header("sec-fetch-site", "same-origin")
             .header("sec-fetch-mode", "cors")
+            .header("sec-fetch-dest", "empty")
             .send()
             .await
             .unwrap();
@@ -513,10 +525,13 @@ async fn sdk_like_get_with_unlisted_dns_host_passes_unless_strict() {
         ("accept", "application/json"),
         ("x-stainless-lang", "python"),
     ];
+    // Node's undici fetch (OpenAI Node SDK v5+, LangChain.js): a lone
+    // `sec-fetch-mode: cors` and `accept-language: *`.
     let undici: &[(&str, &str)] = &[
         ("user-agent", "node"),
         ("accept", "*/*"),
         ("accept-language", "*"),
+        ("sec-fetch-mode", "cors"),
     ];
     let s = start(|y| y, |r| r).await;
     let host = format!("llm.corp.example:{}", port(&s));
