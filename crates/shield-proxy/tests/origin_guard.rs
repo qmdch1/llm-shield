@@ -424,3 +424,136 @@ async fn off_mode_disables_checks() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(no_origin_events(&s));
 }
+
+/// What Chrome sends for a DNS-rebound page's same-origin `fetch()` over
+/// plain HTTP: no `Origin`, no `Sec-Fetch-*` (Fetch Metadata is for secure
+/// contexts only), but the usual browser headers.
+const CHROME_GET: &[(&str, &str)] = &[
+    (
+        "sec-ch-ua",
+        "\"Chromium\";v=\"130\", \"Not?A_Brand\";v=\"99\"",
+    ),
+    ("sec-ch-ua-mobile", "?0"),
+    (
+        "user-agent",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
+         (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+    ),
+    ("accept", "*/*"),
+    ("accept-language", "en-US,en;q=0.9"),
+];
+
+fn models(s: &Shield, host: &str, headers: &[(&str, &str)]) -> reqwest::RequestBuilder {
+    let mut rb = s
+        .client
+        .get(format!("{}/v1/models", s.url))
+        .bearer_auth(CLIENT_KEY)
+        .header("host", host);
+    for (k, v) in headers {
+        rb = rb.header(*k, *v);
+    }
+    rb
+}
+
+#[tokio::test]
+async fn rebound_same_origin_get_without_fetch_metadata_is_rejected() {
+    let s = start(|y| y, |r| r).await;
+    let p = port(&s);
+    // Chrome-like GET to the rebound DNS name: 403, never forwarded.
+    let resp = models(&s, &format!("rebind.attacker.example:{p}"), CHROME_GET)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+    assert_eq!(error_code(resp).await, "origin_not_allowed");
+    let evs = origin_events(&s, "host.rebinding").await;
+    assert_eq!(evs.len(), 1);
+    assert!(
+        evs[0].findings[0]
+            .evidence
+            .contains("host=rebind.attacker.example"),
+        "{}",
+        evs[0].findings[0].evidence
+    );
+    assert!(
+        evs[0].findings[0]
+            .evidence
+            .contains("[browser signal: sec-ch-ua]"),
+        "evidence names the signal: {}",
+        evs[0].findings[0].evidence
+    );
+    // Liveness and chat go through the same check.
+    let resp = s
+        .client
+        .get(format!("{}/healthz", s.url))
+        .header("host", format!("rebind.attacker.example:{p}"))
+        .header("user-agent", "Mozilla/5.0 Gecko/20100101 Firefox/130.0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+
+    // The same browser headers with an IP-literal Host: served.
+    let resp = models(&s, &format!("127.0.0.1:{p}"), CHROME_GET)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let resp = models(&s, &format!("localhost:{p}"), CHROME_GET)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
+async fn sdk_like_get_with_unlisted_dns_host_passes_unless_strict() {
+    let sdk: &[(&str, &str)] = &[
+        ("user-agent", "OpenAI/Python 1.54.0"),
+        ("accept", "application/json"),
+        ("x-stainless-lang", "python"),
+    ];
+    let undici: &[(&str, &str)] = &[
+        ("user-agent", "node"),
+        ("accept", "*/*"),
+        ("accept-language", "*"),
+    ];
+    let s = start(|y| y, |r| r).await;
+    let host = format!("llm.corp.example:{}", port(&s));
+    for headers in [sdk, undici, &[][..]] {
+        let resp = models(&s, &host, headers).send().await.unwrap();
+        assert_eq!(resp.status(), 200, "{headers:?}");
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(no_origin_events(&s));
+
+    // strict_host: the Host check runs for every request.
+    let s = start(browser("strict_host: true"), |r| r).await;
+    let p = port(&s);
+    let host = format!("llm.corp.example:{p}");
+    for headers in [sdk, undici, &[][..]] {
+        let resp = models(&s, &host, headers).send().await.unwrap();
+        assert_eq!(resp.status(), 403, "{headers:?}");
+        assert_eq!(error_code(resp).await, "origin_not_allowed");
+    }
+    let evs = origin_events(&s, "host.rebinding").await;
+    assert_eq!(evs.len(), 1, "aggregated per address and rule");
+    assert!(
+        evs[0].findings[0].evidence.contains("[strict_host]"),
+        "{}",
+        evs[0].findings[0].evidence
+    );
+    // Accepted hosts keep working, and allowed_hosts opens a name.
+    for ok in [format!("127.0.0.1:{p}"), format!("shield:{p}")] {
+        let resp = models(&s, &ok, sdk).send().await.unwrap();
+        assert_eq!(resp.status(), 200, "{ok}");
+    }
+    let s = start(
+        browser("strict_host: true\nallowed_hosts: [\"llm.corp.example\"]"),
+        |r| r,
+    )
+    .await;
+    let host = format!("llm.corp.example:{}", port(&s));
+    let resp = models(&s, &host, sdk).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+}

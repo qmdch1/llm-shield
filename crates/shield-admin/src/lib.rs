@@ -4,13 +4,24 @@
 //! Entry point: [`router`], mounted by the binary on the separate admin
 //! listener (`listen.admin`). Every request needs `Authorization: Bearer
 //! <token>` and is written to `admin_access_log`.
+//!
+//! Browser protection (D106), checked before the token and for every
+//! request: the API has no browser UI, so a request with a browser signal
+//! (`Origin`, `Sec-Fetch-*`, a `Mozilla/` user agent, `Referer`, `Cookie`,
+//! ... see [`shield_core::browser`]) gets 403, and so does a request whose
+//! `Host` / `:authority` is not an IP literal, `localhost` /
+//! `*.localhost`, a single-label name, the machine's host name or an
+//! [`AdminState::with_allowed_hosts`] entry (DNS rebinding). No CORS header
+//! is ever sent; preflights (`OPTIONS` with `Origin`) get 403.
 #![forbid(unsafe_code)]
 
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::extract::{Extension, Path, Query, Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -20,6 +31,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use shield_block::AutoBlock;
+use shield_core::browser::{browser_signal, system_hostnames, HostRule};
 use shield_core::{
     Action, BlockInfo, EventKind, Principal, SecurityEvent, Severity, Source, Stage,
 };
@@ -78,6 +90,10 @@ pub struct AdminState {
     /// Accepted tokens (hashed). Empty = every request is rejected (the API
     /// is never open by default).
     pub tokens: Vec<AdminToken>,
+    /// Extra accepted `Host` names (exact or `*.suffix`) besides IP
+    /// literals, `localhost`, single-label names and the machine's host
+    /// names, e.g. a DNS name of a reverse proxy in front of the admin API.
+    pub allowed_hosts: Vec<String>,
 }
 
 impl AdminState {
@@ -87,7 +103,18 @@ impl AdminState {
             blocks: None,
             notifier: None,
             tokens: Vec::new(),
+            allowed_hosts: Vec::new(),
         }
+    }
+
+    /// Adds accepted `Host` names (exact or `*.suffix`).
+    pub fn with_allowed_hosts<I, S>(mut self, hosts: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_hosts.extend(hosts.into_iter().map(Into::into));
+        self
     }
 
     pub fn with_blocks(mut self, blocks: Arc<AutoBlock>) -> Self {
@@ -201,6 +228,7 @@ fn to_value<T: serde::Serialize>(v: &T) -> Value {
 
 /// Builds the admin router (all routes under `/admin`).
 pub fn router(state: AdminState) -> Router {
+    let guard = Arc::new(BrowserGuard::new(&state));
     Router::new()
         .route("/admin/events", get(list_events))
         .route("/admin/events/{id}", get(get_event))
@@ -232,7 +260,169 @@ pub fn router(state: AdminState) -> Router {
             state.clone(),
             auth_and_audit,
         ))
+        // Outermost: runs before the token check.
+        .layer(middleware::from_fn_with_state(guard, browser_guard))
         .with_state(state)
+}
+
+// ------------------------------------------------------- browser guard
+
+/// Minimum seconds between two audit rows for rejected requests.
+const REJECT_LOG_INTERVAL_MS: u64 = 60_000;
+const MAX_EVIDENCE: usize = 120;
+
+/// Why a request was turned away before authentication.
+enum Rejected {
+    /// Carries this browser signal header.
+    Browser(&'static str),
+    /// `what` (`host` / `authority`) is not an accepted name.
+    Host { what: &'static str, value: String },
+}
+
+impl Rejected {
+    fn reason(&self) -> &'static str {
+        match self {
+            Rejected::Browser(_) => "browser_request",
+            Rejected::Host { .. } => "host_not_allowed",
+        }
+    }
+
+    /// Short printable evidence (never a token: `Authorization` is not read).
+    fn evidence(&self) -> String {
+        match self {
+            Rejected::Browser(signal) => format!("browser signal: {signal}"),
+            Rejected::Host { what, value } => format!("{what}={value}"),
+        }
+    }
+}
+
+struct BrowserGuard {
+    hosts: HostRule,
+    history: Arc<HistorySink>,
+    start: Instant,
+    /// Millis since `start` of the last audit row, `u64::MAX` before the first.
+    last_logged: AtomicU64,
+    suppressed: AtomicU64,
+}
+
+impl BrowserGuard {
+    fn new(state: &AdminState) -> Self {
+        let mut hosts = HostRule::new(true);
+        for h in system_hostnames().iter().chain(&state.allowed_hosts) {
+            hosts.add(h);
+        }
+        Self {
+            hosts,
+            history: state.history.clone(),
+            start: Instant::now(),
+            last_logged: AtomicU64::new(u64::MAX),
+            suppressed: AtomicU64::new(0),
+        }
+    }
+
+    /// No browser signal, and every `Host` / authority acceptable.
+    /// Allocation-free for requests that pass with an IP-literal Host.
+    fn check(&self, uri: &Uri, headers: &HeaderMap) -> Result<(), Rejected> {
+        if let Some(signal) =
+            browser_signal(headers.iter().map(|(n, v)| (n.as_str(), v.as_bytes())))
+        {
+            return Err(Rejected::Browser(signal));
+        }
+        if let Some(a) = uri.authority() {
+            if !self.hosts.allows_raw(a.as_str()) {
+                return Err(Rejected::host("authority", a.as_str().as_bytes()));
+            }
+        }
+        for v in headers.get_all(header::HOST) {
+            if !v.to_str().is_ok_and(|h| self.hosts.allows_raw(h)) {
+                return Err(Rejected::host("host", v.as_bytes()));
+            }
+        }
+        Ok(())
+    }
+
+    /// `Some(n)` when an audit row may be written now (`n` rejections were
+    /// suppressed since the last one). Unauthenticated callers must not be
+    /// able to grow the hash chain without bound.
+    fn admit_log(&self) -> Option<u64> {
+        let now = self.start.elapsed().as_millis() as u64;
+        loop {
+            let last = self.last_logged.load(Ordering::Relaxed);
+            if last != u64::MAX && now.saturating_sub(last) < REJECT_LOG_INTERVAL_MS {
+                self.suppressed.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            if self
+                .last_logged
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Some(self.suppressed.swap(0, Ordering::Relaxed));
+            }
+        }
+    }
+
+    async fn record(&self, endpoint: &str, why: &Rejected) {
+        let Some(suppressed) = self.admit_log() else {
+            return;
+        };
+        let evidence = why.evidence();
+        tracing::warn!(
+            reason = why.reason(),
+            evidence = %evidence,
+            suppressed,
+            "admin request rejected before authentication (browser protection)"
+        );
+        let detail = format!(
+            "rejected {}: {evidence}; suppressed={suppressed}",
+            why.reason()
+        );
+        if let Err(e) = self
+            .history
+            .store()
+            .log_admin_access(REJECTED_ADMIN_ID, endpoint, Some(&detail), Some(403))
+            .await
+        {
+            tracing::error!(error = %e, "failed to write admin access log");
+        }
+    }
+}
+
+/// `admin_id` of access-log rows of requests rejected before the token check.
+const REJECTED_ADMIN_ID: &str = "-";
+
+impl Rejected {
+    fn host(what: &'static str, value: &[u8]) -> Self {
+        Rejected::Host {
+            what,
+            value: printable(&String::from_utf8_lossy(value)),
+        }
+    }
+}
+
+/// ASCII-graphic characters only, at most [`MAX_EVIDENCE`] of them.
+fn printable(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii_graphic() { c } else { '?' })
+        .take(MAX_EVIDENCE)
+        .collect()
+}
+
+async fn browser_guard(State(g): State<Arc<BrowserGuard>>, req: Request, next: Next) -> Response {
+    match g.check(req.uri(), req.headers()) {
+        Ok(()) => next.run(req).await,
+        Err(why) => {
+            let endpoint = format!("{} {}", req.method(), printable(req.uri().path()));
+            g.record(&endpoint, &why).await;
+            // No CORS headers, ever: a browser can neither preflight nor
+            // read this.
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error": "forbidden", "reason": why.reason()})),
+            )
+                .into_response()
+        }
+    }
 }
 
 async fn auth_and_audit(State(st): State<AdminState>, mut req: Request, next: Next) -> Response {

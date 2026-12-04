@@ -569,3 +569,280 @@ async fn checkpoint_and_verify_against_external_checkpoint() {
     assert_eq!(v["ok"], false);
     e.handle.shutdown().await;
 }
+
+// ------------------------------------------------- browser protection (D106)
+
+/// One request with explicit headers; `token` adds the valid bearer token.
+async fn raw(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    token: bool,
+    headers: &[(&str, &str)],
+) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let mut b = Request::builder().method(method).uri(uri);
+    if token {
+        b = b.header("authorization", format!("Bearer {TOKEN}"));
+    }
+    for (k, v) in headers {
+        b = b.header(*k, *v);
+    }
+    let resp = app
+        .clone()
+        .oneshot(b.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        headers,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn browser_signals_are_rejected_even_with_a_valid_token() {
+    let e = env().await;
+    let host = ("host", "127.0.0.1:9000");
+    for signal in [
+        ("origin", "http://127.0.0.1:9000"),
+        ("origin", "null"),
+        ("sec-fetch-site", "same-origin"),
+        ("sec-fetch-mode", "cors"),
+        ("sec-fetch-dest", "empty"),
+        (
+            "user-agent",
+            "Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101",
+        ),
+        ("referer", "http://127.0.0.1:9000/"),
+        ("cookie", "a=b"),
+        ("upgrade-insecure-requests", "1"),
+        ("sec-ch-ua", "\"Chromium\";v=\"130\""),
+        ("sec-gpc", "1"),
+        ("dnt", "1"),
+        ("accept-language", "en-US,en;q=0.9"),
+    ] {
+        let (st, h, v) = raw(&e.app, Method::GET, "/admin/events", true, &[host, signal]).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{signal:?}");
+        assert_eq!(v["reason"], "browser_request", "{signal:?}");
+        assert!(
+            !h.keys().any(|k| k.as_str().starts_with("access-control-")),
+            "{signal:?}: no CORS headers"
+        );
+    }
+    // Without a token the browser guard still answers first (403, not 401).
+    let (st, _, _) = raw(
+        &e.app,
+        Method::GET,
+        "/admin/events",
+        false,
+        &[host, ("origin", "http://evil.example")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn preflight_gets_403_without_cors_headers() {
+    let e = env().await;
+    for token in [false, true] {
+        let (st, h, _) = raw(
+            &e.app,
+            Method::OPTIONS,
+            "/admin/blocks",
+            token,
+            &[
+                ("host", "127.0.0.1:9000"),
+                ("origin", "http://127.0.0.1:9000"),
+                ("access-control-request-method", "POST"),
+                (
+                    "access-control-request-headers",
+                    "authorization,content-type",
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert!(!h.keys().any(|k| k.as_str().starts_with("access-control-")));
+    }
+}
+
+#[tokio::test]
+async fn sdk_style_headers_still_work_on_loopback() {
+    let e = env().await;
+    for headers in [
+        &[("host", "127.0.0.1:9000"), ("user-agent", "curl/8.4.0")][..],
+        &[
+            ("host", "127.0.0.1:9000"),
+            ("user-agent", "python-httpx/0.27.0"),
+            ("accept", "*/*"),
+        ][..],
+        &[
+            ("host", "[::1]:9000"),
+            ("user-agent", "node"),
+            ("accept-language", "*"),
+        ][..],
+    ] {
+        let (st, _, v) = raw(&e.app, Method::GET, "/admin/stats", true, headers).await;
+        assert_eq!(st, StatusCode::OK, "{headers:?}");
+        assert!(v["items"].is_array());
+    }
+}
+
+#[tokio::test]
+async fn dns_name_host_is_rejected_for_every_request() {
+    let e = env().await;
+    for host in [
+        "rebind.attacker.example:9000",
+        "localhost.attacker.com:9000",
+        "127.0.0.1.nip.io",
+        "2130706433:9000",
+        "0x7f000001",
+        "bad host",
+    ] {
+        // No browser headers at all (curl-like): the Host alone decides.
+        let (st, _, v) = raw(
+            &e.app,
+            Method::GET,
+            "/admin/events",
+            true,
+            &[("host", host), ("user-agent", "curl/8")],
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{host}");
+        assert_eq!(v["reason"], "host_not_allowed", "{host}");
+    }
+    // Absolute-form target: the authority counts as well.
+    let (st, _, _) = raw(
+        &e.app,
+        Method::GET,
+        "http://attacker.example:9000/admin/events",
+        true,
+        &[("host", "127.0.0.1:9000")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    // Duplicate Host headers: every one must pass.
+    let (st, _, _) = raw(
+        &e.app,
+        Method::GET,
+        "/admin/events",
+        true,
+        &[("host", "127.0.0.1:9000"), ("host", "attacker.example")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn accepted_hosts_with_token_pass_and_without_token_get_401() {
+    let e = env().await;
+    for host in [
+        "127.0.0.1:9000",
+        "127.0.0.1",
+        "[::1]:9000",
+        "10.0.0.5:9000",
+        "localhost:9000",
+        "LOCALHOST.:9000",
+        "admin.localhost:9000",
+        "shield:9000",
+    ] {
+        let (st, _, _) = raw(&e.app, Method::GET, "/admin/stats", true, &[("host", host)]).await;
+        assert_eq!(st, StatusCode::OK, "{host}");
+        let (st, _, _) = raw(
+            &e.app,
+            Method::GET,
+            "/admin/stats",
+            false,
+            &[("host", host)],
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "{host}");
+    }
+    // The machine's own host name is accepted.
+    let me = shield_core::browser::system_hostnames();
+    if let Some(name) = me.first() {
+        let (st, _, _) = raw(
+            &e.app,
+            Method::GET,
+            "/admin/stats",
+            true,
+            &[("host", &format!("{name}:9000"))],
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{name}");
+    }
+    // No Host at all (HTTP/1.0, in-process) keeps working.
+    let (st, _, _) = raw(&e.app, Method::GET, "/admin/stats", true, &[]).await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn allowed_hosts_open_a_dns_name() {
+    let e = env().await;
+    let app = router(
+        AdminState::new(e.sink.clone())
+            .with_token("ops", TOKEN)
+            .with_allowed_hosts(["admin.corp.example", "*.ops.example"]),
+    );
+    for (host, want) in [
+        ("admin.corp.example:9000", StatusCode::OK),
+        ("a.ops.example", StatusCode::OK),
+        ("ops.example", StatusCode::FORBIDDEN),
+        ("other.corp.example", StatusCode::FORBIDDEN),
+    ] {
+        let (st, _, _) = raw(&app, Method::GET, "/admin/stats", true, &[("host", host)]).await;
+        assert_eq!(st, want, "{host}");
+    }
+}
+
+#[tokio::test]
+async fn rejections_are_audited_without_the_token_and_throttled() {
+    let e = env().await;
+    let (st, _, _) = raw(
+        &e.app,
+        Method::GET,
+        "/admin/events?limit=1",
+        true,
+        &[
+            ("host", "127.0.0.1:9000"),
+            ("origin", "http://evil.example"),
+        ],
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let rows = e.sink.store().admin_access_log(10).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let r = &rows[0];
+    assert_eq!(r.admin_id, "-");
+    assert_eq!(r.endpoint, "GET /admin/events");
+    assert_eq!(r.status, Some(403));
+    let q = r.query.as_deref().unwrap();
+    assert!(q.contains("browser_request") && q.contains("origin"), "{q}");
+
+    // A flood adds no further rows within the throttle interval.
+    for _ in 0..5 {
+        let (st, _, _) = raw(
+            &e.app,
+            Method::GET,
+            "/admin/events",
+            true,
+            &[("host", "attacker.example")],
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+    let rows = e.sink.store().admin_access_log(10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    // The token never reaches the log.
+    for r in &rows {
+        let all = format!("{r:?}");
+        assert!(!all.contains(TOKEN), "{all}");
+    }
+    // The access-log chain stays valid.
+    let (st, v) = call(&e.app, Method::GET, "/admin/audit/verify", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["ok"], true, "{v}");
+}

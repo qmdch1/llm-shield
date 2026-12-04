@@ -14,14 +14,16 @@
 //! * `Origin` present -> must be allowlisted (`Origin: null` only when
 //!   `null` is listed). Requests without `Origin` (SDKs, curl) pass.
 //! * `Sec-Fetch-Site: cross-site` -> rejected unless the Origin is listed.
-//! * `Host` / `:authority` of browser requests (an `Origin` or any
-//!   `Sec-Fetch-Site/Mode/Dest` header) -> IP literals, `localhost`, `*.localhost`,
+//! * `Host` / `:authority` of browser requests (any signal of
+//!   [`browser_signal`]: `Origin`, `Sec-Fetch-*`, a `Mozilla/` user agent,
+//!   `Referer`, `Cookie`, ...) -> IP literals, `localhost`, `*.localhost`,
 //!   dotless names, the machine's host names, the TLS certificate's DNS
 //!   names and `allowed_hosts` pass; any other DNS name is a rebinding
 //!   attempt. Names are compared ASCII-lowercased without trailing dot and
 //!   port; only canonical dotted-quad / bracketed IPv6 count as IPs.
 //!   Requests without a browser signal (curl, SDKs, server-to-server)
-//!   skip the Host check: rebinding always comes through a browser.
+//!   skip the Host check: rebinding always comes through a browser. With
+//!   `strict_host` the check runs for every request.
 //! * Preflights from listed origins get a strict CORS answer; actual
 //!   responses to listed origins carry `Access-Control-Allow-Origin`.
 //!
@@ -29,14 +31,16 @@
 //! reads the host name and the TLS certificate once at startup.
 
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 use std::path::Path;
-use std::sync::OnceLock;
 
 use axum::body::Body;
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::Response;
 use shield_config::{BrowserConfig, Config, InboundAction};
+pub use shield_core::browser::{
+    is_numeric_label, parse_host, split_authority, system_hostnames, HostKind, HostRule,
+};
 
 /// Detector id of origin / host findings.
 pub const DETECTOR: &str = "shield.origin";
@@ -51,95 +55,8 @@ const ALLOW_METHODS: &str = "GET, POST, OPTIONS";
 const EXPOSE_HEADERS: &str = "x-request-id, retry-after";
 const MAX_AGE: &str = "600";
 const MAX_EVIDENCE: usize = 120;
-
-/// A parsed Host / authority.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HostKind {
-    /// Canonical dotted-quad IPv4 or (bracketed) IPv6 literal.
-    Ip(IpAddr),
-    /// DNS name: ASCII-lowercased, without trailing dot. Includes
-    /// non-canonical numeric forms (`2130706433`, `0x7f.1`).
-    Name(String),
-}
-
-/// Splits `host[:port]` / `[v6][:port]` / bare IPv6. `None` when malformed
-/// (bad port, junk characters, non-ASCII). An empty port is allowed.
-pub fn split_authority(raw: &str) -> Option<(HostKind, Option<u16>)> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
-    if let Some(rest) = s.strip_prefix('[') {
-        let (addr, after) = rest.split_once(']')?;
-        let ip: Ipv6Addr = addr.parse().ok()?;
-        let port = match after {
-            "" => None,
-            p => parse_port(p.strip_prefix(':')?)?,
-        };
-        return Some((HostKind::Ip(IpAddr::V6(ip)), port));
-    }
-    let (host, port) = match s.matches(':').count() {
-        0 => (s, None),
-        1 => {
-            let (h, p) = s.split_once(':')?;
-            (h, parse_port(p)?)
-        }
-        // Unbracketed IPv6 (not valid in Host, but be lenient for IPs only).
-        _ => {
-            return s
-                .parse::<Ipv6Addr>()
-                .ok()
-                .map(|v| (HostKind::Ip(IpAddr::V6(v)), None))
-        }
-    };
-    let lower = host.to_ascii_lowercase();
-    let name = lower.strip_suffix('.').unwrap_or(&lower);
-    if name.is_empty() || name.len() > 253 {
-        return None;
-    }
-    // std's parser accepts only canonical dotted decimal (no octal, hex,
-    // short or integer forms): everything else stays a name.
-    if let Ok(v4) = name.parse::<Ipv4Addr>() {
-        return Some((HostKind::Ip(IpAddr::V4(v4)), port));
-    }
-    if !name.split('.').all(valid_label) {
-        return None;
-    }
-    Some((HostKind::Name(name.to_string()), port))
-}
-
-/// Parses a Host header value. `None` when malformed.
-pub fn parse_host(raw: &str) -> Option<HostKind> {
-    split_authority(raw).map(|(h, _)| h)
-}
-
-/// `Some(None)` for an empty port, `None` for an invalid one.
-fn parse_port(p: &str) -> Option<Option<u16>> {
-    if p.is_empty() {
-        return Some(None);
-    }
-    if p.len() > 5 || !p.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    p.parse::<u16>().ok().map(Some)
-}
-
-fn valid_label(l: &str) -> bool {
-    !l.is_empty()
-        && l.len() <= 63
-        && l.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-/// WHATWG "numeric" label: decimal digits, or `0x` followed by hex digits.
-/// Such a dotless name is an alternate IPv4 encoding to browsers and
-/// `inet_aton`, never a host name.
-pub fn is_numeric_label(l: &str) -> bool {
-    if let Some(hex) = l.strip_prefix("0x").or_else(|| l.strip_prefix("0X")) {
-        return hex.bytes().all(|b| b.is_ascii_hexdigit());
-    }
-    !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit())
-}
+/// Pseudo signal of a Host check that ran because of `strict_host`.
+const STRICT: &str = "strict_host";
 
 /// Serializes an origin like browsers do: lowercase scheme and host, no
 /// default port, no trailing dot, `[v6]`. `null` stays `null`. `None` when
@@ -177,50 +94,6 @@ pub fn normalize_origin(raw: &str) -> Option<String> {
     })
 }
 
-/// Accepted Host names (IP literals are always accepted).
-#[derive(Debug, Clone, Default)]
-pub struct HostRule {
-    exact: HashSet<String>,
-    /// `.suffix` of `*.suffix` patterns.
-    suffixes: Vec<String>,
-    single_label: bool,
-}
-
-impl HostRule {
-    pub fn new(single_label: bool) -> Self {
-        Self {
-            single_label,
-            ..Self::default()
-        }
-    }
-
-    /// Adds `name` or `*.suffix` (case, trailing dot ignored). IP and
-    /// malformed entries are ignored.
-    pub fn add(&mut self, pattern: &str) {
-        let p = pattern.trim().to_ascii_lowercase();
-        let p = p.strip_suffix('.').unwrap_or(&p);
-        if let Some(suffix) = p.strip_prefix("*.") {
-            if !suffix.is_empty() && suffix.split('.').all(valid_label) {
-                self.suffixes.push(format!(".{suffix}"));
-            }
-        } else if let Some(HostKind::Name(n)) = parse_host(p) {
-            self.exact.insert(n);
-        }
-    }
-
-    pub fn allows(&self, host: &HostKind) -> bool {
-        let n = match host {
-            HostKind::Ip(_) => return true,
-            HostKind::Name(n) => n.as_str(),
-        };
-        n == "localhost"
-            || n.ends_with(".localhost")
-            || self.exact.contains(n)
-            || self.suffixes.iter().any(|s| n.ends_with(s.as_str()))
-            || (self.single_label && !n.contains('.') && !is_numeric_label(n))
-    }
-}
-
 /// A rejected request: the rule and a short, printable evidence string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rejection {
@@ -240,6 +113,20 @@ impl Rejection {
             evidence: format!("{what}={v}"),
         }
     }
+
+    /// Host rejection: names what made the request a browser request, so
+    /// an operator can tell a false positive (add `allowed_hosts`).
+    fn host(what: &str, value: &[u8], signal: &str) -> Self {
+        let mut r = Self::new(RULE_HOST, what, value);
+        if signal == STRICT {
+            r.evidence.push_str(" [strict_host]");
+        } else {
+            r.evidence.push_str(" [browser signal: ");
+            r.evidence.push_str(signal);
+            r.evidence.push(']');
+        }
+        r
+    }
 }
 
 /// Compiled `inbound.http.browser` policy.
@@ -250,6 +137,7 @@ pub struct BrowserGuard {
     allow_null: bool,
     origins: HashSet<String>,
     hosts: HostRule,
+    strict_host: bool,
     allow_headers: HeaderValue,
 }
 
@@ -291,6 +179,7 @@ impl BrowserGuard {
             allow_null,
             origins,
             hosts,
+            strict_host: b.strict_host,
             allow_headers: HeaderValue::from_str(&allow_headers)
                 .unwrap_or(HeaderValue::from_static("authorization, content-type")),
         }
@@ -316,31 +205,25 @@ impl BrowserGuard {
         self.action != InboundAction::Off
     }
 
-    /// For browser requests ([`is_browser_request`]), the Host header(s)
-    /// and the request-target authority (HTTP/2 `:authority`,
-    /// absolute-form) must all be acceptable. Non-browser requests and
-    /// requests without any authority pass.
+    /// For browser requests ([`browser_signal`]; every request with
+    /// `strict_host`), the Host header(s) and the request-target authority
+    /// (HTTP/2 `:authority`, absolute-form) must all be acceptable.
+    /// Non-browser requests and requests without any authority pass.
+    /// The rejection names the signal that made it a browser request.
     pub fn check_host(&self, uri: &Uri, headers: &HeaderMap) -> Result<(), Rejection> {
-        if !is_browser_request(headers) {
-            return Ok(());
-        }
+        let signal = match browser_signal(headers) {
+            Some(s) => s,
+            None if self.strict_host => STRICT,
+            None => return Ok(()),
+        };
         if let Some(a) = uri.authority() {
-            if !parse_host(a.as_str()).is_some_and(|h| self.hosts.allows(&h)) {
-                return Err(Rejection::new(
-                    RULE_HOST,
-                    "authority",
-                    a.as_str().as_bytes(),
-                ));
+            if !self.hosts.allows_raw(a.as_str()) {
+                return Err(Rejection::host("authority", a.as_str().as_bytes(), signal));
             }
         }
         for v in headers.get_all(header::HOST) {
-            let ok = v
-                .to_str()
-                .ok()
-                .and_then(parse_host)
-                .is_some_and(|h| self.hosts.allows(&h));
-            if !ok {
-                return Err(Rejection::new(RULE_HOST, "host", v.as_bytes()));
+            if !v.to_str().is_ok_and(|h| self.hosts.allows_raw(h)) {
+                return Err(Rejection::host("host", v.as_bytes(), signal));
             }
         }
         Ok(())
@@ -412,18 +295,35 @@ impl BrowserGuard {
     }
 }
 
-/// True when the request carries a browser signal: an `Origin` header or
-/// any `Sec-Fetch-Site` / `Sec-Fetch-Mode` / `Sec-Fetch-Dest` header.
-/// Non-browser clients (curl, SDKs, app backends) send none of them.
+/// The first browser signal of the request, or `None` for curl, SDKs and
+/// app backends. Used for the Host check only (not for the Origin check).
 ///
-/// Limitation: browsers send neither `Origin` nor `Sec-Fetch-*` on a
-/// same-origin GET to a plain-HTTP, non-localhost origin, so a rebound
-/// page can still issue such GETs (POSTs always carry `Origin`).
+/// Browsers send neither `Origin` nor `Sec-Fetch-*` on a same-origin GET to
+/// a plain-HTTP, non-localhost origin (Fetch Metadata is for secure
+/// contexts only), which is exactly what a DNS-rebound page issues, so the
+/// signals also include headers browsers add and non-browser clients do
+/// not:
+///
+/// * `Origin`, `Sec-Fetch-*`;
+/// * `User-Agent` starting with `Mozilla/` (Chromium and WebKit do not let
+///   scripts change it; Firefox does);
+/// * `Referer`, `Cookie`, `Upgrade-Insecure-Requests`, `Sec-CH-UA*`,
+///   `Sec-GPC`, `DNT`;
+/// * `Accept-Language` with any value other than exactly `*` (Node's
+///   undici `fetch` sends `accept-language: *`).
+///
+/// Known residual: a Firefox page can forge `User-Agent`, suppress
+/// `Referer` and send `Accept-Language: *`, so its same-origin GET carries
+/// no signal; `inbound.http.browser.strict_host: true` closes that.
+///
+/// Allocation-free (one pass over the header map, first signal wins).
+pub fn browser_signal(headers: &HeaderMap) -> Option<&'static str> {
+    shield_core::browser::browser_signal(headers.iter().map(|(n, v)| (n.as_str(), v.as_bytes())))
+}
+
+/// True when the request carries a browser signal ([`browser_signal`]).
 pub fn is_browser_request(headers: &HeaderMap) -> bool {
-    headers.contains_key(header::ORIGIN)
-        || ["sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest"]
-            .iter()
-            .any(|h| headers.contains_key(*h))
+    browser_signal(headers).is_some()
 }
 
 /// CORS preflight: `OPTIONS` with `Origin` and
@@ -443,42 +343,6 @@ pub fn apply_cors(headers: &mut HeaderMap, origin: HeaderValue) {
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
         HeaderValue::from_static(EXPOSE_HEADERS),
     );
-}
-
-/// The machine's host names (read once): `$HOSTNAME`, the kernel / file
-/// host name, else the `hostname` command; plus `<short>.local` (mDNS).
-fn system_hostnames() -> &'static [String] {
-    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
-    NAMES.get_or_init(|| {
-        let mut raw = Vec::new();
-        if let Ok(h) = std::env::var("HOSTNAME") {
-            raw.push(h);
-        }
-        for p in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
-            if let Ok(s) = std::fs::read_to_string(p) {
-                raw.push(s);
-            }
-        }
-        if raw.is_empty() {
-            if let Ok(o) = std::process::Command::new("hostname").output() {
-                if o.status.success() {
-                    raw.push(String::from_utf8_lossy(&o.stdout).into_owned());
-                }
-            }
-        }
-        let mut out = Vec::new();
-        for r in raw {
-            if let Some(HostKind::Name(n)) = parse_host(r.trim()) {
-                if !n.contains('.') {
-                    out.push(format!("{n}.local"));
-                }
-                out.push(n);
-            }
-        }
-        out.sort();
-        out.dedup();
-        out
-    })
 }
 
 /// SAN DNS names (and `*.wildcards`) of the first certificate in `path`.
@@ -782,25 +646,119 @@ mod tests {
         assert!(g.check_host(&root, &hdrs(&[host])).is_ok());
         let abs: Uri = "http://llm.corp.example:8080/v1/models".parse().unwrap();
         assert!(g.check_host(&abs, &HeaderMap::new()).is_ok());
-        assert!(g
-            .check_host(&root, &hdrs(&[host, ("user-agent", "Mozilla/5.0")]))
-            .is_ok());
-        // Any browser signal -> checked.
-        for signal in [
-            ("origin", "https://chat.example.internal"),
-            ("origin", "null"),
-            ("sec-fetch-site", "same-origin"),
-            ("sec-fetch-mode", "cors"),
-            ("sec-fetch-dest", "empty"),
+        // SDK / curl / undici-without-Fetch-Metadata header sets.
+        for sdk in [
+            &[("user-agent", "curl/8.4.0"), ("accept", "*/*")][..],
+            &[("user-agent", "python-httpx/0.27.0"), ("accept", "*/*")][..],
+            &[
+                ("user-agent", "OpenAI/Python 1.54.0"),
+                ("accept", "application/json"),
+                ("x-stainless-lang", "python"),
+                ("authorization", "Bearer k"),
+            ][..],
+            &[
+                ("user-agent", "node"),
+                ("accept", "*/*"),
+                ("accept-language", "*"),
+            ][..],
         ] {
+            let mut h = hdrs(sdk);
+            h.insert("host", HeaderValue::from_static("llm.corp.example:8080"));
+            assert!(g.check_host(&root, &h).is_ok(), "{sdk:?}");
+            assert!(!is_browser_request(&h), "{sdk:?}");
+        }
+        // Any browser signal -> checked, and named in the evidence.
+        for (name, value, label) in [
+            ("origin", "https://chat.example.internal", "origin"),
+            ("origin", "null", "origin"),
+            ("sec-fetch-site", "same-origin", "sec-fetch-site"),
+            ("sec-fetch-mode", "cors", "sec-fetch-mode"),
+            ("sec-fetch-dest", "empty", "sec-fetch-dest"),
+            (
+                "user-agent",
+                "Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101",
+                "user-agent",
+            ),
+            ("referer", "http://llm.corp.example:8080/", "referer"),
+            ("cookie", "a=b", "cookie"),
+            (
+                "upgrade-insecure-requests",
+                "1",
+                "upgrade-insecure-requests",
+            ),
+            ("sec-ch-ua", "\"Chromium\";v=\"130\"", "sec-ch-ua"),
+            ("sec-ch-ua-platform", "\"macOS\"", "sec-ch-ua"),
+            ("sec-gpc", "1", "sec-gpc"),
+            ("dnt", "1", "dnt"),
+            ("accept-language", "en-US,en;q=0.9", "accept-language"),
+        ] {
+            let signal = (name, value);
             let e = g.check_host(&root, &hdrs(&[host, signal])).unwrap_err();
             assert_eq!(e.rule, RULE_HOST, "{signal:?}");
+            let want = format!("[browser signal: {label}]");
+            assert!(e.evidence.ends_with(&want), "{}: {}", name, e.evidence);
             assert!(g
                 .check_host(&root, &hdrs(&[("host", "10.0.0.5:8080"), signal]))
                 .is_ok());
         }
         assert!(!is_browser_request(&hdrs(&[host])));
         assert!(is_browser_request(&hdrs(&[("Sec-Fetch-Dest", "document")])));
+        assert_eq!(
+            browser_signal(&hdrs(&[("Sec-Fetch-Dest", "document")])),
+            Some("sec-fetch-dest")
+        );
+    }
+
+    #[test]
+    fn rebound_same_origin_get_is_caught() {
+        // Chrome, plain HTTP, DNS-rebound name: no Origin, no Sec-Fetch-*.
+        let g = guard("{}");
+        let chrome = hdrs(&[
+            ("host", "rebind.attacker.example:8443"),
+            ("sec-ch-ua", "\"Chromium\";v=\"130\""),
+            ("user-agent", "Mozilla/5.0 (Macintosh) Chrome/130.0.0.0"),
+            ("accept", "*/*"),
+            ("accept-language", "en-US,en;q=0.9"),
+        ]);
+        let e = g
+            .check_host(&Uri::from_static("/v1/models"), &chrome)
+            .unwrap_err();
+        assert_eq!(e.rule, RULE_HOST);
+        assert_eq!(
+            e.evidence,
+            "host=rebind.attacker.example:8443 [browser signal: sec-ch-ua]"
+        );
+        // The same page after the rebind to an IP-literal Host is fine.
+        let mut ok = chrome.clone();
+        ok.insert("host", HeaderValue::from_static("10.0.0.5:8443"));
+        assert!(g.check_host(&Uri::from_static("/v1/models"), &ok).is_ok());
+    }
+
+    #[test]
+    fn strict_host_checks_every_request() {
+        let g = guard(r#"{"strict_host": true}"#);
+        let root = Uri::from_static("/v1/models");
+        let sdk = [("host", "llm.corp.example:8080"), ("user-agent", "curl/8")];
+        let e = g.check_host(&root, &hdrs(&sdk)).unwrap_err();
+        assert_eq!(e.rule, RULE_HOST);
+        assert_eq!(e.evidence, "host=llm.corp.example:8080 [strict_host]");
+        // A browser signal is still named when there is one.
+        let e = g
+            .check_host(&root, &hdrs(&[sdk[0], ("referer", "http://x/")]))
+            .unwrap_err();
+        assert!(e.evidence.ends_with("[browser signal: referer]"));
+        let abs: Uri = "http://llm.corp.example:8080/v1/models".parse().unwrap();
+        assert!(g.check_host(&abs, &HeaderMap::new()).is_err());
+        // Accepted hosts and requests without authority still pass.
+        for ok in ["10.0.0.5:8080", "localhost", "shield", "myhost"] {
+            assert!(g.check_host(&root, &hdrs(&[("host", ok)])).is_ok(), "{ok}");
+        }
+        assert!(g.check_host(&root, &HeaderMap::new()).is_ok());
+        // allowed_hosts opens a name for everyone.
+        let g = guard(r#"{"strict_host": true, "allowed_hosts": ["llm.corp.example"]}"#);
+        assert!(g.check_host(&root, &hdrs(&sdk)).is_ok());
+        // Default: off.
+        assert!(guard("{}").check_host(&root, &hdrs(&sdk)).is_ok());
     }
 
     #[test]
@@ -811,7 +769,8 @@ mod tests {
             .check_host(&Uri::from_static("/"), &bhdrs(&[("host", &long)]))
             .unwrap_err();
         assert!(e.evidence.starts_with("host="));
-        assert!(e.evidence.len() <= MAX_EVIDENCE + 5);
+        assert!(e.evidence.ends_with("[browser signal: sec-fetch-mode]"));
+        assert!(e.evidence.len() <= MAX_EVIDENCE + 5 + " [browser signal: sec-fetch-mode]".len());
     }
 
     // ------------------------------------------------------------ origin
