@@ -22,6 +22,9 @@ pub mod chain;
 pub mod clock;
 pub mod crypto;
 mod db;
+mod fsutil;
+pub mod health;
+mod integrity;
 pub mod model;
 pub mod record;
 mod store;
@@ -34,21 +37,28 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use ipnet::IpNet;
-use shield_config::HistoryConfig;
-use shield_core::{EventSink, SecurityEvent};
-use tokio::sync::{mpsc, oneshot};
+use shield_config::{HistoryConfig, RetentionConfig};
+use shield_core::{EventSink, SecurityEvent, Severity};
+use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-pub use chain::{ChainHead, Checkpoint, TableReport};
+pub use chain::{ChainHead, Checkpoint, TableReport, Truncation};
 pub use clock::{Clock, ManualClock, SharedClock, SystemClock, TokioClock};
 pub use crypto::{ChainKey, Cipher};
+pub use health::{
+    supervise, DegradedComponent, Health, HealthSnapshot, LogThrottle, TaskSnapshot, TaskState,
+};
+pub use integrity::VerifyError;
 pub use model::*;
 pub use record::{RowContext, GENESIS_HASH};
-pub use store::{config_target_id, normalize_event_id, HistoryStore, StoreOptions};
+pub use store::{
+    config_target_id, normalize_event_id, scrub_urls, HistoryStore, StoreOptions, MAX_QUERY_DAYS,
+};
 pub use writer::{raw_ref_for, DigestRecord, CHECKPOINT_EVENT, DEGRADED_EVENT};
 
-use writer::{LogCmd, WriteCmd, Writer};
+use integrity::Integrity;
+use writer::{LogCmd, Retention, WriteCmd, Writer, WriterDeps};
 
 #[derive(Debug, thiserror::Error)]
 pub enum HistoryError {
@@ -73,12 +83,21 @@ pub struct Stats {
     pub queue_depth: AtomicI64,
     /// Events accepted into the queue.
     pub enqueued: AtomicU64,
-    /// Events dropped because the queue was full or closed.
+    /// Events not persisted: queue full or closed, or history degraded
+    /// (then they only reach the bounded in-memory store used for webhooks).
     pub dropped: AtomicU64,
-    /// Events dropped after repeated database write failures.
+    /// Events dropped after repeated database write failures (or while the
+    /// database is backed off after failures).
     pub write_failures: AtomicU64,
-    /// Request-log rows dropped (queue full or write failure).
+    /// Request-log rows dropped (queue full, write failure or low disk).
     pub request_log_dropped: AtomicU64,
+    /// Block changes queued for the writer.
+    pub block_queue_depth: AtomicI64,
+    /// Block changes not persisted (block queue full or write failures).
+    pub block_dropped: AtomicU64,
+    /// Non-critical events and raw bodies skipped because free disk space
+    /// was below the watermark.
+    pub low_disk_dropped: AtomicU64,
 }
 
 /// Snapshot of [`Stats`] (serializable for the admin API).
@@ -89,6 +108,9 @@ pub struct StatsSnapshot {
     pub dropped: u64,
     pub write_failures: u64,
     pub request_log_dropped: u64,
+    pub block_queue_depth: i64,
+    pub block_dropped: u64,
+    pub low_disk_dropped: u64,
 }
 
 impl Stats {
@@ -99,6 +121,9 @@ impl Stats {
             dropped: self.dropped.load(Ordering::Relaxed),
             write_failures: self.write_failures.load(Ordering::Relaxed),
             request_log_dropped: self.request_log_dropped.load(Ordering::Relaxed),
+            block_queue_depth: self.block_queue_depth.load(Ordering::Relaxed),
+            block_dropped: self.block_dropped.load(Ordering::Relaxed),
+            low_disk_dropped: self.low_disk_dropped.load(Ordering::Relaxed),
         }
     }
 }
@@ -110,6 +135,8 @@ pub struct HistoryOptions {
     pub queue_capacity: usize,
     /// Capacity of the request-log queue.
     pub request_log_capacity: usize,
+    /// Capacity of the separate block-change queue (never shared with events).
+    pub block_queue_capacity: usize,
     pub max_connections: u32,
     /// Node name in webhook payloads (`notify.node`).
     pub node: String,
@@ -119,15 +146,24 @@ pub struct HistoryOptions {
     pub trusted_proxies: Vec<IpNet>,
     /// How often retention runs (`None` disables the periodic run).
     pub retention_interval: Option<Duration>,
-    /// How often a signed chain checkpoint is emitted when the chains
-    /// changed (`None` disables the periodic run; one is still written at
-    /// shutdown).
+    /// How often the chains are verified incrementally and a signed
+    /// checkpoint is emitted when they changed (`None` disables the
+    /// periodic run; the start-up verification and the shutdown checkpoint
+    /// still happen).
     pub checkpoint_interval: Option<Duration>,
     /// Dedicated HMAC key file of the audit chains (created with mode 0600
-    /// when missing; must not be group/world accessible). When `None`, the
-    /// key is derived from `history.raw_encryption_key_file`, else a
+    /// when missing; must not be writable by group/others). When `None`,
+    /// the key is derived from `history.raw_encryption_key_file`, else a
     /// `<db file>.chain.key` next to a SQLite database is used.
     pub chain_key_file: Option<PathBuf>,
+    /// Longest time start-up waits for the database (open, migrate, read
+    /// the chain heads) before history degrades to memory-only.
+    pub startup_timeout: Duration,
+    /// How often free disk space, the database size cap and WAL size are
+    /// checked (`None` disables these checks).
+    pub maintenance_interval: Option<Duration>,
+    /// Events kept by the in-memory store used while history is degraded.
+    pub memory_fallback_events: i64,
     pub clock: SharedClock,
 }
 
@@ -136,6 +172,7 @@ impl Default for HistoryOptions {
         Self {
             queue_capacity: 10_000,
             request_log_capacity: 10_000,
+            block_queue_capacity: 4096,
             max_connections: 8,
             node: "shield".into(),
             admin_base_url: None,
@@ -143,26 +180,87 @@ impl Default for HistoryOptions {
             retention_interval: Some(Duration::from_secs(3600)),
             checkpoint_interval: Some(Duration::from_secs(900)),
             chain_key_file: None,
+            startup_timeout: Duration::from_secs(5),
+            maintenance_interval: Some(Duration::from_secs(30)),
+            memory_fallback_events: 10_000,
             clock: Arc::new(SystemClock),
         }
     }
 }
 
+/// Records degraded states once (rate limited): health registry, an ERROR
+/// log line and a `system.degraded` event for the notify outbox.
+#[derive(Clone)]
+pub(crate) struct Reporter {
+    health: Arc<Health>,
+    tx: mpsc::Sender<WriteCmd>,
+    stats: Arc<Stats>,
+}
+
+impl Reporter {
+    fn degraded(&self, component: &str, reason: &str, severity: Severity) {
+        if !self.health.set_degraded(component, reason) {
+            return;
+        }
+        tracing::error!(component, reason = %reason, "SHIELD DEGRADED");
+        self.stats.queue_depth.fetch_add(1, Ordering::Relaxed);
+        let cmd = WriteCmd::Degraded {
+            component: component.to_string(),
+            reason: reason.to_string(),
+            severity,
+        };
+        if self.tx.try_send(cmd).is_err() {
+            self.stats.queue_depth.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    fn recovered(&self, component: &str) {
+        if self.health.clear(component) {
+            tracing::info!(component, "recovered");
+        }
+    }
+}
+
+/// History status for the admin API (`/admin/status`).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct HistoryStatus {
+    /// Durable, verified, nothing degraded, every task running.
+    pub ok: bool,
+    /// `durable`, or `memory` when the database could not be opened at
+    /// start-up (events then live only in a bounded in-memory store).
+    pub mode: &'static str,
+    /// `ok`, `pending` (start-up verification running) or `failed`.
+    pub integrity: String,
+    pub integrity_reason: Option<String>,
+    pub disk_low: bool,
+    pub degraded: Vec<DegradedComponent>,
+    pub tasks: Vec<TaskSnapshot>,
+    pub stats: StatsSnapshot,
+}
+
 /// [`EventSink`] that enqueues events for the writer task. Also the write
 /// API for block changes, digests, request logs and raw bodies, so all
-/// chained writes go through one ordered queue.
+/// chained writes go through one ordered writer.
 pub struct HistorySink {
     tx: mpsc::Sender<WriteCmd>,
+    block_tx: mpsc::Sender<BlockOp>,
     log_tx: mpsc::Sender<LogCmd>,
     store: HistoryStore,
     stats: Arc<Stats>,
     raw_enabled: bool,
+    /// False while history runs on the in-memory fallback store.
+    persistent: bool,
+    reporter: Reporter,
+    integrity: Arc<Integrity>,
+    drop_log: LogThrottle,
+    block_drop_log: LogThrottle,
 }
 
 impl std::fmt::Debug for HistorySink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HistorySink")
             .field("stats", &self.stats.snapshot())
+            .field("persistent", &self.persistent)
             .finish()
     }
 }
@@ -174,6 +272,50 @@ impl HistorySink {
 
     pub fn stats(&self) -> &Arc<Stats> {
         &self.stats
+    }
+
+    /// Shared health registry (degraded components, supervised tasks).
+    pub fn health(&self) -> &Arc<Health> {
+        &self.reporter.health
+    }
+
+    /// False when history degraded to the in-memory store at start-up.
+    pub fn is_persistent(&self) -> bool {
+        self.persistent
+    }
+
+    /// Status for the admin API.
+    pub fn status(&self) -> HistoryStatus {
+        let h = self.reporter.health.snapshot();
+        let (integrity, integrity_reason) = self.integrity.status();
+        HistoryStatus {
+            ok: self.persistent && h.ok && integrity != "failed",
+            mode: if self.persistent { "durable" } else { "memory" },
+            integrity,
+            integrity_reason,
+            disk_low: self.reporter.health.disk_low(),
+            degraded: h.degraded,
+            tasks: h.tasks,
+            stats: self.stats.snapshot(),
+        }
+    }
+
+    /// Records a degraded component (ERROR log + `system.degraded` event,
+    /// once per reason and hour) — e.g. a notify target that had to be
+    /// disabled.
+    pub fn report_degraded(&self, component: &str, reason: &str, severity: Severity) {
+        self.reporter.degraded(component, reason, severity);
+    }
+
+    /// Clears a degraded component.
+    pub fn clear_degraded(&self, component: &str) {
+        self.reporter.recovered(component);
+    }
+
+    /// Tells the writer the notify targets are loaded: system alerts written
+    /// before (e.g. a degraded start-up) get their deliveries now.
+    pub fn targets_ready(&self) {
+        let _ = self.enqueue(WriteCmd::TargetsReady);
     }
 
     fn enqueue(&self, cmd: WriteCmd) -> Result<(), HistoryError> {
@@ -198,12 +340,38 @@ impl HistorySink {
     pub fn try_record(&self, event: &SecurityEvent) -> Result<(), HistoryError> {
         self.enqueue(WriteCmd::Event(Box::new(event.clone())))?;
         self.stats.enqueued.fetch_add(1, Ordering::Relaxed);
+        if !self.persistent {
+            self.stats.dropped.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(())
     }
 
-    /// Queues a block mutation (`active_blocks` + `block_history`).
+    /// Queues a block mutation (`active_blocks` + `block_history`) on the
+    /// dedicated block queue: event floods cannot crowd it out, and the
+    /// writer applies it before events queued after it. Non-blocking.
     pub fn record_block(&self, op: BlockOp) -> Result<(), HistoryError> {
-        self.enqueue(WriteCmd::Block(op))
+        self.stats.block_queue_depth.fetch_add(1, Ordering::Relaxed);
+        match self.block_tx.try_send(op) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.stats.block_queue_depth.fetch_sub(1, Ordering::Relaxed);
+                self.stats.block_dropped.fetch_add(1, Ordering::Relaxed);
+                metrics::counter!("shield_history_block_dropped_total").increment(1);
+                if let Some(n) = self.block_drop_log.admit() {
+                    tracing::error!(
+                        suppressed = n,
+                        "block change not persisted (block queue full or closed); the in-memory \
+                         block list is unaffected but a restart may not restore it"
+                    );
+                }
+                Err(match e {
+                    mpsc::error::TrySendError::Full(_) => {
+                        HistoryError::Internal("history block queue full".into())
+                    }
+                    mpsc::error::TrySendError::Closed(_) => HistoryError::Closed,
+                })
+            }
+        }
     }
 
     /// Queues a dedup digest notification for one target.
@@ -236,14 +404,24 @@ impl HistorySink {
         }
     }
 
-    /// Emits a signed checkpoint of every chain head now (logs, `meta`,
-    /// `system.checkpoint` notify event) and returns it once written.
+    /// Verifies the chains incrementally, then emits a signed checkpoint of
+    /// the verified heads now (logs, `meta`, file, `system.checkpoint`
+    /// notify event) and returns it once written. Fails while verification
+    /// fails.
     pub async fn checkpoint(&self) -> Result<Checkpoint, HistoryError> {
+        let rep = self.integrity.verify_incremental().await?;
+        if !rep.ok {
+            return Err(HistoryError::Internal(format!(
+                "audit chain verification fails: {}",
+                rep.reason.unwrap_or_default()
+            )));
+        }
         let (tx, rx) = oneshot::channel();
         self.stats.queue_depth.fetch_add(1, Ordering::Relaxed);
         if self
             .tx
             .send(WriteCmd::Checkpoint {
+                heads: rep.heads,
                 force: true,
                 reply: Some(tx),
             })
@@ -258,13 +436,30 @@ impl HistorySink {
             .ok_or_else(|| HistoryError::Internal("checkpoint failed".into()))
     }
 
+    /// On-demand full verification of every chain (O(total rows)); at most
+    /// one runs at a time and calls are rate limited. See
+    /// [`HistoryStore::verify_chain_against`].
+    pub async fn verify_full(
+        &self,
+        external: Option<&Checkpoint>,
+    ) -> Result<VerifyReport, VerifyError> {
+        self.integrity.verify_full(external).await
+    }
+
+    /// Incremental verification now (rows after the newest checkpoint).
+    pub async fn verify_incremental(&self) -> Result<VerifyReport, HistoryError> {
+        self.integrity.verify_incremental().await
+    }
+
     /// Triggers a retention run now.
     pub fn run_retention(&self) -> Result<(), HistoryError> {
         self.enqueue(WriteCmd::Retention)
     }
 
-    /// Waits until everything queued so far has been written.
+    /// Waits until the start-up verification finished and everything queued
+    /// so far has been written.
     pub async fn flush(&self) -> Result<(), HistoryError> {
+        self.integrity.wait_startup(Duration::from_secs(120)).await;
         let (tx, rx) = oneshot::channel();
         self.stats.queue_depth.fetch_add(1, Ordering::Relaxed);
         if self.tx.send(WriteCmd::Flush(tx)).await.is_err() {
@@ -286,9 +481,19 @@ impl EventSink for HistorySink {
         "history"
     }
 
+    /// Never blocks: a full or closed queue drops the event (counted), and
+    /// the warning is rate limited so a flood cannot flood the logs too.
     async fn publish(&self, event: &SecurityEvent) {
         if let Err(e) = self.try_record(event) {
-            tracing::warn!(event_id = %event.id, error = %e, "history event dropped");
+            if let Some(suppressed) = self.drop_log.admit() {
+                tracing::warn!(
+                    event_id = %event.id,
+                    error = %e,
+                    suppressed,
+                    dropped_total = self.stats.dropped.load(Ordering::Relaxed),
+                    "history events dropped"
+                );
+            }
         }
     }
 }
@@ -297,28 +502,68 @@ impl EventSink for HistorySink {
 /// stop (drains the queue).
 pub struct HistoryHandle {
     tx: mpsc::Sender<WriteCmd>,
+    log_tx: mpsc::Sender<LogCmd>,
     stats: Arc<Stats>,
+    integrity: Arc<Integrity>,
     writer: JoinHandle<()>,
-    log_writer: JoinHandle<()>,
+    writer_stop: watch::Sender<bool>,
+    /// Stops the integrity, maintenance and log-writer tasks.
+    aux_stop: watch::Sender<bool>,
+    aux_tasks: Vec<JoinHandle<()>>,
     ticker: Option<JoinHandle<()>>,
-    checkpoint_ticker: Option<JoinHandle<()>>,
 }
 
 impl HistoryHandle {
     pub async fn shutdown(self) {
-        for t in [&self.ticker, &self.checkpoint_ticker]
-            .into_iter()
-            .flatten()
-        {
+        if let Some(t) = &self.ticker {
             t.abort();
         }
+        // Integrity / maintenance tasks first (no checkpoint racing the drain).
+        let _ = self.aux_stop.send(true);
+        // Write everything queued, verify what was written, then let the
+        // writer sign the final checkpoint of exactly those heads.
+        let (ftx, frx) = oneshot::channel();
+        self.stats.queue_depth.fetch_add(1, Ordering::Relaxed);
+        if self.tx.send(WriteCmd::Flush(ftx)).await.is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(30), frx).await;
+        } else {
+            self.stats.queue_depth.fetch_sub(1, Ordering::Relaxed);
+        }
+        let final_heads = match tokio::time::timeout(
+            Duration::from_secs(30),
+            self.integrity.verify_incremental(),
+        )
+        .await
+        {
+            Ok(Ok(rep)) if rep.ok => Some(rep.heads),
+            _ => None,
+        };
         let (done_tx, done_rx) = oneshot::channel();
         self.stats.queue_depth.fetch_add(1, Ordering::Relaxed);
-        if self.tx.send(WriteCmd::Shutdown(done_tx)).await.is_ok() {
-            let _ = done_rx.await;
+        let sent = self
+            .tx
+            .send(WriteCmd::Shutdown {
+                final_heads,
+                done: done_tx,
+            })
+            .await
+            .is_ok();
+        if sent
+            && tokio::time::timeout(Duration::from_secs(30), done_rx)
+                .await
+                .is_err()
+        {
+            tracing::warn!("history writer did not stop within 30s");
         }
+        let _ = self.writer_stop.send(true);
         let _ = self.writer.await;
-        self.log_writer.abort();
+        let (ltx, lrx) = oneshot::channel();
+        if self.log_tx.send(LogCmd::Flush(ltx)).await.is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(10), lrx).await;
+        }
+        for t in self.aux_tasks {
+            let _ = t.await;
+        }
     }
 }
 
@@ -327,62 +572,251 @@ pub async fn start(cfg: &HistoryConfig) -> Result<(Arc<HistorySink>, HistoryHand
     start_with(cfg, HistoryOptions::default()).await
 }
 
+/// Why the durable store could not be opened.
+enum OpenError {
+    /// The operator configuration is invalid: refuse to start.
+    Config(String),
+    /// Anything else (I/O, locks, corruption, key files): degrade.
+    Unavailable(String),
+}
+
+const MAX_RETENTION_DAYS: u32 = MAX_QUERY_DAYS;
+
+fn clamp_days(name: &str, v: u32) -> u32 {
+    if v == 0 {
+        tracing::warn!(
+            "history.retention.{name} = 0 is not supported (it would delete every row each hour); using 1 day"
+        );
+        1
+    } else if v > MAX_RETENTION_DAYS {
+        tracing::warn!(
+            "history.retention.{name} = {v} is out of range; using {MAX_RETENTION_DAYS} days"
+        );
+        MAX_RETENTION_DAYS
+    } else {
+        v
+    }
+}
+
+fn clamp_retention(r: &RetentionConfig) -> (u32, u32) {
+    (
+        clamp_days("events_days", r.events_days),
+        clamp_days("request_log_days", r.request_log_days),
+    )
+}
+
 /// [`start`] with extra options (node name, admin URL, clock, ...).
+///
+/// Returns quickly and degrades instead of failing: when the database,
+/// its directory or a key file is unusable (missing and not creatable,
+/// corrupt, locked, read-only, failed migration, empty key file next to
+/// chained rows, key file writable by others, ...), history runs on a
+/// bounded in-memory store (webhooks still work, blocks live in memory
+/// only), the problem is logged once and reported as `system.degraded`,
+/// and [`HistorySink::status`] shows it. Only an invalid configuration is
+/// an error.
 pub async fn start_with(
     cfg: &HistoryConfig,
     opts: HistoryOptions,
 ) -> Result<(Arc<HistorySink>, HistoryHandle), HistoryError> {
-    let raw_key = match &cfg.raw_encryption_key_file {
-        Some(p) => Some(crypto::load_key_file(p)?),
-        None => None,
-    };
-    let cipher = raw_key.as_ref().map(Cipher::new);
-    let chain_key = resolve_chain_key(cfg, &opts, raw_key.as_ref())?;
-    if cfg.store_raw && cipher.is_none() {
+    if cfg.store_raw && cfg.raw_encryption_key_file.is_none() {
         return Err(HistoryError::Config(
             "history.store_raw requires history.raw_encryption_key_file".into(),
         ));
     }
-    let store = HistoryStore::connect(
-        &cfg.url,
-        StoreOptions {
-            max_connections: opts.max_connections,
-            cipher,
-            chain_key: Some(chain_key),
-            checkpoint_file: checkpoint_file_path(cfg, &opts),
-            clock: opts.clock.clone(),
-        },
-    )
-    .await?;
+    let (events_days, request_log_days) = clamp_retention(&cfg.retention);
     let stats = Arc::new(Stats::default());
+    let health = Health::new();
+    let (tx, rx) = mpsc::channel(opts.queue_capacity.max(1));
+    let (block_tx, block_rx) = mpsc::channel(opts.block_queue_capacity.max(1));
+    let (log_tx, log_rx) = mpsc::channel(opts.request_log_capacity.max(1));
+    let rx = Arc::new(AsyncMutex::new(rx));
+    let block_rx = Arc::new(AsyncMutex::new(block_rx));
+    let log_rx = Arc::new(AsyncMutex::new(log_rx));
     let cx = RowContext {
         node: opts.node.clone(),
         admin_base_url: opts.admin_base_url.clone(),
         trusted_proxies: opts.trusted_proxies.clone(),
     };
-    let writer = Writer::new(
-        store.clone(),
-        cx,
-        stats.clone(),
-        cfg.retention.events_days,
-        cfg.retention.request_log_days,
-        cfg.store_raw,
-    )
-    .await?;
-    let (tx, rx) = mpsc::channel(opts.queue_capacity.max(1));
-    let (log_tx, log_rx) = mpsc::channel(opts.request_log_capacity.max(1));
-    let writer = tokio::spawn(writer.run(rx));
-    let log_writer = tokio::spawn(writer::run_request_log_writer(
-        store.clone(),
-        log_rx,
-        stats.clone(),
-    ));
+    let sqlite_file = db::sqlite_file_path(&cfg.url).map(|p| p.to_path_buf());
+    let deadline = tokio::time::Instant::now() + opts.startup_timeout;
+    let timed_out = || {
+        format!(
+            "opening the history database took longer than {}s (locked, or very slow storage)",
+            opts.startup_timeout.as_secs_f32()
+        )
+    };
+
+    // Durable store and its first writer, within the start-up budget.
+    let mut degraded_reason = None;
+    let mut durable = None;
+    match tokio::time::timeout_at(deadline, open_durable(cfg, &opts)).await {
+        Err(_) => degraded_reason = Some(timed_out()),
+        Ok(Err(OpenError::Config(m))) => return Err(HistoryError::Config(m)),
+        Ok(Err(OpenError::Unavailable(m))) => degraded_reason = Some(m),
+        Ok(Ok((store, raw_enabled))) => {
+            let integrity =
+                Integrity::new(store.clone(), health.clone(), tx.clone(), stats.clone());
+            let deps = WriterDeps {
+                store: store.clone(),
+                cx: cx.clone(),
+                stats: stats.clone(),
+                health: health.clone(),
+                integrity: integrity.clone(),
+                retention: Retention {
+                    events_days,
+                    request_log_days,
+                    max_events: None,
+                },
+                raw_enabled,
+                sqlite: sqlite_file.is_some(),
+            };
+            match tokio::time::timeout_at(deadline, Writer::new(deps.clone())).await {
+                Ok(Ok(w)) => durable = Some((deps, w)),
+                Ok(Err(e)) => {
+                    degraded_reason = Some(format!("cannot read the history database: {e}"));
+                    store.close().await;
+                }
+                Err(_) => {
+                    degraded_reason = Some(timed_out());
+                    store.close().await;
+                }
+            }
+        }
+    }
+    let persistent = durable.is_some();
+    let (deps, first_writer) = match durable {
+        Some(x) => x,
+        None => {
+            let reason = degraded_reason.clone().unwrap_or_default();
+            tracing::error!(
+                reason = %reason,
+                "HISTORY DEGRADED: the history database is unavailable; Shield keeps serving, \
+                 security events are kept only in a bounded in-memory store (webhooks still \
+                 work) and blocks only in memory. Fix the problem and restart Shield."
+            );
+            let store = HistoryStore::connect(
+                "sqlite::memory:",
+                StoreOptions {
+                    max_connections: 1,
+                    cipher: None,
+                    chain_key: Some(ChainKey::random()),
+                    checkpoint_file: None,
+                    clock: opts.clock.clone(),
+                },
+            )
+            .await?;
+            let integrity =
+                Integrity::new(store.clone(), health.clone(), tx.clone(), stats.clone());
+            let deps = WriterDeps {
+                store,
+                cx: cx.clone(),
+                stats: stats.clone(),
+                health: health.clone(),
+                integrity,
+                retention: Retention {
+                    events_days,
+                    request_log_days,
+                    max_events: Some(opts.memory_fallback_events.max(100)),
+                },
+                raw_enabled: false,
+                // Not file-backed: nothing to make durable.
+                sqlite: false,
+            };
+            let w = Writer::new(deps.clone()).await?;
+            (deps, w)
+        }
+    };
+    let store = deps.store.clone();
+    let integrity = deps.integrity.clone();
+    let reporter = Reporter {
+        health: health.clone(),
+        tx: tx.clone(),
+        stats: stats.clone(),
+    };
+
+    let (writer_stop, writer_stop_rx) = watch::channel(false);
+    let (aux_stop, aux_stop_rx) = watch::channel(false);
+    let writer = {
+        let first = Arc::new(std::sync::Mutex::new(Some(first_writer)));
+        let (deps, rx, block_rx) = (deps.clone(), rx.clone(), block_rx.clone());
+        supervise(
+            "history_writer",
+            health.clone(),
+            writer_stop_rx,
+            move || {
+                let first = first.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let (deps, rx, block_rx) = (deps.clone(), rx.clone(), block_rx.clone());
+                async move {
+                    let w = match first {
+                        Some(w) => w,
+                        None => Writer::new(deps)
+                            .await
+                            .map_err(|e| format!("cannot restart the history writer: {e}"))?,
+                    };
+                    w.run(rx, block_rx).await
+                }
+            },
+        )
+    };
+    let mut aux_tasks = Vec::new();
+    {
+        let (store, stats, health2) = (store.clone(), stats.clone(), health.clone());
+        aux_tasks.push(supervise(
+            "history_request_log",
+            health.clone(),
+            aux_stop_rx.clone(),
+            move || {
+                writer::run_request_log_writer(
+                    store.clone(),
+                    log_rx.clone(),
+                    stats.clone(),
+                    health2.clone(),
+                )
+            },
+        ));
+    }
+    {
+        let (integrity, every) = (integrity.clone(), opts.checkpoint_interval);
+        aux_tasks.push(supervise(
+            "history_integrity",
+            health.clone(),
+            aux_stop_rx.clone(),
+            move || integrity.clone().run(every),
+        ));
+    }
+    if let (true, Some(every), Some(db_path)) =
+        (persistent, opts.maintenance_interval, sqlite_file.clone())
+    {
+        let m = Maintenance {
+            store: store.clone(),
+            reporter: reporter.clone(),
+            db_path,
+            max_db_bytes: cfg.max_db_mb.saturating_mul(1024 * 1024),
+            min_free_bytes: cfg.min_free_disk_mb.saturating_mul(1024 * 1024),
+            min_free_pct: cfg.min_free_disk_pct.min(100),
+            every,
+        };
+        aux_tasks.push(supervise(
+            "history_maintenance",
+            health.clone(),
+            aux_stop_rx.clone(),
+            move || m.clone().run(),
+        ));
+    }
+
     let sink = Arc::new(HistorySink {
         tx: tx.clone(),
-        log_tx,
+        block_tx,
+        log_tx: log_tx.clone(),
         store,
         stats: stats.clone(),
-        raw_enabled: cfg.store_raw,
+        raw_enabled: deps.raw_enabled,
+        persistent,
+        reporter: reporter.clone(),
+        integrity: integrity.clone(),
+        drop_log: LogThrottle::new(Duration::from_secs(10)),
+        block_drop_log: LogThrottle::new(Duration::from_secs(10)),
     });
     let ticker = opts.retention_interval.map(|every| {
         let weak = Arc::downgrade(&sink);
@@ -396,40 +830,194 @@ pub async fn start_with(
             }
         })
     });
-    let checkpoint_ticker = opts.checkpoint_interval.map(|every| {
-        let tx = tx.clone();
-        let stats = stats.clone();
-        tokio::spawn(async move {
-            let mut iv = tokio::time::interval(every);
-            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            iv.tick().await;
-            loop {
-                iv.tick().await;
-                stats.queue_depth.fetch_add(1, Ordering::Relaxed);
-                let cmd = WriteCmd::Checkpoint {
-                    force: false,
-                    reply: None,
-                };
-                if tx.try_send(cmd).is_err() {
-                    stats.queue_depth.fetch_sub(1, Ordering::Relaxed);
-                    if tx.is_closed() {
-                        return;
-                    }
-                }
-            }
-        })
-    });
+    if let Some(reason) = degraded_reason {
+        reporter.degraded(
+            "history",
+            &format!(
+                "{reason}; security events are kept only in a bounded in-memory store (webhooks \
+                 still work) and blocks only in memory until Shield restarts with a working \
+                 history database"
+            ),
+            Severity::Critical,
+        );
+    }
     Ok((
         sink,
         HistoryHandle {
             tx,
+            log_tx,
             stats,
+            integrity,
             writer,
-            log_writer,
+            writer_stop,
+            aux_stop,
+            aux_tasks,
             ticker,
-            checkpoint_ticker,
         },
     ))
+}
+
+/// Free-disk watermark, database size cap and WAL truncation.
+#[derive(Clone)]
+struct Maintenance {
+    store: HistoryStore,
+    reporter: Reporter,
+    db_path: PathBuf,
+    max_db_bytes: u64,
+    min_free_bytes: u64,
+    min_free_pct: u8,
+    every: Duration,
+}
+
+/// Health component of the free-disk watermark.
+const DISK_COMPONENT: &str = "history_disk";
+
+impl Maintenance {
+    async fn run(self) -> Result<(), String> {
+        let mut iv = tokio::time::interval(self.every);
+        iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_truncate = tokio::time::Instant::now();
+        let mut last_trim: Option<tokio::time::Instant> = None;
+        loop {
+            iv.tick().await;
+            self.check_disk();
+            if self.max_db_bytes > 0 && last_trim.is_none_or(|t| t.elapsed() >= self.every * 2) {
+                match db::sqlite_used_bytes(self.store.pool()).await {
+                    Ok(used) if used > self.max_db_bytes => {
+                        let target = self.max_db_bytes as f64 * 0.9;
+                        let f = ((used as f64 - target) / used as f64).clamp(0.01, 0.5);
+                        tracing::warn!(
+                            used_mb = used / (1024 * 1024),
+                            max_db_mb = self.max_db_bytes / (1024 * 1024),
+                            "history database above history.max_db_mb; removing the oldest rows"
+                        );
+                        self.reporter
+                            .stats
+                            .queue_depth
+                            .fetch_add(1, Ordering::Relaxed);
+                        if self.reporter.tx.try_send(WriteCmd::Trim(f)).is_err() {
+                            self.reporter
+                                .stats
+                                .queue_depth
+                                .fetch_sub(1, Ordering::Relaxed);
+                        }
+                        last_trim = Some(tokio::time::Instant::now());
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::debug!(error = %e, "cannot measure the history database"),
+                }
+            }
+            if last_truncate.elapsed() >= Duration::from_secs(3600) {
+                last_truncate = tokio::time::Instant::now();
+                if let Err(e) = db::wal_checkpoint(self.store.pool(), "TRUNCATE").await {
+                    tracing::debug!(error = %e, "WAL truncation skipped");
+                }
+            }
+        }
+    }
+
+    fn check_disk(&self) {
+        if self.min_free_bytes == 0 {
+            return;
+        }
+        let Some((free, total)) = fsutil::disk_space(&self.db_path) else {
+            return;
+        };
+        let mut threshold = self.min_free_bytes;
+        if self.min_free_pct > 0 {
+            threshold = threshold.min(total / 100 * u64::from(self.min_free_pct));
+        }
+        let health = &self.reporter.health;
+        let low = health.disk_low();
+        let mib = |b: u64| b / (1024 * 1024);
+        if !low && free < threshold {
+            health.disk_low.store(true, Ordering::Relaxed);
+            self.reporter.degraded(
+                DISK_COMPONENT,
+                &format!(
+                    "free space on the history volume is {} MiB, below the {} MiB watermark \
+                     (history.min_free_disk_mb / min_free_disk_pct): non-critical events, request \
+                     logs and raw bodies are not recorded until space is freed; high/critical \
+                     events, blocks and audit rows still are",
+                    mib(free),
+                    mib(threshold)
+                ),
+                Severity::High,
+            );
+        } else if low && free >= threshold.saturating_add(threshold / 10) {
+            health.disk_low.store(false, Ordering::Relaxed);
+            self.reporter.recovered(DISK_COMPONENT);
+        }
+    }
+}
+
+/// Opens the durable store: key files, data directory, connection,
+/// migrations. Returns the store and whether raw bodies can be stored.
+async fn open_durable(
+    cfg: &HistoryConfig,
+    opts: &HistoryOptions,
+) -> Result<(HistoryStore, bool), OpenError> {
+    let unavailable = |e: HistoryError| OpenError::Unavailable(e.to_string());
+    let raw_key = match &cfg.raw_encryption_key_file {
+        Some(p) => Some(crypto::load_key_file(p).map_err(unavailable)?),
+        None => None,
+    };
+    let cipher = raw_key.as_ref().map(Cipher::new);
+    let chain_key = match resolve_chain_key(cfg, opts, raw_key.as_ref())? {
+        KeySource::Ready(k) => k,
+        KeySource::Invalid(path, msg) => {
+            // Replace it only if nothing was chained with the lost key.
+            let pool = db::connect(&cfg.url, 1).await.map_err(classify)?;
+            let has_rows = db_has_chained_rows(&pool).await.map_err(unavailable);
+            pool.close().await;
+            if has_rows? {
+                return Err(OpenError::Unavailable(format!(
+                    "{msg}, but the history database already holds audit rows chained with the \
+                     original key. The key file was left untouched: restore it from a backup and \
+                     restart (or move the database aside to start a new chain)"
+                )));
+            }
+            ChainKey::new(crypto::replace_chain_key(&path).map_err(unavailable)?)
+        }
+    };
+    let store = HistoryStore::connect(
+        &cfg.url,
+        StoreOptions {
+            max_connections: opts.max_connections,
+            cipher: cipher.clone(),
+            chain_key: Some(chain_key),
+            checkpoint_file: checkpoint_file_path(cfg, opts),
+            clock: opts.clock.clone(),
+        },
+    )
+    .await
+    .map_err(classify)?;
+    Ok((store, cfg.store_raw && cipher.is_some()))
+}
+
+/// Config errors from `db::connect` (unsupported URL / missing feature)
+/// refuse start-up; everything else degrades.
+fn classify(e: HistoryError) -> OpenError {
+    match e {
+        HistoryError::Config(m) => OpenError::Config(m),
+        HistoryError::Db(e) => OpenError::Unavailable(format!("history database: {e}")),
+        other => OpenError::Unavailable(other.to_string()),
+    }
+}
+
+/// True when any chain has rows or a retention anchor.
+async fn db_has_chained_rows(pool: &sqlx::AnyPool) -> Result<bool, HistoryError> {
+    for sql in [
+        "SELECT 1 AS x FROM events LIMIT 1",
+        "SELECT 1 AS x FROM meta WHERE key LIKE 'chain_anchor%' OR key = 'chain_checkpoint' LIMIT 1",
+        "SELECT 1 AS x FROM block_history WHERE seq IS NOT NULL LIMIT 1",
+        "SELECT 1 AS x FROM admin_access_log WHERE seq IS NOT NULL LIMIT 1",
+    ] {
+        if sqlx::query(sql).fetch_optional(pool).await?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Where the latest signed checkpoint is kept outside the database: next to
@@ -449,21 +1037,37 @@ fn checkpoint_file_path(cfg: &HistoryConfig, opts: &HistoryOptions) -> Option<Pa
     Some(PathBuf::from(name))
 }
 
+enum KeySource {
+    Ready(ChainKey),
+    /// The key file exists but holds no key.
+    Invalid(PathBuf, String),
+}
+
+fn key_file_source(p: &std::path::Path) -> Result<KeySource, OpenError> {
+    match crypto::load_or_create_chain_key(p) {
+        Ok(crypto::KeyFileState::Loaded(k) | crypto::KeyFileState::Created(k)) => {
+            Ok(KeySource::Ready(ChainKey::new(k)))
+        }
+        Ok(crypto::KeyFileState::Invalid(msg)) => Ok(KeySource::Invalid(p.to_path_buf(), msg)),
+        Err(e) => Err(OpenError::Unavailable(e.to_string())),
+    }
+}
+
 /// Chain key: dedicated key file, else derived from the raw-body key, else
 /// a key file next to a SQLite database file, else (in-memory) random.
 fn resolve_chain_key(
     cfg: &HistoryConfig,
     opts: &HistoryOptions,
     raw_key: Option<&[u8; 32]>,
-) -> Result<ChainKey, HistoryError> {
+) -> Result<KeySource, OpenError> {
     if let Some(p) = &opts.chain_key_file {
-        return Ok(ChainKey::new(crypto::load_or_create_key_file(p)?));
+        return key_file_source(p);
     }
     if let Some(k) = raw_key {
-        return Ok(ChainKey::derive_from(k));
+        return Ok(KeySource::Ready(ChainKey::derive_from(k)));
     }
     if cfg.url.contains(":memory:") {
-        return Ok(ChainKey::random());
+        return Ok(KeySource::Ready(ChainKey::random()));
     }
     if let Some(db) = db::sqlite_file_path(&cfg.url) {
         let mut name = db.as_os_str().to_owned();
@@ -474,9 +1078,9 @@ fn resolve_chain_key(
             "no dedicated audit chain key configured; using a key file next to the database \
              (keep the key off the database host to make the chain tamper-evident against DB-level access)"
         );
-        return Ok(ChainKey::new(crypto::load_or_create_key_file(&p)?));
+        return key_file_source(&p);
     }
-    Err(HistoryError::Config(
+    Err(OpenError::Config(
         "the audit chain needs a key: set history.raw_encryption_key_file or a chain key file"
             .into(),
     ))

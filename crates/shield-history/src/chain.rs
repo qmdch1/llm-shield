@@ -188,6 +188,8 @@ pub struct TableReport {
     pub reason: Option<String>,
     /// Rows written before the chain existed (migration 0002); not covered.
     pub legacy_unchained: i64,
+    /// Incremental runs: seq of the checkpoint head the walk started after.
+    pub verified_from_seq: Option<i64>,
 }
 
 /// A head the chain must contain (live head or checkpoint).
@@ -327,34 +329,33 @@ impl HistoryStore {
     }
 
     /// Atomically replaces the checkpoint file (temp file, mode 0600,
-    /// fsync, rename).
+    /// fsync, rename, directory fsync).
     pub(crate) fn write_checkpoint_file(&self, cp: &Checkpoint) -> Result<(), HistoryError> {
-        use std::io::Write;
         let Some(path) = &self.inner.checkpoint_file else {
             return Ok(());
         };
         let json = serde_json::to_string(cp)
             .map_err(|e| HistoryError::Internal(format!("checkpoint encode: {e}")))?;
-        let mut tmp_name = path.as_os_str().to_owned();
-        tmp_name.push(".tmp");
-        let tmp = std::path::PathBuf::from(tmp_name);
-        let io = |e: std::io::Error| {
-            HistoryError::Config(format!("checkpoint file {}: {e}", path.display()))
+        crate::fsutil::write_atomic(path, json.as_bytes(), true)
+            .map_err(|e| HistoryError::Internal(format!("checkpoint file {}: {e}", path.display())))
+    }
+
+    /// Moves the checkpoint file aside (`<file>.ahead-<unix ms>`), keeping it
+    /// as evidence. Returns the new path.
+    pub(crate) fn move_checkpoint_file_aside(&self) -> Result<std::path::PathBuf, HistoryError> {
+        let Some(path) = &self.inner.checkpoint_file else {
+            return Err(HistoryError::Internal("no checkpoint file".into()));
         };
-        let _ = std::fs::remove_file(&tmp);
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".ahead-{}", crate::clock::to_ms(self.now())));
+        let aside = std::path::PathBuf::from(name);
+        std::fs::rename(path, &aside).map_err(|e| {
+            HistoryError::Internal(format!("cannot move {} aside: {e}", path.display()))
+        })?;
+        if let Some(dir) = path.parent() {
+            crate::fsutil::sync_dir(dir);
         }
-        let mut f = opts.open(&tmp).map_err(io)?;
-        f.write_all(json.as_bytes())
-            .and_then(|_| f.sync_all())
-            .map_err(io)?;
-        drop(f);
-        std::fs::rename(&tmp, path).map_err(io)
+        Ok(aside)
     }
 
     /// Start-up check: chained rows without any checkpoint outside the
@@ -502,12 +503,39 @@ impl HistoryStore {
         Ok(())
     }
 
-    /// Verifies the events chain and the auxiliary chains against the live
-    /// heads, the stored checkpoint and (optionally) an externally kept
-    /// checkpoint.
+    /// Full verification: re-computes every row of the events chain and
+    /// the auxiliary chains from the anchor / genesis and checks them
+    /// against the live heads, the stored checkpoint, the checkpoint file
+    /// and (optionally) an externally kept checkpoint. O(total rows): use
+    /// it on demand (admin API), never on the request or writer path.
     pub async fn verify_chain_against(
         &self,
         external: Option<&Checkpoint>,
+    ) -> Result<crate::VerifyReport, HistoryError> {
+        self.verify_with(external, VerifyMode::default()).await
+    }
+
+    /// Incremental verification: like [`Self::verify_chain_against`], but
+    /// each chain is walked only after the newest signed checkpoint head
+    /// that is still present unchanged (a checkpoint is only ever signed
+    /// for heads that passed verification). Rows before it are trusted;
+    /// a full walk is needed to re-check them. Cost is proportional to the
+    /// rows written since the last checkpoint.
+    pub async fn verify_chain_incremental(&self) -> Result<crate::VerifyReport, HistoryError> {
+        self.verify_with(
+            None,
+            VerifyMode {
+                incremental: true,
+                ignore_file: false,
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn verify_with(
+        &self,
+        external: Option<&Checkpoint>,
+        mode: VerifyMode,
     ) -> Result<crate::VerifyReport, HistoryError> {
         let key = self.chain_key()?.clone();
         let mut report = crate::VerifyReport {
@@ -522,6 +550,10 @@ impl HistoryStore {
             checkpoint_seq: None,
             checkpoint_ts: None,
             tables: Vec::new(),
+            incremental: mode.incremental,
+            verified_from_seq: None,
+            heads: Vec::new(),
+            truncation: None,
         };
 
         // Heads the chains must reach.
@@ -552,6 +584,7 @@ impl HistoryStore {
             return Ok(fail_report(report, "stored checkpoint is malformed"));
         }
         match self.read_checkpoint_file() {
+            _ if mode.ignore_file => {}
             CheckpointFile::Disabled => {}
             CheckpointFile::Present(cp) => checkpoints.push(("file", cp)),
             CheckpointFile::Invalid(msg) => return Ok(fail_report(report, &msg)),
@@ -573,6 +606,8 @@ impl HistoryStore {
         if let Some(cp) = external {
             checkpoints.push(("external", cp.clone()));
         }
+        // Signed checkpoint heads we may start an incremental walk from.
+        let mut starts: HashMap<String, Vec<(i64, String)>> = HashMap::new();
         for (src, cp) in &checkpoints {
             if !cp.verify_mac(&key) {
                 return Ok(fail_report(
@@ -586,6 +621,12 @@ impl HistoryStore {
                     seq: h.seq,
                     head: h.head.clone(),
                 });
+                if mode.incremental && *src != "external" {
+                    starts
+                        .entry(h.chain.clone())
+                        .or_default()
+                        .push((h.seq, h.head.clone()));
+                }
             }
             let ev_seq = cp.head(EVENTS_CHAIN).map(|h| h.seq);
             if ev_seq >= report.checkpoint_seq {
@@ -594,33 +635,131 @@ impl HistoryStore {
             }
         }
 
-        self.verify_events(
-            &key,
-            &mut report,
-            expected.remove(EVENTS_CHAIN).unwrap_or_default(),
-        )
-        .await?;
+        let ev_start = self
+            .pick_start(
+                EVENTS_CHAIN,
+                starts.remove(EVENTS_CHAIN).unwrap_or_default(),
+            )
+            .await?;
+        let ev_head = self
+            .verify_events(
+                &key,
+                &mut report,
+                expected.remove(EVENTS_CHAIN).unwrap_or_default(),
+                ev_start,
+            )
+            .await?;
+        report.heads.push(ChainHead {
+            chain: EVENTS_CHAIN.into(),
+            seq: ev_head.0,
+            head: ev_head.1,
+        });
         for c in AUX_CHAINS {
-            let t = self
-                .verify_aux(&key, c, expected.remove(c).unwrap_or_default())
+            let start = self
+                .pick_start(c, starts.remove(c).unwrap_or_default())
+                .await?;
+            let (t, head, trunc) = self
+                .verify_aux(&key, c, expected.remove(c).unwrap_or_default(), start)
                 .await?;
             if !t.ok {
                 report.ok = false;
                 if report.reason.is_none() {
                     report.reason = Some(format!("{c}: {}", t.reason.clone().unwrap_or_default()));
                 }
+                if report.truncation.is_none() {
+                    report.truncation = trunc;
+                }
             }
+            report.heads.push(ChainHead {
+                chain: c.into(),
+                seq: head.0,
+                head: head.1,
+            });
             report.tables.push(t);
+        }
+        if report.ok {
+            report.truncation = None;
         }
         Ok(report)
     }
 
+    /// Newest candidate start `(seq, hash)` whose row is still in the chain
+    /// unchanged. `None` = walk from the anchor / genesis.
+    async fn pick_start(
+        &self,
+        chain: &str,
+        mut candidates: Vec<(i64, String)>,
+    ) -> Result<Option<(i64, String)>, HistoryError> {
+        candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
+        candidates.dedup();
+        for (seq, hash) in candidates {
+            if seq <= 0 {
+                continue;
+            }
+            if self.hashes_at(chain, &[seq]).await?.get(&seq) == Some(&hash) {
+                return Ok(Some((seq, hash)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// `seq -> hash` of the given rows of a chain (missing rows are absent).
+    async fn hashes_at(
+        &self,
+        chain: &str,
+        seqs: &[i64],
+    ) -> Result<HashMap<i64, String>, HistoryError> {
+        let mut out = HashMap::new();
+        for chunk in seqs.chunks(100) {
+            let mut w = crate::db::Where::default();
+            let phs: Vec<String> = chunk
+                .iter()
+                .map(|s| w.bind(crate::db::Bind::I64(*s)))
+                .collect();
+            let sql = format!(
+                "SELECT seq, hash FROM {chain} WHERE seq IN ({})",
+                phs.join(", ")
+            );
+            for r in sqlx::query_with(sqlx::AssertSqlSafe(sql), w.args())
+                .fetch_all(self.pool())
+                .await?
+            {
+                out.insert(
+                    r.try_get::<i64, _>("seq")?,
+                    r.try_get::<Option<String>, _>("hash")?.unwrap_or_default(),
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    /// Hashes of expected heads below the walk start (not seen by the walk).
+    async fn lookup_below(
+        &self,
+        chain: &str,
+        expected: &[Expected],
+        walk_from: i64,
+        anchor: &Option<Anchor>,
+    ) -> Result<HashMap<i64, String>, HistoryError> {
+        let seqs: Vec<i64> = expected
+            .iter()
+            .map(|e| e.seq)
+            .filter(|s| *s > 0 && *s < walk_from && anchor.as_ref().is_none_or(|a| a.seq != *s))
+            .collect();
+        if seqs.is_empty() {
+            return Ok(HashMap::new());
+        }
+        self.hashes_at(chain, &seqs).await
+    }
+
+    /// Walks the events chain; returns the head reached `(seq, hash)`.
     async fn verify_events(
         &self,
         key: &ChainKey,
         report: &mut crate::VerifyReport,
         expected: Vec<Expected>,
-    ) -> Result<(), HistoryError> {
+        start: Option<(i64, String)>,
+    ) -> Result<(i64, String), HistoryError> {
         let legacy_seq = self
             .meta(META_LEGACY_SEQ)
             .await?
@@ -639,12 +778,12 @@ impl HistoryStore {
                          (deleted prefix / forged genesis)"
                             .into(),
                     );
-                    return Ok(());
+                    return Ok((0, GENESIS_HASH.into()));
                 }
                 None => {
                     report.ok = false;
                     report.reason = Some("retention anchor is malformed".into());
-                    return Ok(());
+                    return Ok((0, GENESIS_HASH.into()));
                 }
             },
         };
@@ -652,9 +791,21 @@ impl HistoryStore {
             Some(a) => (a.hash.clone(), a.seq + 1),
             None => (GENESIS_HASH.to_string(), 1),
         };
-        let wanted: HashSet<i64> = expected.iter().map(|e| e.seq).collect();
-        let mut seen: HashMap<i64, String> = HashMap::new();
+        // A full walk reads from the very first row, so a stray row below
+        // the anchor is reported as a gap; an incremental one starts after
+        // its checkpoint head.
         let mut after = i64::MIN;
+        if let Some((s, h)) = start.filter(|(s, _)| *s >= expect_seq) {
+            expect_prev = h;
+            expect_seq = s + 1;
+            after = s;
+            report.verified_from_seq = Some(s);
+        }
+        let walk_from = expect_seq;
+        let mut seen = self
+            .lookup_below(EVENTS_CHAIN, &expected, walk_from, &anchor)
+            .await?;
+        let wanted: HashSet<i64> = expected.iter().map(|e| e.seq).collect();
         loop {
             let rows = sqlx::query(safe_sql!(
                 "SELECT {EVENT_COLS} FROM events WHERE seq > $1 ORDER BY seq LIMIT 500"
@@ -685,11 +836,11 @@ impl HistoryStore {
                         "sequence gap: expected {expect_seq}, found {}",
                         ev.row.seq
                     ));
-                    return Ok(());
+                    return Ok((expect_seq - 1, expect_prev));
                 }
                 if ev.prev_hash != expect_prev {
                     fail("prev_hash does not match the previous event".into());
-                    return Ok(());
+                    return Ok((expect_seq - 1, expect_prev));
                 }
                 let legacy = legacy_seq.is_some_and(|l| ev.row.seq <= l);
                 let h = if legacy {
@@ -699,7 +850,7 @@ impl HistoryStore {
                 };
                 if h != ev.hash {
                     fail("content hash mismatch (row or findings modified)".into());
-                    return Ok(());
+                    return Ok((expect_seq - 1, expect_prev));
                 }
                 if legacy_seq == Some(ev.row.seq) {
                     let ok = legacy_seal
@@ -707,7 +858,7 @@ impl HistoryStore {
                         .is_some_and(|s| legacy_seal_ok(key, ev.row.seq, &ev.hash, s));
                     if !ok {
                         fail("legacy chain head does not match its seal".into());
-                        return Ok(());
+                        return Ok((expect_seq - 1, expect_prev));
                     }
                 }
                 if wanted.contains(&ev.row.seq) {
@@ -719,24 +870,27 @@ impl HistoryStore {
             }
         }
         let head_seq = expect_seq - 1;
-        let first = report.first_seq.unwrap_or(expect_seq);
         for e in expected {
-            if let Some(reason) = check_expected(&e, head_seq, first, &anchor, &seen) {
+            if let Some(f) = check_expected(EVENTS_CHAIN, &e, head_seq, walk_from, &anchor, &seen) {
                 report.ok = false;
                 report.broken_seq = Some(head_seq + 1);
-                report.reason = Some(reason);
-                return Ok(());
+                report.reason = Some(f.reason);
+                report.truncation = f.truncation;
+                return Ok((head_seq, expect_prev));
             }
         }
-        Ok(())
+        Ok((head_seq, expect_prev))
     }
 
+    /// Walks one auxiliary chain; returns its report, the head reached and
+    /// truncation details on a truncation failure.
     async fn verify_aux(
         &self,
         key: &ChainKey,
         chain: &str,
         expected: Vec<Expected>,
-    ) -> Result<TableReport, HistoryError> {
+        start: Option<(i64, String)>,
+    ) -> Result<(TableReport, (i64, String), Option<Truncation>), HistoryError> {
         let legacy_unchained: i64 = sqlx::query(safe_sql!(
             "SELECT COUNT(*) AS n FROM {chain} WHERE seq IS NULL"
         ))
@@ -753,6 +907,7 @@ impl HistoryStore {
             broken_seq: None,
             reason: None,
             legacy_unchained,
+            verified_from_seq: start.as_ref().map(|s| s.0),
         };
         let anchor = match self.meta(&anchor_key(chain)).await? {
             None => None,
@@ -764,7 +919,7 @@ impl HistoryStore {
                         "retention anchor is unsigned, malformed or has an invalid signature"
                             .into(),
                     );
-                    return Ok(t);
+                    return Ok((t, (0, GENESIS_HASH.into()), None));
                 }
             },
         };
@@ -772,10 +927,20 @@ impl HistoryStore {
             Some(a) => (a.hash.clone(), a.seq + 1),
             None => (GENESIS_HASH.to_string(), 1),
         };
-        let wanted: HashSet<i64> = expected.iter().map(|e| e.seq).collect();
-        let mut seen: HashMap<i64, String> = HashMap::new();
-        let cols = aux_cols(chain);
         let mut after = i64::MIN;
+        if let Some((s, h)) = start.filter(|(s, _)| *s >= expect_seq) {
+            expect_prev = h;
+            expect_seq = s + 1;
+            after = s;
+        } else {
+            t.verified_from_seq = None;
+        }
+        let walk_from = expect_seq;
+        let mut seen = self
+            .lookup_below(chain, &expected, walk_from, &anchor)
+            .await?;
+        let wanted: HashSet<i64> = expected.iter().map(|e| e.seq).collect();
+        let cols = aux_cols(chain);
         loop {
             let rows = sqlx::query(safe_sql!(
                 "SELECT {cols} FROM {chain} WHERE seq IS NOT NULL AND seq > $1 ORDER BY seq LIMIT 500"
@@ -808,7 +973,7 @@ impl HistoryStore {
                     t.broken_id = Some(row.id);
                     t.broken_seq = Some(row.seq);
                     t.reason = Some(reason);
-                    return Ok(t);
+                    return Ok((t, (expect_seq - 1, expect_prev), None));
                 }
                 if wanted.contains(&row.seq) {
                     seen.insert(row.seq, row.hash.clone());
@@ -819,17 +984,41 @@ impl HistoryStore {
             }
         }
         let head_seq = expect_seq - 1;
-        let first = t.first_seq.unwrap_or(expect_seq);
         for e in expected {
-            if let Some(reason) = check_expected(&e, head_seq, first, &anchor, &seen) {
+            if let Some(f) = check_expected(chain, &e, head_seq, walk_from, &anchor, &seen) {
                 t.ok = false;
                 t.broken_seq = Some(head_seq + 1);
-                t.reason = Some(reason);
-                return Ok(t);
+                t.reason = Some(f.reason);
+                return Ok((t, (head_seq, expect_prev), f.truncation));
             }
         }
-        Ok(t)
+        Ok((t, (head_seq, expect_prev), None))
     }
+}
+
+/// How a verification run walks the chains.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct VerifyMode {
+    /// Start after the newest signed checkpoint head still in the chain.
+    pub incremental: bool,
+    /// Leave the checkpoint file out (used to tell a database that fell
+    /// slightly behind its checkpoint file after a crash from tampering).
+    pub ignore_file: bool,
+}
+
+/// A chain that is shorter than an expected head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Truncation {
+    pub chain: String,
+    /// Where the expected head came from (`live`, `stored checkpoint (..)`, ...).
+    pub source: String,
+    pub expected_seq: i64,
+    pub head_seq: i64,
+}
+
+struct ExpectFailure {
+    reason: String,
+    truncation: Option<Truncation>,
 }
 
 fn fail_report(mut r: crate::VerifyReport, reason: &str) -> crate::VerifyReport {
@@ -838,41 +1027,67 @@ fn fail_report(mut r: crate::VerifyReport, reason: &str) -> crate::VerifyReport 
     r
 }
 
-/// Checks that the walked chain contains an expected head. Returns the
-/// failure reason, if any.
+/// Checks that the chain contains an expected head. `seen` holds the hashes
+/// of walked rows and of rows looked up below `walk_from`.
 fn check_expected(
+    chain: &str,
     e: &Expected,
     head_seq: i64,
-    first_seq: i64,
+    walk_from: i64,
     anchor: &Option<Anchor>,
     seen: &HashMap<i64, String>,
-) -> Option<String> {
+) -> Option<ExpectFailure> {
+    let fail = |reason: String| {
+        Some(ExpectFailure {
+            reason,
+            truncation: None,
+        })
+    };
     if e.seq > head_seq {
-        return Some(format!(
-            "chain truncated: newest seq is {head_seq} but the {} head is at seq {}",
-            e.source, e.seq
-        ));
-    }
-    if let Some(a) = anchor.as_ref().filter(|a| a.seq == e.seq) {
-        return (a.hash != e.head).then(|| {
-            format!(
-                "{} head at seq {} does not match the retention anchor",
+        return Some(ExpectFailure {
+            reason: format!(
+                "chain truncated: newest seq is {head_seq} but the {} head is at seq {}",
                 e.source, e.seq
-            )
+            ),
+            truncation: Some(Truncation {
+                chain: chain.to_string(),
+                source: e.source.clone(),
+                expected_seq: e.seq,
+                head_seq,
+            }),
         });
     }
-    if e.seq == 0 {
-        return (e.head != GENESIS_HASH)
-            .then(|| format!("{} head at seq 0 is not the genesis hash", e.source));
+    if let Some(a) = anchor.as_ref().filter(|a| a.seq == e.seq) {
+        return if a.hash != e.head {
+            fail(format!(
+                "{} head at seq {} does not match the retention anchor",
+                e.source, e.seq
+            ))
+        } else {
+            None
+        };
     }
-    if e.seq < first_seq {
-        // Removed by retention (covered by the signed anchor).
-        return None;
+    if e.seq == 0 {
+        return if e.head != GENESIS_HASH {
+            fail(format!(
+                "{} head at seq 0 is not the genesis hash",
+                e.source
+            ))
+        } else {
+            None
+        };
     }
     match seen.get(&e.seq) {
         Some(h) if *h == e.head => None,
-        _ => Some(format!(
+        Some(_) => fail(format!(
             "{} head at seq {} does not match the stored chain (rewritten history)",
+            e.source, e.seq
+        )),
+        // Not in the table: removed by retention (covered by the signed
+        // anchor) if the anchor is past it, otherwise deleted.
+        None if e.seq < walk_from && anchor.as_ref().is_some_and(|a| a.seq > e.seq) => None,
+        None => fail(format!(
+            "{} head at seq {} is missing from the stored chain (rows deleted)",
             e.source, e.seq
         )),
     }

@@ -106,13 +106,24 @@ pub struct NotifyTargetRow {
     pub enabled: bool,
     pub created_at: String,
     pub source: TargetSource,
+    /// Set when Shield disabled the target at runtime (e.g. its host
+    /// resolves to a refused internal address); no deliveries are created.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled_reason: Option<String>,
 }
 
 impl NotifyTargetRow {
-    /// Severity and type-glob filter.
+    /// Severity and type-glob filter. `system.checkpoint` (96 a day) goes
+    /// only to targets that opt in with a type pattern other than a bare
+    /// `*` that matches it (e.g. `system.checkpoint` or `system.*`).
     pub fn accepts(&self, kind: &str, severity: Severity) -> bool {
-        self.enabled
-            && self.min_severity.is_none_or(|m| severity >= m)
+        if !self.enabled || self.disabled_reason.is_some() {
+            return false;
+        }
+        if kind == crate::CHECKPOINT_EVENT {
+            return self.types.iter().any(|g| g != "*" && glob_match(g, kind));
+        }
+        self.min_severity.is_none_or(|m| severity >= m)
             && (self.types.is_empty() || self.types.iter().any(|g| glob_match(g, kind)))
     }
 }
@@ -205,6 +216,12 @@ pub struct DueDelivery {
     pub block_target: Option<String>,
     /// `block.level` of the event (`principal.*` events).
     pub block_level: Option<i64>,
+    /// Next attempt time stored in the row when it was read (used to claim
+    /// the delivery before sending).
+    pub next_attempt_at_ms: i64,
+    /// The target has a signing secret that cannot be decrypted (wrong key):
+    /// the delivery must fail rather than go out unsigned.
+    pub secret_error: Option<String>,
 }
 
 /// Result of one delivery attempt.
@@ -313,6 +330,15 @@ pub struct VerifyReport {
     pub checkpoint_ts: Option<String>,
     /// Auxiliary chains (`block_history`, `admin_access_log`).
     pub tables: Vec<crate::chain::TableReport>,
+    /// Only rows after the newest verified checkpoint were walked.
+    pub incremental: bool,
+    /// Incremental runs: events seq the walk started after.
+    pub verified_from_seq: Option<i64>,
+    /// Chain heads reached by the walk (events first).
+    pub heads: Vec<crate::chain::ChainHead>,
+    /// Set when the failure is a chain shorter than an expected head.
+    #[serde(skip)]
+    pub truncation: Option<crate::chain::Truncation>,
 }
 
 /// One `request_log` row (metadata only, never the prompt).

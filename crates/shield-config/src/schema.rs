@@ -1650,6 +1650,25 @@ pub struct NotifyConfig {
     /// Base URL of the admin API, used for links in notifications.
     #[serde(default)]
     pub admin_base_url: Option<String>,
+    /// Internal networks webhook targets may resolve to (e.g. `10.0.0.0/8`
+    /// for an on-prem receiver), in addition to `SHIELD_NOTIFY_ALLOWED_NETS`.
+    /// Loopback, link-local (incl. cloud metadata) and catch-all entries
+    /// stay refused unless listed exactly (see shield-notify).
+    #[serde(default)]
+    pub allowed_nets: Vec<IpNet>,
+    /// Most undelivered (pending / failed) deliveries kept per target; the
+    /// oldest lowest-severity ones beyond it are dropped and counted.
+    /// 0 = unlimited.
+    #[serde(default = "d_max_pending_per_target")]
+    pub max_pending_per_target: u32,
+    /// Sustained webhook rate per target (messages per minute). Messages
+    /// over the budget are folded into a periodic digest per event type.
+    /// `system.*` events and digests are never rate limited. 0 = unlimited.
+    #[serde(default = "d_rate_per_minute")]
+    pub rate_per_minute: u32,
+    /// Burst size of the per-target rate limit.
+    #[serde(default = "d_rate_burst")]
+    pub rate_burst: u32,
 }
 
 impl Default for NotifyConfig {
@@ -1659,12 +1678,25 @@ impl Default for NotifyConfig {
             node: None,
             targets: Vec::new(),
             admin_base_url: None,
+            allowed_nets: Vec::new(),
+            max_pending_per_target: d_max_pending_per_target(),
+            rate_per_minute: d_rate_per_minute(),
+            rate_burst: d_rate_burst(),
         }
     }
 }
 
 fn d_dedup() -> u64 {
     300
+}
+fn d_max_pending_per_target() -> u32 {
+    10_000
+}
+fn d_rate_per_minute() -> u32 {
+    60
+}
+fn d_rate_burst() -> u32 {
+    30
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1749,6 +1781,22 @@ pub struct HistoryConfig {
     /// Capacity of the in-memory event queue in front of the writer.
     #[serde(default = "d_queue_size")]
     pub queue_size: usize,
+    /// Optional cap on the space used by the database (MiB). When the
+    /// used pages exceed it, the oldest events are removed early (with a
+    /// signed retention anchor, like normal retention). 0 = no cap.
+    #[serde(default)]
+    pub max_db_mb: u64,
+    /// Free-space watermark of the volume holding a SQLite database (MiB).
+    /// Below it (or below `min_free_disk_pct`, whichever is smaller),
+    /// non-critical events, request logs and raw bodies are not written
+    /// and a `system.degraded` alert is raised; writing resumes
+    /// automatically. 0 = off.
+    #[serde(default = "d_min_free_disk_mb")]
+    pub min_free_disk_mb: u64,
+    /// Free-space watermark as a percentage of the volume size (see
+    /// `min_free_disk_mb`). 0 = use `min_free_disk_mb` only.
+    #[serde(default = "d_min_free_disk_pct")]
+    pub min_free_disk_pct: u8,
 }
 
 impl Default for HistoryConfig {
@@ -1760,8 +1808,18 @@ impl Default for HistoryConfig {
             store_raw: false,
             raw_encryption_key_file: None,
             queue_size: d_queue_size(),
+            max_db_mb: 0,
+            min_free_disk_mb: d_min_free_disk_mb(),
+            min_free_disk_pct: d_min_free_disk_pct(),
         }
     }
+}
+
+fn d_min_free_disk_mb() -> u64 {
+    1024
+}
+fn d_min_free_disk_pct() -> u8 {
+    2
 }
 
 fn d_queue_size() -> usize {
@@ -1775,8 +1833,12 @@ fn d_history_url() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RetentionConfig {
+    /// Days events (and block / admin audit rows) are kept. Values below 1
+    /// are raised to 1 and values above 36500 are lowered to 36500 (with a
+    /// warning) by shield-history.
     #[serde(default = "d_events_days")]
     pub events_days: u32,
+    /// Days request-log rows and raw bodies are kept (same bounds).
     #[serde(default = "d_reqlog_days")]
     pub request_log_days: u32,
 }

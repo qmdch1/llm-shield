@@ -79,17 +79,34 @@ pub(crate) fn restrict_db_files(path: &std::path::Path) {
     let _ = path;
 }
 
+/// Size limit SQLite keeps the WAL file at after a checkpoint (64 MiB).
+const JOURNAL_SIZE_LIMIT: i64 = 64 * 1024 * 1024;
+
 pub(crate) async fn connect(url: &str, max_connections: u32) -> Result<AnyPool, HistoryError> {
     sqlx::any::install_default_drivers();
     let db_file = sqlite_file_path(url);
-    if let Some(p) = db_file {
-        precreate_private(p);
-    }
     if url.starts_with("postgres") && !cfg!(feature = "postgres") {
         return Err(HistoryError::Config(
             "PostgreSQL URL given but shield-history was built without the `postgres` feature"
                 .into(),
         ));
+    }
+    if !is_sqlite_url(url) && !url.starts_with("postgres") {
+        return Err(HistoryError::Config(format!(
+            "history.url must start with sqlite: or postgres: (got {:?})",
+            url.split(':').next().unwrap_or("")
+        )));
+    }
+    if let Some(p) = db_file {
+        if let Some(dir) = p.parent() {
+            crate::fsutil::ensure_private_dir(dir).map_err(|e| {
+                HistoryError::Internal(format!(
+                    "cannot create the history data directory {}: {e}",
+                    dir.display()
+                ))
+            })?;
+        }
+        precreate_private(p);
     }
     let sqlite = is_sqlite_url(url);
     let memory = url.contains(":memory:");
@@ -115,6 +132,10 @@ pub(crate) async fn connect(url: &str, max_connections: u32) -> Result<AnyPool, 
                     conn.execute("PRAGMA foreign_keys = ON").await?;
                     conn.execute("PRAGMA busy_timeout = 5000").await?;
                     conn.execute("PRAGMA synchronous = NORMAL").await?;
+                    conn.execute(sqlx::AssertSqlSafe(format!(
+                        "PRAGMA journal_size_limit = {JOURNAL_SIZE_LIMIT}"
+                    )))
+                    .await?;
                 }
                 Ok(())
             })
@@ -132,6 +153,49 @@ pub(crate) async fn connect(url: &str, max_connections: u32) -> Result<AnyPool, 
         restrict_db_files(p);
     }
     Ok(pool)
+}
+
+/// `PRAGMA wal_checkpoint(<mode>)` on SQLite (no-op elsewhere). Returns
+/// whether the checkpoint completed (no reader / writer kept it busy).
+pub(crate) async fn wal_checkpoint(
+    pool: &AnyPool,
+    mode: &'static str,
+) -> Result<bool, HistoryError> {
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "PRAGMA wal_checkpoint({mode})"
+    )))
+    .fetch_optional(pool)
+    .await?;
+    Ok(match row {
+        Some(r) => r.try_get::<i64, _>(0).map(|busy| busy == 0).unwrap_or(true),
+        None => true,
+    })
+}
+
+/// Bytes of the SQLite database actually in use (pages minus free pages).
+pub(crate) async fn sqlite_used_bytes(pool: &AnyPool) -> Result<u64, HistoryError> {
+    let one = |sql: &'static str| async move {
+        sqlx::query(sql)
+            .fetch_one(pool)
+            .await
+            .and_then(|r| r.try_get::<i64, _>(0))
+    };
+    let pages = one("PRAGMA page_count").await?;
+    let free = one("PRAGMA freelist_count").await?;
+    let size = one("PRAGMA page_size").await?;
+    Ok((pages.saturating_sub(free).max(0) as u64).saturating_mul(size.max(0) as u64))
+}
+
+/// True for errors caused by the row itself (constraint violations), as
+/// opposed to the database being unavailable (I/O, locked, full, read-only).
+pub(crate) fn is_row_error(e: &HistoryError) -> bool {
+    match e {
+        HistoryError::Db(sqlx::Error::Database(d)) => {
+            !matches!(d.kind(), sqlx::error::ErrorKind::Other)
+        }
+        HistoryError::Db(_) => false,
+        _ => true,
+    }
 }
 
 async fn migrate(pool: &AnyPool) -> Result<(), HistoryError> {
@@ -220,6 +284,12 @@ impl Where {
             out.push_str(part);
         }
         self.clauses.push(out);
+    }
+
+    /// Pushes a clause whose placeholders were already created with
+    /// [`Self::bind`].
+    pub fn push_raw(&mut self, clause: String) {
+        self.clauses.push(clause);
     }
 
     pub fn sql(&self) -> String {
