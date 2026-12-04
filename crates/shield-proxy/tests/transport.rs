@@ -630,6 +630,76 @@ async fn upgrade_requests_get_400() {
     assert_eq!(s.mock.hits(), 2);
 }
 
+/// `CONNECT host:443` (authority-form target, raw over TCP) gets 405 with
+/// `Allow`, a closed connection (tunnel bytes sent after it are never parsed
+/// as requests), a `protocol_connect` event and a block-list strike; nothing
+/// reaches the upstream. `TRACE` is refused the same way (rule
+/// `method_not_allowed`).
+#[tokio::test]
+async fn connect_and_trace_get_405() {
+    let bl = Arc::new(TestBlockList::default());
+    let s = start(|r| r, {
+        let bl = bl.clone();
+        |r| r.with_blocklist(bl)
+    })
+    .await;
+    for _ in 0..2 {
+        let mut c = TcpStream::connect(addr(&s)).await.unwrap();
+        let req = format!(
+            "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n\
+             GET /v1/models HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {CLIENT_KEY}\r\n\r\n"
+        );
+        c.write_all(req.as_bytes()).await.unwrap();
+        let (reply, closed) = read_until_close(&mut c, Duration::from_secs(2)).await;
+        assert!(reply.starts_with("HTTP/1.1 405"), "{reply}");
+        assert!(reply.contains("method_not_allowed"), "{reply}");
+        let lower = reply.to_ascii_lowercase();
+        assert!(lower.contains("\r\nallow: get, head, post"), "{reply}");
+        assert!(lower.contains("connection: close"), "{reply}");
+        assert_eq!(
+            reply.matches("HTTP/1.1 ").count(),
+            1,
+            "tunnel bytes: {reply}"
+        );
+        assert!(closed, "connection must be closed");
+    }
+    assert_eq!(s.mock.hits(), 0);
+    let evs = rule_events(&s.sink, "protocol_connect");
+    assert_eq!(evs.len(), 1, "aggregated per address: {evs:?}");
+    assert_eq!(evs[0].stage, shield_core::Stage::Transport);
+    assert_eq!(evs[0].source.peer_ip.to_string(), "127.0.0.1");
+    {
+        let v = bl.violations.lock().unwrap();
+        assert_eq!(v.len(), 2, "every refused CONNECT is a strike: {v:?}");
+        assert!(v
+            .iter()
+            .all(|v| v.enforced && v.findings[0].rule_id == "protocol_connect"));
+    }
+
+    let mut c = TcpStream::connect(addr(&s)).await.unwrap();
+    c.write_all(b"TRACE /v1/models HTTP/1.1\r\nHost: x\r\n\r\n")
+        .await
+        .unwrap();
+    let (reply, closed) = read_until_close(&mut c, Duration::from_secs(2)).await;
+    assert!(reply.starts_with("HTTP/1.1 405"), "{reply}");
+    assert!(
+        reply.to_ascii_lowercase().contains("\r\nallow: "),
+        "{reply}"
+    );
+    assert!(closed);
+    assert_eq!(rule_events(&s.sink, "method_not_allowed").len(), 1);
+    assert_eq!(bl.violations.lock().unwrap().len(), 3);
+    assert_eq!(s.mock.hits(), 0);
+
+    // A plain request is unaffected.
+    let mut c = TcpStream::connect(addr(&s)).await.unwrap();
+    let plain =
+        format!("GET /v1/models HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {CLIENT_KEY}\r\n\r\n");
+    c.write_all(plain.as_bytes()).await.unwrap();
+    let (reply, _) = read_until_close(&mut c, Duration::from_millis(500)).await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+}
+
 /// HEADERS (END_STREAM | END_HEADERS) for `GET /v1/models` with an
 /// authorization header and one extra literal header (HPACK literal
 /// without indexing, new name).

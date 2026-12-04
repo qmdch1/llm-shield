@@ -11,6 +11,9 @@
 //!    `Connection: upgrade`) get 400, an aggregated event and (HTTP/1) a
 //!    closed connection (D107; after the per-IP rate limit). HTTP/2 never
 //!    gets here: connection-specific headers make the stream malformed.
+//!    `CONNECT` and `TRACE` get 405 with `Allow`, an aggregated event
+//!    (`protocol_connect` / `method_not_allowed`), a block-list strike and
+//!    (HTTP/1) a closed connection.
 //!    Browser origin control + DNS-rebinding Host check (D106, after the
 //!    per-IP rate limit; `/healthz` gets the Host check only); CORS
 //!    preflights from allowlisted origins are answered here.
@@ -73,6 +76,10 @@ pub(crate) const RULE_H2_STREAM_FLOOD: &str = "h2_stream_flood";
 pub(crate) const RULE_SLOW_BODY: &str = "body_rate_too_low";
 /// Protocol upgrade request refused (D107).
 pub(crate) const RULE_UPGRADE: &str = "protocol_upgrade";
+/// `CONNECT` (tunnel / open-proxy attempt) refused.
+pub(crate) const RULE_CONNECT: &str = "protocol_connect";
+/// Wrong method for a served path; also `TRACE` (refused for every path).
+pub(crate) const RULE_METHOD_NOT_ALLOWED: &str = "method_not_allowed";
 
 /// Transport rejections that unauthenticated or flooding clients can
 /// trigger once per request or connection (404, probes, 401, 405, 429, IP
@@ -86,7 +93,7 @@ const AGGREGATED_RULES: &[&str] = &[
     "inflight_per_client",
     "path_not_allowed",
     "admin_endpoint_probe",
-    "method_not_allowed",
+    RULE_METHOD_NOT_ALLOWED,
     "auth_failure",
     crate::origin::RULE_CROSS_SITE,
     crate::origin::RULE_NULL,
@@ -96,6 +103,7 @@ const AGGREGATED_RULES: &[&str] = &[
     RULE_H2_STREAM_FLOOD,
     RULE_SLOW_BODY,
     RULE_UPGRADE,
+    RULE_CONNECT,
 ];
 
 /// Grace period before `inbound.http.min_body_rate_bps` is enforced.
@@ -589,6 +597,28 @@ async fn handle_inner(
         return Ok(refuse_upgrade(req.version()));
     }
 
+    // CONNECT (tunnel / open-proxy attempt; authority-form target, so it
+    // never matches a served path) and TRACE (cross-site tracing) are
+    // refused for every target: 405 with `Allow`, an aggregated event and a
+    // block-list strike, and (HTTP/1) a closed connection so tunnel bytes
+    // sent after the request are never parsed.
+    if method == Method::CONNECT || method == Method::TRACE {
+        let (rule, reason) = if method == Method::CONNECT {
+            (RULE_CONNECT, "connect (tunnel) refused")
+        } else {
+            (RULE_METHOD_NOT_ALLOWED, "trace refused")
+        };
+        cx.transport_event(
+            Category::ProtocolViolation,
+            rule,
+            Severity::Medium,
+            reason,
+            true,
+        )
+        .await;
+        return Ok(refuse_method(req.version(), guard.enabled()));
+    }
+
     // Browser origin control and DNS-rebinding Host check (D106). After
     // the per-IP rate limit; events are aggregated per address and rule.
     if guard.enabled() {
@@ -695,7 +725,7 @@ async fn handle_inner(
     if method != endpoint.method() {
         cx.transport_event(
             Category::ProtocolViolation,
-            "method_not_allowed",
+            RULE_METHOD_NOT_ALLOWED,
             Severity::Low,
             "method not allowed",
             false,
@@ -1397,6 +1427,27 @@ fn refuse_upgrade(version: axum::http::Version) -> Response {
     resp
 }
 
+/// 405 for a method Shield never serves (`CONNECT`, `TRACE`), with an
+/// `Allow` header listing the methods it does serve (`OPTIONS` only when
+/// browser origin control answers CORS preflights). On HTTP/1 the
+/// connection is closed after the response, like a refused upgrade.
+fn refuse_method(version: axum::http::Version, preflight: bool) -> Response {
+    let mut resp = ApiError::method_not_allowed().into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::ALLOW,
+        HeaderValue::from_static(if preflight {
+            "GET, HEAD, POST, OPTIONS"
+        } else {
+            "GET, HEAD, POST"
+        }),
+    );
+    if version <= axum::http::Version::HTTP_11 {
+        h.insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    resp
+}
+
 /// A block-level finding of the risk tracker (`risk.cumulative` /
 /// `risk.oracle`).
 fn risk_finding(rule: &'static str, evidence: String) -> Finding {
@@ -1828,6 +1879,18 @@ mod tests {
         assert!(check_request_id(&HeaderMap::new(), id, false).is_ok());
         let e = check_request_id(&HeaderMap::new(), id, true).unwrap_err();
         assert_eq!(e.status, StatusCode::BAD_GATEWAY);
+    }
+
+    #[test]
+    fn refused_methods_carry_allow() {
+        use axum::http::Version;
+        let r = refuse_method(Version::HTTP_11, false);
+        assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(r.headers()[header::ALLOW], "GET, HEAD, POST");
+        assert_eq!(r.headers()[header::CONNECTION], "close");
+        let r = refuse_method(Version::HTTP_2, true);
+        assert_eq!(r.headers()[header::ALLOW], "GET, HEAD, POST, OPTIONS");
+        assert!(!r.headers().contains_key(header::CONNECTION));
     }
 
     #[test]
