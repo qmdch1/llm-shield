@@ -461,6 +461,47 @@ mod tests {
             .as_u16())
     }
 
+    /// Opens `n` connections that the listener keeps (none closed within
+    /// 100 ms). The server frees a slot only when it notices a close, so a
+    /// connection dropped just before (e.g. a finished ping) may still hold
+    /// one for a moment on a slow machine: retry until all `n` are held.
+    async fn hold(addr: std::net::SocketAddr, n: usize) -> Vec<tokio::net::TcpStream> {
+        for _ in 0..100 {
+            let mut held = Vec::new();
+            for _ in 0..n {
+                held.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+            }
+            let mut all = true;
+            for c in &mut held {
+                all &= !closed_within(c, Duration::from_millis(100)).await;
+            }
+            if all {
+                return held;
+            }
+            drop(held);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("could not hold {n} connections");
+    }
+
+    /// Retries `f` until it returns `Ok` (a freed slot is noticed
+    /// asynchronously), up to 5 s.
+    async fn eventually<T, E: std::fmt::Debug, F, Fut>(mut f: F) -> T
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, E>>,
+    {
+        let mut last = None;
+        for _ in 0..100 {
+            match f().await {
+                Ok(v) => return v,
+                Err(e) => last = Some(e),
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("never succeeded: {last:?}");
+    }
+
     /// Both caps on the plaintext admin listener: connections over the
     /// cap are closed at once; a freed slot is reusable.
     #[tokio::test]
@@ -478,9 +519,8 @@ mod tests {
         ] {
             let addr = start_plain(limits).await;
             assert_eq!(plain_ping(addr).await.unwrap(), 200, "{limits:?}");
-            let mut h1 = TcpStream::connect(addr).await.unwrap();
-            let h2 = TcpStream::connect(addr).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut held = hold(addr, 2).await;
+            let (h2, mut h1) = (held.pop().unwrap(), held.pop().unwrap());
             let mut over = TcpStream::connect(addr).await.unwrap();
             assert!(
                 closed_within(&mut over, Duration::from_secs(1)).await,
@@ -490,9 +530,8 @@ mod tests {
             // Holders are not affected.
             assert!(!closed_within(&mut h1, Duration::from_millis(200)).await);
             drop(h2);
-            tokio::time::sleep(Duration::from_millis(100)).await;
             assert_eq!(
-                plain_ping(addr).await.unwrap(),
+                eventually(|| plain_ping(addr)).await,
                 200,
                 "{limits:?}: slot freed"
             );
@@ -512,19 +551,16 @@ mod tests {
         };
         let (url, sca, alice, _bob, _m, dir) = start_with("required", &[], limits).await;
         let addr = url.trim_start_matches("https://").to_string();
-        let mut holder = TcpStream::connect(&addr).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let sock: std::net::SocketAddr = addr.parse().unwrap();
+        let mut holder = hold(sock, 1).await.pop().unwrap();
         let mut over = TcpStream::connect(&addr).await.unwrap();
         assert!(closed_within(&mut over, Duration::from_secs(1)).await);
         assert!(get(&url, &client(&sca, Some(&alice))).await.is_err());
         // The holder is still waiting in its handshake.
         assert!(!closed_within(&mut holder, Duration::from_millis(200)).await);
         drop(holder);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(
-            get(&url, &client(&sca, Some(&alice))).await.unwrap(),
-            (200, "pong".into())
-        );
+        let c = client(&sca, Some(&alice));
+        assert_eq!(eventually(|| get(&url, &c)).await, (200, "pong".into()));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
