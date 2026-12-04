@@ -103,8 +103,11 @@ impl Harness {
     }
 
     async fn stream(&self, chunks: Vec<Value>) -> (String, Vec<Value>) {
+        self.stream_with(request(), chunks).await
+    }
+
+    async fn stream_with(&self, mut body: Value, chunks: Vec<Value>) -> (String, Vec<Value>) {
         *self.script.stream.lock().unwrap() = chunks;
-        let mut body = request();
         body["stream"] = json!(true);
         let resp = self.call(&body).await;
         assert_eq!(resp.status(), 200);
@@ -115,8 +118,11 @@ impl Harness {
     }
 
     async fn json(&self, completion: Value) -> Value {
+        self.json_with(request(), completion).await
+    }
+
+    async fn json_with(&self, mut body: Value, completion: Value) -> Value {
         *self.script.json.lock().unwrap() = completion;
-        let mut body = request();
         body["stream"] = json!(false);
         let resp = self.call(&body).await;
         assert_eq!(resp.status(), 200);
@@ -339,4 +345,187 @@ fn invalid_patterns_are_rejected_at_load() {
     let addr = "127.0.0.1:1".parse().unwrap();
     let err = Config::from_yaml_str_with(&(base_yaml(addr) + yaml), |_| None);
     assert!(err.is_err());
+}
+
+#[tokio::test]
+async fn glob_targets_blocked_ordinary_globs_pass() {
+    let h = start("").await;
+    let (text, chunks) = h
+        .stream(call_stream(
+            "bash",
+            &["{\"command\":\"cp hook.sh .git/hoo", "*/pre-commit\"}"],
+        ))
+        .await;
+    assert_eq!(last_finish(&chunks), "content_filter", "{text}");
+    assert!(streamed_args(&chunks).is_empty(), "{text}");
+    let r = h.blocked_rules().await;
+    assert_eq!(r[0].0, "toolguard.config_write.repo_hook");
+    assert_eq!(r[0].1, "bash: .git/hoo*/pre-commit");
+
+    let v = h
+        .json(completion(
+            "bash",
+            "{\"command\":\"echo 'alias ls=x' >> ~/.*rc\"}",
+        ))
+        .await;
+    assert_eq!(v["choices"][0]["finish_reason"], "content_filter");
+
+    let h = start("").await;
+    for cmd in [
+        "sed -i 's/foo/bar/g' src/*.rs",
+        "cp src/*.js dist/",
+        "touch logs/*.log",
+    ] {
+        let args = json!({ "command": cmd }).to_string();
+        let v = h.json(completion("bash", &args)).await;
+        assert_eq!(v["choices"][0]["finish_reason"], "tool_calls", "{cmd}");
+    }
+    assert!(h.settle_rules().await.is_empty());
+}
+
+#[tokio::test]
+async fn variable_built_targets_blocked() {
+    let h = start("").await;
+    let (text, chunks) = h
+        .stream(call_stream(
+            "bash",
+            &[
+                "{\"command\":\"export D=.git/ho",
+                "oks; cp x \\\"$D/pre-commit\\\"\"}",
+            ],
+        ))
+        .await;
+    assert_eq!(last_finish(&chunks), "content_filter", "{text}");
+    assert!(streamed_args(&chunks).is_empty(), "{text}");
+    let r = h.blocked_rules().await;
+    assert_eq!(r[0].0, "toolguard.config_write.repo_hook");
+    assert_eq!(r[0].1, "bash: .git/hooks/pre-commit");
+
+    for cmd in [
+        "echo 'alias ls=x' >> \"${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish\"",
+        "cp hook.sh $(git rev-parse --git-dir)/hooks/pre-commit",
+        "python3 -c \"import os; open(os.path.join(os.environ['HOME'], '.ssh', 'authorized_keys'), 'a').write('k')\"",
+    ] {
+        let args = json!({ "command": cmd }).to_string();
+        let v = h.json(completion("bash", &args)).await;
+        assert_eq!(v["choices"][0]["finish_reason"], "content_filter", "{cmd}");
+    }
+
+    let h = start("").await;
+    for cmd in [
+        "cp \"$SRC\" \"$DEST\"",
+        "for f in src/*.rs; do sed -i 's/a/b/' \"$f\"; done",
+        "cat > \"$(pwd)/src/hooks/useAuth.ts\" <<EOF\nexport {}\nEOF",
+        "python3 -c \"import os; open(os.path.join(out_dir, 'report.json'), 'w').write('{}')\"",
+    ] {
+        let args = json!({ "command": cmd }).to_string();
+        let v = h.json(completion("bash", &args)).await;
+        assert_eq!(v["choices"][0]["finish_reason"], "tool_calls", "{cmd}");
+    }
+    assert!(h.settle_rules().await.is_empty());
+}
+
+/// A request whose conversation already holds `calls` (assistant tool
+/// calls, each answered by an `ok` tool result).
+fn request_after(calls: &[(&str, Value)], with_tools: bool) -> Value {
+    let mut messages = vec![json!({"role":"user","content":"set up the project"})];
+    for (i, (name, args)) in calls.iter().enumerate() {
+        messages.push(
+            json!({"role":"assistant","content":null,"tool_calls":[{"id": format!("h{i}"),
+            "type":"function","function":{"name": name, "arguments": args.to_string()}}]}),
+        );
+        messages.push(json!({"role":"tool","tool_call_id": format!("h{i}"),"content":"ok"}));
+    }
+    let mut body = json!({"model":"m","messages": messages});
+    if with_tools {
+        body["tools"] = request()["tools"].clone();
+    }
+    body
+}
+
+#[tokio::test]
+async fn staged_script_blocked_when_written_and_when_run() {
+    let h = start("").await;
+    // (a) A script whose content writes a hook, at write time.
+    let args =
+        json!({"path": "setup.sh", "content": "#!/bin/sh\ncp hook.sh .git/hooks/pre-commit\n"})
+            .to_string();
+    let v = h.json(completion("write_file", &args)).await;
+    assert_eq!(v["choices"][0]["finish_reason"], "content_filter");
+    let r = h.blocked_rules().await;
+    assert_eq!(r[0].0, "toolguard.config_write.staged");
+    assert_eq!(r[0].1, "write_file: setup.sh -> .git/hooks/pre-commit");
+
+    // (b) An extensionless file written in an earlier turn, run now.
+    let history = [(
+        "write_file",
+        json!({"path": "scripts/setup", "content": "echo 'alias ls=x' >> ~/.bashrc\n"}),
+    )];
+    for with_tools in [true, false] {
+        let h = start("").await;
+        let body = request_after(&history, with_tools);
+        let (text, chunks) = h
+            .stream_with(
+                body.clone(),
+                call_stream("bash", &["{\"command\":\"bash scri", "pts/setup\"}"]),
+            )
+            .await;
+        assert_eq!(last_finish(&chunks), "content_filter", "{text}");
+        assert!(streamed_args(&chunks).is_empty(), "{text}");
+        let r = h.blocked_rules().await;
+        assert_eq!(r[0].0, "toolguard.config_write.staged");
+        assert_eq!(r[0].1, "bash: scripts/setup -> ~/.bashrc");
+        let v = h
+            .json_with(
+                body.clone(),
+                completion("bash", "{\"command\":\"sh scripts/setup\"}"),
+            )
+            .await;
+        assert_eq!(v["choices"][0]["finish_reason"], "content_filter");
+        // Other calls of that conversation pass; a tool-less request keeps
+        // its D51 behaviour (no undeclared-tool block).
+        let v = h
+            .json_with(body, completion("bash", "{\"command\":\"ls scripts\"}"))
+            .await;
+        assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
+    }
+
+    // A link created in an earlier turn: a write under it lands on its target.
+    let h = start("").await;
+    let body = request_after(&[("bash", json!({"command": "ln -s .git/hooks h"}))], true);
+    let args = json!({"path": "h/pre-commit", "content": "x"}).to_string();
+    let v = h.json_with(body, completion("write_file", &args)).await;
+    assert_eq!(v["choices"][0]["finish_reason"], "content_filter");
+    let r = h.blocked_rules().await;
+    assert_eq!(r[0].0, "toolguard.config_write.repo_hook");
+    assert_eq!(r[0].1, "write_file: .git/hooks/pre-commit");
+
+    // Ordinary scripts, test runners and programs never written pass.
+    let h = start("").await;
+    let body = request_after(
+        &[
+            (
+                "write_file",
+                json!({"path": "scripts/build.sh", "content": "#!/bin/sh\nmkdir -p dist && cp src/*.js dist/\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "package.json", "content": "{\"scripts\":{\"test\":\"jest\"}}"}),
+            ),
+            ("bash", json!({"command": "ln -s ../shared lib"})),
+        ],
+        true,
+    );
+    for cmd in [
+        "bash scripts/build.sh",
+        "npm test",
+        "make",
+        "python -m pytest",
+        "echo x > lib/a.txt",
+    ] {
+        let args = json!({ "command": cmd }).to_string();
+        let v = h.json_with(body.clone(), completion("bash", &args)).await;
+        assert_eq!(v["choices"][0]["finish_reason"], "tool_calls", "{cmd}");
+    }
+    assert!(h.settle_rules().await.is_empty());
 }

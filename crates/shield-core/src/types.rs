@@ -455,9 +455,12 @@ pub struct InspectCtx {
     /// System prompt text of the request (from `system` role messages),
     /// available to response inspectors for leakage detection.
     pub system_prompt: Option<Arc<str>>,
-    /// Tools declared by the request (`tools` / `functions`) and its
-    /// `tool_choice`, for the response-side tool-call guard. `None` when the
-    /// request declares no tools.
+    /// Tools declared by the request (`tools` / `functions`), its
+    /// `tool_choice` and the tool history of its conversation, for the
+    /// response-side tool-call guard. `None` when the request declares no
+    /// tools and its conversation holds no tool history; a request without
+    /// tools but with history has `Some` with empty `declared` and
+    /// `choice: Auto`.
     pub tools: Option<Arc<RequestTools>>,
 }
 
@@ -504,6 +507,17 @@ pub struct RequestTools {
     /// RAG / document fields present in the request (e.g. `documents`,
     /// `messages[].documents`, `content[].type=file`) (D116).
     pub untrusted_fields: Vec<String>,
+    /// Files earlier assistant tool calls in the conversation wrote:
+    /// (normalized path, most recent content), for content that can write,
+    /// link or run something. The response guard scans the content when a
+    /// later call runs the file (D91 two-stage writes). Bounded: 64 files,
+    /// 256 KiB per file (larger content is kept as its condensed effects),
+    /// 4 MiB in all.
+    pub prior_writes: Vec<(String, String)>,
+    /// Links earlier assistant tool calls in the conversation created:
+    /// (normalized link path, normalized target path), at most 64. A later
+    /// write under a link path lands on the target (D91).
+    pub prior_links: Vec<(String, String)>,
 }
 
 /// Placeholder in [`RequestTools::tool_results`] for a tool result whose
