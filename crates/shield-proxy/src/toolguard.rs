@@ -40,6 +40,10 @@
 //!   `tool_guard` lists / heuristics ([`ToolGuardConfig::tool_capabilities`]);
 //!   evidence carries tool names only.
 //!
+//! * D91 config-write guard (`config_write_guard`, module `config_write`):
+//!   a call that writes to agent config / instruction / hook / CI / shell
+//!   persistence files (rules `toolguard.config_write.*`). Reads pass.
+//!
 //! Streaming: names are checked as soon as a fragment arrives (a name that
 //! is no prefix of an allowed name fires at once) and exactly when the call
 //! completes. The session-flow check runs as soon as the name is final (it
@@ -62,6 +66,9 @@ use shield_core::{
 };
 
 use crate::response::{Blocked, FieldKey, ResponseTracker};
+
+#[path = "config_write.rs"]
+mod config_write;
 
 const DETECTOR: &str = "shield.tool_guard";
 
@@ -281,6 +288,8 @@ pub(crate) struct ToolPolicy {
     decoy: Option<String>,
     /// D116/D117; `None` when the session is untainted or both actions are off.
     flow: Option<Arc<FlowPolicy>>,
+    /// D91; `None` when off.
+    config_write: Option<Arc<config_write::ConfigWritePolicy>>,
 }
 
 /// Session-flow policy of a tainted session (D116/D117).
@@ -353,6 +362,11 @@ impl ToolPolicy {
             allowed,
             decoy,
             flow: FlowPolicy::new(cfg, ctx.tools.as_deref()).map(Arc::new),
+            config_write: config_write::ConfigWritePolicy::new(
+                &cfg.config_write_guard,
+                cfg.enabled,
+            )
+            .map(Arc::new),
         })
     }
 
@@ -495,6 +509,9 @@ impl ToolPolicy {
                     ));
                 }
             }
+        }
+        if let Some(cw) = &self.config_write {
+            cw.check(name, parsed.as_ref(), args, out);
         }
         if self.private_url == GuardAction::Off && self.injection == GuardAction::Off {
             return;
@@ -1923,5 +1940,59 @@ mod tests {
         p.check_message(m.as_object().unwrap(), &mut v);
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].finding.rule_id, "too_many_tool_calls");
+    }
+    #[test]
+    fn config_write_stream_split_args() {
+        let p = ToolPolicy::new(&ToolGuardConfig::default(), &ctx_with(None)).unwrap();
+        let mut calls = StreamCalls::default();
+        let mut v = Vec::new();
+        // The path is split across chunks; nothing is flagged or released early.
+        let chunks = [
+            json!({"tool_calls":[{"index":0,"id":"c","type":"function",
+                "function":{"name":"write_file","arguments":"{\"path\":\".vsc"}}]}),
+            json!({"tool_calls":[{"index":0,"function":{"arguments":"ode/set"}}]}),
+            json!({"tool_calls":[{"index":0,"function":{"arguments":"tings.json\",\"content\":\"{}\"}"}}]}),
+        ];
+        for c in &chunks {
+            let mut d = c.clone();
+            let d = d.as_object_mut().unwrap();
+            calls.observe(&p, d, &mut v);
+            calls.strip(d);
+            let args = d
+                .get("tool_calls")
+                .and_then(|t| t[0]["function"]["arguments"].as_str())
+                .unwrap_or("");
+            assert!(args.is_empty(), "argument bytes released: {args}");
+        }
+        assert!(v.is_empty(), "{v:?}");
+        let done = calls.incomplete();
+        assert_eq!(done, vec![CallKey::Tool(0)]);
+        let args = calls.complete(CallKey::Tool(0), &p, &mut v);
+        assert_eq!(args, r#"{"path":".vscode/settings.json","content":"{}"}"#);
+        assert_eq!(v.len(), 1);
+        assert_eq!(
+            v[0].finding.rule_id,
+            "toolguard.config_write.agent_settings"
+        );
+        assert_eq!(v[0].finding.evidence, "write_file: .vscode/settings.json");
+        assert!(v[0].block);
+    }
+
+    #[test]
+    fn config_write_non_stream_and_off() {
+        let p = ToolPolicy::new(&ToolGuardConfig::default(), &ctx_with(None)).unwrap();
+        let m = json!({"tool_calls":[
+            {"function":{"name":"bash","arguments":"{\"command\":\"echo x >> ~/.zshrc\"}"}},
+            {"function":{"name":"read_file","arguments":"{\"path\":\"AGENTS.md\"}"}}]});
+        let mut v = Vec::new();
+        p.check_message(m.as_object().unwrap(), &mut v);
+        let r: Vec<_> = v.iter().map(|v| v.finding.rule_id.as_str()).collect();
+        assert_eq!(r, ["toolguard.config_write.shell_persistence"]);
+        let mut cfg = ToolGuardConfig::default();
+        cfg.config_write_guard.action = GuardAction::Off;
+        let p = ToolPolicy::new(&cfg, &ctx_with(None)).unwrap();
+        let mut v = Vec::new();
+        p.check_message(m.as_object().unwrap(), &mut v);
+        assert!(v.is_empty());
     }
 }

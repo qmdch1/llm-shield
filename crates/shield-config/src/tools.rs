@@ -28,6 +28,42 @@ pub struct PinnedTool {
     pub sha256: String,
 }
 
+/// `tool_guard.config_write_guard` (D91): tool calls that write to agent
+/// configuration, instruction or auto-executed hook files (`AGENTS.md`,
+/// `.vscode/settings.json`, `.cursor/mcp.json`, `.git/hooks/*`, CI
+/// workflows, shell rc files, ...). Reads are never blocked.
+///
+/// Patterns are path globs matched case-insensitively against the
+/// normalized path, on whole `/`-separated segments at the END of the
+/// path: `*`/`?` inside a segment, `**` any number of segments, a trailing
+/// `/` means everything under that directory. `AGENTS.md` matches
+/// `AGENTS.md` and `a/b/agents.md` but not `docs/agents.md.bak`;
+/// `.github/workflows/` matches every file under any `.github/workflows`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigWriteGuardConfig {
+    /// `block` (default), `alert` or `off`.
+    #[serde(default = "d_block")]
+    pub action: GuardAction,
+    /// Extra protected paths on top of the built-in list.
+    #[serde(default)]
+    pub extra_patterns: Vec<String>,
+    /// Paths the agent may write although a built-in or extra pattern
+    /// matches (e.g. `AGENTS.md` in a repo that lets the agent edit it).
+    #[serde(default)]
+    pub allow_patterns: Vec<String>,
+}
+
+impl Default for ConfigWriteGuardConfig {
+    fn default() -> Self {
+        Self {
+            action: GuardAction::Block,
+            extra_patterns: Vec::new(),
+            allow_patterns: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolGuardConfig {
@@ -111,6 +147,9 @@ pub struct ToolGuardConfig {
     /// holds untrusted content but has not accessed private data (D116).
     #[serde(default = "d_alert")]
     pub tainted_external_calls: GuardAction,
+    /// Writes to agent config / instruction / hook files (D91).
+    #[serde(default)]
+    pub config_write_guard: ConfigWriteGuardConfig,
 }
 
 /// Capability classes of one tool (D116/D117).
@@ -244,6 +283,7 @@ impl Default for ToolGuardConfig {
             capability_heuristics: true,
             lethal_trifecta: GuardAction::Block,
             tainted_external_calls: GuardAction::Alert,
+            config_write_guard: ConfigWriteGuardConfig::default(),
         }
     }
 }
@@ -307,6 +347,16 @@ impl ToolGuardConfig {
                 }
             }
         }
+        for (key, list) in [
+            ("extra_patterns", &self.config_write_guard.extra_patterns),
+            ("allow_patterns", &self.config_write_guard.allow_patterns),
+        ] {
+            for p in list {
+                if let Some(why) = bad_path_pattern(p) {
+                    e.push(format!("tool_guard.config_write_guard.{key}: {p:?} {why}"));
+                }
+            }
+        }
         for p in &self.pinned {
             if p.sha256.len() != 64 || !p.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
                 e.push(format!(
@@ -335,8 +385,39 @@ impl ToolGuardConfig {
                     .to_string(),
             );
         }
+        let c = &self.config_write_guard;
+        if self.enabled
+            && c.action == GuardAction::Off
+            && (!c.extra_patterns.is_empty() || !c.allow_patterns.is_empty())
+        {
+            w.push(
+                "tool_guard.config_write_guard: action is off, its patterns are unused".to_string(),
+            );
+        }
         w
     }
+}
+
+/// Why `p` is not a usable path pattern (`None` = fine). Wildcard-only
+/// patterns are rejected: as `allow_patterns` they would disable the guard,
+/// as `extra_patterns` they would block every write.
+fn bad_path_pattern(p: &str) -> Option<&'static str> {
+    if p.trim().is_empty() {
+        return Some("must not be empty");
+    }
+    if p.len() > 256 {
+        return Some("is longer than 256 bytes");
+    }
+    if p.chars().any(char::is_control) {
+        return Some("must not contain control characters");
+    }
+    if !p
+        .chars()
+        .any(|c| !matches!(c, '*' | '?' | '/' | '\\' | '.'))
+    {
+        return Some("must contain a literal name, not only wildcards");
+    }
+    None
 }
 
 #[cfg(test)]
@@ -385,6 +466,33 @@ mod tests {
         assert!(c.warnings().is_empty());
         c.capability_heuristics = false;
         assert_eq!(c.warnings().len(), 1);
+    }
+
+    #[test]
+    fn config_write_guard_config() {
+        let c: ToolGuardConfig = serde_yaml::from_str(
+            "config_write_guard:\n  action: alert\n  extra_patterns: ['deploy/', '*.secrets.yml']\n  allow_patterns: ['AGENTS.md']\n",
+        )
+        .unwrap();
+        assert_eq!(c.config_write_guard.action, GuardAction::Alert);
+        assert!(c.validate().is_empty());
+        assert_eq!(
+            ToolGuardConfig::default().config_write_guard.action,
+            GuardAction::Block
+        );
+        for bad in ["", "  ", "**", "*", "**/*", "/", "a\nb"] {
+            let c = ToolGuardConfig {
+                config_write_guard: ConfigWriteGuardConfig {
+                    allow_patterns: vec![bad.into()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert_eq!(c.validate().len(), 1, "{bad:?}");
+        }
+        assert!(
+            serde_yaml::from_str::<ToolGuardConfig>("config_write_guard:\n  bogus: 1\n").is_err()
+        );
     }
 
     #[test]
