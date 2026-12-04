@@ -425,3 +425,63 @@ async fn webhook_secret_is_encrypted_at_rest_without_a_raw_key() {
     assert_eq!(store.target_secret(&t).unwrap().as_deref(), Some("legacy"));
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn legacy_plain_secrets_are_resealed_on_open() {
+    use sqlx::Row;
+    let e = env();
+    let key_file = e._dir.path().join("chain.key");
+    let mk = || HistoryOptions {
+        chain_key_file: Some(key_file.clone()),
+        ..opts(&e.clock)
+    };
+    let (sink, handle) = start_with(&e.cfg, mk()).await.unwrap();
+    let store = sink.store().clone();
+    store
+        .sync_config_targets(&[NotifyTarget {
+            url: "https://all.example/hook".into(),
+            min_severity: None,
+            types: vec![],
+            secret: Some("x".into()),
+            format: None,
+        }])
+        .await
+        .unwrap();
+    sqlx::query("UPDATE notify_targets SET secret_enc = 'plain:legacy-secret'")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    handle.shutdown().await;
+
+    let (sink, handle) = start_with(&e.cfg, mk()).await.unwrap();
+    let store = sink.store().clone();
+    let stored: String = sqlx::query("SELECT secret_enc FROM notify_targets")
+        .fetch_one(store.pool())
+        .await
+        .unwrap()
+        .get("secret_enc");
+    assert!(!stored.starts_with("plain:"), "{stored}");
+    assert!(!stored.contains("legacy-secret"), "{stored}");
+    let t = store.targets().remove(0);
+    assert_eq!(
+        store.target_secret(&t).unwrap().as_deref(),
+        Some("legacy-secret")
+    );
+    handle.shutdown().await;
+
+    // A further open leaves the sealed value alone and still decrypts it.
+    let (sink, handle) = start_with(&e.cfg, mk()).await.unwrap();
+    let store = sink.store().clone();
+    let again: String = sqlx::query("SELECT secret_enc FROM notify_targets")
+        .fetch_one(store.pool())
+        .await
+        .unwrap()
+        .get("secret_enc");
+    assert_eq!(again, stored);
+    let t = store.targets().remove(0);
+    assert_eq!(
+        store.target_secret(&t).unwrap().as_deref(),
+        Some("legacy-secret")
+    );
+    handle.shutdown().await;
+}

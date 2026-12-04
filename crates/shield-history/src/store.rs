@@ -295,6 +295,7 @@ impl HistoryStore {
                 wake: Notify::new(),
             }),
         };
+        store.reseal_legacy_secrets().await?;
         store.reload_targets().await?;
         store.init_aux_heads().await?;
         Ok(store)
@@ -887,6 +888,42 @@ impl HistoryStore {
                 .or_else(|_| derived.open_str(enc, SECRET_AAD)),
             None => derived.open_str(enc, SECRET_AAD),
         }
+    }
+
+    /// Re-seals legacy `plain:` target secrets with the current key (D85),
+    /// in one transaction; each row is updated only if it still holds the
+    /// value that was read. The decrypted value does not change. Returns
+    /// the number of rows sealed.
+    async fn reseal_legacy_secrets(&self) -> Result<usize, HistoryError> {
+        let rows = sqlx::query(
+            "SELECT id, secret_enc FROM notify_targets WHERE secret_enc LIKE 'plain:%'",
+        )
+        .fetch_all(&self.inner.pool)
+        .await?;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self.inner.pool.begin().await?;
+        let mut n = 0;
+        for r in &rows {
+            let (id, old) = (s(r, "id")?, s(r, "secret_enc")?);
+            let Some(plain) = old.strip_prefix("plain:") else {
+                continue;
+            };
+            let sealed = self.seal_secret(plain)?;
+            let res = sqlx::query(
+                "UPDATE notify_targets SET secret_enc = $1 WHERE id = $2 AND secret_enc = $3",
+            )
+            .bind(sealed)
+            .bind(&id)
+            .bind(&old)
+            .execute(&mut *tx)
+            .await?;
+            n += res.rows_affected() as usize;
+        }
+        tx.commit().await?;
+        tracing::info!(sealed = n, "re-sealed legacy plaintext webhook secrets");
+        Ok(n)
     }
 
     /// Decrypted secret of a target.
