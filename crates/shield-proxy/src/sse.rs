@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::time::Instant;
 
 use bytes::Bytes;
-use futures::{Stream, StreamExt};
+use futures::{FutureExt, Stream, StreamExt};
 use serde_json::{json, Map, Value};
 use shield_config::GuardAction;
 use shield_core::{ActiveRequestGuard, InspectCtx, Stage};
@@ -102,6 +102,12 @@ fn parse_event(raw: &[u8]) -> Option<String> {
     }
     data
 }
+
+/// Output size at which draining ready upstream items stops.
+const DRAIN_MAX_BYTES: usize = 32 * 1024;
+/// Upstream items handled per drain, so a fast upstream cannot starve the
+/// runtime.
+const DRAIN_MAX_ITEMS: usize = 256;
 
 type Upstream = Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>;
 
@@ -233,10 +239,39 @@ impl StreamInspector {
                     biased;
                     r = next_check(&mut st.moderation), if checking => st.on_check(r).await,
                     _ = sleep_until(deadline), if deadline.is_some() => st.flush_coalesced(),
-                    item = st.upstream.next(), if reading => st.on_upstream(item),
+                    item = st.upstream.next(), if reading => {
+                        st.on_upstream(item);
+                        st.drain_ready();
+                    }
                 }
             }
         })
+    }
+
+    /// Handles further upstream items that are already available, so many
+    /// small chunks become one client write. Never waits: stops at the first
+    /// pending read, and wherever the `select!` above would have preferred
+    /// something else (a moderation result or an elapsed coalescer
+    /// deadline), after a close or block, or once enough output is queued.
+    /// Items are still handled one at a time, in order, so a block or close
+    /// mid-batch ends the drain before anything later is looked at.
+    fn drain_ready(&mut self) {
+        for _ in 0..DRAIN_MAX_ITEMS {
+            if self.done || self.closing || self.out.len() >= DRAIN_MAX_BYTES {
+                return;
+            }
+            if self.moderation.as_ref().is_some_and(|m| m.has_inflight()) {
+                return;
+            }
+            let due = self.coalescer.as_ref().and_then(Coalescer::deadline);
+            if due.is_some_and(|d| d <= Instant::now()) {
+                return;
+            }
+            match self.upstream.next().now_or_never() {
+                Some(item) => self.on_upstream(item),
+                None => return,
+            }
+        }
     }
 
     fn on_upstream(&mut self, item: Option<reqwest::Result<Bytes>>) {
@@ -956,5 +991,122 @@ mod tests {
         let mut p = SseParser::default();
         let ev = p.push(b": ping\n\nevent: x\ndata: a\ndata: b\n\n").unwrap();
         assert_eq!(ev, vec!["a\nb"]);
+    }
+
+    // ---- output batching (drain of ready upstream items)
+
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Arc;
+
+    use shield_config::Config;
+    use shield_core::{Registry, Source};
+
+    fn state(extra: &str) -> AppState {
+        let yaml = format!(
+            "upstream:\n  url: \"http://127.0.0.1:9\"\nauth:\n  keys:\n    - id: k\n      key: \"client-key-123\"\nintegrity_probe:\n  enabled: false\n{extra}"
+        );
+        let config = Arc::new(Config::from_yaml_str_with(&yaml, |_| None).expect("config"));
+        AppState::new(config, Registry::new()).expect("state")
+    }
+
+    fn inspector(state: AppState, upstream: Upstream) -> StreamInspector {
+        let source = Source::from_peer(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let ctx = InspectCtx::new(
+            uuid::Uuid::nil(),
+            source,
+            Stage::ResponseChunk,
+            "/v1/chat/completions",
+        );
+        StreamInspector::new(state, Endpoint::ChatCompletions, upstream, ctx, None, None)
+    }
+
+    fn event(content: &str) -> Bytes {
+        let v = json!({"id":"c1","object":"chat.completion.chunk","created":1,"model":"m",
+            "choices":[{"index":0,"delta":{"content":content},"logprobs":null,"finish_reason":null}]});
+        Bytes::from(format!("data: {v}\n\n"))
+    }
+
+    fn items(pieces: &[String]) -> Vec<Bytes> {
+        let mut v: Vec<Bytes> = pieces.iter().map(|p| event(p)).collect();
+        v.push(Bytes::from_static(b"data: [DONE]\n\n"));
+        v
+    }
+
+    /// Every item is immediately ready.
+    fn ready(items: Vec<Bytes>) -> Upstream {
+        Box::pin(futures::stream::iter(items.into_iter().map(Ok)))
+    }
+
+    /// Every item needs one extra poll, so nothing is ever drained.
+    fn trickle(items: Vec<Bytes>) -> Upstream {
+        Box::pin(futures::stream::unfold(
+            items.into_iter(),
+            |mut it| async move {
+                tokio::task::yield_now().await;
+                it.next().map(|b| (Ok(b), it))
+            },
+        ))
+    }
+
+    async fn collect(st: StreamInspector) -> Vec<Bytes> {
+        st.into_body_stream().map(|r| r.unwrap()).collect().await
+    }
+
+    /// Events of a body without the per-run random fields.
+    fn normalized(body: &[Bytes]) -> Vec<Value> {
+        let text = String::from_utf8(body.concat()).unwrap();
+        text.split("\n\n")
+            .filter(|e| !e.is_empty())
+            .map(
+                |e| match serde_json::from_str::<Value>(e.strip_prefix("data: ").unwrap()) {
+                    Ok(Value::Object(mut m)) => {
+                        for k in ["obfuscation", "created", "id"] {
+                            m.remove(k);
+                        }
+                        Value::Object(m)
+                    }
+                    _ => Value::String(e.to_string()),
+                },
+            )
+            .collect()
+    }
+
+    fn pieces(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!(" w{i}")).collect()
+    }
+
+    #[tokio::test]
+    async fn ready_chunks_are_batched_with_identical_body() {
+        let p = pieces(200);
+        let batched = collect(inspector(state(""), ready(items(&p)))).await;
+        let single = collect(inspector(state(""), trickle(items(&p)))).await;
+        assert_eq!(normalized(&batched), normalized(&single));
+        assert!(
+            batched.len() * 4 < single.len(),
+            "{} batched vs {} single writes",
+            batched.len(),
+            single.len()
+        );
+        assert!(batched.iter().all(|b| b.len() < 32 * 1024 + 4096));
+    }
+
+    #[tokio::test]
+    async fn block_mid_batch_truncates_like_unbatched() {
+        let extra = "stream:\n  loop_breaker:\n    action: block\n";
+        let mut p = vec!["Here is a poem: ".to_string()];
+        for _ in 0..100 {
+            p.push("po".into());
+            p.push("em ".into());
+        }
+        p.extend(pieces(50));
+        let batched = collect(inspector(state(extra), ready(items(&p)))).await;
+        let single = collect(inspector(state(extra), trickle(items(&p)))).await;
+        assert_eq!(normalized(&batched), normalized(&single));
+        let text = String::from_utf8(batched.concat()).unwrap();
+        assert!(text.contains("content_filter"), "{text}");
+        assert!(text.ends_with("data: [DONE]\n\n"));
+        // Nothing after the block point reached the client.
+        assert!(!text.contains(" w49"), "{text}");
+        assert!(text.matches("poem").count() < 60);
     }
 }

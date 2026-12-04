@@ -239,8 +239,11 @@ const SYMBOL_SPAN_FACTOR: usize = 4;
 /// pass over 64 counters (vectorized) regardless of the window size; only
 /// the last 64 characters are kept.
 pub(crate) struct LoopDetector {
-    /// `last[k]` = the character `k + 1` positions back.
-    last: [char; MAX_PERIOD],
+    /// Doubled ring buffer: `hist[head + k]` is the character `k + 1`
+    /// positions back (`k < MAX_PERIOD`). Every write goes to both halves so
+    /// the window is always contiguous (no per-char shifting).
+    hist: [u32; 2 * MAX_PERIOD],
+    head: usize,
     /// `run[p - 1]` = current run length for period `p`.
     run: [u32; MAX_PERIOD],
     /// Run length that fires for units with a letter/digit (MAX = never).
@@ -274,7 +277,8 @@ impl LoopDetector {
         }
         Some(Self {
             // A sentinel no text contains in a long run.
-            last: ['\u{FFFF}'; MAX_PERIOD],
+            hist: [u32::from('\u{FFFF}'); 2 * MAX_PERIOD],
+            head: 0,
             run: [0; MAX_PERIOD],
             need,
             need_symbols,
@@ -290,15 +294,18 @@ impl LoopDetector {
             return None;
         }
         for c in text.chars() {
+            let c = u32::from(c);
             // `hot`: some period reached its (letter/digit) threshold.
             let mut hot = false;
-            for k in 0..MAX_PERIOD {
-                let same = u32::from(self.last[k] == c);
-                self.run[k] = self.run[k].saturating_add(1) * same;
-                hot |= self.run[k] >= self.need[k];
+            let window = &self.hist[self.head..self.head + MAX_PERIOD];
+            for ((run, &prev), &need) in self.run.iter_mut().zip(window).zip(&self.need) {
+                let mask = 0u32.wrapping_sub(u32::from(prev == c));
+                *run = run.saturating_add(1) & mask;
+                hot |= *run >= need;
             }
-            self.last.copy_within(0..MAX_PERIOD - 1, 1);
-            self.last[0] = c;
+            self.head = (self.head + MAX_PERIOD - 1) % MAX_PERIOD;
+            self.hist[self.head] = c;
+            self.hist[self.head + MAX_PERIOD] = c;
             if !hot {
                 continue;
             }
@@ -308,7 +315,10 @@ impl LoopDetector {
                     continue;
                 }
                 let p = k + 1;
-                if run >= self.need_symbols[k] || self.last[..p].iter().any(|c| c.is_alphanumeric())
+                if run >= self.need_symbols[k]
+                    || self.hist[self.head..self.head + p]
+                        .iter()
+                        .any(|&c| char::from_u32(c).is_some_and(char::is_alphanumeric))
                 {
                     self.fired = true;
                     return Some((p, run as usize / p + 1));
@@ -349,6 +359,190 @@ impl LoopDetector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Verbatim copy of the pre-optimization detector (shifting array).
+    struct RefDetector {
+        last: [char; MAX_PERIOD],
+        run: [u32; MAX_PERIOD],
+        need: [u32; MAX_PERIOD],
+        need_symbols: [u32; MAX_PERIOD],
+        fired: bool,
+    }
+
+    impl RefDetector {
+        fn new(cfg: &LoopBreakerConfig) -> Self {
+            let threshold = |p: usize, span: usize| {
+                let repeats = cfg.min_repeats.max(span.div_ceil(p)).max(2);
+                if repeats.saturating_mul(p) > cfg.window_chars {
+                    u32::MAX
+                } else {
+                    u32::try_from((repeats - 1) * p).unwrap_or(u32::MAX)
+                }
+            };
+            let mut need = [u32::MAX; MAX_PERIOD];
+            let mut need_symbols = [u32::MAX; MAX_PERIOD];
+            for p in 1..=MAX_PERIOD {
+                need[p - 1] = threshold(p, cfg.min_span_chars);
+                need_symbols[p - 1] =
+                    threshold(p, cfg.min_span_chars.saturating_mul(SYMBOL_SPAN_FACTOR));
+            }
+            Self {
+                last: ['\u{FFFF}'; MAX_PERIOD],
+                run: [0; MAX_PERIOD],
+                need,
+                need_symbols,
+                fired: false,
+            }
+        }
+
+        fn push(&mut self, text: &str) -> Option<(usize, usize)> {
+            if self.fired {
+                return None;
+            }
+            for c in text.chars() {
+                let mut hot = false;
+                for k in 0..MAX_PERIOD {
+                    let same = u32::from(self.last[k] == c);
+                    self.run[k] = self.run[k].saturating_add(1) * same;
+                    hot |= self.run[k] >= self.need[k];
+                }
+                self.last.copy_within(0..MAX_PERIOD - 1, 1);
+                self.last[0] = c;
+                if !hot {
+                    continue;
+                }
+                for k in 0..MAX_PERIOD {
+                    let run = self.run[k];
+                    if run < self.need[k] {
+                        continue;
+                    }
+                    let p = k + 1;
+                    if run >= self.need_symbols[k]
+                        || self.last[..p].iter().any(|c| c.is_alphanumeric())
+                    {
+                        self.fired = true;
+                        return Some((p, run as usize / p + 1));
+                    }
+                }
+            }
+            None
+        }
+    }
+
+    /// Feeds `chunks` to both detectors; every push result must match.
+    fn assert_same(cfg: &LoopBreakerConfig, chunks: &[String]) {
+        let mut new = LoopDetector::new(cfg).unwrap();
+        let mut old = RefDetector::new(cfg);
+        for (i, c) in chunks.iter().enumerate() {
+            assert_eq!(new.push(c), old.push(c), "chunk {i} of {chunks:?}");
+        }
+    }
+
+    /// Cuts `text` at random char boundaries.
+    fn random_split(rng: &mut impl rand::Rng, text: &str) -> Vec<String> {
+        let chars: Vec<char> = text.chars().collect();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < chars.len() {
+            let n = rng.random_range(1..=40).min(chars.len() - i);
+            out.push(chars[i..i + n].iter().collect());
+            i += n;
+        }
+        out
+    }
+
+    fn random_text(rng: &mut impl rand::Rng, alphabet: &[char], len: usize) -> String {
+        (0..len)
+            .map(|_| alphabet[rng.random_range(0..alphabet.len())])
+            .collect()
+    }
+
+    #[test]
+    fn matches_reference_on_generated_inputs() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0xD63);
+        let letters: Vec<char> = "abcdefghij".chars().collect();
+        let symbols: Vec<char> = "-=_*# \t|.+".chars().collect();
+        let mixed: Vec<char> = "ab-= 1_*".chars().collect();
+        let wide: Vec<char> = "aé한字😀\u{FFFF}-あ".chars().collect();
+        let tiny: Vec<char> = "ab".chars().collect();
+        let alphabets = [&letters, &symbols, &mixed, &wide, &tiny];
+        let cfgs = [
+            LoopBreakerConfig::default(),
+            LoopBreakerConfig {
+                min_repeats: 3,
+                min_span_chars: 8,
+                window_chars: 400,
+                ..LoopBreakerConfig::default()
+            },
+            LoopBreakerConfig {
+                min_repeats: 2,
+                min_span_chars: 0,
+                window_chars: 5000,
+                ..LoopBreakerConfig::default()
+            },
+        ];
+        for cfg in &cfgs {
+            for round in 0..300 {
+                let alpha = alphabets[round % alphabets.len()];
+                let n0 = rng.random_range(0..200);
+                let mut text = random_text(&mut rng, alpha, n0);
+                // Repeated units of periods 1..=70, padded by noise.
+                let period = 1 + round % 70;
+                let unit = random_text(&mut rng, alpha, period);
+                let reps = rng.random_range(2..=(6000 / period).max(3));
+                text.push_str(&unit.repeat(reps));
+                let n1 = rng.random_range(0..50);
+                text.push_str(&random_text(&mut rng, alpha, n1));
+                if round % 5 == 0 {
+                    // A second, different loop after the first.
+                    let u2 = random_text(&mut rng, alpha, 1 + round % 13);
+                    text.push_str(&u2.repeat(rng.random_range(2..400)));
+                }
+                assert_same(cfg, &[text.clone()]);
+                assert_same(cfg, &random_split(&mut rng, &text));
+            }
+            // Pure random strings.
+            for round in 0..200 {
+                let alpha = alphabets[round % alphabets.len()];
+                let n = rng.random_range(0..3000);
+                let text = random_text(&mut rng, alpha, n);
+                assert_same(cfg, &random_split(&mut rng, &text));
+            }
+        }
+    }
+
+    /// Timing comparison; run with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "micro-benchmark"]
+    fn bench_loop_detector() {
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        let alpha: Vec<char> = "abcdefghijklmnopqrstuvwxyz ,.".chars().collect();
+        let text = random_text(&mut rng, &alpha, 4_000_000);
+        let cfg = LoopBreakerConfig::default();
+        let chunks: Vec<&str> = text
+            .as_bytes()
+            .chunks(64)
+            .map(|b| std::str::from_utf8(b).unwrap())
+            .collect();
+        let mut old = RefDetector::new(&cfg);
+        let t = std::time::Instant::now();
+        for c in &chunks {
+            std::hint::black_box(old.push(c));
+        }
+        let t_old = t.elapsed();
+        let mut new = LoopDetector::new(&cfg).unwrap();
+        let t = std::time::Instant::now();
+        for c in &chunks {
+            std::hint::black_box(new.push(c));
+        }
+        let t_new = t.elapsed();
+        eprintln!(
+            "loop detector, 4M chars: old {t_old:?}, new {t_new:?}, speedup {:.2}x",
+            t_old.as_secs_f64() / t_new.as_secs_f64()
+        );
+    }
 
     fn det() -> LoopDetector {
         LoopDetector::new(&LoopBreakerConfig::default()).unwrap()
