@@ -324,6 +324,8 @@ tool_guard:
   # and CI, shell-persistence or package auto-exec files (AGENTS.md, CLAUDE.md,
   # .vscode/settings.json, .cursor/**, .claude/**, .mcp.json, .git/hooks/**,
   # .github/workflows/**, ~/.bashrc, .npmrc, ...). Reads are never blocked.
+  # Also caught: globbed, variable/substitution-built and 8.3 short-name targets, links to
+  # protected paths, and scripts written now and run later (rule toolguard.config_write.staged).
   config_write_guard:
     action: block                # block | alert | off
     extra_patterns: []           # e.g. ["deploy/", "*.secrets.yml"]
