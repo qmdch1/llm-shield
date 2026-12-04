@@ -29,15 +29,18 @@
 //! connection with GOAWAY. On top of that, a connection that opens more
 //! than `http2_max_streams_per_sec` streams within a second is dropped, an
 //! `h2_stream_flood` event is emitted and the peer gets a block-list
-//! violation. The rate is checked in fixed windows: a burst can reach up
-//! to twice the limit before it is caught.
+//! violation. The rate is a sliding window (see [`StreamWindow`]): no span
+//! of one second ever admits more than the limit, and the full limit is
+//! available as a burst.
 //!
 //! Peer addresses are canonical: a dual-stack listener's `::ffff:a.b.c.d`
 //! is handled as `a.b.c.d` by every list and counter.
 //!
-//! Per request the connection only touches two atomic counters (streams
-//! opened, streams open) and compares the first with the rate window;
-//! timers and the rest of the checks are per connection.
+//! Per request the connection touches two atomic counters (streams opened,
+//! streams open) and, on HTTP/2 with a stream rate limit, its own
+//! (uncontended, per-connection) rate window; timers and the rest of the
+//! checks are per connection. Nothing on the request path is shared
+//! between connections.
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -243,13 +246,12 @@ struct ConnStats {
     opened: AtomicU64,
     /// Requests whose response has not been fully sent (or reset) yet.
     active: AtomicUsize,
-    /// HTTP/2 streams allowed per rate window (`0` = no limit).
-    max_per_window: u64,
-    /// `opened` when the current rate window started.
-    window_base: AtomicU64,
-    /// Start of the current rate window (touched only when the count in
-    /// the window exceeds the limit).
-    window_start: std::sync::Mutex<Instant>,
+    /// HTTP/2 stream rate window (`None` = no limit). Only this
+    /// connection's service touches it (hyper calls it from the connection
+    /// task), so the lock is never contended.
+    rate: Option<std::sync::Mutex<StreamWindow>>,
+    /// Time base of the rate window.
+    born: Instant,
     /// Set once the stream rate was exceeded; wakes the connection task.
     flooded: AtomicBool,
     flood: Notify,
@@ -257,15 +259,76 @@ struct ConnStats {
 
 /// Length of the HTTP/2 stream-rate window.
 const STREAM_WINDOW: Duration = Duration::from_secs(1);
+/// Sub-slots per [`STREAM_WINDOW`].
+const STREAM_SLOTS: usize = 20;
+/// Width of one sub-slot.
+const STREAM_SLOT_NANOS: u64 = STREAM_WINDOW.as_nanos() as u64 / STREAM_SLOTS as u64;
+
+/// Sliding-window stream counter (D7) with constant memory: the window is
+/// cut into [`STREAM_SLOTS`] slots and a stream is admitted while the
+/// current slot plus the [`STREAM_SLOTS`] before it hold fewer than
+/// `limit` admitted streams.
+///
+/// Any closed one-second span `[t, t + 1s]` lies inside the slots counted
+/// when its last stream was admitted (it starts at most `STREAM_SLOTS`
+/// slots before that one), so no such span ever admits more than `limit`,
+/// and `limit` streams may arrive at once. The price is that a stream can
+/// stay counted for up to one extra slot (1.05 s instead of 1 s): the
+/// sustained rate is slightly below `limit` per second, never above it.
+struct StreamWindow {
+    limit: u64,
+    /// Newest slot seen (slot number since the connection started).
+    head: u64,
+    /// Admitted streams per slot, ring-indexed by slot number.
+    counts: [u32; STREAM_SLOTS + 1],
+    /// Sum of `counts`.
+    total: u64,
+}
+
+impl StreamWindow {
+    fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            head: 0,
+            counts: [0; STREAM_SLOTS + 1],
+            total: 0,
+        }
+    }
+
+    /// Admits (and counts) one stream at `elapsed` nanoseconds since the
+    /// connection started; false when that would exceed the limit.
+    fn admit(&mut self, elapsed: u64) -> bool {
+        const RING: u64 = STREAM_SLOTS as u64 + 1;
+        let slot = elapsed / STREAM_SLOT_NANOS;
+        if slot > self.head {
+            // Slots that fall out of the window are cleared (all of them
+            // after a pause of a full ring or more).
+            let first = self.head + 1;
+            let last = slot.min(self.head + RING);
+            for s in first..=last {
+                let c = &mut self.counts[(s % RING) as usize];
+                self.total -= u64::from(*c);
+                *c = 0;
+            }
+            self.head = slot;
+        }
+        if self.total >= self.limit {
+            return false;
+        }
+        self.counts[(self.head % RING) as usize] += 1;
+        self.total += 1;
+        true
+    }
+}
 
 impl ConnStats {
     fn new(max_streams_per_sec: u64) -> Self {
         Self {
             opened: AtomicU64::new(0),
             active: AtomicUsize::new(0),
-            max_per_window: max_streams_per_sec,
-            window_base: AtomicU64::new(0),
-            window_start: std::sync::Mutex::new(Instant::now()),
+            rate: (max_streams_per_sec > 0)
+                .then(|| std::sync::Mutex::new(StreamWindow::new(max_streams_per_sec))),
+            born: Instant::now(),
             flooded: AtomicBool::new(false),
             flood: Notify::new(),
         }
@@ -275,36 +338,26 @@ impl ConnStats {
     /// flag is true when the HTTP/2 stream rate is exceeded (the stream is
     /// refused and the connection dropped).
     fn open(self: &Arc<Self>, h2: bool) -> (StreamGuard, bool) {
-        let n = self.opened.fetch_add(1, Ordering::Relaxed) + 1;
+        self.opened.fetch_add(1, Ordering::Relaxed);
         self.active.fetch_add(1, Ordering::Relaxed);
         let guard = StreamGuard(self.clone());
-        if !h2 || self.max_per_window == 0 {
+        let Some(rate) = self.rate.as_ref().filter(|_| h2) else {
             return (guard, false);
-        }
+        };
         if self.flooded.load(Ordering::Relaxed) {
             return (guard, true);
         }
-        let in_window = n.saturating_sub(self.window_base.load(Ordering::Relaxed));
-        if in_window > self.max_per_window && self.window_exceeded(n) {
+        let elapsed = self.born.elapsed().as_nanos() as u64;
+        let admitted = rate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .admit(elapsed);
+        if !admitted {
             self.flooded.store(true, Ordering::Relaxed);
             self.flood.notify_one();
             return (guard, true);
         }
         (guard, false)
-    }
-
-    /// More than the limit since the window started: true when that was
-    /// within one window, otherwise a new window starts at this stream.
-    #[cold]
-    fn window_exceeded(&self, n: u64) -> bool {
-        let now = Instant::now();
-        let mut start = self.window_start.lock().unwrap_or_else(|e| e.into_inner());
-        if now.duration_since(*start) < STREAM_WINDOW {
-            return true;
-        }
-        *start = now;
-        self.window_base.store(n - 1, Ordering::Relaxed);
-        false
     }
 }
 
@@ -558,5 +611,118 @@ impl Conn {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: u64 = 1_000_000;
+    const SEC: u64 = 1_000 * MS;
+
+    /// How many of `n` streams offered at `at` (ns) are admitted.
+    fn offer(w: &mut StreamWindow, at: u64, n: usize) -> usize {
+        (0..n).filter(|_| w.admit(at)).count()
+    }
+
+    /// Largest number of admissions inside any closed span of `span` ns.
+    fn max_in_span(times: &[u64], span: u64) -> usize {
+        let mut best = 0;
+        let mut lo = 0;
+        for hi in 0..times.len() {
+            while times[hi] - times[lo] > span {
+                lo += 1;
+            }
+            best = best.max(hi - lo + 1);
+        }
+        best
+    }
+
+    #[test]
+    fn full_limit_is_a_burst() {
+        let mut w = StreamWindow::new(10);
+        assert_eq!(offer(&mut w, 0, 10), 10);
+        assert!(!w.admit(0));
+    }
+
+    /// The fixed-window weakness: a full burst at the end of one window and
+    /// another right after the boundary. Here the second burst is refused
+    /// until a full second has passed since the first.
+    #[test]
+    fn window_boundary_cannot_double_the_limit() {
+        let mut w = StreamWindow::new(10);
+        assert_eq!(offer(&mut w, 999 * MS, 10), 10);
+        assert_eq!(offer(&mut w, 1_001 * MS, 10), 0, "just past the boundary");
+        assert_eq!(offer(&mut w, 1_998 * MS, 10), 0, "still within 1 s");
+        // After the window (plus at most one slot) has passed: a new burst.
+        assert_eq!(offer(&mut w, 999 * MS + SEC + STREAM_SLOT_NANOS, 10), 10);
+    }
+
+    #[test]
+    fn sustained_rate_is_bounded_and_recovers() {
+        let mut w = StreamWindow::new(100);
+        // 1000 streams/s offered evenly for 3 s.
+        let mut admitted = Vec::new();
+        for i in 0..3000u64 {
+            let t = i * MS;
+            if w.admit(t) {
+                admitted.push(t);
+            }
+        }
+        assert!(max_in_span(&admitted, SEC) <= 100);
+        // Roughly the limit per second gets through (never more).
+        assert!(admitted.len() >= 3 * 100 * 9 / 10, "{}", admitted.len());
+        assert!(admitted.len() <= 3 * 100, "{}", admitted.len());
+        // After a long pause the whole burst is available again.
+        assert_eq!(offer(&mut w, 60 * SEC, 100), 100);
+    }
+
+    /// Randomised arrival patterns: no closed one-second span ever holds
+    /// more than the limit.
+    #[test]
+    fn no_one_second_span_exceeds_the_limit() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        for limit in [1u64, 3, 10, 57, 500] {
+            let mut w = StreamWindow::new(limit);
+            let mut t = 0u64;
+            let mut admitted = Vec::new();
+            for _ in 0..20_000 {
+                // Mostly tight bursts, sometimes pauses around a slot or a
+                // window boundary.
+                t += match rng.random_range(0..10) {
+                    0 => rng.random_range(0..2 * SEC),
+                    1 => STREAM_SLOT_NANOS - 1,
+                    _ => rng.random_range(0..5 * MS),
+                };
+                if w.admit(t) {
+                    admitted.push(t);
+                }
+            }
+            assert!(
+                max_in_span(&admitted, SEC) as u64 <= limit,
+                "limit {limit}: {}",
+                max_in_span(&admitted, SEC)
+            );
+            assert!(
+                admitted.len() as u64 > limit,
+                "limit {limit}: some admitted"
+            );
+        }
+    }
+
+    #[test]
+    fn conn_stats_flags_flood_only_on_h2() {
+        let st = Arc::new(ConnStats::new(2));
+        for _ in 0..5 {
+            assert!(!st.open(false).1, "HTTP/1 is never rate limited");
+        }
+        assert!(!st.open(true).1);
+        assert!(!st.open(true).1);
+        assert!(st.open(true).1);
+        assert!(st.open(true).1, "stays flagged");
+        let off = Arc::new(ConnStats::new(0));
+        assert!((0..100).all(|_| !off.open(true).1));
     }
 }
