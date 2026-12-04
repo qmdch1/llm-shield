@@ -13,7 +13,7 @@ use crate::canary::{self, CanarySet};
 use crate::exfil::{self, Allowlist};
 use crate::pii::{self, Kind, PiiMask};
 use crate::secrets::HighEntropy;
-use crate::{leak, sanitize, secrets, smuggle};
+use crate::{ctrl, leak, sanitize, secrets, smuggle};
 
 /// Settings that have no counterpart in `response_dlp` yet.
 #[derive(Debug, Clone)]
@@ -22,6 +22,10 @@ pub struct DlpOptions {
     pub smuggle_tags: Option<DlpAction>,
     /// Zero-width / bidi / other invisible characters in output.
     pub smuggle_invisible: Option<DlpAction>,
+    /// Raw terminal control / escape sequences (ESC, C0, C1) in output (D96).
+    pub ctrl_raw: DlpAction,
+    /// Textual escaped forms (`\u001b`, `\x1b[`, `\033[`, `\e[`); `None` = off.
+    pub ctrl_text: Option<DlpAction>,
     /// `<script>`, `on*=` handlers, `javascript:` URLs.
     pub sanitize: Option<DlpAction>,
     /// System prompt overlap.
@@ -43,6 +47,8 @@ impl Default for DlpOptions {
         Self {
             smuggle_tags: Some(DlpAction::Block),
             smuggle_invisible: Some(DlpAction::Redact),
+            ctrl_raw: DlpAction::Redact,
+            ctrl_text: Some(DlpAction::Alert),
             sanitize: Some(DlpAction::Redact),
             leak: Some(DlpAction::Redact),
             leak_min_chars: 48,
@@ -75,6 +81,7 @@ impl DlpFactory {
         if let Some(f) = smuggle::factory(opts.smuggle_tags, opts.smuggle_invisible, hb) {
             factories.push(Box::new(f));
         }
+        factories.push(Box::new(ctrl::factory(opts.ctrl_raw, opts.ctrl_text, hb)));
         if let Some(a) = opts.sanitize {
             factories.push(Box::new(sanitize::factory(a, hb)));
         }

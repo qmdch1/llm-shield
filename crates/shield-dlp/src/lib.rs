@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod canary;
+pub mod ctrl;
 pub mod engine;
 pub mod exfil;
 pub mod leak;
