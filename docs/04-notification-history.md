@@ -85,8 +85,14 @@ notify:
 ```
 
 Or from the command line (edits the config file; restart to apply):
-`shield set alert https://alert.corp.local/shield [--secret S] [--min-severity high]`,
+`shield set alert https://alert.corp.local/shield [--min-severity high]`,
 `shield unset alert <url>|all`, `shield test alert`.
+
+Do not pass the signing secret on the command line (`--secret S`): it ends up in shell history and
+in the process list (`ps`). Put `secret: ${SOC_HOOK_SECRET}` in the config instead; `${VAR}` is
+substituted from the environment at startup (an undefined variable is a startup error), so set
+`SOC_HOOK_SECRET` in the service environment (systemd `EnvironmentFile=` with mode 0600, or the
+container's env file).
 
 `format: slack` sends a Slack incoming-webhook body (`{"text": "[HIGH] inbound.blocked ..."}`)
 instead of the event JSON; the `X-Shield-*` headers and HMAC signature are unchanged.

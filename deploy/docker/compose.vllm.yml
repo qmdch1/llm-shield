@@ -5,14 +5,17 @@
 #   2. docker compose -f deploy/docker/compose.vllm.yml run --rm --no-deps shield \
 #        init --upstream http://vllm:8000 --out /etc/shield/shield.yaml \
 #             --data-dir /var/lib/shield --json
-#      (prints the client API key and admin token once; save them)
+#      (init prints only the file paths; secrets live in the shield-etc volume. Read the client API
+#       key only when you need it: docker compose -f deploy/docker/compose.vllm.yml exec shield \
+#         cat /etc/shield/secrets/client-api-key   -- never paste it into tickets or chat)
 #   3. docker compose -f deploy/docker/compose.vllm.yml up -d shield
 #   4. SHIELD_API_KEY=... docker compose -f deploy/docker/compose.vllm.yml exec -e SHIELD_API_KEY shield \
 #        shield doctor --config /etc/shield/shield.yaml --self-test --url http://127.0.0.1:8443
 #
 # Model download: the internal network has no internet. Pre-populate the hf-cache
 # volume (e.g. `docker run --rm -v hf-cache:/root/.cache/huggingface vllm/vllm-openai ... huggingface-cli download <model>`)
-# or temporarily add the default network to the vllm service for the first start.
+# or, for the first start only, attach the running container to the default bridge
+# (`docker network connect bridge <container>`; `docker network disconnect bridge <container>` afterwards).
 #
 # SECURITY NOTE: a published port (`ports:`) is wired by Docker through its own iptables/nftables
 # rules (DOCKER chain) and BYPASSES ufw/firewalld INPUT rules: `ufw deny 8443` will NOT block it.
@@ -24,8 +27,9 @@
 # `latest` for convenience; pin a release tag or digest (ghcr.io/qmdch1/llm-shield:vX.Y.Z@sha256:...)
 # in production and verify with `gh attestation verify oci://ghcr.io/qmdch1/llm-shield:vX.Y.Z --repo qmdch1/llm-shield`.
 #
-# Health: the image's HEALTHCHECK only validates the configuration (`shield --check`); there is no
-# /healthz endpoint. Use `shield doctor --self-test` (step 4) for a real end-to-end check.
+# Health: the image's HEALTHCHECK runs `shield health`, a GET /healthz on the API listener (no auth,
+# no upstream call): it proves Shield is serving, not that the model answers. Use
+# `shield doctor --self-test` (step 4) for a real end-to-end check.
 #
 # Clients: base_url=http://<host>:8443/v1, api_key=<key from step 2>
 services:
@@ -33,6 +37,7 @@ services:
     image: ghcr.io/qmdch1/llm-shield:latest
     # build: { context: ../.., dockerfile: Dockerfile }   # build locally instead
     restart: unless-stopped
+    stop_grace_period: 45s   # Docker's 10 s default would SIGKILL Shield mid-drain
     ports:
       - "8443:8443"
     volumes:

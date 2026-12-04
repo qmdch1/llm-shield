@@ -93,7 +93,7 @@ auto_block:
   mode: enforce                  # recommended to start with shadow
   identity_priority: [signed_user, api_key, ip]
   trusted_proxies: ["10.0.1.5/32"]
-  never_block_ip: ["10.0.1.0/24", "10.0.9.10"]
+  never_block_ip: ["10.0.1.0/24", "10.0.9.10/32"]
   instant_triggers:
     - http_smuggling
     - admin_endpoint_probe
