@@ -3,3 +3,5 @@ target/
 *.db-wal
 *.db-shm
 .env
+integrity-baseline.json
+.claude/
