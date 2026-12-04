@@ -20,6 +20,14 @@ pub struct KeyEntry {
     pub max_n: Option<u64>,
     /// Daily token quota override.
     pub daily_tokens: Option<u64>,
+    /// Monthly (UTC calendar month) token quota override.
+    pub monthly_tokens: Option<u64>,
+    /// Parameters denied for this key on top of `inbound.params.deny`.
+    pub deny: Vec<String>,
+    /// Per-key cap on estimated input tokens (lowers the global one).
+    pub max_input_tokens: Option<u64>,
+    /// Per-key client system role policy (overrides the global one).
+    pub client_system_role: Option<shield_config::SystemRolePolicy>,
 }
 
 impl KeyEntry {
@@ -117,6 +125,10 @@ impl Authenticator {
                     max_tokens_cap: k.max_tokens_cap,
                     max_n: k.max_n,
                     daily_tokens: k.daily_tokens,
+                    monthly_tokens: k.monthly_tokens,
+                    deny: k.deny.clone(),
+                    max_input_tokens: k.max_input_tokens,
+                    client_system_role: k.client_system_role,
                 })
             })
             .collect();

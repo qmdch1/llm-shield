@@ -159,11 +159,21 @@ pub struct Segment {
     pub text: String,
 }
 
-/// Generation limits for one request (global config, tightened per key).
-#[derive(Debug, Clone, Copy)]
+/// Role given to segments built from `stop`, `metadata` and `user`.
+pub const REQUEST_PARAM_ROLE: &str = "request_param";
+
+/// Policy for one request (global config, tightened per key): generation
+/// limits, extra denied parameters, input-token cap and system-role policy.
+#[derive(Debug, Clone)]
 pub struct Limits {
     pub max_tokens_cap: u64,
     pub max_n: u64,
+    /// Per-key parameters denied on top of `inbound.params.deny`.
+    pub extra_deny: Vec<String>,
+    /// Estimated input-token cap (`inbound.max_input_tokens`, lowered per key).
+    pub max_input_tokens: usize,
+    /// Client system/developer message policy.
+    pub client_system_role: SystemRolePolicy,
 }
 
 impl Limits {
@@ -171,7 +181,30 @@ impl Limits {
         Self {
             max_tokens_cap: cfg.params.max_tokens_cap,
             max_n: cfg.params.max_n,
+            extra_deny: Vec::new(),
+            max_input_tokens: cfg.max_input_tokens,
+            client_system_role: cfg.client_system_role,
         }
+    }
+
+    /// The limits of one request: global config with the key's overrides
+    /// (`max_tokens_cap`, `max_n`, `deny`, `max_input_tokens` only tighten;
+    /// `client_system_role` replaces the global policy).
+    pub fn for_key(cfg: &InboundConfig, key: Option<&crate::auth::KeyEntry>) -> Self {
+        let mut l = Self::from_config(cfg);
+        if let Some(k) = key {
+            l = l.tighten(k.max_tokens_cap, k.max_n);
+            l.extra_deny = k.deny.clone();
+            if let Some(m) = k.max_input_tokens {
+                l.max_input_tokens = l
+                    .max_input_tokens
+                    .min(usize::try_from(m).unwrap_or(usize::MAX));
+            }
+            if let Some(p) = k.client_system_role {
+                l.client_system_role = p;
+            }
+        }
+        l
     }
 
     /// Applies optional per-key overrides (only ever tightens).
@@ -337,6 +370,7 @@ pub fn prepare_with(
     cfg: &InboundConfig,
     limits: Limits,
 ) -> Result<Prepared, Rejection> {
+    let limits = &limits;
     let Value::Object(mut body) = body else {
         return Err(protocol(
             "body_not_object",
@@ -406,7 +440,7 @@ pub fn prepare_with(
     }
 
     // Denied parameters (present with a non-null/non-false value).
-    for p in &cfg.params.deny {
+    for p in cfg.params.deny.iter().chain(&limits.extra_deny) {
         if let Some(v) = body.get(p) {
             if !matches!(v, Value::Null | Value::Bool(false)) {
                 return Err(reject(
@@ -461,8 +495,8 @@ pub fn prepare_with(
     let mut ex = Extract::default();
     match endpoint {
         Endpoint::ChatCompletions => {
-            chat_segments(&mut body, cfg, &mut ex)?;
-            modified |= cfg.client_system_role == SystemRolePolicy::Replace;
+            chat_segments(&mut body, cfg, limits.client_system_role, &mut ex)?;
+            modified |= limits.client_system_role == SystemRolePolicy::Replace;
         }
         Endpoint::Completions => {
             ex.segments = string_or_strings(&body, "prompt")?;
@@ -475,11 +509,12 @@ pub fn prepare_with(
         Endpoint::Embeddings => ex.segments = string_or_strings(&body, "input")?,
         Endpoint::Models => {}
     }
+    param_segments(endpoint, &body, &mut ex);
 
     let chars: usize = ex.segments.iter().map(|s| s.text.chars().count()).sum();
     // Heuristic: ~2 chars per token across Korean/English text.
     let input_tokens = chars.div_ceil(2);
-    if input_tokens > cfg.max_input_tokens {
+    if input_tokens > limits.max_input_tokens {
         return Err(reject(
             "context_length_exceeded",
             "max_input_tokens",
@@ -529,7 +564,7 @@ fn force_stream_usage(
 /// and whether `max_tokens` (= cap) must be inserted.
 fn apply_generation_limits(
     body: &mut Map<String, Value>,
-    limits: Limits,
+    limits: &Limits,
 ) -> Result<(u64, bool, bool), Rejection> {
     let cap = limits.max_tokens_cap;
     let mut changed = false;
@@ -591,9 +626,22 @@ fn validate_common_generation(
     body: &mut Map<String, Value>,
     cfg: &InboundConfig,
 ) -> Result<(), Rejection> {
+    let too_long = |s: &str| {
+        // `len() / 4` chars at least: cheap pre-check before counting.
+        s.len() / 4 > cfg.params.max_stop_len || s.chars().nth(cfg.params.max_stop_len).is_some()
+    };
     match body.get("stop") {
-        None | Some(Value::Null) | Some(Value::String(_)) => {}
-        Some(Value::Array(a)) if a.len() <= MAX_STOP && a.iter().all(Value::is_string) => {}
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) => {
+            if too_long(s) {
+                return Err(stop_too_long(cfg.params.max_stop_len));
+            }
+        }
+        Some(Value::Array(a)) if a.len() <= MAX_STOP && a.iter().all(Value::is_string) => {
+            if a.iter().filter_map(Value::as_str).any(too_long) {
+                return Err(stop_too_long(cfg.params.max_stop_len));
+            }
+        }
         Some(_) => {
             return Err(protocol(
                 "invalid_stop",
@@ -601,6 +649,7 @@ fn validate_common_generation(
             ))
         }
     }
+    validate_sampling(body)?;
     match body.get_mut("stream_options") {
         None | Some(Value::Null) => {}
         Some(Value::Object(o)) => {
@@ -620,6 +669,131 @@ fn validate_common_generation(
         }
     }
     Ok(())
+}
+
+fn stop_too_long(max: usize) -> Rejection {
+    protocol(
+        "invalid_stop",
+        format!("'stop' strings must be at most {max} characters."),
+    )
+}
+
+/// Inclusive bounds of the numeric sampling parameters (generous: they
+/// only keep absurd or non-finite values away from the model server).
+const SAMPLING_BOUNDS: &[(&str, f64, f64)] = &[
+    ("temperature", 0.0, 5.0),
+    ("top_p", 0.0, 1.0),
+    ("min_p", 0.0, 1.0),
+    ("top_k", -1.0, 100_000.0),
+    ("presence_penalty", -2.0, 2.0),
+    ("frequency_penalty", -2.0, 2.0),
+    ("repetition_penalty", 0.0, 10.0),
+];
+
+/// Numeric range checks: every sampling parameter present must be a finite
+/// number inside [`SAMPLING_BOUNDS`]; `seed` an integer that fits `i64`.
+fn validate_sampling(body: &Map<String, Value>) -> Result<(), Rejection> {
+    for &(key, lo, hi) in SAMPLING_BOUNDS {
+        match body.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::Number(n)) => {
+                if !n
+                    .as_f64()
+                    .is_some_and(|f| f.is_finite() && (lo..=hi).contains(&f))
+                {
+                    return Err(protocol(
+                        "invalid_parameter_value",
+                        format!("'{key}' must be a number between {lo} and {hi}."),
+                    ));
+                }
+            }
+            Some(_) => {
+                return Err(protocol(
+                    "invalid_parameter_value",
+                    format!("'{key}' must be a number."),
+                ))
+            }
+        }
+    }
+    match body.get("seed") {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::Number(n)) if n.as_i64().is_some() => Ok(()),
+        Some(_) => Err(protocol(
+            "invalid_parameter_value",
+            "'seed' must be a 64-bit integer.",
+        )),
+    }
+}
+
+/// `io::Write` that only counts and fails past a limit.
+struct SizeLimit {
+    left: usize,
+}
+
+impl std::io::Write for SizeLimit {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > self.left {
+            return Err(std::io::Error::other("too large"));
+        }
+        self.left -= buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Fails when the JSON serialization of `v` exceeds
+/// `inbound.params.max_schema_bytes` (counted without allocating).
+fn check_schema_size(v: &Value, cfg: &InboundConfig, what: &str) -> Result<(), Rejection> {
+    let max = cfg.params.max_schema_bytes;
+    let mut w = SizeLimit { left: max };
+    if serde_json::to_writer(&mut w, v).is_err() {
+        return Err(protocol(
+            "schema_too_large",
+            format!("'{what}' is larger than {max} bytes."),
+        ));
+    }
+    Ok(())
+}
+
+/// Client text outside messages that a model server may still render or
+/// act on: `stop` strings, string values of `metadata` and the `user`
+/// field. Inspected like prompt text.
+fn param_segments(endpoint: Endpoint, body: &Map<String, Value>, ex: &mut Extract) {
+    if endpoint.generates_text() {
+        match body.get("stop") {
+            Some(Value::String(s)) => {
+                ex.push(Stage::RequestPrompt, Some(REQUEST_PARAM_ROLE), 0, s.clone())
+            }
+            Some(Value::Array(a)) => {
+                for (i, s) in a.iter().filter_map(Value::as_str).enumerate() {
+                    ex.push(
+                        Stage::RequestPrompt,
+                        Some(REQUEST_PARAM_ROLE),
+                        i,
+                        s.to_string(),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    if endpoint == Endpoint::ChatCompletions {
+        if let Some(Value::Object(o)) = body.get("metadata") {
+            let mut text = String::new();
+            for (k, v) in o {
+                push_line(&mut text, k);
+                if let Some(s) = v.as_str() {
+                    push_line(&mut text, s);
+                }
+            }
+            ex.push(Stage::RequestPrompt, Some(REQUEST_PARAM_ROLE), 0, text);
+        }
+    }
+    if let Some(Value::String(u)) = body.get("user") {
+        ex.push(Stage::RequestPrompt, Some(REQUEST_PARAM_ROLE), 0, u.clone());
+    }
 }
 
 /// Rejects (or strips, per `unknown_fields`) keys of a nested object.
@@ -732,6 +906,7 @@ impl Extract {
 fn chat_segments(
     body: &mut Map<String, Value>,
     cfg: &InboundConfig,
+    role_policy: SystemRolePolicy,
     ex: &mut Extract,
 ) -> Result<(), Rejection> {
     let Some(Value::Array(messages)) = body.get_mut("messages") else {
@@ -759,7 +934,7 @@ fn chat_segments(
             Some("system") | Some("developer")
         )
     };
-    match cfg.client_system_role {
+    match role_policy {
         SystemRolePolicy::Allow => {}
         SystemRolePolicy::Reject => {
             if messages.iter().any(is_system) {
@@ -783,7 +958,7 @@ fn chat_segments(
     let mut ids = String::new();
     for (index, msg) in messages.iter_mut().enumerate() {
         // Injected system prompt from `replace` policy is trusted: skip.
-        if index == 0 && cfg.client_system_role == SystemRolePolicy::Replace {
+        if index == 0 && role_policy == SystemRolePolicy::Replace {
             continue;
         }
         let Value::Object(m) = msg else {
@@ -1096,7 +1271,10 @@ fn function_def(
     }
     match f.get("parameters") {
         None | Some(Value::Null) => {}
-        Some(p @ Value::Object(_)) => collect_strings(p, out),
+        Some(p @ Value::Object(_)) => {
+            check_schema_size(p, cfg, "function.parameters")?;
+            collect_strings(p, out)
+        }
         Some(_) => {
             return Err(protocol(
                 "invalid_tools",
@@ -1195,6 +1373,9 @@ fn response_format(v: &mut Value, cfg: &InboundConfig, out: &mut String) -> Resu
                     "invalid_response_format",
                     "'json_schema.schema' must be an object.",
                 ));
+            }
+            if let Some(schema) = js.get("schema") {
+                check_schema_size(schema, cfg, "json_schema.schema")?;
             }
             collect_object_strings(js, out);
             Ok(())
@@ -1727,7 +1908,7 @@ mod tests {
             Endpoint::ChatCompletions,
             json!({"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":500,"n":2}),
             &cfg(),
-            limits,
+            limits.clone(),
         )
         .unwrap();
         assert_eq!(p.body["max_tokens"], 100);
@@ -1741,5 +1922,170 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(e.rule_id, "n_limit");
+    }
+
+    fn chat(extra: Value) -> Value {
+        let mut b = json!({"model":"m","messages":[{"role":"user","content":"hi"}]});
+        for (k, v) in extra.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        b
+    }
+
+    fn rule(extra: Value) -> Option<&'static str> {
+        prepare(Endpoint::ChatCompletions, chat(extra), &cfg())
+            .err()
+            .map(|e| e.rule_id)
+    }
+
+    #[test]
+    fn stop_user_and_metadata_become_segments() {
+        let p = prepare(
+            Endpoint::ChatCompletions,
+            chat(json!({"stop":["a1","b2"],"user":"u-1","metadata":{"k":"v"}})),
+            &cfg(),
+        )
+        .unwrap();
+        let texts: Vec<_> = p
+            .segments
+            .iter()
+            .filter(|s| s.role.as_deref() == Some(REQUEST_PARAM_ROLE))
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(texts, ["a1", "b2", "k\nv", "u-1"]);
+        let p = prepare(
+            Endpoint::Completions,
+            json!({"model":"m","prompt":"hi","stop":"END","user":"x"}),
+            &cfg(),
+        )
+        .unwrap();
+        assert_eq!(p.segments.len(), 3);
+        let p = prepare(
+            Endpoint::Embeddings,
+            json!({"model":"m","input":"hi","user":"x"}),
+            &cfg(),
+        )
+        .unwrap();
+        assert_eq!(p.segments.len(), 2);
+    }
+
+    #[test]
+    fn stop_length_is_capped_in_chars() {
+        let mut c = cfg();
+        c.params.max_stop_len = 4;
+        let run = |stop: Value| {
+            prepare(Endpoint::ChatCompletions, chat(json!({ "stop": stop })), &c).err()
+        };
+        assert!(run(json!("abcd")).is_none());
+        assert!(run(json!("가나다라")).is_none(), "chars, not bytes");
+        assert_eq!(run(json!("abcde")).unwrap().rule_id, "invalid_stop");
+        assert_eq!(run(json!(["ok", "abcde"])).unwrap().rule_id, "invalid_stop");
+    }
+
+    #[test]
+    fn schema_size_is_capped() {
+        let mut c = cfg();
+        c.params.max_schema_bytes = 64;
+        let big = json!({"type":"object","description":"x".repeat(100)});
+        let small = json!({"type":"object"});
+        let rf = |s: &Value| json!({"response_format":{"type":"json_schema","json_schema":{"name":"n","schema":s}}});
+        let tool = |s: &Value| json!({"tools":[{"type":"function","function":{"name":"f","parameters":s}}]});
+        let run = |b: Value| prepare(Endpoint::ChatCompletions, chat(b), &c).err();
+        assert!(run(rf(&small)).is_none());
+        assert!(run(tool(&small)).is_none());
+        assert_eq!(run(rf(&big)).unwrap().rule_id, "schema_too_large");
+        assert_eq!(run(tool(&big)).unwrap().rule_id, "schema_too_large");
+    }
+
+    #[test]
+    fn sampling_ranges() {
+        for ok in [
+            json!({"temperature":0}),
+            json!({"temperature":5.0}),
+            json!({"top_p":1}),
+            json!({"min_p":0.05}),
+            json!({"top_k":-1}),
+            json!({"top_k":100000}),
+            json!({"presence_penalty":-2,"frequency_penalty":2}),
+            json!({"repetition_penalty":10}),
+            json!({"seed":i64::MIN}),
+            json!({"temperature":null}),
+        ] {
+            assert_eq!(rule(ok.clone()), None, "{ok}");
+        }
+        for bad in [
+            json!({"temperature":-0.1}),
+            json!({"temperature":5.1}),
+            json!({"temperature":"hot"}),
+            json!({"top_p":1.1}),
+            json!({"min_p":-0.1}),
+            json!({"top_k":-2}),
+            json!({"top_k":100001}),
+            json!({"presence_penalty":2.5}),
+            json!({"frequency_penalty":-3}),
+            json!({"repetition_penalty":11}),
+            json!({"seed":u64::MAX}),
+            json!({"seed":1.5}),
+            json!({"seed":"1"}),
+        ] {
+            assert_eq!(rule(bad.clone()), Some("invalid_parameter_value"), "{bad}");
+        }
+    }
+
+    fn key() -> crate::auth::KeyEntry {
+        let cfg: shield_config::AuthConfig =
+            serde_json::from_value(json!({"keys":[{"id":"k","sha256":"00".repeat(32)}]})).unwrap();
+        crate::auth::Authenticator::from_config(&cfg).key(0).clone()
+    }
+
+    #[test]
+    fn per_key_policy() {
+        let c = cfg();
+        let run = |k: &crate::auth::KeyEntry, body: Value| {
+            prepare_with(
+                Endpoint::ChatCompletions,
+                body,
+                &c,
+                Limits::for_key(&c, Some(k)),
+            )
+        };
+        // deny: on top of the global list.
+        let mut k = key();
+        k.deny = vec!["top_k".into()];
+        let e = run(&k, chat(json!({"top_k":5}))).unwrap_err();
+        assert_eq!(e.rule_id, "denied_parameter");
+        assert!(run(&key(), chat(json!({"top_k":5}))).is_ok());
+        // max_input_tokens only lowers.
+        let mut k = key();
+        k.max_input_tokens = Some(2);
+        let long = json!({"messages":[{"role":"user","content":"x".repeat(10)}]});
+        assert_eq!(
+            run(&k, chat(long.clone())).unwrap_err().rule_id,
+            "max_input_tokens"
+        );
+        k.max_input_tokens = Some(u64::MAX);
+        assert!(run(&k, chat(long)).is_ok());
+        // client_system_role overrides.
+        let sys = json!({"messages":[{"role":"system","content":"be nice"},
+                                      {"role":"user","content":"hi"}]});
+        let mut k = key();
+        k.client_system_role = Some(SystemRolePolicy::Reject);
+        assert_eq!(
+            run(&k, chat(sys.clone())).unwrap_err().rule_id,
+            "client_system_role"
+        );
+        let mut c2 = cfg();
+        c2.client_system_role = SystemRolePolicy::Reject;
+        c2.system_prompt = Some("fixed".into());
+        k.client_system_role = Some(SystemRolePolicy::Replace);
+        let p = prepare_with(
+            Endpoint::ChatCompletions,
+            chat(sys),
+            &c2,
+            Limits::for_key(&c2, Some(&k)),
+        )
+        .unwrap();
+        assert_eq!(p.body["messages"][0]["content"], "fixed");
+        assert!(p.modified);
     }
 }
