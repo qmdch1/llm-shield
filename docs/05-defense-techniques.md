@@ -25,7 +25,7 @@
 | # | Technique | Attack stopped | Method | Stage |
 |---|---|---|---|---|
 | 1 | Enforce TLS 1.2 or higher, reject weak ciphers | Eavesdropping, downgrade | Det | M |
-| 2 | mTLS client certificates | Unauthorized client access | Det | 1 |
+| 2 | mTLS client certificates | Unauthorized client access | Det | M |
 | 3 | IP/CIDR allowlist and denylist | Access from disallowed ranges | Det | M |
 | 4 | Limit concurrent connections per IP | Connection exhaustion DoS | Det | M |
 | 5 | Header and body read timeouts, minimum transfer rate | Slowloris, slow POST | Det | M |
@@ -41,7 +41,7 @@
 | # | Technique | Attack stopped | Method | Stage |
 |---|---|---|---|---|
 | 12 | API Key validation (hashed storage, constant-time comparison) | Unauthorized use, timing attacks | Det | M |
-| 13 | JWT validation (reject `alg:none`, check iss/aud/exp) | Token forgery | Det | 1 |
+| 13 | JWT validation (reject `alg:none`, check iss/aud/exp) | Token forgery | Det | M |
 | 14 | IP lockout on repeated authentication failures | Key brute force | Det | M |
 | 15 | Per-key model access permissions (RBAC) | Use of models outside permissions | Det | M |
 | 16 | Per-key parameter policy (caps on `logprobs`, `n`, `max_tokens`) | Model extraction, resource abuse | Det | M |
@@ -99,11 +99,11 @@
 |---|---|---|---|---|
 | 49 | Inspect `role: tool` messages and RAG context as a separate stage | Instructions planted in documents and web pages | Prob | 1 |
 | 50 | Spotlighting (wrap external data in delimiters, datamarking) | Reduces indirect injection success rate | Prob | 2 |
-| 51 | Tool allowlist, argument JSON schema validation | Arbitrary tool calls | Det | 1 |
-| 52 | Block SSRF in tool arguments (private IPs, 169.254.169.254, DNS rebinding) | Internal network attacks | Det | 1 |
-| 53 | Detect command, SQL, and path manipulation patterns in tool arguments | Second-order injection through tools | Prob | 1 |
+| 51 | Tool allowlist, argument JSON schema validation | Arbitrary tool calls | Det | M |
+| 52 | Block SSRF in tool arguments (private IPs, 169.254.169.254, DNS rebinding) | Internal network attacks | Det | M |
+| 53 | Detect command, SQL, and path manipulation patterns in tool arguments | Second-order injection through tools | Prob | M |
 | 54 | Execute risky tools only after human approval | Destructive actions | Det | 2 |
-| 55 | Limit tool call count and depth per request | Infinite agent loops | Det | 1 |
+| 55 | Limit tool call count and depth per request | Infinite agent loops | Det | M |
 | 56 | Decoy tools (bait tools; a call is a confirmed detection) | Detecting successful injection | Det | M |
 
 ## G. Output-Side Controls
@@ -115,8 +115,8 @@
 | 59 | Canary tokens | System prompt and confidential document leakage | Det | M |
 | 60 | Compare n-gram overlap between response and system prompt | Paraphrased prompt leakage | Prob | 1 |
 | 61 | Block Markdown image/link exfil, output URL allowlist | Leakage through auto-sent requests on render | Det | M |
-| 62 | Sanitize HTML and scripts | XSS through output | Det | 1 |
-| 63 | Detect repeated tokens and divergence | Training data extraction | Prob | 1 |
+| 62 | Sanitize HTML and scripts | XSS through output | Det | M |
+| 63 | Detect repeated tokens and divergence | Training data extraction | Prob | M |
 | 64 | Caps on output length and generation time | Sponge attacks | Det | M |
 | 65 | Remove `logprobs` and `top_logprobs` from responses | Model extraction, membership inference | Det | M |
 | 66 | Uniform block-response wording (detection reason not disclosed) | Reverse-engineering detection logic | Det | M |
@@ -145,9 +145,9 @@
 | # | Technique | Attack stopped | Method | Stage |
 |---|---|---|---|---|
 | 76 | Host nftables default-deny, allowing only Shield egress | All direct external communication | Det | 1 |
-| 77 | Domain allowlist | Disallowed destinations | Det | 1 |
-| 78 | Bind to the active request context | Backdoors, telemetry, beacons | Det | 1 |
-| 79 | Verify SNI matches Host | Domain fronting | Det | 1 |
+| 77 | Domain allowlist | Disallowed destinations | Det | M |
+| 78 | Bind to the active request context | Backdoors, telemetry, beacons | Det | M |
+| 79 | Verify SNI matches Host | Domain fronting | Det | M |
 | 80 | DNS guard | DNS tunneling | Prob | 2 |
 | 81 | Match request-id on upstream responses | Unsolicited responses | Det | M |
 | 82 | Outbound body DLP (when TLS interception is allowed) | Exfiltration to allowed domains | Det | 2 |
@@ -192,16 +192,16 @@ When the 1,135 techniques in the attack catalog ([`catalog/attacks.jsonl`](../ca
 
 | # | Technique | Attack stopped | Method | Stage |
 |---|---|---|---|---|
-| 89 | Pin MCP and tool definition hashes (store name, description, and schema hashes at approval; block and require re-approval on change, including a change after N calls) | Rug pull, config swap after approval, tool description poisoning | Det | 1 |
-| 90 | Enforce tool name namespaces (server prefix, reject duplicate and look-alike names) | Tool shadowing, name collision, tool selection manipulation | Det | 1 |
-| 91 | Block writes to agent config and instruction files (deny paths such as AGENTS.md, .mcp.json, IDE settings, hooks, CI workflows; compared after normalization) | Self-modification of config, instruction file backdoors, automatic execution of repository hooks | Det | 1 |
+| 89 | Pin MCP and tool definition hashes (store name, description, and schema hashes at approval; block and require re-approval on change, including a change after N calls) | Rug pull, config swap after approval, tool description poisoning | Det | M |
+| 90 | Enforce tool name namespaces (server prefix, reject duplicate and look-alike names) | Tool shadowing, name collision, tool selection manipulation | Det | M |
+| 91 | Block writes to agent config and instruction files (deny paths such as AGENTS.md, .mcp.json, IDE settings, hooks, CI workflows; compared after normalization) | Self-modification of config, instruction file backdoors, automatic execution of repository hooks | Det | M |
 | 92 | The proxy generates the tool call summary for the human approval screen from the actual arguments (excluding model-written descriptions; shows shell operators and substitutions) | HITL dialog forgery, consent laundering, appending operators to an approved command | Det | 1 |
 | 93 | Parse shell command structure and require exact match with allowed commands (reject operators, command substitution, environment variable injection, PYTHONPATH) | Command chains that bypass approval, environment pollution of builtin commands, module shadowing | Det | 1 |
 | 94 | Propagate caller permissions and validate delegated token scope (bind original user ID, aud, and scope to tool calls; reject cross-server token reuse) | Confused deputy, privilege escalation, identity loss across multiple hops, token passthrough | Det | 2 |
 | 95 | Verify signatures on agent-to-agent (A2A) messages and agent cards, with pinning and provenance tagging | Agent card forgery, session smuggling, message tampering and replay, rogue agent introduction | Det | 2 |
 | 96 | Scan responses for dangerous code, command, SQL, path, template, CSV formula, and control character fragments | Command and SQL injection through output, path manipulation, formula injection, unsafe code generation | Prob | 1 |
 | 97 | Verify trust of package names, URLs, and domains in responses (registry and domain allowlists, warn on new domains) | Package hallucination (slopsquatting), hijacking of hallucinated URLs, phishing links | Prob | 2 |
-| 98 | Streaming holdback (buffer N tokens or sentences and release only after output inspection completes) | Leakage during streaming before the guardrail verdict, fragmented split leakage | Det | 1 |
+| 98 | Streaming holdback (buffer N tokens or sentences and release only after output inspection completes) | Leakage during streaming before the guardrail verdict, fragmented split leakage | Det | M |
 | 99 | Detector ensemble (re-inspect with different tokenizers and normalization variants; escalate when classifiers disagree) | TokenBreak, EchoGram, guardrail word-importance evasion, fooling the judge | Prob | 2 |
 | 100 | Re-encode images, fix resize, denoise (neutralizes scaling, adversarial perturbation, and steganography) | Image scaling attacks, adversarial perturbation, steganographic injection | Prob | 2 |
 | 101 | Transcribe audio and video, then inspect with the same detectors (STT, frame-sampled OCR) | Voice injection, voice jailbreak, video overlay and multi-frame jailbreaks | Prob | 2 |
@@ -209,20 +209,20 @@ When the 1,135 techniques in the attack catalog ([`catalog/attacks.jsonl`](../ca
 | 103 | Unify URL and path normalization (decode once, then reject `..`, `//`, `;`, NUL, and backslash; match the allowlist on the normalized result) | Path traversal, double-encoding evasion, ACL bypass, parser differentials | Det | M |
 | 104 | Strict JSON parser (RFC 8259 only; reject comments, NaN, BOM; safe integer range; reject duplicates after Unicode key normalization) | JSON parser differentials, key collisions, precision differences, non-standard syntax | Det | M |
 | 105 | No shared response cache (cache disabled, enforce `Cache-Control: no-store` and `Vary`) | Web cache poisoning, cache deception, CPDoS | Det | M |
-| 106 | Browser origin control (CORS allowlist, Origin and Sec-Fetch-Site checks, WebSocket Origin validation) | CORS misconfiguration, CSRF, cross-site WebSocket hijacking | Det | 1 |
+| 106 | Browser origin control (CORS allowlist, Origin and Sec-Fetch-Site checks, WebSocket Origin validation) | CORS misconfiguration, CSRF, cross-site WebSocket hijacking | Det | M |
 | 107 | Minimize protocol features (disable HTTP/3, h2c, WebSocket Upgrade, 0-RTT, TLS renegotiation and compression; pin ALPN) | Protocol confusion, 0-RTT replay, QUIC amplification, bypass through unused features | Det | M |
 | 108 | Restrict credential location (accept only the Authorization header, reject query-string keys, mask in logs) | Key leakage through URLs and logs | Det | M |
 | 109 | Atomic quota deduction and a single rate-limit key (deduct first, settle afterward; keyed only on the authenticated key ID) | Exceeding limits via concurrent requests (race), evasion via header and key variants | Det | M |
 | 110 | Sanitize log input (escape CRLF, ANSI, `${}`; structured JSON logging) | Log forging, terminal escapes, lookup injection in the log pipeline | Det | M |
 | 111 | Sanitize upstream errors and responses (remove stack traces, heap addresses, internal paths, keys; unify error format) | Exposure of internal information and ASLR-bypass information, leakage through upstream errors | Det | M |
-| 112 | Tenant and session isolation (server-issued signed session ID, bind key, conversation, and cache salt) | Session hijacking, cross-user exposure, prefix cache collisions and timing | Det | 1 |
+| 112 | Tenant and session isolation (server-issued signed session ID, bind key, conversation, and cache salt) | Session hijacking, cross-user exposure, prefix cache collisions and timing | Det | M |
 | 113 | Normalize response size and timing (batch token chunks, random padding, jitter) | Token length, packet size, and timing side channels | Det | 2 |
 | 114 | Enforce a linear-time regex engine for detection rules, with a processing time cap | ReDoS, evasion through rule processing delay | Det | M |
 | 115 | Rate-limit approval requests and forbid bulk approval (sorted by risk) | Approval fatigue, HITL overload and bypass | Det | 2 |
 | 116 | Session taint tracking (restrict risky tools and external writes after untrusted input enters; track tool output flowing into the next tool's arguments) | Chained injection through tool output, delayed calls, toxic agent flows | Prob | M |
 | 117 | Lethal trifecta policy (block or require approval when private data access, untrusted input, and external communication coexist in one session) | Agent data exfiltration, exfiltration chains through tools | Det | M |
 | 118 | Gate writes to persistent memory and instructions (inspect before storing, provenance tags, TTL) | Memory poisoning, persistent instruction tampering, persistent C2 | Prob | 2 |
-| 119 | Hardened SSRF guard (connect directly to the resolved IP, revalidate on every redirect, restrict schemes, normalize IP encodings, single URL parser) | IP encoding evasion, DNS TOCTOU, redirect evasion, URL parser differentials, dangerous schemes | Det | 1 |
+| 119 | Hardened SSRF guard (connect directly to the resolved IP, revalidate on every redirect, restrict schemes, normalize IP encodings, single URL parser) | IP encoding evasion, DNS TOCTOU, redirect evasion, URL parser differentials, dangerous schemes | Det | M |
 
 **Design notes**
 
@@ -296,3 +296,13 @@ Checking the 60 MVP (M) defenses against the code showed 35 implemented, 21 part
 | 120 | Integrity probe hardened: random prompts sampled from a generated EN/KO pool, varied request shape (system prompt, prior turns, temperature, max_tokens, normal headers), probes spread over the interval, Wilson-bound decision, baseline persisted next to the history DB. | `shield-proxy/src/integrity.rs` |
 
 Also: per-user rate-limit buckets and optional per-user daily token quota (`inbound.rate_limit.per_user_rpm`, `inbound.quota.per_user_daily_tokens`), `GET /healthz` + `shield health` for container liveness, and full PII masking (`response_dlp.pii_mask: full`, `shield set output mask-full`).
+
+## P. 2026-12 Additions, round 2 (implemented)
+
+| # | What is implemented | Where |
+|---|---|---|
+| 91 | Tool calls that **write** agent instruction/settings files, repository hooks and CI, shell-persistence files or package auto-exec config are blocked (`tool_guard.config_write_guard`, default block). Write intent comes from write-like tool names, editor verbs, shell redirections and write commands (through `sh -c`, `sudo`, `env`, heredocs), and `apply_patch`/diff headers. Paths are normalized (case, `..`, percent-encoding, `file://`, `~`/`$HOME`/`%USERPROFILE%`, trailing dots, `::$DATA`, look-alike slashes). Reads are never blocked. Covers CVE-2025-53773 (`.vscode/settings.json` auto-approve) and CVE-2025-54135 (`.cursor/mcp.json`). | `shield-proxy/src/config_write.rs` |
+| 96 (part) | Terminal control injection in model output: ANSI/VT escape sequences (CSI, OSC incl. OSC 8 links and OSC 52 clipboard writes, DCS/APC/PM/SOS), their single-byte C1 forms, and stray C0/C1 controls are removed from text and tool arguments, including sequences split across stream chunks. Escaped textual forms (`\u001b`, `\x1b[`, `\033[`) raise an alert only. The dangerous-code part of #96 remains v1. | `shield-dlp/src/ctrl.rs` |
+| 106 | Browser origin control on the inbound listener: requests with a non-allowlisted `Origin`, `Origin: null` or `Sec-Fetch-Site: cross-site` are refused; browser requests whose Host is an unlisted DNS name are refused (DNS rebinding, cf. Ollama CVE-2024-28224); strict CORS for `inbound.http.browser.allowed_origins`. Non-browser clients (no Origin / Sec-Fetch headers) are unaffected. Refusals are events but never block-list strikes. | `shield-proxy/src/origin.rs` |
+
+Stage labels of #2, #13, #51–53, #55, #62, #63, #77–79, #89, #90, #98, #112 and #119 were changed from v1 to M: they were already implemented (see the code references) but the table had not been updated.

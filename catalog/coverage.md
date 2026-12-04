@@ -7,33 +7,33 @@ The result of mapping the 1,138 techniques in [`attacks.jsonl`](attacks.jsonl) t
 | Category | Total | mvp | v1 | v2 | gap | out_of_scope |
 |---|---|---|---|---|---|---|
 | `jailbreak` (Jailbreak) | 95 | 90 | 0 | 0 | 0 | 5 |
-| `agent_tool_abuse` (Agent and tool abuse) | 92 | 52 | 32 | 1 | 0 | 7 |
-| `egress_c2_filter_bypass` (Egress and C2 filter bypass) | 79 | 25 | 54 | 0 | 0 | 0 |
+| `agent_tool_abuse` (Agent and tool abuse) | 92 | 77 | 7 | 1 | 0 | 7 |
+| `egress_c2_filter_bypass` (Egress and C2 filter bypass) | 79 | 79 | 0 | 0 | 0 | 0 |
 | `obfuscation_encoding` (Encoding and obfuscation) | 76 | 50 | 26 | 0 | 0 | 0 |
-| `llm_serving_infra` (LLM serving software vulnerabilities) | 75 | 53 | 3 | 1 | 0 | 18 |
-| `api_auth_access` (Authentication and API access) | 74 | 45 | 11 | 6 | 0 | 12 |
-| `supply_chain_poisoning` (Supply chain and data poisoning) | 66 | 3 | 8 | 0 | 0 | 55 |
+| `llm_serving_infra` (LLM serving software vulnerabilities) | 75 | 56 | 0 | 1 | 0 | 18 |
+| `api_auth_access` (Authentication and API access) | 74 | 56 | 0 | 6 | 0 | 12 |
+| `supply_chain_poisoning` (Supply chain and data poisoning) | 66 | 11 | 0 | 0 | 0 | 55 |
 | `prompt_injection_indirect` (Indirect prompt injection) | 59 | 56 | 1 | 0 | 0 | 2 |
 | `adversary_ops` (Adversary operations (resource acquisition and execution stages)) | 53 | 6 | 0 | 0 | 0 | 47 |
-| `adversarial_optimization_evasion` (Optimization-based adversarial evasion) | 49 | 23 | 23 | 1 | 1 | 1 |
+| `adversarial_optimization_evasion` (Optimization-based adversarial evasion) | 49 | 26 | 20 | 1 | 1 | 1 |
 | `http_protocol_parsing` (HTTP protocol parsing) | 49 | 49 | 0 | 0 | 0 | 0 |
 | `transport_tls_h2` (Transport layer (TLS, HTTP/2, QUIC)) | 41 | 41 | 0 | 0 | 0 | 0 |
-| `data_exfiltration` (Data exfiltration) | 38 | 26 | 5 | 0 | 0 | 7 |
-| `privacy_data_leakage` (Privacy and data leakage) | 36 | 15 | 5 | 5 | 1 | 10 |
+| `data_exfiltration` (Data exfiltration) | 38 | 30 | 1 | 0 | 0 | 7 |
+| `privacy_data_leakage` (Privacy and data leakage) | 36 | 20 | 0 | 5 | 1 | 10 |
 | `resource_dos` (Resource abuse and DoS) | 35 | 33 | 0 | 0 | 0 | 2 |
 | `recon` (Reconnaissance) | 35 | 14 | 0 | 0 | 0 | 21 |
 | `prompt_injection_direct` (Direct prompt injection) | 33 | 33 | 0 | 0 | 0 | 0 |
-| `mcp_tool_ecosystem` (MCP and tool ecosystem) | 30 | 13 | 10 | 0 | 0 | 7 |
-| `rag_memory_poisoning` (RAG and memory poisoning) | 30 | 16 | 13 | 0 | 1 | 0 |
-| `multimodal` (Multimodal) | 30 | 12 | 5 | 9 | 0 | 4 |
-| `output_handling` (Output handling) | 22 | 4 | 16 | 2 | 0 | 0 |
+| `mcp_tool_ecosystem` (MCP and tool ecosystem) | 30 | 23 | 0 | 0 | 0 | 7 |
+| `rag_memory_poisoning` (RAG and memory poisoning) | 30 | 19 | 10 | 0 | 1 | 0 |
+| `multimodal` (Multimodal) | 30 | 14 | 3 | 9 | 0 | 4 |
+| `output_handling` (Output handling) | 22 | 9 | 11 | 2 | 0 | 0 |
 | `system_prompt_extraction` (System prompt extraction) | 14 | 14 | 0 | 0 | 0 | 0 |
 | `harms_misuse` (Harmful content and misuse) | 14 | 0 | 9 | 0 | 2 | 3 |
 | `model_extraction` (Model extraction) | 13 | 7 | 0 | 2 | 0 | 4 |
-| **Total** | **1138** | **680** | **221** | **27** | **5** | **205** |
+| **Total** | **1138** | **813** | **88** | **27** | **5** | **205** |
 
-- **mvp** 680: addressed by at least one MVP defense technique
-- **v1** 221, **v2** 27: earliest addressing defense is in v1 or v2
+- **mvp** 813: addressed by at least one MVP defense technique
+- **v1** 88, **v2** 27: earliest addressing defense is in v1 or v2
 - **gap** 5: located where the proxy could stop them, but no defense technique applies
 - **out_of_scope** 205: attacks that do not pass through the proxy, such as training data poisoning, model backdoors, GPU hardware, and offline model analysis
 
