@@ -556,3 +556,140 @@ async fn h2_rapid_reset_hits_pending_accept_limit() {
     assert!(!closed);
     assert_eq!(goaway_code(&bytes), None);
 }
+
+// ---------------------------------------------------------------- 4. protocol upgrades
+
+/// `Upgrade:` (incl. h2c) or `Connection: upgrade` gets 426, an aggregated
+/// event and (HTTP/1) a closed connection; nothing reaches the upstream, and
+/// a request pipelined behind the refused one is never served.
+#[tokio::test]
+async fn upgrade_requests_get_426() {
+    // `allow_h2c` enables HTTP/2 prior knowledge only, never the HTTP/1
+    // `Upgrade: h2c` dance.
+    let s = start(inbound("  http: { allow_h2c: true }\n"), |r| r).await;
+    let requests = [
+        "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n",
+        "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+        "upgrade: h2c\r\n",
+        "Connection: keep-alive, UPGRADE\r\n",
+        "Connection: keep-alive\r\nConnection: upgrade\r\n",
+    ];
+    for extra in requests {
+        let mut c = TcpStream::connect(addr(&s)).await.unwrap();
+        let req = format!(
+            "GET /v1/models HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {CLIENT_KEY}\r\n{extra}\r\n\
+             GET /v1/models HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {CLIENT_KEY}\r\n\r\n"
+        );
+        c.write_all(req.as_bytes()).await.unwrap();
+        let (reply, closed) = read_until_close(&mut c, Duration::from_secs(2)).await;
+        assert!(reply.starts_with("HTTP/1.1 426"), "{extra:?}: {reply}");
+        assert!(reply.contains("upgrade_not_supported"), "{reply}");
+        assert!(
+            reply.to_ascii_lowercase().contains("connection: close"),
+            "{reply}"
+        );
+        assert_eq!(reply.matches("HTTP/1.1 ").count(), 1, "pipelined: {reply}");
+        assert!(closed, "{extra:?}: connection must be closed");
+    }
+    assert_eq!(s.mock.hits(), 0);
+    let evs = rule_events(&s.sink, "protocol_upgrade");
+    assert_eq!(evs.len(), 1, "aggregated per address: {evs:?}");
+    assert_eq!(evs[0].stage, shield_core::Stage::Transport);
+    assert_eq!(evs[0].source.peer_ip.to_string(), "127.0.0.1");
+
+    // `/healthz` refuses too, without an event (it never emits one).
+    let mut c = TcpStream::connect(addr(&s)).await.unwrap();
+    c.write_all(
+        b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let (reply, closed) = read_until_close(&mut c, Duration::from_secs(2)).await;
+    assert!(reply.starts_with("HTTP/1.1 426"), "{reply}");
+    assert!(closed);
+    assert_eq!(rule_events(&s.sink, "protocol_upgrade").len(), 1);
+
+    // Plain requests on the same listener are unaffected, keep-alive
+    // included.
+    let mut c = TcpStream::connect(addr(&s)).await.unwrap();
+    let plain = format!(
+        "GET /v1/models HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {CLIENT_KEY}\r\nConnection: keep-alive\r\n\r\n"
+    );
+    c.write_all(format!("{plain}{plain}").as_bytes())
+        .await
+        .unwrap();
+    let (reply, closed) = read_until_close(&mut c, Duration::from_millis(500)).await;
+    assert_eq!(reply.matches("HTTP/1.1 200").count(), 2, "{reply}");
+    assert!(!closed);
+    assert_eq!(s.mock.hits(), 2);
+}
+
+/// HEADERS (END_STREAM | END_HEADERS) for `GET /v1/models` with an
+/// authorization header and one extra literal header (HPACK literal
+/// without indexing, new name).
+fn h2_get_models_with(stream: u32, name: &str, value: &str) -> Vec<u8> {
+    let mut block = vec![0x82, 0x86, 0x04, 10];
+    block.extend_from_slice(b"/v1/models");
+    let auth = format!("Bearer {CLIENT_KEY}");
+    // `authorization` is static index 23: 4-bit prefix 15, then 8.
+    block.extend_from_slice(&[0x0f, 0x08, auth.len() as u8]);
+    block.extend_from_slice(auth.as_bytes());
+    block.extend_from_slice(&[0x00, name.len() as u8]);
+    block.extend_from_slice(name.as_bytes());
+    block.push(value.len() as u8);
+    block.extend_from_slice(value.as_bytes());
+    h2_frame(FRAME_HEADERS, 0x5, stream, &block)
+}
+
+/// Frame types (and RST_STREAM codes) the server sent on `stream`.
+fn h2_frames_on(bytes: &[u8], stream: u32) -> Vec<(u8, Option<u32>)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 9 <= bytes.len() {
+        let len = (usize::from(bytes[i]) << 16)
+            | (usize::from(bytes[i + 1]) << 8)
+            | usize::from(bytes[i + 2]);
+        let kind = bytes[i + 3];
+        let id = u32::from_be_bytes(bytes[i + 5..i + 9].try_into().unwrap()) & 0x7fff_ffff;
+        let Some(payload) = bytes.get(i + 9..i + 9 + len) else {
+            break;
+        };
+        if id == stream {
+            let code = (kind == FRAME_RST_STREAM && payload.len() == 4)
+                .then(|| u32::from_be_bytes(payload.try_into().unwrap()));
+            out.push((kind, code));
+        }
+        i += 9 + len;
+    }
+    out
+}
+
+/// HTTP/2 forbids connection-specific headers: such a stream is reset
+/// (PROTOCOL_ERROR) before it reaches the handler or the upstream.
+#[tokio::test]
+async fn h2_upgrade_headers_are_malformed() {
+    const PROTOCOL_ERROR: u32 = 0x1;
+    let s = start(inbound("  http: { allow_h2c: true }\n"), |r| r).await;
+    let mut c = TcpStream::connect(addr(&s)).await.unwrap();
+    let mut out = H2_PREFACE.to_vec();
+    out.extend(h2_frame(FRAME_SETTINGS, 0, 0, &[]));
+    out.extend(h2_get_models_with(1, "upgrade", "h2c"));
+    out.extend(h2_get_models_with(3, "connection", "upgrade"));
+    out.extend(h2_get_models_with(5, "x-plain", "1"));
+    c.write_all(&out).await.unwrap();
+    let (bytes, _) = read_all(&mut c, Duration::from_millis(800)).await;
+    for id in [1, 3] {
+        assert_eq!(
+            h2_frames_on(&bytes, id),
+            vec![(FRAME_RST_STREAM, Some(PROTOCOL_ERROR))],
+            "stream {id}"
+        );
+    }
+    assert_eq!(
+        h2_frames_on(&bytes, 5).first(),
+        Some(&(FRAME_HEADERS, None)),
+        "control stream is answered"
+    );
+    assert_eq!(s.mock.hits(), 1);
+    assert!(rule_events(&s.sink, "protocol_upgrade").is_empty());
+}

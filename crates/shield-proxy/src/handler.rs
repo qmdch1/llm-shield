@@ -1,12 +1,16 @@
 //! The request entry point. Check order:
 //!
 //! 0. `GET /healthz` liveness (no auth, no upstream, no event; only the
-//!    listener's connection limits apply)
+//!    listener's connection limits apply; an upgrade request gets 426)
 //! 1. request id, source (peer / trusted XFF)
 //! 2. ip_deny / ip_allow, block list (IP; every request, a credential
 //!    only continues to be proven), per-IP rate limit, mTLS identity
 //!    allowlist. Nothing before the rate limit emits more than one event
 //!    per address and rule per minute (OPS-1).
+//!    Protocol upgrade requests (`Upgrade:`, incl. `h2c`, or
+//!    `Connection: upgrade`) get 426, an aggregated event and (HTTP/1) a
+//!    closed connection (D107; after the per-IP rate limit). HTTP/2 never
+//!    gets here: connection-specific headers make the stream malformed.
 //!    Browser origin control + DNS-rebinding Host check (D106, after the
 //!    per-IP rate limit; `/healthz` gets the Host check only); CORS
 //!    preflights from allowlisted origins are answered here.
@@ -67,6 +71,8 @@ pub(crate) const RULE_MAX_CONNECTIONS_PER_IP: &str = "max_connections_per_ip";
 pub(crate) const RULE_H2_STREAM_FLOOD: &str = "h2_stream_flood";
 /// Request body below `inbound.http.min_body_rate_bps` (slow POST, D5).
 pub(crate) const RULE_SLOW_BODY: &str = "body_rate_too_low";
+/// Protocol upgrade request refused (D107).
+pub(crate) const RULE_UPGRADE: &str = "protocol_upgrade";
 
 /// Transport rejections that unauthenticated or flooding clients can
 /// trigger once per request or connection (404, probes, 401, 405, 429, IP
@@ -89,6 +95,7 @@ const AGGREGATED_RULES: &[&str] = &[
     RULE_MAX_CONNECTIONS_PER_IP,
     RULE_H2_STREAM_FLOOD,
     RULE_SLOW_BODY,
+    RULE_UPGRADE,
 ];
 
 /// Grace period before `inbound.http.min_body_rate_bps` is enforced.
@@ -489,6 +496,9 @@ async fn handle_inner(
         {
             return Err(origin_rejected());
         }
+        if wants_upgrade(req.headers()) {
+            return Ok(refuse_upgrade(req.version()));
+        }
         return Ok((
             [(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"))],
             "ok\n",
@@ -561,6 +571,22 @@ async fn handle_inner(
         )
         .await;
         return Err(ApiError::rate_limited(retry));
+    }
+
+    // Protocol upgrades (D107): never performed, so never silently ignored
+    // either (a client that switches protocols anyway would have its next
+    // bytes parsed as a request). HTTP/1 connections are closed after the
+    // refusal; HTTP/2 forbids these headers (h2 rejects such streams).
+    if wants_upgrade(req.headers()) {
+        cx.transport_event(
+            Category::ProtocolViolation,
+            RULE_UPGRADE,
+            Severity::Low,
+            "protocol upgrade refused",
+            false,
+        )
+        .await;
+        return Ok(refuse_upgrade(req.version()));
     }
 
     // Browser origin control and DNS-rebinding Host check (D106). After
@@ -1348,6 +1374,30 @@ async fn read_body(
     })
 }
 
+/// An `Upgrade` header (any protocol, `h2c` included) or a `Connection`
+/// header listing the `upgrade` token (comma lists, any case, repeated
+/// headers). A request without either costs two header lookups.
+fn wants_upgrade(headers: &HeaderMap) -> bool {
+    headers.contains_key(header::UPGRADE)
+        || headers.get_all(header::CONNECTION).iter().any(|v| {
+            v.as_bytes()
+                .split(|b| *b == b',')
+                .any(|t| t.trim_ascii().eq_ignore_ascii_case(b"upgrade"))
+        })
+}
+
+/// 426 for a refused upgrade (D107). On HTTP/1 the connection is closed
+/// after the response (`Connection: close`), so bytes a client sends in the
+/// new protocol are never parsed as further requests.
+fn refuse_upgrade(version: axum::http::Version) -> Response {
+    let mut resp = ApiError::upgrade_refused().into_response();
+    if version <= axum::http::Version::HTTP_11 {
+        resp.headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    resp
+}
+
 /// A block-level finding of the risk tracker (`risk.cumulative` /
 /// `risk.oracle`).
 fn risk_finding(rule: &'static str, evidence: String) -> Finding {
@@ -1740,6 +1790,27 @@ mod tests {
 
     const S: Duration = Duration::from_secs(1);
     const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn upgrade_requests_detected() {
+        let h = |pairs: &[(&'static str, &'static str)]| {
+            let mut m = HeaderMap::new();
+            for (k, v) in pairs {
+                m.append(*k, HeaderValue::from_static(v));
+            }
+            m
+        };
+        assert!(wants_upgrade(&h(&[("upgrade", "h2c")])));
+        assert!(wants_upgrade(&h(&[("upgrade", "websocket")])));
+        assert!(wants_upgrade(&h(&[("connection", "keep-alive, Upgrade")])));
+        assert!(wants_upgrade(&h(&[
+            ("connection", "keep-alive"),
+            ("connection", " UPGRADE ")
+        ])));
+        assert!(!wants_upgrade(&h(&[("connection", "keep-alive")])));
+        assert!(!wants_upgrade(&h(&[("connection", "upgraded-thing")])));
+        assert!(!wants_upgrade(&HeaderMap::new()));
+    }
 
     #[tokio::test]
     async fn body_single_chunk_and_split() {
