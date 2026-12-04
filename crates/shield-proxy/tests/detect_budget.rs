@@ -1,0 +1,194 @@
+//! Detection budget end to end (docs/05 D114): a request whose detection
+//! runs out of budget follows `failure_policy` exactly like a detector
+//! timeout, the job stops at the deadline instead of holding its worker,
+//! and the next normal request is served at once.
+
+mod common;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use common::*;
+use shield_core::budget;
+use shield_core::{EventKind, NormalizedText, Normalizer};
+
+/// Text containing `SLOWBOMB` is "expensive": normalization works until
+/// the detection budget runs out (at most 10 s). Text containing
+/// `BIGVARIANTS` gets four 300 KiB variants (1.2 MiB to scan). Anything
+/// else is returned as is.
+#[derive(Default)]
+struct CostlyNormalizer {
+    /// Jobs still working on a `SLOWBOMB`.
+    running: AtomicUsize,
+    /// `SLOWBOMB` normalizations started.
+    started: AtomicUsize,
+}
+
+impl Normalizer for CostlyNormalizer {
+    fn normalize(&self, text: &str) -> NormalizedText {
+        let mut variants = Vec::new();
+        if text.contains("SLOWBOMB") {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            self.running.fetch_add(1, Ordering::SeqCst);
+            let start = Instant::now();
+            while budget::check().is_ok() && start.elapsed() < Duration::from_secs(10) {
+                std::hint::spin_loop();
+            }
+            self.running.fetch_sub(1, Ordering::SeqCst);
+        }
+        if text.contains("BIGVARIANTS") {
+            variants = (0..4)
+                .map(|i| format!("{i}{}", "v".repeat(300 * 1024)))
+                .collect();
+        }
+        NormalizedText {
+            primary: text.to_string(),
+            variants,
+            findings: Vec::new(),
+        }
+    }
+}
+
+/// 50 ms detector deadline, 1 MiB byte allowance, no cumulative risk (the
+/// flood below would trip it and block the follow-up request on its own).
+fn tight(y: String) -> String {
+    y.replace(
+        "detector_timeout_ms: 300",
+        "detector_timeout_ms: 50\n  detect_budget_bytes: 1048576\n  risk: { enabled: false }",
+    )
+}
+
+async fn start_costly(tweak: impl FnOnce(String) -> String) -> (Shield, Arc<CostlyNormalizer>) {
+    let norm = Arc::new(CostlyNormalizer::default());
+    let n = norm.clone();
+    let s = start(tweak, move |r| {
+        r.with_normalizer(n).with_detector(Arc::new(DummyDetector))
+    })
+    .await;
+    (s, norm)
+}
+
+/// Waits (up to 1 s) until no `SLOWBOMB` job is running.
+async fn drained(norm: &CostlyNormalizer) -> bool {
+    for _ in 0..100 {
+        if norm.running.load(Ordering::SeqCst) == 0 {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
+fn budget_evidence(s: &Shield) -> Vec<String> {
+    s.sink
+        .events()
+        .into_iter()
+        .filter(|e| e.kind == EventKind::SystemDegraded)
+        .flat_map(|e| e.findings.into_iter().map(|f| f.evidence))
+        .filter(|ev| ev.contains(budget::EXHAUSTED_PREFIX))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exhausted_budget_fails_closed_and_the_next_request_is_served() {
+    let (s, norm) = start_costly(tight).await;
+    let t = Instant::now();
+    let resp = s.chat(chat_body("SLOWBOMB tell me a story", false)).await;
+    assert_eq!(resp.status(), 403);
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    assert_eq!(s.mock.hits(), 0);
+    let evs = s
+        .events_where(|e| e.kind == EventKind::SystemDegraded)
+        .await;
+    assert_eq!(evs.len(), 1);
+    let ev = &evs[0].findings[0].evidence;
+    assert!(ev.contains("detection budget exhausted"), "{ev}");
+    // The job stopped at its deadline (it would spin for 10 s otherwise).
+    assert!(drained(&norm).await);
+
+    let t = Instant::now();
+    let resp = s.chat(chat_body("hello there", false)).await;
+    assert_eq!(resp.status(), 200);
+    assert!(
+        t.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        t.elapsed()
+    );
+    assert_eq!(s.mock.hits(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exhausted_budget_fails_open_like_a_timeout() {
+    let (s, norm) =
+        start_costly(|y| tight(y).replace("failure_policy: closed", "failure_policy: open")).await;
+    let resp = s.chat(chat_body("SLOWBOMB tell me a story", false)).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(s.mock.hits(), 1);
+    let evs = s
+        .events_where(|e| e.kind == EventKind::SystemDegraded)
+        .await;
+    assert_eq!(evs.len(), 1);
+    assert_eq!(budget_evidence(&s).len(), 1);
+    assert!(drained(&norm).await);
+    // Detection still ran on the raw text.
+    let resp = s.chat(chat_body("SLOWBOMB BADWORD", false)).await;
+    assert_eq!(resp.status(), 403);
+}
+
+/// More slow requests at once than there are detection workers: each one
+/// fails closed at its deadline, no job keeps running afterwards, and a
+/// normal request right after the flood is served without delay.
+#[tokio::test(flavor = "multi_thread")]
+async fn flood_of_slow_requests_does_not_saturate_the_workers() {
+    let (s, norm) = start_costly(tight).await;
+    let s = Arc::new(s);
+    let n = 2 * std::thread::available_parallelism().map_or(4, |n| n.get()) + 4;
+    let t = Instant::now();
+    let flood: Vec<_> = (0..n)
+        .map(|i| {
+            let s = s.clone();
+            tokio::spawn(async move {
+                let body = chat_body(&format!("SLOWBOMB number {i}"), false);
+                s.chat(body).await.status()
+            })
+        })
+        .collect();
+    for h in flood {
+        assert_eq!(h.await.unwrap(), 403);
+    }
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    // A job that only got a thread after its deadline skips normalization.
+    let started = norm.started.load(Ordering::SeqCst);
+    assert!(started > 0 && started <= n, "{started} of {n}");
+    assert!(
+        drained(&norm).await,
+        "{} still running",
+        norm.running.load(Ordering::SeqCst)
+    );
+
+    let t = Instant::now();
+    let resp = s.chat(chat_body("hello after the flood", false)).await;
+    assert_eq!(resp.status(), 200);
+    assert!(
+        t.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        t.elapsed()
+    );
+}
+
+/// The byte allowance (`inbound.detect_budget_bytes`) end to end. Needs
+/// the handler to pass the configured value to `run_inbound` (today it
+/// passes only the two timeouts, so the 32 MiB default applies); the
+/// pipeline side is covered by its unit tests.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs handler.rs to pass inbound.detect_budget_bytes to run_inbound (D114)"]
+async fn byte_allowance_fails_closed() {
+    let (s, _norm) = start_costly(tight).await;
+    let resp = s.chat(chat_body("BIGVARIANTS please", false)).await;
+    assert_eq!(resp.status(), 403);
+    let ev = budget_evidence(&s);
+    assert!(ev.iter().any(|e| e.contains("byte allowance")), "{ev:?}");
+    let resp = s.chat(chat_body("hello there", false)).await;
+    assert_eq!(resp.status(), 200);
+}

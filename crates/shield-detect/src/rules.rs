@@ -4,7 +4,10 @@
 //! defaults). All regexes are compiled into one [`RegexSet`] and all literals
 //! into one Aho-Corasick automaton so a text is scanned once regardless of
 //! the number of rules; individual regexes only run for rules that matched
-//! (to extract a span and evaluate `unless`).
+//! (to extract a span and evaluate `unless`). Those follow-up passes check
+//! the detection budget ([`shield_core::budget`], D114) per matched pattern
+//! and every few hundred keyword hits, and stop (keeping the hits found so
+//! far) once it is exhausted.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
@@ -15,7 +18,7 @@ use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use async_trait::async_trait;
 use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 use serde::Deserialize;
-use shield_core::{Category, Detector, DetectorError, Finding, InspectCtx, Method, Stage};
+use shield_core::{budget, Category, Detector, DetectorError, Finding, InspectCtx, Method, Stage};
 
 use crate::error::DetectError;
 use crate::util::{evidence, excerpt, span_if_primary};
@@ -46,6 +49,8 @@ pub const UNLESS_WINDOW_CHARS: usize = 80;
 /// Matches per pattern examined before giving up on finding one that no
 /// `unless` pattern suppresses.
 const MAX_MATCHES_PER_PATTERN: usize = 32;
+/// Keyword hits between two detection budget checks.
+const KEYWORD_HITS_PER_CHECK: usize = 256;
 
 /// Settings under `inbound.detectors.rules`.
 #[derive(Debug, Clone, Deserialize)]
@@ -409,6 +414,10 @@ impl RuleSet {
             if matched.get(&ri).is_some_and(|m| !m.1) || !r.stages.contains(&stage) {
                 continue;
             }
+            // Each pattern scans the text again (D114).
+            if budget::check().is_err() {
+                break;
+            }
             let re = if compact {
                 &r.compact[pi]
             } else {
@@ -427,9 +436,13 @@ impl RuleSet {
                 }
             }
         }
-        if !compact {
+        if !compact && budget::check().is_ok() {
             if let Some(ac) = &self.keywords {
+                let mut tick = budget::Ticker::new(KEYWORD_HITS_PER_CHECK);
                 for m in ac.find_iter(text) {
+                    if tick.tick().is_err() {
+                        break;
+                    }
                     let ri = self.keyword_owner[m.pattern().as_usize()];
                     let r = &self.rules[ri];
                     if matched.get(&ri).is_some_and(|m| !m.1) || !r.stages.contains(&stage) {
@@ -633,7 +646,7 @@ impl RulesDetector {
                 span: Some(span),
             });
         }
-        if compact {
+        if compact && budget::check().is_ok() {
             // Skeletons may also contain unspaced Korean that normal patterns match.
             for h in self.rules.scan_with(body, ctx.stage, false, damp) {
                 if !hits.iter().any(|x| x.rule_id == h.rule_id) {

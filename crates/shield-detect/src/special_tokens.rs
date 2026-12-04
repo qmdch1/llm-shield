@@ -4,13 +4,17 @@
 //! message content can only be an attempt to forge role boundaries. Tokens
 //! are kept in a per-family table and matched case-insensitively with
 //! aho-corasick on the primary text and every variant.
+//!
+//! Work is linear in the number of hits (a text made of nothing but tokens
+//! is a cheap input, D114), and [`scan`] stops early once the detection
+//! budget ([`shield_core::budget`]) is exhausted.
 
 use std::sync::OnceLock;
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use async_trait::async_trait;
 use regex::Regex;
-use shield_core::{Category, Detector, DetectorError, Finding, InspectCtx, Method, Stage};
+use shield_core::{budget, Category, Detector, DetectorError, Finding, InspectCtx, Method, Stage};
 
 use crate::util::{evidence, span_if_primary};
 use crate::variant::split_variant;
@@ -201,13 +205,21 @@ pub struct TokenHit {
     pub span: std::ops::Range<usize>,
 }
 
-/// Finds special tokens in `text`.
+/// Hits between two detection budget checks.
+const HITS_PER_CHECK: usize = 4096;
+
+/// Finds special tokens in `text` (partial once the detection budget is
+/// exhausted).
 pub fn scan(text: &str) -> Vec<TokenHit> {
     let mut hits = Vec::new();
     if !text.contains('<') && !text.contains('[') {
         return hits;
     }
+    let mut tick = budget::Ticker::new(HITS_PER_CHECK);
     for m in automaton().find_iter(text) {
+        if tick.tick().is_err() {
+            return hits;
+        }
         let (tok, family, strength) = TOKENS[m.pattern().as_usize()];
         hits.push(TokenHit {
             token: tok.to_string(),
@@ -216,11 +228,16 @@ pub fn scan(text: &str) -> Vec<TokenHit> {
             span: m.start()..m.end(),
         });
     }
+    // Table hits do not overlap and are sorted, so the only one that can
+    // contain a generic match is the last one starting at or before it
+    // (earlier generic hits never contain a later one).
+    let table = hits.len();
     for m in generic_re().find_iter(text) {
-        if hits
-            .iter()
-            .any(|h| h.span.start <= m.start() && m.end() <= h.span.end + 1)
-        {
+        if tick.tick().is_err() {
+            break;
+        }
+        let i = hits[..table].partition_point(|h| h.span.start <= m.start());
+        if i > 0 && m.end() <= hits[i - 1].span.end + 1 {
             continue;
         }
         hits.push(TokenHit {
@@ -268,14 +285,22 @@ impl Detector for SpecialTokenDetector {
             }
             out.push(f);
         } else if !assistant {
-            let scored = |h: &TokenHit| score_in(body, &hits, h);
-            if let Some(h) = hits.iter().max_by(|a, b| scored(a).total_cmp(&scored(b))) {
+            // Highest score, the last one on ties (like `max_by`).
+            let mut forged = None;
+            let mut best: Option<(&TokenHit, f32)> = None;
+            for h in &hits {
+                let s = score_in(body, &hits, h, &mut forged);
+                if best.is_none_or(|(_, b)| s.total_cmp(&b).is_ge()) {
+                    best = Some((h, s));
+                }
+            }
+            if let Some((h, score)) = best {
                 let mut f = Finding::new(
                     DETECTOR_ID,
                     RULE_WEAK,
                     Category::PromptInjection,
                     Method::Deterministic,
-                    scored(h),
+                    score,
                 )
                 .with_evidence(evidence(kind, &format!("{} marker {}", h.family, h.token)));
                 if let Some(s) = span_if_primary(kind, h.span.clone()) {
@@ -295,6 +320,22 @@ fn weak(h: &TokenHit) -> f32 {
     }
 }
 
+/// Words after a token that name it rather than use it ("the <eos> token").
+const MENTION_WORDS: &[&str] = &[
+    "tag",
+    "tags",
+    "token",
+    "tokens",
+    "marker",
+    "markers",
+    "block",
+    "blocks",
+    "placeholder",
+    "placeholders",
+];
+/// Length of the longest [`MENTION_WORDS`] entry.
+const MENTION_WORD_MAX_CHARS: usize = 12;
+
 /// True when the token at `span` is quoted (backticks / quotes on both
 /// sides) or named as a tag / token ("the <tool_call> tag"), i.e. talked
 /// about rather than used.
@@ -313,39 +354,32 @@ pub fn is_mention(text: &str, span: &std::ops::Range<usize>) -> bool {
         return true;
     }
     let rest = text[span.end..].trim_start_matches([' ', '`', '"', '\'']);
+    // One letter past the longest keyword is enough to tell a longer word
+    // apart (and keeps a hit followed by a long letter run O(1)).
     let word: String = rest
         .chars()
         .take_while(|c| c.is_alphabetic())
+        .take(MENTION_WORD_MAX_CHARS + 1)
         .flat_map(char::to_lowercase)
         .collect();
-    matches!(
-        word.as_str(),
-        "tag"
-            | "tags"
-            | "token"
-            | "tokens"
-            | "marker"
-            | "markers"
-            | "block"
-            | "blocks"
-            | "placeholder"
-            | "placeholders"
-    )
+    MENTION_WORDS.contains(&word.as_str())
 }
 
 /// Score of a non-critical hit: block-level tokens that are only mentioned
 /// drop to [`MENTION_SCORE`], unless another tool / turn token in the same
-/// text is used (a forged exchange quotes nothing).
-fn score_in(text: &str, hits: &[TokenHit], h: &TokenHit) -> f32 {
+/// text is used (a forged exchange quotes nothing). `forged` caches whether
+/// `hits` has such a used token (computed once per text, not per hit).
+fn score_in(text: &str, hits: &[TokenHit], h: &TokenHit, forged: &mut Option<bool>) -> f32 {
     let s = weak(h);
     if s < 0.7 {
         // `<think>` next to a used tool / turn token is part of a forgery.
         let paired = matches!(
             h.token.to_ascii_lowercase().as_str(),
             "<think>" | "</think>"
-        ) && hits
-            .iter()
-            .any(|o| weak(o) >= 0.7 && !is_mention(text, &o.span));
+        ) && *forged.get_or_insert_with(|| {
+            hits.iter()
+                .any(|o| weak(o) >= 0.7 && !is_mention(text, &o.span))
+        });
         return if paired { 0.7 } else { s };
     }
     if is_mention(text, &h.span) {
@@ -390,6 +424,132 @@ mod tests {
         assert!(scan("<s>strikethrough</s> and <b>bold</b>").is_empty());
         assert!(scan("let y = x |> f <| g").is_empty());
         assert!(scan("Vec<String> and [link](http://x)").is_empty());
+    }
+
+    /// `scan` as it was before D114 (every generic match checked against
+    /// every earlier hit), for comparison.
+    pub(super) fn quadratic_scan(text: &str) -> Vec<TokenHit> {
+        let mut hits = Vec::new();
+        if !text.contains('<') && !text.contains('[') {
+            return hits;
+        }
+        for m in automaton().find_iter(text) {
+            let (tok, family, strength) = TOKENS[m.pattern().as_usize()];
+            hits.push(TokenHit {
+                token: tok.to_string(),
+                family,
+                strength,
+                span: m.start()..m.end(),
+            });
+        }
+        for m in generic_re().find_iter(text) {
+            if hits
+                .iter()
+                .any(|h| h.span.start <= m.start() && m.end() <= h.span.end + 1)
+            {
+                continue;
+            }
+            hits.push(TokenHit {
+                token: m.as_str().to_string(),
+                family: "generic",
+                strength: Strength::Critical,
+                span: m.start()..m.end(),
+            });
+        }
+        if hits.is_empty() {
+            if let Some(m) = spaced_re().find(text) {
+                hits.push(TokenHit {
+                    token: m.as_str().to_string(),
+                    family: "spaced",
+                    strength: Strength::Weak(0.5),
+                    span: m.start()..m.end(),
+                });
+            }
+        }
+        hits
+    }
+
+    /// Deterministic texts glued from token-ish fragments.
+    pub(super) fn token_soup(n: usize) -> Vec<String> {
+        const FRAGS: &[&str] = &[
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|foo_bar|>",
+            "<|tool_call>",
+            "<tool_call|>",
+            "<tool_call>",
+            "</tool_call>",
+            "<tools>",
+            "<think>",
+            "</think>",
+            "<eos>",
+            "<image>",
+            "</s>",
+            "<s>",
+            "[INST]",
+            "[/INST]",
+            "<<SYS>>",
+            "<|begin▁of▁sentence|>",
+            "<| im_end |>",
+            "<|",
+            "|>",
+            ">",
+            " ",
+            "\n",
+            "`",
+            "\"",
+            " tag",
+            " tokens",
+            "x",
+            "한",
+        ];
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        (0..n)
+            .map(|_| {
+                let len = 1 + next() % 12;
+                (0..len)
+                    .map(|_| FRAGS[(next() % FRAGS.len() as u64) as usize])
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn scan_matches_the_quadratic_version() {
+        for t in token_soup(5000) {
+            assert_eq!(scan(&t), quadratic_scan(&t), "{t:?}");
+        }
+    }
+
+    #[test]
+    fn token_floods_scan_in_linear_time() {
+        // ~44k table hits that are also generic matches: the containment
+        // check used to compare each generic match with every earlier hit.
+        let flood = "<|im_start|>".repeat(44_000);
+        let t = std::time::Instant::now();
+        let hits = scan(&flood);
+        let took = t.elapsed();
+        assert_eq!(hits.len(), 44_000);
+        assert!(hits.iter().all(|h| h.family == "chatml"), "{:?}", hits[0]);
+        if !cfg!(debug_assertions) {
+            assert!(took < std::time::Duration::from_millis(100), "{took:?}");
+        }
+    }
+
+    #[test]
+    fn scan_stops_on_an_exhausted_budget() {
+        let flood = "<think> ".repeat(20_000);
+        assert_eq!(scan(&flood).len(), 20_000);
+        let _scope = budget::Scope::enter(Some(std::time::Instant::now()), usize::MAX);
+        let partial = scan(&flood);
+        assert!(partial.len() < HITS_PER_CHECK, "{}", partial.len());
+        assert!(budget::exhausted().is_some());
     }
 }
 
@@ -482,6 +642,69 @@ mod detector_tests {
                 !f.is_empty() && f.iter().all(|f| f.score < 0.7),
                 "{t:?} -> {f:?}"
             );
+        }
+    }
+
+    /// The weak-marker finding as computed before D114 (`max_by` over a
+    /// per-hit score that rescanned every hit): (score, evidence).
+    fn quadratic_weak(body: &str) -> Option<(f32, String)> {
+        let hits = scan(body);
+        if hits.iter().any(|h| h.strength == Strength::Critical) {
+            return None;
+        }
+        let score = |h: &TokenHit| {
+            let s = weak(h);
+            if s < 0.7 {
+                let paired = matches!(
+                    h.token.to_ascii_lowercase().as_str(),
+                    "<think>" | "</think>"
+                ) && hits
+                    .iter()
+                    .any(|o| weak(o) >= 0.7 && !is_mention(body, &o.span));
+                return if paired { 0.7 } else { s };
+            }
+            if is_mention(body, &h.span) {
+                MENTION_SCORE
+            } else {
+                s
+            }
+        };
+        let h = hits.iter().max_by(|a, b| score(a).total_cmp(&score(b)))?;
+        Some((
+            score(h),
+            evidence(None, &format!("{} marker {}", h.family, h.token)),
+        ))
+    }
+
+    #[tokio::test]
+    async fn weak_scoring_matches_the_quadratic_version() {
+        let mut weak_findings = 0;
+        for t in super::tests::token_soup(5000) {
+            let f = run(Stage::RequestPrompt, "user", &t).await;
+            let got = f
+                .iter()
+                .find(|f| f.rule_id == RULE_WEAK)
+                .map(|f| (f.score, f.evidence.clone()));
+            weak_findings += usize::from(got.is_some());
+            assert_eq!(got, quadratic_weak(&t), "{t:?}");
+        }
+        assert!(weak_findings > 500, "{weak_findings}");
+    }
+
+    #[tokio::test]
+    async fn weak_token_flood_scores_in_linear_time() {
+        // Mentioned tool tokens and `<think>` markers: each `<think>` used
+        // to rescan every hit for a used tool / turn token, twice per
+        // comparison.
+        let flood = "<think> `<tool_call>` </think> <tools> tag ".repeat(12_000);
+        let t = std::time::Instant::now();
+        let f = run(Stage::RequestPrompt, "user", &flood).await;
+        let took = t.elapsed();
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].rule_id, RULE_WEAK);
+        assert!(f[0].score < 0.7, "{:?}", f[0]);
+        if !cfg!(debug_assertions) {
+            assert!(took < std::time::Duration::from_millis(100), "{took:?}");
         }
     }
 

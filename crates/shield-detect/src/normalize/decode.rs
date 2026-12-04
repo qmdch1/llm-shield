@@ -4,10 +4,15 @@
 //!
 //! Every decoder is conservative: it only returns output that looks like
 //! natural text, so benign hashes and keys do not create noise variants.
+//!
+//! [`decode_all_chunked`] checks the detection budget
+//! ([`shield_core::budget`], D114) per chunk and per cipher segment and
+//! returns what it has decoded so far once it is exhausted.
 
 use std::sync::OnceLock;
 
 use regex::Regex;
+use shield_core::budget;
 
 fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pat).expect("static regex"))
@@ -1123,7 +1128,8 @@ fn floor_char(s: &str, mut i: usize) -> usize {
 /// `chunk_bytes`, reading at most `max_total_bytes` of input. Outputs of the
 /// same kind are joined. Ciphers are tried on the head sample and then on
 /// up to [`MAX_CIPHER_SEGMENTS`] sentence/line segments of the rest, so an
-/// encoded payload placed after benign filler is still decoded.
+/// encoded payload placed after benign filler is still decoded. Stops early
+/// (partial output) once the detection budget is exhausted.
 pub fn decode_all_chunked(
     text: &str,
     chunk_bytes: usize,
@@ -1151,6 +1157,9 @@ pub fn decode_all_chunked(
     let mut pos = 0;
     let mut read = 0;
     while pos < text.len() && read < max_total_bytes {
+        if budget::check().is_err() {
+            break;
+        }
         let start = floor_char(text, pos.saturating_sub(CHUNK_OVERLAP));
         let mut end = floor_char(text, pos + chunk_bytes);
         if end <= pos {
@@ -1163,8 +1172,10 @@ pub fn decode_all_chunked(
         read += end - start;
         pos = end;
     }
-    if let Some((k, v)) = best_cipher_long(text) {
-        add(k, v);
+    if budget::check().is_ok() {
+        if let Some((k, v)) = best_cipher_long(text) {
+            add(k, v);
+        }
     }
     let mut out = Vec::new();
     for (k, parts) in kinds {
@@ -1202,7 +1213,7 @@ fn best_cipher_long(text: &str) -> Option<(&'static str, String)> {
         if let Some(r) = best_cipher(seg) {
             return Some(r);
         }
-        if tried >= MAX_CIPHER_SEGMENTS {
+        if tried >= MAX_CIPHER_SEGMENTS || budget::check().is_err() {
             break;
         }
     }
