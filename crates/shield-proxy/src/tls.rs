@@ -9,7 +9,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
 use rustls::RootCertStore;
-use shield_config::{ClientAuthMode, TlsConfig, TlsVersion};
+use shield_config::{AdminConfig, ClientAuthMode, TlsConfig, TlsVersion};
 use tokio_rustls::TlsAcceptor;
 
 #[derive(Debug, thiserror::Error)]
@@ -68,25 +68,56 @@ pub fn acceptor(cfg: Option<&TlsConfig>) -> Result<Option<TlsAcceptor>, TlsError
     Ok(Some(TlsAcceptor::from(Arc::new(server))))
 }
 
-/// Serves `router` on `listener` over TLS (the admin listener, D83) until
-/// `shutdown` resolves, then lets in-flight connections finish (up to 30s).
+/// Connection caps of the admin listener (`admin.max_connections`,
+/// `admin.max_connections_per_ip`, D83).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdminConnLimits {
+    /// Open connections in total.
+    pub max_connections: usize,
+    /// Open connections per peer address (IPv6 per /64).
+    pub max_connections_per_ip: usize,
+}
+
+impl AdminConnLimits {
+    pub fn from_config(cfg: &AdminConfig) -> Self {
+        Self {
+            max_connections: cfg.max_connections,
+            max_connections_per_ip: cfg.max_connections_per_ip,
+        }
+    }
+}
+
+/// IPv6 admin peers are counted per /64 (like the API listener's default).
+const ADMIN_V6_PREFIX: u8 = 64;
+/// At most one "connection cap reached" warning per this interval.
+const ADMIN_REJECT_LOG_EVERY: Duration = Duration::from_secs(60);
+
+/// Serves the admin `router` on `listener` until `shutdown` resolves, then
+/// lets in-flight connections finish (up to 30s). `tls`: the acceptor and
+/// the optional client identity allowlist; `None` serves plaintext.
 ///
-/// Handshakes are bounded by `handshake_timeout`, like on the API
-/// listener. When `allowed_identities` is `Some` (client certificates are
-/// verified, `client_ca` set), a request on a connection whose verified
-/// certificate has no identity in the list (any identity when the list is
-/// empty) gets 403 before it reaches the router; connections without a
-/// certificate (`client_auth: optional`) continue, the bearer token
-/// still applies.
-pub async fn serve_router_tls(
+/// Connection caps (`limits`) are checked right after `accept`: a
+/// connection over the per-address or the total cap is closed before the
+/// TLS handshake (or, plaintext, before any byte is read), and a warning is
+/// logged at most once a minute with the number of rejections.
+///
+/// Request heads (and TLS handshakes) are bounded by `handshake_timeout`,
+/// like on the API listener. When the allowlist is `Some` (client
+/// certificates are verified, `client_ca` set), a request on a connection
+/// whose verified certificate has no identity in the list (any identity
+/// when the list is empty) gets 403 before it reaches the router;
+/// connections without a certificate (`client_auth: optional`) continue,
+/// the bearer token still applies.
+pub async fn serve_admin(
     listener: tokio::net::TcpListener,
     router: axum::Router,
-    acceptor: TlsAcceptor,
-    allowed_identities: Option<Vec<String>>,
+    tls: Option<(TlsAcceptor, Option<Vec<String>>)>,
     handshake_timeout: Duration,
+    limits: AdminConnLimits,
     shutdown: impl Future<Output = ()> + Send,
 ) {
     use crate::mtls::ClientCert;
+    use crate::ratelimit::Counter;
     use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
     use hyper_util::server::conn::auto;
     use hyper_util::server::graceful::GracefulShutdown;
@@ -98,7 +129,11 @@ pub async fn serve_router_tls(
         .timer(TokioTimer::new())
         .header_read_timeout(handshake_timeout);
     let graceful = GracefulShutdown::new();
-    let allowed = Arc::new(allowed_identities);
+    let tls = tls.map(|(acceptor, allowed)| (acceptor, Arc::new(allowed)));
+    let per_ip = Counter::new(limits.max_connections_per_ip.max(1), ADMIN_V6_PREFIX);
+    let slots = Arc::new(tokio::sync::Semaphore::new(limits.max_connections.max(1)));
+    let mut rejected: u64 = 0;
+    let mut last_warn: Option<tokio::time::Instant> = None;
     tokio::pin!(shutdown);
     loop {
         let (stream, peer) = tokio::select! {
@@ -112,35 +147,35 @@ pub async fn serve_router_tls(
             },
             _ = &mut shutdown => break,
         };
+        let peer = std::net::SocketAddr::new(peer.ip().to_canonical(), peer.port());
+        // Connection caps (D83), before any TLS work.
+        let ip_guard = per_ip.try_acquire(&peer.ip());
+        let slot = ip_guard
+            .as_ref()
+            .and_then(|_| slots.clone().try_acquire_owned().ok());
+        let (Some(ip_guard), Some(slot)) = (ip_guard, slot) else {
+            drop(stream);
+            rejected += 1;
+            let now = tokio::time::Instant::now();
+            if last_warn.is_none_or(|t| now.duration_since(t) >= ADMIN_REJECT_LOG_EVERY) {
+                tracing::warn!(
+                    %peer,
+                    rejected,
+                    max_connections = limits.max_connections,
+                    max_connections_per_ip = limits.max_connections_per_ip,
+                    "admin connection cap reached; connections closed"
+                );
+                last_warn = Some(now);
+                rejected = 0;
+            }
+            continue;
+        };
         let _ = stream.set_nodelay(true);
-        let (builder, router, acceptor, allowed) = (
-            builder.clone(),
-            router.clone(),
-            acceptor.clone(),
-            allowed.clone(),
-        );
+        let (builder, router, tls) = (builder.clone(), router.clone(), tls.clone());
         let watcher = graceful.watcher();
         tokio::spawn(async move {
-            let tls_stream =
-                match tokio::time::timeout(handshake_timeout, acceptor.accept(stream)).await {
-                    Ok(Ok(s)) => s,
-                    Ok(Err(e)) => {
-                        tracing::debug!(%peer, error = %e, "admin TLS handshake failed");
-                        return;
-                    }
-                    Err(_) => {
-                        tracing::debug!(%peer, "admin TLS handshake timed out");
-                        return;
-                    }
-                };
-            let cert_ok = match (&*allowed, tls_stream.get_ref().1.peer_certificates()) {
-                (Some(list), Some(certs)) => certs
-                    .first()
-                    .and_then(|der| ClientCert::from_der(der))
-                    .is_some_and(|c| c.allowed_identity(list).is_some()),
-                _ => true,
-            };
-            let svc =
+            let _caps = (ip_guard, slot);
+            let svc = |cert_ok: bool| {
                 hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
                     let router = router.clone();
                     async move {
@@ -150,9 +185,42 @@ pub async fn serve_router_tls(
                         }
                         router.oneshot(req.map(axum::body::Body::new)).await
                     }
-                });
-            let conn = builder.serve_connection(TokioIo::new(tls_stream), svc);
-            if let Err(e) = watcher.watch(conn.into_owned()).await {
+                })
+            };
+            let res = match tls {
+                None => {
+                    let conn = builder.serve_connection(TokioIo::new(stream), svc(true));
+                    watcher.watch(conn.into_owned()).await
+                }
+                Some((acceptor, allowed)) => {
+                    let tls_stream = match tokio::time::timeout(
+                        handshake_timeout,
+                        acceptor.accept(stream),
+                    )
+                    .await
+                    {
+                        Ok(Ok(s)) => s,
+                        Ok(Err(e)) => {
+                            tracing::debug!(%peer, error = %e, "admin TLS handshake failed");
+                            return;
+                        }
+                        Err(_) => {
+                            tracing::debug!(%peer, "admin TLS handshake timed out");
+                            return;
+                        }
+                    };
+                    let cert_ok = match (&*allowed, tls_stream.get_ref().1.peer_certificates()) {
+                        (Some(list), Some(certs)) => certs
+                            .first()
+                            .and_then(|der| ClientCert::from_der(der))
+                            .is_some_and(|c| c.allowed_identity(list).is_some()),
+                        _ => true,
+                    };
+                    let conn = builder.serve_connection(TokioIo::new(tls_stream), svc(cert_ok));
+                    watcher.watch(conn.into_owned()).await
+                }
+            };
+            if let Err(e) = res {
                 tracing::debug!(%peer, error = %e, "admin connection error");
             }
         });
@@ -240,11 +308,32 @@ mod tests {
             .unwrap()
     }
 
-    /// Starts `serve_router_tls` with a client CA and an identity
+    /// Starts `serve_admin` (TLS) with a client CA and an identity
     /// allowlist; returns the base URL, the server CA, and client certs.
     async fn start(
         client_auth: &str,
         allowed: &[&str],
+    ) -> (
+        String,
+        String,
+        (String, String),
+        (String, String),
+        (String, String),
+        std::path::PathBuf,
+    ) {
+        start_with(
+            client_auth,
+            allowed,
+            AdminConnLimits::from_config(&AdminConfig::default()),
+        )
+        .await
+    }
+
+    /// Like [`start`] with explicit connection caps.
+    async fn start_with(
+        client_auth: &str,
+        allowed: &[&str],
+        limits: AdminConnLimits,
     ) -> (
         String,
         String,
@@ -281,12 +370,12 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let router = axum::Router::new().route("/ping", axum::routing::get(|| async { "pong" }));
         let allow = Some(cfg.client_allowed_identities.clone());
-        tokio::spawn(serve_router_tls(
+        tokio::spawn(serve_admin(
             listener,
             router,
-            acc,
-            allow,
+            Some((acc, allow)),
             Duration::from_secs(5),
+            limits,
             std::future::pending(),
         ));
         (
@@ -330,6 +419,112 @@ mod tests {
         let (url, sca, _alice, bob, _m, dir) = start("optional", &["alice.example"]).await;
         assert_eq!(get(&url, &client(&sca, None)).await.unwrap().0, 200);
         assert_eq!(get(&url, &client(&sca, Some(&bob))).await.unwrap().0, 403);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Reads until EOF or `wait`: true when the server closed the
+    /// connection in time.
+    async fn closed_within(c: &mut tokio::net::TcpStream, wait: Duration) -> bool {
+        use tokio::io::AsyncReadExt;
+        let mut buf = [0u8; 256];
+        loop {
+            match tokio::time::timeout(wait, c.read(&mut buf)).await {
+                Err(_) => return false,
+                Ok(Ok(0)) | Ok(Err(_)) => return true,
+                Ok(Ok(_)) => {}
+            }
+        }
+    }
+
+    /// Starts a plaintext admin listener with `limits`; returns its address.
+    async fn start_plain(limits: AdminConnLimits) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = axum::Router::new().route("/ping", axum::routing::get(|| async { "pong" }));
+        tokio::spawn(serve_admin(
+            listener,
+            router,
+            None,
+            Duration::from_secs(5),
+            limits,
+            std::future::pending(),
+        ));
+        addr
+    }
+
+    async fn plain_ping(addr: std::net::SocketAddr) -> Result<u16, reqwest::Error> {
+        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+        Ok(c.get(format!("http://{addr}/ping"))
+            .send()
+            .await?
+            .status()
+            .as_u16())
+    }
+
+    /// Both caps on the plaintext admin listener: connections over the
+    /// cap are closed at once; a freed slot is reusable.
+    #[tokio::test]
+    async fn admin_plain_connection_caps() {
+        use tokio::net::TcpStream;
+        for limits in [
+            AdminConnLimits {
+                max_connections: 64,
+                max_connections_per_ip: 2,
+            },
+            AdminConnLimits {
+                max_connections: 2,
+                max_connections_per_ip: 16,
+            },
+        ] {
+            let addr = start_plain(limits).await;
+            assert_eq!(plain_ping(addr).await.unwrap(), 200, "{limits:?}");
+            let mut h1 = TcpStream::connect(addr).await.unwrap();
+            let h2 = TcpStream::connect(addr).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut over = TcpStream::connect(addr).await.unwrap();
+            assert!(
+                closed_within(&mut over, Duration::from_secs(1)).await,
+                "{limits:?}: over the cap must be closed"
+            );
+            assert!(plain_ping(addr).await.is_err(), "{limits:?}");
+            // Holders are not affected.
+            assert!(!closed_within(&mut h1, Duration::from_millis(200)).await);
+            drop(h2);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(
+                plain_ping(addr).await.unwrap(),
+                200,
+                "{limits:?}: slot freed"
+            );
+            drop(h1);
+        }
+    }
+
+    /// TLS admin listener: a connection over the per-IP cap is closed
+    /// before the handshake (no ClientHello needed, closed long before the
+    /// 5 s handshake timeout); once a slot frees up, TLS clients get in.
+    #[tokio::test]
+    async fn admin_tls_connection_cap_closes_before_handshake() {
+        use tokio::net::TcpStream;
+        let limits = AdminConnLimits {
+            max_connections: 64,
+            max_connections_per_ip: 1,
+        };
+        let (url, sca, alice, _bob, _m, dir) = start_with("required", &[], limits).await;
+        let addr = url.trim_start_matches("https://").to_string();
+        let mut holder = TcpStream::connect(&addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut over = TcpStream::connect(&addr).await.unwrap();
+        assert!(closed_within(&mut over, Duration::from_secs(1)).await);
+        assert!(get(&url, &client(&sca, Some(&alice))).await.is_err());
+        // The holder is still waiting in its handshake.
+        assert!(!closed_within(&mut holder, Duration::from_millis(200)).await);
+        drop(holder);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            get(&url, &client(&sca, Some(&alice))).await.unwrap(),
+            (200, "pong".into())
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

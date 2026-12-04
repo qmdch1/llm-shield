@@ -181,6 +181,9 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
             ));
         }
     }
+    if cfg.admin.max_connections == 0 || cfg.admin.max_connections_per_ip == 0 {
+        e.push("admin.max_connections / admin.max_connections_per_ip must be > 0".into());
+    }
     for h in &cfg.admin.allowed_hosts {
         if let Err(err) = validate_host_entry(h) {
             e.push(format!("admin.allowed_hosts entry {h:?}: {err}"));
