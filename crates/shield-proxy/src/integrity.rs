@@ -675,6 +675,9 @@ pub(crate) struct ProbeDeps {
     pub api_key: Option<String>,
     pub registry: Registry,
     pub shared: std::sync::Arc<IntegrityShared>,
+    /// `upstream.require_request_id_echo`: a successful probe reply without
+    /// our `x-request-id` is a probe failure (a wrong id always is).
+    pub require_request_id_echo: bool,
 }
 
 #[derive(Default)]
@@ -780,20 +783,38 @@ impl ProbeDeps {
 
     /// Same construction as the proxy's own upstream requests (handler.rs
     /// `upstream_request`): UUIDv7 `x-request-id`, bearer key, shared client.
-    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+    /// Returns the request and the id it carries.
+    fn request(&self, method: reqwest::Method, path: &str) -> (reqwest::RequestBuilder, Uuid) {
+        let id = Uuid::now_v7();
         let mut rb = self
             .client
             .request(method, format!("{}{}", self.upstream_base, path))
             .timeout(self.cfg.timeout.0)
-            .header("x-request-id", Uuid::now_v7().to_string());
+            .header("x-request-id", id.to_string());
         if let Some(k) = &self.api_key {
             rb = rb.bearer_auth(k);
         }
-        rb
+        (rb, id)
     }
 
-    async fn fetch_json(&self, rb: reqwest::RequestBuilder) -> Result<Value, String> {
+    /// Sends a probe request; the reply must echo `id` like a proxied
+    /// response (D81, same rules as the request path), be 2xx and JSON.
+    async fn fetch_json(&self, (rb, id): (reqwest::RequestBuilder, Uuid)) -> Result<Value, String> {
         let mut resp = rb.send().await.map_err(|e| send_error(&e))?;
+        match crate::handler::request_id_echo(
+            resp.headers(),
+            id,
+            self.require_request_id_echo,
+            resp.status().is_success(),
+        ) {
+            Ok(()) => {}
+            Err(crate::handler::EchoFailure::Mismatch) => {
+                return Err("upstream x-request-id mismatch".into())
+            }
+            Err(crate::handler::EchoFailure::Missing) => {
+                return Err("upstream x-request-id missing (require_request_id_echo)".into())
+            }
+        }
         if !resp.status().is_success() {
             return Err(format!("upstream status {}", resp.status().as_u16()));
         }
@@ -840,12 +861,12 @@ impl ProbeDeps {
             tokio::time::sleep(probe.delay).await;
             let payload = serde_json::to_vec(&probe.body).map_err(|_| "cannot encode probe")?;
             // Same headers as a proxied generation request (handler.rs).
-            let rb = self
-                .request(reqwest::Method::POST, CHAT_PATH)
+            let (rb, id) = self.request(reqwest::Method::POST, CHAT_PATH);
+            let rb = rb
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .header(reqwest::header::ACCEPT, "application/json")
                 .body(payload);
-            let v = self.fetch_json(rb).await?;
+            let v = self.fetch_json((rb, id)).await?;
             let choice = v.pointer("/choices/0").ok_or("reply has no choices")?;
             let content = choice.pointer("/message/content").and_then(Value::as_str);
             let finish = choice.get("finish_reason").and_then(Value::as_str);

@@ -559,11 +559,12 @@ async fn h2_rapid_reset_hits_pending_accept_limit() {
 
 // ---------------------------------------------------------------- 4. protocol upgrades
 
-/// `Upgrade:` (incl. h2c) or `Connection: upgrade` gets 426, an aggregated
+/// `Upgrade:` (incl. h2c) or `Connection: upgrade` gets 400 (not 426, which
+/// must name a protocol to switch to), an aggregated
 /// event and (HTTP/1) a closed connection; nothing reaches the upstream, and
 /// a request pipelined behind the refused one is never served.
 #[tokio::test]
-async fn upgrade_requests_get_426() {
+async fn upgrade_requests_get_400() {
     // `allow_h2c` enables HTTP/2 prior knowledge only, never the HTTP/1
     // `Upgrade: h2c` dance.
     let s = start(inbound("  http: { allow_h2c: true }\n"), |r| r).await;
@@ -582,7 +583,11 @@ async fn upgrade_requests_get_426() {
         );
         c.write_all(req.as_bytes()).await.unwrap();
         let (reply, closed) = read_until_close(&mut c, Duration::from_secs(2)).await;
-        assert!(reply.starts_with("HTTP/1.1 426"), "{extra:?}: {reply}");
+        assert!(reply.starts_with("HTTP/1.1 400"), "{extra:?}: {reply}");
+        assert!(
+            !reply.to_ascii_lowercase().contains("\r\nupgrade:"),
+            "no Upgrade header on the refusal: {reply}"
+        );
         assert!(reply.contains("upgrade_not_supported"), "{reply}");
         assert!(
             reply.to_ascii_lowercase().contains("connection: close"),
@@ -605,7 +610,8 @@ async fn upgrade_requests_get_426() {
     .await
     .unwrap();
     let (reply, closed) = read_until_close(&mut c, Duration::from_secs(2)).await;
-    assert!(reply.starts_with("HTTP/1.1 426"), "{reply}");
+    assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+    assert!(reply.contains("upgrade_not_supported"), "{reply}");
     assert!(closed);
     assert_eq!(rule_events(&s.sink, "protocol_upgrade").len(), 1);
 
@@ -622,6 +628,76 @@ async fn upgrade_requests_get_426() {
     assert_eq!(reply.matches("HTTP/1.1 200").count(), 2, "{reply}");
     assert!(!closed);
     assert_eq!(s.mock.hits(), 2);
+}
+
+/// `CONNECT host:443` (authority-form target, raw over TCP) gets 405 with
+/// `Allow`, a closed connection (tunnel bytes sent after it are never parsed
+/// as requests), a `protocol_connect` event and a block-list strike; nothing
+/// reaches the upstream. `TRACE` is refused the same way (rule
+/// `method_not_allowed`).
+#[tokio::test]
+async fn connect_and_trace_get_405() {
+    let bl = Arc::new(TestBlockList::default());
+    let s = start(|r| r, {
+        let bl = bl.clone();
+        |r| r.with_blocklist(bl)
+    })
+    .await;
+    for _ in 0..2 {
+        let mut c = TcpStream::connect(addr(&s)).await.unwrap();
+        let req = format!(
+            "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n\
+             GET /v1/models HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {CLIENT_KEY}\r\n\r\n"
+        );
+        c.write_all(req.as_bytes()).await.unwrap();
+        let (reply, closed) = read_until_close(&mut c, Duration::from_secs(2)).await;
+        assert!(reply.starts_with("HTTP/1.1 405"), "{reply}");
+        assert!(reply.contains("method_not_allowed"), "{reply}");
+        let lower = reply.to_ascii_lowercase();
+        assert!(lower.contains("\r\nallow: get, head, post"), "{reply}");
+        assert!(lower.contains("connection: close"), "{reply}");
+        assert_eq!(
+            reply.matches("HTTP/1.1 ").count(),
+            1,
+            "tunnel bytes: {reply}"
+        );
+        assert!(closed, "connection must be closed");
+    }
+    assert_eq!(s.mock.hits(), 0);
+    let evs = rule_events(&s.sink, "protocol_connect");
+    assert_eq!(evs.len(), 1, "aggregated per address: {evs:?}");
+    assert_eq!(evs[0].stage, shield_core::Stage::Transport);
+    assert_eq!(evs[0].source.peer_ip.to_string(), "127.0.0.1");
+    {
+        let v = bl.violations.lock().unwrap();
+        assert_eq!(v.len(), 2, "every refused CONNECT is a strike: {v:?}");
+        assert!(v
+            .iter()
+            .all(|v| v.enforced && v.findings[0].rule_id == "protocol_connect"));
+    }
+
+    let mut c = TcpStream::connect(addr(&s)).await.unwrap();
+    c.write_all(b"TRACE /v1/models HTTP/1.1\r\nHost: x\r\n\r\n")
+        .await
+        .unwrap();
+    let (reply, closed) = read_until_close(&mut c, Duration::from_secs(2)).await;
+    assert!(reply.starts_with("HTTP/1.1 405"), "{reply}");
+    assert!(
+        reply.to_ascii_lowercase().contains("\r\nallow: "),
+        "{reply}"
+    );
+    assert!(closed);
+    assert_eq!(rule_events(&s.sink, "method_not_allowed").len(), 1);
+    assert_eq!(bl.violations.lock().unwrap().len(), 3);
+    assert_eq!(s.mock.hits(), 0);
+
+    // A plain request is unaffected.
+    let mut c = TcpStream::connect(addr(&s)).await.unwrap();
+    let plain =
+        format!("GET /v1/models HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {CLIENT_KEY}\r\n\r\n");
+    c.write_all(plain.as_bytes()).await.unwrap();
+    let (reply, _) = read_until_close(&mut c, Duration::from_millis(500)).await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
 }
 
 /// HEADERS (END_STREAM | END_HEADERS) for `GET /v1/models` with an
@@ -708,6 +784,21 @@ enum Echo {
 }
 
 type EchoMode = Arc<std::sync::Mutex<Echo>>;
+/// Status the echo upstream answers with (200: a normal reply; anything
+/// else: an OpenAI-style error body with that status).
+type EchoStatus = Arc<std::sync::atomic::AtomicU16>;
+
+fn echo_error(status: &EchoStatus) -> Option<axum::response::Response> {
+    use axum::response::IntoResponse;
+    let code = status.load(std::sync::atomic::Ordering::SeqCst);
+    (code != 200).then(|| {
+        (
+            StatusCode::from_u16(code).unwrap(),
+            axum::Json(serde_json::json!({"error": {"message": "nope"}})),
+        )
+            .into_response()
+    })
+}
 
 fn with_echo(
     mode: &EchoMode,
@@ -729,18 +820,26 @@ fn with_echo(
 
 /// A minimal upstream (chat, streaming or not, and models) whose
 /// `x-request-id` behaviour is switched through the returned handle.
-async fn echo_upstream() -> (SocketAddr, EchoMode, Arc<std::sync::atomic::AtomicUsize>) {
+async fn echo_upstream() -> (
+    SocketAddr,
+    EchoMode,
+    Arc<std::sync::atomic::AtomicUsize>,
+    EchoStatus,
+) {
     use axum::extract::State;
     use axum::response::IntoResponse;
     use serde_json::{json, Value};
-    type St = (EchoMode, Arc<std::sync::atomic::AtomicUsize>);
+    type St = (EchoMode, Arc<std::sync::atomic::AtomicUsize>, EchoStatus);
 
     async fn chat(
-        State((mode, hits)): State<St>,
+        State((mode, hits, status)): State<St>,
         headers: axum::http::HeaderMap,
         body: Bytes,
     ) -> axum::response::Response {
         hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(e) = echo_error(&status) {
+            return with_echo(&mode, &headers, e);
+        }
         let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         let resp = if body["stream"] == json!(true) {
             let chunk = |delta: Value, finish: Value| {
@@ -767,10 +866,13 @@ async fn echo_upstream() -> (SocketAddr, EchoMode, Arc<std::sync::atomic::Atomic
     }
 
     async fn models(
-        State((mode, hits)): State<St>,
+        State((mode, hits, status)): State<St>,
         headers: axum::http::HeaderMap,
     ) -> axum::response::Response {
         hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(e) = echo_error(&status) {
+            return with_echo(&mode, &headers, e);
+        }
         let resp = axum::Json(json!({"object":"list","data":[{"id":"m","object":"model"}]}))
             .into_response();
         with_echo(&mode, &headers, resp)
@@ -778,16 +880,17 @@ async fn echo_upstream() -> (SocketAddr, EchoMode, Arc<std::sync::atomic::Atomic
 
     let mode: EchoMode = Arc::new(std::sync::Mutex::new(Echo::Ours));
     let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let status: EchoStatus = Arc::new(std::sync::atomic::AtomicU16::new(200));
     let app = axum::Router::new()
         .route("/v1/chat/completions", axum::routing::post(chat))
         .route("/v1/models", axum::routing::get(models))
-        .with_state((mode.clone(), hits.clone()));
+        .with_state((mode.clone(), hits.clone(), status.clone()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    (addr, mode, hits)
+    (addr, mode, hits, status)
 }
 
 /// Shield (router only) over the echo upstream, with or without
@@ -799,8 +902,9 @@ async fn echo_app(
     EchoMode,
     Arc<std::sync::atomic::AtomicUsize>,
     MemorySink,
+    EchoStatus,
 ) {
-    let (up, mode, hits) = echo_upstream().await;
+    let (up, mode, hits, status) = echo_upstream().await;
     let mut y = yaml(up, "", "");
     if let Some(r) = require {
         y = y.replace(
@@ -815,7 +919,7 @@ async fn echo_app(
     );
     let sink = MemorySink::new();
     let state = AppState::new(config, Registry::new().with_sink(Arc::new(sink.clone()))).unwrap();
-    (state, mode, hits, sink)
+    (state, mode, hits, sink, status)
 }
 
 /// Sends `POST /v1/chat/completions` (or `GET /v1/models` when `stream`
@@ -850,7 +954,7 @@ async fn send_echo(state: &AppState, stream: Option<bool>) -> (StatusCode, Strin
 /// `/v1/models`; a correct echo passes.
 #[tokio::test]
 async fn required_request_id_echo_missing_or_mismatched_is_502() {
-    let (state, mode, hits, sink) = echo_app(Some(true)).await;
+    let (state, mode, hits, sink, _status) = echo_app(Some(true)).await;
     let paths = [Some(false), Some(true), None];
     for echo in [Echo::Missing, Echo::Other] {
         *mode.lock().unwrap() = echo;
@@ -886,7 +990,7 @@ async fn required_request_id_echo_missing_or_mismatched_is_502() {
 #[tokio::test]
 async fn request_id_echo_default_off_accepts_missing() {
     for require in [None, Some(false)] {
-        let (state, mode, _hits, _sink) = echo_app(require).await;
+        let (state, mode, _hits, _sink, _status) = echo_app(require).await;
         let paths = [Some(false), Some(true), None];
         *mode.lock().unwrap() = Echo::Missing;
         for stream in paths {
@@ -900,5 +1004,125 @@ async fn request_id_echo_default_off_accepts_missing() {
             assert_eq!(status, 502, "{require:?} stream={stream:?}: {body}");
             assert!(body.contains("upstream_error"), "{body}");
         }
+    }
+}
+
+/// `require_request_id_echo: true` relaxes only the missing echo on an
+/// upstream error status (its body is replaced by a sanitized error
+/// anyway): the client gets the mapped upstream error, not 502. A wrong id
+/// is still 502 on every status.
+#[tokio::test]
+async fn required_echo_tolerates_missing_id_on_upstream_errors() {
+    let (state, mode, _hits, _sink, status) = echo_app(Some(true)).await;
+    let paths = [Some(false), Some(true), None];
+    // 429 -> 429 upstream_busy, 400 -> 400 upstream_rejected (both distinct
+    // from the 502 an echo failure produces).
+    for (code, want, marker) in [(429, 429, "upstream_busy"), (400, 400, "upstream_rejected")] {
+        status.store(code, std::sync::atomic::Ordering::SeqCst);
+        *mode.lock().unwrap() = Echo::Missing;
+        for stream in paths {
+            let (st, body, _) = send_echo(&state, stream).await;
+            assert_eq!(st, want, "{code} stream={stream:?}: {body}");
+            assert!(body.contains(marker), "{body}");
+            assert!(
+                !body.contains("nope"),
+                "upstream body never forwarded: {body}"
+            );
+        }
+        *mode.lock().unwrap() = Echo::Other;
+        for stream in paths {
+            let (st, body, _) = send_echo(&state, stream).await;
+            assert_eq!(st, 502, "mismatch on {code} stream={stream:?}: {body}");
+            assert!(body.contains("upstream_error"), "{body}");
+        }
+    }
+    // A 2xx without the id still fails.
+    status.store(200, std::sync::atomic::Ordering::SeqCst);
+    *mode.lock().unwrap() = Echo::Missing;
+    for stream in paths {
+        let (st, body, _) = send_echo(&state, stream).await;
+        assert_eq!(st, 502, "stream={stream:?}: {body}");
+    }
+}
+
+/// The integrity probe applies the same echo rules to its own requests:
+/// with `require_request_id_echo` a reply without our id, and in any case a
+/// reply with someone else's id, is a probe failure (`integrity.probe_error`
+/// degraded event), not a verdict on the model.
+#[tokio::test]
+async fn integrity_probe_checks_request_id_echo() {
+    let cases = [
+        (Echo::Ours, true, None),
+        (Echo::Missing, true, Some("x-request-id missing")),
+        (Echo::Other, false, Some("x-request-id mismatch")),
+        (Echo::Other, true, Some("x-request-id mismatch")),
+        (Echo::Missing, false, None),
+    ];
+    for (echo, require, want) in cases {
+        let (up, mode, hits, _status) = echo_upstream().await;
+        *mode.lock().unwrap() = echo;
+        let y = yaml(up, "", "")
+            .replace(
+                "upstream:\n",
+                &format!("upstream:\n  require_request_id_echo: {require}\n"),
+            )
+            .replace(
+                "integrity_probe:\n  enabled: false\n",
+                "integrity_probe:\n  models: [m]\n",
+            );
+        let config = Arc::new(Config::from_yaml_str_with(&y, |_| None).expect("config"));
+        assert!(config.integrity_probe.enabled);
+        let sink = MemorySink::new();
+        let state = AppState::new(config, Registry::new().with_sink(Arc::new(sink.clone())))
+            .unwrap()
+            .with_integrity_schedule(Duration::from_millis(100), Duration::ZERO);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(shield_proxy::serve(listener, state, None, async {
+            let _ = rx.await;
+        }));
+        let echo_errors = || -> Vec<String> {
+            sink.events()
+                .into_iter()
+                .filter(|e| e.kind == shield_core::EventKind::SystemDegraded)
+                .flat_map(|e| e.findings)
+                .filter(|f| f.rule_id == "integrity.probe_error")
+                .map(|f| f.evidence)
+                .filter(|ev| ev.contains("x-request-id"))
+                .collect()
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        match want {
+            Some(msg) => {
+                while echo_errors().is_empty() && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let errs = echo_errors();
+                assert!(
+                    !errs.is_empty(),
+                    "{echo:?} require={require}: no probe error"
+                );
+                assert!(
+                    errs[0].contains(msg),
+                    "{echo:?} require={require}: {errs:?}"
+                );
+            }
+            None => {
+                // At least one full batch of probe requests went through.
+                while hits.load(std::sync::atomic::Ordering::SeqCst) < 20
+                    && Instant::now() < deadline
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                assert!(hits.load(std::sync::atomic::Ordering::SeqCst) >= 20);
+                assert!(
+                    echo_errors().is_empty(),
+                    "{echo:?} require={require}: {:?}",
+                    echo_errors()
+                );
+            }
+        }
+        let _ = tx.send(());
+        server.abort();
     }
 }

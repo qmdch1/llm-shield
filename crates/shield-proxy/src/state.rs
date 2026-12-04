@@ -206,6 +206,7 @@ impl AppState {
             api_key: cfg.upstream.api_key.clone(),
             registry: self.inner.registry.clone(),
             shared: self.inner.integrity.clone(),
+            require_request_id_echo: cfg.upstream.require_request_id_echo,
         }))
     }
 

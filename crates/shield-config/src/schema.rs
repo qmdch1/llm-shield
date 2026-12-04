@@ -142,7 +142,7 @@ fn d_probe_max_tokens() -> u64 {
 }
 
 /// Admin API settings (`listen.admin`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminConfig {
     /// Bearer tokens accepted by the admin API (hex SHA-256 of the token).
@@ -164,6 +164,37 @@ pub struct AdminConfig {
     /// DNS name is refused (DNS rebinding, D106).
     #[serde(default)]
     pub allowed_hosts: Vec<String>,
+    /// Open connections the admin listener holds at once (TLS or
+    /// plaintext). A connection over the cap is closed right after
+    /// `accept`, before the TLS handshake. Must be > 0 (D83).
+    #[serde(default = "d_admin_max_connections")]
+    pub max_connections: usize,
+    /// Open admin connections per peer address (IPv6 per /64). A
+    /// connection over the cap is closed right after `accept`, before the
+    /// TLS handshake. Must be > 0 and should stay well below
+    /// `max_connections`, so one client cannot take every slot (D83).
+    #[serde(default = "d_admin_max_connections_per_ip")]
+    pub max_connections_per_ip: usize,
+}
+
+impl Default for AdminConfig {
+    fn default() -> Self {
+        Self {
+            tokens: Vec::new(),
+            allow_non_loopback: false,
+            tls: None,
+            allowed_hosts: Vec::new(),
+            max_connections: d_admin_max_connections(),
+            max_connections_per_ip: d_admin_max_connections_per_ip(),
+        }
+    }
+}
+
+fn d_admin_max_connections() -> usize {
+    64
+}
+fn d_admin_max_connections_per_ip() -> usize {
+    16
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

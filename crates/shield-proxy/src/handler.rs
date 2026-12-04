@@ -1,16 +1,19 @@
 //! The request entry point. Check order:
 //!
 //! 0. `GET /healthz` liveness (no auth, no upstream, no event; only the
-//!    listener's connection limits apply; an upgrade request gets 426)
+//!    listener's connection limits apply; an upgrade request gets 400)
 //! 1. request id, source (peer / trusted XFF)
 //! 2. ip_deny / ip_allow, block list (IP; every request, a credential
 //!    only continues to be proven), per-IP rate limit, mTLS identity
 //!    allowlist. Nothing before the rate limit emits more than one event
 //!    per address and rule per minute (OPS-1).
 //!    Protocol upgrade requests (`Upgrade:`, incl. `h2c`, or
-//!    `Connection: upgrade`) get 426, an aggregated event and (HTTP/1) a
+//!    `Connection: upgrade`) get 400, an aggregated event and (HTTP/1) a
 //!    closed connection (D107; after the per-IP rate limit). HTTP/2 never
 //!    gets here: connection-specific headers make the stream malformed.
+//!    `CONNECT` and `TRACE` get 405 with `Allow`, an aggregated event
+//!    (`protocol_connect` / `method_not_allowed`), a block-list strike and
+//!    (HTTP/1) a closed connection.
 //!    Browser origin control + DNS-rebinding Host check (D106, after the
 //!    per-IP rate limit; `/healthz` gets the Host check only); CORS
 //!    preflights from allowlisted origins are answered here.
@@ -73,6 +76,10 @@ pub(crate) const RULE_H2_STREAM_FLOOD: &str = "h2_stream_flood";
 pub(crate) const RULE_SLOW_BODY: &str = "body_rate_too_low";
 /// Protocol upgrade request refused (D107).
 pub(crate) const RULE_UPGRADE: &str = "protocol_upgrade";
+/// `CONNECT` (tunnel / open-proxy attempt) refused.
+pub(crate) const RULE_CONNECT: &str = "protocol_connect";
+/// Wrong method for a served path; also `TRACE` (refused for every path).
+pub(crate) const RULE_METHOD_NOT_ALLOWED: &str = "method_not_allowed";
 
 /// Transport rejections that unauthenticated or flooding clients can
 /// trigger once per request or connection (404, probes, 401, 405, 429, IP
@@ -86,7 +93,7 @@ const AGGREGATED_RULES: &[&str] = &[
     "inflight_per_client",
     "path_not_allowed",
     "admin_endpoint_probe",
-    "method_not_allowed",
+    RULE_METHOD_NOT_ALLOWED,
     "auth_failure",
     crate::origin::RULE_CROSS_SITE,
     crate::origin::RULE_NULL,
@@ -96,6 +103,7 @@ const AGGREGATED_RULES: &[&str] = &[
     RULE_H2_STREAM_FLOOD,
     RULE_SLOW_BODY,
     RULE_UPGRADE,
+    RULE_CONNECT,
 ];
 
 /// Grace period before `inbound.http.min_body_rate_bps` is enforced.
@@ -589,6 +597,28 @@ async fn handle_inner(
         return Ok(refuse_upgrade(req.version()));
     }
 
+    // CONNECT (tunnel / open-proxy attempt; authority-form target, so it
+    // never matches a served path) and TRACE (cross-site tracing) are
+    // refused for every target: 405 with `Allow`, an aggregated event and a
+    // block-list strike, and (HTTP/1) a closed connection so tunnel bytes
+    // sent after the request are never parsed.
+    if method == Method::CONNECT || method == Method::TRACE {
+        let (rule, reason) = if method == Method::CONNECT {
+            (RULE_CONNECT, "connect (tunnel) refused")
+        } else {
+            (RULE_METHOD_NOT_ALLOWED, "trace refused")
+        };
+        cx.transport_event(
+            Category::ProtocolViolation,
+            rule,
+            Severity::Medium,
+            reason,
+            true,
+        )
+        .await;
+        return Ok(refuse_method(req.version(), guard.enabled()));
+    }
+
     // Browser origin control and DNS-rebinding Host check (D106). After
     // the per-IP rate limit; events are aggregated per address and rule.
     if guard.enabled() {
@@ -695,7 +725,7 @@ async fn handle_inner(
     if method != endpoint.method() {
         cx.transport_event(
             Category::ProtocolViolation,
-            "method_not_allowed",
+            RULE_METHOD_NOT_ALLOWED,
             Severity::Low,
             "method not allowed",
             false,
@@ -1410,7 +1440,8 @@ fn wants_upgrade(headers: &HeaderMap) -> bool {
         })
 }
 
-/// 426 for a refused upgrade (D107). On HTTP/1 the connection is closed
+/// 400 `upgrade_not_supported` for a refused upgrade (D107; not 426,
+/// which would have to name a protocol to upgrade to). On HTTP/1 the connection is closed
 /// after the response (`Connection: close`), so bytes a client sends in the
 /// new protocol are never parsed as further requests.
 fn refuse_upgrade(version: axum::http::Version) -> Response {
@@ -1418,6 +1449,27 @@ fn refuse_upgrade(version: axum::http::Version) -> Response {
     if version <= axum::http::Version::HTTP_11 {
         resp.headers_mut()
             .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    resp
+}
+
+/// 405 for a method Shield never serves (`CONNECT`, `TRACE`), with an
+/// `Allow` header listing the methods it does serve (`OPTIONS` only when
+/// browser origin control answers CORS preflights). On HTTP/1 the
+/// connection is closed after the response, like a refused upgrade.
+fn refuse_method(version: axum::http::Version, preflight: bool) -> Response {
+    let mut resp = ApiError::method_not_allowed().into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::ALLOW,
+        HeaderValue::from_static(if preflight {
+            "GET, HEAD, POST, OPTIONS"
+        } else {
+            "GET, HEAD, POST"
+        }),
+    );
+    if version <= axum::http::Version::HTTP_11 {
+        h.insert(header::CONNECTION, HeaderValue::from_static("close"));
     }
     resp
 }
@@ -1606,26 +1658,59 @@ fn sanitized_client_error(status: u16, code: Option<&str>) -> ApiError {
     }
 }
 
+/// Why an upstream response failed the `x-request-id` echo check (D81).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EchoFailure {
+    /// An `x-request-id` that is not ours: cross-wired or spoofed.
+    Mismatch,
+    /// No `x-request-id` although `upstream.require_request_id_echo` is set.
+    Missing,
+}
+
 /// D81: an upstream that echoes `x-request-id` must echo ours (a mismatch
-/// means a cross-wired or spoofed response). With `require`
-/// (`upstream.require_request_id_echo`) a response without the header
-/// fails the same way (502, before the status check, on every forwarded
-/// path, streaming or not).
-fn check_request_id(headers: &HeaderMap, request_id: Uuid, require: bool) -> Result<(), ApiError> {
+/// means a cross-wired or spoofed response), whatever the status. With
+/// `require` (`upstream.require_request_id_echo`) a successful (2xx)
+/// response without the header fails too. A non-2xx response without it is
+/// accepted: its body is replaced by a sanitized error anyway, and many
+/// servers emit error replies from a layer that does not echo headers.
+/// Shared by the request path and the integrity probe.
+pub(crate) fn request_id_echo(
+    headers: &HeaderMap,
+    request_id: Uuid,
+    require: bool,
+    success: bool,
+) -> Result<(), EchoFailure> {
     match headers.get("x-request-id") {
         Some(v) => {
             let mut buf = Uuid::encode_buffer();
             if v.as_bytes() != request_id.hyphenated().encode_lower(&mut buf).as_bytes() {
-                tracing::warn!(%request_id, "upstream x-request-id mismatch");
-                return Err(ApiError::upstream(StatusCode::BAD_GATEWAY));
+                return Err(EchoFailure::Mismatch);
             }
             Ok(())
         }
-        None if require => {
+        None if require && success => Err(EchoFailure::Missing),
+        None => Ok(()),
+    }
+}
+
+/// [`request_id_echo`] for a proxied request: a failure is a 502 (before
+/// the status check, on every forwarded path, streaming or not).
+fn check_request_id(
+    headers: &HeaderMap,
+    status: reqwest::StatusCode,
+    request_id: Uuid,
+    require: bool,
+) -> Result<(), ApiError> {
+    match request_id_echo(headers, request_id, require, status.is_success()) {
+        Ok(()) => Ok(()),
+        Err(EchoFailure::Mismatch) => {
+            tracing::warn!(%request_id, "upstream x-request-id mismatch");
+            Err(ApiError::upstream(StatusCode::BAD_GATEWAY))
+        }
+        Err(EchoFailure::Missing) => {
             tracing::warn!(%request_id, "upstream x-request-id missing (require_request_id_echo)");
             Err(ApiError::upstream(StatusCode::BAD_GATEWAY))
         }
-        None => Ok(()),
     }
 }
 
@@ -1668,6 +1753,7 @@ async fn forward_models(
         .map_err(|e| map_send_error(&e))?;
     check_request_id(
         resp.headers(),
+        resp.status(),
         request_id,
         state.config().upstream.require_request_id_echo,
     )?;
@@ -1729,6 +1815,7 @@ async fn forward_generation(
     };
     if let Err(e) = check_request_id(
         resp.headers(),
+        resp.status(),
         ctx.request_id,
         state.config().upstream.require_request_id_echo,
     ) {
@@ -1835,7 +1922,8 @@ mod tests {
     const MS: Duration = Duration::from_millis(1);
 
     #[test]
-    fn request_id_echo() {
+    fn request_id_echo_rules() {
+        use reqwest::StatusCode as S;
         let id = Uuid::now_v7();
         let with = |v: &str| {
             let mut m = HeaderMap::new();
@@ -1845,14 +1933,51 @@ mod tests {
         let ours = with(&id.to_string());
         let other = with(&Uuid::now_v7().to_string());
         let upper = with(&id.to_string().to_uppercase());
+        let none = HeaderMap::new();
+        let statuses = [
+            S::OK,
+            S::BAD_REQUEST,
+            S::NOT_FOUND,
+            S::INTERNAL_SERVER_ERROR,
+        ];
         for require in [false, true] {
-            assert!(check_request_id(&ours, id, require).is_ok());
-            assert!(check_request_id(&other, id, require).is_err());
-            assert!(check_request_id(&upper, id, require).is_err());
+            for st in statuses {
+                assert!(check_request_id(&ours, st, id, require).is_ok());
+                // A present but wrong id fails on every status.
+                assert!(check_request_id(&other, st, id, require).is_err());
+                assert!(check_request_id(&upper, st, id, require).is_err());
+            }
         }
-        assert!(check_request_id(&HeaderMap::new(), id, false).is_ok());
-        let e = check_request_id(&HeaderMap::new(), id, true).unwrap_err();
+        for st in statuses {
+            assert!(check_request_id(&none, st, id, false).is_ok());
+        }
+        // Required: a 2xx without the id fails; an error status without it
+        // passes on to the sanitized upstream error.
+        let e = check_request_id(&none, S::OK, id, true).unwrap_err();
         assert_eq!(e.status, StatusCode::BAD_GATEWAY);
+        for st in &statuses[1..] {
+            assert!(check_request_id(&none, *st, id, true).is_ok(), "{st}");
+        }
+        assert_eq!(
+            request_id_echo(&none, id, true, true),
+            Err(EchoFailure::Missing)
+        );
+        assert_eq!(
+            request_id_echo(&other, id, false, false),
+            Err(EchoFailure::Mismatch)
+        );
+    }
+
+    #[test]
+    fn refused_methods_carry_allow() {
+        use axum::http::Version;
+        let r = refuse_method(Version::HTTP_11, false);
+        assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(r.headers()[header::ALLOW], "GET, HEAD, POST");
+        assert_eq!(r.headers()[header::CONNECTION], "close");
+        let r = refuse_method(Version::HTTP_2, true);
+        assert_eq!(r.headers()[header::ALLOW], "GET, HEAD, POST, OPTIONS");
+        assert!(!r.headers().contains_key(header::CONNECTION));
     }
 
     #[test]

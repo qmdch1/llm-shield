@@ -317,6 +317,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
                 .map(|t| t.client_allowed_identities.clone());
             let timeout =
                 std::time::Duration::from_secs(config.inbound.http.header_read_timeout_s.max(1));
+            let limits = shield_proxy::tls::AdminConnLimits::from_config(&config.admin);
             if acceptor.is_none() && !addr.ip().is_loopback() {
                 tracing::warn!(%addr, "admin API on a non-loopback address without admin.tls: the admin token travels in clear text");
             }
@@ -325,24 +326,16 @@ async fn run(config: Config) -> anyhow::Result<()> {
                 let stop = async move {
                     let _ = rx.wait_for(|v| *v).await;
                 };
-                match acceptor {
-                    Some(acceptor) => {
-                        shield_proxy::tls::serve_router_tls(
-                            admin_listener,
-                            app,
-                            acceptor,
-                            mtls_allow,
-                            timeout,
-                            stop,
-                        )
-                        .await
-                    }
-                    None => {
-                        let _ = axum::serve(admin_listener, app)
-                            .with_graceful_shutdown(stop)
-                            .await;
-                    }
-                }
+                // TLS or plaintext, with the admin connection caps (D83).
+                shield_proxy::tls::serve_admin(
+                    admin_listener,
+                    app,
+                    acceptor.map(|a| (a, mtls_allow)),
+                    timeout,
+                    limits,
+                    stop,
+                )
+                .await
             }))
         }
         _ => None,
