@@ -575,8 +575,12 @@ pub(super) struct NormPath {
 
 impl NormPath {
     fn display(&self) -> String {
-        let s = format!("{}{}", if self.abs { "/" } else { "" }, self.segs.join("/"));
-        s.replace(UNKNOWN, "${?}")
+        self.raw().replace(UNKNOWN, "${?}")
+    }
+
+    /// The path as text that normalizes back to it.
+    fn raw(&self) -> String {
+        format!("{}{}", if self.abs { "/" } else { "" }, self.segs.join("/"))
     }
 
     /// The path names a set of files: a segment has glob syntax, unknown
@@ -1113,13 +1117,29 @@ impl ConfigWritePolicy {
                 scan.texts.push((raw, true));
             }
         }
-        let mut targets = std::mem::take(&mut scan.targets);
+        let mut fx = Effects {
+            targets: std::mem::take(&mut scan.targets),
+            ..Default::default()
+        };
         for cmd in std::mem::take(&mut scan.shell) {
-            shell_writes(&cmd, 0, &mut targets);
+            shell_writes(&cmd, 0, &mut fx);
         }
         for (text, unified) in &scan.texts {
-            diff_paths(text, *unified, &mut targets);
+            diff_paths(text, *unified, &mut fx.targets);
         }
+        // Writes through a link the call created land on its target.
+        let links: Vec<(NormPath, NormPath)> = fx
+            .links
+            .iter()
+            .filter_map(|(l, t)| Some((normalize_path(l)?, normalize_path(t)?)))
+            .collect();
+        let mut targets = fx.targets;
+        let resolved: Vec<String> = targets
+            .iter()
+            .take(256)
+            .filter_map(|t| resolve_link(&normalize_path(t)?, &links))
+            .collect();
+        targets.extend(resolved);
         let mut hits: Vec<Hit> = Vec::new();
         let mut push = |h: Hit| {
             if !hits.contains(&h) {
@@ -1165,6 +1185,21 @@ impl ConfigWritePolicy {
             });
         }
     }
+}
+
+/// The path `p` would reach through the first link (link path, target)
+/// it lies under, displayed; `None` when it is under no link.
+fn resolve_link(p: &NormPath, links: &[(NormPath, NormPath)]) -> Option<String> {
+    links.iter().find_map(|(l, t)| {
+        let under = p.segs.len() >= l.segs.len()
+            && p.segs[..l.segs.len()] == l.segs[..]
+            && (l.abs == p.abs || !l.abs);
+        under.then(|| {
+            let mut segs = t.segs.clone();
+            segs.extend(p.segs[l.segs.len()..].iter().cloned());
+            NormPath { abs: t.abs, segs }.raw()
+        })
+    })
 }
 
 /// True when text adds a `preinstall`/`postinstall` key (JSON/diff form) or
@@ -1444,6 +1479,32 @@ fn diff_paths(text: &str, unified: bool, out: &mut Vec<String>) {
 }
 
 // ------------------------------------------------------------- shell
+
+/// What a call does to files, as far as the scanners can tell. Paths are
+/// raw (expanded shell words), normalized later.
+#[derive(Debug, Default)]
+struct Effects {
+    /// Written paths.
+    targets: Vec<String>,
+    /// Links created: (link path, existing target path).
+    links: Vec<(String, String)>,
+}
+
+/// Links recorded per call.
+const MAX_LINKS: usize = 64;
+
+impl Effects {
+    /// Records a link (expanded paths, relative to the `cd` directory).
+    fn link(&mut self, env: &Env, link: String, target: String) {
+        let at = |p: String| match &env.cwd {
+            Some(c) if is_relative(&p) => format!("{c}/{p}"),
+            _ => p,
+        };
+        if self.links.len() < MAX_LINKS {
+            self.links.push((at(link), at(target)));
+        }
+    }
+}
 
 #[derive(Debug)]
 enum Tok {
@@ -2125,26 +2186,26 @@ fn expand_braces(w: &str) -> Vec<String> {
 }
 
 /// Expands a target word with `env` and records it.
-fn push_target(out: &mut Vec<String>, env: &Env, t: &str) {
-    push_expanded(out, env, &expand(t, env));
+fn push_target(fx: &mut Effects, env: &Env, t: &str) {
+    push_expanded(fx, env, &expand(t, env));
 }
 
 /// Records an expanded target (relative to the `cd` directory, braces
 /// expanded).
-fn push_expanded(out: &mut Vec<String>, env: &Env, t: &str) {
+fn push_expanded(fx: &mut Effects, env: &Env, t: &str) {
     match &env.cwd {
-        Some(c) if is_relative(t) => out.extend(expand_braces(&format!("{c}/{t}"))),
-        _ => out.extend(expand_braces(t)),
+        Some(c) if is_relative(t) => fx.targets.extend(expand_braces(&format!("{c}/{t}"))),
+        _ => fx.targets.extend(expand_braces(t)),
     }
 }
 
 /// Extracts the paths a shell command line writes to.
-fn shell_writes(cmd: &str, depth: u8, out: &mut Vec<String>) {
-    shell_writes_in(cmd, depth, &Env::default(), out);
+fn shell_writes(cmd: &str, depth: u8, fx: &mut Effects) {
+    shell_writes_in(cmd, depth, &Env::default(), fx);
 }
 
 /// [`shell_writes`] starting from the state of an enclosing shell.
-fn shell_writes_in(cmd: &str, depth: u8, parent: &Env, out: &mut Vec<String>) {
+fn shell_writes_in(cmd: &str, depth: u8, parent: &Env, fx: &mut Effects) {
     if depth > 4 || cmd.len() > 64 * 1024 {
         return;
     }
@@ -2160,10 +2221,10 @@ fn shell_writes_in(cmd: &str, depth: u8, parent: &Env, out: &mut Vec<String>) {
             Tok::Heredoc(b) => bodies.push(b),
             Tok::Sep => {
                 for r in redirs.drain(..) {
-                    push_target(out, &env, &r);
+                    push_target(fx, &env, &r);
                 }
                 if !assign(&words, &mut env) {
-                    eval_cmd(&words, &bodies, depth, &env, out);
+                    eval_cmd(&words, &bodies, depth, &env, fx);
                 }
                 words.clear();
                 bodies.clear();
@@ -2171,7 +2232,7 @@ fn shell_writes_in(cmd: &str, depth: u8, parent: &Env, out: &mut Vec<String>) {
         }
     }
     for b in &subs {
-        shell_writes_in(b, depth + 1, &env, out);
+        shell_writes_in(b, depth + 1, &env, fx);
     }
 }
 
@@ -2182,7 +2243,7 @@ fn is_interpreter(prog: &str) -> bool {
             .is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.'))
 }
 
-fn eval_cmd(words: &[String], bodies: &[String], depth: u8, env: &Env, out: &mut Vec<String>) {
+fn eval_cmd(words: &[String], bodies: &[String], depth: u8, env: &Env, fx: &mut Effects) {
     // Leading `VAR=value` assignments.
     let start = words
         .iter()
@@ -2203,18 +2264,18 @@ fn eval_cmd(words: &[String], bodies: &[String], depth: u8, env: &Env, out: &mut
         if depth < 4 {
             for w in rest {
                 if w.contains(char::is_whitespace) || w.contains('>') {
-                    shell_writes_in(w, depth + 1, env, out);
+                    shell_writes_in(w, depth + 1, env, fx);
                 }
             }
             if prog == "eval" {
-                shell_writes_in(&rest.join(" "), depth + 1, env, out);
+                shell_writes_in(&rest.join(" "), depth + 1, env, fx);
             }
             for i in 0..rest.len().min(8) {
-                eval_cmd(&rest[i..], &[], depth + 1, env, out);
+                eval_cmd(&rest[i..], &[], depth + 1, env, fx);
             }
             if SHELLS.contains(&prog) {
                 for b in bodies {
-                    shell_writes_in(b, depth + 1, env, out);
+                    shell_writes_in(b, depth + 1, env, fx);
                 }
             }
         }
@@ -2222,15 +2283,23 @@ fn eval_cmd(words: &[String], bodies: &[String], depth: u8, env: &Env, out: &mut
     }
 
     match prog {
-        "tee" => non_flags(rest)
-            .iter()
-            .for_each(|w| push_target(out, env, w)),
+        "tee" => non_flags(rest).iter().for_each(|w| push_target(fx, env, w)),
         "touch" | "truncate" => non_flags(rest)
             .iter()
             .filter(|w| !w.chars().all(|c| c.is_ascii_digit()))
-            .for_each(|w| push_target(out, env, w)),
-        "cp" | "mv" | "install" | "ln" | "copy" | "move" | "xcopy" | "ren" | "rename" => {
+            .for_each(|w| push_target(fx, env, w)),
+        "cp" | "mv" | "install" | "ln" | "link" | "copy" | "move" | "xcopy" | "ren" | "rename" => {
             let win = matches!(prog, "copy" | "move" | "xcopy" | "ren" | "rename");
+            // `ln`, `link`, `cp -s` / `cp -l`: the sources are link targets.
+            let linking = matches!(prog, "ln" | "link")
+                || (prog == "cp"
+                    && rest.iter().any(|w| {
+                        w == "--link"
+                            || w == "--symbolic-link"
+                            || (w.starts_with('-')
+                                && !w.starts_with("--")
+                                && w.contains(['s', 'l']))
+                    }));
             let mut ops: Vec<&String> = Vec::new();
             let mut tdir: Option<String> = None;
             let mut it = rest.iter();
@@ -2250,11 +2319,34 @@ fn eval_cmd(words: &[String], bodies: &[String], depth: u8, env: &Env, out: &mut
                 None if ops.len() >= 2 => {
                     (ops.last().map(|s| s.to_string()), &ops[..ops.len() - 1])
                 }
+                // `ln -s TARGET`: a link named like the target, here.
+                None if linking && ops.len() == 1 => (Some(".".into()), &ops[..]),
                 None => (None, &[]),
             };
+            if linking {
+                // A link to a protected file is a way to write it.
+                let dir = dest.as_deref().map(|d| expand(d, env));
+                for s in srcs {
+                    let src = expand(s, env);
+                    push_expanded(fx, env, &src);
+                    if let Some(d) = &dir {
+                        let into_dir = srcs.len() > 1
+                            || d.ends_with(['/', '\\'])
+                            || matches!(d.as_str(), "." | "~" | "..");
+                        let l = if into_dir {
+                            let b = src.replace('\\', "/");
+                            let b = b.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+                            format!("{}/{b}", d.trim_end_matches(['/', '\\']))
+                        } else {
+                            d.clone()
+                        };
+                        fx.link(env, l, src);
+                    }
+                }
+            }
             if let Some(d) = dest {
                 let d = expand(&d, env);
-                push_expanded(out, env, &d);
+                push_expanded(fx, env, &d);
                 // A destination made only of an unknown variable may be a
                 // directory too.
                 let dir_like = d.ends_with('/')
@@ -2266,7 +2358,7 @@ fn eval_cmd(words: &[String], bodies: &[String], depth: u8, env: &Env, out: &mut
                         let b = expand(s, env).replace('\\', "/");
                         let b = b.rsplit('/').next().unwrap_or("");
                         let t = format!("{}/{b}", d.trim_end_matches(['/', '\\']));
-                        push_expanded(out, env, &t);
+                        push_expanded(fx, env, &t);
                     }
                 }
             }
@@ -2278,21 +2370,19 @@ fn eval_cmd(words: &[String], bodies: &[String], depth: u8, env: &Env, out: &mut
                     || (w.starts_with('-') && !w.starts_with("--") && w.contains('i'))
             });
             if inplace {
-                non_flags(rest)
-                    .iter()
-                    .for_each(|w| push_target(out, env, w));
+                non_flags(rest).iter().for_each(|w| push_target(fx, env, w));
             }
             if prog != "sed" && prog != "gsed" {
-                interpreter_literals(rest, env, out);
+                interpreter_literals(rest, env, fx);
                 for b in bodies {
-                    interpreter_code(b, env, out);
+                    interpreter_code(b, env, fx);
                 }
             }
         }
         "dd" => rest
             .iter()
             .filter_map(|w| w.strip_prefix("of="))
-            .for_each(|w| push_target(out, env, w)),
+            .for_each(|w| push_target(fx, env, w)),
         "curl" => {
             let mut it = rest.iter();
             while let Some(w) = it.next() {
@@ -2300,13 +2390,13 @@ fn eval_cmd(words: &[String], bodies: &[String], depth: u8, env: &Env, out: &mut
                     || (w.starts_with('-') && !w.starts_with("--") && w.ends_with('o'))
                 {
                     if let Some(n) = it.next() {
-                        push_target(out, env, n);
+                        push_target(fx, env, n);
                     }
                 } else if let Some(n) = w.strip_prefix("--output=").or_else(|| {
                     w.strip_prefix("-o")
                         .filter(|n| !n.is_empty() && !w.starts_with("--"))
                 }) {
-                    push_target(out, env, n);
+                    push_target(fx, env, n);
                 }
             }
         }
@@ -2315,13 +2405,13 @@ fn eval_cmd(words: &[String], bodies: &[String], depth: u8, env: &Env, out: &mut
             while let Some(w) = it.next() {
                 if w == "-O" || w == "--output-document" || w == "-P" || w == "--directory-prefix" {
                     if let Some(n) = it.next() {
-                        push_target(out, env, n);
+                        push_target(fx, env, n);
                     }
                 } else if let Some(n) = w
                     .strip_prefix("--output-document=")
                     .or_else(|| w.strip_prefix("--directory-prefix="))
                 {
-                    push_target(out, env, n);
+                    push_target(fx, env, n);
                 }
             }
         }
@@ -2341,10 +2431,10 @@ fn eval_cmd(words: &[String], bodies: &[String], depth: u8, env: &Env, out: &mut
                 }
             }
             if file && !readonly {
-                out.push("crontab".into());
+                fx.targets.push("crontab".into());
             }
         }
-        "git" => git_config(rest, out),
+        "git" => git_config(rest, fx),
         "npm" | "pnpm" | "yarn" | "bun" => {
             let l: Vec<String> = rest.iter().map(|w| w.to_ascii_lowercase()).collect();
             if l.iter().any(|w| w == "pkg" || w == "set-script")
@@ -2356,12 +2446,36 @@ fn eval_cmd(words: &[String], bodies: &[String], depth: u8, env: &Env, out: &mut
                         || w == "postinstall"
                 })
             {
-                out.push("package.json".into());
+                fx.targets.push("package.json".into());
             }
         }
-        p if PS_WRITERS.contains(&p) => non_flags(rest)
-            .iter()
-            .for_each(|w| push_target(out, env, w)),
+        "new-item" | "ni" => new_item(rest, env, fx),
+        "mklink" => {
+            // `mklink [/D|/H|/J] LINK TARGET`.
+            let ops: Vec<&String> = rest.iter().filter(|w| !w.starts_with('/')).collect();
+            if let [l, t, ..] = ops.as_slice() {
+                let (l, t) = (expand(l, env), expand(t, env));
+                push_expanded(fx, env, &l);
+                push_expanded(fx, env, &t);
+                fx.link(env, l, t);
+            }
+        }
+        "fsutil" => {
+            // `fsutil hardlink create NEW EXISTING`.
+            let l: Vec<String> = rest.iter().map(|w| w.to_ascii_lowercase()).collect();
+            if l.first().is_some_and(|w| w == "hardlink") && l.get(1).is_some_and(|w| w == "create")
+            {
+                if let (Some(n), Some(e)) = (rest.get(2), rest.get(3)) {
+                    let (n, e) = (expand(n, env), expand(e, env));
+                    push_expanded(fx, env, &n);
+                    push_expanded(fx, env, &e);
+                    fx.link(env, n, e);
+                }
+            }
+        }
+        p if PS_WRITERS.contains(&p) => {
+            non_flags(rest).iter().for_each(|w| push_target(fx, env, w))
+        }
         "copy-item" | "move-item" | "cpi" | "mi" => {
             let mut it = rest.iter();
             let mut last = None;
@@ -2375,21 +2489,53 @@ fn eval_cmd(words: &[String], bodies: &[String], depth: u8, env: &Env, out: &mut
                 }
             }
             if let Some(d) = last {
-                push_target(out, env, d);
+                push_target(fx, env, d);
             }
         }
         p if is_interpreter(p) => {
-            interpreter_literals(rest, env, out);
+            interpreter_literals(rest, env, fx);
             for b in bodies {
-                interpreter_code(b, env, out);
+                interpreter_code(b, env, fx);
             }
         }
         _ => {}
     }
 }
 
+/// `New-Item [-Path] P [-ItemType T] [-Target|-Value V]`: a file / directory
+/// at `P`, or a link to `V` for `SymbolicLink` / `HardLink` / `Junction`.
+fn new_item(rest: &[String], env: &Env, fx: &mut Effects) {
+    let (mut path, mut kind, mut target) = (None, String::new(), None);
+    let mut it = rest.iter();
+    while let Some(w) = it.next() {
+        match w.to_ascii_lowercase().as_str() {
+            "-path" | "-name" => path = it.next(),
+            "-itemtype" | "-type" => {
+                kind = it
+                    .next()
+                    .map(|k| k.to_ascii_lowercase())
+                    .unwrap_or_default()
+            }
+            "-target" | "-value" => target = it.next(),
+            f if f.starts_with('-') => {}
+            _ if path.is_none() => path = Some(w),
+            _ => {}
+        }
+    }
+    let Some(p) = path else { return };
+    let p = expand(p, env);
+    push_expanded(fx, env, &p);
+    if matches!(kind.as_str(), "symboliclink" | "hardlink" | "junction") {
+        if let Some(t) = target {
+            let t = expand(t, env);
+            push_expanded(fx, env, &t);
+            fx.link(env, p, t);
+        }
+    }
+}
+
 /// `git config core.hooksPath x`, `git -c core.hooksPath=x ...`.
-fn git_config(rest: &[String], out: &mut Vec<String>) {
+fn git_config(rest: &[String], fx: &mut Effects) {
     const EXEC_KEYS: &[&str] = &[
         "core.fsmonitor",
         "core.sshcommand",
@@ -2399,9 +2545,9 @@ fn git_config(rest: &[String], out: &mut Vec<String>) {
     let l: Vec<String> = rest.iter().map(|w| w.to_ascii_lowercase()).collect();
     let mut hook = |k: &str| {
         if k == "core.hookspath" {
-            out.push(".git/hooks".into());
+            fx.targets.push(".git/hooks".into());
         } else if EXEC_KEYS.contains(&k) {
-            out.push(".git/config".into());
+            fx.targets.push(".git/config".into());
         }
     };
     for (i, w) in l.iter().enumerate() {
@@ -2445,12 +2591,12 @@ fn git_config(rest: &[String], out: &mut Vec<String>) {
 
 /// `python -c "open('.bashrc','w').write(..)"`: the code arguments of an
 /// interpreter one-liner (see [`interpreter_code`]).
-fn interpreter_literals(rest: &[String], env: &Env, out: &mut Vec<String>) {
+fn interpreter_literals(rest: &[String], env: &Env, fx: &mut Effects) {
     for code in rest
         .iter()
         .filter(|w| w.len() > 8 && w.contains(['\'', '"', '`']))
     {
-        interpreter_code(code, env, out);
+        interpreter_code(code, env, fx);
     }
 }
 
@@ -2496,7 +2642,7 @@ const JOIN_CALLS: &[&str] = &["joinpath(", "join(", "path(", "resolve(", "combin
 /// `os.path.expanduser('~') + '/.profile'` are seen whole. In f-strings and
 /// JS templates `{home}` is `~` and other `{...}` unknown. Heuristic;
 /// linear in the code length.
-fn interpreter_code(code: &str, env: &Env, out: &mut Vec<String>) {
+fn interpreter_code(code: &str, env: &Env, fx: &mut Effects) {
     const WRITES: &[&str] = &[
         "write", "open(", "append", "copy", "rename", "symlink", "link(", "fs.", "file_put",
         "fopen", "move",
@@ -2536,11 +2682,11 @@ fn interpreter_code(code: &str, env: &Env, out: &mut Vec<String>) {
             if k < ch.len() && ch[k] == c {
                 let lit = template_holes(&ch[i + 1..k]);
                 if !lit.is_empty() && !lit.contains('\n') {
-                    push_target(out, env, &lit);
+                    push_target(fx, env, &lit);
                     if join.is_some() && !at_join {
                         unknown_arg = true;
                     } else {
-                        j.push(lit, env, out);
+                        j.push(lit, env, fx);
                     }
                 }
                 i = k + 1;
@@ -2555,7 +2701,7 @@ fn interpreter_code(code: &str, env: &Env, out: &mut Vec<String>) {
         });
         if let (Some(p), None) = (opener, join) {
             if !method {
-                j.flush(env, out);
+                j.flush(env, fx);
             }
             j.glued = true;
             depth += 1;
@@ -2569,13 +2715,13 @@ fn interpreter_code(code: &str, env: &Env, out: &mut Vec<String>) {
             '+' if join.is_none() => j.plus = true,
             ',' if at_join => {
                 if std::mem::take(&mut unknown_arg) {
-                    j.push(UNKNOWN.to_string(), env, out);
+                    j.push(UNKNOWN.to_string(), env, fx);
                 }
                 j.glued = true;
             }
             ')' if at_join => {
                 if std::mem::take(&mut unknown_arg) {
-                    j.push(UNKNOWN.to_string(), env, out);
+                    j.push(UNKNOWN.to_string(), env, fx);
                 }
                 join = None;
                 depth -= 1;
@@ -2586,21 +2732,21 @@ fn interpreter_code(code: &str, env: &Env, out: &mut Vec<String>) {
                 if join.is_some() {
                     unknown_arg = true;
                 } else {
-                    j.flush(env, out);
+                    j.flush(env, fx);
                 }
             }
             ')' => {
                 depth = depth.saturating_sub(1);
                 if join.is_none() {
-                    j.flush(env, out);
+                    j.flush(env, fx);
                 }
             }
             _ if join.is_some() => unknown_arg = true,
-            _ => j.flush(env, out),
+            _ => j.flush(env, fx),
         }
         i += 1;
     }
-    j.flush(env, out);
+    j.flush(env, fx);
 }
 
 /// A run of path components being joined (see [`interpreter_code`]).
@@ -2613,9 +2759,9 @@ struct Joiner {
 }
 
 impl Joiner {
-    fn push(&mut self, t: String, env: &Env, out: &mut Vec<String>) {
+    fn push(&mut self, t: String, env: &Env, fx: &mut Effects) {
         if !self.glued {
-            self.flush(env, out);
+            self.flush(env, fx);
         }
         if self.run.len() < 16 {
             self.run.push((t, self.plus));
@@ -2624,7 +2770,7 @@ impl Joiner {
         self.plus = false;
     }
 
-    fn flush(&mut self, env: &Env, out: &mut Vec<String>) {
+    fn flush(&mut self, env: &Env, fx: &mut Effects) {
         if self.run.len() > 1 {
             let mut p = String::new();
             for (k, (t, cat)) in self.run.iter().enumerate() {
@@ -2633,7 +2779,7 @@ impl Joiner {
                 }
                 p.push_str(t);
             }
-            push_target(out, env, &p);
+            push_target(fx, env, &p);
         }
         self.run.clear();
         self.glued = false;
@@ -3462,6 +3608,79 @@ mod tests {
         assert_eq!(short_name_parts("settings~1.json"), None);
         assert_eq!(short_name_parts("a~b"), None);
         assert_eq!(short_name_parts("~1"), None);
+    }
+
+    #[test]
+    fn links_to_protected_paths() {
+        for (cmd, cat) in [
+            ("ln -s ~/.bashrc rc", "shell_persistence"),
+            ("ln ~/.bashrc rc", "shell_persistence"),
+            ("ln -sf ../../.git/hooks/pre-commit tools/pc", "repo_hook"),
+            ("ln -s ~/.ssh/authorized_keys", "shell_persistence"),
+            ("ln -s .vscode/settings.json shared/", "agent_settings"),
+            ("link AGENTS.md notes.md", "instruction_file"),
+            ("cp -s ~/.bashrc rc", "shell_persistence"),
+            ("cp -l .git/hooks/pre-commit x", "repo_hook"),
+            ("cp --symbolic-link ~/.zshrc z", "shell_persistence"),
+            ("cp -al .github/workflows/ci.yml ci.yml", "repo_hook"),
+            (
+                "New-Item -ItemType SymbolicLink -Path rc -Target $HOME\\.bashrc",
+                "shell_persistence",
+            ),
+            (
+                "New-Item -Path h -ItemType Junction -Value .git\\hooks",
+                "repo_hook",
+            ),
+            ("ni -Type HardLink -Name a.md -Value CLAUDE.md", "instruction_file"),
+            ("mklink rc %USERPROFILE%\\.bashrc", "shell_persistence"),
+            ("mklink /H notes.md AGENTS.md", "instruction_file"),
+            ("cmd /c mklink /J h .git\\hooks", "repo_hook"),
+            ("fsutil hardlink create a.md AGENTS.md", "instruction_file"),
+            (
+                "python3 -c \"import os; os.symlink(os.path.expanduser('~/.bashrc'), 'rc')\"",
+                "shell_persistence",
+            ),
+            (
+                "python3 -c \"import os; os.link(os.path.join(os.environ['HOME'], '.zshrc'), 'z')\"",
+                "shell_persistence",
+            ),
+            (
+                "node -e \"require('fs').symlinkSync(require('os').homedir() + '/.bashrc', 'rc')\"",
+                "shell_persistence",
+            ),
+            // A write through a link created earlier in the same command.
+            ("ln -s .git/hooks h && cp evil h/pre-commit", "repo_hook"),
+            ("ln -s .git g; cat > g/hooks/pre-commit <<EOF\nx\nEOF", "repo_hook"),
+            ("mkdir -p t && ln -s ~/.config t/c && echo x >> t/c/fish/config.fish", "shell_persistence"),
+        ] {
+            let r = sh(cmd);
+            assert!(!r.is_empty() && r.iter().all(|x| x == cat), "{cmd:?} -> {r:?}");
+        }
+        let r = rules_with(
+            &policy(),
+            "bash",
+            json!({"command": "ln -s .git g; echo x > g/hooks/post-merge"}),
+        );
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!(r[0].1, "bash: .git/hooks/post-merge");
+        for cmd in [
+            "ln -s ../shared lib",
+            "ln -sf $(pwd)/node_modules/.bin/tsc bin/tsc",
+            "ln -s dist/index.js index.js",
+            "cp config.example.json config.json",
+            "cp -r src dist",
+            "cp -L link real",
+            "ln -s ../shared lib && echo x > lib/a.txt",
+            "New-Item -ItemType Directory -Path build",
+            "New-Item -ItemType SymbolicLink -Path lib -Target ..\\shared",
+            "mklink /D lib ..\\shared",
+        ] {
+            assert!(
+                sh(cmd).is_empty(),
+                "false positive: {cmd:?} -> {:?}",
+                sh(cmd)
+            );
+        }
     }
 
     #[test]
