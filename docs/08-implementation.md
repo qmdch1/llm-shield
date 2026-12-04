@@ -66,9 +66,9 @@ Per-detector settings live under `inbound.detectors.<name>` as free-form keys an
 
 ## Not Yet Done
 
-- Egress forward proxy (v1), nftables integration (`auto_block.kernel_drop`), PostgreSQL driver
-- mTLS (`tls.client_ca`), JWT, hot reload, Prometheus-format metrics (currently `/admin/metrics` is JSON)
+- PostgreSQL history driver (`history.driver: postgres` is accepted but only SQLite is implemented)
+- Config hot reload (restart to apply changes; keys can be blocked at runtime through `POST /admin/blocks`), Prometheus-format metrics (currently `/admin/metrics` is JSON)
 - Accurate token counting (input tokens are estimated from character count; quotas are corrected using the upstream `usage`)
 - Non-text content parts such as images are rejected (D25 magic-byte validation is documented as a rule to apply if they are allowed)
 
-For the partially implemented and missing items identified in the 2026-12 review, and the actions taken, see the "Implementation review" section of [05. Defense Techniques](05-defense-techniques.md).
+The egress forward proxy, nftables integration (`auto_block.kernel_drop`), mTLS and JWT listed here earlier are implemented. For the partially implemented and missing items identified in the 2026-12 review, and the actions taken, see the "Implementation review" section of [05. Defense Techniques](05-defense-techniques.md).

@@ -79,7 +79,12 @@ def shield_user_headers(secret: bytes, key_id: str, user: str) -> dict:
 
 - Each time a block is applied, send a `principal.quarantined` notification and include a link to the release API in it.
 - Both blocks and releases are recorded in `block_history` ([04. Notifications and History](04-notification-history.md)).
-- IPs that attack repeatedly are added to an nftables ipset so packets are dropped at the kernel level.
+- With `auto_block.kernel_drop` on, IPs that attack repeatedly are also added to nftables sets so their packets are dropped in the kernel before they reach Shield:
+  - Qualifying blocks are plain IP and unauthenticated-IP blocks at level `after_level` (default 3) or higher, plus any indefinite IP block. Key, user and key-from-IP blocks never reach the kernel, nor do addresses in `never_block_ip` / `trusted_proxies`, loopback, or shadow mode.
+  - Timed blocks get an nft element timeout, so the kernel expires them even if Shield is down; releases remove the element; Shield re-syncs the sets from its persisted blocks at startup and after a queue overflow.
+  - `ipset: "shield_block"` means table `inet shield`, sets `shield_block` (IPv4) and `shield_block6` (IPv6 /64 networks); `"<inet|ip|ip6> <table> <set>"` picks another table. Load [`deploy/kernel-drop/shield-block.nft`](../deploy/kernel-drop/shield-block.nft) first and give the service `CAP_NET_ADMIN` ([`deploy/kernel-drop/README.md`](../deploy/kernel-drop/README.md)); `shield doctor` checks both.
+  - `nft` runs without a shell, with argument lists built from parsed addresses and validated names, from one background task (bounded queue, batched, 5 s timeout per call). Failures raise one `system.degraded` event per failure streak.
+  - The drop rule sits on the input hook: Docker-published ports (forward hook) and clients behind trusted proxies are not covered.
 
 ## Configuration Example
 
