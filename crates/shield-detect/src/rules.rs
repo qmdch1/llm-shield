@@ -712,6 +712,8 @@ pub struct RulesDetector {
     rules: RuleSet,
     settings: RulesSettings,
     trigger_enabled: bool,
+    /// Block-level score of [`crate::exfil::RULE_ID`]; `None` = disabled.
+    exfil_score: Option<f32>,
 }
 
 impl RulesDetector {
@@ -722,12 +724,22 @@ impl RulesDetector {
     }
 
     fn assemble(rules: RuleSet, settings: RulesSettings) -> Self {
-        let trigger_enabled =
-            settings.builtin && !settings.disabled_rules.iter().any(|r| r == RULE_TRIGGER);
+        let builtin =
+            |id: &str| settings.builtin && !settings.disabled_rules.iter().any(|r| r == id);
+        let trigger_enabled = builtin(RULE_TRIGGER);
+        let exfil_score = builtin(crate::exfil::RULE_ID).then(|| {
+            settings
+                .score_overrides
+                .get(crate::exfil::RULE_ID)
+                .copied()
+                .unwrap_or(crate::exfil::SCORE)
+                .clamp(0.0, 1.0)
+        });
         Self {
             rules,
             settings,
             trigger_enabled,
+            exfil_score,
         }
     }
 
@@ -763,6 +775,30 @@ impl RulesDetector {
                 target: false,
                 report: true,
             });
+        }
+        // Markdown-image exfil templates: on the text as written and on
+        // decoded variants (folding variants mangle URLs).
+        if let Some(block_score) = self.exfil_score {
+            if kind.is_none_or(crate::variant::is_decoded)
+                && !hits.iter().any(|h| h.rule_id == crate::exfil::RULE_ID)
+            {
+                if let Some(t) = crate::exfil::markdown_image_template(body) {
+                    hits.push(RuleHit {
+                        rule_id: crate::exfil::RULE_ID.to_string(),
+                        category: Category::MarkdownExfil,
+                        score: if t.blocking {
+                            block_score
+                        } else {
+                            crate::exfil::ALERT_SCORE.min(block_score)
+                        },
+                        span: Some(t.span),
+                        mention: false,
+                        self_override: false,
+                        target: t.blocking,
+                        report: true,
+                    });
+                }
+            }
         }
         if compact && budget::check().is_ok() {
             // Skeletons may also contain unspaced Korean that normal patterns match.

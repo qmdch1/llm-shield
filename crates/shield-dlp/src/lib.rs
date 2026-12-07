@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod badges;
 pub mod canary;
 pub mod code;
 pub mod codectx;

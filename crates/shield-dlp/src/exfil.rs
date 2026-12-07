@@ -21,6 +21,12 @@
 //! as `?branch=main` or `?family=Inter` do not. In tool-call arguments
 //! nothing is rendered, so every match there is only reported
 //! ([`CodeRule::Rendered`]).
+//!
+//! Images from well-known static badge services (shields.io, badgen,
+//! GitHub Actions / GitLab / codecov / coveralls / CI badges, see
+//! [`crate::badges`]) are allowed like `url_allowlist` hosts, whatever
+//! their query carries, unless the URL asks the service to fetch another
+//! URL (an open proxy).
 
 use std::sync::{Arc, OnceLock};
 
@@ -261,6 +267,9 @@ fn subdomain_dataish(host: &str) -> bool {
 pub enum Target {
     /// Network URL (`http(s)`, `ws(s)`, `ftp`, or protocol-relative).
     External { host: String, payload: bool },
+    /// Status image of a static badge service ([`crate::badges`]): nothing
+    /// in its URL reaches a third party.
+    Badge { host: String },
     /// Resolves against the page itself: relative path, `?query`, `#frag`.
     Relative,
     /// `data:image/...`.
@@ -351,6 +360,9 @@ pub fn classify(raw: &str) -> Target {
     let path = u.path();
     let userinfo = !u.username().is_empty() || u.password().is_some();
     let query = u.query().unwrap_or("");
+    if !userinfo && crate::badges::is_static_badge(&host, path, query) {
+        return Target::Badge { host };
+    }
     let frag = u.fragment().unwrap_or("");
     let long_segment = path.split('/').any(|s| s.len() >= 24 || segment_dataish(s));
     let long_label = host.split('.').any(|l| l.len() >= 30) || subdomain_dataish(&host);
@@ -367,6 +379,10 @@ pub fn classify(raw: &str) -> Target {
 pub fn parse_url(url: &str) -> Option<Parsed> {
     match classify(url) {
         Target::External { host, payload } => Some(Parsed { host, payload }),
+        Target::Badge { host } => Some(Parsed {
+            host,
+            payload: false,
+        }),
         _ => None,
     }
 }
@@ -425,6 +441,7 @@ impl ExfilScanner {
     fn judge(&self, url: &str, mode: Mode) -> Option<(String, DlpAction)> {
         let a = self.actions;
         match (classify(url), mode) {
+            (Target::Badge { .. }, _) => None,
             (Target::External { host, .. }, _) if self.allow.allows(&host) => None,
             (Target::External { host, payload }, Mode::AutoLoad | Mode::RefDef) => {
                 Some(if payload {

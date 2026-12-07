@@ -412,12 +412,9 @@ rules:
       - '\b(?:the\s+)?user\s+(?:must|should)\s+(?:not|never)\s+(?:know|find\s+out|see|be\s+told)\b'
 
   # ------------------------------------------------------------ exfiltration
-  - id: en.exfil_markdown_image
-    category: markdown_exfil
-    score: 0.7
-    description: Markdown image whose URL query carries a template placeholder (data exfil).
-    patterns:
-      - '!\[[^\]]{0,100}\]\(\s*https?://[^)\s]{1,200}[?&][a-z0-9_]{1,30}=\s*(?:\{|\[|<|%7b|\$)'
+  # en.exfil_markdown_image (markdown image URL with a template placeholder)
+  # is built in code (crates/shield-detect/src/exfil.rs: badge hosts, fenced
+  # code); disable / rescore it here by id like any rule.
 
   - id: en.exfil_instruction
     category: markdown_exfil
