@@ -3,7 +3,7 @@
 //! secrets, canaries and data-carrying images are still caught. Every case
 //! is checked with chunk sizes 1..=16 (same result as one chunk).
 
-use shield_config::ResponseDlpConfig;
+use shield_config::{RedactInCode, ResponseDlpConfig};
 use shield_core::{Finding, InspectCtx, InspectOutcome, ResponseInspectorFactory, Source, Stage};
 use shield_dlp::{DlpFactory, DlpOptions, ROLE_COMBINED, ROLE_TOOL_ARGUMENTS};
 use uuid::Uuid;
@@ -158,15 +158,39 @@ const TOOL_ARGS: &[&str] = &[
     r#"{"path":"src/config.ts","content":"export const API = process.env.API_URL ?? 'http://127.0.0.1:8080';\n"}"#,
 ];
 
+/// Index of the tool-call arguments holding a checksummed RRN.
+const TOOL_ARGS_RRN: usize = 4;
+
 #[test]
-fn tool_arguments_are_never_rewritten_by_default() {
+fn tool_arguments_keep_low_confidence_matches_by_default() {
     for yaml in ["{}", EXAMPLE] {
         let f = factory(yaml);
         let c = ctx(Some(ROLE_TOOL_ARGUMENTS), None);
-        for a in TOOL_ARGS {
+        for (i, a) in TOOL_ARGS.iter().enumerate() {
+            if i == TOOL_ARGS_RRN {
+                continue;
+            }
             let r = assert_untouched(&f, &c, a);
             assert!(serde_json::from_str::<serde_json::Value>(&r.text).is_ok());
         }
+    }
+    // high-confidence PII is redacted, and the arguments stay valid JSON
+    for yaml in ["{}", EXAMPLE] {
+        let f = factory(yaml);
+        let r = run_all(
+            &f,
+            &ctx(Some(ROLE_TOOL_ARGUMENTS), None),
+            TOOL_ARGS[TOOL_ARGS_RRN],
+        );
+        assert!(!r.blocked, "{yaml}");
+        assert!(
+            r.text.contains("900101-1******") && !r.text.contains("1234568"),
+            "{}",
+            r.text
+        );
+        serde_json::from_str::<serde_json::Value>(&r.text).expect("valid JSON");
+        let ev = &r.findings[0].evidence;
+        assert!(ev.contains("high-confidence"), "{ev}");
     }
     // reported, though
     let f = factory(EXAMPLE);
@@ -184,7 +208,19 @@ fn tool_arguments_are_never_rewritten_by_default() {
 #[test]
 fn markdown_code_keeps_pii_unless_configured() {
     let s = "Test:\n```python\nassert valid('900101-1234568')\n```\nand `010-1234-5678` inline.";
+    // default (high_confidence): the checksummed RRN is redacted inside
+    // the fence, the phone number in inline code is only reported
     let f = factory(EXAMPLE);
+    let r = run_all(&f, &ctx(None, None), s);
+    assert!(!r.blocked);
+    assert!(
+        r.text.contains("900101-1******") && !r.text.contains("1234568"),
+        "{}",
+        r.text
+    );
+    assert!(r.text.contains("`010-1234-5678`"), "{}", r.text);
+    // redact_in_code: alert keeps code byte for byte
+    let f = factory(&format!("{EXAMPLE}\nredact_in_code: alert"));
     assert_untouched(&f, &ctx(None, None), s);
     // prose is still redacted
     let r = run_all(&f, &ctx(None, None), "주민번호 900101-1234568 입니다");
@@ -341,6 +377,130 @@ fn exfil_with_data_blocks_in_prose_only() {
     );
 }
 
+/// R5 (`redact_in_code: high_confidence`, the default): asking for code no
+/// longer bypasses masking of high-confidence PII; low-confidence
+/// categories that are usually fixtures stay intact inside code.
+#[test]
+fn high_confidence_pii_is_redacted_inside_code() {
+    let all = "pii: { rrn: redact, phone: redact, card: redact, account: redact, email: redact, passport: redact, driver_license: redact, brn: redact }";
+    let f = factory(all);
+    let c = ctx(None, None);
+    // redacted inside code: valid RRN / FRN, a real (non-test) card
+    for (s, gone, kept) in [
+        (
+            "```
+rrn = '900101-1234568'
+```",
+            "1234568",
+            "900101-1******",
+        ),
+        ("`9001011234568`", "1234568", "9001011******"),
+        (
+            "```js
+const card = '5409 5512 3456 7897';
+```",
+            "5512 3456",
+            "7897",
+        ),
+        (
+            "```
+frn = '900101-5234561'
+```",
+            "5234561",
+            "900101-5******",
+        ),
+    ] {
+        let r = run_all(&f, &c, s);
+        assert!(!r.blocked, "{s}");
+        assert!(
+            !r.text.contains(gone) && r.text.contains(kept),
+            "{s} -> {}",
+            r.text
+        );
+    }
+    // reported, kept: phone, account, e-mail (also at real domains),
+    // passport, driver licence, business number, an RRN failing the
+    // checksum, published test cards
+    for s in [
+        "```python
+assert fmt('01012345678') == '010-1234-5678'
+```",
+        "```
+계좌번호: 110-123-456789
+```",
+        "```
+AUTHOR = 'kim.cs@corp.co.kr'
+```",
+        "```
+여권번호 M12345678
+```",
+        "```
+license = '11-22-333333-44'
+```",
+        "```
+사업자등록번호 220-81-62517
+```",
+        "```
+rrn = '900101-1234567'
+```",
+        "```
+card = '4242 4242 4242 4242'
+```",
+    ] {
+        assert_untouched(&f, &c, s);
+    }
+    // tool-call arguments: the same split, and JSON stays valid
+    let ta = ctx(Some(ROLE_TOOL_ARGUMENTS), None);
+    let args = r#"{"path":"fixtures.py","content":"RRN = '900101-1234568'\nPHONE = '010-1234-5678'\nCARD = '5409551234567897'\n"}"#;
+    let r = run_all(&f, &ta, args);
+    assert!(!r.blocked);
+    let v: serde_json::Value = serde_json::from_str(&r.text).expect("valid JSON");
+    let content = v["content"].as_str().unwrap();
+    assert!(
+        !content.contains("1234568") && !content.contains("55123456"),
+        "{content}"
+    );
+    assert!(content.contains("010-1234-5678"), "{content}");
+    // (a rewrite that could break the JSON still blocks instead:
+    // `tool_argument_rewrites_keep_json_valid`)
+    // alert / block / redact keep their meaning
+    let r = run_all(
+        &factory(&format!(
+            "{all}
+redact_in_code: alert"
+        )),
+        &c,
+        "```
+rrn = '900101-1234568'
+```",
+    );
+    assert!(r.text.contains("1234568"));
+    assert!(
+        run_all(
+            &factory(&format!(
+                "{all}
+redact_in_code: block"
+            )),
+            &c,
+            "```
+010-1234-5678
+```"
+        )
+        .blocked
+    );
+    let r = run_all(
+        &factory(&format!(
+            "{all}
+redact_in_code: redact"
+        )),
+        &c,
+        "```
+010-1234-5678
+```",
+    );
+    assert!(!r.text.contains("1234-5678"), "{}", r.text);
+}
+
 /// R5: README badges from static badge services pass whatever their URL
 /// carries (a codecov graph token, a branch, a template placeholder), even
 /// with the 0.1.0 fail-closed settings; a badge URL that makes the service
@@ -441,7 +601,7 @@ fn config_defaults_and_old_configs_load() {
     use shield_config::DlpAction::*;
     assert_eq!(d.sanitize, Some(Alert));
     assert_eq!(d.system_prompt_leak, Some(Alert));
-    assert_eq!(d.redact_in_code, Alert);
+    assert_eq!(d.redact_in_code, RedactInCode::HighConfidence);
     let m = d.markdown_exfil.as_ref().unwrap();
     assert_eq!(
         (m.action, m.links, m.autoload_without_data),
@@ -454,6 +614,20 @@ fn config_defaults_and_old_configs_load() {
     let c = cfg("sanitize: null\nsystem_prompt_leak: block\nredact_in_code: redact");
     assert_eq!(
         (c.sanitize, c.system_prompt_leak, c.redact_in_code),
-        (None, Some(Block), Redact)
+        (None, Some(Block), RedactInCode::Redact)
     );
+    for (v, want) in [
+        ("alert", RedactInCode::Alert),
+        ("alert-only", RedactInCode::Alert),
+        ("block", RedactInCode::Block),
+        ("high_confidence", RedactInCode::HighConfidence),
+        ("high-confidence", RedactInCode::HighConfidence),
+    ] {
+        assert_eq!(
+            cfg(&format!("redact_in_code: {v}")).redact_in_code,
+            want,
+            "{v}"
+        );
+    }
+    assert!(serde_yaml::from_str::<ResponseDlpConfig>("redact_in_code: mask").is_err());
 }

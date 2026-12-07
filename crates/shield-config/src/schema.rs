@@ -1658,15 +1658,17 @@ pub struct ResponseDlpConfig {
     pub system_prompt_leak: Option<DlpAction>,
     /// What a `redact` action does when the match is inside code: a
     /// fenced code block, an inline code span or tool-call arguments.
-    /// `alert` (default) keeps the code byte for byte and reports it,
-    /// `block` stops the response instead of handing a corrupted file to
-    /// an agent, `redact` rewrites anyway (0.1.0 behaviour). Canary
-    /// tokens, provider-format credentials, terminal control, invisible
-    /// characters and `dangerous_code` keep their own action;
-    /// `markdown_exfil` and `sanitize` matches in tool-call arguments are
-    /// only reported (never rendered there).
-    #[serde(default = "d_redact_in_code")]
-    pub redact_in_code: DlpAction,
+    /// `high_confidence` (default) still redacts high-confidence PII and
+    /// only reports the rest (see [`RedactInCode`]), `alert` keeps the code
+    /// byte for byte and reports it, `block` stops the response instead of
+    /// handing a corrupted file to an agent, `redact` rewrites anyway
+    /// (0.1.0 behaviour). Canary tokens, provider-format credentials,
+    /// terminal control, invisible characters and `dangerous_code` keep
+    /// their own action; `markdown_exfil` and `sanitize` matches in
+    /// tool-call arguments are only reported (never rendered there). A
+    /// rewrite that could break tool-call JSON blocks instead.
+    #[serde(default)]
+    pub redact_in_code: RedactInCode,
     /// How much of a redacted PII value is kept: `partial` (default,
     /// e.g. `900101-1******`, last four card digits) or `full` (every
     /// digit and the whole e-mail local part masked).
@@ -1683,6 +1685,32 @@ pub struct ResponseDlpConfig {
     /// are common in code output, so start with `action: alert`.
     #[serde(default)]
     pub secrets_high_entropy: Option<HighEntropyConfig>,
+}
+
+/// `response_dlp.redact_in_code`: what a `redact` action does inside code
+/// (fenced code blocks, inline code, tool-call arguments).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RedactInCode {
+    /// Redact high-confidence PII anyway: a resident / foreigner
+    /// registration number with a valid checksum and birth date, a card
+    /// number passing Luhn and the IIN check that is not a published test
+    /// number. Only report the categories that are usually test data in
+    /// code: phone numbers, account-like digit runs, e-mail addresses,
+    /// passport / driver licence / business numbers (no checksum, or not
+    /// personal), RRN-shaped numbers failing the checksum, and every
+    /// non-PII rewrite (system prompt overlap, HTML sanitising, keyword
+    /// secret guesses). Default.
+    #[default]
+    #[serde(alias = "high-confidence")]
+    HighConfidence,
+    /// Keep the code byte for byte and report it (the previous default).
+    #[serde(alias = "alert-only", alias = "alert_only")]
+    Alert,
+    /// Rewrite anyway (0.1.0 behaviour).
+    Redact,
+    /// Stop the response instead of handing over corrupted code.
+    Block,
 }
 
 /// `response_dlp.secrets_high_entropy`.
@@ -1812,16 +1840,13 @@ impl Default for ResponseDlpConfig {
             secrets_high_entropy: None,
             sanitize: d_dlp_alert(),
             system_prompt_leak: d_dlp_alert(),
-            redact_in_code: d_redact_in_code(),
+            redact_in_code: RedactInCode::default(),
         }
     }
 }
 
 fn d_dlp_alert() -> Option<DlpAction> {
     Some(DlpAction::Alert)
-}
-fn d_redact_in_code() -> DlpAction {
-    DlpAction::Alert
 }
 fn d_alert_action() -> DlpAction {
     DlpAction::Alert
