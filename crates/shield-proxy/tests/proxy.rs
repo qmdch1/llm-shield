@@ -137,6 +137,9 @@ async fn rate_limit_per_key() {
     assert_eq!(evs.len(), 1);
 }
 
+// `per_ip_rpm` limits requests without credentials and failed
+// authentication; valid keys only meet the (default 10x) credentialed
+// ceiling, so many users behind one address are not throttled together.
 #[tokio::test]
 async fn rate_limit_per_ip_before_auth() {
     let s = start(|y| y.replace("per_ip_rpm: 1000", "per_ip_rpm: 1"), |r| r).await;
@@ -146,8 +149,19 @@ async fn rate_limit_per_ip_before_auth() {
             .bearer_auth(key)
             .send()
     };
-    assert_eq!(get(CLIENT_KEY).await.unwrap().status(), 200);
+    for _ in 0..3 {
+        assert_eq!(get(CLIENT_KEY).await.unwrap().status(), 200);
+    }
+    assert_eq!(get("bad").await.unwrap().status(), 401);
     assert_eq!(get("bad").await.unwrap().status(), 429);
+    let anon = s
+        .client
+        .get(format!("{}/v1/models", s.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anon.status(), 429, "no credentials: per-IP bucket");
+    assert_eq!(get(CLIENT_KEY).await.unwrap().status(), 200);
 }
 
 #[tokio::test]

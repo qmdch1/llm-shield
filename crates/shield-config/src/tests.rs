@@ -425,7 +425,12 @@ fn per_user_rate_and_quota() {
     let base =
         "upstream: { url: 'http://127.0.0.1:1' }\nauth: { keys: [ { id: a, key: secret } ] }\n";
     let cfg = Config::from_yaml_str_with(base, |_| None).unwrap();
-    assert_eq!(cfg.inbound.rate_limit.user_rpm(), 30, "half of per_key_rpm");
+    // Default per_key_rpm changed 60 -> 600; per-user stays half of it.
+    assert_eq!(
+        cfg.inbound.rate_limit.user_rpm(),
+        300,
+        "half of per_key_rpm"
+    );
     assert_eq!(cfg.inbound.quota.per_user_daily_tokens, None);
     let y = format!("{base}inbound: {{ rate_limit: {{ per_key_rpm: 1, per_user_rpm: 5 }} }}\n");
     let cfg = Config::from_yaml_str_with(&y, |_| None).unwrap();

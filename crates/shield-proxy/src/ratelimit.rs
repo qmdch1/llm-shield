@@ -2,6 +2,13 @@
 //! (governor), plus per-IP
 //! concurrency counters (connections, in-flight requests).
 //!
+//! Per-IP buckets come in two classes: `per_ip_rpm` for requests without
+//! credentials (and for failed authentication), and a much higher ceiling
+//! (`per_ip_authenticated_rpm`) for requests that present credentials, so
+//! one NAT / proxy address can carry a whole organisation. Valid keys and
+//! JWT users are limited by their own buckets: JWT users each get one at
+//! the policy key's rate (no shared key ceiling unless `jwt_org_rpm`).
+//!
 //! IPv6 clients are keyed by a prefix (default /64): one subscriber
 //! usually owns a whole /64 and can rotate addresses inside it.
 
@@ -40,9 +47,15 @@ pub fn ip_key(ip: &IpAddr, v6_prefix: u8) -> IpAddr {
 
 pub struct RateLimits {
     per_ip: Keyed<IpAddr>,
+    /// Ceiling per IP for requests that present credentials.
+    per_ip_auth: Keyed<IpAddr>,
     per_key: Keyed<String>,
     /// (key id or `-`, user id).
     per_user: Keyed<(String, String)>,
+    /// JWT users: (policy key id, user id), at the key's rate.
+    per_jwt_user: Keyed<(String, String)>,
+    /// Optional shared ceiling of all JWT users of a policy key.
+    jwt_org: Option<Keyed<String>>,
     clock: DefaultClock,
     v6_prefix: u8,
 }
@@ -55,21 +68,36 @@ fn quota(rpm: u32, burst: Option<u32>) -> Quota {
 
 impl RateLimits {
     pub fn new(cfg: &RateLimitConfig) -> Self {
+        let auth_ip = cfg.ip_authenticated_rpm();
+        let jwt_user = cfg.jwt_user_rpm();
         Self {
             per_ip: RateLimiter::keyed(quota(cfg.per_ip_rpm, cfg.burst)),
+            // The ceiling's burst scales with it (a configured `burst` is
+            // sized for `per_ip_rpm`).
+            per_ip_auth: RateLimiter::keyed(quota(auth_ip, None)),
             per_key: RateLimiter::keyed(quota(cfg.per_key_rpm, cfg.burst)),
             per_user: RateLimiter::keyed(quota(
                 cfg.user_rpm(),
                 cfg.burst.map(|b| b.min(cfg.user_rpm())),
             )),
+            per_jwt_user: RateLimiter::keyed(quota(jwt_user, cfg.burst.map(|b| b.min(jwt_user)))),
+            jwt_org: cfg
+                .jwt_org_rpm
+                .map(|rpm| RateLimiter::keyed(quota(rpm, cfg.burst))),
             clock: DefaultClock::default(),
             v6_prefix: cfg.ipv6_prefix,
         }
     }
 
-    /// `Err(retry_after_seconds)` when limited.
+    /// Per-IP bucket of requests without credentials (or with failed
+    /// ones). `Err(retry_after_seconds)` when limited.
     pub fn check_ip(&self, ip: &IpAddr) -> Result<(), u64> {
         self.check(&self.per_ip, &ip_key(ip, self.v6_prefix))
+    }
+
+    /// Per-IP safety ceiling of requests that present credentials.
+    pub fn check_ip_authenticated(&self, ip: &IpAddr) -> Result<(), u64> {
+        self.check(&self.per_ip_auth, &ip_key(ip, self.v6_prefix))
     }
 
     pub fn check_key(&self, key: &str) -> Result<(), u64> {
@@ -82,6 +110,22 @@ impl RateLimits {
         self.check(&self.per_user, &k)
     }
 
+    /// Bucket of one JWT user of the policy key `key` (the key's rate,
+    /// per user).
+    pub fn check_jwt_user(&self, key: &str, user: &str) -> Result<(), u64> {
+        let k = (key.to_string(), user.to_string());
+        self.check(&self.per_jwt_user, &k)
+    }
+
+    /// Shared ceiling of all JWT users of `key` (`rate_limit.jwt_org_rpm`;
+    /// always `Ok` when unset).
+    pub fn check_jwt_org(&self, key: &str) -> Result<(), u64> {
+        match &self.jwt_org {
+            Some(l) => self.check(l, &key.to_string()),
+            None => Ok(()),
+        }
+    }
+
     fn check<K: Hash + Eq + Clone>(&self, l: &Keyed<K>, k: &K) -> Result<(), u64> {
         l.check_key(k).map_err(|nu| {
             let wait = nu.wait_time_from(self.clock.now());
@@ -92,25 +136,35 @@ impl RateLimits {
     /// Drops state for keys that are back to a full bucket.
     pub fn housekeeping(&self) {
         self.per_ip.retain_recent();
+        self.per_ip_auth.retain_recent();
         self.per_key.retain_recent();
         self.per_user.retain_recent();
+        self.per_jwt_user.retain_recent();
         self.per_ip.shrink_to_fit();
+        self.per_ip_auth.shrink_to_fit();
         self.per_key.shrink_to_fit();
         self.per_user.shrink_to_fit();
+        self.per_jwt_user.shrink_to_fit();
+        if let Some(l) = &self.jwt_org {
+            l.retain_recent();
+            l.shrink_to_fit();
+        }
     }
 }
 
-/// Counts concurrent holders per address key, up to `max` each.
+/// Counts concurrent holders per address key, up to `max` each. Holders
+/// of the credentialed class ([`Counter::try_acquire_credentialed`]) are
+/// counted apart, against their own cap.
 pub struct Counter {
     max: usize,
     v6_prefix: u8,
-    map: Mutex<HashMap<IpAddr, usize>>,
+    map: Mutex<HashMap<(IpAddr, bool), usize>>,
 }
 
 /// Releases one slot on drop.
 pub struct CounterGuard {
     counter: Arc<Counter>,
-    key: IpAddr,
+    key: (IpAddr, bool),
 }
 
 impl Counter {
@@ -124,10 +178,26 @@ impl Counter {
 
     /// `None` when `ip` already holds `max` slots.
     pub fn try_acquire(self: &Arc<Self>, ip: &IpAddr) -> Option<CounterGuard> {
-        let key = ip_key(ip, self.v6_prefix);
+        self.acquire((ip_key(ip, self.v6_prefix), false), self.max)
+    }
+
+    /// A slot of the credentialed class (requests that present an API key
+    /// or JWT), counted apart from [`Counter::try_acquire`], up to `max`.
+    pub fn try_acquire_credentialed(
+        self: &Arc<Self>,
+        ip: &IpAddr,
+        max: usize,
+    ) -> Option<CounterGuard> {
+        self.acquire((ip_key(ip, self.v6_prefix), true), max)
+    }
+
+    fn acquire(self: &Arc<Self>, key: (IpAddr, bool), max: usize) -> Option<CounterGuard> {
         let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
         let n = map.entry(key).or_insert(0);
-        if *n >= self.max {
+        if *n >= max {
+            if *n == 0 {
+                map.remove(&key);
+            }
             return None;
         }
         *n += 1;
@@ -140,7 +210,9 @@ impl Counter {
     #[cfg(test)]
     fn current(&self, ip: &IpAddr) -> usize {
         let map = self.map.lock().unwrap();
-        map.get(&ip_key(ip, self.v6_prefix)).copied().unwrap_or(0)
+        map.get(&(ip_key(ip, self.v6_prefix), false))
+            .copied()
+            .unwrap_or(0)
     }
 }
 
@@ -221,5 +293,100 @@ mod tests {
         drop(g1);
         assert_eq!(c.current(&ip), 1);
         assert!(c.try_acquire(&ip).is_some());
+    }
+}
+
+/// Shared IPs, shared keys and SSO organisations (production defaults).
+#[cfg(test)]
+mod org_tests {
+    use super::*;
+
+    #[test]
+    fn credentialed_ip_ceiling_is_separate_and_higher() {
+        let cfg = RateLimitConfig {
+            per_ip_rpm: 2,
+            ..Default::default()
+        };
+        assert_eq!(cfg.ip_authenticated_rpm(), 20);
+        let rl = RateLimits::new(&cfg);
+        let ip: IpAddr = "203.0.113.1".parse().unwrap();
+        assert!(rl.check_ip(&ip).is_ok());
+        assert!(rl.check_ip(&ip).is_ok());
+        assert!(rl.check_ip(&ip).is_err(), "anonymous bucket spent");
+        for i in 0..20 {
+            assert!(rl.check_ip_authenticated(&ip).is_ok(), "{i}");
+        }
+        assert!(
+            rl.check_ip_authenticated(&ip).is_err(),
+            "ceiling still applies"
+        );
+        let explicit = RateLimitConfig {
+            per_ip_rpm: 2,
+            per_ip_authenticated_rpm: Some(3),
+            ..Default::default()
+        };
+        assert_eq!(explicit.ip_authenticated_rpm(), 3);
+    }
+
+    #[test]
+    fn jwt_users_get_own_buckets_at_the_key_rate() {
+        let cfg = RateLimitConfig {
+            per_key_rpm: 3,
+            ..Default::default()
+        };
+        assert_eq!(cfg.jwt_user_rpm(), 3, "the key's rate, per user");
+        let rl = RateLimits::new(&cfg);
+        for user in ["alice", "bob", "carol", "dave"] {
+            for _ in 0..3 {
+                assert!(rl.check_jwt_user("sso", user).is_ok(), "{user}");
+                assert!(rl.check_jwt_org("sso").is_ok(), "no org ceiling by default");
+            }
+            assert!(rl.check_jwt_user("sso", user).is_err(), "{user} limited");
+        }
+        let org = RateLimits::new(&RateLimitConfig {
+            per_key_rpm: 3,
+            jwt_org_rpm: Some(4),
+            ..Default::default()
+        });
+        for _ in 0..4 {
+            assert!(org.check_jwt_org("sso").is_ok());
+        }
+        assert!(org.check_jwt_org("sso").is_err(), "explicit org ceiling");
+        assert_eq!(
+            RateLimitConfig {
+                per_user_rpm: Some(7),
+                ..Default::default()
+            }
+            .jwt_user_rpm(),
+            7
+        );
+    }
+
+    #[test]
+    fn credentialed_inflight_counted_apart() {
+        let c = Counter::new(1, 64);
+        let ip: IpAddr = "10.0.0.1".parse().unwrap();
+        let _anon = c.try_acquire(&ip).unwrap();
+        assert!(c.try_acquire(&ip).is_none());
+        let a = c.try_acquire_credentialed(&ip, 2).unwrap();
+        let _b = c.try_acquire_credentialed(&ip, 2).unwrap();
+        assert!(c.try_acquire_credentialed(&ip, 2).is_none());
+        drop(a);
+        assert!(c.try_acquire_credentialed(&ip, 2).is_some());
+        assert_eq!(c.current(&ip), 1, "anonymous count unaffected");
+    }
+
+    #[test]
+    fn defaults() {
+        let cfg = RateLimitConfig::default();
+        assert_eq!(cfg.per_key_rpm, 600);
+        assert_eq!(cfg.per_ip_rpm, 120);
+        assert_eq!(cfg.ip_authenticated_rpm(), 1200);
+        assert_eq!(cfg.user_rpm(), 300);
+        assert_eq!(cfg.jwt_user_rpm(), 600);
+        assert!(cfg.jwt_org_rpm.is_none());
+        let http = shield_config::HttpLimitsConfig::default();
+        assert_eq!(http.max_inflight_per_client, 64);
+        assert_eq!(http.inflight_authenticated(), 640);
     }
 }

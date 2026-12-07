@@ -359,7 +359,14 @@ async fn slow_body_does_not_hold_the_global_permit() {
 
 #[tokio::test]
 async fn per_client_inflight_cap() {
-    let s = start(inbound("  http: { max_inflight_per_client: 1 }\n"), |r| r).await;
+    // Requests with credentials have their own (default 10x) cap now.
+    let s = start(
+        inbound(
+            "  http: { max_inflight_per_client: 1, max_inflight_per_client_authenticated: 1 }\n",
+        ),
+        |r| r,
+    )
+    .await;
     let slow = slow_post(&addr(&s)).await;
     assert_eq!(status_of(&s, chat_body("hi", false)).await, 429);
     drop(slow);

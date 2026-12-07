@@ -835,16 +835,34 @@ pub enum SystemRolePolicy {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RateLimitConfig {
+    /// Requests per minute per API key (all its users together, except
+    /// JWT users: see `per_user_rpm`).
     #[serde(default = "d_key_rpm")]
     pub per_key_rpm: u32,
+    /// Requests per minute per client IP for requests without credentials
+    /// and requests whose credentials fail (checked before / right after
+    /// authentication). Requests with a valid key or JWT are limited per
+    /// key / user instead, under `per_ip_authenticated_rpm`.
     #[serde(default = "d_ip_rpm")]
     pub per_ip_rpm: u32,
-    /// Per end user of a key (JWT / mTLS / signed user, bucket = key + user),
-    /// checked before the key's own bucket, which stays the ceiling for all
-    /// its users together. Default: half of `per_key_rpm` (at least 1), so
-    /// one user cannot exhaust the key for everybody else.
+    /// Safety ceiling per client IP for requests that present credentials
+    /// (many users behind one NAT / proxy). Default: 10x `per_ip_rpm`.
+    #[serde(default)]
+    pub per_ip_authenticated_rpm: Option<u32>,
+    /// Per end user (bucket = key + user). mTLS / signed users of a key
+    /// are checked against it before the key's own bucket, which stays the
+    /// ceiling for all of them together; default half of `per_key_rpm` (at
+    /// least 1), so one user cannot exhaust the key for everybody else.
+    /// JWT users (D13, policy key `auth.jwt.key`) each get their own bucket
+    /// at this rate, default `per_key_rpm`, and share no key ceiling unless
+    /// `jwt_org_rpm` is set.
     #[serde(default)]
     pub per_user_rpm: Option<u32>,
+    /// Optional ceiling for all JWT users together (an SSO organisation).
+    /// Unset (default): no shared ceiling, each JWT user has their own
+    /// bucket.
+    #[serde(default)]
+    pub jwt_org_rpm: Option<u32>,
     /// Burst size; defaults to the rpm value.
     #[serde(default)]
     pub burst: Option<u32>,
@@ -859,7 +877,9 @@ impl Default for RateLimitConfig {
         Self {
             per_key_rpm: d_key_rpm(),
             per_ip_rpm: d_ip_rpm(),
+            per_ip_authenticated_rpm: None,
             per_user_rpm: None,
+            jwt_org_rpm: None,
             burst: None,
             ipv6_prefix: d_ipv6_prefix(),
         }
@@ -867,18 +887,36 @@ impl Default for RateLimitConfig {
 }
 
 impl RateLimitConfig {
-    /// Effective per-user rate (see [`RateLimitConfig::per_user_rpm`]).
+    /// Effective per-user rate of mTLS / signed users (see
+    /// [`RateLimitConfig::per_user_rpm`]).
     pub fn user_rpm(&self) -> u32 {
         self.per_user_rpm.unwrap_or((self.per_key_rpm / 2).max(1))
     }
+
+    /// Effective per-user rate of JWT users: `per_user_rpm`, else the
+    /// policy key's `per_key_rpm` (per user, not shared).
+    pub fn jwt_user_rpm(&self) -> u32 {
+        self.per_user_rpm.unwrap_or(self.per_key_rpm).max(1)
+    }
+
+    /// Effective per-IP ceiling for requests with credentials (see
+    /// [`RateLimitConfig::per_ip_authenticated_rpm`]).
+    pub fn ip_authenticated_rpm(&self) -> u32 {
+        self.per_ip_authenticated_rpm
+            .unwrap_or(self.per_ip_rpm.saturating_mul(AUTHENTICATED_IP_FACTOR))
+            .max(1)
+    }
 }
+
+/// Default factor of the per-IP limits for requests with credentials.
+const AUTHENTICATED_IP_FACTOR: u32 = 10;
 
 fn d_ipv6_prefix() -> u8 {
     64
 }
 
 fn d_key_rpm() -> u32 {
-    60
+    600
 }
 fn d_ip_rpm() -> u32 {
     120
@@ -1006,9 +1044,14 @@ pub struct HttpLimitsConfig {
     /// `trusted_proxies` peers are exempt.
     #[serde(default = "d_conn_per_ip")]
     pub max_connections_per_ip: usize,
-    /// In-flight requests per client IP (after `X-Forwarded-For` resolution).
+    /// In-flight requests per client IP (after `X-Forwarded-For`
+    /// resolution) without credentials.
     #[serde(default = "d_inflight_per_client")]
     pub max_inflight_per_client: usize,
+    /// In-flight requests per client IP that present credentials (many
+    /// users behind one NAT / proxy). Default: 10x `max_inflight_per_client`.
+    #[serde(default)]
+    pub max_inflight_per_client_authenticated: Option<usize>,
     /// HTTP/2 PING ack timeout; idle/dead connections are closed after it.
     #[serde(default = "d_h2_keepalive_timeout")]
     pub http2_keep_alive_timeout_s: u64,
@@ -1060,6 +1103,7 @@ impl Default for HttpLimitsConfig {
             max_concurrent_requests: d_max_concurrent(),
             max_connections_per_ip: d_conn_per_ip(),
             max_inflight_per_client: d_inflight_per_client(),
+            max_inflight_per_client_authenticated: None,
             http2_keep_alive_timeout_s: d_h2_keepalive_timeout(),
             allow_h2c: false,
             browser: BrowserConfig::default(),
@@ -1071,6 +1115,15 @@ impl Default for HttpLimitsConfig {
             http2_max_local_error_reset_streams: d_h2_local_error_reset(),
             http2_max_streams_per_sec: d_h2_streams_per_sec(),
         }
+    }
+}
+
+impl HttpLimitsConfig {
+    /// Effective in-flight cap per client IP for requests with credentials.
+    pub fn inflight_authenticated(&self) -> usize {
+        self.max_inflight_per_client_authenticated
+            .unwrap_or(self.max_inflight_per_client.saturating_mul(10))
+            .max(1)
     }
 }
 

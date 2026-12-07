@@ -4,7 +4,10 @@
 //!    listener's connection limits apply; an upgrade request gets 400)
 //! 1. request id, source (peer / trusted XFF)
 //! 2. ip_deny / ip_allow, block list (IP; every request, a credential
-//!    only continues to be proven), per-IP rate limit, mTLS identity
+//!    only continues to be proven), per-IP rate limit (`per_ip_rpm` for
+//!    requests without credentials; requests that present credentials
+//!    only meet the `per_ip_authenticated_rpm` ceiling here and are
+//!    charged to `per_ip_rpm` if authentication fails), mTLS identity
 //!    allowlist. Nothing before the rate limit emits more than one event
 //!    per address and rule per minute (OPS-1).
 //!    Protocol upgrade requests (`Upgrade:`, incl. `h2c`, or
@@ -570,8 +573,17 @@ async fn handle_inner(
 
     // Per-IP rate limit, before anything that can emit an event, so an
     // unauthenticated flood is throttled before it reaches the event
-    // pipeline (OPS-1).
-    if let Err(retry) = state.inner.limits.check_ip(&source.client_ip) {
+    // pipeline (OPS-1). Requests that present credentials only meet the
+    // much higher per-IP ceiling here (a whole organisation behind one
+    // NAT / proxy address); their keys and users have buckets of their
+    // own (step 7), and failed credentials are charged to the per-IP
+    // bucket after authentication (step 5).
+    let ip_check = if presents_token {
+        state.inner.limits.check_ip_authenticated(&source.client_ip)
+    } else {
+        state.inner.limits.check_ip(&source.client_ip)
+    };
+    if let Err(retry) = ip_check {
         cx.transport_event(
             Category::RateLimit,
             "rate_limit_ip",
@@ -688,7 +700,17 @@ async fn handle_inner(
     }
     // 3. Per-client in-flight cap (D4). The global permit is taken only
     // after the body has been read, so slow uploads cannot exhaust it.
-    let Some(inflight) = state.inner.inflight.try_acquire(&source.client_ip) else {
+    // Requests with credentials are counted apart, against a higher cap
+    // (many users behind one address).
+    let inflight = if presents_token {
+        state
+            .inner
+            .inflight
+            .try_acquire_credentialed(&source.client_ip, cfg.inbound.http.inflight_authenticated())
+    } else {
+        state.inner.inflight.try_acquire(&source.client_ip)
+    };
+    let Some(inflight) = inflight else {
         cx.transport_event(
             Category::RateLimit,
             "inflight_per_client",
@@ -784,9 +806,15 @@ async fn handle_inner(
                 .blocklist
                 .record_auth_failure(&source)
                 .await;
+            // Failed credentials count against the per-IP bucket (before
+            // authentication they only met the credentialed ceiling).
+            let err = match presents_token.then(|| state.inner.limits.check_ip(&source.client_ip)) {
+                Some(Err(retry)) => ApiError::rate_limited(retry),
+                _ => ApiError::unauthorized(),
+            };
             let admitted = cx.gate("auth_failure");
             if admitted.is_none() && block.is_none() {
-                return Err(ApiError::unauthorized());
+                return Err(err);
             }
             let finding = Finding::deterministic(DETECTOR, "auth_failure", Category::AuthFailure)
                 .with_stage(Stage::Transport);
@@ -809,18 +837,20 @@ async fn handle_inner(
             };
             state.registry().publish(&ev).await;
             cx.publish_quarantine(block).await;
-            return Err(ApiError::unauthorized());
+            return Err(err);
         }
     };
     source.key_id = key.as_ref().map(|k| k.id.clone());
     // End-user identity: JWT claim > mTLS certificate > signed header.
     // Externally verified identities are escaped into unambiguous
     // principal ids; the signed header must already be one.
-    source.user_id = jwt_user
+    let via_jwt = jwt_user.is_some();
+    let verified_user = jwt_user
         .or(cert_user)
         .map(|u| crate::auth::escape_principal_id(&u))
-        .filter(|u| !u.is_empty())
-        .or_else(|| signed_user(state, req.headers(), &source));
+        .filter(|u| !u.is_empty());
+    let jwt_identity = via_jwt && verified_user.is_some();
+    source.user_id = verified_user.or_else(|| signed_user(state, req.headers(), &source));
     cx.source = source.clone();
 
     // 6. Block list with identity.
@@ -835,13 +865,12 @@ async fn handle_inner(
         return Err(ApiError::blocked());
     }
 
-    // 7. Per-user rate limit (key + user), then the key's own ceiling.
-    if let Some(user) = &source.user_id {
-        if let Err(retry) = state
-            .inner
-            .limits
-            .check_user(source.key_id.as_deref(), user)
-        {
+    // 7. Rate limits by identity. JWT users (D13) each have a bucket at
+    // the policy key's rate: an SSO organisation must not share the one
+    // `auth.jwt.key` bucket. `rate_limit.jwt_org_rpm` adds an optional
+    // shared ceiling.
+    if let (true, Some(k), Some(user)) = (jwt_identity, &key, &source.user_id) {
+        if let Err(retry) = state.inner.limits.check_jwt_user(&k.id, user) {
             cx.transport_event(
                 Category::RateLimit,
                 "rate_limit_user",
@@ -852,18 +881,49 @@ async fn handle_inner(
             .await;
             return Err(ApiError::rate_limited(retry));
         }
-    }
-    if let Some(k) = &key {
-        if let Err(retry) = state.inner.limits.check_key(&k.id) {
+        if let Err(retry) = state.inner.limits.check_jwt_org(&k.id) {
             cx.transport_event(
                 Category::RateLimit,
                 "rate_limit_key",
                 Severity::Low,
-                "per-key rate limit",
+                "jwt organisation rate limit",
                 false,
             )
             .await;
             return Err(ApiError::rate_limited(retry));
+        }
+    } else {
+        // Other identities (mTLS, signed header): per-user rate limit (key
+        // + user), then the key's own ceiling.
+        if let Some(user) = &source.user_id {
+            if let Err(retry) = state
+                .inner
+                .limits
+                .check_user(source.key_id.as_deref(), user)
+            {
+                cx.transport_event(
+                    Category::RateLimit,
+                    "rate_limit_user",
+                    Severity::Low,
+                    "per-user rate limit",
+                    false,
+                )
+                .await;
+                return Err(ApiError::rate_limited(retry));
+            }
+        }
+        if let Some(k) = &key {
+            if let Err(retry) = state.inner.limits.check_key(&k.id) {
+                cx.transport_event(
+                    Category::RateLimit,
+                    "rate_limit_key",
+                    Severity::Low,
+                    "per-key rate limit",
+                    false,
+                )
+                .await;
+                return Err(ApiError::rate_limited(retry));
+            }
         }
     }
 
