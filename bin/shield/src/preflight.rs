@@ -4,14 +4,16 @@
 //! Three outcomes:
 //!
 //! - fatal: Shield refuses to start, because serving without it would be
-//!   unsafe (API TLS certificate, JWT keys, response-DLP files such as the
-//!   canary tokens file, the history encryption key, a world-writable
-//!   config file);
+//!   unsafe (API TLS certificate, JWT keys, invalid `response_dlp`
+//!   settings, the history encryption key, a world-writable config file);
 //! - disabled: an optional component is not started and the proxy runs
 //!   without it (admin API: refused non-loopback address or unusable
 //!   `admin.tls` files; `auto_block.kernel_drop` with an invalid set name;
-//!   the integrity probe with an unreadable `prompts_file`). Logged as
-//!   errors and announced as `system.degraded` events at startup;
+//!   the integrity probe with an unreadable `prompts_file`; the canary
+//!   check with an unreadable or empty `response_dlp.canary.tokens_file`,
+//!   whatever `failure_policy` says: that policy is about inspection
+//!   failures at runtime). Logged as errors and announced as
+//!   `system.degraded` events at startup;
 //! - warnings: file ownership / permissions worth fixing.
 //!
 //! Listener binds can only fail at startup; they disable the admin API or
@@ -75,8 +77,13 @@ impl Preflight {
             }
         }
         let dlp = shield_dlp::DlpOptions::from_config(&cfg.response_dlp);
-        if let Err(e) = shield_dlp::DlpFactory::with_options(&cfg.response_dlp, &dlp) {
-            p.fatal.push(format!("response_dlp: {e:#}"));
+        match shield_dlp::DlpFactory::build(&cfg.response_dlp, &dlp, false) {
+            Ok(b) => p.disabled.extend(
+                b.degraded
+                    .into_iter()
+                    .map(|d| (d.part, format!("{} (the proxy runs normally)", d.reason))),
+            ),
+            Err(e) => p.fatal.push(format!("response_dlp: {e:#}")),
         }
         if let Some(k) = &cfg.history.raw_encryption_key_file {
             if let Err(e) = shield_history::crypto::load_key_file(k) {
@@ -121,8 +128,11 @@ pub fn admin_acceptor(cfg: &Config) -> Result<Option<TlsAcceptor>, shield_proxy:
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// The canary check's component name (its DLP part name).
+    pub const CANARY: &str = "response_dlp.canary";
 
     fn cfg(extra: &str) -> Config {
         Config::from_yaml_str_with(
@@ -164,19 +174,43 @@ mod tests {
     }
 
     #[test]
-    fn unusable_api_tls_and_canary_are_fatal() {
+    fn unusable_api_tls_is_fatal_an_unusable_canary_file_only_disables() {
         let dir = tmp("fatal");
         let path = dir.join("shield.yaml");
         std::fs::write(&path, "x").unwrap();
         let missing = dir.join("missing.pem");
+        let empty = dir.join("empty.txt");
+        std::fs::write(&empty, "# no tokens\n").unwrap();
         let c = cfg(&format!(
             "tls: {{ cert: {m:?}, key: {m:?} }}\nresponse_dlp: {{ canary: {{ tokens_file: {m:?} }} }}\n",
             m = missing
         ));
         let p = Preflight::run(&c, &path);
-        assert_eq!(p.fatal.len(), 2, "{:?}", p.fatal);
+        assert_eq!(p.fatal.len(), 1, "{:?}", p.fatal);
         assert!(p.fatal[0].starts_with("tls:"), "{:?}", p.fatal);
-        assert!(p.fatal[1].contains("canary"), "{:?}", p.fatal);
+        // Whatever the global failure_policy (it is about runtime
+        // inspection failures; the default is closed): canary off, not fatal.
+        for policy in ["closed", "open"] {
+            for file in [&missing, &empty] {
+                let c = cfg(&format!(
+                    "failure_policy: {policy}\nresponse_dlp: {{ canary: {{ tokens_file: {f:?} }} }}\n",
+                    f = file
+                ));
+                let p = Preflight::run(&c, &path);
+                assert!(p.fatal.is_empty(), "{policy} {file:?}: {:?}", p.fatal);
+                assert!(p.is_disabled(CANARY), "{policy} {file:?}: {:?}", p.disabled);
+                let why = &p.disabled.iter().find(|(c, _)| *c == CANARY).unwrap().1;
+                assert!(why.contains("canary check is off"), "{why}");
+            }
+        }
+        // Invalid DLP settings stay fatal.
+        let c = cfg("response_dlp: { pii: { nope: redact } }\n");
+        let p = Preflight::run(&c, &path);
+        assert!(
+            p.fatal.iter().any(|f| f.starts_with("response_dlp:")),
+            "{:?}",
+            p.fatal
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

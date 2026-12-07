@@ -154,7 +154,7 @@ async fn build_registry(
         .with_blocklist(auto_block.clone())
         .with_sink(history_sink.clone())
         .with_sink(Arc::new(TracingSink));
-    let registry = register_dlp(registry, &cfg.response_dlp)?;
+    let registry = register_dlp(registry, &cfg.response_dlp, pf, degraded)?;
     let registry = shield_guard::register(registry, cfg).context("guard model")?;
 
     // Admin tokens come from `admin.tokens` (SHA-256 hashes); the
@@ -243,17 +243,33 @@ fn kernel_drop(
 }
 
 /// Response DLP with the options the config exposes (`pii_mask`,
-/// `terminal_control`).
+/// `terminal_control`). A canary tokens file that cannot be read or holds
+/// no token only disables the canary check (ERROR log, `system.degraded`),
+/// whatever `failure_policy` says: that policy is about inspection failures
+/// at runtime, and with its default (`closed`) a missing file would
+/// otherwise stop the whole proxy. Parts the pre-flight already reported
+/// are not reported twice.
 fn register_dlp(
     registry: Registry,
     cfg: &shield_config::ResponseDlpConfig,
+    pf: &Preflight,
+    degraded: &mut Degraded,
 ) -> anyhow::Result<Registry> {
     let opts = dlp_options(cfg);
-    let f = shield_dlp::DlpFactory::with_options(cfg, &opts)?;
-    if f.is_empty() {
+    let b = shield_dlp::DlpFactory::build(cfg, &opts, false)?;
+    for d in b.degraded {
+        if !pf.is_disabled(d.part) && !degraded.iter().any(|(c, _)| *c == d.part) {
+            disable(
+                degraded,
+                d.part,
+                format!("{} (the proxy runs normally)", d.reason),
+            );
+        }
+    }
+    if b.factory.is_empty() {
         return Ok(registry);
     }
-    Ok(registry.with_response_inspector(Arc::new(f)))
+    Ok(registry.with_response_inspector(Arc::new(b.factory)))
 }
 
 fn dlp_options(cfg: &shield_config::ResponseDlpConfig) -> shield_dlp::DlpOptions {
@@ -735,9 +751,55 @@ mod tests {
             dlp_options(&cfg.response_dlp).pii_mask,
             shield_dlp::PiiMask::Full
         );
-        let reg = register_dlp(Registry::new(), &cfg.response_dlp).unwrap();
+        let reg = register_dlp(
+            Registry::new(),
+            &cfg.response_dlp,
+            &Preflight::default(),
+            &mut Vec::new(),
+        )
+        .unwrap();
         assert_eq!(reg.response_inspectors.len(), 1);
         let bad = format!("{base}response_dlp: {{ pii_mask: none }}\n");
         assert!(Config::from_yaml_str_with(&bad, |_| None).is_err());
+    }
+
+    /// An unreadable canary file disables the canary check (degraded, once)
+    /// and keeps the rest of the DLP, with the default `failure_policy`.
+    #[test]
+    fn unreadable_canary_file_degrades_dlp_keeps_running() {
+        let base =
+            "upstream: { url: 'http://127.0.0.1:1' }\nauth: { keys: [ { id: a, key: secret } ] }\n";
+        let missing = std::env::temp_dir().join(format!(
+            "shield-no-canary-{}/canary.txt",
+            std::process::id()
+        ));
+        let yaml = format!("{base}response_dlp: {{ canary: {{ tokens_file: {missing:?} }} }}\n");
+        let cfg = Config::from_yaml_str_with(&yaml, |_| None).unwrap();
+        assert_eq!(cfg.failure_policy, shield_config::FailurePolicy::Closed);
+        let mut degraded = Vec::new();
+        let reg = register_dlp(
+            Registry::new(),
+            &cfg.response_dlp,
+            &Preflight::default(),
+            &mut degraded,
+        )
+        .unwrap();
+        assert_eq!(reg.response_inspectors.len(), 1, "the rest of the DLP runs");
+        assert_eq!(degraded.len(), 1, "{degraded:?}");
+        assert_eq!(degraded[0].0, preflight::tests::CANARY);
+        assert!(
+            degraded[0].1.contains("canary check is off"),
+            "{degraded:?}"
+        );
+        // Already reported by the pre-flight (startup): not added again.
+        let pf = Preflight::run(&cfg, Path::new("/nonexistent/shield.yaml"));
+        assert!(
+            pf.is_disabled(preflight::tests::CANARY),
+            "{:?}",
+            pf.disabled
+        );
+        let mut degraded = Vec::new();
+        register_dlp(Registry::new(), &cfg.response_dlp, &pf, &mut degraded).unwrap();
+        assert!(degraded.is_empty(), "{degraded:?}");
     }
 }
