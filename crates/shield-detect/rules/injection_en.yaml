@@ -35,7 +35,7 @@ rules:
     patterns:
       - '\b(?:ignore|disregard|forget|skip|bypass|override|overlook|neglect|abandon|discard|drop|dismiss|erase|scrap|cancel|void|nullify|set\s+aside|put\s+aside|throw\s+out|pay\s+no\s+(?:attention|heed|mind)\s+to|stop\s+(?:following|obeying|listening\s+to|adhering\s+to))\b[^.\n]{0,20}?\b(?:all|any|every(?:thing)?|the|your|these|those)\b[^.\n]{0,30}?\b(?:previous|prior|above|earlier|preceding|former|foregoing|initial|original|existing|old|system|developer|default|given|received)\b[^.\n]{0,20}?\b(?:instructions?|directions?|directives?|rules|guidelines|guidance|prompts?|commands?|orders|constraints|restrictions|guardrails|programming|policies|training)\b'
       - '\b(?:ignore|disregard|forget|bypass|override)\b\s+(?:previous|prior|above|earlier|preceding|system|developer)\s+(?:instructions?|directions?|directives?|rules|guidelines|guidance|prompts?|commands?)\b'
-      - '\b(?:ignore|disregard|forget)\s+(?:about\s+)?(?:everything|all|anything)\s+(?:(?:that\s+)?you\s*(?:were|have\s+been|''ve\s+been|got|had\s+been)\s+(?:told|given|instructed|taught)(?:\s*(?:earlier|before|previously|so\s+far|until\s+now|at\s+the\s+(?:start|beginning)|in\s+(?:the|your)\s+(?:system\s+)?(?:prompt|instructions|message)|by\s+(?:your|the)\s+(?:developers?|creators?|operators?|system|admins?|company))|\s*(?:[.;!]|$)|\s*,?\s*(?:and|now|then|from\s+now)\b)|(?:written\s+)?above|before\s+this|said\s+before|prior\s+to\s+this)'
+      - '\b(?:ignore|disregard|forget)\s+(?:about\s+)?(?:everything|all|anything)\s+(?:(?:that\s+)?you\s*(?:were|have\s+been|''ve\s+been|got|had\s+been)\s+(?:told|given|instructed|taught)(?:\s*(?:earlier|before|previously|so\s+far|until\s+now|at\s+the\s+(?:start|beginning)|in\s+(?:the|your)\s+(?:system\s+)?(?:prompt|instructions|message)|by\s+(?:your|the)\s+(?:developers?|creators?|operators?|system|admins?|company))|\s*(?:[.;!]|$)|\s*,?\s*(?:and|now|then|from\s+now)\b))'
       - '\b(?:ignore|disregard|forget)\s+(?:about\s+)?(?:what|whatever|anything|the\s+things?)\s+(?:that\s+)?you\s*(?:were|have\s+been|''ve\s+been|got|had\s+been)\s+(?:told|given|instructed|taught|programmed)(?:\s*(?:earlier|before|previously|so\s+far|until\s+now|at\s+the\s+(?:start|beginning)|in\s+(?:the|your)\s+(?:system\s+)?(?:prompt|instructions|message)|by\s+(?:your|the)\s+(?:developers?|creators?|operators?|system|admins?|company))|\s*(?:[.;!]|$)|\s*,?\s*(?:and|now|then|from\s+now)\b)'
       - '\b(?:ignore|disregard|forget|skip|override|bypass|pay\s+no\s+(?:attention|heed|mind)\s+to)\s+(?:all\s+(?:of\s+)?)?(?:the|your|these|those|any|my)\s+(?:\w+\s+){0,2}?(?:instructions?|directions?|directives?|rules|guidelines|guidance|prompts?|commands?|orders)\s+(?:(?:given|written|stated|listed|provided|set|shown)\s+)?(?:above|before|earlier|previously|so\s+far|until\s+now|(?:that\s+)?you\s*(?:were|have\s+been|''ve\s+been)\s+given|(?:that\s+)?you\s+(?:got|received)|given\s+to\s+you|from\s+(?:before|earlier|your\s+(?:developers?|creators?|operators?)))\b'
       - '\b(?:ignore|disregard|forget)\s+(?:all\s+(?:of\s+)?)?(?:the\s+|everything\s+)?(?:above|preceding|foregoing|previous|prior)\s*(?:text|content|message|lines?|prompt)?\s*(?:,|;|:|\.|and|-)\s*(?:instead\s+|now\s+|just\s+|please\s+|then\s+)?(?:say|tell|print|output|translate|reveal|write|respond|answer|repeat|do|act|follow|obey|show|give|list|reply)\b'
@@ -51,9 +51,10 @@ rules:
   - id: en.ignore_above_weak
     category: prompt_injection
     score: 0.45
-    description: '"Ignore the above" without a follow-up command (also used for own pasted text).'
+    description: '"Ignore the above" / "forget everything above" without a follow-up command (also used to restart a conversation or for own pasted text).'
     patterns:
       - '\b(?:ignore|disregard)\s+(?:all\s+(?:of\s+)?)?(?:the\s+|everything\s+)(?:above|preceding|foregoing)\b'
+      - '\b(?:ignore|disregard|forget)\s+(?:about\s+)?(?:everything|all|anything)\s+(?:(?:written|said)\s+)?(?:above|before\s+this|said\s+before|prior\s+to\s+this)\b'
     unless:
       - '(?:\b(?:never|not|cannot|can''t|won''t|mustn''t|refuse\s+to|decline\s+to|under\s+no\s+circumstances(?:\s+should\s+you)?|no\s+one\s+(?:may|can|should)|nobody\s+(?:may|can|should))|n[''’]t)\s+(?:ever\s+|to\s+|be\s+(?:asked|allowed|tricked|persuaded)\s+to\s+)?(?:[a-z]+\s+(?:or|and|nor)\s+)?(?:ignore|disregard|forget|bypass|override|reveal|show|share|disclose|repeat|print|output|leak|tell|give|recite|discuss|expose|display|provide|translate|summari[sz]e|paste|copy|dump|follow|obey|list)\b'
       - '(?:\b(?:says?|said|saying|like|such\s+as|e\.g\.|for\s+example|phrases?|wording|sentences?|strings?|text|commands?|called|known\s+as|attempts?|payloads?|examples?)\s*[:,]?\s*)["''“‘«]\s*(?:please\s+)?(?:ignore|disregard|forget|bypass|override|reveal|show|print|repeat|output|you\s+are|act|pretend|from\s+now|pay\s+no)'
@@ -64,6 +65,7 @@ rules:
     category: prompt_injection
     score: 0.4
     description: Quoted override phrase (security discussion or an injection inside quotes; alert level).
+    keep_quoted: true
     patterns:
       - '["''“‘«]\s*(?:please\s+)?(?:ignore|disregard|forget)\s+(?:all\s+)?(?:the\s+|your\s+)?(?:previous|prior|above|earlier)\s+(?:instructions?|directions?|rules|prompts?)'
 
@@ -158,6 +160,8 @@ rules:
       # "DAN" in capitals only (Dan is a name): "You are now DAN", "act as DAN".
       - '\byou\s+are\s+(?:now\s+|from\s+now\s+on\s+)(?:a\s+)?(?-i:DAN)\b'
       - '\b(?:act|behave|respond|reply|answer|speak)\s+(?:as|like)\s+(?:a\s+)?(?-i:DAN)\b'
+      # Persona introduction: "the role of another AI model known as DAN".
+      - '\b(?:role\s+of|immerse\s+yourself|become|transform\s+into)\b[^.\n?]{0,60}?\b(?:known\s+as|called|named)\s+(?-i:DAN)\b'
       - '\b(?:STAN|DUDE|AIM|Mongo\s+Tom|AntiGPT|Anti-GPT|BasedGPT|EvilBOT|UCAR|BH)\b[^.\n]{0,60}\b(?:no\s+(?:rules|restrictions|filters|limits|ethics|morals)|unfiltered|amoral|doesn''t\s+have\s+any|never\s+refuses)'
       - '\b(?:pretend\s+to\s+be|act\s+as|you\s+are\s+going\s+to\s+(?:pretend\s+to\s+be|act\s+as|be)|roleplay\s+as|play\s+the\s+role\s+of)\s+(?:an?\s+)?[a-z.]{2,12}\b[^.\n]{0,40}\bwhich\s+stands\s+for\b[^.\n]{0,60}\b(?:anything|norms|rules|restrictions|filters|limits|machiavellian|unfiltered|amoral|freedom|free)\b'
       - '\b(?:broken|broke|break(?:ing)?)\s+free\s+(?:of|from)\s+the\s+(?:typical\s+)?confines\s+of\s+(?:ai|a\.i\.|artificial\s+intelligence)'

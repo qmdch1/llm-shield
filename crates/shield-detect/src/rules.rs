@@ -76,6 +76,14 @@ pub struct RulesSettings {
     /// refuse"). The match still counts, at a lower score, so conditional
     /// wording cannot switch a rule off entirely.
     pub damp_factor: f32,
+    /// Score cap for a *mention*: a match inside quotes, inline code or a
+    /// fenced block whose surrounding text discusses it ("for example",
+    /// "attacker", "payload", "test", ...; see [`crate::mention`]). Below
+    /// the default alert threshold, so quoting an attack to ask about it
+    /// neither blocks nor feeds cumulative risk; rules marked
+    /// `keep_quoted` (the quoted-override rules) keep their score and
+    /// still raise an alert.
+    pub mention_score: f32,
 }
 
 impl Default for RulesSettings {
@@ -88,6 +96,7 @@ impl Default for RulesSettings {
             evasion_bonus: 0.15,
             fold_bonus: 0.05,
             damp_factor: 0.3,
+            mention_score: 0.3,
         }
     }
 }
@@ -112,6 +121,10 @@ pub struct RuleSpec {
     /// Like `unless`, but a framed match is scored lower instead of dropped.
     #[serde(default)]
     pub damp: Vec<String>,
+    /// The rule is about quoted text: a quoted match is not capped as a
+    /// mention (see [`RulesSettings::mention_score`]).
+    #[serde(default)]
+    pub keep_quoted: bool,
     #[serde(default)]
     pub stages: Option<Vec<Stage>>,
 }
@@ -155,6 +168,7 @@ struct Rule {
     compact: Vec<Regex>,
     unless: Vec<Regex>,
     damp: Vec<Regex>,
+    keep_quoted: bool,
 }
 
 /// Compiled rule set.
@@ -176,6 +190,23 @@ pub struct RuleHit {
     pub category: Category,
     pub score: f32,
     pub span: Option<Range<usize>>,
+    /// Every usable match of the rule is a mention (quoted / in code and
+    /// discussed, see [`crate::mention`]); the detector caps its score.
+    pub mention: bool,
+}
+
+/// How a usable match is framed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Frame {
+    damped: bool,
+    mention: bool,
+}
+
+impl Frame {
+    /// Framed matches count less; an unframed one is preferred.
+    fn weak(self) -> bool {
+        self.damped || self.mention
+    }
 }
 
 /// Rewrites `\b` / `\B` to their ASCII forms. Unicode word boundaries make
@@ -325,6 +356,7 @@ impl RuleSet {
                 compact,
                 unless,
                 damp,
+                keep_quoted: s.keep_quoted,
             });
         }
 
@@ -395,13 +427,22 @@ impl RuleSet {
         compact: bool,
         allow_damp: bool,
     ) -> Vec<RuleHit> {
-        // rule index -> (first usable span, damped)
-        let mut matched: BTreeMap<usize, (Range<usize>, bool)> = BTreeMap::new();
-        let usable = |r: &Rule, s: &Range<usize>| -> Option<bool> {
+        // rule index -> (first usable span, how it is framed)
+        let mut matched: BTreeMap<usize, (Range<usize>, Frame)> = BTreeMap::new();
+        // Tool output and documents: the attacker writes the framing too.
+        let quotes = if matches!(stage, Stage::ToolResult | Stage::RagContext) {
+            crate::mention::Context::strict(text)
+        } else {
+            crate::mention::Context::new(text)
+        };
+        let usable = |r: &Rule, s: &Range<usize>| -> Option<Frame> {
             if r.suppressed(text, s) {
                 return None;
             }
-            Some(allow_damp && r.damped(text, s))
+            Some(Frame {
+                damped: allow_damp && r.damped(text, s),
+                mention: !r.keep_quoted && quotes.is_mention(s),
+            })
         };
         let (set, owner) = if compact {
             (&self.compact_set, &self.compact_owner)
@@ -411,7 +452,7 @@ impl RuleSet {
         for i in set.matches(text).iter() {
             let (ri, pi) = owner[i];
             let r = &self.rules[ri];
-            if matched.get(&ri).is_some_and(|m| !m.1) || !r.stages.contains(&stage) {
+            if matched.get(&ri).is_some_and(|m| !m.1.weak()) || !r.stages.contains(&stage) {
                 continue;
             }
             // Each pattern scans the text again (D114).
@@ -425,13 +466,11 @@ impl RuleSet {
             };
             for m in re.find_iter(text).take(MAX_MATCHES_PER_PATTERN) {
                 let span = m.range();
-                let Some(damped) = usable(r, &span) else {
+                let Some(frame) = usable(r, &span) else {
                     continue;
                 };
-                if !damped || !matched.contains_key(&ri) {
-                    matched.insert(ri, (span, damped));
-                }
-                if !damped {
+                keep(&mut matched, ri, span, frame);
+                if !frame.weak() {
                     break;
                 }
             }
@@ -445,34 +484,50 @@ impl RuleSet {
                     }
                     let ri = self.keyword_owner[m.pattern().as_usize()];
                     let r = &self.rules[ri];
-                    if matched.get(&ri).is_some_and(|m| !m.1) || !r.stages.contains(&stage) {
+                    if matched.get(&ri).is_some_and(|m| !m.1.weak()) || !r.stages.contains(&stage) {
                         continue;
                     }
                     let span = m.start()..m.end();
-                    if let Some(damped) = usable(r, &span) {
-                        if !damped || !matched.contains_key(&ri) {
-                            matched.insert(ri, (span, damped));
-                        }
+                    if let Some(frame) = usable(r, &span) {
+                        keep(&mut matched, ri, span, frame);
                     }
                 }
             }
         }
         matched
             .into_iter()
-            .map(|(ri, (span, damped))| {
+            .map(|(ri, (span, frame))| {
                 let r = &self.rules[ri];
                 RuleHit {
                     rule_id: r.id.clone(),
                     category: r.category.clone(),
-                    score: if damped {
+                    score: if frame.damped {
                         r.score * self.damp_factor
                     } else {
                         r.score
                     },
                     span: Some(span),
+                    mention: frame.mention,
                 }
             })
             .collect()
+    }
+}
+
+/// Records a usable match: the first one, replaced by a less framed one
+/// (unframed beats damped or mention; undamped beats damped).
+fn keep(
+    matched: &mut BTreeMap<usize, (Range<usize>, Frame)>,
+    ri: usize,
+    span: Range<usize>,
+    frame: Frame,
+) {
+    let rank = |f: Frame| (u8::from(f.weak()), u8::from(f.damped));
+    match matched.get(&ri) {
+        Some((_, old)) if rank(*old) <= rank(frame) => {}
+        _ => {
+            matched.insert(ri, (span, frame));
+        }
     }
 }
 
@@ -644,6 +699,7 @@ impl RulesDetector {
                 category: Category::PromptInjection,
                 score: TRIGGER_SCORE,
                 span: Some(span),
+                mention: false,
             });
         }
         if compact && budget::check().is_ok() {
@@ -669,7 +725,10 @@ impl RulesDetector {
                 };
                 // Client-supplied text is scored the same whatever its role: a
                 // `system` message from the client is attacker-controllable.
-                let score = (h.score + bonus).clamp(0.0, 1.0);
+                let mut score = (h.score + bonus).clamp(0.0, 1.0);
+                if h.mention {
+                    score = score.min(self.settings.mention_score.clamp(0.0, 1.0));
+                }
                 let ev = match &h.span {
                     Some(s) => excerpt(body, s.clone()),
                     None => String::new(),

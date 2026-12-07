@@ -22,6 +22,7 @@
 #![forbid(unsafe_code)]
 
 pub mod error;
+pub mod mention;
 pub mod normalize;
 pub mod rules;
 pub mod special_tokens;

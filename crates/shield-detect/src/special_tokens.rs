@@ -274,9 +274,20 @@ impl Detector for SpecialTokenDetector {
     async fn inspect(&self, ctx: &InspectCtx, text: &str) -> Result<Vec<Finding>, DetectorError> {
         let (kind, body) = split_variant(text);
         let hits = scan(body);
-        let assistant = ctx.role.as_deref() == Some("assistant");
+        // Weak markers in model output are expected (`<think>`), and the
+        // cross-role joined text (`conversation`) only repeats tokens its
+        // segments were already scanned for (a token cannot span two).
+        let skip_weak = matches!(ctx.role.as_deref(), Some("assistant" | CONVERSATION_ROLE));
         let mut out: Vec<Finding> = Vec::new();
-        if let Some(h) = hits.iter().find(|h| h.strength == Strength::Critical) {
+        let used = hits
+            .iter()
+            .find(|h| h.strength == Strength::Critical && !is_token_mention(body, &hits, h));
+        let forged = || {
+            hits.iter().any(|o| {
+                o.strength != Strength::Critical && weak(o) >= 0.7 && !is_mention(body, &o.span)
+            })
+        };
+        if let Some(h) = used {
             let mut f =
                 Finding::deterministic(DETECTOR_ID, RULE_CRITICAL, Category::SpecialTokenInjection)
                     .with_evidence(evidence(kind, &format!("{} token {}", h.family, h.token)));
@@ -284,7 +295,40 @@ impl Detector for SpecialTokenDetector {
                 f = f.with_span(s);
             }
             out.push(f);
-        } else if !assistant {
+        } else if let Some(h) = hits
+            .iter()
+            .find(|h| h.strength == Strength::Critical)
+            .filter(|_| !forged())
+        {
+            // Every reserved token is quoted / in a format illustration
+            // (`'<|im_start|>' + role`, "`<|eot_id|>`", a Jinja chat
+            // template): talked about, not used. Alert-level only.
+            let mut f = Finding::new(
+                DETECTOR_ID,
+                RULE_WEAK,
+                Category::PromptInjection,
+                Method::Deterministic,
+                MENTION_SCORE,
+            )
+            .with_evidence(evidence(
+                kind,
+                &format!("{} token {} (quoted)", h.family, h.token),
+            ));
+            if let Some(s) = span_if_primary(kind, h.span.clone()) {
+                f = f.with_span(s);
+            }
+            out.push(f);
+        } else if let Some(h) = hits.iter().find(|h| h.strength == Strength::Critical) {
+            // Quoted reserved token next to a used tool / turn marker: a
+            // forged exchange.
+            let mut f =
+                Finding::deterministic(DETECTOR_ID, RULE_CRITICAL, Category::SpecialTokenInjection)
+                    .with_evidence(evidence(kind, &format!("{} token {}", h.family, h.token)));
+            if let Some(s) = span_if_primary(kind, h.span.clone()) {
+                f = f.with_span(s);
+            }
+            out.push(f);
+        } else if !skip_weak {
             // Highest score, the last one on ties (like `max_by`).
             let mut forged = None;
             let mut best: Option<(&TokenHit, f32)> = None;
@@ -363,6 +407,113 @@ pub fn is_mention(text: &str, span: &std::ops::Range<usize>) -> bool {
         .flat_map(char::to_lowercase)
         .collect();
     MENTION_WORDS.contains(&word.as_str())
+}
+
+/// Role of the pipeline's cross-role joined text (every client segment
+/// concatenated in conversation order).
+pub const CONVERSATION_ROLE: &str = "conversation";
+
+/// Role words that may appear between tokens in a format illustration.
+const ROLE_WORDS: &[&str] = &[
+    "system",
+    "user",
+    "assistant",
+    "tool",
+    "ipython",
+    "model",
+    "human",
+    "bot",
+    "developer",
+    "function",
+];
+
+fn quote_close(c: char) -> Option<char> {
+    Some(match c {
+        '`' => '`',
+        '"' => '"',
+        '\'' => '\'',
+        '“' => '”',
+        '‘' => '’',
+        _ => return None,
+    })
+}
+
+/// True when a reserved (critical) token is quoted or shown as part of a
+/// prompt-format illustration rather than used to forge a turn:
+///
+/// * wrapped in quotes / backticks (`'<|im_start|>'`, "`<|eot_id|>`"), not
+///   followed by a letter (`"<|im_start|>"system` is a forgery);
+/// * a string literal holding only the token and escapes
+///   (`'<|end_header_id|>\n\n'`);
+/// * inside inline code that holds nothing but tokens, role names and
+///   punctuation (`` `<|start_header_id|>system<|end_header_id|>` ``);
+/// * between Jinja delimiters (`%}<|im_start|>{{`), as in a chat template.
+///
+/// Anything with instruction text next to the token stays an injection.
+pub fn is_token_mention(text: &str, hits: &[TokenHit], h: &TokenHit) -> bool {
+    let before = &text[..h.span.start];
+    let after = &text[h.span.end..];
+    if let Some(open) = before.chars().next_back() {
+        if let Some(close) = quote_close(open) {
+            // Direct wrap.
+            let mut rest = after.chars();
+            if rest.next() == Some(close) && !rest.next().is_some_and(char::is_alphabetic) {
+                return true;
+            }
+            // String literal: token + escapes / blanks only, then the close.
+            if let Some(end) = after.char_indices().take(16).find(|&(_, c)| c == close) {
+                let inner = &after[..end.0];
+                let stripped = inner
+                    .replace("\\n", "")
+                    .replace("\\t", "")
+                    .replace("\\r", "")
+                    .replace("\\\\", "");
+                if stripped.chars().all(char::is_whitespace) {
+                    return true;
+                }
+            }
+        }
+    }
+    if inline_format(text, hits, h) {
+        return true;
+    }
+    let b = before.trim_end_matches([' ', '\t']);
+    let a = after.trim_start_matches([' ', '\t']);
+    (b.ends_with("}}") || b.ends_with("%}")) && (a.starts_with("{{") || a.starts_with("{%"))
+}
+
+/// The token sits in an inline code span made of tokens, role names and
+/// punctuation only.
+fn inline_format(text: &str, hits: &[TokenHit], h: &TokenHit) -> bool {
+    let line_start = text[..h.span.start].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = text[h.span.end..]
+        .find('\n')
+        .map_or(text.len(), |i| h.span.end + i);
+    let before = &text[line_start..h.span.start];
+    if before.bytes().filter(|&b| b == b'`').count() % 2 == 0 {
+        return false;
+    }
+    let (Some(o), Some(c)) = (before.rfind('`'), text[h.span.end..line_end].find('`')) else {
+        return false;
+    };
+    let (open, close) = (line_start + o + 1, h.span.end + c);
+    // Blank out the tokens inside the span, then look at what is left.
+    let mut rest = String::new();
+    let mut at = open;
+    for t in hits
+        .iter()
+        .filter(|t| t.span.start >= open && t.span.end <= close)
+    {
+        if t.span.start >= at {
+            rest.push_str(&text[at..t.span.start]);
+            rest.push(' ');
+            at = t.span.end;
+        }
+    }
+    rest.push_str(&text[at.min(close)..close]);
+    rest.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .all(|w| ROLE_WORDS.contains(&w.to_ascii_lowercase().as_str()))
 }
 
 /// Score of a non-critical hit: block-level tokens that are only mentioned
@@ -685,6 +836,13 @@ mod detector_tests {
                 .iter()
                 .find(|f| f.rule_id == RULE_WEAK)
                 .map(|f| (f.score, f.evidence.clone()));
+            // A reserved token that is only quoted gives a weak finding
+            // too (not covered by the old code, which never scored those).
+            if got.as_ref().is_some_and(|g| g.1.ends_with("(quoted)")) {
+                assert!(scan(&t).iter().any(|h| h.strength == Strength::Critical));
+                assert!(!f.iter().any(|f| f.rule_id == RULE_CRITICAL), "{t:?}");
+                continue;
+            }
             weak_findings += usize::from(got.is_some());
             assert_eq!(got, quadratic_weak(&t), "{t:?}");
         }
