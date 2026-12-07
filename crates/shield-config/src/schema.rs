@@ -1652,6 +1652,11 @@ pub struct KernelDropConfig {
     pub ipset: String,
     #[serde(default = "d_after_level")]
     pub after_level: u8,
+    /// Full re-sync of the nft sets (flush + re-add) at this interval, so
+    /// elements lost to a firewall reload or a failed command come back.
+    /// `0s` disables the periodic re-sync (failures are still retried).
+    #[serde(default = "d_kernel_resync")]
+    pub resync_interval: DurationSpec,
 }
 
 impl Default for KernelDropConfig {
@@ -1660,8 +1665,13 @@ impl Default for KernelDropConfig {
             enabled: false,
             ipset: d_ipset(),
             after_level: d_after_level(),
+            resync_interval: d_kernel_resync(),
         }
     }
+}
+
+fn d_kernel_resync() -> DurationSpec {
+    DurationSpec(std::time::Duration::from_secs(300))
 }
 
 fn d_ipset() -> String {

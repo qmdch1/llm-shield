@@ -86,6 +86,7 @@ fn kd_cfg(ipset: &str, after_level: u8) -> KernelDropConfig {
         enabled: true,
         ipset: ipset.into(),
         after_level,
+        ..Default::default()
     }
 }
 
