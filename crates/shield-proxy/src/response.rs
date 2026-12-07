@@ -81,6 +81,15 @@ pub(crate) const TEXT_FIELDS: &[(&str, FieldKey)] = &[
 ];
 const ROLES: &[&str] = &["assistant", "tool", "user", "system", "developer"];
 
+/// `InspectCtx::role` of the chains fed tool-call / function-call
+/// arguments: code for a program, never rendered, so DLP reports instead of
+/// rewriting them (same value as `shield_dlp::ROLE_TOOL_ARGUMENTS`).
+pub(crate) const ROLE_TOOL_ARGUMENTS: &str = "tool_arguments";
+/// `InspectCtx::role` of the cross-field scan: joined fields are never
+/// rendered as one document, only its blocks count (same value as
+/// `shield_dlp::ROLE_COMBINED`).
+pub(crate) const ROLE_COMBINED: &str = "combined";
+
 /// A free-text field of one choice, inspected by its own chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum FieldKey {
@@ -237,10 +246,16 @@ impl ChoiceState {
         shadow: bool,
         tracker: &mut ResponseTracker,
     ) -> Result<String, Blocked> {
-        let ci = self
-            .fields
-            .entry(key)
-            .or_insert_with(|| ChoiceInspect::new(&self.factories, &self.ctx));
+        let ci = self.fields.entry(key).or_insert_with(|| match key {
+            // Tool-call arguments are code for a program, never rendered:
+            // DLP keeps them intact (alert instead of rewrite).
+            FieldKey::ToolArgs(_) | FieldKey::FunctionCallArgs => {
+                let mut ctx = self.ctx.clone();
+                ctx.role = Some(ROLE_TOOL_ARGUMENTS.into());
+                ChoiceInspect::new(&self.factories, &ctx)
+            }
+            _ => ChoiceInspect::new(&self.factories, &self.ctx),
+        });
         if ci.finished {
             // Data after the field was flushed: it could complete a pattern
             // whose prefix was already released, so fail closed.
@@ -400,10 +415,14 @@ pub(crate) struct CombinedScan {
 
 impl CombinedScan {
     pub fn new(factories: &[Arc<dyn ResponseInspectorFactory>], ctx: &InspectCtx) -> Self {
-        let chain = InspectorChain::from_factories(factories, ctx);
+        // Joined fields are never rendered as one document; only blocks of
+        // this scan count. Checkpoint chains reuse this context.
+        let mut ctx = ctx.clone();
+        ctx.role = Some(ROLE_COMBINED.into());
+        let chain = InspectorChain::from_factories(factories, &ctx);
         Self {
             factories: factories.to_vec(),
-            ctx: ctx.clone(),
+            ctx,
             chain: (!chain.is_empty()).then_some(chain),
             tail: String::new(),
             dirty: false,
