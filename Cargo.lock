@@ -2427,7 +2427,7 @@ dependencies = [
  "aho-corasick",
  "anyhow",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "criterion",
  "futures",
@@ -2451,7 +2451,7 @@ dependencies = [
 name = "shield-egress"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "http",
  "httparse",
  "ipnet",
@@ -2489,7 +2489,7 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "criterion",
  "hex",
  "hmac 0.12.1",
@@ -2552,7 +2552,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "criterion",
  "futures",
