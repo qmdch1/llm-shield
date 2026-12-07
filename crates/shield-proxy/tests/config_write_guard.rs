@@ -322,14 +322,32 @@ async fn alert_action_and_allow_patterns() {
         .json(completion("write_file", "{\"path\":\"docs/AGENTS.md\"}"))
         .await;
     assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
+    // other high-risk targets and operator patterns still block
     let v = h
-        .json(completion("write_file", "{\"path\":\"CLAUDE.md\"}"))
+        .json(completion("write_file", "{\"path\":\".mcp.json\"}"))
         .await;
     assert_eq!(v["choices"][0]["finish_reason"], "content_filter");
     let v = h
         .json(completion("write_file", "{\"path\":\"deploy/prod.yaml\"}"))
         .await;
     assert_eq!(v["choices"][0]["finish_reason"], "content_filter");
+    // routine targets (instruction files, CI) alert by default
+    let v = h
+        .json(completion("write_file", "{\"path\":\"CLAUDE.md\"}"))
+        .await;
+    assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
+
+    let strict = "tool_guard:\n  config_write_guard:\n    routine_action: block\n";
+    let h = start(strict).await;
+    for path in ["CLAUDE.md", ".github/workflows/ci.yml"] {
+        let v = h
+            .json(completion(
+                "write_file",
+                &format!("{{\"path\":\"{path}\"}}"),
+            ))
+            .await;
+        assert_eq!(v["choices"][0]["finish_reason"], "content_filter", "{path}");
+    }
 
     let off = "tool_guard:\n  config_write_guard:\n    action: off\n";
     let h = start(off).await;

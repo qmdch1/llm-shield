@@ -46,12 +46,28 @@ pub struct PinnedTool {
 /// scripts written for later execution or run from an earlier write
 /// (`toolguard.config_write.staged`). `allow_patterns` apply to all of
 /// them (for a glob target: when an allow pattern covers its text).
+///
+/// Two tiers: files that grant an agent permissions, start programs on
+/// their own or persist outside the repository (`.vscode/settings.json`,
+/// `.vscode/tasks.json`, `.cursor/mcp.json`, `.claude/**`, `.mcp.json`,
+/// `.git/hooks/*`, `.git/config`, shell rc files, cron, `authorized_keys`,
+/// launch agents, operator `extra_patterns`) follow `action`; project
+/// files coding agents routinely write and that reach a reviewed diff
+/// before they run (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules/*`, CI
+/// workflows, `.husky/*`, `.pre-commit-config.yaml`, `.npmrc`,
+/// `.vscode/launch.json`, `package.json` install scripts) follow
+/// `routine_action`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigWriteGuardConfig {
-    /// `block` (default), `alert` or `off`.
+    /// High-risk targets: `block` (default), `alert` or `off` (`off`
+    /// turns the whole guard off).
     #[serde(default = "d_block")]
     pub action: GuardAction,
+    /// Routine targets: `alert` (default), `block` (the 0.1.0
+    /// behaviour) or `off`.
+    #[serde(default = "d_alert")]
+    pub routine_action: GuardAction,
     /// Extra protected paths on top of the built-in list.
     #[serde(default)]
     pub extra_patterns: Vec<String>,
@@ -65,6 +81,7 @@ impl Default for ConfigWriteGuardConfig {
     fn default() -> Self {
         Self {
             action: GuardAction::Block,
+            routine_action: GuardAction::Alert,
             extra_patterns: Vec::new(),
             allow_patterns: Vec::new(),
         }
@@ -80,12 +97,18 @@ pub struct ToolGuardConfig {
     #[serde(default = "d_block")]
     pub undeclared_tool_calls: GuardAction,
     /// Response tool-call arguments must be a JSON object that satisfies the
-    /// declared parameter schema's `required` keys and basic types (D51).
-    #[serde(default = "d_block")]
+    /// declared parameter schema's `required` keys and basic types (D51);
+    /// numeric / boolean strings (`"10"`, `"true"`) pass for numeric /
+    /// boolean parameters. Default `alert`: the tool runtime rejects bad
+    /// arguments itself, and blocking only aborts the agent's turn.
+    #[serde(default = "d_alert")]
     pub invalid_arguments: GuardAction,
     /// URLs in tool-call arguments that point to loopback, private,
     /// link-local or metadata addresses (literal IPs and well-known names) (D52).
-    #[serde(default = "d_block")]
+    /// File content written by the call (`content`, `new_str`, `patch`,
+    /// ...) is not scanned. Default `alert`: agents routinely `curl
+    /// localhost` their own dev server.
+    #[serde(default = "d_alert")]
     pub private_url_arguments: GuardAction,
     /// Command / SQL / path traversal patterns in tool-call arguments (D53).
     #[serde(default = "d_alert")]
@@ -106,6 +129,11 @@ pub struct ToolGuardConfig {
     /// conversation (agent loop depth) (D55).
     #[serde(default = "d_max_rounds")]
     pub max_tool_rounds: u32,
+    /// What to do when a request exceeds `max_tool_rounds`. Default
+    /// `alert`: long agent sessions are normal work, and the conversation
+    /// cannot get shorter, so a block would end the session for good.
+    #[serde(default = "d_alert")]
+    pub max_tool_rounds_action: GuardAction,
     /// Max tools declared in one request.
     #[serde(default = "d_max_tools")]
     pub max_tools_declared: u32,
@@ -148,6 +176,10 @@ pub struct ToolGuardConfig {
     pub capability_heuristics: bool,
     /// A response calls an external-communication tool in a session that
     /// both holds untrusted content and accessed private data (D117).
+    /// Applies when the call's arguments can carry data out (free text,
+    /// bodies, headers, URLs with data in query / path / subdomain); a
+    /// call whose arguments are only URLs without data and short options
+    /// (reading docs with `fetch`) is reported as an alert.
     #[serde(default = "d_block")]
     pub lethal_trifecta: GuardAction,
     /// A response calls an external-communication tool in a session that
@@ -271,13 +303,14 @@ impl Default for ToolGuardConfig {
         Self {
             enabled: true,
             undeclared_tool_calls: GuardAction::Block,
-            invalid_arguments: GuardAction::Block,
-            private_url_arguments: GuardAction::Block,
+            invalid_arguments: GuardAction::Alert,
+            private_url_arguments: GuardAction::Alert,
             injection_arguments: GuardAction::Alert,
             max_tool_calls_per_response: d_max_calls(),
             max_tool_calls_action: GuardAction::Block,
             require_declared_tools: false,
             max_tool_rounds: d_max_rounds(),
+            max_tool_rounds_action: GuardAction::Alert,
             max_tools_declared: d_max_tools(),
             duplicate_tool_names: GuardAction::Block,
             confusable_tool_names: GuardAction::Block,
@@ -304,11 +337,12 @@ fn d_block() -> GuardAction {
 fn d_alert() -> GuardAction {
     GuardAction::Alert
 }
+/// Agents read many files in parallel; a runaway loop emits far more.
 fn d_max_calls() -> u32 {
-    16
+    64
 }
 fn d_max_rounds() -> u32 {
-    32
+    500
 }
 fn d_max_tools() -> u32 {
     128
@@ -395,7 +429,9 @@ impl ToolGuardConfig {
         let c = &self.config_write_guard;
         if self.enabled
             && c.action == GuardAction::Off
-            && (!c.extra_patterns.is_empty() || !c.allow_patterns.is_empty())
+            && (!c.extra_patterns.is_empty()
+                || !c.allow_patterns.is_empty()
+                || c.routine_action != GuardAction::Alert)
         {
             w.push(
                 "tool_guard.config_write_guard: action is off, its patterns are unused".to_string(),
@@ -487,6 +523,10 @@ mod tests {
             ToolGuardConfig::default().config_write_guard.action,
             GuardAction::Block
         );
+        assert_eq!(
+            ToolGuardConfig::default().config_write_guard.routine_action,
+            GuardAction::Alert
+        );
         for bad in ["", "  ", "**", "*", "**/*", "/", "a\nb"] {
             let c = ToolGuardConfig {
                 config_write_guard: ConfigWriteGuardConfig {
@@ -509,5 +549,28 @@ mod tests {
         assert_eq!(c.tainted_external_calls, GuardAction::Alert);
         assert!(c.capability_heuristics);
         assert_eq!(c, ToolGuardConfig::default());
+        // defaults that do not block normal agent work
+        assert_eq!(c.invalid_arguments, GuardAction::Alert);
+        assert_eq!(c.private_url_arguments, GuardAction::Alert);
+        assert_eq!(c.max_tool_calls_per_response, 64);
+        assert_eq!(c.max_tool_calls_action, GuardAction::Block);
+        assert_eq!(
+            (c.max_tool_rounds, c.max_tool_rounds_action),
+            (500, GuardAction::Alert)
+        );
+        // explicit 0.1.0 values keep their meaning
+        let old: ToolGuardConfig = serde_yaml::from_str(
+            "invalid_arguments: block
+private_url_arguments: block
+max_tool_calls_per_response: 16
+max_tool_rounds: 32
+config_write_guard: { action: block }
+",
+        )
+        .unwrap();
+        assert_eq!(old.invalid_arguments, GuardAction::Block);
+        assert_eq!(old.private_url_arguments, GuardAction::Block);
+        assert_eq!(old.max_tool_calls_per_response, 16);
+        assert_eq!(old.max_tool_rounds, 32);
     }
 }
