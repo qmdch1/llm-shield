@@ -9,7 +9,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
-use rand::RngCore;
+use rand::Rng;
 use serde_json::json;
 use shield_config::Config;
 

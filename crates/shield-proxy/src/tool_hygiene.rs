@@ -34,7 +34,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use rand::distr::Alphanumeric;
-use rand::Rng;
+use rand::RngExt;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use shield_config::{GuardAction, ToolGuardConfig};
