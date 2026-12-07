@@ -1,0 +1,83 @@
+{
+  "delta_max_millis": "9223372036854775807",
+  "from_std": [
+    {
+      "millis": "0",
+      "nanos": 0,
+      "ok": true,
+      "secs": "0"
+    },
+    {
+      "millis": "1000",
+      "nanos": 1,
+      "ok": true,
+      "secs": "1"
+    },
+    {
+      "millis": "86400000",
+      "nanos": 0,
+      "ok": true,
+      "secs": "86400"
+    },
+    {
+      "millis": "9223372036854774999",
+      "nanos": 999999999,
+      "ok": true,
+      "secs": "9223372036854774"
+    },
+    {
+      "millis": "9223372036854775000",
+      "nanos": 0,
+      "ok": true,
+      "secs": "9223372036854775"
+    },
+    {
+      "millis": "9223372036854775807",
+      "nanos": 807000000,
+      "ok": true,
+      "secs": "9223372036854775"
+    },
+    {
+      "millis": null,
+      "nanos": 807000001,
+      "ok": false,
+      "secs": "9223372036854775"
+    },
+    {
+      "millis": null,
+      "nanos": 999999999,
+      "ok": false,
+      "secs": "9223372036854775"
+    },
+    {
+      "millis": null,
+      "nanos": 0,
+      "ok": false,
+      "secs": "9223372036854776"
+    },
+    {
+      "millis": null,
+      "nanos": 0,
+      "ok": false,
+      "secs": "9223372036854775807"
+    },
+    {
+      "millis": null,
+      "nanos": 999999999,
+      "ok": false,
+      "secs": "18446744073709551615"
+    }
+  ],
+  "max": {
+    "millis_fmt": "+262142-12-31T23:59:59.999Z",
+    "nanos": "8210266876799999999999",
+    "rfc3339": "+262142-12-31T23:59:59.999999999Z"
+  },
+  "max_checked_add_1ns": false,
+  "min": {
+    "millis_fmt": "-262143-01-01T00:00:00.000Z",
+    "nanos": "-8334601228800000000000",
+    "rfc3339": "-262143-01-01T00:00:00Z"
+  },
+  "min_checked_sub_1ns": false
+}

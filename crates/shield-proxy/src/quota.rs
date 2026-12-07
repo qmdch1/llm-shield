@@ -544,6 +544,43 @@ mod tests {
     use super::*;
     use uuid::Uuid;
 
+    /// `quota-state.json` text written by the chrono based code (golden
+    /// fixture) reads back and is written again byte for byte; the relaxed
+    /// date forms chrono read are still read; bad dates still make the file
+    /// corrupt, with the same message.
+    #[test]
+    fn state_file_text_is_stable() {
+        let golden = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/time/quota-state.json"
+        ))
+        .unwrap();
+        let f: StateFile = serde_json::from_slice(&golden).unwrap();
+        assert_eq!(f.entries.len(), 4);
+        assert_eq!(serde_json::to_vec(&f).unwrap(), golden);
+        let relaxed = br#"{"version":1,"entries":[{"key":"k","day":" 2025-1-2 ","used":1,"month":"2025 - 01 - 01","month_used":1}]}"#;
+        let f: StateFile = serde_json::from_slice(relaxed).unwrap();
+        assert_eq!(
+            serde_json::to_string(&f).unwrap(),
+            r#"{"version":1,"entries":[{"key":"k","day":"2025-01-02","used":1,"month":"2025-01-01","month_used":1}]}"#
+        );
+        for (day, msg) in [
+            ("2025-02-30", "input is out of range at line 1 column 53"),
+            ("2025-12-01T00:00:00Z", "trailing input at line 1 column 63"),
+            (
+                "20251201",
+                "input contains invalid characters at line 1 column 51",
+            ),
+            ("", "premature end of input at line 1 column 43"),
+        ] {
+            let text = format!(
+                r#"{{"version":1,"entries":[{{"key":"k","day":"{day}","used":1,"month":"2025-02-01","month_used":1}}]}}"#
+            );
+            let err = serde_json::from_str::<StateFile>(&text).err().unwrap();
+            assert_eq!(err.to_string(), msg, "{day}");
+        }
+    }
+
     #[test]
     fn reserve_settle_release() {
         let q = QuotaTracker::new();

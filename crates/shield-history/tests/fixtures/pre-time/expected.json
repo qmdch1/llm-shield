@@ -1,0 +1,270 @@
+{
+  "active_blocks": [
+    {
+      "created_at": 1764580354623,
+      "level": 1,
+      "target": "ip:10.9.9.9",
+      "until": null,
+      "until_ms": null
+    },
+    {
+      "created_at": 1764580354623,
+      "level": 2,
+      "target": "key:team-a",
+      "until": "2025-12-01T11:12:33.987Z",
+      "until_ms": 1764587553987
+    }
+  ],
+  "admin_access_log": [
+    {
+      "hash": "9e919195a2be4f52dd3e37b274cbe55cb823aa034d076e8ac6f8ef3961e15e0e",
+      "id": "01a24e89-35a2-713b-a054-04b62cbd1b49",
+      "seq": 1,
+      "ts": 1764580354623
+    }
+  ],
+  "block_history": [
+    {
+      "action": "blocked",
+      "hash": "7b05821c22c119ef685f4897578cd8a4730bd5dce6a2fbad1d0fa60621b750ec",
+      "id": "01a24e89-3597-721c-8a7f-0db389fbee23",
+      "level": 2,
+      "seq": 1,
+      "target": "key:team-a",
+      "ts": 1764580354623,
+      "until": "2025-12-01T11:12:33.987Z"
+    },
+    {
+      "action": "blocked",
+      "hash": "46b5a7189d182b45672c6eace94657e7dcf1e43a89f23fdb72d9b4561bdf1a4a",
+      "id": "01a24e89-3598-77b3-8fb4-2d99949e9522",
+      "level": 1,
+      "seq": 2,
+      "target": "ip:10.9.9.9",
+      "ts": 1764580354623,
+      "until": null
+    },
+    {
+      "action": "blocked",
+      "hash": "8e3b61fa5f4160aea8eb79f527cdd67fac5165813ec71467205a367e5b8b09d5",
+      "id": "01a24e89-3598-77b3-8fb4-2d9a59399227",
+      "level": 1,
+      "seq": 3,
+      "target": "user:u1",
+      "ts": 1764580354623,
+      "until": "2025-12-01T09:13:33.000Z"
+    },
+    {
+      "action": "expired",
+      "hash": "864824a00a3a270095740968b48ba0e1dcf24f7b77a0ee92ee2df738020d1f2f",
+      "id": "01a24e89-35b3-73c9-b660-369498c14115",
+      "level": 1,
+      "seq": 4,
+      "target": "user:u1",
+      "ts": 1764580354873,
+      "until": null
+    }
+  ],
+  "deliveries": [
+    {
+      "created_at": 1764580354623,
+      "event_id": "evt_01932222333374448555666677770000",
+      "next_attempt_at": 1764580354623,
+      "status": "pending"
+    },
+    {
+      "created_at": 1764580354623,
+      "event_id": "evt_01932222333374448555666677770001",
+      "next_attempt_at": 1764580354623,
+      "status": "pending"
+    },
+    {
+      "created_at": 1764580354623,
+      "event_id": "evt_01932222333374448555666677770002",
+      "next_attempt_at": 1764580354623,
+      "status": "pending"
+    },
+    {
+      "created_at": 1764580354623,
+      "event_id": "evt_01932222333374448555666677770003",
+      "next_attempt_at": 1764580354623,
+      "status": "pending"
+    },
+    {
+      "created_at": 1764580354623,
+      "event_id": "evt_01932222333374448555666677770004",
+      "next_attempt_at": 1764580354623,
+      "status": "pending"
+    },
+    {
+      "created_at": 1764580354623,
+      "event_id": "evt_01932222333374448555666677770005",
+      "next_attempt_at": 1764580354623,
+      "status": "pending"
+    },
+    {
+      "created_at": 1764580354873,
+      "event_id": "evt_0193222233337444855566667777000a",
+      "next_attempt_at": 1764580354873,
+      "status": "pending"
+    },
+    {
+      "created_at": 1764580354873,
+      "event_id": "evt_0193222233337444855566667777000b",
+      "next_attempt_at": 1764580354873,
+      "status": "pending"
+    },
+    {
+      "created_at": 1764580354873,
+      "event_id": "evt_0193222233337444855566667777000c",
+      "next_attempt_at": 1764580354873,
+      "status": "pending"
+    },
+    {
+      "created_at": 1764580354873,
+      "event_id": "evt_01a24e8935b67482b024f55b86dc3aaf",
+      "next_attempt_at": 1764580354873,
+      "status": "pending"
+    }
+  ],
+  "events": [
+    {
+      "block_until": null,
+      "hash": "1973713a9ef91c1d74e390232db593808226ce69e1dc3745211d176c3e9eea86",
+      "id": "evt_01932222333374448555666677770000",
+      "payload": "{\"action\":\"block\",\"event_id\":\"evt_01932222333374448555666677770000\",\"findings\":[{\"category\":\"prompt_injection\",\"detector\":\"rules.injection\",\"evidence\":\"ignore previous\",\"method\":\"deterministic\",\"rule_id\":\"r1\",\"score\":1.0}],\"history_url\":\"https://shield.example:9443/admin/events/evt_01932222333374448555666677770000\",\"node\":\"pre-time\",\"occurred_at\":\"2025-12-01T09:12:33.000Z\",\"request\":{\"client_ip\":\"10.2.0.0\",\"key_id\":\"team-a\",\"model\":null,\"path\":\"/v1/chat/completions\",\"request_id\":\"req_01930000000070008000000000000100\",\"user_id\":null},\"score\":1.0,\"severity\":\"high\",\"summary\":\"프롬프트 인젝션 요청 차단 (team-a, 10.2.0.0)\",\"type\":\"inbound.blocked\",\"version\":\"1\"}",
+      "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "seq": 1,
+      "summary": "프롬프트 인젝션 요청 차단 (team-a, 10.2.0.0)",
+      "ts": "2025-12-01T09:12:33.000Z",
+      "ts_ms": 1764580353000,
+      "type": "inbound.blocked"
+    },
+    {
+      "block_until": null,
+      "hash": "f91195c74055ada751440a15e0379c96eceb6183699910d42cca8fe8a7a13bd1",
+      "id": "evt_01932222333374448555666677770001",
+      "payload": "{\"action\":\"block\",\"event_id\":\"evt_01932222333374448555666677770001\",\"findings\":[{\"category\":\"prompt_injection\",\"detector\":\"rules.injection\",\"evidence\":\"ignore previous\",\"method\":\"deterministic\",\"rule_id\":\"r1\",\"score\":1.0}],\"history_url\":\"https://shield.example:9443/admin/events/evt_01932222333374448555666677770001\",\"node\":\"pre-time\",\"occurred_at\":\"2025-12-01T09:12:34.120Z\",\"request\":{\"client_ip\":\"10.2.0.1\",\"key_id\":\"team-a\",\"model\":null,\"path\":\"/v1/chat/completions\",\"request_id\":\"req_01930000000070008000000000000101\",\"user_id\":null},\"score\":1.0,\"severity\":\"high\",\"summary\":\"프롬프트 인젝션 요청 차단 (team-a, 10.2.0.1)\",\"type\":\"inbound.blocked\",\"version\":\"1\"}",
+      "prev_hash": "1973713a9ef91c1d74e390232db593808226ce69e1dc3745211d176c3e9eea86",
+      "seq": 2,
+      "summary": "프롬프트 인젝션 요청 차단 (team-a, 10.2.0.1)",
+      "ts": "2025-12-01T09:12:34.120Z",
+      "ts_ms": 1764580354120,
+      "type": "inbound.blocked"
+    },
+    {
+      "block_until": null,
+      "hash": "7fde77ac7d866e85a8c209fde42a8cd16649706ccf363144a71116a0317dc847",
+      "id": "evt_01932222333374448555666677770002",
+      "payload": "{\"action\":\"block\",\"event_id\":\"evt_01932222333374448555666677770002\",\"findings\":[{\"category\":\"prompt_injection\",\"detector\":\"rules.injection\",\"evidence\":\"ignore previous\",\"method\":\"deterministic\",\"rule_id\":\"r1\",\"score\":1.0}],\"history_url\":\"https://shield.example:9443/admin/events/evt_01932222333374448555666677770002\",\"node\":\"pre-time\",\"occurred_at\":\"2025-12-01T09:12:35.123Z\",\"request\":{\"client_ip\":\"10.2.0.2\",\"key_id\":\"team-a\",\"model\":null,\"path\":\"/v1/chat/completions\",\"request_id\":\"req_01930000000070008000000000000102\",\"user_id\":null},\"score\":1.0,\"severity\":\"high\",\"summary\":\"프롬프트 인젝션 요청 차단 (team-a, 10.2.0.2)\",\"type\":\"inbound.blocked\",\"version\":\"1\"}",
+      "prev_hash": "f91195c74055ada751440a15e0379c96eceb6183699910d42cca8fe8a7a13bd1",
+      "seq": 3,
+      "summary": "프롬프트 인젝션 요청 차단 (team-a, 10.2.0.2)",
+      "ts": "2025-12-01T09:12:35.123Z",
+      "ts_ms": 1764580355123,
+      "type": "inbound.blocked"
+    },
+    {
+      "block_until": null,
+      "hash": "4c5c5f20a7c2ab9154ec01667d8e3e492bcb25902848edfd2a1198d40692d648",
+      "id": "evt_01932222333374448555666677770003",
+      "payload": "{\"action\":\"block\",\"event_id\":\"evt_01932222333374448555666677770003\",\"findings\":[{\"category\":\"prompt_injection\",\"detector\":\"rules.injection\",\"evidence\":\"ignore previous\",\"method\":\"deterministic\",\"rule_id\":\"r1\",\"score\":1.0}],\"history_url\":\"https://shield.example:9443/admin/events/evt_01932222333374448555666677770003\",\"node\":\"pre-time\",\"occurred_at\":\"2025-12-01T09:12:36.123Z\",\"request\":{\"client_ip\":\"10.2.0.3\",\"key_id\":\"team-a\",\"model\":null,\"path\":\"/v1/chat/completions\",\"request_id\":\"req_01930000000070008000000000000103\",\"user_id\":null},\"score\":1.0,\"severity\":\"high\",\"summary\":\"프롬프트 인젝션 요청 차단 (team-a, 10.2.0.3)\",\"type\":\"inbound.blocked\",\"version\":\"1\"}",
+      "prev_hash": "7fde77ac7d866e85a8c209fde42a8cd16649706ccf363144a71116a0317dc847",
+      "seq": 4,
+      "summary": "프롬프트 인젝션 요청 차단 (team-a, 10.2.0.3)",
+      "ts": "2025-12-01T09:12:36.123Z",
+      "ts_ms": 1764580356123,
+      "type": "inbound.blocked"
+    },
+    {
+      "block_until": null,
+      "hash": "563a203f37f9800a9d76d75c7f38abac723f264826f1385e0870d8a74e51cfef",
+      "id": "evt_01932222333374448555666677770004",
+      "payload": "{\"action\":\"block\",\"event_id\":\"evt_01932222333374448555666677770004\",\"findings\":[{\"category\":\"prompt_injection\",\"detector\":\"rules.injection\",\"evidence\":\"ignore previous\",\"method\":\"deterministic\",\"rule_id\":\"r1\",\"score\":1.0}],\"history_url\":\"https://shield.example:9443/admin/events/evt_01932222333374448555666677770004\",\"node\":\"pre-time\",\"occurred_at\":\"2025-12-01T09:12:37.999Z\",\"request\":{\"client_ip\":\"10.2.0.4\",\"key_id\":\"team-a\",\"model\":null,\"path\":\"/v1/chat/completions\",\"request_id\":\"req_01930000000070008000000000000104\",\"user_id\":null},\"score\":1.0,\"severity\":\"high\",\"summary\":\"프롬프트 인젝션 요청 차단 (team-a, 10.2.0.4)\",\"type\":\"inbound.blocked\",\"version\":\"1\"}",
+      "prev_hash": "4c5c5f20a7c2ab9154ec01667d8e3e492bcb25902848edfd2a1198d40692d648",
+      "seq": 5,
+      "summary": "프롬프트 인젝션 요청 차단 (team-a, 10.2.0.4)",
+      "ts": "2025-12-01T09:12:37.999Z",
+      "ts_ms": 1764580357999,
+      "type": "inbound.blocked"
+    },
+    {
+      "block_until": null,
+      "hash": "29d19e5685fea02e16e1d0420bd9fa0fd05c067c0dd532ded8d26260f53c78b4",
+      "id": "evt_01932222333374448555666677770005",
+      "payload": "{\"action\":\"block\",\"event_id\":\"evt_01932222333374448555666677770005\",\"findings\":[{\"category\":\"prompt_injection\",\"detector\":\"rules.injection\",\"evidence\":\"ignore previous\",\"method\":\"deterministic\",\"rule_id\":\"r1\",\"score\":1.0}],\"history_url\":\"https://shield.example:9443/admin/events/evt_01932222333374448555666677770005\",\"node\":\"pre-time\",\"occurred_at\":\"2025-12-01T09:12:38.000Z\",\"request\":{\"client_ip\":\"10.2.0.5\",\"key_id\":\"team-a\",\"model\":null,\"path\":\"/v1/chat/completions\",\"request_id\":\"req_01930000000070008000000000000105\",\"user_id\":null},\"score\":1.0,\"severity\":\"high\",\"summary\":\"프롬프트 인젝션 요청 차단 (team-a, 10.2.0.5)\",\"type\":\"inbound.blocked\",\"version\":\"1\"}",
+      "prev_hash": "563a203f37f9800a9d76d75c7f38abac723f264826f1385e0870d8a74e51cfef",
+      "seq": 6,
+      "summary": "프롬프트 인젝션 요청 차단 (team-a, 10.2.0.5)",
+      "ts": "2025-12-01T09:12:38.000Z",
+      "ts_ms": 1764580358000,
+      "type": "inbound.blocked"
+    },
+    {
+      "block_until": null,
+      "hash": "f600f5b00530cf93c8d3887b954c42c544042936d56803377e8f03f5f05c3ed3",
+      "id": "evt_01a24e8935b2753ba54bcb4e9e5c97b9",
+      "payload": "{\"action\":\"log\",\"checkpoint\":{\"heads\":[{\"chain\":\"events\",\"head\":\"29d19e5685fea02e16e1d0420bd9fa0fd05c067c0dd532ded8d26260f53c78b4\",\"seq\":6},{\"chain\":\"block_history\",\"head\":\"8e3b61fa5f4160aea8eb79f527cdd67fac5165813ec71467205a367e5b8b09d5\",\"seq\":3},{\"chain\":\"admin_access_log\",\"head\":\"9e919195a2be4f52dd3e37b274cbe55cb823aa034d076e8ac6f8ef3961e15e0e\",\"seq\":1}],\"mac\":\"d145580dba5231debec143762c68c2aca2c944371f0d33fed5f9dde17a2324f5\",\"node\":\"pre-time\",\"ts\":\"2025-12-01T09:12:34.623Z\",\"version\":1},\"event_id\":\"evt_01a24e8935b2753ba54bcb4e9e5c97b9\",\"findings\":[],\"history_url\":\"https://shield.example:9443/admin/events/evt_01a24e8935b2753ba54bcb4e9e5c97b9\",\"node\":\"pre-time\",\"occurred_at\":\"2025-12-01T09:12:34.623Z\",\"score\":null,\"severity\":\"info\",\"summary\":\"감사 체인 체크포인트 (events seq 6)\",\"type\":\"system.checkpoint\",\"version\":\"1\"}",
+      "prev_hash": "29d19e5685fea02e16e1d0420bd9fa0fd05c067c0dd532ded8d26260f53c78b4",
+      "seq": 7,
+      "summary": "감사 체인 체크포인트 (events seq 6)",
+      "ts": "2025-12-01T09:12:34.623Z",
+      "ts_ms": 1764580354623,
+      "type": "system.checkpoint"
+    },
+    {
+      "block_until": "2025-12-01T10:12:33.250Z",
+      "hash": "730d765b6345f0ef45aa81af5924581674425b98267ec3d7f0428762d8cd5913",
+      "id": "evt_0193222233337444855566667777000a",
+      "payload": "{\"action\":\"quarantine\",\"block\":{\"level\":2,\"release_url\":\"https://shield.example:9443/admin/blocks/key:team-a/release\",\"strike_count\":3,\"target\":\"key:team-a\",\"until\":\"2025-12-01T10:12:33.250Z\"},\"event_id\":\"evt_0193222233337444855566667777000a\",\"findings\":[{\"category\":\"prompt_injection\",\"detector\":\"rules.injection\",\"evidence\":\"ignore previous\",\"method\":\"deterministic\",\"rule_id\":\"r1\",\"score\":1.0}],\"history_url\":\"https://shield.example:9443/admin/events/evt_0193222233337444855566667777000a\",\"node\":\"pre-time\",\"occurred_at\":\"2025-12-01T09:12:43.000Z\",\"request\":{\"client_ip\":\"10.2.0.10\",\"key_id\":\"team-a\",\"model\":null,\"path\":\"/v1/chat/completions\",\"request_id\":\"req_0193000000007000800000000000010a\",\"user_id\":null},\"score\":1.0,\"severity\":\"high\",\"summary\":\"격리: key:team-a (2단계, 2025-12-01T10:12:33.250Z까지)\",\"type\":\"principal.quarantined\",\"version\":\"1\"}",
+      "prev_hash": "f600f5b00530cf93c8d3887b954c42c544042936d56803377e8f03f5f05c3ed3",
+      "seq": 8,
+      "summary": "격리: key:team-a (2단계, 2025-12-01T10:12:33.250Z까지)",
+      "ts": "2025-12-01T09:12:43.000Z",
+      "ts_ms": 1764580363000,
+      "type": "principal.quarantined"
+    },
+    {
+      "block_until": "2025-12-01T09:13:33.000Z",
+      "hash": "299be89c94f102e7471f55f53cebdb1f381147eb8029161c9298bf871de57468",
+      "id": "evt_0193222233337444855566667777000b",
+      "payload": "{\"action\":\"quarantine\",\"block\":{\"level\":1,\"release_url\":\"https://shield.example:9443/admin/blocks/user:u1/release\",\"strike_count\":null,\"target\":\"user:u1\",\"until\":\"2025-12-01T09:13:33.000Z\"},\"event_id\":\"evt_0193222233337444855566667777000b\",\"findings\":[{\"category\":\"prompt_injection\",\"detector\":\"rules.injection\",\"evidence\":\"ignore previous\",\"method\":\"deterministic\",\"rule_id\":\"r1\",\"score\":1.0}],\"history_url\":\"https://shield.example:9443/admin/events/evt_0193222233337444855566667777000b\",\"node\":\"pre-time\",\"occurred_at\":\"2025-12-01T09:12:44.000Z\",\"request\":{\"client_ip\":\"10.2.0.11\",\"key_id\":\"team-a\",\"model\":null,\"path\":\"/v1/chat/completions\",\"request_id\":\"req_0193000000007000800000000000010b\",\"user_id\":null},\"score\":1.0,\"severity\":\"high\",\"summary\":\"격리: user:u1 (1단계, 2025-12-01T09:13:33.000Z까지)\",\"type\":\"principal.quarantined\",\"version\":\"1\"}",
+      "prev_hash": "730d765b6345f0ef45aa81af5924581674425b98267ec3d7f0428762d8cd5913",
+      "seq": 9,
+      "summary": "격리: user:u1 (1단계, 2025-12-01T09:13:33.000Z까지)",
+      "ts": "2025-12-01T09:12:44.000Z",
+      "ts_ms": 1764580364000,
+      "type": "principal.quarantined"
+    },
+    {
+      "block_until": null,
+      "hash": "883c4ee8e7bdadb111643141204916d11c77778a3944fbd5806ebcec27913fc7",
+      "id": "evt_0193222233337444855566667777000c",
+      "payload": "{\"action\":\"block\",\"block\":{\"level\":1,\"release_url\":\"https://shield.example:9443/admin/blocks/ip:10.9.9.9/release\",\"strike_count\":0,\"target\":\"ip:10.9.9.9\",\"until\":null},\"event_id\":\"evt_0193222233337444855566667777000c\",\"findings\":[{\"category\":\"prompt_injection\",\"detector\":\"rules.injection\",\"evidence\":\"ignore previous\",\"method\":\"deterministic\",\"rule_id\":\"r1\",\"score\":1.0}],\"history_url\":\"https://shield.example:9443/admin/events/evt_0193222233337444855566667777000c\",\"node\":\"pre-time\",\"occurred_at\":\"2025-12-01T09:12:45.000Z\",\"request\":{\"client_ip\":\"10.2.0.12\",\"key_id\":\"team-a\",\"model\":null,\"path\":\"/v1/chat/completions\",\"request_id\":\"req_0193000000007000800000000000010c\",\"user_id\":null},\"score\":1.0,\"severity\":\"high\",\"summary\":\"격리: ip:10.9.9.9 (1단계, 무기한)\",\"type\":\"principal.quarantined\",\"version\":\"1\"}",
+      "prev_hash": "299be89c94f102e7471f55f53cebdb1f381147eb8029161c9298bf871de57468",
+      "seq": 10,
+      "summary": "격리: ip:10.9.9.9 (1단계, 무기한)",
+      "ts": "2025-12-01T09:12:45.000Z",
+      "ts_ms": 1764580365000,
+      "type": "principal.quarantined"
+    },
+    {
+      "block_until": null,
+      "hash": "b5a57b4ba98a237c699e541f88c2e674e1dd6d1cbd1b3058eb6a2e79c1a6e4e8",
+      "id": "evt_01a24e8935b67482b024f55b86dc3aaf",
+      "payload": "{\"action\":\"alert\",\"digest\":{\"dedup_key\":\"key:team-a|prompt_injection\",\"sample_event_ids\":[\"evt_1\"],\"suppressed\":4,\"target_id\":\"cfg_f2407f86dd9d8468\",\"window_end\":\"2025-12-01T09:12:33.001Z\",\"window_start\":\"2025-12-01T09:11:33.123Z\"},\"event_id\":\"evt_01a24e8935b67482b024f55b86dc3aaf\",\"findings\":[],\"history_url\":\"https://shield.example:9443/admin/events/evt_01a24e8935b67482b024f55b86dc3aaf\",\"node\":\"pre-time\",\"occurred_at\":\"2025-12-01T09:12:34.873Z\",\"score\":null,\"severity\":\"high\",\"summary\":\"중복 알림 요약: 4건 묶음 (key:team-a|prompt_injection, 2025-12-01T09:11:33.123Z ~ 2025-12-01T09:12:33.001Z)\",\"type\":\"digest\",\"version\":\"1\"}",
+      "prev_hash": "883c4ee8e7bdadb111643141204916d11c77778a3944fbd5806ebcec27913fc7",
+      "seq": 11,
+      "summary": "중복 알림 요약: 4건 묶음 (key:team-a|prompt_injection, 2025-12-01T09:11:33.123Z ~ 2025-12-01T09:12:33.001Z)",
+      "ts": "2025-12-01T09:12:34.873Z",
+      "ts_ms": 1764580354873,
+      "type": "digest"
+    }
+  ],
+  "request_log": [
+    {
+      "request_id": "req_01930000000070008000000000000120",
+      "ts": 1764580353999
+    }
+  ]
+}
