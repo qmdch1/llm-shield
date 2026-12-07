@@ -80,7 +80,7 @@ fn event_sev(i: usize, sev: Severity, clock: &ManualClock) -> SecurityEvent {
         "special_token_injection",
         Category::SpecialTokenInjection,
     )
-    .with_evidence(&"x".repeat(180))]);
+    .with_evidence("x".repeat(180))]);
     ev.ts = shield_history::clock::from_ms(shield_history::clock::to_ms(clock.now()));
     ev
 }

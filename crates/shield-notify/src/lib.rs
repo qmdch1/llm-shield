@@ -89,24 +89,32 @@ impl UrlPolicy {
     /// Policy from the environment (until the config schema carries it):
     /// `SHIELD_NOTIFY_ALLOW_HTTP=1` and `SHIELD_NOTIFY_ALLOWED_NETS=10.0.0.0/8,fd00::/8`.
     pub fn from_env() -> Result<Self, String> {
+        let (policy, invalid) = Self::from_env_lenient();
+        match invalid.into_iter().next() {
+            Some(e) => Err(e),
+            None => Ok(policy),
+        }
+    }
+
+    /// [`Self::from_env`] that skips invalid `SHIELD_NOTIFY_ALLOWED_NETS`
+    /// entries and returns one message per skipped entry (the running proxy
+    /// must not stop over a typo there; the affected target is refused and
+    /// reported instead).
+    pub fn from_env_lenient() -> (Self, Vec<String>) {
         let allow_http = std::env::var("SHIELD_NOTIFY_ALLOW_HTTP")
             .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
             .unwrap_or(false);
-        let mut allowed_nets = Vec::new();
-        if let Ok(v) = std::env::var("SHIELD_NOTIFY_ALLOWED_NETS") {
-            for part in v.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-                let net = part
-                    .parse::<IpNet>()
-                    .or_else(|_| part.parse::<IpAddr>().map(IpNet::from))
-                    .map_err(|_| format!("SHIELD_NOTIFY_ALLOWED_NETS: invalid network {part:?}"))?;
-                allowed_nets.push(net);
-            }
-        }
-        Ok(Self {
-            allow_http,
-            allowed_nets,
-            allow_any_ip: false,
-        })
+        let (allowed_nets, invalid) = std::env::var("SHIELD_NOTIFY_ALLOWED_NETS")
+            .map(|v| parse_allowed_nets(&v))
+            .unwrap_or_default();
+        (
+            Self {
+                allow_http,
+                allowed_nets,
+                allow_any_ip: false,
+            },
+            invalid,
+        )
     }
 
     /// Adds `notify.allowed_nets` from the (trusted) config file. Entries
@@ -140,6 +148,25 @@ impl UrlPolicy {
             || self.allowed_nets.iter().any(|n| n.contains(&ip))
             || !is_internal_ip(ip)
     }
+}
+
+/// Parses a comma-separated network list (`SHIELD_NOTIFY_ALLOWED_NETS`):
+/// valid entries and one message per invalid one.
+fn parse_allowed_nets(v: &str) -> (Vec<IpNet>, Vec<String>) {
+    let mut nets = Vec::new();
+    let mut invalid = Vec::new();
+    for part in v.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        match part
+            .parse::<IpNet>()
+            .or_else(|_| part.parse::<IpAddr>().map(IpNet::from))
+        {
+            Ok(n) => nets.push(n),
+            Err(_) => invalid.push(format!(
+                "SHIELD_NOTIFY_ALLOWED_NETS: invalid network {part:?} (ignored)"
+            )),
+        }
+    }
+    (nets, invalid)
 }
 
 /// Why a `notify.allowed_nets` entry is refused, if it is.
@@ -759,7 +786,9 @@ struct DbBackoff {
 struct Inner {
     store: HistoryStore,
     history: Arc<HistorySink>,
-    client: reqwest::Client,
+    /// `None` when the HTTP client could not be built (the worker is then
+    /// not started and nothing is sent).
+    client: Option<reqwest::Client>,
     node: String,
     dedup_window: chrono::Duration,
     opts: NotifyOptions,
@@ -861,14 +890,32 @@ impl Notifier {
     pub fn new(
         cfg: &NotifyConfig,
         history: Arc<HistorySink>,
-        mut opts: NotifyOptions,
+        opts: NotifyOptions,
     ) -> Result<Self, HistoryError> {
+        let (n, client_err) = Self::build(cfg, history, opts);
+        match client_err {
+            Some(e) => Err(HistoryError::Internal(e)),
+            None => Ok(n),
+        }
+    }
+
+    /// Like [`Self::new`] but never fails: a client that cannot be built
+    /// is returned as the error message next to a notifier that sends
+    /// nothing.
+    fn build(
+        cfg: &NotifyConfig,
+        history: Arc<HistorySink>,
+        mut opts: NotifyOptions,
+    ) -> (Self, Option<String>) {
         let (policy, refused) = opts.url_policy.clone().with_config_nets(&cfg.allowed_nets);
         for msg in refused {
             history.report_degraded("notify_allowed_nets", &msg, Severity::High);
         }
         opts.url_policy = policy;
-        let client = build_client(&opts).map_err(HistoryError::Config)?;
+        let (client, client_err) = match build_client(&opts) {
+            Ok(c) => (Some(c), None),
+            Err(e) => (None, Some(e)),
+        };
         let formats = cfg
             .targets
             .iter()
@@ -882,7 +929,7 @@ impl Notifier {
         });
         let dedup_window =
             chrono::Duration::seconds(cfg.dedup_window_s.min(i64::MAX as u64) as i64);
-        Ok(Self {
+        let n = Self {
             inner: Arc::new(Inner {
                 store: history.store().clone(),
                 history,
@@ -904,7 +951,8 @@ impl Notifier {
                 stats: Mutex::new(NotifyStats::default()),
                 log_throttle: LogThrottle::new(Duration::from_secs(30)),
             }),
-        })
+        };
+        (n, client_err)
     }
 
     pub fn url_policy(&self) -> &UrlPolicy {
@@ -1489,8 +1537,11 @@ impl Notifier {
             .get(url)
             .copied()
             .unwrap_or_else(|| NotifyFormat::for_url(url));
+        let Some(client) = &self.inner.client else {
+            return Err("webhook HTTP client unavailable (see the notify degraded state)".into());
+        };
         post_event(
-            &self.inner.client,
+            client,
             &self.inner.opts.url_policy,
             url,
             secret,
@@ -1602,7 +1653,8 @@ pub struct NotifyHandle {
     notifier: Notifier,
     stop: tokio::sync::watch::Sender<bool>,
     supervisor_stop: tokio::sync::watch::Sender<bool>,
-    task: JoinHandle<()>,
+    /// `None` when the worker could not be started (degraded).
+    task: Option<JoinHandle<()>>,
 }
 
 impl NotifyHandle {
@@ -1610,9 +1662,16 @@ impl NotifyHandle {
         &self.notifier
     }
 
+    /// False when the worker could not be started (nothing is sent).
+    pub fn is_running(&self) -> bool {
+        self.task.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
     pub async fn shutdown(self) {
         let _ = self.stop.send(true);
-        let mut task = self.task;
+        let Some(mut task) = self.task else {
+            return;
+        };
         if tokio::time::timeout(Duration::from_secs(4), &mut task)
             .await
             .is_err()
@@ -1624,11 +1683,21 @@ impl NotifyHandle {
 }
 
 /// Syncs `notify.targets` from config into the DB and spawns the delivery worker.
+///
+/// Returns `Ok` for every runtime problem (history database unavailable or
+/// degraded, targets refused by the SSRF policy or not resolving, invalid
+/// `SHIELD_NOTIFY_ALLOWED_NETS` entries, HTTP client failure): each is
+/// logged once, raised as `system.degraded` and shown in the admin status,
+/// and the handle works (possibly without a running worker). The `Result`
+/// is kept for API compatibility.
 pub async fn spawn(
     cfg: &NotifyConfig,
     history: Arc<HistorySink>,
 ) -> Result<NotifyHandle, HistoryError> {
-    let url_policy = UrlPolicy::from_env().map_err(HistoryError::Config)?;
+    let (url_policy, invalid) = UrlPolicy::from_env_lenient();
+    for msg in invalid {
+        history.report_degraded("notify_allowed_nets_env", &msg, Severity::High);
+    }
     spawn_with(
         cfg,
         history,
@@ -1662,7 +1731,7 @@ pub async fn spawn_with(
             Severity::High,
         );
     }
-    let notifier = Notifier::new(cfg, history.clone(), opts)?;
+    let (notifier, client_err) = Notifier::build(cfg, history.clone(), opts);
     // Config targets get the same SSRF policy as runtime-added ones. A name
     // that does not resolve yet is only a warning (send-time checks still
     // apply); one that resolves to a refused address disables the target.
@@ -1704,14 +1773,27 @@ pub async fn spawn_with(
     history.targets_ready();
     let (stop, rx) = tokio::sync::watch::channel(false);
     let (supervisor_stop, supervisor_rx) = tokio::sync::watch::channel(false);
-    let task = {
-        let n = notifier.clone();
-        shield_history::supervise(
-            "notify_worker",
-            history.health().clone(),
-            supervisor_rx,
-            move || n.clone().run(rx.clone()),
-        )
+    let task = match client_err {
+        Some(e) => {
+            history.report_degraded(
+                "notify",
+                &format!(
+                    "webhook HTTP client cannot be created ({e}); no notifications are sent, \
+                     deliveries stay queued for the next start"
+                ),
+                Severity::High,
+            );
+            None
+        }
+        None => {
+            let n = notifier.clone();
+            Some(shield_history::supervise(
+                "notify_worker",
+                history.health().clone(),
+                supervisor_rx,
+                move || n.clone().run(rx.clone()),
+            ))
+        }
     };
     Ok(NotifyHandle {
         notifier,
@@ -1788,6 +1870,34 @@ mod tests {
     fn cap_does_not_cut_entities() {
         let s = format!("{}&amp;", "a".repeat(9));
         assert_eq!(cap_chars(&s, 11), format!("{}…", "a".repeat(9)));
+    }
+
+    #[test]
+    fn allowed_nets_parsing_is_lenient_and_config_nets_are_checked() {
+        let (nets, bad) = parse_allowed_nets("10.0.0.0/8, nonsense ,fd12::/16,192.0.2.7");
+        assert_eq!(nets.len(), 3);
+        assert_eq!(bad.len(), 1);
+        assert!(bad[0].contains("nonsense"));
+        let cfg_nets: Vec<IpNet> = [
+            "10.0.0.0/8",
+            "127.0.0.1/32",
+            "0.0.0.0/0",
+            "169.254.0.0/16",
+            "127.0.0.0/7",
+            "::/0",
+            "fd00::/8",
+            "::1/128",
+        ]
+        .iter()
+        .map(|n| n.parse().unwrap())
+        .collect();
+        let (p, refused) = UrlPolicy::default().with_config_nets(&cfg_nets);
+        let allowed: Vec<String> = p.allowed_nets.iter().map(|n| n.to_string()).collect();
+        assert_eq!(allowed, vec!["10.0.0.0/8", "127.0.0.1/32", "::1/128"]);
+        assert_eq!(refused.len(), 5, "{refused:?}");
+        assert!(p.ip_allowed("10.1.2.3".parse().unwrap()));
+        assert!(!p.ip_allowed("169.254.169.254".parse().unwrap()));
+        assert!(!p.ip_allowed("172.16.0.1".parse().unwrap()));
     }
 
     #[test]
