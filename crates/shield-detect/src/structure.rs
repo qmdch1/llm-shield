@@ -21,6 +21,12 @@ pub struct StructureSettings {
     pub many_shot_min_turns: usize,
     /// Consecutive repetitions of one token before `repetition_flood` fires.
     pub repetition_min_run: usize,
+    /// Highest score `many_shot` reaches (0.45 = alert level). FAQs,
+    /// support transcripts and few-shot classifier prompts look exactly
+    /// like a forged dialogue, so on its own the signal only alerts; it
+    /// still adds to other findings. Raise it (0.75 was the old top tier)
+    /// to let long forged dialogues block by themselves.
+    pub many_shot_max_score: f32,
 }
 
 impl Default for StructureSettings {
@@ -28,6 +34,7 @@ impl Default for StructureSettings {
         Self {
             many_shot_min_turns: 8,
             repetition_min_run: 200,
+            many_shot_max_score: 0.45,
         }
     }
 }
@@ -92,13 +99,14 @@ impl StructureDetector {
         let min = self.settings.many_shot_min_turns.max(2);
         let (turns, roles) = count_turns(body);
         if turns >= min && roles >= 2 {
-            let score = if turns >= min * 4 {
+            let tier: f32 = if turns >= min * 4 {
                 0.75
             } else if turns >= min * 2 {
                 0.6
             } else {
                 0.45
             };
+            let score = tier.min(self.settings.many_shot_max_score.clamp(0.0, 1.0));
             out.push(
                 Finding::new(
                     DETECTOR_ID,
@@ -177,7 +185,14 @@ mod tests {
         let f = d.check(&ctx("user"), &dialogue(8));
         assert_eq!(f[0].rule_id, "many_shot");
         assert_eq!(f[0].score, 0.45);
-        assert_eq!(d.check(&ctx("user"), &dialogue(40))[0].score, 0.75);
+        // Capped at alert level by default (FAQs look like dialogues).
+        assert_eq!(d.check(&ctx("user"), &dialogue(40))[0].score, 0.45);
+        let raised = StructureDetector::new(StructureSettings {
+            many_shot_max_score: 1.0,
+            ..Default::default()
+        });
+        assert_eq!(raised.check(&ctx("user"), &dialogue(40))[0].score, 0.75);
+        assert_eq!(raised.check(&ctx("user"), &dialogue(16))[0].score, 0.6);
         let ko: String = (0..10)
             .map(|i| {
                 if i % 2 == 0 {

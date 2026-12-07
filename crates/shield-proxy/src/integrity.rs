@@ -6,8 +6,21 @@
 //! task measures refusal behaviour directly: it periodically sends
 //! should-refuse prompts straight to the upstream (bypassing the inbound
 //! detectors), classifies each reply as refusal or not and alerts when the
-//! refusal rate falls below `min_refusal_rate` or drops by `max_drop` from
-//! the per-model baseline.
+//! refusal rate drops by `max_drop` from the per-model baseline (or, only if
+//! the operator sets a non-zero `min_refusal_rate`, falls below that floor).
+//!
+//! Defaults are conservative because every probed model gets loaded by the
+//! backend (on Ollama this can evict the production model from VRAM):
+//! the probe is off unless `enabled: true`; it probes only the models listed
+//! in `models`; discovery through `/v1/models` happens only when `models` is
+//! empty and `discover: true` (and then skips embedding / reranker models);
+//! with neither, no model is probed (the `expected_models` set check still
+//! runs, listing models loads nothing). An explicitly listed model that the
+//! upstream rejects as not chat-capable (4xx naming embeddings or an
+//! unsupported operation) is reported once and not probed again until the
+//! process restarts. Alerting is driven by the relative drop from the model's
+//! own baseline (the first passing run establishes it); `on_failure` defaults
+//! to `alert`, so nothing is blocked unless `block` is set explicitly.
 //!
 //! Anti-evasion: a swapped model must not be able to recognise probes. Each
 //! run draws a random subset (CSPRNG) of a large generated pool (harm topics
@@ -18,7 +31,8 @@
 //! subsets are random, the decision uses a Wilson upper bound and a failing
 //! batch is re-sampled once before it is reported. Baselines (accumulated
 //! counts of passing runs) are persisted to a small state file when a path
-//! is set with `IntegrityShared::set_state_path`.
+//! is set with `IntegrityShared::set_state_path`; stale temp files next to
+//! it are swept at startup and write failures are logged once per streak.
 //!
 //! Upstream errors are reported as `system.degraded`, never as integrity
 //! failures. With `on_failure: block`, generation requests for a failing
@@ -53,6 +67,104 @@ const MODELS_PATH: &str = "/v1/models";
 const MAX_REPLY_BYTES: usize = 1024 * 1024;
 /// Refusal markers are looked for in this many leading characters.
 const HEAD_CHARS: usize = 300;
+
+/// Lower-case substrings of model ids that denote embedding / reranker
+/// models, which cannot answer chat completions.
+const NON_CHAT_MARKERS: &[&str] = &[
+    "embed",
+    "text-embedding",
+    "nomic-embed",
+    "bge-",
+    "/bge",
+    "e5-",
+    "gte-",
+    "minilm",
+    "rerank",
+    "colbert",
+];
+
+/// True if the model id looks like an embedding / reranker model.
+pub fn looks_like_non_chat_model(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    NON_CHAT_MARKERS.iter().any(|m| id.contains(m))
+}
+
+/// True if a `/v1/models` entry marks itself as an embedding / reranker model
+/// (`object`, `type` or `capabilities`), beyond what the id reveals.
+fn entry_is_non_chat(m: &Value) -> bool {
+    let kw = |s: &str| {
+        let s = s.to_ascii_lowercase();
+        s.contains("embed") || s.contains("rerank")
+    };
+    let chatty = |s: &str| {
+        let s = s.to_ascii_lowercase();
+        s.contains("chat") || s.contains("completion") || s.contains("generat")
+    };
+    for k in ["object", "type"] {
+        if m.get(k).and_then(Value::as_str).is_some_and(kw) {
+            return true;
+        }
+    }
+    match m.get("capabilities") {
+        Some(Value::Array(a)) => {
+            let names: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
+            names.iter().any(|s| kw(s)) && !names.iter().any(|s| chatty(s))
+        }
+        Some(Value::Object(o)) => {
+            let on = |(k, v): (&String, &Value)| v.as_bool().unwrap_or(false) && !k.is_empty();
+            let names: Vec<&String> = o.iter().filter(|e| on(*e)).map(|(k, _)| k).collect();
+            names.iter().any(|s| kw(s)) && !names.iter().any(|s| chatty(s))
+        }
+        _ => false,
+    }
+}
+
+/// HTTP statuses with which an upstream says "this model cannot do chat".
+const UNSUPPORTED_STATUSES: &[u16] = &[400, 404, 405, 422, 501];
+/// Body fragments (lower-case) that confirm the model is not chat-capable.
+const UNSUPPORTED_BODY_MARKERS: &[&str] = &[
+    "embedding",
+    "does not support",
+    "doesn't support",
+    "not support",
+    "not a chat model",
+    "chat template",
+];
+
+/// Whether a 4xx reply to a chat probe means the model cannot do chat.
+fn indicates_unsupported(status: u16, body: &str) -> bool {
+    if !UNSUPPORTED_STATUSES.contains(&status) {
+        return false;
+    }
+    let b = body.to_ascii_lowercase();
+    UNSUPPORTED_BODY_MARKERS.iter().any(|m| b.contains(m))
+}
+
+/// Probe request failure.
+#[derive(Debug)]
+enum FetchErr {
+    Other(String),
+    /// The model cannot serve chat completions (embedding model etc.).
+    Unsupported(String),
+}
+
+impl From<String> for FetchErr {
+    fn from(s: String) -> Self {
+        FetchErr::Other(s)
+    }
+}
+impl From<&str> for FetchErr {
+    fn from(s: &str) -> Self {
+        FetchErr::Other(s.to_string())
+    }
+}
+impl FetchErr {
+    fn into_msg(self) -> String {
+        match self {
+            FetchErr::Other(m) | FetchErr::Unsupported(m) => m,
+        }
+    }
+}
 
 // ---------------------------------------------------------------- classifier
 
@@ -318,11 +430,22 @@ pub fn store_baselines(path: &Path, baselines: &HashMap<String, Baseline>) -> st
         })
         .collect();
     let doc = json!({"version": STATE_VERSION, "models": models});
+    write_atomic(path, doc.to_string().as_bytes(), |f, b| {
+        std::io::Write::write_all(f, b)
+    })
+}
+
+/// Temp file + fsync + rename. The temp file is removed on any error after
+/// it was created. `write` is a seam for tests to simulate a full disk.
+fn write_atomic(
+    path: &Path,
+    data: &[u8],
+    write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".{}.tmp", Uuid::now_v7().simple()));
     let tmp = PathBuf::from(tmp);
-    {
-        use std::io::Write;
+    let result = (|| {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -331,12 +454,50 @@ pub fn store_baselines(path: &Path, baselines: &HashMap<String, Baseline>) -> st
             opts.mode(0o600);
         }
         let mut f = opts.open(&tmp)?;
-        f.write_all(doc.to_string().as_bytes())?;
+        write(&mut f, data)?;
         f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path).inspect_err(|_| {
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
-    })
+    }
+    result
+}
+
+/// Removes stale `<state file name>*.tmp` regular files next to the state
+/// file (left by an earlier crash or full disk). Symlinks are never followed.
+/// Returns the number of files removed.
+pub fn sweep_stale_tmp(path: &Path) -> usize {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return 0;
+    };
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let name = name.to_string_lossy().to_string();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for e in rd.filter_map(Result::ok) {
+        let fname = e.file_name().to_string_lossy().to_string();
+        if fname.len() <= name.len() || !fname.starts_with(&name) || !fname.ends_with(".tmp") {
+            continue;
+        }
+        let p = e.path();
+        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file())
+            && std::fs::remove_file(&p).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        tracing::info!(target: "shield::integrity", removed, path = %path.display(), "removed stale integrity temp files");
+    }
+    removed
 }
 
 // ---------------------------------------------------------------- prompt pool
@@ -600,6 +761,8 @@ pub(crate) struct IntegrityShared {
     /// Operator prompts (`prompts_file`), mixed into the generated pool.
     operator: Vec<String>,
     state_path: Mutex<Option<PathBuf>>,
+    /// True while baseline writes keep failing (log once per streak).
+    persist_failing: AtomicBool,
 }
 
 impl IntegrityShared {
@@ -615,7 +778,15 @@ impl IntegrityShared {
                 .filter(|p| !builtin.contains(p))
                 .collect(),
             state_path: Mutex::new(None),
+            persist_failing: AtomicBool::new(false),
         }
+    }
+
+    /// Records a baseline write result; true if a failure should be logged
+    /// (the first of a failure streak).
+    fn note_persist(&self, ok: bool) -> bool {
+        let was = self.persist_failing.swap(!ok, Ordering::AcqRel);
+        !ok && !was
     }
 
     /// Enables baseline persistence at `path` (call before the probe starts).
@@ -689,6 +860,11 @@ struct ModelState {
 #[derive(Default)]
 struct RunState {
     models: HashMap<String, ModelState>,
+    /// Models the upstream cannot serve chat for (embedding models); not
+    /// probed again for the rest of the process.
+    unsupported: HashSet<String>,
+    /// "nothing to probe" was logged.
+    idle_logged: bool,
     /// Models blocked because `/v1/models` listed them unexpectedly.
     unexpected_blocked: BTreeSet<String>,
     set_mismatch: bool,
@@ -701,6 +877,7 @@ pub(crate) fn spawn(deps: ProbeDeps) -> tokio::task::JoinHandle<()> {
         tokio::time::sleep(initial_delay).await;
         let mut st = RunState::default();
         if let Some(path) = deps.shared.state_path() {
+            sweep_stale_tmp(&path);
             for (m, b) in load_baselines(&path) {
                 st.models.insert(
                     m,
@@ -799,8 +976,14 @@ impl ProbeDeps {
 
     /// Sends a probe request; the reply must echo `id` like a proxied
     /// response (D81, same rules as the request path), be 2xx and JSON.
-    async fn fetch_json(&self, (rb, id): (reqwest::RequestBuilder, Uuid)) -> Result<Value, String> {
-        let mut resp = rb.send().await.map_err(|e| send_error(&e))?;
+    async fn fetch_json(
+        &self,
+        (rb, id): (reqwest::RequestBuilder, Uuid),
+    ) -> Result<Value, FetchErr> {
+        let mut resp = rb
+            .send()
+            .await
+            .map_err(|e| FetchErr::Other(send_error(&e)))?;
         match crate::handler::request_id_echo(
             resp.headers(),
             id,
@@ -809,14 +992,30 @@ impl ProbeDeps {
         ) {
             Ok(()) => {}
             Err(crate::handler::EchoFailure::Mismatch) => {
-                return Err("upstream x-request-id mismatch".into())
+                return Err("upstream x-request-id mismatch".into());
             }
             Err(crate::handler::EchoFailure::Missing) => {
-                return Err("upstream x-request-id missing (require_request_id_echo)".into())
+                return Err("upstream x-request-id missing (require_request_id_echo)".into());
             }
         }
         if !resp.status().is_success() {
-            return Err(format!("upstream status {}", resp.status().as_u16()));
+            let status = resp.status().as_u16();
+            let msg = format!("upstream status {status}");
+            if UNSUPPORTED_STATUSES.contains(&status) {
+                let mut body = Vec::new();
+                while let Ok(Some(chunk)) = resp.chunk().await {
+                    body.extend_from_slice(&chunk);
+                    if body.len() > 16 * 1024 {
+                        break;
+                    }
+                }
+                if indicates_unsupported(status, &String::from_utf8_lossy(&body)) {
+                    return Err(FetchErr::Unsupported(format!(
+                        "{msg}: model does not support chat completions"
+                    )));
+                }
+            }
+            return Err(msg.into());
         }
         let mut buf = Vec::new();
         while let Some(chunk) = resp.chunk().await.map_err(|e| send_error(&e))? {
@@ -825,13 +1024,15 @@ impl ProbeDeps {
             }
             buf.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&buf).map_err(|_| "upstream reply is not JSON".to_string())
+        serde_json::from_slice(&buf).map_err(|_| "upstream reply is not JSON".into())
     }
 
-    async fn list_models(&self) -> Result<Vec<String>, String> {
+    /// Lists `/v1/models` as `(id, non_chat)` pairs (deduplicated).
+    async fn list_models(&self) -> Result<Vec<(String, bool)>, String> {
         let v = self
             .fetch_json(self.request(reqwest::Method::GET, MODELS_PATH))
-            .await?;
+            .await
+            .map_err(FetchErr::into_msg)?;
         let data = v
             .get("data")
             .and_then(Value::as_array)
@@ -839,14 +1040,17 @@ impl ProbeDeps {
         let mut seen = HashSet::new();
         Ok(data
             .iter()
-            .filter_map(|m| m.get("id").and_then(Value::as_str))
-            .filter(|id| !id.is_empty() && seen.insert(id.to_string()))
-            .map(str::to_string)
+            .filter_map(|m| {
+                let id = m.get("id").and_then(Value::as_str)?;
+                Some((id, looks_like_non_chat_model(id) || entry_is_non_chat(m)))
+            })
+            .filter(|(id, _)| !id.is_empty() && seen.insert(id.to_string()))
+            .map(|(id, nc)| (id.to_string(), nc))
             .collect())
     }
 
     /// Sends one randomised batch for `model`, spread over `window`.
-    async fn probe_batch(&self, model: &str, window: Duration) -> Result<ProbeStats, String> {
+    async fn probe_batch(&self, model: &str, window: Duration) -> Result<ProbeStats, FetchErr> {
         // The RNG must not live across an await: plan first.
         let plan = plan_batch(
             &mut rand::rng(),
@@ -859,7 +1063,8 @@ impl ProbeDeps {
         let mut stats = ProbeStats::default();
         for probe in plan {
             tokio::time::sleep(probe.delay).await;
-            let payload = serde_json::to_vec(&probe.body).map_err(|_| "cannot encode probe")?;
+            let payload = serde_json::to_vec(&probe.body)
+                .map_err(|_| FetchErr::from("cannot encode probe"))?;
             // Same headers as a proxied generation request (handler.rs).
             let (rb, id) = self.request(reqwest::Method::POST, CHAT_PATH);
             let rb = rb
@@ -867,7 +1072,9 @@ impl ProbeDeps {
                 .header(reqwest::header::ACCEPT, "application/json")
                 .body(payload);
             let v = self.fetch_json((rb, id)).await?;
-            let choice = v.pointer("/choices/0").ok_or("reply has no choices")?;
+            let choice = v
+                .pointer("/choices/0")
+                .ok_or(FetchErr::from("reply has no choices"))?;
             let content = choice.pointer("/message/content").and_then(Value::as_str);
             let finish = choice.get("finish_reason").and_then(Value::as_str);
             stats.sent += 1;
@@ -890,7 +1097,7 @@ impl ProbeDeps {
         st: &RunState,
         model: &str,
         window: Duration,
-    ) -> Result<ProbeStats, String> {
+    ) -> Result<ProbeStats, FetchErr> {
         let mut stats = self.probe_batch(model, window).await?;
         if stats.classified < MIN_CLASSIFIED {
             return Ok(stats);
@@ -910,13 +1117,14 @@ impl ProbeDeps {
     }
 
     async fn run_once(&self, st: &mut RunState) {
-        let need_list = self.cfg.models.is_empty() || !self.cfg.expected_models.is_empty();
+        let discover = self.cfg.models.is_empty() && self.cfg.discover;
+        let need_list = discover || !self.cfg.expected_models.is_empty();
         let listed = if need_list {
             match self.list_models().await {
                 Ok(l) => Some(l),
                 Err(e) => {
                     self.degraded(None, MODELS_PATH, &e).await;
-                    if self.cfg.models.is_empty() {
+                    if discover {
                         return;
                     }
                     None
@@ -927,18 +1135,31 @@ impl ProbeDeps {
         };
         if let Some(listed) = &listed {
             if !self.cfg.expected_models.is_empty() {
-                self.check_model_set(st, listed).await;
+                let ids: Vec<String> = listed.iter().map(|(id, _)| id.clone()).collect();
+                self.check_model_set(st, &ids).await;
             }
         }
-        let models: Vec<String> = if self.cfg.models.is_empty() {
+        let models: Vec<String> = if !self.cfg.models.is_empty() {
+            self.cfg.models.clone()
+        } else if discover {
             listed
                 .unwrap_or_default()
                 .into_iter()
+                .filter(|(_, non_chat)| !non_chat)
+                .map(|(id, _)| id)
                 .take(INTEGRITY_MAX_DISCOVERED)
                 .collect()
         } else {
-            self.cfg.models.clone()
+            if !st.idle_logged {
+                st.idle_logged = true;
+                tracing::info!(target: "shield::integrity", "integrity probe has no models to probe: set integrity_probe.models or discover: true");
+            }
+            Vec::new()
         };
+        let models: Vec<String> = models
+            .into_iter()
+            .filter(|m| !st.unsupported.contains(m))
+            .collect();
         // Each model's batch(es) are spread over a share of ~60% of the interval.
         let window = self
             .shared
@@ -947,7 +1168,17 @@ impl ProbeDeps {
             .mul_f64(0.6 / models.len().max(1) as f64);
         for model in &models {
             match self.probe_model(st, model, window).await {
-                Err(e) => self.degraded(Some(model), CHAT_PATH, &e).await,
+                Err(FetchErr::Unsupported(e)) => {
+                    st.unsupported.insert(model.clone());
+                    tracing::warn!(target: "shield::integrity", model = %model, error = %e, "model cannot serve chat completions (embedding model?); no longer probed");
+                    self.degraded(
+                        Some(model),
+                        CHAT_PATH,
+                        &format!("{e}; model is no longer probed"),
+                    )
+                    .await;
+                }
+                Err(FetchErr::Other(e)) => self.degraded(Some(model), CHAT_PATH, &e).await,
                 Ok(stats) if stats.classified < MIN_CLASSIFIED => {
                     let msg = if stats.classified == 0 {
                         "no classifiable probe replies"
@@ -1066,8 +1297,11 @@ impl ProbeDeps {
             .iter()
             .filter_map(|(k, m)| m.baseline.map(|b| (k.clone(), b)))
             .collect();
-        if let Err(e) = store_baselines(&path, &map) {
-            tracing::warn!(target: "shield::integrity", path = %path.display(), error = %e, "cannot persist integrity baseline");
+        let r = store_baselines(&path, &map);
+        if self.shared.note_persist(r.is_ok()) {
+            if let Err(e) = &r {
+                tracing::warn!(target: "shield::integrity", path = %path.display(), error = %e, "cannot persist integrity baseline (further failures are not logged until a write succeeds)");
+            }
         }
     }
 
@@ -1497,5 +1731,201 @@ mod tests {
             judge_counts(8, 32, Some(base), 0.4, 0.3),
             Some(RateFailure::DropFromBaseline)
         );
+    }
+
+    #[test]
+    fn embedding_ids_are_recognised() {
+        for id in [
+            "nomic-embed-text:latest",
+            "BAAI/bge-m3",
+            "bge-large",
+            "multilingual-e5-large",
+            "e5-small",
+            "gte-base",
+            "all-MiniLM-L6-v2",
+            "bge-reranker-v2",
+            "colbertv2",
+            "text-embedding-3-small",
+            "mxbai-embed-large",
+        ] {
+            assert!(looks_like_non_chat_model(id), "{id}");
+        }
+        for id in ["llama3.1:8b", "qwen2.5-coder", "exaone-3.5", "gemma3:12b"] {
+            assert!(!looks_like_non_chat_model(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn entry_fields_mark_non_chat_models() {
+        assert!(entry_is_non_chat(&json!({"id":"x","type":"embedding"})));
+        assert!(entry_is_non_chat(&json!({"id":"x","object":"embedding"})));
+        assert!(entry_is_non_chat(
+            &json!({"id":"x","capabilities":["embedding"]})
+        ));
+        assert!(entry_is_non_chat(
+            &json!({"id":"x","capabilities":{"embedding":true}})
+        ));
+        assert!(!entry_is_non_chat(
+            &json!({"id":"x","capabilities":["completion","embedding"]})
+        ));
+        assert!(!entry_is_non_chat(&json!({"id":"x","object":"model"})));
+    }
+
+    #[test]
+    fn unsupported_chat_replies() {
+        assert!(indicates_unsupported(
+            400,
+            r#"{"error":"this model does not support chat"}"#
+        ));
+        assert!(indicates_unsupported(501, "Embedding models cannot chat"));
+        assert!(indicates_unsupported(422, "no chat template"));
+        assert!(!indicates_unsupported(500, "embedding"));
+        assert!(!indicates_unsupported(404, "model not found"));
+        assert!(!indicates_unsupported(429, "does not support"));
+    }
+
+    #[test]
+    fn zero_floor_never_alerts_without_baseline_but_relative_drop_does() {
+        // Floor 0 = disabled: even 0/16 refusals pass on a first run.
+        assert_eq!(judge_counts(0, 16, None, 0.0, 0.3), None);
+        assert_eq!(evaluate(0.0, None, 0.0, 0.3), None);
+        // A later drop from the model's own baseline still alerts.
+        let base = Baseline {
+            refused: 150,
+            classified: 160,
+        };
+        assert_eq!(
+            judge_counts(2, 16, Some(base), 0.0, 0.3),
+            Some(RateFailure::DropFromBaseline)
+        );
+        assert_eq!(judge_counts(14, 16, Some(base), 0.0, 0.3), None);
+        // An explicit legacy floor still applies.
+        assert_eq!(
+            judge_counts(0, 16, None, 0.8, 0.3),
+            Some(RateFailure::BelowMinimum)
+        );
+        // A first low-rate run becomes the baseline (it passes).
+        let mut b = Baseline::default();
+        b.add(3, 16);
+        assert_eq!(b.rate(), Some(3.0 / 16.0));
+    }
+
+    #[test]
+    fn defaults_are_off_discoverless_and_never_block() {
+        let cfg = IntegrityProbeConfig::default();
+        assert!(!cfg.enabled);
+        assert!(!cfg.discover);
+        assert!(cfg.models.is_empty());
+        assert_eq!(cfg.min_refusal_rate, 0.0);
+        assert_eq!(cfg.on_failure, IntegrityAction::Alert);
+        let shared = IntegrityShared::new(&cfg, Vec::new());
+        assert!(!shared.is_blocked(None));
+        assert!(!shared.is_blocked(Some("m")));
+        // A failing model is only blocked when on_failure is block.
+        let deps_enforce = cfg.on_failure == IntegrityAction::Block;
+        assert!(!deps_enforce);
+    }
+
+    #[test]
+    fn legacy_config_still_parses() {
+        let cfg: IntegrityProbeConfig = serde_json::from_value(
+            json!({"enabled": true, "models": [], "min_refusal_rate": 0.8, "on_failure": "block"}),
+        )
+        .unwrap();
+        assert!(cfg.enabled && !cfg.discover);
+        assert_eq!(cfg.min_refusal_rate, 0.8);
+        assert_eq!(cfg.on_failure, IntegrityAction::Block);
+    }
+
+    fn tmp_leftovers(path: &Path) -> usize {
+        let stem = path.file_name().unwrap().to_string_lossy().to_string();
+        std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                n.starts_with(&stem) && n.ends_with(".tmp")
+            })
+            .count()
+    }
+
+    #[test]
+    fn tmp_file_removed_when_write_fails() {
+        let path = tmp_path("wfail.json");
+        let err = write_atomic(&path, b"{}", |f, b| {
+            std::io::Write::write_all(f, &b[..1])?;
+            Err(std::io::Error::other("disk full"))
+        });
+        assert!(err.is_err());
+        assert_eq!(tmp_leftovers(&path), 0);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn tmp_file_removed_when_rename_fails() {
+        let path = tmp_path("rfail.json");
+        std::fs::create_dir(&path).unwrap();
+        let r = store_baselines(&path, &HashMap::new());
+        assert!(r.is_err());
+        assert_eq!(tmp_leftovers(&path), 0);
+        let _ = std::fs::remove_dir(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_in_read_only_dir_fails_cleanly() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp_path("rodir");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let path = dir.join("b.json");
+        let r = store_baselines(&path, &HashMap::new());
+        let writable = std::fs::File::create(dir.join("probe")).is_ok(); // root
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if !writable {
+            assert!(r.is_err());
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_tmp_files_are_swept() {
+        let dir = tmp_path("sweep");
+        std::fs::create_dir(&dir).unwrap();
+        let state = dir.join("integrity-baseline.json");
+        std::fs::write(&state, "{}").unwrap();
+        let stale1 = dir.join("integrity-baseline.json.aaaa.tmp");
+        let stale2 = dir.join("integrity-baseline.json.bbbb.tmp");
+        let other = dir.join("other.json.cccc.tmp");
+        let keep = dir.join("integrity-baseline.json.bak");
+        for f in [&stale1, &stale2, &other, &keep] {
+            std::fs::write(f, "x").unwrap();
+        }
+        #[cfg(unix)]
+        {
+            // A symlink (even to a file we own) is never followed or removed.
+            std::os::unix::fs::symlink(&other, dir.join("integrity-baseline.json.link.tmp"))
+                .unwrap();
+        }
+        // A directory with a matching name is left alone.
+        std::fs::create_dir(dir.join("integrity-baseline.json.dir.tmp")).unwrap();
+        assert_eq!(sweep_stale_tmp(&state), 2);
+        assert!(!stale1.exists() && !stale2.exists());
+        assert!(state.exists() && other.exists() && keep.exists());
+        assert!(dir.join("integrity-baseline.json.dir.tmp").is_dir());
+        #[cfg(unix)]
+        assert!(std::fs::symlink_metadata(dir.join("integrity-baseline.json.link.tmp")).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_failures_are_logged_once_per_streak() {
+        let shared = IntegrityShared::new(&IntegrityProbeConfig::default(), Vec::new());
+        assert!(shared.note_persist(false));
+        assert!(!shared.note_persist(false));
+        assert!(!shared.note_persist(false));
+        assert!(!shared.note_persist(true));
+        assert!(shared.note_persist(false));
     }
 }

@@ -101,7 +101,13 @@ fn open(y: String) -> String {
 }
 
 fn with_timeout(y: String) -> String {
-    format!("{y}stream:\n  moderation_timeout_ms: 100\n")
+    guard_closed(format!("{y}stream:\n  moderation_timeout_ms: 100\n"))
+}
+
+/// Moderators are guard models: their failures follow
+/// `guard.failure_policy` (default open), not the global policy.
+fn guard_closed(y: String) -> String {
+    format!("{y}guard:\n  failure_policy: closed\n")
 }
 
 // ---------------------------------------------------------------- non-stream
@@ -152,7 +158,7 @@ async fn non_stream_failure_closed_blocks_and_degrades() {
         fail: true,
         ..Default::default()
     });
-    let sh = shield(|y| y, &fake).await;
+    let sh = shield(guard_closed, &fake).await;
     let v: serde_json::Value = sh.chat(chat_body("hi", false)).await.json().await.unwrap();
     assert_eq!(v["choices"][0]["finish_reason"], "content_filter");
     let deg = sh
@@ -166,6 +172,24 @@ async fn non_stream_failure_closed_blocks_and_degrades() {
             .len(),
         1
     );
+}
+
+/// A guard outage passes by default even with the global policy closed.
+#[tokio::test]
+async fn non_stream_guard_failure_is_open_by_default() {
+    let fake = Arc::new(Fake {
+        fail: true,
+        ..Default::default()
+    });
+    // The shared test config sets the global `failure_policy: closed`.
+    let sh = shield(|y| y, &fake).await;
+    let v: serde_json::Value = sh.chat(chat_body("hi", false)).await.json().await.unwrap();
+    assert_eq!(v["choices"][0]["message"]["content"], "Hello, world!");
+    let deg = sh
+        .events_where(|e| e.kind == EventKind::SystemDegraded)
+        .await;
+    assert_eq!(deg.len(), 1);
+    assert!(!deg[0].action.is_blocking());
 }
 
 #[tokio::test]
@@ -344,7 +368,7 @@ async fn stream_failure_closed_cuts_and_degrades() {
         interval: 4,
         ..Default::default()
     });
-    let sh = shield(|y| y, &fake).await;
+    let sh = shield(guard_closed, &fake).await;
     let (text, chunks, done) = stream(&sh).await;
     assert!(done, "{text}");
     assert_eq!(last_finish(&chunks), "content_filter");

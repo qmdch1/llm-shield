@@ -1081,7 +1081,7 @@ async fn integrity_probe_checks_request_id_echo() {
             )
             .replace(
                 "integrity_probe:\n  enabled: false\n",
-                "integrity_probe:\n  models: [m]\n",
+                "integrity_probe:\n  enabled: true\n  models: [m]\n",
             );
         let config = Arc::new(Config::from_yaml_str_with(&y, |_| None).expect("config"));
         assert!(config.integrity_probe.enabled);

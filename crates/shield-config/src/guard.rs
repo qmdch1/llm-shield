@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use shield_core::Stage;
 
-use crate::DurationSpec;
+use crate::{DurationSpec, FailurePolicy};
 
 /// Which kind of guard backend `guard.endpoint` speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -54,7 +54,7 @@ impl Default for GuardOutputConfig {
 }
 
 /// Circuit breaker: after `failures` consecutive errors the guard fails fast
-/// for `cooldown` (the proxy then applies `failure_policy`).
+/// for `cooldown` (the proxy then applies `guard.failure_policy`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GuardBreakerConfig {
@@ -90,8 +90,15 @@ pub struct GuardConfig {
     /// Optional Bearer token. Use `${GUARD_API_KEY}`.
     #[serde(default)]
     pub api_key: Option<String>,
+    /// Per guard call (connecting is capped at 1s of it).
     #[serde(default = "d_timeout")]
     pub timeout: DurationSpec,
+    /// What a guard outage (error, timeout, open circuit breaker) does to
+    /// the request / response, independent of the global `failure_policy`:
+    /// `open` (default) lets it through on the rule detectors alone with a
+    /// `system.degraded` event; `closed` blocks it.
+    #[serde(default = "d_guard_failure_policy")]
+    pub failure_policy: FailurePolicy,
     /// Stages the inbound detector runs in.
     #[serde(default = "d_stages")]
     pub stages: Vec<Stage>,
@@ -133,6 +140,7 @@ impl Default for GuardConfig {
             model: d_model(),
             api_key: None,
             timeout: d_timeout(),
+            failure_policy: d_guard_failure_policy(),
             stages: d_stages(),
             categories: Vec::new(),
             labels: d_labels(),
@@ -262,7 +270,10 @@ fn d_model() -> String {
     "llama-guard3".into()
 }
 fn d_timeout() -> DurationSpec {
-    DurationSpec(Duration::from_secs(10))
+    DurationSpec(Duration::from_secs(5))
+}
+fn d_guard_failure_policy() -> FailurePolicy {
+    FailurePolicy::Open
 }
 fn d_stages() -> Vec<Stage> {
     vec![Stage::RequestPrompt, Stage::ToolResult, Stage::RagContext]
@@ -299,6 +310,17 @@ mod tests {
     #[test]
     fn disabled_is_always_valid() {
         assert!(GuardConfig::default().validate().is_empty());
+    }
+
+    #[test]
+    fn outage_fails_open_by_default_with_a_short_timeout() {
+        let c = GuardConfig::default();
+        assert_eq!(c.failure_policy, FailurePolicy::Open);
+        assert_eq!(c.timeout.0, Duration::from_secs(5));
+        let parsed: GuardConfig = serde_yaml::from_str("enabled: false\n").unwrap();
+        assert_eq!(parsed.failure_policy, FailurePolicy::Open);
+        let closed: GuardConfig = serde_yaml::from_str("failure_policy: closed\n").unwrap();
+        assert_eq!(closed.failure_policy, FailurePolicy::Closed);
     }
 
     #[test]

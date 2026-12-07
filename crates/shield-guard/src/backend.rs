@@ -36,6 +36,9 @@ const MAX_SPLIT_DEPTH: u32 = 2;
 /// ...and never below this many characters.
 const MIN_SPLIT_CHARS: usize = 256;
 
+/// Upper bound for connecting to the guard (a dead host fails fast).
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Error text of the first fail-fast call after the breaker opened (once
 /// per open window). The inbound pipeline turns it into one loud
 /// `system.degraded` event.
@@ -101,9 +104,11 @@ impl Backend {
             return Err(GuardError::Config(errs.join("; ")));
         }
         let timeout = cfg.timeout.0;
+        // A guard host that is down must not hold requests for the whole
+        // call timeout: connecting gets at most `CONNECT_TIMEOUT`.
         let http = reqwest::Client::builder()
             .timeout(timeout)
-            .connect_timeout(timeout)
+            .connect_timeout(timeout.min(CONNECT_TIMEOUT))
             .build()
             .map_err(|e| GuardError::Client(e.to_string()))?;
         Ok(Self {
@@ -156,7 +161,7 @@ impl Backend {
         let msg = if self.breaker.announce() {
             tracing::error!(
                 cooldown = ?self.cfg.circuit_breaker.cooldown.0,
-                "guard model unavailable: circuit breaker open, failure_policy applies to every request until it closes"
+                "guard model unavailable: circuit breaker open, guard.failure_policy applies to every request until it closes"
             );
             BREAKER_OPENED
         } else {

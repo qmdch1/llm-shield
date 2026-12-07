@@ -19,8 +19,10 @@
 //! for interval checks, `ResponseFinal` for final ones). A blocking decision
 //! ends the response with `content_filter` (stream) or the blocked message
 //! (non-stream) and is recorded in the response event. Errors, timeouts and
-//! panics follow `failure_policy` (closed blocks, open passes) and are
-//! reported once per moderator and response as `system.degraded`. In
+//! panics follow `guard.failure_policy` (closed blocks, open passes; default
+//! open, independent of the global `failure_policy`: response moderators are
+//! guard models) and are reported once per moderator and response as
+//! `system.degraded`. In
 //! shadow mode nothing is blocked; findings are only recorded.
 //!
 //! The moderated text of a choice is the concatenation, in arrival order, of
@@ -79,7 +81,8 @@ impl Moderation {
         Some(Self {
             mods,
             timeout: Duration::from_millis(state.config().stream.moderation_timeout_ms),
-            fail_closed: state.fail_closed(),
+            fail_closed: state.config().guard.failure_policy
+                == shield_config::FailurePolicy::Closed,
             shadow: ctx.shadow,
         })
     }
