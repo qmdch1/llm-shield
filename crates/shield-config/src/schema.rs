@@ -1604,6 +1604,50 @@ pub struct AutoBlockConfig {
     /// Strikes within `window` before the first block.
     #[serde(default = "d_strike_threshold")]
     pub strike_threshold: u32,
+    /// API key ids that are never auto-blocked: violations of requests
+    /// with such a key are only logged / alerted (like `never_block_ip`).
+    /// A signed user behind the key can still be blocked as a user.
+    #[serde(default)]
+    pub never_block_keys: Vec<String>,
+    /// Signed user ids that are never auto-blocked (alert / log only).
+    #[serde(default)]
+    pub never_block_users: Vec<String>,
+    /// How strike evidence against IP-only principals (unauthenticated
+    /// clients, or `identity_priority` resolving to the IP) is handled:
+    /// many users may share one address (NAT, a chat front-end without
+    /// per-user identity).
+    #[serde(default)]
+    pub shared_ip_policy: SharedIpPolicy,
+    /// Strikes within `window` before an IP-only principal is blocked
+    /// (`shared_ip_policy: threshold`).
+    #[serde(default = "d_ip_strike_threshold")]
+    pub ip_strike_threshold: u32,
+    /// Repeats of the same violation (rule id + stage) by one principal
+    /// within this window count as one strike, so an agent retrying a
+    /// rejected request does not collect N strikes. `0s` disables.
+    #[serde(default = "d_strike_dedup_window")]
+    pub strike_dedup_window: DurationSpec,
+    /// Rule ids or category names whose findings never count as strikes
+    /// (in addition to the built-in non-attack findings).
+    #[serde(default)]
+    pub no_strike_rules: Vec<String>,
+}
+
+/// `auto_block.shared_ip_policy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SharedIpPolicy {
+    /// IP-only principals need `ip_strike_threshold` strikes; instant
+    /// triggers from request content count as one strike for them (only
+    /// transport-level instant triggers, e.g. probes, block at once).
+    #[default]
+    Threshold,
+    /// IP-only principals are blocked only by transport-level instant
+    /// triggers; request-content evidence is logged, never blocked.
+    AlertOnly,
+    /// Same rules as keys and users (`strike_threshold`, every instant
+    /// trigger): the v0.1.0 behaviour.
+    Block,
 }
 
 impl Default for AutoBlockConfig {
@@ -1641,6 +1685,12 @@ fn d_auth_fail() -> u32 {
 }
 fn d_strike_threshold() -> u32 {
     3
+}
+fn d_ip_strike_threshold() -> u32 {
+    10
+}
+fn d_strike_dedup_window() -> DurationSpec {
+    DurationSpec(std::time::Duration::from_secs(60))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

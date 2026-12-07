@@ -75,11 +75,18 @@ impl NftRunner for Recorder {
 const BASE: &str = r#"
 never_block_ip: ["10.0.1.0/24", "2001:db8:aa:1::5/128"]
 trusted_proxies: ["10.0.9.5/32"]
-instant_triggers: [admin_endpoint_probe]
+instant_triggers: [admin_endpoint_probe, special_token_injection]
 escalation: [10m, 1h, 24h, manual]
 window: 24h
 auth_failure_threshold: 3
 "#;
+
+/// Automatic all-scope IP blocks (the only automatic blocks that reach
+/// the kernel): the IP is the identity even for authenticated requests,
+/// with the v0.1.0 IP policy.
+fn ip_first() -> String {
+    format!("{BASE}identity_priority: [ip]\nshared_ip_policy: block\n")
+}
 
 fn kd_cfg(ipset: &str, after_level: u8) -> KernelDropConfig {
     KernelDropConfig {
@@ -136,6 +143,17 @@ fn rig(after_level: u8) -> Rig {
     )
 }
 
+/// [`rig`] with [`ip_first`].
+fn rig_ip(after_level: u8) -> Rig {
+    rig_with(
+        &ip_first(),
+        "shield_block",
+        after_level,
+        Recorder::default(),
+        KernelDropOptions::default(),
+    )
+}
+
 fn src(ip: &str, key: Option<&str>, user: Option<&str>) -> Source {
     let mut s = Source::from_peer(ip.parse::<IpAddr>().unwrap());
     s.key_id = key.map(Into::into);
@@ -143,7 +161,23 @@ fn src(ip: &str, key: Option<&str>, user: Option<&str>) -> Source {
     s
 }
 
+/// An attack in the request content (instant trigger).
 fn attack(source: Source) -> Violation {
+    Violation {
+        request_id: None,
+        source,
+        stage: Stage::RequestPrompt,
+        findings: vec![Finding::deterministic(
+            "t",
+            "special_token_injection",
+            Category::SpecialTokenInjection,
+        )],
+        enforced: true,
+    }
+}
+
+/// A probe (transport instant trigger).
+fn probe(source: Source) -> Violation {
     Violation {
         request_id: None,
         source,
@@ -410,8 +444,8 @@ fn resync_arguments_flush_then_add_in_chunks() {
 
 #[tokio::test]
 async fn ip_blocks_reach_the_kernel_from_after_level() {
-    let r = rig(3);
-    let s = src("203.0.113.9", None, None);
+    let r = rig_ip(3);
+    let s = src("203.0.113.9", Some("k"), None);
     let mut levels = Vec::new();
     for mins in [10u64, 60, 1440] {
         let info = r.b.record_violation(&attack(s.clone())).await.unwrap();
@@ -465,14 +499,21 @@ async fn key_user_and_key_from_ip_blocks_never_reach_the_kernel() {
     r.idle().await;
     assert!(r.rec.calls().is_empty(), "{:?}", r.rec.calls());
 
-    // Control: the unauthenticated IP block does.
-    r.b.record_violation(&attack(src("198.51.100.32", None, None)))
-        .await
-        .unwrap();
+    // Unauthenticated-IP blocks do not either (OPS-3: they must not cut
+    // off authenticated users behind the same NAT).
+    let info =
+        r.b.record_violation(&probe(src("198.51.100.32", None, None)))
+            .await
+            .unwrap();
+    assert_eq!(info.target, ip("198.51.100.32"));
+    r.idle().await;
+    assert!(r.rec.calls().is_empty(), "{:?}", r.rec.calls());
+    // Control: an admin block of the address does.
+    r.b.block_manual(ip("198.51.100.32"), None, "admin", None);
     r.idle().await;
     assert_eq!(
         r.rec.calls(),
-        vec![upsert("shield_block", "198.51.100.32", Some(600))]
+        vec![upsert("shield_block", "198.51.100.32", None)]
     );
 }
 
@@ -557,7 +598,7 @@ async fn manual_blocks_mapped_addresses_and_ipv6_buckets() {
 
 #[tokio::test]
 async fn release_and_expiry_remove_elements() {
-    let r = rig(1);
+    let r = rig_ip(1);
     r.b.block_manual(ip("198.51.100.8"), None, "admin", None);
     r.idle().await;
     assert_eq!(
@@ -569,7 +610,7 @@ async fn release_and_expiry_remove_elements() {
     assert_eq!(r.rec.calls()[1], remove("shield_block", "198.51.100.8"));
 
     // Timed: element timeout = remaining block time; expiry removes it.
-    let s = src("198.51.100.9", None, None);
+    let s = src("198.51.100.9", Some("k"), None);
     r.b.record_violation(&attack(s.clone())).await.unwrap();
     r.idle().await;
     assert_eq!(
@@ -587,9 +628,11 @@ async fn release_and_expiry_remove_elements() {
 async fn ip_and_unauthenticated_blocks_of_one_ip_are_merged() {
     let r = rig(1);
     let s = src("198.51.100.40", None, None);
-    // Unauthenticated-IP block (10m), then an admin block of the same IP
-    // for 2h: the element takes the longer timeout.
-    r.b.record_violation(&attack(s.clone())).await.unwrap();
+    // Unauthenticated-IP block (10m): never in the kernel. Then an admin
+    // block of the same IP for 2h: that one is.
+    r.b.record_violation(&probe(s.clone())).await.unwrap();
+    r.idle().await;
+    assert!(r.rec.calls().is_empty(), "{:?}", r.rec.calls());
     let now = r.clock.now();
     r.b.block_manual(
         ip("198.51.100.40"),
@@ -600,17 +643,14 @@ async fn ip_and_unauthenticated_blocks_of_one_ip_are_merged() {
     r.idle().await;
     let calls = r.rec.calls();
     assert_eq!(
-        calls.last().unwrap(),
-        &upsert("shield_block", "198.51.100.40", Some(7200))
+        calls,
+        vec![upsert("shield_block", "198.51.100.40", Some(7200))]
     );
-    // The 10m unauthenticated block expiring leaves the 2h one in place.
+    // The 10m unauthenticated block expiring leaves the 2h element alone.
     r.clock.advance(Duration::from_secs(11 * 60));
     let _ = r.b.active_entries();
     r.idle().await;
-    assert_eq!(
-        r.rec.calls().last().unwrap(),
-        &upsert("shield_block", "198.51.100.40", Some(7200 - 660))
-    );
+    assert_eq!(r.rec.calls(), calls);
     // Release removes both blocks and the element.
     r.b.release(&ip("198.51.100.40"), "admin", None);
     r.idle().await;
@@ -672,7 +712,7 @@ async fn family_ip_ignores_ipv6_blocks() {
 #[tokio::test]
 async fn resync_flushes_and_adds_active_qualifying_blocks() {
     let r = rig(1);
-    r.b.record_violation(&attack(src("198.51.100.1", None, None)))
+    r.b.record_violation(&probe(src("198.51.100.1", None, None)))
         .await
         .unwrap();
     r.b.block_manual(ip("198.51.100.2"), None, "admin", None);
@@ -684,11 +724,12 @@ async fn resync_flushes_and_adds_active_qualifying_blocks() {
     r.clock.advance(Duration::from_secs(120));
     assert!(r.b.kernel_drop_resync());
     r.idle().await;
+    // The unauthenticated-IP block of .1 is not dropped in the kernel.
     assert_eq!(
         r.rec.calls()[before..],
         [
             "flush set inet shield shield_block ; flush set inet shield shield_block6 ; \
-          add element inet shield shield_block { 198.51.100.1 timeout 480s , 198.51.100.2 } ; \
+          add element inet shield shield_block { 198.51.100.2 } ; \
           add element inet shield shield_block6 { 2001:db8:9:9::/64 }"
                 .to_string()
         ]
@@ -719,7 +760,7 @@ async fn resync_after_restart_matches_persisted_blocks() {
     {
         let (sink, handle) = shield_history::start_with(&hcfg, hopts()).await.unwrap();
         let b = AutoBlock::with_options(&c, Some(sink.clone()), opts.clone());
-        b.record_violation(&attack(src("198.51.100.60", None, None)))
+        b.record_violation(&probe(src("198.51.100.60", None, None)))
             .await
             .unwrap();
         b.block_manual(ip("198.51.100.61"), None, "admin", None);
@@ -740,11 +781,13 @@ async fn resync_after_restart_matches_persisted_blocks() {
     assert_eq!(b.restore().await.unwrap(), 3);
     assert!(b.kernel_drop_resync());
     b.kernel_drop().unwrap().idle().await;
+    // The manual block comes back in the kernel; the unauthenticated-IP
+    // block of .60 does not qualify.
     assert_eq!(
         rec.calls(),
         vec![
             "flush set inet shield shield_block ; flush set inet shield shield_block6 ; \
-              add element inet shield shield_block { 198.51.100.60 timeout 540s , 198.51.100.61 }"
+              add element inet shield shield_block { 198.51.100.61 }"
         ]
     );
     handle.shutdown().await;
