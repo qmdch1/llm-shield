@@ -710,11 +710,13 @@ impl RiskTracker {
     }
 
     /// Clears an API key (every client IP it was tracked from, and its
-    /// signed users).
+    /// signed users; also a `key:<id>` entry restored from a state file of
+    /// a version that tracked keys without the client IP).
     pub(crate) fn forgive_key(&self, key: &str) -> usize {
+        let legacy = format!("key:{key}");
         let at = format!("key:{key}@");
         let user = format!("user:{key}:");
-        self.forgive(|p| p.starts_with(&at) || p.starts_with(&user))
+        self.forgive(|p| p == legacy || p.starts_with(&at) || p.starts_with(&user))
     }
 
     /// Clears a signed user (under any key).

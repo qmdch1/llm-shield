@@ -323,6 +323,8 @@ fn forgive_clears_a_principal_for_admin_release() {
         "user:k:alice",
         "ip:10.0.0.1",
         "key:other@10.0.0.1",
+        // Restored from an older state file (keys without the client IP).
+        "key:k",
     ]
     .iter()
     .enumerate()
@@ -344,7 +346,7 @@ fn forgive_clears_a_principal_for_admin_release() {
         3
     );
     assert!(tripped(&t, "key:k@10.0.0.2", now));
-    assert_eq!(t.forgive_key("k"), 1);
+    assert_eq!(t.forgive_key("k"), 2);
     assert_eq!(t.len(), 0);
     assert!(t.needs_save() || t.state_path.is_none());
 }
