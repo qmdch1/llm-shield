@@ -38,9 +38,14 @@ pub(crate) enum WriteCmd {
         body: Vec<u8>,
     },
     Retention,
-    /// Early retention (`history.max_db_mb`): remove about this fraction
-    /// of the oldest events / request-log rows.
-    Trim(f64),
+    /// Early retention (`history.max_db_mb`): remove about `fraction` of
+    /// the oldest events / request-log rows, never the newest ones (see
+    /// [`TRIM_KEEP_EVENTS`]). The reply says what was removed (`None`: the
+    /// run failed); the maintenance task sends the next trim only after it.
+    Trim {
+        fraction: f64,
+        reply: oneshot::Sender<Option<TrimOutcome>>,
+    },
     /// Signs a checkpoint of `heads` (verified by the integrity task) and
     /// stores it (logs, `meta`, file, and a `system.checkpoint` event for
     /// the notify outbox). The reply carries the checkpoint, or `None` when
@@ -83,6 +88,36 @@ pub struct DigestRecord {
     pub window_end: chrono::DateTime<chrono::Utc>,
     pub sample_event_ids: Vec<String>,
 }
+
+/// What a retention run removed.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TrimOutcome {
+    pub events_removed: u64,
+    /// Request-log and raw-body rows removed.
+    pub other_removed: u64,
+    /// The early-retention floor (newest events, minimum age) kept the cut
+    /// short of the requested fraction.
+    pub at_floor: bool,
+    /// SQLite bytes in use before / after an early-retention run (0 when
+    /// unknown).
+    pub used_before: u64,
+    pub used_after: u64,
+}
+
+impl TrimOutcome {
+    pub fn removed(&self) -> u64 {
+        self.events_removed.saturating_add(self.other_removed)
+    }
+}
+
+/// Early retention never removes the newest `max(TRIM_KEEP_EVENTS, 10 %)`
+/// events, so `history.max_db_mb` cannot erase the recent audit trail;
+/// the database then stays above the cap and the free-disk watermark is
+/// what protects the volume.
+pub(crate) const TRIM_KEEP_EVENTS: i64 = 1000;
+
+/// Nor any event or request-log row younger than this.
+pub(crate) const TRIM_MIN_AGE_MS: i64 = 3_600_000;
 
 /// Retention settings (already clamped to sane values).
 #[derive(Debug, Clone, Copy)]
@@ -557,13 +592,29 @@ impl Writer {
                     tracing::error!(error = %e, "retention run failed");
                 }
             }
-            WriteCmd::Trim(f) => match self.retention(Some(f)).await {
-                Ok(()) => tracing::warn!(
-                    fraction = f,
-                    "history.max_db_mb exceeded: removed the oldest history rows early"
-                ),
-                Err(e) => tracing::error!(error = %e, "early retention (max_db_mb) failed"),
-            },
+            WriteCmd::Trim { fraction, reply } => {
+                let pool = self.d.store.pool().clone();
+                let used_before = crate::db::sqlite_used_bytes(&pool).await.unwrap_or(0);
+                let outcome = match self.retention(Some(fraction)).await {
+                    Ok(mut o) => {
+                        o.used_before = used_before;
+                        o.used_after = crate::db::sqlite_used_bytes(&pool).await.unwrap_or(0);
+                        tracing::warn!(
+                            fraction,
+                            events_removed = o.events_removed,
+                            other_removed = o.other_removed,
+                            at_floor = o.at_floor,
+                            "history.max_db_mb exceeded: removed the oldest history rows early"
+                        );
+                        Some(o)
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "early retention (max_db_mb) failed");
+                        None
+                    }
+                };
+                let _ = reply.send(outcome);
+            }
             WriteCmd::Checkpoint {
                 heads,
                 force,
@@ -1101,14 +1152,18 @@ impl Writer {
     /// Deletes data past retention. Events are removed as a contiguous
     /// prefix of the chain, and the last removed hash becomes the signed
     /// anchor. `trim` (from `history.max_db_mb`) additionally removes about
-    /// that fraction of the oldest events and request-log / raw rows; the
-    /// in-memory fallback store is capped at `max_events`. All arithmetic
-    /// saturates, so absurd retention values cannot panic.
-    async fn retention(&mut self, trim: Option<f64>) -> Result<(), HistoryError> {
+    /// that fraction of the oldest events and request-log / raw rows, but
+    /// never the newest `max(TRIM_KEEP_EVENTS, 10 %)` events nor rows
+    /// younger than `TRIM_MIN_AGE_MS`; the in-memory fallback store is
+    /// capped at `max_events`. All arithmetic saturates, so absurd
+    /// retention values cannot panic.
+    async fn retention(&mut self, trim: Option<f64>) -> Result<TrimOutcome, HistoryError> {
         let now_ms = to_ms(self.d.store.now());
         let ev_cut = now_ms.saturating_sub(days_ms(self.d.retention.events_days));
         let mut log_cut = now_ms.saturating_sub(days_ms(self.d.retention.request_log_days));
         let trim = trim.map(|f| f.clamp(0.0, 0.9));
+        let young_cut = now_ms.saturating_sub(TRIM_MIN_AGE_MS);
+        let mut outcome = TrimOutcome::default();
         // Lock order everywhere: aux head lock first, then the transaction.
         // Holding it keeps admin-log inserts out while the chains are cut.
         let aux = self.d.store.inner.aux_heads.lock().await;
@@ -1129,8 +1184,24 @@ impl Writer {
                 r.try_get::<Option<i64>, _>("lo")?,
                 r.try_get::<Option<i64>, _>("hi")?,
             ) {
-                let n = ((hi - lo + 1) as f64 * f).ceil() as i64;
-                delete_below = delete_below.max(lo.saturating_add(n.max(1)));
+                // The chain is a contiguous range: hi - lo + 1 events.
+                let count = hi.saturating_sub(lo).saturating_add(1);
+                let n = (count as f64 * f).ceil() as i64;
+                let want = lo.saturating_add(n.max(1));
+                // Floor: the newest events and everything recent stay.
+                let keep = TRIM_KEEP_EVENTS.max(count.saturating_add(9) / 10);
+                let mut limit = hi.saturating_add(1).saturating_sub(keep);
+                let young: Option<i64> =
+                    sqlx::query("SELECT MIN(seq) AS s FROM events WHERE ts_ms >= $1")
+                        .bind(young_cut)
+                        .fetch_one(&mut *tx)
+                        .await?
+                        .try_get::<Option<i64>, _>("s")?;
+                if let Some(y) = young {
+                    limit = limit.min(y);
+                }
+                outcome.at_floor = limit < want;
+                delete_below = delete_below.max(want.min(limit));
             }
         }
         if let Some(max) = self.d.retention.max_events {
@@ -1141,7 +1212,6 @@ impl Writer {
                 .bind(delete_below)
                 .fetch_optional(&mut *tx)
                 .await?;
-        let mut removed = 0u64;
         if let Some(r) = last_deleted {
             let seq: i64 = r.try_get("seq")?;
             let hash: String = r.try_get("hash")?;
@@ -1154,7 +1224,7 @@ impl Writer {
                     .execute(&mut *tx)
                     .await?;
             }
-            removed = sqlx::query("DELETE FROM events WHERE seq < $1")
+            outcome.events_removed = sqlx::query("DELETE FROM events WHERE seq < $1")
                 .bind(delete_below)
                 .execute(&mut *tx)
                 .await?
@@ -1173,17 +1243,20 @@ impl Writer {
                 r.try_get::<Option<i64>, _>("hi")?,
             ) {
                 let cut = lo.saturating_add(((hi.saturating_sub(lo)) as f64 * f).ceil() as i64);
-                log_cut = log_cut.max(cut.saturating_add(1));
+                log_cut = log_cut.max(cut.saturating_add(1).min(young_cut));
             }
         }
-        sqlx::query("DELETE FROM request_log WHERE ts < $1")
-            .bind(log_cut)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM raw_requests WHERE ts < $1")
-            .bind(log_cut)
-            .execute(&mut *tx)
-            .await?;
+        for sql in [
+            "DELETE FROM request_log WHERE ts < $1",
+            "DELETE FROM raw_requests WHERE ts < $1",
+        ] {
+            let n = sqlx::query(sql)
+                .bind(log_cut)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            outcome.other_removed = outcome.other_removed.saturating_add(n);
+        }
         // Auxiliary chains: remove a contiguous prefix and sign an anchor.
         for chain in AUX_CHAINS {
             sqlx::query(safe_sql!(
@@ -1224,10 +1297,11 @@ impl Writer {
         }
         tx.commit().await?;
         drop(aux);
+        let removed = outcome.events_removed;
         if removed > 0 && self.d.retention.max_events.is_none() {
             tracing::info!(removed, "retention removed old events");
         }
-        Ok(())
+        Ok(outcome)
     }
 }
 

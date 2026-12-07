@@ -58,7 +58,9 @@ pub use store::{
 pub use writer::{raw_ref_for, DigestRecord, CHECKPOINT_EVENT, DEGRADED_EVENT};
 
 use integrity::Integrity;
-use writer::{LogCmd, Retention, WriteCmd, Writer, WriterDeps};
+use writer::{
+    LogCmd, Retention, TrimOutcome, WriteCmd, Writer, WriterDeps, TRIM_KEEP_EVENTS, TRIM_MIN_AGE_MS,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum HistoryError {
@@ -890,41 +892,40 @@ struct Maintenance {
 /// Health component of the free-disk watermark.
 const DISK_COMPONENT: &str = "history_disk";
 
+/// Health component of the database size cap (`history.max_db_mb`).
+const SIZE_COMPONENT: &str = "history_db_size";
+
+/// Maintenance ticks without a new trim after one could not help.
+const TRIM_PAUSE_TICKS: u32 = 20;
+
+/// `history.max_db_mb` state carried between maintenance ticks.
+#[derive(Default)]
+struct TrimState {
+    /// The trim the writer has not answered yet (at most one) and the
+    /// fraction it asked for.
+    in_flight: Option<(oneshot::Receiver<Option<TrimOutcome>>, f64)>,
+    /// Set while trimming is stopped because the last trim could not help.
+    paused: Option<TrimPause>,
+}
+
+/// When trimming may resume (both conditions must hold).
+struct TrimPause {
+    /// Not before this instant.
+    until: Option<tokio::time::Instant>,
+    /// Nor before the bytes in use grew past this (new rows arrived).
+    grow_past: u64,
+}
+
 impl Maintenance {
     async fn run(self) -> Result<(), String> {
         let mut iv = tokio::time::interval(self.every);
         iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_truncate = tokio::time::Instant::now();
-        let mut last_trim: Option<tokio::time::Instant> = None;
+        let mut trim = TrimState::default();
         loop {
             iv.tick().await;
             self.check_disk();
-            if self.max_db_bytes > 0 && last_trim.is_none_or(|t| t.elapsed() >= self.every * 2) {
-                match db::sqlite_used_bytes(self.store.pool()).await {
-                    Ok(used) if used > self.max_db_bytes => {
-                        let target = self.max_db_bytes as f64 * 0.9;
-                        let f = ((used as f64 - target) / used as f64).clamp(0.01, 0.5);
-                        tracing::warn!(
-                            used_mb = used / (1024 * 1024),
-                            max_db_mb = self.max_db_bytes / (1024 * 1024),
-                            "history database above history.max_db_mb; removing the oldest rows"
-                        );
-                        self.reporter
-                            .stats
-                            .queue_depth
-                            .fetch_add(1, Ordering::Relaxed);
-                        if self.reporter.tx.try_send(WriteCmd::Trim(f)).is_err() {
-                            self.reporter
-                                .stats
-                                .queue_depth
-                                .fetch_sub(1, Ordering::Relaxed);
-                        }
-                        last_trim = Some(tokio::time::Instant::now());
-                    }
-                    Ok(_) => {}
-                    Err(e) => tracing::debug!(error = %e, "cannot measure the history database"),
-                }
-            }
+            self.enforce_size_cap(&mut trim).await;
             if last_truncate.elapsed() >= Duration::from_secs(3600) {
                 last_truncate = tokio::time::Instant::now();
                 if let Err(e) = db::wal_checkpoint(self.store.pool(), "TRUNCATE").await {
@@ -932,6 +933,124 @@ impl Maintenance {
                 }
             }
         }
+    }
+
+    /// `history.max_db_mb`: has the writer remove the oldest rows while the
+    /// database is above the cap. One trim at a time: the size is measured
+    /// again only after the writer answered the previous trim, so trims
+    /// queued behind a backlog cannot stack up and erase the history. When
+    /// trimming cannot help (the floor of newest events is reached, nothing
+    /// is removable, the space is mostly other data, or the run failed),
+    /// trimming pauses, the cap is reported as degraded and the free-disk
+    /// watermark is what protects the volume. Never blocks the writer queue.
+    async fn enforce_size_cap(&self, st: &mut TrimState) {
+        if self.max_db_bytes == 0 {
+            return;
+        }
+        let mut answered = None;
+        if let Some((rx, fraction)) = st.in_flight.as_mut() {
+            match rx.try_recv() {
+                Err(oneshot::error::TryRecvError::Empty) => return,
+                // Dropped unanswered (writer restarted): measure again.
+                Err(oneshot::error::TryRecvError::Closed) => {}
+                Ok(outcome) => answered = Some((outcome, *fraction)),
+            }
+            st.in_flight = None;
+        }
+        let used = match db::sqlite_used_bytes(self.store.pool()).await {
+            Ok(used) => used,
+            Err(e) => {
+                tracing::debug!(error = %e, "cannot measure the history database");
+                return;
+            }
+        };
+        if used <= self.max_db_bytes {
+            st.paused = None;
+            self.reporter.recovered(SIZE_COMPONENT);
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        if let Some(p) = &st.paused {
+            if p.until.is_some_and(|t| now < t) || used <= p.grow_past {
+                return;
+            }
+            st.paused = None;
+        }
+        let max_mb = self.max_db_bytes / (1024 * 1024);
+        if let Some((outcome, fraction)) = answered {
+            // Why trimming stops, and the size it must grow past to resume.
+            let stop = match outcome {
+                None => Some((
+                    "removing the oldest rows failed (see the error log)".to_string(),
+                    0,
+                )),
+                // Retried after the pause: rows age past the floor.
+                Some(o) if o.at_floor || o.removed() == 0 => Some((
+                    format!(
+                        "early retention reached its floor: the newest max({TRIM_KEEP_EVENTS}, \
+                         10%) events and everything from the last {} min are never removed early",
+                        TRIM_MIN_AGE_MS / 60_000
+                    ),
+                    0,
+                )),
+                // Pointless to retry before new rows arrive.
+                Some(o) if self.trimming_cannot_fit(&o, fraction) => Some((
+                    "removing the oldest events and request logs frees too little to get under \
+                     it (most of the space is other data: block history, admin log, indexes)"
+                        .to_string(),
+                    used.saturating_add(used / 10),
+                )),
+                Some(_) => None,
+            };
+            if let Some((why, grow_past)) = stop {
+                self.reporter.degraded(
+                    SIZE_COMPONENT,
+                    &format!(
+                        "the history database is above history.max_db_mb ({max_mb} MiB) and {why}; \
+                         trimming is paused and retried later, the free-disk watermark \
+                         (history.min_free_disk_mb / min_free_disk_pct) still protects the volume. \
+                         Raise history.max_db_mb or shorten history.retention"
+                    ),
+                    Severity::High,
+                );
+                st.paused = Some(TrimPause {
+                    until: now.checked_add(self.every.saturating_mul(TRIM_PAUSE_TICKS)),
+                    grow_past,
+                });
+                return;
+            }
+        }
+        let target = self.max_db_bytes as f64 * 0.9;
+        let fraction = ((used as f64 - target) / used as f64).clamp(0.01, 0.5);
+        tracing::warn!(
+            used_mb = used / (1024 * 1024),
+            max_db_mb = max_mb,
+            "history database above history.max_db_mb; removing the oldest rows"
+        );
+        let (reply, rx) = oneshot::channel();
+        let stats = &self.reporter.stats;
+        stats.queue_depth.fetch_add(1, Ordering::Relaxed);
+        if self
+            .reporter
+            .tx
+            .try_send(WriteCmd::Trim { fraction, reply })
+            .is_err()
+        {
+            // Queue full: try again on a later tick.
+            stats.queue_depth.fetch_sub(1, Ordering::Relaxed);
+            return;
+        }
+        st.in_flight = Some((rx, fraction));
+    }
+
+    /// True when even removing every old row would leave the database above
+    /// the cap, extrapolated from what removing `fraction` of them freed.
+    fn trimming_cannot_fit(&self, o: &TrimOutcome, fraction: f64) -> bool {
+        if o.used_before == 0 {
+            return false;
+        }
+        let freed = o.used_before.saturating_sub(o.used_after) as f64;
+        o.used_before as f64 - freed / fraction.max(0.01) > self.max_db_bytes as f64
     }
 
     fn check_disk(&self) {
@@ -1143,6 +1262,98 @@ mod tests {
         m.check_disk();
         assert!(!health.disk_low());
         assert!(!health.is_degraded(DISK_COMPONENT));
+    }
+
+    /// `history.max_db_mb` against a writer that has not answered yet:
+    /// however many ticks measure the database above the cap, one trim is
+    /// in flight; a dropped trim is replaced; trimming stops (reported) at
+    /// the floor or when it cannot fit, and stays stopped.
+    #[tokio::test]
+    async fn size_cap_keeps_one_trim_in_flight_and_stops_when_it_cannot_help() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HistoryStore::connect("sqlite::memory:", StoreOptions::default())
+            .await
+            .unwrap();
+        let (tx, mut rx) = mpsc::channel(64);
+        let health = Health::new();
+        let m = Maintenance {
+            store,
+            reporter: Reporter {
+                health: health.clone(),
+                tx,
+                stats: Arc::new(Stats::default()),
+            },
+            db_path: dir.path().join("h.db"),
+            // Always above the cap.
+            max_db_bytes: 1,
+            min_free_bytes: 0,
+            min_free_pct: 0,
+            every: Duration::from_secs(30),
+        };
+        let mut st = TrimState::default();
+        let next_trim = |rx: &mut mpsc::Receiver<WriteCmd>| {
+            let mut trims = Vec::new();
+            while let Ok(cmd) = rx.try_recv() {
+                if let WriteCmd::Trim { reply, .. } = cmd {
+                    trims.push(reply);
+                }
+            }
+            assert!(trims.len() <= 1, "{} trims in flight", trims.len());
+            trims.pop()
+        };
+        for _ in 0..50 {
+            m.enforce_size_cap(&mut st).await;
+        }
+        let reply = next_trim(&mut rx).expect("a trim");
+        // Dropped unanswered (writer restart): a new one replaces it.
+        drop(reply);
+        for _ in 0..50 {
+            m.enforce_size_cap(&mut st).await;
+        }
+        let reply = next_trim(&mut rx).expect("a new trim");
+        // Progress that would fit under the cap: trim again.
+        let used = db::sqlite_used_bytes(m.store.pool()).await.unwrap();
+        let fits = TrimOutcome {
+            events_removed: 10,
+            used_before: used.saturating_mul(2),
+            used_after: used,
+            ..Default::default()
+        };
+        reply.send(Some(fits)).unwrap();
+        m.enforce_size_cap(&mut st).await;
+        let reply = next_trim(&mut rx).expect("a trim after progress");
+        // Floor reached: stop, report, and send nothing while paused.
+        let floor = TrimOutcome {
+            at_floor: true,
+            ..fits
+        };
+        reply.send(Some(floor)).unwrap();
+        for _ in 0..50 {
+            m.enforce_size_cap(&mut st).await;
+        }
+        assert!(next_trim(&mut rx).is_none());
+        assert!(health.is_degraded(SIZE_COMPONENT));
+        // After the pause, one more try; it cannot fit (freed nothing
+        // useful): stopped until the database grows, however long.
+        st.paused.as_mut().unwrap().until = None;
+        m.enforce_size_cap(&mut st).await;
+        let reply = next_trim(&mut rx).expect("a retry after the pause");
+        let useless = TrimOutcome {
+            events_removed: 10,
+            used_before: used,
+            used_after: used,
+            ..Default::default()
+        };
+        reply.send(Some(useless)).unwrap();
+        m.enforce_size_cap(&mut st).await;
+        st.paused.as_mut().unwrap().until = None;
+        for _ in 0..50 {
+            m.enforce_size_cap(&mut st).await;
+        }
+        assert!(next_trim(&mut rx).is_none());
+        let snap = health.snapshot();
+        let d = snap.degraded.iter().find(|d| d.component == SIZE_COMPONENT);
+        assert!(d.unwrap().reason.contains("other data"), "{d:?}");
     }
 
     #[test]
