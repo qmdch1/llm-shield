@@ -621,15 +621,15 @@ fn repeated_write_failures_back_off() {
     for i in 0..BACKOFF_AFTER {
         t.persist_at(false, now + Duration::from_secs(u64::from(i)), WALL_MS);
     }
-    assert_eq!(t.save_failures.load(Ordering::Relaxed), BACKOFF_AFTER);
-    let retry = t.save_retry_at.lock().unwrap().expect("backing off");
+    assert_eq!(t.save_backoff.failures(), BACKOFF_AFTER);
+    let retry = t.save_backoff.retry_at().expect("backing off");
     assert!(retry > now);
     // Periodic writes are skipped while backing off (no new attempt)...
     t.persist_at(false, now + Duration::from_secs(10), WALL_MS);
-    assert_eq!(t.save_failures.load(Ordering::Relaxed), BACKOFF_AFTER);
+    assert_eq!(t.save_backoff.failures(), BACKOFF_AFTER);
     // ... a shutdown write still tries, and the change is not lost.
     t.persist_at(true, now + Duration::from_secs(11), WALL_MS);
-    assert_eq!(t.save_failures.load(Ordering::Relaxed), BACKOFF_AFTER + 1);
+    assert_eq!(t.save_backoff.failures(), BACKOFF_AFTER + 1);
     assert!(t.needs_save());
     assert!(retry - now <= MAX_SAVE_BACKOFF);
 }

@@ -32,6 +32,7 @@ mod risk;
 mod server;
 pub mod sse;
 mod state;
+mod state_file;
 #[allow(dead_code)]
 mod stream_shape;
 pub mod strict_json;

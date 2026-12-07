@@ -10,24 +10,29 @@
 //! With a state path (`inbound.quota.persist`, file [`STATE_FILE`] next to
 //! the history database) the counters survive restarts:
 //! [`QuotaTracker::persist`] writes them (atomically: temp file in the same
-//! directory, then rename; mode 0600; a symlink at the target is replaced,
-//! never followed) when something was charged, and the file is loaded on
-//! start. Periods that ended while the proxy was down are dropped on load;
-//! a missing, oversized ([`MAX_STATE_READ`]), corrupt or foreign file is
-//! logged and ignored. In-flight reservations are not persisted.
+//! directory, removed again on any error, then rename; mode 0600; a
+//! symlink at the target is replaced, never followed; see
+//! [`crate::state_file`]) when something was charged, and the file is
+//! loaded on start, after removing stale temp files a crash or full disk
+//! left behind. After repeated write failures periodic writes back off (up
+//! to 30 minutes) and are logged once per failure streak. Periods that
+//! ended while the proxy was down are dropped on load; a missing, oversized
+//! ([`MAX_STATE_READ`]), corrupt or foreign file is logged and ignored.
+//! In-flight reservations are not persisted.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
+use std::time::Instant;
 
 use chrono::{Datelike, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use shield_config::QuotaConfig;
-use uuid::Uuid;
 
 use crate::auth::KeyEntry;
+use crate::state_file::{sweep_stale_tmp, write_atomic, FailureLog, SaveBackoff};
 
 /// Name of the persisted state file (next to the history database).
 pub(crate) const STATE_FILE: &str = "quota-state.json";
@@ -50,7 +55,8 @@ pub struct QuotaTracker {
     state_path: Option<PathBuf>,
     /// Counters changed since the last write.
     dirty: AtomicBool,
-    save_failing: AtomicBool,
+    /// Write failure streak and back-off (log once, not every minute).
+    save_backoff: SaveBackoff,
     save_lock: Mutex<()>,
 }
 
@@ -147,6 +153,12 @@ impl QuotaTracker {
     /// A tracker that persists to `state_path` (when given) and starts from
     /// the counters stored there.
     pub fn with_state_path(state_path: Option<PathBuf>) -> Arc<Self> {
+        if let Some(path) = &state_path {
+            let removed = sweep_stale_tmp(path);
+            if removed > 0 {
+                tracing::info!(target: "shield::quota", removed, path = %path.display(), "removed stale quota state temp files");
+            }
+        }
         let mut map = HashMap::new();
         if let Some(file) = state_path.as_deref().and_then(read_state) {
             let day = today();
@@ -173,7 +185,7 @@ impl QuotaTracker {
             map: Mutex::new(map),
             state_path,
             dirty: AtomicBool::new(false),
-            save_failing: AtomicBool::new(false),
+            save_backoff: SaveBackoff::default(),
             save_lock: Mutex::new(()),
         })
     }
@@ -309,16 +321,36 @@ impl QuotaTracker {
     }
 
     /// Writes the state file if counters changed (logs failures). With
-    /// `wait` false, returns at once when another write is in progress.
+    /// `wait` false (periodic writes), returns at once when another write
+    /// is in progress, and after repeated failures skips writes for a
+    /// growing interval (see [`SaveBackoff`]); a waiting write (shutdown)
+    /// always tries.
     pub(crate) fn persist(&self, wait: bool) {
+        self.persist_at(wait, Instant::now());
+    }
+
+    fn persist_at(&self, wait: bool, now: Instant) {
+        if !wait && self.save_backoff.skip(now) {
+            return;
+        }
         match self.save(wait) {
-            Ok(()) => self.save_failing.store(false, Ordering::Relaxed),
+            Ok(()) => {
+                if self.save_backoff.succeeded() {
+                    tracing::info!(target: "shield::quota", "quota state written again");
+                }
+            }
             Err(e) => {
                 let path = self.state_path.as_deref().unwrap_or(Path::new(STATE_FILE));
-                if self.save_failing.swap(true, Ordering::Relaxed) {
-                    tracing::debug!(target: "shield::quota", path = %path.display(), error = %e, "cannot write quota state");
-                } else {
-                    tracing::warn!(target: "shield::quota", path = %path.display(), error = %e, "cannot write quota state (will retry)");
+                match self.save_backoff.failed(now) {
+                    (n, FailureLog::BackingOff) => {
+                        tracing::warn!(target: "shield::quota", path = %path.display(), error = %e, failures = n, "quota state writes keep failing; retrying less often (up to every 30m)");
+                    }
+                    (n, FailureLog::Repeat) => {
+                        tracing::debug!(target: "shield::quota", path = %path.display(), error = %e, failures = n, "cannot write quota state");
+                    }
+                    (_, FailureLog::First) => {
+                        tracing::warn!(target: "shield::quota", path = %path.display(), error = %e, "cannot write quota state (will retry)");
+                    }
                 }
             }
         }
@@ -412,29 +444,6 @@ fn read_state(path: &Path) -> Option<StateFile> {
         Ok(_) => warn("quota state file has an unsupported version"),
         Err(e) => warn(&format!("quota state file is corrupt ({e})")),
     }
-}
-
-/// Writes `data` to a new 0600 temp file in `path`'s directory and renames
-/// it over `path` (a symlink at `path` is replaced, not followed).
-fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.tmp", Uuid::now_v7().simple()));
-    let tmp = PathBuf::from(tmp);
-    {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
 }
 
 impl Reservation {
@@ -533,6 +542,7 @@ impl Drop for StreamMeter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
 
     #[test]
     fn reserve_settle_release() {
@@ -801,6 +811,74 @@ mod tests {
             .settle(4);
         q.persist(true);
         assert!(q.needs_save(), "retried later");
+    }
+
+    fn tmp_files(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn stale_temp_files_are_swept_at_startup() {
+        let dir = TempDir::new();
+        for n in ["a1", "b2"] {
+            std::fs::write(dir.0.join(format!("{STATE_FILE}.{n}.tmp")), b"partial").unwrap();
+        }
+        std::fs::write(dir.0.join("risk-state.json.x.tmp"), b"keep").unwrap();
+        std::fs::create_dir(dir.0.join(format!("{STATE_FILE}.dir.tmp"))).unwrap();
+        // Without a state path nothing is touched.
+        let _ = QuotaTracker::with_state_path(None);
+        assert_eq!(tmp_files(&dir.0).len(), 4);
+        let _q = QuotaTracker::with_state_path(Some(dir.state()));
+        assert_eq!(
+            tmp_files(&dir.0),
+            vec![
+                format!("{STATE_FILE}.dir.tmp"),
+                "risk-state.json.x.tmp".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_writes_leave_no_temp_file_and_back_off() {
+        let dir = TempDir::new();
+        // The target is a directory: every rename fails.
+        std::fs::create_dir(dir.state()).unwrap();
+        let q = QuotaTracker::with_state_path(Some(dir.state()));
+        q.reserve_limits(&[bucket("k", Some(10), None)], 4)
+            .unwrap()
+            .settle(4);
+        let now = Instant::now();
+        for i in 0..crate::state_file::BACKOFF_AFTER {
+            q.persist_at(false, now + std::time::Duration::from_secs(u64::from(i)));
+            assert!(tmp_files(&dir.0).is_empty(), "{:?}", tmp_files(&dir.0));
+        }
+        assert_eq!(q.save_backoff.failures(), crate::state_file::BACKOFF_AFTER);
+        let retry = q.save_backoff.retry_at().expect("backing off");
+        assert!(retry > now && retry - now <= crate::state_file::MAX_SAVE_BACKOFF);
+        // Periodic writes are skipped while backing off...
+        q.persist_at(false, now + std::time::Duration::from_secs(10));
+        assert_eq!(q.save_backoff.failures(), crate::state_file::BACKOFF_AFTER);
+        // ... a shutdown write still tries; nothing is lost.
+        q.persist_at(true, now + std::time::Duration::from_secs(11));
+        assert_eq!(
+            q.save_backoff.failures(),
+            crate::state_file::BACKOFF_AFTER + 1
+        );
+        assert!(q.needs_save());
+        // Fixed: the next write succeeds and ends the streak.
+        std::fs::remove_dir(dir.state()).unwrap();
+        q.persist_at(true, now + std::time::Duration::from_secs(12));
+        assert!(!q.needs_save());
+        assert_eq!(q.save_backoff.failures(), 0);
+        assert!(q.save_backoff.retry_at().is_none());
+        assert!(tmp_files(&dir.0).is_empty());
     }
 
     #[test]

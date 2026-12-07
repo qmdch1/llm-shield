@@ -430,70 +430,14 @@ pub fn store_baselines(path: &Path, baselines: &HashMap<String, Baseline>) -> st
         })
         .collect();
     let doc = json!({"version": STATE_VERSION, "models": models});
-    write_atomic(path, doc.to_string().as_bytes(), |f, b| {
-        std::io::Write::write_all(f, b)
-    })
+    crate::state_file::write_atomic(path, doc.to_string().as_bytes())
 }
 
-/// Temp file + fsync + rename. The temp file is removed on any error after
-/// it was created. `write` is a seam for tests to simulate a full disk.
-fn write_atomic(
-    path: &Path,
-    data: &[u8],
-    write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.tmp", Uuid::now_v7().simple()));
-    let tmp = PathBuf::from(tmp);
-    let result = (|| {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
-        write(&mut f, data)?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
-}
-
-/// Removes stale `<state file name>*.tmp` regular files next to the state
+/// Removes stale `<state file>.<id>.tmp` regular files next to the state
 /// file (left by an earlier crash or full disk). Symlinks are never followed.
 /// Returns the number of files removed.
 pub fn sweep_stale_tmp(path: &Path) -> usize {
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-        return 0;
-    };
-    let dir = if dir.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        dir
-    };
-    let name = name.to_string_lossy().to_string();
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut removed = 0;
-    for e in rd.filter_map(Result::ok) {
-        let fname = e.file_name().to_string_lossy().to_string();
-        if fname.len() <= name.len() || !fname.starts_with(&name) || !fname.ends_with(".tmp") {
-            continue;
-        }
-        let p = e.path();
-        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file())
-            && std::fs::remove_file(&p).is_ok()
-        {
-            removed += 1;
-        }
-    }
+    let removed = crate::state_file::sweep_stale_tmp(path);
     if removed > 0 {
         tracing::info!(target: "shield::integrity", removed, path = %path.display(), "removed stale integrity temp files");
     }
@@ -1879,7 +1823,7 @@ mod tests {
     #[test]
     fn tmp_file_removed_when_write_fails() {
         let path = tmp_path("wfail.json");
-        let err = write_atomic(&path, b"{}", |f, b| {
+        let err = crate::state_file::write_atomic_with(&path, b"{}", |f, b| {
             std::io::Write::write_all(f, &b[..1])?;
             Err(std::io::Error::other("disk full"))
         });
