@@ -52,14 +52,25 @@ def shield_user_headers(secret: bytes, key_id: str, user: str) -> dict:
 - The IP block list is checked before authentication for **every** request. A request on a blocked IP gets through only with a **valid** credential (API key or JWT), which is then checked against its own key / user block. Any invalid credential (bogus key, `Authorization: Basic ...`) on a blocked IP is refused with 403.
 - Rejections of unauthenticated traffic (404, admin-endpoint probes, 401, 429, IP deny) are rate limited per IP before any event is emitted, and summarized: at most one event per IP and rule per 60 seconds, with the number of suppressed repeats in the finding evidence.
 
+## What Counts as a Strike
+
+Only evidence of an attack by the requester counts toward a block. These never do: detector failures (timeouts, guard outages, `detect_budget_exhausted`), blocks by the risk engine (`risk.cumulative`, `risk.oracle`), request-shape and parameter-policy rejections (unknown or server-owned fields, size limits), rate limits, authentication failures (brute force is counted separately, see `auth_failure_threshold`), and anything found in tool results, retrieved documents, model responses or egress traffic. Canary leaks, PII and secret findings are also not strikes. Add your own with `no_strike_rules` (rule ids or categories).
+
+- `strike_dedup_window` (default `60s`): the same rule and stage by one principal within the window counts once, so an agent retrying a rejected request does not collect several strikes.
+- `strike_threshold` (default 3) strikes within `window` trigger the first block.
+- **Shared addresses.** An IP-only principal (an unauthenticated client, or `identity_priority` resolving to the IP) may be a NAT or a chat front-end used by many people. `shared_ip_policy`: `threshold` (default) needs `ip_strike_threshold` (default 10) strikes, and an instant trigger from request content counts as one strike (only transport-level triggers, e.g. probes, block at once); `alert_only` blocks IP-only principals only on transport-level triggers; `block` applies the same rules as keys and users (the 0.1.0 behaviour).
+- An address taken from `X-Forwarded-For` (via `trusted_proxies`) never escalates beyond level 1.
+- `never_block_keys` (API key ids) and `never_block_users` (signed user ids) work like `never_block_ip`: violations are logged and alerted, never blocked.
+- A key without a signed user is not blocked as a whole: the evidence blocks that key from that client IP only.
+
 ## Immediate-Block Signals
 
 **Safe to block immediately** (protocol level; a legitimate user would never produce these)
 - HTTP Request Smuggling attempts, abnormal header manipulation
-- Scans of LLM server admin endpoints (`/api/pull`, `/api/delete`, `/metrics`, etc.)
+- Scans of management and scanner endpoints (`/api/pull`, `/api/delete`, `/v1/load_lora_adapter`, `/admin`, `/.env`, `/.git/*`, `/wp-admin`, path traversal, etc.). Health and discovery paths (`/health`, `/metrics`, `/version`, `/api/tags`, `/api/version`, ...) and the native Ollama/TGI/llama.cpp inference paths are a plain 404 `path_not_allowed`, not a probe: chat front-ends poll them, and the 404 names the supported routes.
 - Known CVE exploit payloads
 - Repeated authentication failures
-- Chat-template special token injection
+- Chat-template special token injection (opt-in: not in the example `instant_triggers`, because documents and code legitimately contain such tokens; its strikes still count toward `strike_threshold`)
 - Instructions hidden with Unicode Tag characters
 - DoS patterns such as H2 Rapid Reset
 
@@ -75,15 +86,16 @@ def shield_user_headers(secret: bytes, key_id: str, user: str) -> dict:
 | 1st | Blocked for 10 minutes |
 | 2nd (within 24 hours) | Blocked for 1 hour |
 | 3rd | Blocked for 24 hours |
-| 4th or more | Indefinite; an admin must release it manually |
+| 4th or more | Stays at the last timed step (24 hours); an automatic block is never indefinite. An indefinite block (the `manual` step) is applied only by an admin (`POST /admin/blocks`) and must be released manually |
 
 - Each time a block is applied, send a `principal.quarantined` notification and include a link to the release API in it.
+- **Release forgives.** `POST /admin/blocks/{target}/release` (and `DELETE /admin/blocks/{target}`) ends the block and resets the principal's strikes and escalation level, and the principal's risk score is cleared too; the audit rows stay. `POST /admin/blocks/{target}/forgive` resets the same state without a block being active. A principal that re-offends after a release starts again at level 1.
 - Both blocks and releases are recorded in `block_history` ([04. Notifications and History](04-notification-history.md)).
 - With `auto_block.kernel_drop` on, IPs that attack repeatedly are also added to nftables sets so their packets are dropped in the kernel before they reach Shield:
-  - Qualifying blocks are plain IP and unauthenticated-IP blocks at level `after_level` (default 3) or higher, plus any indefinite IP block. Key, user and key-from-IP blocks never reach the kernel, nor do addresses in `never_block_ip` / `trusted_proxies`, loopback, or shadow mode.
-  - Timed blocks get an nft element timeout, so the kernel expires them even if Shield is down; releases remove the element; Shield re-syncs the sets from its persisted blocks at startup and after a queue overflow.
+  - Qualifying blocks are all-scope IP blocks (applying to everyone behind the address) at level `after_level` (default 3) or higher, plus indefinite ones, that come from the admin API or from attack evidence where the client IP is the TCP peer (not taken from `X-Forwarded-For`). Unauthenticated-only IP blocks never reach the kernel (they must not cut off authenticated users behind the same NAT), nor do key, user and key-from-IP blocks, probe-only or auth-failure blocks, addresses in `never_block_ip` / `trusted_proxies`, loopback, or shadow mode.
+  - Timed blocks get an nft element timeout, so the kernel expires them even if Shield is down; releases remove the element; Shield re-syncs the sets from its persisted blocks at startup, after a queue overflow, after a failed `nft` run, and every `resync_interval` (default `5m`, `0s` = off; a flush and re-add, so elements lost to a firewall reload come back).
   - `ipset: "shield_block"` means table `inet shield`, sets `shield_block` (IPv4) and `shield_block6` (IPv6 /64 networks); `"<inet|ip|ip6> <table> <set>"` picks another table. Load [`deploy/kernel-drop/shield-block.nft`](../deploy/kernel-drop/shield-block.nft) first and give the service `CAP_NET_ADMIN` ([`deploy/kernel-drop/README.md`](../deploy/kernel-drop/README.md)); `shield doctor` checks both.
-  - `nft` runs without a shell, with argument lists built from parsed addresses and validated names, from one background task (bounded queue, batched, 5 s timeout per call). Failures raise one `system.degraded` event per failure streak.
+  - `nft` runs without a shell, with argument lists built from parsed addresses and validated names, from one background task (bounded queue, batched, 5 s timeout per call). Failures raise one `system.degraded` event per failure streak. A `kernel_drop` configuration or start error (e.g. an invalid `ipset` name) disables kernel drop with an ERROR and `system.degraded`; Shield keeps refusing blocked clients itself.
   - The drop rule sits on the input hook: Docker-published ports (forward hook) and clients behind trusted proxies are not covered.
 
 ## Configuration Example
@@ -98,11 +110,16 @@ auto_block:
     - http_smuggling
     - admin_endpoint_probe
     - known_exploit
-    - special_token_injection
     - unicode_tag_smuggling
     - auth_bruteforce
   no_auto_block_stages: [tool_result, rag_context]
   escalation: [10m, 1h, 24h, manual]
   window: 24h
-  kernel_drop: { enabled: true, ipset: "shield_block", after_level: 3 }
+  never_block_keys: []           # key ids that are only logged / alerted
+  never_block_users: []
+  shared_ip_policy: threshold    # threshold | alert_only | block
+  ip_strike_threshold: 10        # for IP-only principals
+  strike_dedup_window: 60s
+  no_strike_rules: []
+  kernel_drop: { enabled: true, ipset: "shield_block", after_level: 3, resync_interval: 5m }
 ```
