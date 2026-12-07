@@ -316,10 +316,48 @@ pub enum TlsVersion {
 #[serde(deny_unknown_fields)]
 pub struct UpstreamConfig {
     pub url: String,
+    /// Longest wait for the upstream response headers of a streaming
+    /// request (time to the stream start, which on some servers includes
+    /// queueing and prefill) and the whole-request timeout of
+    /// `GET /v1/models`. It does not bound a stream once it has started
+    /// (see `idle_timeout_s`, `max_stream_s`) nor a non-streaming
+    /// generation (see `max_response_s`). In 0.1.0 it was a total timeout
+    /// of every request, which cut long streams with no signal.
     #[serde(default = "d_upstream_timeout")]
     pub timeout_s: u64,
     #[serde(default = "d_connect_timeout")]
     pub connect_timeout_s: u64,
+    /// Longest gap between two pieces of an upstream response body
+    /// (stream chunks, or the body of a non-streaming response once its
+    /// headers arrived). A stream that stalls this long ends with an
+    /// OpenAI-style `error` event. `0` = no idle limit.
+    #[serde(default = "d_idle_timeout")]
+    pub idle_timeout_s: u64,
+    /// Longest total duration of a streamed response, measured from the
+    /// request; reaching it ends the stream with an `error` event.
+    /// `0` (default) = unlimited (the idle timeout still applies).
+    #[serde(default)]
+    pub max_stream_s: u64,
+    /// Longest total time of a non-streaming generation request (headers
+    /// and body; servers send the headers only once the whole answer is
+    /// generated). The effective limit is at least `timeout_s`. `0` = no
+    /// total limit (only the idle timeout applies once headers arrived).
+    #[serde(default = "d_max_response")]
+    pub max_response_s: u64,
+    /// Largest non-streaming upstream response body accepted, in MiB
+    /// (embeddings of large batches are big: 400 × 4096 floats ≈ 30 MiB).
+    /// Larger bodies get 502 `upstream_response_too_large`.
+    #[serde(default = "d_max_response_mb")]
+    pub max_response_mb: u64,
+    /// Budget, in MiB, for non-streaming upstream response bodies held in
+    /// memory at the same time across all requests (peak memory per
+    /// buffered byte is about 2-3x while it is parsed and rebuilt). When it
+    /// is exhausted a response waits briefly, then gets 503 with
+    /// `Retry-After`. A single body never needs more than the whole
+    /// budget: bodies larger than it are refused like over
+    /// `max_response_mb`. `0` = unlimited.
+    #[serde(default = "d_max_buffered_response_mb")]
+    pub max_buffered_response_mb: u64,
     /// Internal credential sent upstream as `Authorization: Bearer`. The
     /// client's credential is never forwarded.
     #[serde(default)]
@@ -362,6 +400,50 @@ fn d_upstream_timeout() -> u64 {
 }
 fn d_connect_timeout() -> u64 {
     5
+}
+fn d_idle_timeout() -> u64 {
+    300
+}
+fn d_max_response() -> u64 {
+    1800
+}
+fn d_max_response_mb() -> u64 {
+    64
+}
+fn d_max_buffered_response_mb() -> u64 {
+    512
+}
+
+impl UpstreamConfig {
+    /// Fatal configuration errors of the timeout and size settings
+    /// (`url`, `timeout_s` and `cache_salt_secret` are checked by the
+    /// config-wide validation).
+    pub fn validate(&self) -> Vec<String> {
+        let mut e = Vec::new();
+        if self.max_response_mb == 0 || self.max_response_mb > 4096 {
+            e.push("upstream.max_response_mb must be in 1..=4096".into());
+        }
+        if self.max_buffered_response_mb > 1 << 20 {
+            e.push("upstream.max_buffered_response_mb must be <= 1048576".into());
+        }
+        e
+    }
+
+    /// Non-fatal warnings for the timeout settings.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut w = Vec::new();
+        if self.idle_timeout_s != 0 && self.idle_timeout_s < 30 {
+            w.push(format!(
+                "upstream.idle_timeout_s is {}s: long prefills and queueing on a busy model \
+                 server can be silent for longer and would be cut",
+                self.idle_timeout_s
+            ));
+        }
+        if self.max_stream_s != 0 && self.max_stream_s < self.timeout_s {
+            w.push("upstream.max_stream_s is shorter than upstream.timeout_s".into());
+        }
+        w
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
