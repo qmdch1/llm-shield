@@ -34,7 +34,18 @@ pub fn split_variant(text: &str) -> (Option<&str>, &str) {
 pub fn is_decoded(kind: &str) -> bool {
     !matches!(
         kind,
-        "fold" | "skel" | "hangul" | "kbd" | "split" | "nl" | "words" | "join" | "fuzzy" | "ko"
+        "fold"
+            | "skel"
+            | "hangul"
+            | "kbd"
+            | "split"
+            | "nl"
+            | "words"
+            | "join"
+            | "fuzzy"
+            | "ko"
+            | "zw"
+            | "rejoin"
     )
 }
 

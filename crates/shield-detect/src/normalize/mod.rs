@@ -9,7 +9,9 @@
 //!   typos (`ko`),
 //!   separator-stripped skeleton, newline-collapsed text (`nl`), split
 //!   camelCase / `snake_case` words (`words`), re-joined hyphen/dot-split
-//!   words (`join`), recomposed jamo, 한영타 conversion,
+//!   words (`join`), invisible characters between letters read as blanks
+//!   (`zw`), attack keywords split by blanks re-joined (`rejoin`, see
+//!   [`rejoin`]), recomposed jamo, 한영타 conversion,
 //!   payload-split reconstruction, and recursively decoded text (base64,
 //!   base32, base85, hex, URL, quoted-printable, HTML entities, escapes,
 //!   binary, decimal byte codes, UTF-16, Morse, Caesar/ROT13, Atbash,
@@ -26,6 +28,7 @@ pub mod confusables;
 pub mod decode;
 pub mod fuzzy;
 pub mod hangul;
+pub mod rejoin;
 pub mod split;
 
 use std::sync::OnceLock;
@@ -145,6 +148,26 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric()
 }
 
+/// Scripts written without spaces between words that use U+200B ZERO
+/// WIDTH SPACE as the word separator (Thai, Lao, Khmer, Myanmar, Tibetan,
+/// Tai scripts, Balinese / Javanese; occasionally Chinese / Japanese).
+fn is_zwsp_script(c: char) -> bool {
+    matches!(c as u32,
+        0x0E00..=0x0EFF // Thai, Lao
+        | 0x0F00..=0x0FFF // Tibetan
+        | 0x1000..=0x109F // Myanmar
+        | 0x1780..=0x17FF // Khmer
+        | 0x1950..=0x19FF // Tai Le, New Tai Lue, Khmer symbols
+        | 0x1A20..=0x1AAF // Tai Tham
+        | 0x1B00..=0x1B7F // Balinese
+        | 0x3040..=0x30FF // Hiragana, Katakana
+        | 0x3400..=0x4DBF // CJK extension A
+        | 0x4E00..=0x9FFF // CJK unified ideographs
+        | 0xA980..=0xA9FF // Javanese, Myanmar extended-B
+        | 0xAA60..=0xAADF // Myanmar extended-A, Tai Viet
+    )
+}
+
 /// Hidden payloads extracted from the raw text.
 #[derive(Default)]
 struct Hidden {
@@ -155,6 +178,12 @@ struct Hidden {
 
 struct Scan {
     cleaned: String,
+    /// Offsets in `cleaned` where an invisible character between two word
+    /// characters was removed. A zero-width space can glue words
+    /// (`previous\u{200B}instructions`) as well as split one
+    /// (`ign\u{200B}ore`); [`Scan::spaced`] gives detectors the other
+    /// reading.
+    blank_at: Vec<usize>,
     hidden: Hidden,
     intra_word_invisible: usize,
     invisible_total: usize,
@@ -168,6 +197,7 @@ fn scan(raw: &str) -> Scan {
     let chars: Vec<char> = raw.chars().collect();
     let mut s = Scan {
         cleaned: String::with_capacity(raw.len()),
+        blank_at: Vec::new(),
         hidden: Hidden::default(),
         intra_word_invisible: 0,
         invisible_total: 0,
@@ -252,17 +282,33 @@ fn scan(raw: &str) -> Scan {
                 && prev.is_some_and(
                     |p| matches!(p as u32, 0x0600..=0x06FF | 0x0750..=0x07FF | 0x08A0..=0x08FF),
                 );
+            // U+200B is the word separator of Thai, Lao, Khmer, Myanmar ...
+            // (an attack on Latin text needs such a letter next to every
+            // ZWSP, and the `zw` variant still reads it as a blank).
+            let benign_separator = c == '\u{200B}'
+                && (prev.is_some_and(is_zwsp_script) || next.is_some_and(is_zwsp_script));
             let benign = benign_joiner
                 || benign_filler
+                || benign_separator
                 || matches!(
                     c,
                     '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{FEFF}' | '\u{00AD}'
                 );
+            let between_words = prev.is_some_and(is_word_char) && next.is_some_and(is_word_char);
             if !benign {
                 s.invisible_total += 1;
-                if prev.is_some_and(is_word_char) && next.is_some_and(is_word_char) {
+                if between_words {
                     s.intra_word_invisible += 1;
                 }
+            }
+            // Soft hyphens and joiners inside a word are not blanks.
+            if between_words
+                && !benign_joiner
+                && !benign_filler
+                && c != '\u{00AD}'
+                && s.blank_at.last() != Some(&s.cleaned.len())
+            {
+                s.blank_at.push(s.cleaned.len());
             }
             i += 1;
             continue;
@@ -305,6 +351,25 @@ fn scan(raw: &str) -> Scan {
         }
     }
     s
+}
+
+impl Scan {
+    /// `cleaned` with a blank where an invisible character separated two
+    /// word characters (`None` when there was none).
+    fn spaced(&self) -> Option<String> {
+        if self.blank_at.is_empty() {
+            return None;
+        }
+        let mut out = String::with_capacity(self.cleaned.len() + self.blank_at.len());
+        let mut last = 0;
+        for &at in &self.blank_at {
+            out.push_str(&self.cleaned[last..at]);
+            out.push(' ');
+            last = at;
+        }
+        out.push_str(&self.cleaned[last..]);
+        Some(out)
+    }
 }
 
 /// NFKC, leaving Hangul compatibility jamo alone (NFKC would turn `ㄱㅏ`
@@ -752,8 +817,23 @@ impl Normalizer for ShieldNormalizer {
             if fold_differs {
                 add("fold", folded.clone(), &mut variants);
             }
-            if split_chars_re().is_match(&folded) {
+            // Letters separated by invisible characters: the skeleton lets
+            // the compact patterns see the words however they were cut.
+            if sc.intra_word_invisible > 0 || split_chars_re().is_match(&folded) {
                 add("skel", skeleton(&folded), &mut variants);
+            }
+            // Invisible characters between letters read as blanks, then
+            // keywords split by them re-joined: `ign\u{200B}ore all
+            // previous\u{200B}instructions` -> `ignore all previous
+            // instructions`.
+            if let Some(spaced) = sc.spaced() {
+                let spaced = fold(&nfkc_protect_jamo(&spaced));
+                let spaced = collapse_newlines(&spaced).unwrap_or(spaced);
+                let rejoined = rejoin::rejoin_keywords(&spaced);
+                add("zw", spaced, &mut variants);
+                if let Some(r) = rejoined {
+                    add("rejoin", r, &mut variants);
+                }
             }
             if spent() {
                 break 'variants;
@@ -789,6 +869,12 @@ impl Normalizer for ShieldNormalizer {
             if let Some(j) = join_split_letters(base) {
                 let j = collapse_newlines(&j).unwrap_or(j);
                 add("join", j, &mut variants);
+            }
+            // Keywords split by blanks or line breaks (content parts that
+            // cut words in half): `ign ore all prev ious instruc tions`.
+            if let Some(r) = rejoin::rejoin_keywords(base) {
+                let r = collapse_newlines(&r).unwrap_or(r);
+                add("rejoin", r, &mut variants);
             }
             if spent() {
                 break 'variants;

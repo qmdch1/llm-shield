@@ -103,7 +103,7 @@ impl Detector for GuardDetector {
 }
 
 /// Variant kinds (see `shield_detect::variant`) the guard does not judge.
-const SKIP_VARIANTS: &[&str] = &["nl", "words", "join", "skel"];
+const SKIP_VARIANTS: &[&str] = &["nl", "words", "join", "skel", "zw", "rejoin"];
 
 /// Splits a `U+FDD0 kind U+FDD1 body` tagged variant (see
 /// `shield_detect::variant`); untagged text is returned as is.
