@@ -7,7 +7,17 @@
 //! tool-result text, and (bounded) every client-controlled segment in
 //! conversation order (tool definitions first, then the messages), which
 //! catches a payload split across roles (assistant / system / tool
-//! description + user).
+//! description + user). The cross-role job is inspected in the most
+//! indirect stage among the segments it covers (`tool_result` when it
+//! includes a tool result), so stage caps (`stages.tool_result.max_action`)
+//! and `auto_block.no_auto_block_stages` apply to what it finds: tool or
+//! document text quoting an attack is not re-tagged as the user's prompt.
+//!
+//! [`InboundResult::fresh`] lists, per segment that is new in this request
+//! (the user / tool messages after the last assistant message; never
+//! system, developer, assistant or tool-definition text), the findings of
+//! that segment's own job, for cumulative risk (`crate::risk`): text a
+//! conversation re-sends on every turn must not be scored again each time.
 //!
 //! Normalization and each detector pass run off the async runtime (see
 //! [`offload`]; normalization and the cheap pass share one hop) under a
@@ -15,7 +25,12 @@
 //! past its budget (it is reported as timed out). Cheap work (normalizer,
 //! rule detectors) uses `inbound.detector_timeout_ms`; the expensive pass
 //! (guard model) uses its own timeout (`guard.timeout`), see
-//! [`PassTimeouts`].
+//! [`PassTimeouts`]. Failures of the expensive pass follow
+//! `guard.failure_policy` (default `open`), not the global one: with `open`
+//! they go to [`InboundResult::degraded`] (the request is judged by the
+//! cheap detectors alone) and a `system.degraded` event is published,
+//! except for fail-fast calls while the circuit breaker is open, which are
+//! announced once per open window.
 //!
 //! The request task cannot stop a job it stopped waiting for, so each job
 //! also runs inside a detection budget ([`shield_core::budget`], D114): the
@@ -34,6 +49,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures::future::join_all;
+use shield_config::FailurePolicy;
 use shield_core::budget::{self, Exhausted};
 use shield_core::{
     Action, Cost, Detector, DetectorError, EventKind, Finding, InspectCtx, Normalizer, Registry,
@@ -52,6 +68,9 @@ const NORMALIZER_ID: &str = "normalizer";
 /// Prefix of the error the guard returns once per circuit-breaker open
 /// window (`shield_guard::BREAKER_OPENED`).
 const GUARD_BREAKER_OPENED: &str = "guard circuit breaker opened";
+/// Error of every other fail-fast call while the breaker is open
+/// (`shield_guard::BREAKER_OPEN`; announced once, not per request).
+const GUARD_BREAKER_OPEN: &str = "guard circuit breaker open";
 
 /// Size bound of the cross-role joined text. Past it, only the first and
 /// last [`JOIN_EDGE_BYTES`] of each segment are joined (a split payload
@@ -69,6 +88,13 @@ pub struct PassTimeouts {
     /// Bytes of normalized text (all jobs, variants included) the detectors
     /// may scan for one request (`inbound.detect_budget_bytes`, D114).
     pub budget_bytes: usize,
+    /// What an expensive-pass failure does (`guard.failure_policy`).
+    pub expensive_failure: FailurePolicy,
+}
+
+/// `guard.failure_policy` default, for callers that do not pass it.
+fn default_expensive_failure() -> FailurePolicy {
+    shield_config::GuardConfig::default().failure_policy
 }
 
 /// `inbound.detect_budget_bytes` default, for callers that pass only
@@ -93,10 +119,25 @@ impl From<(Duration, Duration)> for PassTimeouts {
 /// `(cheap, expensive, budget_bytes)`.
 impl From<(Duration, Duration, usize)> for PassTimeouts {
     fn from((cheap, expensive, budget_bytes): (Duration, Duration, usize)) -> Self {
+        Self::from((cheap, expensive, budget_bytes, default_expensive_failure()))
+    }
+}
+
+/// `(cheap, expensive, budget_bytes, guard.failure_policy)`.
+impl From<(Duration, Duration, usize, FailurePolicy)> for PassTimeouts {
+    fn from(
+        (cheap, expensive, budget_bytes, expensive_failure): (
+            Duration,
+            Duration,
+            usize,
+            FailurePolicy,
+        ),
+    ) -> Self {
         Self {
             cheap,
             expensive,
             budget_bytes,
+            expensive_failure,
         }
     }
 }
@@ -111,6 +152,10 @@ pub struct InboundResult {
     pub findings: Vec<Finding>,
     /// (detector id, error) for detectors that failed or timed out.
     pub failures: Vec<(&'static str, DetectorError)>,
+    /// Expensive-pass (guard) failures let through by
+    /// `guard.failure_policy: open` (already published as
+    /// `system.degraded`; not in `failures`).
+    pub degraded: Vec<(&'static str, DetectorError)>,
     /// Normalized user-visible prompt text (for response correlation).
     pub prompt_text: String,
     /// Normalized text of the latest user message (or completion prompt):
@@ -119,12 +164,31 @@ pub struct InboundResult {
     /// Raw text of client `system` / `developer` segments (for response
     /// leakage checks).
     pub system_text: String,
+    /// Segments new in this request that produced findings (see the module
+    /// docs), with the findings of their own job only.
+    pub fresh: Vec<FreshContent>,
+    /// `(job, finding)` for every finding of a per-segment job.
+    job_findings: Vec<(usize, Finding)>,
+}
+
+/// A segment that is new in this request (user turn, prompt, or tool result
+/// after the last assistant message) and what was found in it.
+#[derive(Debug, Clone)]
+pub struct FreshContent {
+    /// Hash of the segment text (in-process only; dedupes re-sent turns).
+    pub fingerprint: u64,
+    pub stage: Stage,
+    /// Normalizer and detector findings of this segment's own job (joined
+    /// jobs excluded).
+    pub findings: Vec<Finding>,
 }
 
 #[derive(Clone)]
 struct Job {
     ctx: InspectCtx,
     texts: Vec<String>,
+    /// Index of the segment this job inspects (`None` for joined jobs).
+    segment: Option<usize>,
 }
 
 /// Appends the words of `text` to `out`, one space between words.
@@ -237,6 +301,8 @@ pub fn inbound_text_only(registry: &Registry, segments: &[Segment]) -> InboundRe
 struct Prepared {
     jobs: Vec<Job>,
     findings: Vec<Finding>,
+    /// Normalizer findings by segment index.
+    segment_findings: Vec<(usize, Finding)>,
     prompt_text: String,
     last_user: LastUser,
     /// Set when normalization stopped early on the detection budget (the
@@ -285,8 +351,25 @@ fn segment_ctx(base: &InspectCtx, seg: &Segment) -> InspectCtx {
     ctx
 }
 
+/// Role of the cross-role joined job (the special-token detector skips
+/// weak markers there: they were judged per segment). Must equal
+/// `shield_detect::special_tokens::CONVERSATION_ROLE`.
+pub(crate) const CONVERSATION_ROLE: &str = "conversation";
+
+/// The most indirect stage among `segments`: findings of a job that covers
+/// tool output or documents must not count as the user's own prompt.
+fn most_indirect(segments: &[Segment]) -> Stage {
+    if segments.iter().any(|s| s.stage == Stage::ToolResult) {
+        Stage::ToolResult
+    } else if segments.iter().any(|s| s.stage == Stage::RagContext) {
+        Stage::RagContext
+    } else {
+        Stage::RequestPrompt
+    }
+}
+
 /// Cross-segment (joined) jobs: user text, tool-result text, and every
-/// client segment across roles.
+/// client segment across roles (in the most indirect stage it covers).
 fn joined_jobs(segments: &[Segment]) -> Vec<(Stage, &'static str, String)> {
     let user = segments.iter().filter(|s| {
         s.stage == Stage::RequestPrompt && matches!(s.role.as_deref(), None | Some("user"))
@@ -295,7 +378,11 @@ fn joined_jobs(segments: &[Segment]) -> Vec<(Stage, &'static str, String)> {
     [
         (Stage::RequestPrompt, "user", joined_text(user)),
         (Stage::ToolResult, "tool", joined_text(tool)),
-        (Stage::RequestPrompt, "conversation", joined_all(segments)),
+        (
+            most_indirect(segments),
+            CONVERSATION_ROLE,
+            joined_all(segments),
+        ),
     ]
     .into_iter()
     .filter_map(|(stage, role, j)| j.filter(|j| !j.is_empty()).map(|j| (stage, role, j)))
@@ -323,16 +410,14 @@ fn prepare_into(
     base: &InspectCtx,
     segments: &[Segment],
 ) -> Result<(), Exhausted> {
-    for seg in segments {
+    for (si, seg) in segments.iter().enumerate() {
         budget::check()?;
         let normalized = normalizer.normalize(&seg.text);
-        p.findings.extend(
-            normalized
-                .findings
-                .iter()
-                .cloned()
-                .map(|f| f.with_stage(seg.stage)),
-        );
+        for f in &normalized.findings {
+            let f = f.clone().with_stage(seg.stage);
+            p.segment_findings.push((si, f.clone()));
+            p.findings.push(f);
+        }
         if seg.stage == Stage::RequestPrompt {
             if !p.prompt_text.is_empty() {
                 p.prompt_text.push('\n');
@@ -346,6 +431,7 @@ fn prepare_into(
         p.jobs.push(Job {
             ctx: segment_ctx(base, seg),
             texts,
+            segment: Some(si),
         });
     }
     budget::check()?;
@@ -358,7 +444,11 @@ fn prepare_into(
         ctx.message_index = None;
         let texts = make_texts(normalized);
         budget::charge(text_bytes(&texts))?;
-        p.jobs.push(Job { ctx, texts });
+        p.jobs.push(Job {
+            ctx,
+            texts,
+            segment: None,
+        });
     }
     Ok(())
 }
@@ -367,7 +457,7 @@ fn prepare_into(
 /// the raw text (and the request is marked degraded by the caller).
 fn prepare_raw(base: &InspectCtx, segments: &[Segment]) -> Prepared {
     let mut p = Prepared::default();
-    for seg in segments {
+    for (si, seg) in segments.iter().enumerate() {
         if seg.stage == Stage::RequestPrompt {
             if !p.prompt_text.is_empty() {
                 p.prompt_text.push('\n');
@@ -378,6 +468,7 @@ fn prepare_raw(base: &InspectCtx, segments: &[Segment]) -> Prepared {
         p.jobs.push(Job {
             ctx: segment_ctx(base, seg),
             texts: vec![seg.text.clone()],
+            segment: Some(si),
         });
     }
     for (stage, role, joined) in joined_jobs(segments) {
@@ -387,6 +478,7 @@ fn prepare_raw(base: &InspectCtx, segments: &[Segment]) -> Prepared {
         p.jobs.push(Job {
             ctx,
             texts: vec![joined],
+            segment: None,
         });
     }
     p
@@ -538,14 +630,15 @@ fn detect_blocking(
 ) {
     handle.block_on(async {
         let mut futs = Vec::new();
-        for job in jobs {
+        for (ji, job) in jobs.iter().enumerate() {
             for det in dets.iter().filter(|d| d.stages().contains(&job.ctx.stage)) {
                 for text in &job.texts {
                     futs.push(async move {
-                        let out = match budget::check() {
+                        let mut out = match budget::check() {
                             Ok(()) => run_one(det.as_ref(), &job.ctx, text, timeout).await,
                             Err(e) => Outcome::failed(det.id(), job.ctx.stage, e.into()),
                         };
+                        out.job = ji;
                         if let Ok(mut c) = collected.lock() {
                             c.push(out);
                         }
@@ -697,9 +790,11 @@ pub async fn run_inbound(
         }
     };
     result.findings.extend(prepared.findings);
+    let segment_findings = prepared.segment_findings;
     result.prompt_text = prepared.prompt_text;
     result.last_user_text = prepared.last_user.text;
     result.findings.extend(cheap.findings);
+    result.job_findings.extend(cheap.job_findings);
     for (id, e) in cheap.failures {
         push_failure(&mut result, id, e);
     }
@@ -711,26 +806,120 @@ pub async fn run_inbound(
     if has_expensive {
         let decided_block = registry.policy.decide(base, &result.findings).is_blocking();
         if !decided_block {
+            let mut expensive = InboundResult::default();
             let opened = run_pass(
                 registry,
                 &jobs,
                 Cost::Expensive,
                 timeouts.expensive,
-                &mut result,
+                &mut expensive,
             )
             .await;
-            for id in opened {
-                announce_guard_outage(registry, base, id).await;
+            result.findings.extend(expensive.findings);
+            result.job_findings.extend(expensive.job_findings);
+            for id in &opened {
+                announce_guard_outage(registry, base, id, timeouts.expensive_failure).await;
+            }
+            match timeouts.expensive_failure {
+                FailurePolicy::Closed => {
+                    for (id, e) in expensive.failures {
+                        push_failure(&mut result, id, e);
+                    }
+                }
+                FailurePolicy::Open => {
+                    if !expensive.failures.is_empty() {
+                        guard_degraded(registry, base, &expensive.failures, &opened).await;
+                    }
+                    result.degraded = expensive.failures;
+                }
             }
         }
     }
+    result.fresh = fresh_content(segments, &jobs, segment_findings, &mut result.job_findings);
     result
 }
 
+/// Segment indices that are new in this request: user / prompt / tool
+/// segments after the last assistant message (all of them when there is
+/// none). System, developer, assistant, tool-definition, response-format
+/// and request-parameter text is never fresh.
+fn fresh_segments(segments: &[Segment]) -> Vec<usize> {
+    let last_assistant = segments
+        .iter()
+        .filter(|s| s.role.as_deref() == Some("assistant"))
+        .map(|s| s.index)
+        .max();
+    segments
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            let authored = match s.stage {
+                Stage::RequestPrompt => matches!(s.role.as_deref(), None | Some("user")),
+                Stage::ToolResult | Stage::RagContext => true,
+                _ => false,
+            };
+            authored && last_assistant.is_none_or(|a| s.index > a)
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn fingerprint(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
+}
+
+/// [`InboundResult::fresh`]: fresh segments with their own findings.
+fn fresh_content(
+    segments: &[Segment],
+    jobs: &[Job],
+    segment_findings: Vec<(usize, Finding)>,
+    job_findings: &mut Vec<(usize, Finding)>,
+) -> Vec<FreshContent> {
+    let fresh = fresh_segments(segments);
+    let mut by_segment: HashMap<usize, Vec<Finding>> = HashMap::new();
+    for (si, f) in segment_findings {
+        if fresh.contains(&si) {
+            by_segment.entry(si).or_default().push(f);
+        }
+    }
+    for (ji, f) in std::mem::take(job_findings) {
+        if let Some(si) = jobs.get(ji).and_then(|j| j.segment) {
+            if fresh.contains(&si) {
+                by_segment.entry(si).or_default().push(f);
+            }
+        }
+    }
+    let mut out: Vec<FreshContent> = by_segment
+        .into_iter()
+        .map(|(si, findings)| {
+            let seg = &segments[si];
+            FreshContent {
+                fingerprint: fingerprint(&seg.text),
+                stage: seg.stage,
+                findings,
+            }
+        })
+        .collect();
+    out.sort_by_key(|c| c.fingerprint);
+    out
+}
+
 /// One loud `system.degraded` event per guard circuit-breaker open window
-/// (the per-request failure still follows `failure_policy`).
-async fn announce_guard_outage(registry: &Registry, base: &InspectCtx, id: &'static str) {
+/// (the per-request failure follows `guard.failure_policy`).
+async fn announce_guard_outage(
+    registry: &Registry,
+    base: &InspectCtx,
+    id: &'static str,
+    policy: FailurePolicy,
+) {
     tracing::error!(detector = id, "guard model circuit breaker open");
+    let evidence = match policy {
+        FailurePolicy::Open => "guard circuit breaker opened; requests are judged by the rule detectors alone until the cooldown ends (guard.failure_policy: open)",
+        FailurePolicy::Closed => "guard circuit breaker opened; requests are blocked until the cooldown ends (guard.failure_policy: closed)",
+    };
     let finding = Finding::new(
         id,
         "circuit_breaker_open",
@@ -739,7 +928,7 @@ async fn announce_guard_outage(registry: &Registry, base: &InspectCtx, id: &'sta
         1.0,
     )
     .with_stage(Stage::RequestPrompt)
-    .with_evidence("guard circuit breaker opened; failure_policy applies to every request until the cooldown ends");
+    .with_evidence(evidence);
     let ev = SecurityEvent::new(
         EventKind::SystemDegraded,
         base.source.clone(),
@@ -753,9 +942,60 @@ async fn announce_guard_outage(registry: &Registry, base: &InspectCtx, id: &'sta
     registry.publish(&ev).await;
 }
 
+/// `guard.failure_policy: open`: the request goes on without the guard's
+/// verdict; one `system.degraded` event for it. Fail-fast calls while the
+/// breaker is open were announced once for the whole window (no event per
+/// request).
+async fn guard_degraded(
+    registry: &Registry,
+    base: &InspectCtx,
+    failures: &[(&'static str, DetectorError)],
+    opened: &[&'static str],
+) {
+    let fresh: Vec<&(&'static str, DetectorError)> = failures
+        .iter()
+        .filter(|(id, e)| {
+            !opened.contains(id)
+                && !matches!(e, DetectorError::Failed(m) if m.starts_with(GUARD_BREAKER_OPEN))
+        })
+        .collect();
+    if fresh.is_empty() {
+        return;
+    }
+    tracing::warn!(detectors = ?fresh.iter().map(|f| f.0).collect::<Vec<_>>(), "guard model failed; request judged by the rule detectors alone (guard.failure_policy: open)");
+    let findings = fresh
+        .iter()
+        .map(|(id, e)| {
+            Finding::new(
+                *id,
+                "detector_failure",
+                shield_core::Category::DetectorFailure,
+                shield_core::Method::Deterministic,
+                1.0,
+            )
+            .with_stage(Stage::RequestPrompt)
+            .with_evidence(e.to_string())
+        })
+        .collect();
+    let ev = SecurityEvent::new(
+        EventKind::SystemDegraded,
+        base.source.clone(),
+        Stage::RequestPrompt,
+        Action::Allow,
+    )
+    .with_request(base.request_id, base.path.clone())
+    .with_severity(Severity::High)
+    .with_findings(findings)
+    .with_shadow(base.shadow)
+    .with_reason("guard model failure (guard.failure_policy: open)");
+    registry.publish(&ev).await;
+}
+
 /// Result of one detector on one text.
 struct Outcome {
     id: &'static str,
+    /// Index of the job in the pass.
+    job: usize,
     stage: Stage,
     /// Findings, partial when `error` is set.
     findings: Vec<Finding>,
@@ -768,6 +1008,7 @@ impl Outcome {
     fn failed(id: &'static str, stage: Stage, e: DetectorError) -> Self {
         Self {
             id,
+            job: 0,
             stage,
             findings: Vec::new(),
             error: Some(e),
@@ -820,15 +1061,18 @@ fn collect_pass(
     let mut got: HashMap<&'static str, usize> = HashMap::new();
     for Outcome {
         id,
+        job,
         stage,
         findings,
         error,
     } in outcomes
     {
         *got.entry(id).or_default() += 1;
-        result
-            .findings
-            .extend(findings.into_iter().map(|f| f.with_stage(stage)));
+        for f in findings {
+            let f = f.with_stage(stage);
+            result.job_findings.push((job, f.clone()));
+            result.findings.push(f);
+        }
         if let Some(e) = error {
             if matches!(&e, DetectorError::Failed(m) if m.starts_with(GUARD_BREAKER_OPENED))
                 && !opened.contains(&id)
@@ -870,6 +1114,7 @@ async fn run_one(det: &dyn Detector, ctx: &InspectCtx, text: &str, timeout: Dura
         // it found so far: keep it, and report the exhausted budget.
         Ok(Ok(findings)) => Outcome {
             id,
+            job: 0,
             stage: ctx.stage,
             findings,
             error: budget::exhausted().map(DetectorError::from),
@@ -1423,12 +1668,29 @@ mod tests {
                 sleep_ms: 0,
                 cost,
             }));
-            let r = run_inbound(&reg, &base(), &user("boom"), Duration::from_millis(500)).await;
+            let d = Duration::from_millis(500);
+            // The expensive pass (guard) follows `guard.failure_policy`.
+            let r = run_inbound(
+                &reg,
+                &base(),
+                &user("boom"),
+                (d, d, 1 << 20, FailurePolicy::Closed),
+            )
+            .await;
             assert!(
                 matches!(&r.failures[..], [("faulty", DetectorError::Failed(m))] if m == "detector panicked"),
                 "{cost:?}: {:?}",
                 r.failures
             );
+            if cost == Cost::Expensive {
+                let r = run_inbound(&reg, &base(), &user("boom"), d).await;
+                assert!(r.failures.is_empty(), "open by default: {:?}", r.failures);
+                assert!(
+                    matches!(&r.degraded[..], [("faulty", DetectorError::Failed(m))] if m == "detector panicked"),
+                    "{:?}",
+                    r.degraded
+                );
+            }
         }
     }
 
@@ -1495,3 +1757,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod fresh_tests;

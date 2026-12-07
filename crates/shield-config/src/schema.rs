@@ -731,20 +731,34 @@ pub fn field_matches(patterns: &[String], field: &str) -> bool {
 
 /// `inbound.risk`: cumulative per-principal risk (D45) and detector-oracle
 /// probing detection (D75). Principals are the most specific identity of a
-/// request (signed/JWT user > API key > client IP).
+/// request: signed/JWT user, else API key *and* client IP (a key without a
+/// user may be shared by many people and backends), else client IP.
+/// Requests from `auto_block.never_block_ip` / `trusted_proxies` addresses
+/// (for keys without a user), and from `never_block_keys` /
+/// `never_block_users` when configured, are not tracked.
 ///
-/// * Every request whose inbound verdict is alert-level but not blocking
-///   adds its highest finding score to the principal's risk score. The
-///   score decays exponentially with time constant `window` (to 37% after
-///   one window). Once it reaches `block_threshold`, the principal's
-///   requests are blocked (`risk.cumulative`, one block-list strike per
-///   blocked request) until the score has decayed below half the
-///   threshold.
+/// * Only content that is new in a request counts: the user / tool
+///   messages after the last assistant message (tool results only when
+///   their stage is not in `auto_block.no_auto_block_stages`), never
+///   system, developer or tool-definition text and never conversation
+///   history that is re-sent on every turn. The same content (by hash) is
+///   counted once per principal and `window`. Such content whose own
+///   verdict is alert-level and whose highest finding score is at least
+///   `min_score` adds that score (weighted, see `crate::risk` in
+///   shield-proxy) to the principal's risk score. The score decays
+///   exponentially with time constant `window` (to 37% after one window).
+///   Once it reaches `block_threshold`, the principal's requests are
+///   blocked (`risk.cumulative`) until the score has decayed below half
+///   the threshold.
 /// * A short fingerprint (MinHash of character shingles, no text) of each
-///   blocked prompt is kept per principal (`oracle_ring` most recent,
-///   within `window`). A prompt at least `oracle_similarity` similar
-///   (Jaccard) to `oracle_min_matches` of them is blocked as detector
-///   probing (`risk.oracle`).
+///   prompt blocked for its latest user message is kept per principal
+///   (`oracle_ring` most recent, within `window`); sentences shared with
+///   earlier blocked prompts (a fixed RAG / app template) are left out of
+///   it. A prompt at least `oracle_similarity` similar to
+///   `oracle_min_matches` of them is blocked as detector probing
+///   (`risk.oracle`). Blocks by the risk tracker itself never add
+///   fingerprints, so a lockout ends at most `window` after the last
+///   detector block.
 ///
 /// Follows `inbound.action` / `mode` (alert or shadow only records).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -773,6 +787,11 @@ pub struct RiskConfig {
     /// `risk-state.json` (mode 0600) next to the history database.
     #[serde(default = "d_true")]
     pub persist: bool,
+    /// Lowest finding score that adds to the cumulative score. Mentions
+    /// (quoted attack text in a discussion), `many_shot` and other
+    /// alert-only signals score below it.
+    #[serde(default = "d_risk_min_score")]
+    pub min_score: f32,
 }
 
 impl Default for RiskConfig {
@@ -798,6 +817,9 @@ fn d_oracle_ring() -> usize {
 }
 fn d_risk_max_principals() -> usize {
     100_000
+}
+fn d_risk_min_score() -> f32 {
+    0.5
 }
 
 /// `inbound.action`: how inbound attack detection is applied.

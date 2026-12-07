@@ -1,18 +1,38 @@
 //! Cumulative principal risk (D45) and detector-oracle probing detection
 //! (D75), configured by `inbound.risk`.
 //!
-//! * **Cumulative risk.** A request whose inbound verdict is alert-level
-//!   but not blocking adds a contribution derived from its highest finding
-//!   score to its principal's score, which decays exponentially (time
-//!   constant `window`). Reaching `block_threshold` trips the principal:
-//!   its requests are blocked until the score has decayed below half the
-//!   threshold (hysteresis), so crescendo-style multi-turn steering and
-//!   repeated near misses stop.
-//! * **Oracle probing.** For every blocked request, a fingerprint of the
-//!   latest user text is kept in a small per-principal ring (only hashes,
-//!   never text). A request that matches `oracle_min_matches` recent blocked
-//!   ones is somebody varying a blocked prompt until the detectors stop
-//!   firing, and is blocked itself.
+//! * **Cumulative risk.** Content that is *new* in a request (the user /
+//!   tool messages after the last assistant message, see
+//!   [`crate::pipeline::FreshContent`]) and whose own verdict is
+//!   alert-level adds a contribution derived from its highest finding score
+//!   (at least `min_score`) to its principal's score, which decays
+//!   exponentially (time constant `window`). System, developer, assistant
+//!   and tool-definition text never counts, nor does history a client
+//!   re-sends on every turn, and the same content (by hash) counts once per
+//!   principal and `window`. Reaching `block_threshold` trips the
+//!   principal: its requests are blocked until the score has decayed below
+//!   half the threshold (hysteresis), so crescendo-style multi-turn
+//!   steering and repeated near misses stop. [`RiskTracker::forgive`]
+//!   clears a principal (admin release).
+//! * **Oracle probing.** For every request blocked for its latest user
+//!   message, a fingerprint of that text is kept in a small per-principal
+//!   ring (only hashes, never text). A request that matches
+//!   `oracle_min_matches` recent blocked ones is somebody varying a blocked
+//!   prompt until the detectors stop firing, and is blocked itself. Blocks
+//!   caused by the tracker itself (`risk.*`), by detector failures or by
+//!   other parts of the request never add fingerprints, so a lockout ends
+//!   at most `window` after the last real block.
+//!
+//! # Principals
+//!
+//! [`RiskTracker::principal`]: a signed user (`user:<key>:<user>`), else an
+//! API key *with* the client IP (`key:<id>@<ip>`; a key without a user may
+//! be shared by many people and backends, so one of them must not lock the
+//! others out), else the client IP (`ip:<ip>`; IPv6 aggregated to
+//! `inbound.rate_limit.ipv6_prefix`). Exempt (not tracked): keys without a
+//! user from `auto_block.never_block_ip` / `trusted_proxies` addresses,
+//! anonymous requests from those addresses, and `never_block_keys` /
+//! `never_block_users` when the configuration has them.
 //!
 //! # Accumulation
 //!
@@ -20,18 +40,19 @@
 //! `t = (s - alert) / (block - alert)` clamped to `0..=1` (`alert` and
 //! `block` are `inbound.thresholds`; `s` is capped at 1). A barely-alert
 //! verdict counts about its score, a near-block verdict almost double.
-//! Requests until the principal trips with the default thresholds
-//! (alert 0.4, block 0.7) and `block_threshold` 2.5, sent back to back (no
-//! decay): the Nth request trips it and the (N+1)th is blocked.
+//! Requests (each with new content) until the principal trips with the
+//! default thresholds (alert 0.4, block 0.7), `block_threshold` 2.5 and
+//! `min_score` 0.5, sent back to back (no decay): the Nth request trips it
+//! and the (N+1)th is blocked.
 //!
 //! | verdict score | contribution | requests to trip |
 //! |---|---|---|
-//! | 0.45 | 0.525 | 5 |
+//! | < 0.50 | none (`min_score`) | never |
 //! | 0.50 | 0.667 | 4 |
 //! | 0.60 | 1.000 | 3 |
 //! | 0.69 | 1.357 | 2 |
 //!
-//! (Linear accumulation needed 6 / 5 (6 with decay) / 5 / 4.) Decay still
+//! (Linear accumulation needed 5 / 5 (6 with decay) / 5 / 4.) Decay still
 //! applies, so slow drips never trip.
 //!
 //! # Oracle matching
@@ -47,6 +68,15 @@
 //! is still recognized, where Jaccard alone drops to `|A| / |B|`. Texts with
 //! fewer than [`MIN_SHINGLES`] shingles are not fingerprinted.
 //!
+//! Fixed templates: a RAG or form application sends the same instructions
+//! around every question, so after a few blocked documents every harmless
+//! request would look like a variant of them. The text is split into units
+//! (lines and sentences) and a hash of each is kept with the blocked
+//! prompt. Units of the probe (and of a newly blocked prompt) that occur in
+//! the principal's stored blocked prompts are left out before comparing,
+//! so only the varying part (document, question) is matched; a probe that
+//! has nothing left is not a match.
+//!
 //! Residual limits: paraphrases that change most words (synonyms, rewording,
 //! translation) and filler *interleaved* with the prompt (between every
 //! word) still escape; containment is not computed for probes with more than
@@ -59,34 +89,45 @@
 //! When a state path is given (`inbound.risk.persist`, file
 //! [`STATE_FILE`] next to the history database), scores, strike state and
 //! sketches survive restarts: [`RiskTracker::persist`] writes them
-//! (atomically: temp file in the same directory, then rename; mode 0600; a
-//! symlink at the target is replaced, never followed) when something changed,
-//! and [`RiskTracker::new`] loads them, applying decay for the wall-clock
-//! time elapsed. The file also carries the shingle hash key, otherwise old
-//! sketches could not be compared with new ones. A missing, oversized
-//! ([`MAX_STATE_READ`]), corrupt or foreign file is logged and ignored. The
-//! file holds principal identifiers (`key:<id>`, `ip:<addr>`, ...), scores
-//! and hash sketches, never prompt text.
+//! (atomically: temp file in the same directory, removed again on any
+//! error, then rename; mode 0600; a symlink at the target is replaced,
+//! never followed) when something changed, and [`RiskTracker::new`] loads
+//! them, applying decay for the wall-clock time elapsed, after removing
+//! stale temp files a crash or full disk left behind. After repeated write
+//! failures, periodic writes back off (up to [`MAX_SAVE_BACKOFF`]) and are
+//! logged once per failure streak. The file also carries the shingle hash
+//! key, otherwise old sketches could not be compared with new ones. A
+//! missing, oversized ([`MAX_STATE_READ`]), corrupt or foreign file is
+//! logged and ignored; files written by older versions (no unit hashes)
+//! load. The file holds principal identifiers (`key:<id>@<ip>`,
+//! `ip:<addr>`, ...), scores and hash sketches, never prompt text. Counted
+//! content hashes are kept in memory only.
 //!
 //! Memory is bounded: at most `max_principals` entries (least recently
 //! seen evicted, in batches), `oracle_ring` compact sketches of
-//! `2 * SKETCH_BUCKETS` 16-bit words each. Benign traffic never creates an
+//! `2 * SKETCH_BUCKETS` 16-bit words plus [`MAX_UNITS`] unit hashes each,
+//! and [`MAX_COUNTED`] content hashes. Benign traffic never creates an
 //! entry. Sketching is O(text) with the text capped at [`MAX_SKETCH_CHARS`].
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{Read, Write};
+use std::net::IpAddr;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use base64::Engine;
+use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
-use shield_config::RiskConfig;
-use shield_core::Thresholds;
+use shield_config::{Config, RiskConfig};
+use shield_core::{Action, Category, Finding, InspectCtx, PolicyEngine, Source, Stage, Thresholds};
 use uuid::Uuid;
+
+use crate::pipeline::FreshContent;
 
 /// Detector id of risk findings.
 pub(crate) const DETECTOR: &str = "shield.risk";
@@ -126,6 +167,16 @@ const MAX_STATE_WRITE: usize = 48 * 1024 * 1024;
 const STATE_VERSION: u32 = 1;
 /// Principals longer than this are neither written nor loaded.
 const MAX_PRINCIPAL_LEN: usize = 1024;
+/// Unit (line / sentence) hashes kept per blocked prompt.
+pub(crate) const MAX_UNITS: usize = 64;
+/// Units shorter than this (folded bytes) are never treated as template.
+const MIN_UNIT_BYTES: usize = 12;
+/// Hashes of counted fresh content kept per principal (within `window`).
+pub(crate) const MAX_COUNTED: usize = 32;
+/// Periodic writes are skipped for up to this long after repeated failures.
+pub(crate) const MAX_SAVE_BACKOFF: Duration = Duration::from_secs(30 * 60);
+/// Consecutive write failures before periodic writes back off.
+const BACKOFF_AFTER: u32 = 3;
 
 /// Fingerprint kept for a blocked prompt (no Bloom filter): per bucket the
 /// smallest shingle hash, and the filter bit of that shingle (a uniform
@@ -142,6 +193,29 @@ pub(crate) struct Sketch {
     /// Every shingle of the text (one bit each).
     bloom: [u64; BLOOM_WORDS],
     set_bits: u32,
+    /// Folded text (transient: never stored or persisted).
+    folded: String,
+    /// Per unit (line / sentence): keyed hash and byte range in `folded`.
+    units: Vec<(u32, Range<usize>)>,
+}
+
+/// A probe with the units it shares with stored prompts left out.
+enum Varying {
+    /// Nothing shared: compare the whole sketch.
+    Same,
+    /// The rest, sketched.
+    Part(Box<Sketch>),
+    /// Too little left to compare.
+    TooShort,
+}
+
+/// A stored blocked prompt.
+#[derive(Clone)]
+struct Blocked {
+    at: Instant,
+    c: Compact,
+    /// Hashes of its units (template detection), at most [`MAX_UNITS`].
+    units: Box<[u32]>,
 }
 
 impl std::fmt::Debug for Sketch {
@@ -176,12 +250,49 @@ impl Sketch {
     }
 
     /// The part kept for a blocked prompt.
+    #[cfg(test)]
     fn compact(self) -> Compact {
         self.c
     }
 
     fn fill(&self) -> f32 {
         self.set_bits as f32 / BLOOM_BITS as f32
+    }
+
+    /// Hashes of the units that may be template (long enough).
+    fn unit_hashes(&self) -> Box<[u32]> {
+        self.units
+            .iter()
+            .filter(|(_, r)| r.len() >= MIN_UNIT_BYTES)
+            .map(|(h, _)| *h)
+            .take(MAX_UNITS)
+            .collect()
+    }
+
+    /// This text without the units in `template`.
+    fn varying(&self, seed: u64, template: &HashSet<u32>) -> Varying {
+        let shared =
+            |(h, r): &(u32, Range<usize>)| r.len() >= MIN_UNIT_BYTES && template.contains(h);
+        if template.is_empty() || !self.units.iter().any(shared) {
+            return Varying::Same;
+        }
+        let mut folded = String::with_capacity(self.folded.len());
+        let mut units = Vec::new();
+        for u in self.units.iter().filter(|u| !shared(u)) {
+            let start = folded.len();
+            folded.push_str(&self.folded[u.1.clone()]);
+            units.push((u.0, start..folded.len()));
+        }
+        match minhash(seed, folded.chars()) {
+            Some((c, bloom, set_bits)) => Varying::Part(Box::new(Sketch {
+                c,
+                bloom,
+                set_bits,
+                folded,
+                units,
+            })),
+            None => Varying::TooShort,
+        }
     }
 }
 
@@ -218,6 +329,24 @@ impl Compact {
     /// `max(jaccard, containment)`; the (cheaper) Jaccard test first.
     fn score(&self, probe: &Sketch, threshold: f32) -> bool {
         self.jaccard(probe) >= threshold || self.containment(probe) >= threshold
+    }
+
+    fn encode_units(units: &[u32]) -> String {
+        let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        STANDARD_NO_PAD.encode(bytes)
+    }
+
+    fn decode_units(s: &str) -> Box<[u32]> {
+        let Ok(bytes) = STANDARD_NO_PAD.decode(s) else {
+            return Box::default();
+        };
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .take(MAX_UNITS)
+            .map(|c| u32::from_le_bytes(*c))
+            .collect()
     }
 
     fn encode(&self) -> String {
@@ -264,7 +393,9 @@ struct Entry {
     /// When `score` was last brought up to date.
     at: Instant,
     tripped: bool,
-    blocked: VecDeque<(Instant, Compact)>,
+    blocked: VecDeque<Blocked>,
+    /// Fresh content already counted (hash, when), within `window`.
+    counted: VecDeque<(Instant, u64)>,
     /// Last access (LRU).
     seen: Instant,
 }
@@ -276,8 +407,17 @@ impl Entry {
             at: now,
             tripped: false,
             blocked: VecDeque::new(),
+            counted: VecDeque::new(),
             seen: now,
         }
+    }
+
+    /// Union of the unit hashes of the stored blocked prompts.
+    fn template(&self) -> HashSet<u32> {
+        self.blocked
+            .iter()
+            .flat_map(|b| b.units.iter().copied())
+            .collect()
     }
 
     /// Applies decay up to `now`, expires old sketches, releases the trip.
@@ -296,14 +436,21 @@ impl Entry {
         while self
             .blocked
             .front()
-            .is_some_and(|(t, _)| now.saturating_duration_since(*t) > window)
+            .is_some_and(|b| now.saturating_duration_since(b.at) > window)
         {
             self.blocked.pop_front();
+        }
+        while self
+            .counted
+            .front()
+            .is_some_and(|(t, _)| now.saturating_duration_since(*t) > window)
+        {
+            self.counted.pop_front();
         }
     }
 
     fn is_idle(&self) -> bool {
-        self.score == 0.0 && !self.tripped && self.blocked.is_empty()
+        self.score == 0.0 && !self.tripped && self.blocked.is_empty() && self.counted.is_empty()
     }
 }
 
@@ -384,6 +531,9 @@ struct PersistedSketch {
     t_ms: u64,
     /// Base64 of the compact sketch.
     s: String,
+    /// Base64 of the unit hashes (absent in files of older versions).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    u: String,
 }
 
 /// A shard entry copied out for writing.
@@ -393,7 +543,67 @@ struct Snapshot {
     at: Instant,
     seen: Instant,
     tripped: bool,
-    blocked: Vec<(Instant, Compact)>,
+    blocked: Vec<Blocked>,
+}
+
+/// Principals that are never tracked (see the module docs).
+#[derive(Default)]
+struct Exemptions {
+    nets: Vec<IpNet>,
+    keys: HashSet<String>,
+    users: HashSet<String>,
+    v6_prefix: u8,
+}
+
+impl Exemptions {
+    fn from_config(cfg: &Config) -> Self {
+        let ab = &cfg.auto_block;
+        let mut nets = ab.never_block_ip.clone();
+        nets.extend(ab.trusted_proxies.iter().copied());
+        // `never_block_keys` / `never_block_users` are read by name so this
+        // works whether or not this build's `AutoBlockConfig` has them.
+        let v = serde_json::to_value(ab).unwrap_or_default();
+        let list = |k: &str| -> HashSet<String> {
+            v.get(k)
+                .and_then(serde_json::Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        Self {
+            nets,
+            keys: list("never_block_keys"),
+            users: list("never_block_users"),
+            v6_prefix: cfg.inbound.rate_limit.ipv6_prefix,
+        }
+    }
+
+    fn ip_exempt(&self, ip: IpAddr) -> bool {
+        let canon = ip.to_canonical();
+        self.nets
+            .iter()
+            .any(|n| n.contains(&ip) || n.contains(&canon))
+    }
+}
+
+/// Everything [`RiskTracker::record_verdict`] needs about a request after
+/// its inbound verdict.
+pub(crate) struct RequestVerdict<'a> {
+    /// Final inbound action (risk findings already applied).
+    pub action: &'a Action,
+    /// Fingerprint of the latest user text ([`RiskTracker::sketch`]).
+    pub sketch: Option<Sketch>,
+    /// Content new in this request ([`crate::pipeline::InboundResult::fresh`]).
+    pub fresh: &'a [FreshContent],
+    /// The inbound policy (judges each piece of fresh content on its own).
+    pub policy: &'a dyn PolicyEngine,
+    pub ctx: &'a InspectCtx,
+    /// `auto_block.no_auto_block_stages`: content of these stages is never
+    /// held against the requester.
+    pub skip_stages: &'a [Stage],
 }
 
 pub(crate) struct RiskTracker {
@@ -416,6 +626,12 @@ pub(crate) struct RiskTracker {
     save_lock: Mutex<()>,
     /// The last write failed (log once, not every minute).
     save_failing: AtomicBool,
+    /// Consecutive failed writes.
+    save_failures: AtomicU32,
+    /// Periodic writes are skipped until then (backoff after failures).
+    save_retry_at: Mutex<Option<Instant>>,
+    /// Built from the configuration on first use.
+    exemptions: OnceLock<Exemptions>,
 }
 
 impl RiskTracker {
@@ -451,11 +667,79 @@ impl RiskTracker {
             dirty: AtomicBool::new(false),
             save_lock: Mutex::new(()),
             save_failing: AtomicBool::new(false),
+            save_failures: AtomicU32::new(0),
+            save_retry_at: Mutex::new(None),
+            exemptions: OnceLock::new(),
         };
         if let Some(path) = t.state_path.clone() {
+            sweep_stale_tmp(&path);
             t.restore(&path, now, wall);
         }
         t
+    }
+
+    /// The risk principal of a request, or `None` when it is exempt (see
+    /// the module docs). `cfg` must be the configuration this tracker was
+    /// built from (its exemptions are read once).
+    #[allow(dead_code)] // wired at the handler.rs risk call site
+    pub(crate) fn principal(&self, cfg: &Config, source: &Source) -> Option<String> {
+        let ex = self.exemptions.get_or_init(|| Exemptions::from_config(cfg));
+        let bucket = || crate::ratelimit::ip_key(&source.client_ip, ex.v6_prefix);
+        match (&source.key_id, &source.user_id) {
+            (key, Some(user)) if !user.is_empty() => (!ex.users.contains(user))
+                .then(|| format!("user:{}:{user}", key.as_deref().unwrap_or("-"))),
+            (Some(key), _) => (!ex.keys.contains(key) && !ex.ip_exempt(source.client_ip))
+                .then(|| format!("key:{key}@{}", bucket())),
+            (None, _) => (!ex.ip_exempt(source.client_ip)).then(|| format!("ip:{}", bucket())),
+        }
+    }
+
+    /// Clears every principal `matches` accepts (score, trip, fingerprints,
+    /// counted content). Returns how many were removed. For an admin
+    /// release; see [`forgive_key`](Self::forgive_key) and friends.
+    #[allow(dead_code)] // for the admin release path (not wired yet)
+    pub(crate) fn forgive(&self, matches: impl Fn(&str) -> bool) -> usize {
+        let mut n = 0;
+        for shard in &self.shards {
+            let mut map = shard.lock();
+            let before = map.len();
+            map.retain(|p, _| !matches(p));
+            n += before - map.len();
+        }
+        if n > 0 {
+            self.dirty.store(true, Ordering::Release);
+            tracing::info!(target: "shield::risk", principals = n, "risk state cleared");
+        }
+        n
+    }
+
+    /// Clears an API key (every client IP it was tracked from, and its
+    /// signed users).
+    #[allow(dead_code)] // for the admin release path (not wired yet)
+    pub(crate) fn forgive_key(&self, key: &str) -> usize {
+        let at = format!("key:{key}@");
+        let user = format!("user:{key}:");
+        self.forgive(|p| p.starts_with(&at) || p.starts_with(&user))
+    }
+
+    /// Clears a signed user (under any key).
+    #[allow(dead_code)] // for the admin release path (not wired yet)
+    pub(crate) fn forgive_user(&self, user: &str) -> usize {
+        self.forgive(|p| {
+            p.strip_prefix("user:")
+                .and_then(|r| r.split_once(':'))
+                .is_some_and(|(_, u)| u == user)
+        })
+    }
+
+    /// Clears a client IP (anonymous, and every key tracked from it).
+    #[allow(dead_code)] // for the admin release path (not wired yet)
+    pub(crate) fn forgive_ip(&self, ip: IpAddr) -> usize {
+        let v6 = self.exemptions.get().map_or(64, |e| e.v6_prefix);
+        let b = crate::ratelimit::ip_key(&ip, v6).to_string();
+        let anon = format!("ip:{b}");
+        let tail = format!("@{b}");
+        self.forgive(|p| p == anon || (p.starts_with("key:") && p.ends_with(&tail)))
     }
 
     /// Fixed shingle key (deterministic tests).
@@ -518,12 +802,21 @@ impl RiskTracker {
         if e.tripped {
             out.cumulative = Some(e.score as f32);
         }
-        if let Some(s) = sketch {
-            let hits = e
-                .blocked
-                .iter()
-                .filter(|(_, b)| b.score(s, self.cfg.oracle_similarity))
-                .count();
+        if let Some(s) = sketch.filter(|_| !e.blocked.is_empty()) {
+            // Units shared with stored prompts (a fixed template) are left
+            // out: only the varying part is compared.
+            let varying = s.varying(self.seed, &e.template());
+            let probe = match &varying {
+                Varying::Same => Some(s),
+                Varying::Part(v) => Some(v.as_ref()),
+                Varying::TooShort => None,
+            };
+            let hits = probe.map_or(0, |p| {
+                e.blocked
+                    .iter()
+                    .filter(|b| b.c.score(p, self.cfg.oracle_similarity))
+                    .count()
+            });
             if hits >= self.cfg.oracle_min_matches {
                 out.oracle_matches = Some(hits);
             }
@@ -550,9 +843,110 @@ impl RiskTracker {
     }
 
     /// Records a non-blocking alert-level verdict. Returns true when this
-    /// request tripped the principal.
+    /// request tripped the principal. Prefer
+    /// [`record_verdict`](Self::record_verdict), which counts only content
+    /// new in the request.
+    #[allow(dead_code)] // superseded by `record_verdict` (handler.rs call site)
     pub(crate) fn record_alert(&self, principal: &str, score: f32) -> bool {
         self.record_alert_at(principal, score, Instant::now())
+    }
+
+    /// Records a request after its inbound verdict:
+    ///
+    /// * blocked: keeps the fingerprint of the latest user text, but only
+    ///   when that text's own findings block (never for `risk.*` blocks,
+    ///   detector failures, tool results or old history);
+    /// * not blocked: every piece of fresh content (not in `skip_stages`,
+    ///   not counted before for this principal) whose own verdict alerts
+    ///   and whose highest finding score is at least `min_score` is
+    ///   counted; the request adds the contribution of the highest one.
+    ///
+    /// Returns true when this request tripped the principal.
+    #[allow(dead_code)] // wired at the handler.rs risk call site
+    pub(crate) fn record_verdict(&self, principal: &str, v: RequestVerdict<'_>) -> bool {
+        self.record_verdict_at(principal, v, Instant::now())
+    }
+
+    fn record_verdict_at(&self, principal: &str, v: RequestVerdict<'_>, now: Instant) -> bool {
+        if !self.cfg.enabled {
+            return false;
+        }
+        if v.action.is_blocking() {
+            let own: Vec<Finding> = v
+                .fresh
+                .iter()
+                .filter(|c| c.stage == Stage::RequestPrompt)
+                .flat_map(|c| c.findings.iter().cloned())
+                .collect();
+            if !own.is_empty() && v.policy.decide(v.ctx, &own).is_blocking() {
+                self.record_blocked_at(principal, v.sketch, now);
+            }
+            return false;
+        }
+        let min = self.cfg.min_score.max(f32::MIN_POSITIVE);
+        let candidates: Vec<(u64, f32)> = v
+            .fresh
+            .iter()
+            .filter(|c| !v.skip_stages.contains(&c.stage))
+            .filter_map(|c| {
+                let top = c
+                    .findings
+                    .iter()
+                    .filter(|f| f.category != Category::DetectorFailure)
+                    .map(|f| f.score)
+                    .fold(0.0f32, f32::max);
+                (top >= min && !matches!(v.policy.decide(v.ctx, &c.findings), Action::Allow))
+                    .then_some((c.fingerprint, top))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return false;
+        }
+        let tripped = self.record_fresh_at(principal, &candidates, now);
+        if tripped {
+            tracing::info!(target: "shield::risk", principal = %principal, "cumulative risk threshold reached");
+        }
+        tripped
+    }
+
+    /// Adds the contribution of the highest not-yet-counted candidate and
+    /// remembers all of them. True when this tripped the principal.
+    fn record_fresh_at(&self, principal: &str, candidates: &[(u64, f32)], now: Instant) -> bool {
+        let threshold = self.threshold();
+        let mut changed = false;
+        let tripped = self.with_entry(principal, now, |e| {
+            let mut best = 0.0f32;
+            for &(fp, score) in candidates {
+                if e.counted.iter().any(|(_, c)| *c == fp) {
+                    continue;
+                }
+                while e.counted.len() >= MAX_COUNTED {
+                    e.counted.pop_front();
+                }
+                e.counted.push_back((now, fp));
+                best = best.max(score);
+                changed = true;
+            }
+            if best <= 0.0 || !best.is_finite() {
+                return false;
+            }
+            e.score += self.contribution(best);
+            if !e.tripped && e.score >= threshold {
+                e.tripped = true;
+                return true;
+            }
+            false
+        });
+        if changed {
+            self.dirty.store(true, Ordering::Release);
+        } else {
+            // Nothing new: drop an entry this lookup created for nothing.
+            let mut map = self.shard(principal).lock();
+            if map.get(principal).is_some_and(Entry::is_idle) {
+                map.remove(principal);
+            }
+        }
+        tripped
     }
 
     fn record_alert_at(&self, principal: &str, score: f32, now: Instant) -> bool {
@@ -572,7 +966,10 @@ impl RiskTracker {
         })
     }
 
-    /// Records a blocked request's fingerprint.
+    /// Records a blocked request's fingerprint. Prefer
+    /// [`record_verdict`](Self::record_verdict), which keeps it only when
+    /// the latest user text itself was blocked.
+    #[allow(dead_code)] // superseded by `record_verdict` (handler.rs call site)
     pub(crate) fn record_blocked(&self, principal: &str, sketch: Option<Sketch>) {
         self.record_blocked_at(principal, sketch, Instant::now())
     }
@@ -582,13 +979,19 @@ impl RiskTracker {
             return;
         };
         let ring = self.cfg.oracle_ring.max(1);
-        let compact = sketch.compact();
+        let units = sketch.unit_hashes();
         self.dirty.store(true, Ordering::Release);
         self.with_entry(principal, now, |e| {
+            // Store only what varies against earlier blocked prompts (a
+            // shared template would make every later request match).
+            let c = match sketch.varying(self.seed, &e.template()) {
+                Varying::Part(v) => v.c,
+                Varying::Same | Varying::TooShort => sketch.c.clone(),
+            };
             while e.blocked.len() >= ring {
                 e.blocked.pop_front();
             }
-            e.blocked.push_back((now, compact));
+            e.blocked.push_back(Blocked { at: now, c, units });
         });
     }
 
@@ -652,14 +1055,44 @@ impl RiskTracker {
     }
 
     /// Writes the state file if something changed (logs failures). With
-    /// `wait` false, returns at once when another write is in progress.
+    /// `wait` false (periodic writes), returns at once when another write
+    /// is in progress, and after [`BACKOFF_AFTER`] consecutive failures
+    /// skips writes for a growing interval (up to [`MAX_SAVE_BACKOFF`]); a
+    /// waiting write (shutdown) always tries.
     pub(crate) fn persist(&self, wait: bool) {
-        match self.save_at(wait, Instant::now(), wall_ms()) {
-            Ok(_) => self.save_failing.store(false, Ordering::Relaxed),
+        self.persist_at(wait, Instant::now(), wall_ms());
+    }
+
+    fn persist_at(&self, wait: bool, now: Instant, wall: u64) {
+        if !wait {
+            let retry = *self.save_retry_at.lock().unwrap_or_else(|e| e.into_inner());
+            if retry.is_some_and(|t| now < t) {
+                return;
+            }
+        }
+        match self.save_at(wait, now, wall) {
+            Ok(_) => {
+                self.save_failures.store(0, Ordering::Relaxed);
+                *self.save_retry_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                if self.save_failing.swap(false, Ordering::Relaxed) {
+                    tracing::info!(target: "shield::risk", "risk state written again");
+                }
+            }
             Err(e) => {
                 let path = self.state_path.as_deref().unwrap_or(Path::new(STATE_FILE));
+                let n = self.save_failures.fetch_add(1, Ordering::Relaxed) + 1;
+                if n >= BACKOFF_AFTER {
+                    let secs = 60u64.saturating_mul(1 << (n - BACKOFF_AFTER).min(5));
+                    let backoff = Duration::from_secs(secs).min(MAX_SAVE_BACKOFF);
+                    *self.save_retry_at.lock().unwrap_or_else(|e| e.into_inner()) =
+                        now.checked_add(backoff);
+                    if n == BACKOFF_AFTER {
+                        tracing::warn!(target: "shield::risk", path = %path.display(), error = %e, failures = n, "risk state writes keep failing; retrying less often (up to every 30m)");
+                        return;
+                    }
+                }
                 if self.save_failing.swap(true, Ordering::Relaxed) {
-                    tracing::debug!(target: "shield::risk", path = %path.display(), error = %e, "cannot write risk state");
+                    tracing::debug!(target: "shield::risk", path = %path.display(), error = %e, failures = n, "cannot write risk state");
                 } else {
                     tracing::warn!(target: "shield::risk", path = %path.display(), error = %e, "cannot write risk state (will retry)");
                 }
@@ -739,9 +1172,10 @@ impl RiskTracker {
                     blocked: s
                         .blocked
                         .iter()
-                        .map(|(t, c)| PersistedSketch {
-                            t_ms: ms(*t),
-                            s: c.encode(),
+                        .map(|b| PersistedSketch {
+                            t_ms: ms(b.at),
+                            s: b.c.encode(),
+                            u: Compact::encode_units(&b.units),
                         })
                         .collect(),
                 };
@@ -788,7 +1222,11 @@ impl RiskTracker {
                         continue;
                     }
                     if let Some(c) = Compact::decode(&ps.s) {
-                        e.blocked.push_back((instant_ago(now, age), c));
+                        e.blocked.push_back(Blocked {
+                            at: instant_ago(now, age),
+                            c,
+                            units: Compact::decode_units(&ps.u),
+                        });
                     }
                 }
                 while e.blocked.len() > ring {
@@ -868,26 +1306,77 @@ fn read_state(path: &Path) -> Option<StateFile> {
 }
 
 /// Writes `data` to a new 0600 temp file in `path`'s directory and renames
-/// it over `path` (a symlink at `path` is replaced, not followed).
+/// it over `path` (a symlink at `path` is replaced, not followed). The temp
+/// file is removed on any error (a full disk must not leave a partial file
+/// behind per attempt).
 fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    write_atomic_with(path, data, |f, d| f.write_all(d))
+}
+
+/// [`write_atomic`] with the write step injectable (tests simulate a full
+/// disk).
+fn write_atomic_with(
+    path: &Path,
+    data: &[u8],
+    write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".{}.tmp", Uuid::now_v7().simple()));
     let tmp = PathBuf::from(tmp);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
     {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    std::fs::rename(&tmp, path).inspect_err(|_| {
+    let mut f = opts.open(&tmp)?;
+    let result = write(&mut f, data)
+        .and_then(|()| f.sync_all())
+        .and_then(|()| {
+            drop(f);
+            std::fs::rename(&tmp, path)
+        });
+    if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
-    })
+    }
+    result
+}
+
+/// Removes temp files of earlier writes (`<state file>.<id>.tmp`, regular
+/// files only, symlinks are not followed) left by a crash or a full disk.
+/// Returns how many were removed.
+pub(crate) fn sweep_stale_tmp(path: &Path) -> usize {
+    let (Some(name), Some(dir)) = (path.file_name(), path.parent()) else {
+        return 0;
+    };
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let prefix = format!("{}.", name.to_string_lossy());
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for e in entries.flatten() {
+        let f = e.file_name();
+        let f = f.to_string_lossy();
+        if !(f.starts_with(&prefix) && f.ends_with(".tmp") && f.len() > prefix.len() + 4) {
+            continue;
+        }
+        let p = e.path();
+        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file())
+            && std::fs::remove_file(&p).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        tracing::info!(target: "shield::risk", removed, dir = %dir.display(), "removed stale risk state temp files");
+    }
+    removed
 }
 
 /// SplitMix64 finalizer.
@@ -898,15 +1387,59 @@ fn mix(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Folds `text` to lowercase alphanumerics (spacing, punctuation and
-/// invisible characters inserted to dodge detectors disappear), then takes
-/// the one-permutation MinHash of its character shingles and a Bloom filter
-/// of all of them.
-fn sketch_with(seed: u64, text: &str) -> Option<Sketch> {
-    // Each folded character is at least one byte.
-    if text.len() < MIN_SHINGLES + SHINGLE - 1 {
-        return None;
+/// Mixed into the shingle key for unit hashes (a different hash family).
+const UNIT_SEED: u64 = 0x5eed_0f00_0001;
+
+/// True for characters that end a unit (line or sentence).
+fn ends_unit(c: char) -> bool {
+    matches!(
+        c,
+        '\n' | '\r' | '.' | '!' | '?' | ';' | '\u{3002}' | '\u{FF01}' | '\u{FF1F}'
+    )
+}
+
+/// Folds `text` to lowercase alphanumerics, split into units (lines and
+/// sentences): the folded text and, per unit, a keyed hash and its range.
+fn fold_units(seed: u64, text: &str) -> (String, Vec<(u32, Range<usize>)>) {
+    let mut folded = String::with_capacity(text.len().min(4 * MAX_SKETCH_CHARS));
+    let mut units = Vec::new();
+    let mut start = 0usize;
+    let mut h = mix(seed ^ UNIT_SEED);
+    let mut chars = 0usize;
+    let mut close = |folded: &str, start: &mut usize, h: &mut u64| {
+        if folded.len() > *start {
+            units.push(((*h >> 32) as u32, *start..folded.len()));
+        }
+        *start = folded.len();
+        *h = mix(seed ^ UNIT_SEED);
+    };
+    'outer: for c in text.chars() {
+        if ends_unit(c) {
+            close(&folded, &mut start, &mut h);
+            continue;
+        }
+        if !c.is_alphanumeric() {
+            continue;
+        }
+        for l in c.to_lowercase() {
+            if chars >= MAX_SKETCH_CHARS {
+                break 'outer;
+            }
+            folded.push(l);
+            h = mix(h ^ u64::from(l as u32));
+            chars += 1;
+        }
     }
+    close(&folded, &mut start, &mut h);
+    (folded, units)
+}
+
+/// One-permutation MinHash of the character shingles of `folded` and a
+/// Bloom filter of all of them (`None` with fewer than [`MIN_SHINGLES`]).
+fn minhash(
+    seed: u64,
+    folded: impl Iterator<Item = char>,
+) -> Option<(Compact, [u64; BLOOM_WORDS], u32)> {
     let mut window = [0u32; SHINGLE];
     let mut filled = 0usize;
     let mut shingles = 0usize;
@@ -916,12 +1449,7 @@ fn sketch_with(seed: u64, text: &str) -> Option<Sketch> {
     };
     let mut bloom = [0u64; BLOOM_WORDS];
     let mut set_bits = 0u32;
-    let folded = text
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .take(MAX_SKETCH_CHARS);
-    for ch in folded {
+    for ch in folded.take(MAX_SKETCH_CHARS) {
         window.rotate_left(1);
         window[SHINGLE - 1] = ch as u32;
         filled += 1;
@@ -946,8 +1474,32 @@ fn sketch_with(seed: u64, text: &str) -> Option<Sketch> {
         }
         shingles += 1;
     }
-    (shingles >= MIN_SHINGLES).then_some(Sketch { c, bloom, set_bits })
+    (shingles >= MIN_SHINGLES).then_some((c, bloom, set_bits))
 }
+
+/// Folds `text` to lowercase alphanumerics (spacing, punctuation and
+/// invisible characters inserted to dodge detectors disappear), then takes
+/// the one-permutation MinHash of its character shingles and a Bloom filter
+/// of all of them; units (lines / sentences) are hashed on the way for
+/// template detection.
+fn sketch_with(seed: u64, text: &str) -> Option<Sketch> {
+    // Each folded character is at least one byte.
+    if text.len() < MIN_SHINGLES + SHINGLE - 1 {
+        return None;
+    }
+    let (folded, units) = fold_units(seed, text);
+    let (c, bloom, set_bits) = minhash(seed, folded.chars())?;
+    Some(Sketch {
+        c,
+        bloom,
+        set_bits,
+        folded,
+        units,
+    })
+}
+
+#[cfg(test)]
+mod verdict_tests;
 
 #[cfg(test)]
 mod tests {
