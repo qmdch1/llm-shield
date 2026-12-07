@@ -73,6 +73,8 @@ pub(crate) struct Inner {
     pub response_budget: Option<Arc<Semaphore>>,
     /// Optional components disabled at startup: `(component, reason)`.
     pub disabled: Vec<(&'static str, String)>,
+    /// Responses API stored-response bindings (cross-tenant isolation).
+    pub responses: crate::responses_store::Store,
 }
 
 /// Component name of the refusal-integrity probe in
@@ -190,6 +192,11 @@ impl AppState {
                     sqlite_dir(&config.history.url).map(|d| d.join(crate::risk::STATE_FILE)),
                 ),
                 response_budget,
+                responses: crate::responses_store::Store::new(
+                    &config.inbound.responses_api,
+                    sqlite_dir(&config.history.url)
+                        .map(|d| d.join(crate::responses_store::STATE_FILE)),
+                ),
                 client,
                 registry,
                 config,
@@ -286,6 +293,7 @@ impl AppState {
                 Err(_) => inner.risk.persist(false),
             }
         }
+        self.inner.responses.housekeeping();
         // Same for the quota counters.
         if self.inner.quota.needs_save() {
             let inner = self.inner.clone();
@@ -340,6 +348,7 @@ impl AppState {
     pub fn flush_state(&self) {
         self.inner.risk.persist(true);
         self.inner.quota.persist(true);
+        self.inner.responses.persist(true);
     }
 }
 
