@@ -908,8 +908,8 @@ fn new_client_key(config_path: &Path) -> anyhow::Result<(String, PathBuf)> {
 
 fn create_config(path: &Path, opts: &NewConfig) -> anyhow::Result<()> {
     let root = init::is_root();
-    let upstream = match &opts.upstream {
-        Some(u) => u.clone(),
+    let (upstream, kind) = match &opts.upstream {
+        Some(u) => (u.clone(), None),
         None => {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -917,7 +917,7 @@ fn create_config(path: &Path, opts: &NewConfig) -> anyhow::Result<()> {
             match rt.block_on(init::detect(&opts.detect_ports))? {
                 Some(d) => {
                     println!("Detected {} at {}", d.kind, d.url);
-                    d.url
+                    (d.url, Some(d.kind))
                 }
                 None => bail!(
                     "no config at {} and no LLM server found on this machine (checked the default \
@@ -954,6 +954,7 @@ fn create_config(path: &Path, opts: &NewConfig) -> anyhow::Result<()> {
         admin,
         tls: None,
         upstream: &upstream,
+        flavor: kind.as_deref().and_then(init::upstream_flavor),
         shadow: false,
         client_key_hash: key_hash.as_deref(),
         admin_hash: &admin_hash,

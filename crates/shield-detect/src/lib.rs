@@ -21,8 +21,10 @@
 //! them (see [`variant`]); detectors in this crate strip the tag.
 //!
 //! With `special_token.action: neutralize` (the default) the proxy calls
-//! [`neutralize_request`] on every request body it forwards (when
-//! [`neutralize_enabled`]), see [`neutralize`].
+//! [`neutralize_request`] / [`neutralize_request_except`] on every request
+//! body it forwards (the OpenAI body, Ollama's native body, the native
+//! Responses API body) when [`neutralize_enabled`] and the request is
+//! enforced (not shadow / `inbound.action: alert`), see [`neutralize`].
 #![forbid(unsafe_code)]
 
 pub mod error;
@@ -44,7 +46,7 @@ use shield_core::Registry;
 
 pub use error::DetectError;
 pub use neutralize::{
-    neutralize_enabled, neutralize_request, neutralize_special_tokens,
+    neutralize_enabled, neutralize_request, neutralize_request_except, neutralize_special_tokens,
     neutralize_special_tokens_for_role,
 };
 pub use normalize::{NormalizerSettings, ShieldNormalizer};

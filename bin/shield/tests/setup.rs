@@ -508,6 +508,42 @@ fn start_finds_llm_on_non_default_port() {
 }
 
 #[test]
+fn start_detecting_ollama_serves_its_native_routes() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf);
+            let body = r#"{"version":"0.5.1"}"#;
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let t = Tmp::new();
+    t.ok(&[
+        "start",
+        "--no-run",
+        "--detect-ports",
+        &format!("ollama:{port}"),
+    ]);
+    let cfg = t.load();
+    assert_eq!(cfg.upstream.url, format!("http://127.0.0.1:{port}"));
+    assert_eq!(cfg.upstream.flavor, shield_config::UpstreamFlavor::Ollama);
+    // An explicit upstream keeps the default flavor.
+    let t = Tmp::new();
+    t.init();
+    assert_eq!(
+        t.load().upstream.flavor,
+        shield_config::UpstreamFlavor::Openai
+    );
+}
+
+#[test]
 fn set_before_start_creates_config() {
     let t = Tmp::new();
     t.ok(&["set", "upstream", "http://127.0.0.1:9/"]);

@@ -170,6 +170,31 @@ impl NativeRequest {
         })
         .map(Bytes::from)
     }
+
+    /// Neutralizes special tokens in the client text of the native body
+    /// (`special_token.action: neutralize`, see
+    /// [`shield_detect::neutralize_request`]): `messages[]` (assistant turns
+    /// keep their reasoning / tool markers), `prompt`, `suffix`, a client
+    /// `system`, embeddings `input` / `prompt` and `tools`. `model`,
+    /// `format`, `options` (`stop` must keep matching), `images` and
+    /// `keep_alive` are not prompt text. Under `client_system_role:
+    /// replace` the system prompt Shield set (message 0 of `/api/chat`,
+    /// `system` of `/api/generate`) is left alone. `raw` prompts are
+    /// neutralized too: clients that send pre-templated prompts need
+    /// `special_token.action: alert`. Returns the number of tokens
+    /// rewritten.
+    pub(crate) fn neutralize(&mut self, system_replaced: bool) -> usize {
+        let (messages, fields): (usize, &[&str]) = match (self.route, system_replaced) {
+            (Route::Chat, true) => (1, &[]),
+            (Route::Generate, true) => (0, &["system"]),
+            _ => (0, &[]),
+        };
+        let n = shield_detect::neutralize_request_except(&mut self.body, messages, fields);
+        if n > 0 {
+            self.modified = true;
+        }
+        n
+    }
 }
 
 /// Serializes `body` with `tools` replaced (without copying the body).

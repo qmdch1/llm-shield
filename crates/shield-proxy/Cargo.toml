@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 shield-core.workspace = true
 shield-config.workspace = true
+shield-detect.workspace = true
 tokio.workspace = true
 async-trait.workspace = true
 futures.workspace = true

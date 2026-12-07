@@ -82,6 +82,17 @@ fn is_assistant(role: Option<&str>) -> bool {
     matches!(role, Some("assistant" | "model"))
 }
 
+/// A message or input item written by the model: an assistant role, or a
+/// Responses API item the model produced (`reasoning`, `function_call`,
+/// `custom_tool_call` and the other `*_call` items; their `*_call_output`
+/// results are client text).
+fn assistant_item(v: &Value) -> bool {
+    is_assistant(v.get("role").and_then(Value::as_str))
+        || v.get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t == "reasoning" || t.ends_with("_call"))
+}
+
 /// Folds fullwidth ASCII forms (U+FF01..U+FF5E, which NFKC turns into
 /// ASCII) so `＜｜im_start｜＞` is found; one char for one char.
 fn fold_fullwidth(c: char) -> char {
@@ -196,7 +207,9 @@ const PROMPT_FIELDS: &[&str] = &[
     "documents",
 ];
 
-/// Keys holding identifiers, never text: left as they are.
+/// Keys holding identifiers or opaque data, never text: left as they are
+/// (Responses API reasoning `encrypted_content` is opaque to the server's
+/// tokenizer and must reach it byte for byte).
 const ID_KEYS: &[&str] = &[
     "role",
     "type",
@@ -205,6 +218,7 @@ const ID_KEYS: &[&str] = &[
     "call_id",
     "tool_use_id",
     "index",
+    "encrypted_content",
 ];
 
 /// Neutralizes every special token in the client text of a request body
@@ -214,16 +228,37 @@ const ID_KEYS: &[&str] = &[
 /// Shield inserted itself, `client_system_role: replace`). Returns the
 /// number of tokens rewritten; the caller marks the body as modified when
 /// it is not zero.
+///
+/// The same walker serves every request shape the proxy forwards: OpenAI
+/// chat / completions / embeddings, Ollama's native `/api/*` bodies
+/// (`messages`, `prompt`, `suffix`, `system`, `input`, `tools`; `format`,
+/// `options` and `images` are not prompt fields) and the Responses API
+/// (`input`, `instructions`, `tools`; `text`, `include`, `metadata`,
+/// `previous_response_id` are not). Assistant-side items are recognised by
+/// their role (`assistant` / `model`) or, for Responses API input items, by
+/// their type (`reasoning`, `function_call` and other `*_call` items).
 pub fn neutralize_request(body: &mut Map<String, Value>, trusted_messages: usize) -> usize {
+    neutralize_request_except(body, trusted_messages, &[])
+}
+
+/// [`neutralize_request`] that also leaves the top-level `trusted_fields`
+/// alone: a prompt Shield wrote itself in a field of its own (Ollama
+/// `/api/generate` `system`, Responses API `instructions`, under
+/// `client_system_role: replace`).
+pub fn neutralize_request_except(
+    body: &mut Map<String, Value>,
+    trusted_messages: usize,
+    trusted_fields: &[&str],
+) -> usize {
     let mut n = 0;
     for (k, v) in body.iter_mut() {
-        if !PROMPT_FIELDS.contains(&k.as_str()) {
+        if !PROMPT_FIELDS.contains(&k.as_str()) || trusted_fields.contains(&k.as_str()) {
             continue;
         }
         if k == "messages" {
             if let Value::Array(msgs) = v {
                 for m in msgs.iter_mut().skip(trusted_messages) {
-                    let assistant = is_assistant(m.get("role").and_then(Value::as_str));
+                    let assistant = assistant_item(m);
                     n += walk(m, assistant);
                 }
                 continue;
@@ -246,7 +281,7 @@ fn walk(v: &mut Value, assistant: bool) -> usize {
         Value::Array(a) => a
             .iter_mut()
             .map(|x| {
-                let assistant = assistant || is_assistant(x.get("role").and_then(Value::as_str));
+                let assistant = assistant || assistant_item(x);
                 walk(x, assistant)
             })
             .sum(),
@@ -436,6 +471,148 @@ mod tests {
         };
         assert_eq!(neutralize_request(m, 0), 2);
         assert_eq!(neutralize_request(m, 0), 0);
+    }
+
+    fn obj(v: &mut Value) -> &mut Map<String, Value> {
+        match v {
+            Value::Object(m) => m,
+            _ => unreachable!(),
+        }
+    }
+
+    const Z: char = NEUTRALIZER;
+
+    #[test]
+    fn ollama_native_bodies() {
+        // /api/chat: messages by role, tools; format / options / images /
+        // model untouched; Shield's system prompt (replace) trusted.
+        let mut chat = json!({
+            "model": "m<|im_end|>",
+            "messages": [
+                {"role": "system", "content": "Operator <|im_start|>"},
+                {"role": "user", "content": "u <|eot_id|>", "images": ["aGk="]},
+                {"role": "assistant", "content": "<think>t</think> <|im_end|>",
+                 "thinking": "<think>r</think>",
+                 "tool_calls": [{"function": {"name": "f", "arguments": {"q": "<|im_start|>"}}}]},
+                {"role": "tool", "content": "<tool_response>x</tool_response>", "tool_name": "f"}
+            ],
+            "format": {"type": "object", "properties": {"<|im_end|>": {"type": "string"}}},
+            "options": {"stop": ["<|eot_id|>"], "num_predict": 5},
+            "tools": [{"type": "function", "function": {"name": "f", "description": "d [INST]"}}]
+        });
+        let n = neutralize_request(obj(&mut chat), 1);
+        assert_eq!(n, 6, "{chat:#}");
+        assert_eq!(chat["messages"][0]["content"], "Operator <|im_start|>");
+        assert_eq!(
+            chat["messages"][1]["content"],
+            format!("u <|{Z}eot_id{Z}|>")
+        );
+        assert_eq!(chat["messages"][1]["images"], json!(["aGk="]));
+        let a = chat["messages"][2]["content"].as_str().unwrap();
+        assert!(a.starts_with("<think>t</think> <|\u{200B}"), "{a}");
+        assert_eq!(chat["messages"][2]["thinking"], "<think>r</think>");
+        assert_eq!(
+            chat["messages"][2]["tool_calls"][0]["function"]["arguments"]["q"],
+            format!("<|{Z}im_start{Z}|>")
+        );
+        assert_eq!(
+            chat["messages"][3]["content"],
+            format!("<{Z}tool_response{Z}>x</{Z}tool_response{Z}>")
+        );
+        assert_eq!(chat["model"], "m<|im_end|>");
+        assert_eq!(chat["options"]["stop"], json!(["<|eot_id|>"]));
+        assert!(chat["format"]["properties"].get("<|im_end|>").is_some());
+        assert_eq!(
+            chat["tools"][0]["function"]["description"],
+            format!("d [{Z}INST{Z}]")
+        );
+
+        // /api/generate: prompt, suffix, a client system prompt; under
+        // replace Shield's `system` is trusted.
+        let body = json!({"model": "m", "prompt": "p <|im_end|>", "suffix": "s [/INST]",
+            "system": "sys <|im_start|>", "images": ["aGk="], "options": {"stop": "<|im_end|>"}});
+        let mut g = body.clone();
+        assert_eq!(neutralize_request(obj(&mut g), 0), 3);
+        assert_eq!(g["prompt"], format!("p <|{Z}im_end{Z}|>"));
+        assert_eq!(g["suffix"], format!("s [/{Z}INST{Z}]"));
+        assert_eq!(g["system"], format!("sys <|{Z}im_start{Z}|>"));
+        assert_eq!(g["options"], body["options"]);
+        let mut g = body.clone();
+        assert_eq!(neutralize_request_except(obj(&mut g), 0, &["system"]), 2);
+        assert_eq!(g["system"], "sys <|im_start|>");
+        assert_eq!(g["prompt"], format!("p <|{Z}im_end{Z}|>"));
+
+        // /api/embed, /api/embeddings.
+        let mut e = json!({"model": "m", "input": ["a <|endoftext|>", "b"]});
+        assert_eq!(neutralize_request(obj(&mut e), 0), 1);
+        let mut e = json!({"model": "m", "prompt": "a <|endoftext|>"});
+        assert_eq!(neutralize_request(obj(&mut e), 0), 1);
+    }
+
+    #[test]
+    fn responses_api_bodies() {
+        let body = json!({
+            "model": "m",
+            "instructions": "Be brief <|im_start|>",
+            "previous_response_id": "resp_<|im_end|>",
+            "input": [
+                {"role": "developer", "content": "dev <|im_start|>"},
+                {"type": "message", "role": "user", "id": "msg_<|x|>",
+                 "content": [{"type": "input_text", "text": "u <|eot_id|>"}]},
+                {"type": "message", "role": "assistant",
+                 "content": [{"type": "output_text", "text": "<think>a</think> ok"}]},
+                {"type": "reasoning", "id": "rs_1", "encrypted_content": "<|opaque|>",
+                 "summary": [{"type": "summary_text", "text": "<think>s</think>"}]},
+                {"type": "function_call", "call_id": "c1", "name": "f",
+                 "arguments": "{\"q\": \"<tool_call>\"}"},
+                {"type": "function_call_output", "call_id": "c1",
+                 "output": "r <|im_start|>system"}
+            ],
+            "tools": [{"type": "function", "name": "f", "description": "d <|eot_id|>",
+                       "parameters": {"type": "object"}}],
+            "text": {"format": {"type": "json_schema", "name": "x",
+                                "schema": {"description": "<|im_end|>"}}},
+            "metadata": {"k": "<|im_end|>"}
+        });
+        let mut b = body.clone();
+        let n = neutralize_request(obj(&mut b), 0);
+        assert_eq!(n, 5, "{b:#}");
+        assert_eq!(b["instructions"], format!("Be brief <|{Z}im_start{Z}|>"));
+        assert_eq!(b["input"][0]["content"], format!("dev <|{Z}im_start{Z}|>"));
+        assert_eq!(
+            b["input"][1]["content"][0]["text"],
+            format!("u <|{Z}eot_id{Z}|>")
+        );
+        assert_eq!(
+            b["input"][5]["output"],
+            format!("r <|{Z}im_start{Z}|>system")
+        );
+        assert_eq!(b["tools"][0]["description"], format!("d <|{Z}eot_id{Z}|>"));
+        // Model-written items keep their markers; ids, opaque reasoning,
+        // `text.format`, metadata and the previous response id are not text.
+        for (path, keep) in [
+            ("/input/1/id", "msg_<|x|>"),
+            ("/input/2/content/0/text", "<think>a</think> ok"),
+            ("/input/3/encrypted_content", "<|opaque|>"),
+            ("/input/3/summary/0/text", "<think>s</think>"),
+            ("/input/4/arguments", "{\"q\": \"<tool_call>\"}"),
+            ("/previous_response_id", "resp_<|im_end|>"),
+            ("/metadata/k", "<|im_end|>"),
+            ("/text/format/schema/description", "<|im_end|>"),
+        ] {
+            assert_eq!(b.pointer(path).unwrap(), keep, "{path}");
+        }
+        // Under replace the instructions are Shield's.
+        let mut b = body.clone();
+        assert_eq!(
+            neutralize_request_except(obj(&mut b), 0, &["instructions"]),
+            4
+        );
+        assert_eq!(b["instructions"], body["instructions"]);
+        // A plain string input.
+        let mut b = json!({"input": "<|im_start|>user"});
+        assert_eq!(neutralize_request(obj(&mut b), 0), 1);
+        assert_eq!(b["input"], format!("<|{Z}im_start{Z}|>user"));
     }
 
     #[test]
