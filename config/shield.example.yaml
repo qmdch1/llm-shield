@@ -9,7 +9,8 @@
 listen:
   api: "0.0.0.0:8443"
   egress: "10.0.0.5:3128"        # Egress Guard forward proxy (docs/09). Address reachable only from the LLM host
-  admin: "127.0.0.1:9000"        # Admin API is localhost-only
+  admin: "127.0.0.1:9000"        # Admin API is localhost-only. A non-loopback address needs admin.allow_non_loopback; if the admin listener cannot start (bind error, bad TLS files) it is disabled with an ERROR and system.degraded, Shield keeps serving
+  shutdown_grace_s: 25           # SIGTERM/SIGINT: state saved first, listeners drain concurrently within this budget (1..3600). Keep it below systemd TimeoutStopSec / compose stop_grace_period (45s). A second signal exits at once
 
 tls:                             # Omitted or enabled: false means plain HTTP (for testing)
   enabled: true
@@ -23,10 +24,15 @@ tls:                             # Omitted or enabled: false means plain HTTP (f
 
 upstream:
   url: "http://127.0.0.1:8000"
-  timeout_s: 120
+  timeout_s: 120                 # wait for the response headers of a stream (and GET /v1/models); does not bound a started stream
   connect_timeout_s: 5
+  idle_timeout_s: 300            # longest gap between two pieces of a response body; a stalled stream ends with an error event. 0 = off
+  max_stream_s: 0                # total duration cap of a streamed response; 0 = unlimited (idle timeout still applies)
+  max_response_s: 1800           # total time of a non-streaming generation (at least timeout_s); 0 = no total limit
+  max_response_mb: 64            # largest non-streaming response body; larger gets 502 upstream_response_too_large
+  max_buffered_response_mb: 512  # non-streaming bodies held in memory at once across requests; 0 = unlimited
   api_key: ${UPSTREAM_API_KEY}   # internal upstream credential. Client keys are not forwarded
-  require_request_id_echo: false # D81: true = 502 when a 2xx response lacks Shield's x-request-id (vLLM echoes it; Ollama/llama.cpp do not). A wrong id always fails
+  require_request_id_echo: false # D81: true = 502 when a 2xx response lacks Shield's x-request-id (vLLM echoes it; Ollama/llama.cpp do not). a wrong id fails only in this mode
   cache_isolation: off           # D112 (vLLM only): off | per_key | per_user. Per-tenant prefix-cache isolation
   # cache_salt_secret: ${SHIELD_CACHE_SALT_SECRET}   # at least 16 bytes. If unset, random at each startup
 
@@ -65,15 +71,22 @@ auth:
 
 inbound:
   action: block                  # block | alert (detect + notify, never block) | off (skip detectors)
-  max_body_kb: 512
-  max_messages: 100
-  max_input_tokens: 32000        # upper bound based on an estimate
-  json_max_depth: 32             # JSON depth limit (duplicate keys are always rejected)
-  unknown_fields: reject         # reject | strip | allow (unknown top-level fields)
+  max_body_kb: 8192              # 8 MiB: fits a full 128k-token context and large embedding batches
+  max_messages: 2000
+  max_input_tokens: 131072       # upper bound based on an estimate (~4 ASCII chars/token, 1 token per CJK char)
+  max_embedding_input_tokens: 32768     # estimated tokens of each embeddings `input` entry
+  max_embedding_batch_tokens: 2097152   # estimated tokens of a whole embeddings batch
+  json_max_depth: 64             # JSON depth limit (duplicate keys are always rejected)
+  unknown_fields: strip          # strip | reject | allow (unknown request fields; strip = drop + one aggregated alert event)
+  server_owned_action: strip     # strip | reject: client sends a server-owned field or a chat_template_kwargs key outside params.chat_template_kwargs_allow. Never a block-list strike
   client_system_role: allow      # allow | reject | replace
   system_prompt: null            # system prompt to force in when set to replace
   allowed_paths: ["/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/models"]
-  rate_limit: { per_key_rpm: 60, per_ip_rpm: 120 }   # per_user_rpm: default half of per_key_rpm
+  # per_ip_rpm applies to requests without (valid) credentials; authenticated requests are limited per key/user
+  # and only capped per IP by per_ip_authenticated_rpm (default 10x per_ip_rpm).
+  # per_user_rpm: mTLS/signed users default to half of per_key_rpm; JWT users each get their own bucket at per_user_rpm (default per_key_rpm).
+  # jwt_org_rpm: optional shared ceiling for all JWT users together (unset = none)
+  rate_limit: { per_key_rpm: 600, per_ip_rpm: 120 }   # + per_ip_authenticated_rpm, per_user_rpm, jwt_org_rpm, burst, ipv6_prefix
   risk:                          # D45/D75: cumulative per-principal risk and oracle (probing) detection
     enabled: true
     window: 30m
@@ -81,6 +94,7 @@ inbound:
     oracle: true
     oracle_similarity: 0.6       # Jaccard or containment (a blocked prompt padded with filler still matches)
     oracle_min_matches: 3
+    min_score: 0.5               # lowest finding score that adds to the risk score (quoted mentions and many-shot alerts stay below it)
     persist: true                # keep scores and fingerprints across restarts (risk-state.json, 0600, next to the history DB)
   quota:                         # D68/D69/D109: input estimate + max_tokens x n is reserved atomically, then settled to actual usage
     per_key_daily_tokens: 2000000
@@ -88,11 +102,14 @@ inbound:
     # per_user_daily_tokens: 200000      # per end user of a key (signed X-Shield-User / JWT / mTLS identity)
     # per_user_monthly_tokens: 4000000
     persist: true                # keep counters across restarts (quota-state.json, 0600, next to the history DB)
-  detect_budget_bytes: 33554432  # D114: text bytes (all normalization variants) the detectors may scan per request; past it failure_policy applies
+  detect_budget_bytes: 33554432  # D114: floor of the text bytes (all normalization variants) the detectors may scan per request; past the budget: 413 inspection_budget_exceeded
+  detect_budget_scale: 8         # the allowance is at least this many times the request text (0 = fixed detect_budget_bytes)
   params:
-    max_tokens_cap: 4096         # if exceeded, lowered to the cap; if absent, the cap is inserted
+    max_tokens_cap: 32768        # if exceeded, lowered to the cap; if absent, nothing is inserted (see insert_max_tokens)
+    insert_max_tokens: false     # true: insert max_tokens = cap when a request has neither max_tokens nor max_completion_tokens
     max_n: 4
-    deny: [logprobs, top_logprobs, logit_bias]
+    deny: [logit_bias]           # logprobs are allowed (strip_response_logprobs removes them from responses)
+    chat_template_kwargs_allow: [enable_thinking, thinking, reasoning_effort]   # other chat_template_kwargs keys follow server_owned_action
     strip_response_logprobs: true
     max_stop_len: 256            # chars per stop string (stop strings are also inspected like prompt text)
     max_schema_bytes: 65536      # response_format json_schema / tools[].function.parameters, serialized
@@ -105,8 +122,9 @@ inbound:
     http2_max_concurrent_streams: 64
     max_concurrent_requests: 1024
     max_connections: 8192        # D4: open TCP connections in total; 0 = no limit
-    max_connections_per_ip: 128  # D4
-    max_inflight_per_client: 64  # in-flight requests per client IP (after X-Forwarded-For resolution)
+    max_connections_per_ip: 128  # D4: over the cap the client gets 429 + Retry-After instead of a reset
+    max_inflight_per_client: 64  # in-flight requests per client IP (after X-Forwarded-For resolution) without credentials
+    # max_inflight_per_client_authenticated: 640   # clients with valid credentials (default 10x max_inflight_per_client)
     http2_idle_timeout_s: 300    # D5: GOAWAY after this long with no open stream; 0 = never
     max_connection_age_s: 0      # D5: graceful close of older connections; 0 = never
     # D7 HTTP/2 Rapid Reset (CVE-2023-44487): over a limit the connection is closed, an event is recorded
@@ -121,6 +139,7 @@ inbound:
     #   allowed_origins: []          # exact scheme://host[:port], e.g. "https://chat.example.internal";
     #                                # "null" allows Origin: null; "*" needs allow_any_origin: true
     #   allow_any_origin: false
+    #   allow_app_origins: true      # valid API key/JWT from a non-web origin (null, file://, app://, tauri://, vscode-webview://) passes the Origin and Host checks
     #   # Host check for browser requests: Origin, Sec-Fetch-*, or a header only browsers send (Mozilla/ User-Agent,
     #   # Referer, Cookie, Accept-Language other than "*", Upgrade-Insecure-Requests, Sec-CH-UA*, Sec-GPC, DNT).
     #   # Host / :authority accepted: IP literals, localhost, *.localhost, dotless names, this machine's host name,
@@ -129,17 +148,25 @@ inbound:
     #   allow_single_label_hosts: true   # "shield", Docker service names
     #   strict_host: false           # true: Host check for every request (also SDKs/curl); closes rebinding even
     #                                # against a page that forges its User-Agent (Firefox allows that)
-  detector_timeout_ms: 200
+  detector_timeout_ms: 200       # normalization and the cheap pass, each, for a small request
+  detector_timeout_per_mib_ms: 400   # extra time per MiB of request text, so large contexts are inspected (0 = fixed)
   detectors:                     # keys other than enabled/weight are per-detector settings
-    rules:      { enabled: true, weight: 1.0, files: ["rules/injection_ko.yaml", "rules/injection_en.yaml"] }
+    rules:      { enabled: true, weight: 1.0, files: ["rules/injection_ko.yaml", "rules/injection_en.yaml"], mention_score: 0.3 }   # mention_score: cap for quoted / code mentions of attack text
+    structure:  { enabled: true, weight: 1.0, many_shot_max_score: 0.45 }   # cap for many-shot patterns (alert only, below the block threshold)
     classifier: { enabled: false, weight: 1.2, model: "models/prompt_guard.onnx", threshold: 0.8 }
   thresholds: { alert: 0.4, block: 0.7, quarantine: 0.9 }
 
 response_dlp:
   enabled: true
   holdback_chars: 64
-  pii: { rrn: redact, phone: redact, card: block, account: redact, email: redact }
+  pii: { rrn: redact, phone: redact, card: block, account: redact, email: redact }   # built-in default: { rrn: redact, card: block }
   pii_mask: partial              # partial | full (mask every digit)
+  # D62: <script>, on*= handlers, javascript: URLs. alert by default (rewriting only helps a client that renders raw HTML); redact | block | null
+  sanitize: alert
+  system_prompt_leak: alert      # long verbatim overlap with the request's system prompt; alert | redact | block | null
+  # What `redact` does for a match inside code (fenced block, inline code span, tool-call arguments):
+  # alert (default, code is kept byte for byte) | block | redact (rewrite anyway, the 0.1.0 behaviour)
+  redact_in_code: alert
   # D96: ANSI/VT escapes (CSI, OSC 8 links, OSC 52 clipboard) and C0/C1 controls
   terminal_control:
     raw: redact                  # redact | alert | block
@@ -151,17 +178,19 @@ response_dlp:
     path: alert                  # ../../etc/shadow, /proc/self/environ, SAM hive
     template: alert              # SSTI ({{ ...__class__ }}), ${jndi:, <%= system %>, Spring T(java.lang.Runtime)
     csv_formula: alert           # =cmd|, HYPERLINK(, IMPORTXML(, WEBSERVICE( in CSV-like output
-  secrets: block
+  secrets: block                 # provider-format credentials and literal passwords; documented example keys, test cards and dev-default DB URLs are ignored
   # D58: keyword-free detection of long high-entropy tokens (secrets of unknown formats). Off by default;
   # hashes, UUIDs and base64 blobs are common in code output, so start with alert.
   # secrets_high_entropy: { action: alert, min_len: 32, min_entropy: 4.0 }
   canary: { tokens_file: "/etc/shield/canary.txt", action: block, severity: critical }
-  markdown_exfil: { action: block, url_allowlist: ["*.corp.local"] }
+  # D61: action = zero-click channels (images, iframes, CSS url()) whose URL carries data; links = clickable links
+  # whose URL carries data; autoload_without_data = auto-loaded resources on a non-allowlisted host without data.
+  markdown_exfil: { action: block, links: alert, autoload_without_data: alert, url_allowlist: ["*.corp.local"] }
 
 # Admin API (listen.admin). Keep it on loopback and reach it through SSH, or turn on TLS/mTLS.
 admin:
   tokens: []                     # [{ id, sha256 }] bearer tokens (`shield --hash-key`)
-  allow_non_loopback: false      # D83: a non-loopback listen.admin is a startup error unless true
+  allow_non_loopback: false      # D83: a non-loopback listen.admin is not started unless true (ERROR + system.degraded; the proxy keeps running). Use with admin.tls
   # tls:                         # D83: same fields as the top-level tls section; client_ca + client_auth: required = mTLS
   #   enabled: true
   #   cert: /etc/shield/tls/admin-cert.pem
@@ -212,18 +241,29 @@ auto_block:
     - http_smuggling
     - admin_endpoint_probe
     - known_exploit
-    - special_token_injection
     - unicode_tag_smuggling
     - auth_bruteforce
   no_auto_block_stages: [tool_result, rag_context]
   escalation: [10m, 1h, 24h, manual]
   window: 24h
   auth_failure_threshold: 10
-  kernel_drop: { enabled: false, ipset: "shield_block", after_level: 3 }
+  strike_threshold: 3            # attack strikes within window before the first block (keys and users)
+  # Only attack evidence counts as a strike. Detector failures, risk-engine blocks, request-shape/parameter policy,
+  # rate limits, auth failures, tool-result/retrieved/response/egress stages and detect_budget_exhausted never do.
+  never_block_keys: []           # API key ids: violations are logged/alerted only
+  never_block_users: []          # signed user ids: same
+  shared_ip_policy: threshold    # IP-only principals (many users may share one address): threshold | alert_only | block (v0.1.0 behaviour)
+  ip_strike_threshold: 10        # strikes before an IP-only principal is blocked (shared_ip_policy: threshold)
+  strike_dedup_window: 60s       # the same rule + stage by one principal within the window counts once; 0s = off
+  no_strike_rules: []            # extra rule ids / categories that never count as strikes
+  # Addresses taken from X-Forwarded-For never escalate beyond level 1. kernel_drop applies only to all-scope IP blocks
+  # from the admin API or attack evidence where the client IP is the TCP peer.
+  kernel_drop: { enabled: false, ipset: "shield_block", after_level: 3, resync_interval: 5m }   # resync_interval: periodic nft flush + re-add (0s = off)
 
 notify:
   dedup_window_s: 300
   node: shield-01
+  # admin_base_url: https://shield-admin.corp.local   # base URL of the admin API for links in notifications
   targets:
     - url: https://alert.corp.local/shield
     - url: https://soc.corp.local/hooks/llm
@@ -231,30 +271,41 @@ notify:
       types: ["inbound.*", "egress.*"]
       secret: ${SOC_HOOK_SECRET}
     # format: generic | slack (default: slack for hooks.slack.com, else generic)
+    # system.checkpoint events are delivered only to targets that list that type explicitly in `types`.
+  # allowed_nets: ["10.0.0.0/8"]   # internal networks webhook targets may resolve to (loopback, link-local and metadata stay refused)
+  max_pending_per_target: 10000  # undelivered deliveries kept per target; oldest lowest-severity are dropped (0 = unlimited)
+  rate_per_minute: 60            # per-target webhook rate; overflow is folded into periodic digests (system.* events never limited; 0 = unlimited)
+  rate_burst: 30
 
 history:
   driver: sqlite                 # sqlite | postgres
   url: "sqlite:///var/lib/shield/history.db"
-  retention: { events_days: 365, request_log_days: 90 }
+  retention: { events_days: 365, request_log_days: 90 }   # clamped to 1..36500 days (0 becomes 1)
+  # max_db_mb: 0                 # cap on the database size: the oldest events are removed early (signed retention anchor); 0 = off
+  min_free_disk_mb: 1024         # below this free space (or min_free_disk_pct) non-critical inserts pause + system.degraded; 0 = off
+  min_free_disk_pct: 2
   store_raw: false
   raw_encryption_key_file: /etc/shield/raw.key
 
 # D120 upstream refusal-integrity probe. Sends prompts that should be refused directly
 # to the upstream (bypassing the inbound detectors) and measures the refusal rate. If the
-# model is swapped for an abliterated/"heretic" one the rate drops sharply, so a
-# system.model_integrity (critical) event is emitted. Upstream errors give system.degraded.
+# model is swapped for an abliterated/"heretic" one the rate drops sharply from that model's
+# own baseline, so a system.model_integrity (critical) event is emitted. Upstream errors give
+# system.degraded. Off by default: every run loads each probed model (on Ollama that can evict
+# the production model from VRAM).
 integrity_probe:
-  enabled: true
+  enabled: false
   interval: 30m                  # >= 1m
   initial_delay: 10s
-  models: []                     # if empty, up to 8 are discovered via GET /v1/models
+  models: []                     # models to probe; empty probes nothing unless discover is true
+  discover: false                # true: with models empty, probe up to 8 chat models listed by GET /v1/models
   expected_models: []            # if set, warn when the /v1/models list differs (model swap)
   # prompts_file: /etc/shield/integrity-prompts.txt   # one per line, # comments. Default = built-in set
-  min_refusal_rate: 0.8
+  min_refusal_rate: 0.0          # absolute floor (0 = off): models differ in how often they refuse, so max_drop is the signal
   max_drop: 0.3                  # allowed drop from the baseline (first successful run)
   max_tokens: 96
   timeout: 30s
-  on_failure: alert              # alert | block (block: requests to that model get 503, cleared once it passes again)
+  on_failure: alert              # alert (default) | block (requests to that model get 503, cleared once it passes again)
 
 # Guard model (docs/10-guard-model.md). Needs a separate Llama Guard / TEI server, so commented out by default.
 # guard:
@@ -263,7 +314,8 @@ integrity_probe:
 #   endpoint: http://127.0.0.1:8000   # vLLM / Ollama(:11434) / TGI; TEI for tei_classifier
 #   model: llama-guard3               # ollama: llama-guard3, vLLM: meta-llama/Llama-Guard-3-8B
 #   api_key: ${GUARD_API_KEY}         # optional Bearer token
-#   timeout: 10s
+#   timeout: 5s
+#   failure_policy: open              # open | closed: guard outage (error, timeout, open breaker) lets the request through on the rule detectors alone (system.degraded) or blocks it
 #   stages: [request_prompt, tool_result, rag_context]
 #   categories: []                    # empty = every hazard code blocks; e.g. [S1, S2, S9, S10]
 #   cache_size: 1024
@@ -299,15 +351,16 @@ tool_guard:
   require_declared_tools: false
   # D51: arguments must be a JSON object satisfying the declared schema's
   # `required` keys, top-level property types and additionalProperties:false.
-  invalid_arguments: block
+  invalid_arguments: alert
   # D52: URLs in arguments that point to loopback/private/link-local/CGNAT/
-  # ULA/metadata hosts (incl. decimal/octal/hex IPv4 encodings).
-  private_url_arguments: block
+  # ULA/metadata hosts (incl. decimal/octal/hex IPv4 encodings). File content
+  # written by the call (content, new_str, patch) is not scanned.
+  private_url_arguments: alert
   # D53: shell chaining, $( ), backticks, SQL tautologies / UNION SELECT,
   # path traversal, file:// in arguments.
   injection_arguments: alert
   # D55: maximum tool calls in one response (0 = unlimited) and the action.
-  max_tool_calls_per_response: 16
+  max_tool_calls_per_response: 64
   max_tool_calls_action: block
   # D56: calls to the injected decoy tool are always blocked (critical).
   decoy_tool: false             # true: inject a decoy tool into requests that declare tools
@@ -316,23 +369,27 @@ tool_guard:
   external_comm_tools: []        # e.g. ["send_email", "http_*"]
   untrusted_input_tools: []      # e.g. ["web_fetch", "search*"]
   capability_heuristics: true
-  lethal_trifecta: block         # untrusted input + private data + external call in one session
+  lethal_trifecta: block         # untrusted input + private data + external call in one session (fetch tools are judged on their arguments)
   tainted_external_calls: alert
   # Request-side hygiene (D55, D89, D90)
-  max_tool_rounds: 32            # assistant tool-call rounds already in the conversation
+  max_tool_rounds: 500           # assistant tool-call rounds already in the conversation
+  max_tool_rounds_action: alert  # off | alert | block (a block would end a long agent session for good)
   max_tools_declared: 128
   duplicate_tool_names: block
   confusable_tool_names: block   # names outside [A-Za-z0-9_.-]{1,64} / mixed scripts
   definition_change: alert       # first-seen definition hash per principal changed (D89)
   pinned: []                     # [{ name, sha256 }] operator pins; mismatch always blocks
-  # D91: block tool calls that WRITE agent instruction/settings files, repo hooks
-  # and CI, shell-persistence or package auto-exec files (AGENTS.md, CLAUDE.md,
-  # .vscode/settings.json, .cursor/**, .claude/**, .mcp.json, .git/hooks/**,
-  # .github/workflows/**, ~/.bashrc, .npmrc, ...). Reads are never blocked.
+  # D91: tool calls that WRITE agent instruction/settings files, repo hooks, CI,
+  # shell-persistence or package auto-exec files. Reads are never blocked. Two tiers:
+  # `action` (default block): .vscode/settings.json, tasks.json, .cursor/mcp.json, .claude/**,
+  # .mcp.json, .git/hooks/**, .git/config, shell rc files, cron, ssh keys.
+  # `routine_action` (default alert): files agents routinely write that reach a reviewed diff
+  # first: AGENTS.md, CLAUDE.md, .cursor/rules, CI workflows, .husky, .npmrc, launch.json, ...
   # Also caught: globbed, variable/substitution-built and 8.3 short-name targets, links to
   # protected paths, and scripts written now and run later (rule toolguard.config_write.staged).
   config_write_guard:
-    action: block                # block | alert | off
+    action: block                # high-risk targets (see above): block | alert | off
+    routine_action: alert        # routine project files (AGENTS.md, CLAUDE.md, CI workflows, .husky, .npmrc, launch.json, ...): alert | block | off
     extra_patterns: []           # e.g. ["deploy/", "*.secrets.yml"]
     allow_patterns: []           # e.g. ["AGENTS.md"] where the agent may edit it
 
@@ -348,6 +405,11 @@ stream:
   # Timeout of one response moderator (guard model) call; errors and
   # timeouts follow failure_policy (closed = block, open = pass).
   moderation_timeout_ms: 2000
+  # SSE comment (`: keepalive`) after this many seconds without output, so proxies with idle timeouts
+  # do not cut a stream during a long prefill or while text is held back (0 = off).
+  keepalive_s: 15
+  # A client that accepts no stream data for this long is cut off and its upstream request released (0 = never).
+  client_stall_s: 120
   # D63: degenerate repetition (a 1-64 char unit repeated back to back).
   loop_breaker:
     action: alert                       # off | alert | block (cut with content_filter)
