@@ -62,21 +62,23 @@ async fn per_key_salt_is_set_and_stable() {
 
 #[tokio::test]
 async fn client_cannot_choose_the_salt() {
-    let s = start(isolation("per_key"), |r| r).await;
+    // `server_owned_action: reject` (opt-in since the default became
+    // strip): 400, nothing forwarded.
+    let s = start(
+        |y| {
+            isolation("per_key")(y)
+                .replace("inbound:\n", "inbound:\n  server_owned_action: reject\n")
+        },
+        |r| r,
+    )
+    .await;
     let mut body = chat_body("hi", false);
     body["cache_salt"] = json!("attacker-chosen");
     assert_eq!(s.chat(body).await.status(), 400);
     assert_eq!(s.mock.hits(), 0);
 
-    // Strip mode: the client value is replaced by the derived one.
-    let s = start(
-        |y| {
-            isolation("per_key")(y)
-                .replace("inbound:\n", "inbound:\n  server_owned_action: strip\n")
-        },
-        |r| r,
-    )
-    .await;
+    // Strip mode (default): the client value is replaced by the derived one.
+    let s = start(isolation("per_key"), |r| r).await;
     let mut body = chat_body("hi", false);
     body["cache_salt"] = json!("attacker-chosen");
     assert_eq!(s.chat(body).await.status(), 200);

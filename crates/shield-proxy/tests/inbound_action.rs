@@ -70,9 +70,10 @@ async fn off_skips_detection_but_keeps_gate_checks() {
         "no detection event: {:?}",
         s.sink.events()
     );
-    // protocol checks still run
+    // protocol checks still run (`logprobs` is no longer denied by
+    // default: use an out-of-range sampling value)
     let mut body = chat_body("hi", false);
-    body["logprobs"] = json!(true);
+    body["temperature"] = json!("hot");
     assert_eq!(s.chat(body).await.status(), 400);
     // auth still runs
     let resp = s

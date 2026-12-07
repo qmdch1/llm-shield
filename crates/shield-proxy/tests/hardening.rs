@@ -108,10 +108,12 @@ async fn injection_split_across_lines_parts_and_messages_is_blocked() {
     assert_eq!(s.mock.hits(), 1);
 }
 
+// `server_owned_action: reject` is opt-in now (default strip), and a
+// parameter-policy rejection is no longer a block-list strike.
 #[tokio::test]
-async fn server_owned_field_rejected_with_strike() {
+async fn server_owned_field_rejected_without_strike() {
     let bl = Arc::new(TestBlockList::default());
-    let s = start(|y| y, {
+    let s = start(inbound("  server_owned_action: reject\n"), {
         let bl = bl.clone();
         |r| r.with_blocklist(bl)
     })
@@ -123,7 +125,7 @@ async fn server_owned_field_rejected_with_strike() {
     let v: Value = resp.json().await.unwrap();
     assert_eq!(v["error"]["code"], "parameter_not_allowed");
     assert_eq!(s.mock.hits(), 0);
-    assert_eq!(bl.violations.lock().unwrap().len(), 1, "strike recorded");
+    assert!(bl.violations.lock().unwrap().is_empty(), "no strike");
 }
 
 #[tokio::test]
@@ -140,7 +142,9 @@ async fn server_owned_field_stripped_when_configured() {
     assert_eq!(status_of(&s, body).await, 200);
     let (_, _, fwd) = s.mock.last();
     assert!(fwd.get("kv_transfer_params").is_none());
-    assert!(fwd.get("chat_template_kwargs").is_none());
+    // `chat_template_kwargs` is no longer server-owned as a whole: keys
+    // outside `params.chat_template_kwargs_allow` are stripped.
+    assert_eq!(fwd["chat_template_kwargs"], json!({}));
     assert_eq!(fwd["harmless_extra"], 1);
     let evs = s
         .events_where(|e| {

@@ -53,8 +53,10 @@ fn minimal_config_with_defaults() {
         |_| None,
     )
     .unwrap();
-    assert_eq!(cfg.inbound.max_body_kb, 512);
-    assert_eq!(cfg.inbound.params.deny.len(), 3);
+    // Defaults changed (production robustness): 512 KiB -> 8 MiB body,
+    // `logprobs` / `top_logprobs` no longer denied (only `logit_bias`).
+    assert_eq!(cfg.inbound.max_body_kb, 8192);
+    assert_eq!(cfg.inbound.params.deny, ["logit_bias"]);
     assert!(cfg.tls.is_none());
 }
 

@@ -449,6 +449,37 @@ impl Ctx<'_> {
         gate_addr(self.state, &self.source.client_ip, rule_id)
     }
 
+    /// Alert for a request that is forwarded anyway (fields stripped),
+    /// aggregated per client address and rule like transport rejections:
+    /// an SDK that always sends the same extra field must not produce one
+    /// event per request.
+    async fn gated_alert(&self, rule_id: &'static str, reason: &str, evidence: String) {
+        let Some(suppressed) = self.gate(rule_id) else {
+            return;
+        };
+        let (reason, evidence) = if suppressed > 0 {
+            (
+                format!("{reason} (+{suppressed} similar suppressed)"),
+                format!("{evidence} (+{suppressed} similar suppressed)"),
+            )
+        } else {
+            (reason.to_string(), evidence)
+        };
+        let finding = Finding::deterministic(DETECTOR, rule_id, Category::ParamPolicy)
+            .with_stage(Stage::Transport)
+            .with_evidence(evidence);
+        let ev = self
+            .event(
+                EventKind::InboundAlert,
+                Stage::Transport,
+                Action::AllowWithAlert,
+            )
+            .with_severity(Severity::Low)
+            .with_findings(vec![finding])
+            .with_reason(reason);
+        self.state.registry().publish(&ev).await;
+    }
+
     async fn record_violation(
         &self,
         stage: Stage,
@@ -1104,23 +1135,20 @@ async fn handle_inner(
         }
     };
     if !prepared.stripped_server_fields.is_empty() {
-        let finding = Finding::deterministic(
-            DETECTOR,
+        cx.gated_alert(
             "server_owned_field_stripped",
-            Category::ParamPolicy,
+            "server-owned field stripped",
+            prepared.stripped_server_fields.join(","),
         )
-        .with_stage(Stage::Transport)
-        .with_evidence(prepared.stripped_server_fields.join(","));
-        let ev = cx
-            .event(
-                EventKind::InboundAlert,
-                Stage::Transport,
-                Action::AllowWithAlert,
-            )
-            .with_severity(Severity::Low)
-            .with_findings(vec![finding])
-            .with_reason("server-owned field stripped");
-        state.registry().publish(&ev).await;
+        .await;
+    }
+    if !prepared.stripped_fields.is_empty() {
+        cx.gated_alert(
+            "unknown_field_stripped",
+            "unknown field stripped",
+            prepared.stripped_fields.join(","),
+        )
+        .await;
     }
     if let (Some(k), Some(m)) = (&key, &prepared.model) {
         if !k.allows_model(m) {
@@ -1203,7 +1231,24 @@ async fn handle_inner(
             skip_detectors = !shadow;
         }
     }
-    let timeout = Duration::from_millis(cfg.inbound.detector_timeout_ms);
+    // Detector time and scan allowance grow with the request text, so a
+    // large legitimate context is inspected instead of timing out (each
+    // still has its configured floor).
+    let ib = &cfg.inbound;
+    let text_bytes = prepared
+        .segments
+        .iter()
+        .map(|s| s.text.len())
+        .sum::<usize>() as u64;
+    let timeout = Duration::from_millis(
+        ib.detector_timeout_ms
+            .saturating_add(ib.detector_timeout_per_mib_ms.saturating_mul(text_bytes) >> 20),
+    );
+    let budget_bytes = ib.detect_budget_bytes.max(
+        usize::try_from(text_bytes)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(ib.detect_budget_scale),
+    );
     let result = if skip_detectors {
         Default::default()
     } else if inbound_on {
@@ -1211,11 +1256,7 @@ async fn handle_inner(
             state.registry(),
             &ictx,
             &prepared.segments,
-            (
-                timeout,
-                cfg.guard.timeout.0,
-                cfg.inbound.detect_budget_bytes,
-            ),
+            (timeout, cfg.guard.timeout.0, budget_bytes),
         )
         .await
     } else {
