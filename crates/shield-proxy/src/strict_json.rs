@@ -16,6 +16,32 @@ pub enum StrictJsonError {
     Syntax(String),
 }
 
+impl StrictJsonError {
+    /// The message returned to the client: says which rule failed (and,
+    /// for nesting, the limit and its config key).
+    pub fn client_message(&self, max_depth: usize) -> String {
+        match self {
+            StrictJsonError::DuplicateKey => "Request body has a duplicate key in a JSON object \
+                 (rejected: parsers disagree on which value wins)."
+                .into(),
+            StrictJsonError::TooDeep => format!(
+                "Request body is nested too deeply: at most {max_depth} levels of JSON \
+                 objects/arrays are accepted (inbound.json_max_depth)."
+            ),
+            StrictJsonError::Syntax(e) => format!("Request body is not valid JSON: {e}."),
+        }
+    }
+
+    /// Event rule id of the failure.
+    pub fn rule_id(&self) -> &'static str {
+        match self {
+            StrictJsonError::DuplicateKey => "json_duplicate_key",
+            StrictJsonError::TooDeep => "json_too_deep",
+            StrictJsonError::Syntax(_) => "json_syntax",
+        }
+    }
+}
+
 pub fn parse(bytes: &[u8], max_depth: usize) -> Result<Value, StrictJsonError> {
     let mut de = serde_json::Deserializer::from_slice(bytes);
     let v = ValueSeed {
@@ -118,6 +144,47 @@ impl<'de> Visitor<'de> for ValueSeed {
             out.insert(k, v);
         }
         Ok(Value::Object(out))
+    }
+}
+
+#[cfg(test)]
+mod message_tests {
+    use super::*;
+
+    #[test]
+    fn messages_name_the_failure() {
+        let dup = parse(br#"{"a":1,"a":2}"#, 8).unwrap_err();
+        assert!(dup.client_message(8).contains("duplicate key"));
+        let deep = parse(b"[[[[1]]]]", 3).unwrap_err();
+        let m = deep.client_message(3);
+        assert!(
+            m.contains("nested too deeply") && m.contains("3 levels"),
+            "{m}"
+        );
+        assert!(m.contains("inbound.json_max_depth"), "{m}");
+        let syn = parse(b"{\"a\":}", 8).unwrap_err();
+        let m = syn.client_message(8);
+        assert!(m.starts_with("Request body is not valid JSON: "), "{m}");
+        assert!(m.contains("line 1"), "{m}");
+        assert_eq!(dup.rule_id(), "json_duplicate_key");
+        assert_eq!(deep.rule_id(), "json_too_deep");
+        assert_eq!(syn.rule_id(), "json_syntax");
+    }
+
+    /// 64 levels (the `inbound.json_max_depth` default) admit MCP-style
+    /// tool schemas nested 25 levels deep (each schema level costs two:
+    /// object + `properties`); the v0.1.0 default of 32 did not.
+    #[test]
+    fn depth_64_fits_deep_tool_schemas() {
+        let mut schema = serde_json::json!({"type":"string"});
+        for _ in 0..25 {
+            schema = serde_json::json!({"type":"object","properties":{"x":schema}});
+        }
+        let body = serde_json::json!({"model":"m","messages":[{"role":"user","content":"hi"}],
+            "tools":[{"type":"function","function":{"name":"f","parameters":schema}}]});
+        let bytes = serde_json::to_vec(&body).unwrap();
+        assert!(parse(&bytes, 32).is_err(), "too shallow");
+        parse(&bytes, 64).unwrap();
     }
 }
 
