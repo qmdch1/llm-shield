@@ -5,3 +5,4 @@ target/
 .env
 integrity-baseline.json
 .claude/
+!crates/shield-history/tests/fixtures/**/*.db
