@@ -14,15 +14,20 @@
 //! |---|---|---|
 //! | `normalizer` | `normalizer` (findings only) | [`NormalizerSettings`] |
 //! | `rules` | `rules.injection` | [`RulesSettings`] |
-//! | `special_token` | `rules.special_token` | none (only `enabled`) |
+//! | `special_token` | `rules.special_token` | [`special_tokens::SpecialTokenSettings`] (`action: neutralize \| block \| alert`) |
 //! | `structure` | `rules.structure` | [`StructureSettings`] |
 //!
 //! Variants handed to detectors are tagged with the transform that produced
 //! them (see [`variant`]); detectors in this crate strip the tag.
+//!
+//! With `special_token.action: neutralize` (the default) the proxy calls
+//! [`neutralize_request`] on every request body it forwards (when
+//! [`neutralize_enabled`]), see [`neutralize`].
 #![forbid(unsafe_code)]
 
 pub mod error;
 pub mod mention;
+pub mod neutralize;
 pub mod normalize;
 pub mod rules;
 pub mod special_tokens;
@@ -37,9 +42,13 @@ use shield_config::Config;
 use shield_core::Registry;
 
 pub use error::DetectError;
+pub use neutralize::{
+    neutralize_enabled, neutralize_request, neutralize_special_tokens,
+    neutralize_special_tokens_for_role,
+};
 pub use normalize::{NormalizerSettings, ShieldNormalizer};
 pub use rules::{RulesDetector, RulesSettings};
-pub use special_tokens::SpecialTokenDetector;
+pub use special_tokens::{SpecialTokenAction, SpecialTokenDetector, SpecialTokenSettings};
 pub use structure::{StructureDetector, StructureSettings};
 
 /// Alias so `shield_detect::Normalizer::from_config(&cfg)` reads naturally.
@@ -89,13 +98,9 @@ pub fn register(registry: Registry, cfg: &Config) -> Result<Registry, DetectErro
     if rules_on {
         registry = registry.with_detector(Arc::new(RulesDetector::new(rules)?));
     }
-    let tokens_on = cfg
-        .inbound
-        .detectors
-        .get("special_token")
-        .is_none_or(|d| d.enabled);
+    let (tokens_on, tokens) = section::<SpecialTokenSettings>(cfg, "special_token")?;
     if tokens_on {
-        registry = registry.with_detector(Arc::new(SpecialTokenDetector));
+        registry = registry.with_detector(Arc::new(SpecialTokenDetector::new(tokens.action)));
     }
     let (structure_on, structure) = section::<StructureSettings>(cfg, "structure")?;
     if structure_on {
@@ -149,6 +154,21 @@ mod tests {
             &cfg("inbound: { detectors: { rules: { evasion_bonus: nope } } }"),
         );
         assert!(matches!(err, Err(DetectError::Settings { .. })));
+        for bad in ["action: drop", "acton: block"] {
+            let err = register(
+                Registry::new(),
+                &cfg(&format!(
+                    "inbound: {{ detectors: {{ special_token: {{ {bad} }} }} }}"
+                )),
+            );
+            assert!(matches!(err, Err(DetectError::Settings { .. })), "{bad}");
+        }
+        let r = register(
+            Registry::new(),
+            &cfg("inbound: { detectors: { special_token: { action: block } } }"),
+        )
+        .unwrap();
+        assert_eq!(ids(&r).len(), 3);
     }
 
     #[test]
