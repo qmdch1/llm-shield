@@ -418,8 +418,18 @@ impl StreamInspector {
             let body = self.into_body_stream();
             futures::pin_mut!(body);
             let mut last = tokio::time::Instant::now();
+            // One keepalive and one stall timer per stream, re-armed rather
+            // than created per item: registering and dropping a timer takes
+            // the runtime's timer lock, which busy streams contend for.
+            // The keepalive timer is not moved on per item; when it fires
+            // early (data was sent since it was armed) it is re-armed for
+            // `last + keepalive`, so a keepalive still goes out exactly
+            // when nothing was sent for `keepalive_s`.
+            let idle = Duration::from_secs(365 * 24 * 3600);
+            let keepalive_timer = tokio::time::sleep_until(last + keepalive.unwrap_or(idle));
+            let stall_timer = tokio::time::sleep_until(last + idle);
+            tokio::pin!(keepalive_timer, stall_timer);
             loop {
-                let next_keepalive = keepalive.map(|k| last + k);
                 let item = tokio::select! {
                     biased;
                     () = tx.closed() => return,
@@ -428,23 +438,43 @@ impl StreamInspector {
                         Some(Err(never)) => match never {},
                         None => return,
                     },
-                    () = sleep_until_tokio(next_keepalive), if next_keepalive.is_some() => {
+                    () = &mut keepalive_timer, if keepalive.is_some() => {
+                        let due = last + keepalive.unwrap_or(idle);
+                        if due > tokio::time::Instant::now() {
+                            keepalive_timer.as_mut().reset(due);
+                            continue;
+                        }
                         Bytes::from_static(KEEPALIVE)
                     }
                 };
+                // Room in the queue (the usual case): no timer involved.
+                let item = match tx.try_send(item) {
+                    Ok(()) => {
+                        last = tokio::time::Instant::now();
+                        continue;
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(item)) => item,
+                };
                 let sent = match stall {
                     None => tx.send(item).await.is_ok(),
-                    Some(limit) => match tokio::time::timeout(limit, tx.send(item)).await {
-                        Ok(r) => r.is_ok(),
-                        Err(_) => {
-                            tracing::info!(
-                                %request_id,
-                                "client accepted no stream data for {limit:?}; aborting the response"
-                            );
-                            flag.store(true, Ordering::Release);
-                            false
+                    Some(limit) => {
+                        stall_timer
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + limit);
+                        tokio::select! {
+                            biased;
+                            r = tx.send(item) => r.is_ok(),
+                            () = &mut stall_timer => {
+                                tracing::info!(
+                                    %request_id,
+                                    "client accepted no stream data for {limit:?}; aborting the response"
+                                );
+                                flag.store(true, Ordering::Release);
+                                false
+                            }
                         }
-                    },
+                    }
                 };
                 if !sent {
                     return;
@@ -1086,13 +1116,6 @@ enum Emit {
 async fn sleep_until(deadline: Option<Instant>) {
     match deadline {
         Some(d) => tokio::time::sleep_until(d.into()).await,
-        None => std::future::pending().await,
-    }
-}
-
-async fn sleep_until_tokio(deadline: Option<tokio::time::Instant>) {
-    match deadline {
-        Some(d) => tokio::time::sleep_until(d).await,
         None => std::future::pending().await,
     }
 }
