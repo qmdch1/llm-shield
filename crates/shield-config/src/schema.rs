@@ -669,15 +669,36 @@ pub struct InboundConfig {
     /// skips the inbound detectors and policy (gate checks still run).
     #[serde(default)]
     pub action: InboundAction,
+    /// Largest accepted request body, in KiB. The default (8 MiB) fits a
+    /// full 128k-token context with JSON overhead and LangChain-sized
+    /// embedding batches (1000 chunks per request).
     #[serde(default = "d_max_body_kb")]
     pub max_body_kb: usize,
+    /// Most chat messages per request (long agent sessions resend the whole
+    /// history every turn).
     #[serde(default = "d_max_messages")]
     pub max_messages: usize,
-    /// Heuristic upper bound on prompt tokens (estimated, not tokenized).
+    /// Heuristic upper bound on prompt tokens of chat / completion
+    /// requests (estimated, not tokenized: ~4 ASCII chars per token, one
+    /// token per CJK char, two other chars per token), counted over all
+    /// scanned text (messages, system prompt, tool schemas, history).
     #[serde(default = "d_max_input_tokens")]
     pub max_input_tokens: usize,
+    /// Embeddings: estimated tokens of each `input` entry (same estimate
+    /// as `max_input_tokens`; a per-key `max_input_tokens` lowers it).
+    #[serde(default = "d_max_embedding_input_tokens")]
+    pub max_embedding_input_tokens: usize,
+    /// Embeddings: estimated tokens of the whole batch together.
+    #[serde(default = "d_max_embedding_batch_tokens")]
+    pub max_embedding_batch_tokens: usize,
+    /// Deepest accepted JSON nesting (each JSON-schema level of a tool
+    /// definition costs two).
     #[serde(default = "d_json_depth")]
     pub json_max_depth: usize,
+    /// Top-level and nested request fields Shield does not know. `strip`
+    /// (default) drops them before forwarding and records an aggregated
+    /// alert event; `reject` answers 400; `allow` forwards them (their text
+    /// is inspected).
     #[serde(default)]
     pub unknown_fields: UnknownFieldsPolicy,
     #[serde(default)]
@@ -701,6 +722,9 @@ pub struct InboundConfig {
     /// prefix. Never forwarded from clients, whatever `unknown_fields` says.
     #[serde(default = "d_server_owned")]
     pub server_owned_fields: Vec<String>,
+    /// What a server-owned field (or a `chat_template_kwargs` key outside
+    /// `params.chat_template_kwargs_allow`) gets: `strip` (default, with an
+    /// aggregated alert event) or `reject` (400). Never a block-list strike.
     #[serde(default)]
     pub server_owned_action: ServerOwnedAction,
     #[serde(default)]
@@ -711,13 +735,28 @@ pub struct InboundConfig {
     pub params: ParamsConfig,
     #[serde(default)]
     pub http: HttpLimitsConfig,
+    /// Time allowed to normalization and to the cheap detector pass, each,
+    /// for a small request. Larger requests get
+    /// `detector_timeout_per_mib_ms` on top.
     #[serde(default = "d_detector_timeout")]
     pub detector_timeout_ms: u64,
+    /// Extra detector time per MiB of request text (normalization and the
+    /// cheap pass each), so large legitimate contexts are inspected instead
+    /// of timing out. `0` = a fixed `detector_timeout_ms`.
+    #[serde(default = "d_detector_timeout_per_mib")]
+    pub detector_timeout_per_mib_ms: u64,
     /// Most bytes of text (all normalization variants together) the
     /// detectors scan for one request. Past it, detection stops early and
-    /// the request follows `failure_policy` (D114).
+    /// the request follows `failure_policy` (D114). A floor: see
+    /// `detect_budget_scale`.
     #[serde(default = "d_detect_budget")]
     pub detect_budget_bytes: usize,
+    /// The scan allowance is at least this many times the request text
+    /// (benign text expands about 6x across normalization variants, so
+    /// a large request is not cut short while decode-bomb amplification
+    /// stays bounded). `0` = a fixed `detect_budget_bytes`.
+    #[serde(default = "d_detect_budget_scale")]
+    pub detect_budget_scale: usize,
     /// Detector sections keyed by detector name. `enabled`/`weight` are
     /// common; everything else is detector-specific (see [`DetectorConfig::settings`]).
     #[serde(default)]
@@ -736,28 +775,43 @@ impl Default for InboundConfig {
 }
 
 fn d_max_body_kb() -> usize {
-    512
+    8 * 1024
 }
 fn d_max_messages() -> usize {
-    100
+    2000
 }
 fn d_max_input_tokens() -> usize {
-    32000
+    131_072
+}
+fn d_max_embedding_input_tokens() -> usize {
+    32_768
+}
+fn d_max_embedding_batch_tokens() -> usize {
+    2 * 1024 * 1024
 }
 fn d_json_depth() -> usize {
-    32
+    64
 }
 fn d_detector_timeout() -> u64 {
     200
 }
+fn d_detector_timeout_per_mib() -> u64 {
+    400
+}
 fn d_detect_budget() -> usize {
     32 * 1024 * 1024
+}
+fn d_detect_budget_scale() -> usize {
+    8
 }
 fn d_allowed_paths() -> Vec<String> {
     SUPPORTED_PATHS.iter().map(|s| s.to_string()).collect()
 }
 
 /// Default server-owned field list (SGLang / vLLM / TGI internals).
+/// `chat_template_kwargs` is not listed: its keys are filtered through
+/// `params.chat_template_kwargs_allow` instead. Structured-output fields
+/// (`guided_*`, `structured_outputs`) are ordinary, size-capped parameters.
 pub fn d_server_owned() -> Vec<String> {
     [
         "bootstrap_host",
@@ -774,11 +828,9 @@ pub fn d_server_owned() -> Vec<String> {
         "lora_path",
         "lora_request",
         "chat_template",
-        "chat_template_kwargs",
         "mm_processor_kwargs",
         "return_hidden_states",
         "custom_logit_processor",
-        "guided_*",
         // llama.cpp per-request LoRA / control vectors: runtime changes to
         // model behaviour (can steer away from refusals like abliteration).
         "lora",
@@ -884,22 +936,25 @@ pub enum InboundAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ServerOwnedAction {
-    /// 400 + strike when a client sends a server-owned field.
-    #[default]
+    /// 400 when a client sends a server-owned field (no block-list strike:
+    /// SDKs and UIs send backend knobs without malice).
     Reject,
-    /// Drop the field before forwarding (an event is still recorded).
+    /// Drop the field before forwarding (an aggregated alert event is
+    /// recorded). Default.
+    #[default]
     Strip,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnknownFieldsPolicy {
-    /// 400 on unknown top-level fields.
-    #[default]
+    /// 400 on unknown fields.
     Reject,
-    /// Drop unknown top-level fields before forwarding.
+    /// Drop unknown fields before forwarding (an aggregated alert event is
+    /// recorded). Default.
+    #[default]
     Strip,
-    /// Forward as-is.
+    /// Forward as-is (their text is inspected).
     Allow,
 }
 
@@ -917,16 +972,34 @@ pub enum SystemRolePolicy {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RateLimitConfig {
+    /// Requests per minute per API key (all its users together, except
+    /// JWT users: see `per_user_rpm`).
     #[serde(default = "d_key_rpm")]
     pub per_key_rpm: u32,
+    /// Requests per minute per client IP for requests without credentials
+    /// and requests whose credentials fail (checked before / right after
+    /// authentication). Requests with a valid key or JWT are limited per
+    /// key / user instead, under `per_ip_authenticated_rpm`.
     #[serde(default = "d_ip_rpm")]
     pub per_ip_rpm: u32,
-    /// Per end user of a key (JWT / mTLS / signed user, bucket = key + user),
-    /// checked before the key's own bucket, which stays the ceiling for all
-    /// its users together. Default: half of `per_key_rpm` (at least 1), so
-    /// one user cannot exhaust the key for everybody else.
+    /// Safety ceiling per client IP for requests that present credentials
+    /// (many users behind one NAT / proxy). Default: 10x `per_ip_rpm`.
+    #[serde(default)]
+    pub per_ip_authenticated_rpm: Option<u32>,
+    /// Per end user (bucket = key + user). mTLS / signed users of a key
+    /// are checked against it before the key's own bucket, which stays the
+    /// ceiling for all of them together; default half of `per_key_rpm` (at
+    /// least 1), so one user cannot exhaust the key for everybody else.
+    /// JWT users (D13, policy key `auth.jwt.key`) each get their own bucket
+    /// at this rate, default `per_key_rpm`, and share no key ceiling unless
+    /// `jwt_org_rpm` is set.
     #[serde(default)]
     pub per_user_rpm: Option<u32>,
+    /// Optional ceiling for all JWT users together (an SSO organisation).
+    /// Unset (default): no shared ceiling, each JWT user has their own
+    /// bucket.
+    #[serde(default)]
+    pub jwt_org_rpm: Option<u32>,
     /// Burst size; defaults to the rpm value.
     #[serde(default)]
     pub burst: Option<u32>,
@@ -941,7 +1014,9 @@ impl Default for RateLimitConfig {
         Self {
             per_key_rpm: d_key_rpm(),
             per_ip_rpm: d_ip_rpm(),
+            per_ip_authenticated_rpm: None,
             per_user_rpm: None,
+            jwt_org_rpm: None,
             burst: None,
             ipv6_prefix: d_ipv6_prefix(),
         }
@@ -949,18 +1024,36 @@ impl Default for RateLimitConfig {
 }
 
 impl RateLimitConfig {
-    /// Effective per-user rate (see [`RateLimitConfig::per_user_rpm`]).
+    /// Effective per-user rate of mTLS / signed users (see
+    /// [`RateLimitConfig::per_user_rpm`]).
     pub fn user_rpm(&self) -> u32 {
         self.per_user_rpm.unwrap_or((self.per_key_rpm / 2).max(1))
     }
+
+    /// Effective per-user rate of JWT users: `per_user_rpm`, else the
+    /// policy key's `per_key_rpm` (per user, not shared).
+    pub fn jwt_user_rpm(&self) -> u32 {
+        self.per_user_rpm.unwrap_or(self.per_key_rpm).max(1)
+    }
+
+    /// Effective per-IP ceiling for requests with credentials (see
+    /// [`RateLimitConfig::per_ip_authenticated_rpm`]).
+    pub fn ip_authenticated_rpm(&self) -> u32 {
+        self.per_ip_authenticated_rpm
+            .unwrap_or(self.per_ip_rpm.saturating_mul(AUTHENTICATED_IP_FACTOR))
+            .max(1)
+    }
 }
+
+/// Default factor of the per-IP limits for requests with credentials.
+const AUTHENTICATED_IP_FACTOR: u32 = 10;
 
 fn d_ipv6_prefix() -> u8 {
     64
 }
 
 fn d_key_rpm() -> u32 {
-    60
+    600
 }
 fn d_ip_rpm() -> u32 {
     120
@@ -1005,10 +1098,17 @@ impl Default for QuotaConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ParamsConfig {
-    /// `max_tokens` / `max_completion_tokens` are clamped to this value and
-    /// inserted when missing.
+    /// `max_tokens` / `max_completion_tokens` (and vLLM `min_tokens`) above
+    /// this value are clamped to it. A request without them is forwarded
+    /// without one (reasoning models need the server's default), unless
+    /// `insert_max_tokens` is set or it asks for `ignore_eos`.
     #[serde(default = "d_max_tokens_cap")]
     pub max_tokens_cap: u64,
+    /// Insert `max_tokens: <max_tokens_cap>` into generation requests that
+    /// carry neither `max_tokens` nor `max_completion_tokens` (the v0.1.0
+    /// behaviour).
+    #[serde(default)]
+    pub insert_max_tokens: bool,
     #[serde(default = "d_max_n")]
     pub max_n: u64,
     /// Parameters rejected when present with a non-null / non-false value.
@@ -1029,20 +1129,39 @@ pub struct ParamsConfig {
     /// `tools[].function.parameters`), in serialized bytes.
     #[serde(default = "d_max_schema_bytes")]
     pub max_schema_bytes: usize,
+    /// Keys of vLLM / SGLang `chat_template_kwargs` a client may set
+    /// (values: booleans, numbers or short `[A-Za-z0-9_.-]` tokens). Other
+    /// keys follow `server_owned_action`: chat templates render their
+    /// kwargs into the prompt, and some (`model_identity`,
+    /// `system_message`, `documents`, `tools`...) become system text.
+    #[serde(default = "d_template_kwargs_allow")]
+    pub chat_template_kwargs_allow: Vec<String>,
 }
 
 impl Default for ParamsConfig {
     fn default() -> Self {
         Self {
             max_tokens_cap: d_max_tokens_cap(),
+            insert_max_tokens: false,
             max_n: d_max_n(),
             deny: d_deny(),
             strip_response_logprobs: true,
             allow_extra: Vec::new(),
             max_stop_len: d_max_stop_len(),
             max_schema_bytes: d_max_schema_bytes(),
+            chat_template_kwargs_allow: d_template_kwargs_allow(),
         }
     }
+}
+
+/// Template switches for thinking / reasoning modes (Qwen3
+/// `enable_thinking`, DeepSeek-V3.1 / Granite `thinking`, gpt-oss
+/// `reasoning_effort`).
+fn d_template_kwargs_allow() -> Vec<String> {
+    ["enable_thinking", "thinking", "reasoning_effort"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
 }
 
 fn d_max_stop_len() -> usize {
@@ -1053,17 +1172,16 @@ fn d_max_schema_bytes() -> usize {
 }
 
 fn d_max_tokens_cap() -> u64 {
-    4096
+    32_768
 }
 fn d_max_n() -> u64 {
     4
 }
+/// `logit_bias` can ban refusal tokens. `logprobs` / `top_logprobs` are
+/// allowed: the tokens they return would bypass response DLP masking, so
+/// `strip_response_logprobs` (default on) removes them from responses.
 fn d_deny() -> Vec<String> {
-    vec![
-        "logprobs".into(),
-        "top_logprobs".into(),
-        "logit_bias".into(),
-    ]
+    vec!["logit_bias".into()]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1088,9 +1206,14 @@ pub struct HttpLimitsConfig {
     /// `trusted_proxies` peers are exempt.
     #[serde(default = "d_conn_per_ip")]
     pub max_connections_per_ip: usize,
-    /// In-flight requests per client IP (after `X-Forwarded-For` resolution).
+    /// In-flight requests per client IP (after `X-Forwarded-For`
+    /// resolution) without credentials.
     #[serde(default = "d_inflight_per_client")]
     pub max_inflight_per_client: usize,
+    /// In-flight requests per client IP that present credentials (many
+    /// users behind one NAT / proxy). Default: 10x `max_inflight_per_client`.
+    #[serde(default)]
+    pub max_inflight_per_client_authenticated: Option<usize>,
     /// HTTP/2 PING ack timeout; idle/dead connections are closed after it.
     #[serde(default = "d_h2_keepalive_timeout")]
     pub http2_keep_alive_timeout_s: u64,
@@ -1142,6 +1265,7 @@ impl Default for HttpLimitsConfig {
             max_concurrent_requests: d_max_concurrent(),
             max_connections_per_ip: d_conn_per_ip(),
             max_inflight_per_client: d_inflight_per_client(),
+            max_inflight_per_client_authenticated: None,
             http2_keep_alive_timeout_s: d_h2_keepalive_timeout(),
             allow_h2c: false,
             browser: BrowserConfig::default(),
@@ -1153,6 +1277,15 @@ impl Default for HttpLimitsConfig {
             http2_max_local_error_reset_streams: d_h2_local_error_reset(),
             http2_max_streams_per_sec: d_h2_streams_per_sec(),
         }
+    }
+}
+
+impl HttpLimitsConfig {
+    /// Effective in-flight cap per client IP for requests with credentials.
+    pub fn inflight_authenticated(&self) -> usize {
+        self.max_inflight_per_client_authenticated
+            .unwrap_or(self.max_inflight_per_client.saturating_mul(10))
+            .max(1)
     }
 }
 
@@ -1183,6 +1316,12 @@ fn d_h2_streams_per_sec() -> u32 {
 ///   (requests without one, i.e. SDKs and curl, are unaffected).
 ///   `Origin: null` is rejected unless `null` is listed.
 ///   `Sec-Fetch-Site: cross-site` is rejected unless the origin is listed.
+/// * Exception (`allow_app_origins`, default on): a request with a valid
+///   API key or JWT from a non-web origin (`null`, `file://`, `app://`,
+///   `tauri://`, `vscode-webview://`, extensions: anything but
+///   `http(s)://`) passes the Origin and Host checks. Desktop chat clients
+///   send such origins; a web page cannot attach a bearer key on its own,
+///   so the CSRF / rebinding protection for web origins is unchanged.
 /// * For browser requests (an `Origin` or any `Sec-Fetch-Site/Mode/Dest`
 ///   header; curl / SDKs / backends skip this check), the `Host` (or
 ///   HTTP/2 `:authority`) must be an IP literal,
@@ -1216,6 +1355,12 @@ pub struct BrowserConfig {
     /// use an accepted Host (IP, `localhost`, single-label name, machine
     /// host name, TLS certificate name or `allowed_hosts`).
     pub strict_host: bool,
+    /// Requests that carry a valid API key or JWT may come from non-web
+    /// origins (`null`, `file://`, `app://`, `tauri://`,
+    /// `vscode-webview://`, ...: anything but `http(s)://`), as Electron /
+    /// Tauri chat clients and IDE webviews send. Web origins still need
+    /// `allowed_origins`.
+    pub allow_app_origins: bool,
 }
 
 impl Default for BrowserConfig {
@@ -1227,6 +1372,7 @@ impl Default for BrowserConfig {
             allowed_hosts: Vec::new(),
             allow_single_label_hosts: true,
             strict_host: false,
+            allow_app_origins: true,
         }
     }
 }
@@ -1246,6 +1392,8 @@ struct BrowserConfigRaw {
     allow_single_label_hosts: bool,
     #[serde(default)]
     strict_host: bool,
+    #[serde(default = "d_true")]
+    allow_app_origins: bool,
 }
 
 impl TryFrom<BrowserConfigRaw> for BrowserConfig {
@@ -1284,6 +1432,7 @@ impl TryFrom<BrowserConfigRaw> for BrowserConfig {
             allowed_hosts: r.allowed_hosts,
             allow_single_label_hosts: r.allow_single_label_hosts,
             strict_host: r.strict_host,
+            allow_app_origins: r.allow_app_origins,
         })
     }
 }
@@ -2097,5 +2246,103 @@ mod browser_config_tests {
     fn full_config_path() {
         let y = "upstream: { url: \"http://127.0.0.1:1\" }\nauth: { required: false }\ninbound:\n  http:\n    browser:\n      allowed_origins: [\"https://a.example/\"]\n";
         assert!(crate::Config::from_yaml_str(y).is_err());
+    }
+}
+
+/// v0.1.0 configs keep loading and an explicitly set value keeps its
+/// meaning; only the defaults changed.
+#[cfg(test)]
+mod ops_defaults_tests {
+    use super::*;
+
+    const BASE: &str =
+        "upstream: { url: 'http://127.0.0.1:1' }\nauth: { keys: [ { id: a, key: secret } ] }\n";
+
+    #[test]
+    fn explicit_v0_1_values_are_kept() {
+        let y = format!(
+            "{BASE}inbound:
+  max_body_kb: 512
+  max_messages: 100
+  max_input_tokens: 32000
+  json_max_depth: 32
+  unknown_fields: reject
+  server_owned_action: reject
+  server_owned_fields: [bootstrap_host, chat_template_kwargs, \"guided_*\"]
+  rate_limit: {{ per_key_rpm: 60, per_ip_rpm: 120 }}
+  params:
+    max_tokens_cap: 4096
+    deny: [logprobs, top_logprobs, logit_bias]
+  http:
+    max_inflight_per_client: 64
+    browser: {{ action: block }}
+"
+        );
+        let c = crate::Config::from_yaml_str_with(&y, |_| None).unwrap();
+        let ib = &c.inbound;
+        assert_eq!(ib.max_body_kb, 512);
+        assert_eq!(ib.max_messages, 100);
+        assert_eq!(ib.max_input_tokens, 32000);
+        assert_eq!(ib.json_max_depth, 32);
+        assert_eq!(ib.unknown_fields, UnknownFieldsPolicy::Reject);
+        assert_eq!(ib.server_owned_action, ServerOwnedAction::Reject);
+        assert!(field_matches(&ib.server_owned_fields, "guided_json"));
+        assert!(field_matches(
+            &ib.server_owned_fields,
+            "chat_template_kwargs"
+        ));
+        assert_eq!(ib.rate_limit.per_key_rpm, 60);
+        assert_eq!(ib.params.max_tokens_cap, 4096);
+        assert_eq!(ib.params.deny.len(), 3);
+        // New keys take their defaults alongside.
+        assert!(!ib.params.insert_max_tokens);
+        assert_eq!(ib.rate_limit.ip_authenticated_rpm(), 1200);
+        assert_eq!(ib.http.inflight_authenticated(), 640);
+        assert!(ib.http.browser.allow_app_origins);
+    }
+
+    #[test]
+    fn new_keys_parse() {
+        let y = format!(
+            "{BASE}inbound:
+  max_embedding_input_tokens: 512
+  max_embedding_batch_tokens: 4096
+  detector_timeout_per_mib_ms: 0
+  detect_budget_scale: 0
+  rate_limit: {{ per_ip_authenticated_rpm: 300, jwt_org_rpm: 5000 }}
+  params:
+    insert_max_tokens: true
+    chat_template_kwargs_allow: [enable_thinking]
+  http:
+    max_inflight_per_client_authenticated: 100
+    browser: {{ allow_app_origins: false }}
+"
+        );
+        let c = crate::Config::from_yaml_str_with(&y, |_| None).unwrap();
+        let ib = &c.inbound;
+        assert_eq!(ib.max_embedding_input_tokens, 512);
+        assert_eq!(ib.max_embedding_batch_tokens, 4096);
+        assert_eq!(ib.detector_timeout_per_mib_ms, 0);
+        assert_eq!(ib.detect_budget_scale, 0);
+        assert_eq!(ib.rate_limit.ip_authenticated_rpm(), 300);
+        assert_eq!(ib.rate_limit.jwt_org_rpm, Some(5000));
+        assert!(ib.params.insert_max_tokens);
+        assert_eq!(ib.params.chat_template_kwargs_allow, ["enable_thinking"]);
+        assert_eq!(ib.http.inflight_authenticated(), 100);
+        assert!(!ib.http.browser.allow_app_origins);
+    }
+
+    #[test]
+    fn defaults() {
+        let ib = InboundConfig::default();
+        assert_eq!(ib.detector_timeout_ms, 200);
+        assert_eq!(ib.detector_timeout_per_mib_ms, 400);
+        assert_eq!(ib.detect_budget_scale, 8);
+        assert_eq!(ib.max_embedding_input_tokens, 32_768);
+        assert_eq!(ib.max_embedding_batch_tokens, 2 * 1024 * 1024);
+        assert_eq!(
+            ib.params.chat_template_kwargs_allow,
+            ["enable_thinking", "thinking", "reasoning_effort"]
+        );
     }
 }

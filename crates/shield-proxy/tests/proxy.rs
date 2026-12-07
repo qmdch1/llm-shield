@@ -30,7 +30,9 @@ async fn passthrough_non_stream() {
         "client key must be replaced by the internal upstream key"
     );
     assert!(headers.get("x-request-id").is_some());
-    assert_eq!(body["max_tokens"], 4096, "max_tokens cap inserted");
+    // A missing max_tokens is no longer inserted (reasoning models need the
+    // server default; `params.insert_max_tokens` restores it).
+    assert!(body.get("max_tokens").is_none(), "max_tokens not inserted");
     assert!(s.sink.events().is_empty());
 }
 
@@ -137,6 +139,9 @@ async fn rate_limit_per_key() {
     assert_eq!(evs.len(), 1);
 }
 
+// `per_ip_rpm` limits requests without credentials and failed
+// authentication; valid keys only meet the (default 10x) credentialed
+// ceiling, so many users behind one address are not throttled together.
 #[tokio::test]
 async fn rate_limit_per_ip_before_auth() {
     let s = start(|y| y.replace("per_ip_rpm: 1000", "per_ip_rpm: 1"), |r| r).await;
@@ -146,8 +151,19 @@ async fn rate_limit_per_ip_before_auth() {
             .bearer_auth(key)
             .send()
     };
-    assert_eq!(get(CLIENT_KEY).await.unwrap().status(), 200);
+    for _ in 0..3 {
+        assert_eq!(get(CLIENT_KEY).await.unwrap().status(), 200);
+    }
+    assert_eq!(get("bad").await.unwrap().status(), 401);
     assert_eq!(get("bad").await.unwrap().status(), 429);
+    let anon = s
+        .client
+        .get(format!("{}/v1/models", s.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anon.status(), 429, "no credentials: per-IP bucket");
+    assert_eq!(get(CLIENT_KEY).await.unwrap().status(), 200);
 }
 
 #[tokio::test]
@@ -293,15 +309,16 @@ async fn body_too_large() {
 #[tokio::test]
 async fn denied_param_and_strict_json() {
     let s = start(no_tweak, |r| r).await;
+    // `logprobs` is allowed by default now (responses still strip it,
+    // checked in tests/ops_request.rs); `logit_bias` stays denied.
     let mut body = chat_body("hi", false);
-    body["logprobs"] = json!(true);
+    body["logit_bias"] = json!({"123": 100});
     let resp = s.chat(body).await;
     assert_eq!(resp.status(), 400);
     let v: Value = resp.json().await.unwrap();
     assert_eq!(v["error"]["code"], "parameter_not_allowed");
-
     let mut body = chat_body("hi", false);
-    body["logit_bias"] = json!({"123": 100});
+    body["logit_bias"] = json!({"7": -100});
     assert_eq!(s.chat(body).await.status(), 400);
 
     // duplicate keys
@@ -313,10 +330,8 @@ async fn denied_param_and_strict_json() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 400);
-    // unknown top-level field
-    let mut body = chat_body("hi", false);
-    body["grammar"] = json!("root ::= x");
-    assert_eq!(s.chat(body).await.status(), 400);
+    // unknown top-level field: stripped by default now (400 only with
+    // `unknown_fields: reject`), see tests/ops_request.rs
     // wrong content type
     let resp = s
         .post("/v1/chat/completions")
@@ -550,7 +565,7 @@ async fn shadow_mode_never_blocks() {
 
     // protocol checks are still enforced in shadow mode
     let mut body = chat_body("hi", false);
-    body["logprobs"] = json!(true);
+    body["temperature"] = json!("hot");
     assert_eq!(s.chat(body).await.status(), 400);
 }
 
@@ -561,7 +576,12 @@ async fn fail_closed_on_detector_error() {
     })
     .await;
     let resp = s.chat(chat_body("hi", false)).await;
-    assert_eq!(resp.status(), 403);
+    // Fail-closed: not forwarded, but "could not inspect" is a retryable
+    // 503, not a 403 policy block.
+    assert_eq!(resp.status(), 503);
+    assert!(resp.headers().contains_key("retry-after"));
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "inspection_unavailable");
     let evs = s
         .events_where(|e| e.kind == EventKind::SystemDegraded)
         .await;

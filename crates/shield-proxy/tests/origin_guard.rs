@@ -106,9 +106,16 @@ async fn evil_origin_is_rejected_with_event() {
     assert_eq!(origin_events(&s, "origin.cross_site").await.len(), 1);
 }
 
+// With a valid key, `Origin: null` (desktop apps) passes by default now
+// (`allow_app_origins`, see tests/ops_request.rs); the v0.1.0 behaviour
+// is opt-in.
 #[tokio::test]
 async fn null_origin_and_cross_site_fetch_metadata_are_rejected() {
-    let s = start(allow_chat(), |r| r).await;
+    let s = start(
+        browser("allowed_origins: [\"https://chat.example.internal\"]\nallow_app_origins: false"),
+        |r| r,
+    )
+    .await;
     let resp = chat_with(&s, &[("origin", "null")]).send().await.unwrap();
     assert_eq!(resp.status(), 403);
     assert_eq!(origin_events(&s, "origin.null").await.len(), 1);

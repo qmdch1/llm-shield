@@ -26,6 +26,19 @@
 //!   `strict_host` the check runs for every request.
 //! * Preflights from listed origins get a strict CORS answer; actual
 //!   responses to listed origins carry `Access-Control-Allow-Origin`.
+//! * App origins (`allow_app_origins`, default on): a request whose single
+//!   `Origin` is not a web origin ([`is_app_origin`]: `null`, `file://`,
+//!   `app://`, `tauri://`, `vscode-webview://`, extensions: anything but
+//!   `http(s)`/`ws(s)`) and that presents credentials gets its Origin (and,
+//!   unless `strict_host`, Host) verdict deferred until authentication: a
+//!   valid API key or JWT passes (and gets CORS headers), anything else is
+//!   rejected as before. Desktop chat clients (Electron, Tauri) and IDE
+//!   webviews send such origins. A web page cannot attach a bearer token
+//!   by itself (browsers only ever add cookies / Basic credentials, which
+//!   Shield does not accept), so a CSRF or rebinding page without the key
+//!   gains nothing; a page that has the key could call the API directly
+//!   anyway. Preflights from app origins (which never carry credentials)
+//!   get a CORS answer so such clients can send the real request.
 //!
 //! Everything here is pure except [`BrowserGuard::from_config`], which
 //! reads the host name and the TLS certificate once at startup.
@@ -138,6 +151,7 @@ pub struct BrowserGuard {
     origins: HashSet<String>,
     hosts: HostRule,
     strict_host: bool,
+    allow_app_origins: bool,
     allow_headers: HeaderValue,
 }
 
@@ -180,6 +194,7 @@ impl BrowserGuard {
             origins,
             hosts,
             strict_host: b.strict_host,
+            allow_app_origins: b.allow_app_origins,
             allow_headers: HeaderValue::from_str(&allow_headers)
                 .unwrap_or(HeaderValue::from_static("authorization, content-type")),
         }
@@ -203,6 +218,25 @@ impl BrowserGuard {
 
     pub fn enabled(&self) -> bool {
         self.action != InboundAction::Off
+    }
+
+    /// `strict_host` is set (Host rejections are never deferred).
+    pub fn strict_host(&self) -> bool {
+        self.strict_host
+    }
+
+    /// The request comes from an app origin ([`is_app_origin`]) and
+    /// `allow_app_origins` is on: with credentials, its verdict waits for
+    /// authentication. Returns the origin to echo in CORS headers.
+    pub fn app_origin(&self, headers: &HeaderMap) -> Option<HeaderValue> {
+        if !self.allow_app_origins {
+            return None;
+        }
+        let mut values = headers.get_all(header::ORIGIN).iter();
+        match (values.next(), values.next()) {
+            (Some(v), None) if v.to_str().is_ok_and(is_app_origin) => Some(v.clone()),
+            _ => None,
+        }
     }
 
     /// For browser requests ([`browser_signal`]; every request with
@@ -295,6 +329,27 @@ impl BrowserGuard {
     }
 }
 
+/// An `Origin` value that no web page served over `http(s)` can claim for
+/// itself: `null` or a scheme other than `http`, `https`, `ws`, `wss`
+/// (`file://`, `app://`, `tauri://`, `vscode-webview://`,
+/// `chrome-extension://`...). Malformed values are not app origins.
+pub fn is_app_origin(raw: &str) -> bool {
+    let raw = raw.trim();
+    if raw.eq_ignore_ascii_case("null") {
+        return true;
+    }
+    let Some((scheme, _)) = raw.split_once("://") else {
+        return false;
+    };
+    let mut sc = scheme.chars();
+    let valid = sc.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && sc.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    valid
+        && !["http", "https", "ws", "wss"]
+            .iter()
+            .any(|w| scheme.eq_ignore_ascii_case(w))
+}
+
 /// The first browser signal of the request, or `None` for curl, SDKs and
 /// app backends. Used for the Host check only (not for the Origin check).
 ///
@@ -370,6 +425,63 @@ fn tls_cert_names(path: &Path) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod app_origin_tests {
+    use super::*;
+
+    #[test]
+    fn app_origins_are_non_web_schemes() {
+        for app in [
+            "null",
+            "NULL",
+            "file://",
+            "app://.",
+            "app://chatbox",
+            "tauri://localhost",
+            "vscode-webview://1a2b3c",
+            "chrome-extension://abcdef",
+            "capacitor://localhost",
+        ] {
+            assert!(is_app_origin(app), "{app}");
+        }
+        for web in [
+            "http://evil.example",
+            "https://evil.example",
+            "HTTPS://evil.example",
+            "ws://x",
+            "wss://x",
+            "evil.example",
+            "",
+            "1app://x",
+            "ap p://x",
+        ] {
+            assert!(!is_app_origin(web), "{web}");
+        }
+    }
+
+    #[test]
+    fn guard_defers_only_a_single_app_origin_when_enabled() {
+        let on = BrowserGuard::new(&BrowserConfig::default(), [], "X-Shield-User");
+        let mut h = HeaderMap::new();
+        h.insert(header::ORIGIN, HeaderValue::from_static("app://chatbox"));
+        assert_eq!(on.app_origin(&h).unwrap(), "app://chatbox");
+        h.append(header::ORIGIN, HeaderValue::from_static("null"));
+        assert!(on.app_origin(&h).is_none(), "two Origin headers");
+        let mut web = HeaderMap::new();
+        web.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
+        assert!(on.app_origin(&web).is_none());
+        let off_cfg: BrowserConfig =
+            serde_json::from_str(r#"{"allow_app_origins":false}"#).unwrap();
+        let off = BrowserGuard::new(&off_cfg, [], "X-Shield-User");
+        let mut h = HeaderMap::new();
+        h.insert(header::ORIGIN, HeaderValue::from_static("null"));
+        assert!(off.app_origin(&h).is_none());
+    }
 }
 
 #[cfg(test)]

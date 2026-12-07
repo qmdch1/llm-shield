@@ -8,6 +8,11 @@
 //! used. A client-written entry is never chosen just because the chain is
 //! long.
 //!
+//! Entries may carry a port (`203.0.113.7:51234`, `[2001:db8::1]:443`, as
+//! Azure Application Gateway and some other load balancers append) or be
+//! a bracketed IPv6 address without one; the port is ignored. Anything
+//! else unparsable stops the walk.
+//!
 //! Addresses are canonical everywhere: an IPv4-mapped IPv6 address
 //! (`::ffff:a.b.c.d`, how a dual-stack `[::]` listener reports IPv4 peers)
 //! is folded to IPv4 where it enters (the TCP peer, every parsed
@@ -84,6 +89,32 @@ fn entries_rev(headers: &HeaderMap) -> Vec<String> {
     out
 }
 
+/// One `X-Forwarded-For` entry: an IP address, optionally with a port
+/// (`a.b.c.d:port`, `[v6]:port`) or bracketed (`[v6]`). The port must be
+/// 1-5 digits; a bare IPv6 address is never split at a colon.
+pub fn parse_entry(e: &str) -> Option<IpAddr> {
+    if let Ok(ip) = e.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    let valid_port = |p: &str| (1..=5).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit());
+    if let Some(rest) = e.strip_prefix('[') {
+        let (addr, after) = rest.split_once(']')?;
+        let ip = addr.parse::<std::net::Ipv6Addr>().ok()?;
+        return match after {
+            "" => Some(IpAddr::V6(ip)),
+            _ => after
+                .strip_prefix(':')
+                .filter(|p| valid_port(p))
+                .map(|_| IpAddr::V6(ip)),
+        };
+    }
+    let (addr, port) = e.split_once(':')?;
+    if !valid_port(port) {
+        return None;
+    }
+    addr.parse::<std::net::Ipv4Addr>().ok().map(IpAddr::V4)
+}
+
 /// Builds the [`Source`] for a request (no auth info yet). The peer and
 /// the chosen client address are canonical (IPv4-mapped folded to IPv4).
 pub fn resolve_source(peer_ip: IpAddr, headers: &HeaderMap, trusted: &[IpNet]) -> Source {
@@ -96,15 +127,15 @@ pub fn resolve_source(peer_ip: IpAddr, headers: &HeaderMap, trusted: &[IpNet]) -
         // the client. An unparsable entry (or the end of the bounded walk)
         // leaves the last trusted hop as the client.
         for entry in &rev {
-            match entry.parse::<IpAddr>() {
-                Ok(ip) => {
+            match parse_entry(entry) {
+                Some(ip) => {
                     let ip = ip.to_canonical();
                     client_ip = ip;
                     if !is_trusted(&ip, trusted) {
                         break;
                     }
                 }
-                Err(_) => break,
+                None => break,
             }
         }
     }
@@ -214,6 +245,44 @@ mod tests {
         assert!(!net_contains(&v4_net, &"2001:db8::1".parse().unwrap()));
         let host: IpNet = "::ffff:10.0.1.5/128".parse().unwrap();
         assert!(net_contains(&host, &v4));
+    }
+
+    /// Load balancers that append `ip:port` (Azure Application Gateway)
+    /// or `[v6]:port`: the port is ignored instead of collapsing every
+    /// client onto the balancer's address.
+    #[test]
+    fn entries_with_ports_are_parsed() {
+        let trusted: Vec<IpNet> = vec!["10.0.1.0/24".parse().unwrap()];
+        for (xff, want) in [
+            ("203.0.113.7:51234", "203.0.113.7"),
+            ("[2001:db8::7]:443", "2001:db8::7"),
+            ("[2001:db8::8]", "2001:db8::8"),
+            ("6.6.6.6, 203.0.113.9:1, 10.0.1.9:8080", "203.0.113.9"),
+            ("[::ffff:7.7.7.7]:80", "7.7.7.7"),
+        ] {
+            let s = resolve_source("10.0.1.5".parse().unwrap(), &h(xff), &trusted);
+            assert_eq!(s.client_ip.to_string(), want, "{xff}");
+        }
+        for bad in [
+            "1.2.3.4:",
+            "1.2.3.4:123456",
+            "1.2.3.4:80x",
+            "[2001:db8::1]:",
+            "[2001:db8::1]x",
+            "[1.2.3.4]:80",
+            "host.example:80",
+            "2001:db8::1:99999x",
+        ] {
+            assert!(parse_entry(bad).is_none(), "{bad}");
+            // An unparsable entry stops the walk at the last trusted hop.
+            let s = resolve_source("10.0.1.5".parse().unwrap(), &h(bad), &trusted);
+            assert_eq!(s.client_ip.to_string(), "10.0.1.5", "{bad}");
+        }
+        // A bare IPv6 address is never split at its last colon.
+        assert_eq!(
+            parse_entry("2001:db8::1:80").unwrap().to_string(),
+            "2001:db8::1:80"
+        );
     }
 
     /// A dual-stack listener reports IPv4 peers as `::ffff:a.b.c.d`; the

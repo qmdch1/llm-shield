@@ -95,7 +95,10 @@ async fn exhausted_budget_fails_closed_and_the_next_request_is_served() {
     let (s, norm) = start_costly(tight).await;
     let t = Instant::now();
     let resp = s.chat(chat_body("SLOWBOMB tell me a story", false)).await;
-    assert_eq!(resp.status(), 403);
+    // Inspection could not finish: 503 + Retry-After, not a 403 "attack"
+    // (still not forwarded).
+    assert_eq!(resp.status(), 503);
+    assert!(resp.headers().contains_key("retry-after"));
     assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
     assert_eq!(s.mock.hits(), 0);
     let evs = s
@@ -155,7 +158,8 @@ async fn flood_of_slow_requests_does_not_saturate_the_workers() {
         })
         .collect();
     for h in flood {
-        assert_eq!(h.await.unwrap(), 403);
+        // Inspection unavailable (deadline), not a policy block.
+        assert_eq!(h.await.unwrap(), 503);
     }
     assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
     // A job that only got a thread after its deadline skips normalization.
@@ -185,7 +189,8 @@ async fn flood_of_slow_requests_does_not_saturate_the_workers() {
 async fn byte_allowance_fails_closed() {
     let (s, _norm) = start_costly(tight).await;
     let resp = s.chat(chat_body("BIGVARIANTS please", false)).await;
-    assert_eq!(resp.status(), 403);
+    // Too much text to inspect (deterministic, so not retryable): 413.
+    assert_eq!(resp.status(), 413);
     let ev = budget_evidence(&s);
     assert!(ev.iter().any(|e| e.contains("byte allowance")), "{ev:?}");
     let resp = s.chat(chat_body("hello there", false)).await;

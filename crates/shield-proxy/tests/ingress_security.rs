@@ -150,7 +150,10 @@ async fn ip_block_applies_to_requests_with_bogus_credentials() {
 }
 
 /// OPS-1: an unauthenticated flood of admin-path probes and bad keys is
-/// rate limited before any event, and the events are aggregated.
+/// rate limited before any event, and the events are aggregated. Requests
+/// that present a key meet the credentialed per-IP ceiling before
+/// authentication (default 10x `per_ip_rpm`; pinned to 5 here) and are
+/// charged to `per_ip_rpm` when the key fails.
 #[tokio::test]
 async fn unauthenticated_flood_is_rate_limited_and_aggregated() {
     let bl = Arc::new(TestBlockList::default());
@@ -158,7 +161,7 @@ async fn unauthenticated_flood_is_rate_limited_and_aggregated() {
         |y| {
             y.replace(
                 "per_key_rpm: 1000, per_ip_rpm: 1000",
-                "per_key_rpm: 1000, per_ip_rpm: 5",
+                "per_key_rpm: 1000, per_ip_rpm: 5, per_ip_authenticated_rpm: 5",
             )
         },
         {
