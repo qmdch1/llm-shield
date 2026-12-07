@@ -295,7 +295,25 @@ fn alert_set_unset_round_trip() {
         "high",
     ]);
     assert!(out.contains("alert target added"), "{out}");
-    t.ok(&["set", "alert", "https://hooks.slack.com/services/T0/B0/xyz"]);
+    // The flag still works, with a warning about shell history.
+    let o = t.run(&[
+        "set",
+        "alert",
+        "https://hooks.example.com/shield",
+        "--secret",
+        "s$cret",
+        "--min-severity",
+        "high",
+    ]);
+    assert!(o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("shell history") && err.contains("secret: ${"),
+        "{err}"
+    );
+    let o = t.run(&["set", "alert", "https://hooks.slack.com/services/T0/B0/xyz"]);
+    assert!(o.status.success());
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("shell history"));
     // same URL again updates instead of duplicating
     t.ok(&[
         "set",

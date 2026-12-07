@@ -129,7 +129,10 @@ const BODY_RATE_GRACE: Duration = Duration::from_secs(5);
 pub(crate) enum ConnEvent {
     /// `inbound.http.max_connections` reached: accepting is paused.
     MaxConnections,
-    /// `inbound.http.max_connections_per_ip` reached: connection dropped.
+    /// `inbound.http.max_connections_per_ip` reached: the connection is
+    /// answered with `429 Too Many Requests` (`Retry-After: 1`) and closed
+    /// (closed at once only when too many over-cap connections are being
+    /// answered already, see `server::OVER_CAP_RESPONDERS`).
     MaxConnectionsPerIp,
     /// More than `http2_max_streams_per_sec` streams on one connection:
     /// connection dropped, block-list violation (D7, Rapid Reset).

@@ -98,7 +98,9 @@ pub enum SetCmd {
     /// Add (or update) a webhook alert target.
     Alert {
         url: String,
-        /// HMAC-SHA256 secret (adds the X-Shield-Signature header).
+        /// HMAC-SHA256 secret (adds the X-Shield-Signature header). A
+        /// secret on the command line ends up in shell history and process
+        /// lists: prefer `secret: ${ENV_VAR}` in the config.
         #[arg(long)]
         secret: Option<String>,
         /// Only send events at or above this severity (info|low|medium|high|critical).
@@ -360,6 +362,13 @@ fn apply_output(doc: &mut ConfigDoc, v: OutputSetting) {
     doc.set(&["response_dlp"], "secrets", key(name));
 }
 
+/// Printed (stderr) when `shield set alert` gets `--secret`.
+const SECRET_ON_COMMAND_LINE: &str = "warning: a secret given on the command line ends up in \
+     your shell history and is visible in process lists (ps, /proc) while the command runs; \
+     prefer setting it in the config as an environment reference, e.g. \
+     `secret: ${SHIELD_ALERT_SECRET}` under notify.targets, with SHIELD_ALERT_SECRET set in \
+     Shield's environment";
+
 /// The notifier's URL policy as at startup: the environment plus
 /// `notify.allowed_nets` of `notify` (refused entries are printed as
 /// warnings, as the proxy logs them).
@@ -509,6 +518,9 @@ pub fn set(args: SetArgs) -> anyhow::Result<()> {
             secret,
             min_severity,
         } => {
+            if secret.is_some() {
+                eprintln!("{SECRET_ON_COMMAND_LINE}");
+            }
             init::check_url("alert", &url, false)?;
             // The config's notify.allowed_nets applies like at startup (a
             // config that does not load yet: the environment only).
