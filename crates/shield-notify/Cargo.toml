@@ -17,7 +17,6 @@ serde_json.workspace = true
 hmac.workspace = true
 sha2.workspace = true
 hex.workspace = true
-chrono.workspace = true
 uuid.workspace = true
 ipnet.workspace = true
 url = "2.5"

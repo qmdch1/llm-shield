@@ -185,7 +185,7 @@ async fn delivers_signed_payload() {
     assert_eq!(hits.len(), 1);
     let (h, body) = &hits[0];
     let ts: i64 = h["x-shield-timestamp"].to_str().unwrap().parse().unwrap();
-    assert_eq!(ts, e.clock.now().timestamp());
+    assert_eq!(ts, e.clock.now().unix_timestamp());
     assert_eq!(h["x-shield-event-type"], "inbound.blocked");
     assert_eq!(h["content-type"], "application/json");
     let id = h["x-shield-event-id"].to_str().unwrap();
@@ -352,7 +352,8 @@ async fn type_filters_and_dedup_digest() {
 
 fn quarantined(target: &str, level: u8) -> SecurityEvent {
     let src = Source::from_peer("10.1.2.33".parse::<IpAddr>().unwrap());
-    let until = chrono::Utc::now() + chrono::Duration::hours(1);
+    let until =
+        shield_core::datetime::UtcDateTime::now() + shield_core::datetime::SignedDuration::hours(1);
     let p: shield_core::Principal = target.parse().unwrap();
     SecurityEvent::new(
         EventKind::PrincipalQuarantined,
@@ -972,9 +973,9 @@ async fn open_circuit_postpones_the_target_in_one_step() {
         .await
         .unwrap();
     for d in page.items.iter().filter(|d| d.attempts == 0) {
-        let next: chrono::DateTime<chrono::Utc> = d.next_attempt_at.parse().unwrap();
+        let next = shield_core::datetime::parse_rfc3339(&d.next_attempt_at).unwrap();
         assert!(
-            next >= open_until - chrono::Duration::milliseconds(1),
+            next >= open_until - shield_core::datetime::SignedDuration::milliseconds(1),
             "{d:?}"
         );
     }

@@ -2,11 +2,11 @@
 
 use std::fmt;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::blocklist::BlockInfo;
+use crate::datetime::UtcDateTime;
 use crate::types::{Action, Finding, Severity, Source, Stage};
 
 /// Event type, serialized as the webhook `type` string (docs/04).
@@ -63,7 +63,8 @@ impl fmt::Display for EventKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SecurityEvent {
     pub id: Uuid,
-    pub ts: DateTime<Utc>,
+    #[serde(with = "crate::datetime::serde_rfc3339")]
+    pub ts: UtcDateTime,
     pub kind: EventKind,
     pub severity: Severity,
     pub request_id: Option<Uuid>,
@@ -87,7 +88,7 @@ impl SecurityEvent {
     pub fn new(kind: EventKind, source: Source, stage: Stage, action: Action) -> Self {
         Self {
             id: Uuid::now_v7(),
-            ts: Utc::now(),
+            ts: UtcDateTime::now(),
             kind,
             severity: Severity::Info,
             request_id: None,

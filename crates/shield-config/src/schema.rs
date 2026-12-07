@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use chrono::{DateTime, Utc};
 use ipnet::IpNet;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -623,8 +622,8 @@ pub struct ApiKeyConfig {
     pub models: Vec<String>,
     #[serde(default = "d_true")]
     pub enabled: bool,
-    #[serde(default)]
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "shield_core::datetime::serde_rfc3339::option")]
+    pub expires_at: Option<shield_core::datetime::UtcDateTime>,
     /// Allowed tool / function names in `tools` / `functions`. `None` = any,
     /// `[]` = tool definitions are not allowed for this key.
     #[serde(default)]

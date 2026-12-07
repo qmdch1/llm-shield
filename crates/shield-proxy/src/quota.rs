@@ -27,9 +27,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Instant;
 
-use chrono::{Datelike, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use shield_config::QuotaConfig;
+use shield_core::datetime::{Date, Month, UtcDateTime};
 
 use crate::auth::KeyEntry;
 use crate::state_file::{sweep_stale_tmp, write_atomic, FailureLog, SaveBackoff};
@@ -42,10 +42,10 @@ const STATE_VERSION: u32 = 1;
 
 #[derive(Default)]
 struct Usage {
-    day: Option<NaiveDate>,
+    day: Option<Date>,
     used: u64,
     /// First day of the month `month_used` belongs to.
-    month: Option<NaiveDate>,
+    month: Option<Date>,
     month_used: u64,
     reserved: u64,
 }
@@ -121,12 +121,25 @@ pub struct Reservation {
     done: bool,
 }
 
-fn today() -> NaiveDate {
-    Utc::now().date_naive()
+/// The current UTC date.
+fn today() -> Date {
+    UtcDateTime::now().date()
 }
 
-fn month_of(day: NaiveDate) -> NaiveDate {
-    day.with_day(1).unwrap_or(day)
+/// First day of the month of `day`.
+pub(crate) fn month_of(day: Date) -> Date {
+    day.replace_day(1).unwrap_or(day)
+}
+
+/// First day of the month after the one of `day` (`None` past the
+/// supported range of [`Date`]; callers also check
+/// [`shield_core::datetime::date_in_range`]).
+pub(crate) fn first_of_next_month(day: Date) -> Option<Date> {
+    let (year, month) = match day.month() {
+        Month::December => (day.year().checked_add(1)?, Month::January),
+        m => (day.year(), m.next()),
+    };
+    Date::from_calendar_date(year, month, 1).ok()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -138,9 +151,11 @@ struct StateFile {
 #[derive(Serialize, Deserialize)]
 struct StateEntry {
     key: String,
-    day: NaiveDate,
+    #[serde(with = "shield_core::datetime::serde_date")]
+    day: Date,
     used: u64,
-    month: NaiveDate,
+    #[serde(with = "shield_core::datetime::serde_date")]
+    month: Date,
     month_used: u64,
 }
 
@@ -260,7 +275,7 @@ impl QuotaTracker {
     }
 
     /// The entry of `key` with expired day / month counters reset.
-    fn entry<'a>(map: &'a mut HashMap<String, Usage>, key: &str, day: NaiveDate) -> &'a mut Usage {
+    fn entry<'a>(map: &'a mut HashMap<String, Usage>, key: &str, day: Date) -> &'a mut Usage {
         let u = map.entry(key.to_string()).or_default();
         if u.day != Some(day) {
             u.day = Some(day);
@@ -544,6 +559,77 @@ mod tests {
     use super::*;
     use uuid::Uuid;
 
+    /// Day / month of the counters and the quota `Retry-After` (next UTC
+    /// midnight, first of the next UTC month) match the chrono based code
+    /// at every instant of the golden calendar fixture (month and year
+    /// ends, leap days, the last nanosecond of a day, pre-1970, year 9999
+    /// and the end of the supported range).
+    #[test]
+    fn calendar_matches_the_chrono_fixture() {
+        use shield_core::datetime::DateText;
+        let rows: Vec<serde_json::Value> = serde_json::from_str(
+            &std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../shield-core/tests/fixtures/time/quota_calendar.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(rows.len() > 300);
+        for r in rows {
+            let nanos = i128::from(r["secs"].as_i64().unwrap()) * 1_000_000_000
+                + i128::from(r["nanos"].as_u64().unwrap());
+            let now = UtcDateTime::from_unix_timestamp_nanos(nanos).unwrap();
+            let day = now.date();
+            assert_eq!(DateText(day).to_string(), r["today"], "{r}");
+            assert_eq!(DateText(month_of(day)).to_string(), r["month"], "{r}");
+            for (period, k) in [
+                (QuotaPeriod::Daily, "daily_retry_s"),
+                (QuotaPeriod::Monthly, "monthly_retry_s"),
+            ] {
+                let e = crate::error::ApiError::quota_exceeded_at(period, now);
+                assert_eq!(e.retry_after_s, r[k].as_u64(), "{k} {r}");
+            }
+        }
+    }
+
+    /// `quota-state.json` text written by the chrono based code (golden
+    /// fixture) reads back and is written again byte for byte; the relaxed
+    /// date forms chrono read are still read; bad dates still make the file
+    /// corrupt, with the same message.
+    #[test]
+    fn state_file_text_is_stable() {
+        let golden = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/time/quota-state.json"
+        ))
+        .unwrap();
+        let f: StateFile = serde_json::from_slice(&golden).unwrap();
+        assert_eq!(f.entries.len(), 4);
+        assert_eq!(serde_json::to_vec(&f).unwrap(), golden);
+        let relaxed = br#"{"version":1,"entries":[{"key":"k","day":" 2025-1-2 ","used":1,"month":"2025 - 01 - 01","month_used":1}]}"#;
+        let f: StateFile = serde_json::from_slice(relaxed).unwrap();
+        assert_eq!(
+            serde_json::to_string(&f).unwrap(),
+            r#"{"version":1,"entries":[{"key":"k","day":"2025-01-02","used":1,"month":"2025-01-01","month_used":1}]}"#
+        );
+        for (day, msg) in [
+            ("2025-02-30", "input is out of range at line 1 column 53"),
+            ("2025-12-01T00:00:00Z", "trailing input at line 1 column 63"),
+            (
+                "20251201",
+                "input contains invalid characters at line 1 column 51",
+            ),
+            ("", "premature end of input at line 1 column 43"),
+        ] {
+            let text = format!(
+                r#"{{"version":1,"entries":[{{"key":"k","day":"{day}","used":1,"month":"2025-02-01","month_used":1}}]}}"#
+            );
+            let err = serde_json::from_str::<StateFile>(&text).err().unwrap();
+            assert_eq!(err.to_string(), msg, "{day}");
+        }
+    }
+
     #[test]
     fn reserve_settle_release() {
         let q = QuotaTracker::new();
@@ -715,7 +801,7 @@ mod tests {
     fn expired_periods_are_dropped_on_load() {
         let dir = TempDir::new();
         let (day, month) = (today(), month_of(today()));
-        let old_day = day - chrono::Days::new(40);
+        let old_day = day - shield_core::datetime::SignedDuration::days(40);
         let old_month = month_of(old_day);
         let e = |key: &str, day, used, month, month_used| StateEntry {
             key: key.into(),

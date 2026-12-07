@@ -572,7 +572,7 @@ impl ResponseMeta {
         Self {
             id: format!("{prefix}-{}", ctx.request_id.simple()),
             object,
-            created: chrono::Utc::now().timestamp(),
+            created: shield_core::datetime::UtcDateTime::now().unix_timestamp(),
             model: ctx.model.clone(),
         }
     }

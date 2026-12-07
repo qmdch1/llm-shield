@@ -71,7 +71,11 @@ sha2 = "0.10"
 hmac = "0.12"
 hex = "0.4"
 uuid = { version = "1.10", features = ["v7", "serde", "fast-rng"] }
-chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+# Timestamps (shield_core::datetime). Already in the tree via x509-parser.
+# No `serde` / `formatting` / `parsing`: shield-core formats and parses the
+# text itself (chrono-compatible). `large-dates` covers the year range the
+# previous chrono based code accepted (-262143..=262142).
+time = { version = "0.3.55", default-features = false, features = ["std", "large-dates"] }
 ipnet = { version = "2.9", features = ["serde"] }
 thiserror = "2"
 anyhow = "1"

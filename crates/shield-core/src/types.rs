@@ -6,7 +6,6 @@ use std::ops::Range;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use uuid::Uuid;
 
@@ -367,7 +366,8 @@ pub enum Action {
     Quarantine {
         target: Principal,
         level: u8,
-        until: DateTime<Utc>,
+        #[serde(with = "crate::datetime::serde_rfc3339")]
+        until: crate::datetime::UtcDateTime,
     },
 }
 

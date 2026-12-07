@@ -84,8 +84,8 @@ pub struct DigestRecord {
     /// Dedup key, e.g. `key:team-a|prompt_injection`.
     pub dedup_key: String,
     pub suppressed: u64,
-    pub window_start: chrono::DateTime<chrono::Utc>,
-    pub window_end: chrono::DateTime<chrono::Utc>,
+    pub window_start: shield_core::datetime::UtcDateTime,
+    pub window_end: shield_core::datetime::UtcDateTime,
     pub sample_event_ids: Vec<String>,
 }
 

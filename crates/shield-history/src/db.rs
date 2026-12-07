@@ -252,7 +252,9 @@ async fn migrate(pool: &AnyPool) -> Result<(), HistoryError> {
         }
         sqlx::query("INSERT INTO schema_version (version, applied_at) VALUES ($1, $2)")
             .bind(*version)
-            .bind(chrono::Utc::now().timestamp_millis())
+            .bind(crate::clock::to_ms(
+                shield_core::datetime::UtcDateTime::now(),
+            ))
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;

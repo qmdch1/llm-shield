@@ -1,0 +1,1 @@
+{"version":1,"entries":[{"key":"team-a","day":"2025-12-01","used":70,"month":"2025-12-01","month_used":1070},{"key":"team-a|alice","day":"2024-02-29","used":1,"month":"2024-02-01","month_used":2},{"key":"far","day":"+12345-06-07","used":3,"month":"+12345-06-01","month_used":4},{"key":"old","day":"0042-01-02","used":5,"month":"-0001-12-01","month_used":6}]}

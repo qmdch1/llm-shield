@@ -17,7 +17,7 @@ fn with_user_secret(y: String) -> String {
 }
 
 fn now() -> i64 {
-    chrono::Utc::now().timestamp()
+    shield_core::datetime::UtcDateTime::now().unix_timestamp()
 }
 
 /// The user id recorded on the event of a request blocked by the detector.

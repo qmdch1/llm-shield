@@ -84,7 +84,7 @@ fn block(target: &str, clock: &ManualClock) -> BlockOp {
         target: target.into(),
         action: "blocked",
         level: 1,
-        until: Some(clock.now() + chrono::Duration::minutes(10)),
+        until: Some(clock.now() + shield_core::datetime::SignedDuration::minutes(10)),
         strike_count: 1,
         request_id: None,
         actor: "auto".into(),

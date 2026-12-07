@@ -803,7 +803,7 @@ async fn restore_deletes_expired_rows_and_keeps_at_most_the_cap() {
         let now = shield_history::Clock::now(&clock);
         b.block_manual(
             Principal::Ip("198.19.9.9".parse().unwrap()),
-            Some(now + chrono::Duration::hours(2)),
+            Some(now + shield_core::datetime::SignedDuration::hours(2)),
             "admin",
             None,
         );

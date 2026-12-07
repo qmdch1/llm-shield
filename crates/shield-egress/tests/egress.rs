@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::Utc;
 use shield_config::EgressConfig;
+use shield_core::datetime::UtcDateTime;
 use shield_core::{
     ActiveRequest, ActiveRequestGuard, ActiveRequestTable, Category, EventKind, MemorySink,
     Registry, SecurityEvent, Severity, Stage,
@@ -41,7 +41,7 @@ impl Harness {
     fn activate(&self) -> ActiveRequestGuard {
         self.table.register(ActiveRequest {
             request_id: Uuid::now_v7(),
-            started_at: Utc::now(),
+            started_at: UtcDateTime::now(),
             client_ip: LOCAL,
             key_id: Some("team-a".into()),
             user_id: None,
@@ -597,7 +597,7 @@ fn upstream_token_header_follows_token_delivery() {
     let id = Uuid::now_v7();
     let _g = table.register(ActiveRequest {
         request_id: id,
-        started_at: Utc::now(),
+        started_at: UtcDateTime::now(),
         client_ip: LOCAL,
         key_id: None,
         user_id: None,

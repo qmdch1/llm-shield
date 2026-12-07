@@ -1,10 +1,10 @@
 //! API key authentication: SHA-256 hashes, constant-time comparison.
 
 use axum::http::HeaderMap;
-use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use shield_config::AuthConfig;
+use shield_core::datetime::UtcDateTime;
 use subtle::{ConditionallySelectable, ConstantTimeEq};
 
 #[derive(Debug, Clone)]
@@ -13,7 +13,7 @@ pub struct KeyEntry {
     hash: [u8; 32],
     pub models: Vec<String>,
     pub enabled: bool,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<UtcDateTime>,
     /// Allowed tool names (`None` = any).
     pub allow_tools: Option<Vec<String>>,
     pub max_tokens_cap: Option<u64>,
@@ -151,7 +151,7 @@ impl Authenticator {
     pub fn usable_key(&self, id: &str) -> Option<usize> {
         let idx = self.keys.iter().position(|k| k.id == id)?;
         let k = &self.keys[idx];
-        (k.enabled && k.expires_at.is_none_or(|t| t > Utc::now())).then_some(idx)
+        (k.enabled && k.expires_at.is_none_or(|t| t > UtcDateTime::now())).then_some(idx)
     }
 
     /// The bearer token of the request, if any.
@@ -182,7 +182,7 @@ impl Authenticator {
         match self.lookup(token) {
             Some(idx) => {
                 let k = &self.keys[idx];
-                let expired = k.expires_at.is_some_and(|t| t <= Utc::now());
+                let expired = k.expires_at.is_some_and(|t| t <= UtcDateTime::now());
                 if k.enabled && !expired {
                     AuthOutcome::Ok(idx)
                 } else {

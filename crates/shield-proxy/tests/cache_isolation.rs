@@ -102,7 +102,7 @@ async fn per_user_separates_signed_users() {
     for user in ["alice", "bob", "alice"] {
         let sig = shield_proxy::auth::sign_user(
             b"user-secret",
-            chrono::Utc::now().timestamp(),
+            shield_core::datetime::UtcDateTime::now().unix_timestamp(),
             Some("test-key"),
             user,
         );

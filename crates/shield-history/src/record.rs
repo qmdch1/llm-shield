@@ -1,10 +1,10 @@
 //! Event rows, canonical JSON, the hash chain and the webhook payload.
 
-use chrono::{DateTime, Utc};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use shield_core::datetime::UtcDateTime;
 use shield_core::{Action, EventKind, Finding, SecurityEvent};
 use uuid::Uuid;
 
@@ -377,12 +377,7 @@ fn summary(kind: EventKind, row: &EventRow) -> String {
 }
 
 /// The webhook body (docs/04 section 2).
-pub fn payload(
-    row: &EventRow,
-    findings: &[FindingRow],
-    ts: DateTime<Utc>,
-    cx: &RowContext,
-) -> Value {
+pub fn payload(row: &EventRow, findings: &[FindingRow], ts: UtcDateTime, cx: &RowContext) -> Value {
     let mut body = json!({
         "version": PAYLOAD_VERSION,
         "event_id": row.id,

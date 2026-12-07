@@ -13,12 +13,7 @@ unmaintained = "workspace"
 yanked = "deny"
 # Add `{ id = "RUSTSEC-YYYY-NNNN", reason = "..." }` entries only with a
 # written justification and an expiry plan.
-ignore = [
-    # chrono: flagged unmaintained (no known vulnerability). It is part of
-    # public shield-core types (DateTime<Utc>) used by 7 crates; migrating to
-    # jiff/time is tracked as a separate refactor. Remove when migrated.
-    { id = "RUSTSEC-2026-0543", reason = "unmaintained, no vulnerability; migration to jiff tracked separately" },
-]
+ignore = []
 
 [licenses]
 version = 2

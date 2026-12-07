@@ -94,7 +94,7 @@ async fn instant_trigger_escalates_through_steps() {
             .await
             .expect("blocked");
         assert_eq!(info.target, Principal::Ip(s.client_ip));
-        let mins = info.until.map(|u| (u - clock.now()).num_minutes());
+        let mins = info.until.map(|u| (u - clock.now()).whole_minutes());
         levels.push((info.level, mins));
         // Re-offend only after the block ended.
         clock.advance(Duration::from_secs(mins.unwrap_or(0) as u64 * 60 + 1));
@@ -699,4 +699,45 @@ escalation: [10m, manual]
         .is_blocked(&src("::ffff:192.0.2.9", None, None))
         .await
         .is_some());
+}
+
+/// Absurdly long `window` / escalation steps never panic (the chrono based
+/// code panicked when `now - window` or `now + step` left its date range):
+/// the arithmetic clamps to the supported range. A step above `i64::MAX`
+/// milliseconds still counts as zero, as it did with chrono.
+#[tokio::test]
+async fn huge_window_and_steps_clamp_instead_of_panicking() {
+    let clock = ManualClock::fixed();
+    let huge = BASE
+        .replace("window: 24h", "window: 9999999999999s")
+        .replace(
+            "escalation: [10m, 1h, 24h, manual]",
+            "escalation: [1s, 18446744073709551s, 99999999999999s]",
+        );
+    let b = ab(&cfg(&huge), &clock);
+    let s = src("192.168.0.8", None, None);
+    let mut untils = Vec::new();
+    for _ in 0..3 {
+        let info = b
+            .record_violation(&viol(
+                s.clone(),
+                Stage::Transport,
+                instant(Stage::Transport),
+            ))
+            .await
+            .expect("blocked");
+        untils.push((info.level, info.until.map(|u| u - clock.now())));
+        clock.advance(Duration::from_secs(120));
+    }
+    assert_eq!(
+        untils[0],
+        (1, Some(shield_core::datetime::SignedDuration::seconds(1)))
+    );
+    assert_eq!(
+        untils[1],
+        (2, Some(shield_core::datetime::SignedDuration::ZERO))
+    );
+    assert_eq!(untils[2].0, 3);
+    let info = b.is_blocked(&s).await.expect("still blocked");
+    assert_eq!(info.until, Some(shield_core::datetime::MAX));
 }

@@ -236,7 +236,7 @@ impl Aggregator {
     fn summary(&self, slot: &Slot) -> SecurityEvent {
         let mut ev = slot.template.clone();
         ev.id = uuid::Uuid::now_v7();
-        ev.ts = chrono::Utc::now();
+        ev.ts = shield_core::datetime::UtcDateTime::now();
         let base = ev.reason_text.take().unwrap_or_default();
         ev.reason_text = Some(format!(
             "{base}; repeated {} more time(s) within {}s",

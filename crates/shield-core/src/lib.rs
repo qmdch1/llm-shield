@@ -10,6 +10,7 @@ pub mod active;
 pub mod blocklist;
 pub mod browser;
 pub mod budget;
+pub mod datetime;
 pub mod detector;
 pub mod event;
 pub mod inspect;
