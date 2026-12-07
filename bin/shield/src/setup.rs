@@ -360,10 +360,25 @@ fn apply_output(doc: &mut ConfigDoc, v: OutputSetting) {
     doc.set(&["response_dlp"], "secrets", key(name));
 }
 
-/// Static webhook URL check with the notifier's own policy (from the
-/// environment, as at startup), plus the hint to fix it.
-fn vet_alert_url(url: &str) -> anyhow::Result<()> {
-    let policy = shield_notify::UrlPolicy::from_env().map_err(anyhow::Error::msg)?;
+/// The notifier's URL policy as at startup: the environment plus
+/// `notify.allowed_nets` of `notify` (refused entries are printed as
+/// warnings, as the proxy logs them).
+fn notify_url_policy(
+    notify: &shield_config::NotifyConfig,
+) -> anyhow::Result<shield_notify::UrlPolicy> {
+    let (policy, refused) =
+        shield_notify::UrlPolicy::from_env_and_config(notify).map_err(anyhow::Error::msg)?;
+    for r in refused {
+        eprintln!("warning: {r}");
+    }
+    Ok(policy)
+}
+
+/// Static webhook URL check with the notifier's own policy (environment
+/// and the config's `notify.allowed_nets`, as at startup), plus the hint to
+/// fix it.
+fn vet_alert_url(url: &str, notify: &shield_config::NotifyConfig) -> anyhow::Result<()> {
+    let policy = notify_url_policy(notify)?;
     let lookup = shield_notify::SystemLookup;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -389,8 +404,9 @@ fn vet_alert_url(url: &str) -> anyhow::Result<()> {
                  if it has a private address, e.g.\n  SHIELD_NOTIFY_ALLOW_HTTP=1 \
                  SHIELD_NOTIFY_ALLOWED_NETS=10.0.0.0/8 shield set alert URL"
             } else if e.contains("not allowed") && !e.contains("credentials") {
-                "Internal/loopback receivers must be allow-listed: run shield (and this command) \
-                 with SHIELD_NOTIFY_ALLOWED_NETS=<cidr>, e.g. SHIELD_NOTIFY_ALLOWED_NETS=10.0.0.0/8"
+                "Internal/loopback receivers must be allow-listed: add the receiver's network to \
+                 notify.allowed_nets in the config (e.g. allowed_nets: [10.0.0.0/8]), or run \
+                 shield (and this command) with SHIELD_NOTIFY_ALLOWED_NETS=<cidr>"
             } else {
                 "Fix the URL and try again."
             };
@@ -494,7 +510,10 @@ pub fn set(args: SetArgs) -> anyhow::Result<()> {
             min_severity,
         } => {
             init::check_url("alert", &url, false)?;
-            vet_alert_url(&url)?;
+            // The config's notify.allowed_nets applies like at startup (a
+            // config that does not load yet: the environment only).
+            let notify = Config::load(&path).map(|c| c.notify).unwrap_or_default();
+            vet_alert_url(&url, &notify)?;
             let mut entry = Mapping::new();
             entry.insert(key("url"), lit(&url));
             if let Some(s) = &secret {
@@ -738,7 +757,7 @@ pub fn test(args: TestArgs) -> anyhow::Result<i32> {
         return Ok(1);
     }
     let opts = shield_notify::NotifyOptions {
-        url_policy: shield_notify::UrlPolicy::from_env().map_err(anyhow::Error::msg)?,
+        url_policy: notify_url_policy(&cfg.notify)?,
         ..Default::default()
     };
     let node = cfg.notify.node.clone().unwrap_or_else(|| "shield".into());

@@ -602,6 +602,42 @@ async fn wal_size_is_limited() {
     handle.shutdown().await;
 }
 
+/// The periodic retention run is a supervised task like the writer
+/// (listed in the status, restarted after a panic, stopped on shutdown).
+#[tokio::test]
+async fn retention_ticker_is_supervised() {
+    let e = env();
+    let opts = HistoryOptions {
+        retention_interval: Some(Duration::from_secs(3600)),
+        ..e.opts()
+    };
+    let (sink, handle) = start_with(&e.cfg, opts).await.unwrap();
+    let task = sink
+        .status()
+        .tasks
+        .into_iter()
+        .find(|t| t.name == shield_history::RETENTION_TASK)
+        .expect("retention task listed");
+    assert_eq!(task.state, TaskState::Running);
+    handle.shutdown().await;
+    let task = sink
+        .status()
+        .tasks
+        .into_iter()
+        .find(|t| t.name == shield_history::RETENTION_TASK)
+        .unwrap();
+    assert_eq!(task.state, TaskState::Stopped);
+    // Without an interval there is no task.
+    let e = env();
+    let (sink, handle) = e.start().await;
+    assert!(!sink
+        .status()
+        .tasks
+        .iter()
+        .any(|t| t.name == shield_history::RETENTION_TASK));
+    handle.shutdown().await;
+}
+
 // ------------------------------------------------------------ item 8
 
 #[tokio::test]

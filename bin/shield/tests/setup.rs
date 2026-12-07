@@ -405,6 +405,47 @@ fn test_alert_reports_per_target() {
     );
 }
 
+/// `shield set alert` and `shield test alert` vet URLs with the config's
+/// `notify.allowed_nets` too (like the running notifier), not only the
+/// environment.
+#[test]
+fn alert_commands_honour_config_allowed_nets() {
+    let t = Tmp::new();
+    t.init();
+    let o = t.run(&["set", "alert", "https://127.0.0.1:1/x"]);
+    assert!(!o.status.success(), "loopback refused without an allowance");
+    let mut doc: serde_yaml::Value = serde_yaml::from_str(&t.text()).unwrap();
+    let notify = doc
+        .as_mapping_mut()
+        .unwrap()
+        .entry("notify".into())
+        .or_insert_with(|| serde_yaml::Value::Mapping(Default::default()));
+    if notify.is_null() {
+        *notify = serde_yaml::Value::Mapping(Default::default());
+    }
+    notify.as_mapping_mut().unwrap().insert(
+        "allowed_nets".into(),
+        serde_yaml::from_str("[127.0.0.0/8]").unwrap(),
+    );
+    std::fs::write(t.cfg(), serde_yaml::to_string(&doc).unwrap()).unwrap();
+    t.ok(&["set", "alert", "https://127.0.0.1:1/x"]);
+    t.ok(&["unset", "alert", "all"]);
+
+    let (port, hits) = receiver();
+    let env = [("SHIELD_NOTIFY_ALLOW_HTTP", "1")];
+    let url = format!("http://127.0.0.1:{port}/hook");
+    let o = t.run_env(&["set", "alert", &url], &env);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = t.run_env(&["test", "alert"], &env);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        o.status.success(),
+        "{out}{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(hits.lock().unwrap().len(), 1);
+}
+
 /// Minimal OpenAI-compatible server answering `GET /v1/models`.
 fn models_server() -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();

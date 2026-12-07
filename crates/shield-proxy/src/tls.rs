@@ -108,6 +108,9 @@ const ADMIN_REJECT_LOG_EVERY: Duration = Duration::from_secs(60);
 /// when the list is empty) gets 403 before it reaches the router;
 /// connections without a certificate (`client_auth: optional`) continue,
 /// the bearer token still applies.
+///
+/// Every request carries the TCP peer (canonical IP) as
+/// `axum::extract::ConnectInfo<SocketAddr>`, plaintext or TLS.
 pub async fn serve_admin(
     listener: tokio::net::TcpListener,
     router: axum::Router,
@@ -208,7 +211,12 @@ pub async fn serve_admin_with_drain(
                             tracing::warn!(%peer, "admin client certificate identity not allowed");
                             return Ok(forbidden_cert());
                         }
-                        router.oneshot(req.map(axum::body::Body::new)).await
+                        // The peer for the handlers (the admin API keys its
+                        // failed-login throttle by client IP).
+                        let mut req = req.map(axum::body::Body::new);
+                        req.extensions_mut()
+                            .insert(axum::extract::ConnectInfo(peer));
+                        router.oneshot(req).await
                     }
                 })
             };
@@ -393,7 +401,7 @@ mod tests {
         let acc = acceptor(Some(&cfg)).unwrap().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let router = axum::Router::new().route("/ping", axum::routing::get(|| async { "pong" }));
+        let router = test_router();
         let allow = Some(cfg.client_allowed_identities.clone());
         tokio::spawn(serve_admin(
             listener,
@@ -414,8 +422,53 @@ mod tests {
     }
 
     async fn get(url: &str, c: &reqwest::Client) -> Result<(u16, String), reqwest::Error> {
-        let r = c.get(format!("{url}/ping")).send().await?;
+        get_path(url, "/ping", c).await
+    }
+
+    async fn get_path(
+        url: &str,
+        path: &str,
+        c: &reqwest::Client,
+    ) -> Result<(u16, String), reqwest::Error> {
+        let r = c.get(format!("{url}{path}")).send().await?;
         Ok((r.status().as_u16(), r.text().await?))
+    }
+
+    /// `/ping` and `/peer` (the `ConnectInfo` the listener inserted).
+    fn test_router() -> axum::Router {
+        use axum::extract::ConnectInfo;
+        axum::Router::new()
+            .route("/ping", axum::routing::get(|| async { "pong" }))
+            .route(
+                "/peer",
+                axum::routing::get(
+                    |ConnectInfo(p): ConnectInfo<std::net::SocketAddr>| async move {
+                        p.ip().to_string()
+                    },
+                ),
+            )
+    }
+
+    /// Admin handlers see the client address (per-IP failed-login
+    /// throttle), over TLS and plaintext.
+    #[tokio::test]
+    async fn admin_requests_carry_the_peer_address() {
+        let (url, sca, alice, _bob, _m, dir) = start("required", &["alice.example"]).await;
+        assert_eq!(
+            get_path(&url, "/peer", &client(&sca, Some(&alice)))
+                .await
+                .unwrap(),
+            (200, "127.0.0.1".into())
+        );
+        let _ = std::fs::remove_dir_all(dir);
+        let addr = start_plain(AdminConnLimits::from_config(&AdminConfig::default())).await;
+        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert_eq!(
+            get_path(&format!("http://{addr}"), "/peer", &c)
+                .await
+                .unwrap(),
+            (200, "127.0.0.1".into())
+        );
     }
 
     #[tokio::test]
@@ -465,7 +518,7 @@ mod tests {
     async fn start_plain(limits: AdminConnLimits) -> std::net::SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let router = axum::Router::new().route("/ping", axum::routing::get(|| async { "pong" }));
+        let router = test_router();
         tokio::spawn(serve_admin(
             listener,
             router,

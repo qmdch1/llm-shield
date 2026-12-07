@@ -140,9 +140,16 @@ async fn build_registry(
         }
     }
     let auto_block = Arc::new(auto_block);
-    let restored = auto_block.restore().await.context("restoring blocks")?;
-    if restored > 0 {
-        tracing::info!(restored, "restored active blocks");
+    // Unreadable block state must not keep the proxy down: start with no
+    // blocks (strikes re-accumulate) and say so.
+    match auto_block.restore().await {
+        Ok(0) => {}
+        Ok(restored) => tracing::info!(restored, "restored active blocks"),
+        Err(e) => tracing::warn!(
+            error = %e,
+            "cannot restore active blocks from the history store; starting with no active \
+             blocks (earlier blocks are not enforced until they are triggered again)"
+        ),
     }
     // Flush the nft sets and re-add the restored blocks (kernel_drop).
     auto_block.kernel_drop_resync();

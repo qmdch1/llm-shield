@@ -514,18 +514,15 @@ pub struct HistoryHandle {
     integrity: Arc<Integrity>,
     writer: JoinHandle<()>,
     writer_stop: watch::Sender<bool>,
-    /// Stops the integrity, maintenance and log-writer tasks.
+    /// Stops the integrity, maintenance, retention and log-writer tasks.
     aux_stop: watch::Sender<bool>,
     aux_tasks: Vec<JoinHandle<()>>,
-    ticker: Option<JoinHandle<()>>,
 }
 
 impl HistoryHandle {
     pub async fn shutdown(self) {
-        if let Some(t) = &self.ticker {
-            t.abort();
-        }
-        // Integrity / maintenance tasks first (no checkpoint racing the drain).
+        // Integrity / maintenance / retention tasks first (no checkpoint
+        // racing the drain).
         let _ = self.aux_stop.send(true);
         // Write everything queued, verify what was written, then let the
         // writer sign the final checkpoint of exactly those heads.
@@ -588,6 +585,9 @@ enum OpenError {
 }
 
 const MAX_RETENTION_DAYS: u32 = MAX_QUERY_DAYS;
+
+/// Health task name of the periodic retention run.
+pub const RETENTION_TASK: &str = "history_retention";
 
 fn clamp_days(name: &str, v: u32) -> u32 {
     if v == 0 {
@@ -825,18 +825,30 @@ pub async fn start_with(
         drop_log: LogThrottle::new(Duration::from_secs(10)),
         block_drop_log: LogThrottle::new(Duration::from_secs(10)),
     });
-    let ticker = opts.retention_interval.map(|every| {
+    // Periodic retention, supervised like the other history tasks
+    // (restarted with back-off after a panic, visible in the status).
+    if let Some(every) = opts.retention_interval {
         let weak = Arc::downgrade(&sink);
-        tokio::spawn(async move {
-            let mut iv = tokio::time::interval(every);
-            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                iv.tick().await;
-                let Some(sink) = weak.upgrade() else { return };
-                let _ = sink.run_retention();
-            }
-        })
-    });
+        aux_tasks.push(supervise(
+            RETENTION_TASK,
+            health.clone(),
+            aux_stop_rx.clone(),
+            move || {
+                let weak = weak.clone();
+                async move {
+                    let mut iv = tokio::time::interval(every);
+                    iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        iv.tick().await;
+                        let Some(sink) = weak.upgrade() else {
+                            return Ok(());
+                        };
+                        let _ = sink.run_retention();
+                    }
+                }
+            },
+        ));
+    }
     if let Some(reason) = degraded_reason {
         reporter.degraded(
             "history",
@@ -859,7 +871,6 @@ pub async fn start_with(
             writer_stop,
             aux_stop,
             aux_tasks,
-            ticker,
         },
     ))
 }
