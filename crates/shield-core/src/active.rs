@@ -41,7 +41,7 @@ struct Entry {
 
 /// 128-bit secret from the OS-seeded CSPRNG, lowercase hex.
 fn new_egress_token() -> String {
-    use rand::RngCore as _;
+    use rand::Rng as _;
     let mut b = [0u8; EGRESS_TOKEN_LEN / 2];
     rand::rng().fill_bytes(&mut b);
     let mut out = String::with_capacity(EGRESS_TOKEN_LEN);

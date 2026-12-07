@@ -937,7 +937,7 @@ mod tests {
     /// more than the limit.
     #[test]
     fn no_one_second_span_exceeds_the_limit() {
-        use rand::{Rng, SeedableRng};
+        use rand::{RngExt, SeedableRng};
         let mut rng = rand::rngs::StdRng::seed_from_u64(7);
         for limit in [1u64, 3, 10, 57, 500] {
             let mut w = StreamWindow::new(limit);

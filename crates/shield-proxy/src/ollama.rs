@@ -209,7 +209,7 @@ async fn detect(state: &AppState) -> bool {
             return None;
         }
         let mut buf = Vec::new();
-        let mut body = resp.bytes_stream();
+        let mut body = crate::decode::body(state, resp).ok()?;
         while let Some(chunk) = body.next().await {
             buf.extend_from_slice(&chunk.ok()?);
             if buf.len() > MAX_DETECT_BODY {
@@ -337,7 +337,7 @@ pub(crate) async fn forward(
             path,
         )
         .await?;
-        h::check_encoding(resp.headers())
+        crate::decode::coding(resp.headers()).map(drop)
     };
     if let Err(e) = checked.await {
         release(&mut hold);
@@ -355,10 +355,17 @@ pub(crate) async fn forward(
         .to_ascii_lowercase();
     let ndjson = content_type.starts_with("application/x-ndjson");
     if ndjson && stream && route.generates() {
+        let body = match crate::decode::body(state, resp) {
+            Ok(b) => b,
+            Err(e) => {
+                release(&mut hold);
+                return Err(e);
+            }
+        };
         return Ok(response::stream(
             state,
             route,
-            resp,
+            body,
             ctx,
             hold,
             idle,

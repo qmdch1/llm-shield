@@ -142,6 +142,16 @@ pub(crate) enum UpstreamFailure {
     /// `upstream.max_stream_s` reached.
     #[error("stream exceeded {0:?}")]
     MaxDuration(Duration),
+    /// The compressed body could not be decoded or decodes to too much
+    /// ([`crate::decode`]).
+    #[error("upstream body: {0}")]
+    Decode(crate::decode::DecodeError),
+}
+
+impl From<reqwest::Error> for UpstreamFailure {
+    fn from(e: reqwest::Error) -> Self {
+        Self::Transport(e)
+    }
 }
 
 impl UpstreamFailure {
@@ -163,6 +173,17 @@ impl UpstreamFailure {
                 "server_error",
                 "upstream_timeout",
             ),
+            Self::Decode(crate::decode::DecodeError::TooLarge { .. }) => error_event(
+                "The model server response is too large; the response is incomplete.",
+                "server_error",
+                "upstream_response_too_large",
+            ),
+            Self::Decode(_) => error_event(
+                "The model server sent a compressed stream that could not be decoded; the \
+                 response is incomplete.",
+                "server_error",
+                "upstream_encoding",
+            ),
         }
     }
 }
@@ -176,23 +197,28 @@ pub(crate) type Upstream = Pin<Box<dyn Stream<Item = Result<Bytes, UpstreamFailu
 /// the next chunk. Time the reader spends elsewhere (a client that reads
 /// slowly) is not charged to the upstream, which in that case is held back
 /// by TCP flow control and has data ready when polled again.
-pub(crate) fn watch<S>(
+///
+/// `inner` is the decoded body ([`crate::decode::body`]): the idle timer
+/// measures decoded progress, so compressed chunks that decode to nothing
+/// do not keep a stream alive.
+pub(crate) fn watch<S, E>(
     inner: S,
     idle: Option<Duration>,
     deadline: Option<(tokio::time::Instant, Duration)>,
 ) -> Upstream
 where
-    S: Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
+    S: Stream<Item = Result<Bytes, E>> + Send + 'static,
+    E: Into<UpstreamFailure>,
 {
     Box::pin(Watchdog {
-        inner: Box::pin(inner),
+        inner: Box::pin(inner.map(|r| r.map_err(Into::into))),
         idle: idle.map(|d| (d, Box::pin(tokio::time::sleep(d)), false)),
         deadline: deadline.map(|(at, d)| (Box::pin(tokio::time::sleep_until(at)), d)),
         ended: false,
     })
 }
 
-type RawUpstream = Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>;
+type RawUpstream = Pin<Box<dyn Stream<Item = Result<Bytes, UpstreamFailure>> + Send>>;
 
 struct Watchdog {
     inner: RawUpstream,
@@ -225,7 +251,7 @@ impl Stream for Watchdog {
             }
             Poll::Ready(Some(Err(e))) => {
                 this.ended = true;
-                Poll::Ready(Some(Err(UpstreamFailure::Transport(e))))
+                Poll::Ready(Some(Err(e)))
             }
             Poll::Ready(None) => {
                 this.ended = true;

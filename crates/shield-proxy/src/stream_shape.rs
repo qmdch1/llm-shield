@@ -15,8 +15,8 @@
 
 use std::time::{Duration, Instant};
 
-use rand::rngs::StdRng;
-use rand::{Rng, RngCore, SeedableRng};
+use rand::rngs::{StdRng, SysRng};
+use rand::{Rng, RngExt, SeedableRng};
 use serde_json::{Map, Value};
 use shield_config::{GuardAction, LoopBreakerConfig, StreamConfig};
 use shield_core::{Category, Finding};
@@ -38,7 +38,11 @@ pub(crate) struct EventWriter {
 impl EventWriter {
     pub fn new(padding: bool) -> Self {
         Self {
-            rng: padding.then(StdRng::from_os_rng),
+            // Seeded straight from the OS CSPRNG, as `from_os_rng` did
+            // before rand 0.10 (which panicked on failure too).
+            rng: padding.then(|| {
+                StdRng::try_from_rng(&mut SysRng).expect("OS random number generator failed")
+            }),
         }
     }
 
@@ -459,7 +463,7 @@ mod tests {
 
     #[test]
     fn matches_reference_on_generated_inputs() {
-        use rand::{Rng, SeedableRng};
+        use rand::SeedableRng;
         let mut rng = rand::rngs::StdRng::seed_from_u64(0xD63);
         let letters: Vec<char> = "abcdefghij".chars().collect();
         let symbols: Vec<char> = "-=_*# \t|.+".chars().collect();

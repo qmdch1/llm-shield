@@ -709,7 +709,7 @@ pub async fn start_with(
                 StoreOptions {
                     max_connections: 1,
                     cipher: None,
-                    chain_key: Some(ChainKey::random()),
+                    chain_key: Some(ChainKey::random()?),
                     checkpoint_file: None,
                     clock: opts.clock.clone(),
                 },
@@ -1204,7 +1204,9 @@ fn resolve_chain_key(
         return Ok(KeySource::Ready(ChainKey::derive_from(k)));
     }
     if cfg.url.contains(":memory:") {
-        return Ok(KeySource::Ready(ChainKey::random()));
+        return ChainKey::random()
+            .map(KeySource::Ready)
+            .map_err(|e| OpenError::Unavailable(e.to_string()));
     }
     if let Some(db) = db::sqlite_file_path(&cfg.url) {
         let mut name = db.as_os_str().to_owned();

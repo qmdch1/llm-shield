@@ -15,7 +15,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use ipnet::IpNet;
 use sha2::Sha256;
 use shield_config::{NotifyConfig, NotifyFormat, NotifyTarget};
@@ -1828,6 +1828,12 @@ mod tests {
             hex::encode(m.finalize().into_bytes())
         };
         assert_eq!(sign("secret", 1, b"{}"), format!("v1={expect}"));
+        // Independent of the crate in use (Python `hmac`), so a crate
+        // upgrade cannot change receivers' signatures unnoticed.
+        assert_eq!(
+            expect,
+            "1122767b193110cfec322b6f199b599edbf608ed087f2d27afb0b97d99523908"
+        );
     }
 
     #[test]

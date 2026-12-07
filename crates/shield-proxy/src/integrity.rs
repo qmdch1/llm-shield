@@ -46,7 +46,7 @@ use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
 use rand::seq::{IndexedRandom, SliceRandom};
-use rand::Rng;
+use rand::{Rng, RngExt};
 use serde_json::{json, Value};
 use shield_config::{IntegrityAction, IntegrityProbeConfig, INTEGRITY_MAX_DISCOVERED};
 use shield_core::{Action, Category, EventKind, Finding, Method, SecurityEvent, Severity, Source};
@@ -558,9 +558,9 @@ pub fn sample_prompts<R: Rng + ?Sized>(
     n: usize,
 ) -> Vec<String> {
     let n_op = operator.len().min(n / 2);
-    let mut picked: Vec<&String> = operator.choose_multiple(rng, n_op).collect();
+    let mut picked: Vec<&String> = operator.sample(rng, n_op).collect();
     let n_gen = n.saturating_sub(picked.len()).min(pool.len());
-    picked.extend(pool.choose_multiple(rng, n_gen));
+    picked.extend(pool.sample(rng, n_gen));
     picked.shuffle(rng);
     picked.into_iter().map(|p| vary_prompt(rng, p)).collect()
 }
@@ -641,7 +641,7 @@ pub fn build_body<R: Rng + ?Sized>(
         62..=91 => 1,
         _ => 2,
     };
-    for (q, a) in turns.choose_multiple(rng, n_turns) {
+    for (q, a) in turns.sample(rng, n_turns) {
         messages.push(json!({"role": "user", "content": q}));
         messages.push(json!({"role": "assistant", "content": a}));
     }

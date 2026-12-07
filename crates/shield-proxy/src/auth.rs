@@ -1,7 +1,7 @@
 //! API key authentication: SHA-256 hashes, constant-time comparison.
 
 use axum::http::HeaderMap;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use shield_config::AuthConfig;
 use shield_core::datetime::UtcDateTime;
