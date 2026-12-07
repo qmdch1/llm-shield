@@ -29,7 +29,10 @@
 //!    `auth.required: false`, anonymous requests are the normal traffic
 //!    and meet the authenticated per-IP ceilings (rate and in-flight);
 //!    failed credentials stay on the strict ones.
-//! 4. path/method allowlist (probe events)
+//! 4. path/method allowlist (probe events). With `upstream.flavor:
+//!    ollama | auto`, Ollama's native routes map to the `/v1` endpoint whose
+//!    pipeline inspects them (`crate::ollama`; `auto` is confirmed after
+//!    authentication).
 //! 5. API key / JWT auth
 //! 6. block list (key/user)
 //! 7. per-user (key + user) and per-key rate limits; JWT users each get
@@ -333,10 +336,13 @@ pub async fn handle(State(state): State<AppState>, req: Request) -> Response {
         .cloned()
         .unwrap_or_else(|| Arc::new(BrowserGuard::from_config(state.config())));
     let cors = guard.cors_origin(req.headers());
+    // Ollama's native routes answer errors in Ollama's shape.
+    let native_errors = crate::ollama::native_error_format(state.config(), req.uri().path());
     // An app origin (desktop client) accepted after authentication.
     let mut cors_app = None;
     let mut resp = match handle_inner(&state, request_id, &guard, req, &mut cors_app).await {
         Ok(r) => r,
+        Err(e) if native_errors => crate::ollama::error_response(e),
         Err(e) => e.into_response(),
     };
     let h = resp.headers_mut();
@@ -611,7 +617,8 @@ fn route_not_found(path: &str, allowed: &[String]) -> ApiError {
         .collect();
     let hint = if path.starts_with("/api/") {
         " Ollama clients: use the OpenAI-compatible base URL ending in /v1 \
-         (Ollama's native /api/* routes are not served)."
+         (Ollama's native /api/* routes are served only with upstream.flavor: ollama; \
+         model management routes never)."
     } else if path.starts_with("/v1/responses") {
         " The Responses API is not served: use /v1/chat/completions."
     } else if !path.starts_with("/v1/") {
@@ -845,8 +852,9 @@ async fn handle_inner(
                 .map_err(|rej| (rej, false)),
         };
         let preflight = crate::origin::is_preflight(&method, req.headers())
-            && Endpoint::from_path(&path).is_some()
-            && cfg.inbound.allowed_paths.contains(&path);
+            && ((Endpoint::from_path(&path).is_some()
+                && cfg.inbound.allowed_paths.contains(&path))
+                || crate::ollama::route(cfg, &path).is_some());
         let app_origin = guard.app_origin(req.headers());
         let cors = match (verdict, app_origin) {
             (Ok(origin), _) => origin,
@@ -935,8 +943,13 @@ async fn handle_inner(
         return Err(ApiError::rate_limited(1));
     };
 
-    // 4. Path / method allowlist.
-    let endpoint = Endpoint::from_path(&path).filter(|_| cfg.inbound.allowed_paths.contains(&path));
+    // 4. Path / method allowlist. Ollama's native routes
+    // (`upstream.flavor: ollama | auto`) map to the `/v1` endpoint whose
+    // pipeline inspects them (`crate::ollama`).
+    let native = crate::ollama::route(cfg, &path);
+    let endpoint = Endpoint::from_path(&path)
+        .filter(|_| cfg.inbound.allowed_paths.contains(&path))
+        .or_else(|| native.map(crate::ollama::Route::endpoint));
     let Some(endpoint) = endpoint else {
         match crate::probe::classify(&path) {
             crate::probe::ProbeClass::Probe => {
@@ -973,7 +986,8 @@ async fn handle_inner(
         }
         return Err(route_not_found(&path, &cfg.inbound.allowed_paths));
     };
-    if method != endpoint.method() {
+    let route_method = native.map_or_else(|| endpoint.method(), crate::ollama::Route::method);
+    if method != route_method {
         cx.transport_event(
             Category::ProtocolViolation,
             RULE_METHOD_NOT_ALLOWED,
@@ -983,7 +997,7 @@ async fn handle_inner(
         )
         .await;
         // RFC 9110 15.5.6: a 405 carries the methods the target accepts.
-        let allow = match (endpoint.method() == Method::GET, guard.enabled()) {
+        let allow = match (route_method == Method::GET, guard.enabled()) {
             (true, false) => "GET",
             (true, true) => "GET, OPTIONS",
             (false, false) => "POST",
@@ -1183,6 +1197,19 @@ async fn handle_inner(
         })
     };
 
+    // Ollama native routes: `auto` is confirmed only now (authenticated),
+    // discovery routes are answered like `/v1/models`.
+    if let Some(r) = native {
+        if !crate::ollama::served(state).await {
+            return Err(route_not_found(&path, &cfg.inbound.allowed_paths));
+        }
+        if r.is_meta() {
+            let _permit = global_permit(state)?;
+            let _guard = register(None);
+            return crate::ollama::forward_meta(state, request_id, r, req, key.as_ref()).await;
+        }
+    }
+
     if endpoint == Endpoint::Models {
         let _permit = global_permit(state)?;
         let _guard = register(None);
@@ -1295,7 +1322,11 @@ async fn handle_inner(
         return Err(crate::media::body_too_large(&cfg.inbound, false));
     }
     let limits = Limits::for_key(&cfg.inbound, key.as_ref());
-    let mut prepared = match prepare_with(endpoint, parsed, &cfg.inbound, limits) {
+    let prepared = match native {
+        Some(r) => crate::ollama::prepare(r, parsed, &cfg.inbound, limits),
+        None => prepare_with(endpoint, parsed, &cfg.inbound, limits),
+    };
+    let mut prepared = match prepared {
         Ok(p) => p,
         Err(rej) => {
             let severity = if rej.strike {
@@ -1348,7 +1379,12 @@ async fn handle_inner(
         .await;
     }
     if let (Some(k), Some(m)) = (&key, &prepared.model) {
-        if !k.allows_model(m) {
+        // Ollama: `m` and `m:latest` are the same model.
+        let allowed = match native {
+            Some(_) => crate::ollama::allows_model(k, m),
+            None => k.allows_model(m),
+        };
+        if !allowed {
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
                 "invalid_request_error",
@@ -1706,6 +1742,7 @@ async fn handle_inner(
         .body_bytes(&bytes)
         .map_err(|_| ApiError::internal())?;
     drop(prepared.body);
+    drop(prepared.native.take());
     let mut rctx = ictx.clone();
     // The response side follows the global mode, not the inbound action.
     rctx.shadow = response_shadow;
@@ -1722,6 +1759,16 @@ async fn handle_inner(
         rctx.system_prompt = Some(system_text.into());
     }
     let guard = register(prepared.model.clone());
+    if let Some(r) = native {
+        let hold = crate::ollama::Hold {
+            guard,
+            permit,
+            inflight,
+            reservation,
+            input_tokens: prepared.input_tokens,
+        };
+        return crate::ollama::forward(state, r, body, prepared.stream, rctx, hold).await;
+    }
     forward_generation(
         state,
         endpoint,
@@ -1926,7 +1973,7 @@ fn signed_user(state: &AppState, headers: &HeaderMap, source: &Source) -> Option
     }
 }
 
-fn upstream_request(
+pub(crate) fn upstream_request(
     state: &AppState,
     method: Method,
     path: &str,
@@ -1950,7 +1997,7 @@ fn upstream_request(
     rb
 }
 
-fn map_send_error(e: &reqwest::Error) -> ApiError {
+pub(crate) fn map_send_error(e: &reqwest::Error) -> ApiError {
     tracing::warn!(error = %e, "upstream request failed");
     if e.is_timeout() {
         upstream_timeout()
@@ -1970,12 +2017,12 @@ fn upstream_timeout() -> ApiError {
 }
 
 /// `Some(d)` for a positive number of seconds (`0` = off).
-fn secs(s: u64) -> Option<Duration> {
+pub(crate) fn secs(s: u64) -> Option<Duration> {
     (s > 0).then(|| Duration::from_secs(s))
 }
 
 /// Sends `rb`, waiting for the response headers until `deadline`.
-async fn send_until(
+pub(crate) async fn send_until(
     rb: reqwest::RequestBuilder,
     deadline: Option<tokio::time::Instant>,
 ) -> Result<reqwest::Response, ApiError> {
@@ -1995,7 +2042,7 @@ async fn send_until(
 /// Refuses a response body with a content coding: the upstream client is
 /// built without decompression, so a compressed JSON body would fail to
 /// parse and a compressed stream would yield no events at all.
-fn check_encoding(headers: &reqwest::header::HeaderMap) -> Result<(), ApiError> {
+pub(crate) fn check_encoding(headers: &reqwest::header::HeaderMap) -> Result<(), ApiError> {
     for v in headers.get_all(reqwest::header::CONTENT_ENCODING) {
         let v = v.to_str().unwrap_or("?");
         if v.split(',')
@@ -2024,9 +2071,9 @@ fn check_encoding(headers: &reqwest::header::HeaderMap) -> Result<(), ApiError> 
 
 /// A buffered upstream body and its share of the response memory budget
 /// (released when this is dropped).
-struct BufferedBody {
-    bytes: Bytes,
-    budget: Option<tokio::sync::OwnedSemaphorePermit>,
+pub(crate) struct BufferedBody {
+    pub bytes: Bytes,
+    pub budget: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 /// Budget units are KiB (permits are `u32` per acquisition).
@@ -2082,7 +2129,7 @@ fn too_large() -> ApiError {
 /// Reads a non-streaming upstream body of at most `limit` bytes (and at
 /// most the whole response budget), charging it to the budget as it
 /// arrives. `deadline` bounds the whole read, `idle` each wait for data.
-async fn read_limited(
+pub(crate) async fn read_limited(
     state: &AppState,
     resp: reqwest::Response,
     limit: usize,
@@ -2146,13 +2193,13 @@ async fn read_limited(
 }
 
 /// A JSON response; the value is released once serialized.
-fn json_response(status: StatusCode, v: Value) -> Response {
+pub(crate) fn json_response(status: StatusCode, v: Value) -> Response {
     let body = v.to_string();
     drop(v);
     json_bytes_response(status, body.into_bytes())
 }
 
-fn json_bytes_response(status: StatusCode, body: Vec<u8>) -> Response {
+pub(crate) fn json_bytes_response(status: StatusCode, body: Vec<u8>) -> Response {
     (
         status,
         [(
@@ -2252,7 +2299,7 @@ fn upstream_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
 /// error type and code, and the upstream message only where it is useful
 /// and safe ([`crate::response::upstream_message_for_client`]). The status
 /// and a short, log-safe excerpt of the body are logged (rate-limited).
-async fn upstream_error(
+pub(crate) async fn upstream_error(
     state: &AppState,
     ctx: &InspectCtx,
     path: &str,
@@ -2444,7 +2491,7 @@ const RULE_REQUEST_ID_MISMATCH: &str = "upstream_request_id_mismatch";
 /// gateway between Shield and the model server that sets its own
 /// `x-request-id`, is logged and reported as a `system.degraded` event at
 /// most once per minute, and the response is used.
-async fn verify_request_id(
+pub(crate) async fn verify_request_id(
     state: &AppState,
     headers: &HeaderMap,
     status: reqwest::StatusCode,

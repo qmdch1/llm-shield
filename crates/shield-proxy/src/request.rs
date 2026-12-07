@@ -12,7 +12,9 @@
 //!
 //! Image and audio content parts (`image_url`, `input_audio`) follow
 //! `inbound.media` (see `crate::media`): they are validated and counted in
-//! [`Prepared`], never inspected as text.
+//! [`Prepared`], never inspected as text. Ollama's native routes are
+//! translated into this representation by `crate::ollama` and carry their
+//! native body in [`Prepared`] for forwarding.
 
 use std::cell::{Cell, RefCell};
 use std::ops::Deref;
@@ -247,7 +249,7 @@ const MAX_MODALITIES: usize = 8;
 /// Longest accepted `prompt_cache_key` / `safety_identifier`, in chars.
 const MAX_ID_FIELD_LEN: usize = 256;
 /// Most distinct stripped field names reported per request.
-const MAX_STRIPPED_NAMES: usize = 16;
+pub(crate) const MAX_STRIPPED_NAMES: usize = 16;
 /// Output tokens reserved against the token quota for a generation request
 /// without `max_tokens` (Shield no longer inserts one); the reservation is
 /// settled with the upstream usage afterwards.
@@ -376,6 +378,9 @@ pub struct Prepared {
     added: Vec<String>,
     /// Image / audio items of the request (validated, not inspected).
     pub(crate) media: crate::media::MediaSummary,
+    /// The native body of an Ollama route: `body` is then its translation
+    /// (inspected, never forwarded) and this is what is forwarded.
+    pub(crate) native: Option<crate::ollama::NativeRequest>,
 }
 
 impl Prepared {
@@ -396,6 +401,9 @@ impl Prepared {
     /// added fields) when the body is otherwise unchanged, else `body`
     /// re-serialized.
     pub fn body_bytes(&self, original: &bytes::Bytes) -> serde_json::Result<bytes::Bytes> {
+        if let Some(n) = &self.native {
+            return n.body_bytes(original, &self.body);
+        }
         if self.modified {
             return serde_json::to_vec(&self.body).map(bytes::Bytes::from);
         }
@@ -488,7 +496,7 @@ pub(crate) fn reject(
     }
 }
 
-fn protocol(rule_id: &'static str, msg: impl Into<String>) -> Rejection {
+pub(crate) fn protocol(rule_id: &'static str, msg: impl Into<String>) -> Rejection {
     reject("invalid_request", rule_id, Category::ProtocolViolation, msg)
 }
 
@@ -727,13 +735,14 @@ pub fn prepare_with(
         modified,
         added,
         media: policy.media_seen.take(),
+        native: None,
     })
 }
 
 /// 400 for a server-owned field under `server_owned_action: reject`. A
 /// parameter-policy finding, never a block-list strike: SDKs and UIs send
 /// backend knobs (`chat_template_kwargs`, `priority`...) without malice.
-fn server_owned_rejection(field: &str) -> Rejection {
+pub(crate) fn server_owned_rejection(field: &str) -> Rejection {
     reject(
         "parameter_not_allowed",
         "server_owned_field",
@@ -1097,7 +1106,11 @@ impl std::io::Write for SizeLimit {
 
 /// Fails when the JSON serialization of `v` exceeds
 /// `inbound.params.max_schema_bytes` (counted without allocating).
-fn check_schema_size(v: &Value, cfg: &InboundConfig, what: &str) -> Result<(), Rejection> {
+pub(crate) fn check_schema_size(
+    v: &Value,
+    cfg: &InboundConfig,
+    what: &str,
+) -> Result<(), Rejection> {
     let max = cfg.params.max_schema_bytes;
     let mut w = SizeLimit { left: max };
     if serde_json::to_writer(&mut w, v).is_err() {
@@ -1828,7 +1841,7 @@ fn response_format(v: &mut Value, cfg: &Policy<'_>, out: &mut String) -> Result<
 }
 
 /// A short opaque token: `[A-Za-z0-9_.-]{1,64}`.
-fn is_token(s: &str) -> bool {
+pub(crate) fn is_token(s: &str) -> bool {
     (1..=MAX_TOKEN_VALUE_LEN).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))

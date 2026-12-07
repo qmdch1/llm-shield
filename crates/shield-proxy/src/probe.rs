@@ -13,6 +13,10 @@
 //! coding agents configured with an Ollama / TGI / llama.cpp provider poll
 //! them all day. They are a plain `path_not_allowed` 404 with no strike, so
 //! a misconfigured front-end never gets its (shared) address blocked.
+//!
+//! With `upstream.flavor: ollama | auto`, Ollama's native inference and
+//! discovery routes are served (`crate::ollama`) and never reach this
+//! classification; its management routes stay probes whatever the flavor.
 
 /// Read-only discovery / health / native inference endpoints of common
 /// local LLM servers: `path_not_allowed`, never a strike.
@@ -162,6 +166,23 @@ fn has_traversal(lower: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every Ollama management route is a probe (also with
+    /// `upstream.flavor: ollama`, which serves only inference / discovery).
+    #[test]
+    fn ollama_management_routes_are_probes() {
+        for p in [
+            "/api/pull",
+            "/api/push",
+            "/api/delete",
+            "/api/create",
+            "/api/copy",
+            "/api/blobs/sha256:1",
+            "/api/blobs",
+        ] {
+            assert!(is_admin_probe(p), "{p}");
+        }
+    }
 
     #[test]
     fn probes() {

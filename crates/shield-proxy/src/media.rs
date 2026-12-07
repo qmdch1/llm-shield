@@ -9,6 +9,7 @@
 //!   string (no allocation) and the first decoded bytes must carry the
 //!   magic number of the declared type (D25);
 //! * `input_audio` (`{data, format}`), base64 `wav` / `mp3`, same checks;
+//! * Ollama `images` (raw base64): PNG / JPEG / GIF / WebP by magic number;
 //! * remote image URLs only over `https`, to an exact host of
 //!   `inbound.media.allowed_url_hosts` on the default port (the model server
 //!   fetches them: an open URL would be server-side request forgery from
@@ -307,6 +308,29 @@ pub(crate) fn check_input_audio(
     if sniff_audio(&h) != Some(format.as_str()) {
         return Err(invalid(format!(
             "input_audio: the data is not {format} audio."
+        )));
+    }
+    count(sum, Some(len));
+    Ok(())
+}
+
+/// An Ollama `images[]` entry: raw base64 of a PNG / JPEG / GIF / WebP.
+pub(crate) fn check_raw_image(
+    b64: &str,
+    cfg: &MediaConfig,
+    sum: &mut MediaSummary,
+    what: &str,
+) -> Result<(), Rejection> {
+    if !cfg.enabled() {
+        return Err(invalid(format!(
+            "{what}: images are not accepted by this gateway (inbound.media.max_items is 0)."
+        )));
+    }
+    check_caps(cfg, sum, Some((b64.len() as u64 * 3) / 4))?;
+    let (len, h) = decode_checked(b64, what)?;
+    if sniff_image(&h).is_none() {
+        return Err(invalid(format!(
+            "{what}: not a PNG, JPEG, GIF or WebP image (send raw base64 image data)."
         )));
     }
     count(sum, Some(len));
@@ -629,13 +653,16 @@ mod tests {
     }
 
     #[test]
-    fn audio() {
+    fn audio_and_raw_images() {
         let mut sum = MediaSummary::default();
         let wav = b64(b"RIFF\x24\0\0\0WAVEfmt ");
         check_input_audio(&wav, "wav", &cfg(), &mut sum).unwrap();
         assert!(check_input_audio(&wav, "mp3", &cfg(), &mut sum).is_err());
         assert!(check_input_audio(&wav, "flac", &cfg(), &mut sum).is_err());
-        assert_eq!(sum.items, 1);
+        check_raw_image(&b64(PNG), &cfg(), &mut sum, "images[0]").unwrap();
+        assert!(check_raw_image(&b64(b"hello world!!"), &cfg(), &mut sum, "images[0]").is_err());
+        assert!(check_raw_image("data:image/png;base64,AAAA", &cfg(), &mut sum, "x").is_err());
+        assert_eq!(sum.items, 2);
     }
 
     #[tokio::test(start_paused = true)]
