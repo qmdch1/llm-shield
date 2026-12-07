@@ -23,14 +23,18 @@
 //!
 //! # Commands
 //!
-//! `nft` is spawned directly with an argument vector (never a shell). Every
-//! token is a fixed keyword, a name validated by [`NftTarget::parse`]
-//! (`[A-Za-z_][A-Za-z0-9_]{0,63}`), or an address / number formatted by
-//! Rust. An upsert is the transaction
+//! Commands are built as token lists ([`NftTarget::batch_args`],
+//! [`NftTarget::resync_args`]). Every token is a fixed keyword, a name
+//! validated by [`NftTarget::parse`] (`[A-Za-z_][A-Za-z0-9_]{0,63}`), or an
+//! address / number formatted by Rust. [`CommandRunner`] spawns `nft -f -`
+//! directly (never a shell) and writes the commands to its stdin, one per
+//! line ([`nft_script`], which refuses any token outside that alphabet), so
+//! a large batch never hits the argument-length limit and one invocation is
+//! one atomic transaction. An upsert is the transaction
 //!
 //! ```text
-//! add element inet shield shield_block { 192.0.2.7 } ;
-//! delete element inet shield shield_block { 192.0.2.7 } ;
+//! add element inet shield shield_block { 192.0.2.7 }
+//! delete element inet shield shield_block { 192.0.2.7 }
 //! add element inet shield shield_block { 192.0.2.7 timeout 600s }
 //! ```
 //!
@@ -40,6 +44,14 @@
 //! pair alone. Many operations are coalesced into one invocation. Timed
 //! blocks get an element timeout so the kernel expires them even if Shield
 //! dies; indefinite blocks get none.
+//!
+//! The add/delete pair matters on real nftables: `add` of an element that
+//! exists succeeds without touching its timeout (kernels before 6.x cannot
+//! update a timeout in place), `delete` of a missing element fails the
+//! whole transaction (`ENOENT`), and nft >= 1.0.3 checks interval-set
+//! deletions against the elements known so far in the same batch. The
+//! real-nftables tests (`tests/kernel_real.rs`, `SHIELD_REAL_NFT=1`) cover
+//! these cases, IPv6 interval elements, expiry and the packet drop itself.
 //!
 //! # Flow control
 //!
@@ -451,15 +463,48 @@ impl fmt::Display for NftError {
 }
 
 impl NftError {
+    fn text(&self) -> Option<String> {
+        match self {
+            NftError::Spawn(s) | NftError::Failed { stderr: s, .. } => Some(s.to_ascii_lowercase()),
+            NftError::Timeout => None,
+        }
+    }
+
     /// The failure looks like a missing capability (EPERM).
     pub fn is_permission(&self) -> bool {
-        let s = match self {
-            NftError::Spawn(s) => s,
-            NftError::Failed { stderr, .. } => stderr,
-            NftError::Timeout => return false,
-        };
-        let s = s.to_ascii_lowercase();
-        s.contains("operation not permitted") || s.contains("permission denied")
+        self.text().is_some_and(|s| {
+            s.contains("operation not permitted") || s.contains("permission denied")
+        })
+    }
+
+    /// The table or set does not exist (`ENOENT`, e.g. after a firewall
+    /// reload that deleted the table, or the ruleset was never loaded).
+    pub fn is_missing(&self) -> bool {
+        matches!(self, NftError::Failed { .. })
+            && self
+                .text()
+                .is_some_and(|s| s.contains("no such file or directory"))
+    }
+
+    /// No netlink socket (`EAFNOSUPPORT`): a systemd unit whose
+    /// `RestrictAddressFamilies=` lacks `AF_NETLINK`.
+    pub fn is_netlink_blocked(&self) -> bool {
+        self.text()
+            .is_some_and(|s| s.contains("address family not supported"))
+    }
+
+    /// Operator hint for a log line (empty when there is none).
+    pub fn hint(&self) -> &'static str {
+        if self.is_permission() {
+            " (Shield needs CAP_NET_ADMIN, see deploy/kernel-drop/README.md)"
+        } else if self.is_netlink_blocked() {
+            " (allow AF_NETLINK in RestrictAddressFamilies=, see deploy/kernel-drop/README.md)"
+        } else if self.is_missing() {
+            " (table or set missing: load deploy/kernel-drop/shield-block.nft and keep it in the \
+             firewall's persistent configuration)"
+        } else {
+            ""
+        }
     }
 }
 
@@ -470,8 +515,51 @@ pub trait NftRunner: Send + Sync {
     async fn run(&self, args: Vec<String>) -> Result<(), NftError>;
 }
 
-/// Runs the `nft` program directly (no shell), with an empty environment,
-/// stdin/stdout closed and a timeout after which the child is killed.
+/// A token may reach nft: the characters of keywords, validated names,
+/// addresses, prefixes and timeouts, and `{ } ,`. Anything else (spaces,
+/// newlines, `;`, `#` comments, quotes, `$`) is refused, so a token can
+/// never start another command or comment out the rest of a line.
+fn safe_token(t: &str) -> bool {
+    !t.is_empty()
+        && t.bytes().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, b'_' | b':' | b'.' | b'/' | b'{' | b'}' | b',')
+        })
+}
+
+/// The `nft -f -` input of a token list: tokens separated by spaces, a
+/// newline for every `;` token (one command per line, so an nft error
+/// names the failing command's line). Fails on a token outside the
+/// alphabet of [`safe_token`].
+pub fn nft_script(args: &[String]) -> Result<String, NftError> {
+    let mut s = String::with_capacity(args.iter().map(|a| a.len() + 1).sum::<usize>() + 1);
+    let mut at_line_start = true;
+    for a in args {
+        if a == ";" {
+            if !at_line_start {
+                s.push('\n');
+                at_line_start = true;
+            }
+            continue;
+        }
+        if !safe_token(a) {
+            return Err(NftError::Spawn(format!("refusing unsafe nft token {a:?}")));
+        }
+        if !at_line_start {
+            s.push(' ');
+        }
+        s.push_str(a);
+        at_line_start = false;
+    }
+    if !at_line_start {
+        s.push('\n');
+    }
+    Ok(s)
+}
+
+/// Runs `nft -f -` directly (no shell) with an empty environment
+/// (`LC_ALL=C`, so errors are in English), the commands on stdin
+/// ([`nft_script`]), stdout closed and a timeout after which the child is
+/// killed. One invocation is one nft transaction.
 #[derive(Debug, Clone)]
 pub struct CommandRunner {
     program: PathBuf,
@@ -516,17 +604,33 @@ impl CommandRunner {
 #[async_trait]
 impl NftRunner for CommandRunner {
     async fn run(&self, args: Vec<String>) -> Result<(), NftError> {
-        let child = tokio::process::Command::new(&self.program)
-            .args(&args)
+        use tokio::io::AsyncWriteExt;
+
+        let script = nft_script(&args)?;
+        let mut child = tokio::process::Command::new(&self.program)
+            .args(["-f", "-"])
             .env_clear()
             .env("LC_ALL", "C")
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| NftError::Spawn(format!("{}: {e}", self.program.display())))?;
-        let out = tokio::time::timeout(self.timeout, child.wait_with_output())
+        let stdin = child.stdin.take();
+        // Written concurrently with the wait, so neither side can block the
+        // other; the pipe is closed (EOF) when `feed` ends. A write error
+        // (nft exited early) shows up in the exit status and stderr.
+        let feed = async move {
+            if let Some(mut stdin) = stdin {
+                let _ = stdin.write_all(script.as_bytes()).await;
+            }
+        };
+        let run = async move {
+            let ((), out) = tokio::join!(feed, child.wait_with_output());
+            out
+        };
+        let out = tokio::time::timeout(self.timeout, run)
             .await
             .map_err(|_| NftError::Timeout)?
             .map_err(|e| NftError::Spawn(e.to_string()))?;
@@ -993,11 +1097,7 @@ impl Worker {
         }
         self.last_log = Some(now);
         let suppressed = std::mem::take(&mut self.suppressed_logs);
-        let hint = if e.is_permission() {
-            " (Shield needs CAP_NET_ADMIN, see deploy/kernel-drop/README.md)"
-        } else {
-            ""
-        };
+        let hint = e.hint();
         tracing::error!(
             target: "shield::block",
             error = %e,
@@ -1025,10 +1125,11 @@ fn failure_event(target: &NftTarget, e: &NftError) -> SecurityEvent {
     .with_severity(Severity::High)
     .with_findings(vec![finding])
     .with_reason(format!(
-        "auto_block.kernel_drop: nft failed for table {} {} ({e}); Shield still blocks these \
+        "auto_block.kernel_drop: nft failed for table {} {} ({e}){}; Shield still blocks these \
          clients itself, but their packets are not dropped in the kernel",
         target.family.as_str(),
-        target.table
+        target.table,
+        e.hint()
     ))
 }
 
@@ -1085,6 +1186,60 @@ mod tests {
             Some(true)
         );
         assert_eq!(cap_eff_has_net_admin("Name: x\n"), None);
+    }
+
+    fn toks(s: &str) -> Vec<String> {
+        s.split(' ').map(String::from).collect()
+    }
+
+    #[test]
+    fn scripts_have_one_command_per_line() {
+        assert_eq!(
+            nft_script(&toks(
+                "flush set inet t s ; add element inet t s { 192.0.2.1 timeout 5s , 192.0.2.2 }"
+            ))
+            .unwrap(),
+            "flush set inet t s\nadd element inet t s { 192.0.2.1 timeout 5s , 192.0.2.2 }\n"
+        );
+        assert_eq!(nft_script(&[]).unwrap(), "");
+        // Leading / doubled separators never produce empty commands.
+        assert_eq!(
+            nft_script(&toks("; list ruleset ; ;")).unwrap(),
+            "list ruleset\n"
+        );
+        assert_eq!(
+            nft_script(&toks("add element ip6 t s6 { 2001:db8:0:2::/64 }")).unwrap(),
+            "add element ip6 t s6 { 2001:db8:0:2::/64 }\n"
+        );
+        for bad in [
+            "a b", "a\nb", "a;b", "#", "-x", "a\"", "a'", "$x", "a\\", "\t", "ä", "",
+        ] {
+            assert!(
+                nft_script(&["list".into(), bad.into()]).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn error_hints() {
+        let failed = |s: &str| NftError::Failed {
+            status: Some(1),
+            stderr: s.into(),
+        };
+        let eperm = failed("netlink: Error: cache initialization failed: Operation not permitted");
+        assert!(eperm.is_permission() && eperm.hint().contains("CAP_NET_ADMIN"));
+        let enoent =
+            failed("/dev/stdin:1:1-40: Error: Could not process rule: No such file or directory");
+        assert!(enoent.is_missing() && !enoent.is_permission());
+        assert!(enoent.hint().contains("shield-block.nft"));
+        let afnosupport = failed("Error: socket(): Address family not supported by protocol");
+        assert!(afnosupport.is_netlink_blocked() && afnosupport.hint().contains("AF_NETLINK"));
+        // A missing nft binary is not a missing table.
+        let spawn = NftError::Spawn("/usr/sbin/nft: No such file or directory (os error 2)".into());
+        assert!(!spawn.is_missing());
+        assert_eq!(NftError::Timeout.hint(), "");
+        assert_eq!(failed("Error: syntax error").hint(), "");
     }
 
     #[test]

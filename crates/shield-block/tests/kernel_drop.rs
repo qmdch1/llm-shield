@@ -935,38 +935,84 @@ mod command_runner {
         p
     }
 
+    /// `nft -f -` with the commands on stdin, one per line; the argument
+    /// vector is fixed, so a large batch never hits the argv limit.
     #[tokio::test]
-    async fn arguments_are_passed_verbatim_without_a_shell() {
+    async fn commands_are_written_to_stdin_one_per_line() {
         let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("argv");
+        let argv = dir.path().join("argv");
+        let input = dir.path().join("stdin");
         let prog = script(
             dir.path(),
             "nft",
-            &format!("printf '%s\\n' \"$@\" > '{}'", out.display()),
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'; /bin/cat > '{}'",
+                argv.display(),
+                input.display()
+            ),
         );
-        let args: Vec<String> = [
-            "add",
-            "element",
-            "inet",
-            "t",
-            "s",
-            "{",
-            "192.0.2.1",
-            "}",
-            ";",
+        let t = NftTarget::parse("shield_block").unwrap();
+        let v4 = t.element("192.0.2.7".parse().unwrap(), 64).unwrap();
+        let v6 = t.element("2001:db8:1:2::9".parse().unwrap(), 64).unwrap();
+        let args = t.batch_args(&[
+            Op::Add {
+                element: v4,
+                timeout: Some(Duration::from_secs(600)),
+            },
+            Op::Remove { element: v6 },
+        ]);
+        CommandRunner::new(&prog).run(args).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&argv).unwrap(), "-f\n-\n");
+        assert_eq!(
+            std::fs::read_to_string(&input).unwrap(),
+            "add element inet shield shield_block { 192.0.2.7 }\n\
+             delete element inet shield shield_block { 192.0.2.7 }\n\
+             add element inet shield shield_block { 192.0.2.7 timeout 600s }\n\
+             add element inet shield shield_block6 { 2001:db8:1:2::/64 }\n\
+             delete element inet shield shield_block6 { 2001:db8:1:2::/64 }\n"
+        );
+
+        // A re-sync of 20k elements (far beyond what fits comfortably on a
+        // command line) goes through stdin in bounded invocations.
+        let many: Vec<_> = (0..20_000u32)
+            .map(|i| (Element::V4(std::net::Ipv4Addr::from(0x0a00_0000 + i)), None))
+            .collect();
+        for args in t.resync_args(&many) {
+            CommandRunner::new(&prog).run(args).await.unwrap();
+        }
+        let last = std::fs::read_to_string(&input).unwrap();
+        assert!(last.starts_with("add element inet shield shield_block { "));
+        assert!(
+            last.ends_with("10.0.78.31 }\n"),
+            "{}",
+            &last[last.len() - 40..]
+        );
+    }
+
+    /// Tokens outside the nft alphabet never reach the program (no second
+    /// command via a newline or `;`, no `#` comment, no shell syntax).
+    #[tokio::test]
+    async fn unsafe_tokens_are_refused_before_spawning() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join("ran");
+        let prog = script(dir.path(), "nft", &format!(": > '{}'", ran.display()));
+        for bad in [
             "$(id)",
             "*",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect();
-        CommandRunner::new(&prog).run(args.clone()).await.unwrap();
-        let got: Vec<String> = std::fs::read_to_string(&out)
-            .unwrap()
-            .lines()
-            .map(String::from)
-            .collect();
-        assert_eq!(got, args);
+            "a b",
+            "x\nflush ruleset",
+            "x;y",
+            "#",
+            "'",
+            "\"",
+            "-f",
+            "",
+        ] {
+            let args = vec!["list".to_string(), "set".to_string(), bad.to_string()];
+            let err = CommandRunner::new(&prog).run(args).await.unwrap_err();
+            assert!(matches!(err, NftError::Spawn(_)), "{bad:?}: {err}");
+        }
+        assert!(!ran.exists(), "nft must not run with an unsafe token");
     }
 
     #[tokio::test]
