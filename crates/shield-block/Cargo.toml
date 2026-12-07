@@ -21,3 +21,5 @@ tokio = { workspace = true, features = ["process"] }
 [dev-dependencies]
 tempfile = "3.10"
 serde_yaml.workspace = true
+# tests/kernel_real.rs parses `nft -j` listings (already in the tree).
+serde_json.workspace = true

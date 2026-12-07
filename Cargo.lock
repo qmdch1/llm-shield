@@ -2360,6 +2360,7 @@ dependencies = [
  "async-trait",
  "ipnet",
  "serde",
+ "serde_json",
  "serde_norway",
  "shield-config",
  "shield-core",

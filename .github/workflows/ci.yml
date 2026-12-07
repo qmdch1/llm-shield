@@ -75,6 +75,45 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo check --workspace --all-targets --locked
 
+  # auto_block.kernel_drop against real nftables (crates/shield-block/tests/kernel_real.rs,
+  # ignored unless SHIELD_REAL_NFT=1). cargo builds as the runner user and runs the test
+  # binary as root through the target runner (`sudo -E`); every test creates its own
+  # network namespaces (`ip netns`), so the runner's own firewall is never touched.
+  # Reproduce on a Linux host: SHIELD_REAL_NFT=1 cargo test -p shield-block --test kernel_real -- --ignored
+  kernel-drop-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install nftables, iproute2, ping
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nftables iproute2 iputils-ping
+      - name: Versions
+        run: |
+          uname -a
+          sudo nft --version
+          ip -V
+          command -v python3 || echo "no python3: the TCP checks will be skipped"
+      - name: Build the real-nftables tests
+        run: cargo test -p shield-block --test kernel_real --locked --no-run
+      - name: Run the real-nftables tests (as root, in private network namespaces)
+        env:
+          SHIELD_REAL_NFT: "1"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+        run: cargo test -p shield-block --test kernel_real --locked -- --ignored --nocapture --test-threads=1
+      - name: Diagnostics
+        if: failure()
+        run: |
+          sudo ip netns list || true
+          lsmod | grep -E '^nf_tables|^nfnetlink' || true
+          sudo dmesg | tail -n 50 || true
+
   # The installer and the container image are release artifacts: break them here, not at tag time.
   shell-lint:
     runs-on: ubuntu-latest
