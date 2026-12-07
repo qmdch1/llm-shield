@@ -22,7 +22,7 @@ auto_block:
 - IPv6 clients are blocked per `/64` (Shield's aggregation prefix), so the IPv6 set holds `/64` networks. An IPv6 `/64` that contains a `never_block_ip` / `trusted_proxies` address is never dropped.
 - Timeouts are capped at 23 days (older kernels reject longer ones); a longer timed block keeps being enforced by Shield itself after that.
 - Release, revocation and expiry remove the element. Timed elements also expire on their own in the kernel, so a crashed or stopped Shield never leaves a timed block behind.
-- On every start Shield flushes both sets and re-adds the blocks it has persisted, so the kernel always matches Shield's block list.
+- On every start Shield flushes both sets and re-adds the blocks it has persisted, so the kernel always matches Shield's block list. Whether a block qualified is stored with it (`active_blocks.kernel_drop`, schema v3), so automatic IP blocks that qualified keep their kernel drop after a restart (blocks stored by an older version: manual ones keep it, automatic ones do not).
 - Unauthenticated-IP blocks normally only affect requests without a key; in the kernel they drop the whole address. With the default `after_level: 3` only clients that kept attacking after two expired blocks get there. Do not lower `after_level` when many legitimate users share one public address (put that address in `never_block_ip`).
 
 ## Set names
@@ -47,7 +47,7 @@ With family `ip` only `<set>` is used, with `ip6` only `<set>6`.
 
    Make it persistent (e.g. include it from `/etc/nftables.conf` and `systemctl enable nftables`). Interval sets with timeouts need a reasonably recent kernel (5.x or later recommended).
 
-2. Give Shield `CAP_NET_ADMIN`. Shield runs `nft` (looked up in `/usr/sbin`, `/sbin`, `/usr/bin`, `/bin`, then `$PATH`) as the service user; `nft` needs `CAP_NET_ADMIN` and a netlink socket. In [deploy/systemd/shield.service](../systemd/shield.service) uncomment the three `kernel_drop` lines:
+2. Give Shield `CAP_NET_ADMIN`. Shield runs `nft -f -` (commands on stdin, never through a shell; looked up in `/usr/sbin`, `/sbin`, `/usr/bin`, `/bin`, then `$PATH`) as the service user; `nft` needs `CAP_NET_ADMIN` and a netlink socket. In [deploy/systemd/shield.service](../systemd/shield.service) uncomment the three `kernel_drop` lines:
 
    ```ini
    CapabilityBoundingSet=CAP_NET_ADMIN
@@ -76,7 +76,17 @@ Removing an element by hand does not release the block in Shield; release it thr
 
 ## Failures
 
-If `nft` is missing, lacks the capability, times out (5 s) or a set does not exist, Shield keeps blocking at the HTTP layer, logs the error (at most once a minute) and raises one `system.degraded` event per failure streak (delivered to the alert targets). Changes are applied by one background task with a bounded queue; under a flood excess changes are dropped and counted, and a full re-sync follows.
+If `nft` is missing, lacks the capability, times out (5 s) or a set does not exist, Shield keeps blocking at the HTTP layer, logs the error with a hint (at most once a minute: `CAP_NET_ADMIN` missing, `AF_NETLINK` not in `RestrictAddressFamilies=`, table or set missing: load `shield-block.nft`) and raises one `system.degraded` event per failure streak (delivered to the alert targets). Changes are applied by one background task with a bounded queue; under a flood excess changes are dropped and counted, and a full re-sync follows.
+
+## Tests
+
+The commands run against real nftables in private network namespaces (set creation, IPv4/IPv6 elements with timeouts, upserts, removal, large re-syncs, deleted table, missing `CAP_NET_ADMIN`, restore after restart, dropped packets). Linux only, needs `nft`, `ip`, `ping` and util-linux:
+
+```sh
+SHIELD_REAL_NFT=1 cargo test -p shield-block --test kernel_real -- --ignored --nocapture --test-threads=1
+```
+
+CI runs them as root in the job `kernel-drop-linux`.
 
 ## Limits
 

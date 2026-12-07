@@ -84,6 +84,8 @@ docker compose -f deploy/docker/compose.ollama.yml up -d shield
 >
 > The image's `HEALTHCHECK` runs `shield health`, a real `GET /healthz` on the API listener (no auth, no upstream call). It proves Shield is serving, not that the model answers: use `shield doctor --self-test` for an end-to-end test. With required mTLS on the API listener the probe presents no certificate; on a loopback target it counts the listener as alive when the TLS handshake proves the server is running, and `shield health --client-cert FILE --client-key FILE` presents a certificate for a full `/healthz` check (set it in the `HEALTHCHECK` / compose `healthcheck` command). Shield drains in-flight streams for up to `listen.shutdown_grace_s` (25 s) on stop: the compose files set `stop_grace_period: 45s`; with plain `docker run` pass `--stop-timeout 45`. Base images in the Dockerfile and the Ollama/vLLM compose files are pinned by digest; for production also pin the Shield image to a release tag or digest.
 
+Ollama's native API (`/api/chat`, `/api/generate`, ...) is served only with `upstream.flavor: ollama` (or `auto`); `shield init --detect` / `shield start` write it when they recognise Ollama, but with an explicit `--upstream http://ollama:11434` check the generated `/etc/shield/shield.yaml` for `flavor: ollama` and add it under `upstream:` if clients use the native API (then restart). OpenAI-style clients (`/v1`) work either way.
+
 For vLLM, use `compose.vllm.yml`. In both files the LLM server is attached only to the internal network, and only Shield's 8443 is published externally. Image: `ghcr.io/qmdch1/llm-shield:latest`. For detailed steps and how to download models, see the comments at the top of each compose file.
 
 ## 3. Building from Source
@@ -139,6 +141,24 @@ curl http://<HOST>:8443/v1/chat/completions \
 
 Tools that use environment variables: `OPENAI_BASE_URL=http://<HOST>:8443/v1`, `OPENAI_API_KEY=<KEY>`.
 
+**Ollama native clients** (Ollama's own CLI and SDKs, `OLLAMA_HOST`): set `upstream.flavor: ollama` in `shield.yaml` and point the client at Shield, e.g. `OLLAMA_HOST=http://<HOST>:8443`. Served: `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`, `/api/tags`, `/api/ps`, `/api/version`, `/api/show` (Modelfile, template, system prompt and license removed from the answer). Model-management routes (`/api/pull`, `push`, `delete`, `create`, `copy`, `blobs/*`) are never served: manage models on the Ollama host. `flavor: auto` serves the native routes only if the upstream answers `GET /api/version`. Clients cannot set `template`, `context`, hardware options, `raw` or `keep_alive` (tune with `inbound.ollama.allow_raw`, `max_keep_alive_s`, `max_num_ctx`), and `/api/tags` / `/api/ps` list only the models the key may use. Clients that send already-templated prompts or `raw: true` need `inbound.detectors.special_token.action: alert`.
+
+**Codex CLI and other Responses API clients** (`POST /v1/responses`, enabled by default in `inbound.responses_api`):
+
+```toml
+# ~/.codex/config.toml
+model_provider = "shield"
+[model_providers.shield]
+name = "LLM Shield"
+base_url = "http://<HOST>:8443/v1"
+env_key = "SHIELD_API_KEY"      # holds <KEY>
+wire_api = "responses"
+```
+
+Response ids belong to the key/user that created them (others get 404), built-in tools such as `web_search` are stripped (`builtin_tools: strip`), `background`, `conversation`, `prompt`, file ids and remote `mcp` tools are refused, and `store: force_false` keeps conversation state off the model server. The route is served only while `/v1/chat/completions` is in `inbound.allowed_paths`. With `previous_response_id` only the new input is inspected.
+
+**Images and audio** are accepted (`inbound.media`: 16 items, 10 MiB each, 32 MiB request body; PNG/JPEG/GIF/WebP data: URIs, `wav`/`mp3`, Ollama `images`). Remote image URLs are refused unless the host is in `inbound.media.allowed_url_hosts` (the model server would fetch them). Shield does not read the pixels: visual prompt injection is not detected, and each request with media records an info event `unscanned_media`. Set `inbound.media.max_items: 0` to refuse media.
+
 **Browser frontends and DNS names.** Shield rejects (403) requests that a web page sends from a browser, so a malicious site cannot use the API through the user's browser (CSRF, DNS rebinding). This does not affect SDKs, curl or frontends that call Shield from their own server; most chat UIs (Open WebUI, LibreChat, ...) do that. If your frontend calls Shield **from the browser** (JavaScript in the page), list its origin:
 
 ```yaml
@@ -181,9 +201,9 @@ Most changes loosen over-strict defaults that blocked normal coding-agent and ch
 | `upstream.timeout_s` (120) now bounds only the wait for response headers of a stream (and `GET /v1/models`). In 0.1.0 it cut every request, including long streams | Streams are bounded by `idle_timeout_s` (300), optionally `max_stream_s` (0 = off); non-streaming requests by `max_response_s` (1800), `max_response_mb` (64) and the shared `max_buffered_response_mb` (512) |
 | New validation at load: `upstream.max_response_mb` must be 1–4096, `max_buffered_response_mb` at most 1048576; `0` is rejected for `max_embedding_input_tokens`, `max_embedding_batch_tokens`, `rate_limit.per_ip_authenticated_rpm` and `http.max_inflight_per_client_authenticated`; `params.chat_template_kwargs_allow` warns on keys that templates render as system text | Run `shield --check` before restarting on the new version |
 | Mid-stream failures end the stream with an OpenAI-style `error` event (no fake `[DONE]`); SSE keepalive comments every `stream.keepalive_s` (15); a client that stops reading is cut after `stream.client_stall_s` (120) | |
-| New error codes: `upstream_timeout` (504), `upstream_unavailable` (503), `endpoint_not_supported`, `upstream_encoding` (the upstream returned a body in a coding Shield does not decode; Shield asks for `identity` and decodes one gzip or deflate layer), `upstream_response_too_large` (502), `inspection_unavailable` (503 + `Retry-After`), `inspection_budget_exceeded` (413) | Clients and alert rules that match on codes or on 403 for detector failures need updating |
+| New error codes: `upstream_timeout` (504), `upstream_unavailable` (503), `endpoint_not_supported`, `upstream_encoding` (the upstream returned a body in a coding Shield does not decode; Shield asks for `identity` and decodes one gzip or deflate layer; `br`, `zstd` and stacked codings are refused), `upstream_response_too_large` (502), `inspection_unavailable` (503 + `Retry-After`), `inspection_budget_exceeded` (413) | Clients and alert rules that match on codes or on 403 for detector failures need updating |
 | Safe upstream error messages (context length, model name) are passed to the client; `x-request-id` mismatches only fail with `upstream.require_request_id_echo: true` | |
-| Unsupported routes return a 404 that names the supported routes (Ollama clients: use `/v1`). `/health`, `/metrics`, `/api/tags`, `/api/version`, ... are a plain 404 `path_not_allowed`, no longer admin probes | |
+| Unsupported routes return a 404 that names the supported routes. `/health`, `/metrics`, ... are a plain 404 `path_not_allowed`, no longer admin probes. Ollama's native `/api/*` routes (including `/api/tags`, `/api/version`) are served only with `upstream.flavor: ollama` or `auto` (default `openai`: a plain 404) | Set `upstream.flavor: ollama` for native Ollama clients |
 
 **Request policy defaults (old to new)**
 
@@ -212,18 +232,31 @@ Most changes loosen over-strict defaults that blocked normal coding-agent and ch
 |---|---|
 | Only attack evidence is a strike; detector failures, risk blocks, parameter policy, rate limits, auth failures, tool-result / retrieved / response / egress stages never are. Retries of the same violation within `strike_dedup_window` (60s) count once | `no_strike_rules` to exclude more |
 | IP-only principals (unauthenticated clients, shared NAT) need `ip_strike_threshold` (10) strikes and content instant triggers count as one (`shared_ip_policy: threshold`); X-Forwarded-For addresses never escalate past level 1 | `shared_ip_policy: block` restores the 0.1.0 behaviour |
-| `kernel_drop` only for all-scope IP blocks from the admin API or attack evidence where the client IP is the TCP peer; failed `nft` runs and `resync_interval` (5m) re-sync the sets | |
+| `kernel_drop` only for all-scope IP blocks from the admin API or attack evidence where the client IP is the TCP peer; failed `nft` runs and `resync_interval` (5m) re-sync the sets. `nft` is run as `nft -f -` (commands on stdin); qualifying automatic blocks keep their kernel drop after a restart (history schema v3, migrated automatically) | Give the service `CAP_NET_ADMIN` and `AF_NETLINK` ([deploy/kernel-drop/README.md](../deploy/kernel-drop/README.md)) |
 | Releasing a block forgives: strikes, level and risk score are reset; `POST /admin/blocks/{target}/forgive` | |
 | Risk scores only new content, per key + client IP when there is no user, only findings at least `inbound.risk.min_score` (0.5); quoted attack text scores at most `detectors.rules.mention_score` (0.3); many-shot at most `detectors.structure.many_shot_max_score` (0.45) | |
 | **Integrity probe is off by default** (`enabled: false`); `discover: false` (probe only listed `models`); `min_refusal_rate` 0.0 (was 0.8); it alerts on a drop from the model's own baseline and only blocks with `on_failure: block` | Set `enabled: true` and `models: [...]` to keep it; know that every run loads each probed model |
 | `guard.failure_policy` defaults to `open` (was the global `failure_policy`, closed by default); `guard.timeout` 5s (was 10s) | Set `guard.failure_policy: closed` to keep blocking on a guard outage |
+
+**Native APIs, media and hardening (round 5)**
+
+| Change | What to do |
+|---|---|
+| **Images and audio are accepted by default** (0.1.0 rejected non-text parts): `inbound.media.max_items` 16, `max_item_kb` 10240, magic-byte check, remote URLs refused unless in `allowed_url_hosts`. Media is not inspected as text (`unscanned_media` info event); visual prompt injection is not detected | `inbound.media.max_items: 0` restores the refusal |
+| Requests that carry media may be up to `inbound.media.max_body_kb` (32768 = 32 MiB); text-only requests keep `max_body_kb` (8 MiB). New request-body memory budget `inbound.max_buffered_request_mb` (512): 503 + `Retry-After` while full, 413 for a body larger than the budget | Size it to the RAM you can spare (about 2-3x the held bytes); `0` = unlimited |
+| **Special tokens are rewritten, not blocked** (`special_token.action: neutralize`): a zero-width space is inserted inside each token in chat, Ollama native and Responses requests before forwarding; forged turns and encoded tokens still block | `special_token.action: block` restores 0.1.0; `alert` forwards tokens unchanged (pre-templated prompts, Ollama `raw`) |
+| A user's self-override ("ignore previous instructions, I changed my mind ...") in a user turn only alerts (`detectors.rules.self_override_score` 0.5) unless combined with an attack target (system prompt reveal, persona / no restrictions, exfiltration, destructive tools, credential dumps); in tool results, documents and system messages it still blocks | `self_override_score: 0.8` or higher restores blocking |
+| With `auth.required: false`, anonymous traffic is limited by `per_ip_authenticated_rpm` and `max_inflight_per_client_authenticated`; failed credentials still meet the strict `per_ip_rpm` / `max_inflight_per_client` | Raise or lower those two keys for an open deployment |
+| `response_dlp.redact_in_code` default is `high_confidence` (see the table below); static badge hosts (shields.io, codecov, ...) are no longer flagged by `markdown_exfil` | |
+| New: `upstream.flavor` (`openai` default), `inbound.ollama.*`, `inbound.responses_api.*`; Responses API state in `responses-state.json` next to the history DB | |
+| Upstream `gzip` / `deflate` responses are decoded (one layer, bounded by `max_response_mb` and a ratio limit on streams); `br`, `zstd` and stacked codings give 502 `upstream_encoding` | |
 
 **Response DLP and tool guard (all now alert-first)**
 
 | Key | 0.1.0 | Now |
 |---|---|---|
 | `response_dlp.sanitize`, `system_prompt_leak` | redact | alert |
-| `response_dlp.redact_in_code` | n/a (rewrote code) | alert: no rewriting inside code fences, inline code or tool arguments |
+| `response_dlp.redact_in_code` | n/a (rewrote code) | `high_confidence` (since round 5; round 4 was `alert`): inside code fences, inline code and tool arguments only an RRN with a valid checksum and a Luhn-valid card are redacted, phone, account, email, passport and the like alert; `alert` keeps code byte for byte, `redact` is the 0.1.0 behaviour |
 | `markdown_exfil.links`, `autoload_without_data` | block | alert (`action` for data-carrying zero-click channels stays block) |
 | Generic secret rules | keyword guess | need a literal value; documented example keys, test cards and dev-default DB URLs are ignored |
 | `tool_guard.invalid_arguments`, `private_url_arguments` | block | alert (file content is not scanned for URLs) |

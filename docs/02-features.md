@@ -7,10 +7,12 @@
 | L0 Transport | TLS termination, optional mTLS, limits on body size, token count, and headers, slowloris defense | `rustls`, `tower::limit`, timeout |
 | L1 Auth and abuse | API Key/JWT, per-key and per-IP rate limit, token budget (daily quota), concurrency limit | `governor`, `jsonwebtoken` |
 | L2 Normalization | Unicode NFKC, removal of zero-width characters and homoglyphs, re-inspection after decoding base64/hex/rot13/URL encoding, Korean jamo recomposition, message role validation | `unicode-normalization` |
-| L3 Rule detection | Injection and jailbreak signatures (Korean/English variants), system prompt extraction attempts, chat-template special token injection (`<\|im_start\|>`, `[INST]`, etc.) | `aho-corasick`, `regex` (RegexSet) |
+| L3 Rule detection | Injection and jailbreak signatures (Korean/English variants), system prompt extraction attempts, chat-template special token injection (`<\|im_start\|>`, `[INST]`, etc.; rewritten by default instead of blocked, forged turns still block); a user's own "ignore previous instructions, I changed my mind" only alerts unless it carries an attack target | `aho-corasick`, `regex` (RegexSet) |
 | L4 ML classifier | Local inference of a prompt injection classification model via ONNX | `ort` (ONNX Runtime) |
 | L5 (optional) LLM judgment | Only ambiguous score ranges are sent to a lightweight local LLM for judgment | Async; handled according to policy on timeout |
 | Indirect injection | The same detectors are applied to RAG documents and tool results (`role: tool`) | Per-Stage separation |
+| API surfaces | OpenAI `/v1` (chat, completions, embeddings, models), OpenAI Responses API (`/v1/responses`, `inbound.responses_api`), Ollama native `/api/*` (`upstream.flavor: ollama \| auto`), all through the same pipeline | `shield-proxy` |
+| Media input | Images (PNG/JPEG/GIF/WebP data: URIs, Ollama `images`) and audio (`wav`/`mp3`) accepted with magic-byte and size checks; remote image URLs refused unless the host is allowlisted. Media is **not inspected as text** (visual prompt injection is not detected); each request with media records an `unscanned_media` info event | `inbound.media` |
 | Tool-call Guard | Validate function calls requested by the model against an allowlist and argument schema | JSON Schema validation |
 
 **Score aggregation**: each detector emits `Finding { score, category, evidence }`. The Policy Engine computes a weighted sum and picks an action based on thresholds.
@@ -28,8 +30,8 @@
 - **Secrets**: AWS/GCP keys, private key blocks, JWT, DB connection strings, high-entropy strings
 - **Canary tokens**: random canary strings are planted in the system prompt and confidential RAG documents; if one appears in a response, it is blocked immediately and a Critical notification is sent.
 - **Request-response correlation check**: if a large amount of PII that was not in the request appears in the response, the weight is raised.
-- **Markdown exfil blocking**: blocks leaks through image or link rendering such as `![](https://external/?d=data)`, and restricts output URLs with an allowlist.
-- **Actions**: `redact` (masking), `block` (block the response and show a notice message), `alert-only`
+- **Markdown exfil blocking**: blocks leaks through image or link rendering such as `![](https://external/?d=data)`, and restricts output URLs with an allowlist (static badge/status-image hosts such as shields.io are not treated as exfiltration).
+- **Actions**: `redact` (masking), `block` (block the response and show a notice message), `alert-only`. Inside code blocks and tool-call arguments `redact_in_code: high_confidence` (default) still masks valid-checksum RRNs and Luhn-valid cards and only alerts on the rest
 - **Streaming handling**: a hold-back buffer (the most recent N characters, 64 by default) is kept to catch patterns that span SSE chunk boundaries. Only the portion confirmed beyond the buffer is passed on to the client.
 
 ## 3. Egress Guard (Automatic Leak Blocking)
@@ -55,4 +57,5 @@ See [06. Auto-block](06-auto-block.md).
 - **Shadow mode**: a mode that only detects and records without blocking. Used for false-positive tuning in the early stage of adoption.
 - **Failure policy**: on detector error or timeout, `fail-closed` (default; the client gets 503 `inspection_unavailable` with `Retry-After`, never a 403 or a strike) or `fail-open`. The guard model has its own `guard.failure_policy` (default open).
 - **Degraded mode**: optional components that cannot start (admin listener, egress listener, kernel drop, history store, notify targets, canary file) disable themselves with an ERROR and a `system.degraded` event instead of stopping Shield; `shield --check` lists them.
+- **Upstream encodings**: `gzip` and `deflate` response bodies are decoded; `br`, `zstd` and stacked codings get 502 `upstream_encoding`; decompression is bounded (`upstream_response_too_large`).
 - **Admin API**: block history lookup, unblocking and forgiving, `GET /admin/status`, `/admin/metrics`. Exposed only on a localhost or mTLS-only port.

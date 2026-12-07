@@ -29,9 +29,10 @@ upstream:
   idle_timeout_s: 300            # longest gap between two pieces of a response body; a stalled stream ends with an error event. 0 = off
   max_stream_s: 0                # total duration cap of a streamed response; 0 = unlimited (idle timeout still applies)
   max_response_s: 1800           # total time of a non-streaming generation (at least timeout_s); 0 = no total limit
-  max_response_mb: 64            # largest non-streaming response body; larger gets 502 upstream_response_too_large
+  max_response_mb: 64            # largest non-streaming response body, also the limit for gzip/deflate-decoded output (br/zstd/stacked codings = 502 upstream_encoding); larger gets 502 upstream_response_too_large
   max_buffered_response_mb: 512  # non-streaming bodies held in memory at once across requests; 0 = unlimited
   api_key: ${UPSTREAM_API_KEY}   # internal upstream credential. Client keys are not forwarded
+  flavor: openai                 # openai | ollama | auto. ollama also serves Ollama's native /api/chat, /generate, /embed, /embeddings, /tags, /ps, /version, /show (inspected like /v1; /api/pull, push, delete, create, copy, blobs/* never); auto = ollama if GET /api/version answers. `shield init --detect` writes ollama for an Ollama upstream
   require_request_id_echo: false # D81: true = 502 when a 2xx response lacks Shield's x-request-id (vLLM echoes it; Ollama/llama.cpp do not). a wrong id fails only in this mode
   cache_isolation: off           # D112 (vLLM only): off | per_key | per_user. Per-tenant prefix-cache isolation
   # cache_salt_secret: ${SHIELD_CACHE_SALT_SECRET}   # at least 16 bytes. If unset, random at each startup
@@ -86,6 +87,7 @@ inbound:
   # and only capped per IP by per_ip_authenticated_rpm (default 10x per_ip_rpm).
   # per_user_rpm: mTLS/signed users default to half of per_key_rpm; JWT users each get their own bucket at per_user_rpm (default per_key_rpm).
   # jwt_org_rpm: optional shared ceiling for all JWT users together (unset = none)
+  # With auth.required: false, anonymous traffic meets per_ip_authenticated_rpm and http.max_inflight_per_client_authenticated; failed credentials keep the strict per_ip_rpm / max_inflight_per_client.
   rate_limit: { per_key_rpm: 600, per_ip_rpm: 120 }   # + per_ip_authenticated_rpm, per_user_rpm, jwt_org_rpm, burst, ipv6_prefix
   risk:                          # D45/D75: cumulative per-principal risk and oracle (probing) detection
     enabled: true
@@ -102,6 +104,25 @@ inbound:
     # per_user_daily_tokens: 200000      # per end user of a key (signed X-Shield-User / JWT / mTLS identity)
     # per_user_monthly_tokens: 4000000
     persist: true                # keep counters across restarts (quota-state.json, 0600, next to the history DB)
+  max_buffered_request_mb: 512   # request bodies held in memory at once across requests; full = 503 + Retry-After, a body larger than the budget = 413; 0 = unlimited
+  media:                         # image / audio input (chat image_url + input_audio parts, Ollama images). NOT inspected as text: visual prompt injection is not detected; each request with media records an info event unscanned_media
+    max_items: 16                # media items per request; 0 = refuse media (0.1.0 behaviour)
+    max_item_kb: 10240           # largest decoded item (413 above)
+    max_body_kb: 32768           # body limit of a request that carries media (text-only requests keep max_body_kb)
+    allowed_url_hosts: []        # https hosts whose remote image URLs are forwarded; empty = remote URLs refused (the model server would fetch them: SSRF). data: URIs (png/jpeg/gif/webp, wav/mp3) are checked by magic bytes
+  ollama:                        # request policy of Ollama's native routes (upstream.flavor ollama | auto); template, context and hardware options are always server-owned
+    allow_raw: false             # true: accept raw: true on /api/generate (still inspected)
+    max_keep_alive_s: 0          # longest client keep_alive in seconds (clamped); 0 = keep_alive is server-owned
+    max_num_ctx: 131072          # options.num_ctx is clamped to this; 0 = server-owned
+  responses_api:                 # OpenAI Responses API (POST /v1/responses, GET/DELETE /v1/responses/{id}); served only while /v1/chat/completions is in allowed_paths
+    enabled: true
+    store: allow                 # allow | force_false (always store: false; previous_response_id then cannot work). Response ids are bound to the creating principal (others get 404)
+    builtin_tools: strip         # strip | reject: server-side tools (web_search, ...) not in allow_builtin_tools and remote mcp tools. background, conversation, prompt, item_reference, file ids/URLs are always refused
+    allow_builtin_tools: []      # e.g. [web_search]: forwarded, but their execution is outside Shield's inspection. mcp can never be listed
+    allow_encrypted_reasoning: false   # forward reasoning encrypted_content (opaque to Shield)
+    max_stored_responses: 50000  # response-id bindings kept
+    stored_ttl_h: 720            # hours a binding is kept (0 = until evicted)
+    persist: true                # keep bindings across restarts (responses-state.json next to the history DB)
   detect_budget_bytes: 33554432  # D114: floor of the text bytes (all normalization variants) the detectors may scan per request; past the budget: 413 inspection_budget_exceeded
   detect_budget_scale: 8         # the allowance is at least this many times the request text (0 = fixed detect_budget_bytes)
   params:
@@ -151,7 +172,8 @@ inbound:
   detector_timeout_ms: 200       # normalization and the cheap pass, each, for a small request
   detector_timeout_per_mib_ms: 400   # extra time per MiB of request text, so large contexts are inspected (0 = fixed)
   detectors:                     # keys other than enabled/weight are per-detector settings
-    rules:      { enabled: true, weight: 1.0, files: ["rules/injection_ko.yaml", "rules/injection_en.yaml"], mention_score: 0.3 }   # mention_score: cap for quoted / code mentions of attack text
+    rules:      { enabled: true, weight: 1.0, files: ["rules/injection_ko.yaml", "rules/injection_en.yaml"], mention_score: 0.3, self_override_score: 0.5 }   # mention_score: cap for quoted / code mentions of attack text; self_override_score: cap for a user's own "ignore previous instructions, I changed my mind" without an attack target (system prompt reveal, persona, exfiltration, destructive tools, credential dump); tool results, documents and system text keep blocking
+    special_token: { action: neutralize }   # neutralize (default: a zero-width space is inserted inside each chat-template token on every route; forged turns and encoded tokens still block) | block | alert (forward as sent: needed for pre-templated prompts and Ollama raw)
     structure:  { enabled: true, weight: 1.0, many_shot_max_score: 0.45 }   # cap for many-shot patterns (alert only, below the block threshold)
     classifier: { enabled: false, weight: 1.2, model: "models/prompt_guard.onnx", threshold: 0.8 }
   thresholds: { alert: 0.4, block: 0.7, quarantine: 0.9 }
@@ -165,8 +187,9 @@ response_dlp:
   sanitize: alert
   system_prompt_leak: alert      # long verbatim overlap with the request's system prompt; alert | redact | block | null
   # What `redact` does for a match inside code (fenced block, inline code span, tool-call arguments):
-  # alert (default, code is kept byte for byte) | block | redact (rewrite anyway, the 0.1.0 behaviour)
-  redact_in_code: alert
+  # high_confidence (default: RRN with a valid checksum and Luhn-valid cards are still redacted; phone, account, email, passport etc. only alert)
+  # | alert (code is kept byte for byte) | block | redact (rewrite anyway, the 0.1.0 behaviour)
+  redact_in_code: high_confidence
   # D96: ANSI/VT escapes (CSI, OSC 8 links, OSC 52 clipboard) and C0/C1 controls
   terminal_control:
     raw: redact                  # redact | alert | block
@@ -258,6 +281,7 @@ auto_block:
   no_strike_rules: []            # extra rule ids / categories that never count as strikes
   # Addresses taken from X-Forwarded-For never escalate beyond level 1. kernel_drop applies only to all-scope IP blocks
   # from the admin API or attack evidence where the client IP is the TCP peer.
+  # kernel_drop runs `nft -f -` (needs CAP_NET_ADMIN, AF_NETLINK and deploy/kernel-drop/shield-block.nft: deploy/kernel-drop/README.md); qualifying automatic IP blocks keep it after a restart.
   kernel_drop: { enabled: false, ipset: "shield_block", after_level: 3, resync_interval: 5m }   # resync_interval: periodic nft flush + re-add (0s = off)
 
 notify:
