@@ -6,19 +6,28 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod doctor;
+mod fdlimit;
 mod health;
 mod init;
+mod logging;
+mod preflight;
 mod setup;
 
 use std::io::Read;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use clap::Parser;
 use shield_config::Config;
 use shield_core::{Registry, TracingSink};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tracing_subscriber::EnvFilter;
+
+use crate::preflight::{Preflight, ADMIN, EGRESS, KERNEL_DROP};
 #[derive(Debug, Parser)]
 #[command(
     name = "shield",
@@ -78,9 +87,23 @@ struct Services {
     admin: Option<shield_admin::AdminState>,
 }
 
+/// Optional components that are not running, `(component, reason)`;
+/// each is logged as an error once and announced as `system.degraded`.
+type Degraded = Vec<(&'static str, String)>;
+
+fn disable(degraded: &mut Degraded, component: &'static str, reason: String) {
+    tracing::error!(component, "{reason}");
+    degraded.push((component, reason));
+}
+
 /// Assembles all extension points. The history sink is registered first so
-/// every event reaches the outbox before other sinks run.
-async fn build_registry(cfg: &Config) -> anyhow::Result<(Registry, Services)> {
+/// every event reaches the outbox before other sinks run. Optional parts
+/// that cannot start (kernel_drop, admin tokens) are added to `degraded`.
+async fn build_registry(
+    cfg: &Config,
+    pf: &Preflight,
+    degraded: &mut Degraded,
+) -> anyhow::Result<(Registry, Services)> {
     let history_opts = shield_history::HistoryOptions {
         queue_capacity: cfg.history.queue_size,
         node: cfg.notify.node.clone().unwrap_or_else(|| "shield".into()),
@@ -100,8 +123,19 @@ async fn build_registry(cfg: &Config) -> anyhow::Result<(Registry, Services)> {
             ..Default::default()
         },
     );
-    if let Some(kd) = kernel_drop(&cfg.auto_block.kernel_drop, &history_sink)? {
-        auto_block = auto_block.with_kernel_drop(kd);
+    if !pf.is_disabled(KERNEL_DROP) {
+        match kernel_drop(&cfg.auto_block.kernel_drop, &history_sink) {
+            Ok(Some(kd)) => auto_block = auto_block.with_kernel_drop(kd),
+            Ok(None) => {}
+            Err(e) => disable(
+                degraded,
+                KERNEL_DROP,
+                format!(
+                    "auto_block.kernel_drop: {e}; kernel_drop is disabled (Shield still refuses \
+                     blocked clients itself, but their packets are not dropped in the kernel)"
+                ),
+            ),
+        }
     }
     let auto_block = Arc::new(auto_block);
     let restored = auto_block.restore().await.context("restoring blocks")?;
@@ -126,9 +160,8 @@ async fn build_registry(cfg: &Config) -> anyhow::Result<(Registry, Services)> {
     // Admin tokens come from `admin.tokens` (SHA-256 hashes); the
     // SHIELD_ADMIN_TOKEN environment variable is still accepted.
     let admin = match cfg.listen.admin {
-        None => None,
-        Some(_) => {
-            let mut state = shield_admin::AdminState::new(history_sink)
+        Some(_) if !pf.is_disabled(ADMIN) => {
+            match shield_admin::AdminState::new(history_sink)
                 .with_blocks(auto_block)
                 .with_notifier(notify.notifier().clone())
                 .with_allowed_hosts(cfg.admin.allowed_hosts.iter().cloned())
@@ -137,16 +170,29 @@ async fn build_registry(cfg: &Config) -> anyhow::Result<(Registry, Services)> {
                         .tokens
                         .iter()
                         .map(|t| (t.id.clone(), t.sha256.clone())),
-                )
-                .map_err(|e| anyhow::anyhow!("admin.tokens: {e}"))?;
-            if let Ok(token) = std::env::var("SHIELD_ADMIN_TOKEN") {
-                state = state.with_token("env", token);
+                ) {
+                Ok(mut state) => {
+                    if let Ok(token) = std::env::var("SHIELD_ADMIN_TOKEN") {
+                        state = state.with_token("env", token);
+                    }
+                    if cfg.admin.tokens.is_empty() && std::env::var("SHIELD_ADMIN_TOKEN").is_err() {
+                        tracing::warn!(
+                            "no admin tokens configured; admin API refuses all requests"
+                        );
+                    }
+                    Some(state)
+                }
+                Err(e) => {
+                    disable(
+                        degraded,
+                        ADMIN,
+                        format!("admin.tokens: {e}; the admin API is NOT started"),
+                    );
+                    None
+                }
             }
-            if cfg.admin.tokens.is_empty() && std::env::var("SHIELD_ADMIN_TOKEN").is_err() {
-                tracing::warn!("no admin tokens configured; admin API refuses all requests");
-            }
-            Some(state)
         }
+        _ => None,
     };
 
     Ok((
@@ -160,8 +206,9 @@ async fn build_registry(cfg: &Config) -> anyhow::Result<(Registry, Services)> {
 }
 
 /// Starts the nft worker for `auto_block.kernel_drop` (Linux nftables).
-/// Invalid set/table names refuse startup; a missing `nft` binary only
-/// warns (failures are logged and reported as `system.degraded`).
+/// Invalid set/table names are caught by the configuration (kernel_drop
+/// is then disabled before this runs); a missing `nft` binary only warns
+/// (failures are logged and reported as `system.degraded`).
 fn kernel_drop(
     cfg: &shield_config::KernelDropConfig,
     events: &Arc<shield_history::HistorySink>,
@@ -213,35 +260,120 @@ fn dlp_options(cfg: &shield_config::ResponseDlpConfig) -> shield_dlp::DlpOptions
     shield_dlp::DlpOptions::from_config(cfg)
 }
 
-fn init_tracing(format: LogFormat) {
+/// Logs to stdout through the non-blocking writer (`logging`); the guard
+/// flushes queued lines when dropped.
+fn init_tracing(format: LogFormat) -> logging::LogGuard {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let builder = tracing_subscriber::fmt().with_env_filter(filter);
-    match format {
-        LogFormat::Text => builder.init(),
-        LogFormat::Json => builder.json().init(),
+    match (format, logging::stdout_writer()) {
+        (LogFormat::Text, Some(w)) => builder.with_writer(w).init(),
+        (LogFormat::Json, Some(w)) => builder.json().with_writer(w).init(),
+        (LogFormat::Text, None) => builder.init(),
+        (LogFormat::Json, None) => builder.json().init(),
+    }
+    logging::LogGuard
+}
+
+/// Shutdown signals. SIGTERM / SIGINT stop Shield (the first drains, a
+/// second exits at once). SIGHUP is ignored with an INFO line: Shield does
+/// not reload its configuration, and the default action (terminate
+/// without draining or saving state) would cut every in-flight request on
+/// a stray `kill -HUP` (log rotation scripts, a closed terminal), and a
+/// clean exit is not restarted by `Restart=on-failure`.
+struct Signals {
+    #[cfg(unix)]
+    term: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    int: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    hup: Option<tokio::signal::unix::Signal>,
+}
+
+impl Signals {
+    /// Installs the handlers (from here on SIGHUP no longer terminates).
+    #[cfg(unix)]
+    fn new() -> Self {
+        use tokio::signal::unix::{signal, SignalKind};
+        let reg = |kind: SignalKind, name: &'static str| {
+            signal(kind)
+                .inspect_err(|e| tracing::warn!(signal = name, error = %e, "cannot handle signal"))
+                .ok()
+        };
+        Self {
+            term: reg(SignalKind::terminate(), "SIGTERM"),
+            int: reg(SignalKind::interrupt(), "SIGINT"),
+            hup: reg(SignalKind::hangup(), "SIGHUP"),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn new() -> Self {
+        Self {}
+    }
+
+    /// Waits for the next SIGTERM / SIGINT; returns its name.
+    #[cfg(unix)]
+    async fn next_shutdown(&mut self) -> &'static str {
+        async fn recv(s: &mut Option<tokio::signal::unix::Signal>) {
+            let delivered = match s {
+                Some(s) => s.recv().await.is_some(),
+                None => false,
+            };
+            if !delivered {
+                std::future::pending::<()>().await;
+            }
+        }
+        loop {
+            tokio::select! {
+                () = recv(&mut self.term) => return "SIGTERM",
+                () = recv(&mut self.int) => return "SIGINT",
+                () = recv(&mut self.hup) => tracing::info!(
+                    "SIGHUP ignored: Shield does not reload its configuration; restart it to \
+                     apply changes (SIGTERM drains in-flight requests and stops)"
+                ),
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    async fn next_shutdown(&mut self) -> &'static str {
+        let _ = tokio::signal::ctrl_c().await;
+        "SIGINT"
     }
 }
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let term = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut s) => {
-                s.recv().await;
-            }
-            Err(_) => std::future::pending::<()>().await,
-        }
-    };
-    #[cfg(not(unix))]
-    let term = std::future::pending::<()>();
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = term => {},
-    }
-    tracing::info!("shutdown signal received");
+/// First signal: records the time and stops all listeners (they drain
+/// concurrently). Second signal: saves risk/quota state (best effort,
+/// 2 s), flushes the log and exits at once (128 + signal number).
+async fn signal_loop(
+    mut signals: Signals,
+    stop: watch::Sender<bool>,
+    state: shield_proxy::AppState,
+    grace_s: u64,
+    started: Arc<OnceLock<Instant>>,
+) {
+    let first = signals.next_shutdown().await;
+    let _ = started.set(Instant::now());
+    tracing::info!(
+        signal = first,
+        grace_s,
+        "shutdown signal received: refusing new connections, draining in-flight requests \
+         (listen.shutdown_grace_s); send it again to exit immediately"
+    );
+    let _ = stop.send(true);
+    let second = signals.next_shutdown().await;
+    tracing::warn!(
+        signal = second,
+        "second shutdown signal: exiting now without waiting for in-flight requests"
+    );
+    let st = state.clone();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || st.flush_state()),
+    )
+    .await;
+    logging::flush(Duration::from_millis(500));
+    std::process::exit(if second == "SIGINT" { 130 } else { 143 });
 }
 
 fn main() -> anyhow::Result<()> {
@@ -271,7 +403,7 @@ fn main() -> anyhow::Result<()> {
             let Some((path, config)) = setup::start(args)? else {
                 return Ok(());
             };
-            init_tracing(cli.log_format);
+            let _log = init_tracing(cli.log_format);
             return serve(&path, config);
         }
         None => setup::resolve_config_path(cli.config.as_deref()),
@@ -287,49 +419,91 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    init_tracing(cli.log_format);
+    let _log = init_tracing(cli.log_format);
     let config =
         Config::load(&config_path).with_context(|| format!("loading {}", config_path.display()))?;
     if cli.check {
-        println!("configuration OK");
-        return Ok(());
+        return check(&config_path, &config);
     }
     serve(&config_path, config)
 }
 
-/// Startup file-permission checks: warns when the config file or the
-/// canary file is accessible to group/other; refuses to run with a
-/// world-writable config file or one owned by another non-root user.
-fn check_startup_files(path: &std::path::Path, config: &Config) -> anyhow::Result<()> {
-    if let Some(problem) = doctor::config_file_violation(path) {
-        anyhow::bail!("refusing to start: {problem}");
+/// `--check`: the same pre-flight checks as startup. Exit code 0 means the
+/// proxy starts; optional components that would not start are printed as
+/// errors (with the configuration warnings) but do not fail the check, so
+/// an `ExecStartPre=shield --check` never blocks a start that would work.
+fn check(path: &Path, config: &Config) -> anyhow::Result<()> {
+    let pf = Preflight::run(config, path);
+    for w in config.warnings().iter().chain(&pf.warnings) {
+        eprintln!("warning: {w}");
     }
-    let canary = config.response_dlp.canary.as_ref().map(|c| &c.tokens_file);
-    for f in std::iter::once(path).chain(canary.map(|p| p.as_path())) {
-        if let Some(m) = doctor::loose_mode(f) {
-            tracing::warn!(
-                file = %f.display(),
-                mode = format!("{m:04o}"),
-                "file is accessible to group/other; run: chmod 600 {}",
-                f.display()
-            );
-        }
+    for (component, why) in &pf.disabled {
+        eprintln!("error: {component} will not be started: {why}");
+    }
+    for f in &pf.fatal {
+        eprintln!("error: {f}");
+    }
+    if !pf.fatal.is_empty() {
+        anyhow::bail!(
+            "Shield would refuse to start with this configuration ({} error(s) above)",
+            pf.fatal.len()
+        );
+    }
+    if pf.disabled.is_empty() {
+        println!("configuration OK");
+    } else {
+        println!(
+            "configuration OK: the proxy starts, but {} optional component(s) will not (see the \
+             errors above)",
+            pf.disabled.len()
+        );
     }
     Ok(())
 }
 
-fn serve(path: &std::path::Path, config: Config) -> anyhow::Result<()> {
-    check_startup_files(path, &config)?;
+fn serve(path: &Path, mut config: Config) -> anyhow::Result<()> {
+    let pf = Preflight::run(&config, path);
+    for w in &pf.warnings {
+        tracing::warn!("{w}");
+    }
+    if !pf.fatal.is_empty() {
+        for f in &pf.fatal {
+            tracing::error!("{f}");
+        }
+        anyhow::bail!("refusing to start: {}", pf.fatal.join("; "));
+    }
     tracing::info!(config = %path.display(), "configuration loaded");
+    fdlimit::apply(&mut config);
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(run(config))
+        .block_on(run(config, pf))
 }
 
-async fn run(config: Config) -> anyhow::Result<()> {
+/// Notifier stop budget (pending deliveries stay in the outbox).
+const NOTIFY_STOP: Duration = Duration::from_secs(2);
+/// Minimum stop budget for the notifier and the history store, even when
+/// the drain used the whole grace period.
+const MIN_STOP: Duration = Duration::from_millis(500);
+
+async fn run(config: Config, pf: Preflight) -> anyhow::Result<()> {
+    // Handlers first: from here on SIGHUP no longer terminates the process
+    // and an early SIGTERM is not lost.
+    let signals = Signals::new();
     let config = Arc::new(config);
-    let (registry, services) = build_registry(&config).await?;
+    let mut degraded: Degraded = Vec::new();
+    for (component, why) in &pf.disabled {
+        // The integrity probe is disabled and announced by `AppState`.
+        if *component != shield_proxy::INTEGRITY_PROBE {
+            disable(&mut degraded, component, why.clone());
+        }
+    }
+    let (registry, services) = build_registry(&config, &pf, &mut degraded).await?;
+    let Services {
+        history,
+        notify,
+        admin,
+    } = services;
     let state = shield_proxy::AppState::new(config.clone(), registry.clone())?;
     let tls = shield_proxy::tls::acceptor(config.tls.as_ref())?;
     if tls.is_none() {
@@ -344,86 +518,202 @@ async fn run(config: Config) -> anyhow::Result<()> {
         .with_context(|| format!("binding {}", config.listen.api))?;
     tracing::info!(addr = %config.listen.api, upstream = %config.upstream.url, "LLM Shield listening");
 
-    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    let admin_task = match (config.listen.admin, services.admin) {
+    // Optional listeners: a failure disables that listener, never the proxy.
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let drain = config.listen.drain_timeout();
+    let admin_task = match (config.listen.admin, admin) {
         (Some(addr), Some(admin_state)) => {
-            let admin_listener = tokio::net::TcpListener::bind(addr)
-                .await
-                .with_context(|| format!("binding admin {addr}"))?;
-            tracing::info!(%addr, "admin API listening");
-            let mut rx = stop_rx.clone();
-            let admin_tls = config.admin.tls.as_ref().filter(|t| t.enabled);
-            let acceptor = shield_proxy::tls::acceptor(admin_tls).context("admin.tls")?;
-            let mtls_allow = admin_tls
-                .filter(|t| t.client_ca.is_some())
-                .map(|t| t.client_allowed_identities.clone());
-            let timeout =
-                std::time::Duration::from_secs(config.inbound.http.header_read_timeout_s.max(1));
-            let limits = shield_proxy::tls::AdminConnLimits::from_config(&config.admin);
-            if acceptor.is_none() && !addr.ip().is_loopback() {
-                tracing::warn!(%addr, "admin API on a non-loopback address without admin.tls: the admin token travels in clear text");
+            match start_admin(&config, addr, admin_state, drain, stop_rx.clone()).await {
+                Ok(t) => Some(t),
+                Err(why) => {
+                    disable(&mut degraded, ADMIN, why);
+                    None
+                }
             }
-            Some(tokio::spawn(async move {
-                let app = shield_admin::router(admin_state);
-                let stop = async move {
-                    let _ = rx.wait_for(|v| *v).await;
-                };
-                // TLS or plaintext, with the admin connection caps (D83).
-                shield_proxy::tls::serve_admin(
-                    admin_listener,
-                    app,
-                    acceptor.map(|a| (a, mtls_allow)),
-                    timeout,
-                    limits,
-                    stop,
-                )
-                .await
-            }))
         }
         _ => None,
     };
     let egress_task = match config.listen.egress {
-        Some(addr) => {
-            let egress_listener = tokio::net::TcpListener::bind(addr)
-                .await
-                .with_context(|| format!("binding egress {addr}"))?;
-            let mut rx = stop_rx.clone();
-            let (cfg, reg) = (config.clone(), registry.clone());
-            Some(tokio::spawn(async move {
-                let stop = async move {
-                    let _ = rx.wait_for(|v| *v).await;
-                };
-                if let Err(e) = shield_egress::serve(egress_listener, cfg, reg, stop).await {
-                    tracing::error!(error = %e, "egress guard failed");
-                }
-            }))
-        }
+        Some(addr) => match start_egress(&config, &registry, addr, stop_rx.clone()).await {
+            Ok(t) => Some(t),
+            Err(why) => {
+                disable(&mut degraded, EGRESS, why);
+                None
+            }
+        },
         None => None,
     };
-    drop(stop_rx);
+    for (component, why) in &degraded {
+        shield_proxy::announce_degraded(&registry, component, why).await;
+    }
+    // Summaries of security-event log lines held back by the rate limit.
+    let summaries = shield_proxy::supervise("event_log_summary", stop_rx.clone(), || {
+        tokio::spawn(async {
+            let mut tick = tokio::time::interval(TracingSink::WINDOW);
+            loop {
+                tick.tick().await;
+                TracingSink::flush_suppressed();
+            }
+        })
+    });
 
-    let result = shield_proxy::serve(listener, state, tls, shutdown_signal()).await;
+    let started = Arc::new(OnceLock::new());
+    let signal_task = tokio::spawn(signal_loop(
+        signals,
+        stop_tx.clone(),
+        state.clone(),
+        config.listen.shutdown_grace_s,
+        started.clone(),
+    ));
+    let api_stop = {
+        let mut rx = stop_rx.clone();
+        async move {
+            let _ = rx.wait_for(|v| *v).await;
+        }
+    };
+    drop(stop_rx);
+    // Returns after the API drain (listen.drain_timeout()); the admin and
+    // egress listeners got the same stop signal and drain meanwhile.
+    let result = shield_proxy::serve(listener, state, tls, api_stop).await;
     let _ = stop_tx.send(true);
-    if let Some(t) = admin_task {
-        let _ = t.await;
+    let t0 = started.get().copied().unwrap_or_else(Instant::now);
+    let deadline = t0 + config.listen.shutdown_grace();
+    let listeners_done =
+        tokio::time::Instant::from_std((t0 + drain).min(deadline)) + Duration::from_millis(500);
+    for (name, task) in [("admin", admin_task), ("egress", egress_task)] {
+        if let Some(mut task) = task {
+            if tokio::time::timeout_at(listeners_done, &mut task)
+                .await
+                .is_err()
+            {
+                tracing::warn!("{name} listener did not stop in time; closing it");
+                task.abort();
+            }
+        }
     }
-    if let Some(t) = egress_task {
-        let _ = t.await;
-    }
+    summaries.abort();
+    TracingSink::flush_all_suppressed();
+    let left = || deadline.saturating_duration_since(Instant::now());
     // Pending deliveries stay in the outbox and resume on the next start.
-    if tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        services.notify.shutdown(),
-    )
-    .await
-    .is_err()
+    let budget = left().min(NOTIFY_STOP).max(MIN_STOP);
+    if tokio::time::timeout(budget, notify.shutdown())
+        .await
+        .is_err()
     {
-        tracing::warn!("notifier did not stop within 5s; pending deliveries remain queued");
+        tracing::warn!(
+            "notifier did not stop within {}ms; pending deliveries remain queued",
+            budget.as_millis()
+        );
     }
-    services.history.shutdown().await;
+    let budget = left().max(MIN_STOP);
+    if tokio::time::timeout(budget, history.shutdown())
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            "history store did not stop within {}ms (listen.shutdown_grace_s); events still \
+             queued were not written",
+            budget.as_millis()
+        );
+    }
+    signal_task.abort();
     result?;
-    tracing::info!("stopped");
+    tracing::info!(shutdown_ms = t0.elapsed().as_millis() as u64, "stopped");
     Ok(())
+}
+
+/// Binds and starts the admin listener (supervised: re-bound and restarted
+/// if it panics). `Err` explains why it is not running.
+async fn start_admin(
+    cfg: &Arc<Config>,
+    addr: SocketAddr,
+    admin_state: shield_admin::AdminState,
+    drain: Duration,
+    stop: watch::Receiver<bool>,
+) -> Result<JoinHandle<()>, String> {
+    let not_started = "the admin API is NOT started (the proxy runs normally)";
+    let acceptor =
+        preflight::admin_acceptor(cfg).map_err(|e| format!("admin.tls: {e}; {not_started}"))?;
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("binding admin {addr}: {e}; {not_started}"))?;
+    tracing::info!(%addr, "admin API listening");
+    let mtls_allow = cfg
+        .admin
+        .tls
+        .as_ref()
+        .filter(|t| t.enabled && t.client_ca.is_some())
+        .map(|t| t.client_allowed_identities.clone());
+    let timeout = Duration::from_secs(cfg.inbound.http.header_read_timeout_s.max(1));
+    let limits = shield_proxy::tls::AdminConnLimits::from_config(&cfg.admin);
+    if acceptor.is_none() && !addr.ip().is_loopback() {
+        tracing::warn!(%addr, "admin API on a non-loopback address without admin.tls: the admin token travels in clear text");
+    }
+    let tls = acceptor.map(|a| (a, mtls_allow));
+    let app = shield_admin::router(admin_state);
+    let mut first = Some(listener);
+    Ok(shield_proxy::supervise("admin", stop.clone(), move || {
+        let (app, tls, mut rx, listener) = (app.clone(), tls.clone(), stop.clone(), first.take());
+        tokio::spawn(async move {
+            let listener = match listener {
+                Some(l) => l,
+                None => match tokio::net::TcpListener::bind(addr).await {
+                    Ok(l) => l,
+                    Err(e) => {
+                        tracing::error!(%addr, error = %e, "cannot re-bind the admin listener; the admin API is down");
+                        return;
+                    }
+                },
+            };
+            let stop = async move {
+                let _ = rx.wait_for(|v| *v).await;
+            };
+            // TLS or plaintext, with the admin connection caps (D83).
+            shield_proxy::tls::serve_admin_with_drain(
+                listener, app, tls, timeout, limits, drain, stop,
+            )
+            .await
+        })
+    }))
+}
+
+/// Binds and starts the egress guard (supervised like the admin API).
+async fn start_egress(
+    cfg: &Arc<Config>,
+    registry: &Registry,
+    addr: SocketAddr,
+    stop: watch::Receiver<bool>,
+) -> Result<JoinHandle<()>, String> {
+    let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
+        format!(
+            "binding egress {addr}: {e}; the egress guard is NOT running (the proxy runs normally)"
+        )
+    })?;
+    let (cfg, reg) = (cfg.clone(), registry.clone());
+    let mut first = Some(listener);
+    Ok(shield_proxy::supervise("egress", stop.clone(), move || {
+        let (cfg, reg, mut rx, listener) = (cfg.clone(), reg.clone(), stop.clone(), first.take());
+        tokio::spawn(async move {
+            let listener = match listener {
+                Some(l) => l,
+                None => match tokio::net::TcpListener::bind(addr).await {
+                    Ok(l) => l,
+                    Err(e) => {
+                        tracing::error!(%addr, error = %e, "cannot re-bind the egress listener; the egress guard is down");
+                        return;
+                    }
+                },
+            };
+            let stop = async move {
+                let _ = rx.wait_for(|v| *v).await;
+            };
+            if let Err(e) = shield_egress::serve(listener, cfg, reg.clone(), stop).await {
+                let why = format!("egress guard failed: {e}");
+                tracing::error!("{why}");
+                shield_proxy::announce_degraded(&reg, EGRESS, &why).await;
+            }
+        })
+    }))
 }
 
 #[cfg(test)]

@@ -116,6 +116,31 @@ pub async fn serve_admin(
     limits: AdminConnLimits,
     shutdown: impl Future<Output = ()> + Send,
 ) {
+    serve_admin_with_drain(
+        listener,
+        router,
+        tls,
+        handshake_timeout,
+        limits,
+        Duration::from_secs(30),
+        shutdown,
+    )
+    .await
+}
+
+/// [`serve_admin`] that waits at most `drain` for in-flight connections
+/// after `shutdown` resolved (the binary passes `listen.drain_timeout()`,
+/// so the admin and API listeners drain at the same time, within one
+/// shutdown budget).
+pub async fn serve_admin_with_drain(
+    listener: tokio::net::TcpListener,
+    router: axum::Router,
+    tls: Option<(TlsAcceptor, Option<Vec<String>>)>,
+    handshake_timeout: Duration,
+    limits: AdminConnLimits,
+    drain: Duration,
+    shutdown: impl Future<Output = ()> + Send,
+) {
     use crate::mtls::ClientCert;
     use crate::ratelimit::Counter;
     use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -228,8 +253,8 @@ pub async fn serve_admin(
     drop(listener);
     tokio::select! {
         _ = graceful.shutdown() => {}
-        _ = tokio::time::sleep(Duration::from_secs(30)) => {
-            tracing::warn!("admin graceful shutdown timed out");
+        _ = tokio::time::sleep(drain) => {
+            tracing::warn!("admin graceful shutdown timed out after {}s", drain.as_secs());
         }
     }
 }

@@ -171,23 +171,10 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
             ));
         }
     }
-    // D83: the admin API stays on loopback unless the operator opts in.
-    if let Some(admin) = cfg.listen.admin {
-        if !admin.ip().to_canonical().is_loopback() && !cfg.admin.allow_non_loopback {
-            e.push(format!(
-                "listen.admin {admin} is not a loopback address: keep the admin API on \
-                 127.0.0.1 (reach it through SSH), or set admin.allow_non_loopback: true \
-                 together with admin.tls (D83)"
-            ));
-        }
-    }
-    // auto_block.kernel_drop.ipset reaches the nft command line: same rule
-    // as shield-block's parser (which cannot be called from here).
-    if cfg.auto_block.kernel_drop.enabled {
-        if let Some(msg) = kernel_drop_ipset_error(&cfg.auto_block.kernel_drop.ipset) {
-            e.push(msg);
-        }
-    }
+    // A non-loopback `listen.admin` without `admin.allow_non_loopback` (D83)
+    // and an invalid `auto_block.kernel_drop.ipset` are not load errors:
+    // they disable that one component (see `disabled_components`), so a
+    // 0.1.0 configuration still starts the proxy after an upgrade.
     if cfg.admin.max_connections == 0 || cfg.admin.max_connections_per_ip == 0 {
         e.push("admin.max_connections / admin.max_connections_per_ip must be > 0".into());
     }
@@ -203,6 +190,10 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
         if tls.client_ca.is_none() && !tls.client_allowed_identities.is_empty() {
             e.push("admin.tls.client_allowed_identities needs admin.tls.client_ca".into());
         }
+    }
+
+    if !(1..=3600).contains(&cfg.listen.shutdown_grace_s) {
+        e.push("listen.shutdown_grace_s must be in 1..=3600".into());
     }
 
     // inbound
@@ -383,6 +374,48 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     e
 }
 
+/// Optional components the configuration disables: `(component, reason)`.
+/// The proxy starts without them; the caller logs each reason as an error
+/// (and `--check` / `shield doctor` report it). Not repeated in
+/// [`warnings`].
+pub(crate) fn disabled_components(cfg: &Config) -> Vec<(&'static str, String)> {
+    let mut d = Vec::new();
+    // D83: the admin API stays on loopback unless the operator opts in.
+    // 0.1.0 only warned (and `shield init --admin <addr>` wrote such
+    // configs), so this must not refuse the whole configuration; the admin
+    // listener is simply not started, never silently exposed.
+    if let Some(admin) = cfg.listen.admin {
+        if !admin.ip().to_canonical().is_loopback() && !cfg.admin.allow_non_loopback {
+            d.push((
+                "admin",
+                format!(
+                    "listen.admin {admin} is not a loopback address and \
+                     admin.allow_non_loopback is not set: the admin API is NOT started (the \
+                     proxy runs normally). Keep the admin API on 127.0.0.1 and reach it through \
+                     SSH, or set admin.allow_non_loopback: true together with admin.tls (in a \
+                     container: publish the port on the host's loopback only, e.g. \
+                     -p 127.0.0.1:9000:9000) (D83)"
+                ),
+            ));
+        }
+    }
+    // auto_block.kernel_drop.ipset reaches the nft command line: same rule
+    // as shield-block's parser (which cannot be called from here). 0.1.0
+    // accepted any value (kernel_drop was a no-op there).
+    if cfg.auto_block.kernel_drop.enabled {
+        if let Some(msg) = kernel_drop_ipset_error(&cfg.auto_block.kernel_drop.ipset) {
+            d.push((
+                "kernel_drop",
+                format!(
+                    "{msg}; auto_block.kernel_drop is disabled (Shield still refuses blocked \
+                     clients itself, but their packets are not dropped in the kernel)"
+                ),
+            ));
+        }
+    }
+    d
+}
+
 /// Non-fatal findings: insecure-but-legal settings and configured keys
 /// that are not implemented yet.
 pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
@@ -431,7 +464,8 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
     }
     if let Some(admin) = cfg.listen.admin {
         let tls = cfg.admin.tls.as_ref().is_some_and(|t| t.enabled);
-        if !admin.ip().to_canonical().is_loopback() && !tls {
+        // Not started at all without allow_non_loopback (disabled_components).
+        if !admin.ip().to_canonical().is_loopback() && !tls && cfg.admin.allow_non_loopback {
             w.push(format!(
                 "listen.admin {admin} is not loopback and admin.tls is off: the admin token \
                  travels in plaintext; enable admin.tls or keep the admin API on 127.0.0.1 (D83)"
@@ -571,6 +605,60 @@ mod tests {
             assert!(err.to_string().contains("principal"), "{bad:?}: {err}");
         }
         crate::Config::from_yaml_str_with(&yaml("team-a_1.prod@x"), |_| None).unwrap();
+    }
+
+    fn load(extra: &str) -> Result<crate::Config, crate::ConfigError> {
+        crate::Config::from_yaml_str_with(
+            &format!(
+                "upstream: {{ url: 'http://127.0.0.1:1' }}\nauth: {{ keys: [ {{ id: a, key: secret }} ] }}\n{extra}"
+            ),
+            |_| None,
+        )
+    }
+
+    /// 0.1.0 (and `shield init --admin 0.0.0.0:..` there) wrote non-loopback
+    /// admin listeners without `allow_non_loopback`: the config must still
+    /// load; only the admin listener is disabled.
+    #[test]
+    fn non_loopback_admin_disables_admin_only() {
+        let c = load("listen: { api: '0.0.0.0:8443', admin: '0.0.0.0:19000' }\n").unwrap();
+        let d = c.disabled_components();
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert_eq!(d[0].0, "admin");
+        assert!(d[0].1.contains("allow_non_loopback"), "{}", d[0].1);
+        assert!(d[0].1.contains("NOT started"), "{}", d[0].1);
+        // Not repeated as a warning (the caller logs it as an error).
+        assert!(!c.warnings().iter().any(|w| w.contains("listen.admin")));
+
+        // Dual-stack spelling of loopback is loopback.
+        let c = load("listen: { admin: '[::ffff:127.0.0.1]:9000' }\n").unwrap();
+        assert!(c.disabled_components().is_empty());
+        let c = load("listen: { admin: '127.0.0.1:9000' }\n").unwrap();
+        assert!(c.disabled_components().is_empty());
+
+        // Opted in: started; without admin.tls it warns about plaintext.
+        let c = load("listen: { admin: '0.0.0.0:9000' }\nadmin: { allow_non_loopback: true }\n")
+            .unwrap();
+        assert!(c.disabled_components().is_empty());
+        assert!(c.warnings().iter().any(|w| w.contains("plaintext")));
+    }
+
+    #[test]
+    fn shutdown_grace_bounds_and_split() {
+        let c = load("").unwrap();
+        assert_eq!(c.listen.shutdown_grace_s, 25);
+        assert_eq!(c.listen.shutdown_grace().as_secs(), 25);
+        assert_eq!(c.listen.drain_timeout().as_secs(), 20);
+        let c = load("listen: { shutdown_grace_s: 4 }\n").unwrap();
+        assert_eq!(c.listen.drain_timeout().as_secs(), 3);
+        let c = load("listen: { shutdown_grace_s: 1 }\n").unwrap();
+        assert!(c.listen.drain_timeout().is_zero());
+        let c = load("listen: { shutdown_grace_s: 600 }\n").unwrap();
+        assert_eq!(c.listen.drain_timeout().as_secs(), 595);
+        for bad in [0, 3601] {
+            let err = load(&format!("listen: {{ shutdown_grace_s: {bad} }}\n")).unwrap_err();
+            assert!(err.to_string().contains("shutdown_grace_s"), "{err}");
+        }
     }
 
     #[test]

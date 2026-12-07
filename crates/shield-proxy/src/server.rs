@@ -10,8 +10,15 @@
 //!   `accept`, so at the limit the listener stops accepting and new
 //!   connections wait in the kernel backlog until one closes. Trusted
 //!   proxies count too.
-//! - `max_connections_per_ip`: per peer address (trusted proxies exempt);
-//!   a connection over it is closed right after `accept`.
+//! - `max_connections_per_ip`: per peer address (trusted proxies exempt).
+//!   A connection over it gets a minimal `429 Too Many Requests` with
+//!   `Retry-After: 1` (after the TLS handshake on a TLS listener) and is
+//!   closed; the whole exchange is bounded by [`OVER_CAP_BUDGET`]. At most
+//!   [`OVER_CAP_RESPONDERS`] such answers run at once (and
+//!   [`OVER_CAP_RESPONDERS_PER_IP`] per address), so they cost a bounded
+//!   amount and cannot be held open slowloris-style; beyond that (a flood)
+//!   connections are closed right after `accept`. These answers do not
+//!   count toward `max_connections`.
 //!
 //!   Hitting either cap emits an aggregated transport event (OPS-1: one per
 //!   address and rule per window), not a log line per connection.
@@ -41,6 +48,13 @@
 //! (uncontended, per-connection) rate window; timers and the rest of the
 //! checks are per connection. Nothing on the request path is shared
 //! between connections.
+//!
+//! Shutdown (when the `shutdown` future resolves): accepting stops, risk
+//! and quota state is saved at once (before waiting for anything, so a
+//! supervisor's SIGKILL during the drain cannot lose it), in-flight
+//! connections get `listen.drain_timeout()` to finish, and the state is
+//! saved again. Background tasks (housekeeping, integrity probe) are
+//! supervised: a panic is logged and the task restarted ([`supervise`]).
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -61,19 +75,44 @@ use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 
+use shield_core::{
+    Action, Category, EventKind, Finding, Registry, SecurityEvent, Severity, Source, Stage,
+};
+
 use crate::handler::{spawn_connection_event, ConnEvent, ConnInfo};
 use crate::mtls::ClientCert;
 use crate::origin::BrowserGuard;
+use crate::ratelimit::Counter;
 use crate::state::AppState;
 
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+/// Over-cap connections (`max_connections_per_ip`) answered with a `429`
+/// at the same time; more are closed right after `accept`.
+pub const OVER_CAP_RESPONDERS: usize = 64;
+/// Same, per peer address (IPv6 per `rate_limit.ipv6_prefix`).
+pub const OVER_CAP_RESPONDERS_PER_IP: usize = 4;
+/// Time an over-cap connection gets for its TLS handshake, request head
+/// and the `429`; then it is dropped.
+pub const OVER_CAP_BUDGET: Duration = Duration::from_secs(1);
+/// Longest wait for one save of the risk / quota state files at shutdown.
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
+/// Housekeeping period.
+const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(60);
+/// [`supervise`] backoff: first restart delay, cap, and the run time
+/// after which a panic counts as a fresh failure again.
+const SUPERVISE_MIN_BACKOFF: Duration = Duration::from_secs(1);
+const SUPERVISE_MAX_BACKOFF: Duration = Duration::from_secs(60);
+const SUPERVISE_RESET: Duration = Duration::from_secs(300);
 /// The idle check runs this many times per `http2_idle_timeout_s`; a
 /// connection is closed after that many consecutive quiet checks, i.e.
 /// between 1x and 1.25x the timeout after its last stream ended.
 const IDLE_CHECKS: u32 = 4;
 
-/// Serves the API on `listener` until `shutdown` resolves, then waits (up to
-/// 30s) for in-flight connections to finish.
+/// Serves the API on `listener` until `shutdown` resolves, then saves the
+/// risk / quota state, waits up to `listen.drain_timeout()` (20 s by
+/// default) for in-flight connections to finish, and saves the state again.
+///
+/// Components the state runs without ([`AppState::disabled_components`])
+/// are announced as `system.degraded` events when serving starts.
 pub async fn serve(
     listener: TcpListener,
     state: AppState,
@@ -82,6 +121,7 @@ pub async fn serve(
 ) -> std::io::Result<()> {
     let limits = state.config().inbound.http.clone();
     let trusted = state.config().auto_block.trusted_proxies.clone();
+    let drain = state.config().listen.drain_timeout();
     let mut builder = auto::Builder::new(TokioExecutor::new());
     builder
         .http1()
@@ -101,7 +141,8 @@ pub async fn serve(
         ))
         .max_pending_accept_reset_streams(limits.http2_max_pending_accept_reset_streams)
         .max_local_error_reset_streams(limits.http2_max_local_error_reset_streams);
-    if tls.is_none() && !limits.allow_h2c {
+    let h1_only = tls.is_none() && !limits.allow_h2c;
+    if h1_only {
         builder = builder.http1_only();
     }
 
@@ -124,18 +165,34 @@ pub async fn serve(
     // receiver; `closed()` resolves when the last one is gone.
     let (stop_tx, stop_rx) = watch::channel(());
 
+    // Background tasks, restarted if they panic: a dead housekeeping task
+    // would never prune the maps or save the state again.
+    let (bg_stop, bg_stop_rx) = watch::channel(false);
     let housekeeping = {
         let state = state.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(60));
-            loop {
-                tick.tick().await;
-                state.housekeeping();
-            }
+        supervise("housekeeping", bg_stop_rx.clone(), move || {
+            tokio::spawn(housekeeping_loop(state.clone()))
         })
     };
-
-    let integrity = state.spawn_integrity_probe();
+    let integrity = state.integrity_probe_runs().then(|| {
+        let state = state.clone();
+        supervise("integrity_probe", bg_stop_rx.clone(), move || {
+            state
+                .spawn_integrity_probe()
+                .unwrap_or_else(|| tokio::spawn(async {}))
+        })
+    });
+    for (component, reason) in state.disabled_components() {
+        announce_degraded(state.registry(), component, reason).await;
+    }
+    let over_cap = OverCap {
+        slots: Arc::new(Semaphore::new(OVER_CAP_RESPONDERS)),
+        per_ip: Counter::new(
+            OVER_CAP_RESPONDERS_PER_IP,
+            state.config().inbound.rate_limit.ipv6_prefix,
+        ),
+        h1_only,
+    };
 
     tokio::pin!(shutdown);
     loop {
@@ -187,7 +244,10 @@ pub async fn serve(
                         ConnEvent::MaxConnectionsPerIp,
                         || format!("limit {}", limits.max_connections_per_ip),
                     );
-                    drop(stream);
+                    // Not counted against `max_connections`: the answer
+                    // has its own small, time-bounded budget.
+                    drop(slot);
+                    over_cap.answer(stream, peer, tls.clone());
                     continue;
                 }
             }
@@ -209,6 +269,7 @@ pub async fn serve(
         });
     }
 
+    let _ = bg_stop.send(true);
     housekeeping.abort();
     if let Some(h) = integrity {
         h.abort();
@@ -216,16 +277,210 @@ pub async fn serve(
     drop(listener);
     drop(stop_rx);
     let _ = stop_tx.send(());
+    let drain_until = Instant::now() + drain;
+    tracing::info!(
+        open_connections = stop_tx.receiver_count(),
+        drain_s = drain.as_secs(),
+        "API listener stopped accepting; saving state, then waiting for in-flight requests"
+    );
+    // D45/D75/D68: save risk scores and quota counters so a restart neither
+    // hands a probing principal a clean slate nor refills a spent token
+    // quota. First right away (a supervisor may SIGKILL during the drain),
+    // then again for what the drained requests changed.
+    flush_state(&state).await;
     tokio::select! {
-        _ = stop_tx.closed() => tracing::info!("all connections closed"),
-        _ = tokio::time::sleep(SHUTDOWN_GRACE) => tracing::warn!("graceful shutdown timed out"),
+        _ = stop_tx.closed() => tracing::info!("all API connections closed"),
+        _ = tokio::time::sleep_until(drain_until) => tracing::warn!(
+            open_connections = stop_tx.receiver_count(),
+            "graceful shutdown timed out after {}s (listen.shutdown_grace_s); closing the remaining API connections",
+            drain.as_secs()
+        ),
     }
-    // D45/D75/D68: save risk scores and quota counters after the last
-    // requests, so a restart neither hands a probing principal a clean slate
-    // nor refills a spent token quota.
-    let st = state.clone();
-    let _ = tokio::task::spawn_blocking(move || st.flush_state()).await;
+    flush_state(&state).await;
     Ok(())
+}
+
+async fn housekeeping_loop(state: AppState) {
+    let mut tick = tokio::time::interval(HOUSEKEEPING_EVERY);
+    loop {
+        tick.tick().await;
+        state.housekeeping();
+    }
+}
+
+/// Saves the risk / quota state off the async workers, waiting at most
+/// [`FLUSH_TIMEOUT`].
+async fn flush_state(state: &AppState) {
+    let st = state.clone();
+    let job = tokio::task::spawn_blocking(move || st.flush_state());
+    if tokio::time::timeout(FLUSH_TIMEOUT, job).await.is_err() {
+        tracing::warn!(
+            "saving risk/quota state takes longer than {}s; continuing the shutdown",
+            FLUSH_TIMEOUT.as_secs()
+        );
+    }
+}
+
+/// Runs the task `start()` returns and, each time it panics, logs the
+/// panic as an error and starts a new one after a backoff (1 s, doubling
+/// up to 60 s; back to 1 s after 5 minutes without a panic). Supervision
+/// ends when the task returns, is cancelled, or `stop` is true. Aborting
+/// the returned handle aborts the running task too.
+pub fn supervise<F>(
+    name: &'static str,
+    mut stop: watch::Receiver<bool>,
+    mut start: F,
+) -> tokio::task::JoinHandle<()>
+where
+    F: FnMut() -> tokio::task::JoinHandle<()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut backoff = SUPERVISE_MIN_BACKOFF;
+        loop {
+            let started = Instant::now();
+            let mut task = AbortOnDrop(start());
+            let err = match (&mut task.0).await {
+                Ok(()) => return,
+                Err(e) if e.is_cancelled() => return,
+                Err(e) => e,
+            };
+            if *stop.borrow() {
+                return;
+            }
+            if started.elapsed() >= SUPERVISE_RESET {
+                backoff = SUPERVISE_MIN_BACKOFF;
+            }
+            tracing::error!(
+                task = name,
+                error = %err,
+                restart_in_s = backoff.as_secs(),
+                "background task panicked; restarting it"
+            );
+            tokio::select! {
+                () = tokio::time::sleep(backoff) => {}
+                _ = stop.wait_for(|v| *v) => return,
+            }
+            backoff = (backoff * 2).min(SUPERVISE_MAX_BACKOFF);
+        }
+    })
+}
+
+/// Aborts the task when dropped (the supervisor was aborted).
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Publishes one `system.degraded` event (severity high) saying that the
+/// optional `component` is not running, and why. For components disabled
+/// at startup (unreadable files, refused settings, bind failures).
+pub async fn announce_degraded(registry: &Registry, component: &str, reason: &str) {
+    let finding = Finding::deterministic(
+        component.to_string(),
+        "component_disabled",
+        Category::DetectorFailure,
+    )
+    .with_stage(Stage::Transport)
+    .with_evidence(reason);
+    let ev = SecurityEvent::new(
+        EventKind::SystemDegraded,
+        Source::from_peer(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+        Stage::Transport,
+        Action::Allow,
+    )
+    .with_severity(Severity::High)
+    .with_findings(vec![finding])
+    .with_reason(format!("{component} is not running: {reason}"));
+    registry.publish(&ev).await;
+}
+
+/// Budget for answering connections over `max_connections_per_ip`.
+struct OverCap {
+    slots: Arc<Semaphore>,
+    per_ip: Arc<Counter>,
+    h1_only: bool,
+}
+
+impl OverCap {
+    /// Answers `stream` with a `429` in its own task when the budget
+    /// allows, else closes it at once.
+    fn answer(&self, stream: TcpStream, peer: SocketAddr, tls: Option<TlsAcceptor>) {
+        let Some(ip_slot) = self.per_ip.try_acquire(&peer.ip()) else {
+            return;
+        };
+        let Ok(slot) = self.slots.clone().try_acquire_owned() else {
+            return;
+        };
+        let h1_only = self.h1_only;
+        tokio::spawn(async move {
+            let _slots = (slot, ip_slot);
+            let _ =
+                tokio::time::timeout(OVER_CAP_BUDGET, answer_over_cap(stream, tls, h1_only)).await;
+        });
+    }
+}
+
+/// `429 Too Many Requests` + `Retry-After: 1` for every request on the
+/// connection, closed after the first answer (HTTP/1: `Connection: close`;
+/// HTTP/2: GOAWAY). The caller bounds the time.
+async fn answer_over_cap(stream: TcpStream, tls: Option<TlsAcceptor>, h1_only: bool) {
+    let _ = stream.set_nodelay(true);
+    let answered = Arc::new(Notify::new());
+    let svc = {
+        let answered = answered.clone();
+        hyper::service::service_fn(move |_req: hyper::Request<Incoming>| {
+            answered.notify_one();
+            async {
+                Ok::<_, std::convert::Infallible>(
+                    crate::error::ApiError::rate_limited(1).into_response(),
+                )
+            }
+        })
+    };
+    let mut builder = auto::Builder::new(TokioExecutor::new());
+    builder.http1().keep_alive(false);
+    builder.http2().max_concurrent_streams(1);
+    match tls {
+        Some(acceptor) => {
+            let Ok(tls_stream) = acceptor.accept(stream).await else {
+                return;
+            };
+            drive_once(
+                builder.serve_connection(TokioIo::new(tls_stream), svc),
+                &answered,
+            )
+            .await;
+        }
+        None => {
+            if h1_only {
+                builder = builder.http1_only();
+            }
+            drive_once(
+                builder.serve_connection(TokioIo::new(stream), svc),
+                &answered,
+            )
+            .await;
+        }
+    }
+}
+
+/// Drives `conn` and closes it gracefully once a request was answered.
+async fn drive_once<I, S>(conn: auto::Connection<'_, I, S, TokioExecutor>, answered: &Notify)
+where
+    S: hyper::service::Service<hyper::Request<Incoming>, Response = axum::response::Response>,
+    S::Future: Send + 'static,
+    S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+{
+    tokio::pin!(conn);
+    tokio::select! {
+        _ = conn.as_mut() => return,
+        () = answered.notified() => conn.as_mut().graceful_shutdown(),
+    }
+    let _ = conn.await;
 }
 
 /// Per-connection limits (from `inbound.http`).
@@ -710,6 +965,278 @@ mod tests {
                 "limit {limit}: some admitted"
             );
         }
+    }
+
+    // ------------------------------------------------ serve: caps, shutdown
+
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn test_state(extra: &str) -> AppState {
+        let cfg = shield_config::Config::from_yaml_str_with(
+            &format!(
+                "upstream: {{ url: 'http://127.0.0.1:1' }}\nauth: {{ keys: [ {{ id: a, key: secret }} ] }}\n\
+                 history: {{ url: 'sqlite::memory:' }}\n{extra}"
+            ),
+            |_| None,
+        )
+        .unwrap();
+        AppState::new(Arc::new(cfg), Registry::new()).unwrap()
+    }
+
+    struct Running {
+        addr: SocketAddr,
+        stop: Option<tokio::sync::oneshot::Sender<()>>,
+        task: tokio::task::JoinHandle<std::io::Result<()>>,
+    }
+
+    async fn run(state: AppState, tls: Option<TlsAcceptor>) -> Running {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(serve(listener, state, tls, async {
+            let _ = rx.await;
+        }));
+        Running {
+            addr,
+            stop: Some(tx),
+            task,
+        }
+    }
+
+    /// Reads until EOF or `wait`: (text, closed by the server).
+    async fn read_until_close(c: &mut TcpStream, wait: Duration) -> (String, bool) {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 1024];
+        let deadline = Instant::now() + wait;
+        loop {
+            match tokio::time::timeout_at(deadline, c.read(&mut buf)).await {
+                Err(_) => return (String::from_utf8_lossy(&out).into_owned(), false),
+                Ok(Ok(0) | Err(_)) => return (String::from_utf8_lossy(&out).into_owned(), true),
+                Ok(Ok(n)) => out.extend_from_slice(&buf[..n]),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn over_per_ip_cap_gets_429_with_retry_after() {
+        let r = run(
+            test_state("inbound: { http: { max_connections_per_ip: 1 } }\n"),
+            None,
+        )
+        .await;
+        let _holder = TcpStream::connect(r.addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut c = TcpStream::connect(r.addr).await.unwrap();
+        c.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let (text, closed) = read_until_close(&mut c, Duration::from_secs(3)).await;
+        let lower = text.to_ascii_lowercase();
+        assert!(lower.starts_with("http/1.1 429"), "{text}");
+        assert!(lower.contains("retry-after: 1"), "{text}");
+        assert!(lower.contains("connection: close"), "{text}");
+        assert!(closed, "closed after the answer");
+    }
+
+    /// A client that sends nothing cannot hold an answer slot longer than
+    /// the budget; beyond the per-address budget connections are closed at
+    /// once (flood path).
+    #[tokio::test]
+    async fn over_cap_answers_are_bounded_and_floods_dropped() {
+        let r = run(
+            test_state("inbound: { http: { max_connections_per_ip: 1 } }\n"),
+            None,
+        )
+        .await;
+        let _holder = TcpStream::connect(r.addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut idle = Vec::new();
+        for _ in 0..OVER_CAP_RESPONDERS_PER_IP {
+            idle.push(TcpStream::connect(r.addr).await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut extra = TcpStream::connect(r.addr).await.unwrap();
+        let t = Instant::now();
+        let (text, closed) = read_until_close(&mut extra, Duration::from_millis(800)).await;
+        assert!(
+            closed && text.is_empty(),
+            "flood: closed without an answer: {text:?}"
+        );
+        assert!(
+            t.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            t.elapsed()
+        );
+        for mut c in idle {
+            let (_, closed) = read_until_close(&mut c, OVER_CAP_BUDGET * 3).await;
+            assert!(closed, "idle answer slot released within the budget");
+        }
+    }
+
+    /// TLS listener: the 429 comes after the handshake.
+    #[tokio::test]
+    async fn over_per_ip_cap_gets_429_after_tls() {
+        let dir = std::env::temp_dir().join(format!("shield-overcap-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        std::fs::write(dir.join("c.pem"), cert.pem()).unwrap();
+        std::fs::write(dir.join("k.pem"), key.serialize_pem()).unwrap();
+        let tls_cfg: shield_config::TlsConfig = serde_json::from_value(serde_json::json!({
+            "cert": dir.join("c.pem"), "key": dir.join("k.pem"),
+        }))
+        .unwrap();
+        let acceptor = crate::tls::acceptor(Some(&tls_cfg)).unwrap();
+        let r = run(
+            test_state("inbound: { http: { max_connections_per_ip: 1 } }\n"),
+            acceptor,
+        )
+        .await;
+        let _holder = TcpStream::connect(r.addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .no_proxy()
+            .build()
+            .unwrap();
+        let resp = client
+            .get(format!("https://{}/healthz", r.addr))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 429);
+        assert_eq!(resp.headers()["retry-after"], "1");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Shutdown saves the quota state right away, while an in-flight
+    /// request still holds the drain, and returns within the drain budget.
+    #[tokio::test]
+    async fn shutdown_saves_state_before_draining_and_respects_the_grace() {
+        let dir = std::env::temp_dir().join(format!("shield-drain-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = format!("sqlite://{}", dir.join("h.db").display());
+        let cfg = shield_config::Config::from_yaml_str_with(
+            &format!(
+                "upstream: {{ url: 'http://127.0.0.1:1' }}\nauth: {{ keys: [ {{ id: a, key: secret }} ] }}\n\
+                 history: {{ url: '{url}' }}\nlisten: {{ shutdown_grace_s: 3 }}\n"
+            ),
+            |_| None,
+        )
+        .unwrap();
+        let drain = cfg.listen.drain_timeout();
+        assert_eq!(drain, Duration::from_secs(2));
+        let state = AppState::new(Arc::new(cfg), Registry::new()).unwrap();
+        let mut r = run(state.clone(), None).await;
+        // After the first housekeeping pass (at start, nothing to save).
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        state
+            .inner
+            .quota
+            .reserve("key:a", 10, 1_000)
+            .unwrap()
+            .settle(7);
+        // An in-flight request: authenticated POST whose body never completes.
+        let mut c = TcpStream::connect(r.addr).await.unwrap();
+        c.write_all(
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret\r\n\
+              Content-Type: application/json\r\nContent-Length: 1000\r\n\r\n{\"model\":",
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let state_file = dir.join(crate::quota::STATE_FILE);
+        assert!(!state_file.exists());
+        let t0 = Instant::now();
+        let _ = r.stop.take().unwrap().send(());
+        // Saved long before the drain ends, while the request is in flight.
+        while !state_file.exists() {
+            assert!(
+                t0.elapsed() < Duration::from_secs(1),
+                "state not saved first"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !r.task.is_finished(),
+            "still draining the in-flight request"
+        );
+        tokio::time::timeout(drain + Duration::from_secs(2), &mut r.task)
+            .await
+            .expect("serve returns within the drain budget")
+            .unwrap()
+            .unwrap();
+        assert!(
+            t0.elapsed() >= drain - Duration::from_millis(100),
+            "{:?}",
+            t0.elapsed()
+        );
+        let saved = std::fs::read_to_string(&state_file).unwrap();
+        assert!(saved.contains("key:a"), "{saved}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn supervise_restarts_panicking_tasks_until_stopped() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let r = runs.clone();
+        let h = supervise("test", stop_rx, move || {
+            let n = r.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                if n < 2 {
+                    panic!("boom {n}");
+                }
+                std::future::pending::<()>().await
+            })
+        });
+        // Two panics: restarted after 1 s, then after 2 s.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+        assert!(!h.is_finished());
+        // Aborting the supervisor aborts the task it runs.
+        h.abort();
+        let _ = h.await;
+        drop(stop_tx);
+
+        // Stopped: a panic is not followed by a restart.
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let r = runs.clone();
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut go_rx = Some(go_rx);
+        let h = supervise("test", stop_rx, move || {
+            r.fetch_add(1, Ordering::SeqCst);
+            let go = go_rx.take();
+            tokio::spawn(async move {
+                if let Some(go) = go {
+                    let _ = go.await;
+                }
+                panic!("boom");
+            })
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        stop_tx.send(true).unwrap();
+        go_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), h)
+            .await
+            .expect("supervision ends")
+            .unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        // A task that returns ends supervision.
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let h = supervise("test", stop_rx, || tokio::spawn(async {}));
+        tokio::time::timeout(Duration::from_secs(1), h)
+            .await
+            .expect("ends")
+            .unwrap();
     }
 
     #[test]

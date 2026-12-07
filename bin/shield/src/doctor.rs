@@ -95,29 +95,48 @@ pub fn loose_mode(p: &Path) -> Option<u32> {
     mode_of(p).filter(|m| m & 0o077 != 0)
 }
 
-/// Problems that make a config file untrustworthy: world-writable, or
-/// owned by another non-root user (Unix). `None` when fine or not checkable.
-pub fn config_file_violation(p: &Path) -> Option<String> {
+/// The config file is world-writable: any local user could rewrite the
+/// security policy, so Shield refuses to start (Unix). Not reported when
+/// the file sits on a read-only mount (e.g. a Docker `:ro` bind mount of a
+/// host file): nobody can write it there whatever its mode says. `None`
+/// when fine or not checkable.
+pub fn config_file_world_writable(p: &Path) -> Option<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let md = std::fs::metadata(p).ok()?;
-        if md.mode() & 0o002 != 0 {
-            return Some(format!(
-                "{} is world-writable (mode {:04o}); run: chmod 600 {}",
-                p.display(),
-                md.mode() & 0o777,
-                p.display()
-            ));
+        if md.mode() & 0o002 == 0 || on_read_only_mount(p) {
+            return None;
         }
-        // The effective uid is the owner of a file we create ourselves.
-        let me = tempfile::NamedTempFile::new()
-            .ok()
-            .and_then(|f| f.as_file().metadata().ok())
-            .map(|m| m.uid())?;
+        Some(format!(
+            "{} is world-writable (mode {:04o}): any local user could rewrite the security \
+             policy; run: chmod 600 {} (or mount it read-only)",
+            p.display(),
+            md.mode() & 0o777,
+            p.display()
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = p;
+        None
+    }
+}
+
+/// The config file belongs to another non-root user. Only a warning: a
+/// Docker bind mount of a host file (host uid 1000, image uid 10001) looks
+/// like this, and the file is not writable by others (that case is
+/// [`config_file_world_writable`]). `None` when fine or not checkable.
+pub fn config_file_foreign_owner(p: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let md = std::fs::metadata(p).ok()?;
+        let me = rustix::process::geteuid().as_raw();
         if md.uid() != me && md.uid() != 0 {
             return Some(format!(
-                "{} is owned by uid {} (not this user or root)",
+                "{} is owned by uid {} (not this user, uid {me}, or root): whoever owns it can \
+                 change Shield's security policy; make it owned by root or the service user",
                 p.display(),
                 md.uid()
             ));
@@ -126,6 +145,12 @@ pub fn config_file_violation(p: &Path) -> Option<String> {
     #[cfg(not(unix))]
     let _ = p;
     None
+}
+
+/// True when `p` is on a file system mounted read-only.
+#[cfg(unix)]
+fn on_read_only_mount(p: &Path) -> bool {
+    rustix::fs::statvfs(p).is_ok_and(|s| s.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY))
 }
 
 /// Data directory implied by a `sqlite://path` history URL.
@@ -186,8 +211,11 @@ pub fn check_files(cfg: &Config, config_path: &Path) -> Vec<Check> {
             secret_files.extend(rd.flatten().map(|e| e.path()));
         }
     }
-    if let Some(m) = config_file_violation(config_path) {
+    if let Some(m) = config_file_world_writable(config_path) {
         out.push(check("config_file", Status::Fail, m));
+    }
+    if let Some(m) = config_file_foreign_owner(config_path) {
+        out.push(check("config_file", Status::Warn, m));
     }
     for f in secret_files {
         match (f.exists(), mode_of(&f)) {
@@ -371,9 +399,17 @@ pub fn check_exposure(cfg: &Config) -> Check {
 
 /// Admin listener exposure: loopback is fine; a non-loopback listener is
 /// fine with `admin.tls` (mTLS noted) and a warning without (the token
-/// travels in clear text).
+/// travels in clear text). Without `admin.allow_non_loopback` it is not
+/// started at all (fail: the configured admin API will not be there).
 pub fn check_admin_exposure(cfg: &Config) -> Option<Check> {
     let tls = cfg.admin.tls.as_ref().filter(|t| t.enabled);
+    if let Some((_, why)) = cfg
+        .disabled_components()
+        .into_iter()
+        .find(|(c, _)| *c == "admin")
+    {
+        return Some(check("admin", Status::Fail, why));
+    }
     Some(match cfg.listen.admin {
         None => check("admin", Status::Info, "admin API disabled"),
         Some(a) if a.ip().is_loopback() => {
@@ -820,8 +856,8 @@ mod tests {
             .build()
             .unwrap();
         assert!(rt.block_on(check_kernel_drop(&cfg_with(""))).is_empty());
-        // Config validation rejects this name too; doctor must still say why
-        // when it sees one (e.g. a config edited after the last check).
+        // The config loads with this name (kernel_drop is then disabled at
+        // startup); doctor must say why.
         let mut bad = cfg_with("auto_block: { kernel_drop: { enabled: true } }\n");
         bad.auto_block.kernel_drop.ipset = "inet t bad-name".into();
         let checks = rt.block_on(check_kernel_drop(&bad));

@@ -72,6 +72,15 @@ impl Config {
         validate::warnings(self)
     }
 
+    /// Optional components this configuration disables, as
+    /// `(component, reason)`: e.g. `("admin", ..)` for a non-loopback
+    /// `listen.admin` without `admin.allow_non_loopback`, `("kernel_drop",
+    /// ..)` for an invalid `auto_block.kernel_drop.ipset`. The proxy starts
+    /// without them; callers must log each reason as an error.
+    pub fn disabled_components(&self) -> Vec<(&'static str, String)> {
+        validate::disabled_components(self)
+    }
+
     /// Hashes plaintext keys and validates. Called by the loaders.
     pub fn finalize(&mut self) -> Result<(), ConfigError> {
         for key in &mut self.auth.keys {
