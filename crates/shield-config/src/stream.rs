@@ -29,6 +29,19 @@ pub struct StreamConfig {
     /// non-streaming. Errors and timeouts follow `failure_policy`.
     #[serde(default = "d_moderation_timeout")]
     pub moderation_timeout_ms: u64,
+    /// Send an SSE comment (`: keepalive`) to the client after this many
+    /// seconds without output, so proxies and load balancers with idle
+    /// timeouts do not cut a stream during a long prefill or while text is
+    /// held back for inspection. SSE clients ignore comments. `0` = off.
+    #[serde(default = "d_keepalive")]
+    pub keepalive_s: u64,
+    /// A client that accepts no stream data for this many seconds (it
+    /// stopped reading; the socket buffers are full) is cut off: the
+    /// response is aborted and its concurrency slots and the upstream
+    /// request are released. Clients that read slowly but steadily are
+    /// not affected. `0` = never.
+    #[serde(default = "d_client_stall")]
+    pub client_stall_s: u64,
 }
 
 impl Default for StreamConfig {
@@ -39,6 +52,8 @@ impl Default for StreamConfig {
             coalesce_max_chars: d_coalesce_chars(),
             loop_breaker: LoopBreakerConfig::default(),
             moderation_timeout_ms: d_moderation_timeout(),
+            keepalive_s: d_keepalive(),
+            client_stall_s: d_client_stall(),
         }
     }
 }
@@ -96,6 +111,12 @@ fn d_min_span() -> usize {
 fn d_moderation_timeout() -> u64 {
     2000
 }
+fn d_keepalive() -> u64 {
+    15
+}
+fn d_client_stall() -> u64 {
+    120
+}
 
 impl StreamConfig {
     /// Fatal configuration errors for this section.
@@ -116,11 +137,24 @@ impl StreamConfig {
         if self.moderation_timeout_ms == 0 || self.moderation_timeout_ms > 120_000 {
             e.push("stream.moderation_timeout_ms must be in 1..=120000".into());
         }
+        if self.keepalive_s > 3600 {
+            e.push("stream.keepalive_s must be <= 3600".into());
+        }
+        if self.client_stall_s > 86_400 {
+            e.push("stream.client_stall_s must be <= 86400".into());
+        }
         e
     }
 
     /// Non-fatal warnings for this section.
     pub fn warnings(&self) -> Vec<String> {
-        Vec::new()
+        let mut w = Vec::new();
+        if self.client_stall_s != 0 && self.client_stall_s < 10 {
+            w.push(format!(
+                "stream.client_stall_s is {}s: clients that pause reading briefly would be cut off",
+                self.client_stall_s
+            ));
+        }
+        w
     }
 }

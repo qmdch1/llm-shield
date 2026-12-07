@@ -1560,13 +1560,18 @@ fn upstream_request(
     path: &str,
     request_id: Uuid,
 ) -> reqwest::RequestBuilder {
+    // Shield's `x-request-id` and credential. No total timeout here: a
+    // total timer also covers the response body and would cut long streams
+    // (see `forward_generation` for the limits).
     let url = format!("{}{}", state.inner.upstream_base, path);
     let mut rb = state
         .inner
         .client
         .request(method, url)
-        .timeout(Duration::from_secs(state.config().upstream.timeout_s))
-        .header("x-request-id", request_id.to_string());
+        .header("x-request-id", request_id.to_string())
+        // The client decodes no content codings: ask for none, and refuse
+        // an encoded body anyway (`check_encoding`).
+        .header(reqwest::header::ACCEPT_ENCODING, "identity");
     if let Some(k) = &state.config().upstream.api_key {
         rb = rb.bearer_auth(k);
     }
@@ -1576,99 +1581,461 @@ fn upstream_request(
 fn map_send_error(e: &reqwest::Error) -> ApiError {
     tracing::warn!(error = %e, "upstream request failed");
     if e.is_timeout() {
-        ApiError::upstream(StatusCode::GATEWAY_TIMEOUT)
+        upstream_timeout()
     } else {
         ApiError::upstream(StatusCode::BAD_GATEWAY)
     }
 }
 
-async fn read_limited(resp: reqwest::Response) -> Result<Bytes, ApiError> {
-    if resp
-        .content_length()
-        .is_some_and(|n| n as usize > MAX_UPSTREAM_BODY)
-    {
-        return Err(ApiError::upstream(StatusCode::BAD_GATEWAY));
+/// 504: no upstream response (headers or body) in time.
+fn upstream_timeout() -> ApiError {
+    ApiError::new(
+        StatusCode::GATEWAY_TIMEOUT,
+        "server_error",
+        "upstream_timeout",
+        "The model server did not respond in time.",
+    )
+}
+
+/// `Some(d)` for a positive number of seconds (`0` = off).
+fn secs(s: u64) -> Option<Duration> {
+    (s > 0).then(|| Duration::from_secs(s))
+}
+
+/// Sends `rb`, waiting for the response headers until `deadline`.
+async fn send_until(
+    rb: reqwest::RequestBuilder,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<reqwest::Response, ApiError> {
+    let sent = match deadline {
+        Some(d) => match tokio::time::timeout_at(d, rb.send()).await {
+            Ok(r) => r,
+            Err(_) => {
+                tracing::warn!("upstream response headers timed out");
+                return Err(upstream_timeout());
+            }
+        },
+        None => rb.send().await,
+    };
+    sent.map_err(|e| map_send_error(&e))
+}
+
+/// Refuses a response body with a content coding: the upstream client is
+/// built without decompression, so a compressed JSON body would fail to
+/// parse and a compressed stream would yield no events at all.
+fn check_encoding(headers: &reqwest::header::HeaderMap) -> Result<(), ApiError> {
+    for v in headers.get_all(reqwest::header::CONTENT_ENCODING) {
+        let v = v.to_str().unwrap_or("?");
+        if v.split(',')
+            .map(str::trim)
+            .any(|c| !c.is_empty() && !c.eq_ignore_ascii_case("identity"))
+        {
+            if let Some(n) = UPSTREAM_LOG.admit() {
+                tracing::warn!(
+                    content_encoding = %log_text(v.as_bytes(), 64),
+                    suppressed = n,
+                    "upstream sent a compressed response although Shield asked for \
+                     `Accept-Encoding: identity`; disable compression on the model server \
+                     or the proxy in front of it"
+                );
+            }
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "server_error",
+                "upstream_encoding",
+                "The model server sent a compressed response, which is not supported.",
+            ));
+        }
     }
-    let mut buf = Vec::new();
+    Ok(())
+}
+
+/// A buffered upstream body and its share of the response memory budget
+/// (released when this is dropped).
+struct BufferedBody {
+    bytes: Bytes,
+    budget: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+/// Budget units are KiB (permits are `u32` per acquisition).
+const BUDGET_UNIT: usize = 1024;
+/// How long a response waits for budget before getting 503.
+const BUDGET_WAIT: Duration = Duration::from_secs(10);
+
+/// The buffered-response budget of `state` (`upstream.max_buffered_response_mb`),
+/// `None` when unlimited. Memory is a process-wide resource, but tests run
+/// many states in one process, so each state gets its own semaphore, kept
+/// in a small table keyed by the state's identity.
+fn response_budget(state: &AppState) -> Option<Arc<tokio::sync::Semaphore>> {
+    type Table = Vec<(
+        std::sync::Weak<crate::state::Inner>,
+        Arc<tokio::sync::Semaphore>,
+    )>;
+    static TABLE: std::sync::Mutex<Table> = std::sync::Mutex::new(Vec::new());
+    let mb = state.config().upstream.max_buffered_response_mb;
+    if mb == 0 {
+        return None;
+    }
+    let mut t = TABLE.lock().unwrap_or_else(|e| e.into_inner());
+    t.retain(|(w, _)| w.strong_count() > 0);
+    let me = Arc::as_ptr(&state.inner);
+    if let Some((_, s)) = t.iter().find(|(w, _)| w.as_ptr() == me) {
+        return Some(s.clone());
+    }
+    let units = usize::try_from(mb.saturating_mul(1024))
+        .unwrap_or(usize::MAX)
+        .min(tokio::sync::Semaphore::MAX_PERMITS);
+    let s = Arc::new(tokio::sync::Semaphore::new(units));
+    t.push((Arc::downgrade(&state.inner), s.clone()));
+    Some(s)
+}
+
+/// Grows `held` to cover `bytes` buffered bytes, waiting at most
+/// [`BUDGET_WAIT`].
+async fn charge_budget(
+    budget: &Arc<tokio::sync::Semaphore>,
+    held: &mut Option<tokio::sync::OwnedSemaphorePermit>,
+    bytes: usize,
+) -> Result<(), ApiError> {
+    let need = bytes.div_ceil(BUDGET_UNIT);
+    let have = held.as_ref().map_or(0, |p| p.num_permits());
+    if need <= have {
+        return Ok(());
+    }
+    let more = u32::try_from(need - have).unwrap_or(u32::MAX);
+    match tokio::time::timeout(BUDGET_WAIT, budget.clone().acquire_many_owned(more)).await {
+        Ok(Ok(p)) => {
+            match held {
+                Some(h) => h.merge(p),
+                None => *held = Some(p),
+            }
+            Ok(())
+        }
+        _ => {
+            if let Some(n) = UPSTREAM_LOG.admit() {
+                tracing::warn!(
+                    suppressed = n,
+                    "upstream.max_buffered_response_mb exhausted: refusing a non-streaming \
+                     response with 503"
+                );
+            }
+            let mut e = ApiError::overloaded();
+            e.retry_after_s = Some(2);
+            Err(e)
+        }
+    }
+}
+
+fn too_large() -> ApiError {
+    ApiError::new(
+        StatusCode::BAD_GATEWAY,
+        "server_error",
+        "upstream_response_too_large",
+        "The model server response is too large.",
+    )
+}
+
+/// Reads a non-streaming upstream body of at most `limit` bytes (and at
+/// most the whole response budget), charging it to the budget as it
+/// arrives. `deadline` bounds the whole read, `idle` each wait for data.
+async fn read_limited(
+    state: &AppState,
+    resp: reqwest::Response,
+    limit: usize,
+    deadline: Option<tokio::time::Instant>,
+    idle: Option<Duration>,
+) -> Result<BufferedBody, ApiError> {
+    check_encoding(resp.headers())?;
+    let budget = response_budget(state);
+    let limit = match &budget {
+        // A body that needs more than the whole budget could never get it.
+        Some(_) => limit.min(
+            usize::try_from(state.config().upstream.max_buffered_response_mb)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(1024 * 1024),
+        ),
+        None => limit,
+    };
+    let declared = resp
+        .content_length()
+        .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+    if declared.is_some_and(|n| n > limit) {
+        return Err(too_large());
+    }
+    let mut held = None;
+    if let (Some(b), Some(n)) = (&budget, declared) {
+        charge_budget(b, &mut held, n).await?;
+    }
+    let mut buf = Vec::with_capacity(declared.unwrap_or(0));
     let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
+    loop {
+        let until = match (idle, deadline) {
+            (None, d) => d,
+            (Some(i), None) => Some(tokio::time::Instant::now() + i),
+            (Some(i), Some(d)) => Some(d.min(tokio::time::Instant::now() + i)),
+        };
+        let item = match until {
+            Some(u) => tokio::time::timeout_at(u, stream.next())
+                .await
+                .map_err(|_| {
+                    tracing::warn!("upstream response body timed out");
+                    upstream_timeout()
+                })?,
+            None => stream.next().await,
+        };
+        let Some(chunk) = item else { break };
         let chunk = chunk.map_err(|e| map_send_error(&e))?;
-        if buf.len() + chunk.len() > MAX_UPSTREAM_BODY {
-            return Err(ApiError::upstream(StatusCode::BAD_GATEWAY));
+        let len = buf.len() + chunk.len();
+        if len > limit {
+            return Err(too_large());
+        }
+        if let Some(b) = &budget {
+            charge_budget(b, &mut held, len).await?;
         }
         buf.extend_from_slice(&chunk);
     }
-    Ok(Bytes::from(buf))
+    Ok(BufferedBody {
+        bytes: Bytes::from(buf),
+        budget: held,
+    })
 }
 
-fn json_response(status: StatusCode, v: &Value) -> Response {
+/// A JSON response; the value is released once serialized.
+fn json_response(status: StatusCode, v: Value) -> Response {
+    let body = v.to_string();
+    drop(v);
+    json_bytes_response(status, body.into_bytes())
+}
+
+fn json_bytes_response(status: StatusCode, body: Vec<u8>) -> Response {
     (
         status,
         [(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         )],
-        v.to_string(),
+        body,
     )
         .into_response()
 }
 
-/// Upstream 4xx bodies are never echoed (they can carry prompt fragments,
-/// model paths and limits, and skip DLP); only this many bytes are read to
-/// look for an allowlisted `error.code`.
+/// Bytes of an upstream error body read to classify it (and to log); the
+/// rest is not read.
 const MAX_UPSTREAM_ERROR_BODY: usize = 16 * 1024;
+/// Bytes of an upstream error body written to the log.
+const MAX_LOGGED_ERROR_BODY: usize = 512;
 
-/// Maps a non-2xx upstream response to a fixed error (D111). Only the
-/// status class and an allowlisted `error.code` survive.
-async fn upstream_error(resp: reqwest::Response) -> ApiError {
-    let status = resp.status().as_u16();
-    if !(400..500).contains(&status) {
-        return ApiError::upstream(StatusCode::BAD_GATEWAY);
-    }
-    let mut code = None;
-    if resp
-        .content_length()
-        .is_none_or(|n| n <= MAX_UPSTREAM_ERROR_BODY as u64)
-    {
-        if let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(5), resp.bytes()).await {
-            if bytes.len() <= MAX_UPSTREAM_ERROR_BODY {
-                code = serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| {
-                    v.pointer("/error/code")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                });
-            }
-        }
-    }
-    sanitized_client_error(status, code.as_deref())
+/// At most [`LogLimiter::BURST`] log lines per [`LogLimiter::WINDOW`];
+/// the next admitted line reports how many were suppressed.
+struct LogLimiter {
+    /// Window start, seconds since `EPOCH` (process start).
+    window: std::sync::atomic::AtomicU64,
+    count: std::sync::atomic::AtomicU64,
+    suppressed: std::sync::atomic::AtomicU64,
 }
 
-fn sanitized_client_error(status: u16, code: Option<&str>) -> ApiError {
-    match (status, code) {
-        (_, Some("context_length_exceeded")) | (413, _) => ApiError::bad_request(
-            "context_length_exceeded",
-            "The request exceeds the model's context length.",
-        ),
-        (404, _) | (_, Some("model_not_found")) => ApiError::new(
-            StatusCode::NOT_FOUND,
-            "invalid_request_error",
-            "model_not_found",
-            "The requested model is not available.",
-        ),
-        (429, _) => {
+impl LogLimiter {
+    const BURST: u64 = 10;
+    const WINDOW: u64 = 60;
+
+    const fn new() -> Self {
+        Self {
+            window: std::sync::atomic::AtomicU64::new(0),
+            count: std::sync::atomic::AtomicU64::new(0),
+            suppressed: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// `Some(suppressed since the last admitted line)` or `None`.
+    fn admit(&self) -> Option<u64> {
+        use std::sync::atomic::Ordering::Relaxed;
+        static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let now = EPOCH
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_secs()
+            / Self::WINDOW;
+        let w = self.window.load(Relaxed);
+        if w != now
+            && self
+                .window
+                .compare_exchange(w, now, Relaxed, Relaxed)
+                .is_ok()
+        {
+            self.count.store(0, Relaxed);
+        }
+        if self.count.fetch_add(1, Relaxed) < Self::BURST {
+            Some(self.suppressed.swap(0, Relaxed))
+        } else {
+            self.suppressed.fetch_add(1, Relaxed);
+            None
+        }
+    }
+}
+
+/// Rate limit of upstream failure log lines (error bodies, encodings, the
+/// response budget). Process-wide: it only shapes the log.
+static UPSTREAM_LOG: LogLimiter = LogLimiter::new();
+
+/// `b` as one short log-safe line: invalid UTF-8 and control characters
+/// replaced, whitespace collapsed, cut at `max` bytes.
+fn log_text(b: &[u8], max: usize) -> String {
+    let text = String::from_utf8_lossy(&b[..b.len().min(max)]);
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let c = if c.is_control() { ' ' } else { c };
+        if !(c == ' ' && out.ends_with(' ')) {
+            out.push(c);
+        }
+    }
+    if b.len() > max {
+        out.push_str(" [...]");
+    }
+    out
+}
+
+/// Retry-After of an upstream reply in seconds (1..=300), when numeric.
+fn upstream_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|s| s.clamp(1, 300))
+}
+
+/// Maps a non-2xx upstream response to a client error (D111): Shield's own
+/// error type and code, and the upstream message only where it is useful
+/// and safe ([`crate::response::upstream_message_for_client`]). The status
+/// and a short, log-safe excerpt of the body are logged (rate-limited).
+async fn upstream_error(
+    state: &AppState,
+    ctx: &InspectCtx,
+    path: &str,
+    resp: reqwest::Response,
+) -> ApiError {
+    let status = resp.status().as_u16();
+    let retry_after = upstream_retry_after(resp.headers());
+    let encoded = resp
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"));
+    let body = read_prefix(resp, MAX_UPSTREAM_ERROR_BODY).await;
+    if let Some(n) = UPSTREAM_LOG.admit() {
+        // Error bodies can quote the request; log nothing the response DLP
+        // would not let through to a client.
+        let excerpt = if encoded {
+            "[compressed body]".to_string()
+        } else {
+            let t = log_text(&body, MAX_LOGGED_ERROR_BODY);
+            if crate::response::passes_response_dlp(state, ctx, &t) {
+                t
+            } else {
+                "[withheld: matched response DLP]".to_string()
+            }
+        };
+        tracing::warn!(
+            request_id = %ctx.request_id,
+            status,
+            path,
+            body = %excerpt,
+            suppressed = n,
+            "upstream error response"
+        );
+    }
+    let info = if encoded {
+        crate::response::UpstreamErrorBody::default()
+    } else {
+        crate::response::UpstreamErrorBody::from_bytes(&body)
+    };
+    let message = if matches!(status, 400 | 404 | 413 | 422 | 429 | 503) {
+        crate::response::upstream_message_for_client(state, ctx, info.message.as_deref())
+    } else {
+        None
+    };
+    sanitized_client_error(status, &info, message, retry_after)
+}
+
+/// Up to `max` bytes of a body (5 s at most; the rest is not read).
+async fn read_prefix(resp: reqwest::Response, max: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut stream = resp.bytes_stream();
+    let read = async {
+        while let Some(Ok(chunk)) = stream.next().await {
+            let room = max - buf.len();
+            buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            if buf.len() >= max {
+                break;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(5), read).await;
+    buf
+}
+
+/// The client error for an upstream status (D111). `message` replaces the
+/// fixed text of the classes that pass one through (400, 404 for a model,
+/// 413, 422, 429, 503).
+fn sanitized_client_error(
+    status: u16,
+    info: &crate::response::UpstreamErrorBody,
+    message: Option<String>,
+    retry_after: Option<u64>,
+) -> ApiError {
+    let msg = |fixed: &str| message.clone().unwrap_or_else(|| fixed.to_string());
+    match status {
+        // Credential / routing problems between Shield and the backend are
+        // not the client's business.
+        401 | 403 | 405 | 407 => ApiError::upstream(StatusCode::BAD_GATEWAY),
+        408 => upstream_timeout(),
+        429 => {
             let mut e = ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limit_error",
                 "upstream_busy",
-                "The model server is busy, retry later.",
+                msg("The model server is busy, retry later."),
             );
-            e.retry_after_s = Some(1);
+            e.retry_after_s = Some(retry_after.unwrap_or(1));
             e
         }
-        (408, _) => ApiError::upstream(StatusCode::GATEWAY_TIMEOUT),
-        // Credential / routing problems between Shield and the backend are
-        // not the client's business.
-        (401 | 403 | 405 | 407, _) => ApiError::upstream(StatusCode::BAD_GATEWAY),
+        503 => {
+            let mut e = ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server_error",
+                "upstream_unavailable",
+                msg("The model server is unavailable, retry later."),
+            );
+            e.retry_after_s = Some(retry_after.unwrap_or(1));
+            e
+        }
+        // Tracebacks and internals: never passed on.
+        500.. => ApiError::upstream(StatusCode::BAD_GATEWAY),
+        _ if status == 413 || info.context_length() => ApiError::bad_request(
+            "context_length_exceeded",
+            msg("The request exceeds the model's context length."),
+        ),
+        // The text heuristic only on a 404 (a 400 can mention a model
+        // path); an explicit code on any status.
+        _ if info.code.as_deref() == Some("model_not_found")
+            || (status == 404 && info.names_model()) =>
+        {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "invalid_request_error",
+                "model_not_found",
+                msg("The requested model is not available."),
+            )
+        }
+        // The backend does not serve this route (e.g. no embeddings model).
+        404 => ApiError::new(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "endpoint_not_supported",
+            "The model server does not serve this endpoint.",
+        ),
+        400 | 422 => ApiError::bad_request(
+            "upstream_rejected",
+            msg("The model server rejected the request."),
+        ),
         _ => ApiError::bad_request(
             "upstream_rejected",
             "The model server rejected the request.",
@@ -1711,25 +2078,82 @@ pub(crate) fn request_id_echo(
     }
 }
 
-/// [`request_id_echo`] for a proxied request: a failure is a 502 (before
-/// the status check, on every forwarded path, streaming or not).
+/// [`request_id_echo`] as the strict proxy verdict: a failure is a 502.
+/// [`verify_request_id`] applies it.
 fn check_request_id(
     headers: &HeaderMap,
     status: reqwest::StatusCode,
     request_id: Uuid,
     require: bool,
 ) -> Result<(), ApiError> {
-    match request_id_echo(headers, request_id, require, status.is_success()) {
-        Ok(()) => Ok(()),
-        Err(EchoFailure::Mismatch) => {
-            tracing::warn!(%request_id, "upstream x-request-id mismatch");
-            Err(ApiError::upstream(StatusCode::BAD_GATEWAY))
-        }
-        Err(EchoFailure::Missing) => {
-            tracing::warn!(%request_id, "upstream x-request-id missing (require_request_id_echo)");
-            Err(ApiError::upstream(StatusCode::BAD_GATEWAY))
-        }
+    request_id_echo(headers, request_id, require, status.is_success())
+        .map_err(|_| ApiError::upstream(StatusCode::BAD_GATEWAY))
+}
+
+/// Rule of the (rate-limited) event for a tolerated `x-request-id` mismatch.
+const RULE_REQUEST_ID_MISMATCH: &str = "upstream_request_id_mismatch";
+
+/// The echo check of a proxied request (before the status check, on every
+/// forwarded path). Enforced (502) only with
+/// `upstream.require_request_id_echo`: otherwise a mismatch, e.g. from a
+/// gateway between Shield and the model server that sets its own
+/// `x-request-id`, is logged and reported as a `system.degraded` event at
+/// most once per minute, and the response is used.
+async fn verify_request_id(
+    state: &AppState,
+    headers: &HeaderMap,
+    status: reqwest::StatusCode,
+    request_id: Uuid,
+    source: &Source,
+    path: &str,
+) -> Result<(), ApiError> {
+    let require = state.config().upstream.require_request_id_echo;
+    let Err(e) = check_request_id(headers, status, request_id, require) else {
+        return Ok(());
+    };
+    if require {
+        let why = match request_id_echo(headers, request_id, require, status.is_success()) {
+            Err(EchoFailure::Missing) => "missing (require_request_id_echo)",
+            _ => "mismatch",
+        };
+        tracing::warn!(%request_id, "upstream x-request-id {why}");
+        return Err(e);
     }
+    let Some(suppressed) = state
+        .inner
+        .event_gate
+        .admit(IpAddr::V4(Ipv4Addr::UNSPECIFIED), RULE_REQUEST_ID_MISMATCH)
+    else {
+        return Ok(());
+    };
+    let reason = format!(
+        "upstream x-request-id does not match Shield's (not enforced: \
+         upstream.require_request_id_echo is false){}",
+        if suppressed > 0 {
+            format!(" (+{suppressed} similar suppressed)")
+        } else {
+            String::new()
+        }
+    );
+    tracing::warn!(%request_id, suppressed, "{reason}");
+    let finding = Finding::deterministic(
+        DETECTOR,
+        RULE_REQUEST_ID_MISMATCH,
+        Category::ProtocolViolation,
+    )
+    .with_stage(Stage::ResponseFinal);
+    let ev = SecurityEvent::new(
+        EventKind::SystemDegraded,
+        source.clone(),
+        Stage::ResponseFinal,
+        Action::Allow,
+    )
+    .with_severity(Severity::Medium)
+    .with_request(request_id, path)
+    .with_findings(vec![finding])
+    .with_reason(reason);
+    state.registry().publish(&ev).await;
+    Ok(())
 }
 
 /// Output tokens estimated from a non-streaming response (~2 chars/token).
@@ -1765,22 +2189,32 @@ async fn forward_models(
     request_id: Uuid,
     key: Option<&crate::auth::KeyEntry>,
 ) -> Result<Response, ApiError> {
-    let resp = upstream_request(state, Method::GET, "/v1/models", request_id)
+    let path = "/v1/models";
+    let timeout = Duration::from_secs(state.config().upstream.timeout_s);
+    // Small and not generated: one total timeout for headers and body.
+    let resp = upstream_request(state, Method::GET, path, request_id)
+        .timeout(timeout)
         .send()
         .await
         .map_err(|e| map_send_error(&e))?;
-    check_request_id(
+    let source = Source::from_peer(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    verify_request_id(
+        state,
         resp.headers(),
         resp.status(),
         request_id,
-        state.config().upstream.require_request_id_echo,
-    )?;
+        &source,
+        path,
+    )
+    .await?;
     if !resp.status().is_success() {
-        return Err(upstream_error(resp).await);
+        let ctx = InspectCtx::new(request_id, source, Stage::ResponseFinal, path);
+        return Err(upstream_error(state, &ctx, path, resp).await);
     }
-    let bytes = read_limited(resp).await?;
-    let v: Value =
-        serde_json::from_slice(&bytes).map_err(|_| ApiError::upstream(StatusCode::BAD_GATEWAY))?;
+    let body = read_limited(state, resp, MAX_UPSTREAM_BODY, None, None).await?;
+    let v: Value = serde_json::from_slice(&body.bytes)
+        .map_err(|_| ApiError::upstream(StatusCode::BAD_GATEWAY))?;
+    drop(body);
     // Only allowlisted fields of each entry reach the client (RSP-4).
     let mut v = crate::response::rebuild_models(&v)
         .ok_or_else(|| ApiError::upstream(StatusCode::BAD_GATEWAY))?;
@@ -1793,9 +2227,21 @@ async fn forward_models(
             });
         }
     }
-    Ok(json_response(StatusCode::OK, &v))
+    Ok(json_response(StatusCode::OK, v))
 }
 
+/// Forwards a generation request and inspects the response.
+///
+/// Upstream limits (`upstream.*`):
+/// - streaming: the response headers must arrive within `timeout_s`; then
+///   only a gap of `idle_timeout_s` between chunks (and, if set, the total
+///   `max_stream_s`) ends the stream, with an error event
+///   ([`crate::sse::watch`]);
+/// - non-streaming: servers send the headers only when the whole answer is
+///   generated, so headers and body together get `max_response_s` (at
+///   least `timeout_s`; `0` = unbounded), and `idle_timeout_s` applies
+///   between body chunks. Bodies over `max_response_mb` get 502, and they
+///   count toward `max_buffered_response_mb` while held.
 async fn forward_generation(
     state: &AppState,
     endpoint: Endpoint,
@@ -1811,7 +2257,20 @@ async fn forward_generation(
             r.release();
         }
     };
-    let sent = upstream_request(state, Method::POST, path, ctx.request_id)
+    let up = &state.config().upstream;
+    let started = tokio::time::Instant::now();
+    let idle = secs(up.idle_timeout_s);
+    let (header_deadline, body_deadline) = if stream {
+        (
+            Some(started + Duration::from_secs(up.timeout_s)),
+            secs(up.max_stream_s).map(|d| started + d),
+        )
+    } else {
+        let total = secs(up.max_response_s).map(|d| d.max(Duration::from_secs(up.timeout_s)));
+        let deadline = total.map(|d| started + d);
+        (deadline, deadline)
+    };
+    let rb = upstream_request(state, Method::POST, path, ctx.request_id)
         .header(header::CONTENT_TYPE, "application/json")
         .header(
             header::ACCEPT,
@@ -1821,28 +2280,34 @@ async fn forward_generation(
                 "application/json"
             },
         )
-        .body(body)
-        .send()
-        .await;
-    let resp = match sent {
+        .body(body);
+    let resp = match send_until(rb, header_deadline).await {
         Ok(r) => r,
         Err(e) => {
             release(&mut held);
-            return Err(map_send_error(&e));
+            return Err(e);
         }
     };
-    if let Err(e) = check_request_id(
+    if let Err(e) = verify_request_id(
+        state,
         resp.headers(),
         resp.status(),
         ctx.request_id,
-        state.config().upstream.require_request_id_echo,
-    ) {
+        &ctx.source,
+        path,
+    )
+    .await
+    {
         release(&mut held);
         return Err(e);
     }
     if !resp.status().is_success() {
         release(&mut held);
-        return Err(upstream_error(resp).await);
+        return Err(upstream_error(state, &ctx, path, resp).await);
+    }
+    if let Err(e) = check_encoding(resp.headers()) {
+        release(&mut held);
+        return Err(e);
     }
     let is_sse = resp
         .headers()
@@ -1859,31 +2324,38 @@ async fn forward_generation(
             input_tokens,
             client_usage,
         } = held;
-        // The meter settles the quota from the upstream chunks (ING-5) and
-        // the in-flight slot is held until the body is done.
+        // The meter settles the quota from the upstream chunks (ING-5).
         let meter = StreamMeter::new(reservation, input_tokens);
+        let upstream = crate::sse::watch(
+            resp.bytes_stream(),
+            idle,
+            body_deadline.map(|d| (d, Duration::from_secs(up.max_stream_s))),
+        );
         let inspector = StreamInspector::new(
             state.clone(),
             endpoint,
-            Box::pin(resp.bytes_stream()),
+            upstream,
             ctx,
             Some(guard),
             Some(permit),
         )
         .with_meter(meter, client_usage);
-        let body = inspector.into_body_stream().map(move |item| {
-            let _ = &inflight;
-            item
-        });
-        return Ok((
+        // The in-flight slot is held until the stream task ends (done,
+        // client gone or stalled).
+        let body = inspector.into_client_body(inflight);
+        let mut r = (
             StatusCode::OK,
             [(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("text/event-stream"),
             )],
-            Body::from_stream(body),
+            body,
         )
-            .into_response());
+            .into_response();
+        // Reverse proxies (nginx) must not buffer the stream.
+        r.headers_mut()
+            .insert("x-accel-buffering", HeaderValue::from_static("no"));
+        return Ok(r);
     }
     if is_sse {
         // SSE where none was requested (or for embeddings): refuse rather
@@ -1892,23 +2364,48 @@ async fn forward_generation(
         return Err(ApiError::upstream(StatusCode::BAD_GATEWAY));
     }
 
-    let bytes = read_limited(resp).await?;
-    let mut v: Value =
-        serde_json::from_slice(&bytes).map_err(|_| ApiError::upstream(StatusCode::BAD_GATEWAY))?;
+    let limit = usize::try_from(up.max_response_mb.max(1))
+        .unwrap_or(usize::MAX)
+        .saturating_mul(1024 * 1024);
+    let BufferedBody { bytes, budget } =
+        match read_limited(state, resp, limit, body_deadline, idle).await {
+            Ok(b) => b,
+            Err(e) => {
+                // Out of response budget: the client is told to retry, so
+                // this attempt is not charged. (Other failures after the
+                // headers are charged in full, as before.)
+                if e.status == StatusCode::SERVICE_UNAVAILABLE {
+                    release(&mut held);
+                }
+                return Err(e);
+            }
+        };
+    if endpoint == Endpoint::Embeddings {
+        // Rebuilt from the allowlist: no upstream free text (RSP-3).
+        let rebuilt = crate::response::rebuild_embeddings(bytes, ctx.model.as_deref());
+        if let Some(r) = held.reservation.take() {
+            r.settle(
+                rebuilt
+                    .as_ref()
+                    .and_then(|(_, usage)| *usage)
+                    .unwrap_or(held.input_tokens),
+            );
+        }
+        drop(held);
+        let Some((out, _)) = rebuilt else {
+            return Err(ApiError::upstream(StatusCode::BAD_GATEWAY));
+        };
+        let resp = json_bytes_response(StatusCode::OK, out);
+        drop(budget);
+        return Ok(resp);
+    }
+    let parsed = serde_json::from_slice::<Value>(&bytes);
+    drop(bytes);
+    let mut v = parsed.map_err(|_| ApiError::upstream(StatusCode::BAD_GATEWAY))?;
     if let Some(r) = held.reservation.take() {
         let actual = usage_total(&v)
             .unwrap_or_else(|| held.input_tokens.saturating_add(estimate_output_tokens(&v)));
         r.settle(actual);
-    }
-    if endpoint == Endpoint::Embeddings {
-        // Rebuilt from the allowlist: no upstream free text (RSP-3).
-        match crate::response::rebuild_embeddings(&v, ctx.model.as_deref()) {
-            Some(rebuilt) => v = rebuilt,
-            None => {
-                drop(held);
-                return Err(ApiError::upstream(StatusCode::BAD_GATEWAY));
-            }
-        }
     }
     if endpoint.generates_text()
         && inspect_json_response(state, endpoint, &ctx, &mut v)
@@ -1919,7 +2416,148 @@ async fn forward_generation(
         return Err(ApiError::upstream(StatusCode::BAD_GATEWAY));
     }
     drop(held);
-    Ok(json_response(StatusCode::OK, &v))
+    let resp = json_response(StatusCode::OK, v);
+    drop(budget);
+    Ok(resp)
+}
+
+/// Upstream error mapping, log limiting and the response budget.
+#[cfg(test)]
+mod upstream_tests {
+    use super::*;
+    use crate::response::UpstreamErrorBody;
+
+    fn info(message: &str) -> UpstreamErrorBody {
+        UpstreamErrorBody {
+            message: Some(message.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn status_mapping() {
+        let none = UpstreamErrorBody::default();
+        let m = |s: &str| Some(s.to_string());
+        let cases: &[(u16, UpstreamErrorBody, Option<String>, u16, &str)] = &[
+            (400, none.clone(), None, 400, "upstream_rejected"),
+            (422, none.clone(), m("bad field"), 400, "upstream_rejected"),
+            (
+                400,
+                info("maximum context length is 4096 tokens"),
+                None,
+                400,
+                "context_length_exceeded",
+            ),
+            (413, none.clone(), None, 400, "context_length_exceeded"),
+            (
+                404,
+                info("The model `x` does not exist."),
+                None,
+                404,
+                "model_not_found",
+            ),
+            (404, info("Not Found"), None, 404, "endpoint_not_supported"),
+            (404, none.clone(), None, 404, "endpoint_not_supported"),
+            // A 400 that mentions a model path is not a missing model.
+            (
+                400,
+                info("weights for model not found"),
+                None,
+                400,
+                "upstream_rejected",
+            ),
+            (
+                400,
+                UpstreamErrorBody {
+                    code: Some("model_not_found".into()),
+                    ..Default::default()
+                },
+                None,
+                404,
+                "model_not_found",
+            ),
+            (429, none.clone(), None, 429, "upstream_busy"),
+            (503, none.clone(), None, 503, "upstream_unavailable"),
+            (500, info("CUDA error"), None, 502, "upstream_error"),
+            (502, none.clone(), None, 502, "upstream_error"),
+            (401, none.clone(), None, 502, "upstream_error"),
+            (408, none.clone(), None, 504, "upstream_timeout"),
+            (409, none.clone(), m("ignored"), 400, "upstream_rejected"),
+        ];
+        for (status, info, msg, want, code) in cases {
+            let e = sanitized_client_error(*status, info, msg.clone(), None);
+            assert_eq!(
+                (e.status.as_u16(), e.code),
+                (*want, *code),
+                "{status} {info:?}"
+            );
+        }
+        let e = sanitized_client_error(400, &none, m("passed"), None);
+        assert_eq!(e.message, "passed");
+        // 409 is not a passthrough class.
+        let e = sanitized_client_error(409, &none, m("x"), None);
+        assert_eq!(e.message, "The model server rejected the request.");
+        let e = sanitized_client_error(429, &none, None, Some(9));
+        assert_eq!(e.retry_after_s, Some(9));
+        let e = sanitized_client_error(503, &none, None, None);
+        assert_eq!(e.retry_after_s, Some(1));
+    }
+
+    #[test]
+    fn log_limiter_bursts_then_counts() {
+        let l = LogLimiter::new();
+        for _ in 0..LogLimiter::BURST {
+            assert_eq!(l.admit(), Some(0));
+        }
+        assert_eq!(l.admit(), None);
+        assert_eq!(l.admit(), None);
+        assert_eq!(l.suppressed.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn log_text_is_one_short_line() {
+        assert_eq!(log_text(b"a\n\n  b\x1b[31m", 100), "a b [31m");
+        assert_eq!(log_text(b"abcdef", 3), "abc [...]");
+    }
+
+    #[test]
+    fn encodings() {
+        let mut h = reqwest::header::HeaderMap::new();
+        assert!(check_encoding(&h).is_ok());
+        h.insert("content-encoding", "identity".parse().unwrap());
+        assert!(check_encoding(&h).is_ok());
+        h.insert("content-encoding", "gzip".parse().unwrap());
+        assert_eq!(check_encoding(&h).unwrap_err().code, "upstream_encoding");
+        h.insert("content-encoding", "identity, br".parse().unwrap());
+        assert!(check_encoding(&h).is_err());
+    }
+
+    /// Budget: grows per chunk, waits for room, then 503 with Retry-After;
+    /// released on drop.
+    #[tokio::test(start_paused = true)]
+    async fn budget_waits_then_refuses() {
+        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut a = None;
+        charge_budget(&sem, &mut a, 1000).await.unwrap();
+        charge_budget(&sem, &mut a, 3 * 1024).await.unwrap();
+        assert_eq!(a.as_ref().unwrap().num_permits(), 3);
+        let mut b = None;
+        let t0 = tokio::time::Instant::now();
+        let e = charge_budget(&sem, &mut b, 2 * 1024).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(e.retry_after_s, Some(2));
+        assert_eq!(t0.elapsed(), BUDGET_WAIT);
+        // Room freed while waiting: admitted.
+        let sem2 = sem.clone();
+        let waiter = tokio::spawn(async move {
+            let mut b = None;
+            charge_budget(&sem2, &mut b, 2 * 1024).await.map(|()| b)
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(a);
+        assert!(waiter.await.unwrap().unwrap().is_some());
+        assert_eq!(sem.available_permits(), 4);
+    }
 }
 
 #[cfg(test)]

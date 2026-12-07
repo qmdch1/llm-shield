@@ -1,10 +1,30 @@
 //! Server-Sent Events parsing and the streaming response inspector.
+//!
+//! Upstream timing ([`watch`]): once the stream has started, only a gap
+//! between chunks longer than `upstream.idle_timeout_s` (and, if set, the
+//! total `upstream.max_stream_s`) ends it. A stream that fails (timeout,
+//! transport error, an upstream `error` event, an overlong event, or an
+//! end without any response) ends with an OpenAI-style error event
+//! (`data: {"error": ...}`, no `[DONE]`) after the held-back text that
+//! passed inspection, so SDKs raise instead of returning a silently
+//! truncated answer.
+//!
+//! Client side ([`StreamInspector::into_client_body`]): the inspector runs
+//! in its own task feeding a small queue, so it notices a client that
+//! disconnected or stopped reading (`stream.client_stall_s`) even while
+//! the connection is not polling the body, and sends `: keepalive` SSE
+//! comments after `stream.keepalive_s` without output.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::future::Future;
 use std::pin::Pin;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
+use axum::body::Body;
 use bytes::Bytes;
 use futures::{FutureExt, Stream, StreamExt};
 use serde_json::{json, Map, Value};
@@ -16,8 +36,9 @@ use crate::moderation::{CheckResult, Moderation, StreamModeration};
 use crate::quota::StreamMeter;
 use crate::request::Endpoint;
 use crate::response::{
-    drop_logprobs, sanitize_choice, sanitize_message, sanitize_top_level, Blocked, ChoiceState,
-    CombinedScan, FieldKey, IdentKey, ResponseMeta, ResponseTracker, TEXT_FIELDS,
+    drop_logprobs, error_event, sanitize_choice, sanitize_message, sanitize_top_level,
+    upstream_stream_error, Blocked, ChoiceState, CombinedScan, FieldKey, IdentKey, ResponseMeta,
+    ResponseTracker, TEXT_FIELDS,
 };
 use crate::state::AppState;
 use crate::stream_shape::{Coalescer, EventWriter, LoopDetector};
@@ -109,7 +130,136 @@ const DRAIN_MAX_BYTES: usize = 32 * 1024;
 /// runtime.
 const DRAIN_MAX_ITEMS: usize = 256;
 
-type Upstream = Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>;
+/// Why an upstream stream ended early.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum UpstreamFailure {
+    /// The connection failed or the body was cut off.
+    #[error("upstream stream error: {0}")]
+    Transport(reqwest::Error),
+    /// No body data for `upstream.idle_timeout_s`.
+    #[error("no upstream data for {0:?}")]
+    Idle(Duration),
+    /// `upstream.max_stream_s` reached.
+    #[error("stream exceeded {0:?}")]
+    MaxDuration(Duration),
+}
+
+impl UpstreamFailure {
+    /// The error event sent to the client.
+    fn client_event(&self) -> Value {
+        match self {
+            Self::Transport(_) => error_event(
+                "The connection to the model server failed; the response is incomplete.",
+                "server_error",
+                "upstream_error",
+            ),
+            Self::Idle(_) => error_event(
+                "The model server stopped sending data; the response is incomplete.",
+                "server_error",
+                "upstream_timeout",
+            ),
+            Self::MaxDuration(_) => error_event(
+                "The response exceeded the maximum stream duration and is incomplete.",
+                "server_error",
+                "upstream_timeout",
+            ),
+        }
+    }
+}
+
+pub(crate) type Upstream = Pin<Box<dyn Stream<Item = Result<Bytes, UpstreamFailure>> + Send>>;
+
+/// Wraps an upstream body with the idle and total stream limits.
+///
+/// The idle timer runs only while the body is polled and has nothing to
+/// give: it is armed at the first empty poll after a chunk and disarmed by
+/// the next chunk. Time the reader spends elsewhere (a client that reads
+/// slowly) is not charged to the upstream, which in that case is held back
+/// by TCP flow control and has data ready when polled again.
+pub(crate) fn watch<S>(
+    inner: S,
+    idle: Option<Duration>,
+    deadline: Option<(tokio::time::Instant, Duration)>,
+) -> Upstream
+where
+    S: Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
+{
+    Box::pin(Watchdog {
+        inner: Box::pin(inner),
+        idle: idle.map(|d| (d, Box::pin(tokio::time::sleep(d)), false)),
+        deadline: deadline.map(|(at, d)| (Box::pin(tokio::time::sleep_until(at)), d)),
+        ended: false,
+    })
+}
+
+type RawUpstream = Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>;
+
+struct Watchdog {
+    inner: RawUpstream,
+    /// (limit, timer, armed)
+    idle: Option<(Duration, Pin<Box<tokio::time::Sleep>>, bool)>,
+    deadline: Option<(Pin<Box<tokio::time::Sleep>>, Duration)>,
+    ended: bool,
+}
+
+impl Stream for Watchdog {
+    type Item = Result<Bytes, UpstreamFailure>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.ended {
+            return Poll::Ready(None);
+        }
+        if let Some((timer, limit)) = this.deadline.as_mut() {
+            if timer.as_mut().poll(cx).is_ready() {
+                this.ended = true;
+                return Poll::Ready(Some(Err(UpstreamFailure::MaxDuration(*limit))));
+            }
+        }
+        match this.inner.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Ok(b))) => {
+                if let Some((_, _, armed)) = this.idle.as_mut() {
+                    *armed = false;
+                }
+                Poll::Ready(Some(Ok(b)))
+            }
+            Poll::Ready(Some(Err(e))) => {
+                this.ended = true;
+                Poll::Ready(Some(Err(UpstreamFailure::Transport(e))))
+            }
+            Poll::Ready(None) => {
+                this.ended = true;
+                Poll::Ready(None)
+            }
+            Poll::Pending => {
+                if let Some((limit, timer, armed)) = this.idle.as_mut() {
+                    if !*armed {
+                        *armed = true;
+                        timer.as_mut().reset(tokio::time::Instant::now() + *limit);
+                    }
+                    if timer.as_mut().poll(cx).is_ready() {
+                        this.ended = true;
+                        return Poll::Ready(Some(Err(UpstreamFailure::Idle(*limit))));
+                    }
+                }
+                Poll::Pending
+            }
+        }
+    }
+}
+
+/// Stream items queued between the inspector task and the connection.
+/// Small: a client that stops reading is noticed once the socket buffers
+/// and this queue are full.
+const CLIENT_QUEUE: usize = 4;
+/// SSE comment sent when nothing else was sent for `stream.keepalive_s`.
+pub(crate) const KEEPALIVE: &[u8] = b": keepalive\n\n";
+
+/// Ends a client body whose reader stopped reading (not a clean end, so a
+/// truncated stream is never mistaken for a complete one).
+#[derive(Debug, thiserror::Error)]
+#[error("client stopped reading the stream")]
+struct ClientStalled;
 
 pub(crate) struct StreamInspector {
     state: AppState,
@@ -132,6 +282,12 @@ pub(crate) struct StreamInspector {
     closing: bool,
     /// Send `[DONE]` once closing completes.
     close_with_done: bool,
+    /// Error event sent (instead of `[DONE]`) once closing completes.
+    error_event: Option<Value>,
+    /// JSON events received from upstream.
+    events_seen: u64,
+    /// Some upstream choice carried a `finish_reason`.
+    saw_finish: bool,
     tracker: ResponseTracker,
     moderation: Option<StreamModeration>,
     /// Finishing choice objects waiting for their final moderation.
@@ -193,6 +349,9 @@ impl StreamInspector {
             saw_done: false,
             closing: false,
             close_with_done: true,
+            error_event: None,
+            events_seen: 0,
+            saw_finish: false,
             tracker: ResponseTracker::default(),
             moderation,
             stash: BTreeMap::new(),
@@ -214,6 +373,71 @@ impl StreamInspector {
         self.meter = Some(meter);
         self.client_usage = client_usage;
         self
+    }
+
+    /// The response body for the client: the inspector runs in its own
+    /// task (see the module docs) together with `hold`, which is dropped
+    /// with it (when the stream ends, the client disconnects or the client
+    /// stalls).
+    pub(crate) fn into_client_body<H: Send + 'static>(self, hold: H) -> Body {
+        let cfg = &self.state.config().stream;
+        let keepalive = (cfg.keepalive_s > 0).then(|| Duration::from_secs(cfg.keepalive_s));
+        let stall = (cfg.client_stall_s > 0).then(|| Duration::from_secs(cfg.client_stall_s));
+        let request_id = self.ctx.request_id;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(CLIENT_QUEUE);
+        let stalled = Arc::new(AtomicBool::new(false));
+        let flag = stalled.clone();
+        tokio::spawn(async move {
+            let _hold = hold;
+            let body = self.into_body_stream();
+            futures::pin_mut!(body);
+            let mut last = tokio::time::Instant::now();
+            loop {
+                let next_keepalive = keepalive.map(|k| last + k);
+                let item = tokio::select! {
+                    biased;
+                    () = tx.closed() => return,
+                    item = body.next() => match item {
+                        Some(Ok(b)) => b,
+                        Some(Err(never)) => match never {},
+                        None => return,
+                    },
+                    () = sleep_until_tokio(next_keepalive), if next_keepalive.is_some() => {
+                        Bytes::from_static(KEEPALIVE)
+                    }
+                };
+                let sent = match stall {
+                    None => tx.send(item).await.is_ok(),
+                    Some(limit) => match tokio::time::timeout(limit, tx.send(item)).await {
+                        Ok(r) => r.is_ok(),
+                        Err(_) => {
+                            tracing::info!(
+                                %request_id,
+                                "client accepted no stream data for {limit:?}; aborting the response"
+                            );
+                            flag.store(true, Ordering::Release);
+                            false
+                        }
+                    },
+                };
+                if !sent {
+                    return;
+                }
+                last = tokio::time::Instant::now();
+            }
+        });
+        Body::from_stream(futures::stream::poll_fn(
+            move |cx| -> Poll<Option<Result<Bytes, ClientStalled>>> {
+                match rx.poll_recv(cx) {
+                    Poll::Ready(Some(b)) => Poll::Ready(Some(Ok(b))),
+                    Poll::Ready(None) if stalled.swap(false, Ordering::Acquire) => {
+                        Poll::Ready(Some(Err(ClientStalled)))
+                    }
+                    Poll::Ready(None) => Poll::Ready(None),
+                    Poll::Pending => Poll::Pending,
+                }
+            },
+        ))
     }
 
     pub(crate) fn into_body_stream(self) -> impl Stream<Item = Result<Bytes, Infallible>> + Send {
@@ -274,7 +498,7 @@ impl StreamInspector {
         }
     }
 
-    fn on_upstream(&mut self, item: Option<reqwest::Result<Bytes>>) {
+    fn on_upstream(&mut self, item: Option<Result<Bytes, UpstreamFailure>>) {
         match item {
             Some(Ok(bytes)) => match self.parser.push(&bytes) {
                 Ok(events) => {
@@ -286,23 +510,61 @@ impl StreamInspector {
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "upstream SSE overflow; closing stream");
-                    self.done = true;
+                    let id = self.ctx.request_id;
+                    tracing::warn!(request_id = %id, error = %e, "upstream SSE overflow");
+                    self.fail(error_event(
+                        "The model server sent an invalid stream; the response is incomplete.",
+                        "server_error",
+                        "upstream_error",
+                    ));
                 }
             },
             Some(Err(e)) => {
-                tracing::warn!(error = %e, "upstream stream error");
-                self.close(false);
+                let id = self.ctx.request_id;
+                tracing::warn!(request_id = %id, error = %e, "upstream stream failed");
+                self.fail(e.client_event());
             }
             None => {
                 if let Some(data) = self.parser.finish() {
                     self.handle_data(&data);
                 }
-                if !self.done && !self.closing {
-                    self.close(!self.saw_done);
+                if self.done || self.closing {
+                    return;
+                }
+                // Ended without `[DONE]` (some servers omit it). A stream
+                // that finished its choices is complete; anything else
+                // (nothing parseable at all, e.g. a compressed body, or
+                // cut off mid-answer) is not.
+                let id = self.ctx.request_id;
+                if self.events_seen == 0 {
+                    tracing::warn!(request_id = %id, "upstream stream ended without any event");
+                    self.fail(error_event(
+                        "The model server ended the stream without a response.",
+                        "server_error",
+                        "upstream_error",
+                    ));
+                } else if !self.saw_finish {
+                    tracing::warn!(request_id = %id, "upstream stream ended unfinished");
+                    self.fail(error_event(
+                        "The model server ended the stream before the response was complete.",
+                        "server_error",
+                        "upstream_error",
+                    ));
+                } else {
+                    self.close(true);
                 }
             }
         }
+    }
+
+    /// Upstream failed: release what passed inspection, then end with
+    /// `event` instead of `[DONE]`.
+    fn fail(&mut self, event: Value) {
+        if self.done || self.closing {
+            return;
+        }
+        self.error_event = Some(event);
+        self.close(false);
     }
 
     /// Handles a completed moderator check.
@@ -349,7 +611,9 @@ impl StreamInspector {
         for (_, c) in std::mem::take(&mut self.stash) {
             self.push_choice_value(c);
         }
-        if self.close_with_done && !self.saw_done {
+        if let Some(e) = self.error_event.take() {
+            self.push_data(&e);
+        } else if self.close_with_done && !self.saw_done {
             self.push_done();
         }
         self.done = true;
@@ -448,6 +712,24 @@ impl StreamInspector {
             tracing::debug!("dropping non-JSON SSE event from upstream");
             return;
         };
+        self.events_seen += 1;
+        if chunk.get("error").is_some_and(|e| !e.is_null())
+            || chunk.get("object").and_then(Value::as_str) == Some("error")
+        {
+            // An in-stream upstream error: forwarded as an error event (a
+            // known code, the message only when it is safe and passes the
+            // response DLP), never as a chunk without `choices`.
+            let id = self.ctx.request_id;
+            tracing::warn!(request_id = %id, "upstream sent an error event mid-stream");
+            let event = upstream_stream_error(&self.state, &self.ctx, &Value::Object(chunk));
+            self.fail(event);
+            return;
+        }
+        if let Some(Value::Array(cs)) = chunk.get("choices") {
+            self.saw_finish |= cs
+                .iter()
+                .any(|c| c.get("finish_reason").is_some_and(|f| !f.is_null()));
+        }
         if let Some(m) = self.meter.as_mut() {
             m.observe_chunk(&chunk);
         }
@@ -782,6 +1064,13 @@ async fn sleep_until(deadline: Option<Instant>) {
     }
 }
 
+async fn sleep_until_tokio(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(d).await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn next_check(m: &mut Option<StreamModeration>) -> CheckResult {
     match m {
         Some(m) => m.next().await,
@@ -1108,5 +1397,314 @@ mod tests {
         // Nothing after the block point reached the client.
         assert!(!text.contains(" w49"), "{text}");
         assert!(text.matches("poem").count() < 60);
+    }
+}
+
+/// Upstream timing, failure events and the client body task.
+#[cfg(test)]
+mod upstream_tests {
+    use super::*;
+    use futures::channel::mpsc;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use shield_config::Config;
+    use shield_core::{Registry, Source};
+
+    const S: Duration = Duration::from_secs(1);
+
+    fn raw_channel() -> (
+        mpsc::UnboundedSender<reqwest::Result<Bytes>>,
+        mpsc::UnboundedReceiver<reqwest::Result<Bytes>>,
+    ) {
+        mpsc::unbounded()
+    }
+
+    fn b(s: &'static str) -> reqwest::Result<Bytes> {
+        Ok(Bytes::from_static(s.as_bytes()))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_timer_fires_after_silence() {
+        let (tx, rx) = raw_channel();
+        let mut up = watch(rx, Some(5 * S), None);
+        tx.unbounded_send(b("a")).unwrap();
+        assert!(matches!(up.next().await, Some(Ok(_))));
+        let t0 = tokio::time::Instant::now();
+        assert!(matches!(
+            up.next().await,
+            Some(Err(UpstreamFailure::Idle(d))) if d == 5 * S
+        ));
+        assert_eq!(t0.elapsed(), 5 * S);
+        assert!(up.next().await.is_none());
+        drop(tx);
+    }
+
+    /// Data that arrived while the reader was busy elsewhere is returned,
+    /// however long that took; the timer restarts at the next empty poll.
+    #[tokio::test(start_paused = true)]
+    async fn reader_time_is_not_charged_to_the_upstream() {
+        let (tx, rx) = raw_channel();
+        let mut up = watch(rx, Some(5 * S), None);
+        tx.unbounded_send(b("a")).unwrap();
+        assert!(matches!(up.next().await, Some(Ok(_))));
+        // An empty poll arms the timer, then the reader is away for 20 s.
+        assert!(up.next().now_or_never().is_none());
+        tokio::time::sleep(20 * S).await;
+        tx.unbounded_send(b("b")).unwrap();
+        assert!(matches!(up.next().await, Some(Ok(x)) if x == "b"));
+        // Chunks 4 s apart never trip a 5 s idle limit.
+        let feeder = tokio::spawn(async move {
+            for _ in 0..3 {
+                tokio::time::sleep(4 * S).await;
+                tx.unbounded_send(b("c")).unwrap();
+            }
+            tx
+        });
+        for _ in 0..3 {
+            assert!(matches!(up.next().await, Some(Ok(_))));
+        }
+        let _tx = feeder.await.unwrap();
+        assert!(matches!(
+            up.next().await,
+            Some(Err(UpstreamFailure::Idle(_)))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn total_deadline_cuts_a_flowing_stream() {
+        let (tx, rx) = raw_channel();
+        let start = tokio::time::Instant::now();
+        let mut up = watch(rx, Some(5 * S), Some((start + 3 * S, 3 * S)));
+        tokio::spawn(async move {
+            loop {
+                if tx.unbounded_send(b("x")).is_err() {
+                    break;
+                }
+                tokio::time::sleep(S / 2).await;
+            }
+        });
+        let mut n = 0;
+        let end = loop {
+            match up.next().await {
+                Some(Ok(_)) => n += 1,
+                other => break other,
+            }
+        };
+        assert!(matches!(end, Some(Err(UpstreamFailure::MaxDuration(_)))));
+        assert_eq!(start.elapsed(), 3 * S);
+        assert!((5..=7).contains(&n), "{n}");
+    }
+
+    fn state(stream: &str) -> AppState {
+        let yaml = format!(
+            "upstream:\n  url: \"http://127.0.0.1:9\"\nauth:\n  keys:\n    - id: k\n      key: \"client-key-123\"\nintegrity_probe:\n  enabled: false\nstream:\n  padding: false\n{stream}"
+        );
+        let config = Arc::new(Config::from_yaml_str_with(&yaml, |_| None).expect("config"));
+        AppState::new(config, Registry::new()).expect("state")
+    }
+
+    fn inspector(state: AppState, items: Vec<Result<Bytes, UpstreamFailure>>) -> StreamInspector {
+        inspector_from(state, Box::pin(futures::stream::iter(items)))
+    }
+
+    fn inspector_from(state: AppState, upstream: Upstream) -> StreamInspector {
+        let ctx = InspectCtx::new(
+            uuid::Uuid::nil(),
+            Source::from_peer(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            Stage::ResponseChunk,
+            "/v1/chat/completions",
+        );
+        StreamInspector::new(state, Endpoint::ChatCompletions, upstream, ctx, None, None)
+    }
+
+    fn ev(v: Value) -> Result<Bytes, UpstreamFailure> {
+        Ok(Bytes::from(format!("data: {v}\n\n")))
+    }
+
+    fn content(t: &str) -> Result<Bytes, UpstreamFailure> {
+        ev(json!({"choices":[{"index":0,"delta":{"content":t},"finish_reason":null}]}))
+    }
+
+    fn finish() -> Result<Bytes, UpstreamFailure> {
+        ev(json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}))
+    }
+
+    async fn text(st: StreamInspector) -> String {
+        let parts: Vec<Bytes> = st.into_body_stream().map(|r| r.unwrap()).collect().await;
+        String::from_utf8(parts.concat()).unwrap()
+    }
+
+    /// (content text, last event; `None` for `[DONE]`).
+    fn outcome(text: &str) -> (String, Option<Value>) {
+        let mut out = String::new();
+        let mut last = None;
+        for e in text.split("\n\n").filter_map(|e| e.strip_prefix("data: ")) {
+            if e == "[DONE]" {
+                last = None;
+                continue;
+            }
+            let v: Value = serde_json::from_str(e).unwrap();
+            if let Some(t) = v["choices"][0]["delta"]["content"].as_str() {
+                out.push_str(t);
+            }
+            last = Some(v);
+        }
+        (out, last)
+    }
+
+    fn code(last: &Option<Value>) -> &str {
+        last.as_ref()
+            .and_then(|v| v["error"]["code"].as_str())
+            .unwrap_or("<none>")
+    }
+
+    #[tokio::test]
+    async fn failures_end_with_an_error_event() {
+        type Items = Vec<Result<Bytes, UpstreamFailure>>;
+        let cases: Vec<(Items, &str, &str)> = vec![
+            (
+                vec![content("Hel"), content("lo"), Err(UpstreamFailure::Idle(S))],
+                "Hello",
+                "upstream_timeout",
+            ),
+            (
+                vec![content("Hi"), Err(UpstreamFailure::MaxDuration(S))],
+                "Hi",
+                "upstream_timeout",
+            ),
+            // An upstream error event, then `[DONE]`: not a success.
+            (
+                vec![
+                    content("Hi"),
+                    ev(json!({"error":{"message":"engine died","code":500}})),
+                    Ok(Bytes::from_static(b"data: [DONE]\n\n")),
+                ],
+                "Hi",
+                "upstream_error",
+            ),
+            // Older vLLM shape.
+            (
+                vec![ev(json!({"object":"error","message":"bad","code":400}))],
+                "",
+                "upstream_rejected",
+            ),
+            // Nothing parseable (e.g. a compressed body).
+            (
+                vec![Ok(Bytes::from_static(b"\x1f\x8b\x08\x00garbage"))],
+                "",
+                "upstream_error",
+            ),
+            // Cut off cleanly before any choice finished.
+            (vec![content("par")], "par", "upstream_error"),
+        ];
+        for (items, want_text, want_code) in cases {
+            let t = text(inspector(state(""), items)).await;
+            let (got, last) = outcome(&t);
+            assert_eq!(got, want_text, "{t}");
+            assert_eq!(code(&last), want_code, "{t}");
+            assert!(!t.contains("[DONE]"), "{t}");
+        }
+    }
+
+    #[tokio::test]
+    async fn upstream_error_message_passes_when_safe() {
+        let items = vec![ev(json!({"error":{"message":"engine died","code":500}}))];
+        let (_, last) = outcome(&text(inspector(state(""), items)).await);
+        assert_eq!(last.unwrap()["error"]["message"], "engine died");
+        let items = vec![ev(
+            json!({"error":{"message":"see /opt/vllm/log.txt","code":500}}),
+        )];
+        let (_, last) = outcome(&text(inspector(state(""), items)).await);
+        assert_eq!(
+            last.unwrap()["error"]["message"],
+            "The model server reported an error during generation."
+        );
+    }
+
+    #[tokio::test]
+    async fn overlong_event_ends_with_an_error_event() {
+        let big = format!("data: {}", "x".repeat(MAX_EVENT_BYTES + 10));
+        let items = vec![content("ok "), Ok(Bytes::from(big))];
+        let (got, last) = outcome(&text(inspector(state(""), items)).await);
+        assert_eq!(got, "ok ");
+        assert_eq!(code(&last), "upstream_error");
+    }
+
+    /// Completed streams are unchanged: `[DONE]` is added when the
+    /// upstream omits it.
+    #[tokio::test]
+    async fn finished_stream_without_done_gets_done() {
+        let t = text(inspector(state(""), vec![content("ok"), finish()])).await;
+        assert!(t.ends_with("data: [DONE]\n\n"), "{t}");
+        assert!(!t.contains("error"), "{t}");
+    }
+
+    /// A silent upstream: keepalive comments every `keepalive_s`, then the
+    /// answer.
+    #[tokio::test(start_paused = true)]
+    async fn client_body_sends_keepalives_while_silent() {
+        let st = state("  keepalive_s: 15\n");
+        let upstream: Upstream = Box::pin(
+            futures::stream::once(async {
+                tokio::time::sleep(40 * S).await;
+                content("late")
+            })
+            .chain(futures::stream::iter(vec![finish()])),
+        );
+        let body = inspector_from(st, upstream).into_client_body(());
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        let t = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(t.starts_with(": keepalive\n\n: keepalive\n\ndata: "), "{t}");
+        assert_eq!(t.matches("keepalive").count(), 2, "{t}");
+        assert_eq!(outcome(&t).0, "late");
+        assert!(t.ends_with("data: [DONE]\n\n"));
+    }
+
+    /// Nobody reads the body: after `client_stall_s` the task ends, drops
+    /// what it holds (permits, upstream), and the body ends with an error.
+    #[tokio::test(start_paused = true)]
+    async fn client_body_aborts_a_stalled_reader() {
+        let st = state("  client_stall_s: 30\n  keepalive_s: 0\n");
+        let upstream: Upstream = Box::pin(futures::stream::unfold(0u64, |i| async move {
+            tokio::time::sleep(S / 10).await;
+            Some((content(&format!("{i} ")), i + 1))
+        }));
+        let (hold, released) = tokio::sync::oneshot::channel::<()>();
+        let body = inspector_from(st, upstream).into_client_body(hold);
+        let t0 = tokio::time::Instant::now();
+        let _ = released.await;
+        assert!(
+            t0.elapsed() >= 30 * S && t0.elapsed() < 32 * S,
+            "{:?}",
+            t0.elapsed()
+        );
+        let mut s = body.into_data_stream();
+        let mut items = 0;
+        let mut errored = false;
+        while let Some(r) = s.next().await {
+            match r {
+                Ok(_) => items += 1,
+                Err(_) => {
+                    errored = true;
+                    break;
+                }
+            }
+        }
+        assert!(errored, "a stalled body never ends cleanly");
+        assert!(items <= CLIENT_QUEUE, "{items}");
+    }
+
+    /// A departed client (body dropped) ends the task at once.
+    #[tokio::test(start_paused = true)]
+    async fn client_body_ends_when_the_client_leaves() {
+        let st = state("");
+        let upstream: Upstream = Box::pin(futures::stream::pending());
+        let (hold, released) = tokio::sync::oneshot::channel::<()>();
+        let body = inspector_from(st, upstream).into_client_body(hold);
+        tokio::time::sleep(S).await;
+        drop(body);
+        let t0 = tokio::time::Instant::now();
+        let _ = released.await;
+        assert!(t0.elapsed() < S, "{:?}", t0.elapsed());
     }
 }

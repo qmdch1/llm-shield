@@ -167,9 +167,10 @@ async fn upstream_4xx_body_is_sanitized() {
     let v: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(v["error"]["code"], "upstream_rejected");
 
+    // Only short messages without paths, hosts or long excerpts pass.
     *s.mock.fail.lock().unwrap() = Some((
         400,
-        json!({"error":{"message":"echo: secret","code":"context_length_exceeded"}}),
+        json!({"error":{"message":"echo: secret in /srv/prompts/system.txt","code":"context_length_exceeded"}}),
     ));
     let v: Value = s.chat(chat_body("hi", false)).await.json().await.unwrap();
     assert_eq!(v["error"]["code"], "context_length_exceeded");
@@ -181,7 +182,17 @@ async fn upstream_4xx_body_is_sanitized() {
 
 #[tokio::test]
 async fn upstream_request_id_mismatch_is_rejected() {
-    let s = start(|y| y, |r| r).await;
+    // Enforced with `require_request_id_echo` (tolerated otherwise).
+    let s = start(
+        |y| {
+            y.replace(
+                "upstream:\n",
+                "upstream:\n  require_request_id_echo: true\n",
+            )
+        },
+        |r| r,
+    )
+    .await;
     *s.mock.echo_request_id.lock().unwrap() = Some("not-our-id".into());
     assert_eq!(status_of(&s, chat_body("hi", false)).await, 502);
 }
