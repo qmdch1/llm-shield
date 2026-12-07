@@ -6,7 +6,7 @@ A **Rust security proxy** that sits in front of on-prem LLMs (vLLM, Ollama, llam
 - **Stops data from leaking out on its own**: response DLP, a default-deny egress guard, and request-context binding stop data from leaving when no request asked for it.
 - **Alerts and history**: blocked events are sent to registered webhook hosts and stored in a tamper-evident (hash-chained) history database.
 
-> **Status**: the proxy, inbound detection and policy, response DLP, history (hash chain), webhook alerts, auto-block, admin API, Egress Guard, guard-model integration (Llama Guard / TEI), tool-call guard, mTLS / JWT auth, and the one-command setup (`shield start`, `shield set`, `shield status`) are implemented. See [08. Implementation](docs/08-implementation.md).
+> **Status**: the proxy, inbound detection and policy, response DLP, history (hash chain), webhook alerts, auto-block, admin API, Egress Guard, guard-model integration (Llama Guard / TEI), tool-call guard, mTLS / JWT auth, and the one-command setup (`shield start`, `shield set`, `shield status`) are implemented. See [08. Implementation](docs/08-implementation.md). Upgrading from 0.1.0? Defaults and behaviour changed: read [Upgrading from 0.1.0](docs/INSTALL.md#upgrading-from-010) first.
 
 ## 1. Install
 
@@ -21,7 +21,7 @@ shield set output mask                                                          
 shield start                                                                            # finds the LLM, creates the config, serves on :8443
 ```
 
-`shield status` shows the settings and whether the LLM is reachable; `shield test alert` sends a test alert. After changing a setting while Shield is running, restart it. If the LLM runs on another machine, point Shield at it once with `shield set upstream http://<host>:<port>`.
+`shield status` shows the settings and whether the LLM is reachable; `shield test alert` sends a test alert. After changing a setting while Shield is running, restart it (SIGHUP does not reload the config). `shield --check` runs the startup pre-flight and lists optional components that would disable themselves. If the LLM runs on another machine, point Shield at it once with `shield set upstream http://<host>:<port>`.
 
 To let an AI coding agent (Claude Code, Codex, Cursor) do this for you: `Install https://github.com/qmdch1/llm-shield in front of the LLM on my server. Follow AGENTS.md.`
 
@@ -90,12 +90,13 @@ cargo run --release -p shield-bench --features mimalloc -- --scenario stream --c
 | [03. Rust design](docs/03-rust-design.md) | Workspace, crates, core traits, request flow |
 | [04. Alerts and history](docs/04-notification-history.md) | Webhook API spec, host registration, history schema, block records |
 | [05. Defense techniques](docs/05-defense-techniques.md) | 120 defense techniques (D1–D120), deterministic vs. probabilistic, rationale |
-| [06. Auto-block](docs/06-auto-block.md) | Target selection, immediate-block signals, staged blocking |
+| [06. Auto-block](docs/06-auto-block.md) | Target selection, what counts as a strike, shared IPs, immediate-block signals, staged blocking |
 | [07. Threat research](docs/07-threat-research.md) | Summary of the attack technique catalog |
 | [08. Implementation](docs/08-implementation.md) | Crate layout, request processing order, extension points |
 | [09. Egress Guard](docs/09-egress-guard.md) | Forward proxy, allowlist, DNS pinning, request binding, deployment |
 | [10. Guard model](docs/10-guard-model.md) | Llama Guard / TEI classifier integration |
-| [Install guide](docs/INSTALL.md) | Binary, Docker, source, client configuration, upgrade, uninstall |
+| [Install guide](docs/INSTALL.md) | Binary, Docker, source, client configuration, shutdown and degraded mode, upgrade, uninstall |
+| [Upgrading from 0.1.0](docs/INSTALL.md#upgrading-from-010) | Changed defaults, new error codes and behaviour changes operators must know |
 | [AGENTS.md](AGENTS.md) | Install procedure for AI agents |
 | [Example config](config/shield.example.yaml) | Full configuration file example |
 
@@ -103,7 +104,7 @@ cargo run --release -p shield-bench --features mimalloc -- --scenario stream --c
 
 | Stage | Scope |
 |---|---|
-| Done | Reverse proxy (incl. streaming), auth (API keys, mTLS, JWT), rate limits, rule detection, Korean PII / secret DLP, canaries, webhook alerts, history DB, auto-block, shadow mode, Egress Guard + request-context binding, nftables templates, guard models, tool-call guard, tenant prefix-cache isolation, stream shaping, daily/monthly token quotas, dangerous-code output scanning, detection CPU budget, kernel-level drop of repeat attackers (nftables), admin TLS/mTLS |
+| Done | Reverse proxy (incl. streaming), auth (API keys, mTLS, JWT), rate limits, rule detection, Korean PII / secret DLP, canaries, webhook alerts, history DB, auto-block, shadow mode, Egress Guard + request-context binding, nftables templates, guard models, tool-call guard, tenant prefix-cache isolation, stream shaping, daily/monthly token quotas, dangerous-code output scanning, detection CPU budget, kernel-level drop of repeat attackers (nftables), admin TLS/mTLS, long-stream and large-context robustness (idle timeouts, SSE keepalives, 128k-context limits), strikes from attack evidence only, graceful degradation of optional components |
 | Next | ONNX classifier, hot reload, Prometheus metrics |
 | Later | Indirect-injection inspection, full DNS guard, admin UI, multi-tenant policies |
 

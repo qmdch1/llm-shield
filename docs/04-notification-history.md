@@ -64,7 +64,8 @@ X-Shield-Signature: v1=<hex(HMAC_SHA256(secret, timestamp + "." + body))>   # wh
 | `egress.blocked` | The LLM server's external communication was blocked |
 | `principal.quarantined` / `principal.released` | An IP, user, or key was quarantined or released |
 | `digest` | Summary of events grouped during the deduplication window |
-| `system.degraded` | Problems with Shield itself, such as detector failure or a switch to fail-open |
+| `system.degraded` | Problems with Shield itself: detector failure, a switch to fail-open, an optional component that disabled itself (rule `component_disabled`: admin or egress listener, kernel drop, integrity prompts file, notify target, history store, canary file), a full disk pausing history inserts |
+| `system.checkpoint` | A signed audit-chain checkpoint (about 96 a day). Delivered only to targets whose `types` list this type explicitly (`system.checkpoint` or `system.*`); a target with no `types` or `*` does not receive it |
 | `system.model_integrity` | Upstream refusal integrity check (D120) failed (critical) or recovered. Sudden drop in refusal rate, drop versus baseline, `/v1/models` mismatch |
 
 `evidence` always contains only a masked excerpt (up to 200 characters).
@@ -82,6 +83,10 @@ notify:
       types: ["inbound.*", "egress.*"]   # optional, default is all
       secret: ${SOC_HOOK_SECRET}         # optional, adds a signature header if present
       format: generic                    # optional: generic | slack (default: slack for hooks.slack.com)
+  allowed_nets: ["10.0.0.0/8"]           # optional: internal networks webhook targets may resolve to
+  rate_per_minute: 60                    # per target; 0 = unlimited
+  rate_burst: 30
+  max_pending_per_target: 10000          # 0 = unlimited
 ```
 
 Or from the command line (edits the config file; restart to apply):
@@ -112,7 +117,10 @@ POST   /admin/notify/targets/{id}/test  # send a test event
 - Exponential backoff retries (1s → 5s → 30s → 5m → 30m → 1h), then `dead` after 24 hours.
 - Per-host circuit breaker.
 - Deduplication window (default 5 minutes) keyed on (key, category), with grouped summaries.
-- **SSRF prevention**: registered URLs are validated for scheme (https) and allowed address ranges.
+- **SSRF prevention**: registered URLs are validated for scheme (https) and allowed address ranges. Private and internal addresses are refused unless they fall in `notify.allowed_nets` (or the `SHIELD_NOTIFY_ALLOWED_NETS` environment variable), which is how an on-prem receiver such as `10.0.0.0/8` is allowed. Loopback, link-local (including cloud metadata) and catch-all entries stay refused unless listed exactly.
+- **Rate limit** (`rate_per_minute`, default 60, `rate_burst`, default 30): per target, a sustained flood of alerts cannot overwhelm the receiver. Messages over the budget are folded into a periodic digest per event type. `system.*` events and digests are never rate limited.
+- **Bounded backlog**: at most `max_pending_per_target` (default 10000) undelivered deliveries are kept per target; beyond it the oldest lowest-severity ones are dropped and counted.
+- **Secrets**: a webhook secret that cannot be decrypted (for example the key file changed) fails that target's deliveries (the delivery's `last_error` says so, an error is logged) instead of sending them unsigned. Webhook URLs, which can carry credentials in the path, are not included in error messages (only the host is).
 
 ## 4. Attack Record Fields
 
@@ -213,11 +221,23 @@ GET  /admin/blocks/history?target=ip:10.20.3.47
 POST /admin/blocks/{target}/release
 GET  /admin/deliveries?status=failed|dead
 POST /admin/deliveries/{id}/retry
-GET  /admin/audit/verify                      # verify hash chain integrity
+GET  /admin/audit/verify                      # full hash chain walk (see section 7)
+POST /admin/blocks/{target}/forgive           # reset strikes and level of a principal without a block
+GET  /admin/status                            # degraded components, history mode, notify state (`ok` is false when anything is degraded)
 ```
 
-## 7. Retention and Privacy
+`POST /admin/blocks/{target}/release` also clears the principal's strikes, escalation level and risk score ([06](06-auto-block.md)).
 
-- `events` are kept for 365 days and `request_log` for 90 days by default, then automatically deleted.
+## 7. Operation and Failure Behaviour
+
+- **History never blocks startup.** If the database cannot be opened (or its key file is writable by others), Shield starts with a bounded in-memory store (10,000 events): webhooks still work, blocks live in memory, an ERROR is logged and `system.degraded` is emitted. Fix the cause and restart. `GET /admin/status` shows `history_mode` (`durable` or `memory`).
+- **Key files** (`history.raw_encryption_key_file`, the chain key): group- or world-readable files are accepted with a warning (`chmod 600`); files writable by others are refused and history degrades as above.
+- **Verification** is incremental from the last signed checkpoint, so it stays cheap on a large history. A full walk of the whole chain runs only through `GET /admin/audit/verify`; it is single-flight and rate limited (429 while another run is in progress or too soon after the last).
+- **Disk protection.** `history.min_free_disk_mb` (default 1024) and `history.min_free_disk_pct` (default 2): below the smaller of the two watermarks non-critical events, request-log rows and raw bodies are not written, a `system.degraded` event is raised, and writing resumes by itself when space returns. `history.max_db_mb` (default 0 = off) removes the oldest events early when the database exceeds the cap, with a signed retention anchor. The SQLite WAL is capped at 64 MiB.
+- **Admin audit.** A state-changing admin request (block, release, notify target change, checkpoint) is refused with 503 when its audit row cannot be written. Failed admin logins are throttled per client IP (10 a minute, then 429).
+
+## 8. Retention and Privacy
+
+- `events` are kept for 365 days and `request_log` for 90 days by default, then automatically deleted. `history.retention` values are clamped: 0 becomes 1 day and anything above 36500 is lowered to 36500 (with a warning).
 - Raw prompts are not stored by default. If `store_raw: true` is enabled for forensics, they are encrypted with AES-GCM and stored in a separate table.
 - IP addresses and user IDs may be treated as personal information, so access to the admin API is permission-controlled and queries are logged.

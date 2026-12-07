@@ -51,7 +51,8 @@ See [06. Auto-block](06-auto-block.md).
 
 ## 6. Operational Features
 
-- **Hot reload**: rule and policy YAML are applied without a restart (`arc-swap` + file watch).
+- **Configuration changes**: restart Shield to apply them (hot reload is not implemented; SIGHUP is ignored). Blocks can be added and released at runtime through the admin API.
 - **Shadow mode**: a mode that only detects and records without blocking. Used for false-positive tuning in the early stage of adoption.
-- **Failure policy**: on detector error or timeout, `fail-closed` (default) or `fail-open`.
-- **Admin API**: block history lookup, unblocking, rule testing (`POST /admin/test`), `/healthz`, `/metrics`. Exposed only on a localhost or mTLS-only port.
+- **Failure policy**: on detector error or timeout, `fail-closed` (default; the client gets 503 `inspection_unavailable` with `Retry-After`, never a 403 or a strike) or `fail-open`. The guard model has its own `guard.failure_policy` (default open).
+- **Degraded mode**: optional components that cannot start (admin listener, egress listener, kernel drop, history store, notify targets, canary file) disable themselves with an ERROR and a `system.degraded` event instead of stopping Shield; `shield --check` lists them.
+- **Admin API**: block history lookup, unblocking and forgiving, `GET /admin/status`, `/admin/metrics`. Exposed only on a localhost or mTLS-only port.
