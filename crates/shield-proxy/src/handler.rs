@@ -21,16 +21,23 @@
 //!    lock itself out, and a refused tunnel gains an attacker nothing.
 //!    Browser origin control + DNS-rebinding Host check (D106, after the
 //!    per-IP rate limit; `/healthz` gets the Host check only); CORS
-//!    preflights from allowlisted origins are answered here.
-//! 3. per-client in-flight cap
+//!    preflights from allowlisted origins are answered here. App origins
+//!    (`null`, `file://`, `app://`...) with credentials are decided after
+//!    authentication (a valid key or JWT passes).
+//! 3. per-client in-flight cap (credentialed requests counted apart,
+//!    against `max_inflight_per_client_authenticated`)
 //! 4. path/method allowlist (probe events)
 //! 5. API key / JWT auth
 //! 6. block list (key/user)
-//! 7. per-user (key + user) and per-key rate limits
+//! 7. per-user (key + user) and per-key rate limits; JWT users each get
+//!    a bucket at the policy key's rate (optional `jwt_org_rpm` ceiling)
 //! 8. body limits, strict JSON, validation, global concurrency (after the
 //!    body), RBAC
 //! 9. cumulative principal risk (D45), tool hygiene + inbound detectors,
-//!    oracle-probing check (D75) -> policy
+//!    oracle-probing check (D75) -> policy. A fail-closed block caused by
+//!    detector failures alone is 503 `inspection_unavailable` with
+//!    `Retry-After` (413 `inspection_budget_exceeded` for the byte
+//!    allowance), never a block-list violation.
 //! 10. token quota reservation
 //! 11. forward upstream (cache salt, decoy tool, response inspection)
 //!
@@ -316,7 +323,9 @@ pub async fn handle(State(state): State<AppState>, req: Request) -> Response {
         .cloned()
         .unwrap_or_else(|| Arc::new(BrowserGuard::from_config(state.config())));
     let cors = guard.cors_origin(req.headers());
-    let mut resp = match handle_inner(&state, request_id, &guard, req).await {
+    // An app origin (desktop client) accepted after authentication.
+    let mut cors_app = None;
+    let mut resp = match handle_inner(&state, request_id, &guard, req, &mut cors_app).await {
         Ok(r) => r,
         Err(e) => e.into_response(),
     };
@@ -329,7 +338,7 @@ pub async fn handle(State(state): State<AppState>, req: Request) -> Response {
         header::VARY,
         HeaderValue::from_static("Authorization, X-Shield-User, Origin"),
     );
-    if let Some(origin) = cors {
+    if let Some(origin) = cors.or(cors_app) {
         crate::origin::apply_cors(h, origin);
     }
     h.insert(
@@ -514,12 +523,60 @@ fn truncate_path(p: &str) -> String {
     p.chars().take(120).collect()
 }
 
-fn origin_rejected() -> ApiError {
+/// 403 for a browser origin / Host rejection, naming the setting that
+/// allows it.
+fn origin_rejected(rule: &str) -> ApiError {
+    let msg = if rule == crate::origin::RULE_HOST {
+        "Browser requests to this host name are not allowed (DNS-rebinding protection). \
+         To allow it, add the name to inbound.http.browser.allowed_hosts."
+    } else {
+        "Browser requests from this origin are not allowed. To allow a web app, add its \
+         origin to inbound.http.browser.allowed_origins (desktop apps are accepted with a \
+         valid API key: inbound.http.browser.allow_app_origins)."
+    };
     ApiError::new(
         StatusCode::FORBIDDEN,
         "invalid_request_error",
         "origin_not_allowed",
-        "Browser requests from this origin or host are not allowed.",
+        msg,
+    )
+}
+
+/// 404 that lists the served routes (`inbound.allowed_paths`) and points
+/// Ollama / Responses API clients at the OpenAI-compatible routes.
+fn route_not_found(path: &str, allowed: &[String]) -> ApiError {
+    let routes: Vec<String> = allowed
+        .iter()
+        .filter_map(|p| Endpoint::from_path(p).map(|e| format!("{} {p}", e.method())))
+        .collect();
+    let hint = if path.starts_with("/api/") {
+        " Ollama clients: use the OpenAI-compatible base URL ending in /v1 \
+         (Ollama's native /api/* routes are not served)."
+    } else if path.starts_with("/v1/responses") {
+        " The Responses API is not served: use /v1/chat/completions."
+    } else if !path.starts_with("/v1/") {
+        " Use the OpenAI-compatible base URL ending in /v1."
+    } else {
+        ""
+    };
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        "invalid_request_error",
+        "not_found",
+        format!(
+            "Unknown route. Supported routes: {}.{hint}",
+            routes.join(", ")
+        ),
+    )
+}
+
+/// 413 naming the limit and its setting.
+fn payload_too_large(limit_kb: usize) -> ApiError {
+    ApiError::new(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "invalid_request_error",
+        "payload_too_large",
+        format!("Request body too large: the limit is {limit_kb} KiB (inbound.max_body_kb)."),
     )
 }
 
@@ -582,6 +639,7 @@ async fn handle_inner(
     request_id: Uuid,
     guard: &BrowserGuard,
     req: Request,
+    cors_app: &mut Option<HeaderValue>,
 ) -> Result<Response, ApiError> {
     // 0. Liveness: answered before anything that can emit an event or
     // touch per-client state, so container health checks (from loopback,
@@ -592,7 +650,7 @@ async fn handle_inner(
         if guard.action == InboundAction::Block
             && guard.check_host(req.uri(), req.headers()).is_err()
         {
-            return Err(origin_rejected());
+            return Err(origin_rejected(crate::origin::RULE_HOST));
         }
         if wants_upgrade(req.headers()) {
             return Ok(refuse_upgrade(req.version()));
@@ -720,17 +778,35 @@ async fn handle_inner(
 
     // Browser origin control and DNS-rebinding Host check (D106). After
     // the per-IP rate limit; events are aggregated per address and rule.
+    // App origins (desktop clients: `null`, `file://`, `app://`...) that
+    // present credentials are decided after authentication instead.
+    let mut deferred_origin: Option<(Rejection, HeaderValue)> = None;
     if guard.enabled() {
         let alert = guard.action == InboundAction::Alert;
-        let verdict = guard
-            .check_host(req.uri(), req.headers())
-            .and_then(|()| guard.check_origin(req.headers()));
-        let cors = match verdict {
-            Ok(origin) => origin,
-            Err(rej) => {
+        // `true`: a Host rejection under `strict_host` (never deferred).
+        let verdict = match guard.check_host(req.uri(), req.headers()) {
+            Err(rej) => Err((rej, guard.strict_host())),
+            Ok(()) => guard
+                .check_origin(req.headers())
+                .map_err(|rej| (rej, false)),
+        };
+        let preflight = crate::origin::is_preflight(&method, req.headers())
+            && Endpoint::from_path(&path).is_some()
+            && cfg.inbound.allowed_paths.contains(&path);
+        let app_origin = guard.app_origin(req.headers());
+        let cors = match (verdict, app_origin) {
+            (Ok(origin), _) => origin,
+            // A preflight never carries credentials: answered so the app
+            // can send the real request, which must then authenticate.
+            (Err((_, false)), Some(origin)) if preflight => Some(origin),
+            (Err((rej, false)), Some(origin)) if presents_token => {
+                deferred_origin = Some((rej, origin));
+                None
+            }
+            (Err((rej, _)), _) => {
                 cx.origin_event(&rej, alert).await;
                 if !alert {
-                    return Err(origin_rejected());
+                    return Err(origin_rejected(rej.rule));
                 }
                 None
             }
@@ -738,10 +814,7 @@ async fn handle_inner(
         // CORS preflight (carries no credentials): answered before auth
         // for the served API paths. Without an allowlisted origin (alert
         // mode) the answer has no CORS headers, so the browser fails it.
-        if crate::origin::is_preflight(&method, req.headers())
-            && Endpoint::from_path(&path).is_some()
-            && cfg.inbound.allowed_paths.contains(&path)
-        {
+        if preflight {
             return Ok(guard.preflight_response(cors));
         }
     }
@@ -829,7 +902,7 @@ async fn handle_inner(
             )
             .await;
         }
-        return Err(ApiError::not_found());
+        return Err(route_not_found(&path, &cfg.inbound.allowed_paths));
     };
     if method != endpoint.method() {
         cx.transport_event(
@@ -925,6 +998,19 @@ async fn handle_inner(
             return Err(err);
         }
     };
+    // App origin with credentials (step 2): a valid key or JWT passes and
+    // gets CORS headers; anything else gets the deferred rejection.
+    if let Some((rej, origin)) = deferred_origin {
+        if key.is_some() {
+            *cors_app = Some(origin);
+        } else {
+            let alert = guard.action == InboundAction::Alert;
+            cx.origin_event(&rej, alert).await;
+            if !alert {
+                return Err(origin_rejected(rej.rule));
+            }
+        }
+    }
     source.key_id = key.as_ref().map(|k| k.id.clone());
     // End-user identity: JWT claim > mTLS certificate > signed header.
     // Externally verified identities are escaped into unambiguous
@@ -1059,7 +1145,7 @@ async fn handle_inner(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<usize>().ok());
     if declared.is_some_and(|n| n > limit) {
-        return Err(ApiError::payload_too_large());
+        return Err(payload_too_large(cfg.inbound.max_body_kb));
     }
     // Total timeout plus a minimum average rate after a grace period, so
     // a slow POST cannot hold a connection and an in-flight slot for the
@@ -1076,7 +1162,7 @@ async fn handle_inner(
     .await
     {
         Ok(b) => b,
-        Err(BodyError::TooLarge) => return Err(ApiError::payload_too_large()),
+        Err(BodyError::TooLarge) => return Err(payload_too_large(cfg.inbound.max_body_kb)),
         Err(BodyError::Timeout) => return Err(ApiError::request_timeout()),
         Err(BodyError::TooSlow) => {
             cx.transport_event(
@@ -1092,14 +1178,11 @@ async fn handle_inner(
     };
     let permit = global_permit(state)?;
 
-    let parsed = match crate::strict_json::parse(&bytes, cfg.inbound.json_max_depth) {
+    let depth = cfg.inbound.json_max_depth;
+    let parsed = match crate::strict_json::parse(&bytes, depth) {
         Ok(v) => v,
         Err(e) => {
-            let rule = match e {
-                crate::strict_json::StrictJsonError::DuplicateKey => "json_duplicate_key",
-                crate::strict_json::StrictJsonError::TooDeep => "json_too_deep",
-                crate::strict_json::StrictJsonError::Syntax(_) => "json_syntax",
-            };
+            let rule = e.rule_id();
             cx.transport_event(
                 Category::ProtocolViolation,
                 rule,
@@ -1110,7 +1193,7 @@ async fn handle_inner(
             .await;
             return Err(ApiError::bad_request(
                 "invalid_json",
-                "Request body is not valid JSON.",
+                e.client_message(depth),
             ));
         }
     };
