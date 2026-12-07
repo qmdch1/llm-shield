@@ -295,8 +295,11 @@ async fn probabilistic_findings_accumulate_strikes() {
     let b = ab_keys(&cfg(BASE), &clock);
     let s = src("192.168.0.9", Some("team-a"), None);
     let v = viol(s.clone(), Stage::RequestPrompt, prob());
+    // Separate attempts (identical repeats within a minute count once).
     assert!(b.record_violation(&v).await.is_none());
+    clock.advance(Duration::from_secs(61));
     assert!(b.record_violation(&v).await.is_none());
+    clock.advance(Duration::from_secs(61));
     let info = b.record_violation(&v).await.expect("third strike blocks");
     assert_eq!(info.strike_count, 3);
     assert_eq!(info.target, Principal::Key("team-a".into()));
@@ -481,14 +484,16 @@ async fn ipv6_rotation_inside_a_64_is_aggregated() {
         .await
         .is_none());
 
-    // Strikes aggregate too: probabilistic findings from rotating addresses.
-    let c = cfg("identity_priority: [ip]\nescalation: [10m]\n");
+    // Strikes aggregate too: probabilistic findings from rotating addresses
+    // (legacy IP policy: three strikes; separate attempts).
+    let c = cfg("identity_priority: [ip]\nescalation: [10m]\nshared_ip_policy: block\n");
     let b = ab(&c, &clock);
     let mut last = None;
     for host in ["2001:db8:9:9::1", "2001:db8:9:9::2", "2001:db8:9:9::3"] {
         last = b
             .record_violation(&viol(src(host, None, None), Stage::RequestPrompt, prob()))
             .await;
+        clock.advance(Duration::from_secs(61));
     }
     assert_eq!(last.expect("third strike blocks").strike_count, 3);
 

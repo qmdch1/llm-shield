@@ -190,10 +190,16 @@ async fn path_not_allowed_and_admin_probe() {
         |r| r.with_blocklist(bl)
     })
     .await;
+    // Health / discovery paths polled by front-ends (Ollama provider) and
+    // unknown paths are a plain 404 (`path_not_allowed`), never a strike;
+    // management endpoints and scanner targets are probes (OPS-3).
     for (method, path) in [
         ("POST", "/api/pull"),
         ("GET", "/metrics"),
-        ("POST", "/api/generate"),
+        ("GET", "/.env"),
+        ("GET", "/api/tags"),
+        ("POST", "/api/delete"),
+        ("GET", "/health"),
     ] {
         let resp = s
             .client

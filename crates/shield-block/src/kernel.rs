@@ -52,6 +52,24 @@
 //! unbounded processes and a dropped removal is repaired. Failures are
 //! logged at most once a minute and reported once per failure streak as a
 //! `system.degraded` event.
+//!
+//! # Self-repair
+//!
+//! The worker keeps a mirror of what the sets should contain (every
+//! accepted operation and snapshot, with absolute deadlines). Once it has
+//! received a first snapshot ([`KernelDrop::try_resync`], sent after
+//! [`crate::AutoBlock::restore`]) it re-syncs the sets from that mirror:
+//!
+//! - every `kernel_drop.resync_interval` (default 5 min), so elements lost
+//!   to a firewall reload (e.g. a firewalld reload that flushed or
+//!   re-created the table) come back without traffic;
+//! - after any failed `nft` invocation, with exponential backoff
+//!   ([`KernelDropOptions::retry_backoff`] .. [`MAX_RETRY_BACKOFF`]), so a
+//!   failed removal (e.g. of an indefinite element after an admin release)
+//!   or addition is repaired.
+//!
+//! Any failure also marks the handle dirty, so the next block-map sweep
+//! sends a fresh snapshot (no earlier than the current backoff).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -86,6 +104,10 @@ pub const RESYNC_CHUNK: usize = 512;
 pub const MAX_ELEMENT_TIMEOUT: Duration = Duration::from_secs(23 * 24 * 3600);
 /// Minimum interval between two failure log lines.
 const LOG_EVERY: Duration = Duration::from_secs(60);
+/// Default first retry delay after a failed `nft` invocation.
+pub const DEFAULT_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+/// Longest retry delay after repeated failures.
+pub const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(300);
 /// Longest name accepted for a table or set.
 const MAX_NAME: usize = 64;
 
@@ -538,6 +560,9 @@ pub struct KernelDropStats {
     pub commands_failed: AtomicU64,
     /// Full re-syncs executed.
     pub resyncs: AtomicU64,
+    /// Re-syncs the worker ran from its own mirror (periodic or after a
+    /// failure); also counted in `resyncs`.
+    pub repairs: AtomicU64,
 }
 
 /// Point-in-time copy of [`KernelDropStats`].
@@ -548,6 +573,7 @@ pub struct KernelDropCounters {
     pub commands_ok: u64,
     pub commands_failed: u64,
     pub resyncs: u64,
+    pub repairs: u64,
 }
 
 /// Tunables of [`KernelDrop::spawn`].
@@ -558,6 +584,12 @@ pub struct KernelDropOptions {
     /// Receives one `system.degraded` event per failure streak (the
     /// history sink in production, which feeds the notifier).
     pub events: Option<Arc<dyn EventSink>>,
+    /// Overrides `kernel_drop.resync_interval` (tests); `Some(ZERO)`
+    /// disables the periodic re-sync.
+    pub resync_interval: Option<Duration>,
+    /// First retry delay after a failed invocation (doubles per failure
+    /// up to [`MAX_RETRY_BACKOFF`]).
+    pub retry_backoff: Duration,
 }
 
 impl Default for KernelDropOptions {
@@ -566,8 +598,20 @@ impl Default for KernelDropOptions {
             queue_capacity: DEFAULT_QUEUE_CAPACITY,
             max_batch: DEFAULT_MAX_BATCH,
             events: None,
+            resync_interval: None,
+            retry_backoff: DEFAULT_RETRY_BACKOFF,
         }
     }
+}
+
+/// State shared between the handle and the worker.
+#[derive(Debug, Default)]
+struct Shared {
+    /// An operation was dropped or an invocation failed: a full re-sync
+    /// from the block map is due.
+    dirty: AtomicBool,
+    /// After a failure: no snapshot is requested before this instant.
+    not_before: std::sync::Mutex<Option<Instant>>,
 }
 
 enum Msg {
@@ -583,8 +627,7 @@ pub struct KernelDrop {
     after_level: u8,
     tx: mpsc::Sender<Msg>,
     stats: Arc<KernelDropStats>,
-    /// An operation was dropped: a full re-sync is due.
-    dirty: AtomicBool,
+    shared: Arc<Shared>,
 }
 
 impl fmt::Debug for KernelDrop {
@@ -611,16 +654,27 @@ impl KernelDrop {
             .map_err(|_| KernelDropError("auto_block.kernel_drop needs a Tokio runtime".into()))?;
         let (tx, rx) = mpsc::channel(opts.queue_capacity.max(1));
         let stats = Arc::new(KernelDropStats::default());
+        let shared = Arc::new(Shared::default());
+        let interval = opts.resync_interval.unwrap_or(cfg.resync_interval.0);
+        let first_backoff = opts.retry_backoff.max(Duration::from_millis(1));
         let worker = Worker {
             target: target.clone(),
             runner,
             stats: stats.clone(),
+            shared: shared.clone(),
             events: opts.events,
             max_batch: opts.max_batch.max(1),
             failures: 0,
             suppressed_logs: 0,
             last_log: None,
             notified: false,
+            mirror: HashMap::new(),
+            initialized: false,
+            resync_interval: (!interval.is_zero()).then_some(interval),
+            next_periodic: None,
+            retry_at: None,
+            first_backoff,
+            backoff: first_backoff,
         };
         rt.spawn(worker.run(rx));
         Ok(Self {
@@ -628,7 +682,7 @@ impl KernelDrop {
             after_level: cfg.after_level.max(1),
             tx,
             stats,
-            dirty: AtomicBool::new(false),
+            shared,
         })
     }
 
@@ -648,6 +702,7 @@ impl KernelDrop {
             commands_ok: self.stats.commands_ok.load(Ordering::Relaxed),
             commands_failed: self.stats.commands_failed.load(Ordering::Relaxed),
             resyncs: self.stats.resyncs.load(Ordering::Relaxed),
+            repairs: self.stats.repairs.load(Ordering::Relaxed),
         }
     }
 
@@ -659,7 +714,7 @@ impl KernelDrop {
                 self.stats.queued.fetch_add(1, Ordering::Relaxed);
             }
             Err(e) => {
-                self.dirty.store(true, Ordering::Relaxed);
+                self.shared.dirty.store(true, Ordering::Relaxed);
                 let n = self.stats.dropped.fetch_add(1, Ordering::Relaxed) + 1;
                 if n.is_power_of_two() {
                     let closed = matches!(e, mpsc::error::TrySendError::Closed(_));
@@ -675,16 +730,33 @@ impl KernelDrop {
         match self.tx.try_send(Msg::Resync(entries)) {
             Ok(()) => true,
             Err(_) => {
-                self.dirty.store(true, Ordering::Relaxed);
+                self.shared.dirty.store(true, Ordering::Relaxed);
                 false
             }
         }
     }
 
-    /// True (and cleared) when an operation was dropped since the last
-    /// call, so the caller should send a snapshot with [`Self::try_resync`].
+    /// True (and cleared) when an operation was dropped or an `nft`
+    /// invocation failed since the last call, so the caller should send a
+    /// snapshot with [`Self::try_resync`]. After a failure this stays
+    /// false (and the re-sync due) until the retry backoff has passed.
     pub fn take_resync_due(&self) -> bool {
-        self.dirty.swap(false, Ordering::Relaxed)
+        if !self.shared.dirty.load(Ordering::Relaxed) {
+            return false;
+        }
+        let waiting = self
+            .shared
+            .not_before
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|t| Instant::now() < t);
+        !waiting && self.shared.dirty.swap(false, Ordering::Relaxed)
+    }
+
+    /// A full re-sync is pending (an operation was dropped or an
+    /// invocation failed and no snapshot was sent since).
+    pub fn resync_pending(&self) -> bool {
+        self.shared.dirty.load(Ordering::Relaxed)
     }
 
     /// Waits until everything queued before this call has been executed
@@ -701,17 +773,98 @@ struct Worker {
     target: NftTarget,
     runner: Arc<dyn NftRunner>,
     stats: Arc<KernelDropStats>,
+    shared: Arc<Shared>,
     events: Option<Arc<dyn EventSink>>,
     max_batch: usize,
     failures: u64,
     suppressed_logs: u64,
     last_log: Option<Instant>,
     notified: bool,
+    /// What the sets should contain: element -> deadline (`None` = until
+    /// removed). Authoritative once `initialized`.
+    mirror: HashMap<Element, Option<Instant>>,
+    /// A full snapshot has been received.
+    initialized: bool,
+    resync_interval: Option<Duration>,
+    next_periodic: Option<Instant>,
+    /// A failed invocation is retried (as a re-sync from the mirror) then.
+    retry_at: Option<Instant>,
+    first_backoff: Duration,
+    backoff: Duration,
 }
 
 impl Worker {
+    /// Next timer: a pending retry or the periodic re-sync.
+    fn next_wake(&self) -> Option<Instant> {
+        [self.retry_at, self.next_periodic]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    fn mirror_apply(&mut self, op: &Op, now: Instant) {
+        match *op {
+            Op::Add { element, timeout } => {
+                self.mirror
+                    .insert(element, timeout.and_then(|t| now.checked_add(t)));
+            }
+            Op::Remove { element } => {
+                self.mirror.remove(&element);
+            }
+        }
+    }
+
+    fn mirror_replace(&mut self, entries: &[(Element, Option<Duration>)], now: Instant) {
+        self.mirror = entries
+            .iter()
+            .map(|(e, t)| (*e, t.and_then(|t| now.checked_add(t))))
+            .collect();
+        self.initialized = true;
+    }
+
+    /// The mirror as re-sync entries (expired elements dropped).
+    fn mirror_entries(&mut self, now: Instant) -> Vec<(Element, Option<Duration>)> {
+        self.mirror.retain(|_, d| d.is_none_or(|d| d > now));
+        self.mirror
+            .iter()
+            .map(|(e, d)| (*e, d.map(|d| d.saturating_duration_since(now))))
+            .collect()
+    }
+
+    /// Periodic or retry re-sync from the mirror. Before the first
+    /// snapshot the mirror is not authoritative: only ask for one.
+    async fn repair(&mut self) {
+        self.retry_at = None;
+        self.next_periodic = None;
+        if !self.initialized {
+            self.shared.dirty.store(true, Ordering::Relaxed);
+            return;
+        }
+        let entries = self.mirror_entries(Instant::now());
+        self.stats.repairs.fetch_add(1, Ordering::Relaxed);
+        self.resync(entries).await;
+    }
+
     async fn run(mut self, mut rx: mpsc::Receiver<Msg>) {
-        while let Some(first) = rx.recv().await {
+        loop {
+            let first = match self.next_wake() {
+                Some(at) => {
+                    match tokio::time::timeout_at(tokio::time::Instant::from_std(at), rx.recv())
+                        .await
+                    {
+                        Ok(Some(m)) => m,
+                        Ok(None) => break,
+                        Err(_) => {
+                            self.repair().await;
+                            continue;
+                        }
+                    }
+                }
+                None => match rx.recv().await {
+                    Some(m) => m,
+                    None => break,
+                },
+            };
             let mut pending: HashMap<Element, Op> = HashMap::new();
             let mut resync = None;
             let mut barrier = None;
@@ -720,12 +873,15 @@ impl Worker {
             // this loop from executing.
             let mut budget = self.max_batch.saturating_mul(8);
             while let Some(msg) = next.take() {
+                let now = Instant::now();
                 match msg {
                     Msg::Op(op) => {
+                        self.mirror_apply(&op, now);
                         pending.insert(op.element(), op);
                     }
                     // A snapshot supersedes everything queued before it.
                     Msg::Resync(entries) => {
+                        self.mirror_replace(&entries, now);
                         pending.clear();
                         resync = Some(entries);
                     }
@@ -769,8 +925,34 @@ impl Worker {
         }
         self.stats.resyncs.fetch_add(1, Ordering::Relaxed);
         if ok {
+            // The sets now match the mirror: nothing left to retry.
+            self.retry_at = None;
+            self.backoff = self.first_backoff;
             tracing::info!(target: "shield::block", elements = n, table = %self.target.table, "kernel_drop sets re-synced");
         }
+        if self.initialized {
+            self.next_periodic = self
+                .resync_interval
+                .and_then(|i| Instant::now().checked_add(i));
+        }
+    }
+
+    /// Records a failure: the handle becomes dirty (the block map sends a
+    /// snapshot after the backoff) and, once the mirror is authoritative,
+    /// the worker retries a full re-sync itself.
+    fn schedule_retry(&mut self) {
+        let now = Instant::now();
+        let at = now.checked_add(self.backoff);
+        *self
+            .shared
+            .not_before
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = at;
+        self.shared.dirty.store(true, Ordering::Relaxed);
+        if self.initialized && self.retry_at.is_none() {
+            self.retry_at = at;
+        }
+        self.backoff = (self.backoff * 2).min(MAX_RETRY_BACKOFF.max(self.first_backoff));
     }
 
     async fn exec(&mut self, args: Vec<String>) -> bool {
@@ -787,6 +969,7 @@ impl Worker {
             Err(e) => {
                 self.stats.commands_failed.fetch_add(1, Ordering::Relaxed);
                 self.failures += 1;
+                self.schedule_retry();
                 self.log_failure(&e);
                 if !self.notified {
                     self.notified = true;

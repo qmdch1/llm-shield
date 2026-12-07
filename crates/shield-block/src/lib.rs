@@ -56,14 +56,48 @@
 //!   credentials, and step 6 must run for every request after
 //!   authentication (see the crate report / `docs`).
 //!
+//! # Production safety (OPS-3)
+//!
+//! - **Only attacks are strikes.** [`counts_as_strike`] drops findings
+//!   that are not evidence of an attack by the requester: detector
+//!   failures (timeouts, guard outages, detection budget), risk-engine
+//!   verdicts, request-shape / parameter-policy rejections, rate limits,
+//!   auth failures (counted separately), indirect injection and anything
+//!   found in tool results, retrieved documents, responses or egress
+//!   ([`NON_STRIKE_STAGES`], [`NON_STRIKE_RULES`]). Operators can add rule
+//!   ids / categories with `auto_block.no_strike_rules`.
+//! - **Retries are one strike.** The same (rule id, stage) from one
+//!   principal counts once per `auto_block.strike_dedup_window` (60 s).
+//! - **Shared IPs.** IP-only principals (unauthenticated clients, or an
+//!   `identity_priority` that resolves to the IP) may be a NAT or a chat
+//!   front-end used by many people: `auto_block.shared_ip_policy`
+//!   (default `threshold`: `ip_strike_threshold` strikes, content instant
+//!   triggers count as one strike). Evidence for a client address taken
+//!   from `X-Forwarded-For` (via a trusted proxy) never escalates past
+//!   level 1 automatically.
+//! - **Operator allowlists.** `never_block_keys` / `never_block_users`
+//!   (alert / log only, like `never_block_ip`).
+//! - **Recovery.** [`AutoBlock::release`] and [`AutoBlock::forgive`] reset
+//!   the principal's strikes and escalation level (the audit rows stay);
+//!   [`AutoBlock::add_release_hook`] lets other components (risk engine)
+//!   forget the principal too.
+//! - **Bounded persistence.** Evicted blocks and blocks that expired while
+//!   Shield was stopped delete their `active_blocks` row; restore keeps at
+//!   most the in-memory cap.
+//!
 //! # Kernel drop
 //!
-//! With [`AutoBlock::with_kernel_drop`] (`auto_block.kernel_drop`), IP
-//! blocks at escalation level `>= after_level`, and indefinite IP blocks,
-//! are also added to an nftables set so their packets are dropped by the
-//! kernel ([`kernel`]). Only [`Principal::Ip`] and unauthenticated-IP blocks
-//! qualify; key / user blocks and key-from-IP blocks never do (other users
-//! may share the IP), nor addresses in (or overlapping) `never_block_ip` /
+//! With [`AutoBlock::with_kernel_drop`] (`auto_block.kernel_drop`), some IP
+//! blocks at escalation level `>= after_level` (and indefinite ones) are
+//! also added to an nftables set so their packets are dropped by the
+//! kernel ([`kernel`]). The kernel drops *every* packet of the address,
+//! so only all-scope [`Principal::Ip`] blocks qualify, and only when they
+//! come from a human ([`AutoBlock::block_manual`]) or from attack evidence
+//! (not probe-only, not auth failures, not detector failures) whose client
+//! address was the TCP peer (not taken from `X-Forwarded-For`).
+//! Unauthenticated-IP blocks never qualify (they must not affect
+//! authenticated users behind the same NAT), nor key / user / key-from-IP
+//! blocks, addresses in (or overlapping) `never_block_ip` /
 //! `trusted_proxies`, loopback or unspecified addresses, nor anything in
 //! shadow mode. Every change of a qualifying block (apply, manual block,
 //! release, expiry, eviction) recomputes the kernel element of that IP.
@@ -71,7 +105,7 @@
 
 pub mod kernel;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
@@ -81,7 +115,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ipnet::{IpNet, Ipv4Net};
 use serde::Serialize;
-use shield_config::{AutoBlockConfig, EscalationStep, Identity, Mode};
+use shield_config::{AutoBlockConfig, EscalationStep, Identity, Mode, SharedIpPolicy};
 use shield_core::{BlockInfo, BlockList, Category, Finding, Principal, Source, Stage, Violation};
 use shield_history::{BlockOp, HistoryError, HistorySink, SharedClock, SystemClock};
 
@@ -105,6 +139,97 @@ pub const KEY_FROM_IP_PREFIX: &str = "key-ip:";
 /// Duration used when an automatic block lands on a `manual` escalation
 /// step without [`AutoBlockOptions::max_auto_level`] allowing it.
 pub const AUTO_FALLBACK_BLOCK: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// Stages whose findings never count as strikes: the text came from a
+/// third party (tool output, retrieved documents) or from the model /
+/// upstream, not from the requester.
+pub const NON_STRIKE_STAGES: &[Stage] = &[
+    Stage::ToolResult,
+    Stage::RagContext,
+    Stage::ResponseChunk,
+    Stage::ResponseFinal,
+    Stage::Egress,
+];
+
+/// Rule ids that never count as strikes although their category may
+/// (`resource_abuse`, `other.*`): oversized or long-running but legitimate
+/// agent requests, detection that could not run, and verdicts of the risk
+/// engine (which re-derives them from earlier blocks). Listed explicitly
+/// so a re-categorised rule stays excluded; every id must exist in the
+/// source tree (checked by a test).
+pub const NON_STRIKE_RULES: &[&str] = &[
+    // Detection could not run (fail-closed) / budget (D114): CPU load or a
+    // large input, not intent. Emitted for deadline and byte exhaustion.
+    "detector_failure",
+    "detect_budget_exhausted",
+    "guard_input_too_long",
+    "circuit_breaker_open",
+    "moderator_failure",
+    // Risk engine (D45 / D75): blocks derived from earlier evidence.
+    "risk.cumulative",
+    "risk.oracle",
+    // Request shape / parameter policy (coding agents, chat front-ends).
+    "server_owned_field",
+    "server_owned_field_stripped",
+    "unknown_field",
+    "denied_parameter",
+    "tool_not_allowed",
+    "tool_max_rounds",
+    "tool_max_declared",
+    "tool_duplicate_name",
+    "tool_confusable_name",
+    "tool_definition_changed",
+    "tool_pin_mismatch",
+    "tool_args_after_complete",
+    "max_input_tokens",
+    "max_messages",
+    "repetition_flood",
+];
+
+/// Detector ids whose findings never count as strikes (the risk engine).
+pub const NON_STRIKE_DETECTORS: &[&str] = &["shield.risk"];
+
+/// Built-in strike filter: `false` for findings that are not evidence of
+/// an attack by the requester (see the crate docs). Genuine injection,
+/// jailbreak, special-token / tag smuggling, probes, known exploits,
+/// smuggling and abuse findings (and unknown / custom categories) count.
+pub fn counts_as_strike(f: &Finding) -> bool {
+    if NON_STRIKE_STAGES.contains(&f.stage)
+        || NON_STRIKE_RULES.contains(&f.rule_id.as_str())
+        || NON_STRIKE_DETECTORS.contains(&f.detector.as_str())
+    {
+        return false;
+    }
+    match &f.category {
+        // Not an attack by the requester: client bugs / policy, limits,
+        // auth (brute force is counted by `record_auth_failure`), detector
+        // outages, data the user is allowed to handle, third-party text.
+        Category::DetectorFailure
+        | Category::ParamPolicy
+        | Category::ProtocolViolation
+        | Category::RateLimit
+        | Category::PathNotAllowed
+        | Category::AuthFailure
+        | Category::IndirectInjection
+        | Category::Pii(_)
+        | Category::Secret
+        // Canary leaks: block the response only; a human decides the cause.
+        | Category::Canary => false,
+        // Risk-engine categories (`other.risk.*`) and tool-definition
+        // drift (agent upgrades).
+        Category::Other(name) => !(name.starts_with("risk.") || name == "tool_definition"),
+        _ => true,
+    }
+}
+
+/// Default number of strikes before an IP-only principal is blocked.
+pub const DEFAULT_IP_STRIKE_THRESHOLD: u32 = 10;
+
+/// Most targets whose block history is looked up one by one on restore.
+const MAX_RESTORE_LOOKUPS: usize = 256;
+
+/// Called with the canonical principal after a release / forgive.
+pub type ReleaseHook = Arc<dyn Fn(&Principal) + Send + Sync>;
 
 /// Options not (yet) present in [`AutoBlockConfig`].
 #[derive(Clone)]
@@ -205,6 +330,21 @@ impl Key {
         }
     }
 
+    /// `other` is this key or one of the scoped keys it covers (an IP
+    /// covers its unauthenticated-IP and key-from-IP keys, a key its
+    /// key-from-IP keys).
+    fn covers(&self, other: &Key) -> bool {
+        if self == other {
+            return true;
+        }
+        match (self, other) {
+            (Key::P(Principal::Ip(ip)), Key::Anon(a)) => ip == a,
+            (Key::P(Principal::Ip(ip)), Key::Shared(_, a)) => ip == a,
+            (Key::P(Principal::Key(k)), Key::Shared(kk, _)) => k == kk,
+            _ => false,
+        }
+    }
+
     /// String stored in `active_blocks.target` / `block_history.target`.
     fn persisted(&self) -> String {
         match self {
@@ -236,7 +376,14 @@ struct ActiveBlock {
     strike_count: u32,
     /// Violations recorded while the block was active.
     suppressed: u64,
+    /// May be dropped in the kernel (see the crate docs): a manual IP
+    /// block, or an automatic all-scope IP block from attack evidence
+    /// whose client address was the TCP peer.
+    kernel: bool,
 }
+
+/// Strike de-duplication key: (principal, rule id, stage).
+type DedupKey = (Key, String, Stage);
 
 #[derive(Debug)]
 struct State {
@@ -247,6 +394,8 @@ struct State {
     blocks: HashMap<Key, VecDeque<DateTime<Utc>>>,
     /// Failed authentications per aggregated IP.
     auth_failures: HashMap<IpAddr, VecDeque<DateTime<Utc>>>,
+    /// When a (principal, rule, stage) last counted as a strike.
+    recent: HashMap<DedupKey, DateTime<Utc>>,
     last_sweep: Option<DateTime<Utc>>,
 }
 
@@ -257,9 +406,21 @@ impl State {
             strikes: HashMap::new(),
             blocks: HashMap::new(),
             auth_failures: HashMap::new(),
+            recent: HashMap::new(),
             last_sweep: None,
         }
     }
+}
+
+/// What [`AutoBlock::apply`] records besides the key.
+struct ApplyCtx {
+    strike_count: u32,
+    request_id: Option<uuid::Uuid>,
+    note: Option<String>,
+    /// Automatic escalation stops here (below `max_auto_level`).
+    level_cap: Option<u8>,
+    /// See [`ActiveBlock::kernel`].
+    kernel: bool,
 }
 
 /// Auto-block [`BlockList`] implementation.
@@ -280,9 +441,16 @@ pub struct AutoBlock {
     auto_manual_allowed: bool,
     ipv6_prefix: u8,
     max_tracked: usize,
+    never_block_keys: HashSet<String>,
+    never_block_users: HashSet<String>,
+    shared_ip_policy: SharedIpPolicy,
+    ip_strike_threshold: u32,
+    dedup_window: chrono::Duration,
+    no_strike_rules: Vec<String>,
     clock: SharedClock,
     history: Option<Arc<HistorySink>>,
     kernel: Option<KernelDrop>,
+    release_hooks: Mutex<Vec<ReleaseHook>>,
     state: Mutex<State>,
 }
 
@@ -302,6 +470,16 @@ impl std::fmt::Debug for AutoBlock {
 pub struct Released {
     pub target: Principal,
     pub level: u8,
+}
+
+/// Outcome of [`AutoBlock::forgive`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Forgiven {
+    pub target: Principal,
+    /// Highest level of the blocks that were released, if any was active.
+    pub released_level: Option<u8>,
+    /// Strikes / escalation history / auth failures were cleared.
+    pub reset: bool,
 }
 
 fn prune(q: &mut VecDeque<DateTime<Utc>>, since: DateTime<Utc>) {
@@ -430,10 +608,51 @@ impl AutoBlock {
             auto_manual_allowed: opts.max_auto_level.is_some(),
             ipv6_prefix: DEFAULT_IPV6_PREFIX,
             max_tracked: DEFAULT_MAX_TRACKED,
+            never_block_keys: cfg
+                .never_block_keys
+                .iter()
+                .filter(|k| !k.is_empty())
+                .cloned()
+                .collect(),
+            never_block_users: cfg
+                .never_block_users
+                .iter()
+                .filter(|u| !u.is_empty())
+                .cloned()
+                .collect(),
+            shared_ip_policy: cfg.shared_ip_policy,
+            ip_strike_threshold: cfg.ip_strike_threshold.max(1),
+            dedup_window: chrono::Duration::from_std(cfg.strike_dedup_window.0)
+                .unwrap_or_else(|_| chrono::Duration::seconds(60)),
+            no_strike_rules: cfg.no_strike_rules.clone(),
             clock: opts.clock,
             history,
             kernel: None,
+            release_hooks: Mutex::new(Vec::new()),
             state: Mutex::new(State::new()),
+        }
+    }
+
+    /// Registers a callback run after [`Self::release`] (when a block was
+    /// released) and [`Self::forgive`], with the canonical principal, so
+    /// other per-principal state (e.g. the proxy's cumulative risk score
+    /// and oracle sketches) can be forgotten too. Runs outside the block
+    /// map lock; must not block.
+    pub fn add_release_hook(&self, hook: ReleaseHook) {
+        self.release_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(hook);
+    }
+
+    fn run_release_hooks(&self, target: &Principal) {
+        let hooks: Vec<ReleaseHook> = self
+            .release_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for h in hooks {
+            h(target);
         }
     }
 
@@ -478,13 +697,15 @@ impl AutoBlock {
     /// The kernel element of a block, when the block qualifies for
     /// kernel drop (see the crate docs).
     fn kernel_element(&self, kd: &KernelDrop, key: &Key, b: &ActiveBlock) -> Option<Element> {
-        if self.mode == Mode::Shadow {
+        if self.mode == Mode::Shadow || !b.kernel {
             return None;
         }
-        let ip = match key {
-            Key::P(Principal::Ip(ip)) | Key::Anon(ip) => *ip,
-            Key::P(_) | Key::Shared(..) => return None,
+        // Unauthenticated-IP blocks must not cut off authenticated users
+        // behind the same address; key / user blocks are not addresses.
+        let Key::P(Principal::Ip(ip)) = key else {
+            return None;
         };
+        let ip = *ip;
         if b.level < kd.after_level() && b.until.is_some() {
             return None;
         }
@@ -524,9 +745,9 @@ impl AutoBlock {
             return;
         };
         // Union of the IP's qualifying blocks: indefinite wins, else the
-        // latest expiry.
+        // latest expiry. (Only the all-scope block can qualify today.)
         let mut want: Option<Option<DateTime<Utc>>> = None;
-        for k in [Key::P(Principal::Ip(ip)), Key::Anon(ip)] {
+        for k in [Key::P(Principal::Ip(ip))] {
             let Some(b) = st.active.get(&k) else { continue };
             if b.until.is_some_and(|u| u <= now) || self.kernel_element(kd, &k, b).is_none() {
                 continue;
@@ -601,6 +822,15 @@ impl AutoBlock {
 
     /// Reloads active blocks and recent escalation history from the DB.
     /// Returns the number of active blocks restored.
+    ///
+    /// Rows that expired while Shield was stopped are deleted (`expired`).
+    /// At most the in-memory cap is restored: authenticated / admin blocks
+    /// always, then unauthenticated-IP and key-from-IP blocks by severity
+    /// (indefinite, higher level, later expiry, newer first); the rest are
+    /// deleted (`evicted`). A `released` / `forgiven` row resets the
+    /// escalation history before it. Automatic IP blocks come back without
+    /// kernel drop (their evidence is not persisted); manual IP blocks keep
+    /// it.
     pub async fn restore(&self) -> Result<usize, HistoryError> {
         let Some(h) = &self.history else { return Ok(0) };
         let store = h.store();
@@ -608,40 +838,144 @@ impl AutoBlock {
         let rows = store.active_blocks().await?;
         let since = now - self.window;
         let hist = store.block_actions_since(since).await?;
-        let mut st = self.lock();
-        let mut n = 0;
+
+        // Latest apply actor per target (manual blocks keep kernel drop).
+        let mut actor: HashMap<String, bool> = HashMap::new();
+        for r in &hist {
+            if r.action == "blocked" || r.action == "extended" {
+                actor.insert(r.target.clone(), r.actor != "auto");
+            }
+        }
+        let mut expired = Vec::new();
+        let mut hard = Vec::new();
+        let mut soft = Vec::new();
         for r in rows {
             let Some(key) = Key::parse_persisted(&r.target) else {
                 continue;
             };
             let until = r.until_ms.map(shield_history::clock::from_ms);
             if until.is_some_and(|u| u <= now) {
+                expired.push(key);
                 continue;
             }
-            st.active.insert(
-                key,
-                ActiveBlock {
-                    level: r.level.clamp(1, u8::MAX as i64) as u8,
-                    until,
-                    strike_count: r.strike_count.max(0) as u32,
-                    suppressed: 0,
-                },
-            );
+            let b = ActiveBlock {
+                level: r.level.clamp(1, u8::MAX as i64) as u8,
+                until,
+                strike_count: r.strike_count.max(0) as u32,
+                suppressed: 0,
+                kernel: false,
+            };
+            match key {
+                Key::P(_) => hard.push((key, b, r.target)),
+                _ => soft.push((key, b, r.created_at)),
+            }
+        }
+        // Manual IP blocks older than the window: look their actor up.
+        let mut lookups = 0usize;
+        for (key, b, target) in &mut hard {
+            if !matches!(key, Key::P(Principal::Ip(_))) {
+                continue;
+            }
+            let manual = match actor.get(target.as_str()) {
+                Some(m) => *m,
+                None if lookups < MAX_RESTORE_LOOKUPS => {
+                    lookups += 1;
+                    store
+                        .block_history(Some(target), None, Some(20))
+                        .await?
+                        .items
+                        .iter()
+                        .find(|r| r.action == "blocked" || r.action == "extended")
+                        .is_some_and(|r| r.actor != "auto")
+                }
+                None => false,
+            };
+            b.kernel = manual;
+        }
+        // Most severe first: indefinite, level, latest expiry, newest.
+        soft.sort_by(|(_, a, ca), (_, b, cb)| {
+            (b.until.is_none(), b.level, b.until, cb).cmp(&(
+                a.until.is_none(),
+                a.level,
+                a.until,
+                ca,
+            ))
+        });
+        let room = self.max_tracked.saturating_sub(hard.len());
+        let evicted: Vec<Key> = soft.iter().skip(room).map(|(k, ..)| k.clone()).collect();
+        soft.truncate(room);
+
+        let mut st = self.lock();
+        let mut n = 0;
+        for (key, b, _) in hard {
+            st.active.insert(key, b);
+            n += 1;
+        }
+        for (key, b, _) in soft {
+            st.active.insert(key, b);
             n += 1;
         }
         for r in hist {
-            if r.action != "blocked" && r.action != "extended" {
+            let Some(key) = Key::parse_persisted(&r.target) else {
                 continue;
-            }
-            if let Some(key) = Key::parse_persisted(&r.target) {
-                st.blocks
+            };
+            match r.action.as_str() {
+                "blocked" | "extended" => st
+                    .blocks
                     .entry(key)
                     .or_default()
-                    .push_back(shield_history::clock::from_ms(r.ts_ms));
+                    .push_back(shield_history::clock::from_ms(r.ts_ms)),
+                // A release resets the escalation of the principal.
+                "released" | "forgiven" => st.blocks.retain(|k, _| !key.covers(k)),
+                _ => {}
             }
         }
         cap_queue_map(&mut st.blocks, self.max_tracked, since);
+        drop(st);
+        for k in &expired {
+            self.persist_remove(
+                k,
+                "expired",
+                "auto",
+                Some("expired while stopped".into()),
+                now,
+            );
+        }
+        for k in &evicted {
+            self.persist_remove(
+                k,
+                "evicted",
+                "auto",
+                Some("over capacity on restore".into()),
+                now,
+            );
+        }
+        if !evicted.is_empty() {
+            tracing::warn!(target: "shield::block", evicted = evicted.len(), cap = self.max_tracked, "restore: more persisted blocks than the in-memory cap; dropped the least severe unauthenticated-IP / key-from-IP blocks");
+        }
         Ok(n)
+    }
+
+    /// Queues an `active_blocks` row removal with a `block_history` row.
+    fn persist_remove(
+        &self,
+        key: &Key,
+        action: &'static str,
+        actor: &str,
+        note: Option<String>,
+        at: DateTime<Utc>,
+    ) {
+        if let Some(h) = &self.history {
+            if let Err(e) = h.record_block(BlockOp::Remove {
+                target: key.persisted(),
+                action,
+                actor: actor.to_string(),
+                note,
+                at,
+            }) {
+                tracing::error!(error = %e, action, "failed to queue block removal");
+            }
+        }
     }
 
     /// `ip` (canonical: IPv4-mapped folded to IPv4) is in `never_block_ip`
@@ -685,14 +1019,83 @@ impl AutoBlock {
             .any(|t| *t == f.rule_id || *t == cat)
     }
 
-    /// Findings that may count against the requester.
+    /// Findings that may count against the requester: the built-in
+    /// filter ([`counts_as_strike`]), `no_auto_block_stages` and
+    /// `no_strike_rules`.
     fn countable<'a>(&self, findings: &'a [Finding]) -> Vec<&'a Finding> {
         findings
             .iter()
             .filter(|f| !self.no_auto_block_stages.contains(&f.stage))
-            // Canary leaks: block the response only; a human decides the cause.
-            .filter(|f| f.category != Category::Canary)
+            .filter(|f| counts_as_strike(f))
+            .filter(|f| {
+                let cat = f.category.as_string();
+                !self
+                    .no_strike_rules
+                    .iter()
+                    .any(|r| *r == f.rule_id || *r == cat)
+            })
             .collect()
+    }
+
+    /// The request carries a `never_block_users` user / `never_block_keys` key.
+    fn allowlisted(&self, source: &Source) -> (bool, bool) {
+        let user = source
+            .user_id
+            .as_ref()
+            .is_some_and(|u| self.never_block_users.contains(u));
+        let key = source
+            .key_id
+            .as_ref()
+            .is_some_and(|k| self.never_block_keys.contains(k));
+        (user, key)
+    }
+
+    /// `true` when this evidence must only be logged: the request carries
+    /// a `never_block_users` user, or a `never_block_keys` key and the
+    /// block would not land on a (non-exempt) signed user.
+    fn identity_exempt(&self, source: &Source, key: &Key) -> bool {
+        let (user, k) = self.allowlisted(source);
+        user || (k && !matches!(key, Key::P(Principal::User(_))))
+    }
+
+    /// Counts the violation's (rule, stage) pairs for de-duplication.
+    /// `false` when every pair already counted within the window (an
+    /// automatic retry of the same rejected request).
+    fn dedup_fresh(
+        &self,
+        st: &mut State,
+        key: &Key,
+        findings: &[&Finding],
+        now: DateTime<Utc>,
+    ) -> bool {
+        if self.dedup_window <= chrono::Duration::zero() {
+            return true;
+        }
+        let since = now - self.dedup_window;
+        let mut fresh = false;
+        for f in findings {
+            let k = (key.clone(), f.rule_id.clone(), f.stage);
+            match st.recent.get(&k) {
+                Some(t) if *t > since => {}
+                _ => {
+                    st.recent.insert(k, now);
+                    fresh = true;
+                }
+            }
+        }
+        if st.recent.len() > self.max_tracked {
+            st.recent.retain(|_, t| *t > since);
+            if st.recent.len() > self.max_tracked {
+                let mut by_age: Vec<(DateTime<Utc>, DedupKey)> =
+                    st.recent.iter().map(|(k, t)| (*t, k.clone())).collect();
+                by_age.sort_by_key(|(t, _)| *t);
+                let excess = st.recent.len() - (self.max_tracked - self.max_tracked / 10);
+                for (_, k) in by_age.into_iter().take(excess) {
+                    st.recent.remove(&k);
+                }
+            }
+        }
+        fresh
     }
 
     fn step_for(&self, level: u8) -> EscalationStep {
@@ -725,6 +1128,14 @@ impl AutoBlock {
             if let Some(b) = st.active.remove(&k) {
                 self.kernel_touch(st, &k, Some(&b), None, now);
             }
+            // Delete the persisted row too, or `active_blocks` grows.
+            self.persist_remove(
+                &k,
+                "evicted",
+                "auto",
+                Some("active block map over capacity".into()),
+                now,
+            );
             evicted += 1;
         }
         if evicted > 0 {
@@ -733,14 +1144,14 @@ impl AutoBlock {
     }
 
     /// Applies a block (the caller decided one is due).
-    fn apply(
-        &self,
-        st: &mut State,
-        key: Key,
-        strike_count: u32,
-        request_id: Option<uuid::Uuid>,
-        note: Option<String>,
-    ) -> Option<BlockInfo> {
+    fn apply(&self, st: &mut State, key: Key, ctx: ApplyCtx) -> Option<BlockInfo> {
+        let ApplyCtx {
+            strike_count,
+            request_id,
+            note,
+            level_cap,
+            kernel,
+        } = ctx;
         let now = self.now();
         let since = now - self.window;
         // Already blocked (OPS-1): count the hit on the existing block; do
@@ -750,7 +1161,8 @@ impl AutoBlock {
         }
         let blocks = st.blocks.entry(key.clone()).or_default();
         prune(blocks, since);
-        let level = (blocks.len() + 1).min(self.max_auto_level as usize) as u8;
+        let max = level_cap.map_or(self.max_auto_level, |c| c.clamp(1, self.max_auto_level));
+        let level = (blocks.len() + 1).min(max as usize) as u8;
         let until = match self.step_for(level) {
             EscalationStep::For(d) => {
                 Some(now + chrono::Duration::from_std(d).unwrap_or(chrono::Duration::zero()))
@@ -779,6 +1191,7 @@ impl AutoBlock {
             until,
             strike_count,
             suppressed: 0,
+            kernel,
         };
         let prev = st.active.insert(key.clone(), block.clone());
         self.kernel_touch(st, &key, prev.as_ref(), Some(&block), now);
@@ -933,31 +1346,66 @@ impl AutoBlock {
         Some(b.clone())
     }
 
-    /// Manual release (admin API). Clears strikes for the principal. For an
-    /// IP this removes both the all-scope and the unauthenticated-IP block.
+    /// Manual release (admin API). For an IP this removes the all-scope,
+    /// the unauthenticated-IP and the key-from-IP blocks of the address;
+    /// for a key also its key-from-IP blocks. The principal is forgiven:
+    /// strikes, escalation history (so the next block starts at level 1
+    /// again), de-duplication state and auth failures are cleared; the
+    /// `block_history` audit rows stay. Release hooks run when a block was
+    /// released. `None` when nothing was blocked.
     pub fn release(
         &self,
         target: &Principal,
         actor: &str,
         note: Option<String>,
     ) -> Option<Released> {
+        let (target, level, _) = self.reset_principal(target, actor, note, false);
+        let level = level?;
+        self.run_release_hooks(&target);
+        Some(Released { target, level })
+    }
+
+    /// Like [`Self::release`], but also when nothing is blocked: clears
+    /// strikes and escalation history of the principal (admin "forgive",
+    /// e.g. after fixing a client that produced false positives) and runs
+    /// the release hooks. Without an active block a `forgiven` audit row
+    /// is written, which a restart honours.
+    pub fn forgive(&self, target: &Principal, actor: &str, note: Option<String>) -> Forgiven {
+        let (target, released_level, reset) = self.reset_principal(target, actor, note, true);
+        self.run_release_hooks(&target);
+        Forgiven {
+            target,
+            released_level,
+            reset,
+        }
+    }
+
+    /// Release + forgive. Returns the canonical target, the highest
+    /// released level and whether any counter was cleared.
+    fn reset_principal(
+        &self,
+        target: &Principal,
+        actor: &str,
+        note: Option<String>,
+        audit_idle: bool,
+    ) -> (Principal, Option<u8>, bool) {
         let now = self.now();
         let target = self.canonical(target);
+        let root = Key::P(target.clone());
         let mut st = self.lock();
-        let mut keys = vec![Key::P(target.clone())];
+        // Every key the principal covers (IP: anon + key-from-IP; key:
+        // key-from-IP), wherever it has state.
+        let mut keys = vec![root.clone()];
         if let Principal::Ip(ip) = &target {
             keys.push(Key::Anon(*ip));
         }
-        // Key-from-IP blocks of this key / IP.
-        let related: Vec<Key> = st
+        let related: HashSet<Key> = st
             .active
             .keys()
             .chain(st.strikes.keys())
-            .filter(|k| match (k, &target) {
-                (Key::Shared(kk, _), Principal::Key(t)) => kk == t,
-                (Key::Shared(_, ip), Principal::Ip(t)) => ip == t,
-                _ => false,
-            })
+            .chain(st.blocks.keys())
+            .chain(st.recent.keys().map(|(k, ..)| k))
+            .filter(|k| root.covers(k))
             .cloned()
             .collect();
         for k in related {
@@ -965,30 +1413,32 @@ impl AutoBlock {
                 keys.push(k);
             }
         }
+        let mut reset = false;
+        if let Principal::Ip(ip) = &target {
+            reset |= st.auth_failures.remove(ip).is_some();
+        }
         let mut level = None;
-        for k in keys {
-            st.strikes.remove(&k);
-            if let Principal::Ip(ip) = &target {
-                st.auth_failures.remove(ip);
-            }
-            let Some(removed) = st.active.remove(&k) else {
+        for k in &keys {
+            reset |= st.strikes.remove(k).is_some();
+            reset |= st.blocks.remove(k).is_some();
+            let Some(removed) = st.active.remove(k) else {
                 continue;
             };
-            self.kernel_touch(&st, &k, Some(&removed), None, now);
+            self.kernel_touch(&st, k, Some(&removed), None, now);
             level = Some(level.map_or(removed.level, |l: u8| l.max(removed.level)));
-            if let Some(h) = &self.history {
-                if let Err(e) = h.record_block(BlockOp::Remove {
-                    target: k.persisted(),
-                    action: "released",
-                    actor: actor.to_string(),
-                    note: note.clone(),
-                    at: now,
-                }) {
-                    tracing::error!(error = %e, "failed to queue block release");
-                }
-            }
+            self.persist_remove(k, "released", actor, note.clone(), now);
         }
-        level.map(|level| Released { target, level })
+        let before = st.recent.len();
+        st.recent.retain(|(k, ..), _| !root.covers(k));
+        reset |= st.recent.len() != before;
+        drop(st);
+        if level.is_none() && audit_idle {
+            self.persist_remove(&root, "forgiven", actor, note, now);
+        }
+        if level.is_some() || reset {
+            tracing::info!(target: "shield::block", principal = %target, actor, released = level.is_some(), "principal released and forgiven (strikes and escalation reset)");
+        }
+        (target, level, reset)
     }
 
     /// Manual block (admin API). The block applies to every request of the
@@ -1013,6 +1463,8 @@ impl AutoBlock {
             until,
             strike_count,
             suppressed: prev.map_or(0, |p| p.1),
+            // A human chose this address.
+            kernel: true,
         };
         let old = st.active.insert(key.clone(), block.clone());
         self.kernel_touch(&st, &key, old.as_ref(), Some(&block), now);
@@ -1085,7 +1537,10 @@ impl BlockList for AutoBlock {
         if let Some(k) = source.key_id.as_ref().filter(|k| !k.is_empty()) {
             keys.push(Key::P(Principal::Key(k.clone())));
         }
-        if !self.ip_exempt(&source.client_ip) {
+        // `never_block_keys` / `never_block_users`: only explicit blocks of
+        // the key / user itself apply, never address-derived ones.
+        let (user_ok, key_ok) = self.allowlisted(source);
+        if !self.ip_exempt(&source.client_ip) && !user_ok && !key_ok {
             let ip = self.ip_bucket(source.client_ip);
             if let Some(k) = source.key_id.as_ref().filter(|k| !k.is_empty()) {
                 keys.push(Key::Shared(k.clone(), ip));
@@ -1133,21 +1588,71 @@ impl BlockList for AutoBlock {
             }
             p => Key::P(p),
         };
-        let instant = countable.iter().any(|f| self.is_instant(f));
+        let rule = countable.first().map(|f| f.rule_id.clone());
+        if self.identity_exempt(&v.source, &key) {
+            tracing::info!(target: "shield::block", principal = %key.principal(), rule = ?rule, "violation by a never_block key / user: request rejected, nothing blocked");
+            return None;
+        }
+        // IP-only principals may stand for many people (NAT, a chat
+        // front-end without per-user identity): `shared_ip_policy`.
+        let ip_only = matches!(key, Key::Anon(_) | Key::P(Principal::Ip(_)));
+        let transport_instant = countable
+            .iter()
+            .any(|f| f.stage == Stage::Transport && self.is_instant(f));
+        let any_instant = countable.iter().any(|f| self.is_instant(f));
+        let (instant, threshold) = match (ip_only, self.shared_ip_policy) {
+            (false, _) | (true, SharedIpPolicy::Block) => (any_instant, self.strike_threshold),
+            (true, SharedIpPolicy::Threshold) => (transport_instant, self.ip_strike_threshold),
+            (true, SharedIpPolicy::AlertOnly) => (transport_instant, u32::MAX),
+        };
+        // The client address came from X-Forwarded-For (a trusted proxy):
+        // never escalate past the first step without a human.
+        let client = v.source.client_ip.to_canonical();
+        let peer = v.source.peer_ip.to_canonical();
+        let via_proxy = ip_only && client != peer;
+        // Kernel drop needs an all-scope IP block from attack evidence
+        // (not probe-only) for the TCP peer itself.
+        let kernel = matches!(key, Key::P(Principal::Ip(_)))
+            && client == peer
+            && countable
+                .iter()
+                .any(|f| f.category != Category::AdminEndpointProbe);
         let now = self.now();
         let since = now - self.window;
         let mut st = self.lock();
         self.sweep(&mut st, now, false);
+        // An automatic retry of the same rejected request: one strike.
+        if !self.dedup_fresh(&mut st, &key, &countable, now) {
+            tracing::debug!(target: "shield::block", principal = %key.principal(), rule = ?rule, "repeated violation within the de-duplication window: no new strike");
+            if !instant {
+                return None;
+            }
+        }
         let q = st.strikes.entry(key.clone()).or_default();
         prune(q, since);
         q.push_back(now);
         let strikes = q.len() as u32;
         cap_queue_map(&mut st.strikes, self.max_tracked, since);
-        if !instant && strikes < self.strike_threshold {
+        if !instant && strikes < threshold {
+            if ip_only
+                && self.shared_ip_policy == SharedIpPolicy::AlertOnly
+                && strikes == self.ip_strike_threshold
+            {
+                tracing::warn!(target: "shield::block", principal = %key.principal(), strikes, "shared_ip_policy alert_only: IP-only principal reached ip_strike_threshold; not blocked");
+            }
             return None;
         }
-        let note = countable.first().map(|f| f.rule_id.clone());
-        self.apply(&mut st, key, strikes, v.request_id, note)
+        self.apply(
+            &mut st,
+            key,
+            ApplyCtx {
+                strike_count: strikes,
+                request_id: v.request_id,
+                note: rule,
+                level_cap: via_proxy.then_some(1),
+                kernel,
+            },
+        )
     }
 
     async fn record_auth_failure(&self, source: &Source) -> Option<BlockInfo> {
@@ -1174,9 +1679,14 @@ impl BlockList for AutoBlock {
         self.apply(
             &mut st,
             Key::Anon(ip),
-            n,
-            None,
-            Some("auth_bruteforce".into()),
+            ApplyCtx {
+                strike_count: n,
+                request_id: None,
+                note: Some("auth_bruteforce".into()),
+                level_cap: None,
+                // Never in the kernel: the address may be a shared NAT.
+                kernel: false,
+            },
         )
     }
 }
