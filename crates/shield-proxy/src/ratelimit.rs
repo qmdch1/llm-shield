@@ -17,17 +17,21 @@
 //! ceilings (`per_ip_authenticated_rpm`,
 //! `max_inflight_per_client_authenticated`); only failed credentials are
 //! charged to `per_ip_rpm`.
+//!
+//! [`RateLimits`] also carries the request-body memory budget
+//! (`inbound.max_buffered_request_mb`, see [`RateLimits::request_budget`]).
 
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::net::{IpAddr, Ipv6Addr};
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use governor::clock::{Clock, DefaultClock};
 use governor::state::keyed::DefaultKeyedStateStore;
 use governor::{Quota, RateLimiter};
 use shield_config::RateLimitConfig;
+use tokio::sync::Semaphore;
 
 type Keyed<K> = RateLimiter<K, DefaultKeyedStateStore<K>, DefaultClock>;
 
@@ -64,6 +68,10 @@ pub struct RateLimits {
     jwt_org: Option<Keyed<String>>,
     clock: DefaultClock,
     v6_prefix: u8,
+    /// Request-body memory budget in KiB permits, sized on first use from
+    /// `inbound.max_buffered_request_mb` (`None`: unlimited). Per state,
+    /// not per process: tests run many states in one process.
+    request_budget: OnceLock<Option<Arc<Semaphore>>>,
 }
 
 fn quota(rpm: u32, burst: Option<u32>) -> Quota {
@@ -92,7 +100,24 @@ impl RateLimits {
                 .map(|rpm| RateLimiter::keyed(quota(rpm, cfg.burst))),
             clock: DefaultClock::default(),
             v6_prefix: cfg.ipv6_prefix,
+            request_budget: OnceLock::new(),
         }
+    }
+
+    /// The request-body budget (`inbound.max_buffered_request_mb` = `mb`,
+    /// KiB permits; `None` when unlimited). Created on the first call; the
+    /// configuration does not change at runtime.
+    pub fn request_budget(&self, mb: u64) -> Option<Arc<Semaphore>> {
+        self.request_budget
+            .get_or_init(|| match mb {
+                0 => None,
+                mb => Some(Arc::new(Semaphore::new(
+                    usize::try_from(mb.saturating_mul(1024))
+                        .unwrap_or(usize::MAX)
+                        .min(Semaphore::MAX_PERMITS),
+                ))),
+            })
+            .clone()
     }
 
     /// Per-IP bucket of requests without credentials (or with failed

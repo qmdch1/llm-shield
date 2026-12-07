@@ -18,6 +18,7 @@ mod event_gate;
 mod handler;
 pub mod integrity;
 pub mod jwt;
+mod media;
 #[allow(dead_code)]
 mod moderation;
 pub mod mtls;

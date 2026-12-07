@@ -34,8 +34,9 @@
 //! 6. block list (key/user)
 //! 7. per-user (key + user) and per-key rate limits; JWT users each get
 //!    a bucket at the policy key's rate (optional `jwt_org_rpm` ceiling)
-//! 8. body limits, strict JSON, validation, global concurrency (after the
-//!    body), RBAC
+//! 8. body limits (`inbound.media.max_body_kb` for chat bodies with
+//!    images / audio), request-body memory budget, strict JSON, validation,
+//!    global concurrency (after the body), RBAC
 //! 9. cumulative principal risk (D45), tool hygiene + inbound detectors,
 //!    oracle-probing check (D75) -> policy. A fail-closed block caused by
 //!    detector failures alone is 503 `inspection_unavailable` with
@@ -511,6 +512,43 @@ impl Ctx<'_> {
         self.state.registry().publish(&ev).await;
     }
 
+    /// Informational event for a request that is forwarded (e.g. media
+    /// that cannot be inspected), aggregated per client address and rule
+    /// like [`Ctx::gated_alert`]. Never a strike.
+    async fn gated_info(&self, rule_id: &'static str, reason: &str, evidence: String) {
+        let Some(suppressed) = self.gate(rule_id) else {
+            return;
+        };
+        let (reason, evidence) = if suppressed > 0 {
+            (
+                format!("{reason} (+{suppressed} similar suppressed)"),
+                format!("{evidence} (+{suppressed} similar suppressed)"),
+            )
+        } else {
+            (reason.to_string(), evidence)
+        };
+        // Score 0: an observation, not evidence of an attack.
+        let finding = Finding::new(
+            DETECTOR,
+            rule_id,
+            Category::Other(rule_id.into()),
+            DetMethod::Deterministic,
+            0.0,
+        )
+        .with_stage(Stage::RequestPrompt)
+        .with_evidence(evidence);
+        let ev = self
+            .event(
+                EventKind::InboundAlert,
+                Stage::RequestPrompt,
+                Action::AllowWithAlert,
+            )
+            .with_severity(Severity::Info)
+            .with_findings(vec![finding])
+            .with_reason(reason);
+        self.state.registry().publish(&ev).await;
+    }
+
     async fn record_violation(
         &self,
         stage: Stage,
@@ -589,16 +627,6 @@ fn route_not_found(path: &str, allowed: &[String]) -> ApiError {
             "Unknown route. Supported routes: {}.{hint}",
             routes.join(", ")
         ),
-    )
-}
-
-/// 413 naming the limit and its setting.
-fn payload_too_large(limit_kb: usize) -> ApiError {
-    ApiError::new(
-        StatusCode::PAYLOAD_TOO_LARGE,
-        "invalid_request_error",
-        "payload_too_large",
-        format!("Request body too large: the limit is {limit_kb} KiB (inbound.max_body_kb)."),
     )
 }
 
@@ -1179,21 +1207,37 @@ async fn handle_inner(
             "Content-Type must be application/json.",
         ));
     }
-    let limit = cfg.inbound.max_body_kb * 1024;
+    // Chat requests may carry images / audio (`inbound.media`): their body
+    // limit is applied once the body shows whether it carries media.
+    let accepts_media = endpoint == Endpoint::ChatCompletions;
+    let limit = crate::media::read_limit(&cfg.inbound, accepts_media);
     let declared = req
         .headers()
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<usize>().ok());
     if declared.is_some_and(|n| n > limit) {
-        return Err(payload_too_large(cfg.inbound.max_body_kb));
+        return Err(crate::media::body_too_large(&cfg.inbound, accepts_media));
+    }
+    // Request bodies held in memory share `inbound.max_buffered_request_mb`
+    // (released when this request returns).
+    let body_budget = crate::media::BodyBudget::new(
+        state
+            .inner
+            .limits
+            .request_budget(cfg.inbound.max_buffered_request_mb),
+    );
+    if let Some(n) = declared {
+        body_budget
+            .reserve(n, cfg.inbound.max_buffered_request_mb)
+            .await?;
     }
     // Total timeout plus a minimum average rate after a grace period, so
     // a slow POST cannot hold a connection and an in-flight slot for the
     // whole timeout (D5).
     let http = &cfg.inbound.http;
     let bytes = match read_body(
-        req.into_body(),
+        body_budget.wrap(req.into_body()),
         limit,
         declared,
         Duration::from_secs(http.body_read_timeout_s),
@@ -1203,7 +1247,12 @@ async fn handle_inner(
     .await
     {
         Ok(b) => b,
-        Err(BodyError::TooLarge) => return Err(payload_too_large(cfg.inbound.max_body_kb)),
+        Err(BodyError::TooLarge) if body_budget.exhausted() => {
+            return Err(crate::media::budget_exhausted())
+        }
+        Err(BodyError::TooLarge) => {
+            return Err(crate::media::body_too_large(&cfg.inbound, accepts_media))
+        }
         Err(BodyError::Timeout) => return Err(ApiError::request_timeout()),
         Err(BodyError::TooSlow) => {
             cx.transport_event(
@@ -1238,6 +1287,13 @@ async fn handle_inner(
             ));
         }
     };
+    // A text-only body over `inbound.max_body_kb` (read up to the media
+    // limit) is refused before it is prepared.
+    if bytes.len() > cfg.inbound.max_body_kb.saturating_mul(1024)
+        && !crate::media::may_carry_media(&parsed)
+    {
+        return Err(crate::media::body_too_large(&cfg.inbound, false));
+    }
     let limits = Limits::for_key(&cfg.inbound, key.as_ref());
     let mut prepared = match prepare_with(endpoint, parsed, &cfg.inbound, limits) {
         Ok(p) => p,
@@ -1258,6 +1314,23 @@ async fn handle_inner(
             return Err(rej.into_error());
         }
     };
+    // Media: the body limit with media, and an info event (media cannot be
+    // inspected as text; no strike, no block).
+    crate::media::check_body_size(bytes.len(), &prepared.media, &cfg.inbound)?;
+    if prepared.media.items > 0 {
+        let m = prepared.media;
+        cx.gated_info(
+            "unscanned_media",
+            "media not inspected",
+            format!(
+                "{} item(s), {} KiB inline, {} remote",
+                m.items,
+                m.bytes.div_ceil(1024),
+                m.remote
+            ),
+        )
+        .await;
+    }
     if !prepared.stripped_server_fields.is_empty() {
         cx.gated_alert(
             "server_owned_field_stripped",
