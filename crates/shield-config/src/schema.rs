@@ -392,6 +392,31 @@ pub struct UpstreamConfig {
     /// default because Ollama and llama.cpp do not echo it; vLLM does.
     #[serde(default)]
     pub require_request_id_echo: bool,
+    /// API dialect of the model server. `openai` (default, the v0.1.0
+    /// behaviour) serves only the OpenAI-compatible `/v1/*` routes.
+    /// `ollama` also serves Ollama's native API (`/api/chat`,
+    /// `/api/generate`, `/api/embed`, `/api/embeddings`, and read-only
+    /// `/api/tags`, `/api/ps`, `/api/version`, `/api/show`) with the same
+    /// inspection as `/v1`. `auto` serves them when the upstream answers
+    /// Ollama's `GET /api/version` (checked on the first native request,
+    /// after authentication). Management routes (`/api/pull`, `/api/push`,
+    /// `/api/delete`, `/api/create`, `/api/copy`, `/api/blobs/*`) are never
+    /// served.
+    #[serde(default)]
+    pub flavor: UpstreamFlavor,
+}
+
+/// API dialect of the upstream (`upstream.flavor`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamFlavor {
+    /// OpenAI-compatible `/v1/*` routes only.
+    #[default]
+    Openai,
+    /// `/v1/*` plus Ollama's native `/api/*` inference and discovery routes.
+    Ollama,
+    /// Like `ollama` when the upstream identifies as Ollama, else `openai`.
+    Auto,
 }
 
 /// Prefix-cache isolation granularity (`upstream.cache_isolation`).
@@ -779,12 +804,183 @@ pub struct InboundConfig {
     /// Cumulative per-principal risk (D45) and oracle-probing detection (D75).
     #[serde(default)]
     pub risk: RiskConfig,
+    /// Image and audio input (chat `image_url` / `input_audio` content
+    /// parts, Ollama `images`).
+    #[serde(default)]
+    pub media: MediaConfig,
+    /// Request policy of Ollama's native routes (`upstream.flavor`).
+    #[serde(default)]
+    pub ollama: OllamaInboundConfig,
+    /// Budget, in MiB, for request bodies held in memory at the same time
+    /// across all requests (peak memory per held byte is about 2-3x while
+    /// it is parsed and inspected). When it is exhausted a request waits
+    /// briefly, then gets 503 with `Retry-After`; a body larger than the
+    /// whole budget gets 413. `0` = unlimited.
+    #[serde(default = "d_max_buffered_request_mb")]
+    pub max_buffered_request_mb: u64,
 }
 
 impl Default for InboundConfig {
     fn default() -> Self {
         serde_yaml::from_str("{}").expect("defaults")
     }
+}
+
+fn d_max_buffered_request_mb() -> u64 {
+    512
+}
+
+/// `inbound.media`: image and audio input. Media cannot be inspected as
+/// text: each request that carries media gets an info-level
+/// `unscanned_media` event (no strike, no block); the text parts of the
+/// same messages are still inspected.
+///
+/// * `data:` URIs (base64) are accepted for `image/png`, `image/jpeg`,
+///   `image/gif` and `image/webp` (the declared type must match the
+///   decoded magic bytes); `input_audio` accepts base64 `wav` / `mp3`;
+///   Ollama `images` accepts base64 PNG / JPEG / GIF / WebP.
+/// * Remote image URLs are refused by default: the model server would
+///   fetch them (server-side request forgery from the model host). Only
+///   `https` URLs whose host is listed in `allowed_url_hosts` (exact
+///   names, default port) are forwarded.
+///
+/// Validated at load time (deserialization fails on a bad entry).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "MediaConfigRaw")]
+pub struct MediaConfig {
+    /// Most media items (images, audio clips) per request. `0` refuses
+    /// media altogether (the v0.1.0 behaviour).
+    pub max_items: usize,
+    /// Largest media item, in KiB of decoded data. Larger items get 413.
+    pub max_item_kb: usize,
+    /// Body limit, in KiB, of a request that carries media (base64 adds a
+    /// third to the decoded size); text-only requests keep
+    /// `inbound.max_body_kb`. It bounds the total size of all items.
+    pub max_body_kb: usize,
+    /// Host names whose `https` image URLs may be forwarded to the model
+    /// server (exact match, case-insensitive). Empty = remote URLs refused.
+    pub allowed_url_hosts: Vec<String>,
+}
+
+impl Default for MediaConfig {
+    fn default() -> Self {
+        Self {
+            max_items: d_media_items(),
+            max_item_kb: d_media_item_kb(),
+            max_body_kb: d_media_body_kb(),
+            allowed_url_hosts: Vec::new(),
+        }
+    }
+}
+
+impl MediaConfig {
+    /// Whether media are accepted at all.
+    pub fn enabled(&self) -> bool {
+        self.max_items > 0
+    }
+}
+
+fn d_media_items() -> usize {
+    16
+}
+fn d_media_item_kb() -> usize {
+    10 * 1024
+}
+fn d_media_body_kb() -> usize {
+    32 * 1024
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MediaConfigRaw {
+    #[serde(default = "d_media_items")]
+    max_items: usize,
+    #[serde(default = "d_media_item_kb")]
+    max_item_kb: usize,
+    #[serde(default = "d_media_body_kb")]
+    max_body_kb: usize,
+    #[serde(default)]
+    allowed_url_hosts: Vec<String>,
+}
+
+impl TryFrom<MediaConfigRaw> for MediaConfig {
+    type Error = String;
+
+    fn try_from(r: MediaConfigRaw) -> Result<Self, String> {
+        let mut errs = Vec::new();
+        if r.max_items > 0 && (r.max_item_kb == 0 || r.max_body_kb == 0) {
+            errs.push("inbound.media.max_item_kb and max_body_kb must be > 0".to_string());
+        }
+        if r.max_items > 1024 {
+            errs.push("inbound.media.max_items must be <= 1024".to_string());
+        }
+        for h in &r.allowed_url_hosts {
+            let bad = h.starts_with("*.") || validate_host_entry(h).is_err();
+            if bad {
+                errs.push(format!(
+                    "inbound.media.allowed_url_hosts entry {h:?}: expected an exact host name \
+                     or IP address (no scheme, port, path or wildcard)"
+                ));
+            }
+        }
+        if !errs.is_empty() {
+            return Err(errs.join("; "));
+        }
+        Ok(Self {
+            max_items: r.max_items,
+            max_item_kb: r.max_item_kb,
+            max_body_kb: r.max_body_kb,
+            allowed_url_hosts: r
+                .allowed_url_hosts
+                .into_iter()
+                .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+                .collect(),
+        })
+    }
+}
+
+/// `inbound.ollama`: request policy of Ollama's native routes (served with
+/// `upstream.flavor: ollama | auto`). Fields a client must not control are
+/// handled like `server_owned_fields` (stripped with an aggregated alert,
+/// or 400 under `server_owned_action: reject`): `template` always,
+/// `context` (token arrays cannot be inspected), runtime options
+/// (`options.num_gpu`, `num_thread`, `use_mmap`...), and the ones below
+/// unless allowed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OllamaInboundConfig {
+    /// Accept `raw: true` on `/api/generate` (the prompt reaches the model
+    /// without its template and system prompt, like `/v1/completions`; it
+    /// is still inspected). Default: `raw: true` is server-owned. Never
+    /// accepted with `client_system_role: replace`.
+    #[serde(default)]
+    pub allow_raw: bool,
+    /// Longest `keep_alive` a client may request, in seconds (longer
+    /// values are clamped). `0` (default): `keep_alive` is server-owned
+    /// and the server's own setting applies. `0` / negative client values
+    /// (unload now / keep forever) are always server-owned: they let one
+    /// client evict or pin models for everybody.
+    #[serde(default)]
+    pub max_keep_alive_s: u64,
+    /// Largest `options.num_ctx` a client may request (the KV cache size;
+    /// a different value reloads the model, a large one can exhaust GPU
+    /// memory). Larger values are clamped. `0` = `num_ctx` is server-owned.
+    #[serde(default = "d_max_num_ctx")]
+    pub max_num_ctx: u64,
+}
+
+impl Default for OllamaInboundConfig {
+    fn default() -> Self {
+        Self {
+            allow_raw: false,
+            max_keep_alive_s: 0,
+            max_num_ctx: d_max_num_ctx(),
+        }
+    }
+}
+
+fn d_max_num_ctx() -> u64 {
+    131_072
 }
 
 fn d_max_body_kb() -> usize {
@@ -1014,11 +1210,16 @@ pub struct RateLimitConfig {
     /// Requests per minute per client IP for requests without credentials
     /// and requests whose credentials fail (checked before / right after
     /// authentication). Requests with a valid key or JWT are limited per
-    /// key / user instead, under `per_ip_authenticated_rpm`.
+    /// key / user instead, under `per_ip_authenticated_rpm`. With
+    /// `auth.required: false`, requests without credentials are the normal
+    /// traffic and meet `per_ip_authenticated_rpm` instead; only failed
+    /// credentials are charged here.
     #[serde(default = "d_ip_rpm")]
     pub per_ip_rpm: u32,
     /// Safety ceiling per client IP for requests that present credentials
-    /// (many users behind one NAT / proxy). Default: 10x `per_ip_rpm`.
+    /// (many users behind one NAT / proxy), and for anonymous requests
+    /// when `auth.required` is false (an OpenWebUI backend serving an
+    /// office from one address). Default: 10x `per_ip_rpm`.
     #[serde(default)]
     pub per_ip_authenticated_rpm: Option<u32>,
     /// Per end user (bucket = key + user). mTLS / signed users of a key
