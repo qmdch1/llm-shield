@@ -1101,6 +1101,12 @@ fn d_h2_streams_per_sec() -> u32 {
 ///   (requests without one, i.e. SDKs and curl, are unaffected).
 ///   `Origin: null` is rejected unless `null` is listed.
 ///   `Sec-Fetch-Site: cross-site` is rejected unless the origin is listed.
+/// * Exception (`allow_app_origins`, default on): a request with a valid
+///   API key or JWT from a non-web origin (`null`, `file://`, `app://`,
+///   `tauri://`, `vscode-webview://`, extensions: anything but
+///   `http(s)://`) passes the Origin and Host checks. Desktop chat clients
+///   send such origins; a web page cannot attach a bearer key on its own,
+///   so the CSRF / rebinding protection for web origins is unchanged.
 /// * For browser requests (an `Origin` or any `Sec-Fetch-Site/Mode/Dest`
 ///   header; curl / SDKs / backends skip this check), the `Host` (or
 ///   HTTP/2 `:authority`) must be an IP literal,
@@ -1134,6 +1140,12 @@ pub struct BrowserConfig {
     /// use an accepted Host (IP, `localhost`, single-label name, machine
     /// host name, TLS certificate name or `allowed_hosts`).
     pub strict_host: bool,
+    /// Requests that carry a valid API key or JWT may come from non-web
+    /// origins (`null`, `file://`, `app://`, `tauri://`,
+    /// `vscode-webview://`, ...: anything but `http(s)://`), as Electron /
+    /// Tauri chat clients and IDE webviews send. Web origins still need
+    /// `allowed_origins`.
+    pub allow_app_origins: bool,
 }
 
 impl Default for BrowserConfig {
@@ -1145,6 +1157,7 @@ impl Default for BrowserConfig {
             allowed_hosts: Vec::new(),
             allow_single_label_hosts: true,
             strict_host: false,
+            allow_app_origins: true,
         }
     }
 }
@@ -1164,6 +1177,8 @@ struct BrowserConfigRaw {
     allow_single_label_hosts: bool,
     #[serde(default)]
     strict_host: bool,
+    #[serde(default = "d_true")]
+    allow_app_origins: bool,
 }
 
 impl TryFrom<BrowserConfigRaw> for BrowserConfig {
@@ -1202,6 +1217,7 @@ impl TryFrom<BrowserConfigRaw> for BrowserConfig {
             allowed_hosts: r.allowed_hosts,
             allow_single_label_hosts: r.allow_single_label_hosts,
             strict_host: r.strict_host,
+            allow_app_origins: r.allow_app_origins,
         })
     }
 }
