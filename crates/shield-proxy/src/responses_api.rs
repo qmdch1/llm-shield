@@ -1909,6 +1909,26 @@ impl Native {
         Ok(())
     }
 
+    /// Neutralizes special tokens in the client text of the native body
+    /// (`special_token.action: neutralize`, see
+    /// [`shield_detect::neutralize_request`]): `input` (a string, message
+    /// items of every role (assistant ones keep their reasoning / tool
+    /// markers), `function_call_output` results; ids and reasoning
+    /// `encrypted_content` are left alone), `instructions` and function
+    /// tool definitions, as on the chat route. `model`, `text` (`format`),
+    /// `include`, `metadata` and `previous_response_id` are not prompt
+    /// text; the echoed request fields keep the client's text. Under
+    /// `client_system_role: replace` the `instructions` are Shield's and
+    /// left alone. Returns the number of tokens rewritten.
+    pub(crate) fn neutralize(&mut self, system_replaced: bool) -> usize {
+        let trusted: &[&str] = if system_replaced {
+            &["instructions"]
+        } else {
+            &[]
+        };
+        shield_detect::neutralize_request_except(&mut self.body, 0, trusted)
+    }
+
     /// The bytes to forward: the native body plus what the pipeline added
     /// to the view (`cache_salt`, the decoy tool).
     pub(crate) fn finish(

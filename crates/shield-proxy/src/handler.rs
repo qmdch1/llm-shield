@@ -1368,6 +1368,12 @@ async fn handle_inner(
         return Err(crate::media::body_too_large(&cfg.inbound, false));
     }
     let limits = Limits::for_key(&cfg.inbound, key.as_ref());
+    // `client_system_role: replace`: Shield's own system prompt is message
+    // 0 of the chat body (also of the Ollama / Responses views), the native
+    // `/api/chat` body, Ollama's `system` and Responses `instructions`. It
+    // is trusted, never neutralized below.
+    let system_replaced = limits.client_system_role == shield_config::SystemRolePolicy::Replace;
+    let trusted_messages = usize::from(endpoint == Endpoint::ChatCompletions && system_replaced);
     // Responses API: validated and inspected through a chat view of the
     // request; the native body is what gets forwarded.
     let (parsed, mut resp_native) = match &responses {
@@ -1783,6 +1789,26 @@ async fn handle_inner(
             }
         }
     };
+
+    // Special tokens (`inbound.detectors.special_token.action: neutralize`,
+    // the default): rewrite chat-template control tokens in client text so
+    // the model server cannot parse them as control tokens. Detection above
+    // ran on the original text; shadow mode / `inbound.action: alert` only
+    // observe. The body that is forwarded is rewritten: the OpenAI body, or
+    // the native body of an Ollama route / the Responses API (their chat
+    // view too: Ollama forwards the view's tool definitions when they
+    // changed, and the tool guard reads the view).
+    if inbound_on && !shadow && shield_detect::neutralize_enabled(cfg) {
+        if shield_detect::neutralize_request(&mut prepared.body, trusted_messages) > 0 {
+            prepared.modified = true;
+        }
+        if let Some(n) = prepared.native.as_mut() {
+            n.neutralize(system_replaced);
+        }
+        if let Some(n) = resp_native.as_mut() {
+            n.neutralize(system_replaced);
+        }
+    }
 
     // 11. Forward.
     // Only the tool guard reads these (declared tools, session facts and
