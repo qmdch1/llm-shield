@@ -1,0 +1,1125 @@
+//! Responses API output: the chat view of an upstream response object, and
+//! the response object rebuilt from the inspected view.
+//!
+//! The response DLP, tool guard, loop breaker, moderation and cross-field
+//! scan of the chat path ([`crate::response::inspect_json_response`],
+//! [`crate::sse::StreamInspector`]) run on a chat-completions view of the
+//! output, so their behaviour is the same on both routes:
+//!
+//! * every `message` item and every `reasoning` item becomes a choice of its
+//!   own (index = its `output_index`): `output_text` -> `content`,
+//!   `refusal` -> `refusal`, reasoning summary -> `reasoning`, reasoning
+//!   text -> `reasoning_content`;
+//! * all `function_call` items of a response go into one choice as
+//!   `tool_calls` (the per-response tool-call checks need them together:
+//!   call count, D117 session flow), arguments inspected with the
+//!   `tool_arguments` role;
+//! * output items of allowlisted built-in tools pass only when all their
+//!   strings pass the response DLP unchanged; any other item type is
+//!   dropped.
+//!
+//! The response object is rebuilt from an allowlist: Shield's response and
+//! item ids, the inspected items, numeric usage, a sanitized status /
+//! error, and the request fields of the client (never upstream echoes,
+//! which would reveal a replaced system prompt or the decoy tool). Token
+//! `logprobs` and annotations are not passed on (DLP cannot judge them).
+//! When the inspection blocks any item, the whole output is replaced by one
+//! message with the blocked notice and the response is `incomplete`
+//! (`content_filter`).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use serde_json::{json, Map, Value};
+use shield_config::ResponsesApiConfig;
+use shield_core::{Category, Finding, InspectCtx, RequestTools};
+
+use crate::error::{ApiError, RESPONSE_BLOCKED_MESSAGE};
+use crate::request::Endpoint;
+use crate::response::{
+    inspect_json_response, passes_response_dlp, upstream_message_for_client, Blocked, ChoiceState,
+    FieldKey, ResponseTracker,
+};
+use crate::responses_api::{builtin_item_allowed, Fwd};
+use crate::responses_store::{valid_id, Binding};
+use crate::state::AppState;
+
+/// What an upstream output item is in the chat view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Message,
+    Reasoning,
+    /// The choice carrying every function call of the response.
+    Calls,
+    /// An item of an allowlisted built-in tool (DLP-gated, passed as is).
+    Other,
+    /// Not passed on.
+    Dropped,
+}
+
+/// How an upstream response ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Terminal {
+    Completed,
+    /// `incomplete_details.reason` (`max_output_tokens` or `content_filter`).
+    Incomplete(&'static str),
+    Failed {
+        code: String,
+        message: Option<String>,
+    },
+}
+
+impl Terminal {
+    pub(crate) fn of(resp: &Map<String, Value>) -> Self {
+        match resp.get("status").and_then(Value::as_str) {
+            Some("incomplete") => Terminal::Incomplete(
+                match resp
+                    .get("incomplete_details")
+                    .and_then(|d| d.get("reason"))
+                    .and_then(Value::as_str)
+                {
+                    Some("content_filter") => "content_filter",
+                    _ => "max_output_tokens",
+                },
+            ),
+            Some("failed") | Some("cancelled") => {
+                let err = resp.get("error");
+                Terminal::Failed {
+                    code: err
+                        .and_then(|e| e.get("code"))
+                        .and_then(Value::as_str)
+                        .filter(|c| is_code(c))
+                        .unwrap_or("server_error")
+                        .to_string(),
+                    message: err
+                        .and_then(|e| e.get("message"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                }
+            }
+            _ => Terminal::Completed,
+        }
+    }
+
+    /// The chat `finish_reason` of a choice.
+    pub(crate) fn finish_reason(&self, calls: bool) -> &'static str {
+        match self {
+            Terminal::Incomplete("content_filter") => "content_filter",
+            Terminal::Incomplete(_) => "length",
+            _ if calls => "tool_calls",
+            _ => "stop",
+        }
+    }
+}
+
+/// An error code token (`[a-z0-9_]{1,64}`).
+fn is_code(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// A short enum-like token.
+fn token(v: Option<&Value>) -> Option<&str> {
+    v.and_then(Value::as_str).filter(|s| {
+        (1..=64).contains(&s.len())
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    })
+}
+
+/// The response object around `output`.
+pub(crate) struct Shell {
+    pub id: String,
+    pub created_at: i64,
+    pub model: Option<String>,
+    pub echo: Map<String, Value>,
+}
+
+pub(crate) fn now_s() -> i64 {
+    shield_core::datetime::UtcDateTime::now().unix_timestamp()
+}
+
+impl Shell {
+    pub(crate) fn object(
+        &self,
+        status: &str,
+        output: Vec<Value>,
+        usage: Option<Value>,
+        error: Value,
+        incomplete: Option<&str>,
+    ) -> Value {
+        let mut o = Map::new();
+        o.insert("id".into(), Value::from(self.id.as_str()));
+        o.insert("object".into(), Value::from("response"));
+        o.insert("created_at".into(), Value::from(self.created_at));
+        o.insert("status".into(), Value::from(status));
+        o.insert("error".into(), error);
+        o.insert(
+            "incomplete_details".into(),
+            incomplete.map_or(Value::Null, |r| json!({ "reason": r })),
+        );
+        o.insert(
+            "model".into(),
+            self.model.as_deref().map_or(Value::Null, Value::from),
+        );
+        o.insert("output".into(), Value::Array(output));
+        o.insert("usage".into(), usage.unwrap_or(Value::Null));
+        for (k, v) in &self.echo {
+            o.insert(k.clone(), v.clone());
+        }
+        Value::Object(o)
+    }
+
+    /// Shield's id of the `n`th output item (stable for a response).
+    pub(crate) fn item_id(&self, prefix: &str, n: usize) -> String {
+        let base = self.id.strip_prefix("resp_").unwrap_or(&self.id);
+        format!("{prefix}_{base}{n:02x}")
+    }
+}
+
+pub(crate) fn message_item(
+    id: &str,
+    status: &str,
+    text: Option<&str>,
+    refusal: Option<&str>,
+) -> Value {
+    let mut content = Vec::new();
+    if let Some(t) = text {
+        content.push(json!({"type": "output_text", "text": t, "annotations": [], "logprobs": []}));
+    }
+    if let Some(r) = refusal {
+        content.push(json!({"type": "refusal", "refusal": r}));
+    }
+    json!({"type": "message", "id": id, "status": status, "role": "assistant", "content": content})
+}
+
+pub(crate) fn reasoning_item(
+    id: &str,
+    summary: Option<&str>,
+    text: Option<&str>,
+    encrypted: Option<&str>,
+) -> Value {
+    let mut o = Map::new();
+    o.insert("type".into(), Value::from("reasoning"));
+    o.insert("id".into(), Value::from(id));
+    o.insert(
+        "summary".into(),
+        match summary {
+            Some(s) => json!([{"type": "summary_text", "text": s}]),
+            None => json!([]),
+        },
+    );
+    if let Some(t) = text {
+        o.insert(
+            "content".into(),
+            json!([{"type": "reasoning_text", "text": t}]),
+        );
+    }
+    if let Some(e) = encrypted {
+        o.insert("encrypted_content".into(), Value::from(e));
+    }
+    Value::Object(o)
+}
+
+pub(crate) fn call_item(
+    id: &str,
+    status: &str,
+    call_id: &str,
+    name: &str,
+    args: &str,
+    namespace: Option<&str>,
+) -> Value {
+    let mut v = json!({"type": "function_call", "id": id, "call_id": call_id, "name": name,
+           "arguments": args, "status": status});
+    if let Some(ns) = namespace {
+        v["namespace"] = Value::from(ns);
+    }
+    v
+}
+
+/// The `namespace` of a function call item (a tool namespace name).
+pub(crate) fn call_namespace(item: &Map<String, Value>) -> Option<String> {
+    item.get("namespace")
+        .and_then(Value::as_str)
+        .filter(|n| crate::tool_hygiene::is_clean_tool_name(n))
+        .map(str::to_string)
+}
+
+/// Responses `usage` -> chat usage (meter, `rebuild_usage`).
+pub(crate) fn chat_usage(u: &Value) -> Option<Value> {
+    let input = u.get("input_tokens").and_then(Value::as_u64)?;
+    let output = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let total = u
+        .get("total_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(input.saturating_add(output));
+    let mut c = json!({"prompt_tokens": input, "completion_tokens": output, "total_tokens": total});
+    if let Some(n) = u
+        .pointer("/input_tokens_details/cached_tokens")
+        .and_then(Value::as_u64)
+    {
+        c["prompt_tokens_details"] = json!({ "cached_tokens": n });
+    }
+    if let Some(n) = u
+        .pointer("/output_tokens_details/reasoning_tokens")
+        .and_then(Value::as_u64)
+    {
+        c["completion_tokens_details"] = json!({ "reasoning_tokens": n });
+    }
+    Some(c)
+}
+
+/// Chat usage (rebuilt, numeric) -> Responses `usage`.
+pub(crate) fn responses_usage(c: &Value) -> Option<Value> {
+    let input = c.get("prompt_tokens").and_then(Value::as_u64)?;
+    let output = c
+        .get("completion_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total = c
+        .get("total_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(input.saturating_add(output));
+    let cached = c
+        .pointer("/prompt_tokens_details/cached_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let reasoning = c
+        .pointer("/completion_tokens_details/reasoning_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    Some(json!({
+        "input_tokens": input,
+        "input_tokens_details": {"cached_tokens": cached},
+        "output_tokens": output,
+        "output_tokens_details": {"reasoning_tokens": reasoning},
+        "total_tokens": total,
+    }))
+}
+
+/// Text and refusal of a `message` item (parts concatenated).
+pub(crate) fn message_texts(item: &Map<String, Value>) -> (String, String) {
+    let mut text = String::new();
+    let mut refusal = String::new();
+    match item.get("content") {
+        Some(Value::String(s)) => text.push_str(s),
+        Some(Value::Array(parts)) => {
+            for p in parts {
+                match p.get("type").and_then(Value::as_str) {
+                    Some("output_text") | Some("text") => {
+                        if let Some(t) = p.get("text").and_then(Value::as_str) {
+                            text.push_str(t);
+                        }
+                    }
+                    Some("refusal") => {
+                        if let Some(t) = p.get("refusal").and_then(Value::as_str) {
+                            refusal.push_str(t);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    (text, refusal)
+}
+
+/// Summary and reasoning text of a `reasoning` item (parts joined by a
+/// blank line).
+pub(crate) fn reasoning_texts(item: &Map<String, Value>) -> (String, String) {
+    let join = |key: &str| {
+        item.get(key)
+            .and_then(Value::as_array)
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            })
+            .unwrap_or_default()
+    };
+    (join("summary"), join("content"))
+}
+
+/// Arguments of a `function_call` item (a JSON object is serialized).
+pub(crate) fn call_args(item: &Map<String, Value>) -> String {
+    match item.get("arguments") {
+        Some(Value::String(s)) => s.clone(),
+        None | Some(Value::Null) => String::new(),
+        Some(other) => other.to_string(),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Slot {
+    Choice(u64, Kind),
+    Call(usize),
+    Other(usize),
+}
+
+/// The chat view of a (non-streamed) response object.
+pub(crate) struct View {
+    pub chat: Value,
+    slots: Vec<Slot>,
+    calls_choice: Option<u64>,
+    /// `namespace` of each function call (by call position).
+    call_ns: Vec<Option<String>>,
+    pub upstream_id: Option<String>,
+    pub terminal: Terminal,
+    created_at: Option<i64>,
+    model: Option<String>,
+    encrypted: BTreeMap<u64, String>,
+    others: Vec<Option<Value>>,
+}
+
+impl View {
+    /// `None` when `v` is not a response object.
+    pub(crate) fn of(v: &Value, rcfg: &ResponsesApiConfig) -> Option<Self> {
+        let o = v.as_object()?;
+        let output = o.get("output")?.as_array()?;
+        let terminal = Terminal::of(o);
+        let mut choices: Vec<Option<Value>> = Vec::new();
+        let mut calls = Vec::new();
+        let mut call_ns = Vec::new();
+        let mut calls_choice = None;
+        let mut calls_pos = 0;
+        let mut slots = Vec::new();
+        let mut encrypted = BTreeMap::new();
+        let mut others = Vec::new();
+        for (i, item) in output.iter().enumerate() {
+            let i = i as u64;
+            let Some(it) = item.as_object() else { continue };
+            match it.get("type").and_then(Value::as_str).unwrap_or_default() {
+                "message" => {
+                    let (text, refusal) = message_texts(it);
+                    let mut m = Map::new();
+                    m.insert("role".into(), Value::from("assistant"));
+                    m.insert("content".into(), Value::String(text));
+                    if !refusal.is_empty() {
+                        m.insert("refusal".into(), Value::String(refusal));
+                    }
+                    choices.push(Some(json!({"index": i, "message": m,
+                        "finish_reason": terminal.finish_reason(false)})));
+                    slots.push(Slot::Choice(i, Kind::Message));
+                }
+                "reasoning" => {
+                    let (summary, text) = reasoning_texts(it);
+                    let mut m = Map::new();
+                    m.insert("role".into(), Value::from("assistant"));
+                    m.insert("content".into(), Value::Null);
+                    if !summary.is_empty() {
+                        m.insert("reasoning".into(), Value::String(summary));
+                    }
+                    if !text.is_empty() {
+                        m.insert("reasoning_content".into(), Value::String(text));
+                    }
+                    if rcfg.allow_encrypted_reasoning {
+                        if let Some(e) = it.get("encrypted_content").and_then(Value::as_str) {
+                            encrypted.insert(i, e.to_string());
+                        }
+                    }
+                    choices.push(Some(json!({"index": i, "message": m,
+                        "finish_reason": terminal.finish_reason(false)})));
+                    slots.push(Slot::Choice(i, Kind::Reasoning));
+                }
+                "function_call" => {
+                    if calls_choice.is_none() {
+                        calls_choice = Some(i);
+                        calls_pos = choices.len();
+                        choices.push(None);
+                    }
+                    let call_id = it
+                        .get("call_id")
+                        .or_else(|| it.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let name = it.get("name").and_then(Value::as_str).unwrap_or_default();
+                    calls.push(json!({"id": call_id, "type": "function",
+                        "function": {"name": name, "arguments": call_args(it)}}));
+                    call_ns.push(call_namespace(it));
+                    slots.push(Slot::Call(calls.len() - 1));
+                }
+                t if builtin_item_allowed(rcfg, t) => {
+                    others.push(Some(item.clone()));
+                    slots.push(Slot::Other(others.len() - 1));
+                }
+                _ => {}
+            }
+        }
+        if let Some(ci) = calls_choice {
+            choices[calls_pos] = Some(json!({"index": ci,
+                "message": {"role": "assistant", "content": null, "tool_calls": calls},
+                "finish_reason": terminal.finish_reason(true)}));
+        }
+        let mut chat = Map::new();
+        chat.insert("object".into(), Value::from("chat.completion"));
+        chat.insert(
+            "choices".into(),
+            Value::Array(choices.into_iter().flatten().collect()),
+        );
+        if let Some(u) = o.get("usage").and_then(chat_usage) {
+            chat.insert("usage".into(), u);
+        }
+        Some(Self {
+            chat: Value::Object(chat),
+            slots,
+            calls_choice,
+            call_ns,
+            upstream_id: o
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| valid_id(id))
+                .map(str::to_string),
+            terminal,
+            created_at: o.get("created_at").and_then(Value::as_i64),
+            model: token(o.get("model")).map(str::to_string),
+            encrypted,
+            others,
+        })
+    }
+
+    /// Withholds built-in tool items that do not pass the response DLP
+    /// unchanged (with an event).
+    async fn gate_others(&mut self, state: &AppState, ctx: &InspectCtx) {
+        if self.others.is_empty() {
+            return;
+        }
+        let mut tracker = ResponseTracker::default();
+        for o in self.others.iter_mut() {
+            if o.as_ref().is_some_and(|v| !item_passes(state, ctx, v)) {
+                *o = None;
+                tracker.findings.push(withheld_finding());
+            }
+        }
+        if let Some(ev) = tracker.take_event(ctx, true) {
+            state.registry().publish(&ev).await;
+        }
+    }
+
+    /// The response object from the inspected chat view.
+    fn rebuild(&self, shell: &Shell, error: Value) -> Value {
+        let choices: BTreeMap<u64, &Map<String, Value>> = self
+            .chat
+            .get("choices")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object)
+            .filter_map(|c| Some((c.get("index")?.as_u64()?, c)))
+            .collect();
+        let msg = |c: &Map<String, Value>, k: &str| -> Option<String> {
+            c.get("message")
+                .and_then(|m| m.get(k))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        fn finish<'m>(c: &&'m Map<String, Value>) -> Option<&'m str> {
+            c.get("finish_reason").and_then(Value::as_str)
+        }
+        let filtered = choices
+            .values()
+            .any(|c| finish(c) == Some("content_filter"));
+        let blocked = choices.values().any(|c| {
+            finish(c) == Some("content_filter")
+                && msg(c, "content").as_deref() == Some(RESPONSE_BLOCKED_MESSAGE)
+        });
+        let (status, incomplete) = if filtered {
+            ("incomplete", Some("content_filter"))
+        } else {
+            match &self.terminal {
+                Terminal::Completed => ("completed", None),
+                Terminal::Incomplete(r) => ("incomplete", Some(*r)),
+                Terminal::Failed { .. } => ("failed", None),
+            }
+        };
+        let item_status = if status == "completed" {
+            "completed"
+        } else {
+            "incomplete"
+        };
+        let mut out = Vec::new();
+        if blocked {
+            out.push(message_item(
+                &shell.item_id("msg", 0),
+                "incomplete",
+                Some(RESPONSE_BLOCKED_MESSAGE),
+                None,
+            ));
+        } else {
+            let calls = self
+                .calls_choice
+                .and_then(|c| choices.get(&c))
+                .and_then(|c| c.get("message"))
+                .and_then(|m| m.get("tool_calls"))
+                .and_then(Value::as_array);
+            for (n, slot) in self.slots.iter().enumerate() {
+                match *slot {
+                    Slot::Choice(i, kind) => {
+                        let Some(c) = choices.get(&i) else { continue };
+                        if kind == Kind::Reasoning {
+                            out.push(reasoning_item(
+                                &shell.item_id("rs", n),
+                                msg(c, "reasoning").as_deref(),
+                                msg(c, "reasoning_content").as_deref(),
+                                self.encrypted.get(&i).map(String::as_str),
+                            ));
+                        } else {
+                            let text = msg(c, "content").unwrap_or_default();
+                            out.push(message_item(
+                                &shell.item_id("msg", n),
+                                item_status,
+                                Some(&text),
+                                msg(c, "refusal").as_deref(),
+                            ));
+                        }
+                    }
+                    Slot::Call(k) => {
+                        let Some(tc) = calls.and_then(|a| a.get(k)) else {
+                            continue;
+                        };
+                        let s = |p: &str| tc.pointer(p).and_then(Value::as_str).unwrap_or_default();
+                        out.push(call_item(
+                            &shell.item_id("fc", n),
+                            item_status,
+                            s("/id"),
+                            s("/function/name"),
+                            s("/function/arguments"),
+                            self.call_ns.get(k).and_then(Option::as_deref),
+                        ));
+                    }
+                    Slot::Other(j) => {
+                        if let Some(Some(item)) = self.others.get(j) {
+                            let mut item = item.clone();
+                            if let Some(o) = item.as_object_mut() {
+                                o.insert("id".into(), Value::from(shell.item_id("bt", n)));
+                            }
+                            out.push(item);
+                        }
+                    }
+                }
+            }
+        }
+        let usage = self
+            .chat
+            .get("usage")
+            .filter(|u| !u.is_null())
+            .and_then(responses_usage);
+        shell.object(status, out, usage, error, incomplete)
+    }
+}
+
+fn withheld_finding() -> Finding {
+    Finding::deterministic(
+        "shield.proxy",
+        "responses_item_withheld",
+        Category::ProtocolViolation,
+    )
+}
+
+/// Every string value under `v`.
+fn values_text(v: &Value, out: &mut String) {
+    match v {
+        Value::String(s) => {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(s);
+        }
+        Value::Array(a) => a.iter().for_each(|x| values_text(x, out)),
+        Value::Object(o) => o.values().for_each(|x| values_text(x, out)),
+        _ => {}
+    }
+}
+
+/// An item passes when all its strings pass the response DLP unchanged.
+pub(crate) fn item_passes(state: &AppState, ctx: &InspectCtx, item: &Value) -> bool {
+    let mut text = String::new();
+    values_text(item, &mut text);
+    passes_response_dlp(state, ctx, &text)
+}
+
+/// Publishes the event for built-in items withheld from a stream.
+pub(crate) fn spawn_withheld_event(state: &AppState, ctx: &InspectCtx) {
+    let mut tracker = ResponseTracker::default();
+    tracker.findings.push(withheld_finding());
+    if let Some(ev) = tracker.take_event(ctx, true) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let state = state.clone();
+            handle.spawn(async move { state.registry().publish(&ev).await });
+        }
+    }
+}
+
+/// The `error` object of a failed response (known code; the upstream
+/// message only when it is safe and passes the response DLP).
+pub(crate) fn error_object(state: &AppState, ctx: &InspectCtx, t: &Terminal) -> Value {
+    match t {
+        Terminal::Failed { code, message } => json!({
+            "code": code,
+            "message": upstream_message_for_client(state, ctx, message.as_deref())
+                .unwrap_or_else(|| "The model server failed to generate the response.".into()),
+        }),
+        _ => Value::Null,
+    }
+}
+
+/// Output tokens estimated from a response object (~2 chars per token).
+pub(crate) fn estimate_output_tokens(v: &Value) -> u64 {
+    let mut text = String::new();
+    if let Some(out) = v.get("output") {
+        values_text(out, &mut text);
+    }
+    (text.chars().count() as u64).div_ceil(2)
+}
+
+/// `usage.total_tokens` (or input + output) of a response object.
+pub(crate) fn usage_total(v: &Value) -> Option<u64> {
+    v.get("usage")
+        .and_then(chat_usage)
+        .and_then(|u| u.get("total_tokens").and_then(Value::as_u64))
+}
+
+/// A created (non-streamed) response: binds the upstream id when stored,
+/// inspects the output and rebuilds the response object.
+pub(crate) async fn finish_created(
+    state: &AppState,
+    ctx: &InspectCtx,
+    fwd: &Fwd,
+    v: Value,
+) -> Result<Value, ApiError> {
+    let rcfg = &state.config().inbound.responses_api;
+    let mut view = View::of(&v, rcfg).ok_or_else(malformed)?;
+    drop(v);
+    if fwd.store {
+        if let Some(up) = &view.upstream_id {
+            state.inner.responses.bind(&fwd.shield_id, fwd.binding(up));
+        }
+    }
+    inspect_json_response(state, Endpoint::ChatCompletions, ctx, &mut view.chat)
+        .await
+        .map_err(|_| malformed())?;
+    view.gate_others(state, ctx).await;
+    let shell = Shell {
+        id: fwd.shield_id.clone(),
+        created_at: now_s(),
+        model: ctx.model.clone(),
+        echo: fwd.echo.clone(),
+    };
+    let error = error_object(state, ctx, &view.terminal);
+    Ok(view.rebuild(&shell, error))
+}
+
+fn malformed() -> ApiError {
+    ApiError::upstream(axum::http::StatusCode::BAD_GATEWAY)
+}
+
+/// The tool context of a retrieved response (its declared tools and the
+/// decoy of the creating request), for the tool guard.
+fn retrieval_tools(v: &Value, decoy: Option<&str>) -> Option<Arc<RequestTools>> {
+    let mut body = Map::new();
+    if let Some(Value::Array(tools)) = v.get("tools") {
+        let fns: Vec<Value> = tools
+            .iter()
+            .filter(|t| t.get("type").and_then(Value::as_str) == Some("function"))
+            .map(|t| {
+                let mut f = Map::new();
+                for k in ["name", "description", "parameters"] {
+                    if let Some(x) = t.get(k) {
+                        f.insert(k.to_string(), x.clone());
+                    }
+                }
+                json!({"type": "function", "function": f})
+            })
+            .collect();
+        if !fns.is_empty() {
+            body.insert("tools".into(), Value::Array(fns));
+        }
+    }
+    match v.get("tool_choice") {
+        Some(Value::String(s)) => {
+            body.insert("tool_choice".into(), Value::from(s.as_str()));
+        }
+        Some(Value::Object(o)) if o.get("type").and_then(Value::as_str) == Some("function") => {
+            if let Some(n) = o.get("name") {
+                body.insert(
+                    "tool_choice".into(),
+                    json!({"type": "function", "function": {"name": n}}),
+                );
+            }
+        }
+        _ => {}
+    }
+    let tools = crate::toolguard::request_tools(&body);
+    match decoy {
+        Some(d) => {
+            let mut t = tools.map(|t| (*t).clone()).unwrap_or_default();
+            t.decoy = Some(d.to_string());
+            Some(Arc::new(t))
+        }
+        None => tools,
+    }
+}
+
+/// Request fields of a retrieved response: only enum-like and numeric
+/// values of the upstream echo (its free text could reveal a replaced
+/// system prompt, the decoy tool or other tenants' data).
+fn retrieval_echo(v: &Value, b: &Binding) -> Map<String, Value> {
+    let mut e = Map::new();
+    e.insert("instructions".into(), Value::Null);
+    e.insert("tools".into(), json!([]));
+    e.insert(
+        "tool_choice".into(),
+        Value::from(token(v.get("tool_choice")).unwrap_or("auto")),
+    );
+    e.insert(
+        "parallel_tool_calls".into(),
+        Value::Bool(
+            v.get("parallel_tool_calls")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+        ),
+    );
+    e.insert(
+        "text".into(),
+        json!({"format": {"type": token(v.pointer("/text/format/type")).unwrap_or("text")}}),
+    );
+    e.insert(
+        "reasoning".into(),
+        json!({"effort": token(v.pointer("/reasoning/effort")),
+               "summary": token(v.pointer("/reasoning/summary"))}),
+    );
+    e.insert(
+        "truncation".into(),
+        Value::from(token(v.get("truncation")).unwrap_or("disabled")),
+    );
+    e.insert("metadata".into(), json!({}));
+    for k in ["temperature", "top_p"] {
+        e.insert(
+            k.into(),
+            v.get(k)
+                .and_then(Value::as_f64)
+                .map_or(Value::Null, Value::from),
+        );
+    }
+    for k in ["max_output_tokens", "max_tool_calls", "top_logprobs"] {
+        e.insert(
+            k.into(),
+            v.get(k)
+                .and_then(Value::as_u64)
+                .map_or(Value::Null, Value::from),
+        );
+    }
+    e.insert("store".into(), Value::Bool(true));
+    e.insert("background".into(), Value::Bool(false));
+    e.insert(
+        "previous_response_id".into(),
+        b.previous.as_deref().map_or(Value::Null, Value::from),
+    );
+    e
+}
+
+/// A retrieved stored response: inspected like a created one.
+pub(crate) async fn finish_retrieved(
+    state: &AppState,
+    ctx: &InspectCtx,
+    id: &str,
+    b: &Binding,
+    v: Value,
+) -> Result<Value, ApiError> {
+    let rcfg = &state.config().inbound.responses_api;
+    let mut view = View::of(&v, rcfg).ok_or_else(malformed)?;
+    let mut ctx = ctx.clone();
+    ctx.model = b.model.clone().or_else(|| view.model.clone());
+    ctx.tools = retrieval_tools(&v, b.decoy.as_deref());
+    let echo = retrieval_echo(&v, b);
+    drop(v);
+    inspect_json_response(state, Endpoint::ChatCompletions, &ctx, &mut view.chat)
+        .await
+        .map_err(|_| malformed())?;
+    view.gate_others(state, &ctx).await;
+    let shell = Shell {
+        id: id.to_string(),
+        created_at: view.created_at.unwrap_or_else(now_s),
+        model: ctx.model.clone(),
+        echo,
+    };
+    let error = error_object(state, &ctx, &view.terminal);
+    Ok(view.rebuild(&shell, error))
+}
+
+/// Whole-text response inspection of one field of a listed item.
+struct ItemInspector<'a> {
+    state: &'a AppState,
+    ctx: &'a InspectCtx,
+    tracker: ResponseTracker,
+    redacted: bool,
+}
+
+impl ItemInspector<'_> {
+    /// The text the client may see (masked; the blocked notice when the
+    /// inspection blocks it).
+    fn text(&mut self, text: &str, args: bool) -> String {
+        let factories = &self.state.registry().response_inspectors;
+        if factories.is_empty() || text.is_empty() {
+            return text.to_string();
+        }
+        let mut st = ChoiceState::new(factories, self.ctx);
+        let key = if args {
+            FieldKey::ToolArgs(0)
+        } else {
+            FieldKey::Content
+        };
+        match st.whole(key, text, self.ctx.shadow, &mut self.tracker) {
+            Ok(out) => {
+                self.redacted |= st.redacted();
+                out
+            }
+            Err(Blocked) => {
+                self.tracker.blocked = true;
+                RESPONSE_BLOCKED_MESSAGE.to_string()
+            }
+        }
+    }
+
+    /// An identifier (function name): passed only when unchanged.
+    fn ident(&mut self, s: &str) -> bool {
+        passes_response_dlp(self.state, self.ctx, s)
+    }
+
+    fn parts_text(&mut self, parts: &Value) -> Vec<Value> {
+        let mut out = Vec::new();
+        let Some(parts) = parts.as_array() else {
+            return out;
+        };
+        for p in parts {
+            let ty = p.get("type").and_then(Value::as_str).unwrap_or_default();
+            match ty {
+                "input_text" | "output_text" | "text" => {
+                    let t = self.text(p.get("text").and_then(Value::as_str).unwrap_or(""), false);
+                    let mut o = json!({"type": ty, "text": t});
+                    if ty == "output_text" {
+                        o["annotations"] = json!([]);
+                    }
+                    out.push(o);
+                }
+                "refusal" => {
+                    let t = self.text(
+                        p.get("refusal").and_then(Value::as_str).unwrap_or(""),
+                        false,
+                    );
+                    out.push(json!({"type": "refusal", "refusal": t}));
+                }
+                // The client's own media are not echoed back.
+                "input_image" => out.push(json!({"type": "input_image", "image_url": null,
+                    "detail": token(p.get("detail"))})),
+                "input_file" => out.push(json!({"type": "input_file", "filename": null})),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// One input item of a listing, rebuilt (or `None`).
+    fn item(&mut self, item: &Value, rcfg: &ResponsesApiConfig) -> Option<Value> {
+        let o = item.as_object()?;
+        let ty = o
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or(if o.contains_key("role") {
+                "message"
+            } else {
+                ""
+            });
+        let mut out = Map::new();
+        out.insert("type".into(), Value::from(ty));
+        if let Some(id) = o.get("id").and_then(Value::as_str).filter(|i| valid_id(i)) {
+            out.insert("id".into(), Value::from(id));
+        }
+        if let Some(s) = token(o.get("status")) {
+            out.insert("status".into(), Value::from(s));
+        }
+        let call_id = |out: &mut Map<String, Value>| -> Option<()> {
+            let id = o.get("call_id").and_then(Value::as_str)?;
+            let ok = (1..=64).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'));
+            ok.then(|| {
+                out.insert("call_id".into(), Value::from(id));
+            })
+        };
+        match ty {
+            "message" => {
+                let role = o
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .filter(|r| matches!(*r, "user" | "assistant" | "system" | "developer"))?;
+                out.insert("role".into(), Value::from(role));
+                let content = match o.get("content") {
+                    Some(Value::String(s)) => {
+                        json!([{"type": "input_text", "text": self.text(s, false)}])
+                    }
+                    Some(parts) => Value::Array(self.parts_text(parts)),
+                    None => json!([]),
+                };
+                out.insert("content".into(), content);
+            }
+            "function_call" => {
+                call_id(&mut out)?;
+                let name = o.get("name").and_then(Value::as_str)?;
+                if !self.ident(name) {
+                    self.tracker.blocked = true;
+                    return None;
+                }
+                out.insert("name".into(), Value::from(name));
+                let args = self.text(&call_args(o), true);
+                out.insert("arguments".into(), Value::from(args));
+            }
+            "function_call_output" => {
+                call_id(&mut out)?;
+                let output = match o.get("output") {
+                    Some(Value::String(s)) => Value::from(self.text(s, false)),
+                    Some(parts @ Value::Array(_)) => Value::Array(self.parts_text(parts)),
+                    _ => Value::from(""),
+                };
+                out.insert("output".into(), output);
+            }
+            "reasoning" => {
+                let (summary, text) = reasoning_texts(o);
+                let summary = self.text(&summary, false);
+                out.insert(
+                    "summary".into(),
+                    if summary.is_empty() {
+                        json!([])
+                    } else {
+                        json!([{"type": "summary_text", "text": summary}])
+                    },
+                );
+                if !text.is_empty() {
+                    let text = self.text(&text, false);
+                    out.insert(
+                        "content".into(),
+                        json!([{"type": "reasoning_text", "text": text}]),
+                    );
+                }
+                if rcfg.allow_encrypted_reasoning {
+                    if let Some(e) = o.get("encrypted_content").and_then(Value::as_str) {
+                        out.insert("encrypted_content".into(), Value::from(e));
+                    }
+                }
+            }
+            t if builtin_item_allowed(rcfg, t) => {
+                if item_passes(self.state, self.ctx, item) {
+                    return Some(item.clone());
+                }
+                self.tracker.findings.push(withheld_finding());
+                self.redacted = true;
+                return None;
+            }
+            _ => return None,
+        }
+        Some(Value::Object(out))
+    }
+}
+
+/// A rebuilt `input_items` listing (every text passes the response DLP).
+pub(crate) async fn finish_input_items(
+    state: &AppState,
+    ctx: &InspectCtx,
+    v: &Value,
+) -> Result<Value, ApiError> {
+    let o = v.as_object().ok_or_else(malformed)?;
+    let data = o
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(malformed)?;
+    let rcfg = &state.config().inbound.responses_api;
+    let mut ins = ItemInspector {
+        state,
+        ctx,
+        tracker: ResponseTracker::default(),
+        redacted: false,
+    };
+    let items: Vec<Value> = data.iter().filter_map(|i| ins.item(i, rcfg)).collect();
+    let ItemInspector {
+        mut tracker,
+        redacted,
+        ..
+    } = ins;
+    if tracker.blocked && tracker.findings.is_empty() {
+        tracker.findings.push(withheld_finding());
+    }
+    if let Some(ev) = tracker.take_event(ctx, redacted) {
+        state.registry().publish(&ev).await;
+    }
+    let id = |k: &str| {
+        o.get(k)
+            .and_then(Value::as_str)
+            .filter(|i| valid_id(i))
+            .map_or(Value::Null, Value::from)
+    };
+    Ok(json!({
+        "object": "list",
+        "data": items,
+        "first_id": id("first_id"),
+        "last_id": id("last_id"),
+        "has_more": o.get("has_more").and_then(Value::as_bool).unwrap_or(false),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_groups_calls_and_keeps_order() {
+        let v = json!({"id":"resp_up","status":"completed","output":[
+            {"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"S1"},{"type":"summary_text","text":"S2"}]},
+            {"type":"message","id":"m1","role":"assistant","content":[{"type":"output_text","text":"Hi","annotations":[]}]},
+            {"type":"function_call","id":"fc1","call_id":"call_1","name":"f","arguments":"{}"},
+            {"type":"function_call","id":"fc2","call_id":"call_2","name":"g","arguments":{"a":1}},
+            {"type":"web_search_call","id":"ws1","status":"completed"}],
+            "usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7}});
+        let view = View::of(&v, &ResponsesApiConfig::default()).unwrap();
+        let choices = view.chat["choices"].as_array().unwrap();
+        assert_eq!(choices.len(), 3);
+        assert_eq!(choices[0]["message"]["reasoning"], "S1\n\nS2");
+        assert_eq!(choices[2]["index"], 2);
+        assert_eq!(choices[2]["finish_reason"], "tool_calls");
+        assert_eq!(
+            choices[2]["message"]["tool_calls"][1]["function"]["arguments"],
+            "{\"a\":1}"
+        );
+        assert_eq!(view.upstream_id.as_deref(), Some("resp_up"));
+        let shell = Shell {
+            id: "resp_abc".into(),
+            created_at: 1,
+            model: Some("m".into()),
+            echo: Map::new(),
+        };
+        let out = view.rebuild(&shell, Value::Null);
+        let items = out["output"].as_array().unwrap();
+        // The web search item is dropped (not allowlisted).
+        let types: Vec<&str> = items.iter().map(|i| i["type"].as_str().unwrap()).collect();
+        assert_eq!(
+            types,
+            ["reasoning", "message", "function_call", "function_call"]
+        );
+        assert_eq!(items[1]["id"], "msg_abc01");
+        assert_eq!(items[3]["call_id"], "call_2");
+        assert_eq!(out["usage"]["total_tokens"], 7);
+        assert_eq!(out["status"], "completed");
+    }
+
+    #[test]
+    fn usage_round_trip() {
+        let u = json!({"input_tokens":5,"input_tokens_details":{"cached_tokens":2},
+                       "output_tokens":7,"output_tokens_details":{"reasoning_tokens":3},"total_tokens":12});
+        let c = chat_usage(&u).unwrap();
+        assert_eq!(c["prompt_tokens_details"]["cached_tokens"], 2);
+        assert_eq!(responses_usage(&c).unwrap(), u);
+    }
+}

@@ -26,7 +26,10 @@
 //!    authentication (a valid key or JWT passes).
 //! 3. per-client in-flight cap (credentialed requests counted apart,
 //!    against `max_inflight_per_client_authenticated`)
-//! 4. path/method allowlist (probe events)
+//! 4. path/method allowlist (probe events); the Responses API routes
+//!    (`inbound.responses_api`, see `responses_api`): creation continues
+//!    through steps 5-11 on a chat view of the request, the stored-response
+//!    routes are answered after step 7
 //! 5. API key / JWT auth
 //! 6. block list (key/user)
 //! 7. per-user (key + user) and per-key rate limits; JWT users each get
@@ -119,6 +122,7 @@ const AGGREGATED_RULES: &[&str] = &[
     RULE_SLOW_BODY,
     RULE_UPGRADE,
     RULE_CONNECT,
+    crate::responses_api::RULE_NOT_FOUND,
 ];
 
 /// Grace period before `inbound.http.min_body_rate_bps` is enforced.
@@ -561,18 +565,21 @@ fn origin_rejected(rule: &str) -> ApiError {
     )
 }
 
-/// 404 that lists the served routes (`inbound.allowed_paths`) and points
-/// Ollama / Responses API clients at the OpenAI-compatible routes.
-fn route_not_found(path: &str, allowed: &[String]) -> ApiError {
-    let routes: Vec<String> = allowed
+/// 404 that lists the served routes (`inbound.allowed_paths`, the Responses
+/// API routes when served) and points Ollama / Responses API clients at the
+/// OpenAI-compatible routes.
+fn route_not_found(path: &str, inbound: &shield_config::InboundConfig) -> ApiError {
+    let mut routes: Vec<String> = inbound
+        .allowed_paths
         .iter()
         .filter_map(|p| Endpoint::from_path(p).map(|e| format!("{} {p}", e.method())))
         .collect();
+    routes.extend(crate::responses_api::route_list(inbound));
     let hint = if path.starts_with("/api/") {
         " Ollama clients: use the OpenAI-compatible base URL ending in /v1 \
          (Ollama's native /api/* routes are not served)."
     } else if path.starts_with("/v1/responses") {
-        " The Responses API is not served: use /v1/chat/completions."
+        crate::responses_api::not_found_hint(inbound)
     } else if !path.starts_with("/v1/") {
         " Use the OpenAI-compatible base URL ending in /v1."
     } else {
@@ -810,8 +817,9 @@ async fn handle_inner(
                 .map_err(|rej| (rej, false)),
         };
         let preflight = crate::origin::is_preflight(&method, req.headers())
-            && Endpoint::from_path(&path).is_some()
-            && cfg.inbound.allowed_paths.contains(&path);
+            && ((Endpoint::from_path(&path).is_some()
+                && cfg.inbound.allowed_paths.contains(&path))
+                || crate::responses_api::Route::is_served_path(&path, cfg));
         let app_origin = guard.app_origin(req.headers());
         let cors = match (verdict, app_origin) {
             (Ok(origin), _) => origin,
@@ -899,8 +907,38 @@ async fn handle_inner(
         return Err(ApiError::rate_limited(1));
     };
 
+    // Responses API routes (`inbound.responses_api`): creation runs the chat
+    // pipeline below on a chat view of the request (`responses_api`); the
+    // stored-response routes are answered after step 7.
+    let responses = match crate::responses_api::Route::parse(&path, &method, cfg) {
+        Some(Ok(route)) => Some(route),
+        Some(Err(allow)) => {
+            cx.transport_event(
+                Category::ProtocolViolation,
+                RULE_METHOD_NOT_ALLOWED,
+                Severity::Low,
+                "method not allowed",
+                false,
+            )
+            .await;
+            let allow = if guard.enabled() {
+                format!("{allow}, OPTIONS")
+            } else {
+                allow.to_string()
+            };
+            let mut resp = ApiError::method_not_allowed().into_response();
+            if let Ok(v) = HeaderValue::from_str(&allow) {
+                resp.headers_mut().insert(header::ALLOW, v);
+            }
+            return Ok(resp);
+        }
+        None => None,
+    };
+
     // 4. Path / method allowlist.
-    let endpoint = Endpoint::from_path(&path).filter(|_| cfg.inbound.allowed_paths.contains(&path));
+    let endpoint = Endpoint::from_path(&path)
+        .filter(|_| cfg.inbound.allowed_paths.contains(&path))
+        .or(responses.as_ref().map(|_| Endpoint::ChatCompletions));
     let Some(endpoint) = endpoint else {
         match crate::probe::classify(&path) {
             crate::probe::ProbeClass::Probe => {
@@ -935,9 +973,9 @@ async fn handle_inner(
                 .await;
             }
         }
-        return Err(route_not_found(&path, &cfg.inbound.allowed_paths));
+        return Err(route_not_found(&path, &cfg.inbound));
     };
-    if method != endpoint.method() {
+    if responses.is_none() && method != endpoint.method() {
         cx.transport_event(
             Category::ProtocolViolation,
             RULE_METHOD_NOT_ALLOWED,
@@ -1152,6 +1190,15 @@ async fn handle_inner(
         let _guard = register(None);
         return forward_models(state, request_id, key.as_ref()).await;
     }
+    if let Some(route) = responses
+        .clone()
+        .filter(|r| *r != crate::responses_api::Route::Create)
+    {
+        let _permit = global_permit(state)?;
+        let _guard = register(None);
+        let query = req.uri().query().map(str::to_string);
+        return forward_responses_stored(&cx, route, query.as_deref()).await;
+    }
 
     // 8. Body: content type, size, strict JSON, validation.
     let ct_ok = req
@@ -1231,6 +1278,26 @@ async fn handle_inner(
         }
     };
     let limits = Limits::for_key(&cfg.inbound, key.as_ref());
+    // Responses API: validated and inspected through a chat view of the
+    // request; the native body is what gets forwarded.
+    let (parsed, mut native) = match &responses {
+        Some(_) => {
+            let owner = crate::tenant::principal(&source);
+            let store = &state.inner.responses;
+            match crate::responses_api::translate(
+                store,
+                parsed,
+                &cfg.inbound,
+                &limits,
+                owner,
+                request_id,
+            ) {
+                Ok((view, n)) => (view, Some(n)),
+                Err(e) => return Err(responses_refused(&cx, e).await),
+            }
+        }
+        None => (parsed, None),
+    };
     let mut prepared = match prepare_with(endpoint, parsed, &cfg.inbound, limits) {
         Ok(p) => p,
         Err(rej) => {
@@ -1250,6 +1317,12 @@ async fn handle_inner(
             return Err(rej.into_error());
         }
     };
+    if let Some(n) = native.as_mut() {
+        if let Err(rej) = n.complete(&mut prepared) {
+            let e = crate::responses_api::Refusal::Invalid(rej);
+            return Err(responses_refused(&cx, e).await);
+        }
+    }
     if !prepared.stripped_server_fields.is_empty() {
         cx.gated_alert(
             "server_owned_field_stripped",
@@ -1621,9 +1694,19 @@ async fn handle_inner(
         }
     }
     // Unchanged bodies are forwarded as received (no re-serialization).
-    let body = prepared
-        .body_bytes(&bytes)
-        .map_err(|_| ApiError::internal())?;
+    // Responses API: the native body with the view's additions.
+    let (body, responses_fwd) = match native.take() {
+        Some(n) => {
+            let (b, f) = n.finish(&prepared, request_tools.as_ref())?;
+            (b, Some(f))
+        }
+        None => (
+            prepared
+                .body_bytes(&bytes)
+                .map_err(|_| ApiError::internal())?,
+            None,
+        ),
+    };
     drop(prepared.body);
     let mut rctx = ictx.clone();
     // The response side follows the global mode, not the inbound action.
@@ -1641,23 +1724,18 @@ async fn handle_inner(
         rctx.system_prompt = Some(system_text.into());
     }
     let guard = register(prepared.model.clone());
-    forward_generation(
-        state,
-        endpoint,
-        &path,
-        body,
-        prepared.stream,
-        rctx,
-        Held {
-            guard,
-            permit,
-            inflight,
-            reservation,
-            input_tokens: prepared.input_tokens,
-            client_usage: prepared.client_usage,
-        },
-    )
-    .await
+    let held = Held {
+        guard,
+        permit,
+        inflight,
+        reservation,
+        input_tokens: prepared.input_tokens,
+        client_usage: prepared.client_usage,
+    };
+    if let Some(fwd) = responses_fwd {
+        return forward_responses(state, &path, body, prepared.stream, rctx, held, fwd).await;
+    }
+    forward_generation(state, endpoint, &path, body, prepared.stream, rctx, held).await
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2683,6 +2761,315 @@ async fn forward_generation(
     let resp = json_response(StatusCode::OK, v);
     drop(budget);
     Ok(resp)
+}
+
+// ------------------------------------------------------------- Responses API
+
+/// Answers a refused Responses API request: a validation failure gets the
+/// same event and 400 as on the chat route; an unknown or foreign
+/// `previous_response_id` an aggregated event and 404.
+async fn responses_refused(cx: &Ctx<'_>, e: crate::responses_api::Refusal) -> ApiError {
+    match e {
+        crate::responses_api::Refusal::Invalid(rej) => {
+            let severity = if rej.strike {
+                Severity::Medium
+            } else {
+                Severity::Low
+            };
+            cx.transport_event(
+                rej.category.clone(),
+                rej.rule_id,
+                severity,
+                rej.rule_id,
+                rej.strike,
+            )
+            .await;
+            rej.into_error()
+        }
+        crate::responses_api::Refusal::NotFound { id, foreign } => {
+            response_not_found(cx, foreign).await;
+            crate::responses_api::not_found(&id, true)
+        }
+    }
+}
+
+/// Event for a response id the principal does not own (aggregated per
+/// address; never a strike: a stale id after a restart is not an attack).
+async fn response_not_found(cx: &Ctx<'_>, foreign: bool) {
+    cx.transport_event(
+        Category::Other("response_not_found".into()),
+        crate::responses_api::RULE_NOT_FOUND,
+        if foreign {
+            Severity::Medium
+        } else {
+            Severity::Low
+        },
+        if foreign {
+            "response id of another principal"
+        } else {
+            "unknown response id"
+        },
+        false,
+    )
+    .await;
+}
+
+/// Forwards a Responses API creation (`POST /v1/responses`, the native
+/// body) and inspects the answer through the chat response path
+/// (`responses_out` for JSON, `responses_sse` for streams). Upstream
+/// limits as in [`forward_generation`].
+async fn forward_responses(
+    state: &AppState,
+    path: &str,
+    body: Bytes,
+    stream: bool,
+    ctx: InspectCtx,
+    mut held: Held,
+    fwd: crate::responses_api::Fwd,
+) -> Result<Response, ApiError> {
+    let release = |held: &mut Held| {
+        if let Some(r) = held.reservation.take() {
+            r.release();
+        }
+    };
+    let up = &state.config().upstream;
+    let started = tokio::time::Instant::now();
+    let idle = secs(up.idle_timeout_s);
+    let (header_deadline, body_deadline) = if stream {
+        (
+            Some(started + Duration::from_secs(up.timeout_s)),
+            secs(up.max_stream_s).map(|d| started + d),
+        )
+    } else {
+        let total = secs(up.max_response_s).map(|d| d.max(Duration::from_secs(up.timeout_s)));
+        let deadline = total.map(|d| started + d);
+        (deadline, deadline)
+    };
+    let rb = upstream_request(state, Method::POST, path, ctx.request_id)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(
+            header::ACCEPT,
+            if stream {
+                "text/event-stream"
+            } else {
+                "application/json"
+            },
+        )
+        .body(body);
+    let resp = match send_until(rb, header_deadline).await {
+        Ok(r) => r,
+        Err(e) => {
+            release(&mut held);
+            return Err(e);
+        }
+    };
+    if let Err(e) = verify_request_id(
+        state,
+        resp.headers(),
+        resp.status(),
+        ctx.request_id,
+        &ctx.source,
+        path,
+    )
+    .await
+    {
+        release(&mut held);
+        return Err(e);
+    }
+    if !resp.status().is_success() {
+        release(&mut held);
+        return Err(upstream_error(state, &ctx, path, resp).await);
+    }
+    if let Err(e) = check_encoding(resp.headers()) {
+        release(&mut held);
+        return Err(e);
+    }
+    let is_sse = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("text/event-stream"));
+    if stream && is_sse {
+        let Held {
+            guard,
+            permit,
+            inflight,
+            reservation,
+            input_tokens,
+            ..
+        } = held;
+        let meter = StreamMeter::new(reservation, input_tokens);
+        let upstream = crate::sse::watch(
+            resp.bytes_stream(),
+            idle,
+            body_deadline.map(|d| (d, Duration::from_secs(up.max_stream_s))),
+        );
+        let body = crate::responses_sse::stream_body(
+            state, upstream, ctx, fwd, guard, permit, meter, inflight,
+        );
+        let mut r = (
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/event-stream"),
+            )],
+            body,
+        )
+            .into_response();
+        r.headers_mut()
+            .insert("x-accel-buffering", HeaderValue::from_static("no"));
+        return Ok(r);
+    }
+    if is_sse {
+        // An event stream nobody asked for: refused, never forwarded.
+        release(&mut held);
+        return Err(ApiError::upstream(StatusCode::BAD_GATEWAY));
+    }
+    let limit = usize::try_from(up.max_response_mb.max(1))
+        .unwrap_or(usize::MAX)
+        .saturating_mul(1024 * 1024);
+    let BufferedBody { bytes, budget } =
+        match read_limited(state, resp, limit, body_deadline, idle).await {
+            Ok(b) => b,
+            Err(e) => {
+                if e.status == StatusCode::SERVICE_UNAVAILABLE {
+                    release(&mut held);
+                }
+                return Err(e);
+            }
+        };
+    let parsed = serde_json::from_slice::<Value>(&bytes);
+    drop(bytes);
+    let v = parsed.map_err(|_| ApiError::upstream(StatusCode::BAD_GATEWAY))?;
+    if let Some(r) = held.reservation.take() {
+        let actual = crate::responses_out::usage_total(&v).unwrap_or_else(|| {
+            held.input_tokens
+                .saturating_add(crate::responses_out::estimate_output_tokens(&v))
+        });
+        r.settle(actual);
+    }
+    let out = crate::responses_out::finish_created(state, &ctx, &fwd, v).await;
+    drop(held);
+    let resp = json_response(StatusCode::OK, out?);
+    drop(budget);
+    Ok(resp)
+}
+
+/// The stored-response routes. The id must be a response this principal
+/// created (anything else is 404, the same for unknown and foreign ids);
+/// the upstream answer passes the response DLP like a created response.
+async fn forward_responses_stored(
+    cx: &Ctx<'_>,
+    route: crate::responses_api::Route,
+    query: Option<&str>,
+) -> Result<Response, ApiError> {
+    use crate::responses_api::Route;
+    use crate::responses_store::Lookup;
+    let state = cx.state;
+    let id = route.id().unwrap_or_default().to_string();
+    let owner = crate::tenant::principal(&cx.source);
+    let store = &state.inner.responses;
+    let binding = match store.lookup(&id, &owner) {
+        Lookup::Owned(b) => b,
+        Lookup::NotFound { foreign } => {
+            response_not_found(cx, foreign).await;
+            return Err(crate::responses_api::not_found(&id, false));
+        }
+    };
+    let up = &binding.upstream;
+    let (method, upstream_path) = match &route {
+        Route::Cancel(_) | Route::Create => return Err(crate::responses_api::cancel_refused()),
+        Route::Get(_) => {
+            if query.is_some_and(|q| q.split('&').any(|p| p == "stream=true")) {
+                return Err(ApiError::bad_request(
+                    "stream_not_supported",
+                    "Streaming retrieval is not supported by this gateway (background \
+                     responses are not served); retrieve the response without 'stream'.",
+                ));
+            }
+            (Method::GET, format!("/v1/responses/{up}"))
+        }
+        Route::Delete(_) => (Method::DELETE, format!("/v1/responses/{up}")),
+        Route::InputItems(_) => (
+            Method::GET,
+            format!("/v1/responses/{up}/input_items{}", input_items_query(query)),
+        ),
+    };
+    let timeout = Duration::from_secs(state.config().upstream.timeout_s);
+    let resp = upstream_request(state, method, &upstream_path, cx.request_id)
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(|e| map_send_error(&e))?;
+    verify_request_id(
+        state,
+        resp.headers(),
+        resp.status(),
+        cx.request_id,
+        &cx.source,
+        &cx.path,
+    )
+    .await?;
+    let mut ctx = InspectCtx::new(
+        cx.request_id,
+        cx.source.clone(),
+        Stage::ResponseFinal,
+        cx.path.clone(),
+    );
+    ctx.shadow = state.shadow();
+    ctx.model = binding.model.clone();
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        // Gone upstream (deleted, expired, or never stored).
+        store.remove(&id);
+        return Err(crate::responses_api::not_found(&id, false));
+    }
+    if !resp.status().is_success() {
+        return Err(upstream_error(state, &ctx, &cx.path, resp).await);
+    }
+    if matches!(route, Route::Delete(_)) {
+        store.remove(&id);
+        return Ok(json_response(
+            StatusCode::OK,
+            serde_json::json!({"id": id, "object": "response.deleted", "deleted": true}),
+        ));
+    }
+    let limit = usize::try_from(state.config().upstream.max_response_mb.max(1))
+        .unwrap_or(usize::MAX)
+        .saturating_mul(1024 * 1024);
+    let body = read_limited(state, resp, limit, None, None).await?;
+    let v: Value = serde_json::from_slice(&body.bytes)
+        .map_err(|_| ApiError::upstream(StatusCode::BAD_GATEWAY))?;
+    let out = match route {
+        Route::Get(_) => {
+            crate::responses_out::finish_retrieved(state, &ctx, &id, &binding, v).await?
+        }
+        _ => crate::responses_out::finish_input_items(state, &ctx, &v).await?,
+    };
+    drop(body);
+    Ok(json_response(StatusCode::OK, out))
+}
+
+/// The `input_items` query passed upstream: validated `after` / `before`
+/// (ids), `limit` (1..=100) and `order`; anything else is dropped.
+fn input_items_query(query: Option<&str>) -> String {
+    let mut out: Vec<(&str, &str)> = Vec::new();
+    for pair in query.unwrap_or_default().split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let ok = match k {
+            "after" | "before" => crate::responses_store::valid_id(v),
+            "limit" => v.parse::<u32>().is_ok_and(|n| (1..=100).contains(&n)),
+            "order" => matches!(v, "asc" | "desc"),
+            _ => false,
+        };
+        if ok && !out.iter().any(|(seen, _)| *seen == k) {
+            out.push((k, v));
+        }
+    }
+    if out.is_empty() {
+        return String::new();
+    }
+    let q: Vec<String> = out.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    format!("?{}", q.join("&"))
 }
 
 /// Upstream error mapping, log limiting and the response budget.
