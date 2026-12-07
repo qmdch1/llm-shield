@@ -3,7 +3,6 @@
 //! must not be group/world accessible; the chain key is generated with
 //! mode 0600 on first run).
 
-use std::io::Write;
 use std::path::Path;
 
 use hmac::{Hmac, Mac};
@@ -158,20 +157,42 @@ fn random_key() -> [u8; 32] {
     Aes256Gcm::generate_key(OsRng).into()
 }
 
-/// Refuses key files that are readable or writable by group/others (unix).
+/// Checks a key file's mode and owner (unix).
+///
+/// Refused (error): writable by group or others, or owned by another
+/// non-root user who can write it. Whoever can replace the key can forge
+/// chain rows and checkpoints that verify after the next restart.
+///
+/// Accepted with a warning: readable by group or others (e.g. 0640 / 0644
+/// Kubernetes secret mounts). Reading the key lets someone forge rows too,
+/// so 0600 / 0400 stays the recommendation, but refusing such files took
+/// the whole history (and before that the proxy) down on common setups.
 pub fn check_key_file_permissions(path: &Path) -> Result<(), HistoryError> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let meta = std::fs::metadata(path).map_err(|e| {
             HistoryError::Config(format!("cannot stat key file {}: {e}", path.display()))
         })?;
         let mode = meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
+        if mode & 0o022 != 0 {
             return Err(HistoryError::Config(format!(
-                "key file {} has mode {mode:o}; it must not be accessible by group/others (chmod 600)",
+                "key file {} has mode {mode:o}: it is writable by group/others, so anyone in \
+                 that group could replace the key and forge audit rows (chmod 600)",
                 path.display()
             )));
+        }
+        let me = rustix::process::geteuid().as_raw();
+        let owner = meta.uid();
+        if owner != me && owner != 0 && mode & 0o200 != 0 {
+            return Err(HistoryError::Config(format!(
+                "key file {} is owned by uid {owner} (not this process' uid {me} or root) and \
+                 writable by its owner, who could replace the key (chown it or chmod 400)",
+                path.display()
+            )));
+        }
+        if mode & 0o044 != 0 {
+            warn_readable_once(path, mode);
         }
     }
     #[cfg(not(unix))]
@@ -179,43 +200,106 @@ pub fn check_key_file_permissions(path: &Path) -> Result<(), HistoryError> {
     Ok(())
 }
 
-/// Loads a 256-bit key file, or creates one with a random key (mode 0600,
-/// never overwriting an existing file) when it does not exist.
-pub fn load_or_create_key_file(path: &Path) -> Result<[u8; 32], HistoryError> {
-    if path.exists() {
-        return load_key_file(path);
+#[cfg(unix)]
+fn warn_readable_once(path: &Path, mode: u32) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static WARNED: OnceLock<Mutex<HashSet<std::path::PathBuf>>> = OnceLock::new();
+    let set = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut g = set.lock().unwrap_or_else(|e| e.into_inner());
+    if g.insert(path.to_path_buf()) {
+        tracing::warn!(
+            path = %path.display(),
+            mode = format!("{mode:o}"),
+            "key file is readable by group/others; anyone who can read it can forge audit rows \
+             (chmod 600 or 400 recommended)"
+        );
     }
-    let key = random_key();
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = match opts.open(path) {
-        Ok(f) => f,
-        // Lost a creation race: use whatever the winner wrote.
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return load_key_file(path),
-        Err(e) => {
-            return Err(HistoryError::Config(format!(
-                "cannot create key file {}: {e}",
-                path.display()
-            )))
+}
+
+/// State of a chain key file at start-up.
+#[derive(Debug)]
+pub(crate) enum KeyFileState {
+    /// Read an existing key.
+    Loaded([u8; 32]),
+    /// No file existed; a new key was written.
+    Created([u8; 32]),
+    /// The file exists but does not hold a key (empty, truncated, garbage).
+    Invalid(String),
+}
+
+/// Loads the chain key file or creates it (atomically, mode 0600, never
+/// overwriting a file another process created meanwhile). A file that
+/// exists but does not parse is reported as [`KeyFileState::Invalid`] so
+/// the caller can decide whether replacing it is safe. Permission problems
+/// (see [`check_key_file_permissions`]) and I/O errors are errors.
+pub(crate) fn load_or_create_chain_key(path: &Path) -> Result<KeyFileState, HistoryError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {
+            check_key_file_permissions(path)?;
+            let bytes = std::fs::read(path).map_err(|e| {
+                HistoryError::Config(format!("cannot read key file {}: {e}", path.display()))
+            })?;
+            Ok(match parse_key(&bytes) {
+                Some(k) => KeyFileState::Loaded(k),
+                None => KeyFileState::Invalid(format!(
+                    "key file {} is {} and does not hold a 32-byte key (raw, hex or base64)",
+                    path.display(),
+                    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+                        "empty".to_string()
+                    } else {
+                        format!("{} bytes long", bytes.len())
+                    }
+                )),
+            })
         }
-    };
-    f.write_all(hex::encode(key).as_bytes())
-        .and_then(|_| f.sync_all())
-        .map_err(|e| {
-            HistoryError::Config(format!("cannot write key file {}: {e}", path.display()))
-        })?;
-    tracing::warn!(path = %path.display(), "generated a new audit chain key; back it up and keep it off the database host if possible");
-    check_key_file_permissions(path)?;
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let key = random_key();
+            match crate::fsutil::write_atomic(path, hex::encode(key).as_bytes(), false) {
+                Ok(()) => {
+                    tracing::warn!(path = %path.display(), "generated a new audit chain key; back it up and keep it off the database host if possible");
+                    Ok(KeyFileState::Created(key))
+                }
+                // Lost a creation race: use whatever the winner wrote.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    load_or_create_chain_key(path)
+                }
+                Err(e) => Err(HistoryError::Config(format!(
+                    "cannot create key file {}: {e}",
+                    path.display()
+                ))),
+            }
+        }
+        Err(e) => Err(HistoryError::Config(format!(
+            "cannot stat key file {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+/// Atomically replaces a chain key file that holds no usable key with a new
+/// random key. Only call this when nothing was chained with the old key.
+pub(crate) fn replace_chain_key(path: &Path) -> Result<[u8; 32], HistoryError> {
+    let key = random_key();
+    crate::fsutil::write_atomic(path, hex::encode(key).as_bytes(), true).map_err(|e| {
+        HistoryError::Config(format!("cannot replace key file {}: {e}", path.display()))
+    })?;
+    tracing::warn!(path = %path.display(), "replaced an empty/corrupt audit chain key file with a new key (the database held no chained rows); back it up");
     Ok(key)
 }
 
+/// Loads a 256-bit key file, or creates one with a random key (mode 0600,
+/// written atomically, never overwriting an existing file) when it does
+/// not exist.
+pub fn load_or_create_key_file(path: &Path) -> Result<[u8; 32], HistoryError> {
+    match load_or_create_chain_key(path)? {
+        KeyFileState::Loaded(k) | KeyFileState::Created(k) => Ok(k),
+        KeyFileState::Invalid(msg) => Err(HistoryError::Config(msg)),
+    }
+}
+
 /// Reads a 256-bit key file: 32 raw bytes, 64 hex chars or base64 text.
-/// The file must not be group/world accessible (D85).
+/// See [`check_key_file_permissions`] for the mode / owner rules (D85).
 pub fn load_key_file(path: &Path) -> Result<[u8; 32], HistoryError> {
     check_key_file_permissions(path)?;
     let bytes = std::fs::read(path).map_err(|e| {
@@ -277,12 +361,43 @@ mod tests {
         let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert_eq!(load_or_create_key_file(&p).unwrap(), k1);
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let err = load_key_file(&p).unwrap_err().to_string();
-        assert!(err.contains("chmod 600"), "{err}");
-        assert!(load_or_create_key_file(&p).is_err());
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
-        assert!(load_key_file(&p).is_err());
+        // Group/world readable (Kubernetes secret mounts): accepted, warned.
+        for m in [0o640, 0o644, 0o400, 0o440] {
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(m)).unwrap();
+            assert_eq!(load_key_file(&p).unwrap(), k1, "{m:o}");
+        }
+        // Writable by group/others: refused.
+        for m in [0o660, 0o606, 0o666, 0o620] {
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(m)).unwrap();
+            let err = load_key_file(&p).unwrap_err().to_string();
+            assert!(err.contains("writable"), "{m:o}: {err}");
+            assert!(load_or_create_key_file(&p).is_err());
+        }
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn empty_or_partial_key_file_is_reported_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("chain.key");
+        crate::fsutil::write_atomic(&p, b"", false).unwrap();
+        assert!(matches!(
+            load_or_create_chain_key(&p).unwrap(),
+            KeyFileState::Invalid(m) if m.contains("empty")
+        ));
+        crate::fsutil::write_atomic(&p, b"0123abcd", true).unwrap();
+        assert!(matches!(
+            load_or_create_chain_key(&p).unwrap(),
+            KeyFileState::Invalid(_)
+        ));
+        let k = replace_chain_key(&p).unwrap();
+        assert!(matches!(load_or_create_chain_key(&p).unwrap(), KeyFileState::Loaded(x) if x == k));
+        // Missing parent directories are created.
+        let nested = dir.path().join("a/b/chain.key");
+        assert!(matches!(
+            load_or_create_chain_key(&nested).unwrap(),
+            KeyFileState::Created(_)
+        ));
     }
 
     #[test]

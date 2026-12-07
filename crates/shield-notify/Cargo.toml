@@ -26,3 +26,6 @@ tracing.workspace = true
 [dev-dependencies]
 axum.workspace = true
 tempfile = "3.10"
+# Same version/features as shield-history (already in the tree): tests
+# simulate outbox write failures with SQL triggers.
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "any", "sqlite"] }

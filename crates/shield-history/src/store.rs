@@ -29,6 +29,8 @@ use crate::HistoryError;
 const SECRET_AAD: &[u8] = b"shield.notify_target.secret";
 const DEFAULT_LIMIT: u32 = 50;
 const MAX_LIMIT: u32 = 500;
+/// Largest `days` accepted by range queries (100 years).
+pub const MAX_QUERY_DAYS: u32 = 36_500;
 
 pub(crate) const EVENT_COLS: &str = "id, seq, ts, ts_ms, type, severity, action, stage, method, \
     request_id, peer_ip, forwarded_chain, client_ip, user_id, key_id, user_agent, tls_fingerprint, \
@@ -89,6 +91,9 @@ pub(crate) struct StoreInner {
     /// Events-chain head as last committed by this process' writer.
     live_events_head: Mutex<Option<Head>>,
     targets: RwLock<Vec<NotifyTargetRow>>,
+    /// Targets disabled at runtime (id -> reason), e.g. a config target whose
+    /// host resolves to a refused address. Cleared by an update / delete.
+    disabled: RwLock<HashMap<String, String>>,
     /// Signalled when new deliveries are committed.
     pub wake: Notify,
 }
@@ -177,7 +182,9 @@ fn delivery_from_row(r: &AnyRow) -> Result<DeliveryRow, sqlx::Error> {
         attempts: i(r, "attempts")?,
         next_attempt_at: fmt_ms(i(r, "next_attempt_at")?),
         last_http_status: oi(r, "last_http_status")?,
-        last_error: os(r, "last_error")?,
+        // Rows written by older versions may hold a full webhook URL (a
+        // credential for Slack-style hooks) inside a reqwest error.
+        last_error: os(r, "last_error")?.map(|e| scrub_urls(&e)),
         delivered_at: oi(r, "delivered_at")?.map(fmt_ms),
         created_at: fmt_ms(i(r, "created_at")?),
     })
@@ -200,7 +207,42 @@ fn target_from_row(r: &AnyRow) -> Result<NotifyTargetRow, sqlx::Error> {
         } else {
             TargetSource::Api
         },
+        disabled_reason: None,
     })
+}
+
+/// Replaces every `scheme://...` URL in a message by `scheme://host/…`
+/// (webhook paths and queries can be credentials).
+pub fn scrub_urls(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg;
+    while let Some(i) = rest.find("://") {
+        // Start of the scheme: walk back over [A-Za-z0-9+.-].
+        let head = &rest[..i];
+        let scheme_start = head
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+            .last()
+            .map_or(i, |(j, _)| j);
+        out.push_str(&rest[..scheme_start]);
+        let after = &rest[i + 3..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '>' | ','))
+            .unwrap_or(after.len());
+        let url = &after[..end];
+        let host_end = url.find(['/', '?', '#']).unwrap_or(url.len());
+        let host = url[..host_end].rsplit('@').next().unwrap_or("");
+        out.push_str(&rest[scheme_start..i]);
+        out.push_str("://");
+        out.push_str(host);
+        if host_end < url.len() {
+            out.push_str("/…");
+        }
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn block_from_row(r: &AnyRow) -> Result<ActiveBlockRow, sqlx::Error> {
@@ -245,6 +287,18 @@ fn parse_ts_cursor(c: &str) -> Result<(i64, String), HistoryError> {
         .parse::<i64>()
         .map_err(|_| HistoryError::BadRequest("invalid cursor".into()))?;
     Ok((ms, id.to_string()))
+}
+
+/// `AND col NOT IN (...)` for a list of target ids.
+fn exclude_targets(w: &mut Where, col: &'static str, exclude: &[String]) {
+    if exclude.is_empty() {
+        return;
+    }
+    let phs: Vec<String> = exclude
+        .iter()
+        .map(|t| w.bind(Bind::Str(t.clone())))
+        .collect();
+    w.push_raw(format!("{col} NOT IN ({})", phs.join(", ")));
 }
 
 /// Deterministic id for a target defined in the config file.
@@ -292,6 +346,7 @@ impl HistoryStore {
                 aux_heads: tokio::sync::Mutex::new(HashMap::new()),
                 live_events_head: Mutex::new(None),
                 targets: RwLock::new(Vec::new()),
+                disabled: RwLock::new(HashMap::new()),
                 wake: Notify::new(),
             }),
         };
@@ -467,6 +522,18 @@ impl HistoryStore {
             .try_get::<i64, _>("n")?)
     }
 
+    /// Number of events from the chain bounds (`MAX(seq) - MIN(seq) + 1`):
+    /// exact for an intact chain and O(1), unlike `COUNT(*)`.
+    pub async fn event_count_fast(&self) -> Result<i64, HistoryError> {
+        let r = sqlx::query("SELECT MIN(seq) AS lo, MAX(seq) AS hi FROM events")
+            .fetch_one(&self.inner.pool)
+            .await?;
+        Ok(match (oi(&r, "lo")?, oi(&r, "hi")?) {
+            (Some(lo), Some(hi)) => hi.saturating_sub(lo).saturating_add(1),
+            _ => 0,
+        })
+    }
+
     // ------------------------------------------------------------ stats
 
     pub async fn stats(
@@ -510,7 +577,12 @@ impl HistoryStore {
         days: u32,
         limit: u32,
     ) -> Result<Vec<AttackerRow>, HistoryError> {
-        let since = self.now() - chrono::Duration::days(days.max(1) as i64);
+        if !(1..=MAX_QUERY_DAYS).contains(&days) {
+            return Err(HistoryError::BadRequest(format!(
+                "days must be between 1 and {MAX_QUERY_DAYS}"
+            )));
+        }
+        let since = to_ms(self.now()).saturating_sub(i64::from(days).saturating_mul(86_400_000));
         let rows = sqlx::query(
             "SELECT client_ip, COUNT(*) AS n, \
              SUM(CASE WHEN action IN ('block', 'quarantine') THEN 1 ELSE 0 END) AS b, \
@@ -519,7 +591,7 @@ impl HistoryStore {
              AND type NOT IN ('principal.quarantined', 'principal.released', 'digest', 'system.degraded', 'system.model_integrity') \
              GROUP BY client_ip ORDER BY n DESC, client_ip LIMIT $2",
         )
-        .bind(to_ms(since))
+        .bind(since)
         .bind(limit.clamp(1, 1000) as i64)
         .fetch_all(&self.inner.pool)
         .await?;
@@ -773,31 +845,47 @@ impl HistoryStore {
         now: DateTime<Utc>,
         limit: u32,
     ) -> Result<Vec<DueDelivery>, HistoryError> {
-        let rows = sqlx::query(
-            "SELECT d.id, d.event_id, d.target_id, d.attempts, d.created_at, \
+        self.due_deliveries_for(now, limit, None, &[]).await
+    }
+
+    /// [`Self::due_deliveries`] restricted to one target and/or excluding
+    /// some targets (open circuits, targets already being worked on).
+    pub async fn due_deliveries_for(
+        &self,
+        now: DateTime<Utc>,
+        limit: u32,
+        target: Option<&str>,
+        exclude: &[String],
+    ) -> Result<Vec<DueDelivery>, HistoryError> {
+        let mut w = Where::default();
+        w.push("d.status IN ('pending', 'failed')", vec![]);
+        w.push("d.next_attempt_at <= {}", vec![Bind::I64(to_ms(now))]);
+        if let Some(t) = target {
+            w.push("d.target_id = {}", vec![Bind::Str(t.to_string())]);
+        }
+        exclude_targets(&mut w, "d.target_id", exclude);
+        let lp = w.bind(Bind::I64(i64::from(limit)));
+        let sql = format!(
+            "SELECT d.id, d.event_id, d.target_id, d.attempts, d.created_at, d.next_attempt_at, \
              e.type, e.severity, e.payload, e.key_id, e.user_id, e.client_ip, e.category, \
              e.block_target, e.block_level, t.url, t.secret_enc \
              FROM deliveries d \
              JOIN events e ON e.id = d.event_id \
-             JOIN notify_targets t ON t.id = d.target_id \
-             WHERE d.status IN ('pending', 'failed') AND d.next_attempt_at <= $1 \
-             ORDER BY d.next_attempt_at, d.id LIMIT $2",
-        )
-        .bind(to_ms(now))
-        .bind(limit as i64)
-        .fetch_all(&self.inner.pool)
-        .await?;
+             JOIN notify_targets t ON t.id = d.target_id{} \
+             ORDER BY d.next_attempt_at, d.id LIMIT {lp}",
+            w.sql()
+        );
+        let rows = sqlx::query_with(sqlx::AssertSqlSafe(sql), w.args())
+            .fetch_all(&self.inner.pool)
+            .await?;
         let mut out = Vec::with_capacity(rows.len());
         for r in &rows {
-            let secret = match os(r, "secret_enc")? {
+            let (secret, secret_error) = match os(r, "secret_enc")? {
                 Some(enc) => match self.open_secret(&enc) {
-                    Ok(s) => Some(s),
-                    Err(e) => {
-                        tracing::error!(target_id = %s(r, "target_id")?, error = %e, "cannot decrypt notify secret; sending unsigned");
-                        None
-                    }
+                    Ok(s) => (Some(s), None),
+                    Err(e) => (None, Some(e.to_string())),
                 },
-                None => None,
+                None => (None, None),
             };
             out.push(DueDelivery {
                 id: s(r, "id")?,
@@ -816,9 +904,59 @@ impl HistoryStore {
                 category: os(r, "category")?,
                 block_target: os(r, "block_target")?,
                 block_level: oi(r, "block_level")?,
+                next_attempt_at_ms: i(r, "next_attempt_at")?,
+                secret_error,
             });
         }
         Ok(out)
+    }
+
+    /// Distinct targets with due deliveries (oldest first), skipping
+    /// `exclude`.
+    pub async fn due_targets(
+        &self,
+        now: DateTime<Utc>,
+        exclude: &[String],
+        limit: u32,
+    ) -> Result<Vec<String>, HistoryError> {
+        let mut w = Where::default();
+        w.push("status IN ('pending', 'failed')", vec![]);
+        w.push("next_attempt_at <= {}", vec![Bind::I64(to_ms(now))]);
+        exclude_targets(&mut w, "target_id", exclude);
+        let lp = w.bind(Bind::I64(i64::from(limit)));
+        let sql = format!(
+            "SELECT target_id, MIN(next_attempt_at) AS first FROM deliveries{} \
+             GROUP BY target_id ORDER BY first, target_id LIMIT {lp}",
+            w.sql()
+        );
+        sqlx::query_with(sqlx::AssertSqlSafe(sql), w.args())
+            .fetch_all(&self.inner.pool)
+            .await?
+            .iter()
+            .map(|r| Ok(s(r, "target_id")?))
+            .collect()
+    }
+
+    /// Claims a due delivery before it is sent: moves its next attempt to
+    /// `lease_until` if it is still in the state it was read in. Returns
+    /// false when someone else changed it meanwhile. A crash after the
+    /// send leaves the row leased; it becomes due again after the lease
+    /// (at most one duplicate, never a loop).
+    pub async fn claim_delivery(
+        &self,
+        d: &DueDelivery,
+        lease_until: DateTime<Utc>,
+    ) -> Result<bool, HistoryError> {
+        let r = sqlx::query(
+            "UPDATE deliveries SET next_attempt_at = $1 \
+             WHERE id = $2 AND status IN ('pending', 'failed') AND next_attempt_at = $3",
+        )
+        .bind(to_ms(lease_until))
+        .bind(d.id.clone())
+        .bind(d.next_attempt_at_ms)
+        .execute(&self.inner.pool)
+        .await?;
+        Ok(r.rows_affected() == 1)
     }
 
     pub async fn update_delivery(&self, id: &str, u: &DeliveryUpdate) -> Result<(), HistoryError> {
@@ -850,6 +988,77 @@ impl HistoryStore {
             .execute(&self.inner.pool)
             .await?;
         Ok(())
+    }
+
+    /// Circuit opened: one UPDATE that moves every undelivered row of the
+    /// target due before `until` to `until`. Returns the rows moved.
+    pub async fn postpone_target(
+        &self,
+        target_id: &str,
+        until: DateTime<Utc>,
+    ) -> Result<u64, HistoryError> {
+        let r = sqlx::query(
+            "UPDATE deliveries SET next_attempt_at = $1 \
+             WHERE target_id = $2 AND status IN ('pending', 'failed') AND next_attempt_at < $1",
+        )
+        .bind(to_ms(until))
+        .bind(target_id.to_string())
+        .execute(&self.inner.pool)
+        .await?;
+        Ok(r.rows_affected())
+    }
+
+    /// Marks undelivered rows of a target created at or before `cutoff` as
+    /// dead (delivery budget exhausted). One UPDATE; returns the rows.
+    pub async fn give_up_target(
+        &self,
+        target_id: &str,
+        cutoff: DateTime<Utc>,
+        reason: &str,
+    ) -> Result<u64, HistoryError> {
+        let r = sqlx::query(
+            "UPDATE deliveries SET status = 'dead', last_error = $1 \
+             WHERE target_id = $2 AND status IN ('pending', 'failed') AND created_at <= $3",
+        )
+        .bind(reason.to_string())
+        .bind(target_id.to_string())
+        .bind(to_ms(cutoff))
+        .execute(&self.inner.pool)
+        .await?;
+        Ok(r.rows_affected())
+    }
+
+    /// Undelivered (pending / failed) rows per target.
+    pub async fn pending_per_target(&self) -> Result<Vec<(String, i64)>, HistoryError> {
+        sqlx::query(
+            "SELECT target_id, COUNT(*) AS n FROM deliveries \
+             WHERE status IN ('pending', 'failed') GROUP BY target_id",
+        )
+        .fetch_all(&self.inner.pool)
+        .await?
+        .iter()
+        .map(|r| Ok((s(r, "target_id")?, i(r, "n")?)))
+        .collect()
+    }
+
+    /// Drops the `n` oldest lowest-severity undelivered rows of a target
+    /// (backlog cap): they become `dead` with a reason. Returns the rows.
+    pub async fn drop_backlog(&self, target_id: &str, n: i64) -> Result<u64, HistoryError> {
+        if n <= 0 {
+            return Ok(0);
+        }
+        let r = sqlx::query(
+            "UPDATE deliveries SET status = 'dead', last_error = 'dropped: target backlog limit' \
+             WHERE id IN (SELECT d.id FROM deliveries d JOIN events e ON e.id = d.event_id \
+             WHERE d.target_id = $1 AND d.status IN ('pending', 'failed') \
+             ORDER BY CASE e.severity WHEN 'info' THEN 0 WHEN 'low' THEN 1 WHEN 'medium' THEN 2 \
+             WHEN 'high' THEN 3 ELSE 4 END, d.created_at, d.id LIMIT $2)",
+        )
+        .bind(target_id.to_string())
+        .bind(n)
+        .execute(&self.inner.pool)
+        .await?;
+        Ok(r.rows_affected())
     }
 
     pub async fn delivery_counts(&self) -> Result<Vec<(String, i64)>, HistoryError> {
@@ -953,12 +1162,41 @@ impl HistoryStore {
     }
 
     /// Cached targets (refreshed on every mutation through this store).
+    /// Targets disabled at runtime carry `disabled_reason`.
     pub fn targets(&self) -> Vec<NotifyTargetRow> {
-        self.inner
+        let disabled = self
+            .inner
+            .disabled
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut v = self
+            .inner
             .targets
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .clone();
+        for t in &mut v {
+            t.disabled_reason = disabled.get(&t.id).cloned();
+        }
+        v
+    }
+
+    /// Stops creating deliveries for a target until it is updated through
+    /// the admin API (or Shield restarts). In memory only.
+    pub fn disable_target(&self, id: &str, reason: &str) {
+        self.inner
+            .disabled
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string(), reason.to_string());
+    }
+
+    fn enable_target(&self, id: &str) {
+        self.inner
+            .disabled
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
     }
 
     pub fn target(&self, id: &str) -> Option<NotifyTargetRow> {
@@ -967,12 +1205,17 @@ impl HistoryStore {
 
     /// Ids of enabled targets accepting this event type / severity.
     pub fn matching_targets(&self, kind: &str, severity: Severity) -> Vec<String> {
+        let disabled = self
+            .inner
+            .disabled
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         self.inner
             .targets
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .filter(|t| t.accepts(kind, severity))
+            .filter(|t| t.accepts(kind, severity) && !disabled.contains_key(&t.id))
             .map(|t| t.id.clone())
             .collect()
     }
@@ -1049,6 +1292,7 @@ impl HistoryStore {
         .bind(id.to_string())
         .execute(&self.inner.pool)
         .await?;
+        self.enable_target(id);
         self.reload_targets().await?;
         Ok(self.target(id))
     }
@@ -1065,6 +1309,7 @@ impl HistoryStore {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        self.enable_target(id);
         self.reload_targets().await?;
         Ok(r.rows_affected() > 0)
     }
@@ -1072,41 +1317,69 @@ impl HistoryStore {
     /// Makes `source = config` rows match the config file: upserts each
     /// target (id derived from the URL) and removes config targets that are
     /// no longer listed. The `enabled` flag set at runtime is preserved.
+    /// Rows that already match are not rewritten, so an unchanged config
+    /// does not write at every start. Best effort: every target is tried
+    /// and the first error is returned at the end.
     pub async fn sync_config_targets(&self, targets: &[NotifyTarget]) -> Result<(), HistoryError> {
         let mut keep = Vec::new();
+        let mut first_err: Option<HistoryError> = None;
+        let current = self.targets();
         for t in targets {
             let id = config_target_id(&t.url);
-            self.insert_target(
-                &id,
-                &NewTarget {
-                    url: t.url.clone(),
-                    secret: t.secret.clone(),
-                    min_severity: t.min_severity,
-                    types: t.types.clone(),
-                    enabled: Some(true),
-                },
-                TargetSource::Config,
-            )
-            .await?;
-            keep.push(id);
-        }
-        let existing = sqlx::query("SELECT id FROM notify_targets WHERE source = 'config'")
-            .fetch_all(&self.inner.pool)
-            .await?;
-        for r in &existing {
-            let id = s(r, "id")?;
-            if !keep.contains(&id) {
-                sqlx::query("DELETE FROM deliveries WHERE target_id = $1")
-                    .bind(id.clone())
-                    .execute(&self.inner.pool)
-                    .await?;
-                sqlx::query("DELETE FROM notify_targets WHERE id = $1")
-                    .bind(id)
-                    .execute(&self.inner.pool)
-                    .await?;
+            keep.push(id.clone());
+            let unchanged = current.iter().find(|c| c.id == id).is_some_and(|c| {
+                c.source == TargetSource::Config
+                    && c.url == t.url
+                    && c.min_severity == t.min_severity
+                    && c.types == t.types
+                    && match (&c.secret_enc, &t.secret) {
+                        (None, None) => true,
+                        (Some(enc), Some(want)) => {
+                            !enc.starts_with("plain:")
+                                && self.open_secret(enc).is_ok_and(|s| s == *want)
+                        }
+                        _ => false,
+                    }
+            });
+            if unchanged {
+                continue;
+            }
+            if let Err(e) = self
+                .insert_target(
+                    &id,
+                    &NewTarget {
+                        url: t.url.clone(),
+                        secret: t.secret.clone(),
+                        min_severity: t.min_severity,
+                        types: t.types.clone(),
+                        enabled: Some(true),
+                    },
+                    TargetSource::Config,
+                )
+                .await
+            {
+                tracing::warn!(target_id = %id, error = %e, "cannot store notify target from config");
+                first_err.get_or_insert(e);
             }
         }
-        self.reload_targets().await
+        let stale: Vec<String> = current
+            .iter()
+            .filter(|c| c.source == TargetSource::Config && !keep.contains(&c.id))
+            .map(|c| c.id.clone())
+            .collect();
+        for id in stale {
+            if let Err(e) = self.delete_target(&id).await {
+                tracing::warn!(target_id = %id, error = %e, "cannot remove notify target no longer in config");
+                first_err.get_or_insert(e);
+            }
+        }
+        if let Err(e) = self.reload_targets().await {
+            first_err.get_or_insert(e);
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     // ------------------------------------------------------------ admin log
@@ -1348,4 +1621,24 @@ async fn insert_block_history(
     .await?;
     *head = (seq, hash);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scrub_urls;
+
+    #[test]
+    fn urls_are_scrubbed_from_messages() {
+        let m = "request failed: error sending request for url \
+                 (https://hooks.slack.com/services/T000/B000/XXXXSECRET): connection refused";
+        let s = scrub_urls(m);
+        assert!(!s.contains("XXXXSECRET") && !s.contains("T000"), "{s}");
+        assert!(s.contains("https://hooks.slack.com/…"), "{s}");
+        assert_eq!(
+            scrub_urls("a http://u:p@h.example:8/x?y b"),
+            "a http://h.example:8/… b"
+        );
+        assert_eq!(scrub_urls("no url here"), "no url here");
+        assert_eq!(scrub_urls("HTTP 500"), "HTTP 500");
+    }
 }

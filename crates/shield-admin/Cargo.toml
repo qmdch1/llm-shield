@@ -27,3 +27,6 @@ tower.workspace = true
 http-body-util.workspace = true
 tempfile = "3.10"
 serde_yaml.workspace = true
+# Same version/features as shield-history (already in the tree): tests
+# simulate audit-log write failures with SQL triggers.
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "any", "sqlite"] }

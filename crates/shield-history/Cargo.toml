@@ -34,6 +34,12 @@ aes-gcm = "0.10.3"
 base64 = "0.22.1"
 metrics = "0.24.2"
 
+# Free disk space (statvfs) of the database volume and the effective uid for
+# key-file ownership checks, without `unsafe`. Already in the dependency tree
+# (via tempfile) at the same version; "process" only enables more of it.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process"] }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3.10"

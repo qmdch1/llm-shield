@@ -872,3 +872,217 @@ async fn every_response_carries_hardening_headers() {
         assert!(ct.starts_with("application/json"), "{uri} {ct}");
     }
 }
+
+// ------------------------------------------------- robustness (item 12)
+
+/// A request from `peer` (as the server's `ConnectInfo` would provide).
+async fn from_peer(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    peer: &str,
+) -> (StatusCode, axum::http::HeaderMap) {
+    let mut b = Request::builder().method(method).uri(uri);
+    if let Some(t) = token {
+        b = b.header("authorization", format!("Bearer {t}"));
+    }
+    let mut req = b.body(Body::empty()).unwrap();
+    let addr: std::net::SocketAddr = format!("{peer}:40000").parse().unwrap();
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(addr));
+    let resp = app.clone().oneshot(req).await.unwrap();
+    (resp.status(), resp.headers().clone())
+}
+
+#[tokio::test]
+async fn failed_logins_are_audited_and_throttled_per_client() {
+    let e = env().await;
+    for _ in 0..9 {
+        let (st, _) = from_peer(
+            &e.app,
+            Method::GET,
+            "/admin/events",
+            Some("guess"),
+            "192.0.2.66",
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+    // The 10th failure locks the client out, even with the right token.
+    let (st, _) = from_peer(
+        &e.app,
+        Method::GET,
+        "/admin/events",
+        Some("guess"),
+        "192.0.2.66",
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, h) = from_peer(
+        &e.app,
+        Method::GET,
+        "/admin/events",
+        Some(TOKEN),
+        "192.0.2.66",
+    )
+    .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+    assert!(h.contains_key("retry-after"));
+    // Other clients are not affected.
+    let (st, _) = from_peer(
+        &e.app,
+        Method::GET,
+        "/admin/events",
+        Some(TOKEN),
+        "127.0.0.1",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Audited, bounded (one row per interval), never with the token.
+    let rows = e.sink.store().admin_access_log(100).await.unwrap();
+    let rejected: Vec<_> = rows.iter().filter(|r| r.admin_id == "-").collect();
+    assert_eq!(rejected.len(), 1, "{rows:?}");
+    assert_eq!(rejected[0].status, Some(401));
+    assert!(rejected[0].query.as_deref().unwrap().contains("192.0.2.66"));
+    assert!(rows.iter().all(|r| !format!("{r:?}").contains("guess")));
+    e.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn state_changing_requests_are_audited_first_or_refused() {
+    let e = env().await;
+    let body = json!({"target": "ip:198.51.100.7", "duration_secs": 600});
+    let (st, _) = call(&e.app, Method::POST, "/admin/blocks", Some(body.clone())).await;
+    assert_eq!(st, StatusCode::CREATED);
+    let rows = e.sink.store().admin_access_log(10).await.unwrap();
+    let mine: Vec<_> = rows
+        .iter()
+        .filter(|r| r.endpoint == "POST /admin/blocks")
+        .map(|r| r.status)
+        .collect();
+    // Newest first: the result row, then the intent row written before.
+    assert_eq!(mine, vec![Some(201), None]);
+
+    // The audit log cannot be written: destructive requests are refused,
+    // reads still work.
+    sqlx::query(
+        "CREATE TRIGGER no_audit BEFORE INSERT ON admin_access_log \
+         BEGIN SELECT RAISE(ABORT, 'disk I/O error (test)'); END",
+    )
+    .execute(e.sink.store().pool())
+    .await
+    .unwrap();
+    let (st, _) = call(
+        &e.app,
+        Method::POST,
+        "/admin/blocks",
+        Some(json!({"target": "ip:198.51.100.8", "duration_secs": 600})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!e
+        .blocks
+        .active_entries()
+        .iter()
+        .any(|b| format!("{b:?}").contains("198.51.100.8")));
+    let (st, _) = call(
+        &e.app,
+        Method::DELETE,
+        "/admin/blocks/ip:198.51.100.7",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    let (st, _) = call(&e.app, Method::GET, "/admin/events", None).await;
+    assert_eq!(st, StatusCode::OK);
+    e.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn full_verification_is_rate_limited() {
+    let e = env().await;
+    for _ in 0..3 {
+        let (st, v) = call(&e.app, Method::GET, "/admin/audit/verify", None).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+    let resp = e
+        .app
+        .clone()
+        .oneshot(
+            Request::get("/admin/audit/verify")
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(resp.headers().contains_key("retry-after"));
+    e.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn absurd_day_ranges_are_rejected_not_panics() {
+    let e = env().await;
+    for q in ["days=4000000000", "days=0", "days=99999999999"] {
+        let (st, _) = call(
+            &e.app,
+            Method::GET,
+            &format!("/admin/stats/top-attackers?{q}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{q}");
+    }
+    e.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn status_shows_degraded_history_and_tasks() {
+    let e = env().await;
+    let (st, v) = call(&e.app, Method::GET, "/admin/status", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["history"]["mode"], "durable");
+    let tasks: Vec<&str> = v["history"]["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(tasks.contains(&"history_writer"), "{v}");
+    e.handle.shutdown().await;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("h.db"), vec![7u8; 4096]).unwrap();
+    let cfg = HistoryConfig {
+        url: format!("sqlite://{}", dir.path().join("h.db").display()),
+        ..Default::default()
+    };
+    let (sink, handle) = shield_history::start_with(
+        &cfg,
+        HistoryOptions {
+            retention_interval: None,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let app = router(AdminState::new(sink.clone()).with_token("ops", TOKEN));
+    let (st, v) = call(&app, Method::GET, "/admin/status", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["history"]["mode"], "memory");
+    assert!(v["history"]["degraded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["component"] == "history"));
+    let (_, m) = call(&app, Method::GET, "/admin/metrics", None).await;
+    assert_eq!(m["degraded"], true);
+    assert_eq!(m["history_mode"], "memory");
+    // The admin API keeps working on the in-memory store.
+    let (st, _) = call(&app, Method::GET, "/admin/events", None).await;
+    assert_eq!(st, StatusCode::OK);
+    handle.shutdown().await;
+}

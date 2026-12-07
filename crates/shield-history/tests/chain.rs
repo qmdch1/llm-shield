@@ -93,12 +93,16 @@ fn block(target: &str, clock: &ManualClock) -> BlockOp {
     }
 }
 
+/// Group/world-readable key files (Kubernetes secret mounts) are accepted
+/// with a warning; a key file others can write is refused, which degrades
+/// history (memory-only) instead of failing start-up.
 #[cfg(unix)]
 #[tokio::test]
-async fn chain_key_file_is_created_0600_and_loose_modes_are_refused() {
+async fn chain_key_file_is_created_0600_and_loose_modes_degrade() {
     use std::os::unix::fs::PermissionsExt;
     let e = env();
     let (sink, handle) = e.start().await;
+    assert!(sink.is_persistent());
     drop(sink);
     handle.shutdown().await;
     let mode = std::fs::metadata(e.key_path())
@@ -107,13 +111,31 @@ async fn chain_key_file_is_created_0600_and_loose_modes_are_refused() {
         .mode()
         & 0o777;
     assert_eq!(mode, 0o600);
-    std::fs::set_permissions(e.key_path(), std::fs::Permissions::from_mode(0o644)).unwrap();
-    let err = start_with(&e.cfg, e.opts())
-        .await
-        .err()
-        .unwrap()
-        .to_string();
-    assert!(err.contains("chmod 600"), "{err}");
+    for readable in [0o640, 0o644] {
+        std::fs::set_permissions(e.key_path(), std::fs::Permissions::from_mode(readable)).unwrap();
+        let (sink, handle) = e.start().await;
+        assert!(sink.is_persistent(), "{readable:o}");
+        handle.shutdown().await;
+    }
+    std::fs::set_permissions(e.key_path(), std::fs::Permissions::from_mode(0o666)).unwrap();
+    let (sink, handle) = start_with(&e.cfg, e.opts()).await.unwrap();
+    assert!(!sink.is_persistent());
+    let st = sink.status();
+    assert_eq!(st.mode, "memory");
+    let d = st
+        .degraded
+        .iter()
+        .find(|d| d.component == "history")
+        .unwrap();
+    assert!(d.reason.contains("chmod 600"), "{}", d.reason);
+    // The proxy-facing API keeps working.
+    publish_n(&sink, 2, &e.clock).await;
+    assert_eq!(
+        sink.store().event_count().await.unwrap(),
+        3,
+        "2 events + the degraded event"
+    );
+    handle.shutdown().await;
 }
 
 #[tokio::test]
@@ -233,13 +255,22 @@ async fn checkpoint_is_verified_and_queued_for_webhooks() {
     let (sink, handle) = e.start().await;
     let store = sink.store().clone();
     store
-        .sync_config_targets(&[NotifyTarget {
-            url: "https://receiver.example/hook".into(),
-            min_severity: Some(Severity::Critical),
-            types: vec![],
-            secret: None,
-            format: None,
-        }])
+        .sync_config_targets(&[
+            NotifyTarget {
+                url: "https://receiver.example/hook".into(),
+                min_severity: Some(Severity::Critical),
+                types: vec![],
+                secret: None,
+                format: None,
+            },
+            NotifyTarget {
+                url: "https://audit.example/hook".into(),
+                min_severity: Some(Severity::Critical),
+                types: vec!["system.checkpoint".into()],
+                secret: None,
+                format: None,
+            },
+        ])
         .await
         .unwrap();
     publish_n(&sink, 2, &e.clock).await;
@@ -258,15 +289,17 @@ async fn checkpoint_is_verified_and_queued_for_webhooks() {
     let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
     let from_hook: Checkpoint = serde_json::from_value(v["checkpoint"].clone()).unwrap();
     assert_eq!(from_hook, cp);
-    // Checkpoints bypass severity filters so receivers always get them.
-    let n: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM deliveries d JOIN events e ON e.id = d.event_id WHERE e.type = $1",
+    // Checkpoints bypass severity filters, but only targets that opted in
+    // to the type get them (a target without a type filter does not).
+    let to: Vec<String> = sqlx::query_scalar(
+        "SELECT t.url FROM deliveries d JOIN events e ON e.id = d.event_id \
+         JOIN notify_targets t ON t.id = d.target_id WHERE e.type = $1",
     )
     .bind(CHECKPOINT_EVENT)
-    .fetch_one(store.pool())
+    .fetch_all(store.pool())
     .await
     .unwrap();
-    assert_eq!(n, 1);
+    assert_eq!(to, vec!["https://audit.example/hook".to_string()]);
 
     let rep = store.verify_chain_against(Some(&from_hook)).await.unwrap();
     assert!(rep.ok, "{rep:?}");

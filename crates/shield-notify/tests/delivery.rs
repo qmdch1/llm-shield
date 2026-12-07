@@ -1,5 +1,5 @@
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,9 +22,15 @@ struct Mock {
     /// Number of initial requests answered with 500.
     fail_first: Arc<AtomicUsize>,
     calls: Arc<AtomicUsize>,
+    /// Delay before answering (slow receiver), milliseconds.
+    delay_ms: Arc<AtomicU64>,
 }
 
 async fn hook(State(m): State<Mock>, headers: HeaderMap, body: String) -> StatusCode {
+    let d = m.delay_ms.load(Ordering::SeqCst);
+    if d > 0 {
+        tokio::time::sleep(Duration::from_millis(d)).await;
+    }
     let n = m.calls.fetch_add(1, Ordering::SeqCst);
     m.hits.lock().unwrap().push((headers, body));
     if n < m.fail_first.load(Ordering::SeqCst) {
@@ -97,6 +103,7 @@ fn notify_cfg(targets: Vec<NotifyTarget>, dedup: u64) -> NotifyConfig {
         node: Some("n1".into()),
         targets,
         admin_base_url: None,
+        ..Default::default()
     }
 }
 
@@ -454,12 +461,52 @@ async fn hostname_resolving_to_loopback_is_rejected_at_send_time() {
         matches!(&err, VetError::Rejected(m) if m.contains("127.0.0.1")),
         "{err}"
     );
+    // Startup never fails because of a target: it is disabled instead,
+    // with a degraded event naming the remedy.
     let cfg = notify_cfg(vec![target(&named, None, &[])], 0);
+    let h = shield_notify::spawn_with(&cfg, e.sink.clone(), strict.clone())
+        .await
+        .unwrap();
+    h.shutdown().await;
+    let t = e.sink.store().targets()[0].clone();
     assert!(
-        shield_notify::spawn_with(&cfg, e.sink.clone(), strict.clone())
-            .await
-            .is_err()
+        t.disabled_reason.as_deref().unwrap().contains("127.0.0.1"),
+        "{t:?}"
     );
+    e.sink.flush().await.unwrap();
+    let degraded = e
+        .sink
+        .store()
+        .list_events(&shield_history::EventFilter {
+            kind: Some("system.degraded".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let summary = degraded.items[0].row.summary.clone().unwrap();
+    assert!(summary.contains("notify.allowed_nets"), "{summary}");
+    assert!(
+        !summary.contains("/hook"),
+        "no URL path in alerts: {summary}"
+    );
+    // A disabled target gets no deliveries.
+    e.sink
+        .publish(&event(EventKind::InboundBlocked, "k0", Category::Jailbreak))
+        .await;
+    e.sink.flush().await.unwrap();
+    assert!(status_of(&e).await.is_empty());
+    // An admin update re-enables it.
+    e.sink
+        .store()
+        .update_target(
+            &t.id,
+            &shield_history::TargetPatch {
+                enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
 
     // Send time: even if the target got into the DB, nothing is sent.
     let n = setup(&e, vec![target(&named, None, &[])], 0, strict.clone()).await;
@@ -597,4 +644,430 @@ async fn standalone_test_event_uses_policy_and_signing() {
     assert!(!r.ok);
     assert!(r.error.unwrap().contains("https required"));
     assert_eq!(mock.hits.lock().unwrap().len(), 1);
+}
+
+// ------------------------------------------------------------ robustness
+
+fn cfg_with(targets: Vec<NotifyTarget>, f: impl FnOnce(&mut NotifyConfig)) -> NotifyConfig {
+    let mut c = notify_cfg(targets, 0);
+    f(&mut c);
+    c
+}
+
+async fn setup_cfg(e: &Env, cfg: &NotifyConfig, o: NotifyOptions) -> Notifier {
+    e.sink
+        .store()
+        .sync_config_targets(&cfg.targets)
+        .await
+        .unwrap();
+    Notifier::new(cfg, e.sink.clone(), o).unwrap()
+}
+
+/// Hits of one event type (degraded alerts go to the same receiver).
+fn hits_of(m: &Mock, kind: &str) -> usize {
+    m.hits
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(h, _)| h["x-shield-event-type"] == kind)
+        .count()
+}
+
+fn distinct(i: usize) -> SecurityEvent {
+    event(
+        EventKind::InboundBlocked,
+        &format!("k{i}"),
+        Category::Jailbreak,
+    )
+}
+
+async fn exec(e: &Env, sql: &str) {
+    sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
+        .execute(e.sink.store().pool())
+        .await
+        .unwrap();
+}
+
+/// The POST happened but the outbox update fails: the row was claimed
+/// (leased) first, so it is not re-sent every poll; the worker backs off;
+/// after the lease it is sent once more (at least once, never a loop).
+#[tokio::test]
+async fn bookkeeping_failure_after_send_does_not_resend_in_a_loop() {
+    let e = env().await;
+    let (url, mock) = mock_server(0).await;
+    let n = setup(&e, vec![target(&url, None, &[])], 0, opts()).await;
+    e.sink.publish(&distinct(1)).await;
+    e.sink.flush().await.unwrap();
+    exec(
+        &e,
+        "CREATE TRIGGER fail_status BEFORE UPDATE OF status ON deliveries \
+         BEGIN SELECT RAISE(ABORT, 'disk I/O error (test)'); END",
+    )
+    .await;
+    assert_eq!(n.process_due().await.unwrap(), 0);
+    assert_eq!(hits_of(&mock, "inbound.blocked"), 1);
+    assert!(n.stats().bookkeeping_failures >= 1);
+    for _ in 0..5 {
+        e.clock.advance(Duration::from_secs(10));
+        n.process_due().await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(1100)).await; // past the back-off
+    n.process_due().await.unwrap();
+    assert_eq!(hits_of(&mock, "inbound.blocked"), 1, "re-sent while leased");
+    exec(&e, "DROP TRIGGER fail_status").await;
+    e.clock.advance(Duration::from_secs(120));
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    n.process_due().await.unwrap();
+    assert_eq!(hits_of(&mock, "inbound.blocked"), 2);
+    let st = status_of(&e).await;
+    assert!(st.contains(&("delivered".into(), 1)), "{st:?}");
+    assert!(st.iter().all(|s| s.0 == "delivered"), "{st:?}");
+    e.handle.shutdown().await;
+}
+
+/// If the claim cannot be written nothing is sent, and the running worker
+/// backs off instead of spinning.
+#[tokio::test]
+async fn unwritable_outbox_sends_nothing_and_does_not_spin() {
+    let e = env().await;
+    let (url, mock) = mock_server(0).await;
+    let cfg = notify_cfg(vec![target(&url, None, &[])], 0);
+    exec(
+        &e,
+        "CREATE TRIGGER fail_claim BEFORE UPDATE ON deliveries \
+         BEGIN SELECT RAISE(ABORT, 'attempt to write a readonly database (test)'); END",
+    )
+    .await;
+    let h = shield_notify::spawn_with(&cfg, e.sink.clone(), opts())
+        .await
+        .unwrap();
+    for i in 0..3 {
+        e.sink.publish(&distinct(i)).await;
+    }
+    e.sink.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(mock.calls.load(Ordering::SeqCst), 0);
+    let failures = h.notifier().stats().bookkeeping_failures;
+    assert!(
+        (1..=4).contains(&failures),
+        "back-off, not a loop: {failures}"
+    );
+    assert!(e
+        .sink
+        .status()
+        .degraded
+        .iter()
+        .any(|d| d.component == "notify_outbox"));
+    h.shutdown().await;
+    e.handle.shutdown().await;
+}
+
+/// A degraded history (database unusable) still yields a working notifier
+/// that delivers the system.degraded alert written before targets loaded.
+#[tokio::test]
+async fn spawn_succeeds_with_degraded_history_and_delivers_the_alert() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("h.db"), vec![0x42u8; 4096]).unwrap();
+    let cfg = HistoryConfig {
+        url: format!("sqlite://{}", dir.path().join("h.db").display()),
+        ..Default::default()
+    };
+    let (sink, handle) = shield_history::start_with(
+        &cfg,
+        HistoryOptions {
+            retention_interval: None,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!sink.is_persistent());
+    let (url, mock) = mock_server(0).await;
+    let ncfg = notify_cfg(vec![target(&url, None, &[])], 0);
+    let h = shield_notify::spawn_with(&ncfg, sink.clone(), opts())
+        .await
+        .unwrap();
+    assert!(h.is_running());
+    for _ in 0..150 {
+        if mock.calls.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let hits = mock.hits.lock().unwrap().clone();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].0["x-shield-event-type"], "system.degraded");
+    h.shutdown().await;
+    handle.shutdown().await;
+}
+
+/// Storing config targets fails (DB not writable): startup goes on.
+#[tokio::test]
+async fn target_sync_failure_does_not_fail_startup() {
+    let e = env().await;
+    exec(
+        &e,
+        "CREATE TRIGGER fail_targets BEFORE INSERT ON notify_targets \
+         BEGIN SELECT RAISE(ABORT, 'database is locked (test)'); END",
+    )
+    .await;
+    let cfg = notify_cfg(vec![target("http://127.0.0.1:9/x", None, &[])], 0);
+    let h = shield_notify::spawn_with(&cfg, e.sink.clone(), opts())
+        .await
+        .unwrap();
+    assert!(h.is_running());
+    assert!(e
+        .sink
+        .status()
+        .degraded
+        .iter()
+        .any(|d| d.component == "notify_targets_sync"));
+    h.shutdown().await;
+    e.handle.shutdown().await;
+}
+
+/// notify.allowed_nets lets an internal receiver through without the
+/// environment variable; metadata / catch-all entries are refused.
+#[tokio::test]
+async fn config_allowed_nets_allow_internal_receivers() {
+    let e = env().await;
+    let (url, mock) = mock_server(0).await;
+    let port = url.rsplit(':').next().unwrap().trim_end_matches("/hook");
+    let named = format!("http://alert.corp.local:{port}/hook");
+    let strict = NotifyOptions {
+        timeout: Duration::from_secs(2),
+        url_policy: UrlPolicy {
+            allow_http: true,
+            ..Default::default()
+        },
+        lookup: Arc::new(LoopbackLookup),
+        ..Default::default()
+    };
+    let cfg = cfg_with(vec![target(&named, None, &[])], |c| {
+        c.allowed_nets = vec![
+            "127.0.0.1/32".parse().unwrap(),
+            "169.254.0.0/16".parse().unwrap(),
+        ];
+    });
+    let h = shield_notify::spawn_with(&cfg, e.sink.clone(), strict)
+        .await
+        .unwrap();
+    let t = e.sink.store().targets()[0].clone();
+    assert!(t.disabled_reason.is_none(), "{t:?}");
+    assert!(e
+        .sink
+        .status()
+        .degraded
+        .iter()
+        .any(|d| d.component == "notify_allowed_nets" && d.reason.contains("169.254")));
+    e.sink.publish(&distinct(1)).await;
+    for _ in 0..150 {
+        if hits_of(&mock, "inbound.blocked") > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(hits_of(&mock, "inbound.blocked"), 1);
+    h.shutdown().await;
+    e.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn backlog_is_capped_per_target() {
+    let e = env().await;
+    let (url, _mock) = mock_server(usize::MAX).await;
+    let cfg = cfg_with(vec![target(&url, None, &[])], |c| {
+        c.max_pending_per_target = 5;
+        c.rate_per_minute = 0;
+    });
+    let n = setup_cfg(
+        &e,
+        &cfg,
+        NotifyOptions {
+            breaker_threshold: 1,
+            ..opts()
+        },
+    )
+    .await;
+    for i in 0..20 {
+        e.sink.publish(&distinct(i)).await;
+    }
+    e.sink.flush().await.unwrap();
+    n.process_due().await.unwrap();
+    assert_eq!(n.stats().backlog_dropped, 15);
+    let page = e
+        .sink
+        .store()
+        .list_deliveries(Some("dead"), None, Some(100))
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 15);
+    assert!(page.items[0]
+        .last_error
+        .as_deref()
+        .unwrap()
+        .contains("backlog"));
+    e.handle.shutdown().await;
+}
+
+/// Over the per-target budget, deliveries are folded into one digest per
+/// event type.
+#[tokio::test]
+async fn rate_limit_folds_overflow_into_a_digest() {
+    let e = env().await;
+    let (url, mock) = mock_server(0).await;
+    let cfg = cfg_with(vec![target(&url, None, &[])], |c| {
+        c.rate_per_minute = 60;
+        c.rate_burst = 3;
+    });
+    let n = setup_cfg(&e, &cfg, opts()).await;
+    for i in 0..10 {
+        e.sink.publish(&distinct(i)).await;
+    }
+    e.sink.flush().await.unwrap();
+    n.process_due().await.unwrap();
+    assert_eq!(mock.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(n.stats().rate_limited, 7);
+    e.clock.advance(Duration::from_secs(61));
+    n.process_due().await.unwrap();
+    e.sink.flush().await.unwrap();
+    n.process_due().await.unwrap();
+    let hits = mock.hits.lock().unwrap().clone();
+    assert_eq!(hits.len(), 4);
+    assert_eq!(hits[3].0["x-shield-event-type"], "digest");
+    let v: serde_json::Value = serde_json::from_str(&hits[3].1).unwrap();
+    assert_eq!(v["digest"]["suppressed"], 7);
+    assert_eq!(v["digest"]["dedup_key"], "rate_limit|inbound.blocked");
+    e.handle.shutdown().await;
+}
+
+/// When a circuit opens, the target's remaining rows are postponed in one
+/// go and its lane stops; other work is not attempted against it.
+#[tokio::test]
+async fn open_circuit_postpones_the_target_in_one_step() {
+    let e = env().await;
+    let (url, mock) = mock_server(usize::MAX).await;
+    let cfg = cfg_with(vec![target(&url, None, &[])], |c| c.rate_per_minute = 0);
+    let n = setup_cfg(
+        &e,
+        &cfg,
+        NotifyOptions {
+            breaker_threshold: 1,
+            breaker_cooldown: Duration::from_secs(60),
+            ..opts()
+        },
+    )
+    .await;
+    for i in 0..3 {
+        e.sink.publish(&distinct(i)).await;
+    }
+    e.sink.flush().await.unwrap();
+    n.process_due().await.unwrap();
+    assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
+    let open_until = n.circuits()[0].open_until.unwrap();
+    let page = e
+        .sink
+        .store()
+        .list_deliveries(None, None, None)
+        .await
+        .unwrap();
+    for d in page.items.iter().filter(|d| d.attempts == 0) {
+        let next: chrono::DateTime<chrono::Utc> = d.next_attempt_at.parse().unwrap();
+        assert!(
+            next >= open_until - chrono::Duration::milliseconds(1),
+            "{d:?}"
+        );
+    }
+    e.clock.advance(Duration::from_secs(30));
+    assert_eq!(n.process_due().await.unwrap(), 0);
+    assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
+    e.handle.shutdown().await;
+}
+
+/// A slow receiver delays only its own deliveries.
+#[tokio::test]
+async fn slow_target_does_not_block_other_targets() {
+    let e = env().await;
+    let (slow_url, slow) = mock_server(0).await;
+    slow.delay_ms.store(1500, Ordering::SeqCst);
+    let (fast_url, fast) = mock_server(0).await;
+    let cfg = notify_cfg(
+        vec![target(&slow_url, None, &[]), target(&fast_url, None, &[])],
+        0,
+    );
+    let h = shield_notify::spawn_with(&cfg, e.sink.clone(), opts())
+        .await
+        .unwrap();
+    for i in 0..3 {
+        e.sink.publish(&distinct(i)).await;
+    }
+    let t = std::time::Instant::now();
+    while fast.calls.load(Ordering::SeqCst) < 3 && t.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(fast.calls.load(Ordering::SeqCst), 3);
+    assert!(
+        t.elapsed() < Duration::from_millis(1400),
+        "{:?}",
+        t.elapsed()
+    );
+    assert_eq!(
+        slow.calls.load(Ordering::SeqCst),
+        0,
+        "slow one still in flight"
+    );
+    h.shutdown().await;
+    e.handle.shutdown().await;
+}
+
+/// Webhook URLs (credentials for Slack-style hooks) never reach
+/// `last_error`; an undecryptable signing secret fails the delivery
+/// instead of sending it unsigned.
+#[tokio::test]
+async fn errors_carry_no_url_and_bad_secrets_are_never_sent_unsigned() {
+    let e = env().await;
+    let secret_url = "http://127.0.0.1:1/services/T0/B0/SECRET-TOKEN";
+    let n = setup(&e, vec![target(secret_url, None, &[])], 0, opts()).await;
+    e.sink.publish(&distinct(1)).await;
+    e.sink.flush().await.unwrap();
+    n.process_due().await.unwrap();
+    let page = e
+        .sink
+        .store()
+        .list_deliveries(None, None, None)
+        .await
+        .unwrap();
+    let err = page.items[0].last_error.clone().unwrap();
+    assert!(
+        !err.contains("SECRET-TOKEN") && !err.contains("/services"),
+        "{err}"
+    );
+    e.handle.shutdown().await;
+
+    let e = env().await;
+    let (url, mock) = mock_server(0).await;
+    let n = setup(&e, vec![target(&url, Some("s3cret"), &[])], 0, opts()).await;
+    exec(
+        &e,
+        "UPDATE notify_targets SET secret_enc = 'v1:AAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAA=='",
+    )
+    .await;
+    e.sink.store().reload_targets().await.unwrap();
+    e.sink.publish(&distinct(2)).await;
+    e.sink.flush().await.unwrap();
+    n.process_due().await.unwrap();
+    assert_eq!(mock.calls.load(Ordering::SeqCst), 0);
+    let page = e
+        .sink
+        .store()
+        .list_deliveries(None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(page.items[0].status, "failed");
+    assert!(page.items[0]
+        .last_error
+        .as_deref()
+        .unwrap()
+        .contains("cannot be decrypted"));
+    e.handle.shutdown().await;
 }
