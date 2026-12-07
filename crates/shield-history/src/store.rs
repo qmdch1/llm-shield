@@ -1622,3 +1622,23 @@ async fn insert_block_history(
     *head = (seq, hash);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::scrub_urls;
+
+    #[test]
+    fn urls_are_scrubbed_from_messages() {
+        let m = "request failed: error sending request for url \
+                 (https://hooks.slack.com/services/T000/B000/XXXXSECRET): connection refused";
+        let s = scrub_urls(m);
+        assert!(!s.contains("XXXXSECRET") && !s.contains("T000"), "{s}");
+        assert!(s.contains("https://hooks.slack.com/…"), "{s}");
+        assert_eq!(
+            scrub_urls("a http://u:p@h.example:8/x?y b"),
+            "a http://h.example:8/… b"
+        );
+        assert_eq!(scrub_urls("no url here"), "no url here");
+        assert_eq!(scrub_urls("HTTP 500"), "HTTP 500");
+    }
+}

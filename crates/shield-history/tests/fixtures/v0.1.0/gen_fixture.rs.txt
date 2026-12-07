@@ -1,0 +1,68 @@
+// Generator of this fixture, run against the v0.1.0 sources (commit 3305cf5):
+//   git archive 3305cf5 | tar -x -C old && cp gen_fixture.rs.txt old/crates/shield-history/tests/gen_fixture.rs
+//   (cd old && FIXTURE_OUT=$PWD/out cargo test -p shield-history --test gen_fixture)
+// The test key below is a throwaway key for this fixture only.
+//! Generates a v0.1.0 history fixture (run with FIXTURE_OUT=dir).
+use std::sync::Arc;
+
+use shield_config::{HistoryConfig, NotifyTarget};
+use shield_core::{Action, Category, EventKind, EventSink, Finding, SecurityEvent, Severity, Source, Stage};
+use shield_history::{start_with, BlockOp, Clock, HistoryOptions, ManualClock};
+
+#[tokio::test]
+async fn gen() {
+    let Ok(out) = std::env::var("FIXTURE_OUT") else { return };
+    let dir = std::path::PathBuf::from(out);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = HistoryConfig {
+        url: format!("sqlite://{}", dir.join("h.db").display()),
+        ..Default::default()
+    };
+    let clock = ManualClock::fixed();
+    let opts = HistoryOptions {
+        retention_interval: None,
+        checkpoint_interval: None,
+        chain_key_file: Some(dir.join("chain.key")),
+        clock: Arc::new(clock.clone()),
+        node: "old".into(),
+        ..Default::default()
+    };
+    let (sink, handle) = start_with(&cfg, opts).await.unwrap();
+    sink.store()
+        .sync_config_targets(&[NotifyTarget {
+            url: "https://receiver.example/hook".into(),
+            min_severity: None,
+            types: vec!["inbound.*".into()],
+            secret: Some("old-secret".into()),
+            format: None,
+        }])
+        .await
+        .unwrap();
+    let ev = |i: usize| {
+        let mut src = Source::from_peer(format!("10.0.0.{i}").parse().unwrap());
+        src.key_id = Some("team-a".into());
+        let mut e = SecurityEvent::new(EventKind::InboundBlocked, src, Stage::RequestPrompt, Action::Block { reason: "x".into() })
+            .with_severity(Severity::High)
+            .with_findings(vec![Finding::deterministic("rules", "r1", Category::PromptInjection)]);
+        e.ts = shield_history::clock::from_ms(shield_history::clock::to_ms(clock.now()));
+        e
+    };
+    // Old rows that retention will remove (anchor), then newer ones.
+    for i in 0..5 { sink.publish(&ev(i)).await; }
+    sink.record_block(BlockOp::Apply { target: "key:old".into(), action: "blocked", level: 1, until: None, strike_count: 1, request_id: None, actor: "auto".into(), note: None, at: clock.now() }).unwrap();
+    sink.flush().await.unwrap();
+    sink.store().log_admin_access("ops", "/admin/old", None, Some(200)).await.unwrap();
+    clock.advance(std::time::Duration::from_secs(400 * 86400));
+    for i in 5..12 { sink.publish(&ev(i)).await; }
+    sink.record_block(BlockOp::Apply { target: "ip:10.9.9.9".into(), action: "blocked", level: 2, until: None, strike_count: 3, request_id: None, actor: "auto".into(), note: None, at: clock.now() }).unwrap();
+    sink.run_retention().unwrap();
+    sink.flush().await.unwrap();
+    sink.store().log_admin_access("ops", "/admin/new", Some("x=1"), Some(200)).await.unwrap();
+    let cp = sink.checkpoint().await.unwrap();
+    for i in 12..15 { sink.publish(&ev(i)).await; }
+    sink.flush().await.unwrap();
+    assert!(sink.store().verify_chain().await.unwrap().ok);
+    std::fs::write(dir.join("periodic-checkpoint.json"), serde_json::to_string(&cp).unwrap()).unwrap();
+    handle.shutdown().await;
+    sink.store().close().await;
+}

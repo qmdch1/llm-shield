@@ -61,6 +61,9 @@ pub(crate) enum WriteCmd {
     /// were written before.
     TargetsReady,
     Flush(oneshot::Sender<()>),
+    /// Debug builds only: panics the writer (supervision tests).
+    #[cfg(debug_assertions)]
+    PanicForTest,
     Shutdown {
         /// Verified heads for the final checkpoint (`None`: none written).
         final_heads: Option<Vec<ChainHead>>,
@@ -163,7 +166,10 @@ fn days_ms(days: u32) -> i64 {
 }
 
 impl Writer {
-    pub async fn new(d: WriterDeps) -> Result<Self, HistoryError> {
+    /// `startup` is true for the first writer of the process: only then the
+    /// checkpoint baseline is checked (a restarted writer would otherwise
+    /// see this process' own rows as an unanchored tail).
+    pub async fn new(d: WriterDeps, startup: bool) -> Result<Self, HistoryError> {
         let (last_seq, last_hash) = d.store.chain_head().await?;
         d.store.seal_legacy().await?;
         d.store.init_aux_heads().await?;
@@ -179,10 +185,12 @@ impl Writer {
             early_alerts: Vec::new(),
             since_prune: 0,
         };
-        if let Err(e) = w.d.store.check_baseline().await {
-            tracing::error!(error = %e, "cannot check the checkpoint baseline");
+        if startup {
+            if let Err(e) = w.d.store.check_baseline().await {
+                tracing::error!(error = %e, "cannot check the checkpoint baseline");
+            }
+            w.adopt_stored_checkpoint().await;
         }
-        w.adopt_stored_checkpoint().await;
         Ok(w)
     }
 
@@ -592,6 +600,8 @@ impl Writer {
                 self.drain_blocks(block_rx).await;
                 let _ = done.send(());
             }
+            #[cfg(debug_assertions)]
+            WriteCmd::PanicForTest => panic!("history writer panic requested by a test"),
             WriteCmd::Shutdown { done, .. } => {
                 let _ = done.send(());
             }

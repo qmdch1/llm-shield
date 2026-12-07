@@ -451,6 +451,13 @@ impl HistorySink {
         self.integrity.verify_incremental().await
     }
 
+    /// Debug builds only: makes the writer task panic (supervision tests).
+    #[doc(hidden)]
+    #[cfg(debug_assertions)]
+    pub fn panic_writer_for_tests(&self) -> Result<(), HistoryError> {
+        self.enqueue(WriteCmd::PanicForTest)
+    }
+
     /// Triggers a retention run now.
     pub fn run_retention(&self) -> Result<(), HistoryError> {
         self.enqueue(WriteCmd::Retention)
@@ -671,7 +678,7 @@ pub async fn start_with(
                 raw_enabled,
                 sqlite: sqlite_file.is_some(),
             };
-            match tokio::time::timeout_at(deadline, Writer::new(deps.clone())).await {
+            match tokio::time::timeout_at(deadline, Writer::new(deps.clone(), true)).await {
                 Ok(Ok(w)) => durable = Some((deps, w)),
                 Ok(Err(e)) => {
                     degraded_reason = Some(format!("cannot read the history database: {e}"));
@@ -723,7 +730,7 @@ pub async fn start_with(
                 // Not file-backed: nothing to make durable.
                 sqlite: false,
             };
-            let w = Writer::new(deps.clone()).await?;
+            let w = Writer::new(deps.clone(), true).await?;
             (deps, w)
         }
     };
@@ -750,7 +757,7 @@ pub async fn start_with(
                 async move {
                     let w = match first {
                         Some(w) => w,
-                        None => Writer::new(deps)
+                        None => Writer::new(deps, false)
                             .await
                             .map_err(|e| format!("cannot restart the history writer: {e}"))?,
                     };
@@ -1084,4 +1091,57 @@ fn resolve_chain_key(
         "the audit chain needs a key: set history.raw_encryption_key_file or a chain key file"
             .into(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The free-disk watermark pauses and resumes on its own (with
+    /// hysteresis), raising and clearing the degraded state.
+    #[tokio::test]
+    async fn disk_watermark_pauses_and_resumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HistoryStore::connect("sqlite::memory:", StoreOptions::default())
+            .await
+            .unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        let health = Health::new();
+        let mut m = Maintenance {
+            store,
+            reporter: Reporter {
+                health: health.clone(),
+                tx,
+                stats: Arc::new(Stats::default()),
+            },
+            db_path: dir.path().join("h.db"),
+            max_db_bytes: 0,
+            min_free_bytes: u64::MAX,
+            min_free_pct: 0,
+            every: Duration::from_secs(30),
+        };
+        m.check_disk();
+        assert!(health.disk_low());
+        assert!(health.is_degraded(DISK_COMPONENT));
+        assert!(matches!(rx.try_recv(), Ok(WriteCmd::Degraded { .. })));
+        // Still low: reported once only.
+        m.check_disk();
+        assert!(rx.try_recv().is_err());
+        // Space is back: resume automatically.
+        m.min_free_bytes = 1;
+        m.check_disk();
+        assert!(!health.disk_low());
+        assert!(!health.is_degraded(DISK_COMPONENT));
+    }
+
+    #[test]
+    fn retention_days_are_clamped() {
+        let r = RetentionConfig {
+            events_days: 0,
+            request_log_days: u32::MAX,
+        };
+        assert_eq!(clamp_retention(&r), (1, MAX_RETENTION_DAYS));
+        let r = RetentionConfig::default();
+        assert_eq!(clamp_retention(&r), (365, 90));
+    }
 }
