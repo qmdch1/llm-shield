@@ -41,7 +41,8 @@
 //! 10. token quota reservation
 //! 11. forward upstream (cache salt, decoy tool, response inspection)
 //!
-//! Every response gets `Cache-Control: no-store` and `Vary` (D105).
+//! Every response gets `Cache-Control: no-store` (`no-store, no-cache` for
+//! event streams) and `Vary` (D105).
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -73,7 +74,9 @@ use crate::sse::StreamInspector;
 use crate::state::AppState;
 use shield_config::InboundAction;
 
-/// Upstream non-streaming responses larger than this are rejected.
+/// Largest upstream `GET /v1/models` body accepted. Non-streaming
+/// generation and embedding responses are limited by
+/// `upstream.max_response_mb` instead.
 const MAX_UPSTREAM_BODY: usize = 32 * 1024 * 1024;
 const DETECTOR: &str = "shield.proxy";
 /// Liveness endpoint path (also used by `shield health`).
@@ -333,7 +336,20 @@ pub async fn handle(State(state): State<AppState>, req: Request) -> Response {
     if let Ok(v) = HeaderValue::from_str(&request_id.to_string()) {
         h.insert("x-request-id", v);
     }
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    // `no-cache` too for event streams: some intermediaries (and EventSource
+    // clients) only honour that one for SSE.
+    let sse = h
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim_start().starts_with("text/event-stream"));
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(if sse {
+            "no-store, no-cache"
+        } else {
+            "no-store"
+        }),
+    );
     h.insert(
         header::VARY,
         HeaderValue::from_static("Authorization, X-Shield-User, Origin"),
@@ -1920,34 +1936,6 @@ const BUDGET_UNIT: usize = 1024;
 /// How long a response waits for budget before getting 503.
 const BUDGET_WAIT: Duration = Duration::from_secs(10);
 
-/// The buffered-response budget of `state` (`upstream.max_buffered_response_mb`),
-/// `None` when unlimited. Memory is a process-wide resource, but tests run
-/// many states in one process, so each state gets its own semaphore, kept
-/// in a small table keyed by the state's identity.
-fn response_budget(state: &AppState) -> Option<Arc<tokio::sync::Semaphore>> {
-    type Table = Vec<(
-        std::sync::Weak<crate::state::Inner>,
-        Arc<tokio::sync::Semaphore>,
-    )>;
-    static TABLE: std::sync::Mutex<Table> = std::sync::Mutex::new(Vec::new());
-    let mb = state.config().upstream.max_buffered_response_mb;
-    if mb == 0 {
-        return None;
-    }
-    let mut t = TABLE.lock().unwrap_or_else(|e| e.into_inner());
-    t.retain(|(w, _)| w.strong_count() > 0);
-    let me = Arc::as_ptr(&state.inner);
-    if let Some((_, s)) = t.iter().find(|(w, _)| w.as_ptr() == me) {
-        return Some(s.clone());
-    }
-    let units = usize::try_from(mb.saturating_mul(1024))
-        .unwrap_or(usize::MAX)
-        .min(tokio::sync::Semaphore::MAX_PERMITS);
-    let s = Arc::new(tokio::sync::Semaphore::new(units));
-    t.push((Arc::downgrade(&state.inner), s.clone()));
-    Some(s)
-}
-
 /// Grows `held` to cover `bytes` buffered bytes, waiting at most
 /// [`BUDGET_WAIT`].
 async fn charge_budget(
@@ -2004,7 +1992,8 @@ async fn read_limited(
     idle: Option<Duration>,
 ) -> Result<BufferedBody, ApiError> {
     check_encoding(resp.headers())?;
-    let budget = response_budget(state);
+    // `upstream.max_buffered_response_mb` (KiB permits; None: unlimited).
+    let budget = state.inner.response_budget.clone();
     let limit = match &budget {
         // A body that needs more than the whole budget could never get it.
         Some(_) => limit.min(

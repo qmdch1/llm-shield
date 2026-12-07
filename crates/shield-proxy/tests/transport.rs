@@ -1058,16 +1058,17 @@ async fn required_echo_tolerates_missing_id_on_upstream_errors() {
     }
 }
 
-/// The integrity probe applies the same echo rules to its own requests:
-/// with `require_request_id_echo` a reply without our id, and in any case a
-/// reply with someone else's id, is a probe failure (`integrity.probe_error`
-/// degraded event), not a verdict on the model.
+/// The integrity probe applies the same echo rules to its own requests as
+/// the proxy path: with `require_request_id_echo` a reply without our id or
+/// with someone else's id is a probe failure (`integrity.probe_error`
+/// degraded event), not a verdict on the model. Without it both are
+/// tolerated (a gateway in between may set its own id).
 #[tokio::test]
 async fn integrity_probe_checks_request_id_echo() {
     let cases = [
         (Echo::Ours, true, None),
         (Echo::Missing, true, Some("x-request-id missing")),
-        (Echo::Other, false, Some("x-request-id mismatch")),
+        (Echo::Other, false, None),
         (Echo::Other, true, Some("x-request-id mismatch")),
         (Echo::Missing, false, None),
     ];

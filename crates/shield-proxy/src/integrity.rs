@@ -837,6 +837,26 @@ impl IntegrityShared {
 
 // ---------------------------------------------------------------- probe task
 
+/// A tolerated `x-request-id` mismatch on a probe reply is logged at most
+/// this often (the proxy path reports it as a rate-limited event).
+const ECHO_MISMATCH_LOG_EVERY: Duration = Duration::from_secs(3600);
+
+fn log_tolerated_echo_mismatch(id: Uuid) {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let now = std::time::Instant::now();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|t| now.duration_since(t) < ECHO_MISMATCH_LOG_EVERY) {
+        return;
+    }
+    *last = Some(now);
+    tracing::warn!(
+        target: "shield::integrity",
+        request_id = %id,
+        "integrity probe: upstream x-request-id does not match Shield's (not enforced: \
+         upstream.require_request_id_echo is false)"
+    );
+}
+
 /// Everything the probe needs from `AppState`.
 pub(crate) struct ProbeDeps {
     pub cfg: IntegrityProbeConfig,
@@ -846,8 +866,9 @@ pub(crate) struct ProbeDeps {
     pub api_key: Option<String>,
     pub registry: Registry,
     pub shared: std::sync::Arc<IntegrityShared>,
-    /// `upstream.require_request_id_echo`: a successful probe reply without
-    /// our `x-request-id` is a probe failure (a wrong id always is).
+    /// `upstream.require_request_id_echo`: a probe reply with a foreign
+    /// `x-request-id`, or a successful one without ours, is a probe failure
+    /// (otherwise a foreign id is only logged, like on the proxy path).
     pub require_request_id_echo: bool,
 }
 
@@ -991,6 +1012,12 @@ impl ProbeDeps {
             resp.status().is_success(),
         ) {
             Ok(()) => {}
+            // Same rule as the proxy path: without
+            // `require_request_id_echo` a foreign id (a gateway in between
+            // that sets its own) is tolerated and only logged.
+            Err(crate::handler::EchoFailure::Mismatch) if !self.require_request_id_echo => {
+                log_tolerated_echo_mismatch(id);
+            }
             Err(crate::handler::EchoFailure::Mismatch) => {
                 return Err("upstream x-request-id mismatch".into());
             }

@@ -10,6 +10,7 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     e.extend(cfg.guard.validate());
     e.extend(cfg.tool_guard.validate());
     e.extend(cfg.stream.validate());
+    e.extend(cfg.upstream.validate());
 
     // upstream
     if !(cfg.upstream.url.starts_with("http://") || cfg.upstream.url.starts_with("https://")) {
@@ -424,6 +425,7 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
     w.extend(cfg.guard.warnings());
     w.extend(cfg.tool_guard.warnings());
     w.extend(cfg.stream.warnings());
+    w.extend(cfg.upstream.warnings());
     let ib = &cfg.inbound;
 
     if ib.client_system_role == SystemRolePolicy::Allow {
@@ -659,6 +661,37 @@ mod tests {
             let err = load(&format!("listen: {{ shutdown_grace_s: {bad} }}\n")).unwrap_err();
             assert!(err.to_string().contains("shutdown_grace_s"), "{err}");
         }
+    }
+
+    /// `UpstreamConfig::validate` / `warnings` are part of the config-wide
+    /// checks.
+    #[test]
+    fn upstream_section_checks_apply() {
+        let up = |extra: &str| {
+            crate::Config::from_yaml_str_with(
+                &format!(
+                    "upstream: {{ url: 'http://127.0.0.1:1', {extra} }}\nauth: {{ keys: [ {{ id: a, key: secret }} ] }}\n"
+                ),
+                |_| None,
+            )
+        };
+        for bad in [
+            "max_response_mb: 0",
+            "max_response_mb: 5000",
+            "max_buffered_response_mb: 2000000",
+        ] {
+            let err = up(bad).map(|_| ()).unwrap_err();
+            let key = bad.split(':').next().unwrap();
+            assert!(err.to_string().contains(key), "{bad}: {err}");
+        }
+        let c = up("idle_timeout_s: 10").unwrap();
+        assert!(
+            c.warnings().iter().any(|w| w.contains("idle_timeout_s")),
+            "{:?}",
+            c.warnings()
+        );
+        let c = up("timeout_s: 120").unwrap();
+        assert!(!c.warnings().iter().any(|w| w.contains("idle_timeout_s")));
     }
 
     #[test]

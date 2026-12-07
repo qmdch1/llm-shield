@@ -62,9 +62,18 @@ fn out_of_range_values_are_reported() {
             "{stream}"
         );
     }
-    let cfg = load("  max_response_mb: 0\n", "").unwrap();
-    assert!(!cfg.upstream.validate().is_empty());
+    // The upstream section's own checks are part of loading.
+    match load("  max_response_mb: 0\n", "") {
+        Err(ConfigError::Invalid(e)) => {
+            assert!(e.iter().any(|m| m.contains("max_response_mb")), "{e:?}")
+        }
+        other => panic!(
+            "max_response_mb: 0 must be invalid: {:?}",
+            other.map(|_| ())
+        ),
+    }
     let cfg = load("  idle_timeout_s: 5\n", "stream: { client_stall_s: 3 }\n").unwrap();
     assert!(!cfg.upstream.warnings().is_empty());
     assert!(cfg.warnings().iter().any(|w| w.contains("client_stall_s")));
+    assert!(cfg.warnings().iter().any(|w| w.contains("idle_timeout_s")));
 }

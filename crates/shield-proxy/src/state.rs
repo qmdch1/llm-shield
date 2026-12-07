@@ -66,6 +66,11 @@ pub(crate) struct Inner {
     pub event_gate: EventGate,
     /// Cumulative principal risk and oracle detection (D45, D75).
     pub risk: RiskTracker,
+    /// Budget for non-streaming upstream response bodies held in memory at
+    /// once, in KiB permits (`upstream.max_buffered_response_mb`; `None`:
+    /// unlimited). Per state, not per process: tests run many states in
+    /// one process.
+    pub response_budget: Option<Arc<Semaphore>>,
     /// Optional components disabled at startup: `(component, reason)`.
     pub disabled: Vec<(&'static str, String)>,
 }
@@ -150,6 +155,14 @@ impl AppState {
             .map(JwtVerifier::new)
             .transpose()
             .map_err(BuildError::Jwt)?;
+        let response_budget = match config.upstream.max_buffered_response_mb {
+            0 => None,
+            mb => Some(Arc::new(Semaphore::new(
+                usize::try_from(mb.saturating_mul(1024))
+                    .unwrap_or(usize::MAX)
+                    .min(Semaphore::MAX_PERMITS),
+            ))),
+        };
         Ok(Self {
             inner: Arc::new(Inner {
                 auth: Authenticator::from_config(&config.auth),
@@ -176,6 +189,7 @@ impl AppState {
                     config.inbound.thresholds,
                     sqlite_dir(&config.history.url).map(|d| d.join(crate::risk::STATE_FILE)),
                 ),
+                response_budget,
                 client,
                 registry,
                 config,
