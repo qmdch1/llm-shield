@@ -1,11 +1,6 @@
 //! Review round 3: cumulative risk counts only content that is new in a
 //! request, per key *and* client IP, never for exempt addresses; the oracle
 //! ignores a shared template and is not fed by its own blocks.
-//!
-//! The tests that go through the handler's risk call site are ignored until
-//! handler.rs calls `RiskTracker::principal` / `RiskTracker::record_verdict`
-//! (see the risk module docs); run them with `-- --ignored`. The
-//! tool-result stage tests need no handler change.
 mod common;
 
 use std::sync::Arc;
@@ -44,7 +39,6 @@ fn conv(msgs: Value) -> Value {
 }
 
 #[tokio::test]
-#[ignore = "needs the handler.rs risk call-site patch (RiskTracker::record_verdict)"]
 async fn an_early_alert_turn_is_not_rescored_on_every_turn() {
     let bl = Arc::new(TestBlockList::default());
     let s = start(xff, setup(&bl)).await;
@@ -66,7 +60,6 @@ async fn an_early_alert_turn_is_not_rescored_on_every_turn() {
 }
 
 #[tokio::test]
-#[ignore = "needs the handler.rs risk call-site patch (RiskTracker::record_verdict)"]
 async fn system_prompts_never_count() {
     let bl = Arc::new(TestBlockList::default());
     let s = start(xff, setup(&bl)).await;
@@ -80,7 +73,6 @@ async fn system_prompts_never_count() {
 }
 
 #[tokio::test]
-#[ignore = "needs the handler.rs risk call-site patch (RiskTracker::record_verdict)"]
 async fn a_shared_key_trips_only_from_the_offending_ip() {
     let bl = Arc::new(TestBlockList::default());
     let s = start(xff, setup(&bl)).await;
@@ -111,7 +103,6 @@ async fn a_shared_key_trips_only_from_the_offending_ip() {
 }
 
 #[tokio::test]
-#[ignore = "needs the handler.rs risk call-site patch (RiskTracker::record_verdict)"]
 async fn never_block_ip_is_not_tracked() {
     let bl = Arc::new(TestBlockList::default());
     let s = start(
@@ -140,7 +131,6 @@ fn rag(doc: &str, q: &str) -> Value {
 }
 
 #[tokio::test]
-#[ignore = "needs the handler.rs risk call-site patch (RiskTracker::record_verdict)"]
 async fn a_rag_template_is_not_locked_out_after_blocked_documents() {
     let bl = Arc::new(TestBlockList::default());
     let s = start(xff, setup(&bl)).await;

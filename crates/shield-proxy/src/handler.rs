@@ -1300,9 +1300,12 @@ async fn handle_inner(
     ictx.shadow = shadow;
     // Cumulative risk (D45): a tripped principal is blocked before any
     // detector runs (in alert/shadow mode it is only recorded).
+    // Signed user, else key + client IP, else client IP; `None` for
+    // exempt principals (never_block_ip / trusted_proxies / never_block_*).
     let risk = &state.inner.risk;
-    let risk_on = inbound_on && risk.enabled();
-    let principal = crate::tenant::principal(&source);
+    let principal = risk.principal(cfg, &source);
+    let risk_on = inbound_on && risk.enabled() && principal.is_some();
+    let principal = principal.unwrap_or_default();
     let mut risk_findings = Vec::new();
     let mut skip_detectors = false;
     if risk_on {
@@ -1339,7 +1342,12 @@ async fn handle_inner(
             state.registry(),
             &ictx,
             &prepared.segments,
-            (timeout, cfg.guard.timeout.0, budget_bytes),
+            (
+                timeout,
+                cfg.guard.timeout.0,
+                budget_bytes,
+                cfg.guard.failure_policy,
+            ),
         )
         .await
     } else {
@@ -1434,13 +1442,6 @@ async fn handle_inner(
     } else {
         Action::Allow
     };
-    // Alert-level, non-blocking verdicts feed the cumulative score.
-    let near_miss = (!action.is_blocking())
-        .then(|| findings.iter().map(|f| f.score).fold(0.0f32, f32::max))
-        .filter(|&m| {
-            m >= cfg.inbound.thresholds.alert
-                || (m > 0.0 && matches!(action, Action::AllowWithAlert | Action::Redact(_)))
-        });
     if let Some(first) = risk_findings.first() {
         if !action.is_blocking() {
             action = Action::Block {
@@ -1454,20 +1455,27 @@ async fn handle_inner(
             reason: "detector_failure".into(),
         };
     }
-    if risk_on {
-        if action.is_blocking() {
-            risk.record_blocked(&principal, sketch);
-        } else if let Some(score) = near_miss {
-            if risk.record_alert(&principal, score) {
-                tracing::info!(principal = %principal, "cumulative risk threshold reached");
-            }
-        }
-    }
     // Fail-closed detector failures alone: Shield could not inspect the
     // request, the client did not attack. Still not forwarded, but no
-    // block-list violation and a retryable status.
+    // block-list violation, no risk score and a retryable status.
     let inspection_failed =
         action.is_blocking() && failure_only_block(state, &ictx, &findings, &result.failures);
+    // Only content new in this request counts (never system / tool
+    // definitions / re-sent history); fingerprints only for prompts blocked
+    // for their own latest user text.
+    if risk_on && !inspection_failed {
+        risk.record_verdict(
+            &principal,
+            crate::risk::RequestVerdict {
+                action: &action,
+                sketch,
+                fresh: &result.fresh,
+                policy: state.registry().policy.as_ref(),
+                ctx: &ictx,
+                skip_stages: &cfg.auto_block.no_auto_block_stages,
+            },
+        );
+    }
     if action.is_blocking() {
         let enforced = !shadow;
         let block = if inspection_failed {

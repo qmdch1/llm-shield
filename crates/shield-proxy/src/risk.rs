@@ -681,7 +681,6 @@ impl RiskTracker {
     /// The risk principal of a request, or `None` when it is exempt (see
     /// the module docs). `cfg` must be the configuration this tracker was
     /// built from (its exemptions are read once).
-    #[allow(dead_code)] // wired at the handler.rs risk call site
     pub(crate) fn principal(&self, cfg: &Config, source: &Source) -> Option<String> {
         let ex = self.exemptions.get_or_init(|| Exemptions::from_config(cfg));
         let bucket = || crate::ratelimit::ip_key(&source.client_ip, ex.v6_prefix);
@@ -842,15 +841,6 @@ impl RiskTracker {
         s * (1.0 + t)
     }
 
-    /// Records a non-blocking alert-level verdict. Returns true when this
-    /// request tripped the principal. Prefer
-    /// [`record_verdict`](Self::record_verdict), which counts only content
-    /// new in the request.
-    #[allow(dead_code)] // superseded by `record_verdict` (handler.rs call site)
-    pub(crate) fn record_alert(&self, principal: &str, score: f32) -> bool {
-        self.record_alert_at(principal, score, Instant::now())
-    }
-
     /// Records a request after its inbound verdict:
     ///
     /// * blocked: keeps the fingerprint of the latest user text, but only
@@ -862,7 +852,6 @@ impl RiskTracker {
     ///   counted; the request adds the contribution of the highest one.
     ///
     /// Returns true when this request tripped the principal.
-    #[allow(dead_code)] // wired at the handler.rs risk call site
     pub(crate) fn record_verdict(&self, principal: &str, v: RequestVerdict<'_>) -> bool {
         self.record_verdict_at(principal, v, Instant::now())
     }
@@ -949,6 +938,9 @@ impl RiskTracker {
         tripped
     }
 
+    /// Adds one alert-level score without the fresh-content bookkeeping
+    /// (tests of the accumulation and persistence).
+    #[cfg(test)]
     fn record_alert_at(&self, principal: &str, score: f32, now: Instant) -> bool {
         if !self.cfg.enabled || !(score.is_finite() && score > 0.0) {
             return false;
@@ -966,14 +958,8 @@ impl RiskTracker {
         })
     }
 
-    /// Records a blocked request's fingerprint. Prefer
-    /// [`record_verdict`](Self::record_verdict), which keeps it only when
-    /// the latest user text itself was blocked.
-    #[allow(dead_code)] // superseded by `record_verdict` (handler.rs call site)
-    pub(crate) fn record_blocked(&self, principal: &str, sketch: Option<Sketch>) {
-        self.record_blocked_at(principal, sketch, Instant::now())
-    }
-
+    /// Records a blocked request's fingerprint (see
+    /// [`record_verdict`](Self::record_verdict) for when).
     fn record_blocked_at(&self, principal: &str, sketch: Option<Sketch>, now: Instant) {
         let Some(sketch) = sketch.filter(|_| self.cfg.enabled) else {
             return;
@@ -1558,8 +1544,8 @@ mod tests {
             let p = format!("ip:10.0.0.{i}");
             assert_eq!(t.assess(&p, s.as_ref()), Assessment::default());
         }
-        assert!(!t.record_alert("key:a", 0.0));
-        t.record_blocked("key:a", None);
+        assert!(!t.record_alert_at("key:a", 0.0, Instant::now()));
+        t.record_blocked_at("key:a", None, Instant::now());
         assert_eq!(t.len(), 0);
     }
 
@@ -1696,7 +1682,7 @@ mod tests {
         });
         assert!(t.sketch(ATTACK).is_none());
         for _ in 0..20 {
-            assert!(!t.record_alert("key:a", 1.0));
+            assert!(!t.record_alert_at("key:a", 1.0, Instant::now()));
         }
         assert_eq!(t.assess("key:a", None), Assessment::default());
         assert_eq!(t.len(), 0);
@@ -1908,7 +1894,7 @@ mod tests {
     fn nan_and_non_positive_scores_are_ignored() {
         let t = tracker(&cfg());
         for s in [f32::NAN, f32::INFINITY, 0.0, -1.0] {
-            assert!(!t.record_alert("key:a", s));
+            assert!(!t.record_alert_at("key:a", s, Instant::now()));
         }
         assert_eq!(t.len(), 0);
     }
