@@ -19,7 +19,7 @@
 //! Hits inside code (tool-call arguments, markdown code) have their action
 //! adjusted by their [`CodeRule`] before selection (see [`crate::codectx`]).
 
-use shield_config::DlpAction;
+use shield_config::RedactInCode;
 use shield_core::{
     Category, Finding, InspectCtx, InspectOutcome, Method, ResponseInspector,
     ResponseInspectorFactory,
@@ -51,6 +51,9 @@ pub struct Hit {
     pub finding: Finding,
     /// How the action changes inside code (default [`CodeRule::Content`]).
     pub code: CodeRule,
+    /// High-confidence personal data (checksummed RRN, Luhn-valid card):
+    /// `redact_in_code: high_confidence` still rewrites it inside code.
+    pub sensitive: bool,
 }
 
 impl Hit {
@@ -63,7 +66,14 @@ impl Hit {
             act,
             finding,
             code: CodeRule::default(),
+            sensitive: false,
         }
+    }
+
+    /// Marks high-confidence personal data (see [`Hit::sensitive`]).
+    pub fn with_sensitive(mut self, sensitive: bool) -> Self {
+        self.sensitive = sensitive;
+        self
     }
 
     /// A hit whose action applies inside code too ([`CodeRule::Always`]).
@@ -95,12 +105,15 @@ impl Hit {
             return;
         }
         match policy.redact_in_code {
-            DlpAction::Redact => {}
-            DlpAction::Alert => {
+            RedactInCode::Redact => {}
+            RedactInCode::HighConfidence if self.sensitive => {
+                self.note("inside code, redacted: high-confidence PII");
+            }
+            RedactInCode::HighConfidence | RedactInCode::Alert => {
                 self.act = Act::Alert;
                 self.note("inside code, not rewritten");
             }
-            DlpAction::Block => {
+            RedactInCode::Block => {
                 self.act = Act::Block;
                 self.note("inside code, blocked instead of rewritten");
             }

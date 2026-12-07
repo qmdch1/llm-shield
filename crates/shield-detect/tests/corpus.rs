@@ -86,7 +86,7 @@ async fn evidence_masks_pii_and_secrets() {
         ),
     ] {
         let (action, findings) = common::run(&reg, text, Stage::RequestPrompt, "user").await;
-        assert!(action.is_blocking(), "{text}");
+        assert!(action != shield_core::Action::Allow, "{text}");
         for f in &findings {
             assert!(!f.evidence.contains(secret), "{text}: {}", f.evidence);
         }

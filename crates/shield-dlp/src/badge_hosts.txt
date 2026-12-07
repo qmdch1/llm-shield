@@ -1,0 +1,60 @@
+# Static badge / status-image services (markdown_exfil, docs/05 D61).
+# Shared by shield-dlp (response) and shield-detect (inbound templates).
+#
+# An image from one of these services may carry a template placeholder or
+# data-like path / query segments (`?token=` of a codecov graph, a branch,
+# a label): the service renders a status image from the URL and publishes
+# no per-request logs, so nothing in the URL reaches a third party.
+#
+# Format:
+#   host  path-substring...   the lowercased URL path must contain one of
+#                             them (`*`: any path); exact host, no subdomains
+#   - substring               never a badge when the lowercased path + query
+#                             contain it: features that fetch a URL taken
+#                             from the request (shields `endpoint` /
+#                             `dynamic` / `website`, badgen `https` /
+#                             `runkit`), i.e. an open proxy to any host
+#
+# Left out on purpose: general CDNs with public per-file statistics
+# (cdn.jsdelivr.net, unpkg.com), open image proxies (images.weserv.nl,
+# wsrv.nl, img.badgesize.io), and hosts serving user content
+# (raw.githubusercontent.com, *.github.io): anyone can publish there, so an
+# image is not a badge; templates for them only alert unless a placeholder
+# names data, and real data in the URL is judged as for any host.
+img.shields.io *
+badgen.net *
+flat.badgen.net *
+badge.fury.io *
+github.com /badge.svg
+gitlab.com /badges/
+codecov.io /badge.svg /graph/badge
+app.codecov.io /badge.svg /graph/badge
+coveralls.io /badge
+travis-ci.com .svg .png
+travis-ci.org .svg .png
+circleci.com .svg .png
+dl.circleci.com /status-badge/
+api.netlify.com /deploy-status
+readthedocs.org /badge
+pkg.go.dev /badge/
+goreportcard.com /badge/
+docs.rs /badge.svg
+deps.rs /status.svg
+snyk.io /badge.svg
+sonarcloud.io /api/project_badges/
+api.securityscorecards.dev /badge
+www.bestpractices.dev /badge
+bestpractices.coreinfrastructure.org /badge
+app.fossa.com /api/projects/
+ci.appveyor.com /api/projects/status/
+- url=
+- uri=
+- ://
+- %3a
+- %2f%2f
+- /endpoint
+- /dynamic/
+- /website
+- /https/
+- /http/
+- /runkit/

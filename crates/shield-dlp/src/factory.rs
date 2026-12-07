@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use shield_config::{DangerousCodeConfig, DlpAction, ResponseDlpConfig};
+use shield_config::{DangerousCodeConfig, DlpAction, RedactInCode, ResponseDlpConfig};
 use shield_core::{
     InspectCtx, InspectOutcome, InspectorChain, Registry, ResponseInspector,
     ResponseInspectorFactory,
@@ -37,7 +37,7 @@ pub struct DlpOptions {
     /// System prompt overlap (`response_dlp.system_prompt_leak`).
     pub leak: Option<DlpAction>,
     /// What a rewrite inside code becomes (`response_dlp.redact_in_code`).
-    pub redact_in_code: DlpAction,
+    pub redact_in_code: RedactInCode,
     /// Minimum overlap (chars) to count as a leak.
     pub leak_min_chars: usize,
     /// Number of unknown PII values in one response that counts as bulk exposure (0 = off).
@@ -60,7 +60,7 @@ impl Default for DlpOptions {
             code: DangerousCodeConfig::default(),
             sanitize: Some(DlpAction::Alert),
             leak: Some(DlpAction::Alert),
-            redact_in_code: DlpAction::Alert,
+            redact_in_code: RedactInCode::HighConfidence,
             leak_min_chars: 48,
             pii_bulk_threshold: 5,
             secrets_high_entropy: None,

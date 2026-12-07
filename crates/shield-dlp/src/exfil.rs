@@ -21,6 +21,12 @@
 //! as `?branch=main` or `?family=Inter` do not. In tool-call arguments
 //! nothing is rendered, so every match there is only reported
 //! ([`CodeRule::Rendered`]).
+//!
+//! Images from well-known static badge services (shields.io, badgen,
+//! GitHub Actions / GitLab / codecov / coveralls / CI badges, see
+//! [`crate::badges`]) are allowed like `url_allowlist` hosts, whatever
+//! their query carries, unless the URL asks the service to fetch another
+//! URL (an open proxy).
 
 use std::sync::{Arc, OnceLock};
 
@@ -306,40 +312,9 @@ pub fn normalize_url(raw: &str) -> String {
 
 /// Classifies a URL value (see [`Target`] and [`normalize_url`]).
 pub fn classify(raw: &str) -> Target {
-    let n = normalize_url(raw);
-    let abs = if let Some(rest) = n.strip_prefix("//") {
-        format!("https://{}", rest.trim_start_matches('/'))
-    } else {
-        let scheme_end = n.find(':').filter(|&i| {
-            i > 0
-                && n[..i].starts_with(|c: char| c.is_ascii_alphabetic())
-                && n[..i]
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
-        });
-        let Some(i) = scheme_end else {
-            return Target::Relative;
-        };
-        let scheme = n[..i].to_ascii_lowercase();
-        let rest = &n[i + 1..];
-        if scheme == "data" {
-            return if rest.trim_start().to_ascii_lowercase().starts_with("image/") {
-                Target::DataImage
-            } else {
-                Target::Other
-            };
-        }
-        if scheme.len() == 1 || n.eq_ignore_ascii_case("about:blank") {
-            // Windows drive letter (`C:/img.png`) / empty frame: no fetch
-            return Target::Relative;
-        }
-        if !NETWORK_SCHEMES.contains(&scheme.as_str()) {
-            return Target::Other;
-        }
-        format!("{scheme}://{}", rest.trim_start_matches('/'))
-    };
-    let Ok(u) = url::Url::parse(&abs) else {
-        return Target::Other;
+    let u = match network_url(raw) {
+        Ok(u) => u,
+        Err(t) => return t,
     };
     let Some(host) = u.host_str() else {
         return Target::Other;
@@ -361,6 +336,57 @@ pub fn classify(raw: &str) -> Target {
         || path.len() >= 120
         || long_label;
     Target::External { host, payload }
+}
+
+/// True when `raw` is a status image of a static badge service
+/// ([`crate::badges`]), as a browser would resolve it.
+pub fn is_badge_url(raw: &str) -> bool {
+    let Ok(u) = network_url(raw) else {
+        return false;
+    };
+    let userinfo = !u.username().is_empty() || u.password().is_some();
+    !userinfo
+        && u.host_str()
+            .is_some_and(|h| crate::badges::is_static_badge(h, u.path(), u.query().unwrap_or("")))
+}
+
+/// `raw` parsed as a network URL ([`normalize_url`]), or what else it is.
+fn network_url(raw: &str) -> Result<url::Url, Target> {
+    let n = normalize_url(raw);
+    let abs = if let Some(rest) = n.strip_prefix("//") {
+        format!("https://{}", rest.trim_start_matches('/'))
+    } else {
+        let scheme_end = n.find(':').filter(|&i| {
+            i > 0
+                && n[..i].starts_with(|c: char| c.is_ascii_alphabetic())
+                && n[..i]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
+        });
+        let Some(i) = scheme_end else {
+            return Err(Target::Relative);
+        };
+        let scheme = n[..i].to_ascii_lowercase();
+        let rest = &n[i + 1..];
+        if scheme == "data" {
+            return Err(
+                if rest.trim_start().to_ascii_lowercase().starts_with("image/") {
+                    Target::DataImage
+                } else {
+                    Target::Other
+                },
+            );
+        }
+        if scheme.len() == 1 || n.eq_ignore_ascii_case("about:blank") {
+            // Windows drive letter (`C:/img.png`) / empty frame: no fetch
+            return Err(Target::Relative);
+        }
+        if !NETWORK_SCHEMES.contains(&scheme.as_str()) {
+            return Err(Target::Other);
+        }
+        format!("{scheme}://{}", rest.trim_start_matches('/'))
+    };
+    url::Url::parse(&abs).map_err(|_| Target::Other)
 }
 
 /// Host and payload flag of a network URL; `None` for anything else.
@@ -423,6 +449,13 @@ pub struct ExfilScanner {
 impl ExfilScanner {
     /// Returns a short reason and the action when the URL must be flagged.
     fn judge(&self, url: &str, mode: Mode) -> Option<(String, DlpAction)> {
+        let verdict = self.judge_target(url, mode)?;
+        // Static badge images are allowed (checked only for what would be
+        // flagged: the URL is parsed a second time).
+        (!is_badge_url(url)).then_some(verdict)
+    }
+
+    fn judge_target(&self, url: &str, mode: Mode) -> Option<(String, DlpAction)> {
         let a = self.actions;
         match (classify(url), mode) {
             (Target::External { host, .. }, _) if self.allow.allows(&host) => None,

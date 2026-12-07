@@ -181,6 +181,23 @@ pub struct Cand {
     pub low: bool,
 }
 
+impl Cand {
+    /// Personal data that is real-looking beyond doubt, redacted even
+    /// inside code under `redact_in_code: high_confidence`: a resident /
+    /// foreigner registration number whose checksum and birth date are
+    /// valid, and a card number passing Luhn and the IIN check (published
+    /// test numbers never get here). Phone numbers, account-like runs,
+    /// e-mail addresses, passport / driver licence numbers (no checksum)
+    /// and business registration numbers (public, not personal) are
+    /// usually fixtures in code: reported only.
+    pub fn high_confidence(&self) -> bool {
+        !self.low
+            && self.method == Method::Deterministic
+            && self.score >= 1.0
+            && matches!(self.kind, Kind::Rrn | Kind::Card)
+    }
+}
+
 fn kw_before(buf: &str, pos: usize, kws: &[&str], n: usize) -> bool {
     let w = look_back(buf, pos, n).to_lowercase();
     kws.iter().any(|k| w.contains(k))
@@ -1105,7 +1122,11 @@ impl Scanner for PiiScanner {
                 c.score,
             )
             .with_evidence(&c.masked);
-            hits.push(Hit::new(c.start, c.end, c.prio, act, f).with_reach(c.reach));
+            hits.push(
+                Hit::new(c.start, c.end, c.prio, act, f)
+                    .with_reach(c.reach)
+                    .with_sensitive(c.high_confidence()),
+            );
         }
         let open_from = if final_ {
             None

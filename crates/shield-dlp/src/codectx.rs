@@ -25,7 +25,7 @@
 //! tracker took for code. They only use the field-level kinds, which come
 //! from the response structure.
 
-use shield_config::DlpAction;
+use shield_config::RedactInCode;
 use shield_core::InspectCtx;
 
 /// `InspectCtx::role` of an inspector fed tool-call / function-call
@@ -65,7 +65,9 @@ pub enum CodeRule {
     /// (whose matches are code by definition).
     Always,
     /// A rewrite inside code (fenced block, inline code, tool-call
-    /// arguments) follows `redact_in_code`; blocks and alerts are kept.
+    /// arguments) follows `redact_in_code` (`high_confidence` keeps the
+    /// rewrite of a hit marked [`Hit::sensitive`](crate::engine::Hit));
+    /// blocks and alerts are kept.
     #[default]
     Content,
     /// The risk is a client rendering the text (`markdown_exfil`): only
@@ -80,16 +82,17 @@ pub enum CodeRule {
 /// Code-context settings shared by every scanner of a DLP factory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodePolicy {
-    /// What a rewrite ([`DlpAction::Redact`]) becomes inside code:
+    /// What a rewrite (a `redact` action) becomes inside code:
+    /// `HighConfidence` (rewrite high-confidence PII, report the rest),
     /// `Alert` (keep the code, report), `Block` (stop instead of
     /// corrupting) or `Redact` (rewrite anyway).
-    pub redact_in_code: DlpAction,
+    pub redact_in_code: RedactInCode,
 }
 
 impl Default for CodePolicy {
     fn default() -> Self {
         Self {
-            redact_in_code: DlpAction::Alert,
+            redact_in_code: RedactInCode::HighConfidence,
         }
     }
 }
