@@ -1494,7 +1494,8 @@ pub(crate) async fn inspect_json_response(
     let factories = &state.registry().response_inspectors;
     let ctx = ctx.with_stage(Stage::ResponseFinal);
     let moderation = Moderation::for_request(state, &ctx);
-    let tool_policy = ToolPolicy::new(&state.config().tool_guard, &ctx);
+    let tool_policy =
+        ToolPolicy::with_cache(&state.config().tool_guard, &ctx, &state.inner.tool_policy);
     let mut tracker = ResponseTracker::default();
     let mut redacted = false;
 

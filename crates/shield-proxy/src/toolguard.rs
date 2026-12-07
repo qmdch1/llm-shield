@@ -367,9 +367,40 @@ impl FlowPolicy {
     }
 }
 
+/// The request-independent part of [`ToolPolicy`], built once per
+/// configuration: the D91 path patterns (a few hundred globs) would
+/// otherwise be parsed for every response.
+#[derive(Debug, Default)]
+pub(crate) struct ToolPolicyCache {
+    config_write: Option<Arc<config_write::ConfigWritePolicy>>,
+}
+
+impl ToolPolicyCache {
+    pub fn new(cfg: &ToolGuardConfig) -> Self {
+        Self {
+            config_write: config_write::ConfigWritePolicy::new(
+                &cfg.config_write_guard,
+                cfg.enabled,
+            )
+            .map(Arc::new),
+        }
+    }
+}
+
 impl ToolPolicy {
     /// `None` when nothing is checked (guard disabled and no decoy).
+    #[cfg(test)]
     pub fn new(cfg: &ToolGuardConfig, ctx: &InspectCtx) -> Option<Self> {
+        Self::with_cache(cfg, ctx, &ToolPolicyCache::new(cfg))
+    }
+
+    /// [`ToolPolicy::new`] with the per-configuration parts taken from
+    /// `cache` (built from the same `cfg`).
+    pub fn with_cache(
+        cfg: &ToolGuardConfig,
+        ctx: &InspectCtx,
+        cache: &ToolPolicyCache,
+    ) -> Option<Self> {
         let decoy = ctx.tools.as_ref().and_then(|t| t.decoy.clone());
         if !cfg.enabled && decoy.is_none() {
             return None;
@@ -400,11 +431,7 @@ impl ToolPolicy {
             allowed,
             decoy,
             flow: FlowPolicy::new(cfg, ctx.tools.as_deref()).map(Arc::new),
-            config_write: config_write::ConfigWritePolicy::new(
-                &cfg.config_write_guard,
-                cfg.enabled,
-            )
-            .map(Arc::new),
+            config_write: cache.config_write.clone(),
         })
     }
 

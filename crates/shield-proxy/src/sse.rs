@@ -356,7 +356,7 @@ impl StreamInspector {
         let coalescer = Coalescer::new(&state.config().stream, endpoint != Endpoint::Completions);
         let tool_policy = match endpoint {
             Endpoint::Completions => None,
-            _ => ToolPolicy::new(&state.config().tool_guard, &ctx),
+            _ => ToolPolicy::with_cache(&state.config().tool_guard, &ctx, &state.inner.tool_policy),
         };
         Self {
             state,

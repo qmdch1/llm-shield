@@ -75,6 +75,8 @@ pub(crate) struct Inner {
     pub disabled: Vec<(&'static str, String)>,
     /// Responses API stored-response bindings (cross-tenant isolation).
     pub responses: crate::responses_store::Store,
+    /// Per-configuration parts of the response tool-call policy.
+    pub tool_policy: crate::toolguard::ToolPolicyCache,
 }
 
 /// Component name of the refusal-integrity probe in
@@ -197,6 +199,7 @@ impl AppState {
                     sqlite_dir(&config.history.url)
                         .map(|d| d.join(crate::responses_store::STATE_FILE)),
                 ),
+                tool_policy: crate::toolguard::ToolPolicyCache::new(&config.tool_guard),
                 client,
                 registry,
                 config,
