@@ -2090,26 +2090,70 @@ fn check_request_id(
         .map_err(|_| ApiError::upstream(StatusCode::BAD_GATEWAY))
 }
 
+/// Rule of the (rate-limited) event for a tolerated `x-request-id` mismatch.
+const RULE_REQUEST_ID_MISMATCH: &str = "upstream_request_id_mismatch";
+
 /// The echo check of a proxied request (before the status check, on every
-/// forwarded path): a failure is a 502.
+/// forwarded path). Enforced (502) only with
+/// `upstream.require_request_id_echo`: otherwise a mismatch, e.g. from a
+/// gateway between Shield and the model server that sets its own
+/// `x-request-id`, is logged and reported as a `system.degraded` event at
+/// most once per minute, and the response is used.
 async fn verify_request_id(
     state: &AppState,
     headers: &HeaderMap,
     status: reqwest::StatusCode,
     request_id: Uuid,
-    _source: &Source,
-    _path: &str,
+    source: &Source,
+    path: &str,
 ) -> Result<(), ApiError> {
     let require = state.config().upstream.require_request_id_echo;
     let Err(e) = check_request_id(headers, status, request_id, require) else {
         return Ok(());
     };
-    let why = match request_id_echo(headers, request_id, require, status.is_success()) {
-        Err(EchoFailure::Missing) => "missing (require_request_id_echo)",
-        _ => "mismatch",
+    if require {
+        let why = match request_id_echo(headers, request_id, require, status.is_success()) {
+            Err(EchoFailure::Missing) => "missing (require_request_id_echo)",
+            _ => "mismatch",
+        };
+        tracing::warn!(%request_id, "upstream x-request-id {why}");
+        return Err(e);
+    }
+    let Some(suppressed) = state
+        .inner
+        .event_gate
+        .admit(IpAddr::V4(Ipv4Addr::UNSPECIFIED), RULE_REQUEST_ID_MISMATCH)
+    else {
+        return Ok(());
     };
-    tracing::warn!(%request_id, "upstream x-request-id {why}");
-    Err(e)
+    let reason = format!(
+        "upstream x-request-id does not match Shield's (not enforced: \
+         upstream.require_request_id_echo is false){}",
+        if suppressed > 0 {
+            format!(" (+{suppressed} similar suppressed)")
+        } else {
+            String::new()
+        }
+    );
+    tracing::warn!(%request_id, suppressed, "{reason}");
+    let finding = Finding::deterministic(
+        DETECTOR,
+        RULE_REQUEST_ID_MISMATCH,
+        Category::ProtocolViolation,
+    )
+    .with_stage(Stage::ResponseFinal);
+    let ev = SecurityEvent::new(
+        EventKind::SystemDegraded,
+        source.clone(),
+        Stage::ResponseFinal,
+        Action::Allow,
+    )
+    .with_severity(Severity::Medium)
+    .with_request(request_id, path)
+    .with_findings(vec![finding])
+    .with_reason(reason);
+    state.registry().publish(&ev).await;
+    Ok(())
 }
 
 /// Output tokens estimated from a non-streaming response (~2 chars/token).

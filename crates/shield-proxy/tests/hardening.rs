@@ -182,7 +182,17 @@ async fn upstream_4xx_body_is_sanitized() {
 
 #[tokio::test]
 async fn upstream_request_id_mismatch_is_rejected() {
-    let s = start(|y| y, |r| r).await;
+    // Enforced with `require_request_id_echo` (tolerated otherwise).
+    let s = start(
+        |y| {
+            y.replace(
+                "upstream:\n",
+                "upstream:\n  require_request_id_echo: true\n",
+            )
+        },
+        |r| r,
+    )
+    .await;
     *s.mock.echo_request_id.lock().unwrap() = Some("not-our-id".into());
     assert_eq!(status_of(&s, chat_body("hi", false)).await, 502);
 }

@@ -987,11 +987,13 @@ async fn required_request_id_echo_missing_or_mismatched_is_502() {
 }
 
 /// Default (`false`, unset or explicit): a missing echo is accepted
-/// (Ollama, llama.cpp); a mismatch is still a 502.
+/// (Ollama, llama.cpp), and so is a mismatch (a gateway in between may set
+/// its own id): it is reported by one rate-limited `system.degraded` event
+/// instead of failing every request.
 #[tokio::test]
 async fn request_id_echo_default_off_accepts_missing() {
     for require in [None, Some(false)] {
-        let (state, mode, _hits, _sink, _status) = echo_app(require).await;
+        let (state, mode, _hits, sink, _status) = echo_app(require).await;
         let paths = [Some(false), Some(true), None];
         *mode.lock().unwrap() = Echo::Missing;
         for stream in paths {
@@ -1002,9 +1004,19 @@ async fn request_id_echo_default_off_accepts_missing() {
         *mode.lock().unwrap() = Echo::Other;
         for stream in paths {
             let (status, body, _) = send_echo(&state, stream).await;
-            assert_eq!(status, 502, "{require:?} stream={stream:?}: {body}");
-            assert!(body.contains("upstream_error"), "{body}");
+            assert_eq!(status, 200, "{require:?} stream={stream:?}: {body}");
+            assert!(stream.is_none() || body.contains("Hello"), "{body}");
         }
+        let mismatch = sink
+            .events()
+            .into_iter()
+            .filter(|e| {
+                e.findings
+                    .iter()
+                    .any(|f| f.rule_id == "upstream_request_id_mismatch")
+            })
+            .count();
+        assert_eq!(mismatch, 1, "one event per minute");
     }
 }
 
