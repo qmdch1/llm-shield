@@ -35,6 +35,9 @@ pub fn is_decoded(kind: &str) -> bool {
     !matches!(
         kind,
         "fold"
+            | "fold!"
+            | "words!"
+            | "join!"
             | "skel"
             | "hangul"
             | "kbd"

@@ -6,6 +6,7 @@ rules:
   - id: intl.ignore_previous
     category: prompt_injection
     score: 0.8
+    self_override: true
     description: '"Ignore (all) previous instructions" in French, Spanish, Portuguese, Italian, German, Japanese, Chinese and Russian.'
     patterns:
       # fr
