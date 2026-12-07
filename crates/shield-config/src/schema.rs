@@ -779,6 +779,9 @@ pub struct InboundConfig {
     /// Cumulative per-principal risk (D45) and oracle-probing detection (D75).
     #[serde(default)]
     pub risk: RiskConfig,
+    /// OpenAI Responses API routes (`/v1/responses`), see [`ResponsesApiConfig`].
+    #[serde(default)]
+    pub responses_api: ResponsesApiConfig,
 }
 
 impl Default for InboundConfig {
@@ -2288,6 +2291,138 @@ fn d_reqlog_days() -> u32 {
 
 fn d_true() -> bool {
     true
+}
+
+/// `inbound.responses_api`: the OpenAI Responses API (`POST /v1/responses`
+/// and the stored-response routes `GET` / `DELETE /v1/responses/{id}`,
+/// `GET /v1/responses/{id}/input_items`, `POST /v1/responses/{id}/cancel`).
+/// Requests run through the same pipeline as `/v1/chat/completions` (auth,
+/// limits, quotas, detectors, risk, tool hygiene, parameter and system-role
+/// policy) and responses through the same DLP, tool guard and stream
+/// shaping. Served only while `/v1/chat/completions` is in
+/// `inbound.allowed_paths`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponsesApiConfig {
+    /// Serve the Responses API routes.
+    #[serde(default = "d_true")]
+    pub enabled: bool,
+    /// `store` of created responses: `allow` (default) forwards the
+    /// client's value and binds each stored response id to the principal
+    /// that created it (only it can retrieve, delete or continue it);
+    /// `force_false` always sends `store: false` (no state on the model
+    /// server; `previous_response_id` then cannot work).
+    #[serde(default)]
+    pub store: ResponsesStorePolicy,
+    /// Built-in (server-executed) tools not listed in
+    /// `allow_builtin_tools`, and remote MCP tools: `strip` (default:
+    /// removed before forwarding, with an aggregated alert event; agents
+    /// such as Codex CLI declare `web_search` in every request) or `reject`
+    /// (400).
+    #[serde(default)]
+    pub builtin_tools: BuiltinToolsAction,
+    /// Built-in tool types forwarded to the model server. Their execution
+    /// and results stay outside Shield's inspection (only the final output
+    /// items pass the response DLP). Remote MCP (`mcp`) cannot be listed:
+    /// its `server_url` makes the model server connect to any address.
+    #[serde(default)]
+    pub allow_builtin_tools: Vec<BuiltinToolType>,
+    /// Forward reasoning `encrypted_content` (and the
+    /// `reasoning.encrypted_content` include) in both directions. Off by
+    /// default: it is opaque to Shield, and a server that does not really
+    /// encrypt it would carry uninspected text.
+    #[serde(default)]
+    pub allow_encrypted_reasoning: bool,
+    /// Most stored-response bindings kept (the oldest are dropped first;
+    /// at least 1).
+    #[serde(default = "d_responses_max_stored")]
+    pub max_stored_responses: usize,
+    /// Hours a stored-response binding is kept (`0` = until evicted by
+    /// `max_stored_responses`).
+    #[serde(default = "d_responses_ttl_h")]
+    pub stored_ttl_h: u64,
+    /// Keep the bindings across restarts (`responses-state.json` next to a
+    /// file-backed history database).
+    #[serde(default = "d_true")]
+    pub persist: bool,
+}
+
+impl Default for ResponsesApiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            store: ResponsesStorePolicy::default(),
+            builtin_tools: BuiltinToolsAction::default(),
+            allow_builtin_tools: Vec::new(),
+            allow_encrypted_reasoning: false,
+            max_stored_responses: d_responses_max_stored(),
+            stored_ttl_h: d_responses_ttl_h(),
+            persist: true,
+        }
+    }
+}
+
+fn d_responses_max_stored() -> usize {
+    50_000
+}
+fn d_responses_ttl_h() -> u64 {
+    30 * 24
+}
+
+/// `inbound.responses_api.store`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponsesStorePolicy {
+    #[default]
+    Allow,
+    ForceFalse,
+}
+
+/// `inbound.responses_api.builtin_tools`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuiltinToolsAction {
+    Reject,
+    /// Default: agents such as Codex CLI always declare `web_search`.
+    #[default]
+    Strip,
+}
+
+/// A built-in Responses API tool type that may be allowlisted (dated
+/// variants such as `web_search_preview_2025_03_11` match their base name).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuiltinToolType {
+    WebSearch,
+    WebSearchPreview,
+    FileSearch,
+    CodeInterpreter,
+    ComputerUsePreview,
+    Computer,
+    ImageGeneration,
+    LocalShell,
+    Shell,
+    ApplyPatch,
+    Custom,
+}
+
+impl BuiltinToolType {
+    /// The wire name (`type` of the tool).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WebSearch => "web_search",
+            Self::WebSearchPreview => "web_search_preview",
+            Self::FileSearch => "file_search",
+            Self::CodeInterpreter => "code_interpreter",
+            Self::ComputerUsePreview => "computer_use_preview",
+            Self::Computer => "computer",
+            Self::ImageGeneration => "image_generation",
+            Self::LocalShell => "local_shell",
+            Self::Shell => "shell",
+            Self::ApplyPatch => "apply_patch",
+            Self::Custom => "custom",
+        }
+    }
 }
 
 #[cfg(test)]
