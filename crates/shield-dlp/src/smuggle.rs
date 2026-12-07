@@ -121,7 +121,7 @@ impl Scanner for SmuggleScanner {
                         j - i,
                         decode_tags(&buf[s..e]).chars().take(80).collect::<String>()
                     ));
-                    hits.push(Hit::new(s, e, 100, act(a), f));
+                    hits.push(Hit::always(s, e, 100, act(a), f));
                 }
             } else if let Some(a) = self.invisible {
                 let f = Finding::new(
@@ -132,7 +132,7 @@ impl Scanner for SmuggleScanner {
                     0.8,
                 )
                 .with_evidence(format!("{} invisible chars", j - i));
-                hits.push(Hit::new(s, e, 90, act(a), f));
+                hits.push(Hit::always(s, e, 90, act(a), f));
             }
             i = j;
         }

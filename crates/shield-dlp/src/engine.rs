@@ -15,11 +15,18 @@
 //! release boundary is complete in view, which holds when the hold-back is at
 //! least the maximum hit length (or the scanner reports `open_from` while a
 //! longer construct is still open).
+//!
+//! Hits inside code (tool-call arguments, markdown code) have their action
+//! adjusted by their [`CodeRule`] before selection (see [`crate::codectx`]).
 
+use shield_config::DlpAction;
 use shield_core::{
     Category, Finding, InspectCtx, InspectOutcome, Method, ResponseInspector,
     ResponseInspectorFactory,
 };
+
+use crate::codectx::CodeTracker;
+pub use crate::codectx::{CodePolicy, CodeRule, TextKind};
 
 /// What to do with a hit.
 #[derive(Debug, Clone, PartialEq)]
@@ -42,6 +49,8 @@ pub struct Hit {
     pub prio: u8,
     pub act: Act,
     pub finding: Finding,
+    /// How the action changes inside code (default [`CodeRule::Content`]).
+    pub code: CodeRule,
 }
 
 impl Hit {
@@ -53,12 +62,58 @@ impl Hit {
             prio,
             act,
             finding,
+            code: CodeRule::default(),
         }
+    }
+
+    /// A hit whose action applies inside code too ([`CodeRule::Always`]).
+    pub fn always(start: usize, end: usize, prio: u8, act: Act, finding: Finding) -> Self {
+        Self::new(start, end, prio, act, finding).with_code(CodeRule::Always)
     }
 
     pub fn with_reach(mut self, reach: usize) -> Self {
         self.reach = reach.max(self.end);
         self
+    }
+
+    pub fn with_code(mut self, rule: CodeRule) -> Self {
+        self.code = rule;
+        self
+    }
+
+    /// Reports instead of acting (the match is inert here).
+    fn report_only(&mut self) {
+        if self.act != Act::Alert {
+            self.act = Act::Alert;
+            self.note("not rendered here");
+        }
+    }
+
+    /// A rewrite inside code follows `redact_in_code`.
+    fn rewrite_in_code(&mut self, policy: CodePolicy) {
+        if !matches!(self.act, Act::Replace(_)) {
+            return;
+        }
+        match policy.redact_in_code {
+            DlpAction::Redact => {}
+            DlpAction::Alert => {
+                self.act = Act::Alert;
+                self.note("inside code, not rewritten");
+            }
+            DlpAction::Block => {
+                self.act = Act::Block;
+                self.note("inside code, blocked instead of rewritten");
+            }
+        }
+    }
+
+    fn note(&mut self, why: &str) {
+        let ev = if self.finding.evidence.is_empty() {
+            format!("({why})")
+        } else {
+            format!("{} ({why})", self.finding.evidence)
+        };
+        self.finding.evidence = shield_core::truncate_evidence(&ev);
     }
 }
 
@@ -95,10 +150,24 @@ pub struct Windowed<S: Scanner> {
     holdback: usize,
     context: usize,
     blocked: bool,
+    kind: TextKind,
+    policy: CodePolicy,
+    /// Markdown code state at the start of the held text (`tail_len`).
+    code: CodeTracker,
 }
 
 impl<S: Scanner> Windowed<S> {
+    /// Markdown text with the default [`CodePolicy`].
     pub fn new(scanner: S, cfg_holdback: usize) -> Self {
+        Self::with_code(
+            scanner,
+            cfg_holdback,
+            TextKind::Markdown,
+            CodePolicy::default(),
+        )
+    }
+
+    pub fn with_code(scanner: S, cfg_holdback: usize, kind: TextKind, policy: CodePolicy) -> Self {
         let holdback = cfg_holdback.max(scanner.holdback());
         let context = scanner.context();
         Self {
@@ -109,6 +178,78 @@ impl<S: Scanner> Windowed<S> {
             holdback,
             context,
             blocked: false,
+            kind,
+            policy,
+            code: CodeTracker::default(),
+        }
+    }
+
+    /// Adjusts the actions of hits that lie in code (see [`CodeRule`]).
+    fn apply_code_rules(&self, hits: &mut [Hit], from: usize) {
+        let acting = |h: &Hit| h.act != Act::Alert && h.code != CodeRule::Always;
+        if !hits.iter().any(acting) {
+            return;
+        }
+        match self.kind {
+            TextKind::ToolArguments => {
+                for h in hits.iter_mut().filter(|h| acting(h)) {
+                    match h.code {
+                        CodeRule::Rendered | CodeRule::Markup => h.report_only(),
+                        CodeRule::Content => h.rewrite_in_code(self.policy),
+                        CodeRule::Always => {}
+                    }
+                    self.keep_json_valid(h);
+                }
+            }
+            TextKind::Combined => {
+                for h in hits.iter_mut() {
+                    if matches!(h.code, CodeRule::Rendered | CodeRule::Markup) {
+                        h.report_only();
+                    }
+                }
+            }
+            TextKind::Markdown => {
+                let mut idx: Vec<usize> = (0..hits.len())
+                    .filter(|&i| {
+                        matches!(hits[i].act, Act::Replace(_))
+                            && matches!(hits[i].code, CodeRule::Content | CodeRule::Markup)
+                    })
+                    .collect();
+                idx.sort_by_key(|&i| hits[i].start);
+                let mut t = self.code.clone();
+                let mut pos = from;
+                for i in idx {
+                    let s = hits[i].start;
+                    if s > pos {
+                        t.feed(&self.buf[pos..s]);
+                        pos = s;
+                    }
+                    if t.in_code() {
+                        hits[i].rewrite_in_code(self.policy);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Tool-call arguments are JSON text: a rewrite whose span holds a
+    /// quote or backslash, or starts right after an escaping backslash,
+    /// could break the document, so it blocks instead.
+    fn keep_json_valid(&self, h: &mut Hit) {
+        let Act::Replace(r) = &h.act else {
+            return;
+        };
+        let span = &self.buf[h.start..h.end];
+        let escaped = self.buf.as_bytes()[..h.start]
+            .iter()
+            .rev()
+            .take_while(|&&b| b == b'\\')
+            .count()
+            % 2
+            == 1;
+        if escaped || span.contains(['"', '\\']) || r.contains(['"', '\\']) {
+            h.act = Act::Block;
+            h.note("rewrite would break the tool-call JSON");
         }
     }
 
@@ -121,6 +262,7 @@ impl<S: Scanner> Windowed<S> {
         let mut scan = self.scanner.scan(&self.buf, from, final_);
         scan.hits
             .retain(|h| h.start >= from && h.start < h.end && h.end <= len);
+        self.apply_code_rules(&mut scan.hits, from);
         let hits = select(scan.hits);
 
         let mut b = if final_ {
@@ -178,6 +320,9 @@ impl<S: Scanner> Windowed<S> {
             cursor = h.end;
         }
         out.push_str(&self.buf[cursor..b]);
+        if self.kind == TextKind::Markdown {
+            self.code.feed(&self.buf[from..b]);
+        }
 
         // keep `context` chars before `b` as look-behind
         let ts = if self.context == 0 {
@@ -250,6 +395,7 @@ pub struct ScanFactory<F> {
     id: &'static str,
     holdback: usize,
     make: F,
+    policy: CodePolicy,
 }
 
 impl<F> ScanFactory<F>
@@ -257,7 +403,18 @@ where
     F: Fn(&InspectCtx) -> Option<Box<dyn Scanner>> + Send + Sync,
 {
     pub fn new(id: &'static str, holdback: usize, make: F) -> Self {
-        Self { id, holdback, make }
+        Self {
+            id,
+            holdback,
+            make,
+            policy: CodePolicy::default(),
+        }
+    }
+
+    /// Sets the code-context policy (default: rewrites in code are alerts).
+    pub fn with_code_policy(mut self, policy: CodePolicy) -> Self {
+        self.policy = policy;
+        self
     }
 }
 
@@ -287,7 +444,12 @@ where
     }
     fn create(&self, ctx: &InspectCtx) -> Option<Box<dyn ResponseInspector>> {
         let s = (self.make)(ctx)?;
-        Some(Box::new(Windowed::new(Boxed(s), self.holdback)))
+        Some(Box::new(Windowed::with_code(
+            Boxed(s),
+            self.holdback,
+            TextKind::of(ctx),
+            self.policy,
+        )))
     }
 }
 

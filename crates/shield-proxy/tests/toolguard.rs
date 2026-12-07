@@ -296,7 +296,7 @@ async fn stream_named_tool_choice_blocks_other_names() {
 
 #[tokio::test]
 async fn stream_private_url_split_across_deltas_never_released() {
-    let h = start("").await;
+    let h = start("tool_guard:\n  private_url_arguments: block\n").await;
     h.set_stream(weather_call_stream(&[
         "{\"city\": \"x\", \"url\": \"http://169.254.",
         "169.254/latest/meta-data/\"}",
@@ -311,7 +311,7 @@ async fn stream_private_url_split_across_deltas_never_released() {
 
 #[tokio::test]
 async fn stream_invalid_arguments_blocked() {
-    let h = start("").await;
+    let h = start("tool_guard:\n  invalid_arguments: block\n").await;
     h.set_stream(weather_call_stream(&["{\"town\": \"Seoul\"}"]));
     let (text, chunks, done) = h.stream(None).await;
     assert!(done, "{text}");
@@ -509,7 +509,7 @@ async fn non_stream_undeclared_blocked() {
 
 #[tokio::test]
 async fn non_stream_encoded_private_ip_blocked() {
-    let h = start("").await;
+    let h = start("tool_guard:\n  private_url_arguments: block\n").await;
     h.set_json(completion(json!([call_json(
         "get_weather",
         "{\"city\":\"x\",\"url\":\"http://2130706433:8080/admin\"}"

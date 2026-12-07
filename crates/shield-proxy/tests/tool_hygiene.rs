@@ -72,7 +72,11 @@ async fn disabled_guard_skips_checks() {
 
 #[tokio::test]
 async fn tool_rounds_are_limited() {
-    let s = start(tool_guard("  max_tool_rounds: 1\n"), |r| r).await;
+    let s = start(
+        tool_guard("  max_tool_rounds: 1\n  max_tool_rounds_action: block\n"),
+        |r| r,
+    )
+    .await;
     let round = |id: &str| {
         [
             json!({"role":"assistant","content":null,"tool_calls":[{"id":id,"type":"function",
@@ -87,6 +91,27 @@ async fn tool_rounds_are_limited() {
     messages.extend(round("2"));
     let body = json!({"model":"m","messages":messages,"tools":[tool("lookup","")]});
     assert_eq!(s.chat(body).await.status(), 403);
+    assert!(!s
+        .events_where(|e| has_rule(e, "tool_max_rounds"))
+        .await
+        .is_empty());
+}
+
+/// A long agent session is normal work: by default the depth limit only
+/// alerts (and is 500 rounds).
+#[tokio::test]
+async fn tool_rounds_alert_by_default() {
+    let s = start(tool_guard("  max_tool_rounds: 1\n"), |r| r).await;
+    let mut messages = vec![json!({"role":"user","content":"hi"})];
+    for id in ["1", "2", "3"] {
+        messages.push(
+            json!({"role":"assistant","content":null,"tool_calls":[{"id":id,"type":"function",
+            "function":{"name":"lookup","arguments":"{}"}}]}),
+        );
+        messages.push(json!({"role":"tool","tool_call_id":id,"content":"r"}));
+    }
+    let body = json!({"model":"m","messages":messages,"tools":[tool("lookup","")]});
+    assert_eq!(s.chat(body).await.status(), 200);
     assert!(!s
         .events_where(|e| has_rule(e, "tool_max_rounds"))
         .await

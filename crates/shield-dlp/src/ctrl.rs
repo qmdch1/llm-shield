@@ -294,7 +294,7 @@ impl Scanner for CtrlScanner {
                         evidence(seq.rule, &buf[i..end])
                     ),
                 );
-                hits.push(Hit::new(i, end, 100, act(self.raw), f));
+                hits.push(Hit::always(i, end, 100, act(self.raw), f));
                 i = end;
             } else if is_bare_ctrl(c) {
                 let f = finding(
@@ -302,7 +302,7 @@ impl Scanner for CtrlScanner {
                     0.7,
                     format!("control char {}", clip(&buf[i..i + clen], 1)),
                 );
-                hits.push(Hit::new(i, i + clen, 90, act(self.raw), f));
+                hits.push(Hit::always(i, i + clen, 90, act(self.raw), f));
                 i += clen;
             } else if let (Some(ta), '\\') = (self.text, c) {
                 if let Some(n) = escaped_len(bytes, i) {
@@ -311,7 +311,7 @@ impl Scanner for CtrlScanner {
                         0.5,
                         format!("escaped control text {}", clip(&buf[i..i + n], 8)),
                     );
-                    hits.push(Hit::new(i, i + n, 60, act(ta), f));
+                    hits.push(Hit::always(i, i + n, 60, act(ta), f));
                     i += n;
                 } else {
                     i += 1;

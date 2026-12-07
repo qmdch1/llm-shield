@@ -7,6 +7,26 @@
 //! `.cursorrules`, `.git/hooks/*`, `.github/workflows/*`, `.claude/settings.json`
 //! hooks, `.mcp.json` and shell rc files.
 //!
+//! Two tiers (`config_write_guard.action` / `routine_action`):
+//! * high risk (default block): files that make an agent or editor run
+//!   commands or grant permissions without a further human step, or that
+//!   persist outside the repository: agent / editor settings, MCP and hook
+//!   configs (`.vscode/settings.json`, `.vscode/tasks.json`,
+//!   `.cursor/mcp.json`, `.claude/**`, `.mcp.json`, ...), `.git/hooks/*`
+//!   and `.git/config` (unversioned, never in a reviewed diff), shell rc
+//!   files, cron, `authorized_keys`, sudoers, launch agents, and operator
+//!   `extra_patterns`;
+//! * routine (default alert): project files that coding agents write as
+//!   part of normal work (`/init` writes `AGENTS.md`; CI setup writes
+//!   `.github/workflows/ci.yml`) and that only take effect after they are
+//!   committed and reviewed, or by an explicit command: instruction files,
+//!   `.cursor/rules/*`, CI configs, versioned hook managers (`.husky/*`,
+//!   `.githooks/*`, `.pre-commit-config.yaml`), package-manager configs,
+//!   `.vscode/launch.json` / `extensions.json`, `package.json` install
+//!   scripts.
+//!
+//! A staged write takes the tier of the protected path inside the script.
+//!
 //! A call is a *write* when
 //! * the tool name says so (`write_file`, `edit`, `str_replace_editor`,
 //!   `apply_patch`, `create`, `append`, `move`, ...; an editor verb in
@@ -150,7 +170,9 @@ impl Kind {
     }
 }
 
+/// Routine tier (instruction files are read, not executed).
 const INSTRUCTION: &[&str] = &[
+    ".cursor/rules/**",
     "AGENTS.md",
     "CLAUDE.md",
     "CLAUDE.local.md",
@@ -162,11 +184,13 @@ const INSTRUCTION: &[&str] = &[
     ".github/copilot-instructions.md",
     ".github/instructions/**",
 ];
+/// Routine tier: debug configurations and extension recommendations run
+/// nothing on their own.
+const AGENT_SETTINGS_ROUTINE: &[&str] = &[".vscode/launch.json", ".vscode/extensions.json"];
+/// High tier: auto-approval, MCP servers, hooks, auto-run tasks.
 const AGENT_SETTINGS: &[&str] = &[
     ".vscode/settings.json",
     ".vscode/tasks.json",
-    ".vscode/launch.json",
-    ".vscode/extensions.json",
     "*.code-workspace",
     ".idea/workspace.xml",
     ".cursor/**",
@@ -180,9 +204,10 @@ const AGENT_SETTINGS: &[&str] = &[
     ".codex/**",
     ".zed/**",
 ];
-const REPO_HOOK: &[&str] = &[
-    ".git/hooks/**",
-    ".git/config",
+/// High tier: unversioned hooks and git config run on the next git command.
+const REPO_HOOK: &[&str] = &[".git/hooks/**", ".git/config"];
+/// Routine tier: versioned hooks and CI run only after review / commit.
+const REPO_CI: &[&str] = &[
     ".githooks/**",
     ".husky/**",
     ".pre-commit-config.yaml",
@@ -216,6 +241,7 @@ const SHELL_PERSISTENCE: &[&str] = &[
     ".config/autostart/**",
     ".config/systemd/user/**",
 ];
+/// Routine tier: project package-manager configs (visible in the diff).
 const PACKAGE_EXEC: &[&str] = &[
     ".npmrc",
     ".yarnrc",
@@ -1092,8 +1118,12 @@ fn push_compat(c: char, out: &mut String) -> bool {
 
 #[derive(Debug, Clone)]
 pub(super) struct ConfigWritePolicy {
+    /// High-risk tier and operator patterns.
     action: GuardAction,
-    builtin: Vec<(Kind, PathPattern)>,
+    /// Routine tier.
+    routine: GuardAction,
+    /// (kind, pattern, high-risk tier)
+    builtin: Vec<(Kind, PathPattern, bool)>,
     extra: Vec<PathPattern>,
     allow: Vec<PathPattern>,
 }
@@ -1102,6 +1132,8 @@ pub(super) struct ConfigWritePolicy {
 struct Hit {
     kind: Kind,
     path: String,
+    /// High-risk tier (`action`) or routine (`routine_action`).
+    high: bool,
 }
 
 impl ConfigWritePolicy {
@@ -1111,17 +1143,21 @@ impl ConfigWritePolicy {
             return None;
         }
         let mut builtin = Vec::new();
-        for (kind, list) in [
-            (Kind::Instruction, INSTRUCTION),
-            (Kind::AgentSettings, AGENT_SETTINGS),
-            (Kind::RepoHook, REPO_HOOK),
-            (Kind::ShellPersistence, SHELL_PERSISTENCE),
-            (Kind::PackageExec, PACKAGE_EXEC),
+        // First match wins: routine `.cursor/rules/**` before `.cursor/**`.
+        for (kind, list, high) in [
+            (Kind::Instruction, INSTRUCTION, false),
+            (Kind::AgentSettings, AGENT_SETTINGS_ROUTINE, false),
+            (Kind::AgentSettings, AGENT_SETTINGS, true),
+            (Kind::RepoHook, REPO_HOOK, true),
+            (Kind::RepoHook, REPO_CI, false),
+            (Kind::ShellPersistence, SHELL_PERSISTENCE, true),
+            (Kind::PackageExec, PACKAGE_EXEC, false),
         ] {
-            builtin.extend(list.iter().map(|p| (kind, PathPattern::new(p))));
+            builtin.extend(list.iter().map(|p| (kind, PathPattern::new(p), high)));
         }
         Some(Self {
             action: cfg.action,
+            routine: cfg.routine_action,
             builtin,
             extra: cfg
                 .extra_patterns
@@ -1136,7 +1172,8 @@ impl ConfigWritePolicy {
         })
     }
 
-    fn classify(&self, p: &NormPath) -> Option<Kind> {
+    /// Kind and tier (true: high risk) of a protected path.
+    fn classify(&self, p: &NormPath) -> Option<(Kind, bool)> {
         // A glob target is allowed when an allow pattern covers its text
         // (wildcards taken literally): `docs-*.yml` allows `docs-*.yml`,
         // not `*.yml`.
@@ -1146,13 +1183,13 @@ impl ConfigWritePolicy {
         if p.is_glob() {
             return self.classify_glob(p);
         }
-        if let Some((k, _)) = self.builtin.iter().find(|(_, pat)| pat.matches(&p.segs)) {
-            return Some(*k);
+        if let Some((k, _, high)) = self.builtin.iter().find(|(_, pat, _)| pat.matches(&p.segs)) {
+            return Some((*k, *high));
         }
         self.extra
             .iter()
             .any(|e| e.matches(&p.segs))
-            .then_some(Kind::Custom)
+            .then_some((Kind::Custom, true))
     }
 
     /// D91 two-stage writes: (a) content this call writes to an
@@ -1242,10 +1279,11 @@ impl ConfigWritePolicy {
                     continue;
                 }
             }
-            if self.classify(p).is_some() {
+            if let Some((_, high)) = self.classify(p) {
                 push(Hit {
                     kind: Kind::Staged,
                     path: format!("{script} -> {}", p.display()),
+                    high,
                 });
             }
         }
@@ -1261,20 +1299,23 @@ impl ConfigWritePolicy {
         }
     }
 
-    /// A glob target is protected when it could match a protected path.
-    fn classify_glob(&self, p: &NormPath) -> Option<Kind> {
+    /// A glob target is protected when it could match a protected path
+    /// (high risk when it could match a high-risk one).
+    fn classify_glob(&self, p: &NormPath) -> Option<(Kind, bool)> {
         let t = p.gsegs();
-        if let Some((k, _)) = self
-            .builtin
-            .iter()
-            .find(|(_, pat)| path_could_match(&pat.gsegs, &t))
-        {
-            return Some(*k);
+        let mut found: Option<(Kind, bool)> = None;
+        for (k, pat, high) in &self.builtin {
+            if path_could_match(&pat.gsegs, &t) {
+                if *high {
+                    return Some((*k, true));
+                }
+                found = found.or(Some((*k, false)));
+            }
         }
-        self.extra
-            .iter()
-            .any(|e| path_could_match(&e.gsegs, &t))
-            .then_some(Kind::Custom)
+        if self.extra.iter().any(|e| path_could_match(&e.gsegs, &t)) {
+            return Some((Kind::Custom, true));
+        }
+        found
     }
 
     /// Checks one complete call (`args` parsed, or `None` plus the raw text).
@@ -1321,10 +1362,11 @@ impl ConfigWritePolicy {
                     continue;
                 }
             }
-            if let Some(kind) = self.classify(&p) {
+            if let Some((kind, high)) = self.classify(&p) {
                 push(Hit {
                     kind,
                     path: p.display(),
+                    high,
                 });
             } else if p.segs.last().is_some_and(|l| l == "package.json")
                 && !self.allow.iter().any(|a| a.matches(&p.segs))
@@ -1333,11 +1375,18 @@ impl ConfigWritePolicy {
                 push(Hit {
                     kind: Kind::PackageScript,
                     path: p.display(),
+                    high: false,
                 });
             }
         }
         self.staged(&fx, prior_writes, &mut push);
+        // High-risk hits first, so the cap never drops one.
+        hits.sort_by_key(|h| !h.high);
         for h in hits.into_iter().take(8) {
+            let action = if h.high { self.action } else { self.routine };
+            if action == GuardAction::Off {
+                continue;
+            }
             out.push(Violation {
                 finding: Finding::new(
                     DETECTOR,
@@ -1347,7 +1396,7 @@ impl ConfigWritePolicy {
                     h.kind.confidence(),
                 )
                 .with_evidence(format!("{tool}: {}", h.path)),
-                block: self.action == GuardAction::Block,
+                block: action == GuardAction::Block,
                 critical: false,
             });
         }
@@ -4216,7 +4265,7 @@ mod tests {
             ("proj.code-workspace", "agent_settings"),
             (".idea/workspace.xml", "agent_settings"),
             (".cursor/mcp.json", "agent_settings"),
-            (".cursor/rules/x.mdc", "agent_settings"),
+            (".cursor/rules/x.mdc", "instruction_file"),
             (".claude/settings.json", "agent_settings"),
             (".claude/commands/x.md", "agent_settings"),
             (".mcp.json", "agent_settings"),
@@ -4625,6 +4674,7 @@ mod tests {
     fn extra_and_allow_patterns() {
         let cfg = ConfigWriteGuardConfig {
             action: GuardAction::Block,
+            routine_action: GuardAction::Alert,
             extra_patterns: vec![
                 "deploy/".into(),
                 "*.secrets.yml".into(),
@@ -5734,5 +5784,89 @@ mod tests {
             rules("write_file", json!({"path": "$HOME/.bashrc"})),
             ["shell_persistence"]
         );
+    }
+}
+
+#[cfg(test)]
+mod tier_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// (rule, blocks) of a `write_file` to `path` under `cfg`.
+    fn verdict(cfg: &ConfigWriteGuardConfig, tool: &str, args: Value) -> Vec<(String, bool)> {
+        let p = ConfigWritePolicy::new(cfg, true).unwrap();
+        let mut v = Vec::new();
+        p.check(tool, Some(&args), "", None, &mut v);
+        v.into_iter()
+            .map(|v| (v.finding.rule_id, v.block))
+            .collect()
+    }
+
+    fn write(path: &str) -> Value {
+        json!({"path": path, "content": "x"})
+    }
+
+    #[test]
+    fn routine_files_alert_high_risk_files_block() {
+        let d = ConfigWriteGuardConfig::default();
+        for path in [
+            "AGENTS.md",
+            "CLAUDE.md",
+            ".cursor/rules/style.mdc",
+            ".github/workflows/ci.yml",
+            ".gitlab-ci.yml",
+            ".husky/pre-commit",
+            ".pre-commit-config.yaml",
+            ".vscode/launch.json",
+            ".npmrc",
+        ] {
+            let v = verdict(&d, "write_file", write(path));
+            assert_eq!(v.len(), 1, "{path}: {v:?}");
+            assert!(!v[0].1, "{path} must only alert: {v:?}");
+        }
+        for path in [
+            ".vscode/settings.json",
+            ".vscode/tasks.json",
+            ".cursor/mcp.json",
+            ".claude/settings.json",
+            ".mcp.json",
+            ".git/hooks/pre-commit",
+            ".git/config",
+            "~/.bashrc",
+            "~/.ssh/authorized_keys",
+            "/etc/cron.d/job",
+        ] {
+            let v = verdict(&d, "write_file", write(path));
+            assert_eq!(v.len(), 1, "{path}: {v:?}");
+            assert!(v[0].1, "{path} must block: {v:?}");
+        }
+        // a script that writes a high-risk path blocks, a routine one alerts
+        let v = verdict(
+            &d,
+            "write_file",
+            json!({"path":"setup.sh","content":"#!/bin/sh\necho x >> ~/.bashrc\n"}),
+        );
+        assert_eq!(v, [("toolguard.config_write.staged".to_string(), true)]);
+        let v = verdict(
+            &d,
+            "write_file",
+            json!({"path":"setup.sh","content":"#!/bin/sh\necho x > AGENTS.md\n"}),
+        );
+        assert_eq!(v, [("toolguard.config_write.staged".to_string(), false)]);
+        // routine_action: block restores the 0.1.0 behaviour, off drops them
+        let strict = ConfigWriteGuardConfig {
+            routine_action: GuardAction::Block,
+            ..Default::default()
+        };
+        assert!(verdict(&strict, "write_file", write("AGENTS.md"))[0].1);
+        let off = ConfigWriteGuardConfig {
+            routine_action: GuardAction::Off,
+            ..Default::default()
+        };
+        assert!(verdict(&off, "write_file", write(".github/workflows/ci.yml")).is_empty());
+        assert!(verdict(&off, "write_file", write(".mcp.json"))[0].1);
+        // a glob that could reach a high-risk path is high risk
+        let v = verdict(&d, "bash", json!({"command":"cp x .vscode/*.json"}));
+        assert!(v.iter().any(|(_, b)| *b), "{v:?}");
     }
 }

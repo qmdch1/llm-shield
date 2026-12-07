@@ -10,12 +10,14 @@ use shield_core::{
 };
 
 use crate::canary::{self, CanarySet};
-use crate::exfil::{self, Allowlist};
+use crate::codectx::CodePolicy;
+use crate::exfil::{self, Allowlist, ExfilActions};
 use crate::pii::{self, Kind, PiiMask};
 use crate::secrets::HighEntropy;
 use crate::{code, ctrl, leak, sanitize, secrets, smuggle};
 
-/// Settings that have no counterpart in `response_dlp` yet.
+/// Scanner settings: [`DlpOptions::from_config`] fills them from
+/// `response_dlp`; the rest keep their defaults.
 #[derive(Debug, Clone)]
 pub struct DlpOptions {
     /// Unicode Tag characters in output.
@@ -29,10 +31,13 @@ pub struct DlpOptions {
     /// Dangerous code fragments (shell, SQL, path traversal, template
     /// injection, CSV formulas), one action per category (D96, code part).
     pub code: DangerousCodeConfig,
-    /// `<script>`, `on*=` handlers, `javascript:` URLs.
+    /// `<script>`, `on*=` handlers, `javascript:` URLs
+    /// (`response_dlp.sanitize`).
     pub sanitize: Option<DlpAction>,
-    /// System prompt overlap.
+    /// System prompt overlap (`response_dlp.system_prompt_leak`).
     pub leak: Option<DlpAction>,
+    /// What a rewrite inside code becomes (`response_dlp.redact_in_code`).
+    pub redact_in_code: DlpAction,
     /// Minimum overlap (chars) to count as a leak.
     pub leak_min_chars: usize,
     /// Number of unknown PII values in one response that counts as bulk exposure (0 = off).
@@ -53,8 +58,9 @@ impl Default for DlpOptions {
             ctrl_raw: DlpAction::Redact,
             ctrl_text: Some(DlpAction::Alert),
             code: DangerousCodeConfig::default(),
-            sanitize: Some(DlpAction::Redact),
-            leak: Some(DlpAction::Redact),
+            sanitize: Some(DlpAction::Alert),
+            leak: Some(DlpAction::Alert),
+            redact_in_code: DlpAction::Alert,
             leak_min_chars: 48,
             pii_bulk_threshold: 5,
             secrets_high_entropy: None,
@@ -65,9 +71,13 @@ impl Default for DlpOptions {
 
 impl DlpOptions {
     /// Defaults plus the options `response_dlp` exposes (`pii_mask`,
-    /// `terminal_control`, `dangerous_code`, `secrets_high_entropy`).
+    /// `terminal_control`, `dangerous_code`, `secrets_high_entropy`,
+    /// `sanitize`, `system_prompt_leak`, `redact_in_code`).
     pub fn from_config(cfg: &ResponseDlpConfig) -> Self {
         Self {
+            sanitize: cfg.sanitize,
+            leak: cfg.system_prompt_leak,
+            redact_in_code: cfg.redact_in_code,
             pii_mask: match cfg.pii_mask {
                 shield_config::PiiMaskMode::Partial => PiiMask::Partial,
                 shield_config::PiiMaskMode::Full => PiiMask::Full,
@@ -90,49 +100,110 @@ pub struct DlpFactory {
     factories: Vec<Box<dyn ResponseInspectorFactory>>,
 }
 
+/// A DLP part that is not running, and why (see [`DlpFactory::build`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DlpDegraded {
+    /// Config key of the part, e.g. `response_dlp.canary`.
+    pub part: &'static str,
+    pub reason: String,
+}
+
+/// Result of [`DlpFactory::build`].
+pub struct DlpBuild {
+    pub factory: DlpFactory,
+    /// Parts that are configured but not running.
+    pub degraded: Vec<DlpDegraded>,
+}
+
 impl DlpFactory {
     /// Builds the factory from the config ([`DlpOptions::from_config`]).
+    /// An unusable canary tokens file is an error (see [`DlpFactory::build`]).
     pub fn new(cfg: &ResponseDlpConfig) -> anyhow::Result<Self> {
         Self::with_options(cfg, &DlpOptions::from_config(cfg))
     }
 
+    /// Like [`DlpFactory::new`] with explicit options. Fails when a canary
+    /// tokens file is configured but unusable.
     pub fn with_options(cfg: &ResponseDlpConfig, opts: &DlpOptions) -> anyhow::Result<Self> {
+        Ok(Self::build(cfg, opts, true)?.factory)
+    }
+
+    /// Builds the factory and reports the parts that cannot run instead of
+    /// failing on them: a canary tokens file that cannot be read or holds
+    /// no token only disables the canary check (listed in
+    /// [`DlpBuild::degraded`]). With `canary_fail_closed` an unreadable
+    /// file is an error instead (`failure_policy: closed` with a canary
+    /// configured). Invalid settings (unknown PII kinds) are always errors.
+    pub fn build(
+        cfg: &ResponseDlpConfig,
+        opts: &DlpOptions,
+        canary_fail_closed: bool,
+    ) -> anyhow::Result<DlpBuild> {
         let mut factories: Vec<Box<dyn ResponseInspectorFactory>> = Vec::new();
+        let mut degraded = Vec::new();
         if !cfg.enabled {
-            return Ok(Self { factories });
+            return Ok(DlpBuild {
+                factory: Self { factories },
+                degraded,
+            });
         }
         let hb = cfg.holdback_chars;
+        let policy = CodePolicy {
+            redact_in_code: opts.redact_in_code,
+        };
 
         // Order: strip invisible/active content first so later detectors see clean text.
         if let Some(f) = smuggle::factory(opts.smuggle_tags, opts.smuggle_invisible, hb) {
-            factories.push(Box::new(f));
+            factories.push(Box::new(f.with_code_policy(policy)));
         }
-        factories.push(Box::new(ctrl::factory(opts.ctrl_raw, opts.ctrl_text, hb)));
+        factories.push(Box::new(
+            ctrl::factory(opts.ctrl_raw, opts.ctrl_text, hb).with_code_policy(policy),
+        ));
         if let Some(a) = opts.sanitize {
-            factories.push(Box::new(sanitize::factory(a, hb)));
+            factories.push(Box::new(sanitize::factory(a, hb).with_code_policy(policy)));
         }
         if let Some(f) = code::factory(opts.code, hb) {
-            factories.push(Box::new(f));
+            factories.push(Box::new(f.with_code_policy(policy)));
         }
         if let Some(c) = &cfg.canary {
-            let set = Arc::new(CanarySet::from_file(&c.tokens_file)?);
-            if !set.is_empty() {
-                factories.push(Box::new(canary::factory(set, c.action, hb)));
+            match CanarySet::from_file(&c.tokens_file) {
+                Ok(set) if set.is_empty() => degraded.push(DlpDegraded {
+                    part: "response_dlp.canary",
+                    reason: format!(
+                        "canary tokens file {} holds no token; the canary check is off",
+                        c.tokens_file.display()
+                    ),
+                }),
+                Ok(set) => factories.push(Box::new(
+                    canary::factory(Arc::new(set), c.action, hb).with_code_policy(policy),
+                )),
+                Err(e) if canary_fail_closed => return Err(e),
+                Err(e) => degraded.push(DlpDegraded {
+                    part: "response_dlp.canary",
+                    reason: format!("{e:#}; the canary check is off until the file is fixed"),
+                }),
             }
         }
         if let Some(a) = opts.leak {
-            factories.push(Box::new(leak::factory(opts.leak_min_chars, a, hb)));
+            factories.push(Box::new(
+                leak::factory(opts.leak_min_chars, a, hb).with_code_policy(policy),
+            ));
         }
         if let Some(m) = &cfg.markdown_exfil {
             let allow = Arc::new(Allowlist::new(&m.url_allowlist));
-            factories.push(Box::new(exfil::factory(allow, m.action, hb)));
+            let actions = ExfilActions {
+                data: m.action,
+                links: m.links,
+                no_data: m.autoload_without_data,
+            };
+            factories.push(Box::new(
+                exfil::factory_with(allow, actions, hb).with_code_policy(policy),
+            ));
         }
         if let Some(a) = cfg.secrets {
-            factories.push(Box::new(secrets::factory_with(
-                a,
-                hb,
-                opts.secrets_high_entropy,
-            )));
+            factories.push(Box::new(
+                secrets::factory_with(a, hb, opts.secrets_high_entropy).with_code_policy(policy),
+            ));
         }
         let mut actions: HashMap<Kind, DlpAction> = HashMap::new();
         for (k, a) in &cfg.pii {
@@ -141,9 +212,12 @@ impl DlpFactory {
             actions.insert(kind, *a);
         }
         if let Some(f) = pii::factory_with(actions, hb, opts.pii_bulk_threshold, opts.pii_mask) {
-            factories.push(Box::new(f));
+            factories.push(Box::new(f.with_code_policy(policy)));
         }
-        Ok(Self { factories })
+        Ok(DlpBuild {
+            factory: Self { factories },
+            degraded,
+        })
     }
 
     pub fn is_empty(&self) -> bool {

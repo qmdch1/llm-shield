@@ -279,13 +279,18 @@ pub(crate) fn check(
             format!("{} tools > {}", funcs.len(), cfg.max_tools_declared),
         ));
     }
+    // Agent loop depth (D55): alert by default (`max_tool_rounds_action`),
+    // a long session is normal work and only grows.
     let rounds = tool_rounds(body);
     if rounds > cfg.max_tool_rounds as usize {
-        out.block.push(finding(
-            "tool_max_rounds",
-            Category::ResourceAbuse,
-            format!("{rounds} tool rounds > {}", cfg.max_tool_rounds),
-        ));
+        out.push(
+            cfg.max_tool_rounds_action,
+            finding(
+                "tool_max_rounds",
+                Category::ResourceAbuse,
+                format!("{rounds} tool rounds > {}", cfg.max_tool_rounds),
+            ),
+        );
     }
 
     // Names (D90).
@@ -537,6 +542,7 @@ mod tests {
         let cfg = ToolGuardConfig {
             max_tools_declared: 1,
             max_tool_rounds: 1,
+            max_tool_rounds_action: GuardAction::Block,
             ..Default::default()
         };
         let pins = DefinitionPins::default();
@@ -555,6 +561,16 @@ mod tests {
             rules(&check(&cfg, &b, "p", &pins).block),
             ["tool_max_rounds"]
         );
+        // default: alert only, and only past 500 rounds
+        let alert = ToolGuardConfig {
+            max_tool_rounds: 1,
+            ..Default::default()
+        };
+        let r = check(&alert, &b, "p", &pins);
+        assert!(r.block.is_empty());
+        assert_eq!(rules(&r.alert), ["tool_max_rounds"]);
+        let r = check(&ToolGuardConfig::default(), &b, "p", &pins);
+        assert!(r.block.is_empty() && r.alert.is_empty());
     }
 
     #[test]

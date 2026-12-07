@@ -1630,15 +1630,44 @@ pub struct ResponseDlpConfig {
     /// Default: `{rrn: redact, card: block}`; `{}` turns PII checks off.
     #[serde(default = "d_pii")]
     pub pii: BTreeMap<String, DlpAction>,
-    /// Default `block`; `null` turns secret checks off.
+    /// Default `block`; `null` turns secret checks off. Provider-format
+    /// credentials (AWS, GitHub, Slack, OpenAI, private keys, ...) and
+    /// literal passwords in URLs; keyword guesses (`password = "..."`)
+    /// need a literal value, and documentation examples / placeholders /
+    /// local development credentials are ignored.
     #[serde(default = "d_secrets")]
     pub secrets: Option<DlpAction>,
     /// Needs a tokens file, so there is no default.
     #[serde(default)]
     pub canary: Option<CanaryConfig>,
-    /// Default `{action: block, url_allowlist: []}`; `null` turns it off.
+    /// Default `{action: block, links: alert, autoload_without_data:
+    /// alert, url_allowlist: []}`; `null` turns it off.
     #[serde(default = "d_markdown_exfil")]
     pub markdown_exfil: Option<MarkdownExfilConfig>,
+    /// `<script>` elements, `on*=` handler attributes and `javascript:`
+    /// URLs (docs/05 D62). Default `alert`: rewriting HTML only helps a
+    /// client that renders raw HTML from model output; chat UIs that
+    /// escape it, API clients and coding agents (which write it to files)
+    /// do not, and stripping `onClick=` breaks their code. Use `redact` for
+    /// a client that renders raw HTML. `null` turns it off.
+    #[serde(default = "d_dlp_alert")]
+    pub sanitize: Option<DlpAction>,
+    /// Long verbatim overlap (48+ chars) between the output and the
+    /// request's system prompt. Default `alert`: RAG answers legitimately
+    /// quote documents placed in the system prompt. `null` turns it off.
+    #[serde(default = "d_dlp_alert")]
+    pub system_prompt_leak: Option<DlpAction>,
+    /// What a `redact` action does when the match is inside code: a
+    /// fenced code block, an inline code span or tool-call arguments.
+    /// `alert` (default) keeps the code byte for byte and reports it,
+    /// `block` stops the response instead of handing a corrupted file to
+    /// an agent, `redact` rewrites anyway (0.1.0 behaviour). Canary
+    /// tokens, provider-format credentials, terminal control, invisible
+    /// characters and `dangerous_code` keep their own action;
+    /// `markdown_exfil` and `sanitize` matches in tool-call arguments are
+    /// only reported (never rendered there).
+    #[serde(default = "d_redact_in_code")]
+    pub redact_in_code: DlpAction,
     /// How much of a redacted PII value is kept: `partial` (default,
     /// e.g. `900101-1******`, last four card digits) or `full` (every
     /// digit and the whole e-mail local part masked).
@@ -1782,8 +1811,21 @@ impl Default for ResponseDlpConfig {
             terminal_control: TerminalControlConfig::default(),
             dangerous_code: DangerousCodeConfig::default(),
             secrets_high_entropy: None,
+            sanitize: d_dlp_alert(),
+            system_prompt_leak: d_dlp_alert(),
+            redact_in_code: d_redact_in_code(),
         }
     }
+}
+
+fn d_dlp_alert() -> Option<DlpAction> {
+    Some(DlpAction::Alert)
+}
+fn d_redact_in_code() -> DlpAction {
+    DlpAction::Alert
+}
+fn d_alert_action() -> DlpAction {
+    DlpAction::Alert
 }
 
 fn d_pii() -> BTreeMap<String, DlpAction> {
@@ -1796,10 +1838,7 @@ fn d_secrets() -> Option<DlpAction> {
     Some(DlpAction::Block)
 }
 fn d_markdown_exfil() -> Option<MarkdownExfilConfig> {
-    Some(MarkdownExfilConfig {
-        action: DlpAction::Block,
-        url_allowlist: Vec::new(),
-    })
+    Some(MarkdownExfilConfig::default())
 }
 
 fn d_holdback() -> usize {
@@ -1823,13 +1862,41 @@ fn d_critical() -> Severity {
     Severity::Critical
 }
 
+/// `response_dlp.markdown_exfil` (docs/05 D61): rendered output that
+/// sends data to a host outside `url_allowlist`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MarkdownExfilConfig {
+    /// Zero-click channels whose URL carries data: markdown images, HTML
+    /// `img`/`iframe`/`script`/..., CSS `url()`, reference definitions.
+    /// Default `block`.
     #[serde(default = "d_block")]
     pub action: DlpAction,
+    /// Clickable links (markdown, `<a href>`, autolinks) whose URL carries
+    /// data. Default `alert`: a link needs a click and shows its target,
+    /// and answers routinely link to search results, commits and videos
+    /// with ids in the URL. `block` restores the 0.1.0 behaviour.
+    #[serde(default = "d_alert_action")]
+    pub links: DlpAction,
+    /// Auto-loaded resources on such a host whose URL carries no data
+    /// (README badges, fonts, CDN scripts, images): at most a tracking
+    /// pixel. Default `alert`; `block` restores the 0.1.0 fail-closed
+    /// behaviour (then list the hosts you render in `url_allowlist`).
+    #[serde(default = "d_alert_action")]
+    pub autoload_without_data: DlpAction,
     #[serde(default)]
     pub url_allowlist: Vec<String>,
+}
+
+impl Default for MarkdownExfilConfig {
+    fn default() -> Self {
+        Self {
+            action: DlpAction::Block,
+            links: DlpAction::Alert,
+            autoload_without_data: DlpAction::Alert,
+            url_allowlist: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

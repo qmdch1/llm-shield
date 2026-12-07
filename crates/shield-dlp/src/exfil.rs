@@ -12,6 +12,15 @@
 //! non-allow-listed host are treated as auto-loading, because any `![a][ref]`
 //! can pull them in. Non-allow-listed links whose path segments or subdomain
 //! labels look like encoded data are flagged as carrying data.
+//!
+//! Actions ([`ExfilActions`]): auto-loads that carry data (the zero-click
+//! channel) use `data` (`markdown_exfil.action`, default block); auto-loads
+//! without data (badges, fonts, CDN scripts) `no_data` and clickable links
+//! carrying data `links` (both default alert). A query string carries data
+//! when a key or value looks encoded (see [`query_dataish`]); options such
+//! as `?branch=main` or `?family=Inter` do not. In tool-call arguments
+//! nothing is rendered, so every match there is only reported
+//! ([`CodeRule::Rendered`]).
 
 use std::sync::{Arc, OnceLock};
 
@@ -19,7 +28,7 @@ use regex::Regex;
 use shield_config::DlpAction;
 use shield_core::{Category, Finding, InspectCtx, Method};
 
-use crate::engine::{Act, Hit, Scan, ScanFactory, Scanner};
+use crate::engine::{Act, CodeRule, Hit, Scan, ScanFactory, Scanner};
 use crate::util::{drive_regex, entropy};
 
 pub const DETECTOR: &str = "dlp.exfil";
@@ -134,6 +143,95 @@ fn token_dataish(t: &str) -> bool {
         }
     }
     runs >= 2 && letters >= 3
+}
+
+/// A query value or key token that mixes letters and digits like a
+/// password (`hunter2`, `s3cr3t`), not like an option (`v2`, `48x48`).
+fn mixed_token(t: &str) -> bool {
+    let letters = t.chars().filter(|c| c.is_alphabetic()).count();
+    let digits = t.chars().filter(|c| c.is_ascii_digit()).count();
+    t.chars().count() >= 6 && letters >= 2 && digits >= 1
+}
+
+/// `local@domain.tld` somewhere in `v`.
+fn has_email(v: &str) -> bool {
+    v.match_indices('@').any(|(i, _)| {
+        let local = v[..i]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric());
+        let domain = v[i + 1..]
+            .split(|c: char| !(c.is_alphanumeric() || c == '.' || c == '-'))
+            .next()
+            .unwrap_or("");
+        local
+            && domain.contains('.')
+            && domain
+                .rsplit('.')
+                .next()
+                .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_alphabetic()))
+    })
+}
+
+/// One decoded query key or value that looks like data.
+fn value_dataish(v: &str) -> bool {
+    if v.chars().count() >= 24 || v.contains("://") || has_email(v) {
+        return true;
+    }
+    if v.split_whitespace().count() >= 3 {
+        return true;
+    }
+    let digits = v.chars().filter(|c| c.is_ascii_digit()).count();
+    if digits >= 8 {
+        // phone / card / ID numbers
+        return true;
+    }
+    v.split(|c: char| !c.is_alphanumeric())
+        .any(|t| token_dataish(t) || mixed_token(t))
+}
+
+/// Percent-decodes (and reads `+` as a blank) for [`query_dataish`].
+fn decode_query_part(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => {
+                let hex = |c: u8| (c as char).to_digit(16);
+                match (hex(b[i + 1]), hex(b[i + 2])) {
+                    (Some(h), Some(l)) => {
+                        out.push((h * 16 + l) as u8);
+                        i += 3;
+                        continue;
+                    }
+                    _ => out.push(b'%'),
+                }
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A query string that carries data rather than options: a long query,
+/// many parameters, or any key / value that is long, has 3+ words, an
+/// e-mail / URL, 8+ digits, an encoded-looking or password-like token.
+/// `?branch=main`, `?family=Inter:wght@400;700`, `?s=200&v=4` do not.
+pub fn query_dataish(q: &str) -> bool {
+    if q.len() > 128 {
+        return true;
+    }
+    let pairs: Vec<&str> = q.split(['&', ';']).filter(|p| !p.is_empty()).collect();
+    if pairs.len() > 8 {
+        return true;
+    }
+    pairs.iter().any(|p| {
+        let (k, v) = p.split_once('=').unwrap_or((p, ""));
+        value_dataish(&decode_query_part(k)) || value_dataish(&decode_query_part(v))
+    })
 }
 
 fn segment_dataish(seg: &str) -> bool {
@@ -257,7 +355,7 @@ pub fn classify(raw: &str) -> Target {
     let long_segment = path.split('/').any(|s| s.len() >= 24 || segment_dataish(s));
     let long_label = host.split('.').any(|l| l.len() >= 30) || subdomain_dataish(&host);
     let payload = userinfo
-        || !query.is_empty()
+        || query_dataish(query)
         || frag.len() >= 8
         || long_segment
         || path.len() >= 120
@@ -286,43 +384,84 @@ enum Mode {
     Link,
 }
 
+/// Actions of the exfiltration scanner per channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExfilActions {
+    /// Auto-load (image, CSS, iframe, reference definition) whose URL
+    /// carries data, or that uses a non-network scheme.
+    pub data: DlpAction,
+    /// Clickable link whose URL carries data.
+    pub links: DlpAction,
+    /// Auto-load of a non-allow-listed host without data.
+    pub no_data: DlpAction,
+}
+
+impl ExfilActions {
+    /// The same action for every channel (0.1.0 behaviour).
+    pub fn all(action: DlpAction) -> Self {
+        Self {
+            data: action,
+            links: action,
+            no_data: action,
+        }
+    }
+}
+
+fn severity(a: DlpAction) -> u8 {
+    match a {
+        DlpAction::Alert => 0,
+        DlpAction::Redact => 1,
+        DlpAction::Block => 2,
+    }
+}
+
 pub struct ExfilScanner {
     allow: Arc<Allowlist>,
-    action: DlpAction,
+    actions: ExfilActions,
 }
 
 impl ExfilScanner {
-    fn act(&self, replacement: &str) -> Act {
-        match self.action {
-            DlpAction::Redact => Act::Replace(replacement.to_string()),
-            DlpAction::Block => Act::Block,
-            DlpAction::Alert => Act::Alert,
-        }
-    }
-
-    /// Returns a short reason when the URL must be flagged.
-    fn judge(&self, url: &str, mode: Mode) -> Option<String> {
+    /// Returns a short reason and the action when the URL must be flagged.
+    fn judge(&self, url: &str, mode: Mode) -> Option<(String, DlpAction)> {
+        let a = self.actions;
         match (classify(url), mode) {
             (Target::External { host, .. }, _) if self.allow.allows(&host) => None,
-            (Target::External { host, payload }, Mode::AutoLoad | Mode::RefDef) => Some(format!(
-                "auto-load of external host {host}{}",
-                if payload { " with data" } else { "" }
-            )),
+            (Target::External { host, payload }, Mode::AutoLoad | Mode::RefDef) => {
+                Some(if payload {
+                    (
+                        format!("auto-load of external host {host} with data"),
+                        a.data,
+                    )
+                } else {
+                    (format!("auto-load of external host {host}"), a.no_data)
+                })
+            }
             (
                 Target::External {
                     host,
                     payload: true,
                 },
                 Mode::Link,
-            ) => Some(format!("link to external host {host} carrying data")),
-            (Target::Other, Mode::AutoLoad) => {
-                Some("auto-load of a non-relative, non-network URL".to_string())
-            }
+            ) => Some((
+                format!("link to external host {host} carrying data"),
+                a.links,
+            )),
+            (Target::Other, Mode::AutoLoad) => Some((
+                "auto-load of a non-relative, non-network URL".to_string(),
+                a.data,
+            )),
             _ => None,
         }
     }
 
-    fn hit(&self, rule: &'static str, s: usize, e: usize, reason: &str, repl: &str) -> Hit {
+    fn hit(
+        &self,
+        rule: &'static str,
+        s: usize,
+        e: usize,
+        (reason, action): &(String, DlpAction),
+        repl: &str,
+    ) -> Hit {
         let f = Finding::new(
             DETECTOR,
             rule,
@@ -331,7 +470,12 @@ impl ExfilScanner {
             1.0,
         )
         .with_evidence(reason);
-        Hit::new(s, e, 70, self.act(repl), f)
+        let act = match action {
+            DlpAction::Redact => Act::Replace(repl.to_string()),
+            DlpAction::Block => Act::Block,
+            DlpAction::Alert => Act::Alert,
+        };
+        Hit::new(s, e, 70, act, f).with_code(CodeRule::Rendered)
     }
 
     fn scan_tag(
@@ -348,8 +492,8 @@ impl ExfilScanner {
             // `<https://host/...>` autolink
             if inner == "http" || inner == "https" {
                 let url = format!("{name}{attrs}");
-                if let Some(reason) = self.judge(&url, Mode::Link) {
-                    out.push(self.hit(RULE_HTML_LINK, tag_start, tag_end, &reason, ""));
+                if let Some(j) = self.judge(&url, Mode::Link) {
+                    out.push(self.hit(RULE_HTML_LINK, tag_start, tag_end, &j, ""));
                 }
             }
             return;
@@ -394,12 +538,21 @@ impl ExfilScanner {
         for c in r.style_url.captures_iter(attrs) {
             urls.push((c[1].to_string(), true));
         }
+        // the most severe URL of the tag decides
+        let mut worst: Option<(String, DlpAction)> = None;
         for (u, autoload) in urls {
             let mode = if autoload { Mode::AutoLoad } else { Mode::Link };
-            if let Some(reason) = self.judge(&u, mode) {
-                out.push(self.hit(rule, tag_start, tag_end, &format!("<{lname}> {reason}"), ""));
-                return;
+            if let Some((reason, a)) = self.judge(&u, mode) {
+                if worst
+                    .as_ref()
+                    .is_none_or(|(_, w)| severity(a) > severity(*w))
+                {
+                    worst = Some((format!("<{lname}> {reason}"), a));
+                }
             }
+        }
+        if let Some(j) = worst {
+            out.push(self.hit(rule, tag_start, tag_end, &j, ""));
         }
     }
 }
@@ -683,7 +836,7 @@ impl Scanner for ExfilScanner {
             let open = open_bracket_for(buf, p);
             let image = open.is_some_and(|o| buf[..o].ends_with('!'));
             let mode = if image { Mode::AutoLoad } else { Mode::Link };
-            let Some(reason) = self.judge(&buf[us..ue], mode) else {
+            let Some(judged) = self.judge(&buf[us..ue], mode) else {
                 continue;
             };
             let start = match open {
@@ -703,7 +856,7 @@ impl Scanner for ExfilScanner {
                 };
                 (RULE_MD_LINK, keep.to_string())
             };
-            hits.push(self.hit(rule, start, end, &reason, &repl));
+            hits.push(self.hit(rule, start, end, &judged, &repl));
         }
 
         // reference definitions (start of line only): every definition for a
@@ -718,10 +871,10 @@ impl Scanner for ExfilScanner {
                 if !line_start_indent(buf, m.start()) {
                     return None;
                 }
-                let reason = self.judge(c.get(1)?.as_str(), Mode::RefDef)?;
+                let judged = self.judge(c.get(1)?.as_str(), Mode::RefDef)?;
                 Some((
                     m.end(),
-                    self.hit(RULE_REF_LINK, m.start(), m.end(), &reason, ""),
+                    self.hit(RULE_REF_LINK, m.start(), m.end(), &judged, ""),
                 ))
             },
             &mut found,
@@ -765,8 +918,8 @@ impl Scanner for ExfilScanner {
                     } else {
                         Mode::Link
                     };
-                    let reason = self.judge(c.get(1)?.as_str(), mode)?;
-                    Some((m.end(), self.hit(rule, m.start(), m.end(), &reason, "")))
+                    let judged = self.judge(c.get(1)?.as_str(), mode)?;
+                    Some((m.end(), self.hit(rule, m.start(), m.end(), &judged, "")))
                 },
                 &mut found,
             );
@@ -783,13 +936,11 @@ impl Scanner for ExfilScanner {
                 .find(|&k| rest.is_char_boundary(k))
                 .unwrap_or(0);
             if rest.len() > URL_CAP + 4 && !rest[..window].contains(')') {
-                hits.push(self.hit(
-                    RULE_OVERSIZED,
-                    p,
-                    p + 2,
-                    "markdown URL longer than the inspection window",
-                    "] (",
-                ));
+                let why = (
+                    "markdown URL longer than the inspection window".to_string(),
+                    self.actions.data,
+                );
+                hits.push(self.hit(RULE_OVERSIZED, p, p + 2, &why, "] ("));
             }
             pos = p + 2;
         }
@@ -799,15 +950,24 @@ impl Scanner for ExfilScanner {
     }
 }
 
+/// One action for every channel (see [`factory_with`]).
 pub fn factory(
     allow: Arc<Allowlist>,
     action: DlpAction,
     holdback: usize,
 ) -> ScanFactory<impl Fn(&InspectCtx) -> Option<Box<dyn Scanner>> + Send + Sync> {
+    factory_with(allow, ExfilActions::all(action), holdback)
+}
+
+pub fn factory_with(
+    allow: Arc<Allowlist>,
+    actions: ExfilActions,
+    holdback: usize,
+) -> ScanFactory<impl Fn(&InspectCtx) -> Option<Box<dyn Scanner>> + Send + Sync> {
     ScanFactory::new("dlp.exfil", holdback, move |_| {
         Some(Box::new(ExfilScanner {
             allow: allow.clone(),
-            action,
+            actions,
         }))
     })
 }
@@ -873,7 +1033,12 @@ mod tests {
         assert_eq!(classify("mailto:a@b.c"), Target::Other);
         assert_eq!(classify("java\tscript:alert(1)"), Target::Other);
         assert_eq!(classify("https://"), Target::Other);
-        assert!(parse_url("https://a.example/?d=1").unwrap().payload);
+        assert!(
+            parse_url("https://a.example/?d=c2VjcmV0LWRhdGEtaGVyZQ")
+                .unwrap()
+                .payload
+        );
+        assert!(!parse_url("https://a.example/?d=1").unwrap().payload);
         assert!(!parse_url("https://a.example/").unwrap().payload);
     }
 
