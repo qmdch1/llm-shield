@@ -248,6 +248,11 @@ pub struct ActiveBlockRow {
     pub strike_count: i64,
     pub last_event_id: Option<String>,
     pub created_at: String,
+    /// May be dropped in the kernel (`auto_block.kernel_drop`, see
+    /// [`BlockOp::Apply::kernel_drop`]); `None` for rows written before
+    /// schema v3 (unknown). Not part of the admin API output.
+    #[serde(skip)]
+    pub kernel_drop: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -280,6 +285,13 @@ pub enum BlockOp {
         actor: String,
         note: Option<String>,
         at: UtcDateTime,
+        /// The block qualifies for kernel drop (`auto_block.kernel_drop`):
+        /// a manual IP block, or an automatic all-scope IP block from
+        /// attack evidence whose client address was the TCP peer. Stored in
+        /// `active_blocks.kernel_drop` only (not in the chained
+        /// `block_history` row), so a restart re-adds the block to the nft
+        /// sets.
+        kernel_drop: bool,
     },
     /// `released` or `expired`.
     Remove {

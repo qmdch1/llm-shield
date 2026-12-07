@@ -245,6 +245,7 @@ async fn queries_blocks_and_request_log() {
         actor: "auto".into(),
         note: None,
         at: e.clock.now(),
+        kernel_drop: false,
     })
     .unwrap();
     sink.log_request(RequestLogEntry {

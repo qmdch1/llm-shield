@@ -254,6 +254,7 @@ fn block_from_row(r: &AnyRow) -> Result<ActiveBlockRow, sqlx::Error> {
         strike_count: i(r, "strike_count")?,
         last_event_id: os(r, "last_event_id")?,
         created_at: fmt_ms(i(r, "created_at")?),
+        kernel_drop: oi(r, "kernel_drop")?.map(|v| v != 0),
     })
 }
 
@@ -611,8 +612,8 @@ impl HistoryStore {
 
     pub async fn active_blocks(&self) -> Result<Vec<ActiveBlockRow>, HistoryError> {
         Ok(sqlx::query(
-            "SELECT target, level, until, until_ms, strike_count, last_event_id, created_at \
-             FROM active_blocks ORDER BY created_at DESC, target",
+            "SELECT target, level, until, until_ms, strike_count, last_event_id, created_at, \
+             kernel_drop FROM active_blocks ORDER BY created_at DESC, target",
         )
         .fetch_all(&self.inner.pool)
         .await?
@@ -697,6 +698,7 @@ impl HistoryStore {
                 actor,
                 note,
                 at,
+                kernel_drop,
             } => {
                 let until_s = until.map(fmt_ts);
                 let until_ms = until.map(to_ms);
@@ -717,11 +719,14 @@ impl HistoryStore {
                     },
                 )
                 .await?;
+                // `kernel_drop` lives in the (unchained) current-state row
+                // only; the chained `block_history` row above is unchanged.
                 sqlx::query(
-                    "INSERT INTO active_blocks (target, level, until, until_ms, strike_count, last_event_id, created_at) \
-                     VALUES ($1, $2, $3, $4, $5, NULL, $6) \
+                    "INSERT INTO active_blocks (target, level, until, until_ms, strike_count, last_event_id, created_at, kernel_drop) \
+                     VALUES ($1, $2, $3, $4, $5, NULL, $6, $7) \
                      ON CONFLICT (target) DO UPDATE SET level = excluded.level, until = excluded.until, \
-                     until_ms = excluded.until_ms, strike_count = excluded.strike_count",
+                     until_ms = excluded.until_ms, strike_count = excluded.strike_count, \
+                     kernel_drop = excluded.kernel_drop",
                 )
                 .bind(target.clone())
                 .bind(*level as i64)
@@ -729,6 +734,7 @@ impl HistoryStore {
                 .bind(until_ms)
                 .bind(*strike_count as i64)
                 .bind(to_ms(*at))
+                .bind(i64::from(*kernel_drop))
                 .execute(&mut *conn)
                 .await?;
             }

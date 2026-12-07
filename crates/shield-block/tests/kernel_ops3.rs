@@ -340,10 +340,13 @@ async fn periodic_resync_restores_the_sets() {
     );
 }
 
-/// Automatic IP blocks are restored without kernel drop (their evidence is
-/// not persisted); manual ones keep it, also when older than the window.
+/// Kernel eligibility is persisted with the block: after a restart the
+/// qualifying automatic IP block (direct attack) is dropped in the kernel
+/// again, next to the manual one (also when older than the window); the
+/// automatic blocks that never qualified (address from X-Forwarded-For,
+/// probe-only, unauthenticated-IP) stay out.
 #[tokio::test]
-async fn restored_automatic_ip_blocks_stay_out_of_the_kernel() {
+async fn restored_ip_blocks_keep_their_kernel_eligibility() {
     let dir = tempfile::tempdir().unwrap();
     let hcfg = HistoryConfig {
         url: format!("sqlite://{}", dir.path().join("h.db").display()),
@@ -376,7 +379,26 @@ async fn restored_automatic_ip_blocks_stay_out_of_the_kernel() {
         b.record_violation(&viol(src("192.0.2.21", Some("k")), attack()))
             .await
             .unwrap();
+        b.record_violation(&viol(
+            forwarded("10.0.9.7", "192.0.2.22", Some("k")),
+            attack(),
+        ))
+        .await
+        .unwrap();
+        b.record_violation(&viol(src("192.0.2.23", Some("k")), probe()))
+            .await
+            .unwrap();
+        b.record_violation(&viol(src("192.0.2.24", None), attack()))
+            .await
+            .unwrap();
         sink.flush().await.unwrap();
+        let rows = sink.store().active_blocks().await.unwrap();
+        let kd = |t: &str| rows.iter().find(|r| r.target == t).unwrap().kernel_drop;
+        assert_eq!(kd("ip:192.0.2.20"), Some(true));
+        assert_eq!(kd("ip:192.0.2.21"), Some(true));
+        assert_eq!(kd("ip:192.0.2.22"), Some(false));
+        assert_eq!(kd("ip:192.0.2.23"), Some(false));
+        assert_eq!(kd("unauth-ip:192.0.2.24"), Some(false));
         handle.shutdown().await;
     }
     let (sink, handle) = shield_history::start_with(&hcfg, hopts()).await.unwrap();
@@ -392,15 +414,125 @@ async fn restored_automatic_ip_blocks_stay_out_of_the_kernel() {
     )
     .unwrap();
     let b = AutoBlock::with_options(&c, Some(sink.clone()), opts()).with_kernel_drop(kd);
-    assert_eq!(b.restore().await.unwrap(), 2);
+    assert_eq!(b.restore().await.unwrap(), 5);
     assert!(b.kernel_drop_resync());
     b.kernel_drop().unwrap().idle().await;
     assert_eq!(
         rec.calls(),
         vec![
             "flush set inet shield shield_block ; flush set inet shield shield_block6 ; \
-             add element inet shield shield_block { 192.0.2.20 }"
+             add element inet shield shield_block { 192.0.2.20 , 192.0.2.21 timeout 600s }"
         ]
     );
+    // A release after the restart removes the restored element again.
+    b.release(&Principal::Ip("192.0.2.21".parse().unwrap()), "admin", None)
+        .unwrap();
+    b.kernel_drop().unwrap().idle().await;
+    assert_eq!(
+        rec.calls().last().unwrap(),
+        "add element inet shield shield_block { 192.0.2.21 } ; \
+         delete element inet shield shield_block { 192.0.2.21 }"
+    );
     handle.shutdown().await;
+}
+
+/// Opens a history fixture of shield-history (an older schema without
+/// `active_blocks.kernel_drop`) in a temp dir.
+async fn open_fixture(
+    name: &str,
+    clock: &ManualClock,
+) -> (
+    tempfile::TempDir,
+    Arc<shield_history::HistorySink>,
+    shield_history::HistoryHandle,
+) {
+    let src_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../shield-history/tests/fixtures")
+        .join(name);
+    let dir = tempfile::tempdir().unwrap();
+    for f in ["h.db", "chain.key", "chain.key.checkpoint"] {
+        std::fs::copy(src_dir.join(f), dir.path().join(f)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path().join(f), std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+    }
+    let hcfg = HistoryConfig {
+        url: format!("sqlite://{}", dir.path().join("h.db").display()),
+        ..Default::default()
+    };
+    let (sink, handle) = shield_history::start_with(
+        &hcfg,
+        HistoryOptions {
+            retention_interval: None,
+            checkpoint_interval: None,
+            maintenance_interval: None,
+            chain_key_file: Some(dir.path().join("chain.key")),
+            clock: Arc::new(clock.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(sink.is_persistent(), "{:?}", sink.status());
+    (dir, sink, handle)
+}
+
+/// Rows written before the eligibility column existed (NULL) fall back to
+/// the block_history actor: the admin block `ip:10.9.9.9` of the pre-time
+/// fixture keeps kernel drop, the automatic indefinite `ip:10.9.9.9` of the
+/// v0.1.0 fixture does not (its evidence was never stored).
+#[tokio::test]
+async fn legacy_rows_fall_back_to_the_block_actor() {
+    for (fixture, expect) in [
+        (
+            "pre-time",
+            "flush set inet shield shield_block ; flush set inet shield shield_block6 ; \
+             add element inet shield shield_block { 10.9.9.9 }",
+        ),
+        (
+            "v0.1.0",
+            "flush set inet shield shield_block ; flush set inet shield shield_block6",
+        ),
+    ] {
+        let clock = ManualClock::fixed();
+        let (_dir, sink, handle) = open_fixture(fixture, &clock).await;
+        assert!(
+            sink.store()
+                .active_blocks()
+                .await
+                .unwrap()
+                .iter()
+                .all(|r| r.kernel_drop.is_none()),
+            "{fixture}"
+        );
+        let rec = Arc::new(Recorder::default());
+        let kd = KernelDrop::spawn(
+            &KernelDropConfig {
+                enabled: true,
+                after_level: 1,
+                ..Default::default()
+            },
+            rec.clone(),
+            KernelDropOptions::default(),
+        )
+        .unwrap();
+        let c: AutoBlockConfig = serde_yaml::from_str(BASE).unwrap();
+        let b = AutoBlock::with_options(
+            &c,
+            Some(sink.clone()),
+            AutoBlockOptions {
+                clock: Arc::new(clock.clone()),
+                ..Default::default()
+            },
+        )
+        .with_kernel_drop(kd);
+        assert!(b.restore().await.unwrap() >= 1, "{fixture}");
+        assert!(b.kernel_drop_resync());
+        b.kernel_drop().unwrap().idle().await;
+        assert_eq!(rec.calls(), vec![expect.to_string()], "{fixture}");
+        handle.shutdown().await;
+    }
 }

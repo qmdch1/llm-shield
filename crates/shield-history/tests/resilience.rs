@@ -291,6 +291,7 @@ async fn assert_degraded_but_working(sink: &HistorySink, clock: &ManualClock) {
         actor: "auto".into(),
         note: None,
         at: clock.now(),
+        kernel_drop: false,
     })
     .unwrap();
     sink.flush().await.unwrap();
@@ -494,6 +495,7 @@ async fn publish_never_blocks_and_block_changes_survive_an_event_flood() {
         actor: "auto".into(),
         note: None,
         at: e.clock.now(),
+        kernel_drop: false,
     };
     sink.record_block(block("key:flood")).unwrap();
     let t = Instant::now();
@@ -985,15 +987,95 @@ async fn v010_database_key_and_checkpoint_still_load() {
         sink.store().target_secret(&t[0]).unwrap().as_deref(),
         Some("old-secret")
     );
-    assert_eq!(sink.store().active_blocks().await.unwrap().len(), 2);
+    // Schema v3 (kernel_drop column) was applied on top of v2; the v0.1.0
+    // rows have no eligibility stored (NULL = unknown).
+    let versions: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM schema_version ORDER BY version")
+            .fetch_all(sink.store().pool())
+            .await
+            .unwrap();
+    assert_eq!(versions, vec![1, 2, 3]);
+    let old_blocks = sink.store().active_blocks().await.unwrap();
+    assert_eq!(old_blocks.len(), 2);
+    assert!(
+        old_blocks.iter().all(|b| b.kernel_drop.is_none()),
+        "{old_blocks:?}"
+    );
+    let old_history = sink.store().block_history(None, None, None).await.unwrap();
     // New rows continue the old chains.
     publish_n(&sink, 100, 3, &e.clock).await;
     sink.store()
         .log_admin_access("ops", "/admin/after-upgrade", None, Some(200))
         .await
         .unwrap();
+    // Eligibility is stored with new blocks, and re-applying an old target
+    // fills it in; the chained block_history rows of v0.1.0 stay as they were.
+    for (target, kernel_drop) in [("ip:10.9.9.9", true), ("ip:192.0.2.5", false)] {
+        sink.record_block(BlockOp::Apply {
+            target: target.into(),
+            action: "extended",
+            level: 3,
+            until: None,
+            strike_count: 4,
+            request_id: None,
+            actor: "auto".into(),
+            note: None,
+            at: e.clock.now(),
+            kernel_drop,
+        })
+        .unwrap();
+    }
+    sink.flush().await.unwrap();
+    let blocks = sink.store().active_blocks().await.unwrap();
+    let kd = |t: &str| blocks.iter().find(|b| b.target == t).unwrap().kernel_drop;
+    assert_eq!(kd("ip:10.9.9.9"), Some(true));
+    assert_eq!(kd("ip:192.0.2.5"), Some(false));
+    assert_eq!(kd("key:old"), None);
+    let history = sink.store().block_history(None, None, None).await.unwrap();
+    assert_eq!(history.items.len(), old_history.items.len() + 2);
+    for old in &old_history.items {
+        let now = history.items.iter().find(|h| h.id == old.id).unwrap();
+        assert_eq!(
+            (&now.target, &now.action, now.level, now.ts_ms),
+            (&old.target, &old.action, old.level, old.ts_ms)
+        );
+    }
     let cp = sink.checkpoint().await.unwrap();
     assert!(cp.head("events").unwrap().seq > old_cp.head("events").unwrap().seq);
     assert!(sink.store().verify_chain().await.unwrap().ok);
+    let full = sink.verify_full(None).await.unwrap();
+    assert!(full.ok, "{full:?}");
+    handle.shutdown().await;
+}
+
+/// The memory fallback (history degraded at start-up) runs the same
+/// migrations: block eligibility round-trips there too.
+#[tokio::test]
+async fn kernel_drop_flag_round_trips_in_memory_fallback() {
+    let e = env();
+    // Not a SQLite file: history degrades to the in-memory store.
+    std::fs::write(e.dir.path().join("h.db"), vec![0x5au8; 8192]).unwrap();
+    let (sink, handle) = e.start().await;
+    assert!(!sink.is_persistent(), "{:?}", sink.status());
+    for (target, kernel_drop) in [("ip:192.0.2.7", true), ("unauth-ip:192.0.2.8", false)] {
+        sink.record_block(BlockOp::Apply {
+            target: target.into(),
+            action: "blocked",
+            level: 3,
+            until: None,
+            strike_count: 3,
+            request_id: None,
+            actor: "auto".into(),
+            note: None,
+            at: e.clock.now(),
+            kernel_drop,
+        })
+        .unwrap();
+    }
+    sink.flush().await.unwrap();
+    let blocks = sink.store().active_blocks().await.unwrap();
+    let kd = |t: &str| blocks.iter().find(|b| b.target == t).unwrap().kernel_drop;
+    assert_eq!(kd("ip:192.0.2.7"), Some(true));
+    assert_eq!(kd("unauth-ip:192.0.2.8"), Some(false));
     handle.shutdown().await;
 }

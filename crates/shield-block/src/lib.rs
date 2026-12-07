@@ -378,7 +378,8 @@ struct ActiveBlock {
     suppressed: u64,
     /// May be dropped in the kernel (see the crate docs): a manual IP
     /// block, or an automatic all-scope IP block from attack evidence
-    /// whose client address was the TCP peer.
+    /// whose client address was the TCP peer. Persisted with the block
+    /// (`active_blocks.kernel_drop`), so [`AutoBlock::restore`] keeps it.
     kernel: bool,
 }
 
@@ -827,9 +828,15 @@ impl AutoBlock {
     /// always, then unauthenticated-IP and key-from-IP blocks by severity
     /// (indefinite, higher level, later expiry, newer first); the rest are
     /// deleted (`evicted`). A `released` / `forgiven` row resets the
-    /// escalation history before it. Automatic IP blocks come back without
-    /// kernel drop (their evidence is not persisted); manual IP blocks keep
-    /// it.
+    /// escalation history before it.
+    ///
+    /// Kernel drop: each row stores whether its block qualified
+    /// (`active_blocks.kernel_drop`, see [`ActiveBlock::kernel`]), so
+    /// qualifying automatic and manual IP blocks are dropped in the kernel
+    /// again after [`Self::kernel_drop_resync`]. Rows written before that
+    /// column existed (NULL) fall back to the `block_history` actor: manual
+    /// IP blocks keep kernel drop, automatic ones do not (their evidence was
+    /// not persisted).
     pub async fn restore(&self) -> Result<usize, HistoryError> {
         let Some(h) = &self.history else { return Ok(0) };
         let store = h.store();
@@ -862,17 +869,18 @@ impl AutoBlock {
                 until,
                 strike_count: r.strike_count.max(0) as u32,
                 suppressed: 0,
-                kernel: false,
+                kernel: r.kernel_drop.unwrap_or(false),
             };
             match key {
-                Key::P(_) => hard.push((key, b, r.target)),
+                Key::P(_) => hard.push((key, b, r.target, r.kernel_drop.is_none())),
                 _ => soft.push((key, b, r.created_at)),
             }
         }
-        // Manual IP blocks older than the window: look their actor up.
+        // Legacy rows (no stored eligibility): a manual IP block keeps
+        // kernel drop. Blocks older than the window: look their actor up.
         let mut lookups = 0usize;
-        for (key, b, target) in &mut hard {
-            if !matches!(key, Key::P(Principal::Ip(_))) {
+        for (key, b, target, legacy) in &mut hard {
+            if !*legacy || !matches!(key, Key::P(Principal::Ip(_))) {
                 continue;
             }
             let manual = match actor.get(target.as_str()) {
@@ -906,7 +914,7 @@ impl AutoBlock {
 
         let mut st = self.lock();
         let mut n = 0;
-        for (key, b, _) in hard {
+        for (key, b, ..) in hard {
             st.active.insert(key, b);
             n += 1;
         }
@@ -1218,6 +1226,7 @@ impl AutoBlock {
                 actor: "auto".into(),
                 note,
                 at: now,
+                kernel_drop: kernel,
             };
             if let Err(e) = h.record_block(op) {
                 tracing::error!(error = %e, "failed to queue block persistence");
@@ -1489,6 +1498,7 @@ impl AutoBlock {
                 actor: actor.to_string(),
                 note,
                 at: now,
+                kernel_drop: true,
             }) {
                 tracing::error!(error = %e, "failed to queue manual block");
             }

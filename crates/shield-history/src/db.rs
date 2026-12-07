@@ -12,6 +12,10 @@ use crate::HistoryError;
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../migrations/0001_init.sql")),
     (2, include_str!("../migrations/0002_hmac_chain.sql")),
+    (
+        3,
+        include_str!("../migrations/0003_active_blocks_kernel_drop.sql"),
+    ),
 ];
 
 pub(crate) fn is_sqlite_url(url: &str) -> bool {
