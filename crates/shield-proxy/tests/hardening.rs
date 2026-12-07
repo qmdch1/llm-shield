@@ -330,7 +330,9 @@ async fn blocking_detector_cannot_outlive_the_deadline() {
     .await;
     let t = Instant::now();
     let status = status_of(&s, chat_body("hi", false)).await;
-    assert_eq!(status, 403, "fail-closed on timeout");
+    // Fail-closed on timeout: not forwarded, answered 503 (inspection
+    // unavailable) instead of 403.
+    assert_eq!(status, 503, "fail-closed on timeout");
     assert!(
         t.elapsed() < Duration::from_millis(1500),
         "{:?}",

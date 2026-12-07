@@ -569,7 +569,12 @@ async fn fail_closed_on_detector_error() {
     })
     .await;
     let resp = s.chat(chat_body("hi", false)).await;
-    assert_eq!(resp.status(), 403);
+    // Fail-closed: not forwarded, but "could not inspect" is a retryable
+    // 503, not a 403 policy block.
+    assert_eq!(resp.status(), 503);
+    assert!(resp.headers().contains_key("retry-after"));
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "inspection_unavailable");
     let evs = s
         .events_where(|e| e.kind == EventKind::SystemDegraded)
         .await;

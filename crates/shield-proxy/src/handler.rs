@@ -492,6 +492,60 @@ fn origin_rejected() -> ApiError {
     )
 }
 
+/// Seconds a client is asked to wait after `inspection_unavailable`.
+const INSPECTION_RETRY_AFTER_S: u64 = 2;
+
+/// The answer to a request blocked only because inspection failed
+/// (fail-closed): Shield could not inspect it, the client did nothing
+/// wrong. 413 when every failure is the detection byte allowance (the
+/// input itself is too large to inspect; retrying cannot help), else 503
+/// with `Retry-After` (timeouts, guard errors, open breakers).
+fn inspection_error(failures: &[(&'static str, shield_core::DetectorError)]) -> ApiError {
+    let bytes = shield_core::budget::Exhausted::Bytes.to_string();
+    let over_budget = failures
+        .iter()
+        .all(|(_, e)| matches!(e, shield_core::DetectorError::Failed(m) if *m == bytes));
+    if over_budget {
+        return ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "invalid_request_error",
+            "inspection_budget_exceeded",
+            "The request has more text than the security inspection may scan \
+             (inbound.detect_budget_bytes / inbound.detect_budget_scale). Send less text.",
+        );
+    }
+    let mut e = ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "server_error",
+        "inspection_unavailable",
+        "The security inspection could not complete (detector timeout or error), so the \
+         request was not forwarded. Retry shortly.",
+    );
+    e.retry_after_s = Some(INSPECTION_RETRY_AFTER_S);
+    e
+}
+
+/// A blocking verdict that rests on fail-closed detector failures only:
+/// without the `detector_failure` findings neither the policy nor the risk
+/// tracker would block.
+fn failure_only_block(
+    state: &AppState,
+    ctx: &InspectCtx,
+    findings: &[Finding],
+    failures: &[(&'static str, shield_core::DetectorError)],
+) -> bool {
+    if failures.is_empty() || !state.fail_closed() {
+        return false;
+    }
+    let rest: Vec<Finding> = findings
+        .iter()
+        .filter(|f| f.category != Category::DetectorFailure)
+        .cloned()
+        .collect();
+    !rest.iter().any(|f| f.detector == crate::risk::DETECTOR)
+        && !state.registry().policy.decide(ctx, &rest).is_blocking()
+}
+
 async fn handle_inner(
     state: &AppState,
     request_id: Uuid,
@@ -1285,11 +1339,19 @@ async fn handle_inner(
             }
         }
     }
+    // Fail-closed detector failures alone: Shield could not inspect the
+    // request, the client did not attack. Still not forwarded, but no
+    // block-list violation and a retryable status.
+    let inspection_failed =
+        action.is_blocking() && failure_only_block(state, &ictx, &findings, &result.failures);
     if action.is_blocking() {
         let enforced = !shadow;
-        let block = cx
-            .record_violation(Stage::RequestPrompt, findings.clone(), enforced)
-            .await;
+        let block = if inspection_failed {
+            None
+        } else {
+            cx.record_violation(Stage::RequestPrompt, findings.clone(), enforced)
+                .await
+        };
         let severity = severity_for(&findings, &action);
         findings.extend(tool_alerts);
         let ev = cx
@@ -1306,7 +1368,11 @@ async fn handle_inner(
         state.registry().publish(&ev).await;
         cx.publish_quarantine(block).await;
         if enforced {
-            return Err(ApiError::blocked());
+            return Err(if inspection_failed {
+                inspection_error(&result.failures)
+            } else {
+                ApiError::blocked()
+            });
         }
     } else if (matches!(action, Action::AllowWithAlert | Action::Redact(_)) && !findings.is_empty())
         || !tool_alerts.is_empty()
