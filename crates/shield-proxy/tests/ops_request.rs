@@ -570,7 +570,12 @@ async fn detector_failure_is_503_without_strike() {
 
 #[tokio::test]
 async fn errors_say_what_is_supported_and_which_setting_applies() {
-    let s = start(inbound("  max_body_kb: 1\n  json_max_depth: 6\n"), |r| r).await;
+    // The Responses API hint is the one of a gateway that does not serve it.
+    let s = start(
+        inbound("  max_body_kb: 1\n  json_max_depth: 6\n  responses_api: { enabled: false }\n"),
+        |r| r,
+    )
+    .await;
     for (path, hint) in [
         ("/api/chat", "/v1"),
         ("/api/tags", "Ollama"),
