@@ -333,7 +333,7 @@ impl HistoryStore {
                          chain will not verify after a restart"
                     );
                 }
-                ChainKey::random()
+                ChainKey::random()?
             }
         };
         let store = Self {

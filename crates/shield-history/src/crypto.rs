@@ -8,8 +8,8 @@ use std::path::Path;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
-use aes_gcm::aead::{Aead, AeadCore, KeyInit, OsRng, Payload};
-use aes_gcm::{Aes256Gcm, Key, Nonce};
+use aes_gcm::aead::{Aead, Generate, KeyInit, Nonce, Payload};
+use aes_gcm::{Aes256Gcm, Key};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 
@@ -30,13 +30,15 @@ impl std::fmt::Debug for Cipher {
 impl Cipher {
     pub fn new(key: &[u8; 32]) -> Self {
         Self {
-            inner: Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key)),
+            inner: Aes256Gcm::new(&Key::<Aes256Gcm>::from(*key)),
         }
     }
 
     /// Returns `(nonce_b64, ciphertext_b64)`.
     pub fn encrypt(&self, plain: &[u8], aad: &[u8]) -> Result<(String, String), HistoryError> {
-        let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+        // 96-bit random nonce straight from the OS CSPRNG (getrandom); a
+        // failure is an error, never a weaker fallback.
+        let nonce = Nonce::<Aes256Gcm>::try_generate().map_err(os_rng_error)?;
         let ct = self
             .inner
             .encrypt(&nonce, Payload { msg: plain, aad })
@@ -53,14 +55,13 @@ impl Cipher {
         let nonce = B64
             .decode(nonce_b64)
             .map_err(|_| HistoryError::Crypto("bad nonce".into()))?;
-        if nonce.len() != 12 {
-            return Err(HistoryError::Crypto("bad nonce length".into()));
-        }
+        let nonce = <&Nonce<Aes256Gcm>>::try_from(nonce.as_slice())
+            .map_err(|_| HistoryError::Crypto("bad nonce length".into()))?;
         let ct = B64
             .decode(ct_b64)
             .map_err(|_| HistoryError::Crypto("bad ciphertext".into()))?;
         self.inner
-            .decrypt(Nonce::from_slice(&nonce), Payload { msg: &ct, aad })
+            .decrypt(nonce, Payload { msg: &ct, aad })
             .map_err(|_| HistoryError::Crypto("decryption failed (wrong key or tampered)".into()))
     }
 
@@ -101,7 +102,7 @@ impl ChainKey {
     /// encryption key) with domain separation, so one key file can serve both.
     pub fn derive_from(key: &[u8; 32]) -> Self {
         let mut m =
-            <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts any key length");
+            <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
         m.update(b"shield.audit-chain.v1");
         Self(m.finalize().into_bytes().into())
     }
@@ -116,13 +117,13 @@ impl ChainKey {
         Cipher::new(&key)
     }
 
-    /// A fresh random key (in-memory databases and tests).
-    pub fn random() -> Self {
-        Self(random_key())
+    /// A fresh random key from the OS CSPRNG (in-memory databases and tests).
+    pub fn random() -> Result<Self, HistoryError> {
+        random_key().map(Self)
     }
 
     fn mac(&self) -> Hmac<Sha256> {
-        <Hmac<Sha256> as Mac>::new_from_slice(&self.0).expect("HMAC accepts any key length")
+        <Hmac<Sha256> as KeyInit>::new_from_slice(&self.0).expect("HMAC accepts any key length")
     }
 
     /// `hex(HMAC-SHA256(key, part0 || 0x1f || part1 || ...))`.
@@ -153,8 +154,16 @@ impl ChainKey {
     }
 }
 
-fn random_key() -> [u8; 32] {
-    Aes256Gcm::generate_key(OsRng).into()
+/// A 256-bit key straight from the OS CSPRNG (getrandom). An RNG failure is
+/// reported, never replaced by a weaker source.
+fn random_key() -> Result<[u8; 32], HistoryError> {
+    Key::<Aes256Gcm>::try_generate()
+        .map(Into::into)
+        .map_err(os_rng_error)
+}
+
+fn os_rng_error(e: impl std::fmt::Display) -> HistoryError {
+    HistoryError::Crypto(format!("OS random number generator failed: {e}"))
 }
 
 /// Checks a key file's mode and owner (unix).
@@ -254,7 +263,7 @@ pub(crate) fn load_or_create_chain_key(path: &Path) -> Result<KeyFileState, Hist
             })
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let key = random_key();
+            let key = random_key()?;
             match crate::fsutil::write_atomic(path, hex::encode(key).as_bytes(), false) {
                 Ok(()) => {
                     tracing::warn!(path = %path.display(), "generated a new audit chain key; back it up and keep it off the database host if possible");
@@ -280,7 +289,7 @@ pub(crate) fn load_or_create_chain_key(path: &Path) -> Result<KeyFileState, Hist
 /// Atomically replaces a chain key file that holds no usable key with a new
 /// random key. Only call this when nothing was chained with the old key.
 pub(crate) fn replace_chain_key(path: &Path) -> Result<[u8; 32], HistoryError> {
-    let key = random_key();
+    let key = random_key()?;
     crate::fsutil::write_atomic(path, hex::encode(key).as_bytes(), true).map_err(|e| {
         HistoryError::Config(format!("cannot replace key file {}: {e}", path.display()))
     })?;
@@ -338,6 +347,44 @@ mod tests {
         assert!(c.open_str(&s, b"other").is_err());
         let other = Cipher::new(&[8u8; 32]);
         assert!(other.open_str(&s, b"aad").is_err());
+    }
+
+    /// Values produced with the previous crate generation (sha2 0.10.9,
+    /// hmac 0.12.1, aes-gcm 0.10.3, base64 0.22.1): crate upgrades must keep
+    /// chain signatures, derived keys and sealed secrets byte-identical.
+    #[test]
+    fn known_answers_from_previous_crate_versions() {
+        let k = ChainKey::derive_from(&[0x11; 32]);
+        assert_eq!(
+            hex::encode(k.0),
+            "ab8f8b0653f69cf61b2239942808dad4aacad08d91ba73de6e7a0d2e1893ccb5"
+        );
+        assert_eq!(
+            k.sign(&[b"a", b"bc"]),
+            "9e8e5801a19006ec2eaecf28d1a8d3280ace3c0eca74819e63821e5e538a7de4"
+        );
+        let c = k.derive_secret_cipher();
+        let sealed = "v1:AAECAwQFBgcICQoL:A4oprETwE9lkqJsnAgd9vuI3hq91BP1fvq6f";
+        assert_eq!(
+            c.open_str(sealed, b"notify-target:1").unwrap(),
+            "hook-secret"
+        );
+        assert!(c.open_str(sealed, b"notify-target:2").is_err());
+    }
+
+    #[test]
+    fn nonce_is_96_bits_fresh_and_other_lengths_are_refused() {
+        let c = Cipher::new(&[7u8; 32]);
+        let (n, ct) = c.encrypt(b"x", b"").unwrap();
+        assert_eq!(B64.decode(&n).unwrap().len(), 12);
+        assert_ne!(c.encrypt(b"x", b"").unwrap().0, n);
+        assert_eq!(c.decrypt(&n, &ct, b"").unwrap(), b"x");
+        for len in [0usize, 11, 13, 16] {
+            let err = c
+                .decrypt(&B64.encode(vec![0u8; len]), &ct, b"")
+                .unwrap_err();
+            assert!(err.to_string().contains("bad nonce length"), "{len}: {err}");
+        }
     }
 
     #[test]

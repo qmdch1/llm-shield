@@ -6,7 +6,7 @@
 //! from the authenticated principal and a server secret; clients can never
 //! choose it (`cache_salt` is a server-owned field).
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use rand::RngCore;
 use sha2::Sha256;
 use shield_config::CacheIsolation;

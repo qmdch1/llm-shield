@@ -94,7 +94,7 @@ async fn signed_user_header_requires_fresh_key_bound_signature() {
     }
 
     // Legacy format is off by default.
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret).unwrap();
     mac.update(b"kim");
     let legacy = hex::encode(mac.finalize().into_bytes());

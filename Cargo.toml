@@ -67,8 +67,8 @@ serde_yaml = { package = "serde_norway", version = "0.9.42" }
 governor = "0.10"
 dashmap = "6"
 subtle = "2.6"
-sha2 = "0.10"
-hmac = "0.12"
+sha2 = "0.11"
+hmac = "0.13"
 hex = "0.4"
 uuid = { version = "1.10", features = ["v7", "serde", "fast-rng"] }
 # Timestamps (shield_core::datetime). Already in the tree via x509-parser.
