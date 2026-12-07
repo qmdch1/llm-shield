@@ -455,6 +455,10 @@ fn joined_rules() -> &'static [(&'static str, Regex, u8)] {
 
 /// A prefix of a [`VIEW_RULE_IDS`] token at a word start (lowercase
 /// prefixes must be followed by a separator: `sk-`, `ghp_`, `hf_` ...).
+/// The reference for [`view_prefix_starts`], which finds the same match
+/// starts with a literal search (this regex starts with a char class,
+/// which rules one out: on prose it cost as much as every rule together).
+#[cfg(test)]
 fn view_prefix_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
@@ -462,6 +466,40 @@ fn view_prefix_re() -> &'static Regex {
             r"(?:^|[^A-Za-z0-9])(?:AKIA|ASIA|AGPA|AIDA|AROA|ANPA|ANVA|AIPA|eyJ|(?:gh[pousr]|github|glpat|xox[abeprs]|sk|hf)[^A-Za-z0-9])",
         )
         .expect("static regex")
+    })
+}
+
+/// The prefixes of [`view_prefix_re`] without its leading boundary.
+fn view_literal_re() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        crate::util::new_regex(
+            r"AKIA|ASIA|AGPA|AIDA|AROA|ANPA|ANVA|AIPA|eyJ|(?:gh[pousr]|github|glpat|xox[abeprs]|sk|hf)[^A-Za-z0-9]",
+        )
+        .expect("static regex")
+    })
+}
+
+/// The start of every [`view_prefix_re`] match in `text`, in order (the
+/// match includes the boundary char before the prefix). A prefix (no two
+/// alternatives match at the same place, so its end is the regex's) counts
+/// at the start of `text` or after a char other than `[A-Za-z0-9]`, unless
+/// that char ends the previous match (non-overlapping matches, like the
+/// regex's). A literal occurrence skipped because it overlaps an earlier
+/// literal match starts after a letter of it, so it would not count either.
+fn view_prefix_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
+    let mut last_end = 0;
+    view_literal_re().find_iter(text).filter_map(move |m| {
+        let start = match text[..m.start()].chars().next_back() {
+            None => m.start(),
+            Some(c) if !c.is_ascii_alphanumeric() => m.start() - c.len_utf8(),
+            Some(_) => return None,
+        };
+        if start < last_end {
+            return None;
+        }
+        last_end = m.end();
+        Some(start)
     })
 }
 
@@ -503,14 +541,8 @@ impl SecretScanner {
         // format-char-free text when the window has such characters)
         let folded = hidden.then(|| view(buf, from, buf.len(), |_| false));
         let starts: Vec<usize> = match &folded {
-            Some((v, map)) => view_prefix_re()
-                .find_iter(v)
-                .map(|m| map[m.start()].0)
-                .collect(),
-            None => view_prefix_re()
-                .find_iter(tail)
-                .map(|m| from + m.start())
-                .collect(),
+            Some((v, map)) => view_prefix_starts(v).map(|s| map[s].0).collect(),
+            None => view_prefix_starts(tail).map(|s| from + s).collect(),
         };
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         for s in starts {
@@ -876,4 +908,43 @@ pub fn factory_with(
     ScanFactory::new("dlp.secrets", holdback, move |_| {
         Some(Box::new(SecretScanner { action, entropy }))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The literal search finds exactly the match starts of the
+    /// view-prefix regex.
+    #[test]
+    fn view_prefix_starts_match_the_regex() {
+        let parts = [
+            "AKIA", "ASIA", "eyJ", "sk", "sk-", "hf_", "ghp_", "ghx", "github-", "glpat.", "xoxb-",
+            "xoxz", "a", "Z9", "-", "_", " ", "\n", "한", "\u{200B}", "k", "ey", "ｓ",
+        ];
+        let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+        let mut matched = 0;
+        for _ in 0..50_000 {
+            let mut s = String::new();
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            for k in 0..(seed % 8 + 1) {
+                let i = (seed >> (7 * k)) as usize % parts.len();
+                s.push_str(parts[i]);
+            }
+            let want: Vec<usize> = view_prefix_re().find_iter(&s).map(|m| m.start()).collect();
+            matched += usize::from(!want.is_empty());
+            assert_eq!(view_prefix_starts(&s).collect::<Vec<_>>(), want, "{s:?}");
+        }
+        assert!(matched > 5_000, "{matched}");
+        assert_eq!(
+            view_prefix_starts("ask the desk about risk, skip; xhf_").count(),
+            0
+        );
+        assert_eq!(
+            view_prefix_starts("sk-sk- -sk-").collect::<Vec<_>>(),
+            [0, 7]
+        );
+    }
 }
