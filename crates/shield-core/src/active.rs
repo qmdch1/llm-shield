@@ -10,14 +10,15 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use uuid::Uuid;
+
+use crate::datetime::UtcDateTime;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActiveRequest {
     pub request_id: Uuid,
-    pub started_at: DateTime<Utc>,
+    pub started_at: UtcDateTime,
     pub client_ip: IpAddr,
     pub key_id: Option<String>,
     pub user_id: Option<String>,
@@ -179,7 +180,7 @@ mod tests {
         let id = Uuid::now_v7();
         let g = t.register(ActiveRequest {
             request_id: id,
-            started_at: Utc::now(),
+            started_at: UtcDateTime::now(),
             client_ip: "127.0.0.1".parse().unwrap(),
             key_id: None,
             user_id: None,
@@ -194,7 +195,7 @@ mod tests {
     fn req(id: Uuid) -> ActiveRequest {
         ActiveRequest {
             request_id: id,
-            started_at: Utc::now(),
+            started_at: UtcDateTime::now(),
             client_ip: "127.0.0.1".parse().unwrap(),
             key_id: None,
             user_id: None,

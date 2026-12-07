@@ -112,10 +112,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use ipnet::{IpNet, Ipv4Net};
 use serde::Serialize;
 use shield_config::{AutoBlockConfig, EscalationStep, Identity, Mode, SharedIpPolicy};
+use shield_core::datetime::{self, Rfc3339, SignedDuration, UtcDateTime};
 use shield_core::{BlockInfo, BlockList, Category, Finding, Principal, Source, Stage, Violation};
 use shield_history::{BlockOp, HistoryError, HistorySink, SharedClock, SystemClock};
 
@@ -372,7 +372,7 @@ impl Key {
 #[derive(Debug, Clone)]
 struct ActiveBlock {
     level: u8,
-    until: Option<DateTime<Utc>>,
+    until: Option<UtcDateTime>,
     strike_count: u32,
     /// Violations recorded while the block was active.
     suppressed: u64,
@@ -389,14 +389,14 @@ type DedupKey = (Key, String, Stage);
 struct State {
     active: HashMap<Key, ActiveBlock>,
     /// Violation timestamps per key (within `window`).
-    strikes: HashMap<Key, VecDeque<DateTime<Utc>>>,
+    strikes: HashMap<Key, VecDeque<UtcDateTime>>,
     /// Times a block was applied per key (drives escalation).
-    blocks: HashMap<Key, VecDeque<DateTime<Utc>>>,
+    blocks: HashMap<Key, VecDeque<UtcDateTime>>,
     /// Failed authentications per aggregated IP.
-    auth_failures: HashMap<IpAddr, VecDeque<DateTime<Utc>>>,
+    auth_failures: HashMap<IpAddr, VecDeque<UtcDateTime>>,
     /// When a (principal, rule, stage) last counted as a strike.
-    recent: HashMap<DedupKey, DateTime<Utc>>,
-    last_sweep: Option<DateTime<Utc>>,
+    recent: HashMap<DedupKey, UtcDateTime>,
+    last_sweep: Option<UtcDateTime>,
 }
 
 impl State {
@@ -432,7 +432,7 @@ pub struct AutoBlock {
     instant_triggers: Vec<String>,
     no_auto_block_stages: Vec<Stage>,
     escalation: Vec<EscalationStep>,
-    window: chrono::Duration,
+    window: SignedDuration,
     auth_failure_threshold: u32,
     strike_threshold: u32,
     block_shared_keys: bool,
@@ -445,7 +445,7 @@ pub struct AutoBlock {
     never_block_users: HashSet<String>,
     shared_ip_policy: SharedIpPolicy,
     ip_strike_threshold: u32,
-    dedup_window: chrono::Duration,
+    dedup_window: SignedDuration,
     no_strike_rules: Vec<String>,
     clock: SharedClock,
     history: Option<Arc<HistorySink>>,
@@ -482,15 +482,15 @@ pub struct Forgiven {
     pub reset: bool,
 }
 
-fn prune(q: &mut VecDeque<DateTime<Utc>>, since: DateTime<Utc>) {
+fn prune(q: &mut VecDeque<UtcDateTime>, since: UtcDateTime) {
     while q.front().is_some_and(|t| *t < since) {
         q.pop_front();
     }
 }
 
 /// Time left until `until` (zero when past).
-fn remaining(until: DateTime<Utc>, now: DateTime<Utc>) -> Duration {
-    (until - now).to_std().unwrap_or(Duration::ZERO)
+fn remaining(until: UtcDateTime, now: UtcDateTime) -> Duration {
+    datetime::duration_to_std(until - now).unwrap_or(Duration::ZERO)
 }
 
 /// Folds IPv4-mapped IPv6 to IPv4 and masks IPv6 to `prefix` bits.
@@ -533,9 +533,9 @@ pub fn canonical_net(net: IpNet) -> IpNet {
 /// Keeps a timestamp-queue map under `cap`: drops empty / stale entries,
 /// then evicts the least recently touched until 90% of `cap`.
 fn cap_queue_map<K: Clone + Eq + Hash>(
-    map: &mut HashMap<K, VecDeque<DateTime<Utc>>>,
+    map: &mut HashMap<K, VecDeque<UtcDateTime>>,
     cap: usize,
-    since: DateTime<Utc>,
+    since: UtcDateTime,
 ) {
     if map.len() <= cap {
         return;
@@ -548,7 +548,7 @@ fn cap_queue_map<K: Clone + Eq + Hash>(
         return;
     }
     let target = cap - cap / 10;
-    let mut by_age: Vec<(DateTime<Utc>, K)> = map
+    let mut by_age: Vec<(UtcDateTime, K)> = map
         .iter()
         .map(|(k, q)| (q.back().copied().unwrap_or(since), k.clone()))
         .collect();
@@ -599,8 +599,7 @@ impl AutoBlock {
             instant_triggers: cfg.instant_triggers.clone(),
             no_auto_block_stages: cfg.no_auto_block_stages.clone(),
             escalation,
-            window: chrono::Duration::from_std(cfg.window.0)
-                .unwrap_or_else(|_| chrono::Duration::days(1)),
+            window: datetime::duration_from_std(cfg.window.0).unwrap_or(SignedDuration::days(1)),
             auth_failure_threshold: cfg.auth_failure_threshold.max(1),
             strike_threshold: opts.strike_threshold.max(1),
             block_shared_keys: opts.block_shared_keys,
@@ -622,8 +621,8 @@ impl AutoBlock {
                 .collect(),
             shared_ip_policy: cfg.shared_ip_policy,
             ip_strike_threshold: cfg.ip_strike_threshold.max(1),
-            dedup_window: chrono::Duration::from_std(cfg.strike_dedup_window.0)
-                .unwrap_or_else(|_| chrono::Duration::seconds(60)),
+            dedup_window: datetime::duration_from_std(cfg.strike_dedup_window.0)
+                .unwrap_or(SignedDuration::seconds(60)),
             no_strike_rules: cfg.no_strike_rules.clone(),
             clock: opts.clock,
             history,
@@ -734,7 +733,7 @@ impl AutoBlock {
         key: &Key,
         old: Option<&ActiveBlock>,
         new: Option<&ActiveBlock>,
-        now: DateTime<Utc>,
+        now: UtcDateTime,
     ) {
         let Some(kd) = &self.kernel else { return };
         let element = [old, new]
@@ -746,7 +745,7 @@ impl AutoBlock {
         };
         // Union of the IP's qualifying blocks: indefinite wins, else the
         // latest expiry. (Only the all-scope block can qualify today.)
-        let mut want: Option<Option<DateTime<Utc>>> = None;
+        let mut want: Option<Option<UtcDateTime>> = None;
         for k in [Key::P(Principal::Ip(ip))] {
             let Some(b) = st.active.get(&k) else { continue };
             if b.until.is_some_and(|u| u <= now) || self.kernel_element(kd, &k, b).is_none() {
@@ -772,9 +771,9 @@ impl AutoBlock {
         &self,
         kd: &KernelDrop,
         st: &State,
-        now: DateTime<Utc>,
+        now: UtcDateTime,
     ) -> Vec<(Element, Option<Duration>)> {
-        let mut m: HashMap<Element, Option<DateTime<Utc>>> = HashMap::new();
+        let mut m: HashMap<Element, Option<UtcDateTime>> = HashMap::new();
         for (k, b) in &st.active {
             if b.until.is_some_and(|u| u <= now) {
                 continue;
@@ -803,7 +802,7 @@ impl AutoBlock {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn now(&self) -> DateTime<Utc> {
+    fn now(&self) -> UtcDateTime {
         self.clock.now()
     }
 
@@ -836,7 +835,7 @@ impl AutoBlock {
         let store = h.store();
         let now = self.now();
         let rows = store.active_blocks().await?;
-        let since = now - self.window;
+        let since = datetime::saturating_sub(now, self.window);
         let hist = store.block_actions_since(since).await?;
 
         // Latest apply actor per target (manual blocks keep kernel drop).
@@ -963,7 +962,7 @@ impl AutoBlock {
         action: &'static str,
         actor: &str,
         note: Option<String>,
-        at: DateTime<Utc>,
+        at: UtcDateTime,
     ) {
         if let Some(h) = &self.history {
             if let Err(e) = h.record_block(BlockOp::Remove {
@@ -1066,12 +1065,12 @@ impl AutoBlock {
         st: &mut State,
         key: &Key,
         findings: &[&Finding],
-        now: DateTime<Utc>,
+        now: UtcDateTime,
     ) -> bool {
-        if self.dedup_window <= chrono::Duration::zero() {
+        if self.dedup_window <= SignedDuration::ZERO {
             return true;
         }
-        let since = now - self.dedup_window;
+        let since = datetime::saturating_sub(now, self.dedup_window);
         let mut fresh = false;
         for f in findings {
             let k = (key.clone(), f.rule_id.clone(), f.stage);
@@ -1086,7 +1085,7 @@ impl AutoBlock {
         if st.recent.len() > self.max_tracked {
             st.recent.retain(|_, t| *t > since);
             if st.recent.len() > self.max_tracked {
-                let mut by_age: Vec<(DateTime<Utc>, DedupKey)> =
+                let mut by_age: Vec<(UtcDateTime, DedupKey)> =
                     st.recent.iter().map(|(k, t)| (*t, k.clone())).collect();
                 by_age.sort_by_key(|(t, _)| *t);
                 let excess = st.recent.len() - (self.max_tracked - self.max_tracked / 10);
@@ -1113,7 +1112,7 @@ impl AutoBlock {
             return;
         }
         let target = self.max_tracked - self.max_tracked / 10;
-        let mut soft: Vec<(Option<DateTime<Utc>>, Key)> = st
+        let mut soft: Vec<(Option<UtcDateTime>, Key)> = st
             .active
             .iter()
             .filter(|(k, _)| matches!(k, Key::Anon(_) | Key::Shared(..)))
@@ -1153,7 +1152,7 @@ impl AutoBlock {
             kernel,
         } = ctx;
         let now = self.now();
-        let since = now - self.window;
+        let since = datetime::saturating_sub(now, self.window);
         // Already blocked (OPS-1): count the hit on the existing block; do
         // not re-apply, escalate, persist or report a new block.
         if self.suppress_if_blocked(st, &key, strike_count, now) {
@@ -1165,14 +1164,19 @@ impl AutoBlock {
         let level = (blocks.len() + 1).min(max as usize) as u8;
         let until = match self.step_for(level) {
             EscalationStep::For(d) => {
-                Some(now + chrono::Duration::from_std(d).unwrap_or(chrono::Duration::zero()))
+                // Like chrono's `TimeDelta::from_std`, a duration above
+                // `i64::MAX` ms counts as zero.
+                Some(datetime::saturating_add(
+                    now,
+                    datetime::duration_from_std(d).unwrap_or(SignedDuration::ZERO),
+                ))
             }
             EscalationStep::Manual if self.auto_manual_allowed => None,
             // Indefinite blocks need an admin unless explicitly allowed.
-            EscalationStep::Manual => Some(
-                now + chrono::Duration::from_std(AUTO_FALLBACK_BLOCK)
-                    .unwrap_or(chrono::Duration::days(1)),
-            ),
+            EscalationStep::Manual => Some(datetime::saturating_add(
+                now,
+                datetime::duration_from_std(AUTO_FALLBACK_BLOCK).unwrap_or(SignedDuration::days(1)),
+            )),
         };
         let target = key.principal();
         let info = BlockInfo {
@@ -1202,7 +1206,7 @@ impl AutoBlock {
         } else {
             "blocked"
         };
-        tracing::warn!(target: "shield::block", principal = %target, scope = ?key.scope(), level, until = ?until, strike_count, "principal blocked");
+        tracing::warn!(target: "shield::block", principal = %target, scope = ?key.scope(), level, until = ?until.map(Rfc3339), strike_count, "principal blocked");
         if let Some(h) = &self.history {
             let op = BlockOp::Apply {
                 target: key.persisted(),
@@ -1230,7 +1234,7 @@ impl AutoBlock {
         st: &mut State,
         key: &Key,
         strike_count: u32,
-        now: DateTime<Utc>,
+        now: UtcDateTime,
     ) -> bool {
         let mut covering = vec![key.clone()];
         match key {
@@ -1286,7 +1290,7 @@ impl AutoBlock {
         v
     }
 
-    fn record_expired(&self, key: &Key, now: DateTime<Utc>) {
+    fn record_expired(&self, key: &Key, now: UtcDateTime) {
         if let Some(h) = &self.history {
             let _ = h.record_block(BlockOp::Remove {
                 target: key.persisted(),
@@ -1299,11 +1303,11 @@ impl AutoBlock {
     }
 
     /// Full expiry sweep; rate-limited unless `force`.
-    fn sweep(&self, st: &mut State, now: DateTime<Utc>, force: bool) {
+    fn sweep(&self, st: &mut State, now: UtcDateTime, force: bool) {
         if !force
             && st
                 .last_sweep
-                .is_some_and(|t| now - t < chrono::Duration::seconds(SWEEP_EVERY_SECS))
+                .is_some_and(|t| now - t < SignedDuration::seconds(SWEEP_EVERY_SECS))
         {
             return;
         }
@@ -1327,14 +1331,14 @@ impl AutoBlock {
                 kd.try_resync(entries);
             }
         }
-        let since = now - self.window;
+        let since = datetime::saturating_sub(now, self.window);
         cap_queue_map(&mut st.strikes, self.max_tracked, since);
         cap_queue_map(&mut st.blocks, self.max_tracked, since);
         cap_queue_map(&mut st.auth_failures, self.max_tracked, since);
     }
 
     /// Looks up one key, expiring it lazily.
-    fn lookup(&self, st: &mut State, key: &Key, now: DateTime<Utc>) -> Option<ActiveBlock> {
+    fn lookup(&self, st: &mut State, key: &Key, now: UtcDateTime) -> Option<ActiveBlock> {
         let b = st.active.get(key)?;
         if b.until.is_some_and(|u| u <= now) {
             if let Some(b) = st.active.remove(key) {
@@ -1447,7 +1451,7 @@ impl AutoBlock {
     pub fn block_manual(
         &self,
         target: Principal,
-        until: Option<DateTime<Utc>>,
+        until: Option<UtcDateTime>,
         actor: &str,
         note: Option<String>,
     ) -> BlockInfo {
@@ -1469,7 +1473,7 @@ impl AutoBlock {
         let old = st.active.insert(key.clone(), block.clone());
         self.kernel_touch(&st, &key, old.as_ref(), Some(&block), now);
         self.cap_active(&mut st);
-        tracing::warn!(target: "shield::block", principal = %target, until = ?until, actor, "manual block");
+        tracing::warn!(target: "shield::block", principal = %target, until = ?until.map(Rfc3339), actor, "manual block");
         if let Some(h) = &self.history {
             if let Err(e) = h.record_block(BlockOp::Apply {
                 target: key.persisted(),
@@ -1618,7 +1622,7 @@ impl BlockList for AutoBlock {
                 .iter()
                 .any(|f| f.category != Category::AdminEndpointProbe);
         let now = self.now();
-        let since = now - self.window;
+        let since = datetime::saturating_sub(now, self.window);
         let mut st = self.lock();
         self.sweep(&mut st, now, false);
         // An automatic retry of the same rejected request: one strike.
@@ -1662,7 +1666,7 @@ impl BlockList for AutoBlock {
         }
         let ip = self.ip_bucket(raw);
         let now = self.now();
-        let since = now - self.window;
+        let since = datetime::saturating_sub(now, self.window);
         let mut st = self.lock();
         self.sweep(&mut st, now, false);
         let q = st.auth_failures.entry(ip).or_default();
@@ -1769,13 +1773,10 @@ mod tests {
 
     #[test]
     fn queue_map_cap_evicts_oldest() {
-        let t0 = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
-        let mut m: HashMap<u32, VecDeque<DateTime<Utc>>> = HashMap::new();
+        let t0 = UtcDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let mut m: HashMap<u32, VecDeque<UtcDateTime>> = HashMap::new();
         for i in 0..100u32 {
-            m.insert(
-                i,
-                VecDeque::from([t0 + chrono::Duration::seconds(i as i64)]),
-            );
+            m.insert(i, VecDeque::from([t0 + SignedDuration::seconds(i as i64)]));
         }
         cap_queue_map(&mut m, 50, t0);
         assert!(m.len() <= 50);

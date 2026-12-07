@@ -31,7 +31,6 @@ rand.workspace = true
 hmac.workspace = true
 hex.workspace = true
 uuid.workspace = true
-chrono.workspace = true
 ipnet.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

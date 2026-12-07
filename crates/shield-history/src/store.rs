@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, RwLock};
 
-use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use shield_config::NotifyTarget;
 use shield_core::Severity;
@@ -25,6 +24,7 @@ use crate::db::{self, Bind, Where};
 use crate::model::*;
 use crate::record::{aux_chain_hash, EventRow, FindingRow, EVENTS_CHAIN, GENESIS_HASH};
 use crate::HistoryError;
+use shield_core::datetime::UtcDateTime;
 
 const SECRET_AAD: &[u8] = b"shield.notify_target.secret";
 const DEFAULT_LIMIT: u32 = 50;
@@ -381,7 +381,7 @@ impl HistoryStore {
         &self.inner.pool
     }
 
-    pub fn now(&self) -> DateTime<Utc> {
+    pub fn now(&self) -> UtcDateTime {
         self.inner.clock.now()
     }
 
@@ -539,8 +539,8 @@ impl HistoryStore {
     pub async fn stats(
         &self,
         group: StatsGroup,
-        from: Option<DateTime<Utc>>,
-        to: Option<DateTime<Utc>>,
+        from: Option<UtcDateTime>,
+        to: Option<UtcDateTime>,
     ) -> Result<Vec<StatRow>, HistoryError> {
         let mut w = Where::default();
         w.push("type <> {}", vec![Bind::Str("digest".into())]);
@@ -664,7 +664,7 @@ impl HistoryStore {
     /// strike counters after a restart.
     pub async fn block_actions_since(
         &self,
-        since: DateTime<Utc>,
+        since: UtcDateTime,
     ) -> Result<Vec<BlockHistoryRow>, HistoryError> {
         Ok(sqlx::query(
             "SELECT id, target, event_id, request_id, action, level, until, actor, note, ts \
@@ -842,7 +842,7 @@ impl HistoryStore {
     /// Deliveries whose `next_attempt_at <= now` (pending or failed).
     pub async fn due_deliveries(
         &self,
-        now: DateTime<Utc>,
+        now: UtcDateTime,
         limit: u32,
     ) -> Result<Vec<DueDelivery>, HistoryError> {
         self.due_deliveries_for(now, limit, None, &[]).await
@@ -852,7 +852,7 @@ impl HistoryStore {
     /// some targets (open circuits, targets already being worked on).
     pub async fn due_deliveries_for(
         &self,
-        now: DateTime<Utc>,
+        now: UtcDateTime,
         limit: u32,
         target: Option<&str>,
         exclude: &[String],
@@ -915,7 +915,7 @@ impl HistoryStore {
     /// `exclude`.
     pub async fn due_targets(
         &self,
-        now: DateTime<Utc>,
+        now: UtcDateTime,
         exclude: &[String],
         limit: u32,
     ) -> Result<Vec<String>, HistoryError> {
@@ -945,7 +945,7 @@ impl HistoryStore {
     pub async fn claim_delivery(
         &self,
         d: &DueDelivery,
-        lease_until: DateTime<Utc>,
+        lease_until: UtcDateTime,
     ) -> Result<bool, HistoryError> {
         let r = sqlx::query(
             "UPDATE deliveries SET next_attempt_at = $1 \
@@ -977,11 +977,7 @@ impl HistoryStore {
     }
 
     /// Moves a delivery's next attempt without counting an attempt (circuit open).
-    pub async fn postpone_delivery(
-        &self,
-        id: &str,
-        next: DateTime<Utc>,
-    ) -> Result<(), HistoryError> {
+    pub async fn postpone_delivery(&self, id: &str, next: UtcDateTime) -> Result<(), HistoryError> {
         sqlx::query("UPDATE deliveries SET next_attempt_at = $1 WHERE id = $2")
             .bind(to_ms(next))
             .bind(id.to_string())
@@ -995,7 +991,7 @@ impl HistoryStore {
     pub async fn postpone_target(
         &self,
         target_id: &str,
-        until: DateTime<Utc>,
+        until: UtcDateTime,
     ) -> Result<u64, HistoryError> {
         let r = sqlx::query(
             "UPDATE deliveries SET next_attempt_at = $1 \
@@ -1013,7 +1009,7 @@ impl HistoryStore {
     pub async fn give_up_target(
         &self,
         target_id: &str,
-        cutoff: DateTime<Utc>,
+        cutoff: UtcDateTime,
         reason: &str,
     ) -> Result<u64, HistoryError> {
         let r = sqlx::query(

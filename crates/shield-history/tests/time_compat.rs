@@ -1,5 +1,5 @@
 //! A history database written by the chrono based code (fixture
-//! `tests/fixtures/pre-time/`, see `gen_time_fixture`) opens and verifies
+//! `tests/fixtures/pre-time/`, see `gen_time_fixture.rs.txt` there) opens and verifies
 //! (full, against the old periodic checkpoint, and incrementally from the
 //! old checkpoint file); every stored timestamp text and hash is read back
 //! unchanged; rebuilding the old events yields byte-identical rows and
@@ -23,11 +23,11 @@ use shield_history::{
 use sqlx::Row;
 
 mod imp {
-    //! Adapter over the implementation under test (chrono).
-    pub type Ts = chrono::DateTime<chrono::Utc>;
+    //! Adapter over the implementation under test (`shield_core::datetime`).
+    pub type Ts = shield_core::datetime::UtcDateTime;
 
     pub fn parse(s: &str) -> Ts {
-        s.parse().unwrap()
+        shield_core::datetime::parse_rfc3339(s).unwrap()
     }
 }
 

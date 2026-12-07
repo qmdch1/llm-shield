@@ -8,12 +8,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::Utc;
 use shield_block::kernel::{
     Element, Family, KernelDrop, KernelDropOptions, NftError, NftRunner, NftTarget, Op,
 };
 use shield_block::{AutoBlock, AutoBlockOptions};
 use shield_config::{AutoBlockConfig, HistoryConfig, KernelDropConfig};
+use shield_core::datetime::UtcDateTime;
 use shield_core::{
     BlockList, Category, EventKind, Finding, MemorySink, Principal, Source, Stage, Violation,
 };
@@ -520,7 +520,7 @@ async fn key_user_and_key_from_ip_blocks_never_reach_the_kernel() {
 #[tokio::test]
 async fn exempt_loopback_and_overlapping_addresses_are_never_dropped() {
     let r = rig(1);
-    let later = Some(Utc::now() + chrono::Duration::hours(1));
+    let later = Some(UtcDateTime::now() + shield_core::datetime::SignedDuration::hours(1));
     for target in [
         "10.0.1.5",        // never_block_ip
         "::ffff:10.0.1.7", // never_block_ip, mapped form
@@ -552,7 +552,7 @@ async fn manual_blocks_mapped_addresses_and_ipv6_buckets() {
     // Manual timed block below after_level: Shield only.
     r.b.block_manual(
         ip("198.51.100.20"),
-        Some(now + chrono::Duration::hours(1)),
+        Some(now + shield_core::datetime::SignedDuration::hours(1)),
         "admin",
         None,
     );
@@ -578,7 +578,7 @@ async fn manual_blocks_mapped_addresses_and_ipv6_buckets() {
     let n = calls.len();
     r.b.block_manual(
         ip("198.51.100.21"),
-        Some(now + chrono::Duration::minutes(5)),
+        Some(now + shield_core::datetime::SignedDuration::minutes(5)),
         "admin",
         None,
     );
@@ -636,7 +636,7 @@ async fn ip_and_unauthenticated_blocks_of_one_ip_are_merged() {
     let now = r.clock.now();
     r.b.block_manual(
         ip("198.51.100.40"),
-        Some(now + chrono::Duration::hours(2)),
+        Some(now + shield_core::datetime::SignedDuration::hours(2)),
         "admin",
         None,
     );

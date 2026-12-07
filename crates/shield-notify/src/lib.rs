@@ -15,11 +15,11 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use ipnet::IpNet;
 use sha2::Sha256;
 use shield_config::{NotifyConfig, NotifyFormat, NotifyTarget};
+use shield_core::datetime::{self, SignedDuration, UtcDateTime};
 use shield_core::Severity;
 use shield_history::{
     status, DeliveryUpdate, DigestRecord, DueDelivery, HistoryError, HistorySink, HistoryStore,
@@ -554,7 +554,7 @@ fn cap_chars(s: &str, max: usize) -> String {
 }
 
 /// Synthetic low-risk `system.test` event payload.
-pub fn test_event_body(event_id: &str, now: DateTime<Utc>, node: &str) -> String {
+pub fn test_event_body(event_id: &str, now: UtcDateTime, node: &str) -> String {
     serde_json::json!({
         "version": shield_history::record::PAYLOAD_VERSION,
         "event_id": event_id,
@@ -654,7 +654,7 @@ pub async fn send_test_event(
         Err(e) => return test_result(Err(e)),
     };
     let id = format!("evt_test_{}", uuid::Uuid::now_v7().simple());
-    let now = Utc::now();
+    let now = UtcDateTime::now();
     let body = test_event_body(&id, now, node);
     test_result(
         post_event(
@@ -666,7 +666,7 @@ pub async fn send_test_event(
             "system.test",
             &body,
             target.effective_format(),
-            now.timestamp(),
+            now.unix_timestamp(),
         )
         .await,
     )
@@ -737,12 +737,12 @@ impl Default for NotifyOptions {
 #[derive(Debug, Clone, Default)]
 struct Breaker {
     failures: u32,
-    open_until: Option<DateTime<Utc>>,
+    open_until: Option<UtcDateTime>,
 }
 
 #[derive(Debug, Clone)]
 struct DedupWindow {
-    start: DateTime<Utc>,
+    start: UtcDateTime,
     severity: Severity,
     suppressed: u64,
     samples: Vec<String>,
@@ -751,7 +751,7 @@ struct DedupWindow {
 #[derive(Debug, Clone, Copy)]
 struct Bucket {
     tokens: f64,
-    last: DateTime<Utc>,
+    last: UtcDateTime,
 }
 
 /// Circuit state of a target (admin view).
@@ -759,7 +759,8 @@ struct Bucket {
 pub struct CircuitState {
     pub target_id: String,
     pub consecutive_failures: u32,
-    pub open_until: Option<DateTime<Utc>>,
+    #[serde(with = "shield_core::datetime::serde_rfc3339::option")]
+    pub open_until: Option<UtcDateTime>,
 }
 
 /// Worker counters (admin view).
@@ -790,7 +791,7 @@ struct Inner {
     /// not started and nothing is sent).
     client: Option<reqwest::Client>,
     node: String,
-    dedup_window: chrono::Duration,
+    dedup_window: SignedDuration,
     opts: NotifyOptions,
     breakers: Mutex<HashMap<String, Breaker>>,
     /// Payload format of config targets by URL (others: by URL host).
@@ -802,7 +803,7 @@ struct Inner {
     buckets: Mutex<HashMap<String, Bucket>>,
     /// (target_id, event type) -> rate-limited deliveries of the window.
     overflow: Mutex<HashMap<(String, String), DedupWindow>>,
-    overflow_window: chrono::Duration,
+    overflow_window: SignedDuration,
     max_pending: u32,
     last_backlog_check: Mutex<Option<std::time::Instant>>,
     backoff: Mutex<DbBackoff>,
@@ -826,8 +827,8 @@ pub struct TestResult {
     pub error: Option<String>,
 }
 
-fn dur(d: Duration) -> chrono::Duration {
-    chrono::Duration::from_std(d).unwrap_or(chrono::Duration::MAX)
+fn dur(d: Duration) -> SignedDuration {
+    datetime::duration_from_std(d).unwrap_or(datetime::MAX_DURATION)
 }
 
 /// Event types folded by the dedup window and the rate limit. `system.*`
@@ -927,8 +928,7 @@ impl Notifier {
                 f64::from(cfg.rate_burst.max(1)),
             )
         });
-        let dedup_window =
-            chrono::Duration::seconds(cfg.dedup_window_s.min(i64::MAX as u64) as i64);
+        let dedup_window = SignedDuration::seconds(cfg.dedup_window_s.min(i64::MAX as u64) as i64);
         let n = Self {
             inner: Arc::new(Inner {
                 store: history.store().clone(),
@@ -943,7 +943,7 @@ impl Notifier {
                 rate,
                 buckets: Mutex::new(HashMap::new()),
                 overflow: Mutex::new(HashMap::new()),
-                overflow_window: dedup_window.max(chrono::Duration::seconds(60)),
+                overflow_window: dedup_window.max(SignedDuration::seconds(60)),
                 max_pending: cfg.max_pending_per_target,
                 last_backlog_check: Mutex::new(None),
                 backoff: Mutex::new(DbBackoff::default()),
@@ -1004,7 +1004,7 @@ impl Notifier {
         f(&mut self.inner.stats.lock().unwrap_or_else(|e| e.into_inner()));
     }
 
-    fn now(&self) -> DateTime<Utc> {
+    fn now(&self) -> UtcDateTime {
         self.inner.store.now()
     }
 
@@ -1054,7 +1054,7 @@ impl Notifier {
     }
 
     /// Targets whose circuit is open at `now`.
-    fn open_targets(&self, now: DateTime<Utc>) -> Vec<String> {
+    fn open_targets(&self, now: UtcDateTime) -> Vec<String> {
         self.inner
             .breakers
             .lock()
@@ -1065,7 +1065,7 @@ impl Notifier {
             .collect()
     }
 
-    fn circuit_open(&self, target: &str, now: DateTime<Utc>) -> bool {
+    fn circuit_open(&self, target: &str, now: UtcDateTime) -> bool {
         self.inner
             .breakers
             .lock()
@@ -1219,11 +1219,11 @@ impl Notifier {
         let now = self.now();
         let created = shield_history::clock::from_ms(d.created_at_ms);
         let give_up_after = dur(self.inner.opts.give_up_after);
-        let gave_up = |next: DateTime<Utc>| next - created >= give_up_after;
+        let gave_up = |next: UtcDateTime| next - created >= give_up_after;
         // A secret that cannot be decrypted: never send unsigned.
         if let Some(err) = &d.secret_error {
             let attempts = d.attempts + 1;
-            let next = now + dur(backoff(attempts));
+            let next = datetime::saturating_add(now, dur(backoff(attempts)));
             let dead = gave_up(next);
             if let Some(suppressed) = self.inner.log_throttle.admit() {
                 tracing::error!(
@@ -1242,7 +1242,7 @@ impl Notifier {
                     &DeliveryUpdate {
                         status: if dead { status::DEAD } else { status::FAILED },
                         attempts,
-                        next_attempt_at_ms: next.timestamp_millis(),
+                        next_attempt_at_ms: datetime::unix_millis(next),
                         last_http_status: None,
                         last_error: Some(
                             "signing secret cannot be decrypted; not sent unsigned".into(),
@@ -1268,7 +1268,10 @@ impl Notifier {
         if !self
             .inner
             .store
-            .claim_delivery(&d, now + dur(self.inner.opts.lease))
+            .claim_delivery(
+                &d,
+                datetime::saturating_add(now, dur(self.inner.opts.lease)),
+            )
             .await?
         {
             return Ok(());
@@ -1291,10 +1294,10 @@ impl Notifier {
                     DeliveryUpdate {
                         status: status::DELIVERED,
                         attempts,
-                        next_attempt_at_ms: now.timestamp_millis(),
+                        next_attempt_at_ms: datetime::unix_millis(now),
                         last_http_status: Some(code as i64),
                         last_error: None,
-                        delivered_at_ms: Some(now.timestamp_millis()),
+                        delivered_at_ms: Some(datetime::unix_millis(now)),
                     },
                     None,
                 )
@@ -1305,14 +1308,14 @@ impl Notifier {
                     Ok(code) => (Some(code as i64), format!("HTTP {code}")),
                     Err(e) => (None, e),
                 };
-                let next = now + dur(backoff(attempts));
+                let next = datetime::saturating_add(now, dur(backoff(attempts)));
                 let dead = gave_up(next);
                 tracing::warn!(target_id = %d.target_id, event_id = %d.event_id, attempts, error = %err, dead, "webhook delivery failed");
                 (
                     DeliveryUpdate {
                         status: if dead { status::DEAD } else { status::FAILED },
                         attempts,
-                        next_attempt_at_ms: next.timestamp_millis(),
+                        next_attempt_at_ms: datetime::unix_millis(next),
                         last_http_status: code,
                         last_error: Some(err),
                         delivered_at_ms: None,
@@ -1331,7 +1334,7 @@ impl Notifier {
     async fn mark_suppressed(
         &self,
         d: &DueDelivery,
-        now: DateTime<Utc>,
+        now: UtcDateTime,
         why: &str,
     ) -> Result<(), HistoryError> {
         self.inner
@@ -1341,7 +1344,7 @@ impl Notifier {
                 &DeliveryUpdate {
                     status: status::SUPPRESSED,
                     attempts: d.attempts,
-                    next_attempt_at_ms: now.timestamp_millis(),
+                    next_attempt_at_ms: datetime::unix_millis(now),
                     last_http_status: None,
                     last_error: Some(why.into()),
                     delivered_at_ms: None,
@@ -1356,10 +1359,10 @@ impl Notifier {
     async fn on_circuit_open(
         &self,
         target: &str,
-        now: DateTime<Utc>,
-        until: DateTime<Utc>,
+        now: UtcDateTime,
+        until: UtcDateTime,
     ) -> Result<(), HistoryError> {
-        let cutoff = now - dur(self.inner.opts.give_up_after);
+        let cutoff = datetime::saturating_sub(now, dur(self.inner.opts.give_up_after));
         let gave_up = self
             .inner
             .store
@@ -1378,7 +1381,7 @@ impl Notifier {
     }
 
     /// Records an attempt; returns the cooldown end when the circuit opened.
-    fn record_result(&self, target: &str, ok: bool, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    fn record_result(&self, target: &str, ok: bool, now: UtcDateTime) -> Option<UtcDateTime> {
         let mut g = self
             .inner
             .breakers
@@ -1391,7 +1394,7 @@ impl Notifier {
         }
         b.failures = b.failures.saturating_add(1);
         if b.failures >= self.inner.opts.breaker_threshold {
-            let until = now + dur(self.inner.opts.breaker_cooldown);
+            let until = datetime::saturating_add(now, dur(self.inner.opts.breaker_cooldown));
             b.open_until = Some(until);
             tracing::warn!(target_id = %target, failures = b.failures, "notify circuit opened");
             return Some(until);
@@ -1400,8 +1403,8 @@ impl Notifier {
     }
 
     /// True when this delivery falls into an open dedup window.
-    fn suppress(&self, d: &DueDelivery, now: DateTime<Utc>) -> bool {
-        if self.inner.dedup_window <= chrono::Duration::zero()
+    fn suppress(&self, d: &DueDelivery, now: UtcDateTime) -> bool {
+        if self.inner.dedup_window <= SignedDuration::ZERO
             || d.attempts > 0
             || !dedupable(&d.event_type)
         {
@@ -1437,7 +1440,7 @@ impl Notifier {
 
     /// Per-target token bucket for first attempts of foldable events;
     /// over-budget deliveries are counted into a digest per event type.
-    fn rate_limited(&self, d: &DueDelivery, now: DateTime<Utc>) -> bool {
+    fn rate_limited(&self, d: &DueDelivery, now: UtcDateTime) -> bool {
         let Some((per_sec, burst)) = self.inner.rate else {
             return false;
         };
@@ -1450,7 +1453,7 @@ impl Notifier {
                 tokens: burst,
                 last: now,
             });
-            let elapsed = (now - b.last).num_milliseconds().max(0) as f64 / 1000.0;
+            let elapsed = (now - b.last).whole_milliseconds().max(0) as f64 / 1000.0;
             b.tokens = (b.tokens + elapsed * per_sec).min(burst);
             b.last = now;
             if b.tokens >= 1.0 {
@@ -1486,7 +1489,7 @@ impl Notifier {
         let now = self.now();
         let mut out: Vec<DigestRecord> = Vec::new();
         let mut take = |map: &Mutex<HashMap<(String, String), DedupWindow>>,
-                        window: chrono::Duration,
+                        window: SignedDuration,
                         key: &dyn Fn(&str) -> String| {
             let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
             let keys: Vec<_> = g
@@ -1505,7 +1508,7 @@ impl Notifier {
                     dedup_key: key(&k.1),
                     suppressed: w.suppressed,
                     window_start: w.start,
-                    window_end: w.start + window,
+                    window_end: datetime::saturating_add(w.start, window),
                     sample_event_ids: w.samples,
                 });
             }
@@ -1549,7 +1552,7 @@ impl Notifier {
             event_type,
             body,
             format,
-            self.now().timestamp(),
+            self.now().unix_timestamp(),
         )
         .await
     }

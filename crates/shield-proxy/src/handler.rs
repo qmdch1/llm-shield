@@ -1138,7 +1138,7 @@ async fn handle_inner(
     let register = |model: Option<String>| {
         state.active_requests().register(ActiveRequest {
             request_id,
-            started_at: chrono::Utc::now(),
+            started_at: shield_core::datetime::UtcDateTime::now(),
             client_ip: source.client_ip,
             key_id: source.key_id.clone(),
             user_id: source.user_id.clone(),
@@ -1835,7 +1835,7 @@ fn signed_user(state: &AppState, headers: &HeaderMap, source: &Source) -> Option
     let sig = headers
         .get(format!("{name}-Signature"))
         .and_then(|v| v.to_str().ok())?;
-    let now = chrono::Utc::now().timestamp();
+    let now = shield_core::datetime::UtcDateTime::now().unix_timestamp();
     match auth.verify_user_signature(user, source.key_id.as_deref(), sig, now) {
         Some(true) => Some(user.to_string()),
         _ => {

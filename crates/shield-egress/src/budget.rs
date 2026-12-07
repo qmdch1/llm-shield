@@ -153,12 +153,12 @@ impl Budgets {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Duration, Utc};
+    use shield_core::datetime::{SignedDuration, UtcDateTime};
 
     fn req(t: &ActiveRequestTable, age_s: i64) -> (ActiveRequest, shield_core::ActiveRequestGuard) {
         let r = ActiveRequest {
             request_id: Uuid::now_v7(),
-            started_at: Utc::now() - Duration::seconds(age_s),
+            started_at: UtcDateTime::now() - SignedDuration::seconds(age_s),
             client_ip: "127.0.0.1".parse().unwrap(),
             key_id: None,
             user_id: None,

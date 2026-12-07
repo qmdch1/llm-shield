@@ -1,6 +1,6 @@
 //! Timestamp compatibility against golden fixtures recorded with the
 //! chrono 0.4.45 based code (`tests/fixtures/time/`, see
-//! `gen_time_fixtures`): RFC 3339 parsing (accepts / rejects, error text),
+//! `gen_time_fixtures.rs.txt` there): RFC 3339 parsing (accepts / rejects, error text),
 //! serde / fixed-width millisecond text, unix milliseconds, dates, range
 //! limits, `std::time::Duration` conversion and the SecurityEvent JSON.
 //!
@@ -11,28 +11,26 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 mod imp {
-    //! Adapter over the implementation under test (chrono).
-    use chrono::{DateTime, NaiveDate, TimeDelta, TimeZone, Utc};
+    //! Adapter over the implementation under test (`shield_core::datetime`).
+    use shield_core::datetime::{self, DateText, Millis, Rfc3339, SignedDuration, UtcDateTime};
 
-    pub type Ts = DateTime<Utc>;
+    pub type Ts = UtcDateTime;
 
     pub fn from_nanos(n: i128) -> Ts {
-        let secs = n.div_euclid(1_000_000_000) as i64;
-        let nanos = n.rem_euclid(1_000_000_000) as u32;
-        DateTime::<Utc>::from_timestamp(secs, nanos).unwrap()
+        UtcDateTime::from_unix_timestamp_nanos(n).unwrap()
     }
 
     pub fn nanos(t: &Ts) -> i128 {
-        t.timestamp() as i128 * 1_000_000_000 + t.timestamp_subsec_nanos() as i128
+        t.unix_timestamp_nanos()
     }
 
     /// Deserialize as the config / admin API do (serde).
     pub fn parse(s: &str) -> Result<Ts, String> {
-        s.parse::<DateTime<Utc>>().map_err(|e| e.to_string())
+        datetime::parse_rfc3339(s).map_err(|e| e.to_string())
     }
 
     pub fn rfc3339(t: &Ts) -> String {
-        serde_json::to_value(t)
+        serde_json::to_value(Rfc3339(*t))
             .unwrap()
             .as_str()
             .unwrap()
@@ -40,31 +38,35 @@ mod imp {
     }
 
     pub fn millis_fmt(t: &Ts) -> String {
-        t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+        Millis(*t).to_string()
     }
 
     pub fn unix_ms(t: &Ts) -> i64 {
-        t.timestamp_millis()
+        datetime::unix_millis(*t)
     }
 
     /// `shield_history::clock::from_ms` (invalid -> epoch).
     pub fn from_ms(ms: i64) -> (bool, Ts) {
-        let t = Utc.timestamp_millis_opt(ms).single();
-        (t.is_some(), t.unwrap_or_default())
+        let t = datetime::from_unix_millis(ms);
+        (t.is_some(), t.unwrap_or(UtcDateTime::UNIX_EPOCH))
     }
 
     /// `(days since 1970-01-01, serde text)` of a parsed date.
     pub fn parse_date(s: &str) -> Result<(i64, String), String> {
-        let d = s.parse::<NaiveDate>().map_err(|e| e.to_string())?;
-        let days = (d - NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()).num_days();
+        let d = datetime::parse_date(s).map_err(|e| e.to_string())?;
+        let days = i64::from(d.to_julian_day() - UtcDateTime::UNIX_EPOCH.date().to_julian_day());
         Ok((
             days,
-            serde_json::to_value(d).unwrap().as_str().unwrap().into(),
+            serde_json::to_value(DateText(d))
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .into(),
         ))
     }
 
     pub fn date_of(t: &Ts) -> String {
-        serde_json::to_value(t.date_naive())
+        serde_json::to_value(DateText(t.date()))
             .unwrap()
             .as_str()
             .unwrap()
@@ -72,27 +74,25 @@ mod imp {
     }
 
     pub fn min() -> Ts {
-        DateTime::<Utc>::MIN_UTC
+        datetime::MIN
     }
 
     pub fn max() -> Ts {
-        DateTime::<Utc>::MAX_UTC
+        datetime::MAX
     }
 
     pub fn checked_add_1ns(t: Ts) -> Option<Ts> {
-        t.checked_add_signed(TimeDelta::nanoseconds(1))
+        datetime::checked_add(t, SignedDuration::nanoseconds(1))
     }
 
     pub fn checked_sub_1ns(t: Ts) -> Option<Ts> {
-        t.checked_sub_signed(TimeDelta::nanoseconds(1))
+        datetime::checked_sub(t, SignedDuration::nanoseconds(1))
     }
 
     /// Duration from `std::time::Duration` as milliseconds, `None` when
     /// out of range.
     pub fn from_std_millis(d: std::time::Duration) -> Option<i128> {
-        TimeDelta::from_std(d)
-            .ok()
-            .map(|d| d.num_milliseconds() as i128)
+        datetime::duration_from_std(d).map(|d| d.whole_milliseconds())
     }
 }
 

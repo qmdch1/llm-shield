@@ -25,7 +25,7 @@ fn config(rate: &'static str, quota: &'static str) -> impl FnOnce(String) -> Str
 async fn as_user(s: &Shield, user: &str, body: Value) -> u16 {
     let sig = shield_proxy::auth::sign_user(
         USER_SECRET.as_bytes(),
-        chrono::Utc::now().timestamp(),
+        shield_core::datetime::UtcDateTime::now().unix_timestamp(),
         Some("test-key"),
         user,
     );

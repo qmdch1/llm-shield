@@ -239,7 +239,7 @@ async fn queries_blocks_and_request_log() {
         target: "key:team-a".into(),
         action: "blocked",
         level: 1,
-        until: Some(e.clock.now() + chrono::Duration::minutes(10)),
+        until: Some(e.clock.now() + shield_core::datetime::SignedDuration::minutes(10)),
         strike_count: 1,
         request_id: None,
         actor: "auto".into(),

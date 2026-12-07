@@ -3,6 +3,7 @@
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
+use shield_core::datetime::{self, Time, UtcDateTime};
 use uuid::Uuid;
 
 /// Fixed message for policy blocks. Never reveals the detection reason.
@@ -87,31 +88,30 @@ impl ApiError {
     /// Token quota exhausted; retry after the next UTC midnight (daily) or
     /// the first of the next UTC month (monthly).
     pub fn quota_exceeded(period: crate::quota::QuotaPeriod) -> Self {
-        use chrono::Datelike;
-        let now = chrono::Utc::now();
-        let today = now.date_naive();
+        Self::quota_exceeded_at(period, UtcDateTime::now())
+    }
+
+    /// [`Self::quota_exceeded`] at `now` (one hour when the next period
+    /// start is beyond the supported date range).
+    pub(crate) fn quota_exceeded_at(period: crate::quota::QuotaPeriod, now: UtcDateTime) -> Self {
+        let today = now.date();
         let (next_day, msg) = match period {
-            crate::quota::QuotaPeriod::Daily => (
-                today.checked_add_days(chrono::Days::new(1)),
-                "Daily token quota exceeded.",
-            ),
+            crate::quota::QuotaPeriod::Daily => (today.next_day(), "Daily token quota exceeded."),
             crate::quota::QuotaPeriod::Monthly => (
-                today
-                    .with_day(1)
-                    .and_then(|d| d.checked_add_months(chrono::Months::new(1))),
+                crate::quota::first_of_next_month(today),
                 "Monthly token quota exceeded.",
             ),
         };
         let next = next_day
-            .and_then(|d| d.and_hms_opt(0, 0, 0))
-            .map(|t| t.and_utc());
+            .filter(|d| datetime::date_in_range(*d))
+            .map(|d| UtcDateTime::new(d, Time::MIDNIGHT));
         let mut e = Self::new(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limit_error",
             "quota_exceeded",
             msg,
         );
-        e.retry_after_s = Some(next.map_or(3600, |t| (t - now).num_seconds().max(1) as u64));
+        e.retry_after_s = Some(next.map_or(3600, |t| (t - now).whole_seconds().max(1) as u64));
         e
     }
 

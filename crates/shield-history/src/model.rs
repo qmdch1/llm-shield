@@ -2,9 +2,9 @@
 
 use std::net::IpAddr;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use shield_core::datetime::UtcDateTime;
 use shield_core::Severity;
 use uuid::Uuid;
 
@@ -20,8 +20,10 @@ pub struct Page<T> {
 /// Filters for `GET /admin/events`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct EventFilter {
-    pub from: Option<DateTime<Utc>>,
-    pub to: Option<DateTime<Utc>>,
+    #[serde(default, with = "shield_core::datetime::serde_rfc3339::option")]
+    pub from: Option<UtcDateTime>,
+    #[serde(default, with = "shield_core::datetime::serde_rfc3339::option")]
+    pub to: Option<UtcDateTime>,
     /// Exact severity.
     pub severity: Option<Severity>,
     #[serde(rename = "type")]
@@ -272,12 +274,12 @@ pub enum BlockOp {
         target: String,
         action: &'static str,
         level: u8,
-        until: Option<DateTime<Utc>>,
+        until: Option<UtcDateTime>,
         strike_count: u32,
         request_id: Option<Uuid>,
         actor: String,
         note: Option<String>,
-        at: DateTime<Utc>,
+        at: UtcDateTime,
     },
     /// `released` or `expired`.
     Remove {
@@ -285,7 +287,7 @@ pub enum BlockOp {
         action: &'static str,
         actor: String,
         note: Option<String>,
-        at: DateTime<Utc>,
+        at: UtcDateTime,
     },
 }
 
@@ -345,7 +347,7 @@ pub struct VerifyReport {
 #[derive(Debug, Clone)]
 pub struct RequestLogEntry {
     pub request_id: Uuid,
-    pub ts: DateTime<Utc>,
+    pub ts: UtcDateTime,
     pub key_id: Option<String>,
     pub user_id: Option<String>,
     pub client_ip: Option<IpAddr>,

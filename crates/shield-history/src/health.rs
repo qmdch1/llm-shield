@@ -137,7 +137,7 @@ impl Health {
                     component.to_string(),
                     Degraded {
                         reason: reason.to_string(),
-                        since: crate::clock::fmt_ts(chrono::Utc::now()),
+                        since: crate::clock::fmt_ts(shield_core::datetime::UtcDateTime::now()),
                         last_report: Instant::now(),
                     },
                 );

@@ -1,10 +1,10 @@
 //! Block list / auto-block extension point.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::datetime::UtcDateTime;
 use crate::types::{Finding, Principal, Source, Stage};
 
 /// An active block on a principal.
@@ -14,7 +14,8 @@ pub struct BlockInfo {
     /// Escalation level (1 = first block).
     pub level: u8,
     /// `None` = indefinite (manual release required).
-    pub until: Option<DateTime<Utc>>,
+    #[serde(default, with = "crate::datetime::serde_rfc3339::option")]
+    pub until: Option<UtcDateTime>,
     /// Violations within the window, including this one.
     pub strike_count: u32,
 }

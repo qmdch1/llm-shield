@@ -30,12 +30,12 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use shield_block::AutoBlock;
 use shield_core::browser::{browser_signal, system_hostnames, HostRule};
+use shield_core::datetime::{self, Rfc3339, SignedDuration, UtcDateTime};
 use shield_core::{
     Action, BlockInfo, EventKind, Principal, SecurityEvent, Severity, Source, Stage,
 };
@@ -718,8 +718,10 @@ async fn get_event(State(st): State<AdminState>, Path(id): Path<String>) -> ApiR
 #[derive(Deserialize)]
 struct StatsQuery {
     group_by: Option<StatsGroup>,
-    from: Option<DateTime<Utc>>,
-    to: Option<DateTime<Utc>>,
+    #[serde(default, with = "shield_core::datetime::serde_rfc3339::option")]
+    from: Option<UtcDateTime>,
+    #[serde(default, with = "shield_core::datetime::serde_rfc3339::option")]
+    to: Option<UtcDateTime>,
 }
 
 async fn stats(State(st): State<AdminState>, Query(q): Query<StatsQuery>) -> ApiResult {
@@ -927,7 +929,8 @@ struct CreateBlock {
     /// block that needs an explicit release (key/user revocation).
     duration_secs: Option<u64>,
     /// Absolute expiry (RFC 3339), alternative to `duration_secs`.
-    until: Option<DateTime<Utc>>,
+    #[serde(default, with = "shield_core::datetime::serde_rfc3339::option")]
+    until: Option<UtcDateTime>,
     reason: Option<String>,
 }
 
@@ -956,7 +959,10 @@ async fn create_block(
                 "duration_secs must be <= {MAX_BLOCK_SECS} (omit it for an indefinite block)"
             )))
         }
-        (Some(s), None) => Some(now + chrono::Duration::seconds(s as i64)),
+        (Some(s), None) => Some(datetime::saturating_add(
+            now,
+            SignedDuration::seconds(s as i64),
+        )),
         (None, Some(u)) if u <= now => {
             return Err(ApiError::BadRequest("until must be in the future".into()))
         }
@@ -989,7 +995,7 @@ async fn create_block(
         Json(json!({
             "target": info.target.to_string(),
             "level": info.level,
-            "until": info.until,
+            "until": info.until.map(Rfc3339),
             "actor": admin.0,
             "reason": reason,
         })),

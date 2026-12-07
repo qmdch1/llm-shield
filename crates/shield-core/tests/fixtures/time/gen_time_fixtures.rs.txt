@@ -1,3 +1,7 @@
+// Generator of these fixtures. It needs the chrono based sources it ran
+// against (commit ee953ff, before the migration to `time`):
+//   git worktree add old ee953ff && cp gen_time_fixtures.rs.txt old/crates/shield-core/tests/gen_time_fixtures.rs
+//   (cd old && TIME_FIXTURES_OUT=$PWD/out cargo test -p shield-core --test gen_time_fixtures)
 //! Generator of the golden timestamp fixtures in `tests/fixtures/time/`,
 //! run with the chrono 0.4.45 based code (before the migration to `time`):
 //!

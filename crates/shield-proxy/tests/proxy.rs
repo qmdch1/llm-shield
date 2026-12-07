@@ -673,7 +673,7 @@ async fn xff_honoured_from_trusted_proxy() {
     // The user header needs a signature bound to the API key (ING-2).
     let sig = shield_proxy::auth::sign_user(
         b"user-secret",
-        chrono::Utc::now().timestamp(),
+        shield_core::datetime::UtcDateTime::now().unix_timestamp(),
         Some("test-key"),
         "kim",
     );

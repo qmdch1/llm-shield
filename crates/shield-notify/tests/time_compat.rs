@@ -6,11 +6,11 @@
 use shield_notify::{test_event_body, CircuitState};
 
 mod imp {
-    //! Adapter over the implementation under test (chrono).
-    pub type Ts = chrono::DateTime<chrono::Utc>;
+    //! Adapter over the implementation under test (`shield_core::datetime`).
+    pub type Ts = shield_core::datetime::UtcDateTime;
 
     pub fn parse(s: &str) -> Ts {
-        s.parse().unwrap()
+        shield_core::datetime::parse_rfc3339(s).unwrap()
     }
 }
 

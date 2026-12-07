@@ -14,7 +14,6 @@ tracing.workspace = true
 thiserror.workspace = true
 ipnet.workspace = true
 uuid.workspace = true
-chrono.workspace = true
 http.workspace = true
 httparse = "1.10"
 base64 = "0.22"
