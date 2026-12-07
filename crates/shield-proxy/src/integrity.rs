@@ -45,6 +45,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
+use futures::StreamExt as _;
 use rand::seq::{IndexedRandom, SliceRandom};
 use rand::{Rng, RngExt};
 use serde_json::{json, Value};
@@ -945,7 +946,7 @@ impl ProbeDeps {
         &self,
         (rb, id): (reqwest::RequestBuilder, Uuid),
     ) -> Result<Value, FetchErr> {
-        let mut resp = rb
+        let resp = rb
             .send()
             .await
             .map_err(|e| FetchErr::Other(send_error(&e)))?;
@@ -974,10 +975,12 @@ impl ProbeDeps {
             let msg = format!("upstream status {status}");
             if UNSUPPORTED_STATUSES.contains(&status) {
                 let mut body = Vec::new();
-                while let Ok(Some(chunk)) = resp.chunk().await {
-                    body.extend_from_slice(&chunk);
-                    if body.len() > 16 * 1024 {
-                        break;
+                if let Ok(mut stream) = reply_body(resp) {
+                    while let Some(Ok(chunk)) = stream.next().await {
+                        body.extend_from_slice(&chunk);
+                        if body.len() > 16 * 1024 {
+                            break;
+                        }
                     }
                 }
                 if indicates_unsupported(status, &String::from_utf8_lossy(&body)) {
@@ -988,8 +991,13 @@ impl ProbeDeps {
             }
             return Err(msg.into());
         }
+        let mut stream = reply_body(resp)?;
         let mut buf = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(|e| send_error(&e))? {
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| match e {
+                crate::sse::UpstreamFailure::Transport(e) => send_error(&e),
+                e => e.to_string(),
+            })?;
             if buf.len() + chunk.len() > MAX_REPLY_BYTES {
                 return Err("upstream reply too large".into());
             }
@@ -1347,6 +1355,14 @@ impl ProbeDeps {
             .with_reason(reason);
         self.registry.publish(&ev).await;
     }
+}
+
+/// A probe reply body with its content coding removed, like every other
+/// upstream read ([`crate::decode::body`]); decoding stops at
+/// [`MAX_REPLY_BYTES`] plus the bomb ratio allowance.
+fn reply_body(resp: reqwest::Response) -> Result<crate::decode::Body, FetchErr> {
+    crate::decode::body_with_allowance(resp, MAX_REPLY_BYTES as u64)
+        .map_err(|_| "upstream reply has an unsupported content coding".into())
 }
 
 fn send_error(e: &reqwest::Error) -> String {
@@ -1898,5 +1914,71 @@ mod tests {
         assert!(!shared.note_persist(false));
         assert!(!shared.note_persist(true));
         assert!(shared.note_persist(false));
+    }
+
+    /// Serves one HTTP/1.1 reply per connection with `coding` and `body`.
+    async fn one_shot_upstream(coding: &'static str, body: Vec<u8>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => req.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                         content-encoding: {coding}\r\ncontent-length: {}\r\n\
+                         connection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn deps(upstream_base: String) -> ProbeDeps {
+        let cfg = IntegrityProbeConfig::default();
+        ProbeDeps {
+            shared: std::sync::Arc::new(IntegrityShared::new(&cfg, Vec::new())),
+            cfg,
+            shadow: false,
+            client: reqwest::Client::new(),
+            upstream_base,
+            api_key: None,
+            registry: Registry::new(),
+            require_request_id_echo: false,
+        }
+    }
+
+    /// Probe replies go through the same content decoding as proxied
+    /// upstream bodies: a gzip `/v1/models` list is read, an undecodable
+    /// coding is a probe error (not garbage JSON).
+    #[tokio::test]
+    async fn probe_replies_are_content_decoded() {
+        use std::io::Write as _;
+        let models = json!({"object":"list","data":[{"id":"m1"},{"id":"m2"}]}).to_string();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(models.as_bytes()).unwrap();
+        let d = deps(one_shot_upstream("gzip", gz.finish().unwrap()).await);
+        let listed = d.list_models().await.unwrap();
+        assert_eq!(
+            listed,
+            vec![("m1".to_string(), false), ("m2".to_string(), false)]
+        );
+
+        let d = deps(one_shot_upstream("br", models.into_bytes()).await);
+        let err = d.list_models().await.unwrap_err();
+        assert!(err.contains("content coding"), "{err}");
     }
 }

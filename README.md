@@ -64,15 +64,15 @@ Every block event is first written to the History DB (SHA-256 hash chain), then 
 
 ## Performance
 
-End-to-end results from the bundled `shield-bench` harness: full inspection pipeline (detection, policy, response DLP, history), mock OpenAI-compatible upstream, 16 concurrent clients, release build with mimalloc, Apple M4 Pro.
+End-to-end results from the bundled `shield-bench` harness: full inspection pipeline (detection, policy, response DLP, history), mock OpenAI-compatible upstream, 16 concurrent clients, release build with mimalloc, Apple M4 Pro; median of three 10-second runs.
 
 | Scenario | Throughput | p50 latency | p99 latency |
 |---|---|---|---|
-| Chat (2 KB response) | ~31,000 req/s | 0.51 ms | 0.85 ms |
-| Streaming (4-char deltas, 2 KB) | ~1,500 req/s | 10.3 ms | 15.6 ms |
-| Attack (blocked with 403) | ~80,000 req/s | 0.19 ms | 0.38 ms |
+| Chat (2 KB response) | ~33,000 req/s | 0.49 ms | 0.73 ms |
+| Streaming (4-char deltas, 2 KB) | ~2,000 req/s | 7.6 ms | 12.4 ms |
+| Attack (blocked with 403) | ~83,000 req/s | 0.19 ms | 0.33 ms |
 
-Streaming latency is the total for 512 deltas sent back to back by a zero-latency mock (about 20 µs of inspection per delta); against a real model generating tokens it adds only that per-token cost. The dangerous-code scanner in response DLP (D96, on by default in alert mode) accounts for about 6% of the chat figure.
+Streaming latency is the total for 512 deltas sent back to back by a zero-latency mock (about 15 µs of inspection per delta); against a real model generating tokens it adds only that per-token cost. The dangerous-code scanner in response DLP (D96, on by default in alert mode) accounts for about 5% of the chat figure.
 
 Reproduce:
 

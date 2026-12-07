@@ -107,7 +107,7 @@ impl Default for CodePolicy {
 /// itself. Inline code: backtick runs on one line, a run of the same
 /// length closes; an unclosed run makes the rest of the line code
 /// (backslash-escaped backticks are literal).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CodeTracker {
     /// Open fence: (char, run length).
     fence: Option<(char, usize)>,
@@ -131,9 +131,37 @@ pub struct CodeTracker {
 
 impl CodeTracker {
     pub fn feed(&mut self, text: &str) {
-        for c in text.chars() {
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if self.settled() {
+                // Only a newline, backtick or backslash can change a
+                // settled state: skip to the next one (ASCII, so a char
+                // boundary).
+                match bytes[i..]
+                    .iter()
+                    .position(|&b| matches!(b, b'\n' | b'`' | b'\\'))
+                {
+                    Some(n) => i += n,
+                    None => return,
+                }
+            }
+            let Some(c) = text[i..].chars().next() else {
+                return;
+            };
             self.push(c);
+            i += c.len_utf8();
         }
+    }
+
+    /// Mid-line after non-blank text, with no backtick run, inline-code
+    /// delimiter or escape pending: [`push`](Self::push) of any char other
+    /// than `\n`, `` ` `` and `\` leaves the state unchanged (blanks and
+    /// `~` only matter at the start of a line or while a leading run is
+    /// counted; other chars set `rest_nonblank`, already set, and resolve
+    /// an empty run).
+    fn settled(&self) -> bool {
+        self.started && !self.counting && self.rest_nonblank && self.pending == 0 && !self.escaped
     }
 
     /// True when the next char fed would be inside code.
@@ -268,6 +296,53 @@ mod tests {
         assert_eq!(code_at("```a`b\nX", "X"), [false]);
         // leading short runs are inline delimiters
         assert_eq!(code_at("`X` X\n``X`` X", "X"), [true, false, true, false]);
+    }
+
+    fn feed_per_char(text: &str) -> CodeTracker {
+        let mut t = CodeTracker::default();
+        for c in text.chars() {
+            t.push(c);
+        }
+        t
+    }
+
+    /// The skipping [`CodeTracker::feed`] ends in the same state as pushing
+    /// every char, for every prefix of texts mixing all the special chars.
+    #[test]
+    fn fast_feed_matches_per_char_push() {
+        let alphabet = [
+            'a', ' ', '\t', '\r', '\n', '`', '~', '\\', '한', '\u{200B}', 'Z',
+        ];
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut texts: Vec<String> = vec![
+            "a X\n```js\nX\n```\nX `X` X ``a`X`` X\n  ~~~\n  X\n  ~~~\nX".into(),
+            "````md\n```\nX\n```\nX\n````\nX\n```x\nX\n``` y\nX".into(),
+            r"a \`X` X \\`y` ~~~ z".into(),
+            "intro `a` b\n```py\nx = 1\n```\n``c`` d `e".into(),
+        ];
+        for _ in 0..400 {
+            let mut s = String::new();
+            for _ in 0..40 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                s.push(alphabet[(seed % alphabet.len() as u64) as usize]);
+            }
+            texts.push(s);
+        }
+        for s in &texts {
+            for (i, _) in s.char_indices().chain([(s.len(), ' ')]) {
+                let mut fast = CodeTracker::default();
+                fast.feed(&s[..i]);
+                assert_eq!(fast, feed_per_char(&s[..i]), "{:?}", &s[..i]);
+                // and fed in two pieces
+                let mut split = CodeTracker::default();
+                let mid = s[..i].char_indices().nth(i / 3).map_or(0, |(m, _)| m);
+                split.feed(&s[..mid]);
+                split.feed(&s[mid..i]);
+                assert_eq!(split, fast, "{:?}", &s[..i]);
+            }
+        }
     }
 
     #[test]
