@@ -90,6 +90,7 @@ fn block(target: &str, clock: &ManualClock) -> BlockOp {
         actor: "auto".into(),
         note: None,
         at: clock.now(),
+        kernel_drop: false,
     }
 }
 

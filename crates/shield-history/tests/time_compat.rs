@@ -305,6 +305,7 @@ async fn new_rows_keep_the_old_text_and_continue_the_chains() {
         actor: "auto".into(),
         note: None,
         at: e.clock.now(),
+        kernel_drop: false,
     })
     .unwrap();
     // Digest: same window text in the summary and the payload.
