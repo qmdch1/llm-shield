@@ -41,7 +41,8 @@
 //! 10. token quota reservation
 //! 11. forward upstream (cache salt, decoy tool, response inspection)
 //!
-//! Every response gets `Cache-Control: no-store` and `Vary` (D105).
+//! Every response gets `Cache-Control: no-store` (`no-store, no-cache` for
+//! event streams) and `Vary` (D105).
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -73,7 +74,9 @@ use crate::sse::StreamInspector;
 use crate::state::AppState;
 use shield_config::InboundAction;
 
-/// Upstream non-streaming responses larger than this are rejected.
+/// Largest upstream `GET /v1/models` body accepted. Non-streaming
+/// generation and embedding responses are limited by
+/// `upstream.max_response_mb` instead.
 const MAX_UPSTREAM_BODY: usize = 32 * 1024 * 1024;
 const DETECTOR: &str = "shield.proxy";
 /// Liveness endpoint path (also used by `shield health`).
@@ -126,7 +129,10 @@ const BODY_RATE_GRACE: Duration = Duration::from_secs(5);
 pub(crate) enum ConnEvent {
     /// `inbound.http.max_connections` reached: accepting is paused.
     MaxConnections,
-    /// `inbound.http.max_connections_per_ip` reached: connection dropped.
+    /// `inbound.http.max_connections_per_ip` reached: the connection is
+    /// answered with `429 Too Many Requests` (`Retry-After: 1`) and closed
+    /// (closed at once only when too many over-cap connections are being
+    /// answered already, see `server::OVER_CAP_RESPONDERS`).
     MaxConnectionsPerIp,
     /// More than `http2_max_streams_per_sec` streams on one connection:
     /// connection dropped, block-list violation (D7, Rapid Reset).
@@ -333,7 +339,20 @@ pub async fn handle(State(state): State<AppState>, req: Request) -> Response {
     if let Ok(v) = HeaderValue::from_str(&request_id.to_string()) {
         h.insert("x-request-id", v);
     }
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    // `no-cache` too for event streams: some intermediaries (and EventSource
+    // clients) only honour that one for SSE.
+    let sse = h
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim_start().starts_with("text/event-stream"));
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(if sse {
+            "no-store, no-cache"
+        } else {
+            "no-store"
+        }),
+    );
     h.insert(
         header::VARY,
         HeaderValue::from_static("Authorization, X-Shield-User, Origin"),
@@ -883,24 +902,38 @@ async fn handle_inner(
     // 4. Path / method allowlist.
     let endpoint = Endpoint::from_path(&path).filter(|_| cfg.inbound.allowed_paths.contains(&path));
     let Some(endpoint) = endpoint else {
-        if crate::probe::is_admin_probe(&path) {
-            cx.transport_event(
-                Category::AdminEndpointProbe,
-                "admin_endpoint_probe",
-                Severity::High,
-                "admin endpoint probe",
-                true,
-            )
-            .await;
-        } else {
-            cx.transport_event(
-                Category::PathNotAllowed,
-                "path_not_allowed",
-                Severity::Low,
-                "path not allowed",
-                false,
-            )
-            .await;
+        match crate::probe::classify(&path) {
+            crate::probe::ProbeClass::Probe => {
+                cx.transport_event(
+                    Category::AdminEndpointProbe,
+                    "admin_endpoint_probe",
+                    Severity::High,
+                    "admin endpoint probe",
+                    true,
+                )
+                .await;
+            }
+            // Health / discovery polls of chat front-ends: informational.
+            crate::probe::ProbeClass::Discovery => {
+                cx.transport_event(
+                    Category::PathNotAllowed,
+                    "path_not_allowed",
+                    Severity::Info,
+                    "path not allowed (health / discovery endpoint)",
+                    false,
+                )
+                .await;
+            }
+            crate::probe::ProbeClass::Other => {
+                cx.transport_event(
+                    Category::PathNotAllowed,
+                    "path_not_allowed",
+                    Severity::Low,
+                    "path not allowed",
+                    false,
+                )
+                .await;
+            }
         }
         return Err(route_not_found(&path, &cfg.inbound.allowed_paths));
     };
@@ -1300,9 +1333,12 @@ async fn handle_inner(
     ictx.shadow = shadow;
     // Cumulative risk (D45): a tripped principal is blocked before any
     // detector runs (in alert/shadow mode it is only recorded).
+    // Signed user, else key + client IP, else client IP; `None` for
+    // exempt principals (never_block_ip / trusted_proxies / never_block_*).
     let risk = &state.inner.risk;
-    let risk_on = inbound_on && risk.enabled();
-    let principal = crate::tenant::principal(&source);
+    let principal = risk.principal(cfg, &source);
+    let risk_on = inbound_on && risk.enabled() && principal.is_some();
+    let principal = principal.unwrap_or_default();
     let mut risk_findings = Vec::new();
     let mut skip_detectors = false;
     if risk_on {
@@ -1339,7 +1375,12 @@ async fn handle_inner(
             state.registry(),
             &ictx,
             &prepared.segments,
-            (timeout, cfg.guard.timeout.0, budget_bytes),
+            (
+                timeout,
+                cfg.guard.timeout.0,
+                budget_bytes,
+                cfg.guard.failure_policy,
+            ),
         )
         .await
     } else {
@@ -1434,13 +1475,6 @@ async fn handle_inner(
     } else {
         Action::Allow
     };
-    // Alert-level, non-blocking verdicts feed the cumulative score.
-    let near_miss = (!action.is_blocking())
-        .then(|| findings.iter().map(|f| f.score).fold(0.0f32, f32::max))
-        .filter(|&m| {
-            m >= cfg.inbound.thresholds.alert
-                || (m > 0.0 && matches!(action, Action::AllowWithAlert | Action::Redact(_)))
-        });
     if let Some(first) = risk_findings.first() {
         if !action.is_blocking() {
             action = Action::Block {
@@ -1454,20 +1488,27 @@ async fn handle_inner(
             reason: "detector_failure".into(),
         };
     }
-    if risk_on {
-        if action.is_blocking() {
-            risk.record_blocked(&principal, sketch);
-        } else if let Some(score) = near_miss {
-            if risk.record_alert(&principal, score) {
-                tracing::info!(principal = %principal, "cumulative risk threshold reached");
-            }
-        }
-    }
     // Fail-closed detector failures alone: Shield could not inspect the
     // request, the client did not attack. Still not forwarded, but no
-    // block-list violation and a retryable status.
+    // block-list violation, no risk score and a retryable status.
     let inspection_failed =
         action.is_blocking() && failure_only_block(state, &ictx, &findings, &result.failures);
+    // Only content new in this request counts (never system / tool
+    // definitions / re-sent history); fingerprints only for prompts blocked
+    // for their own latest user text.
+    if risk_on && !inspection_failed {
+        risk.record_verdict(
+            &principal,
+            crate::risk::RequestVerdict {
+                action: &action,
+                sketch,
+                fresh: &result.fresh,
+                policy: state.registry().policy.as_ref(),
+                ctx: &ictx,
+                skip_stages: &cfg.auto_block.no_auto_block_stages,
+            },
+        );
+    }
     if action.is_blocking() {
         let enforced = !shadow;
         let block = if inspection_failed {
@@ -1912,34 +1953,6 @@ const BUDGET_UNIT: usize = 1024;
 /// How long a response waits for budget before getting 503.
 const BUDGET_WAIT: Duration = Duration::from_secs(10);
 
-/// The buffered-response budget of `state` (`upstream.max_buffered_response_mb`),
-/// `None` when unlimited. Memory is a process-wide resource, but tests run
-/// many states in one process, so each state gets its own semaphore, kept
-/// in a small table keyed by the state's identity.
-fn response_budget(state: &AppState) -> Option<Arc<tokio::sync::Semaphore>> {
-    type Table = Vec<(
-        std::sync::Weak<crate::state::Inner>,
-        Arc<tokio::sync::Semaphore>,
-    )>;
-    static TABLE: std::sync::Mutex<Table> = std::sync::Mutex::new(Vec::new());
-    let mb = state.config().upstream.max_buffered_response_mb;
-    if mb == 0 {
-        return None;
-    }
-    let mut t = TABLE.lock().unwrap_or_else(|e| e.into_inner());
-    t.retain(|(w, _)| w.strong_count() > 0);
-    let me = Arc::as_ptr(&state.inner);
-    if let Some((_, s)) = t.iter().find(|(w, _)| w.as_ptr() == me) {
-        return Some(s.clone());
-    }
-    let units = usize::try_from(mb.saturating_mul(1024))
-        .unwrap_or(usize::MAX)
-        .min(tokio::sync::Semaphore::MAX_PERMITS);
-    let s = Arc::new(tokio::sync::Semaphore::new(units));
-    t.push((Arc::downgrade(&state.inner), s.clone()));
-    Some(s)
-}
-
 /// Grows `held` to cover `bytes` buffered bytes, waiting at most
 /// [`BUDGET_WAIT`].
 async fn charge_budget(
@@ -1996,7 +2009,8 @@ async fn read_limited(
     idle: Option<Duration>,
 ) -> Result<BufferedBody, ApiError> {
     check_encoding(resp.headers())?;
-    let budget = response_budget(state);
+    // `upstream.max_buffered_response_mb` (KiB permits; None: unlimited).
+    let budget = state.inner.response_budget.clone();
     let limit = match &budget {
         // A body that needs more than the whole budget could never get it.
         Some(_) => limit.min(

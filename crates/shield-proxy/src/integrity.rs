@@ -430,70 +430,14 @@ pub fn store_baselines(path: &Path, baselines: &HashMap<String, Baseline>) -> st
         })
         .collect();
     let doc = json!({"version": STATE_VERSION, "models": models});
-    write_atomic(path, doc.to_string().as_bytes(), |f, b| {
-        std::io::Write::write_all(f, b)
-    })
+    crate::state_file::write_atomic(path, doc.to_string().as_bytes())
 }
 
-/// Temp file + fsync + rename. The temp file is removed on any error after
-/// it was created. `write` is a seam for tests to simulate a full disk.
-fn write_atomic(
-    path: &Path,
-    data: &[u8],
-    write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.tmp", Uuid::now_v7().simple()));
-    let tmp = PathBuf::from(tmp);
-    let result = (|| {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
-        write(&mut f, data)?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
-}
-
-/// Removes stale `<state file name>*.tmp` regular files next to the state
+/// Removes stale `<state file>.<id>.tmp` regular files next to the state
 /// file (left by an earlier crash or full disk). Symlinks are never followed.
 /// Returns the number of files removed.
 pub fn sweep_stale_tmp(path: &Path) -> usize {
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-        return 0;
-    };
-    let dir = if dir.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        dir
-    };
-    let name = name.to_string_lossy().to_string();
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut removed = 0;
-    for e in rd.filter_map(Result::ok) {
-        let fname = e.file_name().to_string_lossy().to_string();
-        if fname.len() <= name.len() || !fname.starts_with(&name) || !fname.ends_with(".tmp") {
-            continue;
-        }
-        let p = e.path();
-        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file())
-            && std::fs::remove_file(&p).is_ok()
-        {
-            removed += 1;
-        }
-    }
+    let removed = crate::state_file::sweep_stale_tmp(path);
     if removed > 0 {
         tracing::info!(target: "shield::integrity", removed, path = %path.display(), "removed stale integrity temp files");
     }
@@ -837,6 +781,26 @@ impl IntegrityShared {
 
 // ---------------------------------------------------------------- probe task
 
+/// A tolerated `x-request-id` mismatch on a probe reply is logged at most
+/// this often (the proxy path reports it as a rate-limited event).
+const ECHO_MISMATCH_LOG_EVERY: Duration = Duration::from_secs(3600);
+
+fn log_tolerated_echo_mismatch(id: Uuid) {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let now = std::time::Instant::now();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|t| now.duration_since(t) < ECHO_MISMATCH_LOG_EVERY) {
+        return;
+    }
+    *last = Some(now);
+    tracing::warn!(
+        target: "shield::integrity",
+        request_id = %id,
+        "integrity probe: upstream x-request-id does not match Shield's (not enforced: \
+         upstream.require_request_id_echo is false)"
+    );
+}
+
 /// Everything the probe needs from `AppState`.
 pub(crate) struct ProbeDeps {
     pub cfg: IntegrityProbeConfig,
@@ -846,8 +810,9 @@ pub(crate) struct ProbeDeps {
     pub api_key: Option<String>,
     pub registry: Registry,
     pub shared: std::sync::Arc<IntegrityShared>,
-    /// `upstream.require_request_id_echo`: a successful probe reply without
-    /// our `x-request-id` is a probe failure (a wrong id always is).
+    /// `upstream.require_request_id_echo`: a probe reply with a foreign
+    /// `x-request-id`, or a successful one without ours, is a probe failure
+    /// (otherwise a foreign id is only logged, like on the proxy path).
     pub require_request_id_echo: bool,
 }
 
@@ -991,6 +956,12 @@ impl ProbeDeps {
             resp.status().is_success(),
         ) {
             Ok(()) => {}
+            // Same rule as the proxy path: without
+            // `require_request_id_echo` a foreign id (a gateway in between
+            // that sets its own) is tolerated and only logged.
+            Err(crate::handler::EchoFailure::Mismatch) if !self.require_request_id_echo => {
+                log_tolerated_echo_mismatch(id);
+            }
             Err(crate::handler::EchoFailure::Mismatch) => {
                 return Err("upstream x-request-id mismatch".into());
             }
@@ -1852,7 +1823,7 @@ mod tests {
     #[test]
     fn tmp_file_removed_when_write_fails() {
         let path = tmp_path("wfail.json");
-        let err = write_atomic(&path, b"{}", |f, b| {
+        let err = crate::state_file::write_atomic_with(&path, b"{}", |f, b| {
             std::io::Write::write_all(f, &b[..1])?;
             Err(std::io::Error::other("disk full"))
         });

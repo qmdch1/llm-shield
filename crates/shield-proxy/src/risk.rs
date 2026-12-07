@@ -94,7 +94,8 @@
 //! never followed) when something changed, and [`RiskTracker::new`] loads
 //! them, applying decay for the wall-clock time elapsed, after removing
 //! stale temp files a crash or full disk left behind. After repeated write
-//! failures, periodic writes back off (up to [`MAX_SAVE_BACKOFF`]) and are
+//! failures, periodic writes back off (up to
+//! [`MAX_SAVE_BACKOFF`](crate::state_file::MAX_SAVE_BACKOFF)) and are
 //! logged once per failure streak. The file also carries the shingle hash
 //! key, otherwise old sketches could not be compared with new ones. A
 //! missing, oversized ([`MAX_STATE_READ`]), corrupt or foreign file is
@@ -115,7 +116,7 @@ use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -125,9 +126,13 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use shield_config::{Config, RiskConfig};
 use shield_core::{Action, Category, Finding, InspectCtx, PolicyEngine, Source, Stage, Thresholds};
-use uuid::Uuid;
 
 use crate::pipeline::FreshContent;
+use crate::state_file::{sweep_stale_tmp, write_atomic, FailureLog, SaveBackoff};
+#[cfg(test)]
+use crate::state_file::{write_atomic_with, BACKOFF_AFTER, MAX_SAVE_BACKOFF};
+#[cfg(test)]
+use uuid::Uuid;
 
 /// Detector id of risk findings.
 pub(crate) const DETECTOR: &str = "shield.risk";
@@ -173,10 +178,6 @@ pub(crate) const MAX_UNITS: usize = 64;
 const MIN_UNIT_BYTES: usize = 12;
 /// Hashes of counted fresh content kept per principal (within `window`).
 pub(crate) const MAX_COUNTED: usize = 32;
-/// Periodic writes are skipped for up to this long after repeated failures.
-pub(crate) const MAX_SAVE_BACKOFF: Duration = Duration::from_secs(30 * 60);
-/// Consecutive write failures before periodic writes back off.
-const BACKOFF_AFTER: u32 = 3;
 
 /// Fingerprint kept for a blocked prompt (no Bloom filter): per bucket the
 /// smallest shingle hash, and the filter bit of that shingle (a uniform
@@ -624,12 +625,8 @@ pub(crate) struct RiskTracker {
     dirty: AtomicBool,
     /// Serializes writers so an older snapshot never replaces a newer one.
     save_lock: Mutex<()>,
-    /// The last write failed (log once, not every minute).
-    save_failing: AtomicBool,
-    /// Consecutive failed writes.
-    save_failures: AtomicU32,
-    /// Periodic writes are skipped until then (backoff after failures).
-    save_retry_at: Mutex<Option<Instant>>,
+    /// Write failure streak and back-off (log once, not every minute).
+    save_backoff: SaveBackoff,
     /// Built from the configuration on first use.
     exemptions: OnceLock<Exemptions>,
 }
@@ -666,13 +663,14 @@ impl RiskTracker {
             state_path: state_path.filter(|_| cfg.enabled && cfg.persist),
             dirty: AtomicBool::new(false),
             save_lock: Mutex::new(()),
-            save_failing: AtomicBool::new(false),
-            save_failures: AtomicU32::new(0),
-            save_retry_at: Mutex::new(None),
+            save_backoff: SaveBackoff::default(),
             exemptions: OnceLock::new(),
         };
         if let Some(path) = t.state_path.clone() {
-            sweep_stale_tmp(&path);
+            let removed = sweep_stale_tmp(&path);
+            if removed > 0 {
+                tracing::info!(target: "shield::risk", removed, path = %path.display(), "removed stale risk state temp files");
+            }
             t.restore(&path, now, wall);
         }
         t
@@ -681,7 +679,6 @@ impl RiskTracker {
     /// The risk principal of a request, or `None` when it is exempt (see
     /// the module docs). `cfg` must be the configuration this tracker was
     /// built from (its exemptions are read once).
-    #[allow(dead_code)] // wired at the handler.rs risk call site
     pub(crate) fn principal(&self, cfg: &Config, source: &Source) -> Option<String> {
         let ex = self.exemptions.get_or_init(|| Exemptions::from_config(cfg));
         let bucket = || crate::ratelimit::ip_key(&source.client_ip, ex.v6_prefix);
@@ -697,7 +694,6 @@ impl RiskTracker {
     /// Clears every principal `matches` accepts (score, trip, fingerprints,
     /// counted content). Returns how many were removed. For an admin
     /// release; see [`forgive_key`](Self::forgive_key) and friends.
-    #[allow(dead_code)] // for the admin release path (not wired yet)
     pub(crate) fn forgive(&self, matches: impl Fn(&str) -> bool) -> usize {
         let mut n = 0;
         for shard in &self.shards {
@@ -714,16 +710,16 @@ impl RiskTracker {
     }
 
     /// Clears an API key (every client IP it was tracked from, and its
-    /// signed users).
-    #[allow(dead_code)] // for the admin release path (not wired yet)
+    /// signed users; also a `key:<id>` entry restored from a state file of
+    /// a version that tracked keys without the client IP).
     pub(crate) fn forgive_key(&self, key: &str) -> usize {
+        let legacy = format!("key:{key}");
         let at = format!("key:{key}@");
         let user = format!("user:{key}:");
-        self.forgive(|p| p.starts_with(&at) || p.starts_with(&user))
+        self.forgive(|p| p == legacy || p.starts_with(&at) || p.starts_with(&user))
     }
 
     /// Clears a signed user (under any key).
-    #[allow(dead_code)] // for the admin release path (not wired yet)
     pub(crate) fn forgive_user(&self, user: &str) -> usize {
         self.forgive(|p| {
             p.strip_prefix("user:")
@@ -732,10 +728,13 @@ impl RiskTracker {
         })
     }
 
-    /// Clears a client IP (anonymous, and every key tracked from it).
-    #[allow(dead_code)] // for the admin release path (not wired yet)
-    pub(crate) fn forgive_ip(&self, ip: IpAddr) -> usize {
-        let v6 = self.exemptions.get().map_or(64, |e| e.v6_prefix);
+    /// Clears a client IP (anonymous, and every key tracked from it). `cfg`
+    /// as for [`principal`](Self::principal) (IPv6 aggregation).
+    pub(crate) fn forgive_ip(&self, cfg: &Config, ip: IpAddr) -> usize {
+        let v6 = self
+            .exemptions
+            .get_or_init(|| Exemptions::from_config(cfg))
+            .v6_prefix;
         let b = crate::ratelimit::ip_key(&ip, v6).to_string();
         let anon = format!("ip:{b}");
         let tail = format!("@{b}");
@@ -842,15 +841,6 @@ impl RiskTracker {
         s * (1.0 + t)
     }
 
-    /// Records a non-blocking alert-level verdict. Returns true when this
-    /// request tripped the principal. Prefer
-    /// [`record_verdict`](Self::record_verdict), which counts only content
-    /// new in the request.
-    #[allow(dead_code)] // superseded by `record_verdict` (handler.rs call site)
-    pub(crate) fn record_alert(&self, principal: &str, score: f32) -> bool {
-        self.record_alert_at(principal, score, Instant::now())
-    }
-
     /// Records a request after its inbound verdict:
     ///
     /// * blocked: keeps the fingerprint of the latest user text, but only
@@ -862,7 +852,6 @@ impl RiskTracker {
     ///   counted; the request adds the contribution of the highest one.
     ///
     /// Returns true when this request tripped the principal.
-    #[allow(dead_code)] // wired at the handler.rs risk call site
     pub(crate) fn record_verdict(&self, principal: &str, v: RequestVerdict<'_>) -> bool {
         self.record_verdict_at(principal, v, Instant::now())
     }
@@ -949,6 +938,9 @@ impl RiskTracker {
         tripped
     }
 
+    /// Adds one alert-level score without the fresh-content bookkeeping
+    /// (tests of the accumulation and persistence).
+    #[cfg(test)]
     fn record_alert_at(&self, principal: &str, score: f32, now: Instant) -> bool {
         if !self.cfg.enabled || !(score.is_finite() && score > 0.0) {
             return false;
@@ -966,14 +958,8 @@ impl RiskTracker {
         })
     }
 
-    /// Records a blocked request's fingerprint. Prefer
-    /// [`record_verdict`](Self::record_verdict), which keeps it only when
-    /// the latest user text itself was blocked.
-    #[allow(dead_code)] // superseded by `record_verdict` (handler.rs call site)
-    pub(crate) fn record_blocked(&self, principal: &str, sketch: Option<Sketch>) {
-        self.record_blocked_at(principal, sketch, Instant::now())
-    }
-
+    /// Records a blocked request's fingerprint (see
+    /// [`record_verdict`](Self::record_verdict) for when).
     fn record_blocked_at(&self, principal: &str, sketch: Option<Sketch>, now: Instant) {
         let Some(sketch) = sketch.filter(|_| self.cfg.enabled) else {
             return;
@@ -1056,45 +1042,37 @@ impl RiskTracker {
 
     /// Writes the state file if something changed (logs failures). With
     /// `wait` false (periodic writes), returns at once when another write
-    /// is in progress, and after [`BACKOFF_AFTER`] consecutive failures
-    /// skips writes for a growing interval (up to [`MAX_SAVE_BACKOFF`]); a
+    /// is in progress, and after
+    /// [`BACKOFF_AFTER`](crate::state_file::BACKOFF_AFTER) consecutive
+    /// failures skips writes for a growing interval (up to
+    /// [`MAX_SAVE_BACKOFF`](crate::state_file::MAX_SAVE_BACKOFF)); a
     /// waiting write (shutdown) always tries.
     pub(crate) fn persist(&self, wait: bool) {
         self.persist_at(wait, Instant::now(), wall_ms());
     }
 
     fn persist_at(&self, wait: bool, now: Instant, wall: u64) {
-        if !wait {
-            let retry = *self.save_retry_at.lock().unwrap_or_else(|e| e.into_inner());
-            if retry.is_some_and(|t| now < t) {
-                return;
-            }
+        if !wait && self.save_backoff.skip(now) {
+            return;
         }
         match self.save_at(wait, now, wall) {
             Ok(_) => {
-                self.save_failures.store(0, Ordering::Relaxed);
-                *self.save_retry_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                if self.save_failing.swap(false, Ordering::Relaxed) {
+                if self.save_backoff.succeeded() {
                     tracing::info!(target: "shield::risk", "risk state written again");
                 }
             }
             Err(e) => {
                 let path = self.state_path.as_deref().unwrap_or(Path::new(STATE_FILE));
-                let n = self.save_failures.fetch_add(1, Ordering::Relaxed) + 1;
-                if n >= BACKOFF_AFTER {
-                    let secs = 60u64.saturating_mul(1 << (n - BACKOFF_AFTER).min(5));
-                    let backoff = Duration::from_secs(secs).min(MAX_SAVE_BACKOFF);
-                    *self.save_retry_at.lock().unwrap_or_else(|e| e.into_inner()) =
-                        now.checked_add(backoff);
-                    if n == BACKOFF_AFTER {
+                match self.save_backoff.failed(now) {
+                    (n, FailureLog::BackingOff) => {
                         tracing::warn!(target: "shield::risk", path = %path.display(), error = %e, failures = n, "risk state writes keep failing; retrying less often (up to every 30m)");
-                        return;
                     }
-                }
-                if self.save_failing.swap(true, Ordering::Relaxed) {
-                    tracing::debug!(target: "shield::risk", path = %path.display(), error = %e, failures = n, "cannot write risk state");
-                } else {
-                    tracing::warn!(target: "shield::risk", path = %path.display(), error = %e, "cannot write risk state (will retry)");
+                    (n, FailureLog::Repeat) => {
+                        tracing::debug!(target: "shield::risk", path = %path.display(), error = %e, failures = n, "cannot write risk state");
+                    }
+                    (_, FailureLog::First) => {
+                        tracing::warn!(target: "shield::risk", path = %path.display(), error = %e, "cannot write risk state (will retry)");
+                    }
                 }
             }
         }
@@ -1305,80 +1283,6 @@ fn read_state(path: &Path) -> Option<StateFile> {
     }
 }
 
-/// Writes `data` to a new 0600 temp file in `path`'s directory and renames
-/// it over `path` (a symlink at `path` is replaced, not followed). The temp
-/// file is removed on any error (a full disk must not leave a partial file
-/// behind per attempt).
-fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    write_atomic_with(path, data, |f, d| f.write_all(d))
-}
-
-/// [`write_atomic`] with the write step injectable (tests simulate a full
-/// disk).
-fn write_atomic_with(
-    path: &Path,
-    data: &[u8],
-    write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.tmp", Uuid::now_v7().simple()));
-    let tmp = PathBuf::from(tmp);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(&tmp)?;
-    let result = write(&mut f, data)
-        .and_then(|()| f.sync_all())
-        .and_then(|()| {
-            drop(f);
-            std::fs::rename(&tmp, path)
-        });
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
-}
-
-/// Removes temp files of earlier writes (`<state file>.<id>.tmp`, regular
-/// files only, symlinks are not followed) left by a crash or a full disk.
-/// Returns how many were removed.
-pub(crate) fn sweep_stale_tmp(path: &Path) -> usize {
-    let (Some(name), Some(dir)) = (path.file_name(), path.parent()) else {
-        return 0;
-    };
-    let dir = if dir.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        dir
-    };
-    let prefix = format!("{}.", name.to_string_lossy());
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut removed = 0;
-    for e in entries.flatten() {
-        let f = e.file_name();
-        let f = f.to_string_lossy();
-        if !(f.starts_with(&prefix) && f.ends_with(".tmp") && f.len() > prefix.len() + 4) {
-            continue;
-        }
-        let p = e.path();
-        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file())
-            && std::fs::remove_file(&p).is_ok()
-        {
-            removed += 1;
-        }
-    }
-    if removed > 0 {
-        tracing::info!(target: "shield::risk", removed, dir = %dir.display(), "removed stale risk state temp files");
-    }
-    removed
-}
-
 /// SplitMix64 finalizer.
 fn mix(mut z: u64) -> u64 {
     z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -1558,8 +1462,8 @@ mod tests {
             let p = format!("ip:10.0.0.{i}");
             assert_eq!(t.assess(&p, s.as_ref()), Assessment::default());
         }
-        assert!(!t.record_alert("key:a", 0.0));
-        t.record_blocked("key:a", None);
+        assert!(!t.record_alert_at("key:a", 0.0, Instant::now()));
+        t.record_blocked_at("key:a", None, Instant::now());
         assert_eq!(t.len(), 0);
     }
 
@@ -1696,7 +1600,7 @@ mod tests {
         });
         assert!(t.sketch(ATTACK).is_none());
         for _ in 0..20 {
-            assert!(!t.record_alert("key:a", 1.0));
+            assert!(!t.record_alert_at("key:a", 1.0, Instant::now()));
         }
         assert_eq!(t.assess("key:a", None), Assessment::default());
         assert_eq!(t.len(), 0);
@@ -1908,7 +1812,7 @@ mod tests {
     fn nan_and_non_positive_scores_are_ignored() {
         let t = tracker(&cfg());
         for s in [f32::NAN, f32::INFINITY, 0.0, -1.0] {
-            assert!(!t.record_alert("key:a", s));
+            assert!(!t.record_alert_at("key:a", s, Instant::now()));
         }
         assert_eq!(t.len(), 0);
     }

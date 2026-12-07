@@ -66,6 +66,11 @@ pub(crate) struct Inner {
     pub event_gate: EventGate,
     /// Cumulative principal risk and oracle detection (D45, D75).
     pub risk: RiskTracker,
+    /// Budget for non-streaming upstream response bodies held in memory at
+    /// once, in KiB permits (`upstream.max_buffered_response_mb`; `None`:
+    /// unlimited). Per state, not per process: tests run many states in
+    /// one process.
+    pub response_budget: Option<Arc<Semaphore>>,
     /// Optional components disabled at startup: `(component, reason)`.
     pub disabled: Vec<(&'static str, String)>,
 }
@@ -150,6 +155,14 @@ impl AppState {
             .map(JwtVerifier::new)
             .transpose()
             .map_err(BuildError::Jwt)?;
+        let response_budget = match config.upstream.max_buffered_response_mb {
+            0 => None,
+            mb => Some(Arc::new(Semaphore::new(
+                usize::try_from(mb.saturating_mul(1024))
+                    .unwrap_or(usize::MAX)
+                    .min(Semaphore::MAX_PERMITS),
+            ))),
+        };
         Ok(Self {
             inner: Arc::new(Inner {
                 auth: Authenticator::from_config(&config.auth),
@@ -176,6 +189,7 @@ impl AppState {
                     config.inbound.thresholds,
                     sqlite_dir(&config.history.url).map(|d| d.join(crate::risk::STATE_FILE)),
                 ),
+                response_budget,
                 client,
                 registry,
                 config,
@@ -282,6 +296,36 @@ impl AppState {
                 Err(_) => inner.quota.persist(false),
             }
         }
+    }
+
+    /// Forgets the cumulative risk state (scores, trips, oracle
+    /// fingerprints) a block-list principal covers: a user every
+    /// `user:<key>:<user>` entry, a key its `key:<key>@<ip>` and
+    /// `user:<key>:*` entries, an IP its anonymous entry and every key
+    /// tracked from it. Returns how many risk principals were cleared.
+    pub fn forget_risk(&self, p: &shield_core::Principal) -> usize {
+        let risk = &self.inner.risk;
+        match p {
+            shield_core::Principal::User(u) => risk.forgive_user(u),
+            shield_core::Principal::Key(k) => risk.forgive_key(k),
+            shield_core::Principal::Ip(ip) => risk.forgive_ip(&self.inner.config, *ip),
+        }
+    }
+
+    /// A block-list release hook (`shield_block::AutoBlock::add_release_hook`)
+    /// running [`forget_risk`](Self::forget_risk), so an admin release or
+    /// forgive also ends a cumulative-risk lockout. Holds the state weakly
+    /// (the block list is part of this state's registry).
+    pub fn risk_release_hook(&self) -> Arc<dyn Fn(&shield_core::Principal) + Send + Sync> {
+        let weak = Arc::downgrade(&self.inner);
+        Arc::new(move |p| {
+            if let Some(inner) = weak.upgrade() {
+                let n = AppState { inner }.forget_risk(p);
+                if n > 0 {
+                    tracing::info!(target: "shield::risk", principal = %p, cleared = n, "risk state forgotten on release");
+                }
+            }
+        })
     }
 
     /// Writes risk scores and oracle fingerprints to `risk-state.json` if

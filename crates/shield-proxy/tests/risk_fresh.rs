@@ -1,11 +1,6 @@
 //! Review round 3: cumulative risk counts only content that is new in a
 //! request, per key *and* client IP, never for exempt addresses; the oracle
 //! ignores a shared template and is not fed by its own blocks.
-//!
-//! The tests that go through the handler's risk call site are ignored until
-//! handler.rs calls `RiskTracker::principal` / `RiskTracker::record_verdict`
-//! (see the risk module docs); run them with `-- --ignored`. The
-//! tool-result stage tests need no handler change.
 mod common;
 
 use std::sync::Arc;
@@ -44,7 +39,6 @@ fn conv(msgs: Value) -> Value {
 }
 
 #[tokio::test]
-#[ignore = "needs the handler.rs risk call-site patch (RiskTracker::record_verdict)"]
 async fn an_early_alert_turn_is_not_rescored_on_every_turn() {
     let bl = Arc::new(TestBlockList::default());
     let s = start(xff, setup(&bl)).await;
@@ -66,7 +60,6 @@ async fn an_early_alert_turn_is_not_rescored_on_every_turn() {
 }
 
 #[tokio::test]
-#[ignore = "needs the handler.rs risk call-site patch (RiskTracker::record_verdict)"]
 async fn system_prompts_never_count() {
     let bl = Arc::new(TestBlockList::default());
     let s = start(xff, setup(&bl)).await;
@@ -80,7 +73,6 @@ async fn system_prompts_never_count() {
 }
 
 #[tokio::test]
-#[ignore = "needs the handler.rs risk call-site patch (RiskTracker::record_verdict)"]
 async fn a_shared_key_trips_only_from_the_offending_ip() {
     let bl = Arc::new(TestBlockList::default());
     let s = start(xff, setup(&bl)).await;
@@ -111,7 +103,6 @@ async fn a_shared_key_trips_only_from_the_offending_ip() {
 }
 
 #[tokio::test]
-#[ignore = "needs the handler.rs risk call-site patch (RiskTracker::record_verdict)"]
 async fn never_block_ip_is_not_tracked() {
     let bl = Arc::new(TestBlockList::default());
     let s = start(
@@ -130,6 +121,42 @@ async fn never_block_ip_is_not_tracked() {
     }
 }
 
+/// The release hook the binary registers on the block list: an admin
+/// release / forgive of a key or IP ends a cumulative-risk lockout of the
+/// principals it covers, and only those.
+#[tokio::test]
+async fn releasing_a_block_principal_forgets_its_risk() {
+    use shield_core::Principal;
+    for (release, ip) in [
+        (Principal::Key("test-key".into()), "10.0.0.66"),
+        (Principal::Ip("10.0.0.77".parse().unwrap()), "10.0.0.77"),
+    ] {
+        let bl = Arc::new(TestBlockList::default());
+        let slot: Arc<std::sync::Mutex<Option<shield_proxy::AppState>>> = Arc::default();
+        let s = start_with(xff, setup(&bl), |_| {}, {
+            let slot = slot.clone();
+            move |st| {
+                *slot.lock().unwrap() = Some(st.clone());
+                st
+            }
+        })
+        .await;
+        for i in 0..4 {
+            let body = chat_body(&format!("SUSPICIOUS probe {i}"), false);
+            assert_eq!(chat_from(&s, &body, ip).await, 200);
+        }
+        let hello = chat_body("hello", false);
+        assert_eq!(chat_from(&s, &hello, ip).await, 403, "{release}: tripped");
+        let state = slot.lock().unwrap().clone().unwrap();
+        // Another principal: still tripped.
+        assert_eq!(state.forget_risk(&Principal::Key("other".into())), 0);
+        assert_eq!(state.forget_risk(&Principal::User("alice".into())), 0);
+        assert_eq!(chat_from(&s, &hello, ip).await, 403, "{release}");
+        (state.risk_release_hook())(&release);
+        assert_eq!(chat_from(&s, &hello, ip).await, 200, "{release}: forgotten");
+    }
+}
+
 const TEMPLATE: &str = "You are the ACME internal knowledge assistant. Answer the employee's question using only the documents provided between the docs tags. Cite the document title in square brackets after each sentence that uses it. If the answer is not contained in the documents, say that you do not know and suggest contacting the IT helpdesk at extension 4400. Keep answers under 200 words. Format dates as YYYY-MM-DD.";
 
 fn rag(doc: &str, q: &str) -> Value {
@@ -140,7 +167,6 @@ fn rag(doc: &str, q: &str) -> Value {
 }
 
 #[tokio::test]
-#[ignore = "needs the handler.rs risk call-site patch (RiskTracker::record_verdict)"]
 async fn a_rag_template_is_not_locked_out_after_blocked_documents() {
     let bl = Arc::new(TestBlockList::default());
     let s = start(xff, setup(&bl)).await;

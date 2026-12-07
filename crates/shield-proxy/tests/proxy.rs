@@ -269,6 +269,43 @@ async fn path_not_allowed_and_admin_probe() {
     assert_eq!(other.len(), 1);
 }
 
+/// Health / discovery polls are `path_not_allowed` at `info` (no strike);
+/// other unknown paths stay `low`.
+#[tokio::test]
+async fn discovery_paths_are_info_unknown_paths_low() {
+    for (path, want) in [
+        ("/api/tags", shield_core::Severity::Info),
+        ("/random", shield_core::Severity::Low),
+    ] {
+        let bl = Arc::new(TestBlockList::default());
+        let s = start(no_tweak, {
+            let bl = bl.clone();
+            |r| r.with_blocklist(bl)
+        })
+        .await;
+        let resp = s
+            .client
+            .get(format!("{}{path}", s.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 404, "{path}");
+        let evs = s
+            .events_where(|e| {
+                e.findings
+                    .iter()
+                    .any(|f| f.category == Category::PathNotAllowed)
+            })
+            .await;
+        assert_eq!(evs.len(), 1, "{path}");
+        assert_eq!(evs[0].severity, want, "{path}");
+        assert!(
+            bl.violations.lock().unwrap().is_empty(),
+            "{path}: no strike"
+        );
+    }
+}
+
 #[tokio::test]
 async fn path_allowlist_from_config() {
     let s = start(

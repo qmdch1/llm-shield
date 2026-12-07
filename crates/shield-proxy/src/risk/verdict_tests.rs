@@ -323,6 +323,8 @@ fn forgive_clears_a_principal_for_admin_release() {
         "user:k:alice",
         "ip:10.0.0.1",
         "key:other@10.0.0.1",
+        // Restored from an older state file (keys without the client IP).
+        "key:k",
     ]
     .iter()
     .enumerate()
@@ -339,9 +341,12 @@ fn forgive_clears_a_principal_for_admin_release() {
     }
     assert_eq!(t.forgive_user("alice"), 1);
     assert!(!tripped(&t, "user:k:alice", now));
-    assert_eq!(t.forgive_ip("10.0.0.1".parse::<IpAddr>().unwrap()), 3);
+    assert_eq!(
+        t.forgive_ip(&config(""), "10.0.0.1".parse::<IpAddr>().unwrap()),
+        3
+    );
     assert!(tripped(&t, "key:k@10.0.0.2", now));
-    assert_eq!(t.forgive_key("k"), 1);
+    assert_eq!(t.forgive_key("k"), 2);
     assert_eq!(t.len(), 0);
     assert!(t.needs_save() || t.state_path.is_none());
 }
@@ -618,15 +623,15 @@ fn repeated_write_failures_back_off() {
     for i in 0..BACKOFF_AFTER {
         t.persist_at(false, now + Duration::from_secs(u64::from(i)), WALL_MS);
     }
-    assert_eq!(t.save_failures.load(Ordering::Relaxed), BACKOFF_AFTER);
-    let retry = t.save_retry_at.lock().unwrap().expect("backing off");
+    assert_eq!(t.save_backoff.failures(), BACKOFF_AFTER);
+    let retry = t.save_backoff.retry_at().expect("backing off");
     assert!(retry > now);
     // Periodic writes are skipped while backing off (no new attempt)...
     t.persist_at(false, now + Duration::from_secs(10), WALL_MS);
-    assert_eq!(t.save_failures.load(Ordering::Relaxed), BACKOFF_AFTER);
+    assert_eq!(t.save_backoff.failures(), BACKOFF_AFTER);
     // ... a shutdown write still tries, and the change is not lost.
     t.persist_at(true, now + Duration::from_secs(11), WALL_MS);
-    assert_eq!(t.save_failures.load(Ordering::Relaxed), BACKOFF_AFTER + 1);
+    assert_eq!(t.save_backoff.failures(), BACKOFF_AFTER + 1);
     assert!(t.needs_save());
     assert!(retry - now <= MAX_SAVE_BACKOFF);
 }

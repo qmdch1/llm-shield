@@ -272,6 +272,7 @@ pub fn router(state: AdminState) -> Router {
         .route("/admin/blocks/{target}", delete(revoke_block))
         .route("/admin/blocks/history", get(block_history))
         .route("/admin/blocks/{target}/release", post(release_block))
+        .route("/admin/blocks/{target}/forgive", post(forgive_block))
         .route("/admin/deliveries", get(list_deliveries))
         .route("/admin/deliveries/{id}/retry", post(retry_delivery))
         .route(
@@ -869,6 +870,51 @@ async fn do_release(st: &AdminState, actor: &str, target: &str, note: Option<Str
     Ok(Json(
         json!({ "released": principal.to_string(), "level": level }),
     ))
+}
+
+/// `POST /admin/blocks/{target}/forgive`: releases the principal's
+/// blocks if any and, also without an active block, clears its strikes and
+/// escalation history (the next block starts at level 1) and its
+/// cumulative risk state (release hooks), e.g. after fixing a client that
+/// produced false positives. Audited like a release (`forgiven` /
+/// `released` audit row, `principal.released` event).
+async fn forgive_block(
+    State(st): State<AdminState>,
+    Extension(admin): Extension<AdminId>,
+    Path(target): Path<String>,
+    body: Option<Json<ReleaseBody>>,
+) -> ApiResult {
+    let note = check_note(body.and_then(|b| b.0.note))?;
+    let blocks = st
+        .blocks
+        .as_ref()
+        .ok_or(ApiError::Unavailable("auto-block is not running"))?;
+    let principal: Principal = target.parse().map_err(ApiError::BadRequest)?;
+    let f = blocks.forgive(&principal, &admin.0, note);
+    let ev = SecurityEvent::new(
+        EventKind::PrincipalReleased,
+        Source::from_peer(principal_ip(&f.target)),
+        Stage::Transport,
+        Action::Allow,
+    )
+    .with_severity(Severity::Info)
+    .with_reason(if f.released_level.is_some() {
+        "released and forgiven by admin"
+    } else {
+        "forgiven by admin"
+    })
+    .with_block(Some(BlockInfo {
+        target: f.target.clone(),
+        level: f.released_level.unwrap_or(0),
+        until: None,
+        strike_count: 0,
+    }));
+    let _ = st.history.try_record(&ev);
+    Ok(Json(json!({
+        "forgiven": f.target.to_string(),
+        "released_level": f.released_level,
+        "reset": f.reset,
+    })))
 }
 
 /// Body of `POST /admin/blocks`.

@@ -295,8 +295,11 @@ async fn responses_are_not_cacheable() {
         .await
         .unwrap();
     let stream = s.chat(chat_body("hi", true)).await;
+    assert_eq!(ok.headers()["cache-control"], "no-store");
+    assert_eq!(err.headers()["cache-control"], "no-store");
+    // Event streams: `no-cache` as well (some intermediaries need it).
+    assert_eq!(stream.headers()["cache-control"], "no-store, no-cache");
     for resp in [ok, err, stream] {
-        assert_eq!(resp.headers()["cache-control"], "no-store");
         assert!(resp.headers()["vary"]
             .to_str()
             .unwrap()
