@@ -126,21 +126,29 @@ pub(crate) type Body = Pin<Box<dyn Stream<Item = Result<Bytes, UpstreamFailure>>
 /// The body of `resp` with its content coding removed (502
 /// `upstream_encoding` for a coding Shield does not decode).
 pub(crate) fn body(state: &AppState, resp: reqwest::Response) -> Result<Body, ApiError> {
+    let allowance = usize::try_from(state.config().upstream.max_response_mb.max(1))
+        .unwrap_or(usize::MAX)
+        .saturating_mul(1024 * 1024);
+    body_with_allowance(resp, allowance as u64)
+}
+
+/// [`body`] with an explicit decoded-size allowance in bytes (instead of
+/// `upstream.max_response_mb`), for upstream reads without an `AppState`
+/// (the integrity probe).
+pub(crate) fn body_with_allowance(
+    resp: reqwest::Response,
+    allowance: u64,
+) -> Result<Body, ApiError> {
     let coding = coding(resp.headers())?;
     let raw = resp.bytes_stream();
     Ok(match coding {
         Coding::Identity => Box::pin(raw.map(|r| r.map_err(UpstreamFailure::Transport))),
-        c => {
-            let allowance = usize::try_from(state.config().upstream.max_response_mb.max(1))
-                .unwrap_or(usize::MAX)
-                .saturating_mul(1024 * 1024);
-            Box::pin(Decoded {
-                inner: Box::pin(raw),
-                dec: Decoder::new(c, allowance as u64),
-                inner_done: false,
-                ended: false,
-            })
-        }
+        c => Box::pin(Decoded {
+            inner: Box::pin(raw),
+            dec: Decoder::new(c, allowance),
+            inner_done: false,
+            ended: false,
+        }),
     })
 }
 
