@@ -183,8 +183,12 @@ impl BadgeHosts {
     }
 
     fn is_badge(&self, host: &str, path: &str, query: &str) -> bool {
-        let host = host.trim_end_matches('.').to_ascii_lowercase();
-        let Some((_, paths)) = self.hosts.iter().find(|(h, _)| *h == host) else {
+        let host = host.strip_suffix('.').unwrap_or(host);
+        let Some((_, paths)) = self
+            .hosts
+            .iter()
+            .find(|(h, _)| h.eq_ignore_ascii_case(host))
+        else {
             return false;
         };
         let path = path.to_ascii_lowercase();

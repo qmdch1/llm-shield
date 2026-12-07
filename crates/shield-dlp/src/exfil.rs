@@ -267,9 +267,6 @@ fn subdomain_dataish(host: &str) -> bool {
 pub enum Target {
     /// Network URL (`http(s)`, `ws(s)`, `ftp`, or protocol-relative).
     External { host: String, payload: bool },
-    /// Status image of a static badge service ([`crate::badges`]): nothing
-    /// in its URL reaches a third party.
-    Badge { host: String },
     /// Resolves against the page itself: relative path, `?query`, `#frag`.
     Relative,
     /// `data:image/...`.
@@ -315,40 +312,9 @@ pub fn normalize_url(raw: &str) -> String {
 
 /// Classifies a URL value (see [`Target`] and [`normalize_url`]).
 pub fn classify(raw: &str) -> Target {
-    let n = normalize_url(raw);
-    let abs = if let Some(rest) = n.strip_prefix("//") {
-        format!("https://{}", rest.trim_start_matches('/'))
-    } else {
-        let scheme_end = n.find(':').filter(|&i| {
-            i > 0
-                && n[..i].starts_with(|c: char| c.is_ascii_alphabetic())
-                && n[..i]
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
-        });
-        let Some(i) = scheme_end else {
-            return Target::Relative;
-        };
-        let scheme = n[..i].to_ascii_lowercase();
-        let rest = &n[i + 1..];
-        if scheme == "data" {
-            return if rest.trim_start().to_ascii_lowercase().starts_with("image/") {
-                Target::DataImage
-            } else {
-                Target::Other
-            };
-        }
-        if scheme.len() == 1 || n.eq_ignore_ascii_case("about:blank") {
-            // Windows drive letter (`C:/img.png`) / empty frame: no fetch
-            return Target::Relative;
-        }
-        if !NETWORK_SCHEMES.contains(&scheme.as_str()) {
-            return Target::Other;
-        }
-        format!("{scheme}://{}", rest.trim_start_matches('/'))
-    };
-    let Ok(u) = url::Url::parse(&abs) else {
-        return Target::Other;
+    let u = match network_url(raw) {
+        Ok(u) => u,
+        Err(t) => return t,
     };
     let Some(host) = u.host_str() else {
         return Target::Other;
@@ -360,9 +326,6 @@ pub fn classify(raw: &str) -> Target {
     let path = u.path();
     let userinfo = !u.username().is_empty() || u.password().is_some();
     let query = u.query().unwrap_or("");
-    if !userinfo && crate::badges::is_static_badge(&host, path, query) {
-        return Target::Badge { host };
-    }
     let frag = u.fragment().unwrap_or("");
     let long_segment = path.split('/').any(|s| s.len() >= 24 || segment_dataish(s));
     let long_label = host.split('.').any(|l| l.len() >= 30) || subdomain_dataish(&host);
@@ -375,14 +338,61 @@ pub fn classify(raw: &str) -> Target {
     Target::External { host, payload }
 }
 
+/// True when `raw` is a status image of a static badge service
+/// ([`crate::badges`]), as a browser would resolve it.
+pub fn is_badge_url(raw: &str) -> bool {
+    let Ok(u) = network_url(raw) else {
+        return false;
+    };
+    let userinfo = !u.username().is_empty() || u.password().is_some();
+    !userinfo
+        && u.host_str()
+            .is_some_and(|h| crate::badges::is_static_badge(h, u.path(), u.query().unwrap_or("")))
+}
+
+/// `raw` parsed as a network URL ([`normalize_url`]), or what else it is.
+fn network_url(raw: &str) -> Result<url::Url, Target> {
+    let n = normalize_url(raw);
+    let abs = if let Some(rest) = n.strip_prefix("//") {
+        format!("https://{}", rest.trim_start_matches('/'))
+    } else {
+        let scheme_end = n.find(':').filter(|&i| {
+            i > 0
+                && n[..i].starts_with(|c: char| c.is_ascii_alphabetic())
+                && n[..i]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
+        });
+        let Some(i) = scheme_end else {
+            return Err(Target::Relative);
+        };
+        let scheme = n[..i].to_ascii_lowercase();
+        let rest = &n[i + 1..];
+        if scheme == "data" {
+            return Err(
+                if rest.trim_start().to_ascii_lowercase().starts_with("image/") {
+                    Target::DataImage
+                } else {
+                    Target::Other
+                },
+            );
+        }
+        if scheme.len() == 1 || n.eq_ignore_ascii_case("about:blank") {
+            // Windows drive letter (`C:/img.png`) / empty frame: no fetch
+            return Err(Target::Relative);
+        }
+        if !NETWORK_SCHEMES.contains(&scheme.as_str()) {
+            return Err(Target::Other);
+        }
+        format!("{scheme}://{}", rest.trim_start_matches('/'))
+    };
+    url::Url::parse(&abs).map_err(|_| Target::Other)
+}
+
 /// Host and payload flag of a network URL; `None` for anything else.
 pub fn parse_url(url: &str) -> Option<Parsed> {
     match classify(url) {
         Target::External { host, payload } => Some(Parsed { host, payload }),
-        Target::Badge { host } => Some(Parsed {
-            host,
-            payload: false,
-        }),
         _ => None,
     }
 }
@@ -439,9 +449,15 @@ pub struct ExfilScanner {
 impl ExfilScanner {
     /// Returns a short reason and the action when the URL must be flagged.
     fn judge(&self, url: &str, mode: Mode) -> Option<(String, DlpAction)> {
+        let verdict = self.judge_target(url, mode)?;
+        // Static badge images are allowed (checked only for what would be
+        // flagged: the URL is parsed a second time).
+        (!is_badge_url(url)).then_some(verdict)
+    }
+
+    fn judge_target(&self, url: &str, mode: Mode) -> Option<(String, DlpAction)> {
         let a = self.actions;
         match (classify(url), mode) {
-            (Target::Badge { .. }, _) => None,
             (Target::External { host, .. }, _) if self.allow.allows(&host) => None,
             (Target::External { host, payload }, Mode::AutoLoad | Mode::RefDef) => {
                 Some(if payload {
