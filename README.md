@@ -1,9 +1,10 @@
 # LLM Shield
 
-A **Rust security proxy** that sits in front of on-prem LLMs (vLLM, Ollama, llama.cpp, TGI, and any other OpenAI-compatible API).
+A **Rust security proxy** that sits in front of on-prem LLMs (vLLM, Ollama, llama.cpp, TGI, and any other OpenAI-compatible API). Besides `/v1` chat, completions and embeddings it serves the OpenAI Responses API (`/v1/responses`, e.g. Codex CLI) and Ollama's native `/api/*` routes (`upstream.flavor: ollama`), and accepts image and audio input.
 
 - **Blocks attacks automatically**: detects and blocks prompt injection, jailbreaks, protocol attacks, and resource abuse.
 - **Stops data from leaking out on its own**: response DLP, a default-deny egress guard, and request-context binding stop data from leaving when no request asked for it.
+- **Honest limits**: images and audio are validated (magic bytes, size, no remote URLs by default) but not inspected as text, so visual prompt injection is not detected; each such request records an `unscanned_media` event.
 - **Alerts and history**: blocked events are sent to registered webhook hosts and stored in a tamper-evident (hash-chained) history database.
 
 > **Status**: the proxy, inbound detection and policy, response DLP, history (hash chain), webhook alerts, auto-block, admin API, Egress Guard, guard-model integration (Llama Guard / TEI), tool-call guard, mTLS / JWT auth, and the one-command setup (`shield start`, `shield set`, `shield status`) are implemented. See [08. Implementation](docs/08-implementation.md). Upgrading from 0.1.0? Defaults and behaviour changed: read [Upgrading from 0.1.0](docs/INSTALL.md#upgrading-from-010) first.
@@ -40,6 +41,8 @@ export OPENAI_BASE_URL=http://<shield-host>:8443/v1        # most OpenAI-compati
 curl http://<shield-host>:8443/v1/chat/completions -H 'content-type: application/json' \
   -d '{"model":"llama3","messages":[{"role":"user","content":"hello"}]}'
 ```
+
+Ollama clients that use the native API (`/api/chat`, ...) need `upstream.flavor: ollama` (written by `shield init --detect`; see the [install guide](docs/INSTALL.md)). Codex CLI uses `wire_api = "responses"`.
 
 Make sure clients can no longer reach the LLM server directly (bind it to `127.0.0.1` or firewall its port); otherwise they can bypass Shield. Networking, TLS and client authentication are left to your infrastructure; see the [install guide](docs/INSTALL.md) for Docker, systemd, API keys and TLS.
 
@@ -104,7 +107,7 @@ cargo run --release -p shield-bench --features mimalloc -- --scenario stream --c
 
 | Stage | Scope |
 |---|---|
-| Done | Reverse proxy (incl. streaming), auth (API keys, mTLS, JWT), rate limits, rule detection, Korean PII / secret DLP, canaries, webhook alerts, history DB, auto-block, shadow mode, Egress Guard + request-context binding, nftables templates, guard models, tool-call guard, tenant prefix-cache isolation, stream shaping, daily/monthly token quotas, dangerous-code output scanning, detection CPU budget, kernel-level drop of repeat attackers (nftables), admin TLS/mTLS, long-stream and large-context robustness (idle timeouts, SSE keepalives, 128k-context limits), strikes from attack evidence only, graceful degradation of optional components |
+| Done | Reverse proxy (incl. streaming), auth (API keys, mTLS, JWT), rate limits, rule detection, Korean PII / secret DLP, canaries, webhook alerts, history DB, auto-block, shadow mode, Egress Guard + request-context binding, nftables templates, guard models, tool-call guard, tenant prefix-cache isolation, stream shaping, daily/monthly token quotas, dangerous-code output scanning, detection CPU budget, kernel-level drop of repeat attackers (nftables), admin TLS/mTLS, long-stream and large-context robustness (idle timeouts, SSE keepalives, 128k-context limits), strikes from attack evidence only, graceful degradation of optional components, Ollama native API, OpenAI Responses API, image/audio input validation, special-token neutralization, gzip/deflate upstream decoding |
 | Next | ONNX classifier, hot reload, Prometheus metrics |
 | Later | Indirect-injection inspection, full DNS guard, admin UI, multi-tenant policies |
 

@@ -10,7 +10,7 @@
 | Keep a block history | **History**: record IP, defense reason, and action in an internal DB |
 
 **Assumptions**
-- The upstream is an OpenAI-compatible API (vLLM, Ollama, TGI, llama.cpp server).
+- The upstream is an OpenAI-compatible API (vLLM, Ollama, TGI, llama.cpp server). Ollama's native API (`upstream.flavor: ollama`) and the OpenAI Responses API (`/v1/responses`) are served through the same pipeline.
 - SSE streaming responses are supported.
 
 ## Overall Architecture

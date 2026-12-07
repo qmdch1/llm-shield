@@ -70,6 +70,8 @@ X-Shield-Signature: v1=<hex(HMAC_SHA256(secret, timestamp + "." + body))>   # wh
 
 `evidence` always contains only a masked excerpt (up to 200 characters).
 
+Rule ids added for the native APIs and media (all without a block-list strike): `unscanned_media` (info: a request carried images or audio that Shield cannot inspect as text; item count, size, remote URLs), `response_not_found` (Responses API: unknown response id, or one that belongs to another principal), `responses_item_withheld` (a Responses output item that could not be inspected was withheld), `special_token_neutralized` (alert: special tokens in client text were rewritten before forwarding).
+
 ## 3. Host Registration
 
 **Config file**: write just one URL line and defaults apply for the rest.
@@ -205,7 +207,9 @@ block_history(
   actor,                     -- system | admin:<admin ID>
   note, ts
 )
-active_blocks(target PK, level, until, last_event_id)
+active_blocks(target PK, level, until, until_ms, strike_count, last_event_id, created_at,
+              kernel_drop)   -- current state, not chained; kernel_drop (schema v3): 1/0 = qualifies for
+                             -- auto_block.kernel_drop, NULL = written before v3
 admin_access_log(id PK, ts, admin_id, endpoint, query)   -- admin query log
 ```
 

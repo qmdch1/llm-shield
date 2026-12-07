@@ -85,3 +85,9 @@ stream:
     # The repeated run must also span this many chars (4x for units
     # without letters/digits such as indentation or ---- rules).
     min_span_chars: 128
+
+response_dlp:
+  # What `redact` does inside code (fenced block, inline code, tool-call arguments):
+  # high_confidence (default: valid-checksum RRN and Luhn cards still redacted; phone, account, email, passport only alert)
+  # | alert | block | redact (0.1.0)
+  redact_in_code: high_confidence

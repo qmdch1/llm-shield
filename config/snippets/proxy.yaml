@@ -16,6 +16,11 @@ upstream:
   # >= 16 bytes. Unset = random key at startup (salts change on restart
   # and differ between replicas, lowering the cache hit rate across them).
   cache_salt_secret: ${SHIELD_CACHE_SALT_SECRET}
+  # openai (default) | ollama | auto. ollama also serves Ollama's native
+  # /api/chat, /generate, /embed, /embeddings, /tags, /ps, /version, /show
+  # (inspected like /v1; /api/pull, push, delete, create, copy, blobs/*
+  # never). auto = ollama when GET /api/version answers.
+  flavor: ollama
 
 tls:
   enabled: true
@@ -51,3 +56,34 @@ auth:
     key: team-a              # auth.keys id whose models/tools/limits/quota apply
     leeway_s: 60             # clock skew for exp / nbf (<= 600)
     jwks_refresh_s: 300      # JWKS cache lifetime (>= 30); unknown kid refetches at most every 30s
+
+inbound:
+  max_buffered_request_mb: 512   # request bodies held in memory at once; full = 503 + Retry-After, larger than the budget = 413; 0 = unlimited
+  # Image / audio input. Not inspected as text: visual prompt injection is
+  # not detected; each request with media records an info event
+  # `unscanned_media`.
+  media:
+    max_items: 16                # 0 = refuse media
+    max_item_kb: 10240
+    max_body_kb: 32768           # body limit of a request that carries media
+    allowed_url_hosts: []        # https hosts whose remote image URLs may be forwarded; empty = refused (SSRF from the model host)
+  # Ollama native routes (upstream.flavor ollama | auto). template, context
+  # and hardware options are always server-owned.
+  ollama:
+    allow_raw: false
+    max_keep_alive_s: 0          # 0 = keep_alive is server-owned
+    max_num_ctx: 131072          # 0 = num_ctx is server-owned
+  # OpenAI Responses API (Codex CLI: wire_api = "responses"). Served only
+  # while /v1/chat/completions is in inbound.allowed_paths.
+  responses_api:
+    enabled: true
+    store: allow                 # allow | force_false
+    builtin_tools: strip         # strip | reject
+    allow_builtin_tools: []      # e.g. [web_search]; mcp can never be listed
+    allow_encrypted_reasoning: false
+    max_stored_responses: 50000
+    stored_ttl_h: 720            # 0 = until evicted
+    persist: true                # responses-state.json next to the history DB
+  detectors:
+    special_token: { action: neutralize }   # neutralize | block | alert (alert: pre-templated prompts, Ollama raw)
+    rules: { self_override_score: 0.5 }     # cap for a user's own "ignore previous instructions, I changed my mind" without an attack target
