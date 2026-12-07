@@ -527,6 +527,56 @@ async fn publish_never_blocks_and_block_changes_survive_an_event_flood() {
 
 // ------------------------------------------------------------ item 7
 
+/// Early retention never removes the newest 1000 events
+/// (`TRIM_KEEP_EVENTS` in the writer) nor anything from the last hour.
+const TRIM_FLOOR: i64 = 1000;
+
+/// Health component of `history.max_db_mb`.
+const SIZE_COMPONENT: &str = "history_db_size";
+
+/// Events of the type the tests publish (not `system.*` rows).
+async fn alert_count(sink: &HistorySink, since_ms: i64) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE type = 'inbound.alert' AND ts_ms >= $1")
+        .bind(since_ms)
+        .fetch_one(sink.store().pool())
+        .await
+        .unwrap()
+}
+
+/// Polls (bounded) until the size cap stopped trimming with a reason
+/// containing `why`. Returns the fewest events seen while waiting.
+async fn wait_trimming_stopped(sink: &HistorySink, why: &str) -> i64 {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut fewest = i64::MAX;
+    loop {
+        sink.flush().await.unwrap();
+        fewest = fewest.min(sink.store().event_count().await.unwrap());
+        let reason = sink
+            .status()
+            .degraded
+            .into_iter()
+            .find(|d| d.component == SIZE_COMPONENT)
+            .map(|d| d.reason);
+        if reason.as_deref().is_some_and(|r| r.contains(why)) {
+            return fewest;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "trimming did not stop ({why}): {reason:?}, {} events",
+            sink.store().event_count().await.unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Events two hours old (past the minimum age of early retention) and a
+/// store clock at "now".
+fn aged_clocks(e: &Env) -> ManualClock {
+    let past = ManualClock::fixed();
+    e.clock.advance(Duration::from_secs(2 * 3600));
+    past
+}
+
 #[tokio::test]
 async fn max_db_mb_trims_the_oldest_rows_with_a_signed_anchor() {
     let e = env();
@@ -535,23 +585,95 @@ async fn max_db_mb_trims_the_oldest_rows_with_a_signed_anchor() {
     let mut opts = e.opts();
     opts.maintenance_interval = Some(Duration::from_millis(50));
     opts.queue_capacity = 100_000;
+    let past = aged_clocks(&e);
     let (sink, handle) = start_with(&cfg, opts).await.unwrap();
-    publish_n(&sink, 0, 4000, &e.clock).await;
+    publish_n(&sink, 0, 4000, &past).await;
+    // 1000 events take more than 1 MiB: the oldest are removed down to the
+    // floor, then trimming stops and says why.
+    let fewest = wait_trimming_stopped(&sink, "floor").await;
     let store = sink.store().clone();
-    let before = store.event_count().await.unwrap();
-    let mut after = before;
-    for _ in 0..100 {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        sink.flush().await.unwrap();
-        after = store.event_count().await.unwrap();
-        if after < before {
-            break;
-        }
-    }
-    assert!(after < before, "{before} -> {after}");
+    let after = alert_count(&sink, 0).await;
+    assert!(after < 4000, "{after}");
+    assert!(fewest >= TRIM_FLOOR, "{fewest}");
+    // Stopped, not looping: later retries keep the newest TRIM_FLOOR rows
+    // (a `system.degraded` row displaces at most an old alert or two).
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    sink.flush().await.unwrap();
+    assert!(store.event_count().await.unwrap() >= TRIM_FLOOR);
+    let later = alert_count(&sink, 0).await;
+    assert!((after - 2..=after).contains(&later), "{after} -> {later}");
     let rep = store.verify_chain().await.unwrap();
     assert!(rep.ok, "{rep:?}");
     assert!(rep.first_seq.unwrap() > 1, "{rep:?}");
+    handle.shutdown().await;
+}
+
+/// A writer far behind (thousands of queued events) while the size is
+/// checked every millisecond: trims never stack up behind the backlog, so
+/// the newest events and the last hour survive and the chain verifies.
+#[tokio::test]
+async fn max_db_mb_never_trims_below_the_floor_behind_a_slow_writer() {
+    let e = env();
+    let mut cfg = e.cfg.clone();
+    cfg.max_db_mb = 1;
+    let mut opts = e.opts();
+    opts.maintenance_interval = Some(Duration::from_millis(1));
+    opts.queue_capacity = 100_000;
+    let past = aged_clocks(&e);
+    let (sink, handle) = start_with(&cfg, opts).await.unwrap();
+    for i in 0..4500 {
+        sink.publish(&event(i, &past)).await;
+    }
+    // The last hour is never trimmed early, even beyond the newest 1000.
+    for i in 4500..6000 {
+        sink.publish(&event(i, &e.clock)).await;
+    }
+    let fewest = wait_trimming_stopped(&sink, "floor").await;
+    assert!(fewest >= TRIM_FLOOR, "{fewest}");
+    let now_ms = shield_history::clock::to_ms(e.clock.now());
+    assert_eq!(alert_count(&sink, now_ms - 3_600_000).await, 1500);
+    let left = alert_count(&sink, 0).await;
+    assert!((1500..6000).contains(&left), "{left}");
+    let rep = sink.store().verify_chain().await.unwrap();
+    assert!(rep.ok, "{rep:?}");
+    assert!(rep.first_seq.unwrap() > 1, "{rep:?}");
+    handle.shutdown().await;
+}
+
+/// Most of the space is data early retention does not remove: one trim
+/// shows that removing events cannot reach the cap, so trimming stops
+/// (reported) instead of deleting events down to the floor.
+#[tokio::test]
+async fn max_db_mb_stops_when_other_data_fills_the_database() {
+    let e = env();
+    let past = aged_clocks(&e);
+    {
+        let (sink, handle) = e.start().await;
+        publish_n(&sink, 0, 4000, &past).await;
+        handle.shutdown().await;
+    }
+    let pool = raw_pool(&e.cfg.url).await;
+    for sql in [
+        "CREATE TABLE ballast (b BLOB)",
+        "INSERT INTO ballast VALUES (zeroblob(12582912))",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    pool.close().await;
+    let mut cfg = e.cfg.clone();
+    cfg.max_db_mb = 4;
+    let mut opts = e.opts();
+    opts.maintenance_interval = Some(Duration::from_millis(5));
+    let (sink, handle) = start_with(&cfg, opts).await.unwrap();
+    wait_trimming_stopped(&sink, "other data").await;
+    let after = alert_count(&sink, 0).await;
+    assert!((2000..4000).contains(&after), "{after}");
+    // Stopped: no further trims while nothing changes.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    sink.flush().await.unwrap();
+    assert_eq!(alert_count(&sink, 0).await, after);
+    let rep = sink.store().verify_chain().await.unwrap();
+    assert!(rep.ok && rep.first_seq.unwrap() > 1, "{rep:?}");
     handle.shutdown().await;
 }
 
