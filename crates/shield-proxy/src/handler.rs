@@ -25,7 +25,10 @@
 //!    (`null`, `file://`, `app://`...) with credentials are decided after
 //!    authentication (a valid key or JWT passes).
 //! 3. per-client in-flight cap (credentialed requests counted apart,
-//!    against `max_inflight_per_client_authenticated`)
+//!    against `max_inflight_per_client_authenticated`). With
+//!    `auth.required: false`, anonymous requests are the normal traffic
+//!    and meet the authenticated per-IP ceilings (rate and in-flight);
+//!    failed credentials stay on the strict ones.
 //! 4. path/method allowlist (probe events)
 //! 5. API key / JWT auth
 //! 6. block list (key/user)
@@ -739,8 +742,12 @@ async fn handle_inner(
     // much higher per-IP ceiling here (a whole organisation behind one
     // NAT / proxy address); their keys and users have buckets of their
     // own (step 7), and failed credentials are charged to the per-IP
-    // bucket after authentication (step 5).
-    let ip_check = if presents_token {
+    // bucket after authentication (step 5). With `auth.required: false`,
+    // requests without credentials are the normal traffic (one front-end
+    // backend may serve a whole office) and meet the same ceilings; only
+    // failed credentials stay on the strict per-IP limits.
+    let anonymous_normal = !cfg.auth.required;
+    let ip_check = if presents_token || anonymous_normal {
         state.inner.limits.check_ip_authenticated(&source.client_ip)
     } else {
         state.inner.limits.check_ip(&source.client_ip)
@@ -878,8 +885,9 @@ async fn handle_inner(
     // 3. Per-client in-flight cap (D4). The global permit is taken only
     // after the body has been read, so slow uploads cannot exhaust it.
     // Requests with credentials are counted apart, against a higher cap
-    // (many users behind one address).
-    let inflight = if presents_token {
+    // (many users behind one address); so are anonymous requests when
+    // authentication is not required.
+    let inflight = if presents_token || anonymous_normal {
         state
             .inner
             .inflight

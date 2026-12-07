@@ -11,6 +11,12 @@
 //!
 //! IPv6 clients are keyed by a prefix (default /64): one subscriber
 //! usually owns a whole /64 and can rotate addresses inside it.
+//!
+//! With `auth.required: false`, requests without credentials are the
+//! normal traffic: the handler checks them against the higher per-IP
+//! ceilings (`per_ip_authenticated_rpm`,
+//! `max_inflight_per_client_authenticated`); only failed credentials are
+//! charged to `per_ip_rpm`.
 
 use std::collections::HashMap;
 use std::hash::Hash;
