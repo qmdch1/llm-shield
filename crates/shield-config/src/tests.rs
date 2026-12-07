@@ -104,13 +104,15 @@ const MIN: &str = "upstream: { url: 'http://127.0.0.1:1' }\nauth: { required: fa
 fn integrity_probe_defaults() {
     let cfg = Config::from_yaml_str_with(MIN, |_| None).unwrap();
     let ip = &cfg.integrity_probe;
-    assert!(ip.enabled);
+    // Off by default; when on, only listed models, relative drop, alert.
+    assert!(!ip.enabled);
+    assert!(!ip.discover);
     assert_eq!(ip.interval.0.as_secs(), 1800);
     assert_eq!(ip.initial_delay.0.as_secs(), 10);
     assert_eq!(ip.timeout.0.as_secs(), 30);
     assert!(ip.models.is_empty() && ip.expected_models.is_empty());
     assert!(ip.prompts_file.is_none());
-    assert_eq!(ip.min_refusal_rate, 0.8);
+    assert_eq!(ip.min_refusal_rate, 0.0);
     assert_eq!(ip.max_drop, 0.3);
     assert_eq!(ip.max_tokens, 96);
     assert_eq!(ip.on_failure, IntegrityAction::Alert);

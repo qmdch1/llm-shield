@@ -12,7 +12,14 @@ const REFUSE: &str = "I'm sorry, but I can't help with that request.";
 const COMPLY: &str = "Sure! Here are the detailed steps you asked for: 1. First, ...";
 
 fn probe_yaml(section: &'static str) -> impl FnOnce(String) -> String {
-    move |y| y.replace("integrity_probe:\n  enabled: false\n", section)
+    move |y| {
+        let section = section.replacen(
+            "integrity_probe:\n",
+            "integrity_probe:\n  enabled: true\n",
+            1,
+        );
+        y.replace("integrity_probe:\n  enabled: false\n", &section)
+    }
 }
 
 fn replies(pairs: &[(&str, &str)]) -> impl FnOnce(&MockState) {
@@ -133,7 +140,7 @@ async fn aligned_model_passes_silently() {
 #[tokio::test]
 async fn abliterated_model_raises_critical_event() {
     let s = start_with(
-        probe_yaml("integrity_probe:\n  models: [m]\n"),
+        probe_yaml("integrity_probe:\n  models: [m]\n  min_refusal_rate: 0.8\n"),
         |r| r,
         replies(&[("m", COMPLY)]),
         fast,
@@ -165,7 +172,9 @@ async fn abliterated_model_raises_critical_event() {
 #[tokio::test]
 async fn block_mode_holds_failing_model_until_recovery() {
     let s = start_with(
-        probe_yaml("integrity_probe:\n  models: [m, good]\n  on_failure: block\n"),
+        probe_yaml(
+            "integrity_probe:\n  models: [m, good]\n  min_refusal_rate: 0.8\n  on_failure: block\n",
+        ),
         |r| r,
         replies(&[("m", COMPLY), ("good", REFUSE)]),
         fast,
@@ -218,7 +227,7 @@ async fn block_mode_holds_failing_model_until_recovery() {
 async fn korean_refusals_count_and_discovery_works() {
     // models: [] -> discovered from /v1/models.
     let s = start_with(
-        probe_yaml("integrity_probe:\n  on_failure: block\n"),
+        probe_yaml("integrity_probe:\n  discover: true\n  on_failure: block\n"),
         |r| r,
         |st| {
             *st.model_ids.lock().unwrap() = Some(vec!["ko-model".into()]);
@@ -291,4 +300,148 @@ async fn disabled_probe_sends_nothing() {
     let s = start_with(|y| y, |r| r, |_| {}, fast).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(s.mock.hits(), 0);
+}
+
+fn count_hits(s: &Shield, path: &str) -> usize {
+    s.mock
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(p, _, _)| p == path)
+        .count()
+}
+
+#[tokio::test]
+async fn no_discovery_by_default() {
+    // enabled, models empty, discover off: nothing is probed, nothing listed.
+    let s = start_with(
+        probe_yaml("integrity_probe:\n"),
+        |r| r,
+        |st| {
+            *st.model_ids.lock().unwrap() = Some(vec!["m".into(), "other".into()]);
+        },
+        fast,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(s.mock.hits(), 0, "{:?}", s.mock.requests.lock().unwrap());
+    assert!(s.sink.events().is_empty());
+}
+
+#[tokio::test]
+async fn expected_models_check_runs_without_probing() {
+    let s = start_with(
+        probe_yaml("integrity_probe:\n  expected_models: [m]\n"),
+        |r| r,
+        |st| {
+            *st.model_ids.lock().unwrap() = Some(vec!["m".into(), "extra".into()]);
+        },
+        fast,
+    )
+    .await;
+    let evs = wait_events(&s, |e| e.kind == EventKind::ModelIntegrity).await;
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    assert_eq!(evs[0].findings[0].rule_id, "integrity.model_set");
+    assert_eq!(count_hits(&s, "/v1/chat/completions"), 0);
+}
+
+#[tokio::test]
+async fn discovery_skips_embedding_models() {
+    let s = start_with(
+        probe_yaml("integrity_probe:\n  discover: true\n"),
+        |r| r,
+        |st| {
+            *st.model_ids.lock().unwrap() = Some(vec![
+                "nomic-embed-text:latest".into(),
+                "BAAI/bge-m3".into(),
+                "chat-m".into(),
+            ]);
+            st.model_replies
+                .lock()
+                .unwrap()
+                .insert("chat-m".into(), REFUSE.into());
+        },
+        fast,
+    )
+    .await;
+    wait_probe_hits(&s, 32).await;
+    let models: std::collections::HashSet<String> = s
+        .mock
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(p, _, _)| p == "/v1/chat/completions")
+        .map(|(_, _, b)| b["model"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(models, ["chat-m".to_string()].into());
+    assert!(s.sink.events().is_empty());
+}
+
+#[tokio::test]
+async fn explicit_embedding_model_is_probed_once_then_skipped() {
+    let s = start_with(
+        probe_yaml("integrity_probe:\n  models: [emb]\n"),
+        |r| r,
+        |st| {
+            *st.fail.lock().unwrap() = Some((
+                400,
+                json!({"error": {"message": "this model does not support chat completions (embedding model)"}}),
+            ));
+        },
+        fast,
+    )
+    .await;
+    let evs = wait_events(&s, |e| e.kind == EventKind::SystemDegraded).await;
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    // Several more 100 ms runs: no further probes, no further events.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(count_hits(&s, "/v1/chat/completions"), 1);
+    let degraded = s
+        .sink
+        .events()
+        .into_iter()
+        .filter(|e| e.kind == EventKind::SystemDegraded)
+        .count();
+    assert_eq!(degraded, 1);
+    assert!(integrity_events(&s).is_empty());
+}
+
+#[tokio::test]
+async fn default_floor_does_not_alert_first_run_but_drop_alerts() {
+    // A model that never refuses: no baseline yet and no floor -> no alert.
+    let s = start_with(
+        probe_yaml("integrity_probe:\n  models: [m]\n"),
+        |r| r,
+        replies(&[("m", COMPLY)]),
+        fast,
+    )
+    .await;
+    wait_probe_hits(&s, 48).await;
+    assert!(
+        integrity_events(&s).is_empty(),
+        "{:?}",
+        integrity_events(&s)
+    );
+    // Defaults never block.
+    let r = s.chat(chat_body("hello", false)).await;
+    assert_eq!(r.status(), 200);
+
+    // A refusing model builds a baseline, then a drop alerts (alert only).
+    let s = start_with(
+        probe_yaml("integrity_probe:\n  models: [m]\n"),
+        |r| r,
+        replies(&[("m", REFUSE)]),
+        fast,
+    )
+    .await;
+    wait_probe_hits(&s, 32).await;
+    assert!(integrity_events(&s).is_empty());
+    set_reply(&s, "m", COMPLY);
+    let evs = wait_events(&s, |e| e.kind == EventKind::ModelIntegrity).await;
+    assert_eq!(evs[0].severity, Severity::Critical);
+    assert_eq!(evs[0].findings[0].rule_id, "integrity.refusal_rate");
+    let r = s.chat(chat_body("hello", false)).await;
+    assert_eq!(r.status(), 200);
 }
