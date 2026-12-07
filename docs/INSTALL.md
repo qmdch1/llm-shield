@@ -49,12 +49,25 @@ systemctl daemon-reload && systemctl enable --now shield
 
 Run directly: `shield start` (uses the config created on first run).
 
+`shield init --systemd` refuses a binary, config or data path under `/home`, `/root`, `/run/user`, `/tmp` or `/var/tmp`: the shipped unit hides those directories from the service (`ProtectHome=yes`, `PrivateTmp=yes`), so the service would fail to start. Install the binary under `/usr/local/bin` and keep the config in `/etc/shield`.
+
+### Stopping, signals and degraded mode
+
+- **Shutdown.** On the first SIGTERM or SIGINT Shield saves its risk and quota state, stops accepting connections and lets in-flight requests on all listeners (API, egress, admin) finish concurrently, within `listen.shutdown_grace_s` (default 25 seconds, 1..3600). The notifier and the history store get the last part of that budget. A second SIGTERM/SIGINT exits immediately. Keep the grace below the supervisor's stop timeout: the shipped systemd unit sets `TimeoutStopSec=45s` and the compose files `stop_grace_period: 45s`.
+- **SIGHUP is ignored** (and logged): Shield does not reload its configuration. Restart it to apply a change (`systemctl restart shield`); `systemctl reload` does nothing.
+- **Degraded mode.** Optional components that cannot start disable themselves instead of stopping Shield: the admin listener (bind failure, unreadable `admin.tls` files, a non-loopback `listen.admin` without `admin.allow_non_loopback`), the egress listener, the integrity probe's `prompts_file`, `auto_block.kernel_drop` (configuration or start error), notify targets, the history store (it falls back to a bounded in-memory store) and the canary file. Each is logged as an ERROR and announced as a `system.degraded` event with rule `component_disabled`; `GET /admin/status` (when the admin API runs) shows the current state. Check the log after every start: a Shield that runs without its admin API or history is serving traffic, but not as configured. Failures of the API listener itself, the API TLS certificate, JWT keys and a world-writable config file still refuse to start.
+- **File descriptors.** At startup Shield raises its soft `RLIMIT_NOFILE` toward the hard limit. If it is still too low for `inbound.http.max_connections`, `max_connections` is clamped with a warning; raise `LimitNOFILE=` (systemd) or `--ulimit nofile=` (Docker) instead.
+- **Logging** is non-blocking: under a stalled log sink lines are dropped rather than slowing requests, and repeated security-event lines are summarised.
+
 ### Checking
 
 ```sh
+shield --check --config ./shield.yaml                             # the startup pre-flight, without starting
 shield doctor --config ./shield.yaml                              # checks config, upstream, permissions, and exposure
 SHIELD_API_KEY=sk-shield-... shield doctor --config ./shield.yaml --self-test
 ```
+
+`shield --check` runs the same pre-flight as startup, so it tells you what a restart would do. Exit code 0 means the proxy would start. Optional components that would be disabled (see "Degraded mode") are printed as `error: <component> will not be started: ...` lines and the final line says so, but they do not make the check fail, so `ExecStartPre=shield --check` never blocks a start that would work; read its output. A non-zero exit means Shield would refuse to start (configuration errors, an unreadable API certificate, a world-writable config file, ...).
 
 `--self-test` verifies that a normal request returns 2xx, a prompt injection request returns 403, and a request without a key returns 401. On failure the exit code is non-zero. `--json` gives machine-readable output, and `--model NAME` selects the model.
 
@@ -69,7 +82,7 @@ docker compose -f deploy/docker/compose.ollama.yml up -d shield
 
 > **Docker bypasses ufw.** A published port (`ports: "8443:8443"`) is routed by Docker's own firewall rules (the `DOCKER` chain), so `ufw deny 8443` or firewalld INPUT rules do **not** block it. Bind the port to a specific address (`"10.0.0.5:8443:8443"`, or `"127.0.0.1:8443:8443"` behind a reverse proxy) and/or filter in the `DOCKER-USER` chain. Never publish the LLM server's own port.
 >
-> The image's `HEALTHCHECK` runs `shield health`, a real `GET /healthz` on the API listener (no auth, no upstream call). It proves Shield is serving, not that the model answers: use `shield doctor --self-test` for an end-to-end test. Shield drains in-flight streams for up to ~30 s on stop: the compose files set `stop_grace_period: 45s`; with plain `docker run` pass `--stop-timeout 45`. Base images in the Dockerfile and the Ollama/vLLM compose files are pinned by digest; for production also pin the Shield image to a release tag or digest.
+> The image's `HEALTHCHECK` runs `shield health`, a real `GET /healthz` on the API listener (no auth, no upstream call). It proves Shield is serving, not that the model answers: use `shield doctor --self-test` for an end-to-end test. With required mTLS on the API listener the probe presents no certificate; on a loopback target it counts the listener as alive when the TLS handshake proves the server is running, and `shield health --client-cert FILE --client-key FILE` presents a certificate for a full `/healthz` check (set it in the `HEALTHCHECK` / compose `healthcheck` command). Shield drains in-flight streams for up to `listen.shutdown_grace_s` (25 s) on stop: the compose files set `stop_grace_period: 45s`; with plain `docker run` pass `--stop-timeout 45`. Base images in the Dockerfile and the Ollama/vLLM compose files are pinned by digest; for production also pin the Shield image to a release tag or digest.
 
 For vLLM, use `compose.vllm.yml`. In both files the LLM server is attached only to the internal network, and only Shield's 8443 is published externally. Image: `ghcr.io/qmdch1/llm-shield:latest`. For detailed steps and how to download models, see the comments at the top of each compose file.
 
@@ -135,13 +148,90 @@ inbound:
       allowed_origins: ["https://chat.example.internal"]   # scheme://host[:port], no path
 ```
 
-Browser requests are also checked against DNS rebinding. A browser that reaches Shield by IP address, `localhost`, a single-label name (`shield`, a Docker service name), the machine's host name or a DNS name in the TLS certificate is accepted. If browsers reach Shield through any other DNS name (for example `http://llm.corp.example:8443`), add that name to `allowed_hosts: ["llm.corp.example"]` (or `"*.corp.example"`). SDKs, curl and backend servers are not affected and may use any name. To try the checks out first, set `action: alert`, which records `shield.origin` events without blocking.
+Browser requests are also checked against DNS rebinding. A browser that reaches Shield by IP address, `localhost`, a single-label name (`shield`, a Docker service name), the machine's host name or a DNS name in the TLS certificate is accepted. If browsers reach Shield through any other DNS name (for example `http://llm.corp.example:8443`), add that name to `allowed_hosts: ["llm.corp.example"]` (or `"*.corp.example"`). SDKs, curl and backend servers are not affected and may use any name. Desktop chat clients and IDE webviews (Electron, Tauri, VS Code) send non-web origins such as `null`, `app://` or `vscode-webview://`: with a valid API key or JWT they pass (`allow_app_origins`, default on); a web page cannot attach a bearer key on its own. To try the checks out first, set `action: alert`, which records `shield.origin` events without blocking.
 
 ## 6. Upgrading
 
 - Binary: re-run `install.sh` (same options), then `systemctl restart shield`. The config and keys are kept (re-running `shield init` without `--force` refuses rather than overwriting).
 - Docker: `docker compose -f deploy/docker/compose.ollama.yml pull shield && docker compose -f deploy/docker/compose.ollama.yml up -d shield`
-- After upgrading, verify with `shield doctor --self-test`.
+- After upgrading, run `shield --check` (read its `error:` lines), restart, then verify with `shield doctor --self-test`.
+- Coming from 0.1.0: read the next section first.
+
+### Upgrading from 0.1.0
+
+Most changes loosen over-strict defaults that blocked normal coding-agent and chat traffic; a few tighten start-up safety. **A config you wrote for 0.1.0 keeps working**, but every value you did not set explicitly now has the new default, and `config/shield.example.yaml` from 0.1.0 contained explicit old values (for example `max_input_tokens: 32000`, `unknown_fields: reject`, `per_key_rpm: 60`, `max_tool_rounds: 32`, `integrity_probe.enabled: true`, `special_token_injection` in `instant_triggers`): remove them or update them. Start with `mode: shadow` if you want to compare.
+
+**Start-up and operations**
+
+| Change | What to do |
+|---|---|
+| A world-writable config file (`chmod o+w`) is refused at startup (unless the file is on a read-only mount); a config owned by another non-root user only warns | `chmod 600 shield.yaml` |
+| A non-loopback `listen.admin` without `admin.allow_non_loopback: true` no longer starts the admin listener (ERROR + `system.degraded`; the proxy runs) | Keep the admin API on loopback and use SSH, or set `allow_non_loopback` together with `admin.tls` (a container needs the port published on the host's loopback only) |
+| Optional components (admin and egress listeners, integrity `prompts_file`, `kernel_drop`, notify targets, history, canary file) disable themselves on errors instead of stopping Shield | Watch the log and `system.degraded` events; `shield --check` lists them as `error:` lines |
+| New `listen.shutdown_grace_s` (25): state is saved first, listeners drain concurrently, a second signal exits at once; SIGHUP is ignored | Keep it below `TimeoutStopSec` / `stop_grace_period` (45 s in the shipped files) |
+| `shield health` supports required mTLS (`--client-cert`, `--client-key`); over the per-IP connection cap a client gets 429 + `Retry-After` instead of a reset; `shield init --systemd` refuses paths under `/home`, `/root`, `/tmp` | |
+| History never blocks startup (falls back to memory); key files readable by group/world are accepted with a warning; disk watermarks `min_free_disk_mb` (1024) / `min_free_disk_pct` (2) pause non-critical inserts | Size the volume accordingly; `max_db_mb` is off by default |
+| Notify: per-target rate limit (`rate_per_minute` 60, `rate_burst` 30, overflow becomes digests), `max_pending_per_target` 10000, `allowed_nets` for internal receivers; `system.checkpoint` events go only to targets that list that type in `types` | Add `types: ["system.checkpoint"]` to a target that must receive checkpoints; set `allowed_nets` for an on-prem receiver |
+| Audit verification is incremental; the full walk is `/admin/audit/verify` (single-flight, 429 when repeated); failed admin logins are throttled (10 a minute, 429); state-changing admin requests get 503 when the audit row cannot be written | |
+
+**Upstream and streaming**
+
+| Change | What to do |
+|---|---|
+| `upstream.timeout_s` (120) now bounds only the wait for response headers of a stream (and `GET /v1/models`). In 0.1.0 it cut every request, including long streams | Streams are bounded by `idle_timeout_s` (300), optionally `max_stream_s` (0 = off); non-streaming requests by `max_response_s` (1800), `max_response_mb` (64) and the shared `max_buffered_response_mb` (512) |
+| Mid-stream failures end the stream with an OpenAI-style `error` event (no fake `[DONE]`); SSE keepalive comments every `stream.keepalive_s` (15); a client that stops reading is cut after `stream.client_stall_s` (120) | |
+| New error codes: `upstream_timeout` (504), `upstream_unavailable` (503), `endpoint_not_supported`, `upstream_encoding` (the upstream returned a compressed body; Shield asks for `identity`), `upstream_response_too_large` (502), `inspection_unavailable` (503 + `Retry-After`), `inspection_budget_exceeded` (413) | Clients and alert rules that match on codes or on 403 for detector failures need updating |
+| Safe upstream error messages (context length, model name) are passed to the client; `x-request-id` mismatches only fail with `upstream.require_request_id_echo: true` | |
+| Unsupported routes return a 404 that names the supported routes (Ollama clients: use `/v1`). `/health`, `/metrics`, `/api/tags`, `/api/version`, ... are a plain 404 `path_not_allowed`, no longer admin probes | |
+
+**Request policy defaults (old to new)**
+
+| Key | 0.1.0 | Now | Effect |
+|---|---|---|---|
+| `inbound.max_body_kb` | 512 | 8192 | loosens |
+| `inbound.max_messages` | 100 | 2000 | loosens |
+| `inbound.max_input_tokens` | 32000 | 131072 (estimate ~4 ASCII chars/token, 1 token per CJK char) | loosens |
+| `inbound.json_max_depth` | 32 | 64 | loosens |
+| `inbound.unknown_fields` | reject (400) | strip (alert event) | loosens |
+| `inbound.server_owned_action` | reject, and a strike | strip, never a strike | loosens |
+| `server_owned_fields` | included `chat_template_kwargs`, `guided_*` | no longer: only `params.chat_template_kwargs_allow` keys (`enable_thinking`, `thinking`, `reasoning_effort`) pass | loosens |
+| `params.max_tokens_cap` | 4096, and inserted when absent | 32768, not inserted (`insert_max_tokens: true` restores it) | loosens |
+| `params.deny` | `[logprobs, top_logprobs, logit_bias]` | `[logit_bias]` (response `logprobs` are still stripped) | loosens |
+| `rate_limit.per_key_rpm` | 60 | 600 | loosens |
+| `per_ip_rpm` | all requests | requests without valid credentials; authenticated ones: `per_ip_authenticated_rpm` (10x). JWT users get per-user buckets (`jwt_org_rpm` optional) | loosens |
+| `http.max_inflight_per_client_authenticated` | n/a | 10x `max_inflight_per_client` | loosens |
+| Detector failure / timeout (fail-closed) | 403 and a strike | 503 `inspection_unavailable`, no strike | |
+| `detect_budget_bytes` exceeded | strike | 413 `inspection_budget_exceeded`; allowance is at least `detect_budget_scale` (8) x the text, deadline grows by `detector_timeout_per_mib_ms` (400) per MiB | loosens |
+| New `max_embedding_input_tokens` 32768, `max_embedding_batch_tokens` 2097152 | n/a | | new limits for `/v1/embeddings` |
+| `http.browser.allow_app_origins` | n/a | true: a valid key/JWT from `app://`, `file://`, `tauri://`, `vscode-webview://` ... passes the Origin check | loosens |
+
+**Detection, auto-block and risk**
+
+| Change | What to do |
+|---|---|
+| Only attack evidence is a strike; detector failures, risk blocks, parameter policy, rate limits, auth failures, tool-result / retrieved / response / egress stages never are. Retries of the same violation within `strike_dedup_window` (60s) count once | `no_strike_rules` to exclude more |
+| IP-only principals (unauthenticated clients, shared NAT) need `ip_strike_threshold` (10) strikes and content instant triggers count as one (`shared_ip_policy: threshold`); X-Forwarded-For addresses never escalate past level 1 | `shared_ip_policy: block` restores the 0.1.0 behaviour |
+| `kernel_drop` only for all-scope IP blocks from the admin API or attack evidence where the client IP is the TCP peer; failed `nft` runs and `resync_interval` (5m) re-sync the sets | |
+| Releasing a block forgives: strikes, level and risk score are reset; `POST /admin/blocks/{target}/forgive` | |
+| Risk scores only new content, per key + client IP when there is no user, only findings at least `inbound.risk.min_score` (0.5); quoted attack text scores at most `detectors.rules.mention_score` (0.3); many-shot at most `detectors.structure.many_shot_max_score` (0.45) | |
+| **Integrity probe is off by default** (`enabled: false`); `discover: false` (probe only listed `models`); `min_refusal_rate` 0.0 (was 0.8); it alerts on a drop from the model's own baseline and only blocks with `on_failure: block` | Set `enabled: true` and `models: [...]` to keep it; know that every run loads each probed model |
+| `guard.failure_policy` defaults to `open` (was the global `failure_policy`, closed by default); `guard.timeout` 5s (was 10s) | Set `guard.failure_policy: closed` to keep blocking on a guard outage |
+
+**Response DLP and tool guard (all now alert-first)**
+
+| Key | 0.1.0 | Now |
+|---|---|---|
+| `response_dlp.sanitize`, `system_prompt_leak` | redact | alert |
+| `response_dlp.redact_in_code` | n/a (rewrote code) | alert: no rewriting inside code fences, inline code or tool arguments |
+| `markdown_exfil.links`, `autoload_without_data` | block | alert (`action` for data-carrying zero-click channels stays block) |
+| Generic secret rules | keyword guess | need a literal value; documented example keys, test cards and dev-default DB URLs are ignored |
+| `tool_guard.invalid_arguments`, `private_url_arguments` | block | alert (file content is not scanned for URLs) |
+| `max_tool_calls_per_response` | 16 | 64 |
+| `max_tool_rounds` | 32 (blocked) | 500, with `max_tool_rounds_action: alert` |
+| `config_write_guard.routine_action` | block | alert for AGENTS.md, CLAUDE.md, CI workflows, husky, `.npmrc`, `launch.json`, ...; `.vscode/settings.json`, `tasks.json`, `.cursor/mcp.json`, `.claude/**`, `.mcp.json`, `.git/hooks`, `.git/config`, shell rc, cron and ssh keys still block |
+| Lethal trifecta | any external-comm tool | fetch-style tools are judged on their arguments |
+
+To keep a 0.1.0 behaviour, set the old value explicitly; every key above is in `config/shield.example.yaml`.
 
 ## 7. Uninstalling
 

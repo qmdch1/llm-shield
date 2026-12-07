@@ -13,15 +13,16 @@ tool_guard:
   require_declared_tools: false
   # D51: arguments must be a JSON object satisfying the declared schema's
   # `required` keys, top-level property types and additionalProperties:false.
-  invalid_arguments: block
+  invalid_arguments: alert
   # D52: URLs in arguments that point to loopback/private/link-local/CGNAT/
-  # ULA/metadata hosts (incl. decimal/octal/hex IPv4 encodings).
-  private_url_arguments: block
+  # ULA/metadata hosts (incl. decimal/octal/hex IPv4 encodings). File content
+  # written by the call (content, new_str, patch) is not scanned.
+  private_url_arguments: alert
   # D53: shell chaining, $( ), backticks, SQL tautologies / UNION SELECT,
   # path traversal, file:// in arguments.
   injection_arguments: alert
   # D55: maximum tool calls in one response (0 = unlimited) and the action.
-  max_tool_calls_per_response: 16
+  max_tool_calls_per_response: 64
   max_tool_calls_action: block
   # D56: calls to the injected decoy tool are always blocked (critical).
   decoy_tool: false
@@ -39,10 +40,25 @@ tool_guard:
   # untrusted-input tool (or of an unknown tool call id) or RAG/document
   # fields. D117 lethal trifecta: a response calling an external-comm tool
   # in a tainted session that accessed private data (in an earlier turn or
-  # earlier in the same response).
+  # earlier in the same response). Fetch-style tools are judged on their
+  # arguments: only a call whose arguments can carry data blocks.
   lethal_trifecta: block                # off | alert | block
   # Tainted session + external-comm call without private-data access.
   tainted_external_calls: alert         # off | alert | block
+  # Request-side hygiene (D55, D89, D90)
+  max_tool_rounds: 500                  # assistant tool-call rounds already in the conversation
+  max_tool_rounds_action: alert         # off | alert | block
+  max_tools_declared: 128
+  # D91: tool calls that WRITE agent config / hook / CI files. `action` covers
+  # high-risk targets (.vscode/settings.json, tasks.json, .cursor/mcp.json,
+  # .claude/**, .mcp.json, .git/hooks, .git/config, shell rc, cron, ssh keys);
+  # `routine_action` covers files agents routinely write (AGENTS.md, CLAUDE.md,
+  # CI workflows, .husky, .npmrc, launch.json, ...).
+  config_write_guard:
+    action: block                       # block | alert | off
+    routine_action: alert               # alert | block | off
+    extra_patterns: []
+    allow_patterns: []
 
 stream:
   # D113: add a random-length `obfuscation` field to every SSE data event so
@@ -56,6 +72,11 @@ stream:
   # Timeout of one response moderator (guard model) call; errors and
   # timeouts follow failure_policy (closed = block, open = pass).
   moderation_timeout_ms: 2000
+  # SSE comment (`: keepalive`) after this many seconds without output, so
+  # proxies with idle timeouts do not cut a stream (0 = off).
+  keepalive_s: 15
+  # A client that accepts no stream data for this long is cut off (0 = never).
+  client_stall_s: 120
   # D63: degenerate repetition (a 1-64 char unit repeated back to back).
   loop_breaker:
     action: alert                       # off | alert | block (cut with content_filter)

@@ -57,7 +57,8 @@ See `config/snippets/guard.yaml`. Defaults:
 | `endpoint` | (required) | Base URL |
 | `model` | llama-guard3 | Model name for the chat API |
 | `api_key` | - | Bearer token |
-| `timeout` | 10s | Request timeout (in seconds) |
+| `timeout` | 5s | Per guard call (connecting is capped at 1s of it) |
+| `failure_policy` | open | What a guard outage (error, timeout, open circuit breaker) does: `open` lets the request through on the rule detectors alone, `closed` blocks it. Independent of the global `failure_policy` |
 | `stages` | request_prompt, tool_result, rag_context | Input check stages |
 | `categories` | [] (all) | Hazard codes to block. When specified, other codes are ignored |
 | `labels` | injection, jailbreak, malicious, unsafe, label_1 | Classifier positive labels |
@@ -80,7 +81,7 @@ Detection results: Llama Guard yields `Category::Other("guard.S1")` (score 0.85,
 
 ## 5. Failure policy
 
-A failed guard call (timeout, HTTP error, unparseable response, circuit open) is returned as a `DetectorError`, and the proxy applies `failure_policy` (closed = block, open = pass; both report `system.degraded`).
+A failed guard call (timeout, HTTP error, unparseable response, circuit open) is returned as a `DetectorError`, and the proxy applies **`guard.failure_policy`**, not the global one: `open` (default) lets the request through on the rule detectors alone, `closed` blocks it; both report `system.degraded`. The default is open because the guard is an extra layer on top of the rules: a guard server that is down or slow must not take the whole proxy down with it. Set `guard.failure_policy: closed` when the guard is the only control for a risk you cannot accept (for example an abliterated upstream with `output.enabled`). A fail-closed block caused by guard failures alone answers 503 `inspection_unavailable` with `Retry-After`, never a 403, and is not a block-list strike.
 After `circuit_breaker.failures` consecutive failures, calls fail immediately without being made for the `cooldown` period, so a failing guard server does not delay every request. After the cooldown, one trial call is made, and if it fails the breaker opens again. Waiting on the concurrency limit also becomes a Timeout error once it exceeds `timeout`.
 
 ## 6. Limitations

@@ -5,7 +5,8 @@ guard:
   endpoint: http://127.0.0.1:8000   # vLLM / Ollama(:11434) / TGI; TEI for tei_classifier
   model: llama-guard3               # ollama: llama-guard3, vLLM: meta-llama/Llama-Guard-3-8B
   api_key: ${GUARD_API_KEY}         # optional Bearer token
-  timeout: 10s
+  timeout: 5s
+  failure_policy: open              # open | closed: guard outage lets the request through on the rule detectors alone (system.degraded), or blocks it
   stages: [request_prompt, tool_result, rag_context]
   categories: []                    # empty = every hazard code blocks; e.g. [S1, S2, S9, S10]
   cache_size: 1024

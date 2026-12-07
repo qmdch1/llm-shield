@@ -114,6 +114,7 @@ Full example: [config/snippets/egress.yaml](../config/snippets/egress.yaml).
 
 - To allow an internal IP as a destination, you need **both** `allow` (the destination) and `allow_private` (the SSRF exception). An internal mirror whose name resolves to an internal IP also needs `allow_private`.
 - Validation errors (startup fails): invalid allow entries (a URL, a mid-string wildcard, port 0, etc.), an empty `default_ports`, a limit or timeout of 0, `max_label_len` out of range.
+- If the `listen.egress` listener cannot bind (address not on this host, port in use), the egress guard is disabled instead of stopping Shield: an ERROR is logged and a `system.degraded` event (rule `component_disabled`) is emitted. The LLM host then has no egress proxy: watch for it, because `nftables.nft` still blocks its direct outbound traffic.
 - Validation also rejects `max_tunnels_per_request: 0` and `max_upload_bytes_per_request: 0`.
 - Warnings: `binding: any_active` (multi-tenant caveat), `token_delivery: upstream_header`, `default: allow`, `require_request_context: false`, `allow_non_tls_connect: true`, `/0` in `allow_private`, a whole-TLD wildcard (`*.com`), entropy check turned off.
 
