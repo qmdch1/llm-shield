@@ -121,6 +121,42 @@ async fn never_block_ip_is_not_tracked() {
     }
 }
 
+/// The release hook the binary registers on the block list: an admin
+/// release / forgive of a key or IP ends a cumulative-risk lockout of the
+/// principals it covers, and only those.
+#[tokio::test]
+async fn releasing_a_block_principal_forgets_its_risk() {
+    use shield_core::Principal;
+    for (release, ip) in [
+        (Principal::Key("test-key".into()), "10.0.0.66"),
+        (Principal::Ip("10.0.0.77".parse().unwrap()), "10.0.0.77"),
+    ] {
+        let bl = Arc::new(TestBlockList::default());
+        let slot: Arc<std::sync::Mutex<Option<shield_proxy::AppState>>> = Arc::default();
+        let s = start_with(xff, setup(&bl), |_| {}, {
+            let slot = slot.clone();
+            move |st| {
+                *slot.lock().unwrap() = Some(st.clone());
+                st
+            }
+        })
+        .await;
+        for i in 0..4 {
+            let body = chat_body(&format!("SUSPICIOUS probe {i}"), false);
+            assert_eq!(chat_from(&s, &body, ip).await, 200);
+        }
+        let hello = chat_body("hello", false);
+        assert_eq!(chat_from(&s, &hello, ip).await, 403, "{release}: tripped");
+        let state = slot.lock().unwrap().clone().unwrap();
+        // Another principal: still tripped.
+        assert_eq!(state.forget_risk(&Principal::Key("other".into())), 0);
+        assert_eq!(state.forget_risk(&Principal::User("alice".into())), 0);
+        assert_eq!(chat_from(&s, &hello, ip).await, 403, "{release}");
+        (state.risk_release_hook())(&release);
+        assert_eq!(chat_from(&s, &hello, ip).await, 200, "{release}: forgotten");
+    }
+}
+
 const TEMPLATE: &str = "You are the ACME internal knowledge assistant. Answer the employee's question using only the documents provided between the docs tags. Cite the document title in square brackets after each sentence that uses it. If the answer is not contained in the documents, say that you do not know and suggest contacting the IT helpdesk at extension 4400. Keep answers under 200 words. Format dates as YYYY-MM-DD.";
 
 fn rag(doc: &str, q: &str) -> Value {

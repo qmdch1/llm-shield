@@ -696,7 +696,6 @@ impl RiskTracker {
     /// Clears every principal `matches` accepts (score, trip, fingerprints,
     /// counted content). Returns how many were removed. For an admin
     /// release; see [`forgive_key`](Self::forgive_key) and friends.
-    #[allow(dead_code)] // for the admin release path (not wired yet)
     pub(crate) fn forgive(&self, matches: impl Fn(&str) -> bool) -> usize {
         let mut n = 0;
         for shard in &self.shards {
@@ -714,7 +713,6 @@ impl RiskTracker {
 
     /// Clears an API key (every client IP it was tracked from, and its
     /// signed users).
-    #[allow(dead_code)] // for the admin release path (not wired yet)
     pub(crate) fn forgive_key(&self, key: &str) -> usize {
         let at = format!("key:{key}@");
         let user = format!("user:{key}:");
@@ -722,7 +720,6 @@ impl RiskTracker {
     }
 
     /// Clears a signed user (under any key).
-    #[allow(dead_code)] // for the admin release path (not wired yet)
     pub(crate) fn forgive_user(&self, user: &str) -> usize {
         self.forgive(|p| {
             p.strip_prefix("user:")
@@ -731,10 +728,13 @@ impl RiskTracker {
         })
     }
 
-    /// Clears a client IP (anonymous, and every key tracked from it).
-    #[allow(dead_code)] // for the admin release path (not wired yet)
-    pub(crate) fn forgive_ip(&self, ip: IpAddr) -> usize {
-        let v6 = self.exemptions.get().map_or(64, |e| e.v6_prefix);
+    /// Clears a client IP (anonymous, and every key tracked from it). `cfg`
+    /// as for [`principal`](Self::principal) (IPv6 aggregation).
+    pub(crate) fn forgive_ip(&self, cfg: &Config, ip: IpAddr) -> usize {
+        let v6 = self
+            .exemptions
+            .get_or_init(|| Exemptions::from_config(cfg))
+            .v6_prefix;
         let b = crate::ratelimit::ip_key(&ip, v6).to_string();
         let anon = format!("ip:{b}");
         let tail = format!("@{b}");

@@ -339,7 +339,10 @@ fn forgive_clears_a_principal_for_admin_release() {
     }
     assert_eq!(t.forgive_user("alice"), 1);
     assert!(!tripped(&t, "user:k:alice", now));
-    assert_eq!(t.forgive_ip("10.0.0.1".parse::<IpAddr>().unwrap()), 3);
+    assert_eq!(
+        t.forgive_ip(&config(""), "10.0.0.1".parse::<IpAddr>().unwrap()),
+        3
+    );
     assert!(tripped(&t, "key:k@10.0.0.2", now));
     assert_eq!(t.forgive_key("k"), 1);
     assert_eq!(t.len(), 0);

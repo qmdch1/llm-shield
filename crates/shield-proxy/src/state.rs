@@ -298,6 +298,36 @@ impl AppState {
         }
     }
 
+    /// Forgets the cumulative risk state (scores, trips, oracle
+    /// fingerprints) a block-list principal covers: a user every
+    /// `user:<key>:<user>` entry, a key its `key:<key>@<ip>` and
+    /// `user:<key>:*` entries, an IP its anonymous entry and every key
+    /// tracked from it. Returns how many risk principals were cleared.
+    pub fn forget_risk(&self, p: &shield_core::Principal) -> usize {
+        let risk = &self.inner.risk;
+        match p {
+            shield_core::Principal::User(u) => risk.forgive_user(u),
+            shield_core::Principal::Key(k) => risk.forgive_key(k),
+            shield_core::Principal::Ip(ip) => risk.forgive_ip(&self.inner.config, *ip),
+        }
+    }
+
+    /// A block-list release hook (`shield_block::AutoBlock::add_release_hook`)
+    /// running [`forget_risk`](Self::forget_risk), so an admin release or
+    /// forgive also ends a cumulative-risk lockout. Holds the state weakly
+    /// (the block list is part of this state's registry).
+    pub fn risk_release_hook(&self) -> Arc<dyn Fn(&shield_core::Principal) + Send + Sync> {
+        let weak = Arc::downgrade(&self.inner);
+        Arc::new(move |p| {
+            if let Some(inner) = weak.upgrade() {
+                let n = AppState { inner }.forget_risk(p);
+                if n > 0 {
+                    tracing::info!(target: "shield::risk", principal = %p, cleared = n, "risk state forgotten on release");
+                }
+            }
+        })
+    }
+
     /// Writes risk scores and oracle fingerprints to `risk-state.json` if
     /// they changed (no-op unless `inbound.risk.persist` and the history
     /// database is file-backed). Call on clean shutdown.

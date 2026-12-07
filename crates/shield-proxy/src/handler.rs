@@ -899,24 +899,38 @@ async fn handle_inner(
     // 4. Path / method allowlist.
     let endpoint = Endpoint::from_path(&path).filter(|_| cfg.inbound.allowed_paths.contains(&path));
     let Some(endpoint) = endpoint else {
-        if crate::probe::is_admin_probe(&path) {
-            cx.transport_event(
-                Category::AdminEndpointProbe,
-                "admin_endpoint_probe",
-                Severity::High,
-                "admin endpoint probe",
-                true,
-            )
-            .await;
-        } else {
-            cx.transport_event(
-                Category::PathNotAllowed,
-                "path_not_allowed",
-                Severity::Low,
-                "path not allowed",
-                false,
-            )
-            .await;
+        match crate::probe::classify(&path) {
+            crate::probe::ProbeClass::Probe => {
+                cx.transport_event(
+                    Category::AdminEndpointProbe,
+                    "admin_endpoint_probe",
+                    Severity::High,
+                    "admin endpoint probe",
+                    true,
+                )
+                .await;
+            }
+            // Health / discovery polls of chat front-ends: informational.
+            crate::probe::ProbeClass::Discovery => {
+                cx.transport_event(
+                    Category::PathNotAllowed,
+                    "path_not_allowed",
+                    Severity::Info,
+                    "path not allowed (health / discovery endpoint)",
+                    false,
+                )
+                .await;
+            }
+            crate::probe::ProbeClass::Other => {
+                cx.transport_event(
+                    Category::PathNotAllowed,
+                    "path_not_allowed",
+                    Severity::Low,
+                    "path not allowed",
+                    false,
+                )
+                .await;
+            }
         }
         return Err(route_not_found(&path, &cfg.inbound.allowed_paths));
     };

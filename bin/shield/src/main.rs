@@ -85,6 +85,8 @@ struct Services {
     history: shield_history::HistoryHandle,
     notify: shield_notify::NotifyHandle,
     admin: Option<shield_admin::AdminState>,
+    /// The block list (also in the registry), for release hooks.
+    auto_block: Arc<shield_block::AutoBlock>,
 }
 
 /// Optional components that are not running, `(component, reason)`;
@@ -162,7 +164,7 @@ async fn build_registry(
     let admin = match cfg.listen.admin {
         Some(_) if !pf.is_disabled(ADMIN) => {
             match shield_admin::AdminState::new(history_sink)
-                .with_blocks(auto_block)
+                .with_blocks(auto_block.clone())
                 .with_notifier(notify.notifier().clone())
                 .with_allowed_hosts(cfg.admin.allowed_hosts.iter().cloned())
                 .with_hashed_tokens(
@@ -201,6 +203,7 @@ async fn build_registry(
             history,
             notify,
             admin,
+            auto_block,
         },
     ))
 }
@@ -519,8 +522,14 @@ async fn run(config: Config, pf: Preflight) -> anyhow::Result<()> {
         history,
         notify,
         admin,
+        auto_block,
     } = services;
     let state = shield_proxy::AppState::new(config.clone(), registry.clone())?;
+    // An admin release / forgive also clears the principal's cumulative
+    // risk score and oracle fingerprints (otherwise a risk lockout would
+    // outlive the release).
+    auto_block.add_release_hook(state.risk_release_hook());
+    drop(auto_block);
     let tls = shield_proxy::tls::acceptor(config.tls.as_ref())?;
     if tls.is_none() {
         tracing::warn!("TLS is disabled; serving plain HTTP");

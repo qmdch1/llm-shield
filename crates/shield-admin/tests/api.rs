@@ -264,6 +264,113 @@ async fn blocks_list_and_release() {
     e.handle.shutdown().await;
 }
 
+/// `POST /admin/blocks/{target}/forgive`: releases an active block, resets
+/// a principal without one, runs the release hooks (risk engine), is
+/// audited first and refused (503) when the audit log cannot be written.
+#[tokio::test]
+async fn forgive_releases_or_resets_and_runs_hooks() {
+    let e = env().await;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    {
+        let seen = seen.clone();
+        e.blocks
+            .add_release_hook(Arc::new(move |p: &shield_core::Principal| {
+                seen.lock().unwrap().push(p.to_string())
+            }));
+    }
+    e.blocks
+        .record_violation(&Violation {
+            request_id: None,
+            source: src("192.168.1.1"),
+            stage: Stage::Transport,
+            findings: vec![Finding::deterministic(
+                "t",
+                "admin_endpoint_probe",
+                Category::AdminEndpointProbe,
+            )
+            .with_stage(Stage::Transport)],
+            enforced: true,
+        })
+        .await
+        .unwrap();
+    let (s, v) = call(
+        &e.app,
+        Method::POST,
+        "/admin/blocks/key:team-a/forgive",
+        Some(json!({"note": "client fixed"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["forgiven"], "key:team-a");
+    assert_eq!(v["released_level"], 1);
+    assert!(e.blocks.is_blocked(&src("192.168.1.1")).await.is_none());
+    // Nothing blocked: still forgiven (audit row, hooks).
+    let (s, v) = call(
+        &e.app,
+        Method::POST,
+        "/admin/blocks/user:alice/forgive",
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["forgiven"], "user:alice");
+    assert!(v["released_level"].is_null(), "{v}");
+    assert_eq!(*seen.lock().unwrap(), vec!["key:team-a", "user:alice"]);
+    let (s, _) = call(&e.app, Method::POST, "/admin/blocks/bogus/forgive", None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    e.sink.flush().await.unwrap();
+    let (_, v) = call(
+        &e.app,
+        Method::GET,
+        "/admin/blocks/history?target=user:alice",
+        None,
+    )
+    .await;
+    let actions: Vec<&str> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(actions, vec!["forgiven"], "{v}");
+    let (_, v) = call(
+        &e.app,
+        Method::GET,
+        "/admin/events?type=principal.released",
+        None,
+    )
+    .await;
+    assert_eq!(v["items"].as_array().unwrap().len(), 2, "{v}");
+    let rows = e.sink.store().admin_access_log(50).await.unwrap();
+    let mine: Vec<_> = rows
+        .iter()
+        .filter(|r| r.endpoint == "POST /admin/blocks/user:alice/forgive")
+        .map(|r| r.status)
+        .collect();
+    assert_eq!(mine, vec![Some(200), None], "intent row first");
+
+    // The audit log cannot be written: refused before anything changes.
+    sqlx::query(
+        "CREATE TRIGGER no_audit BEFORE INSERT ON admin_access_log \
+         BEGIN SELECT RAISE(ABORT, 'disk I/O error (test)'); END",
+    )
+    .execute(e.sink.store().pool())
+    .await
+    .unwrap();
+    let (s, _) = call(&e.app, Method::POST, "/admin/blocks/user:bob/forgive", None).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(seen.lock().unwrap().len(), 2, "no hook ran");
+    e.handle.shutdown().await;
+
+    // Without auto-block there is nothing to forgive.
+    let e = env().await;
+    let app = router(AdminState::new(e.sink.clone()).with_token("ops", TOKEN));
+    let (s, _) = call(&app, Method::POST, "/admin/blocks/user:alice/forgive", None).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    e.handle.shutdown().await;
+}
+
 #[tokio::test]
 async fn notify_targets_crud_and_deliveries() {
     let e = env().await;
