@@ -167,9 +167,10 @@ async fn upstream_4xx_body_is_sanitized() {
     let v: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(v["error"]["code"], "upstream_rejected");
 
+    // Only short messages without paths, hosts or long excerpts pass.
     *s.mock.fail.lock().unwrap() = Some((
         400,
-        json!({"error":{"message":"echo: secret","code":"context_length_exceeded"}}),
+        json!({"error":{"message":"echo: secret in /srv/prompts/system.txt","code":"context_length_exceeded"}}),
     ));
     let v: Value = s.chat(chat_body("hi", false)).await.json().await.unwrap();
     assert_eq!(v["error"]["code"], "context_length_exceeded");

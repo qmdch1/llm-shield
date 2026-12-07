@@ -665,42 +665,456 @@ pub(crate) fn sanitize_top_level(obj: &mut Map<String, Value>, meta: &ResponseMe
 /// `data[].{object,index,embedding}` where `embedding` is a number array or
 /// a base64 string, Shield-owned `model` and numeric `usage`. `None` when
 /// the body does not have that shape (the caller answers 502).
-pub(crate) fn rebuild_embeddings(v: &Value, model: Option<&str>) -> Option<Value> {
-    let src = v.as_object()?;
-    let data = src.get("data")?.as_array()?;
-    let mut out_data = Vec::with_capacity(data.len());
-    for (pos, item) in data.iter().enumerate() {
-        let item = item.as_object()?;
-        let embedding = match item.get("embedding")? {
-            Value::Array(xs) if xs.iter().all(Value::is_number) => Value::Array(xs.clone()),
-            Value::String(b)
-                if b.bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'=')) =>
+///
+/// The body is parsed straight into typed values (16-byte numbers instead
+/// of 32-byte `Value`s, unknown fields skipped without being built), the
+/// raw body is released before the output is written, and vectors are
+/// moved, not copied: a large batch costs about 2.5x its body size at the
+/// peak instead of ~8x. Also returns `usage.total_tokens` for the quota.
+pub(crate) fn rebuild_embeddings(
+    body: bytes::Bytes,
+    model: Option<&str>,
+) -> Option<(Vec<u8>, Option<u64>)> {
+    let parsed: EmbeddingsIn = serde_json::from_slice(&body).ok()?;
+    let len = body.len();
+    drop(body);
+    let mut data = Vec::with_capacity(parsed.data.len());
+    for (pos, item) in parsed.data.into_iter().enumerate() {
+        if let Embedding::Base64(b) = &item.embedding {
+            if !b
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'='))
             {
-                Value::String(b.clone())
+                return None;
             }
-            _ => return None,
+        }
+        data.push(EmbeddingOut {
+            object: "embedding",
+            index: item.index.unwrap_or(pos as u64),
+            embedding: item.embedding,
+        });
+    }
+    let usage = parsed.usage.as_ref().and_then(rebuild_usage);
+    let total = usage
+        .as_ref()
+        .and_then(|u| u.get("total_tokens"))
+        .and_then(Value::as_u64);
+    let out = EmbeddingsOut {
+        object: "list",
+        data,
+        model,
+        usage,
+    };
+    let mut buf = Vec::with_capacity(len);
+    serde_json::to_writer(&mut buf, &out).ok()?;
+    Some((buf, total))
+}
+
+#[derive(serde::Deserialize)]
+struct EmbeddingsIn {
+    data: Vec<EmbeddingIn>,
+    #[serde(default)]
+    usage: Option<Value>,
+}
+
+#[derive(serde::Deserialize)]
+struct EmbeddingIn {
+    embedding: Embedding,
+    /// A present `index` must be a non-negative integer (`null` too is
+    /// refused); a missing one is the position.
+    #[serde(default, deserialize_with = "present_index")]
+    index: Option<u64>,
+}
+
+fn present_index<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    <u64 as serde::Deserialize>::deserialize(d).map(Some)
+}
+
+/// An embedding vector: numbers (kept exactly as `serde_json` would) or a
+/// base64 string (`encoding_format: base64`).
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum Embedding {
+    Numbers(Vec<serde_json::Number>),
+    Base64(String),
+}
+
+impl<'de> serde::Deserialize<'de> for Embedding {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Embedding;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a number array or a base64 string")
+            }
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Embedding, E> {
+                Ok(Embedding::Base64(s.to_string()))
+            }
+            fn visit_string<E: serde::de::Error>(self, s: String) -> Result<Embedding, E> {
+                Ok(Embedding::Base64(s))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Embedding, A::Error> {
+                let mut v = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1 << 16));
+                while let Some(n) = seq.next_element::<serde_json::Number>()? {
+                    v.push(n);
+                }
+                Ok(Embedding::Numbers(v))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+#[derive(serde::Serialize)]
+struct EmbeddingsOut<'a> {
+    object: &'static str,
+    data: Vec<EmbeddingOut>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<Value>,
+}
+
+#[derive(serde::Serialize)]
+struct EmbeddingOut {
+    object: &'static str,
+    index: u64,
+    embedding: Embedding,
+}
+
+// ------------------------------------------------------------- upstream errors
+
+/// The parts of an upstream error body Shield looks at. Formats seen in
+/// the wild: OpenAI / newer vLLM `{"error":{"message","type","code"}}`
+/// (vLLM and llama.cpp put the HTTP status, an integer, in `code`), older
+/// vLLM `{"object":"error","message","code":400}`, Ollama and TGI
+/// `{"error":"text"}`, FastAPI `{"detail":"text"}`, and plain text.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct UpstreamErrorBody {
+    pub message: Option<String>,
+    /// String `code` (`context_length_exceeded`, `model_not_found`, ...).
+    pub code: Option<String>,
+    /// Integer `code` (or a numeric string).
+    pub int_code: Option<i64>,
+    /// `type` / `error_type`.
+    pub kind: Option<String>,
+}
+
+impl UpstreamErrorBody {
+    pub fn from_bytes(b: &[u8]) -> Self {
+        match serde_json::from_slice::<Value>(b) {
+            Ok(v) => Self::from_value(&v),
+            Err(_) => Self {
+                message: std::str::from_utf8(b)
+                    .ok()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string),
+                ..Self::default()
+            },
+        }
+    }
+
+    pub fn from_value(v: &Value) -> Self {
+        let err = v.get("error");
+        let obj = err.and_then(Value::as_object);
+        let pick = |key: &str| obj.and_then(|o| o.get(key)).or_else(|| v.get(key));
+        let message = obj
+            .and_then(|o| o.get("message"))
+            .and_then(Value::as_str)
+            .or_else(|| err.and_then(Value::as_str))
+            .or_else(|| v.get("message").and_then(Value::as_str))
+            .or_else(|| v.get("detail").and_then(Value::as_str))
+            .map(str::to_string);
+        let (code, int_code) = match pick("code") {
+            Some(Value::String(s)) => match s.trim().parse::<i64>() {
+                Ok(n) => (None, Some(n)),
+                Err(_) => (Some(s.clone()), None),
+            },
+            Some(Value::Number(n)) => (None, n.as_i64()),
+            _ => (None, None),
         };
-        let index = match item.get("index") {
-            None => pos as u64,
-            Some(i) => i.as_u64()?,
-        };
-        let mut e = Map::new();
-        e.insert("object".into(), Value::from("embedding"));
-        e.insert("index".into(), Value::from(index));
-        e.insert("embedding".into(), embedding);
-        out_data.push(Value::Object(e));
+        let kind = pick("type")
+            .or_else(|| v.get("error_type"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        Self {
+            message,
+            code,
+            int_code,
+            kind,
+        }
     }
-    let mut out = Map::new();
-    out.insert("object".into(), Value::from("list"));
-    out.insert("data".into(), Value::Array(out_data));
-    if let Some(m) = model {
-        out.insert("model".into(), Value::from(m));
+
+    fn message_lc(&self) -> String {
+        self.message.as_deref().unwrap_or("").to_ascii_lowercase()
     }
-    if let Some(u) = src.get("usage").and_then(rebuild_usage) {
-        out.insert("usage".into(), u);
+
+    /// The request did not fit the model's context (any server's wording).
+    pub fn context_length(&self) -> bool {
+        if self.code.as_deref() == Some("context_length_exceeded")
+            || self
+                .kind
+                .as_deref()
+                .is_some_and(|k| k.to_ascii_lowercase().contains("context"))
+        {
+            return true;
+        }
+        let m = self.message_lc();
+        m.contains("context length")
+            || m.contains("context window")
+            || m.contains("context size")
+            || m.contains("context_length")
+            || (m.contains("token")
+                && ["exceed", "too long", "too large", "too many", "must be <="]
+                    .iter()
+                    .any(|w| m.contains(w)))
     }
-    Some(Value::Object(out))
+
+    /// The error is about the requested model (not a missing route).
+    pub fn names_model(&self) -> bool {
+        if self.code.as_deref() == Some("model_not_found") {
+            return true;
+        }
+        let m = self.message_lc();
+        m.contains("model")
+            && [
+                "not found",
+                "does not exist",
+                "not exist",
+                "no such",
+                "unknown",
+                "not available",
+                "not loaded",
+                "not served",
+                "invalid model",
+                "try pulling",
+            ]
+            .iter()
+            .any(|w| m.contains(w))
+    }
+}
+
+/// Longest upstream error message passed to a client.
+const MAX_CLIENT_MESSAGE: usize = 512;
+/// Longest quoted span (`'...'`, `"..."`, `` `...` ``) in a passed message:
+/// a model name fits, a prompt excerpt does not.
+const MAX_QUOTED: usize = 64;
+/// Longest single token (keys, hashes and blobs are longer).
+const MAX_TOKEN: usize = 48;
+
+/// An upstream error message cleaned for a client, or `None` when it must
+/// not be shown. Upstream error text skips the normal response path, and
+/// servers put prompt excerpts, model paths, hostnames and validation dumps
+/// into it (D111), so only short single-line messages without anything
+/// that looks like a path, URL, address, host name, file name, long
+/// quoted excerpt or opaque token pass. The caller also runs the response
+/// DLP over the result ([`passes_response_dlp`]).
+pub(crate) fn client_safe_message(raw: &str) -> Option<String> {
+    let msg = raw.trim();
+    if msg.is_empty() || msg.len() > MAX_CLIENT_MESSAGE {
+        return None;
+    }
+    // Multi-line text is a traceback or a validation dump.
+    if msg.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let lc = msg.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "://",
+        "\\",
+        "~/",
+        "input_value",
+        "input=",
+        "traceback",
+        "file \"",
+        "exception:",
+        "stack",
+    ];
+    if MARKERS.iter().any(|m| lc.contains(m)) {
+        return None;
+    }
+    // Markup (`<html>`, `</`, `<!`), but not `<= 4096`.
+    let b = msg.as_bytes();
+    if b.windows(2)
+        .any(|w| w[0] == b'<' && (w[1].is_ascii_alphabetic() || matches!(w[1], b'/' | b'!')))
+    {
+        return None;
+    }
+    if quoted_spans(msg).any(|q| q.chars().count() > MAX_QUOTED) {
+        return None;
+    }
+    if msg.split_whitespace().any(unsafe_token) {
+        return None;
+    }
+    Some(msg.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// Contents of quoted spans.
+fn quoted_spans(msg: &str) -> impl Iterator<Item = &str> {
+    let mut rest = msg;
+    std::iter::from_fn(move || loop {
+        let start = rest.find(['\'', '"', '`'])?;
+        let q = rest[start..].chars().next()?;
+        let after = &rest[start + 1..];
+        // An apostrophe inside a word ("model's") opens nothing.
+        let prev = rest[..start].chars().next_back();
+        if q == '\'' && prev.is_some_and(char::is_alphanumeric) {
+            rest = after;
+            continue;
+        }
+        match after.find(q) {
+            Some(end) => {
+                rest = &after[end + 1..];
+                return Some(&after[..end]);
+            }
+            None => {
+                rest = "";
+                return Some(after);
+            }
+        }
+    })
+}
+
+/// A whitespace-separated token that looks like a path, address, host or
+/// file name, or an opaque blob.
+fn unsafe_token(raw: &str) -> bool {
+    const EDGE: &[char] = &[
+        '.', ',', ';', ':', '!', '?', '(', ')', '[', ']', '{', '}', '\'', '"', '`',
+    ];
+    let t = raw.trim_matches(EDGE);
+    if t.is_empty() {
+        return false;
+    }
+    if t.chars().count() > MAX_TOKEN {
+        return true;
+    }
+    // Absolute path, or a relative one with several components.
+    if raw.trim_start_matches(EDGE).starts_with('/') || t.matches('/').count() >= 2 {
+        return true;
+    }
+    // IPv4 address (optionally with a port).
+    let host = t.split(':').next().unwrap_or(t);
+    let quads: Vec<&str> = host.split('.').collect();
+    if quads.len() == 4
+        && quads
+            .iter()
+            .all(|q| !q.is_empty() && q.bytes().all(|c| c.is_ascii_digit()))
+    {
+        return true;
+    }
+    // IPv6 address.
+    if t.matches(':').count() >= 2
+        && t.bytes()
+            .all(|c| c.is_ascii_hexdigit() || c == b':' || c == b'.')
+    {
+        return true;
+    }
+    // host:port
+    if let Some((h, port)) = t.rsplit_once(':') {
+        if !h.is_empty()
+            && (1..=5).contains(&port.len())
+            && port.bytes().all(|c| c.is_ascii_digit())
+            && h.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+        {
+            return true;
+        }
+    }
+    // Host or file name: dotted labels ending in an alphabetic label of 2+
+    // letters, with a letter before it (`gpu-3.corp`, `config.json`, but
+    // not `Llama-3.1-8B`, `3.5` or `e.g`).
+    let t = t.rsplit('/').next().unwrap_or(t);
+    let labels: Vec<&str> = t.split('.').collect();
+    if labels.len() >= 2
+        && labels.iter().all(|l| {
+            !l.is_empty()
+                && l.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        })
+    {
+        let last = labels[labels.len() - 1];
+        if last.len() >= 2
+            && last.bytes().all(|c| c.is_ascii_alphabetic())
+            && labels[..labels.len() - 1]
+                .iter()
+                .any(|l| l.bytes().any(|c| c.is_ascii_alphabetic()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `text` passes the response inspectors unchanged and without any
+/// finding (a message the DLP would mask or block is not passed on).
+pub(crate) fn passes_response_dlp(state: &AppState, ctx: &InspectCtx, text: &str) -> bool {
+    let factories = &state.registry().response_inspectors;
+    if factories.is_empty() {
+        return true;
+    }
+    let ctx = ctx.with_stage(Stage::ResponseFinal);
+    let mut chain = InspectorChain::from_factories(factories, &ctx);
+    let o = chain.feed(text);
+    if o.block || !o.findings.is_empty() {
+        return false;
+    }
+    let mut out = o.emit_text;
+    let f = chain.finish();
+    if f.block || !f.findings.is_empty() {
+        return false;
+    }
+    out.push_str(&f.emit_text);
+    out == text
+}
+
+/// [`client_safe_message`] + [`passes_response_dlp`].
+pub(crate) fn upstream_message_for_client(
+    state: &AppState,
+    ctx: &InspectCtx,
+    raw: Option<&str>,
+) -> Option<String> {
+    let msg = client_safe_message(raw?)?;
+    passes_response_dlp(state, ctx, &msg).then_some(msg)
+}
+
+/// An OpenAI-style error event body (`data: {"error": ...}`): SDKs raise
+/// it instead of treating the stream as complete.
+pub(crate) fn error_event(message: &str, kind: &str, code: &str) -> Value {
+    serde_json::json!({
+        "error": {"message": message, "type": kind, "param": null, "code": code}
+    })
+}
+
+/// The client error event for an `error` event sent by the upstream in a
+/// stream: a known code and, when safe, the upstream message.
+pub(crate) fn upstream_stream_error(state: &AppState, ctx: &InspectCtx, chunk: &Value) -> Value {
+    let info = UpstreamErrorBody::from_value(chunk);
+    let message = upstream_message_for_client(state, ctx, info.message.as_deref());
+    let client_side = info.int_code.is_some_and(|c| (400..500).contains(&c));
+    let (kind, code, default) = if info.context_length() {
+        (
+            "invalid_request_error",
+            "context_length_exceeded",
+            "The request exceeds the model's context length.",
+        )
+    } else if client_side {
+        (
+            "invalid_request_error",
+            "upstream_rejected",
+            "The model server rejected the request.",
+        )
+    } else {
+        (
+            "server_error",
+            "upstream_error",
+            "The model server reported an error during generation.",
+        )
+    };
+    error_event(message.as_deref().unwrap_or(default), kind, code)
 }
 
 /// Model id / owner charset of a rebuilt `/v1/models` entry.
@@ -1276,6 +1690,151 @@ mod tests {
             let mut c = Map::new();
             c.insert("delta".into(), Value::Object(m));
             c
+        }
+    }
+}
+
+/// Upstream error parsing / message safety and the typed embeddings
+/// rebuild.
+#[cfg(test)]
+mod upstream_error_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn error_body_formats() {
+        let b = |v: Value| UpstreamErrorBody::from_bytes(v.to_string().as_bytes());
+        let e = b(json!({"error":{"message":"m1","type":"BadRequestError","code":400}}));
+        assert_eq!(e.message.as_deref(), Some("m1"));
+        assert_eq!((e.code, e.int_code), (None, Some(400)));
+        assert_eq!(e.kind.as_deref(), Some("BadRequestError"));
+        let e = b(json!({"object":"error","message":"m2","code":"400"}));
+        assert_eq!((e.message.as_deref(), e.int_code), (Some("m2"), Some(400)));
+        let e = b(json!({"error":{"message":"m3","code":"context_length_exceeded"}}));
+        assert_eq!(e.code.as_deref(), Some("context_length_exceeded"));
+        assert!(e.context_length());
+        let e = b(json!({"error":"model \"x\" not found, try pulling it first"}));
+        assert!(e.names_model());
+        let e = b(json!({"detail":"Not Found"}));
+        assert_eq!(e.message.as_deref(), Some("Not Found"));
+        assert!(!e.names_model());
+        let e = UpstreamErrorBody::from_bytes(b"404 page not found");
+        assert_eq!(e.message.as_deref(), Some("404 page not found"));
+        assert_eq!(
+            UpstreamErrorBody::from_bytes(b""),
+            UpstreamErrorBody::default()
+        );
+    }
+
+    #[test]
+    fn context_length_wordings() {
+        for m in [
+            "This model's maximum context length is 4096 tokens. However, you requested 5000 tokens.",
+            "the input length exceeds the context length",
+            "the request exceeds the available context size, try increasing it",
+            "Input validation error: `inputs` tokens + `max_new_tokens` must be <= 4096",
+            "'max_tokens' is too large: 9000",
+        ] {
+            let e = UpstreamErrorBody {
+                message: Some(m.into()),
+                ..Default::default()
+            };
+            assert!(e.context_length(), "{m}");
+        }
+        let e = UpstreamErrorBody {
+            message: Some("temperature must be non-negative".into()),
+            ..Default::default()
+        };
+        assert!(!e.context_length());
+    }
+
+    #[test]
+    fn safe_messages_pass() {
+        for m in [
+            "This model's maximum context length is 4096 tokens. However, you requested 5000 \
+             tokens (4000 in the messages, 1000 in the completion). Please reduce the length \
+             of the messages or completion.",
+            "'max_tokens' or 'max_completion_tokens' is too large: 1000. This model's maximum \
+             context length is 4096 tokens and your request has 3500 input tokens (1000 > 4096 - 3500).",
+            "The model `meta-llama/Llama-3.1-8B-Instruct` does not exist.",
+            "model \"qwen2.5:7b\" not found, try pulling it first",
+            "Input validation error: `inputs` tokens + `max_new_tokens` must be <= 4096. Given: 4000 `inputs` tokens and 200 `max_new_tokens`",
+            "temperature must be non-negative, e.g. 0.7",
+            "gpt-3.5-turbo is not served here",
+        ] {
+            assert!(client_safe_message(m).is_some(), "{m}");
+        }
+        assert_eq!(
+            client_safe_message("  a   b ").as_deref(),
+            Some("a b"),
+            "whitespace collapsed"
+        );
+    }
+
+    #[test]
+    fn unsafe_messages_are_refused() {
+        for m in [
+            "",
+            "prompt 'TOP SECRET PROMPT' too long for /models/llama-70b",
+            "connect to http://10.1.2.3:8000 failed",
+            "upstream 10.1.2.3 refused",
+            "backend llm-gpu-03:8000 refused",
+            "listening on fe80::1ff:fe23",
+            "cannot reach vllm.corp.internal",
+            "failed to load config.json",
+            "weights at models/llama/7b missing",
+            "C:\\models\\llama",
+            "see ~/vllm.log",
+            "line one\nline two",
+            "1 validation error: input_value='my whole prompt'",
+            "Traceback (most recent call last)",
+            "<html><body>502 Bad Gateway</body></html>",
+            "quoted 'a span that is far too long to be a model name and so is likely an excerpt of the prompt'",
+            "token sk-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ leaked",
+        ] {
+            assert!(client_safe_message(m).is_none(), "{m}");
+        }
+        assert!(
+            client_safe_message(&"word ".repeat(200)).is_none(),
+            "too long"
+        );
+    }
+
+    #[test]
+    fn embeddings_are_rebuilt_exactly() {
+        let body = json!({"object":"list","model":"internal-model","extra":"x",
+            "data":[{"object":"embedding","index":0,"embedding":[0.1,-0.2,3,1e-7,0.1234567890123456],"junk":"y"},
+                    {"index":1,"embedding":"AAAAAD8AAIA/"},
+                    {"embedding":[1]}],
+            "usage":{"prompt_tokens":2,"total_tokens":2,"secret":"z"}});
+        let (out, total) =
+            rebuild_embeddings(bytes::Bytes::from(body.to_string()), Some("m")).unwrap();
+        assert_eq!(total, Some(2));
+        let got: Value = serde_json::from_slice(&out).unwrap();
+        // Same numbers as the old `Value` rebuild.
+        assert_eq!(got["data"][0]["embedding"], body["data"][0]["embedding"]);
+        assert_eq!(
+            got,
+            json!({"object":"list","model":"m",
+                "data":[{"object":"embedding","index":0,"embedding":body["data"][0]["embedding"].clone()},
+                        {"object":"embedding","index":1,"embedding":"AAAAAD8AAIA/"},
+                        {"object":"embedding","index":2,"embedding":[1]}],
+                "usage":{"prompt_tokens":2,"total_tokens":2}})
+        );
+        for bad in [
+            json!("text"),
+            json!({"data":"text"}),
+            json!({"data":[{"index":0}]}),
+            json!({"data":[{"embedding":[0.1,"x"]}]}),
+            json!({"data":[{"embedding":"not base64!"}]}),
+            json!({"data":[{"embedding":[0.1],"index":-1}]}),
+            json!({"data":[{"embedding":[0.1],"index":null}]}),
+            json!({"data":[{"embedding":{"a":1}}]}),
+        ] {
+            assert!(
+                rebuild_embeddings(bytes::Bytes::from(bad.to_string()), None).is_none(),
+                "{bad}"
+            );
         }
     }
 }

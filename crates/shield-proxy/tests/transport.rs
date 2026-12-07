@@ -794,7 +794,8 @@ fn echo_error(status: &EchoStatus) -> Option<axum::response::Response> {
     (code != 200).then(|| {
         (
             StatusCode::from_u16(code).unwrap(),
-            axum::Json(serde_json::json!({"error": {"message": "nope"}})),
+            // Not a client-safe message (a path): never passed on.
+            axum::Json(serde_json::json!({"error": {"message": "nope: see /var/log/llm/err.log"}})),
         )
             .into_response()
     })
