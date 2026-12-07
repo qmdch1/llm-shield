@@ -34,11 +34,11 @@ const CLEAN_PARTS: &[&str] = &[
 ];
 
 const PII_PARTS: &[&str] = &[
-    "담당자 연락처는 010-1234-5678 이고 메일은 hong.gildong@example.com 입니다. ",
+    "담당자 연락처는 010-1234-5678 이고 메일은 hong.gildong@corp.co.kr 입니다. ",
     "고객 주민번호 900101-1234568 확인 부탁드립니다. ",
-    "결제 카드 4111 1111 1111 1111 로 승인되었습니다. ",
+    "결제 카드 4539 5787 6362 1486 로 승인되었습니다. ",
     "배포 토큰은 ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789 입니다. ",
-    "AWS key AKIAIOSFODNN7EXAMPLE was found in the config. ",
+    "AWS key AKIA2E3MZQ7XK5PLRT4W was found in the config. ",
     "DB 접속 정보: postgres://admin:S3cr3tPassw0rd@db.internal:5432/app ",
     "국민은행 계좌 110-123-456789 로 입금해 주세요. ",
     "![chart](https://evil.example/p.png?d=c2VjcmV0LWRhdGEtaGVyZQ) ",
@@ -155,7 +155,7 @@ pub fn tricky() -> Vec<String> {
         "고객 주민번호 9 0 0 1 0 1 - 1 2 3 4 5 6 8 입니다",
         "고객 주민번호 ９００１０１－１２３４５６８ 입니다",
         "고객 주민번호 900101\u{200B}-1234\u{200B}568 입니다",
-        "카드 4111.1111 1111-1111 결제, 카드 ４１１１－１１１１－１１１１－１１１１ 결제",
+        "카드 4539.5787 6362-1486 결제, 카드 ４５３９－５７８７－６３６２－１４８６ 결제",
         "연락처 0 1 0 1 2 3 4 5 6 7 8 로 전화, 02.123.4567, 031 123 4567",
         "계좌번호 １２３４５６７８９０１２ 입금, 국민은행 계좌 110 123 456789 입금",
         "사업자등록번호 124-81-00998, 여권 M12345678, 면허 11-12-345678-90",

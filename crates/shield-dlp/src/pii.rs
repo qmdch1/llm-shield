@@ -1078,6 +1078,15 @@ impl Scanner for PiiScanner {
             if self.allowed.contains(&(c.kind, c.canon.clone())) {
                 continue;
             }
+            // published test card numbers and reserved example domains
+            let example = match c.kind {
+                Kind::Card => crate::examples::test_card(&c.canon),
+                Kind::Email => crate::examples::example_email(&c.canon),
+                _ => false,
+            };
+            if example {
+                continue;
+            }
             if self.mask == PiiMask::Full {
                 c.masked = mask_fully(c.kind, &c.masked);
             }

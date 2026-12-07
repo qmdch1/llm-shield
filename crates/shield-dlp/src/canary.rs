@@ -355,7 +355,7 @@ impl Scanner for CanaryScanner {
             // decision depends on every normalised char up to the end of the match;
             // a match ending at the end of the normalised text could still grow
             let reach = if m.end() == norm.len() { buf.len() } else { e };
-            hits.push(Hit::new(s, e, 100, act, f).with_reach(reach));
+            hits.push(Hit::always(s, e, 100, act, f).with_reach(reach));
         }
 
         // skeleton view: alphanumerics only, escapes decoded, look-alikes folded
@@ -417,7 +417,7 @@ impl Scanner for CanaryScanner {
                 let f = Finding::new(DETECTOR, rule, Category::Canary, Method::Deterministic, 1.0)
                     .with_evidence("canary token observed in output (transformed)");
                 let reach = if m.end() == skel.len() { buf.len() } else { e };
-                hits.push(Hit::new(s, e, 100, act, f).with_reach(reach));
+                hits.push(Hit::always(s, e, 100, act, f).with_reach(reach));
             }
         }
 

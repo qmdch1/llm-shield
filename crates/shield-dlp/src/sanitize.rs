@@ -11,7 +11,7 @@ use regex::Regex;
 use shield_config::DlpAction;
 use shield_core::{Category, Finding, InspectCtx, Method};
 
-use crate::engine::{Act, Hit, Scan, ScanFactory, Scanner};
+use crate::engine::{Act, CodeRule, Hit, Scan, ScanFactory, Scanner};
 use crate::exfil::open_construct;
 use crate::util::{drive_regex, find_ci};
 
@@ -70,7 +70,7 @@ impl SanitizeScanner {
             1.0,
         )
         .with_evidence(what);
-        Hit::new(s, e, 75, act, f)
+        Hit::new(s, e, 75, act, f).with_code(CodeRule::Markup)
     }
 }
 

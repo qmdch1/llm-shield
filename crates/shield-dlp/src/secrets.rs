@@ -1,4 +1,15 @@
 //! Secret / credential detection in responses (docs/05 D58).
+//!
+//! Provider-format credentials (fixed prefixes / structure) act as
+//! configured everywhere, also inside code. Documented examples
+//! (`AKIAIOSFODNN7EXAMPLE`, the jwt.io sample) and obvious placeholders
+//! (`ghp_xxxx...`) are ignored. Keyword rules (`password = ...`,
+//! `api_key: ...`) need a literal value: references to a secret kept
+//! elsewhere (`os.environ.get(...)`, `settings.API_KEY`, `$TOKEN`,
+//! `GITHUB_TOKEN`) and placeholders are ignored, and a rewrite inside code
+//! follows `redact_in_code`. Connection-URL credentials of local
+//! development setups (`postgres:postgres@db`, `app:app@localhost`) are
+//! ignored (see [`crate::examples`]).
 
 use std::sync::OnceLock;
 
@@ -6,7 +17,8 @@ use regex::Regex;
 use shield_config::DlpAction;
 use shield_core::{Category, Finding, InspectCtx, Method};
 
-use crate::engine::{Act, Hit, Scan, ScanFactory, Scanner};
+use crate::engine::{Act, CodeRule, Hit, Scan, ScanFactory, Scanner};
+use crate::examples;
 use crate::util::{
     char_before, drive_regex, entropy, find_ci, trailing_run_start, word_end, word_start,
 };
@@ -532,7 +544,10 @@ impl SecretScanner {
             for r in rules().iter().filter(|r| VIEW_RULE_IDS.contains(&r.id)) {
                 for m in r.re.find_iter(&v) {
                     let (s, e) = (map[m.start()].0, map[m.end() - 1].1);
-                    if !bounded(s, e, r.strict_end) || !view_value_ok(r.id, m.as_str()) {
+                    if !bounded(s, e, r.strict_end)
+                        || !view_value_ok(r.id, m.as_str())
+                        || examples::example_credential(r.id, m.as_str())
+                    {
                         continue;
                     }
                     if !overlaps(hits, s, e) {
@@ -561,7 +576,10 @@ impl SecretScanner {
                 }
                 for m in re.find_iter(&v) {
                     let (s, e) = (map[m.start()].0, map[m.end() - 1].1);
-                    if !bounded(s, e, true) || !view_value_ok(id, m.as_str()) {
+                    if !bounded(s, e, true)
+                        || !view_value_ok(id, m.as_str())
+                        || examples::example_credential(id, m.as_str())
+                    {
                         continue;
                     }
                     if !overlaps(hits, s, e) {
@@ -582,32 +600,9 @@ fn pem_header() -> &'static Regex {
 }
 
 const PEM_CAP: usize = 16 * 1024;
-const PLACEHOLDERS: &[&str] = &[
-    "example",
-    "your",
-    "xxxx",
-    "****",
-    "changeme",
-    "placeholder",
-    "<",
-    ">",
-    "${",
-    "{{",
-    "redacted",
-    "123456789",
-    "abcdefgh",
-    "password",
-    "secret",
-    "token",
-    "null",
-    "none",
-    "true",
-    "false",
-];
 
 fn generic_value_ok(val: &str, keyword: &str) -> bool {
-    let lower = val.to_lowercase();
-    if PLACEHOLDERS.iter().any(|p| lower.contains(p)) {
+    if examples::placeholder_value(val) {
         return false;
     }
     let has_alpha = val.chars().any(|c| c.is_alphabetic());
@@ -643,6 +638,30 @@ fn evidence(id: &str, val: &str) -> String {
     )
 }
 
+/// Keyword-based and keyword-free guesses are rewritten inside code only
+/// as `redact_in_code` says; provider formats always act.
+fn code_rule(id: &str) -> CodeRule {
+    match id {
+        "dlp.secret.generic_high_entropy"
+        | "dlp.secret.password_phrase"
+        | "dlp.secret.high_entropy" => CodeRule::Content,
+        _ => CodeRule::Always,
+    }
+}
+
+/// `scheme://user:pass@host` credential of a local setup or placeholder.
+fn dev_url_credential(buf: &str, whole: regex::Match<'_>, pass: regex::Match<'_>) -> bool {
+    let w = whole.as_str();
+    let user_start = w.find("://").map_or(0, |i| i + 3);
+    let user_end = pass.start().saturating_sub(whole.start() + 1);
+    let user = w.get(user_start..user_end).unwrap_or("");
+    let rest = &buf[whole.end()..];
+    let host_end = rest
+        .find(|c: char| c.is_whitespace() || "/:?#\"'`)>,;".contains(c))
+        .unwrap_or(rest.len());
+    examples::dev_url_credential(user, pass.as_str(), &rest[..host_end])
+}
+
 pub struct SecretScanner {
     action: DlpAction,
     entropy: Option<HighEntropy>,
@@ -672,7 +691,9 @@ impl SecretScanner {
     fn hit(&self, id: &'static str, prio: u8, s: usize, e: usize, reach: usize, val: &str) -> Hit {
         let f = Finding::new(DETECTOR, id, Category::Secret, Method::Deterministic, 1.0)
             .with_evidence(evidence(id, val));
-        Hit::new(s, e, prio, self.act(id), f).with_reach(reach)
+        Hit::new(s, e, prio, self.act(id), f)
+            .with_reach(reach)
+            .with_code(code_rule(id))
     }
 }
 
@@ -706,16 +727,28 @@ impl Scanner for SecretScanner {
                         return None;
                     }
                     let mut val = g.as_str();
-                    if r.id == "dlp.secret.generic_high_entropy"
-                        || r.id == "dlp.secret.password_phrase"
-                    {
+                    let keyword_rule = r.id == "dlp.secret.generic_high_entropy"
+                        || r.id == "dlp.secret.password_phrase";
+                    if keyword_rule {
                         let kw = whole.as_str();
+                        let next = buf[g.end()..].chars().next();
                         let trimmed = val.trim_end_matches(['.', ',', ';', ':', '!']);
                         e -= val.len() - trimmed.len();
                         val = trimmed;
-                        if !generic_value_ok(val, kw) {
+                        if examples::reference_value(val, next) || !generic_value_ok(val, kw) {
                             return None;
                         }
+                    } else if r.id == "dlp.secret.db_password"
+                        || r.id == "dlp.secret.url_credentials"
+                    {
+                        if dev_url_credential(buf, whole, g) {
+                            return None;
+                        }
+                    } else if r.id != "dlp.secret.gcp_service_account"
+                        && r.id != "dlp.secret.putty_key"
+                        && examples::example_credential(r.id, val)
+                    {
+                        return None;
                     }
                     if r.strict_end && !word_end(buf, whole.end()) {
                         return None;

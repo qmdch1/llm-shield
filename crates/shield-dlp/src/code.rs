@@ -1817,7 +1817,7 @@ impl CodeScanner {
             score,
         )
         .with_evidence(evidence(c.what, c.quiet, &buf[c.start..c.end]));
-        Some(Hit::new(c.start, c.end, prio, act, f).with_reach(c.reach))
+        Some(Hit::always(c.start, c.end, prio, act, f).with_reach(c.reach))
     }
 }
 
