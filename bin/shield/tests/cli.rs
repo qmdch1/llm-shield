@@ -327,12 +327,18 @@ fn detect_finds_mock_ollama_then_vllm() {
     assert_eq!(v["upstream"]["kind"], "ollama");
     assert_eq!(v["upstream"]["detected"], true);
     assert_eq!(v["upstream"]["url"], format!("http://127.0.0.1:{ollama}"));
+    // A detected Ollama gets its native /api/* routes served.
+    assert_eq!(v["upstream"]["flavor"], "ollama");
+    let cfg = Config::load(t.path("shield.yaml")).unwrap();
+    assert_eq!(cfg.upstream.flavor, shield_config::UpstreamFlavor::Ollama);
 
     let vllm = models_upstream();
     let spec = format!("vllm:{vllm}");
     let out = shield(&["init", "--detect", "--detect-ports", &spec, "--print"]);
     assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).contains(&format!("127.0.0.1:{vllm}")));
+    let yaml = String::from_utf8_lossy(&out.stdout);
+    assert!(yaml.contains(&format!("127.0.0.1:{vllm}")));
+    assert!(!yaml.contains("flavor"), "{yaml}");
 }
 
 #[test]

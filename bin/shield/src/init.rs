@@ -169,6 +169,13 @@ pub struct Detected {
     pub url: String,
 }
 
+/// `upstream.flavor` for a detected server kind: a detected Ollama also
+/// gets its native `/api/*` routes served (inspected like `/v1`); every
+/// other kind keeps the default (`openai`).
+pub fn upstream_flavor(kind: &str) -> Option<&'static str> {
+    (kind == "ollama").then_some("ollama")
+}
+
 fn normalize_kind(k: &str) -> String {
     match k.to_ascii_lowercase().as_str() {
         "llamacpp" | "llama.cpp" | "llama-cpp" => "llama.cpp".into(),
@@ -612,6 +619,9 @@ pub struct ConfigSpec<'a> {
     pub admin: SocketAddr,
     pub tls: Option<(&'a Path, &'a Path)>,
     pub upstream: &'a str,
+    /// `upstream.flavor` to write (see [`upstream_flavor`]); `None` keeps
+    /// the default.
+    pub flavor: Option<&'a str>,
     pub shadow: bool,
     /// Client API key hash; `None` writes `auth.required: false` (client
     /// authentication left to the infrastructure).
@@ -727,6 +737,12 @@ pub fn render_config(spec: &ConfigSpec<'_>) -> String {
     }
     y.push_str("upstream:\n");
     y.push_str(&format!("  url: {}\n", q(spec.upstream)));
+    if let Some(f) = spec.flavor {
+        y.push_str(&format!(
+            "  flavor: {}   # also serve the native /api/* routes (inspected like /v1)\n",
+            q(f)
+        ));
+    }
     y.push_str(&format!(
         "mode: {}   # enforce | shadow (record only)\n",
         if spec.shadow { "shadow" } else { "enforce" }
@@ -919,6 +935,7 @@ pub fn run(args: InitArgs) -> anyhow::Result<()> {
         admin: args.admin,
         tls: args.tls_cert.as_deref().zip(args.tls_key.as_deref()),
         upstream: &upstream,
+        flavor: upstream_flavor(&kind),
         shadow: args.shadow,
         client_key_hash: Some(&key_hash),
         admin_hash: &admin_hash,
@@ -1052,7 +1069,7 @@ pub fn run(args: InitArgs) -> anyhow::Result<()> {
                 "openai_base_url": client_base,
             },
             "admin": { "address": args.admin.to_string(), "token_file": plan.admin_file },
-            "upstream": { "url": upstream, "kind": kind, "detected": detected },
+            "upstream": { "url": upstream, "kind": kind, "detected": detected, "flavor": cfg.upstream.flavor },
             "client_api_key_file": plan.key_file,
             "systemd": { "requested": args.systemd, "unit_path": unit_path, "unit": if unit_path.is_none() { unit.clone() } else { None } },
             "warnings": warnings,
@@ -1262,6 +1279,47 @@ mod tests {
     #[test]
     fn quoting_escapes_interpolation() {
         assert_eq!(q("a$b\"c"), "\"a$$b\\\"c\"");
+    }
+
+    #[test]
+    fn detected_ollama_writes_the_ollama_flavor() {
+        let render = |kind: &str| {
+            let yaml = render_config(&ConfigSpec {
+                generator: "test",
+                listen: "127.0.0.1:8443".parse().unwrap(),
+                admin: "127.0.0.1:9000".parse().unwrap(),
+                tls: None,
+                upstream: "http://127.0.0.1:11434",
+                flavor: upstream_flavor(kind),
+                shadow: false,
+                client_key_hash: None,
+                admin_hash: &"0".repeat(64),
+                canary_path: Path::new("/tmp/canary.txt"),
+                data_dir: Path::new("/tmp/data"),
+                webhook: None,
+                ip_allow: &[],
+            });
+            let cfg = Config::from_yaml_str(&yaml).unwrap();
+            (yaml, cfg.upstream.flavor)
+        };
+        let (yaml, flavor) = render("ollama");
+        assert_eq!(flavor, shield_config::UpstreamFlavor::Ollama);
+        assert!(
+            yaml.contains("upstream:\n  url: \"http://127.0.0.1:11434\"\n  flavor: \"ollama\""),
+            "{yaml}"
+        );
+        for other in [
+            "vllm",
+            "llama.cpp",
+            "tgi",
+            "lmstudio",
+            "sglang",
+            "unspecified",
+        ] {
+            let (yaml, flavor) = render(other);
+            assert_eq!(flavor, shield_config::UpstreamFlavor::Openai, "{other}");
+            assert!(!yaml.contains("flavor"), "{other}: {yaml}");
+        }
     }
 }
 
