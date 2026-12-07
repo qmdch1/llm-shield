@@ -18,9 +18,11 @@ mod event_gate;
 mod handler;
 pub mod integrity;
 pub mod jwt;
+mod media;
 #[allow(dead_code)]
 mod moderation;
 pub mod mtls;
+mod ollama;
 pub mod origin;
 mod pipeline;
 pub mod probe;

@@ -9,6 +9,12 @@
 //! (`params.chat_template_kwargs_allow`, values limited to short tokens),
 //! and everything that a chat template or decoder may render is inspected
 //! like prompt text.
+//!
+//! Image and audio content parts (`image_url`, `input_audio`) follow
+//! `inbound.media` (see `crate::media`): they are validated and counted in
+//! [`Prepared`], never inspected as text. Ollama's native routes are
+//! translated into this representation by `crate::ollama` and carry their
+//! native body in [`Prepared`] for forwarding.
 
 use std::cell::{Cell, RefCell};
 use std::ops::Deref;
@@ -185,6 +191,10 @@ const ROLES: &[&str] = &[
 
 /// Keys accepted inside a text content part.
 const CONTENT_PART_FIELDS: &[&str] = &["type", "text"];
+const IMAGE_PART_FIELDS: &[&str] = &["type", "image_url"];
+const IMAGE_URL_FIELDS: &[&str] = &["url", "detail"];
+const AUDIO_PART_FIELDS: &[&str] = &["type", "input_audio"];
+const INPUT_AUDIO_FIELDS: &[&str] = &["data", "format"];
 const TOOL_CALL_FIELDS: &[&str] = &["id", "type", "function", "index"];
 const FUNCTION_CALL_FIELDS: &[&str] = &["name", "arguments"];
 const TOOL_FIELDS: &[&str] = &["type", "function"];
@@ -239,7 +249,7 @@ const MAX_MODALITIES: usize = 8;
 /// Longest accepted `prompt_cache_key` / `safety_identifier`, in chars.
 const MAX_ID_FIELD_LEN: usize = 256;
 /// Most distinct stripped field names reported per request.
-const MAX_STRIPPED_NAMES: usize = 16;
+pub(crate) const MAX_STRIPPED_NAMES: usize = 16;
 /// Output tokens reserved against the token quota for a generation request
 /// without `max_tokens` (Shield no longer inserts one); the reservation is
 /// settled with the upstream usage afterwards.
@@ -366,6 +376,11 @@ pub struct Prepared {
     pub modified: bool,
     /// Top-level keys absent from the client body and added by Shield.
     added: Vec<String>,
+    /// Image / audio items of the request (validated, not inspected).
+    pub(crate) media: crate::media::MediaSummary,
+    /// The native body of an Ollama route: `body` is then its translation
+    /// (inspected, never forwarded) and this is what is forwarded.
+    pub(crate) native: Option<crate::ollama::NativeRequest>,
 }
 
 impl Prepared {
@@ -386,6 +401,9 @@ impl Prepared {
     /// added fields) when the body is otherwise unchanged, else `body`
     /// re-serialized.
     pub fn body_bytes(&self, original: &bytes::Bytes) -> serde_json::Result<bytes::Bytes> {
+        if let Some(n) = &self.native {
+            return n.body_bytes(original, &self.body);
+        }
         if self.modified {
             return serde_json::to_vec(&self.body).map(bytes::Bytes::from);
         }
@@ -448,12 +466,22 @@ pub struct Rejection {
 }
 
 impl Rejection {
+    /// 400, or 413 for size limits (`payload_too_large`, e.g. a media item
+    /// over `inbound.media.max_item_kb`).
     pub fn into_error(self) -> ApiError {
+        if self.code == "payload_too_large" {
+            return ApiError::new(
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid_request_error",
+                self.code,
+                self.message,
+            );
+        }
         ApiError::bad_request(self.code, self.message)
     }
 }
 
-fn reject(
+pub(crate) fn reject(
     code: &'static str,
     rule_id: &'static str,
     category: Category,
@@ -468,7 +496,7 @@ fn reject(
     }
 }
 
-fn protocol(rule_id: &'static str, msg: impl Into<String>) -> Rejection {
+pub(crate) fn protocol(rule_id: &'static str, msg: impl Into<String>) -> Rejection {
     reject("invalid_request", rule_id, Category::ProtocolViolation, msg)
 }
 
@@ -489,6 +517,8 @@ struct Policy<'a> {
     stripped: RefCell<Vec<String>>,
     /// Something was stripped (the body differs from the client's).
     any_stripped: Cell<bool>,
+    /// Media items seen so far.
+    media_seen: RefCell<crate::media::MediaSummary>,
 }
 
 impl Deref for Policy<'_> {
@@ -504,6 +534,7 @@ impl<'a> Policy<'a> {
             cfg,
             stripped: RefCell::new(Vec::new()),
             any_stripped: Cell::new(false),
+            media_seen: RefCell::new(Default::default()),
         }
     }
 
@@ -703,13 +734,15 @@ pub fn prepare_with(
         client_usage,
         modified,
         added,
+        media: policy.media_seen.take(),
+        native: None,
     })
 }
 
 /// 400 for a server-owned field under `server_owned_action: reject`. A
 /// parameter-policy finding, never a block-list strike: SDKs and UIs send
 /// backend knobs (`chat_template_kwargs`, `priority`...) without malice.
-fn server_owned_rejection(field: &str) -> Rejection {
+pub(crate) fn server_owned_rejection(field: &str) -> Rejection {
     reject(
         "parameter_not_allowed",
         "server_owned_field",
@@ -1073,7 +1106,11 @@ impl std::io::Write for SizeLimit {
 
 /// Fails when the JSON serialization of `v` exceeds
 /// `inbound.params.max_schema_bytes` (counted without allocating).
-fn check_schema_size(v: &Value, cfg: &InboundConfig, what: &str) -> Result<(), Rejection> {
+pub(crate) fn check_schema_size(
+    v: &Value,
+    cfg: &InboundConfig,
+    what: &str,
+) -> Result<(), Rejection> {
     let max = cfg.params.max_schema_bytes;
     let mut w = SizeLimit { left: max };
     if serde_json::to_writer(&mut w, v).is_err() {
@@ -1437,26 +1474,24 @@ fn message_text(
         Some(Value::String(s)) => push_line(&mut text, s),
         Some(Value::Array(parts)) => {
             for p in parts.iter_mut() {
-                let unsupported = || {
-                    reject(
-                        "unsupported_content",
-                        "unsupported_content_part",
-                        Category::ProtocolViolation,
-                        "Only text content parts ({\"type\": \"text\", \"text\": ...}) are \
-                         supported; image_url, input_audio and file parts are not accepted by \
-                         this gateway. Send the content as text.",
-                    )
-                };
                 let Value::Object(po) = p else {
-                    return Err(unsupported());
+                    return Err(crate::media::unsupported_part());
                 };
-                if po.get("type").and_then(Value::as_str) != Some("text") {
-                    return Err(unsupported());
-                }
-                enforce_keys(po, CONTENT_PART_FIELDS, "content part", cfg)?;
-                match po.get("text") {
-                    Some(Value::String(t)) => push_line(&mut text, t),
-                    _ => return Err(unsupported()),
+                match po.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        enforce_keys(po, CONTENT_PART_FIELDS, "content part", cfg)?;
+                        match po.get("text") {
+                            Some(Value::String(t)) => push_line(&mut text, t),
+                            _ => return Err(crate::media::unsupported_part()),
+                        }
+                    }
+                    Some("image_url") if cfg.media.enabled() => {
+                        if let Some(url) = image_part(po, cfg)? {
+                            push_line(&mut text, &url);
+                        }
+                    }
+                    Some("input_audio") if cfg.media.enabled() => audio_part(po, cfg)?,
+                    _ => return Err(crate::media::unsupported_part()),
                 }
             }
         }
@@ -1526,6 +1561,52 @@ fn message_text(
     Ok(text)
 }
 
+/// An `image_url` content part (`{"type": "image_url", "image_url": {"url",
+/// "detail"?}}`, or the older `"image_url": "<url>"`). Returns the URL text
+/// to inspect (remote URLs only; inline data is never text).
+fn image_part(po: &mut Map<String, Value>, cfg: &Policy<'_>) -> Result<Option<String>, Rejection> {
+    enforce_keys(po, IMAGE_PART_FIELDS, "content part", cfg)?;
+    let bad = || protocol("invalid_content", "'image_url' must be {\"url\": ...}.");
+    let mut media = cfg.media_seen.borrow_mut();
+    let url = match po.get_mut("image_url") {
+        Some(Value::String(u)) => u.as_str(),
+        Some(Value::Object(o)) => {
+            enforce_keys(o, IMAGE_URL_FIELDS, "image_url", cfg)?;
+            if let Some(d) = opt_str(o, "detail", "invalid_content", "image_url.detail")? {
+                if !matches!(d, "auto" | "low" | "high") {
+                    return Err(protocol(
+                        "invalid_content",
+                        "'image_url.detail' must be auto, low or high.",
+                    ));
+                }
+            }
+            match o.get("url") {
+                Some(Value::String(u)) => u.as_str(),
+                _ => return Err(bad()),
+            }
+        }
+        _ => return Err(bad()),
+    };
+    Ok(crate::media::check_image_url(url, &cfg.media, &mut media)?.map(str::to_string))
+}
+
+/// An `input_audio` content part (`{"type": "input_audio", "input_audio":
+/// {"data": base64, "format": "wav" | "mp3"}}`).
+fn audio_part(po: &mut Map<String, Value>, cfg: &Policy<'_>) -> Result<(), Rejection> {
+    enforce_keys(po, AUDIO_PART_FIELDS, "content part", cfg)?;
+    let Some(Value::Object(o)) = po.get_mut("input_audio") else {
+        return Err(protocol(
+            "invalid_content",
+            "'input_audio' must be {\"data\": ..., \"format\": ...}.",
+        ));
+    };
+    enforce_keys(o, INPUT_AUDIO_FIELDS, "input_audio", cfg)?;
+    let data = req_str(o, "data", "invalid_content", "input_audio.data")?;
+    let format = req_str(o, "format", "invalid_content", "input_audio.format")?;
+    let mut media = cfg.media_seen.borrow_mut();
+    crate::media::check_input_audio(data, format, &cfg.media, &mut media)
+}
+
 /// `unknown_fields: allow`: appends every key and string value of a
 /// message that sits outside the known shape (unknown message keys and
 /// unknown keys of content parts, tool calls and function calls), so it is
@@ -1542,7 +1623,19 @@ fn unknown_message_text(m: &Map<String, Value>, out: &mut String) {
     extra(m, MESSAGE_FIELDS, out);
     if let Some(Value::Array(parts)) = m.get("content") {
         for p in parts.iter().filter_map(Value::as_object) {
-            extra(p, CONTENT_PART_FIELDS, out);
+            // Media data is never text: only unknown keys around it are.
+            let allowed = match p.get("type").and_then(Value::as_str) {
+                Some("image_url") => IMAGE_PART_FIELDS,
+                Some("input_audio") => AUDIO_PART_FIELDS,
+                _ => CONTENT_PART_FIELDS,
+            };
+            extra(p, allowed, out);
+            if let Some(Value::Object(o)) = p.get("image_url") {
+                extra(o, IMAGE_URL_FIELDS, out);
+            }
+            if let Some(Value::Object(o)) = p.get("input_audio") {
+                extra(o, INPUT_AUDIO_FIELDS, out);
+            }
         }
     }
     if let Some(Value::Array(calls)) = m.get("tool_calls") {
@@ -1748,7 +1841,7 @@ fn response_format(v: &mut Value, cfg: &Policy<'_>, out: &mut String) -> Result<
 }
 
 /// A short opaque token: `[A-Za-z0-9_.-]{1,64}`.
-fn is_token(s: &str) -> bool {
+pub(crate) fn is_token(s: &str) -> bool {
     (1..=MAX_TOKEN_VALUE_LEN).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
@@ -3146,14 +3239,20 @@ mod ops_defaults {
         c.max_messages = 0;
         let e = prepare(Endpoint::ChatCompletions, chat(json!({})), &c).unwrap_err();
         assert!(e.message.contains("inbound.max_messages"), "{}", e.message);
+        // Image parts follow `inbound.media` now (crate::media); file
+        // parts are still refused with the message naming what works.
         let e = err(json!({"model":"m","messages":[{"role":"user","content":[
-            {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]}));
+            {"type":"file","file":{"file_id":"f"}}]}]}));
         assert_eq!(e.rule_id, "unsupported_content_part");
         assert!(
             e.message.contains("image_url") && e.message.contains("text"),
             "{}",
             e.message
         );
+        let e = err(json!({"model":"m","messages":[{"role":"user","content":[
+            {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]}));
+        assert_eq!(e.rule_id, "invalid_media");
+        assert!(e.message.contains("image/png"), "{}", e.message);
     }
 
     #[test]
