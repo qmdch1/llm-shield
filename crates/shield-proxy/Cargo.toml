@@ -41,6 +41,9 @@ base64 = "0.23"
 x509-parser = { version = "0.18", default-features = false }
 # WHATWG URL parsing of tool-call arguments (RSP-9).
 url = "2"
+# gzip / deflate upstream bodies (a hop that compresses although Shield asks
+# for `identity`): the pure-Rust miniz_oxide backend only, no C zlib.
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

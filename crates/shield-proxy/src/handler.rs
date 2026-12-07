@@ -2065,8 +2065,8 @@ pub(crate) fn upstream_request(
         .client
         .request(method, url)
         .header("x-request-id", request_id.to_string())
-        // The client decodes no content codings: ask for none, and refuse
-        // an encoded body anyway (`check_encoding`).
+        // Ask for no content coding; one gzip / deflate layer added by a
+        // hop is still decoded (`crate::decode`), anything else refused.
         .header(reqwest::header::ACCEPT_ENCODING, "identity");
     if let Some(k) = &state.config().upstream.api_key {
         rb = rb.bearer_auth(k);
@@ -2114,36 +2114,6 @@ pub(crate) async fn send_until(
         None => rb.send().await,
     };
     sent.map_err(|e| map_send_error(&e))
-}
-
-/// Refuses a response body with a content coding: the upstream client is
-/// built without decompression, so a compressed JSON body would fail to
-/// parse and a compressed stream would yield no events at all.
-pub(crate) fn check_encoding(headers: &reqwest::header::HeaderMap) -> Result<(), ApiError> {
-    for v in headers.get_all(reqwest::header::CONTENT_ENCODING) {
-        let v = v.to_str().unwrap_or("?");
-        if v.split(',')
-            .map(str::trim)
-            .any(|c| !c.is_empty() && !c.eq_ignore_ascii_case("identity"))
-        {
-            if let Some(n) = UPSTREAM_LOG.admit() {
-                tracing::warn!(
-                    content_encoding = %log_text(v.as_bytes(), 64),
-                    suppressed = n,
-                    "upstream sent a compressed response although Shield asked for \
-                     `Accept-Encoding: identity`; disable compression on the model server \
-                     or the proxy in front of it"
-                );
-            }
-            return Err(ApiError::new(
-                StatusCode::BAD_GATEWAY,
-                "server_error",
-                "upstream_encoding",
-                "The model server sent a compressed response, which is not supported.",
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// A buffered upstream body and its share of the response memory budget
@@ -2203,9 +2173,35 @@ fn too_large() -> ApiError {
     )
 }
 
+/// The client error for a failed upstream body read.
+fn body_error(e: &crate::sse::UpstreamFailure) -> ApiError {
+    use crate::decode::DecodeError;
+    use crate::sse::UpstreamFailure;
+    match e {
+        UpstreamFailure::Transport(e) => map_send_error(e),
+        UpstreamFailure::Idle(_) | UpstreamFailure::MaxDuration(_) => upstream_timeout(),
+        UpstreamFailure::Decode(e) => {
+            if let Some(n) = UPSTREAM_LOG.admit() {
+                tracing::warn!(error = %e, suppressed = n, "upstream response body refused");
+            }
+            match e {
+                DecodeError::TooLarge { .. } => too_large(),
+                DecodeError::Corrupt(..) | DecodeError::Trailing(_) => ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "server_error",
+                    "upstream_encoding",
+                    "The model server sent a compressed response that could not be decoded.",
+                ),
+            }
+        }
+    }
+}
+
 /// Reads a non-streaming upstream body of at most `limit` bytes (and at
 /// most the whole response budget), charging it to the budget as it
 /// arrives. `deadline` bounds the whole read, `idle` each wait for data.
+/// A gzip / deflate body is decoded on the way ([`crate::decode`]): the
+/// limit and the budget apply to the decoded bytes.
 pub(crate) async fn read_limited(
     state: &AppState,
     resp: reqwest::Response,
@@ -2213,7 +2209,6 @@ pub(crate) async fn read_limited(
     deadline: Option<tokio::time::Instant>,
     idle: Option<Duration>,
 ) -> Result<BufferedBody, ApiError> {
-    check_encoding(resp.headers())?;
     // `upstream.max_buffered_response_mb` (KiB permits; None: unlimited).
     let budget = state.inner.response_budget.clone();
     let limit = match &budget {
@@ -2225,18 +2220,19 @@ pub(crate) async fn read_limited(
         ),
         None => limit,
     };
+    // Of the compressed body when it is encoded (it decodes to more).
     let declared = resp
         .content_length()
         .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
     if declared.is_some_and(|n| n > limit) {
         return Err(too_large());
     }
+    let mut stream = crate::decode::body(state, resp)?;
     let mut held = None;
     if let (Some(b), Some(n)) = (&budget, declared) {
         charge_budget(b, &mut held, n).await?;
     }
     let mut buf = Vec::with_capacity(declared.unwrap_or(0));
-    let mut stream = resp.bytes_stream();
     loop {
         let until = match (idle, deadline) {
             (None, d) => d,
@@ -2253,7 +2249,7 @@ pub(crate) async fn read_limited(
             None => stream.next().await,
         };
         let Some(chunk) = item else { break };
-        let chunk = chunk.map_err(|e| map_send_error(&e))?;
+        let chunk = chunk.map_err(|e| body_error(&e))?;
         let len = buf.len() + chunk.len();
         if len > limit {
             return Err(too_large());
@@ -2296,7 +2292,7 @@ const MAX_LOGGED_ERROR_BODY: usize = 512;
 
 /// At most [`LogLimiter::BURST`] log lines per [`LogLimiter::WINDOW`];
 /// the next admitted line reports how many were suppressed.
-struct LogLimiter {
+pub(crate) struct LogLimiter {
     /// Window start, seconds since `EPOCH` (process start).
     window: std::sync::atomic::AtomicU64,
     count: std::sync::atomic::AtomicU64,
@@ -2316,7 +2312,7 @@ impl LogLimiter {
     }
 
     /// `Some(suppressed since the last admitted line)` or `None`.
-    fn admit(&self) -> Option<u64> {
+    pub(crate) fn admit(&self) -> Option<u64> {
         use std::sync::atomic::Ordering::Relaxed;
         static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
         let now = EPOCH
@@ -2344,11 +2340,11 @@ impl LogLimiter {
 
 /// Rate limit of upstream failure log lines (error bodies, encodings, the
 /// response budget). Process-wide: it only shapes the log.
-static UPSTREAM_LOG: LogLimiter = LogLimiter::new();
+pub(crate) static UPSTREAM_LOG: LogLimiter = LogLimiter::new();
 
 /// `b` as one short log-safe line: invalid UTF-8 and control characters
 /// replaced, whitespace collapsed, cut at `max` bytes.
-fn log_text(b: &[u8], max: usize) -> String {
+pub(crate) fn log_text(b: &[u8], max: usize) -> String {
     let text = String::from_utf8_lossy(&b[..b.len().min(max)]);
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -2384,11 +2380,12 @@ pub(crate) async fn upstream_error(
 ) -> ApiError {
     let status = resp.status().as_u16();
     let retry_after = upstream_retry_after(resp.headers());
-    let encoded = resp
-        .headers()
-        .get(reqwest::header::CONTENT_ENCODING)
-        .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"));
-    let body = read_prefix(resp, MAX_UPSTREAM_ERROR_BODY).await;
+    // A gzip / deflate error body is decoded like any other; one in a
+    // coding Shield does not decode is not read.
+    let (encoded, body) = match crate::decode::body(state, resp) {
+        Ok(b) => (false, read_prefix(b, MAX_UPSTREAM_ERROR_BODY).await),
+        Err(_) => (true, Vec::new()),
+    };
     if let Some(n) = UPSTREAM_LOG.admit() {
         // Error bodies can quote the request; log nothing the response DLP
         // would not let through to a client.
@@ -2425,9 +2422,8 @@ pub(crate) async fn upstream_error(
 }
 
 /// Up to `max` bytes of a body (5 s at most; the rest is not read).
-async fn read_prefix(resp: reqwest::Response, max: usize) -> Vec<u8> {
+async fn read_prefix(mut stream: crate::decode::Body, max: usize) -> Vec<u8> {
     let mut buf = Vec::new();
-    let mut stream = resp.bytes_stream();
     let read = async {
         while let Some(Ok(chunk)) = stream.next().await {
             let room = max - buf.len();
@@ -2774,7 +2770,7 @@ async fn forward_generation(
         release(&mut held);
         return Err(upstream_error(state, &ctx, path, resp).await);
     }
-    if let Err(e) = check_encoding(resp.headers()) {
+    if let Err(e) = crate::decode::coding(resp.headers()) {
         release(&mut held);
         return Err(e);
     }
@@ -2785,6 +2781,13 @@ async fn forward_generation(
         .is_some_and(|v| v.starts_with("text/event-stream"));
 
     if stream && is_sse && endpoint.generates_text() {
+        let body = match crate::decode::body(state, resp) {
+            Ok(b) => b,
+            Err(e) => {
+                release(&mut held);
+                return Err(e);
+            }
+        };
         let Held {
             guard,
             permit,
@@ -2796,7 +2799,7 @@ async fn forward_generation(
         // The meter settles the quota from the upstream chunks (ING-5).
         let meter = StreamMeter::new(reservation, input_tokens);
         let upstream = crate::sse::watch(
-            resp.bytes_stream(),
+            body,
             idle,
             body_deadline.map(|d| (d, Duration::from_secs(up.max_stream_s))),
         );
@@ -3007,7 +3010,7 @@ async fn forward_responses(
         release(&mut held);
         return Err(upstream_error(state, &ctx, path, resp).await);
     }
-    if let Err(e) = check_encoding(resp.headers()) {
+    if let Err(e) = crate::decode::coding(resp.headers()) {
         release(&mut held);
         return Err(e);
     }
@@ -3017,6 +3020,13 @@ async fn forward_responses(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.starts_with("text/event-stream"));
     if stream && is_sse {
+        let body = match crate::decode::body(state, resp) {
+            Ok(b) => b,
+            Err(e) => {
+                release(&mut held);
+                return Err(e);
+            }
+        };
         let Held {
             guard,
             permit,
@@ -3027,7 +3037,7 @@ async fn forward_responses(
         } = held;
         let meter = StreamMeter::new(reservation, input_tokens);
         let upstream = crate::sse::watch(
-            resp.bytes_stream(),
+            body,
             idle,
             body_deadline.map(|d| (d, Duration::from_secs(up.max_stream_s))),
         );
@@ -3300,14 +3310,19 @@ mod upstream_tests {
 
     #[test]
     fn encodings() {
+        use crate::decode::{coding, Coding};
         let mut h = reqwest::header::HeaderMap::new();
-        assert!(check_encoding(&h).is_ok());
+        assert_eq!(coding(&h).unwrap(), Coding::Identity);
         h.insert("content-encoding", "identity".parse().unwrap());
-        assert!(check_encoding(&h).is_ok());
+        assert_eq!(coding(&h).unwrap(), Coding::Identity);
         h.insert("content-encoding", "gzip".parse().unwrap());
-        assert_eq!(check_encoding(&h).unwrap_err().code, "upstream_encoding");
-        h.insert("content-encoding", "identity, br".parse().unwrap());
-        assert!(check_encoding(&h).is_err());
+        assert_eq!(coding(&h).unwrap(), Coding::Gzip);
+        h.insert("content-encoding", "deflate".parse().unwrap());
+        assert_eq!(coding(&h).unwrap(), Coding::Deflate);
+        for bad in ["identity, br", "br", "zstd", "gzip, gzip"] {
+            h.insert("content-encoding", bad.parse().unwrap());
+            assert_eq!(coding(&h).unwrap_err().code, "upstream_encoding", "{bad}");
+        }
     }
 
     /// Budget: grows per chunk, waits for room, then 503 with Retry-After;

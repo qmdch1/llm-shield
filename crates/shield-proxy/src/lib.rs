@@ -13,6 +13,7 @@
 
 pub mod auth;
 pub mod client_ip;
+mod decode;
 pub mod error;
 mod event_gate;
 mod handler;

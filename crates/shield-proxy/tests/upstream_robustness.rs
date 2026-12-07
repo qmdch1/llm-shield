@@ -5,8 +5,10 @@
 //! test.
 
 mod common;
+mod responses_common;
 
 use std::convert::Infallible;
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,9 +18,11 @@ use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::Router;
 use common::{base_yaml, parse_sse, NeedleFactory, CLIENT_KEY};
+use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
+use flate2::Compression;
 use futures::StreamExt;
 use serde_json::{json, Value};
 use shield_config::Config;
@@ -55,6 +59,12 @@ enum Reply {
         body: Vec<u8>,
         headers: Vec<(&'static str, &'static str)>,
     },
+    /// A binary body in pieces, each sent after its delay (ms).
+    Pieces {
+        status: u16,
+        pieces: Vec<(u64, Vec<u8>)>,
+        headers: Vec<(&'static str, &'static str)>,
+    },
 }
 
 #[derive(Default)]
@@ -87,6 +97,22 @@ async fn reply(State(m): State<Arc<Mock>>, headers: HeaderMap, body: Bytes) -> R
         } => {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             let mut r = (StatusCode::from_u16(status).unwrap(), body).into_response();
+            for (k, v) in headers {
+                r.headers_mut().insert(k, v.parse().unwrap());
+            }
+            r
+        }
+        Reply::Pieces {
+            status,
+            pieces,
+            headers,
+        } => {
+            let items = futures::stream::iter(pieces).then(|(d, p)| async move {
+                tokio::time::sleep(Duration::from_millis(d)).await;
+                Ok::<_, std::io::Error>(Bytes::from(p))
+            });
+            let mut r = Response::new(Body::from_stream(items));
+            *r.status_mut() = StatusCode::from_u16(status).unwrap();
             for (k, v) in headers {
                 r.headers_mut().insert(k, v.parse().unwrap());
             }
@@ -136,6 +162,9 @@ async fn start_mock() -> (SocketAddr, Arc<Mock>) {
     let app = Router::new()
         .route("/v1/chat/completions", post(reply))
         .route("/v1/embeddings", post(reply))
+        .route("/v1/models", get(reply))
+        .route("/v1/responses", post(reply))
+        .route("/api/chat", post(reply))
         .with_state(m.clone());
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
@@ -764,37 +793,240 @@ async fn disconnect_releases_slots_and_upstream() {
 
 // ---------------------------------------------------------------- 7. encodings
 
-/// A compressed upstream body is refused with a specific 502, never
-/// turned into an empty "successful" stream.
+fn gz(data: &[u8]) -> Vec<u8> {
+    let mut e = GzEncoder::new(Vec::new(), Compression::default());
+    e.write_all(data).unwrap();
+    e.finish().unwrap()
+}
+
+fn zlib(data: &[u8]) -> Vec<u8> {
+    let mut e = ZlibEncoder::new(Vec::new(), Compression::default());
+    e.write_all(data).unwrap();
+    e.finish().unwrap()
+}
+
+fn raw_deflate(data: &[u8]) -> Vec<u8> {
+    let mut e = DeflateEncoder::new(Vec::new(), Compression::default());
+    e.write_all(data).unwrap();
+    e.finish().unwrap()
+}
+
+/// A compressed body sent in `piece`-byte chunks, 1 ms apart.
+fn encoded(
+    status: u16,
+    content_type: &'static str,
+    coding: &'static str,
+    body: Vec<u8>,
+    piece: usize,
+) -> Reply {
+    Reply::Pieces {
+        status,
+        pieces: body.chunks(piece).map(|c| (1, c.to_vec())).collect(),
+        headers: vec![("content-type", content_type), ("content-encoding", coding)],
+    }
+}
+
+fn completion(text: &str) -> Value {
+    json!({"id":"c","object":"chat.completion","created":1,"model":"m",
+           "choices":[{"index":0,"message":{"role":"assistant","content":text},
+                       "logprobs":null,"finish_reason":"stop"}],
+           "usage":{"prompt_tokens":3,"completion_tokens":5,"total_tokens":8}})
+}
+
+/// Shield builds the client response: no upstream `Content-Encoding`, and a
+/// `Content-Length` (when set) that matches the decoded body.
+fn assert_plain(headers: &HeaderMap, body: &str) {
+    assert!(headers.get("content-encoding").is_none(), "{headers:?}");
+    if let Some(n) = headers.get("content-length") {
+        assert_eq!(n.to_str().unwrap(), body.len().to_string());
+    }
+}
+
+/// A hop that compresses although Shield asks for `identity`: gzip,
+/// x-gzip and deflate (zlib-wrapped and raw) JSON bodies are decoded for
+/// chat, embeddings, models and upstream error bodies.
 #[tokio::test]
-async fn compressed_upstream_is_refused() {
+async fn compressed_json_bodies_are_decoded() {
     let h = start("", "", "", Registry::new()).await;
-    let gz = vec![
-        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x01, 0x02,
-    ];
-    h.script(Reply::Sse {
-        head_delay_ms: 0,
-        pieces: vec![(0, String::from_utf8_lossy(&gz).into_owned())],
-        end: End::Clean,
-        headers: vec![("content-encoding", "gzip")],
-    });
-    let (status, _, text) = h.chat_text(true).await;
-    assert_eq!(status, 502, "{text}");
-    assert!(text.contains("upstream_encoding"), "{text}");
-    h.script(Reply::Raw {
-        delay_ms: 0,
+    let text = "Hello from behind a compressing hop";
+    let body = completion(text).to_string().into_bytes();
+    for (coding, enc) in [
+        ("gzip", gz(&body)),
+        ("x-gzip", gz(&body)),
+        ("deflate", zlib(&body)),
+        ("deflate", raw_deflate(&body)),
+        ("identity, gzip", gz(&body)),
+    ] {
+        h.script(encoded(200, "application/json", coding, enc, 7));
+        let (status, headers, out) = h.chat_text(false).await;
+        assert_eq!(status, 200, "{coding}: {out}");
+        assert_plain(&headers, &out);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["choices"][0]["message"]["content"], text, "{coding}");
+    }
+    let (hdrs, _) = h.mock.requests.lock().unwrap()[0].clone();
+    assert_eq!(hdrs["accept-encoding"], "identity");
+
+    // Embeddings.
+    let emb = embeddings_body(3, 64);
+    h.script(encoded(200, "application/json", "gzip", gz(&emb), 512));
+    let r = embed(&h).await;
+    assert_eq!(r.status(), 200);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["data"].as_array().unwrap().len(), 3);
+
+    // Models (GET).
+    let models = json!({"object":"list","data":[{"id":"m","object":"model","created":1,
+                                                 "owned_by":"me"}]});
+    h.script(encoded(
+        200,
+        "application/json",
+        "deflate",
+        zlib(models.to_string().as_bytes()),
+        5,
+    ));
+    let r = h
+        .client
+        .get(format!("{}/v1/models", h.url))
+        .bearer_auth(CLIENT_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["data"][0]["id"], "m");
+
+    // An upstream error body: decoded, so its safe message passes (D111).
+    let err = json!({"error":{"message":"temperature must be non-negative","code":400}});
+    h.script(encoded(
+        400,
+        "application/json",
+        "gzip",
+        gz(err.to_string().as_bytes()),
+        9,
+    ));
+    let (status, _, out) = h.chat_text(false).await;
+    assert_eq!(status, 400, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["error"]["message"], "temperature must be non-negative");
+}
+
+/// A gzip SSE stream is decoded incrementally: events split across
+/// compressed chunks reach the client whole, both for a body compressed at
+/// once (cut into 5-byte pieces) and for per-event flushes (each flushed
+/// block cut in half).
+#[tokio::test]
+async fn gzip_stream_with_events_split_across_chunks() {
+    let h = start("", "", "", Registry::new()).await;
+    let mut events = vec![chunk(json!({"role":"assistant"}), Value::Null)];
+    for i in 0..20 {
+        events.push(content(&format!("w{i} ")));
+    }
+    events.push(finish());
+    events.push(DONE.into());
+    let want: String = (0..20).map(|i| format!("w{i} ")).collect();
+
+    h.script(encoded(
+        200,
+        "text/event-stream",
+        "gzip",
+        gz(events.concat().as_bytes()),
+        5,
+    ));
+    let (status, headers, text) = h.chat_text(true).await;
+    assert_eq!(status, 200, "{text}");
+    assert!(headers.get("content-encoding").is_none());
+    assert_eq!(text_of(&text), want);
+    assert!(parse_sse(&text).1, "[DONE]: {text}");
+
+    let mut e = GzEncoder::new(Vec::new(), Compression::default());
+    let mut pieces = Vec::new();
+    for ev in &events {
+        e.write_all(ev.as_bytes()).unwrap();
+        e.flush().unwrap();
+        let block = std::mem::take(e.get_mut());
+        let (a, b) = block.split_at(block.len() / 2);
+        pieces.push((1, a.to_vec()));
+        pieces.push((1, b.to_vec()));
+    }
+    pieces.push((1, e.finish().unwrap()));
+    h.script(Reply::Pieces {
         status: 200,
-        body: gz,
+        pieces,
         headers: vec![
-            ("content-type", "application/json"),
+            ("content-type", "text/event-stream"),
             ("content-encoding", "gzip"),
         ],
     });
+    let (status, _, text) = h.chat_text(true).await;
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(text_of(&text), want);
+    assert!(parse_sse(&text).1, "[DONE]: {text}");
+}
+
+/// Decompression bombs: decoded bytes count against `max_response_mb` for
+/// a buffered body (502) and against the ratio-capped allowance for a
+/// stream (error event after the text that passed).
+#[tokio::test]
+async fn decompression_bombs_are_cut() {
+    let h = start("  max_response_mb: 1\n", "", "", Registry::new()).await;
+    let big = format!("{{\"pad\":\"{}\"}}", "a".repeat(4 << 20));
+    let enc = gz(big.as_bytes());
+    assert!(enc.len() < 64 * 1024, "{}", enc.len());
+    h.script(encoded(200, "application/json", "gzip", enc, 1 << 20));
+    let (status, _, text) = h.chat_text(false).await;
+    assert_eq!(status, 502, "{text}");
+    assert!(text.contains("upstream_response_too_large"), "{text}");
+
+    // One event, then 8 MiB of SSE comments from a few KiB (~1000x): over
+    // 1 MiB + 256 x the compressed size.
+    let mut body = content("Hello");
+    body.push_str(&":\n\n".repeat((8 << 20) / 3));
+    h.script(encoded(
+        200,
+        "text/event-stream",
+        "gzip",
+        gz(body.as_bytes()),
+        1 << 20,
+    ));
+    let (status, _, text) = h.chat_text(true).await;
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(text_of(&text), "Hello");
+    assert_error_end(&text, "upstream_response_too_large");
+}
+
+/// Codings Shield does not decode (`br`, `zstd`, two layers) keep the 502
+/// `upstream_encoding`; a corrupt gzip body is a 502 when buffered and an
+/// error event once a stream has started.
+#[tokio::test]
+async fn unsupported_or_corrupt_encodings_are_refused() {
+    let h = start("", "", "", Registry::new()).await;
+    let body = gz(completion("x").to_string().as_bytes());
+    for coding in ["br", "zstd", "gzip, gzip", "compress", "identity, br"] {
+        for (stream, ct) in [(false, "application/json"), (true, "text/event-stream")] {
+            h.script(encoded(200, ct, coding, body.clone(), 1024));
+            let (status, _, text) = h.chat_text(stream).await;
+            assert_eq!(status, 502, "{coding} stream={stream}: {text}");
+            assert!(text.contains("upstream_encoding"), "{text}");
+        }
+    }
+    let corrupt = vec![
+        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x01, 0x02,
+    ];
+    h.script(encoded(
+        200,
+        "application/json",
+        "gzip",
+        corrupt.clone(),
+        1024,
+    ));
     let (status, _, text) = h.chat_text(false).await;
     assert_eq!(status, 502, "{text}");
     assert!(text.contains("upstream_encoding"), "{text}");
-    let (hdrs, _) = h.mock.requests.lock().unwrap()[0].clone();
-    assert_eq!(hdrs["accept-encoding"], "identity");
+    h.script(encoded(200, "text/event-stream", "gzip", corrupt, 1024));
+    let (status, _, text) = h.chat_text(true).await;
+    assert_eq!(status, 200);
+    assert_error_end(&text, "upstream_encoding");
 
     // Without the header (stripped by a hop), a stream of no events is an
     // error, not an empty success.
@@ -802,6 +1034,136 @@ async fn compressed_upstream_is_refused() {
     let (status, _, text) = h.chat_text(true).await;
     assert_eq!(status, 200);
     assert_error_end(&text, "upstream_error");
+}
+
+/// Ollama native routes: a gzip NDJSON stream and a deflate JSON answer.
+#[tokio::test]
+async fn ollama_native_compressed_bodies_are_decoded() {
+    let h = start("  flavor: ollama\n", "", "", Registry::new()).await;
+    let line = |content: &str, done: bool| {
+        let mut v = json!({"model":"m","created_at":"2025-01-01T00:00:00Z",
+                           "message":{"role":"assistant","content":content},"done":done});
+        if done {
+            for (k, n) in [
+                ("total_duration", 11),
+                ("load_duration", 2),
+                ("prompt_eval_count", 7),
+                ("prompt_eval_duration", 3),
+                ("eval_count", 2),
+                ("eval_duration", 5),
+            ] {
+                v[k] = json!(n);
+            }
+            v["done_reason"] = json!("stop");
+        }
+        v
+    };
+    let ndjson: String = [line("Hel", false), line("lo", false), line("", true)]
+        .iter()
+        .map(|l| format!("{l}\n"))
+        .collect();
+    h.script(encoded(
+        200,
+        "application/x-ndjson",
+        "gzip",
+        gz(ndjson.as_bytes()),
+        3,
+    ));
+    let r = h
+        .post(
+            "/api/chat",
+            json!({"model":"m","messages":[{"role":"user","content":"hi"}]}),
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+    let headers = r.headers().clone();
+    let text = r.text().await.unwrap();
+    assert_plain(&headers, &text);
+    let lines: Vec<Value> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let said: String = lines
+        .iter()
+        .filter_map(|l| l["message"]["content"].as_str())
+        .collect();
+    assert_eq!(said, "Hello", "{text}");
+    assert_eq!(lines.last().unwrap()["done"], true, "{text}");
+
+    let mut answer = line("", true);
+    answer["message"]["content"] = json!("Hello");
+    h.script(encoded(
+        200,
+        "application/json",
+        "deflate",
+        zlib(answer.to_string().as_bytes()),
+        4,
+    ));
+    let r = h
+        .post(
+            "/api/chat",
+            json!({"model":"m","messages":[{"role":"user","content":"hi"}],"stream":false}),
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["message"]["content"], "Hello");
+}
+
+/// Responses API: a gzip JSON response and a gzip event stream.
+#[tokio::test]
+async fn responses_api_compressed_bodies_are_decoded() {
+    let h = start("", "", "", Registry::new()).await;
+    let resp = json!({
+        "id": "resp_up1", "object": "response", "created_at": 1_700_000_000,
+        "status": "completed", "error": null, "incomplete_details": null, "model": "m",
+        "output": [{"type":"message","id":"msg_up","status":"completed","role":"assistant",
+                    "content":[{"type":"output_text","text":"Hello world","annotations":[]}]}],
+        "usage": {"input_tokens": 5, "input_tokens_details": {"cached_tokens": 0},
+                  "output_tokens": 7, "output_tokens_details": {"reasoning_tokens": 0},
+                  "total_tokens": 12},
+    });
+    h.script(encoded(
+        200,
+        "application/json",
+        "gzip",
+        gz(resp.to_string().as_bytes()),
+        16,
+    ));
+    let r = h
+        .post("/v1/responses", json!({"model":"m","input":"hi"}))
+        .await;
+    assert_eq!(r.status(), 200);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["output"][0]["content"][0]["text"], "Hello world", "{v}");
+
+    let events: String = responses_common::events_for(&resp)
+        .iter()
+        .map(responses_common::sse)
+        .collect();
+    h.script(encoded(
+        200,
+        "text/event-stream",
+        "gzip",
+        gz(events.as_bytes()),
+        9,
+    ));
+    let r = h
+        .post(
+            "/v1/responses",
+            json!({"model":"m","input":"hi","stream":true}),
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+    let text = r.text().await.unwrap();
+    let evs = responses_common::parse_events(&text);
+    assert_eq!(responses_common::delta_text(&evs), "Hello world", "{text}");
+    assert_eq!(
+        responses_common::last(&evs)["type"],
+        "response.completed",
+        "{text}"
+    );
 }
 
 // ---------------------------------------------------------------- 5. bodies

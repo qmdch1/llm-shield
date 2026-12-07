@@ -633,7 +633,7 @@ fn client_body<H: Send + 'static>(
 pub(super) fn stream(
     state: &AppState,
     route: Route,
-    resp: reqwest::Response,
+    body: crate::decode::Body,
     ctx: InspectCtx,
     hold: Hold,
     idle: Option<Duration>,
@@ -652,7 +652,7 @@ pub(super) fn stream(
     // `prompt_eval_count` / `eval_count`.
     let meter = StreamMeter::new(reservation, input_tokens);
     let upstream = to_sse(
-        crate::sse::watch(resp.bytes_stream(), idle, deadline),
+        crate::sse::watch(body, idle, deadline),
         ToSse::new(generate, input_tokens, shared.clone()),
     );
     let request_id = ctx.request_id;
