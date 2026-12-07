@@ -33,6 +33,9 @@ jobs:
   prepare:
     name: resolve release tag
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: read          # read CI check-runs of the tagged commit
     outputs:
       ref: ${{ steps.r.outputs.ref }}
       tag: ${{ steps.r.outputs.tag }}
@@ -74,6 +77,20 @@ jobs:
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "::error::release '$tag' already exists; assets are never overwritten"; exit 1
           fi
+          # CI must have succeeded for the tagged commit: a tag on a red or untested commit is not released.
+          if [ "$EVENT" = "push" ]; then
+            sha="$GITHUB_SHA"
+          else
+            sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha)"
+          fi
+          runs="$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$sha/check-runs?per_page=100" \
+            --jq '.check_runs[] | [.name, .conclusion] | @tsv')"
+          for job in fmt clippy test msrv shell-lint docker-build cargo-deny cargo-audit; do
+            if ! printf '%s\n' "$runs" | grep -q "^$job	success$"; then
+              echo "::error::CI job '$job' has no successful run for commit $sha; fix or re-run CI on that commit before releasing $tag"; exit 1
+            fi
+          done
+          echo "CI is green for $sha"
           echo "ref=refs/tags/$tag" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "publish=true" >> "$GITHUB_OUTPUT"
@@ -162,8 +179,12 @@ jobs:
           set -euo pipefail
           cat dist/*.sha256
           # Never overwrite: creating fails if the release already exists.
+          # A dashed tag (v1.0.0-rc1) is a prerelease: it must not become the "latest" release.
+          pre=""
+          case "$TAG" in *-*) pre="--prerelease" ;; esac
+          # shellcheck disable=SC2086
           gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" \
-            --title "$TAG" --generate-notes --verify-tag
+            --title "$TAG" --generate-notes --verify-tag $pre
 
   image:
     name: container image
@@ -194,7 +215,7 @@ jobs:
           tags: |
             type=semver,pattern={{version}},value=${{ needs.prepare.outputs.tag }}
             type=semver,pattern={{major}}.{{minor}},value=${{ needs.prepare.outputs.tag }}
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ !contains(needs.prepare.outputs.tag, '-') }}
       - id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:

@@ -162,8 +162,12 @@ verify_provenance() { # verify_provenance FILE
     fi
 }
 
-from_release() {
-    target="$(detect_target)" || die "no prebuilt binary for $(uname -s)/$(uname -m); re-run with --from-source"
+# fetch_verified TARGET SOFT
+# Downloads shield-TARGET.tar.gz, verifies its SHA-256 (and provenance), extracts it and
+# sets BIN to the extracted binary. A missing asset returns 1 when SOFT=1 (used for the
+# musl fallback), otherwise it is fatal. A checksum/provenance failure is always fatal.
+fetch_verified() {
+    target="$1"; soft="${2:-0}"
     asset="shield-${target}.tar.gz"
     if [ -n "${SHIELD_DOWNLOAD_BASE:-}" ]; then
         base="$SHIELD_DOWNLOAD_BASE"
@@ -173,7 +177,10 @@ from_release() {
         base="https://github.com/${REPO}/releases/latest/download"
     fi
     log "downloading $asset from $base"
-    fetch "$base/$asset" "$TMP/$asset" 2>/dev/null || die "release asset not found: $base/$asset (no automatic fallback; pass --from-source to build the release tag with cargo)"
+    if ! fetch "$base/$asset" "$TMP/$asset" 2>/dev/null; then
+        [ "$soft" = 1 ] && return 1
+        die "release asset not found: $base/$asset (no automatic fallback; pass --from-source to build the release tag with cargo)"
+    fi
     fetch "$base/$asset.sha256" "$TMP/$asset.sha256" 2>/dev/null || die "checksum file not found: $base/$asset.sha256; refusing to install an unverified binary (no automatic fallback; --from-source builds the release tag)"
     want="$(cut -d' ' -f1 <"$TMP/$asset.sha256" | tr -d '[:space:]')"
     got="$(sha256_of "$TMP/$asset")"
@@ -182,11 +189,40 @@ from_release() {
     fi
     log "checksum OK"
     verify_provenance "$TMP/$asset"
+    rm -rf "$TMP/x"
     mkdir -p "$TMP/x"
     tar -xzf "$TMP/$asset" -C "$TMP/x" || die "cannot extract $asset"
-    bin="$(find "$TMP/x" -type f -name shield | head -n 1)"
-    [ -n "$bin" ] || die "archive does not contain a shield binary"
-    install_binary "$bin"
+    BIN="$(find "$TMP/x" -type f -name shield | head -n 1)"
+    [ -n "$BIN" ] || die "archive does not contain a shield binary"
+    chmod 755 "$BIN"
+}
+
+# The binary must run on THIS host before it replaces a working install.
+runs_here() { "$1" --version >/dev/null 2>&1; }
+
+from_release() {
+    target="$(detect_target)" || die "no prebuilt binary for $(uname -s)/$(uname -m); re-run with --from-source"
+    case "$target" in
+        aarch64-unknown-linux-musl)
+            die "no prebuilt binary for aarch64 musl (Alpine arm64): releases only ship x86_64 musl. Re-run with --from-source" ;;
+    esac
+    fetch_verified "$target"
+    if ! runs_here "$BIN"; then
+        # glibc release binaries are built on Ubuntu 22.04 (glibc 2.35): an older distro cannot load them.
+        # The x86_64 musl build is static and checksum-verified the same way.
+        case "$target" in
+            x86_64-unknown-linux-gnu)
+                log "the glibc binary does not run on this host (glibc older than 2.35?); trying the static musl build"
+                if fetch_verified x86_64-unknown-linux-musl 1 && runs_here "$BIN"; then
+                    log "using the static musl build"
+                else
+                    die "neither the glibc nor the musl release binary runs on this host; the existing install (if any) was NOT changed. Use --from-source"
+                fi ;;
+            *)
+                die "the downloaded $target binary does not run on this host (glibc too old? this OS too old?); the existing install (if any) was NOT changed. Use --from-source" ;;
+        esac
+    fi
+    install_binary "$BIN"
 }
 
 from_source() {
@@ -204,6 +240,7 @@ from_source() {
     # shellcheck disable=SC2086
     cargo install --locked --git "https://github.com/${REPO}" $ref --root "$TMP/root" shield
     log "note: a source build is not checked against a published checksum or attestation"
+    runs_here "$TMP/root/bin/shield" || die "the freshly built binary does not run on this host; the existing install (if any) was NOT changed"
     install_binary "$TMP/root/bin/shield"
 }
 

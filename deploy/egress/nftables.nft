@@ -17,7 +17,7 @@ define SHIELD_UID     = 990          # uid of the shield service (id -u shield)
 define LLM_UID        = 991          # uid of the LLM server / tool runner
 define EGRESS_ADDR4   = 127.0.0.1    # listen.egress address (IPv4)
 define EGRESS_PORT    = 3128         # listen.egress port
-define SHIELD_ADMIN   = 9090         # listen.admin port (never reachable from the LLM)
+define SHIELD_ADMIN   = 9000         # listen.admin port (never reachable from the LLM)
 # Loopback ports the LLM runtime legitimately uses for its OWN IPC (vLLM multiprocess /
 # ZMQ, torch.distributed, NCCL bootstrap). Keep this list as short as your runtime allows.
 # NEVER add 53, 853 or 5353 here (local resolvers such as systemd-resolved on 127.0.0.53

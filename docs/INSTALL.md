@@ -41,7 +41,7 @@ shield test alert                                        # test event to every a
 
 ### Running
 
-systemd (root): create a unit whose `ExecStart` is `shield start --config /etc/shield/shield.yaml` (or let `shield init --systemd` write one), then:
+systemd (root): run `shield init --systemd` (see `shield init --help`), or copy `deploy/systemd/shield.service`. Use the shipped unit: it runs as the unprivileged `shield` user (`useradd --system --no-create-home --shell /usr/sbin/nologin shield`) with sandboxing. Do not write your own unit with `ExecStart=shield start`: without `User=` it runs as root. Then:
 
 ```sh
 systemctl daemon-reload && systemctl enable --now shield
@@ -69,7 +69,7 @@ docker compose -f deploy/docker/compose.ollama.yml up -d shield
 
 > **Docker bypasses ufw.** A published port (`ports: "8443:8443"`) is routed by Docker's own firewall rules (the `DOCKER` chain), so `ufw deny 8443` or firewalld INPUT rules do **not** block it. Bind the port to a specific address (`"10.0.0.5:8443:8443"`, or `"127.0.0.1:8443:8443"` behind a reverse proxy) and/or filter in the `DOCKER-USER` chain. Never publish the LLM server's own port.
 >
-> The image's `HEALTHCHECK` only validates that the configuration loads (`shield --check`); Shield has no `/healthz` endpoint, so monitor liveness with a TCP check on 8443 and use `shield doctor --self-test` for an end-to-end test. Base images in the Dockerfile and the Ollama/vLLM compose files are pinned by digest; for production also pin the Shield image to a release tag or digest.
+> The image's `HEALTHCHECK` runs `shield health`, a real `GET /healthz` on the API listener (no auth, no upstream call). It proves Shield is serving, not that the model answers: use `shield doctor --self-test` for an end-to-end test. Shield drains in-flight streams for up to ~30 s on stop: the compose files set `stop_grace_period: 45s`; with plain `docker run` pass `--stop-timeout 45`. Base images in the Dockerfile and the Ollama/vLLM compose files are pinned by digest; for production also pin the Shield image to a release tag or digest.
 
 For vLLM, use `compose.vllm.yml`. In both files the LLM server is attached only to the internal network, and only Shield's 8443 is published externally. Image: `ghcr.io/qmdch1/llm-shield:latest`. For detailed steps and how to download models, see the comments at the top of each compose file.
 
@@ -89,7 +89,7 @@ If the LLM server can be reached directly without going through Shield, there is
 - Bind the LLM server to `127.0.0.1` only: Ollama `OLLAMA_HOST=127.0.0.1:11434`, vLLM/SGLang/llama.cpp `--host 127.0.0.1`, TGI `--hostname 127.0.0.1`.
 - Or block the LLM port with a firewall (e.g. `ufw deny 11434/tcp`).
 - `shield doctor` emits a `bypass` warning if the upstream port is also open on a non-loopback address.
-- Exposing `0.0.0.0:8443` without TLS means plaintext HTTP. To expose it outside a trusted network, use `--tls-cert/--tls-key` or a TLS-terminating proxy.
+- Exposing `0.0.0.0:8443` without TLS means plaintext HTTP. To expose it outside a trusted network, generate the config with `shield init --tls-cert/--tls-key` or use a TLS-terminating proxy.
 
 ## 5. Client Configuration
 
@@ -149,7 +149,8 @@ Browser requests are also checked against DNS rebinding. A browser that reaches 
 systemctl disable --now shield; rm -f /etc/systemd/system/shield.service && systemctl daemon-reload
 rm -f /usr/local/bin/shield ~/.local/bin/shield
 rm -rf /etc/shield /var/lib/shield      # config, keys, history DB (unrecoverable; keep /var/lib/shield if you need to preserve audit data)
-docker compose -f deploy/docker/compose.ollama.yml down -v    # if using Docker (-v also deletes volumes)
+docker compose -f deploy/docker/compose.ollama.yml down      # if using Docker; keeps the volumes (config, keys, audit history)
+# `down -v` also deletes those volumes (irreversible). Only after backing them up or when the history is not needed.
 ```
 
 Before uninstalling, point clients back to the LLM server's original address and revert the binding and firewall changes.
