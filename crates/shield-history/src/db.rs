@@ -106,6 +106,7 @@ pub(crate) async fn connect(url: &str, max_connections: u32) -> Result<AnyPool, 
                 ))
             })?;
         }
+        check_sqlite_header(p)?;
         precreate_private(p);
     }
     let sqlite = is_sqlite_url(url);
@@ -153,6 +154,36 @@ pub(crate) async fn connect(url: &str, max_connections: u32) -> Result<AnyPool, 
         restrict_db_files(p);
     }
     Ok(pool)
+}
+
+/// Fails fast on a file that is not a SQLite database (sqlx would retry
+/// opening it until the start-up budget is spent). Missing and empty
+/// files are fine (a new database).
+fn check_sqlite_header(path: &std::path::Path) -> Result<(), HistoryError> {
+    use std::io::Read;
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        // Unreadable: let SQLite report it.
+        Err(_) => return Ok(()),
+    };
+    let mut head = [0u8; 16];
+    let mut n = 0;
+    while n < head.len() {
+        match f.read(&mut head[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(_) => return Ok(()),
+        }
+    }
+    if n == 0 || head[..n] == b"SQLite format 3\0"[..n] {
+        return Ok(());
+    }
+    Err(HistoryError::Internal(format!(
+        "history database {} is not a SQLite database (corrupt or overwritten); move it aside \
+         to start a new one, or restore it from a backup",
+        path.display()
+    )))
 }
 
 /// `PRAGMA wal_checkpoint(<mode>)` on SQLite (no-op elsewhere). Returns

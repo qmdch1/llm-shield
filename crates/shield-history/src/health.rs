@@ -251,6 +251,8 @@ where
     F: FnMut() -> Fut + Send + 'static,
     Fut: Future<Output = Result<(), String>> + Send + 'static,
 {
+    // Visible in the status right away, not only once the task first runs.
+    health.set_task(name, TaskState::Running, None);
     tokio::spawn(async move {
         let mut backoff = Duration::from_secs(1);
         loop {
