@@ -205,6 +205,13 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     if ib.max_messages == 0 {
         e.push("inbound.max_messages must be > 0".into());
     }
+    // `detector_timeout_per_mib_ms: 0` and `detect_budget_scale: 0` are
+    // meaningful (a fixed detector timeout / scan allowance).
+    if ib.max_embedding_input_tokens == 0 || ib.max_embedding_batch_tokens == 0 {
+        e.push(
+            "inbound.max_embedding_input_tokens / max_embedding_batch_tokens must be > 0".into(),
+        );
+    }
     if ib.json_max_depth < 4 {
         e.push("inbound.json_max_depth must be >= 4".into());
     }
@@ -230,6 +237,9 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     }
     if ib.rate_limit.per_user_rpm == Some(0) {
         e.push("inbound.rate_limit.per_user_rpm must be > 0".into());
+    }
+    if ib.rate_limit.per_ip_authenticated_rpm == Some(0) {
+        e.push("inbound.rate_limit.per_ip_authenticated_rpm must be > 0".into());
     }
     if ib.quota.per_user_daily_tokens == Some(0) {
         e.push("inbound.quota.per_user_daily_tokens must be > 0".into());
@@ -297,6 +307,9 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
             "inbound.http.max_concurrent_requests / max_connections_per_ip / max_inflight_per_client must be > 0"
                 .into(),
         );
+    }
+    if ib.http.max_inflight_per_client_authenticated == Some(0) {
+        e.push("inbound.http.max_inflight_per_client_authenticated must be > 0".into());
     }
     for (name, d) in &ib.detectors {
         if !(d.weight.is_finite() && d.weight >= 0.0) {
@@ -526,8 +539,40 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
     if ib.unknown_fields == UnknownFieldsPolicy::Allow {
         w.push("inbound.unknown_fields is allow: unvalidated fields reach the backend".into());
     }
+    let system_kwargs: Vec<&str> = ib
+        .params
+        .chat_template_kwargs_allow
+        .iter()
+        .map(String::as_str)
+        .filter(|k| SYSTEM_TEXT_TEMPLATE_KWARGS.contains(k))
+        .collect();
+    if !system_kwargs.is_empty() {
+        w.push(format!(
+            "inbound.params.chat_template_kwargs_allow lists {system_kwargs:?}: chat templates \
+             render these keys as system text (identity, instructions, documents, tool \
+             definitions), so clients can write into the system prompt past \
+             client_system_role; allow only mode switches such as enable_thinking"
+        ));
+    }
     w
 }
+
+/// `chat_template_kwargs` keys that common chat templates (gpt-oss, Llama
+/// 3.x, Command R, Hermes, SmolLM3, ...) render into the system prompt.
+const SYSTEM_TEXT_TEMPLATE_KWARGS: &[&str] = &[
+    "model_identity",
+    "system_message",
+    "system_prompt",
+    "custom_instructions",
+    "documents",
+    "tools",
+    "custom_tools",
+    "builtin_tools",
+    "xml_tools",
+    "python_tools",
+    "tools_in_user_message",
+    "date_string",
+];
 
 fn is_default<T: serde::Serialize>(a: &T, b: &T) -> bool {
     serde_yaml::to_value(a).ok() == serde_yaml::to_value(b).ok()
@@ -661,6 +706,59 @@ mod tests {
             let err = load(&format!("listen: {{ shutdown_grace_s: {bad} }}\n")).unwrap_err();
             assert!(err.to_string().contains("shutdown_grace_s"), "{err}");
         }
+    }
+
+    #[test]
+    fn request_policy_zero_values_are_rejected_where_meaningless() {
+        for (bad, key) in [
+            (
+                "inbound: { max_embedding_input_tokens: 0 }",
+                "max_embedding_input_tokens",
+            ),
+            (
+                "inbound: { max_embedding_batch_tokens: 0 }",
+                "max_embedding_batch_tokens",
+            ),
+            (
+                "inbound: { rate_limit: { per_ip_authenticated_rpm: 0 } }",
+                "per_ip_authenticated_rpm",
+            ),
+            (
+                "inbound: { http: { max_inflight_per_client_authenticated: 0 } }",
+                "max_inflight_per_client_authenticated",
+            ),
+        ] {
+            let err = load(&format!("{bad}\n")).map(|_| ()).unwrap_err();
+            assert!(err.to_string().contains(key), "{bad}: {err}");
+        }
+        // 0 = fixed timeout / fixed scan allowance.
+        let c =
+            load("inbound: { detector_timeout_per_mib_ms: 0, detect_budget_scale: 0 }\n").unwrap();
+        assert_eq!(c.inbound.detect_budget_scale, 0);
+    }
+
+    #[test]
+    fn system_text_template_kwargs_warn() {
+        let c = load("").unwrap();
+        assert!(!c
+            .warnings()
+            .iter()
+            .any(|w| w.contains("chat_template_kwargs_allow")));
+        let c = load(
+            "inbound: { params: { chat_template_kwargs_allow: [enable_thinking, model_identity, documents] } }\n",
+        )
+        .unwrap();
+        let w: Vec<String> = c
+            .warnings()
+            .into_iter()
+            .filter(|w| w.contains("chat_template_kwargs_allow"))
+            .collect();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].contains("model_identity") && w[0].contains("documents"),
+            "{w:?}"
+        );
+        assert!(!w[0].contains("\"enable_thinking\""), "{w:?}");
     }
 
     /// `UpstreamConfig::validate` / `warnings` are part of the config-wide

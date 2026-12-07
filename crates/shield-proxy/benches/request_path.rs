@@ -104,15 +104,23 @@ fn bench_prepare(c: &mut Criterion) {
             b.iter(|| forward_bytes(black_box(bytes), &cfg))
         });
     }
-    // `max_tokens` missing: Shield inserts it (spliced into the original
-    // bytes).
+    // `max_tokens` missing with `params.insert_max_tokens` (off by
+    // default: such a request is forwarded without one): Shield inserts
+    // the cap, spliced into the original bytes.
+    let insert = InboundConfig {
+        params: shield_config::ParamsConfig {
+            insert_max_tokens: true,
+            ..cfg.params.clone()
+        },
+        ..cfg.clone()
+    };
     for (name, body) in sizes_with(false) {
         let bytes = Bytes::from(body);
         g.throughput(Throughput::Bytes(bytes.len() as u64));
         g.bench_with_input(
             BenchmarkId::new("end_to_end_inserted", name),
             &bytes,
-            |b, bytes| b.iter(|| forward_bytes(black_box(bytes), &cfg)),
+            |b, bytes| b.iter(|| forward_bytes(black_box(bytes), &insert)),
         );
     }
     // System prompt replaced: the body is re-serialized.
