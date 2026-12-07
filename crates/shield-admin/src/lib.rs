@@ -18,12 +18,13 @@
 //! `X-Content-Type-Options: nosniff` and a non-HTML `Content-Type` (D105).
 #![forbid(unsafe_code)]
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use axum::extract::{Extension, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, Extension, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -39,7 +40,8 @@ use shield_core::{
     Action, BlockInfo, EventKind, Principal, SecurityEvent, Severity, Source, Stage,
 };
 use shield_history::{
-    BlockOp, EventFilter, HistoryError, HistorySink, NewTarget, StatsGroup, TargetPatch,
+    BlockOp, EventFilter, HistoryError, HistorySink, LogThrottle, NewTarget, StatsGroup,
+    TargetPatch, VerifyError,
 };
 use shield_notify::{vet_target_url, Notifier, SystemLookup, UrlPolicy, VetError};
 use subtle::ConstantTimeEq;
@@ -97,6 +99,8 @@ pub struct AdminState {
     /// literals, `localhost`, single-label names and the machine's host
     /// names, e.g. a DNS name of a reverse proxy in front of the admin API.
     pub allowed_hosts: Vec<String>,
+    auth_failures: Arc<AuthThrottle>,
+    metrics_cache: Arc<tokio::sync::Mutex<Option<(Instant, Value)>>>,
 }
 
 impl AdminState {
@@ -107,6 +111,8 @@ impl AdminState {
             notifier: None,
             tokens: Vec::new(),
             allowed_hosts: Vec::new(),
+            auth_failures: Arc::new(AuthThrottle::new()),
+            metrics_cache: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -196,6 +202,8 @@ pub enum ApiError {
     BadRequest(String),
     NotFound,
     Unavailable(&'static str),
+    /// 429, optionally with `Retry-After` seconds.
+    TooMany(String, Option<u64>),
     Internal,
 }
 
@@ -211,15 +219,38 @@ impl From<HistoryError> for ApiError {
     }
 }
 
+impl From<VerifyError> for ApiError {
+    fn from(e: VerifyError) -> Self {
+        match e {
+            VerifyError::Busy => ApiError::TooMany(e.to_string(), Some(60)),
+            VerifyError::RateLimited { retry_after_s } => {
+                ApiError::TooMany(e.to_string(), Some(retry_after_s))
+            }
+            VerifyError::Failed(h) => h.into(),
+        }
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let (code, msg) = match self {
-            ApiError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
-            ApiError::NotFound => (StatusCode::NOT_FOUND, "not found".into()),
-            ApiError::Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, m.into()),
-            ApiError::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into()),
+        let (code, msg, retry) = match self {
+            ApiError::BadRequest(m) => (StatusCode::BAD_REQUEST, m, None),
+            ApiError::NotFound => (StatusCode::NOT_FOUND, "not found".into(), None),
+            ApiError::Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, m.into(), None),
+            ApiError::TooMany(m, r) => (StatusCode::TOO_MANY_REQUESTS, m, r),
+            ApiError::Internal => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal error".into(),
+                None,
+            ),
         };
-        (code, Json(json!({ "error": msg }))).into_response()
+        let mut resp = (code, Json(json!({ "error": msg }))).into_response();
+        if let Some(r) = retry {
+            if let Ok(v) = HeaderValue::from_str(&r.max(1).to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, v);
+            }
+        }
+        resp
     }
 }
 
@@ -259,6 +290,7 @@ pub fn router(state: AdminState) -> Router {
         )
         .route("/admin/notify/targets/{id}/test", post(test_target))
         .route("/admin/metrics", get(metrics))
+        .route("/admin/status", get(status))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_and_audit,
@@ -457,12 +489,133 @@ async fn browser_guard(State(g): State<Arc<BrowserGuard>>, req: Request, next: N
     }
 }
 
+// ------------------------------------------------------- failed logins
+
+/// Failed authentications per client before it is locked out.
+const AUTH_MAX_FAILURES: u32 = 10;
+/// Window the failures are counted in.
+const AUTH_WINDOW: Duration = Duration::from_secs(60);
+/// First lockout; doubles for repeat offenders up to [`AUTH_MAX_LOCKOUT`].
+const AUTH_LOCKOUT: Duration = Duration::from_secs(60);
+const AUTH_MAX_LOCKOUT: Duration = Duration::from_secs(900);
+/// Clients tracked at once (beyond it, unknown clients share one bucket).
+const AUTH_MAX_CLIENTS: usize = 4096;
+
+#[derive(Debug)]
+struct AuthEntry {
+    window_start: Instant,
+    failures: u32,
+    blocked_until: Option<Instant>,
+    lockouts: u32,
+}
+
+/// Per-client throttle of failed admin authentications (bounded memory).
+/// Clients are keyed by peer IP when the server provides `ConnectInfo`,
+/// otherwise they share one bucket.
+struct AuthThrottle {
+    clients: Mutex<HashMap<Option<IpAddr>, AuthEntry>>,
+    /// One audit row per interval for failed / throttled requests.
+    audit: LogThrottle,
+}
+
+impl AuthThrottle {
+    fn new() -> Self {
+        Self {
+            clients: Mutex::new(HashMap::new()),
+            audit: LogThrottle::new(Duration::from_secs(10)),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Option<IpAddr>, AuthEntry>> {
+        self.clients.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Remaining lockout of a client.
+    fn blocked(&self, key: Option<IpAddr>) -> Option<Duration> {
+        let now = Instant::now();
+        self.lock()
+            .get(&key)
+            .and_then(|e| e.blocked_until)
+            .and_then(|u| u.checked_duration_since(now))
+            .filter(|d| !d.is_zero())
+    }
+
+    /// Counts a failure; returns the lockout when it starts now.
+    fn failure(&self, key: Option<IpAddr>) -> Option<Duration> {
+        let now = Instant::now();
+        let mut g = self.lock();
+        let key = if g.contains_key(&key) || g.len() < AUTH_MAX_CLIENTS {
+            key
+        } else {
+            g.retain(|_, e| {
+                e.blocked_until.is_some_and(|u| u > now)
+                    || now.duration_since(e.window_start) < AUTH_WINDOW
+            });
+            if g.len() < AUTH_MAX_CLIENTS {
+                key
+            } else {
+                None
+            }
+        };
+        let e = g.entry(key).or_insert(AuthEntry {
+            window_start: now,
+            failures: 0,
+            blocked_until: None,
+            lockouts: 0,
+        });
+        if now.duration_since(e.window_start) >= AUTH_WINDOW {
+            e.window_start = now;
+            e.failures = 0;
+        }
+        e.failures += 1;
+        if e.failures >= AUTH_MAX_FAILURES {
+            let lock =
+                (AUTH_LOCKOUT * 2u32.saturating_pow(e.lockouts.min(4))).min(AUTH_MAX_LOCKOUT);
+            e.lockouts += 1;
+            e.failures = 0;
+            e.window_start = now;
+            e.blocked_until = Some(now + lock);
+            return Some(lock);
+        }
+        None
+    }
+}
+
+/// True for requests that change state (audited before they run).
+fn is_mutating(method: &axum::http::Method, path: &str) -> bool {
+    use axum::http::Method;
+    !(matches!(*method, Method::GET | Method::HEAD)
+        || (*method == Method::POST && path == "/admin/audit/verify"))
+}
+
 async fn auth_and_audit(State(st): State<AdminState>, mut req: Request, next: Next) -> Response {
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip().to_canonical());
+    if let Some(wait) = st.auth_failures.blocked(peer) {
+        let endpoint = format!("{} {}", req.method(), printable(req.uri().path()));
+        audit_rejection(&st, endpoint, peer, 429).await;
+        return ApiError::TooMany(
+            "too many failed authentication attempts".into(),
+            Some(wait.as_secs().max(1)),
+        )
+        .into_response();
+    }
     let auth = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
     let Some(admin_id) = st.authenticate(auth) else {
+        if let Some(lock) = st.auth_failures.failure(peer) {
+            tracing::warn!(
+                peer = ?peer,
+                lockout_s = lock.as_secs(),
+                "admin API: too many failed authentications; client locked out"
+            );
+        }
+        let endpoint = format!("{} {}", req.method(), printable(req.uri().path()));
+        audit_rejection(&st, endpoint, peer, 401).await;
         return (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Bearer")],
@@ -473,10 +626,31 @@ async fn auth_and_audit(State(st): State<AdminState>, mut req: Request, next: Ne
     req.extensions_mut().insert(AdminId(admin_id.clone()));
     let endpoint = format!("{} {}", req.method(), req.uri().path());
     let query = req.uri().query().map(str::to_string);
+    let store = st.history.store();
+    // State-changing requests are audited before they run; if the audit
+    // row cannot be written the action is refused (reads still work).
+    if is_mutating(req.method(), req.uri().path()) {
+        if !st.history.is_persistent() {
+            tracing::warn!(
+                target: "shield::audit",
+                admin_id = %admin_id,
+                endpoint = %endpoint,
+                "admin action while history is degraded (audit row kept in memory only)"
+            );
+        }
+        if let Err(e) = store
+            .log_admin_access(&admin_id, &endpoint, query.as_deref(), None)
+            .await
+        {
+            tracing::error!(error = %e, endpoint = %endpoint, "cannot write the admin audit log; refusing a state-changing request");
+            return ApiError::Unavailable(
+                "admin audit log unavailable; state-changing requests are refused",
+            )
+            .into_response();
+        }
+    }
     let resp = next.run(req).await;
-    if let Err(e) = st
-        .history
-        .store()
+    if let Err(e) = store
         .log_admin_access(
             &admin_id,
             &endpoint,
@@ -488,6 +662,32 @@ async fn auth_and_audit(State(st): State<AdminState>, mut req: Request, next: Ne
         tracing::error!(error = %e, "failed to write admin access log");
     }
     resp
+}
+
+/// Audit row for a failed / throttled authentication: at most one per
+/// interval (with the number held back), never the presented token.
+async fn audit_rejection(st: &AdminState, endpoint: String, peer: Option<IpAddr>, status: u16) {
+    let Some(suppressed) = st.auth_failures.audit.admit() else {
+        return;
+    };
+    let who = peer.map_or_else(|| "unknown".to_string(), |p| p.to_string());
+    let detail = format!(
+        "{} from {who}; suppressed={suppressed}",
+        if status == 429 {
+            "throttled"
+        } else {
+            "unauthorized"
+        }
+    );
+    tracing::warn!(peer = %who, status, suppressed, "admin request rejected (authentication)");
+    if let Err(e) = st
+        .history
+        .store()
+        .log_admin_access(REJECTED_ADMIN_ID, &endpoint, Some(&detail), Some(status))
+        .await
+    {
+        tracing::error!(error = %e, "failed to write admin access log");
+    }
 }
 
 // ---------------------------------------------------------------- events
@@ -781,8 +981,10 @@ async fn retry_delivery(State(st): State<AdminState>, Path(id): Path<String>) ->
 
 // ---------------------------------------------------------------- audit
 
+/// `GET /admin/audit/verify`: full walk of every chain (one at a time,
+/// rate limited: 429 with `Retry-After`).
 async fn verify_chain(State(st): State<AdminState>) -> ApiResult {
-    Ok(Json(to_value(&st.history.store().verify_chain().await?)))
+    Ok(Json(to_value(&st.history.verify_full(None).await?)))
 }
 
 /// `POST /admin/audit/verify` with a checkpoint kept outside the DB (from
@@ -792,9 +994,7 @@ async fn verify_chain_against(
     State(st): State<AdminState>,
     Json(cp): Json<shield_history::Checkpoint>,
 ) -> ApiResult {
-    Ok(Json(to_value(
-        &st.history.store().verify_chain_against(Some(&cp)).await?,
-    )))
+    Ok(Json(to_value(&st.history.verify_full(Some(&cp)).await?)))
 }
 
 /// `POST /admin/audit/checkpoint`: emit a signed checkpoint now.
@@ -896,25 +1096,77 @@ async fn test_target(State(st): State<AdminState>, Path(id): Path<String>) -> Ap
 
 // ---------------------------------------------------------------- metrics
 
+/// How long the expensive `/admin/metrics` counts are reused.
+const METRICS_TTL: Duration = Duration::from_secs(30);
+
 async fn metrics(State(st): State<AdminState>) -> ApiResult {
     let store = st.history.store();
-    let deliveries: serde_json::Map<String, Value> = store
-        .delivery_counts()
-        .await?
-        .into_iter()
-        .map(|(k, n)| (k, json!(n)))
-        .collect();
+    // COUNT(*) over whole tables is cached (single flight); the event
+    // total comes from the chain bounds.
+    let counted = {
+        let mut g = st.metrics_cache.lock().await;
+        match g.as_ref() {
+            Some((at, v)) if at.elapsed() < METRICS_TTL => v.clone(),
+            _ => {
+                let deliveries: serde_json::Map<String, Value> = store
+                    .delivery_counts()
+                    .await?
+                    .into_iter()
+                    .map(|(k, n)| (k, json!(n)))
+                    .collect();
+                let v = json!({
+                    "request_log_total": store.request_log_count().await?,
+                    "deliveries": deliveries,
+                });
+                *g = Some((Instant::now(), v.clone()));
+                v
+            }
+        }
+    };
     let active_blocks = match &st.blocks {
         Some(b) => b.active().len(),
         None => store.active_blocks().await?.len(),
     };
+    let status = st.history.status();
     Ok(Json(json!({
-        "events_total": store.event_count().await?,
-        "request_log_total": store.request_log_count().await?,
+        "events_total": store.event_count_fast().await?,
+        "request_log_total": counted["request_log_total"],
         "history_queue": st.history.stats().snapshot(),
-        "deliveries": deliveries,
+        "history_mode": status.mode,
+        "degraded": !status.degraded.is_empty() || !status.ok,
+        "deliveries": counted["deliveries"],
         "active_blocks": active_blocks,
         "notify_targets": store.targets().len(),
         "circuits": st.notifier.as_ref().map(|n| to_value(&n.circuits())),
+        "notify": st.notifier.as_ref().map(|n| to_value(&n.stats())),
+    })))
+}
+
+/// `GET /admin/status`: degraded components, supervised tasks, history
+/// mode and integrity, notify worker state. `ok` is false when anything
+/// is degraded.
+async fn status(State(st): State<AdminState>) -> ApiResult {
+    let history = st.history.status();
+    let disabled: Vec<Value> = st
+        .history
+        .store()
+        .targets()
+        .into_iter()
+        .filter_map(|t| {
+            t.disabled_reason
+                .map(|r| json!({ "target_id": t.id, "reason": r }))
+        })
+        .collect();
+    let notify = st.notifier.as_ref().map(|n| {
+        json!({
+            "stats": n.stats(),
+            "circuits": n.circuits(),
+            "disabled_targets": disabled,
+        })
+    });
+    Ok(Json(json!({
+        "ok": history.ok,
+        "history": history,
+        "notify": notify,
     })))
 }

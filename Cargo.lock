@@ -2370,6 +2370,7 @@ dependencies = [
  "shield-core",
  "shield-history",
  "shield-notify",
+ "sqlx",
  "subtle",
  "tempfile",
  "tokio",
