@@ -148,8 +148,8 @@ fn client(pki: &Pki, identity: Option<&(String, String)>) -> reqwest::Client {
         }
         None => b.with_no_client_auth(),
     };
-    reqwest::Client::builder()
-        .use_preconfigured_tls(cfg)
+    shield_proxy::tls::http_client_builder()
+        .tls_backend_preconfigured(cfg)
         .no_proxy()
         .build()
         .unwrap()

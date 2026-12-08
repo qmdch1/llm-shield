@@ -41,10 +41,18 @@ multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
 highlight = "all"
-# OpenSSL is not used: TLS goes through rustls.
+# OpenSSL is not used: TLS goes through rustls with the ring provider
+# (reqwest's `rustls` feature would bring aws-lc-rs: Shield uses
+# `rustls-no-provider`). Compression is pure Rust (miniz_oxide,
+# brotli-decompressor, ruzstd), no C zlib / zstd.
 deny = [
     { crate = "openssl", reason = "use rustls" },
     { crate = "openssl-sys", reason = "use rustls" },
+    { crate = "native-tls", reason = "use rustls" },
+    { crate = "aws-lc-rs", reason = "rustls uses the ring provider (C build otherwise)" },
+    { crate = "aws-lc-sys", reason = "rustls uses the ring provider (C build otherwise)" },
+    { crate = "libz-sys", reason = "pure Rust deflate (miniz_oxide)" },
+    { crate = "zstd-sys", reason = "pure Rust zstd (ruzstd)" },
 ]
 
 [sources]

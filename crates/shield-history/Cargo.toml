@@ -31,6 +31,9 @@ sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio
 libsqlite3-sys = { version = ">=0.39, <0.41", default-features = false }
 aes-gcm = "0.11.1"
 base64 = "0.23.1"
+# Stays on 0.24 although 0.25 is out: tract-core 0.23 (shield-media's
+# OCR / speech inference, latest release) depends on metrics ^0.24.6, so
+# 0.25 here would add a second copy of the crate.
 metrics = "0.24.2"
 
 # Free disk space (statvfs) of the database volume and the effective uid for

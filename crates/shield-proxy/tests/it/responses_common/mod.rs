@@ -385,7 +385,10 @@ pub async fn start_with_state(
         url: format!("http://{saddr}"),
         sink,
         up,
-        client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        client: shield_proxy::tls::http_client_builder()
+            .no_proxy()
+            .build()
+            .unwrap(),
         _shutdown: tx,
     }
 }

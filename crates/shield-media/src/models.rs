@@ -584,6 +584,10 @@ pub async fn fetch_only(
             });
         }
     }
+    // reqwest has no built-in crypto provider (`rustls-no-provider`, see
+    // the workspace Cargo.toml): install rustls' ring provider first (a
+    // no-op when one is installed already).
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let client = match source {
         ModelSource::Dir(_) => None,
         ModelSource::Mirror(base) if !base.starts_with("https://") => {

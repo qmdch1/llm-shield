@@ -497,7 +497,10 @@ pub async fn start_with(
         url: format!("http://{addr}"),
         sink,
         mock,
-        client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        client: shield_proxy::tls::http_client_builder()
+            .no_proxy()
+            .build()
+            .unwrap(),
         state,
         _shutdown: tx,
     }

@@ -104,6 +104,10 @@ impl Backend {
             return Err(GuardError::Config(errs.join("; ")));
         }
         let timeout = cfg.timeout.0;
+        // reqwest has no built-in crypto provider (`rustls-no-provider`, see
+        // the workspace Cargo.toml): install rustls' ring provider first (a
+        // no-op when one is installed already).
+        let _ = rustls::crypto::ring::default_provider().install_default();
         // A guard host that is down must not hold requests for the whole
         // call timeout: connecting gets at most `CONNECT_TIMEOUT`.
         let http = reqwest::Client::builder()

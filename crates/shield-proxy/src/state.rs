@@ -124,7 +124,7 @@ impl AppState {
         // idle connections per host, unbounded count); small request
         // writes and SSE reads must not wait for Nagle; TCP keepalive
         // detects dead model servers on idle pooled connections.
-        let client = reqwest::Client::builder()
+        let client = crate::tls::http_client_builder()
             .connect_timeout(Duration::from_secs(config.upstream.connect_timeout_s))
             .pool_idle_timeout(Duration::from_secs(90))
             .tcp_nodelay(true)

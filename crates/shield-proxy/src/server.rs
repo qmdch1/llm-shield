@@ -1098,8 +1098,8 @@ mod tests {
         .await;
         let _holder = TcpStream::connect(r.addr).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let client = reqwest::Client::builder()
-            .danger_accept_invalid_certs(true)
+        let client = crate::tls::http_client_builder()
+            .tls_danger_accept_invalid_certs(true)
             .no_proxy()
             .build()
             .unwrap();

@@ -3776,7 +3776,11 @@ mod upstream_tests {
         assert_eq!(coding(&h).unwrap(), Coding::Gzip);
         h.insert("content-encoding", "deflate".parse().unwrap());
         assert_eq!(coding(&h).unwrap(), Coding::Deflate);
-        for bad in ["identity, br", "br", "zstd", "gzip, gzip"] {
+        h.insert("content-encoding", "identity, br".parse().unwrap());
+        assert_eq!(coding(&h).unwrap(), Coding::Brotli);
+        h.insert("content-encoding", "zstd".parse().unwrap());
+        assert_eq!(coding(&h).unwrap(), Coding::Zstd);
+        for bad in ["gzip, br", "compress", "zstd, zstd", "gzip, gzip"] {
             h.insert("content-encoding", bad.parse().unwrap());
             assert_eq!(coding(&h).unwrap_err().code, "upstream_encoding", "{bad}");
         }

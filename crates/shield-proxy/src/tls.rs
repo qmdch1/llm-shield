@@ -24,6 +24,21 @@ pub enum TlsError {
     ClientCa(String, String),
 }
 
+/// Installs rustls' ring provider as the process-wide default (a no-op
+/// when a provider is already installed). reqwest is built with
+/// `rustls-no-provider` (its `rustls` feature would bring aws-lc-rs, C
+/// code): it takes the process default and panics when there is none.
+pub fn install_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+/// `reqwest::Client::builder()` after [`install_crypto_provider`]: use it
+/// for every HTTP client (upstream, JWKS, CLI, tests).
+pub fn http_client_builder() -> reqwest::ClientBuilder {
+    install_crypto_provider();
+    reqwest::Client::builder()
+}
+
 /// Builds a TLS acceptor, or `None` if TLS is disabled / not configured.
 pub fn acceptor(cfg: Option<&TlsConfig>) -> Result<Option<TlsAcceptor>, TlsError> {
     let Some(cfg) = cfg.filter(|c| c.enabled) else {
@@ -334,8 +349,8 @@ mod tests {
             }
             None => b.with_no_client_auth(),
         };
-        reqwest::Client::builder()
-            .use_preconfigured_tls(cfg)
+        http_client_builder()
+            .tls_backend_preconfigured(cfg)
             .no_proxy()
             .build()
             .unwrap()
@@ -462,7 +477,7 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(dir);
         let addr = start_plain(AdminConnLimits::from_config(&AdminConfig::default())).await;
-        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+        let c = http_client_builder().no_proxy().build().unwrap();
         assert_eq!(
             get_path(&format!("http://{addr}"), "/peer", &c)
                 .await
@@ -487,7 +502,7 @@ mod tests {
         assert!(get(&url, &client(&sca, None)).await.is_err());
         assert!(get(&url, &client(&sca, Some(&mallory))).await.is_err());
         // Plain HTTP on the TLS port gets nothing.
-        let plain = reqwest::Client::builder().no_proxy().build().unwrap();
+        let plain = http_client_builder().no_proxy().build().unwrap();
         assert!(get(&url.replace("https", "http"), &plain).await.is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -531,7 +546,7 @@ mod tests {
     }
 
     async fn plain_ping(addr: std::net::SocketAddr) -> Result<u16, reqwest::Error> {
-        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+        let c = http_client_builder().no_proxy().build().unwrap();
         Ok(c.get(format!("http://{addr}/ping"))
             .send()
             .await?

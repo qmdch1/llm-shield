@@ -25,7 +25,7 @@ uuid.workspace = true
 shield-proxy = { path = "../shield-proxy" }
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+reqwest.workspace = true
 serde_json = "1"
 serde_yaml.workspace = true
 futures = "0.3"

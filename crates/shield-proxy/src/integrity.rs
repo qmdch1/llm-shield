@@ -1953,7 +1953,7 @@ mod tests {
             shared: std::sync::Arc::new(IntegrityShared::new(&cfg, Vec::new())),
             cfg,
             shadow: false,
-            client: reqwest::Client::new(),
+            client: crate::tls::http_client_builder().build().unwrap(),
             upstream_base,
             api_key: None,
             registry: Registry::new(),
@@ -1966,18 +1966,16 @@ mod tests {
     /// coding is a probe error (not garbage JSON).
     #[tokio::test]
     async fn probe_replies_are_content_decoded() {
-        use std::io::Write as _;
         let models = json!({"object":"list","data":[{"id":"m1"},{"id":"m2"}]}).to_string();
-        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        gz.write_all(models.as_bytes()).unwrap();
-        let d = deps(one_shot_upstream("gzip", gz.finish().unwrap()).await);
+        let gz = crate::decode::test_codec::gzip(models.as_bytes());
+        let d = deps(one_shot_upstream("gzip", gz).await);
         let listed = d.list_models().await.unwrap();
         assert_eq!(
             listed,
             vec![("m1".to_string(), false), ("m2".to_string(), false)]
         );
 
-        let d = deps(one_shot_upstream("br", models.into_bytes()).await);
+        let d = deps(one_shot_upstream("compress", models.into_bytes()).await);
         let err = d.list_models().await.unwrap_err();
         assert!(err.contains("content coding"), "{err}");
     }

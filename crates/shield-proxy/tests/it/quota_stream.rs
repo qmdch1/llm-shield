@@ -93,7 +93,10 @@ async fn start(up: Up, daily: u64) -> H {
     H {
         url: format!("http://{addr}"),
         up,
-        client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        client: shield_proxy::tls::http_client_builder()
+            .no_proxy()
+            .build()
+            .unwrap(),
         _tx: tx,
     }
 }

@@ -119,7 +119,7 @@ pub fn check_with(
             let mut pem = std::fs::read(cert)?;
             pem.extend_from_slice(b"\n");
             pem.extend_from_slice(&std::fs::read(key)?);
-            reqwest::Client::builder()
+            shield_proxy::tls::http_client_builder()
                 .timeout(timeout)
                 .connect_timeout(timeout)
                 .identity(reqwest::Identity::from_pem(&pem)?)
