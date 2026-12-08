@@ -244,6 +244,18 @@ pub fn drive_regex<T>(
     }
 }
 
+/// Whether some byte of `s` satisfies `pred`. Blocks of 32 bytes are
+/// tested without an early exit, which lets the compiler vectorise simple
+/// predicates (byte comparisons): a fast gate before char-by-char checks.
+#[inline]
+pub fn any_byte(s: &[u8], pred: impl Fn(u8) -> bool) -> bool {
+    let (blocks, rest) = s.as_chunks::<32>();
+    blocks
+        .iter()
+        .any(|b| b.iter().fold(false, |acc, &x| acc | pred(x)))
+        || rest.iter().any(|&x| pred(x))
+}
+
 /// Char before `pos` is not `[A-Za-z0-9_]`.
 pub fn word_start(buf: &str, pos: usize) -> bool {
     !char_before(buf, pos).is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -294,6 +306,18 @@ mod tests {
         assert_eq!(decode_entities("&#45&#x2d;").unwrap(), "--");
         assert_eq!(decode_entities("a & b &unknown; &#;"), None);
         assert_eq!(decode_entities("plain"), None);
+    }
+
+    #[test]
+    fn any_byte_finds_in_blocks_and_tail() {
+        let mut v = vec![b'a'; 100];
+        assert!(!any_byte(&v, |b| b == b'x'));
+        for i in [0, 31, 32, 63, 64, 95, 96, 99] {
+            v[i] = b'x';
+            assert!(any_byte(&v, |b| b == b'x'), "{i}");
+            v[i] = b'a';
+        }
+        assert!(!any_byte(&[], |_| true));
     }
 
     #[test]

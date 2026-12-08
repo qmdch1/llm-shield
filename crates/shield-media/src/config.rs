@@ -125,6 +125,9 @@ impl InspectConfig {
                 o.det_max_tile
             ));
         }
+        if !(1..=64).contains(&o.threads) {
+            errs.push(format!("ocr.threads must be 1..=64 (got {})", o.threads));
+        }
         if o.max_lines_per_pass == 0 {
             errs.push("ocr.max_lines_per_pass must be > 0".into());
         }
@@ -285,10 +288,20 @@ impl Background {
 /// OCR settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OcrConfig {
-    /// Scripts that must be recognised. Default Korean + English. The
-    /// Korean model also reads Latin letters, digits and punctuation, so
-    /// `[Korean, English]` loads only the Korean recogniser; `[English]`
-    /// alone loads the smaller English one.
+    /// Scripts that must be recognised. Default Korean + English. One
+    /// recogniser serves each group ([`crate::models::recognizer_languages`]):
+    ///
+    /// * `Korean`: Hangul + Latin letters, digits and punctuation, so
+    ///   `[Korean, English]` loads only the Korean recogniser;
+    /// * `Chinese` / `Japanese`: one PP-OCRv5 model for simplified and
+    ///   traditional Chinese, Japanese (kana and kanji) and Latin script
+    ///   (16.6 MB, not part of the default download);
+    /// * `English` alone: the smaller English recogniser.
+    ///
+    /// Korean together with Chinese or Japanese loads both recognisers:
+    /// every line is read by each and the more confident reading is kept,
+    /// which roughly doubles the recognition time (detection, the larger
+    /// part of an image inspection, is unchanged).
     pub languages: Vec<OcrLanguage>,
     /// Extra passes for hidden / low-visibility text. The `base` pass on
     /// the forwarded pixels always runs.
@@ -323,6 +336,15 @@ pub struct OcrConfig {
     /// image has at most this many pixels. Default 4 194 304 (2048 x 2048),
     /// i.e. normalised images up to 1024 x 1024.
     pub small_text_max_pixels: u64,
+    /// Most threads one image inspection uses for OCR (the detector runs of
+    /// all passes, then the recogniser runs of each pass, in parallel).
+    /// The threads beyond the first come from a process-wide budget of a
+    /// quarter of the CPUs (at least 1) shared by all inspections, so under
+    /// load inspections fall back to one thread each instead of
+    /// oversubscribing the CPUs; each running detector tile needs up to
+    /// ~180 bytes per pixel (~190 MB for a 1024 x 1024 tile). Results do
+    /// not depend on it. 1 = sequential. Default 4.
+    pub threads: usize,
 }
 
 impl Default for OcrConfig {
@@ -338,6 +360,7 @@ impl Default for OcrConfig {
             det_unclip_ratio: 1.6,
             det_max_tile: 1024,
             small_text_max_pixels: 2048 * 2048,
+            threads: 4,
         }
     }
 }
@@ -382,6 +405,30 @@ impl Default for OcrPasses {
 pub enum OcrLanguage {
     Korean,
     English,
+    /// Simplified and traditional Chinese (with Latin script).
+    Chinese,
+    /// Japanese: kana and kanji (with Latin script). Read by the same
+    /// recogniser as [`OcrLanguage::Chinese`].
+    Japanese,
+}
+
+impl OcrLanguage {
+    /// Lower-case name (`korean`, `english`, `chinese`, `japanese`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Korean => "korean",
+            Self::English => "english",
+            Self::Chinese => "chinese",
+            Self::Japanese => "japanese",
+        }
+    }
+
+    /// The language for a name accepted by [`OcrLanguage::name`].
+    pub fn from_name(s: &str) -> Option<Self> {
+        [Self::Korean, Self::English, Self::Chinese, Self::Japanese]
+            .into_iter()
+            .find(|l| l.name() == s)
+    }
 }
 
 /// Inspection time budget per media kind.

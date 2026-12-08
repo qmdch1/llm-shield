@@ -75,15 +75,19 @@
 //!
 //! # Cost
 //!
-//! Whisper encodes a full 30 s window whatever the clip length; decoding
-//! is memory-bound (~13 ms per token for small, single-threaded; the
-//! languages of a window are decoded in parallel). Release build, Apple
-//! M4 Pro, Korean speech, `ko` + `en` decoded, `threads` 4 / 1:
+//! Whisper encodes a full 30 s window whatever the clip length (about
+//! 340 GFLOP for small, on `threads` cores). The languages of a window are
+//! decoded in lockstep: each step feeds the next token of every language
+//! through the decoder together on a team of `threads` threads, so the
+//! decoder weights and the window's cross-attention keys / values are
+//! read once per step for all of them; the transcripts are identical to
+//! decoding each language alone. Release build, Apple M4 Pro, Korean and
+//! English speech, `ko` + `en` decoded, `threads` 4 / 1:
 //!
 //! | clip | small | base |
 //! |---|---|---|
-//! | 9.6 s (1 window) | 2.2 s / 5.7 s | 0.6 s / 1.5 s |
-//! | 57 s (3 windows) | 12 s / 23 s | 2.8 s / 5.8 s |
+//! | 9.4 s (1 window) | 1.7 s / 5.6 s | 0.45 s / 1.5 s |
+//! | 60 s (3 windows) | 6.0 s / 19 s | 1.5 s / 4.7 s |
 //!
 //! Resident memory: small ~1.0 GB of weights, base ~0.3 GB (the weights
 //! file is converted while it streams from disk, so loading does not hold
@@ -134,7 +138,7 @@ use crate::{
     Signal, Stats, TextChunk, TextSource,
 };
 use whisper::mel::{CHUNK_SAMPLES, SAMPLE_RATE};
-use whisper::{Stop, Whisper, WindowText};
+use whisper::{Stop, Whisper};
 
 pub(crate) const MIN_RATE: u32 = 8_000;
 pub(crate) const MAX_RATE: u32 = 192_000;
@@ -698,40 +702,12 @@ impl AudioEngine {
             let ms = |offset_s: f32| {
                 (seek as u64 * 1000) / SAMPLE_RATE as u64 + (offset_s * 1000.0) as u64
             };
-            // Token-by-token decoding is memory-bound and single-threaded
-            // per language, so the languages run side by side.
-            let per = (threads / langs.len()).max(1);
-            let results: Vec<Result<WindowText, MediaError>> = if threads >= 2 && langs.len() > 1 {
-                std::thread::scope(|sc| {
-                    let handles: Vec<_> = langs
-                        .iter()
-                        .map(|&l| {
-                            let p = &p;
-                            sc.spawn(move || whisper.decode(p, l, window_s, per, deadline))
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .map(|h| {
-                            h.join().unwrap_or_else(|_| {
-                                Err(MediaError::Internal(
-                                    "speech decoder thread panicked".into(),
-                                ))
-                            })
-                        })
-                        .collect()
-                })
-            } else {
-                langs
-                    .iter()
-                    .map(|&l| whisper.decode(&p, l, window_s, threads, deadline))
-                    .collect()
-            };
+            // All languages in lockstep, sharing every weight read.
+            let results = whisper.decode_langs(&p, &langs, window_s, threads, deadline)?;
             // Where the transcript in the detected language ended (the
             // other languages are extra readings: they decide nothing).
             let mut reach = 0f32;
             for (lang, r) in langs.iter().copied().zip(results) {
-                let r = r?;
                 let primary = lang == detected;
                 if primary {
                     reach = r.covered_until();

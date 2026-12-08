@@ -76,8 +76,9 @@ use ocr::OcrEngine;
 
 /// Inspects media items. Create once (it loads the models), share behind an
 /// `Arc`; [`inspect`](Self::inspect) takes `&self` and is safe to call from
-/// many threads at once (images and documents use one CPU core per call,
-/// audio [`AudioConfig::threads`](audio::AudioConfig::threads)).
+/// many threads at once (images and scanned pages use up to
+/// [`OcrConfig::threads`] cores per call, from a process-wide budget, audio
+/// [`AudioConfig::threads`](audio::AudioConfig::threads)).
 pub struct MediaInspector {
     cfg: InspectConfig,
     /// `None`: the OCR models are missing or failed to load.
@@ -233,6 +234,7 @@ impl MediaInspector {
         let mut frames: Vec<Vec<ocr::passes::Line>> = Vec::new();
         let mut pass_stats = Vec::new();
         let mut hidden = Vec::new();
+        let mut ocr_time = std::time::Duration::ZERO;
         let prepared = image::prepare_with(
             bytes,
             declared_mime,
@@ -240,8 +242,10 @@ impl MediaInspector {
             &self.cfg.image,
             deadline,
             &mut |f| {
+                let t = Instant::now();
                 let lines =
                     ocr::passes::ocr_frame(ocr, f, &self.cfg.ocr, deadline, &mut pass_stats)?;
+                ocr_time += t.elapsed();
                 if f.index == 0 {
                     hidden = ocr::passes::hidden_text_signals(&lines, f.rgb, f.width);
                 }
@@ -269,7 +273,7 @@ impl MediaInspector {
             frames_inspected: prepared.frames_inspected,
             decode: prepared.decode,
             normalize: prepared.normalize,
-            ocr: ocr::passes::total(&pass_stats),
+            ocr: ocr_time,
             total: t0.elapsed(),
             passes: pass_stats,
         };

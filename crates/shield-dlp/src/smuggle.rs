@@ -56,6 +56,21 @@ impl Scanner for SmuggleScanner {
 
     fn scan(&mut self, buf: &str, from: usize, _final: bool) -> Scan {
         let mut hits = Vec::new();
+        // Every char that can be part of a hit (tags, invisible chars,
+        // ZWNJ / ZWJ) has one of these UTF-8 lead bytes: U+00AD (C2),
+        // U+034F (CD), U+061C (D8), U+115F / U+1160 / U+180E (E1),
+        // U+200B..U+2069 (E2), U+3164 (E3), U+FE00..U+FFA0 (EF), tags (F3).
+        let tail = &buf[from..];
+        if tail.is_ascii()
+            || !crate::util::any_byte(tail.as_bytes(), |b| {
+                matches!(b, 0xC2 | 0xCD | 0xD8 | 0xE1 | 0xE2 | 0xE3 | 0xEF | 0xF3)
+            })
+        {
+            return Scan {
+                hits,
+                open_from: None,
+            };
+        }
         let chars: Vec<(usize, char)> = buf[from..]
             .char_indices()
             .map(|(i, c)| (from + i, c))
@@ -155,4 +170,24 @@ pub fn factory(
     Some(ScanFactory::new("dlp.smuggle", holdback, move |_| {
         Some(Box::new(SmuggleScanner { tags, invisible }))
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The lead-byte gate never hides a char the classifier would flag.
+    #[test]
+    fn gate_covers_every_flagged_char() {
+        let mut buf = [0u8; 4];
+        for c in (0x80u32..=0x10FFFF).filter_map(char::from_u32) {
+            if is_tag(c) || is_strict_invisible(c) || c == '\u{200C}' || c == '\u{200D}' {
+                let lead = c.encode_utf8(&mut buf).as_bytes()[0];
+                assert!(
+                    matches!(lead, 0xC2 | 0xCD | 0xD8 | 0xE1 | 0xE2 | 0xE3 | 0xEF | 0xF3),
+                    "{c:?}"
+                );
+            }
+        }
+    }
 }

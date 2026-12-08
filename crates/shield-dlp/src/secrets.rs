@@ -13,6 +13,7 @@
 
 use std::sync::OnceLock;
 
+use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 use regex::Regex;
 use shield_config::DlpAction;
 use shield_core::{Category, Finding, InspectCtx, Method};
@@ -28,6 +29,11 @@ pub const DETECTOR: &str = "dlp.secrets";
 struct Rule {
     id: &'static str,
     re: Regex,
+    /// Literals one of which every match contains (ASCII case-insensitive),
+    /// starting `back.0..=back.1` bytes after the match start; see
+    /// [`Prefilter`].
+    lits: &'static [&'static str],
+    back: (usize, usize),
     /// Capture group holding the secret (0 = whole match).
     group: usize,
     /// Reject when followed by a word char (fixed-format tokens).
@@ -36,12 +42,212 @@ struct Rule {
 }
 
 fn rule(id: &'static str, pat: &str, group: usize, strict_end: bool, prio: u8) -> Rule {
+    let (lits, back) = rule_literals(id);
     Rule {
         id,
         re: crate::util::new_regex(pat).unwrap_or_else(|e| panic!("bad regex for {id}: {e}")),
+        lits,
+        back,
         group,
         strict_end,
         prio,
+    }
+}
+
+/// The literals of each rule's pattern (see [`Rule::lits`]): a match can
+/// only start at an occurrence of one of them (`back` bytes before it).
+/// Keep in sync with the patterns in [`rules`]; `prefilter_matches_full_scan`
+/// checks the result against running every regex.
+fn rule_literals(id: &str) -> (&'static [&'static str], (usize, usize)) {
+    const START: (usize, usize) = (0, 0);
+    match id {
+        "dlp.secret.aws_access_key" => (
+            &[
+                "AKIA", "ASIA", "AGPA", "AIDA", "AROA", "ANPA", "ANVA", "AIPA",
+            ],
+            START,
+        ),
+        "dlp.secret.aws_secret_key" => (&["aws"], START),
+        "dlp.secret.gcp_service_account" => (&["\"type\""], START),
+        "dlp.secret.gcp_api_key" => (&["AIza"], START),
+        "dlp.secret.gcp_oauth_token" => (&["ya29."], START),
+        "dlp.secret.azure_storage_key" => (&["AccountKey="], START),
+        "dlp.secret.azure_sas_signature" => (&["?sig=", "&sig="], START),
+        // `[A-Za-z0-9_~.-]{3}8Q~`: three single-byte chars before it.
+        "dlp.secret.azure_ad_client_secret" => (&["8Q~"], (3, 3)),
+        "dlp.secret.azure_api_key" => (&["ocp-apim-", "azure"], START),
+        "dlp.secret.github_token" => (
+            &["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"],
+            START,
+        ),
+        "dlp.secret.gitlab_token" => (
+            &[
+                "glpat-", "glptt-", "glrt-", "gldt-", "gloas-", "glffct-", "glsoat-", "glcbt-",
+                "glimt-", "glagent-",
+            ],
+            START,
+        ),
+        "dlp.secret.slack_token" => (
+            &[
+                "xoxa-", "xoxb-", "xoxe-", "xoxp-", "xoxr-", "xoxs-", "xapp-",
+            ],
+            START,
+        ),
+        "dlp.secret.slack_webhook" => (&["https://hooks.slack.com/services/T"], START),
+        "dlp.secret.stripe_key" => (
+            &["sk_live_", "sk_test_", "rk_live_", "rk_test_", "whsec_"],
+            START,
+        ),
+        "dlp.secret.anthropic_key" => (&["sk-ant-"], START),
+        "dlp.secret.openai_key" => (&["sk-"], START),
+        "dlp.secret.jwt" => (&["eyJ"], START),
+        "dlp.secret.putty_key" => (&["PuTTY-User-Key-File-"], START),
+        "dlp.secret.db_password" => (
+            &[
+                "postgres",
+                "mysql",
+                "mariadb",
+                "mongodb",
+                "redis",
+                "amqp",
+                "mssql",
+                "sqlserver",
+                "oracle",
+                "jdbc:",
+            ],
+            START,
+        ),
+        "dlp.secret.url_credentials" => (&["http", "ftp", "sftp", "ssh", "git"], START),
+        "dlp.secret.huggingface_token" => (&["hf_"], START),
+        "dlp.secret.npm_token" => (&["npm_"], START),
+        "dlp.secret.sendgrid_key" => (&["SG."], START),
+        // `[0-9]{8,10}:A`: 8 to 10 digits before it.
+        "dlp.secret.telegram_bot_token" => (&[":A"], (8, 10)),
+        "dlp.secret.google_oauth_client_secret" => (&["GOCSPX-"], START),
+        "dlp.secret.google_oauth_refresh_token" => (&["1//0"], START),
+        "dlp.secret.vault_token" => (&["hvs.", "hvb."], START),
+        "dlp.secret.digitalocean_token" => (&["dop_v1_", "doo_v1_", "dor_v1_"], START),
+        "dlp.secret.password_phrase" => (
+            &[
+                "password",
+                "passwd",
+                "pwd",
+                "passphrase",
+                "비밀번호",
+                "패스워드",
+            ],
+            START,
+        ),
+        "dlp.secret.generic_high_entropy" => (
+            &[
+                "secret",
+                "api",
+                "access",
+                "auth",
+                "bearer",
+                "token",
+                "password",
+                "passwd",
+                "pwd",
+                "passphrase",
+                "private",
+                "client",
+                "비밀번호",
+                "패스워드",
+                "암호",
+                "시크릿",
+                "토큰",
+            ],
+            START,
+        ),
+        _ => panic!("no literals for secret rule {id}"),
+    }
+}
+
+/// One pass over the text instead of one search per rule: the literals of
+/// every rule ([`rule_literals`]) in one ASCII-case-insensitive
+/// Aho-Corasick automaton give, per rule, every position where a match
+/// could start. A rule without such a position cannot match and is
+/// skipped; the others search from their first candidate and, after each
+/// match, resume at the next candidate instead of the next char
+/// ([`drive_candidates`]). Every match start is a candidate, so the hits are
+/// exactly those of running each regex over the whole text.
+///
+/// Case-insensitive rules (`(?i)`) use Unicode simple case folding, under
+/// which `ſ` (U+017F) matches `s` and the Kelvin sign (U+212A) matches `k`
+/// (no other non-ASCII char folds to an ASCII letter); text containing
+/// either is scanned rule by rule.
+struct Prefilter {
+    ac: AhoCorasick,
+    /// Per automaton pattern: `(rule index, back.0, back.1)`.
+    owners: Vec<Vec<(usize, usize, usize)>>,
+}
+
+fn prefilter() -> &'static Prefilter {
+    static P: OnceLock<Prefilter> = OnceLock::new();
+    P.get_or_init(|| {
+        let mut pats: Vec<String> = Vec::new();
+        let mut owners: Vec<Vec<(usize, usize, usize)>> = Vec::new();
+        for (ri, r) in rules().iter().enumerate() {
+            for lit in r.lits {
+                let key = lit.to_ascii_lowercase();
+                let i = match pats.iter().position(|p| *p == key) {
+                    Some(i) => i,
+                    None => {
+                        pats.push(key);
+                        owners.push(Vec::new());
+                        pats.len() - 1
+                    }
+                };
+                owners[i].push((ri, r.back.0, r.back.1));
+            }
+        }
+        let ac = AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .match_kind(MatchKind::Standard)
+            .kind(Some(AhoCorasickKind::DFA))
+            .build(&pats)
+            .expect("secret literals");
+        Prefilter { ac, owners }
+    })
+}
+
+/// Chars that match an ASCII letter under Unicode simple case folding.
+fn folds_to_ascii(c: char) -> bool {
+    matches!(c, '\u{17F}' | '\u{212A}')
+}
+
+/// [`drive_regex`] over the match starts in `cands` (sorted): the same
+/// matches, found without searching the text between candidates (every
+/// match starts at a candidate; the patterns have no look-behind).
+fn drive_candidates<T>(
+    re: &Regex,
+    buf: &str,
+    start: usize,
+    cands: &[usize],
+    mut accept: impl FnMut(&regex::Captures<'_>) -> Option<(usize, T)>,
+    out: &mut Vec<T>,
+) {
+    let mut pos = start;
+    let mut i = 0;
+    loop {
+        while cands.get(i).is_some_and(|&c| c < pos) {
+            i += 1;
+        }
+        let Some(&s) = cands.get(i) else {
+            break;
+        };
+        let Some(caps) = re.captures_at(buf, s) else {
+            break;
+        };
+        let ms = caps.get(0).expect("group 0").start();
+        match accept(&caps) {
+            Some((end, t)) => {
+                pos = end.max(ms + 1);
+                out.push(t);
+            }
+            None => pos = ms + buf[ms..].chars().next().map_or(1, char::len_utf8),
+        }
     }
 }
 
@@ -372,6 +578,18 @@ fn is_format_char(c: char) -> bool {
         | '\u{061C}' | '\u{E0000}'..='\u{E007F}' | '\u{FE00}'..='\u{FE0F}')
 }
 
+/// Whether `s` contains a UTF-8 lead byte of a format char or of
+/// fullwidth ASCII: U+00AD (C2), U+034F (CD), U+061C (D8), U+180E (E1),
+/// U+200B..U+2069 (E2), U+FE00..U+FEFF and U+FF01..U+FF5E (EF),
+/// U+E0000..U+E007F (F3). A byte test that rules out most non-ASCII text
+/// (Hangul is EA..ED) before the char-by-char check.
+fn may_hide(s: &str) -> bool {
+    !s.is_ascii()
+        && crate::util::any_byte(s.as_bytes(), |b| {
+            matches!(b, 0xC2 | 0xCD | 0xD8 | 0xE1 | 0xE2 | 0xEF | 0xF3)
+        })
+}
+
 /// Separators inserted inside a token (`AKIA-IOSF...`, `ghp_ab.cd...`).
 fn is_token_separator(c: char) -> bool {
     matches!(
@@ -533,7 +751,7 @@ impl SecretScanner {
         // Cheap gate: an intact prefix at a word start, or fullwidth /
         // format characters that could hide one.
         let tail = &buf[from..];
-        let hidden = !tail.is_ascii()
+        let hidden = may_hide(tail)
             && tail
                 .chars()
                 .any(|c| is_format_char(c) || ('\u{FF01}'..='\u{FF5E}').contains(&c));
@@ -697,6 +915,8 @@ fn dev_url_credential(buf: &str, whole: regex::Match<'_>, pass: regex::Match<'_>
 pub struct SecretScanner {
     action: DlpAction,
     entropy: Option<HighEntropy>,
+    /// Candidate match starts per rule, reused between scans.
+    cands: Vec<Vec<usize>>,
 }
 
 impl SecretScanner {
@@ -735,65 +955,114 @@ impl Scanner for SecretScanner {
     }
 
     fn scan(&mut self, buf: &str, from: usize, final_: bool) -> Scan {
+        self.scan_impl(buf, from, final_, true)
+    }
+}
+
+impl SecretScanner {
+    /// Candidate match starts of every rule in `buf[start..]` (see
+    /// [`Prefilter`]), or `None` when the text must be scanned rule by rule.
+    fn candidates(&mut self, buf: &str, start: usize) -> Option<Vec<Vec<usize>>> {
+        let tail = &buf[start..];
+        // `ſ` is C5 BF and the Kelvin sign E2 84 AA in UTF-8.
+        if !tail.is_ascii()
+            && crate::util::any_byte(tail.as_bytes(), |b| b == 0xC5 || b == 0xE2)
+            && tail.chars().any(folds_to_ascii)
+        {
+            return None;
+        }
+        let pf = prefilter();
+        let mut cands = std::mem::take(&mut self.cands);
+        cands.resize_with(rules().len(), Vec::new);
+        cands.iter_mut().for_each(Vec::clear);
+        for m in pf.ac.find_overlapping_iter(tail) {
+            let p = start + m.start();
+            for &(ri, lo, hi) in &pf.owners[m.pattern().as_usize()] {
+                for k in lo..=hi {
+                    match p.checked_sub(k) {
+                        Some(s) if buf.is_char_boundary(s) => cands[ri].push(s),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for c in &mut cands {
+            if c.len() > 1 {
+                c.sort_unstable();
+                c.dedup();
+            }
+        }
+        Some(cands)
+    }
+
+    /// The scan; `prefilter: false` runs every rule's regex over the whole
+    /// text (the reference the prefiltered scan is tested against).
+    fn scan_impl(&mut self, buf: &str, from: usize, final_: bool, prefilter: bool) -> Scan {
         let mut hits = Vec::new();
-        for r in rules() {
-            let start_pos = if r.group > 0 {
-                // keyword prefixes may live in the look-behind context
-                from - crate::util::look_back(buf, from, 48).len()
-            } else {
-                from
+        // keyword prefixes may live in the look-behind context
+        let lb_start = from - crate::util::look_back(buf, from, 48).len();
+        let cands = if prefilter {
+            self.candidates(buf, lb_start)
+        } else {
+            None
+        };
+        for (ri, r) in rules().iter().enumerate() {
+            let start_pos = if r.group > 0 { lb_start } else { from };
+            let rule_cands = match &cands {
+                Some(c) if c[ri].is_empty() => continue,
+                Some(c) => Some(&c[ri][..]),
+                None => None,
             };
             let mut found: Vec<Hit> = Vec::new();
-            drive_regex(
-                &r.re,
-                buf,
-                start_pos,
-                |c| {
-                    let whole = c.get(0)?;
-                    let g = c.get(r.group)?;
-                    let (s, mut e) = (g.start(), g.end());
-                    if s < from {
+            let accept = |c: &regex::Captures<'_>| {
+                let whole = c.get(0)?;
+                let g = c.get(r.group)?;
+                let (s, mut e) = (g.start(), g.end());
+                if s < from {
+                    return None;
+                }
+                if r.group == 0 && !word_start(buf, whole.start()) {
+                    return None;
+                }
+                let mut val = g.as_str();
+                let keyword_rule = r.id == "dlp.secret.generic_high_entropy"
+                    || r.id == "dlp.secret.password_phrase";
+                if keyword_rule {
+                    let kw = whole.as_str();
+                    let next = buf[g.end()..].chars().next();
+                    let trimmed = val.trim_end_matches(['.', ',', ';', ':', '!']);
+                    e -= val.len() - trimmed.len();
+                    val = trimmed;
+                    if examples::reference_value(val, next) || !generic_value_ok(val, kw) {
                         return None;
                     }
-                    if r.group == 0 && !word_start(buf, whole.start()) {
+                } else if r.id == "dlp.secret.db_password" || r.id == "dlp.secret.url_credentials" {
+                    if dev_url_credential(buf, whole, g) {
                         return None;
                     }
-                    let mut val = g.as_str();
-                    let keyword_rule = r.id == "dlp.secret.generic_high_entropy"
-                        || r.id == "dlp.secret.password_phrase";
-                    if keyword_rule {
-                        let kw = whole.as_str();
-                        let next = buf[g.end()..].chars().next();
-                        let trimmed = val.trim_end_matches(['.', ',', ';', ':', '!']);
-                        e -= val.len() - trimmed.len();
-                        val = trimmed;
-                        if examples::reference_value(val, next) || !generic_value_ok(val, kw) {
-                            return None;
-                        }
-                    } else if r.id == "dlp.secret.db_password"
-                        || r.id == "dlp.secret.url_credentials"
-                    {
-                        if dev_url_credential(buf, whole, g) {
-                            return None;
-                        }
-                    } else if r.id != "dlp.secret.gcp_service_account"
-                        && r.id != "dlp.secret.putty_key"
-                        && examples::example_credential(r.id, val)
-                    {
-                        return None;
-                    }
-                    if r.strict_end && !word_end(buf, whole.end()) {
-                        return None;
-                    }
-                    if r.id == "dlp.secret.gcp_service_account" || r.id == "dlp.secret.putty_key" {
-                        val = whole.as_str();
-                    }
-                    let h = self.hit(r.id, r.prio, s, e, whole.end(), val);
-                    Some((whole.end().max(e), h))
-                },
-                &mut found,
-            );
+                } else if r.id != "dlp.secret.gcp_service_account"
+                    && r.id != "dlp.secret.putty_key"
+                    && examples::example_credential(r.id, val)
+                {
+                    return None;
+                }
+                if r.strict_end && !word_end(buf, whole.end()) {
+                    return None;
+                }
+                if r.id == "dlp.secret.gcp_service_account" || r.id == "dlp.secret.putty_key" {
+                    val = whole.as_str();
+                }
+                let h = self.hit(r.id, r.prio, s, e, whole.end(), val);
+                Some((whole.end().max(e), h))
+            };
+            match rule_cands {
+                Some(c) => drive_candidates(&r.re, buf, start_pos, c, accept, &mut found),
+                None => drive_regex(&r.re, buf, start_pos, accept, &mut found),
+            }
             hits.extend(found);
+        }
+        if let Some(c) = cands {
+            self.cands = c;
         }
 
         self.scan_views(buf, from, &mut hits);
@@ -906,13 +1175,283 @@ pub fn factory_with(
     entropy: Option<HighEntropy>,
 ) -> ScanFactory<impl Fn(&InspectCtx) -> Option<Box<dyn Scanner>> + Send + Sync> {
     ScanFactory::new("dlp.secrets", holdback, move |_| {
-        Some(Box::new(SecretScanner { action, entropy }))
+        Some(Box::new(SecretScanner {
+            action,
+            entropy,
+            cands: Vec::new(),
+        }))
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The only non-ASCII chars that match an ASCII letter under `(?i)`
+    /// are the ones [`folds_to_ascii`] names (the prefilter's literals are
+    /// matched ASCII-case-insensitively).
+    #[test]
+    fn case_folding_to_ascii_letters() {
+        let re = Regex::new(r"(?i)^[a-z]$").unwrap();
+        let mut buf = [0u8; 4];
+        let odd: Vec<char> = (0x80u32..=0x10FFFF)
+            .filter_map(char::from_u32)
+            .filter(|c| re.is_match(c.encode_utf8(&mut buf)))
+            .collect();
+        assert_eq!(odd, ['\u{17F}', '\u{212A}']);
+        assert!(odd.iter().all(|&c| folds_to_ascii(c)));
+        // Every format / fullwidth char has one of the lead bytes.
+        for c in (0x80u32..=0x10FFFF).filter_map(char::from_u32) {
+            if is_format_char(c) || ('\u{FF01}'..='\u{FF5E}').contains(&c) {
+                assert!(may_hide(c.encode_utf8(&mut buf)), "{c:?}");
+            }
+        }
+    }
+
+    /// Secret-shaped samples per rule for [`prefilter_matches_full_scan`].
+    const TEMPLATES: &[&str] = &[
+        "AKIA#U16",
+        "ASIA#U16",
+        "aws_secret_access_key = #B40",
+        "AWS SECRET KEY: '#B40'",
+        "aws-ſecret-key=#B40",
+        "\"type\": \"service_account\"",
+        "AIza#W35",
+        "ya29.#W30",
+        "AccountKey=#S86==",
+        "?sig=#B50",
+        "&sig=#B44%3D",
+        "#C3|8Q~#C34",
+        "azure_openai_api_key: #H32",
+        "Ocp-Apim-Subscription-Key: #H32",
+        "ocp-apim-ſubſcription-\u{212A}ey=#H32",
+        "ghp_#A36",
+        "github_pat_#W40",
+        "glpat-#W20",
+        "xoxb-#W20",
+        "xapp-1-#A10-123-#H20",
+        "https://hooks.slack.com/services/T#U8/B#U8/#A24",
+        "sk_live_#A24",
+        "whsec_#A30",
+        "sk-ant-#W40",
+        "sk-proj-#W40",
+        "eyJ#W20.eyJ#W20.#W20",
+        "-----BEGIN RSA PRIVATE KEY-----\n#B40\n-----END RSA PRIVATE KEY-----",
+        "PuTTY-User-Key-File-2:",
+        "mysql://root:#A12@db.example.com",
+        "MONGODB+SRV://app:#A10@cluster0.example.net",
+        "jdbc:postgresql://u:#A9@h",
+        "https://user:#A12@example.com",
+        "git://ci:#W16@git.corp",
+        "hf_#A34",
+        "npm_#A36",
+        "SG.#W22.#W43",
+        "#D9:A#W34",
+        "GOCSPX-#W28",
+        "1//0#W40",
+        "hvs.#W30",
+        "dop_v1_#H64",
+        "password #A12!x",
+        "Passphrase\t#B20",
+        "비밀번호 #A10#D2",
+        "api_key = #A20",
+        "client_secret: \"#B30\"",
+        "token is #W24",
+        "토큰은 #A16",
+        "#B40",
+    ];
+
+    fn scanner() -> SecretScanner {
+        SecretScanner {
+            action: DlpAction::Redact,
+            entropy: Some(HighEntropy::default()),
+            cands: Vec::new(),
+        }
+    }
+
+    fn render(s: &Scan) -> String {
+        format!("{:?} {:?}", s.hits, s.open_from)
+    }
+
+    /// Randomised differential test: the prefiltered scan finds exactly the
+    /// hits of running every rule's regex over the whole text, on 50 000
+    /// strings built from rule literals (random case), secret-shaped runs,
+    /// keywords, separators, Unicode case-folding traps and other text.
+    #[test]
+    fn prefilter_matches_full_scan() {
+        let mut lits: Vec<&str> = rules()
+            .iter()
+            .flat_map(|r| r.lits.iter().copied())
+            .collect();
+        lits.extend([
+            "://",
+            "@",
+            ":",
+            "=",
+            " = ",
+            ": ",
+            "\"",
+            "'",
+            "\t",
+            "\n",
+            " ",
+            " is ",
+            "는 ",
+            "은 ",
+            "_",
+            "-",
+            ".",
+            "/",
+            "?",
+            "&",
+            "~",
+            "+",
+            "!",
+            "#",
+            "8Q~",
+            ":A",
+            "eyJ",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "-----END RSA PRIVATE KEY-----",
+            "ſ",
+            "\u{212A}",
+            "ｓｋ",
+            "\u{200B}",
+            "\u{3000}",
+            "\u{A0}",
+            "가",
+            "한국어",
+            "é",
+            "postgres://admin:S3cr3tPassw0rd@db.internal:5432/app",
+            "AKIAIOSFODNN7EXAMPLE",
+            "aws_ſecret_key",
+            "paſſword ",
+            "Ksecret",
+            "api\u{212A}ey",
+            "\"type\": \"service_account\"",
+            "https://user:hunter2@example.com",
+            "PuTTY-User-Key-File-2:",
+            "1//0",
+            "data:image/png;base64,",
+            "xoxb-",
+        ]);
+        let classes: [&[u8]; 6] = [
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+            b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+            b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-",
+            b"0123456789",
+            b"0123456789abcdef",
+            b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=%",
+        ];
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (mut a, mut b) = (scanner(), scanner());
+        let mut with_hits = 0;
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..50_000 {
+            let mut s = String::new();
+            for _ in 0..(next() % 10 + 1) {
+                let r = next();
+                match r % 5 {
+                    4 => {
+                        // a secret-shaped sample of one rule: `#Xn` is n
+                        // chars of class X, `|` separates
+                        let t = TEMPLATES[(r >> 8) as usize % TEMPLATES.len()];
+                        let mut it = t.chars().peekable();
+                        while let Some(c) = it.next() {
+                            if c == '|' {
+                                continue;
+                            }
+                            if c != '#' {
+                                s.push(c);
+                                continue;
+                            }
+                            let class: &[u8] = match it.next() {
+                                Some('U') => b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+                                Some('A') => b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+                                Some('W') => b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-",
+                                Some('B') => b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=",
+                                Some('S') => b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/",
+                                Some('C') => b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_~.-",
+                                Some('D') => b"0123456789",
+                                _ => b"0123456789abcdef",
+                            };
+                            let mut n = 0usize;
+                            while let Some(d) = it.peek().and_then(|d| d.to_digit(10)) {
+                                n = n * 10 + d as usize;
+                                it.next();
+                            }
+                            // sometimes one char shorter or longer
+                            let n = match next() % 8 {
+                                0 => n.saturating_sub(1),
+                                1 => n + 1,
+                                _ => n,
+                            };
+                            for k in 0..n {
+                                s.push(class[(next() >> (k % 9)) as usize % class.len()] as char);
+                            }
+                        }
+                    }
+                    0 | 1 => {
+                        let lit = lits[(r >> 8) as usize % lits.len()];
+                        // random ASCII case
+                        for (i, c) in lit.chars().enumerate() {
+                            if (r >> (16 + i % 40)) & 1 == 1 {
+                                s.extend(c.to_uppercase());
+                            } else {
+                                s.extend(c.to_lowercase());
+                            }
+                        }
+                    }
+                    2 => {
+                        let class = classes[(r >> 8) as usize % classes.len()];
+                        let n = [3usize, 8, 10, 16, 20, 24, 32, 34, 35, 36, 40, 64, 86]
+                            [(r >> 16) as usize % 13];
+                        for k in 0..n {
+                            s.push(class[(next() >> (k % 7)) as usize % class.len()] as char);
+                        }
+                    }
+                    _ => {
+                        let words = [
+                            "the",
+                            "token",
+                            "secret",
+                            "Password",
+                            "key",
+                            "value",
+                            "config",
+                            "비밀번호는",
+                            "x",
+                            "123",
+                        ];
+                        s.push_str(words[(r >> 8) as usize % words.len()]);
+                    }
+                }
+            }
+            let bounds: Vec<usize> = (0..=s.len()).filter(|&i| s.is_char_boundary(i)).collect();
+            let from = bounds[next() as usize % bounds.len()];
+            let final_ = next() & 1 == 1;
+            let want = a.scan_impl(&s, from, final_, false);
+            let got = b.scan_impl(&s, from, final_, true);
+            with_hits += usize::from(!want.hits.is_empty());
+            assert_eq!(render(&got), render(&want), "{s:?} from {from}");
+            seen.extend(want.hits.iter().map(|h| h.finding.rule_id.clone()));
+        }
+        assert!(with_hits > 5_000, "{with_hits}");
+        // Every rule (including the ones whose literal is not at the
+        // match start) was exercised.
+        let missing: Vec<&str> = RULE_IDS
+            .iter()
+            .copied()
+            .filter(|id| !seen.iter().any(|s| s == id))
+            .collect();
+        assert!(missing.is_empty(), "{missing:?}");
+    }
 
     /// The literal search finds exactly the match starts of the
     /// view-prefix regex.

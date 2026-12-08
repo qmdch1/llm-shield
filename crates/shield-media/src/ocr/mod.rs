@@ -15,10 +15,13 @@
 //! sizes. Running a symbolic plan is about 2.5x slower than a plan
 //! optimised for a concrete size, so concrete plans are compiled on demand
 //! (det: per padded image size; rec: per width bucket) and kept in small
-//! LRU caches. The engine is `Send + Sync`; plans run with `&self`.
+//! LRU caches. The engine is `Send + Sync`; plans run with `&self`, so the
+//! detector tiles of all passes and the recogniser runs of a pass run in
+//! parallel ([`pool`], `ocr.threads`).
 
 pub(crate) mod det;
 pub(crate) mod passes;
+pub(crate) mod pool;
 pub(crate) mod rec;
 
 use std::collections::HashMap;
@@ -108,6 +111,27 @@ impl<'a> OcrImage<'a> {
                 f32::from(self.data[i + 2]),
             ]
         }
+    }
+
+    /// The colour of the `tw` x `th` tile at (`ox`, `oy`) of the
+    /// edge-replicated image when every pixel of it has that colour.
+    fn uniform(&self, ox: usize, oy: usize, tw: usize, th: usize) -> Option<[u8; 3]> {
+        let (w, h) = (self.w as usize, self.h as usize);
+        let (x0, x1) = (ox.min(w - 1), (ox + tw - 1).min(w - 1));
+        let (y0, y1) = (oy.min(h - 1), (oy + th - 1).min(h - 1));
+        let c = self.channels;
+        let first = &self.data[(y0 * w + x0) * c..(y0 * w + x0 + 1) * c];
+        for y in y0..=y1 {
+            let row = &self.data[(y * w + x0) * c..(y * w + x1 + 1) * c];
+            if !row.chunks_exact(c).all(|p| p == first) {
+                return None;
+            }
+        }
+        Some(if c == 1 {
+            [first[0]; 3]
+        } else {
+            [first[0], first[1], first[2]]
+        })
     }
 
     /// Bilinear sample at pixel-centre coordinates, edge-clamped.
@@ -219,6 +243,31 @@ fn load_model(
     build().map_err(tract_err(what))
 }
 
+/// Detector coverage of one image ([`OcrEngine::det_layout`]).
+#[derive(Debug, Clone)]
+pub(crate) struct DetLayout {
+    pub w: usize,
+    pub h: usize,
+    /// Padded size (multiples of 32); the probability map is `pw` x `ph`.
+    pub pw: usize,
+    pub ph: usize,
+    pub tiles: Vec<DetTile>,
+}
+
+/// One detector tile: origin and size in the padded image, and the part
+/// of it that is kept (`x0..x1`, `y0..y1`, between the seams).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DetTile {
+    pub ox: usize,
+    pub oy: usize,
+    pub tw: usize,
+    pub th: usize,
+    pub x0: usize,
+    pub x1: usize,
+    pub y0: usize,
+    pub y1: usize,
+}
+
 /// Recognised line.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Recognized {
@@ -226,15 +275,33 @@ pub(crate) struct Recognized {
     pub confidence: f32,
 }
 
+/// One text-line recogniser (model plans and its dictionary).
+struct Recognizer {
+    plans: PlanCache,
+    dict: Vec<String>,
+    /// Output classes: blank + dictionary + space.
+    classes: usize,
+}
+
 pub(crate) struct OcrEngine {
     det: PlanCache,
-    rec: PlanCache,
-    dict: Vec<String>,
-    classes: usize,
+    /// One per script group of `ocr.languages`
+    /// ([`crate::models::recognizer_languages`]); every line is read by
+    /// each and the most confident reading is kept.
+    recs: Vec<Recognizer>,
     params: DetParams,
     min_confidence: f32,
     det_tile: usize,
+    /// Uniform tiles already run through the detector, by (size, colour):
+    /// whether every output probability stayed at or below the threshold.
+    uniform: Mutex<Vec<(UniformKey, bool)>>,
 }
+
+/// Tile width, height and colour.
+type UniformKey = (usize, usize, [u8; 3]);
+
+/// Most uniform tile results remembered.
+const UNIFORM_CACHE: usize = 64;
 
 impl OcrEngine {
     pub fn new(models: &LoadedModels, cfg: &OcrConfig) -> Result<Self, MediaError> {
@@ -246,12 +313,27 @@ impl OcrEngine {
             let shape = [1.to_dim(), 3.to_dim(), h.to_dim() * 32, w.to_dim() * 32];
             Ok((f32::fact(shape).into(), vec![h, w]))
         })?;
-        let (rec_model, rec_syms) = load_model(&models.recognizer, "text recognizer", |s| {
-            let w = s.sym("w");
-            s.add_assertion("w>=1")?;
-            let shape = [1.to_dim(), 3.to_dim(), REC_H.to_dim(), w.to_dim()];
-            Ok((f32::fact(shape).into(), vec![w]))
-        })?;
+        let mut recs = Vec::with_capacity(models.recognizers.len());
+        for r in &models.recognizers {
+            let (rec_model, rec_syms) = load_model(&r.model, "text recognizer", |s| {
+                let w = s.sym("w");
+                s.add_assertion("w>=1")?;
+                let shape = [1.to_dim(), 3.to_dim(), REC_H.to_dim(), w.to_dim()];
+                Ok((f32::fact(shape).into(), vec![w]))
+            })?;
+            recs.push(Recognizer {
+                plans: PlanCache {
+                    what: "text recognizer",
+                    model: rec_model,
+                    symbols: rec_syms,
+                    entries: Mutex::new(Vec::new()),
+                    capacity: REC_PLANS,
+                    clock: AtomicU64::new(0),
+                },
+                dict: r.dictionary.clone(),
+                classes: r.dictionary.len() + 2,
+            });
+        }
         let engine = Self {
             det: PlanCache {
                 what: "text detector",
@@ -261,16 +343,7 @@ impl OcrEngine {
                 capacity: DET_PLANS,
                 clock: AtomicU64::new(0),
             },
-            rec: PlanCache {
-                what: "text recognizer",
-                model: rec_model,
-                symbols: rec_syms,
-                entries: Mutex::new(Vec::new()),
-                capacity: REC_PLANS,
-                clock: AtomicU64::new(0),
-            },
-            dict: models.dictionary.clone(),
-            classes: models.dictionary.len() + 2,
+            recs,
             params: DetParams {
                 thresh: cfg.det_threshold,
                 box_thresh: cfg.det_box_threshold,
@@ -280,21 +353,35 @@ impl OcrEngine {
             },
             min_confidence: cfg.min_confidence,
             det_tile: (cfg.det_max_tile as usize / 32 * 32).max(256),
+            uniform: Mutex::new(Vec::new()),
         };
-        // The dictionary must match the model's output classes (blank +
-        // dictionary + space): a mismatch would decode garbage silently.
-        let probe = engine.run_rec(&LineCrop {
-            width: 96,
-            data: vec![0.0; 3 * REC_H * 96],
-        })?;
-        if probe.1 != engine.classes {
+        if engine.recs.is_empty() {
             return Err(MediaError::ModelsMissing {
                 dir: Default::default(),
-                problems: vec![format!(
-                    "recognizer has {} classes but the dictionary implies {}",
-                    probe.1, engine.classes
-                )],
+                problems: vec!["no text recognizer for the configured languages".into()],
             });
+        }
+        // Each dictionary must match its model's output classes (blank +
+        // dictionary + space): a mismatch would decode garbage silently.
+        for (ri, rec) in engine.recs.iter().enumerate() {
+            let probe = engine.run_rec(
+                ri,
+                &LineCrop {
+                    width: 96,
+                    data: vec![0.0; 3 * REC_H * 96],
+                },
+            )?;
+            if probe.1 != rec.classes {
+                return Err(MediaError::ModelsMissing {
+                    dir: Default::default(),
+                    problems: vec![format!(
+                        "recognizer {} has {} classes but its dictionary implies {}",
+                        models.recognizers[ri].language.name(),
+                        probe.1,
+                        rec.classes
+                    )],
+                });
+            }
         }
         Ok(engine)
     }
@@ -302,30 +389,26 @@ impl OcrEngine {
     /// Compiles the recogniser plans for every width bucket (otherwise
     /// compiled on first use, ~50 ms each).
     pub fn warm_up(&self) -> Result<(), MediaError> {
-        for &b in REC_BUCKETS {
-            self.rec.get(&[b as i64])?;
+        for rec in &self.recs {
+            for &b in REC_BUCKETS {
+                rec.plans.get(&[b as i64])?;
+            }
         }
         Ok(())
     }
 
-    /// Text boxes in `img` (coordinates of `img`).
-    pub fn detect(
-        &self,
-        img: &OcrImage<'_>,
-        deadline: Deadline,
-    ) -> Result<Vec<TextBox>, MediaError> {
-        deadline.check("ocr:det")?;
-        let (w, h) = (img.w as usize, img.h as usize);
-        // Pad (edge replicate) to a multiple of 32, at least 64.
+    /// How the detector covers a `w` x `h` image: the image is padded
+    /// (edge replicate) to a multiple of 32 (at least 64) and cut into
+    /// overlapping tiles of at most `ocr.det_max_tile` pixels per side.
+    pub fn det_layout(&self, w: u32, h: u32) -> DetLayout {
+        let (w, h) = (w as usize, h as usize);
         let pw = w.div_ceil(32).max(2) * 32;
         let ph = h.div_ceil(32).max(2) * 32;
-        let mut prob = vec![0f32; ph * pw];
         let xs = tiles(pw, self.det_tile);
         let ys = tiles(ph, self.det_tile);
+        let mut out = Vec::with_capacity(xs.len() * ys.len());
         for (yi, &(oy, th)) in ys.iter().enumerate() {
             for (xi, &(ox, tw)) in xs.iter().enumerate() {
-                deadline.check("ocr:det")?;
-                let tile = self.detect_tile(img, ox, oy, tw, th)?;
                 // Keep each tile's centre: seams fall in the middle of the
                 // overlaps, where both tiles have context.
                 let x0 = if xi == 0 {
@@ -348,14 +431,74 @@ impl OcrEngine {
                 } else {
                     seam((oy, th), ys[yi + 1])
                 };
-                for y in y0..y1 {
-                    let src = (y - oy) * tw;
-                    prob[y * pw + x0..y * pw + x1]
-                        .copy_from_slice(&tile[src + x0 - ox..src + x1 - ox]);
-                }
+                out.push(DetTile {
+                    ox,
+                    oy,
+                    tw,
+                    th,
+                    x0,
+                    x1,
+                    y0,
+                    y1,
+                });
             }
         }
-        Ok(det::boxes_from_prob(&prob, pw, w, h, &self.params))
+        DetLayout {
+            w,
+            h,
+            pw,
+            tiles: out,
+            ph,
+        }
+    }
+
+    /// Text boxes from the stitched probability map of `layout`
+    /// (coordinates of the image).
+    pub fn boxes(&self, layout: &DetLayout, prob: &[f32]) -> Vec<TextBox> {
+        det::boxes_from_prob(prob, layout.pw, layout.w, layout.h, &self.params)
+    }
+
+    /// Runs the detector on tile `t` of `img` and copies the kept part of
+    /// the probabilities into `prob` (the stitched map, `layout.pw` wide).
+    pub fn detect_tile_into(
+        &self,
+        img: &OcrImage<'_>,
+        layout: &DetLayout,
+        t: &DetTile,
+        prob: &Mutex<Vec<f32>>,
+    ) -> Result<(), MediaError> {
+        // A tile of one colour gives the same output every time; once that
+        // output is known to stay at or below the threshold (it carries no
+        // text pixel, and pixels at or below the threshold are ignored by
+        // the post-processing, like the zeros `prob` holds), the run is
+        // skipped. Typical: flat backgrounds, and the local-contrast image
+        // of textured photos (all white).
+        let key = img.uniform(t.ox, t.oy, t.tw, t.th).map(|c| (t.tw, t.th, c));
+        if let Some(k) = key {
+            let known = self.uniform.lock().unwrap_or_else(|p| p.into_inner());
+            if known.iter().any(|(kk, empty)| *kk == k && *empty) {
+                return Ok(());
+            }
+        }
+        let tile = self.detect_tile(img, t.ox, t.oy, t.tw, t.th)?;
+        if let Some(k) = key {
+            let empty = tile.iter().all(|&v| v <= self.params.thresh);
+            let mut known = self.uniform.lock().unwrap_or_else(|p| p.into_inner());
+            if !known.iter().any(|(kk, _)| *kk == k) {
+                if known.len() >= UNIFORM_CACHE {
+                    known.remove(0);
+                }
+                known.push((k, empty));
+            }
+        }
+        let pw = layout.pw;
+        let mut prob = prob.lock().unwrap_or_else(|p| p.into_inner());
+        for y in t.y0..t.y1 {
+            let src = (y - t.oy) * t.tw;
+            prob[y * pw + t.x0..y * pw + t.x1]
+                .copy_from_slice(&tile[src + t.x0 - t.ox..src + t.x1 - t.ox]);
+        }
+        Ok(())
     }
 
     /// Detector probabilities for the `tw` x `th` tile at (`ox`, `oy`) of
@@ -408,13 +551,13 @@ impl OcrEngine {
 
     /// Runs the recogniser on one crop (padded to its bucket). Returns the
     /// probabilities, class count and valid time steps.
-    fn run_rec(&self, crop: &LineCrop) -> Result<(Vec<f32>, usize, usize), MediaError> {
+    fn run_rec(&self, ri: usize, crop: &LineCrop) -> Result<(Vec<f32>, usize, usize), MediaError> {
         let bucket = REC_BUCKETS
             .iter()
             .copied()
             .find(|&b| b >= crop.width)
             .unwrap_or(REC_MAX_W);
-        let plan = self.rec.get(&[bucket as i64])?;
+        let plan = self.recs[ri].plans.get(&[bucket as i64])?;
         let mut input = vec![0f32; 3 * REC_H * bucket];
         for c in 0..3 {
             for y in 0..REC_H {
@@ -446,23 +589,47 @@ impl OcrEngine {
         Ok((probs, classes, valid))
     }
 
+    /// Reads `crop` with every recogniser and keeps the most confident
+    /// reading (the first recogniser wins ties).
     fn rec_crop(&self, crop: LineCrop, deadline: Deadline) -> Result<Recognized, MediaError> {
+        let segs = rec::split_long(crop, REC_MAX_W);
+        let mut best: Option<Recognized> = None;
+        for ri in 0..self.recs.len() {
+            let r = self.rec_segments(ri, &segs, deadline)?;
+            if best.as_ref().is_none_or(|b| r.confidence > b.confidence) {
+                best = Some(r);
+            }
+        }
+        Ok(best.unwrap_or(Recognized {
+            text: String::new(),
+            confidence: 0.0,
+        }))
+    }
+
+    /// Reads the segments of one line with recogniser `ri`.
+    fn rec_segments(
+        &self,
+        ri: usize,
+        segs: &[(LineCrop, bool)],
+        deadline: Deadline,
+    ) -> Result<Recognized, MediaError> {
+        let rec = &self.recs[ri];
         let mut text = String::new();
         let mut conf_sum = 0f32;
         let mut chars = 0usize;
-        for (seg, space) in rec::split_long(crop, REC_MAX_W) {
+        for (seg, space) in segs {
             deadline.check("ocr:rec")?;
-            let (probs, classes, valid) = self.run_rec(&seg)?;
-            if classes != self.classes {
+            let (probs, classes, valid) = self.run_rec(ri, seg)?;
+            if classes != rec.classes {
                 return Err(MediaError::Internal(
                     "recognizer class count changed".into(),
                 ));
             }
-            let (t, c) = rec::ctc_decode(&probs, valid, classes, &self.dict);
+            let (t, c) = rec::ctc_decode(&probs, valid, classes, &rec.dict);
             if t.is_empty() {
                 continue;
             }
-            if space && !text.is_empty() {
+            if *space && !text.is_empty() {
                 text.push(' ');
             }
             let n = t.chars().count();
@@ -526,6 +693,24 @@ impl OcrEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uniform_tiles() {
+        let mut px = vec![200u8; 100 * 60];
+        let img = OcrImage::gray(&px, 100, 60);
+        // Tiles reaching past the image use the replicated edge.
+        assert_eq!(img.uniform(0, 0, 128, 64), Some([200; 3]));
+        assert_eq!(img.uniform(64, 32, 64, 64), Some([200; 3]));
+        px[59 * 100 + 99] = 201;
+        let img = OcrImage::gray(&px, 100, 60);
+        assert_eq!(img.uniform(0, 0, 64, 32), Some([200; 3]));
+        assert_eq!(img.uniform(64, 32, 64, 64), None);
+        let rgb: Vec<u8> = (0..40 * 40).flat_map(|_| [1u8, 2, 3]).collect();
+        assert_eq!(
+            OcrImage::rgb(&rgb, 40, 40).uniform(0, 0, 64, 64),
+            Some([1, 2, 3])
+        );
+    }
 
     #[test]
     fn tiles_cover_with_overlap() {

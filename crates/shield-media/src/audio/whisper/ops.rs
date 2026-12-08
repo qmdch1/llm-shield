@@ -13,11 +13,15 @@
 use ndarray::linalg::general_mat_mul;
 use ndarray::{ArrayView2, ArrayViewMut2};
 
-/// Rows below which a product is computed row by row.
-const GEMV_ROWS: usize = 4;
+/// Rows up to which a product is computed row by row.
+pub(crate) const GEMV_ROWS: usize = 4;
 
 /// Dot product with 16 independent accumulators (vectorised by LLVM).
-#[inline]
+///
+/// Never inlined: inlined into the loops of its callers (rows of a
+/// matrix-vector product, keys of an attention) LLVM vectorises it about
+/// three times slower than this standalone body (measured on aarch64).
+#[inline(never)]
 pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     let (a, b) = (&a[..n], &b[..n]);
@@ -49,7 +53,7 @@ pub(crate) fn axpy(y: &mut [f32], a: f32, x: &[f32]) {
 }
 
 /// `y[o] = dot(w[o], x)` for a row-major `w` of `y.len()` rows.
-fn gemv_rows(w: &[f32], inp: usize, x: &[f32], y: &mut [f32]) {
+pub(crate) fn gemv_rows(w: &[f32], inp: usize, x: &[f32], y: &mut [f32]) {
     for (yo, row) in y.iter_mut().zip(w.chunks_exact(inp)) {
         *yo = dot(row, x);
     }
@@ -172,6 +176,26 @@ pub(crate) fn gelu(x: &mut [f32]) {
     for v in x.iter_mut() {
         *v = 0.5 * *v * (1.0 + erf(*v * FRAC_1_SQRT_2));
     }
+}
+
+/// Applies `f` to `rows`-aligned chunks of `x` on up to `threads` scoped
+/// threads (for element- or row-wise steps of the encoder, which would
+/// otherwise run on one core between the parallel matrix products).
+/// `width` is the row length; chunks never split a row.
+pub(crate) fn par_rows(x: &mut [f32], width: usize, threads: usize, f: impl Fn(&mut [f32]) + Sync) {
+    let rows = x.len() / width.max(1);
+    let threads = threads.clamp(1, rows.div_ceil(64).max(1));
+    if threads == 1 {
+        f(x);
+        return;
+    }
+    let per = rows.div_ceil(threads) * width;
+    std::thread::scope(|s| {
+        for c in x.chunks_mut(per) {
+            let f = &f;
+            s.spawn(move || f(c));
+        }
+    });
 }
 
 /// Softmax of `x` in place.
@@ -305,6 +329,68 @@ pub(crate) fn attention_rows(
             for (j, &p) in scores[..n].iter().enumerate() {
                 axpy(oh, p, &v[j * d + h * hd..j * d + (h + 1) * hd]);
             }
+        }
+    }
+}
+
+/// Full attention of every query row of `q` (`d` wide) over all `s` rows
+/// of `k` / `v`, for the heads in `hs` only: `out` holds, per query row,
+/// the outputs of those heads side by side (`hs.len() * d / heads`
+/// values). Each output is computed exactly as [`attention_rows`] (with
+/// `causal_base = None`) computes it; the key and value rows are read
+/// once for all query rows instead of once per row.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attention_heads(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    s: usize,
+    d: usize,
+    heads: usize,
+    hs: std::ops::Range<usize>,
+    out: &mut [f32],
+) {
+    let hd = d / heads;
+    let scale = (hd as f32).powf(-0.5);
+    let rows = q.len() / d;
+    let width = hs.len() * hd;
+    // Key / value rows in blocks that stay in cache while every query row
+    // uses them.
+    const BLOCK: usize = 64;
+    let mut scores = vec![0f32; rows * s];
+    for (hi, h) in hs.enumerate() {
+        let cols = h * hd..(h + 1) * hd;
+        let mut j0 = 0;
+        while j0 < s {
+            let j1 = (j0 + BLOCK).min(s);
+            for i in 0..rows {
+                let qh = &q[i * d + cols.start..i * d + cols.end];
+                for (j, sc) in scores[i * s + j0..i * s + j1].iter_mut().enumerate() {
+                    let jj = j0 + j;
+                    *sc = dot(qh, &k[jj * d + cols.start..jj * d + cols.end]) * scale;
+                }
+            }
+            j0 = j1;
+        }
+        for row in scores.chunks_exact_mut(s) {
+            softmax(row);
+        }
+        for i in 0..rows {
+            out[i * width + hi * hd..i * width + (hi + 1) * hd]
+                .iter_mut()
+                .for_each(|x| *x = 0.0);
+        }
+        let mut j0 = 0;
+        while j0 < s {
+            let j1 = (j0 + BLOCK).min(s);
+            for i in 0..rows {
+                let oh = &mut out[i * width + hi * hd..i * width + (hi + 1) * hd];
+                for (j, &p) in scores[i * s + j0..i * s + j1].iter().enumerate() {
+                    let jj = j0 + j;
+                    axpy(oh, p, &v[jj * d + cols.start..jj * d + cols.end]);
+                }
+            }
+            j0 = j1;
         }
     }
 }

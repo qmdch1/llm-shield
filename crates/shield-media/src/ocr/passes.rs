@@ -1,8 +1,9 @@
 //! OCR passes over one frame and the merge of their results.
 
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::{OcrEngine, OcrImage};
+use super::{pool, DetLayout, OcrEngine, OcrImage};
 use crate::config::{Background, OcrConfig};
 use crate::deadline::Deadline;
 use crate::image::{enhance, FrameView};
@@ -64,8 +65,63 @@ fn passes_for(f: &FrameView<'_>, cfg: &OcrConfig) -> Vec<OcrPass> {
     v
 }
 
+/// The pixels of `pass` for frame `f` (and their scale relative to `f`):
+/// borrowed from the frame, or built on first use (`equalized` is shared
+/// by the contrast and inverted passes, `built` belongs to the pass).
+fn pass_image<'b>(
+    pass: OcrPass,
+    f: &'b FrameView<'_>,
+    equalized: &'b OnceLock<Vec<u8>>,
+    built: &'b OnceLock<Option<Vec<u8>>>,
+    deadline: Deadline,
+) -> Result<(OcrImage<'b>, f32), MediaError> {
+    let (w, h) = (f.width, f.height);
+    let eq = || equalized.get_or_init(|| enhance::equalize(f.rgb));
+    let made = |make: &dyn Fn() -> Option<Vec<u8>>| -> Result<&'b [u8], MediaError> {
+        built
+            .get_or_init(make)
+            .as_deref()
+            .ok_or(MediaError::DeadlineExceeded {
+                stage: "ocr:enhance",
+            })
+    };
+    Ok(match pass {
+        OcrPass::Base => (OcrImage::rgb(f.rgb, w, h), 1.0),
+        OcrPass::Contrast => (OcrImage::gray(eq(), w, h), 1.0),
+        OcrPass::Inverted => (
+            OcrImage::gray(made(&|| Some(enhance::invert(eq())))?, w, h),
+            1.0,
+        ),
+        OcrPass::LocalContrast => (
+            OcrImage::gray(
+                made(&|| enhance::local_contrast(f.rgb, w, h, LCN_RADIUS, deadline).ok())?,
+                w,
+                h,
+            ),
+            1.0,
+        ),
+        OcrPass::SmallText => (
+            OcrImage::rgb(
+                made(&|| Some(enhance::upscale2x(f.rgb, w, h)))?,
+                w * 2,
+                h * 2,
+            ),
+            2.0,
+        ),
+        OcrPass::AltBackground => (OcrImage::rgb(f.alt.unwrap_or(f.rgb), w, h), 1.0),
+        OcrPass::AlphaIgnored => (OcrImage::rgb(f.raw.unwrap_or(f.rgb), w, h), 1.0),
+    })
+}
+
 /// Runs every pass on `f` and merges the lines (duplicates across passes
 /// are folded into one line).
+///
+/// The detector runs of all passes (one per tile) are independent and run
+/// first, on up to `ocr.threads` threads ([`pool`](super::pool)). The
+/// passes are then recognised in order: which boxes of a pass need the
+/// recogniser depends on what the earlier passes read, while the boxes of
+/// one pass are recognised in parallel and merged in order. The result is
+/// the same for any thread count.
 pub(crate) fn ocr_frame(
     engine: &OcrEngine,
     f: &FrameView<'_>,
@@ -74,53 +130,66 @@ pub(crate) fn ocr_frame(
     stats: &mut Vec<PassStat>,
 ) -> Result<Vec<Line>, MediaError> {
     let (w, h) = (f.width, f.height);
+    let threads = cfg.threads.max(1);
+    let passes = passes_for(f, cfg);
+    deadline.check("ocr")?;
+    let equalized: OnceLock<Vec<u8>> = OnceLock::new();
+    let built: Vec<OnceLock<Option<Vec<u8>>>> = passes.iter().map(|_| OnceLock::new()).collect();
+    let layouts: Vec<DetLayout> = passes
+        .iter()
+        .map(|&p| {
+            let s = if p == OcrPass::SmallText { 2 } else { 1 };
+            engine.det_layout(w * s, h * s)
+        })
+        .collect();
+    let probs: Vec<Mutex<Vec<f32>>> = layouts
+        .iter()
+        .map(|l| Mutex::new(vec![0f32; l.pw * l.ph]))
+        .collect();
+    // Detector jobs, largest tiles first (they bound the wall time).
+    let mut jobs: Vec<(usize, usize)> = layouts
+        .iter()
+        .enumerate()
+        .flat_map(|(pi, l)| (0..l.tiles.len()).map(move |ti| (pi, ti)))
+        .collect();
+    jobs.sort_by_key(|&(pi, ti)| {
+        let t = &layouts[pi].tiles[ti];
+        std::cmp::Reverse(t.tw * t.th)
+    });
+    let times = pool::run(threads, jobs.len(), |j| {
+        let (pi, ti) = jobs[j];
+        deadline.check("ocr:det")?;
+        let t0 = Instant::now();
+        let (img, _) = pass_image(passes[pi], f, &equalized, &built[pi], deadline)?;
+        engine.detect_tile_into(&img, &layouts[pi], &layouts[pi].tiles[ti], &probs[pi])?;
+        Ok(t0.elapsed())
+    })?;
+    let mut det_time = vec![Duration::ZERO; passes.len()];
+    for (&(pi, _), t) in jobs.iter().zip(times) {
+        det_time[pi] += t;
+    }
+    let all_boxes = pool::run(threads, passes.len(), |pi| {
+        let t0 = Instant::now();
+        let prob = probs[pi].lock().unwrap_or_else(|p| p.into_inner());
+        Ok((engine.boxes(&layouts[pi], &prob), t0.elapsed()))
+    })?;
+    drop(probs);
+
+    let base = OcrImage::rgb(f.rgb, w, h);
     let mut lines: Vec<Line> = Vec::new();
     // Every box recognised so far (any pass) with its confidence: the
     // skip rule needs positions, and `lines` folds repeated text at
     // different positions into one line.
     let mut read_boxes: Vec<([u32; 4], f32)> = Vec::new();
-    let mut equalized: Option<Vec<u8>> = None;
-    for pass in passes_for(f, cfg) {
+    for (pi, (mut boxes, post)) in all_boxes.into_iter().enumerate() {
+        let pass = passes[pi];
         deadline.check("ocr")?;
-        let t0 = Instant::now();
-        let buf: Vec<u8>;
-        let (img, scale) = match pass {
-            OcrPass::Base => (OcrImage::rgb(f.rgb, w, h), 1.0),
-            OcrPass::Contrast => {
-                let e = equalized.get_or_insert_with(|| enhance::equalize(f.rgb));
-                (OcrImage::gray(e, w, h), 1.0)
-            }
-            OcrPass::Inverted => {
-                let e = equalized.get_or_insert_with(|| enhance::equalize(f.rgb));
-                buf = enhance::invert(e);
-                (OcrImage::gray(&buf, w, h), 1.0)
-            }
-            OcrPass::LocalContrast => {
-                buf = enhance::local_contrast(f.rgb, w, h, LCN_RADIUS, deadline)?;
-                (OcrImage::gray(&buf, w, h), 1.0)
-            }
-            OcrPass::SmallText => {
-                buf = enhance::upscale2x(f.rgb, w, h);
-                (OcrImage::rgb(&buf, w * 2, h * 2), 2.0)
-            }
-            OcrPass::AltBackground => match f.alt {
-                Some(a) => (OcrImage::rgb(a, w, h), 1.0),
-                None => continue,
-            },
-            OcrPass::AlphaIgnored => match f.raw {
-                Some(r) => (OcrImage::rgb(r, w, h), 1.0),
-                None => continue,
-            },
-        };
+        let (img, scale) = pass_image(pass, f, &equalized, &built[pi], deadline)?;
         let background = if pass == OcrPass::AltBackground {
             f.background.other()
         } else {
             f.background
         };
-        let base = OcrImage::rgb(f.rgb, w, h);
-        let td = Instant::now();
-        let mut boxes = engine.detect(&img, deadline)?;
-        let det_time = td.elapsed();
         boxes.sort_by(|a, b| {
             let (ay, by) = (a.quad[0][1], b.quad[0][1]);
             ay.total_cmp(&by)
@@ -152,11 +221,12 @@ pub(crate) fn ocr_frame(
             ));
         }
         let tr = Instant::now();
-        let (mut recognized, mut kept) = (0usize, 0usize);
-        for (b, bbox) in todo {
-            recognized += 1;
-            let r = engine.recognize(&img, &b, deadline)?;
-            read_boxes.push((bbox, r.confidence));
+        let read = pool::run(threads, todo.len(), |k| {
+            engine.recognize(&img, &todo[k].0, deadline)
+        })?;
+        let mut kept = 0usize;
+        for ((_, bbox), r) in todo.iter().zip(read) {
+            read_boxes.push((*bbox, r.confidence));
             // Enhanced images produce more spurious boxes: a slightly
             // higher bar keeps their noise out (real hidden text reads
             // well once revealed).
@@ -177,22 +247,23 @@ pub(crate) fn ocr_frame(
                     first_pass: pass,
                     in_base: pass == OcrPass::Base,
                     background,
-                    bbox,
+                    bbox: *bbox,
                     norm: text::normalize(&r.text),
                     text: r.text,
                     confidence: r.confidence,
                 },
             );
         }
+        let rec = tr.elapsed();
         stats.push(PassStat {
             pass,
             frame: f.index,
             boxes: n_boxes,
-            recognized,
+            recognized: todo.len(),
             lines: kept,
-            det: det_time,
-            rec: tr.elapsed(),
-            elapsed: t0.elapsed(),
+            det: det_time[pi],
+            rec,
+            elapsed: det_time[pi] + post + rec,
         });
     }
     Ok(lines)
@@ -416,9 +487,4 @@ fn reading_order(lines: &mut [Line]) {
             }
         }
     }
-}
-
-/// Total of the pass timings.
-pub(crate) fn total(stats: &[PassStat]) -> Duration {
-    stats.iter().map(|s| s.elapsed).sum()
 }
