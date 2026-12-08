@@ -1,6 +1,8 @@
 //! Shared helpers: model discovery, fixtures, image builders.
 #![allow(dead_code)]
 
+pub mod docs;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
