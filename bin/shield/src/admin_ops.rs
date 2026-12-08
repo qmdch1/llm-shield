@@ -1,0 +1,1830 @@
+//! Operator commands on the running Shield's admin API: `shield blocks`,
+//! `shield why`, `shield unblock`, `shield block`, `shield events`.
+//!
+//! They make the same requests an operator would make with curl, so they
+//! also work inside the container (`docker compose exec shield shield
+//! blocks`), where the admin port is not published and there is no curl.
+//!
+//! - Address: `--url`, else `listen.admin` from the config (an unspecified
+//!   bind address becomes loopback), `https` when `admin.tls` is enabled.
+//!   The Host header is that IP literal, which the admin API always
+//!   accepts (D106).
+//! - Token: `SHIELD_ADMIN_TOKEN`, else `secrets/admin-token` next to the
+//!   config (written by `shield init` / `shield start`). Never a flag (it
+//!   would show in `ps` and shell history) and never printed.
+//! - TLS: the server must present the configured `admin.tls.cert` (pinned;
+//!   its handshake signature proves the key), or a certificate that chains
+//!   to `--ca`; `--insecure` skips the check. `--client-cert` /
+//!   `--client-key` present a client certificate (mTLS).
+//!
+//! The first failing request ends the command: a wrong token is sent once,
+//! not once per request (the admin API locks a client address out after
+//! repeated failures).
+
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context};
+use reqwest::Method;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::ResolvesClientCert;
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
+use serde_json::{json, Value};
+use shield_config::Config;
+use shield_core::datetime::{self, SignedDuration, UtcDateTime};
+use shield_core::{Principal, Severity};
+use url::Url;
+
+/// Env var holding the admin token (also read by the server).
+pub const TOKEN_ENV: &str = "SHIELD_ADMIN_TOKEN";
+/// Free-text limit of the admin API for notes and reasons.
+const MAX_NOTE: usize = 500;
+/// Largest page the admin API returns.
+const PAGE: u32 = 500;
+/// Most events `shield events` / `shield why` fetch.
+const MAX_EVENTS: u32 = 10_000;
+/// Pages `why --request-id` scans for the request (newest first).
+const SCAN_PAGES: usize = 20;
+/// Longest reason shown in a table cell.
+const REASON_WIDTH: usize = 60;
+
+// ------------------------------------------------------------------ CLI types
+
+/// How to reach the admin API (shared by every operator command).
+#[derive(Debug, Clone, clap::Args)]
+#[command(next_help_heading = "Connection")]
+pub struct Conn {
+    /// Config file (default: $SHIELD_CONFIG, /etc/shield/shield.yaml, ./shield.yaml).
+    /// The admin address, TLS settings and token location come from it.
+    #[arg(short, long)]
+    pub config: Option<PathBuf>,
+    /// Admin API base URL (default: `listen.admin` from the config).
+    #[arg(long, value_name = "URL")]
+    pub url: Option<String>,
+    /// Client certificate (PEM) for an admin listener that requires mTLS
+    /// (`admin.tls.client_ca`); with --client-key.
+    #[arg(long, value_name = "PEM", requires = "client_key")]
+    pub client_cert: Option<PathBuf>,
+    /// Private key (PEM) of --client-cert.
+    #[arg(long, value_name = "PEM", requires = "client_cert")]
+    pub client_key: Option<PathBuf>,
+    /// Verify the admin certificate against this CA bundle (PEM) instead
+    /// of requiring the configured `admin.tls.cert`.
+    #[arg(long, value_name = "PEM")]
+    pub ca: Option<PathBuf>,
+    /// Do not verify the admin listener's TLS certificate.
+    #[arg(long, conflicts_with = "ca")]
+    pub insecure: bool,
+    /// Request timeout in seconds.
+    #[arg(long, value_name = "SECS", default_value_t = 10)]
+    pub timeout: u64,
+}
+
+#[derive(Debug, clap::Args)]
+#[command(after_help = "Token: $SHIELD_ADMIN_TOKEN, else secrets/admin-token next to the config.")]
+pub struct BlocksArgs {
+    /// Print the admin API's JSON instead of a table.
+    #[arg(long)]
+    pub json: bool,
+    #[command(flatten)]
+    pub conn: Conn,
+}
+
+#[derive(Debug, clap::Args)]
+#[command(
+    group(clap::ArgGroup::new("who").required(true).args(["target", "request_id"])),
+    after_help = "Examples:\n  shield why 203.0.113.7\n  shield why key:team-a --since 24h\n  \
+                  shield why --request-id 0193a5c2-7d1e-7b3a-9c4f-2e8d1a6b5c40"
+)]
+pub struct WhyArgs {
+    /// `ip:<addr>`, `key:<id>`, `user:<id>` or a bare IP address.
+    pub target: Option<String>,
+    /// Look a request up by its id (the `x-request-id` response header the
+    /// client received, or `req_<hex>` from an alert).
+    #[arg(long, value_name = "ID")]
+    pub request_id: Option<String>,
+    /// Only events newer than this (e.g. 30m, 24h, 7d).
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+    pub since: Option<u64>,
+    /// Number of events to show.
+    #[arg(long, value_name = "N", default_value_t = 20)]
+    pub limit: u32,
+    /// Print the admin API's JSON instead of a table.
+    #[arg(long)]
+    pub json: bool,
+    #[command(flatten)]
+    pub conn: Conn,
+}
+
+#[derive(Debug, clap::Args)]
+#[command(
+    after_help = "Releases every active block of the target (for an IP also its unauthenticated and \
+                  key-from-IP blocks) and resets its strikes, escalation level and risk score. The \
+                  note is written to the admin audit log.\n\nExample:\n  shield unblock \
+                  203.0.113.7 --note \"pentest finished\""
+)]
+pub struct UnblockArgs {
+    /// `ip:<addr>`, `key:<id>`, `user:<id>` or a bare IP address.
+    pub target: String,
+    /// Why it is released (required; recorded in the audit log).
+    #[arg(long, value_name = "TEXT")]
+    pub note: String,
+    /// Print the admin API's JSON instead of a table.
+    #[arg(long)]
+    pub json: bool,
+    #[command(flatten)]
+    pub conn: Conn,
+}
+
+#[derive(Debug, clap::Args)]
+#[command(
+    after_help = "Without --for/--until the block lasts until `shield unblock`.\n\nExamples:\n  \
+                  shield block 203.0.113.7 --for 24h --reason \"credential stuffing\"\n  \
+                  shield block key:team-a --until 2026-12-31T00:00:00Z --reason \"key leaked\""
+)]
+pub struct BlockArgs {
+    /// `ip:<addr>`, `key:<id>`, `user:<id>` or a bare IP address.
+    pub target: String,
+    /// Block duration (e.g. 30m, 24h, 7d).
+    #[arg(long = "for", value_name = "DURATION", value_parser = parse_duration, conflicts_with = "until")]
+    pub duration: Option<u64>,
+    /// Block until this time (RFC 3339, e.g. 2026-12-31T00:00:00Z).
+    #[arg(long, value_name = "RFC3339", value_parser = parse_time)]
+    pub until: Option<UtcDateTime>,
+    /// Why (required; recorded in the audit log and the block history).
+    #[arg(long, value_name = "TEXT")]
+    pub reason: String,
+    /// Print the admin API's JSON instead of a table.
+    #[arg(long)]
+    pub json: bool,
+    #[command(flatten)]
+    pub conn: Conn,
+}
+
+#[derive(Debug, clap::Args)]
+#[command(
+    after_help = "Examples:\n  shield events --since 1h\n  shield events --ip 203.0.113.7 --limit 100\n  \
+                  shield events --rule pi.ignore_previous --since 7d --json"
+)]
+pub struct EventsArgs {
+    /// Only events newer than this (e.g. 30m, 1h, 7d).
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+    pub since: Option<u64>,
+    /// Client or peer IP address.
+    #[arg(long)]
+    pub ip: Option<String>,
+    /// Rule id (the primary rule or any finding).
+    #[arg(long, value_name = "RULE_ID")]
+    pub rule: Option<String>,
+    /// Category (e.g. prompt_injection, pii.rrn).
+    #[arg(long)]
+    pub category: Option<String>,
+    /// Exact severity: info, low, medium, high, critical.
+    #[arg(long)]
+    pub severity: Option<Severity>,
+    /// Event type (e.g. inbound.blocked, principal.quarantined).
+    #[arg(long = "type", value_name = "TYPE")]
+    pub kind: Option<String>,
+    /// API key id.
+    #[arg(long, value_name = "ID")]
+    pub key: Option<String>,
+    /// User id.
+    #[arg(long, value_name = "ID")]
+    pub user: Option<String>,
+    /// Number of events (newest first).
+    #[arg(long, value_name = "N", default_value_t = 50)]
+    pub limit: u32,
+    /// Print the admin API's JSON instead of a table.
+    #[arg(long)]
+    pub json: bool,
+    #[command(flatten)]
+    pub conn: Conn,
+}
+
+// ------------------------------------------------------------------ commands
+
+/// Runs an operator command; returns the process exit code.
+fn finish(r: anyhow::Result<()>) -> i32 {
+    match r {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            1
+        }
+    }
+}
+
+/// `shield blocks`: active blocks.
+pub fn blocks(args: BlocksArgs, global_config: Option<&Path>) -> i32 {
+    finish((|| {
+        let admin = Admin::connect(&args.conn, global_config)?;
+        let v = admin.get(&["admin", "blocks"], &[])?;
+        if args.json {
+            return print_json(&v);
+        }
+        let items = items(&v);
+        if items.is_empty() {
+            println!("No active blocks.");
+            return Ok(());
+        }
+        print!("{}", blocks_table(items, now()));
+        println!(
+            "{} active block(s). Release one: shield unblock <target> --note \"<why>\"",
+            items.len()
+        );
+        Ok(())
+    })())
+}
+
+/// `shield why`: block state, block history and recent events of a
+/// principal, or the events of one request.
+pub fn why(args: WhyArgs, global_config: Option<&Path>) -> i32 {
+    finish((|| {
+        // Parse before connecting: a typo needs no token.
+        let target = args.target.as_deref().map(Target::parse).transpose()?;
+        let request_id = args
+            .request_id
+            .as_deref()
+            .map(normalize_request_id)
+            .transpose()?;
+        let admin = Admin::connect(&args.conn, global_config)?;
+        let from = args.since.map(since_rfc3339).transpose()?;
+        match (target, request_id) {
+            (Some(t), _) => why_target(&admin, &t, from, args.limit, args.json),
+            (None, Some(id)) => why_request(&admin, &id, from, args.json),
+            (None, None) => unreachable!("clap requires a target or --request-id"),
+        }
+    })())
+}
+
+fn why_target(
+    admin: &Admin,
+    t: &Target,
+    from: Option<String>,
+    limit: u32,
+    json: bool,
+) -> anyhow::Result<()> {
+    let active: Vec<Value> = items(&admin.get(&["admin", "blocks"], &[])?)
+        .iter()
+        .filter(|e| t.covers(e))
+        .cloned()
+        .collect();
+    let mut history = Vec::new();
+    for key in t.history_keys() {
+        let v = admin.get(
+            &["admin", "blocks", "history"],
+            &[("target", key), ("limit", "5".into())],
+        )?;
+        history.extend(items(&v).iter().cloned());
+    }
+    history.sort_by(|a, b| str_of(b, "ts").cmp(str_of(a, "ts")));
+    history.truncate(5);
+    let mut q = vec![t.event_filter()];
+    if let Some(f) = from {
+        q.push(("from", f));
+    }
+    let (events, _) = admin.events(q, limit)?;
+    if json {
+        return print_json(&json!({
+            "target": t.principal.to_string(),
+            "blocked": !active.is_empty(),
+            "active_blocks": active,
+            "block_history": history,
+            "events": events,
+        }));
+    }
+    let now = now();
+    let name = t.principal.to_string();
+    if active.is_empty() {
+        println!("{}: not blocked", cell(&name, 200));
+    } else {
+        for e in &active {
+            println!("{}: BLOCKED ({})", cell(&name, 200), block_summary(e, now));
+        }
+    }
+    if !history.is_empty() {
+        println!("\nBlock history (newest first):");
+        print!("{}", history_table(&history));
+    }
+    if events.is_empty() {
+        println!("\nNo recent events for {}.", cell(&name, 200));
+    } else {
+        println!("\nRecent events (newest first):");
+        print!("{}", why_table(&events));
+    }
+    if !active.is_empty() {
+        println!(
+            "\nRelease: shield unblock {} --note \"<why>\"",
+            shell_arg(&name)
+        );
+    }
+    Ok(())
+}
+
+fn why_request(admin: &Admin, id: &str, from: Option<String>, json: bool) -> anyhow::Result<()> {
+    let mut found: Vec<Value> = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut scanned = 0usize;
+    let mut extra_page = false;
+    for _ in 0..SCAN_PAGES {
+        let mut q = vec![("limit", PAGE.to_string())];
+        if let Some(f) = &from {
+            q.push(("from", f.clone()));
+        }
+        if let Some(c) = &cursor {
+            q.push(("cursor", c.clone()));
+        }
+        let v = admin.get(&["admin", "events"], &q)?;
+        let page = items(&v);
+        scanned += page.len();
+        found.extend(
+            page.iter()
+                .filter(|e| str_of(e, "request_id") == id)
+                .cloned(),
+        );
+        cursor = v["next_cursor"].as_str().map(str::to_string);
+        // Events of one request are written together: one more page
+        // catches any that straddle the page boundary.
+        if cursor.is_none() || extra_page {
+            break;
+        }
+        extra_page = !found.is_empty();
+    }
+    // Who made the request, and what was blocked because of it.
+    let mut principals: Vec<String> = Vec::new();
+    for e in &found {
+        let mut push = |p: String| {
+            if !principals.contains(&p) {
+                principals.push(p);
+            }
+        };
+        if let Some(b) = e["block_target"].as_str() {
+            push(b.to_string());
+        }
+        if let Some(k) = e["key_id"].as_str() {
+            push(format!("key:{k}"));
+        }
+        if let Some(u) = e["user_id"].as_str() {
+            push(format!("user:{u}"));
+        }
+        if let Some(ip) = e["client_ip"].as_str() {
+            push(format!("ip:{ip}"));
+        }
+    }
+    let targets: Vec<Target> = principals
+        .iter()
+        .filter_map(|p| Target::parse(p).ok())
+        .collect();
+    let active: Vec<Value> = if targets.is_empty() {
+        Vec::new()
+    } else {
+        items(&admin.get(&["admin", "blocks"], &[])?)
+            .iter()
+            .filter(|e| targets.iter().any(|t| t.covers(e)))
+            .cloned()
+            .collect()
+    };
+    if json {
+        return print_json(&json!({
+            "request_id": id,
+            "events": found,
+            "principals": principals,
+            "active_blocks": active,
+            "scanned": scanned,
+        }));
+    }
+    if found.is_empty() {
+        let searched = match (cursor.is_some(), from.is_some()) {
+            (true, _) => format!("in the newest {scanned} events (older ones were not searched)"),
+            (false, true) => format!("in the --since window ({scanned} events)"),
+            (false, false) => format!("among all {scanned} recorded events"),
+        };
+        bail!(
+            "no event has request id {id} {searched}. Only requests that were blocked, alerted or \
+             masked are recorded; `shield why <ip>` lists a client's events"
+        );
+    }
+    println!("Request {id}:");
+    print!("{}", events_table(&found));
+    if !principals.is_empty() {
+        println!("\nClient: {}", principals.join(", "));
+    }
+    let now = now();
+    if active.is_empty() {
+        println!("No active block for this client.");
+    } else {
+        for e in &active {
+            println!(
+                "{}: BLOCKED ({})",
+                cell(str_of(e, "target"), 200),
+                block_summary(e, now)
+            );
+        }
+        println!(
+            "\nRelease: shield unblock {} --note \"<why>\"",
+            shell_arg(str_of(&active[0], "target"))
+        );
+    }
+    Ok(())
+}
+
+/// `shield unblock`: forgive (release + reset strikes and risk).
+pub fn unblock(args: UnblockArgs, global_config: Option<&Path>) -> i32 {
+    finish((|| {
+        let t = Target::parse(&args.target)?;
+        let note = check_text("--note", &args.note)?;
+        let admin = Admin::connect(&args.conn, global_config)?;
+        // What is about to be released, for the report.
+        let before: Vec<Value> = items(&admin.get(&["admin", "blocks"], &[])?)
+            .iter()
+            .filter(|e| t.covers(e))
+            .cloned()
+            .collect();
+        let name = t.principal.to_string();
+        let mut v = admin.post(
+            &["admin", "blocks", &name, "forgive"],
+            &json!({ "note": note }),
+        )?;
+        if args.json {
+            v["released_blocks"] = Value::Array(before);
+            return print_json(&v);
+        }
+        let target = cell(v["forgiven"].as_str().unwrap_or(&name), 200);
+        let now = now();
+        match (v["released_level"].as_u64(), before.is_empty()) {
+            (Some(level), true) => println!("Released {target} (level {level})."),
+            (Some(_), false) => {
+                println!("Released {target}:");
+                for e in &before {
+                    println!(
+                        "  {} ({})",
+                        cell(str_of(e, "target"), 200),
+                        block_summary(e, now)
+                    );
+                }
+            }
+            (None, _) => println!("{target} had no active block."),
+        }
+        if v["reset"].as_bool().unwrap_or(false) {
+            println!(
+                "Strikes, escalation level and risk score reset; a new block starts at level 1."
+            );
+        } else {
+            println!("Risk score reset (no strikes on record).");
+        }
+        println!("Audit note: {note:?}");
+        Ok(())
+    })())
+}
+
+/// `shield block`: manual block.
+pub fn block(args: BlockArgs, global_config: Option<&Path>) -> i32 {
+    finish((|| {
+        let t = Target::parse(&args.target)?;
+        let reason = check_text("--reason", &args.reason)?;
+        let admin = Admin::connect(&args.conn, global_config)?;
+        let name = t.principal.to_string();
+        let mut body = json!({ "target": name, "reason": reason });
+        if let Some(s) = args.duration {
+            body["duration_secs"] = json!(s);
+        }
+        if let Some(u) = args.until {
+            body["until"] = json!(datetime::format_rfc3339(u));
+        }
+        let v = admin.post(&["admin", "blocks"], &body)?;
+        if args.json {
+            return print_json(&v);
+        }
+        let target = cell(v["target"].as_str().unwrap_or(&name), 200);
+        let level = v["level"].as_u64().unwrap_or(1);
+        match v["until"].as_str() {
+            Some(u) => println!(
+                "Blocked {target} at level {level} until {}.",
+                until_text(u, now())
+            ),
+            None => println!(
+                "Blocked {target} indefinitely (level {level}): it stays blocked until released."
+            ),
+        }
+        println!(
+            "Release: shield unblock {} --note \"<why>\"",
+            shell_arg(&target)
+        );
+        Ok(())
+    })())
+}
+
+/// `shield events`: recent security events, filtered.
+pub fn events(args: EventsArgs, global_config: Option<&Path>) -> i32 {
+    finish((|| {
+        let admin = Admin::connect(&args.conn, global_config)?;
+        let mut q: Vec<(&str, String)> = Vec::new();
+        if let Some(s) = args.since {
+            q.push(("from", since_rfc3339(s)?));
+        }
+        for (k, v) in [
+            ("ip", &args.ip),
+            ("rule_id", &args.rule),
+            ("category", &args.category),
+            ("type", &args.kind),
+            ("key_id", &args.key),
+            ("user_id", &args.user),
+        ] {
+            if let Some(v) = v {
+                q.push((k, v.clone()));
+            }
+        }
+        if let Some(s) = args.severity {
+            q.push(("severity", s.as_str().to_string()));
+        }
+        let (events, next) = admin.events(q, args.limit)?;
+        if args.json {
+            return print_json(&json!({ "items": events, "next_cursor": next }));
+        }
+        if events.is_empty() {
+            println!("No events.");
+            return Ok(());
+        }
+        print!("{}", events_table(&events));
+        if next.is_some() {
+            println!(
+                "{} event(s) shown, newest first; more match (raise --limit or narrow --since).",
+                events.len()
+            );
+        }
+        Ok(())
+    })())
+}
+
+fn print_json(v: &Value) -> anyhow::Result<()> {
+    println!("{}", serde_json::to_string_pretty(v)?);
+    Ok(())
+}
+
+fn items(v: &Value) -> &[Value] {
+    v["items"].as_array().map_or(&[], Vec::as_slice)
+}
+
+fn str_of<'a>(v: &'a Value, k: &str) -> &'a str {
+    v[k].as_str().unwrap_or("")
+}
+
+/// A note / reason: not blank, at most [`MAX_NOTE`] characters.
+fn check_text(flag: &str, s: &str) -> anyhow::Result<String> {
+    let s = s.trim();
+    if s.is_empty() {
+        bail!("{flag} must not be empty: it is recorded in the audit log");
+    }
+    if s.chars().count() > MAX_NOTE {
+        bail!("{flag} is longer than {MAX_NOTE} characters");
+    }
+    Ok(s.to_string())
+}
+
+// ------------------------------------------------------------------ targets
+
+/// A principal given on the command line.
+#[derive(Debug, Clone, PartialEq)]
+struct Target {
+    /// As given (the IP not aggregated): used for the event filter and
+    /// sent to the admin API, which aggregates IPv6 itself.
+    principal: Principal,
+    /// IPs: the block bucket (IPv6 aggregated like the block list does).
+    bucket: Option<IpAddr>,
+}
+
+impl Target {
+    /// `ip:..`, `key:..`, `user:..`, a bare IP, or the block-history forms
+    /// `unauth-ip:<ip>` / `key-ip:<ip>/<key>`.
+    fn parse(s: &str) -> anyhow::Result<Self> {
+        let s = s.trim();
+        let bare = s.trim_start_matches('[').trim_end_matches(']');
+        let principal = if let Ok(ip) = bare.parse::<IpAddr>() {
+            Principal::Ip(ip)
+        } else if let Some(ip) = s.strip_prefix(shield_block::UNAUTH_IP_PREFIX) {
+            Principal::Ip(
+                ip.parse()
+                    .map_err(|_| anyhow!("invalid target {s:?}: bad IP address"))?,
+            )
+        } else if let Some((_, key)) = s
+            .strip_prefix(shield_block::KEY_FROM_IP_PREFIX)
+            .and_then(|r| r.split_once('/'))
+            .filter(|(_, k)| !k.is_empty())
+        {
+            Principal::Key(key.to_string())
+        } else {
+            s.parse::<Principal>().map_err(|_| {
+                anyhow!(
+                    "invalid target {s:?}: use ip:<address>, key:<id>, user:<id> or a bare IP \
+                     address"
+                )
+            })?
+        };
+        let principal = match principal {
+            Principal::Ip(ip) => Principal::Ip(ip.to_canonical()),
+            p => p,
+        };
+        let bucket = match &principal {
+            Principal::Ip(ip) => Some(shield_block::aggregate_ip(
+                *ip,
+                shield_block::DEFAULT_IPV6_PREFIX,
+            )),
+            _ => None,
+        };
+        Ok(Self { principal, bucket })
+    }
+
+    /// The canonical principal of the block list.
+    fn block_key(&self) -> String {
+        match self.bucket {
+            Some(ip) => Principal::Ip(ip).to_string(),
+            None => self.principal.to_string(),
+        }
+    }
+
+    /// An active-block entry applies to this target: the principal itself
+    /// (any scope), or for an IP also a key blocked from that IP.
+    fn covers(&self, entry: &Value) -> bool {
+        if str_of(entry, "target") == self.block_key() {
+            return true;
+        }
+        match self.bucket {
+            Some(b) => entry["ip"]
+                .as_str()
+                .and_then(|ip| ip.parse::<IpAddr>().ok())
+                .is_some_and(|ip| ip == b),
+            None => false,
+        }
+    }
+
+    /// `block_history` targets to look up.
+    fn history_keys(&self) -> Vec<String> {
+        let mut keys = vec![self.block_key()];
+        if let Some(ip) = self.bucket {
+            keys.push(format!("{}{ip}", shield_block::UNAUTH_IP_PREFIX));
+        }
+        keys
+    }
+
+    /// The `/admin/events` filter for this principal.
+    fn event_filter(&self) -> (&'static str, String) {
+        match &self.principal {
+            Principal::Ip(ip) => ("ip", ip.to_string()),
+            Principal::Key(k) => ("key_id", k.clone()),
+            Principal::User(u) => ("user_id", u.clone()),
+        }
+    }
+}
+
+/// `req_<32 hex>` from the `x-request-id` header value (a UUID), its
+/// simple form, or the stored form.
+fn normalize_request_id(s: &str) -> anyhow::Result<String> {
+    let t = s.trim();
+    let hex: String = t
+        .strip_prefix("req_")
+        .unwrap_or(t)
+        .chars()
+        .filter(|c| *c != '-')
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if hex.len() == 32 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        Ok(format!("req_{hex}"))
+    } else {
+        bail!(
+            "invalid request id {t:?}: expected the x-request-id value (a UUID) or req_<32 hex \
+             digits>"
+        )
+    }
+}
+
+// ------------------------------------------------------------------ time
+
+fn now() -> UtcDateTime {
+    UtcDateTime::now()
+}
+
+/// Seconds from `30s`, `15m`, `24h`, `7d`, `2w`, combinations such as
+/// `1h30m`, or a plain number of seconds.
+pub fn parse_duration(s: &str) -> Result<u64, String> {
+    let s = s.trim();
+    let bad = || format!("invalid duration {s:?}: use e.g. 90s, 30m, 24h, 7d or 1h30m");
+    let total = if let Ok(n) = s.parse::<u64>() {
+        n
+    } else {
+        let (mut total, mut num, mut any) = (0u64, String::new(), false);
+        for c in s.chars() {
+            if c.is_ascii_digit() {
+                num.push(c);
+                continue;
+            }
+            let unit: u64 = match c {
+                's' => 1,
+                'm' => 60,
+                'h' => 3600,
+                'd' => 86_400,
+                'w' => 604_800,
+                _ => return Err(bad()),
+            };
+            let n: u64 = num.parse().map_err(|_| bad())?;
+            num.clear();
+            total = n
+                .checked_mul(unit)
+                .and_then(|v| total.checked_add(v))
+                .ok_or_else(bad)?;
+            any = true;
+        }
+        if !any || !num.is_empty() {
+            return Err(bad());
+        }
+        total
+    };
+    if total == 0 {
+        return Err(format!("invalid duration {s:?}: must be greater than 0"));
+    }
+    Ok(total)
+}
+
+fn parse_time(s: &str) -> Result<UtcDateTime, String> {
+    datetime::parse_rfc3339(s.trim())
+        .map_err(|e| format!("invalid time {s:?} ({e}): use RFC 3339, e.g. 2026-12-31T00:00:00Z"))
+}
+
+/// RFC 3339 text of `now - secs`.
+fn since_rfc3339(secs: u64) -> anyhow::Result<String> {
+    let secs = i64::try_from(secs).context("--since is too long")?;
+    Ok(datetime::format_rfc3339(datetime::saturating_sub(
+        now(),
+        SignedDuration::seconds(secs),
+    )))
+}
+
+/// `2026-12-08 10:00:00` (UTC) of an RFC 3339 text; the text itself when
+/// it does not parse.
+fn short_time(s: &str) -> String {
+    match datetime::parse_rfc3339(s) {
+        Ok(t) => format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            t.year(),
+            u8::from(t.month()),
+            t.day(),
+            t.hour(),
+            t.minute(),
+            t.second()
+        ),
+        Err(_) => s.to_string(),
+    }
+}
+
+/// `1d2h`, `23h59m`, `5m`, `40s`.
+fn human_secs(secs: u64) -> String {
+    let (d, h, m, s) = (
+        secs / 86_400,
+        secs % 86_400 / 3600,
+        secs % 3600 / 60,
+        secs % 60,
+    );
+    match (d, h, m) {
+        (0, 0, 0) => format!("{s}s"),
+        (0, 0, m) => format!("{m}m"),
+        (0, h, 0) => format!("{h}h"),
+        (0, h, m) => format!("{h}h{m}m"),
+        (d, 0, _) => format!("{d}d"),
+        (d, h, _) => format!("{d}d{h}h"),
+    }
+}
+
+/// `2026-12-08 12:00:00 UTC (in 1h59m)` / `... (expired)`.
+fn until_text(until: &str, now: UtcDateTime) -> String {
+    let Ok(t) = datetime::parse_rfc3339(until) else {
+        return until.to_string();
+    };
+    let left = (t - now).whole_seconds();
+    let rel = if left > 0 {
+        format!("in {}", human_secs(left as u64))
+    } else {
+        "expired".into()
+    };
+    format!("{} UTC ({rel})", short_time(until))
+}
+
+// ------------------------------------------------------------------ output
+
+/// `scope all, level 2, until ... (in 1h), 3 strikes`.
+fn block_summary(e: &Value, now: UtcDateTime) -> String {
+    let until = match e["until"].as_str() {
+        Some(u) => format!("until {}", until_text(u, now)),
+        None => "indefinite".into(),
+    };
+    format!(
+        "scope {}, level {}, {until}, {} strike(s)",
+        scope_text(e),
+        e["level"].as_u64().unwrap_or(0),
+        e["strike_count"].as_u64().unwrap_or(0)
+    )
+}
+
+fn scope_text(e: &Value) -> String {
+    match str_of(e, "scope") {
+        "key_from_ip" => format!("key from {}", str_of(e, "ip")),
+        "" => "-".into(),
+        s => s.to_string(),
+    }
+}
+
+/// Left-aligned columns, two spaces apart; the last column is not padded.
+fn table(header: &[&str], rows: &[Vec<String>]) -> String {
+    let mut width: Vec<usize> = header.iter().map(|h| h.chars().count()).collect();
+    for r in rows {
+        for (w, c) in width.iter_mut().zip(r) {
+            *w = (*w).max(c.chars().count());
+        }
+    }
+    let mut out = String::new();
+    let mut line = |cells: Vec<&str>| {
+        let n = cells.len();
+        let mut l = String::new();
+        for (i, c) in cells.into_iter().enumerate() {
+            l.push_str(c);
+            if i + 1 < n {
+                let pad = width[i].saturating_sub(c.chars().count()) + 2;
+                l.extend(std::iter::repeat_n(' ', pad));
+            }
+        }
+        out.push_str(l.trim_end());
+        out.push('\n');
+    };
+    line(header.to_vec());
+    for r in rows {
+        line(r.iter().map(String::as_str).collect());
+    }
+    out
+}
+
+/// A table cell: `-` when empty, control characters replaced (values can
+/// come from clients), at most `max` characters.
+fn cell(s: &str, max: usize) -> String {
+    if s.is_empty() {
+        return "-".into();
+    }
+    let clean: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if clean.chars().count() > max {
+        let mut t: String = clean.chars().take(max.saturating_sub(3)).collect();
+        t.push_str("...");
+        t
+    } else {
+        clean
+    }
+}
+
+/// `s` as one shell word for a suggested command line.
+fn shell_arg(s: &str) -> String {
+    let safe = |c: char| c.is_ascii_alphanumeric() || ":._@/+-".contains(c);
+    if !s.is_empty() && s.chars().all(safe) {
+        s.to_string()
+    } else {
+        let clean: String = s
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        format!("'{}'", clean.replace('\'', "'\\''"))
+    }
+}
+
+fn opt_cell(v: &Value, k: &str, max: usize) -> String {
+    match &v[k] {
+        Value::String(s) => cell(s, max),
+        Value::Number(n) => n.to_string(),
+        _ => "-".into(),
+    }
+}
+
+fn blocks_table(entries: &[Value], now: UtcDateTime) -> String {
+    let rows: Vec<Vec<String>> = entries
+        .iter()
+        .map(|e| {
+            vec![
+                cell(str_of(e, "target"), 80),
+                scope_text(e),
+                opt_cell(e, "level", 4),
+                match e["until"].as_str() {
+                    Some(u) => until_text(u, now),
+                    None => "indefinite".into(),
+                },
+                opt_cell(e, "strike_count", 6),
+            ]
+        })
+        .collect();
+    table(&["TARGET", "SCOPE", "LEVEL", "UNTIL", "STRIKES"], &rows)
+}
+
+fn history_table(rows: &[Value]) -> String {
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| {
+            vec![
+                short_time(str_of(r, "ts")),
+                cell(str_of(r, "action"), 12),
+                cell(str_of(r, "target"), 60),
+                opt_cell(r, "level", 4),
+                r["until"].as_str().map_or_else(|| "-".into(), short_time),
+                cell(str_of(r, "actor"), 24),
+                cell(str_of(r, "note"), REASON_WIDTH),
+            ]
+        })
+        .collect();
+    table(
+        &[
+            "TIME (UTC)",
+            "ACTION",
+            "TARGET",
+            "LEVEL",
+            "UNTIL",
+            "BY",
+            "NOTE",
+        ],
+        &rows,
+    )
+}
+
+/// The rule of an event, else `[type]` (quarantine / release events have
+/// no rule).
+fn rule_cell(e: &Value) -> String {
+    match e["rule_id"].as_str() {
+        Some(r) if !r.is_empty() => cell(r, 40),
+        _ => format!("[{}]", cell(str_of(e, "type"), 40)),
+    }
+}
+
+fn reason_cell(e: &Value) -> String {
+    let r = e["reason_text"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| e["summary"].as_str())
+        .unwrap_or("");
+    cell(r, REASON_WIDTH)
+}
+
+/// `shield why <target>`: the principal is known, so no client column.
+fn why_table(events: &[Value]) -> String {
+    let rows: Vec<Vec<String>> = events
+        .iter()
+        .map(|e| {
+            vec![
+                short_time(str_of(e, "ts")),
+                rule_cell(e),
+                opt_cell(e, "category", 32),
+                opt_cell(e, "severity", 10),
+                opt_cell(e, "action", 16),
+                opt_cell(e, "request_id", 40),
+                reason_cell(e),
+            ]
+        })
+        .collect();
+    table(
+        &[
+            "TIME (UTC)",
+            "RULE",
+            "CATEGORY",
+            "SEVERITY",
+            "ACTION",
+            "REQUEST",
+            "REASON",
+        ],
+        &rows,
+    )
+}
+
+fn client_cell(e: &Value) -> String {
+    let ip = e["client_ip"]
+        .as_str()
+        .or_else(|| e["peer_ip"].as_str())
+        .unwrap_or("-");
+    let who = match (e["key_id"].as_str(), e["user_id"].as_str()) {
+        (_, Some(u)) => format!(" user:{u}"),
+        (Some(k), None) => format!(" key:{k}"),
+        (None, None) => String::new(),
+    };
+    cell(&format!("{ip}{who}"), 60)
+}
+
+fn events_table(events: &[Value]) -> String {
+    let rows: Vec<Vec<String>> = events
+        .iter()
+        .map(|e| {
+            vec![
+                short_time(str_of(e, "ts")),
+                opt_cell(e, "type", 32),
+                opt_cell(e, "severity", 10),
+                opt_cell(e, "action", 16),
+                opt_cell(e, "rule_id", 40),
+                client_cell(e),
+                opt_cell(e, "request_id", 40),
+                reason_cell(e),
+            ]
+        })
+        .collect();
+    table(
+        &[
+            "TIME (UTC)",
+            "TYPE",
+            "SEVERITY",
+            "ACTION",
+            "RULE",
+            "CLIENT",
+            "REQUEST",
+            "REASON",
+        ],
+        &rows,
+    )
+}
+
+// ------------------------------------------------------------------ client
+
+/// The admin token; never printed (`Debug` is redacted).
+struct Token(String);
+
+impl std::fmt::Debug for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Token(<redacted>)")
+    }
+}
+
+/// What the TLS handshake ran into (for the error message).
+#[derive(Debug, Default)]
+struct TlsTrace {
+    /// The server asked for a client certificate and none was configured.
+    cert_requested: AtomicBool,
+    /// The server's certificate is not the pinned `admin.tls.cert`.
+    pin_mismatch: AtomicBool,
+}
+
+/// How the admin listener's certificate is checked.
+enum Trust {
+    /// Exactly this certificate (`admin.tls.cert`).
+    Pin(CertificateDer<'static>),
+    /// Chains to these roots (`--ca`) and names the URL's host.
+    Roots(rustls::RootCertStore),
+    /// The client's built-in public roots (`--url https://..` without
+    /// `admin.tls` in the config).
+    Public,
+    /// Not checked (`--insecure`).
+    Any,
+}
+
+/// A connection to the admin API.
+struct Admin {
+    rt: tokio::runtime::Runtime,
+    client: reqwest::Client,
+    base: Url,
+    token: Token,
+    /// For error messages.
+    config_path: PathBuf,
+    token_source: String,
+    /// `Some(id)` when the token's hash is one of `admin.tokens`, `None`
+    /// when it is none of them; unknown without a loaded config.
+    token_match: Option<Option<String>>,
+    pin_path: Option<PathBuf>,
+    has_identity: bool,
+    /// The certificate is verified against `--ca`.
+    verify_ca: bool,
+    trace: Arc<TlsTrace>,
+    timeout: u64,
+}
+
+impl Admin {
+    fn connect(conn: &Conn, global_config: Option<&Path>) -> anyhow::Result<Self> {
+        let config_path =
+            crate::setup::resolve_config_path(conn.config.as_deref().or(global_config));
+        let cfg = match load_config(&config_path) {
+            Ok(c) => Some(c),
+            // The URL is given: the config is only needed for the token file.
+            Err(_) if conn.url.is_some() => None,
+            Err(e) => return Err(e),
+        };
+        let (base, tls_cfg) = admin_url(conn, cfg.as_ref(), &config_path)?;
+        let (token, token_source) = read_token(&config_path)?;
+        let token_match = cfg.as_ref().map(|c| {
+            let h = shield_proxy::hash_key(&token.0);
+            c.admin
+                .tokens
+                .iter()
+                .find(|t| t.sha256.trim().eq_ignore_ascii_case(&h))
+                .map(|t| t.id.clone())
+        });
+        let timeout = conn.timeout.max(1);
+        let trace = Arc::new(TlsTrace::default());
+        let identity = match (&conn.client_cert, &conn.client_key) {
+            (Some(c), Some(k)) => Some((c.as_path(), k.as_path())),
+            _ => None,
+        };
+        let https = base.scheme() == "https";
+        let mut pin_path = None;
+        let trust = if !https || conn.insecure {
+            Trust::Any
+        } else if let Some(ca) = &conn.ca {
+            Trust::Roots(read_roots(ca)?)
+        } else if let Some(t) = tls_cfg {
+            let leaf = CertificateDer::pem_file_iter(&t.cert)
+                .ok()
+                .and_then(|mut it| it.next())
+                .and_then(Result::ok)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "cannot read the admin certificate {} (admin.tls.cert) to verify the admin \
+                         listener: run this as a user who can read it, or pass --ca <CA.pem> \
+                         (or --insecure)",
+                        t.cert.display()
+                    )
+                })?;
+            pin_path = Some(t.cert.clone());
+            Trust::Pin(leaf)
+        } else {
+            Trust::Public
+        };
+        let client = build_client(&trust, identity, &trace, Duration::from_secs(timeout))?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        Ok(Self {
+            rt,
+            client,
+            base,
+            token,
+            config_path,
+            token_source,
+            token_match,
+            pin_path,
+            has_identity: identity.is_some(),
+            verify_ca: matches!(trust, Trust::Roots(_)),
+            trace,
+            timeout,
+        })
+    }
+
+    /// `base` + path segments (each percent-encoded) + query.
+    fn url(&self, segments: &[&str], query: &[(&str, String)]) -> Url {
+        let mut u = self.base.clone();
+        if let Ok(mut p) = u.path_segments_mut() {
+            p.pop_if_empty().extend(segments);
+        }
+        if !query.is_empty() {
+            let mut q = u.query_pairs_mut();
+            for (k, v) in query {
+                q.append_pair(k, v);
+            }
+        }
+        u
+    }
+
+    fn get(&self, segments: &[&str], query: &[(&str, String)]) -> anyhow::Result<Value> {
+        self.call(Method::GET, self.url(segments, query), None)
+    }
+
+    fn post(&self, segments: &[&str], body: &Value) -> anyhow::Result<Value> {
+        self.call(Method::POST, self.url(segments, &[]), Some(body))
+    }
+
+    /// Up to `limit` events (newest first), paging through the admin API;
+    /// returns them with the cursor of the rest, if any.
+    fn events(
+        &self,
+        filter: Vec<(&str, String)>,
+        limit: u32,
+    ) -> anyhow::Result<(Vec<Value>, Option<String>)> {
+        let limit = limit.clamp(1, MAX_EVENTS) as usize;
+        let mut out: Vec<Value> = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut q = filter.clone();
+            let want = (limit - out.len()).min(PAGE as usize);
+            q.push(("limit", want.to_string()));
+            if let Some(c) = &cursor {
+                q.push(("cursor", c.clone()));
+            }
+            let v = self.get(&["admin", "events"], &q)?;
+            out.extend(items(&v).iter().cloned());
+            cursor = v["next_cursor"].as_str().map(str::to_string);
+            if cursor.is_none() || out.len() >= limit {
+                return Ok((out, cursor));
+            }
+        }
+    }
+
+    fn call(&self, method: Method, url: Url, body: Option<&Value>) -> anyhow::Result<Value> {
+        self.rt.block_on(async {
+            let mut req = self
+                .client
+                .request(method, url.clone())
+                .bearer_auth(&self.token.0)
+                .header(reqwest::header::ACCEPT, "application/json");
+            if let Some(b) = body {
+                req = req.json(b);
+            }
+            let resp = req.send().await.map_err(|e| self.transport_error(&e))?;
+            let status = resp.status().as_u16();
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let text = resp.text().await.map_err(|e| self.transport_error(&e))?;
+            let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            if (200..300).contains(&status) {
+                return Ok(v);
+            }
+            Err(self.status_error(status, &v, retry_after.as_deref()))
+        })
+    }
+
+    /// A non-2xx answer, explained.
+    fn status_error(&self, status: u16, v: &Value, retry_after: Option<&str>) -> anyhow::Error {
+        let msg = v["error"].as_str().unwrap_or("");
+        let cfg = self.config_path.display();
+        match status {
+            401 => {
+                let hint = match &self.token_match {
+                    Some(None) => format!(
+                        "; its SHA-256 matches none of admin.tokens in {cfg} (`shield --hash-key` \
+                         prints a token's hash)"
+                    ),
+                    Some(Some(id)) => format!(
+                        "; it matches admin.tokens id {id:?} in {cfg}, so the running Shield uses \
+                         another configuration or was not restarted after the token changed"
+                    ),
+                    None => String::new(),
+                };
+                anyhow!(
+                    "the admin API rejected the admin token from {} (401 unauthorized){hint}. \
+                     Repeated failures lock this address out of the admin API for a while",
+                    self.token_source
+                )
+            }
+            403 => match v["reason"].as_str().unwrap_or("") {
+                "host_not_allowed" => anyhow!(
+                    "the admin API refused the Host header of {} (403 host_not_allowed): use an IP \
+                     address in --url, or add the name to admin.allowed_hosts",
+                    self.base
+                ),
+                "client_certificate_not_allowed" => anyhow!(
+                    "the admin API refused the client certificate (403): its identity is not in \
+                     admin.tls.client_allowed_identities"
+                ),
+                r => anyhow!(
+                    "the admin API refused the request (403{}{})",
+                    if r.is_empty() { "" } else { " " },
+                    r
+                ),
+            },
+            404 => anyhow!("{}", if msg.is_empty() { "not found" } else { msg }),
+            429 => anyhow!(
+                "the admin API locked this address out after too many failed authentications; \
+                 retry in {}s",
+                retry_after.unwrap_or("60")
+            ),
+            503 => anyhow!("the admin API cannot do this now (503): {msg}"),
+            s => anyhow!(
+                "the admin API answered HTTP {s}{}{msg}",
+                if msg.is_empty() { "" } else { ": " }
+            ),
+        }
+    }
+
+    /// A transport failure (no HTTP answer), explained.
+    fn transport_error(&self, e: &reqwest::Error) -> anyhow::Error {
+        let url = &self.base;
+        if self.trace.pin_mismatch.load(Ordering::Relaxed) {
+            let pin = self
+                .pin_path
+                .as_ref()
+                .map_or_else(String::new, |p| format!(" ({})", p.display()));
+            return anyhow!(
+                "the admin listener at {url} presented a certificate other than admin.tls.cert{pin}. \
+                 If the certificate was replaced, restart Shield; otherwise another program holds \
+                 this port. --ca <CA.pem> verifies against a CA instead"
+            );
+        }
+        if self.trace.cert_requested.load(Ordering::Relaxed) && !self.has_identity {
+            return anyhow!(
+                "the admin listener at {url} requires a client certificate (admin.tls.client_ca): \
+                 pass --client-cert <PEM> and --client-key <PEM>"
+            );
+        }
+        if io_kind(e) == Some(std::io::ErrorKind::ConnectionRefused) {
+            let docker = if in_container() {
+                ""
+            } else {
+                "\nIn Docker the admin port is not published: run the command inside the \
+                 container, e.g. `docker compose exec shield shield blocks`."
+            };
+            return anyhow!(
+                "cannot connect to the admin API at {url}: connection refused.\nIs Shield running \
+                 with {}? (systemctl status shield / docker compose ps) If it is, its log says why \
+                 the admin API did not start (\"admin API is NOT started\").{docker}",
+                self.config_path.display()
+            );
+        }
+        match rustls_error(e) {
+            Some(rustls::Error::AlertReceived(alert)) if self.has_identity => {
+                return anyhow!(
+                    "the admin listener at {url} rejected the client certificate ({alert:?}): it \
+                     must be issued by admin.tls.client_ca and not be expired"
+                );
+            }
+            Some(rustls::Error::InvalidCertificate(why)) if self.verify_ca => {
+                return anyhow!(
+                    "the admin certificate at {url} does not verify against --ca ({why}). --ca \
+                     also checks the host name in the URL; without --ca the configured \
+                     admin.tls.cert is required instead"
+                );
+            }
+            _ => {}
+        }
+        if e.is_timeout() {
+            return anyhow!(
+                "the admin API at {url} did not answer within {}s (--timeout)",
+                self.timeout
+            );
+        }
+        let detail = error_chain(e);
+        if url.scheme() == "http" && !e.is_connect() {
+            anyhow!(
+                "request to the admin API at {url} failed: {detail}. If the admin listener uses \
+                 TLS, enable admin.tls in the config or pass --url https://..."
+            )
+        } else {
+            anyhow!("request to the admin API at {url} failed: {detail}")
+        }
+    }
+}
+
+/// The config, also when a `${VAR}` it references is not set in this
+/// shell (e.g. `sudo shield ...` without the service's environment): the
+/// admin settings rarely use variables, so missing ones are replaced by a
+/// placeholder for this read.
+fn load_config(path: &Path) -> anyhow::Result<Config> {
+    const PLACEHOLDER: &str = "unset-in-this-shell-for-shield-admin-commands";
+    match Config::load(path) {
+        Ok(c) => Ok(c),
+        Err(e @ shield_config::ConfigError::Env(_)) => std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| {
+                Config::from_yaml_str_with(&text, |k| {
+                    Some(std::env::var(k).unwrap_or_else(|_| PLACEHOLDER.into()))
+                })
+                .ok()
+            })
+            .ok_or_else(|| anyhow!("loading {}: {e}", path.display())),
+        Err(e) => Err(anyhow!("loading {}: {e}", path.display())),
+    }
+}
+
+/// The admin base URL and the `admin.tls` section that applies to it.
+fn admin_url<'a>(
+    conn: &Conn,
+    cfg: Option<&'a Config>,
+    config_path: &Path,
+) -> anyhow::Result<(Url, Option<&'a shield_config::TlsConfig>)> {
+    let tls = cfg.and_then(|c| c.admin.tls.as_ref().filter(|t| t.enabled));
+    if let Some(u) = &conn.url {
+        let url = Url::parse(u.trim()).with_context(|| format!("--url {u:?}"))?;
+        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+            bail!("--url {u:?}: expected http(s)://<host>:<port>");
+        }
+        return Ok((url, tls));
+    }
+    let cfg = cfg.ok_or_else(|| anyhow!("no config at {}", config_path.display()))?;
+    let Some(addr) = cfg.listen.admin else {
+        bail!(
+            "the admin API is disabled: listen.admin is not set in {}. Add `listen: {{ admin: \
+             \"127.0.0.1:9000\" }}` and an admin token (`shield init` writes both), then restart \
+             Shield",
+            config_path.display()
+        );
+    };
+    if let Some((_, why)) = cfg
+        .disabled_components()
+        .into_iter()
+        .find(|(c, _)| *c == "admin")
+    {
+        bail!("the admin API is not running: {why}");
+    }
+    let ip = match addr.ip() {
+        IpAddr::V4(v) if v.is_unspecified() => IpAddr::from([127, 0, 0, 1]),
+        IpAddr::V6(v) if v.is_unspecified() => IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1]),
+        ip => ip,
+    };
+    let host = match ip {
+        IpAddr::V6(v) => format!("[{v}]"),
+        IpAddr::V4(v) => v.to_string(),
+    };
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    let url = Url::parse(&format!("{scheme}://{host}:{}/", addr.port()))?;
+    Ok((url, tls))
+}
+
+/// The token: `SHIELD_ADMIN_TOKEN`, else `secrets/admin-token` next to
+/// the config. Returns it with a description of where it came from.
+fn read_token(config_path: &Path) -> anyhow::Result<(Token, String)> {
+    if let Ok(t) = std::env::var(TOKEN_ENV) {
+        let t = t.trim();
+        if !t.is_empty() {
+            return Ok((Token(t.to_string()), TOKEN_ENV.to_string()));
+        }
+    }
+    let file = std::path::absolute(config_path)?
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+        .join("secrets")
+        .join("admin-token");
+    let text = match std::fs::read_to_string(&file) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
+            "no admin token: {} does not exist and {TOKEN_ENV} is not set. `shield init` and \
+             `shield start` write the token to that file; otherwise set {TOKEN_ENV} in the \
+             environment (never on the command line)",
+            file.display()
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => bail!(
+            "cannot read the admin token {}: permission denied. Run as its owner (e.g. with sudo, \
+             or `docker compose exec shield shield ...` in Docker) or set {TOKEN_ENV}",
+            file.display()
+        ),
+        Err(e) => bail!("cannot read the admin token {}: {e}", file.display()),
+    };
+    let t = text.trim();
+    if t.is_empty() {
+        bail!("the admin token file {} is empty", file.display());
+    }
+    Ok((Token(t.to_string()), file.display().to_string()))
+}
+
+fn read_roots(ca: &Path) -> anyhow::Result<rustls::RootCertStore> {
+    let mut roots = rustls::RootCertStore::empty();
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(ca)
+        .and_then(|it| it.collect::<Result<Vec<_>, _>>())
+        .map_err(|e| anyhow!("--ca {}: {e}", ca.display()))?;
+    let (added, _) = roots.add_parsable_certificates(certs);
+    if added == 0 {
+        bail!("--ca {}: no usable certificate", ca.display());
+    }
+    Ok(roots)
+}
+
+fn build_client(
+    trust: &Trust,
+    identity: Option<(&Path, &Path)>,
+    trace: &Arc<TlsTrace>,
+    timeout: Duration,
+) -> anyhow::Result<reqwest::Client> {
+    let builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(timeout)
+        .user_agent(concat!("shield-cli/", env!("CARGO_PKG_VERSION")))
+        .no_proxy();
+    let builder = match trust {
+        Trust::Public => match identity {
+            Some((cert, key)) => {
+                let mut pem = std::fs::read(cert)
+                    .map_err(|e| anyhow!("--client-cert {}: {e}", cert.display()))?;
+                pem.extend_from_slice(b"\n");
+                pem.extend_from_slice(
+                    &std::fs::read(key)
+                        .map_err(|e| anyhow!("--client-key {}: {e}", key.display()))?,
+                );
+                builder.identity(reqwest::Identity::from_pem(&pem)?)
+            }
+            None => builder,
+        },
+        _ => builder.use_preconfigured_tls(tls_config(trust, identity, trace)?),
+    };
+    Ok(builder.build()?)
+}
+
+fn tls_config(
+    trust: &Trust,
+    identity: Option<(&Path, &Path)>,
+    trace: &Arc<TlsTrace>,
+) -> anyhow::Result<rustls::ClientConfig> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()?;
+    let builder = match trust {
+        Trust::Roots(roots) => builder.with_root_certificates(roots.clone()),
+        Trust::Pin(der) => builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(ServerCheck {
+                pin: Some(der.clone()),
+                provider,
+                trace: trace.clone(),
+            })),
+        Trust::Any | Trust::Public => {
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(ServerCheck {
+                    pin: None,
+                    provider,
+                    trace: trace.clone(),
+                }))
+        }
+    };
+    Ok(match identity {
+        Some((cert, key)) => {
+            let certs = CertificateDer::pem_file_iter(cert)
+                .and_then(|it| it.collect::<Result<Vec<_>, _>>())
+                .map_err(|e| anyhow!("--client-cert {}: {e}", cert.display()))?;
+            let key = PrivateKeyDer::from_pem_file(key)
+                .map_err(|e| anyhow!("--client-key {}: {e}", key.display()))?;
+            builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|e| anyhow!("--client-cert {} / --client-key: {e}", cert.display()))?
+        }
+        None => builder.with_client_cert_resolver(Arc::new(NoClientCert(trace.clone()))),
+    })
+}
+
+/// Server certificate check: the pinned certificate (or any, `--insecure`)
+/// and a valid handshake signature (the server holds its key).
+#[derive(Debug)]
+struct ServerCheck {
+    pin: Option<CertificateDer<'static>>,
+    provider: Arc<CryptoProvider>,
+    trace: Arc<TlsTrace>,
+}
+
+impl ServerCertVerifier for ServerCheck {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        match &self.pin {
+            Some(pin) if pin.as_ref() != end_entity.as_ref() => {
+                self.trace.pin_mismatch.store(true, Ordering::Relaxed);
+                Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::ApplicationVerificationFailure,
+                ))
+            }
+            _ => Ok(ServerCertVerified::assertion()),
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// No client certificate configured: records the server's request for
+/// one (for the error message) and answers without.
+#[derive(Debug)]
+struct NoClientCert(Arc<TlsTrace>);
+
+impl ResolvesClientCert for NoClientCert {
+    fn resolve(
+        &self,
+        _root_hint_subjects: &[&[u8]],
+        _sigschemes: &[SignatureScheme],
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        self.0.cert_requested.store(true, Ordering::Relaxed);
+        None
+    }
+
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
+/// The `io::ErrorKind` somewhere in an error's source chain.
+fn io_kind(e: &(dyn std::error::Error + 'static)) -> Option<std::io::ErrorKind> {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(c) = cur {
+        if let Some(io) = c.downcast_ref::<std::io::Error>() {
+            return Some(io.kind());
+        }
+        cur = c.source();
+    }
+    None
+}
+
+/// The TLS error somewhere in an error's source chain, also inside
+/// (nested) `io::Error`s, whose `source()` skips the wrapped error itself.
+fn rustls_error<'a>(e: &'a (dyn std::error::Error + 'static)) -> Option<&'a rustls::Error> {
+    if let Some(r) = e.downcast_ref::<rustls::Error>() {
+        return Some(r);
+    }
+    if let Some(inner) = e
+        .downcast_ref::<std::io::Error>()
+        .and_then(std::io::Error::get_ref)
+    {
+        if let Some(r) = rustls_error(inner) {
+            return Some(r);
+        }
+    }
+    e.source().and_then(rustls_error)
+}
+
+/// `outer: inner: ...` without repeats.
+fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut s = e.to_string();
+    let mut cur = e.source();
+    while let Some(c) = cur {
+        let m = c.to_string();
+        if !s.contains(&m) {
+            s.push_str(": ");
+            s.push_str(&m);
+        }
+        cur = c.source();
+    }
+    s
+}
+
+/// Running inside a container (Docker / Podman).
+fn in_container() -> bool {
+    Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("90"), Ok(90));
+        assert_eq!(parse_duration("30s"), Ok(30));
+        assert_eq!(parse_duration("15m"), Ok(900));
+        assert_eq!(parse_duration("24h"), Ok(86_400));
+        assert_eq!(parse_duration("7d"), Ok(604_800));
+        assert_eq!(parse_duration("2w"), Ok(1_209_600));
+        assert_eq!(parse_duration("1h30m"), Ok(5400));
+        for bad in [
+            "",
+            "0",
+            "0h",
+            "h",
+            "1x",
+            "1h30",
+            "-1h",
+            "1.5h",
+            "99999999999999999999w",
+        ] {
+            assert!(parse_duration(bad).is_err(), "{bad}");
+        }
+        assert_eq!(human_secs(40), "40s");
+        assert_eq!(human_secs(300), "5m");
+        assert_eq!(human_secs(7200), "2h");
+        assert_eq!(human_secs(86_340), "23h59m");
+        assert_eq!(human_secs(86_400), "1d");
+        assert_eq!(human_secs(93_600), "1d2h");
+    }
+
+    #[test]
+    fn targets() {
+        let t = |s: &str| Target::parse(s).unwrap();
+        assert_eq!(t("203.0.113.7").principal.to_string(), "ip:203.0.113.7");
+        assert_eq!(t("ip:203.0.113.7").principal.to_string(), "ip:203.0.113.7");
+        assert_eq!(t("[2001:db8::1]").principal.to_string(), "ip:2001:db8::1");
+        assert_eq!(t("::ffff:10.0.0.1").principal.to_string(), "ip:10.0.0.1");
+        assert_eq!(t("key:team-a").principal.to_string(), "key:team-a");
+        assert_eq!(
+            t("user:bob@example.com").principal.to_string(),
+            "user:bob@example.com"
+        );
+        assert_eq!(t("unauth-ip:10.0.0.2").principal.to_string(), "ip:10.0.0.2");
+        assert_eq!(
+            t("key-ip:10.0.0.2/team-a").principal.to_string(),
+            "key:team-a"
+        );
+        for bad in ["", "bob", "ip:nope", "key:", "host:x", "key-ip:10.0.0.2/"] {
+            assert!(Target::parse(bad).is_err(), "{bad}");
+        }
+        // IPv6 blocks are per /64.
+        let v6 = t("2001:db8:1:2:3:4:5:6");
+        assert_eq!(v6.block_key(), "ip:2001:db8:1:2::");
+        assert_eq!(v6.event_filter(), ("ip", "2001:db8:1:2:3:4:5:6".into()));
+        assert!(v6.covers(&json!({"target": "ip:2001:db8:1:2::", "scope": "all"})));
+        // An IP covers a key blocked from it; a key covers its own blocks.
+        let ip = t("10.0.0.2");
+        assert!(ip.covers(&json!({"target": "key:k", "scope": "key_from_ip", "ip": "10.0.0.2"})));
+        assert!(!ip.covers(&json!({"target": "ip:10.0.0.3", "scope": "all"})));
+        assert_eq!(
+            ip.history_keys(),
+            vec!["ip:10.0.0.2".to_string(), "unauth-ip:10.0.0.2".into()]
+        );
+        let key = t("key:k");
+        assert!(key.covers(&json!({"target": "key:k", "scope": "key_from_ip", "ip": "10.0.0.2"})));
+        assert!(!key.covers(&json!({"target": "key:other", "scope": "all"})));
+        assert_eq!(key.event_filter(), ("key_id", "k".into()));
+    }
+
+    #[test]
+    fn request_ids() {
+        let want = "req_0193a5c27d1e7b3a9c4f2e8d1a6b5c40";
+        for s in [
+            "0193a5c2-7d1e-7b3a-9c4f-2e8d1a6b5c40",
+            "0193A5C2-7D1E-7B3A-9C4F-2E8D1A6B5C40",
+            "0193a5c27d1e7b3a9c4f2e8d1a6b5c40",
+            want,
+        ] {
+            assert_eq!(normalize_request_id(s).unwrap(), want, "{s}");
+        }
+        assert!(normalize_request_id("req_123").is_err());
+        assert!(normalize_request_id("evt_0193a5c27d1e7b3a9c4f2e8d1a6b5c40").is_err());
+    }
+
+    #[test]
+    fn notes() {
+        assert_eq!(check_text("--note", "  ok ").unwrap(), "ok");
+        assert!(check_text("--note", "   ").is_err());
+        assert!(check_text("--note", &"x".repeat(501)).is_err());
+    }
+
+    #[test]
+    fn tables() {
+        let now = datetime::parse_rfc3339("2026-12-08T10:00:00Z").unwrap();
+        let out = blocks_table(
+            &[
+                json!({"target": "ip:203.0.113.7", "scope": "all", "level": 2,
+                       "until": "2026-12-08T11:59:00Z", "strike_count": 3}),
+                json!({"target": "key:k", "scope": "key_from_ip", "ip": "10.0.0.2",
+                       "level": 1, "until": null, "strike_count": 5}),
+            ],
+            now,
+        );
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "{out}");
+        assert!(lines[0].starts_with("TARGET"), "{out}");
+        assert!(
+            lines[1].contains("ip:203.0.113.7")
+                && lines[1].contains("2026-12-08 11:59:00 UTC (in 1h59m)")
+                && lines[1].ends_with('3'),
+            "{out}"
+        );
+        assert!(lines[2].contains("key from 10.0.0.2") && lines[2].contains("indefinite"));
+        // Columns line up.
+        assert_eq!(lines[0].find("SCOPE"), lines[1].find("all"));
+        // Client-controlled text cannot inject lines or escape sequences.
+        assert_eq!(cell("a\nb\x1b[31m", 80), "a b [31m");
+        assert_eq!(cell(&"x".repeat(100), 10), "xxxxxxx...");
+        assert_eq!(cell("", 10), "-");
+        assert_eq!(shell_arg("ip:2001:db8::1"), "ip:2001:db8::1");
+        assert_eq!(shell_arg("user:o'neil x"), "'user:o'\\''neil x'");
+        assert_eq!(
+            short_time("2026-12-08T10:00:00.123Z"),
+            "2026-12-08 10:00:00"
+        );
+        assert_eq!(
+            until_text("2026-12-08T09:00:00Z", now),
+            "2026-12-08 09:00:00 UTC (expired)"
+        );
+        assert_eq!(
+            rule_cell(&json!({"type": "principal.quarantined", "rule_id": null})),
+            "[principal.quarantined]"
+        );
+    }
+
+    #[test]
+    fn token_is_redacted() {
+        assert_eq!(format!("{:?}", Token("secret".into())), "Token(<redacted>)");
+    }
+}
