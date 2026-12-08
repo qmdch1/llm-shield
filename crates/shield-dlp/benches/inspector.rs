@@ -12,6 +12,7 @@ mod inputs;
 use std::hint::black_box;
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use shield_config::DlpAction;
 use shield_core::{InspectCtx, ResponseInspectorFactory, Source, Stage};
 use shield_dlp::DlpFactory;
 
@@ -38,6 +39,18 @@ fn run(f: &DlpFactory, c: &InspectCtx, chunks: &[String]) -> usize {
         if o.block {
             return n;
         }
+    }
+    let o = insp.finish();
+    n + o.emit_text.len() + o.findings.len()
+}
+
+/// [`run`] for one inspector factory.
+fn run_one(f: &dyn ResponseInspectorFactory, c: &InspectCtx, chunks: &[String]) -> usize {
+    let mut insp = f.create(c).expect("inspector");
+    let mut n = 0;
+    for p in chunks {
+        let o = insp.feed(p);
+        n += o.emit_text.len() + o.findings.len();
     }
     let o = insp.finish();
     n + o.emit_text.len() + o.findings.len()
@@ -73,6 +86,27 @@ fn bench(c: &mut Criterion) {
             g.throughput(Throughput::Bytes(text.len() as u64));
             g.bench_with_input(BenchmarkId::from_parameter(name), &chunks, |b, ch| {
                 b.iter(|| run(f, &cx, black_box(ch)))
+            });
+        }
+        g.finish();
+    }
+
+    // Single scanners on their own (streamed in token chunks, then whole).
+    let single: [(&str, Box<dyn ResponseInspectorFactory>); 1] = [(
+        "secrets",
+        Box::new(shield_dlp::secrets::factory(DlpAction::Redact, 256)),
+    )];
+    for (name, f) in &single {
+        let mut g = c.benchmark_group(format!("scanner/{name}"));
+        for (tname, text) in &texts[..2] {
+            g.throughput(Throughput::Bytes(text.len() as u64));
+            let chunks = inputs::token_chunks(text, 7);
+            g.bench_with_input(BenchmarkId::new("stream", tname), &chunks, |b, ch| {
+                b.iter(|| run_one(f.as_ref(), &cx, black_box(ch)))
+            });
+            let whole = vec![text.clone()];
+            g.bench_with_input(BenchmarkId::new("whole", tname), &whole, |b, ch| {
+                b.iter(|| run_one(f.as_ref(), &cx, black_box(ch)))
             });
         }
         g.finish();
