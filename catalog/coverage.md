@@ -25,15 +25,15 @@ The result of mapping the 1,138 techniques in [`attacks.jsonl`](attacks.jsonl) t
 | `prompt_injection_direct` (Direct prompt injection) | 33 | 33 | 0 | 0 | 0 | 0 |
 | `mcp_tool_ecosystem` (MCP and tool ecosystem) | 30 | 23 | 0 | 0 | 0 | 7 |
 | `rag_memory_poisoning` (RAG and memory poisoning) | 30 | 19 | 10 | 0 | 1 | 0 |
-| `multimodal` (Multimodal) | 30 | 14 | 3 | 9 | 0 | 4 |
+| `multimodal` (Multimodal) | 30 | 17 | 3 | 6 | 0 | 4 |
 | `output_handling` (Output handling) | 22 | 13 | 7 | 2 | 0 | 0 |
 | `system_prompt_extraction` (System prompt extraction) | 14 | 14 | 0 | 0 | 0 | 0 |
 | `harms_misuse` (Harmful content and misuse) | 14 | 0 | 9 | 0 | 2 | 3 |
 | `model_extraction` (Model extraction) | 13 | 7 | 0 | 2 | 0 | 4 |
-| **Total** | **1138** | **819** | **83** | **26** | **5** | **205** |
+| **Total** | **1138** | **822** | **83** | **23** | **5** | **205** |
 
-- **mvp** 819: addressed by at least one MVP defense technique
-- **v1** 83, **v2** 26: earliest addressing defense is in v1 or v2
+- **mvp** 822: addressed by at least one MVP defense technique
+- **v1** 83, **v2** 23: earliest addressing defense is in v1 or v2
 - **gap** 5: located where the proxy could stop them, but no defense technique applies
 - **out_of_scope** 205: attacks that do not pass through the proxy, such as training data poisoning, model backdoors, GPU hardware, and offline model analysis
 
@@ -53,14 +53,14 @@ What the 5 gaps have in common is that the attack leaves no trace in request or 
 
 ## Techniques whose coverage stays at v2
 
-All 29 techniques whose earliest defense is v2 depend on costly-to-implement defenses such as image, audio, and video processing, model side-channel mitigation, agent identity and agent-to-agent communication verification, and URL and package verification in responses. Review this list first when deciding the MVP and v1 scope.
+All 23 techniques whose earliest defense is v2 depend on costly-to-implement defenses such as video inspection (#121), defenses against adversarial image and audio perturbation, model side-channel mitigation, agent identity and agent-to-agent communication verification, and URL and package verification in responses. Review this list first when deciding the MVP and v1 scope.
 
 | Category | Count |
 |---|---|
-| `multimodal` | 9 |
+| `multimodal` | 6 |
 | `api_auth_access` | 6 |
 | `privacy_data_leakage` | 5 |
-| `agent_tool_abuse` | 4 |
+| `agent_tool_abuse` | 1 |
 | `output_handling` | 2 |
 | `model_extraction` | 2 |
 | `adversarial_optimization_evasion` | 1 |

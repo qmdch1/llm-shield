@@ -37,7 +37,8 @@ shield --version
 
 - Installs a checksum-verified release binary (plus a build-provenance check when `gh` is installed) to `/usr/local/bin` (root) or `~/.local/bin`. If the download or a check fails, the installer **stops**: it never silently builds from source. Report the error. Only with the user's agreement: `--from-source` builds the same release tag with cargo (needs Rust >= 1.94; `--rev SHA` pins a commit). Flags: `--version vX.Y.Z`, `--prefix DIR`, `--from-source`, `--rev SHA`.
 - If `shield` is not found afterwards, call it by full path (`~/.local/bin/shield`) or add that directory to `PATH`.
-- Docker alternative (see `deploy/docker/compose.ollama.yml`, `compose.vllm.yml`): `docker pull ghcr.io/qmdch1/llm-shield:latest`.
+- Docker alternative (see `deploy/docker/compose.ollama.yml`, `compose.vllm.yml`): `docker pull ghcr.io/qmdch1/llm-shield:latest`. The image already contains the media inspection models.
+- **Media inspection models (not needed with Docker).** Images, audio and files are inspected inside Shield and need their models, which are not part of the binary: run `shield models fetch` once after the install (it downloads and SHA-256-verifies about **1 GB**, so check free disk first and tell the user; as the same user Shield will run as, or `chown` the directory afterwards), then `shield models verify`. Air-gapped host: copy the files listed by `shield models verify` to the machine and run `shield models fetch --from DIR`. Restart Shield after fetching. Without the models text works but images, audio and files get 503 `media_inspection_unavailable`; `shield doctor` reports it as the `media` check. Memory: about 240 MB for OCR plus about 250 MB per concurrent image inspection and about 1.2 GB for Whisper small; see `docs/INSTALL.md`, "Media inspection models".
 
 ### Step 2: configure and start Shield
 
@@ -53,7 +54,7 @@ kill "$(cat shield.pid)"                  # stop the test instance when done, un
 ```
 
 - **Ollama:** when `shield start` / `shield init --detect` recognises Ollama it writes `upstream.flavor: ollama`, which also serves Ollama's native `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`, `/api/tags`, `/api/ps`, `/api/version`, `/api/show` (inspected like `/v1`; `/api/pull`, `/api/delete`, `/api/create` etc. stay blocked). With `--upstream URL` for an Ollama on another host, set `upstream.flavor: ollama` (or `auto`) in the config yourself if clients use the native API, then restart. Clients that send pre-templated prompts or Ollama `raw` need `inbound.detectors.special_token.action: alert` (special tokens are otherwise rewritten).
-- Codex CLI and other OpenAI Responses clients work through `/v1/responses` (`wire_api = "responses"`) as long as `/v1/chat/completions` is allowed; images are accepted but not inspected as text (visual prompt injection is not detected).
+- Codex CLI and other OpenAI Responses clients work through `/v1/responses` (`wire_api = "responses"`) as long as `/v1/chat/completions` is allowed; images are inspected (OCR) before they are forwarded, which needs the media inspection models (`shield models fetch`).
 - Config path: `--config` > `$SHIELD_CONFIG` > `/etc/shield/shield.yaml` (exists or root) > `./shield.yaml`. The file contains only hashes; it is mode 0600, the data dir 0700.
 - By default Shield listens on the LAN only (loopback and private networks); `--listen ADDR` changes that. Client authentication is **off** by default (left to the network). If the user wants API keys, run `shield start --require-key` (writes `secrets/client-api-key`, mode 0600, next to the config) or the advanced `shield init` (see `shield init --help`).
 - The admin token for `http://127.0.0.1:9000` is written to `secrets/admin-token` (mode 0600) next to the config and is not printed to logs or pipes. Report that path, not the value.
@@ -105,7 +106,8 @@ Give them, in this order:
 4. **Mode** (enforce/shadow), detected upstream kind, config path, data dir, how Shield is running (systemd unit or process), log location.
 5. **Doctor result** (pass/fail summary, every warning, especially `bypass` and TLS).
 6. **How to update clients:** OpenAI SDK `base_url="<endpoint>"`, `api_key="<key>"`; curl: `curl <endpoint>/chat/completions -H "Authorization: Bearer $(cat <path-to-client-api-key>)" -H "Content-Type: application/json" -d '{"model":"MODEL","messages":[{"role":"user","content":"hi"}]}'`. Env-based tools: `OPENAI_BASE_URL` and `OPENAI_API_KEY`.
-7. Anything that still needs the user's decision (the ASK FIRST items you did not do).
+7. **Media models:** installed and verified (`shield models verify`) or not (Docker: included), and the disk used (about 1 GB).
+8. Anything that still needs the user's decision (the ASK FIRST items you did not do).
 
 ### Rollback / uninstall
 
