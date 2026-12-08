@@ -40,7 +40,12 @@
 //!    properties); RTF text incl. `\v` hidden text and field codes; every
 //!    HWP 5 paragraph record (`BodyText/Section*`, whatever control holds
 //!    it) and every HWPX section / master page part, incl. memos, hidden
-//!    comments, form objects and equations (see `ole/hwp.rs`, `hwpx.rs`).
+//!    comments, form objects and equations (see `ole/hwp.rs`, `hwpx.rs`);
+//!    the whole DOC piece table (body, foot- / endnotes, headers /
+//!    footers, comments, text boxes, field codes), XLS shared strings,
+//!    cells of every sheet, headers / footers, comments / text boxes,
+//!    defined names, and every PPT text atom (slides, notes, masters,
+//!    comments); OLE summary-information properties.
 //! 4. **Classify** hidden-text techniques and structural risks into
 //!    [`Signal`]s (table below).
 //! 5. **OCR** images: image-only (scanned) pages first — a page with no
@@ -81,7 +86,7 @@
 //!
 //! | id | severity | meaning |
 //! |---|---|---|
-//! | `doc.hidden_text` | High | text a reader cannot see: PDF render mode 3/7, fill alpha 0, colour ≈ background, effective size < 1 pt, horizontal scale < 5 %, outside the page / clip, hidden optional-content layer; DOCX `w:vanish` / white-on-white / < 2 pt; PPTX < 2 pt; XLSX very-hidden sheets, `;;;` formats, white cells; RTF `\v` / white / tiny; ODF hidden text / paragraphs / sections; HWP / HWPX < 2 pt, < 10 % width, white without a dark fill |
+//! | `doc.hidden_text` | High | text a reader cannot see: PDF render mode 3/7, fill alpha 0, colour ≈ background, effective size < 1 pt, horizontal scale < 5 %, outside the page / clip, hidden optional-content layer; DOCX / DOC `w:vanish` (`sprmCFVanish`) / white-on-white / < 2 pt; PPTX < 2 pt; XLSX / XLS very-hidden sheets, `;;;` formats, white cells; RTF `\v` / white / tiny; ODF hidden text / paragraphs / sections; HWP / HWPX < 2 pt, < 10 % width, white without a dark fill |
 //! | `doc.hidden_content` | Medium | routinely hidden but legitimate containers that hold text: hidden sheets / rows / columns, hidden slides or shapes, off-slide shapes, hidden annotations, HTML hidden elements, invisible PDF text over an image that OCR could not verify, HWP hidden comments (숨은 설명), HWP / HWPX white text whose background (picture, shape, cell) is unknown |
 //! | `doc.pdf_ocr_layer` | Info | invisible PDF text over a scanned image that matches its OCR (searchable scan) |
 //! | `doc.pdf_javascript` | High | `/JS`, `/S /JavaScript`, JavaScript name tree (incl. via OpenAction / AA) |
@@ -101,10 +106,11 @@
 //! | `doc.pdf_incremental_update` | Info | number of revisions |
 //! | `doc.pdf_actions` | Info | count of http(s) / mailto link actions |
 //! | `doc.ooxml_macro` | High | `vbaProject.bin`, macro sheets, VBA content types in a macro-free package |
+//! | `doc.ole_macro` | High / Low | legacy Office (DOC / XLS / PPT): VBA project with code, Excel 4.0 macro sheets, PPT `VBAInfo` with macros; Low: VBA project whose modules hold only `Attribute` / `Option` lines |
 //! | `doc.ooxml_external_template` | High | external `attachedTemplate` (remote template injection) |
 //! | `doc.external_reference` | High / Medium | High: external OLE, frame, subDocument, mail-merge source, any `file:` / UNC target (also HWP / HWPX hyperlinks, linked OLE / binary data); Medium: other external targets (images, workbook links) |
 //! | `doc.embedded_object` | High | OLE objects, ActiveX, executables in a package (also HWP `BinData` / HWPX OLE objects); RTF `\object` / `\objdata` / auto-updating links |
-//! | `doc.dde` | High | DDE / DDEAUTO field codes (DOCX, RTF), DDE formulas and `ddeLink` (XLSX), ODF DDE connections |
+//! | `doc.dde` | High | DDE / DDEAUTO field codes (DOCX, DOC, RTF), DDE formulas and `ddeLink` (XLSX), DDE links (XLS `SUPBOOK`), ODF DDE connections |
 //! | `doc.xml_doctype` | High / Low | DOCTYPE in a package XML part: High with entity declarations or a remote / absolute DTD (XXE), Low for a bare DOCTYPE (some ODF writers) |
 //! | `doc.script` | High | script in customXml / SVG parts, ODF macros (`Basic/`, `Scripts/`) and event listeners, HWP / HWPX scripts with code (beyond Hancom's empty template) |
 //! | `doc.external_field` | Medium | INCLUDETEXT / INCLUDEPICTURE / LINK fields with remote paths |
@@ -163,6 +169,11 @@
 //!   glyph procedures is not extracted (it is not forwarded either).
 //! * Embedded files (PDF attachments, embedded Office packages) are not
 //!   opened: attachments are High signals, chart workbooks Low.
+//! * Legacy Office: Word 6 / 95, Word 2 and Excel 5 / 95 are refused; DOC
+//!   character styles are not resolved (direct formatting only) and table
+//!   cell shading is not read (white text in cells is Medium); PPT hidden
+//!   slides are not reported; text beyond 2-4x `max_text_bytes` is not
+//!   read (it could not be forwarded anyway, `doc.text_truncated`).
 //! * Encrypted documents are refused. HWP 5 / HWPX hidden-text checks know
 //!   character shapes and (HWPX) cell / shape fills, not page layout:
 //!   white text on a picture or an unknown fill is Medium, not High. BMP /

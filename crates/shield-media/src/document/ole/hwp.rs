@@ -59,27 +59,23 @@ struct Rec<'a> {
     data: &'a [u8],
 }
 
-/// The record list of a stream (a truncated last record ends the list).
-fn records(b: &[u8]) -> Vec<Rec<'_>> {
-    let mut out = Vec::new();
+/// The records of a stream (a truncated last record ends the list).
+fn records(b: &[u8]) -> impl Iterator<Item = Rec<'_>> {
     let mut i = 0usize;
-    while let Some(h) = u32_at(b, i) {
+    std::iter::from_fn(move || {
+        let h = u32_at(b, i)?;
         i += 4;
         let tag = (h & 0x3FF) as u16;
         let level = ((h >> 10) & 0x3FF) as u16;
         let mut size = (h >> 20) as usize;
         if size == 0xFFF {
-            let Some(s) = u32_at(b, i) else { break };
-            size = s as usize;
+            size = u32_at(b, i)? as usize;
             i += 4;
         }
-        let Some(data) = b.get(i..i.saturating_add(size)) else {
-            break;
-        };
-        out.push(Rec { tag, level, data });
+        let data = b.get(i..i.saturating_add(size))?;
         i += size;
-    }
-    out
+        Some(Rec { tag, level, data })
+    })
 }
 
 /// Inflates a raw-deflate stream within the budgets.
@@ -300,10 +296,12 @@ fn utf16_strings(d: &[u8]) -> String {
 
 /// Text of one `HWPTAG_PARA_TEXT`: (unit position, char) pairs.
 fn para_chars(d: &[u8]) -> Vec<(u32, char)> {
+    // At most 4 Mi units per paragraph (the forwarded text is far smaller).
     let units: Vec<u16> = d
         .as_chunks::<2>()
         .0
         .iter()
+        .take(1 << 22)
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     let mut out = Vec::with_capacity(units.len());
@@ -408,7 +406,11 @@ fn flush(
         cx.hidden_content
             .add("hidden comment (숨은 설명)", n, location.clone());
     }
+    let cap = cx.cfg.max_text_bytes.saturating_mul(4);
     let dst = out.get(p.bucket);
+    if dst.len() > cap {
+        return;
+    }
     dst.push_str(&text);
     if !dst.ends_with('\n') {
         dst.push('\n');
@@ -791,7 +793,7 @@ mod tests {
         b.extend_from_slice(&(0x42u32 | 0xFFF << 20).to_le_bytes());
         b.extend_from_slice(&3u32.to_le_bytes());
         b.extend_from_slice(b"xyz");
-        let r = records(&b);
+        let r: Vec<Rec<'_>> = records(&b).collect();
         assert_eq!(r.len(), 2);
         assert_eq!((r[0].tag, r[0].level, r[0].data), (0x43, 1, &b"abcd"[..]));
         assert_eq!(r[1].data, b"xyz");

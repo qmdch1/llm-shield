@@ -189,6 +189,12 @@ pub(crate) fn detect(b: &[u8]) -> Detected {
     if starts(b, b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") {
         return Detected::Ole;
     }
+    if starts(b, b"\xDB\xA5") && b.len() > 32 {
+        return refused(
+            "application/msword",
+            "Word for Windows 2.0 documents are not supported",
+        );
+    }
     if starts(b, b"HWP Document File V") {
         return refused(
             "application/x-hwp",

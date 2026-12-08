@@ -14,13 +14,16 @@
 //! Visio, MSI, Works, and anything else.
 //!
 //! Shared structural checks: VBA projects (`Macros/`, `_VBA_PROJECT_CUR/`,
-//! `_VBA_PROJECT/`) are `doc.ole_macro` (High); embedded OLE objects
+//! `_VBA_PROJECT/`) with code are `doc.ole_macro` (High; a project whose
+//! modules hold only `Attribute` / `Option` lines is Low, see `vba.rs`);
+//! embedded OLE objects
 //! (`ObjectPool/`, `MBD*` storages) `doc.embedded_object` (High). Property
 //! sets (`\x05SummaryInformation`, `\x05DocumentSummaryInformation`,
 //! `\x05HwpSummaryInformation`) are read into the metadata section.
 
 mod hwp;
 mod ppt;
+mod vba;
 mod word;
 mod xls;
 
@@ -29,7 +32,7 @@ pub(crate) use hwp::script_has_code;
 use std::io::{Cursor, Read};
 
 use super::sniff::OleKind;
-use super::{Ctx, Doc, Section};
+use super::{Ctx, Doc, ImageOutcome, Section};
 use crate::{MediaError, MediaKind, Severity, TextSource};
 
 /// Most entries listed per storage.
@@ -189,7 +192,7 @@ pub(crate) fn extract(
         OleKind::Xls => xls::extract(cx, ole)?,
         OleKind::Ppt => ppt::extract(cx, ole)?,
     };
-    check_storages(ole, cx);
+    check_storages(ole, cx)?;
     let meta = property_sets(ole, cx)?;
     if !meta.trim().is_empty() {
         let mut s = Section::new("metadata");
@@ -206,19 +209,28 @@ pub(crate) fn extract(
 }
 
 /// Macro and embedded-object storages of the Office formats.
-fn check_storages(ole: &Ole<'_>, cx: &mut Ctx<'_>) {
+fn check_storages(ole: &mut Ole<'_>, cx: &mut Ctx<'_>) -> Result<(), MediaError> {
     for e in ole.list("") {
         if e.stream {
             continue;
         }
         let n = e.name.as_str();
-        let vba = matches!(n, "Macros" | "_VBA_PROJECT_CUR" | "_VBA_PROJECT");
-        if vba && !ole.list(n).is_empty() {
-            cx.signal(
-                "doc.ole_macro",
-                Severity::High,
-                format!("VBA project ({n}/)"),
-            );
+        if matches!(n, "Macros" | "_VBA_PROJECT_CUR" | "_VBA_PROJECT") && !ole.list(n).is_empty() {
+            let code = vba::code_modules(ole, n, cx)?;
+            if code.is_empty() {
+                cx.signal(
+                    "doc.ole_macro",
+                    Severity::Low,
+                    format!("VBA project without code ({n}/: document / sheet modules only)"),
+                );
+            } else {
+                let list: Vec<&str> = code.iter().take(8).map(String::as_str).collect();
+                cx.signal(
+                    "doc.ole_macro",
+                    Severity::High,
+                    format!("VBA project with code ({n}/; modules: {})", list.join(", ")),
+                );
+            }
         }
         let object =
             n == "ObjectPool" && !ole.list(n).is_empty() || n.starts_with("MBD") && n.len() == 11;
@@ -230,6 +242,7 @@ fn check_storages(ole: &Ole<'_>, cx: &mut Ctx<'_>) {
             );
         }
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -298,6 +311,37 @@ pub(crate) fn local_path(target: &str) -> bool {
         || (t.len() > 2 && t.as_bytes()[1] == b':' && t.as_bytes()[0].is_ascii_alphabetic())
 }
 
+/// Embedded PNG / JPEG pictures of an OfficeArt BLIP store (DOC `Data`,
+/// PPT `Pictures`, XLS drawing groups): `(offset, bytes)` of each image.
+pub(crate) fn blips(b: &[u8], max: usize) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 8 <= b.len() && out.len() < max {
+        let ver_inst = u16_at(b, i).unwrap_or(0);
+        let typ = u16_at(b, i + 2).unwrap_or(0);
+        if ver_inst & 0x0F == 0 && matches!(typ, 0xF01D | 0xF01E | 0xF02A) {
+            let len = u32_at(b, i + 4).unwrap_or(0) as usize;
+            let end = i.saturating_add(8).saturating_add(len);
+            if len > 17 && end <= b.len() {
+                let body = &b[i + 8..end];
+                // One or two 16-byte UIDs, then a tag byte.
+                for skip in [17usize, 33] {
+                    if let Some(img) = body.get(skip..) {
+                        if crate::sniff::image_type(img).is_some() {
+                            out.push(img);
+                            break;
+                        }
+                    }
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 /// What an embedded OLE object (a compound file) is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Embedded {
@@ -341,6 +385,32 @@ pub(crate) fn signal_embedded(data: &[u8], location: &str, cx: &mut Ctx<'_>) {
             format!("OLE object {location}"),
         ),
     }
+}
+
+/// OCRs embedded pictures; `mandatory`: the document has no text.
+pub(crate) fn ocr_pictures(
+    pictures: &[&[u8]],
+    mandatory: bool,
+    cx: &mut Ctx<'_>,
+    sections: &mut Vec<Section>,
+) -> Result<(), MediaError> {
+    let mut seen = std::collections::HashSet::new();
+    let mut read_any = false;
+    for (n, p) in pictures.iter().enumerate() {
+        let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(p).into();
+        if !seen.insert(digest) {
+            continue;
+        }
+        let location = format!("picture {}", n + 1);
+        match cx.ocr_image(p, None, &location, mandatory && !read_any)? {
+            ImageOutcome::Read(r) => {
+                read_any = true;
+                super::ooxml::push_ocr_sections(sections, &location, &r, "");
+            }
+            ImageOutcome::Skipped(why) => cx.image_skipped(&location, &why),
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -490,5 +560,27 @@ mod tests {
         assert!(local_path("file:///etc/passwd"));
         assert!(!local_path("https://example.com/x"));
         assert_eq!(utf16le(&[0x5C, 0xD5, 0x41, 0x00]), "한A");
+        // A PNG BLIP record (one UID).
+        let png = {
+            let mut v = Vec::new();
+            image::ImageEncoder::write_image(
+                image::codecs::png::PngEncoder::new(&mut v),
+                &[0u8; 4],
+                2,
+                2,
+                image::ExtendedColorType::L8,
+            )
+            .expect("png");
+            v
+        };
+        let mut rec = vec![0x00, 0x6E, 0x1E, 0xF0];
+        rec.extend_from_slice(&((17 + png.len()) as u32).to_le_bytes());
+        rec.extend_from_slice(&[0u8; 17]);
+        rec.extend_from_slice(&png);
+        let mut data = vec![1u8, 2, 3];
+        data.extend_from_slice(&rec);
+        let found = blips(&data, 8);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0], &png[..]);
     }
 }

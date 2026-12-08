@@ -1383,6 +1383,25 @@ fn mutated_documents_never_panic() {
     .concat();
     seeds.push((hx.into_bytes(), hwpx_from_section));
     seeds.push((fixture("hwpx_change_track.hwpx"), raw));
+    let d = doc_file("a\u{13} DDE x \u{14}r\u{15} hidden\r", 10..16, 0, 0x00C1);
+    let mut streams = cfb_stream(&d, "/WordDocument");
+    streams.extend(cfb_stream(&d, "/1Table"));
+    seeds.push((streams, doc_from_streams));
+    let x = xls_file(
+        &[
+            ("A", 0, 0, &[(0, 0, 0, 1), (1, 0, 1, 2)]),
+            ("B", 2, 1, &[(0, 0, 0, 0)]),
+        ],
+        &["s1", "s2"],
+        &biff(0x00EB, &[0u8; 16]),
+        &[biff(0x01B6, &[0u8; 18]), biff(0x003C, b"\x00abc")].concat(),
+    );
+    seeds.push((cfb_stream(&x, "/Workbook"), xls_from_workbook));
+    seeds.push((
+        cfb_stream(&fixture("ppt_basic.ppt"), "/PowerPoint Document"),
+        ppt_from_stream,
+    ));
+    seeds.push((fixture("doc_notes.doc"), raw));
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
     let mut rnd = move || {
         state ^= state << 13;
@@ -2288,4 +2307,453 @@ fn hwpx_real_files() {
     let r = run(fixture("hwpx_ole.hwpx"), None);
     assert!(high(&r, "doc.embedded_object"), "{}", dump(&r));
     assert!(fwd(&r).contains("OLE 개체입니다."), "{}", dump(&r));
+}
+
+// --- Legacy binary Office: DOC / XLS / PPT ---------------------------------
+//
+// Real fixtures `tests/fixtures/doc_*.doc`, `xls_*.xls`, `ppt_*.ppt`: Apache
+// POI test-data files (Apache-2.0, see NOTICE). Synthetic DOC / XLS files
+// are built from MS-DOC / MS-XLS below.
+
+/// A Word 97 document whose UTF-16 text has the characters `hidden`
+/// formatted with sprmCFVanish. `flags` is OR-ed into the FIB flags.
+fn doc_file(text: &str, hidden: std::ops::Range<usize>, flags: u16, nfib: u16) -> Vec<u8> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    assert!(units.len() <= 240);
+    let n = units.len() as u32;
+    let put16 =
+        |b: &mut Vec<u8>, at: usize, v: u16| b[at..at + 2].copy_from_slice(&v.to_le_bytes());
+    let put32 =
+        |b: &mut Vec<u8>, at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    let mut word = vec![0u8; 2048];
+    put16(&mut word, 0, 0xA5EC);
+    put16(&mut word, 2, nfib);
+    put16(&mut word, 0x0A, 0x0200 | flags);
+    put16(&mut word, 32, 14);
+    put16(&mut word, 62, 22);
+    put32(&mut word, 76, n); // ccpText
+    put16(&mut word, 152, 93);
+    put32(&mut word, 154 + 33 * 8, 0); // fcClx
+    put32(&mut word, 154 + 33 * 8 + 4, 21); // lcbClx
+    put32(&mut word, 154 + 12 * 8, 64); // fcPlcfBteChpx
+    put32(&mut word, 154 + 12 * 8 + 4, 12);
+    for (k, u) in units.iter().enumerate() {
+        put16(&mut word, 1024 + 2 * k, *u);
+    }
+    // CHPX FKP at page 3: runs [start, hidden), [hidden), [rest).
+    let fkp = 1536;
+    let fcs = [0, hidden.start as u32, hidden.end as u32, n].map(|c| 1024 + 2 * c);
+    for (k, fc) in fcs.iter().enumerate() {
+        put32(&mut word, fkp + 4 * k, *fc);
+    }
+    word[fkp + 16 + 1] = 100; // run 1 -> CHPX at byte 200
+    word[fkp + 200..fkp + 204].copy_from_slice(&[3, 0x3C, 0x08, 0x01]);
+    word[fkp + 511] = 3;
+    let mut table = vec![0u8; 128];
+    table[0] = 2;
+    put32(&mut table, 1, 16);
+    put32(&mut table, 5, 0);
+    put32(&mut table, 9, n);
+    put32(&mut table, 15, 1024); // Pcd.fc (uncompressed)
+    put32(&mut table, 64, 1024);
+    put32(&mut table, 68, 1024 + 2 * n);
+    put32(&mut table, 72, 3);
+    cfb_file(&[("/WordDocument", word), ("/1Table", table)])
+}
+
+/// Reads one stream of a compound file (fuzz seeds).
+fn cfb_stream(file: &[u8], path: &str) -> Vec<u8> {
+    use std::io::Read;
+    let mut cf = cfb::CompoundFile::open(std::io::Cursor::new(file)).expect("cfb");
+    let mut out = Vec::new();
+    cf.open_stream(path)
+        .expect("stream")
+        .read_to_end(&mut out)
+        .expect("read");
+    out
+}
+
+fn doc_from_streams(b: &[u8]) -> Vec<u8> {
+    let at = b.len().min(2048);
+    cfb_file(&[
+        ("/WordDocument", b[..at].to_vec()),
+        ("/1Table", b[at..].to_vec()),
+    ])
+}
+
+fn xls_from_workbook(b: &[u8]) -> Vec<u8> {
+    cfb_file(&[("/Workbook", b.to_vec())])
+}
+
+fn ppt_from_stream(b: &[u8]) -> Vec<u8> {
+    cfb_file(&[("/PowerPoint Document", b.to_vec())])
+}
+
+#[test]
+fn doc_text_fields_hidden_text_and_refusals() {
+    let text = format!(
+        "Quarterly report. {INJECTION}\r\u{13} DDEAUTO cmd \"/c calc\" \u{14}result\u{15} \u{13} HYPERLINK \"\\\\\\\\evil\\\\share\" \u{14}link\u{15}\r"
+    );
+    let start = "Quarterly report. ".len();
+    let doc = doc_file(&text, start..start + INJECTION.len(), 0, 0x00C1);
+    let r = run(doc.clone(), Some("application/msword"));
+    let f = fwd(&r);
+    assert!(f.starts_with("[document: DOC]"), "{f}");
+    assert!(
+        f.contains("Quarterly report.") && f.contains(INJECTION),
+        "{}",
+        dump(&r)
+    );
+    assert!(
+        f.contains("DDEAUTO cmd") && f.contains("result"),
+        "{}",
+        dump(&r)
+    );
+    let h = signal(&r, "doc.hidden_text").expect("hidden");
+    assert!(
+        h.detail.contains("vanish") && h.severity == Severity::High,
+        "{}",
+        h.detail
+    );
+    assert!(high(&r, "doc.dde"), "{}", dump(&r));
+    assert!(high(&r, "doc.external_reference"), "{}", dump(&r));
+    assert_forward_inspected(&r);
+    // Encrypted / obfuscated, Word 6 / 95, Word 2: refused.
+    for (flags, nfib) in [(0x0100u16, 0x00C1u16), (0x8100, 0x00C1), (0, 0x0065)] {
+        let e = run_cfg(
+            doc_file("x\r", 0..0, flags, nfib),
+            None,
+            None,
+            &DocumentConfig::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(e, MediaError::UnsupportedFormat { .. }), "{e}");
+    }
+    // A declared XLS type for a DOC does not match.
+    let e = run_cfg(
+        doc,
+        Some("application/vnd.ms-excel"),
+        None,
+        &DocumentConfig::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(e, MediaError::MimeMismatch { .. }), "{e}");
+}
+
+#[test]
+fn doc_real_files() {
+    let r = run(fixture("doc_sample.doc"), None);
+    let f = fwd(&r);
+    assert!(
+        f.contains("I am a test document") && f.contains("It’s also in blue"),
+        "{}",
+        dump(&r)
+    );
+    assert!(
+        f.contains("title: Test Document") && f.contains("author: Nick Burch"),
+        "{}",
+        dump(&r)
+    );
+    assert!(
+        r.max_severity().is_none_or(|s| s < Severity::Medium),
+        "{}",
+        dump(&r)
+    );
+    let r = run(fixture("doc_notes.doc"), None);
+    let f = fwd(&r);
+    for t in [
+        "--- footnotes ---\nTestFootnote",
+        "--- comments ---\nTestComment",
+        "--- endnotes ---\nTestEndnote",
+    ] {
+        assert!(f.contains(t), "{t}\n{}", dump(&r));
+    }
+}
+
+fn biff(typ: u16, data: &[u8]) -> Vec<u8> {
+    let mut v = typ.to_le_bytes().to_vec();
+    v.extend_from_slice(&(data.len() as u16).to_le_bytes());
+    v.extend_from_slice(data);
+    v
+}
+
+/// ShortXLUnicodeString / XLUnicodeString (8-bit when possible).
+fn xl_str(s: &str, wide_len: bool) -> Vec<u8> {
+    let u: Vec<u16> = s.encode_utf16().collect();
+    let high = u.iter().any(|&c| c > 0xFF);
+    let mut v = if wide_len {
+        (u.len() as u16).to_le_bytes().to_vec()
+    } else {
+        vec![u.len() as u8]
+    };
+    v.push(u8::from(high));
+    for c in u {
+        if high {
+            v.extend_from_slice(&c.to_le_bytes());
+        } else {
+            v.push(c as u8);
+        }
+    }
+    v
+}
+
+/// Cells of a synthetic sheet: (row, col, SST index, XF).
+type Cells<'a> = &'a [(u16, u16, u32, u16)];
+
+/// A BIFF8 workbook: sheets of (name, state, kind, cells), the SST, extra
+/// globals and extra sheet-1 records.
+fn xls_file(
+    sheets: &[(&str, u8, u8, Cells<'_>)],
+    sst: &[&str],
+    globals_extra: &[u8],
+    sheet_extra: &[u8],
+) -> Vec<u8> {
+    let bof = |dt: u16| {
+        biff(
+            0x0809,
+            &[&0x0600u16.to_le_bytes()[..], &dt.to_le_bytes(), &[0u8; 12]].concat(),
+        )
+    };
+    let mut g = bof(0x0005);
+    g.extend_from_slice(globals_extra);
+    // Fonts 0-3 automatic, font 5 (the fifth record) white.
+    for icv in [0x7FFFu16, 0x7FFF, 0x7FFF, 0x7FFF, 0x0009] {
+        let mut f = vec![0u8; 14];
+        f[0..2].copy_from_slice(&200u16.to_le_bytes());
+        f[4..6].copy_from_slice(&icv.to_le_bytes());
+        f.extend(xl_str("Arial", false));
+        g.extend(biff(0x0031, &f));
+    }
+    g.extend(biff(
+        0x041E,
+        &[&164u16.to_le_bytes()[..], &xl_str(";;;", true)].concat(),
+    ));
+    // XF 0 normal, 1 white font, 2 ";;;", 3 white font on a dark solid fill.
+    for (font, fmt, fill, fore) in [
+        (0u16, 0u16, 0u32, 64u16),
+        (5, 0, 0, 64),
+        (0, 164, 0, 64),
+        (5, 0, 1, 0x12),
+    ] {
+        let mut x = vec![0u8; 20];
+        x[0..2].copy_from_slice(&font.to_le_bytes());
+        x[2..4].copy_from_slice(&fmt.to_le_bytes());
+        x[14..18].copy_from_slice(&(fill << 26).to_le_bytes());
+        x[18..20].copy_from_slice(&fore.to_le_bytes());
+        g.extend(biff(0x00E0, &x));
+    }
+    let mut sst_rec = Vec::new();
+    sst_rec.extend_from_slice(&(sst.len() as u32).to_le_bytes());
+    sst_rec.extend_from_slice(&(sst.len() as u32).to_le_bytes());
+    for s in sst {
+        sst_rec.extend(xl_str(s, true));
+    }
+    // BOUNDSHEET records with placeholder offsets, patched below.
+    let mut bs_at = Vec::new();
+    for (name, state, kind, _) in sheets {
+        bs_at.push(g.len() + 4);
+        g.extend(biff(
+            0x0085,
+            &[&[0u8; 4][..], &[*state, *kind], &xl_str(name, false)].concat(),
+        ));
+    }
+    g.extend(biff(0x00FC, &sst_rec));
+    g.extend(biff(0x000A, &[]));
+    let mut out = g;
+    for (k, (_, _, _, cells)) in sheets.iter().enumerate() {
+        let pos = out.len() as u32;
+        out[bs_at[k]..bs_at[k] + 4].copy_from_slice(&pos.to_le_bytes());
+        out.extend(bof(0x0010));
+        if k == 0 {
+            out.extend_from_slice(sheet_extra);
+        }
+        for (row, col, isst, xf) in cells.iter() {
+            let mut c = Vec::new();
+            for v in [*row, *col, *xf] {
+                c.extend_from_slice(&v.to_le_bytes());
+            }
+            c.extend_from_slice(&isst.to_le_bytes());
+            out.extend(biff(0x00FD, &c));
+        }
+        out.extend(biff(0x000A, &[]));
+    }
+    cfb_file(&[("/Workbook", out)])
+}
+
+#[test]
+fn xls_cells_hidden_content_and_structure() {
+    let sst = [
+        "Name",
+        "Value",
+        INJECTION,
+        "semicolon hidden",
+        "white on dark",
+        "in hidden sheet",
+        "very hidden text",
+        "hidden row text",
+    ];
+    let visible: &[(u16, u16, u32, u16)] = &[
+        (0, 0, 0, 0),
+        (0, 1, 1, 0),
+        (1, 0, 2, 1),
+        (1, 1, 3, 2),
+        (2, 0, 4, 3),
+        (5, 0, 7, 0),
+    ];
+    let hidden_sheet: &[(u16, u16, u32, u16)] = &[(0, 0, 5, 0)];
+    let very_hidden: &[(u16, u16, u32, u16)] = &[(0, 0, 6, 0)];
+    // Sheet 1 extras: hidden row 5, header, a comment (NOTE + TXO + CONTINUE),
+    // a hyperlink with a file moniker.
+    let mut extra = Vec::new();
+    let mut row = vec![0u8; 16];
+    row[0..2].copy_from_slice(&5u16.to_le_bytes());
+    row[12..14].copy_from_slice(&0x20u16.to_le_bytes());
+    extra.extend(biff(0x0208, &row));
+    extra.extend(biff(0x0014, &xl_str("page header text", true)));
+    let mut txo = vec![0u8; 18];
+    let comment = "comment text here";
+    txo[10..12].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+    extra.extend(biff(0x01B6, &txo));
+    extra.extend(biff(0x003C, &[&[0u8][..], comment.as_bytes()].concat()));
+    let mut hlink = vec![0u8; 32];
+    hlink.extend_from_slice(b"\x03\x03\x00\x00\x00\x00\x00\x00\xC0\x00\x00\x00\x00\x00\x00\x46");
+    extra.extend(biff(0x01B8, &hlink));
+    let xls = xls_file(
+        &[
+            ("Data", 0, 0, visible),
+            ("Hidden", 1, 0, hidden_sheet),
+            ("Secret", 2, 0, very_hidden),
+        ],
+        &sst,
+        &[],
+        &extra,
+    );
+    let r = run(xls, Some("application/vnd.ms-excel"));
+    let f = fwd(&r);
+    assert!(f.starts_with("[document: XLS, 3 sheets]"), "{f}");
+    for t in [
+        "Name\tValue",
+        INJECTION,
+        "white on dark",
+        "page header text",
+        "comment text here",
+        "in hidden sheet",
+        "very hidden text",
+    ] {
+        assert!(f.contains(t), "{t} missing\n{}", dump(&r));
+    }
+    let h = signal(&r, "doc.hidden_text").expect("hidden");
+    assert!(
+        h.detail.contains("white text in cells: 29 chars"),
+        "{}",
+        h.detail
+    );
+    assert!(
+        h.detail.contains(";;;") && h.detail.contains("very hidden sheet"),
+        "{}",
+        h.detail
+    );
+    let m = signal(&r, "doc.hidden_content").expect("hidden content");
+    assert!(
+        m.detail.contains("hidden sheet") && m.detail.contains("hidden row"),
+        "{}",
+        m.detail
+    );
+    assert!(high(&r, "doc.external_reference"), "{}", dump(&r));
+    assert_forward_inspected(&r);
+    // Excel 4.0 macro sheet, DDE link, encryption.
+    let supbook = {
+        let path = "cmd\u{3}/c calc";
+        let mut d = 1u16.to_le_bytes().to_vec();
+        d.extend_from_slice(&(path.len() as u16).to_le_bytes());
+        d.push(0);
+        d.extend_from_slice(path.as_bytes());
+        biff(0x01AE, &d)
+    };
+    let r = run(xls_file(&[("Macro1", 0, 1, &[])], &[], &supbook, &[]), None);
+    assert!(
+        high(&r, "doc.ole_macro") && high(&r, "doc.dde"),
+        "{}",
+        dump(&r)
+    );
+    let e = run_cfg(
+        xls_file(&[("S", 0, 0, &[])], &[], &biff(0x002F, &[0u8; 6]), &[]),
+        None,
+        None,
+        &DocumentConfig::default(),
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("encrypted"), "{e}");
+    let mut cfg = DocumentConfig::default();
+    cfg.formats.legacy_office = false;
+    assert!(run_cfg(
+        xls_file(&[("S", 0, 0, &[])], &[], &[], &[]),
+        None,
+        None,
+        &cfg
+    )
+    .is_err());
+}
+
+#[test]
+fn xls_and_ppt_real_files() {
+    let r = run(fixture("xls_macro.xls"), None);
+    assert!(fwd(&r).contains("This is a macro workbook"), "{}", dump(&r));
+    let m = signal(&r, "doc.ole_macro").expect("macro");
+    assert!(
+        m.severity == Severity::High && m.detail.contains("Module1"),
+        "{}",
+        m.detail
+    );
+    let r = run(
+        fixture("ppt_basic.ppt"),
+        Some("application/vnd.ms-powerpoint"),
+    );
+    let f = fwd(&r);
+    assert!(f.starts_with("[document: PPT, 2 slides]"), "{f}");
+    assert!(
+        f.contains("--- slide 1 ---\nThis is a test title"),
+        "{}",
+        dump(&r)
+    );
+    assert!(f.contains("It has several blocks of text"), "{}", dump(&r));
+    assert!(
+        r.max_severity().is_none_or(|s| s < Severity::Medium),
+        "{}",
+        dump(&r)
+    );
+    let r = run(fixture("ppt_comments.ppt"), None);
+    assert!(fwd(&r).contains("With a comment on it"), "{}", dump(&r));
+    let r = run(fixture("ppt_macro.ppt"), None);
+    assert!(high(&r, "doc.ole_macro"), "{}", dump(&r));
+    let r = run(fixture("ppt_ole.ppt"), None);
+    assert!(high(&r, "doc.embedded_object"), "{}", dump(&r));
+    let e = run_cfg(
+        fixture("ppt_encrypted.ppt"),
+        None,
+        None,
+        &DocumentConfig::default(),
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("encrypted"), "{e}");
+    // Password-protected OOXML (EncryptionInfo + EncryptedPackage) and MSG.
+    let e = run_cfg(
+        cfb_file(&[
+            ("/EncryptionInfo", vec![0; 8]),
+            ("/EncryptedPackage", vec![0; 8]),
+        ]),
+        None,
+        None,
+        &DocumentConfig::default(),
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("encrypted"), "{e}");
+    let e = run_cfg(
+        cfb_file(&[("/__substg1.0_0037001F", vec![0; 8])]),
+        None,
+        None,
+        &DocumentConfig::default(),
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("MSG"), "{e}");
 }

@@ -58,6 +58,15 @@ hwplib / hwpxlib sample documents (Apache License 2.0)
   https://github.com/neolord0/hwpxlib (testFile/), Copyright neolord0,
   Apache License 2.0 (text in the LICENSE file of this repository).
 
+Apache POI test data (Apache License 2.0)
+
+  crates/shield-media/tests/fixtures/doc_*.doc, xls_*.xls and ppt_*.ppt are
+  unmodified files of the Apache POI test-data directory
+  (https://github.com/apache/poi, test-data/document, spreadsheet,
+  slideshow). Apache POI, Copyright The Apache Software Foundation; this
+  product includes software developed at The Apache Software Foundation
+  (https://www.apache.org/). Apache License 2.0.
+
 -------------------------------------------------------------------------------
 Model files (not in the source repository or the binary)
 -------------------------------------------------------------------------------
