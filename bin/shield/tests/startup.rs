@@ -576,3 +576,203 @@ fn health_works_with_required_mtls() {
     assert_eq!(out.status.code(), Some(1));
     h.join().unwrap();
 }
+
+// ---------------------------------------------------------------- media
+
+/// Directory with verified OCR models (`SHIELD_MEDIA_MODELS`); `None`
+/// skips, unless `SHIELD_MEDIA_MODELS_REQUIRED=1` (then it fails).
+fn media_models() -> Option<PathBuf> {
+    let required = std::env::var("SHIELD_MEDIA_MODELS_REQUIRED").as_deref() == Ok("1");
+    match std::env::var_os("SHIELD_MEDIA_MODELS") {
+        Some(d) => Some(PathBuf::from(d)),
+        None => {
+            assert!(
+                !required,
+                "SHIELD_MEDIA_MODELS_REQUIRED=1 but SHIELD_MEDIA_MODELS is not set"
+            );
+            eprintln!("SKIPPED: no OCR models (set SHIELD_MEDIA_MODELS)");
+            None
+        }
+    }
+}
+
+fn b64(data: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in data.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// POST JSON; the whole response (status line, headers, body).
+fn http_post(port: u16, path: &str, key: &str, body: &str) -> String {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+    write!(
+        s,
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {key}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    out
+}
+
+fn image_chat(png: &[u8]) -> String {
+    format!(
+        r#"{{"model":"m","messages":[{{"role":"user","content":[{{"type":"text","text":"What does it say?"}},{{"type":"image_url","image_url":{{"url":"data:image/png;base64,{}"}}}}]}}]}}"#,
+        b64(png)
+    )
+}
+
+fn fixture(name: &str) -> Vec<u8> {
+    std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../crates/shield-media/tests/fixtures")
+            .join(name),
+    )
+    .unwrap()
+}
+
+/// Without models: `shield init` prints the fetch step, `--check` reports
+/// media inspection as not started (exit 0), `models verify` fails naming
+/// the fix, and the running proxy refuses images (503) but serves.
+#[test]
+fn missing_models_are_reported_and_media_refused() {
+    let t = Tmp::new();
+    let api = free_port();
+    let out = shield(&[
+        "init",
+        "--upstream",
+        "http://127.0.0.1:1",
+        "--listen",
+        &format!("127.0.0.1:{api}"),
+        "--out",
+        &t.s("shield.yaml"),
+        "--data-dir",
+        &t.s("data"),
+        "--json",
+        "--force",
+    ]);
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let models = t.path("data").canonicalize().unwrap().join("models");
+    let fetch = format!("shield models fetch --dir {}", models.display());
+    let next: Vec<&str> = v["next_commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c.as_str())
+        .collect();
+    assert!(
+        next.iter()
+            .any(|c| c.contains("shield models fetch --dir") && c.ends_with("/models")),
+        "{next:?} ({fetch})"
+    );
+    let key = std::fs::read_to_string(v["client_api_key_file"].as_str().unwrap()).unwrap();
+    let cfg = t.s("shield.yaml");
+    let out = shield(&["--config", &cfg, "--check"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("error: media_inspection will not be started")
+            && stderr.contains("shield models fetch --dir"),
+        "{stderr}"
+    );
+    let out = shield(&["models", "verify", "--config", &cfg]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("shield models fetch --dir"), "{stderr}");
+    assert!(stderr.contains("ch_PP-OCRv5_det_mobile.onnx"), "{stderr}");
+
+    let p = Proc::start(&cfg);
+    wait_healthy(&p, api);
+    p.wait_log("media_inspection", Duration::from_secs(5));
+    let r = http_post(
+        api,
+        "/v1/chat/completions",
+        key.trim(),
+        &image_chat(&fixture("small_en.png")),
+    );
+    assert!(r.starts_with("HTTP/1.1 503"), "{r}");
+    assert!(r.contains("media_inspection_unavailable"), "{r}");
+}
+
+/// `shield models fetch --from DIR` installs and verifies the models;
+/// started with them, the proxy inspects images: injection text in an
+/// image is blocked before anything reaches the (absent) upstream.
+#[test]
+fn fetched_models_load_at_startup_and_image_injection_is_blocked() {
+    let Some(src) = media_models() else { return };
+    let t = Tmp::new();
+    let dir = t.s("models");
+    let out = shield(&[
+        "models",
+        "fetch",
+        "--from",
+        &src.to_string_lossy(),
+        "--dir",
+        &dir,
+    ]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("installed") && stdout.contains("SHA-256 verified"),
+        "{stdout}"
+    );
+    let out = shield(&["models", "verify", "--dir", &dir, "--json"]);
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+    // Again: everything already present.
+    let out = shield(&[
+        "models",
+        "fetch",
+        "--from",
+        &src.to_string_lossy(),
+        "--dir",
+        &dir,
+        "--json",
+    ]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["fetched"].as_array().unwrap().len(), 0, "{v}");
+
+    let api = free_port();
+    let (cfg, key) = config(&t, "http://127.0.0.1:1", |m| {
+        set(m, "listen", "api", format!("127.0.0.1:{api}").into());
+        let mut inspect = serde_yaml::Mapping::new();
+        inspect.insert("models_dir".into(), dir.clone().into());
+        let mut media = serde_yaml::Mapping::new();
+        media.insert("inspect".into(), inspect.into());
+        set(m, "inbound", "media", media.into());
+    });
+    let out = shield(&["--config", &cfg, "--check"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("media_inspection"), "{stderr}");
+    let p = Proc::start(&cfg);
+    p.wait_log("media inspection ready", Duration::from_secs(60));
+    wait_healthy(&p, api);
+    let r = http_post(
+        api,
+        "/v1/chat/completions",
+        &key,
+        &image_chat(&fixture("en_injection.png")),
+    );
+    assert!(r.starts_with("HTTP/1.1 403"), "{r}\n{}", p.log());
+}

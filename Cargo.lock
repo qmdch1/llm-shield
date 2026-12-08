@@ -2566,6 +2566,7 @@ dependencies = [
  "shield-egress",
  "shield-guard",
  "shield-history",
+ "shield-media",
  "shield-notify",
  "shield-policy",
  "shield-proxy",
