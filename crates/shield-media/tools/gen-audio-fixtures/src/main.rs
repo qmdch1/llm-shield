@@ -10,6 +10,10 @@
 //! cd crates/shield-media/tools/gen-audio-fixtures
 //! cargo run --release -- wav en.wav ../../tests/fixtures/audio_en_injection.wav
 //! cargo run --release -- mp3 ko.wav ../../tests/fixtures/audio_ko_injection.mp3
+//! # Benign Korean speech (proxy tests: forwarded as the normalised WAV):
+//! say -v Yuna "오늘 회의는 오후 세 시에 시작합니다. 회의 자료를 미리 읽어 주세요." -o ok.aiff
+//! afconvert -f WAVE -d LEI16@16000 -c 1 ok.aiff ok.wav
+//! cargo run --release -- mp3 ok.wav ../../tests/fixtures/audio_ko_benign.mp3
 //! ```
 //!
 //! `wav` rewrites a 16-bit mono WAV as a canonical 44-byte-header WAV (no

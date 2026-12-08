@@ -15,6 +15,8 @@ fn rt() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
+/// Without any model the inspector still builds (text-based documents
+/// need none); images are a typed `ModelsMissing` naming the files.
 #[test]
 fn missing_models_are_a_typed_error() {
     let dir = tempfile::tempdir().unwrap();
@@ -22,7 +24,13 @@ fn missing_models_are_a_typed_error() {
         models_dir: dir.path().to_path_buf(),
         ..Default::default()
     };
-    let e = MediaInspector::new(&cfg).unwrap_err();
+    let insp = MediaInspector::new(&cfg).expect("builds without models");
+    let e = insp
+        .inspect(
+            &shield_media::MediaInput::image(common::png_rgb(&image::RgbImage::new(8, 8)), None),
+            insp.deadline_for(shield_media::MediaKind::Image),
+        )
+        .unwrap_err();
     match &e {
         MediaError::ModelsMissing { problems, .. } => {
             assert_eq!(problems.len(), 3, "{problems:?}");
@@ -34,6 +42,73 @@ fn missing_models_are_a_typed_error() {
     }
     assert_eq!(e.http_status(), 503);
     assert_eq!(e.code(), "media_models_missing");
+    // The file check without loading agrees with the inspector.
+    assert_eq!(
+        shield_media::Availability::check(&cfg),
+        *insp.availability()
+    );
+}
+
+/// `--from DIR` (air-gapped): the Whisper files may keep the Hugging Face
+/// repository layout; files missing from the directory are all reported
+/// before anything is copied.
+#[test]
+fn fetch_from_directory_accepts_the_hugging_face_layout() {
+    let Some(src) = common::models_dir() else {
+        return;
+    };
+    let hf = tempfile::tempdir().unwrap();
+    // config.json + tokenizer.json of whisper-small, as `huggingface-cli
+    // download openai/whisper-small --local-dir hf/whisper-small` writes
+    // them (the weights work the same way; skipped for size).
+    let small = hf.path().join("whisper-small");
+    fs::create_dir_all(&small).unwrap();
+    let pick = |role| REGISTRY.iter().find(|m| m.role == role).unwrap();
+    let cfg = pick(models::ModelRole::SpeechConfig(
+        shield_media::audio::SpeechModel::WhisperSmall,
+    ));
+    let tok = pick(models::ModelRole::SpeechTokenizer);
+    if fs::metadata(src.join(cfg.file)).is_err() {
+        assert!(
+            std::env::var("SHIELD_MEDIA_MODELS_REQUIRED").as_deref() != Ok("1"),
+            "speech files missing"
+        );
+        return;
+    }
+    fs::copy(src.join(cfg.file), small.join("config.json")).unwrap();
+    fs::copy(src.join(tok.file), small.join("tokenizer.json")).unwrap();
+    assert_eq!(
+        models::source_names(cfg),
+        ["whisper-small.config.json", "whisper-small/config.json"]
+    );
+    let dst = tempfile::tempdir().unwrap();
+    let r = rt()
+        .block_on(models::fetch_only(
+            dst.path(),
+            &ModelSource::Dir(hf.path().to_path_buf()),
+            &[cfg, tok],
+        ))
+        .unwrap();
+    assert_eq!(r.fetched, [cfg.file, tok.file]);
+    models::verify_files(dst.path(), &[cfg, tok]).unwrap();
+    // Missing files: one error naming all of them, nothing copied.
+    let empty = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let files: Vec<&'static models::ModelFile> = models::required_for(&InspectConfig::default());
+    match rt().block_on(models::fetch_only(
+        dst.path(),
+        &ModelSource::Dir(empty.path().to_path_buf()),
+        &files,
+    )) {
+        Err(FetchError::MissingSource { files: missing, .. }) => {
+            assert_eq!(missing.len(), files.len(), "{missing:?}");
+            assert!(missing
+                .iter()
+                .any(|f| f == "whisper-small.safetensors or whisper-small/model.safetensors"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(fs::read_dir(dst.path()).unwrap().count(), 0);
 }
 
 #[test]
@@ -41,7 +116,8 @@ fn tampered_model_is_refused() {
     let src = tempfile::tempdir().unwrap();
     // Right size, wrong content (OCR files only: the speech weights are
     // hundreds of MB; their checks are the same code).
-    for m in models::required(&[OcrLanguage::Korean, OcrLanguage::English]) {
+    let ocr = models::required(&[OcrLanguage::Korean, OcrLanguage::English]);
+    for m in &ocr {
         fs::write(src.path().join(m.file), vec![0u8; m.size as usize]).unwrap();
     }
     let e = models::verify(src.path(), &[OcrLanguage::Korean]).unwrap_err();
@@ -49,17 +125,19 @@ fn tampered_model_is_refused() {
     // Fetching from that directory fails on the checksum and leaves no
     // file behind under the final or a temporary name.
     let dst = tempfile::tempdir().unwrap();
-    let r = rt().block_on(models::fetch(
+    let r = rt().block_on(models::fetch_only(
         dst.path(),
         &ModelSource::Dir(src.path().to_path_buf()),
+        &ocr,
     ));
     assert!(matches!(r, Err(FetchError::Checksum { .. })), "{r:?}");
     assert_eq!(fs::read_dir(dst.path()).unwrap().count(), 0);
     // Wrong size is caught before hashing.
     fs::write(src.path().join(REGISTRY[0].file), b"short").unwrap();
-    let r = rt().block_on(models::fetch(
+    let r = rt().block_on(models::fetch_only(
         dst.path(),
         &ModelSource::Dir(src.path().to_path_buf()),
+        &ocr,
     ));
     assert!(matches!(r, Err(FetchError::Size { .. })), "{r:?}");
     assert_eq!(fs::read_dir(dst.path()).unwrap().count(), 0);

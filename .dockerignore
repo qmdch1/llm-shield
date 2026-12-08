@@ -17,3 +17,11 @@ secrets/
 .env.*
 *.sqlite
 *.db
+# Local model and fixture caches (never part of the build context: the image fetches its own
+# models, or takes them from `--build-context shield-models=DIR`)
+.cache/
+models/
+target-msrv/
+crates/shield-media/tools/*/target/
+**/*.onnx
+**/*.safetensors

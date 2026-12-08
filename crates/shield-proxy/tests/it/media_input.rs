@@ -77,10 +77,12 @@ async fn media_are_refused_while_inspection_is_unavailable() {
     assert_eq!(s.mock.hits(), 1);
 }
 
-/// Models missing at startup: `start_media_inspection` explains how to fix
-/// it (`shield models fetch --dir ...`), and media are refused.
+/// Models missing at startup: the inspector still loads (text-based
+/// documents need no model), `start_media_inspection` reports the
+/// degraded kinds with the fix (`shield models fetch --dir ...`), images
+/// are refused and a text file is inspected and forwarded.
 #[tokio::test]
-async fn missing_models_fail_the_load_with_the_fetch_command() {
+async fn missing_models_degrade_the_load_with_the_fetch_command() {
     let dir = std::env::temp_dir().join(format!("shield-no-models-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let models = dir.display().to_string();
@@ -97,16 +99,35 @@ async fn missing_models_fail_the_load_with_the_fetch_command() {
     )
     .await;
     assert_eq!(s.state.media_inspect_config().models_dir, dir);
-    let why = s.state.start_media_inspection().await.unwrap_err();
+    let ready = s.state.start_media_inspection().await.expect("loads");
+    let why = ready.degraded().expect("degraded");
     assert!(
         why.contains("shield models fetch") && why.contains(&dir.display().to_string()),
         "{why}"
     );
-    assert!(!s.state.media_inspection_available());
+    assert!(
+        why.starts_with("image: missing OCR models, document: ok (scanned pages: refused"),
+        "{why}"
+    );
+    assert!(why.contains("images, image-only (scanned) document pages, audio are refused"));
+    assert!(s.state.media_inspection_available());
     let body = image_body("hi", &format!("data:image/png;base64,{}", png(8)));
     let (status, text) = status_text(s.chat(body).await).await;
     assert_eq!(status, 503, "{text}");
     assert!(text.contains("media_inspection_unavailable"), "{text}");
+    assert!(text.contains("cannot inspect images"), "{text}");
+    let file = serde_json::json!({"model":"m","messages":[{"role":"user","content":[
+        {"type":"file","file":{"file_data":"data:text/plain;base64,TWVldGluZyBhdCB0aHJlZS4K",
+         "filename":"notes.txt"}}]}]});
+    let (status, text) = status_text(s.chat(file).await).await;
+    assert_eq!(status, 200, "{text}");
+    assert!(
+        s.mock.last().2["messages"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Meeting at three."),
+        "forwarded as text"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 

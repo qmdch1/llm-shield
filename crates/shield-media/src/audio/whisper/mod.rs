@@ -23,7 +23,7 @@
 pub(crate) mod mel;
 mod model;
 pub(crate) mod ops;
-mod safetensors;
+pub(crate) mod safetensors;
 mod tokenizer;
 
 use crate::deadline::Deadline;
@@ -89,11 +89,15 @@ const TIME_PRECISION: f32 = 0.02;
 const MAX_INITIAL_TIMESTAMP: u32 = 50;
 
 impl Whisper {
-    /// Builds the model from the verified file contents.
-    pub fn load(config: &[u8], tokenizer: &[u8], weights: &[u8]) -> Result<Self, String> {
+    /// Builds the model from the verified config and tokenizer contents and
+    /// the verified weights (read with [`safetensors::Tensors::read`]).
+    pub fn load(
+        config: &[u8],
+        tokenizer: &[u8],
+        tensors: safetensors::Tensors,
+    ) -> Result<Self, String> {
         let dims = Dims::from_config(config)?;
         let tok = Tokenizer::from_json(tokenizer, dims.vocab)?;
-        let tensors = safetensors::Tensors::parse(weights)?;
         let mut suppress = vec![false; dims.vocab];
         for &t in &dims.suppress_tokens {
             if let Some(s) = suppress.get_mut(t as usize) {

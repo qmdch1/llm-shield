@@ -2,6 +2,17 @@
 # LLM Shield image. Build: docker build -t llm-shield .
 # Base images are pinned by digest (tag kept for readability). Refresh with Dependabot
 # (docker ecosystem) or: curl the registry manifest digest for the tag.
+
+# Optional local copy of the media inspection models (air-gapped builds, CI cache):
+#   docker build --build-context shield-models=/path/to/models -t llm-shield .
+# The directory holds the files under their registry names (`shield models verify --all` lists
+# them) or the Whisper files in the Hugging Face layout (whisper-small/model.safetensors, ...).
+# By default this stage is empty and the files are downloaded from their pinned URLs.
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS empty
+WORKDIR /empty
+FROM scratch AS shield-models
+COPY --from=empty /empty/ /
+
 FROM rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS builder
 WORKDIR /src
 COPY . .
@@ -9,13 +20,19 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked -p shield \
     && install -D target/release/shield /out/shield
-# Media inspection models (OCR): every image, audio clip and file is inspected inside Shield,
-# and without the models media are refused. The binary downloads the pinned files and verifies
-# size and SHA-256 of each (any mismatch fails the build); they are baked into the image so
-# containers work out of the box. Air-gapped builds: --build-arg SHIELD_MODELS_MIRROR=https://...
-# (an HTTPS mirror holding the files under their registry names).
+# Media inspection models: every image, audio clip and file is inspected inside Shield, and
+# the kinds whose models are missing are refused. The binary fetches exactly the set the
+# default settings need -- the OCR detector + Korean recogniser + dictionary (images, scanned
+# pages; ~18 MB) and Whisper small + config + tokenizer (audio; ~970 MB): 6 files, ~988 MB --
+# and verifies size and SHA-256 of each (any mismatch fails the build). They are baked into
+# the image so containers work out of the box. Other sources: the shield-models build context
+# above, or --build-arg SHIELD_MODELS_MIRROR=https://... (an HTTPS mirror holding the files
+# under their registry names). A deployment that sets inbound.media.inspect.audio.model:
+# whisper-base or languages: [english] mounts its own models directory instead.
 ARG SHIELD_MODELS_MIRROR=""
-RUN if [ -n "$SHIELD_MODELS_MIRROR" ]; then set -- --mirror "$SHIELD_MODELS_MIRROR"; fi \
+RUN --mount=type=bind,from=shield-models,target=/models-src \
+    if [ -n "$(ls -A /models-src)" ]; then set -- --from /models-src; \
+    elif [ -n "$SHIELD_MODELS_MIRROR" ]; then set -- --mirror "$SHIELD_MODELS_MIRROR"; fi \
     && /out/shield models fetch --dir /out/models "$@" \
     && /out/shield models verify --dir /out/models
 
@@ -27,6 +44,8 @@ RUN apt-get update \
     && useradd --system --uid 10001 --gid shield --no-create-home --shell /usr/sbin/nologin shield \
     && install -d -o shield -g shield -m 0700 /etc/shield /var/lib/shield
 COPY --from=builder /out/shield /usr/local/bin/shield
+# License and third-party notices (Adobe CMap data in the binary, the model files below).
+COPY LICENSE NOTICE /usr/share/doc/shield/
 # Read-only, root-owned models outside the data volume (updated with the image); the proxy
 # finds them through SHIELD_MODELS_DIR unless inbound.media.inspect.models_dir says otherwise.
 COPY --from=builder /out/models/ /usr/share/shield/models/
@@ -38,8 +57,11 @@ EXPOSE 8443
 # Liveness: `shield health` GETs /healthz on the API listener derived from the config
 # (no auth, no upstream call, no event; the image has no curl). It proves the listener
 # is serving, not that the model answers: use `shield doctor --self-test` for that.
-# The start period covers loading and warming up the media inspection models.
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+# The start period covers verifying and loading the media inspection models (~1 GB with
+# whisper-small: about a second on a fast disk, longer on slow ones). Memory: ~1.3 GB
+# resident with the default models (also the peak while they load), plus ~250 MB per
+# concurrent image and 100-200 MB per audio inspection: plan for ~3 GB under load.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
     CMD ["shield", "--config", "/etc/shield/shield.yaml", "health"]
 ENTRYPOINT ["shield"]
 # First run: `docker run --rm -v shield-etc:/etc/shield -v shield-data:/var/lib/shield IMAGE init

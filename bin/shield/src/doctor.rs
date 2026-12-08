@@ -397,26 +397,34 @@ pub fn check_exposure(cfg: &Config) -> Check {
     }
 }
 
-/// Media inspection: models present and verified (images, audio and files
-/// are inspected), missing (warn: they are refused, text works), or media
-/// turned off.
+/// Media inspection per kind: every configured engine's models present
+/// and verified (ok), some missing (warn: those kinds are refused, text
+/// and the other kinds work), invalid settings (warn: all refused), or
+/// media turned off.
 pub fn check_media(cfg: &Config) -> Check {
     if !cfg.inbound.media.enabled() {
         return check(
             "media",
             Status::Info,
-            "images, audio and files are refused (inbound.media.max_items: 0)",
+            "images, audio and files are refused (inbound.media.max_items: 0; no model is loaded)",
         );
     }
-    match crate::preflight::media_problem(cfg) {
+    if let Some(crate::preflight::MediaProblem::Disabled(why)) =
+        crate::preflight::media_problem(cfg, crate::preflight::MediaCheck::Settings)
+    {
+        return check("media", Status::Warn, why);
+    }
+    // One pass over the model files (about 1 GB with whisper-small).
+    let a = shield_media::Availability::check(&shield_proxy::inspect_config(cfg));
+    match shield_proxy::media_degraded_reason(&a) {
         Some(why) => check("media", Status::Warn, why),
         None => check(
             "media",
             Status::Ok,
             format!(
-                "media inspection models verified in {}: images, audio and files are inspected \
-                 before they are forwarded",
-                cfg.media_models_dir().display()
+                "{} (models verified in {}): every item is inspected before it is forwarded",
+                a.summary(),
+                a.models_dir.display()
             ),
         ),
     }
@@ -873,6 +881,42 @@ mod tests {
             "upstream: {{ url: 'http://127.0.0.1:1' }}\nauth: {{ keys: [ {{ id: a, key: secret }} ] }}\n{extra}"
         );
         Config::from_yaml_str_with(&base, |_| None).unwrap()
+    }
+
+    /// `shield doctor` reports media inspection per kind: off (info),
+    /// models missing (warn naming each kind and the fix), all verified
+    /// (ok with the per-kind summary).
+    #[test]
+    fn media_check_reports_each_kind() {
+        let c = check_media(&cfg_with("inbound: { media: { max_items: 0 } }\n"));
+        assert_eq!(c.status, Status::Info);
+        let dir = std::env::temp_dir().join(format!("shield-doctor-media-{}", std::process::id()));
+        let c = check_media(&cfg_with(&format!(
+            "inbound: {{ media: {{ inspect: {{ models_dir: {dir:?}, audio: {{ enabled: false }} }} }} }}\n"
+        )));
+        assert_eq!(c.status, Status::Warn);
+        assert!(
+            c.message.starts_with(
+                "image: missing OCR models, document: ok (scanned pages: refused, OCR models \
+                 missing), audio: disabled (refused) — run `shield models fetch --dir"
+            ),
+            "{}",
+            c.message
+        );
+        if let Some(m) = std::env::var_os("SHIELD_MEDIA_MODELS") {
+            let c = check_media(&cfg_with(&format!(
+                "inbound: {{ media: {{ inspect: {{ models_dir: {:?} }} }} }}\n",
+                std::path::PathBuf::from(m)
+            )));
+            assert_eq!(c.status, Status::Ok, "{}", c.message);
+            assert!(
+                c.message.starts_with(
+                    "image: ok, document: ok (scanned pages: ok), audio: ok (whisper-small)"
+                ),
+                "{}",
+                c.message
+            );
+        }
     }
 
     #[test]

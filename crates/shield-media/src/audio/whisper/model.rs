@@ -83,7 +83,7 @@ struct Norm {
 }
 
 impl Norm {
-    fn load(t: &Tensors<'_>, p: &str, d: usize) -> Result<Self, String> {
+    fn load(t: &Tensors, p: &str, d: usize) -> Result<Self, String> {
         Ok(Self {
             w: t.f32(&format!("{p}.weight"), &[d])?,
             b: t.f32(&format!("{p}.bias"), &[d])?,
@@ -97,7 +97,7 @@ impl Norm {
     }
 }
 
-fn linear(t: &Tensors<'_>, p: &str, inp: usize, out: usize, bias: bool) -> Result<Linear, String> {
+fn linear(t: &Tensors, p: &str, inp: usize, out: usize, bias: bool) -> Result<Linear, String> {
     Ok(Linear {
         w: t.f32(&format!("{p}.weight"), &[out, inp])?,
         b: if bias {
@@ -119,7 +119,7 @@ struct Attn {
 }
 
 impl Attn {
-    fn load(t: &Tensors<'_>, p: &str, d: usize) -> Result<Self, String> {
+    fn load(t: &Tensors, p: &str, d: usize) -> Result<Self, String> {
         Ok(Self {
             q: linear(t, &format!("{p}.q_proj"), d, d, true)?,
             k: linear(t, &format!("{p}.k_proj"), d, d, false)?,
@@ -136,7 +136,7 @@ struct Mlp {
 }
 
 impl Mlp {
-    fn load(t: &Tensors<'_>, p: &str, d: usize, ffn: usize) -> Result<Self, String> {
+    fn load(t: &Tensors, p: &str, d: usize, ffn: usize) -> Result<Self, String> {
         Ok(Self {
             fc1: linear(t, &format!("{p}.fc1"), d, ffn, true)?,
             fc2: linear(t, &format!("{p}.fc2"), ffn, d, true)?,
@@ -184,7 +184,7 @@ pub(crate) struct Model {
 }
 
 impl Model {
-    pub fn load(dims: Dims, t: &Tensors<'_>) -> Result<Self, String> {
+    pub fn load(dims: Dims, t: &Tensors) -> Result<Self, String> {
         let d = dims.d;
         let e = "model.encoder";
         let conv = |name: &str, inp: usize| -> Result<Linear, String> {

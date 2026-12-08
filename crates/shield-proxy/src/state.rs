@@ -222,9 +222,12 @@ impl AppState {
     /// by SHA-256), warms up the OCR and makes media inspection available.
     /// Call once before serving when `inbound.media.max_items > 0`
     /// (otherwise every media item is refused with 503
-    /// `media_inspection_unavailable`). `Err` explains why media will be
-    /// refused and how to fix it (`shield models fetch`); text is served
-    /// normally either way. The caller logs it and announces the
+    /// `media_inspection_unavailable`; with `max_items: 0` nothing is
+    /// loaded). Engines load independently: `Ok` with
+    /// [`crate::MediaReady::degraded`] set means some kinds are refused
+    /// until their models are installed (`shield models fetch`). `Err`
+    /// explains why all media will be refused. Text is served normally
+    /// either way; the caller logs the reason and announces the
     /// [`crate::MEDIA_INSPECTION`] component as degraded.
     pub async fn start_media_inspection(&self) -> Result<crate::MediaReady, String> {
         if !self.inner.media.enabled() {
@@ -247,9 +250,16 @@ impl AppState {
         self.inner.media.set_unavailable(reason);
     }
 
-    /// Whether media items can be inspected now.
+    /// Whether media items can be inspected now (some kinds may still be
+    /// refused, see [`Self::media_availability`]).
     pub fn media_inspection_available(&self) -> bool {
         self.inner.media.available()
+    }
+
+    /// Which media kinds can be inspected (`None`: media inspection is not
+    /// started or unavailable).
+    pub fn media_availability(&self) -> Option<shield_media::Availability> {
+        self.inner.media.availability()
     }
 
     /// The media inspection settings of this state's configuration (models
@@ -271,11 +281,22 @@ impl AppState {
         self.inner.media.cache_hits()
     }
 
-    /// Takes every media inspection slot until the permit is dropped
-    /// (tests: a saturated inspection queue).
+    /// Takes every image / document inspection slot until the permit is
+    /// dropped (tests: a saturated inspection queue).
     #[doc(hidden)]
     pub fn hold_media_slots(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        self.inner.media.hold_all_slots()
+        self.inner
+            .media
+            .hold_all_slots(shield_media::MediaKind::Image)
+    }
+
+    /// Takes every audio inspection slot until the permit is dropped
+    /// (tests: audio has its own pool).
+    #[doc(hidden)]
+    pub fn hold_audio_slots(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.inner
+            .media
+            .hold_all_slots(shield_media::MediaKind::Audio)
     }
 
     pub(crate) fn integrity_probe_runs(&self) -> bool {

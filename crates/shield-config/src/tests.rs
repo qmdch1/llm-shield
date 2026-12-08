@@ -526,6 +526,12 @@ fn media_inspection_settings_defaults_and_validation() {
         (20, 60, 30)
     );
     assert!((1..=4).contains(&i.effective_concurrency()));
+    let a = &i.audio;
+    assert!(a.enabled);
+    assert_eq!(a.model, MediaSpeechModel::WhisperSmall);
+    assert_eq!(a.max_duration_s, 120);
+    assert!((1..=2).contains(&a.effective_concurrency()));
+    assert!((1..=4).contains(&a.effective_threads()));
     assert!(cfg
         .warnings()
         .iter()
@@ -543,7 +549,22 @@ fn media_inspection_settings_defaults_and_validation() {
     assert_eq!(i.deadline_s.audio, 60);
     assert_eq!(cfg.media_models_dir(), std::path::PathBuf::from("/opt/m"));
 
+    let cfg = load(
+        "inbound: { media: { inspect: { audio: { enabled: false, model: whisper-base, \
+         concurrency: 3, threads: 2, max_duration_s: 30 } } } }\n",
+    )
+    .unwrap();
+    let a = &cfg.inbound.media.inspect.audio;
+    assert!(!a.enabled);
+    assert_eq!(a.model, MediaSpeechModel::WhisperBase);
+    assert_eq!((a.effective_concurrency(), a.effective_threads()), (3, 2));
+    assert_eq!(a.max_duration_s, 30);
+
     for bad in [
+        "{ inspect: { audio: { model: whisper-large } } }",
+        "{ inspect: { audio: { max_duration_s: 0 } } }",
+        "{ inspect: { audio: { concurrency: 100 } } }",
+        "{ inspect: { audio: { nope: 1 } } }",
         "{ allow_uninspected: [image] }",
         "{ inspect: { max_side: 10 } }",
         "{ inspect: { jpeg_quality: 20 } }",

@@ -1,4 +1,6 @@
-//! Fetches the OCR models into a directory and verifies them.
+//! Fetches every model file of the registry (OCR and both Whisper sizes,
+//! ~1.3 GB) into a directory and verifies them. `shield models fetch`
+//! fetches only what a configuration needs.
 //!
 //! ```sh
 //! cargo run -p shield-media --example fetch_models -- <models_dir>                 # pinned HTTPS URLs

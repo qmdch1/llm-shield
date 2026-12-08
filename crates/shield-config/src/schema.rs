@@ -916,11 +916,22 @@ pub const MODELS_DIR_ENV: &str = "SHIELD_MODELS_DIR";
 /// `inbound.media.inspect`: the media inspection pipeline (mapped onto
 /// `shield_media::InspectConfig` by the proxy).
 ///
+/// The engines are independent: the OCR models serve images and scanned
+/// document pages, the speech model serves audio, text-based documents
+/// need no model. Missing models refuse only the kinds that need them
+/// (503 `media_inspection_unavailable`).
+///
 /// Memory: the OCR models take about 240 MB once; each concurrent image
 /// inspection peaks at about 250 MB (the text detector runs in tiles of at
-/// most 1024 x 1024 pixels). With the default concurrency (half the cores,
-/// at most 4) plan for about 1.3 GB on top of the proxy itself; lower
-/// `concurrency` on small hosts.
+/// most 1024 x 1024 pixels). The speech model takes about 1 GB resident
+/// with `whisper-small` (`whisper-base`: about 0.3 GB; loading streams the
+/// weights, so there is no extra peak) plus 100-200 MB per running audio
+/// inspection. Measured idle after startup (release build): text only
+/// ~140 MB, with the OCR models ~310 MB, with OCR + whisper-small ~1.25 GB.
+/// With the defaults plan for about 3 GB under load; on small
+/// hosts lower `concurrency`, use `audio.model: whisper-base` or set
+/// `audio.enabled: false` (audio is then refused and no speech model is
+/// loaded).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MediaInspectConfig {
@@ -971,6 +982,9 @@ pub struct MediaInspectConfig {
     /// takes longer is refused (503 `media_inspection_timeout`).
     #[serde(default)]
     pub deadline_s: MediaDeadlines,
+    /// Audio inspection (speech-to-text), see [`MediaAudioConfig`].
+    #[serde(default)]
+    pub audio: MediaAudioConfig,
 }
 
 impl Default for MediaInspectConfig {
@@ -979,16 +993,91 @@ impl Default for MediaInspectConfig {
     }
 }
 
+fn cores() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| n.get())
+}
+
 impl MediaInspectConfig {
-    /// The effective number of concurrent inspections (`concurrency`, or
-    /// for `0` half the cores, 1..=4).
+    /// The effective number of concurrent image / document inspections
+    /// (`concurrency`, or for `0` half the cores, 1..=4).
     pub fn effective_concurrency(&self) -> usize {
         if self.concurrency > 0 {
             return self.concurrency;
         }
-        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-        (cores / 2).clamp(1, 4)
+        (cores() / 2).clamp(1, 4)
     }
+}
+
+/// `inbound.media.inspect.audio`: audio clips are decoded, normalised to
+/// 16 kHz mono and transcribed by a Whisper model inside Shield; the
+/// transcript goes through the inbound detectors and the model receives
+/// the normalised WAV that was transcribed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaAudioConfig {
+    /// Inspect audio (default true). `false`: audio is refused (415
+    /// `media_kind_unsupported`) and no speech model is loaded or needed.
+    #[serde(default = "d_true")]
+    pub enabled: bool,
+    /// Speech model: `whisper-small` (default; ~967 MB file, ~1 GB
+    /// resident) or `whisper-base` (~290 MB, ~0.3 GB resident, about 3.5x
+    /// less CPU, weaker on fast or noisy Korean speech).
+    #[serde(default)]
+    pub model: MediaSpeechModel,
+    /// Audio inspections running at once, separate from `concurrency`
+    /// (each one uses `threads` cores and 100-200 MB). `0` (default) = an
+    /// eighth of the cores, 1..=2.
+    #[serde(default)]
+    pub concurrency: usize,
+    /// Threads one audio inspection uses. `0` (default) = the cores, at
+    /// most 4. The transcript does not depend on it.
+    #[serde(default)]
+    pub threads: usize,
+    /// Longest accepted clip, in seconds (longer: 413). Every 24 s is one
+    /// more recognition window: keep `deadline_s.audio` above the worst
+    /// case (~25-30 s for 120 s of dense speech with whisper-small on 4
+    /// threads).
+    #[serde(default = "d_audio_max_duration_s")]
+    pub max_duration_s: u64,
+}
+
+impl Default for MediaAudioConfig {
+    fn default() -> Self {
+        serde_yaml::from_str("{}").expect("defaults")
+    }
+}
+
+impl MediaAudioConfig {
+    /// The effective number of concurrent audio inspections
+    /// (`concurrency`, or for `0` an eighth of the cores, 1..=2).
+    pub fn effective_concurrency(&self) -> usize {
+        if self.concurrency > 0 {
+            return self.concurrency;
+        }
+        (cores() / 8).clamp(1, 2)
+    }
+
+    /// The effective threads per audio inspection (`threads`, or for `0`
+    /// the cores, 1..=4).
+    pub fn effective_threads(&self) -> usize {
+        if self.threads > 0 {
+            return self.threads;
+        }
+        cores().clamp(1, 4)
+    }
+}
+
+fn d_audio_max_duration_s() -> u64 {
+    120
+}
+
+/// Speech model (`inbound.media.inspect.audio.model`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MediaSpeechModel {
+    #[default]
+    WhisperSmall,
+    WhisperBase,
 }
 
 fn d_ocr_languages() -> Vec<MediaOcrLanguage> {
@@ -1138,6 +1227,16 @@ impl TryFrom<MediaConfigRaw> for MediaConfig {
                     "inbound.media.inspect.deadline_s.{k} must be 1..=600"
                 ));
             }
+        }
+        let a = &i.audio;
+        if a.concurrency > 16 {
+            errs.push("inbound.media.inspect.audio.concurrency must be <= 16".into());
+        }
+        if a.threads > 64 {
+            errs.push("inbound.media.inspect.audio.threads must be <= 64".into());
+        }
+        if !(1..=3600).contains(&a.max_duration_s) {
+            errs.push("inbound.media.inspect.audio.max_duration_s must be 1..=3600".into());
         }
         if !errs.is_empty() {
             return Err(errs.join("; "));

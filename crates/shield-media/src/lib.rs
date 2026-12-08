@@ -1,15 +1,21 @@
-//! Media inspection for LLM Shield: every image (and later audio clip and
-//! document) is inspected *inside* Shield before it is forwarded to the
-//! model, and what is forwarded is exactly what was inspected.
+//! Media inspection for LLM Shield: every image, audio clip and document
+//! is inspected *inside* Shield before it is forwarded to the model, and
+//! what is forwarded is exactly what was inspected.
 //!
 //! * Fail-closed: anything that cannot be inspected (unknown format, over
-//!   a limit, corrupt, deadline passed, models missing, kind not
-//!   implemented) is a [`MediaError`] and must be refused by the caller.
+//!   a limit, corrupt, deadline passed, models of that kind missing, kind
+//!   disabled) is a [`MediaError`] and must be refused by the caller.
 //! * The original bytes are never forwarded: images are decoded,
-//!   normalised and re-encoded ([`Forward`]), and OCR runs on the
-//!   re-encoded pixels.
-//! * Pure Rust: `image` (png, zune-jpeg, gif, image-webp) for decoding and
-//!   `tract` for the PaddleOCR ONNX models. No C/C++ libraries.
+//!   normalised and re-encoded ([`Forward`]) and OCR runs on the
+//!   re-encoded pixels; audio is decoded and forwarded as the 16 kHz WAV
+//!   that was transcribed; documents are replaced by their extracted text.
+//! * Engines are independent ([`Availability`]): the OCR models serve
+//!   images and scanned document pages, the speech model serves audio,
+//!   text-based documents need no model. A missing engine refuses only
+//!   its kinds.
+//! * Pure Rust: `image` (png, zune-jpeg, gif, image-webp) for decoding,
+//!   `tract` for the PaddleOCR ONNX models, an own Whisper implementation
+//!   for speech. No C/C++ libraries.
 //!
 //! # Usage (proxy side)
 //!
@@ -20,8 +26,9 @@
 //!
 //! # fn main() -> Result<(), shield_media::MediaError> {
 //! let cfg = InspectConfig { models_dir: "/var/lib/shield/models".into(), ..Default::default() };
-//! // Once at startup (loads and verifies the OCR models).
+//! // Once at startup (verifies and loads the models that are present).
 //! let inspector = Arc::new(MediaInspector::new(&cfg)?);
+//! println!("{}", inspector.availability().summary());
 //! // Per item, inside tokio::task::spawn_blocking (CPU-bound):
 //! let input = MediaInput::image(std::fs::read("photo.png").unwrap(), Some("image/png"));
 //! let deadline = Instant::now() + cfg.deadline_for(MediaKind::Image);
@@ -31,13 +38,13 @@
 //! # Ok(()) }
 //! ```
 //!
-//! See [`image`] for the pipeline and its residual risks, [`models`] for
-//! fetching the OCR models, [`audio`] / [`document`] for the extension
-//! points of the other kinds.
+//! See [`image`], [`audio`] and [`document`] for the pipelines and their
+//! residual risks, [`models`] for fetching the models.
 
 #![forbid(unsafe_code)]
 
 pub mod audio;
+mod availability;
 mod config;
 mod deadline;
 pub mod document;
@@ -51,6 +58,7 @@ mod types;
 
 use std::time::Instant;
 
+pub use availability::{Availability, EngineStatus};
 pub use config::{
     Background, ImageConfig, ImageLimits, InspectConfig, KindDeadlines, OcrConfig, OcrLanguage,
     OcrPasses, Reencode,
@@ -68,12 +76,15 @@ use ocr::OcrEngine;
 
 /// Inspects media items. Create once (it loads the models), share behind an
 /// `Arc`; [`inspect`](Self::inspect) takes `&self` and is safe to call from
-/// many threads at once (each call uses one CPU core).
+/// many threads at once (images and documents use one CPU core per call,
+/// audio [`AudioConfig::threads`](audio::AudioConfig::threads)).
 pub struct MediaInspector {
     cfg: InspectConfig,
-    ocr: OcrEngine,
+    /// `None`: the OCR models are missing or failed to load.
+    ocr: Option<OcrEngine>,
     audio: AudioEngine,
     document: DocumentEngine,
+    availability: Availability,
 }
 
 // Shared across request tasks behind an `Arc` (compile-time check).
@@ -86,25 +97,50 @@ impl std::fmt::Debug for MediaInspector {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MediaInspector")
             .field("cfg", &self.cfg)
+            .field("availability", &self.availability)
             .finish_non_exhaustive()
     }
 }
 
 impl MediaInspector {
-    /// Validates `cfg`, verifies (SHA-256) and loads the models.
+    /// Validates `cfg`, then verifies (size, SHA-256) and loads the models
+    /// of every engine that is configured and present: the OCR models
+    /// (images, scanned document pages) and the speech model (audio,
+    /// unless `audio.enabled` is false). A missing engine does not fail
+    /// construction: [`inspect`](Self::inspect) refuses only its kinds with
+    /// [`MediaError::ModelsMissing`], and [`availability`](Self::availability)
+    /// says which (fetch the models with [`models::fetch_only`] and
+    /// [`models::required_for`]). Each model is read once and shared by
+    /// every inspector of the process that uses the same models directory
+    /// (speech) or held once by this inspector (OCR).
     ///
-    /// Errors: [`MediaError::InvalidConfig`], [`MediaError::ModelsMissing`]
-    /// (fetch them with [`models::fetch`]), [`MediaError::Internal`] (a
-    /// model failed to load in the inference runtime).
+    /// Errors: [`MediaError::InvalidConfig`] only.
     pub fn new(cfg: &InspectConfig) -> Result<Self, MediaError> {
         cfg.validate().map_err(MediaError::InvalidConfig)?;
-        let models = models::load(&cfg.models_dir, &cfg.ocr.languages)?;
-        let ocr = OcrEngine::new(&models, &cfg.ocr)?;
+        let document = DocumentEngine::new(cfg)?;
+        let loaded = models::load(&cfg.models_dir, &cfg.ocr.languages)
+            .and_then(|m| OcrEngine::new(&m, &cfg.ocr));
+        let (ocr, ocr_status) = match loaded {
+            Ok(e) => (Some(e), EngineStatus::Ready),
+            Err(MediaError::ModelsMissing { problems, .. }) => {
+                (None, EngineStatus::Missing(problems))
+            }
+            Err(e) => (None, EngineStatus::Failed(e.to_string())),
+        };
+        let audio = AudioEngine::new(cfg)?;
+        let availability = Availability {
+            models_dir: cfg.models_dir.clone(),
+            ocr: ocr_status,
+            speech: audio.status().clone(),
+            speech_model: cfg.audio.model,
+            document_ocr: cfg.document.ocr_images,
+        };
         Ok(Self {
             cfg: cfg.clone(),
             ocr,
-            audio: AudioEngine::new(cfg)?,
-            document: DocumentEngine::new(cfg)?,
+            audio,
+            document,
+            availability,
         })
     }
 
@@ -112,11 +148,19 @@ impl MediaInspector {
         &self.cfg
     }
 
+    /// Which kinds this inspector can inspect (what was loaded).
+    pub fn availability(&self) -> &Availability {
+        &self.availability
+    }
+
     /// Compiles the OCR recogniser plans ahead of the first request
     /// (otherwise done lazily, ~0.5 s in total). Call it from a blocking
-    /// thread at startup.
+    /// thread at startup. Does nothing without the OCR models.
     pub fn warm_up(&self) -> Result<(), MediaError> {
-        self.ocr.warm_up()
+        match &self.ocr {
+            Some(ocr) => ocr.warm_up(),
+            None => Ok(()),
+        }
     }
 
     /// `Instant::now()` + the configured budget for `kind`.
@@ -127,8 +171,13 @@ impl MediaInspector {
     /// Inspects one item. Synchronous and CPU-bound: call it from
     /// `spawn_blocking`. Returns [`MediaError::DeadlineExceeded`] soon
     /// after `deadline` (checked between steps; the longest step is one
-    /// model run).
+    /// model run), [`MediaError::ModelsMissing`] at once for an image or
+    /// audio item whose engine is not loaded (and for a document with an
+    /// image-only page without OCR).
     pub fn inspect(&self, input: &MediaInput, deadline: Instant) -> Result<Inspected, MediaError> {
+        if let Some(e) = self.availability.refusal(input.kind) {
+            return Err(e);
+        }
         let deadline = Deadline::new(deadline);
         let len = input.bytes.len() as u64;
         if len > self.cfg.max_input_bytes {
@@ -174,6 +223,12 @@ impl MediaInspector {
         page: Option<u32>,
         deadline: Deadline,
     ) -> Result<Inspected, MediaError> {
+        let Some(ocr) = &self.ocr else {
+            return Err(self
+                .availability
+                .engine_error(&self.availability.ocr)
+                .unwrap_or_else(|| MediaError::Internal("OCR engine not loaded".into())));
+        };
         let t0 = Instant::now();
         let mut frames: Vec<Vec<ocr::passes::Line>> = Vec::new();
         let mut pass_stats = Vec::new();
@@ -186,7 +241,7 @@ impl MediaInspector {
             deadline,
             &mut |f| {
                 let lines =
-                    ocr::passes::ocr_frame(&self.ocr, f, &self.cfg.ocr, deadline, &mut pass_stats)?;
+                    ocr::passes::ocr_frame(ocr, f, &self.cfg.ocr, deadline, &mut pass_stats)?;
                 if f.index == 0 {
                     hidden = ocr::passes::hidden_text_signals(&lines, f.rgb, f.width);
                 }

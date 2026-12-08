@@ -24,8 +24,9 @@ pub enum MediaError {
         reason: String,
     },
 
-    /// The whole media kind is not supported (yet). Audio and documents
-    /// return this until their pipelines exist.
+    /// The whole media kind is refused by configuration (audio with
+    /// `audio.enabled = false`, a document image page with document OCR
+    /// turned off).
     #[error("{kind} inspection is not supported: {reason}")]
     Unsupported {
         kind: MediaKind,
@@ -62,8 +63,10 @@ pub enum MediaError {
     #[error("inspection deadline exceeded during {stage}")]
     DeadlineExceeded { stage: &'static str },
 
-    /// The models needed for this kind are missing or fail their checksum.
-    /// `problems` lists one line per file. Fix with `shield_media::models::fetch`.
+    /// The models needed for this kind are missing or fail their checksum
+    /// (OCR: images and image-only document pages; speech: audio; the other
+    /// kinds are not affected). `problems` lists one line per file. Fix
+    /// with `shield_media::models::fetch_only` (`shield models fetch`).
     #[error("inspection models missing or invalid in {}: {}", dir.display(), problems.join("; "))]
     ModelsMissing { dir: PathBuf, problems: Vec<String> },
 
