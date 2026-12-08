@@ -54,6 +54,8 @@ pub fn config(dir: &Path) -> InspectConfig {
         ..Default::default()
     };
     cfg.deadlines.image = std::time::Duration::from_secs(300);
+    // The image tests do not need the speech model (tests/audio.rs does).
+    cfg.audio.enabled = false;
     cfg
 }
 

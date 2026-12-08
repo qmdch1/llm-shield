@@ -1,0 +1,16 @@
+# Audio fixture generator for shield-media's tests. Deliberately NOT part of
+# the Shield workspace (own `[workspace]`): the MP3 *encoder* is only needed
+# to produce tests/fixtures/audio_*.mp3 and must not enter Shield's
+# Cargo.lock. Run it only to regenerate the audio fixtures (see src/main.rs).
+[package]
+name = "shield-media-gen-audio-fixtures"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+
+[workspace]
+
+[dependencies]
+# Pure Rust MP3 encoder (Apache-2.0).
+rusty_mp3 = "=1.2.2"

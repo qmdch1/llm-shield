@@ -99,6 +99,12 @@ quick-xml = { version = "0.42", default-features = false }
 weezl = "0.1.12"
 crc32fast = "1.5"
 memchr = "2.8"
+# Audio (shield-media): pure Rust MP3 decoder (a safe port of minimp3,
+# `forbid(unsafe_code)`, no default features: no `wide` SIMD dependency, no
+# MPEG layer I/II) and the dense kernels of the Whisper recogniser
+# (ndarray -> matrixmultiply SIMD sgemm, both already in the tree via tract).
+nanomp3-core = { version = "0.2.0", default-features = false }
+ndarray = { version = "0.17.2", default-features = false, features = ["std"] }
 
 # cli / observability
 clap = { version = "4.5", features = ["derive"] }
@@ -129,6 +135,22 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.ndarray]
+opt-level = 3
+
+[profile.dev.package.matrixmultiply]
+opt-level = 3
+
+[profile.dev.package.nanomp3-core]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+# shield-media's own Whisper kernels (decoder dot products, attention,
+# softmax / GELU loops) run ~15x slower unoptimised: one 3 s clip took 33 s
+# in a debug test instead of 2 s. The crate is small, so this costs little
+# compile time; overflow checks and debug assertions stay on.
+[profile.dev.package.shield-media]
 opt-level = 3
 
 [profile.dev.package.zune-jpeg]
