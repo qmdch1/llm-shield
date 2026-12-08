@@ -1,10 +1,11 @@
 # LLM Shield
 
-A **Rust security proxy** that sits in front of on-prem LLMs (vLLM, Ollama, llama.cpp, TGI, and any other OpenAI-compatible API). Besides `/v1` chat, completions and embeddings it serves the OpenAI Responses API (`/v1/responses`, e.g. Codex CLI) and Ollama's native `/api/*` routes (`upstream.flavor: ollama`), and accepts image and audio input.
+A **Rust security proxy** that sits in front of on-prem LLMs (vLLM, Ollama, llama.cpp, TGI, and any other OpenAI-compatible API). Besides `/v1` chat, completions and embeddings it serves the OpenAI Responses API (`/v1/responses`, e.g. Codex CLI) and Ollama's native `/api/*` routes (`upstream.flavor: ollama`), and inspects image, audio and file input inside Shield before the model sees it.
 
 - **Blocks attacks automatically**: detects and blocks prompt injection, jailbreaks, protocol attacks, and resource abuse.
 - **Stops data from leaking out on its own**: response DLP, a default-deny egress guard, and request-context binding stop data from leaving when no request asked for it.
-- **Honest limits**: images and audio are validated (magic bytes, size, no remote URLs by default) but not inspected as text, so visual prompt injection is not detected; each such request records an `unscanned_media` event.
+- **Inspects images, audio and files**: OCR (Korean + English) of images and scanned pages, speech-to-text of audio, hidden-text extraction of PDF/Office/OpenDocument/RTF files, all inside Shield and through the same detectors as typed text; the model receives only what was inspected (re-encoded image, normalised audio, extracted text), attacks are blocked and anything that cannot be inspected is refused. Needs about 1 GB of models: `shield models fetch` (the Docker image includes them).
+- **Honest limits**: adversarial image and audio perturbations are only weakened, not removed; OCR reads Korean and English; video is refused. See [05, section T](docs/05-defense-techniques.md).
 - **Alerts and history**: blocked events are sent to registered webhook hosts and stored in a tamper-evident (hash-chained) history database.
 
 > **Status**: the proxy, inbound detection and policy, response DLP, history (hash chain), webhook alerts, auto-block, admin API, Egress Guard, guard-model integration (Llama Guard / TEI), tool-call guard, mTLS / JWT auth, and the one-command setup (`shield start`, `shield set`, `shield status`) are implemented. See [08. Implementation](docs/08-implementation.md). Upgrading from 0.1.0? Defaults and behaviour changed: read [Upgrading from 0.1.0](docs/INSTALL.md#upgrading-from-010) first.
@@ -16,6 +17,7 @@ Run on the machine where your LLM server (Ollama, vLLM, llama.cpp, TGI, LM Studi
 ```sh
 TAG=vX.Y.Z   # a released tag: https://github.com/qmdch1/llm-shield/releases (not `main`)
 curl --proto '=https' --tlsv1.2 -fsSL "https://raw.githubusercontent.com/qmdch1/llm-shield/$TAG/install.sh" | sh -s -- --version "$TAG"   # install the shield binary
+shield models fetch                                                                     # images/audio/files need the inspection models (about 1 GB; Docker image: included)
 shield set alert https://hooks.slack.com/services/XXX                                  # (optional) where alerts go; Slack format is automatic
 shield set input block                                                                  # (optional) attacks in requests: block (default) | alert | off
 shield set output mask                                                                  # (optional) PII/secrets in responses: mask (default) | block | alert | off
@@ -107,9 +109,9 @@ cargo run --release -p shield-bench --features mimalloc -- --scenario stream --c
 
 | Stage | Scope |
 |---|---|
-| Done | Reverse proxy (incl. streaming), auth (API keys, mTLS, JWT), rate limits, rule detection, Korean PII / secret DLP, canaries, webhook alerts, history DB, auto-block, shadow mode, Egress Guard + request-context binding, nftables templates, guard models, tool-call guard, tenant prefix-cache isolation, stream shaping, daily/monthly token quotas, dangerous-code output scanning, detection CPU budget, kernel-level drop of repeat attackers (nftables), admin TLS/mTLS, long-stream and large-context robustness (idle timeouts, SSE keepalives, 128k-context limits), strikes from attack evidence only, graceful degradation of optional components, Ollama native API, OpenAI Responses API, image/audio input validation, special-token neutralization, gzip/deflate upstream decoding |
+| Done | Reverse proxy (incl. streaming), auth (API keys, mTLS, JWT), rate limits, rule detection, Korean PII / secret DLP, canaries, webhook alerts, history DB, auto-block, shadow mode, Egress Guard + request-context binding, nftables templates, guard models, tool-call guard, tenant prefix-cache isolation, stream shaping, daily/monthly token quotas, dangerous-code output scanning, detection CPU budget, kernel-level drop of repeat attackers (nftables), admin TLS/mTLS, long-stream and large-context robustness (idle timeouts, SSE keepalives, 128k-context limits), strikes from attack evidence only, graceful degradation of optional components, Ollama native API, OpenAI Responses API, image/audio/file inspection (OCR, speech-to-text, document text extraction), special-token neutralization, gzip/deflate upstream decoding |
 | Next | ONNX classifier, hot reload, Prometheus metrics |
-| Later | Indirect-injection inspection, full DNS guard, admin UI, multi-tenant policies |
+| Later | Video inspection, indirect-injection inspection, full DNS guard, admin UI, multi-tenant policies |
 
 ## License
 

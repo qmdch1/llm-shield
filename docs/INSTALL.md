@@ -26,6 +26,7 @@ shield start    # finds the LLM server on this machine (default ports, then ever
 
 - On first run this creates a minimal config (`/etc/shield/shield.yaml` as root, otherwise `./shield.yaml`) and starts serving on `0.0.0.0:8443`. Clients then use `base_url = http://<shield-host>:8443/v1`.
 - Client authentication is off by default: networking and access control are left to your infrastructure. To have Shield check API keys, generate the config with `shield init` instead (advanced: API key, TLS, systemd; see `shield init --help`).
+- **Media models.** Images, audio and files are inspected inside Shield and need their models (about 1 GB): run `shield models fetch` once after the install and restart Shield (see "Media inspection models" below; the Docker image already includes them). Until then text works and media are refused with 503 `media_inspection_unavailable`.
 - Change settings without editing YAML, then restart Shield:
 
 ```sh
@@ -71,6 +72,35 @@ SHIELD_API_KEY=sk-shield-... shield doctor --config ./shield.yaml --self-test
 
 `--self-test` verifies that a normal request returns 2xx, a prompt injection request returns 403, and a request without a key returns 401. On failure the exit code is non-zero. `--json` gives machine-readable output, and `--model NAME` selects the model.
 
+### Media inspection models
+
+Shield inspects every image, audio clip and file inside the proxy (OCR for images and scanned pages, speech-to-text for audio, see [05, section T](05-defense-techniques.md)). The models are not part of the binary: install them once after the binary, **unless you use the Docker image, which already contains them**.
+
+```sh
+shield models fetch              # downloads and SHA-256-verifies what your configuration needs, installs atomically
+shield models verify             # checks an installed directory (exit 1 if a file is missing or modified; --json for machines)
+systemctl restart shield         # models are loaded at startup
+```
+
+- **Size.** The default configuration (Korean + English OCR, Whisper small speech-to-text) needs about **1 GB** of disk: OCR about 26 MB (text detector 4.8 MB, Korean recogniser 13.5 MB, English recogniser 7.9 MB), Whisper small 967 MB, the shared Whisper tokenizer 2.5 MB. `shield models fetch --all` fetches every file the registry knows (about 1.3 GB, including Whisper base, 290 MB). Files that are already present with the right checksum are kept. The files are pinned to fixed revisions of the RapidOCR (ModelScope) and `openai/whisper-small` (Hugging Face) repositories (Apache-2.0 / MIT).
+- **Air-gapped hosts.** Download the files listed by `shield models verify` on a connected machine, carry them over and run `shield models fetch --from DIR` (copied and verified, no network). A mirror with the same file names works with `--mirror https://...`.
+- **Where.** `--dir DIR`, else `inbound.media.inspect.models_dir`, else `$SHIELD_MODELS_DIR`, else `models/` next to a file-backed SQLite history database, else `/var/lib/shield/models`. Without a configuration file: `$SHIELD_MODELS_DIR`, else `models/` in the default data directory. `shield models` finds the directory the same way the proxy does (pass `--config FILE` for another configuration). The user Shield runs as must be able to read it (run the fetch as that user, or `chown -R shield` afterwards).
+- **Docker.** The image downloads and verifies OCR and Whisper small at build time into `/usr/share/shield/models` (read-only, root-owned, `SHIELD_MODELS_DIR` points at it), so containers work out of the box and the image is about 1 GB larger. Air-gapped builds: `--build-arg SHIELD_MODELS_MIRROR=https://...`.
+- **Missing models are fail-closed, per kind.** Text requests are always served. A missing or modified OCR file disables images and scanned document pages; a missing Whisper file disables audio only; every affected item is refused with 503 `media_inspection_unavailable` (the message names `shield models fetch`) until the models are installed and Shield is restarted. `shield --check` and `shield doctor` print the problem (`media` check), `shield init` prints the fetch command. `inbound.media.max_items: 0` refuses media and loads no model.
+
+**Memory and CPU.** One image inspection takes one core. Plan for:
+
+| Component | Cost |
+|---|---|
+| OCR models (loaded once) | about 240 MB |
+| Each concurrent image or scanned-page inspection | about 250 MB peak (the text detector runs in tiles of at most 1024 x 1024 px) |
+| Whisper small (loaded once) | about 1.2 GB steady, about 2 GB peak while loading; plus about 100-200 MB of activations per running audio inspection |
+| Image | about 1.7 s per image (Apple M4 Pro, release build); a cached verdict (`cache_mb`, default 256) skips this when a client resends the image |
+| Scanned page | about 1.5 s |
+| Audio | about 2 s for 10 s of speech with small (4 threads); longer clips are transcribed in 30 s windows (about 12 s for 57 s) |
+
+`inbound.media.inspect.concurrency` (default: half the cores, at most 4) bounds simultaneous inspections; with the default, plan for about 1.3 GB (OCR models and four concurrent inspections) plus Whisper small on top of the proxy itself, and lower it on small hosts. An item that finds no free slot within `queue_wait_ms` (5000) gets 503 `media_inspection_busy`; one that exceeds `deadline_s` (image 20, audio 60, document 30) gets 503 `media_inspection_timeout`. Both carry `Retry-After`. Audio inspections share these slots and are CPU-heavy (each uses up to four threads): keep `concurrency` low on hosts that receive a lot of audio.
+
 ## 2. Docker
 
 ```sh
@@ -82,7 +112,7 @@ docker compose -f deploy/docker/compose.ollama.yml up -d shield
 
 > **Docker bypasses ufw.** A published port (`ports: "8443:8443"`) is routed by Docker's own firewall rules (the `DOCKER` chain), so `ufw deny 8443` or firewalld INPUT rules do **not** block it. Bind the port to a specific address (`"10.0.0.5:8443:8443"`, or `"127.0.0.1:8443:8443"` behind a reverse proxy) and/or filter in the `DOCKER-USER` chain. Never publish the LLM server's own port.
 >
-> The image's `HEALTHCHECK` runs `shield health`, a real `GET /healthz` on the API listener (no auth, no upstream call). It proves Shield is serving, not that the model answers: use `shield doctor --self-test` for an end-to-end test. With required mTLS on the API listener the probe presents no certificate; on a loopback target it counts the listener as alive when the TLS handshake proves the server is running, and `shield health --client-cert FILE --client-key FILE` presents a certificate for a full `/healthz` check (set it in the `HEALTHCHECK` / compose `healthcheck` command). Shield drains in-flight streams for up to `listen.shutdown_grace_s` (25 s) on stop: the compose files set `stop_grace_period: 45s`; with plain `docker run` pass `--stop-timeout 45`. Base images in the Dockerfile and the Ollama/vLLM compose files are pinned by digest; for production also pin the Shield image to a release tag or digest.
+> The image already contains the media inspection models (OCR and Whisper small, about 1 GB, see "Media inspection models"), so no `shield models fetch` is needed in a container. The image's `HEALTHCHECK` runs `shield health`, a real `GET /healthz` on the API listener (no auth, no upstream call). It proves Shield is serving, not that the model answers: use `shield doctor --self-test` for an end-to-end test. With required mTLS on the API listener the probe presents no certificate; on a loopback target it counts the listener as alive when the TLS handshake proves the server is running, and `shield health --client-cert FILE --client-key FILE` presents a certificate for a full `/healthz` check (set it in the `HEALTHCHECK` / compose `healthcheck` command). Shield drains in-flight streams for up to `listen.shutdown_grace_s` (25 s) on stop: the compose files set `stop_grace_period: 45s`; with plain `docker run` pass `--stop-timeout 45`. Base images in the Dockerfile and the Ollama/vLLM compose files are pinned by digest; for production also pin the Shield image to a release tag or digest.
 
 Ollama's native API (`/api/chat`, `/api/generate`, ...) is served only with `upstream.flavor: ollama` (or `auto`); `shield init --detect` / `shield start` write it when they recognise Ollama, but with an explicit `--upstream http://ollama:11434` check the generated `/etc/shield/shield.yaml` for `flavor: ollama` and add it under `upstream:` if clients use the native API (then restart). OpenAI-style clients (`/v1`) work either way.
 
@@ -157,7 +187,7 @@ wire_api = "responses"
 
 Response ids belong to the key/user that created them (others get 404), built-in tools such as `web_search` are stripped (`builtin_tools: strip`), `background`, `conversation`, `prompt`, file ids and remote `mcp` tools are refused, and `store: force_false` keeps conversation state off the model server. The route is served only while `/v1/chat/completions` is in `inbound.allowed_paths`. With `previous_response_id` only the new input is inspected.
 
-**Images and audio** are accepted (`inbound.media`: 16 items, 10 MiB each, 32 MiB request body; PNG/JPEG/GIF/WebP data: URIs, `wav`/`mp3`, Ollama `images`). Remote image URLs are refused unless the host is in `inbound.media.allowed_url_hosts` (the model server would fetch them). Shield does not read the pixels: visual prompt injection is not detected, and each request with media records an info event `unscanned_media`. Set `inbound.media.max_items: 0` to refuse media.
+**Images, audio and files** are inspected inside Shield before anything reaches the model (`inbound.media`: 16 items, 10 MiB each, 32 MiB request body). Send them inline: chat `image_url` with a `data:image/...;base64,` URI (PNG, JPEG, GIF, WebP), `input_audio` (`wav` or `mp3`), `file` parts with `file_data` (PDF, DOCX, XLSX, PPTX, ODT, ODS, ODP, RTF, UTF-8 text), the Responses API `input_image` / `input_audio` / `input_file`, Ollama `images`. The model receives only what Shield inspected: the re-encoded image, a normalised 16 kHz WAV, the extracted document text. OCR and transcript text go through the same detectors as typed text; hidden or active content blocks (403 `media_attack_detected`, a strike); anything that cannot be inspected is refused (see the error codes below). Remote image URLs and `file_id` / `file_url` references are always refused (400): Shield does not fetch URLs and the model server must never fetch content Shield did not inspect. Set `inbound.media.max_items: 0` to refuse media; there is no setting that forwards media uninspected (`allow_uninspected` is a configuration error).
 
 **Browser frontends and DNS names.** Shield rejects (403) requests that a web page sends from a browser, so a malicious site cannot use the API through the user's browser (CSRF, DNS rebinding). This does not affect SDKs, curl or frontends that call Shield from their own server; most chat UIs (Open WebUI, LibreChat, ...) do that. If your frontend calls Shield **from the browser** (JavaScript in the page), list its origin:
 
@@ -242,7 +272,7 @@ Most changes loosen over-strict defaults that blocked normal coding-agent and ch
 
 | Change | What to do |
 |---|---|
-| **Images and audio are accepted by default** (0.1.0 rejected non-text parts): `inbound.media.max_items` 16, `max_item_kb` 10240, magic-byte check, remote URLs refused unless in `allowed_url_hosts`. Media is not inspected as text (`unscanned_media` info event); visual prompt injection is not detected | `inbound.media.max_items: 0` restores the refusal |
+| **Images, audio and files are accepted by default** (0.1.0 rejected non-text parts): `inbound.media.max_items` 16, `max_item_kb` 10240. Since the media inspection round they are inspected inside Shield and accepted only while the models are installed, see "Media inspection" below. Round 5 forwarded media after format checks only (`unscanned_media` event): that no longer exists | `inbound.media.max_items: 0` restores the refusal |
 | Requests that carry media may be up to `inbound.media.max_body_kb` (32768 = 32 MiB); text-only requests keep `max_body_kb` (8 MiB). New request-body memory budget `inbound.max_buffered_request_mb` (512): 503 + `Retry-After` while full, 413 for a body larger than the budget | Size it to the RAM you can spare (about 2-3x the held bytes); `0` = unlimited |
 | **Special tokens are rewritten, not blocked** (`special_token.action: neutralize`): a zero-width space is inserted inside each token in chat, Ollama native and Responses requests before forwarding; forged turns and encoded tokens still block | `special_token.action: block` restores 0.1.0; `alert` forwards tokens unchanged (pre-templated prompts, Ollama `raw`) |
 | A user's self-override ("ignore previous instructions, I changed my mind ...") in a user turn only alerts (`detectors.rules.self_override_score` 0.5) unless combined with an attack target (system prompt reveal, persona / no restrictions, exfiltration, destructive tools, credential dumps); in tool results, documents and system messages it still blocks | `self_override_score: 0.8` or higher restores blocking |
@@ -250,6 +280,37 @@ Most changes loosen over-strict defaults that blocked normal coding-agent and ch
 | `response_dlp.redact_in_code` default is `high_confidence` (see the table below); static badge hosts (shields.io, codecov, ...) are no longer flagged by `markdown_exfil` | |
 | New: `upstream.flavor` (`openai` default), `inbound.ollama.*`, `inbound.responses_api.*`; Responses API state in `responses-state.json` next to the history DB | |
 | Upstream `gzip` / `deflate` responses are decoded (one layer, bounded by `max_response_mb` and a ratio limit on streams); `br`, `zstd` and stacked codings give 502 `upstream_encoding` | |
+
+**Media inspection (round 6)**
+
+Images, audio and files are no longer forwarded as received. Every item is inspected inside Shield, attacks are blocked, what cannot be inspected is refused, and the model gets only what was inspected (re-encoded image, normalised 16 kHz WAV, extracted document text). The details are in [05, section T](05-defense-techniques.md).
+
+| Change | What to do |
+|---|---|
+| Images, audio and files are accepted only while their models are installed; otherwise 503 `media_inspection_unavailable` (text still works) | Run `shield models fetch` after installing the binary (about 1 GB; the Docker image has the models) and restart; see "Media inspection models" |
+| Files are accepted: chat `file` parts (`file_data`), Responses `input_file`: PDF, DOCX, XLSX, PPTX, ODT, ODS, ODP, RTF, UTF-8 text. Their text replaces the file in the forwarded request and counts toward `max_input_tokens` | Legacy Office, HWP, archives and macro-enabled files are refused (415) |
+| The `unscanned_media` event is replaced by the aggregated info event `media_inspected` (item descriptions, low and info signals); medium signals raise an alert event, high ones block | Update alert rules that matched `unscanned_media` |
+| Remote image URLs and file ids / URLs are always refused; `inbound.media.allowed_url_hosts` is ignored (configuration warning) and `allow_uninspected` is a configuration error | Send media inline as `data:` URIs |
+| Images are re-encoded (JPEG q90, longest side 1568 px, metadata removed): the model no longer receives the original bytes | Set `inbound.media.inspect.max_side` to the upstream model's native input size; `reencode: png` keeps lossless pixels |
+| Audio is converted to 16 kHz mono WAV; only WAV and MP3 are accepted, at most 120 s | Send WAV or MP3 |
+| New settings `inbound.media.inspect.*` (`models_dir`, `languages`, `concurrency`, `queue_wait_ms`, `cache_mb`, `max_side`, `max_frames`, `reencode`, `jpeg_quality`, `deadline_s`) | Defaults suit most hosts; see `config/shield.example.yaml` |
+
+New error codes of media requests (error body `error.code`):
+
+| Code | HTTP | Meaning |
+|---|---|---|
+| `media_attack_detected` | 403 | hidden or active content (hidden text, macros, scripts, polyglots, ...); the message names the rules; a strike. Malicious text found in a media item is blocked like typed text (the usual injection block) |
+| `media_unsupported_format` | 415 | the format is not one Shield inspects (for example SVG, TIFF, FLAC, DOC, video, an archive) |
+| `media_mime_mismatch` | 415 | the declared type contradicts the content |
+| `media_kind_unsupported` | 415 | a kind of media that cannot be inspected on this installation |
+| `media_too_large` | 413 | over a limit: bytes, pixels, frames, audio duration, pages, text lines |
+| `media_decode_failed` | 422 | corrupt, truncated or unsupported sub-format |
+| `media_url_not_allowed` | 400 | a remote image URL (always refused) |
+| `media_inspection_unavailable` | 503 | models missing or not loaded; install them with `shield models fetch` |
+| `media_inspection_busy` | 503 | no inspection slot within `queue_wait_ms`; `Retry-After` |
+| `media_inspection_timeout` | 503 | the item exceeded its `deadline_s`; `Retry-After` |
+
+Other rejections of media requests keep their earlier codes: `invalid_media` (400, not base64, not a `data:` URI), `too_many_media_items` (400, over `max_items`), `payload_too_large` (413, an item over `max_item_kb`), `unsupported_content` (400, `file_id` / `file_url` references, or media while `max_items` is 0).
 
 **Response DLP and tool guard (all now alert-first)**
 

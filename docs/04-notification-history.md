@@ -70,7 +70,7 @@ X-Shield-Signature: v1=<hex(HMAC_SHA256(secret, timestamp + "." + body))>   # wh
 
 `evidence` always contains only a masked excerpt (up to 200 characters).
 
-Rule ids added for the native APIs and media (all without a block-list strike): `unscanned_media` (info: a request carried images or audio that Shield cannot inspect as text; item count, size, remote URLs), `response_not_found` (Responses API: unknown response id, or one that belongs to another principal), `responses_item_withheld` (a Responses output item that could not be inspected was withheld), `special_token_neutralized` (alert: special tokens in client text were rewritten before forwarding).
+Rule ids added for the native APIs and media (all without a block-list strike): `media_inspected` (info: a request carried images, audio or files and all were inspected; item descriptions and low / info signals; replaces the earlier `unscanned_media`), `media_signal` findings of medium media signals (alert), a refusal event per item Shield could not inspect with the error code as rule id (`media_inspection_unavailable`, `media_inspection_busy`, `media_inspection_timeout`, `media_unsupported_format`, `media_too_large`, ...; low severity, never a strike). High media signals block as `media_attack_detected` (a strike), `response_not_found` (Responses API: unknown response id, or one that belongs to another principal), `responses_item_withheld` (a Responses output item that could not be inspected was withheld), `special_token_neutralized` (alert: special tokens in client text were rewritten before forwarding).
 
 ## 3. Host Registration
 

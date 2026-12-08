@@ -38,9 +38,9 @@ Total **1,138** (including 82 umbrella entries).
 
 | coverage | Meaning | Count |
 |---|---|---|
-| `mvp` | Addressed in the MVP | 819 |
+| `mvp` | Addressed in the MVP | 822 |
 | `v1` | Addressed in v1 | 83 |
-| `v2` | Addressed in v2 | 26 |
+| `v2` | Addressed in v2 | 23 |
 | `gap` | No defense available | 5 |
 | `out_of_scope` | Outside the proxy | 205 |
 
