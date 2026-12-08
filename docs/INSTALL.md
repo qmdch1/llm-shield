@@ -94,12 +94,12 @@ systemctl restart shield         # models are loaded at startup
 |---|---|
 | OCR models (loaded once) | about 240 MB |
 | Each concurrent image or scanned-page inspection | about 250 MB peak (the text detector runs in tiles of at most 1024 x 1024 px) |
-| Whisper small (loaded once) | about 1.2 GB steady, about 2 GB peak while loading; plus about 100-200 MB of activations per running audio inspection |
+| Whisper small (loaded once) | about 1 GB on top of OCR (measured idle: text only 140 MB, OCR 312 MB, OCR + Whisper small 1.27 GB, OCR + Whisper base 605 MB); no extra peak while loading; plus about 100-200 MB of activations per running audio inspection. Plan about 3 GB under load with the defaults |
 | Image | about 1.7 s per image (Apple M4 Pro, release build); a cached verdict (`cache_mb`, default 256) skips this when a client resends the image |
 | Scanned page | about 1.5 s |
 | Audio | about 2 s for 10 s of speech with small (4 threads); longer clips are transcribed in 30 s windows (about 12 s for 57 s) |
 
-`inbound.media.inspect.concurrency` (default: half the cores, at most 4) bounds simultaneous inspections; with the default, plan for about 1.3 GB (OCR models and four concurrent inspections) plus Whisper small on top of the proxy itself, and lower it on small hosts. An item that finds no free slot within `queue_wait_ms` (5000) gets 503 `media_inspection_busy`; one that exceeds `deadline_s` (image 20, audio 60, document 30) gets 503 `media_inspection_timeout`. Both carry `Retry-After`. Audio inspections share these slots and are CPU-heavy (each uses up to four threads): keep `concurrency` low on hosts that receive a lot of audio.
+`inbound.media.inspect.concurrency` (default: half the cores, at most 4) bounds simultaneous inspections; with the default, plan for about 1.3 GB (OCR models and four concurrent inspections) plus Whisper small on top of the proxy itself, and lower it on small hosts. An item that finds no free slot within `queue_wait_ms` (5000) gets 503 `media_inspection_busy`; one that exceeds `deadline_s` (image 20, audio 60, document 30) gets 503 `media_inspection_timeout`. Both carry `Retry-After`. Audio has its own, smaller pool: `inspect.audio.concurrency` (0 = cores/8, 1-2) with `inspect.audio.threads` (0 = the cores, at most 4) per inspection; `inspect.audio.model` selects `whisper-small` (default) or `whisper-base` (about 290 MB, faster, weaker on noisy or mixed-language speech), and `inspect.audio.enabled: false` refuses audio (415) without loading a speech model. The Docker image contains the default set only; a deployment that uses `whisper-base` or English-only OCR mounts its own models directory.
 
 ## 2. Docker
 

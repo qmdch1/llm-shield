@@ -59,14 +59,15 @@ auth:
 
 inbound:
   max_buffered_request_mb: 512   # request bodies held in memory at once; full = 503 + Retry-After, larger than the budget = 413; 0 = unlimited
-  # Image / audio input. Not inspected as text: visual prompt injection is
-  # not detected; each request with media records an info event
-  # `unscanned_media`.
+  # Images, audio and files are inspected inside Shield before forwarding
+  # (OCR / speech-to-text / document text through the same detectors; hidden
+  # content blocks with 403 media_attack_detected); the model gets only what
+  # was inspected. Needs `shield models fetch`; without models media get 503.
+  # Remote image URLs and file ids are always refused.
   media:
-    max_items: 16                # 0 = refuse media
+    max_items: 16                # 0 = refuse media (no inspection model is loaded)
     max_item_kb: 10240
     max_body_kb: 32768           # body limit of a request that carries media
-    allowed_url_hosts: []        # https hosts whose remote image URLs may be forwarded; empty = refused (SSRF from the model host)
   # Ollama native routes (upstream.flavor ollama | auto). template, context
   # and hardware options are always server-owned.
   ollama:
