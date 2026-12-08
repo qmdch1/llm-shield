@@ -87,6 +87,17 @@ clap = { version = "4.5", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 
+[profile.dev]
+# Keep file:line in backtraces but drop variable/type debug info: the full
+# DWARF made every test executable 50-60 MB and dominated link time and
+# target/ size. `test` inherits from `dev`.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# No debug info for third-party dependencies (workspace crates keep the
+# line tables above).
+debug = false
+
 [profile.release]
 opt-level = 3
 # thin vs fat measured with shield-bench (chat/stream/attack, c=16, 12s x2):
