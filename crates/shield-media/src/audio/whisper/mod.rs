@@ -24,13 +24,15 @@ pub(crate) mod mel;
 mod model;
 pub(crate) mod ops;
 pub(crate) mod safetensors;
+mod team;
 mod tokenizer;
 
 use crate::deadline::Deadline;
 use crate::MediaError;
 
 use mel::MelFrontEnd;
-use model::{Dims, Model};
+use model::{Dims, Model, Seq};
+use team::Team;
 use tokenizer::Tokenizer;
 
 /// A loaded Whisper model with its tokenizer and front end.
@@ -186,77 +188,162 @@ impl Whisper {
     }
 
     /// Greedy transcription (with timestamps) of a prepared window of
-    /// `window_s` seconds in language `lang`.
-    pub fn decode(
+    /// `window_s` seconds in each language of `langs` (results in that
+    /// order). The decodings run in lockstep: each step feeds the next
+    /// token of every unfinished decoding through the decoder together
+    /// ([`Model::decode_batch`]) on a team of `threads` threads, so the
+    /// weights and the window's cross-attention keys / values are read
+    /// once per step for all languages. Every decoding is the same as on
+    /// its own.
+    pub fn decode_langs(
         &self,
         p: &Prepared,
-        lang: u32,
+        langs: &[u32],
         window_s: f32,
         threads: usize,
         deadline: Deadline,
-    ) -> Result<WindowText, MediaError> {
-        let threads = threads.max(1);
-        let s = self.tok.specials;
-        let mut state = self.model.new_state();
-        let prompt = [s.sot, lang, s.transcribe];
-        let mut logits = self
-            .model
-            .decode(&prompt, &p.cross, &mut state, &[prompt.len() - 1], threads)
-            .pop()
-            .unwrap_or_default();
-        // Context limit, and at most 16 tokens per second of audio (fast
-        // speech with timestamps needs ~10): beyond that the decoder is
-        // looping or hallucinating.
-        let max_new = self
-            .model
-            .dims
-            .n_text_ctx
-            .saturating_sub(state.len + 1)
-            .min(32 + (16.0 * window_s) as usize);
-        // Sampled tokens and their log-probabilities.
-        let mut out: Vec<(u32, f32)> = Vec::new();
-        let mut text_tokens: Vec<u32> = Vec::new();
-        let mut stop = Stop::Length;
-        while out.len() < max_new {
-            deadline.check("audio:decoder")?;
-            self.filter(&mut logits, &out);
-            let (next, lp) = argmax_logprob(&logits);
-            if next == s.eot || !lp.is_finite() {
-                stop = Stop::End;
-                break;
+    ) -> Result<Vec<WindowText>, MediaError> {
+        let team = Team::new(threads);
+        std::thread::scope(|sc| {
+            for i in 1..=team.helpers() {
+                let team = &team;
+                sc.spawn(move || team.helper(i));
             }
-            out.push((next, lp));
-            if next < s.eot {
-                text_tokens.push(next);
-                if let Some(cut) = repetition_cut(&text_tokens) {
-                    // Drop the repeated tail (keep one copy).
-                    let mut drop_text = text_tokens.len() - cut;
-                    while drop_text > 0 {
-                        match out.pop() {
-                            Some((t, _)) if t < s.eot => drop_text -= 1,
-                            Some(_) => {}
-                            None => break,
-                        }
-                    }
-                    stop = Stop::Repetition;
-                    break;
+            let _stop = team.stop_on_drop();
+            self.decode_on(&team, p, langs, window_s, deadline)
+        })
+    }
+
+    fn decode_on<'m>(
+        &'m self,
+        team: &Team<'m>,
+        p: &'m Prepared,
+        langs: &[u32],
+        window_s: f32,
+        deadline: Deadline,
+    ) -> Result<Vec<WindowText>, MediaError> {
+        let s = self.tok.specials;
+        let mut gs: Vec<Greedy> = langs
+            .iter()
+            .map(|&lang| Greedy {
+                lang,
+                state: self.model.new_state(),
+                out: Vec::new(),
+                text_tokens: Vec::new(),
+                stop: Stop::Length,
+                max_new: 0,
+                logits: Vec::new(),
+                done: false,
+            })
+            .collect();
+        let prompts: Vec<[u32; 3]> = langs.iter().map(|&l| [s.sot, l, s.transcribe]).collect();
+        let mut seqs: Vec<Seq<'_>> = gs
+            .iter_mut()
+            .zip(&prompts)
+            .map(|(g, pr)| Seq {
+                tokens: pr,
+                state: &mut g.state,
+            })
+            .collect();
+        let logits = self.model.decode_batch(team, &mut seqs, &p.cross);
+        drop(seqs);
+        for (g, l) in gs.iter_mut().zip(logits) {
+            g.logits = l;
+            // Context limit, and at most 16 tokens per second of audio
+            // (fast speech with timestamps needs ~10): beyond that the
+            // decoder is looping or hallucinating.
+            g.max_new = self
+                .model
+                .dims
+                .n_text_ctx
+                .saturating_sub(g.state.len + 1)
+                .min(32 + (16.0 * window_s) as usize);
+        }
+        loop {
+            let mut feed: Vec<(usize, [u32; 1])> = Vec::new();
+            for (i, g) in gs.iter_mut().enumerate() {
+                if g.done {
+                    continue;
+                }
+                if g.out.len() < g.max_new {
+                    deadline.check("audio:decoder")?;
+                }
+                if let Some(t) = self.greedy_step(g) {
+                    feed.push((i, [t]));
                 }
             }
-            if out.len() >= max_new {
+            if feed.is_empty() {
                 break;
             }
-            logits = self
-                .model
-                .decode(&[next], &p.cross, &mut state, &[0], threads)
-                .pop()
-                .unwrap_or_default();
+            let mut seqs: Vec<Seq<'_>> = Vec::with_capacity(feed.len());
+            let mut it = feed.iter();
+            let mut next = it.next();
+            for (i, g) in gs.iter_mut().enumerate() {
+                if let Some((fi, tok)) = next {
+                    if *fi == i {
+                        seqs.push(Seq {
+                            tokens: tok,
+                            state: &mut g.state,
+                        });
+                        next = it.next();
+                    }
+                }
+            }
+            let logits = self.model.decode_batch(team, &mut seqs, &p.cross);
+            drop(seqs);
+            for ((i, _), l) in feed.iter().zip(logits) {
+                gs[*i].logits = l;
+            }
         }
-        Ok(WindowText {
-            segments: self.segments(&out, window_s, stop == Stop::End),
-            language: self.language_code(lang).to_string(),
-            no_speech_prob: p.no_speech_prob,
-            stop,
-        })
+        Ok(gs
+            .into_iter()
+            .map(|g| WindowText {
+                segments: self.segments(&g.out, window_s, g.stop == Stop::End),
+                language: self.language_code(g.lang).to_string(),
+                no_speech_prob: p.no_speech_prob,
+                stop: g.stop,
+            })
+            .collect())
+    }
+
+    /// One greedy step of `g` on its current logits: the token to feed
+    /// next, or `None` when the decoding has ended (`g.done`).
+    fn greedy_step(&self, g: &mut Greedy) -> Option<u32> {
+        let s = self.tok.specials;
+        if g.out.len() >= g.max_new {
+            g.done = true;
+            return None;
+        }
+        self.filter(&mut g.logits, &g.out);
+        let (next, lp) = argmax_logprob(&g.logits);
+        if next == s.eot || !lp.is_finite() {
+            g.stop = Stop::End;
+            g.done = true;
+            return None;
+        }
+        g.out.push((next, lp));
+        if next < s.eot {
+            g.text_tokens.push(next);
+            if let Some(cut) = repetition_cut(&g.text_tokens) {
+                // Drop the repeated tail (keep one copy).
+                let mut drop_text = g.text_tokens.len() - cut;
+                while drop_text > 0 {
+                    match g.out.pop() {
+                        Some((t, _)) if t < s.eot => drop_text -= 1,
+                        Some(_) => {}
+                        None => break,
+                    }
+                }
+                g.stop = Stop::Repetition;
+                g.done = true;
+                return None;
+            }
+        }
+        if g.out.len() >= g.max_new {
+            g.done = true;
+            return None;
+        }
+        Some(next)
     }
 
     /// Logit filters of one greedy step: suppressed tokens, blank start,
@@ -382,6 +469,20 @@ impl Whisper {
         }
         segs
     }
+}
+
+/// State of one greedy decoding ([`Whisper::decode_langs`]).
+struct Greedy {
+    lang: u32,
+    state: model::DecoderState,
+    /// Sampled tokens and their log-probabilities.
+    out: Vec<(u32, f32)>,
+    text_tokens: Vec<u32>,
+    stop: Stop,
+    max_new: usize,
+    /// Logits for the next token.
+    logits: Vec<f32>,
+    done: bool,
 }
 
 /// Encoder output of one window, ready for decoding.
