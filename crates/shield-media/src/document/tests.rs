@@ -22,10 +22,8 @@ fn fake_ocr_text(
     text: &'static str,
 ) -> impl Fn(&[u8], Option<u32>, Deadline) -> Result<Inspected, MediaError> {
     move |bytes: &[u8], page: Option<u32>, _d: Deadline| {
-        assert!(
-            crate::sniff::image_type(bytes).is_some(),
-            "OCR got a non-image"
-        );
+        // Like the image pipeline: non-images are refused.
+        crate::sniff::require_image(bytes)?;
         Ok(Inspected {
             kind: MediaKind::Image,
             extracted_text: vec![TextChunk {
@@ -144,6 +142,121 @@ fn pdf_english_and_korean_cid_text() {
     );
     assert_eq!(r.stats.frames, 1);
     assert_forward_inspected(&r);
+}
+
+/// A PDF 1.5 file: catalog, pages, page and font inside a compressed
+/// object stream, a cross-reference *stream* with a PNG Up predictor, no
+/// classic xref table.
+fn pdf_with_object_stream(text: &str) -> Vec<u8> {
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_string(),
+        HELVETICA.to_string(),
+    ];
+    let mut header = String::new();
+    let mut body = String::new();
+    for (k, o) in objs.iter().enumerate() {
+        header.push_str(&format!("{} {} ", k + 1, body.len()));
+        body.push_str(o);
+        body.push(' ');
+    }
+    let stm = format!("{header}{body}");
+    let mut out = b"%PDF-1.5\n%\xE2\xE3\xCF\xD3\n".to_vec();
+    let off5 = out.len();
+    out.extend_from_slice(b"5 0 obj\n");
+    out.extend_from_slice(&stream_body(
+        "",
+        format!("BT /F1 12 Tf 72 700 Td ({text}) Tj ET").as_bytes(),
+    ));
+    out.extend_from_slice(b"\nendobj\n");
+    let off6 = out.len();
+    let z = miniz_oxide::deflate::compress_to_vec_zlib(stm.as_bytes(), 6);
+    out.extend_from_slice(b"6 0 obj\n");
+    out.extend_from_slice(&stream_body(
+        &format!(
+            "/Type /ObjStm /N 4 /First {} /Filter /FlateDecode",
+            header.len()
+        ),
+        &z,
+    ));
+    out.extend_from_slice(b"\nendobj\n");
+    let off7 = out.len();
+    let mut rows: Vec<[u8; 7]> = Vec::new();
+    let row = |t: u8, f2: u32, f3: u16| -> [u8; 7] {
+        let a = f2.to_be_bytes();
+        let b = f3.to_be_bytes();
+        [t, a[0], a[1], a[2], a[3], b[0], b[1]]
+    };
+    rows.push(row(0, 0, 65535));
+    for k in 0..4u16 {
+        rows.push(row(2, 6, k));
+    }
+    rows.push(row(1, off5 as u32, 0));
+    rows.push(row(1, off6 as u32, 0));
+    rows.push(row(1, off7 as u32, 0));
+    let mut enc = Vec::new();
+    let mut prev = [0u8; 7];
+    for r in &rows {
+        enc.push(2u8);
+        for i in 0..7 {
+            enc.push(r[i].wrapping_sub(prev[i]));
+        }
+        prev = *r;
+    }
+    let z = miniz_oxide::deflate::compress_to_vec_zlib(&enc, 6);
+    out.extend_from_slice(b"7 0 obj\n");
+    out.extend_from_slice(&stream_body(
+        "/Type /XRef /Size 8 /W [1 4 2] /Root 1 0 R /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 7 >>",
+        &z,
+    ));
+    out.extend_from_slice(format!("\nendobj\nstartxref\n{off7}\n%%EOF\n").as_bytes());
+    out
+}
+
+#[test]
+fn pdf_object_streams_and_xref_streams() {
+    let r = run(
+        pdf_with_object_stream("Modern PDF text"),
+        Some("application/pdf"),
+    );
+    assert!(fwd(&r).contains("Modern PDF text"), "{}", dump(&r));
+    for id in [
+        "doc.pdf_xref_anomaly",
+        "doc.pdf_xref_recovered",
+        "doc.pdf_shadowed_content",
+    ] {
+        assert!(signal(&r, id).is_none(), "{id}\n{}", dump(&r));
+    }
+    // Damaged xref offset: still read (recovered / anomaly signals).
+    let mut b = pdf_with_object_stream("Recovered text");
+    let p = b.windows(9).rposition(|w| w == b"startxref").unwrap();
+    b[p + 10] = b'9';
+    let r = run(b, None);
+    assert!(fwd(&r).contains("Recovered text"), "{}", dump(&r));
+    assert!(
+        signal(&r, "doc.pdf_xref_anomaly").is_some()
+            || signal(&r, "doc.pdf_xref_recovered").is_some()
+    );
+}
+
+#[test]
+fn pdf_korea1_cid_font_without_tounicode() {
+    let mut p = Pdf::new();
+    let catalog = p.reserve();
+    let pages = p.reserve();
+    let f = korea1_font(&mut p);
+    // 분기 보고서 as Adobe-Korea1 CIDs (Identity-H), like macOS writes it.
+    let cs = p.stream("", b"BT /C1 12 Tf 72 700 Td <081904dd> Tj ( ) Tj ET");
+    let page = p.add(format!("<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 612 792] /Resources << /Font << /C1 {f} 0 R >> >> /Contents {cs} 0 R >>"));
+    p.set(
+        pages,
+        format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"),
+    );
+    p.set(catalog, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
+    let r = run(p.finish(catalog, None), None);
+    assert!(fwd(&r).contains("분기"), "{}", dump(&r));
+    assert!(signal(&r, "doc.unmapped_text").is_none(), "{}", dump(&r));
 }
 
 #[test]
@@ -684,10 +797,10 @@ fn docx_attack_structures() {
     );
     let r = run(d, None);
     for id in [
-        "doc.ooxml_dde",
+        "doc.dde",
         "doc.ooxml_external_template",
         "doc.ooxml_macro",
-        "doc.ooxml_external_reference",
+        "doc.external_reference",
         "doc.xml_doctype",
     ] {
         assert!(high(&r, id), "{id} missing\n{}", dump(&r));
@@ -774,7 +887,7 @@ fn xlsx_hidden_sheets_rows_and_dde() {
         "{}",
         hc.detail
     );
-    assert!(high(&r, "doc.ooxml_dde"), "{}", dump(&r));
+    assert!(high(&r, "doc.dde"), "{}", dump(&r));
     assert!(f.starts_with("[document: XLSX, 3 sheets]"), "{f}");
 }
 
@@ -1113,7 +1226,7 @@ fn rtf_hidden_text_objects_and_unicode() {
         h.detail
     );
     assert!(high(&r, "doc.embedded_object"), "{}", dump(&r));
-    assert!(high(&r, "doc.ooxml_dde"), "{}", dump(&r));
+    assert!(high(&r, "doc.dde"), "{}", dump(&r));
 }
 
 #[test]
@@ -1184,4 +1297,187 @@ fn optional_ocr_respects_time_budget() {
     .expect("ok");
     assert_eq!(calls.get(), 2);
     assert!(signal(&r, "doc.image_not_inspected").is_some());
+}
+
+/// An uncompressed one-page PDF around `content` (content-stream fuzzing).
+fn pdf_raw_content(content: &[u8]) -> Vec<u8> {
+    let mut p = Pdf::new();
+    let catalog = p.reserve();
+    let pages = p.reserve();
+    let f1 = p.add(HELVETICA);
+    let f2 = korean_font(&mut p, "한국어문");
+    let cs = p.stream("", content);
+    let page = p.add(format!("<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 {f1} 0 R /F2 {f2} 0 R >> >> /Contents {cs} 0 R >>"));
+    p.set(
+        pages,
+        format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"),
+    );
+    p.set(catalog, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
+    p.finish(catalog, None)
+}
+
+fn docx_from_body(body: &[u8]) -> Vec<u8> {
+    let ct = content_types(DOCX_CT, "word/document.xml", "");
+    zip(&[
+        ("[Content_Types].xml", ct.as_bytes()),
+        ("_rels/.rels", root_rels("word/document.xml").as_bytes()),
+        ("word/document.xml", body),
+    ])
+}
+
+/// Mutated documents (bit flips, truncation, splices, token injection) at
+/// file level and inside PDF content streams / OOXML parts never panic and
+/// finish quickly: every outcome is Ok or a MediaError.
+#[test]
+fn mutated_documents_never_panic() {
+    type Wrap = fn(&[u8]) -> Vec<u8>;
+    let raw: Wrap = <[u8]>::to_vec;
+    let mut seeds: Vec<(Vec<u8>, Wrap)> = Vec::new();
+    let c = format!(
+        "BT /F1 12 Tf 72 700 Td (Hello) Tj ET BT /F2 12 Tf 3 Tr {} Tj ET q 0 0 10 10 re W n 1 g 0 0 5 5 re f Q /OC /L BDC EMC [1 (a) -300 (b)] TJ BI /W 2 /H 2 /CS /G /BPC 8 ID \0\0\0\0 EI /P <</ActualText (x)>> BDC EMC",
+        cids(1..=4)
+    );
+    seeds.push((pdf_pages(&[c.as_bytes(), b"BT (x) ' ET"], "한국어문"), raw));
+    seeds.push((c.clone().into_bytes(), pdf_raw_content));
+    seeds.push((pdf_raw_content(c.as_bytes()), raw));
+    seeds.push((
+        scanned_pdf(
+            &[(jpeg_dict(32, 32), jpeg(32, 32))],
+            "BT 3 Tr (layer) Tj ET",
+        ),
+        raw,
+    ));
+    let body = docx_body(&format!(
+        "{}<w:p><w:r><w:rPr><w:vanish/><w:color w:val=\"FFFFFF\"/></w:rPr><w:t>x</w:t></w:r></w:p><mc:AlternateContent><mc:Choice>{}</mc:Choice><mc:Fallback>{}</mc:Fallback></mc:AlternateContent><w:tbl><w:tr><w:tc><w:tcPr><w:shd w:fill=\"000000\"/></w:tcPr>{}</w:tc></w:tr></w:tbl><w:p><w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText>DDE x</w:instrText></w:r></w:p>",
+        w_p("a"),
+        w_p("b"),
+        w_p("c"),
+        w_p("d")
+    ));
+    seeds.push((body.clone().into_bytes(), docx_from_body));
+    seeds.push((
+        docx(&w_p("a"), &[], &[("rId1", "hyperlink", "https://x", true)]),
+        raw,
+    ));
+    seeds.push((rtf("a {\\v b} \\u54620? {\\pict\\pngblip 89504e47}{\\field{\\*\\fldinst x}{\\fldrslt y}}{\\colortbl;\\red1\\green2\\blue3;}"), raw));
+    seeds.push((
+        b"<html><body><div hidden>x &#73; &amp</div><!-- c --><script>a<b</script></body></html>"
+            .to_vec(),
+        raw,
+    ));
+    seeds.push((b"{\"a\": \"\\ud83d\\ude00 \\u0049\"}".to_vec(), raw));
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rnd = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let tokens: &[&[u8]] = &[
+        b"<<",
+        b">>",
+        b"[",
+        b"]",
+        b"(",
+        b")",
+        b"<",
+        b">",
+        b"/",
+        b"obj",
+        b"endobj",
+        b"stream",
+        b"endstream",
+        b" 0 R",
+        b"BT",
+        b"ET",
+        b"Tj",
+        b"TJ",
+        b"BI",
+        b"ID",
+        b"EI",
+        b"Do",
+        b"q",
+        b"Q",
+        b"cm",
+        b"BDC",
+        b"EMC",
+        b"xref",
+        b"trailer",
+        b"%%EOF",
+        b"\\",
+        b"{",
+        b"}",
+        b"<w:t>",
+        b"</w:p>",
+        b"<mc:Fallback>",
+        b"&#",
+        b"PK\x03\x04",
+        b"\xFF\xFE",
+        b"99999999999999999999",
+        b"-1e308",
+        b"\xED\x95\x9C",
+    ];
+    let cfg = DocumentConfig {
+        max_text_bytes: 64 * 1024,
+        ..Default::default()
+    };
+    let ocr = fake_ocr_text("ocr");
+    let iterations = 300;
+    for (si, (seed, wrap)) in seeds.iter().enumerate() {
+        let mut ok = 0usize;
+        for it in 0..iterations {
+            let mut b = seed.clone();
+            let n = 1 + (rnd() % 6) as usize;
+            for _ in 0..n {
+                if b.is_empty() {
+                    break;
+                }
+                let pos = (rnd() as usize) % b.len();
+                match rnd() % 5 {
+                    0 => b[pos] ^= 1 << (rnd() % 8),
+                    1 => b.truncate(pos.max(1)),
+                    2 => {
+                        let t = tokens[(rnd() as usize) % tokens.len()];
+                        b.splice(pos..pos, t.iter().copied());
+                    }
+                    3 => {
+                        let len = ((rnd() % 64) as usize).min(b.len() - pos);
+                        b.drain(pos..pos + len);
+                    }
+                    _ => {
+                        let from = (rnd() as usize) % b.len();
+                        let len = ((rnd() % 128) as usize).min(b.len() - from);
+                        let chunk: Vec<u8> = b[from..from + len].to_vec();
+                        b.splice(pos..pos, chunk);
+                    }
+                }
+            }
+            let input = MediaInput {
+                kind: MediaKind::Document,
+                declared_mime: None,
+                filename: None,
+                bytes: wrap(&b),
+            };
+            let t = Instant::now();
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                inspect_with(
+                    &cfg,
+                    &ImageConfig::default(),
+                    &input,
+                    Deadline::after(Duration::from_secs(20)),
+                    &ocr,
+                )
+            }));
+            match r {
+                Ok(Ok(_)) => ok += 1,
+                Ok(Err(_)) => {}
+                Err(_) => panic!("panic on seed {si} iteration {it}"),
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(5),
+                "slow on seed {si} iteration {it}"
+            );
+        }
+        eprintln!("seed {si}: {ok}/{iterations} inspected, rest refused");
+    }
 }

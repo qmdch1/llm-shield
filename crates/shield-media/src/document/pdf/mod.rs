@@ -12,6 +12,7 @@
 //!   content streams.
 //! * Images on pages are OCR'd (scanned pages first, mandatory).
 
+mod cid;
 mod content;
 mod filters;
 mod font;
@@ -872,6 +873,18 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, bytes: &[u8], offset: usize) -> Result<D
     let fallback_res = Dict(vec![(b"Font".to_vec(), Obj::Dict(fallback_fonts))]);
     let mut shadow = String::new();
     let mut shadow_objs = 0usize;
+    // Text already extracted from the pages: a re-saved identical object
+    // in a later revision is not "shadowed content".
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let pages_norm: String = outs
+        .iter()
+        .map(|o| format!("{}{}", norm(&o.text), norm(&o.annots)))
+        .collect();
     for (i, e) in store.entries.iter().enumerate() {
         cx.tick("pdf:revisions")?;
         let current = store.is_current(i);
@@ -915,7 +928,8 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, bytes: &[u8], offset: usize) -> Result<D
             );
             it.run_top(&data, &res, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], cx)?;
             let t = it.into_text();
-            if t.trim().is_empty() {
+            let nt = norm(&t);
+            if nt.is_empty() || pages_norm.contains(&nt) {
                 continue;
             }
             shadow_objs += 1;

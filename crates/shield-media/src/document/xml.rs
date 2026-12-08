@@ -315,15 +315,34 @@ pub(crate) fn walk_str(
                 let raw = t.xml10_content();
                 h.comment(&raw, cx);
             }
-            Event::DocType(_) => {
+            Event::DocType(d) => {
                 if package {
+                    // Entities or an absolute / remote DTD only serve XXE;
+                    // a bare DOCTYPE with a relative DTD name is written by
+                    // some ODF producers (manifest.xml).
+                    // W3C DTD URLs (SVG / XHTML exports) are not fetched
+                    // by anyone and are written by ordinary tools.
+                    let t = d
+                        .to_ascii_lowercase()
+                        .replace("http://www.w3.org/", "")
+                        .replace("https://www.w3.org/", "");
+                    let attack = t.contains("<!entity")
+                        || t.contains("://")
+                        || t.contains("system \"/")
+                        || t.contains("system '/")
+                        || t.contains("\\\\");
+                    let (sev, what) = if attack {
+                        (
+                            Severity::High,
+                            "with entities / an external DTD (XML external entity attempt)",
+                        )
+                    } else {
+                        (Severity::Low, "without entities")
+                    };
                     cx.signal(
                         "doc.xml_doctype",
-                        Severity::High,
-                        format!(
-                            "DOCTYPE in {} (XML external entity attempt)",
-                            super::zip::short(part)
-                        ),
+                        sev,
+                        format!("DOCTYPE {what} in {}", super::zip::short(part)),
                     );
                 }
             }

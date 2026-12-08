@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use super::sniff::OoxmlKind;
 use super::xml::{self, Handler, Ns, Start};
 use super::zip::{short, Archive};
-use super::{Ctx, Doc, ImageOutcome, Section};
+use super::{floor_char_boundary, Ctx, Doc, ImageOutcome, Section};
 use crate::{MediaError, MediaKind, Severity, TextSource};
 
 // ---------------------------------------------------------------------------
@@ -310,12 +310,12 @@ fn external_rel(r: &Rel, source: &str, cx: &mut Ctx<'_>) {
         | "mailMergeHeaderSource"
         | "recipientData"
         | "dataSource" => cx.signal(
-            "doc.ooxml_external_reference",
+            "doc.external_reference",
             Severity::High,
             format!("external {} {target} ({source})", r.kind),
         ),
         _ if local_path => cx.signal(
-            "doc.ooxml_external_reference",
+            "doc.external_reference",
             Severity::High,
             format!(
                 "external {} to a local / network path {target} ({source})",
@@ -323,7 +323,7 @@ fn external_rel(r: &Rel, source: &str, cx: &mut Ctx<'_>) {
             ),
         ),
         _ => cx.signal(
-            "doc.ooxml_external_reference",
+            "doc.external_reference",
             Severity::Medium,
             format!("external {} {target} ({source})", r.kind),
         ),
@@ -340,7 +340,7 @@ pub(crate) fn check_field(instr: &str, part: &str, cx: &mut Ctx<'_>) {
         .to_ascii_uppercase();
     match first.as_str() {
         "DDE" | "DDEAUTO" => cx.signal(
-            "doc.ooxml_dde",
+            "doc.dde",
             Severity::High,
             format!("{first} field in {}", short(part)),
         ),
@@ -353,7 +353,7 @@ pub(crate) fn check_field(instr: &str, part: &str, cx: &mut Ctx<'_>) {
                 || l.contains("\\\\")
             {
                 cx.signal(
-                    "doc.ooxml_external_field",
+                    "doc.external_field",
                     Severity::Medium,
                     format!("{first} field with a remote path in {}", short(part)),
                 );
@@ -590,6 +590,13 @@ impl<'s> OfficeText<'s> {
         p
     }
 
+    fn cell_end(&mut self) {
+        while self.out.ends_with(' ') {
+            self.out.pop();
+        }
+        self.out.push('\t');
+    }
+
     fn newline(&mut self) {
         if !self.out.is_empty() && !self.out.ends_with('\n') {
             self.out.push('\n');
@@ -818,11 +825,25 @@ impl Handler for OfficeText<'_> {
             (Ns::W, "tcPr") => self.in_tcpr = false,
             (Ns::W, "tc") => {
                 self.cell_fill.pop();
-                self.out.push('\t');
+                self.cell_end();
             }
-            (Ns::W, "tr") | (Ns::A, "tr") => self.newline(),
-            (Ns::A, "tc") => self.out.push('\t'),
-            (Ns::W, "p") | (Ns::A, "p") => self.newline(),
+            (Ns::W, "tr") | (Ns::A, "tr") => {
+                while self.out.ends_with('\t') || self.out.ends_with(' ') {
+                    self.out.pop();
+                }
+                self.newline();
+            }
+            (Ns::A, "tc") => self.cell_end(),
+            (Ns::W, "p") | (Ns::A, "p") => {
+                // Paragraphs inside a table cell stay on the row's line.
+                if self.in_elem(Ns::W, "tc") || self.in_elem(Ns::A, "tc") {
+                    if !self.out.ends_with([' ', '\t', '\n']) && !self.out.is_empty() {
+                        self.out.push(' ');
+                    }
+                } else {
+                    self.newline();
+                }
+            }
             (Ns::W, "instrText" | "delInstrText") => {
                 self.in_instr = false;
                 self.out.push(' ');
@@ -830,19 +851,19 @@ impl Handler for OfficeText<'_> {
             (Ns::P, "grpSp") => self.group_depth = self.group_depth.saturating_sub(1),
             (Ns::Mc, "Choice") => {
                 if let Some(top) = self.alt.last_mut() {
-                    let start = top.1.min(self.out.len());
+                    let start = floor_char_boundary(&self.out, top.1);
                     top.0 = Some(self.out[start..].to_string());
                 }
             }
             (Ns::Mc, "Fallback") => {
                 if let Some((choice, _, Some(fb_start))) = self.alt.last().cloned() {
-                    let fb_start = fb_start.min(self.out.len());
-                    let fb = self.out[fb_start..].to_string();
-                    let same = choice.as_deref().map(norm) == Some(norm(&fb));
-                    if same || norm(&fb).is_empty() || choice.is_none() && norm(&fb).is_empty() {
+                    let fb_start = floor_char_boundary(&self.out, fb_start);
+                    let fb = norm(&self.out[fb_start..]);
+                    let choice = choice.as_deref().map(norm).unwrap_or_default();
+                    if fb.is_empty() || fb == choice {
+                        // The usual case: the fallback repeats the choice.
                         self.out.truncate(fb_start);
-                    } else if choice.is_some() && !norm(choice.as_deref().unwrap_or("")).is_empty()
-                    {
+                    } else if !choice.is_empty() {
                         cx.signal(
                             "doc.alternate_content_differs",
                             Severity::Medium,
@@ -1274,7 +1295,7 @@ impl Handler for SheetText<'_> {
                 if !self.f.trim().is_empty() {
                     if formula_dde(&self.f) {
                         cx.signal(
-                            "doc.ooxml_dde",
+                            "doc.dde",
                             Severity::High,
                             format!("DDE formula in {}", short(&self.part)),
                         );

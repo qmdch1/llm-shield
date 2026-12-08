@@ -2,7 +2,7 @@
 //! footers, master pages), `meta.xml` and every other XML part (embedded
 //! sub-documents `Object N/content.xml` included). Encrypted packages are
 //! refused; macros (`Basic/`, `Scripts/`, `office:script`, event
-//! listeners) are `doc.script` (High); DDE connections `doc.ooxml_dde`
+//! listeners) are `doc.script` (High); DDE connections `doc.dde`
 //! (High); linked sections / objects external references. Hidden text
 //! (`text:hidden-text`, hidden paragraphs, sections and styles with
 //! `text:display="none"`) is `doc.hidden_text`; hidden sheets, rows and
@@ -21,6 +21,8 @@ use crate::{MediaError, MediaKind, Severity, TextSource};
 #[derive(Debug, Default)]
 struct HiddenStyles {
     text: HashSet<String>,
+    /// Text styles with a near-white colour and no (dark) background.
+    white: HashSet<String>,
     tables: HashSet<String>,
 }
 
@@ -40,6 +42,21 @@ impl Handler for StyleScan<'_> {
         if let Some((name, family)) = &self.cur {
             if e.is(Ns::OdfStyle, "text-properties") && e.attr("display") == Some("none") {
                 self.out.text.insert(name.clone());
+            }
+            if e.is(Ns::OdfStyle, "text-properties") {
+                let lum = |v: &str| {
+                    let v = v.trim_start_matches('#');
+                    let p = |i: usize| u8::from_str_radix(v.get(i..i + 2)?, 16).ok();
+                    Some(super::ooxml::luminance((p(0)?, p(2)?, p(4)?)))
+                };
+                let white = e.attr("color").and_then(lum).is_some_and(|l| l > 0.9);
+                let dark_bg = e
+                    .attr("background-color")
+                    .and_then(lum)
+                    .is_some_and(|l| l < 0.8);
+                if white && !dark_bg {
+                    self.out.white.insert(name.clone());
+                }
             }
             if family == "table"
                 && e.is(Ns::OdfStyle, "table-properties")
@@ -68,6 +85,10 @@ struct OdfText<'a> {
     pages: usize,
     para_hidden: bool,
     para_chars: usize,
+    /// Open table cells.
+    cells: usize,
+    /// Open paragraphs / headings.
+    paras: usize,
 }
 
 impl OdfText<'_> {
@@ -90,6 +111,7 @@ impl Handler for OdfText<'_> {
             (Ns::OdfText, "p" | "h") => {
                 self.para_hidden = false;
                 self.para_chars = 0;
+                self.paras += 1;
             }
             (Ns::OdfText, "hidden-text") => {
                 if let Some(v) = e.attr("string-value") {
@@ -115,7 +137,7 @@ impl Handler for OdfText<'_> {
                 if let Some(h) = e.attr("href") {
                     if !h.starts_with('#') && !h.starts_with("./") {
                         cx.signal(
-                            "doc.ooxml_external_reference",
+                            "doc.external_reference",
                             Severity::High,
                             format!("linked section {} ({})", short(h), self.location()),
                         );
@@ -126,7 +148,7 @@ impl Handler for OdfText<'_> {
             | (Ns::OdfOffice, "dde-source")
             | (Ns::OdfTable, "dde-link") => {
                 cx.signal(
-                    "doc.ooxml_dde",
+                    "doc.dde",
                     Severity::High,
                     format!("DDE connection in {}", self.location()),
                 );
@@ -138,6 +160,7 @@ impl Handler for OdfText<'_> {
                     format!("ODF script / event listener in {}", self.location()),
                 );
             }
+            (Ns::OdfTable, "table-cell" | "covered-table-cell") => self.cells += 1,
             (Ns::OdfTable, "table") => {
                 self.sheets += 1;
                 if e.attr("style-name")
@@ -153,7 +176,7 @@ impl Handler for OdfText<'_> {
             }
             (Ns::OdfTable, "table-source") => {
                 cx.signal(
-                    "doc.ooxml_external_reference",
+                    "doc.external_reference",
                     Severity::Medium,
                     format!("linked table in {}", self.location()),
                 );
@@ -177,7 +200,7 @@ impl Handler for OdfText<'_> {
                             Severity::Medium
                         };
                         cx.signal(
-                            "doc.ooxml_external_reference",
+                            "doc.external_reference",
                             sev,
                             format!("external {} {} ({})", e.local, short(h), self.location()),
                         );
@@ -197,6 +220,9 @@ impl Handler for OdfText<'_> {
             if let Some(sn) = e.attr("style-name") {
                 if self.styles.text.contains(sn) {
                     self.hidden.push((d, "text with display:none style", true));
+                } else if self.styles.white.contains(sn) {
+                    self.hidden
+                        .push((d, "text coloured like its background", true));
                 }
             }
         }
@@ -211,14 +237,32 @@ impl Handler for OdfText<'_> {
     fn end(&mut self, ns: Ns, local: &str, cx: &mut Ctx<'_>) {
         match (ns, local) {
             (Ns::OdfText, "p" | "h") => {
+                self.paras = self.paras.saturating_sub(1);
                 if self.para_hidden && self.para_chars > 0 {
                     cx.hidden
                         .add("hidden paragraph", self.para_chars, self.location());
                 }
+                if self.cells > 0 {
+                    if !self.out.ends_with([' ', '\t', '\n']) {
+                        self.out.push(' ');
+                    }
+                } else {
+                    self.out.push('\n');
+                }
+            }
+            (Ns::OdfTable, "table-cell" | "covered-table-cell") => {
+                self.cells = self.cells.saturating_sub(1);
+                while self.out.ends_with(' ') {
+                    self.out.pop();
+                }
+                self.out.push('\t');
+            }
+            (Ns::OdfTable, "table-row") => {
+                while self.out.ends_with('\t') {
+                    self.out.pop();
+                }
                 self.out.push('\n');
             }
-            (Ns::OdfTable, "table-cell" | "covered-table-cell") => self.out.push('\t'),
-            (Ns::OdfTable, "table-row") => self.out.push('\n'),
             (Ns::OdfTable, "table") | (Ns::OdfDraw, "page") => self.out.push('\n'),
             _ => {}
         }
@@ -228,7 +272,8 @@ impl Handler for OdfText<'_> {
     }
 
     fn text(&mut self, t: &str, cx: &mut Ctx<'_>) {
-        if t.is_empty() {
+        // Indentation between structural elements is not content.
+        if t.is_empty() || (self.paras == 0 && t.trim().is_empty()) {
             return;
         }
         let n = t.chars().filter(|c| !c.is_whitespace()).count();
@@ -342,6 +387,8 @@ pub(crate) fn extract(
             pages: 0,
             para_hidden: false,
             para_chars: 0,
+            cells: 0,
+            paras: 0,
         };
         xml::walk(&data, &name, true, cx, &mut h)?;
         if l == "content.xml" {

@@ -639,6 +639,9 @@ pub(crate) struct Font {
     simple: Option<Vec<Option<String>>>,
     /// Codes are Unicode directly (`Uni*` CMaps).
     direct: bool,
+    /// Identity-encoded CIDs of the Adobe-Korea1 collection (decoded
+    /// with the built-in table when ToUnicode is missing).
+    korea1: bool,
     widths: Widths,
     pub vertical: bool,
     /// Glyph-space to text-space scale for widths (Type 3).
@@ -657,6 +660,7 @@ impl Font {
                     .collect(),
             ),
             direct: false,
+            korea1: false,
             widths: Widths::Simple {
                 first: 0,
                 w: Vec::new(),
@@ -753,6 +757,7 @@ impl Font {
             to_unicode,
             simple: Some(simple),
             direct: false,
+            korea1: false,
             widths: Widths::Simple { first, w, missing },
             vertical: false,
             width_scale,
@@ -809,6 +814,12 @@ impl Font {
             .and_then(|a| a.first())
             .and_then(|o| store.dict(o).cloned())
             .unwrap_or_default();
+        let korea1 = matches!(split, Split::Two)
+            && !direct
+            && store
+                .dict(desc.get(b"CIDSystemInfo").unwrap_or(&Obj::Null))
+                .and_then(|si| store.get_in(si, b"Ordering").as_str())
+                == Some(b"Korea1");
         let dw = store.get_in(&desc, b"DW").as_f64().unwrap_or(1000.0);
         let mut ranges = Vec::new();
         if let Some(w) = store.get_in(&desc, b"W").as_array() {
@@ -843,6 +854,7 @@ impl Font {
             to_unicode,
             simple: None,
             direct,
+            korea1,
             widths: Widths::Cid { dw, ranges },
             vertical,
             width_scale: 1.0,
@@ -927,6 +939,8 @@ impl Font {
             if text.is_none() {
                 if let Some(simple) = &self.simple {
                     text = simple.get(code as usize).cloned().flatten();
+                } else if self.korea1 {
+                    text = super::cid::korea1(code).map(String::from);
                 } else if self.direct {
                     text = Some(match &self.split {
                         Split::Utf8 => String::from_utf8_lossy(bytes).into_owned(),

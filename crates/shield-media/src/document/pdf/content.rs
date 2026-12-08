@@ -298,8 +298,25 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
         }
     }
 
+    /// The page text: trailing blanks of lines removed, runs of empty
+    /// lines collapsed (generators often draw whole lines of spaces).
     pub(crate) fn into_text(self) -> String {
-        self.out.out
+        let mut out = String::with_capacity(self.out.out.len());
+        let mut empty = 0;
+        for line in self.out.out.lines() {
+            let l = line.trim_end();
+            if l.is_empty() {
+                empty += 1;
+                if empty > 1 {
+                    continue;
+                }
+            } else {
+                empty = 0;
+            }
+            out.push_str(l);
+            out.push('\n');
+        }
+        out
     }
 
     fn initial(&self, ctm: Matrix) -> GState {

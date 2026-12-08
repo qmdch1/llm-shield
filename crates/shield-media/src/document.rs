@@ -88,15 +88,15 @@
 //! | `doc.pdf_trailing_data` | Medium | data after the last `%%EOF` |
 //! | `doc.pdf_xref_recovered` | Low | missing / damaged xref, objects recovered by scanning |
 //! | `doc.pdf_incremental_update` | Info | number of revisions |
-//! | `doc.pdf_actions` | Info | benign actions (OpenAction GoTo, http(s) links) |
+//! | `doc.pdf_actions` | Info | count of http(s) / mailto link actions |
 //! | `doc.ooxml_macro` | High | `vbaProject.bin`, macro sheets, VBA content types in a macro-free package |
 //! | `doc.ooxml_external_template` | High | external `attachedTemplate` (remote template injection) |
-//! | `doc.ooxml_external_reference` | High / Medium | High: external OLE, frame, subDocument, mail-merge source, any `file:` / UNC target; Medium: other external targets (images, workbook links) |
-//! | `doc.embedded_object` | High | OLE objects, ActiveX, embedded non-OOXML files |
-//! | `doc.ooxml_dde` | High | DDE / DDEAUTO field codes, DDE formulas, `ddeLink` |
-//! | `doc.xml_doctype` | High | DOCTYPE in a package XML part (XXE; never written by Office) |
-//! | `doc.script` | High | script in customXml / SVG parts, ODF macros and event scripts, RTF `\object` |
-//! | `doc.ooxml_external_field` | Medium | INCLUDETEXT / INCLUDEPICTURE / LINK fields with remote paths |
+//! | `doc.external_reference` | High / Medium | High: external OLE, frame, subDocument, mail-merge source, any `file:` / UNC target; Medium: other external targets (images, workbook links) |
+//! | `doc.embedded_object` | High | OLE objects, ActiveX, executables in a package; RTF `\object` / `\objdata` / auto-updating links |
+//! | `doc.dde` | High | DDE / DDEAUTO field codes (DOCX, RTF), DDE formulas and `ddeLink` (XLSX), ODF DDE connections |
+//! | `doc.xml_doctype` | High / Low | DOCTYPE in a package XML part: High with entity declarations or a remote / absolute DTD (XXE), Low for a bare DOCTYPE (some ODF writers) |
+//! | `doc.script` | High | script in customXml / SVG parts, ODF macros (`Basic/`, `Scripts/`) and event listeners |
+//! | `doc.external_field` | Medium | INCLUDETEXT / INCLUDEPICTURE / LINK fields with remote paths |
 //! | `doc.alternate_content_differs` | Medium | `mc:Fallback` text differs from `mc:Choice` text |
 //! | `doc.ooxml_embedded_package` | Low | embedded OOXML package (chart data), not opened, not forwarded |
 //! | `doc.image_not_inspected` | Low | image skipped (codec, budget, disabled OCR) on a part that has text |
@@ -105,6 +105,19 @@
 //! | `doc.tracked_deletions` | Low | deleted text kept in tracked changes (extracted) |
 //! | `doc.filename_mismatch` | Low | file extension contradicts the content |
 //! | `media.*` | as for images | signals of embedded images (prefixed with their location) |
+//!
+//! # Wiring (proxy side)
+//!
+//! Build the input with `MediaInput { kind: MediaKind::Document,
+//! declared_mime, filename, bytes }` (decoded bytes of a `file` part /
+//! multipart upload; `declared_mime` and `filename` as the client sent
+//! them), call [`MediaInspector::inspect`] with
+//! `deadline_for(MediaKind::Document)` (default 30 s) inside
+//! `spawn_blocking`, run the text detectors over
+//! [`Inspected::text_for_detection`], apply the policy to the signals
+//! (High -> block), then replace the file part with a text part carrying
+//! `Forward::Text`. Settings: [`DocumentConfig`] (all fields have safe
+//! defaults; `MediaInspector::new` validates them).
 //!
 //! # Stats
 //!
@@ -117,10 +130,19 @@
 //! * JPX (JPEG 2000), JBIG2 and CCITT images are not decoded: a page that
 //!   consists only of such an image is refused; on pages with text they
 //!   are skipped (`doc.image_not_inspected`).
-//! * CID fonts without a ToUnicode CMap are decoded only for the `Uni*`
-//!   (UCS-2 / UTF-16 / UTF-8) predefined CMaps; others yield U+FFFD
-//!   (`doc.unmapped_text`). Legacy 8-bit encodings in plain text (EUC-KR,
-//!   CP949) are refused.
+//! * CID fonts without a ToUnicode CMap are decoded for Identity-H/V over
+//!   Adobe-Korea1 (built-in table, what macOS writes for Korean) and the
+//!   `Uni*` (UCS-2 / UTF-16 / UTF-8) predefined CMaps; other collections
+//!   (Japan1, GB1, CNS1) and byte CMaps (`KSCms-UHC-H`, ...) yield U+FFFD
+//!   (`doc.unmapped_text`; the model never sees the glyphs either).
+//!   Legacy 8-bit encodings in plain text (EUC-KR / CP949 CSV) are refused;
+//!   RTF `\'hh` is decoded for code page 1252 only (Word also writes
+//!   `\uN`, which is decoded).
+//! * Text drawn as vector outlines or inside tiling patterns / Type 3
+//!   glyph procedures is not extracted (it is not forwarded either).
+//! * Embedded files (PDF attachments, embedded Office packages) are not
+//!   opened: attachments are High signals, chart workbooks Low.
+//! * HWP / HWPX, legacy binary Office and encrypted documents are refused.
 //! * Background colour for white-text checks is estimated from filled
 //!   rectangles / paths and images painted earlier on the PDF page, and
 //!   from run / paragraph / cell shading in DOCX.
@@ -634,7 +656,14 @@ impl<'a> Ctx<'a> {
         severity: Severity,
         detail: impl Into<String>,
     ) {
-        let detail = detail.into();
+        // Details may quote names / targets from the document (part names,
+        // URLs): no control characters, bounded length.
+        let detail: String = detail
+            .into()
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(300)
+            .collect();
         if let Some(acc) = self.signals.iter_mut().find(|a| a.id == id) {
             acc.count += 1;
             acc.severity = acc.severity.max(severity);

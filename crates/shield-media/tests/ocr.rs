@@ -322,7 +322,14 @@ fn audio_and_documents_are_refused_for_now() {
             bytes: b"RIFF\0\0\0\0WAVEfmt ".to_vec(),
         };
         let e = insp.inspect(&input, insp.deadline_for(kind)).unwrap_err();
-        assert!(matches!(e, MediaError::Unsupported { .. }), "{e:?}");
+        // Audio: not implemented. Document: a WAV file is not a document.
+        assert!(
+            matches!(
+                e,
+                MediaError::Unsupported { .. } | MediaError::UnsupportedFormat { .. }
+            ),
+            "{e:?}"
+        );
         assert_eq!(e.http_status(), 415);
     }
     let e = insp

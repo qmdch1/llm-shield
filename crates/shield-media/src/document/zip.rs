@@ -142,9 +142,11 @@ impl<'a> Archive<'a> {
             {
                 rec
             } else {
-                let size = u64_at(data, loc.saturating_sub(56) + 4).unwrap_or(0);
-                if size == 44 && data[loc - 56..].starts_with(b"PK\x06\x06") {
-                    loc - 56
+                let rec = loc.checked_sub(56);
+                let size = rec.and_then(|r| u64_at(data, r + 4)).unwrap_or(0);
+                if let Some(r) = rec.filter(|&r| size == 44 && data[r..].starts_with(b"PK\x06\x06"))
+                {
+                    r
                 } else {
                     return Err(bad("ZIP64 end of central directory missing"));
                 }

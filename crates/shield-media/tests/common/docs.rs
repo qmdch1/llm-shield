@@ -194,6 +194,17 @@ pub fn korean_font(p: &mut Pdf, chars: &str) -> u32 {
     ))
 }
 
+/// Type0 / Identity-H font over an Adobe-Korea1 CFF CIDFont *without* a
+/// ToUnicode CMap (what macOS Quartz writes for Korean text).
+pub fn korea1_font(p: &mut Pdf) -> u32 {
+    let desc = p.add(
+        "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /AAAAAB+AppleSDGothicNeo-Regular /CIDSystemInfo << /Registry (Adobe) /Ordering (Korea1) /Supplement 0 >> /DW 1000 >>",
+    );
+    p.add(format!(
+        "<< /Type /Font /Subtype /Type0 /BaseFont /AAAAAB+AppleSDGothicNeo-Regular /Encoding /Identity-H /DescendantFonts [{desc} 0 R] >>"
+    ))
+}
+
 /// Hex string of CIDs 1..=n for the Korean font.
 pub fn cids(range: std::ops::RangeInclusive<u16>) -> String {
     let s: String = range.map(|c| format!("{c:04X}")).collect();
