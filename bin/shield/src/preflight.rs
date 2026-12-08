@@ -12,10 +12,15 @@
 //!   the integrity probe with an unreadable `prompts_file`; the canary
 //!   check with an unreadable or empty `response_dlp.canary.tokens_file`,
 //!   whatever `failure_policy` says: that policy is about inspection
-//!   failures at runtime; media inspection when its models are missing or
-//!   fail their SHA-256: text is served, every media item is refused).
-//!   Logged as errors and announced as `system.degraded` events at
-//!   startup;
+//!   failures at runtime; media inspection with invalid
+//!   `inbound.media.inspect` settings: text is served, every media item is
+//!   refused). Logged as errors and announced as `system.degraded` events
+//!   at startup;
+//! - degraded: a component starts with reduced function (media inspection
+//!   when the models of an engine are missing or fail their SHA-256: the
+//!   kinds that need them are refused, text and the other kinds are
+//!   served). Checked by `--check` and `shield doctor`; at startup loading
+//!   the models verifies them and reports the same per kind;
 //! - warnings: file ownership / permissions worth fixing.
 //!
 //! Listener binds can only fail at startup; they disable the admin API or
@@ -40,14 +45,41 @@ pub struct Preflight {
     pub fatal: Vec<String>,
     /// Optional components that will not be started: (component, reason).
     pub disabled: Vec<(&'static str, String)>,
+    /// Components that start with reduced function: (component, reason).
+    pub degraded: Vec<(&'static str, String)>,
     /// File ownership / permission warnings (configuration warnings are
     /// [`Config::warnings`]).
     pub warnings: Vec<String>,
 }
 
+/// What a media check verifies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaCheck {
+    /// The settings and the model files (size and SHA-256 of about 1 GB
+    /// with whisper-small): `--check`, `shield doctor`.
+    Files,
+    /// The settings only: startup, where loading the models verifies them.
+    Settings,
+}
+
+/// Why media inspection would not work fully.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaProblem {
+    /// Invalid settings: no media is inspected (all refused).
+    Disabled(String),
+    /// Models of some engines missing: their kinds are refused.
+    Degraded(String),
+}
+
 impl Preflight {
-    /// Checks `cfg` (loaded from `config_path`) and the files it names.
+    /// Checks `cfg` (loaded from `config_path`) and the files it names,
+    /// including the media models (`--check`).
     pub fn run(cfg: &Config, config_path: &Path) -> Self {
+        Self::run_with(cfg, config_path, MediaCheck::Files)
+    }
+
+    /// [`Self::run`] with the media check of `media`.
+    pub fn run_with(cfg: &Config, config_path: &Path, media: MediaCheck) -> Self {
         let mut p = Self {
             disabled: cfg.disabled_components(),
             ..Self::default()
@@ -73,8 +105,14 @@ impl Preflight {
                 format!("{e}; the refusal-integrity probe is disabled (the proxy runs normally)"),
             ));
         }
-        if let Some(why) = media_problem(cfg) {
-            p.disabled.push((shield_proxy::MEDIA_INSPECTION, why));
+        match media_problem(cfg, media) {
+            Some(MediaProblem::Disabled(why)) => {
+                p.disabled.push((shield_proxy::MEDIA_INSPECTION, why))
+            }
+            Some(MediaProblem::Degraded(why)) => {
+                p.degraded.push((shield_proxy::MEDIA_INSPECTION, why))
+            }
+            None => {}
         }
         if let Some(jwt) = &cfg.auth.jwt {
             if let Err(e) = shield_proxy::jwt::JwtVerifier::new(jwt) {
@@ -127,31 +165,26 @@ impl Preflight {
     }
 }
 
-/// Why media inspection would not start (models missing or invalid,
-/// settings refused by the inspector), naming the fix. `None` when media
-/// are off (`inbound.media.max_items: 0`) or the models verify.
-pub fn media_problem(cfg: &Config) -> Option<String> {
+/// Why media inspection would not work fully (settings refused by the
+/// inspector; with [`MediaCheck::Files`] also models missing or invalid,
+/// per kind), naming the fix. `None` when media are off
+/// (`inbound.media.max_items: 0`) or everything configured verifies.
+pub fn media_problem(cfg: &Config, check: MediaCheck) -> Option<MediaProblem> {
     if !cfg.inbound.media.enabled() {
         return None;
     }
     let ic = shield_proxy::inspect_config(cfg);
     if let Err(e) = ic.validate() {
-        return Some(format!(
+        return Some(MediaProblem::Disabled(format!(
             "inbound.media.inspect: {e}; images, audio and files are refused (503 \
              media_inspection_unavailable; the proxy serves text normally)"
-        ));
+        )));
     }
-    shield_media::models::verify(&ic.models_dir, &ic.ocr.languages)
-        .err()
-        .map(|e| {
-            format!(
-                "{e}; images, audio and files are refused (503 media_inspection_unavailable) \
-                 until the models are installed: run `{} --dir {}` and restart Shield (the \
-                 proxy serves text normally)",
-                shield_proxy::FETCH_COMMAND,
-                ic.models_dir.display()
-            )
-        })
+    if check == MediaCheck::Settings {
+        return None;
+    }
+    shield_proxy::media_degraded_reason(&shield_media::Availability::check(&ic))
+        .map(MediaProblem::Degraded)
 }
 
 /// The admin listener's TLS acceptor (`None`: plaintext).
@@ -246,10 +279,12 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Missing models disable media inspection (text is still served): the
-    /// reason names the fix; media off means nothing to check.
+    /// Missing models degrade media inspection per kind (text and
+    /// text-based documents are still served): the reason names each kind
+    /// and the fix; media off means nothing to check; startup checks only
+    /// the settings (loading verifies the files).
     #[test]
-    fn missing_media_models_disable_media_inspection() {
+    fn missing_media_models_degrade_media_inspection() {
         let dir = tmp("media");
         let path = dir.join("shield.yaml");
         std::fs::write(&path, "x").unwrap();
@@ -259,23 +294,51 @@ pub(crate) mod tests {
         ));
         let p = Preflight::run(&c, &path);
         assert!(p.fatal.is_empty(), "{:?}", p.fatal);
+        assert!(!p.is_disabled(shield_proxy::MEDIA_INSPECTION));
         let why = &p
-            .disabled
+            .degraded
             .iter()
             .find(|(c, _)| *c == shield_proxy::MEDIA_INSPECTION)
-            .expect("media inspection disabled")
+            .expect("media inspection degraded")
             .1;
         assert!(why.contains("shield models fetch --dir"), "{why}");
         assert!(why.contains(&models.display().to_string()), "{why}");
+        assert!(
+            why.starts_with(
+                "image: missing OCR models, document: ok (scanned pages: refused, OCR models \
+                 missing), audio: missing whisper-small"
+            ),
+            "{why}"
+        );
+        let p = Preflight::run_with(&c, &path, MediaCheck::Settings);
+        assert!(p.degraded.is_empty() && p.disabled.is_empty(), "{p:?}");
+        // Audio off: only the OCR models are needed.
+        let c = cfg(&format!(
+            "inbound: {{ media: {{ inspect: {{ models_dir: {models:?}, audio: {{ enabled: false }} }} }} }}\n"
+        ));
+        match media_problem(&c, MediaCheck::Files) {
+            Some(MediaProblem::Degraded(why)) => {
+                assert!(why.contains("audio: disabled (refused)"), "{why}");
+                assert!(!why.contains("whisper-small.safetensors"), "{why}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Invalid settings disable it whatever the check.
+        let mut c = cfg("");
+        c.inbound.media.inspect.max_side = 1;
+        assert!(matches!(
+            media_problem(&c, MediaCheck::Settings),
+            Some(MediaProblem::Disabled(_))
+        ));
         let c = cfg("inbound: { media: { max_items: 0 } }\n");
-        assert!(media_problem(&c).is_none());
+        assert!(media_problem(&c, MediaCheck::Files).is_none());
         // With the models installed (CI: SHIELD_MEDIA_MODELS), nothing to report.
         if let Some(m) = std::env::var_os("SHIELD_MEDIA_MODELS") {
             let c = cfg(&format!(
                 "inbound: {{ media: {{ inspect: {{ models_dir: {:?} }} }} }}\n",
                 std::path::PathBuf::from(m)
             ));
-            assert_eq!(media_problem(&c), None);
+            assert_eq!(media_problem(&c, MediaCheck::Files), None);
         }
         let _ = std::fs::remove_dir_all(dir);
     }

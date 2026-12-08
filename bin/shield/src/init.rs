@@ -1037,13 +1037,17 @@ pub fn run(args: InitArgs) -> anyhow::Result<()> {
     let cfg_s = plan.config_path.to_string_lossy().into_owned();
     let mut next = Vec::new();
     // Media inspection models are not downloaded unless asked: say how.
-    if crate::preflight::media_problem(&cfg).is_some() {
+    if crate::preflight::media_problem(&cfg, crate::preflight::MediaCheck::Files).is_some() {
         let dir = cfg.media_models_dir();
+        let files = shield_media::models::required_for(&shield_proxy::inspect_config(&cfg));
         next.push(format!("shield models fetch --dir {}", dir.display()));
         notes.push(format!(
-            "media inspection needs its OCR models (about 26 MB, SHA-256 verified): run `shield \
-             models fetch --dir {}` before starting Shield (air-gapped: --from DIR); until then \
-             images, audio and files are refused (text works)",
+            "media inspection needs its models (OCR and the speech model, {} in {} files, \
+             SHA-256 verified): run `shield models fetch --dir {}` before starting Shield \
+             (air-gapped: --from DIR); until then images, audio and scanned documents are \
+             refused (text and text-based documents work)",
+            crate::models::human_size(shield_media::models::total_size(&files)),
+            files.len(),
             dir.display()
         ));
     }

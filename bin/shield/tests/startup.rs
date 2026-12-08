@@ -647,8 +647,9 @@ fn fixture(name: &str) -> Vec<u8> {
 }
 
 /// Without models: `shield init` prints the fetch step, `--check` reports
-/// media inspection as not started (exit 0), `models verify` fails naming
-/// the fix, and the running proxy refuses images (503) but serves.
+/// media inspection as degraded per kind (exit 0), `models verify` fails
+/// naming the fix, and the running proxy refuses images and audio (503)
+/// but serves text and inspects text-based documents.
 #[test]
 fn missing_models_are_reported_and_media_refused() {
     let t = Tmp::new();
@@ -687,7 +688,8 @@ fn missing_models_are_reported_and_media_refused() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}");
     assert!(
-        stderr.contains("error: media_inspection will not be started")
+        stderr.contains("error: media_inspection is degraded: image: missing OCR models")
+            && stderr.contains("audio: missing whisper-small")
             && stderr.contains("shield models fetch --dir"),
         "{stderr}"
     );
@@ -696,6 +698,8 @@ fn missing_models_are_reported_and_media_refused() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("shield models fetch --dir"), "{stderr}");
     assert!(stderr.contains("ch_PP-OCRv5_det_mobile.onnx"), "{stderr}");
+    assert!(stderr.contains("whisper-small.safetensors"), "{stderr}");
+    assert!(stderr.contains("audio: missing whisper-small"), "{stderr}");
 
     let p = Proc::start(&cfg);
     wait_healthy(&p, api);
@@ -708,6 +712,26 @@ fn missing_models_are_reported_and_media_refused() {
     );
     assert!(r.starts_with("HTTP/1.1 503"), "{r}");
     assert!(r.contains("media_inspection_unavailable"), "{r}");
+    assert!(r.contains("cannot inspect images"), "{r}");
+    let audio = format!(
+        r#"{{"model":"m","messages":[{{"role":"user","content":[{{"type":"input_audio","input_audio":{{"data":"{}","format":"mp3"}}}}]}}]}}"#,
+        b64(&fixture("audio_ko_benign.mp3"))
+    );
+    let r = http_post(api, "/v1/chat/completions", key.trim(), &audio);
+    assert!(r.starts_with("HTTP/1.1 503"), "{r}");
+    assert!(r.contains("cannot inspect audio"), "{r}");
+    // A text file needs no model: inspected and forwarded (the upstream
+    // is absent, so the gateway answers for it).
+    let file = format!(
+        r#"{{"model":"m","messages":[{{"role":"user","content":[{{"type":"file","file":{{"file_data":"data:text/plain;base64,{}","filename":"notes.txt"}}}}]}}]}}"#,
+        b64(b"Meeting at three.\n")
+    );
+    let r = http_post(api, "/v1/chat/completions", key.trim(), &file);
+    assert!(!r.contains("media_"), "{r}");
+    assert!(
+        r.starts_with("HTTP/1.1 502") || r.starts_with("HTTP/1.1 504"),
+        "{r}"
+    );
 }
 
 /// `shield models fetch --from DIR` installs and verifies the models;

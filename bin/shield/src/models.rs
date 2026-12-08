@@ -1,26 +1,38 @@
 //! `shield models fetch | verify`: the media inspection models.
 //!
 //! Every image, audio clip and file is inspected inside Shield before it is
-//! forwarded; the OCR models (pinned PaddleOCR files, see
+//! forwarded; the models (pinned PaddleOCR and Whisper files, see
 //! `shield_media::models::REGISTRY`) are not part of the binary. `fetch`
-//! downloads them from their pinned HTTPS URLs (or an HTTPS mirror, or
-//! copies them from a local directory for air-gapped hosts), verifies the
-//! size and SHA-256 of every file and installs them atomically; `verify`
-//! checks an installed directory. Without valid models Shield serves text
-//! but refuses every media item (503 `media_inspection_unavailable`).
+//! downloads the files the configuration needs from their pinned HTTPS
+//! URLs (or an HTTPS mirror, or copies them from a local directory for
+//! air-gapped hosts), verifies the size and SHA-256 of every file and
+//! installs them atomically; `verify` checks an installed directory and
+//! reports per kind what can be inspected. `--all` takes every registry
+//! file instead (both Whisper sizes, both OCR recognisers, ~1.3 GB).
+//!
+//! The set the configuration needs (`shield_media::models::required_for`):
+//! the OCR detector plus the recogniser of `inbound.media.inspect.languages`
+//! (images, scanned document pages) and, unless
+//! `inbound.media.inspect.audio.enabled` is false, the speech model of
+//! `audio.model` with its config and the tokenizer. Default: 6 files,
+//! about 1 GB (whisper-small). Without models Shield serves text and
+//! text-based documents but refuses the kinds that need them (503
+//! `media_inspection_unavailable`).
 //!
 //! The directory defaults to what the proxy will use:
 //! `inbound.media.inspect.models_dir`, else `$SHIELD_MODELS_DIR`, else
 //! `models/` next to a file-backed SQLite history database, else
 //! `/var/lib/shield/models`. Without a configuration file:
-//! `$SHIELD_MODELS_DIR`, else `<default data dir>/models`.
+//! `$SHIELD_MODELS_DIR`, else `<default data dir>/models`, and the
+//! default settings decide the set.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use serde_json::json;
 use shield_config::Config;
-use shield_media::models::{self, ModelSource};
+use shield_media::models::{self, ModelFile, ModelSource};
+use shield_media::{Availability, EngineStatus, InspectConfig};
 
 #[derive(Debug, clap::Args)]
 pub struct ModelsArgs {
@@ -30,10 +42,12 @@ pub struct ModelsArgs {
 
 #[derive(Debug, clap::Subcommand)]
 pub enum ModelsCommand {
-    /// Download (or copy) the media inspection models and verify their SHA-256.
+    /// Download (or copy) the media inspection models the configuration needs and verify their
+    /// SHA-256.
     Fetch(FetchArgs),
-    /// Check that the media inspection models are installed and intact (exit 1 if not).
-    Verify(DirArgs),
+    /// Check that the models the configuration needs are installed and intact, per media kind
+    /// (exit 1 if not).
+    Verify(VerifyArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -41,20 +55,35 @@ pub struct DirArgs {
     /// Models directory (default: the one the configuration uses).
     #[arg(long)]
     pub dir: Option<PathBuf>,
-    /// Config file used to find the models directory (default: $SHIELD_CONFIG,
-    /// /etc/shield/shield.yaml, ./shield.yaml).
+    /// Config file that decides the models directory and which models are needed (default:
+    /// $SHIELD_CONFIG, /etc/shield/shield.yaml, ./shield.yaml; default settings without one).
     #[arg(short, long)]
     pub config: Option<PathBuf>,
+    /// Every model file of the registry (both Whisper sizes and both OCR recognisers, ~1.3 GB)
+    /// instead of the ones the configuration needs.
+    #[arg(long)]
+    pub all: bool,
     /// Machine-readable output.
     #[arg(long)]
     pub json: bool,
 }
 
 #[derive(Debug, clap::Args)]
+pub struct VerifyArgs {
+    #[command(flatten)]
+    pub target: DirArgs,
+}
+
+#[derive(Debug, clap::Args)]
 #[command(
-    after_help = "Files already present with the right checksum are kept. Each file is written \
-                  under a temporary name, verified (size and SHA-256) and renamed into place. \
-                  Restart Shield afterwards so it loads the models."
+    after_help = "By default only the files the configuration needs are fetched (OCR + \
+                  whisper-small: 6 files, about 1 GB); the size is printed before anything is \
+                  downloaded. Files already present with the right checksum are kept. Each file \
+                  is written under a temporary name, verified (size and SHA-256) and renamed \
+                  into place. With --from DIR the directory holds the files under their \
+                  registry names (`shield models verify --all` lists them with their URLs), or \
+                  the Whisper files in the Hugging Face layout (DIR/whisper-small/model.safetensors, \
+                  config.json, tokenizer.json). Restart Shield afterwards so it loads the models."
 )]
 pub struct FetchArgs {
     #[command(flatten)]
@@ -69,157 +98,303 @@ pub struct FetchArgs {
     pub mirror: Option<String>,
 }
 
-/// The models directory for `args` (see the module docs).
-fn models_dir(args: &DirArgs, global_config: Option<&Path>) -> anyhow::Result<PathBuf> {
-    if let Some(d) = &args.dir {
-        return Ok(d.clone());
+/// What a `models` command works on.
+struct Target {
+    dir: PathBuf,
+    /// The inspection settings that decide the needed set (`models_dir` =
+    /// `dir`).
+    inspect: InspectConfig,
+    /// `inbound.media.max_items > 0`.
+    media_enabled: bool,
+    /// Where the settings came from (for messages).
+    origin: String,
+    /// The files to fetch / verify.
+    files: Vec<&'static ModelFile>,
+}
+
+/// Decimal size for messages (`988 MB`, `1.3 GB`, `47 KB`).
+pub fn human_size(bytes: u64) -> String {
+    let b = bytes as f64;
+    if b >= 1e9 {
+        format!("{:.1} GB", b / 1e9)
+    } else if b >= 1e8 {
+        format!("{:.0} MB", b / 1e6)
+    } else if b >= 1e6 {
+        format!("{:.1} MB", b / 1e6)
+    } else if b >= 1e3 {
+        format!("{:.0} KB", b / 1e3)
+    } else {
+        format!("{bytes} B")
     }
+}
+
+/// The models directory and settings for `args` (see the module docs).
+fn target(args: &DirArgs, global_config: Option<&Path>) -> anyhow::Result<Target> {
     let path = crate::setup::resolve_config_path(args.config.as_deref().or(global_config));
-    if path.exists() {
-        let cfg = Config::load(&path).with_context(|| {
+    // `--dir --all` needs nothing from the configuration.
+    let cfg = if path.exists() && !(args.all && args.dir.is_some()) {
+        Some(Config::load(&path).with_context(|| {
             format!(
-                "loading {} to find the models directory (pass --dir to choose it)",
+                "loading {} to find the models directory and the models it needs (pass --dir \
+                 and --all to skip it)",
                 path.display()
             )
-        })?;
-        return Ok(cfg.media_models_dir());
-    }
-    if let Some(d) = std::env::var_os(shield_config::MODELS_DIR_ENV).filter(|d| !d.is_empty()) {
-        return Ok(PathBuf::from(d));
-    }
-    Ok(crate::init::default_data_dir(crate::init::is_root()).join("models"))
+        })?)
+    } else {
+        None
+    };
+    let (dir, mut inspect, media_enabled, origin) = match &cfg {
+        Some(c) => (
+            c.media_models_dir(),
+            shield_proxy::inspect_config(c),
+            c.inbound.media.enabled(),
+            format!("configuration {}", path.display()),
+        ),
+        None => {
+            let dir = std::env::var_os(shield_config::MODELS_DIR_ENV)
+                .filter(|d| !d.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    crate::init::default_data_dir(crate::init::is_root()).join("models")
+                });
+            (
+                dir,
+                InspectConfig::default(),
+                true,
+                "default settings".to_string(),
+            )
+        }
+    };
+    let dir = args.dir.clone().unwrap_or(dir);
+    inspect.models_dir = dir.clone();
+    let files = if args.all {
+        models::REGISTRY.iter().collect()
+    } else {
+        models::required_for(&inspect)
+    };
+    Ok(Target {
+        dir,
+        inspect,
+        media_enabled,
+        origin,
+        files,
+    })
 }
 
 /// `shield models ...`. Returns the exit code.
 pub fn run(args: ModelsArgs, global_config: Option<&Path>) -> anyhow::Result<i32> {
     match args.command {
         ModelsCommand::Fetch(a) => fetch(a, global_config),
-        ModelsCommand::Verify(a) => verify(&a, global_config),
+        ModelsCommand::Verify(a) => verify(&a.target, global_config),
+    }
+}
+
+/// What the files are for, e.g. `OCR korean+english, speech whisper-small,
+/// needed by the default settings`.
+fn purpose(t: &Target, all: bool) -> String {
+    if all {
+        return "every registry file".into();
+    }
+    let lang = match models::recognizer_language(&t.inspect.ocr.languages) {
+        shield_media::OcrLanguage::English => "english",
+        _ => "korean+english",
+    };
+    let speech = if t.inspect.audio.enabled {
+        format!("speech {}", t.inspect.audio.model.name())
+    } else {
+        "audio disabled".to_string()
+    };
+    format!("OCR {lang}, {speech}, needed by the {}", t.origin)
+}
+
+/// Availability of `t`'s settings from per-file results (every needed file
+/// is among `t.files`).
+fn availability(t: &Target, results: &[(&'static ModelFile, Option<String>)]) -> Availability {
+    let status = |set: Vec<&'static ModelFile>| {
+        let problems: Vec<String> = set
+            .iter()
+            .filter_map(|m| {
+                results.iter().find(|(f, _)| f.file == m.file).map_or_else(
+                    || Some(format!("{}: not checked", m.file)),
+                    |(_, p)| p.clone(),
+                )
+            })
+            .collect();
+        if problems.is_empty() {
+            EngineStatus::Ready
+        } else {
+            EngineStatus::Missing(problems)
+        }
+    };
+    let ic = &t.inspect;
+    Availability {
+        models_dir: t.dir.clone(),
+        ocr: status(models::required(&ic.ocr.languages)),
+        speech: if ic.audio.enabled {
+            status(models::speech_required(ic.audio.model))
+        } else {
+            EngineStatus::Disabled
+        },
+        speech_model: ic.audio.model,
+        document_ocr: ic.document.ocr_images,
     }
 }
 
 fn fetch(args: FetchArgs, global_config: Option<&Path>) -> anyhow::Result<i32> {
-    let dir = models_dir(&args.target, global_config)?;
+    let t = target(&args.target, global_config)?;
+    let all = args.target.all;
     let source = match (&args.from, &args.mirror) {
         (Some(d), _) => ModelSource::Dir(d.clone()),
         (None, Some(m)) => ModelSource::Mirror(m.clone()),
         (None, None) => ModelSource::Default,
     };
+    let total = models::total_size(&t.files);
+    // Files already installed with the right size are probably kept (the
+    // fetch verifies their SHA-256).
+    let todo: u64 = t
+        .files
+        .iter()
+        .filter(|m| {
+            std::fs::metadata(t.dir.join(m.file))
+                .map(|md| md.len())
+                .ok()
+                != Some(m.size)
+        })
+        .map(|m| m.size)
+        .sum();
     if !args.target.json {
-        match &source {
-            ModelSource::Dir(d) => println!(
-                "Copying the media inspection models from {} into {} ...",
-                d.display(),
-                dir.display()
-            ),
-            ModelSource::Mirror(m) => println!(
-                "Downloading the media inspection models from {m} into {} ...",
-                dir.display()
-            ),
-            _ => println!(
-                "Downloading the media inspection models (pinned revision {}) into {} ...",
-                models::REVISION,
-                dir.display()
-            ),
+        let verb = match &source {
+            ModelSource::Dir(d) => format!("Copying from {}", d.display()),
+            ModelSource::Mirror(m) => format!("Downloading from {m}"),
+            _ => "Downloading (pinned revisions)".to_string(),
+        };
+        println!(
+            "{verb} into {}: {} files, {} ({}); about {} to {}.",
+            t.dir.display(),
+            t.files.len(),
+            human_size(total),
+            purpose(&t, all),
+            human_size(todo),
+            if matches!(source, ModelSource::Dir(_)) {
+                "copy"
+            } else {
+                "download"
+            }
+        );
+        if !t.media_enabled {
+            println!(
+                "note: inbound.media.max_items is 0 in this configuration: media are refused \
+                 and no model is loaded until it is raised."
+            );
         }
     }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let report = match rt.block_on(models::fetch(&dir, &source)) {
+    let report = match rt.block_on(models::fetch_only(&t.dir, &source, &t.files)) {
         Ok(r) => r,
         Err(e) => {
             if args.target.json {
                 println!(
                     "{}",
-                    json!({"ok": false, "dir": dir, "error": e.to_string()})
+                    json!({"ok": false, "dir": t.dir, "error": e.to_string()})
                 );
             } else {
                 eprintln!("error: fetching the models failed: {e}");
                 eprintln!(
                     "No file was installed under a partial name. Retry, use --mirror URL, or \
-                     copy the files listed by `shield models verify` with --from DIR."
+                     copy the files listed by `shield models verify --all` with --from DIR."
                 );
             }
             return Ok(1);
         }
     };
-    // Load-time check of what the proxy will use (every registry file).
-    let problems = verify_all(&dir);
+    // Every file was verified while it was written (or found intact).
+    let results: Vec<_> = t.files.iter().map(|&m| (m, None)).collect();
+    let avail = availability(&t, &results);
     if args.target.json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
-                "ok": problems.is_empty(),
-                "dir": dir,
-                "revision": models::REVISION,
+                "ok": true,
+                "dir": t.dir,
+                "all": all,
+                "bytes": total,
+                "availability": avail.summary(),
                 "fetched": report.fetched,
                 "present": report.present,
-                "problems": problems,
             }))?
         );
     } else {
-        for m in models::REGISTRY {
+        for m in &t.files {
             let state = if report.fetched.contains(&m.file) {
                 "installed"
             } else {
                 "already present"
             };
             println!(
-                "  {state:<15} {} ({}, {} bytes, sha256 {}..., {})",
+                "  {state:<15} {} ({}, {}, sha256 {}..., {})",
                 m.file,
                 m.name,
-                m.size,
+                human_size(m.size),
                 &m.sha256[..12],
                 m.license
             );
         }
-        if problems.is_empty() {
-            println!(
-                "Models ready in {} (SHA-256 verified). Restart Shield to load them; make sure \
-                 the user Shield runs as can read this directory.",
-                dir.display()
-            );
-        } else {
-            for p in &problems {
-                eprintln!("error: {p}");
-            }
-        }
+        println!(
+            "Models ready in {} (SHA-256 verified): {}. Restart Shield to load them; make sure \
+             the user Shield runs as can read this directory.",
+            t.dir.display(),
+            avail.summary()
+        );
     }
-    Ok(i32::from(!problems.is_empty()))
-}
-
-/// Problems with the installed files of every supported language.
-fn verify_all(dir: &Path) -> Vec<String> {
-    use shield_media::OcrLanguage;
-    let mut problems = Vec::new();
-    for langs in [&[OcrLanguage::Korean][..], &[OcrLanguage::English]] {
-        if let Err(shield_media::MediaError::ModelsMissing { problems: p, .. }) =
-            models::verify(dir, langs)
-        {
-            for x in p {
-                if !problems.contains(&x) {
-                    problems.push(x);
-                }
-            }
-        }
-    }
-    problems
+    Ok(0)
 }
 
 fn verify(args: &DirArgs, global_config: Option<&Path>) -> anyhow::Result<i32> {
-    let dir = models_dir(args, global_config)?;
-    let problems = verify_all(&dir);
+    let t = target(args, global_config)?;
+    let results: Vec<(&'static ModelFile, Option<String>)> = t
+        .files
+        .iter()
+        .map(|&m| {
+            let p = models::verify_files(&t.dir, &[m])
+                .err()
+                .map(|p| p.join("; "));
+            (m, p)
+        })
+        .collect();
+    let avail = availability(&t, &results);
+    let problems: Vec<&str> = results.iter().filter_map(|(_, p)| p.as_deref()).collect();
+    let fix = format!(
+        "{} --dir {}{}",
+        shield_proxy::FETCH_COMMAND,
+        t.dir.display(),
+        if args.all { " --all" } else { "" }
+    );
     if args.json {
-        let files: Vec<_> = models::REGISTRY
+        let files: Vec<_> = results
             .iter()
-            .map(|m| json!({"file": m.file, "name": m.name, "sha256": m.sha256, "size": m.size, "url": m.url}))
+            .map(|(m, p)| {
+                json!({"file": m.file, "name": m.name, "sha256": m.sha256, "size": m.size,
+                       "url": m.url, "license": m.license, "ok": p.is_none(), "problem": p,
+                       "source_names": models::source_names(m)})
+            })
             .collect();
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "ok": problems.is_empty(),
-                "dir": dir,
+                "dir": t.dir,
+                "all": args.all,
+                "settings": t.origin,
+                "media_enabled": t.media_enabled,
+                "availability": {
+                    "summary": avail.summary(),
+                    "image": avail.can_inspect(shield_media::MediaKind::Image),
+                    "document": true,
+                    "document_scanned_pages": avail.scanned_pages(),
+                    "audio": avail.can_inspect(shield_media::MediaKind::Audio),
+                },
                 "revision": models::REVISION,
                 "problems": problems,
                 "files": files,
@@ -227,21 +402,37 @@ fn verify(args: &DirArgs, global_config: Option<&Path>) -> anyhow::Result<i32> {
         );
     } else if problems.is_empty() {
         println!(
-            "Media inspection models OK in {} ({} files, SHA-256 verified).",
-            dir.display(),
-            models::REGISTRY.len()
+            "Media inspection models OK in {} ({} files, {}, SHA-256 verified; {}): {}.",
+            t.dir.display(),
+            t.files.len(),
+            human_size(models::total_size(&t.files)),
+            t.origin,
+            avail.summary()
         );
+        if !t.media_enabled {
+            println!("note: inbound.media.max_items is 0: media are refused, no model is loaded.");
+        }
     } else {
         eprintln!(
-            "Media inspection models in {} are not usable:",
-            dir.display()
+            "Media inspection models in {} are not complete ({}):",
+            t.dir.display(),
+            t.origin
         );
+        if avail.complete() {
+            // Only files beyond what the settings need (--all) are missing.
+            eprintln!("  {}", avail.summary());
+        } else {
+            eprintln!("  {} — run `{fix}`", avail.summary());
+        }
         for p in &problems {
             eprintln!("  {p}");
         }
-        eprintln!("Fix: shield models fetch --dir {}", dir.display());
-        eprintln!("Files (air-gapped hosts: download, then `--from DIR`):");
-        for m in models::REGISTRY {
+        eprintln!("Fix: {fix}");
+        eprintln!(
+            "Files (air-gapped hosts: download, then `--from DIR`; Whisper files may keep the \
+             Hugging Face layout whisper-small/model.safetensors):"
+        );
+        for (m, _) in results.iter().filter(|(_, p)| p.is_some()) {
             eprintln!("  {}  {}  {}", m.file, m.sha256, m.url);
         }
     }
@@ -251,6 +442,15 @@ fn verify(args: &DirArgs, global_config: Option<&Path>) -> anyhow::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn args(dir: Option<&str>, cfg: &Path, all: bool) -> DirArgs {
+        DirArgs {
+            dir: dir.map(PathBuf::from),
+            config: Some(cfg.to_path_buf()),
+            all,
+            json: false,
+        }
+    }
 
     #[test]
     fn explicit_dir_wins_and_config_decides_otherwise() {
@@ -263,30 +463,108 @@ mod tests {
              inbound: { media: { inspect: { models_dir: /opt/shield-models } } }\n",
         )
         .unwrap();
-        let args = |dir: Option<&str>| DirArgs {
-            dir: dir.map(PathBuf::from),
-            config: Some(cfg.clone()),
-            json: false,
-        };
         assert_eq!(
-            models_dir(&args(Some("/x")), None).unwrap(),
+            target(&args(Some("/x"), &cfg, false), None).unwrap().dir,
             PathBuf::from("/x")
         );
-        assert_eq!(
-            models_dir(&args(None), None).unwrap(),
-            PathBuf::from("/opt/shield-models")
-        );
+        let tg = target(&args(None, &cfg, false), None).unwrap();
+        assert_eq!(tg.dir, PathBuf::from("/opt/shield-models"));
+        assert_eq!(tg.inspect.models_dir, tg.dir);
         std::fs::write(&cfg, "not: [valid").unwrap();
-        assert!(models_dir(&args(None), None).is_err());
+        assert!(target(&args(None, &cfg, false), None).is_err());
+        // --dir --all does not need the configuration.
+        assert!(target(&args(Some("/x"), &cfg, true), None).is_ok());
+        let _ = std::fs::remove_dir_all(t);
+    }
+
+    /// The default set is OCR (Korean) + whisper-small (~1 GB); the
+    /// configuration narrows or changes it; --all is the registry.
+    #[test]
+    fn the_configuration_decides_the_set() {
+        let t = std::env::temp_dir().join(format!("shield-models-set-{}", std::process::id()));
+        std::fs::create_dir_all(&t).unwrap();
+        let cfg = t.join("shield.yaml");
+        let write = |inspect: &str| {
+            std::fs::write(
+                &cfg,
+                format!(
+                    "upstream: {{ url: 'http://127.0.0.1:1' }}\nauth: {{ keys: [ {{ id: a, key: s }} ] }}\n\
+                     inbound: {{ media: {{ inspect: {{ models_dir: /m{inspect} }} }} }}\n"
+                ),
+            )
+            .unwrap();
+        };
+        let names = |tg: &Target| tg.files.iter().map(|m| m.file).collect::<Vec<_>>();
+        write("");
+        let tg = target(&args(None, &cfg, false), None).unwrap();
+        assert_eq!(
+            names(&tg),
+            [
+                "ch_PP-OCRv5_det_mobile.onnx",
+                "korean_PP-OCRv5_rec_mobile.onnx",
+                "ppocrv5_korean_dict.txt",
+                "whisper-small.config.json",
+                "whisper-tokenizer.json",
+                "whisper-small.safetensors"
+            ]
+        );
+        let total = models::total_size(&tg.files);
+        assert!((950_000_000..1_050_000_000).contains(&total), "{total}");
+        assert_eq!(human_size(total), "988 MB");
+        assert_eq!(
+            purpose(&tg, false),
+            format!(
+                "OCR korean+english, speech whisper-small, needed by the configuration {}",
+                cfg.display()
+            )
+        );
+        write(", audio: { model: whisper-base }");
+        let tg = target(&args(None, &cfg, false), None).unwrap();
+        assert!(names(&tg).contains(&"whisper-base.safetensors"));
+        assert!(!names(&tg).contains(&"whisper-small.safetensors"));
+        write(", languages: [english], audio: { enabled: false }");
+        let tg = target(&args(None, &cfg, false), None).unwrap();
+        assert_eq!(
+            names(&tg),
+            [
+                "ch_PP-OCRv5_det_mobile.onnx",
+                "en_PP-OCRv5_rec_mobile.onnx",
+                "ppocrv5_en_dict.txt"
+            ]
+        );
+        let tg = target(&args(None, &cfg, true), None).unwrap();
+        assert_eq!(tg.files.len(), models::REGISTRY.len());
+        assert_eq!(human_size(models::total_size(&tg.files)), "1.3 GB");
         let _ = std::fs::remove_dir_all(t);
     }
 
     #[test]
-    fn verify_reports_every_missing_file() {
+    fn verify_reports_every_missing_file_per_kind() {
         let t = std::env::temp_dir().join(format!("shield-models-empty-{}", std::process::id()));
         std::fs::create_dir_all(&t).unwrap();
-        let p = verify_all(&t);
-        assert_eq!(p.len(), models::REGISTRY.len(), "{p:?}");
+        let cfg = t.join("absent.yaml");
+        let tg = target(&args(Some(&t.to_string_lossy()), &cfg, false), None).unwrap();
+        let results: Vec<_> = tg
+            .files
+            .iter()
+            .map(|&m| {
+                (
+                    m,
+                    models::verify_files(&t, &[m]).err().map(|p| p.join("; ")),
+                )
+            })
+            .collect();
+        assert!(results.iter().all(|(_, p)| p.is_some()));
+        let a = availability(&tg, &results);
+        assert_eq!(a.problems().len(), 6, "{:?}", a.problems());
+        assert!(
+            a.summary().contains("audio: missing whisper-small"),
+            "{}",
+            a.summary()
+        );
+        // Everything verified: complete.
+        let ok: Vec<_> = tg.files.iter().map(|&m| (m, None)).collect();
+        assert!(availability(&tg, &ok).complete());
         let _ = std::fs::remove_dir_all(t);
     }
 }

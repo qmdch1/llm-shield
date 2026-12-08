@@ -472,6 +472,9 @@ fn check(path: &Path, config: &Config) -> anyhow::Result<()> {
     for (component, why) in &pf.disabled {
         eprintln!("error: {component} will not be started: {why}");
     }
+    for (component, why) in &pf.degraded {
+        eprintln!("error: {component} is degraded: {why}");
+    }
     for f in &pf.fatal {
         eprintln!("error: {f}");
     }
@@ -481,20 +484,28 @@ fn check(path: &Path, config: &Config) -> anyhow::Result<()> {
             pf.fatal.len()
         );
     }
-    if pf.disabled.is_empty() {
-        println!("configuration OK");
-    } else {
-        println!(
-            "configuration OK: the proxy starts, but {} optional component(s) will not (see the \
-             errors above)",
-            pf.disabled.len()
-        );
+    match (pf.disabled.len(), pf.degraded.len()) {
+        (0, 0) => println!("configuration OK"),
+        (0, d) => println!(
+            "configuration OK: the proxy starts, but {d} component(s) run degraded (see the \
+             errors above)"
+        ),
+        (n, d) => println!(
+            "configuration OK: the proxy starts, but {n} optional component(s) will not{} (see \
+             the errors above)",
+            if d > 0 {
+                format!(" and {d} run(s) degraded")
+            } else {
+                String::new()
+            }
+        ),
     }
     Ok(())
 }
 
 fn serve(path: &Path, mut config: Config) -> anyhow::Result<()> {
-    let pf = Preflight::run(&config, path);
+    // The media models are verified while they load (per kind, below).
+    let pf = Preflight::run_with(&config, path, preflight::MediaCheck::Settings);
     for w in &pf.warnings {
         tracing::warn!("{w}");
     }
@@ -538,8 +549,10 @@ async fn run(config: Config, pf: Preflight) -> anyhow::Result<()> {
         auto_block,
     } = services;
     let state = shield_proxy::AppState::new(config.clone(), registry.clone())?;
-    // Media inspection: the models are loaded (and checked) off the runtime
-    // before serving. Without them Shield serves text and refuses media.
+    // Media inspection: the models are loaded once (and checked) off the
+    // runtime before serving, each engine independently. Kinds whose
+    // models are missing are refused; text is always served. With
+    // `max_items: 0` nothing is loaded.
     if config.inbound.media.enabled() {
         match pf
             .disabled
@@ -549,19 +562,29 @@ async fn run(config: Config, pf: Preflight) -> anyhow::Result<()> {
             // Already logged and announced (pre-flight).
             Some((_, why)) => state.set_media_unavailable(why.clone()),
             None => match state.start_media_inspection().await {
-                Ok(r) => tracing::info!(
-                    models_dir = %r.models_dir.display(),
-                    concurrency = r.concurrency,
-                    cache_mb = r.cache_mb,
-                    load_ms = r.load_time.as_millis() as u64,
-                    "media inspection ready: images, audio and files are inspected before they \
-                     are forwarded"
-                ),
+                Ok(r) => {
+                    let ready = r.availability.summary();
+                    tracing::info!(
+                        models_dir = %r.models_dir.display(),
+                        concurrency = r.concurrency,
+                        audio_concurrency = r.audio_concurrency,
+                        cache_mb = r.cache_mb,
+                        load_ms = r.load_time.as_millis() as u64,
+                        "media inspection ready ({ready}): every item is inspected before it is \
+                         forwarded"
+                    );
+                    if let Some(why) = r.degraded() {
+                        disable(&mut degraded, shield_proxy::MEDIA_INSPECTION, why);
+                    }
+                }
                 Err(why) => disable(&mut degraded, shield_proxy::MEDIA_INSPECTION, why),
             },
         }
     } else {
-        tracing::info!("inbound.media.max_items is 0: images, audio and files are refused");
+        tracing::info!(
+            "inbound.media.max_items is 0: images, audio and files are refused (no inspection \
+             model is loaded)"
+        );
     }
     // An admin release / forgive also clears the principal's cumulative
     // risk score and oracle fingerprints (otherwise a risk lockout would
