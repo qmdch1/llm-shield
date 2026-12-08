@@ -35,6 +35,12 @@
 # `shield doctor --self-test` (step 4) for a real end-to-end check.
 #
 # Clients: base_url=http://<host>:8443/v1, api_key=<key from step 2>
+#
+# Unblocking a client (false positive, pentest): the admin port is not published, so run the
+# admin commands inside the container (token: secrets/admin-token in the shield-etc volume):
+#   docker compose -f deploy/docker/compose.ollama.yml exec shield shield blocks
+#   docker compose -f deploy/docker/compose.ollama.yml exec shield shield why <ip>
+#   docker compose -f deploy/docker/compose.ollama.yml exec shield shield unblock <ip> --note "reason"
 services:
   shield:
     image: ghcr.io/qmdch1/llm-shield:latest

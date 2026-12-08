@@ -4,8 +4,8 @@ A **Rust security proxy** that sits in front of on-prem LLMs (vLLM, Ollama, llam
 
 - **Blocks attacks automatically**: detects and blocks prompt injection, jailbreaks, protocol attacks, and resource abuse.
 - **Stops data from leaking out on its own**: response DLP, a default-deny egress guard, and request-context binding stop data from leaving when no request asked for it.
-- **Inspects images, audio and files**: OCR (Korean + English) of images and scanned pages, speech-to-text of audio, hidden-text extraction of PDF/Office/OpenDocument/RTF files, all inside Shield and through the same detectors as typed text; the model receives only what was inspected (re-encoded image, normalised audio, extracted text), attacks are blocked and anything that cannot be inspected is refused. Needs about 1 GB of models: `shield models fetch` (the Docker image includes them).
-- **Honest limits**: adversarial image and audio perturbations are only weakened, not removed; OCR reads Korean and English; video is refused. See [05, section T](docs/05-defense-techniques.md).
+- **Inspects images, audio and files**: OCR (Korean, English, Chinese, Japanese) of images and scanned pages, speech-to-text of audio, hidden-text extraction of PDF/Office/OpenDocument/RTF/HWP files, all inside Shield and through the same detectors as typed text; the model receives only what was inspected (re-encoded image, normalised audio, extracted text), attacks are blocked and anything that cannot be inspected is refused. Needs about 1 GB of models: `shield models fetch` (the Docker image includes them).
+- **Honest limits**: adversarial image and audio perturbations are only weakened, not removed; OCR reads Korean, English, Chinese and Japanese (other scripts poorly); video is refused. See [05, section T](docs/05-defense-techniques.md).
 - **Alerts and history**: blocked events are sent to registered webhook hosts and stored in a tamper-evident (hash-chained) history database.
 
 > **Status**: the proxy, inbound detection and policy, response DLP, history (hash chain), webhook alerts, auto-block, admin API, Egress Guard, guard-model integration (Llama Guard / TEI), tool-call guard, mTLS / JWT auth, and the one-command setup (`shield start`, `shield set`, `shield status`) are implemented. See [08. Implementation](docs/08-implementation.md). Upgrading from 0.1.0? Defaults and behaviour changed: read [Upgrading from 0.1.0](docs/INSTALL.md#upgrading-from-010) first.
@@ -31,12 +31,12 @@ Before detection, text is normalised so hidden attacks are unwrapped: base64, he
 
 | Kind | Accepted formats (extensions) | What is checked | What the model receives |
 |---|---|---|---|
-| Image | PNG (`.png`), JPEG (`.jpg`, `.jpeg`), GIF (`.gif`, up to 16 frames), WebP (`.webp`) | OCR of Korean and English text, including low-contrast, inverted, small and transparent-area text and later animation frames; text in EXIF / PNG text / XMP metadata | The re-encoded image (resized, metadata removed) |
-| Document | PDF (`.pdf`); Word, Excel, PowerPoint (`.docx`, `.dotx`, `.xlsx`, `.xltx`, `.pptx`, `.ppsx`, `.potx`); OpenDocument (`.odt`, `.ott`, `.ods`, `.ots`, `.odp`, `.otp`); RTF (`.rtf`) | All text, including hidden text (white, invisible, under 1 pt, off-page, hidden layers, `w:vanish`, hidden sheets), comments, notes, headers, metadata; scanned pages by OCR; JavaScript, macros, external templates, DDE, embedded objects and launch actions are blocked | The extracted text |
-| Text file | Any UTF-8 / UTF-16 text: `.txt`, `.md`, `.csv`, `.tsv`, `.json`, `.jsonl`, `.xml`, `.html`, `.yaml`, `.log`, source code (`.py`, `.js`, `.ts`, `.rs`, `.go`, `.java`, `.sql`, `.sh`, ...) | The full text (HTML / JSON / XML also decoded) | The text |
+| Image | PNG (`.png`), JPEG (`.jpg`, `.jpeg`), GIF (`.gif`, up to 16 frames), WebP (`.webp`) | OCR of Korean, English, Chinese and Japanese text, including low-contrast, inverted, small and transparent-area text and later animation frames; text in EXIF / PNG text / XMP metadata | The re-encoded image (resized, metadata removed) |
+| Document | PDF (`.pdf`); Word, Excel, PowerPoint (`.docx`, `.dotx`, `.xlsx`, `.xltx`, `.pptx`, `.ppsx`, `.potx`); OpenDocument (`.odt`, `.ott`, `.ods`, `.ots`, `.odp`, `.otp`); RTF (`.rtf`); Hancom HWP 5 and HWPX (`.hwp`, `.hwpx`); legacy Office (`.doc`, `.xls`, `.ppt`) | All text, including hidden text (white, invisible, under 1 pt, off-page, hidden layers, `w:vanish`, hidden sheets, HWP hidden text and memos), comments, notes, headers, metadata; scanned pages by OCR (including JPX, JBIG2 and CCITT scans); JavaScript, macros (legacy Office VBA with code too), scripts, external templates, DDE, embedded objects and launch actions are blocked | The extracted text |
+| Text file | UTF-8 / UTF-16 text, or text in a legacy encoding (EUC-KR / CP949, Shift_JIS, EUC-JP, ISO-2022-JP, GBK, Big5, windows-1252; ambiguous or contradictory text is refused): `.txt`, `.md`, `.csv`, `.tsv`, `.json`, `.jsonl`, `.xml`, `.html`, `.yaml`, `.log`, source code (`.py`, `.js`, `.ts`, `.rs`, `.go`, `.java`, `.sql`, `.sh`, ...) | The full text (HTML / JSON / XML also decoded) | The text |
 | Audio | WAV (`.wav`), MP3 (`.mp3`), up to 120 s | Speech-to-text (Whisper, Korean and English), text in ID3 / RIFF tags; inaudible ultrasonic content is removed and reported | The normalised 16 kHz mono WAV that was transcribed |
 
-Refused: remote image URLs and file ids (Shield cannot inspect what it does not receive), video, SVG, TIFF, BMP, HEIC, EPS/PostScript, legacy Office (`.doc`, `.xls`, `.ppt`), macro-enabled Office (`.docm`, `.xlsm`, `.pptm`), HWP, encrypted PDF/Office, archives (`.zip`, `.7z`, `.rar`, `.tar`), executables, text in non-UTF encodings (e.g. EUC-KR), and FLAC/Ogg/M4A audio.
+Refused: remote image URLs and file ids (Shield cannot inspect what it does not receive), video, SVG, TIFF, BMP, HEIC, EPS/PostScript, macro-enabled OOXML (`.docm`, `.xlsm`, `.pptm`), encrypted, DRM or distribution-protected documents (PDF, Office, HWP), HWP 3, Word 6/95 and older, Excel 5/95, PowerPoint 95, Outlook `.msg`, Visio, archives (`.zip`, `.7z`, `.rar`, `.tar`), executables, undeclared non-Western single-byte text, and FLAC/Ogg/M4A audio. BMP, WMF and EMF pictures inside a document are skipped, not OCR'd.
 
 An attack found anywhere is blocked (403) and counts toward auto-block; anything that cannot be inspected is refused. **Responses** are inspected too: text, streamed deltas and tool-call arguments go through DLP (PII, secrets, canaries, system-prompt leaks, markdown-image exfiltration, dangerous code) and the tool-call guard.
 
@@ -77,6 +77,26 @@ curl http://<shield-host>:8443/v1/chat/completions -H 'content-type: application
 Ollama clients that use the native API (`/api/chat`, ...) need `upstream.flavor: ollama` (written by `shield init --detect`; see the [install guide](docs/INSTALL.md)). Codex CLI uses `wire_api = "responses"`.
 
 Make sure clients can no longer reach the LLM server directly (bind it to `127.0.0.1` or firewall its port); otherwise they can bypass Shield. Networking, TLS and client authentication are left to your infrastructure; see the [install guide](docs/INSTALL.md) for Docker, systemd, API keys and TLS.
+
+## Unblocking a client (false positive or pentest)
+
+The admin commands talk to the running Shield's admin API. The token comes from `SHIELD_ADMIN_TOKEN` or `secrets/admin-token` next to the config (never from a flag). In Docker, run them in the container: `docker compose -f deploy/docker/compose.ollama.yml exec shield shield unblock ...`.
+
+```sh
+shield blocks                                              # active blocks
+shield why 203.0.113.7                                     # why: the block, its reason and the events behind it (also key:<id>, user:<id>, --request-id <id>)
+shield unblock 203.0.113.7 --note "false positive, ticket 123"   # release and forgive: strikes, level and risk score are reset
+shield block 203.0.113.7 --for 24h --reason "credential stuffing"   # or --until 2026-12-31T00:00:00Z; without either, until unblocked
+shield events --since 1h --ip 203.0.113.7                  # filters: --rule --category --severity --type --key --user --limit
+```
+
+Every command takes `--json`. `--note` and `--reason` are required and written to the admin audit log.
+
+- **False positive.** Find the reason with `shield why`, then `shield unblock <target> --note "..."`. If one rule keeps producing false positives, add it to `auto_block.no_strike_rules`.
+- **Authorised pentest.** Before the test add the testers' addresses, keys and users to `auto_block.never_block_ip`, `never_block_keys` and `never_block_users` (violations are then logged and alerted, never blocked), and remove them afterwards. If a tester was blocked anyway, `shield unblock` it.
+- **Real attacker.** `shield block <target> --reason "..."` blocks indefinitely until you unblock it.
+
+For an admin listener with TLS the commands pin the configured `admin.tls.cert`; `--ca`, `--insecure`, `--client-cert` / `--client-key` (mTLS) and `--url` cover other setups. Details: [06](docs/06-auto-block.md).
 
 ## How it works
 
@@ -125,7 +145,7 @@ cargo run --release -p shield-bench --features mimalloc -- --scenario stream --c
 | [03. Rust design](docs/03-rust-design.md) | Workspace, crates, core traits, request flow |
 | [04. Alerts and history](docs/04-notification-history.md) | Webhook API spec, host registration, history schema, block records |
 | [05. Defense techniques](docs/05-defense-techniques.md) | 120 defense techniques (D1–D120), deterministic vs. probabilistic, rationale |
-| [06. Auto-block](docs/06-auto-block.md) | Target selection, what counts as a strike, shared IPs, immediate-block signals, staged blocking |
+| [06. Auto-block](docs/06-auto-block.md) | Target selection, what counts as a strike, shared IPs, immediate-block signals, staged blocking, the `shield unblock` / `why` / `block` commands |
 | [07. Threat research](docs/07-threat-research.md) | Summary of the attack technique catalog |
 | [08. Implementation](docs/08-implementation.md) | Crate layout, request processing order, extension points |
 | [09. Egress Guard](docs/09-egress-guard.md) | Forward proxy, allowlist, DNS pinning, request binding, deployment |

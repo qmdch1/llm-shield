@@ -232,6 +232,8 @@ GET  /admin/status                            # degraded components, history mod
 
 `POST /admin/blocks/{target}/release` also clears the principal's strikes, escalation level and risk score ([06](06-auto-block.md)).
 
+The `shield blocks`, `why`, `unblock`, `block` and `events` commands call these endpoints (token from `SHIELD_ADMIN_TOKEN` or `secrets/admin-token`; `--json` prints the raw response), also inside the container: `docker compose exec shield shield unblock <target> --note "..."`.
+
 ## 7. Operation and Failure Behaviour
 
 - **History never blocks startup.** If the database cannot be opened (or its key file is writable by others), Shield starts with a bounded in-memory store (10,000 events): webhooks still work, blocks live in memory, an ERROR is logged and `system.degraded` is emitted. Fix the cause and restart. `GET /admin/status` shows `history_mode` (`durable` or `memory`).
