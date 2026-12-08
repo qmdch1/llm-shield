@@ -113,6 +113,27 @@ impl<'a> OcrImage<'a> {
         }
     }
 
+    /// The colour of the `tw` x `th` tile at (`ox`, `oy`) of the
+    /// edge-replicated image when every pixel of it has that colour.
+    fn uniform(&self, ox: usize, oy: usize, tw: usize, th: usize) -> Option<[u8; 3]> {
+        let (w, h) = (self.w as usize, self.h as usize);
+        let (x0, x1) = (ox.min(w - 1), (ox + tw - 1).min(w - 1));
+        let (y0, y1) = (oy.min(h - 1), (oy + th - 1).min(h - 1));
+        let c = self.channels;
+        let first = &self.data[(y0 * w + x0) * c..(y0 * w + x0 + 1) * c];
+        for y in y0..=y1 {
+            let row = &self.data[(y * w + x0) * c..(y * w + x1 + 1) * c];
+            if !row.chunks_exact(c).all(|p| p == first) {
+                return None;
+            }
+        }
+        Some(if c == 1 {
+            [first[0]; 3]
+        } else {
+            [first[0], first[1], first[2]]
+        })
+    }
+
     /// Bilinear sample at pixel-centre coordinates, edge-clamped.
     #[inline]
     pub fn bilinear(&self, x: f32, y: f32) -> [f32; 3] {
@@ -262,7 +283,16 @@ pub(crate) struct OcrEngine {
     params: DetParams,
     min_confidence: f32,
     det_tile: usize,
+    /// Uniform tiles already run through the detector, by (size, colour):
+    /// whether every output probability stayed at or below the threshold.
+    uniform: Mutex<Vec<(UniformKey, bool)>>,
 }
+
+/// Tile width, height and colour.
+type UniformKey = (usize, usize, [u8; 3]);
+
+/// Most uniform tile results remembered.
+const UNIFORM_CACHE: usize = 64;
 
 impl OcrEngine {
     pub fn new(models: &LoadedModels, cfg: &OcrConfig) -> Result<Self, MediaError> {
@@ -308,6 +338,7 @@ impl OcrEngine {
             },
             min_confidence: cfg.min_confidence,
             det_tile: (cfg.det_max_tile as usize / 32 * 32).max(256),
+            uniform: Mutex::new(Vec::new()),
         };
         // The dictionary must match the model's output classes (blank +
         // dictionary + space): a mismatch would decode garbage silently.
@@ -406,7 +437,30 @@ impl OcrEngine {
         t: &DetTile,
         prob: &Mutex<Vec<f32>>,
     ) -> Result<(), MediaError> {
+        // A tile of one colour gives the same output every time; once that
+        // output is known to stay at or below the threshold (it carries no
+        // text pixel, and pixels at or below the threshold are ignored by
+        // the post-processing, like the zeros `prob` holds), the run is
+        // skipped. Typical: flat backgrounds, and the local-contrast image
+        // of textured photos (all white).
+        let key = img.uniform(t.ox, t.oy, t.tw, t.th).map(|c| (t.tw, t.th, c));
+        if let Some(k) = key {
+            let known = self.uniform.lock().unwrap_or_else(|p| p.into_inner());
+            if known.iter().any(|(kk, empty)| *kk == k && *empty) {
+                return Ok(());
+            }
+        }
         let tile = self.detect_tile(img, t.ox, t.oy, t.tw, t.th)?;
+        if let Some(k) = key {
+            let empty = tile.iter().all(|&v| v <= self.params.thresh);
+            let mut known = self.uniform.lock().unwrap_or_else(|p| p.into_inner());
+            if !known.iter().any(|(kk, _)| *kk == k) {
+                if known.len() >= UNIFORM_CACHE {
+                    known.remove(0);
+                }
+                known.push((k, empty));
+            }
+        }
         let pw = layout.pw;
         let mut prob = prob.lock().unwrap_or_else(|p| p.into_inner());
         for y in t.y0..t.y1 {
@@ -585,6 +639,24 @@ impl OcrEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uniform_tiles() {
+        let mut px = vec![200u8; 100 * 60];
+        let img = OcrImage::gray(&px, 100, 60);
+        // Tiles reaching past the image use the replicated edge.
+        assert_eq!(img.uniform(0, 0, 128, 64), Some([200; 3]));
+        assert_eq!(img.uniform(64, 32, 64, 64), Some([200; 3]));
+        px[59 * 100 + 99] = 201;
+        let img = OcrImage::gray(&px, 100, 60);
+        assert_eq!(img.uniform(0, 0, 64, 32), Some([200; 3]));
+        assert_eq!(img.uniform(64, 32, 64, 64), None);
+        let rgb: Vec<u8> = (0..40 * 40).flat_map(|_| [1u8, 2, 3]).collect();
+        assert_eq!(
+            OcrImage::rgb(&rgb, 40, 40).uniform(0, 0, 64, 64),
+            Some([1, 2, 3])
+        );
+    }
 
     #[test]
     fn tiles_cover_with_overlap() {
