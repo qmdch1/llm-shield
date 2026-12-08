@@ -1,0 +1,411 @@
+//! OpenDocument (ODT, ODS, ODP): `content.xml`, `styles.xml` (headers,
+//! footers, master pages), `meta.xml` and every other XML part (embedded
+//! sub-documents `Object N/content.xml` included). Encrypted packages are
+//! refused; macros (`Basic/`, `Scripts/`, `office:script`, event
+//! listeners) are `doc.script` (High); DDE connections `doc.ooxml_dde`
+//! (High); linked sections / objects external references. Hidden text
+//! (`text:hidden-text`, hidden paragraphs, sections and styles with
+//! `text:display="none"`) is `doc.hidden_text`; hidden sheets, rows and
+//! columns `doc.hidden_content`.
+
+use std::collections::{BTreeSet, HashSet};
+
+use super::ooxml::{check_entries, ocr_package_images, MetaText};
+use super::sniff::OdfKind;
+use super::xml::{self, AllText, Handler, Ns, Start};
+use super::zip::{short, Archive};
+use super::{Ctx, Doc, Section};
+use crate::{MediaError, MediaKind, Severity, TextSource};
+
+/// Style names that hide content (from automatic / common styles).
+#[derive(Debug, Default)]
+struct HiddenStyles {
+    text: HashSet<String>,
+    tables: HashSet<String>,
+}
+
+struct StyleScan<'a> {
+    out: &'a mut HiddenStyles,
+    cur: Option<(String, String)>,
+}
+
+impl Handler for StyleScan<'_> {
+    fn start(&mut self, e: &Start<'_>, _cx: &mut Ctx<'_>) {
+        if e.is(Ns::OdfStyle, "style") {
+            self.cur = Some((
+                e.attr("name").unwrap_or("").to_string(),
+                e.attr("family").unwrap_or("").to_string(),
+            ));
+        }
+        if let Some((name, family)) = &self.cur {
+            if e.is(Ns::OdfStyle, "text-properties") && e.attr("display") == Some("none") {
+                self.out.text.insert(name.clone());
+            }
+            if family == "table"
+                && e.is(Ns::OdfStyle, "table-properties")
+                && e.attr("display") == Some("false")
+            {
+                self.out.tables.insert(name.clone());
+            }
+        }
+    }
+    fn end(&mut self, ns: Ns, local: &str, _cx: &mut Ctx<'_>) {
+        if ns == Ns::OdfStyle && local == "style" {
+            self.cur = None;
+        }
+    }
+    fn text(&mut self, _: &str, _: &mut Ctx<'_>) {}
+}
+
+struct OdfText<'a> {
+    part: String,
+    styles: &'a HiddenStyles,
+    out: String,
+    /// Hidden scope: (stack depth, technique, high).
+    hidden: Vec<(usize, &'static str, bool)>,
+    depth: usize,
+    sheets: usize,
+    pages: usize,
+    para_hidden: bool,
+    para_chars: usize,
+}
+
+impl OdfText<'_> {
+    fn location(&self) -> String {
+        short(&self.part)
+    }
+}
+
+impl Handler for OdfText<'_> {
+    fn start(&mut self, e: &Start<'_>, cx: &mut Ctx<'_>) {
+        self.depth += 1;
+        let d = self.depth;
+        match (e.ns, e.local) {
+            (Ns::OdfText, "s") => {
+                let n: usize = e.attr("c").and_then(|v| v.parse().ok()).unwrap_or(1);
+                self.out.push_str(&" ".repeat(n.min(64)));
+            }
+            (Ns::OdfText, "tab") => self.out.push('\t'),
+            (Ns::OdfText, "line-break") => self.out.push('\n'),
+            (Ns::OdfText, "p" | "h") => {
+                self.para_hidden = false;
+                self.para_chars = 0;
+            }
+            (Ns::OdfText, "hidden-text") => {
+                if let Some(v) = e.attr("string-value") {
+                    let n = v.chars().filter(|c| !c.is_whitespace()).count();
+                    cx.hidden.add("hidden text field", n, self.location());
+                    self.out.push_str(v);
+                    self.out.push(' ');
+                }
+            }
+            (Ns::OdfText, "hidden-paragraph") => {
+                if e.attr("is-hidden") != Some("false") {
+                    self.para_hidden = true;
+                }
+            }
+            (Ns::OdfText, "section") => {
+                if e.attr("display") == Some("none")
+                    || e.attr("condition").is_some() && e.attr("display") == Some("condition")
+                {
+                    self.hidden.push((d, "hidden section", true));
+                }
+            }
+            (Ns::OdfText, "section-source") => {
+                if let Some(h) = e.attr("href") {
+                    if !h.starts_with('#') && !h.starts_with("./") {
+                        cx.signal(
+                            "doc.ooxml_external_reference",
+                            Severity::High,
+                            format!("linked section {} ({})", short(h), self.location()),
+                        );
+                    }
+                }
+            }
+            (Ns::OdfText, "dde-connection-decl")
+            | (Ns::OdfOffice, "dde-source")
+            | (Ns::OdfTable, "dde-link") => {
+                cx.signal(
+                    "doc.ooxml_dde",
+                    Severity::High,
+                    format!("DDE connection in {}", self.location()),
+                );
+            }
+            (Ns::OdfOffice, "script" | "scripts") | (Ns::OdfScript, "event-listener") => {
+                cx.signal(
+                    "doc.script",
+                    Severity::High,
+                    format!("ODF script / event listener in {}", self.location()),
+                );
+            }
+            (Ns::OdfTable, "table") => {
+                self.sheets += 1;
+                if e.attr("style-name")
+                    .is_some_and(|s| self.styles.tables.contains(s))
+                {
+                    self.hidden.push((d, "hidden sheet", false));
+                }
+            }
+            (Ns::OdfTable, "table-row" | "table-column") => {
+                if matches!(e.attr("visibility"), Some("collapse" | "filter")) {
+                    self.hidden.push((d, "hidden row / column", false));
+                }
+            }
+            (Ns::OdfTable, "table-source") => {
+                cx.signal(
+                    "doc.ooxml_external_reference",
+                    Severity::Medium,
+                    format!("linked table in {}", self.location()),
+                );
+            }
+            (Ns::OdfDraw, "page") => self.pages += 1,
+            (Ns::OdfDraw, "object" | "object-ole" | "image" | "plugin" | "applet") => {
+                if let Some(h) = e.attr("href") {
+                    let l = h.to_ascii_lowercase();
+                    if !(l.starts_with("./")
+                        || l.starts_with("pictures/")
+                        || l.starts_with('#')
+                        || !l.contains(':') && !l.starts_with("..") && !l.starts_with('/'))
+                    {
+                        let sev = if l.starts_with("file:")
+                            || l.starts_with("\\\\")
+                            || l.starts_with("smb:")
+                            || matches!(e.local, "object" | "object-ole" | "plugin" | "applet")
+                        {
+                            Severity::High
+                        } else {
+                            Severity::Medium
+                        };
+                        cx.signal(
+                            "doc.ooxml_external_reference",
+                            sev,
+                            format!("external {} {} ({})", e.local, short(h), self.location()),
+                        );
+                    }
+                }
+                if matches!(e.local, "object-ole" | "plugin" | "applet") {
+                    cx.signal(
+                        "doc.embedded_object",
+                        Severity::High,
+                        format!("{} in {}", e.local, self.location()),
+                    );
+                }
+            }
+            _ => {}
+        }
+        if e.ns == Ns::OdfText {
+            if let Some(sn) = e.attr("style-name") {
+                if self.styles.text.contains(sn) {
+                    self.hidden.push((d, "text with display:none style", true));
+                }
+            }
+        }
+        if e.ns == Ns::OdfPresentation && e.local == "notes" {
+            self.out.push_str("\n[notes]\n");
+        }
+        if e.attr("visibility") == Some("hidden") && e.ns == Ns::OdfDraw {
+            self.hidden.push((d, "hidden shape", false));
+        }
+    }
+
+    fn end(&mut self, ns: Ns, local: &str, cx: &mut Ctx<'_>) {
+        match (ns, local) {
+            (Ns::OdfText, "p" | "h") => {
+                if self.para_hidden && self.para_chars > 0 {
+                    cx.hidden
+                        .add("hidden paragraph", self.para_chars, self.location());
+                }
+                self.out.push('\n');
+            }
+            (Ns::OdfTable, "table-cell" | "covered-table-cell") => self.out.push('\t'),
+            (Ns::OdfTable, "table-row") => self.out.push('\n'),
+            (Ns::OdfTable, "table") | (Ns::OdfDraw, "page") => self.out.push('\n'),
+            _ => {}
+        }
+        let d = self.depth;
+        self.hidden.retain(|(hd, _, _)| *hd < d);
+        self.depth = self.depth.saturating_sub(1);
+    }
+
+    fn text(&mut self, t: &str, cx: &mut Ctx<'_>) {
+        if t.is_empty() {
+            return;
+        }
+        let n = t.chars().filter(|c| !c.is_whitespace()).count();
+        self.para_chars += n;
+        if let Some(&(_, why, high)) = self.hidden.last() {
+            if high {
+                cx.hidden.add(why, n, self.location());
+            } else {
+                cx.hidden_content.add(why, n, self.location());
+            }
+        }
+        self.out.push_str(t);
+    }
+
+    fn comment(&mut self, t: &str, cx: &mut Ctx<'_>) {
+        if t.trim().is_empty() {
+            return;
+        }
+        let n = t.chars().filter(|c| !c.is_whitespace()).count();
+        cx.hidden_content.add("XML comment", n, self.location());
+        self.out.push('\n');
+        self.out.push_str(t.trim());
+        self.out.push('\n');
+    }
+}
+
+pub(crate) fn extract(
+    cx: &mut Ctx<'_>,
+    archive: &Archive<'_>,
+    kind: OdfKind,
+) -> Result<Doc, MediaError> {
+    // Encrypted packages carry manifest:encryption-data.
+    if let Some(i) = archive.find("META-INF/manifest.xml") {
+        let m = archive.read(i, cx)?;
+        let mut h = AllText::default();
+        let l = String::from_utf8_lossy(&m).to_ascii_lowercase();
+        if l.contains("encryption-data") {
+            return Err(MediaError::UnsupportedFormat {
+                kind: MediaKind::Document,
+                detected: Some(kind.mime()),
+                reason: "encrypted OpenDocument files cannot be inspected".into(),
+            });
+        }
+        xml::walk(&m, "META-INF/manifest.xml", true, cx, &mut h)?;
+    }
+    check_entries(archive, cx)?;
+    for e in &archive.entries {
+        let l = e.name.to_ascii_lowercase();
+        if (l.starts_with("basic/") || l.starts_with("scripts/")) && !e.is_dir() {
+            cx.signal(
+                "doc.script",
+                Severity::High,
+                format!("ODF macro / script part {}", short(&e.name)),
+            );
+        }
+    }
+    let mut styles = HiddenStyles::default();
+    for part in ["styles.xml", "content.xml"] {
+        if let Some(i) = archive.find(part) {
+            let data = archive.read(i, cx)?;
+            let mut h = StyleScan {
+                out: &mut styles,
+                cur: None,
+            };
+            xml::walk(&data, part, true, cx, &mut h)?;
+        }
+    }
+    let mut sections = Vec::new();
+    let mut done = BTreeSet::new();
+    let mut units = None;
+    let mut meta = String::new();
+    let mut names: Vec<(usize, String)> = archive
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| !e.is_dir() && e.name.to_ascii_lowercase().ends_with(".xml"))
+        .map(|(i, e)| (i, e.name.clone()))
+        .collect();
+    // content.xml first, then styles.xml, then the rest by name.
+    names.sort_by_key(|(_, n)| {
+        let l = n.to_ascii_lowercase();
+        (
+            match l.as_str() {
+                "content.xml" => 0,
+                "styles.xml" => 1,
+                _ => 2,
+            },
+            l,
+        )
+    });
+    for (i, name) in names {
+        let l = name.to_ascii_lowercase();
+        if l == "meta-inf/manifest.xml" || l == "settings.xml" || !done.insert(l.clone()) {
+            continue;
+        }
+        cx.deadline.check("document:parts")?;
+        let data = archive.read(i, cx)?;
+        if l == "meta.xml" {
+            let mut h = MetaText::new();
+            xml::walk(&data, &name, true, cx, &mut h)?;
+            meta.push_str(&h.out);
+            continue;
+        }
+        let mut h = OdfText {
+            part: name.clone(),
+            styles: &styles,
+            out: String::new(),
+            hidden: Vec::new(),
+            depth: 0,
+            sheets: 0,
+            pages: 0,
+            para_hidden: false,
+            para_chars: 0,
+        };
+        xml::walk(&data, &name, true, cx, &mut h)?;
+        if l == "content.xml" {
+            let n = match kind {
+                OdfKind::Spreadsheet => Some((h.sheets, "sheets")),
+                OdfKind::Presentation => Some((h.pages, "slides")),
+                OdfKind::Text => None,
+            };
+            if let Some((count, _)) = n {
+                if count > cx.cfg.max_pages as usize {
+                    return Err(MediaError::too_large(
+                        "pages",
+                        u64::from(cx.cfg.max_pages),
+                        count as u64,
+                    ));
+                }
+            }
+            units = n;
+        }
+        let title = match l.as_str() {
+            "content.xml" => "content".to_string(),
+            "styles.xml" => "headers, footers and master pages".to_string(),
+            _ => short(&name),
+        };
+        sections.push(Section::text(
+            title,
+            h.out,
+            TextSource::Embedded {
+                page: None,
+                part: name.clone(),
+            },
+        ));
+    }
+    if !meta.is_empty() {
+        let mut s = Section::new("metadata");
+        s.push(
+            meta,
+            TextSource::Metadata {
+                container: "odf-meta",
+                field: "meta.xml".into(),
+            },
+        );
+        sections.push(s);
+    }
+    let has_text = sections
+        .iter()
+        .filter(|s| s.title != "metadata")
+        .any(|s| !s.is_empty());
+    let mut media: Vec<usize> = archive
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            let l = e.name.to_ascii_lowercase();
+            !e.is_dir() && (l.starts_with("pictures/") || l.contains("/pictures/"))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    media.sort_by(|a, b| archive.entries[*a].name.cmp(&archive.entries[*b].name));
+    ocr_package_images(archive, &media, !has_text, cx, &mut sections, "")?;
+    Ok(Doc {
+        label: kind.label().to_string(),
+        mime: kind.mime(),
+        units,
+        sections,
+    })
+}

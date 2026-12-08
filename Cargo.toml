@@ -91,6 +91,14 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 # not needed for PaddleOCR graphs.
 tract-onnx = { version = "0.23.11", default-features = false }
 miniz_oxide = "0.9"
+# Document inspection (shield-media::document). quick-xml: OOXML / ODF /
+# XMP parts (no DTD or entity expansion; namespaces resolved). weezl, crc32fast
+# and memchr are already in the tree (via image / png / tract): PDF LZW,
+# ZIP CRC checks and byte searches.
+quick-xml = { version = "0.42", default-features = false }
+weezl = "0.1.12"
+crc32fast = "1.5"
+memchr = "2.8"
 
 # cli / observability
 clap = { version = "4.5", features = ["derive"] }

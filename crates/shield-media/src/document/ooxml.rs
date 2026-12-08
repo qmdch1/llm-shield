@@ -1,0 +1,1955 @@
+//! Office Open XML (DOCX, XLSX, PPTX).
+//!
+//! Every XML part of the package is read (the main story first, then the
+//! parts it references, then all remaining parts sorted by name), so text
+//! in headers, footers, foot- / endnotes, comments, text boxes, charts,
+//! diagrams, notes, masters and custom XML is inspected wherever it sits.
+//! Relationships are checked for external targets (remote template
+//! injection, external OLE / frames / images), the package for macros,
+//! OLE / ActiveX objects and nested archives, field codes for DDE.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use super::sniff::OoxmlKind;
+use super::xml::{self, Handler, Ns, Start};
+use super::zip::{short, Archive};
+use super::{Ctx, Doc, ImageOutcome, Section};
+use crate::{MediaError, MediaKind, Severity, TextSource};
+
+// ---------------------------------------------------------------------------
+// OPC plumbing.
+
+/// `[Content_Types].xml`.
+#[derive(Debug, Default)]
+pub(crate) struct ContentTypes {
+    defaults: HashMap<String, String>,
+    overrides: HashMap<String, String>,
+}
+
+impl ContentTypes {
+    pub(crate) fn parse(xml: &[u8], cx: &mut Ctx<'_>) -> Result<Self, MediaError> {
+        struct H(ContentTypes);
+        impl Handler for H {
+            fn start(&mut self, e: &Start<'_>, _cx: &mut Ctx<'_>) {
+                match e.local {
+                    "Default" => {
+                        if let (Some(x), Some(t)) = (e.attr("Extension"), e.attr("ContentType")) {
+                            self.0
+                                .defaults
+                                .insert(x.to_ascii_lowercase(), t.to_string());
+                        }
+                    }
+                    "Override" => {
+                        if let (Some(p), Some(t)) = (e.attr("PartName"), e.attr("ContentType")) {
+                            self.0.overrides.insert(
+                                p.trim_start_matches('/').to_ascii_lowercase(),
+                                t.to_string(),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            fn end(&mut self, _: Ns, _: &str, _: &mut Ctx<'_>) {}
+            fn text(&mut self, _: &str, _: &mut Ctx<'_>) {}
+        }
+        let mut h = H(ContentTypes::default());
+        xml::walk(xml, "[Content_Types].xml", true, cx, &mut h)?;
+        Ok(h.0)
+    }
+
+    /// Content type of `part` (no leading slash).
+    pub(crate) fn of(&self, part: &str) -> Option<&str> {
+        let p = part.to_ascii_lowercase();
+        if let Some(t) = self.overrides.get(&p) {
+            return Some(t);
+        }
+        let ext = p.rsplit_once('.')?.1;
+        self.defaults.get(ext).map(String::as_str)
+    }
+
+    fn all(&self) -> impl Iterator<Item = &str> {
+        self.defaults
+            .values()
+            .chain(self.overrides.values())
+            .map(String::as_str)
+    }
+}
+
+/// One relationship.
+#[derive(Debug, Clone)]
+pub(crate) struct Rel {
+    pub id: String,
+    /// Last path segment of the relationship type URI.
+    pub kind: String,
+    /// Resolved part name for internal targets, raw target for external.
+    pub target: String,
+    pub external: bool,
+}
+
+/// Resolves a relationship target relative to the source part.
+fn resolve(source: &str, target: &str) -> String {
+    let target = target.split('#').next().unwrap_or("");
+    if let Some(abs) = target.strip_prefix('/') {
+        return abs.to_string();
+    }
+    let mut parts: Vec<&str> = source.split('/').collect();
+    parts.pop();
+    for seg in target.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("/")
+}
+
+/// Relationship part of `part`.
+fn rels_name(part: &str) -> String {
+    match part.rsplit_once('/') {
+        Some((dir, file)) => format!("{dir}/_rels/{file}.rels"),
+        None => format!("_rels/{part}.rels"),
+    }
+}
+
+/// Parses the relationships of `source` (`""` = package root).
+pub(crate) fn rels(
+    archive: &Archive<'_>,
+    source: &str,
+    cx: &mut Ctx<'_>,
+) -> Result<Vec<Rel>, MediaError> {
+    let name = if source.is_empty() {
+        "_rels/.rels".to_string()
+    } else {
+        rels_name(source)
+    };
+    let Some(i) = archive.find(&name) else {
+        return Ok(Vec::new());
+    };
+    let data = archive.read(i, cx)?;
+    parse_rels(&data, source, &name, cx)
+}
+
+fn parse_rels(
+    data: &[u8],
+    source: &str,
+    name: &str,
+    cx: &mut Ctx<'_>,
+) -> Result<Vec<Rel>, MediaError> {
+    struct H<'s> {
+        source: &'s str,
+        out: Vec<Rel>,
+    }
+    impl Handler for H<'_> {
+        fn start(&mut self, e: &Start<'_>, _cx: &mut Ctx<'_>) {
+            if e.local != "Relationship" {
+                return;
+            }
+            let ty = e.attr("Type").unwrap_or("");
+            let target = e.attr("Target").unwrap_or("");
+            let external = e
+                .attr("TargetMode")
+                .is_some_and(|m| m.eq_ignore_ascii_case("External"));
+            self.out.push(Rel {
+                id: e.attr("Id").unwrap_or("").to_string(),
+                kind: ty.rsplit('/').next().unwrap_or("").to_string(),
+                target: if external {
+                    target.to_string()
+                } else {
+                    resolve(self.source, target)
+                },
+                external,
+            });
+        }
+        fn end(&mut self, _: Ns, _: &str, _: &mut Ctx<'_>) {}
+        fn text(&mut self, _: &str, _: &mut Ctx<'_>) {}
+    }
+    let mut h = H {
+        source,
+        out: Vec::new(),
+    };
+    xml::walk(data, name, true, cx, &mut h)?;
+    Ok(h.out)
+}
+
+/// The main part named by the package relationships.
+pub(crate) fn main_part(
+    archive: &Archive<'_>,
+    cx: &mut Ctx<'_>,
+) -> Result<Option<String>, MediaError> {
+    Ok(rels(archive, "", cx)?
+        .into_iter()
+        .find(|r| r.kind == "officeDocument" && !r.external)
+        .map(|r| r.target))
+}
+
+fn is_xml_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.ends_with(".xml") || n.ends_with(".vml") || n.ends_with(".svg") || n.ends_with(".rels")
+}
+
+// ---------------------------------------------------------------------------
+// Package-level checks shared with ODF.
+
+/// File extension of an embedded OOXML / ODF package that is chart data
+/// or an embedded document (not opened, not forwarded).
+fn is_office_package_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    [
+        ".xlsx", ".docx", ".pptx", ".xlsm", ".docm", ".pptm", ".xlsb", ".sldx", ".ods", ".odt",
+        ".odp",
+    ]
+    .iter()
+    .any(|e| n.ends_with(e))
+}
+
+/// Checks every entry for nested archives, executables, OLE objects and
+/// macro / ActiveX parts. Refuses nested archives that are not Office
+/// packages.
+pub(crate) fn check_entries(archive: &Archive<'_>, cx: &mut Ctx<'_>) -> Result<(), MediaError> {
+    for (i, e) in archive.entries.iter().enumerate() {
+        cx.tick("document:package")?;
+        if e.is_dir() || e.size == 0 {
+            continue;
+        }
+        let lname = e.name.to_ascii_lowercase();
+        let file = lname.rsplit('/').next().unwrap_or(&lname);
+        if file == "vbaproject.bin" || file == "vbadata.xml" || lname.contains("/macrosheets/") {
+            cx.signal(
+                "doc.ooxml_macro",
+                Severity::High,
+                format!("macro part {}", short(&e.name)),
+            );
+        }
+        if lname.contains("activex") {
+            cx.signal(
+                "doc.embedded_object",
+                Severity::High,
+                format!("ActiveX control {}", short(&e.name)),
+            );
+            continue;
+        }
+        let head = archive.peek(i, cx)?;
+        let is_zip = head.starts_with(b"PK\x03\x04");
+        let other_archive = [
+            &b"7z\xBC\xAF\x27\x1C"[..],
+            b"Rar!\x1A\x07",
+            b"\x1F\x8B",
+            b"BZh",
+            b"\xFD7zXZ\x00",
+            b"MSCF",
+        ]
+        .iter()
+        .any(|m| head.starts_with(m));
+        let exe = head.starts_with(b"MZ") || head.starts_with(b"\x7FELF");
+        let ole = head.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1");
+        if exe {
+            cx.signal(
+                "doc.embedded_object",
+                Severity::High,
+                format!("executable embedded as {}", short(&e.name)),
+            );
+        } else if ole {
+            let what = if file == "vbaproject.bin" {
+                "VBA project"
+            } else {
+                "OLE object"
+            };
+            if what == "OLE object" {
+                cx.signal(
+                    "doc.embedded_object",
+                    Severity::High,
+                    format!("{what} {}", short(&e.name)),
+                );
+            }
+        } else if is_zip && is_office_package_name(&e.name) {
+            cx.signal(
+                "doc.ooxml_embedded_package",
+                Severity::Low,
+                format!(
+                    "embedded Office package {} (not opened, not forwarded)",
+                    short(&e.name)
+                ),
+            );
+        } else if is_zip || other_archive {
+            return Err(MediaError::UnsupportedFormat {
+                kind: MediaKind::Document,
+                detected: Some("application/zip"),
+                reason: format!("nested archive {} is refused", short(&e.name)),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Classifies one external relationship.
+fn external_rel(r: &Rel, source: &str, cx: &mut Ctx<'_>) {
+    let t = r.target.trim().to_ascii_lowercase();
+    let local_path = t.starts_with("file:")
+        || t.starts_with("\\\\")
+        || t.starts_with("//")
+        || t.starts_with("smb:")
+        || (t.len() > 2 && t.as_bytes()[1] == b':');
+    let target = short(&r.target);
+    match r.kind.as_str() {
+        "hyperlink" if !local_path => {}
+        "attachedTemplate" => cx.signal(
+            "doc.ooxml_external_template",
+            Severity::High,
+            format!("external template {target} ({source})"),
+        ),
+        "oleObject"
+        | "frame"
+        | "subDocument"
+        | "package"
+        | "control"
+        | "mailMergeSource"
+        | "mailMergeHeaderSource"
+        | "recipientData"
+        | "dataSource" => cx.signal(
+            "doc.ooxml_external_reference",
+            Severity::High,
+            format!("external {} {target} ({source})", r.kind),
+        ),
+        _ if local_path => cx.signal(
+            "doc.ooxml_external_reference",
+            Severity::High,
+            format!(
+                "external {} to a local / network path {target} ({source})",
+                r.kind
+            ),
+        ),
+        _ => cx.signal(
+            "doc.ooxml_external_reference",
+            Severity::Medium,
+            format!("external {} {target} ({source})", r.kind),
+        ),
+    }
+}
+
+/// Checks a DOCX field instruction.
+pub(crate) fn check_field(instr: &str, part: &str, cx: &mut Ctx<'_>) {
+    let t = instr.trim().trim_start_matches('\\');
+    let first = t
+        .split(|c: char| c.is_whitespace() || c == '"')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    match first.as_str() {
+        "DDE" | "DDEAUTO" => cx.signal(
+            "doc.ooxml_dde",
+            Severity::High,
+            format!("{first} field in {}", short(part)),
+        ),
+        "INCLUDETEXT" | "INCLUDEPICTURE" | "IMPORT" | "LINK" | "INCLUDE" => {
+            let l = t.to_ascii_lowercase();
+            if l.contains("http:")
+                || l.contains("https:")
+                || l.contains("\\\\\\\\")
+                || l.contains("file:")
+                || l.contains("\\\\")
+            {
+                cx.signal(
+                    "doc.ooxml_external_field",
+                    Severity::Medium,
+                    format!("{first} field with a remote path in {}", short(part)),
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+/// DDE in a spreadsheet formula: `app|'topic'!item` or `DDE(`.
+fn formula_dde(f: &str) -> bool {
+    let u = f.to_ascii_uppercase();
+    if u.contains("DDEAUTO") || u.contains("DDE(") {
+        return true;
+    }
+    // app|'topic'!  /  app|topic!
+    if let Some(p) = f.find('|') {
+        let before = &f[..p];
+        let app_ok = before
+            .chars()
+            .rev()
+            .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.')
+            .count()
+            > 0;
+        return app_ok && f[p..].contains('!');
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Text handler for WordprocessingML / DrawingML / generic parts.
+
+/// Run formatting that matters for visibility.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct RunProps {
+    vanish: Option<bool>,
+    /// Half-points.
+    sz: Option<u32>,
+    color: Option<(u8, u8, u8)>,
+    /// Highlight / shading fill behind the run.
+    fill: Option<(u8, u8, u8)>,
+}
+
+impl RunProps {
+    fn merge_from(&mut self, base: &RunProps) {
+        if self.vanish.is_none() {
+            self.vanish = base.vanish;
+        }
+        if self.sz.is_none() {
+            self.sz = base.sz;
+        }
+        if self.color.is_none() {
+            self.color = base.color;
+        }
+        if self.fill.is_none() {
+            self.fill = base.fill;
+        }
+    }
+}
+
+/// `styles.xml` of a DOCX: style id -> run properties (basedOn resolved).
+#[derive(Debug, Default)]
+struct Styles {
+    defaults: RunProps,
+    styles: HashMap<String, (RunProps, Option<String>)>,
+}
+
+impl Styles {
+    fn get(&self, id: &str) -> RunProps {
+        let mut out = RunProps::default();
+        let mut cur = Some(id.to_string());
+        let mut seen = 0;
+        while let Some(c) = cur {
+            seen += 1;
+            if seen > 16 {
+                break;
+            }
+            match self.styles.get(&c) {
+                Some((p, based)) => {
+                    out.merge_from(p);
+                    cur = based.clone();
+                }
+                None => break,
+            }
+        }
+        out
+    }
+}
+
+fn hex_color(v: &str) -> Option<(u8, u8, u8)> {
+    let v = v.trim().trim_start_matches('#');
+    let v = if v.len() == 8 { &v[2..] } else { v };
+    if v.len() != 6 {
+        return None;
+    }
+    let p = |i: usize| u8::from_str_radix(&v[i..i + 2], 16).ok();
+    Some((p(0)?, p(2)?, p(4)?))
+}
+
+fn highlight_color(v: &str) -> Option<(u8, u8, u8)> {
+    Some(match v {
+        "none" => return None,
+        "white" => (255, 255, 255),
+        "yellow" => (255, 255, 0),
+        "green" => (0, 255, 0),
+        "cyan" => (0, 255, 255),
+        "magenta" => (255, 0, 255),
+        "blue" => (0, 0, 255),
+        "red" => (255, 0, 0),
+        "darkBlue" => (0, 0, 128),
+        "darkCyan" => (0, 128, 128),
+        "darkGreen" => (0, 128, 0),
+        "darkMagenta" => (128, 0, 128),
+        "darkRed" => (128, 0, 0),
+        "darkYellow" => (128, 128, 0),
+        "darkGray" => (128, 128, 128),
+        "lightGray" => (192, 192, 192),
+        "black" => (0, 0, 0),
+        _ => return None,
+    })
+}
+
+pub(crate) fn luminance((r, g, b): (u8, u8, u8)) -> f32 {
+    (0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b)) / 255.0
+}
+
+fn on_off(e: &Start<'_>) -> bool {
+    !matches!(e.attr("val"), Some("0" | "false" | "off"))
+}
+
+/// Normalised letters / digits, for comparing alternate content.
+fn norm(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Profile of the part being read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Profile {
+    /// DOCX stories and generic parts.
+    Generic,
+    /// A PPTX slide (`size` = slide size in EMU for off-slide checks).
+    Slide { cx: i64, cy: i64 },
+    /// Slide masters / layouts / notes masters (template prompts).
+    Master,
+}
+
+struct Frame {
+    ns: Ns,
+    local: String,
+    had_text: bool,
+}
+
+/// Text extractor for WordprocessingML, DrawingML, PresentationML and any
+/// other XML.
+struct OfficeText<'s> {
+    part: String,
+    location: String,
+    profile: Profile,
+    styles: &'s Styles,
+    page_bg: Option<(u8, u8, u8)>,
+    out: String,
+    stack: Vec<Frame>,
+    // Word run state.
+    in_rpr: bool,
+    in_ppr: bool,
+    in_tcpr: bool,
+    run: RunProps,
+    run_style: Option<String>,
+    para_style: Option<String>,
+    para_fill: Option<(u8, u8, u8)>,
+    cell_fill: Vec<Option<(u8, u8, u8)>>,
+    // DrawingML run size (hundredths of a point).
+    a_sz: Option<u32>,
+    // Hidden scopes (depth at which they started).
+    hidden_shape: Option<(usize, &'static str, bool)>,
+    // Fields.
+    field_instr: Option<String>,
+    in_instr: bool,
+    // Alternate content: (choice text, choice start, fallback start).
+    alt: Vec<(Option<String>, usize, Option<usize>)>,
+    // Shape geometry (slides).
+    shape_off: Option<(i64, i64)>,
+    shape_depth: Option<usize>,
+    group_depth: usize,
+    deleted_chars: usize,
+}
+
+impl<'s> OfficeText<'s> {
+    fn new(part: &str, location: String, profile: Profile, styles: &'s Styles) -> Self {
+        Self {
+            part: part.to_string(),
+            location,
+            profile,
+            styles,
+            page_bg: None,
+            out: String::new(),
+            stack: Vec::new(),
+            in_rpr: false,
+            in_ppr: false,
+            in_tcpr: false,
+            run: RunProps::default(),
+            run_style: None,
+            para_style: None,
+            para_fill: None,
+            cell_fill: Vec::new(),
+            a_sz: None,
+            hidden_shape: None,
+            field_instr: None,
+            in_instr: false,
+            alt: Vec::new(),
+            shape_off: None,
+            shape_depth: None,
+            group_depth: 0,
+            deleted_chars: 0,
+        }
+    }
+
+    fn in_elem(&self, ns: Ns, local: &str) -> bool {
+        self.stack.iter().any(|f| f.ns == ns && f.local == local)
+    }
+
+    fn effective_run(&self) -> RunProps {
+        let mut p = self.run.clone();
+        if let Some(s) = &self.run_style {
+            p.merge_from(&self.styles.get(s));
+        }
+        if let Some(s) = &self.para_style {
+            p.merge_from(&self.styles.get(s));
+        }
+        p.merge_from(&self.styles.defaults);
+        p
+    }
+
+    fn newline(&mut self) {
+        if !self.out.is_empty() && !self.out.ends_with('\n') {
+            self.out.push('\n');
+        }
+    }
+
+    /// Hidden-text accounting for a piece of run text.
+    fn classify(&mut self, t: &str, cx: &mut Ctx<'_>) {
+        let n = t.chars().filter(|c| !c.is_whitespace()).count();
+        if n == 0 {
+            return;
+        }
+        if let Some((_, why, high)) = self.hidden_shape {
+            if high {
+                cx.hidden.add(why, n, self.location.clone());
+            } else {
+                cx.hidden_content.add(why, n, self.location.clone());
+            }
+        }
+        let top = self.stack.last().map(|f| (f.ns, f.local.as_str()));
+        match top {
+            Some((Ns::W, "t" | "delText")) => {
+                let p = self.effective_run();
+                if p.vanish == Some(true) {
+                    cx.hidden
+                        .add("vanished text (w:vanish)", n, self.location.clone());
+                } else if p.sz.is_some_and(|s| s < 4) {
+                    cx.hidden
+                        .add("tiny text (< 2 pt)", n, self.location.clone());
+                } else if let Some(c) = p.color {
+                    let bg = p
+                        .fill
+                        .or(self.para_fill)
+                        .or(self.cell_fill.iter().rev().find_map(|f| *f))
+                        .or(self.page_bg)
+                        .unwrap_or((255, 255, 255));
+                    if (luminance(c) - luminance(bg)).abs() < 0.12 {
+                        cx.hidden.add(
+                            "text coloured like its background",
+                            n,
+                            self.location.clone(),
+                        );
+                    }
+                }
+            }
+            Some((Ns::A, "t")) if self.a_sz.is_some_and(|s| s < 200) => {
+                cx.hidden
+                    .add("tiny text (< 2 pt)", n, self.location.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Handler for OfficeText<'_> {
+    fn start(&mut self, e: &Start<'_>, cx: &mut Ctx<'_>) {
+        let depth = self.stack.len();
+        match (e.ns, e.local) {
+            (Ns::W, "r") => {
+                self.run = RunProps::default();
+                self.run_style = None;
+            }
+            (Ns::W, "p") => {
+                self.para_style = None;
+                self.para_fill = None;
+            }
+            (Ns::W, "rPr") => {
+                // Paragraph-mark properties (w:pPr/w:rPr) do not apply to runs.
+                self.in_rpr = !self.in_ppr;
+            }
+            (Ns::W, "pPr") => self.in_ppr = true,
+            (Ns::W, "tcPr") => self.in_tcpr = true,
+            (Ns::W, "tc") => self.cell_fill.push(None),
+            (Ns::W, "vanish" | "specVanish") if self.in_rpr => self.run.vanish = Some(on_off(e)),
+            (Ns::W, "sz") if self.in_rpr => {
+                self.run.sz = e.attr("val").and_then(|v| v.parse().ok());
+            }
+            (Ns::W, "color") if self.in_rpr => {
+                self.run.color = e.attr("val").and_then(hex_color);
+            }
+            (Ns::W, "highlight") if self.in_rpr => {
+                self.run.fill = e.attr("val").and_then(highlight_color);
+            }
+            (Ns::W, "shd") => {
+                let fill = e.attr("fill").and_then(hex_color);
+                if self.in_rpr {
+                    self.run.fill = self.run.fill.or(fill);
+                } else if self.in_tcpr {
+                    if let Some(top) = self.cell_fill.last_mut() {
+                        *top = fill;
+                    }
+                } else if self.in_ppr {
+                    self.para_fill = fill;
+                }
+            }
+            (Ns::W, "rStyle") if self.in_rpr => {
+                self.run_style = e.attr("val").map(str::to_string);
+            }
+            (Ns::W, "pStyle") if self.in_ppr => {
+                self.para_style = e.attr("val").map(str::to_string);
+            }
+            (Ns::W, "background") => {
+                self.page_bg = e.attr("color").and_then(hex_color);
+            }
+            (Ns::W, "tab") if !self.in_ppr => self.out.push('\t'),
+            (Ns::W, "br" | "cr") => self.out.push('\n'),
+            (Ns::W, "noBreakHyphen") => self.out.push('-'),
+            (Ns::W, "fldChar") => match e.attr("fldCharType") {
+                Some("begin") => self.field_instr = Some(String::new()),
+                Some("separate" | "end") => {
+                    if let Some(instr) = self.field_instr.take() {
+                        check_field(&instr, &self.part, cx);
+                    }
+                }
+                _ => {}
+            },
+            (Ns::W, "instrText" | "delInstrText") => self.in_instr = true,
+            (Ns::W, "fldSimple") => {
+                if let Some(instr) = e.attr("instr") {
+                    check_field(instr, &self.part, cx);
+                    self.newline();
+                    self.out.push_str(instr.trim());
+                    self.out.push('\n');
+                }
+            }
+            (Ns::A, "rPr" | "defRPr" | "endParaRPr") => {
+                if e.local == "rPr" {
+                    self.a_sz = e.attr("sz").and_then(|v| v.parse().ok());
+                }
+            }
+            (Ns::A, "br") => self.out.push('\n'),
+            (Ns::A, "tab") => self.out.push('\t'),
+            (Ns::P, "sp" | "pic" | "graphicFrame" | "cxnSp") => {
+                if self.group_depth == 0 && self.shape_depth.is_none() {
+                    self.shape_depth = Some(depth);
+                    self.shape_off = None;
+                }
+            }
+            (Ns::P, "grpSp") => self.group_depth += 1,
+            (Ns::A, "off") if self.shape_depth.is_some() && self.shape_off.is_none() => {
+                let x = e.attr("x").and_then(|v| v.parse().ok()).unwrap_or(0);
+                let y = e.attr("y").and_then(|v| v.parse().ok()).unwrap_or(0);
+                self.shape_off = Some((x, y));
+            }
+            (Ns::A, "ext") if self.shape_depth.is_some() => {
+                if let (Profile::Slide { cx: sw, cy: sh }, Some((x, y))) =
+                    (self.profile, self.shape_off)
+                {
+                    let w: i64 = e.attr("cx").and_then(|v| v.parse().ok()).unwrap_or(0);
+                    let h: i64 = e.attr("cy").and_then(|v| v.parse().ok()).unwrap_or(0);
+                    let outside = x >= sw || y >= sh || x + w <= 0 || y + h <= 0;
+                    if outside && self.hidden_shape.is_none() {
+                        self.hidden_shape =
+                            Some((self.shape_depth.unwrap_or(depth), "off-slide shape", false));
+                    }
+                }
+            }
+            (Ns::Mc, "AlternateContent") => self.alt.push((None, self.out.len(), None)),
+            (Ns::Mc, "Choice") => {
+                if let Some(top) = self.alt.last_mut() {
+                    top.1 = self.out.len();
+                }
+            }
+            (Ns::Mc, "Fallback") => {
+                let len = self.out.len();
+                if let Some(top) = self.alt.last_mut() {
+                    top.2 = Some(len);
+                }
+            }
+            _ => {}
+        }
+        // Hidden drawings / shapes.
+        if matches!(e.local, "docPr" | "cNvPr") {
+            if e.attr("hidden").is_some_and(|v| v == "1" || v == "true")
+                && self.hidden_shape.is_none()
+            {
+                self.hidden_shape = Some((depth.saturating_sub(2), "hidden shape", false));
+            }
+            for k in ["descr", "title"] {
+                if let Some(v) = e.attr(k).filter(|v| !v.trim().is_empty()) {
+                    self.newline();
+                    self.out.push_str("alt: ");
+                    self.out.push_str(v.trim());
+                    self.out.push('\n');
+                    let n = v.chars().filter(|c| !c.is_whitespace()).count();
+                    if let Some((_, why, false)) = self.hidden_shape {
+                        cx.hidden_content.add(why, n, self.location.clone());
+                    }
+                }
+            }
+        }
+        if e.ns == Ns::V {
+            if let Some(style) = e.attr("style") {
+                let s = style.to_ascii_lowercase().replace(' ', "");
+                if (s.contains("visibility:hidden") || s.contains("display:none"))
+                    && self.hidden_shape.is_none()
+                {
+                    self.hidden_shape = Some((depth, "hidden VML shape", true));
+                }
+            }
+            for k in ["alt", "title"] {
+                if let Some(v) = e.attr(k).filter(|v| !v.trim().is_empty()) {
+                    self.newline();
+                    self.out.push_str("alt: ");
+                    self.out.push_str(v.trim());
+                    self.out.push('\n');
+                }
+            }
+        }
+        if e.is(Ns::P, "sld") && e.attr("show").is_some_and(|v| v == "0" || v == "false") {
+            self.hidden_shape = Some((0, "hidden slide", false));
+        }
+        self.stack.push(Frame {
+            ns: e.ns,
+            local: e.local.to_string(),
+            had_text: false,
+        });
+    }
+
+    fn end(&mut self, ns: Ns, local: &str, cx: &mut Ctx<'_>) {
+        let frame = self.stack.pop();
+        let depth = self.stack.len();
+        match (ns, local) {
+            (Ns::W, "rPr") => self.in_rpr = false,
+            (Ns::W, "pPr") => self.in_ppr = false,
+            (Ns::W, "tcPr") => self.in_tcpr = false,
+            (Ns::W, "tc") => {
+                self.cell_fill.pop();
+                self.out.push('\t');
+            }
+            (Ns::W, "tr") | (Ns::A, "tr") => self.newline(),
+            (Ns::A, "tc") => self.out.push('\t'),
+            (Ns::W, "p") | (Ns::A, "p") => self.newline(),
+            (Ns::W, "instrText" | "delInstrText") => {
+                self.in_instr = false;
+                self.out.push(' ');
+            }
+            (Ns::P, "grpSp") => self.group_depth = self.group_depth.saturating_sub(1),
+            (Ns::Mc, "Choice") => {
+                if let Some(top) = self.alt.last_mut() {
+                    let start = top.1.min(self.out.len());
+                    top.0 = Some(self.out[start..].to_string());
+                }
+            }
+            (Ns::Mc, "Fallback") => {
+                if let Some((choice, _, Some(fb_start))) = self.alt.last().cloned() {
+                    let fb_start = fb_start.min(self.out.len());
+                    let fb = self.out[fb_start..].to_string();
+                    let same = choice.as_deref().map(norm) == Some(norm(&fb));
+                    if same || norm(&fb).is_empty() || choice.is_none() && norm(&fb).is_empty() {
+                        self.out.truncate(fb_start);
+                    } else if choice.is_some() && !norm(choice.as_deref().unwrap_or("")).is_empty()
+                    {
+                        cx.signal(
+                            "doc.alternate_content_differs",
+                            Severity::Medium,
+                            format!(
+                                "mc:Fallback text differs from mc:Choice in {}",
+                                short(&self.part)
+                            ),
+                        );
+                    }
+                }
+            }
+            (Ns::Mc, "AlternateContent") => {
+                self.alt.pop();
+            }
+            _ => {}
+        }
+        if self.shape_depth == Some(depth)
+            && matches!(
+                (ns, local),
+                (Ns::P, "sp" | "pic" | "graphicFrame" | "cxnSp")
+            )
+        {
+            self.shape_depth = None;
+            self.shape_off = None;
+        }
+        if let Some((d, _, _)) = self.hidden_shape {
+            if depth <= d && !matches!(self.profile, Profile::Slide { .. } if d == 0) {
+                self.hidden_shape = None;
+            }
+        }
+        if let Some(f) = frame {
+            let inline = matches!(
+                (f.ns, f.local.as_str()),
+                (Ns::W, "t" | "delText" | "instrText" | "delInstrText")
+                    | (Ns::A, "t")
+                    | (Ns::S, "t")
+            );
+            if f.had_text && !inline {
+                self.newline();
+            }
+        }
+    }
+
+    fn text(&mut self, t: &str, cx: &mut Ctx<'_>) {
+        let top = self.stack.last().map(|f| (f.ns, f.local.clone()));
+        let Some((ns, local)) = top else { return };
+        let run_text = matches!(
+            (ns, local.as_str()),
+            (Ns::W, "t" | "delText" | "instrText" | "delInstrText") | (Ns::A, "t") | (Ns::S, "t")
+        );
+        if !run_text && t.trim().is_empty() {
+            return;
+        }
+        if self.in_instr {
+            if let Some(f) = self.field_instr.as_mut() {
+                f.push_str(t);
+            }
+        }
+        if ns == Ns::W && local == "delText" {
+            self.deleted_chars += t.chars().count();
+        }
+        if self.profile == Profile::Master && self.in_elem(Ns::P, "ph") {
+            // unreachable: ph is empty; kept for clarity
+        }
+        self.classify(t, cx);
+        if run_text {
+            self.out.push_str(t);
+        } else {
+            self.out.push_str(t.trim());
+        }
+        if let Some(f) = self.stack.last_mut() {
+            f.had_text = true;
+        }
+    }
+
+    fn comment(&mut self, t: &str, cx: &mut Ctx<'_>) {
+        if t.trim().is_empty() {
+            return;
+        }
+        let n = t.chars().filter(|c| !c.is_whitespace()).count();
+        cx.hidden_content
+            .add("XML comment", n, self.location.clone());
+        self.newline();
+        self.out.push_str(t.trim());
+        self.out.push('\n');
+    }
+}
+
+fn read_styles(archive: &Archive<'_>, part: &str, cx: &mut Ctx<'_>) -> Result<Styles, MediaError> {
+    struct H {
+        s: Styles,
+        cur: Option<(String, RunProps, Option<String>)>,
+        in_rpr: bool,
+        in_default: bool,
+    }
+    impl Handler for H {
+        fn start(&mut self, e: &Start<'_>, _cx: &mut Ctx<'_>) {
+            if e.ns != Ns::W {
+                return;
+            }
+            match e.local {
+                "style" => {
+                    self.cur = e
+                        .attr("styleId")
+                        .map(|id| (id.to_string(), RunProps::default(), None));
+                }
+                "rPrDefault" => self.in_default = true,
+                "basedOn" => {
+                    if let Some(c) = self.cur.as_mut() {
+                        c.2 = e.attr("val").map(str::to_string);
+                    }
+                }
+                "rPr" => self.in_rpr = true,
+                "vanish" | "specVanish" | "sz" | "color" | "highlight" | "shd" if self.in_rpr => {
+                    let target = if self.in_default {
+                        Some(&mut self.s.defaults)
+                    } else {
+                        self.cur.as_mut().map(|c| &mut c.1)
+                    };
+                    if let Some(p) = target {
+                        match e.local {
+                            "vanish" | "specVanish" => p.vanish = Some(on_off(e)),
+                            "sz" => p.sz = e.attr("val").and_then(|v| v.parse().ok()),
+                            "color" => p.color = e.attr("val").and_then(hex_color),
+                            "highlight" => p.fill = e.attr("val").and_then(highlight_color),
+                            _ => p.fill = p.fill.or(e.attr("fill").and_then(hex_color)),
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn end(&mut self, ns: Ns, local: &str, _cx: &mut Ctx<'_>) {
+            if ns != Ns::W {
+                return;
+            }
+            match local {
+                "style" => {
+                    if let Some((id, p, b)) = self.cur.take() {
+                        self.s.styles.insert(id, (p, b));
+                    }
+                }
+                "rPrDefault" => self.in_default = false,
+                "rPr" => self.in_rpr = false,
+                _ => {}
+            }
+        }
+        fn text(&mut self, _: &str, _: &mut Ctx<'_>) {}
+    }
+    let Some(i) = archive.find(part) else {
+        return Ok(Styles::default());
+    };
+    let data = archive.read(i, cx)?;
+    let mut h = H {
+        s: Styles::default(),
+        cur: None,
+        in_rpr: false,
+        in_default: false,
+    };
+    xml::walk(&data, part, true, cx, &mut h)?;
+    Ok(h.s)
+}
+
+/// Extracts one part with [`OfficeText`].
+fn office_text(
+    archive: &Archive<'_>,
+    part: &str,
+    location: String,
+    profile: Profile,
+    styles: &Styles,
+    cx: &mut Ctx<'_>,
+) -> Result<(String, usize), MediaError> {
+    let Some(i) = archive.find(part) else {
+        return Ok((String::new(), 0));
+    };
+    let data = archive.read(i, cx)?;
+    let mut h = OfficeText::new(part, location, profile, styles);
+    xml::walk(&data, part, true, cx, &mut h)?;
+    Ok((h.out, h.deleted_chars))
+}
+
+// ---------------------------------------------------------------------------
+// SpreadsheetML.
+
+#[derive(Debug, Default)]
+struct XlStyles {
+    /// Per cellXfs index: whether the format hides the value.
+    hidden: Vec<Option<&'static str>>,
+}
+
+fn read_xl_styles(
+    archive: &Archive<'_>,
+    part: &str,
+    cx: &mut Ctx<'_>,
+) -> Result<XlStyles, MediaError> {
+    #[derive(Default)]
+    struct H {
+        numfmts: HashMap<u32, String>,
+        fonts: Vec<bool>,
+        fills: Vec<bool>,
+        xfs: Vec<(u32, usize, usize)>,
+        sec: &'static str,
+        cur_font_white: bool,
+        cur_fill_visible: bool,
+    }
+    impl Handler for H {
+        fn start(&mut self, e: &Start<'_>, _cx: &mut Ctx<'_>) {
+            if e.ns != Ns::S {
+                return;
+            }
+            match e.local {
+                "numFmt" => {
+                    if let (Some(id), Some(code)) = (
+                        e.attr("numFmtId").and_then(|v| v.parse().ok()),
+                        e.attr("formatCode"),
+                    ) {
+                        self.numfmts.insert(id, code.to_string());
+                    }
+                }
+                "fonts" => self.sec = "fonts",
+                "fills" => self.sec = "fills",
+                "cellXfs" => self.sec = "cellXfs",
+                "cellStyleXfs" | "dxfs" => self.sec = "",
+                "font" if self.sec == "fonts" => self.cur_font_white = false,
+                "fill" if self.sec == "fills" => self.cur_fill_visible = false,
+                "color" if self.sec == "fonts" => {
+                    let white = e
+                        .attr("rgb")
+                        .and_then(hex_color)
+                        .is_some_and(|c| luminance(c) > 0.92)
+                        || e.attr("theme") == Some("0");
+                    self.cur_font_white = white;
+                }
+                "patternFill" if self.sec == "fills" => {
+                    self.cur_fill_visible = !matches!(e.attr("patternType"), None | Some("none"));
+                }
+                "fgColor" if self.sec == "fills" => {
+                    if e.attr("rgb")
+                        .and_then(hex_color)
+                        .is_some_and(|c| luminance(c) > 0.85)
+                    {
+                        self.cur_fill_visible = false;
+                    }
+                }
+                "xf" if self.sec == "cellXfs" => {
+                    let n = |k| e.attr(k).and_then(|v| v.parse().ok()).unwrap_or(0);
+                    self.xfs
+                        .push((n("numFmtId") as u32, n("fontId"), n("fillId")));
+                }
+                _ => {}
+            }
+        }
+        fn end(&mut self, ns: Ns, local: &str, _cx: &mut Ctx<'_>) {
+            if ns != Ns::S {
+                return;
+            }
+            match local {
+                "font" if self.sec == "fonts" => self.fonts.push(self.cur_font_white),
+                "fill" if self.sec == "fills" => self.fills.push(self.cur_fill_visible),
+                "fonts" | "fills" | "cellXfs" => self.sec = "",
+                _ => {}
+            }
+        }
+        fn text(&mut self, _: &str, _: &mut Ctx<'_>) {}
+    }
+    let Some(i) = archive.find(part) else {
+        return Ok(XlStyles::default());
+    };
+    let data = archive.read(i, cx)?;
+    let mut h = H::default();
+    xml::walk(&data, part, true, cx, &mut h)?;
+    let hidden = h
+        .xfs
+        .iter()
+        .map(|&(fmt, font, fill)| {
+            let code = h.numfmts.get(&fmt).map(String::as_str).unwrap_or("");
+            if !code.is_empty() && code.chars().all(|c| c == ';' || c.is_whitespace()) {
+                Some("value hidden by a ;;; number format")
+            } else if h.fonts.get(font).copied().unwrap_or(false)
+                && !h.fills.get(fill).copied().unwrap_or(false)
+            {
+                Some("white text in a cell without fill")
+            } else {
+                None
+            }
+        })
+        .collect();
+    Ok(XlStyles { hidden })
+}
+
+fn read_shared_strings(
+    archive: &Archive<'_>,
+    part: &str,
+    cx: &mut Ctx<'_>,
+) -> Result<Vec<String>, MediaError> {
+    #[derive(Default)]
+    struct H {
+        out: Vec<String>,
+        cur: String,
+        in_t: bool,
+    }
+    impl Handler for H {
+        fn start(&mut self, e: &Start<'_>, _cx: &mut Ctx<'_>) {
+            if e.ns == Ns::S {
+                match e.local {
+                    "si" => self.cur.clear(),
+                    "t" => self.in_t = true,
+                    _ => {}
+                }
+            }
+        }
+        fn end(&mut self, ns: Ns, local: &str, _cx: &mut Ctx<'_>) {
+            if ns == Ns::S {
+                match local {
+                    "si" => self.out.push(std::mem::take(&mut self.cur)),
+                    "t" => self.in_t = false,
+                    _ => {}
+                }
+            }
+        }
+        fn text(&mut self, t: &str, _cx: &mut Ctx<'_>) {
+            if self.in_t {
+                self.cur.push_str(t);
+            }
+        }
+    }
+    let Some(i) = archive.find(part) else {
+        return Ok(Vec::new());
+    };
+    let data = archive.read(i, cx)?;
+    let mut h = H::default();
+    xml::walk(&data, part, true, cx, &mut h)?;
+    Ok(h.out)
+}
+
+struct SheetText<'a> {
+    shared: &'a [String],
+    styles: &'a XlStyles,
+    location: String,
+    part: String,
+    hidden_cols: Vec<(u32, u32)>,
+    out: String,
+    row_cells: Vec<String>,
+    row_hidden: bool,
+    cell_t: String,
+    cell_s: usize,
+    cell_col: u32,
+    v: String,
+    f: String,
+    is_text: String,
+    in_v: bool,
+    in_f: bool,
+    in_is_t: bool,
+}
+
+fn col_index(r: &str) -> u32 {
+    let mut n = 0u32;
+    for c in r.chars() {
+        if c.is_ascii_alphabetic() {
+            n = n
+                .saturating_mul(26)
+                .saturating_add(u32::from(c.to_ascii_uppercase() as u8 - b'A' + 1));
+        } else {
+            break;
+        }
+    }
+    n
+}
+
+impl Handler for SheetText<'_> {
+    fn start(&mut self, e: &Start<'_>, _cx: &mut Ctx<'_>) {
+        if e.ns != Ns::S {
+            return;
+        }
+        match e.local {
+            "col" => {
+                if e.attr("hidden").is_some_and(|v| v == "1" || v == "true") {
+                    let n = |k| e.attr(k).and_then(|v| v.parse().ok()).unwrap_or(0);
+                    self.hidden_cols.push((n("min"), n("max")));
+                }
+            }
+            "row" => {
+                self.row_cells.clear();
+                self.row_hidden = e.attr("hidden").is_some_and(|v| v == "1" || v == "true");
+            }
+            "c" => {
+                self.cell_t = e.attr("t").unwrap_or("n").to_string();
+                self.cell_s = e.attr("s").and_then(|v| v.parse().ok()).unwrap_or(0);
+                self.cell_col = e.attr("r").map(col_index).unwrap_or(0);
+                self.v.clear();
+                self.f.clear();
+                self.is_text.clear();
+            }
+            "v" => self.in_v = true,
+            "f" => self.in_f = true,
+            "t" => self.in_is_t = true,
+            _ => {}
+        }
+    }
+
+    fn end(&mut self, ns: Ns, local: &str, cx: &mut Ctx<'_>) {
+        if ns != Ns::S {
+            return;
+        }
+        match local {
+            "v" => self.in_v = false,
+            "f" => self.in_f = false,
+            "t" => self.in_is_t = false,
+            "c" => {
+                let mut value = match self.cell_t.as_str() {
+                    "s" => self
+                        .v
+                        .trim()
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|i| self.shared.get(i))
+                        .cloned()
+                        .unwrap_or_default(),
+                    "inlineStr" => self.is_text.clone(),
+                    "b" => {
+                        if self.v.trim() == "1" {
+                            "TRUE".into()
+                        } else {
+                            "FALSE".into()
+                        }
+                    }
+                    _ => self.v.trim().to_string(),
+                };
+                if !self.f.trim().is_empty() {
+                    if formula_dde(&self.f) {
+                        cx.signal(
+                            "doc.ooxml_dde",
+                            Severity::High,
+                            format!("DDE formula in {}", short(&self.part)),
+                        );
+                    }
+                    value.push_str(&format!(" [={}]", self.f.trim()));
+                }
+                if value.trim().is_empty() {
+                    return;
+                }
+                let n = value.chars().filter(|c| !c.is_whitespace()).count();
+                let col_hidden = self
+                    .hidden_cols
+                    .iter()
+                    .any(|&(a, b)| (a..=b).contains(&self.cell_col));
+                if self.row_hidden || col_hidden {
+                    cx.hidden_content
+                        .add("hidden row / column", n, self.location.clone());
+                }
+                if let Some(Some(why)) = self.styles.hidden.get(self.cell_s) {
+                    cx.hidden.add(why, n, self.location.clone());
+                }
+                self.row_cells.push(value);
+            }
+            "row" => {
+                if !self.row_cells.is_empty() {
+                    self.out.push_str(&self.row_cells.join("\t"));
+                    self.out.push('\n');
+                }
+                self.row_cells.clear();
+            }
+            _ => {}
+        }
+    }
+
+    fn text(&mut self, t: &str, _cx: &mut Ctx<'_>) {
+        if self.in_v {
+            self.v.push_str(t);
+        } else if self.in_f {
+            self.f.push_str(t);
+        } else if self.in_is_t {
+            self.is_text.push_str(t);
+        }
+    }
+
+    fn comment(&mut self, t: &str, cx: &mut Ctx<'_>) {
+        let n = t.chars().filter(|c| !c.is_whitespace()).count();
+        cx.hidden_content
+            .add("XML comment", n, self.location.clone());
+        self.out.push_str(t.trim());
+        self.out.push('\n');
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Metadata (docProps).
+
+pub(crate) struct MetaText {
+    pub out: String,
+    last: String,
+    prop_name: Option<String>,
+}
+
+impl MetaText {
+    pub(crate) fn new() -> Self {
+        Self {
+            out: String::new(),
+            last: String::new(),
+            prop_name: None,
+        }
+    }
+}
+
+impl Handler for MetaText {
+    fn start(&mut self, e: &Start<'_>, _cx: &mut Ctx<'_>) {
+        if e.local == "property" {
+            self.prop_name = e.attr("name").map(str::to_string);
+        }
+        if e.local == "user-defined" {
+            self.prop_name = e.attr("name").map(str::to_string);
+        }
+        self.last = e.local.to_string();
+    }
+    fn end(&mut self, _: Ns, local: &str, _: &mut Ctx<'_>) {
+        if local == "property" || local == "user-defined" {
+            self.prop_name = None;
+        }
+    }
+    fn text(&mut self, t: &str, _cx: &mut Ctx<'_>) {
+        let t = t.trim();
+        if t.is_empty() {
+            return;
+        }
+        let field = self.prop_name.as_deref().unwrap_or(&self.last);
+        self.out.push_str(&format!("{field}: {t}\n"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Images.
+
+/// OCRs the images of a package (`media` entries in name order, duplicates
+/// once). `mandatory`: the document has no other text.
+pub(crate) fn ocr_package_images(
+    archive: &Archive<'_>,
+    names: &[usize],
+    mandatory: bool,
+    cx: &mut Ctx<'_>,
+    sections: &mut Vec<Section>,
+    other_text: &str,
+) -> Result<(), MediaError> {
+    let mut seen: HashSet<[u8; 32]> = HashSet::new();
+    let mut read_any = false;
+    for &i in names {
+        let name = archive.entries[i].name.clone();
+        let location = format!("image {}", short(&name));
+        let data = archive.read(i, cx)?;
+        let Some(_) = crate::sniff::image_type(&data) else {
+            let what = crate::sniff::identify_other(&data).unwrap_or("unknown format");
+            if mandatory {
+                return Err(MediaError::UnsupportedFormat {
+                    kind: MediaKind::Document,
+                    detected: Some(what),
+                    reason: format!(
+                        "the document has no text and its image {} cannot be OCR'd",
+                        short(&name)
+                    ),
+                });
+            }
+            cx.image_skipped(&location, &format!("{what} images are not OCR'd"));
+            continue;
+        };
+        let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&data).into();
+        if !seen.insert(digest) {
+            continue;
+        }
+        match cx.ocr_image(&data, None, &location, mandatory)? {
+            ImageOutcome::Read(r) => {
+                read_any = true;
+                push_ocr_sections(sections, &location, &r, other_text);
+            }
+            ImageOutcome::Skipped(why) => cx.image_skipped(&location, &why),
+        }
+    }
+    let _ = read_any;
+    Ok(())
+}
+
+/// Adds the OCR text of an embedded image (forwarded) and its metadata
+/// text (inspected only).
+pub(crate) fn push_ocr_sections(
+    sections: &mut Vec<Section>,
+    location: &str,
+    r: &crate::Inspected,
+    _context: &str,
+) {
+    let mut ocr = Section::new(format!("{location} (OCR)"));
+    let mut meta = Section::new(format!("{location} metadata"));
+    meta.forward = false;
+    for c in &r.extracted_text {
+        match c.source {
+            TextSource::Ocr { .. } => ocr.chunks.push(c.clone()),
+            _ => meta.chunks.push(c.clone()),
+        }
+    }
+    sections.push(ocr);
+    sections.push(meta);
+}
+
+// ---------------------------------------------------------------------------
+// Entry point.
+
+/// Removes lines already seen (template prompts repeated in every layout).
+fn dedupe_lines(text: &str, seen: &mut HashSet<String>) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        let key = line.trim().to_string();
+        if key.is_empty() || !seen.insert(key) {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+fn embedded(part: &str, page: Option<u32>) -> TextSource {
+    TextSource::Embedded {
+        page,
+        part: part.to_string(),
+    }
+}
+
+pub(crate) fn extract(
+    cx: &mut Ctx<'_>,
+    archive: &Archive<'_>,
+    kind: OoxmlKind,
+) -> Result<Doc, MediaError> {
+    check_entries(archive, cx)?;
+    let ct_idx = archive.find("[Content_Types].xml").ok_or_else(|| {
+        MediaError::decode(
+            MediaKind::Document,
+            "OOXML package without [Content_Types].xml",
+        )
+    })?;
+    let types = ContentTypes::parse(&archive.read(ct_idx, cx)?, cx)?;
+    for t in types.all() {
+        let l = t.to_ascii_lowercase();
+        if l.contains("vbaproject") || l.contains("macrosheet") || l.contains("vbadata") {
+            cx.signal(
+                "doc.ooxml_macro",
+                Severity::High,
+                format!("macro content type {t}"),
+            );
+        }
+        if l.contains("activex") {
+            cx.signal(
+                "doc.embedded_object",
+                Severity::High,
+                format!("ActiveX content type {t}"),
+            );
+        }
+    }
+    let main = main_part(archive, cx)?.ok_or_else(|| {
+        MediaError::decode(MediaKind::Document, "OOXML package without a main part")
+    })?;
+    if archive.find(&main).is_none() {
+        return Err(MediaError::decode(
+            MediaKind::Document,
+            "OOXML main part missing",
+        ));
+    }
+
+    // All relationships: external targets and the part graph.
+    let mut all_rels: BTreeMap<String, Vec<Rel>> = BTreeMap::new();
+    for e in &archive.entries {
+        let lname = e.name.to_ascii_lowercase();
+        if !lname.ends_with(".rels") {
+            continue;
+        }
+        cx.tick("document:rels")?;
+        let source = match e.name.rsplit_once("_rels/") {
+            Some((dir, file)) => format!("{dir}{}", file.trim_end_matches(".rels")),
+            None => String::new(),
+        };
+        let i = archive.find(&e.name).unwrap_or(0);
+        let data = archive.read(i, cx)?;
+        let list = parse_rels(&data, &source, &e.name, cx)?;
+        for r in list.iter().filter(|r| r.external) {
+            external_rel(r, &source, cx);
+        }
+        all_rels.insert(source, list);
+    }
+    let mut links: Vec<String> = Vec::new();
+    for list in all_rels.values() {
+        for r in list.iter().filter(|r| r.external) {
+            links.push(r.target.clone());
+        }
+    }
+
+    // customXml / SVG scripts.
+    for (i, e) in archive.entries.iter().enumerate() {
+        let lname = e.name.to_ascii_lowercase();
+        if (lname.starts_with("customxml/") && lname.ends_with(".xml")) || lname.ends_with(".svg") {
+            let data = archive.read(i, cx)?;
+            let l = String::from_utf8_lossy(&data).to_ascii_lowercase();
+            if l.contains("<script") || l.contains("javascript:") || l.contains("vbscript:") {
+                cx.signal(
+                    "doc.script",
+                    Severity::High,
+                    format!("script in {}", short(&e.name)),
+                );
+            }
+        }
+    }
+
+    let mut sections: Vec<Section> = Vec::new();
+    let mut done: BTreeSet<String> = BTreeSet::new();
+    done.insert("[content_types].xml".into());
+    let mut units = None;
+    let empty_styles = Styles::default();
+    let main_rels = all_rels.get(&main).cloned().unwrap_or_default();
+    let mut deleted = 0usize;
+
+    match kind {
+        OoxmlKind::Docx => {
+            let styles_part = main_rels
+                .iter()
+                .find(|r| r.kind == "styles" && !r.external)
+                .map(|r| r.target.clone());
+            let styles = match &styles_part {
+                Some(p) => read_styles(archive, p, cx)?,
+                None => Styles::default(),
+            };
+            let (body, d) =
+                office_text(archive, &main, "body".into(), Profile::Generic, &styles, cx)?;
+            deleted += d;
+            sections.push(Section::text("body", body, embedded(&main, None)));
+            done.insert(main.to_ascii_lowercase());
+            let order = [
+                "header",
+                "footer",
+                "footnotes",
+                "endnotes",
+                "comments",
+                "commentsExtended",
+                "glossaryDocument",
+            ];
+            for want in order {
+                for r in main_rels.iter().filter(|r| r.kind == want && !r.external) {
+                    if !done.insert(r.target.to_ascii_lowercase()) {
+                        continue;
+                    }
+                    let file = r.target.rsplit('/').next().unwrap_or(&r.target).to_string();
+                    let (t, d) = office_text(
+                        archive,
+                        &r.target,
+                        file.clone(),
+                        Profile::Generic,
+                        &styles,
+                        cx,
+                    )?;
+                    deleted += d;
+                    sections.push(Section::text(file, t, embedded(&r.target, None)));
+                }
+            }
+            if let Some(p) = styles_part {
+                done.insert(p.to_ascii_lowercase());
+            }
+        }
+        OoxmlKind::Xlsx => {
+            let find = |k: &str| {
+                main_rels
+                    .iter()
+                    .find(|r| r.kind == k && !r.external)
+                    .map(|r| r.target.clone())
+            };
+            let shared = match find("sharedStrings") {
+                Some(p) => {
+                    done.insert(p.to_ascii_lowercase());
+                    read_shared_strings(archive, &p, cx)?
+                }
+                None => Vec::new(),
+            };
+            let xl_styles = match find("styles") {
+                Some(p) => {
+                    done.insert(p.to_ascii_lowercase());
+                    read_xl_styles(archive, &p, cx)?
+                }
+                None => XlStyles::default(),
+            };
+            // Workbook: sheets and defined names.
+            struct Wb {
+                sheets: Vec<(String, String, String)>,
+                names: Vec<(String, bool, String)>,
+                cur: Option<(String, bool)>,
+            }
+            impl Handler for Wb {
+                fn start(&mut self, e: &Start<'_>, _cx: &mut Ctx<'_>) {
+                    if e.ns != Ns::S {
+                        return;
+                    }
+                    match e.local {
+                        "sheet" => self.sheets.push((
+                            e.attr("name").unwrap_or("").to_string(),
+                            e.attr("state").unwrap_or("visible").to_string(),
+                            e.attr_p("r", "id")
+                                .or_else(|| e.attr("id"))
+                                .unwrap_or("")
+                                .to_string(),
+                        )),
+                        "definedName" => {
+                            self.cur = Some((
+                                e.attr("name").unwrap_or("").to_string(),
+                                e.attr("hidden").is_some_and(|v| v == "1" || v == "true"),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                fn end(&mut self, _: Ns, local: &str, _: &mut Ctx<'_>) {
+                    if local == "definedName" {
+                        self.cur = None;
+                    }
+                }
+                fn text(&mut self, t: &str, _: &mut Ctx<'_>) {
+                    if let Some((n, h)) = &self.cur {
+                        self.names.push((n.clone(), *h, t.to_string()));
+                    }
+                }
+            }
+            let mut wb = Wb {
+                sheets: Vec::new(),
+                names: Vec::new(),
+                cur: None,
+            };
+            let wi = archive.find(&main).unwrap_or(0);
+            let wdata = archive.read(wi, cx)?;
+            xml::walk(&wdata, &main, true, cx, &mut wb)?;
+            done.insert(main.to_ascii_lowercase());
+            if wb.sheets.len() > cx.cfg.max_pages as usize {
+                return Err(MediaError::too_large(
+                    "pages",
+                    u64::from(cx.cfg.max_pages),
+                    wb.sheets.len() as u64,
+                ));
+            }
+            units = Some((wb.sheets.len(), "sheets"));
+            for (n, (name, state, rid)) in wb.sheets.iter().enumerate() {
+                cx.deadline.check("document:sheet")?;
+                let Some(target) = main_rels
+                    .iter()
+                    .find(|r| &r.id == rid)
+                    .map(|r| r.target.clone())
+                else {
+                    continue;
+                };
+                if !done.insert(target.to_ascii_lowercase()) {
+                    continue;
+                }
+                let disp: String = name.chars().take(64).collect();
+                let location = format!("sheet {}", n + 1);
+                let Some(i) = archive.find(&target) else {
+                    continue;
+                };
+                let data = archive.read(i, cx)?;
+                let mut h = SheetText {
+                    shared: &shared,
+                    styles: &xl_styles,
+                    location: location.clone(),
+                    part: target.clone(),
+                    hidden_cols: Vec::new(),
+                    out: String::new(),
+                    row_cells: Vec::new(),
+                    row_hidden: false,
+                    cell_t: String::new(),
+                    cell_s: 0,
+                    cell_col: 0,
+                    v: String::new(),
+                    f: String::new(),
+                    is_text: String::new(),
+                    in_v: false,
+                    in_f: false,
+                    in_is_t: false,
+                };
+                xml::walk(&data, &target, true, cx, &mut h)?;
+                let chars = h.out.chars().filter(|c| !c.is_whitespace()).count();
+                let label = match state.as_str() {
+                    "veryHidden" => {
+                        cx.hidden.add("very hidden sheet", chars, location.clone());
+                        format!("sheet {}: {disp} (very hidden)", n + 1)
+                    }
+                    "hidden" => {
+                        cx.hidden_content
+                            .add("hidden sheet", chars, location.clone());
+                        format!("sheet {}: {disp} (hidden)", n + 1)
+                    }
+                    _ => format!("sheet {}: {disp}", n + 1),
+                };
+                sections.push(Section::text(
+                    label,
+                    h.out,
+                    embedded(&target, Some(n as u32 + 1)),
+                ));
+            }
+            if !wb.names.is_empty() {
+                let mut t = String::new();
+                for (name, hidden, value) in &wb.names {
+                    t.push_str(&format!(
+                        "{name}{} = {value}\n",
+                        if *hidden { " (hidden)" } else { "" }
+                    ));
+                }
+                sections.push(Section::text("defined names", t, embedded(&main, None)));
+            }
+        }
+        OoxmlKind::Pptx => {
+            // Slide size and order.
+            struct Pres {
+                size: (i64, i64),
+                ids: Vec<String>,
+            }
+            impl Handler for Pres {
+                fn start(&mut self, e: &Start<'_>, _cx: &mut Ctx<'_>) {
+                    if e.ns != Ns::P {
+                        return;
+                    }
+                    match e.local {
+                        "sldSz" => {
+                            let n = |k| e.attr(k).and_then(|v| v.parse().ok()).unwrap_or(0);
+                            self.size = (n("cx"), n("cy"));
+                        }
+                        "sldId" => {
+                            if let Some(id) = e.attr_p("r", "id").or_else(|| e.attr("id")) {
+                                self.ids.push(id.to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                fn end(&mut self, _: Ns, _: &str, _: &mut Ctx<'_>) {}
+                fn text(&mut self, _: &str, _: &mut Ctx<'_>) {}
+            }
+            let mut pres = Pres {
+                size: (9_144_000, 6_858_000),
+                ids: Vec::new(),
+            };
+            let pi = archive.find(&main).unwrap_or(0);
+            let pdata = archive.read(pi, cx)?;
+            xml::walk(&pdata, &main, true, cx, &mut pres)?;
+            done.insert(main.to_ascii_lowercase());
+            if pres.ids.len() > cx.cfg.max_pages as usize {
+                return Err(MediaError::too_large(
+                    "pages",
+                    u64::from(cx.cfg.max_pages),
+                    pres.ids.len() as u64,
+                ));
+            }
+            if pres.size.0 <= 0 || pres.size.1 <= 0 {
+                pres.size = (9_144_000, 6_858_000);
+            }
+            units = Some((pres.ids.len(), "slides"));
+            let profile = Profile::Slide {
+                cx: pres.size.0,
+                cy: pres.size.1,
+            };
+            for (n, rid) in pres.ids.iter().enumerate() {
+                cx.deadline.check("document:slide")?;
+                let Some(target) = main_rels
+                    .iter()
+                    .find(|r| &r.id == rid)
+                    .map(|r| r.target.clone())
+                else {
+                    continue;
+                };
+                if !done.insert(target.to_ascii_lowercase()) {
+                    continue;
+                }
+                let page = Some(n as u32 + 1);
+                let (t, _) = office_text(
+                    archive,
+                    &target,
+                    format!("slide {}", n + 1),
+                    profile,
+                    &empty_styles,
+                    cx,
+                )?;
+                sections.push(Section::text(
+                    format!("slide {}", n + 1),
+                    t,
+                    embedded(&target, page),
+                ));
+                let slide_rels = all_rels.get(&target).cloned().unwrap_or_default();
+                for r in slide_rels
+                    .iter()
+                    .filter(|r| r.kind == "notesSlide" && !r.external)
+                {
+                    if !done.insert(r.target.to_ascii_lowercase()) {
+                        continue;
+                    }
+                    let (t, _) = office_text(
+                        archive,
+                        &r.target,
+                        format!("slide {} notes", n + 1),
+                        Profile::Generic,
+                        &empty_styles,
+                        cx,
+                    )?;
+                    sections.push(Section::text(
+                        format!("slide {} notes", n + 1),
+                        t,
+                        embedded(&r.target, page),
+                    ));
+                }
+            }
+        }
+    }
+
+    // Every remaining XML part (incl. SVG), sorted by name; repeated lines
+    // (template prompts) once.
+    let mut seen_lines: HashSet<String> = HashSet::new();
+    let mut meta = String::new();
+    let mut parts: Vec<(usize, String)> = archive
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| !e.is_dir() && is_xml_name(&e.name))
+        .map(|(i, e)| (i, e.name.clone()))
+        .collect();
+    parts.sort_by(|a, b| a.1.cmp(&b.1));
+    for (i, name) in parts {
+        let lname = name.to_ascii_lowercase();
+        if lname.ends_with(".rels") || done.contains(&lname) {
+            continue;
+        }
+        cx.deadline.check("document:parts")?;
+        if lname.starts_with("docprops/") {
+            let data = archive.read(i, cx)?;
+            let mut h = MetaText::new();
+            xml::walk(&data, &name, true, cx, &mut h)?;
+            meta.push_str(&h.out);
+            continue;
+        }
+        let profile = if lname.contains("slidemaster")
+            || lname.contains("slidelayout")
+            || lname.contains("notesmaster")
+            || lname.contains("handoutmaster")
+        {
+            Profile::Master
+        } else {
+            Profile::Generic
+        };
+        let file = name.rsplit('/').next().unwrap_or(&name).to_string();
+        let location = short(&name);
+        let data = archive.read(i, cx)?;
+        let mut h = OfficeText::new(&name, location, profile, &empty_styles);
+        xml::walk(&data, &name, true, cx, &mut h)?;
+        deleted += h.deleted_chars;
+        let text = dedupe_lines(&h.out, &mut seen_lines);
+        let _ = file;
+        sections.push(Section::text(short(&name), text, embedded(&name, None)));
+    }
+    if deleted > 0 {
+        cx.signal(
+            "doc.tracked_deletions",
+            Severity::Low,
+            format!("{deleted} characters of deleted text kept in tracked changes (extracted)"),
+        );
+    }
+    if !links.is_empty() {
+        let t: String = links.iter().map(|l| format!("{l}\n")).collect();
+        sections.push(Section::text(
+            "external links",
+            t,
+            embedded("relationships", None),
+        ));
+    }
+    if !meta.is_empty() {
+        let mut s = Section::new("metadata");
+        s.push(
+            meta,
+            TextSource::Metadata {
+                container: "ooxml-docprops",
+                field: "docProps".into(),
+            },
+        );
+        sections.push(s);
+    }
+
+    // Images (media folders), OCR'd; mandatory when there is no text.
+    let has_text = sections
+        .iter()
+        .filter(|s| s.title != "metadata")
+        .any(|s| !s.is_empty());
+    let mut media: Vec<usize> = archive
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            let l = e.name.to_ascii_lowercase();
+            !e.is_dir() && (l.contains("/media/") || l.starts_with("media/"))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    media.sort_by(|a, b| archive.entries[*a].name.cmp(&archive.entries[*b].name));
+    let context: String = sections
+        .iter()
+        .flat_map(|s| s.chunks.iter().map(|c| c.text.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    ocr_package_images(archive, &media, !has_text, cx, &mut sections, &context)?;
+
+    Ok(Doc {
+        label: kind.label().to_string(),
+        mime: kind.mime(),
+        units,
+        sections,
+    })
+}

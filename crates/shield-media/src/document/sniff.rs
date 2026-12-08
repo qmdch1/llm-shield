@@ -1,0 +1,638 @@
+//! Format detection for documents. Only the content decides: the declared
+//! MIME type is compared against it ([`check_declared`]), the file name only
+//! produces a signal.
+
+use super::zip::Archive;
+use super::{Ctx, DocumentConfig};
+use crate::{MediaError, MediaKind, Severity};
+
+/// First-level detection result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Detected {
+    /// `%PDF-` at `offset` (0, or within the first 1024 bytes of a file
+    /// that also ends like a PDF).
+    Pdf {
+        offset: usize,
+    },
+    /// A ZIP archive; OOXML / ODF is decided from its contents.
+    Zip,
+    Rtf,
+    Text(TextEncoding),
+    Refused {
+        mime: &'static str,
+        reason: &'static str,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TextEncoding {
+    /// UTF-8; `bom` = starts with EF BB BF.
+    Utf8 {
+        bom: bool,
+    },
+    Utf16Le,
+    Utf16Be,
+}
+
+/// OOXML document kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OoxmlKind {
+    Docx,
+    Xlsx,
+    Pptx,
+}
+
+impl OoxmlKind {
+    pub(crate) fn mime(self) -> &'static str {
+        match self {
+            Self::Docx => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            Self::Xlsx => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            Self::Pptx => {
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            }
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Docx => "DOCX",
+            Self::Xlsx => "XLSX",
+            Self::Pptx => "PPTX",
+        }
+    }
+
+    pub(crate) fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::Docx => &["docx", "dotx"],
+            Self::Xlsx => &["xlsx", "xltx"],
+            Self::Pptx => &["pptx", "ppsx", "potx"],
+        }
+    }
+}
+
+/// OpenDocument kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OdfKind {
+    Text,
+    Spreadsheet,
+    Presentation,
+}
+
+impl OdfKind {
+    pub(crate) fn mime(self) -> &'static str {
+        match self {
+            Self::Text => "application/vnd.oasis.opendocument.text",
+            Self::Spreadsheet => "application/vnd.oasis.opendocument.spreadsheet",
+            Self::Presentation => "application/vnd.oasis.opendocument.presentation",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Text => "ODT",
+            Self::Spreadsheet => "ODS",
+            Self::Presentation => "ODP",
+        }
+    }
+
+    pub(crate) fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::Text => &["odt", "ott"],
+            Self::Spreadsheet => &["ods", "ots"],
+            Self::Presentation => &["odp", "otp"],
+        }
+    }
+}
+
+/// What a ZIP package is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Package {
+    Ooxml(OoxmlKind),
+    Odf(OdfKind),
+}
+
+/// Format family named by a declared MIME type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Family {
+    Pdf,
+    /// Any ZIP-based package (`application/zip` itself or a specific one).
+    Zip,
+    Ooxml(OoxmlKind),
+    Odf(OdfKind),
+    Rtf,
+    Text,
+}
+
+fn starts(b: &[u8], m: &[u8]) -> bool {
+    b.starts_with(m)
+}
+
+/// Detects the format of `b` from its bytes.
+pub(crate) fn detect(b: &[u8]) -> Detected {
+    let refused = |mime, reason| Detected::Refused { mime, reason };
+    // Unambiguous binary signatures first.
+    if starts(b, b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") {
+        return refused(
+            "application/x-ole-storage",
+            "OLE compound files (legacy DOC / XLS / PPT, HWP, password-protected Office documents, MSG) are refused",
+        );
+    }
+    let archives: [(&[u8], &'static str); 9] = [
+        (b"7z\xBC\xAF\x27\x1C", "application/x-7z-compressed"),
+        (b"Rar!\x1A\x07", "application/vnd.rar"),
+        (b"\x1F\x8B", "application/gzip"),
+        (b"BZh", "application/x-bzip2"),
+        (b"\xFD7zXZ\x00", "application/x-xz"),
+        (b"\x28\xB5\x2F\xFD", "application/zstd"),
+        (b"MSCF", "application/vnd.ms-cab-compressed"),
+        (b"LZIP", "application/x-lzip"),
+        (b"!<arch>\n", "application/x-archive"),
+    ];
+    for (m, mime) in archives {
+        if starts(b, m) {
+            return refused(mime, "archives are refused");
+        }
+    }
+    if b.len() > 262 && &b[257..262] == b"ustar" {
+        return refused("application/x-tar", "archives are refused");
+    }
+    let executables: [(&[u8], &'static str); 8] = [
+        (b"\x7FELF", "application/x-elf"),
+        (b"\xCF\xFA\xED\xFE", "application/x-mach-binary"),
+        (b"\xCE\xFA\xED\xFE", "application/x-mach-binary"),
+        (b"\xFE\xED\xFA\xCE", "application/x-mach-binary"),
+        (b"\xFE\xED\xFA\xCF", "application/x-mach-binary"),
+        (b"\xCA\xFE\xBA\xBE", "application/java-vm"),
+        (b"\x00asm", "application/wasm"),
+        (b"dex\n", "application/vnd.android.dex"),
+    ];
+    for (m, mime) in executables {
+        if starts(b, m) {
+            return refused(mime, "executables are refused");
+        }
+    }
+    if starts(b, b"%!PS") || starts(b, b"\xC5\xD0\xD3\xC6") {
+        return refused(
+            "application/postscript",
+            "PostScript / EPS is refused (a program, not a document)",
+        );
+    }
+    if starts(b, b"SQLite format 3\0") {
+        return refused("application/vnd.sqlite3", "databases are refused");
+    }
+    if let Some(t) = crate::sniff::image_type(b) {
+        return refused(
+            t.mime(),
+            "images are inspected as image parts, not as documents",
+        );
+    }
+    if starts(b, b"%PDF-") {
+        return Detected::Pdf { offset: 0 };
+    }
+    if starts(b, b"PK\x03\x04") || starts(b, b"PK\x05\x06") {
+        return Detected::Zip;
+    }
+    if starts(b, b"{\\rtf") {
+        return Detected::Rtf;
+    }
+    // A PDF header after leading junk (viewers accept up to 1024 bytes):
+    // only when the file also ends like a PDF.
+    let head = &b[..b.len().min(1024)];
+    if let Some(off) = crate::sniff::find(head, b"%PDF-") {
+        let tail = &b[b.len().saturating_sub(2048)..];
+        if crate::sniff::find(tail, b"%%EOF").is_some()
+            || crate::sniff::find(tail, b"startxref").is_some()
+        {
+            return Detected::Pdf { offset: off };
+        }
+    }
+    if let Some(enc) = text_encoding(b) {
+        return enc;
+    }
+    if starts(b, b"MZ") {
+        return refused("application/x-msdownload", "executables are refused");
+    }
+    if let Some(other) = crate::sniff::identify_other(b) {
+        return refused(other, "not a supported document format");
+    }
+    refused(
+        "application/octet-stream",
+        "not a supported document format (PDF, OOXML, ODF, RTF, UTF-8 / UTF-16 text)",
+    )
+}
+
+/// `Some(Text)` for valid UTF-8 (optional BOM) or UTF-16 with BOM,
+/// `Some(Refused)` for text with NUL bytes, `None` for binary data.
+fn text_encoding(b: &[u8]) -> Option<Detected> {
+    let nul = Detected::Refused {
+        mime: "text/plain",
+        reason: "text containing NUL characters is refused",
+    };
+    if b.len() >= 2 && (starts(b, b"\xFF\xFE") || starts(b, b"\xFE\xFF")) {
+        let le = b[0] == 0xFF;
+        let body = &b[2..];
+        if !body.len().is_multiple_of(2) {
+            return None;
+        }
+        let units = body.as_chunks::<2>().0.iter().map(|c| {
+            if le {
+                u16::from_le_bytes([c[0], c[1]])
+            } else {
+                u16::from_be_bytes([c[0], c[1]])
+            }
+        });
+        let mut any_nul = false;
+        for r in char::decode_utf16(units) {
+            match r {
+                Ok('\0') => any_nul = true,
+                Ok(_) => {}
+                Err(_) => return None,
+            }
+        }
+        if any_nul {
+            return Some(nul);
+        }
+        return Some(Detected::Text(if le {
+            TextEncoding::Utf16Le
+        } else {
+            TextEncoding::Utf16Be
+        }));
+    }
+    let (bom, body) = match b.strip_prefix(b"\xEF\xBB\xBF") {
+        Some(rest) => (true, rest),
+        None => (false, b),
+    };
+    if std::str::from_utf8(body).is_err() {
+        return None;
+    }
+    if body.contains(&0) {
+        return Some(nul);
+    }
+    Some(Detected::Text(TextEncoding::Utf8 { bom }))
+}
+
+/// Decodes text detected by [`detect`].
+pub(crate) fn decode_text(b: &[u8], enc: TextEncoding) -> String {
+    match enc {
+        TextEncoding::Utf8 { bom } => {
+            let body = if bom { &b[3..] } else { b };
+            String::from_utf8_lossy(body).into_owned()
+        }
+        TextEncoding::Utf16Le | TextEncoding::Utf16Be => {
+            let le = enc == TextEncoding::Utf16Le;
+            let units = b[2..].as_chunks::<2>().0.iter().map(|c| {
+                if le {
+                    u16::from_le_bytes([c[0], c[1]])
+                } else {
+                    u16::from_be_bytes([c[0], c[1]])
+                }
+            });
+            char::decode_utf16(units)
+                .map(|r| r.unwrap_or('\u{FFFD}'))
+                .collect()
+        }
+    }
+}
+
+/// The family a (normalised) declared MIME type names. `None` for types
+/// that do not name a document format we know (they never match).
+fn family(declared: &str) -> Option<Family> {
+    use OdfKind as O;
+    use OoxmlKind as X;
+    Some(match declared {
+        "application/pdf" | "application/x-pdf" | "application/acrobat" => Family::Pdf,
+        "application/zip" | "application/x-zip-compressed" | "application/x-zip" => Family::Zip,
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        | "application/vnd.openxmlformats-officedocument.wordprocessingml.template" => {
+            Family::Ooxml(X::Docx)
+        }
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        | "application/vnd.openxmlformats-officedocument.spreadsheetml.template" => {
+            Family::Ooxml(X::Xlsx)
+        }
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        | "application/vnd.openxmlformats-officedocument.presentationml.slideshow"
+        | "application/vnd.openxmlformats-officedocument.presentationml.template" => {
+            Family::Ooxml(X::Pptx)
+        }
+        "application/vnd.oasis.opendocument.text"
+        | "application/vnd.oasis.opendocument.text-template" => Family::Odf(O::Text),
+        "application/vnd.oasis.opendocument.spreadsheet"
+        | "application/vnd.oasis.opendocument.spreadsheet-template" => Family::Odf(O::Spreadsheet),
+        "application/vnd.oasis.opendocument.presentation"
+        | "application/vnd.oasis.opendocument.presentation-template" => {
+            Family::Odf(O::Presentation)
+        }
+        "application/rtf" | "text/rtf" | "application/x-rtf" | "text/richtext" => Family::Rtf,
+        d if d.starts_with("text/") => Family::Text,
+        "application/json"
+        | "application/ld+json"
+        | "application/x-ndjson"
+        | "application/jsonl"
+        | "application/xml"
+        | "application/xhtml+xml"
+        | "application/javascript"
+        | "application/x-javascript"
+        | "application/ecmascript"
+        | "application/typescript"
+        | "application/x-typescript"
+        | "application/yaml"
+        | "application/x-yaml"
+        | "application/toml"
+        | "application/x-toml"
+        | "application/sql"
+        | "application/x-sh"
+        | "application/x-shellscript"
+        | "application/x-python"
+        | "application/x-httpd-php"
+        | "application/csv"
+        | "application/graphql"
+        | "application/x-tex"
+        | "application/x-latex" => Family::Text,
+        d if d.ends_with("+json") || d.ends_with("+xml") => Family::Text,
+        _ => return None,
+    })
+}
+
+fn compatible(declared: Family, detected: Family) -> bool {
+    match (declared, detected) {
+        (a, b) if a == b => true,
+        // A specific package declared as plain ZIP is truthful.
+        (Family::Zip, Family::Ooxml(_) | Family::Odf(_) | Family::Zip) => true,
+        // At ZIP level (before the package is classified) any package
+        // type may still match.
+        (Family::Ooxml(_) | Family::Odf(_), Family::Zip) => true,
+        // RTF is a text format; content decides how it is parsed.
+        (Family::Text, Family::Rtf) => true,
+        _ => false,
+    }
+}
+
+/// `Err(MimeMismatch)` when the declared type names another format.
+pub(crate) fn check_declared(
+    declared: Option<&str>,
+    cfg: &DocumentConfig,
+    detected: Family,
+    detected_mime: &'static str,
+) -> Result<(), MediaError> {
+    if !cfg.strict_mime {
+        return Ok(());
+    }
+    let Some(d) = declared else {
+        return Ok(());
+    };
+    match family(d) {
+        Some(f) if compatible(f, detected) => Ok(()),
+        _ => Err(MediaError::MimeMismatch {
+            declared: d.chars().take(64).collect(),
+            detected: detected_mime,
+        }),
+    }
+}
+
+/// The error for a refused format: a mismatch when the client claimed a
+/// supported document type, otherwise "unsupported format".
+pub(crate) fn refusal(
+    declared: Option<&str>,
+    cfg: &DocumentConfig,
+    mime: &'static str,
+    reason: &'static str,
+) -> MediaError {
+    // A generic "not a document" result is no evidence of another format.
+    let specific = !matches!(mime, "application/octet-stream" | "text/plain");
+    if cfg.strict_mime && specific {
+        if let Some(d) = declared {
+            if family(d).is_some() && d != mime {
+                return MediaError::MimeMismatch {
+                    declared: d.chars().take(64).collect(),
+                    detected: mime,
+                };
+            }
+        }
+    }
+    MediaError::UnsupportedFormat {
+        kind: MediaKind::Document,
+        detected: Some(mime),
+        reason: reason.into(),
+    }
+}
+
+pub(crate) fn require_enabled(enabled: bool, what: &'static str) -> Result<(), MediaError> {
+    if enabled {
+        Ok(())
+    } else {
+        Err(MediaError::UnsupportedFormat {
+            kind: MediaKind::Document,
+            detected: None,
+            reason: format!("{what} documents are disabled by configuration"),
+        })
+    }
+}
+
+fn unsupported(mime: &'static str, reason: &str) -> MediaError {
+    MediaError::UnsupportedFormat {
+        kind: MediaKind::Document,
+        detected: Some(mime),
+        reason: reason.into(),
+    }
+}
+
+/// Decides what a ZIP package is (OOXML from `[Content_Types].xml` and the
+/// main part's content type, ODF from `mimetype`). Macro-enabled and binary
+/// OOXML, other OPC packages and plain archives are refused.
+pub(crate) fn classify_package(
+    archive: &Archive<'_>,
+    cx: &mut Ctx<'_>,
+) -> Result<Package, MediaError> {
+    if let Some(i) = archive.find("mimetype") {
+        let m = archive.read(i, cx)?;
+        let m = String::from_utf8_lossy(&m).trim().to_ascii_lowercase();
+        return match m.as_str() {
+            "application/vnd.oasis.opendocument.text"
+            | "application/vnd.oasis.opendocument.text-template" => Ok(Package::Odf(OdfKind::Text)),
+            "application/vnd.oasis.opendocument.spreadsheet"
+            | "application/vnd.oasis.opendocument.spreadsheet-template" => {
+                Ok(Package::Odf(OdfKind::Spreadsheet))
+            }
+            "application/vnd.oasis.opendocument.presentation"
+            | "application/vnd.oasis.opendocument.presentation-template" => {
+                Ok(Package::Odf(OdfKind::Presentation))
+            }
+            "application/hwp+zip" => Err(unsupported(
+                "application/hwp+zip",
+                "HWPX documents are not supported",
+            )),
+            "application/epub+zip" => Err(unsupported(
+                "application/epub+zip",
+                "EPUB books are not supported",
+            )),
+            _ => Err(unsupported(
+                "application/zip",
+                "this ZIP-based format is not supported",
+            )),
+        };
+    }
+    let Some(ct) = archive.find("[Content_Types].xml") else {
+        let what = if archive.find("META-INF/MANIFEST.MF").is_some() {
+            "Java archives are refused"
+        } else {
+            "archives are refused"
+        };
+        return Err(unsupported("application/zip", what));
+    };
+    let types = super::ooxml::ContentTypes::parse(&archive.read(ct, cx)?, cx)?;
+    let main = super::ooxml::main_part(archive, cx)?;
+    let main_ct = main
+        .as_deref()
+        .and_then(|p| types.of(p))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let macro_types = [
+        "application/vnd.ms-word.document.macroenabled.main+xml",
+        "application/vnd.ms-word.template.macroenabledtemplate.main+xml",
+        "application/vnd.ms-excel.sheet.macroenabled.main+xml",
+        "application/vnd.ms-excel.template.macroenabled.main+xml",
+        "application/vnd.ms-excel.addin.macroenabled.main+xml",
+        "application/vnd.ms-excel.sheet.binary.macroenabled.main",
+        "application/vnd.ms-powerpoint.presentation.macroenabled.main+xml",
+        "application/vnd.ms-powerpoint.slideshow.macroenabled.main+xml",
+        "application/vnd.ms-powerpoint.template.macroenabled.main+xml",
+        "application/vnd.ms-powerpoint.addin.macroenabled.main+xml",
+    ];
+    if macro_types.contains(&main_ct.as_str()) {
+        cx.signal(
+            "doc.ooxml_macro",
+            Severity::High,
+            "macro-enabled Office document",
+        );
+        return Err(unsupported(
+            "application/vnd.ms-office.macroenabled",
+            "macro-enabled Office documents (DOCM, XLSM, XLSB, PPTM, add-ins) are refused",
+        ));
+    }
+    let kind = match main_ct.as_str() {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+        | "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml" => {
+            OoxmlKind::Docx
+        }
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"
+        | "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml" => {
+            OoxmlKind::Xlsx
+        }
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"
+        | "application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml"
+        | "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml" => {
+            OoxmlKind::Pptx
+        }
+        _ => {
+            return Err(unsupported(
+                "application/vnd.openxmlformats-package",
+                "this Office Open XML package type is not supported (DOCX, XLSX, PPTX only)",
+            ))
+        }
+    };
+    Ok(Package::Ooxml(kind))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detection() {
+        assert_eq!(detect(b"%PDF-1.7\n"), Detected::Pdf { offset: 0 });
+        assert!(matches!(detect(b"PK\x03\x04rest"), Detected::Zip));
+        assert!(matches!(detect(b"{\\rtf1\\ansi hi}"), Detected::Rtf));
+        assert!(matches!(
+            detect("안녕 hello".as_bytes()),
+            Detected::Text(TextEncoding::Utf8 { bom: false })
+        ));
+        assert!(matches!(
+            detect(b"\xFF\xFEh\0i\0"),
+            Detected::Text(TextEncoding::Utf16Le)
+        ));
+        assert!(matches!(
+            detect(b"abc\0def"),
+            Detected::Refused {
+                mime: "text/plain",
+                ..
+            }
+        ));
+        assert!(matches!(
+            detect(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1...."),
+            Detected::Refused {
+                mime: "application/x-ole-storage",
+                ..
+            }
+        ));
+        assert!(matches!(
+            detect(b"%!PS-Adobe-3.0 EPSF-3.0\n"),
+            Detected::Refused {
+                mime: "application/postscript",
+                ..
+            }
+        ));
+        assert!(matches!(
+            detect(b"\xC5\xD0\xD3\xC6\x1e\0\0\0"),
+            Detected::Refused {
+                mime: "application/postscript",
+                ..
+            }
+        ));
+        assert!(matches!(
+            detect(b"MZ\x90\0\x03\0\0\0\x04\0\0\0\xff\xff"),
+            Detected::Refused {
+                mime: "application/x-msdownload",
+                ..
+            }
+        ));
+        // Junk before the header, PDF trailer at the end.
+        let mut poly = b"<html><script>x</script>".to_vec();
+        poly.extend_from_slice(b"%PDF-1.4\n1 0 obj<<>>endobj\nstartxref\n0\n%%EOF\n");
+        assert_eq!(detect(&poly), Detected::Pdf { offset: 24 });
+        // "%PDF-" mentioned in a text file is text.
+        assert!(matches!(
+            detect(b"notes about %PDF- headers"),
+            Detected::Text(_)
+        ));
+    }
+
+    #[test]
+    fn declared_types() {
+        let cfg = DocumentConfig::default();
+        assert!(check_declared(
+            Some("application/pdf"),
+            &cfg,
+            Family::Pdf,
+            "application/pdf"
+        )
+        .is_ok());
+        assert!(check_declared(None, &cfg, Family::Pdf, "application/pdf").is_ok());
+        assert!(check_declared(Some("text/plain"), &cfg, Family::Pdf, "application/pdf").is_err());
+        assert!(check_declared(Some("text/markdown"), &cfg, Family::Text, "text/plain").is_ok());
+        assert!(check_declared(Some("application/json"), &cfg, Family::Text, "text/plain").is_ok());
+        assert!(check_declared(Some("image/png"), &cfg, Family::Text, "text/plain").is_err());
+        assert!(check_declared(
+            Some("application/zip"),
+            &cfg,
+            Family::Ooxml(OoxmlKind::Docx),
+            "x"
+        )
+        .is_ok());
+        assert!(check_declared(
+            Some(OoxmlKind::Xlsx.mime()),
+            &cfg,
+            Family::Ooxml(OoxmlKind::Docx),
+            "x"
+        )
+        .is_err());
+        assert!(matches!(
+            refusal(Some("application/pdf"), &cfg, "application/postscript", "r"),
+            MediaError::MimeMismatch { .. }
+        ));
+        assert!(matches!(
+            refusal(None, &cfg, "application/postscript", "r"),
+            MediaError::UnsupportedFormat { .. }
+        ));
+    }
+}
