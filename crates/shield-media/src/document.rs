@@ -134,9 +134,12 @@
 //!
 //! # Known limitations
 //!
-//! * JPX (JPEG 2000), JBIG2 and CCITT images are not decoded: a page that
-//!   consists only of such an image is refused; on pages with text they
-//!   are skipped (`doc.image_not_inspected`).
+//! * JPX (JPEG 2000), JBIG2 and CCITT G3 / G4 images are decoded by the
+//!   pure-Rust hayro decoders (cancelled at the deadline, JBIG2 memory
+//!   limited, JPEG 2000 over 16 MP decoded at a reduced resolution level);
+//!   corrupt or over-limit codec data on an image-only page refuses the
+//!   document, on pages with text the image is skipped
+//!   (`doc.image_not_inspected`).
 //! * CID fonts without a ToUnicode CMap are decoded for Identity-H/V over
 //!   Adobe-Korea1 / Japan1 / GB1 / CNS1 (built-in tables from Adobe's
 //!   cmap-resources, 97 KB), the `Uni*` (UCS-2 / UTF-16 / UTF-8)

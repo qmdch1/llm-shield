@@ -1,10 +1,12 @@
 //! PDF images to encoded bytes for the OCR pipeline: DCT (JPEG) streams
 //! are passed through, raw / Flate / LZW / RunLength samples (gray, RGB,
 //! CMYK, Indexed, Separation / DeviceN, ICC, image masks; 1-16 bits) are
-//! converted to PNG. JPX, JBIG2 and CCITT are not decoded.
+//! converted to PNG, and so are JPX (JPEG 2000), JBIG2 and CCITT G3 / G4
+//! images after decoding ([`super::codecs`]).
 
 use image::ImageEncoder;
 
+use super::codecs;
 use super::content::ImgSrc;
 use super::filters::{self, Decoded};
 use super::lexer::{Dict, Obj};
@@ -216,9 +218,11 @@ pub(crate) fn prepare(
     icfg: &ImageConfig,
     min_side: u32,
 ) -> Prepared {
+    let mut filters_used: Vec<(Vec<u8>, Option<Dict>)> = Vec::new();
     let (dict, content) = match src {
         ImgSrc::Obj(i) => {
             let d = store.entries[*i].dict().cloned().unwrap_or_default();
+            filters_used = store.filter_list(&d);
             let c = match store.stream(*i, cx) {
                 Ok(c) => c,
                 Err(StreamError::TooLarge) => return Prepared::TooLarge(cx.cfg.max_stream_bytes),
@@ -229,6 +233,7 @@ pub(crate) fn prepare(
         ImgSrc::Inline(d, raw) => {
             let d = expand(d);
             let filters = store.filter_list(&d);
+            filters_used.clone_from(&filters);
             let mut partial = false;
             let limit = usize::try_from(cx.stream_budget()).unwrap_or(usize::MAX);
             let c = match filters::decode(raw, &filters, limit, &mut partial) {
@@ -256,6 +261,10 @@ pub(crate) fn prepare(
     {
         return Prepared::TooLarge(w * h);
     }
+    let deadline = cx.deadline.instant();
+    let parms = filters_used.last().and_then(|(_, p)| p.clone());
+    // JBIG2 / CCITT: decoded to 1-bit samples, then converted like raw data.
+    let mut one_bit = false;
     let data = match content {
         Content::Image { codec: "DCT", data } => {
             return if data.starts_with(b"\xFF\xD8") {
@@ -264,14 +273,73 @@ pub(crate) fn prepare(
                 Prepared::Unsupported("corrupt DCT image".into())
             };
         }
+        Content::Image { codec: "JPX", data } => {
+            let limits = (
+                icfg.limits.max_width,
+                icfg.limits.max_height,
+                icfg.limits.max_pixels,
+            );
+            return match codecs::jpx(&data, limits, deadline) {
+                Ok(px) => {
+                    cx.charge(px.data.len() as u64).ok();
+                    match png(&px.data, px.width, px.height, px.channels == 1) {
+                        Some(b) => Prepared::Bytes(b),
+                        None => Prepared::Unsupported("PNG encoding failed".into()),
+                    }
+                }
+                Err(e) if e.contains("over the image limits") => Prepared::TooLarge(w * h),
+                Err(e) => Prepared::Unsupported(e),
+            };
+        }
+        Content::Image {
+            codec: "JBIG2",
+            data,
+        } => {
+            let globals = parms
+                .as_ref()
+                .and_then(|p| p.get(b"JBIG2Globals"))
+                .and_then(|o| store.ref_index(o))
+                .and_then(|gi| match store.stream(gi, cx) {
+                    Ok(Content::Data(g)) => Some(g),
+                    _ => None,
+                });
+            let mem =
+                usize::try_from(icfg.limits.max_alloc_bytes.min(256 << 20)).unwrap_or(1 << 28);
+            match codecs::jbig2(
+                &data,
+                globals.as_deref().map(Vec::as_slice),
+                (w as u32, h as u32),
+                mem,
+                deadline,
+            ) {
+                Ok(rows) => {
+                    one_bit = true;
+                    std::rc::Rc::new(rows)
+                }
+                Err(e) => return Prepared::Unsupported(e),
+            }
+        }
+        Content::Image {
+            codec: "CCITTFax",
+            data,
+        } => match codecs::ccitt(&data, parms.as_ref(), (w as u32, h as u32), deadline) {
+            Ok(rows) => {
+                one_bit = true;
+                std::rc::Rc::new(rows)
+            }
+            Err(e) => return Prepared::Unsupported(e),
+        },
         Content::Image { codec, .. } => {
             return Prepared::Unsupported(format!("{codec} images are not decoded"))
         }
         Content::Data(d) => d,
     };
+    if cx.deadline.check("pdf:image").is_err() {
+        return Prepared::Unsupported("deadline".into());
+    }
     let (w, h) = (w as usize, h as usize);
     let mask = matches!(store.get_in(&dict, b"ImageMask"), Obj::Bool(true));
-    let bpc = if mask {
+    let bpc = if mask || one_bit {
         1
     } else {
         store
@@ -287,8 +355,10 @@ pub(crate) fn prepare(
         Space::Gray
     } else {
         match dict.get(b"ColorSpace").and_then(|o| space(store, o, cx, 0)) {
-            Some(s) => s,
-            None => return Prepared::Unsupported("colour space".into()),
+            Some(s) if !one_bit || s.comps() == 1 => s,
+            // JBIG2 / CCITT are 1-component (DeviceGray when unspecified).
+            _ if one_bit => Space::Gray,
+            _ => return Prepared::Unsupported("colour space".into()),
         }
     };
     let n = sp.comps();

@@ -13,6 +13,7 @@
 //! * Images on pages are OCR'd (scanned pages first, mandatory).
 
 mod cid;
+mod codecs;
 mod content;
 mod filters;
 mod font;

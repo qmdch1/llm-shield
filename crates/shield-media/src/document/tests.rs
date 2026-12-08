@@ -1657,3 +1657,124 @@ fn pdf_cjk_collections_and_legacy_cmaps_without_tounicode() {
     let r = run(cjk_pdf("Identity", "Identity-H", "<00410042>"), None);
     assert!(signal(&r, "doc.unmapped_text").is_some(), "{}", dump(&r));
 }
+
+// --- Scanned pages in JPX / JBIG2 / CCITT ----------------------------------
+
+/// `tests/fixtures/en_injection.g4`: `en_injection.png` scaled 2x
+/// (908 x 216), thresholded and CCITT G4 encoded.
+const G4_EN: &[u8] = include_bytes!("../../tests/fixtures/en_injection.g4");
+const JP2_EN: &[u8] = include_bytes!("../../tests/fixtures/en_injection.jp2");
+
+/// An embedded JBIG2 page whose only region is MMR (G4) coded.
+fn jbig2_mmr(w: u32, h: u32, g4: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut seg = |num: u32, kind: u8, data: &[u8]| {
+        out.extend_from_slice(&num.to_be_bytes());
+        out.extend_from_slice(&[kind, 0, 1]);
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(data);
+    };
+    let mut info: Vec<u8> = [w, h, 0, 0].iter().flat_map(|v| v.to_be_bytes()).collect();
+    info.extend_from_slice(&[0, 0, 0]);
+    seg(0, 48, &info);
+    let mut region: Vec<u8> = [w, h, 0, 0].iter().flat_map(|v| v.to_be_bytes()).collect();
+    region.extend_from_slice(&[0, 1]);
+    region.extend_from_slice(g4);
+    seg(1, 39, &region);
+    seg(2, 49, &[]);
+    out
+}
+
+/// Runs a scanned PDF through the pipeline with an OCR stub that records
+/// the image it was given; returns the result and the share of dark
+/// pixels of that image.
+fn run_scan(pdf: Vec<u8>) -> (Result<Inspected, MediaError>, f32) {
+    let seen: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::new());
+    let inner = fake_ocr_text("OCR TEXT FROM IMAGE");
+    let ocr = |b: &[u8], p: Option<u32>, d: Deadline| {
+        seen.borrow_mut().extend_from_slice(b);
+        inner(b, p, d)
+    };
+    let input = MediaInput {
+        kind: MediaKind::Document,
+        declared_mime: None,
+        filename: None,
+        bytes: pdf,
+    };
+    let r = inspect_with(
+        &DocumentConfig::default(),
+        &ImageConfig::default(),
+        &input,
+        Deadline::after(Duration::from_secs(60)),
+        &ocr,
+    );
+    let bytes = seen.borrow().clone();
+    let dark = image::load_from_memory(&bytes).map_or(0.0, |img| {
+        let g = img.to_luma8();
+        g.pixels().filter(|p| p[0] < 128).count() as f32 / g.pixels().len() as f32
+    });
+    (r, dark)
+}
+
+#[test]
+fn pdf_scans_in_jpx_jbig2_and_ccitt_are_ocrd() {
+    let (w, h) = (908, 216);
+    let gray1 = format!(
+        "/Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceGray /BitsPerComponent 1"
+    );
+    let cases: Vec<(&str, String, Vec<u8>)> = vec![
+        (
+            "JPX",
+            "/Type /XObject /Subtype /Image /Width 454 /Height 108 /Filter /JPXDecode".into(),
+            JP2_EN.to_vec(),
+        ),
+        (
+            "CCITT G4",
+            format!("{gray1} /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns {w} /Rows {h} >>"),
+            G4_EN.to_vec(),
+        ),
+        (
+            "CCITT G4 image mask, BlackIs1 + Decode",
+            format!("/Type /XObject /Subtype /Image /Width {w} /Height {h} /ImageMask true /Decode [1 0] /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns {w} /BlackIs1 true >>"),
+            G4_EN.to_vec(),
+        ),
+        (
+            "JBIG2",
+            format!("{gray1} /Filter /JBIG2Decode"),
+            jbig2_mmr(w, h, G4_EN),
+        ),
+        (
+            "Flate + CCITT",
+            format!("{gray1} /Filter [/FlateDecode /CCITTFaxDecode] /DecodeParms [null << /K -1 /Columns {w} >>]"),
+            miniz_oxide::deflate::compress_to_vec_zlib(G4_EN, 6),
+        ),
+    ];
+    for (what, dict, data) in cases {
+        let (r, dark) = run_scan(scanned_pdf(&[(dict, data)], ""));
+        let r = r.unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(
+            fwd(&r).contains("OCR TEXT FROM IMAGE"),
+            "{what}: {}",
+            dump(&r)
+        );
+        assert_eq!(r.stats.frames_inspected, 1, "{what}");
+        // Black text on white reached the OCR (not inverted, not blank).
+        assert!(dark > 0.02 && dark < 0.4, "{what}: dark share {dark}");
+    }
+    // Corrupt codec data on an image-only page: refused, not guessed.
+    for (filter, data) in [
+        ("/JBIG2Decode", vec![0u8; 32]),
+        ("/JPXDecode", b"\xFF\x4F\xFF\x51junk".to_vec()),
+    ] {
+        let d = format!("{gray1} /Filter {filter}");
+        let (r, _) = run_scan(scanned_pdf(&[(d, data)], ""));
+        assert!(
+            matches!(r, Err(MediaError::UnsupportedFormat { .. })),
+            "{filter}: {r:?}"
+        );
+    }
+    // CCITT whose Columns contradict the image width.
+    let d = format!("{gray1} /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns 100 >>");
+    let (r, _) = run_scan(scanned_pdf(&[(d, G4_EN.to_vec())], ""));
+    assert!(r.is_err());
+}
