@@ -125,6 +125,9 @@ impl InspectConfig {
                 o.det_max_tile
             ));
         }
+        if !(1..=64).contains(&o.threads) {
+            errs.push(format!("ocr.threads must be 1..=64 (got {})", o.threads));
+        }
         if o.max_lines_per_pass == 0 {
             errs.push("ocr.max_lines_per_pass must be > 0".into());
         }
@@ -323,6 +326,15 @@ pub struct OcrConfig {
     /// image has at most this many pixels. Default 4 194 304 (2048 x 2048),
     /// i.e. normalised images up to 1024 x 1024.
     pub small_text_max_pixels: u64,
+    /// Most threads one image inspection uses for OCR (the detector runs of
+    /// all passes, then the recogniser runs of each pass, in parallel).
+    /// The threads beyond the first come from a process-wide budget of a
+    /// quarter of the CPUs (at least 1) shared by all inspections, so under
+    /// load inspections fall back to one thread each instead of
+    /// oversubscribing the CPUs; each running detector tile needs up to
+    /// ~180 bytes per pixel (~190 MB for a 1024 x 1024 tile). Results do
+    /// not depend on it. 1 = sequential. Default 4.
+    pub threads: usize,
 }
 
 impl Default for OcrConfig {
@@ -338,6 +350,7 @@ impl Default for OcrConfig {
             det_unclip_ratio: 1.6,
             det_max_tile: 1024,
             small_text_max_pixels: 2048 * 2048,
+            threads: 4,
         }
     }
 }

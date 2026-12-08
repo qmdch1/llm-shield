@@ -368,6 +368,36 @@ fn concurrent_inspections() {
     }
 }
 
+/// Parallel OCR (`ocr.threads`) gives exactly the sequential result.
+#[test]
+fn results_do_not_depend_on_threads() {
+    let Some(dir) = models_dir() else { return };
+    let mut cfg = config(&dir);
+    cfg.ocr.threads = 1;
+    let one = MediaInspector::new(&cfg).unwrap();
+    cfg.ocr.threads = 6;
+    let many = MediaInspector::new(&cfg).unwrap();
+    let mut photo = photo_like(900, 500);
+    let text = white(&fixture("en_injection.png"), [240, 240, 240], 30);
+    image::imageops::overlay(&mut photo, &text, 20, 300);
+    let ko = white(&fixture("ko_injection.png"), [0, 0, 0], 8);
+    image::imageops::overlay(&mut photo, &ko, 400, 40);
+    let bytes = png_rgb(&photo);
+    let a = run(&one, bytes.clone(), None);
+    let b = run(&many, bytes, None);
+    assert!(!a.extracted_text.is_empty());
+    assert_eq!(a.extracted_text, b.extracted_text);
+    assert_eq!(a.signals, b.signals);
+    let boxes = |r: &Inspected| {
+        r.stats
+            .passes
+            .iter()
+            .map(|p| (p.pass, p.boxes, p.recognized, p.lines))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(boxes(&a), boxes(&b));
+}
+
 /// Character accuracy (1 - CER, after folding I/l/1 and O/0) per fixture
 /// variant; printed with `--nocapture`. Thresholds are deliberately below
 /// the measured values (see the individual tests for the security checks).

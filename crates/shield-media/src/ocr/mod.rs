@@ -15,10 +15,13 @@
 //! sizes. Running a symbolic plan is about 2.5x slower than a plan
 //! optimised for a concrete size, so concrete plans are compiled on demand
 //! (det: per padded image size; rec: per width bucket) and kept in small
-//! LRU caches. The engine is `Send + Sync`; plans run with `&self`.
+//! LRU caches. The engine is `Send + Sync`; plans run with `&self`, so the
+//! detector tiles of all passes and the recogniser runs of a pass run in
+//! parallel ([`pool`], `ocr.threads`).
 
 pub(crate) mod det;
 pub(crate) mod passes;
+pub(crate) mod pool;
 pub(crate) mod rec;
 
 use std::collections::HashMap;
@@ -219,6 +222,31 @@ fn load_model(
     build().map_err(tract_err(what))
 }
 
+/// Detector coverage of one image ([`OcrEngine::det_layout`]).
+#[derive(Debug, Clone)]
+pub(crate) struct DetLayout {
+    pub w: usize,
+    pub h: usize,
+    /// Padded size (multiples of 32); the probability map is `pw` x `ph`.
+    pub pw: usize,
+    pub ph: usize,
+    pub tiles: Vec<DetTile>,
+}
+
+/// One detector tile: origin and size in the padded image, and the part
+/// of it that is kept (`x0..x1`, `y0..y1`, between the seams).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DetTile {
+    pub ox: usize,
+    pub oy: usize,
+    pub tw: usize,
+    pub th: usize,
+    pub x0: usize,
+    pub x1: usize,
+    pub y0: usize,
+    pub y1: usize,
+}
+
 /// Recognised line.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Recognized {
@@ -308,24 +336,18 @@ impl OcrEngine {
         Ok(())
     }
 
-    /// Text boxes in `img` (coordinates of `img`).
-    pub fn detect(
-        &self,
-        img: &OcrImage<'_>,
-        deadline: Deadline,
-    ) -> Result<Vec<TextBox>, MediaError> {
-        deadline.check("ocr:det")?;
-        let (w, h) = (img.w as usize, img.h as usize);
-        // Pad (edge replicate) to a multiple of 32, at least 64.
+    /// How the detector covers a `w` x `h` image: the image is padded
+    /// (edge replicate) to a multiple of 32 (at least 64) and cut into
+    /// overlapping tiles of at most `ocr.det_max_tile` pixels per side.
+    pub fn det_layout(&self, w: u32, h: u32) -> DetLayout {
+        let (w, h) = (w as usize, h as usize);
         let pw = w.div_ceil(32).max(2) * 32;
         let ph = h.div_ceil(32).max(2) * 32;
-        let mut prob = vec![0f32; ph * pw];
         let xs = tiles(pw, self.det_tile);
         let ys = tiles(ph, self.det_tile);
+        let mut out = Vec::with_capacity(xs.len() * ys.len());
         for (yi, &(oy, th)) in ys.iter().enumerate() {
             for (xi, &(ox, tw)) in xs.iter().enumerate() {
-                deadline.check("ocr:det")?;
-                let tile = self.detect_tile(img, ox, oy, tw, th)?;
                 // Keep each tile's centre: seams fall in the middle of the
                 // overlaps, where both tiles have context.
                 let x0 = if xi == 0 {
@@ -348,14 +370,51 @@ impl OcrEngine {
                 } else {
                     seam((oy, th), ys[yi + 1])
                 };
-                for y in y0..y1 {
-                    let src = (y - oy) * tw;
-                    prob[y * pw + x0..y * pw + x1]
-                        .copy_from_slice(&tile[src + x0 - ox..src + x1 - ox]);
-                }
+                out.push(DetTile {
+                    ox,
+                    oy,
+                    tw,
+                    th,
+                    x0,
+                    x1,
+                    y0,
+                    y1,
+                });
             }
         }
-        Ok(det::boxes_from_prob(&prob, pw, w, h, &self.params))
+        DetLayout {
+            w,
+            h,
+            pw,
+            tiles: out,
+            ph,
+        }
+    }
+
+    /// Text boxes from the stitched probability map of `layout`
+    /// (coordinates of the image).
+    pub fn boxes(&self, layout: &DetLayout, prob: &[f32]) -> Vec<TextBox> {
+        det::boxes_from_prob(prob, layout.pw, layout.w, layout.h, &self.params)
+    }
+
+    /// Runs the detector on tile `t` of `img` and copies the kept part of
+    /// the probabilities into `prob` (the stitched map, `layout.pw` wide).
+    pub fn detect_tile_into(
+        &self,
+        img: &OcrImage<'_>,
+        layout: &DetLayout,
+        t: &DetTile,
+        prob: &Mutex<Vec<f32>>,
+    ) -> Result<(), MediaError> {
+        let tile = self.detect_tile(img, t.ox, t.oy, t.tw, t.th)?;
+        let pw = layout.pw;
+        let mut prob = prob.lock().unwrap_or_else(|p| p.into_inner());
+        for y in t.y0..t.y1 {
+            let src = (y - t.oy) * t.tw;
+            prob[y * pw + t.x0..y * pw + t.x1]
+                .copy_from_slice(&tile[src + t.x0 - t.ox..src + t.x1 - t.ox]);
+        }
+        Ok(())
     }
 
     /// Detector probabilities for the `tw` x `th` tile at (`ox`, `oy`) of
