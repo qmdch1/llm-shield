@@ -108,6 +108,30 @@ debug = "line-tables-only"
 # line tables above).
 debug = false
 
+# OCR inference (shield-media) is unusably slow without optimisation: a
+# single text-detector run takes seconds at opt-level 0. Optimise the
+# numeric dependencies in dev/test builds too (compiled once, cached).
+[profile.dev.package.tract-linalg]
+opt-level = 3
+
+[profile.dev.package.tract-core]
+opt-level = 3
+
+[profile.dev.package.tract-data]
+opt-level = 3
+
+[profile.dev.package.ndarray]
+opt-level = 3
+
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+
+[profile.dev.package.png]
+opt-level = 3
+
+[profile.dev.package.fdeflate]
+opt-level = 3
+
 [profile.release]
 opt-level = 3
 # thin vs fat measured with shield-bench (chat/stream/attack, c=16, 12s x2):
