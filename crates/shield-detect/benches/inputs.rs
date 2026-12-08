@@ -1,5 +1,5 @@
 //! Deterministic, representative inbound texts shared by the `inbound`
-//! bench and the detection snapshot test (`tests/snapshot.rs`).
+//! bench and the detection snapshot test (`tests/it/snapshot.rs`).
 #![allow(dead_code)]
 
 /// A named input text.

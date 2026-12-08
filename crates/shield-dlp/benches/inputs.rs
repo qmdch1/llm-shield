@@ -1,5 +1,5 @@
 //! Deterministic model responses shared by the `inspector` bench and the
-//! DLP snapshot test (`tests/snapshot.rs`).
+//! DLP snapshot test (`tests/it/snapshot.rs`).
 #![allow(dead_code)]
 
 use std::path::PathBuf;
