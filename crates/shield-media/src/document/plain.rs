@@ -1,6 +1,9 @@
 //! Plain-text formats: text, Markdown, CSV / TSV, JSON, XML, HTML, YAML,
-//! source code. Valid UTF-8 (optional BOM) or UTF-16 with BOM only; NUL is
-//! refused by the sniffer.
+//! source code. UTF-8 (optional BOM), UTF-16 with BOM, 7-bit ISO-2022-JP
+//! and legacy encodings ([`super::encoding`]: EUC-KR / CP949, Shift_JIS,
+//! GBK, Big5, windows-125x, ...; decoded to UTF-8, the header names the
+//! source encoding, `doc.text_encoding` records how it was determined);
+//! NUL is refused by the sniffer.
 //!
 //! The text is forwarded verbatim (after the header line): what the model
 //! reads is exactly the inspected text. Markup and escapes can hide words
@@ -13,10 +16,11 @@
 //! the source — hidden parts included — is what the model gets, and hidden
 //! elements are routine in web pages.
 
+use super::encoding;
 use super::sniff::{decode_text, TextEncoding};
 use super::xml::{self, AllText};
 use super::{Ctx, Doc, Section};
-use crate::{MediaError, TextSource};
+use crate::{MediaError, Severity, TextSource};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -90,9 +94,37 @@ pub(crate) fn extract(
     bytes: &[u8],
     enc: TextEncoding,
     declared: Option<&str>,
+    declared_raw: Option<&str>,
     filename: Option<&str>,
 ) -> Result<Doc, MediaError> {
-    let text = decode_text(bytes, enc);
+    let mut source_encoding = None;
+    let text = if enc == TextEncoding::Legacy {
+        let d = encoding::decode(bytes, declared_raw)?;
+        let severity = match d.how {
+            encoding::How::DamagedUtf8(n) => {
+                cx.unmapped += n;
+                Severity::Low
+            }
+            _ => Severity::Info,
+        };
+        cx.signal("doc.text_encoding", severity, d.describe());
+        source_encoding = Some(d.encoding.name());
+        d.text
+    } else {
+        let t = decode_text(bytes, enc);
+        match encoding::iso_2022_jp(&t) {
+            Some(j) => {
+                cx.signal(
+                    "doc.text_encoding",
+                    Severity::Info,
+                    "ISO-2022-JP (escape sequences in the content)",
+                );
+                source_encoding = Some("ISO-2022-JP");
+                j
+            }
+            None => t,
+        }
+    };
     let kind = sniff_kind(&text);
     if kind == Kind::Html && !cx.cfg.formats.html {
         return Err(MediaError::UnsupportedFormat {
@@ -101,7 +133,10 @@ pub(crate) fn extract(
             reason: "HTML documents are disabled by configuration".into(),
         });
     }
-    let label = label(declared, filename, kind);
+    let mut label = label(declared, filename, kind);
+    if let Some(e) = source_encoding.filter(|e| *e != "UTF-8") {
+        label.push_str(&format!(", {e}"));
+    }
     let mut sections = vec![Section::text(
         "content",
         text.clone(),

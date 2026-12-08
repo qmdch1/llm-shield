@@ -1,6 +1,8 @@
-The file adobe-korea1-ucs.bin in this directory is derived from
-Adobe-Korea1-2/CMap/UniKS-UTF16-H of https://github.com/adobe-type-tools/cmap-resources
-(inverted to CID -> Unicode by gen_korea1.py). It is distributed under the
+The files adobe-korea1.bin, adobe-japan1.bin, adobe-gb1.bin and
+adobe-cns1.bin in this directory are derived from Adobe-Korea1-2/CMap/UniKS-UTF16-H,
+Adobe-Japan1-7/CMap/UniJIS-UTF16-H, Adobe-GB1-6/CMap/UniGB-UTF16-H and
+Adobe-CNS1-7/CMap/UniCNS-UTF16-H of https://github.com/adobe-type-tools/cmap-resources
+(inverted to CID -> Unicode by gen_cid.py). They are distributed under the
 following license:
 
 Copyright 1990-2023 Adobe. All rights reserved.

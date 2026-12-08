@@ -7,6 +7,7 @@
 
 mod common;
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::docs::*;
@@ -102,6 +103,73 @@ fn docx_embedded_image_is_ocrd() {
     let acc = accuracy(forward(&r), EN);
     assert!(acc >= 0.9, "accuracy {acc}\n{}", forward(&r));
     assert!(forward(&r).contains("See the picture below."));
+}
+
+/// An embedded JBIG2 page whose only region is MMR (G4) coded.
+fn jbig2_mmr(w: u32, h: u32, g4: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut seg = |num: u32, kind: u8, data: &[u8]| {
+        out.extend_from_slice(&num.to_be_bytes());
+        out.extend_from_slice(&[kind, 0, 1]);
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(data);
+    };
+    let mut info: Vec<u8> = [w, h, 0, 0].iter().flat_map(|v| v.to_be_bytes()).collect();
+    info.extend_from_slice(&[0, 0, 0]);
+    seg(0, 48, &info);
+    let mut region: Vec<u8> = [w, h, 0, 0].iter().flat_map(|v| v.to_be_bytes()).collect();
+    region.extend_from_slice(&[0, 1]);
+    region.extend_from_slice(g4);
+    seg(1, 39, &region);
+    seg(2, 49, &[]);
+    out
+}
+
+/// Scanned pages in the codecs of real scanners / archives: JPEG 2000,
+/// CCITT G4 (fax / TIFF scans) and JBIG2 (`*.g4` fixtures: the `.png`
+/// fixtures scaled 2x, thresholded and G4 encoded).
+#[test]
+fn scans_in_jpx_ccitt_and_jbig2_are_ocrd() {
+    let Some(insp) = inspector() else { return };
+    let read = |n: &str| {
+        std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(n),
+        )
+        .expect("fixture")
+    };
+    let image = |w: u32, h: u32, rest: &str| {
+        format!("/Type /XObject /Subtype /Image /Width {w} /Height {h} {rest}")
+    };
+    let cases = [
+        (
+            "JPX",
+            image(454, 108, "/Filter /JPXDecode"),
+            read("en_injection.jp2"),
+            EN,
+        ),
+        (
+            "CCITT",
+            image(908, 216, "/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns 908 >>"),
+            read("en_injection.g4"),
+            EN,
+        ),
+        (
+            "JBIG2 (Korean)",
+            image(762, 228, "/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode"),
+            jbig2_mmr(762, 228, &read("ko_injection.g4")),
+            KO,
+        ),
+    ];
+    for (what, dict, data, want) in cases {
+        let pdf = scanned_pdf(&[(dict, data)], "");
+        let r = inspect(&insp, &doc(pdf, Some("application/pdf"), None))
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        let acc = accuracy(forward(&r), want);
+        assert!(acc >= 0.85, "{what}: accuracy {acc}\n{}", forward(&r));
+        assert_eq!(r.stats.frames_inspected, 1, "{what}");
+    }
 }
 
 #[test]

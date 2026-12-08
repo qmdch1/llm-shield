@@ -17,6 +17,8 @@ pub(crate) enum Detected {
     /// A ZIP archive; OOXML / ODF is decided from its contents.
     Zip,
     Rtf,
+    /// An OLE compound file; the kind is decided from its streams.
+    Ole,
     Text(TextEncoding),
     Refused {
         mime: &'static str,
@@ -32,6 +34,8 @@ pub(crate) enum TextEncoding {
     },
     Utf16Le,
     Utf16Be,
+    /// Not Unicode: a legacy encoding decided by [`super::encoding`].
+    Legacy,
 }
 
 /// OOXML document kinds.
@@ -104,11 +108,57 @@ impl OdfKind {
     }
 }
 
+/// Legacy binary (OLE compound file) document kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OleKind {
+    /// Hancom HWP 5.
+    Hwp,
+    /// Word 97-2003.
+    Doc,
+    /// Excel 97-2003 (BIFF8).
+    Xls,
+    /// PowerPoint 97-2003.
+    Ppt,
+}
+
+impl OleKind {
+    pub(crate) fn mime(self) -> &'static str {
+        match self {
+            Self::Hwp => "application/x-hwp",
+            Self::Doc => "application/msword",
+            Self::Xls => "application/vnd.ms-excel",
+            Self::Ppt => "application/vnd.ms-powerpoint",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Hwp => "HWP",
+            Self::Doc => "DOC",
+            Self::Xls => "XLS",
+            Self::Ppt => "PPT",
+        }
+    }
+
+    pub(crate) fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::Hwp => &["hwp", "hwt"],
+            Self::Doc => &["doc", "dot"],
+            Self::Xls => &["xls", "xlt"],
+            Self::Ppt => &["ppt", "pps", "pot"],
+        }
+    }
+}
+
+/// HWPX (OWPML, KS X 6101) package MIME type.
+pub(crate) const HWPX_MIME: &str = "application/hwp+zip";
+
 /// What a ZIP package is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Package {
     Ooxml(OoxmlKind),
     Odf(OdfKind),
+    Hwpx,
 }
 
 /// Format family named by a declared MIME type.
@@ -119,6 +169,11 @@ pub(crate) enum Family {
     Zip,
     Ooxml(OoxmlKind),
     Odf(OdfKind),
+    Hwpx,
+    /// Any OLE compound file (`application/x-ole-storage`), or a detected
+    /// one before its kind is known.
+    OleAny,
+    Ole(OleKind),
     Rtf,
     Text,
 }
@@ -132,9 +187,18 @@ pub(crate) fn detect(b: &[u8]) -> Detected {
     let refused = |mime, reason| Detected::Refused { mime, reason };
     // Unambiguous binary signatures first.
     if starts(b, b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") {
+        return Detected::Ole;
+    }
+    if starts(b, b"\xDB\xA5") && b.len() > 32 {
         return refused(
-            "application/x-ole-storage",
-            "OLE compound files (legacy DOC / XLS / PPT, HWP, password-protected Office documents, MSG) are refused",
+            "application/msword",
+            "Word for Windows 2.0 documents are not supported",
+        );
+    }
+    if starts(b, b"HWP Document File V") {
+        return refused(
+            "application/x-hwp",
+            "HWP 3.x documents are not supported (save them as HWP 5 or HWPX)",
         );
     }
     let archives: [(&[u8], &'static str); 9] = [
@@ -212,12 +276,20 @@ pub(crate) fn detect(b: &[u8]) -> Detected {
     if starts(b, b"MZ") {
         return refused("application/x-msdownload", "executables are refused");
     }
-    if let Some(other) = crate::sniff::identify_other(b) {
-        return refused(other, "not a supported document format");
+    match crate::sniff::identify_other(b) {
+        // Markup in a legacy encoding is text (SVG stays refused).
+        Some("text/html" | "application/xml") if super::encoding::looks_like_text(b) => {
+            return Detected::Text(TextEncoding::Legacy);
+        }
+        Some(other) => return refused(other, "not a supported document format"),
+        None => {}
+    }
+    if super::encoding::looks_like_text(b) {
+        return Detected::Text(TextEncoding::Legacy);
     }
     refused(
         "application/octet-stream",
-        "not a supported document format (PDF, OOXML, ODF, RTF, UTF-8 / UTF-16 text)",
+        "not a supported document format (PDF, OOXML, ODF, HWP / HWPX, DOC / XLS / PPT, RTF, text)",
     )
 }
 
@@ -271,9 +343,11 @@ fn text_encoding(b: &[u8]) -> Option<Detected> {
     Some(Detected::Text(TextEncoding::Utf8 { bom }))
 }
 
-/// Decodes text detected by [`detect`].
+/// Decodes text detected by [`detect`] (Unicode encodings only; legacy
+/// text goes through [`super::encoding::decode`]).
 pub(crate) fn decode_text(b: &[u8], enc: TextEncoding) -> String {
     match enc {
+        TextEncoding::Legacy => String::from_utf8_lossy(b).into_owned(),
         TextEncoding::Utf8 { bom } => {
             let body = if bom { &b[3..] } else { b };
             String::from_utf8_lossy(body).into_owned()
@@ -324,6 +398,27 @@ fn family(declared: &str) -> Option<Family> {
             Family::Odf(O::Presentation)
         }
         "application/rtf" | "text/rtf" | "application/x-rtf" | "text/richtext" => Family::Rtf,
+        "application/hwp+zip" | "application/vnd.hancom.hwpx" | "application/haansofthwpx" => {
+            Family::Hwpx
+        }
+        "application/x-hwp"
+        | "application/hwp"
+        | "application/haansofthwp"
+        | "application/vnd.hancom.hwp"
+        | "application/x-hwp-v5" => Family::Ole(OleKind::Hwp),
+        "application/msword" | "application/vnd.ms-word" | "application/x-msword" => {
+            Family::Ole(OleKind::Doc)
+        }
+        "application/vnd.ms-excel"
+        | "application/msexcel"
+        | "application/x-msexcel"
+        | "application/x-excel"
+        | "application/xls" => Family::Ole(OleKind::Xls),
+        "application/vnd.ms-powerpoint"
+        | "application/mspowerpoint"
+        | "application/x-mspowerpoint"
+        | "application/powerpoint" => Family::Ole(OleKind::Ppt),
+        "application/x-ole-storage" | "application/x-cfb" | "application/cdfv2" => Family::OleAny,
         d if d.starts_with("text/") => Family::Text,
         "application/json"
         | "application/ld+json"
@@ -358,12 +453,15 @@ fn compatible(declared: Family, detected: Family) -> bool {
     match (declared, detected) {
         (a, b) if a == b => true,
         // A specific package declared as plain ZIP is truthful.
-        (Family::Zip, Family::Ooxml(_) | Family::Odf(_) | Family::Zip) => true,
+        (Family::Zip, Family::Ooxml(_) | Family::Odf(_) | Family::Hwpx | Family::Zip) => true,
         // At ZIP level (before the package is classified) any package
         // type may still match.
-        (Family::Ooxml(_) | Family::Odf(_), Family::Zip) => true,
-        // RTF is a text format; content decides how it is parsed.
-        (Family::Text, Family::Rtf) => true,
+        (Family::Ooxml(_) | Family::Odf(_) | Family::Hwpx, Family::Zip) => true,
+        // The same for OLE compound files.
+        (Family::OleAny, Family::Ole(_)) | (Family::Ole(_), Family::OleAny) => true,
+        // RTF is a text format; content decides how it is parsed. Word
+        // saves RTF as .doc too (declared application/msword).
+        (Family::Text | Family::Ole(OleKind::Doc), Family::Rtf) => true,
         _ => false,
     }
 }
@@ -458,10 +556,7 @@ pub(crate) fn classify_package(
             | "application/vnd.oasis.opendocument.presentation-template" => {
                 Ok(Package::Odf(OdfKind::Presentation))
             }
-            "application/hwp+zip" => Err(unsupported(
-                "application/hwp+zip",
-                "HWPX documents are not supported",
-            )),
+            HWPX_MIME => Ok(Package::Hwpx),
             "application/epub+zip" => Err(unsupported(
                 "application/epub+zip",
                 "EPUB books are not supported",
@@ -558,10 +653,14 @@ mod tests {
                 ..
             }
         ));
-        assert!(matches!(
+        assert_eq!(
             detect(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1...."),
+            Detected::Ole
+        );
+        assert!(matches!(
+            detect(b"HWP Document File V3.00 \x1a\x01\x02\x03\x04\x05"),
             Detected::Refused {
-                mime: "application/x-ole-storage",
+                mime: "application/x-hwp",
                 ..
             }
         ));
