@@ -138,10 +138,13 @@
 //!   consists only of such an image is refused; on pages with text they
 //!   are skipped (`doc.image_not_inspected`).
 //! * CID fonts without a ToUnicode CMap are decoded for Identity-H/V over
-//!   Adobe-Korea1 (built-in table, what macOS writes for Korean) and the
-//!   `Uni*` (UCS-2 / UTF-16 / UTF-8) predefined CMaps; other collections
-//!   (Japan1, GB1, CNS1) and byte CMaps (`KSCms-UHC-H`, ...) yield U+FFFD
-//!   (`doc.unmapped_text`; the model never sees the glyphs either).
+//!   Adobe-Korea1 / Japan1 / GB1 / CNS1 (built-in tables from Adobe's
+//!   cmap-resources, 97 KB), the `Uni*` (UCS-2 / UTF-16 / UTF-8)
+//!   predefined CMaps and the legacy byte CMaps (`90ms-RKSJ-H`, `EUC-H`,
+//!   `GBK-EUC-H`, `GBK2K-H`, `ETen-B5-H`, `KSCms-UHC-H`, ...); `Identity`
+//!   orderings, `CNS-EUC-*`, the JIS row-cell `H` / `V` CMaps and embedded
+//!   encoding CMaps without ToUnicode yield U+FFFD (`doc.unmapped_text`;
+//!   the model never sees the glyphs either).
 //! * Undeclared single-byte text other than Western (windows-1252) —
 //!   Cyrillic, Greek, Central European, ... — needs a `charset`
 //!   parameter; ambiguous or undecodable legacy text is refused. RTF

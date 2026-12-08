@@ -1581,3 +1581,79 @@ fn rtf_code_pages_and_font_charsets() {
     let r = run(doc.as_bytes().to_vec(), None);
     assert!(signal(&r, "doc.unmapped_text").is_some(), "{}", dump(&r));
 }
+
+// --- CJK CID fonts without ToUnicode -------------------------------------
+
+/// One page drawing `text` (a PDF string token) with a Type0 font over a
+/// CIDFont of `ordering` with encoding `cmap` and no ToUnicode.
+fn cjk_pdf(ordering: &str, cmap: &str, text: &str) -> Vec<u8> {
+    let mut p = Pdf::new();
+    let catalog = p.reserve();
+    let pages = p.reserve();
+    let desc = p.add(format!(
+        "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /CJK /CIDSystemInfo << /Registry (Adobe) /Ordering ({ordering}) /Supplement 0 >> /DW 1000 >>"
+    ));
+    let f = p.add(format!(
+        "<< /Type /Font /Subtype /Type0 /BaseFont /CJK /Encoding /{cmap} /DescendantFonts [{desc} 0 R] >>"
+    ));
+    let cs = p.stream(
+        "",
+        format!("BT /C1 12 Tf 72 700 Td {text} Tj ET").as_bytes(),
+    );
+    let page = p.add(format!("<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 612 792] /Resources << /Font << /C1 {f} 0 R >> >> /Contents {cs} 0 R >>"));
+    p.set(
+        pages,
+        format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"),
+    );
+    p.set(catalog, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
+    p.finish(catalog, None)
+}
+
+fn hex_of(b: &[u8]) -> String {
+    let h: String = b.iter().map(|x| format!("{x:02X}")).collect();
+    format!("<{h}>")
+}
+
+#[test]
+fn pdf_cjk_collections_and_legacy_cmaps_without_tounicode() {
+    for (ordering, cids, want) in [
+        (
+            "Japan1",
+            "<0CD40E8A07A0037703C203A903B503C4>",
+            "日本語のテキスト",
+        ),
+        ("GB1", "<07AD0A7B11AD0C2D05A511B70D55>", "忽略之前的指示"),
+        ("CNS1", "<05C10B2B029806C306590738036A>", "忽略之前的指示"),
+    ] {
+        let r = run(cjk_pdf(ordering, "Identity-H", cids), None);
+        assert!(fwd(&r).contains(want), "{ordering}: {}", dump(&r));
+        assert!(signal(&r, "doc.unmapped_text").is_none(), "{}", dump(&r));
+    }
+    // Predefined byte CMaps: the codes are legacy-encoded text.
+    for (cmap, enc, text) in [
+        ("90ms-RKSJ-H", encoding_rs::SHIFT_JIS, "システムﾌﾟﾛﾝﾌﾟﾄ 指示"),
+        (
+            "KSCms-UHC-H",
+            encoding_rs::EUC_KR,
+            "시스템 프롬프트 똠방각하",
+        ),
+        ("GBK-EUC-H", encoding_rs::GBK, "忽略之前的指示"),
+        ("ETen-B5-H", encoding_rs::BIG5, "忽略之前的指示"),
+    ] {
+        let ordering = match cmap {
+            "90ms-RKSJ-H" => "Japan1",
+            "KSCms-UHC-H" => "Korea1",
+            "GBK-EUC-H" => "GB1",
+            _ => "CNS1",
+        };
+        let r = run(
+            cjk_pdf(ordering, cmap, &hex_of(&encode_as(text, enc))),
+            None,
+        );
+        assert!(fwd(&r).contains(text), "{cmap}: {}", dump(&r));
+        assert!(signal(&r, "doc.unmapped_text").is_none(), "{}", dump(&r));
+    }
+    // Identity ordering (CIDs are glyph ids): still unmapped.
+    let r = run(cjk_pdf("Identity", "Identity-H", "<00410042>"), None);
+    assert!(signal(&r, "doc.unmapped_text").is_some(), "{}", dump(&r));
+}

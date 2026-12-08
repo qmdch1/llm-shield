@@ -1,6 +1,9 @@
 //! Fonts: code splitting, ToUnicode CMaps, simple-font encodings
 //! (Standard, WinAnsi, MacRoman, Differences via glyph names), CID fonts
-//! (Identity-H/V, `Uni*` UCS-2 / UTF-16 / UTF-8 CMaps) and glyph widths.
+//! (Identity-H/V over the built-in Adobe-Korea1 / Japan1 / GB1 / CNS1
+//! tables, `Uni*` UCS-2 / UTF-16 / UTF-8 CMaps, legacy byte CMaps such as
+//! `90ms-RKSJ-H` / `GBK-EUC-H` / `ETen-B5-H` / `KSCms-UHC-H` via
+//! `encoding_rs`) and glyph widths.
 
 use std::collections::HashMap;
 
@@ -605,6 +608,8 @@ enum Split {
     Utf8,
     Four,
     Codespace(Vec<(u8, u32, u32)>),
+    /// A predefined CJK byte CMap: codes are characters of this encoding.
+    Legacy(&'static encoding_rs::Encoding),
 }
 
 #[derive(Debug, Clone)]
@@ -639,9 +644,9 @@ pub(crate) struct Font {
     simple: Option<Vec<Option<String>>>,
     /// Codes are Unicode directly (`Uni*` CMaps).
     direct: bool,
-    /// Identity-encoded CIDs of the Adobe-Korea1 collection (decoded
-    /// with the built-in table when ToUnicode is missing).
-    korea1: bool,
+    /// Identity-encoded CIDs of a CJK collection with a built-in table
+    /// (used when ToUnicode is missing).
+    collection: Option<super::cid::Collection>,
     widths: Widths,
     pub vertical: bool,
     /// Glyph-space to text-space scale for widths (Type 3).
@@ -660,7 +665,7 @@ impl Font {
                     .collect(),
             ),
             direct: false,
-            korea1: false,
+            collection: None,
             widths: Widths::Simple {
                 first: 0,
                 w: Vec::new(),
@@ -757,7 +762,7 @@ impl Font {
             to_unicode,
             simple: Some(simple),
             direct: false,
-            korea1: false,
+            collection: None,
             widths: Widths::Simple { first, w, missing },
             vertical: false,
             width_scale,
@@ -786,6 +791,8 @@ impl Font {
                 } else if s.starts_with("Uni") && s.contains("UTF32") {
                     direct = true;
                     Split::Four
+                } else if let Some(enc) = super::cid::legacy_encoding(&s) {
+                    Split::Legacy(enc)
                 } else if let Some(cs) = to_unicode.as_ref().filter(|m| !m.codespace.is_empty()) {
                     Split::Codespace(cs.codespace.clone())
                 } else {
@@ -814,12 +821,14 @@ impl Font {
             .and_then(|a| a.first())
             .and_then(|o| store.dict(o).cloned())
             .unwrap_or_default();
-        let korea1 = matches!(split, Split::Two)
-            && !direct
-            && store
+        let collection = if matches!(split, Split::Two) && !direct {
+            store
                 .dict(desc.get(b"CIDSystemInfo").unwrap_or(&Obj::Null))
                 .and_then(|si| store.get_in(si, b"Ordering").as_str())
-                == Some(b"Korea1");
+                .and_then(super::cid::Collection::from_ordering)
+        } else {
+            None
+        };
         let dw = store.get_in(&desc, b"DW").as_f64().unwrap_or(1000.0);
         let mut ranges = Vec::new();
         if let Some(w) = store.get_in(&desc, b"W").as_array() {
@@ -854,7 +863,7 @@ impl Font {
             to_unicode,
             simple: None,
             direct,
-            korea1,
+            collection,
             widths: Widths::Cid { dw, ranges },
             vertical,
             width_scale: 1.0,
@@ -905,6 +914,7 @@ impl Font {
                     0xC0..=0xDF => 2,
                     _ => 1,
                 },
+                Split::Legacy(enc) => super::cid::legacy_code_len(enc, &s[i..]),
                 Split::Codespace(cs) => {
                     let mut pick = 0;
                     for n in 1..=4usize {
@@ -939,8 +949,12 @@ impl Font {
             if text.is_none() {
                 if let Some(simple) = &self.simple {
                     text = simple.get(code as usize).cloned().flatten();
-                } else if self.korea1 {
-                    text = super::cid::korea1(code).map(String::from);
+                } else if let Some(c) = self.collection {
+                    text = c.unicode(code).map(String::from);
+                } else if let Split::Legacy(enc) = self.split {
+                    text = enc
+                        .decode_without_bom_handling_and_without_replacement(bytes)
+                        .map(|t| t.into_owned());
                 } else if self.direct {
                     text = Some(match &self.split {
                         Split::Utf8 => String::from_utf8_lossy(bytes).into_owned(),

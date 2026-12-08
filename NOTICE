@@ -7,13 +7,16 @@ This product is licensed under the Apache License, Version 2.0.
 Third-party data embedded in the binary
 -------------------------------------------------------------------------------
 
-Adobe CMap resources (Adobe-Korea1 CID -> Unicode table)
+Adobe CMap resources (Adobe-Korea1 / Japan1 / GB1 / CNS1 CID -> Unicode
+tables)
 
-  crates/shield-media/src/document/pdf/cmap/adobe-korea1-ucs.bin is derived
-  from Adobe-Korea1-2/CMap/UniKS-UTF16-H of
+  crates/shield-media/src/document/pdf/cmap/adobe-korea1.bin,
+  adobe-japan1.bin, adobe-gb1.bin and adobe-cns1.bin are derived from
+  Adobe-Korea1-2/CMap/UniKS-UTF16-H, Adobe-Japan1-7/CMap/UniJIS-UTF16-H,
+  Adobe-GB1-6/CMap/UniGB-UTF16-H and Adobe-CNS1-7/CMap/UniCNS-UTF16-H of
   https://github.com/adobe-type-tools/cmap-resources (inverted to
-  CID -> Unicode by gen_korea1.py in the same directory) and is compiled into
-  the shield binary. It is distributed under the BSD-3-Clause license:
+  CID -> Unicode by gen_cid.py in the same directory) and are compiled into
+  the shield binary. They are distributed under the BSD-3-Clause license:
 
   Copyright 1990-2023 Adobe. All rights reserved.
 
