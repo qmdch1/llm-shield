@@ -6,3 +6,9 @@ target/
 integrity-baseline.json
 .claude/
 !crates/shield-history/tests/fixtures/**/*.db
+# shield-media: downloaded OCR models, fonts and other local caches (never committed)
+.cache/
+/models/
+target-msrv/
+crates/shield-media/tools/gen-fixtures/target/
+crates/shield-media/tools/gen-fixtures/Cargo.lock
