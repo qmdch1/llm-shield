@@ -109,6 +109,12 @@ impl InspectConfig {
                 o.det_unclip_ratio
             ));
         }
+        if !(256..=4096).contains(&o.det_max_tile) {
+            errs.push(format!(
+                "ocr.det_max_tile must be 256..=4096 (got {})",
+                o.det_max_tile
+            ));
+        }
         if o.max_lines_per_pass == 0 {
             errs.push("ocr.max_lines_per_pass must be > 0".into());
         }
@@ -297,6 +303,11 @@ pub struct OcrConfig {
     pub det_box_threshold: f32,
     /// DB detector: box expansion (unclip) ratio. Default 1.6.
     pub det_unclip_ratio: f32,
+    /// Largest detector tile side, in pixels (multiple of 32, >= 256).
+    /// Larger images are detected in overlapping tiles. The detector needs
+    /// ~180 bytes per pixel of a tile: 1024 bounds one run at ~240 MB.
+    /// Default 1024.
+    pub det_max_tile: u32,
     /// The `small_text` pass (2x upscale) runs only while the upscaled
     /// image has at most this many pixels. Default 4 194 304 (2048 x 2048),
     /// i.e. normalised images up to 1024 x 1024.
@@ -314,6 +325,7 @@ impl Default for OcrConfig {
             det_threshold: 0.3,
             det_box_threshold: 0.5,
             det_unclip_ratio: 1.6,
+            det_max_tile: 1024,
             small_text_max_pixels: 2048 * 2048,
         }
     }

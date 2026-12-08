@@ -5,6 +5,12 @@
 //! * Recognition: SVTR-LCNet line recogniser, 48 px high crops, CTC greedy
 //!   decoding ([`rec`]).
 //!
+//! The detector runs on tiles of at most `ocr.det_max_tile` pixels per
+//! side (overlapping by 128 px, stitched at the middle of the overlaps):
+//! its memory grows by ~180 bytes per input pixel (about 450 MB for a
+//! 1568 x 1568 run, 780 MB for 2048 x 2048), so tiling bounds the memory
+//! of one inspection whatever the image size.
+//!
 //! The ONNX graphs are parsed once into a typed model with symbolic input
 //! sizes. Running a symbolic plan is about 2.5x slower than a plan
 //! optimised for a concrete size, so concrete plans are compiled on demand
@@ -36,6 +42,27 @@ const REC_MAX_W: usize = 1600;
 /// Longest rectified line before splitting (ratio ~ 200:1).
 const REC_LINE_MAX: usize = 9600;
 const DET_PLANS: usize = 4;
+/// Overlap of detector tiles (pixels, multiple of 32): each kept pixel has
+/// at least half of it as context on every side.
+const DET_OVERLAP: usize = 128;
+
+/// Tiles `(origin, size)` covering `len` (a multiple of 32) with sizes that
+/// are multiples of 32, at most `max` (when `len > max`), overlapping by at
+/// least [`DET_OVERLAP`].
+fn tiles(len: usize, max: usize) -> Vec<(usize, usize)> {
+    if len <= max {
+        return vec![(0, len)];
+    }
+    let n = (len - DET_OVERLAP).div_ceil(max - DET_OVERLAP);
+    let size = ((len + (n - 1) * DET_OVERLAP).div_ceil(n)).div_ceil(32) * 32;
+    let size = size.min(len);
+    (0..n).map(|i| (i * (len - size) / (n - 1), size)).collect()
+}
+
+/// Seam between two overlapping tiles: the middle of their overlap.
+fn seam(a: (usize, usize), b: (usize, usize)) -> usize {
+    (b.0 + a.0 + a.1) / 2
+}
 const REC_PLANS: usize = REC_BUCKETS.len();
 
 /// Pixels the OCR runs on: RGB8 or 8-bit gray, row-major.
@@ -206,6 +233,7 @@ pub(crate) struct OcrEngine {
     classes: usize,
     params: DetParams,
     min_confidence: f32,
+    det_tile: usize,
 }
 
 impl OcrEngine {
@@ -251,6 +279,7 @@ impl OcrEngine {
                 max_candidates: 3000,
             },
             min_confidence: cfg.min_confidence,
+            det_tile: (cfg.det_max_tile as usize / 32 * 32).max(256),
         };
         // The dictionary must match the model's output classes (blank +
         // dictionary + space): a mismatch would decode garbage silently.
@@ -290,25 +319,74 @@ impl OcrEngine {
         // Pad (edge replicate) to a multiple of 32, at least 64.
         let pw = w.div_ceil(32).max(2) * 32;
         let ph = h.div_ceil(32).max(2) * 32;
-        let plan = self.det.get(&[(ph / 32) as i64, (pw / 32) as i64])?;
-        deadline.check("ocr:det")?;
+        let mut prob = vec![0f32; ph * pw];
+        let xs = tiles(pw, self.det_tile);
+        let ys = tiles(ph, self.det_tile);
+        for (yi, &(oy, th)) in ys.iter().enumerate() {
+            for (xi, &(ox, tw)) in xs.iter().enumerate() {
+                deadline.check("ocr:det")?;
+                let tile = self.detect_tile(img, ox, oy, tw, th)?;
+                // Keep each tile's centre: seams fall in the middle of the
+                // overlaps, where both tiles have context.
+                let x0 = if xi == 0 {
+                    0
+                } else {
+                    seam(xs[xi - 1], (ox, tw))
+                };
+                let x1 = if xi + 1 == xs.len() {
+                    pw
+                } else {
+                    seam((ox, tw), xs[xi + 1])
+                };
+                let y0 = if yi == 0 {
+                    0
+                } else {
+                    seam(ys[yi - 1], (oy, th))
+                };
+                let y1 = if yi + 1 == ys.len() {
+                    ph
+                } else {
+                    seam((oy, th), ys[yi + 1])
+                };
+                for y in y0..y1 {
+                    let src = (y - oy) * tw;
+                    prob[y * pw + x0..y * pw + x1]
+                        .copy_from_slice(&tile[src + x0 - ox..src + x1 - ox]);
+                }
+            }
+        }
+        Ok(det::boxes_from_prob(&prob, pw, w, h, &self.params))
+    }
+
+    /// Detector probabilities for the `tw` x `th` tile at (`ox`, `oy`) of
+    /// the edge-replicated image.
+    fn detect_tile(
+        &self,
+        img: &OcrImage<'_>,
+        ox: usize,
+        oy: usize,
+        tw: usize,
+        th: usize,
+    ) -> Result<Vec<f32>, MediaError> {
+        let (w, h) = (img.w as usize, img.h as usize);
+        let plan = self.det.get(&[(th / 32) as i64, (tw / 32) as i64])?;
         // ImageNet mean/std, applied in BGR channel order as PaddleOCR does.
         const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
         const STD: [f32; 3] = [0.229, 0.224, 0.225];
-        let mut input = vec![0f32; 3 * ph * pw];
-        let plane = ph * pw;
-        for y in 0..ph {
-            let sy = y.min(h - 1);
-            for x in 0..pw {
-                let sx = x.min(w - 1);
+        let plane = th * tw;
+        let mut input = vec![0f32; 3 * plane];
+        for y in 0..th {
+            let sy = (oy + y).min(h - 1);
+            for x in 0..tw {
+                let sx = (ox + x).min(w - 1);
                 let [r, g, b] = img.px(sx, sy);
-                let o = y * pw + x;
+                let o = y * tw + x;
                 input[o] = (b / 255.0 - MEAN[0]) / STD[0];
                 input[plane + o] = (g / 255.0 - MEAN[1]) / STD[1];
                 input[2 * plane + o] = (r / 255.0 - MEAN[2]) / STD[2];
             }
         }
-        let t = tract_ndarray::Array4::from_shape_vec((1, 3, ph, pw), input)
+        let t = tract_ndarray::Array4::from_shape_vec((1, 3, th, tw), input)
             .map_err(|e| MediaError::Internal(format!("det input: {e}")))?;
         let out = plan
             .run(tvec!(t.into_tensor().into()))
@@ -325,7 +403,7 @@ impl OcrEngine {
                 prob.len()
             )));
         }
-        Ok(det::boxes_from_prob(prob, pw, w, h, &self.params))
+        Ok(prob.to_vec())
     }
 
     /// Runs the recogniser on one crop (padded to its bucket). Returns the
@@ -442,5 +520,34 @@ impl OcrEngine {
             }
         }
         Ok(best)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiles_cover_with_overlap() {
+        assert_eq!(tiles(640, 1024), vec![(0, 640)]);
+        for len in [1056usize, 1568, 2048, 3136, 4096] {
+            for max in [512usize, 1024] {
+                let t = tiles(len, max);
+                assert_eq!(t[0].0, 0);
+                let last = t[t.len() - 1];
+                assert_eq!(last.0 + last.1, len, "{len} {max} {t:?}");
+                for &(o, s) in &t {
+                    assert!(s <= max && s % 32 == 0, "{len} {max} {t:?}");
+                    assert!(o + s <= len);
+                }
+                for p in t.windows(2) {
+                    assert!(p[0].0 + p[0].1 >= p[1].0 + DET_OVERLAP, "{len} {max} {t:?}");
+                    let m = seam(p[0], p[1]);
+                    assert!(
+                        m >= p[1].0 + DET_OVERLAP / 2 && m + DET_OVERLAP / 2 <= p[0].0 + p[0].1
+                    );
+                }
+            }
+        }
     }
 }
