@@ -2,13 +2,27 @@
 //!
 //! Shield asks the model server for `Accept-Encoding: identity`, but a hop
 //! in between (a reverse proxy, an API gateway) may compress anyway. One
-//! `gzip` (`x-gzip`) or `deflate` layer is decoded here, incrementally,
-//! with miniz_oxide's streaming inflate (pure Rust). The gzip framing
-//! (RFC 1952) is parsed here: header fields, the CRC-32 and length
-//! trailer of every member, concatenated members. `deflate` is accepted
-//! with the zlib wrapper (RFC 1950, Adler-32 checked) or as raw deflate
-//! (RFC 1951), like browsers do. Any other coding (`br`, `zstd`, ...) or
-//! more than one layer (`gzip, gzip`) keeps the 502 `upstream_encoding`.
+//! `gzip` (`x-gzip`), `deflate`, `br` or `zstd` layer is decoded here,
+//! incrementally, with pure Rust decoders:
+//!
+//! - gzip / deflate: miniz_oxide's streaming inflate. The gzip framing
+//!   (RFC 1952) is parsed here: header fields, the CRC-32 and length
+//!   trailer of every member, concatenated members. `deflate` is accepted
+//!   with the zlib wrapper (RFC 1950, Adler-32 checked) or as raw deflate
+//!   (RFC 1951), like browsers do.
+//! - br (RFC 7932): brotli-decompressor, standard windows only (at most
+//!   16 MiB; large-window streams are refused).
+//! - zstd (RFC 8878 / RFC 9659): ruzstd, fed one whole block at a time.
+//!   Frames whose window exceeds 8 MiB (the RFC 9659 limit for HTTP) or
+//!   that need a dictionary are refused; content checksums and declared
+//!   frame sizes are checked; skippable frames are skipped. The decoder
+//!   keeps the frame's window in its output buffer, so decoded bytes are
+//!   released once more than a window has been decoded, or at the end of
+//!   the frame: a zstd stream reaches the parsers in window-sized bursts
+//!   (for a short answer, at its end), not event by event.
+//!
+//! Any other coding (`compress`, ...) or more than one layer
+//! (`gzip, br`) keeps the 502 `upstream_encoding`.
 //!
 //! [`body`] is the single entry point for upstream response bodies: the
 //! buffered reader ([`crate::handler::read_limited`]) and the stream
@@ -37,6 +51,7 @@ use futures::{Stream, StreamExt};
 use miniz_oxide::inflate::stream::{inflate, InflateState, MinReset};
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
+use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
 
 use crate::error::ApiError;
 use crate::sse::UpstreamFailure;
@@ -50,7 +65,7 @@ const INPUT_STEP: usize = 16 * 1024;
 /// Upper bound of one decoded item: the decoder's output buffer.
 pub(crate) const MAX_STEP_OUTPUT: usize = 32 * 1024;
 /// Upstream chunks consumed in one poll without decoded output before the
-/// task yields (a stream of empty deflate blocks must not hog a worker).
+/// task yields (a stream of empty compressed blocks must not hog a worker).
 const MAX_CHUNKS_PER_POLL: usize = 64;
 
 /// The content coding of an upstream response body.
@@ -59,6 +74,8 @@ pub(crate) enum Coding {
     Identity,
     Gzip,
     Deflate,
+    Brotli,
+    Zstd,
 }
 
 impl Coding {
@@ -67,6 +84,8 @@ impl Coding {
             Self::Identity => "identity",
             Self::Gzip => "gzip",
             Self::Deflate => "deflate",
+            Self::Brotli => "br",
+            Self::Zstd => "zstd",
         }
     }
 }
@@ -87,10 +106,14 @@ fn parse_coding(headers: &reqwest::header::HeaderMap) -> Result<Coding, String> 
                 Coding::Gzip
             } else if c.eq_ignore_ascii_case("deflate") {
                 Coding::Deflate
+            } else if c.eq_ignore_ascii_case("br") {
+                Coding::Brotli
+            } else if c.eq_ignore_ascii_case("zstd") {
+                Coding::Zstd
             } else {
                 return Err(text.to_string());
             };
-            // One layer only: `gzip, gzip` (or two header lines) is refused.
+            // One layer only: `gzip, br` (or two header lines) is refused.
             if found != Coding::Identity {
                 return Err(text.to_string());
             }
@@ -109,7 +132,7 @@ pub(crate) fn coding(headers: &reqwest::header::HeaderMap) -> Result<Coding, Api
                 content_encoding = %crate::handler::log_text(text.as_bytes(), 64),
                 suppressed = n,
                 "upstream sent a response with a content coding Shield does not decode \
-                 (only one gzip or deflate layer is); Shield asks for \
+                 (only one gzip, deflate, br or zstd layer is); Shield asks for \
                  `Accept-Encoding: identity`: disable compression on the model server or \
                  the proxy in front of it"
             );
@@ -452,10 +475,309 @@ impl Gzip {
     }
 }
 
+type BrotliState = brotli_decompressor::BrotliState<
+    brotli_decompressor::StandardAlloc,
+    brotli_decompressor::StandardAlloc,
+    brotli_decompressor::StandardAlloc,
+>;
+
+fn brotli_state() -> Box<BrotliState> {
+    use brotli_decompressor::StandardAlloc;
+    // `new_strict`: RFC 7932 windows only (`new` also accepts the
+    // large-window extension, up to 1 GiB).
+    Box::new(BrotliState::new_strict(
+        StandardAlloc::default(),
+        StandardAlloc::default(),
+        StandardAlloc::default(),
+    ))
+}
+
+/// One call of the brotli decoder: (compressed bytes consumed, decoded
+/// bytes written to `out`, end of the stream). Bytes after the end of the
+/// stream are not consumed.
+fn brotli_step(
+    st: &mut BrotliState,
+    input: &[u8],
+    out: &mut [u8],
+) -> io::Result<(usize, usize, bool)> {
+    use brotli_decompressor::BrotliResult;
+    let (mut avail_in, mut in_off) = (input.len(), 0);
+    let (mut avail_out, mut out_off, mut total) = (out.len(), 0, 0);
+    let r = brotli_decompressor::BrotliDecompressStream(
+        &mut avail_in,
+        &mut in_off,
+        input,
+        &mut avail_out,
+        &mut out_off,
+        out,
+        &mut total,
+        st,
+    );
+    match r {
+        BrotliResult::ResultSuccess => Ok((in_off, out_off, true)),
+        BrotliResult::NeedsMoreInput | BrotliResult::NeedsMoreOutput => {
+            Ok((in_off, out_off, false))
+        }
+        BrotliResult::ResultFailure => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid brotli data ({:?})", st.error_code),
+        )),
+    }
+}
+
+/// Largest zstd window accepted: RFC 9659 limits the window of the HTTP
+/// `zstd` coding to 8 MiB.
+const MAX_ZSTD_WINDOW: u64 = 8 << 20;
+const ZSTD_MAGIC: u32 = 0xFD2F_B528;
+/// Skippable frames: magic 0x184D2A50..=0x184D2A5F, a 4-byte size, data.
+const ZSTD_SKIPPABLE: u32 = 0x184D_2A50;
+/// Block_Maximum_Size (RFC 8878 section 3.1.1.2.4).
+const ZSTD_MAX_BLOCK: usize = 128 * 1024;
+
+/// The part of a zstd body being read. Headers and whole blocks are
+/// collected in `Zstd::buf` before they go to the decoder (a block holds
+/// at most 128 KiB).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZstdPart {
+    /// A frame's magic number (4 bytes).
+    Magic,
+    /// Magic and Frame_Header_Descriptor (5 bytes).
+    Descriptor,
+    /// The whole frame header, of this length.
+    Header(usize),
+    /// Magic and size of a skippable frame (8 bytes).
+    SkippableSize,
+    /// Skippable frame data left to skip.
+    Skip(u64),
+    /// Block_Header (3 bytes).
+    BlockHeader,
+    /// A whole block of this length (header included, with the content
+    /// checksum after the last block); `true`: the frame's last block.
+    Block(usize, bool),
+    /// The last block is decoded: its output is drained, then checked.
+    End,
+}
+
+/// A zstd body: one or more frames.
+struct Zstd {
+    dec: Box<FrameDecoder>,
+    part: ZstdPart,
+    buf: Vec<u8>,
+    /// A frame header was decoded (its output may be pending).
+    in_frame: bool,
+    /// Content_Checksum_Flag of the frame.
+    checksum: bool,
+    /// Frame_Content_Size, when the header declares it.
+    content_size: Option<u64>,
+    /// Decoded bytes of the frame handed out.
+    produced: u64,
+}
+
+/// (Window_Descriptor, Dictionary_ID, Frame_Content_Size) field lengths
+/// given the Frame_Header_Descriptor.
+fn zstd_header_fields(fhd: u8) -> (usize, usize, usize) {
+    let single_segment = fhd & 0x20 != 0;
+    let fcs = match fhd >> 6 {
+        0 => usize::from(single_segment),
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    };
+    (
+        usize::from(!single_segment),
+        [0, 1, 2, 4][usize::from(fhd & 3)],
+        fcs,
+    )
+}
+
+fn zstd_error(e: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, e.to_string())
+}
+
+impl Zstd {
+    fn new() -> Self {
+        let mut dec = Box::new(FrameDecoder::new());
+        dec.set_max_window_size(MAX_ZSTD_WINDOW);
+        Self {
+            dec,
+            part: ZstdPart::Magic,
+            buf: Vec::new(),
+            in_frame: false,
+            checksum: false,
+            content_size: None,
+            produced: 0,
+        }
+    }
+
+    /// The body ended between frames.
+    fn complete(&self) -> bool {
+        self.part == ZstdPart::Magic && self.buf.is_empty()
+    }
+
+    /// Collects input into `buf` until it holds `want` bytes.
+    fn collect(&mut self, input: &[u8], i: &mut usize, want: usize) -> bool {
+        let take = want.saturating_sub(self.buf.len()).min(input.len() - *i);
+        self.buf.extend_from_slice(&input[*i..*i + take]);
+        *i += take;
+        self.buf.len() == want
+    }
+
+    /// Decodes from `input` until output is produced or the input is used
+    /// up: (bytes consumed, bytes written to `out`).
+    fn decode(&mut self, input: &[u8], out: &mut [u8]) -> io::Result<(usize, usize)> {
+        use std::io::Read as _;
+        let mut i = 0;
+        loop {
+            // Output first: what the decoder can release (beyond the
+            // window it keeps, or everything once the frame is decoded).
+            if self.in_frame {
+                let w = self.dec.read(out).map_err(zstd_error)?;
+                if w > 0 {
+                    self.produced += w as u64;
+                    return Ok((i, w));
+                }
+            }
+            match self.part {
+                ZstdPart::Magic => {
+                    if !self.collect(input, &mut i, 4) {
+                        return Ok((i, 0));
+                    }
+                    let magic =
+                        u32::from_le_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]);
+                    self.part = if magic == ZSTD_MAGIC {
+                        ZstdPart::Descriptor
+                    } else if magic & !0xf == ZSTD_SKIPPABLE {
+                        ZstdPart::SkippableSize
+                    } else {
+                        return Err(invalid("not a zstd frame"));
+                    };
+                }
+                ZstdPart::SkippableSize => {
+                    if !self.collect(input, &mut i, 8) {
+                        return Ok((i, 0));
+                    }
+                    let n =
+                        u32::from_le_bytes([self.buf[4], self.buf[5], self.buf[6], self.buf[7]]);
+                    self.buf.clear();
+                    self.part = ZstdPart::Skip(u64::from(n));
+                }
+                ZstdPart::Skip(left) => {
+                    let take = left.min((input.len() - i) as u64);
+                    i += take as usize;
+                    if take < left {
+                        self.part = ZstdPart::Skip(left - take);
+                        return Ok((i, 0));
+                    }
+                    self.part = ZstdPart::Magic;
+                }
+                ZstdPart::Descriptor => {
+                    if !self.collect(input, &mut i, 5) {
+                        return Ok((i, 0));
+                    }
+                    let fhd = self.buf[4];
+                    if fhd & 0x08 != 0 {
+                        return Err(invalid("reserved zstd frame header bit set"));
+                    }
+                    let (window, dict, fcs) = zstd_header_fields(fhd);
+                    self.part = ZstdPart::Header(5 + window + dict + fcs);
+                }
+                ZstdPart::Header(len) => {
+                    if !self.collect(input, &mut i, len) {
+                        return Ok((i, 0));
+                    }
+                    self.start_frame()?;
+                }
+                ZstdPart::BlockHeader => {
+                    if !self.collect(input, &mut i, 3) {
+                        return Ok((i, 0));
+                    }
+                    let h = u32::from_le_bytes([self.buf[0], self.buf[1], self.buf[2], 0]);
+                    let last = h & 1 != 0;
+                    let size = (h >> 3) as usize;
+                    let content = match (h >> 1) & 3 {
+                        0 | 2 => size,
+                        1 => 1,
+                        _ => return Err(invalid("reserved zstd block type")),
+                    };
+                    if size > ZSTD_MAX_BLOCK {
+                        return Err(invalid("zstd block larger than 128 KiB"));
+                    }
+                    let check = if last && self.checksum { 4 } else { 0 };
+                    self.part = ZstdPart::Block(3 + content + check, last);
+                }
+                ZstdPart::Block(len, last) => {
+                    if !self.collect(input, &mut i, len) {
+                        return Ok((i, 0));
+                    }
+                    let mut src = &self.buf[..];
+                    self.dec
+                        .decode_blocks(&mut src, BlockDecodingStrategy::UptoBlocks(1))
+                        .map_err(zstd_error)?;
+                    if !src.is_empty() {
+                        return Err(invalid("zstd block not fully decoded"));
+                    }
+                    self.buf.clear();
+                    self.part = if last {
+                        ZstdPart::End
+                    } else {
+                        ZstdPart::BlockHeader
+                    };
+                }
+                ZstdPart::End => {
+                    // Everything decoded was handed out above.
+                    if self.checksum
+                        && self.dec.get_checksum_from_data() != self.dec.get_calculated_checksum()
+                    {
+                        return Err(invalid("zstd content checksum mismatch"));
+                    }
+                    if self.content_size.is_some_and(|n| n != self.produced) {
+                        return Err(invalid("zstd frame size differs from its header"));
+                    }
+                    self.in_frame = false;
+                    self.part = ZstdPart::Magic;
+                }
+            }
+        }
+    }
+
+    /// The frame header is in `buf`: starts decoding the frame.
+    fn start_frame(&mut self) -> io::Result<()> {
+        let fhd = self.buf[4];
+        let (_, dict_len, fcs_len) = zstd_header_fields(fhd);
+        let end = self.buf.len();
+        let dict = &self.buf[end - fcs_len - dict_len..end - fcs_len];
+        if dict.iter().any(|&b| b != 0) {
+            return Err(invalid("zstd dictionaries are not supported"));
+        }
+        let mut fcs = [0u8; 8];
+        fcs[..fcs_len].copy_from_slice(&self.buf[end - fcs_len..]);
+        let fcs = u64::from_le_bytes(fcs);
+        self.content_size = match fcs_len {
+            0 => None,
+            2 => Some(fcs + 256),
+            _ => Some(fcs),
+        };
+        self.checksum = fhd & 0x04 != 0;
+        let mut src = &self.buf[..];
+        // Checks the window against MAX_ZSTD_WINDOW before allocating it.
+        self.dec.reset(&mut src).map_err(zstd_error)?;
+        if !src.is_empty() {
+            return Err(invalid("zstd frame header not fully read"));
+        }
+        self.buf.clear();
+        self.in_frame = true;
+        self.produced = 0;
+        self.part = ZstdPart::BlockHeader;
+        Ok(())
+    }
+}
+
 enum State {
     Gzip(Box<Gzip>),
     /// zlib-wrapped or raw deflate.
     Inflate(Box<InflateState>),
+    Brotli(Box<BrotliState>),
+    Zstd(Box<Zstd>),
     /// `deflate` until its first two bytes tell zlib from raw deflate.
     Sniff(Vec<u8>),
     Finished,
@@ -487,6 +809,8 @@ impl Decoder {
         let state = match coding {
             Coding::Gzip => State::Gzip(Box::new(Gzip::new())),
             Coding::Deflate => State::Sniff(Vec::with_capacity(2)),
+            Coding::Brotli => State::Brotli(brotli_state()),
+            Coding::Zstd => State::Zstd(Box::new(Zstd::new())),
             Coding::Identity => unreachable!("identity bodies are not decoded"),
         };
         Self {
@@ -563,6 +887,8 @@ impl Decoder {
                 // for the next chunk.
                 State::Gzip(d) => d.decode(input, &mut self.out).map(|(n, w)| (n, w, false)),
                 State::Inflate(d) => inflate_step(d, input, &mut self.out),
+                State::Brotli(d) => brotli_step(d, input, &mut self.out),
+                State::Zstd(d) => d.decode(input, &mut self.out).map(|(n, w)| (n, w, false)),
             };
             let (n, w, end) = match res {
                 Ok(x) => x,
@@ -596,7 +922,8 @@ impl Decoder {
             State::Finished => true,
             _ if self.encoded == 0 => true,
             State::Gzip(d) => d.complete(),
-            State::Sniff(_) | State::Inflate(_) => false,
+            State::Zstd(d) => d.complete(),
+            State::Sniff(_) | State::Inflate(_) | State::Brotli(_) => false,
         };
         self.state = State::Finished;
         if complete {
@@ -741,6 +1068,7 @@ mod tests {
     use super::test_codec::{gzip, gzip_trailer, raw_deflate, zlib, DeflateStream, GZIP_HEADER};
     use super::*;
     use reqwest::header::{HeaderMap, HeaderValue, CONTENT_ENCODING};
+    use std::io::Write as _;
 
     /// Decodes `data` fed in chunks of `size`; every item is checked
     /// against [`MAX_STEP_OUTPUT`].
@@ -790,14 +1118,22 @@ mod tests {
         assert_eq!(parse(&["deflate"]), Ok(Coding::Deflate));
         assert_eq!(parse(&["identity, gzip"]), Ok(Coding::Gzip));
         assert_eq!(parse(&[" gzip ,identity"]), Ok(Coding::Gzip));
+        assert_eq!(parse(&["br"]), Ok(Coding::Brotli));
+        assert_eq!(parse(&["BR"]), Ok(Coding::Brotli));
+        assert_eq!(parse(&["identity, br"]), Ok(Coding::Brotli));
+        assert_eq!(parse(&["zstd"]), Ok(Coding::Zstd));
+        assert_eq!(parse(&["identity", "ZSTD"]), Ok(Coding::Zstd));
         for bad in [
             &["gzip, gzip"][..],
             &["gzip", "deflate"],
             &["deflate, gzip"],
-            &["br"],
-            &["zstd"],
+            &["gzip, br"],
+            &["br, br"],
+            &["zstd, gzip"],
+            &["br", "zstd"],
             &["compress"],
-            &["identity, br"],
+            &["x-compress"],
+            &["dcb"],
             &["gzip;q=1"],
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
@@ -1052,6 +1388,302 @@ mod tests {
         enc.extend(raw_deflate(b"ok"));
         enc.extend(gzip_trailer(b"ok"));
         assert_eq!(decode(Coding::Gzip, &enc, 1000, BIG).unwrap(), b"ok");
+    }
+
+    fn brotli(data: &[u8], quality: i32, lgwin: i32) -> Vec<u8> {
+        let params = brotli::enc::BrotliEncoderParams {
+            quality,
+            lgwin,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        brotli::BrotliCompress(&mut &data[..], &mut out, &params).unwrap();
+        out
+    }
+
+    fn zstd(data: &[u8]) -> Vec<u8> {
+        ruzstd::encoding::compress_to_vec(data, ruzstd::encoding::CompressionLevel::Fastest)
+    }
+
+    /// A hand-made zstd frame: `fhd` (with its window descriptor and
+    /// optional fields in `fields`), then `blocks` of (type, size,
+    /// content); the last block is marked last.
+    fn zstd_frame(fhd: u8, fields: &[u8], blocks: &[(u32, usize, &[u8])]) -> Vec<u8> {
+        let mut f = ZSTD_MAGIC.to_le_bytes().to_vec();
+        f.push(fhd);
+        f.extend_from_slice(fields);
+        for (i, (kind, size, content)) in blocks.iter().enumerate() {
+            let last = u32::from(i + 1 == blocks.len());
+            let h = (*size as u32) << 3 | kind << 1 | last;
+            f.extend_from_slice(&h.to_le_bytes()[..3]);
+            f.extend_from_slice(content);
+        }
+        f
+    }
+
+    /// Window descriptor of a 2^log byte window.
+    fn zstd_window(log: u8) -> u8 {
+        (log - 10) << 3
+    }
+
+    fn skippable_frame(data: &[u8]) -> Vec<u8> {
+        let mut f = (ZSTD_SKIPPABLE | 7).to_le_bytes().to_vec();
+        f.extend((data.len() as u32).to_le_bytes());
+        f.extend_from_slice(data);
+        f
+    }
+
+    #[test]
+    fn brotli_and_zstd_in_any_chunking() {
+        let data = sample();
+        // Quality 11 with the largest standard window (slow to encode in
+        // a debug build: a shorter input).
+        let short = &data[..64 << 10];
+        let uncompressed = ruzstd::encoding::compress_to_vec(
+            &data[..],
+            ruzstd::encoding::CompressionLevel::Uncompressed,
+        );
+        let cases: [(Coding, &[u8], Vec<u8>); 4] = [
+            (Coding::Brotli, &data, brotli(&data, 5, 22)),
+            (Coding::Brotli, short, brotli(short, 11, 24)),
+            (Coding::Zstd, &data, zstd(&data)),
+            (Coding::Zstd, &data, uncompressed),
+        ];
+        for (coding, plain, enc) in &cases {
+            for size in [1, 2, 3, 7, 1000, 16 * 1024 + 1, enc.len()] {
+                let out = decode(*coding, enc, size, BIG).unwrap();
+                assert!(out == *plain, "{coding:?} in chunks of {size}");
+            }
+        }
+        // Small and empty payloads.
+        for data in [&b""[..], b"x", b"{}"] {
+            assert_eq!(
+                decode(Coding::Brotli, &brotli(data, 5, 22), 1, BIG).unwrap(),
+                data
+            );
+            assert_eq!(decode(Coding::Zstd, &zstd(data), 1, BIG).unwrap(), data);
+        }
+    }
+
+    #[test]
+    fn brotli_flushed_stream_yields_each_event_with_its_chunk() {
+        let mut e = brotli::CompressorWriter::new(Vec::new(), 4096, 5, 22);
+        let mut d = Decoder::new(Coding::Brotli, BIG);
+        for i in 0..50 {
+            let ev = format!("data: {{\"n\":{i}}}\n\n");
+            e.write_all(ev.as_bytes()).unwrap();
+            e.flush().unwrap();
+            d.push(Bytes::from(std::mem::take(e.get_mut())));
+            let mut got = Vec::new();
+            while let Some(b) = d.step().unwrap() {
+                got.extend_from_slice(&b);
+            }
+            assert_eq!(got, ev.as_bytes(), "event {i}");
+        }
+        d.push(Bytes::from(e.into_inner()));
+        assert!(d.step().unwrap().is_none());
+        d.finish().unwrap();
+    }
+
+    #[test]
+    fn zstd_output_is_released_per_frame_and_beyond_the_window() {
+        // A frame per event: each comes out with its chunk.
+        let mut d = Decoder::new(Coding::Zstd, BIG);
+        for i in 0..20 {
+            let ev = format!("data: {{\"n\":{i}}}\n\n");
+            d.push(Bytes::from(zstd(ev.as_bytes())));
+            let mut got = Vec::new();
+            while let Some(b) = d.step().unwrap() {
+                got.extend_from_slice(&b);
+            }
+            assert_eq!(got, ev.as_bytes(), "event {i}");
+        }
+        d.finish().unwrap();
+
+        // One frame (1 KiB window) of raw blocks: decoded bytes beyond
+        // the window come out as blocks arrive, the rest at the end.
+        let ev = vec![b'e'; 1000];
+        let blocks: Vec<(u32, usize, &[u8])> = (0..8).map(|_| (0, ev.len(), &ev[..])).collect();
+        let frame = zstd_frame(0, &[zstd_window(10)], &blocks);
+        let mut d = Decoder::new(Coding::Zstd, BIG);
+        let (head, tail) = frame.split_at(frame.len() - 1003);
+        d.push(Bytes::copy_from_slice(head));
+        let mut got = 0;
+        while let Some(b) = d.step().unwrap() {
+            got += b.len();
+        }
+        assert!((7000 - 1024..7000).contains(&got), "{got}");
+        d.push(Bytes::copy_from_slice(tail));
+        while let Some(b) = d.step().unwrap() {
+            got += b.len();
+        }
+        assert_eq!(got, 8000);
+        d.finish().unwrap();
+    }
+
+    #[test]
+    fn zstd_frame_checks() {
+        let data = sample();
+        // Concatenated frames and skippable frames.
+        let mut enc = skippable_frame(b"skip me");
+        enc.extend(zstd(b"first "));
+        enc.extend(skippable_frame(b""));
+        enc.extend(zstd(b"second"));
+        for size in [1, 4, enc.len()] {
+            assert_eq!(
+                decode(Coding::Zstd, &enc, size, BIG).unwrap(),
+                b"first second"
+            );
+        }
+        // A declared frame size, right (2-byte field: +256) and wrong.
+        let raw = vec![b'r'; 300];
+        let ok = zstd_frame(0x40, &[zstd_window(10), 44, 0], &[(0, 300, &raw)]);
+        assert_eq!(decode(Coding::Zstd, &ok, 7, BIG).unwrap(), raw);
+        let short = zstd_frame(0x40, &[zstd_window(10), 45, 0], &[(0, 300, &raw)]);
+        let single = zstd_frame(0x20, &[5], &[(0, 3, b"abc")]);
+        // Content checksum flipped.
+        let mut sum = zstd(&data);
+        let n = sum.len();
+        sum[n - 1] ^= 1;
+        // Window over 8 MiB; a dictionary; the reserved header bit; the
+        // reserved block type; an oversized block.
+        let window = zstd_frame(0, &[zstd_window(24)], &[(0, 3, b"abc")]);
+        let dict = zstd_frame(0x01, &[zstd_window(10), 7], &[(0, 3, b"abc")]);
+        let reserved = zstd_frame(0x08, &[zstd_window(10)], &[(0, 3, b"abc")]);
+        let block_type = zstd_frame(0, &[zstd_window(10)], &[(3, 3, b"abc")]);
+        let big_block = zstd_frame(0, &[zstd_window(20)], &[(1, ZSTD_MAX_BLOCK + 1, b"a")]);
+        for (what, bad) in [
+            ("size", short),
+            ("single segment size", single),
+            ("checksum", sum),
+            ("window", window),
+            ("dictionary", dict),
+            ("reserved bit", reserved),
+            ("block type", block_type),
+            ("block size", big_block),
+        ] {
+            assert!(
+                matches!(
+                    decode(Coding::Zstd, &bad, 5, BIG),
+                    Err(DecodeError::Corrupt("zstd", _))
+                ),
+                "{what}"
+            );
+        }
+        // The largest RFC 9659 window is accepted.
+        let eight = zstd_frame(0, &[zstd_window(23)], &[(0, 3, b"abc")]);
+        assert_eq!(decode(Coding::Zstd, &eight, 5, BIG).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn brotli_and_zstd_corrupt_truncated_and_trailing_data_are_errors() {
+        let data = sample();
+        let br = brotli(&data, 5, 22);
+        let zs = zstd(&data);
+        for (coding, enc) in [(Coding::Brotli, &br), (Coding::Zstd, &zs)] {
+            let name = coding.name();
+            // Truncated anywhere: refused at the end.
+            for cut in [1, 2, enc.len() / 2, enc.len() - 1] {
+                assert!(
+                    matches!(decode(coding, &enc[..cut], 100, BIG), Err(DecodeError::Corrupt(n, _)) if n == name),
+                    "{name} cut at {cut}"
+                );
+            }
+            // Not compressed at all.
+            assert!(
+                decode(coding, b"{\"plain\":\"json\", \"x\": 1}", 4, BIG).is_err(),
+                "{name}"
+            );
+            // An empty body stays empty.
+            assert_eq!(decode(coding, b"", 1, BIG).unwrap(), b"", "{name}");
+        }
+        // Data after the end of a brotli stream; after a zstd frame (not
+        // a frame).
+        let mut t = brotli(b"abc", 5, 22);
+        t.extend_from_slice(b"junk");
+        assert!(matches!(
+            decode(Coding::Brotli, &t, 3, BIG),
+            Err(DecodeError::Trailing("br"))
+        ));
+        let mut t = zstd(b"abc");
+        t.extend_from_slice(b"junk");
+        assert!(matches!(
+            decode(Coding::Zstd, &t, 3, BIG),
+            Err(DecodeError::Corrupt("zstd", _))
+        ));
+        // Corrupt brotli data.
+        let mut bad = br.clone();
+        for b in &mut bad[10..40] {
+            *b = !*b;
+        }
+        assert!(decode(Coding::Brotli, &bad, 64, BIG).is_err());
+        // A large-window brotli stream (RFC 7932 extension) is refused.
+        let params = brotli::enc::BrotliEncoderParams {
+            quality: 5,
+            lgwin: 25,
+            large_window: true,
+            ..Default::default()
+        };
+        let mut large = Vec::new();
+        brotli::BrotliCompress(&mut &data[..], &mut large, &params).unwrap();
+        assert!(matches!(
+            decode(Coding::Brotli, &large, 1000, BIG),
+            Err(DecodeError::Corrupt("br", _))
+        ));
+    }
+
+    /// Feeds `enc` in 4 KiB chunks with a 256 KiB allowance: the ratio cap
+    /// cuts it; (bytes handed out, compressed bytes fed, error).
+    fn bomb(coding: Coding, enc: &[u8]) -> (u64, u64, DecodeError) {
+        let mut d = Decoder::new(coding, 256 << 10);
+        let mut total = 0u64;
+        let mut fed = 0u64;
+        for c in enc.chunks(4096) {
+            fed += c.len() as u64;
+            d.push(Bytes::copy_from_slice(c));
+            loop {
+                match d.step() {
+                    Ok(Some(b)) => {
+                        assert!(b.len() <= MAX_STEP_OUTPUT, "{}", b.len());
+                        total += b.len() as u64;
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        assert!(matches!(d.step(), Ok(None)));
+                        return (total, fed, e);
+                    }
+                }
+            }
+        }
+        panic!("{coding:?} not cut: {total} bytes");
+    }
+
+    #[test]
+    fn brotli_and_zstd_decompression_bombs_are_cut() {
+        let zeros = vec![0u8; 16 << 20];
+        // brotli: 16 MiB of zeros in a few bytes.
+        let br = brotli(&zeros, 5, 22);
+        assert!(br.len() < 4096, "{}", br.len());
+        // zstd: RLE blocks, 4 bytes for 128 KiB each (128 KiB window).
+        let blocks: Vec<(u32, usize, &[u8])> =
+            (0..128).map(|_| (1, ZSTD_MAX_BLOCK, &b"\0"[..])).collect();
+        let zs = zstd_frame(0, &[zstd_window(17)], &blocks);
+        for (coding, enc) in [(Coding::Brotli, br), (Coding::Zstd, zs)] {
+            let (total, fed, err) = bomb(coding, &enc);
+            assert!(
+                matches!(err, DecodeError::TooLarge { .. }),
+                "{coding:?}: {err}"
+            );
+            assert!(
+                total <= (256 << 10) + fed * MAX_RATIO,
+                "{coding:?}: {total}"
+            );
+            // Within a generous allowance it decodes fully.
+            assert_eq!(
+                decode(coding, &enc, 4096, 16 << 20).unwrap().len(),
+                16 << 20
+            );
+        }
     }
 
     #[test]

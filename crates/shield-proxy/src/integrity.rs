@@ -1975,7 +1975,7 @@ mod tests {
             vec![("m1".to_string(), false), ("m2".to_string(), false)]
         );
 
-        let d = deps(one_shot_upstream("br", models.into_bytes()).await);
+        let d = deps(one_shot_upstream("compress", models.into_bytes()).await);
         let err = d.list_models().await.unwrap_err();
         assert!(err.contains("content coding"), "{err}");
     }

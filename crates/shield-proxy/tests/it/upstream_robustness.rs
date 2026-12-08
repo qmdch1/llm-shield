@@ -815,6 +815,17 @@ fn raw_deflate(data: &[u8]) -> Vec<u8> {
     miniz_oxide::deflate::compress_to_vec(data, 6)
 }
 
+fn br(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let params = brotli::enc::BrotliEncoderParams::default();
+    brotli::BrotliCompress(&mut &data[..], &mut out, &params).unwrap();
+    out
+}
+
+fn zstd(data: &[u8]) -> Vec<u8> {
+    ruzstd::encoding::compress_to_vec(data, ruzstd::encoding::CompressionLevel::Fastest)
+}
+
 /// Raw deflate of `data` ending with a sync flush (`finish`: the final
 /// block), as a compressing hop sends per event.
 fn deflate_flush(
@@ -878,8 +889,8 @@ fn assert_plain(headers: &HeaderMap, body: &str) {
 }
 
 /// A hop that compresses although Shield asks for `identity`: gzip,
-/// x-gzip and deflate (zlib-wrapped and raw) JSON bodies are decoded for
-/// chat, embeddings, models and upstream error bodies.
+/// x-gzip, deflate (zlib-wrapped and raw), br and zstd JSON bodies are
+/// decoded for chat, embeddings, models and upstream error bodies.
 #[tokio::test]
 async fn compressed_json_bodies_are_decoded() {
     let h = start("", "", "", Registry::new()).await;
@@ -891,6 +902,8 @@ async fn compressed_json_bodies_are_decoded() {
         ("deflate", zlib(&body)),
         ("deflate", raw_deflate(&body)),
         ("identity, gzip", gz(&body)),
+        ("br", br(&body)),
+        ("zstd", zstd(&body)),
     ] {
         h.script(encoded(200, "application/json", coding, enc, 7));
         let (status, headers, out) = h.chat_text(false).await;
@@ -904,11 +917,13 @@ async fn compressed_json_bodies_are_decoded() {
 
     // Embeddings.
     let emb = embeddings_body(3, 64);
-    h.script(encoded(200, "application/json", "gzip", gz(&emb), 512));
-    let r = embed(&h).await;
-    assert_eq!(r.status(), 200);
-    let v: Value = r.json().await.unwrap();
-    assert_eq!(v["data"].as_array().unwrap().len(), 3);
+    for (coding, enc) in [("gzip", gz(&emb)), ("br", br(&emb)), ("zstd", zstd(&emb))] {
+        h.script(encoded(200, "application/json", coding, enc, 512));
+        let r = embed(&h).await;
+        assert_eq!(r.status(), 200, "{coding}");
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["data"].as_array().unwrap().len(), 3, "{coding}");
+    }
 
     // Models (GET).
     let models = json!({"object":"list","data":[{"id":"m","object":"model","created":1,
@@ -946,12 +961,12 @@ async fn compressed_json_bodies_are_decoded() {
     assert_eq!(v["error"]["message"], "temperature must be non-negative");
 }
 
-/// A gzip SSE stream is decoded incrementally: events split across
+/// A compressed SSE stream is decoded incrementally: events split across
 /// compressed chunks reach the client whole, both for a body compressed at
-/// once (cut into 5-byte pieces) and for per-event flushes (each flushed
-/// block cut in half).
+/// once (cut into 5-byte pieces; gzip, br, zstd) and for per-event gzip
+/// flushes (each flushed block cut in half).
 #[tokio::test]
-async fn gzip_stream_with_events_split_across_chunks() {
+async fn compressed_stream_with_events_split_across_chunks() {
     let h = start("", "", "", Registry::new()).await;
     let mut events = vec![chunk(json!({"role":"assistant"}), Value::Null)];
     for i in 0..20 {
@@ -961,18 +976,19 @@ async fn gzip_stream_with_events_split_across_chunks() {
     events.push(DONE.into());
     let want: String = (0..20).map(|i| format!("w{i} ")).collect();
 
-    h.script(encoded(
-        200,
-        "text/event-stream",
-        "gzip",
-        gz(events.concat().as_bytes()),
-        5,
-    ));
-    let (status, headers, text) = h.chat_text(true).await;
-    assert_eq!(status, 200, "{text}");
-    assert!(headers.get("content-encoding").is_none());
-    assert_eq!(text_of(&text), want);
-    assert!(parse_sse(&text).1, "[DONE]: {text}");
+    let plain = events.concat();
+    for (coding, enc) in [
+        ("gzip", gz(plain.as_bytes())),
+        ("br", br(plain.as_bytes())),
+        ("zstd", zstd(plain.as_bytes())),
+    ] {
+        h.script(encoded(200, "text/event-stream", coding, enc, 5));
+        let (status, headers, text) = h.chat_text(true).await;
+        assert_eq!(status, 200, "{coding}: {text}");
+        assert!(headers.get("content-encoding").is_none());
+        assert_eq!(text_of(&text), want, "{coding}");
+        assert!(parse_sse(&text).1, "{coding} [DONE]: {text}");
+    }
 
     let mut e = miniz_oxide::deflate::core::CompressorOxide::new(
         miniz_oxide::deflate::core::create_comp_flags_from_zip_params(6, -15, 0),
@@ -1035,14 +1051,20 @@ async fn decompression_bombs_are_cut() {
     assert_error_end(&text, "upstream_response_too_large");
 }
 
-/// Codings Shield does not decode (`br`, `zstd`, two layers) keep the 502
+/// Codings Shield does not decode (`compress`, two layers) keep the 502
 /// `upstream_encoding`; a corrupt gzip body is a 502 when buffered and an
 /// error event once a stream has started.
 #[tokio::test]
 async fn unsupported_or_corrupt_encodings_are_refused() {
     let h = start("", "", "", Registry::new()).await;
     let body = gz(completion("x").to_string().as_bytes());
-    for coding in ["br", "zstd", "gzip, gzip", "compress", "identity, br"] {
+    for coding in [
+        "gzip, br",
+        "zstd, zstd",
+        "gzip, gzip",
+        "compress",
+        "identity, x-compress",
+    ] {
         for (stream, ct) in [(false, "application/json"), (true, "text/event-stream")] {
             h.script(encoded(200, ct, coding, body.clone(), 1024));
             let (status, _, text) = h.chat_text(stream).await;

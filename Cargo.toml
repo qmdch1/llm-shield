@@ -91,6 +91,12 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 # not needed for PaddleOCR graphs.
 tract-onnx = { version = "0.23.11", default-features = false }
 miniz_oxide = "0.9"
+# Upstream `br` / `zstd` response bodies (shield-proxy decode.rs): pure Rust
+# decoders. brotli-decompressor (Dropbox; BSD-3-Clause / MIT) forbids unsafe
+# code unless its `unsafe` feature is on; ruzstd (MIT) keeps `hash` for the
+# frames' XXH64 content checksums.
+brotli-decompressor = { version = "6.4.2", default-features = false, features = ["std"] }
+ruzstd = { version = "0.9.1", default-features = false, features = ["std", "hash"] }
 # Document inspection (shield-media::document). quick-xml: OOXML / ODF /
 # XMP parts (no DTD or entity expansion; namespaces resolved). weezl, crc32fast
 # and memchr are already in the tree (via image / png / tract): PDF LZW,
