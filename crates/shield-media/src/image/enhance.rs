@@ -79,8 +79,8 @@ pub(crate) fn invert(gray: &[u8]) -> Vec<u8> {
 
 /// Per-channel local contrast normalisation: for every channel the
 /// deviation from the local mean (box of `2r+1`) is divided by the local
-/// standard deviation; the largest deviation over the channels is drawn
-/// dark on white. Text whose colour differs from its surroundings by a
+/// standard deviation (and faded out where the neighbourhood is textured);
+/// the largest deviation over the channels is drawn dark on white. Text whose colour differs from its surroundings by a
 /// single level, or in a single channel, becomes black-on-white.
 pub(crate) fn local_contrast(
     rgb: &[u8],
@@ -127,7 +127,13 @@ pub(crate) fn local_contrast(
                 let mean = s / n;
                 let var = (q / n - mean * mean).max(0.0);
                 let v = f64::from(rgb[(y * w + x) * 3 + c]);
-                let z = ((v - mean).abs() / (var.sqrt() + 0.5)) as f32;
+                let sd = var.sqrt();
+                // Near-flat neighbourhoods only: hidden text sits one or
+                // two levels off a flat background; in textured areas
+                // (std >= 8 levels) everything visible is the base pass's
+                // job and amplifying the texture only breeds false text.
+                let flat = ((8.0 - sd) / 6.0).clamp(0.0, 1.0);
+                let z = ((v - mean).abs() / (sd + 0.5) * flat) as f32;
                 let o = &mut score[y * w + x];
                 if z > *o {
                     *o = z;

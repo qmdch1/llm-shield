@@ -355,7 +355,9 @@ pub(crate) fn parse_xmp(data: &[u8], container: &'static str, sink: &mut MetaSin
                     .find(|n| !n.starts_with("rdf:"))
                     .cloned()
                     .unwrap_or_else(|| "text".into());
-                sink.push(container, &format!("xmp:{field}"), &text);
+                if is_free_text(&text) {
+                    sink.push(container, &format!("xmp:{field}"), &text);
+                }
                 items += 1;
             }
             i = end;
@@ -411,8 +413,7 @@ pub(crate) fn parse_xmp(data: &[u8], container: &'static str, sink: &mut MetaSin
                 continue;
             }
             let v = decode_entities(v);
-            // Free text only: identifiers and numbers are noise.
-            if v.chars().any(char::is_whitespace) || !v.is_ascii() {
+            if is_free_text(&v) {
                 sink.push(container, &format!("xmp:{k}"), &v);
                 items += 1;
             }
@@ -422,6 +423,17 @@ pub(crate) fn parse_xmp(data: &[u8], container: &'static str, sink: &mut MetaSin
         }
         i += tag_end;
     }
+}
+
+/// XMP is full of numbers, dates, digests and ids (`uuid:...`,
+/// `xmp.iid:...`); only free text can carry an instruction.
+fn is_free_text(s: &str) -> bool {
+    let s = s.trim();
+    if s.chars().any(char::is_whitespace) || !s.is_ascii() {
+        return true;
+    }
+    let letters = s.chars().filter(char::is_ascii_alphabetic).count();
+    s.len() >= 24 && !s.contains(':') && letters * 2 >= s.len()
 }
 
 /// Length of the tag starting at `s[0] == '<'`, through `>`, honouring

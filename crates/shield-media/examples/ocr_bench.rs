@@ -5,7 +5,7 @@
 //! # inspect files
 //! cargo run --release -p shield-media --example ocr_bench -- <models_dir> a.png b.jpg
 //! # synthetic benchmark: 1024x1024 and 2048x2048 images with text
-//! cargo run --release -p shield-media --example ocr_bench -- <models_dir> --bench <fixture.png>
+//! cargo run --release -p shield-media --example ocr_bench -- <models_dir> --bench <fixture.png> [sides...]
 //! ```
 
 use std::time::{Duration, Instant};
@@ -108,14 +108,21 @@ fn main() {
     let t = Instant::now();
     let inspector = MediaInspector::new(&cfg).expect("load models");
     println!("models loaded in {:?}", t.elapsed());
-    let t = Instant::now();
-    inspector.warm_up().expect("warm up");
-    println!("warm-up in {:?}", t.elapsed());
+    if std::env::var_os("NO_WARMUP").is_none() {
+        let t = Instant::now();
+        inspector.warm_up().expect("warm up");
+        println!("warm-up in {:?}", t.elapsed());
+    }
     if rest.first().map(|s| s.as_str()) == Some("--bench") {
         let fixture = image::open(rest.get(1).expect("fixture path"))
             .unwrap()
             .to_luma8();
-        for side in [1024u32, 2048] {
+        let sides: Vec<u32> = if rest.len() > 2 {
+            rest[2..].iter().map(|s| s.parse().expect("side")).collect()
+        } else {
+            vec![1024, 2048]
+        };
+        for side in sides {
             let mut c = cfg.clone();
             c.image.max_side = side;
             let insp = MediaInspector::new(&c).unwrap();

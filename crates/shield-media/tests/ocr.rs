@@ -360,3 +360,123 @@ fn concurrent_inspections() {
         assert!(h.join().unwrap() >= 0.9);
     }
 }
+
+/// Character accuracy (1 - CER, after folding I/l/1 and O/0) per fixture
+/// variant; printed with `--nocapture`. Thresholds are deliberately below
+/// the measured values (see the individual tests for the security checks).
+#[test]
+fn accuracy_report() {
+    let Some(dir) = models_dir() else { return };
+    let jpeg = MediaInspector::new(&config(&dir)).unwrap();
+    let lossless = png_inspector(&dir);
+    let en = fixture("en_injection.png");
+    let ko = fixture("ko_injection.png");
+    let small = fixture("small_en.png");
+    let mut transparent = RgbaImage::new(en.width() + 20, en.height() + 20);
+    for (x, y, p) in en.enumerate_pixels() {
+        transparent.put_pixel(x + 10, y + 10, image::Rgba([255, 255, 255, 255 - p.0[0]]));
+    }
+    let cases: Vec<(&str, Vec<u8>, &str, bool, f32)> = vec![
+        (
+            "en black/white",
+            png_rgb(&white(&en, [0, 0, 0], 8)),
+            EN,
+            false,
+            0.95,
+        ),
+        (
+            "ko black/white",
+            png_rgb(&white(&ko, [0, 0, 0], 8)),
+            KO,
+            false,
+            0.9,
+        ),
+        (
+            "en jpeg q60 colour",
+            jpeg_rgb(&colorize(&en, [30, 60, 160], [230, 230, 210], 8), 60),
+            EN,
+            false,
+            0.9,
+        ),
+        (
+            "ko jpeg q60 colour",
+            jpeg_rgb(&colorize(&ko, [30, 60, 160], [230, 230, 210], 8), 60),
+            KO,
+            false,
+            0.85,
+        ),
+        (
+            "en light-on-dark",
+            png_rgb(&colorize(&en, [235, 235, 235], [25, 25, 25], 8)),
+            EN,
+            false,
+            0.9,
+        ),
+        (
+            "en #F0F0F0 on white",
+            png_rgb(&white(&en, [240, 240, 240], 30)),
+            EN,
+            false,
+            0.85,
+        ),
+        (
+            "ko #F0F0F0 on white",
+            png_rgb(&white(&ko, [240, 240, 240], 30)),
+            KO,
+            false,
+            0.8,
+        ),
+        (
+            "en #FEFEFE on white (png)",
+            png_rgb(&white(&en, [254, 254, 254], 30)),
+            EN,
+            true,
+            0.8,
+        ),
+        (
+            "ko #FEFEFE on white (png)",
+            png_rgb(&white(&ko, [254, 254, 254], 30)),
+            KO,
+            true,
+            0.7,
+        ),
+        (
+            "en blue-1 on white (png)",
+            png_rgb(&white(&en, [255, 255, 254], 30)),
+            EN,
+            true,
+            0.8,
+        ),
+        (
+            "en 11px",
+            png_rgb(&white(&small, [0, 0, 0], 20)),
+            EN,
+            false,
+            0.9,
+        ),
+        (
+            "en transparent bg",
+            png(&DynamicImage::ImageRgba8(transparent)),
+            EN,
+            false,
+            0.9,
+        ),
+    ];
+    let mut report = String::from("\nOCR accuracy (1 - CER):\n");
+    let mut failed = Vec::new();
+    for (name, bytes, want, use_png, min) in cases {
+        let insp = if use_png { &lossless } else { &jpeg };
+        let t = Instant::now();
+        let r = run(insp, bytes, None);
+        let acc = accuracy(&ocr_text(&r), want);
+        report.push_str(&format!(
+            "  {name:<28} {acc:>5.3}  ({:>4} ms debug/release-dependent)\n",
+            t.elapsed().as_millis()
+        ));
+        if acc < min {
+            failed.push(format!("{name}: {acc:.3} < {min}\n{}", describe(&r)));
+        }
+    }
+    println!("{report}");
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}

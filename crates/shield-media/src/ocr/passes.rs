@@ -75,6 +75,10 @@ pub(crate) fn ocr_frame(
 ) -> Result<Vec<Line>, MediaError> {
     let (w, h) = (f.width, f.height);
     let mut lines: Vec<Line> = Vec::new();
+    // Every box recognised so far (any pass) with its confidence: the
+    // skip rule needs positions, and `lines` folds repeated text at
+    // different positions into one line.
+    let mut read_boxes: Vec<([u32; 4], f32)> = Vec::new();
     let mut equalized: Option<Vec<u8>> = None;
     for pass in passes_for(f, cfg) {
         deadline.check("ocr")?;
@@ -134,18 +138,25 @@ pub(crate) fn ocr_frame(
         let n_boxes = boxes.len();
         for b in boxes {
             let bbox = b.scaled(1.0 / scale).aabb(w, h);
-            if already_read(&lines, pass, bbox, &base, &img, &b, scale) {
+            // Enhanced images turn gradients and texture into small
+            // blobs; a hidden instruction is a line of text, so small
+            // squarish boxes are not worth a recogniser run there.
+            if pass != OcrPass::Base && bbox[2] * 2 < bbox[3] * 3 && bbox[2] * bbox[3] < 400 {
+                continue;
+            }
+            if already_read(&read_boxes, pass, bbox, &base, &img, &b, scale) {
                 continue;
             }
             recognized += 1;
             let r = engine.recognize(&img, &b, deadline)?;
+            read_boxes.push((bbox, r.confidence));
             // Enhanced images produce more spurious boxes: a slightly
             // higher bar keeps their noise out (real hidden text reads
             // well once revealed).
             let min = if pass == OcrPass::Base {
                 cfg.min_confidence
             } else {
-                (cfg.min_confidence + 0.1).min(0.95)
+                (cfg.min_confidence + 0.2).min(0.95)
             };
             if r.confidence < min || text::alnum_count(&r.text) == 0 {
                 continue;
@@ -191,7 +202,7 @@ pub(crate) fn ocr_frame(
 ///   otherwise faint text hidden inside a visible line's box would never
 ///   be read.
 fn already_read(
-    lines: &[Line],
+    read: &[([u32; 4], f32)],
     pass: OcrPass,
     bbox: [u32; 4],
     base: &OcrImage<'_>,
@@ -199,24 +210,29 @@ fn already_read(
     b: &super::det::TextBox,
     scale: f32,
 ) -> bool {
-    let read = |l: &&Line| {
-        l.confidence >= 0.9
-            && (text::iou(l.bbox, bbox) >= 0.8
-                || text::same_row_part(bbox, l.bbox)
-                || text::containment(bbox, l.bbox) >= 0.8)
+    // Fragments (inverted / upscaled passes) only need a reasonably sure
+    // earlier reading; revealing passes need a sure one plus the ink check.
+    let min_conf = if matches!(pass, OcrPass::Inverted | OcrPass::SmallText) {
+        0.75
+    } else {
+        0.9
+    };
+    let covered = || {
+        read.iter().any(|&(rb, conf)| {
+            conf >= min_conf
+                && (text::iou(rb, bbox) >= 0.8
+                    || text::same_row_part(bbox, rb)
+                    || text::containment(bbox, rb) >= 0.8)
+        })
     };
     match pass {
         OcrPass::Base => false,
-        OcrPass::Inverted | OcrPass::SmallText => lines.iter().any(|l| read(&l)),
+        OcrPass::Inverted | OcrPass::SmallText => covered(),
         // Equalisation thickens strokes: compare with a looser tolerance.
         OcrPass::Contrast => {
-            lines.iter().any(|l| read(&l))
-                && !super::rec::ink_differs(base, img, &b.scaled(1.0 / scale), b, 2, 0.5)
+            covered() && !super::rec::ink_differs(base, img, &b.scaled(1.0 / scale), b, 2, 0.5)
         }
-        _ => {
-            lines.iter().any(|l| read(&l))
-                && !super::rec::ink_differs(base, img, &b.scaled(1.0 / scale), b, 1, 0.2)
-        }
+        _ => covered() && !super::rec::ink_differs(base, img, &b.scaled(1.0 / scale), b, 1, 0.2),
     }
 }
 
@@ -254,7 +270,7 @@ pub(crate) fn hidden_text_signals(lines: &[Line], rgb: &[u8], w: u32) -> Vec<Sig
     let mut under_alpha = Vec::new();
     let mut small = Vec::new();
     for l in lines.iter().filter(|l| l.frame == 0) {
-        let strong = l.confidence >= 0.75 && text::alnum_count(&l.text) >= 4;
+        let strong = l.confidence >= 0.8 && text::alnum_count(&l.text) >= 4;
         if l.first_pass == OcrPass::SmallText && !l.in_base {
             small.push(l);
         }
