@@ -12,3 +12,5 @@ integrity-baseline.json
 target-msrv/
 crates/shield-media/tools/gen-fixtures/target/
 crates/shield-media/tools/gen-fixtures/Cargo.lock
+crates/shield-media/tools/gen-audio-fixtures/target/
+crates/shield-media/tools/gen-audio-fixtures/Cargo.lock

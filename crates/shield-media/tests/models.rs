@@ -39,8 +39,9 @@ fn missing_models_are_a_typed_error() {
 #[test]
 fn tampered_model_is_refused() {
     let src = tempfile::tempdir().unwrap();
-    // Right size, wrong content.
-    for m in REGISTRY {
+    // Right size, wrong content (OCR files only: the speech weights are
+    // hundreds of MB; their checks are the same code).
+    for m in models::required(&[OcrLanguage::Korean, OcrLanguage::English]) {
         fs::write(src.path().join(m.file), vec![0u8; m.size as usize]).unwrap();
     }
     let e = models::verify(src.path(), &[OcrLanguage::Korean]).unwrap_err();
@@ -80,20 +81,31 @@ fn fetch_from_local_directory() {
         return;
     };
     let dst = tempfile::tempdir().unwrap();
+    // Every file but the speech weights (hundreds of MB; same code path).
+    let files: Vec<&'static models::ModelFile> =
+        REGISTRY.iter().filter(|m| m.size < 64 << 20).collect();
     let r = rt()
-        .block_on(models::fetch(dst.path(), &ModelSource::Dir(src.clone())))
+        .block_on(models::fetch_only(
+            dst.path(),
+            &ModelSource::Dir(src.clone()),
+            &files,
+        ))
         .unwrap();
-    assert_eq!(r.fetched.len(), REGISTRY.len());
+    assert_eq!(r.fetched.len(), files.len());
     models::verify(dst.path(), &[OcrLanguage::Korean, OcrLanguage::English]).unwrap();
     models::verify(dst.path(), &[OcrLanguage::English]).unwrap();
     // Second run: everything present, nothing rewritten.
     let r = rt()
-        .block_on(models::fetch(dst.path(), &ModelSource::Dir(src)))
+        .block_on(models::fetch_only(
+            dst.path(),
+            &ModelSource::Dir(src),
+            &files,
+        ))
         .unwrap();
     assert!(r.fetched.is_empty());
-    assert_eq!(r.present.len(), REGISTRY.len());
+    assert_eq!(r.present.len(), files.len());
     // Only the model files, no temporaries.
-    assert_eq!(fs::read_dir(dst.path()).unwrap().count(), REGISTRY.len());
+    assert_eq!(fs::read_dir(dst.path()).unwrap().count(), files.len());
 }
 
 #[test]

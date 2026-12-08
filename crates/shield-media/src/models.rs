@@ -22,6 +22,23 @@
 //! | `en_PP-OCRv5_rec_mobile.onnx` | recogniser: Latin only (`languages: [English]`) | 7.9 MB |
 //! | `ppocrv5_en_dict.txt` | its character dictionary (436 entries) | 1.4 KB |
 //!
+//! OpenAI Whisper speech-to-text checkpoints (multilingual, float32
+//! safetensors) from the `openai/whisper-*` Hugging Face repositories at
+//! pinned commits (released by OpenAI under MIT; the Hugging Face
+//! repositories declare Apache-2.0). Used by [`crate::audio`]; only the
+//! configured size is loaded ([`speech_required`]):
+//!
+//! | file | role | size |
+//! |---|---|---|
+//! | `whisper-small.safetensors` | Whisper small (244 M parameters), default | 967 MB |
+//! | `whisper-small.config.json` | its hyper-parameters | 2 KB |
+//! | `whisper-base.safetensors` | Whisper base (74 M parameters) | 290 MB |
+//! | `whisper-base.config.json` | its hyper-parameters | 2 KB |
+//! | `whisper-tokenizer.json` | multilingual vocabulary (shared by both) | 2.5 MB |
+//!
+//! [`fetch`] fetches every file (about 1.3 GB in total); [`fetch_only`]
+//! with [`required_for`] fetches what one configuration needs.
+//!
 //! # Air-gapped installs
 //!
 //! Download the files listed in [`REGISTRY`] on a connected machine (any
@@ -36,8 +53,9 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
+use crate::audio::SpeechModel;
 use crate::config::OcrLanguage;
-use crate::MediaError;
+use crate::{InspectConfig, MediaError};
 
 /// RapidOCR model repository revision the files are pinned to (tag v3.10.1).
 pub const REVISION: &str = "7d0781614ca1a83d5ad9603f713acb2e74855d72";
@@ -46,6 +64,22 @@ pub const REVISION: &str = "7d0781614ca1a83d5ad9603f713acb2e74855d72";
 macro_rules! base_url {
     () => {
         "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/7d0781614ca1a83d5ad9603f713acb2e74855d72"
+    };
+}
+
+/// Hugging Face commits the Whisper files are pinned to.
+pub const WHISPER_SMALL_REVISION: &str = "973afd24965f72e36ca33b3055d56a652f456b4d";
+pub const WHISPER_BASE_REVISION: &str = "e37978b90ca9030d5170a5c07aadb050351a65bb";
+
+macro_rules! whisper_small_url {
+    () => {
+        "https://huggingface.co/openai/whisper-small/resolve/973afd24965f72e36ca33b3055d56a652f456b4d"
+    };
+}
+
+macro_rules! whisper_base_url {
+    () => {
+        "https://huggingface.co/openai/whisper-base/resolve/e37978b90ca9030d5170a5c07aadb050351a65bb"
     };
 }
 
@@ -59,6 +93,13 @@ pub enum ModelRole {
     Recognizer(OcrLanguage),
     /// Character dictionary of the recogniser of a language.
     Dictionary(OcrLanguage),
+    /// Weights (safetensors) of a speech-to-text model.
+    SpeechWeights(SpeechModel),
+    /// Hyper-parameters (`config.json`) of a speech-to-text model.
+    SpeechConfig(SpeechModel),
+    /// Whisper's multilingual vocabulary (`tokenizer.json`), shared by
+    /// every Whisper size.
+    SpeechTokenizer,
 }
 
 /// One pinned model file.
@@ -141,6 +182,53 @@ pub const REGISTRY: &[ModelFile] = &[
         license: "Apache-2.0",
         role: ModelRole::Dictionary(OcrLanguage::English),
     },
+    ModelFile {
+        name: "Whisper small (multilingual) weights",
+        file: "whisper-small.safetensors",
+        url: concat!(whisper_small_url!(), "/model.safetensors"),
+        sha256: "1d7734884874f1a1513ed9aa760a4f8e97aaa02fd6d93a3a85d27b2ae9ca596b",
+        size: 966_995_080,
+        license: "Apache-2.0",
+        role: ModelRole::SpeechWeights(SpeechModel::WhisperSmall),
+    },
+    ModelFile {
+        name: "Whisper small config",
+        file: "whisper-small.config.json",
+        url: concat!(whisper_small_url!(), "/config.json"),
+        sha256: "e6a2b489da1b5aed65a8eb8d1e7466fa867ad5643a8bc138ba708bd56b2875c4",
+        size: 1_967,
+        license: "Apache-2.0",
+        role: ModelRole::SpeechConfig(SpeechModel::WhisperSmall),
+    },
+    ModelFile {
+        name: "Whisper base (multilingual) weights",
+        file: "whisper-base.safetensors",
+        url: concat!(whisper_base_url!(), "/model.safetensors"),
+        sha256: "07cadb9f25677c8d50df603e66a98fbd842cce45047139baeb16e6219a1e807b",
+        size: 290_403_936,
+        license: "Apache-2.0",
+        role: ModelRole::SpeechWeights(SpeechModel::WhisperBase),
+    },
+    ModelFile {
+        name: "Whisper base config",
+        file: "whisper-base.config.json",
+        url: concat!(whisper_base_url!(), "/config.json"),
+        sha256: "a153c53883a6799b6f056b4a8d1a515c9926d03994682ba88a7616618d7da0c1",
+        size: 1_983,
+        license: "Apache-2.0",
+        role: ModelRole::SpeechConfig(SpeechModel::WhisperBase),
+    },
+    ModelFile {
+        name: "Whisper multilingual tokenizer",
+        file: "whisper-tokenizer.json",
+        // Byte-identical in every openai/whisper-{tiny,base,small,medium}
+        // repository.
+        url: concat!(whisper_base_url!(), "/tokenizer.json"),
+        sha256: "27fc476bfe7f17299480be2273fc0608e4d5a99aba2ab5dec5374b4482d1a566",
+        size: 2_480_466,
+        license: "Apache-2.0",
+        role: ModelRole::SpeechTokenizer,
+    },
 ];
 
 /// The recogniser language used for `languages` (see
@@ -154,7 +242,7 @@ pub fn recognizer_language(languages: &[OcrLanguage]) -> OcrLanguage {
     }
 }
 
-/// Files needed for `languages`.
+/// OCR files needed for `languages`.
 pub fn required(languages: &[OcrLanguage]) -> Vec<&'static ModelFile> {
     let lang = recognizer_language(languages);
     REGISTRY
@@ -162,8 +250,34 @@ pub fn required(languages: &[OcrLanguage]) -> Vec<&'static ModelFile> {
         .filter(|m| match m.role {
             ModelRole::TextDetector => true,
             ModelRole::Recognizer(l) | ModelRole::Dictionary(l) => l == lang,
+            ModelRole::SpeechWeights(_)
+            | ModelRole::SpeechConfig(_)
+            | ModelRole::SpeechTokenizer => false,
         })
         .collect()
+}
+
+/// Speech-to-text files of `model`: config, tokenizer, weights (in that
+/// order).
+pub fn speech_required(model: SpeechModel) -> Vec<&'static ModelFile> {
+    [
+        ModelRole::SpeechConfig(model),
+        ModelRole::SpeechTokenizer,
+        ModelRole::SpeechWeights(model),
+    ]
+    .into_iter()
+    .filter_map(|role| REGISTRY.iter().find(|m| m.role == role))
+    .collect()
+}
+
+/// Every file `cfg` needs: the OCR files of `cfg.ocr.languages` plus, when
+/// audio is enabled, the files of `cfg.audio.model`.
+pub fn required_for(cfg: &InspectConfig) -> Vec<&'static ModelFile> {
+    let mut v = required(&cfg.ocr.languages);
+    if cfg.audio.enabled {
+        v.extend(speech_required(cfg.audio.model));
+    }
+    v
 }
 
 /// Model bytes read from disk and verified.
@@ -192,7 +306,7 @@ fn sha256_hex(data: &[u8]) -> String {
 }
 
 /// Reads and checks one file. `Err` is a one-line problem description.
-fn read_verified(dir: &Path, m: &ModelFile) -> Result<Vec<u8>, String> {
+pub(crate) fn read_verified(dir: &Path, m: &ModelFile) -> Result<Vec<u8>, String> {
     let path = dir.join(m.file);
     let meta = fs::metadata(&path).map_err(|e| format!("{}: {e}", m.file))?;
     if meta.len() != m.size {
@@ -243,6 +357,10 @@ pub fn load(models_dir: &Path, languages: &[OcrLanguage]) -> Result<LoadedModels
                 ModelRole::TextDetector => det = Some(data),
                 ModelRole::Recognizer(_) => rec = Some(data),
                 ModelRole::Dictionary(_) => dict = Some(data),
+                // Not returned by `required`.
+                ModelRole::SpeechWeights(_)
+                | ModelRole::SpeechConfig(_)
+                | ModelRole::SpeechTokenizer => {}
             },
             Err(p) => problems.push(p),
         }
@@ -343,6 +461,17 @@ fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> FetchError + '_ {
 /// (including redirects). Meant for the CLI / install step, not for the
 /// request path: it does blocking file I/O.
 pub async fn fetch(models_dir: &Path, source: &ModelSource) -> Result<FetchReport, FetchError> {
+    let all: Vec<&'static ModelFile> = REGISTRY.iter().collect();
+    fetch_only(models_dir, source, &all).await
+}
+
+/// [`fetch`] restricted to `files` (for example [`required_for`] of the
+/// configuration in use).
+pub async fn fetch_only(
+    models_dir: &Path,
+    source: &ModelSource,
+    files: &[&'static ModelFile],
+) -> Result<FetchReport, FetchError> {
     fs::create_dir_all(models_dir).map_err(io_err(models_dir))?;
     let mut report = FetchReport::default();
     let client = match source {
@@ -363,7 +492,7 @@ pub async fn fetch(models_dir: &Path, source: &ModelSource) -> Result<FetchRepor
                 })?,
         ),
     };
-    for m in REGISTRY {
+    for &m in files {
         if read_verified(models_dir, m).is_ok() {
             report.present.push(m.file);
             continue;
@@ -489,9 +618,31 @@ mod tests {
 
     #[test]
     fn registry_is_consistent() {
+        let mut files = std::collections::HashSet::new();
         for m in REGISTRY {
-            assert!(m.url.starts_with(base_url!()), "{}", m.url);
-            assert!(m.url.ends_with(m.file), "{}", m.url);
+            assert!(files.insert(m.file), "duplicate file name {}", m.file);
+            match m.role {
+                ModelRole::SpeechWeights(_)
+                | ModelRole::SpeechConfig(_)
+                | ModelRole::SpeechTokenizer => {
+                    assert!(
+                        m.url.starts_with(whisper_small_url!())
+                            || m.url.starts_with(whisper_base_url!()),
+                        "{}",
+                        m.url
+                    );
+                    let remote = m.url.rsplit('/').next().unwrap_or_default();
+                    assert!(
+                        ["model.safetensors", "config.json", "tokenizer.json"].contains(&remote),
+                        "{}",
+                        m.url
+                    );
+                }
+                _ => {
+                    assert!(m.url.starts_with(base_url!()), "{}", m.url);
+                    assert!(m.url.ends_with(m.file), "{}", m.url);
+                }
+            }
             assert_eq!(m.sha256.len(), 64);
             assert!(m
                 .sha256
@@ -499,6 +650,17 @@ mod tests {
                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
         }
         assert!(base_url!().contains(REVISION));
+        assert!(whisper_small_url!().contains(WHISPER_SMALL_REVISION));
+        assert!(whisper_base_url!().contains(WHISPER_BASE_REVISION));
+        for model in [SpeechModel::WhisperSmall, SpeechModel::WhisperBase] {
+            let f = speech_required(model);
+            assert_eq!(f.len(), 3);
+            assert_eq!(f[0].role, ModelRole::SpeechConfig(model));
+            assert_eq!(f[1].role, ModelRole::SpeechTokenizer);
+            assert_eq!(f[2].role, ModelRole::SpeechWeights(model));
+        }
+        let cfg = InspectConfig::default();
+        assert_eq!(required_for(&cfg).len(), 6);
         assert_eq!(
             required(&[OcrLanguage::Korean, OcrLanguage::English]).len(),
             3

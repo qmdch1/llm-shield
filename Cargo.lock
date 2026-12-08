@@ -1681,6 +1681,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanomp3-core"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63fa2238e662d3d3c1a71168b3278f23422cf9bf76f6943ee6b1c2581d74eb5c"
+
+[[package]]
 name = "ndarray"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2790,7 +2796,10 @@ dependencies = [
  "hex",
  "image",
  "miniz_oxide 0.9.1",
+ "nanomp3-core",
+ "ndarray",
  "reqwest",
+ "serde_json",
  "sha2",
  "tempfile",
  "thiserror",
