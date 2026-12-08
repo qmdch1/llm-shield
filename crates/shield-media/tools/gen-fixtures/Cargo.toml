@@ -1,0 +1,18 @@
+# Fixture generator for shield-media's tests. Deliberately NOT part of the
+# Shield workspace (own `[workspace]`): its font rasteriser (ab_glyph ->
+# ttf-parser) must not enter Shield's Cargo.lock. Run it only to regenerate
+# tests/fixtures/*.png (see src/main.rs).
+[package]
+name = "shield-media-gen-fixtures"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+
+[workspace]
+
+[dependencies]
+ab_glyph = "0.2.32"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+sha2 = "0.11"
+hex = "0.4"
