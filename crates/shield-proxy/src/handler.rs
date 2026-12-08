@@ -2116,11 +2116,11 @@ async fn media_refused(
         _ => {}
     }
     let message = match code {
-        "media_inspection_unavailable" => failure.message(),
+        "media_inspection_unavailable" => failure.message(item.kind),
         _ => format!(
             "{} was not forwarded because it could not be inspected: {}",
             media_label(item, n),
-            failure.message()
+            failure.message(item.kind)
         ),
     };
     let kind = if status.is_server_error() {

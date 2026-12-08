@@ -3,10 +3,14 @@
 //! forwarded.
 //!
 //! * The [`MediaInspector`] is built once at startup off the async runtime
-//!   ([`MediaService::load`], OCR plans warmed up). When the models are
-//!   missing or invalid, Shield still serves text, but every media item is
-//!   refused with 503 `media_inspection_unavailable` (fail-closed) until
-//!   `shield models fetch` was run and Shield restarted.
+//!   ([`MediaService::load`], OCR plans warmed up) and shared by every
+//!   request; nothing is loaded when `inbound.media.max_items` is 0. Its
+//!   engines are independent ([`Availability`]): when the OCR models are
+//!   missing, images and scanned document pages are refused with 503
+//!   `media_inspection_unavailable` (text-based documents and audio still
+//!   work); when the speech model is missing, audio is refused the same
+//!   way. Fail-closed until `shield models fetch` was run and Shield
+//!   restarted; text is always served.
 //! * Per item: the payload is base64-decoded (its size was checked from the
 //!   base64 length before), hashed (SHA-256), looked up in a bounded
 //!   verdict cache (key: SHA-256 + kind, declared type, file name and the
@@ -17,15 +21,23 @@
 //!   per-kind deadline (the inspector checks it itself; the request stops
 //!   waiting shortly after it: 503 `media_inspection_timeout`). The slot is
 //!   held by the blocking task, so an abandoned inspection still counts
-//!   against the concurrency until it ends.
+//!   against the concurrency until it ends. Audio has its own, smaller
+//!   pool of slots (`inbound.media.inspect.audio.concurrency`, default an
+//!   eighth of the cores, 1..=2): one transcription uses several cores for
+//!   seconds, and must neither starve image inspections nor be starved by
+//!   them.
 //! * Identical items of one request are inspected once.
 //!
-//! Chat clients resend the same images on every turn: without the cache
-//! each turn would run the OCR again (about 1-2 s per image).
+//! Chat clients resend the same images, files and clips on every turn:
+//! without the cache each turn would run the OCR / transcription again
+//! (about 1-2 s per image, seconds per audio clip). Documents and audio
+//! are cached like images (same key, the forwarded text / WAV is the
+//! cached value).
 //!
-//! Memory: about 240 MB for the models once, and up to ~250 MB per
-//! concurrent image inspection; the default concurrency is half the cores,
-//! at most 4.
+//! Memory: about 240 MB for the OCR models and about 1 GB for
+//! whisper-small (0.3 GB for whisper-base) once, up to ~250 MB per
+//! concurrent image inspection and 100-200 MB per audio inspection; the
+//! default concurrency is half the cores, at most 4 (audio: 1-2).
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
@@ -34,10 +46,11 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
-use shield_config::{Config, MediaOcrLanguage, MediaReencode};
+use shield_config::{Config, MediaOcrLanguage, MediaReencode, MediaSpeechModel};
+use shield_media::audio::SpeechModel;
 use shield_media::{
-    Forward, InspectConfig, Inspected, KindDeadlines, MediaError, MediaInput, MediaInspector,
-    OcrLanguage, Reencode,
+    Availability, Forward, InspectConfig, Inspected, KindDeadlines, MediaError, MediaInput,
+    MediaInspector, MediaKind, OcrLanguage, Reencode,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -94,7 +107,49 @@ pub fn inspect_config(cfg: &Config) -> InspectConfig {
         audio: Duration::from_secs(i.deadline_s.audio),
         document: Duration::from_secs(i.deadline_s.document),
     };
+    let a = &i.audio;
+    c.audio.enabled = a.enabled;
+    c.audio.model = match a.model {
+        MediaSpeechModel::WhisperSmall => SpeechModel::WhisperSmall,
+        MediaSpeechModel::WhisperBase => SpeechModel::WhisperBase,
+    };
+    c.audio.threads = a.effective_threads();
+    c.audio.max_duration = Duration::from_secs(a.max_duration_s);
     c
+}
+
+/// What is refused while `a` is incomplete, for messages.
+fn refused_kinds(a: &Availability) -> Vec<&'static str> {
+    let mut v = Vec::new();
+    if a.ocr.is_unavailable() {
+        v.push("images");
+        if a.document_ocr {
+            v.push("image-only (scanned) document pages");
+        }
+    }
+    if a.speech.is_unavailable() {
+        v.push("audio");
+    }
+    v
+}
+
+/// The `system.degraded` reason (startup, `--check`, `shield doctor`) for
+/// an incomplete [`Availability`]: the per-kind summary, what is refused,
+/// the fix and the file problems. `None` when every configured engine is
+/// ready.
+pub fn media_degraded_reason(a: &Availability) -> Option<String> {
+    if a.complete() {
+        return None;
+    }
+    Some(format!(
+        "{} — run `{FETCH_COMMAND} --dir {}` and restart Shield. Until then {} are refused \
+         (503 media_inspection_unavailable); text and the other media are served normally. \
+         Problems: {}",
+        a.summary(),
+        a.models_dir.display(),
+        refused_kinds(a).join(", "),
+        a.problems().join("; ")
+    ))
 }
 
 /// Why an item was not inspected.
@@ -145,12 +200,12 @@ impl Failure {
         }
     }
 
-    /// Client-facing explanation (never contains input bytes).
-    pub(crate) fn message(&self) -> String {
+    /// Client-facing explanation for an item of `kind` (never contains
+    /// input bytes).
+    pub(crate) fn message(&self, kind: MediaKind) -> String {
         match self {
-            Self::Media(MediaError::ModelsMissing { .. }) | Self::Unavailable(_) => {
-                unavailable_message()
-            }
+            Self::Media(MediaError::ModelsMissing { .. }) => unavailable_message(Some(kind)),
+            Self::Unavailable(_) => unavailable_message(None),
             Self::Media(e @ MediaError::Unsupported { .. }) => format!(
                 "{e}. This gateway inspects every image, audio clip and file before the model \
                  sees it and refuses what it cannot inspect."
@@ -170,13 +225,29 @@ impl Failure {
     }
 }
 
-/// Message of 503 `media_inspection_unavailable`.
-pub(crate) fn unavailable_message() -> String {
-    format!(
-        "This gateway cannot inspect images, audio or files right now (its media inspection \
-         models are missing or invalid; the operator must run `{FETCH_COMMAND}` and restart \
-         Shield), so requests with media are refused. Text-only requests work."
-    )
+/// Message of 503 `media_inspection_unavailable`: for one kind whose
+/// engine is missing, or (`None`) for media inspection as a whole.
+pub(crate) fn unavailable_message(kind: Option<MediaKind>) -> String {
+    let fix = format!("the operator must run `{FETCH_COMMAND}` and restart Shield");
+    match kind {
+        None => format!(
+            "This gateway cannot inspect images, audio or files right now (media inspection is \
+             not available; {fix}), so requests with media are refused. Text-only requests work."
+        ),
+        Some(MediaKind::Image) => format!(
+            "This gateway cannot inspect images right now (its OCR models are missing or \
+             invalid; {fix}), so the image was refused. Text-only requests work."
+        ),
+        Some(MediaKind::Audio) => format!(
+            "This gateway cannot inspect audio right now (its speech-to-text model is missing \
+             or invalid; {fix}), so the audio was refused. Text-only requests work."
+        ),
+        Some(MediaKind::Document) => format!(
+            "This gateway cannot read the image-only (scanned) pages of this document right \
+             now (its OCR models are missing or invalid; {fix}), so the document was refused. \
+             Text-based documents and text-only requests work."
+        ),
+    }
 }
 
 /// The inspection result of one item.
@@ -208,9 +279,22 @@ enum Status {
 #[derive(Debug, Clone)]
 pub struct MediaReady {
     pub models_dir: std::path::PathBuf,
+    /// Concurrent image / document inspections.
     pub concurrency: usize,
+    /// Concurrent audio inspections.
+    pub audio_concurrency: usize,
     pub cache_mb: u64,
     pub load_time: Duration,
+    /// Which kinds can be inspected (the engines that loaded).
+    pub availability: Availability,
+}
+
+impl MediaReady {
+    /// The `system.degraded` reason when an engine is missing (see
+    /// [`media_degraded_reason`]).
+    pub fn degraded(&self) -> Option<String> {
+        media_degraded_reason(&self.availability)
+    }
 }
 
 /// Media inspection state of an [`crate::AppState`].
@@ -219,8 +303,12 @@ pub(crate) struct MediaService {
     enabled: bool,
     cfg: InspectConfig,
     status: RwLock<Status>,
+    /// Image and document inspections.
     permits: Arc<Semaphore>,
     concurrency: usize,
+    /// Audio inspections (separate: each one uses several cores).
+    audio_permits: Arc<Semaphore>,
+    audio_concurrency: usize,
     queue_wait: Duration,
     cache_mb: u64,
     cache: VerdictCache,
@@ -232,12 +320,15 @@ impl MediaService {
     pub(crate) fn new(config: &Config) -> Self {
         let m = &config.inbound.media;
         let concurrency = m.inspect.effective_concurrency();
+        let audio_concurrency = m.inspect.audio.effective_concurrency();
         Self {
             enabled: m.enabled(),
             cfg: inspect_config(config),
             status: RwLock::new(Status::NotLoaded),
             permits: Arc::new(Semaphore::new(concurrency)),
             concurrency,
+            audio_permits: Arc::new(Semaphore::new(audio_concurrency)),
+            audio_concurrency,
             queue_wait: Duration::from_millis(m.inspect.queue_wait_ms),
             cache_mb: m.inspect.cache_mb,
             cache: VerdictCache::new(m.inspect.cache_mb.saturating_mul(1024 * 1024)),
@@ -272,9 +363,12 @@ impl MediaService {
         self.set(Status::Unavailable(reason));
     }
 
-    /// Builds the inspector (verifies and loads the models, compiles the
-    /// OCR plans) on a blocking thread and installs it. `Err` explains why
-    /// media will be refused; it names the fix.
+    /// Builds the inspector (verifies and loads the models that are
+    /// present, compiles the OCR plans) on a blocking thread and installs
+    /// it. Missing models do not fail the load: the kinds that need them
+    /// are refused ([`MediaReady::degraded`] says which and names the
+    /// fix). `Err` (invalid settings, a crash while loading) explains why
+    /// all media will be refused.
     pub(crate) async fn load(&self) -> Result<MediaReady, String> {
         let cfg = self.cfg.clone();
         let t0 = Instant::now();
@@ -287,11 +381,6 @@ impl MediaService {
         let dir = self.cfg.models_dir.display().to_string();
         let res = match res {
             Ok(Ok(insp)) => Ok(insp),
-            Ok(Err(e @ MediaError::ModelsMissing { .. })) => Err(format!(
-                "{e}; images, audio and files are refused (503 media_inspection_unavailable) \
-                 until the models are installed: run `{FETCH_COMMAND} --dir {dir}` and restart \
-                 Shield (the proxy serves text normally)"
-            )),
             Ok(Err(e)) => Err(format!(
                 "{e}; images, audio and files are refused (503 media_inspection_unavailable); \
                  check inbound.media.inspect and the models in {dir} (`{FETCH_COMMAND}`), then \
@@ -304,12 +393,15 @@ impl MediaService {
         };
         match res {
             Ok(insp) => {
+                let availability = insp.availability().clone();
                 self.install(Arc::new(insp));
                 Ok(MediaReady {
                     models_dir: self.cfg.models_dir.clone(),
                     concurrency: self.concurrency,
+                    audio_concurrency: self.audio_concurrency,
                     cache_mb: self.cache_mb,
                     load_time: t0.elapsed(),
+                    availability,
                 })
             }
             Err(why) => {
@@ -345,10 +437,30 @@ impl MediaService {
         self.cache_hits.load(Ordering::Relaxed)
     }
 
-    /// Takes every inspection slot (tests: saturation).
-    pub(crate) fn hold_all_slots(&self) -> Option<OwnedSemaphorePermit> {
-        let n = u32::try_from(self.concurrency).ok()?;
-        self.permits.clone().try_acquire_many_owned(n).ok()
+    /// Which kinds can be inspected (`None`: no inspector installed).
+    pub(crate) fn availability(&self) -> Option<Availability> {
+        self.ready()
+            .ok()
+            .map(|(insp, _)| insp.availability().clone())
+    }
+
+    /// The slots an item of `kind` runs in.
+    fn permits_for(&self, kind: MediaKind) -> &Arc<Semaphore> {
+        match kind {
+            MediaKind::Audio => &self.audio_permits,
+            MediaKind::Image | MediaKind::Document => &self.permits,
+        }
+    }
+
+    /// Takes every inspection slot of `kind`'s pool (tests: saturation).
+    pub(crate) fn hold_all_slots(&self, kind: MediaKind) -> Option<OwnedSemaphorePermit> {
+        let (sem, n) = match kind {
+            MediaKind::Audio => (&self.audio_permits, self.audio_concurrency),
+            MediaKind::Image | MediaKind::Document => (&self.permits, self.concurrency),
+        };
+        sem.clone()
+            .try_acquire_many_owned(u32::try_from(n).ok()?)
+            .ok()
     }
 
     /// Inspects `inputs` (in order). `Err((i, why))`: item `i` could not be
@@ -374,11 +486,18 @@ impl MediaService {
                 unique.push((i, key, input));
             }
         }
+        // A kind whose engine is not loaded is refused at once (no slot
+        // wait): 503 media_inspection_unavailable for that item.
+        for (i, _, input) in &unique {
+            if let Some(e) = inspector.availability().refusal(input.kind) {
+                return Err((*i, Failure::Media(e)));
+            }
+        }
         // Cached verdicts first; the rest is inspected with as many of the
-        // request's items in parallel as there are free slots. The bounded
-        // queue wait applies only while none of the request's own items is
-        // running: a request with many items on a small host waits for its
-        // own inspections, not for a timeout.
+        // request's items in parallel as there are free slots of their
+        // kind. The bounded queue wait applies only while none of the
+        // request's own items is running: a request with many items on a
+        // small host waits for its own inspections, not for a timeout.
         let mut done: HashMap<Key, (Arc<Inspected>, bool)> = HashMap::new();
         let mut pending = std::collections::VecDeque::new();
         for (i, key, input) in unique {
@@ -392,24 +511,15 @@ impl MediaService {
         }
         let mut running = futures::stream::FuturesUnordered::new();
         loop {
-            while let Some(&(next, _, _)) = pending.front() {
-                let permit = if running.is_empty() {
-                    match tokio::time::timeout(
-                        self.queue_wait,
-                        self.permits.clone().acquire_owned(),
-                    )
-                    .await
-                    {
-                        Ok(Ok(p)) => p,
-                        _ => return Err((next, Failure::Busy)),
-                    }
-                } else {
-                    match self.permits.clone().try_acquire_owned() {
-                        Ok(p) => p,
-                        Err(_) => break,
-                    }
+            // Start every pending item that has a free slot of its kind.
+            let mut idx = 0;
+            while idx < pending.len() {
+                let kind = pending[idx].2.kind;
+                let Ok(permit) = self.permits_for(kind).clone().try_acquire_owned() else {
+                    idx += 1;
+                    continue;
                 };
-                let Some((i, key, input)) = pending.pop_front() else {
+                let Some((i, key, input)) = pending.remove(idx) else {
                     break;
                 };
                 // Another request may have inspected the same item meanwhile.
@@ -419,6 +529,32 @@ impl MediaService {
                     continue;
                 }
                 running.push(self.run(inspector.clone(), i, key, input, permit));
+            }
+            if running.is_empty() {
+                // Nothing of this request runs: wait (bounded) for a slot
+                // for the first pending item.
+                let Some((next, kind)) = pending.front().map(|(i, _, x)| (*i, x.kind)) else {
+                    break;
+                };
+                let permit = match tokio::time::timeout(
+                    self.queue_wait,
+                    self.permits_for(kind).clone().acquire_owned(),
+                )
+                .await
+                {
+                    Ok(Ok(p)) => p,
+                    _ => return Err((next, Failure::Busy)),
+                };
+                let Some((i, key, input)) = pending.pop_front() else {
+                    break;
+                };
+                if let Some(hit) = self.cache.get(&key) {
+                    self.cache_hits.fetch_add(1, Ordering::Relaxed);
+                    done.insert(key, (hit, true));
+                    continue;
+                }
+                running.push(self.run(inspector.clone(), i, key, input, permit));
+                continue;
             }
             match futures::StreamExt::next(&mut running).await {
                 None => break,
@@ -674,7 +810,9 @@ mod tests {
             reason: "not yet",
         });
         assert_eq!((f.status(), f.code()), (415, "media_kind_unsupported"));
-        assert!(f.message().contains("refuses what it cannot inspect"));
+        assert!(f
+            .message(MediaKind::Audio)
+            .contains("refuses what it cannot inspect"));
         let f = Failure::Media(MediaError::ModelsMissing {
             dir: "/x".into(),
             problems: vec![],
@@ -683,7 +821,17 @@ mod tests {
             (f.status(), f.code()),
             (503, "media_inspection_unavailable")
         );
-        assert!(f.message().contains(FETCH_COMMAND));
+        for (kind, what) in [
+            (MediaKind::Image, "cannot inspect images"),
+            (MediaKind::Audio, "cannot inspect audio"),
+            (MediaKind::Document, "scanned"),
+        ] {
+            let m = f.message(kind);
+            assert!(m.contains(FETCH_COMMAND) && m.contains(what), "{m}");
+        }
+        assert!(Failure::Unavailable(String::new())
+            .message(MediaKind::Image)
+            .contains("images, audio or files"));
         assert_eq!(Failure::Busy.retry_after(), Some(RETRY_AFTER_S));
         assert_eq!(Failure::Busy.code(), "media_inspection_busy");
         assert_eq!(Failure::Timeout.status(), 503);
