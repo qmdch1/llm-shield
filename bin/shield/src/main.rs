@@ -5,6 +5,7 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+mod admin_ops;
 mod doctor;
 mod fdlimit;
 mod health;
@@ -34,7 +35,7 @@ use crate::preflight::{Preflight, ADMIN, EGRESS, KERNEL_DROP};
     name = "shield",
     version,
     about = "LLM Shield security reverse proxy",
-    after_help = "Quick start:\n  shield start                      (finds the local LLM automatically; LAN clients only)\n  shield set allow 203.0.113.0/24   (allow another client network)\n  shield set alert https://hooks.example.com/shield\n  shield set input block|alert|off\n  shield set output block|mask|mask-full|alert|off\n  shield status"
+    after_help = "Quick start:\n  shield start                      (finds the local LLM automatically; LAN clients only)\n  shield set allow 203.0.113.0/24   (allow another client network)\n  shield set alert https://hooks.example.com/shield\n  shield set input block|alert|off\n  shield set output block|mask|mask-full|alert|off\n  shield status\n\nBlocked clients (admin API):\n  shield blocks                     (active blocks)\n  shield why 203.0.113.7            (why: block state and recent events)\n  shield unblock 203.0.113.7 --note \"false positive\"\n  shield events --since 1h"
 )]
 struct Cli {
     /// Path to the YAML configuration file (default: $SHIELD_CONFIG,
@@ -72,6 +73,16 @@ enum Command {
     Doctor(doctor::DoctorArgs),
     /// Install or check the media inspection models: `shield models fetch`.
     Models(models::ModelsArgs),
+    /// Active blocks: target, scope, level, until, strikes (admin API).
+    Blocks(admin_ops::BlocksArgs),
+    /// Why a client is blocked: block state, block history and recent events.
+    Why(admin_ops::WhyArgs),
+    /// Release a client's blocks and reset its strikes and risk score (`--note` required).
+    Unblock(admin_ops::UnblockArgs),
+    /// Block a client: `--for 24h` or `--until <RFC 3339>`, `--reason` required.
+    Block(admin_ops::BlockArgs),
+    /// Recent security events: `--since 1h`, `--ip`, `--rule`, `--limit`.
+    Events(admin_ops::EventsArgs),
     /// Liveness probe for container health checks: GET /healthz, exit 0/1.
     #[command(hide = true)]
     Health(health::HealthArgs),
@@ -413,6 +424,19 @@ fn main() -> anyhow::Result<()> {
         Some(Command::Health(args)) => std::process::exit(health::run(args, cli.config.as_deref())),
         Some(Command::Models(args)) => {
             std::process::exit(models::run(args, cli.config.as_deref())?)
+        }
+        Some(Command::Blocks(args)) => {
+            std::process::exit(admin_ops::blocks(args, cli.config.as_deref()))
+        }
+        Some(Command::Why(args)) => std::process::exit(admin_ops::why(args, cli.config.as_deref())),
+        Some(Command::Unblock(args)) => {
+            std::process::exit(admin_ops::unblock(args, cli.config.as_deref()))
+        }
+        Some(Command::Block(args)) => {
+            std::process::exit(admin_ops::block(args, cli.config.as_deref()))
+        }
+        Some(Command::Events(args)) => {
+            std::process::exit(admin_ops::events(args, cli.config.as_deref()))
         }
         Some(Command::Doctor(mut args)) => {
             args.config = Some(setup::resolve_config_path(
