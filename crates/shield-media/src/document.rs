@@ -15,8 +15,13 @@
 //!    Office / OLE compound files (DOC, XLS, PPT, HWP 5, password-protected
 //!    OOXML), macro-enabled OOXML (DOCM, XLSM, XLSB, PPTM, add-ins and
 //!    templates), archives (ZIP, 7z, RAR, gzip, tar, ...), executables,
-//!    images (send them as image parts), PostScript/EPS, HWPX, EPUB, and
-//!    text that is not valid UTF-8 / UTF-16-with-BOM or contains NUL.
+//!    images (send them as image parts), PostScript/EPS, HWPX, EPUB, text
+//!    containing NUL and text whose legacy encoding cannot be determined
+//!    reliably. Text that is not UTF-8 / UTF-16-with-BOM is decoded from a
+//!    declared charset (MIME parameter, HTML meta, XML declaration) or a
+//!    detected CJK / Western encoding (EUC-KR / CP949, Shift_JIS, EUC-JP,
+//!    ISO-2022-JP, GBK, Big5, windows-1252; see `encoding.rs`) and
+//!    forwarded as UTF-8.
 //! 2. **Parse with limits** (see [`DocumentConfig`]): ZIP entries, total
 //!    and per-entry decompressed size and ratio, PDF objects, decoded
 //!    stream bytes, pages, nesting depth of forms / XObjects / XML,
@@ -102,6 +107,7 @@
 //! | `doc.ooxml_embedded_package` | Low | embedded OOXML package (chart data), not opened, not forwarded |
 //! | `doc.image_not_inspected` | Low | image skipped (codec, budget, disabled OCR) on a part that has text |
 //! | `doc.unmapped_text` | Low | glyphs without a Unicode mapping (forwarded as U+FFFD) |
+//! | `doc.text_encoding` | Info / Low | text decoded from a legacy encoding (which one, declared or detected); Low: invalid UTF-8 sequences replaced with U+FFFD |
 //! | `doc.text_truncated` | Low | forwarded text cut at `max_text_bytes` |
 //! | `doc.tracked_deletions` | Low | deleted text kept in tracked changes (extracted) |
 //! | `doc.filename_mismatch` | Low | file extension contradicts the content |
@@ -136,9 +142,11 @@
 //!   `Uni*` (UCS-2 / UTF-16 / UTF-8) predefined CMaps; other collections
 //!   (Japan1, GB1, CNS1) and byte CMaps (`KSCms-UHC-H`, ...) yield U+FFFD
 //!   (`doc.unmapped_text`; the model never sees the glyphs either).
-//!   Legacy 8-bit encodings in plain text (EUC-KR / CP949 CSV) are refused;
-//!   RTF `\'hh` is decoded for code page 1252 only (Word also writes
-//!   `\uN`, which is decoded).
+//! * Undeclared single-byte text other than Western (windows-1252) —
+//!   Cyrillic, Greek, Central European, ... — needs a `charset`
+//!   parameter; ambiguous or undecodable legacy text is refused. RTF
+//!   `\'hh` follows `\fcharset` / `\ansicpg` (Johab and Symbol give
+//!   U+FFFD).
 //! * Text drawn as vector outlines or inside tiling patterns / Type 3
 //!   glyph procedures is not extracted (it is not forwarded either).
 //! * Embedded files (PDF attachments, embedded Office packages) are not
@@ -148,6 +156,7 @@
 //!   rectangles / paths and images painted earlier on the PDF page, and
 //!   from run / paragraph / cell shading in DOCX.
 
+mod encoding;
 mod odf;
 mod ooxml;
 mod pdf;
@@ -456,6 +465,7 @@ pub(crate) fn inspect_with(
                 bytes,
                 enc,
                 declared.as_deref(),
+                input.declared_mime.as_deref(),
                 input.filename.as_deref(),
             )?
         }

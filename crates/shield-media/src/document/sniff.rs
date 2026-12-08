@@ -32,6 +32,8 @@ pub(crate) enum TextEncoding {
     },
     Utf16Le,
     Utf16Be,
+    /// Not Unicode: a legacy encoding decided by [`super::encoding`].
+    Legacy,
 }
 
 /// OOXML document kinds.
@@ -212,12 +214,20 @@ pub(crate) fn detect(b: &[u8]) -> Detected {
     if starts(b, b"MZ") {
         return refused("application/x-msdownload", "executables are refused");
     }
-    if let Some(other) = crate::sniff::identify_other(b) {
-        return refused(other, "not a supported document format");
+    match crate::sniff::identify_other(b) {
+        // Markup in a legacy encoding is text (SVG stays refused).
+        Some("text/html" | "application/xml") if super::encoding::looks_like_text(b) => {
+            return Detected::Text(TextEncoding::Legacy);
+        }
+        Some(other) => return refused(other, "not a supported document format"),
+        None => {}
+    }
+    if super::encoding::looks_like_text(b) {
+        return Detected::Text(TextEncoding::Legacy);
     }
     refused(
         "application/octet-stream",
-        "not a supported document format (PDF, OOXML, ODF, RTF, UTF-8 / UTF-16 text)",
+        "not a supported document format (PDF, OOXML, ODF, HWP / HWPX, DOC / XLS / PPT, RTF, text)",
     )
 }
 
@@ -271,9 +281,11 @@ fn text_encoding(b: &[u8]) -> Option<Detected> {
     Some(Detected::Text(TextEncoding::Utf8 { bom }))
 }
 
-/// Decodes text detected by [`detect`].
+/// Decodes text detected by [`detect`] (Unicode encodings only; legacy
+/// text goes through [`super::encoding::decode`]).
 pub(crate) fn decode_text(b: &[u8], enc: TextEncoding) -> String {
     match enc {
+        TextEncoding::Legacy => String::from_utf8_lossy(b).into_owned(),
         TextEncoding::Utf8 { bom } => {
             let body = if bom { &b[3..] } else { b };
             String::from_utf8_lossy(body).into_owned()

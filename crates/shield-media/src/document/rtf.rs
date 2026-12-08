@@ -1,11 +1,20 @@
 //! RTF: a bounded tokenizer that keeps the body text, footnotes, headers /
 //! footers, comments, field instructions and results, `\v` hidden text,
 //! and the `\info` metadata. Unicode comes from `\uN` (with `\ucN`
-//! fallback skipping); `\'hh` is decoded for code page 1252, other code
-//! pages give U+FFFD. Embedded OLE objects (`\object`, `\objdata`) are
+//! fallback skipping); `\'hh` and raw 8-bit bytes are decoded in the code
+//! page of the current font (`\fcharset` in the font table: Hangul 949,
+//! ShiftJIS 932, GB2312 936, Big5 950, Cyrillic 1251, ...) or else of the
+//! document (`\ansicpg`, default 1252), double-byte pairs included;
+//! unsupported code pages (Johab, Symbol) give U+FFFD
+//! (`doc.unmapped_text`). Embedded OLE objects (`\object`, `\objdata`) are
 //! reported as `doc.embedded_object` (High) — the classic RTF exploit
 //! vector — and PNG / JPEG pictures are OCR'd.
 
+use std::collections::HashMap;
+
+use encoding_rs::Encoding;
+
+use super::encoding::{for_codepage, is_lead_byte};
 use super::ooxml::{check_field, luminance};
 use super::{Ctx, Doc, ImageOutcome, Section};
 use crate::{MediaError, Severity, TextSource};
@@ -19,6 +28,8 @@ enum Dest {
     FldInst,
     Pict,
     ObjData,
+    /// Font table: `\fN` / `\fcharsetN` definitions, no text.
+    FontTbl,
 }
 
 #[derive(Debug, Clone)]
@@ -34,6 +45,97 @@ struct State {
     ignorable: bool,
     info_field: Option<String>,
     pict_ok: bool,
+    /// Current font (`\fN`), `None` = the default font (`\deffN`).
+    font: Option<i64>,
+}
+
+/// Code page of 8-bit text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cp {
+    W1252,
+    Enc(&'static Encoding),
+    Unsupported,
+}
+
+fn cp_of(codepage: i64) -> Cp {
+    match for_codepage(codepage) {
+        Some(e) if e == encoding_rs::WINDOWS_1252 => Cp::W1252,
+        Some(e) if e != encoding_rs::UTF_8 => Cp::Enc(e),
+        _ => Cp::Unsupported,
+    }
+}
+
+/// `\fcharsetN` -> code page (`None`: use `\ansicpg`).
+fn charset_cp(charset: i64) -> Option<i64> {
+    Some(match charset {
+        0..=2 => return None,
+        77 => 10000,
+        128 => 932,
+        129 => 949,
+        130 => 1361,
+        134 => 936,
+        136 => 950,
+        161 => 1253,
+        162 => 1254,
+        163 => 1258,
+        177 => 1255,
+        178 => 1256,
+        186 => 1257,
+        204 => 1251,
+        222 => 874,
+        238 => 1250,
+        _ => return None,
+    })
+}
+
+/// 8-bit text decoding state: document code page, font charsets and a
+/// pending lead byte of a double-byte character.
+#[derive(Debug)]
+struct CodePages {
+    ansi: Cp,
+    fonts: HashMap<i64, i64>,
+    deff: i64,
+    defining: Option<i64>,
+    lead: Option<u8>,
+}
+
+impl CodePages {
+    fn cp(&self, font: Option<i64>) -> Cp {
+        let f = font.unwrap_or(self.deff);
+        match self.fonts.get(&f).copied().and_then(charset_cp) {
+            Some(cp) => cp_of(cp),
+            None => self.ansi,
+        }
+    }
+
+    /// Decodes byte `v` (>= 0x80) of font `font`: `None` while a lead byte
+    /// waits for its trail byte, `Some(Err(()))` for an unmappable byte.
+    fn byte(&mut self, font: Option<i64>, v: u8) -> Option<Result<String, ()>> {
+        let enc = match self.cp(font) {
+            Cp::W1252 => return Some(Ok(cp1252(v).to_string())),
+            Cp::Unsupported => return Some(Err(())),
+            Cp::Enc(e) => e,
+        };
+        let pair;
+        let bytes: &[u8] = match self.lead.take() {
+            Some(l) => {
+                pair = [l, v];
+                &pair
+            }
+            None if is_lead_byte(enc, v) => {
+                self.lead = Some(v);
+                return None;
+            }
+            None => {
+                pair = [v, 0];
+                &pair[..1]
+            }
+        };
+        match enc.decode_without_bom_handling_and_without_replacement(bytes) {
+            Some(t) => Some(Ok(t.into_owned())),
+            None => Some(Err(())),
+        }
+    }
 }
 
 const CP1252_HIGH: [u16; 32] = [
@@ -52,7 +154,6 @@ pub(crate) fn cp1252(b: u8) -> char {
 }
 
 const SKIP_DESTS: &[&str] = &[
-    "fonttbl",
     "stylesheet",
     "listtable",
     "listoverridetable",
@@ -116,6 +217,7 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, b: &[u8]) -> Result<Doc, MediaError> {
         ignorable: false,
         info_field: None,
         pict_ok: false,
+        font: None,
     };
     let mut stack: Vec<State> = Vec::new();
     let mut body = String::new();
@@ -123,7 +225,13 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, b: &[u8]) -> Result<Doc, MediaError> {
     let mut instr = String::new();
     let mut colors: Vec<Option<(u8, u8, u8)>> = Vec::new();
     let mut cur_color: (Option<u8>, Option<u8>, Option<u8>) = (None, None, None);
-    let mut ansi_1252 = true;
+    let mut cps = CodePages {
+        ansi: Cp::W1252,
+        fonts: HashMap::new(),
+        deff: 0,
+        defining: None,
+        lead: None,
+    };
     let mut skip = 0u32;
     let mut hex = String::new();
     let mut pictures: Vec<Vec<u8>> = Vec::new();
@@ -174,9 +282,48 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, b: &[u8]) -> Result<Doc, MediaError> {
         }
     }
 
+    // Emits the outcome of [`CodePages::byte`].
+    fn emit_bytes(
+        out: Option<Result<String, ()>>,
+        st: &State,
+        body: &mut String,
+        meta: &mut String,
+        instr: &mut String,
+        colors: &[Option<(u8, u8, u8)>],
+        cx: &mut Ctx<'_>,
+    ) {
+        match out {
+            None => {}
+            Some(Ok(s)) => {
+                for ch in s.chars() {
+                    emit(ch, st, body, meta, instr, colors, cx);
+                }
+            }
+            Some(Err(())) => {
+                if st.dest == Dest::Body {
+                    cx.unmapped += 1;
+                }
+                emit('\u{FFFD}', st, body, meta, instr, colors, cx);
+            }
+        }
+    }
+
     while i < b.len() {
         cx.tick("document:rtf")?;
         let c = b[i];
+        // A lead byte not followed by its trail byte (line breaks between
+        // escapes are transparent).
+        if cps.lead.is_some()
+            && !(b[i..].starts_with(b"\\'") || c >= 0x80 || c == b'\r' || c == b'\n')
+        {
+            cps.lead = None;
+            if st.dest == Dest::Body {
+                cx.unmapped += 1;
+            }
+            emit(
+                '\u{FFFD}', &st, &mut body, &mut meta, &mut instr, &colors, cx,
+            );
+        }
         match c {
             b'{' => {
                 if stack.len() >= max_depth {
@@ -274,6 +421,10 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, b: &[u8]) -> Result<Doc, MediaError> {
                                 st.dest = Dest::ColorTbl;
                                 continue;
                             }
+                            "fonttbl" => {
+                                st.dest = Dest::FontTbl;
+                                continue;
+                            }
                             "info" => {
                                 st.dest = Dest::Info;
                                 continue;
@@ -343,7 +494,17 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, b: &[u8]) -> Result<Doc, MediaError> {
                             let n = usize::try_from(param.unwrap_or(0).max(0)).unwrap_or(0);
                             i = i.saturating_add(n).min(b.len());
                         }
-                        "ansicpg" => ansi_1252 = param == Some(1252),
+                        "ansicpg" => cps.ansi = cp_of(param.unwrap_or(1252)),
+                        "deff" => cps.deff = param.unwrap_or(0),
+                        "f" if st.dest == Dest::FontTbl => cps.defining = param,
+                        "f" => st.font = param,
+                        "fcharset" if st.dest == Dest::FontTbl => {
+                            if let (Some(f), Some(cs)) = (cps.defining, param) {
+                                if cps.fonts.len() < 4096 {
+                                    cps.fonts.insert(f, cs);
+                                }
+                            }
+                        }
                         "uc" => st.uc = u32::try_from(param.unwrap_or(1).clamp(0, 16)).unwrap_or(1),
                         "u" => {
                             let v = param.unwrap_or(0);
@@ -411,15 +572,12 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, b: &[u8]) -> Result<Doc, MediaError> {
                             continue;
                         }
                         if let Some(v) = v {
-                            let ch = if v < 0x80 || ansi_1252 {
-                                cp1252(v)
+                            let out = if v < 0x80 {
+                                Some(Ok(cp1252(v).to_string()))
                             } else {
-                                if matches!(st.dest, Dest::Body) {
-                                    cx.unmapped += 1;
-                                }
-                                '\u{FFFD}'
+                                cps.byte(st.font, v)
                             };
-                            emit(ch, &st, &mut body, &mut meta, &mut instr, &colors, cx);
+                            emit_bytes(out, &st, &mut body, &mut meta, &mut instr, &colors, cx);
                         }
                     }
                     b'\\' | b'{' | b'}' => {
@@ -469,16 +627,14 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, b: &[u8]) -> Result<Doc, MediaError> {
                             hex.push(char::from(c));
                         }
                     }
+                    Dest::FontTbl => {}
                     _ => {
-                        let ch = if c < 0x80 || ansi_1252 {
-                            cp1252(c)
+                        let out = if c < 0x80 {
+                            Some(Ok(cp1252(c).to_string()))
                         } else {
-                            if st.dest == Dest::Body {
-                                cx.unmapped += 1;
-                            }
-                            '\u{FFFD}'
+                            cps.byte(st.font, c)
                         };
-                        emit(ch, &st, &mut body, &mut meta, &mut instr, &colors, cx);
+                        emit_bytes(out, &st, &mut body, &mut meta, &mut instr, &colors, cx);
                     }
                 }
             }

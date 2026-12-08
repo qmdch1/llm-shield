@@ -105,6 +105,11 @@ memchr = "2.8"
 # (ndarray -> matrixmultiply SIMD sgemm, both already in the tree via tract).
 nanomp3-core = { version = "0.2.0", default-features = false }
 ndarray = { version = "0.17.2", default-features = false, features = ["std"] }
+# Legacy text encodings (shield-media::document): Mozilla's WHATWG
+# Encoding Standard decoders (EUC-KR / CP949, Shift_JIS, EUC-JP, GBK /
+# GB18030, Big5, ISO-8859-x, windows-125x) for plain text and RTF code
+# pages.
+encoding_rs = "0.8.44"
 
 # cli / observability
 clap = { version = "4.5", features = ["derive"] }
