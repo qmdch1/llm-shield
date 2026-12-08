@@ -104,9 +104,16 @@ jobs:
         run: cargo test -p shield-block --test kernel_real --locked --no-run
       - name: Run the real-nftables tests (as root, in private network namespaces)
         env:
-          SHIELD_REAL_NFT: "1"
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
-        run: cargo test -p shield-block --test kernel_real --locked -- --ignored --nocapture --test-threads=1
+          # The runner's sudo ignores -E, so pass the switch explicitly.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo env SHIELD_REAL_NFT=1
+        run: |
+          set -o pipefail
+          cargo test -p shield-block --test kernel_real --locked -- --ignored --nocapture --test-threads=1 2>&1 | tee kernel_real.log
+          # A skipped test passes silently: fail the job instead.
+          if grep -q '^skipped:' kernel_real.log; then
+            echo "::error::real-nftables tests were skipped (SHIELD_REAL_NFT did not reach the test binary)"
+            exit 1
+          fi
       - name: Diagnostics
         if: failure()
         run: |
