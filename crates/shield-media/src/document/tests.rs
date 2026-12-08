@@ -1809,8 +1809,8 @@ fn pdf_scans_in_jpx_jbig2_and_ccitt_are_ocrd() {
             "{filter}: {r:?}"
         );
     }
-    // CCITT whose Columns contradict the image width.
-    let d = format!("{gray1} /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns 100 >>");
+    // CCITT whose Columns make no sense for the image width.
+    let d = format!("{gray1} /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns 100000 >>");
     let (r, _) = run_scan(scanned_pdf(&[(d, G4_EN.to_vec())], ""));
     assert!(r.is_err());
 }
@@ -2429,6 +2429,9 @@ fn doc_text_fields_hidden_text_and_refusals() {
         .unwrap_err();
         assert!(matches!(e, MediaError::UnsupportedFormat { .. }), "{e}");
     }
+    // Word saves RTF as .doc: application/msword over RTF is accepted.
+    let r = run(rtf("saved as doc"), Some("application/msword"));
+    assert!(fwd(&r).contains("saved as doc"), "{}", dump(&r));
     // A declared XLS type for a DOC does not match.
     let e = run_cfg(
         doc,

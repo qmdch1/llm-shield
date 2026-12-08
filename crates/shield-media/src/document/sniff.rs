@@ -459,8 +459,9 @@ fn compatible(declared: Family, detected: Family) -> bool {
         (Family::Ooxml(_) | Family::Odf(_) | Family::Hwpx, Family::Zip) => true,
         // The same for OLE compound files.
         (Family::OleAny, Family::Ole(_)) | (Family::Ole(_), Family::OleAny) => true,
-        // RTF is a text format; content decides how it is parsed.
-        (Family::Text, Family::Rtf) => true,
+        // RTF is a text format; content decides how it is parsed. Word
+        // saves RTF as .doc too (declared application/msword).
+        (Family::Text | Family::Ole(OleKind::Doc), Family::Rtf) => true,
         _ => false,
     }
 }

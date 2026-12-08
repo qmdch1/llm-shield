@@ -425,10 +425,20 @@ fn property_sets(ole: &mut Ole<'_>, cx: &mut Ctx<'_>) -> Result<String, MediaErr
         ("\u{5}HwpSummaryInformation", SUMMARY_NAMES),
         ("\u{5}DocumentSummaryInformation", DOC_SUMMARY_NAMES),
     ] {
-        if let Some(data) = ole.read_opt(stream, cx)? {
-            if data.len() <= 4 << 20 {
-                read_property_set(&data, names, &mut out);
+        if !ole.is_stream(stream) {
+            continue;
+        }
+        // A damaged metadata stream is skipped (its text is neither
+        // inspected nor forwarded); budget and deadline errors are not.
+        let data = match ole.read(stream, cx) {
+            Ok(d) => d,
+            Err(e @ (MediaError::DeadlineExceeded { .. } | MediaError::TooLarge { .. })) => {
+                return Err(e)
             }
+            Err(_) => continue,
+        };
+        if data.len() <= 4 << 20 {
+            read_property_set(&data, names, &mut out);
         }
     }
     Ok(out)

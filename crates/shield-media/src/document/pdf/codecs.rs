@@ -193,12 +193,15 @@ pub(crate) fn ccitt(
 ) -> Result<Vec<u8>, String> {
     use hayro_ccitt::{CancelHandle, DecodeSettings, Decoder, EncodingMode};
     let k = int(parms, b"K", 0);
+    // Rows are decoded at /Columns and cropped / padded to the image width
+    // (like viewers); absurd widths are refused.
     let columns = int(parms, b"Columns", 1728);
-    if columns != i64::from(w) {
-        return Err(format!("CCITT: Columns {columns} != image width {w}"));
+    if !(1..=i64::from(w.max(1)) * 4).contains(&columns) {
+        return Err(format!("CCITT: Columns {columns} for an image {w} wide"));
     }
+    let columns = columns as u32;
     let settings = DecodeSettings {
-        columns: w,
+        columns,
         rows: u32::try_from(int(parms, b"Rows", i64::from(h)).clamp(0, i64::from(h))).unwrap_or(h),
         end_of_block: flag(parms, b"EndOfBlock", true),
         end_of_line: flag(parms, b"EndOfLine", false),
@@ -239,6 +242,7 @@ pub(crate) fn ccitt(
                 }
             };
             for &c in changes {
+                // Changes past the image width (Columns > Width) are cut.
                 let c = c.min(self.w);
                 if c > x {
                     put(x, c, color_white, &mut row);
@@ -297,7 +301,9 @@ mod tests {
         if let Ok(rows) = r {
             assert_eq!(rows.len(), 2 * 4);
         }
-        // Columns must match the image width.
+        // Columns that make no sense for the image width are refused.
+        d.0.push((b"Columns".to_vec(), Obj::Int(1000)));
+        d.0.remove(1);
         assert!(ccitt(&[0], Some(&d), (32, 4), later()).is_err());
     }
 
