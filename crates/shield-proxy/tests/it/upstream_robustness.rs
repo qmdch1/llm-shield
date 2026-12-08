@@ -220,7 +220,10 @@ async fn start(upstream: &str, stream: &str, inbound: &str, reg: Registry) -> H 
         addr,
         mock,
         sink,
-        client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        client: shield_proxy::tls::http_client_builder()
+            .no_proxy()
+            .build()
+            .unwrap(),
         _tx: tx,
     }
 }
@@ -1345,7 +1348,10 @@ async fn response_budget_exhaustion_is_503() {
         Registry::new(),
     )
     .await;
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = shield_proxy::tls::http_client_builder()
+        .no_proxy()
+        .build()
+        .unwrap();
     let send = || {
         client
             .post(format!("http://{addr}/v1/embeddings"))

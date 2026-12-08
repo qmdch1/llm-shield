@@ -1953,7 +1953,7 @@ mod tests {
             shared: std::sync::Arc::new(IntegrityShared::new(&cfg, Vec::new())),
             cfg,
             shadow: false,
-            client: reqwest::Client::new(),
+            client: crate::tls::http_client_builder().build().unwrap(),
             upstream_base,
             api_key: None,
             registry: Registry::new(),

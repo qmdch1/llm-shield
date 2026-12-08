@@ -413,7 +413,7 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let upstream = start_mock(&cli).await?;
     let shield = start_shield(upstream).await?;
-    let client = reqwest::Client::builder()
+    let client = shield_proxy::tls::http_client_builder()
         .no_proxy()
         .pool_max_idle_per_host(cli.concurrency)
         .build()?;

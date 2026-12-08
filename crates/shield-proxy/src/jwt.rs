@@ -294,7 +294,7 @@ impl JwksCache {
             refresh,
             max_age,
             min_refetch,
-            client: reqwest::Client::builder()
+            client: crate::tls::http_client_builder()
                 .timeout(JWKS_TIMEOUT)
                 .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()

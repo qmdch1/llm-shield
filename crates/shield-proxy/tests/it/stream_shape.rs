@@ -183,7 +183,10 @@ async fn coalescing_flushes_on_timer() {
         .await
         .unwrap();
     });
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = shield_proxy::tls::http_client_builder()
+        .no_proxy()
+        .build()
+        .unwrap();
     let started = Instant::now();
     let resp = client
         .post(format!("http://{addr}/v1/chat/completions"))

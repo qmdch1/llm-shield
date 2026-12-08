@@ -12,6 +12,8 @@ shield-config.workspace = true
 shield-history.workspace = true
 tokio.workspace = true
 reqwest.workspace = true
+# The crypto provider reqwest uses (ring; see the workspace Cargo.toml).
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 hmac.workspace = true

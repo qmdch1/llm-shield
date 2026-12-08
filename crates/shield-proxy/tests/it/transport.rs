@@ -394,7 +394,10 @@ async fn dual_stack_listener_applies_ipv4_lists() {
         None,
         std::future::pending(),
     ));
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = shield_proxy::tls::http_client_builder()
+        .no_proxy()
+        .build()
+        .unwrap();
     let resp = match client
         .get(format!("http://127.0.0.1:{port}/v1/models"))
         .bearer_auth(CLIENT_KEY)

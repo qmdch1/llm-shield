@@ -185,7 +185,7 @@ fn normalize_kind(k: &str) -> String {
 }
 
 pub fn http_client(timeout: Duration, insecure: bool) -> anyhow::Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+    Ok(shield_proxy::tls::http_client_builder()
         .timeout(timeout)
         .connect_timeout(timeout)
         .danger_accept_invalid_certs(insecure)

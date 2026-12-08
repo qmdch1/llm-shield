@@ -55,7 +55,14 @@ http-body-util = "0.1"
 bytes = "1"
 tower = { version = "0.5", features = ["util"] }
 rand = "0.10"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+# rustls only (no native-tls / OpenSSL). reqwest 0.13's `rustls` feature
+# brings aws-lc-rs (C, cmake); `rustls-no-provider` does not: every crate
+# that builds a client installs rustls' ring provider process-wide first
+# (`shield_proxy::tls::http_client_builder`, or the same one-liner where
+# shield-proxy is not a dependency); building a client without one panics.
+# Server certificates are verified by rustls-platform-verifier (the OS
+# trust store: ca-certificates on Linux, the keychain on macOS).
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 

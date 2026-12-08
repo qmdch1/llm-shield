@@ -571,6 +571,10 @@ pub fn test_event_body(event_id: &str, now: UtcDateTime, node: &str) -> String {
 
 /// Webhook HTTP client: vetted resolver, no redirects, no proxies.
 fn build_client(opts: &NotifyOptions) -> Result<reqwest::Client, String> {
+    // reqwest has no built-in crypto provider (`rustls-no-provider`, see
+    // the workspace Cargo.toml): install rustls' ring provider first (a
+    // no-op when one is installed already).
+    let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::Client::builder()
         .timeout(opts.timeout)
         .redirect(reqwest::redirect::Policy::none())

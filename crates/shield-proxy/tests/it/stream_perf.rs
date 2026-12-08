@@ -188,7 +188,10 @@ async fn stream_per_chunk_cost() {
     let (parts, chars) = build_body(CHUNKS);
     serde_floor(&parts);
     let up = start_upstream(parts).await;
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = shield_proxy::tls::http_client_builder()
+        .no_proxy()
+        .build()
+        .unwrap();
     let (direct, direct_len) = best_of(&client, &format!("http://{up}"), false).await;
     println!(
         "stream_perf: {CHUNKS} chunks, {chars} chars, upstream body {direct_len} bytes, direct {:.2} ms",
