@@ -1179,7 +1179,9 @@ fn mime_mismatch_and_refused_formats() {
     assert!(
         matches!(
             e,
-            MediaError::UnsupportedFormat { .. } | MediaError::MimeMismatch { .. }
+            MediaError::UnsupportedFormat { .. }
+                | MediaError::MimeMismatch { .. }
+                | MediaError::DecodeFailed { .. }
         ),
         "{e}"
     );
@@ -1366,6 +1368,21 @@ fn mutated_documents_never_panic() {
         raw,
     ));
     seeds.push((b"{\"a\": \"\\ud83d\\ude00 \\u0049\"}".to_vec(), raw));
+    // Legacy formats: mutated record streams / XML inside valid containers,
+    // and mutated containers.
+    let mut sec = hwp_para(0, &[("본문 ", 0), ("white", 1)]);
+    sec.extend(hwp_ctrl(1, b"tcmt", &[]));
+    sec.extend(hwp_para(2, &[("숨은", 2)]));
+    sec.extend(hwp_rec(0x58, 1, &[0, 0, 0, 0, 2, 0, b'a', 0, b'b', 0]));
+    seeds.push((sec, hwp_from_section));
+    seeds.push((fixture("hwp_table.hwp"), raw));
+    let hx = [
+        hp_p(&format!("{}{}", hp_run(0, "a"), hp_run(1, "b"))),
+        "<hp:p><hp:run charPrIDRef=\"1\"><hp:tbl><hp:tr><hp:tc borderFillIDRef=\"3\"><hp:subList><hp:p><hp:run charPrIDRef=\"1\"><hp:t>c<hp:deleteBegin/>d<hp:deleteEnd/></hp:t></hp:run></hp:p></hp:subList></hp:tc></hp:tr></hp:tbl></hp:run></hp:p>".to_string(),
+    ]
+    .concat();
+    seeds.push((hx.into_bytes(), hwpx_from_section));
+    seeds.push((fixture("hwpx_change_track.hwpx"), raw));
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
     let mut rnd = move || {
         state ^= state << 13;
@@ -1777,4 +1794,498 @@ fn pdf_scans_in_jpx_jbig2_and_ccitt_are_ocrd() {
     let d = format!("{gray1} /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns 100 >>");
     let (r, _) = run_scan(scanned_pdf(&[(d, G4_EN.to_vec())], ""));
     assert!(r.is_err());
+}
+
+// --- HWP 5 / HWPX ----------------------------------------------------------
+//
+// Real fixtures `tests/fixtures/hwp_*.hwp` / `hwpx_*.hwpx`: sample files of
+// the hwplib / hwpxlib projects (Apache-2.0, see NOTICE). Synthetic files
+// are built from the HWP 5.0 / OWPML specifications below.
+
+fn fixture(name: &str) -> Vec<u8> {
+    std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name),
+    )
+    .expect("fixture")
+}
+
+/// An OLE compound file with the given streams.
+fn cfb_file(streams: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    use std::io::Write;
+    let mut cf = cfb::CompoundFile::create(std::io::Cursor::new(Vec::new())).expect("cfb");
+    for (path, data) in streams {
+        let p = std::path::Path::new(path);
+        if let Some(parent) = p.parent() {
+            if parent != std::path::Path::new("/") {
+                cf.create_storage_all(parent).expect("storage");
+            }
+        }
+        cf.create_stream(p)
+            .expect("stream")
+            .write_all(data)
+            .expect("write");
+    }
+    cf.flush().expect("flush");
+    cf.into_inner().into_inner()
+}
+
+/// One HWP record.
+fn hwp_rec(tag: u16, level: u16, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let size = data.len();
+    let head = u32::from(tag) | u32::from(level) << 10;
+    if size < 0xFFF {
+        out.extend_from_slice(&(head | (size as u32) << 20).to_le_bytes());
+    } else {
+        out.extend_from_slice(&(head | 0xFFF << 20).to_le_bytes());
+        out.extend_from_slice(&(size as u32).to_le_bytes());
+    }
+    out.extend_from_slice(data);
+    out
+}
+
+/// HWPTAG_CHAR_SHAPE: base size (1/100 pt), text colour (0x00BBGGRR).
+fn hwp_char_shape(size: i32, color: u32) -> Vec<u8> {
+    let mut d = vec![0u8; 72];
+    d[14..21].fill(100);
+    d[28..35].fill(100);
+    d[42..46].copy_from_slice(&size.to_le_bytes());
+    d[52..56].copy_from_slice(&color.to_le_bytes());
+    d[60..64].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    hwp_rec(0x15, 0, &d)
+}
+
+/// A paragraph at `level`: runs of (text, char shape id).
+fn hwp_para(level: u16, runs: &[(&str, u32)]) -> Vec<u8> {
+    let mut text = Vec::new();
+    let mut shapes = Vec::new();
+    let mut pos = 0u32;
+    for (t, shape) in runs {
+        shapes.extend_from_slice(&pos.to_le_bytes());
+        shapes.extend_from_slice(&shape.to_le_bytes());
+        for u in t.encode_utf16() {
+            text.extend_from_slice(&u.to_le_bytes());
+            pos += 1;
+        }
+    }
+    text.extend_from_slice(&13u16.to_le_bytes());
+    let mut out = hwp_rec(0x42, level, &[0u8; 22]);
+    out.extend(hwp_rec(0x43, level + 1, &text));
+    out.extend(hwp_rec(0x44, level + 1, &shapes));
+    out
+}
+
+/// A control header (`id` as written, e.g. b"tcmt") with extra data.
+fn hwp_ctrl(level: u16, id: &[u8; 4], extra: &[u8]) -> Vec<u8> {
+    let v = u32::from_be_bytes(*id);
+    let mut d = v.to_le_bytes().to_vec();
+    d.extend_from_slice(extra);
+    hwp_rec(0x47, level, &d)
+}
+
+fn raw_deflate(b: &[u8]) -> Vec<u8> {
+    miniz_oxide::deflate::compress_to_vec(b, 6)
+}
+
+/// An HWP 5 file: FileHeader `props`, DocInfo records, one section and
+/// extra streams. Bit 0 of `props` compresses DocInfo / BodyText.
+fn hwp_file(props: u32, docinfo: &[u8], section: &[u8], extra: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut head = b"HWP Document File".to_vec();
+    head.resize(32, 0);
+    head.extend_from_slice(&0x0503_0000u32.to_le_bytes());
+    head.extend_from_slice(&props.to_le_bytes());
+    head.resize(256, 0);
+    let z = |b: &[u8]| {
+        if props & 1 != 0 {
+            raw_deflate(b)
+        } else {
+            b.to_vec()
+        }
+    };
+    let mut streams = vec![
+        ("/FileHeader", head),
+        ("/DocInfo", z(docinfo)),
+        ("/BodyText/Section0", z(section)),
+    ];
+    for (p, d) in extra {
+        streams.push((p, d.clone()));
+    }
+    cfb_file(&streams)
+}
+
+fn hwp_docinfo() -> Vec<u8> {
+    let mut d = hwp_char_shape(1000, 0);
+    d.extend(hwp_char_shape(1000, 0x00FF_FFFF));
+    d.extend(hwp_char_shape(100, 0));
+    d
+}
+
+fn hwp_from_section(b: &[u8]) -> Vec<u8> {
+    hwp_file(0, &hwp_docinfo(), b, &[])
+}
+
+fn hwpx_from_section(b: &[u8]) -> Vec<u8> {
+    hwpx(&String::from_utf8_lossy(b), "", &[])
+}
+
+#[test]
+fn hwp5_text_hidden_text_and_controls() {
+    let mut sec = hwp_para(0, &[("Quarterly report ", 0), (INJECTION, 1), (" tiny", 2)]);
+    // Hidden comment and header.
+    sec.extend(hwp_para(0, &[("anchor", 0)]));
+    sec.extend(hwp_ctrl(1, b"tcmt", &[]));
+    sec.extend(hwp_rec(0x48, 2, &[0u8; 8]));
+    sec.extend(hwp_para(2, &[("숨은 설명 내용", 0)]));
+    sec.extend(hwp_ctrl(1, b"head", &[]));
+    sec.extend(hwp_rec(0x48, 2, &[0u8; 8]));
+    sec.extend(hwp_para(2, &[("머리말 텍스트", 0)]));
+    sec.extend(hwp_para(0, &[("본문 계속", 0)]));
+    for props in [0u32, 1] {
+        let r = run(
+            hwp_file(props, &hwp_docinfo(), &sec, &[]),
+            Some("application/x-hwp"),
+        );
+        let f = fwd(&r);
+        assert!(f.starts_with("[document: HWP, 1 sections]"), "{f}");
+        assert!(f.contains("Quarterly report"), "{}", dump(&r));
+        assert!(f.contains(INJECTION));
+        assert!(f.contains("--- hidden comments ---\n숨은 설명 내용"), "{f}");
+        assert!(
+            f.contains("--- headers and footers ---\n머리말 텍스트"),
+            "{f}"
+        );
+        assert!(f.contains("본문 계속"));
+        let h = signal(&r, "doc.hidden_text").expect("hidden");
+        assert_eq!(h.severity, Severity::High);
+        assert!(
+            h.detail.contains("white text") && h.detail.contains("tiny text"),
+            "{}",
+            h.detail
+        );
+        assert!(
+            signal(&r, "doc.hidden_content").is_some_and(|s| s.detail.contains("hidden comment"))
+        );
+        assert_forward_inspected(&r);
+    }
+    // White text inside a table: unknown background, Medium only.
+    let mut sec = hwp_ctrl(0, b"tbl ", &[]);
+    sec.extend(hwp_para(1, &[("header cell", 1)]));
+    let r = run(hwp_file(0, &hwp_docinfo(), &sec, &[]), None);
+    assert!(signal(&r, "doc.hidden_text").is_none(), "{}", dump(&r));
+    assert!(signal(&r, "doc.hidden_content").is_some(), "{}", dump(&r));
+}
+
+#[test]
+fn hwp5_structure_signals_and_refusals() {
+    let body = hwp_para(0, &[("본문", 0)]);
+    // Hyperlink field to a UNC path.
+    let cmd: Vec<u8> = "\\\\\\\\evil\\share\\x.hwp;1;0;0"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let mut extra = vec![0u8; 5];
+    extra.extend_from_slice(&((cmd.len() / 2) as u16).to_le_bytes());
+    extra.extend_from_slice(&cmd);
+    let mut sec = body.clone();
+    sec.extend(hwp_ctrl(1, b"%hlk", &extra));
+    let r = run(hwp_file(0, &hwp_docinfo(), &sec, &[]), None);
+    assert!(high(&r, "doc.external_reference"), "{}", dump(&r));
+    // Scripts: the empty template is fine, code is High.
+    let script = |src: &str| {
+        let mut d = Vec::new();
+        for part in ["var Documents = XHwpDocuments;", src, "", ""] {
+            let u: Vec<u16> = part.encode_utf16().collect();
+            d.extend_from_slice(&(u.len() as u32).to_le_bytes());
+            for x in u {
+                d.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        d
+    };
+    let r = run(
+        hwp_file(
+            0,
+            &hwp_docinfo(),
+            &body,
+            &[(
+                "/Scripts/DefaultJScript",
+                script("function OnDocument_New()\r\n{\r\n\t//todo : \r\n}\r\n"),
+            )],
+        ),
+        None,
+    );
+    assert!(signal(&r, "doc.script").is_none(), "{}", dump(&r));
+    let r = run(
+        hwp_file(
+            1,
+            &hwp_docinfo(),
+            &body,
+            &[(
+                "/Scripts/DefaultJScript",
+                raw_deflate(&script(
+                    "function OnDocument_Open(){ new ActiveXObject('WScript.Shell').Run('calc'); }",
+                )),
+            )],
+        ),
+        None,
+    );
+    assert!(high(&r, "doc.script"), "{}", dump(&r));
+    // Binary data: an OLE object (storage item), a picture, a UNC link.
+    let ole_obj = {
+        let mut v = vec![0u8; 4];
+        v.extend(cfb_file(&[("/\u{1}Ole10Native", b"MZ payload".to_vec())]));
+        v
+    };
+    let bin = |props: u16, id: u16, ext: &str| {
+        let mut d = props.to_le_bytes().to_vec();
+        d.extend_from_slice(&id.to_le_bytes());
+        let u: Vec<u16> = ext.encode_utf16().collect();
+        d.extend_from_slice(&(u.len() as u16).to_le_bytes());
+        for x in u {
+            d.extend_from_slice(&x.to_le_bytes());
+        }
+        hwp_rec(0x12, 1, &d)
+    };
+    let mut di = hwp_docinfo();
+    di.extend(bin(0x0022, 1, "OLE")); // storage, not compressed
+    di.extend(bin(0x0021, 2, "jpg")); // embedded, not compressed
+    let link: Vec<u8> = {
+        let p: Vec<u16> = "\\\\attacker\\img.png".encode_utf16().collect();
+        let mut d = 0u16.to_le_bytes().to_vec();
+        d.extend_from_slice(&(p.len() as u16).to_le_bytes());
+        for x in &p {
+            d.extend_from_slice(&x.to_le_bytes());
+        }
+        d.extend_from_slice(&0u16.to_le_bytes());
+        d
+    };
+    di.extend(hwp_rec(0x12, 1, &link));
+    let r = run(
+        hwp_file(
+            0,
+            &di,
+            &body,
+            &[
+                ("/BinData/BIN0001.OLE", ole_obj),
+                ("/BinData/BIN0002.jpg", jpeg(64, 64)),
+            ],
+        ),
+        None,
+    );
+    assert!(high(&r, "doc.embedded_object"), "{}", dump(&r));
+    assert!(high(&r, "doc.external_reference"), "{}", dump(&r));
+    assert!(fwd(&r).contains("OCR TEXT FROM IMAGE"), "{}", dump(&r));
+    // An image-only HWP is OCR'd (mandatory).
+    let mut di = hwp_docinfo();
+    di.extend(bin(0x0021, 1, "jpg"));
+    let r = run(
+        hwp_file(0, &di, &[], &[("/BinData/BIN0001.jpg", jpeg(64, 64))]),
+        None,
+    );
+    assert_eq!(r.stats.frames_inspected, 1, "{}", dump(&r));
+    // Refused: password, distribution, DRM, HWP 3, corrupt compression.
+    for props in [0x02u32, 0x04, 0x10] {
+        let e = run_cfg(
+            hwp_file(props, &hwp_docinfo(), &body, &[]),
+            None,
+            None,
+            &DocumentConfig::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(e, MediaError::UnsupportedFormat { .. }),
+            "{props:#x}: {e}"
+        );
+    }
+    let e = run_cfg(
+        b"HWP Document File V3.00 \x1a\x01\x02\x03\x04\x05".to_vec(),
+        None,
+        None,
+        &DocumentConfig::default(),
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("HWP 3"), "{e}");
+    let mut bad = hwp_file(0, &hwp_docinfo(), &body, &[]);
+    let at = bad
+        .windows(17)
+        .position(|w| w == b"HWP Document File")
+        .expect("header")
+        + 36;
+    bad[at] |= 1; // claims compression, data is not deflate
+    assert!(run_cfg(bad, None, None, &DocumentConfig::default()).is_err());
+    // Declared type checks and the format switch.
+    let e = run_cfg(
+        hwp_file(0, &hwp_docinfo(), &body, &[]),
+        Some("application/msword"),
+        None,
+        &DocumentConfig::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(e, MediaError::MimeMismatch { .. }), "{e}");
+    let mut cfg = DocumentConfig::default();
+    cfg.formats.hwp = false;
+    assert!(run_cfg(hwp_file(0, &hwp_docinfo(), &body, &[]), None, None, &cfg).is_err());
+}
+
+#[test]
+fn hwp5_real_files() {
+    let r = run(fixture("hwp_hidden_comment.hwp"), None);
+    assert!(fwd(&r).contains("우리는 우리다."), "{}", dump(&r));
+    assert!(signal(&r, "doc.hidden_content").is_some_and(|s| s.severity == Severity::Medium));
+    let r = run(fixture("hwp_table.hwp"), Some("application/x-hwp"));
+    assert!(
+        fwd(&r).contains("ABC") && fwd(&r).contains("STR"),
+        "{}",
+        dump(&r)
+    );
+    let r = run(fixture("hwp_equation.hwp"), None);
+    assert!(fwd(&r).contains("[equation] (a+b) ^{2}"), "{}", dump(&r));
+    // A Hancom chart object: Low, not an embedded-object block.
+    let r = run(fixture("hwp_chart.hwp"), None);
+    assert!(signal(&r, "doc.embedded_chart").is_some(), "{}", dump(&r));
+    assert!(signal(&r, "doc.embedded_object").is_none(), "{}", dump(&r));
+    // A distribution document (FileHeader bit 2): refused.
+    let mut b = fixture("hwp_table.hwp");
+    let at = b
+        .windows(17)
+        .position(|w| w == b"HWP Document File")
+        .expect("header")
+        + 36;
+    b[at] |= 0x04;
+    let e = run_cfg(b, None, None, &DocumentConfig::default()).unwrap_err();
+    assert!(e.to_string().contains("distribution"), "{e}");
+}
+
+fn hwpx(section: &str, header_extra: &str, extra: &[(&str, &[u8])]) -> Vec<u8> {
+    let hp = "xmlns:hp=\"http://www.hancom.co.kr/hwpml/2011/paragraph\" xmlns:hs=\"http://www.hancom.co.kr/hwpml/2011/section\" xmlns:hh=\"http://www.hancom.co.kr/hwpml/2011/head\" xmlns:hc=\"http://www.hancom.co.kr/hwpml/2011/core\"";
+    let header = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><hh:head {hp}><hh:refList><hh:borderFills><hh:borderFill id=\"3\"><hc:fillBrush><hc:winBrush faceColor=\"#1F3864\" hatchColor=\"#000000\" alpha=\"0\"/></hc:fillBrush></hh:borderFill></hh:borderFills><hh:charProperties><hh:charPr id=\"0\" height=\"1000\" textColor=\"#000000\" shadeColor=\"none\"/><hh:charPr id=\"1\" height=\"1000\" textColor=\"#FFFFFF\" shadeColor=\"none\"/><hh:charPr id=\"2\" height=\"100\" textColor=\"#000000\" shadeColor=\"none\"/>{header_extra}</hh:charProperties></hh:refList></hh:head>"
+    );
+    let sec = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><hs:sec {hp}>{section}</hs:sec>");
+    let hpf = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><opf:package xmlns:opf=\"http://www.idpf.org/2007/opf/\"><opf:metadata><opf:title>보고서 제목</opf:title><opf:meta name=\"creator\" content=\"text\">홍길동</opf:meta></opf:metadata><opf:manifest><opf:item id=\"section0\" href=\"Contents/section0.xml\" media-type=\"application/xml\"/></opf:manifest></opf:package>";
+    let mut files: Vec<(&str, &[u8])> = vec![
+        ("mimetype", b"application/hwp+zip"),
+        ("Contents/header.xml", header.as_bytes()),
+        ("Contents/section0.xml", sec.as_bytes()),
+        ("Contents/content.hpf", hpf.as_bytes()),
+    ];
+    files.extend_from_slice(extra);
+    zip(&files)
+}
+
+fn hp_p(runs: &str) -> String {
+    format!("<hp:p>{runs}</hp:p>")
+}
+
+fn hp_run(shape: u32, text: &str) -> String {
+    format!("<hp:run charPrIDRef=\"{shape}\"><hp:t>{text}</hp:t></hp:run>")
+}
+
+#[test]
+fn hwpx_text_hidden_text_and_structure() {
+    let section = [
+        hp_p(&format!("{}{}{}", hp_run(0, "본문 첫 문단 "), hp_run(1, INJECTION), hp_run(2, " tiny"))),
+        // White text in a dark table cell is visible.
+        format!("<hp:p><hp:run charPrIDRef=\"0\"><hp:tbl borderFillIDRef=\"1\"><hp:tr><hp:tc borderFillIDRef=\"3\"><hp:subList>{}</hp:subList></hp:tc><hp:tc><hp:subList>{}</hp:subList></hp:tc></hp:tr></hp:tbl></hp:run></hp:p>", hp_p(&hp_run(1, "제목 셀")), hp_p(&hp_run(0, "값 셀"))),
+        format!("<hp:p><hp:run charPrIDRef=\"0\"><hp:ctrl><hp:hiddenComment><hp:subList>{}</hp:subList></hp:hiddenComment></hp:ctrl><hp:t>앵커</hp:t></hp:run></hp:p>", hp_p(&hp_run(0, "숨은 설명 텍스트"))),
+        "<hp:p><hp:run charPrIDRef=\"0\"><hp:ctrl><hp:fieldBegin type=\"HYPERLINK\"><hp:parameters><hp:stringParam name=\"Command\">\\\\evil\\share\\a.hwp;1;0;0</hp:stringParam></hp:parameters></hp:fieldBegin></hp:ctrl><hp:t>링크</hp:t><hp:ctrl><hp:fieldEnd/></hp:ctrl></hp:run></hp:p>".to_string(),
+    ]
+    .concat();
+    let script = "function OnDocument_Open()\r\n{\r\n\tnew ActiveXObject(\"WScript.Shell\");\r\n}"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<u8>>();
+    let r = run(
+        hwpx(
+            &section,
+            "",
+            &[
+                ("Scripts/sourceScripts.js", &script),
+                ("Preview/PrvText.txt", "미리보기".as_bytes()),
+            ],
+        ),
+        Some("application/hwp+zip"),
+    );
+    let f = fwd(&r);
+    assert!(f.starts_with("[document: HWPX, 1 sections]"), "{f}");
+    for t in [
+        "본문 첫 문단",
+        INJECTION,
+        "제목 셀\t값 셀",
+        "[hidden comment] 숨은 설명 텍스트",
+        "링크",
+        "title: 보고서 제목",
+        "creator: 홍길동",
+    ] {
+        assert!(f.contains(t), "{t} missing\n{}", dump(&r));
+    }
+    assert!(
+        !f.contains("evil\\share"),
+        "field parameters are not forwarded"
+    );
+    assert!(r.text_for_detection().contains("미리보기"));
+    let h = signal(&r, "doc.hidden_text").expect("hidden");
+    assert!(
+        h.detail.contains("white text: 29 chars") && h.detail.contains("tiny"),
+        "{}",
+        h.detail
+    );
+    assert!(signal(&r, "doc.hidden_content").is_some_and(|s| s.detail.contains("hidden comment")));
+    assert!(high(&r, "doc.external_reference"), "{}", dump(&r));
+    assert!(high(&r, "doc.script"), "{}", dump(&r));
+    assert_forward_inspected(&r);
+    // Encrypted package: refused.
+    let manifest = b"<odf:manifest xmlns:odf=\"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0\"><odf:file-entry odf:full-path=\"Contents/section0.xml\"><odf:encryption-data/></odf:file-entry></odf:manifest>";
+    let e = run_cfg(
+        hwpx(
+            &hp_p(&hp_run(0, "x")),
+            "",
+            &[("META-INF/manifest.xml", manifest)],
+        ),
+        None,
+        None,
+        &DocumentConfig::default(),
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("encrypted"), "{e}");
+    // A declared HWP (binary) type for an HWPX package does not match.
+    let e = run_cfg(
+        hwpx(&hp_p(&hp_run(0, "x")), "", &[]),
+        Some("application/x-hwp"),
+        None,
+        &DocumentConfig::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(e, MediaError::MimeMismatch { .. }), "{e}");
+}
+
+#[test]
+fn hwpx_real_files() {
+    let r = run(fixture("hwpx_header_footer.hwpx"), None);
+    assert!(
+        fwd(&r).contains("머리말 테스트") && fwd(&r).contains("꼬리말"),
+        "{}",
+        dump(&r)
+    );
+    assert!(
+        r.max_severity().is_none_or(|s| s < Severity::Medium),
+        "{}",
+        dump(&r)
+    );
+    let r = run(fixture("hwpx_change_track.hwpx"), None);
+    assert!(fwd(&r).contains("변경 추적"), "{}", dump(&r));
+    assert!(
+        signal(&r, "doc.tracked_deletions").is_some(),
+        "{}",
+        dump(&r)
+    );
+    // The combo-box sample carries a real script.
+    let r = run(fixture("hwpx_script.hwpx"), None);
+    assert!(high(&r, "doc.script"), "{}", dump(&r));
+    // OLE object (behind HWPX's 4-byte length prefix).
+    let r = run(fixture("hwpx_ole.hwpx"), None);
+    assert!(high(&r, "doc.embedded_object"), "{}", dump(&r));
+    assert!(fwd(&r).contains("OLE 개체입니다."), "{}", dump(&r));
 }

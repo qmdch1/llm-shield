@@ -48,6 +48,17 @@ tables)
   OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 -------------------------------------------------------------------------------
+Test fixtures (source repository only, not in the binary)
+-------------------------------------------------------------------------------
+
+hwplib / hwpxlib sample documents (Apache License 2.0)
+
+  crates/shield-media/tests/fixtures/hwp_*.hwp and hwpx_*.hwpx are unmodified
+  sample files of https://github.com/neolord0/hwplib (sample_hwp/) and
+  https://github.com/neolord0/hwpxlib (testFile/), Copyright neolord0,
+  Apache License 2.0 (text in the LICENSE file of this repository).
+
+-------------------------------------------------------------------------------
 Model files (not in the source repository or the binary)
 -------------------------------------------------------------------------------
 

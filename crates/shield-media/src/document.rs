@@ -1,5 +1,6 @@
 //! Document inspection: PDF, Office Open XML (DOCX / XLSX / PPTX),
-//! OpenDocument (ODT / ODS / ODP), RTF and plain-text formats.
+//! OpenDocument (ODT / ODS / ODP), Hancom HWP 5 / HWPX, legacy binary
+//! Office (DOC / XLS / PPT), RTF and plain-text formats.
 //!
 //! Every document is parsed **inside Shield** by pure-Rust code written for
 //! hostile input; the original bytes are never forwarded. The extracted
@@ -11,13 +12,14 @@
 //! 1. **Sniff** the content (magic bytes / structure; the declared MIME
 //!    type and file name are only compared against it). A declared type of
 //!    another format is refused ([`MediaError::MimeMismatch`]).
-//!    Refused outright ([`MediaError::UnsupportedFormat`]): legacy binary
-//!    Office / OLE compound files (DOC, XLS, PPT, HWP 5, password-protected
-//!    OOXML), macro-enabled OOXML (DOCM, XLSM, XLSB, PPTM, add-ins and
-//!    templates), archives (ZIP, 7z, RAR, gzip, tar, ...), executables,
-//!    images (send them as image parts), PostScript/EPS, HWPX, EPUB, text
-//!    containing NUL and text whose legacy encoding cannot be determined
-//!    reliably. Text that is not UTF-8 / UTF-16-with-BOM is decoded from a
+//!    Refused outright ([`MediaError::UnsupportedFormat`]): encrypted
+//!    documents (password-protected OOXML / HWP / HWPX / DOC / XLS / PPT,
+//!    distribution-protected HWP, DRM), HWP 3.x, Excel 5/95 and Word 6/95,
+//!    other OLE compound files (MSG, Visio, ...), macro-enabled OOXML
+//!    (DOCM, XLSM, XLSB, PPTM, add-ins and templates), archives (ZIP, 7z,
+//!    RAR, gzip, tar, ...), executables, images (send them as image parts),
+//!    PostScript/EPS, EPUB, text containing NUL and text whose legacy
+//!    encoding cannot be determined reliably. Text that is not UTF-8 / UTF-16-with-BOM is decoded from a
 //!    declared charset (MIME parameter, HTML meta, XML declaration) or a
 //!    detected CJK / Western encoding (EUC-KR / CP949, Shift_JIS, EUC-JP,
 //!    ISO-2022-JP, GBK, Big5, windows-1252; see `encoding.rs`) and
@@ -35,7 +37,10 @@
 //!    foot- / endnotes, comments, text boxes, `w:vanish` text, tracked
 //!    deletions, field codes, alt text, slide notes, cells incl. shared
 //!    strings and hidden sheets / rows / columns, defined names, document
-//!    properties); RTF text incl. `\v` hidden text and field codes.
+//!    properties); RTF text incl. `\v` hidden text and field codes; every
+//!    HWP 5 paragraph record (`BodyText/Section*`, whatever control holds
+//!    it) and every HWPX section / master page part, incl. memos, hidden
+//!    comments, form objects and equations (see `ole/hwp.rs`, `hwpx.rs`).
 //! 4. **Classify** hidden-text techniques and structural risks into
 //!    [`Signal`]s (table below).
 //! 5. **OCR** images: image-only (scanned) pages first — a page with no
@@ -76,8 +81,8 @@
 //!
 //! | id | severity | meaning |
 //! |---|---|---|
-//! | `doc.hidden_text` | High | text a reader cannot see: PDF render mode 3/7, fill alpha 0, colour ≈ background, effective size < 1 pt, horizontal scale < 5 %, outside the page / clip, hidden optional-content layer; DOCX `w:vanish` / white-on-white / < 2 pt; PPTX < 2 pt; XLSX very-hidden sheets, `;;;` formats, white cells; RTF `\v` / white / tiny; ODF hidden text / paragraphs / sections |
-//! | `doc.hidden_content` | Medium | routinely hidden but legitimate containers that hold text: hidden sheets / rows / columns, hidden slides or shapes, off-slide shapes, hidden annotations, HTML hidden elements, invisible PDF text over an image that OCR could not verify |
+//! | `doc.hidden_text` | High | text a reader cannot see: PDF render mode 3/7, fill alpha 0, colour ≈ background, effective size < 1 pt, horizontal scale < 5 %, outside the page / clip, hidden optional-content layer; DOCX `w:vanish` / white-on-white / < 2 pt; PPTX < 2 pt; XLSX very-hidden sheets, `;;;` formats, white cells; RTF `\v` / white / tiny; ODF hidden text / paragraphs / sections; HWP / HWPX < 2 pt, < 10 % width, white without a dark fill |
+//! | `doc.hidden_content` | Medium | routinely hidden but legitimate containers that hold text: hidden sheets / rows / columns, hidden slides or shapes, off-slide shapes, hidden annotations, HTML hidden elements, invisible PDF text over an image that OCR could not verify, HWP hidden comments (숨은 설명), HWP / HWPX white text whose background (picture, shape, cell) is unknown |
 //! | `doc.pdf_ocr_layer` | Info | invisible PDF text over a scanned image that matches its OCR (searchable scan) |
 //! | `doc.pdf_javascript` | High | `/JS`, `/S /JavaScript`, JavaScript name tree (incl. via OpenAction / AA) |
 //! | `doc.pdf_launch` | High | `/Launch` action |
@@ -97,14 +102,15 @@
 //! | `doc.pdf_actions` | Info | count of http(s) / mailto link actions |
 //! | `doc.ooxml_macro` | High | `vbaProject.bin`, macro sheets, VBA content types in a macro-free package |
 //! | `doc.ooxml_external_template` | High | external `attachedTemplate` (remote template injection) |
-//! | `doc.external_reference` | High / Medium | High: external OLE, frame, subDocument, mail-merge source, any `file:` / UNC target; Medium: other external targets (images, workbook links) |
-//! | `doc.embedded_object` | High | OLE objects, ActiveX, executables in a package; RTF `\object` / `\objdata` / auto-updating links |
+//! | `doc.external_reference` | High / Medium | High: external OLE, frame, subDocument, mail-merge source, any `file:` / UNC target (also HWP / HWPX hyperlinks, linked OLE / binary data); Medium: other external targets (images, workbook links) |
+//! | `doc.embedded_object` | High | OLE objects, ActiveX, executables in a package (also HWP `BinData` / HWPX OLE objects); RTF `\object` / `\objdata` / auto-updating links |
 //! | `doc.dde` | High | DDE / DDEAUTO field codes (DOCX, RTF), DDE formulas and `ddeLink` (XLSX), ODF DDE connections |
 //! | `doc.xml_doctype` | High / Low | DOCTYPE in a package XML part: High with entity declarations or a remote / absolute DTD (XXE), Low for a bare DOCTYPE (some ODF writers) |
-//! | `doc.script` | High | script in customXml / SVG parts, ODF macros (`Basic/`, `Scripts/`) and event listeners |
+//! | `doc.script` | High | script in customXml / SVG parts, ODF macros (`Basic/`, `Scripts/`) and event listeners, HWP / HWPX scripts with code (beyond Hancom's empty template) |
 //! | `doc.external_field` | Medium | INCLUDETEXT / INCLUDEPICTURE / LINK fields with remote paths |
 //! | `doc.alternate_content_differs` | Medium | `mc:Fallback` text differs from `mc:Choice` text |
 //! | `doc.ooxml_embedded_package` | Low | embedded OOXML package (chart data), not opened, not forwarded |
+//! | `doc.embedded_chart` | Low | embedded chart object (Hancom chart OLE object in HWP / HWPX), not opened, not forwarded |
 //! | `doc.image_not_inspected` | Low | image skipped (codec, budget, disabled OCR) on a part that has text |
 //! | `doc.unmapped_text` | Low | glyphs without a Unicode mapping (forwarded as U+FFFD) |
 //! | `doc.text_encoding` | Info / Low | text decoded from a legacy encoding (which one, declared or detected); Low: invalid UTF-8 sequences replaced with U+FFFD |
@@ -157,13 +163,18 @@
 //!   glyph procedures is not extracted (it is not forwarded either).
 //! * Embedded files (PDF attachments, embedded Office packages) are not
 //!   opened: attachments are High signals, chart workbooks Low.
-//! * HWP / HWPX, legacy binary Office and encrypted documents are refused.
+//! * Encrypted documents are refused. HWP 5 / HWPX hidden-text checks know
+//!   character shapes and (HWPX) cell / shape fills, not page layout:
+//!   white text on a picture or an unknown fill is Medium, not High. BMP /
+//!   WMF / EMF pictures (frequent in HWP) are not OCR'd.
 //! * Background colour for white-text checks is estimated from filled
 //!   rectangles / paths and images painted earlier on the PDF page, and
 //!   from run / paragraph / cell shading in DOCX.
 
 mod encoding;
+mod hwpx;
 mod odf;
+mod ole;
 mod ooxml;
 mod pdf;
 mod plain;
@@ -320,8 +331,12 @@ pub struct DocumentFormats {
     /// ODT, ODS, ODP.
     pub odf: bool,
     pub rtf: bool,
-    /// UTF-8 / UTF-16 text: plain, Markdown, CSV / TSV, JSON, XML, YAML,
-    /// source code, ...
+    /// Hancom HWP 5 and HWPX.
+    pub hwp: bool,
+    /// Legacy binary Office: DOC, XLS (BIFF8), PPT.
+    pub legacy_office: bool,
+    /// Text (UTF-8 / UTF-16, legacy encodings): plain, Markdown, CSV /
+    /// TSV, JSON, XML, YAML, source code, ...
     pub text: bool,
     /// HTML (forwarded as source text). Needs `text` too.
     pub html: bool,
@@ -334,6 +349,8 @@ impl Default for DocumentFormats {
             ooxml: true,
             odf: true,
             rtf: true,
+            hwp: true,
+            legacy_office: true,
             text: true,
             html: true,
         }
@@ -435,6 +452,19 @@ pub(crate) fn inspect_with(
                     }
                     ooxml::extract(&mut cx, &archive, kind)?
                 }
+                sniff::Package::Hwpx => {
+                    sniff::check_declared(
+                        declared.as_deref(),
+                        cfg,
+                        sniff::Family::Hwpx,
+                        sniff::HWPX_MIME,
+                    )?;
+                    sniff::require_enabled(cfg.formats.hwp, "HWPX")?;
+                    if let Some(name) = input.filename.as_deref() {
+                        cx.filename_check(name, &["hwpx", "hwtx"], sniff::HWPX_MIME);
+                    }
+                    hwpx::extract(&mut cx, &archive)?
+                }
                 sniff::Package::Odf(kind) => {
                     sniff::check_declared(
                         declared.as_deref(),
@@ -449,6 +479,30 @@ pub(crate) fn inspect_with(
                     odf::extract(&mut cx, &archive, kind)?
                 }
             }
+        }
+        sniff::Detected::Ole => {
+            sniff::check_declared(
+                declared.as_deref(),
+                cfg,
+                sniff::Family::OleAny,
+                "application/x-ole-storage",
+            )?;
+            let mut file = ole::Ole::open(bytes, &mut cx)?;
+            let kind = ole::classify(&mut file, &mut cx)?;
+            sniff::check_declared(
+                declared.as_deref(),
+                cfg,
+                sniff::Family::Ole(kind),
+                kind.mime(),
+            )?;
+            match kind {
+                sniff::OleKind::Hwp => sniff::require_enabled(cfg.formats.hwp, "HWP")?,
+                _ => sniff::require_enabled(cfg.formats.legacy_office, kind.label())?,
+            }
+            if let Some(name) = input.filename.as_deref() {
+                cx.filename_check(name, kind.extensions(), kind.mime());
+            }
+            ole::extract(&mut cx, &mut file, kind)?
         }
         sniff::Detected::Rtf => {
             sniff::check_declared(

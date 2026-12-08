@@ -245,7 +245,9 @@ pub(crate) fn check_entries(archive: &Archive<'_>, cx: &mut Ctx<'_>) -> Result<(
         .iter()
         .any(|m| head.starts_with(m));
         let exe = head.starts_with(b"MZ") || head.starts_with(b"\x7FELF");
-        let ole = head.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1");
+        let magic = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
+        // HWPX stores OLE objects behind a 4-byte length prefix.
+        let ole = head.starts_with(magic) || head.get(4..12) == Some(&magic[..]);
         if exe {
             cx.signal(
                 "doc.embedded_object",
@@ -253,17 +255,15 @@ pub(crate) fn check_entries(archive: &Archive<'_>, cx: &mut Ctx<'_>) -> Result<(
                 format!("executable embedded as {}", short(&e.name)),
             );
         } else if ole {
-            let what = if file == "vbaproject.bin" {
-                "VBA project"
-            } else {
-                "OLE object"
-            };
-            if what == "OLE object" {
-                cx.signal(
-                    "doc.embedded_object",
-                    Severity::High,
-                    format!("{what} {}", short(&e.name)),
-                );
+            if file != "vbaproject.bin" {
+                // Charts embedded as OLE (HWPX converted from HWP) are Low.
+                let data = archive.read(i, cx)?;
+                let inner = if data.starts_with(magic) {
+                    &data[..]
+                } else {
+                    &data[4..]
+                };
+                super::ole::signal_embedded(inner, &short(&e.name), cx);
             }
         } else if is_zip && is_office_package_name(&e.name) {
             cx.signal(

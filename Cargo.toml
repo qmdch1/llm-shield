@@ -110,6 +110,10 @@ ndarray = { version = "0.17.2", default-features = false, features = ["std"] }
 # GB18030, Big5, ISO-8859-x, windows-125x) for plain text and RTF code
 # pages.
 encoding_rs = "0.8.44"
+# Legacy binary documents (HWP 5, DOC, XLS, PPT): compound file (OLE)
+# reader. Pure Rust; hardened against malformed FAT chains, directories
+# and deep nesting (0.17). No features.
+cfb = "0.17.0"
 # Scanned PDF pages: pure Rust JPEG 2000, JBIG2 and CCITT G3 / G4 decoders
 # (hayro project, `forbid(unsafe_code)`, no other dependencies). No default
 # features: no `simd` (fearless_simd), no `image` integration (moxcms).

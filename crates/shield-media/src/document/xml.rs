@@ -47,6 +47,9 @@ pub(crate) enum Ns {
     OdfPresentation,
     Svg,
     Xhtml,
+    /// Hancom OWPML (HWPX): paragraph / section / head / core / app, any
+    /// schema year.
+    Hwp,
     Other,
 }
 
@@ -76,6 +79,7 @@ fn classify(uri: &str) -> Ns {
         b"urn:oasis:names:tc:opendocument:xmlns:presentation:1.0" => Ns::OdfPresentation,
         b"http://www.w3.org/2000/svg" => Ns::Svg,
         b"http://www.w3.org/1999/xhtml" => Ns::Xhtml,
+        _ if uri.starts_with("http://www.hancom.co.kr/hwpml/") => Ns::Hwp,
         _ => Ns::Other,
     }
 }
