@@ -4,8 +4,12 @@
 //! each.
 //!
 //! ```sh
-//! cargo run --release -p shield-media --example ocr_perf -- <models_dir> [runs] [threads]
+//! cargo run --release -p shield-media --example ocr_perf -- <models_dir> [runs] [threads] [languages]
 //! ```
+//!
+//! `languages`: comma-separated `ocr.languages` (`korean,english`,
+//! `chinese`, `korean,english,japanese`, ...); the Chinese / Japanese
+//! fixtures are only read with `chinese` or `japanese` among them.
 //!
 //! Cases: the test fixtures (`tests/fixtures/*.png`) drawn as the OCR
 //! tests draw them (black on white, colour JPEG, light on dark, 6 %
@@ -110,6 +114,12 @@ fn main() {
     if let Some(t) = args.get(2) {
         cfg.ocr.threads = t.parse().expect("threads");
     }
+    if let Some(l) = args.get(3) {
+        cfg.ocr.languages = l
+            .split(',')
+            .map(|n| shield_media::OcrLanguage::from_name(n).expect("language"))
+            .collect();
+    }
     let jpeg_insp = MediaInspector::new(&cfg).expect("load models");
     jpeg_insp.warm_up().expect("warm up");
     let mut png_cfg = cfg.clone();
@@ -192,6 +202,36 @@ fn main() {
         (
             "en transparent bg",
             png(&DynamicImage::ImageRgba8(transparent)),
+            false,
+        ),
+        (
+            "zh black/white",
+            png(&DynamicImage::ImageRgb8(colorize(
+                &fixture("zh_injection.png"),
+                [0, 0, 0],
+                white,
+                10,
+            ))),
+            false,
+        ),
+        (
+            "zh-Hant black/white",
+            png(&DynamicImage::ImageRgb8(colorize(
+                &fixture("zh_hant_injection.png"),
+                [0, 0, 0],
+                white,
+                10,
+            ))),
+            false,
+        ),
+        (
+            "ja black/white",
+            png(&DynamicImage::ImageRgb8(colorize(
+                &fixture("ja_injection.png"),
+                [0, 0, 0],
+                white,
+                10,
+            ))),
             false,
         ),
         ("photo 1024x768 + text", jpeg(&photo, 90), false),

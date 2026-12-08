@@ -24,6 +24,8 @@
 //! | `ppocrv5_korean_dict.txt` | its character dictionary (11 945 entries) | 47 KB |
 //! | `en_PP-OCRv5_rec_mobile.onnx` | recogniser: Latin only (`languages: [English]`) | 7.9 MB |
 //! | `ppocrv5_en_dict.txt` | its character dictionary (436 entries) | 1.4 KB |
+//! | `ch_PP-OCRv5_rec_mobile.onnx` | recogniser: simplified + traditional Chinese, Japanese, Latin (`Chinese` / `Japanese`) | 16.6 MB |
+//! | `ppocrv5_dict.txt` | its character dictionary (18 383 entries) | 74 KB |
 //!
 //! OpenAI Whisper speech-to-text checkpoints (multilingual, float32
 //! safetensors) from the `openai/whisper-*` Hugging Face repositories at
@@ -195,6 +197,30 @@ pub const REGISTRY: &[ModelFile] = &[
         role: ModelRole::Dictionary(OcrLanguage::English),
     },
     ModelFile {
+        name: "PP-OCRv5 mobile Chinese/Japanese recogniser",
+        file: "ch_PP-OCRv5_rec_mobile.onnx",
+        url: concat!(
+            base_url!(),
+            "/onnx/PP-OCRv5/rec/ch_PP-OCRv5_rec_mobile.onnx"
+        ),
+        sha256: "5825fc7ebf84ae7a412be049820b4d86d77620f204a041697b0494669b1742c5",
+        size: 16_631_306,
+        license: "Apache-2.0",
+        role: ModelRole::Recognizer(OcrLanguage::Chinese),
+    },
+    ModelFile {
+        name: "PP-OCRv5 Chinese/Japanese dictionary",
+        file: "ppocrv5_dict.txt",
+        url: concat!(
+            base_url!(),
+            "/paddle/PP-OCRv5/rec/ch_PP-OCRv5_rec_mobile/ppocrv5_dict.txt"
+        ),
+        sha256: "d1979e9f794c464c0d2e0b70a7fe14dd978e9dc644c0e71f14158cdf8342af1b",
+        size: 74_012,
+        license: "Apache-2.0",
+        role: ModelRole::Dictionary(OcrLanguage::Chinese),
+    },
+    ModelFile {
         name: "Whisper small (multilingual) weights",
         file: "whisper-small.safetensors",
         url: concat!(whisper_small_url!(), "/model.safetensors"),
@@ -243,25 +269,43 @@ pub const REGISTRY: &[ModelFile] = &[
     },
 ];
 
-/// The recogniser language used for `languages` (see
-/// [`OcrConfig::languages`](crate::OcrConfig::languages)): Korean whenever
-/// Korean is wanted (that model also reads Latin script), else English.
-pub fn recognizer_language(languages: &[OcrLanguage]) -> OcrLanguage {
-    if languages.contains(&OcrLanguage::Korean) || languages.is_empty() {
-        OcrLanguage::Korean
-    } else {
-        OcrLanguage::English
+/// The recognisers needed for `languages` (see
+/// [`OcrConfig::languages`](crate::OcrConfig::languages)), each named by
+/// the language of its registry role, in reading order: Korean when
+/// Korean is wanted (that model also reads Latin script), Chinese when
+/// Chinese or Japanese is wanted (one model reads both, and Latin), and
+/// English only when neither covers it. Empty `languages` count as the
+/// default (Korean).
+pub fn recognizer_languages(languages: &[OcrLanguage]) -> Vec<OcrLanguage> {
+    let has = |l: OcrLanguage| languages.contains(&l);
+    let mut v = Vec::new();
+    if has(OcrLanguage::Korean) || languages.is_empty() {
+        v.push(OcrLanguage::Korean);
     }
+    if has(OcrLanguage::Chinese) || has(OcrLanguage::Japanese) {
+        v.push(OcrLanguage::Chinese);
+    }
+    if v.is_empty() {
+        v.push(OcrLanguage::English);
+    }
+    v
 }
 
-/// OCR files needed for `languages`.
+/// The first recogniser of [`recognizer_languages`] (Korean whenever
+/// Korean is wanted).
+pub fn recognizer_language(languages: &[OcrLanguage]) -> OcrLanguage {
+    recognizer_languages(languages)[0]
+}
+
+/// OCR files needed for `languages`: the detector, then the recogniser
+/// and dictionary of each of [`recognizer_languages`].
 pub fn required(languages: &[OcrLanguage]) -> Vec<&'static ModelFile> {
-    let lang = recognizer_language(languages);
+    let langs = recognizer_languages(languages);
     REGISTRY
         .iter()
         .filter(|m| match m.role {
             ModelRole::TextDetector => true,
-            ModelRole::Recognizer(l) | ModelRole::Dictionary(l) => l == lang,
+            ModelRole::Recognizer(l) | ModelRole::Dictionary(l) => langs.contains(&l),
             ModelRole::SpeechWeights(_)
             | ModelRole::SpeechConfig(_)
             | ModelRole::SpeechTokenizer => false,
@@ -322,20 +366,30 @@ pub fn source_names(m: &ModelFile) -> Vec<String> {
 /// Model bytes read from disk and verified.
 pub struct LoadedModels {
     pub detector: Vec<u8>,
-    pub recognizer: Vec<u8>,
+    /// One per [`recognizer_languages`], in that order.
+    pub recognizers: Vec<LoadedRecognizer>,
+}
+
+/// A recogniser model and its dictionary.
+pub struct LoadedRecognizer {
+    /// Language of its registry role.
+    pub language: OcrLanguage,
+    pub model: Vec<u8>,
     /// Dictionary lines (characters) in model index order (index 0 of the
     /// model is the CTC blank, the last index is a space).
     pub dictionary: Vec<String>,
-    pub language: OcrLanguage,
 }
 
 impl std::fmt::Debug for LoadedModels {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let recs: Vec<(OcrLanguage, usize, usize)> = self
+            .recognizers
+            .iter()
+            .map(|r| (r.language, r.model.len(), r.dictionary.len()))
+            .collect();
         f.debug_struct("LoadedModels")
             .field("detector_bytes", &self.detector.len())
-            .field("recognizer_bytes", &self.recognizer.len())
-            .field("dictionary_len", &self.dictionary.len())
-            .field("language", &self.language)
+            .field("recognizers", &recs)
             .finish()
     }
 }
@@ -425,17 +479,32 @@ pub fn verify(models_dir: &Path, languages: &[OcrLanguage]) -> Result<(), MediaE
 
 /// Reads and verifies the files for `languages`.
 pub fn load(models_dir: &Path, languages: &[OcrLanguage]) -> Result<LoadedModels, MediaError> {
-    let lang = recognizer_language(languages);
+    let missing = |problems: Vec<String>| MediaError::ModelsMissing {
+        dir: models_dir.to_path_buf(),
+        problems,
+    };
     let mut problems = Vec::new();
     let mut det = None;
-    let mut rec = None;
-    let mut dict = None;
+    // (language, model bytes, dictionary bytes)
+    type Pending = (OcrLanguage, Option<Vec<u8>>, Option<Vec<u8>>);
+    let mut recs: Vec<Pending> = recognizer_languages(languages)
+        .into_iter()
+        .map(|l| (l, None, None))
+        .collect();
     for m in required(languages) {
         match read_verified(models_dir, m) {
             Ok(data) => match m.role {
                 ModelRole::TextDetector => det = Some(data),
-                ModelRole::Recognizer(_) => rec = Some(data),
-                ModelRole::Dictionary(_) => dict = Some(data),
+                ModelRole::Recognizer(l) => {
+                    if let Some(r) = recs.iter_mut().find(|r| r.0 == l) {
+                        r.1 = Some(data);
+                    }
+                }
+                ModelRole::Dictionary(l) => {
+                    if let Some(r) = recs.iter_mut().find(|r| r.0 == l) {
+                        r.2 = Some(data);
+                    }
+                }
                 // Not returned by `required`.
                 ModelRole::SpeechWeights(_)
                 | ModelRole::SpeechConfig(_)
@@ -444,33 +513,40 @@ pub fn load(models_dir: &Path, languages: &[OcrLanguage]) -> Result<LoadedModels
             Err(p) => problems.push(p),
         }
     }
-    let (Some(detector), Some(recognizer), Some(dict)) = (det, rec, dict) else {
-        if problems.is_empty() {
-            problems.push("registry has no model for the configured languages".into());
-        }
-        return Err(MediaError::ModelsMissing {
-            dir: models_dir.to_path_buf(),
-            problems,
+    if !problems.is_empty() {
+        return Err(missing(problems));
+    }
+    let Some(detector) = det else {
+        return Err(missing(vec!["registry has no text detector".into()]));
+    };
+    let mut recognizers = Vec::with_capacity(recs.len());
+    for (language, model, dict) in recs {
+        let (Some(model), Some(dict)) = (model, dict) else {
+            return Err(missing(vec![format!(
+                "registry has no {} recognizer",
+                language.name()
+            )]));
+        };
+        let text = String::from_utf8(dict)
+            .map_err(|_| missing(vec![format!("{} dictionary is not UTF-8", language.name())]))?;
+        let dictionary = text
+            .split('\n')
+            .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+            .collect::<Vec<_>>();
+        // A trailing newline yields one empty last entry.
+        let dictionary = match dictionary.split_last() {
+            Some((last, rest)) if last.is_empty() => rest.to_vec(),
+            _ => dictionary,
+        };
+        recognizers.push(LoadedRecognizer {
+            language,
+            model,
+            dictionary,
         });
-    };
-    let text = String::from_utf8(dict).map_err(|_| MediaError::ModelsMissing {
-        dir: models_dir.to_path_buf(),
-        problems: vec!["dictionary is not UTF-8".into()],
-    })?;
-    let dictionary = text
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
-        .collect::<Vec<_>>();
-    // A trailing newline yields one empty last entry.
-    let dictionary = match dictionary.split_last() {
-        Some((last, rest)) if last.is_empty() => rest.to_vec(),
-        _ => dictionary,
-    };
+    }
     Ok(LoadedModels {
         detector,
-        recognizer,
-        dictionary,
-        language: lang,
+        recognizers,
     })
 }
 
@@ -782,5 +858,23 @@ mod tests {
             recognizer_language(&[OcrLanguage::English]),
             OcrLanguage::English
         );
+        use OcrLanguage::{Chinese, English, Japanese, Korean};
+        for (langs, want) in [
+            (&[Korean, English][..], &[Korean][..]),
+            (&[English], &[English]),
+            (&[Chinese], &[Chinese]),
+            (&[Japanese, English], &[Chinese]),
+            (&[Chinese, Japanese], &[Chinese]),
+            (&[Korean, Japanese], &[Korean, Chinese]),
+            (&[English, Chinese, Korean], &[Korean, Chinese]),
+            (&[], &[Korean]),
+        ] {
+            assert_eq!(recognizer_languages(langs), want, "{langs:?}");
+        }
+        assert_eq!(required(&[Korean, Chinese]).len(), 5);
+        assert_eq!(required(&[Japanese]).len(), 3);
+        for l in [Korean, English, Chinese, Japanese] {
+            assert_eq!(OcrLanguage::from_name(l.name()), Some(l));
+        }
     }
 }

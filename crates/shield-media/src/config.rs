@@ -288,10 +288,20 @@ impl Background {
 /// OCR settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OcrConfig {
-    /// Scripts that must be recognised. Default Korean + English. The
-    /// Korean model also reads Latin letters, digits and punctuation, so
-    /// `[Korean, English]` loads only the Korean recogniser; `[English]`
-    /// alone loads the smaller English one.
+    /// Scripts that must be recognised. Default Korean + English. One
+    /// recogniser serves each group ([`crate::models::recognizer_languages`]):
+    ///
+    /// * `Korean`: Hangul + Latin letters, digits and punctuation, so
+    ///   `[Korean, English]` loads only the Korean recogniser;
+    /// * `Chinese` / `Japanese`: one PP-OCRv5 model for simplified and
+    ///   traditional Chinese, Japanese (kana and kanji) and Latin script
+    ///   (16.6 MB, not part of the default download);
+    /// * `English` alone: the smaller English recogniser.
+    ///
+    /// Korean together with Chinese or Japanese loads both recognisers:
+    /// every line is read by each and the more confident reading is kept,
+    /// which roughly doubles the recognition time (detection, the larger
+    /// part of an image inspection, is unchanged).
     pub languages: Vec<OcrLanguage>,
     /// Extra passes for hidden / low-visibility text. The `base` pass on
     /// the forwarded pixels always runs.
@@ -395,6 +405,30 @@ impl Default for OcrPasses {
 pub enum OcrLanguage {
     Korean,
     English,
+    /// Simplified and traditional Chinese (with Latin script).
+    Chinese,
+    /// Japanese: kana and kanji (with Latin script). Read by the same
+    /// recogniser as [`OcrLanguage::Chinese`].
+    Japanese,
+}
+
+impl OcrLanguage {
+    /// Lower-case name (`korean`, `english`, `chinese`, `japanese`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Korean => "korean",
+            Self::English => "english",
+            Self::Chinese => "chinese",
+            Self::Japanese => "japanese",
+        }
+    }
+
+    /// The language for a name accepted by [`OcrLanguage::name`].
+    pub fn from_name(s: &str) -> Option<Self> {
+        [Self::Korean, Self::English, Self::Chinese, Self::Japanese]
+            .into_iter()
+            .find(|l| l.name() == s)
+    }
 }
 
 /// Inspection time budget per media kind.

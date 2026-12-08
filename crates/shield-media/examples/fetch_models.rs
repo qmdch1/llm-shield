@@ -39,6 +39,7 @@ async fn main() {
     for langs in [
         &[OcrLanguage::Korean, OcrLanguage::English][..],
         &[OcrLanguage::English],
+        &[OcrLanguage::Chinese, OcrLanguage::Japanese],
     ] {
         match models::verify(&dir, langs) {
             Ok(()) => println!("verified for {langs:?}"),

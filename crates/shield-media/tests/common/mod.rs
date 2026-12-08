@@ -47,6 +47,22 @@ pub fn models_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
+/// [`models_dir`] when it also holds the Chinese/Japanese recogniser
+/// (opt-in, `languages: [chinese]` / `[japanese]`); same skip / fail rules.
+pub fn cjk_models_dir() -> Option<PathBuf> {
+    let dir = models_dir()?;
+    if let Err(e) = models::verify(&dir, &[OcrLanguage::Chinese]) {
+        let required = std::env::var("SHIELD_MEDIA_MODELS_REQUIRED").as_deref() == Ok("1");
+        assert!(
+            !required,
+            "SHIELD_MEDIA_MODELS_REQUIRED=1 but the Chinese/Japanese models are invalid: {e}"
+        );
+        eprintln!("SKIPPED: {e}");
+        return None;
+    }
+    Some(dir)
+}
+
 /// Config pointing at `dir` with a generous deadline (debug builds are slow).
 pub fn config(dir: &Path) -> InspectConfig {
     let mut cfg = InspectConfig {
