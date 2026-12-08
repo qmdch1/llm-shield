@@ -475,6 +475,38 @@ async fn saturated_inspection_slots_answer_503() {
     assert_eq!(status, 200, "{v}");
 }
 
+/// A request with more items than slots waits for its own inspections
+/// (the queue wait only bounds waiting behind other requests).
+#[tokio::test]
+async fn many_items_on_one_slot_do_not_time_out_on_themselves() {
+    let Some(s) = start_media(
+        |y| {
+            y.replace(
+                "inbound:\n  detector_timeout_ms: 300\n",
+                "inbound:\n  detector_timeout_ms: 300\n  media: { inspect: { concurrency: 1, queue_wait_ms: 100 } }\n",
+            )
+        },
+        |r| r,
+    )
+    .await
+    else {
+        return;
+    };
+    let small = png(&colorize(
+        &fixture("small_en.png"),
+        [0, 0, 0],
+        [255, 255, 255],
+        10,
+    ));
+    let body = json!({"model":"m","messages":[{"role":"user","content":[
+        {"type":"image_url","image_url":{"url": data_uri("image/png", &en_injection())}},
+        {"type":"image_url","image_url":{"url": data_uri("image/png", &ko_injection())}},
+        {"type":"image_url","image_url":{"url": data_uri("image/png", &small)}}]}]});
+    let (status, v) = json_of(s.chat(body).await).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(s.state.media_inspections(), 3);
+}
+
 /// Formats and limits the inspector refuses map to 415 / 413 / 422.
 #[tokio::test]
 async fn refused_items_map_to_client_errors() {

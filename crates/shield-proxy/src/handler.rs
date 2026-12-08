@@ -2153,6 +2153,7 @@ async fn inspect_media(
     if items.is_empty() {
         return Ok(MediaOutcome::default());
     }
+    let total_kib = prepared.media.bytes.div_ceil(1024);
     let service = &cx.state.inner.media;
     if !service.available() {
         let why = crate::media_inspect::Failure::Unavailable(String::new());
@@ -2308,7 +2309,11 @@ async fn inspect_media(
     if !medium.is_empty() {
         cx.media_alert(medium, prepared.model.clone()).await;
     }
-    let mut evidence = format!("{} item(s): {}", items.len(), summary.join("; "));
+    let mut evidence = format!(
+        "{} item(s), {total_kib} KiB: {}",
+        items.len(),
+        summary.join("; ")
+    );
     if !minor.is_empty() {
         evidence.push_str(&format!("; signals: {}", minor.join(", ")));
     }

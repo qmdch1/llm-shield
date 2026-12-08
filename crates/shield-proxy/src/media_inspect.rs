@@ -374,19 +374,60 @@ impl MediaService {
                 unique.push((i, key, input));
             }
         }
-        let futs = unique.into_iter().map(|(i, key, input)| {
-            let inspector = inspector.clone();
-            async move {
-                self.inspect_one(inspector, key, input)
-                    .await
-                    .map(|r| (key, r))
-                    .map_err(|f| (i, f))
+        // Cached verdicts first; the rest is inspected with as many of the
+        // request's items in parallel as there are free slots. The bounded
+        // queue wait applies only while none of the request's own items is
+        // running: a request with many items on a small host waits for its
+        // own inspections, not for a timeout.
+        let mut done: HashMap<Key, (Arc<Inspected>, bool)> = HashMap::new();
+        let mut pending = std::collections::VecDeque::new();
+        for (i, key, input) in unique {
+            match self.cache.get(&key) {
+                Some(hit) => {
+                    self.cache_hits.fetch_add(1, Ordering::Relaxed);
+                    done.insert(key, (hit, true));
+                }
+                None => pending.push_back((i, key, input)),
             }
-        });
-        let done: HashMap<Key, (Arc<Inspected>, bool)> = futures::future::try_join_all(futs)
-            .await?
-            .into_iter()
-            .collect();
+        }
+        let mut running = futures::stream::FuturesUnordered::new();
+        loop {
+            while let Some(&(next, _, _)) = pending.front() {
+                let permit = if running.is_empty() {
+                    match tokio::time::timeout(
+                        self.queue_wait,
+                        self.permits.clone().acquire_owned(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(p)) => p,
+                        _ => return Err((next, Failure::Busy)),
+                    }
+                } else {
+                    match self.permits.clone().try_acquire_owned() {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    }
+                };
+                let Some((i, key, input)) = pending.pop_front() else {
+                    break;
+                };
+                // Another request may have inspected the same item meanwhile.
+                if let Some(hit) = self.cache.get(&key) {
+                    self.cache_hits.fetch_add(1, Ordering::Relaxed);
+                    done.insert(key, (hit, true));
+                    continue;
+                }
+                running.push(self.run(inspector.clone(), i, key, input, permit));
+            }
+            match futures::StreamExt::next(&mut running).await {
+                None => break,
+                Some((_, key, Ok(inspected))) => {
+                    done.insert(key, (inspected, false));
+                }
+                Some((i, _, Err(f))) => return Err((i, f)),
+            }
+        }
         Ok(keys
             .iter()
             .enumerate()
@@ -402,45 +443,35 @@ impl MediaService {
             .collect())
     }
 
-    async fn inspect_one(
+    /// Runs one inspection in `spawn_blocking` with `permit` (held by the
+    /// blocking task until the inspection really ends) under the per-kind
+    /// deadline; caches a successful verdict.
+    async fn run(
         &self,
         inspector: Arc<MediaInspector>,
+        i: usize,
         key: Key,
         input: MediaInput,
-    ) -> Result<(Arc<Inspected>, bool), Failure> {
-        if let Some(hit) = self.cache.get(&key) {
-            self.cache_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok((hit, true));
-        }
-        let permit =
-            match tokio::time::timeout(self.queue_wait, self.permits.clone().acquire_owned()).await
-            {
-                Ok(Ok(p)) => p,
-                _ => return Err(Failure::Busy),
-            };
-        // Another request may have inspected the same item meanwhile.
-        if let Some(hit) = self.cache.get(&key) {
-            self.cache_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok((hit, true));
-        }
+        permit: OwnedSemaphorePermit,
+    ) -> (usize, Key, Result<Arc<Inspected>, Failure>) {
         let budget = inspector.config().deadline_for(input.kind);
         let deadline = Instant::now() + budget;
         self.inspections.fetch_add(1, Ordering::Relaxed);
         let task = tokio::task::spawn_blocking(move || {
-            // Held until the inspection really ends.
             let _permit = permit;
             inspector.inspect(&input, deadline)
         });
-        match tokio::time::timeout(budget + DEADLINE_GRACE, task).await {
+        let res = match tokio::time::timeout(budget + DEADLINE_GRACE, task).await {
             Err(_) => Err(Failure::Timeout),
             Ok(Err(e)) => Err(Failure::Internal(e.to_string())),
             Ok(Ok(Err(e))) => Err(Failure::Media(e)),
             Ok(Ok(Ok(inspected))) => {
                 let inspected = Arc::new(inspected);
                 self.cache.put(key, inspected.clone());
-                Ok((inspected, false))
+                Ok(inspected)
             }
-        }
+        };
+        (i, key, res)
     }
 }
 
