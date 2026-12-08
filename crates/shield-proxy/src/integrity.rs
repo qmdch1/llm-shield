@@ -1966,11 +1966,9 @@ mod tests {
     /// coding is a probe error (not garbage JSON).
     #[tokio::test]
     async fn probe_replies_are_content_decoded() {
-        use std::io::Write as _;
         let models = json!({"object":"list","data":[{"id":"m1"},{"id":"m2"}]}).to_string();
-        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        gz.write_all(models.as_bytes()).unwrap();
-        let d = deps(one_shot_upstream("gzip", gz.finish().unwrap()).await);
+        let gz = crate::decode::test_codec::gzip(models.as_bytes());
+        let d = deps(one_shot_upstream("gzip", gz).await);
         let listed = d.list_models().await.unwrap();
         assert_eq!(
             listed,

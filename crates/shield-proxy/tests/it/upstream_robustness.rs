@@ -8,7 +8,6 @@ use crate::common;
 use crate::responses_common;
 
 use std::convert::Infallible;
-use std::io::Write as _;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,8 +20,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use common::{base_yaml, parse_sse, NeedleFactory, CLIENT_KEY};
-use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
-use flate2::Compression;
 use futures::StreamExt;
 use serde_json::{json, Value};
 use shield_config::Config;
@@ -793,22 +790,60 @@ async fn disconnect_releases_slots_and_upstream() {
 
 // ---------------------------------------------------------------- 7. encodings
 
+/// A gzip member header without optional fields.
+const GZIP_HEADER: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+
+/// The CRC-32 / ISIZE trailer of a gzip member holding `data`.
+fn gzip_trailer(data: &[u8]) -> Vec<u8> {
+    let mut t = crc32fast::hash(data).to_le_bytes().to_vec();
+    t.extend((data.len() as u32).to_le_bytes());
+    t
+}
+
 fn gz(data: &[u8]) -> Vec<u8> {
-    let mut e = GzEncoder::new(Vec::new(), Compression::default());
-    e.write_all(data).unwrap();
-    e.finish().unwrap()
+    let mut out = GZIP_HEADER.to_vec();
+    out.extend(raw_deflate(data));
+    out.extend(gzip_trailer(data));
+    out
 }
 
 fn zlib(data: &[u8]) -> Vec<u8> {
-    let mut e = ZlibEncoder::new(Vec::new(), Compression::default());
-    e.write_all(data).unwrap();
-    e.finish().unwrap()
+    miniz_oxide::deflate::compress_to_vec_zlib(data, 6)
 }
 
 fn raw_deflate(data: &[u8]) -> Vec<u8> {
-    let mut e = DeflateEncoder::new(Vec::new(), Compression::default());
-    e.write_all(data).unwrap();
-    e.finish().unwrap()
+    miniz_oxide::deflate::compress_to_vec(data, 6)
+}
+
+/// Raw deflate of `data` ending with a sync flush (`finish`: the final
+/// block), as a compressing hop sends per event.
+fn deflate_flush(
+    c: &mut miniz_oxide::deflate::core::CompressorOxide,
+    mut data: &[u8],
+    finish: bool,
+) -> Vec<u8> {
+    use miniz_oxide::{MZFlush, MZStatus};
+    let flush = if finish {
+        MZFlush::Finish
+    } else {
+        MZFlush::Sync
+    };
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let r = miniz_oxide::deflate::stream::deflate(c, data, &mut buf, flush);
+        let status = r.status.expect("deflate");
+        data = &data[r.bytes_consumed..];
+        out.extend_from_slice(&buf[..r.bytes_written]);
+        let done = if finish {
+            status == MZStatus::StreamEnd
+        } else {
+            data.is_empty() && r.bytes_written < buf.len()
+        };
+        if done {
+            return out;
+        }
+    }
 }
 
 /// A compressed body sent in `piece`-byte chunks, 1 ms apart.
@@ -939,17 +974,22 @@ async fn gzip_stream_with_events_split_across_chunks() {
     assert_eq!(text_of(&text), want);
     assert!(parse_sse(&text).1, "[DONE]: {text}");
 
-    let mut e = GzEncoder::new(Vec::new(), Compression::default());
+    let mut e = miniz_oxide::deflate::core::CompressorOxide::new(
+        miniz_oxide::deflate::core::create_comp_flags_from_zip_params(6, -15, 0),
+    );
     let mut pieces = Vec::new();
-    for ev in &events {
-        e.write_all(ev.as_bytes()).unwrap();
-        e.flush().unwrap();
-        let block = std::mem::take(e.get_mut());
+    for (i, ev) in events.iter().enumerate() {
+        let mut block = deflate_flush(&mut e, ev.as_bytes(), false);
+        if i == 0 {
+            block.splice(0..0, GZIP_HEADER);
+        }
         let (a, b) = block.split_at(block.len() / 2);
         pieces.push((1, a.to_vec()));
         pieces.push((1, b.to_vec()));
     }
-    pieces.push((1, e.finish().unwrap()));
+    let mut tail = deflate_flush(&mut e, b"", true);
+    tail.extend(gzip_trailer(events.concat().as_bytes()));
+    pieces.push((1, tail));
     h.script(Reply::Pieces {
         status: 200,
         pieces,

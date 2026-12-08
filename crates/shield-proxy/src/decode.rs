@@ -2,11 +2,13 @@
 //!
 //! Shield asks the model server for `Accept-Encoding: identity`, but a hop
 //! in between (a reverse proxy, an API gateway) may compress anyway. One
-//! `gzip` (`x-gzip`) or `deflate` layer is decoded here, incrementally, with
-//! flate2's pure-Rust miniz_oxide backend. `deflate` is accepted with the
-//! zlib wrapper (RFC 1950) or as raw deflate (RFC 1951), like browsers do.
-//! Any other coding (`br`, `zstd`, ...) or more than one layer
-//! (`gzip, gzip`) keeps the 502 `upstream_encoding`.
+//! `gzip` (`x-gzip`) or `deflate` layer is decoded here, incrementally,
+//! with miniz_oxide's streaming inflate (pure Rust). The gzip framing
+//! (RFC 1952) is parsed here: header fields, the CRC-32 and length
+//! trailer of every member, concatenated members. `deflate` is accepted
+//! with the zlib wrapper (RFC 1950, Adler-32 checked) or as raw deflate
+//! (RFC 1951), like browsers do. Any other coding (`br`, `zstd`, ...) or
+//! more than one layer (`gzip, gzip`) keeps the 502 `upstream_encoding`.
 //!
 //! [`body`] is the single entry point for upstream response bodies: the
 //! buffered reader ([`crate::handler::read_limited`]) and the stream
@@ -25,14 +27,16 @@
 //! code on a stream. The client response is always built by Shield, so
 //! the upstream `Content-Encoding` / `Content-Length` never reach it.
 
-use std::io::Write;
+use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use axum::http::StatusCode;
 use bytes::{Buf, Bytes};
-use flate2::write::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 use futures::{Stream, StreamExt};
+use miniz_oxide::inflate::stream::{inflate, InflateState, MinReset};
+use miniz_oxide::inflate::TINFLStatus;
+use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 
 use crate::error::ApiError;
 use crate::sse::UpstreamFailure;
@@ -41,11 +45,10 @@ use crate::state::AppState;
 /// Decoded bytes allowed per compressed byte received (beyond the
 /// `max_response_mb` allowance).
 pub(crate) const MAX_RATIO: u64 = 256;
-/// Compressed bytes handed to the decoder per write; each write yields at
-/// most flate2's 32 KiB output buffer plus the flush of its window.
+/// Compressed bytes handed to the decoder per call.
 const INPUT_STEP: usize = 16 * 1024;
-/// Upper bound of one decoded item (checked in debug builds and tests).
-pub(crate) const MAX_STEP_OUTPUT: usize = 128 * 1024;
+/// Upper bound of one decoded item: the decoder's output buffer.
+pub(crate) const MAX_STEP_OUTPUT: usize = 32 * 1024;
 /// Upstream chunks consumed in one poll without decoded output before the
 /// task yields (a stream of empty deflate blocks must not hog a worker).
 const MAX_CHUNKS_PER_POLL: usize = 64;
@@ -156,7 +159,7 @@ pub(crate) fn body_with_allowance(
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DecodeError {
     #[error("corrupt {0} body: {1}")]
-    Corrupt(&'static str, std::io::Error),
+    Corrupt(&'static str, io::Error),
     #[error("data after the end of the {0} stream")]
     Trailing(&'static str),
     #[error(
@@ -170,10 +173,289 @@ pub(crate) enum DecodeError {
     },
 }
 
+fn invalid(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+/// One call of miniz_oxide's streaming inflate: (compressed bytes consumed,
+/// decoded bytes written to `out`, end of the deflate stream). Bytes after
+/// the end of the stream are not consumed.
+fn inflate_step(
+    st: &mut InflateState,
+    input: &[u8],
+    out: &mut [u8],
+) -> io::Result<(usize, usize, bool)> {
+    let r = inflate(st, input, out, MZFlush::None);
+    match r.status {
+        Ok(MZStatus::StreamEnd) => Ok((r.bytes_consumed, r.bytes_written, true)),
+        // `Buf`: nothing more to do without more input.
+        Ok(MZStatus::Ok) | Err(MZError::Buf) => Ok((r.bytes_consumed, r.bytes_written, false)),
+        Ok(MZStatus::NeedDict) => Err(invalid("zlib stream needs a preset dictionary")),
+        Err(_) => Err(invalid(match st.last_status() {
+            TINFLStatus::Adler32Mismatch => "Adler-32 checksum mismatch",
+            _ => "invalid deflate data",
+        })),
+    }
+}
+
+/// Longest gzip FNAME / FCOMMENT header field accepted.
+const MAX_GZIP_FIELD: usize = 64 * 1024;
+const FHCRC: u8 = 0x02;
+const FEXTRA: u8 = 0x04;
+const FNAME: u8 = 0x08;
+const FCOMMENT: u8 = 0x10;
+
+/// The gzip header field being read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeaderField {
+    /// ID1 ID2 CM FLG MTIME(4) XFL OS.
+    Fixed,
+    /// XLEN of FEXTRA (2 bytes).
+    ExtraLen,
+    /// FEXTRA bytes left to skip.
+    Extra(usize),
+    /// Zero-terminated FNAME / FCOMMENT: bytes seen so far.
+    Name(usize),
+    Comment(usize),
+    /// CRC16 of the header (2 bytes).
+    Crc,
+    Done,
+}
+
+/// An RFC 1952 member header, read incrementally (its fields may arrive
+/// split across chunks).
+struct GzipHeader {
+    field: HeaderField,
+    /// Bytes of the current fixed-size field.
+    buf: [u8; 10],
+    len: usize,
+    flags: u8,
+    /// CRC-32 of the header bytes so far (checked against FHCRC).
+    crc: crc32fast::Hasher,
+}
+
+impl GzipHeader {
+    fn new() -> Self {
+        Self {
+            field: HeaderField::Fixed,
+            buf: [0; 10],
+            len: 0,
+            flags: 0,
+            crc: crc32fast::Hasher::new(),
+        }
+    }
+
+    /// Nothing of this header read yet.
+    fn is_fresh(&self) -> bool {
+        self.field == HeaderField::Fixed && self.len == 0
+    }
+
+    /// The field that follows `field`, given the flags.
+    fn after(&self, field: HeaderField) -> HeaderField {
+        use HeaderField as F;
+        const ORDER: [(u8, HeaderField); 4] = [
+            (FEXTRA, F::ExtraLen),
+            (FNAME, F::Name(0)),
+            (FCOMMENT, F::Comment(0)),
+            (FHCRC, F::Crc),
+        ];
+        let from = match field {
+            F::Fixed => 0,
+            F::ExtraLen | F::Extra(_) => 1,
+            F::Name(_) => 2,
+            F::Comment(_) => 3,
+            F::Crc | F::Done => 4,
+        };
+        ORDER[from..]
+            .iter()
+            .find(|(bit, _)| self.flags & bit != 0)
+            .map_or(F::Done, |&(_, f)| f)
+    }
+
+    /// Reads up to `want` bytes of a fixed-size field into `buf`; true
+    /// once it is complete.
+    fn fill(&mut self, input: &[u8], i: &mut usize, want: usize, hash: bool) -> bool {
+        let take = (want - self.len).min(input.len() - *i);
+        let bytes = &input[*i..*i + take];
+        self.buf[self.len..self.len + take].copy_from_slice(bytes);
+        if hash {
+            self.crc.update(bytes);
+        }
+        self.len += take;
+        *i += take;
+        if self.len < want {
+            return false;
+        }
+        self.len = 0;
+        true
+    }
+
+    /// Consumes header bytes of `input`: (bytes consumed, header complete).
+    fn feed(&mut self, input: &[u8]) -> io::Result<(usize, bool)> {
+        use HeaderField as F;
+        let mut i = 0;
+        loop {
+            match self.field {
+                F::Done => return Ok((i, true)),
+                _ if i == input.len() => return Ok((i, false)),
+                F::Fixed => {
+                    if self.fill(input, &mut i, 10, true) {
+                        let b = self.buf;
+                        if b[0] != 0x1f || b[1] != 0x8b {
+                            return Err(invalid("not a gzip member"));
+                        }
+                        if b[2] != 8 {
+                            return Err(invalid("unknown gzip compression method"));
+                        }
+                        if b[3] & 0xe0 != 0 {
+                            return Err(invalid("reserved gzip header flags set"));
+                        }
+                        self.flags = b[3];
+                        self.field = self.after(F::Fixed);
+                    }
+                }
+                F::ExtraLen => {
+                    if self.fill(input, &mut i, 2, true) {
+                        let n = usize::from(u16::from_le_bytes([self.buf[0], self.buf[1]]));
+                        self.field = if n == 0 {
+                            self.after(F::ExtraLen)
+                        } else {
+                            F::Extra(n)
+                        };
+                    }
+                }
+                F::Extra(left) => {
+                    let take = left.min(input.len() - i);
+                    self.crc.update(&input[i..i + take]);
+                    i += take;
+                    self.field = if take == left {
+                        self.after(self.field)
+                    } else {
+                        F::Extra(left - take)
+                    };
+                }
+                F::Name(seen) | F::Comment(seen) => {
+                    let rest = &input[i..];
+                    let (take, end) = match rest.iter().position(|&b| b == 0) {
+                        Some(p) => (p + 1, true),
+                        None => (rest.len(), false),
+                    };
+                    if seen + take > MAX_GZIP_FIELD {
+                        return Err(invalid("gzip header field too long"));
+                    }
+                    self.crc.update(&rest[..take]);
+                    i += take;
+                    self.field = match (end, self.field) {
+                        (true, f) => self.after(f),
+                        (false, F::Name(_)) => F::Name(seen + take),
+                        (false, _) => F::Comment(seen + take),
+                    };
+                }
+                F::Crc => {
+                    if self.fill(input, &mut i, 2, false) {
+                        let want = u16::from_le_bytes([self.buf[0], self.buf[1]]);
+                        // The low 16 bits of the CRC-32 of the header.
+                        if want != self.crc.clone().finalize() as u16 {
+                            return Err(invalid("gzip header CRC mismatch"));
+                        }
+                        self.field = F::Done;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The part of a gzip member being read.
+enum GzipPart {
+    Header(GzipHeader),
+    Body,
+    /// CRC-32 and ISIZE (8 bytes).
+    Trailer([u8; 8], usize),
+}
+
+/// A gzip body: one or more members (RFC 1952 section 2.2), each with its
+/// trailer checked.
+struct Gzip {
+    part: GzipPart,
+    inflate: Box<InflateState>,
+    /// CRC-32 and length (mod 2^32) of the member's decoded data.
+    crc: crc32fast::Hasher,
+    size: u32,
+}
+
+impl Gzip {
+    fn new() -> Self {
+        Self {
+            part: GzipPart::Header(GzipHeader::new()),
+            inflate: InflateState::new_boxed(DataFormat::Raw),
+            crc: crc32fast::Hasher::new(),
+            size: 0,
+        }
+    }
+
+    /// The body ended after a complete member, not inside one.
+    fn complete(&self) -> bool {
+        matches!(&self.part, GzipPart::Header(h) if h.is_fresh())
+    }
+
+    /// Decodes from `input` until output is produced or the input is used
+    /// up: (bytes consumed, bytes written to `out`).
+    fn decode(&mut self, input: &[u8], out: &mut [u8]) -> io::Result<(usize, usize)> {
+        let mut i = 0;
+        loop {
+            match &mut self.part {
+                GzipPart::Header(h) => {
+                    let (n, done) = h.feed(&input[i..])?;
+                    i += n;
+                    if !done {
+                        return Ok((i, 0));
+                    }
+                    self.part = GzipPart::Body;
+                }
+                GzipPart::Body => {
+                    let (n, w, end) = inflate_step(&mut self.inflate, &input[i..], out)?;
+                    i += n;
+                    self.crc.update(&out[..w]);
+                    self.size = self.size.wrapping_add(w as u32);
+                    if end {
+                        self.part = GzipPart::Trailer([0; 8], 0);
+                    }
+                    if w > 0 || (n == 0 && !end) {
+                        return Ok((i, w));
+                    }
+                }
+                GzipPart::Trailer(buf, len) => {
+                    let take = (8 - *len).min(input.len() - i);
+                    buf[*len..*len + take].copy_from_slice(&input[i..i + take]);
+                    *len += take;
+                    i += take;
+                    if *len < 8 {
+                        return Ok((i, 0));
+                    }
+                    let crc = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                    let size = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                    let hasher = std::mem::take(&mut self.crc);
+                    if crc != hasher.finalize() {
+                        return Err(invalid("gzip CRC-32 mismatch"));
+                    }
+                    if size != self.size {
+                        return Err(invalid("gzip length mismatch"));
+                    }
+                    // Another member may follow.
+                    self.size = 0;
+                    self.inflate.reset_as(MinReset);
+                    self.part = GzipPart::Header(GzipHeader::new());
+                }
+            }
+        }
+    }
+}
+
 enum State {
-    Gzip(MultiGzDecoder<Vec<u8>>),
-    Zlib(ZlibDecoder<Vec<u8>>),
-    Raw(DeflateDecoder<Vec<u8>>),
+    Gzip(Box<Gzip>),
+    /// zlib-wrapped or raw deflate.
+    Inflate(Box<InflateState>),
     /// `deflate` until its first two bytes tell zlib from raw deflate.
     Sniff(Vec<u8>),
     Finished,
@@ -187,6 +469,8 @@ pub(crate) struct Decoder {
     state: State,
     /// Compressed bytes not decoded yet.
     pending: Bytes,
+    /// Output buffer of one decoder call.
+    out: Box<[u8]>,
     encoded: u64,
     decoded: u64,
     /// Decoded bytes allowed before the ratio applies.
@@ -201,7 +485,7 @@ fn is_zlib_header(cmf: u8, flg: u8) -> bool {
 impl Decoder {
     pub(crate) fn new(coding: Coding, allowance: u64) -> Self {
         let state = match coding {
-            Coding::Gzip => State::Gzip(MultiGzDecoder::new(Vec::new())),
+            Coding::Gzip => State::Gzip(Box::new(Gzip::new())),
             Coding::Deflate => State::Sniff(Vec::with_capacity(2)),
             Coding::Identity => unreachable!("identity bodies are not decoded"),
         };
@@ -209,6 +493,7 @@ impl Decoder {
             coding,
             state,
             pending: Bytes::new(),
+            out: vec![0; MAX_STEP_OUTPUT].into_boxed_slice(),
             encoded: 0,
             decoded: 0,
             allowance,
@@ -222,17 +507,14 @@ impl Decoder {
         self.pending = chunk;
     }
 
-    fn corrupt(&self, e: std::io::Error) -> DecodeError {
+    fn corrupt(&self, e: io::Error) -> DecodeError {
         DecodeError::Corrupt(self.coding.name(), e)
     }
 
-    /// Accounts `out` against the limit.
-    fn emit(&mut self, out: Vec<u8>) -> Result<Option<Bytes>, DecodeError> {
-        if out.is_empty() {
-            return Ok(None);
-        }
-        debug_assert!(out.len() <= MAX_STEP_OUTPUT, "{}", out.len());
-        self.decoded = self.decoded.saturating_add(out.len() as u64);
+    /// Accounts the first `n` bytes of the output buffer against the limit.
+    fn emit(&mut self, n: usize) -> Result<Option<Bytes>, DecodeError> {
+        debug_assert!(n <= MAX_STEP_OUTPUT, "{n}");
+        self.decoded = self.decoded.saturating_add(n as u64);
         let allowed = self
             .allowance
             .saturating_add(self.encoded.saturating_mul(MAX_RATIO));
@@ -245,16 +527,14 @@ impl Decoder {
                 allowed,
             });
         }
-        Ok(Some(Bytes::from(out)))
+        Ok(Some(Bytes::copy_from_slice(&self.out[..n])))
     }
 
     /// Decodes queued input until it yields output (at most
-    /// [`MAX_STEP_OUTPUT`] bytes) or the queue is empty (`None`).
+    /// [`MAX_STEP_OUTPUT`] bytes) or nothing more can be decoded without
+    /// more input (`None`).
     pub(crate) fn step(&mut self) -> Result<Option<Bytes>, DecodeError> {
         loop {
-            if self.pending.is_empty() {
-                return Ok(None);
-            }
             let input = &self.pending[..self.pending.len().min(INPUT_STEP)];
             let res = match &mut self.state {
                 State::Sniff(head) => {
@@ -265,31 +545,26 @@ impl Decoder {
                         return Ok(None);
                     }
                     // Decode the sniffed bytes again, followed by the rest.
-                    let zlib = is_zlib_header(head[0], head[1]);
+                    let format = if is_zlib_header(head[0], head[1]) {
+                        DataFormat::Zlib
+                    } else {
+                        DataFormat::Raw
+                    };
                     let mut again = std::mem::take(head);
                     again.extend_from_slice(&self.pending[take..]);
                     self.pending = Bytes::from(again);
-                    self.state = if zlib {
-                        State::Zlib(ZlibDecoder::new(Vec::new()))
-                    } else {
-                        State::Raw(DeflateDecoder::new(Vec::new()))
-                    };
+                    self.state = State::Inflate(InflateState::new_boxed(format));
                     continue;
                 }
+                State::Finished if input.is_empty() => return Ok(None),
                 State::Finished => return Err(DecodeError::Trailing(self.coding.name())),
-                // `write` decodes into flate2's buffer (one 32 KiB run),
-                // `flush` moves that and the rest of the window to our Vec.
-                State::Gzip(d) => d
-                    .write(input)
-                    .and_then(|n| d.flush().map(|()| (n, std::mem::take(d.get_mut())))),
-                State::Zlib(d) => d
-                    .write(input)
-                    .and_then(|n| d.flush().map(|()| (n, std::mem::take(d.get_mut())))),
-                State::Raw(d) => d
-                    .write(input)
-                    .and_then(|n| d.flush().map(|()| (n, std::mem::take(d.get_mut())))),
+                // Called with empty input too: output held in the decoder
+                // (its output buffer was full) comes out without waiting
+                // for the next chunk.
+                State::Gzip(d) => d.decode(input, &mut self.out).map(|(n, w)| (n, w, false)),
+                State::Inflate(d) => inflate_step(d, input, &mut self.out),
             };
-            let (n, out) = match res {
+            let (n, w, end) = match res {
                 Ok(x) => x,
                 Err(e) => {
                     let err = self.corrupt(e);
@@ -298,39 +573,39 @@ impl Decoder {
                     return Err(err);
                 }
             };
-            if n == 0 && out.is_empty() {
-                // The stream ended; whatever follows is not part of it.
-                self.state = State::Finished;
-                return Err(DecodeError::Trailing(self.coding.name()));
-            }
             self.pending.advance(n);
-            if let Some(b) = self.emit(out)? {
-                return Ok(Some(b));
+            if end {
+                // Whatever follows is not part of the stream.
+                self.state = State::Finished;
+            }
+            if w > 0 {
+                return self.emit(w);
+            }
+            if n == 0 && !end {
+                return Ok(None);
             }
         }
     }
 
-    /// End of the body: checks that the compressed stream is complete
-    /// (gzip CRC and length) and returns the last output. An empty body is
-    /// accepted as empty.
-    pub(crate) fn finish(&mut self) -> Result<Option<Bytes>, DecodeError> {
+    /// End of the body (after `step` returned `None`): checks that the
+    /// compressed stream is complete (a truncated body is an error, not a
+    /// silently short one). An empty body is accepted as empty.
+    pub(crate) fn finish(&mut self) -> Result<(), DecodeError> {
         debug_assert!(self.pending.is_empty());
-        let state = std::mem::replace(&mut self.state, State::Finished);
-        let res = match state {
-            State::Finished => return Ok(None),
-            _ if self.encoded == 0 => return Ok(None),
-            State::Sniff(_) => Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "incomplete deflate stream",
-            )),
-            State::Gzip(mut d) => d.try_finish().map(|()| std::mem::take(d.get_mut())),
-            State::Zlib(mut d) => d.try_finish().map(|()| std::mem::take(d.get_mut())),
-            State::Raw(mut d) => d.try_finish().map(|()| std::mem::take(d.get_mut())),
+        let complete = match &self.state {
+            State::Finished => true,
+            _ if self.encoded == 0 => true,
+            State::Gzip(d) => d.complete(),
+            State::Sniff(_) | State::Inflate(_) => false,
         };
-        match res {
-            Ok(out) => self.emit(out),
-            Err(e) => Err(self.corrupt(e)),
+        self.state = State::Finished;
+        if complete {
+            return Ok(());
         }
+        Err(self.corrupt(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "the compressed stream is truncated",
+        )))
     }
 }
 
@@ -365,8 +640,7 @@ impl Stream for Decoded {
             if this.inner_done {
                 this.ended = true;
                 return Poll::Ready(match this.dec.finish() {
-                    Ok(Some(b)) => Some(Ok(b)),
-                    Ok(None) => None,
+                    Ok(()) => None,
                     Err(e) => Some(Err(UpstreamFailure::Decode(e))),
                 });
             }
@@ -389,29 +663,84 @@ impl Stream for Decoded {
 }
 
 #[cfg(test)]
+pub(crate) mod test_codec {
+    //! Encoders for the decoding tests (miniz_oxide's compressor).
+
+    use miniz_oxide::deflate::core::{create_comp_flags_from_zip_params, CompressorOxide};
+    use miniz_oxide::deflate::stream::deflate;
+    use miniz_oxide::{MZFlush, MZStatus};
+
+    /// A gzip member header without optional fields.
+    pub(crate) const GZIP_HEADER: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+
+    pub(crate) fn raw_deflate(data: &[u8]) -> Vec<u8> {
+        miniz_oxide::deflate::compress_to_vec(data, 6)
+    }
+
+    pub(crate) fn zlib(data: &[u8]) -> Vec<u8> {
+        miniz_oxide::deflate::compress_to_vec_zlib(data, 6)
+    }
+
+    /// The CRC-32 / ISIZE trailer of a gzip member holding `data`.
+    pub(crate) fn gzip_trailer(data: &[u8]) -> [u8; 8] {
+        let mut t = [0; 8];
+        t[..4].copy_from_slice(&crc32fast::hash(data).to_le_bytes());
+        t[4..].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        t
+    }
+
+    pub(crate) fn gzip(data: &[u8]) -> Vec<u8> {
+        let mut out = GZIP_HEADER.to_vec();
+        out.extend(raw_deflate(data));
+        out.extend(gzip_trailer(data));
+        out
+    }
+
+    /// A streaming raw deflate compressor whose every [`Self::flush`]
+    /// ends with a sync flush (what a compressing hop does per event).
+    pub(crate) struct DeflateStream(Box<CompressorOxide>);
+
+    impl DeflateStream {
+        pub(crate) fn new() -> Self {
+            let flags = create_comp_flags_from_zip_params(6, -15, 0);
+            Self(Box::new(CompressorOxide::new(flags)))
+        }
+
+        fn run(&mut self, mut data: &[u8], flush: MZFlush) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let r = deflate(&mut self.0, data, &mut buf, flush);
+                let status = r.status.expect("deflate");
+                data = &data[r.bytes_consumed..];
+                out.extend_from_slice(&buf[..r.bytes_written]);
+                let done = match flush {
+                    MZFlush::Finish => status == MZStatus::StreamEnd,
+                    _ => data.is_empty() && r.bytes_written < buf.len(),
+                };
+                if done {
+                    return out;
+                }
+            }
+        }
+
+        /// Compresses `data` and sync-flushes it.
+        pub(crate) fn flush(&mut self, data: &[u8]) -> Vec<u8> {
+            self.run(data, MZFlush::Sync)
+        }
+
+        /// Ends the deflate stream.
+        pub(crate) fn finish(&mut self) -> Vec<u8> {
+            self.run(&[], MZFlush::Finish)
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_codec::{gzip, gzip_trailer, raw_deflate, zlib, DeflateStream, GZIP_HEADER};
     use super::*;
-    use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
-    use flate2::Compression;
     use reqwest::header::{HeaderMap, HeaderValue, CONTENT_ENCODING};
-
-    fn gzip(data: &[u8]) -> Vec<u8> {
-        let mut e = GzEncoder::new(Vec::new(), Compression::default());
-        e.write_all(data).unwrap();
-        e.finish().unwrap()
-    }
-
-    fn zlib(data: &[u8]) -> Vec<u8> {
-        let mut e = ZlibEncoder::new(Vec::new(), Compression::default());
-        e.write_all(data).unwrap();
-        e.finish().unwrap()
-    }
-
-    fn raw_deflate(data: &[u8]) -> Vec<u8> {
-        let mut e = DeflateEncoder::new(Vec::new(), Compression::default());
-        e.write_all(data).unwrap();
-        e.finish().unwrap()
-    }
 
     /// Decodes `data` fed in chunks of `size`; every item is checked
     /// against [`MAX_STEP_OUTPUT`].
@@ -430,10 +759,7 @@ mod tests {
                 out.extend_from_slice(&b);
             }
         }
-        if let Some(b) = d.finish()? {
-            assert!(b.len() <= MAX_STEP_OUTPUT, "{}", b.len());
-            out.extend_from_slice(&b);
-        }
+        d.finish()?;
         Ok(out)
     }
 
@@ -504,35 +830,101 @@ mod tests {
     fn sync_flushed_stream_yields_each_event_with_its_chunk() {
         // A compressing hop flushes per event: each chunk must decode on its
         // own (nothing held back until the next chunk).
-        let mut e = GzEncoder::new(Vec::new(), Compression::default());
-        let mut d = Decoder::new(Coding::Gzip, BIG);
-        for i in 0..50 {
-            let ev = format!("data: {{\"n\":{i}}}\n\n");
-            e.write_all(ev.as_bytes()).unwrap();
-            e.flush().unwrap();
-            let chunk = std::mem::take(e.get_mut());
-            d.push(Bytes::from(chunk));
-            let mut got = Vec::new();
-            while let Some(b) = d.step().unwrap() {
-                got.extend_from_slice(&b);
+        for coding in [Coding::Gzip, Coding::Deflate] {
+            let mut e = DeflateStream::new();
+            let mut d = Decoder::new(coding, BIG);
+            let mut all = Vec::new();
+            for i in 0..50 {
+                let ev = format!("data: {{\"n\":{i}}}\n\n");
+                all.extend_from_slice(ev.as_bytes());
+                let mut chunk = e.flush(ev.as_bytes());
+                if i == 0 && coding == Coding::Gzip {
+                    chunk.splice(0..0, GZIP_HEADER);
+                }
+                d.push(Bytes::from(chunk));
+                let mut got = Vec::new();
+                while let Some(b) = d.step().unwrap() {
+                    got.extend_from_slice(&b);
+                }
+                assert_eq!(got, ev.as_bytes(), "{coding:?} event {i}");
             }
-            assert_eq!(got, ev.as_bytes(), "event {i}");
+            let mut tail = e.finish();
+            if coding == Coding::Gzip {
+                tail.extend(gzip_trailer(&all));
+            }
+            d.push(Bytes::from(tail));
+            assert!(d.step().unwrap().is_none());
+            d.finish().unwrap();
         }
-        let tail = e.finish().unwrap();
-        d.push(Bytes::from(tail));
-        assert!(d.step().unwrap().is_none());
-        assert!(d.finish().unwrap().is_none());
+    }
+
+    #[test]
+    fn large_output_comes_out_in_bounded_items_without_more_input() {
+        // One small chunk that expands to far more than one output buffer:
+        // every item is produced from the decoder's held output, without
+        // waiting for the next chunk.
+        let data = vec![b'x'; 1 << 20];
+        let enc = gzip(&data);
+        let mut d = Decoder::new(Coding::Gzip, BIG);
+        d.push(Bytes::from(enc));
+        let mut total = 0;
+        let mut items = 0;
+        while let Some(b) = d.step().unwrap() {
+            assert!(b.len() <= MAX_STEP_OUTPUT, "{}", b.len());
+            total += b.len();
+            items += 1;
+        }
+        assert_eq!(total, data.len());
+        assert!(items >= data.len() / MAX_STEP_OUTPUT, "{items}");
+        d.finish().unwrap();
     }
 
     #[test]
     fn concatenated_gzip_members_are_decoded() {
         let mut enc = gzip(b"first ");
         enc.extend(gzip(b"second"));
+        // An empty member in between.
+        enc.extend(gzip(b""));
+        enc.extend(gzip(b"!"));
         for size in [1, 5, enc.len()] {
             assert_eq!(
                 decode(Coding::Gzip, &enc, size, BIG).unwrap(),
-                b"first second"
+                b"first second!"
             );
+        }
+    }
+
+    #[test]
+    fn gzip_optional_header_fields_in_any_chunking() {
+        let data = b"payload after every optional header field";
+        let mut hdr = vec![0x1f, 0x8b, 8, FEXTRA | FNAME | FCOMMENT | FHCRC | 0x01];
+        hdr.extend([1, 2, 3, 4, 0, 3]);
+        hdr.extend(5u16.to_le_bytes());
+        hdr.extend(b"extra");
+        hdr.extend(b"name.json\0");
+        hdr.extend(b"a comment\0");
+        let crc = crc32fast::hash(&hdr) as u16;
+        let mut enc = hdr.clone();
+        enc.extend(crc.to_le_bytes());
+        enc.extend(raw_deflate(data));
+        enc.extend(gzip_trailer(data));
+        for size in [1, 2, 3, 11, enc.len()] {
+            assert_eq!(decode(Coding::Gzip, &enc, size, BIG).unwrap(), data);
+        }
+        // A wrong header CRC.
+        let mut bad = hdr.clone();
+        bad.extend((crc ^ 1).to_le_bytes());
+        bad.extend(raw_deflate(data));
+        bad.extend(gzip_trailer(data));
+        assert!(matches!(
+            decode(Coding::Gzip, &bad, 3, BIG),
+            Err(DecodeError::Corrupt("gzip", _))
+        ));
+        // Reserved flag bits, unknown method.
+        for (i, v) in [(3, 0x20), (2, 7)] {
+            let mut bad = gzip(data);
+            bad[i] = v;
+            assert!(decode(Coding::Gzip, &bad, 64, BIG).is_err(), "{i}");
         }
     }
 
@@ -546,15 +938,31 @@ mod tests {
             decode(Coding::Gzip, cut, 100, BIG),
             Err(DecodeError::Corrupt("gzip", _))
         ));
-        // Missing trailer (CRC / length).
-        assert!(decode(Coding::Gzip, &enc[..enc.len() - 4], 100, BIG).is_err());
-        // Wrong CRC.
-        let mut bad = enc.clone();
-        let n = bad.len();
-        bad[n - 8] ^= 0xff;
-        assert!(decode(Coding::Gzip, &bad, 100, BIG).is_err());
-        // Not gzip at all.
+        // Missing trailer (CRC / length), or a part of it.
+        for n in [8, 4, 1] {
+            assert!(
+                decode(Coding::Gzip, &enc[..enc.len() - n], 100, BIG).is_err(),
+                "{n}"
+            );
+        }
+        // Wrong CRC, wrong length.
+        for back in [8, 1] {
+            let mut bad = enc.clone();
+            let n = bad.len();
+            bad[n - back] ^= 0xff;
+            assert!(
+                matches!(
+                    decode(Coding::Gzip, &bad, 100, BIG),
+                    Err(DecodeError::Corrupt("gzip", _))
+                ),
+                "{back}"
+            );
+        }
+        // Not gzip at all; junk after a member.
         assert!(decode(Coding::Gzip, b"{\"plain\":\"json\"}", 4, BIG).is_err());
+        let mut junk = gzip(b"abc");
+        junk.extend_from_slice(b"junk after the member");
+        assert!(decode(Coding::Gzip, &junk, 3, BIG).is_err());
         // Data after the end of a zlib / raw deflate stream.
         for enc in [zlib(b"abc"), raw_deflate(b"abc")] {
             let mut t = enc.clone();
@@ -567,10 +975,22 @@ mod tests {
                 "{t:?}"
             );
         }
+        // A wrong zlib Adler-32.
+        let mut z = zlib(&data);
+        let n = z.len();
+        z[n - 1] ^= 1;
+        assert!(matches!(
+            decode(Coding::Deflate, &z, 1000, BIG),
+            Err(DecodeError::Corrupt("deflate", _))
+        ));
+        // Invalid deflate data (reserved block type 3).
+        assert!(decode(Coding::Deflate, &[0x07, 0, 0, 0], 4, BIG).is_err());
         // Truncated deflate (also a lone sniffed byte).
         let z = zlib(&data);
         assert!(decode(Coding::Deflate, &z[..z.len() / 2], 64, BIG).is_err());
         assert!(decode(Coding::Deflate, &z[..1], 1, BIG).is_err());
+        let r = raw_deflate(&data);
+        assert!(decode(Coding::Deflate, &r[..r.len() - 1], 64, BIG).is_err());
         // An empty body stays empty.
         assert_eq!(decode(Coding::Gzip, b"", 1, BIG).unwrap(), b"");
         assert_eq!(decode(Coding::Deflate, b"", 1, BIG).unwrap(), b"");
@@ -618,13 +1038,20 @@ mod tests {
 
     #[test]
     fn huge_gzip_header_field_is_refused() {
-        // FNAME without a terminator: flate2 caps header fields at 64 KiB.
+        // FNAME without a terminator: header fields are capped at 64 KiB.
         let mut enc = vec![0x1f, 0x8b, 8, 0x08, 0, 0, 0, 0, 0, 3];
         enc.extend(std::iter::repeat_n(b'a', 200_000));
         assert!(matches!(
             decode(Coding::Gzip, &enc, 4096, BIG),
             Err(DecodeError::Corrupt("gzip", _))
         ));
+        // A long but bounded FEXTRA is skipped.
+        let mut enc = vec![0x1f, 0x8b, 8, FEXTRA, 0, 0, 0, 0, 0, 3];
+        enc.extend(u16::MAX.to_le_bytes());
+        enc.extend(std::iter::repeat_n(b'e', usize::from(u16::MAX)));
+        enc.extend(raw_deflate(b"ok"));
+        enc.extend(gzip_trailer(b"ok"));
+        assert_eq!(decode(Coding::Gzip, &enc, 1000, BIG).unwrap(), b"ok");
     }
 
     #[test]
