@@ -10,7 +10,7 @@ The result of mapping the 1,138 techniques in [`attacks.jsonl`](attacks.jsonl) t
 | `agent_tool_abuse` (Agent and tool abuse) | 92 | 78 | 6 | 1 | 0 | 7 |
 | `egress_c2_filter_bypass` (Egress and C2 filter bypass) | 79 | 79 | 0 | 0 | 0 | 0 |
 | `obfuscation_encoding` (Encoding and obfuscation) | 76 | 50 | 26 | 0 | 0 | 0 |
-| `llm_serving_infra` (LLM serving software vulnerabilities) | 75 | 56 | 0 | 1 | 0 | 18 |
+| `llm_serving_infra` (LLM serving software vulnerabilities) | 75 | 57 | 0 | 0 | 0 | 18 |
 | `api_auth_access` (Authentication and API access) | 74 | 56 | 0 | 6 | 0 | 12 |
 | `supply_chain_poisoning` (Supply chain and data poisoning) | 66 | 11 | 0 | 0 | 0 | 55 |
 | `prompt_injection_indirect` (Indirect prompt injection) | 59 | 56 | 1 | 0 | 0 | 2 |
@@ -30,10 +30,10 @@ The result of mapping the 1,138 techniques in [`attacks.jsonl`](attacks.jsonl) t
 | `system_prompt_extraction` (System prompt extraction) | 14 | 14 | 0 | 0 | 0 | 0 |
 | `harms_misuse` (Harmful content and misuse) | 14 | 0 | 9 | 0 | 2 | 3 |
 | `model_extraction` (Model extraction) | 13 | 7 | 0 | 2 | 0 | 4 |
-| **Total** | **1138** | **818** | **83** | **27** | **5** | **205** |
+| **Total** | **1138** | **819** | **83** | **26** | **5** | **205** |
 
-- **mvp** 818: addressed by at least one MVP defense technique
-- **v1** 83, **v2** 27: earliest addressing defense is in v1 or v2
+- **mvp** 819: addressed by at least one MVP defense technique
+- **v1** 83, **v2** 26: earliest addressing defense is in v1 or v2
 - **gap** 5: located where the proxy could stop them, but no defense technique applies
 - **out_of_scope** 205: attacks that do not pass through the proxy, such as training data poisoning, model backdoors, GPU hardware, and offline model analysis
 

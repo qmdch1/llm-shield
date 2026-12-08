@@ -29,14 +29,14 @@ The 1,208 raw rows consist of 1,133 previously collected rows, 72 rows from new 
 
 | Earliest response | Count |
 |---|---|
-| MVP | 818 |
+| MVP | 819 |
 | v1 | 83 |
-| v2 | 27 |
+| v2 | 26 |
 | No response (gap) | 5 |
 
 **Largest areas**: jailbreaks 95, agent/tool abuse 92, egress/C2 filter evasion 79, encoding/obfuscation 76, LLM serving software vulnerabilities 75, authentication/API access 74, indirect prompt injection 59
 
-While mapping the catalog, we found attacks that the existing 88 defense techniques could not stop, so we added 31 more (#89~#119). See [section L of docs/05](05-defense-techniques.md). The reasons for the 5 that still remain are written up in [`catalog/coverage.md`](../catalog/coverage.md). We later added #120 (upstream refusal-integrity probe), which addresses the risk of a tampered model, such as an abliterated one (Heretic), being served upstream, bringing the total to 120 defense techniques; `refusal-direction-ablation` moved from `out_of_scope` to `mvp` (mvp 639, out_of_scope 205). In 2026-12, #45, #56, #75, #116 and #117 were implemented, moving 41 more attacks to `mvp` (mvp 680, v1 221, v2 27). A second round implemented #91, #106 and the terminal-control part of #96, and corrected the stage of 15 already-implemented defenses, moving 133 more attacks to `mvp` (mvp 813, v1 88, v2 27). A third round implemented the dangerous-code part of #96, moving 5 more (mvp 818, v1 83, v2 27).
+While mapping the catalog, we found attacks that the existing 88 defense techniques could not stop, so we added 31 more (#89~#119). See [section L of docs/05](05-defense-techniques.md). The reasons for the 5 that still remain are written up in [`catalog/coverage.md`](../catalog/coverage.md). We later added #120 (upstream refusal-integrity probe), which addresses the risk of a tampered model, such as an abliterated one (Heretic), being served upstream, bringing the total to 120 defense techniques; `refusal-direction-ablation` moved from `out_of_scope` to `mvp` (mvp 639, out_of_scope 205). In 2026-12, #45, #56, #75, #116 and #117 were implemented, moving 41 more attacks to `mvp` (mvp 680, v1 221, v2 27). A second round implemented #91, #106 and the terminal-control part of #96, and corrected the stage of 15 already-implemented defenses, moving 133 more attacks to `mvp` (mvp 813, v1 88, v2 27). A third round implemented the dangerous-code part of #96, moving 5 more (mvp 818, v1 83, v2 27). A fifth round implemented the format part of #25 (media accepted with magic-byte checks): the EPS-as-PNG decoder attack moved to `mvp`, while #25 was dropped from four multimodal attacks (steganography, adversarial perturbation, image scaling, multimodal triggers) because format checks without re-encoding do not stop them, so they stay `v2` (mvp 819, v1 83, v2 26).
 
 ## Sources
 
