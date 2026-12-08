@@ -85,12 +85,15 @@
 //! | 9.6 s (1 window) | 2.2 s / 5.7 s | 0.6 s / 1.5 s |
 //! | 57 s (3 windows) | 12 s / 23 s | 2.8 s / 5.8 s |
 //!
-//! Resident memory: small ~1.0 GB of weights (~2 GB peak while loading),
-//! base ~0.3 GB (~0.6 GB peak); ~100-200 MB of activations per running
+//! Resident memory: small ~1.0 GB of weights, base ~0.3 GB (the weights
+//! file is converted while it streams from disk, so loading does not hold
+//! it twice); ~100-200 MB of activations per running
 //! inspection. Decoded audio needs 4 bytes per input sample (mono) on top,
 //! bounded by `max_duration`. A loaded model is shared by every inspector of the process
 //! that uses the same models directory. Limit concurrent audio inspections
-//! in the proxy (for example `max(1, cores / threads / 2)`), and keep
+//! (the proxy runs them in their own pool of slots,
+//! `inbound.media.inspect.audio.concurrency`, default an eighth of the
+//! cores, 1..=2), and keep
 //! [`KindDeadlines::audio`](crate::KindDeadlines::audio) (default 60 s)
 //! above the worst case of [`AudioConfig::max_duration`] (~25-30 s for
 //! 120 s of dense speech with small on 4 threads, more under load; a
@@ -127,8 +130,8 @@ use crate::deadline::Deadline;
 use crate::image::meta::MetaSink;
 use crate::models;
 use crate::{
-    Forward, InspectConfig, Inspected, MediaError, MediaInput, MediaKind, Severity, Signal, Stats,
-    TextChunk, TextSource,
+    EngineStatus, Forward, InspectConfig, Inspected, MediaError, MediaInput, MediaKind, Severity,
+    Signal, Stats, TextChunk, TextSource,
 };
 use whisper::mel::{CHUNK_SAMPLES, SAMPLE_RATE};
 use whisper::{Stop, Whisper, WindowText};
@@ -183,9 +186,9 @@ pub struct AudioConfig {
     /// Inspect audio. Default true. When false no speech model is loaded
     /// and every audio item is refused ([`MediaError::Unsupported`], 415).
     /// When true the model files of [`model`](Self::model) must be in
-    /// `models_dir` (see [`crate::models::required_for`]), otherwise
-    /// [`MediaInspector::new`](crate::MediaInspector::new) fails with
-    /// [`MediaError::ModelsMissing`].
+    /// `models_dir` (see [`crate::models::required_for`]); without them
+    /// audio items are refused with [`MediaError::ModelsMissing`] (images
+    /// and documents are not affected, see [`crate::Availability`]).
     pub enabled: bool,
     /// Longest accepted clip. Longer audio is refused
     /// ([`MediaError::TooLarge`] with `what = "duration_ms"`), from the WAV
@@ -333,34 +336,111 @@ fn load_model(dir: &Path, model: SpeechModel) -> Result<Arc<Whisper>, MediaError
             return Ok(w);
         }
     }
+    // config, tokenizer, weights (see `models::speech_required`).
     let files = models::speech_required(model);
+    let missing = |problems| MediaError::ModelsMissing {
+        dir: dir.to_path_buf(),
+        problems,
+    };
+    let [config, tokenizer, weights] = files.as_slice() else {
+        return Err(missing(vec!["registry has no speech model files".into()]));
+    };
     let mut problems = Vec::new();
-    let mut data = Vec::new();
-    for m in &files {
-        match models::read_verified(dir, m) {
-            Ok(d) => data.push(d),
-            Err(p) => problems.push(p),
+    let config = models::read_verified(dir, config).map_err(|p| problems.push(p));
+    let tokenizer = models::read_verified(dir, tokenizer).map_err(|p| problems.push(p));
+    let tensors = match load_weights(dir, weights) {
+        Ok(t) => Some(t),
+        Err(WeightsError::Missing(p)) => {
+            problems.push(p);
+            None
         }
-    }
-    if !problems.is_empty() || data.len() != 3 {
-        return Err(MediaError::ModelsMissing {
-            dir: dir.to_path_buf(),
-            problems,
-        });
-    }
-    let whisper = Whisper::load(&data[0], &data[1], &data[2])
+        Err(WeightsError::Invalid(e)) => {
+            return Err(MediaError::Internal(format!("{}: {e}", model.name())))
+        }
+    };
+    let (Ok(config), Ok(tokenizer), Some(tensors)) = (config, tokenizer, tensors) else {
+        return Err(missing(problems));
+    };
+    let whisper = Whisper::load(&config, &tokenizer, tensors)
         .map_err(|e| MediaError::Internal(format!("{}: {e}", model.name())))?;
-    drop(data);
     let whisper = Arc::new(whisper);
     let mut cache = LOADED.lock().unwrap_or_else(|e| e.into_inner());
     cache.push((key, model, Arc::downgrade(&whisper)));
     Ok(whisper)
 }
 
+enum WeightsError {
+    /// Missing, wrong size or SHA-256 (fetch the models again).
+    Missing(String),
+    /// Verified but not a usable safetensors file (a bug).
+    Invalid(String),
+}
+
+/// A reader that hashes what it reads.
+struct Hashing<R> {
+    inner: R,
+    hasher: sha2::Sha256,
+}
+
+impl<R: std::io::Read> std::io::Read for Hashing<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        sha2::Digest::update(&mut self.hasher, &buf[..n]);
+        Ok(n)
+    }
+}
+
+/// Reads the weights file `m` once, converting the tensors while it
+/// streams (the raw file is never held in memory) and checking its size
+/// and SHA-256; the tensors are discarded unless the checksum matches.
+fn load_weights(
+    dir: &Path,
+    m: &models::ModelFile,
+) -> Result<whisper::safetensors::Tensors, WeightsError> {
+    let path = dir.join(m.file);
+    let f = std::fs::File::open(&path)
+        .map_err(|e| WeightsError::Missing(format!("{}: {e}", m.file)))?;
+    let len = f
+        .metadata()
+        .map_err(|e| WeightsError::Missing(format!("{}: {e}", m.file)))?
+        .len();
+    if len != m.size {
+        return Err(WeightsError::Missing(format!(
+            "{}: size {len} != expected {} (re-fetch the models)",
+            m.file, m.size
+        )));
+    }
+    let mut r = Hashing {
+        inner: std::io::BufReader::with_capacity(1 << 20, f),
+        hasher: <sha2::Sha256 as sha2::Digest>::new(),
+    };
+    let parsed = whisper::safetensors::Tensors::read(&mut r, len);
+    let checksum = || {
+        // A parse error on a corrupt file is a checksum problem first.
+        models::verify_files(dir, &[m])
+            .err()
+            .map(|p| WeightsError::Missing(p.join("; ")))
+    };
+    let tensors = match parsed {
+        Ok(t) => t,
+        Err(e) => return Err(checksum().unwrap_or(WeightsError::Invalid(e))),
+    };
+    let got = hex::encode(sha2::Digest::finalize(r.hasher));
+    if got != m.sha256 {
+        return Err(WeightsError::Missing(format!(
+            "{}: SHA-256 mismatch (got {got}, expected {}); re-fetch the models",
+            m.file, m.sha256
+        )));
+    }
+    Ok(tensors)
+}
+
 /// The loaded speech model and resolved language settings.
 pub(crate) struct AudioEngine {
     cfg: AudioConfig,
     whisper: Option<Arc<Whisper>>,
+    status: EngineStatus,
+    dir: PathBuf,
     forced: Option<u32>,
     expected: Vec<u32>,
 }
@@ -369,24 +449,37 @@ impl std::fmt::Debug for AudioEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AudioEngine")
             .field("cfg", &self.cfg)
-            .field("loaded", &self.whisper.is_some())
+            .field("status", &self.status)
             .finish_non_exhaustive()
     }
 }
 
 impl AudioEngine {
+    /// Loads the speech model when audio is enabled. Missing or unloadable
+    /// model files are not an error: the engine records them in its
+    /// [`status`](Self::status) and refuses audio. Errors: invalid
+    /// settings only.
     pub(crate) fn new(cfg: &InspectConfig) -> Result<Self, MediaError> {
         let a = &cfg.audio;
         a.validate().map_err(MediaError::InvalidConfig)?;
+        let without = |status| Self {
+            cfg: a.clone(),
+            whisper: None,
+            status,
+            dir: cfg.models_dir.clone(),
+            forced: None,
+            expected: Vec::new(),
+        };
         if !a.enabled {
-            return Ok(Self {
-                cfg: a.clone(),
-                whisper: None,
-                forced: None,
-                expected: Vec::new(),
-            });
+            return Ok(without(EngineStatus::Disabled));
         }
-        let whisper = load_model(&cfg.models_dir, a.model)?;
+        let whisper = match load_model(&cfg.models_dir, a.model) {
+            Ok(w) => w,
+            Err(MediaError::ModelsMissing { problems, .. }) => {
+                return Ok(without(EngineStatus::Missing(problems)))
+            }
+            Err(e) => return Ok(without(EngineStatus::Failed(e.to_string()))),
+        };
         let token = |code: &str| {
             whisper.language_token(code).ok_or_else(|| {
                 MediaError::InvalidConfig(format!("audio: language {code:?} unknown to the model"))
@@ -401,9 +494,15 @@ impl AudioEngine {
         Ok(Self {
             cfg: a.clone(),
             whisper: Some(whisper),
+            status: EngineStatus::Ready,
+            dir: cfg.models_dir.clone(),
             forced,
             expected,
         })
+    }
+
+    pub(crate) fn status(&self) -> &EngineStatus {
+        &self.status
     }
 
     pub(crate) fn inspect(
@@ -412,9 +511,16 @@ impl AudioEngine {
         deadline: Deadline,
     ) -> Result<Inspected, MediaError> {
         let Some(whisper) = &self.whisper else {
-            return Err(MediaError::Unsupported {
-                kind: MediaKind::Audio,
-                reason: "audio inspection is disabled (audio.enabled = false), so audio is refused",
+            if self.status == EngineStatus::Disabled {
+                return Err(MediaError::Unsupported {
+                    kind: MediaKind::Audio,
+                    reason:
+                        "audio inspection is disabled (audio.enabled = false), so audio is refused",
+                });
+            }
+            return Err(MediaError::ModelsMissing {
+                dir: self.dir.clone(),
+                problems: self.status.problems(),
             });
         };
         let cfg = &self.cfg;
@@ -818,6 +924,52 @@ fn metadata_chunks(sink: MetaSink, cfg: &AudioConfig, signals: &mut Vec<Signal>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The weights are converted while they stream and kept only when the
+    /// whole file matches its pinned size and SHA-256.
+    #[test]
+    fn weights_are_verified_while_they_stream() {
+        let header = r#"{"w":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#;
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(header.as_bytes());
+        file.extend_from_slice(&1.5f32.to_le_bytes());
+        file.extend_from_slice(&(-2.0f32).to_le_bytes());
+        let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&file));
+        let sha: &'static str = Box::leak(sha.into_boxed_str());
+        let dir = tempfile::tempdir().unwrap();
+        let m = models::ModelFile {
+            name: "test weights",
+            file: "w.safetensors",
+            url: "https://example.invalid/w.safetensors",
+            sha256: sha,
+            size: file.len() as u64,
+            license: "Apache-2.0",
+            role: models::ModelRole::SpeechWeights(SpeechModel::WhisperBase),
+        };
+        let path = dir.path().join(m.file);
+        let missing = |r: Result<whisper::safetensors::Tensors, WeightsError>| match r {
+            Err(WeightsError::Missing(p)) => p,
+            Err(WeightsError::Invalid(e)) => panic!("invalid: {e}"),
+            Ok(_) => panic!("accepted"),
+        };
+        assert!(missing(load_weights(dir.path(), &m)).contains("w.safetensors"));
+        std::fs::write(&path, &file).unwrap();
+        let t = load_weights(dir.path(), &m).unwrap_or_else(|_| panic!("valid file"));
+        assert_eq!(t.f32("w", &[2]).unwrap(), [1.5, -2.0]);
+        // Same size, one value changed: parsed fine, refused on the hash.
+        let mut tampered = file.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        std::fs::write(&path, &tampered).unwrap();
+        assert!(missing(load_weights(dir.path(), &m)).contains("SHA-256 mismatch"));
+        // Same size, broken header: still reported as a checksum problem.
+        let mut broken = file.clone();
+        broken[9] = b'!';
+        std::fs::write(&path, &broken).unwrap();
+        assert!(missing(load_weights(dir.path(), &m)).contains("SHA-256 mismatch"));
+        std::fs::write(&path, &file[..file.len() - 1]).unwrap();
+        assert!(missing(load_weights(dir.path(), &m)).contains("size"));
+    }
 
     #[test]
     fn windows_overlap_and_cover() {

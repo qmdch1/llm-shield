@@ -14,19 +14,23 @@ use crate::MediaKind;
 /// Configuration of a [`MediaInspector`](crate::MediaInspector).
 #[derive(Debug, Clone, PartialEq)]
 pub struct InspectConfig {
-    /// Directory with the OCR models (see [`crate::models`]). Missing or
-    /// corrupt models make [`MediaInspector::new`](crate::MediaInspector::new)
-    /// fail with [`MediaError::ModelsMissing`](crate::MediaError::ModelsMissing).
+    /// Directory with the OCR and speech models (see [`crate::models`]).
+    /// Missing or corrupt models disable only the engine that needs them:
+    /// [`MediaInspector::inspect`](crate::MediaInspector::inspect) refuses
+    /// its kinds with [`MediaError::ModelsMissing`](crate::MediaError::ModelsMissing)
+    /// (see [`Availability`](crate::Availability)).
     pub models_dir: PathBuf,
     /// Largest accepted item, in bytes of decoded (not base64) data.
     /// Checked first, before sniffing. Default 20 MiB.
     pub max_input_bytes: u64,
     pub image: ImageConfig,
     pub ocr: OcrConfig,
-    /// Audio settings (audio is refused until its pipeline exists).
+    /// Audio settings: decoding limits and the speech-to-text model
+    /// (Whisper small by default; `enabled: false` refuses audio and loads
+    /// no speech model).
     pub audio: AudioConfig,
-    /// Document settings (documents are refused until their pipeline
-    /// exists).
+    /// Document settings: accepted formats, parser limits, OCR of
+    /// embedded images.
     pub document: DocumentConfig,
     /// Inspection time budget per kind. The proxy turns this into the
     /// `deadline` passed to [`MediaInspector::inspect`](crate::MediaInspector::inspect)
@@ -58,9 +62,15 @@ impl InspectConfig {
         }
     }
 
-    /// Checks value ranges. Returns every problem, `; `-separated.
+    /// Checks value ranges (including the audio and document settings).
+    /// Returns every problem, `; `-separated.
     pub fn validate(&self) -> Result<(), String> {
         let mut errs = Vec::new();
+        for r in [self.audio.validate(), self.document.validate()] {
+            if let Err(e) = r {
+                errs.push(e);
+            }
+        }
         let i = &self.image;
         if self.max_input_bytes == 0 {
             errs.push("max_input_bytes must be > 0".to_string());

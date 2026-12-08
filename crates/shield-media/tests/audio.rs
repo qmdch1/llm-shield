@@ -602,15 +602,29 @@ fn disabled_audio_is_refused_and_missing_speech_models_fail_closed() {
         "{e:?}"
     );
     assert_eq!(e.http_status(), 415);
-    // OCR models present, speech models absent: construction fails.
+    // OCR models present, speech models absent: the inspector builds,
+    // audio is refused with ModelsMissing (503), images are not affected
+    // (tests/availability.rs covers every combination).
     let tmp = tempfile::tempdir().unwrap();
     for m in models::required(&cfg.ocr.languages) {
         std::fs::copy(dir.join(m.file), tmp.path().join(m.file)).unwrap();
     }
     cfg.models_dir = tmp.path().to_path_buf();
     cfg.audio.enabled = true;
-    match MediaInspector::new(&cfg).unwrap_err() {
-        MediaError::ModelsMissing { problems, .. } => {
+    let insp = MediaInspector::new(&cfg).expect("OCR only");
+    assert!(insp.availability().can_inspect(MediaKind::Image));
+    match insp
+        .inspect(
+            &audio(fixture("audio_en_injection.wav"), None),
+            insp.deadline_for(MediaKind::Audio),
+        )
+        .unwrap_err()
+    {
+        e @ MediaError::ModelsMissing { .. } => {
+            assert_eq!(e.http_status(), 503);
+            let MediaError::ModelsMissing { problems, .. } = e else {
+                unreachable!()
+            };
             assert_eq!(problems.len(), 3, "{problems:?}");
             assert!(problems
                 .iter()

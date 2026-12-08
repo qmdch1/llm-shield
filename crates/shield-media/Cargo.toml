@@ -1,6 +1,6 @@
 [package]
 name = "shield-media"
-description = "Inspection of images, documents (and later audio) before they reach the model: safe decoding, normalisation, re-encoding, text extraction and OCR."
+description = "Inspection of images, documents and audio before they reach the model: safe decoding, normalisation, re-encoding, text extraction, OCR and speech-to-text."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

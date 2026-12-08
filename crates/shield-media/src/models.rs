@@ -2,11 +2,14 @@
 //! (HTTPS download or copy from a local directory for air-gapped installs),
 //! and checksum-verified loading.
 //!
-//! Models are not part of the repository or the binary (tens of MB). An
-//! operator runs the fetch once (`shield` CLI, or [`fetch`] directly);
-//! [`load`] then verifies every file's size and SHA-256 at startup. A
-//! missing or modified file is a [`MediaError::ModelsMissing`] and the
-//! proxy refuses media (fail-closed) instead of forwarding it uninspected.
+//! Models are not part of the repository or the binary (about 1 GB with
+//! the default speech model). An operator runs the fetch once (`shield
+//! models fetch`, or [`fetch_only`] with [`required_for`] directly); the
+//! inspector then verifies every file's size and SHA-256 when it loads
+//! them. A missing or modified file is a [`MediaError::ModelsMissing`] for
+//! the kinds that need it (OCR: images and scanned document pages; speech:
+//! audio) and the proxy refuses those items (fail-closed) instead of
+//! forwarding them uninspected; see [`crate::Availability`].
 //!
 //! # Files
 //!
@@ -37,14 +40,23 @@
 //! | `whisper-tokenizer.json` | multilingual vocabulary (shared by both) | 2.5 MB |
 //!
 //! [`fetch`] fetches every file (about 1.3 GB in total); [`fetch_only`]
-//! with [`required_for`] fetches what one configuration needs.
+//! with [`required_for`] fetches what one configuration needs (the default
+//! configuration: the detector, the Korean recogniser and its dictionary,
+//! and Whisper small with its config and the tokenizer, 6 files, about
+//! 1.0 GB).
 //!
 //! # Air-gapped installs
 //!
 //! Download the files listed in [`REGISTRY`] on a connected machine (any
 //! method; the URLs are in the registry), carry them over, then
-//! `fetch(models_dir, &ModelSource::Dir(path))` copies and verifies them.
-//! A mirror with the same file names works with [`ModelSource::Mirror`].
+//! `fetch_only(models_dir, &ModelSource::Dir(path), files)` copies and
+//! verifies them. The directory holds the files under their registry
+//! names, or the Whisper files in the Hugging Face repository layout
+//! (`whisper-small/model.safetensors`, `whisper-small/config.json`,
+//! `whisper-small/tokenizer.json`, same for `whisper-base/`), which is
+//! what `huggingface-cli download openai/whisper-small --revision <rev>
+//! --local-dir DIR/whisper-small` writes ([`source_names`]). A mirror with
+//! the registry file names works with [`ModelSource::Mirror`].
 
 use std::fs;
 use std::io::{Read, Write};
@@ -280,6 +292,33 @@ pub fn required_for(cfg: &InspectConfig) -> Vec<&'static ModelFile> {
     v
 }
 
+/// Total size in bytes of `files`.
+pub fn total_size(files: &[&ModelFile]) -> u64 {
+    files.iter().map(|m| m.size).sum()
+}
+
+/// Names under which a [`ModelSource::Dir`] may hold `m`, relative to the
+/// directory, in the order they are tried: the registry name, then for the
+/// Whisper files the Hugging Face repository layout
+/// (`whisper-small/model.safetensors`, `whisper-base/tokenizer.json`, ...;
+/// the tokenizer is the same file in every Whisper repository).
+pub fn source_names(m: &ModelFile) -> Vec<String> {
+    let mut v = vec![m.file.to_string()];
+    let remote = m.url.rsplit('/').next().unwrap_or(m.file);
+    let repos: &[SpeechModel] = match m.role {
+        ModelRole::SpeechWeights(model) | ModelRole::SpeechConfig(model) => match model {
+            SpeechModel::WhisperSmall => &[SpeechModel::WhisperSmall],
+            _ => &[SpeechModel::WhisperBase],
+        },
+        ModelRole::SpeechTokenizer => &[SpeechModel::WhisperSmall, SpeechModel::WhisperBase],
+        _ => &[],
+    };
+    for r in repos {
+        v.push(format!("{}/{remote}", r.name()));
+    }
+    v
+}
+
 /// Model bytes read from disk and verified.
 pub struct LoadedModels {
     pub detector: Vec<u8>,
@@ -328,20 +367,60 @@ pub(crate) fn read_verified(dir: &Path, m: &ModelFile) -> Result<Vec<u8>, String
     Ok(data)
 }
 
-/// Checks presence, size and SHA-256 of every file needed for `languages`.
-pub fn verify(models_dir: &Path, languages: &[OcrLanguage]) -> Result<(), MediaError> {
-    let problems: Vec<String> = required(languages)
-        .into_iter()
-        .filter_map(|m| read_verified(models_dir, m).err())
+/// Checks presence, size and SHA-256 of `files` in `models_dir`
+/// (streaming; nothing is kept in memory). `Err`: one line per bad file.
+pub fn verify_files(models_dir: &Path, files: &[&ModelFile]) -> Result<(), Vec<String>> {
+    let problems: Vec<String> = files
+        .iter()
+        .filter_map(|m| check_file(models_dir, m).err())
         .collect();
     if problems.is_empty() {
         Ok(())
     } else {
-        Err(MediaError::ModelsMissing {
-            dir: models_dir.to_path_buf(),
-            problems,
-        })
+        Err(problems)
     }
+}
+
+/// Size and SHA-256 of one installed file, read in chunks.
+fn check_file(dir: &Path, m: &ModelFile) -> Result<(), String> {
+    let path = dir.join(m.file);
+    let meta = fs::metadata(&path).map_err(|e| format!("{}: {e}", m.file))?;
+    if meta.len() != m.size {
+        return Err(format!(
+            "{}: size {} != expected {} (re-fetch the models)",
+            m.file,
+            meta.len(),
+            m.size
+        ));
+    }
+    let mut f = fs::File::open(&path).map_err(|e| format!("{}: {e}", m.file))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let k = f.read(&mut buf).map_err(|e| format!("{}: {e}", m.file))?;
+        if k == 0 {
+            break;
+        }
+        hasher.update(&buf[..k]);
+    }
+    let got = hex::encode(hasher.finalize());
+    if got != m.sha256 {
+        return Err(format!(
+            "{}: SHA-256 mismatch (got {got}, expected {}); re-fetch the models",
+            m.file, m.sha256
+        ));
+    }
+    Ok(())
+}
+
+/// Checks presence, size and SHA-256 of every OCR file needed for
+/// `languages` (see [`verify_files`] for any set, [`crate::Availability::check`]
+/// for a whole configuration).
+pub fn verify(models_dir: &Path, languages: &[OcrLanguage]) -> Result<(), MediaError> {
+    verify_files(models_dir, &required(languages)).map_err(|problems| MediaError::ModelsMissing {
+        dir: models_dir.to_path_buf(),
+        problems,
+    })
 }
 
 /// Reads and verifies the files for `languages`.
@@ -433,6 +512,10 @@ pub enum FetchError {
         #[source]
         source: std::io::Error,
     },
+    /// [`ModelSource::Dir`] lacks files (checked before anything is
+    /// copied). `files` names each under the names that were tried.
+    #[error("{} does not contain {}", dir.display(), files.join(", "))]
+    MissingSource { dir: PathBuf, files: Vec<String> },
 }
 
 /// What [`fetch`] did.
@@ -474,6 +557,33 @@ pub async fn fetch_only(
 ) -> Result<FetchReport, FetchError> {
     fs::create_dir_all(models_dir).map_err(io_err(models_dir))?;
     let mut report = FetchReport::default();
+    // Valid installed files are kept (checked in a streaming pass).
+    let present: Vec<bool> = files
+        .iter()
+        .map(|m| check_file(models_dir, m).is_ok())
+        .collect();
+    // A local source must hold every file that is not installed yet:
+    // report all of them at once instead of failing on the first.
+    let mut local: Vec<Option<PathBuf>> = vec![None; files.len()];
+    if let ModelSource::Dir(src) = source {
+        let mut missing = Vec::new();
+        for (i, &m) in files.iter().enumerate() {
+            if present[i] {
+                continue;
+            }
+            let names = source_names(m);
+            match names.iter().map(|n| src.join(n)).find(|p| p.is_file()) {
+                Some(p) => local[i] = Some(p),
+                None => missing.push(names.join(" or ")),
+            }
+        }
+        if !missing.is_empty() {
+            return Err(FetchError::MissingSource {
+                dir: src.clone(),
+                files: missing,
+            });
+        }
+    }
     let client = match source {
         ModelSource::Dir(_) => None,
         ModelSource::Mirror(base) if !base.starts_with("https://") => {
@@ -492,14 +602,17 @@ pub async fn fetch_only(
                 })?,
         ),
     };
-    for &m in files {
-        if read_verified(models_dir, m).is_ok() {
+    for (i, &m) in files.iter().enumerate() {
+        if present[i] {
             report.present.push(m.file);
             continue;
         }
         let tmp = models_dir.join(format!(".{}.partial-{}", m.file, std::process::id()));
         let res = match (source, &client) {
-            (ModelSource::Dir(src), _) => copy_file(&src.join(m.file), &tmp, m),
+            (ModelSource::Dir(src), _) => {
+                let path = local[i].clone().unwrap_or_else(|| src.join(m.file));
+                copy_file(&path, &tmp, m)
+            }
             (ModelSource::Mirror(base), Some(c)) => {
                 let url = format!("{}/{}", base.trim_end_matches('/'), m.file);
                 download(c, &url, &tmp, m).await

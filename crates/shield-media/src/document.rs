@@ -34,8 +34,9 @@
 //! 4. **Classify** hidden-text techniques and structural risks into
 //!    [`Signal`]s (table below).
 //! 5. **OCR** images: image-only (scanned) pages first — a page with no
-//!    text whose image cannot be OCR'd is refused — then other embedded
-//!    images, through the full image pipeline
+//!    text whose image cannot be OCR'd is refused (without the OCR models:
+//!    [`MediaError::ModelsMissing`]; text-based documents need no model) —
+//!    then other embedded images, through the full image pipeline
 //!    ([`MediaInspector::inspect_embedded_image`]); at most
 //!    [`DocumentConfig::max_images`] per document. Images are never
 //!    forwarded, only their OCR text.
@@ -757,7 +758,13 @@ impl<'a> Ctx<'a> {
                 Ok(ImageOutcome::Read(Box::new(r)))
             }
             Err(e @ MediaError::DeadlineExceeded { .. }) => Err(e),
+            // An image-only page that cannot be read: the document cannot
+            // be inspected (without OCR models: 503, the operator can fix
+            // it; text-based documents still work).
             Err(e) if mandatory => Err(e),
+            Err(MediaError::ModelsMissing { .. }) => {
+                Ok(ImageOutcome::Skipped("OCR models not installed".into()))
+            }
             Err(e) => Ok(ImageOutcome::Skipped(e.code().to_string())),
         }
     }
