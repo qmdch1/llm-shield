@@ -76,7 +76,7 @@ Removing an element by hand does not release the block in Shield; release it thr
 
 ## Failures
 
-If `nft` is missing, lacks the capability, times out (5 s) or a set does not exist, Shield keeps blocking at the HTTP layer, logs the error with a hint (at most once a minute: `CAP_NET_ADMIN` missing, `AF_NETLINK` not in `RestrictAddressFamilies=`, table or set missing: load `shield-block.nft`) and raises one `system.degraded` event per failure streak (delivered to the alert targets). Changes are applied by one background task with a bounded queue; under a flood excess changes are dropped and counted, and a full re-sync follows.
+If `nft` is missing, lacks the capability, times out (5 s) or a set does not exist, Shield keeps blocking at the HTTP layer, logs the error with a hint (at most once a minute: `CAP_NET_ADMIN` missing, `AF_NETLINK` not in `RestrictAddressFamilies=`, table or set missing: load `shield-block.nft`; set full: nft reports it as "Too many open files in system" (ENFILE), raise the set's `size`) and raises one `system.degraded` event per failure streak (delivered to the alert targets). Changes are applied by one background task with a bounded queue; under a flood excess changes are dropped and counted, and a full re-sync follows.
 
 ## Tests
 

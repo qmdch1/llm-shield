@@ -493,9 +493,22 @@ impl NftError {
             .is_some_and(|s| s.contains("address family not supported"))
     }
 
+    /// The set reached its `size` limit. The kernel reports it as
+    /// `ENFILE`, which nft prints as "Too many open files in system"
+    /// (seen with nft 1.1.6 on Linux 7.0).
+    pub fn is_set_full(&self) -> bool {
+        matches!(self, NftError::Failed { .. })
+            && self
+                .text()
+                .is_some_and(|s| s.contains("too many open files in system"))
+    }
+
     /// Operator hint for a log line (empty when there is none).
     pub fn hint(&self) -> &'static str {
-        if self.is_permission() {
+        if self.is_set_full() {
+            " (the nftables set is full: raise its `size` in deploy/kernel-drop/shield-block.nft, \
+             or shorten auto-block durations; this is not a file-descriptor problem)"
+        } else if self.is_permission() {
             " (Shield needs CAP_NET_ADMIN, see deploy/kernel-drop/README.md)"
         } else if self.is_netlink_blocked() {
             " (allow AF_NETLINK in RestrictAddressFamilies=, see deploy/kernel-drop/README.md)"
@@ -1153,6 +1166,25 @@ pub fn cap_eff_has_net_admin(status: &str) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn set_full_gets_its_own_hint() {
+        // Real nft 1.1.6 output for a set at its `size` limit (ENFILE).
+        let e = NftError::Failed {
+            status: Some(1),
+            stderr:
+                "/dev/stdin:1:35-44: Error: Could not process rule: Too many open files in system"
+                    .into(),
+        };
+        assert!(e.is_set_full());
+        assert!(e.hint().contains("set is full"));
+        assert!(!e.is_permission() && !e.is_missing());
+        let other = NftError::Failed {
+            status: Some(1),
+            stderr: "Error: syntax error".into(),
+        };
+        assert!(!other.is_set_full());
+    }
+
     use super::*;
 
     #[test]
