@@ -77,6 +77,8 @@ pub(crate) struct Inner {
     pub responses: crate::responses_store::Store,
     /// Per-configuration parts of the response tool-call policy.
     pub tool_policy: crate::toolguard::ToolPolicyCache,
+    /// Media inspection (`inbound.media`): inspector, slots, verdict cache.
+    pub media: crate::media_inspect::MediaService,
 }
 
 /// Component name of the refusal-integrity probe in
@@ -200,6 +202,7 @@ impl AppState {
                         .map(|d| d.join(crate::responses_store::STATE_FILE)),
                 ),
                 tool_policy: crate::toolguard::ToolPolicyCache::new(&config.tool_guard),
+                media: crate::media_inspect::MediaService::new(&config),
                 client,
                 registry,
                 config,
@@ -213,6 +216,66 @@ impl AppState {
     /// read). [`crate::serve`] announces each as a `system.degraded` event.
     pub fn disabled_components(&self) -> &[(&'static str, String)] {
         &self.inner.disabled
+    }
+
+    /// Loads the media inspection models off the async runtime (verified
+    /// by SHA-256), warms up the OCR and makes media inspection available.
+    /// Call once before serving when `inbound.media.max_items > 0`
+    /// (otherwise every media item is refused with 503
+    /// `media_inspection_unavailable`). `Err` explains why media will be
+    /// refused and how to fix it (`shield models fetch`); text is served
+    /// normally either way. The caller logs it and announces the
+    /// [`crate::MEDIA_INSPECTION`] component as degraded.
+    pub async fn start_media_inspection(&self) -> Result<crate::MediaReady, String> {
+        if !self.inner.media.enabled() {
+            return Err("inbound.media.max_items is 0: media are refused".into());
+        }
+        self.inner.media.load().await
+    }
+
+    /// Uses an inspector that is already loaded (shared between states, as
+    /// in tests). Its own configuration decides deadlines and limits.
+    pub fn with_media_inspector(self, inspector: Arc<shield_media::MediaInspector>) -> Self {
+        self.inner.media.install(inspector);
+        self
+    }
+
+    /// Marks media inspection unavailable (e.g. the pre-flight found the
+    /// models missing): media items are refused with 503
+    /// `media_inspection_unavailable`.
+    pub fn set_media_unavailable(&self, reason: String) {
+        self.inner.media.set_unavailable(reason);
+    }
+
+    /// Whether media items can be inspected now.
+    pub fn media_inspection_available(&self) -> bool {
+        self.inner.media.available()
+    }
+
+    /// The media inspection settings of this state's configuration (models
+    /// directory, limits, deadlines).
+    pub fn media_inspect_config(&self) -> &shield_media::InspectConfig {
+        self.inner.media.config()
+    }
+
+    /// Inspections actually run (verdict-cache misses), for tests and
+    /// diagnostics.
+    #[doc(hidden)]
+    pub fn media_inspections(&self) -> u64 {
+        self.inner.media.inspections()
+    }
+
+    /// Verdict-cache hits, for tests and diagnostics.
+    #[doc(hidden)]
+    pub fn media_cache_hits(&self) -> u64 {
+        self.inner.media.cache_hits()
+    }
+
+    /// Takes every media inspection slot until the permit is dropped
+    /// (tests: a saturated inspection queue).
+    #[doc(hidden)]
+    pub fn hold_media_slots(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.inner.media.hold_all_slots()
     }
 
     pub(crate) fn integrity_probe_runs(&self) -> bool {

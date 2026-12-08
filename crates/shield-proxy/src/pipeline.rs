@@ -167,6 +167,10 @@ pub struct InboundResult {
     /// Segments new in this request that produced findings (see the module
     /// docs), with the findings of their own job only.
     pub fresh: Vec<FreshContent>,
+    /// Indices of the segments whose own job (normalizer or detectors)
+    /// produced findings, ascending (media text segments are attributed to
+    /// their item this way).
+    pub finding_segments: Vec<usize>,
     /// `(job, finding)` for every finding of a per-segment job.
     job_findings: Vec<(usize, Finding)>,
 }
@@ -835,8 +839,29 @@ pub async fn run_inbound(
             }
         }
     }
+    result.finding_segments = finding_segments(&jobs, &segment_findings, &result.job_findings);
     result.fresh = fresh_content(segments, &jobs, segment_findings, &mut result.job_findings);
     result
+}
+
+/// See [`InboundResult::finding_segments`].
+fn finding_segments(
+    jobs: &[Job],
+    segment_findings: &[(usize, Finding)],
+    job_findings: &[(usize, Finding)],
+) -> Vec<usize> {
+    let mut out: Vec<usize> = segment_findings
+        .iter()
+        .map(|(si, _)| *si)
+        .chain(
+            job_findings
+                .iter()
+                .filter_map(|(ji, _)| jobs.get(*ji).and_then(|j| j.segment)),
+        )
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// Segment indices that are new in this request: user / prompt / tool

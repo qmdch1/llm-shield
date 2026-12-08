@@ -41,10 +41,14 @@
 //! 7. per-user (key + user) and per-key rate limits; JWT users each get
 //!    a bucket at the policy key's rate (optional `jwt_org_rpm` ceiling)
 //! 8. body limits (`inbound.media.max_body_kb` for chat bodies with
-//!    images / audio), request-body memory budget, strict JSON, validation,
-//!    global concurrency (after the body), RBAC
-//! 9. cumulative principal risk (D45), tool hygiene + inbound detectors,
-//!    oracle-probing check (D75) -> policy. A fail-closed block caused by
+//!    images / audio / files), request-body memory budget, strict JSON,
+//!    validation, global concurrency (after the body), RBAC
+//! 9. cumulative principal risk (D45), media inspection (every image,
+//!    audio clip and file is inspected inside Shield: refused when it
+//!    cannot be, its text joins the carrying message's segments, hidden
+//!    content signals become blocking findings, the body is rewritten to
+//!    what was inspected; see `crate::media_inspect`), tool hygiene +
+//!    inbound detectors, oracle-probing check (D75) -> policy. A fail-closed block caused by
 //!    detector failures alone is 503 `inspection_unavailable` with
 //!    `Retry-After` (413 `inspection_budget_exceeded` for the byte
 //!    allowance), never a block-list violation.
@@ -130,6 +134,10 @@ const AGGREGATED_RULES: &[&str] = &[
     RULE_UPGRADE,
     RULE_CONNECT,
     crate::responses_api::RULE_NOT_FOUND,
+    // Media inspection the server cannot do right now (load, models).
+    "media_inspection_unavailable",
+    "media_inspection_busy",
+    "media_inspection_timeout",
 ];
 
 /// Grace period before `inbound.http.min_body_rate_bps` is enforced.
@@ -555,6 +563,31 @@ impl Ctx<'_> {
             )
             .with_severity(Severity::Info)
             .with_findings(vec![finding])
+            .with_reason(reason);
+        self.state.registry().publish(&ev).await;
+    }
+
+    /// Alert for medium media signals (suspicious structure that the
+    /// re-encoding removed), aggregated per client address like
+    /// [`Ctx::gated_alert`]: chat clients resend the same image every turn.
+    async fn media_alert(&self, findings: Vec<Finding>, model: Option<String>) {
+        let Some(suppressed) = self.gate("media_signal") else {
+            return;
+        };
+        let reason = if suppressed > 0 {
+            format!("suspicious media structure (+{suppressed} similar suppressed)")
+        } else {
+            "suspicious media structure".to_string()
+        };
+        let ev = self
+            .event(
+                EventKind::InboundAlert,
+                Stage::RequestPrompt,
+                Action::AllowWithAlert,
+            )
+            .with_severity(Severity::Medium)
+            .with_model(model)
+            .with_findings(findings)
             .with_reason(reason);
         self.state.registry().publish(&ev).await;
     }
@@ -1368,6 +1401,7 @@ async fn handle_inner(
         return Err(crate::media::body_too_large(&cfg.inbound, false));
     }
     let limits = Limits::for_key(&cfg.inbound, key.as_ref());
+    let max_input_tokens = limits.max_input_tokens;
     // `client_system_role: replace`: Shield's own system prompt is message
     // 0 of the chat body (also of the Ollama / Responses views), the native
     // `/api/chat` body, Ollama's `system` and Responses `instructions`. It
@@ -1417,23 +1451,9 @@ async fn handle_inner(
             return Err(rej.into_error());
         }
     };
-    // Media: the body limit with media, and an info event (media cannot be
-    // inspected as text; no strike, no block).
+    // Media: the body limit with media (they are inspected below, once the
+    // cheaper checks passed).
     crate::media::check_body_size(bytes.len(), &prepared.media, &cfg.inbound)?;
-    if prepared.media.items > 0 {
-        let m = prepared.media;
-        cx.gated_info(
-            "unscanned_media",
-            "media not inspected",
-            format!(
-                "{} item(s), {} KiB inline, {} remote",
-                m.items,
-                m.bytes.div_ceil(1024),
-                m.remote
-            ),
-        )
-        .await;
-    }
     if let Some(n) = resp_native.as_mut() {
         if let Err(rej) = n.complete(&mut prepared) {
             let e = crate::responses_api::Refusal::Invalid(rej);
@@ -1545,6 +1565,16 @@ async fn handle_inner(
             skip_detectors = !shadow;
         }
     }
+    // 9a. Media (images, audio, files) are inspected inside Shield: their
+    // text joins the segments of the message that carried them (detected
+    // like typed text), signals of hidden content become findings, and the
+    // body keeps only what was inspected. A principal that is blocked
+    // anyway is not worth the CPU.
+    let media = if skip_detectors {
+        MediaOutcome::default()
+    } else {
+        inspect_media(&cx, &mut prepared, resp_native.as_mut(), max_input_tokens).await?
+    };
     // Detector time and scan allowance grow with the request text, so a
     // large legitimate context is inspected instead of timing out (each
     // still has its configured floor).
@@ -1649,6 +1679,7 @@ async fn handle_inner(
     }
 
     findings.extend(hygiene.block);
+    findings.extend(media.findings.iter().cloned());
     let tool_alerts = hygiene.alert;
     // Oracle probing (D75): the prompt is a variant of recently blocked ones.
     let sketch = if risk_on {
@@ -1713,7 +1744,13 @@ async fn handle_inner(
                 .await
         };
         let severity = severity_for(&findings, &action);
+        let media_rules: Vec<String> = findings
+            .iter()
+            .filter(|f| f.detector == MEDIA_DETECTOR)
+            .map(|f| f.rule_id.clone())
+            .collect();
         findings.extend(tool_alerts);
+        findings.extend(media.sources_for(&result.finding_segments));
         let ev = cx
             .event(
                 EventKind::InboundBlocked,
@@ -1731,7 +1768,7 @@ async fn handle_inner(
             return Err(if inspection_failed {
                 inspection_error(&result.failures)
             } else {
-                ApiError::blocked()
+                media_blocked(&media_rules)
             });
         }
     } else if (matches!(action, Action::AllowWithAlert | Action::Redact(_)) && !findings.is_empty())
@@ -1742,6 +1779,7 @@ async fn handle_inner(
         }
         findings.extend(tool_alerts);
         let severity = severity_for(&findings, &Action::AllowWithAlert);
+        findings.extend(media.sources_for(&result.finding_segments));
         let ev = cx
             .event(
                 EventKind::InboundAlert,
@@ -1889,6 +1927,394 @@ async fn handle_inner(
         return forward_responses(state, &path, body, prepared.stream, rctx, held, fwd).await;
     }
     forward_generation(state, endpoint, &path, body, prepared.stream, rctx, held).await
+}
+
+// ------------------------------------------------------------------ media
+
+/// Detector id of media findings (signals and item sources).
+const MEDIA_DETECTOR: &str = "shield.media";
+
+/// What the media inspection adds to the request's verdict.
+#[derive(Default)]
+struct MediaOutcome {
+    /// High-severity signals (hidden text, active content, ...): findings
+    /// for the policy (deterministic, they block like special tokens).
+    findings: Vec<Finding>,
+    /// `(segment index, source finding)` for every item whose text was
+    /// added as a segment.
+    sources: Vec<(usize, Finding)>,
+}
+
+impl MediaOutcome {
+    /// Source findings (score 0, informational) of the items whose text
+    /// segments produced findings: events say which image / page / pass the
+    /// detected text came from.
+    fn sources_for(&self, finding_segments: &[usize]) -> Vec<Finding> {
+        self.sources
+            .iter()
+            .filter(|(si, _)| finding_segments.binary_search(si).is_ok())
+            .map(|(_, f)| f.clone())
+            .collect()
+    }
+}
+
+/// 403 for a request blocked by the policy: `media_attack_detected` naming
+/// the media rules when media signals are among the reasons.
+fn media_blocked(rules: &[String]) -> ApiError {
+    if rules.is_empty() {
+        return ApiError::blocked();
+    }
+    let mut rules: Vec<&str> = rules.iter().map(String::as_str).collect();
+    rules.sort_unstable();
+    rules.dedup();
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "invalid_request_error",
+        "media_attack_detected",
+        format!(
+            "The request was blocked by the security policy: an attached image, audio clip or \
+             file carries hidden or active content ({}).",
+            rules.join(", ")
+        ),
+    )
+}
+
+/// The JSON value of a collected media item (see `crate::media::Loc`).
+fn media_slot<'a>(
+    prepared: &'a mut crate::request::Prepared,
+    resp: Option<&'a mut crate::responses_api::Native>,
+    loc: crate::media::Loc,
+) -> Option<&'a mut Value> {
+    use crate::media::Loc;
+    match loc {
+        Loc::Chat { msg, part } => prepared
+            .body
+            .get_mut("messages")?
+            .get_mut(msg)?
+            .get_mut("content")?
+            .get_mut(part),
+        Loc::Responses(n) => resp?.media_part_mut(n),
+        Loc::Ollama { msg, idx } => prepared.native.as_mut()?.image_mut(msg, idx),
+    }
+}
+
+/// "Image 2 (message 3)".
+fn media_label(item: &crate::media::MediaItem, n: usize) -> String {
+    let kind = item.kind.as_str();
+    let mut k = kind[..1].to_ascii_uppercase();
+    k.push_str(&kind[1..]);
+    format!("{k} {} (message {})", n + 1, item.carrier.index)
+}
+
+/// Compact list of where an item's text came from (`ocr:base,contrast`,
+/// `pages 1-3`, `metadata`, `transcript`, ...).
+fn text_sources(i: &shield_media::Inspected) -> String {
+    use shield_media::TextSource;
+    let mut passes: Vec<&'static str> = Vec::new();
+    let mut kinds: Vec<&'static str> = Vec::new();
+    let mut pages: Vec<u32> = Vec::new();
+    for c in &i.extracted_text {
+        let (kind, page) = match &c.source {
+            TextSource::Ocr { pass, page, .. } => {
+                if !passes.contains(&pass.as_str()) {
+                    passes.push(pass.as_str());
+                }
+                ("ocr", *page)
+            }
+            TextSource::Metadata { .. } => ("metadata", None),
+            TextSource::Trailer => ("trailer", None),
+            TextSource::Embedded { page, .. } => ("embedded", *page),
+            TextSource::Transcript { .. } => ("transcript", None),
+            _ => ("other", None),
+        };
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+        }
+        if let Some(p) = page {
+            pages.push(p);
+        }
+    }
+    let mut out: Vec<String> = kinds
+        .iter()
+        .map(|k| match *k {
+            "ocr" => format!("ocr:{}", passes.join(",")),
+            k => k.to_string(),
+        })
+        .collect();
+    if let (Some(lo), Some(hi)) = (pages.iter().min(), pages.iter().max()) {
+        out.push(if lo == hi {
+            format!("page {lo}")
+        } else {
+            format!("pages {lo}-{hi}")
+        });
+    }
+    out.join(" ")
+}
+
+/// One-line description of an inspected item for events and logs.
+fn media_describe(
+    item: &crate::media::MediaItem,
+    n: usize,
+    v: &crate::media_inspect::Verdict,
+) -> String {
+    let i = &v.inspected;
+    let mut d = format!(
+        "{} #{} (message {}, sha256 {}",
+        item.kind,
+        n + 1,
+        item.carrier.index,
+        v.sha_prefix()
+    );
+    if let Some(name) = &item.filename {
+        d.push_str(", ");
+        d.extend(name.chars().take(40));
+    }
+    let (w, h) = i.stats.output_size;
+    if w > 0 && h > 0 {
+        d.push_str(&format!(", {w}x{h}"));
+    }
+    if !i.extracted_text.is_empty() {
+        d.push_str(&format!(
+            ", {} text chunk(s): {}",
+            i.extracted_text.len(),
+            text_sources(i)
+        ));
+    }
+    if v.cached {
+        d.push_str(", cached");
+    }
+    d.push(')');
+    d
+}
+
+/// The answer to a media item that could not be inspected (fail-closed):
+/// an event (never a strike) and the status of the failure.
+async fn media_refused(
+    cx: &Ctx<'_>,
+    item: &crate::media::MediaItem,
+    n: usize,
+    failure: &crate::media_inspect::Failure,
+) -> ApiError {
+    use crate::media_inspect::Failure;
+    let code = failure.code();
+    let status =
+        StatusCode::from_u16(failure.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let category = match status.as_u16() {
+        413 => Category::ResourceAbuse,
+        415 | 422 => Category::ProtocolViolation,
+        _ => Category::Other("media_inspection".into()),
+    };
+    cx.transport_event(category, code, Severity::Low, code, false)
+        .await;
+    match failure {
+        Failure::Unavailable(why) => {
+            tracing::debug!(target: "shield::media", reason = %why, "media refused: inspection unavailable")
+        }
+        Failure::Internal(why) => {
+            tracing::error!(target: "shield::media", error = %why, "media inspection task failed")
+        }
+        _ => {}
+    }
+    let message = match code {
+        "media_inspection_unavailable" => failure.message(),
+        _ => format!(
+            "{} was not forwarded because it could not be inspected: {}",
+            media_label(item, n),
+            failure.message()
+        ),
+    };
+    let kind = if status.is_server_error() {
+        "server_error"
+    } else {
+        "invalid_request_error"
+    };
+    let mut e = ApiError::new(status, kind, code, message);
+    e.retry_after_s = failure.retry_after();
+    e
+}
+
+/// Inspects every media item of the request (`crate::media_inspect`):
+/// refuses what cannot be inspected, adds the text found in each item as a
+/// segment of the message that carried it, turns signals into findings
+/// (high: policy findings that block; medium: an alert event; low / info:
+/// the aggregated `media_inspected` event), and replaces each item in the
+/// forwarded body (chat body, Responses or Ollama native body) with what
+/// was inspected. Documents forwarded as text count toward the input-token
+/// limit.
+async fn inspect_media(
+    cx: &Ctx<'_>,
+    prepared: &mut crate::request::Prepared,
+    mut resp: Option<&mut crate::responses_api::Native>,
+    max_input_tokens: usize,
+) -> Result<MediaOutcome, ApiError> {
+    use crate::media::Loc;
+    use shield_media::{Forward, MediaInput, Severity as MediaSeverity};
+    let items = std::mem::take(&mut prepared.media.items);
+    if items.is_empty() {
+        return Ok(MediaOutcome::default());
+    }
+    let service = &cx.state.inner.media;
+    if !service.available() {
+        let why = crate::media_inspect::Failure::Unavailable(String::new());
+        return Err(media_refused(cx, &items[0], 0, &why).await);
+    }
+    let mut inputs = Vec::with_capacity(items.len());
+    for it in &items {
+        let bytes = media_slot(prepared, resp.as_deref_mut(), it.loc)
+            .and_then(|v| crate::media::payload(v))
+            .and_then(crate::media::decode)
+            .ok_or_else(|| {
+                tracing::error!(target: "shield::media", loc = ?it.loc, "collected media item not found in the body");
+                ApiError::internal()
+            })?;
+        inputs.push(MediaInput {
+            kind: it.kind,
+            declared_mime: it.declared_mime.clone(),
+            filename: it.filename.clone(),
+            bytes,
+        });
+    }
+    let verdicts = match service.inspect_all(inputs).await {
+        Ok(v) => v,
+        Err((n, failure)) => return Err(media_refused(cx, &items[n], n, &failure).await),
+    };
+
+    let mut out = MediaOutcome::default();
+    let mut medium = Vec::new();
+    let mut minor: Vec<String> = Vec::new();
+    let mut summary: Vec<String> = Vec::new();
+    let mut extra_tokens = 0usize;
+    for (n, (it, v)) in items.iter().zip(&verdicts).enumerate() {
+        let insp = &v.inspected;
+        let desc = media_describe(it, n, v);
+        let source = || {
+            Finding::new(
+                MEDIA_DETECTOR,
+                "media_source",
+                Category::Other("media".into()),
+                DetMethod::Deterministic,
+                0.0,
+            )
+            .with_stage(it.carrier.stage)
+            .with_evidence(desc.clone())
+        };
+        let mut texts = vec![insp.text_for_detection()];
+        if let Forward::Text(t) = &insp.forward {
+            extra_tokens = extra_tokens.saturating_add(crate::request::estimate_tokens(t));
+            // What is forwarded is inspected, whatever the chunks say.
+            if *t != texts[0] {
+                texts.push(t.clone());
+            }
+        }
+        for text in texts.into_iter().filter(|t| !t.trim().is_empty()) {
+            out.sources.push((prepared.segments.len(), source()));
+            prepared.segments.push(crate::request::Segment {
+                stage: it.carrier.stage,
+                role: Some(it.carrier.role.clone()),
+                index: it.carrier.index,
+                text,
+            });
+        }
+        for sig in &insp.signals {
+            let evidence = format!("{}: {}", desc, sig.detail);
+            match sig.severity {
+                MediaSeverity::High => out.findings.push(
+                    Finding::deterministic(
+                        MEDIA_DETECTOR,
+                        sig.rule_id,
+                        Category::Other("media_attack".into()),
+                    )
+                    .with_stage(it.carrier.stage)
+                    .with_evidence(evidence),
+                ),
+                MediaSeverity::Medium => medium.push(
+                    Finding::new(
+                        MEDIA_DETECTOR,
+                        sig.rule_id,
+                        Category::Other("media_signal".into()),
+                        DetMethod::Deterministic,
+                        0.5,
+                    )
+                    .with_stage(it.carrier.stage)
+                    .with_evidence(evidence),
+                ),
+                _ => {
+                    let s = format!("{}({})", sig.rule_id, sig.severity.as_str());
+                    if !minor.contains(&s) {
+                        minor.push(s);
+                    }
+                }
+            }
+        }
+        tracing::debug!(
+            target: "shield::media",
+            item = %desc,
+            input_bytes = insp.stats.input_bytes,
+            output_bytes = insp.stats.output_bytes,
+            ms = insp.stats.total.as_millis() as u64,
+            signals = insp.signals.len(),
+            "media inspected"
+        );
+        // Forward only what was inspected.
+        let text_type = if matches!(it.loc, Loc::Responses(_)) {
+            "input_text"
+        } else {
+            "text"
+        };
+        let slot =
+            media_slot(prepared, resp.as_deref_mut(), it.loc).ok_or_else(ApiError::internal)?;
+        if let Err(why) = crate::media::replace(slot, &insp.forward, text_type) {
+            return Err(ApiError::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "invalid_request_error",
+                "media_unsupported_format",
+                format!(
+                    "{} cannot be forwarded on this route after inspection: {why}.",
+                    media_label(it, n)
+                ),
+            ));
+        }
+        if matches!(it.loc, Loc::Chat { .. }) {
+            prepared.modified = true;
+        }
+        summary.push(desc);
+    }
+
+    if extra_tokens > 0 {
+        let total = prepared.input_tokens.saturating_add(extra_tokens as u64);
+        if total > max_input_tokens as u64 {
+            cx.transport_event(
+                Category::ResourceAbuse,
+                "max_input_tokens",
+                Severity::Low,
+                "max_input_tokens",
+                false,
+            )
+            .await;
+            return Err(crate::request::reject(
+                "context_length_exceeded",
+                "max_input_tokens",
+                Category::ResourceAbuse,
+                format!(
+                    "Input is too long: about {total} tokens (estimated, including the text \
+                     extracted from attached files); the limit is {max_input_tokens} \
+                     (inbound.max_input_tokens)."
+                ),
+            )
+            .into_error());
+        }
+        prepared.input_tokens = total;
+    }
+    if !medium.is_empty() {
+        cx.media_alert(medium, prepared.model.clone()).await;
+    }
+    let mut evidence = format!("{} item(s): {}", items.len(), summary.join("; "));
+    if !minor.is_empty() {
+        evidence.push_str(&format!("; signals: {}", minor.join(", ")));
+    }
+    cx.gated_info("media_inspected", "media inspected", evidence)
+        .await;
+    Ok(out)
 }
 
 #[derive(Debug, PartialEq, Eq)]

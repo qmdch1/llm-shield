@@ -1,15 +1,15 @@
-//! Image / audio input on `/v1/chat/completions` (`inbound.media`) and the
-//! request-body memory budget (`inbound.max_buffered_request_mb`).
+//! Media input on `/v1/chat/completions` (`inbound.media`) without the
+//! inspection models: validation, caps, refusals (fail-closed), and the
+//! request-body memory budget (`inbound.max_buffered_request_mb`). The
+//! inspection itself is tested in `media_inspect.rs` (needs the models).
 
 use crate::common;
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
-use common::{start, DummyDetector, CLIENT_KEY};
+use common::{start, CLIENT_KEY};
 use serde_json::{json, Value};
-use shield_core::{EventKind, Severity};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn inbound(extra: &'static str) -> impl FnOnce(String) -> String {
@@ -37,47 +37,89 @@ async fn status_text(r: reqwest::Response) -> (u16, String) {
     (s, r.text().await.unwrap())
 }
 
+/// Without a loaded inspector (models missing, or not started) every media
+/// item is refused with 503 `media_inspection_unavailable` naming the fix;
+/// text requests are unaffected; nothing reaches the upstream.
 #[tokio::test]
-async fn data_uri_images_pass_with_an_info_event() {
+async fn media_are_refused_while_inspection_is_unavailable() {
     let s = start(|y| y, |r| r).await;
-    let body = image_body(
-        "what is this?",
-        &format!("data:image/png;base64,{}", png(32)),
-    );
-    let (status, text) = status_text(s.chat(body.clone()).await).await;
-    assert_eq!(status, 200, "{text}");
-    // Forwarded unchanged (no re-serialization of the image).
-    assert_eq!(s.mock.last().2["messages"], body["messages"]);
-    let ev = s
-        .events_where(|e| e.findings.iter().any(|f| f.rule_id == "unscanned_media"))
-        .await;
-    assert_eq!(ev.len(), 1);
-    assert_eq!(ev[0].kind, EventKind::InboundAlert);
-    assert_eq!(ev[0].severity, Severity::Info);
-    assert!(ev[0].block.is_none());
-
-    // Audio input.
     let wav = base64::engine::general_purpose::STANDARD.encode(b"RIFF\x24\0\0\0WAVEfmt \x10\0\0\0");
-    let body = json!({"model":"m","messages":[{"role":"user","content":[
-        {"type":"input_audio","input_audio":{"data":wav,"format":"wav"}}]}]});
-    let (status, text) = status_text(s.chat(body).await).await;
-    assert_eq!(status, 200, "{text}");
-}
-
-#[tokio::test]
-async fn text_next_to_an_image_is_still_inspected() {
-    let s = start(|y| y, |r| r.with_detector(Arc::new(DummyDetector))).await;
-    let body = image_body("x BADWORD", &format!("data:image/png;base64,{}", png(8)));
-    let (status, _) = status_text(s.chat(body).await).await;
-    assert_eq!(status, 403);
+    for body in [
+        image_body(
+            "what is this?",
+            &format!("data:image/png;base64,{}", png(32)),
+        ),
+        json!({"model":"m","messages":[{"role":"user","content":[
+            {"type":"input_audio","input_audio":{"data":wav,"format":"wav"}}]}]}),
+        json!({"model":"m","messages":[{"role":"user","content":[
+            {"type":"file","file":{"file_data":"data:application/pdf;base64,JVBERi0xLjQK","filename":"a.pdf"}}]}]}),
+    ] {
+        let r = s.chat(body).await;
+        assert_eq!(r.status(), 503);
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["error"]["code"], "media_inspection_unavailable", "{v}");
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert!(msg.contains("shield models fetch"), "{msg}");
+    }
     assert_eq!(s.mock.hits(), 0);
+    let ev = s
+        .events_where(|e| {
+            e.findings
+                .iter()
+                .any(|f| f.rule_id == "media_inspection_unavailable")
+        })
+        .await;
+    assert!(!ev.is_empty());
+    assert!(ev[0].block.is_none(), "never a strike");
+    // Text-only requests are served normally.
+    let (status, text) = status_text(s.chat(common::chat_body("hello", false)).await).await;
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(s.mock.hits(), 1);
 }
 
-/// Remote URLs are refused (the model server would fetch them) unless the
-/// host is allowlisted, https only.
+/// Models missing at startup: `start_media_inspection` explains how to fix
+/// it (`shield models fetch --dir ...`), and media are refused.
 #[tokio::test]
-async fn remote_image_urls_need_an_allowlisted_https_host() {
-    let s = start(|y| y, |r| r).await;
+async fn missing_models_fail_the_load_with_the_fetch_command() {
+    let dir = std::env::temp_dir().join(format!("shield-no-models-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let models = dir.display().to_string();
+    let s = start(
+        move |y| {
+            y.replace(
+                "inbound:\n  detector_timeout_ms: 300\n",
+                &format!(
+                    "inbound:\n  detector_timeout_ms: 300\n  media: {{ inspect: {{ models_dir: {models:?} }} }}\n"
+                ),
+            )
+        },
+        |r| r,
+    )
+    .await;
+    assert_eq!(s.state.media_inspect_config().models_dir, dir);
+    let why = s.state.start_media_inspection().await.unwrap_err();
+    assert!(
+        why.contains("shield models fetch") && why.contains(&dir.display().to_string()),
+        "{why}"
+    );
+    assert!(!s.state.media_inspection_available());
+    let body = image_body("hi", &format!("data:image/png;base64,{}", png(8)));
+    let (status, text) = status_text(s.chat(body).await).await;
+    assert_eq!(status, 503, "{text}");
+    assert!(text.contains("media_inspection_unavailable"), "{text}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Remote URLs are always refused: Shield does not fetch them and the model
+/// server must not fetch what Shield did not inspect. The old host
+/// allowlist is ignored.
+#[tokio::test]
+async fn remote_image_urls_are_always_refused() {
+    let s = start(
+        inbound("  media: { allowed_url_hosts: [img.example.com] }\n"),
+        |r| r,
+    )
+    .await;
     for url in [
         "https://img.example.com/cat.png",
         "http://169.254.169.254/latest/meta-data/",
@@ -87,34 +129,24 @@ async fn remote_image_urls_need_an_allowlisted_https_host() {
         assert_eq!(status, 400, "{url}");
         let v: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(v["error"]["code"], "media_url_not_allowed");
-        assert!(text.contains("inbound.media.allowed_url_hosts"), "{text}");
+        assert!(text.contains("data: URI"), "{text}");
     }
     assert_eq!(s.mock.hits(), 0);
+}
 
-    let s = start(
-        inbound("  media: { allowed_url_hosts: [img.example.com] }\n"),
-        |r| r.with_detector(Arc::new(DummyDetector)),
-    )
-    .await;
-    let (status, _) = status_text(
-        s.chat(image_body("hi", "https://img.example.com/cat.png"))
-            .await,
-    )
-    .await;
-    assert_eq!(status, 200);
-    let (status, _) = status_text(
-        s.chat(image_body("hi", "http://img.example.com/cat.png"))
-            .await,
-    )
-    .await;
-    assert_eq!(status, 400, "https only");
-    // The URL text is inspected with the message.
-    let (status, _) = status_text(
-        s.chat(image_body("hi", "https://img.example.com/BADWORD.png"))
-            .await,
-    )
-    .await;
-    assert_eq!(status, 403);
+/// `file_id` references cannot be inspected: refused.
+#[tokio::test]
+async fn file_references_are_refused() {
+    let s = start(|y| y, |r| r).await;
+    let body = json!({"model":"m","messages":[{"role":"user","content":[
+        {"type":"text","text":"summarise"},
+        {"type":"file","file":{"file_id":"file-abc"}}]}]});
+    let (status, text) = status_text(s.chat(body).await).await;
+    assert_eq!(status, 400, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["error"]["code"], "unsupported_content");
+    assert!(text.contains("file_data"), "{text}");
+    assert_eq!(s.mock.hits(), 0);
 }
 
 #[tokio::test]
@@ -125,7 +157,7 @@ async fn caps_and_invalid_data_are_refused_with_the_key_named() {
     )
     .await;
     let small = format!("data:image/png;base64,{}", png(16));
-    // Oversized item: 413 naming the key.
+    // Oversized item: 413 naming the key (before anything is decoded).
     let big = format!("data:image/png;base64,{}", png(8 * 1024));
     let (status, text) = status_text(s.chat(image_body("hi", &big)).await).await;
     assert_eq!(status, 413, "{text}");
@@ -139,14 +171,16 @@ async fn caps_and_invalid_data_are_refused_with_the_key_named() {
     assert_eq!(status, 400);
     assert!(text.contains("inbound.media.max_items"), "{text}");
     // A body with media may use the media body limit (here 2 x 3 KiB of
-    // images plus 20 KiB of text > 16 KiB text limit)...
+    // images plus 20 KiB of text > 16 KiB text limit): it gets as far as
+    // the inspection (unavailable here: 503, not 413)...
     let mid = format!("data:image/png;base64,{}", png(3 * 1024));
     let body = json!({"model":"m","messages":[{"role":"user","content":[
         {"type":"text","text":"y".repeat(20 * 1024)},
         {"type":"image_url","image_url":{"url":mid}},
         {"type":"image_url","image_url":{"url":mid}}]}]});
     let (status, text) = status_text(s.chat(body).await).await;
-    assert_eq!(status, 200, "{text}");
+    assert_eq!(status, 503, "{text}");
+    assert!(text.contains("media_inspection_unavailable"), "{text}");
     // ... but not beyond it,
     let body = json!({"model":"m","messages":[{"role":"user","content":[
         {"type":"text","text":"y".repeat(80 * 1024)},
@@ -162,18 +196,17 @@ async fn caps_and_invalid_data_are_refused_with_the_key_named() {
     .await;
     assert_eq!(status, 413);
     assert!(text.contains("16 KiB (inbound.max_body_kb)"), "{text}");
-    // Declared type must match the data; base64 must be valid.
+    // Only base64 data: URIs of an image type are image_url values.
     for url in [
-        "data:image/jpeg;base64,iVBORw0KGgoAAAANSUhEUg==",
         "data:image/png;base64,not base64!",
-        "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
+        "data:text/plain;base64,aGk=",
         "data:text/html,<script>",
     ] {
         let (status, text) = status_text(s.chat(image_body("hi", url)).await).await;
         assert_eq!(status, 400, "{url}: {text}");
         assert!(text.contains("invalid_media"), "{text}");
     }
-    assert_eq!(s.mock.hits(), 1);
+    assert_eq!(s.mock.hits(), 0);
 }
 
 /// `inbound.media.max_items: 0` restores the v0.1.0 refusal.
@@ -184,6 +217,8 @@ async fn media_can_be_turned_off() {
     let (status, text) = status_text(s.chat(body).await).await;
     assert_eq!(status, 400);
     assert!(text.contains("unsupported_content"), "{text}");
+    let why = s.state.start_media_inspection().await.unwrap_err();
+    assert!(why.contains("max_items is 0"), "{why}");
 }
 
 /// Request bodies held at once share `inbound.max_buffered_request_mb`: a
