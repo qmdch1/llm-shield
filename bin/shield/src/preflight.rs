@@ -12,8 +12,10 @@
 //!   the integrity probe with an unreadable `prompts_file`; the canary
 //!   check with an unreadable or empty `response_dlp.canary.tokens_file`,
 //!   whatever `failure_policy` says: that policy is about inspection
-//!   failures at runtime). Logged as errors and announced as
-//!   `system.degraded` events at startup;
+//!   failures at runtime; media inspection when its models are missing or
+//!   fail their SHA-256: text is served, every media item is refused).
+//!   Logged as errors and announced as `system.degraded` events at
+//!   startup;
 //! - warnings: file ownership / permissions worth fixing.
 //!
 //! Listener binds can only fail at startup; they disable the admin API or
@@ -71,6 +73,9 @@ impl Preflight {
                 format!("{e}; the refusal-integrity probe is disabled (the proxy runs normally)"),
             ));
         }
+        if let Some(why) = media_problem(cfg) {
+            p.disabled.push((shield_proxy::MEDIA_INSPECTION, why));
+        }
         if let Some(jwt) = &cfg.auth.jwt {
             if let Err(e) = shield_proxy::jwt::JwtVerifier::new(jwt) {
                 p.fatal.push(format!("auth.jwt: {e}"));
@@ -120,6 +125,33 @@ impl Preflight {
             }
         }
     }
+}
+
+/// Why media inspection would not start (models missing or invalid,
+/// settings refused by the inspector), naming the fix. `None` when media
+/// are off (`inbound.media.max_items: 0`) or the models verify.
+pub fn media_problem(cfg: &Config) -> Option<String> {
+    if !cfg.inbound.media.enabled() {
+        return None;
+    }
+    let ic = shield_proxy::inspect_config(cfg);
+    if let Err(e) = ic.validate() {
+        return Some(format!(
+            "inbound.media.inspect: {e}; images, audio and files are refused (503 \
+             media_inspection_unavailable; the proxy serves text normally)"
+        ));
+    }
+    shield_media::models::verify(&ic.models_dir, &ic.ocr.languages)
+        .err()
+        .map(|e| {
+            format!(
+                "{e}; images, audio and files are refused (503 media_inspection_unavailable) \
+                 until the models are installed: run `{} --dir {}` and restart Shield (the \
+                 proxy serves text normally)",
+                shield_proxy::FETCH_COMMAND,
+                ic.models_dir.display()
+            )
+        })
 }
 
 /// The admin listener's TLS acceptor (`None`: plaintext).
@@ -211,6 +243,40 @@ pub(crate) mod tests {
             "{:?}",
             p.fatal
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Missing models disable media inspection (text is still served): the
+    /// reason names the fix; media off means nothing to check.
+    #[test]
+    fn missing_media_models_disable_media_inspection() {
+        let dir = tmp("media");
+        let path = dir.join("shield.yaml");
+        std::fs::write(&path, "x").unwrap();
+        let models = dir.join("models");
+        let c = cfg(&format!(
+            "inbound: {{ media: {{ inspect: {{ models_dir: {models:?} }} }} }}\n"
+        ));
+        let p = Preflight::run(&c, &path);
+        assert!(p.fatal.is_empty(), "{:?}", p.fatal);
+        let why = &p
+            .disabled
+            .iter()
+            .find(|(c, _)| *c == shield_proxy::MEDIA_INSPECTION)
+            .expect("media inspection disabled")
+            .1;
+        assert!(why.contains("shield models fetch --dir"), "{why}");
+        assert!(why.contains(&models.display().to_string()), "{why}");
+        let c = cfg("inbound: { media: { max_items: 0 } }\n");
+        assert!(media_problem(&c).is_none());
+        // With the models installed (CI: SHIELD_MEDIA_MODELS), nothing to report.
+        if let Some(m) = std::env::var_os("SHIELD_MEDIA_MODELS") {
+            let c = cfg(&format!(
+                "inbound: {{ media: {{ inspect: {{ models_dir: {:?} }} }} }}\n",
+                std::path::PathBuf::from(m)
+            ));
+            assert_eq!(media_problem(&c), None);
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

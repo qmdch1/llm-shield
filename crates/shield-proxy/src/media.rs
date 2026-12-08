@@ -1,25 +1,34 @@
-//! Image and audio input (`inbound.media`) and the request-body memory
-//! budget (`inbound.max_buffered_request_mb`).
+//! Media items in requests (`inbound.media`): validation and collection,
+//! the request-body limits and the request-body memory budget
+//! (`inbound.max_buffered_request_mb`).
 //!
-//! Media cannot be inspected as text. They are accepted only in shapes
-//! that cannot smuggle anything else:
+//! Every image, audio clip and file is inspected inside Shield before the
+//! request is forwarded (`crate::media_inspect`, `shield-media`). This
+//! module only validates the shapes and collects the items while the
+//! request is prepared:
 //!
-//! * `data:` URIs with base64 data, for `image/png`, `image/jpeg`,
-//!   `image/gif` and `image/webp`: the alphabet is checked over the whole
-//!   string (no allocation) and the first decoded bytes must carry the
-//!   magic number of the declared type (D25);
-//! * `input_audio` (`{data, format}`), base64 `wav` / `mp3`, same checks;
-//! * Ollama `images` (raw base64): PNG / JPEG / GIF / WebP by magic number;
-//! * remote image URLs only over `https`, to an exact host of
-//!   `inbound.media.allowed_url_hosts` on the default port (the model server
-//!   fetches them: an open URL would be server-side request forgery from
-//!   the model host). Their URL text is inspected with the message.
+//! * chat `image_url` parts with a base64 `data:` URI (`image/*`), and
+//!   Responses `input_image` parts (translated into them);
+//! * `input_audio` parts (`{data, format}`, base64; the format is a short
+//!   token mapped to a MIME type, the inspection decides what it accepts);
+//! * chat `file` parts (`{"file": {"file_data": "data:<type>;base64,...",
+//!   "filename": ...}}`) and Responses `input_file` parts; `file_id` /
+//!   `file_url` references are refused (Shield cannot inspect them);
+//! * Ollama `images` (raw base64).
+//!
+//! Remote URLs are always refused: Shield would have to fetch them, and the
+//! model server must never fetch content Shield did not inspect.
 //!
 //! Each item counts against `max_items` and `max_item_kb` (413 naming the
-//! key), and a request that carries media may use the larger
-//! `inbound.media.max_body_kb` body limit; text-only requests keep
-//! `inbound.max_body_kb`. The handler emits an info-level `unscanned_media`
-//! event per request with media (aggregated, no strike, no block).
+//! key, checked from the base64 length before anything is decoded), and a
+//! request that carries media may use the larger `inbound.media.max_body_kb`
+//! body limit; text-only requests keep `inbound.max_body_kb`.
+//!
+//! An item is collected as a [`MediaItem`]: its kind, declared type, the
+//! message that carried it (the extracted text is inspected in that
+//! message's stage) and its location ([`Loc`]), from which the handler
+//! reads the payload ([`payload`]) and writes back what was inspected
+//! ([`replace`]).
 //!
 //! The request-body budget bounds the bytes of request bodies held in
 //! memory across all requests: a declared `Content-Length` is reserved
@@ -34,32 +43,68 @@ use axum::body::Body;
 use axum::http::StatusCode;
 use base64::Engine as _;
 use futures::StreamExt;
+use serde_json::{Map, Value};
 use shield_config::{InboundConfig, MediaConfig};
-use shield_core::Category;
+use shield_core::{Category, Stage};
+use shield_media::{Forward, MediaKind};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::error::ApiError;
 use crate::request::{reject, Rejection};
 
-/// What a request carries besides text (see the module docs).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct MediaSummary {
-    /// Media items (inline and remote).
-    pub items: usize,
-    /// Decoded bytes of inline items.
-    pub bytes: u64,
-    /// Remote (allowlisted URL) items.
-    pub remote: usize,
+/// Where an item sits, to read its payload and to replace it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Loc {
+    /// `messages[msg].content[part]` of the prepared chat body.
+    Chat { msg: usize, part: usize },
+    /// The `n`-th media part (`input_image` / `input_audio` / `input_file`)
+    /// of a Responses API native body, in conversation order.
+    Responses(usize),
+    /// `messages[msg].images[idx]` (`msg: None`: the top-level `images`)
+    /// of an Ollama native body.
+    Ollama { msg: Option<usize>, idx: usize },
 }
 
-/// Image types accepted in `data:` URIs.
-const IMAGE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp"];
-/// `input_audio.format` values.
-const AUDIO_FORMATS: &[&str] = &["wav", "mp3"];
-/// Base64 characters decoded to check the magic number (12 bytes).
-const HEAD_CHARS: usize = 16;
+/// The message that carried an item: the item's text is inspected as part
+/// of it (same index, stage and role).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Carrier {
+    /// Message index in the prepared (chat) body: the segment index.
+    pub index: usize,
+    pub stage: Stage,
+    pub role: String,
+}
 
-/// The v0.1.0 answer, kept for `inbound.media.max_items: 0`.
+/// One media item of a request (validated, not yet inspected).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MediaItem {
+    pub kind: MediaKind,
+    pub loc: Loc,
+    pub carrier: Carrier,
+    /// MIME type the client declared (data URI type, audio format).
+    pub declared_mime: Option<String>,
+    /// File name the client gave (`file` parts).
+    pub filename: Option<String>,
+    /// Decoded size, from the base64 length.
+    pub bytes: u64,
+}
+
+/// The media items of a request.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MediaSet {
+    pub(crate) items: Vec<MediaItem>,
+    /// Decoded bytes of all items.
+    pub(crate) bytes: u64,
+}
+
+impl MediaSet {
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
+/// The v0.1.0 answer, kept for `inbound.media.max_items: 0` and unknown
+/// part types.
 pub(crate) fn unsupported_part() -> Rejection {
     reject(
         "unsupported_content",
@@ -86,7 +131,7 @@ fn too_many(max: usize) -> Rejection {
         "media_max_items",
         Category::ResourceAbuse,
         format!(
-            "Too many images / audio items in the request: the limit is {max} \
+            "Too many images / audio / file items in the request: the limit is {max} \
              (inbound.media.max_items)."
         ),
     )
@@ -99,8 +144,8 @@ fn item_too_large(kb: u64, max_kb: usize) -> Rejection {
         "media_item_too_large",
         Category::ResourceAbuse,
         format!(
-            "Image / audio item too large: about {kb} KiB decoded; the limit is {max_kb} KiB per \
-             item (inbound.media.max_item_kb)."
+            "Media item too large: about {kb} KiB decoded; the limit is {max_kb} KiB per item \
+             (inbound.media.max_item_kb)."
         ),
     )
 }
@@ -110,43 +155,41 @@ fn remote_refused() -> Rejection {
         "media_url_not_allowed",
         "media_remote_url",
         Category::ParamPolicy,
-        "Remote image URLs are not accepted: the model server would fetch them. Send the image \
-         inline as a data: URI (base64), or ask the operator to list the host in \
-         inbound.media.allowed_url_hosts (https only).",
+        "Remote image URLs are not accepted: every image is inspected by this gateway before \
+         the model sees it, and the gateway does not fetch URLs. Send the image inline as a \
+         data: URI (data:image/png;base64,...).",
     )
 }
 
-/// The caps for one more item (`decoded` bytes, `None` for a remote URL),
-/// checked before the (linear) data validation.
-fn check_caps(
-    cfg: &MediaConfig,
-    sum: &MediaSummary,
-    decoded: Option<u64>,
-) -> Result<(), Rejection> {
+/// 400 for `file_id` / `file_url` references.
+pub(crate) fn file_reference_refused(what: &str) -> Rejection {
+    reject(
+        "unsupported_content",
+        "media_file_reference",
+        Category::ParamPolicy,
+        format!(
+            "{what} references cannot be inspected by this gateway: send the file inline as \
+             file_data (data:<type>;base64,...)."
+        ),
+    )
+}
+
+/// The caps for one more item of `decoded` bytes, checked before the
+/// (linear) data validation.
+fn check_caps(cfg: &MediaConfig, set: &MediaSet, decoded: u64) -> Result<(), Rejection> {
     if !cfg.enabled() {
         return Err(unsupported_part());
     }
-    if sum.items >= cfg.max_items {
+    if set.items.len() >= cfg.max_items {
         return Err(too_many(cfg.max_items));
     }
-    if let Some(n) = decoded {
-        let max = u64::try_from(cfg.max_item_kb)
-            .unwrap_or(u64::MAX)
-            .saturating_mul(1024);
-        if n > max {
-            return Err(item_too_large(n.div_ceil(1024), cfg.max_item_kb));
-        }
+    let max = u64::try_from(cfg.max_item_kb)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(1024);
+    if decoded > max {
+        return Err(item_too_large(decoded.div_ceil(1024), cfg.max_item_kb));
     }
     Ok(())
-}
-
-/// Counts a validated item.
-fn count(sum: &mut MediaSummary, decoded: Option<u64>) {
-    match decoded {
-        Some(n) => sum.bytes = sum.bytes.saturating_add(n),
-        None => sum.remote += 1,
-    }
-    sum.items += 1;
 }
 
 /// Decoded length of standard base64 (padding optional), or `None` when
@@ -174,88 +217,34 @@ fn base64_decoded_len(s: &str) -> Option<u64> {
     Some((body.len() as u64 * 6) / 8)
 }
 
-/// The first decoded bytes of `b64` (already validated).
-fn head(b64: &str) -> Option<Vec<u8>> {
-    let n = b64.len().min(HEAD_CHARS) / 4 * 4;
-    base64::engine::general_purpose::STANDARD
-        .decode(&b64.as_bytes()[..n])
-        .ok()
+/// Standard alphabet, padding optional (validated by
+/// [`base64_decoded_len`] first).
+const B64: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    base64::engine::GeneralPurposeConfig::new()
+        .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent)
+        .with_decode_allow_trailing_bits(true),
+);
+
+/// Decodes a validated payload.
+pub(crate) fn decode(b64: &str) -> Option<Vec<u8>> {
+    B64.decode(b64.as_bytes()).ok()
 }
 
-/// MIME type of the image whose first bytes are `h`, by magic number.
-fn sniff_image(h: &[u8]) -> Option<&'static str> {
-    if h.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("image/png")
-    } else if h.starts_with(b"\xff\xd8\xff") {
-        Some("image/jpeg")
-    } else if h.starts_with(b"GIF87a") || h.starts_with(b"GIF89a") {
-        Some("image/gif")
-    } else if h.len() >= 12 && h.starts_with(b"RIFF") && &h[8..12] == b"WEBP" {
-        Some("image/webp")
-    } else {
-        None
-    }
+/// Base64 (padded) of forwarded bytes.
+pub(crate) fn encode(data: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(data)
 }
 
-fn sniff_audio(h: &[u8]) -> Option<&'static str> {
-    if h.len() >= 12 && h.starts_with(b"RIFF") && &h[8..12] == b"WAVE" {
-        Some("wav")
-    } else if h.starts_with(b"ID3") || (h.len() >= 2 && h[0] == 0xff && h[1] & 0xe0 == 0xe0) {
-        Some("mp3")
-    } else {
-        None
-    }
-}
-
-/// Validates base64 data and returns (decoded length, first bytes).
-fn decode_checked(b64: &str, what: &str) -> Result<(u64, Vec<u8>), Rejection> {
-    let bad = || invalid(format!("{what} is not valid base64 data."));
-    let len = base64_decoded_len(b64).ok_or_else(bad)?;
-    let h = head(b64).filter(|h| !h.is_empty()).ok_or_else(bad)?;
-    Ok((len, h))
-}
-
-/// An `image_url.url` value: a base64 `data:` URI or an allowlisted https
-/// URL. Returns the URL text to inspect (remote URLs only).
-pub(crate) fn check_image_url<'a>(
-    url: &'a str,
+/// Caps, then the base64 alphabet. Returns the decoded length.
+fn check_payload(
+    b64: &str,
+    what: &str,
     cfg: &MediaConfig,
-    sum: &mut MediaSummary,
-) -> Result<Option<&'a str>, Rejection> {
-    if !cfg.enabled() {
-        return Err(unsupported_part());
-    }
-    let Some(rest) = strip_prefix_ci(url, "data:") else {
-        return check_remote(url, cfg, sum).map(|()| Some(url));
-    };
-    let (meta, data) = rest
-        .split_once(',')
-        .ok_or_else(|| invalid("image_url: malformed data: URI."))?;
-    let mut params = meta.split(';');
-    let mime = params.next().unwrap_or("").trim().to_ascii_lowercase();
-    if !params.any(|p| p.trim().eq_ignore_ascii_case("base64")) {
-        return Err(invalid(
-            "image_url: only base64 data: URIs (data:<type>;base64,...) are accepted.",
-        ));
-    }
-    if !IMAGE_TYPES.contains(&mime.as_str()) {
-        return Err(invalid(format!(
-            "image_url: image type {:?} is not accepted (accepted: {}).",
-            mime.chars().take(40).collect::<String>(),
-            IMAGE_TYPES.join(", ")
-        )));
-    }
-    // Caps first (cheap), then the alphabet and the magic number.
-    check_caps(cfg, sum, Some((data.len() as u64 * 3) / 4))?;
-    let (len, h) = decode_checked(data, "image_url data")?;
-    if sniff_image(&h) != Some(mime.as_str()) {
-        return Err(invalid(format!(
-            "image_url: the data is not a {mime} image (its content does not match the declared \
-             type)."
-        )));
-    }
-    count(sum, Some(len));
-    Ok(None)
+    set: &MediaSet,
+) -> Result<u64, Rejection> {
+    check_caps(cfg, set, (b64.len() as u64 * 3) / 4)?;
+    base64_decoded_len(b64).ok_or_else(|| invalid(format!("{what} is not valid base64 data.")))
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
@@ -264,76 +253,293 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
         .then(|| &s[prefix.len()..])
 }
 
-/// A remote image URL: https, allowlisted host, default port, no user info.
-fn check_remote(raw: &str, cfg: &MediaConfig, sum: &mut MediaSummary) -> Result<(), Rejection> {
-    let url = url::Url::parse(raw).map_err(|_| remote_refused())?;
-    let host = url.host_str().map(|h| {
-        h.trim_start_matches('[')
-            .trim_end_matches(']')
-            .trim_end_matches('.')
-            .to_ascii_lowercase()
-    });
-    let allowed = url.scheme() == "https"
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.port().is_none()
-        && host.is_some_and(|h| cfg.allowed_url_hosts.contains(&h));
-    if !allowed {
-        return Err(remote_refused());
+/// `data:<type>;base64,<data>`: (lower-case type, data). `None` when `s`
+/// is not a `data:` URI; `Err` when it is one but not a base64 one.
+fn parse_data_uri<'a>(s: &'a str, what: &str) -> Option<Result<(String, &'a str), Rejection>> {
+    let rest = strip_prefix_ci(s, "data:")?;
+    let Some((meta, data)) = rest.split_once(',') else {
+        return Some(Err(invalid(format!("{what}: malformed data: URI."))));
+    };
+    let mut params = meta.split(';');
+    let mime = params.next().unwrap_or("").trim().to_ascii_lowercase();
+    if !params.any(|p| p.trim().eq_ignore_ascii_case("base64")) {
+        return Some(Err(invalid(format!(
+            "{what}: only base64 data: URIs (data:<type>;base64,...) are accepted."
+        ))));
     }
-    check_caps(cfg, sum, None)?;
-    count(sum, None);
+    let token = |c: char| c.is_ascii_alphanumeric() || "/+.-_".contains(c);
+    if mime.is_empty() || mime.len() > 127 || !mime.chars().all(token) {
+        return Some(Err(invalid(format!(
+            "{what}: the data: URI needs a media type (data:<type>;base64,...)."
+        ))));
+    }
+    Some(Ok((mime, data)))
+}
+
+fn push(set: &mut MediaSet, item: MediaItem) {
+    set.bytes = set.bytes.saturating_add(item.bytes);
+    set.items.push(item);
+}
+
+/// An `image_url.url` value: a base64 `data:` URI of an `image/*` type.
+pub(crate) fn image_url(
+    url: &str,
+    cfg: &MediaConfig,
+    set: &mut MediaSet,
+    carrier: &Carrier,
+    loc: Loc,
+) -> Result<(), Rejection> {
+    if !cfg.enabled() {
+        return Err(unsupported_part());
+    }
+    let (mime, data) = match parse_data_uri(url, "image_url") {
+        None => return Err(remote_refused()),
+        Some(r) => r?,
+    };
+    if !mime.starts_with("image/") {
+        return Err(invalid(format!(
+            "image_url: {:?} is not an image type (send images as data:image/<type>;base64,...).",
+            mime.chars().take(40).collect::<String>()
+        )));
+    }
+    let bytes = check_payload(data, "image_url data", cfg, set)?;
+    push(
+        set,
+        MediaItem {
+            kind: MediaKind::Image,
+            loc,
+            carrier: carrier.clone(),
+            declared_mime: Some(mime),
+            filename: None,
+            bytes,
+        },
+    );
     Ok(())
 }
 
-/// An `input_audio` part: base64 `data` of a `wav` / `mp3` `format`.
-pub(crate) fn check_input_audio(
+/// MIME type for an `input_audio.format` token.
+fn audio_mime(format: &str) -> String {
+    match format {
+        "wav" | "wave" => "audio/wav".into(),
+        "mp3" | "mpeg" => "audio/mpeg".into(),
+        "m4a" | "mp4" | "aac" => "audio/mp4".into(),
+        "ogg" | "oga" | "opus" => "audio/ogg".into(),
+        other => format!("audio/{other}"),
+    }
+}
+
+/// `input_audio.format` of forwarded audio of type `mime`.
+pub(crate) fn audio_format(mime: &str) -> String {
+    match mime {
+        "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/vnd.wave" => "wav".into(),
+        "audio/mpeg" | "audio/mp3" => "mp3".into(),
+        other => other.strip_prefix("audio/").unwrap_or(other).to_string(),
+    }
+}
+
+/// An `input_audio` part: base64 `data` and a `format` token.
+pub(crate) fn input_audio(
     data: &str,
     format: &str,
     cfg: &MediaConfig,
-    sum: &mut MediaSummary,
+    set: &mut MediaSet,
+    carrier: &Carrier,
+    loc: Loc,
 ) -> Result<(), Rejection> {
     if !cfg.enabled() {
         return Err(unsupported_part());
     }
     let format = format.to_ascii_lowercase();
-    if !AUDIO_FORMATS.contains(&format.as_str()) {
-        return Err(invalid(format!(
-            "input_audio: format must be one of {}.",
-            AUDIO_FORMATS.join(", ")
-        )));
+    if format.is_empty() || format.len() > 16 || !format.bytes().all(|c| c.is_ascii_alphanumeric())
+    {
+        return Err(invalid(
+            "input_audio: format must be an audio format name such as wav or mp3.",
+        ));
     }
-    check_caps(cfg, sum, Some((data.len() as u64 * 3) / 4))?;
-    let (len, h) = decode_checked(data, "input_audio data")?;
-    if sniff_audio(&h) != Some(format.as_str()) {
-        return Err(invalid(format!(
-            "input_audio: the data is not {format} audio."
-        )));
-    }
-    count(sum, Some(len));
+    let bytes = check_payload(data, "input_audio data", cfg, set)?;
+    push(
+        set,
+        MediaItem {
+            kind: MediaKind::Audio,
+            loc,
+            carrier: carrier.clone(),
+            declared_mime: Some(audio_mime(&format)),
+            filename: None,
+            bytes,
+        },
+    );
     Ok(())
 }
 
-/// An Ollama `images[]` entry: raw base64 of a PNG / JPEG / GIF / WebP.
-pub(crate) fn check_raw_image(
+/// A file (`file.file_data` / Responses `file_data`): a base64 `data:` URI.
+pub(crate) fn file_data(
+    uri: &str,
+    filename: Option<&str>,
+    cfg: &MediaConfig,
+    set: &mut MediaSet,
+    carrier: &Carrier,
+    loc: Loc,
+) -> Result<(), Rejection> {
+    if !cfg.enabled() {
+        return Err(unsupported_part());
+    }
+    let (mime, data) = match parse_data_uri(uri, "file_data") {
+        None => {
+            return Err(invalid(
+                "file_data must be a base64 data: URI (data:<type>;base64,...).",
+            ))
+        }
+        Some(r) => r?,
+    };
+    let bytes = check_payload(data, "file_data", cfg, set)?;
+    push(
+        set,
+        MediaItem {
+            kind: MediaKind::Document,
+            loc,
+            carrier: carrier.clone(),
+            declared_mime: Some(mime),
+            filename: filename.map(str::to_string),
+            bytes,
+        },
+    );
+    Ok(())
+}
+
+/// An Ollama `images[]` entry: raw base64 image data.
+pub(crate) fn raw_image(
     b64: &str,
     cfg: &MediaConfig,
-    sum: &mut MediaSummary,
+    set: &mut MediaSet,
     what: &str,
+    carrier: &Carrier,
+    loc: Loc,
 ) -> Result<(), Rejection> {
     if !cfg.enabled() {
         return Err(invalid(format!(
             "{what}: images are not accepted by this gateway (inbound.media.max_items is 0)."
         )));
     }
-    check_caps(cfg, sum, Some((b64.len() as u64 * 3) / 4))?;
-    let (len, h) = decode_checked(b64, what)?;
-    if sniff_image(&h).is_none() {
+    if strip_prefix_ci(b64, "data:").is_some() {
         return Err(invalid(format!(
-            "{what}: not a PNG, JPEG, GIF or WebP image (send raw base64 image data)."
+            "{what}: send raw base64 image data (no data: prefix)."
         )));
     }
-    count(sum, Some(len));
+    let bytes = check_payload(b64, what, cfg, set)?;
+    push(
+        set,
+        MediaItem {
+            kind: MediaKind::Image,
+            loc,
+            carrier: carrier.clone(),
+            declared_mime: None,
+            filename: None,
+            bytes,
+        },
+    );
+    Ok(())
+}
+
+// ------------------------------------------------- payload and replacement
+
+/// The data of a `data:` URI (after the comma).
+fn uri_data(uri: &str) -> Option<&str> {
+    strip_prefix_ci(uri, "data:")?
+        .split_once(',')
+        .map(|(_, d)| d)
+}
+
+/// The base64 payload of a collected item: a chat part (`image_url`,
+/// `input_audio`, `file`), a Responses part (`input_image`, `input_audio`,
+/// `input_file`) or an Ollama image (a string).
+pub(crate) fn payload(v: &Value) -> Option<&str> {
+    let o = match v {
+        Value::String(s) => return Some(s),
+        Value::Object(o) => o,
+        _ => return None,
+    };
+    match o.get("type")?.as_str()? {
+        "image_url" => uri_data(match o.get("image_url")? {
+            Value::String(u) => u,
+            Value::Object(i) => i.get("url")?.as_str()?,
+            _ => return None,
+        }),
+        "input_image" => uri_data(o.get("image_url")?.as_str()?),
+        "input_audio" => o.get("input_audio")?.get("data")?.as_str(),
+        "file" => uri_data(o.get("file")?.get("file_data")?.as_str()?),
+        "input_file" => uri_data(o.get("file_data")?.as_str()?),
+        _ => None,
+    }
+}
+
+/// Replaces a collected item (see [`payload`]) with what was inspected:
+/// re-encoded bytes in the same part shape (`data:` URI, `input_audio`
+/// with the new format, raw base64 for Ollama), or for text a part of type
+/// `text_type` (`text` on chat, `input_text` on the Responses API). `Err`
+/// when the output cannot be expressed in the item's place (text in Ollama
+/// `images`).
+pub(crate) fn replace(v: &mut Value, fwd: &Forward, text_type: &str) -> Result<(), &'static str> {
+    let o = match v {
+        Value::String(s) => {
+            return match fwd {
+                Forward::Bytes { data, .. } => {
+                    *s = encode(data);
+                    Ok(())
+                }
+                Forward::Text(_) => Err("text cannot be forwarded in Ollama images"),
+            }
+        }
+        Value::Object(o) => o,
+        _ => return Err("not a media part"),
+    };
+    let ty = o
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let (mime, data) = match fwd {
+        Forward::Text(t) => {
+            let mut part = Map::new();
+            part.insert("type".into(), Value::from(text_type));
+            part.insert("text".into(), Value::String(t.clone()));
+            *o = part;
+            return Ok(());
+        }
+        Forward::Bytes { mime, data } => (*mime, data),
+    };
+    let uri = || Value::String(format!("data:{mime};base64,{}", encode(data)));
+    match ty.as_str() {
+        "image_url" => match o.get_mut("image_url") {
+            Some(Value::Object(i)) => {
+                i.insert("url".into(), uri());
+            }
+            Some(slot) => *slot = uri(),
+            None => return Err("image_url part without image_url"),
+        },
+        "input_image" => {
+            o.remove("file_id");
+            o.insert("image_url".into(), uri());
+        }
+        "input_audio" => {
+            let mut a = Map::new();
+            a.insert("data".into(), Value::String(encode(data)));
+            a.insert("format".into(), Value::String(audio_format(mime)));
+            o.insert("input_audio".into(), Value::Object(a));
+        }
+        "file" => match o.get_mut("file") {
+            Some(Value::Object(f)) => {
+                f.remove("file_id");
+                f.insert("file_data".into(), uri());
+            }
+            _ => return Err("file part without file"),
+        },
+        "input_file" => {
+            o.remove("file_id");
+            o.remove("file_url");
+            o.insert("file_data".into(), uri());
+        }
+        _ => return Err("not a media part"),
+    }
     Ok(())
 }
 
@@ -373,8 +579,8 @@ fn text_limit_message(ib: &InboundConfig) -> String {
 
 fn media_limit_message(ib: &InboundConfig) -> String {
     format!(
-        "Request body too large: the limit is {} KiB for requests with images or audio \
-         (inbound.media.max_body_kb)",
+        "Request body too large: the limit is {} KiB for requests with images, audio or \
+         files (inbound.media.max_body_kb)",
         ib.media.max_body_kb
     )
 }
@@ -394,39 +600,40 @@ pub(crate) fn body_too_large(ib: &InboundConfig, accepts_media: bool) -> ApiErro
 }
 
 /// Whether a parsed body has a place where media can be (an `image_url` /
-/// `input_audio` content part, or Ollama `images`). Cheap: lets a text-only
-/// body over `inbound.max_body_kb` get its 413 before it is prepared.
+/// `input_audio` / `file` content part, a Responses API `input_image` /
+/// `input_audio` / `input_file` part, or Ollama `images`). Cheap: lets a
+/// text-only body over `inbound.max_body_kb` get its 413 before it is
+/// prepared.
 pub(crate) fn may_carry_media(body: &serde_json::Value) -> bool {
     use serde_json::Value;
     let part = |p: &Value| {
         matches!(
             p.get("type").and_then(Value::as_str),
-            Some("image_url" | "input_audio")
+            Some("image_url" | "input_audio" | "file" | "input_image" | "input_file")
         )
     };
+    let parts = |v: Option<&Value>| {
+        v.and_then(Value::as_array)
+            .is_some_and(|parts| parts.iter().any(part))
+    };
     let images = |v: &Value| v.get("images").is_some_and(|i| !i.is_null());
-    images(body)
-        || body
-            .get("messages")
-            .and_then(Value::as_array)
-            .is_some_and(|msgs| {
-                msgs.iter().any(|m| {
-                    images(m)
-                        || m.get("content")
-                            .and_then(Value::as_array)
-                            .is_some_and(|parts| parts.iter().any(part))
-                })
-            })
+    let items = |key: &str| {
+        body.get(key).and_then(Value::as_array).is_some_and(|msgs| {
+            msgs.iter()
+                .any(|m| images(m) || parts(m.get("content")) || parts(m.get("output")))
+        })
+    };
+    images(body) || items("messages") || items("input")
 }
 
 /// The final body limit once the request is parsed: `inbound.max_body_kb`
 /// for text-only requests, `inbound.media.max_body_kb` with media.
 pub(crate) fn check_body_size(
     len: usize,
-    media: &MediaSummary,
+    media: &MediaSet,
     ib: &InboundConfig,
 ) -> Result<(), ApiError> {
-    if media.items > 0 {
+    if !media.is_empty() {
         if len > kib_bytes(ib.media.max_body_kb) {
             return Err(payload_too_large(format!("{}.", media_limit_message(ib))));
         }
@@ -552,6 +759,7 @@ impl BodyBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
 
@@ -561,6 +769,22 @@ mod tests {
 
     fn cfg() -> MediaConfig {
         MediaConfig::default()
+    }
+
+    fn user() -> Carrier {
+        Carrier {
+            index: 0,
+            stage: Stage::RequestPrompt,
+            role: "user".into(),
+        }
+    }
+
+    fn loc() -> Loc {
+        Loc::Chat { msg: 0, part: 0 }
+    }
+
+    fn img(url: &str, c: &MediaConfig, set: &mut MediaSet) -> Result<(), Rejection> {
+        image_url(url, c, set, &user(), loc())
     }
 
     #[test]
@@ -574,30 +798,36 @@ mod tests {
         assert_eq!(base64_decoded_len("AA AA"), None);
         assert_eq!(base64_decoded_len(""), None);
         assert_eq!(base64_decoded_len("AAAA="), None);
+        // Unpadded data decodes too.
+        assert_eq!(decode("aGk").unwrap(), b"hi");
+        assert_eq!(decode("aGk=").unwrap(), b"hi");
     }
 
     #[test]
-    fn data_uris() {
-        let mut sum = MediaSummary::default();
+    fn data_uris_are_collected() {
+        let mut set = MediaSet::default();
         let png = format!("data:image/png;base64,{}", b64(PNG));
-        assert_eq!(check_image_url(&png, &cfg(), &mut sum).unwrap(), None);
-        assert_eq!(sum.items, 1);
-        // Declared type must match the content.
+        img(&png, &cfg(), &mut set).unwrap();
+        assert_eq!(set.items.len(), 1);
+        let it = &set.items[0];
+        assert_eq!(it.kind, MediaKind::Image);
+        assert_eq!(it.declared_mime.as_deref(), Some("image/png"));
+        assert_eq!(it.bytes, PNG.len() as u64);
+        assert_eq!(it.carrier, user());
+        // The type is checked by the inspection (magic bytes), not here.
         let lie = format!("data:image/jpeg;base64,{}", b64(PNG));
-        assert_eq!(
-            check_image_url(&lie, &cfg(), &mut sum).unwrap_err().rule_id,
-            "invalid_media"
-        );
+        img(&lie, &cfg(), &mut set).unwrap();
         for bad in [
-            "data:image/png;base64,AAAA",
-            "data:image/svg+xml;base64,PHN2Zz4=",
+            "data:text/html;base64,PGI+",
             "data:image/png,%89PNG",
             "data:image/png;base64",
             "data:image/png;base64,@@@@",
+            "data:;base64,AAAA",
         ] {
-            let e = check_image_url(bad, &cfg(), &mut sum).unwrap_err();
+            let e = img(bad, &cfg(), &mut set).unwrap_err();
             assert_eq!(e.rule_id, "invalid_media", "{bad}");
         }
+        assert_eq!(set.items.len(), 2);
     }
 
     #[test]
@@ -605,64 +835,146 @@ mod tests {
         let mut c = cfg();
         c.max_items = 1;
         c.max_item_kb = 1;
-        let mut sum = MediaSummary::default();
+        let mut set = MediaSet::default();
         let png = format!("data:image/png;base64,{}", b64(PNG));
-        check_image_url(&png, &c, &mut sum).unwrap();
-        let e = check_image_url(&png, &c, &mut sum).unwrap_err();
+        img(&png, &c, &mut set).unwrap();
+        let e = img(&png, &c, &mut set).unwrap_err();
         assert_eq!(e.rule_id, "media_max_items");
         let big = format!(
             "data:image/png;base64,{}",
             b64(&[PNG, &[0u8; 2048]].concat())
         );
-        let e = check_image_url(&big, &c, &mut MediaSummary::default()).unwrap_err();
+        let e = img(&big, &c, &mut MediaSet::default()).unwrap_err();
         assert_eq!(e.code, "payload_too_large");
         assert_eq!(e.into_error().status, StatusCode::PAYLOAD_TOO_LARGE);
         c.max_items = 0;
-        let e = check_image_url(&png, &c, &mut MediaSummary::default()).unwrap_err();
+        let e = img(&png, &c, &mut MediaSet::default()).unwrap_err();
         assert_eq!(e.rule_id, "unsupported_content_part");
     }
 
+    /// Remote URLs are always refused, whatever the (ignored) host list.
     #[test]
-    fn remote_urls() {
+    fn remote_urls_are_refused() {
         let mut c = cfg();
-        let mut sum = MediaSummary::default();
+        c.allowed_url_hosts = vec!["img.example.com".into()];
+        let mut set = MediaSet::default();
         for u in [
             "https://img.example.com/a.png",
             "http://169.254.169.254/latest/meta-data",
             "file:///etc/passwd",
             "not a url",
         ] {
-            let e = check_image_url(u, &c, &mut sum).unwrap_err();
+            let e = img(u, &c, &mut set).unwrap_err();
             assert_eq!(e.rule_id, "media_remote_url", "{u}");
         }
-        c.allowed_url_hosts = vec!["img.example.com".into()];
-        assert_eq!(
-            check_image_url("https://IMG.example.com/a.png", &c, &mut sum).unwrap(),
-            Some("https://IMG.example.com/a.png")
-        );
-        assert_eq!(sum.remote, 1);
-        for u in [
-            "http://img.example.com/a.png",
-            "https://img.example.com:8443/a.png",
-            "https://user:pw@img.example.com/a.png",
-            "https://img.example.com.evil.test/a.png",
-        ] {
-            let e = check_image_url(u, &c, &mut sum).unwrap_err();
-            assert_eq!(e.rule_id, "media_remote_url", "{u}");
-        }
+        assert!(set.is_empty());
     }
 
     #[test]
-    fn audio_and_raw_images() {
-        let mut sum = MediaSummary::default();
+    fn audio_files_and_raw_images() {
+        let mut set = MediaSet::default();
         let wav = b64(b"RIFF\x24\0\0\0WAVEfmt ");
-        check_input_audio(&wav, "wav", &cfg(), &mut sum).unwrap();
-        assert!(check_input_audio(&wav, "mp3", &cfg(), &mut sum).is_err());
-        assert!(check_input_audio(&wav, "flac", &cfg(), &mut sum).is_err());
-        check_raw_image(&b64(PNG), &cfg(), &mut sum, "images[0]").unwrap();
-        assert!(check_raw_image(&b64(b"hello world!!"), &cfg(), &mut sum, "images[0]").is_err());
-        assert!(check_raw_image("data:image/png;base64,AAAA", &cfg(), &mut sum, "x").is_err());
-        assert_eq!(sum.items, 2);
+        input_audio(&wav, "WAV", &cfg(), &mut set, &user(), loc()).unwrap();
+        assert_eq!(set.items[0].kind, MediaKind::Audio);
+        assert_eq!(set.items[0].declared_mime.as_deref(), Some("audio/wav"));
+        input_audio(&wav, "flac", &cfg(), &mut set, &user(), loc()).unwrap();
+        assert_eq!(set.items[1].declared_mime.as_deref(), Some("audio/flac"));
+        assert!(input_audio(&wav, "../x", &cfg(), &mut set, &user(), loc()).is_err());
+        assert!(input_audio("@@", "wav", &cfg(), &mut set, &user(), loc()).is_err());
+
+        let pdf = format!("data:application/pdf;base64,{}", b64(b"%PDF-1.4\n"));
+        file_data(&pdf, Some("a.pdf"), &cfg(), &mut set, &user(), loc()).unwrap();
+        let it = set.items.last().unwrap();
+        assert_eq!(it.kind, MediaKind::Document);
+        assert_eq!(it.declared_mime.as_deref(), Some("application/pdf"));
+        assert_eq!(it.filename.as_deref(), Some("a.pdf"));
+        let e = file_data("https://x/a.pdf", None, &cfg(), &mut set, &user(), loc());
+        assert_eq!(e.unwrap_err().rule_id, "invalid_media");
+
+        let ol = Loc::Ollama { msg: None, idx: 0 };
+        raw_image(&b64(PNG), &cfg(), &mut set, "images[0]", &user(), ol).unwrap();
+        assert!(raw_image(
+            "data:image/png;base64,AAAA",
+            &cfg(),
+            &mut set,
+            "x",
+            &user(),
+            ol
+        )
+        .is_err());
+        assert_eq!(set.items.len(), 4);
+        assert_eq!(set.items.last().unwrap().declared_mime, None);
+    }
+
+    #[test]
+    fn payload_and_replacement_per_shape() {
+        let png = format!("data:image/png;base64,{}", b64(PNG));
+        let jpeg = Forward::Bytes {
+            mime: "image/jpeg",
+            data: vec![0xff, 0xd8, 0xff, 1],
+        };
+        let enc = b64(&[0xff, 0xd8, 0xff, 1]);
+        // Chat image_url (object and string forms), detail kept.
+        let mut v = json!({"type":"image_url","image_url":{"url": png, "detail":"low"}});
+        assert_eq!(payload(&v), Some(b64(PNG).as_str()));
+        replace(&mut v, &jpeg, "text").unwrap();
+        assert_eq!(
+            v,
+            json!({"type":"image_url","image_url":{"url": format!("data:image/jpeg;base64,{enc}"), "detail":"low"}})
+        );
+        let mut v = json!({"type":"image_url","image_url": png});
+        replace(&mut v, &jpeg, "text").unwrap();
+        assert_eq!(v["image_url"], format!("data:image/jpeg;base64,{enc}"));
+        // Responses input_image.
+        let mut v = json!({"type":"input_image","image_url": png, "detail":"auto"});
+        assert_eq!(payload(&v), Some(b64(PNG).as_str()));
+        replace(&mut v, &jpeg, "input_text").unwrap();
+        assert_eq!(v["image_url"], format!("data:image/jpeg;base64,{enc}"));
+        assert_eq!(v["detail"], "auto");
+        // Audio: new data and format.
+        let wav = Forward::Bytes {
+            mime: "audio/wav",
+            data: b"RIFF".to_vec(),
+        };
+        let mut v = json!({"type":"input_audio","input_audio":{"data":"AAAA","format":"mp3"}});
+        assert_eq!(payload(&v), Some("AAAA"));
+        replace(&mut v, &wav, "text").unwrap();
+        assert_eq!(
+            v,
+            json!({"type":"input_audio","input_audio":{"data": b64(b"RIFF"),"format":"wav"}})
+        );
+        // Documents become text parts.
+        let text = Forward::Text("extracted".into());
+        let mut v = json!({"type":"file","file":{"file_data":"data:application/pdf;base64,AAAA","filename":"a.pdf"}});
+        assert_eq!(payload(&v), Some("AAAA"));
+        replace(&mut v, &text, "text").unwrap();
+        assert_eq!(v, json!({"type":"text","text":"extracted"}));
+        let mut v = json!({"type":"input_file","file_data":"data:application/pdf;base64,AAAA","filename":"a.pdf"});
+        assert_eq!(payload(&v), Some("AAAA"));
+        replace(&mut v, &text, "input_text").unwrap();
+        assert_eq!(v, json!({"type":"input_text","text":"extracted"}));
+        // Ollama: raw base64; text has no place there.
+        let mut v = json!(b64(PNG));
+        assert_eq!(payload(&v), Some(b64(PNG).as_str()));
+        replace(&mut v, &jpeg, "text").unwrap();
+        assert_eq!(v, json!(enc));
+        assert!(replace(&mut v, &text, "text").is_err());
+    }
+
+    #[test]
+    fn media_shapes_raise_the_read_limit() {
+        for body in [
+            json!({"messages":[{"role":"user","content":[{"type":"file","file":{}}]}]}),
+            json!({"input":[{"role":"user","content":[{"type":"input_image"}]}]}),
+            json!({"input":[{"type":"function_call_output","output":[{"type":"input_file"}]}]}),
+            json!({"messages":[{"role":"user","images":["x"]}]}),
+            json!({"prompt":"x","images":["x"]}),
+        ] {
+            assert!(may_carry_media(&body), "{body}");
+        }
+        assert!(!may_carry_media(
+            &json!({"messages":[{"role":"user","content":"hi"}],"input":"x"})
+        ));
     }
 
     #[tokio::test(start_paused = true)]

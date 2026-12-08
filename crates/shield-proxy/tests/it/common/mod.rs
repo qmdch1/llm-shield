@@ -427,6 +427,8 @@ pub struct Shield {
     pub sink: MemorySink,
     pub mock: Arc<MockState>,
     pub client: reqwest::Client,
+    /// The served state (counters, media inspection hooks).
+    pub state: shield_proxy::AppState,
     _shutdown: oneshot::Sender<()>,
 }
 
@@ -480,11 +482,12 @@ pub async fn start_with(
     let sink = MemorySink::new();
     let registry = reg(Registry::new()).with_sink(Arc::new(sink.clone()));
     let state = state_tweak(shield_proxy::AppState::new(config, registry).unwrap());
+    let served = state.clone();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = oneshot::channel::<()>();
     tokio::spawn(async move {
-        shield_proxy::serve(listener, state, None, async {
+        shield_proxy::serve(listener, served, None, async {
             let _ = rx.await;
         })
         .await
@@ -495,8 +498,80 @@ pub async fn start_with(
         sink,
         mock,
         client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        state,
         _shutdown: tx,
     }
+}
+
+// ---------------------------------------------------------------- media
+
+/// Directory with verified OCR models: `SHIELD_MEDIA_MODELS`, else the
+/// in-tree cache `.cache/shield-media/models` when present. `None` skips
+/// the calling test, unless `SHIELD_MEDIA_MODELS_REQUIRED=1`: then a
+/// missing or invalid directory fails it (CI must not pass while skipping
+/// the media tests).
+pub fn media_models() -> Option<std::path::PathBuf> {
+    use std::path::{Path, PathBuf};
+    let required = std::env::var("SHIELD_MEDIA_MODELS_REQUIRED").as_deref() == Ok("1");
+    let dir = std::env::var_os("SHIELD_MEDIA_MODELS")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.cache/shield-media/models");
+            p.is_dir().then_some(p)
+        });
+    let Some(dir) = dir else {
+        assert!(
+            !required,
+            "SHIELD_MEDIA_MODELS_REQUIRED=1 but SHIELD_MEDIA_MODELS is not set and there is no \
+             .cache/shield-media/models"
+        );
+        eprintln!("SKIPPED: no OCR models (set SHIELD_MEDIA_MODELS)");
+        return None;
+    };
+    if let Err(e) = shield_media::models::verify(&dir, &[shield_media::OcrLanguage::Korean]) {
+        assert!(
+            !required,
+            "SHIELD_MEDIA_MODELS_REQUIRED=1 but the models are invalid: {e}"
+        );
+        eprintln!("SKIPPED: {e}");
+        return None;
+    }
+    Some(dir)
+}
+
+/// One media inspector per test binary (loading the models takes a few
+/// seconds), configured like a default Shield with generous deadlines
+/// (debug builds are slow). `None`: models unavailable (test skipped).
+pub fn media_inspector() -> Option<Arc<shield_media::MediaInspector>> {
+    static INSPECTOR: std::sync::OnceLock<Option<Arc<shield_media::MediaInspector>>> =
+        std::sync::OnceLock::new();
+    INSPECTOR
+        .get_or_init(|| {
+            let dir = media_models()?;
+            let cfg =
+                Config::from_yaml_str_with(&base_yaml("127.0.0.1:1".parse().unwrap()), |_| None)
+                    .unwrap();
+            let mut ic = shield_proxy::inspect_config(&cfg);
+            ic.models_dir = dir;
+            let slow = Duration::from_secs(300);
+            ic.deadlines.image = slow;
+            ic.deadlines.audio = slow;
+            ic.deadlines.document = slow;
+            let insp = shield_media::MediaInspector::new(&ic).expect("load the OCR models");
+            insp.warm_up().expect("warm up");
+            Some(Arc::new(insp))
+        })
+        .clone()
+}
+
+/// Like [`start`] with media inspection available (the shared
+/// inspector). `None` when the models are missing (test skipped).
+pub async fn start_media(
+    tweak: impl FnOnce(String) -> String,
+    reg: impl FnOnce(Registry) -> Registry,
+) -> Option<Shield> {
+    let insp = media_inspector()?;
+    Some(start_with(tweak, reg, |_| {}, move |s| s.with_media_inspector(insp)).await)
 }
 
 impl Shield {

@@ -10,6 +10,7 @@ mod fdlimit;
 mod health;
 mod init;
 mod logging;
+mod models;
 mod preflight;
 mod setup;
 
@@ -69,6 +70,8 @@ enum Command {
     Init(init::InitArgs),
     /// Advanced: check configuration, upstream, permissions; optionally self-test a running Shield.
     Doctor(doctor::DoctorArgs),
+    /// Install or check the media inspection models: `shield models fetch`.
+    Models(models::ModelsArgs),
     /// Liveness probe for container health checks: GET /healthz, exit 0/1.
     #[command(hide = true)]
     Health(health::HealthArgs),
@@ -408,6 +411,9 @@ fn main() -> anyhow::Result<()> {
     let config_path = match cli.command {
         Some(Command::Init(args)) => return init::run(args),
         Some(Command::Health(args)) => std::process::exit(health::run(args, cli.config.as_deref())),
+        Some(Command::Models(args)) => {
+            std::process::exit(models::run(args, cli.config.as_deref())?)
+        }
         Some(Command::Doctor(mut args)) => {
             args.config = Some(setup::resolve_config_path(
                 args.config.as_deref().or(cli.config.as_deref()),
@@ -532,6 +538,31 @@ async fn run(config: Config, pf: Preflight) -> anyhow::Result<()> {
         auto_block,
     } = services;
     let state = shield_proxy::AppState::new(config.clone(), registry.clone())?;
+    // Media inspection: the models are loaded (and checked) off the runtime
+    // before serving. Without them Shield serves text and refuses media.
+    if config.inbound.media.enabled() {
+        match pf
+            .disabled
+            .iter()
+            .find(|(c, _)| *c == shield_proxy::MEDIA_INSPECTION)
+        {
+            // Already logged and announced (pre-flight).
+            Some((_, why)) => state.set_media_unavailable(why.clone()),
+            None => match state.start_media_inspection().await {
+                Ok(r) => tracing::info!(
+                    models_dir = %r.models_dir.display(),
+                    concurrency = r.concurrency,
+                    cache_mb = r.cache_mb,
+                    load_ms = r.load_time.as_millis() as u64,
+                    "media inspection ready: images, audio and files are inspected before they \
+                     are forwarded"
+                ),
+                Err(why) => disable(&mut degraded, shield_proxy::MEDIA_INSPECTION, why),
+            },
+        }
+    } else {
+        tracing::info!("inbound.media.max_items is 0: images, audio and files are refused");
+    }
     // An admin release / forgive also clears the principal's cumulative
     // risk score and oracle fingerprints (otherwise a risk lockout would
     // outlive the release).

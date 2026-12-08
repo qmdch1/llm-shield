@@ -338,6 +338,22 @@ pub async fn start(
     tweak: impl FnOnce(String) -> String,
     reg: impl FnOnce(Registry) -> Registry,
 ) -> H {
+    start_with_state(inbound, tweak, reg, |s| s).await
+}
+
+/// Like [`start`] with media inspection available (the shared inspector).
+/// `None` when the models are missing (test skipped).
+pub async fn start_media(inbound: &str, reg: impl FnOnce(Registry) -> Registry) -> Option<H> {
+    let insp = crate::common::media_inspector()?;
+    Some(start_with_state(inbound, |y| y, reg, move |s| s.with_media_inspector(insp)).await)
+}
+
+pub async fn start_with_state(
+    inbound: &str,
+    tweak: impl FnOnce(String) -> String,
+    reg: impl FnOnce(Registry) -> Registry,
+    state_tweak: impl FnOnce(shield_proxy::AppState) -> shield_proxy::AppState,
+) -> H {
     let up = Arc::new(Upstream::default());
     let app = Router::new()
         .route("/v1/responses", post(create))
@@ -354,7 +370,7 @@ pub async fn start(
     let config = Arc::new(Config::from_yaml_str_with(&yaml, |_| None).expect("test config"));
     let sink = MemorySink::new();
     let registry = reg(Registry::new()).with_sink(Arc::new(sink.clone()));
-    let state = shield_proxy::AppState::new(config, registry).unwrap();
+    let state = state_tweak(shield_proxy::AppState::new(config, registry).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let saddr = listener.local_addr().unwrap();
     let (tx, rx) = oneshot::channel::<()>();

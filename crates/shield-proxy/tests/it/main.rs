@@ -11,6 +11,7 @@ mod ingress_security;
 mod integrity;
 mod jwt;
 mod media_input;
+mod media_inspect;
 mod moderation;
 mod mtls;
 mod neutralize;

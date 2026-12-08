@@ -397,6 +397,31 @@ pub fn check_exposure(cfg: &Config) -> Check {
     }
 }
 
+/// Media inspection: models present and verified (images, audio and files
+/// are inspected), missing (warn: they are refused, text works), or media
+/// turned off.
+pub fn check_media(cfg: &Config) -> Check {
+    if !cfg.inbound.media.enabled() {
+        return check(
+            "media",
+            Status::Info,
+            "images, audio and files are refused (inbound.media.max_items: 0)",
+        );
+    }
+    match crate::preflight::media_problem(cfg) {
+        Some(why) => check("media", Status::Warn, why),
+        None => check(
+            "media",
+            Status::Ok,
+            format!(
+                "media inspection models verified in {}: images, audio and files are inspected \
+                 before they are forwarded",
+                cfg.media_models_dir().display()
+            ),
+        ),
+    }
+}
+
 /// Admin listener exposure: loopback is fine; a non-loopback listener is
 /// fine with `admin.tls` (mTLS noted) and a warning without (the token
 /// travels in clear text). Without `admin.allow_non_loopback` it is not
@@ -821,6 +846,7 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<i32> {
     if let Some(cfg) = &cfg {
         checks.extend(check_addresses(cfg));
         checks.extend(check_files(cfg, &path));
+        checks.push(check_media(cfg));
         checks.extend(rt.block_on(check_kernel_drop(cfg)));
         checks.extend(rt.block_on(check_upstream(cfg)));
     }

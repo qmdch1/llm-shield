@@ -804,8 +804,9 @@ pub struct InboundConfig {
     /// Cumulative per-principal risk (D45) and oracle-probing detection (D75).
     #[serde(default)]
     pub risk: RiskConfig,
-    /// Image and audio input (chat `image_url` / `input_audio` content
-    /// parts, Ollama `images`).
+    /// Images, audio and files (chat `image_url` / `input_audio` / `file`
+    /// content parts, Responses API `input_*` parts, Ollama `images`):
+    /// inspected inside Shield, see [`MediaConfig`].
     #[serde(default)]
     pub media: MediaConfig,
     /// Request policy of Ollama's native routes (`upstream.flavor`).
@@ -833,36 +834,49 @@ fn d_max_buffered_request_mb() -> u64 {
     512
 }
 
-/// `inbound.media`: image and audio input. Media cannot be inspected as
-/// text: each request that carries media gets an info-level
-/// `unscanned_media` event (no strike, no block); the text parts of the
-/// same messages are still inspected.
+/// `inbound.media`: images, audio and files (chat `image_url`,
+/// `input_audio` and `file` parts, Responses API `input_image`,
+/// `input_audio` and `input_file`, Ollama `images`).
 ///
-/// * `data:` URIs (base64) are accepted for `image/png`, `image/jpeg`,
-///   `image/gif` and `image/webp` (the declared type must match the
-///   decoded magic bytes); `input_audio` accepts base64 `wav` / `mp3`;
-///   Ollama `images` accepts base64 PNG / JPEG / GIF / WebP.
-/// * Remote image URLs are refused by default: the model server would
-///   fetch them (server-side request forgery from the model host). Only
-///   `https` URLs whose host is listed in `allowed_url_hosts` (exact
-///   names, default port) are forwarded.
+/// Every item is inspected inside Shield before anything is forwarded
+/// (`shield-media`: safe decoding, re-encoding, OCR of every image pass,
+/// structural signals). The text found in an item goes through the same
+/// inbound detectors as the message that carried it, signals of hidden
+/// content block, and the model receives only what Shield inspected (the
+/// re-encoded image, the normalised audio, the extracted document text),
+/// never the original bytes. Anything that cannot be inspected is refused:
+/// models missing (503 `media_inspection_unavailable`), unknown format
+/// (415), over a limit (413), corrupt (422), inspection too slow or busy
+/// (503). There is no switch that forwards media uninspected; `max_items:
+/// 0` refuses media altogether.
+///
+/// Remote URLs (`https://...` images, `file_id` / `file_url` references)
+/// are always refused: Shield would have to fetch them, and the model
+/// server must never fetch content Shield did not inspect. Send media
+/// inline (`data:<type>;base64,...`).
 ///
 /// Validated at load time (deserialization fails on a bad entry).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(try_from = "MediaConfigRaw")]
 pub struct MediaConfig {
-    /// Most media items (images, audio clips) per request. `0` refuses
-    /// media altogether (the v0.1.0 behaviour).
+    /// Most media items (images, audio clips, files) per request. `0`
+    /// refuses media altogether (and the inspection models are not
+    /// loaded). Media are accepted only while inspection is available.
     pub max_items: usize,
-    /// Largest media item, in KiB of decoded data. Larger items get 413.
+    /// Largest media item, in KiB of decoded data. Larger items get 413
+    /// before they are decoded.
     pub max_item_kb: usize,
     /// Body limit, in KiB, of a request that carries media (base64 adds a
     /// third to the decoded size); text-only requests keep
     /// `inbound.max_body_kb`. It bounds the total size of all items.
     pub max_body_kb: usize,
-    /// Host names whose `https` image URLs may be forwarded to the model
-    /// server (exact match, case-insensitive). Empty = remote URLs refused.
+    /// No longer used: remote image URLs are always refused (Shield cannot
+    /// inspect what the model server would fetch). Kept so that existing
+    /// configurations load; a non-empty list is a configuration warning.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_url_hosts: Vec<String>,
+    /// How items are inspected (`inbound.media.inspect`).
+    pub inspect: MediaInspectConfig,
 }
 
 impl Default for MediaConfig {
@@ -872,12 +886,13 @@ impl Default for MediaConfig {
             max_item_kb: d_media_item_kb(),
             max_body_kb: d_media_body_kb(),
             allowed_url_hosts: Vec::new(),
+            inspect: MediaInspectConfig::default(),
         }
     }
 }
 
 impl MediaConfig {
-    /// Whether media are accepted at all.
+    /// Whether media are accepted at all (then they must be inspected).
     pub fn enabled(&self) -> bool {
         self.max_items > 0
     }
@@ -893,6 +908,157 @@ fn d_media_body_kb() -> usize {
     32 * 1024
 }
 
+/// Environment variable naming the default models directory (used when
+/// `inbound.media.inspect.models_dir` is not set; the container image sets
+/// it to the models baked into the image).
+pub const MODELS_DIR_ENV: &str = "SHIELD_MODELS_DIR";
+
+/// `inbound.media.inspect`: the media inspection pipeline (mapped onto
+/// `shield_media::InspectConfig` by the proxy).
+///
+/// Memory: the OCR models take about 240 MB once; each concurrent image
+/// inspection peaks at about 250 MB (the text detector runs in tiles of at
+/// most 1024 x 1024 pixels). With the default concurrency (half the cores,
+/// at most 4) plan for about 1.3 GB on top of the proxy itself; lower
+/// `concurrency` on small hosts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaInspectConfig {
+    /// Directory with the verified inspection models (`shield models
+    /// fetch`). Default: `$SHIELD_MODELS_DIR` when set, else `models/` next
+    /// to a file-backed SQLite history database, else
+    /// `/var/lib/shield/models` (see [`crate::Config::media_models_dir`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models_dir: Option<PathBuf>,
+    /// Scripts the OCR must read. `[korean, english]` (default) loads the
+    /// Korean recogniser, which also reads Latin letters; `[english]` alone
+    /// loads the smaller English one.
+    #[serde(default = "d_ocr_languages")]
+    pub languages: Vec<MediaOcrLanguage>,
+    /// Inspections running at once (each uses one core and up to ~250 MB).
+    /// `0` (default) = half the available cores, at most 4, at least 1.
+    #[serde(default)]
+    pub concurrency: usize,
+    /// How long an item waits for an inspection slot before the request
+    /// gets 503 `media_inspection_busy` with `Retry-After`.
+    #[serde(default = "d_media_queue_wait_ms")]
+    pub queue_wait_ms: u64,
+    /// Verdict cache, in MiB (bytes of re-encoded media and extracted
+    /// text). Chat clients resend the same images on every turn; a cached
+    /// verdict skips the OCR (~1-2 s per image). Keyed by the item's
+    /// SHA-256 and the inspection settings. `0` = no cache.
+    #[serde(default = "d_media_cache_mb")]
+    pub cache_mb: u64,
+    /// Longest side, in pixels, of the forwarded (and OCR'd) image; larger
+    /// images are downscaled. Set it to the model's native input size
+    /// (Llama 3.2 Vision 1120, Gemma 3 896) so the server does not resample
+    /// again.
+    #[serde(default = "d_media_max_side")]
+    pub max_side: u32,
+    /// Most frames of an animated image that are inspected (more = 413).
+    /// Only the first frame is forwarded.
+    #[serde(default = "d_media_max_frames")]
+    pub max_frames: u32,
+    /// How the inspected image is re-encoded for the model: `jpeg`
+    /// (default; quantisation also destroys least-significant-bit payloads)
+    /// or `png` (lossless).
+    #[serde(default)]
+    pub reencode: MediaReencode,
+    /// JPEG quality of the re-encoded image (50..=100).
+    #[serde(default = "d_media_jpeg_quality")]
+    pub jpeg_quality: u8,
+    /// Inspection time budget per item, in seconds, per kind. An item that
+    /// takes longer is refused (503 `media_inspection_timeout`).
+    #[serde(default)]
+    pub deadline_s: MediaDeadlines,
+}
+
+impl Default for MediaInspectConfig {
+    fn default() -> Self {
+        serde_yaml::from_str("{}").expect("defaults")
+    }
+}
+
+impl MediaInspectConfig {
+    /// The effective number of concurrent inspections (`concurrency`, or
+    /// for `0` half the cores, 1..=4).
+    pub fn effective_concurrency(&self) -> usize {
+        if self.concurrency > 0 {
+            return self.concurrency;
+        }
+        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+        (cores / 2).clamp(1, 4)
+    }
+}
+
+fn d_ocr_languages() -> Vec<MediaOcrLanguage> {
+    vec![MediaOcrLanguage::Korean, MediaOcrLanguage::English]
+}
+fn d_media_queue_wait_ms() -> u64 {
+    5000
+}
+fn d_media_cache_mb() -> u64 {
+    256
+}
+fn d_media_max_side() -> u32 {
+    1568
+}
+fn d_media_max_frames() -> u32 {
+    16
+}
+fn d_media_jpeg_quality() -> u8 {
+    90
+}
+
+/// OCR script (`inbound.media.inspect.languages`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaOcrLanguage {
+    Korean,
+    English,
+}
+
+/// Re-encoding of inspected images (`inbound.media.inspect.reencode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaReencode {
+    #[default]
+    Jpeg,
+    Png,
+}
+
+/// `inbound.media.inspect.deadline_s`: inspection budget per item, seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaDeadlines {
+    #[serde(default = "d_deadline_image")]
+    pub image: u64,
+    #[serde(default = "d_deadline_audio")]
+    pub audio: u64,
+    #[serde(default = "d_deadline_document")]
+    pub document: u64,
+}
+
+impl Default for MediaDeadlines {
+    fn default() -> Self {
+        Self {
+            image: d_deadline_image(),
+            audio: d_deadline_audio(),
+            document: d_deadline_document(),
+        }
+    }
+}
+
+fn d_deadline_image() -> u64 {
+    20
+}
+fn d_deadline_audio() -> u64 {
+    60
+}
+fn d_deadline_document() -> u64 {
+    30
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MediaConfigRaw {
@@ -904,6 +1070,11 @@ struct MediaConfigRaw {
     max_body_kb: usize,
     #[serde(default)]
     allowed_url_hosts: Vec<String>,
+    #[serde(default)]
+    inspect: MediaInspectConfig,
+    /// Refused with a clear message (see `TryFrom`).
+    #[serde(default)]
+    allow_uninspected: Option<serde_yaml::Value>,
 }
 
 impl TryFrom<MediaConfigRaw> for MediaConfig {
@@ -911,6 +1082,15 @@ impl TryFrom<MediaConfigRaw> for MediaConfig {
 
     fn try_from(r: MediaConfigRaw) -> Result<Self, String> {
         let mut errs = Vec::new();
+        if r.allow_uninspected.is_some() {
+            errs.push(
+                "inbound.media.allow_uninspected is not supported: media are always inspected \
+                 before they are forwarded (uninspected images, audio and files would bypass \
+                 the injection detection). Set inbound.media.max_items: 0 to refuse media \
+                 instead"
+                    .to_string(),
+            );
+        }
         if r.max_items > 0 && (r.max_item_kb == 0 || r.max_body_kb == 0) {
             errs.push("inbound.media.max_item_kb and max_body_kb must be > 0".to_string());
         }
@@ -926,6 +1106,39 @@ impl TryFrom<MediaConfigRaw> for MediaConfig {
                 ));
             }
         }
+        let i = &r.inspect;
+        if i.languages.is_empty() {
+            errs.push("inbound.media.inspect.languages must not be empty".into());
+        }
+        if i.concurrency > 64 {
+            errs.push("inbound.media.inspect.concurrency must be <= 64".into());
+        }
+        if !(100..=60_000).contains(&i.queue_wait_ms) {
+            errs.push("inbound.media.inspect.queue_wait_ms must be 100..=60000".into());
+        }
+        if i.cache_mb > 65_536 {
+            errs.push("inbound.media.inspect.cache_mb must be <= 65536".into());
+        }
+        if !(32..=8192).contains(&i.max_side) {
+            errs.push("inbound.media.inspect.max_side must be 32..=8192".into());
+        }
+        if !(1..=256).contains(&i.max_frames) {
+            errs.push("inbound.media.inspect.max_frames must be 1..=256".into());
+        }
+        if !(50..=100).contains(&i.jpeg_quality) {
+            errs.push("inbound.media.inspect.jpeg_quality must be 50..=100".into());
+        }
+        for (k, v) in [
+            ("image", i.deadline_s.image),
+            ("audio", i.deadline_s.audio),
+            ("document", i.deadline_s.document),
+        ] {
+            if !(1..=600).contains(&v) {
+                errs.push(format!(
+                    "inbound.media.inspect.deadline_s.{k} must be 1..=600"
+                ));
+            }
+        }
         if !errs.is_empty() {
             return Err(errs.join("; "));
         }
@@ -938,6 +1151,7 @@ impl TryFrom<MediaConfigRaw> for MediaConfig {
                 .into_iter()
                 .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
                 .collect(),
+            inspect: r.inspect,
         })
     }
 }

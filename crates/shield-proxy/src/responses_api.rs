@@ -1842,7 +1842,40 @@ fn view_media(body: &Map<String, Value>) -> Vec<Value> {
     out
 }
 
+/// The media parts of a native body in conversation order: parts of type
+/// `input_image` / `input_audio` / `input_file` in `input[].content` and
+/// `input[].output` (the order `translate` put them into the view).
+fn native_media_parts(body: &mut Map<String, Value>) -> Vec<&mut Value> {
+    let mut out = Vec::new();
+    if let Some(Value::Array(items)) = body.get_mut("input") {
+        for item in items.iter_mut() {
+            let Value::Object(o) = item else { continue };
+            for (k, v) in o.iter_mut() {
+                let Value::Array(parts) = v else { continue };
+                if k != "content" && k != "output" {
+                    continue;
+                }
+                for p in parts.iter_mut() {
+                    if matches!(
+                        p.get("type").and_then(Value::as_str),
+                        Some("input_image" | "input_audio" | "input_file")
+                    ) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 impl Native {
+    /// The `n`-th media part of the native body (see
+    /// [`crate::media::Loc::Responses`]), to read and replace it.
+    pub(crate) fn media_part_mut(&mut self, n: usize) -> Option<&mut Value> {
+        native_media_parts(&mut self.body).into_iter().nth(n)
+    }
+
     /// After the chat validation of the view: applies its changes to the
     /// native body (clamped `max_output_tokens`), adds the text that has no
     /// place in the view as extra segments (input-token limit checked
@@ -1859,14 +1892,21 @@ impl Native {
             "max_output_tokens".into(),
             max.map_or(Value::Null, Value::from),
         );
-        // Media parts are forwarded natively: the chat content policy may
-        // only accept them as they are.
-        if view_media(&prepared.body) != self.media {
+        // Media parts are inspected through the view and replaced in the
+        // native body: the chat content policy may only accept them as they
+        // are, and the native body must hold exactly the parts the view
+        // collected (in the same order), else nothing is forwarded.
+        if view_media(&prepared.body) != self.media
+            || native_media_parts(&mut self.body).len() != prepared.media.items.len()
+        {
             return Err(not_supported(
                 "responses_media_changed",
                 "This image / file input cannot be forwarded on /v1/responses by this \
                  gateway's content policy.",
             ));
+        }
+        for (n, item) in prepared.media.items.iter_mut().enumerate() {
+            item.loc = crate::media::Loc::Responses(n);
         }
         let mut extra = 0usize;
         for (role, text) in [

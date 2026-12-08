@@ -105,11 +105,22 @@ inbound:
     # per_user_monthly_tokens: 4000000
     persist: true                # keep counters across restarts (quota-state.json, 0600, next to the history DB)
   max_buffered_request_mb: 512   # request bodies held in memory at once across requests; full = 503 + Retry-After, a body larger than the budget = 413; 0 = unlimited
-  media:                         # image / audio input (chat image_url + input_audio parts, Ollama images). NOT inspected as text: visual prompt injection is not detected; each request with media records an info event unscanned_media
-    max_items: 16                # media items per request; 0 = refuse media (0.1.0 behaviour)
-    max_item_kb: 10240           # largest decoded item (413 above)
+  media:                         # images / audio / files (chat image_url, input_audio, file parts; Responses input_image/input_audio/input_file; Ollama images). Every item is inspected INSIDE Shield before forwarding: OCR'd text goes through the same detectors as typed text, hidden-content signals block (403 media_attack_detected, a strike), and the model gets only what was inspected (re-encoded image, normalised audio, extracted document text). Anything that cannot be inspected is refused (415/413/422/503); there is no switch that forwards media uninspected
+    max_items: 16                # media items per request; 0 = refuse media (and do not load the models)
+    max_item_kb: 10240           # largest decoded item (413 above, checked before decoding)
     max_body_kb: 32768           # body limit of a request that carries media (text-only requests keep max_body_kb)
-    allowed_url_hosts: []        # https hosts whose remote image URLs are forwarded; empty = remote URLs refused (the model server would fetch them: SSRF). data: URIs (png/jpeg/gif/webp, wav/mp3) are checked by magic bytes
+    # Remote URLs (https images, file_id / file_url) are always refused: send media inline as data:<type>;base64,...
+    inspect:
+      # models_dir: /var/lib/shield/models   # default: $SHIELD_MODELS_DIR, else models/ next to the SQLite history DB, else /var/lib/shield/models. Install with `shield models fetch` (pinned, SHA-256 verified; air-gapped: --from DIR). Missing models: text works, media get 503 media_inspection_unavailable
+      languages: [korean, english]   # OCR scripts; the Korean recogniser also reads Latin. [english] alone loads the smaller English model
+      concurrency: 0             # inspections at once; 0 = half the cores, at most 4. Memory: ~240 MB for the models + up to ~250 MB per concurrent image inspection
+      queue_wait_ms: 5000        # wait for a free inspection slot, then 503 media_inspection_busy + Retry-After
+      cache_mb: 256              # verdict cache (SHA-256 + settings; chat clients resend the same images every turn); 0 = off
+      max_side: 1568             # longest side of the forwarded (and OCR'd) image; set the model's native size (Llama 3.2 Vision 1120, Gemma 3 896)
+      max_frames: 16             # animated images: frames inspected (more = 413); only the first frame is forwarded
+      reencode: jpeg             # jpeg (also destroys LSB payloads) | png (lossless)
+      jpeg_quality: 90
+      deadline_s: { image: 20, audio: 60, document: 30 }   # per item; slower = 503 media_inspection_timeout
   ollama:                        # request policy of Ollama's native routes (upstream.flavor ollama | auto); template, context and hardware options are always server-owned
     allow_raw: false             # true: accept raw: true on /api/generate (still inspected)
     max_keep_alive_s: 0          # longest client keep_alive in seconds (clamped); 0 = keep_alive is server-owned

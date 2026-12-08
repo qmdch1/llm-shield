@@ -441,6 +441,14 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
     w.extend(cfg.upstream.warnings());
     let ib = &cfg.inbound;
 
+    if !ib.media.allowed_url_hosts.is_empty() {
+        w.push(
+            "inbound.media.allowed_url_hosts is ignored: remote image URLs are always refused, \
+             because Shield cannot inspect what the model server would fetch; clients must send \
+             images inline (data:<type>;base64,...). Remove the setting"
+                .into(),
+        );
+    }
     if ib.client_system_role == SystemRolePolicy::Allow {
         w.push(
             "inbound.client_system_role is allow: client-supplied system/developer messages are \

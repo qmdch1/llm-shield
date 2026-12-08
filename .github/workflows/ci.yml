@@ -49,8 +49,15 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+  # The media inspection tests need the OCR models (pinned files, ~26 MB). They are cached
+  # per registry revision (crates/shield-media/src/models.rs pins URLs and SHA-256) and
+  # SHIELD_MEDIA_MODELS_REQUIRED=1 makes every model-dependent test FAIL instead of
+  # skipping when they are missing or do not verify.
   test:
     runs-on: ubuntu-latest
+    env:
+      SHIELD_MEDIA_MODELS: ${{ github.workspace }}/.cache/shield-media/models
+      SHIELD_MEDIA_MODELS_REQUIRED: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -59,7 +66,24 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test --workspace --locked
+      - name: Cache the media inspection models
+        id: models
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: .cache/shield-media/models
+          key: shield-media-models-${{ hashFiles('crates/shield-media/src/models.rs') }}
+      - name: Fetch the media inspection models (pinned URLs, SHA-256 verified)
+        if: steps.models.outputs.cache-hit != 'true'
+        run: cargo run --locked -p shield -- models fetch --dir "$SHIELD_MEDIA_MODELS"
+      - name: Tests (model-dependent tests fail, never skip)
+        run: |
+          set -o pipefail
+          cargo test --workspace --locked 2>&1 | tee test.log
+          # Belt and braces: a helper that skipped would have printed this.
+          if grep -q '^SKIPPED: no OCR models' test.log; then
+            echo "::error::media inspection tests were skipped (models missing)"
+            exit 1
+          fi
 
   # Release binaries are built with the MSRV toolchain (release.yml), so a
   # newer-std API that passes on stable must fail here, not at release time.

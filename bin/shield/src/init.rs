@@ -1036,6 +1036,17 @@ pub fn run(args: InitArgs) -> anyhow::Result<()> {
     // 7. next commands
     let cfg_s = plan.config_path.to_string_lossy().into_owned();
     let mut next = Vec::new();
+    // Media inspection models are not downloaded unless asked: say how.
+    if crate::preflight::media_problem(&cfg).is_some() {
+        let dir = cfg.media_models_dir();
+        next.push(format!("shield models fetch --dir {}", dir.display()));
+        notes.push(format!(
+            "media inspection needs its OCR models (about 26 MB, SHA-256 verified): run `shield \
+             models fetch --dir {}` before starting Shield (air-gapped: --from DIR); until then \
+             images, audio and files are refused (text works)",
+            dir.display()
+        ));
+    }
     if unit_path.is_some() {
         next.push("systemctl daemon-reload && systemctl enable --now shield".to_string());
     } else {

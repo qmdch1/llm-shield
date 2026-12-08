@@ -655,7 +655,9 @@ async fn eval_counts_settle_the_quota() {
     assert!(serde_json::from_str::<Value>(&text).unwrap()["error"].is_string());
 }
 
-/// Native images follow `inbound.media` like `image_url` parts.
+/// Native images follow `inbound.media` like `image_url` parts: without
+/// the inspection models they are refused (503, nothing forwarded); caps
+/// and the base64 check still answer first.
 #[tokio::test]
 async fn native_images_follow_the_media_policy() {
     use base64::Engine as _;
@@ -665,16 +667,14 @@ async fn native_images_follow_the_media_policy() {
     let body =
         json!({"model":"m","messages":[{"role":"user","content":"what is it?","images":[png]}]});
     let (status, text) = s.send("/api/chat", body.clone()).await;
-    assert_eq!(status, 200, "{text}");
-    assert_eq!(s.mock.last().2, body, "images forwarded untouched");
-    let ev = s
-        .events_where(|e| e.findings.iter().any(|f| f.rule_id == "unscanned_media"))
-        .await;
-    assert_eq!(ev[0].severity, shield_core::Severity::Info);
+    assert_eq!(status, 503, "{text}");
+    assert!(text.contains("media_inspection_unavailable"), "{text}");
+    assert!(text.contains("shield models fetch"), "{text}");
+    assert_eq!(s.mock.hits(), 0);
     let (status, text) = s
         .send(
             "/api/generate",
-            json!({"model":"m","prompt":"x","images":["aGVsbG8gd29ybGQh"]}),
+            json!({"model":"m","prompt":"x","images":["not base64!"]}),
         )
         .await;
     assert_eq!(status, 400, "{text}");

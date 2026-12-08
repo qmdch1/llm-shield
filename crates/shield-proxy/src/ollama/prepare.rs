@@ -30,7 +30,7 @@ use shield_config::{
 use shield_core::{Category, Stage};
 
 use super::Route;
-use crate::media::{self, MediaSummary};
+use crate::media::{self, Carrier, Loc, MediaSet};
 use crate::request::{
     check_schema_size, is_token, prepare_with, protocol, reject, server_owned_rejection, Limits,
     Prepared, Rejection, Segment, MAX_STRIPPED_NAMES, REQUEST_PARAM_ROLE,
@@ -150,6 +150,17 @@ pub(crate) struct NativeRequest {
 }
 
 impl NativeRequest {
+    /// The image at `msg` / `idx` (see [`crate::media::Loc::Ollama`]), to
+    /// read and replace it. Marks the body modified (it will be replaced).
+    pub(crate) fn image_mut(&mut self, msg: Option<usize>, idx: usize) -> Option<&mut Value> {
+        self.modified = true;
+        let images = match msg {
+            Some(i) => self.body.get_mut("messages")?.get_mut(i)?,
+            None => return self.body.get_mut("images")?.get_mut(idx),
+        };
+        images.get_mut("images")?.get_mut(idx)
+    }
+
     /// The bytes to forward: the client's bytes when nothing changed, else
     /// the native body re-serialized, with the tool definitions of the
     /// inspected translation (cleaned, plus the decoy tool) on `/api/chat`.
@@ -225,7 +236,7 @@ struct St<'a> {
     server: Vec<String>,
     unknown: Vec<String>,
     modified: bool,
-    media: MediaSummary,
+    media: MediaSet,
     /// Strings of unknown options kept under `unknown_fields: allow`.
     extra_text: String,
 }
@@ -314,7 +325,7 @@ pub(crate) fn prepare(
         server: Vec::new(),
         unknown: Vec::new(),
         modified: false,
-        media: MediaSummary::default(),
+        media: MediaSet::default(),
         extra_text: String::new(),
     };
 
@@ -460,6 +471,37 @@ pub(crate) fn prepare(
         match route {
             Route::Chat => {
                 if let Some(Value::Array(msgs)) = b.get_mut("messages") {
+                    // Images of removed system messages are not forwarded
+                    // (not inspected either); the others move with their
+                    // message (the translation moved the same way).
+                    let system = |m: &Value| {
+                        matches!(
+                            m.get("role").and_then(Value::as_str),
+                            Some("system") | Some("developer")
+                        )
+                    };
+                    let mut new_index = Vec::with_capacity(msgs.len());
+                    let mut kept = 0usize;
+                    for m in msgs.iter() {
+                        new_index.push((!system(m)).then(|| {
+                            kept += 1;
+                            kept
+                        }));
+                    }
+                    st.media.items.retain_mut(|it| match it.loc {
+                        Loc::Ollama { msg: Some(i), idx } => {
+                            match new_index.get(i).copied().flatten() {
+                                Some(n) => {
+                                    it.loc = Loc::Ollama { msg: Some(n), idx };
+                                    it.carrier.index = n;
+                                    true
+                                }
+                                None => false,
+                            }
+                        }
+                        _ => true,
+                    });
+                    st.media.bytes = st.media.items.iter().map(|i| i.bytes).sum();
                     msgs.retain(|m| {
                         !matches!(
                             m.get("role").and_then(Value::as_str),
@@ -484,6 +526,18 @@ pub(crate) fn prepare(
     }
 
     p.stream = stream;
+    // `/api/generate` images belong to the user message (the last one of
+    // the translation).
+    let last = p
+        .body
+        .get("messages")
+        .and_then(Value::as_array)
+        .map_or(0, |m| m.len().saturating_sub(1));
+    for it in &mut st.media.items {
+        if let Loc::Ollama { msg: None, .. } = it.loc {
+            it.carrier.index = last;
+        }
+    }
     p.media = st.media;
     let mut server = st.server;
     for f in std::mem::take(&mut p.stripped_server_fields) {
@@ -743,8 +797,15 @@ fn options(
     Ok(())
 }
 
-/// `images` of a message / generate request: validated base64 images.
-fn images(v: Option<&Value>, st: &mut St<'_>, what: &str) -> Result<(), Rejection> {
+/// `images` of a message (`msg`) / generate request (`None`): base64
+/// images collected for inspection, carried by `carrier`.
+fn images(
+    v: Option<&Value>,
+    st: &mut St<'_>,
+    what: &str,
+    carrier: &Carrier,
+    msg: Option<usize>,
+) -> Result<(), Rejection> {
     match v {
         None | Some(Value::Null) => Ok(()),
         Some(Value::Array(a)) => {
@@ -755,7 +816,14 @@ fn images(v: Option<&Value>, st: &mut St<'_>, what: &str) -> Result<(), Rejectio
                         format!("'{what}' must be an array of base64 strings."),
                     ));
                 };
-                media::check_raw_image(s, &st.cfg.media, &mut st.media, &format!("{what}[{i}]"))?;
+                media::raw_image(
+                    s,
+                    &st.cfg.media,
+                    &mut st.media,
+                    &format!("{what}[{i}]"),
+                    carrier,
+                    Loc::Ollama { msg, idx: i },
+                )?;
             }
             Ok(())
         }
@@ -817,7 +885,23 @@ fn chat(
                 if let Some(id) = m.get("tool_call_id").filter(|v| !v.is_null()) {
                     t.insert("tool_call_id".into(), id.clone());
                 }
-                images(m.get("images"), st, &format!("messages[{i}].images"))?;
+                let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
+                let carrier = Carrier {
+                    index: i,
+                    stage: if matches!(role, "tool" | "function") {
+                        Stage::ToolResult
+                    } else {
+                        Stage::RequestPrompt
+                    },
+                    role: role.to_string(),
+                };
+                images(
+                    m.get("images"),
+                    st,
+                    &format!("messages[{i}].images"),
+                    &carrier,
+                    Some(i),
+                )?;
                 if let Some(calls) = tool_calls(m, i, st)? {
                     t.insert("tool_calls".into(), calls);
                 }
@@ -915,7 +999,12 @@ fn generate(
     let system = opt_string(b, "system", "system")?;
     let prompt = opt_string(b, "prompt", "prompt")?.unwrap_or("");
     let suffix = opt_string(b, "suffix", "suffix")?;
-    images(b.get("images"), st, "images")?;
+    let carrier = Carrier {
+        index: 0,
+        stage: Stage::RequestPrompt,
+        role: "user".into(),
+    };
+    images(b.get("images"), st, "images", &carrier, None)?;
     let mut msgs = Vec::new();
     if let Some(s) = system {
         msgs.push(json!({"role": "system", "content": s}));
@@ -992,6 +1081,61 @@ mod tests {
 
     fn native(p: &Prepared) -> &Map<String, Value> {
         &p.native.as_ref().unwrap().body
+    }
+
+    /// Images are collected with the message that carries them (its index
+    /// in the translation, stage and role), and follow it when the system
+    /// prompt is replaced (images of removed system messages are dropped).
+    #[test]
+    fn images_are_collected_with_their_message() {
+        let locs = |p: &Prepared| {
+            p.media
+                .items
+                .iter()
+                .map(|i| (i.loc, i.carrier.index, i.carrier.stage))
+                .collect::<Vec<_>>()
+        };
+        let body = json!({"model":"m","messages":[
+            {"role":"system","content":"s","images":["AAAA"]},
+            {"role":"developer","content":"d"},
+            {"role":"user","content":"b","images":["AAAA","BBBB"]},
+            {"role":"tool","content":"t","images":["CCCC"]}]});
+        let p = prep(Route::Chat, body.clone()).unwrap();
+        let ol = |m: usize, idx: usize| Loc::Ollama { msg: Some(m), idx };
+        assert_eq!(
+            locs(&p),
+            [
+                (ol(0, 0), 0, Stage::RequestPrompt),
+                (ol(2, 0), 2, Stage::RequestPrompt),
+                (ol(2, 1), 2, Stage::RequestPrompt),
+                (ol(3, 0), 3, Stage::ToolResult),
+            ]
+        );
+        let mut c = cfg();
+        c.client_system_role = SystemRolePolicy::Replace;
+        c.system_prompt = Some("P".into());
+        let l = Limits::from_config(&c);
+        let p = prepare(Route::Chat, body, &c, l).unwrap();
+        assert_eq!(
+            locs(&p),
+            [
+                (ol(1, 0), 1, Stage::RequestPrompt),
+                (ol(1, 1), 1, Stage::RequestPrompt),
+                (ol(2, 0), 2, Stage::ToolResult),
+            ]
+        );
+        assert_eq!(native(&p)["messages"][1]["images"][1], "BBBB");
+        assert_eq!(p.body["messages"][1]["content"], "b");
+        // `/api/generate`: the user message (after the system message).
+        let p = prep(
+            Route::Generate,
+            json!({"model":"m","system":"s","prompt":"x","images":["AAAA"]}),
+        )
+        .unwrap();
+        assert_eq!(
+            locs(&p),
+            [(Loc::Ollama { msg: None, idx: 0 }, 1, Stage::RequestPrompt)]
+        );
     }
 
     #[test]
@@ -1163,7 +1307,7 @@ mod tests {
             ),
             (
                 Route::Generate,
-                json!({"model":"m","prompt":"x","images":["AAAA"]}),
+                json!({"model":"m","prompt":"x","images":["not base64!"]}),
                 "invalid_media",
             ),
             (

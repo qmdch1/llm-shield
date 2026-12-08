@@ -20,6 +20,7 @@ mod handler;
 pub mod integrity;
 pub mod jwt;
 mod media;
+mod media_inspect;
 #[allow(dead_code)]
 mod moderation;
 pub mod mtls;
@@ -51,6 +52,7 @@ mod toolguard;
 pub use auth::hash_key;
 pub use error::{ApiError, BLOCKED_MESSAGE, MODEL_UNAVAILABLE_MESSAGE, RESPONSE_BLOCKED_MESSAGE};
 pub use handler::{ConnInfo, HEALTH_PATH};
+pub use media_inspect::{inspect_config, MediaReady, FETCH_COMMAND, MEDIA_INSPECTION};
 pub use server::{
     announce_degraded, serve, supervise, OVER_CAP_BUDGET, OVER_CAP_RESPONDERS,
     OVER_CAP_RESPONDERS_PER_IP,

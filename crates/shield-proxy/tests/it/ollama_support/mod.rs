@@ -282,15 +282,36 @@ pub async fn start(
     serve_with(yaml, reg, mock).await
 }
 
+/// Like [`start`] with media inspection available (the shared inspector).
+/// `None` when the models are missing (test skipped).
+pub async fn start_media(
+    tweak: impl FnOnce(String) -> String,
+    reg: impl FnOnce(Registry) -> Registry,
+) -> Option<OllamaShield> {
+    let insp = crate::common::media_inspector()?;
+    let (up, mock) = start_ollama_mock().await;
+    let yaml = tweak(flavor_yaml(up, "ollama"));
+    Some(serve_with_state(yaml, reg, mock, move |s| s.with_media_inspector(insp)).await)
+}
+
 pub async fn serve_with(
     yaml: String,
     reg: impl FnOnce(Registry) -> Registry,
     mock: Arc<OllamaMock>,
 ) -> OllamaShield {
+    serve_with_state(yaml, reg, mock, |s| s).await
+}
+
+pub async fn serve_with_state(
+    yaml: String,
+    reg: impl FnOnce(Registry) -> Registry,
+    mock: Arc<OllamaMock>,
+    state_tweak: impl FnOnce(shield_proxy::AppState) -> shield_proxy::AppState,
+) -> OllamaShield {
     let config = Arc::new(Config::from_yaml_str_with(&yaml, |_| None).expect("test config"));
     let sink = MemorySink::new();
     let registry = reg(Registry::new()).with_sink(Arc::new(sink.clone()));
-    let state = shield_proxy::AppState::new(config, registry).unwrap();
+    let state = state_tweak(shield_proxy::AppState::new(config, registry).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = oneshot::channel::<()>();

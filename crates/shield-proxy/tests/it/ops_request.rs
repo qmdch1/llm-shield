@@ -618,11 +618,11 @@ async fn errors_say_what_is_supported_and_which_setting_applies() {
         .contains("duplicate key"));
 
     let s = start(|y| y, |r| r).await;
-    // Images / audio follow `inbound.media` (tests/media_input.rs); other
-    // part types are still refused, naming what is supported.
+    // Images / audio / files follow `inbound.media` (tests/media_input.rs);
+    // other part types are still refused, naming what is supported.
     let body = json!({"model":"m","messages":[{"role":"user","content":[
         {"type":"text","text":"what is this?"},
-        {"type":"file","file":{"file_id":"file-1"}}]}]});
+        {"type":"video_url","video_url":{"url":"https://x/v.mp4"}}]}]});
     let (status, v) = json_of(s.chat(body).await).await;
     assert_eq!(status, 400);
     let msg = v["error"]["message"].as_str().unwrap();

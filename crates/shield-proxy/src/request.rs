@@ -10,11 +10,14 @@
 //! and everything that a chat template or decoder may render is inspected
 //! like prompt text.
 //!
-//! Image and audio content parts (`image_url`, `input_audio`) follow
-//! `inbound.media` (see `crate::media`): they are validated and counted in
-//! [`Prepared`], never inspected as text. Ollama's native routes are
-//! translated into this representation by `crate::ollama` and carry their
-//! native body in [`Prepared`] for forwarding.
+//! Image, audio and file content parts (`image_url`, `input_audio`,
+//! `file`) follow `inbound.media` (see `crate::media`): they are validated
+//! and collected in [`Prepared`] with the message that carried them; the
+//! handler inspects them (`crate::media_inspect`), adds the text found in
+//! them to that message's segments and replaces them with what was
+//! inspected before forwarding. Ollama's native routes are translated into
+//! this representation by `crate::ollama` and carry their native body in
+//! [`Prepared`] for forwarding.
 
 use std::cell::{Cell, RefCell};
 use std::ops::Deref;
@@ -195,6 +198,8 @@ const IMAGE_PART_FIELDS: &[&str] = &["type", "image_url"];
 const IMAGE_URL_FIELDS: &[&str] = &["url", "detail"];
 const AUDIO_PART_FIELDS: &[&str] = &["type", "input_audio"];
 const INPUT_AUDIO_FIELDS: &[&str] = &["data", "format"];
+const FILE_PART_FIELDS: &[&str] = &["type", "file"];
+const FILE_FIELDS: &[&str] = &["file_data", "filename", "file_id"];
 const TOOL_CALL_FIELDS: &[&str] = &["id", "type", "function", "index"];
 const FUNCTION_CALL_FIELDS: &[&str] = &["name", "arguments"];
 const TOOL_FIELDS: &[&str] = &["type", "function"];
@@ -376,8 +381,8 @@ pub struct Prepared {
     pub modified: bool,
     /// Top-level keys absent from the client body and added by Shield.
     added: Vec<String>,
-    /// Image / audio items of the request (validated, not inspected).
-    pub(crate) media: crate::media::MediaSummary,
+    /// Media items of the request (validated, inspected by the handler).
+    pub(crate) media: crate::media::MediaSet,
     /// The native body of an Ollama route: `body` is then its translation
     /// (inspected, never forwarded) and this is what is forwarded.
     pub(crate) native: Option<crate::ollama::NativeRequest>,
@@ -518,7 +523,7 @@ struct Policy<'a> {
     /// Something was stripped (the body differs from the client's).
     any_stripped: Cell<bool>,
     /// Media items seen so far.
-    media_seen: RefCell<crate::media::MediaSummary>,
+    media_seen: RefCell<crate::media::MediaSet>,
 }
 
 impl Deref for Policy<'_> {
@@ -1372,7 +1377,12 @@ fn chat_segments(
             "tool" | "function" => Stage::ToolResult,
             _ => Stage::RequestPrompt,
         };
-        let mut text = message_text(m, &role, cfg, &mut ids)?;
+        let carrier = crate::media::Carrier {
+            index,
+            stage,
+            role: role.clone(),
+        };
+        let mut text = message_text(m, &carrier, cfg, &mut ids)?;
         if cfg.unknown_fields == UnknownFieldsPolicy::Allow {
             unknown_message_text(m, &mut text);
         }
@@ -1461,19 +1471,25 @@ fn chat_segments(
 }
 
 /// All client text of one message: content, name, tool calls, refusal,
-/// reasoning. Validates nested shapes; tool-call ids go to `ids`.
+/// reasoning. Validates nested shapes; tool-call ids go to `ids`; media
+/// parts are collected with `carrier` (this message).
 fn message_text(
     m: &mut Map<String, Value>,
-    role: &str,
+    carrier: &crate::media::Carrier,
     cfg: &Policy<'_>,
     ids: &mut String,
 ) -> Result<String, Rejection> {
+    let role = carrier.role.as_str();
     let mut text = String::new();
     match m.get_mut("content") {
         None | Some(Value::Null) => {}
         Some(Value::String(s)) => push_line(&mut text, s),
         Some(Value::Array(parts)) => {
-            for p in parts.iter_mut() {
+            for (j, p) in parts.iter_mut().enumerate() {
+                let loc = crate::media::Loc::Chat {
+                    msg: carrier.index,
+                    part: j,
+                };
                 let Value::Object(po) = p else {
                     return Err(crate::media::unsupported_part());
                 };
@@ -1485,12 +1501,15 @@ fn message_text(
                             _ => return Err(crate::media::unsupported_part()),
                         }
                     }
-                    Some("image_url") if cfg.media.enabled() => {
-                        if let Some(url) = image_part(po, cfg)? {
-                            push_line(&mut text, &url);
+                    Some("image_url") if cfg.media.enabled() => image_part(po, cfg, carrier, loc)?,
+                    Some("input_audio") if cfg.media.enabled() => {
+                        audio_part(po, cfg, carrier, loc)?
+                    }
+                    Some("file") if cfg.media.enabled() => {
+                        if let Some(name) = file_part(po, cfg, carrier, loc)? {
+                            push_line(&mut text, &name);
                         }
                     }
-                    Some("input_audio") if cfg.media.enabled() => audio_part(po, cfg)?,
                     _ => return Err(crate::media::unsupported_part()),
                 }
             }
@@ -1562,9 +1581,14 @@ fn message_text(
 }
 
 /// An `image_url` content part (`{"type": "image_url", "image_url": {"url",
-/// "detail"?}}`, or the older `"image_url": "<url>"`). Returns the URL text
-/// to inspect (remote URLs only; inline data is never text).
-fn image_part(po: &mut Map<String, Value>, cfg: &Policy<'_>) -> Result<Option<String>, Rejection> {
+/// "detail"?}}`, or the older `"image_url": "<url>"`): a base64 `data:`
+/// URI, collected for inspection (remote URLs are refused).
+fn image_part(
+    po: &mut Map<String, Value>,
+    cfg: &Policy<'_>,
+    carrier: &crate::media::Carrier,
+    loc: crate::media::Loc,
+) -> Result<(), Rejection> {
     enforce_keys(po, IMAGE_PART_FIELDS, "content part", cfg)?;
     let bad = || protocol("invalid_content", "'image_url' must be {\"url\": ...}.");
     let mut media = cfg.media_seen.borrow_mut();
@@ -1587,12 +1611,17 @@ fn image_part(po: &mut Map<String, Value>, cfg: &Policy<'_>) -> Result<Option<St
         }
         _ => return Err(bad()),
     };
-    Ok(crate::media::check_image_url(url, &cfg.media, &mut media)?.map(str::to_string))
+    crate::media::image_url(url, &cfg.media, &mut media, carrier, loc)
 }
 
 /// An `input_audio` content part (`{"type": "input_audio", "input_audio":
-/// {"data": base64, "format": "wav" | "mp3"}}`).
-fn audio_part(po: &mut Map<String, Value>, cfg: &Policy<'_>) -> Result<(), Rejection> {
+/// {"data": base64, "format": "wav" | "mp3" | ...}}`).
+fn audio_part(
+    po: &mut Map<String, Value>,
+    cfg: &Policy<'_>,
+    carrier: &crate::media::Carrier,
+    loc: crate::media::Loc,
+) -> Result<(), Rejection> {
     enforce_keys(po, AUDIO_PART_FIELDS, "content part", cfg)?;
     let Some(Value::Object(o)) = po.get_mut("input_audio") else {
         return Err(protocol(
@@ -1604,7 +1633,38 @@ fn audio_part(po: &mut Map<String, Value>, cfg: &Policy<'_>) -> Result<(), Rejec
     let data = req_str(o, "data", "invalid_content", "input_audio.data")?;
     let format = req_str(o, "format", "invalid_content", "input_audio.format")?;
     let mut media = cfg.media_seen.borrow_mut();
-    crate::media::check_input_audio(data, format, &cfg.media, &mut media)
+    crate::media::input_audio(data, format, &cfg.media, &mut media, carrier, loc)
+}
+
+/// A `file` content part (`{"type": "file", "file": {"file_data":
+/// "data:<type>;base64,...", "filename"?}}`). `file_id` references are
+/// refused (they cannot be inspected). Returns the file name (text the
+/// model may see, inspected with the message).
+fn file_part(
+    po: &mut Map<String, Value>,
+    cfg: &Policy<'_>,
+    carrier: &crate::media::Carrier,
+    loc: crate::media::Loc,
+) -> Result<Option<String>, Rejection> {
+    enforce_keys(po, FILE_PART_FIELDS, "content part", cfg)?;
+    let Some(Value::Object(o)) = po.get_mut("file") else {
+        return Err(protocol(
+            "invalid_content",
+            "'file' must be {\"file_data\": \"data:<type>;base64,...\", \"filename\": ...}.",
+        ));
+    };
+    enforce_keys(o, FILE_FIELDS, "file", cfg)?;
+    if o.get("file_id").is_some_and(|v| !v.is_null()) {
+        return Err(crate::media::file_reference_refused("File id"));
+    }
+    let name = opt_str(o, "filename", "invalid_content", "file.filename")?;
+    if name.is_some_and(|n| n.chars().count() > MAX_NAME_LEN) {
+        return Err(protocol("invalid_content", "'file.filename' is too long."));
+    }
+    let data = req_str(o, "file_data", "invalid_content", "file.file_data")?;
+    let mut media = cfg.media_seen.borrow_mut();
+    crate::media::file_data(data, name, &cfg.media, &mut media, carrier, loc)?;
+    Ok(name.map(str::to_string))
 }
 
 /// `unknown_fields: allow`: appends every key and string value of a
@@ -1627,6 +1687,7 @@ fn unknown_message_text(m: &Map<String, Value>, out: &mut String) {
             let allowed = match p.get("type").and_then(Value::as_str) {
                 Some("image_url") => IMAGE_PART_FIELDS,
                 Some("input_audio") => AUDIO_PART_FIELDS,
+                Some("file") => FILE_PART_FIELDS,
                 _ => CONTENT_PART_FIELDS,
             };
             extra(p, allowed, out);
@@ -1635,6 +1696,9 @@ fn unknown_message_text(m: &Map<String, Value>, out: &mut String) {
             }
             if let Some(Value::Object(o)) = p.get("input_audio") {
                 extra(o, INPUT_AUDIO_FIELDS, out);
+            }
+            if let Some(Value::Object(o)) = p.get("file") {
+                extra(o, FILE_FIELDS, out);
             }
         }
     }
@@ -3239,10 +3303,15 @@ mod ops_defaults {
         c.max_messages = 0;
         let e = prepare(Endpoint::ChatCompletions, chat(json!({})), &c).unwrap_err();
         assert!(e.message.contains("inbound.max_messages"), "{}", e.message);
-        // Image parts follow `inbound.media` now (crate::media); file
-        // parts are still refused with the message naming what works.
+        // Media parts follow `inbound.media` (crate::media): collected for
+        // inspection; file ids cannot be inspected; unknown part types are
+        // refused naming what works.
         let e = err(json!({"model":"m","messages":[{"role":"user","content":[
             {"type":"file","file":{"file_id":"f"}}]}]}));
+        assert_eq!(e.rule_id, "media_file_reference");
+        assert!(e.message.contains("file_data"), "{}", e.message);
+        let e = err(json!({"model":"m","messages":[{"role":"user","content":[
+            {"type":"video_url","video_url":{"url":"x"}}]}]}));
         assert_eq!(e.rule_id, "unsupported_content_part");
         assert!(
             e.message.contains("image_url") && e.message.contains("text"),
@@ -3250,9 +3319,49 @@ mod ops_defaults {
             e.message
         );
         let e = err(json!({"model":"m","messages":[{"role":"user","content":[
-            {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]}));
+            {"type":"image_url","image_url":{"url":"data:image/png;base64,A"}}]}]}));
         assert_eq!(e.rule_id, "invalid_media");
-        assert!(e.message.contains("image/png"), "{}", e.message);
+        let p = ok(json!({"model":"m","messages":[
+            {"role":"system","content":"s"},
+            {"role":"user","content":[
+                {"type":"text","text":"look"},
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},
+                {"type":"file","file":{"file_data":"data:application/pdf;base64,AAAA","filename":"r.pdf"}}]},
+            {"role":"tool","tool_call_id":"c1","content":[
+                {"type":"input_audio","input_audio":{"data":"AAAA","format":"wav"}}]}]}));
+        let kinds: Vec<_> = p
+            .media
+            .items
+            .iter()
+            .map(|i| (i.kind, i.loc, i.carrier.index, i.carrier.stage))
+            .collect();
+        use crate::media::Loc;
+        use shield_media::MediaKind;
+        assert_eq!(
+            kinds,
+            [
+                (
+                    MediaKind::Image,
+                    Loc::Chat { msg: 1, part: 1 },
+                    1,
+                    Stage::RequestPrompt
+                ),
+                (
+                    MediaKind::Document,
+                    Loc::Chat { msg: 1, part: 2 },
+                    1,
+                    Stage::RequestPrompt
+                ),
+                (
+                    MediaKind::Audio,
+                    Loc::Chat { msg: 2, part: 0 },
+                    2,
+                    Stage::ToolResult
+                ),
+            ]
+        );
+        // The file name is message text.
+        assert!(p.segments.iter().any(|s| s.text.contains("r.pdf")));
     }
 
     #[test]
