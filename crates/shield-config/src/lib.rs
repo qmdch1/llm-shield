@@ -12,7 +12,7 @@ mod stream;
 mod tools;
 mod validate;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub use duration::{parse_duration, DurationSpec, EscalationStep};
 pub use egress::*;
@@ -81,6 +81,28 @@ impl Config {
         validate::disabled_components(self)
     }
 
+    /// Directory of the media inspection models:
+    /// `inbound.media.inspect.models_dir`, else `$SHIELD_MODELS_DIR`
+    /// ([`MODELS_DIR_ENV`]), else `models/` next to a file-backed SQLite
+    /// history database, else `/var/lib/shield/models`.
+    pub fn media_models_dir(&self) -> PathBuf {
+        self.media_models_dir_with(std::env::var_os(MODELS_DIR_ENV).map(PathBuf::from))
+    }
+
+    /// [`Config::media_models_dir`] with the environment value given.
+    pub fn media_models_dir_with(&self, env: Option<PathBuf>) -> PathBuf {
+        if let Some(d) = &self.inbound.media.inspect.models_dir {
+            return d.clone();
+        }
+        if let Some(d) = env.filter(|d| !d.as_os_str().is_empty()) {
+            return d;
+        }
+        match history_data_dir(&self.history) {
+            Some(d) => d.join("models"),
+            None => PathBuf::from("/var/lib/shield/models"),
+        }
+    }
+
     /// Hashes plaintext keys and validates. Called by the loaders.
     pub fn finalize(&mut self) -> Result<(), ConfigError> {
         for key in &mut self.auth.keys {
@@ -93,6 +115,27 @@ impl Config {
             Err(ConfigError::Invalid(errors))
         }
     }
+}
+
+/// Directory of a file-backed SQLite history database (`sqlite:///abs/h.db`,
+/// `sqlite://rel/h.db`, `sqlite:h.db`); `None` for in-memory databases and
+/// other drivers.
+fn history_data_dir(h: &HistoryConfig) -> Option<PathBuf> {
+    if h.driver != HistoryDriver::Sqlite {
+        return None;
+    }
+    let rest = h
+        .url
+        .strip_prefix("sqlite://")
+        .or_else(|| h.url.strip_prefix("sqlite:"))?;
+    let path = rest.split('?').next()?;
+    if path.is_empty() || path.contains(":memory:") || path.starts_with("file::memory") {
+        return None;
+    }
+    Some(match Path::new(path).parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => PathBuf::from("."),
+    })
 }
 
 #[cfg(test)]

@@ -498,3 +498,94 @@ fn kernel_drop_ipset_names_are_validated() {
     let w = cfg("{ enabled: true, after_level: 1 }").unwrap().warnings();
     assert!(w.iter().any(|w| w.contains("after_level")), "{w:?}");
 }
+
+#[test]
+fn media_inspection_settings_defaults_and_validation() {
+    let base =
+        "upstream: { url: 'http://127.0.0.1:1' }\nauth: { keys: [ { id: a, key: secret } ] }\n";
+    let load = |extra: &str| Config::from_yaml_str_with(&format!("{base}{extra}"), |_| None);
+    let cfg = load("").unwrap();
+    let m = &cfg.inbound.media;
+    assert!(m.enabled());
+    assert_eq!(m.max_items, 16);
+    let i = &m.inspect;
+    assert_eq!(
+        i.languages,
+        [MediaOcrLanguage::Korean, MediaOcrLanguage::English]
+    );
+    assert_eq!((i.max_side, i.max_frames, i.jpeg_quality), (1568, 16, 90));
+    assert_eq!(i.reencode, MediaReencode::Jpeg);
+    assert_eq!(i.cache_mb, 256);
+    assert_eq!(i.queue_wait_ms, 5000);
+    assert_eq!(
+        (
+            i.deadline_s.image,
+            i.deadline_s.audio,
+            i.deadline_s.document
+        ),
+        (20, 60, 30)
+    );
+    assert!((1..=4).contains(&i.effective_concurrency()));
+    assert!(cfg
+        .warnings()
+        .iter()
+        .all(|w| !w.contains("allowed_url_hosts")));
+
+    let cfg = load(
+        "inbound: { media: { inspect: { concurrency: 3, reencode: png, languages: [english], \
+         deadline_s: { image: 5 }, models_dir: /opt/m } } }\n",
+    )
+    .unwrap();
+    let i = &cfg.inbound.media.inspect;
+    assert_eq!(i.effective_concurrency(), 3);
+    assert_eq!(i.reencode, MediaReencode::Png);
+    assert_eq!(i.deadline_s.image, 5);
+    assert_eq!(i.deadline_s.audio, 60);
+    assert_eq!(cfg.media_models_dir(), std::path::PathBuf::from("/opt/m"));
+
+    for bad in [
+        "{ allow_uninspected: [image] }",
+        "{ inspect: { max_side: 10 } }",
+        "{ inspect: { jpeg_quality: 20 } }",
+        "{ inspect: { languages: [] } }",
+        "{ inspect: { deadline_s: { audio: 0 } } }",
+        "{ inspect: { concurrency: 1000 } }",
+        "{ inspect: { nope: 1 } }",
+    ] {
+        let e = load(&format!("inbound: {{ media: {bad} }}\n"))
+            .expect_err(bad)
+            .to_string();
+        if bad.contains("allow_uninspected") {
+            assert!(e.contains("always inspected"), "{e}");
+        }
+    }
+    // Remote URL hosts are accepted for compatibility, ignored with a warning.
+    let cfg = load("inbound: { media: { allowed_url_hosts: [img.example.com] } }\n").unwrap();
+    assert!(
+        cfg.warnings()
+            .iter()
+            .any(|w| w.contains("allowed_url_hosts is ignored")),
+        "{:?}",
+        cfg.warnings()
+    );
+}
+
+#[test]
+fn media_models_dir_follows_config_env_and_history() {
+    let base =
+        "upstream: { url: 'http://127.0.0.1:1' }\nauth: { keys: [ { id: a, key: secret } ] }\n";
+    let load =
+        |extra: &str| Config::from_yaml_str_with(&format!("{base}{extra}"), |_| None).unwrap();
+    let p = std::path::PathBuf::from;
+    let cfg = load("history: { url: 'sqlite:///var/lib/x/history.db' }\n");
+    assert_eq!(cfg.media_models_dir_with(None), p("/var/lib/x/models"));
+    assert_eq!(cfg.media_models_dir_with(Some(p("/env/m"))), p("/env/m"));
+    let cfg = load("history: { url: 'sqlite::memory:' }\n");
+    assert_eq!(cfg.media_models_dir_with(None), p("/var/lib/shield/models"));
+    let cfg = load("history: { url: 'sqlite://h.db' }\n");
+    assert_eq!(cfg.media_models_dir_with(None), p("./models"));
+    let cfg = load(
+        "history: { url: 'sqlite:///var/lib/x/history.db' }\ninbound: { media: { inspect: { models_dir: /m } } }\n",
+    );
+    assert_eq!(cfg.media_models_dir_with(Some(p("/env/m"))), p("/m"));
+}
