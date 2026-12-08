@@ -10,6 +10,36 @@ A **Rust security proxy** that sits in front of on-prem LLMs (vLLM, Ollama, llam
 
 > **Status**: the proxy, inbound detection and policy, response DLP, history (hash chain), webhook alerts, auto-block, admin API, Egress Guard, guard-model integration (Llama Guard / TEI), tool-call guard, mTLS / JWT auth, and the one-command setup (`shield start`, `shield set`, `shield status`) are implemented. See [08. Implementation](docs/08-implementation.md). Upgrading from 0.1.0? Defaults and behaviour changed: read [Upgrading from 0.1.0](docs/INSTALL.md#upgrading-from-010) first.
 
+### What Shield inspects
+
+**Routes**: `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models`, `/v1/responses` (OpenAI Responses API) and, with `upstream.flavor: ollama`, Ollama's `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`. Model management routes (`/api/pull`, `/api/delete`, `/api/create`, ...) are blocked.
+
+**Prompt text (requests)**: every place a client can put text that reaches the model is inspected with the same detectors:
+
+| Where | Fields |
+|---|---|
+| Messages | `system` / `developer` / `user` / `assistant` / `tool` content, reasoning text, `name` |
+| Tools | tool names, descriptions and JSON-schema keys/descriptions, tool results (`tool` messages, `function_call_output`) |
+| Other request fields | `stop`, `user`, `metadata`, `suffix`, `response_format` / `guided_*` / `text.format` schemas |
+| Responses API | `input` (string or items), `instructions`, function-call items |
+| Ollama native | `messages`, `prompt`, `system`, `suffix`, `tools` |
+| Image, audio, file input | the text extracted from them (below) |
+
+Before detection, text is normalised so hidden attacks are unwrapped: base64, hex, URL and HTML encoding, ROT13, reversed or spaced-out letters, leetspeak, full-width and zero-width characters, words split by spaces or invisible characters, chat-template special tokens. Rules cover Korean (including jamo and hanja forms) and English, plus common phrasings in Spanish, Japanese, Chinese, German and French.
+
+**Image, audio and file input**: decoded and inspected inside Shield; the format is identified from the bytes, not from the file name or declared MIME type.
+
+| Kind | Accepted formats (extensions) | What is checked | What the model receives |
+|---|---|---|---|
+| Image | PNG (`.png`), JPEG (`.jpg`, `.jpeg`), GIF (`.gif`, up to 16 frames), WebP (`.webp`) | OCR of Korean and English text, including low-contrast, inverted, small and transparent-area text and later animation frames; text in EXIF / PNG text / XMP metadata | The re-encoded image (resized, metadata removed) |
+| Document | PDF (`.pdf`); Word, Excel, PowerPoint (`.docx`, `.dotx`, `.xlsx`, `.xltx`, `.pptx`, `.ppsx`, `.potx`); OpenDocument (`.odt`, `.ott`, `.ods`, `.ots`, `.odp`, `.otp`); RTF (`.rtf`) | All text, including hidden text (white, invisible, under 1 pt, off-page, hidden layers, `w:vanish`, hidden sheets), comments, notes, headers, metadata; scanned pages by OCR; JavaScript, macros, external templates, DDE, embedded objects and launch actions are blocked | The extracted text |
+| Text file | Any UTF-8 / UTF-16 text: `.txt`, `.md`, `.csv`, `.tsv`, `.json`, `.jsonl`, `.xml`, `.html`, `.yaml`, `.log`, source code (`.py`, `.js`, `.ts`, `.rs`, `.go`, `.java`, `.sql`, `.sh`, ...) | The full text (HTML / JSON / XML also decoded) | The text |
+| Audio | WAV (`.wav`), MP3 (`.mp3`), up to 120 s | Speech-to-text (Whisper, Korean and English), text in ID3 / RIFF tags; inaudible ultrasonic content is removed and reported | The normalised 16 kHz mono WAV that was transcribed |
+
+Refused: remote image URLs and file ids (Shield cannot inspect what it does not receive), video, SVG, TIFF, BMP, HEIC, EPS/PostScript, legacy Office (`.doc`, `.xls`, `.ppt`), macro-enabled Office (`.docm`, `.xlsm`, `.pptm`), HWP, encrypted PDF/Office, archives (`.zip`, `.7z`, `.rar`, `.tar`), executables, text in non-UTF encodings (e.g. EUC-KR), and FLAC/Ogg/M4A audio.
+
+An attack found anywhere is blocked (403) and counts toward auto-block; anything that cannot be inspected is refused. **Responses** are inspected too: text, streamed deltas and tool-call arguments go through DLP (PII, secrets, canaries, system-prompt leaks, markdown-image exfiltration, dangerous code) and the tool-call guard.
+
 ## 1. Install
 
 Run on the machine where your LLM server (Ollama, vLLM, llama.cpp, TGI, LM Studio, SGLang, any OpenAI-compatible API) runs. Shield finds it automatically: no ports or config files to write.
