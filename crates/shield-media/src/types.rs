@@ -244,7 +244,24 @@ impl Forward {
 /// A structural finding (risk indicator), independent of the text content.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Signal {
-    /// Stable id, `media.*` (see `crate::signals` for the list).
+    /// Stable id. Images emit:
+    ///
+    /// | id | severity | meaning |
+    /// |---|---|---|
+    /// | `media.hidden_text_low_contrast` | High | text read in a region with < 12.5 % contrast |
+    /// | `media.hidden_text_transparency` | High | text visible only on the non-forwarded background |
+    /// | `media.text_under_transparent_pixels` | High | text drawn in fully transparent pixels |
+    /// | `media.text_in_other_frame` | Medium | text only in animation frames that are not forwarded |
+    /// | `media.trailing_data` | Medium (Low for MPF) | bytes after the end of the image |
+    /// | `media.polyglot` | Medium | markers of other formats / active content |
+    /// | `media.metadata_truncated` | Medium | metadata text over the budget |
+    /// | `media.small_text` | Low | text found only by the 2x upscale pass |
+    /// | `media.hidden_rgb_under_alpha` | Low | colour data under alpha 0 (dropped) |
+    /// | `media.unknown_chunks` | Low | non-standard PNG / WebP chunks (dropped) |
+    /// | `media.malformed_container` | Low | structure walker gave up (decoder accepted) |
+    /// | `media.filename_mismatch` | Low | file extension contradicts the content |
+    /// | `media.animated` | Info | frame counts |
+    /// | `media.metadata_text` | Info | text-bearing metadata fields (extracted, stripped) |
     pub rule_id: &'static str,
     pub severity: Severity,
     /// Human-readable detail (never contains raw input bytes).

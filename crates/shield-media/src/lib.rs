@@ -76,6 +76,12 @@ pub struct MediaInspector {
     document: DocumentEngine,
 }
 
+// Shared across request tasks behind an `Arc` (compile-time check).
+const _: () = {
+    const fn send_sync<T: Send + Sync>() {}
+    send_sync::<MediaInspector>();
+};
+
 impl std::fmt::Debug for MediaInspector {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MediaInspector")

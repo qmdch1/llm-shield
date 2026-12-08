@@ -121,21 +121,14 @@ pub(crate) fn ocr_frame(
         let td = Instant::now();
         let mut boxes = engine.detect(&img, deadline)?;
         let det_time = td.elapsed();
-        if boxes.len() > cfg.max_lines_per_pass {
-            return Err(MediaError::too_large(
-                "text_lines",
-                cfg.max_lines_per_pass as u64,
-                boxes.len() as u64,
-            ));
-        }
         boxes.sort_by(|a, b| {
             let (ay, by) = (a.quad[0][1], b.quad[0][1]);
             ay.total_cmp(&by)
                 .then(a.quad[0][0].total_cmp(&b.quad[0][0]))
         });
-        let tr = Instant::now();
-        let (mut recognized, mut kept) = (0usize, 0usize);
         let n_boxes = boxes.len();
+        // Boxes that need the recogniser.
+        let mut todo = Vec::new();
         for b in boxes {
             let bbox = b.scaled(1.0 / scale).aabb(w, h);
             // Enhanced images turn gradients and texture into small
@@ -147,6 +140,20 @@ pub(crate) fn ocr_frame(
             if already_read(&read_boxes, pass, bbox, &base, &img, &b, scale) {
                 continue;
             }
+            todo.push((b, bbox));
+        }
+        // Bounds the recogniser work of one pass (fail-closed: more text
+        // than that cannot be read within any sensible budget).
+        if todo.len() > cfg.max_lines_per_pass {
+            return Err(MediaError::too_large(
+                "text_lines",
+                cfg.max_lines_per_pass as u64,
+                todo.len() as u64,
+            ));
+        }
+        let tr = Instant::now();
+        let (mut recognized, mut kept) = (0usize, 0usize);
+        for (b, bbox) in todo {
             recognized += 1;
             let r = engine.recognize(&img, &b, deadline)?;
             read_boxes.push((bbox, r.confidence));

@@ -292,7 +292,8 @@ pub struct OcrConfig {
     /// Lines recognised with a lower mean character confidence are
     /// dropped. Default 0.5.
     pub min_confidence: f32,
-    /// Most text lines recognised per pass; more is refused
+    /// Most text boxes sent to the recogniser in one pass (boxes already
+    /// read in an earlier pass do not count); more is refused
     /// ([`MediaError::TooLarge`](crate::MediaError::TooLarge) `text_lines`).
     /// Default 600.
     pub max_lines_per_pass: usize,

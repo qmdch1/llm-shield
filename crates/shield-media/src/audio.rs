@@ -9,11 +9,11 @@
 //! * [`AudioConfig`]: add the settings (max duration, sample-rate limits,
 //!   STT model size, languages, ...). It is reachable as
 //!   [`InspectConfig::audio`](crate::InspectConfig::audio).
-//! * [`AudioEngine::new`]: load the speech-to-text models once (add the
+//! * `AudioEngine::new`: load the speech-to-text models once (add the
 //!   files to [`crate::models::REGISTRY`] with pinned URLs and SHA-256 and
 //!   load them through [`crate::models`]), returning
 //!   [`MediaError::ModelsMissing`] when absent.
-//! * [`AudioEngine::inspect`]: sniff (WAV/MP3/... by magic bytes, see
+//! * `AudioEngine::inspect`: sniff (WAV/MP3/... by magic bytes, see
 //!   [`crate::sniff`]), decode with limits, check the [`Deadline`] inside
 //!   loops, transcribe, and return
 //!   [`Inspected`] with `extracted_text` = transcript chunks

@@ -9,7 +9,7 @@
 //! * [`DocumentConfig`]: add the settings (max pages, max decompressed
 //!   size, allowed formats, ...). Reachable as
 //!   [`InspectConfig::document`](crate::InspectConfig::document).
-//! * [`DocumentEngine::inspect`] receives the [`MediaInspector`]: images
+//! * `DocumentEngine::inspect` receives the [`MediaInspector`]: images
 //!   embedded in a document go through the full image pipeline with
 //!   [`MediaInspector::inspect_embedded_image`] (pass the page number; the
 //!   OCR text chunks are tagged with it). Text layers / XML parts become
