@@ -14,6 +14,7 @@ members = [
     "crates/shield-egress",
     "crates/shield-guard",
     "crates/shield-bench",
+    "crates/shield-media",
     "bin/shield",
 ]
 
@@ -38,6 +39,7 @@ shield-block = { path = "crates/shield-block" }
 shield-admin = { path = "crates/shield-admin" }
 shield-egress = { path = "crates/shield-egress" }
 shield-guard = { path = "crates/shield-guard" }
+shield-media = { path = "crates/shield-media" }
 
 # async / runtime
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
@@ -82,6 +84,14 @@ ipnet = { version = "2.9", features = ["serde"] }
 thiserror = "2"
 anyhow = "1"
 
+# media inspection (shield-media). Pure Rust decoders only: no default
+# features, so no TIFF/BMP/ICO/AVIF/EXR/... decoders are even compiled in.
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# Pure Rust ONNX inference for the OCR models. `transformers` (default) is
+# not needed for PaddleOCR graphs.
+tract-onnx = { version = "0.23.11", default-features = false }
+miniz_oxide = "0.9"
+
 # cli / observability
 clap = { version = "4.5", features = ["derive"] }
 tracing = "0.1"
@@ -97,6 +107,30 @@ debug = "line-tables-only"
 # No debug info for third-party dependencies (workspace crates keep the
 # line tables above).
 debug = false
+
+# OCR inference (shield-media) is unusably slow without optimisation: a
+# single text-detector run takes seconds at opt-level 0. Optimise the
+# numeric dependencies in dev/test builds too (compiled once, cached).
+[profile.dev.package.tract-linalg]
+opt-level = 3
+
+[profile.dev.package.tract-core]
+opt-level = 3
+
+[profile.dev.package.tract-data]
+opt-level = 3
+
+[profile.dev.package.ndarray]
+opt-level = 3
+
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+
+[profile.dev.package.png]
+opt-level = 3
+
+[profile.dev.package.fdeflate]
+opt-level = 3
 
 [profile.release]
 opt-level = 3

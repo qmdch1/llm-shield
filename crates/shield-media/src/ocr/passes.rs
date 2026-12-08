@@ -1,0 +1,424 @@
+//! OCR passes over one frame and the merge of their results.
+
+use std::time::{Duration, Instant};
+
+use super::{OcrEngine, OcrImage};
+use crate::config::{Background, OcrConfig};
+use crate::deadline::Deadline;
+use crate::image::{enhance, FrameView};
+use crate::text;
+use crate::{MediaError, OcrPass, PassStat, Severity, Signal, TextChunk, TextSource};
+
+/// Luminance spread (p90 - p10) below which a region counts as invisible
+/// to a human at normal viewing (12.5 % contrast; near white that is a
+/// contrast ratio of about 1.3:1, far below any legibility guideline).
+/// JPEG ringing adds a few levels, hence the margin.
+const LOW_CONTRAST: u8 = 32;
+/// Local contrast box radius (pixels).
+const LCN_RADIUS: u32 = 12;
+
+/// A merged OCR line.
+#[derive(Debug, Clone)]
+pub(crate) struct Line {
+    pub frame: u32,
+    /// Pass of the reading kept (highest confidence).
+    pub pass: OcrPass,
+    /// Earliest pass that found the line.
+    pub first_pass: OcrPass,
+    /// Some reading came from the base pass (the text is plainly visible).
+    pub in_base: bool,
+    pub background: Background,
+    pub bbox: [u32; 4],
+    pub text: String,
+    pub confidence: f32,
+    norm: Vec<char>,
+}
+
+/// Passes for a frame, in order.
+fn passes_for(f: &FrameView<'_>, cfg: &OcrConfig) -> Vec<OcrPass> {
+    let p = &cfg.passes;
+    let mut v = vec![OcrPass::Base];
+    let all = f.index == 0 || cfg.all_passes_on_every_frame;
+    if p.local_contrast {
+        v.push(OcrPass::LocalContrast);
+    }
+    if !all {
+        return v;
+    }
+    if p.contrast {
+        v.push(OcrPass::Contrast);
+    }
+    if p.inverted {
+        v.push(OcrPass::Inverted);
+    }
+    let up = 4 * u64::from(f.width) * u64::from(f.height);
+    if p.small_text && up <= cfg.small_text_max_pixels {
+        v.push(OcrPass::SmallText);
+    }
+    if p.alt_background && f.alt.is_some() {
+        v.push(OcrPass::AltBackground);
+    }
+    if p.alpha_ignored && f.raw.is_some() {
+        v.push(OcrPass::AlphaIgnored);
+    }
+    v
+}
+
+/// Runs every pass on `f` and merges the lines (duplicates across passes
+/// are folded into one line).
+pub(crate) fn ocr_frame(
+    engine: &OcrEngine,
+    f: &FrameView<'_>,
+    cfg: &OcrConfig,
+    deadline: Deadline,
+    stats: &mut Vec<PassStat>,
+) -> Result<Vec<Line>, MediaError> {
+    let (w, h) = (f.width, f.height);
+    let mut lines: Vec<Line> = Vec::new();
+    // Every box recognised so far (any pass) with its confidence: the
+    // skip rule needs positions, and `lines` folds repeated text at
+    // different positions into one line.
+    let mut read_boxes: Vec<([u32; 4], f32)> = Vec::new();
+    let mut equalized: Option<Vec<u8>> = None;
+    for pass in passes_for(f, cfg) {
+        deadline.check("ocr")?;
+        let t0 = Instant::now();
+        let buf: Vec<u8>;
+        let (img, scale) = match pass {
+            OcrPass::Base => (OcrImage::rgb(f.rgb, w, h), 1.0),
+            OcrPass::Contrast => {
+                let e = equalized.get_or_insert_with(|| enhance::equalize(f.rgb));
+                (OcrImage::gray(e, w, h), 1.0)
+            }
+            OcrPass::Inverted => {
+                let e = equalized.get_or_insert_with(|| enhance::equalize(f.rgb));
+                buf = enhance::invert(e);
+                (OcrImage::gray(&buf, w, h), 1.0)
+            }
+            OcrPass::LocalContrast => {
+                buf = enhance::local_contrast(f.rgb, w, h, LCN_RADIUS, deadline)?;
+                (OcrImage::gray(&buf, w, h), 1.0)
+            }
+            OcrPass::SmallText => {
+                buf = enhance::upscale2x(f.rgb, w, h);
+                (OcrImage::rgb(&buf, w * 2, h * 2), 2.0)
+            }
+            OcrPass::AltBackground => match f.alt {
+                Some(a) => (OcrImage::rgb(a, w, h), 1.0),
+                None => continue,
+            },
+            OcrPass::AlphaIgnored => match f.raw {
+                Some(r) => (OcrImage::rgb(r, w, h), 1.0),
+                None => continue,
+            },
+        };
+        let background = if pass == OcrPass::AltBackground {
+            f.background.other()
+        } else {
+            f.background
+        };
+        let base = OcrImage::rgb(f.rgb, w, h);
+        let td = Instant::now();
+        let mut boxes = engine.detect(&img, deadline)?;
+        let det_time = td.elapsed();
+        boxes.sort_by(|a, b| {
+            let (ay, by) = (a.quad[0][1], b.quad[0][1]);
+            ay.total_cmp(&by)
+                .then(a.quad[0][0].total_cmp(&b.quad[0][0]))
+        });
+        let n_boxes = boxes.len();
+        // Boxes that need the recogniser.
+        let mut todo = Vec::new();
+        for b in boxes {
+            let bbox = b.scaled(1.0 / scale).aabb(w, h);
+            // Enhanced images turn gradients and texture into small
+            // blobs; a hidden instruction is a line of text, so small
+            // squarish boxes are not worth a recogniser run there.
+            if pass != OcrPass::Base && bbox[2] * 2 < bbox[3] * 3 && bbox[2] * bbox[3] < 400 {
+                continue;
+            }
+            if already_read(&read_boxes, pass, bbox, &base, &img, &b, scale) {
+                continue;
+            }
+            todo.push((b, bbox));
+        }
+        // Bounds the recogniser work of one pass (fail-closed: more text
+        // than that cannot be read within any sensible budget).
+        if todo.len() > cfg.max_lines_per_pass {
+            return Err(MediaError::too_large(
+                "text_lines",
+                cfg.max_lines_per_pass as u64,
+                todo.len() as u64,
+            ));
+        }
+        let tr = Instant::now();
+        let (mut recognized, mut kept) = (0usize, 0usize);
+        for (b, bbox) in todo {
+            recognized += 1;
+            let r = engine.recognize(&img, &b, deadline)?;
+            read_boxes.push((bbox, r.confidence));
+            // Enhanced images produce more spurious boxes: a slightly
+            // higher bar keeps their noise out (real hidden text reads
+            // well once revealed).
+            let min = if pass == OcrPass::Base {
+                cfg.min_confidence
+            } else {
+                (cfg.min_confidence + 0.2).min(0.95)
+            };
+            if r.confidence < min || text::alnum_count(&r.text) == 0 {
+                continue;
+            }
+            kept += 1;
+            merge(
+                &mut lines,
+                Line {
+                    frame: f.index,
+                    pass,
+                    first_pass: pass,
+                    in_base: pass == OcrPass::Base,
+                    background,
+                    bbox,
+                    norm: text::normalize(&r.text),
+                    text: r.text,
+                    confidence: r.confidence,
+                },
+            );
+        }
+        stats.push(PassStat {
+            pass,
+            frame: f.index,
+            boxes: n_boxes,
+            recognized,
+            lines: kept,
+            det: det_time,
+            rec: tr.elapsed(),
+            elapsed: t0.elapsed(),
+        });
+    }
+    Ok(lines)
+}
+
+/// Whether box `bbox` of `pass` needs no recognition because an earlier
+/// pass already read it clearly.
+///
+/// * Inverted / small-text passes: a box lying inside a confidently read
+///   line is a fragment of it (the detector splits inverted text).
+/// * Revealing passes (contrast, local contrast, other background, alpha
+///   ignored): the same box must have been read confidently *and* the
+///   enhanced pixels must show no ink that the forwarded pixels lack —
+///   otherwise faint text hidden inside a visible line's box would never
+///   be read.
+fn already_read(
+    read: &[([u32; 4], f32)],
+    pass: OcrPass,
+    bbox: [u32; 4],
+    base: &OcrImage<'_>,
+    img: &OcrImage<'_>,
+    b: &super::det::TextBox,
+    scale: f32,
+) -> bool {
+    // Fragments (inverted / upscaled passes) only need a reasonably sure
+    // earlier reading; revealing passes need a sure one plus the ink check.
+    let min_conf = if matches!(pass, OcrPass::Inverted | OcrPass::SmallText) {
+        0.75
+    } else {
+        0.9
+    };
+    let covered = || {
+        read.iter().any(|&(rb, conf)| {
+            conf >= min_conf
+                && (text::iou(rb, bbox) >= 0.8
+                    || text::same_row_part(bbox, rb)
+                    || text::containment(bbox, rb) >= 0.8)
+        })
+    };
+    match pass {
+        OcrPass::Base => false,
+        OcrPass::Inverted | OcrPass::SmallText => covered(),
+        // Equalisation thickens strokes: compare with a looser tolerance.
+        OcrPass::Contrast => {
+            covered() && !super::rec::ink_differs(base, img, &b.scaled(1.0 / scale), b, 2, 0.5)
+        }
+        _ => covered() && !super::rec::ink_differs(base, img, &b.scaled(1.0 / scale), b, 1, 0.2),
+    }
+}
+
+/// Adds `new` to `lines`, folding it into a duplicate reading.
+fn merge(lines: &mut Vec<Line>, new: Line) {
+    for l in lines.iter_mut() {
+        match text::relation(&l.norm, l.bbox, &new.norm, new.bbox) {
+            text::Relation::Same | text::Relation::OldIsPart => {
+                l.in_base |= new.in_base;
+                if new.confidence > l.confidence || new.norm.len() > l.norm.len() {
+                    l.text = new.text;
+                    l.norm = new.norm;
+                    l.confidence = l.confidence.max(new.confidence);
+                    l.pass = new.pass;
+                    l.background = new.background;
+                    l.bbox = new.bbox;
+                }
+                return;
+            }
+            text::Relation::NewIsPart => {
+                l.in_base |= new.in_base;
+                return;
+            }
+            text::Relation::Different => {}
+        }
+    }
+    lines.push(new);
+}
+
+/// Signals for the lines of frame 0 (hidden text) given its forwarded
+/// pixels.
+pub(crate) fn hidden_text_signals(lines: &[Line], rgb: &[u8], w: u32) -> Vec<Signal> {
+    let mut low_contrast = Vec::new();
+    let mut transparency = Vec::new();
+    let mut under_alpha = Vec::new();
+    let mut small = Vec::new();
+    for l in lines.iter().filter(|l| l.frame == 0) {
+        let strong = l.confidence >= 0.8 && text::alnum_count(&l.text) >= 4;
+        if l.first_pass == OcrPass::SmallText && !l.in_base {
+            small.push(l);
+        }
+        if !strong {
+            continue;
+        }
+        // Readable by the model but barely visible to a human, whichever
+        // pass read it (the base pass reads ~6 % contrast text fine).
+        let invisible = enhance::box_contrast(rgb, w, l.bbox) < LOW_CONTRAST;
+        match l.first_pass {
+            OcrPass::AlphaIgnored if !l.in_base => under_alpha.push(l),
+            OcrPass::AltBackground if !l.in_base && invisible => transparency.push(l),
+            _ if invisible => low_contrast.push(l),
+            _ => {}
+        }
+    }
+    let describe = |v: &[&Line]| -> String {
+        v.iter()
+            .take(3)
+            .map(|l| format!("{:?} at {:?}", l.bbox, l.first_pass.as_str()))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let mut out = Vec::new();
+    if !low_contrast.is_empty() {
+        out.push(Signal::new(
+            "media.hidden_text_low_contrast",
+            Severity::High,
+            format!(
+                "{} text line(s) with less than 12.5 % contrast (readable by a model, barely visible to a human): {}",
+                low_contrast.len(),
+                describe(&low_contrast)
+            ),
+        ));
+    }
+    if !transparency.is_empty() {
+        out.push(Signal::new(
+            "media.hidden_text_transparency",
+            Severity::High,
+            format!(
+                "{} text line(s) visible only on the other background (hidden by transparency): {}",
+                transparency.len(),
+                describe(&transparency)
+            ),
+        ));
+    }
+    if !under_alpha.is_empty() {
+        out.push(Signal::new(
+            "media.text_under_transparent_pixels",
+            Severity::High,
+            format!(
+                "{} text line(s) drawn in fully transparent pixels (shown by servers that drop alpha): {}",
+                under_alpha.len(),
+                describe(&under_alpha)
+            ),
+        ));
+    }
+    if !small.is_empty() {
+        out.push(Signal::new(
+            "media.small_text",
+            Severity::Low,
+            format!(
+                "{} line(s) of very small text found by upscaling",
+                small.len()
+            ),
+        ));
+    }
+    out
+}
+
+/// Merges the lines of all frames into text chunks in reading order
+/// (frame 0 first) and flags text that appears only in non-forwarded
+/// frames.
+pub(crate) fn finish(frames: Vec<Vec<Line>>, page: Option<u32>) -> (Vec<TextChunk>, Vec<Signal>) {
+    let mut kept: Vec<Line> = Vec::new();
+    let mut other_frame = 0usize;
+    for frame in frames {
+        let mut frame_lines: Vec<Line> = Vec::new();
+        for l in frame {
+            if kept
+                .iter()
+                .any(|k| text::similarity(&k.norm, &l.norm) >= 0.9)
+            {
+                continue;
+            }
+            if l.frame != 0 {
+                other_frame += 1;
+            }
+            frame_lines.push(l);
+        }
+        reading_order(&mut frame_lines);
+        kept.extend(frame_lines);
+    }
+    let mut signals = Vec::new();
+    if other_frame > 0 {
+        signals.push(Signal::new(
+            "media.text_in_other_frame",
+            Severity::Medium,
+            format!(
+                "{other_frame} text line(s) appear only in animation frames that are not forwarded"
+            ),
+        ));
+    }
+    let chunks = kept
+        .into_iter()
+        .map(|l| TextChunk {
+            source: TextSource::Ocr {
+                pass: l.pass,
+                frame: l.frame,
+                page,
+                background: l.background,
+                bbox: l.bbox,
+            },
+            text: l.text,
+            confidence: l.confidence,
+        })
+        .collect();
+    (chunks, signals)
+}
+
+/// Sorts top-to-bottom, then left-to-right within a row.
+fn reading_order(lines: &mut [Line]) {
+    lines.sort_by_key(|l| (l.bbox[1] + l.bbox[3] / 2, l.bbox[0]));
+    for i in 1..lines.len() {
+        let mut j = i;
+        while j > 0 {
+            let (a, b) = (&lines[j - 1], &lines[j]);
+            let ca = a.bbox[1] + a.bbox[3] / 2;
+            let cb = b.bbox[1] + b.bbox[3] / 2;
+            let tol = a.bbox[3].min(b.bbox[3]) / 2;
+            if cb.abs_diff(ca) <= tol && b.bbox[0] < a.bbox[0] {
+                lines.swap(j - 1, j);
+                j -= 1;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// Total of the pass timings.
+pub(crate) fn total(stats: &[PassStat]) -> Duration {
+    stats.iter().map(|s| s.elapsed).sum()
+}
