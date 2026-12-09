@@ -7,6 +7,7 @@ mod duration;
 mod egress;
 mod guard;
 mod interpolate;
+pub mod reload;
 mod schema;
 mod stream;
 mod tools;

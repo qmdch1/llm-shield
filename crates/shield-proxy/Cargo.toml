@@ -36,6 +36,7 @@ uuid.workspace = true
 ipnet.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+arc-swap.workspace = true
 # JWT verification (D13): ring is already used by rustls.
 ring = "0.17"
 base64 = "0.23"

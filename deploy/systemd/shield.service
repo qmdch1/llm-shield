@@ -17,6 +17,11 @@ Type=simple
 User=shield
 Group=shield
 ExecStart=/usr/local/bin/shield --config /etc/shield/shield.yaml --log-format json
+# `systemctl reload shield`: re-read the configuration without a restart (same
+# as `shield reload`). In-flight requests keep their settings; an invalid file
+# is rejected and the running configuration stays; settings that need a
+# restart are logged.
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5s
 # Graceful drain of in-flight streams takes up to ~25-30 s.

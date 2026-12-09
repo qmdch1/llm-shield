@@ -34,6 +34,10 @@ pub enum EventKind {
     /// probe, or its model set changed (D120).
     #[serde(rename = "system.model_integrity")]
     ModelIntegrity,
+    /// A configuration reload was applied or rejected (SIGHUP,
+    /// `POST /admin/reload`, `shield reload`).
+    #[serde(rename = "system.config_reload")]
+    ConfigReload,
 }
 
 impl EventKind {
@@ -49,6 +53,7 @@ impl EventKind {
             EventKind::PrincipalReleased => "principal.released",
             EventKind::SystemDegraded => "system.degraded",
             EventKind::ModelIntegrity => "system.model_integrity",
+            EventKind::ConfigReload => "system.config_reload",
         }
     }
 }

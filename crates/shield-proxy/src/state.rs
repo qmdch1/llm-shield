@@ -13,7 +13,8 @@ use crate::event_gate::EventGate;
 use crate::integrity::{parse_prompts, IntegrityShared, ProbeDeps, DEFAULT_PROMPTS};
 use crate::jwt::JwtVerifier;
 use crate::quota::QuotaTracker;
-use crate::ratelimit::{Counter, RateLimits};
+use crate::ratelimit::Counter;
+use crate::reload::Limits;
 use crate::request::Endpoint;
 use crate::risk::RiskTracker;
 use crate::tenant::CacheSalter;
@@ -36,6 +37,11 @@ pub enum BuildError {
 }
 
 /// Cheap to clone; all state is behind an `Arc`.
+///
+/// One immutable configuration snapshot. A reload builds a new one with
+/// [`AppState::reconfigured`]: the fields derived from the configuration
+/// are rebuilt, the security state (block list, risk, rate-limit buckets,
+/// quotas, counters, pins, stores) is shared. See [`crate::reload`].
 #[derive(Clone)]
 pub struct AppState {
     pub(crate) inner: Arc<Inner>,
@@ -45,7 +51,9 @@ pub(crate) struct Inner {
     pub config: Arc<Config>,
     pub registry: Registry,
     pub auth: Authenticator,
-    pub limits: RateLimits,
+    /// Shared with the next snapshot while `inbound.rate_limit` is
+    /// unchanged (see [`Limits`]).
+    pub limits: Limits,
     pub client: reqwest::Client,
     pub upstream_base: String,
     pub concurrency: Arc<Semaphore>,
@@ -56,16 +64,18 @@ pub(crate) struct Inner {
     pub quota: Arc<QuotaTracker>,
     /// Refusal-integrity probe state (D120).
     pub integrity: Arc<IntegrityShared>,
-    /// Prefix-cache salt derivation (D112).
-    pub cache_salt: CacheSalter,
+    /// Prefix-cache salt derivation (D112). Shared while the isolation
+    /// settings are unchanged (without a secret the key is random).
+    pub cache_salt: Arc<CacheSalter>,
     /// First-seen tool definition hashes per principal (D89).
-    pub tool_pins: DefinitionPins,
-    /// JWT bearer verification (D13).
-    pub jwt: Option<JwtVerifier>,
+    pub tool_pins: Arc<DefinitionPins>,
+    /// JWT bearer verification (D13). A JWKS verifier (and its key cache)
+    /// is shared while `auth.jwt` is unchanged.
+    pub jwt: Option<Arc<JwtVerifier>>,
     /// Per-address aggregation of low-value transport events (OPS-1).
-    pub event_gate: EventGate,
+    pub event_gate: Arc<EventGate>,
     /// Cumulative principal risk and oracle detection (D45, D75).
-    pub risk: RiskTracker,
+    pub risk: Arc<RiskTracker>,
     /// Budget for non-streaming upstream response bodies held in memory at
     /// once, in KiB permits (`upstream.max_buffered_response_mb`; `None`:
     /// unlimited). Per state, not per process: tests run many states in
@@ -78,7 +88,7 @@ pub(crate) struct Inner {
     /// Per-configuration parts of the response tool-call policy.
     pub tool_policy: crate::toolguard::ToolPolicyCache,
     /// Media inspection (`inbound.media`): inspector, slots, verdict cache.
-    pub media: crate::media_inspect::MediaService,
+    pub media: Arc<crate::media_inspect::MediaService>,
 }
 
 /// Component name of the refusal-integrity probe in
@@ -120,18 +130,7 @@ impl AppState {
         let v6 = config.inbound.rate_limit.ipv6_prefix;
         let connections = Counter::new(http.max_connections_per_ip, v6);
         let inflight = Counter::new(http.max_inflight_per_client, v6);
-        // Upstream connections are pooled and kept alive (reqwest keeps
-        // idle connections per host, unbounded count); small request
-        // writes and SSE reads must not wait for Nagle; TCP keepalive
-        // detects dead model servers on idle pooled connections.
-        let client = crate::tls::http_client_builder()
-            .connect_timeout(Duration::from_secs(config.upstream.connect_timeout_s))
-            .pool_idle_timeout(Duration::from_secs(90))
-            .tcp_nodelay(true)
-            .tcp_keepalive(Duration::from_secs(60))
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .build()?;
+        let client = upstream_client(&config)?;
         let probe = &config.integrity_probe;
         let mut disabled = Vec::new();
         // An unusable prompts file disables the probe, not the proxy (the
@@ -158,21 +157,14 @@ impl AppState {
             .auth
             .jwt
             .as_ref()
-            .map(JwtVerifier::new)
+            .map(|j| JwtVerifier::new(j).map(Arc::new))
             .transpose()
             .map_err(BuildError::Jwt)?;
-        let response_budget = match config.upstream.max_buffered_response_mb {
-            0 => None,
-            mb => Some(Arc::new(Semaphore::new(
-                usize::try_from(mb.saturating_mul(1024))
-                    .unwrap_or(usize::MAX)
-                    .min(Semaphore::MAX_PERMITS),
-            ))),
-        };
+        let response_budget = response_budget(&config);
         Ok(Self {
             inner: Arc::new(Inner {
                 auth: Authenticator::from_config(&config.auth),
-                limits: RateLimits::new(&config.inbound.rate_limit),
+                limits: Limits::new(&config.inbound.rate_limit),
                 upstream_base: config.upstream.url.trim_end_matches('/').to_string(),
                 concurrency: Arc::new(Semaphore::new(config.inbound.http.max_concurrent_requests)),
                 connections,
@@ -183,18 +175,18 @@ impl AppState {
                         .map(|d| d.join(crate::quota::STATE_FILE)),
                 ),
                 integrity,
-                cache_salt: CacheSalter::new(
+                cache_salt: Arc::new(CacheSalter::new(
                     config.upstream.cache_isolation,
                     config.upstream.cache_salt_secret.as_deref(),
-                ),
-                tool_pins: DefinitionPins::default(),
+                )),
+                tool_pins: Arc::new(DefinitionPins::default()),
                 jwt,
-                event_gate: EventGate::new(),
-                risk: RiskTracker::new(
+                event_gate: Arc::new(EventGate::new()),
+                risk: Arc::new(RiskTracker::new(
                     &config.inbound.risk,
                     config.inbound.thresholds,
                     sqlite_dir(&config.history.url).map(|d| d.join(crate::risk::STATE_FILE)),
-                ),
+                )),
                 response_budget,
                 responses: crate::responses_store::Store::new(
                     &config.inbound.responses_api,
@@ -202,13 +194,124 @@ impl AppState {
                         .map(|d| d.join(crate::responses_store::STATE_FILE)),
                 ),
                 tool_policy: crate::toolguard::ToolPolicyCache::new(&config.tool_guard),
-                media: crate::media_inspect::MediaService::new(&config),
+                media: Arc::new(crate::media_inspect::MediaService::new(&config)),
                 client,
                 registry,
                 config,
                 disabled,
             }),
         })
+    }
+
+    /// The snapshot for a reloaded configuration (see [`crate::reload`]):
+    /// `config` is the planned configuration (its restart-required keys
+    /// still hold this state's values, see `shield_config::reload::plan`)
+    /// and `registry` the rebuilt one (built with
+    /// [`crate::reload::carry_registry`] from this state's registry).
+    ///
+    /// Rebuilt from `config`: the authenticator (API keys, signed users),
+    /// the tool policy cache, JWT verification with static keys (the key
+    /// files are re-read), and the upstream client, the cache salter, a
+    /// JWKS verifier and the response budget when their settings changed.
+    /// Shared with this state: the rate-limit buckets (with a transition
+    /// when the rates changed, see [`Limits`]), quotas, cumulative risk,
+    /// connection / in-flight counters, the concurrency semaphore, tool
+    /// definition pins, the Responses API store, the integrity probe state,
+    /// media inspection and the event gate. Fails, leaving this state
+    /// untouched, when the new configuration cannot be served.
+    pub fn reconfigured(
+        &self,
+        config: Arc<Config>,
+        registry: Registry,
+    ) -> Result<AppState, BuildError> {
+        for path in &config.inbound.allowed_paths {
+            if Endpoint::from_path(path).is_none() {
+                return Err(BuildError::UnschemedRoute(path.clone()));
+            }
+        }
+        let old = &self.inner;
+        let was = &old.config;
+        let up = (&was.upstream, &config.upstream);
+        let client = if up.0.connect_timeout_s == up.1.connect_timeout_s {
+            old.client.clone()
+        } else {
+            upstream_client(&config)?
+        };
+        let cache_salt = if up.0.cache_isolation == up.1.cache_isolation
+            && up.0.cache_salt_secret == up.1.cache_salt_secret
+        {
+            old.cache_salt.clone()
+        } else {
+            Arc::new(CacheSalter::new(
+                config.upstream.cache_isolation,
+                config.upstream.cache_salt_secret.as_deref(),
+            ))
+        };
+        let response_budget = if up.0.max_buffered_response_mb == up.1.max_buffered_response_mb {
+            old.response_budget.clone()
+        } else {
+            // Responses buffered under the old budget finish with it; the
+            // two budgets overlap only until those requests end.
+            response_budget(&config)
+        };
+        let jwt = match (&was.auth.jwt, &config.auth.jwt, &old.jwt) {
+            // A JWKS cache is kept (re-fetching on reload would fail JWT
+            // logins closed while the issuer is unreachable).
+            (Some(a), Some(b), Some(v)) if b.jwks_url.is_some() && same_value(a, b) => {
+                Some(v.clone())
+            }
+            (_, Some(b), _) => Some(Arc::new(JwtVerifier::new(b).map_err(BuildError::Jwt)?)),
+            (_, None, _) => None,
+        };
+        Ok(Self {
+            inner: Arc::new(Inner {
+                auth: Authenticator::from_config(&config.auth),
+                limits: old
+                    .limits
+                    .reconfigured(&was.inbound.rate_limit, &config.inbound.rate_limit),
+                client,
+                upstream_base: config.upstream.url.trim_end_matches('/').to_string(),
+                concurrency: old.concurrency.clone(),
+                connections: old.connections.clone(),
+                inflight: old.inflight.clone(),
+                quota: old.quota.clone(),
+                integrity: old.integrity.clone(),
+                cache_salt,
+                tool_pins: old.tool_pins.clone(),
+                jwt,
+                event_gate: old.event_gate.clone(),
+                risk: old.risk.clone(),
+                response_budget,
+                disabled: old.disabled.clone(),
+                responses: old.responses.clone(),
+                tool_policy: crate::toolguard::ToolPolicyCache::new(&config.tool_guard),
+                media: old.media.clone(),
+                registry,
+                config,
+            }),
+        })
+    }
+
+    /// True when `other` shares this state's security state (tests).
+    #[doc(hidden)]
+    pub fn shares_security_state_with(&self, other: &AppState) -> bool {
+        let (a, b) = (&self.inner, &other.inner);
+        Arc::ptr_eq(&a.risk, &b.risk)
+            && Arc::ptr_eq(&a.quota, &b.quota)
+            && Arc::ptr_eq(&a.connections, &b.connections)
+            && Arc::ptr_eq(&a.inflight, &b.inflight)
+            && Arc::ptr_eq(&a.concurrency, &b.concurrency)
+            && Arc::ptr_eq(&a.tool_pins, &b.tool_pins)
+            && Arc::ptr_eq(&a.event_gate, &b.event_gate)
+            && Arc::ptr_eq(&a.integrity, &b.integrity)
+            && Arc::ptr_eq(&a.media, &b.media)
+            && Arc::ptr_eq(&a.registry.blocklist, &b.registry.blocklist)
+            && a.registry.sinks.len() == b.registry.sinks.len()
+            && a.registry
+                .sinks
+                .iter()
+                .zip(&b.registry.sinks)
+                .all(|(x, y)| Arc::ptr_eq(x, y))
     }
 
     /// Optional components this state runs without, as `(component,
@@ -399,12 +502,7 @@ impl AppState {
     /// `user:<key>:*` entries, an IP its anonymous entry and every key
     /// tracked from it. Returns how many risk principals were cleared.
     pub fn forget_risk(&self, p: &shield_core::Principal) -> usize {
-        let risk = &self.inner.risk;
-        match p {
-            shield_core::Principal::User(u) => risk.forgive_user(u),
-            shield_core::Principal::Key(k) => risk.forgive_key(k),
-            shield_core::Principal::Ip(ip) => risk.forgive_ip(&self.inner.config, *ip),
-        }
+        forget_risk(&self.inner.risk, &self.inner.config, p)
     }
 
     /// A block-list release hook (`shield_block::AutoBlock::add_release_hook`)
@@ -412,10 +510,15 @@ impl AppState {
     /// forgive also ends a cumulative-risk lockout. Holds the state weakly
     /// (the block list is part of this state's registry).
     pub fn risk_release_hook(&self) -> Arc<dyn Fn(&shield_core::Principal) + Send + Sync> {
-        let weak = Arc::downgrade(&self.inner);
+        // The risk tracker is shared by every snapshot (reloads), so the
+        // hook outlives the state it was taken from. The configuration is
+        // only read for restart-required keys (`auto_block` exemptions,
+        // `rate_limit.ipv6_prefix`), which no reload changes.
+        let weak = Arc::downgrade(&self.inner.risk);
+        let config = self.inner.config.clone();
         Arc::new(move |p| {
-            if let Some(inner) = weak.upgrade() {
-                let n = AppState { inner }.forget_risk(p);
+            if let Some(risk) = weak.upgrade() {
+                let n = forget_risk(&risk, &config, p);
                 if n > 0 {
                     tracing::info!(target: "shield::risk", principal = %p, cleared = n, "risk state forgotten on release");
                 }
@@ -436,6 +539,48 @@ impl AppState {
         self.inner.risk.persist(true);
         self.inner.quota.persist(true);
         self.inner.responses.persist(true);
+    }
+}
+
+fn forget_risk(risk: &RiskTracker, config: &Config, p: &shield_core::Principal) -> usize {
+    match p {
+        shield_core::Principal::User(u) => risk.forgive_user(u),
+        shield_core::Principal::Key(k) => risk.forgive_key(k),
+        shield_core::Principal::Ip(ip) => risk.forgive_ip(config, *ip),
+    }
+}
+
+/// The upstream HTTP client. Upstream connections are pooled and kept
+/// alive (reqwest keeps idle connections per host, unbounded count); small
+/// request writes and SSE reads must not wait for Nagle; TCP keepalive
+/// detects dead model servers on idle pooled connections.
+fn upstream_client(config: &Config) -> Result<reqwest::Client, reqwest::Error> {
+    crate::tls::http_client_builder()
+        .connect_timeout(Duration::from_secs(config.upstream.connect_timeout_s))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+}
+
+/// `upstream.max_buffered_response_mb` in KiB permits (`None`: unlimited).
+fn response_budget(config: &Config) -> Option<Arc<Semaphore>> {
+    match config.upstream.max_buffered_response_mb {
+        0 => None,
+        mb => Some(Arc::new(Semaphore::new(
+            usize::try_from(mb.saturating_mul(1024))
+                .unwrap_or(usize::MAX)
+                .min(Semaphore::MAX_PERMITS),
+        ))),
+    }
+}
+
+fn same_value<T: serde::Serialize>(a: &T, b: &T) -> bool {
+    match (serde_json::to_value(a), serde_json::to_value(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
     }
 }
 

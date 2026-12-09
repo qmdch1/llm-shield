@@ -23,6 +23,7 @@ mod origin_guard;
 mod proxy;
 mod quota_persist;
 mod quota_stream;
+mod reload;
 mod request_policy;
 mod resp_shape;
 mod response_fields;

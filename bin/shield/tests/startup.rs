@@ -406,8 +406,9 @@ fn in_flight_request(api: u16, key: &str) -> TcpStream {
     s
 }
 
-/// SIGHUP is ignored (logged); SIGTERM drains in-flight requests for at
-/// most the grace period, then exits 0; a second SIGTERM exits at once.
+/// SIGHUP reloads the configuration and never stops Shield; SIGTERM drains
+/// in-flight requests for at most the grace period, then exits 0; a second
+/// SIGTERM exits at once.
 #[test]
 fn signals_drain_within_the_grace_and_a_second_signal_exits() {
     let up = slow_upstream();
@@ -423,7 +424,7 @@ fn signals_drain_within_the_grace_and_a_second_signal_exits() {
     let mut p = Proc::start(&cfg);
     wait_healthy(&p, api);
     p.signal("HUP");
-    p.wait_log("SIGHUP ignored", Duration::from_secs(5));
+    p.wait_log("configuration reloaded (sighup)", Duration::from_secs(5));
     assert!(
         p.child.try_wait().unwrap().is_none(),
         "SIGHUP must not stop Shield"
