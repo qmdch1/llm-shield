@@ -488,11 +488,20 @@ fn corrupt_unsupported_and_mismatched_input_is_refused() {
     // A single MP3 frame header with nothing after it.
     let e = check(vec![0xff, 0xfb, 0x90, 0x64, 0, 0, 0, 0], None);
     assert!(matches!(e, MediaError::DecodeFailed { .. }), "{e:?}");
+    // Accepted containers that are cut short: refused as undecodable.
+    for bytes in [
+        b"fLaC\0\0\0\x22rest-of-flac".to_vec(),
+        b"\0\0\0\x20ftypM4A \0\0\0\0isomM4A ".to_vec(),
+    ] {
+        let e = check(bytes, None);
+        assert!(matches!(e, MediaError::DecodeFailed { .. }), "{e:?}");
+        assert_eq!(e.http_status(), 422);
+    }
     // Formats that are not accepted, named.
     for (bytes, name) in [
-        (b"fLaC\0\0\0\x22rest-of-flac".to_vec(), "audio/flac"),
         (b"OggS\0\x02\0\0\0\0\0\0\0\0".to_vec(), "audio/ogg"),
-        (b"\0\0\0\x20ftypM4A \0\0\0\0isomM4A ".to_vec(), "audio/mp4"),
+        (b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01".to_vec(), "audio/webm"),
+        (b"FORM\0\0\0\x20AIFFCOMM".to_vec(), "audio/aiff"),
         (b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec(), "image/png"),
     ] {
         let e = check(bytes, None);
