@@ -118,6 +118,20 @@ memchr = "2.8"
 # (ndarray -> matrixmultiply SIMD sgemm, both already in the tree via tract).
 nanomp3-core = { version = "0.2.0", default-features = false }
 ndarray = { version = "0.17.2", default-features = false, features = ["std"] }
+# Audio beyond WAV / MP3 (shield-media::audio): FLAC, Ogg Vorbis (and FLAC
+# in Ogg), MP4 / M4A (AAC-LC, ALAC) and ADTS AAC. Symphonia: pure Rust,
+# `forbid(unsafe_code)`, actively maintained; MPL-2.0 (file-level copyleft,
+# used unmodified from crates.io: see the exception in deny.toml). The
+# individual crates, not the `symphonia` umbrella, without default
+# features: only these containers and codecs are compiled in (no MP1/2/3,
+# PCM, ADPCM, MKV/WebM, CAF, AIFF), and no SIMD (`opt-simd` pulls rustfft).
+symphonia-core = { version = "0.6.1", default-features = false }
+symphonia-format-isomp4 = { version = "0.6.1", default-features = false }
+symphonia-format-ogg = { version = "0.6.1", default-features = false }
+symphonia-bundle-flac = { version = "0.6.1", default-features = false }
+symphonia-codec-aac = { version = "0.6.1", default-features = false }
+symphonia-codec-alac = { version = "0.6.1", default-features = false }
+symphonia-codec-vorbis = { version = "0.6.1", default-features = false }
 # Legacy text encodings (shield-media::document): Mozilla's WHATWG
 # Encoding Standard decoders (EUC-KR / CP949, Shift_JIS, EUC-JP, GBK /
 # GB18030, Big5, ISO-8859-x, windows-125x) for plain text and RTF code

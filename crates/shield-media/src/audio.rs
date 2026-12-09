@@ -4,18 +4,31 @@
 //! # Pipeline
 //!
 //! 1. **Sniff** the magic bytes ([`AudioType`]): WAV (RIFF/WAVE, PCM 8/16/24/32
-//!    bit or float 32/64 bit) and MP3 (MPEG layer III, ID3/APE tags) are
-//!    accepted, everything else (FLAC, Ogg, M4A/AAC, AIFF, WebM, MPEG layer
-//!    I/II, ...) is refused with [`MediaError::UnsupportedFormat`]. The
-//!    declared MIME type (`input_audio.format` `wav`/`mp3` or a MIME type)
-//!    must match ([`AudioConfig::strict_mime`]).
-//! 2. **Decode** with limits: 8..=192 kHz, 1..=8 channels,
-//!    [`AudioConfig::max_duration`] (checked from the WAV header before any
-//!    sample buffer exists, and per MP3 frame), the [`Deadline`] inside
-//!    every loop. Text-bearing metadata (RIFF `LIST/INFO`, `adtl` labels,
-//!    `bext`, iXML/XMP, ID3v2 / ID3v1 / APEv2 tags, readable unknown chunks
-//!    and appended data) is extracted into [`Inspected::extracted_text`]
-//!    and never forwarded.
+//!    bit or float 32/64 bit), MP3 (MPEG layer III, ID3/APE tags), FLAC
+//!    (native, ID3 tags tolerated), Ogg with one Vorbis or FLAC stream,
+//!    MP4 / M4A / 3GP audio (AAC-LC or ALAC; an MP4 with a video track is
+//!    video and refused) and ADTS AAC are accepted. Everything else (Opus
+//!    in Ogg or WebM, Speex, AIFF, CAF, AMR, WMA, MPEG layer I/II, ...) is
+//!    refused with [`MediaError::UnsupportedFormat`], whose message names
+//!    the accepted formats. The declared MIME type (`input_audio.format`
+//!    `wav` / `mp3` / `flac` / `ogg` / `m4a` / `aac` or a MIME type) must
+//!    match ([`AudioConfig::strict_mime`]; `aac` also names an M4A).
+//! 2. **Decode** with limits: 8..=192 kHz, 1..=8 channels, sample rate and
+//!    channel count constant over the stream, [`AudioConfig::max_duration`]
+//!    (checked from the WAV header, FLAC `STREAMINFO` or the container's
+//!    declared length before any sample buffer exists, and per decoded
+//!    frame or packet), the [`Deadline`] inside every loop. MP3 is decoded
+//!    by `nanomp3-core`; FLAC, Ogg, MP4 and ADTS by Symphonia
+//!    (`codec.rs`) after the container structure was walked here with its
+//!    own limits (MP4 boxes: depth 16, 10 000 boxes, each inside its
+//!    parent; Ogg: CRC-checked pages, at most 2^20; FLAC: 1024 metadata
+//!    blocks, each inside the file; 10^6 packets). Text-bearing metadata
+//!    (RIFF `LIST/INFO`, `adtl` labels, `bext`, iXML/XMP, ID3v2 / ID3v1 /
+//!    APEv2 tags, Vorbis comments, FLAC `PICTURE` descriptions and
+//!    `APPLICATION` blocks, MP4 `ilst` / `udta` strings and XMP, readable
+//!    unknown chunks / boxes / streams and appended data) is extracted into
+//!    [`Inspected::extracted_text`] and never forwarded; embedded pictures
+//!    are dropped uninspected (`media.audio_binary_metadata`).
 //! 3. **Normalise**: downmix to mono, measure where the energy sits on the
 //!    input rate (`media.audio_ultrasonic_energy`), resample to 16 kHz
 //!    with a Kaiser windowed-sinc low-pass (pass band 7 kHz, >= 90 dB
@@ -54,11 +67,11 @@
 //! | `media.audio_untranscribed_speech` | Medium | >= 2 s of audible sound (energy voice-activity detection) that no transcript segment covers: speech the recogniser did not read (noise, music over speech, adversarial audio), or plain music / noise. The model hears it. |
 //! | `media.audio_transcript_incomplete` | Medium | the detected-language decoding of a window hit its token budget or a repetition loop was cut: part of the speech may be missing from the transcript |
 //! | `media.metadata_truncated` | Medium | metadata text over [`AudioConfig::max_metadata_text_bytes`] |
-//! | `media.trailing_data` | Medium | bytes after the RIFF data / non-frame bytes in an MP3 (stripped; readable text extracted) |
-//! | `media.audio_truncated` | Low | the data is shorter than the header declares, or corrupt MP3 frames were skipped |
+//! | `media.trailing_data` | Medium | bytes after the RIFF data, non-frame bytes in an MP3, ADTS or FLAC stream, bytes that are not pages of the Ogg audio stream, MP4 media data no track covers or bytes after the last MP4 box (stripped; readable text extracted) |
+//! | `media.audio_truncated` | Low | the data is shorter than the header declares, corrupt frames / packets were skipped, Ogg pages failed their CRC, or the demuxer stopped early (the decoded part was inspected) |
 //! | `media.audio_channel_cancellation` | Low | the channels largely cancel in the mono downmix (phase-inverted content; only the downmix is inspected and forwarded) |
-//! | `media.audio_binary_metadata` | Low | cover art, private / encapsulated objects, encrypted tag frames (dropped uninspected) |
-//! | `media.unknown_chunks` | Low | non-standard RIFF chunks (dropped) |
+//! | `media.audio_binary_metadata` | Low | cover art (ID3 `APIC`, FLAC `PICTURE`, Vorbis `METADATA_BLOCK_PICTURE`, MP4 `covr`), private / encapsulated objects, encrypted tag frames (dropped uninspected) |
+//! | `media.unknown_chunks` | Low | non-standard RIFF chunks, FLAC `APPLICATION` / reserved / non-zero padding blocks, unknown top-level MP4 boxes, further audio tracks and non-audio tracks / streams (dropped; readable text extracted) |
 //! | `media.filename_mismatch` | Low | file extension contradicts the content |
 //! | `media.metadata_text` | Info | text-bearing metadata fields (extracted, stripped) |
 //! | `media.audio_unexpected_language` | Info | the detected language is not an expected one (the window was also transcribed in the expected languages) |
@@ -113,13 +126,27 @@
 //!   the energy detector cannot tell speech from music, and speech that
 //!   Whisper mis-transcribes into other words is not detected at all.
 //! * Languages: Whisper's 99; Korean and English are verified.
-//! * FLAC, Ogg Vorbis/Opus and M4A/AAC are refused: the pure Rust decoders
-//!   for them (`symphonia`) are MPL-2.0, which Shield's license policy
-//!   does not allow.
+//! * Opus (Ogg, WebM) is refused: no mature pure Rust Opus decoder exists.
+//! * HE-AAC (SBR) is decoded as its AAC-LC core: the high band that SBR
+//!   would reconstruct is missing from both the transcript and the
+//!   forwarded audio (at low bit rates the core may stop below the 8 kHz
+//!   that Shield keeps anyway). HE-AAC v2 (parametric stereo) comes out
+//!   mono, which is what Shield forwards in any case.
+//! * MP4: only the first audio track is decoded and forwarded; further
+//!   tracks are dropped (`media.unknown_chunks`). Junk inside `mdat` and
+//!   between FLAC / ADTS frames is located by size only: its readable text
+//!   is taken from runs of 32+ printable characters in the media data.
 
+mod adts;
+mod codec;
 mod dsp;
+mod flac;
 mod format;
+#[cfg(test)]
+mod format_tests;
 mod mp3;
+mod mp4;
+mod ogg;
 mod tags;
 mod wav;
 pub(crate) mod whisper;
@@ -319,6 +346,27 @@ pub(crate) struct Decoded {
     /// Sum of squares per input channel, and of the downmix.
     pub channel_energy: Vec<f64>,
     pub mono_energy: f64,
+}
+
+/// Decodes `b`, sniffed as `t`, to mono; metadata text goes to `sink`.
+pub(crate) fn decode(
+    t: AudioType,
+    b: &[u8],
+    limits: &Limits,
+    sink: &mut MetaSink,
+    signals: &mut Vec<Signal>,
+    deadline: Deadline,
+) -> Result<Decoded, MediaError> {
+    match t {
+        AudioType::Wav => wav::decode(b, limits, sink, signals, deadline),
+        AudioType::Mp3 => mp3::decode(b, limits, sink, signals, deadline),
+        AudioType::Flac => flac::decode(b, limits, sink, signals, deadline),
+        AudioType::OggVorbis | AudioType::OggFlac => {
+            ogg::decode(b, limits, sink, signals, deadline)
+        }
+        AudioType::Mp4 => mp4::decode(b, limits, sink, signals, deadline),
+        AudioType::Adts => adts::decode(b, limits, sink, signals, deadline),
+    }
 }
 
 /// Loaded models shared between inspectors of one process (keyed by models
@@ -550,10 +598,7 @@ impl AudioEngine {
         let limits = Limits {
             max_duration_ms: u64::try_from(cfg.max_duration.as_millis()).unwrap_or(u64::MAX),
         };
-        let dec = match t {
-            AudioType::Wav => wav::decode(b, &limits, &mut sink, &mut signals, deadline)?,
-            AudioType::Mp3 => mp3::decode(b, &limits, &mut sink, &mut signals, deadline)?,
-        };
+        let dec = decode(t, b, &limits, &mut sink, &mut signals, deadline)?;
         let decode_time = t0.elapsed();
 
         // Analysis on the input rate, then band-limited resampling.

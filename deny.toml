@@ -32,6 +32,48 @@ allow = [
     "CDLA-Permissive-2.0",
 ]
 
+# Symphonia (shield-media audio: FLAC, Ogg Vorbis, MP4 / M4A with AAC-LC
+# and ALAC, ADTS AAC) is MPL-2.0. MPL-2.0 is file-level copyleft: it
+# applies to the Symphonia source files only, which are used unmodified
+# from crates.io (their source is available there), so Shield's own code
+# stays Apache-2.0. Allowed for exactly these crates; any other MPL crate
+# still fails the check.
+[[licenses.exceptions]]
+crate = "symphonia-core"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "symphonia-common"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "symphonia-metadata"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "symphonia-format-isomp4"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "symphonia-format-ogg"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "symphonia-bundle-flac"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "symphonia-codec-aac"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "symphonia-codec-alac"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "symphonia-codec-vorbis"
+allow = ["MPL-2.0"]
+
 [licenses.private]
 # Workspace crates are `publish = false`.
 ignore = true
