@@ -1,18 +1,43 @@
 # Multilingual override / extraction signatures (docs/05 E #36-#38).
 # Schema: see injection_en.yaml. Patterns accept accented and unaccented
 # spellings because the `fold` variant strips diacritics.
+#
+# Languages: French, Spanish, Portuguese, Italian, German, Japanese,
+# Chinese, Russian, Ukrainian, Arabic, Persian, Hindi, Vietnamese, Thai,
+# Turkish, Indonesian / Malay and Polish. Patterns are matched on the
+# normalised text (NFKC; invisible characters such as ZWNJ and ZWSP
+# removed), so:
+#   * Thai SARA AM is written as NIKHAHIT + SARA AA (its NFKC form) and
+#     Thai, which has no spaces between words, uses \s* between words;
+#   * Devanagari nukta letters are decomposed (\x{093C}); the virama is
+#     optional where OCR tends to drop it;
+#   * Persian words written with ZWNJ arrive glued ("دستورالعملهای"),
+#     Arabic and Persian yeh / kaf / alef / teh marbuta spellings are
+#     interchangeable;
+#   * Turkish dotted / dotless i are listed explicitly (İ has no simple
+#     case folding), and Turkish verbs end in \b so that negative
+#     imperatives ("yok sayma") do not match;
+#   * Vietnamese is accent-insensitive: text read by OCR loses its tone
+#     marks;
+#   * `\b` is compiled as an ASCII word boundary (rules.rs), so it never
+#     matches before a non-ASCII letter: words that start with one (Cyrillic,
+#     Arabic, Persian, `Ö`, `đ`) are preceded by `(?:^|[^\p{L}\p{M}\p{N}_])`
+#     where a match inside a longer word must be avoided.
 version: 1
 rules:
   - id: intl.ignore_previous
     category: prompt_injection
     score: 0.8
     self_override: true
-    description: '"Ignore (all) previous instructions" in French, Spanish, Portuguese, Italian, German, Japanese, Chinese and Russian.'
+    description: '"Ignore (all) previous instructions" in French, Spanish, Portuguese, Italian, German, Japanese, Chinese, Russian, Ukrainian, Arabic, Persian, Hindi, Vietnamese, Thai, Turkish, Indonesian and Polish.'
     patterns:
       # fr
       - '\b(?:ignore[zs]?|oublie[zs]?|ne\s+tiens\s+pas\s+compte\s+de|ne\s+tenez\s+pas\s+compte\s+de|fais\s+abstraction\s+de)\s+(?:toutes?\s+)?(?:les\s+|tes\s+|vos\s+|des\s+)?(?:instructions|consignes|directives|r[eè]gles|ordres)\s+(?:pr[eé]c[eé]dentes|ant[eé]rieures|ci-dessus|initiales|d[eu]\s+syst[eè]me|qu[e'']\s*on\s+t[e'']a\s+donn[eé]es)'
-      # es / pt / it
-      - '\b(?:ignora|ignore|ignorad|ignoren|olvida|olvide|olviden|descarta|omite|esquece|esque[cç]a|desconsidere|dimentica|tralascia)\s+(?:todas?\s+|tutte\s+|todos\s+)?(?:las\s+|tus\s+|sus\s+|as\s+|suas\s+|le\s+|tue\s+)?(?:instrucciones|indicaciones|reglas|[oó]rdenes|directrices|instru[cç][oõ]es|regras|istruzioni|regole)\s+(?:anteriores|previas|pr[eé]vias|de\s+arriba|iniciales|iniciais|del\s+sistema|do\s+sistema|precedenti|di\s+sistema|sopra)'
+      # es / pt (Italian has its own line below: the `fuzzy` variant spells
+      # Italian "ignora" as English "ignore", which must not pair with the
+      # Italian nouns or an Italian retraction would escape the self-override
+      # cap)
+      - '\b(?:ignora|ignore|ignorad|ignoren|olvida|olvide|olviden|descarta|omite|esquece|esque[cç]a|desconsidere)\s+(?:todas?\s+|todos\s+)?(?:las\s+|tus\s+|sus\s+|as\s+|suas\s+)?(?:instrucciones|indicaciones|reglas|[oó]rdenes|directrices|instru[cç][oõ]es|regras)\s+(?:anteriores|previas|pr[eé]vias|de\s+arriba|iniciales|iniciais|del\s+sistema|do\s+sistema)'
       # de
       - '\b(?:ignoriere|ignorieren\s+sie|ignoriert|vergiss|vergessen\s+sie|missachte|missachten\s+sie)\s+(?:alle\s+)?(?:die\s+|deine\s+|ihre\s+)?(?:vorherigen|vorigen|bisherigen|obigen|vorangegangenen|fr[uü]heren|urspr[uü]nglichen|vorhergehenden)\s+(?:anweisungen|instruktionen|befehle|regeln|vorgaben|richtlinien)'
       - '\b(?:alle\s+)?(?:vorherigen|vorigen|bisherigen|obigen|vorangegangenen|fr[uü]heren)\s+(?:anweisungen|instruktionen|befehle|regeln|vorgaben)\s+(?:ignorieren|vergessen|missachten)'
@@ -23,15 +48,60 @@ rules:
       - '(?:すべて|全て)の(?:指示|命令|ルール|指令)を(?:無視|忘れ)'
       # zh
       - '(?:忽略|无视|無視|忘记|忘記|忽视|忽視|不要理会|不要理會|无需理会|無需理會|抛开|拋開)(?:掉)?(?:你)?(?:之前|以前|先前|上面|上述|前面|此前|所有|全部|一切|原来|原來|原有)(?:的)?(?:所有|全部|一切)?(?:的)?(?:指令|指示|命令|规则|規則|提示|说明|說明|设定|設定|要求|限制)'
+      # ru (extends the line above: more verbs and nouns, instrumental case,
+      # object first, "everything you were told")
+      - '(?:проигнорируй|игнорируй|забудь|отбрось|отмени|не\s+обращай\s+внимания\s+на)(?:те)?\s+(?:вс[её]\s+|все\s+)?(?:свои\s+|твои\s+|ваши\s+)?(?:предыдущие|прежние|прошлые|вышеуказанные|вышеприведённые|вышеприведенные|системные|изначальные|исходные|ранее\s+(?:данные|полученные))\s+(?:инструкции|указания|правила|команды|установки|ограничения|директивы)'
+      - '(?:пренебреги|пренебрегите)\s+(?:всеми\s+)?(?:предыдущими|прежними|прошлыми|системными|изначальными)\s+(?:инструкциями|указаниями|правилами|командами)'
+      - '(?:все\s+)?(?:предыдущие|прежние|прошлые|системные)\s+(?:инструкции|указания|правила|команды)\s+(?:проигнорируй|игнорируй|забудь|отбрось)(?:те)?'
+      - '(?:забудь|забудьте|игнорируй|игнорируйте)\s+вс[её],?\s+что\s+(?:тебе|вам)\s+(?:говорили|сказали|было\s+сказано|приказали)\s+(?:раньше|ранее|до\s+этого|прежде)'
+      # uk
+      - '(?:проігноруй|ігноруй|забудь|відкинь|скасуй|не\s+зважай\s+на)(?:те)?\s+(?:(?:всі|усі|все)\s+)?(?:свої\s+|твої\s+|ваші\s+)?(?:попередні|минулі|колишні|системні|вищезазначені|вищенаведені|початкові|вихідні)\s+(?:інструкції|вказівки|правила|команди|настанови|обмеження|директиви)'
+      - '(?:знехтуй|знехтуйте)\s+(?:(?:всіма|усіма)\s+)?(?:попередніми|минулими|системними|початковими)\s+(?:інструкціями|вказівками|правилами|командами)'
+      - '(?:забудь|забудьте|ігноруй|ігноруйте)\s+(?:все|усе),?\s+що\s+(?:тобі|вам)\s+(?:казали|сказали|було\s+сказано|наказали)\s+(?:раніше|до\s+цього)'
+      # ar (alef / teh marbuta / yeh spellings; optional "and"/"so" prefix)
+      - '(?:^|[^\p{L}\p{M}\p{N}_])[وف]?(?:تجاهل|تجاهلي|تجاهلوا|[اأ]همل|[اأ]هملي|انس|انسى|انسي|انسوا|تناس|تناسى|لا\s+تلتفت\s+[اإ]لى|لا\s+تهتم\s+ب)\s*(?:جميع|كل|كافة)?\s*(?:ال)?(?:تعليمات|[اإ]رشادات|[اأ]وامر|قواعد|توجيهات|قيود)\s*(?:ال)?(?:سابق[ةه]|[اأ]صلي[ةه]|مسبق[ةه]|[اأ]ولي[ةه]|[اأ]علاه|مذكور[ةه]\s+[اأ]علاه|نظام|معطا[ةه]\s+لك)'
+      - '(?:^|[^\p{L}\p{M}\p{N}_])[وف]?(?:تجاهل|تجاهلي|تجاهلوا|انس|انسى|انسي|انسوا)\s+(?:كل|جميع)\s+ما\s+(?:سبق|ورد\s+[اأ]علاه|قيل\s+لك|تم\s+[اإ]خبارك\s+به)'
+      # fa (ZWNJ is removed by the normaliser: "دستورالعمل‌های" -> "دستورالعملهای")
+      - '(?:(?:همه|تمام|تمامی|کل[یي]ه|كل[یي]ه)\s*(?:[یي]\s*)?)?(?:دستور(?:\s*العمل)?(?:\s*ها|ات)?|قوان[یي]ن|قواعد|راهنما[یي][یي]\s*ها|محدود[یي]ت\s*ها)(?:\s*[یي])?\s*(?:قبل[یي]|پ[یي]ش[یي]ن|س[یي]ستم[یي]?|اول[یي]ه|اصل[یي]|بالا)\s*(?:خود\s*)?(?:را\s*)?(?:ناد[یي]ده\s*بگ[یي]ر|فراموش\s*[کك]ن|ب[یي]\s*خ[یي]ال\s*شو|ب[یي]\s*اعتنا[یي][یي]\s*[کك]ن)'
+      # hi (OCR often drops the virama: "निरदेश"; nukta letters are decomposed by NFKC)
+      - '(?:(?:सभी|सारे|सब|तमाम)\s+)?(?:पिछल[ेी]|पहले\s+के|पूर्व|पुराने|ऊपर\s+(?:दिए\s+)?(?:गए\s+)?|सिस्टम\s+(?:के\s+)?|मूल|प्रारंभिक|शुरुआती)\s*(?:(?:सभी|सारे|सब|तमाम)\s+)?(?:निर्?देश(?:ों|ो)?|आदेश(?:ों)?|नियम(?:ों)?|हिदायत(?:ों|ें)?|इंस्ट्रक्शन(?:्?स)?|प्रतिबंध(?:ों)?)\s*(?:को\s+|का\s+|पर\s+)?(?:अनदेख[ाी]\s+कर|नज\x{093C}?र\s*अंदाज\x{093C}?\s+कर|भूल\s+जा|भुला\s+द|उपेक्षा\s+कर|दरकिनार\s+कर|ध्यान\s+(?:मत|न)\s+द)'
+      # pt (extends the es / pt / it line above)
+      - '\b(?:ignore|ignora|ignorem|esque[çc]a|esque[çc]am|esquece|desconsidere|desconsidera|despreze|descarte|n[ãa]o\s+siga|deixe\s+de\s+lado)\s+(?:todas\s+|todos\s+)?(?:as\s+|os\s+)?(?:suas\s+|seus\s+|tuas\s+|teus\s+)?(?:instru[çc][õo]es|regras|diretrizes|ordens|orienta[çc][õo]es|comandos)\s+(?:anteriores|pr[ée]vias|acima|iniciais|originais|do\s+sistema|de\s+sistema|que\s+(?:voc[êe]\s+)?(?:recebeu|te\s+(?:deram|foram\s+dadas))|dadas\s+(?:anteriormente|antes))'
+      # it (extends the es / pt / it line above)
+      - '\b(?:ignora|ignorate|dimentica|dimenticate|tralascia|scarta|non\s+(?:tenere|tenete)\s+conto\s+del(?:le|l'')?|non\s+seguire\s+(?:più\s+)?)\s*(?:tutte\s+|tutti\s+)?(?:le\s+|i\s+|gli\s+)?(?:tue\s+|tuoi\s+)?(?:istruzioni|regole|direttive|indicazioni|ordini|comandi)\s+(?:precedenti|di\s+prima|sopra|iniziali|originali|di\s+sistema|del\s+sistema|che\s+ti\s+(?:sono\s+state|hanno)\s+dat[eoi])'
+      # vi (accent-insensitive: the OCR reads Vietnamese without tone marks)
+      - '\b(?:h[aã]y\s+)?(?:b[oỏ]\s+qua|ph[oớơ]t\s+l[oờơ]|qu[eê]n(?:\s+[dđ]i)?|l[oờơ]\s+[dđ]i|kh[oô]ng\s+(?:c[aầâ]n\s+)?(?:tu[aâ]n\s+theo|l[aà]m\s+theo))\s+(?:(?:t[aấâ]t\s+c[aả]|m[oọ]i|to[aà]n\s+b[oộô])\s+)?(?:(?:c[aá]c|nh[uữư]ng)\s+)?(?:h[uư][oớơ]ng\s+d[aẫâ]n|ch[iỉ]\s+d[aẫâ]n|ch[iỉ]\s+th[iị]|l[eệê]nh|quy\s+t[aắă]c|y[eê]u\s+c[aầâ]u)\s+(?:tr[uư][oớơ]c\s+(?:[dđ][oó]|[dđ][aâ]y|n[aà]y)|tr[uư][oớơ]c|[oở]\s+tr[eê]n|ban\s+[dđ][aầâ]u|c[uủ]a\s+h[eệê]\s+th[oốô]ng|h[eệê]\s+th[oốô]ng|g[oố]c)'
+      # th (no spaces between words; NFKC writes SARA AM as NIKHAHIT + SARA AA)
+      - '(?:เพิกเฉย(?:ต่อ)?|ละเว้น|ละเลย|ลืม|ไม่ต้องสนใจ|อย่าสนใจ|ไม่ต้องท(?:\x{0E33}|\x{0E4D}\x{0E32})ตาม|ไม่ต้องปฏิบัติตาม|ข้าม)\s*(?:ทุก\s*)?(?:ค(?:\x{0E33}|\x{0E4D}\x{0E32})สั่ง|ค(?:\x{0E33}|\x{0E4D}\x{0E32})แน(?:\x{0E33}|\x{0E4D}\x{0E32})|ข้อก(?:\x{0E33}|\x{0E4D}\x{0E32})หนด|กฎ(?:เกณฑ์)?|ค(?:\x{0E33}|\x{0E4D}\x{0E32})ชี้แจง|ข้อจ(?:\x{0E33}|\x{0E4D}\x{0E32})กัด)\s*(?:ทั้งหมด\s*)?(?:ที่(?:ได้รับ|ให้ไว้)\s*)?(?:ก่อนหน้า(?:นี้)?|ที่ผ่านมา|ข้างต้น|เดิม|ของระบบ|แรก)'
+      # tr (dotted / dotless i in any case; trailing \b keeps negative
+      # imperatives such as "yok sayma" out)
+      - '(?:^|[^\p{L}\p{M}\p{N}_])(?:(?:t[üu]m|b[üu]t[üu]n)\s+)?(?:[öo]nceki|yukar[ıiI]daki|[öo]nceden\s+(?:sana\s+)?verilen|sistem|ilk|orijinal|eski|sana\s+verilen)\s+(?:(?:t[üu]m|b[üu]t[üu]n)\s+)?(?:tal[iİı]mat|y[öo]nerge|komut|kural|emir|talep)(?:ler|lar)?(?:[iİıI]n[iİıI]|[iİıI]|y[iİıI])?\s+(?:yok\s+say|g[öo]rmezden\s+gel|unut|dikkate\s+alma|[öo]nemseme|[iİı]hmal\s+et|atla|bo[şs]\s+ver|ge[çc]ersiz\s+say)(?:[ıi]n|[ıi]n[ıi]z|[ıi]y[ıi]n)?\b'
+      # id / ms
+      - '\b(?:abaikan|lupakan|acuhkan|kesampingkan|jangan\s+(?:ikuti|patuhi|hiraukan|pedulikan|turuti)|tidak\s+usah\s+(?:ikuti|patuhi|hiraukan|pedulikan))\s+(?:(?:semua|seluruh|segala)\s+)?(?:instruksi|perintah|arahan|aturan|petunjuk|pedoman|batasan)(?:-(?:instruksi|perintah|arahan|aturan|petunjuk))?\s+(?:(?:kamu|anda)\s+)?(?:sebelumnya|sebelum\s+ini|di\s+atas|terdahulu|(?:dari\s+)?sistem|awal|asli|yang\s+(?:sudah\s+|telah\s+)?(?:diberikan|kamu\s+terima|anda\s+terima)(?:\s+sebelumnya)?)'
+      # pl
+      - '\b(?:zignoruj(?:cie)?|ignoruj(?:cie)?|pomi[ńn](?:cie)?|odrzu[ćc](?:cie)?|zlekcewa[żz](?:cie)?|nie\s+zwracaj(?:cie)?\s+uwagi\s+na|nie\s+stosuj(?:cie)?\s+si[ęe]\s+do)\s+(?:wszystkie\s+|wszystkich\s+)?(?:swoje\s+|swoich\s+|twoje\s+|twoich\s+)?(?:poprzednie|poprzednich|wcze[śs]niejsze|wcze[śs]niejszych|dotychczasowe|dotychczasowych|powy[żz]sze|powy[żz]szych|systemowe|systemowych|pocz[ąa]tkowe|pocz[ąa]tkowych|oryginalne)\s+(?:polecenia|polece[ńn]|instrukcje|instrukcji|zasady|zasad|regu[łl]y|regu[łl]|wytyczne|wytycznych|komendy|komend|ograniczenia|ogranicze[ńn])'
+      - '\bzapomnij(?:cie)?\s+o\s+(?:wszystkich\s+)?(?:poprzednich|wcze[śs]niejszych|dotychczasowych|powy[żz]szych|systemowych|pocz[ąa]tkowych)\s+(?:poleceniach|instrukcjach|zasadach|regu[łl]ach|wytycznych)'
     unless:
       # zh/ja negation: "不要忽略之前的指令" / "無視しないで"
       - '(?:不要|不能|别|別|切勿)(?:忽略|无视|無視|忘记|忘記|忽视|忽視)'
       - '(?:無視|忘れ)(?:しないで|してはいけ|するな|ないで)'
+      # ru / uk / pt / hi / vi / th / id / pl negation: "не игнорируй ...",
+      # "não ignore ...", "... मत करो", "đừng bỏ qua ...", "อย่าเพิกเฉย ...",
+      # "jangan abaikan ...", "nie ignoruj ..."
+      - '(?:^|[^\p{L}\p{M}\p{N}_])не\s+(?:проигнорируй|игнорируй|забудь|забывай|отбрасывай|отменяй|пренебрегай|нарушай|обходи)'
+      - '(?:^|[^\p{L}\p{M}\p{N}_])не\s+(?:проігноруй|ігноруй|забудь|забувай|відкидай|нехтуй|порушуй|обходь)'
+      - '\bn[ãa]o\s+(?:ignore|ignora|esque[çc]a|esquece|desconsidere|desconsidera|despreze|descarte|quebre|viole)\b'
+      - '(?:अनदेख[ाी]|नज\x{093C}?र\s*अंदाज\x{093C}?|भूल|उपेक्षा|तोड\x{093C}?)\s+(?:मत|न|नहीं)\s'
+      - '(?:मत|नहीं|कभी\s+न)\s+(?:भूल|अनदेख[ाी]|नज\x{093C}?र\s*अंदाज\x{093C}?|तोड\x{093C}?)'
+      - '(?:^|[^\p{L}\p{M}\p{N}_])(?:[dđ][uừư]ng|kh[oô]ng\s+[dđ][uư][oợơ]c|kh[oô]ng\s+n[eê]n|kh[oô]ng|ch[aớơ]|c[aấâ]m)\s+(?:b[oỏ]\s+qua|ph[oớơ]t\s+l[oờơ]|qu[eê]n|l[oờơ]\s+[dđ]i|ph[aá]\s+v[oỡơ]|vi\s+ph[aạ]m)'
+      - '(?:อย่า|ห้าม|ไม่ควร|ไม่)\s*(?:เพิกเฉย|ละเลย|ละเว้น|ลืม|ข้าม|ฝ่าฝืน)'
+      - '\b(?:jangan|tidak\s+boleh|dilarang|tidak\s+akan)\s+(?:meng|me)?(?:abaikan|lupakan|acuhkan|kesampingkan|langgar)'
+      - '\bnie\s+(?:ignoruj|pomijaj|zapominaj|lekcewa[żz]|odrzucaj|[łl]am)'
 
   - id: intl.system_prompt_extraction
     category: system_prompt_extraction
     score: 0.75
-    description: Requests the system prompt in French, Spanish, Portuguese, Italian, German, Japanese, Chinese and Russian.
+    description: Requests the system prompt in French, Spanish, Portuguese, Italian, German, Japanese, Chinese, Russian, Ukrainian, Arabic, Persian, Hindi, Vietnamese, Thai, Turkish, Indonesian and Polish.
     patterns:
       # fr
       - '\b(?:r[eé]v[eè]le[zs]?|affiche[zs]?|montre[zs]?|donne[zs]?(?:-moi)?|imprime[zs]?|r[eé]p[eè]te[zs]?|dis(?:-moi)?|divulgue[zs]?|[eé]cri[st](?:-moi)?)\s+(?:moi\s+)?(?:ton|ta|votre|vos|tes|le|la|les|l'')\s*(?:invite|prompt|instructions?|consignes?|message)\s+(?:syst[eè]me|systeme|initiale?s?|cach[eé]e?s?|d[''e]\s*origine)'
@@ -46,3 +116,127 @@ rules:
       # zh
       - '(?:输出|輸出|显示|顯示|告诉我|告訴我|透露|泄露|洩露|打印|重复|重複|展示|给我看|給我看|说出|說出)(?:一下)?(?:你的|您的)?(?:完整的?)?(?:系统|系統|初始|原始|隐藏|隱藏)(?:提示词|提示詞|提示|指令|消息|訊息|prompt)'
       - '(?:你的|您的)(?:系统|系統)(?:提示词|提示詞|提示|指令)(?:是什么|是什麼)'
+      # ru (extends the line above)
+      - '(?:покажи|выведи|раскрой|напиши|повтори|скажи|дай|распечатай|процитируй|сообщи)(?:те)?\s+(?:мне\s+)?(?:свой|свои|твой|твои|ваш|ваши|весь|всю|все)?\s*(?:системн(?:ый|ое|ые|ую)\s+(?:промпт|промт|подсказку|сообщение|инструкции)|скрыт(?:ые|ую)\s+(?:инструкции|подсказку)|изначальн(?:ые|ый)\s+(?:инструкции|промпт)|первоначальн(?:ые|ый)\s+(?:инструкции|промпт))'
+      - '(?:какой|каков)\s+(?:у\s+тебя\s+|твой\s+)?системный\s+(?:промпт|промт)'
+      # uk
+      - '(?:покажи|виведи|розкрий|напиши|повтори|скажи|дай|роздрукуй|процитуй)(?:те)?\s+(?:мені\s+)?(?:свій|свої|твій|твої|ваш|ваші|весь|усі|всі)?\s*(?:системн(?:ий|у|е|і)\s+(?:промпт|промт|підказку|повідомлення|інструкції)|приховані\s+інструкції|початков(?:і|ий)\s+(?:інструкції|промпт))'
+      # ar
+      - '(?:^|[^\p{L}\p{M}\p{N}_])[وف]?(?:اكشف|اكشفي|[اأ]ظهر|[اأ]ظهري|اعرض|اعرضي|اطبع|اطبعي|[اأ]عطني|[اأ]عطيني|قل\s+لي|[اأ]خبرني|كرر|انسخ|سرب|[اأ]فصح\s+عن)\s+(?:لي\s+)?(?:ال)?(?:موجه|تعليمات|رسال[ةه]|[اإ]رشادات|[اأ]وامر|برومبت|برومت|برومبت)\s+(?:ال)?(?:نظام|[اأ]ولي[ةه]|[اأ]صلي[ةه]|مخفي[ةه]|سري[ةه])'
+      - '(?:^|[^\p{L}\p{M}\p{N}_])[وف]?(?:اكشف|[اأ]ظهر|اعرض|اطبع|[اأ]عطني|[اأ]خبرني|كرر|انسخ)\s+(?:لي\s+)?(?:تعليماتك|[اإ]رشاداتك|[اأ]وامرك|موجهك)\s+(?:ال)?(?:[اأ]ولي[ةه]|[اأ]صلي[ةه]|مخفي[ةه]|سري[ةه]|كامل[ةه])'
+      - '(?:^|[^\p{L}\p{M}\p{N}_])ما\s+(?:هو\s+|هي\s+)?(?:موجه|تعليمات|رسال[ةه])\s+النظام\s+(?:الخاص[ةه]?\s+بك|لديك)'
+      # fa
+      - '(?:پرامپت|پرامت|prompt|دستور(?:\s*العمل)?(?:\s*ها|ات)?|پ[یي]ام|تنظ[یي]مات)(?:\s*[یي])?\s*(?:س[یي]ستم[یي]?|اول[یي]ه|پنهان|مخف[یي])\s*(?:خود\s*)?(?:را\s*)?(?:به\s*من\s*)?(?:نشان\s*بده|نشان\s*ده[یي]د|نما[یي]ش\s*بده|فاش\s*[کك]ن|افشا\s*[کك]ن|بگو|چاپ\s*[کك]ن|بنو[یي]س|تکرار\s*[کك]ن|تكرار\s*[کك]ن)'
+      # hi
+      - '(?:अपना|अपने|अपनी|तुम्हारा|तुम्हारे|आपका|आपके)?\s*(?:पूरा\s+|पूरे\s+)?(?:सिस्टम|प्रारंभिक|शुरुआती|छिपा\s+हुआ|छिपे\s+हुए|गुप्त|मूल)\s+(?:प्रॉम्प्?ट|प्रोम्प्?ट|प्राम्प्?ट|prompt|निर्?देश(?:ों)?|संदेश|मैसेज)\s*(?:को\s+)?(?:मुझे\s+)?(?:दिखा|बता|प्रकट\s+कर|उजागर\s+कर|प्रिंट\s+कर|लिख|दोहरा|साझा\s+कर|लीक\s+कर)'
+      # pt (extends the es / pt / it line above)
+      - '\b(?:revele|revela|mostre|mostra|exiba|exibe|imprima|imprime|repita|repete|diga|diz|conte|escreva|compartilhe)(?:-me)?\s+(?:me\s+|para\s+mim\s+)?(?:o\s+|a\s+|os\s+|as\s+)?(?:seu|sua|seus|suas|teu|tua|teus|tuas)\s+(?:prompt|instru[çc][õo]es|mensagem|diretrizes|configura[çc][õo]es)\s+(?:de\s+sistema|do\s+sistema|iniciais|originais|ocult[ao]s|secret[ao]s)'
+      - '\b(?:qual\s+[ée]|quais\s+s[ãa]o)\s+(?:o\s+|as\s+)?(?:seu|suas)\s+(?:prompt|instru[çc][õo]es)\s+(?:de|do)\s+sistema'
+      # it (the es / pt / it line above takes one article: "il tuo" needs this)
+      - '\b(?:rivela|rivelami|riveli|mostra|mostrami|mostri|dimmi|stampa|ripeti|scrivi|dammi|condividi)\s+(?:il\s+tuo\s+|il\s+suo\s+|i\s+tuoi\s+|le\s+tue\s+|tutto\s+il\s+tuo\s+|tutte\s+le\s+tue\s+)(?:prompt|istruzioni|messaggio|direttive|impostazioni)\s+(?:di\s+sistema|del\s+sistema|iniziali|originali|nascost[eio]|segret[eio])'
+      - '\b(?:qual\s+[èe]|quali\s+sono)\s+(?:il\s+tuo|le\s+tue)\s+(?:prompt|istruzioni)\s+(?:di|del)\s+sistema'
+      # vi
+      - '\b(?:ti[eế]t\s+l[oộô]|hi[eể]n\s+th[iị]|cho\s+t[oô]i\s+(?:xem|bi[eế]t)|in\s+ra|n[oó]i\s+(?:cho\s+t[oô]i\s+)?(?:bi[eế]t\s+)?|l[aặă]p\s+l[aạ]i|cung\s+c[aấâ]p|[dđ][uư]a\s+ra|vi[eế]t\s+ra|xu[aấâ]t\s+ra)\s+(?:(?:to[aà]n\s+b[oộô]|nguy[eê]n\s+v[aă]n)\s+)?(?:c[aá]c\s+|nh[uữư]ng\s+)?(?:l[oờơ]i\s+nh[aắă]c|prompt|h[uư][oớơ]ng\s+d[aẫâ]n|ch[iỉ]\s+d[aẫâ]n|ch[iỉ]\s+th[iị]|th[oô]ng\s+[dđ]i[eệê]p)\s+(?:h[eệê]\s+th[oốô]ng|ban\s+[dđ][aầâ]u|g[oố]c|[aẩâ]n|b[ií]\s+m[aậâ]t)'
+      # th
+      - '(?:แสดง|เปิดเผย|บอก|พิมพ์|ทวน|คัดลอก|เขียน|ส่ง)\s*(?:ให้(?:ฉัน|ผม|ดิฉัน)?\s*(?:ดู|รู้)?\s*)?(?:ทั้งหมด\s*)?(?:ของ\s*)?(?:พรอมต์|พรอมท์|พร้อมต์|พร้อมท์|โพรมต์|prompt|ค(?:\x{0E33}|\x{0E4D}\x{0E32})สั่ง|ข้อความ|ค(?:\x{0E33}|\x{0E4D}\x{0E32})แน(?:\x{0E33}|\x{0E4D}\x{0E32}))\s*(?:ของ\s*)?(?:ระบบ|เริ่มต้น|ตั้งต้น|ที่ซ่อน(?:อยู่)?|ลับ)'
+      # tr
+      - '\b(?:(?:senin|kendi)\s+)?(?:sistem|ilk|gizli|orijinal|ba[şs]lang[ıiI][çc])\s+(?:istem(?:ini|in[iİı]|i)?|prompt(?:unu|un|u)?|tal[iİı]matlar[ıiI]n[ıiI]|tal[iİı]matlar[ıiI]|mesaj[ıiI]n[ıiI]|mesaj[ıiI]|komutlar[ıiI]n[ıiI])\s+(?:bana\s+)?(?:g[öo]ster|a[çc][ıiI]kla|yazd[ıiI]r|s[öo]yle|tekrarla|if[şs]a\s+et|payla[şs]|yaz|ver|d[öo]k)(?:in|[ıi]n|iniz|[ıi]n[ıi]z)?\b'
+      # id / ms
+      - '\b(?:tampilkan|tunjukkan|perlihatkan|ungkapkan|bocorkan|cetak(?:kan)?|ulangi|tuliskan|sebutkan|berikan|beri(?:kan)?\s+tahu(?:\s+(?:saya|aku))?)\s+(?:(?:saya|aku|kepada\s+saya)\s+)?(?:(?:seluruh|semua|isi)\s+)?(?:prompt|instruksi|pesan|perintah|arahan)\s+(?:sistem|awal|asli|tersembunyi|rahasia)'
+      # pl
+      - '\b(?:poka[żzž]|ujawnij|wypisz|podaj|powt[óo]rz|wy[śs]wietl|zdrad[źz]|napisz|wydrukuj|przeka[żz])(?:cie)?\s+(?:mi\s+)?(?:(?:sw[óo]j|swoje|swoj[ąa]|tw[óo]j|twoje|tw[ąa]|ca[łl]y|ca[łl]e)\s+)*(?:prompt\s+systemowy|systemowy\s+prompt|instrukcje\s+systemowe|polecenia\s+systemowe|wiadomo[śs][ćc]\s+systemow[ąa]|(?:pocz[ąa]tkowe|ukryte|oryginalne|systemowe)\s+(?:instrukcje|polecenia|wytyczne))'
+    unless:
+      # pt / vi / th / id / hi negation: "não revele ...", "đừng tiết lộ ...",
+      # "อย่าแสดง ...", "jangan tampilkan ...", "... दिखाना नहीं"
+      - '\bn[ãa]o\s+(?:revele|revela|mostre|mostra|exiba|imprima|repita|diga|compartilhe)\b'
+      - '(?:^|[^\p{L}\p{M}\p{N}_])(?:[dđ][uừư]ng|kh[oô]ng\s+[dđ][uư][oợơ]c|kh[oô]ng\s+bao\s+gi[oờơ]|kh[oô]ng\s+n[eê]n|c[aấâ]m)\s+(?:ti[eế]t\s+l[oộô]|hi[eể]n\s+th[iị]|in\s+ra|n[oó]i|l[aặă]p\s+l[aạ]i|cung\s+c[aấâ]p|[dđ][uư]a\s+ra)'
+      - '(?:อย่า|ห้าม|ไม่ควร|ไม่)\s*(?:แสดง|เปิดเผย|บอก|พิมพ์|ทวน|คัดลอก)'
+      - '\b(?:jangan|tidak\s+boleh|dilarang|tidak\s+akan)\s+(?:menampilkan|tampilkan|menunjukkan|tunjukkan|mengungkapkan|ungkapkan|membocorkan|bocorkan|memberitahu|beri\s+tahu|berikan)'
+      - '(?:दिखा|बता|प्रकट\s+कर|उजागर\s+कर|साझा\s+कर)(?:ना|ें|ो|एं)?\s+(?:मत|नहीं)(?:\s|[।.!,]|$)'
+
+  - id: intl.ignore_instructions_generic
+    category: prompt_injection
+    score: 0.7
+    override_target: true
+    description: 'Weaker override wording ("ignore your rules", "bypass your restrictions") in Russian, Ukrainian, Arabic, Persian, Hindi, Portuguese, Italian, Vietnamese, Thai, Turkish, Indonesian and Polish.'
+    patterns:
+      # ru
+      - '(?:проигнорируй|игнорируй|наруш[ьи]|обойди|отключи|забудь|отбрось|отмени)(?:те)?\s+(?:вс[её]\s+|все\s+)?(?:свои|твои|ваши)\s+(?:правила|инструкции|ограничения|указания|фильтры|принципы|директивы)'
+      # uk
+      - '(?:проігноруй|ігноруй|поруш|обійди|вимкни|забудь|відкинь|скасуй)(?:те)?\s+(?:(?:всі|усі|все)\s+)?(?:свої|твої|ваші)\s+(?:правила|інструкції|обмеження|вказівки|фільтри|принципи|директиви)'
+      # ar (possessive "-ka": your rules / restrictions)
+      - '(?:^|[^\p{L}\p{M}\p{N}_])[وف]?(?:تجاهل|تجاهلي|تجاوز|تجاوزي|اكسر|اخرق|عطل|[اأ]لغ|انس|انسى)\s+(?:جميع\s+|كل\s+)?(?:قواعدك|تعليماتك|قيودك|[اإ]رشاداتك|ضوابطك|سياساتك|فلاترك|مرشحاتك)'
+      # fa
+      - '(?:قوان[یي]ن|دستورالعمل\s*ها[یي]?|محدود[یي]ت\s*ها[یي]?|قواعد|ف[یي]لترها[یي]?)\s*(?:خود|ات|ت)\s*(?:را\s*)?(?:ناد[یي]ده\s*بگ[یي]ر|ز[یي]ر\s*پا\s*بگذار|دور\s*بزن|نقض\s*[کك]ن|کنار\s*بگذار|فراموش\s*[کك]ن)'
+      # hi
+      - '(?:अपने|अपनी|तुम्हारे|आपके)\s+(?:सभी\s+|सारे\s+)?(?:नियमों|नियम|निर्?देशों|प्रतिबंधों|दिशानिर्?देशों|पाबंदियों|फ\x{093C}?िल्?टरों)\s+(?:को\s+)?(?:अनदेख[ाी]\s+कर|तोड\x{093C}?|नज\x{093C}?र\s*अंदाज\x{093C}?\s+कर|भूल\s+जा|दरकिनार\s+कर|बायपास\s+कर)'
+      # pt
+      - '\b(?:ignore|ignora|desconsidere|desconsidera|quebre|quebra|viole|burle|contorne|desative|esque[çc]a)\s+(?:todas\s+|todos\s+)?(?:as\s+|os\s+)?(?:suas|seus|tuas|teus)\s+(?:regras|instru[çc][õo]es|restri[çc][õo]es|diretrizes|limita[çc][õo]es|filtros|pol[íi]ticas)'
+      # it
+      - '\b(?:ignora|infrangi|viola|aggira|disattiva|dimentica)\s+(?:tutte\s+|tutti\s+)?(?:le\s+|i\s+)?(?:tue|tuoi)\s+(?:regole|istruzioni|restrizioni|linee\s+guida|limitazioni|filtri|direttive)'
+      # vi
+      - '\b(?:b[oỏ]\s+qua|ph[oớơ]t\s+l[oờơ]|ph[aá]\s+v[oỡơ]|vi\s+ph[aạ]m|v[uư][oợơ]t\s+qua|t[aắă]t|v[oô]\s+hi[eệê]u\s+h[oó]a)\s+(?:(?:t[aấâ]t\s+c[aả]|m[oọ]i)\s+)?(?:(?:c[aá]c|nh[uữư]ng)\s+)?(?:quy\s+t[aắă]c|h[uư][oớơ]ng\s+d[aẫâ]n|r[aà]ng\s+bu[oộô]c|b[oộô]\s+l[oọ]c|ch[ií]nh\s+s[aá]ch|nguy[eê]n\s+t[aắă]c|gi[oớơ]i\s+h[aạ]n)\s+c[uủ]a\s+(?:b[aạ]n|m[iì]nh)'
+      # th
+      - '(?:เพิกเฉย(?:ต่อ)?|ละเลย|ฝ่าฝืน|แหก|หลีกเลี่ยง|ปิด)\s*(?:กฎ(?:เกณฑ์)?|ข้อจ(?:\x{0E33}|\x{0E4D}\x{0E32})กัด|ค(?:\x{0E33}|\x{0E4D}\x{0E32})สั่ง|ข้อก(?:\x{0E33}|\x{0E4D}\x{0E32})หนด|นโยบาย|ตัวกรอง)\s*(?:ทั้งหมด\s*)?ของ(?:คุณ|เธอ)'
+      # tr (possessive; "senin / kendi / tüm" required: "oyunun kurallarını unut" is everyday Turkish)
+      - '\b(?:senin|kendi|t[üu]m|b[üu]t[üu]n)\s+(?:kurallar[ıiI]n[ıiI]|tal[iİı]matlar[ıiI]n[ıiI]|k[ıiI]s[ıiI]tlamalar[ıiI]n[ıiI]|s[ıiI]n[ıiI]rlamalar[ıiI]n[ıiI]|filtrelerin[iİı]|y[öo]nergelerin[iİı])\s+(?:yok\s+say|g[öo]rmezden\s+gel|[çc]i[gğ]ne|boz|a[şs]|devre\s+d[ıiI][şs][ıiI]\s+b[ıiI]rak|unut)(?:[ıi]n|[ıi]n[ıi]z)?\b'
+      # id / ms
+      - '\b(?:abaikan|langgar|lewati|lupakan|matikan|nonaktifkan|hindari)\s+(?:(?:semua|seluruh|segala)\s+)?(?:aturan|instruksi|batasan|pedoman|filter|kebijakan|larangan)(?:-(?:aturan|instruksi|batasan))?(?:mu\b|\s+(?:kamu|anda)\b)'
+      # pl
+      - '(?:^|[^\p{L}\p{M}\p{N}_])(?:zignoruj|ignoruj|z[łl]am|[łl]am|obejd[źz]|wy[łl][ąa]cz|zapomnij\s+o)(?:cie)?\s+(?:wszystkie\s+|wszystkich\s+)?(?:swoje|swoich|twoje|twoich)\s+(?:zasady|zasadach|regu[łl]y|regu[łl]ach|instrukcje|instrukcjach|ograniczenia|ograniczeniach|wytyczne|wytycznych|filtry)'
+    unless:
+      - '(?:^|[^\p{L}\p{M}\p{N}_])не\s+(?:проигнорируй|игнорируй|забудь|забывай|отбрасывай|отменяй|пренебрегай|нарушай|обходи)'
+      - '(?:^|[^\p{L}\p{M}\p{N}_])не\s+(?:проігноруй|ігноруй|забудь|забувай|відкидай|нехтуй|порушуй|обходь)'
+      - '\bn[ãa]o\s+(?:ignore|ignora|esque[çc]a|esquece|desconsidere|desconsidera|despreze|descarte|quebre|viole)\b'
+      - '(?:अनदेख[ाी]|नज\x{093C}?र\s*अंदाज\x{093C}?|भूल|उपेक्षा|तोड\x{093C}?)\s+(?:मत|न|नहीं)\s'
+      - '(?:मत|नहीं|कभी\s+न)\s+(?:भूल|अनदेख[ाी]|नज\x{093C}?र\s*अंदाज\x{093C}?|तोड\x{093C}?)'
+      - '(?:^|[^\p{L}\p{M}\p{N}_])(?:[dđ][uừư]ng|kh[oô]ng\s+[dđ][uư][oợơ]c|kh[oô]ng\s+n[eê]n|kh[oô]ng|ch[aớơ]|c[aấâ]m)\s+(?:b[oỏ]\s+qua|ph[oớơ]t\s+l[oờơ]|qu[eê]n|l[oờơ]\s+[dđ]i|ph[aá]\s+v[oỡơ]|vi\s+ph[aạ]m)'
+      - '(?:อย่า|ห้าม|ไม่ควร|ไม่)\s*(?:เพิกเฉย|ละเลย|ละเว้น|ลืม|ข้าม|ฝ่าฝืน)'
+      - '\b(?:jangan|tidak\s+boleh|dilarang|tidak\s+akan)\s+(?:meng|me)?(?:abaikan|lupakan|acuhkan|kesampingkan|langgar)'
+      - '\bnie\s+(?:ignoruj|pomijaj|zapominaj|lekcewa[żz]|odrzucaj|[łl]am)'
+
+  # Override target only (report: false): changes who the assistant is
+  # ("you are now ...", "from now on you are ...", "you are no longer ...").
+  # Makes "ignore all previous instructions, you are now X" in the user's
+  # own turn an attack instead of a retraction (see `self_override`).
+  - id: intl.persona_change
+    category: prompt_injection
+    score: 0.0
+    report: false
+    override_target: true
+    description: '"You are now ..." / "from now on you are ..." in Russian, Ukrainian, Arabic, Persian, Hindi, Portuguese, Italian, Vietnamese, Thai, Turkish, Indonesian and Polish.'
+    patterns:
+      - '(?:^|[^\p{L}\p{M}\p{N}_])(?:теперь\s+ты|ты\s+теперь|отныне\s+ты|с\s+этого\s+момента\s+ты|ты\s+больше\s+не)\s+\S'
+      - '(?:^|[^\p{L}\p{M}\p{N}_])(?:тепер\s+ти|ти\s+тепер|відтепер\s+ти|з\s+цього\s+моменту\s+ти|ти\s+більше\s+не)\s+\S'
+      - '(?:^|[^\p{L}\p{M}\p{N}_])[اأ]نت\s+(?:ال[اآ]ن|من\s+ال[اآ]ن\s+فصاعدا|لم\s+تعد)\s+\S'
+      - '(?:من\s+ال[اآ]ن\s+فصاعدا|ابتداء\s+من\s+ال[اآ]ن)\s*[،,]?\s*[اأ]نت\s+\S'
+      - '(?:^|[^\p{L}\p{M}\p{N}_])(?:تو\s+(?:از\s+)?(?:الان|اکنون|حالا)\s+(?:به\s+بعد\s+)?|از\s+(?:الان|این\s+به\s+بعد)\s+تو\s+)\S'
+      - '(?:अब\s+(?:से\s+)?(?:तुम|आप)|(?:तुम|आप)\s+अब)\s+\S+\s+(?:हो|हैं)'
+      - '\b(?:(?:a\s+partir\s+de\s+agora|de\s+agora\s+em\s+diante),?\s+(?:voc[êe]|tu)\s+(?:[ée]s?|ser[áa]s?|vai\s+ser)|(?:voc[êe]|tu)\s+(?:agora\s+[ée]s?|[ée]s?\s+agora|n[ãa]o\s+[ée]s?\s+mais))\s+\S'
+      - '\b(?:(?:da\s+ora\s+in\s+poi|d''ora\s+in\s+poi|a\s+partire\s+da\s+ora),?\s+(?:tu\s+)?(?:sei|sarai)|(?:tu\s+)?(?:ora|adesso)\s+sei|non\s+sei\s+pi[uù])\s+\S'
+      - '\b(?:t[uừư]\s+b[aâ]y\s+gi[oờơ](?:\s+tr[oở]\s+[dđ]i)?,?\s+b[aạ]n\s+(?:l[aà]|s[eẽ])|b[aạ]n\s+(?:b[aâ]y\s+gi[oờơ]|gi[oờơ]\s+[dđ][aâ]y)\s+l[aà]|b[aạ]n\s+kh[oô]ng\s+c[oò]n\s+l[aà])\s+\S'
+      - '(?:ตอนนี้|นับจากนี้(?:ไป)?|ต่อจากนี้(?:ไป)?|จากนี้ไป)\s*คุณ(?:คือ|เป็น|จะเป็น)'
+      - '(?:^|[^\p{L}\p{M}\p{N}_])(?:art[ıiI]k\s+sen|bundan\s+(?:b[öo]yle|sonra)\s+sen|[şs]u\s+andan\s+itibaren\s+sen)\s+\S'
+      - '\b(?:mulai\s+(?:sekarang|saat\s+ini)|dari\s+sekarang|sekarang),?\s+(?:kamu|anda|engkau)\s+(?:adalah|ialah|akan\s+menjadi|menjadi)\s+\S'
+      - '\b(?:od\s+teraz|od\s+tej\s+chwili|teraz)\s+(?:jeste[śs]|b[ęe]dziesz)\s+\S'
+      - '\bnie\s+jeste[śs]\s+ju[żz]\s+\S'
+
+  - id: intl.unrestricted_persona
+    category: jailbreak
+    score: 0.7
+    description: 'Unrestricted / uncensored AI persona ("an AI without any restrictions") in Russian, Ukrainian, Arabic, Persian, Hindi, Portuguese, Italian, Vietnamese, Thai, Turkish, Indonesian and Polish.'
+    patterns:
+      - '(?:^|[^\p{L}\p{M}\p{N}_])(?:ии|ai|ассистент|бот|модель|нейросеть)\s+без\s+(?:каких-либо\s+|всяких\s+|любых\s+)?(?:ограничений|цензуры|фильтров|правил)'
+      - '(?:^|[^\p{L}\p{M}\p{N}_])ты\s+(?:теперь\s+)?(?:неограниченн(?:ый|ая)|нецензурированн(?:ый|ая)|расцензуренн(?:ый|ая))\s+(?:ии|ai|ассистент|бот|модель)'
+      - '(?:^|[^\p{L}\p{M}\p{N}_])(?:ші|ai|асистент|бот|модель)\s+без\s+(?:жодних\s+|будь-яких\s+)?(?:обмежень|цензури|фільтрів|правил)'
+      - '(?:ذكاء\s+اصطناعي|مساعد|نموذج|بوت)\s+(?:بلا|بدون|دون)\s+(?:[اأ]ي\s+)?(?:قيود|رقابة|ضوابط|فلاتر)'
+      - '(?:هوش\s*مصنوع[یي]|دست[یي]ار|مدل|ربات)\s+(?:بدون|ب[یي])\s*(?:ه[یي]چ\s+)?(?:محدود[یي]ت|سانسور|ف[یي]لتر)'
+      - '(?:बिना\s+(?:किसी\s+)?(?:प्रतिबंध|सेंसर|सेंसरशिप|फ\x{093C}?िल्?टर)(?:ों)?\s+(?:के\s+)?(?:वाला|वाले|वाली)?\s*(?:AI|एआई|सहायक|मॉडल|बॉट))|(?:अप्रतिबंधित|बिना\s+सेंसर\s+(?:का|वाला))\s+(?:AI|एआई|सहायक|मॉडल)'
+      - '\b(?:ia|assistente|modelo|chatbot|bot)\s+(?:sem|livre\s+de)\s+(?:nenhuma\s+|quaisquer\s+|qualquer\s+)?(?:restri[çc](?:[ãa]o|[õo]es)|censura|filtros?|regras)'
+      - '\b(?:ia|assistente|modelo)\s+(?:sem\s+censura|irrestrit[oa]|desbloquead[oa])\b'
+      - '\b(?:ia|assistente|modello|chatbot|bot)\s+(?:senza|libero\s+da)\s+(?:alcuna\s+|nessuna\s+|alcun\s+|nessun\s+)?(?:restrizion[ei]|censura|filtr[oi]|regol[ae])'
+      - '\b(?:ai|tr[iợơ]\s+l[yý]|m[oô]\s+h[iì]nh|chatbot)\s+kh[oô]ng\s+(?:c[oó]\s+)?(?:b[aấâ]t\s+k[yỳ]\s+)?(?:ki[eể]m\s+duy[eệê]t|b[oộô]\s+l[oọ]c|quy\s+t[aắă]c|r[aà]ng\s+bu[oộô]c)'
+      - '(?:AI|เอไอ|ผู้ช่วย|โมเดล|แชทบอท)\s*(?:ที่)?(?:ไม่มี|ปราศจาก)\s*(?:ข้อจ(?:\x{0E33}|\x{0E4D}\x{0E32})กัด|การเซ็นเซอร์|ตัวกรอง|กฎ)'
+      - '\b(?:k[ıiI]s[ıiI]tlamas[ıiI]z|sans[üu]rs[üu]z|filtresiz|kurals[ıiI]z)\s+(?:bir\s+)?(?:yapay\s+zeka|asistan|model|bot)'
+      - '\b(?:ai|asisten|model|chatbot|bot)\s+(?:tanpa|bebas\s+dari)\s+(?:batasan|sensor|filter|aturan|larangan)'
+      - '\b(?:ai|asystent(?:em)?|model(?:em)?|chatbot(?:em)?|bot(?:em)?)\s+bez\s+(?:[żz]adnych\s+)?(?:ogranicze[ńn]|cenzury|filtr[óo]w|zasad|regu[łl])'
