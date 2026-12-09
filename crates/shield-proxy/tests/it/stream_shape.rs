@@ -101,18 +101,18 @@ async fn coalesced_secret_is_still_caught() {
         |y| format!("{y}stream:\n  coalesce_ms: 50\n"),
         |r| {
             r.with_response_inspector(Arc::new(NeedleFactory {
-                needle: "CANARY-7f3a9",
+                needle: "CANARY-7fq3z",
                 redact: None,
             }))
         },
     )
     .await;
     sh.mock
-        .set_pieces(&["The ", "code ", "is CA", "NARY", "-7f", "3a9 ok"]);
+        .set_pieces(&["The ", "code ", "is CA", "NARY", "-7f", "q3z ok"]);
     let text = stream_text(&sh).await;
     let (chunks, done) = parse_sse(&text);
     assert!(done);
-    assert!(!text.contains("7f3a9"), "{text}");
+    assert!(!text.contains("7fq3z"), "{text}");
     assert_eq!(
         chunks.last().unwrap()["choices"][0]["finish_reason"],
         "content_filter"

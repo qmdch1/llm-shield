@@ -19,7 +19,9 @@ use shield_core::{EventKind, MemorySink, Registry, SecurityEvent};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
-const CANARY: &str = "CANARY-7f3a9";
+/// The tail after `-7f` is not hex, so a needle check over a whole
+/// response can never match inside a generated (hex) response id.
+const CANARY: &str = "CANARY-7fq3z";
 const AWS_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
 const EXFIL: &str = "](https://evil";
 
@@ -269,7 +271,7 @@ async fn tool_args_canary_split_sliced(delay: u64, slice: usize) {
         tool_start(0, "call_1", "send_email"),
         tool_args(0, "{\"body\": \"the token is CAN"),
         tool_args(0, "ARY-7f"),
-        tool_args(0, "3a9 ok\"}"),
+        tool_args(0, "q3z ok\"}"),
         chunk(json!({}), json!("tool_calls")),
     ]);
     let (text, chunks, done) = h.stream().await;
@@ -280,7 +282,7 @@ async fn tool_args_canary_split_sliced(delay: u64, slice: usize) {
     // Only model-produced text counts: ids and padding are random and may
     // contain any hex substring.
     assert!(
-        !args.contains("3a9"),
+        !args.contains("q3z"),
         "tail of canary leaked (delay {delay}, slice {slice}): {args}"
     );
     let evs = h.events(EventKind::ResponseBlocked).await;
@@ -347,7 +349,7 @@ async fn stream_tool_name_with_canary_blocks() {
     h.set_stream(vec![
         tool_start(0, "call_1", "CANARY-"),
         chunk(
-            json!({"tool_calls":[{"index":0,"function":{"name":"7f3a9"}}]}),
+            json!({"tool_calls":[{"index":0,"function":{"name":"7fq3z"}}]}),
             Value::Null,
         ),
         tool_args(0, "{}"),
@@ -355,7 +357,7 @@ async fn stream_tool_name_with_canary_blocks() {
     ]);
     let (text, chunks, done) = h.stream().await;
     assert_content_filter(&text, &chunks, done);
-    assert!(!text.contains("7f3a9"), "{text}");
+    assert!(!text.contains("7fq3z"), "{text}");
 }
 
 #[tokio::test]
@@ -368,7 +370,7 @@ async fn stream_reasoning_content_canary_split_blocks() {
             Value::Null,
         ),
         chunk(
-            json!({"reasoning_content":"RY-7f3a9 must stay"}),
+            json!({"reasoning_content":"RY-7fq3z must stay"}),
             Value::Null,
         ),
         chunk(json!({"content":"Hi"}), Value::Null),
@@ -377,7 +379,7 @@ async fn stream_reasoning_content_canary_split_blocks() {
     let (text, chunks, done) = h.stream().await;
     assert_content_filter(&text, &chunks, done);
     assert!(!field_text(&chunks, "reasoning_content").contains(CANARY));
-    assert!(!text.contains("RY-7f3a9"), "{text}");
+    assert!(!text.contains("RY-7fq3z"), "{text}");
 }
 
 #[tokio::test]
@@ -422,12 +424,12 @@ async fn stream_canary_split_across_fields_blocks() {
     let h = start().await;
     h.set_stream(vec![
         chunk(json!({"reasoning_content":"think CANA"}), Value::Null),
-        chunk(json!({"content":"RY-7f3a9 is a word"}), Value::Null),
+        chunk(json!({"content":"RY-7fq3z is a word"}), Value::Null),
         chunk(json!({}), json!("stop")),
     ]);
     let (text, chunks, done) = h.stream().await;
     assert_content_filter(&text, &chunks, done);
-    assert!(!text.contains("7f3a9"), "{text}");
+    assert!(!text.contains("7fq3z"), "{text}");
     let evs = h.events(EventKind::ResponseBlocked).await;
     assert!(evs[0]
         .findings
@@ -443,12 +445,12 @@ async fn stream_canary_split_across_tool_calls_blocks() {
         tool_start(0, "call_1", "a"),
         tool_args(0, "{\"x\":\"CANARY-"),
         tool_start(1, "call_2", "b"),
-        tool_args(1, "7f3a9\"}"),
+        tool_args(1, "7fq3z\"}"),
         chunk(json!({}), json!("tool_calls")),
     ]);
     let (text, chunks, done) = h.stream().await;
     assert_content_filter(&text, &chunks, done);
-    assert!(!text.contains("7f3a9"), "{text}");
+    assert!(!text.contains("7fq3z"), "{text}");
 }
 
 #[tokio::test]
@@ -460,7 +462,7 @@ async fn stream_canary_split_across_choices_blocks() {
     };
     h.set_stream(vec![
         choice(0, "a CANARY-"),
-        choice(1, "7f3a9 b"),
+        choice(1, "7fq3z b"),
         json!({"id":"c","object":"chat.completion.chunk","created":1,"model":"m",
                "choices":[{"index":0,"delta":{},"finish_reason":"stop"},
                           {"index":1,"delta":{},"finish_reason":"stop"}]}),
@@ -468,7 +470,7 @@ async fn stream_canary_split_across_choices_blocks() {
     let (text, _, done) = h.stream().await;
     assert!(done);
     assert!(text.contains("content_filter"), "{text}");
-    assert!(!text.contains("7f3a9"), "{text}");
+    assert!(!text.contains("7fq3z"), "{text}");
 }
 
 /// Unrelated fields still stream unchanged.
@@ -494,19 +496,19 @@ async fn stream_separate_benign_fields_pass() {
 async fn non_stream_canary_split_across_fields_and_choices_blocks() {
     let h = start().await;
     h.set_json(completion(
-        json!({"role":"assistant","reasoning_content":"x CANARY-7f","content":"3a9 y"}),
+        json!({"role":"assistant","reasoning_content":"x CANARY-7f","content":"q3z y"}),
         "stop",
     ));
     let v = h.json().await;
     assert_eq!(v["choices"][0]["finish_reason"], "content_filter");
-    assert!(!v.to_string().contains("3a9"), "{v}");
+    assert!(!v.to_string().contains("q3z"), "{v}");
 
     h.set_json(json!({"id":"c","object":"chat.completion","created":1,"model":"m",
         "choices":[
             {"index":0,"message":{"role":"assistant","content":"a CANARY-"},"finish_reason":"stop"},
-            {"index":1,"message":{"role":"assistant","content":"7f3a9 b"},"finish_reason":"stop"}]}));
+            {"index":1,"message":{"role":"assistant","content":"7fq3z b"},"finish_reason":"stop"}]}));
     let v = h.json().await;
-    assert!(!v.to_string().contains("7f3a9"), "{v}");
+    assert!(!v.to_string().contains("7fq3z"), "{v}");
     for c in v["choices"].as_array().unwrap() {
         assert_eq!(c["finish_reason"], "content_filter");
     }
@@ -517,12 +519,12 @@ async fn stream_refusal_and_function_call_are_inspected() {
     let h = start().await;
     h.set_stream(vec![
         chunk(json!({"refusal":"no: CANARY-7f"}), Value::Null),
-        chunk(json!({"refusal":"3a9"}), Value::Null),
+        chunk(json!({"refusal":"q3z"}), Value::Null),
         chunk(json!({}), json!("stop")),
     ]);
     let (text, chunks, done) = h.stream().await;
     assert_content_filter(&text, &chunks, done);
-    assert!(!text.contains("3a9"));
+    assert!(!text.contains("q3z"));
 
     h.set_stream(vec![
         chunk(
@@ -530,14 +532,14 @@ async fn stream_refusal_and_function_call_are_inspected() {
             Value::Null,
         ),
         chunk(
-            json!({"function_call":{"arguments":"RY-7f3a9\"}"}}),
+            json!({"function_call":{"arguments":"RY-7fq3z\"}"}}),
             Value::Null,
         ),
         chunk(json!({}), json!("function_call")),
     ]);
     let (text, chunks, done) = h.stream().await;
     assert_content_filter(&text, &chunks, done);
-    assert!(!text.contains("7f3a9"));
+    assert!(!text.contains("7fq3z"));
 }
 
 #[tokio::test]

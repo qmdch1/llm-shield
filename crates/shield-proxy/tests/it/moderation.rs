@@ -287,14 +287,14 @@ async fn stream_unsafe_on_nth_interval_check_cuts() {
     });
     let sh = shield(|y| y, &fake).await;
     sh.mock
-        .set_pieces(&["aaaa", "bbbb", "cccc", "dddd", "eeee", "ffff"]);
+        .set_pieces(&["aaaa", "bbbb", "gggg", "hhhh", "iiii", "jjjj"]);
     let (text, chunks, done) = stream(&sh).await;
     assert!(done, "{text}");
     assert_eq!(last_finish(&chunks), "content_filter");
     // Only text covered by the two passing checks may have been released.
     let released = delta_text(&chunks);
     assert!("aaaabbbb".starts_with(&released), "released {released:?}");
-    assert!(!text.contains("cccc"), "{text}");
+    assert!(!text.contains("gggg"), "{text}");
 }
 
 #[tokio::test]
