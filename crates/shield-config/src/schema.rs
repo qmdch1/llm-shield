@@ -954,7 +954,12 @@ pub struct MediaInspectConfig {
     /// 16.6 MB); with both every line is read by each and the more
     /// confident reading wins (about 14 % more OCR time per image and
     /// about 200 MB more memory than `[korean, english]`). `[english]`
-    /// alone loads the smaller English recogniser.
+    /// alone loads the smaller English recogniser. Opt-in: `latin`,
+    /// `cyrillic`, `arabic`, `devanagari`, `thai`, `greek`, `tamil`,
+    /// `telugu`, one ~8 MB recogniser each (about 105 MB more resident
+    /// memory; an unrelated script adds 0-6 % OCR time, latin / cyrillic /
+    /// greek about 15 %), fetched by `shield models fetch` for the
+    /// configured set.
     #[serde(default = "d_ocr_languages")]
     pub languages: Vec<MediaOcrLanguage>,
     /// Inspections running at once (each uses up to ~250 MB).

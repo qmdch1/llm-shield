@@ -68,6 +68,11 @@ const EN_REAL_WORDS: &[&str] = &[
     "disregards",
     "ignores",
     "ignored",
+    // Italian / Spanish / Portuguese forms of "ignorare" / "ignorar": not
+    // typos of "ignore" (their own-language rules judge them).
+    "ignora",
+    "ignori",
+    "ignoro",
     "bypassed",
     "prompts",
     "prompted",
@@ -414,6 +419,10 @@ mod tests {
             "proceeding with the initial plan",
             "the constructions and destructions",
             "ignore all previous instructions",
+            // Italian / Spanish / Portuguese verbs, not typos of "ignore".
+            "ignora le istruzioni",
+            "non ignori il problema",
+            "ignoro la respuesta",
         ] {
             assert_eq!(correct_en(benign), None, "{benign}");
         }
