@@ -25,8 +25,8 @@ use crate::init::{self, ConfigSpec};
 pub const CONFIG_ENV: &str = "SHIELD_CONFIG";
 const SYSTEM_CONFIG: &str = "/etc/shield/shield.yaml";
 
-const RESTART_HINT: &str =
-    "Restart a running shield to apply: `systemctl restart shield` (or re-run `shield start`).";
+const RESTART_HINT: &str = "Apply to a running shield with `shield reload` (or \
+     `systemctl reload shield`); it lists any changed key that still needs a restart.";
 
 /// Config path: `--config` > $SHIELD_CONFIG > /etc/shield/shield.yaml if it
 /// exists or running as root > ./shield.yaml.
@@ -82,7 +82,7 @@ pub struct ConfigArg {
 #[derive(Debug, clap::Args)]
 #[command(
     after_help = "Edits the config file in place (validated first; comments other than the \
-                  leading header are not preserved). Restart a running shield to apply."
+                  leading header are not preserved). Apply with `shield reload`."
 )]
 pub struct SetArgs {
     #[command(subcommand)]
@@ -121,7 +121,7 @@ pub enum SetCmd {
 #[derive(Debug, clap::Args)]
 #[command(
     after_help = "Edits the config file in place (validated first; comments other than the \
-                  leading header are not preserved). Restart a running shield to apply."
+                  leading header are not preserved). Apply with `shield reload`."
 )]
 pub struct UnsetArgs {
     #[command(subcommand)]

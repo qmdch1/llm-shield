@@ -304,6 +304,7 @@ fn kind_label(kind: &str) -> &'static str {
         "principal.released" => "격리 해제",
         "system.degraded" => "Shield 장애",
         "system.model_integrity" => "모델 무결성 이상",
+        "system.config_reload" => "설정 다시 읽기",
         "digest" => "중복 알림 요약",
         _ => "이벤트",
     }
@@ -328,6 +329,7 @@ fn category_label(cat: &str) -> String {
         "rate_limit" => "요청 한도 초과",
         "detector_failure" => "탐지기 장애",
         "other.model_integrity" => "모델 거부율 무결성",
+        "other.config_reload" => "설정 다시 읽기",
         other if other.starts_with("pii.") => return format!("개인정보({})", &other[4..]),
         other => return other.to_string(),
     };

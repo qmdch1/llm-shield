@@ -3102,6 +3102,7 @@ dependencies = [
  "shield-config",
  "shield-core",
  "shield-detect",
+ "shield-history",
  "shield-media",
  "subtle",
  "thiserror",
