@@ -129,6 +129,9 @@ const DRAIN_MAX_BYTES: usize = 32 * 1024;
 /// Upstream items handled per drain, so a fast upstream cannot starve the
 /// runtime.
 const DRAIN_MAX_ITEMS: usize = 256;
+/// Scheduler yields per client write while upstream items keep arriving
+/// (see [`StreamInspector::gather`]).
+const GATHER_MAX_YIELDS: usize = 16;
 
 /// Why an upstream stream ended early.
 #[derive(Debug, thiserror::Error)]
@@ -522,10 +525,54 @@ impl StreamInspector {
                     item = st.upstream.next(), if reading => {
                         st.on_upstream(item);
                         st.drain_ready();
+                        st.gather().await;
                     }
                 }
             }
         })
+    }
+
+    /// Before output is handed to the client, lets the upstream connection
+    /// pass on what it has already received, so one client write carries
+    /// many upstream chunks instead of one each.
+    ///
+    /// The upstream body hands over one chunk at a time: the HTTP client's
+    /// connection task decodes the next chunk only after the previous one
+    /// was taken, and it usually runs on this worker, after this task
+    /// yields. Without a yield [`Self::drain_ready`] mostly found a single
+    /// chunk, so nearly every SSE event became its own client write (a
+    /// syscall each, about half of the proxy's CPU time in shield-bench
+    /// `stream`; ~340 writes for a 514-event response, ~22 with this).
+    /// Here each yield lets the other ready tasks, the upstream reader
+    /// among them, run (and, once the worker is idle, the I/O driver be
+    /// polled) before draining again; output goes out as soon as a yield
+    /// brings nothing new, after [`GATHER_MAX_YIELDS`], or once
+    /// [`DRAIN_MAX_BYTES`] are queued. A token that arrives on its own
+    /// waits one scheduler pass. Inspection is unchanged: every item is
+    /// still handled in order, and the drain stops wherever it would have
+    /// stopped before (block, close, moderation check, coalescer deadline).
+    async fn gather(&mut self) {
+        for _ in 0..GATHER_MAX_YIELDS {
+            if self.out.is_empty() || !self.may_drain() {
+                return;
+            }
+            tokio::task::yield_now().await;
+            if self.drain_ready() == 0 {
+                return;
+            }
+        }
+    }
+
+    /// Whether [`Self::drain_ready`] may handle another upstream item now.
+    fn may_drain(&self) -> bool {
+        if self.done || self.closing || self.out.len() >= DRAIN_MAX_BYTES {
+            return false;
+        }
+        if self.moderation.as_ref().is_some_and(|m| m.has_inflight()) {
+            return false;
+        }
+        let due = self.coalescer.as_ref().and_then(Coalescer::deadline);
+        !due.is_some_and(|d| d <= Instant::now())
     }
 
     /// Handles further upstream items that are already available, so many
@@ -535,23 +582,17 @@ impl StreamInspector {
     /// deadline), after a close or block, or once enough output is queued.
     /// Items are still handled one at a time, in order, so a block or close
     /// mid-batch ends the drain before anything later is looked at.
-    fn drain_ready(&mut self) {
-        for _ in 0..DRAIN_MAX_ITEMS {
-            if self.done || self.closing || self.out.len() >= DRAIN_MAX_BYTES {
-                return;
-            }
-            if self.moderation.as_ref().is_some_and(|m| m.has_inflight()) {
-                return;
-            }
-            let due = self.coalescer.as_ref().and_then(Coalescer::deadline);
-            if due.is_some_and(|d| d <= Instant::now()) {
-                return;
-            }
+    /// Returns the number of items handled.
+    fn drain_ready(&mut self) -> usize {
+        let mut handled = 0;
+        while handled < DRAIN_MAX_ITEMS && self.may_drain() {
             match self.upstream.next().now_or_never() {
                 Some(item) => self.on_upstream(item),
-                None => return,
+                None => break,
             }
+            handled += 1;
         }
+        handled
     }
 
     fn on_upstream(&mut self, item: Option<Result<Bytes, UpstreamFailure>>) {
@@ -1741,6 +1782,42 @@ mod upstream_tests {
         }
         assert!(errored, "a stalled body never ends cleanly");
         assert!(items <= CLIENT_QUEUE, "{items}");
+    }
+
+    /// Upstream chunks handed over one at a time by another task (as the
+    /// HTTP client's connection task does) leave in a few client writes,
+    /// not one write each, complete and in order.
+    #[tokio::test]
+    async fn chunks_handed_over_one_at_a_time_are_gathered() {
+        const N: usize = 200;
+        let st = state("");
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, UpstreamFailure>>(1);
+        tokio::spawn(async move {
+            for i in 0..N {
+                if tx.send(content(&format!("w{i} "))).await.is_err() {
+                    return;
+                }
+            }
+            let _ = tx.send(finish()).await;
+            let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+        });
+        let upstream: Upstream = Box::pin(futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        }));
+        let parts: Vec<Bytes> = inspector_from(st, upstream)
+            .into_body_stream()
+            .map(|r| r.unwrap())
+            .collect()
+            .await;
+        assert!(
+            parts.len() <= N / 8,
+            "{} writes for {N} chunks",
+            parts.len()
+        );
+        let t = String::from_utf8(parts.concat()).unwrap();
+        let want: String = (0..N).map(|i| format!("w{i} ")).collect();
+        assert_eq!(outcome(&t).0, want);
+        assert!(t.ends_with("data: [DONE]\n\n"), "{t}");
     }
 
     /// A departed client (body dropped) ends the task at once.
