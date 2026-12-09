@@ -30,6 +30,16 @@
 //! therefore never unblocks a client, forgets a strike, refills a bucket or
 //! resets a quota.
 //!
+//! The risk tracker is split along the same line: its settings
+//! (`inbound.risk`, the `inbound.thresholds` its contributions are derived
+//! from) are part of the snapshot, next to the policy built from the same
+//! thresholds, while its scores, trips and oracle fingerprints are shared
+//! (`RiskTracker::reconfigured`). A request therefore sees the old policy
+//! with the old risk settings or the new policy with the new ones, never a
+//! mix. The block list, the notifier and the admin API take their new
+//! settings outside the snapshot, at the same commit (see the binary's
+//! reload controller).
+//!
 //! Rate limits are the one piece of state whose shape depends on reloadable
 //! settings. When `inbound.rate_limit` changes, new limiters with the new
 //! rates are created and, for one refill period, both the old and the new
