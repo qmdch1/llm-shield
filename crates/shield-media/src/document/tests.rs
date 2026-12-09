@@ -2749,7 +2749,7 @@ fn xls_and_ppt_real_files() {
     )
     .unwrap_err();
     assert!(e.to_string().contains("encrypted"), "{e}");
-    // Password-protected OOXML (EncryptionInfo + EncryptedPackage) and MSG.
+    // Password-protected OOXML (EncryptionInfo + EncryptedPackage).
     let e = run_cfg(
         cfb_file(&[
             ("/EncryptionInfo", vec![0; 8]),
@@ -2761,12 +2761,13 @@ fn xls_and_ppt_real_files() {
     )
     .unwrap_err();
     assert!(e.to_string().contains("encrypted"), "{e}");
-    let e = run_cfg(
-        cfb_file(&[("/__substg1.0_0037001F", vec![0; 8])]),
-        None,
-        None,
-        &DocumentConfig::default(),
-    )
-    .unwrap_err();
+    // Outlook messages are read (document/email); refused when e-mail is
+    // switched off.
+    let msg = cfb_file(&[("/__substg1.0_0037001F", vec![0; 8])]);
+    let r = run_cfg(msg.clone(), None, None, &DocumentConfig::default()).expect("msg");
+    assert!(fwd(&r).starts_with("[document: MSG"), "{}", fwd(&r));
+    let mut cfg = DocumentConfig::default();
+    cfg.formats.email = false;
+    let e = run_cfg(msg, None, None, &cfg).unwrap_err();
     assert!(e.to_string().contains("MSG"), "{e}");
 }

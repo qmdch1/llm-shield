@@ -9,8 +9,9 @@
 //!
 //! The kind is decided from the streams: `FileHeader` with the HWP
 //! signature (HWP), `WordDocument` (DOC), `Workbook` (XLS; Excel 5/95
-//! `Book` is refused), `PowerPoint Document` (PPT). Refused: password-
-//! protected OOXML (`EncryptionInfo` + `EncryptedPackage`), Outlook MSG,
+//! `Book` is refused), `PowerPoint Document` (PPT), `__substg1.0_*`
+//! property streams (Outlook MSG, see `document/email`). Refused:
+//! password-protected OOXML (`EncryptionInfo` + `EncryptedPackage`),
 //! Visio, MSI, Works, and anything else.
 //!
 //! Shared structural checks: VBA projects (`Macros/`, `_VBA_PROJECT_CUR/`,
@@ -168,9 +169,12 @@ pub(crate) fn classify(ole: &mut Ole<'_>, cx: &mut Ctx<'_>) -> Result<OleKind, M
     if ole.is_stream("PowerPoint Document") {
         return Ok(OleKind::Ppt);
     }
-    let what = if root.iter().any(|e| e.name.starts_with("__substg1.0_")) {
-        "Outlook messages (MSG) are refused"
-    } else if has("VisioDocument") {
+    if root.iter().any(|e| e.name.starts_with("__substg1.0_"))
+        || (has("__properties_version1.0") && has("__nameid_version1.0"))
+    {
+        return Ok(OleKind::Msg);
+    }
+    let what = if has("VisioDocument") {
         "Visio drawings are not supported"
     } else if has("PP97_DUALSTORAGE") || has("PP40") {
         "PowerPoint 95 presentations are not supported"
@@ -191,6 +195,7 @@ pub(crate) fn extract(
         OleKind::Doc => word::extract(cx, ole)?,
         OleKind::Xls => xls::extract(cx, ole)?,
         OleKind::Ppt => ppt::extract(cx, ole)?,
+        OleKind::Msg => return crate::document::email::msg::extract(cx, ole),
     };
     check_storages(ole, cx)?;
     let meta = property_sets(ole, cx)?;

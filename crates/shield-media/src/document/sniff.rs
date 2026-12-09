@@ -119,6 +119,8 @@ pub(crate) enum OleKind {
     Xls,
     /// PowerPoint 97-2003.
     Ppt,
+    /// Outlook message (MS-OXMSG).
+    Msg,
 }
 
 impl OleKind {
@@ -128,6 +130,7 @@ impl OleKind {
             Self::Doc => "application/msword",
             Self::Xls => "application/vnd.ms-excel",
             Self::Ppt => "application/vnd.ms-powerpoint",
+            Self::Msg => "application/vnd.ms-outlook",
         }
     }
 
@@ -137,6 +140,7 @@ impl OleKind {
             Self::Doc => "DOC",
             Self::Xls => "XLS",
             Self::Ppt => "PPT",
+            Self::Msg => "MSG",
         }
     }
 
@@ -146,6 +150,7 @@ impl OleKind {
             Self::Doc => &["doc", "dot"],
             Self::Xls => &["xls", "xlt"],
             Self::Ppt => &["ppt", "pps", "pot"],
+            Self::Msg => &["msg"],
         }
     }
 }
@@ -418,7 +423,12 @@ fn family(declared: &str) -> Option<Family> {
         | "application/mspowerpoint"
         | "application/x-mspowerpoint"
         | "application/powerpoint" => Family::Ole(OleKind::Ppt),
+        "application/vnd.ms-outlook" | "application/x-msg" | "application/x-outlook-msg" => {
+            Family::Ole(OleKind::Msg)
+        }
         "application/x-ole-storage" | "application/x-cfb" | "application/cdfv2" => Family::OleAny,
+        // E-mail (RFC 5322) is a text format; the content decides.
+        "message/rfc822" | "message/global" => Family::Text,
         d if d.starts_with("text/") => Family::Text,
         "application/json"
         | "application/ld+json"

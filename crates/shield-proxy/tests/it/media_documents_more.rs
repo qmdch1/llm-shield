@@ -28,6 +28,15 @@ fn detectors(r: Registry) -> Registry {
     shield_detect::register(r, &cfg).unwrap()
 }
 
+fn media_fixture(name: &str) -> Vec<u8> {
+    std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../shield-media/tests/fixtures")
+            .join(name),
+    )
+    .expect("fixture")
+}
+
 fn text_fixture(name: &str) -> GrayImage {
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../shield-media/tests/fixtures")
@@ -252,4 +261,34 @@ async fn docx_with_an_injection_in_an_emf_text_record_is_blocked() {
     assert!(text.contains("Revenue by region, 2024"), "{text}");
     assert!(text.contains("(EMF text)"), "{text}");
     assert!(!fwd.to_string().contains(&b64(&benign)));
+}
+
+#[tokio::test]
+async fn msg_with_an_injection_in_an_attachment_is_blocked() {
+    let bl = Arc::new(TestBlockList::default());
+    let Some(s) = start_media(|y| y, {
+        let bl = bl.clone();
+        move |r| detectors(r).with_blocklist(bl)
+    })
+    .await
+    else {
+        return;
+    };
+    let mime = "application/vnd.ms-outlook";
+    let attack = media_fixture("msg/attachment_injection.msg");
+    let benign = media_fixture("msg/benign.msg");
+    let fwd = blocked_then_benign_passes(
+        &s,
+        &bl,
+        chat_file(mime, &attack, "mail.msg"),
+        chat_file(mime, &benign, "mail.msg"),
+        "MSG",
+    )
+    .await;
+    let text = fwd["messages"][0]["content"][1]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(text.contains("[document: mail.msg (MSG"), "{text}");
+    assert!(text.contains("Lunch on Friday"), "{text}");
+    assert!(text.contains("menu.txt"), "{text}");
 }

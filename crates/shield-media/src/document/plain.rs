@@ -307,7 +307,7 @@ fn html_entity(name: &str) -> Option<char> {
 }
 
 /// Resolves HTML character references.
-fn html_unescape(s: &str) -> String {
+pub(crate) fn html_unescape(s: &str) -> String {
     if !s.contains('&') {
         return s.to_string();
     }
@@ -407,7 +407,7 @@ fn hides(tag: &str, attrs: &[(String, String)]) -> Option<&'static str> {
 
 /// Text nodes, comments and text attributes of an HTML document, entities
 /// resolved. Records hidden elements.
-fn html_text(s: &str, cx: &mut Ctx<'_>) -> Result<String, MediaError> {
+pub(crate) fn html_text(s: &str, cx: &mut Ctx<'_>) -> Result<String, MediaError> {
     let mut out = String::new();
     let mut stack: Vec<(String, Option<&'static str>)> = Vec::new();
     let mut i = 0usize;
