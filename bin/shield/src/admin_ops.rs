@@ -962,7 +962,14 @@ fn table(header: &[&str], rows: &[Vec<String>]) -> String {
     out
 }
 
-/// A table cell: `-` when empty, control characters replaced (values can
+/// A character that must not reach the terminal: controls (escape
+/// sequences, new lines), bidi overrides / isolates and zero-width
+/// characters (they reorder or hide text).
+fn unsafe_char(c: char) -> bool {
+    shield_history::record::is_unsafe_display_char(c)
+}
+
+/// A table cell: `-` when empty, unsafe characters replaced (values can
 /// come from clients), at most `max` characters.
 fn cell(s: &str, max: usize) -> String {
     if s.is_empty() {
@@ -970,7 +977,7 @@ fn cell(s: &str, max: usize) -> String {
     }
     let clean: String = s
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| if unsafe_char(c) { ' ' } else { c })
         .collect();
     if clean.chars().count() > max {
         let mut t: String = clean.chars().take(max.saturating_sub(3)).collect();
@@ -989,7 +996,7 @@ fn shell_arg(s: &str) -> String {
     } else {
         let clean: String = s
             .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
+            .map(|c| if unsafe_char(c) { ' ' } else { c })
             .collect();
         format!("'{}'", clean.replace('\'', "'\\''"))
     }
@@ -1952,6 +1959,30 @@ mod tests {
             rule_cell(&json!({"type": "principal.quarantined", "rule_id": null})),
             "[principal.quarantined]"
         );
+    }
+
+    /// Client-controlled values (key / user ids, reasons quoting the
+    /// request) must not reorder or hide text on the operator's terminal:
+    /// bidi overrides / isolates and zero-width characters are replaced
+    /// like control characters, in table cells and suggested commands.
+    #[test]
+    fn bidi_and_zero_width_characters_are_neutralised() {
+        // "user:alice" displayed, "user:evil" released (RLO trick).
+        let spoof = "user:\u{202e}ecila\u{2066}x\u{200b}y\u{feff}";
+        let c = cell(spoof, 80);
+        assert!(
+            !c.chars()
+                .any(shield_history::record::is_unsafe_display_char),
+            "{c:?}"
+        );
+        assert_eq!(c, "user: ecila x y ");
+        let a = shell_arg(spoof);
+        assert!(
+            !a.chars()
+                .any(shield_history::record::is_unsafe_display_char),
+            "{a:?}"
+        );
+        assert!(a.starts_with('\''), "{a}");
     }
 
     #[test]

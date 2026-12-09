@@ -485,6 +485,22 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
             );
         }
     }
+    if let Some(tls) = cfg
+        .admin
+        .tls
+        .as_ref()
+        .filter(|t| t.enabled && t.client_ca.is_some())
+    {
+        if tls.client_auth == ClientAuthMode::Optional && !tls.client_allowed_identities.is_empty()
+        {
+            w.push(
+                "admin.tls.client_auth is optional: admin clients without a certificate are not \
+                 subject to admin.tls.client_allowed_identities (only the admin token is checked); \
+                 use client_auth: required for mTLS"
+                    .into(),
+            );
+        }
+    }
     if let Some(admin) = cfg.listen.admin {
         let tls = cfg.admin.tls.as_ref().is_some_and(|t| t.enabled);
         // Not started at all without allow_non_loopback (disabled_components).
@@ -696,6 +712,26 @@ mod tests {
             .unwrap();
         assert!(c.disabled_components().is_empty());
         assert!(c.warnings().iter().any(|w| w.contains("plaintext")));
+    }
+
+    /// `admin.tls.client_auth: optional` lets connections without a
+    /// certificate past `client_allowed_identities` (the bearer token
+    /// still applies): warned like the same setting on the API listener.
+    #[test]
+    fn optional_admin_client_auth_with_identities_warns() {
+        let tls = |auth: &str| {
+            format!(
+                "listen: {{ admin: '127.0.0.1:9000' }}\nadmin: {{ tls: {{ cert: /c.pem, key: /k.pem, \
+                 client_ca: /ca.pem, client_auth: {auth}, client_allowed_identities: [ops] }} }}\n"
+            )
+        };
+        let warned = |c: &crate::Config| {
+            c.warnings()
+                .iter()
+                .any(|w| w.contains("admin.tls.client_auth is optional"))
+        };
+        assert!(warned(&load(&tls("optional")).unwrap()));
+        assert!(!warned(&load(&tls("required")).unwrap()));
     }
 
     #[test]

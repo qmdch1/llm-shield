@@ -35,8 +35,34 @@ use crate::doctor;
 
 /// Component names (also the `detector` of their `system.degraded` event).
 pub const ADMIN: &str = "admin";
+
 pub const KERNEL_DROP: &str = "kernel_drop";
 pub const EGRESS: &str = "egress";
+
+/// Shortest `SHIELD_ADMIN_TOKEN` the admin API accepts.
+pub const MIN_ENV_TOKEN_CHARS: usize = 16;
+
+/// `SHIELD_ADMIN_TOKEN`, trimmed (the CLI trims it too): `Ok(None)` when
+/// unset or blank, `Err(why)` when it is too short to resist guessing (the
+/// failed-login throttle is per client address); such a token is not
+/// accepted by the admin API.
+pub fn env_admin_token() -> Result<Option<String>, String> {
+    let Ok(raw) = std::env::var(crate::admin_ops::TOKEN_ENV) else {
+        return Ok(None);
+    };
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    if t.chars().count() < MIN_ENV_TOKEN_CHARS {
+        return Err(format!(
+            "SHIELD_ADMIN_TOKEN is shorter than {MIN_ENV_TOKEN_CHARS} characters: the admin API \
+             does NOT accept it (a short token can be guessed). Use a random token, e.g. the one \
+             `shield init` writes to secrets/admin-token, or admin.tokens"
+        ));
+    }
+    Ok(Some(t.to_string()))
+}
 
 /// Result of [`Preflight::run`].
 #[derive(Debug, Default)]
@@ -89,6 +115,9 @@ impl Preflight {
             p.fatal.push(format!("tls: {e}"));
         }
         if cfg.listen.admin.is_some() && !p.is_disabled(ADMIN) {
+            if let Err(why) = env_admin_token() {
+                p.warnings.push(why);
+            }
             if let Err(e) = admin_acceptor(cfg) {
                 p.disabled.push((
                     ADMIN,
