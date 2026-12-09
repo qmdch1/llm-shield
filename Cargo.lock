@@ -452,6 +452,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "chardetng"
+version = "0.1.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "14b8f0b65b7b08ae3c8187e8d77174de20cb6777864c6b832d8ad365999cf1ea"
+dependencies = [
+ "cfg-if",
+ "encoding_rs",
+ "memchr",
+]
+
+[[package]]
 name = "ciborium"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2990,6 +3001,7 @@ name = "shield-media"
 version = "0.1.0"
 dependencies = [
  "cfb",
+ "chardetng",
  "crc32fast",
  "encoding_rs",
  "hayro-ccitt",

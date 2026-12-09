@@ -26,6 +26,7 @@ serde_json.workspace = true
 ndarray.workspace = true
 nanomp3-core.workspace = true
 encoding_rs.workspace = true
+chardetng.workspace = true
 cfb.workspace = true
 hayro-jpeg2000.workspace = true
 hayro-jbig2.workspace = true

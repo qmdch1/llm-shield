@@ -23,9 +23,11 @@
 //!    PostScript/EPS, EPUB, text containing NUL and text whose legacy
 //!    encoding cannot be determined reliably. Text that is not UTF-8 / UTF-16-with-BOM is decoded from a
 //!    declared charset (MIME parameter, HTML meta, XML declaration) or a
-//!    detected CJK / Western encoding (EUC-KR / CP949, Shift_JIS, EUC-JP,
-//!    ISO-2022-JP, GBK, Big5, windows-1252; see `encoding.rs`) and
-//!    forwarded as UTF-8.
+//!    detected encoding (EUC-KR / CP949, Shift_JIS, EUC-JP, ISO-2022-JP,
+//!    GBK, Big5 by structural tests; other single-byte code pages —
+//!    Cyrillic, Greek, Hebrew, Arabic, Thai, Central European, Turkish,
+//!    Baltic, Vietnamese, Western — by `chardetng` with script checks; see
+//!    `encoding.rs`) and forwarded as UTF-8.
 //! 2. **Parse with limits** (see [`DocumentConfig`]): ZIP entries, total
 //!    and per-entry decompressed size and ratio, PDF objects, decoded
 //!    stream bytes, pages, nesting depth of forms / XObjects / XML,
@@ -175,9 +177,11 @@
 //!   orderings, `CNS-EUC-*`, the JIS row-cell `H` / `V` CMaps and embedded
 //!   encoding CMaps without ToUnicode yield U+FFFD (`doc.unmapped_text`;
 //!   the model never sees the glyphs either).
-//! * Undeclared single-byte text other than Western (windows-1252) —
-//!   Cyrillic, Greek, Central European, ... — needs a `charset`
-//!   parameter; ambiguous or undecodable legacy text is refused. RTF
+//! * Undeclared single-byte text is detected only with confidence (at
+//!   least 8 characters of the encoding's script, >= 95 % of the non-ASCII
+//!   characters letters of that script or common punctuation, no decoding
+//!   error); short, mixed or ambiguous legacy text needs a `charset`
+//!   parameter and is refused without one. RTF
 //!   `\'hh` follows `\fcharset` / `\ansicpg` (Johab and Symbol give
 //!   U+FFFD).
 //! * Text drawn as vector outlines or inside tiling patterns / Type 3
