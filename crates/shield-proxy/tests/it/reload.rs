@@ -1,7 +1,7 @@
 //! Configuration reload without a restart (`shield_proxy::reload`): a new
 //! snapshot applies to new requests, in-flight streams finish with theirs,
-//! security state (block list, rate-limit buckets) survives, rotated
-//! certificates are served to new connections.
+//! security state (block list, rate-limit buckets, risk scores) survives,
+//! rotated certificates are served to new connections.
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -14,13 +14,15 @@ use axum::routing::post;
 use axum::Router;
 use serde_json::{json, Value};
 use shield_config::Config;
-use shield_core::{MemorySink, Registry};
+use shield_core::{MemorySink, Registry, ThresholdPolicy};
 use shield_proxy::{AppState, LiveState};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Notify};
 
-use crate::common::{base_yaml, chat_body, parse_sse, start_mock, TestBlockList, CLIENT_KEY};
+use crate::common::{
+    base_yaml, chat_body, parse_sse, start_mock, DummyDetector, TestBlockList, CLIENT_KEY,
+};
 
 const NEW_KEY: &str = "new-client-key-789";
 
@@ -59,10 +61,17 @@ impl Live {
     /// Reloads to `yaml` the way the binary does: planned configuration,
     /// rebuilt registry carrying the old one's block list and sinks.
     fn reload(&self, yaml: &str) -> AppState {
+        self.reload_with(yaml, |_| Registry::new())
+    }
+
+    /// [`Self::reload`] with the fresh registry built from the planned
+    /// configuration (detectors, policy), like the binary does.
+    fn reload_with(&self, yaml: &str, fresh: impl FnOnce(&Config) -> Registry) -> AppState {
         let current = self.live.state();
         let loaded = Config::from_yaml_str_with(yaml, |_| None).expect("new config");
         let plan = shield_config::reload::plan(current.config(), &loaded).expect("plan");
-        let registry = shield_proxy::reload::carry_registry(current.registry(), Registry::new());
+        let registry =
+            shield_proxy::reload::carry_registry(current.registry(), fresh(&plan.effective));
         let next = current
             .reconfigured(Arc::new(plan.effective), registry)
             .expect("reconfigured");
@@ -83,6 +92,18 @@ impl Live {
 
     async fn status(&self, key: &str) -> u16 {
         self.chat(key, false).await.status().as_u16()
+    }
+
+    async fn send(&self, body: Value) -> u16 {
+        self.client
+            .post(format!("{}/v1/chat/completions", self.url))
+            .bearer_auth(CLIENT_KEY)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
     }
 }
 
@@ -298,6 +319,62 @@ async fn the_block_list_and_rate_limit_buckets_survive() {
     assert_eq!(s.status(NEW_KEY).await, 403, "still blocked");
     *bl.blocked_ip.lock().unwrap() = None;
     assert_eq!(s.status(NEW_KEY).await, 200);
+}
+
+/// Detectors and policy of a snapshot: the test detector (`SUSPICIOUS`
+/// alerts at 0.5) and a policy with the configuration's thresholds.
+fn risk_registry(cfg: &Config) -> Registry {
+    Registry::new()
+        .with_detector(Arc::new(DummyDetector))
+        .with_policy(Arc::new(ThresholdPolicy::new(cfg.inbound.thresholds)))
+}
+
+/// `inbound.thresholds` and `inbound.risk` apply to new requests (policy
+/// and risk tracker together) and the cumulative scores are kept.
+#[tokio::test]
+async fn risk_settings_apply_to_new_requests_and_scores_are_kept() {
+    let (up, _mock) = start_mock().await;
+    let base = base_yaml(up);
+    let cfg0 = Config::from_yaml_str_with(&base, |_| None).unwrap();
+    let s = Live::start(state(&base, risk_registry(&cfg0))).await;
+    let near_miss = |i: usize| chat_body(&format!("SUSPICIOUS turn {i}"), false);
+    let harmless = || chat_body("a perfectly harmless question", false);
+    // Two near misses: 2 x 0.667 = 1.33 of the default 2.5.
+    for i in 0..2 {
+        assert_eq!(s.send(near_miss(i)).await, 200);
+    }
+
+    // Alert threshold above the detector's 0.5: the policy and the risk
+    // tracker of the new snapshot no longer count these. (With the old
+    // thresholds the fourth near miss would trip the principal.)
+    let quiet = base.replace(
+        "inbound:
+",
+        "inbound:
+  thresholds: { alert: 0.6, block: 0.8, quarantine: 0.9 }
+",
+    );
+    let next = s.reload_with(&quiet, risk_registry);
+    assert_eq!(next.config().inbound.thresholds.alert, 0.6);
+    for i in 2..6 {
+        assert_eq!(s.send(near_miss(i)).await, 200);
+    }
+    assert_eq!(s.send(harmless()).await, 200, "nothing counted");
+
+    // A lower risk block threshold (default thresholds again). The kept
+    // score (1.33) trips nobody at reload time; the next near miss adds
+    // 0.667 to it and trips the principal (a fresh score would not).
+    let strict = base.replace(
+        "inbound:
+",
+        "inbound:
+  risk: { block_threshold: 1.5 }
+",
+    );
+    s.reload_with(&strict, risk_registry);
+    assert_eq!(s.send(harmless()).await, 200, "not retroactive");
+    assert_eq!(s.send(near_miss(6)).await, 200);
+    assert_eq!(s.send(harmless()).await, 403, "tripped with the kept score");
 }
 
 /// A restart-required key keeps its running value in the snapshot.

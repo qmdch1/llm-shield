@@ -12,11 +12,24 @@
 //!    needing a restart;
 //! 3. builds the new snapshot off the async runtime: detectors, policy,
 //!    response DLP and the `AppState`, which shares every piece of security
-//!    state with the running one (`AppState::reconfigured`), and loads the
-//!    new TLS certificates of the running listeners;
-//! 4. only when all of that worked, swaps the snapshot and the
-//!    certificates in (nothing can fail any more at that point), then
-//!    stores the webhook targets (best effort, as at startup).
+//!    state with the running one (`AppState::reconfigured`; the risk
+//!    tracker's settings are part of it, next to the policy built from the
+//!    same `inbound.thresholds`), loads the new TLS certificates of the
+//!    running listeners and checks the new admin tokens;
+//! 4. only when all of that worked, swaps everything in (nothing can fail
+//!    any more at that point): the snapshot, the certificates, the block
+//!    list settings (`AutoBlock::reconfigure`), the notifier settings
+//!    (`Notifier::reconfigure`) and the admin tokens and `Host` names
+//!    (`AdminAccessHandle::install`), then stores the webhook targets (best
+//!    effort, as at startup).
+//!
+//! The block list, the notifier and the admin API are shared by every
+//! snapshot, so their new settings apply from the swap on to everything
+//! they handle next, including events of requests that started before the
+//! reload. None of them loses state: blocks, strikes, escalation history,
+//! the webhook outbox, buckets and breakers survive (see `shield-block`
+//! and `shield-notify`, "Reconfiguration"), and a request already
+//! authenticated by the admin API finishes with the token it presented.
 //!
 //! Any failure in steps 1-3 rejects the reload as a whole: the running
 //! configuration, snapshot and certificates stay as they were. A reload is
@@ -75,6 +88,11 @@ pub struct Controller {
     admin_tls: OnceLock<CertSwap>,
     history: Arc<shield_history::HistorySink>,
     notifier: Option<shield_notify::Notifier>,
+    /// The block list (its reloadable settings, `auto_block.*`).
+    blocks: Option<Arc<shield_block::AutoBlock>>,
+    /// Set once the admin listener runs (its tokens and `Host` names are
+    /// swapped by reloads from then on).
+    admin_access: OnceLock<shield_admin::AdminAccessHandle>,
     /// A SIGHUP reload is queued (not started yet).
     hup_queued: AtomicBool,
     stats: Mutex<ReloadStats>,
@@ -90,6 +108,7 @@ pub struct Parts {
     pub api_tls: Option<CertSwap>,
     pub history: Arc<shield_history::HistorySink>,
     pub notifier: Option<shield_notify::Notifier>,
+    pub blocks: Option<Arc<shield_block::AutoBlock>>,
 }
 
 /// A checked new configuration, ready to be swapped in.
@@ -102,6 +121,11 @@ struct Prepared {
     dlp_degraded: Vec<&'static str>,
     api_cert: Option<(CertSwap, PreparedCert)>,
     admin_cert: Option<(CertSwap, PreparedCert)>,
+    /// New admin tokens / `Host` names (checked).
+    admin_access: Option<(
+        shield_admin::AdminAccessHandle,
+        shield_admin::PreparedAccess,
+    )>,
 }
 
 impl Controller {
@@ -118,6 +142,8 @@ impl Controller {
             admin_tls: OnceLock::new(),
             history: p.history,
             notifier: p.notifier,
+            blocks: p.blocks,
+            admin_access: OnceLock::new(),
             hup_queued: AtomicBool::new(false),
             stats: Mutex::new(ReloadStats {
                 applied_total: 0,
@@ -132,6 +158,12 @@ impl Controller {
     /// certificate is rotated by reloads from then on).
     pub fn set_admin_tls(&self, swap: CertSwap) {
         let _ = self.admin_tls.set(swap);
+    }
+
+    /// The running admin API's token / `Host` name handle (rotated by
+    /// reloads from then on).
+    pub fn set_admin_access(&self, access: shield_admin::AdminAccessHandle) {
+        let _ = self.admin_access.set(access);
     }
 
     /// SIGHUP: queues a reload unless one is already queued (a burst of
@@ -170,6 +202,7 @@ impl Controller {
             let dlp_degraded = running.dlp_degraded.clone();
             let current = self.live.state();
             let (api_tls, admin_tls) = (self.api_tls.clone(), self.admin_tls.get().cloned());
+            let admin_access = self.admin_access.get().cloned();
             tokio::task::spawn_blocking(move || {
                 prepare(
                     &path,
@@ -179,6 +212,7 @@ impl Controller {
                     &dlp_degraded,
                     api_tls,
                     admin_tls,
+                    admin_access,
                 )
             })
         };
@@ -204,7 +238,21 @@ impl Controller {
                 for (swap, cert) in [p.api_cert, p.admin_cert].into_iter().flatten() {
                     swap.install(cert);
                 }
-                let targets_changed = p.applied.iter().any(|k| k.starts_with("notify.targets"));
+                let changed = |section: &str| p.applied.iter().any(|k| k.starts_with(section));
+                if changed("auto_block.") {
+                    if let Some(blocks) = &self.blocks {
+                        blocks.reconfigure(&p.config.auto_block);
+                    }
+                }
+                if changed("notify.") {
+                    if let Some(n) = &self.notifier {
+                        n.reconfigure(&p.config.notify);
+                    }
+                }
+                if let Some((handle, access)) = p.admin_access {
+                    handle.install(access);
+                }
+                let targets_changed = changed("notify.targets");
                 running.config = p.config.clone();
                 running.dlp_degraded = p.dlp_degraded;
                 report.outcome = ReloadOutcome::Applied;
@@ -337,6 +385,7 @@ fn prepare(
     dlp_degraded: &[&'static str],
     api_tls: Option<CertSwap>,
     admin_tls: Option<CertSwap>,
+    admin_access: Option<shield_admin::AdminAccessHandle>,
 ) -> Result<Prepared, String> {
     let loaded = Config::load(path).map_err(|e| e.to_string())?;
     let pf = Preflight::run_with(&loaded, path, MediaCheck::Settings);
@@ -394,6 +443,48 @@ fn prepare(
     let state = current
         .reconfigured(config.clone(), registry)
         .map_err(|e| e.to_string())?;
+    if applied.iter().any(|k| k == "inbound.risk.enabled") && state.risk_state_in_memory_only() {
+        warnings.push(
+            "inbound.risk.enabled: the risk tracker was off when Shield started, so its scores \
+             are kept in memory only until a restart (the risk state file is not written)"
+                .into(),
+        );
+    }
+
+    // Admin tokens and `Host` names: checked now, swapped at the commit.
+    let admin_keys = applied
+        .iter()
+        .any(|k| k.starts_with("admin.tokens") || k.starts_with("admin.allowed_hosts"));
+    let admin_access = match admin_access.filter(|_| admin_keys) {
+        Some(handle) => {
+            let tokens = config
+                .admin
+                .tokens
+                .iter()
+                .map(|t| (t.id.clone(), t.sha256.clone()));
+            let access = handle
+                .prepare(tokens, &config.admin.allowed_hosts)
+                .map_err(|e| format!("admin.tokens: {e}"))?;
+            if access.locks_out(&handle) {
+                warnings.push(
+                    "admin.tokens is empty: the admin API refuses every request from now on \
+                     (SIGHUP still reloads the configuration)"
+                        .into(),
+                );
+            }
+            Some((handle, access))
+        }
+        None => {
+            if admin_keys {
+                warnings.push(
+                    "admin.tokens / admin.allowed_hosts: the admin API is not running; the new \
+                     values apply when it starts (restart)"
+                        .into(),
+                );
+            }
+            None
+        }
+    };
 
     // Certificates of the running TLS listeners, re-read even when the
     // paths are unchanged (rotation replaces the files in place).
@@ -423,6 +514,7 @@ fn prepare(
         dlp_degraded: new_dlp_degraded,
         api_cert,
         admin_cert,
+        admin_access,
     })
 }
 

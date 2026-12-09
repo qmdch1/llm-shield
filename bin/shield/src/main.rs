@@ -675,7 +675,6 @@ async fn run(path: &Path, config: Config, pf: Preflight) -> anyhow::Result<()> {
     // risk score and oracle fingerprints (otherwise a risk lockout would
     // outlive the release).
     auto_block.add_release_hook(state.risk_release_hook());
-    drop(auto_block);
     // The certificate is served through a swappable resolver (rotation on
     // reload).
     let (tls, api_certs) = match shield_proxy::tls::reloadable_acceptor(config.tls.as_ref())? {
@@ -719,17 +718,21 @@ async fn run(path: &Path, config: Config, pf: Preflight) -> anyhow::Result<()> {
         api_tls: api_certs,
         history: sink,
         notifier: Some(notify.notifier().clone()),
+        blocks: Some(auto_block),
     }));
     let admin_task = match admin {
         Some((addr, admin_state, tls)) => {
             let admin_state =
                 admin_state.with_reloader(Arc::new(reload::AdminReloader(reloads.clone())));
+            let access = admin_state.access();
             let (acceptor, swap) = tls.unzip();
             match start_admin(&config, addr, admin_state, acceptor, drain, stop_rx.clone()).await {
                 Ok(t) => {
                     if let Some(swap) = swap {
                         reloads.set_admin_tls(swap);
                     }
+                    // Token rotation without a restart (`admin.tokens`).
+                    reloads.set_admin_access(access);
                     Some(t)
                 }
                 Err(why) => {
