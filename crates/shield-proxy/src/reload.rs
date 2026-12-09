@@ -201,9 +201,17 @@ pub fn redact_values(s: &str) -> String {
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '"' || c == '\'' || c == '`' {
-            // Skip to the matching quote (or the end of the line).
+            // Skip to the matching quote (or the end of the line). A value
+            // quoted with `{:?}` escapes its own quotes (`\"`): an escaped
+            // character never ends the value.
             let mut closed = false;
-            for n in chars.by_ref() {
+            while let Some(n) = chars.next() {
+                if n == '\\' {
+                    if chars.next_if(|&e| e != '\n').is_some() {
+                        continue;
+                    }
+                    break;
+                }
                 if n == c {
                     closed = true;
                     break;
@@ -502,5 +510,28 @@ mod tests {
         );
         assert_eq!(redact_values("unterminated \"abc"), "unterminated \"…");
         assert_eq!(redact_values("plain"), "plain");
+    }
+
+    /// A value quoted with `{:?}` escapes its own quote characters (`\"`):
+    /// the escaped quote must not end the redaction, or the rest of the
+    /// value (here a credential in a mistyped upstream URL, and a token in
+    /// a broken `${...}` reference) reaches the history and the webhooks.
+    #[test]
+    fn redaction_survives_escaped_quotes_in_values() {
+        for yaml in [
+            "upstream: { url: 'ftp://ops:pa\"ss-SECRET-1@llm.internal' }\n",
+            "upstream: { url: 'http://127.0.0.1:1', api_key: 'x\"SECRET-2${' }\n",
+        ] {
+            let err = shield_config::Config::from_yaml_str_with(yaml, |_| None)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("SECRET"), "{err}");
+            let red = redact_values(&err);
+            assert!(!red.contains("SECRET"), "{red}");
+        }
+        assert_eq!(
+            redact_values(r#"got "a\"b\\" and 'c' end"#),
+            "got \"…\" and '…' end"
+        );
     }
 }

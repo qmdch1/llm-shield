@@ -211,10 +211,12 @@ async fn build_registry(
                         .map(|t| (t.id.clone(), t.sha256.clone())),
                 ) {
                 Ok(mut state) => {
-                    if let Ok(token) = std::env::var("SHIELD_ADMIN_TOKEN") {
-                        state = state.with_token("env", token);
+                    // A too short token is refused (the pre-flight warned).
+                    let env_token = preflight::env_admin_token().ok().flatten();
+                    if let Some(token) = &env_token {
+                        state = state.with_token("env", token.as_str());
                     }
-                    if cfg.admin.tokens.is_empty() && std::env::var("SHIELD_ADMIN_TOKEN").is_err() {
+                    if cfg.admin.tokens.is_empty() && env_token.is_none() {
                         tracing::warn!(
                             "no admin tokens configured; admin API refuses all requests"
                         );

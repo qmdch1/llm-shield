@@ -566,11 +566,40 @@ pub async fn check_kernel_drop(cfg: &Config) -> Vec<Check> {
     out
 }
 
+/// The client the upstream probes use: the proxy's own trust and
+/// redirect policy (`shield_proxy`'s upstream client verifies the
+/// certificate and never follows a redirect). The probes carry
+/// `upstream.api_key`, so a certificate the proxy would refuse must not
+/// get it either (an on-path attacker could present any certificate).
+fn upstream_probe_client(timeout: Duration) -> reqwest::Result<reqwest::Client> {
+    shield_proxy::tls::http_client_builder()
+        .timeout(timeout)
+        .connect_timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+}
+
+/// `outer: inner: ...` of an error and its sources, without repeats.
+fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut s = e.to_string();
+    let mut cur = e.source();
+    while let Some(c) = cur {
+        let m = c.to_string();
+        if !s.contains(&m) {
+            s.push_str(": ");
+            s.push_str(&m);
+        }
+        cur = c.source();
+    }
+    s
+}
+
 /// Upstream reachability and bypass exposure.
 pub async fn check_upstream(cfg: &Config) -> Vec<Check> {
     let mut out = Vec::new();
     let base = cfg.upstream.url.trim_end_matches('/').to_string();
-    let Ok(client) = http_client(Duration::from_secs(3), true) else {
+    let Ok(client) = upstream_probe_client(Duration::from_secs(3)) else {
         return vec![check("upstream", Status::Fail, "cannot build HTTP client")];
     };
     let mut last_status = None;
@@ -592,7 +621,7 @@ pub async fn check_upstream(cfg: &Config) -> Vec<Check> {
                 break;
             }
             Ok(r) => last_status = Some(r.status().as_u16()),
-            Err(e) if last_err.is_empty() => last_err = e.to_string(),
+            Err(e) if last_err.is_empty() => last_err = error_chain(&e),
             Err(_) => {}
         }
     }
@@ -607,6 +636,15 @@ pub async fn check_upstream(cfg: &Config) -> Vec<Check> {
                 "upstream",
                 Status::Warn,
                 format!("{base} answered HTTP {s} to every probe path"),
+            ),
+            None if last_err.contains("certificate") => check(
+                "upstream",
+                Status::Fail,
+                format!(
+                    "{base}: TLS certificate not trusted ({last_err}); the proxy refuses it too \
+                     (upstream.api_key was not sent). Give the model server a certificate from \
+                     a CA this host trusts"
+                ),
             ),
             None => check(
                 "upstream",

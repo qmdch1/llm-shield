@@ -834,6 +834,27 @@ fn render_unit(exe: &Path, config: &Path, data_dir: &Path) -> anyhow::Result<Str
             exe.display()
         );
     }
+    // The paths go into `ExecStart=` and `ReadWritePaths=` verbatim: a
+    // newline would add a directive (`ExecStartPre=+...` runs as root),
+    // whitespace splits the command line or the path list, and systemd
+    // expands `%` specifiers, `$VAR` and quotes there. Only plain path
+    // characters are written.
+    for (what, p) in [
+        ("shield binary", exe),
+        ("config file", config),
+        ("data directory", data_dir),
+    ] {
+        let s = p.to_string_lossy();
+        let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+@:,=~".contains(c);
+        if !s.starts_with('/') || !s.chars().all(plain) {
+            bail!(
+                "--systemd: the {what} path {s:?} cannot be written into the unit safely (only \
+                 letters, digits and / . _ - + @ : , = ~ are allowed: whitespace, quotes, %, $, \
+                 ; and control characters change the meaning of a unit line); use a plain \
+                 absolute path"
+            );
+        }
+    }
     for (what, p, fix) in [
         ("config file", config, "--out /etc/shield/shield.yaml"),
         ("data directory", data_dir, "--data-dir /var/lib/shield"),
@@ -1205,6 +1226,49 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("--data-dir"), "{err}");
+    }
+
+    /// The paths are pasted into `ExecStart=` and `ReadWritePaths=`: a
+    /// newline would add a directive (`ExecStartPre=+...` runs as root),
+    /// whitespace splits the command line or the path list, and systemd
+    /// expands `%` specifiers and `$VAR` there. Such paths are refused.
+    #[test]
+    fn systemd_unit_refuses_paths_it_cannot_quote() {
+        let unit = |exe: &str, config: &str, data: &str| {
+            render_unit(Path::new(exe), Path::new(config), Path::new(data))
+        };
+        let ok = (
+            "/usr/local/bin/shield",
+            "/etc/shield/shield.yaml",
+            "/var/lib/shield",
+        );
+        for (exe, config, data) in [
+            (ok.0, ok.1, "/var/lib/shield\nExecStartPre=+/bin/sh -c id"),
+            (ok.0, "/etc/shield/a b.yaml", ok.2),
+            ("/opt/my tools/shield", ok.1, ok.2),
+            (ok.0, "/etc/shield/%h.yaml", ok.2),
+            (ok.0, "/etc/shield/${HOME}.yaml", ok.2),
+            (ok.0, ok.1, "/var/lib/shield;x"),
+            (ok.0, "/etc/shield/a\"b.yaml", ok.2),
+            (ok.0, ok.1, "/var/lib/sh\\ield"),
+            (ok.0, ok.1, "/var/lib/shield\t"),
+        ] {
+            let err = match unit(exe, config, data) {
+                Ok(u) => panic!("accepted {exe:?} {config:?} {data:?}:\n{u}"),
+                Err(e) => e.to_string(),
+            };
+            assert!(err.contains("--systemd"), "{err}");
+        }
+        let u = unit(
+            "/opt/shield-1.2_x/bin/shield",
+            "/etc/shield/prod.v2.yaml",
+            "/srv/shield@a+b",
+        )
+        .unwrap();
+        assert!(
+            u.contains("ExecStart=/opt/shield-1.2_x/bin/shield --config /etc/shield/prod.v2.yaml ")
+        );
+        assert!(u.contains("ReadWritePaths=/srv/shield@a+b\n"), "{u}");
     }
 
     #[test]
