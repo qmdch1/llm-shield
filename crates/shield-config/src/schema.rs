@@ -1133,6 +1133,11 @@ fn d_media_jpeg_quality() -> u8 {
 }
 
 /// OCR script (`inbound.media.inspect.languages`).
+///
+/// `korean`, `english`, `chinese` and `japanese` are the default set. The
+/// others are opt-in scripts, each read by its own PP-OCRv5 mobile
+/// recogniser (about 8 MB, fetched by `shield models fetch` once it is
+/// configured); every one of them also reads Latin letters and digits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaOcrLanguage {
@@ -1142,6 +1147,58 @@ pub enum MediaOcrLanguage {
     Chinese,
     /// Japanese (kana and kanji); same recogniser as `chinese`.
     Japanese,
+    /// Latin script with the diacritics of European languages (Polish,
+    /// Turkish, Czech, Romanian, Portuguese, ...). Vietnamese tone marks
+    /// are not read.
+    Latin,
+    /// Cyrillic (Russian, Ukrainian, Belarusian, Bulgarian, Serbian,
+    /// Kazakh, ...).
+    Cyrillic,
+    /// Arabic script (Arabic, Persian, Urdu, ...); right-to-left lines are
+    /// handed to the detectors in logical order.
+    Arabic,
+    /// Devanagari (Hindi, Marathi, Nepali, ...).
+    Devanagari,
+    Thai,
+    Greek,
+    Tamil,
+    Telugu,
+}
+
+impl MediaOcrLanguage {
+    /// Every value, in the order of the documentation.
+    pub const ALL: [Self; 12] = [
+        Self::Korean,
+        Self::English,
+        Self::Chinese,
+        Self::Japanese,
+        Self::Latin,
+        Self::Cyrillic,
+        Self::Arabic,
+        Self::Devanagari,
+        Self::Thai,
+        Self::Greek,
+        Self::Tamil,
+        Self::Telugu,
+    ];
+
+    /// The configuration name (`korean`, ..., `telugu`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Korean => "korean",
+            Self::English => "english",
+            Self::Chinese => "chinese",
+            Self::Japanese => "japanese",
+            Self::Latin => "latin",
+            Self::Cyrillic => "cyrillic",
+            Self::Arabic => "arabic",
+            Self::Devanagari => "devanagari",
+            Self::Thai => "thai",
+            Self::Greek => "greek",
+            Self::Tamil => "tamil",
+            Self::Telugu => "telugu",
+        }
+    }
 }
 
 /// Re-encoding of inspected images (`inbound.media.inspect.reencode`).

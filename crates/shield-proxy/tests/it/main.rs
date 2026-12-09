@@ -12,6 +12,7 @@ mod integrity;
 mod jwt;
 mod media_input;
 mod media_inspect;
+mod media_ocr_languages;
 mod moderation;
 mod mtls;
 mod neutralize;
