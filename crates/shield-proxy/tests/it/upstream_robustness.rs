@@ -1023,6 +1023,45 @@ async fn compressed_stream_with_events_split_across_chunks() {
     assert!(parse_sse(&text).1, "[DONE]: {text}");
 }
 
+/// A zstd frame keeps its output in the decoder's window until it ends
+/// (here: the whole answer), but every decoded block is progress: a
+/// generation that takes longer than `idle_timeout_s` in all, with blocks
+/// closer together than that, completes instead of ending with
+/// `upstream_timeout`.
+#[tokio::test]
+async fn slow_zstd_stream_with_held_output_is_not_idle() {
+    let h = start("  idle_timeout_s: 1\n", "", "", Registry::new()).await;
+    let mut events = vec![chunk(json!({"role":"assistant"}), Value::Null)];
+    for i in 0..5 {
+        events.push(content(&format!("w{i} ")));
+    }
+    events.push(finish());
+    events.push(DONE.into());
+    // Magic, Frame_Header_Descriptor 0 (no size, no checksum), a 1 MiB
+    // window; then one raw block per event, 400 ms apart (2.8 s in all).
+    let mut header = 0xFD2F_B528u32.to_le_bytes().to_vec();
+    header.extend([0, (20 - 10) << 3]);
+    let mut pieces = vec![(0, header)];
+    for (i, ev) in events.iter().enumerate() {
+        let last = u32::from(i + 1 == events.len());
+        let mut block = ((ev.len() as u32) << 3 | last).to_le_bytes()[..3].to_vec();
+        block.extend_from_slice(ev.as_bytes());
+        pieces.push((400, block));
+    }
+    h.script(Reply::Pieces {
+        status: 200,
+        pieces,
+        headers: vec![
+            ("content-type", "text/event-stream"),
+            ("content-encoding", "zstd"),
+        ],
+    });
+    let (status, _, text) = h.chat_text(true).await;
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(text_of(&text), "w0 w1 w2 w3 w4 ");
+    assert!(parse_sse(&text).1, "[DONE]: {text}");
+}
+
 /// Decompression bombs: decoded bytes count against `max_response_mb` for
 /// a buffered body (502) and against the ratio-capped allowance for a
 /// stream (error event after the text that passed).
