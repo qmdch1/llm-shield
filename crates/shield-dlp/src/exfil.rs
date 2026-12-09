@@ -74,42 +74,131 @@ impl Allowlist {
 }
 
 struct Res {
-    refdef: Regex,
     tag: Regex,
     attr: Regex,
     css: Regex,
     mermaid: Regex,
     style_url: Regex,
     refresh: Regex,
+    srcdoc: Regex,
 }
 
 fn res() -> &'static Res {
     static R: OnceLock<Res> = OnceLock::new();
     R.get_or_init(|| Res {
-        refdef: crate::util::new_regex(
-            r"\[[^\]\n]{1,64}\]:[ \t]{0,4}\n?[ \t]{0,4}<?([^\s<>]{1,2048})>?",
-        )
-        .unwrap(),
         tag: crate::util::new_regex(r#"<([A-Za-z][A-Za-z0-9:-]{0,31})((?:[^>"']|"[^"]*"|'[^']*'){0,2048})>"#)
             .unwrap(),
         attr: crate::util::new_regex(
             r#"(?is)(?:^|[\s/"'])(src|href|xlink:href|data|action|formaction|poster|background|srcset|ping)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#,
         )
         .unwrap(),
-        css: crate::util::new_regex(
-            r#"(?i)(?:@import\s{0,4}(?:url\(\s{0,4})?|url\(\s{0,4})["']?([^\s"')]{1,2048})"#,
-        )
+        css: crate::util::new_regex(&format!(
+            r#"(?i)(?:@{import}\s{{0,4}}(?:{url}\(\s{{0,4}})?|{url}\(\s{{0,4}})["']?([^\s"')]{{1,2048}})"#,
+            import = css_word("import"),
+            url = css_word("url"),
+        ))
         .unwrap(),
         mermaid: crate::util::new_regex(
             r#"(?im)^[ \t]{0,16}click[ \t]{1,8}\S{1,64}[ \t]{1,8}(?:href[ \t]{1,8})?["']?([^\s"']{1,2048})"#,
         )
         .unwrap(),
-        style_url: crate::util::new_regex(r#"(?i)url\(\s{0,4}["']?([^"')\s]{1,2048})"#).unwrap(),
+        style_url: crate::util::new_regex(&format!(
+            r#"(?i){url}\(\s{{0,4}}["']?([^"')\s]{{1,2048}})"#,
+            url = css_word("url"),
+        ))
+        .unwrap(),
         refresh: crate::util::new_regex(r#"(?i)http-equiv\s*=\s*["']?refresh"#).unwrap(),
+        srcdoc: crate::util::new_regex(
+            r#"(?is)(?:^|[\s/"'])srcdoc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#,
+        )
+        .unwrap(),
     })
 }
 
+/// Regex for the CSS identifier `word` (ASCII letters that are not hex
+/// digits) whose letters may be CSS escapes: `\75`, `\000055 `, `\u`.
+fn css_word(word: &str) -> String {
+    word.chars()
+        .map(|c| {
+            debug_assert!(c.is_ascii_alphabetic() && !c.is_ascii_hexdigit());
+            let (lo, up) = (c.to_ascii_lowercase() as u32, c.to_ascii_uppercase() as u32);
+            format!(r"(?:{c}|\\0{{0,4}}(?:{lo:x}|{up:x})(?:\r\n|[ \t\n\r\x0c])?|\\{c})")
+        })
+        .collect()
+}
+
+/// Decodes CSS escapes the way a browser's CSS tokenizer reads them before
+/// a `url()` is fetched: `\68` / `\000068 ` -> `h` (one blank after the
+/// hex digits is part of the escape), `\:` -> `:`, an escaped line break
+/// is dropped. `None` when `s` has no backslash.
+pub fn decode_css_escapes(s: &str) -> Option<String> {
+    if !s.contains('\\') {
+        return None;
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let mut v: u32 = 0;
+        let mut digits = 0;
+        while digits < 6 {
+            match it.peek().and_then(|h| h.to_digit(16)) {
+                Some(d) => {
+                    v = v * 16 + d;
+                    digits += 1;
+                    it.next();
+                }
+                None => break,
+            }
+        }
+        if digits > 0 {
+            out.push(
+                char::from_u32(v)
+                    .filter(|&c| c != '\0')
+                    .unwrap_or('\u{FFFD}'),
+            );
+            match it.peek() {
+                Some('\r') => {
+                    it.next();
+                    if it.peek() == Some(&'\n') {
+                        it.next();
+                    }
+                }
+                Some(' ' | '\t' | '\n' | '\x0c') => {
+                    it.next();
+                }
+                _ => {}
+            }
+            continue;
+        }
+        match it.next() {
+            Some('\n' | '\x0c') => {}
+            Some('\r') => {
+                if it.peek() == Some(&'\n') {
+                    it.next();
+                }
+            }
+            Some(ch) => out.push(ch),
+            None => out.push('\u{FFFD}'),
+        }
+    }
+    Some(out)
+}
+
+/// A CSS value as the browser reads it: HTML character references (inside
+/// an attribute), then CSS escapes.
+fn css_decoded(raw: &str) -> String {
+    let html = crate::util::decode_entities(raw);
+    let html = html.as_deref().unwrap_or(raw);
+    decode_css_escapes(html).unwrap_or_else(|| html.to_string())
+}
+
 const CLICK_TAGS: &[&str] = &["a", "area", "form", "button"];
+/// `srcdoc` documents inside `srcdoc` documents that are still parsed.
+const MAX_SRCDOC_DEPTH: usize = 3;
 
 #[derive(Debug, PartialEq)]
 pub struct Parsed {
@@ -519,17 +608,27 @@ impl ExfilScanner {
         attrs: &str,
         out: &mut Vec<Hit>,
     ) {
+        if let Some((rule, j)) = self.judge_tag(name, attrs, 0) {
+            out.push(self.hit(rule, tag_start, tag_end, &j, ""));
+        }
+    }
+
+    /// The rule and verdict of one HTML tag (the most severe URL decides).
+    fn judge_tag(
+        &self,
+        name: &str,
+        attrs: &str,
+        depth: usize,
+    ) -> Option<(&'static str, (String, DlpAction))> {
         let lname = name.to_ascii_lowercase();
         let r = res();
         if let Some(inner) = lname.strip_suffix(':') {
             // `<https://host/...>` autolink
             if inner == "http" || inner == "https" {
                 let url = format!("{name}{attrs}");
-                if let Some(j) = self.judge(&url, Mode::Link) {
-                    out.push(self.hit(RULE_HTML_LINK, tag_start, tag_end, &j, ""));
-                }
+                return self.judge(&url, Mode::Link).map(|j| (RULE_HTML_LINK, j));
             }
-            return;
+            return None;
         }
         let click = CLICK_TAGS.contains(&lname.as_str());
         let rule = if click {
@@ -568,25 +667,77 @@ impl ExfilScanner {
                 urls.push((u.to_string(), true));
             }
         }
-        for c in r.style_url.captures_iter(attrs) {
+        // `style` (and any attribute holding CSS): read after HTML references
+        // and CSS escapes, so `url&#40;...)` and `\75rl(` are seen too.
+        let css = css_decoded(attrs);
+        for c in r.style_url.captures_iter(&css) {
             urls.push((c[1].to_string(), true));
         }
-        // the most severe URL of the tag decides
         let mut worst: Option<(String, DlpAction)> = None;
+        let mut consider = |reason: String, a: DlpAction| {
+            if worst
+                .as_ref()
+                .is_none_or(|(_, w)| severity(a) > severity(*w))
+            {
+                worst = Some((reason, a));
+            }
+        };
         for (u, autoload) in urls {
             let mode = if autoload { Mode::AutoLoad } else { Mode::Link };
             if let Some((reason, a)) = self.judge(&u, mode) {
-                if worst
-                    .as_ref()
-                    .is_none_or(|(_, w)| severity(a) > severity(*w))
-                {
-                    worst = Some((format!("<{lname}> {reason}"), a));
-                }
+                consider(format!("<{lname}> {reason}"), a);
             }
         }
-        if let Some(j) = worst {
-            out.push(self.hit(rule, tag_start, tag_end, &j, ""));
+        // `srcdoc` is a whole HTML document (entity-encoded) rendered by
+        // the frame: its tags and CSS load like the page's own.
+        for c in r.srcdoc.captures_iter(attrs) {
+            let raw = c
+                .get(1)
+                .or(c.get(2))
+                .or(c.get(3))
+                .map_or("", |m| m.as_str());
+            let doc = crate::util::decode_entities(raw).unwrap_or_else(|| raw.to_string());
+            if let Some((reason, a)) = self.judge_document(&doc, depth + 1) {
+                consider(format!("<{lname} srcdoc> {reason}"), a);
+            }
         }
+        worst.map(|j| (rule, j))
+    }
+
+    /// The most severe verdict over the tags and CSS of an embedded HTML
+    /// document (`srcdoc`). Nesting deeper than [`MAX_SRCDOC_DEPTH`] is
+    /// flagged instead of parsed.
+    fn judge_document(&self, doc: &str, depth: usize) -> Option<(String, DlpAction)> {
+        if depth > MAX_SRCDOC_DEPTH {
+            return Some((
+                "frame documents nested too deeply to inspect".to_string(),
+                self.actions.data,
+            ));
+        }
+        let r = res();
+        let mut worst: Option<(String, DlpAction)> = None;
+        let mut consider = |j: (String, DlpAction)| {
+            if worst
+                .as_ref()
+                .is_none_or(|(_, w)| severity(j.1) > severity(*w))
+            {
+                worst = Some(j);
+            }
+        };
+        for c in r.tag.captures_iter(doc) {
+            if let Some((_, j)) = self.judge_tag(&c[1], c.get(2).map_or("", |a| a.as_str()), depth)
+            {
+                consider(j);
+            }
+        }
+        for c in r.css.captures_iter(doc) {
+            let raw = &c[1];
+            let url = decode_css_escapes(raw).unwrap_or_else(|| raw.to_string());
+            if let Some(j) = self.judge(&url, Mode::AutoLoad) {
+                consider(j);
+            }
+        }
+        worst
     }
 }
 
@@ -759,22 +910,181 @@ fn parse_dest(buf: &str, i: usize) -> Dest {
     }
 }
 
-/// Byte offset `o` starts a line (up to 3 spaces of indent).
-fn line_start_indent(buf: &str, o: usize) -> bool {
-    let head = &buf[..o];
-    let seg = head.rsplit('\n').next().unwrap_or(head);
-    seg.len() <= 3 && seg.bytes().all(|c| c == b' ' || c == b'\t')
-}
+/// Most chars of a link label (CommonMark).
+const LABEL_CHARS: usize = 999;
+/// Most blanks (and block quote markers of a continuation line) between
+/// `[label]:` and its destination that are inspected; a longer gap is
+/// flagged instead of parsed (it would outgrow the streaming window).
+const REF_GAP: usize = 256;
+/// Bytes of a reference definition held while it may still grow: a label
+/// of [`LABEL_CHARS`] 4-byte chars, `]:`, the gap and the destination.
+const REF_WINDOW: usize = LABEL_CHARS * 4 + 2 + REF_GAP + URL_CAP + 8;
 
-/// After `[label]:` - could the text so far still become a refdef URL?
-/// True while the destination has not been ended by a blank (any value can
-/// turn into a network URL once entities / backslashes are read).
-fn refdef_pending(rest: &str) -> bool {
-    let t = rest.trim_start_matches([' ', '\t', '\n']);
-    if rest.len() - t.len() > 9 || t.matches('\n').count() > 0 {
+/// Only what may precede a reference definition is in front of byte `o` on
+/// its line: up to 3 blanks of indent, or blanks with block quote markers
+/// (`>`) and list markers (`-`, `+`, `*`, `1.`, `1)`, each followed by a
+/// blank). Definitions inside block quotes and list items are global, so
+/// `![x][ref]` anywhere can load them. Walks back at most over that prefix.
+fn refdef_line_start(b: &[u8], o: usize) -> bool {
+    let mut st = o;
+    while st > 0
+        && matches!(
+            b[st - 1],
+            b' ' | b'\t' | b'>' | b'-' | b'+' | b'*' | b'.' | b')'
+        )
+        || st > 0 && b[st - 1].is_ascii_digit()
+    {
+        st -= 1;
+    }
+    if st > 0 && b[st - 1] != b'\n' {
         return false;
     }
-    t.len() <= URL_CAP + 2 && !t.contains([' ', '\t', '\r'])
+    let seg = &b[st..o];
+    let mut marker = false;
+    let mut i = 0;
+    let blank = |c: Option<&u8>| c.is_some_and(|c| matches!(c, b' ' | b'\t'));
+    while i < seg.len() {
+        match seg[i] {
+            b' ' | b'\t' => i += 1,
+            b'>' => {
+                marker = true;
+                i += 1;
+            }
+            b'-' | b'+' | b'*' if blank(seg.get(i + 1)) => {
+                marker = true;
+                i += 2;
+            }
+            b'0'..=b'9' => {
+                let d = i;
+                while seg.get(i).is_some_and(u8::is_ascii_digit) {
+                    i += 1;
+                }
+                if i - d > 9 || !matches!(seg.get(i), Some(b'.' | b')')) || !blank(seg.get(i + 1)) {
+                    return false;
+                }
+                marker = true;
+                i += 2;
+            }
+            _ => return false,
+        }
+    }
+    marker || seg.len() <= 3
+}
+
+/// A reference definition `[label]: destination` starting at `s`.
+#[derive(Debug, PartialEq)]
+enum RefDef {
+    /// Destination at `us..ue` (at most [`URL_CAP`] bytes are judged); the
+    /// definition ends at `end`.
+    Found {
+        us: usize,
+        ue: usize,
+        end: usize,
+    },
+    /// The gap before the destination is longer than [`REF_GAP`]; it ends
+    /// at the given offset.
+    GapTooLong(usize),
+    /// More text could still make it one.
+    Open,
+    No,
+}
+
+/// Parses a reference definition at the `[` at `s` (CommonMark: a label of
+/// at most [`LABEL_CHARS`] chars with backslash escapes and line breaks but
+/// no blank line and no unescaped bracket, `:`, blanks with up to one line
+/// break, then `<dest>` (blanks allowed) or a destination up to the next
+/// blank).
+fn refdef_at(buf: &str, s: usize) -> RefDef {
+    let b = buf.as_bytes();
+    let n = b.len();
+    let mut i = s + 1;
+    let mut chars = 0usize;
+    let close = loop {
+        if i >= n {
+            return RefDef::Open;
+        }
+        match b[i] {
+            b']' if !is_escaped(b, i) => break i,
+            b'[' if !is_escaped(b, i) => return RefDef::No,
+            b'\n' if blank_line_before(b, i) => return RefDef::No,
+            _ => {}
+        }
+        if b[i] & 0xC0 != 0x80 {
+            chars += 1;
+            if chars > LABEL_CHARS {
+                return RefDef::No;
+            }
+        }
+        i += 1;
+    };
+    if close + 1 >= n {
+        return RefDef::Open;
+    }
+    if b[close + 1] != b':' || close == s + 1 {
+        return RefDef::No;
+    }
+    // A gap longer than the streaming window is flagged as soon as it is
+    // seen, whatever follows: waiting for its end could not be bounded, and
+    // the verdict must not depend on how the stream was chunked.
+    let gap = close + 2;
+    let mut k = gap;
+    let mut newline = false;
+    while k < n {
+        match b[k] {
+            b' ' | b'\t' | b'\r' => {}
+            b'>' if newline => {}
+            b'\n' if !newline => newline = true,
+            b'\n' => return RefDef::No,
+            _ => break,
+        }
+        k += 1;
+        if k - gap > REF_GAP {
+            return RefDef::GapTooLong(k);
+        }
+    }
+    if k >= n {
+        return RefDef::Open;
+    }
+    if b[k] == b'<' {
+        let us = k + 1;
+        let mut m = us;
+        loop {
+            if m >= n {
+                return RefDef::Open;
+            }
+            match b[m] {
+                b'>' if !is_escaped(b, m) => break,
+                b'<' if !is_escaped(b, m) => return RefDef::No,
+                b'\n' => return RefDef::No,
+                _ => {}
+            }
+            m += 1;
+        }
+        let ue = cap_end(buf, us, m);
+        return RefDef::Found { us, ue, end: m + 1 };
+    }
+    let us = k;
+    let mut m = k;
+    while m < n && b[m] > b' ' && b[m] != 0x7f {
+        m += 1;
+        if m - us > URL_CAP {
+            break;
+        }
+    }
+    let ue = cap_end(buf, us, m);
+    RefDef::Found { us, ue, end: ue }
+}
+
+/// `end`, or the last char boundary within [`URL_CAP`] bytes of `start`.
+fn cap_end(buf: &str, start: usize, end: usize) -> usize {
+    if end - start <= URL_CAP {
+        return end;
+    }
+    let mut e = start + URL_CAP;
+    while !buf.is_char_boundary(e) {
+        e -= 1;
+    }
+    e
 }
 
 /// Start of an unterminated construct near the end of `buf`, if any.
@@ -803,7 +1113,7 @@ pub(crate) fn open_construct(buf: &str) -> Option<usize> {
     }
 
     // markdown: unclosed `[text`, `[text]` at the end, `[text](dest` still
-    // open, `[label]:` before a refdef URL
+    // open
     let w = floor(MD_WINDOW);
     let b = buf.as_bytes();
     let start_of = |o: usize| if o > 0 && b[o - 1] == b'!' { o - 1 } else { o };
@@ -826,12 +1136,6 @@ pub(crate) fn open_construct(buf: &str) -> Option<usize> {
                         Dest::TooLong if len - (abs + 2) <= URL_CAP + 4 => consider(st),
                         _ => {}
                     }
-                } else if let Some(rest) = after.strip_prefix(':') {
-                    if let Some(o) = open {
-                        if line_start_indent(buf, o) && refdef_pending(rest) {
-                            consider(st);
-                        }
-                    }
                 }
             }
             _ => {}
@@ -840,6 +1144,22 @@ pub(crate) fn open_construct(buf: &str) -> Option<usize> {
     for o in stack {
         if len - o <= TEXT_BYTES + 1 {
             consider(start_of(o));
+        }
+    }
+
+    // `[label]: destination` that may still grow (a destination touching
+    // the end of the buffer can get longer)
+    let mut pos = floor(REF_WINDOW);
+    while let Some(i) = buf[pos..].find('[') {
+        let s = pos + i;
+        pos = s + 1;
+        if is_escaped(b, s) || !refdef_line_start(b, s) {
+            continue;
+        }
+        match refdef_at(buf, s) {
+            RefDef::Open => consider(s),
+            RefDef::Found { ue, end, .. } if ue >= len || end >= len => consider(s),
+            _ => {}
         }
     }
     best
@@ -892,27 +1212,34 @@ impl Scanner for ExfilScanner {
             hits.push(self.hit(rule, start, end, &judged, &repl));
         }
 
-        // reference definitions (start of line only): every definition for a
-        // non-allow-listed host may be pulled in by `![x][ref]` -> auto-load
-        let mut found = Vec::new();
-        drive_regex(
-            &r.refdef,
-            buf,
-            from,
-            |c| {
-                let m = c.get(0)?;
-                if !line_start_indent(buf, m.start()) {
-                    return None;
+        // reference definitions (where a block starts, also inside block
+        // quotes and list items): every definition for a non-allow-listed
+        // host may be pulled in by `![x][ref]` -> auto-load
+        let bytes = buf.as_bytes();
+        let mut pos = from;
+        while let Some(i) = buf[pos..].find('[') {
+            let s = pos + i;
+            pos = s + 1;
+            if is_escaped(bytes, s) || !refdef_line_start(bytes, s) {
+                continue;
+            }
+            match refdef_at(buf, s) {
+                RefDef::Found { us, ue, end } => {
+                    if let Some(j) = self.judge(&buf[us..ue], Mode::RefDef) {
+                        hits.push(self.hit(RULE_REF_LINK, s, end, &j, ""));
+                    }
                 }
-                let judged = self.judge(c.get(1)?.as_str(), Mode::RefDef)?;
-                Some((
-                    m.end(),
-                    self.hit(RULE_REF_LINK, m.start(), m.end(), &judged, ""),
-                ))
-            },
-            &mut found,
-        );
-        hits.extend(found);
+                RefDef::GapTooLong(end) => {
+                    let why = (
+                        "reference definition with a gap longer than the inspection window"
+                            .to_string(),
+                        self.actions.data,
+                    );
+                    hits.push(self.hit(RULE_REF_LINK, s, end, &why, ""));
+                }
+                RefDef::Open | RefDef::No => {}
+            }
+        }
 
         // HTML tags
         let mut found = Vec::new();
@@ -946,12 +1273,15 @@ impl Scanner for ExfilScanner {
                 from,
                 |c| {
                     let m = c.get(0)?;
-                    let mode = if rule == RULE_CSS_URL {
-                        Mode::AutoLoad
+                    let raw = c.get(1)?.as_str();
+                    let (mode, url) = if rule == RULE_CSS_URL {
+                        // CSS escapes are decoded before the fetch.
+                        let url = decode_css_escapes(raw);
+                        (Mode::AutoLoad, url.unwrap_or_else(|| raw.to_string()))
                     } else {
-                        Mode::Link
+                        (Mode::Link, raw.to_string())
                     };
-                    let judged = self.judge(c.get(1)?.as_str(), mode)?;
+                    let judged = self.judge(&url, mode)?;
                     Some((m.end(), self.hit(rule, m.start(), m.end(), &judged, "")))
                 },
                 &mut found,
