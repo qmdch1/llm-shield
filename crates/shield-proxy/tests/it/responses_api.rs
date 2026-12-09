@@ -398,11 +398,14 @@ async fn previous_response_id_and_stored_routes_are_owner_bound() {
     assert_eq!(v2["previous_response_id"], id.as_str());
     let (_, body) = h.up.last();
     assert_eq!(body["previous_response_id"], "resp_up0");
-    // Cancel: background responses only.
-    let (status, _) = h
+    // Cancel: forwarded; the model server cancels background responses
+    // only (its 400 is passed on, mapped).
+    let (status, v) = h
         .call(CLIENT_KEY, Method::POST, &format!("{path}/cancel"))
         .await;
-    assert_eq!(status, 400);
+    assert_eq!(status, 400, "{v}");
+    assert_eq!(v["error"]["code"], "upstream_rejected");
+    assert_eq!(h.up.last().0, "POST /v1/responses/resp_up0/cancel");
 
     // The owner deletes it; afterwards it is unknown.
     let (status, del) = h.call(CLIENT_KEY, Method::DELETE, &path).await;

@@ -28,6 +28,9 @@
 //!   the upstream's own terminal event (never a silent truncation).
 //! * Stream padding (`stream.padding`) applies to every event; keepalive
 //!   comments and the stalled-client abort work as on the chat route.
+//! * A stored response is bound when the upstream id is seen; the output
+//!   text released to the client joins the binding's history when the
+//!   stream ends, fails or the client goes away (`crate::responses_store`).
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -50,8 +53,8 @@ use crate::request::Endpoint;
 use crate::responses_api::{builtin_item_allowed, Fwd};
 use crate::responses_out::{
     call_args, call_item, call_namespace, chat_usage, item_passes, message_item, message_texts,
-    now_s, reasoning_item, reasoning_texts, responses_usage, spawn_withheld_event, Kind, Shell,
-    Terminal,
+    now_s, output_text, reasoning_item, reasoning_texts, responses_usage, spawn_withheld_event,
+    Kind, Shell, Terminal,
 };
 use crate::responses_store::{valid_id, Store};
 use crate::sse::{SseParser, StreamInspector, Upstream, UpstreamFailure, KEEPALIVE};
@@ -68,6 +71,9 @@ struct Shared {
     others: BTreeMap<u64, Value>,
     /// `namespace` of function calls, by call index.
     call_ns: BTreeMap<u64, String>,
+    /// Upstream id the response was bound to (its output text is added
+    /// to the binding's history at the end).
+    bound: Option<String>,
 }
 
 type SharedRef = Arc<Mutex<Shared>>;
@@ -408,6 +414,7 @@ impl Forward {
         };
         if let Some((store, fwd)) = self.bind.take() {
             store.bind(&fwd.shield_id, fwd.binding(id));
+            lock(&self.shared).bound = Some(id.to_string());
         }
     }
 
@@ -692,6 +699,16 @@ struct Back {
     final_sent: bool,
     eof: bool,
     out: Vec<u8>,
+    /// Where the released output text goes (stored responses): recorded
+    /// once, at the end of the stream, on failure or when the client goes
+    /// away.
+    record: Option<(Store, String)>,
+}
+
+impl Drop for Back {
+    fn drop(&mut self) {
+        self.record_output();
+    }
 }
 
 impl Stream for Back {
@@ -746,6 +763,19 @@ impl Stream for Back {
 }
 
 impl Back {
+    /// Adds the output text released to the client to the history of the
+    /// stored response (once).
+    fn record_output(&mut self) {
+        let Some((store, id)) = self.record.take() else {
+            return;
+        };
+        let Some(up) = lock(&self.shared).bound.clone() else {
+            return;
+        };
+        let items: Vec<Value> = self.items.iter().map(|i| i.json(i.status)).collect();
+        store.set_output(&id, &up, &output_text(&items));
+    }
+
     fn emit(&mut self, ty: &str, mut fields: Map<String, Value>) {
         fields.insert("type".into(), Value::from(ty));
         fields.insert("sequence_number".into(), Value::from(self.seq));
@@ -1193,6 +1223,7 @@ impl Back {
         let mut f = Map::new();
         f.insert("response".into(), snap);
         self.emit(event, f);
+        self.record_output();
     }
 
     /// An `error` event, then `response.failed` with what was released.
@@ -1210,6 +1241,7 @@ impl Back {
         let mut f = Map::new();
         f.insert("response".into(), snap);
         self.emit("response.failed", f);
+        self.record_output();
     }
 }
 
@@ -1231,6 +1263,9 @@ pub(crate) fn stream_body<H: Send + 'static>(
     let bind = fwd
         .store
         .then(|| (state.inner.responses.clone(), fwd.clone()));
+    let record = fwd
+        .store
+        .then(|| (state.inner.responses.clone(), fwd.shield_id.clone()));
     let forward = Forward {
         inner: upstream,
         parser: SseParser::default(),
@@ -1280,6 +1315,7 @@ pub(crate) fn stream_body<H: Send + 'static>(
         final_sent: false,
         eof: false,
         out: Vec::new(),
+        record,
     };
     client_body(state, request_id, back, hold)
 }
