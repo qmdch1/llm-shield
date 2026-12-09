@@ -60,8 +60,8 @@
 //! The history text in the file is sealed (AES-256-GCM, each entry once,
 //! its role as associated data) with a key derived from
 //! `history.raw_encryption_key_file` when configured, else from
-//! [`KEY_FILE`] next to the state file (32 random bytes, created 0600 on
-//! first use, mode and owner checked like the history key files). Without
+//! [`KEY_FILE`] next to the state file (32 random bytes, created 0600 by
+//! the first save, mode and owner checked like the history key files). Without
 //! a usable key nothing is persisted (bindings stay in memory). A file
 //! that does not decrypt with the current key (a lost or replaced key, an
 //! edited file) is ignored as a whole: Shield starts without bindings, so
@@ -382,8 +382,11 @@ struct Inner {
     budget: usize,
     ttl_s: u64,
     state_path: Option<PathBuf>,
-    /// Encrypts the history text of the state file (set with `state_path`).
-    cipher: Option<Cipher>,
+    /// Encrypts the history text of the state file: set at start from an
+    /// existing key, or at the first save that creates [`KEY_FILE`].
+    cipher: OnceLock<Cipher>,
+    /// [`KEY_FILE`] to create at the first save (no key existed at start).
+    key_file: Option<PathBuf>,
     dirty: AtomicBool,
     save_backoff: SaveBackoff,
     save_lock: Mutex<()>,
@@ -486,11 +489,28 @@ impl Store {
         budget: usize,
     ) -> Self {
         let mut state_path = state_path.filter(|_| cfg.persist);
-        let mut cipher = None;
+        let cipher = OnceLock::new();
+        let mut key_file = None;
         if let Some(path) = &state_path {
-            match state_cipher(path, raw_key_file) {
-                Ok(c) => cipher = Some(c),
-                Err(e) => {
+            // A key that exists is loaded (and checked) now; a missing key
+            // file is created only when there is something to save.
+            let own = path.with_file_name(KEY_FILE);
+            let key = match raw_key_file {
+                Some(raw) => Some(shield_history::crypto::load_key_file(raw)),
+                None if std::fs::symlink_metadata(&own).is_ok() => {
+                    Some(shield_history::crypto::load_key_file(&own))
+                }
+                None => {
+                    key_file = Some(own);
+                    None
+                }
+            };
+            match key.map(|k| k.map_err(|e| e.to_string()).and_then(derive_cipher)) {
+                None => {}
+                Some(Ok(c)) => {
+                    let _ = cipher.set(c);
+                }
+                Some(Err(e)) => {
                     // Fail closed: no conversation text on disk unencrypted.
                     // Bindings live in memory; after a restart clients get
                     // 404 and resend their history (inspected in full).
@@ -512,6 +532,7 @@ impl Store {
             ttl_s: cfg.stored_ttl_h.saturating_mul(3600),
             state_path,
             cipher,
+            key_file,
             dirty: AtomicBool::new(false),
             save_backoff: SaveBackoff::default(),
             save_lock: Mutex::new(()),
@@ -658,12 +679,13 @@ impl Inner {
     /// the newest).
     fn load(&self, file: StateIn) {
         let now = now_s();
-        let Some(cipher) = &self.cipher else {
-            return;
-        };
         let mut pool: Vec<Arc<Entry>> = Vec::with_capacity(file.texts.len());
         for e in file.texts {
-            let Ok(text) = cipher.open_str(&e.sealed, &aad(e.role)) else {
+            let opened = self
+                .cipher
+                .get()
+                .map(|c| c.open_str(&e.sealed, &aad(e.role)));
+            let Some(Ok(text)) = opened else {
                 // Another key (lost or replaced key file) or an edited file.
                 let path = self.state_path.as_deref().unwrap_or(Path::new(STATE_FILE));
                 tracing::warn!(target: "shield::responses", path = %path.display(), "responses state file does not decrypt with the current key; starting without stored-response bindings");
@@ -751,8 +773,24 @@ impl Inner {
                 .map(|(id, b)| (id.clone(), b.clone()))
                 .collect()
         };
-        let Some(cipher) = &self.cipher else {
-            return Ok(());
+        let cipher = match self.cipher.get() {
+            Some(c) => c,
+            None => {
+                // First save without a key: create it (0600) now.
+                let Some(kf) = &self.key_file else {
+                    return Ok(());
+                };
+                let created = shield_history::crypto::load_or_create_key_file(kf)
+                    .map_err(|e| e.to_string())
+                    .and_then(derive_cipher);
+                match created {
+                    Ok(c) => self.cipher.get_or_init(|| c),
+                    Err(e) => {
+                        self.dirty.store(true, Ordering::Release);
+                        return Err(std::io::Error::other(e));
+                    }
+                }
+            }
         };
         // Sealed before the file is opened: an encryption failure writes
         // nothing (never plain text).
@@ -803,18 +841,10 @@ fn aad(role: Role) -> Vec<u8> {
     [KEY_DOMAIN, b":", name.as_bytes()].concat()
 }
 
-/// The cipher of the state file at `state_path`: derived from
-/// `raw_key_file` when given, else from [`KEY_FILE`] next to the state file
-/// (created 0600 on first use; mode and owner checked like the history
+/// The state-file cipher derived from a 256-bit key (the raw-body key or
+/// [`KEY_FILE`]; both read with the mode and owner checks of the history
 /// key files).
-fn state_cipher(state_path: &Path, raw_key_file: Option<&Path>) -> Result<Cipher, String> {
-    let base = match raw_key_file {
-        Some(p) => shield_history::crypto::load_key_file(p),
-        None => {
-            shield_history::crypto::load_or_create_key_file(&state_path.with_file_name(KEY_FILE))
-        }
-    }
-    .map_err(|e| e.to_string())?;
+fn derive_cipher(base: [u8; 32]) -> Result<Cipher, String> {
     let mut m = Hmac::<Sha256>::new_from_slice(&base).map_err(|e| e.to_string())?;
     m.update(KEY_DOMAIN);
     let key: [u8; 32] = m.finalize().into_bytes().into();
@@ -1354,7 +1384,8 @@ mod tests {
         let path = dir.0.join(STATE_FILE);
         let now = now_s();
         let huge = "h".repeat(100_000);
-        let cipher = state_cipher(&path, None).unwrap();
+        let key = shield_history::crypto::load_or_create_key_file(&dir.0.join(KEY_FILE)).unwrap();
+        let cipher = derive_cipher(key).unwrap();
         let sealed = cipher.seal_str(&huge, &aad(Role::User)).unwrap();
         let v2 = serde_json::json!({"version": 2,
             "texts": [{"role": "user", "sealed": sealed}],
@@ -1424,6 +1455,22 @@ mod tests {
         std::fs::remove_file(&key).unwrap();
         write_atomic_with(&path, file.as_bytes(), |f, d| f.write_all(d)).unwrap();
         assert_eq!(Store::new(&cfg(10, 1), Some(path.clone()), None).len(), 0);
+    }
+
+    /// The key file is created by the first save, not by merely starting
+    /// (a store that never saves leaves no key behind).
+    #[test]
+    fn key_file_is_created_by_the_first_save() {
+        let dir = Dir::new();
+        let path = dir.0.join(STATE_FILE);
+        let key = dir.0.join(KEY_FILE);
+        let s = Store::new(&cfg(10, 1), Some(path.clone()), None);
+        s.persist(true);
+        assert!(!key.exists() && !path.exists());
+        s.bind("resp_a", b("key:a", "up_1"));
+        s.persist(true);
+        assert!(key.exists() && path.exists());
+        assert_eq!(Store::new(&cfg(10, 1), Some(path.clone()), None).len(), 1);
     }
 
     /// With `history.raw_encryption_key_file` the key comes from it (no key
