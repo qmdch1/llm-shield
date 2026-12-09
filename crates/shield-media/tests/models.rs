@@ -164,9 +164,25 @@ fn fetch_from_local_directory() {
         return;
     };
     let dst = tempfile::tempdir().unwrap();
-    // Every file but the speech weights (hundreds of MB; same code path).
-    let files: Vec<&'static models::ModelFile> =
-        REGISTRY.iter().filter(|m| m.size < 64 << 20).collect();
+    // Every file but the speech weights (hundreds of MB; same code path),
+    // and the opt-in script recognisers only when the source has them
+    // (`shield models fetch --all`).
+    let scripts = common::scripts_models_dir().is_some();
+    let default_ocr = models::required(&InspectConfig::default().ocr.languages);
+    let english = models::required(&[OcrLanguage::English]);
+    let files: Vec<&'static models::ModelFile> = REGISTRY
+        .iter()
+        .filter(|m| m.size < 64 << 20)
+        .filter(|m| {
+            scripts
+                || !matches!(
+                    m.role,
+                    models::ModelRole::Recognizer(_) | models::ModelRole::Dictionary(_)
+                )
+                || default_ocr.contains(m)
+                || english.contains(m)
+        })
+        .collect();
     let r = rt()
         .block_on(models::fetch_only(
             dst.path(),
@@ -178,6 +194,14 @@ fn fetch_from_local_directory() {
     models::verify(dst.path(), &[OcrLanguage::Korean, OcrLanguage::English]).unwrap();
     models::verify(dst.path(), &[OcrLanguage::English]).unwrap();
     models::verify(dst.path(), &InspectConfig::default().ocr.languages).unwrap();
+    if scripts {
+        models::verify(dst.path(), &OcrLanguage::ALL).unwrap();
+        assert_eq!(
+            files.len(),
+            1 + 2 * 11 + 3,
+            "every OCR file and the small speech files"
+        );
+    }
     // Second run: everything present, nothing rewritten.
     let r = rt()
         .block_on(models::fetch_only(

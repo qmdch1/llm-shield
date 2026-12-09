@@ -308,6 +308,20 @@ pub struct OcrConfig {
     /// so an image takes about 14 % longer than with `[Korean, English]`
     /// (small text-only images up to ~50 %), and the loaded recogniser
     /// adds about 200 MB of resident memory.
+    ///
+    /// The opt-in scripts (`Latin`, `Cyrillic`, `Arabic`, `Devanagari`,
+    /// `Thai`, `Greek`, `Tamil`, `Telugu`) add one recogniser each (about
+    /// 8 MB on disk, about 105 MB of resident memory once loaded). They
+    /// read every line too; a reading outside the recogniser's own script
+    /// needs a clear margin to win, and of two readings that differ only
+    /// in diacritics the one with them wins a close call. A recogniser is
+    /// not run on a line already read with a confidence of at least 0.97
+    /// in a script it neither reads nor resembles, so an unrelated script
+    /// (Arabic, Devanagari, Thai, Tamil, Telugu) adds little time to Latin,
+    /// Hangul or Chinese/Japanese images (measured 0 to 6 %), while Latin,
+    /// Cyrillic and Greek, whose letters look alike, always compete on
+    /// Latin lines (about +15 % each). Arabic lines are reordered from the
+    /// recogniser's visual order into logical order.
     pub languages: Vec<OcrLanguage>,
     /// Extra passes for hidden / low-visibility text. The `base` pass on
     /// the forwarded pixels always runs.
@@ -411,6 +425,10 @@ impl Default for OcrPasses {
 }
 
 /// Recognisable scripts.
+///
+/// The first four are the default set. The others are opt-in scripts,
+/// each read by its own PP-OCRv5 mobile recogniser (about 8 MB on disk;
+/// every one of them also reads Latin letters and digits):
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum OcrLanguage {
@@ -421,24 +439,92 @@ pub enum OcrLanguage {
     /// Japanese: kana and kanji (with Latin script). Read by the same
     /// recogniser as [`OcrLanguage::Chinese`].
     Japanese,
+    /// Latin script with the diacritics of the European languages
+    /// (Polish, Turkish, Czech, Romanian, French, German, Portuguese, ...).
+    /// Vietnamese tone marks are not in its dictionary: Vietnamese is
+    /// read without them.
+    Latin,
+    /// Cyrillic script (Russian, Ukrainian, Belarusian, Bulgarian,
+    /// Serbian, Kazakh, ...).
+    Cyrillic,
+    /// Arabic script (Arabic, Persian, Urdu, ...). Written right to left:
+    /// the recogniser reads lines in visual order and Shield turns them
+    /// into logical order before detection.
+    Arabic,
+    /// Devanagari (Hindi, Marathi, Nepali, ...).
+    Devanagari,
+    Thai,
+    Greek,
+    Tamil,
+    Telugu,
 }
 
 impl OcrLanguage {
-    /// Lower-case name (`korean`, `english`, `chinese`, `japanese`).
+    /// Every language, in the order [`crate::models::recognizer_languages`]
+    /// loads their recognisers.
+    pub const ALL: [Self; 12] = [
+        Self::Korean,
+        Self::English,
+        Self::Chinese,
+        Self::Japanese,
+        Self::Latin,
+        Self::Cyrillic,
+        Self::Arabic,
+        Self::Devanagari,
+        Self::Thai,
+        Self::Greek,
+        Self::Tamil,
+        Self::Telugu,
+    ];
+
+    /// Lower-case name (`korean`, `english`, `chinese`, `japanese`,
+    /// `latin`, `cyrillic`, `arabic`, `devanagari`, `thai`, `greek`,
+    /// `tamil`, `telugu`).
     pub fn name(self) -> &'static str {
         match self {
             Self::Korean => "korean",
             Self::English => "english",
             Self::Chinese => "chinese",
             Self::Japanese => "japanese",
+            Self::Latin => "latin",
+            Self::Cyrillic => "cyrillic",
+            Self::Arabic => "arabic",
+            Self::Devanagari => "devanagari",
+            Self::Thai => "thai",
+            Self::Greek => "greek",
+            Self::Tamil => "tamil",
+            Self::Telugu => "telugu",
         }
     }
 
     /// The language for a name accepted by [`OcrLanguage::name`].
     pub fn from_name(s: &str) -> Option<Self> {
-        [Self::Korean, Self::English, Self::Chinese, Self::Japanese]
-            .into_iter()
-            .find(|l| l.name() == s)
+        Self::ALL.into_iter().find(|l| l.name() == s)
+    }
+
+    /// Whether the script is written right to left (its recogniser's
+    /// output is reordered into logical order).
+    pub fn right_to_left(self) -> bool {
+        matches!(self, Self::Arabic)
+    }
+
+    /// The languages a reader of this script typically writes in, for
+    /// messages (`shield models`), e.g. `Arabic, Persian, Urdu`.
+    pub fn examples(self) -> &'static str {
+        match self {
+            Self::Korean => "Korean, with Latin letters",
+            Self::English => "English",
+            Self::Chinese => "Chinese (simplified, traditional), with Latin letters",
+            Self::Japanese => "Japanese, with Latin letters",
+            Self::Latin => "Polish, Turkish, Czech, Romanian, Portuguese, Italian, Indonesian, ...",
+            Self::Cyrillic => "Russian, Ukrainian, Belarusian, Bulgarian, Serbian, Kazakh, ...",
+            Self::Arabic => "Arabic, Persian, Urdu, ...",
+            Self::Devanagari => "Hindi, Marathi, Nepali, ...",
+            Self::Thai => "Thai",
+            Self::Greek => "Greek",
+            Self::Tamil => "Tamil",
+            Self::Telugu => "Telugu",
+        }
     }
 }
 
