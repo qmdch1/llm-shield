@@ -8,7 +8,9 @@
 //! unsupported code pages (Johab, Symbol) give U+FFFD
 //! (`doc.unmapped_text`). Embedded OLE objects (`\object`, `\objdata`) are
 //! reported as `doc.embedded_object` (High) — the classic RTF exploit
-//! vector — and PNG / JPEG pictures are OCR'd.
+//! vector — PNG / JPEG / DIB pictures are OCR'd and EMF / WMF pictures
+//! read structurally (`\pngblip`, `\jpegblip`, `\dibitmap`, `\emfblip`,
+//! `\wmetafile`, hex or `\bin` data; `\nonshppict` fallbacks skipped).
 
 use std::collections::HashMap;
 
@@ -16,7 +18,7 @@ use encoding_rs::Encoding;
 
 use super::encoding::{for_codepage, is_lead_byte};
 use super::ooxml::{check_field, luminance};
-use super::{Ctx, Doc, ImageOutcome, Section};
+use super::{Ctx, Doc, Section};
 use crate::{MediaError, Severity, TextSource};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,6 +237,7 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, b: &[u8]) -> Result<Doc, MediaError> {
     let mut skip = 0u32;
     let mut hex = String::new();
     let mut pictures: Vec<Vec<u8>> = Vec::new();
+    let mut bin_pict: Vec<u8> = Vec::new();
     let mut other_pictures = 0usize;
     let mut i = 0usize;
 
@@ -351,22 +354,26 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, b: &[u8]) -> Result<Doc, MediaError> {
                     }
                     Dest::Pict if !stack.last().is_some_and(|p| p.dest == Dest::Pict) => {
                         if st.pict_ok {
-                            let bytes: Vec<u8> = hex
-                                .as_bytes()
-                                .as_chunks::<2>()
-                                .0
-                                .iter()
-                                .filter_map(|p| {
-                                    u8::from_str_radix(std::str::from_utf8(p).ok()?, 16).ok()
-                                })
-                                .collect();
+                            let bytes: Vec<u8> = if bin_pict.is_empty() {
+                                hex.as_bytes()
+                                    .as_chunks::<2>()
+                                    .0
+                                    .iter()
+                                    .filter_map(|p| {
+                                        u8::from_str_radix(std::str::from_utf8(p).ok()?, 16).ok()
+                                    })
+                                    .collect()
+                            } else {
+                                std::mem::take(&mut bin_pict)
+                            };
                             if pictures.len() < 64 {
                                 pictures.push(bytes);
                             }
-                        } else if !hex.is_empty() {
+                        } else if !hex.is_empty() || !bin_pict.is_empty() {
                             other_pictures += 1;
                         }
                         hex.clear();
+                        bin_pict.clear();
                     }
                     Dest::Info
                         if st.info_field.is_some()
@@ -489,10 +496,21 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, b: &[u8]) -> Result<Doc, MediaError> {
                             Severity::High,
                             format!("auto-updating linked object in RTF (\\{word})"),
                         ),
-                        "pngblip" | "jpegblip" if st.dest == Dest::Pict => st.pict_ok = true,
+                        // PNG / JPEG, EMF, WMF and DIB pictures are read
+                        // (document/picture.rs); PICT, OS/2 metafiles and
+                        // device-dependent bitmaps are not.
+                        "pngblip" | "jpegblip" | "emfblip" | "wmetafile" | "dibitmap"
+                            if st.dest == Dest::Pict =>
+                        {
+                            st.pict_ok = true
+                        }
                         "bin" => {
                             let n = usize::try_from(param.unwrap_or(0).max(0)).unwrap_or(0);
-                            i = i.saturating_add(n).min(b.len());
+                            let end = i.saturating_add(n).min(b.len());
+                            if st.dest == Dest::Pict && bin_pict.len() + (end - i) <= 64 << 20 {
+                                bin_pict.extend_from_slice(&b[i..end]);
+                            }
+                            i = end;
                         }
                         "ansicpg" => cps.ansi = cp_of(param.unwrap_or(1252)),
                         "deff" => cps.deff = param.unwrap_or(0),
@@ -666,33 +684,26 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, b: &[u8]) -> Result<Doc, MediaError> {
                 kind: crate::MediaKind::Document,
                 detected: Some("application/rtf"),
                 reason:
-                    "the document has no text and its pictures (metafile / bitmap) cannot be OCR'd"
+                    "the document has no text and its pictures (PICT / OS/2 metafile / device-dependent bitmap) cannot be read"
                         .into(),
             });
         }
         cx.image_skipped(
             "rtf pictures",
-            &format!("{other_pictures} metafile / bitmap pictures are not OCR'd"),
+            &format!(
+                "{other_pictures} PICT / OS/2 metafile / device-dependent bitmap pictures are not read"
+            ),
         );
     }
+    // 8-bit text of WMF / EMF pictures without a font character set.
+    if let Cp::Enc(e) = cps.ansi {
+        cx.codepage = Some(e);
+    }
+    let mut read_any = false;
     for (n, p) in pictures.iter().enumerate() {
         let location = format!("picture {}", n + 1);
-        if crate::sniff::image_type(p).is_none() {
-            if !has_text {
-                return Err(MediaError::decode(
-                    crate::MediaKind::Document,
-                    "RTF picture data is not a valid PNG / JPEG",
-                ));
-            }
-            cx.image_skipped(&location, "invalid picture data");
-            continue;
-        }
-        match cx.ocr_image(p, None, &location, !has_text)? {
-            ImageOutcome::Read(r) => {
-                super::ooxml::push_ocr_sections(&mut sections, &location, &r, "")
-            }
-            ImageOutcome::Skipped(why) => cx.image_skipped(&location, &why),
-        }
+        read_any |=
+            super::picture::inspect(cx, p, &location, !has_text && !read_any, &mut sections)?;
     }
     Ok(Doc {
         label: "RTF".into(),

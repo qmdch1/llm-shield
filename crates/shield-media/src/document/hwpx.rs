@@ -639,7 +639,8 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, archive: &Archive<'_>) -> Result<Doc, Me
             !e.is_dir()
                 && l.starts_with("bindata/")
                 && [
-                    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff",
+                    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".dib", ".tif", ".tiff",
+                    ".wmf", ".emf",
                 ]
                 .iter()
                 .any(|x| l.ends_with(x))

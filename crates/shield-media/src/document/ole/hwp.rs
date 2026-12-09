@@ -18,11 +18,13 @@
 //!   `doc.script` (High); OLE objects (`BinData` storage items) are
 //!   `doc.embedded_object` (High); linked binary data and hyperlinks to
 //!   local / network paths are `doc.external_reference`.
-//! * `BinData` pictures (PNG / JPEG / GIF / WebP) are OCR'd; `PrvText` (the
-//!   preview text) is inspected, not forwarded.
+//! * `BinData` pictures (PNG / JPEG / GIF / WebP / BMP / TIFF) are OCR'd,
+//!   WMF / EMF pictures are read structurally (text records, embedded
+//!   bitmaps; see `document/metafile.rs`); `PrvText` (the preview text) is
+//!   inspected, not forwarded.
 
 use super::{i32_at, local_path, refuse, u16_at, u32_at, utf16le, Ole};
-use crate::document::{Ctx, Doc, ImageOutcome, Section};
+use crate::document::{Ctx, Doc, Section};
 use crate::{MediaError, MediaKind, Severity, TextSource};
 
 const MIME: &str = "application/x-hwp";
@@ -718,26 +720,20 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
         }
         pictures.push((path, data));
     }
+    // Pictures: PNG / JPEG / GIF / WebP / BMP / TIFF OCR'd, WMF / EMF read
+    // structurally; 8-bit metafile text of HWP documents is CP949 unless the
+    // font says otherwise.
+    cx.codepage = Some(encoding_rs::EUC_KR);
     let mut read_any = false;
     for (path, data) in pictures {
         let location = format!("image {path}");
-        if crate::sniff::image_type(&data).is_none() {
-            if !has_text && !read_any {
-                return Err(refuse(
-                    MIME,
-                    format!("the document has no text and its image {path} cannot be OCR'd"),
-                ));
-            }
-            cx.image_skipped(&location, "BMP / WMF / EMF pictures are not OCR'd");
-            continue;
-        }
-        match cx.ocr_image(&data, None, &location, !has_text && !read_any)? {
-            ImageOutcome::Read(r) => {
-                read_any = true;
-                crate::document::ooxml::push_ocr_sections(&mut sections, &location, &r, "");
-            }
-            ImageOutcome::Skipped(why) => cx.image_skipped(&location, &why),
-        }
+        read_any |= crate::document::picture::inspect(
+            cx,
+            &data,
+            &location,
+            !has_text && !read_any,
+            &mut sections,
+        )?;
     }
     Ok(Doc {
         label: "HWP".into(),

@@ -11,6 +11,7 @@ mod ingress_security;
 mod integrity;
 mod jwt;
 mod media_audio_formats;
+mod media_documents_more;
 mod media_input;
 mod media_inspect;
 mod moderation;

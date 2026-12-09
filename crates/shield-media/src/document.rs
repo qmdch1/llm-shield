@@ -1,6 +1,8 @@
 //! Document inspection: PDF, Office Open XML (DOCX / XLSX / PPTX),
 //! OpenDocument (ODT / ODS / ODP), Hancom HWP 5 / HWPX, legacy binary
-//! Office (DOC / XLS / PPT), RTF and plain-text formats.
+//! Office (DOC incl. Word 6 / 95, XLS incl. Excel 5 / 95, PPT), RTF,
+//! e-mail (Outlook MSG, RFC 5322 / MIME `.eml`, attachments inspected as
+//! nested items) and plain-text formats.
 //!
 //! Every document is parsed **inside Shield** by pure-Rust code written for
 //! hostile input; the original bytes are never forwarded. The extracted
@@ -14,16 +16,18 @@
 //!    another format is refused ([`MediaError::MimeMismatch`]).
 //!    Refused outright ([`MediaError::UnsupportedFormat`]): encrypted
 //!    documents (password-protected OOXML / HWP / HWPX / DOC / XLS / PPT,
-//!    distribution-protected HWP, DRM), HWP 3.x, Excel 5/95 and Word 6/95,
-//!    other OLE compound files (MSG, Visio, ...), macro-enabled OOXML
+//!    distribution-protected HWP, DRM), HWP 3.x, Word 2, PowerPoint 95,
+//!    other OLE compound files (Visio, MSI, ...), macro-enabled OOXML
 //!    (DOCM, XLSM, XLSB, PPTM, add-ins and templates), archives (ZIP, 7z,
 //!    RAR, gzip, tar, ...), executables, images (send them as image parts),
 //!    PostScript/EPS, EPUB, text containing NUL and text whose legacy
 //!    encoding cannot be determined reliably. Text that is not UTF-8 / UTF-16-with-BOM is decoded from a
 //!    declared charset (MIME parameter, HTML meta, XML declaration) or a
-//!    detected CJK / Western encoding (EUC-KR / CP949, Shift_JIS, EUC-JP,
-//!    ISO-2022-JP, GBK, Big5, windows-1252; see `encoding.rs`) and
-//!    forwarded as UTF-8.
+//!    detected encoding (EUC-KR / CP949, Shift_JIS, EUC-JP, ISO-2022-JP,
+//!    GBK, Big5 by structural tests; other single-byte code pages —
+//!    Cyrillic, Greek, Hebrew, Arabic, Thai, Central European, Turkish,
+//!    Baltic, Vietnamese, Western — by `chardetng` with script checks; see
+//!    `encoding.rs`) and forwarded as UTF-8.
 //! 2. **Parse with limits** (see [`DocumentConfig`]): ZIP entries, total
 //!    and per-entry decompressed size and ratio, PDF objects, decoded
 //!    stream bytes, pages, nesting depth of forms / XObjects / XML,
@@ -42,19 +46,28 @@
 //!    it) and every HWPX section / master page part, incl. memos, hidden
 //!    comments, form objects and equations (see `ole/hwp.rs`, `hwpx.rs`);
 //!    the whole DOC piece table (body, foot- / endnotes, headers /
-//!    footers, comments, text boxes, field codes), XLS shared strings,
+//!    footers, comments, text boxes, field codes; Word 6 / 95 8-bit text
+//!    in the code page of its language, fast-saved or not), XLS shared
+//!    strings (BIFF5: 8-bit cells in the `CODEPAGE` code page),
 //!    cells of every sheet, headers / footers, comments / text boxes,
 //!    defined names, and every PPT text atom (slides, notes, masters,
-//!    comments); OLE summary-information properties.
+//!    comments); OLE summary-information properties; e-mail headers
+//!    (from, to, cc, bcc, date, subject), plain / HTML / RTF bodies and
+//!    every attachment (documents, pictures, attached messages; see
+//!    `email.rs`).
 //! 4. **Classify** hidden-text techniques and structural risks into
 //!    [`Signal`]s (table below).
 //! 5. **OCR** images: image-only (scanned) pages first — a page with no
 //!    text whose image cannot be OCR'd is refused (without the OCR models:
 //!    [`MediaError::ModelsMissing`]; text-based documents need no model) —
-//!    then other embedded images, through the full image pipeline
+//!    then other embedded pictures (PNG, JPEG, GIF, WebP, BMP, TIFF and
+//!    bare DIBs), through the full image pipeline
 //!    ([`MediaInspector::inspect_embedded_image`]); at most
-//!    [`DocumentConfig::max_images`] per document. Images are never
-//!    forwarded, only their OCR text.
+//!    [`DocumentConfig::max_images`] per document. WMF / EMF / EMF+
+//!    pictures are read structurally (`metafile.rs`): their text records
+//!    become document text at the picture's location and their bitmaps
+//!    are OCR'd within the same budget. Pictures are never forwarded, only
+//!    the text read from them.
 //! 6. **Forward** the text in a deterministic layout:
 //!
 //!    ```text
@@ -86,8 +99,8 @@
 //!
 //! | id | severity | meaning |
 //! |---|---|---|
-//! | `doc.hidden_text` | High | text a reader cannot see: PDF render mode 3/7, fill alpha 0, colour ≈ background, effective size < 1 pt, horizontal scale < 5 %, outside the page / clip, hidden optional-content layer; DOCX / DOC `w:vanish` (`sprmCFVanish`) / white-on-white / < 2 pt; PPTX < 2 pt; XLSX / XLS very-hidden sheets, `;;;` formats, white cells; RTF `\v` / white / tiny; ODF hidden text / paragraphs / sections; HWP / HWPX < 2 pt, < 10 % width, white without a dark fill |
-//! | `doc.hidden_content` | Medium | routinely hidden but legitimate containers that hold text: hidden sheets / rows / columns, hidden slides or shapes, off-slide shapes, hidden annotations, HTML hidden elements, invisible PDF text over an image that OCR could not verify, HWP hidden comments (숨은 설명), HWP / HWPX white text whose background (picture, shape, cell) is unknown |
+//! | `doc.hidden_text` | High | text a reader cannot see: PDF render mode 3/7, fill alpha 0, colour ≈ background, effective size < 1 pt, horizontal scale < 5 %, outside the page / clip, hidden optional-content layer; DOCX / DOC `w:vanish` (`sprmCFVanish`) / white-on-white / < 2 pt; PPTX < 2 pt; XLSX / XLS very-hidden sheets, `;;;` formats, white cells; RTF `\v` / white / tiny; ODF hidden text / paragraphs / sections; HWP / HWPX < 2 pt, < 10 % width, white without a dark fill; WMF / EMF pictures: white text with nothing dark drawn below, text in its opaque background colour, text lower than 1/150 of the picture, text outside the picture frame, fully transparent EMF+ text |
+//! | `doc.hidden_content` | Medium | routinely hidden but legitimate containers that hold text: hidden sheets / rows / columns, hidden slides or shapes, off-slide shapes, hidden annotations, HTML hidden elements, invisible PDF text over an image that OCR could not verify, HWP hidden comments (숨은 설명), HWP / HWPX white text whose background (picture, shape, cell) is unknown, white WMF / EMF text over a drawn shape or bitmap |
 //! | `doc.pdf_ocr_layer` | Info | invisible PDF text over a scanned image that matches its OCR (searchable scan) |
 //! | `doc.pdf_javascript` | High | `/JS`, `/S /JavaScript`, JavaScript name tree (incl. via OpenAction / AA) |
 //! | `doc.pdf_launch` | High | `/Launch` action |
@@ -108,8 +121,8 @@
 //! | `doc.ooxml_macro` | High | `vbaProject.bin`, macro sheets, VBA content types in a macro-free package |
 //! | `doc.ole_macro` | High / Low | legacy Office (DOC / XLS / PPT): VBA project with code, Excel 4.0 macro sheets, PPT `VBAInfo` with macros; Low: VBA project whose modules hold only `Attribute` / `Option` lines |
 //! | `doc.ooxml_external_template` | High | external `attachedTemplate` (remote template injection) |
-//! | `doc.external_reference` | High / Medium | High: external OLE, frame, subDocument, mail-merge source, any `file:` / UNC target (also HWP / HWPX hyperlinks, linked OLE / binary data); Medium: other external targets (images, workbook links) |
-//! | `doc.embedded_object` | High | OLE objects, ActiveX, executables in a package (also HWP `BinData` / HWPX OLE objects); RTF `\object` / `\objdata` / auto-updating links |
+//! | `doc.external_reference` | High / Medium | High: external OLE, frame, subDocument, mail-merge source, any `file:` / UNC target (also HWP / HWPX hyperlinks, linked OLE / binary data, e-mail attachments by reference to local / network paths); Medium: other external targets (images, workbook links, other attachments by reference) |
+//! | `doc.embedded_object` | High | OLE objects, ActiveX, executables in a package (also HWP `BinData` / HWPX OLE objects); RTF `\object` / `\objdata` / auto-updating links; e-mail attachments that cannot be inspected (unsupported format, encrypted, corrupt, over a limit, nested too deeply, OLE object attachments) — not forwarded |
 //! | `doc.dde` | High | DDE / DDEAUTO field codes (DOCX, DOC, RTF), DDE formulas and `ddeLink` (XLSX), DDE links (XLS `SUPBOOK`), ODF DDE connections |
 //! | `doc.xml_doctype` | High / Low | DOCTYPE in a package XML part: High with entity declarations or a remote / absolute DTD (XXE), Low for a bare DOCTYPE (some ODF writers) |
 //! | `doc.script` | High | script in customXml / SVG parts, ODF macros (`Basic/`, `Scripts/`) and event listeners, HWP / HWPX scripts with code (beyond Hancom's empty template) |
@@ -117,13 +130,17 @@
 //! | `doc.alternate_content_differs` | Medium | `mc:Fallback` text differs from `mc:Choice` text |
 //! | `doc.ooxml_embedded_package` | Low | embedded OOXML package (chart data), not opened, not forwarded |
 //! | `doc.embedded_chart` | Low | embedded chart object (Hancom chart OLE object in HWP / HWPX), not opened, not forwarded |
-//! | `doc.image_not_inspected` | Low | image skipped (codec, budget, disabled OCR) on a part that has text |
+//! | `doc.image_not_inspected` | Low | picture skipped on a part that has text: codec, budget, disabled OCR, a WMF / EMF that only draws shapes (text as outlines) or glyph indices, DIBs with palette indices, PICT / SVM / unknown formats, metafile records cut at a limit |
 //! | `doc.unmapped_text` | Low | glyphs without a Unicode mapping (forwarded as U+FFFD) |
 //! | `doc.text_encoding` | Info / Low | text decoded from a legacy encoding (which one, declared or detected); Low: invalid UTF-8 sequences replaced with U+FFFD |
 //! | `doc.text_truncated` | Low | forwarded text cut at `max_text_bytes` |
+//! | `doc.email_body_not_inspected` | Low | an e-mail body representation (HTML, compressed RTF) could not be read while another one was (the unreadable one is not forwarded; with no readable body the message is refused) |
 //! | `doc.tracked_deletions` | Low | deleted text kept in tracked changes (extracted) |
 //! | `doc.filename_mismatch` | Low | file extension contradicts the content |
 //! | `media.*` | as for images | signals of embedded images (prefixed with their location) |
+//!
+//! Signals of e-mail attachments keep their id and severity, with the
+//! attachment's location in the detail.
 //!
 //! # Wiring (proxy side)
 //!
@@ -160,34 +177,47 @@
 //!   orderings, `CNS-EUC-*`, the JIS row-cell `H` / `V` CMaps and embedded
 //!   encoding CMaps without ToUnicode yield U+FFFD (`doc.unmapped_text`;
 //!   the model never sees the glyphs either).
-//! * Undeclared single-byte text other than Western (windows-1252) —
-//!   Cyrillic, Greek, Central European, ... — needs a `charset`
-//!   parameter; ambiguous or undecodable legacy text is refused. RTF
+//! * Undeclared single-byte text is detected only with confidence (at
+//!   least 8 characters of the encoding's script, >= 95 % of the non-ASCII
+//!   characters letters of that script or common punctuation, no decoding
+//!   error); short, mixed or ambiguous legacy text needs a `charset`
+//!   parameter and is refused without one. RTF
 //!   `\'hh` follows `\fcharset` / `\ansicpg` (Johab and Symbol give
 //!   U+FFFD).
 //! * Text drawn as vector outlines or inside tiling patterns / Type 3
 //!   glyph procedures is not extracted (it is not forwarded either).
 //! * Embedded files (PDF attachments, embedded Office packages) are not
 //!   opened: attachments are High signals, chart workbooks Low.
-//! * Legacy Office: Word 6 / 95, Word 2 and Excel 5 / 95 are refused; DOC
-//!   character styles are not resolved (direct formatting only) and table
-//!   cell shading is not read (white text in cells is Medium); PPT hidden
-//!   slides are not reported; text beyond 2-4x `max_text_bytes` is not
-//!   read (it could not be forwarded anyway, `doc.text_truncated`).
+//! * Legacy Office: Word 2, PowerPoint 95 and Excel 4 and older are
+//!   refused; DOC character styles are not resolved (direct formatting
+//!   only) and table cell shading is not read (white text in cells is
+//!   Medium); Word 6 / 95 pictures (PICF data) are not read and Word 95
+//!   highlighting is not known (white text on a highlight counts as
+//!   hidden); PPT hidden slides are not reported; text beyond 2-4x
+//!   `max_text_bytes` is not read (it could not be forwarded anyway,
+//!   `doc.text_truncated`).
 //! * Encrypted documents are refused. HWP 5 / HWPX hidden-text checks know
 //!   character shapes and (HWPX) cell / shape fills, not page layout:
-//!   white text on a picture or an unknown fill is Medium, not High. BMP /
-//!   WMF / EMF pictures (frequent in HWP) are not OCR'd.
+//!   white text on a picture or an unknown fill is Medium, not High.
+//! * WMF / EMF pictures are not rasterised: text drawn as outlines / paths
+//!   cannot be read (reported, refused when it is the only content),
+//!   device-dependent bitmaps (`META_BITBLT`) and DIBs with palette
+//!   indices are not decoded, clipping regions are not followed, and EMF+
+//!   text gets colour / transparency checks only (EMF+ keeps its own
+//!   transforms). PICT (Mac) and SVM (StarOffice) pictures are not read.
 //! * Background colour for white-text checks is estimated from filled
 //!   rectangles / paths and images painted earlier on the PDF page, and
 //!   from run / paragraph / cell shading in DOCX.
 
+mod email;
 mod encoding;
 mod hwpx;
+mod metafile;
 mod odf;
 mod ole;
 mod ooxml;
 mod pdf;
+mod picture;
 mod plain;
 mod rtf;
 mod sniff;
@@ -344,13 +374,17 @@ pub struct DocumentFormats {
     pub rtf: bool,
     /// Hancom HWP 5 and HWPX.
     pub hwp: bool,
-    /// Legacy binary Office: DOC, XLS (BIFF8), PPT.
+    /// Legacy binary Office: DOC (Word 97+ and Word 6 / 95), XLS (BIFF8
+    /// and BIFF5), PPT.
     pub legacy_office: bool,
     /// Text (UTF-8 / UTF-16, legacy encodings): plain, Markdown, CSV /
     /// TSV, JSON, XML, YAML, source code, ...
     pub text: bool,
     /// HTML (forwarded as source text). Needs `text` too.
     pub html: bool,
+    /// E-mail messages: Outlook MSG and RFC 5322 / MIME (`.eml`), with
+    /// their attachments inspected as nested items.
+    pub email: bool,
 }
 
 impl Default for DocumentFormats {
@@ -364,9 +398,14 @@ impl Default for DocumentFormats {
             legacy_office: true,
             text: true,
             html: true,
+            email: true,
         }
     }
 }
+
+/// Deepest nesting of files inside documents (e-mail attachments,
+/// attached messages and their attachments).
+pub(crate) const MAX_NESTED_DEPTH: u32 = 3;
 
 /// Document inspection state.
 #[derive(Debug)]
@@ -418,12 +457,21 @@ pub(crate) fn inspect_with(
     if bytes.is_empty() {
         return Err(MediaError::decode(MediaKind::Document, "empty document"));
     }
+    let mut cx = Ctx::new(cfg, image_cfg, deadline, t0, ocr);
+    let doc = dispatch(&mut cx, input)?;
+    Ok(cx.finish(doc, input))
+}
+
+/// Sniffs `input` and runs the extractor of its format.
+fn dispatch(cx: &mut Ctx<'_>, input: &MediaInput) -> Result<Doc, MediaError> {
+    let cfg = cx.cfg;
+    let bytes = &input.bytes[..];
     let detected = sniff::detect(bytes);
     let declared = input
         .declared_mime
         .as_deref()
         .and_then(crate::sniff::normalize_mime);
-    let mut cx = Ctx::new(cfg, image_cfg, deadline, t0, ocr);
+    let cx = &mut *cx;
     let doc = match detected {
         sniff::Detected::Refused { mime, reason } => {
             return Err(sniff::refusal(declared.as_deref(), cfg, mime, reason));
@@ -439,7 +487,7 @@ pub(crate) fn inspect_with(
             if let Some(name) = input.filename.as_deref() {
                 cx.filename_check(name, &["pdf"], "application/pdf");
             }
-            pdf::extract(&mut cx, bytes, offset)?
+            pdf::extract(cx, bytes, offset)?
         }
         sniff::Detected::Zip => {
             sniff::check_declared(
@@ -448,8 +496,8 @@ pub(crate) fn inspect_with(
                 sniff::Family::Zip,
                 "application/zip",
             )?;
-            let archive = zip::Archive::open(bytes, &mut cx)?;
-            match sniff::classify_package(&archive, &mut cx)? {
+            let archive = zip::Archive::open(bytes, cx)?;
+            match sniff::classify_package(&archive, cx)? {
                 sniff::Package::Ooxml(kind) => {
                     sniff::check_declared(
                         declared.as_deref(),
@@ -461,7 +509,7 @@ pub(crate) fn inspect_with(
                     if let Some(name) = input.filename.as_deref() {
                         cx.filename_check(name, kind.extensions(), kind.mime());
                     }
-                    ooxml::extract(&mut cx, &archive, kind)?
+                    ooxml::extract(cx, &archive, kind)?
                 }
                 sniff::Package::Hwpx => {
                     sniff::check_declared(
@@ -474,7 +522,7 @@ pub(crate) fn inspect_with(
                     if let Some(name) = input.filename.as_deref() {
                         cx.filename_check(name, &["hwpx", "hwtx"], sniff::HWPX_MIME);
                     }
-                    hwpx::extract(&mut cx, &archive)?
+                    hwpx::extract(cx, &archive)?
                 }
                 sniff::Package::Odf(kind) => {
                     sniff::check_declared(
@@ -487,7 +535,7 @@ pub(crate) fn inspect_with(
                     if let Some(name) = input.filename.as_deref() {
                         cx.filename_check(name, kind.extensions(), kind.mime());
                     }
-                    odf::extract(&mut cx, &archive, kind)?
+                    odf::extract(cx, &archive, kind)?
                 }
             }
         }
@@ -498,8 +546,8 @@ pub(crate) fn inspect_with(
                 sniff::Family::OleAny,
                 "application/x-ole-storage",
             )?;
-            let mut file = ole::Ole::open(bytes, &mut cx)?;
-            let kind = ole::classify(&mut file, &mut cx)?;
+            let mut file = ole::Ole::open(bytes, cx)?;
+            let kind = ole::classify(&mut file, cx)?;
             sniff::check_declared(
                 declared.as_deref(),
                 cfg,
@@ -508,12 +556,13 @@ pub(crate) fn inspect_with(
             )?;
             match kind {
                 sniff::OleKind::Hwp => sniff::require_enabled(cfg.formats.hwp, "HWP")?,
+                sniff::OleKind::Msg => sniff::require_enabled(cfg.formats.email, "MSG")?,
                 _ => sniff::require_enabled(cfg.formats.legacy_office, kind.label())?,
             }
             if let Some(name) = input.filename.as_deref() {
                 cx.filename_check(name, kind.extensions(), kind.mime());
             }
-            ole::extract(&mut cx, &mut file, kind)?
+            ole::extract(cx, &mut file, kind)?
         }
         sniff::Detected::Rtf => {
             sniff::check_declared(
@@ -526,13 +575,26 @@ pub(crate) fn inspect_with(
             if let Some(name) = input.filename.as_deref() {
                 cx.filename_check(name, &["rtf", "doc"], "application/rtf");
             }
-            rtf::extract(&mut cx, bytes)?
+            rtf::extract(cx, bytes)?
+        }
+        sniff::Detected::Text(_) if email::mime::looks_like_eml(bytes) => {
+            sniff::check_declared(
+                declared.as_deref(),
+                cfg,
+                sniff::Family::Text,
+                email::mime::MIME,
+            )?;
+            sniff::require_enabled(cfg.formats.email, "e-mail (EML)")?;
+            if let Some(name) = input.filename.as_deref() {
+                cx.filename_check(name, &["eml", "mht", "mhtml", "txt"], email::mime::MIME);
+            }
+            email::mime::extract(cx, bytes)?
         }
         sniff::Detected::Text(enc) => {
             sniff::check_declared(declared.as_deref(), cfg, sniff::Family::Text, "text/plain")?;
             sniff::require_enabled(cfg.formats.text, "text")?;
             plain::extract(
-                &mut cx,
+                cx,
                 bytes,
                 enc,
                 declared.as_deref(),
@@ -541,7 +603,7 @@ pub(crate) fn inspect_with(
             )?
         }
     };
-    Ok(cx.finish(doc, input))
+    Ok(doc)
 }
 
 // ---------------------------------------------------------------------------
@@ -664,6 +726,13 @@ pub(crate) struct Ctx<'a> {
     ticks: u32,
     /// Glyphs / characters that could not be mapped to Unicode.
     pub unmapped: usize,
+    /// Code page of the document's 8-bit text where the format says (HWP:
+    /// CP949, RTF `\ansicpg`, DOC language), for 8-bit text in embedded
+    /// metafiles whose font names no character set. `None`: windows-1252.
+    pub codepage: Option<&'static encoding_rs::Encoding>,
+    /// Nesting level of the item (0 = the uploaded document; e-mail
+    /// attachments are 1, attachments of attached messages 2, ...).
+    pub depth: u32,
 }
 
 /// Outcome of [`Ctx::ocr_image`].
@@ -696,6 +765,8 @@ impl<'a> Ctx<'a> {
             images_ocrd: 0,
             ticks: 0,
             unmapped: 0,
+            codepage: None,
+            depth: 0,
         }
     }
 
@@ -848,6 +919,44 @@ impl<'a> Ctx<'a> {
             }
             Err(e) => Ok(ImageOutcome::Skipped(e.code().to_string())),
         }
+    }
+
+    /// Inspects a file found inside the document (an e-mail attachment)
+    /// as a document of its own, sharing this document's budgets (bytes
+    /// decompressed, images OCR'd, deadline, optional-OCR time) and nested
+    /// at most [`MAX_NESTED_DEPTH`] levels.
+    pub(crate) fn inspect_nested(&mut self, input: &MediaInput) -> Result<Inspected, MediaError> {
+        self.deadline.check("document:nested")?;
+        if self.depth + 1 > MAX_NESTED_DEPTH {
+            return Err(MediaError::Unsupported {
+                kind: MediaKind::Document,
+                reason: "attachments nested too deeply",
+            });
+        }
+        let len = input.bytes.len() as u64;
+        if len > self.cfg.max_input_bytes {
+            return Err(MediaError::too_large(
+                "bytes",
+                self.cfg.max_input_bytes,
+                len,
+            ));
+        }
+        if input.bytes.is_empty() {
+            return Err(MediaError::decode(MediaKind::Document, "empty attachment"));
+        }
+        let mut child = Ctx::new(self.cfg, self.image_cfg, self.deadline, self.t0, self.ocr);
+        child.depth = self.depth + 1;
+        child.inflated = self.inflated;
+        child.images_ocrd = self.images_ocrd;
+        child.ticks = self.ticks;
+        let r = dispatch(&mut child, input);
+        self.inflated = child.inflated;
+        self.images_ocrd = child.images_ocrd;
+        self.ticks = child.ticks;
+        self.ocr_time += child.ocr_time;
+        self.ocr_passes.extend(child.ocr_passes.iter().cloned());
+        let doc = r?;
+        Ok(child.finish(doc, input))
     }
 
     /// Records an image that was not OCR'd on a part that has other text.
@@ -1039,5 +1148,48 @@ pub(crate) fn text_overlap(layer: &str, ocr: &str) -> f32 {
     hit as f32 / lw.len() as f32
 }
 
+/// Runs `f` with a fresh context (default settings, a fake OCR that
+/// reads "FAKE OCR TEXT" from every accepted image).
+#[cfg(test)]
+pub(crate) fn test_ctx<R>(f: impl FnOnce(&mut Ctx<'_>) -> R) -> R {
+    test_ctx_deadline(Deadline::after(Duration::from_secs(60)), f)
+}
+
+/// [`test_ctx`] with a given deadline.
+#[cfg(test)]
+pub(crate) fn test_ctx_deadline<R>(deadline: Deadline, f: impl FnOnce(&mut Ctx<'_>) -> R) -> R {
+    let cfg = DocumentConfig::default();
+    let img = ImageConfig::default();
+    let ocr = |b: &[u8], page: Option<u32>, _d: Deadline| -> Result<Inspected, MediaError> {
+        crate::sniff::require_image(b)?;
+        Ok(Inspected {
+            kind: MediaKind::Image,
+            extracted_text: vec![TextChunk {
+                text: "FAKE OCR TEXT".into(),
+                source: TextSource::Ocr {
+                    pass: crate::OcrPass::Base,
+                    frame: 0,
+                    page,
+                    background: crate::Background::White,
+                    bbox: [0, 0, 1, 1],
+                },
+                confidence: 0.9,
+            }],
+            forward: Forward::Bytes {
+                mime: "image/png",
+                data: Vec::new(),
+            },
+            signals: Vec::new(),
+            stats: Stats::default(),
+        })
+    };
+    let mut cx = Ctx::new(&cfg, &img, deadline, Instant::now(), &ocr);
+    f(&mut cx)
+}
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_legacy;
+#[cfg(test)]
+mod tests_pictures;

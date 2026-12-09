@@ -13,7 +13,8 @@
 //!   images and scanned document pages, the speech model serves audio,
 //!   text-based documents need no model. A missing engine refuses only
 //!   its kinds.
-//! * Pure Rust: `image` (png, zune-jpeg, gif, image-webp) for decoding,
+//! * Pure Rust: `image` (png, zune-jpeg, gif, image-webp, bmp) and
+//!   `tiff` for decoding,
 //!   `tract` for the PaddleOCR ONNX models, an own Whisper implementation
 //!   for speech. No C/C++ libraries.
 //!

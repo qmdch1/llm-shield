@@ -1,5 +1,5 @@
 //! Container walkers: PNG chunks, JPEG segments, GIF blocks, WebP RIFF
-//! chunks. They find text-bearing metadata (read into [`MetaSink`]),
+//! chunks, BMP file headers, TIFF IFD chains. They find text-bearing metadata (read into [`MetaSink`]),
 //! structural oddities (appended data, polyglot markers, unknown chunks)
 //! and the declared frame count, without decoding pixels.
 //!
@@ -34,6 +34,8 @@ pub(crate) fn walk(t: ImageType, b: &[u8], sink: &mut MetaSink) -> ContainerInfo
         ImageType::Jpeg => walk_jpeg(b, sink, &mut info),
         ImageType::Gif => walk_gif(b, sink, &mut info),
         ImageType::Webp => walk_webp(b, sink, &mut info),
+        ImageType::Bmp => walk_bmp(b, &mut info),
+        ImageType::Tiff => walk_tiff(b, sink, &mut info),
     }
     trailing_and_polyglot(b, sink, &mut info);
     info
@@ -67,6 +69,122 @@ fn printable_tag(t: &[u8]) -> String {
             }
         })
         .collect()
+}
+
+// ---------------------------------------------------------------- BMP
+
+/// BMP: data after the size the file header declares is appended data.
+fn walk_bmp(b: &[u8], info: &mut ContainerInfo) {
+    let (Some(size), Some(off)) = (le32(b, 2), le32(b, 10)) else {
+        return;
+    };
+    let (size, off) = (size as usize, off as usize);
+    // Writers that leave bfSize at 0 (or set it wrongly) tell nothing.
+    if size > off && size < b.len() {
+        info.trailing = Some(size..b.len());
+    }
+}
+
+// ---------------------------------------------------------------- TIFF
+
+/// Most IFDs followed when counting TIFF pages.
+const MAX_TIFF_IFDS: usize = 4096;
+
+/// TIFF: text tags of the first IFDs (EXIF-style, see
+/// [`meta::parse_exif`]), XMP (tag 700) of IFD0, and the number of pages
+/// (IFD chain, loops stopped) as the declared frame count.
+fn walk_tiff(b: &[u8], sink: &mut MetaSink, info: &mut ContainerInfo) {
+    let be = b.starts_with(b"MM");
+    let big = b.get(2..4) == Some(if be { &[0, 0x2b][..] } else { &[0x2b, 0][..] });
+    let u16_at = |at: usize| -> Option<u16> {
+        let s = b.get(at..at.checked_add(2)?)?;
+        Some(if be {
+            u16::from_be_bytes([s[0], s[1]])
+        } else {
+            u16::from_le_bytes([s[0], s[1]])
+        })
+    };
+    let u32_at = |at: usize| -> Option<u32> {
+        let s = b.get(at..at.checked_add(4)?)?;
+        let a = [s[0], s[1], s[2], s[3]];
+        Some(if be {
+            u32::from_be_bytes(a)
+        } else {
+            u32::from_le_bytes(a)
+        })
+    };
+    let u64_at = |at: usize| -> Option<u64> {
+        let s = b.get(at..at.checked_add(8)?)?;
+        let a: [u8; 8] = s.try_into().ok()?;
+        Some(if be {
+            u64::from_be_bytes(a)
+        } else {
+            u64::from_le_bytes(a)
+        })
+    };
+    if !big {
+        meta::parse_exif(b, "tiff", sink);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut next = if big {
+        u64_at(8)
+    } else {
+        u32_at(4).map(u64::from)
+    };
+    let mut pages = 0u64;
+    while let Some(off) = next.filter(|&o| o != 0) {
+        if !seen.insert(off) {
+            malformed(info, "TIFF IFD chain loops");
+            break;
+        }
+        if seen.len() > MAX_TIFF_IFDS {
+            break;
+        }
+        let Ok(off) = usize::try_from(off) else { break };
+        let (count, entry, after) = if big {
+            let Some(n) = u64_at(off) else { break };
+            let n = usize::try_from(n.min(1 << 16)).unwrap_or(0);
+            (n, 20usize, off + 8 + n * 20)
+        } else {
+            let Some(n) = u16_at(off) else { break };
+            let n = usize::from(n);
+            (n, 12usize, off + 2 + n * 12)
+        };
+        if b.len() < after {
+            malformed(info, "TIFF IFD runs past the end of the file");
+            break;
+        }
+        pages += 1;
+        if pages == 1 && !big {
+            // XMP packet (tag 700, BYTE / UNDEFINED) of the first page.
+            for i in 0..count {
+                let e = off + 2 + i * entry;
+                if u16_at(e) != Some(700) {
+                    continue;
+                }
+                let (Some(n), Some(p)) = (u32_at(e + 4), u32_at(e + 8)) else {
+                    break;
+                };
+                let (n, p) = (n as usize, p as usize);
+                let data = if n <= 4 {
+                    b.get(e + 8..e + 8 + n)
+                } else {
+                    b.get(p..p.saturating_add(n))
+                };
+                if let Some(d) = data {
+                    meta::parse_xmp(d, "xmp", sink);
+                }
+            }
+        }
+        next = if big {
+            u64_at(after)
+        } else {
+            u32_at(after).map(u64::from)
+        };
+    }
+    if pages > 0 {
+        info.declared_frames = Some(pages);
+    }
 }
 
 // ---------------------------------------------------------------- PNG

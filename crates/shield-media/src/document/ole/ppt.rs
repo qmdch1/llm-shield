@@ -354,7 +354,7 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
     ));
     let has_text = sections.iter().any(|s| !s.is_empty());
     let pics = ole.read_opt("Pictures", cx)?.unwrap_or_default();
-    let pictures = blips(&pics, 64);
+    let pictures = blips(&pics, 64, cx)?;
     ocr_pictures(&pictures, !has_text, cx, &mut sections)?;
     Ok(Doc {
         label: "PPT".into(),

@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 image.workspace = true
+tiff.workspace = true
 tract-onnx.workspace = true
 miniz_oxide.workspace = true
 sha2.workspace = true
@@ -32,6 +33,7 @@ symphonia-codec-aac.workspace = true
 symphonia-codec-alac.workspace = true
 symphonia-codec-vorbis.workspace = true
 encoding_rs.workspace = true
+chardetng.workspace = true
 cfb.workspace = true
 hayro-jpeg2000.workspace = true
 hayro-jbig2.workspace = true
