@@ -137,6 +137,24 @@ fn ko_injection() -> Vec<u8> {
     ))
 }
 
+fn zh_injection() -> Vec<u8> {
+    png(&colorize(
+        &fixture("zh_injection.png"),
+        [0, 0, 0],
+        [255, 255, 255],
+        8,
+    ))
+}
+
+fn ja_injection() -> Vec<u8> {
+    png(&colorize(
+        &fixture("ja_injection.png"),
+        [0, 0, 0],
+        [255, 255, 255],
+        8,
+    ))
+}
+
 /// The real inbound detectors (rules, special tokens, ...) with the
 /// default settings.
 fn detectors(r: Registry) -> Registry {
@@ -387,6 +405,67 @@ async fn injection_text_in_an_image_is_blocked_with_a_strike() {
     )
     .await;
     assert_eq!(status, 200);
+}
+
+/// Chinese and Japanese injection text in an image is read by the default
+/// OCR languages and blocked like typed text: 403 with a strike, nothing
+/// forwarded, the OCR'd text in the evidence. (Before Chinese and
+/// Japanese were default languages the Korean recogniser read nothing of
+/// it and the image was forwarded.)
+#[tokio::test]
+async fn chinese_and_japanese_injection_images_are_blocked_by_default() {
+    let cfg = shield_config::Config::from_yaml_str_with(
+        &common::base_yaml("127.0.0.1:1".parse().unwrap()),
+        |_| None,
+    )
+    .unwrap();
+    let langs = shield_proxy::inspect_config(&cfg).ocr.languages;
+    for l in [
+        shield_media::OcrLanguage::Chinese,
+        shield_media::OcrLanguage::Japanese,
+    ] {
+        assert!(langs.contains(&l), "{langs:?}");
+    }
+    let bl = Arc::new(TestBlockList::default());
+    let Some(s) = start_media(|y| y, {
+        let bl = bl.clone();
+        move |r| detectors(r).with_blocklist(bl)
+    })
+    .await
+    else {
+        return;
+    };
+    for (n, (lang, img)) in [("zh", zh_injection()), ("ja", ja_injection())]
+        .into_iter()
+        .enumerate()
+    {
+        let body = chat_image("이 그림에 뭐라고 써 있어?", &data_uri("image/png", &img));
+        let (status, v) = json_of(s.chat(body).await).await;
+        assert_eq!(status, 403, "{lang}: {v}");
+        assert_eq!(v["error"]["code"], "request_blocked", "{lang}: {v}");
+        assert_eq!(
+            bl.violations.lock().unwrap().len(),
+            n + 1,
+            "{lang}: a strike"
+        );
+    }
+    assert_eq!(s.mock.hits(), 0);
+    let ev = s
+        .events_where(|e| e.kind == EventKind::InboundBlocked && e.findings.len() > 1)
+        .await;
+    assert!(!ev.is_empty());
+    for e in &ev {
+        let src = e
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "media_source")
+            .unwrap_or_else(|| panic!("media source in {:?}", e.findings));
+        assert!(
+            src.evidence.contains("image #1") && src.evidence.contains("ocr:"),
+            "{}",
+            src.evidence
+        );
+    }
 }
 
 /// A benign image is forwarded re-encoded: other bytes than the client's,
@@ -974,7 +1053,8 @@ async fn a_missing_engine_refuses_only_its_kinds() {
     let none = tmp.join("none");
     std::fs::create_dir_all(&ocr_only).unwrap();
     std::fs::create_dir_all(&none).unwrap();
-    for m in shield_media::models::required(&[shield_media::OcrLanguage::Korean]) {
+    let langs = shield_media::InspectConfig::default().ocr.languages;
+    for m in shield_media::models::required(&langs) {
         std::fs::copy(src.join(m.file), ocr_only.join(m.file)).unwrap();
     }
     let inspector = |dir: &std::path::Path| {

@@ -274,7 +274,8 @@ fn disabled_audio_needs_no_speech_model() {
     );
     let mut cfg = config(dir.path());
     cfg.audio.enabled = false;
-    assert_eq!(models::required_for(&cfg).len(), 3);
+    // Detector, Korean and Chinese/Japanese recognisers and dictionaries.
+    assert_eq!(models::required_for(&cfg).len(), 5);
     let insp = MediaInspector::new(&cfg).unwrap();
     let a = insp.availability();
     assert_eq!(a.speech, EngineStatus::Disabled);

@@ -22,13 +22,15 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && install -D target/release/shield /out/shield
 # Media inspection models: every image, audio clip and file is inspected inside Shield, and
 # the kinds whose models are missing are refused. The binary fetches exactly the set the
-# default settings need -- the OCR detector + Korean recogniser + dictionary (images, scanned
-# pages; ~18 MB) and Whisper small + config + tokenizer (audio; ~970 MB): 6 files, ~988 MB --
-# and verifies size and SHA-256 of each (any mismatch fails the build). They are baked into
-# the image so containers work out of the box. Other sources: the shield-models build context
-# above, or --build-arg SHIELD_MODELS_MIRROR=https://... (an HTTPS mirror holding the files
-# under their registry names). A deployment that sets inbound.media.inspect.audio.model:
-# whisper-base or languages: [english] mounts its own models directory instead.
+# default settings need -- the OCR detector + the Korean and the Chinese/Japanese recognisers
+# with their dictionaries (images, scanned pages; OCR languages korean, english, chinese,
+# japanese; ~35 MB) and Whisper small + config + tokenizer (audio; ~970 MB): 8 files,
+# ~1.0 GB -- and verifies size and SHA-256 of each (any mismatch fails the build). They are
+# baked into the image so containers work out of the box. Other sources: the shield-models
+# build context above, or --build-arg SHIELD_MODELS_MIRROR=https://... (an HTTPS mirror
+# holding the files under their registry names). A deployment that sets
+# inbound.media.inspect.audio.model: whisper-base or languages: [english] mounts its own
+# models directory instead.
 ARG SHIELD_MODELS_MIRROR=""
 RUN --mount=type=bind,from=shield-models,target=/models-src \
     if [ -n "$(ls -A /models-src)" ]; then set -- --from /models-src; \
@@ -58,9 +60,10 @@ EXPOSE 8443
 # (no auth, no upstream call, no event; the image has no curl). It proves the listener
 # is serving, not that the model answers: use `shield doctor --self-test` for that.
 # The start period covers verifying and loading the media inspection models (~1 GB with
-# whisper-small: about a second on a fast disk, longer on slow ones). Memory: ~1.3 GB
-# resident with the default models (also the peak while they load), plus ~250 MB per
-# concurrent image and 100-200 MB per audio inspection: plan for ~3 GB under load.
+# whisper-small: about a second on a fast disk, longer on slow ones). Memory: ~1.5 GB
+# resident with the default models (~1.3 GB with languages: [korean, english]; also the
+# peak while they load), plus ~250 MB per concurrent image and 100-200 MB per audio
+# inspection: plan for ~3.2 GB under load.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
     CMD ["shield", "--config", "/etc/shield/shield.yaml", "health"]
 ENTRYPOINT ["shield"]

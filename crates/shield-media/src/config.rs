@@ -288,20 +288,26 @@ impl Background {
 /// OCR settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OcrConfig {
-    /// Scripts that must be recognised. Default Korean + English. One
-    /// recogniser serves each group ([`crate::models::recognizer_languages`]):
+    /// Scripts that must be recognised. Default Korean, English, Chinese
+    /// and Japanese: text in a script the OCR does not read is invisible
+    /// to the detectors, so an injection written in Chinese or Japanese
+    /// would pass an image unseen. One recogniser serves each group
+    /// ([`crate::models::recognizer_languages`]):
     ///
     /// * `Korean`: Hangul + Latin letters, digits and punctuation, so
     ///   `[Korean, English]` loads only the Korean recogniser;
     /// * `Chinese` / `Japanese`: one PP-OCRv5 model for simplified and
     ///   traditional Chinese, Japanese (kana and kanji) and Latin script
-    ///   (16.6 MB, not part of the default download);
+    ///   (16.6 MB);
     /// * `English` alone: the smaller English recogniser.
     ///
-    /// Korean together with Chinese or Japanese loads both recognisers:
-    /// every line is read by each and the more confident reading is kept,
-    /// which roughly doubles the recognition time (detection, the larger
-    /// part of an image inspection, is unchanged).
+    /// Korean together with Chinese or Japanese (the default) loads both
+    /// recognisers: every line is read by each and the more confident
+    /// reading is kept. That roughly doubles the recognition time;
+    /// detection, the larger part of an image inspection, is unchanged,
+    /// so an image takes about 14 % longer than with `[Korean, English]`
+    /// (small text-only images up to ~50 %), and the loaded recogniser
+    /// adds about 200 MB of resident memory.
     pub languages: Vec<OcrLanguage>,
     /// Extra passes for hidden / low-visibility text. The `base` pass on
     /// the forwarded pixels always runs.
@@ -350,7 +356,12 @@ pub struct OcrConfig {
 impl Default for OcrConfig {
     fn default() -> Self {
         Self {
-            languages: vec![OcrLanguage::Korean, OcrLanguage::English],
+            languages: vec![
+                OcrLanguage::Korean,
+                OcrLanguage::English,
+                OcrLanguage::Chinese,
+                OcrLanguage::Japanese,
+            ],
             passes: OcrPasses::default(),
             all_passes_on_every_frame: false,
             min_confidence: 0.5,

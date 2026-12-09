@@ -531,7 +531,9 @@ pub fn media_models() -> Option<std::path::PathBuf> {
         eprintln!("SKIPPED: no OCR models (set SHIELD_MEDIA_MODELS)");
         return None;
     };
-    if let Err(e) = shield_media::models::verify(&dir, &[shield_media::OcrLanguage::Korean]) {
+    // The default OCR set (Korean + Chinese/Japanese recognisers).
+    let langs = shield_media::InspectConfig::default().ocr.languages;
+    if let Err(e) = shield_media::models::verify(&dir, &langs) {
         assert!(
             !required,
             "SHIELD_MEDIA_MODELS_REQUIRED=1 but the models are invalid: {e}"

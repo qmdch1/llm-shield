@@ -511,8 +511,14 @@ fn media_inspection_settings_defaults_and_validation() {
     let i = &m.inspect;
     assert_eq!(
         i.languages,
-        [MediaOcrLanguage::Korean, MediaOcrLanguage::English]
+        [
+            MediaOcrLanguage::Korean,
+            MediaOcrLanguage::English,
+            MediaOcrLanguage::Chinese,
+            MediaOcrLanguage::Japanese
+        ]
     );
+    assert_eq!((i.ocr_threads, i.effective_ocr_threads()), (0, 4));
     assert_eq!((i.max_side, i.max_frames, i.jpeg_quality), (1568, 16, 90));
     assert_eq!(i.reencode, MediaReencode::Jpeg);
     assert_eq!(i.cache_mb, 256);
@@ -544,10 +550,22 @@ fn media_inspection_settings_defaults_and_validation() {
     .unwrap();
     let i = &cfg.inbound.media.inspect;
     assert_eq!(i.effective_concurrency(), 3);
+    assert_eq!(i.languages, [MediaOcrLanguage::English]);
     assert_eq!(i.reencode, MediaReencode::Png);
     assert_eq!(i.deadline_s.image, 5);
     assert_eq!(i.deadline_s.audio, 60);
     assert_eq!(cfg.media_models_dir(), std::path::PathBuf::from("/opt/m"));
+
+    let cfg = load(
+        "inbound: { media: { inspect: { languages: [korean, japanese], ocr_threads: 1 } } }\n",
+    )
+    .unwrap();
+    let i = &cfg.inbound.media.inspect;
+    assert_eq!(
+        i.languages,
+        [MediaOcrLanguage::Korean, MediaOcrLanguage::Japanese]
+    );
+    assert_eq!(i.effective_ocr_threads(), 1);
 
     let cfg = load(
         "inbound: { media: { inspect: { audio: { enabled: false, model: whisper-base, \
@@ -569,6 +587,8 @@ fn media_inspection_settings_defaults_and_validation() {
         "{ inspect: { max_side: 10 } }",
         "{ inspect: { jpeg_quality: 20 } }",
         "{ inspect: { languages: [] } }",
+        "{ inspect: { languages: [klingon] } }",
+        "{ inspect: { ocr_threads: 65 } }",
         "{ inspect: { deadline_s: { audio: 0 } } }",
         "{ inspect: { concurrency: 1000 } }",
         "{ inspect: { nope: 1 } }",

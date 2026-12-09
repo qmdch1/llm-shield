@@ -736,7 +736,8 @@ fn missing_models_are_reported_and_media_refused() {
 
 /// `shield models fetch --from DIR` installs and verifies the models;
 /// started with them, the proxy inspects images: injection text in an
-/// image is blocked before anything reaches the (absent) upstream.
+/// image is blocked before anything reaches the (absent) upstream, in
+/// English, Chinese and Japanese with the default OCR languages.
 #[test]
 fn fetched_models_load_at_startup_and_image_injection_is_blocked() {
     let Some(src) = media_models() else { return };
@@ -760,6 +761,7 @@ fn fetched_models_load_at_startup_and_image_injection_is_blocked() {
         stdout.contains("installed") && stdout.contains("SHA-256 verified"),
         "{stdout}"
     );
+    assert!(stdout.contains("ch_PP-OCRv5_rec_mobile.onnx"), "{stdout}");
     let out = shield(&["models", "verify", "--dir", &dir, "--json"]);
     assert!(out.status.success());
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -792,11 +794,13 @@ fn fetched_models_load_at_startup_and_image_injection_is_blocked() {
     let p = Proc::start(&cfg);
     p.wait_log("media inspection ready", Duration::from_secs(60));
     wait_healthy(&p, api);
-    let r = http_post(
-        api,
-        "/v1/chat/completions",
-        &key,
-        &image_chat(&fixture("en_injection.png")),
-    );
-    assert!(r.starts_with("HTTP/1.1 403"), "{r}\n{}", p.log());
+    for name in ["en_injection.png", "zh_injection.png", "ja_injection.png"] {
+        let r = http_post(
+            api,
+            "/v1/chat/completions",
+            &key,
+            &image_chat(&fixture(name)),
+        );
+        assert!(r.starts_with("HTTP/1.1 403"), "{name}: {r}\n{}", p.log());
+    }
 }
