@@ -192,6 +192,7 @@ impl AppState {
                     &config.inbound.responses_api,
                     sqlite_dir(&config.history.url)
                         .map(|d| d.join(crate::responses_store::STATE_FILE)),
+                    config.history.raw_encryption_key_file.as_deref(),
                 ),
                 tool_policy: crate::toolguard::ToolPolicyCache::new(&config.tool_guard),
                 media: Arc::new(crate::media_inspect::MediaService::new(&config)),

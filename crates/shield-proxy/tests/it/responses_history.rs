@@ -305,10 +305,11 @@ async fn history_survives_a_restart() {
     let text = std::fs::read_to_string(dir.state()).unwrap();
     let file: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(file["version"], 2);
-    // The inspected text: the input, and the output as the client got it
-    // (never what the response DLP masked).
-    assert!(text.contains(FIRST_HALF), "{text}");
-    assert!(text.contains("[REDACTED]") && !text.contains("sk-live-123"));
+    // The inspected text (the input, and the output as the client got it)
+    // is sealed: none of it, masked or not, is readable in the file.
+    assert!(!text.contains(FIRST_HALF), "{text}");
+    assert!(!text.contains("[REDACTED]") && !text.contains("sk-live-123"));
+    assert_eq!(file["texts"].as_array().unwrap().len(), 2, "{text}");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

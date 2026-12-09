@@ -2142,7 +2142,7 @@ mod tests {
     use crate::request::{prepare_with, Endpoint};
 
     fn store() -> Store {
-        Store::new(&ResponsesApiConfig::default(), None)
+        Store::new(&ResponsesApiConfig::default(), None, None)
     }
 
     fn run(body: Value, cfg: &InboundConfig) -> Result<(Prepared, Native), String> {

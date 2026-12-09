@@ -500,7 +500,10 @@ fn corrupt_unsupported_and_mismatched_input_is_refused() {
     // Formats that are not accepted, named.
     for (bytes, name) in [
         (b"OggS\0\x02\0\0\0\0\0\0\0\0".to_vec(), "audio/ogg"),
-        (b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01".to_vec(), "audio/webm"),
+        (
+            b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01".to_vec(),
+            "audio/webm",
+        ),
         (b"FORM\0\0\0\x20AIFFCOMM".to_vec(), "audio/aiff"),
         (b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec(), "image/png"),
     ] {
