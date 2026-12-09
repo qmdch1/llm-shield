@@ -123,11 +123,11 @@ End-to-end results from the bundled `shield-bench` harness: full inspection pipe
 
 | Scenario | Throughput | p50 latency | p99 latency |
 |---|---|---|---|
-| Chat (2 KB response) | ~33,000 req/s | 0.49 ms | 0.73 ms |
-| Streaming (4-char deltas, 2 KB) | ~2,000 req/s | 7.6 ms | 12.4 ms |
-| Attack (blocked with 403) | ~83,000 req/s | 0.19 ms | 0.33 ms |
+| Chat (2 KB response) | ~40,000 req/s | 0.39 ms | 0.63 ms |
+| Streaming (4-char deltas, 2 KB) | ~3,600 req/s | 4.4 ms | 5.4 ms |
+| Attack (blocked with 403) | ~82,000 req/s | 0.19 ms | 0.35 ms |
 
-Streaming latency is the total for 512 deltas sent back to back by a zero-latency mock (about 15 µs of inspection per delta); against a real model generating tokens it adds only that per-token cost. The dangerous-code scanner in response DLP (D96, on by default in alert mode) accounts for about 5% of the chat figure.
+Streaming latency is the total for 512 deltas sent back to back by a zero-latency mock (about 8.5 µs of inspection per delta); against a real model generating tokens it adds only that per-token cost. The dangerous-code scanner in response DLP (D96, on by default in alert mode) accounts for about 5% of the chat figure.
 
 Reproduce:
 
