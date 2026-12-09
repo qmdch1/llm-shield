@@ -1,13 +1,25 @@
 //! Optional TLS termination (rustls, ring provider) with optional client
 //! certificate verification (mTLS, D2).
+//!
+//! Certificate rotation: a listener's certificate chain and key are served
+//! by a [`CertSwap`] resolver instead of a fixed certificate. A reload
+//! loads and checks the new files first ([`CertSwap::prepare`]) and swaps
+//! them in afterwards ([`CertSwap::install`]); every handshake that starts
+//! after the swap presents the new certificate. A handshake picks its
+//! certificate once (an `Arc` snapshot, when the ClientHello is processed),
+//! so connections that are mid-handshake or already established are not
+//! affected. The other TLS settings (versions, client CA) are part of the
+//! listener and need a restart.
 
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::server::WebPkiClientVerifier;
+use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
+use rustls::sign::CertifiedKey;
 use rustls::RootCertStore;
 use shield_config::{AdminConfig, ClientAuthMode, TlsConfig, TlsVersion};
 use tokio_rustls::TlsAcceptor;
@@ -41,14 +53,23 @@ pub fn http_client_builder() -> reqwest::ClientBuilder {
 
 /// Builds a TLS acceptor, or `None` if TLS is disabled / not configured.
 pub fn acceptor(cfg: Option<&TlsConfig>) -> Result<Option<TlsAcceptor>, TlsError> {
+    Ok(reloadable_acceptor(cfg)?.map(|(acceptor, _)| acceptor))
+}
+
+/// Like [`acceptor`], with the handle that swaps the listener's
+/// certificate and key at runtime (certificate rotation on reload).
+pub fn reloadable_acceptor(
+    cfg: Option<&TlsConfig>,
+) -> Result<Option<(TlsAcceptor, CertSwap)>, TlsError> {
     let Some(cfg) = cfg.filter(|c| c.enabled) else {
         return Ok(None);
     };
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&cfg.cert)
-        .and_then(|it| it.collect::<Result<Vec<_>, _>>())
-        .map_err(|e| TlsError::Cert(cfg.cert.display().to_string(), e.to_string()))?;
-    let key = PrivateKeyDer::from_pem_file(&cfg.key)
-        .map_err(|e| TlsError::Key(cfg.key.display().to_string(), e.to_string()))?;
+    let certs = CertSwap::load(cfg)?;
+    let swap = CertSwap {
+        inner: Arc::new(CertResolver {
+            current: ArcSwap::new(certs),
+        }),
+    };
 
     let versions: &[&rustls::SupportedProtocolVersion] = match cfg.min_version {
         TlsVersion::V1_2 => &[&rustls::version::TLS13, &rustls::version::TLS12],
@@ -78,9 +99,68 @@ pub fn acceptor(cfg: Option<&TlsConfig>) -> Result<Option<TlsAcceptor>, TlsError
             builder.with_client_cert_verifier(verifier)
         }
     };
-    let mut server = builder.with_single_cert(certs, key)?;
+    let mut server = builder.with_cert_resolver(swap.inner.clone());
     server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(Some(TlsAcceptor::from(Arc::new(server))))
+    Ok(Some((TlsAcceptor::from(Arc::new(server)), swap)))
+}
+
+/// The certificate chain and key a TLS listener presents, swappable while
+/// it runs (see the module docs). Cheap to clone.
+#[derive(Clone, Debug)]
+pub struct CertSwap {
+    inner: Arc<CertResolver>,
+}
+
+/// A checked certificate chain and key, ready for [`CertSwap::install`].
+#[derive(Debug)]
+pub struct PreparedCert {
+    certs: Arc<CertifiedKey>,
+    /// The chain differs from the one being served.
+    pub changed: bool,
+}
+
+impl CertSwap {
+    /// Reads `cfg.cert` / `cfg.key` and checks that the key belongs to the
+    /// certificate (the same checks as at startup).
+    fn load(cfg: &TlsConfig) -> Result<Arc<CertifiedKey>, TlsError> {
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&cfg.cert)
+            .and_then(|it| it.collect::<Result<Vec<_>, _>>())
+            .map_err(|e| TlsError::Cert(cfg.cert.display().to_string(), e.to_string()))?;
+        let key = PrivateKeyDer::from_pem_file(&cfg.key)
+            .map_err(|e| TlsError::Key(cfg.key.display().to_string(), e.to_string()))?;
+        let provider = rustls::crypto::ring::default_provider();
+        Ok(Arc::new(CertifiedKey::from_der(certs, key, &provider)?))
+    }
+
+    /// Loads and checks the files named by `cfg` (re-read even when the
+    /// paths did not change: rotation usually replaces the files in place).
+    /// Nothing is served from them until [`Self::install`].
+    pub fn prepare(&self, cfg: &TlsConfig) -> Result<PreparedCert, TlsError> {
+        let certs = Self::load(cfg)?;
+        let changed = certs.cert != self.inner.current.load().cert;
+        Ok(PreparedCert { certs, changed })
+    }
+
+    /// Serves `cert` to every handshake that starts from now on.
+    pub fn install(&self, cert: PreparedCert) {
+        self.inner.current.store(cert.certs);
+    }
+
+    /// The end-entity certificate being served (DER).
+    pub fn current_leaf(&self) -> Option<CertificateDer<'static>> {
+        self.inner.current.load().cert.first().cloned()
+    }
+}
+
+#[derive(Debug)]
+struct CertResolver {
+    current: ArcSwap<CertifiedKey>,
+}
+
+impl ResolvesServerCert for CertResolver {
+    fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(self.current.load_full())
+    }
 }
 
 /// Connection caps of the admin listener (`admin.max_connections`,

@@ -30,6 +30,7 @@ mod pipeline;
 pub mod probe;
 mod quota;
 mod ratelimit;
+pub mod reload;
 pub mod request;
 mod response;
 mod responses_api;
@@ -55,8 +56,9 @@ pub use handler::{ConnInfo, HEALTH_PATH};
 pub use media_inspect::{
     inspect_config, media_degraded_reason, MediaReady, FETCH_COMMAND, MEDIA_INSPECTION,
 };
+pub use reload::LiveState;
 pub use server::{
-    announce_degraded, serve, supervise, OVER_CAP_BUDGET, OVER_CAP_RESPONDERS,
+    announce_degraded, serve, serve_live, supervise, OVER_CAP_BUDGET, OVER_CAP_RESPONDERS,
     OVER_CAP_RESPONDERS_PER_IP,
 };
 pub use state::{integrity_prompts, AppState, BuildError, INTEGRITY_PROBE};

@@ -47,7 +47,16 @@
 //! streams open) and, on HTTP/2 with a stream rate limit, its own
 //! (uncontended, per-connection) rate window; timers and the rest of the
 //! checks are per connection. Nothing on the request path is shared
-//! between connections.
+//! between connections except the current configuration snapshot, loaded
+//! once per request from a [`LiveState`] (lock-free; see
+//! [`crate::reload`]): a reload applies to the next request, also on a
+//! keep-alive connection, while requests in flight finish with the
+//! snapshot they started with.
+//!
+//! Listener settings (`inbound.http`, `listen`, the TLS versions and
+//! client CA, trusted proxies) are read once when serving starts; a reload
+//! changes them only after a restart. The TLS certificate itself is
+//! swapped by [`crate::tls::CertSwap`].
 //!
 //! Shutdown (when the `shutdown` future resolves): accepting stops, risk
 //! and quota state is saved at once (before waiting for anything, so a
@@ -81,8 +90,8 @@ use shield_core::{
 
 use crate::handler::{spawn_connection_event, ConnEvent, ConnInfo};
 use crate::mtls::ClientCert;
-use crate::origin::BrowserGuard;
 use crate::ratelimit::Counter;
+use crate::reload::LiveState;
 use crate::state::AppState;
 
 /// Over-cap connections (`max_connections_per_ip`) answered with a `429`
@@ -119,6 +128,19 @@ pub async fn serve(
     tls: Option<TlsAcceptor>,
     shutdown: impl Future<Output = ()> + Send,
 ) -> std::io::Result<()> {
+    serve_live(listener, LiveState::new(state), tls, shutdown).await
+}
+
+/// [`serve`] for a reloadable configuration: every request uses the
+/// snapshot `live` holds when it arrives ([`LiveState::install`] swaps it).
+/// Listener settings come from the snapshot current at the start.
+pub async fn serve_live(
+    listener: TcpListener,
+    live: LiveState,
+    tls: Option<TlsAcceptor>,
+    shutdown: impl Future<Output = ()> + Send,
+) -> std::io::Result<()> {
+    let state = live.state();
     let limits = state.config().inbound.http.clone();
     let trusted = state.config().auto_block.trusted_proxies.clone();
     let drain = state.config().listen.drain_timeout();
@@ -146,10 +168,6 @@ pub async fn serve(
         builder = builder.http1_only();
     }
 
-    // Browser origin / Host policy (D106), compiled once (reads the host
-    // name and TLS certificate) and attached to every request.
-    let browser = Arc::new(BrowserGuard::from_config(state.config()));
-    let router = state.router().layer(axum::Extension(browser));
     let conn_limits = ConnLimits {
         handshake_timeout: Duration::from_secs(limits.header_read_timeout_s),
         idle: (limits.http2_idle_timeout_s > 0)
@@ -169,9 +187,9 @@ pub async fn serve(
     // would never prune the maps or save the state again.
     let (bg_stop, bg_stop_rx) = watch::channel(false);
     let housekeeping = {
-        let state = state.clone();
+        let live = live.clone();
         supervise("housekeeping", bg_stop_rx.clone(), move || {
-            tokio::spawn(housekeeping_loop(state.clone()))
+            tokio::spawn(housekeeping_loop(live.clone()))
         })
     };
     let integrity = state.integrity_probe_runs().then(|| {
@@ -204,7 +222,7 @@ pub async fn serve(
                 Ok(p) => Some(p),
                 Err(_) => {
                     spawn_connection_event(
-                        &state,
+                        &live.state(),
                         IpAddr::V4(Ipv4Addr::UNSPECIFIED),
                         ConnEvent::MaxConnections,
                         || format!("limit {}", limits.max_connections),
@@ -239,7 +257,7 @@ pub async fn serve(
                 Some(g) => Some(g),
                 None => {
                     spawn_connection_event(
-                        &state,
+                        &live.state(),
                         peer.ip(),
                         ConnEvent::MaxConnectionsPerIp,
                         || format!("limit {}", limits.max_connections_per_ip),
@@ -255,12 +273,11 @@ pub async fn serve(
         let _ = stream.set_nodelay(true);
         let conn = Conn {
             builder: builder.clone(),
-            router: router.clone(),
+            live: live.clone(),
             tls: tls.clone(),
             limits: conn_limits,
             stop: stop_rx.clone(),
             accepted: Instant::now(),
-            state: state.clone(),
         };
         tokio::spawn(async move {
             let _slot = slot;
@@ -287,7 +304,7 @@ pub async fn serve(
     // hands a probing principal a clean slate nor refills a spent token
     // quota. First right away (a supervisor may SIGKILL during the drain),
     // then again for what the drained requests changed.
-    flush_state(&state).await;
+    flush_state(&live.state()).await;
     tokio::select! {
         _ = stop_tx.closed() => tracing::info!("all API connections closed"),
         _ = tokio::time::sleep_until(drain_until) => tracing::warn!(
@@ -296,15 +313,17 @@ pub async fn serve(
             drain.as_secs()
         ),
     }
-    flush_state(&state).await;
+    flush_state(&live.state()).await;
     Ok(())
 }
 
-async fn housekeeping_loop(state: AppState) {
+/// Housekeeping of the current snapshot (its rate limiters; the rest of
+/// the state is shared by every snapshot).
+async fn housekeeping_loop(live: LiveState) {
     let mut tick = tokio::time::interval(HOUSEKEEPING_EVERY);
     loop {
         tick.tick().await;
-        state.housekeeping();
+        live.state().housekeeping();
     }
 }
 
@@ -755,31 +774,32 @@ where
 /// Everything a connection task needs.
 struct Conn {
     builder: auto::Builder<TokioExecutor>,
-    router: axum::Router,
+    /// The configuration snapshot, loaded per request.
+    live: LiveState,
     tls: Option<TlsAcceptor>,
     limits: ConnLimits,
     stop: watch::Receiver<()>,
     accepted: Instant,
-    state: AppState,
 }
 
 impl Conn {
     async fn serve(self, stream: TcpStream, peer: SocketAddr) {
         let Conn {
             builder,
-            router,
+            live,
             tls,
             limits,
             stop,
             accepted,
-            state,
         } = self;
         let is_tls = tls.is_some();
         let stats = Arc::new(ConnStats::new(limits.max_streams_per_sec));
         let make_svc = |client_cert: Option<Arc<ClientCert>>| {
             let stats = stats.clone();
+            let live = live.clone();
             hyper::service::service_fn(move |req: hyper::Request<Incoming>| {
-                let router = router.clone();
+                // The snapshot current now serves this whole request.
+                let router = live.router();
                 let client_cert = client_cert.clone();
                 let (stream, flood) = stats.open(req.version() == http::Version::HTTP_2);
                 async move {
@@ -857,7 +877,7 @@ impl Conn {
             End::Closed(Err(e)) => tracing::debug!(%peer, error = %e, "connection error"),
             End::Closed(Ok(())) => {}
             End::Flood => {
-                spawn_connection_event(&state, peer.ip(), ConnEvent::H2StreamFlood, || {
+                spawn_connection_event(&live.state(), peer.ip(), ConnEvent::H2StreamFlood, || {
                     format!(
                         "more than {} streams in {}s",
                         limits.max_streams_per_sec,
