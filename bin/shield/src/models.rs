@@ -8,7 +8,9 @@
 //! air-gapped hosts), verifies the size and SHA-256 of every file and
 //! installs them atomically; `verify` checks an installed directory and
 //! reports per kind what can be inspected. `--all` takes every registry
-//! file instead (both Whisper sizes, every OCR recogniser, ~1.3 GB).
+//! file instead (both Whisper sizes, every OCR recogniser including the
+//! opt-in scripts, ~1.4 GB). The output names the OCR languages each
+//! recogniser file serves.
 //!
 //! The set the configuration needs (`shield_media::models::required_for`):
 //! the OCR detector plus the recognisers of `inbound.media.inspect.languages`
@@ -16,7 +18,9 @@
 //! `inbound.media.inspect.audio.enabled` is false, the speech model of
 //! `audio.model` with its config and the tokenizer. Default: 8 files,
 //! about 1.0 GB (the Korean and the Chinese/Japanese recognisers,
-//! whisper-small). Without models Shield serves text and text-based
+//! whisper-small); each opt-in script (`latin`, `cyrillic`, `arabic`,
+//! `devanagari`, `thai`, `greek`, `tamil`, `telugu`) adds its recogniser
+//! and dictionary, about 8 MB. Without models Shield serves text and text-based
 //! documents but refuses the kinds that need them (503
 //! `media_inspection_unavailable`).
 //!
@@ -33,7 +37,7 @@ use anyhow::Context;
 use serde_json::json;
 use shield_config::Config;
 use shield_media::models::{self, ModelFile, ModelSource};
-use shield_media::{Availability, EngineStatus, InspectConfig};
+use shield_media::{Availability, EngineStatus, InspectConfig, OcrLanguage};
 
 #[derive(Debug, clap::Args)]
 pub struct ModelsArgs {
@@ -60,8 +64,8 @@ pub struct DirArgs {
     /// $SHIELD_CONFIG, /etc/shield/shield.yaml, ./shield.yaml; default settings without one).
     #[arg(short, long)]
     pub config: Option<PathBuf>,
-    /// Every model file of the registry (both Whisper sizes and every OCR recogniser, ~1.3 GB)
-    /// instead of the ones the configuration needs.
+    /// Every model file of the registry (both Whisper sizes and every OCR recogniser, including
+    /// the opt-in scripts, ~1.4 GB) instead of the ones the configuration needs.
     #[arg(long)]
     pub all: bool,
     /// Machine-readable output.
@@ -78,8 +82,9 @@ pub struct VerifyArgs {
 #[derive(Debug, clap::Args)]
 #[command(
     after_help = "By default only the files the configuration needs are fetched (OCR for \
-                  Korean, English, Chinese and Japanese + whisper-small: 8 files, about 1.0 GB); \
-                  the size is printed before anything is downloaded. Files already present with \
+                  Korean, English, Chinese and Japanese + whisper-small: 8 files, about 1.0 GB; \
+                  each opt-in script of inbound.media.inspect.languages, such as cyrillic or \
+                  arabic, adds about 8 MB); the size is printed before anything is downloaded. Files already present with \
                   the right checksum are kept. Each file is written under a temporary name, \
                   verified (size and SHA-256) and renamed into place. With --from DIR the directory holds the files under their \
                   registry names (`shield models verify --all` lists them with their URLs), or \
@@ -192,10 +197,15 @@ pub fn run(args: ModelsArgs, global_config: Option<&Path>) -> anyhow::Result<i32
 
 /// What the files are for, e.g. `OCR korean+english+chinese+japanese,
 /// speech whisper-small, needed by the default settings`: the configured
-/// OCR languages, in their order.
+/// OCR languages, in their order (with `--all`: every OCR language and
+/// speech model of the registry).
 fn purpose(t: &Target, all: bool) -> String {
     if all {
-        return "every registry file".into();
+        let langs: Vec<&str> = OcrLanguage::ALL.iter().map(|l| l.name()).collect();
+        return format!(
+            "every registry file: OCR {}, speech whisper-small and whisper-base",
+            langs.join("+")
+        );
     }
     let mut langs: Vec<&str> = Vec::new();
     for l in &t.inspect.ocr.languages {
@@ -210,6 +220,24 @@ fn purpose(t: &Target, all: bool) -> String {
         "audio disabled".to_string()
     };
     format!("OCR {lang}, {speech}, needed by the {}", t.origin)
+}
+
+/// The OCR languages a file serves, for the per-file lines: `OCR
+/// cyrillic (Russian, Ukrainian, ...)`, `OCR chinese+japanese`, `OCR all
+/// languages` (the detector); empty for the speech files.
+fn file_languages(m: &ModelFile) -> String {
+    let langs = models::ocr_languages_of(m);
+    match langs.as_slice() {
+        [] => String::new(),
+        l if l.len() == OcrLanguage::ALL.len() => "OCR all languages".into(),
+        [one] if !matches!(one, OcrLanguage::Korean | OcrLanguage::English) => {
+            format!("OCR {} ({})", one.name(), one.examples())
+        }
+        l => format!(
+            "OCR {}",
+            l.iter().map(|x| x.name()).collect::<Vec<_>>().join("+")
+        ),
+    }
 }
 
 /// Availability of `t`'s settings from per-file results (every needed file
@@ -337,10 +365,16 @@ fn fetch(args: FetchArgs, global_config: Option<&Path>) -> anyhow::Result<i32> {
             } else {
                 "already present"
             };
+            let langs = file_languages(m);
             println!(
-                "  {state:<15} {} ({}, {}, sha256 {}..., {})",
+                "  {state:<15} {} ({}{}, {}, sha256 {}..., {})",
                 m.file,
                 m.name,
+                if langs.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {langs}")
+                },
                 human_size(m.size),
                 &m.sha256[..12],
                 m.license
@@ -380,9 +414,13 @@ fn verify(args: &DirArgs, global_config: Option<&Path>) -> anyhow::Result<i32> {
         let files: Vec<_> = results
             .iter()
             .map(|(m, p)| {
+                let langs: Vec<&str> = models::ocr_languages_of(m)
+                    .iter()
+                    .map(|l| l.name())
+                    .collect();
                 json!({"file": m.file, "name": m.name, "sha256": m.sha256, "size": m.size,
                        "url": m.url, "license": m.license, "ok": p.is_none(), "problem": p,
-                       "source_names": models::source_names(m)})
+                       "ocr_languages": langs, "source_names": models::source_names(m)})
             })
             .collect();
         println!(
@@ -401,6 +439,8 @@ fn verify(args: &DirArgs, global_config: Option<&Path>) -> anyhow::Result<i32> {
                     "audio": avail.can_inspect(shield_media::MediaKind::Audio),
                 },
                 "revision": models::REVISION,
+                "purpose": purpose(&t, args.all),
+                "ocr_languages": t.inspect.ocr.languages.iter().map(|l| l.name()).collect::<Vec<_>>(),
                 "problems": problems,
                 "files": files,
             }))?
@@ -411,7 +451,7 @@ fn verify(args: &DirArgs, global_config: Option<&Path>) -> anyhow::Result<i32> {
             t.dir.display(),
             t.files.len(),
             human_size(models::total_size(&t.files)),
-            t.origin,
+            purpose(&t, args.all),
             avail.summary()
         );
         if !t.media_enabled {
@@ -553,8 +593,65 @@ mod tests {
         assert!(purpose(&tg, false).starts_with("OCR japanese, speech"));
         let tg = target(&args(None, &cfg, true), None).unwrap();
         assert_eq!(tg.files.len(), models::REGISTRY.len());
-        assert_eq!(human_size(models::total_size(&tg.files)), "1.3 GB");
+        assert_eq!(human_size(models::total_size(&tg.files)), "1.4 GB");
+        assert_eq!(
+            purpose(&tg, true),
+            "every registry file: OCR korean+english+chinese+japanese+latin+cyrillic+arabic+\
+             devanagari+thai+greek+tamil+telugu, speech whisper-small and whisper-base"
+        );
+        // Opt-in scripts add their recogniser and dictionary (~8 MB each).
+        write(", languages: [korean, english, chinese, japanese, cyrillic, arabic]");
+        let tg = target(&args(None, &cfg, false), None).unwrap();
+        let n = names(&tg);
+        assert_eq!(
+            n[..9],
+            [
+                "ch_PP-OCRv5_det_mobile.onnx",
+                "korean_PP-OCRv5_rec_mobile.onnx",
+                "ppocrv5_korean_dict.txt",
+                "ch_PP-OCRv5_rec_mobile.onnx",
+                "ppocrv5_dict.txt",
+                "cyrillic_PP-OCRv5_rec_mobile.onnx",
+                "ppocrv5_cyrillic_dict.txt",
+                "arabic_PP-OCRv5_rec_mobile.onnx",
+                "ppocrv5_arabic_dict.txt",
+            ]
+        );
+        assert!(purpose(&tg, false)
+            .starts_with("OCR korean+english+chinese+japanese+cyrillic+arabic, speech"));
+        let extra = models::total_size(&tg.files) - total;
+        assert!((16_000_000..16_200_000).contains(&extra), "{extra}");
+        write(", languages: [thai], audio: { enabled: false }");
+        let tg = target(&args(None, &cfg, false), None).unwrap();
+        assert_eq!(
+            names(&tg),
+            [
+                "ch_PP-OCRv5_det_mobile.onnx",
+                "th_PP-OCRv5_rec_mobile.onnx",
+                "ppocrv5_th_dict.txt"
+            ]
+        );
         let _ = std::fs::remove_dir_all(t);
+    }
+
+    /// The per-file lines name the OCR languages a file serves.
+    #[test]
+    fn file_lines_name_the_languages() {
+        let f =
+            |name: &str| file_languages(models::REGISTRY.iter().find(|m| m.file == name).unwrap());
+        assert_eq!(f("ch_PP-OCRv5_det_mobile.onnx"), "OCR all languages");
+        assert_eq!(f("korean_PP-OCRv5_rec_mobile.onnx"), "OCR korean");
+        assert_eq!(f("ppocrv5_dict.txt"), "OCR chinese+japanese");
+        assert_eq!(f("en_PP-OCRv5_rec_mobile.onnx"), "OCR english");
+        assert_eq!(
+            f("arabic_PP-OCRv5_rec_mobile.onnx"),
+            "OCR arabic (Arabic, Persian, Urdu, ...)"
+        );
+        assert!(
+            f("cyrillic_PP-OCRv5_rec_mobile.onnx").starts_with("OCR cyrillic (Russian, Ukrainian")
+        );
+        assert!(f("ppocrv5_te_dict.txt").starts_with("OCR telugu"));
+        assert_eq!(f("whisper-small.safetensors"), "");
     }
 
     #[test]

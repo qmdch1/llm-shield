@@ -35,7 +35,8 @@
 //! cached value).
 //!
 //! Memory: about 390 MB for the OCR models (default languages; 190 MB
-//! with `[korean, english]`) and about 1 GB for
+//! with `[korean, english]`; each opt-in script of
+//! `inbound.media.inspect.languages` adds its recogniser) and about 1 GB for
 //! whisper-small (0.3 GB for whisper-base) once, up to ~250 MB per
 //! concurrent image inspection and 100-200 MB per audio inspection; the
 //! default concurrency is half the cores, at most 4 (audio: 1-2).
@@ -95,16 +96,7 @@ pub fn inspect_config(cfg: &Config) -> InspectConfig {
         },
         MediaReencode::Png => Reencode::Png,
     };
-    c.ocr.languages = i
-        .languages
-        .iter()
-        .map(|l| match l {
-            MediaOcrLanguage::Korean => OcrLanguage::Korean,
-            MediaOcrLanguage::English => OcrLanguage::English,
-            MediaOcrLanguage::Chinese => OcrLanguage::Chinese,
-            MediaOcrLanguage::Japanese => OcrLanguage::Japanese,
-        })
-        .collect();
+    c.ocr.languages = i.languages.iter().map(|&l| ocr_language(l)).collect();
     c.ocr.threads = i.effective_ocr_threads();
     c.deadlines = KindDeadlines {
         image: Duration::from_secs(i.deadline_s.image),
@@ -120,6 +112,25 @@ pub fn inspect_config(cfg: &Config) -> InspectConfig {
     c.audio.threads = a.effective_threads();
     c.audio.max_duration = Duration::from_secs(a.max_duration_s);
     c
+}
+
+/// The `shield_media` language of an `inbound.media.inspect.languages`
+/// value.
+pub(crate) fn ocr_language(l: MediaOcrLanguage) -> OcrLanguage {
+    match l {
+        MediaOcrLanguage::Korean => OcrLanguage::Korean,
+        MediaOcrLanguage::English => OcrLanguage::English,
+        MediaOcrLanguage::Chinese => OcrLanguage::Chinese,
+        MediaOcrLanguage::Japanese => OcrLanguage::Japanese,
+        MediaOcrLanguage::Latin => OcrLanguage::Latin,
+        MediaOcrLanguage::Cyrillic => OcrLanguage::Cyrillic,
+        MediaOcrLanguage::Arabic => OcrLanguage::Arabic,
+        MediaOcrLanguage::Devanagari => OcrLanguage::Devanagari,
+        MediaOcrLanguage::Thai => OcrLanguage::Thai,
+        MediaOcrLanguage::Greek => OcrLanguage::Greek,
+        MediaOcrLanguage::Tamil => OcrLanguage::Tamil,
+        MediaOcrLanguage::Telugu => OcrLanguage::Telugu,
+    }
 }
 
 /// What is refused while `a` is incomplete, for messages.
@@ -832,6 +843,52 @@ mod tests {
             cjk.ocr.languages,
             [OcrLanguage::Japanese, OcrLanguage::Chinese]
         );
+    }
+
+    /// Every `inbound.media.inspect.languages` value maps onto the
+    /// `shield_media` language of the same name, and the opt-in scripts
+    /// select their recognisers.
+    #[test]
+    fn every_ocr_language_maps_by_name() {
+        for l in MediaOcrLanguage::ALL {
+            assert_eq!(ocr_language(l).name(), l.as_str());
+            assert_eq!(OcrLanguage::from_name(l.as_str()), Some(ocr_language(l)));
+        }
+        let cfg = inspect_config(
+            &Config::from_yaml_str_with(
+                "upstream: { url: 'http://127.0.0.1:1' }\nauth: { keys: [ { id: a, key: s } ] }\n\
+                 inbound: { media: { inspect: { languages: [korean, english, chinese, \
+                 japanese, cyrillic, arabic] } } }\n",
+                |_| None,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            cfg.ocr.languages[4..],
+            [OcrLanguage::Cyrillic, OcrLanguage::Arabic]
+        );
+        assert!(cfg.validate().is_ok());
+        assert_eq!(
+            shield_media::models::recognizer_languages(&cfg.ocr.languages),
+            [
+                OcrLanguage::Korean,
+                OcrLanguage::Chinese,
+                OcrLanguage::Cyrillic,
+                OcrLanguage::Arabic
+            ]
+        );
+        let files: Vec<&str> = shield_media::models::required_for(&cfg)
+            .iter()
+            .map(|m| m.file)
+            .collect();
+        for f in [
+            "cyrillic_PP-OCRv5_rec_mobile.onnx",
+            "ppocrv5_cyrillic_dict.txt",
+            "arabic_PP-OCRv5_rec_mobile.onnx",
+            "ppocrv5_arabic_dict.txt",
+        ] {
+            assert!(files.contains(&f), "{f}: {files:?}");
+        }
     }
 
     #[test]

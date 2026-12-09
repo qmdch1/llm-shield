@@ -14,6 +14,7 @@ mod media_audio_formats;
 mod media_documents_more;
 mod media_input;
 mod media_inspect;
+mod media_ocr_languages;
 mod moderation;
 mod mtls;
 mod neutralize;

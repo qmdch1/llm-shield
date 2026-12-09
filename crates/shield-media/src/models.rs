@@ -27,6 +27,21 @@
 //! | `ch_PP-OCRv5_rec_mobile.onnx` | recogniser: simplified + traditional Chinese, Japanese, Latin (`Chinese` / `Japanese`) | 16.6 MB |
 //! | `ppocrv5_dict.txt` | its character dictionary (18 383 entries) | 74 KB |
 //!
+//! Opt-in scripts (not in the default languages), one PP-OCRv5 mobile
+//! recogniser and dictionary each; every dictionary also holds the Latin
+//! letters, digits and common symbols:
+//!
+//! | file | `OcrLanguage` | size | dictionary entries |
+//! |---|---|---|---|
+//! | `latin_PP-OCRv5_rec_mobile.onnx`, `ppocrv5_latin_dict.txt` | `Latin` | 7.9 MB | 502 |
+//! | `cyrillic_PP-OCRv5_rec_mobile.onnx`, `ppocrv5_cyrillic_dict.txt` | `Cyrillic` | 8.1 MB | 850 |
+//! | `arabic_PP-OCRv5_rec_mobile.onnx`, `ppocrv5_arabic_dict.txt` | `Arabic` | 8.0 MB | 747 |
+//! | `devanagari_PP-OCRv5_rec_mobile.onnx`, `ppocrv5_devanagari_dict.txt` | `Devanagari` | 7.9 MB | 568 |
+//! | `th_PP-OCRv5_rec_mobile.onnx`, `ppocrv5_th_dict.txt` | `Thai` | 7.9 MB | 524 |
+//! | `el_PP-OCRv5_rec_mobile.onnx`, `ppocrv5_el_dict.txt` | `Greek` | 7.8 MB | 354 |
+//! | `ta_PP-OCRv5_rec_mobile.onnx`, `ppocrv5_ta_dict.txt` | `Tamil` | 7.9 MB | 513 |
+//! | `te_PP-OCRv5_rec_mobile.onnx`, `ppocrv5_te_dict.txt` | `Telugu` | 7.9 MB | 540 |
+//!
 //! OpenAI Whisper speech-to-text checkpoints (multilingual, float32
 //! safetensors) from the `openai/whisper-*` Hugging Face repositories at
 //! pinned commits (released by OpenAI under MIT; the Hugging Face
@@ -41,12 +56,14 @@
 //! | `whisper-base.config.json` | its hyper-parameters | 2 KB |
 //! | `whisper-tokenizer.json` | multilingual vocabulary (shared by both) | 2.5 MB |
 //!
-//! [`fetch`] fetches every file (about 1.3 GB in total); [`fetch_only`]
-//! with [`required_for`] fetches what one configuration needs (the default
-//! configuration, OCR `[Korean, English, Chinese, Japanese]`: the
-//! detector, the Korean and the Chinese/Japanese recognisers with their
-//! dictionaries (35 MB), and Whisper small with its config and the
-//! tokenizer, 8 files, about 1.0 GB).
+//! [`fetch`] fetches every file (about 1.4 GB in total, of which 64 MB are
+//! the opt-in script recognisers); [`fetch_only`] with [`required_for`]
+//! fetches what one configuration needs (the default configuration, OCR
+//! `[Korean, English, Chinese, Japanese]`: the detector, the Korean and
+//! the Chinese/Japanese recognisers with their dictionaries (35 MB), and
+//! Whisper small with its config and the tokenizer, 8 files, about
+//! 1.0 GB; each opt-in script adds its recogniser and dictionary, about
+//! 8 MB).
 //!
 //! # Air-gapped installs
 //!
@@ -222,6 +239,198 @@ pub const REGISTRY: &[ModelFile] = &[
         role: ModelRole::Dictionary(OcrLanguage::Chinese),
     },
     ModelFile {
+        name: "PP-OCRv5 mobile Latin recogniser",
+        file: "latin_PP-OCRv5_rec_mobile.onnx",
+        url: concat!(
+            base_url!(),
+            "/onnx/PP-OCRv5/rec/latin_PP-OCRv5_rec_mobile.onnx"
+        ),
+        sha256: "b20bd37c168a570f583afbc8cd7925603890efbcdc000a59e22c269d160b5f5a",
+        size: 7_904_513,
+        license: "Apache-2.0",
+        role: ModelRole::Recognizer(OcrLanguage::Latin),
+    },
+    ModelFile {
+        name: "PP-OCRv5 Latin dictionary",
+        file: "ppocrv5_latin_dict.txt",
+        url: concat!(
+            base_url!(),
+            "/paddle/PP-OCRv5/rec/latin_PP-OCRv5_rec_mobile/ppocrv5_latin_dict.txt"
+        ),
+        sha256: "3c0a8a79b612653c25f765271714f71281e4e955962c153e272b7b8c1d2b13ff",
+        size: 1_634,
+        license: "Apache-2.0",
+        role: ModelRole::Dictionary(OcrLanguage::Latin),
+    },
+    ModelFile {
+        name: "PP-OCRv5 mobile Cyrillic recogniser",
+        file: "cyrillic_PP-OCRv5_rec_mobile.onnx",
+        url: concat!(
+            base_url!(),
+            "/onnx/PP-OCRv5/rec/cyrillic_PP-OCRv5_rec_mobile.onnx"
+        ),
+        sha256: "90f761b4bfcce0c8c561c0cb5c887b0971d3ec01c32164bdf7374a35b0982711",
+        size: 8_074_092,
+        license: "Apache-2.0",
+        role: ModelRole::Recognizer(OcrLanguage::Cyrillic),
+    },
+    ModelFile {
+        name: "PP-OCRv5 Cyrillic dictionary",
+        file: "ppocrv5_cyrillic_dict.txt",
+        url: concat!(
+            base_url!(),
+            "/paddle/PP-OCRv5/rec/cyrillic_PP-OCRv5_rec_mobile/ppocrv5_cyrillic_dict.txt"
+        ),
+        sha256: "db40aa52ceb112055be80c694afdf655d5d2c4f7873704524cc16a447ca913ba",
+        size: 2_781,
+        license: "Apache-2.0",
+        role: ModelRole::Dictionary(OcrLanguage::Cyrillic),
+    },
+    ModelFile {
+        name: "PP-OCRv5 mobile Arabic recogniser",
+        file: "arabic_PP-OCRv5_rec_mobile.onnx",
+        url: concat!(
+            base_url!(),
+            "/onnx/PP-OCRv5/rec/arabic_PP-OCRv5_rec_mobile.onnx"
+        ),
+        sha256: "c1192e632d0baa9146ae5b756a0e635e3dc63c1733737ebfd1629e87144e9295",
+        size: 8_023_828,
+        license: "Apache-2.0",
+        role: ModelRole::Recognizer(OcrLanguage::Arabic),
+    },
+    ModelFile {
+        name: "PP-OCRv5 Arabic dictionary",
+        file: "ppocrv5_arabic_dict.txt",
+        url: concat!(
+            base_url!(),
+            "/paddle/PP-OCRv5/rec/arabic_PP-OCRv5_rec_mobile/ppocrv5_arabic_dict.txt"
+        ),
+        sha256: "7f92f7dbb9b75a4787a83bfb4f6d14a8ab515525130c9d40a9036f61cf6999e9",
+        size: 2_369,
+        license: "Apache-2.0",
+        role: ModelRole::Dictionary(OcrLanguage::Arabic),
+    },
+    ModelFile {
+        name: "PP-OCRv5 mobile Devanagari recogniser",
+        file: "devanagari_PP-OCRv5_rec_mobile.onnx",
+        url: concat!(
+            base_url!(),
+            "/onnx/PP-OCRv5/rec/devanagari_PP-OCRv5_rec_mobile.onnx"
+        ),
+        sha256: "d6f0a906580e3fa6b324a318718f1f31f268b6ea8ef985f91c2012a37f52c91e",
+        size: 7_940_361,
+        license: "Apache-2.0",
+        role: ModelRole::Recognizer(OcrLanguage::Devanagari),
+    },
+    ModelFile {
+        name: "PP-OCRv5 Devanagari dictionary",
+        file: "ppocrv5_devanagari_dict.txt",
+        url: concat!(
+            base_url!(),
+            "/paddle/PP-OCRv5/rec/devanagari_PP-OCRv5_rec_mobile/ppocrv5_devanagari_dict.txt"
+        ),
+        sha256: "09c7440bfc5477e5c41052304b6b185aff8c4a5e8b2b4c23c1c706f6fe1ee9fc",
+        size: 1_943,
+        license: "Apache-2.0",
+        role: ModelRole::Dictionary(OcrLanguage::Devanagari),
+    },
+    ModelFile {
+        name: "PP-OCRv5 mobile Thai recogniser",
+        file: "th_PP-OCRv5_rec_mobile.onnx",
+        url: concat!(
+            base_url!(),
+            "/onnx/PP-OCRv5/rec/th_PP-OCRv5_rec_mobile.onnx"
+        ),
+        sha256: "de541dd83161c241ff426f7ecfd602a0ba77d686cf3ab9a6c255ea82fd08006e",
+        size: 7_915_294,
+        license: "Apache-2.0",
+        role: ModelRole::Recognizer(OcrLanguage::Thai),
+    },
+    ModelFile {
+        name: "PP-OCRv5 Thai dictionary",
+        file: "ppocrv5_th_dict.txt",
+        url: concat!(
+            base_url!(),
+            "/paddle/PP-OCRv5/rec/th_PP-OCRv5_rec_mobile/ppocrv5_th_dict.txt"
+        ),
+        sha256: "57f5406f94bb6688fb7077f7be65f08bbd71cecf48c01ea26c522cb5c4836b7a",
+        size: 1_767,
+        license: "Apache-2.0",
+        role: ModelRole::Dictionary(OcrLanguage::Thai),
+    },
+    ModelFile {
+        name: "PP-OCRv5 mobile Greek recogniser",
+        file: "el_PP-OCRv5_rec_mobile.onnx",
+        url: concat!(
+            base_url!(),
+            "/onnx/PP-OCRv5/rec/el_PP-OCRv5_rec_mobile.onnx"
+        ),
+        sha256: "b4368bccd557123c702b7549fee6cd1e94b581337d1c9b65310f109131542b7f",
+        size: 7_832_350,
+        license: "Apache-2.0",
+        role: ModelRole::Recognizer(OcrLanguage::Greek),
+    },
+    ModelFile {
+        name: "PP-OCRv5 Greek dictionary",
+        file: "ppocrv5_el_dict.txt",
+        url: concat!(
+            base_url!(),
+            "/paddle/PP-OCRv5/rec/el_PP-OCRv5_rec_mobile/ppocrv5_el_dict.txt"
+        ),
+        sha256: "31defc62c0c3ad3674a82da6192226a2ba98ef4ff014a7045cb88d59f9c3de31",
+        size: 1_103,
+        license: "Apache-2.0",
+        role: ModelRole::Dictionary(OcrLanguage::Greek),
+    },
+    ModelFile {
+        name: "PP-OCRv5 mobile Tamil recogniser",
+        file: "ta_PP-OCRv5_rec_mobile.onnx",
+        url: concat!(
+            base_url!(),
+            "/onnx/PP-OCRv5/rec/ta_PP-OCRv5_rec_mobile.onnx"
+        ),
+        sha256: "a42448808b7dea87597336f12438935f40353f1949e8360acd9e06b4da21bfe1",
+        size: 7_909_926,
+        license: "Apache-2.0",
+        role: ModelRole::Recognizer(OcrLanguage::Tamil),
+    },
+    ModelFile {
+        name: "PP-OCRv5 Tamil dictionary",
+        file: "ppocrv5_ta_dict.txt",
+        url: concat!(
+            base_url!(),
+            "/paddle/PP-OCRv5/rec/ta_PP-OCRv5_rec_mobile/ppocrv5_ta_dict.txt"
+        ),
+        sha256: "85b541352ae18dc6ba6d47152d8bf8adff6b0266e605d2eef2990c1bf466117b",
+        size: 1_723,
+        license: "Apache-2.0",
+        role: ModelRole::Dictionary(OcrLanguage::Tamil),
+    },
+    ModelFile {
+        name: "PP-OCRv5 mobile Telugu recogniser",
+        file: "te_PP-OCRv5_rec_mobile.onnx",
+        url: concat!(
+            base_url!(),
+            "/onnx/PP-OCRv5/rec/te_PP-OCRv5_rec_mobile.onnx"
+        ),
+        sha256: "a3690451b50028a09a3316a1274f7c05728151ea3f8fd392696397a7fefcbd92",
+        size: 7_923_102,
+        license: "Apache-2.0",
+        role: ModelRole::Recognizer(OcrLanguage::Telugu),
+    },
+    ModelFile {
+        name: "PP-OCRv5 Telugu dictionary",
+        file: "ppocrv5_te_dict.txt",
+        url: concat!(
+            base_url!(),
+            "/paddle/PP-OCRv5/rec/te_PP-OCRv5_rec_mobile/ppocrv5_te_dict.txt"
+        ),
+        sha256: "42f83f5d3fdb50778e4fa5b66c58d99a59ab7792151c5e74f34b8ffd7b61c9d6",
+        size: 1_831,
+        license: "Apache-2.0",
+        role: ModelRole::Dictionary(OcrLanguage::Telugu),
+    },
+    ModelFile {
         name: "Whisper small (multilingual) weights",
         file: "whisper-small.safetensors",
         url: concat!(whisper_small_url!(), "/model.safetensors"),
@@ -274,22 +483,48 @@ pub const REGISTRY: &[ModelFile] = &[
 /// [`OcrConfig::languages`](crate::OcrConfig::languages)), each named by
 /// the language of its registry role, in reading order: Korean when
 /// Korean is wanted (that model also reads Latin script), Chinese when
-/// Chinese or Japanese is wanted (one model reads both, and Latin), and
-/// English only when neither covers it. Empty `languages` count as the
-/// default (Korean).
+/// Chinese or Japanese is wanted (one model reads both, and Latin),
+/// English when it is wanted and neither of them nor the Latin
+/// recogniser covers it (or nothing else is wanted), then one recogniser
+/// per opt-in script ([`OcrLanguage::ALL`] order: Latin, Cyrillic,
+/// Arabic, Devanagari, Thai, Greek, Tamil, Telugu). Empty `languages`
+/// count as the default (Korean).
 pub fn recognizer_languages(languages: &[OcrLanguage]) -> Vec<OcrLanguage> {
+    use OcrLanguage::{Chinese, English, Japanese, Korean, Latin};
     let has = |l: OcrLanguage| languages.contains(&l);
     let mut v = Vec::new();
-    if has(OcrLanguage::Korean) || languages.is_empty() {
-        v.push(OcrLanguage::Korean);
+    if has(Korean) || languages.is_empty() {
+        v.push(Korean);
     }
-    if has(OcrLanguage::Chinese) || has(OcrLanguage::Japanese) {
-        v.push(OcrLanguage::Chinese);
+    if has(Chinese) || has(Japanese) {
+        v.push(Chinese);
     }
-    if v.is_empty() {
-        v.push(OcrLanguage::English);
+    let scripts: Vec<OcrLanguage> = OcrLanguage::ALL
+        .into_iter()
+        .filter(|&l| !matches!(l, Korean | English | Chinese | Japanese) && has(l))
+        .collect();
+    if v.is_empty() && (has(English) || scripts.is_empty()) && !scripts.contains(&Latin) {
+        v.push(English);
     }
+    v.extend(scripts);
     v
+}
+
+/// The `ocr.languages` values a model file is loaded for: for a recogniser
+/// or a dictionary every language whose recogniser it is (the
+/// Chinese/Japanese files serve `chinese` and `japanese`), for the
+/// detector every language, nothing for the speech files.
+pub fn ocr_languages_of(m: &ModelFile) -> Vec<OcrLanguage> {
+    match m.role {
+        ModelRole::TextDetector => OcrLanguage::ALL.to_vec(),
+        ModelRole::Recognizer(l) | ModelRole::Dictionary(l) => OcrLanguage::ALL
+            .into_iter()
+            .filter(|&x| recognizer_languages(&[x]) == [l])
+            .collect(),
+        ModelRole::SpeechWeights(_) | ModelRole::SpeechConfig(_) | ModelRole::SpeechTokenizer => {
+            Vec::new()
+        }
+    }
 }
 
 /// The first recogniser of [`recognizer_languages`] (Korean whenever
@@ -902,8 +1137,90 @@ mod tests {
         }
         assert_eq!(required(&[Korean, Chinese]).len(), 5);
         assert_eq!(required(&[Japanese]).len(), 3);
-        for l in [Korean, English, Chinese, Japanese] {
+        for l in OcrLanguage::ALL {
             assert_eq!(OcrLanguage::from_name(l.name()), Some(l));
         }
+        assert_eq!(OcrLanguage::from_name("klingon"), None);
+    }
+
+    /// Every opt-in script has its own recogniser and dictionary, is
+    /// loaded only when asked for, and covers English only through the
+    /// Latin recogniser.
+    #[test]
+    fn opt_in_scripts() {
+        use OcrLanguage::*;
+        let opt_in = [
+            Latin, Cyrillic, Arabic, Devanagari, Thai, Greek, Tamil, Telugu,
+        ];
+        assert_eq!(
+            OcrLanguage::ALL[4..],
+            opt_in,
+            "ALL lists the opt-in scripts last, in loading order"
+        );
+        for l in opt_in {
+            let rec: Vec<_> = REGISTRY
+                .iter()
+                .filter(|m| m.role == ModelRole::Recognizer(l))
+                .collect();
+            let dict: Vec<_> = REGISTRY
+                .iter()
+                .filter(|m| m.role == ModelRole::Dictionary(l))
+                .collect();
+            assert_eq!((rec.len(), dict.len()), (1, 1), "{l:?}");
+            assert!(rec[0].file.ends_with("_PP-OCRv5_rec_mobile.onnx"));
+            assert!(rec[0].url.contains("/onnx/PP-OCRv5/rec/"));
+            assert!((7_000_000..9_000_000).contains(&rec[0].size));
+            assert_eq!(rec[0].license, "Apache-2.0");
+            assert_eq!(dict[0].license, "Apache-2.0");
+            // Default + the script: the default set and its pair.
+            let mut langs = InspectConfig::default().ocr.languages;
+            langs.push(l);
+            assert_eq!(recognizer_languages(&langs), [Korean, Chinese, l]);
+            assert_eq!(required(&langs).len(), 7);
+            // Alone: only it, no English recogniser.
+            assert_eq!(recognizer_languages(&[l]), [l]);
+            assert_eq!(l.right_to_left(), l == Arabic);
+            assert!(!l.examples().is_empty());
+        }
+        for (langs, want) in [
+            (&[English, Latin][..], &[Latin][..]),
+            (&[English, Arabic], &[English, Arabic]),
+            (&[Arabic, English, Cyrillic], &[English, Cyrillic, Arabic]),
+            (&[Korean, English, Cyrillic], &[Korean, Cyrillic]),
+            (&[Japanese, Thai, Greek], &[Chinese, Thai, Greek]),
+            (&[Telugu, Tamil, Devanagari], &[Devanagari, Tamil, Telugu]),
+            (
+                &OcrLanguage::ALL,
+                &[
+                    Korean, Chinese, Latin, Cyrillic, Arabic, Devanagari, Thai, Greek, Tamil,
+                    Telugu,
+                ],
+            ),
+        ] {
+            assert_eq!(recognizer_languages(langs), want, "{langs:?}");
+        }
+        // Every OCR file of the registry is needed by `ALL` except the
+        // English recogniser (Korean and Latin cover English).
+        let all = required(&OcrLanguage::ALL);
+        let ocr_files = REGISTRY
+            .iter()
+            .filter(|m| {
+                matches!(
+                    m.role,
+                    ModelRole::TextDetector | ModelRole::Recognizer(_) | ModelRole::Dictionary(_)
+                )
+            })
+            .count();
+        assert_eq!(all.len(), ocr_files - 2);
+        assert_eq!(all.len(), 1 + 2 * 10);
+        // Which languages each file serves (`shield models` output).
+        let by_file = |f: &str| ocr_languages_of(REGISTRY.iter().find(|m| m.file == f).unwrap());
+        assert_eq!(by_file("ch_PP-OCRv5_rec_mobile.onnx"), [Chinese, Japanese]);
+        assert_eq!(by_file("ppocrv5_korean_dict.txt"), [Korean]);
+        assert_eq!(by_file("en_PP-OCRv5_rec_mobile.onnx"), [English]);
+        assert_eq!(by_file("arabic_PP-OCRv5_rec_mobile.onnx"), [Arabic]);
+        assert_eq!(by_file("ppocrv5_th_dict.txt"), [Thai]);
+        assert_eq!(by_file("ch_PP-OCRv5_det_mobile.onnx"), OcrLanguage::ALL);
+        assert!(by_file("whisper-tokenizer.json").is_empty());
     }
 }

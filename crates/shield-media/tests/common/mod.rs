@@ -55,6 +55,24 @@ pub fn cjk_models_dir() -> Option<PathBuf> {
     models_dir()
 }
 
+/// [`models_dir`] that also holds the recognisers of every opt-in script
+/// (`latin`, `cyrillic`, `arabic`, `devanagari`, `thai`, `greek`,
+/// `tamil`, `telugu`; `shield models fetch --all`), or `None` (test
+/// skipped; a failure with `SHIELD_MEDIA_MODELS_REQUIRED=1`).
+pub fn scripts_models_dir() -> Option<PathBuf> {
+    let required = std::env::var("SHIELD_MEDIA_MODELS_REQUIRED").as_deref() == Ok("1");
+    let dir = models_dir()?;
+    if let Err(e) = models::verify(&dir, &OcrLanguage::ALL) {
+        assert!(
+            !required,
+            "SHIELD_MEDIA_MODELS_REQUIRED=1 but the opt-in OCR recognisers are invalid: {e}"
+        );
+        eprintln!("SKIPPED: {e} (run `shield models fetch --all`)");
+        return None;
+    }
+    Some(dir)
+}
+
 /// Config pointing at `dir` with a generous deadline (debug builds are slow).
 pub fn config(dir: &Path) -> InspectConfig {
     let mut cfg = InspectConfig {

@@ -19,10 +19,12 @@
 //! detector tiles of all passes and the recogniser runs of a pass run in
 //! parallel ([`pool`], `ocr.threads`).
 
+pub(crate) mod bidi;
 pub(crate) mod det;
 pub(crate) mod passes;
 pub(crate) mod pool;
 pub(crate) mod rec;
+pub(crate) mod select;
 
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -31,7 +33,7 @@ use std::sync::{Arc, Mutex};
 
 use tract_onnx::prelude::*;
 
-use crate::config::OcrConfig;
+use crate::config::{OcrConfig, OcrLanguage};
 use crate::deadline::Deadline;
 use crate::models::LoadedModels;
 use crate::MediaError;
@@ -281,13 +283,19 @@ struct Recognizer {
     dict: Vec<String>,
     /// Output classes: blank + dictionary + space.
     classes: usize,
+    /// Language of its registry role.
+    language: OcrLanguage,
+    /// Right-to-left script: its readings are in visual order and are
+    /// reordered into logical order ([`bidi`]).
+    rtl: bool,
 }
 
 pub(crate) struct OcrEngine {
     det: PlanCache,
     /// One per script group of `ocr.languages`
     /// ([`crate::models::recognizer_languages`]); every line is read by
-    /// each and the most confident reading is kept.
+    /// each (unless [`select::may_skip`]) and [`select::choose`] picks the
+    /// reading.
     recs: Vec<Recognizer>,
     params: DetParams,
     min_confidence: f32,
@@ -332,6 +340,8 @@ impl OcrEngine {
                 },
                 dict: r.dictionary.clone(),
                 classes: r.dictionary.len() + 2,
+                language: r.language,
+                rtl: r.language.right_to_left(),
             });
         }
         let engine = Self {
@@ -589,24 +599,36 @@ impl OcrEngine {
         Ok((probs, classes, valid))
     }
 
-    /// Reads `crop` with every recogniser and keeps the most confident
-    /// reading (the first recogniser wins ties).
+    /// Reads `crop` with the recognisers in order and chooses among their
+    /// readings ([`select::choose`]); a recogniser that cannot change the
+    /// outcome after a confident native reading is not run
+    /// ([`select::may_skip`]).
     fn rec_crop(&self, crop: LineCrop, deadline: Deadline) -> Result<Recognized, MediaError> {
         let segs = rec::split_long(crop, REC_MAX_W);
-        let mut best: Option<Recognized> = None;
-        for ri in 0..self.recs.len() {
-            let r = self.rec_segments(ri, &segs, deadline)?;
-            if best.as_ref().is_none_or(|b| r.confidence > b.confidence) {
-                best = Some(r);
+        let mut readings: Vec<(OcrLanguage, Recognized)> = Vec::with_capacity(self.recs.len());
+        // Index of the most confident native reading so far.
+        let mut best: Option<usize> = None;
+        for (ri, rec) in self.recs.iter().enumerate() {
+            if let Some(b) = best {
+                let (bl, br) = &readings[b];
+                if select::may_skip(rec.language, *bl, br) {
+                    continue;
+                }
             }
+            let r = self.rec_segments(ri, &segs, deadline)?;
+            if select::is_native(rec.language, &r)
+                && best.is_none_or(|b| r.confidence > readings[b].1.confidence)
+            {
+                best = Some(readings.len());
+            }
+            readings.push((rec.language, r));
         }
-        Ok(best.unwrap_or(Recognized {
-            text: String::new(),
-            confidence: 0.0,
-        }))
+        Ok(select::choose(readings))
     }
 
-    /// Reads the segments of one line with recogniser `ri`.
+    /// Reads the segments of one line with recogniser `ri` (in logical
+    /// order: segments are left to right, so a right-to-left reading is
+    /// reordered once the whole line is assembled).
     fn rec_segments(
         &self,
         ri: usize,
@@ -636,6 +658,9 @@ impl OcrEngine {
             conf_sum += c * n as f32;
             chars += n;
             text.push_str(&t);
+        }
+        if rec.rtl {
+            text = bidi::visual_to_logical(&text);
         }
         Ok(Recognized {
             confidence: if chars == 0 {

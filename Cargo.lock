@@ -3045,6 +3045,7 @@ dependencies = [
  "tiff",
  "tokio",
  "tract-onnx",
+ "unicode-normalization",
  "weezl",
 ]
 

@@ -611,6 +611,66 @@ fn media_inspection_settings_defaults_and_validation() {
     );
 }
 
+/// The opt-in OCR scripts parse by name, keep their order, and an unknown
+/// name names every accepted value.
+#[test]
+fn media_ocr_languages_opt_in_scripts() {
+    let base =
+        "upstream: { url: 'http://127.0.0.1:1' }\nauth: { keys: [ { id: a, key: secret } ] }\n";
+    let load = |langs: &str| {
+        Config::from_yaml_str_with(
+            &format!("{base}inbound: {{ media: {{ inspect: {{ languages: [{langs}] }} }} }}\n"),
+            |_| None,
+        )
+    };
+    let all: Vec<&str> = MediaOcrLanguage::ALL.iter().map(|l| l.as_str()).collect();
+    assert_eq!(
+        all,
+        [
+            "korean",
+            "english",
+            "chinese",
+            "japanese",
+            "latin",
+            "cyrillic",
+            "arabic",
+            "devanagari",
+            "thai",
+            "greek",
+            "tamil",
+            "telugu"
+        ]
+    );
+    let cfg = load(&all.join(", ")).unwrap();
+    assert_eq!(cfg.inbound.media.inspect.languages, MediaOcrLanguage::ALL);
+    let cfg = load("korean, english, chinese, japanese, cyrillic, arabic").unwrap();
+    assert_eq!(
+        cfg.inbound.media.inspect.languages[4..],
+        [MediaOcrLanguage::Cyrillic, MediaOcrLanguage::Arabic]
+    );
+    // One script alone is a valid set.
+    for l in MediaOcrLanguage::ALL {
+        let cfg = load(l.as_str()).unwrap();
+        assert_eq!(cfg.inbound.media.inspect.languages, [l]);
+        // Serialisation uses the same names.
+        assert_eq!(
+            serde_yaml::to_string(&l).unwrap().trim(),
+            l.as_str(),
+            "{l:?}"
+        );
+    }
+    for bad in ["russian", "Cyrillic", "arabic-script", "farsi"] {
+        let e = load(bad).expect_err(bad).to_string();
+        assert!(e.contains("cyrillic") && e.contains("telugu"), "{bad}: {e}");
+    }
+    // The default set is unchanged.
+    let cfg = Config::from_yaml_str_with(base, |_| None).unwrap();
+    assert_eq!(
+        cfg.inbound.media.inspect.languages,
+        MediaOcrLanguage::ALL[..4]
+    );
+}
+
 #[test]
 fn media_models_dir_follows_config_env_and_history() {
     let base =
