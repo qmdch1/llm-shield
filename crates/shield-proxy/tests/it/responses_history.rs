@@ -519,3 +519,21 @@ async fn cancel_errors_of_the_upstream_are_mapped() {
     let (status, _) = h.call(CLIENT_KEY, Method::GET, &path).await;
     assert_eq!(status, 405);
 }
+
+/// An upstream error on create that quotes upstream response ids (for
+/// example a lost `previous_response_id`) never shows them to the client.
+#[tokio::test]
+async fn create_errors_never_show_upstream_ids() {
+    let h = start("", |y| y, |r| r).await;
+    let (_, v) = turn(&h, "hi", None).await;
+    let id = id_of(&v);
+    *h.up.create_fail.lock().unwrap() = Some((
+        400,
+        json!({"error":{"message":"Previous response with id 'resp_up0' not found."}}),
+    ));
+    let (status, v) = turn(&h, "again", Some(&id)).await;
+    assert_eq!(status, 400, "{v}");
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(!msg.contains("resp_up"), "{msg}");
+    assert!(msg.contains("[response id]"), "{msg}");
+}

@@ -64,6 +64,8 @@ pub struct Upstream {
     pub cancel: Mutex<Cancel>,
     /// Request headers of cancel calls.
     pub cancel_headers: Mutex<Vec<HeaderMap>>,
+    /// When set, `POST /v1/responses` answers this status and JSON body.
+    pub create_fail: Mutex<Option<(u16, Value)>>,
 }
 
 impl Default for Upstream {
@@ -81,6 +83,7 @@ impl Default for Upstream {
             counter: AtomicU64::new(0),
             cancel: Mutex::new(Cancel::Synchronous),
             cancel_headers: Mutex::new(Vec::new()),
+            create_fail: Mutex::new(None),
         }
     }
 }
@@ -236,6 +239,9 @@ async fn create(State(up): State<Arc<Upstream>>, Json(body): Json<Value>) -> Res
         .lock()
         .unwrap()
         .push(("POST /v1/responses".into(), body.clone()));
+    if let Some((status, v)) = up.create_fail.lock().unwrap().clone() {
+        return (StatusCode::from_u16(status).unwrap(), Json(v)).into_response();
+    }
     let n = up.counter.fetch_add(1, Ordering::Relaxed);
     let id = format!("resp_up{n}");
     let resp = json!({

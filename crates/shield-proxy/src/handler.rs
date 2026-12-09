@@ -3465,7 +3465,10 @@ async fn forward_responses(
     }
     if !resp.status().is_success() {
         release(&mut held);
-        return Err(upstream_error(state, &ctx, path, resp).await);
+        // Upstream response ids quoted in a passed-on message never reach
+        // the client (Shield shows only its own ids).
+        let e = upstream_error(state, &ctx, path, resp).await;
+        return Err(crate::responses_api::scrub_upstream_ids(e, "", ""));
     }
     if let Err(e) = crate::decode::coding(resp.headers()) {
         release(&mut held);
