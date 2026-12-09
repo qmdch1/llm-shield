@@ -1,5 +1,6 @@
 //! Responses API test harness: a mock `/v1/responses` upstream (create,
-//! stream, retrieve, delete, input items) and a shield in front of it.
+//! stream, retrieve, delete, input items, cancel) and a shield in front of
+//! it.
 #![allow(dead_code)]
 
 use std::collections::HashMap;
@@ -9,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -33,6 +34,19 @@ pub enum End {
     Cut,
 }
 
+/// How the mock answers `POST /v1/responses/{id}/cancel` for a stored id
+/// (an unknown id is 404).
+#[derive(Clone, Debug)]
+pub enum Cancel {
+    /// Like vLLM / OpenAI: only background responses can be cancelled
+    /// (400 otherwise).
+    Synchronous,
+    /// The stored response becomes `cancelled` and is returned.
+    Cancelled,
+    /// This status and JSON body.
+    Fail(u16, Value),
+}
+
 pub struct Upstream {
     /// (method + path, body) of every request.
     pub requests: Mutex<Vec<(String, Value)>>,
@@ -47,6 +61,9 @@ pub struct Upstream {
     pub stored: Mutex<HashMap<String, Value>>,
     pub inputs: Mutex<HashMap<String, Value>>,
     pub counter: AtomicU64,
+    pub cancel: Mutex<Cancel>,
+    /// Request headers of cancel calls.
+    pub cancel_headers: Mutex<Vec<HeaderMap>>,
 }
 
 impl Default for Upstream {
@@ -62,6 +79,8 @@ impl Default for Upstream {
             stored: Mutex::new(HashMap::new()),
             inputs: Mutex::new(HashMap::new()),
             counter: AtomicU64::new(0),
+            cancel: Mutex::new(Cancel::Synchronous),
+            cancel_headers: Mutex::new(Vec::new()),
         }
     }
 }
@@ -315,6 +334,47 @@ async fn items(
     }
 }
 
+async fn cancel(
+    State(up): State<Arc<Upstream>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    up.requests
+        .lock()
+        .unwrap()
+        .push((format!("POST /v1/responses/{id}/cancel"), Value::Null));
+    up.cancel_headers.lock().unwrap().push(headers);
+    let mode = up.cancel.lock().unwrap().clone();
+    let mut stored = up.stored.lock().unwrap();
+    let Some(r) = stored.get_mut(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(
+                json!({"error":{"message":format!("Response with id '{id}' not found."),
+                "type":"invalid_request_error","code":"not_found"}}),
+            ),
+        )
+            .into_response();
+    };
+    match mode {
+        Cancel::Synchronous => (
+            StatusCode::BAD_REQUEST,
+            Json(
+                json!({"error":{"message":"Cannot cancel a synchronous response.",
+                "type":"invalid_request_error","code":null}}),
+            ),
+        )
+            .into_response(),
+        Cancel::Cancelled => {
+            r["status"] = json!("cancelled");
+            Json(r.clone()).into_response()
+        }
+        Cancel::Fail(status, body) => {
+            (StatusCode::from_u16(status).unwrap(), Json(body)).into_response()
+        }
+    }
+}
+
 async fn other(State(up): State<Arc<Upstream>>, uri: axum::http::Uri) -> Response {
     up.requests
         .lock()
@@ -359,6 +419,7 @@ pub async fn start_with_state(
         .route("/v1/responses", post(create))
         .route("/v1/responses/{id}", get(retrieve).delete(delete))
         .route("/v1/responses/{id}/input_items", get(items))
+        .route("/v1/responses/{id}/cancel", post(cancel))
         .fallback(other)
         .with_state(up.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

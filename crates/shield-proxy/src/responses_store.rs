@@ -1,26 +1,64 @@
-//! Stored-response bindings of the Responses API (cross-tenant isolation).
+//! Stored-response bindings of the Responses API (cross-tenant isolation)
+//! and the inspected history of their conversations.
 //!
 //! The model server stores responses globally: anybody who knows (or
 //! guesses) an id could read, delete or continue another tenant's
 //! conversation through it. Shield therefore never shows upstream ids.
 //! Each response it creates gets a Shield id (`resp_<request id>`), and a
 //! binding Shield id -> (owner principal, upstream id) is kept here while
-//! the response is stored upstream. Retrieval, deletion, input items and
-//! `previous_response_id` resolve a Shield id only for the principal that
-//! created it ([`crate::tenant::principal`]: signed / JWT user, else API
-//! key, else client IP); any other id is unknown (404), so a foreign id
-//! and a made-up one look the same.
+//! the response is stored upstream. Retrieval, deletion, cancellation,
+//! input items and `previous_response_id` resolve a Shield id only for the
+//! principal that created it ([`crate::tenant::principal`]: signed / JWT
+//! user, else API key, else client IP); any other id is unknown (404), so
+//! a foreign id and a made-up one look the same.
+//!
+//! # Conversation history
+//!
+//! With chat completions the client resends the whole conversation every
+//! turn, so the detectors see all turns together and catch a payload split
+//! across them. With `previous_response_id` the model server holds the
+//! earlier turns and Shield only gets the new input. Each binding therefore
+//! keeps the inspected text of its conversation ([`Binding::history`]): the
+//! history of the response it continued, the messages of its own input (as
+//! they were inspected, by role; never the `instructions`, which the model
+//! server does not carry over) and its output text as released to the
+//! client (after the response DLP: masked secrets are never kept). A
+//! continuation is inspected with this history in front of its own input,
+//! as chat history (`crate::responses_api`).
+//!
+//! Bounds (all text measured as its JSON-escaped size, so memory and the
+//! state file stay bounded whatever the characters are):
+//!
+//! * one entry (message) keeps at most [`MAX_ENTRY_BYTES`]: its first and
+//!   last [`ENTRY_EDGE_BYTES`] (a payload split across turns sits at the
+//!   edges of the messages; the middle was inspected whole when it was
+//!   sent), joined by a sentence break so the two edges do not fuse;
+//! * one chain keeps its first [`HEAD_BYTES`] / [`HEAD_ENTRIES`] (the first
+//!   turn, where a planted instruction sits, is never trimmed away) and its
+//!   most recent [`TAIL_BYTES`] / [`TAIL_ENTRIES`] (the turns next to the
+//!   new input, where the other parts of a split payload sit); the turns
+//!   in between are dropped from the window and a gap marker takes their
+//!   place (it keeps the head fixed, and is inspected as a sentence break
+//!   so the head and the tail do not fuse into one instruction);
+//! * all bindings together hold at most [`HISTORY_BUDGET_BYTES`] of
+//!   history. Bindings of one chain share their common entries (counted
+//!   once while any binding holds them, plus [`REF_COST`] per reference).
+//!   Past the budget the oldest bindings are dropped, like past
+//!   `max_stored_responses`: a continuation of a dropped binding is 404 and
+//!   the client resends its history, which is then inspected in full.
 //!
 //! Bounded ([`ResponsesApiConfig::max_stored_responses`], oldest dropped
 //! first) and aged out after `stored_ttl_h`. With `persist` and a
-//! file-backed history database the bindings are written to
-//! [`STATE_FILE`] next to it (atomic 0600 writes, stale temp file cleanup
-//! and write back-off of [`crate::state_file`], like the risk and quota
-//! state) and loaded on start; otherwise they live in memory and a restart
-//! makes earlier ids unknown (the client then resends its history).
+//! file-backed history database the bindings and their history are
+//! written to [`STATE_FILE`] next to it (atomic 0600 writes, stale temp
+//! file cleanup and write back-off of [`crate::state_file`], like the risk
+//! and quota state; a file writable by group or others is not loaded) and
+//! loaded on start; otherwise they live in memory and a restart makes
+//! earlier ids unknown (the client then resends its history). Version 1
+//! files (bindings without history) load with an empty history.
 
-use std::collections::{HashMap, VecDeque};
-use std::io::Read;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
@@ -28,14 +66,228 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use shield_config::ResponsesApiConfig;
+use shield_core::Stage;
 
-use crate::state_file::{sweep_stale_tmp, write_atomic, FailureLog, SaveBackoff};
+use crate::state_file::{sweep_stale_tmp, write_atomic_with, FailureLog, SaveBackoff};
 
 /// Name of the persisted state file (next to the history database).
 pub(crate) const STATE_FILE: &str = "responses-state.json";
-/// Largest state file read (a larger one is ignored).
-const MAX_STATE_READ: u64 = 64 * 1024 * 1024;
-const STATE_VERSION: u32 = 1;
+/// Largest state file read (a larger one is ignored). A full store at the
+/// defaults writes well under half of it (history budget plus bindings).
+const MAX_STATE_READ: u64 = 256 * 1024 * 1024;
+/// Version written; version 1 (no history) is still read.
+const STATE_VERSION: u32 = 2;
+
+/// Longest entry kept (JSON-escaped bytes): its two edges.
+pub(crate) const MAX_ENTRY_BYTES: usize = 2 * ENTRY_EDGE_BYTES;
+/// Each edge of a longer entry (as the pipeline's elided joins).
+pub(crate) const ENTRY_EDGE_BYTES: usize = 4 * 1024;
+/// Earliest part of a chain kept.
+pub(crate) const HEAD_BYTES: usize = 16 * 1024;
+pub(crate) const HEAD_ENTRIES: usize = 32;
+/// Most recent part of a chain kept.
+pub(crate) const TAIL_BYTES: usize = 48 * 1024;
+pub(crate) const TAIL_ENTRIES: usize = 96;
+/// History held by all bindings together.
+pub(crate) const HISTORY_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+/// Accounted per entry on top of its text (allocation and file overhead).
+pub(crate) const ENTRY_OVERHEAD: usize = 64;
+/// Accounted per reference of a binding to an entry.
+pub(crate) const REF_COST: usize = 16;
+/// Joins the two edges of a clipped entry (a sentence break, like the
+/// pipeline's elided joins).
+const ELISION: &str = " [...]. ";
+
+/// Chat role a history entry is inspected as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Role {
+    System,
+    Developer,
+    User,
+    Assistant,
+    Tool,
+    /// Marks where turns were dropped from a chain window (after its
+    /// head); inspected as a sentence break so head and tail do not fuse.
+    Gap,
+}
+
+impl Role {
+    /// The role of a chat segment (`None`: not a message, such as tool
+    /// definitions or request parameters).
+    pub(crate) fn of_chat(role: &str) -> Option<Self> {
+        Some(match role {
+            "system" => Role::System,
+            "developer" => Role::Developer,
+            "user" => Role::User,
+            "assistant" => Role::Assistant,
+            "tool" | "function" => Role::Tool,
+            _ => return None,
+        })
+    }
+
+    /// The chat role of its segment (a gap is model-side text, like an
+    /// assistant turn: never fresh, never the latest user text).
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Role::System => "system",
+            Role::Developer => "developer",
+            Role::User => "user",
+            Role::Assistant | Role::Gap => "assistant",
+            Role::Tool => "tool",
+        }
+    }
+
+    /// The stage its text is inspected in (as on the chat route).
+    pub(crate) fn stage(self) -> Stage {
+        match self {
+            Role::Tool => Stage::ToolResult,
+            _ => Stage::RequestPrompt,
+        }
+    }
+}
+
+/// One inspected message of an earlier turn.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Entry {
+    pub role: Role,
+    pub text: String,
+}
+
+/// The inspected conversation of a chain, oldest first.
+pub(crate) type History = Vec<Arc<Entry>>;
+
+/// Text of the gap marker.
+const GAP_TEXT: &str = "[...].";
+
+/// The gap marker (one shared entry).
+fn gap() -> Arc<Entry> {
+    static GAP: std::sync::LazyLock<Arc<Entry>> = std::sync::LazyLock::new(|| {
+        Arc::new(Entry {
+            role: Role::Gap,
+            text: GAP_TEXT.to_string(),
+        })
+    });
+    GAP.clone()
+}
+
+impl Entry {
+    /// An entry with `text` clipped to [`MAX_ENTRY_BYTES`] (the shared
+    /// marker for [`Role::Gap`]).
+    pub(crate) fn new(role: Role, text: &str) -> Arc<Self> {
+        if role == Role::Gap {
+            return gap();
+        }
+        Arc::new(Self {
+            role,
+            text: clip(text),
+        })
+    }
+
+    fn is_gap(&self) -> bool {
+        self.role == Role::Gap
+    }
+
+    /// Accounted size.
+    fn cost(&self) -> usize {
+        json_len(&self.text).saturating_add(ENTRY_OVERHEAD)
+    }
+}
+
+/// JSON-escaped size of one byte of UTF-8 text (as `serde_json` writes it).
+fn json_byte_len(b: u8) -> usize {
+    match b {
+        b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+        0..=0x1f => 6,
+        _ => 1,
+    }
+}
+
+/// JSON-escaped size of `s` (without the quotes).
+pub(crate) fn json_len(s: &str) -> usize {
+    s.bytes().map(json_byte_len).sum()
+}
+
+fn char_json_len(c: char) -> usize {
+    let mut buf = [0u8; 4];
+    c.encode_utf8(&mut buf).bytes().map(json_byte_len).sum()
+}
+
+/// `text`, or its first and last [`ENTRY_EDGE_BYTES`] when longer than
+/// [`MAX_ENTRY_BYTES`].
+fn clip(text: &str) -> String {
+    if json_len(text) <= MAX_ENTRY_BYTES {
+        return text.to_string();
+    }
+    let mut head = 0;
+    let mut used = 0;
+    for (i, c) in text.char_indices() {
+        let n = char_json_len(c);
+        if used + n > ENTRY_EDGE_BYTES {
+            break;
+        }
+        used += n;
+        head = i + c.len_utf8();
+    }
+    let mut tail = text.len();
+    used = 0;
+    for (i, c) in text.char_indices().rev() {
+        if i < head {
+            break;
+        }
+        let n = char_json_len(c);
+        if used + n > ENTRY_EDGE_BYTES {
+            break;
+        }
+        used += n;
+        tail = i;
+    }
+    let mut out = String::with_capacity(head + ELISION.len() + (text.len() - tail));
+    out.push_str(&text[..head]);
+    out.push_str(ELISION);
+    out.push_str(&text[tail..]);
+    out
+}
+
+/// The window of a chain kept in a binding: its head (the first
+/// [`HEAD_BYTES`] / [`HEAD_ENTRIES`] of the chain), a gap marker where
+/// turns were dropped, and its tail (the last [`TAIL_BYTES`] /
+/// [`TAIL_ENTRIES`]). The head ends at the first entry that does not fit
+/// or at the gap marker, so applied to an earlier window plus new entries
+/// it keeps the same head: the first turn stays in every continuation, and
+/// the turns dropped later never move into the head.
+pub(crate) fn trim(history: History) -> History {
+    let n = history.len();
+    let mut head = 0;
+    let mut bytes = 0usize;
+    while head < n && head < HEAD_ENTRIES && !history[head].is_gap() {
+        let c = history[head].cost();
+        if bytes + c > HEAD_BYTES {
+            break;
+        }
+        bytes += c;
+        head += 1;
+    }
+    let mut tail = n;
+    bytes = 0;
+    while tail > head && n - tail < TAIL_ENTRIES && !history[tail - 1].is_gap() {
+        let c = history[tail - 1].cost();
+        if bytes + c > TAIL_BYTES {
+            break;
+        }
+        bytes += c;
+        tail -= 1;
+    }
+    // Everything fits, or only the marker separates head and tail.
+    if tail == head || (tail == head + 1 && history[head].is_gap()) {
+        return history;
+    }
+    let mut out = Vec::with_capacity(head + 1 + (n - tail));
+    out.extend_from_slice(&history[..head]);
+    out.push(gap());
+    out.extend_from_slice(&history[tail..]);
+    out
+}
 
 /// One stored response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +307,10 @@ pub(crate) struct Binding {
     /// to it is still blocked when the response is retrieved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decoy: Option<String>,
+    /// Inspected conversation up to and including this response (see the
+    /// module docs; persisted separately, entries shared within a chain).
+    #[serde(skip)]
+    pub history: History,
 }
 
 /// Outcome of a lookup.
@@ -78,6 +334,8 @@ pub(crate) struct Store {
 struct Inner {
     map: Mutex<Map>,
     max: usize,
+    /// [`HISTORY_BUDGET_BYTES`] (smaller in tests).
+    budget: usize,
     ttl_s: u64,
     state_path: Option<PathBuf>,
     dirty: AtomicBool,
@@ -90,6 +348,61 @@ struct Map {
     entries: HashMap<String, Binding>,
     /// Insertion order for eviction (may hold ids already removed).
     order: VecDeque<String>,
+    /// How many references the bindings hold to each history entry, keyed
+    /// by its address (unique while a binding holds it).
+    refs: HashMap<usize, u32>,
+    /// Accounted history held: each referenced entry once, plus
+    /// [`REF_COST`] per reference.
+    history_bytes: usize,
+}
+
+impl Map {
+    fn hold(&mut self, h: &History) {
+        for e in h {
+            let r = self.refs.entry(Arc::as_ptr(e) as usize).or_insert(0);
+            if *r == 0 {
+                self.history_bytes = self.history_bytes.saturating_add(e.cost());
+            }
+            *r += 1;
+        }
+        self.history_bytes = self
+            .history_bytes
+            .saturating_add(h.len().saturating_mul(REF_COST));
+    }
+
+    fn release(&mut self, h: &History) {
+        for e in h {
+            let key = Arc::as_ptr(e) as usize;
+            if let Some(r) = self.refs.get_mut(&key) {
+                *r -= 1;
+                if *r == 0 {
+                    self.refs.remove(&key);
+                    self.history_bytes = self.history_bytes.saturating_sub(e.cost());
+                }
+            }
+        }
+        self.history_bytes = self
+            .history_bytes
+            .saturating_sub(h.len().saturating_mul(REF_COST));
+    }
+
+    /// Inserts (or replaces) a binding; true when the id is new.
+    fn insert(&mut self, id: String, b: Binding) -> bool {
+        self.hold(&b.history);
+        match self.entries.insert(id, b) {
+            Some(old) => {
+                self.release(&old.history);
+                false
+            }
+            None => true,
+        }
+    }
+
+    fn remove(&mut self, id: &str) -> Option<Binding> {
+        let b = self.entries.remove(id)?;
+        self.release(&b.history);
+        Some(b)
+    }
 }
 
 fn now_s() -> u64 {
@@ -110,6 +423,10 @@ pub(crate) fn valid_id(id: &str) -> bool {
 impl Store {
     /// A store for `cfg`; `state_path` when bindings are persisted.
     pub(crate) fn new(cfg: &ResponsesApiConfig, state_path: Option<PathBuf>) -> Self {
+        Self::with_budget(cfg, state_path, HISTORY_BUDGET_BYTES)
+    }
+
+    fn with_budget(cfg: &ResponsesApiConfig, state_path: Option<PathBuf>, budget: usize) -> Self {
         let state_path = state_path.filter(|_| cfg.persist);
         if let Some(path) = &state_path {
             let removed = sweep_stale_tmp(path);
@@ -120,6 +437,7 @@ impl Store {
         let inner = Inner {
             map: Mutex::new(Map::default()),
             max: cfg.max_stored_responses.max(1),
+            budget,
             ttl_s: cfg.stored_ttl_h.saturating_mul(3600),
             state_path,
             dirty: AtomicBool::new(false),
@@ -127,21 +445,7 @@ impl Store {
             save_lock: Mutex::new(()),
         };
         if let Some(file) = inner.state_path.as_deref().and_then(read_state) {
-            let now = now_s();
-            let mut entries = file.entries;
-            entries.sort_by_key(|e| e.binding.created);
-            let mut map = inner.map.lock().unwrap_or_else(|e| e.into_inner());
-            for e in entries {
-                if inner.expired(&e.binding, now)
-                    || !valid_id(&e.id)
-                    || !valid_id(&e.binding.upstream)
-                {
-                    continue;
-                }
-                map.order.push_back(e.id.clone());
-                map.entries.insert(e.id, e.binding);
-            }
-            inner.evict(&mut map);
+            inner.load(file);
         }
         Self {
             inner: Arc::new(inner),
@@ -149,14 +453,32 @@ impl Store {
     }
 
     /// Records a stored response (replaces an earlier binding of the id).
-    pub(crate) fn bind(&self, id: &str, binding: Binding) {
+    /// Its history is trimmed to the chain window.
+    pub(crate) fn bind(&self, id: &str, mut binding: Binding) {
         if !valid_id(id) || !valid_id(&binding.upstream) {
             return;
         }
+        binding.history = trim(binding.history);
         let mut map = self.inner.map.lock().unwrap_or_else(|e| e.into_inner());
-        if map.entries.insert(id.to_string(), binding).is_none() {
+        if map.insert(id.to_string(), binding) {
             map.order.push_back(id.to_string());
         }
+        self.inner.evict(&mut map);
+        self.inner.dirty.store(true, Ordering::Release);
+    }
+
+    /// Appends the output text the client got to the history of `id` (if
+    /// it is still the binding of `upstream`).
+    pub(crate) fn set_output(&self, id: &str, upstream: &str, text: &str) {
+        let entry = Entry::new(Role::Assistant, text);
+        let mut map = self.inner.map.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(b) = map.entries.get(id).filter(|b| b.upstream == upstream) else {
+            return;
+        };
+        let mut b = b.clone();
+        b.history.push(entry);
+        b.history = trim(std::mem::take(&mut b.history));
+        map.insert(id.to_string(), b);
         self.inner.evict(&mut map);
         self.inner.dirty.store(true, Ordering::Release);
     }
@@ -175,7 +497,7 @@ impl Store {
     /// Forgets `id` (deleted, or gone upstream).
     pub(crate) fn remove(&self, id: &str) {
         let mut map = self.inner.map.lock().unwrap_or_else(|e| e.into_inner());
-        if map.entries.remove(id).is_some() {
+        if map.remove(id).is_some() {
             self.inner.dirty.store(true, Ordering::Release);
         }
     }
@@ -191,19 +513,35 @@ impl Store {
             .len()
     }
 
+    /// Accounted history held.
+    #[cfg(test)]
+    pub(crate) fn history_bytes(&self) -> usize {
+        self.inner
+            .map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .history_bytes
+    }
+
     /// Drops expired bindings and compacts the eviction queue; writes the
     /// state file off the async workers when it changed.
     pub(crate) fn housekeeping(&self) {
         {
             let now = now_s();
             let mut map = self.inner.map.lock().unwrap_or_else(|e| e.into_inner());
-            let before = map.entries.len();
-            let inner = &self.inner;
-            map.entries.retain(|_, b| !inner.expired(b, now));
-            if map.entries.len() != before {
+            let expired: Vec<String> = map
+                .entries
+                .iter()
+                .filter(|(_, b)| self.inner.expired(b, now))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in &expired {
+                map.remove(id);
+            }
+            if !expired.is_empty() {
                 self.inner.dirty.store(true, Ordering::Release);
             }
-            let Map { entries, order } = &mut *map;
+            let Map { entries, order, .. } = &mut *map;
             if order.len() > 2 * entries.len() + 64 {
                 order.retain(|id| entries.contains_key(id));
             }
@@ -236,12 +574,44 @@ impl Inner {
     }
 
     fn evict(&self, map: &mut Map) {
-        while map.entries.len() > self.max {
+        while map.entries.len() > self.max || map.history_bytes > self.budget {
             let Some(id) = map.order.pop_front() else {
                 break;
             };
-            map.entries.remove(&id);
+            map.remove(&id);
         }
+    }
+
+    /// Loads a state file read at start (oldest first, so eviction keeps
+    /// the newest).
+    fn load(&self, file: StateIn) {
+        let now = now_s();
+        // Clipped again: the file may have been edited.
+        let pool: Vec<Arc<Entry>> = file
+            .texts
+            .into_iter()
+            .map(|e| Entry::new(e.role, &e.text))
+            .collect();
+        let mut entries = file.entries;
+        entries.sort_by_key(|e| e.binding.created);
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        for e in entries {
+            if self.expired(&e.binding, now) || !valid_id(&e.id) || !valid_id(&e.binding.upstream) {
+                continue;
+            }
+            let mut binding = e.binding;
+            binding.history = trim(
+                e.history
+                    .iter()
+                    .filter_map(|i| usize::try_from(*i).ok().and_then(|i| pool.get(i)))
+                    .cloned()
+                    .collect(),
+            );
+            if map.insert(e.id.clone(), binding) {
+                map.order.push_back(e.id);
+            }
+        }
+        self.evict(&mut map);
     }
 
     fn persist(&self, wait: bool) {
@@ -288,22 +658,21 @@ impl Inner {
         if !self.dirty.swap(false, Ordering::AcqRel) {
             return Ok(());
         }
-        let entries: Vec<StateEntry> = {
+        // Cheap clones (history entries are shared); serialized outside
+        // the lock.
+        let snapshot: Vec<(String, Binding)> = {
             let map = self.map.lock().unwrap_or_else(|e| e.into_inner());
             map.entries
                 .iter()
-                .map(|(id, b)| StateEntry {
-                    id: id.clone(),
-                    binding: b.clone(),
-                })
+                .map(|(id, b)| (id.clone(), b.clone()))
                 .collect()
         };
-        let result = serde_json::to_vec(&StateFile {
-            version: STATE_VERSION,
-            entries,
-        })
-        .map_err(std::io::Error::other)
-        .and_then(|data| write_atomic(path, &data));
+        let result = write_atomic_with(path, &[], |f, _| {
+            let mut w = std::io::BufWriter::new(f);
+            serde_json::to_writer(&mut w, &StateOut::of(&snapshot))
+                .map_err(std::io::Error::other)?;
+            w.flush()
+        });
         if result.is_err() {
             self.dirty.store(true, Ordering::Release);
         }
@@ -311,23 +680,77 @@ impl Inner {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct StateFile {
+/// The state file as written: every history entry once (`texts`), each
+/// binding listing its window by index.
+#[derive(Serialize)]
+struct StateOut<'a> {
     version: u32,
-    entries: Vec<StateEntry>,
+    texts: Vec<&'a Entry>,
+    entries: Vec<StateEntryOut<'a>>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct StateEntry {
+#[derive(Serialize)]
+struct StateEntryOut<'a> {
+    id: &'a str,
+    #[serde(flatten)]
+    binding: &'a Binding,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    history: Vec<u32>,
+}
+
+impl<'a> StateOut<'a> {
+    fn of(snapshot: &'a [(String, Binding)]) -> Self {
+        let mut index: HashMap<usize, u32> = HashMap::new();
+        let mut texts: Vec<&'a Entry> = Vec::new();
+        let entries = snapshot
+            .iter()
+            .map(|(id, b)| StateEntryOut {
+                id,
+                binding: b,
+                history: b
+                    .history
+                    .iter()
+                    .map(|e| {
+                        *index.entry(Arc::as_ptr(e) as usize).or_insert_with(|| {
+                            texts.push(e);
+                            u32::try_from(texts.len() - 1).unwrap_or(u32::MAX)
+                        })
+                    })
+                    .collect(),
+            })
+            .collect();
+        Self {
+            version: STATE_VERSION,
+            texts,
+            entries,
+        }
+    }
+}
+
+/// The state file as read (version 1 has no `texts` and no `history`).
+#[derive(Deserialize)]
+struct StateIn {
+    version: u32,
+    #[serde(default)]
+    texts: Vec<Entry>,
+    #[serde(default)]
+    entries: Vec<StateEntryIn>,
+}
+
+#[derive(Deserialize)]
+struct StateEntryIn {
     id: String,
+    #[serde(default)]
+    history: Vec<u32>,
     #[serde(flatten)]
     binding: Binding,
 }
 
 /// Reads the state file; `None` (with a warning unless it does not exist)
-/// when missing, not a regular file, too big, unreadable, corrupt or of
-/// another version.
-fn read_state(path: &Path) -> Option<StateFile> {
+/// when missing, not a regular file, writable by group or others, too big,
+/// unreadable, corrupt or of another version. Version 1 loads with empty
+/// histories.
+fn read_state(path: &Path) -> Option<StateIn> {
     let warn = |what: &str| {
         tracing::warn!(target: "shield::responses", path = %path.display(), "{what}; starting without stored-response bindings");
         None
@@ -340,6 +763,14 @@ fn read_state(path: &Path) -> Option<StateFile> {
     if !meta.file_type().is_file() {
         return warn("responses state file is not a regular file");
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // It holds conversation text and decides who owns which response.
+        if meta.permissions().mode() & 0o022 != 0 {
+            return warn("responses state file is writable by group or others");
+        }
+    }
     if meta.len() > MAX_STATE_READ {
         return warn("responses state file is too large");
     }
@@ -349,11 +780,37 @@ fn read_state(path: &Path) -> Option<StateFile> {
     if let Err(e) = read {
         return warn(&format!("cannot read responses state file ({e})"));
     }
-    match serde_json::from_slice::<StateFile>(&data) {
+    match serde_json::from_slice::<StateIn>(&data) {
+        Ok(mut s) if s.version == 1 => {
+            s.texts.clear();
+            s.entries.iter_mut().for_each(|e| e.history.clear());
+            Some(s)
+        }
         Ok(s) if s.version == STATE_VERSION => Some(s),
         Ok(_) => warn("responses state file has an unsupported version"),
         Err(e) => warn(&format!("responses state file is corrupt ({e})")),
     }
+}
+
+/// Groups chat segments of one turn into history entries: one per message
+/// index (media text joins its message), in order.
+pub(crate) fn entries_of<'a>(
+    segments: impl Iterator<Item = (usize, Role, &'a str)>,
+) -> Vec<Arc<Entry>> {
+    let mut by_index: BTreeMap<usize, (Role, String)> = BTreeMap::new();
+    for (index, role, text) in segments {
+        let (_, t) = by_index
+            .entry(index)
+            .or_insert_with(|| (role, String::new()));
+        if !t.is_empty() && !text.is_empty() {
+            t.push('\n');
+        }
+        t.push_str(text);
+    }
+    by_index
+        .into_values()
+        .map(|(role, text)| Entry::new(role, &text))
+        .collect()
 }
 
 #[cfg(test)]
@@ -376,6 +833,34 @@ mod tests {
             model: Some("m".into()),
             previous: None,
             decoy: None,
+            history: Vec::new(),
+        }
+    }
+
+    fn with_history(owner: &str, up: &str, history: History) -> Binding {
+        Binding {
+            history,
+            ..b(owner, up)
+        }
+    }
+
+    fn texts(h: &History) -> Vec<String> {
+        h.iter().map(|e| e.text.clone()).collect()
+    }
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new() -> Self {
+            let p = std::env::temp_dir().join(format!("shield-resp-{}", uuid::Uuid::now_v7()));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
@@ -418,7 +903,7 @@ mod tests {
     #[test]
     fn expired_bindings_are_unknown() {
         let s = Store::new(&cfg(10, 1), None);
-        let mut old = b("key:a", "up_1");
+        let mut old = with_history("key:a", "up_1", vec![Entry::new(Role::User, "x")]);
         old.created = now_s() - 7200;
         s.bind("resp_a", old);
         assert!(matches!(
@@ -427,13 +912,177 @@ mod tests {
         ));
         s.housekeeping();
         assert_eq!(s.len(), 0);
+        assert_eq!(s.history_bytes(), 0, "history released with the binding");
+    }
+
+    #[test]
+    fn long_entries_keep_their_edges() {
+        let text = format!("{}MIDDLE{}", "a".repeat(10_000), "z".repeat(10_000));
+        let e = Entry::new(Role::User, &text);
+        assert!(json_len(&e.text) <= MAX_ENTRY_BYTES + ELISION.len());
+        assert!(e.text.starts_with("aaaa") && e.text.ends_with("zzzz"));
+        assert!(!e.text.contains("MIDDLE"));
+        assert!(e.text.contains(ELISION));
+        // Measured escaped: control characters cost 6 bytes each.
+        let ctl = "\u{1}".repeat(5000);
+        let e = Entry::new(Role::User, &ctl);
+        assert!(json_len(&e.text) <= MAX_ENTRY_BYTES + ELISION.len());
+        // Multi-byte characters are never split.
+        let e = Entry::new(Role::User, &"é".repeat(9000));
+        assert!(e.text.starts_with('é') && e.text.ends_with('é'));
+        // Short text is unchanged.
+        assert_eq!(Entry::new(Role::Tool, "short").text, "short");
+    }
+
+    #[test]
+    fn chain_window_keeps_the_first_and_the_latest_turns() {
+        let s = Store::new(&cfg(1000, 1), None);
+        let first = Entry::new(Role::User, "FIRST-TURN planted instruction");
+        let mut history: History = vec![first.clone()];
+        let mut prev = String::from("resp_0");
+        s.bind(&prev, with_history("key:a", "up_0", history.clone()));
+        // 200 turns of ~2 KiB each: far past the window.
+        for n in 1..=200 {
+            let Lookup::Owned(p) = s.lookup(&prev, "key:a") else {
+                panic!("binding {prev} lost")
+            };
+            history = p.history;
+            history.push(Entry::new(
+                Role::User,
+                &format!("turn {n} {}", "u".repeat(1000)),
+            ));
+            history.push(Entry::new(
+                Role::Assistant,
+                &format!("answer {n} {}", "a".repeat(1000)),
+            ));
+            let id = format!("resp_{n}");
+            s.bind(
+                &id,
+                with_history("key:a", &format!("up_{n}"), history.clone()),
+            );
+            prev = id;
+        }
+        let Lookup::Owned(last) = s.lookup(&prev, "key:a") else {
+            panic!()
+        };
+        let h = &last.history;
+        assert!(Arc::ptr_eq(&h[0], &first), "the first turn is kept");
+        assert!(h.last().unwrap().text.starts_with("answer 200 "));
+        assert!(h.iter().rev().nth(1).unwrap().text.starts_with("turn 200 "));
+        let bytes: usize = h.iter().map(|e| e.cost()).sum();
+        assert!(bytes <= HEAD_BYTES + TAIL_BYTES + gap().cost(), "{bytes}");
+        assert!(h.len() <= HEAD_ENTRIES + 1 + TAIL_ENTRIES);
+        // The middle of the chain is gone from the window, marked once.
+        assert!(!texts(h).iter().any(|t| t.starts_with("turn 100 ")));
+        assert_eq!(h.iter().filter(|e| e.is_gap()).count(), 1);
+        // Entry count bound with tiny entries.
+        let tiny: History = (0..1000)
+            .map(|i| Entry::new(Role::User, &i.to_string()))
+            .collect();
+        let t = trim(tiny);
+        assert_eq!(t.len(), HEAD_ENTRIES + 1 + TAIL_ENTRIES);
+        assert_eq!(t[0].text, "0");
+        assert!(t[HEAD_ENTRIES].is_gap());
+        assert_eq!(t.last().unwrap().text, "999");
+        // Trimming a window again changes nothing.
+        assert_eq!(trim(t.clone()), t);
+    }
+
+    #[test]
+    fn dropped_turns_never_move_into_the_head() {
+        // A big first turn fills most of the head; small entries that
+        // followed dropped big ones must not be pulled into it.
+        let big = |n: usize| Entry::new(Role::User, &format!("{n} {}", "x".repeat(8100)));
+        let small = |t: &str| Entry::new(Role::Assistant, t);
+        let mut h: History = vec![
+            big(0),
+            small("ok"),
+            big(1),
+            small("ok"),
+            Entry::new(Role::User, "MID-CHAIN"),
+            small("ok"),
+        ];
+        for n in 2..40 {
+            h.push(big(n));
+            h = trim(h);
+            h.push(small("ok"));
+            h = trim(h);
+        }
+        assert!(h[0].text.starts_with("0 "));
+        assert_eq!(h[1].text, "ok");
+        assert!(h[2].is_gap(), "{:?}", texts(&h));
+        assert!(!texts(&h).iter().any(|t| t == "MID-CHAIN"));
+        assert!(h.last().unwrap().text == "ok");
+        assert!(h.iter().rev().nth(1).unwrap().text.starts_with("39 "));
+    }
+
+    #[test]
+    fn shared_entries_are_counted_once_and_released() {
+        let s = Store::new(&cfg(100, 1), None);
+        let e1 = Entry::new(Role::User, &"x".repeat(1000));
+        let e2 = Entry::new(Role::Assistant, &"y".repeat(1000));
+        s.bind("resp_a", with_history("key:a", "up_a", vec![e1.clone()]));
+        let one = s.history_bytes();
+        assert_eq!(one, e1.cost() + REF_COST);
+        // A continuation shares the first entry.
+        s.bind(
+            "resp_b",
+            with_history("key:a", "up_b", vec![e1.clone(), e2.clone()]),
+        );
+        assert_eq!(s.history_bytes(), e1.cost() + e2.cost() + 3 * REF_COST);
+        // Replacing a binding releases its old history.
+        s.bind("resp_b", with_history("key:a", "up_b", vec![e1.clone()]));
+        assert_eq!(s.history_bytes(), e1.cost() + 2 * REF_COST);
+        s.set_output("resp_b", "up_b", "OUT");
+        let Lookup::Owned(got) = s.lookup("resp_b", "key:a") else {
+            panic!()
+        };
+        assert_eq!(texts(&got.history), vec!["x".repeat(1000), "OUT".into()]);
+        // Another upstream id (rebound meanwhile): no change.
+        s.set_output("resp_b", "up_other", "NOPE");
+        let Lookup::Owned(got) = s.lookup("resp_b", "key:a") else {
+            panic!()
+        };
+        assert_eq!(got.history.len(), 2);
+        s.remove("resp_a");
+        s.remove("resp_b");
+        assert_eq!(s.history_bytes(), 0);
+    }
+
+    #[test]
+    fn total_budget_drops_the_oldest_bindings() {
+        let budget = 100 * 1024;
+        let s = Store::with_budget(&cfg(1000, 1), None, budget);
+        let big = |n: usize| -> History {
+            (0..4)
+                .map(|k| Entry::new(Role::User, &format!("{n}-{k} {}", "b".repeat(7000))))
+                .collect()
+        };
+        for n in 0..10 {
+            s.bind(&format!("resp_{n}"), with_history("key:a", "up", big(n)));
+            assert!(s.history_bytes() <= budget, "{}", s.history_bytes());
+        }
+        // ~28 KiB per binding: three fit.
+        assert_eq!(s.len(), 3);
+        for n in 0..7 {
+            assert!(matches!(
+                s.lookup(&format!("resp_{n}"), "key:a"),
+                Lookup::NotFound { .. }
+            ));
+        }
+        assert!(matches!(s.lookup("resp_9", "key:a"), Lookup::Owned(_)));
+        // Bindings without history are not affected by the budget.
+        let s = Store::with_budget(&cfg(1000, 1), None, 1);
+        for n in 0..50 {
+            s.bind(&format!("resp_{n}"), b("key:a", "up"));
+        }
+        assert_eq!(s.len(), 50);
     }
 
     #[test]
     fn persisted_and_reloaded() {
-        let dir = std::env::temp_dir().join(format!("shield-resp-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(STATE_FILE);
+        let dir = Dir::new();
+        let path = dir.0.join(STATE_FILE);
         let s = Store::new(&cfg(10, 1), Some(path.clone()));
         s.bind("resp_a", b("user:k:u", "up_1"));
         s.persist(true);
@@ -449,6 +1098,242 @@ mod tests {
             s3.lookup("resp_a", "user:k:u"),
             Lookup::NotFound { .. }
         ));
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_is_persisted_once_per_entry() {
+        let dir = Dir::new();
+        let path = dir.0.join(STATE_FILE);
+        let s = Store::new(&cfg(10, 1), Some(path.clone()));
+        let first = Entry::new(Role::User, "SHARED-FIRST \"quoted\"\n");
+        let tool = Entry::new(Role::Tool, "tool result");
+        s.bind(
+            "resp_a",
+            with_history("key:a", "up_a", vec![first.clone(), tool.clone()]),
+        );
+        s.set_output("resp_a", "up_a", "answer one");
+        let Lookup::Owned(a) = s.lookup("resp_a", "key:a") else {
+            panic!()
+        };
+        let mut h = a.history.clone();
+        h.push(Entry::new(Role::User, "second"));
+        s.bind("resp_b", with_history("key:a", "up_b", h));
+        s.persist(true);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("SHARED-FIRST").count(), 1, "{text}");
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["version"], 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let s2 = Store::new(&cfg(10, 1), Some(path.clone()));
+        let Lookup::Owned(b2) = s2.lookup("resp_b", "key:a") else {
+            panic!()
+        };
+        assert_eq!(
+            texts(&b2.history),
+            [
+                "SHARED-FIRST \"quoted\"\n",
+                "tool result",
+                "answer one",
+                "second"
+            ]
+        );
+        assert_eq!(b2.history[1].role, Role::Tool);
+        let Lookup::Owned(a2) = s2.lookup("resp_a", "key:a") else {
+            panic!()
+        };
+        // Still shared after the reload.
+        assert!(Arc::ptr_eq(&a2.history[0], &b2.history[0]));
+        assert_eq!(s2.history_bytes(), s.history_bytes());
+    }
+
+    #[test]
+    fn version_1_files_load_with_empty_history() {
+        let dir = Dir::new();
+        let path = dir.0.join(STATE_FILE);
+        let now = now_s();
+        let v1 = serde_json::json!({"version": 1, "entries": [
+            {"id": "resp_old", "owner": "key:a", "upstream": "up_old", "created": now, "model": "m"},
+            {"id": "resp_bad", "owner": "key:a", "upstream": "../x", "created": now}
+        ]});
+        write_atomic_with(&path, v1.to_string().as_bytes(), |f, d| f.write_all(d)).unwrap();
+        let s = Store::new(&cfg(10, 1), Some(path.clone()));
+        let Lookup::Owned(old) = s.lookup("resp_old", "key:a") else {
+            panic!()
+        };
+        assert_eq!(old.upstream, "up_old");
+        assert!(old.history.is_empty());
+        assert_eq!(s.len(), 1);
+        // A continuation of it gets a history; the next write is version 2.
+        s.bind(
+            "resp_new",
+            with_history("key:a", "up_new", vec![Entry::new(Role::User, "hi")]),
+        );
+        s.persist(true);
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["version"], 2);
+        // Unknown versions and corrupt files are ignored.
+        for bad in [r#"{"version": 3, "entries": []}"#, "{not json"] {
+            std::fs::write(&path, bad).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            assert_eq!(Store::new(&cfg(10, 1), Some(path.clone())).len(), 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_writable_state_file_is_not_loaded() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Dir::new();
+        let path = dir.0.join(STATE_FILE);
+        let s = Store::new(&cfg(10, 1), Some(path.clone()));
+        s.bind("resp_a", b("key:a", "up_1"));
+        s.persist(true);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o620)).unwrap();
+        assert_eq!(Store::new(&cfg(10, 1), Some(path.clone())).len(), 0);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(Store::new(&cfg(10, 1), Some(path.clone())).len(), 1);
+    }
+
+    #[test]
+    fn edited_state_files_stay_bounded() {
+        let dir = Dir::new();
+        let path = dir.0.join(STATE_FILE);
+        let now = now_s();
+        let huge = "h".repeat(100_000);
+        let v2 = serde_json::json!({"version": 2,
+            "texts": [{"role": "user", "text": huge}],
+            "entries": [{"id": "resp_a", "owner": "key:a", "upstream": "up", "created": now,
+                         "history": [0, 0, 7, 0]}]});
+        write_atomic_with(&path, v2.to_string().as_bytes(), |f, d| f.write_all(d)).unwrap();
+        let s = Store::new(&cfg(10, 1), Some(path.clone()));
+        let Lookup::Owned(a) = s.lookup("resp_a", "key:a") else {
+            panic!()
+        };
+        // Out-of-range index skipped; each entry clipped.
+        assert_eq!(a.history.len(), 3);
+        assert!(json_len(&a.history[0].text) <= MAX_ENTRY_BYTES + ELISION.len());
+        // An unknown role makes the file corrupt (ignored as a whole).
+        let bad = serde_json::json!({"version": 2, "texts": [{"role": "root", "text": "x"}],
+            "entries": []});
+        write_atomic_with(&path, bad.to_string().as_bytes(), |f, d| f.write_all(d)).unwrap();
+        assert_eq!(Store::new(&cfg(10, 1), Some(path.clone())).len(), 0);
+    }
+
+    #[test]
+    fn segments_group_into_entries() {
+        let segs = [
+            (3, Role::User, "q"),
+            (4, Role::Assistant, "a"),
+            (3, Role::User, "ocr text"),
+            (5, Role::Tool, "result"),
+        ];
+        let e = entries_of(segs.into_iter());
+        assert_eq!(
+            e.iter()
+                .map(|e| (e.role, e.text.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (Role::User, "q\nocr text"),
+                (Role::Assistant, "a"),
+                (Role::Tool, "result")
+            ]
+        );
+    }
+
+    /// Memory and file size of a full store at the defaults (run with
+    /// `--ignored --nocapture`; prints the figures).
+    #[test]
+    #[ignore]
+    fn measure_full_store() {
+        fn rss_kib() -> u64 {
+            std::process::Command::new("ps")
+                .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0)
+        }
+        let max = ResponsesApiConfig::default().max_stored_responses;
+        let report = |name: &str, s: &Store, path: &Path, before: u64| {
+            let after = rss_kib();
+            s.persist(true);
+            let file = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            let t = Instant::now();
+            let reloaded = Store::new(&cfg(max, 0), Some(path.to_path_buf()));
+            let load_ms = t.elapsed().as_millis();
+            println!(
+                "{name}: bindings {} of {max}, accounted history {:.1} MiB, RSS +{:.1} MiB, \
+                 state file {:.1} MiB, reload {load_ms} ms ({} bindings)",
+                s.len(),
+                s.history_bytes() as f64 / 1048576.0,
+                after.saturating_sub(before) as f64 / 1024.0,
+                file as f64 / 1048576.0,
+                reloaded.len(),
+            );
+        };
+        // A: every response its own full chain (64 KiB of unique text).
+        {
+            let dir = Dir::new();
+            let path = dir.0.join(STATE_FILE);
+            let before = rss_kib();
+            let s = Store::new(&cfg(max, 0), Some(path.clone()));
+            for n in 0..max {
+                let h: History = (0..40)
+                    .map(|k| Entry::new(Role::User, &format!("{n}/{k} {}", "w".repeat(1600))))
+                    .collect();
+                s.bind(&format!("resp_{n}"), with_history("key:a", "up", h));
+            }
+            report("A independent full chains", &s, &path, before);
+        }
+        // B: 500 conversations x 100 turns (1 KiB in, 1 KiB out per turn).
+        {
+            let dir = Dir::new();
+            let path = dir.0.join(STATE_FILE);
+            let before = rss_kib();
+            let s = Store::new(&cfg(max, 0), Some(path.clone()));
+            let mut heads: Vec<History> = vec![Vec::new(); 500];
+            for turn in 0..100 {
+                for (c, h) in heads.iter_mut().enumerate() {
+                    let mut next = h.clone();
+                    next.push(Entry::new(
+                        Role::User,
+                        &format!("{c}/{turn} {}", "q".repeat(1000)),
+                    ));
+                    next.push(Entry::new(
+                        Role::Assistant,
+                        &format!("{c}/{turn} {}", "a".repeat(1000)),
+                    ));
+                    let id = format!("resp_{c}_{turn}");
+                    s.bind(&id, with_history("key:a", "up", next));
+                    *h = match s.lookup(&id, "key:a") {
+                        Lookup::Owned(b) => b.history,
+                        Lookup::NotFound { .. } => Vec::new(),
+                    };
+                }
+            }
+            report("B 500 conversations x 100 turns", &s, &path, before);
+        }
+        // C: no history (version-1-like bindings).
+        {
+            let dir = Dir::new();
+            let path = dir.0.join(STATE_FILE);
+            let before = rss_kib();
+            let s = Store::new(&cfg(max, 0), Some(path.clone()));
+            for n in 0..max {
+                s.bind(&format!("resp_{n}"), b("key:a", "up"));
+            }
+            report("C bindings without history", &s, &path, before);
+        }
     }
 }

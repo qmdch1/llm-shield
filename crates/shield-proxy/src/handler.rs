@@ -3572,7 +3572,8 @@ async fn forward_responses_stored(
     };
     let up = &binding.upstream;
     let (method, upstream_path) = match &route {
-        Route::Cancel(_) | Route::Create => return Err(crate::responses_api::cancel_refused()),
+        Route::Create => return Err(ApiError::internal()),
+        Route::Cancel(_) => (Method::POST, format!("/v1/responses/{up}/cancel")),
         Route::Get(_) => {
             if query.is_some_and(|q| q.split('&').any(|p| p == "stream=true")) {
                 return Err(ApiError::bad_request(
@@ -3613,12 +3614,16 @@ async fn forward_responses_stored(
     ctx.shadow = state.shadow();
     ctx.model = binding.model.clone();
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        // Gone upstream (deleted, expired, or never stored).
-        store.remove(&id);
+        // Gone upstream (deleted, expired, or never stored). A cancel 404
+        // may only mean the server has no cancel route: kept.
+        if !matches!(route, Route::Cancel(_)) {
+            store.remove(&id);
+        }
         return Err(crate::responses_api::not_found(&id, false));
     }
     if !resp.status().is_success() {
-        return Err(upstream_error(state, &ctx, &cx.path, resp).await);
+        let e = upstream_error(state, &ctx, &cx.path, resp).await;
+        return Err(crate::responses_api::scrub_upstream_ids(e, up, &id));
     }
     if matches!(route, Route::Delete(_)) {
         store.remove(&id);
@@ -3634,7 +3639,7 @@ async fn forward_responses_stored(
     let v: Value = serde_json::from_slice(&body.bytes)
         .map_err(|_| ApiError::upstream(StatusCode::BAD_GATEWAY))?;
     let out = match route {
-        Route::Get(_) => {
+        Route::Get(_) | Route::Cancel(_) => {
             crate::responses_out::finish_retrieved(state, &ctx, &id, &binding, v).await?
         }
         _ => crate::responses_out::finish_input_items(state, &ctx, &v).await?,

@@ -27,6 +27,7 @@ mod resp_shape;
 mod response_fields;
 mod responses_api;
 mod responses_common;
+mod responses_history;
 mod responses_stream;
 mod risk;
 mod risk_fresh;

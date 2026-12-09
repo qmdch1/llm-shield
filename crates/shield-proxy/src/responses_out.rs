@@ -25,7 +25,12 @@
 //! `logprobs` and annotations are not passed on (DLP cannot judge them).
 //! When the inspection blocks any item, the whole output is replaced by one
 //! message with the blocked notice and the response is `incomplete`
-//! (`content_filter`).
+//! (`content_filter`). An upstream `cancelled` status (the answer to a
+//! cancellation, or a cancelled response retrieved later) stays
+//! `cancelled`, without an error.
+//!
+//! The output text of a created response, as the client gets it, joins the
+//! history of its binding ([`output_text`], `crate::responses_store`).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -369,6 +374,9 @@ pub(crate) struct View {
     call_ns: Vec<Option<String>>,
     pub upstream_id: Option<String>,
     pub terminal: Terminal,
+    /// The upstream status is `cancelled` (a cancelled background
+    /// response): shown as such, without an error.
+    cancelled: bool,
     created_at: Option<i64>,
     model: Option<String>,
     encrypted: BTreeMap<u64, String>,
@@ -474,6 +482,7 @@ impl View {
                 .filter(|id| valid_id(id))
                 .map(str::to_string),
             terminal,
+            cancelled: o.get("status").and_then(Value::as_str) == Some("cancelled"),
             created_at: o.get("created_at").and_then(Value::as_i64),
             model: token(o.get("model")).map(str::to_string),
             encrypted,
@@ -528,6 +537,8 @@ impl View {
         });
         let (status, incomplete) = if filtered {
             ("incomplete", Some("content_filter"))
+        } else if self.cancelled {
+            ("cancelled", None)
         } else {
             match &self.terminal {
                 Terminal::Completed => ("completed", None),
@@ -666,6 +677,63 @@ pub(crate) fn error_object(state: &AppState, ctx: &InspectCtx, t: &Terminal) -> 
     }
 }
 
+impl View {
+    /// The `error` of the rebuilt response (none for a cancelled one).
+    fn error(&self, state: &AppState, ctx: &InspectCtx) -> Value {
+        if self.cancelled {
+            Value::Null
+        } else {
+            error_object(state, ctx, &self.terminal)
+        }
+    }
+}
+
+/// The text of output items as the client got them, for the chain's
+/// history ([`crate::responses_store`]): message text and refusals,
+/// reasoning, function call names and arguments, and the strings of
+/// passed built-in tool items.
+pub(crate) fn output_text(items: &[Value]) -> String {
+    let mut out = String::new();
+    let mut push = |s: &str| {
+        if s.is_empty() {
+            return;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(s);
+    };
+    for item in items {
+        let Some(o) = item.as_object() else { continue };
+        match o.get("type").and_then(Value::as_str) {
+            Some("message") => {
+                let (text, refusal) = message_texts(o);
+                push(&text);
+                push(&refusal);
+            }
+            Some("reasoning") => {
+                let (summary, text) = reasoning_texts(o);
+                push(&summary);
+                push(&text);
+            }
+            Some("function_call") => {
+                push(o.get("name").and_then(Value::as_str).unwrap_or_default());
+                push(&call_args(o));
+            }
+            _ => {
+                let mut text = String::new();
+                for (k, v) in o {
+                    if !matches!(k.as_str(), "type" | "id" | "status") {
+                        values_text(v, &mut text);
+                    }
+                }
+                push(&text);
+            }
+        }
+    }
+    out
+}
+
 /// Output tokens estimated from a response object (~2 chars per token).
 pub(crate) fn estimate_output_tokens(v: &Value) -> u64 {
     let mut text = String::new();
@@ -693,14 +761,25 @@ pub(crate) async fn finish_created(
     let rcfg = &state.config().inbound.responses_api;
     let mut view = View::of(&v, rcfg).ok_or_else(malformed)?;
     drop(v);
-    if fwd.store {
-        if let Some(up) = &view.upstream_id {
-            state.inner.responses.bind(&fwd.shield_id, fwd.binding(up));
-        }
+    // Bound before the inspection (the client may go away meanwhile); the
+    // output joins the chain's history once it is what the client gets.
+    let store = &state.inner.responses;
+    let bound = view.upstream_id.clone().filter(|_| fwd.store);
+    if let Some(up) = &bound {
+        store.bind(&fwd.shield_id, fwd.binding(up));
     }
-    inspect_json_response(state, Endpoint::ChatCompletions, ctx, &mut view.chat)
+    let record = |text: &str| {
+        if let Some(up) = &bound {
+            store.set_output(&fwd.shield_id, up, text);
+        }
+    };
+    if inspect_json_response(state, Endpoint::ChatCompletions, ctx, &mut view.chat)
         .await
-        .map_err(|_| malformed())?;
+        .is_err()
+    {
+        record("");
+        return Err(malformed());
+    }
     view.gate_others(state, ctx).await;
     let shell = Shell {
         id: fwd.shield_id.clone(),
@@ -708,8 +787,14 @@ pub(crate) async fn finish_created(
         model: ctx.model.clone(),
         echo: fwd.echo.clone(),
     };
-    let error = error_object(state, ctx, &view.terminal);
-    Ok(view.rebuild(&shell, error))
+    let error = view.error(state, ctx);
+    let out = view.rebuild(&shell, error);
+    record(&output_text(
+        out.get("output")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice),
+    ));
+    Ok(out)
 }
 
 fn malformed() -> ApiError {
@@ -821,7 +906,8 @@ fn retrieval_echo(v: &Value, b: &Binding) -> Map<String, Value> {
     e
 }
 
-/// A retrieved stored response: inspected like a created one.
+/// A retrieved stored response (also the answer to a cancellation):
+/// inspected like a created one.
 pub(crate) async fn finish_retrieved(
     state: &AppState,
     ctx: &InspectCtx,
@@ -846,7 +932,7 @@ pub(crate) async fn finish_retrieved(
         model: ctx.model.clone(),
         echo,
     };
-    let error = error_object(state, &ctx, &view.terminal);
+    let error = view.error(state, &ctx);
     Ok(view.rebuild(&shell, error))
 }
 
@@ -1112,6 +1198,34 @@ mod tests {
         assert_eq!(items[3]["call_id"], "call_2");
         assert_eq!(out["usage"]["total_tokens"], 7);
         assert_eq!(out["status"], "completed");
+    }
+
+    #[test]
+    fn output_text_and_cancelled_status() {
+        let items = vec![
+            json!({"type":"reasoning","id":"rs","summary":[{"type":"summary_text","text":"S"}],
+                   "content":[{"type":"reasoning_text","text":"R"}]}),
+            json!({"type":"message","id":"m","role":"assistant","content":[
+                {"type":"output_text","text":"T"},{"type":"refusal","refusal":"NO"}]}),
+            json!({"type":"function_call","id":"f","call_id":"c","name":"lookup","arguments":"{\"q\":1}"}),
+            json!({"type":"web_search_call","id":"ws","status":"completed","action":{"query":"Q"}}),
+        ];
+        assert_eq!(output_text(&items), "S\nR\nT\nNO\nlookup\n{\"q\":1}\nQ");
+        assert_eq!(output_text(&[]), "");
+        let v = json!({"id":"resp_up","status":"cancelled","output":[
+            {"type":"message","id":"m","role":"assistant","content":[{"type":"output_text","text":"part"}]}]});
+        let view = View::of(&v, &ResponsesApiConfig::default()).unwrap();
+        assert!(view.cancelled);
+        let shell = Shell {
+            id: "resp_abc".into(),
+            created_at: 1,
+            model: None,
+            echo: Map::new(),
+        };
+        let out = view.rebuild(&shell, Value::Null);
+        assert_eq!(out["status"], "cancelled");
+        assert_eq!(out["error"], Value::Null);
+        assert_eq!(out["output"][0]["status"], "incomplete");
     }
 
     #[test]
