@@ -645,10 +645,33 @@ fn values_text(v: &Value, out: &mut String) {
     }
 }
 
-/// An item passes when all its strings pass the response DLP unchanged.
+/// Every object key and string value under `v` (the item is passed on as
+/// is, so its keys reach the client too).
+fn keys_and_values_text(v: &Value, out: &mut String) {
+    fn line(out: &mut String, s: &str) {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(s);
+    }
+    match v {
+        Value::String(s) => line(out, s),
+        Value::Array(a) => a.iter().for_each(|x| keys_and_values_text(x, out)),
+        Value::Object(o) => {
+            for (k, x) in o {
+                line(out, k);
+                keys_and_values_text(x, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// An item passes when all its strings, object keys included, pass the
+/// response DLP unchanged.
 pub(crate) fn item_passes(state: &AppState, ctx: &InspectCtx, item: &Value) -> bool {
     let mut text = String::new();
-    values_text(item, &mut text);
+    keys_and_values_text(item, &mut text);
     passes_response_dlp(state, ctx, &text)
 }
 
