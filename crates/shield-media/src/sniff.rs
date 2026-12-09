@@ -269,6 +269,32 @@ pub fn identify_other(b: &[u8]) -> Option<&'static str> {
     {
         return Some("image/x-portable-anymap");
     }
+    // Other refused formats, named so the 415 says what was sent.
+    const NAMED: &[(&[u8], &str)] = &[
+        (b"wOFF", "font/woff"),
+        (b"wOF2", "font/woff2"),
+        (b"OTTO", "font/otf"),
+        (b"MThd", "audio/midi"),
+        (b"#!AMR", "audio/amr"),
+        (b"\x1a\x45\xdf\xa3", "video/x-matroska"),
+        (b"FLV\x01", "video/x-flv"),
+        (b"\x04\x22\x4d\x18", "application/x-lz4"),
+        (b"\x28\xb5\x2f\xfd", "application/zstd"),
+        (b"\xfd7zXZ\0", "application/x-xz"),
+        (b"7z\xbc\xaf\x27\x1c", "application/x-7z-compressed"),
+        (b"Rar!\x1a\x07", "application/vnd.rar"),
+        (b"\x7fELF", "application/x-elf"),
+    ];
+    if let Some((_, name)) = NAMED.iter().find(|(m, _)| starts(m)) {
+        return Some(name);
+    }
+    if head.len() >= 4 && head.starts_with(b"BZh") && (b'1'..=b'9').contains(&head[3]) {
+        return Some("application/x-bzip2");
+    }
+    // MPEG transport stream: a sync byte every 188 bytes.
+    if head.len() > 376 && head[0] == 0x47 && head[188] == 0x47 && head[376] == 0x47 {
+        return Some("video/mp2t");
+    }
     // Text-based formats: skip a UTF-8 BOM and leading whitespace.
     let t = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(head);
     let t = &t[t
@@ -449,6 +475,26 @@ mod tests {
         );
         assert_eq!(identify_other(b"\xff\xf1\x50\x80"), Some("audio/aac"));
         assert_eq!(identify_other(b"\xff\xfb\x90\x64"), Some("audio/mpeg"));
+        for (bytes, name) in [
+            (&b"wOF2\0\x01\0\0"[..], "font/woff2"),
+            (b"MThd\0\0\0\x06", "audio/midi"),
+            (b"#!AMR\n", "audio/amr"),
+            (b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81", "video/x-matroska"),
+            (b"FLV\x01\x05\0\0\0", "video/x-flv"),
+            (b"\x04\x22\x4d\x18\x64\x40", "application/x-lz4"),
+            (b"7z\xbc\xaf\x27\x1c\0\x04", "application/x-7z-compressed"),
+            (b"Rar!\x1a\x07\x01\0", "application/vnd.rar"),
+            (b"BZh91AY&SY", "application/x-bzip2"),
+            (b"\x7fELF\x02\x01\x01\0", "application/x-elf"),
+        ] {
+            assert_eq!(identify_other(bytes), Some(name), "{name}");
+        }
+        let mut ts = vec![0u8; 400];
+        ts[0] = 0x47;
+        ts[188] = 0x47;
+        ts[376] = 0x47;
+        assert_eq!(identify_other(&ts), Some("video/mp2t"));
+        assert_eq!(identify_other(b"BZh?"), None);
         assert_eq!(identify_other(b"\x01\0\0\0\x6c\0\0\0"), None);
         assert_eq!(identify_other(b"MM\0*\0\0\0\x08"), Some("image/tiff"));
         assert_eq!(
