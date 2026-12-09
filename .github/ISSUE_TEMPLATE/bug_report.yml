@@ -1,0 +1,61 @@
+name: Bug report
+description: Something does not work as documented (install, configuration, reload, alerts, history, admin commands, ...).
+title: "Bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security problems do not go here.** Detection bypasses, leaks, authentication bypasses and crashes or hangs caused by request input are reported privately through the Security tab ([SECURITY.md](https://github.com/qmdch1/llm-shield/blob/main/SECURITY.md)).
+        A legitimate request that was blocked has its own form (False positive).
+  - type: input
+    id: version
+    attributes:
+      label: Shield version
+      description: Output of `shield --version`, or the commit.
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How Shield runs
+      options:
+        - Release binary (install.sh)
+        - Docker image
+        - Built from source
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: OS and upstream LLM server
+      placeholder: Ubuntu 24.04, Ollama 0.x / vLLM 0.x / llama.cpp / ...
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Commands, requests or configuration changes, in order.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and command output
+      description: For example `shield doctor`, `shield --check`, `shield status` or the log lines around the problem. Remove secrets, tokens, client addresses and prompt content.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: This is not a security vulnerability (those go to the Security tab).
+          required: true
+        - label: I removed secrets, tokens, personal data and confidential text.
+          required: true

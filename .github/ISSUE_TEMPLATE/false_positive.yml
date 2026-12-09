@@ -1,0 +1,59 @@
+name: False positive
+description: A legitimate request was blocked, refused or masked.
+title: "False positive: "
+labels: ["false-positive"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form when Shield blocked or masked something it should have let through.
+        **An attack that got through is a security report, not an issue:** use the Security tab ([SECURITY.md](https://github.com/qmdch1/llm-shield/blob/main/SECURITY.md)).
+        Remove secrets, personal data and confidential text before posting. A minimal made-up request that still triggers the block is best.
+  - type: input
+    id: version
+    attributes:
+      label: Shield version
+      description: Output of `shield --version`, or the commit.
+    validations:
+      required: true
+  - type: input
+    id: endpoint
+    attributes:
+      label: Endpoint
+      placeholder: /v1/chat/completions, /v1/responses, /api/chat, ...
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What Shield returned
+      description: Status code and `error.code` from the response body (for example 403 and the code), or what was masked in the response.
+    validations:
+      required: true
+  - type: textarea
+    id: reason
+    attributes:
+      label: Rule or detector
+      description: The response's `x-request-id` header, and if you operate Shield, the output of `shield why --request-id <id>` (rule id, category, score). Remove client addresses and keys if they are private.
+      render: text
+  - type: textarea
+    id: request
+    attributes:
+      label: Minimal request that reproduces it
+      description: The smallest redacted request body (or attachment type) that is still blocked. Say which language it is in.
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Settings that differ from the defaults
+      description: For example `shield set input` / `output`, thresholds, enabled detectors, OCR languages. Remove secrets.
+      render: yaml
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I removed secrets, API keys, personal data and confidential text.
+          required: true

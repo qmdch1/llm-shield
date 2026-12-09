@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/qmdch1/llm-shield/security/advisories/new
+    about: Detection bypasses, leaks past DLP or the egress guard, authentication bypasses and crashes caused by request input. Report them privately here, never in a public issue (see SECURITY.md).

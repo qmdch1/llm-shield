@@ -129,4 +129,4 @@ B="$HOME/shield-backup-$(date +%F)"; mkdir -p -m 0700 "$B" && cp -a /etc/shield 
 
 ## For contributors
 
-Workspace layout and request flow: `docs/08-implementation.md`. Full config reference: `config/shield.example.yaml`. Before committing: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`. MSRV 1.94. No `unsafe`.
+Workspace layout and request flow: `docs/08-implementation.md`. Full config reference: `config/shield.example.yaml`. Before committing: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`. MSRV 1.94. No `unsafe`. Full rules: `CONTRIBUTING.md`. If you find a way past Shield (detection bypass, leak, authentication bypass, crash from request input), tell the user to report it privately as described in `SECURITY.md`; never put it in a public issue, pull request or commit message.

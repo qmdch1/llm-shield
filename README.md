@@ -165,6 +165,14 @@ cargo run --release -p shield-bench --features mimalloc -- --scenario stream --c
 | Next | ONNX classifier |
 | Later | Video inspection, indirect-injection inspection, full DNS guard, admin UI, multi-tenant policies |
 
+## Security
+
+Found a way past Shield (a detection bypass, a leak, an authentication bypass, a crash from request input)? Report it privately through [GitHub's private vulnerability reporting](https://github.com/qmdch1/llm-shield/security/advisories/new), never in a public issue. Scope and process: [SECURITY.md](SECURITY.md).
+
+## Contributing
+
+Bug reports, false positives and pull requests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## License
 
 [Apache License 2.0](LICENSE)

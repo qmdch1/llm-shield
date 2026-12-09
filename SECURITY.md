@@ -1,0 +1,70 @@
+# Security Policy
+
+Shield sits between clients and an LLM and is trusted to stop attacks and leaks. A way around it is a vulnerability for every deployment, so please report it privately.
+
+## Reporting a vulnerability
+
+Report it through GitHub's private vulnerability reporting:
+
+**[Report a vulnerability](https://github.com/qmdch1/llm-shield/security/advisories/new)** (repository **Security** tab → **Report a vulnerability**)
+
+Only the maintainers and you can see the report. Do **not** open a public issue, pull request or discussion for anything in the scope below, and do not post a working bypass anywhere public before the advisory is published.
+
+Please include:
+
+- the Shield version (`shield --version`) or commit, and how it runs (binary, Docker, source);
+- the relevant configuration, with secrets removed (say which settings differ from the defaults);
+- steps or a minimal request that reproduces it, and what Shield did versus what it should have done;
+- the impact as you see it.
+
+Use synthetic data. Never send real secrets, personal data or confidential prompts, yours or anyone else's.
+
+## Scope
+
+Report privately (security vulnerabilities):
+
+- **Detection bypass**: input that gets an attack Shield claims to block (prompt injection, jailbreak, protocol attack, special tokens, hidden text in images, audio or documents) through to the model with the default configuration or a documented one. This includes encoding, normalisation, chunking and streaming tricks. A bypass that works on default settings works on every such deployment, so it is in scope even if it is "just a prompt".
+- **Data leaving past the guards**: secrets, personal data, canaries or the system prompt getting past response DLP, the egress guard or request-context binding.
+- **Authentication and authorisation**: getting past client authentication (API keys, mTLS, JWT), the admin API (tokens, `allowed_hosts`) or the egress allowlist.
+- **Auto-block**: escaping an active block, or getting someone else blocked (for example by spoofing `X-Forwarded-For` or the signed user header with `trusted_proxies` and `signed_user_header` configured as documented).
+- **Crashes and resource exhaustion from request input**: a request, or a small number of them, that crashes or hangs Shield, or uses memory or CPU well beyond the configured limits (parser bugs, decompression bombs, media files).
+- **Integrity and confidentiality of stored data**: changing the history database without the hash chain noticing, reading the sealed Responses API state without its key, or reading secrets Shield holds.
+- **Supply chain**: getting an unverified model file, release binary or install script accepted (Shield checks SHA-256 hashes and build-provenance attestations).
+
+If you are not sure whether something is in scope, report it privately anyway.
+
+Not vulnerabilities (a public [issue](https://github.com/qmdch1/llm-shield/issues/new/choose) is fine):
+
+- **False positives**: a legitimate request blocked or masked. Remove confidential content before posting.
+- **Documented limits**: residual risks listed in [docs/05, section T](docs/05-defense-techniques.md#t-2026-12-additions-round-6-media-inspection-implemented) ("Residual risks") and the formats Shield refuses (README). A new way to exploit a documented limit more broadly than described is still worth a private report.
+- **Configurations the docs warn against**: shadow mode, `input off`, an LLM server that clients can reach without going through Shield ([Bypass Prevention](docs/INSTALL.md#4-bypass-prevention-important)), client authentication left off on a network you do not control.
+- **Attacks that need control of the host already**: root or the Shield user on its machine, write access to the configuration, the models directory or the data directory, or an admin token.
+- What the upstream model says on its own, where Shield makes no claim to filter it.
+- Plain volume (flooding) that stays within the configured rate limits and connection caps.
+- Advisories in dependencies that Shield does not reach. If Shield does reach one, report it here as well as upstream.
+
+## What happens next
+
+These are best-effort targets, not guarantees:
+
+- acknowledgement within 7 days, and a first assessment within 14 days;
+- a fix as soon as practical, normally within 90 days, released on `main` and in a new release;
+- a published [GitHub Security Advisory](https://github.com/qmdch1/llm-shield/security/advisories), with a CVE requested when the impact calls for one, crediting you unless you prefer otherwise.
+
+Please keep the details private until the advisory is published or 90 days have passed, whichever comes first, unless we agree on another date together.
+
+## Supported versions
+
+| Version | Security fixes |
+|---|---|
+| Latest release | Yes |
+| `main` | Yes |
+| Older releases | No: upgrade to the latest release ([Upgrading](docs/INSTALL.md#6-upgrading)) |
+
+## Good-faith research
+
+Testing your own deployment of Shield is welcome. Do not test against systems you do not own or have permission to test, and do not access, change or keep other people's data. Research done in good faith under this policy will not be treated as hostile.
+
+## Verifying what you run
+
+Release archives come with SHA-256 checksums, and both the archives and the Docker image (`ghcr.io/qmdch1/llm-shield`) carry build-provenance attestations; `install.sh` verifies the checksum, and the attestation too when `gh` is installed (see [docs/INSTALL.md](docs/INSTALL.md)). Media inspection models are downloaded from pinned URLs and verified by SHA-256 (`shield models verify`).

@@ -18,6 +18,8 @@
 - [docs/05-defense-techniques.md](https://github.com/qmdch1/llm-shield/blob/main/docs/05-defense-techniques.md): defense techniques; section S lists the Ollama native API, Responses API, media input, special-token neutralization and kernel drop changes; section T describes media inspection (OCR, re-encoding, speech-to-text, document hidden-text signals, residual risks); section U covers the round 8 formats, cross-turn inspection, reload, opt-in OCR scripts and multilingual rules
 - [docs/06-auto-block.md](https://github.com/qmdch1/llm-shield/blob/main/docs/06-auto-block.md): automatic blocking (what counts as a strike, shared IPs, release and forgive, and the `shield blocks` / `why` / `unblock` / `block` / `events` admin commands for unblocking a false positive or pentest client)
 - [docs/08-implementation.md](https://github.com/qmdch1/llm-shield/blob/main/docs/08-implementation.md): crates and request processing order
+- [SECURITY.md](https://github.com/qmdch1/llm-shield/blob/main/SECURITY.md): how to report a vulnerability privately (GitHub private vulnerability reporting), what is in scope, response targets
+- [CONTRIBUTING.md](https://github.com/qmdch1/llm-shield/blob/main/CONTRIBUTING.md): build and test commands, dependency and fail-closed rules for changes
 
 ## Optional
 
