@@ -264,6 +264,10 @@ pub const DEFAULT_IP_STRIKE_THRESHOLD: u32 = 10;
 /// Most targets whose block history is looked up one by one on restore.
 const MAX_RESTORE_LOOKUPS: usize = 256;
 
+/// Fewest strike timestamps kept per principal (see
+/// `Policy::strike_queue_cap`).
+const MIN_STRIKE_QUEUE: usize = 64;
+
 /// Called with the canonical principal after a release / forgive.
 pub type ReleaseHook = Arc<dyn Fn(&Principal) + Send + Sync>;
 
@@ -559,6 +563,20 @@ impl Policy {
             .saturating_sub(1)
             .min(self.escalation.len() - 1);
         self.escalation[idx]
+    }
+
+    /// Most strike timestamps kept per principal: one more than the
+    /// highest threshold (so every threshold is reached with an exact
+    /// count, and `alert_only`'s once-at-the-threshold warning stays
+    /// once), at least [`MIN_STRIKE_QUEUE`]. Older strikes beyond it only
+    /// cost memory: instant triggers skip de-duplication, and a principal
+    /// that is already blocked keeps producing them at its request rate.
+    fn strike_queue_cap(&self) -> usize {
+        let highest = self.strike_threshold.max(self.ip_strike_threshold);
+        usize::try_from(highest)
+            .unwrap_or(usize::MAX)
+            .saturating_add(1)
+            .max(MIN_STRIKE_QUEUE)
     }
 
     fn is_instant(&self, f: &Finding) -> bool {
@@ -1765,7 +1783,13 @@ impl BlockList for AutoBlock {
         let q = st.strikes.entry(key.clone()).or_default();
         prune(q, since);
         q.push_back(now);
-        let strikes = q.len() as u32;
+        // Bounded per principal (instant triggers skip de-duplication and a
+        // blocked principal keeps producing them); never below a threshold.
+        let cap = p.strike_queue_cap();
+        while q.len() > cap {
+            q.pop_front();
+        }
+        let strikes = u32::try_from(q.len()).unwrap_or(u32::MAX);
         cap_queue_map(&mut st.strikes, self.max_tracked, since);
         if !instant && strikes < threshold {
             if ip_only
@@ -1915,5 +1939,72 @@ mod tests {
         assert!(m.len() <= 50);
         assert!(m.contains_key(&99));
         assert!(!m.contains_key(&0));
+    }
+
+    fn probe(source: Source) -> Violation {
+        Violation {
+            request_id: None,
+            source,
+            stage: Stage::Transport,
+            findings: vec![Finding::deterministic(
+                "t",
+                "admin_endpoint_probe",
+                Category::AdminEndpointProbe,
+            )
+            .with_stage(Stage::Transport)],
+            enforced: true,
+        }
+    }
+
+    fn strike_len(ab: &AutoBlock, key: &Key) -> usize {
+        ab.lock().strikes.get(key).map_or(0, VecDeque::len)
+    }
+
+    /// Instant triggers skip strike de-duplication, and a principal that is
+    /// already blocked keeps producing them: the proxy records an
+    /// admin-path probe before authentication, and a probe that carries any
+    /// `Authorization` header passes the pre-auth IP block check. Every one
+    /// used to append a timestamp kept for the whole `window` (24 h), so one
+    /// client grew its queue at its request rate (the map cap only bounds
+    /// the number of principals, not each queue).
+    #[tokio::test]
+    async fn strike_queue_is_bounded_while_blocked() {
+        let cfg: AutoBlockConfig =
+            serde_yaml::from_str("instant_triggers: [admin_endpoint_probe]\nwindow: 24h\n")
+                .unwrap();
+        let ab = AutoBlock::new(&cfg, None);
+        let ip: IpAddr = "203.0.113.9".parse().unwrap();
+        let v = probe(Source::from_peer(ip));
+        assert!(
+            ab.record_violation(&v).await.is_some(),
+            "first probe blocks"
+        );
+        for _ in 0..10_000 {
+            assert!(ab.record_violation(&v).await.is_none());
+        }
+        let len = strike_len(&ab, &Key::Anon(ip));
+        assert!(len <= MIN_STRIKE_QUEUE, "{len} strike timestamps kept");
+        // Still blocked; the hits are counted on the block.
+        assert!(ab.is_blocked(&Source::from_peer(ip)).await.is_some());
+        assert_eq!(ab.active_entries()[0].suppressed_hits, 10_000);
+    }
+
+    /// The bound never undercuts a threshold: a principal still reaches
+    /// `ip_strike_threshold` / `strike_threshold` (here above the floor).
+    #[tokio::test]
+    async fn strike_queue_bound_keeps_thresholds_reachable() {
+        let cfg: AutoBlockConfig = serde_yaml::from_str(
+            "window: 24h\nstrike_dedup_window: 0s\nip_strike_threshold: 200\n",
+        )
+        .unwrap();
+        let ab = AutoBlock::new(&cfg, None);
+        let ip: IpAddr = "203.0.113.10".parse().unwrap();
+        let v = probe(Source::from_peer(ip));
+        for i in 1..200 {
+            assert!(ab.record_violation(&v).await.is_none(), "blocked at {i}");
+        }
+        assert_eq!(strike_len(&ab, &Key::Anon(ip)), 199);
+        let b = ab.record_violation(&v).await.expect("200th strike blocks");
+        assert_eq!(b.strike_count, 200);
     }
 }

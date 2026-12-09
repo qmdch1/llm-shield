@@ -1,6 +1,7 @@
 mod agent_defaults;
 mod auth_off_limits;
 mod cache_isolation;
+mod client_identity;
 mod common;
 mod config_write_guard;
 mod detect_budget;
