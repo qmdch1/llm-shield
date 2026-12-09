@@ -41,6 +41,9 @@ ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
+# Other users' processes are invisible in /proc; IPC objects are removed at stop.
+ProtectProc=invisible
+RemoveIPC=yes
 RestrictSUIDSGID=yes
 RestrictRealtime=yes
 RestrictNamespaces=yes

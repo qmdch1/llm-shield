@@ -123,21 +123,34 @@ jobs:
       - name: Install musl tools
         if: matrix.musl
         run: sudo apt-get update && sudo apt-get install -y musl-tools
+      # cargo-auditable embeds the dependency list (crate names and versions, a few KB)
+      # in the binary, so `cargo audit bin`, Trivy or Syft can check a deployed binary
+      # against RustSec without its source.
+      - name: Install cargo-auditable
+        run: cargo install cargo-auditable --locked --version 0.7.8
       - name: Build
-        run: cargo build --release --locked -p shield --target ${{ matrix.target }}
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo auditable build --release --locked -p shield --target "$TARGET"
       - name: Smoke test
         if: ${{ !matrix.cross }}
-        run: ./target/${{ matrix.target }}/release/shield --version
+        env:
+          TARGET: ${{ matrix.target }}
+        run: ./target/"$TARGET"/release/shield --version
       - name: Check cross-compiled binary
         if: matrix.cross
-        run: file ./target/${{ matrix.target }}/release/shield | grep -q x86_64
+        env:
+          TARGET: ${{ matrix.target }}
+        run: file ./target/"$TARGET"/release/shield | grep -q x86_64
       - name: Package
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          name="shield-${{ matrix.target }}"
+          name="shield-$TARGET"
           mkdir -p "dist/$name"
-          cp "target/${{ matrix.target }}/release/shield" LICENSE NOTICE "dist/$name/"
+          cp "target/$TARGET/release/shield" LICENSE NOTICE "dist/$name/"
           tar -czf "dist/$name.tar.gz" -C "dist/$name" .
           cd dist
           if command -v sha256sum >/dev/null; then
@@ -158,9 +171,9 @@ jobs:
     if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: write       # create the release and upload its assets
       id-token: write       # sigstore signing for the attestation
-      attestations: write
+      attestations: write   # store the build-provenance attestation
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -193,9 +206,9 @@ jobs:
     if: needs.prepare.outputs.publish == 'true'
     permissions:
       contents: read
-      packages: write
-      id-token: write
-      attestations: write
+      packages: write       # push the image to ghcr.io
+      id-token: write       # sigstore signing for the attestation
+      attestations: write   # store the image provenance attestation
     steps:
       # Two platforms, each with a release build and the default media inspection models
       # (~1.0 GB downloaded in the builder and copied into the image): free the runner's

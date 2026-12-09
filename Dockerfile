@@ -16,9 +16,13 @@ COPY --from=empty /empty/ /
 FROM rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS builder
 WORKDIR /src
 COPY . .
+# cargo-auditable embeds the dependency list in the binary: the image SBOM (BuildKit) and
+# scanners (`cargo audit bin`, Trivy, Syft) then see the Rust crates inside it.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    cargo install cargo-auditable --locked --version 0.7.8
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p shield \
+    cargo auditable build --release --locked -p shield \
     && install -D target/release/shield /out/shield
 # Media inspection models: every image, audio clip and file is inspected inside Shield, and
 # the kinds whose models are missing are refused. The binary fetches exactly the set the

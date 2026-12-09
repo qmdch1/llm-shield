@@ -67,4 +67,4 @@ Testing your own deployment of Shield is welcome. Do not test against systems yo
 
 ## Verifying what you run
 
-Release archives come with SHA-256 checksums, and both the archives and the Docker image (`ghcr.io/qmdch1/llm-shield`) carry build-provenance attestations; `install.sh` verifies the checksum, and the attestation too when `gh` is installed (see [docs/INSTALL.md](docs/INSTALL.md)). Media inspection models are downloaded from pinned URLs and verified by SHA-256 (`shield models verify`).
+Release archives come with SHA-256 checksums, and both the archives and the Docker image (`ghcr.io/qmdch1/llm-shield`) carry build-provenance attestations; `install.sh` verifies the checksum, and the attestation too when `gh` is installed (see [docs/INSTALL.md](docs/INSTALL.md)). Media inspection models are downloaded from pinned URLs and verified by SHA-256 (`shield models verify`). Releases after v0.1.0 embed their dependency list in the binary (cargo-auditable), so `cargo audit bin "$(command -v shield)"`, Trivy or Syft can check an installed binary or the image for vulnerable crates.
