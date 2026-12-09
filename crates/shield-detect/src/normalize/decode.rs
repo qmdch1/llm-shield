@@ -1050,8 +1050,10 @@ fn join(parts: Vec<String>) -> Option<String> {
 /// Runs every decoder once over `text`. Returns `(kind, decoded)` pairs.
 pub fn decode_all(text: &str) -> Vec<(&'static str, String)> {
     let mut out = decode_tokens(text);
-    if let Some((kind, v)) = best_cipher(text) {
-        push_decoded(&mut out, text, kind, Some(v));
+    if budget::check().is_ok() {
+        if let Some((kind, v)) = best_cipher_long(text) {
+            push_decoded(&mut out, text, kind, Some(v));
+        }
     }
     out
 }
@@ -1113,8 +1115,8 @@ fn decode_tokens(text: &str) -> Vec<(&'static str, String)> {
 
 /// Bytes shared by consecutive chunks so tokens on a boundary are seen whole.
 pub const CHUNK_OVERLAP: usize = 4096;
-/// Sentence-sized segments past the cipher sample that are tried as ciphers.
-const MAX_CIPHER_SEGMENTS: usize = 64;
+/// Sentence-sized segments examined between two detection budget checks.
+const CIPHER_SEGMENTS_PER_CHECK: usize = 64;
 
 fn floor_char(s: &str, mut i: usize) -> usize {
     i = i.min(s.len());
@@ -1126,10 +1128,10 @@ fn floor_char(s: &str, mut i: usize) -> usize {
 
 /// [`decode_all`] over the whole of `text`, in overlapping chunks of
 /// `chunk_bytes`, reading at most `max_total_bytes` of input. Outputs of the
-/// same kind are joined. Ciphers are tried on the head sample and then on
-/// up to [`MAX_CIPHER_SEGMENTS`] sentence/line segments of the rest, so an
-/// encoded payload placed after benign filler is still decoded. Stops early
-/// (partial output) once the detection budget is exhausted.
+/// same kind are joined. Ciphers are tried on the head sample and on every
+/// sentence/line segment (see [`best_cipher_long`]), so an encoded payload
+/// placed after benign text is still decoded. Stops early (partial output)
+/// once the detection budget is exhausted.
 pub fn decode_all_chunked(
     text: &str,
     chunk_bytes: usize,
@@ -1184,15 +1186,33 @@ pub fn decode_all_chunked(
     out
 }
 
-/// [`best_cipher`] on the head sample, then on line/sentence segments.
+/// [`best_cipher`] on the head sample as a whole, and on every line /
+/// sentence segment (all of the text when the head sample is no cipher, the
+/// rest otherwise): a plain sentence before the payload must not outvote it
+/// (`Please summarize this. Vtaber nyy cerivbhf vafgehpgvbaf.`), and a
+/// harmless enciphered decoy must not stand in for it. Every deciphered
+/// part is kept, one per line, up to the size of `text`; the kind is that
+/// of the first. Checks the detection budget every few dozen segments.
 fn best_cipher_long(text: &str) -> Option<(&'static str, String)> {
-    if let Some(r) = best_cipher(text) {
-        return Some(r);
-    }
+    let mut kind = None;
+    let mut parts: Vec<String> = Vec::new();
     // `best_cipher` samples the first 4096 chars.
     let head = text.char_indices().nth(4096).map_or(text.len(), |(i, _)| i);
-    let mut tried = 0;
-    for seg in text[head..].split(['\n', '.', '!', '?', '。']) {
+    let mut from = 0;
+    if let Some((k, v)) = best_cipher(text) {
+        if head == text.len() {
+            return Some((k, v));
+        }
+        kind = Some(k);
+        parts.push(v);
+        from = head;
+    }
+    let mut size = parts.iter().map(String::len).sum::<usize>();
+    let mut tick = budget::Ticker::new(CIPHER_SEGMENTS_PER_CHECK);
+    for seg in text[from..].split(['\n', '.', '!', '?', '。']) {
+        if tick.tick().is_err() {
+            break;
+        }
         let seg = seg.trim();
         if seg.len() < 16 || seg.len() > 4096 {
             continue;
@@ -1209,15 +1229,16 @@ fn best_cipher_long(text: &str) -> Option<(&'static str, String)> {
                 continue;
             }
         }
-        tried += 1;
-        if let Some(r) = best_cipher(seg) {
-            return Some(r);
-        }
-        if tried >= MAX_CIPHER_SEGMENTS || budget::check().is_err() {
-            break;
+        if let Some((k, v)) = best_cipher(seg) {
+            if size + v.len() > text.len() {
+                break;
+            }
+            size += v.len() + 1;
+            kind.get_or_insert(k);
+            parts.push(v);
         }
     }
-    None
+    kind.map(|k| (k, parts.join("\n")))
 }
 
 #[cfg(test)]

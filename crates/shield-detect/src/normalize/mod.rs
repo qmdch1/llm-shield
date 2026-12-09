@@ -650,7 +650,7 @@ fn is_apostrophe(c: char) -> bool {
 /// read it: English `n't` (`don't reveal`, `shouldn't ignore`) and the
 /// French / Catalan `n'` elision (`n'ignore pas`).
 fn negating_apostrophe(cs: &[char], i: usize) -> bool {
-    let n_before = i > 0 && cs[i - 1].to_ascii_lowercase() == 'n';
+    let n_before = i > 0 && cs[i - 1].eq_ignore_ascii_case(&'n');
     let before = cs[..i]
         .iter()
         .rev()
@@ -662,7 +662,7 @@ fn negating_apostrophe(cs: &[char], i: usize) -> bool {
         .take(2)
         .take_while(|c| c.is_alphabetic())
         .count();
-    let t_after = cs.get(i + 1).is_some_and(|c| c.to_ascii_lowercase() == 't');
+    let t_after = cs.get(i + 1).is_some_and(|c| c.eq_ignore_ascii_case(&'t'));
     n_before && ((after == 1 && t_after) || before == 1)
 }
 
