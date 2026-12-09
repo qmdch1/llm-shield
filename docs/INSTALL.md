@@ -292,7 +292,7 @@ Most changes loosen over-strict defaults that blocked normal coding-agent and ch
 | With `auth.required: false`, anonymous traffic is limited by `per_ip_authenticated_rpm` and `max_inflight_per_client_authenticated`; failed credentials still meet the strict `per_ip_rpm` / `max_inflight_per_client` | Raise or lower those two keys for an open deployment |
 | `response_dlp.redact_in_code` default is `high_confidence` (see the table below); static badge hosts (shields.io, codecov, ...) are no longer flagged by `markdown_exfil` | |
 | New: `upstream.flavor` (`openai` default), `inbound.ollama.*`, `inbound.responses_api.*`; Responses API state in `responses-state.json` next to the history DB | |
-| Upstream `gzip` / `deflate` responses are decoded (one layer, bounded by `max_response_mb` and a ratio limit on streams) (as are `br`, `zstd`: brotli windows up to 16 MiB, zstd up to 8 MiB, no dictionaries; a long zstd SSE generation arrives in bursts per frame and can hit `idle_timeout_s`); stacked codings give 502 `upstream_encoding` | |
+| Upstream `gzip` / `deflate` responses are decoded (one layer, bounded by `max_response_mb` and a ratio limit on streams) (as are `br`, `zstd`: brotli windows up to 16 MiB, zstd up to 8 MiB, no dictionaries; a zstd SSE generation arrives in bursts, up to a window at a time, but each decoded block resets `idle_timeout_s`); stacked codings give 502 `upstream_encoding` | |
 
 **Media inspection (round 6)**
 
