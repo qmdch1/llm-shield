@@ -1,0 +1,521 @@
+//! `GET /admin/metrics` in the Prometheus text exposition format 0.0.4.
+//!
+//! Hand-written from the same JSON document the endpoint returns by
+//! default, so both formats always carry the same numbers. Every metric
+//! has a `# HELP` and a `# TYPE` line, a `shield_` name with its unit
+//! (`_total` for counters, `_seconds`, `_timestamp_seconds`), and a fixed
+//! label set; label values are escaped as the format requires (`\\`,
+//! `\"`, `\n`).
+//!
+//! Format selection ([`wants_prometheus`]): `?format=prometheus` or
+//! `?format=json` decide; otherwise the `Accept` header does: Prometheus
+//! text when `text/plain` or `application/openmetrics-text` is accepted
+//! with a higher quality than `application/json` (Prometheus' own scrape
+//! header qualifies). Wildcards and a missing header give JSON, the
+//! default.
+
+use std::fmt::Write as _;
+
+use serde_json::Value;
+
+/// `Content-Type` of the text format.
+pub const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+/// How a metric family is read from the JSON document.
+enum Sample {
+    /// A number (or boolean, as 0/1) at a JSON pointer.
+    Number(&'static str),
+    /// One sample per entry of the object at the pointer, labelled with
+    /// the entry's key; `known` entries are always present (0 if absent).
+    ByKey {
+        pointer: &'static str,
+        label: &'static str,
+        known: &'static [&'static str],
+    },
+    /// 1 for the string value at the pointer, 0 for the other `known`
+    /// values (an info-style gauge).
+    Enum {
+        pointer: &'static str,
+        label: &'static str,
+        known: &'static [&'static str],
+    },
+    /// One sample per element of the array at `pointer`, labelled with its
+    /// `id` field, valued by its `field` (a number, or an RFC 3339 time as
+    /// Unix seconds, 0 when null).
+    PerItem {
+        pointer: &'static str,
+        id: &'static str,
+        label: &'static str,
+        field: &'static str,
+    },
+    /// Fixed-label samples: `(label value, pointer)`.
+    Labelled {
+        label: &'static str,
+        samples: &'static [(&'static str, &'static str)],
+    },
+}
+
+struct Family {
+    name: &'static str,
+    kind: &'static str,
+    help: &'static str,
+    sample: Sample,
+}
+
+const DELIVERY_STATUSES: &[&str] = shield_history::status::ALL;
+
+const FAMILIES: &[Family] = &[
+    Family {
+        name: "shield_history_events",
+        kind: "gauge",
+        help: "Security events stored in the history database (retention removes old ones).",
+        sample: Sample::Number("/events_total"),
+    },
+    Family {
+        name: "shield_history_request_log_rows",
+        kind: "gauge",
+        help: "Rows in the request log (counted at most every 30 seconds).",
+        sample: Sample::Number("/request_log_total"),
+    },
+    Family {
+        name: "shield_history_queue_depth",
+        kind: "gauge",
+        help: "Events waiting for the history writer.",
+        sample: Sample::Number("/history_queue/queue_depth"),
+    },
+    Family {
+        name: "shield_history_enqueued_total",
+        kind: "counter",
+        help: "Events queued for the history writer since startup.",
+        sample: Sample::Number("/history_queue/enqueued"),
+    },
+    Family {
+        name: "shield_history_dropped_total",
+        kind: "counter",
+        help: "Events dropped because the history queue was full.",
+        sample: Sample::Number("/history_queue/dropped"),
+    },
+    Family {
+        name: "shield_history_write_failures_total",
+        kind: "counter",
+        help: "Failed history database writes.",
+        sample: Sample::Number("/history_queue/write_failures"),
+    },
+    Family {
+        name: "shield_history_request_log_dropped_total",
+        kind: "counter",
+        help: "Request log entries dropped (queue full or write failure).",
+        sample: Sample::Number("/history_queue/request_log_dropped"),
+    },
+    Family {
+        name: "shield_history_block_queue_depth",
+        kind: "gauge",
+        help: "Block list changes waiting for the history writer.",
+        sample: Sample::Number("/history_queue/block_queue_depth"),
+    },
+    Family {
+        name: "shield_history_block_dropped_total",
+        kind: "counter",
+        help: "Block list changes not persisted (queue full or write failure).",
+        sample: Sample::Number("/history_queue/block_dropped"),
+    },
+    Family {
+        name: "shield_history_low_disk_dropped_total",
+        kind: "counter",
+        help: "Non-critical events and raw bodies skipped because free disk space was low.",
+        sample: Sample::Number("/history_queue/low_disk_dropped"),
+    },
+    Family {
+        name: "shield_history_mode",
+        kind: "gauge",
+        help: "History storage mode: 1 for the current one (durable, or memory when the \
+               database could not be opened).",
+        sample: Sample::Enum {
+            pointer: "/history_mode",
+            label: "mode",
+            known: &["durable", "memory"],
+        },
+    },
+    Family {
+        name: "shield_degraded",
+        kind: "gauge",
+        help: "1 when a component is degraded (see GET /admin/status).",
+        sample: Sample::Number("/degraded"),
+    },
+    Family {
+        name: "shield_notify_deliveries",
+        kind: "gauge",
+        help: "Webhook deliveries in the outbox by status (counted at most every 30 seconds).",
+        sample: Sample::ByKey {
+            pointer: "/deliveries",
+            label: "status",
+            known: DELIVERY_STATUSES,
+        },
+    },
+    Family {
+        name: "shield_active_blocks",
+        kind: "gauge",
+        help: "Active blocks in the block list.",
+        sample: Sample::Number("/active_blocks"),
+    },
+    Family {
+        name: "shield_notify_targets",
+        kind: "gauge",
+        help: "Configured webhook targets.",
+        sample: Sample::Number("/notify_targets"),
+    },
+    Family {
+        name: "shield_notify_target_consecutive_failures",
+        kind: "gauge",
+        help: "Consecutive failed deliveries per webhook target (circuit breaker).",
+        sample: Sample::PerItem {
+            pointer: "/circuits",
+            id: "target_id",
+            label: "target_id",
+            field: "consecutive_failures",
+        },
+    },
+    Family {
+        name: "shield_notify_target_circuit_open_until_timestamp_seconds",
+        kind: "gauge",
+        help: "Unix time until which a webhook target's circuit is open (0: closed).",
+        sample: Sample::PerItem {
+            pointer: "/circuits",
+            id: "target_id",
+            label: "target_id",
+            field: "open_until",
+        },
+    },
+    Family {
+        name: "shield_notify_backlog_dropped_total",
+        kind: "counter",
+        help: "Undelivered webhook deliveries dropped by the per-target backlog cap.",
+        sample: Sample::Number("/notify/backlog_dropped"),
+    },
+    Family {
+        name: "shield_notify_given_up_total",
+        kind: "counter",
+        help: "Webhook deliveries given up while a target was unreachable.",
+        sample: Sample::Number("/notify/given_up"),
+    },
+    Family {
+        name: "shield_notify_rate_limited_total",
+        kind: "counter",
+        help: "Webhook deliveries folded into a rate-limit digest.",
+        sample: Sample::Number("/notify/rate_limited"),
+    },
+    Family {
+        name: "shield_notify_bookkeeping_failures_total",
+        kind: "counter",
+        help: "Failed outbox bookkeeping operations of the webhook worker.",
+        sample: Sample::Number("/notify/bookkeeping_failures"),
+    },
+    Family {
+        name: "shield_notify_backoff_remaining_seconds",
+        kind: "gauge",
+        help: "Seconds the webhook worker still waits before using the database again.",
+        sample: Sample::Number("/notify/backoff_remaining_s"),
+    },
+    Family {
+        name: "shield_config_reloads_total",
+        kind: "counter",
+        help: "Configuration reloads since startup, by result.",
+        sample: Sample::Labelled {
+            label: "result",
+            samples: &[
+                ("applied", "/config_reload/applied_total"),
+                ("rejected", "/config_reload/rejected_total"),
+            ],
+        },
+    },
+    Family {
+        name: "shield_config_last_reload_successful",
+        kind: "gauge",
+        help: "1 when the last configuration reload (or the startup) succeeded.",
+        sample: Sample::Number("/config_reload/last_successful"),
+    },
+    Family {
+        name: "shield_config_last_reload_success_timestamp_seconds",
+        kind: "gauge",
+        help: "Unix time of the last successful configuration reload (or of the startup).",
+        sample: Sample::Number("/config_reload/last_success_unix_s"),
+    },
+];
+
+/// Renders the `/admin/metrics` JSON document in the text format. A family
+/// whose value is missing (e.g. the notifier is not running) keeps its
+/// `HELP` / `TYPE` lines and has no sample.
+pub fn render(doc: &Value) -> String {
+    let mut out = String::with_capacity(4096);
+    for f in FAMILIES {
+        let _ = writeln!(out, "# HELP {} {}", f.name, escape_help(f.help));
+        let _ = writeln!(out, "# TYPE {} {}", f.name, f.kind);
+        match &f.sample {
+            Sample::Number(p) => {
+                if let Some(v) = doc.pointer(p).and_then(number) {
+                    sample(&mut out, f.name, &[], v);
+                }
+            }
+            Sample::ByKey {
+                pointer,
+                label,
+                known,
+            } => {
+                if let Some(map) = doc.pointer(pointer).and_then(Value::as_object) {
+                    let mut keys: Vec<&str> = known.to_vec();
+                    for k in map.keys() {
+                        if !keys.contains(&k.as_str()) {
+                            keys.push(k);
+                        }
+                    }
+                    keys.sort_unstable();
+                    for k in keys {
+                        let v = map.get(k).and_then(number).unwrap_or(0.0);
+                        sample(&mut out, f.name, &[(label, k)], v);
+                    }
+                }
+            }
+            Sample::Enum {
+                pointer,
+                label,
+                known,
+            } => {
+                if let Some(cur) = doc.pointer(pointer).and_then(Value::as_str) {
+                    let mut values: Vec<&str> = known.to_vec();
+                    if !values.contains(&cur) {
+                        values.push(cur);
+                    }
+                    for v in values {
+                        sample(
+                            &mut out,
+                            f.name,
+                            &[(label, v)],
+                            f64::from(u8::from(v == cur)),
+                        );
+                    }
+                }
+            }
+            Sample::PerItem {
+                pointer,
+                id,
+                label,
+                field,
+            } => {
+                if let Some(items) = doc.pointer(pointer).and_then(Value::as_array) {
+                    for item in items {
+                        let Some(name) = item.get(*id).and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let v = match item.get(*field) {
+                            Some(Value::String(t)) => unix_seconds(t).unwrap_or(0.0),
+                            Some(v) => number(v).unwrap_or(0.0),
+                            None => 0.0,
+                        };
+                        sample(&mut out, f.name, &[(label, name)], v);
+                    }
+                }
+            }
+            Sample::Labelled { label, samples } => {
+                for (value, p) in *samples {
+                    if let Some(v) = doc.pointer(p).and_then(number) {
+                        sample(&mut out, f.name, &[(label, value)], v);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A JSON number, or a boolean as 0 / 1.
+fn number(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64(),
+        Value::Bool(b) => Some(f64::from(u8::from(*b))),
+        _ => None,
+    }
+}
+
+fn unix_seconds(rfc3339: &str) -> Option<f64> {
+    shield_core::datetime::parse_rfc3339(rfc3339)
+        .ok()
+        .map(|t| shield_core::datetime::unix_millis(t).div_euclid(1000) as f64)
+}
+
+fn sample(out: &mut String, name: &str, labels: &[(&str, &str)], value: f64) {
+    out.push_str(name);
+    if !labels.is_empty() {
+        out.push('{');
+        for (i, (k, v)) in labels.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(k);
+            out.push_str("=\"");
+            escape_label(out, v);
+            out.push('"');
+        }
+        out.push('}');
+    }
+    out.push(' ');
+    format_value(out, value);
+    out.push('\n');
+}
+
+/// Integers without a fraction (counters are integers), else the shortest
+/// float form; non-finite values as the format spells them.
+fn format_value(out: &mut String, v: f64) {
+    if v.is_nan() {
+        out.push_str("NaN");
+    } else if v.is_infinite() {
+        out.push_str(if v > 0.0 { "+Inf" } else { "-Inf" });
+    } else if v.fract() == 0.0 && v.abs() < 9.0e15 {
+        let _ = write!(out, "{}", v as i64);
+    } else {
+        let _ = write!(out, "{v}");
+    }
+}
+
+/// Label values: backslash, double quote and line feed are escaped.
+fn escape_label(out: &mut String, v: &str) {
+    for c in v.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+}
+
+/// HELP text: backslash and line feed are escaped.
+fn escape_help(v: &str) -> String {
+    v.replace('\\', "\\\\").replace('\n', "\\n")
+}
+
+/// Whether a `GET /admin/metrics` asks for the text format: `format` (the
+/// query parameter) wins (`prometheus` / `json`; anything else is an
+/// error), else the `Accept` header decides (see the module docs).
+pub fn wants_prometheus(format: Option<&str>, accept: Option<&str>) -> Result<bool, String> {
+    match format.map(str::trim) {
+        Some(f) if f.eq_ignore_ascii_case("prometheus") => return Ok(true),
+        Some(f) if f.eq_ignore_ascii_case("json") => return Ok(false),
+        Some(f) => {
+            return Err(format!(
+                "unknown format {:?}: use format=json or format=prometheus",
+                f.chars().take(40).collect::<String>()
+            ))
+        }
+        None => {}
+    }
+    let Some(accept) = accept else {
+        return Ok(false);
+    };
+    let (mut text, mut json) = (0.0f32, 0.0f32);
+    for range in accept.split(',') {
+        let mut parts = range.split(';');
+        let media = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+        let mut q = 1.0f32;
+        for p in parts {
+            if let Some((k, v)) = p.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("q") {
+                    q = v.trim().parse::<f32>().unwrap_or(0.0).clamp(0.0, 1.0);
+                }
+            }
+        }
+        match media.as_str() {
+            "text/plain" | "application/openmetrics-text" => text = text.max(q),
+            "application/json" => json = json.max(q),
+            _ => {}
+        }
+    }
+    Ok(text > 0.0 && text > json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn negotiation() {
+        let w = |f: Option<&str>, a: Option<&str>| wants_prometheus(f, a).unwrap();
+        assert!(!w(None, None));
+        assert!(!w(None, Some("*/*")));
+        assert!(!w(None, Some("application/json")));
+        assert!(w(None, Some("text/plain")));
+        assert!(w(None, Some("text/plain; version=0.0.4")));
+        // Prometheus 2.x / 3.x scrape header.
+        assert!(w(
+            None,
+            Some(
+                "application/openmetrics-text;version=1.0.0;q=0.5,\
+                 application/openmetrics-text;version=0.0.1;q=0.4,\
+                 text/plain;version=0.0.4;q=0.3,*/*;q=0.2"
+            )
+        ));
+        assert!(!w(None, Some("application/json, text/plain;q=0.5")));
+        assert!(!w(None, Some("text/plain;q=0")));
+        assert!(!w(None, Some("text/plain;q=0.5, application/json;q=0.5")));
+        assert!(w(Some("prometheus"), Some("application/json")));
+        assert!(!w(Some("json"), Some("text/plain")));
+        assert!(wants_prometheus(Some("xml"), None).is_err());
+    }
+
+    #[test]
+    fn escaping_and_values() {
+        let mut s = String::new();
+        sample(&mut s, "m", &[("l", "a\\b\"c\nd")], 3.0);
+        assert_eq!(s, "m{l=\"a\\\\b\\\"c\\nd\"} 3\n");
+        let mut s = String::new();
+        format_value(&mut s, 0.25);
+        assert_eq!(s, "0.25");
+        assert_eq!(escape_help("a\\b\nc"), "a\\\\b\\nc");
+    }
+
+    #[test]
+    fn renders_every_family() {
+        let doc = json!({
+            "events_total": 5, "request_log_total": 2,
+            "history_queue": {"queue_depth": 0, "enqueued": 7, "dropped": 0, "write_failures": 0,
+                "request_log_dropped": 0, "block_queue_depth": 0, "block_dropped": 0,
+                "low_disk_dropped": 0},
+            "history_mode": "durable", "degraded": false,
+            "deliveries": {"pending": 1, "weird": 2},
+            "active_blocks": 3, "notify_targets": 1,
+            "circuits": [{"target_id": "t\"1", "consecutive_failures": 2,
+                          "open_until": "2026-01-01T00:00:00Z"}],
+            "notify": {"backlog_dropped": 0, "given_up": 0, "rate_limited": 0,
+                       "bookkeeping_failures": 0, "backoff_remaining_s": 0},
+            "config_reload": {"applied_total": 1, "rejected_total": 2, "last_successful": false,
+                              "last_success_unix_s": 1700000000},
+        });
+        let text = render(&doc);
+        assert!(
+            text.contains("shield_history_mode{mode=\"durable\"} 1\n"),
+            "{text}"
+        );
+        assert!(text.contains("shield_history_mode{mode=\"memory\"} 0\n"));
+        assert!(text.contains("shield_notify_deliveries{status=\"dead\"} 0\n"));
+        assert!(text.contains("shield_notify_deliveries{status=\"weird\"} 2\n"));
+        assert!(text.contains(
+            "shield_notify_target_circuit_open_until_timestamp_seconds{target_id=\"t\\\"1\"} \
+             1767225600\n"
+        ));
+        assert!(text.contains("shield_config_reloads_total{result=\"rejected\"} 2\n"));
+        assert!(text.contains("shield_config_last_reload_successful 0\n"));
+        assert!(text.contains("shield_degraded 0\n"));
+        for f in FAMILIES {
+            assert!(text.contains(&format!("# TYPE {} {}\n", f.name, f.kind)));
+            if f.kind == "counter" {
+                assert!(f.name.ends_with("_total"), "{}", f.name);
+            } else {
+                assert!(!f.name.ends_with("_total"), "{}", f.name);
+            }
+        }
+        // Missing parts keep HELP / TYPE without samples.
+        let text = render(&json!({}));
+        assert!(text.contains("# TYPE shield_active_blocks gauge\n"));
+        assert!(!text.contains("\nshield_active_blocks "));
+    }
+}

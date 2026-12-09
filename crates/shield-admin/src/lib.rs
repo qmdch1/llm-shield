@@ -1,5 +1,7 @@
 //! Admin API (docs/04 section 6): history queries, blocks, notify targets,
-//! deliveries, chain verification and basic metrics.
+//! deliveries, chain verification, metrics (JSON or Prometheus text, see
+//! [`prometheus`]) and configuration reload (`POST /admin/reload`, see
+//! [`Reloader`]).
 //!
 //! Entry point: [`router`], mounted by the binary on the separate admin
 //! listener (`listen.admin`). Every request needs `Authorization: Bearer
@@ -18,8 +20,12 @@
 //! `X-Content-Type-Options: nosniff` and a non-HTML `Content-Type` (D105).
 #![forbid(unsafe_code)]
 
+pub mod prometheus;
+
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -34,6 +40,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use shield_block::AutoBlock;
+use shield_config::reload::{ReloadOutcome, ReloadReport, ReloadStats};
 use shield_core::browser::{browser_signal, system_hostnames, HostRule};
 use shield_core::datetime::{self, Rfc3339, SignedDuration, UtcDateTime};
 use shield_core::{
@@ -45,6 +52,17 @@ use shield_history::{
 };
 use shield_notify::{vet_target_url, Notifier, SystemLookup, UrlPolicy, VetError};
 use subtle::ConstantTimeEq;
+
+/// Runs configuration reloads for `POST /admin/reload` (the binary
+/// implements it; SIGHUP goes through the same implementation, and
+/// concurrent reloads are serialised there).
+pub trait Reloader: Send + Sync + 'static {
+    /// Re-reads and applies the configuration file. `trigger` names who
+    /// asked (`admin:<token id>`).
+    fn reload(&self, trigger: String) -> Pin<Box<dyn Future<Output = ReloadReport> + Send>>;
+    /// Reload counters for `/admin/metrics`.
+    fn stats(&self) -> ReloadStats;
+}
 
 /// One accepted admin token, stored only as its SHA-256.
 #[derive(Clone)]
@@ -99,6 +117,8 @@ pub struct AdminState {
     /// literals, `localhost`, single-label names and the machine's host
     /// names, e.g. a DNS name of a reverse proxy in front of the admin API.
     pub allowed_hosts: Vec<String>,
+    /// `POST /admin/reload` (503 when `None`).
+    pub reloader: Option<Arc<dyn Reloader>>,
     auth_failures: Arc<AuthThrottle>,
     metrics_cache: Arc<tokio::sync::Mutex<Option<(Instant, Value)>>>,
 }
@@ -111,6 +131,7 @@ impl AdminState {
             notifier: None,
             tokens: Vec::new(),
             allowed_hosts: Vec::new(),
+            reloader: None,
             auth_failures: Arc::new(AuthThrottle::new()),
             metrics_cache: Arc::new(tokio::sync::Mutex::new(None)),
         }
@@ -133,6 +154,12 @@ impl AdminState {
 
     pub fn with_notifier(mut self, notifier: Notifier) -> Self {
         self.notifier = Some(notifier);
+        self
+    }
+
+    /// Enables `POST /admin/reload` (and the reload metrics).
+    pub fn with_reloader(mut self, reloader: Arc<dyn Reloader>) -> Self {
+        self.reloader = Some(reloader);
         self
     }
 
@@ -292,6 +319,7 @@ pub fn router(state: AdminState) -> Router {
         .route("/admin/notify/targets/{id}/test", post(test_target))
         .route("/admin/metrics", get(metrics))
         .route("/admin/status", get(status))
+        .route("/admin/reload", post(reload))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_and_audit,
@@ -1151,7 +1179,38 @@ async fn test_target(State(st): State<AdminState>, Path(id): Path<String>) -> Ap
 /// How long the expensive `/admin/metrics` counts are reused.
 const METRICS_TTL: Duration = Duration::from_secs(30);
 
-async fn metrics(State(st): State<AdminState>) -> ApiResult {
+#[derive(Debug, Deserialize)]
+struct MetricsQuery {
+    format: Option<String>,
+}
+
+/// `GET /admin/metrics`: JSON (default) or the Prometheus text format
+/// (`?format=prometheus`, or an `Accept` header that prefers `text/plain`
+/// / `application/openmetrics-text`; see [`prometheus`]).
+async fn metrics(
+    State(st): State<AdminState>,
+    Query(q): Query<MetricsQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
+    let text =
+        prometheus::wants_prometheus(q.format.as_deref(), accept).map_err(ApiError::BadRequest)?;
+    let doc = metrics_doc(&st).await?;
+    if !text {
+        return Ok(Json(doc).into_response());
+    }
+    Ok((
+        [
+            (header::CONTENT_TYPE, prometheus::CONTENT_TYPE),
+            (header::VARY, "Accept"),
+        ],
+        prometheus::render(&doc),
+    )
+        .into_response())
+}
+
+/// The `/admin/metrics` document (both formats render it).
+async fn metrics_doc(st: &AdminState) -> Result<Value, ApiError> {
     let store = st.history.store();
     // COUNT(*) over whole tables is cached (single flight); the event
     // total comes from the chain bounds.
@@ -1180,7 +1239,7 @@ async fn metrics(State(st): State<AdminState>) -> ApiResult {
         None => store.active_blocks().await?.len(),
     };
     let status = st.history.status();
-    Ok(Json(json!({
+    Ok(json!({
         "events_total": store.event_count_fast().await?,
         "request_log_total": counted["request_log_total"],
         "history_queue": st.history.stats().snapshot(),
@@ -1191,7 +1250,26 @@ async fn metrics(State(st): State<AdminState>) -> ApiResult {
         "notify_targets": store.targets().len(),
         "circuits": st.notifier.as_ref().map(|n| to_value(&n.circuits())),
         "notify": st.notifier.as_ref().map(|n| to_value(&n.stats())),
-    })))
+        "config_reload": st.reloader.as_ref().map(|r| to_value(&r.stats())),
+    }))
+}
+
+// ---------------------------------------------------------------- reload
+
+/// `POST /admin/reload`: re-reads the configuration file and applies the
+/// reloadable keys (200 with the report), or keeps the running
+/// configuration and explains why (422 with the report). Concurrent
+/// reloads (also SIGHUP) run one after the other.
+async fn reload(State(st): State<AdminState>, Extension(admin): Extension<AdminId>) -> Response {
+    let Some(r) = st.reloader.clone() else {
+        return ApiError::Unavailable("configuration reload is not available").into_response();
+    };
+    let report = r.reload(format!("admin:{}", admin.0)).await;
+    let code = match report.outcome {
+        ReloadOutcome::Applied => StatusCode::OK,
+        ReloadOutcome::Rejected => StatusCode::UNPROCESSABLE_ENTITY,
+    };
+    (code, Json(report)).into_response()
 }
 
 /// `GET /admin/status`: degraded components, supervised tasks, history

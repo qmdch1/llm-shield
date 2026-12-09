@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 shield-core.workspace = true
+shield-config.workspace = true
 shield-history.workspace = true
 shield-block.workspace = true
 shield-notify.workspace = true
@@ -21,7 +22,6 @@ hex.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-shield-config.workspace = true
 tower.workspace = true
 http-body-util.workspace = true
 tempfile = "3.10"
