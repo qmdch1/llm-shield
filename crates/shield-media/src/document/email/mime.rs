@@ -279,7 +279,23 @@ pub(crate) fn quoted_printable(s: &[u8], header: bool) -> Vec<u8> {
     out
 }
 
+/// Why a `=?` did not start an encoded word.
+enum NotAWord {
+    /// Malformed before its text (checked without scanning ahead).
+    Malformed,
+    /// No `?=` after its text: no later `=?` can close either.
+    Unclosed,
+}
+
 /// Decodes RFC 2047 encoded words in a header value.
+///
+/// Linear in the length of `v`: the scan for the closing `?=` runs only
+/// for a well-formed `=?charset?B|Q?` start, and a scan that finds none
+/// ends the decoding (the text of every later `=?` starts at or after
+/// this one's, so none of them could close; the rest is kept verbatim).
+/// A header line of many unclosed `=?a?b?` starts used to rescan the rest
+/// of the line for each of them: quadratic, without a deadline check
+/// (minutes of CPU for a few MiB).
 pub(crate) fn decode_words(v: &str) -> String {
     let mut out = String::new();
     let mut rest = v;
@@ -289,27 +305,37 @@ pub(crate) fn decode_words(v: &str) -> String {
         // `=?charset?enc?text?=`
         let parsed = (|| {
             let body = &after[2..];
-            let q1 = body.find('?')?;
+            let q1 = body.find('?').ok_or(NotAWord::Malformed)?;
             let cs = &body[..q1];
-            let enc = body.get(q1 + 1..q1 + 2)?;
-            if body.get(q1 + 2..q1 + 3)? != "?" {
-                return None;
+            let enc = body.get(q1 + 1..q1 + 2).ok_or(NotAWord::Malformed)?;
+            if body.get(q1 + 2..q1 + 3) != Some("?") {
+                return Err(NotAWord::Malformed);
             }
+            let b64 = match enc {
+                "B" | "b" => true,
+                "Q" | "q" => false,
+                _ => return Err(NotAWord::Malformed),
+            };
             let text_start = q1 + 3;
-            let end = body[text_start..].find("?=")? + text_start;
+            let end = body[text_start..].find("?=").ok_or(NotAWord::Unclosed)? + text_start;
             let text = &body[text_start..end];
-            let bytes = match enc {
-                "B" | "b" => base64(text.as_bytes()),
-                "Q" | "q" => quoted_printable(text.as_bytes(), true),
-                _ => return None,
+            let bytes = if b64 {
+                base64(text.as_bytes())
+            } else {
+                quoted_printable(text.as_bytes(), true)
             };
             let cs = cs.split('*').next().unwrap_or(cs);
             let e = label(cs).unwrap_or(encoding_rs::WINDOWS_1252);
             let s = e.decode_without_bom_handling(&bytes).0.into_owned();
-            Some((s, 2 + end + 2))
+            Ok((s, 2 + end + 2))
         })();
         match parsed {
-            Some((s, len)) => {
+            Err(NotAWord::Unclosed) => {
+                // What every later `=?` would give: the text verbatim.
+                out.push_str(rest);
+                return out;
+            }
+            Ok((s, len)) => {
                 // Whitespace between adjacent encoded words is dropped.
                 if !(last_was_word && before.trim().is_empty()) {
                     out.push_str(before);
@@ -318,7 +344,7 @@ pub(crate) fn decode_words(v: &str) -> String {
                 rest = &after[len..];
                 last_was_word = true;
             }
-            None => {
+            Err(NotAWord::Malformed) => {
                 out.push_str(before);
                 out.push_str("=?");
                 rest = &after[2..];

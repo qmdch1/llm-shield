@@ -15,12 +15,29 @@ pub(crate) struct MetaText {
     pub text: String,
 }
 
+/// Least input the metadata parsers may scan per item (see
+/// [`MetaSink::spend`]).
+const MIN_SCAN_BUDGET: usize = 32 * 1024 * 1024;
+
 /// Collects metadata text up to a byte budget.
+///
+/// It also bounds the work of the metadata parsers: offset-based formats
+/// let many entries point at the same bytes (65 535 TIFF tag-700 entries
+/// at one 8 MB XMP packet, 512 EXIF entries per IFD at one 60 KB value in
+/// every JPEG APP1 segment), so the parsers' cost is not bounded by the
+/// input size. The container walk runs before the first deadline check;
+/// such a file used to keep it busy for minutes to hours. Every byte the
+/// parsers scan or push is charged ([`Self::spend`]); past the scan budget
+/// (32 MiB, or 16x the text budget when larger) the rest is not read and
+/// `truncated` is set (`media.metadata_truncated`, as for text over the
+/// text budget: metadata is stripped from what is forwarded anyway).
 #[derive(Debug)]
 pub(crate) struct MetaSink {
     pub items: Vec<MetaText>,
     budget: usize,
     used: usize,
+    /// Input bytes the parsers may still scan.
+    scan_left: usize,
     pub truncated: bool,
 }
 
@@ -30,13 +47,34 @@ impl MetaSink {
             items: Vec::new(),
             budget,
             used: 0,
+            scan_left: budget.saturating_mul(16).max(MIN_SCAN_BUDGET),
             truncated: false,
         }
+    }
+
+    /// Charges `n` scanned input bytes. `false` (and `truncated` set) once
+    /// the scan budget is used up: the caller stops reading metadata.
+    pub fn spend(&mut self, n: usize) -> bool {
+        if n > self.scan_left {
+            self.scan_left = 0;
+            self.truncated = true;
+            return false;
+        }
+        self.scan_left -= n;
+        true
+    }
+
+    /// The scan budget is used up.
+    pub fn exhausted(&self) -> bool {
+        self.scan_left == 0
     }
 
     /// Adds `raw` (already decoded) after cleanup; empty / symbol-only text
     /// is ignored.
     pub fn push(&mut self, container: &'static str, field: &str, raw: &str) {
+        if raw.is_empty() || !self.spend(raw.len()) {
+            return;
+        }
         let text = clean_text(raw);
         if text.is_empty() || !text.chars().any(char::is_alphanumeric) {
             return;
@@ -229,6 +267,9 @@ pub(crate) fn parse_exif(data: &[u8], container: &'static str, sink: &mut MetaSi
                     .and_then(|p| b.get(p as usize..(p as usize).checked_add(len)?))
             };
             let Some(v) = value else { continue };
+            if sink.exhausted() {
+                return;
+            }
             let text = match tag {
                 0x9286 => user_comment(v, be),
                 0x9C9B..=0x9C9F => utf16(v, false),
@@ -338,6 +379,9 @@ fn parse_iptc(b: &[u8], sink: &mut MetaSink) {
 /// XMP packet with a tolerant scanner (no DTDs, no entity expansion beyond
 /// the five predefined entities and numeric references).
 pub(crate) fn parse_xmp(data: &[u8], container: &'static str, sink: &mut MetaSink) {
+    if !sink.spend(data.len()) {
+        return;
+    }
     let s = String::from_utf8_lossy(data);
     let s = s.as_ref();
     let bytes = s.as_bytes();
@@ -481,7 +525,11 @@ fn decode_entities(s: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let tail = &rest[amp..];
-        let Some(semi) = tail.find(';').filter(|&n| n <= 10) else {
+        // `;` within 10 bytes of the `&` (a search to the end of the text
+        // for every `&` made a run of bare `&` quadratic, in the container
+        // walk, which has no deadline).
+        let window = &tail.as_bytes()[..tail.len().min(11)];
+        let Some(semi) = memchr::memchr(b';', window) else {
             out.push('&');
             rest = &tail[1..];
             continue;

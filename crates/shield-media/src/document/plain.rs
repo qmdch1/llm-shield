@@ -405,6 +405,19 @@ fn hides(tag: &str, attrs: &[(String, String)]) -> Option<&'static str> {
     None
 }
 
+/// Offset of the first `</{tag}` in `s`, the tag name compared ASCII
+/// case-insensitively (`tag` is lower case). Scans `s` once without
+/// copying it: lower-casing the whole rest of the document for every raw
+/// text element made many short `<script>` elements quadratic.
+fn find_end_tag(s: &str, tag: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let t = tag.as_bytes();
+    memchr::memmem::find_iter(b, b"</").find(|&at| {
+        b.get(at + 2..at + 2 + t.len())
+            .is_some_and(|name| name.eq_ignore_ascii_case(t))
+    })
+}
+
 /// Text nodes, comments and text attributes of an HTML document, entities
 /// resolved. Records hidden elements.
 pub(crate) fn html_text(s: &str, cx: &mut Ctx<'_>) -> Result<String, MediaError> {
@@ -420,9 +433,7 @@ pub(crate) fn html_text(s: &str, cx: &mut Ctx<'_>) -> Result<String, MediaError>
         cx.tick("document:html")?;
         if let Some(tag) = raw_text_until.clone() {
             // script / style / textarea / title content up to the end tag.
-            let close = format!("</{tag}");
-            let lower_rest = s[i..].to_ascii_lowercase();
-            let end = lower_rest.find(&close).map_or(s.len(), |j| i + j);
+            let end = find_end_tag(&s[i..], &tag).map_or(s.len(), |j| i + j);
             let chunk = &s[i..end];
             if !chunk.trim().is_empty() {
                 let t = if tag == "script" || tag == "style" {
