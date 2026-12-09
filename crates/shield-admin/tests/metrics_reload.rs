@@ -593,3 +593,137 @@ async fn reload_endpoint_reports_and_is_audited() {
     e.notify.shutdown().await;
     e.handle.shutdown().await;
 }
+
+// ------------------------------------------------------------ token rotation
+
+/// Rotates the admin tokens and `Host` names the way the binary's reload
+/// controller does (prepare, then install), while the reload request is
+/// being served.
+struct RotatingReloader {
+    access: shield_admin::AdminAccessHandle,
+    tokens: Vec<(String, String)>,
+    hosts: Vec<String>,
+}
+
+impl Reloader for RotatingReloader {
+    fn reload(&self, trigger: String) -> Pin<Box<dyn Future<Output = ReloadReport> + Send>> {
+        let prepared = self
+            .access
+            .prepare(self.tokens.clone(), &self.hosts)
+            .expect("valid tokens");
+        self.access.install(prepared);
+        Box::pin(async move {
+            ReloadReport {
+                outcome: ReloadOutcome::Applied,
+                trigger,
+                config: "/etc/shield/shield.yaml".into(),
+                applied: vec!["admin.allowed_hosts".into(), "admin.tokens".into()],
+                restart_required: vec![],
+                warnings: vec![],
+                error: None,
+                duration_ms: 1,
+            }
+        })
+    }
+
+    fn stats(&self) -> ReloadStats {
+        ReloadStats::default()
+    }
+}
+
+async fn status_as(app: &Router, method: Method, uri: &str, token: &str, host: &str) -> StatusCode {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", host)
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    app.clone().oneshot(req).await.unwrap().status()
+}
+
+#[tokio::test]
+async fn reload_rotates_admin_tokens_and_allowed_hosts() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = HistoryConfig {
+        url: format!("sqlite://{}", dir.path().join("h.db").display()),
+        ..Default::default()
+    };
+    let (sink, handle) = shield_history::start_with(
+        &cfg,
+        HistoryOptions {
+            retention_interval: None,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let h = |t: &str| hex::encode(Sha256::digest(t.as_bytes()));
+    let state = AdminState::new(sink.clone())
+        .with_hashed_tokens(vec![("alice", h("alice-token").as_str())])
+        .unwrap()
+        // Added in code (like SHIELD_ADMIN_TOKEN): kept by reloads.
+        .with_token("ops", TOKEN);
+    let access = state.access();
+    assert_eq!(access.token_ids(), vec!["ops", "alice"]);
+    let state = state.with_reloader(Arc::new(RotatingReloader {
+        access: access.clone(),
+        tokens: vec![("bob".into(), h("bob-token"))],
+        hosts: vec!["admin.corp.example".into()],
+    }));
+    let app = router(state);
+    let ip = "127.0.0.1";
+    let named = "admin.corp.example";
+    assert_eq!(
+        status_as(&app, Method::GET, "/admin/status", "bob-token", ip).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        status_as(&app, Method::GET, "/admin/status", TOKEN, named).await,
+        StatusCode::FORBIDDEN,
+        "DNS name not allowed yet"
+    );
+
+    // Alice's request is authenticated before the swap: it completes.
+    assert_eq!(
+        status_as(&app, Method::POST, "/admin/reload", "alice-token", ip).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        status_as(&app, Method::GET, "/admin/status", "alice-token", ip).await,
+        StatusCode::UNAUTHORIZED,
+        "removed token: next request refused"
+    );
+    assert_eq!(
+        status_as(&app, Method::GET, "/admin/status", "bob-token", ip).await,
+        StatusCode::OK,
+        "new token works at once"
+    );
+    assert_eq!(
+        status_as(&app, Method::GET, "/admin/status", TOKEN, ip).await,
+        StatusCode::OK,
+        "token added in code kept"
+    );
+    assert_eq!(
+        status_as(&app, Method::GET, "/admin/status", TOKEN, named).await,
+        StatusCode::OK,
+        "new allowed host"
+    );
+    assert_eq!(access.token_ids(), vec!["ops", "bob"]);
+    // The access log names who reloaded.
+    let rows = sink.store().admin_access_log(20).await.unwrap();
+    assert!(rows
+        .iter()
+        .any(|r| r.admin_id == "alice" && r.endpoint == "POST /admin/reload"));
+
+    // Invalid sets are refused without touching the running one.
+    assert!(access.prepare(vec![("x", "zz")], &[]).is_err());
+    assert!(access
+        .prepare(vec![("a", h("1").as_str()), ("a", h("2").as_str())], &[])
+        .is_err());
+    let empty = access.prepare(Vec::<(String, String)>::new(), &[]).unwrap();
+    assert!(!empty.locks_out(&access), "the code token stays");
+    assert_eq!(access.token_ids(), vec!["ops", "bob"]);
+    handle.shutdown().await;
+}

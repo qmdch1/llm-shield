@@ -12,6 +12,8 @@ shield-config.workspace = true
 shield-history.workspace = true
 shield-block.workspace = true
 shield-notify.workspace = true
+# Admin tokens and Host names swapped by a reload (`AdminAccessHandle`).
+arc-swap.workspace = true
 axum.workspace = true
 tokio.workspace = true
 serde.workspace = true

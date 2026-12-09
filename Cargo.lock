@@ -2791,6 +2791,7 @@ dependencies = [
 name = "shield-admin"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "axum",
  "hex",
  "http-body-util",
