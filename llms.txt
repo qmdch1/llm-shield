@@ -16,7 +16,7 @@
 - [docs/02-features.md](https://github.com/qmdch1/llm-shield/blob/main/docs/02-features.md): inbound guard, response DLP, egress guard, operations
 - [docs/04-notification-history.md](https://github.com/qmdch1/llm-shield/blob/main/docs/04-notification-history.md): webhook API and history schema
 - [docs/05-defense-techniques.md](https://github.com/qmdch1/llm-shield/blob/main/docs/05-defense-techniques.md): defense techniques; section S lists the Ollama native API, Responses API, media input, special-token neutralization and kernel drop changes; section T describes media inspection (OCR, re-encoding, speech-to-text, document hidden-text signals, residual risks)
-- [docs/06-auto-block.md](https://github.com/qmdch1/llm-shield/blob/main/docs/06-auto-block.md): automatic blocking (what counts as a strike, shared IPs, release and forgive)
+- [docs/06-auto-block.md](https://github.com/qmdch1/llm-shield/blob/main/docs/06-auto-block.md): automatic blocking (what counts as a strike, shared IPs, release and forgive, and the `shield blocks` / `why` / `unblock` / `block` / `events` admin commands for unblocking a false positive or pentest client)
 - [docs/08-implementation.md](https://github.com/qmdch1/llm-shield/blob/main/docs/08-implementation.md): crates and request processing order
 
 ## Optional

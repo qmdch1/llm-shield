@@ -15,6 +15,7 @@ shield --version
 
 - Installs to `/usr/local/bin` if run as root, otherwise to `~/.local/bin`. Release binaries are installed only after SHA-256 verification; if `gh` is installed the build-provenance attestation is verified too (the installer says when that was skipped).
 - If the download or a check fails, the installer **stops with an error**. It never falls back to building an unpinned branch.
+- **CA certificates.** Shield verifies HTTPS servers (an `https://` upstream, webhook hosts) against the operating system's trust store, not a bundled list. On a minimal Linux host install `ca-certificates` (or set `SSL_CERT_FILE` to a PEM bundle). The Docker image includes `ca-certificates`.
 - Options: `--version vX.Y.Z` (a specific version), `--prefix DIR` (install into `DIR/bin`), `--from-source` (build the same release tag with cargo; requires Rust 1.94 or later), `--rev SHA` (with `--from-source`: build an exact commit). Source builds are not checked against a published checksum.
 - Example: `... | sh -s -- --version v0.1.0 --prefix /opt/shield`
 
@@ -82,7 +83,7 @@ shield models verify             # checks an installed directory (exit 1 if a fi
 systemctl restart shield         # models are loaded at startup
 ```
 
-- **Size.** The default configuration (Korean + English OCR, Whisper small speech-to-text) needs about **1 GB** of disk: OCR about 26 MB (text detector 4.8 MB, Korean recogniser 13.5 MB, English recogniser 7.9 MB), Whisper small 967 MB, the shared Whisper tokenizer 2.5 MB. `shield models fetch --all` fetches every file the registry knows (about 1.3 GB, including Whisper base, 290 MB). Files that are already present with the right checksum are kept. The files are pinned to fixed revisions of the RapidOCR (ModelScope) and `openai/whisper-small` (Hugging Face) repositories (Apache-2.0 / MIT).
+- **Size.** The default configuration (Korean, English, Chinese and Japanese OCR, Whisper small speech-to-text) needs about **1 GB** of disk: OCR about 43 MB (text detector 4.8 MB, Korean recogniser 13.5 MB, English recogniser 7.9 MB, plus 16.6 MB for the Chinese and Japanese recognisers), Whisper small 967 MB, the shared Whisper tokenizer 2.5 MB. `shield models fetch --all` fetches every file the registry knows (about 1.3 GB, including Whisper base, 290 MB). Files that are already present with the right checksum are kept. The files are pinned to fixed revisions of the RapidOCR (ModelScope) and `openai/whisper-small` (Hugging Face) repositories (Apache-2.0 / MIT).
 - **Air-gapped hosts.** Download the files listed by `shield models verify` on a connected machine, carry them over and run `shield models fetch --from DIR` (copied and verified, no network). A mirror with the same file names works with `--mirror https://...`.
 - **Where.** `--dir DIR`, else `inbound.media.inspect.models_dir`, else `$SHIELD_MODELS_DIR`, else `models/` next to a file-backed SQLite history database, else `/var/lib/shield/models`. Without a configuration file: `$SHIELD_MODELS_DIR`, else `models/` in the default data directory. `shield models` finds the directory the same way the proxy does (pass `--config FILE` for another configuration). The user Shield runs as must be able to read it (run the fetch as that user, or `chown -R shield` afterwards).
 - **Docker.** The image downloads and verifies OCR and Whisper small at build time into `/usr/share/shield/models` (read-only, root-owned, `SHIELD_MODELS_DIR` points at it), so containers work out of the box and the image is about 1 GB larger. Air-gapped builds: `--build-arg SHIELD_MODELS_MIRROR=https://...`.
@@ -93,11 +94,11 @@ systemctl restart shield         # models are loaded at startup
 | Component | Cost |
 |---|---|
 | OCR models (loaded once) | about 240 MB |
-| Each concurrent image or scanned-page inspection | about 250 MB peak (the text detector runs in tiles of at most 1024 x 1024 px) |
+| Each concurrent image or scanned-page inspection | about 250 MB peak (the text detector runs in tiles of at most 1024 x 1024 px); OCR uses up to `ocr.threads` (default 4) threads from a process-wide pool, about 190 MB more peak per extra running tile |
 | Whisper small (loaded once) | about 1 GB on top of OCR (measured idle: text only 140 MB, OCR 312 MB, OCR + Whisper small 1.27 GB, OCR + Whisper base 605 MB); no extra peak while loading; plus about 100-200 MB of activations per running audio inspection. Plan about 3 GB under load with the defaults |
-| Image | about 1.7 s per image (Apple M4 Pro, release build); a cached verdict (`cache_mb`, default 256) skips this when a client resends the image |
-| Scanned page | about 1.5 s |
-| Audio | about 2 s for 10 s of speech with small (4 threads); longer clips are transcribed in 30 s windows (about 12 s for 57 s) |
+| Image | about 0.55-0.6 s per image (Apple M4 Pro, release build; was about 1.7 s); a cached verdict (`cache_mb`, default 256) skips this when a client resends the image |
+| Scanned page | about 0.54 s (was about 1.5 s) |
+| Audio | about 1.7 s for a 9.4 s clip with small (4 threads); longer clips are transcribed in 30 s windows (about 6 s for 60 s) |
 
 `inbound.media.inspect.concurrency` (default: half the cores, at most 4) bounds simultaneous inspections; with the default, plan for about 1.3 GB (OCR models and four concurrent inspections) plus Whisper small on top of the proxy itself, and lower it on small hosts. An item that finds no free slot within `queue_wait_ms` (5000) gets 503 `media_inspection_busy`; one that exceeds `deadline_s` (image 20, audio 60, document 30) gets 503 `media_inspection_timeout`. Both carry `Retry-After`. Audio has its own, smaller pool: `inspect.audio.concurrency` (0 = cores/8, 1-2) with `inspect.audio.threads` (0 = the cores, at most 4) per inspection; `inspect.audio.model` selects `whisper-small` (default) or `whisper-base` (about 290 MB, faster, weaker on noisy or mixed-language speech), and `inspect.audio.enabled: false` refuses audio (415) without loading a speech model. The Docker image contains the default set only; a deployment that uses `whisper-base` or English-only OCR mounts its own models directory.
 
@@ -117,6 +118,18 @@ docker compose -f deploy/docker/compose.ollama.yml up -d shield
 Ollama's native API (`/api/chat`, `/api/generate`, ...) is served only with `upstream.flavor: ollama` (or `auto`); `shield init --detect` / `shield start` write it when they recognise Ollama, but with an explicit `--upstream http://ollama:11434` check the generated `/etc/shield/shield.yaml` for `flavor: ollama` and add it under `upstream:` if clients use the native API (then restart). OpenAI-style clients (`/v1`) work either way.
 
 For vLLM, use `compose.vllm.yml`. In both files the LLM server is attached only to the internal network, and only Shield's 8443 is published externally. Image: `ghcr.io/qmdch1/llm-shield:latest`. For detailed steps and how to download models, see the comments at the top of each compose file.
+
+### Unblocking a client
+
+Admin commands run against the running Shield; in the container the admin port is not published, so run them inside it (the token is read from `secrets/admin-token` in `/etc/shield`, or `SHIELD_ADMIN_TOKEN`; never pass it as a flag):
+
+```sh
+docker compose -f deploy/docker/compose.ollama.yml exec shield shield blocks
+docker compose -f deploy/docker/compose.ollama.yml exec shield shield why 203.0.113.7
+docker compose -f deploy/docker/compose.ollama.yml exec shield shield unblock 203.0.113.7 --note "false positive"
+```
+
+See the README section "Unblocking a client" and [06](06-auto-block.md).
 
 ## 3. Building from Source
 
@@ -231,7 +244,7 @@ Most changes loosen over-strict defaults that blocked normal coding-agent and ch
 | `upstream.timeout_s` (120) now bounds only the wait for response headers of a stream (and `GET /v1/models`). In 0.1.0 it cut every request, including long streams | Streams are bounded by `idle_timeout_s` (300), optionally `max_stream_s` (0 = off); non-streaming requests by `max_response_s` (1800), `max_response_mb` (64) and the shared `max_buffered_response_mb` (512) |
 | New validation at load: `upstream.max_response_mb` must be 1–4096, `max_buffered_response_mb` at most 1048576; `0` is rejected for `max_embedding_input_tokens`, `max_embedding_batch_tokens`, `rate_limit.per_ip_authenticated_rpm` and `http.max_inflight_per_client_authenticated`; `params.chat_template_kwargs_allow` warns on keys that templates render as system text | Run `shield --check` before restarting on the new version |
 | Mid-stream failures end the stream with an OpenAI-style `error` event (no fake `[DONE]`); SSE keepalive comments every `stream.keepalive_s` (15); a client that stops reading is cut after `stream.client_stall_s` (120) | |
-| New error codes: `upstream_timeout` (504), `upstream_unavailable` (503), `endpoint_not_supported`, `upstream_encoding` (the upstream returned a body in a coding Shield does not decode; Shield asks for `identity` and decodes one gzip or deflate layer; `br`, `zstd` and stacked codings are refused), `upstream_response_too_large` (502), `inspection_unavailable` (503 + `Retry-After`), `inspection_budget_exceeded` (413) | Clients and alert rules that match on codes or on 403 for detector failures need updating |
+| New error codes: `upstream_timeout` (504), `upstream_unavailable` (503), `endpoint_not_supported`, `upstream_encoding` (the upstream returned a body in a coding Shield does not decode; Shield asks for `identity` and decodes one gzip, deflate, br or zstd layer; `br` and `zstd` are decoded too; stacked codings are refused), `upstream_response_too_large` (502), `inspection_unavailable` (503 + `Retry-After`), `inspection_budget_exceeded` (413) | Clients and alert rules that match on codes or on 403 for detector failures need updating |
 | Safe upstream error messages (context length, model name) are passed to the client; `x-request-id` mismatches only fail with `upstream.require_request_id_echo: true` | |
 | Unsupported routes return a 404 that names the supported routes. `/health`, `/metrics`, ... are a plain 404 `path_not_allowed`, no longer admin probes. Ollama's native `/api/*` routes (including `/api/tags`, `/api/version`) are served only with `upstream.flavor: ollama` or `auto` (default `openai`: a plain 404) | Set `upstream.flavor: ollama` for native Ollama clients |
 
@@ -279,7 +292,7 @@ Most changes loosen over-strict defaults that blocked normal coding-agent and ch
 | With `auth.required: false`, anonymous traffic is limited by `per_ip_authenticated_rpm` and `max_inflight_per_client_authenticated`; failed credentials still meet the strict `per_ip_rpm` / `max_inflight_per_client` | Raise or lower those two keys for an open deployment |
 | `response_dlp.redact_in_code` default is `high_confidence` (see the table below); static badge hosts (shields.io, codecov, ...) are no longer flagged by `markdown_exfil` | |
 | New: `upstream.flavor` (`openai` default), `inbound.ollama.*`, `inbound.responses_api.*`; Responses API state in `responses-state.json` next to the history DB | |
-| Upstream `gzip` / `deflate` responses are decoded (one layer, bounded by `max_response_mb` and a ratio limit on streams); `br`, `zstd` and stacked codings give 502 `upstream_encoding` | |
+| Upstream `gzip` / `deflate` responses are decoded (one layer, bounded by `max_response_mb` and a ratio limit on streams) (as are `br`, `zstd`: brotli windows up to 16 MiB, zstd up to 8 MiB, no dictionaries; a long zstd SSE generation arrives in bursts per frame and can hit `idle_timeout_s`); stacked codings give 502 `upstream_encoding` | |
 
 **Media inspection (round 6)**
 
@@ -288,7 +301,7 @@ Images, audio and files are no longer forwarded as received. Every item is inspe
 | Change | What to do |
 |---|---|
 | Images, audio and files are accepted only while their models are installed; otherwise 503 `media_inspection_unavailable` (text still works) | Run `shield models fetch` after installing the binary (about 1 GB; the Docker image has the models) and restart; see "Media inspection models" |
-| Files are accepted: chat `file` parts (`file_data`), Responses `input_file`: PDF, DOCX, XLSX, PPTX, ODT, ODS, ODP, RTF, UTF-8 text. Their text replaces the file in the forwarded request and counts toward `max_input_tokens` | Legacy Office, HWP, archives and macro-enabled files are refused (415) |
+| Files are accepted: chat `file` parts (`file_data`), Responses `input_file`: PDF, DOCX, XLSX, PPTX, ODT, ODS, ODP, RTF, HWP, HWPX, DOC, XLS, PPT, text in UTF-8 or a legacy encoding. Their text replaces the file in the forwarded request and counts toward `max_input_tokens` | Encrypted or DRM documents, HWP 3, Word 6/95 and older, Excel 5/95, PowerPoint 95, archives and macro-enabled OOXML are refused (415) |
 | The `unscanned_media` event is replaced by the aggregated info event `media_inspected` (item descriptions, low and info signals); medium signals raise an alert event, high ones block | Update alert rules that matched `unscanned_media` |
 | Remote image URLs and file ids / URLs are always refused; `inbound.media.allowed_url_hosts` is ignored (configuration warning) and `allow_uninspected` is a configuration error | Send media inline as `data:` URIs |
 | Images are re-encoded (JPEG q90, longest side 1568 px, metadata removed): the model no longer receives the original bytes | Set `inbound.media.inspect.max_side` to the upstream model's native input size; `reencode: png` keeps lossless pixels |

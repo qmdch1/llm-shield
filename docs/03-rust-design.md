@@ -21,7 +21,7 @@ llm-shield/
 
 ## Key Crates
 
-`tokio`, `axum`, `hyper` 1.x, `hyper-util`, `tower`/`tower-http`, `rustls`/`tokio-rustls`, `reqwest` (webhook delivery), `serde`/`serde_yaml`, `sqlx`, `regex`, `aho-corasick`, `ort`, `tokenizers`, `governor`, `arc-swap`, `notify` (file watch), `tracing`, `metrics` + `metrics-exporter-prometheus`, `sha2`, `hmac`, `uuid`, `hickory-dns` (DNS guard)
+`tokio`, `axum`, `hyper` 1.x, `hyper-util`, `tower`/`tower-http`, `rustls`/`tokio-rustls`, `reqwest` 0.13 with rustls + ring (webhook delivery, upstream and admin CLI; server certificates are checked against the OS trust store through `rustls-platform-verifier`, not bundled roots; `deny.toml` bans aws-lc-rs, native-tls, libz-sys and zstd-sys), `serde`/`serde_yaml`, `sqlx`, `regex`, `aho-corasick`, `ort`, `tokenizers`, `governor`, `arc-swap`, `notify` (file watch), `tracing`, `metrics` 0.24 (pinned by `tract`) + `metrics-exporter-prometheus`, `sha2`, `hmac`, `uuid`, `hickory-dns` (DNS guard)
 
 Security principles: `#![forbid(unsafe_code)]`, and run `cargo-audit`/`cargo-deny` in CI.
 

@@ -57,7 +57,7 @@
 
 ## Limitations
 
-- Media inspection has residual risks: adversarial image and audio perturbations are only weakened (re-encoding, 16 kHz normalisation), OCR covers Korean and English, and video is refused. See [05, section T](05-defense-techniques.md).
+- Media inspection has residual risks: adversarial image and audio perturbations are only weakened (re-encoding, 16 kHz normalisation), OCR covers Korean, English, Chinese and Japanese, and video is refused. See [05, section T](05-defense-techniques.md).
 - Prompt injection detection is **probabilistic**, so 100% blocking is impossible. The design is therefore a layered defense that overlaps with deterministic controls such as canary, egress blocking, and tool-call restrictions.
 - The effectiveness of egress blocking depends on the host firewall configuration.
 - The hold-back buffer size for streaming DLP is a trade-off between latency and detection rate.
