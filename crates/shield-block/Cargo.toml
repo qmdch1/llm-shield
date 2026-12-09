@@ -11,6 +11,8 @@ shield-core.workspace = true
 shield-config.workspace = true
 shield-history.workspace = true
 async-trait.workspace = true
+# Reloadable settings (`AutoBlock::reconfigure`): one load per call.
+arc-swap.workspace = true
 ipnet.workspace = true
 tracing.workspace = true
 serde.workspace = true

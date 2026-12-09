@@ -101,6 +101,41 @@
 //! `trusted_proxies`, loopback or unspecified addresses, nor anything in
 //! shadow mode. Every change of a qualifying block (apply, manual block,
 //! release, expiry, eviction) recomputes the kernel element of that IP.
+//!
+//! # Reconfiguration
+//!
+//! [`AutoBlock::reconfigure`] (configuration reload) swaps the settings
+//! that decide how *new* evidence is judged: `identity_priority`,
+//! `instant_triggers`, `no_auto_block_stages`, `escalation`, `window`,
+//! `strike_threshold`, `ip_strike_threshold`, `auth_failure_threshold`,
+//! `shared_ip_policy`, `strike_dedup_window` and `no_strike_rules`. They
+//! live behind one `ArcSwap`: a check loads them once (no lock), and a
+//! check racing a reload sees either the old or the new settings, never a
+//! mix.
+//!
+//! A reload never blocks, releases or forgets anyone by itself:
+//!
+//! - **Active blocks** keep their level, expiry, scope, suppressed hits and
+//!   kernel-drop element. A changed escalation ladder applies to the next
+//!   block, at the level the principal's (kept) escalation history gives.
+//! - **Strikes are judged against the new thresholds at the next strike,
+//!   never retroactively.** A principal with 2 strikes whose
+//!   `strike_threshold` drops from 3 to 2 is not blocked at reload time;
+//!   its next strike makes 3 and blocks it. A raised threshold keeps the
+//!   strikes and needs more of them. Auth failures and
+//!   `auth_failure_threshold` work the same way.
+//! - **A shorter `window` does not drop strikes early.** Strikes,
+//!   escalation history and auth failures are pruned with the longer of the
+//!   old and the new window until the old one has run out (one old window
+//!   after the reload), then with the new one. A longer window applies at
+//!   once (it only keeps more).
+//!
+//! Settings that decide whether an *existing* block is enforced or how
+//! state is keyed stay fixed until a restart: `mode` (shadow would stop
+//! enforcing every block), `never_block_ip` / `never_block_keys` /
+//! `never_block_users` and `trusted_proxies` (an exemption would lift
+//! active blocks; the proxy and the history store read them at startup
+//! too), the IPv6 aggregation prefix, the map caps and `kernel_drop`.
 #![forbid(unsafe_code)]
 
 pub mod kernel;
@@ -111,6 +146,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use ipnet::{IpNet, Ipv4Net};
 use serde::Serialize;
@@ -426,40 +462,118 @@ struct ApplyCtx {
 
 /// Auto-block [`BlockList`] implementation.
 pub struct AutoBlock {
+    // Fixed for the life of the block list (restart-required settings and
+    // construction options): they decide whether an *existing* block is
+    // enforced (`mode`, the exemptions) or how state is keyed and stored.
     mode: Mode,
-    identity_priority: Vec<Identity>,
     never_block_ip: Vec<IpNet>,
     trusted_proxies: Vec<IpNet>,
-    instant_triggers: Vec<String>,
-    no_auto_block_stages: Vec<Stage>,
-    escalation: Vec<EscalationStep>,
-    window: SignedDuration,
-    auth_failure_threshold: u32,
-    strike_threshold: u32,
     block_shared_keys: bool,
-    max_auto_level: u8,
-    /// `max_auto_level` was set explicitly (may reach a `manual` step).
-    auto_manual_allowed: bool,
+    /// [`AutoBlockOptions::max_auto_level`] (kept across reconfigurations;
+    /// the default is re-derived from each new escalation ladder).
+    explicit_max_auto_level: Option<u8>,
     ipv6_prefix: u8,
     max_tracked: usize,
     never_block_keys: HashSet<String>,
     never_block_users: HashSet<String>,
-    shared_ip_policy: SharedIpPolicy,
-    ip_strike_threshold: u32,
-    dedup_window: SignedDuration,
-    no_strike_rules: Vec<String>,
     clock: SharedClock,
     history: Option<Arc<HistorySink>>,
     kernel: Option<KernelDrop>,
     release_hooks: Mutex<Vec<ReleaseHook>>,
+    /// Reloadable settings ([`Self::reconfigure`]); loaded once per call.
+    policy: ArcSwap<Policy>,
     state: Mutex<State>,
+}
+
+/// The reloadable part of the block list configuration (see
+/// [`AutoBlock::reconfigure`] and the crate docs, "Reconfiguration").
+#[derive(Debug, Clone)]
+struct Policy {
+    identity_priority: Vec<Identity>,
+    instant_triggers: Vec<String>,
+    no_auto_block_stages: Vec<Stage>,
+    escalation: Vec<EscalationStep>,
+    window: SignedDuration,
+    /// After a reload shortened `window`: the previous (longer) window and
+    /// when it has run out. Until then strikes, escalation history and
+    /// auth failures are pruned with the longer one, so a reload never
+    /// drops a strike earlier than the window it was recorded under.
+    window_floor: Option<(UtcDateTime, SignedDuration)>,
+    auth_failure_threshold: u32,
+    strike_threshold: u32,
+    max_auto_level: u8,
+    /// `max_auto_level` was set explicitly (may reach a `manual` step).
+    auto_manual_allowed: bool,
+    shared_ip_policy: SharedIpPolicy,
+    ip_strike_threshold: u32,
+    dedup_window: SignedDuration,
+    no_strike_rules: Vec<String>,
+}
+
+impl Policy {
+    fn new(cfg: &AutoBlockConfig, strike_threshold: u32, explicit_max: Option<u8>) -> Self {
+        let mut escalation = cfg.escalation.clone();
+        if escalation.is_empty() {
+            escalation.push(EscalationStep::Manual);
+        }
+        let timed = escalation
+            .iter()
+            .take_while(|s| matches!(s, EscalationStep::For(_)))
+            .count();
+        let default_max = timed.clamp(1, u8::MAX as usize) as u8;
+        Self {
+            identity_priority: cfg.identity_priority.clone(),
+            instant_triggers: cfg.instant_triggers.clone(),
+            no_auto_block_stages: cfg.no_auto_block_stages.clone(),
+            escalation,
+            window: datetime::duration_from_std(cfg.window.0).unwrap_or(SignedDuration::days(1)),
+            window_floor: None,
+            auth_failure_threshold: cfg.auth_failure_threshold.max(1),
+            strike_threshold: strike_threshold.max(1),
+            max_auto_level: explicit_max.unwrap_or(default_max).max(1),
+            auto_manual_allowed: explicit_max.is_some(),
+            shared_ip_policy: cfg.shared_ip_policy,
+            ip_strike_threshold: cfg.ip_strike_threshold.max(1),
+            dedup_window: datetime::duration_from_std(cfg.strike_dedup_window.0)
+                .unwrap_or(SignedDuration::seconds(60)),
+            no_strike_rules: cfg.no_strike_rules.clone(),
+        }
+    }
+
+    /// The strike / escalation window in force at `now` (see
+    /// [`Self::window_floor`]).
+    fn window_at(&self, now: UtcDateTime) -> SignedDuration {
+        match self.window_floor {
+            Some((until, w)) if now < until => w.max(self.window),
+            _ => self.window,
+        }
+    }
+
+    /// Start of the window at `now`.
+    fn since(&self, now: UtcDateTime) -> UtcDateTime {
+        datetime::saturating_sub(now, self.window_at(now))
+    }
+
+    fn step_for(&self, level: u8) -> EscalationStep {
+        let idx = (level as usize)
+            .saturating_sub(1)
+            .min(self.escalation.len() - 1);
+        self.escalation[idx]
+    }
+
+    fn is_instant(&self, f: &Finding) -> bool {
+        let cat = f.category.as_string();
+        self.instant_triggers
+            .iter()
+            .any(|t| *t == f.rule_id || *t == cat)
+    }
 }
 
 impl std::fmt::Debug for AutoBlock {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AutoBlock")
             .field("mode", &self.mode)
-            .field("escalation", &self.escalation)
+            .field("escalation", &self.policy.load().escalation)
             .field("ipv6_prefix", &self.ipv6_prefix)
             .field("max_tracked", &self.max_tracked)
             .finish_non_exhaustive()
@@ -572,19 +686,8 @@ impl AutoBlock {
         history: Option<Arc<HistorySink>>,
         opts: AutoBlockOptions,
     ) -> Self {
-        let mut escalation = cfg.escalation.clone();
-        if escalation.is_empty() {
-            escalation.push(EscalationStep::Manual);
-        }
-        let timed = escalation
-            .iter()
-            .take_while(|s| matches!(s, EscalationStep::For(_)))
-            .count();
-        let default_max = timed.clamp(1, u8::MAX as usize) as u8;
-        let max_auto_level = opts.max_auto_level.unwrap_or(default_max).max(1);
         Self {
             mode: cfg.mode,
-            identity_priority: cfg.identity_priority.clone(),
             never_block_ip: cfg
                 .never_block_ip
                 .iter()
@@ -597,15 +700,8 @@ impl AutoBlock {
                 .copied()
                 .map(canonical_net)
                 .collect(),
-            instant_triggers: cfg.instant_triggers.clone(),
-            no_auto_block_stages: cfg.no_auto_block_stages.clone(),
-            escalation,
-            window: datetime::duration_from_std(cfg.window.0).unwrap_or(SignedDuration::days(1)),
-            auth_failure_threshold: cfg.auth_failure_threshold.max(1),
-            strike_threshold: opts.strike_threshold.max(1),
             block_shared_keys: opts.block_shared_keys,
-            max_auto_level,
-            auto_manual_allowed: opts.max_auto_level.is_some(),
+            explicit_max_auto_level: opts.max_auto_level,
             ipv6_prefix: DEFAULT_IPV6_PREFIX,
             max_tracked: DEFAULT_MAX_TRACKED,
             never_block_keys: cfg
@@ -620,17 +716,48 @@ impl AutoBlock {
                 .filter(|u| !u.is_empty())
                 .cloned()
                 .collect(),
-            shared_ip_policy: cfg.shared_ip_policy,
-            ip_strike_threshold: cfg.ip_strike_threshold.max(1),
-            dedup_window: datetime::duration_from_std(cfg.strike_dedup_window.0)
-                .unwrap_or(SignedDuration::seconds(60)),
-            no_strike_rules: cfg.no_strike_rules.clone(),
             clock: opts.clock,
             history,
             kernel: None,
             release_hooks: Mutex::new(Vec::new()),
+            policy: ArcSwap::from_pointee(Policy::new(
+                cfg,
+                opts.strike_threshold,
+                opts.max_auto_level,
+            )),
             state: Mutex::new(State::new()),
         }
+    }
+
+    /// Applies the reloadable settings of `cfg` (configuration reload, see
+    /// the crate docs, "Reconfiguration"): `identity_priority`,
+    /// `instant_triggers`, `no_auto_block_stages`, `escalation`, `window`,
+    /// `strike_threshold` (taken from `cfg`, not from
+    /// [`AutoBlockOptions`]), `ip_strike_threshold`,
+    /// `auth_failure_threshold`, `shared_ip_policy`, `strike_dedup_window`
+    /// and `no_strike_rules`. The rest of `cfg` is ignored here: `mode`,
+    /// the `never_block_*` exemptions, `trusted_proxies` and `kernel_drop`
+    /// keep their value until a restart (see the crate docs), and
+    /// `signed_user_header` is read by the proxy, not by the block list.
+    ///
+    /// The block list, strikes, escalation history, auth failures and
+    /// de-duplication state are not touched, and nobody is blocked or
+    /// released by the call itself: the new settings are applied from the
+    /// next check on. One atomic swap; calls are cheap and may race with
+    /// requests (each request sees either the old or the new settings).
+    pub fn reconfigure(&self, cfg: &AutoBlockConfig) {
+        let now = self.now();
+        self.policy.rcu(|old| {
+            let mut next = Policy::new(cfg, cfg.strike_threshold, self.explicit_max_auto_level);
+            // A shorter window applies once the longer one in force now has
+            // run out (strikes recorded under it are kept that long).
+            let in_force = old.window_at(now);
+            if next.window < in_force {
+                next.window_floor = Some((datetime::saturating_add(now, in_force), in_force));
+            }
+            next
+        });
+        tracing::info!(target: "shield::block", "block list settings reconfigured (blocks, strikes and escalation history kept)");
     }
 
     /// Registers a callback run after [`Self::release`] (when a block was
@@ -842,7 +969,7 @@ impl AutoBlock {
         let store = h.store();
         let now = self.now();
         let rows = store.active_blocks().await?;
-        let since = datetime::saturating_sub(now, self.window);
+        let since = self.policy.load().since(now);
         let hist = store.block_actions_since(since).await?;
 
         // Latest apply actor per target (manual blocks keep kernel drop).
@@ -997,7 +1124,11 @@ impl AutoBlock {
     /// IPs in `never_block_ip` / `trusted_proxies` are never chosen; IPv6
     /// addresses are returned aggregated to the configured prefix.
     pub fn resolve_target(&self, source: &Source) -> Option<Principal> {
-        for id in &self.identity_priority {
+        self.resolve_with(&self.policy.load(), source)
+    }
+
+    fn resolve_with(&self, p: &Policy, source: &Source) -> Option<Principal> {
+        for id in &p.identity_priority {
             match id {
                 Identity::SignedUser => {
                     if let Some(u) = source.user_id.as_ref().filter(|u| !u.is_empty()) {
@@ -1019,25 +1150,17 @@ impl AutoBlock {
         None
     }
 
-    fn is_instant(&self, f: &Finding) -> bool {
-        let cat = f.category.as_string();
-        self.instant_triggers
-            .iter()
-            .any(|t| *t == f.rule_id || *t == cat)
-    }
-
     /// Findings that may count against the requester: the built-in
     /// filter ([`counts_as_strike`]), `no_auto_block_stages` and
     /// `no_strike_rules`.
-    fn countable<'a>(&self, findings: &'a [Finding]) -> Vec<&'a Finding> {
+    fn countable<'a>(p: &Policy, findings: &'a [Finding]) -> Vec<&'a Finding> {
         findings
             .iter()
-            .filter(|f| !self.no_auto_block_stages.contains(&f.stage))
+            .filter(|f| !p.no_auto_block_stages.contains(&f.stage))
             .filter(|f| counts_as_strike(f))
             .filter(|f| {
                 let cat = f.category.as_string();
-                !self
-                    .no_strike_rules
+                !p.no_strike_rules
                     .iter()
                     .any(|r| *r == f.rule_id || *r == cat)
             })
@@ -1070,15 +1193,16 @@ impl AutoBlock {
     /// automatic retry of the same rejected request).
     fn dedup_fresh(
         &self,
+        p: &Policy,
         st: &mut State,
         key: &Key,
         findings: &[&Finding],
         now: UtcDateTime,
     ) -> bool {
-        if self.dedup_window <= SignedDuration::ZERO {
+        if p.dedup_window <= SignedDuration::ZERO {
             return true;
         }
-        let since = datetime::saturating_sub(now, self.dedup_window);
+        let since = datetime::saturating_sub(now, p.dedup_window);
         let mut fresh = false;
         for f in findings {
             let k = (key.clone(), f.rule_id.clone(), f.stage);
@@ -1103,13 +1227,6 @@ impl AutoBlock {
             }
         }
         fresh
-    }
-
-    fn step_for(&self, level: u8) -> EscalationStep {
-        let idx = (level as usize)
-            .saturating_sub(1)
-            .min(self.escalation.len() - 1);
-        self.escalation[idx]
     }
 
     /// Keeps the active map under the cap by evicting unauthenticated-IP
@@ -1151,7 +1268,7 @@ impl AutoBlock {
     }
 
     /// Applies a block (the caller decided one is due).
-    fn apply(&self, st: &mut State, key: Key, ctx: ApplyCtx) -> Option<BlockInfo> {
+    fn apply(&self, p: &Policy, st: &mut State, key: Key, ctx: ApplyCtx) -> Option<BlockInfo> {
         let ApplyCtx {
             strike_count,
             request_id,
@@ -1160,7 +1277,7 @@ impl AutoBlock {
             kernel,
         } = ctx;
         let now = self.now();
-        let since = datetime::saturating_sub(now, self.window);
+        let since = p.since(now);
         // Already blocked (OPS-1): count the hit on the existing block; do
         // not re-apply, escalate, persist or report a new block.
         if self.suppress_if_blocked(st, &key, strike_count, now) {
@@ -1168,9 +1285,9 @@ impl AutoBlock {
         }
         let blocks = st.blocks.entry(key.clone()).or_default();
         prune(blocks, since);
-        let max = level_cap.map_or(self.max_auto_level, |c| c.clamp(1, self.max_auto_level));
+        let max = level_cap.map_or(p.max_auto_level, |c| c.clamp(1, p.max_auto_level));
         let level = (blocks.len() + 1).min(max as usize) as u8;
-        let until = match self.step_for(level) {
+        let until = match p.step_for(level) {
             EscalationStep::For(d) => {
                 // Like chrono's `TimeDelta::from_std`, a duration above
                 // `i64::MAX` ms counts as zero.
@@ -1179,7 +1296,7 @@ impl AutoBlock {
                     datetime::duration_from_std(d).unwrap_or(SignedDuration::ZERO),
                 ))
             }
-            EscalationStep::Manual if self.auto_manual_allowed => None,
+            EscalationStep::Manual if p.auto_manual_allowed => None,
             // Indefinite blocks need an admin unless explicitly allowed.
             EscalationStep::Manual => Some(datetime::saturating_add(
                 now,
@@ -1340,7 +1457,7 @@ impl AutoBlock {
                 kd.try_resync(entries);
             }
         }
-        let since = datetime::saturating_sub(now, self.window);
+        let since = self.policy.load().since(now);
         cap_queue_map(&mut st.strikes, self.max_tracked, since);
         cap_queue_map(&mut st.blocks, self.max_tracked, since);
         cap_queue_map(&mut st.auth_failures, self.max_tracked, since);
@@ -1578,14 +1695,17 @@ impl BlockList for AutoBlock {
     }
 
     async fn record_violation(&self, v: &Violation) -> Option<BlockInfo> {
-        if !v.enforced || self.no_auto_block_stages.contains(&v.stage) {
+        // One settings snapshot for the whole decision (a concurrent
+        // reconfiguration applies from the next violation on).
+        let p = self.policy.load_full();
+        if !v.enforced || p.no_auto_block_stages.contains(&v.stage) {
             return None;
         }
-        let countable = self.countable(&v.findings);
+        let countable = Self::countable(&p, &v.findings);
         if countable.is_empty() {
             return None;
         }
-        let target = self.resolve_target(&v.source)?;
+        let target = self.resolve_with(&p, &v.source)?;
         let key = match target {
             // Evidence from an unauthenticated request only counts against
             // "unauthenticated requests from this IP".
@@ -1612,11 +1732,11 @@ impl BlockList for AutoBlock {
         let ip_only = matches!(key, Key::Anon(_) | Key::P(Principal::Ip(_)));
         let transport_instant = countable
             .iter()
-            .any(|f| f.stage == Stage::Transport && self.is_instant(f));
-        let any_instant = countable.iter().any(|f| self.is_instant(f));
-        let (instant, threshold) = match (ip_only, self.shared_ip_policy) {
-            (false, _) | (true, SharedIpPolicy::Block) => (any_instant, self.strike_threshold),
-            (true, SharedIpPolicy::Threshold) => (transport_instant, self.ip_strike_threshold),
+            .any(|f| f.stage == Stage::Transport && p.is_instant(f));
+        let any_instant = countable.iter().any(|f| p.is_instant(f));
+        let (instant, threshold) = match (ip_only, p.shared_ip_policy) {
+            (false, _) | (true, SharedIpPolicy::Block) => (any_instant, p.strike_threshold),
+            (true, SharedIpPolicy::Threshold) => (transport_instant, p.ip_strike_threshold),
             (true, SharedIpPolicy::AlertOnly) => (transport_instant, u32::MAX),
         };
         // The client address came from X-Forwarded-For (a trusted proxy):
@@ -1632,11 +1752,11 @@ impl BlockList for AutoBlock {
                 .iter()
                 .any(|f| f.category != Category::AdminEndpointProbe);
         let now = self.now();
-        let since = datetime::saturating_sub(now, self.window);
+        let since = p.since(now);
         let mut st = self.lock();
         self.sweep(&mut st, now, false);
         // An automatic retry of the same rejected request: one strike.
-        if !self.dedup_fresh(&mut st, &key, &countable, now) {
+        if !self.dedup_fresh(&p, &mut st, &key, &countable, now) {
             tracing::debug!(target: "shield::block", principal = %key.principal(), rule = ?rule, "repeated violation within the de-duplication window: no new strike");
             if !instant {
                 return None;
@@ -1649,14 +1769,15 @@ impl BlockList for AutoBlock {
         cap_queue_map(&mut st.strikes, self.max_tracked, since);
         if !instant && strikes < threshold {
             if ip_only
-                && self.shared_ip_policy == SharedIpPolicy::AlertOnly
-                && strikes == self.ip_strike_threshold
+                && p.shared_ip_policy == SharedIpPolicy::AlertOnly
+                && strikes == p.ip_strike_threshold
             {
                 tracing::warn!(target: "shield::block", principal = %key.principal(), strikes, "shared_ip_policy alert_only: IP-only principal reached ip_strike_threshold; not blocked");
             }
             return None;
         }
         self.apply(
+            &p,
             &mut st,
             key,
             ApplyCtx {
@@ -1675,15 +1796,16 @@ impl BlockList for AutoBlock {
             return None;
         }
         let ip = self.ip_bucket(raw);
+        let p = self.policy.load_full();
         let now = self.now();
-        let since = datetime::saturating_sub(now, self.window);
+        let since = p.since(now);
         let mut st = self.lock();
         self.sweep(&mut st, now, false);
         let q = st.auth_failures.entry(ip).or_default();
         prune(q, since);
         q.push_back(now);
         let n = q.len() as u32;
-        if n < self.auth_failure_threshold {
+        if n < p.auth_failure_threshold {
             cap_queue_map(&mut st.auth_failures, self.max_tracked, since);
             return None;
         }
@@ -1691,6 +1813,7 @@ impl BlockList for AutoBlock {
         // Failed auth carries no key/user identity: block unauthenticated
         // requests from the IP; a client with a valid key is unaffected.
         self.apply(
+            &p,
             &mut st,
             Key::Anon(ip),
             ApplyCtx {
