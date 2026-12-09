@@ -2808,6 +2808,7 @@ dependencies = [
 name = "shield-admin"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "axum",
  "hex",
  "http-body-util",
@@ -2855,6 +2856,7 @@ dependencies = [
 name = "shield-block"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "async-trait",
  "ipnet",
  "serde",
@@ -3053,6 +3055,7 @@ dependencies = [
 name = "shield-notify"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "axum",
  "hex",
  "hmac",

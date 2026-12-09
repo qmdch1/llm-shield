@@ -16,7 +16,7 @@ use crate::quota::QuotaTracker;
 use crate::ratelimit::Counter;
 use crate::reload::Limits;
 use crate::request::Endpoint;
-use crate::risk::RiskTracker;
+use crate::risk::{RiskCore, RiskTracker};
 use crate::tenant::CacheSalter;
 use crate::tool_hygiene::DefinitionPins;
 
@@ -74,7 +74,9 @@ pub(crate) struct Inner {
     pub jwt: Option<Arc<JwtVerifier>>,
     /// Per-address aggregation of low-value transport events (OPS-1).
     pub event_gate: Arc<EventGate>,
-    /// Cumulative principal risk and oracle detection (D45, D75).
+    /// Cumulative principal risk and oracle detection (D45, D75): this
+    /// snapshot's settings over the scores and fingerprints every snapshot
+    /// shares (see [`RiskTracker::reconfigured`]).
     pub risk: Arc<RiskTracker>,
     /// Budget for non-streaming upstream response bodies held in memory at
     /// once, in KiB permits (`upstream.max_buffered_response_mb`; `None`:
@@ -213,13 +215,18 @@ impl AppState {
     /// Rebuilt from `config`: the authenticator (API keys, signed users),
     /// the tool policy cache, JWT verification with static keys (the key
     /// files are re-read), and the upstream client, the cache salter, a
-    /// JWKS verifier and the response budget when their settings changed.
+    /// JWKS verifier, the response budget and the risk tracker's settings
+    /// (`inbound.risk`, `inbound.thresholds`) when their settings changed.
+    /// The risk settings are part of the snapshot, so they switch together
+    /// with the policy built from the same `inbound.thresholds` (in the
+    /// registry): a request never sees one without the other.
     /// Shared with this state: the rate-limit buckets (with a transition
-    /// when the rates changed, see [`Limits`]), quotas, cumulative risk,
-    /// connection / in-flight counters, the concurrency semaphore, tool
-    /// definition pins, the Responses API store, the integrity probe state,
-    /// media inspection and the event gate. Fails, leaving this state
-    /// untouched, when the new configuration cannot be served.
+    /// when the rates changed, see [`Limits`]), quotas, cumulative risk
+    /// scores, trips and oracle fingerprints, connection / in-flight
+    /// counters, the concurrency semaphore, tool definition pins, the
+    /// Responses API store, the integrity probe state, media inspection and
+    /// the event gate. Fails, leaving this state untouched, when the new
+    /// configuration cannot be served.
     pub fn reconfigured(
         &self,
         config: Arc<Config>,
@@ -264,6 +271,16 @@ impl AppState {
             (_, Some(b), _) => Some(Arc::new(JwtVerifier::new(b).map_err(BuildError::Jwt)?)),
             (_, None, _) => None,
         };
+        let risk = if same_value(&was.inbound.risk, &config.inbound.risk)
+            && was.inbound.thresholds == config.inbound.thresholds
+        {
+            old.risk.clone()
+        } else {
+            Arc::new(
+                old.risk
+                    .reconfigured(&config.inbound.risk, config.inbound.thresholds),
+            )
+        };
         Ok(Self {
             inner: Arc::new(Inner {
                 auth: Authenticator::from_config(&config.auth),
@@ -281,7 +298,7 @@ impl AppState {
                 tool_pins: old.tool_pins.clone(),
                 jwt,
                 event_gate: old.event_gate.clone(),
-                risk: old.risk.clone(),
+                risk,
                 response_budget,
                 disabled: old.disabled.clone(),
                 responses: old.responses.clone(),
@@ -297,7 +314,7 @@ impl AppState {
     #[doc(hidden)]
     pub fn shares_security_state_with(&self, other: &AppState) -> bool {
         let (a, b) = (&self.inner, &other.inner);
-        Arc::ptr_eq(&a.risk, &b.risk)
+        Arc::ptr_eq(a.risk.core(), b.risk.core())
             && Arc::ptr_eq(&a.quota, &b.quota)
             && Arc::ptr_eq(&a.connections, &b.connections)
             && Arc::ptr_eq(&a.inflight, &b.inflight)
@@ -503,7 +520,18 @@ impl AppState {
     /// `user:<key>:*` entries, an IP its anonymous entry and every key
     /// tracked from it. Returns how many risk principals were cleared.
     pub fn forget_risk(&self, p: &shield_core::Principal) -> usize {
-        forget_risk(&self.inner.risk, &self.inner.config, p)
+        forget_risk(
+            self.inner.risk.core(),
+            self.inner.config.inbound.rate_limit.ipv6_prefix,
+            p,
+        )
+    }
+
+    /// The risk tracker is on but keeps its state in memory only until a
+    /// restart (it was off when Shield started, so its state file was not
+    /// taken over).
+    pub fn risk_state_in_memory_only(&self) -> bool {
+        self.inner.risk.memory_only_until_restart()
     }
 
     /// A block-list release hook (`shield_block::AutoBlock::add_release_hook`)
@@ -511,15 +539,14 @@ impl AppState {
     /// forgive also ends a cumulative-risk lockout. Holds the state weakly
     /// (the block list is part of this state's registry).
     pub fn risk_release_hook(&self) -> Arc<dyn Fn(&shield_core::Principal) + Send + Sync> {
-        // The risk tracker is shared by every snapshot (reloads), so the
-        // hook outlives the state it was taken from. The configuration is
-        // only read for restart-required keys (`auto_block` exemptions,
-        // `rate_limit.ipv6_prefix`), which no reload changes.
-        let weak = Arc::downgrade(&self.inner.risk);
-        let config = self.inner.config.clone();
+        // The risk state is shared by every snapshot (reloads), so the hook
+        // outlives the state it was taken from. Only the restart-required
+        // `rate_limit.ipv6_prefix` is read from the configuration.
+        let weak = Arc::downgrade(self.inner.risk.core());
+        let v6 = self.inner.config.inbound.rate_limit.ipv6_prefix;
         Arc::new(move |p| {
             if let Some(risk) = weak.upgrade() {
-                let n = forget_risk(&risk, &config, p);
+                let n = forget_risk(&risk, v6, p);
                 if n > 0 {
                     tracing::info!(target: "shield::risk", principal = %p, cleared = n, "risk state forgotten on release");
                 }
@@ -543,11 +570,11 @@ impl AppState {
     }
 }
 
-fn forget_risk(risk: &RiskTracker, config: &Config, p: &shield_core::Principal) -> usize {
+fn forget_risk(risk: &RiskCore, v6_prefix: u8, p: &shield_core::Principal) -> usize {
     match p {
         shield_core::Principal::User(u) => risk.forgive_user(u),
         shield_core::Principal::Key(k) => risk.forgive_key(k),
-        shield_core::Principal::Ip(ip) => risk.forgive_ip(config, *ip),
+        shield_core::Principal::Ip(ip) => risk.forgive_ip(v6_prefix, *ip),
     }
 }
 

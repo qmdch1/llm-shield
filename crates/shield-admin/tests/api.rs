@@ -486,7 +486,7 @@ async fn hashed_tokens_with_ids() {
     let st = AdminState::new(e.sink.clone())
         .with_hashed_tokens(vec![("alice", h1.as_str()), ("bob", h2.as_str())])
         .unwrap();
-    assert_eq!(st.tokens.len(), 2);
+    assert_eq!(st.tokens().len(), 2);
     let app = router(st.clone());
     assert_eq!(
         status_with(&app, Some("Bearer token-one")).await,
@@ -539,7 +539,7 @@ async fn hashed_tokens_with_ids() {
         .is_err());
     // Plaintext tokens are stored hashed (Debug never shows them).
     let st = AdminState::new(e.sink.clone()).with_token("ops", "plain-secret");
-    assert!(!format!("{:?}", st.tokens).contains("plain-secret"));
+    assert!(!format!("{:?}", st.tokens()).contains("plain-secret"));
     e.handle.shutdown().await;
 }
 

@@ -16,6 +16,40 @@
 //! default: a key is reloadable only once the components that read it are
 //! rebuilt (or read it per request) on reload.
 //!
+//! What the reloadable keys rebuild or swap (the binary's reload
+//! controller does it; all of it is prepared and checked before anything
+//! is swapped):
+//!
+//! - per-request snapshot (`AppState`): `auth`, the upstream timeouts and
+//!   limits, request policy and detection, `inbound.thresholds` and
+//!   `inbound.risk` (the risk tracker's settings, published together with
+//!   the policy built from the same thresholds; scores and fingerprints
+//!   are kept), rate limits and quotas (buckets and counters kept),
+//!   `response_dlp`, `stream`, `tool_guard`, `auto_block.signed_user_header`
+//!   and `auto_block.no_auto_block_stages` (read per request);
+//! - the block list (`AutoBlock::reconfigure`): the `auto_block` thresholds,
+//!   windows, escalation, instant triggers, identity priority, shared-IP
+//!   policy, strike de-duplication and non-strike rules; blocks, strikes
+//!   and escalation history are kept, and strikes meet a new threshold at
+//!   the next strike, never at reload time;
+//! - the notifier (`Notifier::reconfigure`): `notify` digest window, rate
+//!   limit, backlog cap and targets; the outbox and delivery state are
+//!   kept;
+//! - the admin API: `admin.tokens` and `admin.allowed_hosts` (a request
+//!   already authenticated finishes; the next one uses the new set);
+//! - TLS certificate files of running listeners.
+//!
+//! Restart-required on purpose (besides listeners, history, guard model,
+//! media and the other components built once): `auto_block.mode`, the
+//! `never_block_*` exemptions and `trusted_proxies` (a reload must never
+//! lift an active block, and the proxy and the history store read them at
+//! startup), `auto_block.kernel_drop`, `inbound.risk.max_principals` and
+//! `persist` (shard layout and state file), `notify.node` /
+//! `admin_base_url` (written into payloads by the history store) and
+//! `allowed_nets` (the SSRF policy the webhook client and the targets
+//! vetted at startup were built with), and `admin.max_connections` /
+//! `max_connections_per_ip` (the admin listener's connection caps).
+//!
 //! Changed keys are found by comparing the serialised forms of the two
 //! configurations (plus the secrets the schema does not serialise), and
 //! reported as dotted paths (`auth.keys`, `inbound.rate_limit.per_ip_rpm`).
@@ -133,6 +167,25 @@ const RELOADABLE: &[Key] = &[
     key!("inbound.detect_budget_scale", inbound.detect_budget_scale),
     key!("inbound.detectors", inbound.detectors),
     key!("inbound.ollama", inbound.ollama),
+    // Policy thresholds and the risk tracker's settings: one snapshot
+    // carries the policy and the tracker built from the same values
+    // (scores, trips and fingerprints are shared, see shield-proxy
+    // `risk`). `max_principals` and `persist` need a restart.
+    key!("inbound.thresholds", inbound.thresholds),
+    key!("inbound.risk.enabled", inbound.risk.enabled),
+    key!("inbound.risk.window", inbound.risk.window),
+    key!("inbound.risk.block_threshold", inbound.risk.block_threshold),
+    key!("inbound.risk.oracle", inbound.risk.oracle),
+    key!(
+        "inbound.risk.oracle_similarity",
+        inbound.risk.oracle_similarity
+    ),
+    key!(
+        "inbound.risk.oracle_min_matches",
+        inbound.risk.oracle_min_matches
+    ),
+    key!("inbound.risk.oracle_ring", inbound.risk.oracle_ring),
+    key!("inbound.risk.min_score", inbound.risk.min_score),
     // Rate limits (the buckets are kept, see shield-proxy `reload`) and
     // token quotas (the counters are kept).
     key!(
@@ -174,8 +227,52 @@ const RELOADABLE: &[Key] = &[
     ),
     // Response DLP (rebuilt; re-reads the canary tokens file).
     key!("response_dlp", response_dlp),
-    // Webhook targets (synced into the history database).
+    // Webhook targets (synced into the history database) and the
+    // notifier's delivery settings (the outbox and delivery state are
+    // kept, see shield-notify `Notifier::reconfigure`).
     key!("notify.targets", notify.targets),
+    key!("notify.dedup_window_s", notify.dedup_window_s),
+    key!("notify.rate_per_minute", notify.rate_per_minute),
+    key!("notify.rate_burst", notify.rate_burst),
+    key!(
+        "notify.max_pending_per_target",
+        notify.max_pending_per_target
+    ),
+    // Block list settings that judge new evidence (blocks, strikes and
+    // escalation history are kept, see shield-block
+    // `AutoBlock::reconfigure`), and the two settings the proxy reads per
+    // request.
+    key!("auto_block.identity_priority", auto_block.identity_priority),
+    key!(
+        "auto_block.signed_user_header",
+        auto_block.signed_user_header
+    ),
+    key!("auto_block.instant_triggers", auto_block.instant_triggers),
+    key!(
+        "auto_block.no_auto_block_stages",
+        auto_block.no_auto_block_stages
+    ),
+    key!("auto_block.escalation", auto_block.escalation),
+    key!("auto_block.window", auto_block.window),
+    key!(
+        "auto_block.auth_failure_threshold",
+        auto_block.auth_failure_threshold
+    ),
+    key!("auto_block.strike_threshold", auto_block.strike_threshold),
+    key!("auto_block.shared_ip_policy", auto_block.shared_ip_policy),
+    key!(
+        "auto_block.ip_strike_threshold",
+        auto_block.ip_strike_threshold
+    ),
+    key!(
+        "auto_block.strike_dedup_window",
+        auto_block.strike_dedup_window
+    ),
+    key!("auto_block.no_strike_rules", auto_block.no_strike_rules),
+    // Admin token rotation and accepted Host names (swapped in the running
+    // admin API; a request already authenticated finishes).
+    key!("admin.tokens", admin.tokens),
+    key!("admin.allowed_hosts", admin.allowed_hosts),
     // Stream shaping, tool policy.
     key!("stream", stream),
     key!("tool_guard", tool_guard),
@@ -469,7 +566,11 @@ mod tests {
              history: { url: 'sqlite::memory:', queue_size: 99 }\n\
              tls: { cert: /etc/c.pem, key: /etc/c.key, min_version: '1.3' }\n\
              listen: { admin: '127.0.0.1:9001', shutdown_grace_s: 9 }\n\
-             admin: { tls: { cert: /etc/d.pem, key: /etc/d.key }, max_connections: 9 }\n\
+             admin: { tls: { cert: /etc/d.pem, key: /etc/d.key }, max_connections: 9, \
+               max_connections_per_ip: 3, allow_non_loopback: true, \
+               allowed_hosts: [admin.corp.example], \
+               tokens: [ { id: rotated, sha256: \
+                 0000000000000000000000000000000000000000000000000000000000000001 } ] }\n\
              mode: shadow\nfailure_policy: open\n\
              inbound:\n  action: alert\n  max_body_kb: 99\n  max_messages: 9\n\
              \x20 max_input_tokens: 999\n  max_embedding_input_tokens: 999\n\
@@ -489,11 +590,24 @@ mod tests {
              \x20 quota: { per_key_daily_tokens: 9, per_user_daily_tokens: 9, \
                per_key_monthly_tokens: 99, per_user_monthly_tokens: 99, persist: false }\n\
              \x20 thresholds: { alert: 0.3, block: 0.8, quarantine: 0.9 }\n\
+             \x20 risk: { enabled: false, window: 10m, block_threshold: 3.0, oracle: false, \
+               oracle_similarity: 0.7, oracle_min_matches: 4, oracle_ring: 16, \
+               min_score: 0.6, max_principals: 500, persist: false }\n\
              response_dlp: { holdback_chars: 99 }\n\
-             notify: { targets: [ { url: 'https://hooks.example.com/x' } ], rate_burst: 9 }\n\
+             notify: { targets: [ { url: 'https://hooks.example.com/x' } ], rate_burst: 9, \
+               rate_per_minute: 9, dedup_window_s: 9, max_pending_per_target: 9, \
+               node: other, admin_base_url: 'https://admin.example.com', \
+               allowed_nets: [10.9.0.0/16] }\n\
              stream: { coalesce_ms: 9 }\n\
              tool_guard: { enabled: false }\n\
-             auto_block: { strike_threshold: 9 }\n",
+             auto_block: { strike_threshold: 9, ip_strike_threshold: 19, \
+               auth_failure_threshold: 4, window: 2h, strike_dedup_window: 5s, \
+               escalation: [5m, manual], instant_triggers: [x_rule], \
+               no_auto_block_stages: [tool_result], identity_priority: [ip], \
+               signed_user_header: X-Other-User, shared_ip_policy: block, \
+               no_strike_rules: [y_rule], mode: shadow, never_block_ip: [10.0.1.0/24], \
+               never_block_keys: [k], never_block_users: [u], \
+               trusted_proxies: [10.0.9.5/32], kernel_drop: { after_level: 4 } }\n",
             |_| None,
         )
         .unwrap();
@@ -509,6 +623,21 @@ mod tests {
                 value_at(&loaded, key),
                 "{key} not applied"
             );
+        }
+        for key in [
+            "inbound.thresholds.alert",
+            "inbound.risk.block_threshold",
+            "inbound.risk.enabled",
+            "notify.rate_burst",
+            "notify.dedup_window_s",
+            "auto_block.strike_threshold",
+            "auto_block.window",
+            "auto_block.escalation",
+            "auto_block.signed_user_header",
+            "admin.tokens",
+            "admin.allowed_hosts",
+        ] {
+            assert!(p.applied.iter().any(|a| a == key), "{key}: {:?}", p.applied);
         }
         // cache_salt_secret is not serialised: compared directly.
         assert_eq!(
@@ -533,14 +662,24 @@ mod tests {
             "listen.admin",
             "listen.shutdown_grace_s",
             "admin.max_connections",
+            "admin.max_connections_per_ip",
+            "admin.allow_non_loopback",
             "mode",
             "failure_policy",
             "inbound.http.max_connections_per_ip",
             "inbound.rate_limit.ipv6_prefix",
             "inbound.quota.persist",
-            "inbound.thresholds.alert",
-            "notify.rate_burst",
-            "auto_block.strike_threshold",
+            "inbound.risk.max_principals",
+            "inbound.risk.persist",
+            "notify.node",
+            "notify.admin_base_url",
+            "notify.allowed_nets",
+            "auto_block.mode",
+            "auto_block.never_block_ip",
+            "auto_block.never_block_keys",
+            "auto_block.never_block_users",
+            "auto_block.trusted_proxies",
+            "auto_block.kernel_drop.after_level",
         ] {
             assert!(
                 p.restart_required.iter().any(|r| r == key),
@@ -619,5 +758,59 @@ mod tests {
         assert!(is_reloadable("inbound.detectors.rules.disabled_rules"));
         assert!(!is_reloadable("inbound.http.max_connections"));
         assert!(is_reloadable("inbound.http.browser.allowed_hosts"));
+    }
+
+    /// The block list, risk, notifier and admin keys that must keep their
+    /// running value: a reload never lifts a block (mode, exemptions), and
+    /// the others feed components built once.
+    #[test]
+    fn exemptions_layout_and_listener_keys_still_need_a_restart() {
+        for key in [
+            "auto_block.mode",
+            "auto_block.never_block_ip",
+            "auto_block.never_block_keys",
+            "auto_block.never_block_users",
+            "auto_block.trusted_proxies",
+            "auto_block.kernel_drop",
+            "auto_block.kernel_drop.enabled",
+            "inbound.risk.max_principals",
+            "inbound.risk.persist",
+            "notify.node",
+            "notify.admin_base_url",
+            "notify.allowed_nets",
+            "admin.max_connections",
+            "admin.max_connections_per_ip",
+            "admin.allow_non_loopback",
+            "admin.tls.client_ca",
+        ] {
+            assert!(!is_reloadable(key), "{key} must need a restart");
+        }
+        for key in [
+            "auto_block.strike_threshold",
+            "auto_block.escalation",
+            "auto_block.window",
+            "auto_block.instant_triggers",
+            "inbound.thresholds.block",
+            "inbound.risk.block_threshold",
+            "inbound.risk.window",
+            "notify.rate_per_minute",
+            "notify.dedup_window_s",
+            "notify.max_pending_per_target",
+            "admin.tokens",
+            "admin.allowed_hosts",
+        ] {
+            assert!(is_reloadable(key), "{key} must be reloadable");
+        }
+        // A changed exemption keeps its running value in the plan.
+        let running = cfg("auto_block: { never_block_ip: [10.0.1.0/24], strike_threshold: 3 }\n");
+        let loaded = cfg("auto_block: { never_block_ip: [10.0.0.0/8], strike_threshold: 5 }\n");
+        let p = plan(&running, &loaded).unwrap();
+        assert_eq!(p.applied, vec!["auto_block.strike_threshold"]);
+        assert_eq!(p.restart_required, vec!["auto_block.never_block_ip"]);
+        assert_eq!(p.effective.auto_block.strike_threshold, 5);
+        assert_eq!(
+            p.effective.auto_block.never_block_ip,
+            running.auto_block.never_block_ip
+        );
     }
 }

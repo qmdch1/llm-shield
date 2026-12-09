@@ -1072,3 +1072,128 @@ async fn errors_carry_no_url_and_bad_secrets_are_never_sent_unsigned() {
         .contains("cannot be decrypted"));
     e.handle.shutdown().await;
 }
+
+// ------------------------------------------------------------ reconfigure
+
+/// A reload that lifts the rate limit applies to the deliveries already
+/// in the outbox: none of them is folded into a digest any more.
+#[tokio::test]
+async fn reconfigured_rate_limit_applies_to_the_kept_outbox() {
+    let e = env().await;
+    let (url, mock) = mock_server(0).await;
+    let cfg = cfg_with(vec![target(&url, None, &[])], |c| {
+        c.rate_per_minute = 60;
+        c.rate_burst = 3;
+    });
+    let n = setup_cfg(&e, &cfg, opts()).await;
+    for i in 0..3 {
+        e.sink.publish(&distinct(i)).await;
+    }
+    e.sink.flush().await.unwrap();
+    n.process_due().await.unwrap();
+    assert_eq!(mock.calls.load(Ordering::SeqCst), 3, "burst used up");
+    // Queued before the reload, sent after it.
+    for i in 3..7 {
+        e.sink.publish(&distinct(i)).await;
+    }
+    e.sink.flush().await.unwrap();
+    let pending = status_of(&e).await;
+    assert_eq!(pending.iter().filter(|(s, _)| s == "pending").count(), 4);
+
+    n.reconfigure(&cfg_with(vec![target(&url, None, &[])], |c| {
+        c.rate_per_minute = 0;
+    }));
+    n.process_due().await.unwrap();
+    assert_eq!(mock.calls.load(Ordering::SeqCst), 7, "all four delivered");
+    assert_eq!(n.stats().rate_limited, 0);
+    assert!(status_of(&e).await.iter().all(|(s, _)| s == "delivered"));
+
+    // Rate limit on again: the next burst is the new one.
+    n.reconfigure(&cfg_with(vec![target(&url, None, &[])], |c| {
+        c.rate_per_minute = 60;
+        c.rate_burst = 1;
+    }));
+    for i in 7..10 {
+        e.sink.publish(&distinct(i)).await;
+    }
+    e.sink.flush().await.unwrap();
+    n.process_due().await.unwrap();
+    assert_eq!(
+        n.stats().rate_limited,
+        3,
+        "no token left in the kept bucket"
+    );
+    e.handle.shutdown().await;
+}
+
+/// A new dedup window and backlog cap apply at the next pass; failed
+/// deliveries kept in the outbox are judged by the new cap.
+#[tokio::test]
+async fn reconfigured_dedup_window_and_backlog_cap_apply_at_once() {
+    let e = env().await;
+    let (url, mock) = mock_server(0).await;
+    let n = setup(&e, vec![target(&url, None, &[])], 0, opts()).await;
+    let same = || event(EventKind::InboundBlocked, "k", Category::Jailbreak);
+    e.sink.publish(&same()).await;
+    e.sink.publish(&same()).await;
+    e.sink.flush().await.unwrap();
+    n.process_due().await.unwrap();
+    assert_eq!(hits_of(&mock, "inbound.blocked"), 2, "dedup off");
+
+    n.reconfigure(&notify_cfg(vec![target(&url, None, &[])], 300));
+    e.sink.publish(&same()).await;
+    e.sink.publish(&same()).await;
+    e.sink.flush().await.unwrap();
+    n.process_due().await.unwrap();
+    assert_eq!(hits_of(&mock, "inbound.blocked"), 3, "second one folded");
+    e.handle.shutdown().await;
+
+    // Backlog cap: 20 undeliverable rows survive the reload, the new cap
+    // keeps 5 of them.
+    let e = env().await;
+    let (url, _mock) = mock_server(usize::MAX).await;
+    let cfg = cfg_with(vec![target(&url, None, &[])], |c| c.rate_per_minute = 0);
+    let o = NotifyOptions {
+        breaker_threshold: 1,
+        ..opts()
+    };
+    let n = setup_cfg(&e, &cfg, o).await;
+    for i in 0..20 {
+        e.sink.publish(&distinct(i)).await;
+    }
+    e.sink.flush().await.unwrap();
+    n.process_due().await.unwrap();
+    assert_eq!(n.stats().backlog_dropped, 0);
+    n.reconfigure(&cfg_with(vec![target(&url, None, &[])], |c| {
+        c.rate_per_minute = 0;
+        c.max_pending_per_target = 5;
+    }));
+    n.process_due().await.unwrap();
+    assert_eq!(n.stats().backlog_dropped, 15, "new cap, kept rows");
+    e.handle.shutdown().await;
+}
+
+/// A target added by a reload with an explicit payload format is sent in
+/// that format (the format map is part of the reloaded settings).
+#[tokio::test]
+async fn reconfigured_targets_use_their_payload_format() {
+    let e = env().await;
+    let (url, mock) = mock_server(0).await;
+    let n = setup(&e, vec![], 0, opts()).await;
+    let mut t = target(&url, None, &[]);
+    t.format = Some(shield_config::NotifyFormat::Slack);
+    let cfg = notify_cfg(vec![t], 0);
+    e.sink
+        .store()
+        .sync_config_targets(&cfg.targets)
+        .await
+        .unwrap();
+    n.reconfigure(&cfg);
+    e.sink.publish(&distinct(1)).await;
+    e.sink.flush().await.unwrap();
+    assert_eq!(n.process_due().await.unwrap(), 1);
+    let body = mock.hits.lock().unwrap()[0].1.clone();
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(v["text"].is_string(), "slack body: {body}");
+    e.handle.shutdown().await;
+}

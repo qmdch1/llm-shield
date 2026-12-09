@@ -18,6 +18,15 @@
 //!
 //! Every response (including 401/403/404) carries `Cache-Control: no-store`,
 //! `X-Content-Type-Options: nosniff` and a non-HTML `Content-Type` (D105).
+//!
+//! Token rotation without a restart: the accepted tokens and `Host` names
+//! live behind one `ArcSwap` ([`AdminAccessHandle`]) that a configuration
+//! reload replaces (`admin.tokens`, `admin.allowed_hosts`). Each request
+//! loads it once, when it is checked: a request already authenticated
+//! finishes normally, the next request is checked against the new set (a
+//! removed token gets 401 from then on). Tokens added in code rather than
+//! from the configuration ([`AdminState::with_token`], e.g.
+//! `SHIELD_ADMIN_TOKEN`) are kept by a reload.
 #![forbid(unsafe_code)]
 
 pub mod prometheus;
@@ -30,6 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
 use axum::extract::{ConnectInfo, Extension, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{self, Next};
@@ -104,19 +114,131 @@ impl AdminToken {
     }
 }
 
+/// Who may use the admin API: the accepted tokens (hashed; none = every
+/// request is rejected, the API is never open by default) and the extra
+/// accepted `Host` names (exact or `*.suffix`) besides IP literals,
+/// `localhost`, single-label names and the machine's host names, e.g. a
+/// DNS name of a reverse proxy in front of the admin API.
+#[derive(Debug, Clone)]
+struct AdminAccess {
+    /// Added in code ([`AdminState::with_token`],
+    /// [`AdminState::with_token_sha256`]): kept by reloads.
+    fixed: Vec<AdminToken>,
+    /// From the configuration (`admin.tokens`,
+    /// [`AdminState::with_hashed_tokens`]): replaced by reloads.
+    configured: Vec<AdminToken>,
+    allowed_hosts: Vec<String>,
+    /// `allowed_hosts` plus the built-in names, compiled.
+    hosts: HostRule,
+}
+
+impl AdminAccess {
+    fn new(
+        fixed: Vec<AdminToken>,
+        configured: Vec<AdminToken>,
+        allowed_hosts: Vec<String>,
+    ) -> Self {
+        let mut hosts = HostRule::new(true);
+        for h in system_hostnames().iter().chain(&allowed_hosts) {
+            hosts.add(h);
+        }
+        Self {
+            fixed,
+            configured,
+            allowed_hosts,
+            hosts,
+        }
+    }
+
+    fn tokens(&self) -> impl Iterator<Item = &AdminToken> {
+        self.fixed.iter().chain(&self.configured)
+    }
+}
+
+/// Swaps the admin tokens and `Host` names of a running admin API
+/// (configuration reload; see the crate docs). Cheap to clone.
+#[derive(Clone)]
+pub struct AdminAccessHandle(Arc<ArcSwap<AdminAccess>>);
+
+/// A checked token set and host list, ready for
+/// [`AdminAccessHandle::install`].
+pub struct PreparedAccess {
+    configured: Vec<AdminToken>,
+    allowed_hosts: Vec<String>,
+}
+
+impl PreparedAccess {
+    /// No token at all would be accepted after the install (the
+    /// configuration lists none and none was added in code).
+    pub fn locks_out(&self, handle: &AdminAccessHandle) -> bool {
+        self.configured.is_empty() && handle.0.load().fixed.is_empty()
+    }
+}
+
+impl AdminAccessHandle {
+    /// Checks the configured tokens as `(id, sha256_hex)` pairs (the
+    /// `admin.tokens` format; ids unique) and the `admin.allowed_hosts`
+    /// list, without applying anything.
+    pub fn prepare<I, A, B>(
+        &self,
+        tokens: I,
+        allowed_hosts: &[String],
+    ) -> Result<PreparedAccess, String>
+    where
+        I: IntoIterator<Item = (A, B)>,
+        A: Into<String>,
+        B: AsRef<str>,
+    {
+        let mut configured: Vec<AdminToken> = Vec::new();
+        for (id, h) in tokens {
+            let t = AdminToken::from_sha256_hex(id, h.as_ref())?;
+            if configured.iter().any(|x| x.id == t.id) {
+                return Err(format!("duplicate admin token id {:?}", t.id));
+            }
+            configured.push(t);
+        }
+        Ok(PreparedAccess {
+            configured,
+            allowed_hosts: allowed_hosts.to_vec(),
+        })
+    }
+
+    /// Publishes a prepared token set and host list (one atomic swap; the
+    /// tokens added in code are kept). Requests checked from now on use
+    /// it; a request already authenticated finishes normally.
+    pub fn install(&self, p: PreparedAccess) {
+        let fixed = self.0.load().fixed.clone();
+        self.0.store(Arc::new(AdminAccess::new(
+            fixed,
+            p.configured,
+            p.allowed_hosts,
+        )));
+    }
+
+    /// Ids of the accepted tokens.
+    pub fn token_ids(&self) -> Vec<String> {
+        self.0.load().tokens().map(|t| t.id.clone()).collect()
+    }
+
+    fn update(&self, f: impl FnOnce(&mut AdminAccess)) {
+        let mut a = AdminAccess::clone(&self.0.load());
+        f(&mut a);
+        self.0.store(Arc::new(AdminAccess::new(
+            a.fixed,
+            a.configured,
+            a.allowed_hosts,
+        )));
+    }
+}
+
 /// Shared state of the admin API.
 #[derive(Clone)]
 pub struct AdminState {
     pub history: Arc<HistorySink>,
     pub blocks: Option<Arc<AutoBlock>>,
     pub notifier: Option<Notifier>,
-    /// Accepted tokens (hashed). Empty = every request is rejected (the API
-    /// is never open by default).
-    pub tokens: Vec<AdminToken>,
-    /// Extra accepted `Host` names (exact or `*.suffix`) besides IP
-    /// literals, `localhost`, single-label names and the machine's host
-    /// names, e.g. a DNS name of a reverse proxy in front of the admin API.
-    pub allowed_hosts: Vec<String>,
+    /// Accepted tokens and `Host` names (see [`AdminAccessHandle`]).
+    access: AdminAccessHandle,
     /// `POST /admin/reload` (503 when `None`).
     pub reloader: Option<Arc<dyn Reloader>>,
     auth_failures: Arc<AuthThrottle>,
@@ -129,21 +251,42 @@ impl AdminState {
             history,
             blocks: None,
             notifier: None,
-            tokens: Vec::new(),
-            allowed_hosts: Vec::new(),
+            access: AdminAccessHandle(Arc::new(ArcSwap::from_pointee(AdminAccess::new(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )))),
             reloader: None,
             auth_failures: Arc::new(AuthThrottle::new()),
             metrics_cache: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
+    /// The handle a configuration reload uses to swap the tokens and
+    /// `Host` names (shared with every clone of this state and with the
+    /// router built from it).
+    pub fn access(&self) -> AdminAccessHandle {
+        self.access.clone()
+    }
+
+    /// The accepted tokens (hashed).
+    pub fn tokens(&self) -> Vec<AdminToken> {
+        self.access.0.load().tokens().cloned().collect()
+    }
+
+    /// The extra accepted `Host` names.
+    pub fn allowed_hosts(&self) -> Vec<String> {
+        self.access.0.load().allowed_hosts.clone()
+    }
+
     /// Adds accepted `Host` names (exact or `*.suffix`).
-    pub fn with_allowed_hosts<I, S>(mut self, hosts: I) -> Self
+    pub fn with_allowed_hosts<I, S>(self, hosts: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.allowed_hosts.extend(hosts.into_iter().map(Into::into));
+        self.access
+            .update(|a| a.allowed_hosts.extend(hosts.into_iter().map(Into::into)));
         self
     }
 
@@ -164,53 +307,62 @@ impl AdminState {
     }
 
     /// Adds a plaintext token (stored hashed). Empty tokens are ignored.
-    pub fn with_token(mut self, admin_id: impl Into<String>, token: impl Into<String>) -> Self {
+    /// Kept by configuration reloads (e.g. `SHIELD_ADMIN_TOKEN`).
+    pub fn with_token(self, admin_id: impl Into<String>, token: impl Into<String>) -> Self {
         let token = token.into();
         if !token.is_empty() {
-            self.tokens.push(AdminToken::from_plain(admin_id, &token));
+            let t = AdminToken::from_plain(admin_id, &token);
+            self.access.update(|a| a.fixed.push(t));
         }
         self
     }
 
     /// Adds one pre-hashed token (`sha256` = hex SHA-256 of the token).
+    /// Kept by configuration reloads.
     pub fn with_token_sha256(
-        mut self,
+        self,
         admin_id: impl Into<String>,
         sha256_hex: &str,
     ) -> Result<Self, String> {
-        self.tokens
-            .push(AdminToken::from_sha256_hex(admin_id, sha256_hex)?);
+        let t = AdminToken::from_sha256_hex(admin_id, sha256_hex)?;
+        self.access.update(|a| a.fixed.push(t));
         Ok(self)
     }
 
     /// Adds pre-hashed tokens as `(id, sha256_hex)` pairs, e.g. from the
     /// `admin.tokens: [{id, sha256}]` config section. Ids must be unique.
-    pub fn with_hashed_tokens<I, A, B>(mut self, tokens: I) -> Result<Self, String>
+    /// A configuration reload replaces them ([`AdminAccessHandle`]).
+    pub fn with_hashed_tokens<I, A, B>(self, tokens: I) -> Result<Self, String>
     where
         I: IntoIterator<Item = (A, B)>,
         A: Into<String>,
         B: AsRef<str>,
     {
+        let current = self.access.0.load_full();
+        let mut added: Vec<AdminToken> = Vec::new();
         for (id, h) in tokens {
             let t = AdminToken::from_sha256_hex(id, h.as_ref())?;
-            if self.tokens.iter().any(|x| x.id == t.id) {
+            if current.tokens().chain(&added).any(|x| x.id == t.id) {
                 return Err(format!("duplicate admin token id {:?}", t.id));
             }
-            self.tokens.push(t);
+            added.push(t);
         }
+        self.access.update(|a| a.configured.extend(added));
         Ok(self)
     }
 
     /// Hashes the presented token and compares it in constant time against
-    /// every configured hash (no early exit, no length leak).
+    /// every accepted hash (no early exit, no length leak). One load of the
+    /// current token set.
     fn authenticate(&self, header: Option<&str>) -> Option<String> {
         let presented = header?.strip_prefix("Bearer ")?.trim();
         if presented.is_empty() {
             return None;
         }
         let digest: [u8; 32] = Sha256::digest(presented.as_bytes()).into();
+        let access = self.access.0.load();
         let mut found = None;
-        for t in &self.tokens {
+        for t in access.tokens() {
             if bool::from(t.sha256.ct_eq(&digest)) {
                 found = Some(t.id.clone());
             }
@@ -390,7 +542,8 @@ impl Rejected {
 }
 
 struct BrowserGuard {
-    hosts: HostRule,
+    /// The accepted `Host` names (swapped by reloads).
+    access: AdminAccessHandle,
     history: Arc<HistorySink>,
     start: Instant,
     /// Millis since `start` of the last audit row, `u64::MAX` before the first.
@@ -400,12 +553,8 @@ struct BrowserGuard {
 
 impl BrowserGuard {
     fn new(state: &AdminState) -> Self {
-        let mut hosts = HostRule::new(true);
-        for h in system_hostnames().iter().chain(&state.allowed_hosts) {
-            hosts.add(h);
-        }
         Self {
-            hosts,
+            access: state.access.clone(),
             history: state.history.clone(),
             start: Instant::now(),
             last_logged: AtomicU64::new(u64::MAX),
@@ -421,13 +570,15 @@ impl BrowserGuard {
         {
             return Err(Rejected::Browser(signal));
         }
+        let access = self.access.0.load();
+        let hosts = &access.hosts;
         if let Some(a) = uri.authority() {
-            if !self.hosts.allows_raw(a.as_str()) {
+            if !hosts.allows_raw(a.as_str()) {
                 return Err(Rejected::host("authority", a.as_str().as_bytes()));
             }
         }
         for v in headers.get_all(header::HOST) {
-            if !v.to_str().is_ok_and(|h| self.hosts.allows_raw(h)) {
+            if !v.to_str().is_ok_and(|h| hosts.allows_raw(h)) {
                 return Err(Rejected::host("host", v.as_bytes()));
             }
         }

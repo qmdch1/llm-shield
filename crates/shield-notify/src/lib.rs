@@ -6,6 +6,21 @@
 //! repeated (key, category) alerts into digest notifications.
 //!
 //! Entry point: [`spawn`].
+//!
+//! # Reconfiguration
+//!
+//! [`Notifier::reconfigure`] (configuration reload) swaps the delivery
+//! settings of `notify`: `dedup_window_s` (digest window), `rate_per_minute`
+//! and `rate_burst`, `max_pending_per_target` and the payload format of the
+//! configured targets. The outbox (pending, failed and leased deliveries),
+//! open dedup and rate-limit windows, token buckets, circuit breakers and
+//! counters are kept: pending deliveries are sent under the new settings,
+//! a bucket keeps its tokens (capped at a lowered burst, never refilled by
+//! a raised one), and an open digest window closes when the new window
+//! says so. `node`, `admin_base_url` (written into payloads by the history
+//! store) and `allowed_nets` (the SSRF policy of the HTTP client and of the
+//! targets vetted at startup) need a restart; the retry schedule, timeouts
+//! and breaker settings are [`NotifyOptions`], not configuration.
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
@@ -15,6 +30,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use hmac::{Hmac, KeyInit, Mac};
 use ipnet::IpNet;
 use sha2::Sha256;
@@ -788,6 +804,39 @@ struct DbBackoff {
     until: Option<std::time::Instant>,
 }
 
+/// The reloadable delivery settings ([`Notifier::reconfigure`]).
+struct Settings {
+    dedup_window: SignedDuration,
+    /// Payload format of config targets by URL (others: by URL host).
+    formats: HashMap<String, NotifyFormat>,
+    /// Per-target rate limit: (tokens per second, burst); `None` = off.
+    rate: Option<(f64, f64)>,
+    overflow_window: SignedDuration,
+    max_pending: u32,
+}
+
+impl Settings {
+    fn from_config(cfg: &NotifyConfig) -> Self {
+        let dedup_window = SignedDuration::seconds(cfg.dedup_window_s.min(i64::MAX as u64) as i64);
+        Self {
+            dedup_window,
+            formats: cfg
+                .targets
+                .iter()
+                .map(|t| (t.url.clone(), t.effective_format()))
+                .collect(),
+            rate: (cfg.rate_per_minute > 0).then(|| {
+                (
+                    f64::from(cfg.rate_per_minute) / 60.0,
+                    f64::from(cfg.rate_burst.max(1)),
+                )
+            }),
+            overflow_window: dedup_window.max(SignedDuration::seconds(60)),
+            max_pending: cfg.max_pending_per_target,
+        }
+    }
+}
+
 struct Inner {
     store: HistoryStore,
     history: Arc<HistorySink>,
@@ -795,20 +844,15 @@ struct Inner {
     /// not started and nothing is sent).
     client: Option<reqwest::Client>,
     node: String,
-    dedup_window: SignedDuration,
     opts: NotifyOptions,
+    /// Reloadable settings, loaded once per use.
+    settings: ArcSwap<Settings>,
     breakers: Mutex<HashMap<String, Breaker>>,
-    /// Payload format of config targets by URL (others: by URL host).
-    formats: HashMap<String, NotifyFormat>,
     /// (target_id, dedup key) -> window.
     dedup: Mutex<HashMap<(String, String), DedupWindow>>,
-    /// Per-target rate limit: (tokens per second, burst); `None` = off.
-    rate: Option<(f64, f64)>,
     buckets: Mutex<HashMap<String, Bucket>>,
     /// (target_id, event type) -> rate-limited deliveries of the window.
     overflow: Mutex<HashMap<(String, String), DedupWindow>>,
-    overflow_window: SignedDuration,
-    max_pending: u32,
     last_backlog_check: Mutex<Option<std::time::Instant>>,
     backoff: Mutex<DbBackoff>,
     /// Targets with a running lane.
@@ -921,34 +965,18 @@ impl Notifier {
             Ok(c) => (Some(c), None),
             Err(e) => (None, Some(e)),
         };
-        let formats = cfg
-            .targets
-            .iter()
-            .map(|t| (t.url.clone(), t.effective_format()))
-            .collect();
-        let rate = (cfg.rate_per_minute > 0).then(|| {
-            (
-                f64::from(cfg.rate_per_minute) / 60.0,
-                f64::from(cfg.rate_burst.max(1)),
-            )
-        });
-        let dedup_window = SignedDuration::seconds(cfg.dedup_window_s.min(i64::MAX as u64) as i64);
         let n = Self {
             inner: Arc::new(Inner {
                 store: history.store().clone(),
                 history,
                 client,
                 node: cfg.node.clone().unwrap_or_else(|| "shield".into()),
-                dedup_window,
                 opts,
+                settings: ArcSwap::from_pointee(Settings::from_config(cfg)),
                 breakers: Mutex::new(HashMap::new()),
-                formats,
                 dedup: Mutex::new(HashMap::new()),
-                rate,
                 buckets: Mutex::new(HashMap::new()),
                 overflow: Mutex::new(HashMap::new()),
-                overflow_window: dedup_window.max(SignedDuration::seconds(60)),
-                max_pending: cfg.max_pending_per_target,
                 last_backlog_check: Mutex::new(None),
                 backoff: Mutex::new(DbBackoff::default()),
                 busy: Mutex::new(HashSet::new()),
@@ -961,6 +989,29 @@ impl Notifier {
 
     pub fn url_policy(&self) -> &UrlPolicy {
         &self.inner.opts.url_policy
+    }
+
+    /// Applies the reloadable settings of `cfg` (see the crate docs,
+    /// "Reconfiguration"): `dedup_window_s`, `rate_per_minute`,
+    /// `rate_burst`, `max_pending_per_target` and the targets' payload
+    /// formats. `node`, `admin_base_url` and `allowed_nets` in `cfg` are
+    /// ignored (restart-required). The outbox, open windows, token buckets,
+    /// breakers and counters are kept; the change applies to the next
+    /// delivery the worker handles. One atomic swap, never fails.
+    pub fn reconfigure(&self, cfg: &NotifyConfig) {
+        let next = Settings::from_config(cfg);
+        let cap_changed = self.inner.settings.load().max_pending != next.max_pending;
+        self.inner.settings.store(Arc::new(next));
+        if cap_changed {
+            // A new backlog cap applies at the next pass, not after the
+            // check interval.
+            *self
+                .inner
+                .last_backlog_check
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        tracing::info!(target: "shield::notify", "notifier settings reconfigured (outbox and delivery state kept)");
     }
 
     /// Full SSRF check of a target URL (static checks + DNS) with this
@@ -1096,7 +1147,8 @@ impl Notifier {
 
     /// Caps undelivered rows per target (drops the oldest lowest-severity).
     async fn enforce_backlog(&self) -> Result<(), HistoryError> {
-        if self.inner.max_pending == 0 {
+        let max_pending = self.inner.settings.load().max_pending;
+        if max_pending == 0 {
             return Ok(());
         }
         {
@@ -1110,7 +1162,7 @@ impl Notifier {
             }
             *g = Some(std::time::Instant::now());
         }
-        let cap = i64::from(self.inner.max_pending);
+        let cap = i64::from(max_pending);
         for (target, n) in self.inner.store.pending_per_target().await? {
             if n <= cap {
                 continue;
@@ -1408,10 +1460,8 @@ impl Notifier {
 
     /// True when this delivery falls into an open dedup window.
     fn suppress(&self, d: &DueDelivery, now: UtcDateTime) -> bool {
-        if self.inner.dedup_window <= SignedDuration::ZERO
-            || d.attempts > 0
-            || !dedupable(&d.event_type)
-        {
+        let dedup_window = self.inner.settings.load().dedup_window;
+        if dedup_window <= SignedDuration::ZERO || d.attempts > 0 || !dedupable(&d.event_type) {
             return false;
         }
         let key = dedup_key(d);
@@ -1419,7 +1469,7 @@ impl Notifier {
         let mut g = self.inner.dedup.lock().unwrap_or_else(|e| e.into_inner());
         let k = (d.target_id.clone(), key);
         match g.get_mut(&k) {
-            Some(w) if now - w.start < self.inner.dedup_window => {
+            Some(w) if now - w.start < dedup_window => {
                 w.suppressed += 1;
                 w.severity = w.severity.max(sev);
                 if w.samples.len() < 10 {
@@ -1445,7 +1495,7 @@ impl Notifier {
     /// Per-target token bucket for first attempts of foldable events;
     /// over-budget deliveries are counted into a digest per event type.
     fn rate_limited(&self, d: &DueDelivery, now: UtcDateTime) -> bool {
-        let Some((per_sec, burst)) = self.inner.rate else {
+        let Some((per_sec, burst)) = self.inner.settings.load().rate else {
             return false;
         };
         if d.attempts > 0 || !dedupable(&d.event_type) {
@@ -1517,10 +1567,9 @@ impl Notifier {
                 });
             }
         };
-        take(&self.inner.dedup, self.inner.dedup_window, &|k| {
-            k.to_string()
-        });
-        take(&self.inner.overflow, self.inner.overflow_window, &|t| {
+        let settings = self.inner.settings.load_full();
+        take(&self.inner.dedup, settings.dedup_window, &|k| k.to_string());
+        take(&self.inner.overflow, settings.overflow_window, &|t| {
             format!("rate_limit|{t}")
         });
         for rec in out {
@@ -1540,6 +1589,8 @@ impl Notifier {
     ) -> Result<u16, String> {
         let format = self
             .inner
+            .settings
+            .load()
             .formats
             .get(url)
             .copied()
