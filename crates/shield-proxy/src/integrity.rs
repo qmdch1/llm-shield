@@ -698,6 +698,21 @@ pub fn plan_batch<R: Rng + ?Sized>(
 
 // ---------------------------------------------------------------- shared state
 
+/// The name a model is held under. Ollama resolves `m`, `m:latest`,
+/// `library/m` and `registry.ollama.ai/library/m` (optionally behind a
+/// `scheme://`) to the same model and matches names case-insensitively;
+/// its `/v1/models` lists `m:latest`. A hold must cover every spelling, or
+/// a client reaches a held model by writing its name another way. On other
+/// backends this can only hold more (names that differ only by these
+/// decorations), never less.
+fn hold_key(model: &str) -> String {
+    let m = model.trim().to_ascii_lowercase();
+    let m = m.split_once("://").map_or(m.as_str(), |(_, rest)| rest);
+    let m = m.strip_prefix("registry.ollama.ai/").unwrap_or(m);
+    let m = m.strip_prefix("library/").unwrap_or(m);
+    m.strip_suffix(":latest").unwrap_or(m).to_string()
+}
+
 /// State shared between the probe task and the request handler.
 pub(crate) struct IntegrityShared {
     blocked: RwLock<HashSet<String>>,
@@ -758,13 +773,21 @@ impl IntegrityShared {
 
     /// True if requests for `model` must be refused. A request without a
     /// model is refused while any model is blocked (the backend picks one).
+    /// Names are compared by [`hold_key`], so another spelling of a held
+    /// model (`m:latest`, `library/m`, other case) is refused too.
     pub fn is_blocked(&self, model: Option<&str>) -> bool {
         if !self.any_blocked.load(Ordering::Acquire) {
             return false;
         }
         let set = self.blocked.read().unwrap_or_else(|e| e.into_inner());
         match model {
-            Some(m) => set.contains(m),
+            Some(m) => {
+                if set.contains(m) {
+                    return true;
+                }
+                let key = hold_key(m);
+                set.iter().any(|b| hold_key(b) == key)
+            }
             None => !set.is_empty(),
         }
     }
@@ -1507,6 +1530,40 @@ mod tests {
         assert!(s.is_blocked(None));
         s.set_blocked("m", false);
         assert!(!s.is_blocked(Some("m")) && !s.is_blocked(None));
+    }
+
+    /// Ollama resolves `m`, `m:latest`, `library/m`,
+    /// `registry.ollama.ai/library/m` (optionally with a scheme) to one
+    /// model and matches names case-insensitively; its `/v1/models` lists
+    /// `m:latest`. A hold on one spelling must hold every other one, or a
+    /// client reaches a held model by renaming it in the request.
+    #[test]
+    fn hold_covers_ollama_spellings() {
+        let s = IntegrityShared::new(&IntegrityProbeConfig::default(), Vec::new());
+        s.set_blocked("llama3.2", true);
+        for alias in [
+            "llama3.2",
+            "llama3.2:latest",
+            "library/llama3.2",
+            "registry.ollama.ai/library/llama3.2",
+            "registry.ollama.ai/library/llama3.2:latest",
+            "https://registry.ollama.ai/library/llama3.2:latest",
+            "LLAMA3.2",
+            "Llama3.2:Latest",
+        ] {
+            assert!(s.is_blocked(Some(alias)), "{alias}");
+        }
+        assert!(!s.is_blocked(Some("llama3.2:1b")));
+        assert!(!s.is_blocked(Some("llama3.2-vision")));
+        assert!(!s.is_blocked(Some("someone/llama3.2")));
+        s.set_blocked("llama3.2", false);
+        // An unexpected model listed as `evil:latest` (expected_models).
+        s.set_blocked("evil:latest", true);
+        assert!(s.is_blocked(Some("evil")));
+        assert!(s.is_blocked(Some("library/evil")));
+        assert!(!s.is_blocked(Some("evil:7b")));
+        s.set_blocked("evil:latest", false);
+        assert!(!s.is_blocked(Some("evil")) && !s.is_blocked(None));
     }
 
     use rand::rngs::StdRng;

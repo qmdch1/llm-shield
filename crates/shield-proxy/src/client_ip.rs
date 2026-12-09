@@ -64,25 +64,36 @@ pub fn is_trusted(ip: &IpAddr, trusted: &[IpNet]) -> bool {
 }
 
 /// `X-Forwarded-For` entries right-to-left, bounded by [`MAX_XFF_BYTES`] and
-/// [`MAX_XFF_HOPS`]. A header value that is not visible ASCII becomes an
-/// empty (unparsable) entry, which stops the walk.
+/// [`MAX_XFF_HOPS`]. An entry that is not visible ASCII becomes an empty
+/// (unparsable) entry, which stops the walk there. Values are split as
+/// bytes: a proxy that appends to the client's own line (nginx
+/// `$proxy_add_x_forwarded_for`) passes client bytes through, and one
+/// non-ASCII byte to the left must not make the address the proxy appended
+/// unreadable (the client would resolve to the trusted proxy: exempt from
+/// blocks, inside `ip_allow`, on the proxy's rate-limit bucket).
 fn entries_rev(headers: &HeaderMap) -> Vec<String> {
     let mut out = Vec::new();
     let mut bytes = 0usize;
     let values: Vec<_> = headers.get_all("x-forwarded-for").iter().collect();
     for v in values.into_iter().rev() {
-        let Ok(s) = v.to_str() else {
-            out.push(String::new());
-            return out;
-        };
-        for e in s.rsplit(',') {
-            let e = e.trim();
+        for e in v.as_bytes().rsplit(|&b| b == b',') {
+            let e = e.trim_ascii();
             bytes += e.len() + 1;
             if bytes > MAX_XFF_BYTES || out.len() >= MAX_XFF_HOPS {
                 return out;
             }
-            if !e.is_empty() {
-                out.push(e.to_string());
+            // Visible ASCII (as `HeaderValue::to_str`); anything else is
+            // unparsable and ends the walk at this entry.
+            match std::str::from_utf8(e) {
+                Ok(s) if s.bytes().all(|b| b == b'\t' || (0x20..0x7f).contains(&b)) => {
+                    if !s.is_empty() {
+                        out.push(s.to_string());
+                    }
+                }
+                _ => {
+                    out.push(String::new());
+                    return out;
+                }
             }
         }
     }
@@ -283,6 +294,55 @@ mod tests {
             parse_entry("2001:db8::1:80").unwrap().to_string(),
             "2001:db8::1:80"
         );
+    }
+
+    /// A proxy that appends to the client's own `X-Forwarded-For` line
+    /// (nginx `$proxy_add_x_forwarded_for`) passes client bytes through:
+    /// a non-ASCII byte the client wrote must not make the whole line, and
+    /// with it the address the proxy appended, unparsable. Otherwise the
+    /// client resolves to the trusted proxy (exempt from blocks, its
+    /// `ip_allow` entry, its rate-limit bucket).
+    #[test]
+    fn non_ascii_client_entry_does_not_hide_appended_address() {
+        let trusted: Vec<IpNet> = vec!["10.0.1.0/24".parse().unwrap()];
+        for raw in [
+            &b"\xff, 203.0.113.7"[..],
+            b"1.1.1.1\xc3\xa9, 203.0.113.7",
+            b"\x80\x80, 6.6.6.6 , 203.0.113.7",
+            b"\xff,203.0.113.7:4431",
+        ] {
+            let mut m = HeaderMap::new();
+            m.insert(
+                "x-forwarded-for",
+                axum::http::HeaderValue::from_bytes(raw).unwrap(),
+            );
+            let s = resolve_source("10.0.1.5".parse().unwrap(), &m, &trusted);
+            assert_eq!(
+                s.client_ip.to_string(),
+                "203.0.113.7",
+                "{}",
+                String::from_utf8_lossy(raw)
+            );
+            assert!(s.forwarded_chain.last().unwrap().starts_with("203.0.113.7"));
+        }
+        // The non-ASCII entry still stops the walk where it is: a trusted
+        // hop to its right is the client then, never an entry to its left.
+        let mut m = HeaderMap::new();
+        m.insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_bytes(b"6.6.6.6, \xff, 10.0.1.9").unwrap(),
+        );
+        let s = resolve_source("10.0.1.5".parse().unwrap(), &m, &trusted);
+        assert_eq!(s.client_ip.to_string(), "10.0.1.9");
+        // Separate header lines keep working as before.
+        let mut m = HeaderMap::new();
+        m.append(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        m.append("x-forwarded-for", "203.0.113.8".parse().unwrap());
+        let s = resolve_source("10.0.1.5".parse().unwrap(), &m, &trusted);
+        assert_eq!(s.client_ip.to_string(), "203.0.113.8");
     }
 
     /// A dual-stack listener reports IPv4 peers as `::ffff:a.b.c.d`; the

@@ -80,9 +80,20 @@ pub fn valid_principal_id(s: &str) -> bool {
         && !s.chars().any(|c| c == ':' || c == '|' || c.is_control())
 }
 
+/// Longest principal id, in characters.
+const MAX_PRINCIPAL_CHARS: usize = 128;
+/// Hex digits of the digest that stands in for the cut tail of a long id.
+const PRINCIPAL_DIGEST_HEX: usize = 16;
+
 /// Escapes an identity that came from a verified source we do not control
 /// (JWT claim, certificate SAN) so it is a valid principal id: `%`, `:`,
-/// `|` and control chars are percent-encoded, length capped at 128.
+/// `|` and control chars are percent-encoded. An escaped id longer than
+/// 128 chars keeps its first 110 chars followed by `%~` and 16 hex digits
+/// of the SHA-256 of the whole escaped id, so identities that share a long
+/// prefix stay distinct principals (blocks, rate limits, quotas, stored
+/// responses). `%~` never occurs in an id that was not cut (every `%` of
+/// the escaped form starts a `%XX` triple), so no short identity can spell
+/// a long one's principal.
 pub fn escape_principal_id(s: &str) -> String {
     let mut out = String::new();
     for c in s.trim().chars() {
@@ -95,7 +106,15 @@ pub fn escape_principal_id(s: &str) -> String {
             out.push(c);
         }
     }
-    out.chars().take(128).collect()
+    if out.chars().count() <= MAX_PRINCIPAL_CHARS {
+        return out;
+    }
+    let digest = hex::encode(Sha256::digest(out.as_bytes()));
+    let keep = MAX_PRINCIPAL_CHARS - 2 - PRINCIPAL_DIGEST_HEX;
+    let mut cut: String = out.chars().take(keep).collect();
+    cut.push_str("%~");
+    cut.push_str(&digest[..PRINCIPAL_DIGEST_HEX]);
+    cut
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -440,5 +459,35 @@ mod tests {
         }
         assert_eq!(escape_principal_id("spiffe://a|b%"), "spiffe%3A//a%7Cb%25");
         assert!(valid_principal_id(&escape_principal_id("a:b\u{7}|c")));
+    }
+
+    /// Two verified identities (JWT claims up to 256 bytes, certificate
+    /// SANs) that only differ after 128 escaped characters must not become
+    /// the same principal: they would share blocks, rate limits, quotas and
+    /// stored responses (`tenant::principal`).
+    #[test]
+    fn long_identities_stay_distinct() {
+        let prefix = format!("spiffe://cluster.local/ns/payments/sa/{}", "w".repeat(120));
+        let a = escape_principal_id(&format!("{prefix}-alpha"));
+        let b = escape_principal_id(&format!("{prefix}-beta"));
+        assert_ne!(a, b, "identities collide after truncation");
+        for id in [&a, &b] {
+            assert!(valid_principal_id(id), "{id}");
+            assert_eq!(id.chars().count(), 128);
+        }
+        // Deterministic, and identities that fit are unchanged.
+        assert_eq!(a, escape_principal_id(&format!("{prefix}-alpha")));
+        // An identity that spells a long one's principal does not get it.
+        assert_ne!(escape_principal_id(&a), a);
+        let short = "x".repeat(128);
+        assert_eq!(escape_principal_id(&short), short);
+        // A cut that lands on whitespace still yields a valid id.
+        let spaced = format!("{} {}", "a".repeat(127), "b".repeat(50));
+        assert!(valid_principal_id(&escape_principal_id(&spaced)));
+        // Multi-byte characters count as characters.
+        let wide = "가".repeat(200);
+        let w = escape_principal_id(&wide);
+        assert!(valid_principal_id(&w));
+        assert_ne!(w, escape_principal_id(&format!("{}나", "가".repeat(199))));
     }
 }

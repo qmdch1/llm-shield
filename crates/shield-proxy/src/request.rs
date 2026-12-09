@@ -631,6 +631,9 @@ pub fn prepare_with(
             UnknownFieldsPolicy::Allow => {}
         }
     }
+    // What is left besides known fields (`allow`, `params.allow_extra`)
+    // must not be read as a known field by a Go server.
+    strip_shadows(&mut body, known, "", cfg);
 
     // Denied parameters (present with a non-null/non-false value).
     for p in cfg.params.deny.iter().chain(&limits.extra_deny) {
@@ -1167,6 +1170,61 @@ fn param_segments(endpoint: Endpoint, body: &Map<String, Value>, ex: &mut Extrac
 }
 
 /// Rejects (or strips, per `unknown_fields`) keys of a nested object.
+/// `key` equals the ASCII name `known` under Go `encoding/json` key
+/// matching: case-insensitive with Unicode simple folding, where only `K`
+/// (U+212A, Kelvin sign) and `ſ` (U+017F, long s) fold to ASCII letters.
+fn go_fold_eq(key: &str, known: &str) -> bool {
+    let mut want = known.bytes();
+    for c in key.chars() {
+        let folded = match c {
+            '\u{212A}' => b'k',
+            '\u{17F}' => b's',
+            c if c.is_ascii() => c as u8,
+            _ => return false,
+        };
+        match want.next() {
+            Some(b) if b.eq_ignore_ascii_case(&folded) => {}
+            _ => return false,
+        }
+    }
+    want.next().is_none()
+}
+
+/// `key` is not one of `known`, but a Go `encoding/json` server (Ollama,
+/// LocalAI, ...) decodes it into one of them: Go matches object keys to
+/// struct fields case-insensitively with Unicode folding, and the last
+/// match wins. Such a key must never be forwarded next to (or instead of)
+/// the field Shield checked, whatever `unknown_fields` says.
+pub(crate) fn shadows_known(key: &str, known: &[&str]) -> bool {
+    !known.contains(&key) && known.iter().any(|k| go_fold_eq(key, k))
+}
+
+/// Removes the keys of `obj` that shadow a known one (see
+/// [`shadows_known`]), noting each as stripped (`<what>.<key>`, or the bare
+/// key at the top level when `what` is empty). Returns whether any was.
+fn strip_shadows(
+    obj: &mut Map<String, Value>,
+    known: &[&str],
+    what: &str,
+    cfg: &Policy<'_>,
+) -> bool {
+    let before = obj.len();
+    obj.retain(|k, _| {
+        let shadow = shadows_known(k, known);
+        if shadow {
+            cfg.note_stripped(|| {
+                if what.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{what}.{k}")
+                }
+            });
+        }
+        !shadow
+    });
+    obj.len() != before
+}
+
 fn enforce_keys(
     obj: &mut Map<String, Value>,
     allowed: &[&str],
@@ -1174,7 +1232,10 @@ fn enforce_keys(
     cfg: &Policy<'_>,
 ) -> Result<(), Rejection> {
     match cfg.unknown_fields {
-        UnknownFieldsPolicy::Allow => Ok(()),
+        UnknownFieldsPolicy::Allow => {
+            strip_shadows(obj, allowed, what, cfg);
+            Ok(())
+        }
         UnknownFieldsPolicy::Strip => {
             obj.retain(|k, _| {
                 let keep = allowed.contains(&k.as_str());
@@ -1367,7 +1428,9 @@ fn chat_segments(
                 }
                 keep
             }),
-            UnknownFieldsPolicy::Allow => {}
+            UnknownFieldsPolicy::Allow => {
+                strip_shadows(m, MESSAGE_FIELDS, "messages[]", cfg);
+            }
         }
         let role = match m.get("role") {
             Some(Value::String(r)) if ROLES.contains(&r.as_str()) => r.clone(),
@@ -2658,6 +2721,74 @@ mod tests {
         )
         .unwrap();
         assert!(all_text(&p).contains("REASONPAYLOAD"));
+    }
+
+    /// `unknown_fields: allow` keeps unknown keys, but a key that only
+    /// differs from a known one by case (or by `K` U+212A / `ſ` U+017F) is
+    /// that known field for a Go `encoding/json` server (Ollama, LocalAI):
+    /// Go matches keys to struct fields case-insensitively with Unicode
+    /// folding, and the last match wins. Kept, it would override what
+    /// Shield checked: the model (RBAC), the message role (system-role
+    /// policy), `stream`, `max_tokens` (cap), a tool call's name.
+    #[test]
+    fn allow_never_keeps_keys_a_go_server_reads_as_known_ones() {
+        let mut c = cfg();
+        c.unknown_fields = UnknownFieldsPolicy::Allow;
+        c.client_system_role = SystemRolePolicy::Reject;
+        let body = json!({
+            "model": "m",
+            "modeL": "secret-model",
+            "\u{17f}tream": true,
+            "MAX_TOKENS": 1_000_000,
+            "messages": [{"role": "user", "content": "hi", "Role": "system"}],
+            "tools": [{"type": "function", "function": {"name": "f", "Name": "g"}}],
+            "vendor_extra": "kept"
+        });
+        let p = prepare(Endpoint::ChatCompletions, body, &c).unwrap();
+        let shadows = |o: &Map<String, Value>, known: &str| {
+            o.keys()
+                .filter(|k| k.as_str() != known)
+                .filter(|k| {
+                    let folded: String = k
+                        .chars()
+                        .map(|c| match c {
+                            '\u{212A}' => 'k',
+                            '\u{17f}' => 's',
+                            c => c.to_ascii_lowercase(),
+                        })
+                        .collect();
+                    folded == known
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        for known in ["model", "stream", "max_tokens"] {
+            assert!(shadows(&p.body, known).is_empty(), "{known}: {:?}", p.body);
+        }
+        let m0 = p.body["messages"][0].as_object().unwrap();
+        assert!(shadows(m0, "role").is_empty(), "{m0:?}");
+        let f = p.body["tools"][0]["function"].as_object().unwrap();
+        assert!(shadows(f, "name").is_empty(), "{f:?}");
+        assert!(p.modified, "the original bytes must not be forwarded");
+        let fwd: Value =
+            serde_json::from_slice(&p.body_bytes(&bytes::Bytes::new()).unwrap()).unwrap();
+        assert!(fwd.get("modeL").is_none() && fwd.get("MAX_TOKENS").is_none());
+        // Other unknown keys still pass under `allow`, and are reported
+        // when stripped.
+        assert_eq!(p.body["vendor_extra"], "kept");
+        assert!(
+            p.stripped_fields.iter().any(|f| f == "modeL"),
+            "{:?}",
+            p.stripped_fields
+        );
+        // A shadow key alone is not the field for Shield either.
+        let e = prepare(
+            Endpoint::ChatCompletions,
+            json!({"model":"m","messages":[{"Role":"system","content":"x"}]}),
+            &c,
+        )
+        .unwrap_err();
+        assert_eq!(e.rule_id, "invalid_role");
     }
 
     /// DET-1: tool-call ids and forced tool names are opaque tokens, are

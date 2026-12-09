@@ -32,8 +32,8 @@ use shield_core::{Category, Stage};
 use super::Route;
 use crate::media::{self, Carrier, Loc, MediaSet};
 use crate::request::{
-    check_schema_size, is_token, prepare_with, protocol, reject, server_owned_rejection, Limits,
-    Prepared, Rejection, Segment, MAX_STRIPPED_NAMES, REQUEST_PARAM_ROLE,
+    check_schema_size, is_token, prepare_with, protocol, reject, server_owned_rejection,
+    shadows_known, Limits, Prepared, Rejection, Segment, MAX_STRIPPED_NAMES, REQUEST_PARAM_ROLE,
 };
 
 const CHAT_FIELDS: &[&str] = &[
@@ -76,6 +76,33 @@ const EMBED_FIELDS: &[&str] = &[
     "dimensions",
 ];
 const EMBEDDINGS_FIELDS: &[&str] = &["model", "prompt", "options", "keep_alive"];
+/// Every top-level request field of the native routes, plus the
+/// server-owned `template` / `context`: Ollama's Go decoder folds a key
+/// that differs only by case (or `K` / `ſ`) onto them, so such a key is
+/// never forwarded, on any route and under any `unknown_fields`.
+const NATIVE_NAMES: &[&str] = &[
+    "model",
+    "messages",
+    "tools",
+    "format",
+    "options",
+    "stream",
+    "keep_alive",
+    "think",
+    "logprobs",
+    "top_logprobs",
+    "truncate",
+    "shift",
+    "prompt",
+    "suffix",
+    "images",
+    "system",
+    "raw",
+    "input",
+    "dimensions",
+    "template",
+    "context",
+];
 const MESSAGE_FIELDS: &[&str] = &[
     "role",
     "content",
@@ -268,7 +295,28 @@ impl St<'_> {
         }
     }
 
-    /// Unknown keys of a nested native object, per `unknown_fields`.
+    /// Removes keys Ollama's Go decoder would read as one of `known`
+    /// ([`shadows_known`]), noting them as stripped unknown fields.
+    fn strip_shadows(&mut self, obj: &mut Map<String, Value>, known: &[&str], what: &str) {
+        let shadows: Vec<String> = obj
+            .keys()
+            .filter(|k| shadows_known(k, known))
+            .cloned()
+            .collect();
+        for k in shadows {
+            obj.remove(&k);
+            let name = if what.is_empty() {
+                k
+            } else {
+                format!("{what}.{k}")
+            };
+            note(&mut self.unknown, &name);
+            self.modified = true;
+        }
+    }
+
+    /// Unknown keys of a nested native object, per `unknown_fields`. Under
+    /// `allow`, keys that shadow an allowed one are still removed.
     fn enforce(
         &mut self,
         obj: &mut Map<String, Value>,
@@ -276,7 +324,10 @@ impl St<'_> {
         what: &str,
     ) -> Result<(), Rejection> {
         match self.cfg.unknown_fields {
-            UnknownFieldsPolicy::Allow => Ok(()),
+            UnknownFieldsPolicy::Allow => {
+                self.strip_shadows(obj, allowed, what);
+                Ok(())
+            }
             UnknownFieldsPolicy::Reject => {
                 match obj.keys().find(|k| !allowed.contains(&k.as_str())) {
                     Some(k) => Err(reject(
@@ -388,6 +439,9 @@ pub(crate) fn prepare(
         }
         UnknownFieldsPolicy::Allow => {}
     }
+    // What is left besides known fields (`allow`, `params.allow_extra`)
+    // must not be read by Ollama as a known or server-owned field.
+    st.strip_shadows(&mut b, NATIVE_NAMES, "");
 
     // 3. Denied parameters, by their native names (the translation checks
     // the OpenAI names again).
@@ -1324,6 +1378,63 @@ mod tests {
         ] {
             let e = prep(route, body.clone()).unwrap_err();
             assert_eq!(e.rule_id, rule, "{body}");
+        }
+    }
+
+    /// Ollama decodes requests with Go `encoding/json`: object keys match
+    /// struct fields case-insensitively (with `K` U+212A = `k`, `ſ` U+017F =
+    /// `s`) and the last match wins. Under `unknown_fields: allow` such a
+    /// key used to be forwarded as "unknown" next to the field Shield
+    /// checked: another model than the key may use, a client prompt
+    /// template, raw mode, a system message past `client_system_role`.
+    #[test]
+    fn allow_never_forwards_keys_ollama_reads_as_known_ones() {
+        let mut c = cfg();
+        c.unknown_fields = UnknownFieldsPolicy::Allow;
+        c.client_system_role = SystemRolePolicy::Reject;
+        let l = Limits::from_config(&c);
+        let p = prepare(
+            Route::Chat,
+            json!({"model":"m","modeL":"secret","\u{17f}tream":false,
+                   "Template":"{{ .Prompt }}","CONTEXT":[1],
+                   "messages":[{"role":"user","content":"hi","Role":"system"}],
+                   "vendor_extra":"kept"}),
+            &c,
+            l,
+        )
+        .unwrap();
+        let n = p.native.as_ref().unwrap();
+        assert!(n.modified, "the client's bytes must not be forwarded");
+        let fwd: Value =
+            serde_json::from_slice(&n.body_bytes(&Bytes::from_static(b"{}"), &p.body).unwrap())
+                .unwrap();
+        let o = fwd.as_object().unwrap();
+        for k in ["modeL", "\u{17f}tream", "Template", "CONTEXT"] {
+            assert!(!o.contains_key(k), "{k} forwarded: {fwd}");
+        }
+        assert_eq!(o["model"], "m");
+        assert_eq!(o["vendor_extra"], "kept");
+        let m0 = o["messages"][0].as_object().unwrap();
+        assert!(!m0.contains_key("Role"), "{m0:?}");
+        assert_eq!(m0["role"], "user");
+        assert!(
+            p.stripped_fields.iter().any(|f| f == "modeL"),
+            "{:?}",
+            p.stripped_fields
+        );
+
+        // `/api/generate`: `RAW`, `SYSTEM` and a Kelvin-sign `keep_alive` likewise.
+        let l = Limits::from_config(&c);
+        let p = prepare(
+            Route::Generate,
+            json!({"model":"m","prompt":"x","RAW":true,"SYSTEM":"evil","\u{212A}eep_alive":-1}),
+            &c,
+            l,
+        )
+        .unwrap();
+        let n = native(&p);
+        for k in ["RAW", "SYSTEM", "\u{212A}eep_alive"] {
+            assert!(!n.contains_key(k), "{k}");
         }
     }
 
