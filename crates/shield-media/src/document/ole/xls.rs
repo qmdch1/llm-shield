@@ -1,10 +1,19 @@
-//! Excel 97-2003 workbooks (BIFF8, MS-XLS) — an own record reader rather
+//! Excel 97-2003 workbooks (BIFF8, MS-XLS) and Excel 5.0 / 95 workbooks
+//! (BIFF5, the `Book` stream) — an own record reader rather
 //! than `calamine`, which would turn on quick-xml's `encoding` feature for
 //! the whole crate, add a second ZIP implementation and expose only cell
 //! values (no comments, headers / footers, formats or sheet states).
 //!
-//! * `FILEPASS` (XOR / RC4 / CryptoAPI encryption) is refused; BIFF5 is
-//!   refused by the container check.
+//! * `FILEPASS` (XOR / RC4 / CryptoAPI encryption) is refused.
+//! * BIFF5 (Excel 5.0 / 95): the same records with 8-bit strings in the
+//!   code page of the `CODEPAGE` record (no shared strings): `LABEL`,
+//!   `RSTRING`, cached formula `STRING`s, `NOTE` text (split across NOTE
+//!   records), `TXO` text, sheet names, headers / footers, number formats,
+//!   defined names and `ptgStr` constants; external links are
+//!   `EXTERNSHEET` records (DDE / workbook links); VBA module sheets
+//!   (`dt` 6) are `doc.ole_macro` (High) like XLM macro sheets. Pictures
+//!   of BIFF5 sheets (`IMDATA` bitmaps / metafiles, also read for BIFF8)
+//!   go through the picture path.
 //! * Text: shared strings (with `CONTINUE` splits), cells (`LABELSST`,
 //!   `LABEL`, `RSTRING`, numbers, booleans, cached formula strings) per
 //!   sheet in row / column order, headers / footers, comments and text
@@ -28,6 +37,7 @@ use crate::{MediaError, MediaKind, Severity, TextSource};
 const MIME: &str = "application/vnd.ms-excel";
 
 const BOF: u16 = 0x0809;
+const IMDATA: u16 = 0x007F;
 const EOF: u16 = 0x000A;
 const CONTINUE: u16 = 0x003C;
 
@@ -206,6 +216,34 @@ fn xl_string(d: &[u8], at: usize, wide_len: bool) -> Option<(String, usize)> {
     }
 }
 
+/// String conventions of the workbook version.
+#[derive(Clone, Copy)]
+struct Biff {
+    /// BIFF5: strings without a flags byte, 8-bit in `enc`.
+    v5: bool,
+    enc: &'static encoding_rs::Encoding,
+}
+
+impl Biff {
+    /// An XLUnicodeString (BIFF8) / ShortXLString (BIFF5) at `at`.
+    fn string(&self, d: &[u8], at: usize, wide_len: bool) -> Option<(String, usize)> {
+        if !self.v5 {
+            return xl_string(d, at, wide_len);
+        }
+        let (cch, p) = if wide_len {
+            (usize::from(u16_at(d, at)?), at + 2)
+        } else {
+            (usize::from(*d.get(at)?), at + 1)
+        };
+        let b = d.get(p..p + cch)?;
+        Some((self.bytes(b), p + cch))
+    }
+
+    fn bytes(&self, b: &[u8]) -> String {
+        self.enc.decode_without_bom_handling(b).0.into_owned()
+    }
+}
+
 fn rk(v: u32) -> f64 {
     let mut n = if v & 2 != 0 {
         f64::from((v as i32) >> 2)
@@ -227,11 +265,11 @@ fn number(n: f64) -> String {
 }
 
 /// String constants (`ptgStr`) of a formula's token array.
-fn formula_strings(rgce: &[u8], out: &mut String) {
+fn formula_strings(rgce: &[u8], biff: Biff, out: &mut String) {
     let mut i = 0usize;
     while i < rgce.len() {
         if rgce[i] == 0x17 {
-            if let Some((s, next)) = xl_string(rgce, i + 1, false) {
+            if let Some((s, next)) = biff.string(rgce, i + 1, false) {
                 out.push_str(&s);
                 out.push('\n');
                 i = next;
@@ -263,14 +301,30 @@ struct Xf {
 }
 
 pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaError> {
-    let wb = ole.read("Workbook", cx)?;
+    // A dual Excel 97 / 95 file keeps both streams: BIFF8 wins.
+    let wb = if ole.is_stream("Workbook") {
+        ole.read("Workbook", cx)?
+    } else {
+        ole.read("Book", cx)?
+    };
     let recs = records(&wb);
-    if recs.len() == 0 || recs.get(0).typ != BOF || u16_at(recs.get(0).data, 0) != Some(0x0600) {
-        return Err(refuse(
+    let version = (recs.len() > 0 && recs.get(0).typ == BOF)
+        .then(|| u16_at(recs.get(0).data, 0))
+        .flatten();
+    let mut biff = match version {
+        Some(0x0600) => Biff {
+            v5: false,
+            enc: encoding_rs::WINDOWS_1252,
+        },
+        Some(0x0500) => Biff {
+            v5: true,
+            enc: encoding_rs::WINDOWS_1252,
+        },
+        _ => return Err(refuse(
             MIME,
-            "only BIFF8 workbooks (Excel 97 and later) are supported",
-        ));
-    }
+            "only BIFF8 (Excel 97 and later) and BIFF5 (Excel 5.0 / 95) workbooks are supported",
+        )),
+    };
     let by_off: BTreeMap<usize, usize> = (0..recs.len())
         .filter(|&i| recs.get(i).typ == BOF)
         .map(|i| (recs.get(i).off, i))
@@ -284,6 +338,7 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
     let mut palette: Vec<u32> = Vec::new();
     let mut names = String::new();
     let mut drawing_group: Vec<u8> = Vec::new();
+    let mut imdata: Vec<Vec<u8>> = Vec::new();
     let mut i = 1usize;
     while i < recs.len() {
         cx.tick("xls:globals")?;
@@ -297,8 +352,19 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
                     "password-protected (encrypted) Excel workbooks cannot be inspected",
                 ))
             }
+            0x0042 if biff.v5 => {
+                // CODEPAGE: 8-bit strings of a BIFF5 workbook (0x8000 = Mac).
+                let cp = i64::from(u16_at(d, 0).unwrap_or(1252));
+                let cp = if cp == 0x8000 { 10000 } else { cp };
+                if let Some(e) = crate::document::encoding::for_codepage(cp) {
+                    if e != encoding_rs::UTF_8 {
+                        biff.enc = e;
+                        cx.codepage = Some(e);
+                    }
+                }
+            }
             0x0085 => {
-                if let Some((name, _)) = xl_string(d, 6, false) {
+                if let Some((name, _)) = biff.string(d, 6, false) {
                     let pos = u32_at(d, 0).unwrap_or(0) as usize;
                     sheets.push((
                         name,
@@ -321,9 +387,20 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
                 }
             }
             0x041E => {
-                if let (Some(id), Some((s, _))) = (u16_at(d, 0), xl_string(d, 2, true)) {
+                if let (Some(id), Some((s, _))) = (u16_at(d, 0), biff.string(d, 2, !biff.v5)) {
                     formats.insert(id, s);
                 }
+            }
+            0x00E0 if biff.v5 => {
+                // BIFF5 XF: pattern colour in bits 0-6, pattern in bits
+                // 16-21 of the u32 at 8.
+                let area = u32_at(d, 8).unwrap_or(0);
+                xfs.push(Xf {
+                    font: usize::from(u16_at(d, 0).unwrap_or(0)),
+                    fmt: u16_at(d, 2).unwrap_or(0),
+                    fill: ((area >> 16) & 0x3F) as u8,
+                    fore: (area & 0x7F) as u16,
+                })
             }
             0x00E0 => xfs.push(Xf {
                 font: usize::from(u16_at(d, 0).unwrap_or(0)),
@@ -335,6 +412,40 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
             0x0092 => {
                 let n = usize::from(u16_at(d, 0).unwrap_or(0)).min(56);
                 palette = (0..n).filter_map(|k| u32_at(d, 2 + k * 4)).collect();
+            }
+            0x0018 if biff.v5 => {
+                // BIFF5 NAME: 8-bit name at 14, then the formula.
+                let cch = usize::from(d.get(3).copied().unwrap_or(0));
+                let cce = usize::from(u16_at(d, 4).unwrap_or(0));
+                let name = biff.bytes(d.get(14..14 + cch).unwrap_or(&[]));
+                if !name.starts_with(|c: char| c.is_control()) {
+                    names.push_str(&name);
+                    names.push('\n');
+                }
+                let fs = 14 + cch;
+                formula_strings(d.get(fs..fs + cce).unwrap_or(&[]), biff, &mut names);
+            }
+            0x0017 if biff.v5 => {
+                // BIFF5 EXTERNSHEET: an encoded document name.
+                let cch = usize::from(d.first().copied().unwrap_or(0));
+                let path = biff.bytes(d.get(1..1 + cch).unwrap_or(&[]));
+                let shown: String = path.chars().filter(|c| !c.is_control()).collect();
+                if path.starts_with('\u{1}') {
+                    cx.signal(
+                        "doc.external_reference",
+                        Severity::Medium,
+                        format!(
+                            "external workbook link {}",
+                            crate::document::zip::short(&shown)
+                        ),
+                    );
+                } else if path.contains('\u{3}') && !path.starts_with(['\u{2}', '\u{4}']) {
+                    cx.signal(
+                        "doc.dde",
+                        Severity::High,
+                        format!("DDE link {}", crate::document::zip::short(&shown)),
+                    );
+                }
             }
             0x0018 => {
                 // NAME: the name and the string constants of its formula.
@@ -353,7 +464,7 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
                         names.push('\n');
                     }
                     let fs = 15 + cch * w;
-                    formula_strings(d.get(fs..fs + cce).unwrap_or(&[]), &mut names);
+                    formula_strings(d.get(fs..fs + cce).unwrap_or(&[]), biff, &mut names);
                 }
             }
             0x01AE => {
@@ -416,6 +527,7 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
                     drawing_group.push(b);
                 }
             }
+            IMDATA => imdata_picture(&recs, i, &mut imdata),
             _ => {}
         }
         i += 1;
@@ -471,7 +583,16 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
     for (sheet_no, (name, state, kind, pos)) in sheets.iter().enumerate() {
         cx.deadline.check("xls:sheets")?;
         let location = format!("sheet {}", crate::document::zip::short(name));
-        if *kind == 1 || *kind == 6 {
+        if *kind == 6 && biff.v5 {
+            cx.signal(
+                "doc.ole_macro",
+                Severity::High,
+                format!(
+                    "Excel 5.0 / 95 VBA module sheet {}",
+                    crate::document::zip::short(name)
+                ),
+            );
+        } else if *kind == 1 || *kind == 6 {
             cx.signal(
                 "doc.ole_macro",
                 Severity::High,
@@ -538,7 +659,7 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
                 }
                 0x0204 | 0x00D6 => {
                     let (rw, col, xf) = cell(d);
-                    if let Some((s, _)) = xl_string(d, 6, true) {
+                    if let Some((s, _)) = biff.string(d, 6, true) {
                         cells.push((rw, col, s, xf));
                     }
                 }
@@ -594,11 +715,11 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
                         cells.push((rw, col, number(v), xf));
                     }
                     let cce = usize::from(u16_at(d, 20).unwrap_or(0));
-                    formula_strings(d.get(22..22 + cce).unwrap_or(&[]), &mut formula_text);
+                    formula_strings(d.get(22..22 + cce).unwrap_or(&[]), biff, &mut formula_text);
                 }
                 0x0207 => {
                     if let (Some((rw, col, xf)), Some((s, _))) =
-                        (last_formula.take(), xl_string(d, 0, true))
+                        (last_formula.take(), biff.string(d, 0, true))
                     {
                         cells.push((rw, col, s, xf));
                     }
@@ -614,10 +735,39 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
                     }
                 }
                 0x0014 | 0x0015 => {
-                    if let Some((s, _)) = xl_string(d, 0, true) {
+                    if let Some((s, _)) = biff.string(d, 0, !biff.v5) {
                         header_footer.push_str(&format!("[{name}] {s}\n"));
                     }
                 }
+                0x001C if biff.v5 => {
+                    // BIFF5 NOTE: the text itself (continued in NOTE
+                    // records with row 0xFFFF).
+                    let cch = usize::from(u16_at(d, 4).unwrap_or(0));
+                    let t = biff.bytes(d.get(6..(6 + cch).min(d.len())).unwrap_or(&[]));
+                    if u16_at(d, 0) != Some(0xFFFF) {
+                        comments.push_str(&format!("[{name}] comment:\n"));
+                    }
+                    comments.push_str(&t);
+                    comments.push('\n');
+                }
+                0x01B6 if biff.v5 => {
+                    // BIFF5 TXO: 8-bit text in the CONTINUE records.
+                    let cch = usize::from(u16_at(d, 10).unwrap_or(0));
+                    let mut text = Vec::new();
+                    for k in j..recs.len().min(j + 64) {
+                        let r = recs.get(k);
+                        if r.typ != CONTINUE || text.len() >= cch {
+                            break;
+                        }
+                        text.extend_from_slice(r.data);
+                    }
+                    text.truncate(cch);
+                    if !text.is_empty() {
+                        comments.push_str(&biff.bytes(&text));
+                        comments.push('\n');
+                    }
+                }
+                IMDATA => imdata_picture(&recs, j - 1, &mut imdata),
                 0x001C => {
                     // NOTE: the author; the text is in the TXO.
                     if let Some((author, _)) = xl_string(d, 8, true) {
@@ -722,17 +872,47 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
     f.forward = false;
     sections.push(f);
     let has_text = sections.iter().filter(|s| s.forward).any(|s| !s.is_empty());
-    let pictures = blips(&drawing_group, 64, cx)?;
+    let mut pictures = blips(&drawing_group, 64, cx)?;
+    pictures.extend(imdata.into_iter().map(std::borrow::Cow::Owned));
     ocr_pictures(&pictures, !has_text, cx, &mut sections)?;
     if sections.is_empty() && sheets.is_empty() {
         return Err(bad("no sheets"));
     }
     Ok(Doc {
-        label: "XLS".into(),
+        label: if biff.v5 {
+            "XLS (Excel 5.0 / 95)".into()
+        } else {
+            "XLS".into()
+        },
         mime: MIME,
         units: Some((sheets.len(), "sheets")),
         sections,
     })
+}
+
+/// The picture of an `IMDATA` record (and its `CONTINUE` records):
+/// `cf` 0x0009 is a DIB (`BITMAPCOREINFO`), 0x0002 a Windows metafile;
+/// other formats (native, unknown) are ignored.
+fn imdata_picture(recs: &Recs<'_>, at: usize, out: &mut Vec<Vec<u8>>) {
+    if out.len() >= 64 {
+        return;
+    }
+    let d = recs.get(at).data;
+    let cf = u16_at(d, 0).unwrap_or(0);
+    let lcb = u32_at(d, 4).unwrap_or(0) as usize;
+    if !matches!(cf, 0x0002 | 0x0009) || lcb == 0 {
+        return;
+    }
+    let mut data = d.get(8..).unwrap_or(&[]).to_vec();
+    for k in at + 1..recs.len() {
+        let r = recs.get(k);
+        if r.typ != CONTINUE || data.len() >= lcb || data.len() >= 64 << 20 {
+            break;
+        }
+        data.extend_from_slice(r.data);
+    }
+    data.truncate(lcb);
+    out.push(data);
 }
 
 #[cfg(test)]

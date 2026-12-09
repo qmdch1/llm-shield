@@ -1,7 +1,8 @@
 //! Document inspection: PDF, Office Open XML (DOCX / XLSX / PPTX),
 //! OpenDocument (ODT / ODS / ODP), Hancom HWP 5 / HWPX, legacy binary
-//! Office (DOC / XLS / PPT), RTF, e-mail (Outlook MSG, RFC 5322 / MIME
-//! `.eml`, attachments inspected as nested items) and plain-text formats.
+//! Office (DOC incl. Word 6 / 95, XLS incl. Excel 5 / 95, PPT), RTF,
+//! e-mail (Outlook MSG, RFC 5322 / MIME `.eml`, attachments inspected as
+//! nested items) and plain-text formats.
 //!
 //! Every document is parsed **inside Shield** by pure-Rust code written for
 //! hostile input; the original bytes are never forwarded. The extracted
@@ -15,7 +16,7 @@
 //!    another format is refused ([`MediaError::MimeMismatch`]).
 //!    Refused outright ([`MediaError::UnsupportedFormat`]): encrypted
 //!    documents (password-protected OOXML / HWP / HWPX / DOC / XLS / PPT,
-//!    distribution-protected HWP, DRM), HWP 3.x, Excel 5/95 and Word 6/95,
+//!    distribution-protected HWP, DRM), HWP 3.x, Word 2, PowerPoint 95,
 //!    other OLE compound files (Visio, MSI, ...), macro-enabled OOXML
 //!    (DOCM, XLSM, XLSB, PPTM, add-ins and templates), archives (ZIP, 7z,
 //!    RAR, gzip, tar, ...), executables, images (send them as image parts),
@@ -43,7 +44,9 @@
 //!    it) and every HWPX section / master page part, incl. memos, hidden
 //!    comments, form objects and equations (see `ole/hwp.rs`, `hwpx.rs`);
 //!    the whole DOC piece table (body, foot- / endnotes, headers /
-//!    footers, comments, text boxes, field codes), XLS shared strings,
+//!    footers, comments, text boxes, field codes; Word 6 / 95 8-bit text
+//!    in the code page of its language, fast-saved or not), XLS shared
+//!    strings (BIFF5: 8-bit cells in the `CODEPAGE` code page),
 //!    cells of every sheet, headers / footers, comments / text boxes,
 //!    defined names, and every PPT text atom (slides, notes, masters,
 //!    comments); OLE summary-information properties; e-mail headers
@@ -181,11 +184,14 @@
 //!   glyph procedures is not extracted (it is not forwarded either).
 //! * Embedded files (PDF attachments, embedded Office packages) are not
 //!   opened: attachments are High signals, chart workbooks Low.
-//! * Legacy Office: Word 6 / 95, Word 2 and Excel 5 / 95 are refused; DOC
-//!   character styles are not resolved (direct formatting only) and table
-//!   cell shading is not read (white text in cells is Medium); PPT hidden
-//!   slides are not reported; text beyond 2-4x `max_text_bytes` is not
-//!   read (it could not be forwarded anyway, `doc.text_truncated`).
+//! * Legacy Office: Word 2, PowerPoint 95 and Excel 4 and older are
+//!   refused; DOC character styles are not resolved (direct formatting
+//!   only) and table cell shading is not read (white text in cells is
+//!   Medium); Word 6 / 95 pictures (PICF data) are not read and Word 95
+//!   highlighting is not known (white text on a highlight counts as
+//!   hidden); PPT hidden slides are not reported; text beyond 2-4x
+//!   `max_text_bytes` is not read (it could not be forwarded anyway,
+//!   `doc.text_truncated`).
 //! * Encrypted documents are refused. HWP 5 / HWPX hidden-text checks know
 //!   character shapes and (HWPX) cell / shape fills, not page layout:
 //!   white text on a picture or an unknown fill is Medium, not High.
@@ -364,7 +370,8 @@ pub struct DocumentFormats {
     pub rtf: bool,
     /// Hancom HWP 5 and HWPX.
     pub hwp: bool,
-    /// Legacy binary Office: DOC, XLS (BIFF8), PPT.
+    /// Legacy binary Office: DOC (Word 97+ and Word 6 / 95), XLS (BIFF8
+    /// and BIFF5), PPT.
     pub legacy_office: bool,
     /// Text (UTF-8 / UTF-16, legacy encodings): plain, Markdown, CSV /
     /// TSV, JSON, XML, YAML, source code, ...
@@ -1178,5 +1185,7 @@ pub(crate) fn test_ctx_deadline<R>(deadline: Deadline, f: impl FnOnce(&mut Ctx<'
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_legacy;
 #[cfg(test)]
 mod tests_pictures;

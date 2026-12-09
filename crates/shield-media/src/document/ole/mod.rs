@@ -8,8 +8,8 @@
 //! bounded by the per-stream and per-document decompression budgets.
 //!
 //! The kind is decided from the streams: `FileHeader` with the HWP
-//! signature (HWP), `WordDocument` (DOC), `Workbook` (XLS; Excel 5/95
-//! `Book` is refused), `PowerPoint Document` (PPT), `__substg1.0_*`
+//! signature (HWP), `WordDocument` (DOC, also Word 6 / 95), `Workbook`
+//! or `Book` (XLS, BIFF8 / BIFF5), `PowerPoint Document` (PPT), `__substg1.0_*`
 //! property streams (Outlook MSG, see `document/email`). Refused:
 //! password-protected OOXML (`EncryptionInfo` + `EncryptedPackage`),
 //! Visio, MSI, Works, and anything else.
@@ -161,10 +161,8 @@ pub(crate) fn classify(ole: &mut Ole<'_>, cx: &mut Ctx<'_>) -> Result<OleKind, M
         return Ok(OleKind::Xls);
     }
     if ole.is_stream("Book") {
-        return Err(refuse(
-            "application/vnd.ms-excel",
-            "Excel 5.0 / 95 workbooks (BIFF5) are not supported",
-        ));
+        // Excel 5.0 / 95 (BIFF5).
+        return Ok(OleKind::Xls);
     }
     if ole.is_stream("PowerPoint Document") {
         return Ok(OleKind::Ppt);
