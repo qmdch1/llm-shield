@@ -3034,6 +3034,7 @@ dependencies = [
 name = "shield-notify"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "axum",
  "hex",
  "hmac",
