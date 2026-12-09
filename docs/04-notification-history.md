@@ -67,6 +67,7 @@ X-Shield-Signature: v1=<hex(HMAC_SHA256(secret, timestamp + "." + body))>   # wh
 | `system.degraded` | Problems with Shield itself: detector failure, a switch to fail-open, an optional component that disabled itself (rule `component_disabled`: admin or egress listener, kernel drop, integrity prompts file, notify target, history store, canary file), a full disk pausing history inserts |
 | `system.checkpoint` | A signed audit-chain checkpoint (about 96 a day). Delivered only to targets whose `types` list this type explicitly (`system.checkpoint` or `system.*`); a target with no `types` or `*` does not receive it |
 | `system.model_integrity` | Upstream refusal integrity check (D120) failed (critical) or recovered. Sudden drop in refusal rate, drop versus baseline, `/v1/models` mismatch |
+| `system.config_reload` | The configuration was reloaded: rule `config_reload.applied` (info) or `config_reload.rejected` (medium), category `other.config_reload`. Carries key names, never values (Korean label "설정 다시 읽기") |
 
 `evidence` always contains only a masked excerpt (up to 200 characters).
 
@@ -91,13 +92,14 @@ notify:
   max_pending_per_target: 10000          # 0 = unlimited
 ```
 
-Or from the command line (edits the config file; restart to apply):
+Or from the command line (edits the config file; apply with `shield reload`):
 `shield set alert https://alert.corp.local/shield [--min-severity high]`,
 `shield unset alert <url>|all`, `shield test alert`.
 
 Do not pass the signing secret on the command line (`--secret S`): it ends up in shell history and
 in the process list (`ps`). Put `secret: ${SOC_HOOK_SECRET}` in the config instead; `${VAR}` is
-substituted from the environment at startup (an undefined variable is a startup error), so set
+substituted from the process environment at startup and on a reload (an undefined variable is a
+startup error and rejects a reload), so set
 `SOC_HOOK_SECRET` in the service environment (systemd `EnvironmentFile=` with mode 0600, or the
 container's env file).
 
@@ -228,6 +230,8 @@ POST /admin/deliveries/{id}/retry
 GET  /admin/audit/verify                      # full hash chain walk (see section 7)
 POST /admin/blocks/{target}/forgive           # reset strikes and level of a principal without a block
 GET  /admin/status                            # degraded components, history mode, notify state (`ok` is false when anything is degraded)
+GET  /admin/metrics                           # JSON; Prometheus text with ?format=prometheus (see INSTALL.md)
+POST /admin/reload                            # re-read the config file: 200 applied, 422 rejected, 503 unavailable
 ```
 
 `POST /admin/blocks/{target}/release` also clears the principal's strikes, escalation level and risk score ([06](06-auto-block.md)).

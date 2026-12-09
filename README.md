@@ -4,9 +4,10 @@ A **Rust security proxy** that sits in front of on-prem LLMs (vLLM, Ollama, llam
 
 - **Blocks attacks automatically**: detects and blocks prompt injection, jailbreaks, protocol attacks, and resource abuse.
 - **Stops data from leaking out on its own**: response DLP, a default-deny egress guard, and request-context binding stop data from leaving when no request asked for it.
-- **Inspects images, audio and files**: OCR (Korean, English, Chinese, Japanese) of images and scanned pages, speech-to-text of audio, hidden-text extraction of PDF/Office/OpenDocument/RTF/HWP files, all inside Shield and through the same detectors as typed text; the model receives only what was inspected (re-encoded image, normalised audio, extracted text), attacks are blocked and anything that cannot be inspected is refused. Needs about 1 GB of models: `shield models fetch` (the Docker image includes them).
-- **Honest limits**: adversarial image and audio perturbations are only weakened, not removed; OCR reads Korean, English, Chinese and Japanese (other scripts poorly); video is refused. See [05, section T](docs/05-defense-techniques.md).
+- **Inspects images, audio and files**: OCR (Korean, English, Chinese, Japanese) of images and scanned pages, speech-to-text of audio, hidden-text extraction of PDF/Office/OpenDocument/RTF/HWP files and e-mail with its attachments, all inside Shield and through the same detectors as typed text; the model receives only what was inspected (re-encoded image, normalised audio, extracted text), attacks are blocked and anything that cannot be inspected is refused. Needs about 1 GB of models: `shield models fetch` (the Docker image includes them).
+- **Honest limits**: adversarial image and audio perturbations are only weakened, not removed; OCR reads Korean, English, Chinese and Japanese (other scripts poorly); video is refused; the Responses API history re-inspected on a continuation is bounded, so the middle of a long chain drops out. See [05, section T](docs/05-defense-techniques.md).
 - **Alerts and history**: blocked events are sent to registered webhook hosts and stored in a tamper-evident (hash-chained) history database.
+- **Operations without restarts**: `shield reload` (or SIGHUP) applies changed keys, certificates and limits while requests keep running; `/admin/metrics` also speaks Prometheus.
 
 > **Status**: the proxy, inbound detection and policy, response DLP, history (hash chain), webhook alerts, auto-block, admin API, Egress Guard, guard-model integration (Llama Guard / TEI), tool-call guard, mTLS / JWT auth, and the one-command setup (`shield start`, `shield set`, `shield status`) are implemented. See [08. Implementation](docs/08-implementation.md). Upgrading from 0.1.0? Defaults and behaviour changed: read [Upgrading from 0.1.0](docs/INSTALL.md#upgrading-from-010) first.
 
@@ -21,7 +22,7 @@ A **Rust security proxy** that sits in front of on-prem LLMs (vLLM, Ollama, llam
 | Messages | `system` / `developer` / `user` / `assistant` / `tool` content, reasoning text, `name` |
 | Tools | tool names, descriptions and JSON-schema keys/descriptions, tool results (`tool` messages, `function_call_output`) |
 | Other request fields | `stop`, `user`, `metadata`, `suffix`, `response_format` / `guided_*` / `text.format` schemas |
-| Responses API | `input` (string or items), `instructions`, function-call items |
+| Responses API | `input` (string or items), `instructions`, function-call items, and with `previous_response_id` the stored (bounded) history of the conversation |
 | Ollama native | `messages`, `prompt`, `system`, `suffix`, `tools` |
 | Image, audio, file input | the text extracted from them (below) |
 
@@ -31,12 +32,13 @@ Before detection, text is normalised so hidden attacks are unwrapped: base64, he
 
 | Kind | Accepted formats (extensions) | What is checked | What the model receives |
 |---|---|---|---|
-| Image | PNG (`.png`), JPEG (`.jpg`, `.jpeg`), GIF (`.gif`, up to 16 frames), WebP (`.webp`) | OCR of Korean, English, Chinese and Japanese text, including low-contrast, inverted, small and transparent-area text and later animation frames; text in EXIF / PNG text / XMP metadata | The re-encoded image (resized, metadata removed) |
-| Document | PDF (`.pdf`); Word, Excel, PowerPoint (`.docx`, `.dotx`, `.xlsx`, `.xltx`, `.pptx`, `.ppsx`, `.potx`); OpenDocument (`.odt`, `.ott`, `.ods`, `.ots`, `.odp`, `.otp`); RTF (`.rtf`); Hancom HWP 5 and HWPX (`.hwp`, `.hwpx`); legacy Office (`.doc`, `.xls`, `.ppt`) | All text, including hidden text (white, invisible, under 1 pt, off-page, hidden layers, `w:vanish`, hidden sheets, HWP hidden text and memos), comments, notes, headers, metadata; scanned pages by OCR (including JPX, JBIG2 and CCITT scans); JavaScript, macros (legacy Office VBA with code too), scripts, external templates, DDE, embedded objects and launch actions are blocked | The extracted text |
-| Text file | UTF-8 / UTF-16 text, or text in a legacy encoding (EUC-KR / CP949, Shift_JIS, EUC-JP, ISO-2022-JP, GBK, Big5, windows-1252; ambiguous or contradictory text is refused): `.txt`, `.md`, `.csv`, `.tsv`, `.json`, `.jsonl`, `.xml`, `.html`, `.yaml`, `.log`, source code (`.py`, `.js`, `.ts`, `.rs`, `.go`, `.java`, `.sql`, `.sh`, ...) | The full text (HTML / JSON / XML also decoded) | The text |
-| Audio | WAV (`.wav`), MP3 (`.mp3`), up to 120 s | Speech-to-text (Whisper, Korean and English), text in ID3 / RIFF tags; inaudible ultrasonic content is removed and reported | The normalised 16 kHz mono WAV that was transcribed |
+| Image | PNG (`.png`), JPEG (`.jpg`, `.jpeg`), GIF (`.gif`, up to 16 frames), WebP (`.webp`), BMP (`.bmp`, `.dib`), TIFF / BigTIFF (`.tif`, `.tiff`, up to 16 pages) | OCR of Korean, English, Chinese and Japanese text, including low-contrast, inverted, small and transparent-area text, later animation frames and every TIFF page; text in EXIF / PNG text / XMP metadata | The re-encoded image (first frame or page, resized, metadata removed) |
+| Document | PDF (`.pdf`); Word, Excel, PowerPoint (`.docx`, `.dotx`, `.xlsx`, `.xltx`, `.pptx`, `.ppsx`, `.potx`); OpenDocument (`.odt`, `.ott`, `.ods`, `.ots`, `.odp`, `.otp`); RTF (`.rtf`); Hancom HWP 5 and HWPX (`.hwp`, `.hwpx`); legacy Office (`.doc`, `.xls`, `.ppt`, including Word 6/95 and Excel 5/95) | All text, including hidden text (white, invisible, under 1 pt, off-page, hidden layers, `w:vanish`, hidden sheets, HWP hidden text and memos), comments, notes, headers, metadata; scanned pages by OCR (including JPX, JBIG2 and CCITT scans); embedded pictures by OCR, WMF / EMF pictures by reading their text records; JavaScript, macros (legacy Office VBA with code too), scripts, external templates, DDE, embedded objects and launch actions are blocked | The extracted text |
+| E-mail | Outlook `.msg`, `.eml` (RFC 5322 / MIME) | Headers, plain / HTML / RTF bodies, and every attachment (documents, pictures, attached messages), inspected recursively; an attachment that cannot be inspected blocks | The extracted text of the message and its attachments |
+| Text file | UTF-8 / UTF-16 text, or text in a legacy encoding (EUC-KR / CP949, Shift_JIS, EUC-JP, ISO-2022-JP, GBK, Big5, and the Windows, ISO-8859, KOI8, IBM866 and Mac single-byte code pages; ambiguous or contradictory text is refused): `.txt`, `.md`, `.csv`, `.tsv`, `.json`, `.jsonl`, `.xml`, `.html`, `.yaml`, `.log`, source code (`.py`, `.js`, `.ts`, `.rs`, `.go`, `.java`, `.sql`, `.sh`, ...) | The full text (HTML / JSON / XML also decoded) | The text |
+| Audio | WAV (`.wav`), MP3 (`.mp3`), FLAC (`.flac`), Ogg Vorbis or Ogg FLAC (`.ogg`, `.oga`), M4A / MP4 / 3GP audio with AAC-LC or ALAC (`.m4a`, `.mp4`, `.m4b`, `.3gp`), ADTS AAC (`.aac`), up to 120 s | Speech-to-text (Whisper, Korean and English), text in the file's tags and metadata; inaudible ultrasonic content is removed and reported | The normalised 16 kHz mono WAV that was transcribed |
 
-Refused: remote image URLs and file ids (Shield cannot inspect what it does not receive), video, SVG, TIFF, BMP, HEIC, EPS/PostScript, macro-enabled OOXML (`.docm`, `.xlsm`, `.pptm`), encrypted, DRM or distribution-protected documents (PDF, Office, HWP), HWP 3, Word 6/95 and older, Excel 5/95, PowerPoint 95, Outlook `.msg`, Visio, archives (`.zip`, `.7z`, `.rar`, `.tar`), executables, undeclared non-Western single-byte text, and FLAC/Ogg/M4A audio. BMP, WMF and EMF pictures inside a document are skipped, not OCR'd.
+Refused: remote image URLs and file ids (Shield cannot inspect what it does not receive), video, SVG, HEIC, AVIF, ICO, EPS/PostScript, macro-enabled OOXML (`.docm`, `.xlsm`, `.pptm`), encrypted, DRM or distribution-protected documents (PDF, Office, HWP), HWP 3, Word 2, Excel 4 and older, PowerPoint 95, Visio, archives (`.zip`, `.7z`, `.rar`, `.tar`), executables, text whose encoding cannot be determined, and Opus, Speex, AIFF, CAF, AMR or WMA audio.
 
 An attack found anywhere is blocked (403) and counts toward auto-block; anything that cannot be inspected is refused. **Responses** are inspected too: text, streamed deltas and tool-call arguments go through DLP (PII, secrets, canaries, system-prompt leaks, markdown-image exfiltration, dangerous code) and the tool-call guard.
 
@@ -54,7 +56,7 @@ shield set output mask                                                          
 shield start                                                                            # finds the LLM, creates the config, serves on :8443
 ```
 
-`shield status` shows the settings and whether the LLM is reachable; `shield test alert` sends a test alert. After changing a setting while Shield is running, restart it (SIGHUP does not reload the config). `shield --check` runs the startup pre-flight and lists optional components that would disable themselves. If the LLM runs on another machine, point Shield at it once with `shield set upstream http://<host>:<port>`.
+`shield status` shows the settings and whether the LLM is reachable; `shield test alert` sends a test alert. After changing a setting while Shield is running, apply it with `shield reload` (or `systemctl reload shield`, SIGHUP); the command lists any changed key that still needs a restart. `shield --check` runs the startup pre-flight and lists optional components that would disable themselves. If the LLM runs on another machine, point Shield at it once with `shield set upstream http://<host>:<port>`.
 
 To let an AI coding agent (Claude Code, Codex, Cursor) do this for you: `Install https://github.com/qmdch1/llm-shield in front of the LLM on my server. Follow AGENTS.md.`
 
@@ -150,7 +152,7 @@ cargo run --release -p shield-bench --features mimalloc -- --scenario stream --c
 | [08. Implementation](docs/08-implementation.md) | Crate layout, request processing order, extension points |
 | [09. Egress Guard](docs/09-egress-guard.md) | Forward proxy, allowlist, DNS pinning, request binding, deployment |
 | [10. Guard model](docs/10-guard-model.md) | Llama Guard / TEI classifier integration |
-| [Install guide](docs/INSTALL.md) | Binary, Docker, source, client configuration, shutdown and degraded mode, upgrade, uninstall |
+| [Install guide](docs/INSTALL.md) | Binary, Docker, source, client configuration, shutdown and degraded mode, reload, metrics, backups, upgrade, uninstall |
 | [Upgrading from 0.1.0](docs/INSTALL.md#upgrading-from-010) | Changed defaults, new error codes and behaviour changes operators must know |
 | [AGENTS.md](AGENTS.md) | Install procedure for AI agents |
 | [Example config](config/shield.example.yaml) | Full configuration file example |
@@ -159,8 +161,8 @@ cargo run --release -p shield-bench --features mimalloc -- --scenario stream --c
 
 | Stage | Scope |
 |---|---|
-| Done | Reverse proxy (incl. streaming), auth (API keys, mTLS, JWT), rate limits, rule detection, Korean PII / secret DLP, canaries, webhook alerts, history DB, auto-block, shadow mode, Egress Guard + request-context binding, nftables templates, guard models, tool-call guard, tenant prefix-cache isolation, stream shaping, daily/monthly token quotas, dangerous-code output scanning, detection CPU budget, kernel-level drop of repeat attackers (nftables), admin TLS/mTLS, long-stream and large-context robustness (idle timeouts, SSE keepalives, 128k-context limits), strikes from attack evidence only, graceful degradation of optional components, Ollama native API, OpenAI Responses API, image/audio/file inspection (OCR, speech-to-text, document text extraction), special-token neutralization, gzip/deflate/br/zstd upstream decoding, admin CLI (blocks, why, unblock, events) |
-| Next | ONNX classifier, hot reload, Prometheus metrics |
+| Done | Reverse proxy (incl. streaming), auth (API keys, mTLS, JWT), rate limits, rule detection, Korean PII / secret DLP, canaries, webhook alerts, history DB, auto-block, shadow mode, Egress Guard + request-context binding, nftables templates, guard models, tool-call guard, tenant prefix-cache isolation, stream shaping, daily/monthly token quotas, dangerous-code output scanning, detection CPU budget, kernel-level drop of repeat attackers (nftables), admin TLS/mTLS, long-stream and large-context robustness (idle timeouts, SSE keepalives, 128k-context limits), strikes from attack evidence only, graceful degradation of optional components, Ollama native API, OpenAI Responses API, image/audio/file inspection (OCR, speech-to-text, document text extraction), special-token neutralization, gzip/deflate/br/zstd upstream decoding, admin CLI (blocks, why, unblock, events), FLAC / Ogg / M4A / AAC audio, BMP / TIFF images, WMF / EMF pictures, e-mail (`.msg`, `.eml`), Word 6/95 and Excel 5/95, single-byte encoding detection, cross-turn inspection and cancel on the Responses API, Prometheus metrics, configuration reload without a restart |
+| Next | ONNX classifier |
 | Later | Video inspection, indirect-injection inspection, full DNS guard, admin UI, multi-tenant policies |
 
 ## License

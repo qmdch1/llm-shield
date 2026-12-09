@@ -48,6 +48,31 @@ tables)
   OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 -------------------------------------------------------------------------------
+Third-party libraries compiled into the binary
+-------------------------------------------------------------------------------
+
+Symphonia 0.6.1 (Mozilla Public License 2.0)
+
+  symphonia-core, symphonia-common, symphonia-metadata,
+  symphonia-format-isomp4, symphonia-format-ogg, symphonia-bundle-flac,
+  symphonia-codec-aac, symphonia-codec-alac and symphonia-codec-vorbis,
+  Copyright The Project Symphonia Developers, used unmodified under the
+  Mozilla Public License 2.0 (https://www.mozilla.org/MPL/2.0/). Source:
+  https://crates.io/crates/symphonia-core and
+  https://github.com/pdeljanov/Symphonia.
+
+tiff 0.11.3 (MIT License), Copyright The image-rs Developers
+
+fax 0.2.7 (MIT License), Copyright Sebastian K
+
+chardetng 0.1.17 (Apache License 2.0 OR MIT License), Henri Sivonen /
+Mozilla
+
+arc-swap 1.9.2 (MIT License OR Apache License 2.0)
+
+regex-lite 0.1.9 (MIT License OR Apache License 2.0)
+
+-------------------------------------------------------------------------------
 Test fixtures (source repository only, not in the binary)
 -------------------------------------------------------------------------------
 
