@@ -108,7 +108,14 @@ PaddleOCR PP-OCRv5 models (Apache License 2.0)
   ch_PP-OCRv5_det_mobile.onnx, korean_PP-OCRv5_rec_mobile.onnx,
   ppocrv5_korean_dict.txt, ch_PP-OCRv5_rec_mobile.onnx (Chinese/Japanese
   recogniser), ppocrv5_dict.txt, en_PP-OCRv5_rec_mobile.onnx,
-  ppocrv5_en_dict.txt
+  ppocrv5_en_dict.txt, latin_PP-OCRv5_rec_mobile.onnx,
+  ppocrv5_latin_dict.txt, cyrillic_PP-OCRv5_rec_mobile.onnx,
+  ppocrv5_cyrillic_dict.txt, arabic_PP-OCRv5_rec_mobile.onnx,
+  ppocrv5_arabic_dict.txt, devanagari_PP-OCRv5_rec_mobile.onnx,
+  ppocrv5_devanagari_dict.txt, th_PP-OCRv5_rec_mobile.onnx,
+  ppocrv5_th_dict.txt, el_PP-OCRv5_rec_mobile.onnx, ppocrv5_el_dict.txt,
+  ta_PP-OCRv5_rec_mobile.onnx, ppocrv5_ta_dict.txt,
+  te_PP-OCRv5_rec_mobile.onnx, ppocrv5_te_dict.txt
 
   PP-OCRv5 models: Copyright PaddlePaddle Authors,
   https://github.com/PaddlePaddle/PaddleOCR, Apache License 2.0.

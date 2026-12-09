@@ -57,7 +57,7 @@
 
 ## Limitations
 
-- Media inspection has residual risks: adversarial image and audio perturbations are only weakened (re-encoding, 16 kHz normalisation), OCR covers Korean, English, Chinese and Japanese, and video is refused. See [05, section T](05-defense-techniques.md).
+- Media inspection has residual risks: adversarial image and audio perturbations are only weakened (re-encoding, 16 kHz normalisation), OCR covers Korean, English, Chinese and Japanese by default (eight more scripts are opt-in, section U; other scripts are read poorly), and video is refused. See [05, section T](05-defense-techniques.md).
 - The Responses API history that Shield keeps for cross-turn inspection is bounded: an instruction in the middle of a long chain falls out of the window.
 - Prompt injection detection is **probabilistic**, so 100% blocking is impossible. The design is therefore a layered defense that overlaps with deterministic controls such as canary, egress blocking, and tool-call restrictions.
 - The effectiveness of egress blocking depends on the host firewall configuration.
