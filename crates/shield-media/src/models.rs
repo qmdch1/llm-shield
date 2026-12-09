@@ -43,9 +43,10 @@
 //!
 //! [`fetch`] fetches every file (about 1.3 GB in total); [`fetch_only`]
 //! with [`required_for`] fetches what one configuration needs (the default
-//! configuration: the detector, the Korean recogniser and its dictionary,
-//! and Whisper small with its config and the tokenizer, 6 files, about
-//! 1.0 GB).
+//! configuration, OCR `[Korean, English, Chinese, Japanese]`: the
+//! detector, the Korean and the Chinese/Japanese recognisers with their
+//! dictionaries (35 MB), and Whisper small with its config and the
+//! tokenizer, 8 files, about 1.0 GB).
 //!
 //! # Air-gapped installs
 //!
@@ -327,7 +328,10 @@ pub fn speech_required(model: SpeechModel) -> Vec<&'static ModelFile> {
 }
 
 /// Every file `cfg` needs: the OCR files of `cfg.ocr.languages` plus, when
-/// audio is enabled, the files of `cfg.audio.model`.
+/// audio is enabled, the files of `cfg.audio.model`. The default
+/// configuration needs 8 files: the detector, the Korean and the
+/// Chinese/Japanese recognisers with their dictionaries, and Whisper small
+/// with its config and the tokenizer.
 pub fn required_for(cfg: &InspectConfig) -> Vec<&'static ModelFile> {
     let mut v = required(&cfg.ocr.languages);
     if cfg.audio.enabled {
@@ -852,8 +856,29 @@ mod tests {
             assert_eq!(f[1].role, ModelRole::SpeechTokenizer);
             assert_eq!(f[2].role, ModelRole::SpeechWeights(model));
         }
-        let cfg = InspectConfig::default();
-        assert_eq!(required_for(&cfg).len(), 6);
+        // The default set: detector, Korean + Chinese/Japanese recognisers
+        // and dictionaries, Whisper small (config, tokenizer, weights).
+        let mut cfg = InspectConfig::default();
+        let files: Vec<&str> = required_for(&cfg).iter().map(|m| m.file).collect();
+        assert_eq!(
+            files,
+            [
+                "ch_PP-OCRv5_det_mobile.onnx",
+                "korean_PP-OCRv5_rec_mobile.onnx",
+                "ppocrv5_korean_dict.txt",
+                "ch_PP-OCRv5_rec_mobile.onnx",
+                "ppocrv5_dict.txt",
+                "whisper-small.config.json",
+                "whisper-tokenizer.json",
+                "whisper-small.safetensors",
+            ]
+        );
+        cfg.audio.enabled = false;
+        assert_eq!(required_for(&cfg).len(), 5);
+        assert_eq!(
+            recognizer_languages(&InspectConfig::default().ocr.languages),
+            [OcrLanguage::Korean, OcrLanguage::Chinese]
+        );
         assert_eq!(
             required(&[OcrLanguage::Korean, OcrLanguage::English]).len(),
             3

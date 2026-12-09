@@ -921,17 +921,21 @@ pub const MODELS_DIR_ENV: &str = "SHIELD_MODELS_DIR";
 /// need no model. Missing models refuse only the kinds that need them
 /// (503 `media_inspection_unavailable`).
 ///
-/// Memory: the OCR models take about 240 MB once; each concurrent image
+/// Memory: the OCR models take about 390 MB once with the default
+/// `languages` (the Chinese/Japanese recogniser accounts for about 200 MB
+/// of it; `[korean, english]`: about 190 MB); each concurrent image
 /// inspection peaks at about 250 MB (the text detector runs in tiles of at
 /// most 1024 x 1024 pixels). The speech model takes about 1 GB resident
 /// with `whisper-small` (`whisper-base`: about 0.3 GB; loading streams the
 /// weights, so there is no extra peak) plus 100-200 MB per running audio
-/// inspection. Measured idle after startup (release build): text only
-/// ~140 MB, with the OCR models ~310 MB, with OCR + whisper-small ~1.25 GB.
-/// With the defaults plan for about 3 GB under load; on small
-/// hosts lower `concurrency`, use `audio.model: whisper-base` or set
-/// `audio.enabled: false` (audio is then refused and no speech model is
-/// loaded).
+/// inspection. Measured idle after startup (release build, macOS arm64):
+/// text only ~140 MB, with the OCR models ~525 MB (`[korean, english]`:
+/// ~320 MB), with OCR + whisper-small ~1.48 GB (`[korean, english]`:
+/// ~1.27 GB). With the defaults plan for about 3.2 GB under load; on small
+/// hosts lower `concurrency`, use `languages: [korean, english]` (images
+/// with Chinese or Japanese text are then not read), `audio.model:
+/// whisper-base` or set `audio.enabled: false` (audio is then refused and
+/// no speech model is loaded).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MediaInspectConfig {
@@ -941,15 +945,30 @@ pub struct MediaInspectConfig {
     /// `/var/lib/shield/models` (see [`crate::Config::media_models_dir`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models_dir: Option<PathBuf>,
-    /// Scripts the OCR must read. `[korean, english]` (default) loads the
-    /// Korean recogniser, which also reads Latin letters; `[english]` alone
-    /// loads the smaller English one.
+    /// Scripts the OCR must read. Default `[korean, english, chinese,
+    /// japanese]`: text in a script the OCR cannot read is invisible to
+    /// the detectors, so an injection written in Chinese or Japanese would
+    /// pass an image unseen. `korean` loads the Korean recogniser (it also
+    /// reads Latin letters), `chinese` / `japanese` the Chinese/Japanese
+    /// one (simplified and traditional Chinese, kana, kanji, Latin;
+    /// 16.6 MB); with both every line is read by each and the more
+    /// confident reading wins (about 14 % more OCR time per image and
+    /// about 200 MB more memory than `[korean, english]`). `[english]`
+    /// alone loads the smaller English recogniser.
     #[serde(default = "d_ocr_languages")]
     pub languages: Vec<MediaOcrLanguage>,
-    /// Inspections running at once (each uses one core and up to ~250 MB).
+    /// Inspections running at once (each uses up to ~250 MB).
     /// `0` (default) = half the available cores, at most 4, at least 1.
     #[serde(default)]
     pub concurrency: usize,
+    /// Most threads one image inspection uses for OCR (its passes run in
+    /// parallel). The threads beyond the first come from a process-wide
+    /// budget of a quarter of the cores (at least 1) shared by all
+    /// inspections, so under load each inspection falls back to one
+    /// thread. The result does not depend on it. `0` (default) = 4;
+    /// `1` = sequential.
+    #[serde(default)]
+    pub ocr_threads: usize,
     /// How long an item waits for an inspection slot before the request
     /// gets 503 `media_inspection_busy` with `Retry-After`.
     #[serde(default = "d_media_queue_wait_ms")]
@@ -1005,6 +1024,15 @@ impl MediaInspectConfig {
             return self.concurrency;
         }
         (cores() / 2).clamp(1, 4)
+    }
+
+    /// The effective OCR threads per image inspection (`ocr_threads`, or
+    /// 4 for `0`).
+    pub fn effective_ocr_threads(&self) -> usize {
+        if self.ocr_threads > 0 {
+            return self.ocr_threads;
+        }
+        4
     }
 }
 
@@ -1081,7 +1109,12 @@ pub enum MediaSpeechModel {
 }
 
 fn d_ocr_languages() -> Vec<MediaOcrLanguage> {
-    vec![MediaOcrLanguage::Korean, MediaOcrLanguage::English]
+    vec![
+        MediaOcrLanguage::Korean,
+        MediaOcrLanguage::English,
+        MediaOcrLanguage::Chinese,
+        MediaOcrLanguage::Japanese,
+    ]
 }
 fn d_media_queue_wait_ms() -> u64 {
     5000
@@ -1105,6 +1138,10 @@ fn d_media_jpeg_quality() -> u8 {
 pub enum MediaOcrLanguage {
     Korean,
     English,
+    /// Simplified and traditional Chinese.
+    Chinese,
+    /// Japanese (kana and kanji); same recogniser as `chinese`.
+    Japanese,
 }
 
 /// Re-encoding of inspected images (`inbound.media.inspect.reencode`).
@@ -1201,6 +1238,9 @@ impl TryFrom<MediaConfigRaw> for MediaConfig {
         }
         if i.concurrency > 64 {
             errs.push("inbound.media.inspect.concurrency must be <= 64".into());
+        }
+        if i.ocr_threads > 64 {
+            errs.push("inbound.media.inspect.ocr_threads must be <= 64".into());
         }
         if !(100..=60_000).contains(&i.queue_wait_ms) {
             errs.push("inbound.media.inspect.queue_wait_ms must be 100..=60000".into());

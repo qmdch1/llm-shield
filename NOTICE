@@ -75,13 +75,15 @@ The media inspection models are downloaded by `shield models fetch` from
 pinned revisions (shield_media::models::REGISTRY lists URL, size and SHA-256
 of each) and are redistributed, unmodified, in the container image under
 /usr/share/shield/models (the default set: the PaddleOCR detector, the Korean
-recogniser and its dictionary, and Whisper small with its config and
-tokenizer).
+and the Chinese/Japanese recognisers with their dictionaries, and Whisper
+small with its config and tokenizer).
 
 PaddleOCR PP-OCRv5 models (Apache License 2.0)
 
   ch_PP-OCRv5_det_mobile.onnx, korean_PP-OCRv5_rec_mobile.onnx,
-  ppocrv5_korean_dict.txt, en_PP-OCRv5_rec_mobile.onnx, ppocrv5_en_dict.txt
+  ppocrv5_korean_dict.txt, ch_PP-OCRv5_rec_mobile.onnx (Chinese/Japanese
+  recogniser), ppocrv5_dict.txt, en_PP-OCRv5_rec_mobile.onnx,
+  ppocrv5_en_dict.txt
 
   PP-OCRv5 models: Copyright PaddlePaddle Authors,
   https://github.com/PaddlePaddle/PaddleOCR, Apache License 2.0.

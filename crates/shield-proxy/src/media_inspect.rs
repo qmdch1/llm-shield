@@ -34,7 +34,8 @@
 //! are cached like images (same key, the forwarded text / WAV is the
 //! cached value).
 //!
-//! Memory: about 240 MB for the OCR models and about 1 GB for
+//! Memory: about 390 MB for the OCR models (default languages; 190 MB
+//! with `[korean, english]`) and about 1 GB for
 //! whisper-small (0.3 GB for whisper-base) once, up to ~250 MB per
 //! concurrent image inspection and 100-200 MB per audio inspection; the
 //! default concurrency is half the cores, at most 4 (audio: 1-2).
@@ -100,8 +101,11 @@ pub fn inspect_config(cfg: &Config) -> InspectConfig {
         .map(|l| match l {
             MediaOcrLanguage::Korean => OcrLanguage::Korean,
             MediaOcrLanguage::English => OcrLanguage::English,
+            MediaOcrLanguage::Chinese => OcrLanguage::Chinese,
+            MediaOcrLanguage::Japanese => OcrLanguage::Japanese,
         })
         .collect();
+    c.ocr.threads = i.effective_ocr_threads();
     c.deadlines = KindDeadlines {
         image: Duration::from_secs(i.deadline_s.image),
         audio: Duration::from_secs(i.deadline_s.audio),
@@ -777,7 +781,8 @@ mod tests {
             "upstream: { url: 'http://127.0.0.1:1' }\nauth: { keys: [ { id: a, key: s } ] }\n\
              history: { url: 'sqlite:///data/h.db' }\n\
              inbound: { media: { max_item_kb: 2048, inspect: { max_side: 896, reencode: png, \
-             languages: [english], deadline_s: { image: 7, audio: 8, document: 9 } } } }\n",
+             languages: [english], ocr_threads: 2, \
+             deadline_s: { image: 7, audio: 8, document: 9 } } } }\n",
             |_| None,
         )
         .unwrap();
@@ -786,6 +791,7 @@ mod tests {
         assert_eq!(c.image.max_side, 896);
         assert_eq!(c.image.reencode, Reencode::Png);
         assert_eq!(c.ocr.languages, [OcrLanguage::English]);
+        assert_eq!(c.ocr.threads, 2);
         assert_eq!(c.deadlines.image, Duration::from_secs(7));
         assert_eq!(c.deadline_for(MediaKind::Document), Duration::from_secs(9));
         assert!(c.validate().is_ok());
@@ -800,7 +806,32 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(d.image.reencode, Reencode::Jpeg { quality: 90 });
+        // Default: every script the OCR can read (an injection in Chinese
+        // or Japanese must not pass an image unread), shield-media's
+        // default thread count.
+        assert_eq!(
+            d.ocr.languages,
+            [
+                OcrLanguage::Korean,
+                OcrLanguage::English,
+                OcrLanguage::Chinese,
+                OcrLanguage::Japanese
+            ]
+        );
+        assert_eq!(d.ocr, shield_media::OcrConfig::default());
         assert!(d.validate().is_ok());
+        let cjk = inspect_config(
+            &Config::from_yaml_str_with(
+                "upstream: { url: 'http://127.0.0.1:1' }\nauth: { keys: [ { id: a, key: s } ] }\n\
+                 inbound: { media: { inspect: { languages: [japanese, chinese] } } }\n",
+                |_| None,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            cjk.ocr.languages,
+            [OcrLanguage::Japanese, OcrLanguage::Chinese]
+        );
     }
 
     #[test]

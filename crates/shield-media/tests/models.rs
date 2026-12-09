@@ -33,10 +33,15 @@ fn missing_models_are_a_typed_error() {
         .unwrap_err();
     match &e {
         MediaError::ModelsMissing { problems, .. } => {
-            assert_eq!(problems.len(), 3, "{problems:?}");
-            assert!(problems
-                .iter()
-                .any(|p| p.contains("korean_PP-OCRv5_rec_mobile.onnx")));
+            // Detector, Korean and Chinese/Japanese recognisers and
+            // dictionaries (the default languages).
+            assert_eq!(problems.len(), 5, "{problems:?}");
+            for f in [
+                "korean_PP-OCRv5_rec_mobile.onnx",
+                "ch_PP-OCRv5_rec_mobile.onnx",
+            ] {
+                assert!(problems.iter().any(|p| p.contains(f)), "{f}: {problems:?}");
+            }
         }
         other => panic!("expected ModelsMissing, got {other:?}"),
     }
@@ -172,6 +177,7 @@ fn fetch_from_local_directory() {
     assert_eq!(r.fetched.len(), files.len());
     models::verify(dst.path(), &[OcrLanguage::Korean, OcrLanguage::English]).unwrap();
     models::verify(dst.path(), &[OcrLanguage::English]).unwrap();
+    models::verify(dst.path(), &InspectConfig::default().ocr.languages).unwrap();
     // Second run: everything present, nothing rewritten.
     let r = rt()
         .block_on(models::fetch_only(

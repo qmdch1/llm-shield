@@ -198,7 +198,7 @@ jobs:
       attestations: write
     steps:
       # Two platforms, each with a release build and the default media inspection models
-      # (~988 MB downloaded in the builder and copied into the image): free the runner's
+      # (~1.0 GB downloaded in the builder and copied into the image): free the runner's
       # unused SDKs and preinstalled images first.
       - name: Free disk space (unused preinstalled SDKs and images)
         run: |

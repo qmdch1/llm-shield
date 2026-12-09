@@ -1073,8 +1073,9 @@ enum Trust {
     Pin(CertificateDer<'static>),
     /// Chains to these roots (`--ca`) and names the URL's host.
     Roots(rustls::RootCertStore),
-    /// The client's built-in public roots (`--url https://..` without
-    /// `admin.tls` in the config).
+    /// The operating system's trust store (rustls-platform-verifier:
+    /// ca-certificates on Linux, the keychain on macOS) and the URL's host
+    /// (`--url https://..` without `admin.tls` in the config).
     Public,
     /// Not checked (`--insecure`).
     Any,
@@ -1096,6 +1097,8 @@ struct Admin {
     has_identity: bool,
     /// The certificate is verified against `--ca`.
     verify_ca: bool,
+    /// The certificate is verified against the OS trust store.
+    system_trust: bool,
     trace: Arc<TlsTrace>,
     timeout: u64,
 }
@@ -1165,6 +1168,7 @@ impl Admin {
             pin_path,
             has_identity: identity.is_some(),
             verify_ca: matches!(trust, Trust::Roots(_)),
+            system_trust: matches!(trust, Trust::Public),
             trace,
             timeout,
         })
@@ -1346,6 +1350,13 @@ impl Admin {
                      admin.tls.cert is required instead"
                 );
             }
+            Some(rustls::Error::InvalidCertificate(why)) if self.system_trust => {
+                return anyhow!(
+                    "the admin certificate at {url} is not trusted by this system's certificate \
+                     store ({why}). Pass --ca <CA.pem> (the CA that issued it), or --config with \
+                     admin.tls set so the configured admin.tls.cert is pinned, or --insecure"
+                );
+            }
             _ => {}
         }
         if e.is_timeout() {
@@ -1485,7 +1496,11 @@ fn build_client(
     trace: &Arc<TlsTrace>,
     timeout: Duration,
 ) -> anyhow::Result<reqwest::Client> {
-    let builder = reqwest::Client::builder()
+    // reqwest is built without a crypto provider of its own: the helper
+    // installs rustls' ring provider first. Without it, building a client
+    // that uses reqwest's own TLS settings (`Trust::Public`: the OS trust
+    // store, optionally with --client-cert) panics.
+    let builder = shield_proxy::tls::http_client_builder()
         .timeout(timeout)
         .connect_timeout(timeout)
         .user_agent(concat!("shield-cli/", env!("CARGO_PKG_VERSION")))

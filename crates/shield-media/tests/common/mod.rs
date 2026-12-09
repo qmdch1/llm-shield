@@ -10,7 +10,8 @@ use image::{ImageEncoder, RgbImage, RgbaImage};
 use shield_media::models;
 use shield_media::{InspectConfig, Inspected, MediaInspector, OcrLanguage, TextSource};
 
-/// Directory with verified OCR models, or `None` (test skipped).
+/// Directory with verified OCR models (the default set, Korean +
+/// Chinese/Japanese, and the English recogniser), or `None` (test skipped).
 ///
 /// `SHIELD_MEDIA_MODELS` points at the models; without it the in-tree
 /// cache `.cache/shield-media/models` (gitignored, filled by
@@ -34,7 +35,8 @@ pub fn models_dir() -> Option<PathBuf> {
         eprintln!("SKIPPED: no OCR models (set SHIELD_MEDIA_MODELS)");
         return None;
     };
-    for langs in [&[OcrLanguage::Korean][..], &[OcrLanguage::English]] {
+    let default = InspectConfig::default().ocr.languages;
+    for langs in [&default[..], &[OcrLanguage::English]] {
         if let Err(e) = models::verify(&dir, langs) {
             assert!(
                 !required,
@@ -47,20 +49,10 @@ pub fn models_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
-/// [`models_dir`] when it also holds the Chinese/Japanese recogniser
-/// (opt-in, `languages: [chinese]` / `[japanese]`); same skip / fail rules.
+/// [`models_dir`]: the Chinese/Japanese recogniser is part of the default
+/// set (`languages: [korean, english, chinese, japanese]`).
 pub fn cjk_models_dir() -> Option<PathBuf> {
-    let dir = models_dir()?;
-    if let Err(e) = models::verify(&dir, &[OcrLanguage::Chinese]) {
-        let required = std::env::var("SHIELD_MEDIA_MODELS_REQUIRED").as_deref() == Ok("1");
-        assert!(
-            !required,
-            "SHIELD_MEDIA_MODELS_REQUIRED=1 but the Chinese/Japanese models are invalid: {e}"
-        );
-        eprintln!("SKIPPED: {e}");
-        return None;
-    }
-    Some(dir)
+    models_dir()
 }
 
 /// Config pointing at `dir` with a generous deadline (debug builds are slow).

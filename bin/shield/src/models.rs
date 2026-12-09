@@ -8,15 +8,16 @@
 //! air-gapped hosts), verifies the size and SHA-256 of every file and
 //! installs them atomically; `verify` checks an installed directory and
 //! reports per kind what can be inspected. `--all` takes every registry
-//! file instead (both Whisper sizes, both OCR recognisers, ~1.3 GB).
+//! file instead (both Whisper sizes, every OCR recogniser, ~1.3 GB).
 //!
 //! The set the configuration needs (`shield_media::models::required_for`):
-//! the OCR detector plus the recogniser of `inbound.media.inspect.languages`
+//! the OCR detector plus the recognisers of `inbound.media.inspect.languages`
 //! (images, scanned document pages) and, unless
 //! `inbound.media.inspect.audio.enabled` is false, the speech model of
-//! `audio.model` with its config and the tokenizer. Default: 6 files,
-//! about 1 GB (whisper-small). Without models Shield serves text and
-//! text-based documents but refuses the kinds that need them (503
+//! `audio.model` with its config and the tokenizer. Default: 8 files,
+//! about 1.0 GB (the Korean and the Chinese/Japanese recognisers,
+//! whisper-small). Without models Shield serves text and text-based
+//! documents but refuses the kinds that need them (503
 //! `media_inspection_unavailable`).
 //!
 //! The directory defaults to what the proxy will use:
@@ -59,7 +60,7 @@ pub struct DirArgs {
     /// $SHIELD_CONFIG, /etc/shield/shield.yaml, ./shield.yaml; default settings without one).
     #[arg(short, long)]
     pub config: Option<PathBuf>,
-    /// Every model file of the registry (both Whisper sizes and both OCR recognisers, ~1.3 GB)
+    /// Every model file of the registry (both Whisper sizes and every OCR recogniser, ~1.3 GB)
     /// instead of the ones the configuration needs.
     #[arg(long)]
     pub all: bool,
@@ -76,11 +77,11 @@ pub struct VerifyArgs {
 
 #[derive(Debug, clap::Args)]
 #[command(
-    after_help = "By default only the files the configuration needs are fetched (OCR + \
-                  whisper-small: 6 files, about 1 GB); the size is printed before anything is \
-                  downloaded. Files already present with the right checksum are kept. Each file \
-                  is written under a temporary name, verified (size and SHA-256) and renamed \
-                  into place. With --from DIR the directory holds the files under their \
+    after_help = "By default only the files the configuration needs are fetched (OCR for \
+                  Korean, English, Chinese and Japanese + whisper-small: 8 files, about 1.0 GB); \
+                  the size is printed before anything is downloaded. Files already present with \
+                  the right checksum are kept. Each file is written under a temporary name, \
+                  verified (size and SHA-256) and renamed into place. With --from DIR the directory holds the files under their \
                   registry names (`shield models verify --all` lists them with their URLs), or \
                   the Whisper files in the Hugging Face layout (DIR/whisper-small/model.safetensors, \
                   config.json, tokenizer.json). Restart Shield afterwards so it loads the models."
@@ -189,16 +190,20 @@ pub fn run(args: ModelsArgs, global_config: Option<&Path>) -> anyhow::Result<i32
     }
 }
 
-/// What the files are for, e.g. `OCR korean+english, speech whisper-small,
-/// needed by the default settings`.
+/// What the files are for, e.g. `OCR korean+english+chinese+japanese,
+/// speech whisper-small, needed by the default settings`: the configured
+/// OCR languages, in their order.
 fn purpose(t: &Target, all: bool) -> String {
     if all {
         return "every registry file".into();
     }
-    let lang = match models::recognizer_language(&t.inspect.ocr.languages) {
-        shield_media::OcrLanguage::English => "english",
-        _ => "korean+english",
-    };
+    let mut langs: Vec<&str> = Vec::new();
+    for l in &t.inspect.ocr.languages {
+        if !langs.contains(&l.name()) {
+            langs.push(l.name());
+        }
+    }
+    let lang = langs.join("+");
     let speech = if t.inspect.audio.enabled {
         format!("speech {}", t.inspect.audio.model.name())
     } else {
@@ -477,8 +482,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(t);
     }
 
-    /// The default set is OCR (Korean) + whisper-small (~1 GB); the
-    /// configuration narrows or changes it; --all is the registry.
+    /// The default set is OCR (Korean + Chinese/Japanese recognisers) +
+    /// whisper-small (~1 GB); the configuration narrows or changes it;
+    /// --all is the registry.
     #[test]
     fn the_configuration_decides_the_set() {
         let t = std::env::temp_dir().join(format!("shield-models-set-{}", std::process::id()));
@@ -503,18 +509,21 @@ mod tests {
                 "ch_PP-OCRv5_det_mobile.onnx",
                 "korean_PP-OCRv5_rec_mobile.onnx",
                 "ppocrv5_korean_dict.txt",
+                "ch_PP-OCRv5_rec_mobile.onnx",
+                "ppocrv5_dict.txt",
                 "whisper-small.config.json",
                 "whisper-tokenizer.json",
                 "whisper-small.safetensors"
             ]
         );
         let total = models::total_size(&tg.files);
-        assert!((950_000_000..1_050_000_000).contains(&total), "{total}");
-        assert_eq!(human_size(total), "988 MB");
+        assert!((1_000_000_000..1_010_000_000).contains(&total), "{total}");
+        assert_eq!(human_size(total), "1.0 GB");
         assert_eq!(
             purpose(&tg, false),
             format!(
-                "OCR korean+english, speech whisper-small, needed by the configuration {}",
+                "OCR korean+english+chinese+japanese, speech whisper-small, needed by the \
+                 configuration {}",
                 cfg.display()
             )
         );
@@ -532,6 +541,16 @@ mod tests {
                 "ppocrv5_en_dict.txt"
             ]
         );
+        assert!(purpose(&tg, false).starts_with("OCR english, audio disabled"));
+        write(", languages: [korean, english]");
+        let tg = target(&args(None, &cfg, false), None).unwrap();
+        assert!(!names(&tg).contains(&"ch_PP-OCRv5_rec_mobile.onnx"));
+        assert!(purpose(&tg, false).starts_with("OCR korean+english, speech"));
+        write(", languages: [japanese]");
+        let tg = target(&args(None, &cfg, false), None).unwrap();
+        assert!(names(&tg).contains(&"ch_PP-OCRv5_rec_mobile.onnx"));
+        assert!(!names(&tg).contains(&"korean_PP-OCRv5_rec_mobile.onnx"));
+        assert!(purpose(&tg, false).starts_with("OCR japanese, speech"));
         let tg = target(&args(None, &cfg, true), None).unwrap();
         assert_eq!(tg.files.len(), models::REGISTRY.len());
         assert_eq!(human_size(models::total_size(&tg.files)), "1.3 GB");
@@ -556,7 +575,7 @@ mod tests {
             .collect();
         assert!(results.iter().all(|(_, p)| p.is_some()));
         let a = availability(&tg, &results);
-        assert_eq!(a.problems().len(), 6, "{:?}", a.problems());
+        assert_eq!(a.problems().len(), 8, "{:?}", a.problems());
         assert!(
             a.summary().contains("audio: missing whisper-small"),
             "{}",
