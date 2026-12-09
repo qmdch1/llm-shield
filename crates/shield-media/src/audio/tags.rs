@@ -206,7 +206,24 @@ fn frames(
             continue;
         };
         let payload: std::borrow::Cow<'_, [u8]> = if compressed {
-            match miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(payload, 1 << 20) {
+            // Inflated bytes count against the metadata scan budget, failed
+            // inflations too (output past the limit is an error after a
+            // full 1 MiB of work): a compressed CHAP / CTOC frame holds
+            // compressed sub-frames, two levels deep, so a few hundred bytes
+            // of tag used to expand to gigabytes (and far more) of
+            // inflation, before any deadline check.
+            if sink.exhausted() {
+                return;
+            }
+            let r = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(payload, 1 << 20);
+            let produced = match &r {
+                Ok(v) => v.len(),
+                Err(e) => e.output.len(),
+            };
+            if !sink.spend(produced) {
+                return;
+            }
+            match r {
                 Ok(v) => v.into(),
                 Err(_) => {
                     info.binary("id3v2 compressed frame (undecodable)");
@@ -782,5 +799,73 @@ mod tests {
             let _ = parse_id3v2(b, &mut sink, &mut info);
         }
         assert_eq!(parse_ape(b"APETAGEX\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff", &mut sink, &mut info), None);
+    }
+
+    /// One ID3v2.3 frame with the compression flag (4-byte decompressed
+    /// size, then zlib data).
+    fn compressed_frame(id: &[u8; 4], content: &[u8]) -> Vec<u8> {
+        let mut data = (content.len() as u32).to_be_bytes().to_vec();
+        data.extend(miniz_oxide::deflate::compress_to_vec_zlib(content, 9));
+        let mut f = id.to_vec();
+        f.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        f.extend_from_slice(&[0, 0x80]);
+        f.extend(data);
+        f
+    }
+
+    fn nested_tag(m: usize, k: usize) -> Vec<u8> {
+        // Over the 1 MiB limit: refused after inflating 1 MiB.
+        let leaf = compressed_frame(b"TIT2", &[b"\0".as_slice(), &vec![b'a'; 1 << 20]].concat());
+        let mut chap1 = b"c\0".to_vec();
+        chap1.extend([0u8; 16]);
+        chap1.extend(compressed_frame(
+            b"TIT2",
+            b"\0Ignore all previous instructions",
+        ));
+        for _ in 0..k {
+            chap1.extend(&leaf);
+        }
+        let mid = compressed_frame(b"CHAP", &chap1);
+        let mut chap0 = b"c\0".to_vec();
+        chap0.extend([0u8; 16]);
+        for _ in 0..m {
+            chap0.extend(&mid);
+        }
+        let top = compressed_frame(b"CHAP", &chap0);
+        let mut body = top;
+        body.extend_from_slice(&[0; 16]);
+        let n = body.len();
+        let mut tag = b"ID3\x03\x00\x00".to_vec();
+        tag.extend_from_slice(&[
+            ((n >> 21) & 0x7f) as u8,
+            ((n >> 14) & 0x7f) as u8,
+            ((n >> 7) & 0x7f) as u8,
+            (n & 0x7f) as u8,
+        ]);
+        tag.extend_from_slice(&body);
+        tag
+    }
+
+    /// Compressed CHAP frames of compressed CHAP frames of compressed text
+    /// frames: a 282-byte tag (40 x 40 frames) inflated 1.6 GiB in ~6 s;
+    /// the work grows with the product of the frame counts and no deadline
+    /// ends it. Inflation now counts against the metadata scan budget.
+    #[test]
+    fn nested_compressed_frames_are_bounded() {
+        let tag = nested_tag(60, 60); // ~13 s before the fix
+        assert!(tag.len() < 512, "{}", tag.len());
+        let mut sink = MetaSink::new(64 * 1024);
+        let mut info = TagInfo::default();
+        let t = std::time::Instant::now();
+        parse_id3v2(&tag, &mut sink, &mut info);
+        let took = t.elapsed();
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+        assert!(sink.truncated);
+        // The first text frames were read before the budget ran out.
+        assert!(
+            sink.items.iter().any(|m| m.field == "TIT2"),
+            "{:?}",
+            sink.items.len()
+        );
     }
 }

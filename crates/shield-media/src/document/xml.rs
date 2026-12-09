@@ -171,7 +171,15 @@ fn predefined(name: &str) -> Option<char> {
     })
 }
 
+/// Longest entity / character reference name resolved (`&name;`).
+const MAX_REF_NAME: usize = 32;
+
 /// Unescapes an attribute / text value without expanding unknown entities.
+///
+/// Linear: the `;` that ends a reference is looked for only within
+/// [`MAX_REF_NAME`] bytes of its `&` (a search to the end of the value for
+/// every `&` made a long run of bare `&` quadratic, outside any deadline
+/// check).
 fn unescape(raw: &str) -> Cow<'_, str> {
     if !raw.contains('&') {
         return Cow::Borrowed(raw);
@@ -181,7 +189,8 @@ fn unescape(raw: &str) -> Cow<'_, str> {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         let tail = &rest[i..];
-        match tail[1..].find(';').filter(|&j| j <= 32) {
+        let window = &tail.as_bytes()[1..tail.len().min(MAX_REF_NAME + 2)];
+        match memchr::memchr(b';', window) {
             Some(j) => {
                 let name = &tail[1..1 + j];
                 if let Some(c) = resolve_ref(name) {
@@ -440,5 +449,34 @@ mod tests {
             unescape("a &amp; b &#x49;gnore &#73; &foo; &"),
             "a & b Ignore I &foo; &"
         );
+    }
+
+    /// A long run of bare `&` (in an attribute value, where quick-xml does
+    /// not split references off) unescapes in linear time.
+    #[test]
+    fn bare_ampersands_unescape_in_linear_time() {
+        use std::time::{Duration, Instant};
+        let amps = "&".repeat(800_000); // ~8 s before the fix, ~20 min at 10 MB
+        let t = Instant::now();
+        assert_eq!(unescape(&amps), amps.as_str());
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        let filler = "x".repeat(40);
+        let xml = format!("<a b=\"{amps}{filler}&#73;\">t</a>");
+        let t = Instant::now();
+        crate::document::test_ctx(|cx| {
+            let mut h = TextAndAttrs::default();
+            walk_str(&xml, "x.xml", true, cx, &mut h).expect("walk");
+            assert!(
+                h.inner.out.ends_with("xxI\nt\n"),
+                "{}",
+                &h.inner.out[800_000..]
+            );
+        });
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        // The 32-byte name window is unchanged.
+        let name31 = format!("&#{};", "0".repeat(29) + "73");
+        assert_eq!(unescape(&name31), "I");
+        let name33 = format!("&#{};", "0".repeat(31) + "73");
+        assert_eq!(unescape(&name33), name33.as_str());
     }
 }

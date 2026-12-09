@@ -13,6 +13,14 @@ use crate::{Severity, Signal};
 
 /// Largest decompressed size of one zTXt/iTXt chunk.
 const MAX_INFLATE: usize = 1024 * 1024;
+/// Most bytes decompressed from all zTXt/iTXt chunks of one PNG. Every
+/// chunk used to inflate up to [`MAX_INFLATE`] whatever came before: a
+/// 10 MiB PNG of ~1 KiB chunks (deflate reaches ~1000:1) meant ~10 GiB of
+/// inflation and text cleanup in the container walk, which runs before
+/// the first deadline check. Metadata is never forwarded; text past the
+/// budget is reported as `media.metadata_truncated` like text past the
+/// metadata text budget.
+const MAX_INFLATE_TOTAL: usize = 4 * MAX_INFLATE;
 
 #[derive(Debug, Default)]
 pub(crate) struct ContainerInfo {
@@ -190,6 +198,7 @@ fn walk_tiff(b: &[u8], sink: &mut MetaSink, info: &mut ContainerInfo) {
 // ---------------------------------------------------------------- PNG
 
 fn walk_png(b: &[u8], sink: &mut MetaSink, info: &mut ContainerInfo) {
+    let mut inflate_left = MAX_INFLATE_TOTAL;
     let mut p = 8usize;
     let mut unknown: Vec<String> = Vec::new();
     let mut chunks = 0u32;
@@ -226,13 +235,16 @@ fn walk_png(b: &[u8], sink: &mut MetaSink, info: &mut ContainerInfo) {
             b"zTXt" => {
                 if let Some(z) = data.iter().position(|&c| c == 0) {
                     let key = meta::latin1(&data[..z]);
-                    match data.get(z + 2..).map(inflate) {
-                        Some(Ok(t)) => sink.push("png", &format!("zTXt:{key}"), &meta::latin1(&t)),
+                    match data.get(z + 2..).map(|d| inflate(d, &mut inflate_left)) {
+                        Some(Ok(Some(t))) => {
+                            sink.push("png", &format!("zTXt:{key}"), &meta::latin1(&t));
+                        }
+                        Some(Ok(None)) => sink.truncated = true,
                         _ => malformed(info, "undecodable zTXt chunk"),
                     }
                 }
             }
-            b"iTXt" => png_itxt(data, sink, info),
+            b"iTXt" => png_itxt(data, sink, info, &mut inflate_left),
             b"eXIf" => meta::parse_exif(data, "exif", sink),
             b"acTL" => {
                 if let Some(n) = be32(data, 0) {
@@ -259,7 +271,7 @@ fn walk_png(b: &[u8], sink: &mut MetaSink, info: &mut ContainerInfo) {
     }
 }
 
-fn png_itxt(data: &[u8], sink: &mut MetaSink, info: &mut ContainerInfo) {
+fn png_itxt(data: &[u8], sink: &mut MetaSink, info: &mut ContainerInfo, inflate_left: &mut usize) {
     let Some(z) = data.iter().position(|&c| c == 0) else {
         return;
     };
@@ -279,8 +291,12 @@ fn png_itxt(data: &[u8], sink: &mut MetaSink, info: &mut ContainerInfo) {
     let translated = String::from_utf8_lossy(&rest[..k]).into_owned();
     let body = &rest[k + 1..];
     let text = if compressed == 1 {
-        match inflate(body) {
-            Ok(t) => t,
+        match inflate(body, inflate_left) {
+            Ok(Some(t)) => t,
+            Ok(None) => {
+                sink.truncated = true;
+                return;
+            }
             Err(()) => {
                 malformed(info, "undecodable iTXt chunk");
                 return;
@@ -303,11 +319,26 @@ fn png_itxt(data: &[u8], sink: &mut MetaSink, info: &mut ContainerInfo) {
     }
 }
 
-fn inflate(data: &[u8]) -> Result<Vec<u8>, ()> {
-    match miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(data, MAX_INFLATE) {
-        Ok(v) => Ok(v),
+/// Inflates a zlib text chunk within what is `left` of the PNG's budget
+/// (charged). `Ok(None)`: the budget is used up (nothing decoded).
+fn inflate(data: &[u8], left: &mut usize) -> Result<Option<Vec<u8>>, ()> {
+    let limit = MAX_INFLATE.min(*left);
+    if limit == 0 {
+        return Ok(None);
+    }
+    let r = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(data, limit);
+    // Charged whether or not the stream turns out to be corrupt.
+    let produced = match &r {
+        Ok(v) => v.len(),
+        Err(e) => e.output.len(),
+    };
+    *left -= produced.min(*left);
+    match r {
+        Ok(v) => Ok(Some(v)),
         // Over the limit: keep what was decoded (it is only read for text).
-        Err(e) if e.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput => Ok(e.output),
+        Err(e) if e.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput => {
+            Ok(Some(e.output))
+        }
         Err(_) => Err(()),
     }
 }

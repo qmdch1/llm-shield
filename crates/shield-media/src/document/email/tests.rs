@@ -426,3 +426,65 @@ fn mime_helpers() {
         let _ = decode_words(s);
     }
 }
+
+/// RFC 2047 decoding is linear: a long header line of `=?` starts that
+/// never close (or close only at the very end, after a malformed start)
+/// used to rescan the rest of the line for every start (quadratic, no
+/// deadline check: about 40 minutes of CPU for a 10 MiB item).
+#[test]
+fn encoded_words_decode_in_linear_time() {
+    use super::mime::decode_words;
+    use std::time::{Duration, Instant};
+    let n = 80_000; // 640 KB: ~10 s before the fix
+    let unclosed = "=?a?b?x ".repeat(n);
+    let mut late_close = "=?a?z?x ".repeat(n);
+    late_close.push_str("?=");
+    for s in [&unclosed, &late_close] {
+        let t = Instant::now();
+        assert_eq!(&decode_words(s), s, "nothing to decode");
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    }
+    // Encoded words before an unclosed start still decode.
+    assert_eq!(
+        decode_words("=?utf-8?q?a?= =?utf-8?b?QQ==?= x =?a?b?c =?u?q?d"),
+        "aA x =?a?b?c =?u?q?d"
+    );
+    // A closed word after a malformed start decodes.
+    assert_eq!(decode_words("=?x?z?y =?utf-8?q?ok?="), "=?x?z?y ok");
+    // Through the pipeline: a message whose subject is such a line.
+    let mut mail = String::from("From: a@example.com\nMIME-Version: 1.0\nSubject: ");
+    mail.push_str(&unclosed);
+    mail.push_str("\n\nbody text\n");
+    let t = Instant::now();
+    let r = run(mail.into_bytes(), None);
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    assert!(fwd(&r).contains("body text"), "{}", dump(&r));
+}
+
+/// HTML with many short raw-text elements (`<script>`, `<style>`, ...) is
+/// read in linear time: the whole rest of the document used to be
+/// lower-cased for each one (80 000 elements, 1.4 MB: ~1 s; a few MB used
+/// up the whole document deadline).
+#[test]
+fn many_raw_text_elements_are_linear() {
+    use std::time::{Duration, Instant};
+    let html = format!(
+        "<html><body>{}<SCRIPT>a</ScRiPt><Title>b</TITLE><style>c</style ><p>{INJECTION}</p></body></html>",
+        "<script>x</script>".repeat(160_000) // ~4 s before the fix
+    );
+    let t = Instant::now();
+    let r = run_cfg(
+        html.into_bytes(),
+        Some("text/html"),
+        None,
+        &DocumentConfig::default(),
+    )
+    .expect("inspect");
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    let det = r.text_for_detection();
+    assert!(
+        det.contains(INJECTION),
+        "{}",
+        &det[det.len().saturating_sub(200)..]
+    );
+}
