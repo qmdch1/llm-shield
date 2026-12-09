@@ -203,7 +203,8 @@ pub(crate) type Upstream = Pin<Box<dyn Stream<Item = Result<Bytes, UpstreamFailu
 ///
 /// `inner` is the decoded body ([`crate::decode::body`]): the idle timer
 /// measures decoded progress, so compressed chunks that decode to nothing
-/// do not keep a stream alive.
+/// do not keep a stream alive, except zstd blocks decoded into the window
+/// the decoder holds back (an empty chunk, see [`crate::decode`]).
 pub(crate) fn watch<S, E>(
     inner: S,
     idle: Option<Duration>,

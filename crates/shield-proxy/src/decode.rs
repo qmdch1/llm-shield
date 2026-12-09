@@ -19,7 +19,10 @@
 //!   keeps the frame's window in its output buffer, so decoded bytes are
 //!   released once more than a window has been decoded, or at the end of
 //!   the frame: a zstd stream reaches the parsers in window-sized bursts
-//!   (for a short answer, at its end), not event by event.
+//!   (for a short answer, at its end), not event by event. A block decoded
+//!   into that held window is still progress: [`Decoder::step`] reports it
+//!   as an empty chunk, so the idle timer (`upstream.idle_timeout_s`) does
+//!   not cut a long zstd stream whose output is being held.
 //!
 //! Any other coding (`compress`, ...) or more than one layer
 //! (`gzip, br`) keeps the 502 `upstream_encoding`.
@@ -571,6 +574,9 @@ struct Zstd {
     content_size: Option<u64>,
     /// Decoded bytes of the frame handed out.
     produced: u64,
+    /// A block was decoded since output was last handed out (or since
+    /// [`Self::take_held`]), and the decoder holds its output in the window.
+    held: bool,
 }
 
 /// (Window_Descriptor, Dictionary_ID, Frame_Content_Size) field lengths
@@ -606,7 +612,14 @@ impl Zstd {
             checksum: false,
             content_size: None,
             produced: 0,
+            held: false,
         }
+    }
+
+    /// Whether a block was decoded whose output the decoder still holds
+    /// (reported once).
+    fn take_held(&mut self) -> bool {
+        std::mem::take(&mut self.held)
     }
 
     /// The body ended between frames.
@@ -634,6 +647,7 @@ impl Zstd {
                 let w = self.dec.read(out).map_err(zstd_error)?;
                 if w > 0 {
                     self.produced += w as u64;
+                    self.held = false;
                     return Ok((i, w));
                 }
             }
@@ -717,6 +731,7 @@ impl Zstd {
                         return Err(invalid("zstd block not fully decoded"));
                     }
                     self.buf.clear();
+                    self.held = true;
                     self.part = if last {
                         ZstdPart::End
                     } else {
@@ -856,7 +871,9 @@ impl Decoder {
 
     /// Decodes queued input until it yields output (at most
     /// [`MAX_STEP_OUTPUT`] bytes) or nothing more can be decoded without
-    /// more input (`None`).
+    /// more input (`None`). An empty chunk means progress without output:
+    /// zstd blocks were decoded into the window the decoder holds back
+    /// (once per call that decoded such blocks), so the stream is alive.
     pub(crate) fn step(&mut self) -> Result<Option<Bytes>, DecodeError> {
         loop {
             let input = &self.pending[..self.pending.len().min(INPUT_STEP)];
@@ -908,6 +925,11 @@ impl Decoder {
                 return self.emit(w);
             }
             if n == 0 && !end {
+                if let State::Zstd(d) = &mut self.state {
+                    if d.take_held() {
+                        return Ok(Some(Bytes::new()));
+                    }
+                }
                 return Ok(None);
             }
         }
@@ -1518,6 +1540,38 @@ mod tests {
             got += b.len();
         }
         assert_eq!(got, 8000);
+        d.finish().unwrap();
+    }
+
+    #[test]
+    fn zstd_blocks_held_in_the_window_report_progress() {
+        // One frame with a 1 MiB window: nothing comes out before its end,
+        // but every whole block decoded is reported once as an empty chunk.
+        let ev = b"data: {}\n\n";
+        let blocks: Vec<(u32, usize, &[u8])> = (0..4).map(|_| (0, ev.len(), &ev[..])).collect();
+        let frame = zstd_frame(0, &[zstd_window(20)], &blocks);
+        let mut d = Decoder::new(Coding::Zstd, BIG);
+        // The frame header alone decodes no block.
+        d.push(Bytes::copy_from_slice(&frame[..6]));
+        assert!(d.step().unwrap().is_none());
+        let block = 3 + ev.len();
+        let mut at = 6;
+        for i in 0..3 {
+            // Half a block is not progress; the other half completes it.
+            d.push(Bytes::copy_from_slice(&frame[at..at + block / 2]));
+            assert!(d.step().unwrap().is_none(), "block {i}, first half");
+            d.push(Bytes::copy_from_slice(&frame[at + block / 2..at + block]));
+            at += block;
+            let b = d.step().unwrap().expect("progress");
+            assert!(b.is_empty(), "block {i}: {b:?}");
+            assert!(d.step().unwrap().is_none(), "block {i}: reported once");
+        }
+        d.push(Bytes::copy_from_slice(&frame[at..]));
+        let mut got = Vec::new();
+        while let Some(b) = d.step().unwrap() {
+            got.extend_from_slice(&b);
+        }
+        assert_eq!(got, ev.repeat(4));
         d.finish().unwrap();
     }
 
