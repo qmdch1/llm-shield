@@ -92,7 +92,8 @@ jobs:
       - name: Tests (model-dependent tests fail, never skip)
         run: |
           set -o pipefail
-          cargo test --workspace --locked 2>&1 | tee test.log
+          # --no-fail-fast: every failing test binary is reported in one run.
+          cargo test --workspace --locked --no-fail-fast 2>&1 | tee test.log
           # Belt and braces: a helper that skipped would have printed this.
           if grep -q '^SKIPPED: no OCR models' test.log; then
             echo "::error::media inspection tests were skipped (models missing)"

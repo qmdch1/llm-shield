@@ -218,6 +218,27 @@ opt-level = 3
 [profile.dev.package.fdeflate]
 opt-level = 3
 
+# The rule detector's regex set (one union of every rule, Unicode classes
+# for the multilingual rules) runs one to two orders of magnitude slower
+# unoptimised: on a slow CI runner a single short prompt exceeded the
+# default 200 ms detector timeout in a debug test, which fails closed
+# (503) instead of blocking (403). Release builds are unaffected; this
+# keeps the tests representative of them.
+[profile.dev.package.regex]
+opt-level = 3
+
+[profile.dev.package.regex-automata]
+opt-level = 3
+
+[profile.dev.package.regex-syntax]
+opt-level = 3
+
+[profile.dev.package.aho-corasick]
+opt-level = 3
+
+[profile.dev.package.memchr]
+opt-level = 3
+
 [profile.release]
 opt-level = 3
 # thin vs fat measured with shield-bench (chat/stream/attack, c=16, 12s x2):
