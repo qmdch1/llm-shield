@@ -29,7 +29,7 @@ upstream:
   idle_timeout_s: 300            # longest gap between two pieces of a response body; a stalled stream ends with an error event. 0 = off
   max_stream_s: 0                # total duration cap of a streamed response; 0 = unlimited (idle timeout still applies)
   max_response_s: 1800           # total time of a non-streaming generation (at least timeout_s); 0 = no total limit
-  max_response_mb: 64            # largest non-streaming response body, also the limit for gzip/deflate-decoded output (gzip/deflate/br/zstd are decoded; stacked codings = 502 upstream_encoding); larger gets 502 upstream_response_too_large
+  max_response_mb: 64            # largest non-streaming response body, also the limit for the decoded output (gzip, deflate, br and zstd are decoded; stacked codings = 502 upstream_encoding); larger gets 502 upstream_response_too_large
   max_buffered_response_mb: 512  # non-streaming bodies held in memory at once across requests; 0 = unlimited
   api_key: ${UPSTREAM_API_KEY}   # internal upstream credential. Client keys are not forwarded
   flavor: openai                 # openai | ollama | auto. ollama also serves Ollama's native /api/chat, /generate, /embed, /embeddings, /tags, /ps, /version, /show (inspected like /v1; /api/pull, push, delete, create, copy, blobs/* never); auto = ollama if GET /api/version answers. `shield init --detect` writes ollama for an Ollama upstream
