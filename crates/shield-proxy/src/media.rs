@@ -317,13 +317,19 @@ pub(crate) fn image_url(
     Ok(())
 }
 
-/// MIME type for an `input_audio.format` token.
+/// MIME type for an `input_audio.format` token. shield-media compares it
+/// with the sniffed content: `aac` (the codec) also names an M4A file,
+/// `flac` also an Ogg FLAC; `opus` names Opus, which is refused with a
+/// message that lists the accepted formats.
 fn audio_mime(format: &str) -> String {
     match format {
         "wav" | "wave" => "audio/wav".into(),
         "mp3" | "mpeg" => "audio/mpeg".into(),
-        "m4a" | "mp4" | "aac" => "audio/mp4".into(),
-        "ogg" | "oga" | "opus" => "audio/ogg".into(),
+        "flac" | "fla" => "audio/flac".into(),
+        "ogg" | "oga" | "vorbis" => "audio/ogg".into(),
+        "m4a" | "mp4" | "m4b" | "m4r" | "3gp" => "audio/mp4".into(),
+        "aac" | "adts" => "audio/aac".into(),
+        "opus" => "audio/opus".into(),
         other => format!("audio/{other}"),
     }
 }
@@ -879,6 +885,22 @@ mod tests {
         assert_eq!(set.items[0].declared_mime.as_deref(), Some("audio/wav"));
         input_audio(&wav, "flac", &cfg(), &mut set, &user(), loc()).unwrap();
         assert_eq!(set.items[1].declared_mime.as_deref(), Some("audio/flac"));
+        for (format, mime) in [
+            ("M4A", "audio/mp4"),
+            ("mp4", "audio/mp4"),
+            ("aac", "audio/aac"),
+            ("ogg", "audio/ogg"),
+            ("oga", "audio/ogg"),
+            ("opus", "audio/opus"),
+        ] {
+            let mut set = MediaSet::default();
+            input_audio(&wav, format, &cfg(), &mut set, &user(), loc()).unwrap();
+            assert_eq!(
+                set.items[0].declared_mime.as_deref(),
+                Some(mime),
+                "{format}"
+            );
+        }
         assert!(input_audio(&wav, "../x", &cfg(), &mut set, &user(), loc()).is_err());
         assert!(input_audio("@@", "wav", &cfg(), &mut set, &user(), loc()).is_err());
 
