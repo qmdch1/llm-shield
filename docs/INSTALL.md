@@ -98,9 +98,38 @@ shield reload --config /etc/shield/shield.yaml    # through the admin API; print
 | `inbound` request policy | `action`, `max_body_kb`, `max_messages`, `max_input_tokens`, `max_embedding_input_tokens`, `max_embedding_batch_tokens`, `json_max_depth`, `unknown_fields`, `client_system_role`, `system_prompt`, `allowed_paths`, `ip_allow`, `ip_deny`, `server_owned_fields`, `server_owned_action`, `params`, `http.browser`, `ollama` |
 | `inbound` detection | `detectors`, `detector_timeout_ms`, `detector_timeout_per_mib_ms`, `detect_budget_bytes`, `detect_budget_scale` |
 | Limits | `inbound.rate_limit.*` except `ipv6_prefix`; the token limits of `inbound.quota` (not `persist`) |
-| Responses and alerts | `response_dlp`, `notify.targets`, `stream`, `tool_guard` |
+| Thresholds and cumulative risk | `inbound.thresholds`; `inbound.risk`: `enabled`, `window`, `block_threshold`, `oracle`, `oracle_similarity`, `oracle_min_matches`, `oracle_ring`, `min_score` |
+| `auto_block` | `identity_priority`, `signed_user_header`, `instant_triggers`, `no_auto_block_stages`, `escalation`, `window`, `auth_failure_threshold`, `strike_threshold`, `shared_ip_policy`, `ip_strike_threshold`, `strike_dedup_window`, `no_strike_rules` |
+| Responses | `response_dlp`, `stream`, `tool_guard` |
+| `notify` | `targets` (their payload format too), `dedup_window_s`, `rate_per_minute`, `rate_burst`, `max_pending_per_target` |
+| `admin` | `tokens`, `allowed_hosts` |
 
-Restart required for everything else, notably `listen.*`, the TLS settings other than the certificate and key files (including turning TLS on), `upstream.url`, `upstream.flavor`, `upstream.api_key`, `mode`, `failure_policy`, `inbound.media`, `inbound.responses_api`, `egress`, `history`, `integrity_probe` and `guard`.
+Restart required for everything else, notably `listen.*`, the TLS settings other than the certificate and key files (including turning TLS on), `upstream.url`, `upstream.flavor`, `upstream.api_key`, `mode`, `failure_policy`, `inbound.media`, `inbound.responses_api`, `egress`, `history`, `integrity_probe` and `guard`. In the sections above it also covers:
+
+- `auto_block.mode`, `never_block_ip`, `never_block_keys`, `never_block_users`, `trusted_proxies` and `kernel_drop`: shadow mode or a new exemption would stop enforcing blocks that are already active, and a reload must never unblock anyone.
+- `inbound.risk.max_principals` and `persist`.
+- `notify.node`, `admin_base_url` and `allowed_nets`.
+- `admin.max_connections`, `max_connections_per_ip` and `allow_non_loopback`.
+
+**How kept state meets new settings.** A reload never blocks, releases or forgets anyone by itself.
+
+- **Auto-block.** Active blocks keep their level, expiry and scope. `strike_threshold`, `ip_strike_threshold` and `auth_failure_threshold` are compared at the principal's next strike or authentication failure, together with what is already recorded in the window: with 2 strikes and the threshold lowered from 3 to 2, nobody is blocked at reload time; the next strike makes 3 and blocks. A raised threshold keeps the strikes and needs more of them. A new `escalation` ladder applies to the next block, at the level the kept escalation history gives. A shorter `auto_block.window` takes effect only after the old window has run out (no strike expires early); a longer one applies at once.
+- **Cumulative risk.** Scores, trips and fingerprints are kept. A lowered `block_threshold` trips at the principal's next counted alert, not at reload time, and a tripped principal is released when its score decays below half the threshold in force. A shorter `inbound.risk.window` decays scores faster from then on. `oracle: false` keeps the stored fingerprints until they expire. A tracker that was off at startup and is turned on by a reload keeps its state in memory only until a restart (the reload reports a warning).
+- **Notifications.** The outbox, digest windows, token buckets and circuit breakers survive. A lowered `rate_burst` caps the tokens a bucket holds; a raised one does not refill it. A new `max_pending_per_target` applies at the next delivery pass.
+- **Admin API.** The request that runs `shield reload` finishes even if it removes its own token; from the next request on the removed token gets 401. A token from `SHIELD_ADMIN_TOKEN` is kept across reloads. An empty `admin.tokens` gives the warning that the admin API refuses every request from now on (SIGHUP still reloads).
+
+#### Rotating the admin token
+
+```sh
+cd /etc/shield                                            # the directory of shield.yaml
+(umask 077; openssl rand -hex 32 > secrets/admin-token.new)
+shield --hash-key < secrets/admin-token.new               # prints the SHA-256 for admin.tokens
+# in shield.yaml, put that value in admin.tokens (replace the old entry's sha256, or add a second entry)
+shield reload --config shield.yaml                        # still authenticates with the old secrets/admin-token
+mv secrets/admin-token.new secrets/admin-token            # from now on the CLI uses the new token
+```
+
+Update `secrets/admin-token` right after the reload, or the CLI's next call gets 401 (keep the file readable by whoever runs the CLI or scrapes metrics). Other copies of the token, such as a Prometheus credentials file, need the new value too. To switch several clients over without a gap, add the new entry first, move the clients, then remove the old entry and reload again.
 
 ### Metrics (Prometheus)
 
@@ -130,7 +159,7 @@ The JSON form carries the reload numbers as `config_reload: {applied_total, reje
 
 With `inbound.responses_api.persist` (default) and a file-backed history database, Shield keeps the response-id bindings and the bounded conversation history used for cross-turn inspection in `responses-state.json` next to the database (up to about 64 MiB plus about 80 bytes per binding).
 
-- **The history text is encrypted** (AES-256-GCM). The key is derived from `history.raw_encryption_key_file` when that is set; otherwise it is `responses-state.key` next to the state file (32 random bytes, created with mode 0600 on first use; mode and owner are checked like the history key files). Without a usable key nothing is persisted and the bindings stay in memory.
+- **The history text is encrypted** (AES-256-GCM). The key is derived from `history.raw_encryption_key_file` when that is set; otherwise it is `responses-state.key` next to the state file (32 random bytes, created with mode 0600 by the first save, not at start; an existing key is loaded and checked at start, mode and owner like the history key files). Without a usable key nothing is persisted and the bindings stay in memory.
 - A state file that does not decrypt with the current key (lost or replaced key, edited file) is ignored as a whole, and a file writable by group or others is not loaded. Shield then starts without bindings: clients get 404 and resend their history.
 - **Backups** of the whole data directory include the key. To keep the key elsewhere, set `history.raw_encryption_key_file`; to keep no conversation text on disk at all, set `inbound.responses_api.persist: false`. Treat the backup as sensitive either way: it also holds the history database and other keys.
 - A version 1 file (no history) loads with empty histories and is rewritten as version 2. An older Shield reading a version 2 file starts without bindings.
@@ -145,7 +174,20 @@ shield models verify             # checks an installed directory (exit 1 if a fi
 systemctl restart shield         # models are loaded at startup
 ```
 
-- **Size.** The default configuration (Korean, English, Chinese and Japanese OCR, Whisper small speech-to-text) needs about **1 GB** of disk: OCR about 35 MB (text detector 4.8 MB, Korean recogniser 13.5 MB, which also reads Latin script, and the Chinese/Japanese recogniser 16.6 MB, with their dictionaries; the 7.9 MB English recogniser is only used by `languages: [english]`), Whisper small 967 MB, the shared Whisper tokenizer 2.5 MB. `shield models fetch --all` fetches every file the registry knows (about 1.3 GB, including Whisper base, 290 MB). Files that are already present with the right checksum are kept. The files are pinned to fixed revisions of the RapidOCR (ModelScope) and `openai/whisper-small` (Hugging Face) repositories (Apache-2.0 / MIT).
+- **Size.** The default configuration (Korean, English, Chinese and Japanese OCR, Whisper small speech-to-text) needs about **1 GB** of disk: OCR about 35 MB (text detector 4.8 MB, Korean recogniser 13.5 MB, which also reads Latin script, and the Chinese/Japanese recogniser 16.6 MB, with their dictionaries; the 7.9 MB English recogniser is loaded only when `english` is configured and none of `korean`, `chinese`, `japanese` or `latin` covers it, for example `[english]`), Whisper small 967 MB, the shared Whisper tokenizer 2.5 MB. `shield models fetch --all` fetches every file the registry knows (28 files, about 1.4 GB, including Whisper base, 290 MB, and the opt-in script recognisers below, 63.5 MB). Files that are already present with the right checksum are kept. The files are pinned to fixed revisions of the RapidOCR (ModelScope) and `openai/whisper-small` (Hugging Face) repositories (Apache-2.0 / MIT).
+- **More OCR scripts (opt-in).** The default `inbound.media.inspect.languages` is `[korean, english, chinese, japanese]`. Add any of the values below, run `shield models fetch` again (it gets the configured set) and restart. Until the new files are there the OCR counts as missing, so images and scanned pages are refused. Each script also reads Latin letters and digits. `shield models` names the languages each file serves; `verify --json` has `purpose` and `ocr_languages`.
+
+  | Value | Languages | Recogniser (plus its dictionary) | Size |
+  |---|---|---|---|
+  | `latin` | Polish, Turkish, Czech, Romanian, Portuguese, Italian, Indonesian, ... (Vietnamese only without tone marks) | `latin_PP-OCRv5_rec_mobile.onnx` | 7.9 MB |
+  | `cyrillic` | Russian, Ukrainian, Belarusian, Bulgarian, Serbian, Kazakh, ... | `cyrillic_PP-OCRv5_rec_mobile.onnx` | 8.1 MB |
+  | `arabic` | Arabic, Persian, Urdu, ... | `arabic_PP-OCRv5_rec_mobile.onnx` | 8.0 MB |
+  | `devanagari` | Hindi, Marathi, Nepali, ... | `devanagari_PP-OCRv5_rec_mobile.onnx` | 7.9 MB |
+  | `thai` | Thai | `th_PP-OCRv5_rec_mobile.onnx` | 7.9 MB |
+  | `greek` | Greek | `el_PP-OCRv5_rec_mobile.onnx` | 7.8 MB |
+  | `tamil` | Tamil | `ta_PP-OCRv5_rec_mobile.onnx` | 7.9 MB |
+  | `telugu` | Telugu | `te_PP-OCRv5_rec_mobile.onnx` | 7.9 MB |
+
 - **Air-gapped hosts.** Download the files listed by `shield models verify` on a connected machine, carry them over and run `shield models fetch --from DIR` (copied and verified, no network). A mirror with the same file names works with `--mirror https://...`.
 - **Where.** `--dir DIR`, else `inbound.media.inspect.models_dir`, else `$SHIELD_MODELS_DIR`, else `models/` next to a file-backed SQLite history database, else `/var/lib/shield/models`. Without a configuration file: `$SHIELD_MODELS_DIR`, else `models/` in the default data directory. `shield models` finds the directory the same way the proxy does (pass `--config FILE` for another configuration). The user Shield runs as must be able to read it (run the fetch as that user, or `chown -R shield` afterwards).
 - **Docker.** The image downloads and verifies OCR and Whisper small at build time into `/usr/share/shield/models` (read-only, root-owned, `SHIELD_MODELS_DIR` points at it), so containers work out of the box and the image is about 1 GB larger. Air-gapped builds: `--build-arg SHIELD_MODELS_MIRROR=https://...`.
@@ -158,11 +200,12 @@ systemctl restart shield         # models are loaded at startup
 | OCR models (loaded once) | about 240 MB |
 | Each concurrent image or scanned-page inspection | about 250 MB peak (the text detector runs in tiles of at most 1024 x 1024 px); OCR uses up to `ocr_threads` (default 4) threads from a process-wide pool, about 190 MB more peak per extra running tile |
 | Whisper small (loaded once) | about 1 GB on top of OCR (measured idle: text only 140 MB, OCR 526 MB with the default four languages or 322 MB with `[korean, english]`, OCR + Whisper small 1.48 GB, OCR + Whisper base 605 MB with `[korean, english]`); no extra peak while loading; plus about 100-200 MB of activations per running audio inspection. Plan about 3.2 GB under load with the defaults (an estimate from the per-inspection peaks) |
+| Each opt-in OCR script | about 105 MB more idle and 100-120 MB more at peak; OCR time about +5-6 % for an unrelated script (`arabic`, `thai`), about +14-17 % for `latin`, `cyrillic` or `greek`, about 0 % for `tamil` and `telugu`. All eight at once: idle RSS 1253 MB (426 MB with the defaults, same measurement), peak 1446 MB, OCR time +47 %, load and warm-up 2.2 s (release build on a loaded machine, so times are approximate) |
 | Image | about 0.55-0.6 s per image (Apple M4 Pro, release build; was about 1.7 s); a cached verdict (`cache_mb`, default 256) skips this when a client resends the image |
 | Scanned page | about 0.54 s (was about 1.5 s) |
 | Audio | about 1.7 s for a 9.4 s clip with small (4 threads); longer clips are transcribed in 30 s windows (about 6 s for 60 s). Decoding the container first adds little: per minute of audio about 6 ms (FLAC), 11 ms (Ogg Vorbis), 12-14 ms (AAC), 26 ms (ALAC) |
 
-`inbound.media.inspect.concurrency` (default: half the cores, at most 4) bounds simultaneous inspections; with the default, plan for about 1.5 GB (OCR models and four concurrent inspections) plus Whisper small on top of the proxy itself, and lower it on small hosts. An item that finds no free slot within `queue_wait_ms` (5000) gets 503 `media_inspection_busy`; one that exceeds `deadline_s` (image 20, audio 60, document 30) gets 503 `media_inspection_timeout`. Both carry `Retry-After`. Audio has its own, smaller pool: `inspect.audio.concurrency` (0 = cores/8, 1-2) with `inspect.audio.threads` (0 = the cores, at most 4) per inspection; `inspect.audio.model` selects `whisper-small` (default) or `whisper-base` (about 290 MB, faster, weaker on noisy or mixed-language speech), and `inspect.audio.enabled: false` refuses audio (415) without loading a speech model. The Docker image contains the default set only; a deployment that uses `whisper-base` or English-only OCR mounts its own models directory.
+`inbound.media.inspect.concurrency` (default: half the cores, at most 4) bounds simultaneous inspections; with the default, plan for about 1.5 GB (OCR models and four concurrent inspections) plus Whisper small on top of the proxy itself, and lower it on small hosts. An item that finds no free slot within `queue_wait_ms` (5000) gets 503 `media_inspection_busy`; one that exceeds `deadline_s` (image 20, audio 60, document 30) gets 503 `media_inspection_timeout`. Both carry `Retry-After`. Audio has its own, smaller pool: `inspect.audio.concurrency` (0 = cores/8, 1-2) with `inspect.audio.threads` (0 = the cores, at most 4) per inspection; `inspect.audio.model` selects `whisper-small` (default) or `whisper-base` (about 290 MB, faster, weaker on noisy or mixed-language speech), and `inspect.audio.enabled: false` refuses audio (415) without loading a speech model. The Docker image contains the default set only; a deployment that uses `whisper-base`, opt-in OCR scripts or the English recogniser mounts its own models directory with those files (`shield models fetch` with that configuration, or `--all`).
 
 ## 2. Docker
 
@@ -397,6 +440,9 @@ Other rejections of media requests keep their earlier codes: `invalid_media` (40
 | `responses-state.json` is version 2 with encrypted history (up to about 64 MiB); a downgraded Shield starts without bindings | See "Responses API state and backups" |
 | `POST /v1/responses/{id}/cancel` is forwarded (it answered 400); a cancelled response is shown as `cancelled`, not `failed` | |
 | SIGHUP reloads the configuration (it was ignored); `shield reload`, `POST /admin/reload`, `system.config_reload` events | Check tooling that sends SIGHUP to Shield |
+| A reload also applies auto-block thresholds and windows, `inbound.thresholds`, `inbound.risk`, notify delivery settings and admin tokens / allowed hosts, see "Reloading the configuration" | After rotating a token, update `secrets/admin-token` |
+| Override and system-prompt-extraction rules cover more languages, so such requests can now be blocked | Start with `mode: shadow` if you want to compare |
+| New opt-in `inbound.media.inspect.languages` values (`latin`, `cyrillic`, `arabic`, `devanagari`, `thai`, `greek`, `tamil`, `telugu`); the default is unchanged | Add the scripts your users send, then `shield models fetch` and restart |
 
 **Response DLP and tool guard (all now alert-first)**
 
