@@ -28,7 +28,7 @@ shield start    # finds the LLM server on this machine (default ports, then ever
 - On first run this creates a minimal config (`/etc/shield/shield.yaml` as root, otherwise `./shield.yaml`) and starts serving on `0.0.0.0:8443`. Clients then use `base_url = http://<shield-host>:8443/v1`.
 - Client authentication is off by default: networking and access control are left to your infrastructure. To have Shield check API keys, generate the config with `shield init` instead (advanced: API key, TLS, systemd; see `shield init --help`).
 - **Media models.** Images, audio and files are inspected inside Shield and need their models (about 1 GB): run `shield models fetch` once after the install and restart Shield (see "Media inspection models" below; the Docker image already includes them). Until then text works and media are refused with 503 `media_inspection_unavailable`.
-- Change settings without editing YAML, then restart Shield:
+- Change settings without editing YAML, then apply them with `shield reload` (it lists any changed key that still needs a restart, such as `upstream.url` or `mode`; see "Reloading the configuration"):
 
 ```sh
 shield set upstream http://10.0.0.5:8000
@@ -56,7 +56,7 @@ Run directly: `shield start` (uses the config created on first run).
 ### Stopping, signals and degraded mode
 
 - **Shutdown.** On the first SIGTERM or SIGINT Shield saves its risk and quota state, stops accepting connections and lets in-flight requests on all listeners (API, egress, admin) finish concurrently, within `listen.shutdown_grace_s` (default 25 seconds, 1..3600). The notifier and the history store get the last part of that budget. A second SIGTERM/SIGINT exits immediately. Keep the grace below the supervisor's stop timeout: the shipped systemd unit sets `TimeoutStopSec=45s` and the compose files `stop_grace_period: 45s`.
-- **SIGHUP is ignored** (and logged): Shield does not reload its configuration. Restart it to apply a change (`systemctl restart shield`); `systemctl reload` does nothing.
+- **SIGHUP reloads the configuration** without a restart (`systemctl reload shield`), see "Reloading the configuration" below. A SIGHUP during shutdown is ignored.
 - **Degraded mode.** Optional components that cannot start disable themselves instead of stopping Shield: the admin listener (bind failure, unreadable `admin.tls` files, a non-loopback `listen.admin` without `admin.allow_non_loopback`), the egress listener, the integrity probe's `prompts_file`, `auto_block.kernel_drop` (configuration or start error), notify targets, the history store (it falls back to a bounded in-memory store) and the canary file. Each is logged as an ERROR and announced as a `system.degraded` event with rule `component_disabled`; `GET /admin/status` (when the admin API runs) shows the current state. Check the log after every start: a Shield that runs without its admin API or history is serving traffic, but not as configured. Failures of the API listener itself, the API TLS certificate, JWT keys and a world-writable config file still refuse to start.
 - **File descriptors.** At startup Shield raises its soft `RLIMIT_NOFILE` toward the hard limit. If it is still too low for `inbound.http.max_connections`, `max_connections` is clamped with a warning; raise `LimitNOFILE=` (systemd) or `--ulimit nofile=` (Docker) instead.
 - **Logging** is non-blocking: under a stalled log sink lines are dropped rather than slowing requests, and repeated security-event lines are summarised.
@@ -72,6 +72,68 @@ SHIELD_API_KEY=sk-shield-... shield doctor --config ./shield.yaml --self-test
 `shield --check` runs the same pre-flight as startup, so it tells you what a restart would do. Exit code 0 means the proxy would start. Optional components that would be disabled (see "Degraded mode") are printed as `error: <component> will not be started: ...` lines and the final line says so, but they do not make the check fail, so `ExecStartPre=shield --check` never blocks a start that would work; read its output. A non-zero exit means Shield would refuse to start (configuration errors, an unreadable API certificate, a world-writable config file, ...).
 
 `--self-test` verifies that a normal request returns 2xx, a prompt injection request returns 403, and a request without a key returns 401. On failure the exit code is non-zero. `--json` gives machine-readable output, and `--model NAME` selects the model.
+
+### Reloading the configuration
+
+SIGHUP, `shield reload` and `POST /admin/reload` all do the same thing:
+
+```sh
+systemctl reload shield                  # or: kill -HUP <pid> (the shipped unit has ExecReload=)
+shield reload --config /etc/shield/shield.yaml    # through the admin API; prints what was applied
+```
+
+- `shield reload [--json] [--config PATH] [--url URL] [--ca PEM | --insecure] [--client-cert PEM --client-key PEM] [--timeout SECS]` takes the admin token like the other admin commands. Exit code 0 means applied, 1 means rejected or failed. It prints "Applied (n): ...", "Restart required (n): ..." and warnings. In Docker: `docker compose -f deploy/docker/compose.ollama.yml exec shield shield reload`.
+- `POST /admin/reload` ignores the request body and re-reads the file Shield was started with: 200 with the report when applied, 422 with the report when rejected, 503 when reload is not available. The call is written to the admin audit log. Report fields: `outcome` (`applied` | `rejected`), `trigger` (`sighup` or `admin:<token id>`), `config`, `applied`, `restart_required`, `warnings`, `error`, `duration_ms`. A SIGHUP has no reply: read the log.
+- **All or nothing.** The file and the files it names (TLS certificates and keys, JWT keys, the canary tokens file) are read and validated like a start. An invalid file is rejected and the running configuration keeps serving. A reload is stricter than a start for the response DLP: an unreadable canary tokens file rejects it. `${VAR}` is substituted from the environment of the running process, so a changed environment file needs a restart.
+- **Nothing is reset.** In-flight requests and streams finish with the old settings; the block list, strikes, risk scores, rate-limit buckets, quota counters, history, the notification outbox and the Responses store survive. When a rate limit changes, the old and the new limit both apply for one refill period (at least 1 minute, at most 1 hour).
+- Each reload is logged and recorded as a `system.config_reload` event with key names only ([04](04-notification-history.md)). Reloads run one at a time.
+
+**Reloadable keys (current list).** A changed key that is not listed keeps its running value until a restart and is reported as such; keys added in later versions default to that.
+
+| Section | Reloadable |
+|---|---|
+| Authentication | `auth` |
+| Certificates of already enabled TLS listeners | `tls.cert`, `tls.key`, `admin.tls.cert`, `admin.tls.key` (a file replaced under the same path is picked up) |
+| `upstream` | `timeout_s`, `connect_timeout_s`, `idle_timeout_s`, `max_stream_s`, `max_response_s`, `max_response_mb`, `max_buffered_response_mb`, `cache_isolation`, `cache_salt_secret`, `require_request_id_echo` |
+| `inbound` request policy | `action`, `max_body_kb`, `max_messages`, `max_input_tokens`, `max_embedding_input_tokens`, `max_embedding_batch_tokens`, `json_max_depth`, `unknown_fields`, `client_system_role`, `system_prompt`, `allowed_paths`, `ip_allow`, `ip_deny`, `server_owned_fields`, `server_owned_action`, `params`, `http.browser`, `ollama` |
+| `inbound` detection | `detectors`, `detector_timeout_ms`, `detector_timeout_per_mib_ms`, `detect_budget_bytes`, `detect_budget_scale` |
+| Limits | `inbound.rate_limit.*` except `ipv6_prefix`; the token limits of `inbound.quota` (not `persist`) |
+| Responses and alerts | `response_dlp`, `notify.targets`, `stream`, `tool_guard` |
+
+Restart required for everything else, notably `listen.*`, the TLS settings other than the certificate and key files (including turning TLS on), `upstream.url`, `upstream.flavor`, `upstream.api_key`, `mode`, `failure_policy`, `inbound.media`, `inbound.responses_api`, `egress`, `history`, `integrity_probe` and `guard`.
+
+### Metrics (Prometheus)
+
+`GET /admin/metrics` answers JSON by default. It answers the Prometheus text format (0.0.4) with `?format=prometheus`, or when the `Accept` header ranks `text/plain` or `application/openmetrics-text` above `application/json` (Prometheus' default scrape header does; `*/*` or no header gives JSON). `?format=json` forces JSON; any other `format` is 400. It needs the same Bearer token as the rest of the admin API.
+
+```yaml
+scrape_configs:
+  - job_name: shield
+    metrics_path: /admin/metrics
+    params: { format: [prometheus] }
+    authorization: { credentials_file: /etc/shield/secrets/admin-token }
+    static_configs: [{ targets: ['127.0.0.1:9000'] }]
+```
+
+Use an IP address as the target, or add the host name to `admin.allowed_hosts`. With `admin.tls`, also set `scheme: https` and a `tls_config`. The Prometheus user must be able to read the token file.
+
+| Group | Metrics |
+|---|---|
+| History | `shield_history_events`, `shield_history_request_log_rows`, `shield_history_queue_depth`, `shield_history_enqueued_total`, `shield_history_dropped_total`, `shield_history_write_failures_total`, `shield_history_request_log_dropped_total`, `shield_history_block_queue_depth`, `shield_history_block_dropped_total`, `shield_history_low_disk_dropped_total`, `shield_history_mode{mode}` |
+| Status | `shield_degraded`, `shield_active_blocks` |
+| Notifications | `shield_notify_deliveries{status}`, `shield_notify_targets`, `shield_notify_target_consecutive_failures{target_id}`, `shield_notify_target_circuit_open_until_timestamp_seconds{target_id}`, `shield_notify_backlog_dropped_total`, `shield_notify_given_up_total`, `shield_notify_rate_limited_total`, `shield_notify_bookkeeping_failures_total`, `shield_notify_backoff_remaining_seconds` |
+| Reload | `shield_config_reloads_total{result="applied"\|"rejected"}`, `shield_config_last_reload_successful`, `shield_config_last_reload_success_timestamp_seconds` |
+
+The JSON form carries the reload numbers as `config_reload: {applied_total, rejected_total, last_successful, last_success_unix_s}`.
+
+### Responses API state and backups
+
+With `inbound.responses_api.persist` (default) and a file-backed history database, Shield keeps the response-id bindings and the bounded conversation history used for cross-turn inspection in `responses-state.json` next to the database (up to about 64 MiB plus about 80 bytes per binding).
+
+- **The history text is encrypted** (AES-256-GCM). The key is derived from `history.raw_encryption_key_file` when that is set; otherwise it is `responses-state.key` next to the state file (32 random bytes, created with mode 0600 on first use; mode and owner are checked like the history key files). Without a usable key nothing is persisted and the bindings stay in memory.
+- A state file that does not decrypt with the current key (lost or replaced key, edited file) is ignored as a whole, and a file writable by group or others is not loaded. Shield then starts without bindings: clients get 404 and resend their history.
+- **Backups** of the whole data directory include the key. To keep the key elsewhere, set `history.raw_encryption_key_file`; to keep no conversation text on disk at all, set `inbound.responses_api.persist: false`. Treat the backup as sensitive either way: it also holds the history database and other keys.
+- A version 1 file (no history) loads with empty histories and is rewritten as version 2. An older Shield reading a version 2 file starts without bindings.
 
 ### Media inspection models
 
@@ -98,7 +160,7 @@ systemctl restart shield         # models are loaded at startup
 | Whisper small (loaded once) | about 1 GB on top of OCR (measured idle: text only 140 MB, OCR 526 MB with the default four languages or 322 MB with `[korean, english]`, OCR + Whisper small 1.48 GB, OCR + Whisper base 605 MB with `[korean, english]`); no extra peak while loading; plus about 100-200 MB of activations per running audio inspection. Plan about 3.2 GB under load with the defaults (an estimate from the per-inspection peaks) |
 | Image | about 0.55-0.6 s per image (Apple M4 Pro, release build; was about 1.7 s); a cached verdict (`cache_mb`, default 256) skips this when a client resends the image |
 | Scanned page | about 0.54 s (was about 1.5 s) |
-| Audio | about 1.7 s for a 9.4 s clip with small (4 threads); longer clips are transcribed in 30 s windows (about 6 s for 60 s) |
+| Audio | about 1.7 s for a 9.4 s clip with small (4 threads); longer clips are transcribed in 30 s windows (about 6 s for 60 s). Decoding the container first adds little: per minute of audio about 6 ms (FLAC), 11 ms (Ogg Vorbis), 12-14 ms (AAC), 26 ms (ALAC) |
 
 `inbound.media.inspect.concurrency` (default: half the cores, at most 4) bounds simultaneous inspections; with the default, plan for about 1.5 GB (OCR models and four concurrent inspections) plus Whisper small on top of the proxy itself, and lower it on small hosts. An item that finds no free slot within `queue_wait_ms` (5000) gets 503 `media_inspection_busy`; one that exceeds `deadline_s` (image 20, audio 60, document 30) gets 503 `media_inspection_timeout`. Both carry `Retry-After`. Audio has its own, smaller pool: `inspect.audio.concurrency` (0 = cores/8, 1-2) with `inspect.audio.threads` (0 = the cores, at most 4) per inspection; `inspect.audio.model` selects `whisper-small` (default) or `whisper-base` (about 290 MB, faster, weaker on noisy or mixed-language speech), and `inspect.audio.enabled: false` refuses audio (415) without loading a speech model. The Docker image contains the default set only; a deployment that uses `whisper-base` or English-only OCR mounts its own models directory.
 
@@ -198,9 +260,9 @@ env_key = "SHIELD_API_KEY"      # holds <KEY>
 wire_api = "responses"
 ```
 
-Response ids belong to the key/user that created them (others get 404), built-in tools such as `web_search` are stripped (`builtin_tools: strip`), `background`, `conversation`, `prompt`, file ids and remote `mcp` tools are refused, and `store: force_false` keeps conversation state off the model server. The route is served only while `/v1/chat/completions` is in `inbound.allowed_paths`. With `previous_response_id` only the new input is inspected.
+Response ids belong to the key/user that created them (others get 404), built-in tools such as `web_search` are stripped (`builtin_tools: strip`), `background`, `conversation`, `prompt`, file ids and remote `mcp` tools are refused, and `store: force_false` keeps conversation state off the model server. The route is served only while `/v1/chat/completions` is in `inbound.allowed_paths`. With `previous_response_id` the stored, bounded history of the conversation is inspected together with the new input, so an injection split across turns is blocked; an unknown id is 404 and the client resends its history. `POST /v1/responses/{id}/cancel` is forwarded and its answer inspected.
 
-**Images, audio and files** are inspected inside Shield before anything reaches the model (`inbound.media`: 16 items, 10 MiB each, 32 MiB request body). Send them inline: chat `image_url` with a `data:image/...;base64,` URI (PNG, JPEG, GIF, WebP), `input_audio` (`wav` or `mp3`), `file` parts with `file_data` (PDF, DOCX, XLSX, PPTX, ODT, ODS, ODP, RTF, UTF-8 text), the Responses API `input_image` / `input_audio` / `input_file`, Ollama `images`. The model receives only what Shield inspected: the re-encoded image, a normalised 16 kHz WAV, the extracted document text. OCR and transcript text go through the same detectors as typed text; hidden or active content blocks (403 `media_attack_detected`, a strike); anything that cannot be inspected is refused (see the error codes below). Remote image URLs and `file_id` / `file_url` references are always refused (400): Shield does not fetch URLs and the model server must never fetch content Shield did not inspect. Set `inbound.media.max_items: 0` to refuse media; there is no setting that forwards media uninspected (`allow_uninspected` is a configuration error).
+**Images, audio and files** are inspected inside Shield before anything reaches the model (`inbound.media`: 16 items, 10 MiB each, 32 MiB request body). Send them inline: chat `image_url` with a `data:image/...;base64,` URI (PNG, JPEG, GIF, WebP, BMP, TIFF), `input_audio` (`wav`, `mp3`, `flac`, `ogg`, `m4a`, `aac`; a `format` that contradicts the content is 415 `media_mime_mismatch`), `file` parts with `file_data` (PDF, DOCX, XLSX, PPTX, ODT, ODS, ODP, RTF, HWP, HWPX, DOC, XLS, PPT, MSG, EML, text), the Responses API `input_image` / `input_audio` / `input_file`, Ollama `images`. The model receives only what Shield inspected: the re-encoded image, a normalised 16 kHz WAV, the extracted document text. OCR and transcript text go through the same detectors as typed text; hidden or active content blocks (403 `media_attack_detected`, a strike); anything that cannot be inspected is refused (see the error codes below). Remote image URLs and `file_id` / `file_url` references are always refused (400): Shield does not fetch URLs and the model server must never fetch content Shield did not inspect. Set `inbound.media.max_items: 0` to refuse media; there is no setting that forwards media uninspected (`allow_uninspected` is a configuration error).
 
 **Browser frontends and DNS names.** Shield rejects (403) requests that a web page sends from a browser, so a malicious site cannot use the API through the user's browser (CSRF, DNS rebinding). This does not affect SDKs, curl or frontends that call Shield from their own server; most chat UIs (Open WebUI, LibreChat, ...) do that. If your frontend calls Shield **from the browser** (JavaScript in the page), list its origin:
 
@@ -231,7 +293,7 @@ Most changes loosen over-strict defaults that blocked normal coding-agent and ch
 | A world-writable config file (`chmod o+w`) is refused at startup (unless the file is on a read-only mount); a config owned by another non-root user only warns | `chmod 600 shield.yaml` |
 | A non-loopback `listen.admin` without `admin.allow_non_loopback: true` no longer starts the admin listener (ERROR + `system.degraded`; the proxy runs) | Keep the admin API on loopback and use SSH, or set `allow_non_loopback` together with `admin.tls` (a container needs the port published on the host's loopback only) |
 | Optional components (admin and egress listeners, integrity `prompts_file`, `kernel_drop`, notify targets, history, canary file) disable themselves on errors instead of stopping Shield | Watch the log and `system.degraded` events; `shield --check` lists them as `error:` lines |
-| New `listen.shutdown_grace_s` (25): state is saved first, listeners drain concurrently, a second signal exits at once; SIGHUP is ignored | Keep it below `TimeoutStopSec` / `stop_grace_period` (45 s in the shipped files) |
+| New `listen.shutdown_grace_s` (25): state is saved first, listeners drain concurrently, a second signal exits at once; SIGHUP reloads the configuration (see "Reloading the configuration") | Keep it below `TimeoutStopSec` / `stop_grace_period` (45 s in the shipped files) |
 | `shield health` supports required mTLS (`--client-cert`, `--client-key`); over the per-IP connection cap a client gets 429 + `Retry-After` instead of a reset; `shield init --systemd` refuses paths under `/home`, `/root`, `/tmp` | |
 | History never blocks startup (falls back to memory); key files readable by group/world are accepted with a warning; disk watermarks `min_free_disk_mb` (1024) / `min_free_disk_pct` (2) pause non-critical inserts | Size the volume accordingly; `max_db_mb` is off by default |
 | Notify: per-target rate limit (`rate_per_minute` 60, `rate_burst` 30, overflow becomes digests), `max_pending_per_target` 10000, `allowed_nets` for internal receivers; `system.checkpoint` events go only to targets that list that type in `types` | Add `types: ["system.checkpoint"]` to a target that must receive checkpoints; set `allowed_nets` for an on-prem receiver |
@@ -301,11 +363,11 @@ Images, audio and files are no longer forwarded as received. Every item is inspe
 | Change | What to do |
 |---|---|
 | Images, audio and files are accepted only while their models are installed; otherwise 503 `media_inspection_unavailable` (text still works) | Run `shield models fetch` after installing the binary (about 1 GB; the Docker image has the models) and restart; see "Media inspection models" |
-| Files are accepted: chat `file` parts (`file_data`), Responses `input_file`: PDF, DOCX, XLSX, PPTX, ODT, ODS, ODP, RTF, HWP, HWPX, DOC, XLS, PPT, text in UTF-8 or a legacy encoding. Their text replaces the file in the forwarded request and counts toward `max_input_tokens` | Encrypted or DRM documents, HWP 3, Word 6/95 and older, Excel 5/95, PowerPoint 95, archives and macro-enabled OOXML are refused (415) |
+| Files are accepted: chat `file` parts (`file_data`), Responses `input_file`: PDF, DOCX, XLSX, PPTX, ODT, ODS, ODP, RTF, HWP, HWPX, DOC, XLS, PPT, text in UTF-8 or a legacy encoding. Their text replaces the file in the forwarded request and counts toward `max_input_tokens` | Encrypted or DRM documents, HWP 3, Word 2, Excel 4 and older, PowerPoint 95, archives and macro-enabled OOXML are refused (415) |
 | The `unscanned_media` event is replaced by the aggregated info event `media_inspected` (item descriptions, low and info signals); medium signals raise an alert event, high ones block | Update alert rules that matched `unscanned_media` |
 | Remote image URLs and file ids / URLs are always refused; `inbound.media.allowed_url_hosts` is ignored (configuration warning) and `allow_uninspected` is a configuration error | Send media inline as `data:` URIs |
 | Images are re-encoded (JPEG q90, longest side 1568 px, metadata removed): the model no longer receives the original bytes | Set `inbound.media.inspect.max_side` to the upstream model's native input size; `reencode: png` keeps lossless pixels |
-| Audio is converted to 16 kHz mono WAV; only WAV and MP3 are accepted, at most 120 s | Send WAV or MP3 |
+| Audio is converted to 16 kHz mono WAV, at most 120 s; accepted: WAV, MP3, FLAC, Ogg Vorbis / FLAC, M4A / MP4 audio (AAC-LC, ALAC), ADTS AAC | Send one of these (not Opus) |
 | New settings `inbound.media.inspect.*` (`models_dir`, `languages`, `concurrency`, `queue_wait_ms`, `cache_mb`, `max_side`, `max_frames`, `reencode`, `jpeg_quality`, `deadline_s`) | Defaults suit most hosts; see `config/shield.example.yaml` |
 
 New error codes of media requests (error body `error.code`):
@@ -313,10 +375,10 @@ New error codes of media requests (error body `error.code`):
 | Code | HTTP | Meaning |
 |---|---|---|
 | `media_attack_detected` | 403 | hidden or active content (hidden text, macros, scripts, polyglots, ...); the message names the rules; a strike. Malicious text found in a media item is blocked like typed text (the usual injection block) |
-| `media_unsupported_format` | 415 | the format is not one Shield inspects (for example SVG, TIFF, FLAC, DOC, video, an archive) |
+| `media_unsupported_format` | 415 | the format is not one Shield inspects (for example SVG, HEIC, Opus audio, video, an archive); for audio the message lists the accepted formats |
 | `media_mime_mismatch` | 415 | the declared type contradicts the content |
 | `media_kind_unsupported` | 415 | a kind of media that cannot be inspected on this installation |
-| `media_too_large` | 413 | over a limit: bytes, pixels, frames, audio duration, pages, text lines |
+| `media_too_large` | 413 | over a limit: bytes, pixels, frames, audio duration or packets, pages, text lines |
 | `media_decode_failed` | 422 | corrupt, truncated or unsupported sub-format |
 | `media_url_not_allowed` | 400 | a remote image URL (always refused) |
 | `media_inspection_unavailable` | 503 | models missing or not loaded; install them with `shield models fetch` |
@@ -324,6 +386,17 @@ New error codes of media requests (error body `error.code`):
 | `media_inspection_timeout` | 503 | the item exceeded its `deadline_s`; `Retry-After` |
 
 Other rejections of media requests keep their earlier codes: `invalid_media` (400, not base64, not a `data:` URI), `too_many_media_items` (400, over `max_items`), `payload_too_large` (413, an item over `max_item_kb`), `unsupported_content` (400, `file_id` / `file_url` references, or media while `max_items` is 0).
+
+**Formats, Responses history and operations (round 8)**
+
+| Change | What to do |
+|---|---|
+| FLAC, Ogg, M4A and AAC audio, BMP and TIFF images, `.msg` / `.eml` messages, Word 6/95 and Excel 5/95 and detected single-byte text, refused before, are now inspected and accepted | |
+| E-mail is forwarded as extracted text. Before, an `.eml` not declared `message/rfc822` was forwarded verbatim, base64 attachments included; now an attachment that cannot be inspected blocks (`doc.embedded_object`) | Remove such attachments before sending |
+| `previous_response_id` continuations are inspected with the stored history, so a conversation can now be blocked for an injection split across turns | |
+| `responses-state.json` is version 2 with encrypted history (up to about 64 MiB); a downgraded Shield starts without bindings | See "Responses API state and backups" |
+| `POST /v1/responses/{id}/cancel` is forwarded (it answered 400); a cancelled response is shown as `cancelled`, not `failed` | |
+| SIGHUP reloads the configuration (it was ignored); `shield reload`, `POST /admin/reload`, `system.config_reload` events | Check tooling that sends SIGHUP to Shield |
 
 **Response DLP and tool guard (all now alert-first)**
 

@@ -5,6 +5,8 @@
 # ${VAR} secrets must be edited for your environment before use. `shield init`
 # (or `shield start`) generates a minimal config that works out of the box.
 # ${VAR} in string values is substituted from the environment ($$ is a literal $). An undefined variable is a startup error.
+# Apply changes to a running Shield with `shield reload` (or SIGHUP); it lists the changed keys that still need a restart
+# (docs/INSTALL.md, "Reloading the configuration").
 
 listen:
   api: "0.0.0.0:8443"
@@ -105,7 +107,7 @@ inbound:
     # per_user_monthly_tokens: 4000000
     persist: true                # keep counters across restarts (quota-state.json, 0600, next to the history DB)
   max_buffered_request_mb: 512   # request bodies held in memory at once across requests; full = 503 + Retry-After, a body larger than the budget = 413; 0 = unlimited
-  media:                         # images / audio / files (chat image_url, input_audio, file parts; Responses input_image/input_audio/input_file; Ollama images). Every item is inspected INSIDE Shield before forwarding: OCR'd text goes through the same detectors as typed text, hidden-content signals block (403 media_attack_detected, a strike), and the model gets only what was inspected (re-encoded image, normalised audio, extracted document text). Anything that cannot be inspected is refused (415/413/422/503); there is no switch that forwards media uninspected
+  media:                         # images / audio / files (chat image_url, input_audio, file parts; Responses input_image/input_audio/input_file; Ollama images). Every item is inspected INSIDE Shield before forwarding: OCR'd text goes through the same detectors as typed text, hidden-content signals block (403 media_attack_detected, a strike), and the model gets only what was inspected (re-encoded image, normalised audio, extracted document text). Images: PNG, JPEG, GIF, WebP, BMP, TIFF. Files: PDF, Office (incl. legacy), OpenDocument, RTF, HWP/HWPX, e-mail (.msg, .eml) and text. Anything that cannot be inspected is refused (415/413/422/503); there is no switch that forwards media uninspected
     max_items: 16                # media items per request; 0 = refuse media (and load no inspection model at all)
     max_item_kb: 10240           # largest decoded item (413 above, checked before decoding)
     max_body_kb: 32768           # body limit of a request that carries media (text-only requests keep max_body_kb)
@@ -118,11 +120,11 @@ inbound:
       queue_wait_ms: 5000        # wait for a free inspection slot, then 503 media_inspection_busy + Retry-After
       cache_mb: 256              # verdict cache (SHA-256 + settings; chat clients resend the same images every turn); 0 = off
       max_side: 1568             # longest side of the forwarded (and OCR'd) image; set the model's native size (Llama 3.2 Vision 1120, Gemma 3 896)
-      max_frames: 16             # animated images: frames inspected (more = 413); only the first frame is forwarded
+      max_frames: 16             # animated images and multi-page TIFF: frames / pages inspected (more = 413); only the first is forwarded
       reencode: jpeg             # jpeg (also destroys LSB payloads) | png (lossless)
       jpeg_quality: 90
       deadline_s: { image: 20, audio: 60, document: 30 }   # per item; slower = 503 media_inspection_timeout
-      audio:                     # speech-to-text inside Shield (pure Rust Whisper); the transcript goes through the detectors, the model gets the normalised 16 kHz mono WAV that was transcribed (WAV and MP3 accepted)
+      audio:                     # speech-to-text inside Shield (pure Rust Whisper); the transcript goes through the detectors, the model gets the normalised 16 kHz mono WAV that was transcribed (accepted: WAV, MP3, FLAC, Ogg Vorbis/FLAC, M4A/MP4 audio with AAC-LC or ALAC, ADTS AAC; not Opus)
         enabled: true            # false: audio is refused (415) and no speech model is loaded or needed
         model: whisper-small     # whisper-small (~967 MB file, ~1 GB resident) | whisper-base (~290 MB, ~0.3 GB resident, ~3.5x less CPU, weaker on fast/noisy Korean)
         concurrency: 0           # audio inspections at once, separate from `concurrency` (each uses `threads` cores and 100-200 MB); 0 = cores/8, 1..=2
@@ -132,7 +134,7 @@ inbound:
     allow_raw: false             # true: accept raw: true on /api/generate (still inspected)
     max_keep_alive_s: 0          # longest client keep_alive in seconds (clamped); 0 = keep_alive is server-owned
     max_num_ctx: 131072          # options.num_ctx is clamped to this; 0 = server-owned
-  responses_api:                 # OpenAI Responses API (POST /v1/responses, GET/DELETE /v1/responses/{id}); served only while /v1/chat/completions is in allowed_paths
+  responses_api:                 # OpenAI Responses API (POST /v1/responses, GET/DELETE /v1/responses/{id}, GET .../input_items, POST .../cancel); served only while /v1/chat/completions is in allowed_paths
     enabled: true
     store: allow                 # allow | force_false (always store: false; previous_response_id then cannot work). Response ids are bound to the creating principal (others get 404)
     builtin_tools: strip         # strip | reject: server-side tools (web_search, ...) not in allow_builtin_tools and remote mcp tools. background, conversation, prompt, item_reference, file ids/URLs are always refused
@@ -140,7 +142,7 @@ inbound:
     allow_encrypted_reasoning: false   # forward reasoning encrypted_content (opaque to Shield)
     max_stored_responses: 50000  # response-id bindings kept
     stored_ttl_h: 720            # hours a binding is kept (0 = until evicted)
-    persist: true                # keep bindings across restarts (responses-state.json next to the history DB)
+    persist: true                # keep bindings and the bounded conversation history across restarts (responses-state.json next to the history DB; history text encrypted with a key derived from history.raw_encryption_key_file, else responses-state.key created next to it, which data-directory backups include). false = no conversation text on disk
   detect_budget_bytes: 33554432  # D114: floor of the text bytes (all normalization variants) the detectors may scan per request; past the budget: 413 inspection_budget_exceeded
   detect_budget_scale: 8         # the allowance is at least this many times the request text (0 = fixed detect_budget_bytes)
   params:
@@ -327,7 +329,7 @@ history:
   min_free_disk_mb: 1024         # below this free space (or min_free_disk_pct) non-critical inserts pause + system.degraded; 0 = off
   min_free_disk_pct: 2
   store_raw: false
-  raw_encryption_key_file: /etc/shield/raw.key
+  raw_encryption_key_file: /etc/shield/raw.key   # stored raw bodies; the Responses state file key is derived from it too
 
 # D120 upstream refusal-integrity probe. Sends prompts that should be refused directly
 # to the upstream (bypassing the inbound detectors) and measures the refusal rate. If the

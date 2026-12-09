@@ -48,7 +48,7 @@ For a quick test or the no-root path, run it as a **normal user** (never root). 
 
 ```sh
 nohup shield start > shield.log 2>&1 &  echo $! > shield.pid     # auto-detects the LLM server (default ports, then every listening port with /v1/models)
-# remote or ambiguous LLM: shield set upstream http://<host>:<port>   (then restart)
+# remote or ambiguous LLM: shield set upstream http://<host>:<port>   (then restart: upstream.url is not reloadable)
 # ... test (Step 4) ...
 kill "$(cat shield.pid)"                  # stop the test instance when done, unless this is the no-root deployment
 ```
@@ -71,7 +71,7 @@ Choose one:
 - **Background (no root, or the user declined a service):** `nohup shield start > shield.log 2>&1 &` as a normal user, never as root.
 - **Docker:** `deploy/docker/compose.ollama.yml` or `compose.vllm.yml` (instructions at the top of each file).
 
-After any `shield set ...` change, restart Shield to apply it (Shield ignores SIGHUP and does not reload its config; stop it with SIGTERM, it drains in-flight requests for up to `listen.shutdown_grace_s`, 25 s by default, and a second signal exits at once). `shield init --systemd` refuses paths under `/home`, `/root`, `/tmp` (the unit hides them from the service): keep the binary in `/usr/local/bin` and the config in `/etc/shield`.
+After a `shield set ...` change, apply it with `shield reload` (or `systemctl reload shield` / `kill -HUP <pid>`). It is all or nothing: exit 0 means applied, exit 1 means the new file was rejected and the old configuration keeps running (report the error). Read the output: keys listed under "Restart required" (for example `upstream.url` and `mode`, so `shield set upstream` and `shield set mode`) take effect only after a restart. To stop Shield send SIGTERM: it drains in-flight requests for up to `listen.shutdown_grace_s`, 25 s by default, and a second signal exits at once. `shield init --systemd` refuses paths under `/home`, `/root`, `/tmp` (the unit hides them from the service): keep the binary in `/usr/local/bin` and the config in `/etc/shield`.
 
 ### Step 4: verify
 
@@ -120,7 +120,8 @@ systemctl disable --now shield 2>/dev/null; rm -f /etc/systemd/system/shield.ser
 pgrep -af 'shield' ; kill <PID>                 # if run manually: confirm the PID with the user first
 # 2. Remove the binary
 rm -f /usr/local/bin/shield ~/.local/bin/shield
-# 3. Back up config, secrets and history (audit trail) instead of deleting them
+# 3. Back up config, secrets and history (audit trail) instead of deleting them. The data dir copy includes
+#    keys (e.g. responses-state.key, which decrypts the stored Responses history): keep the backup private
 B="$HOME/shield-backup-$(date +%F)"; mkdir -p -m 0700 "$B" && cp -a /etc/shield /var/lib/shield "$B"/
 ```
 

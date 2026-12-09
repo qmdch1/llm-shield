@@ -10,7 +10,7 @@
 | Keep a block history | **History**: record IP, defense reason, and action in an internal DB |
 
 **Assumptions**
-- The upstream is an OpenAI-compatible API (vLLM, Ollama, TGI, llama.cpp server). Ollama's native API (`upstream.flavor: ollama`) and the OpenAI Responses API (`/v1/responses`) are served through the same pipeline.
+- The upstream is an OpenAI-compatible API (vLLM, Ollama, TGI, llama.cpp server). Ollama's native API (`upstream.flavor: ollama`) and the OpenAI Responses API (`/v1/responses`) are served through the same pipeline; a Responses continuation (`previous_response_id`) is inspected together with the stored history of its conversation.
 - SSE streaming responses are supported.
 - Images, audio and files are inspected inside Shield (OCR, speech-to-text, document text extraction) and the model receives only the inspected result; this needs the media inspection models (about 1 GB, `shield models fetch`; the Docker image includes them).
 
@@ -31,7 +31,7 @@
                          │                                                                  │
                          │  Event Bus (tokio mpsc) ─▶ History DB (hash chain)               │
                          │                         └▶ Webhook Notifier ─▶ registered host   │
-                         │                         └▶ Prometheus /metrics                   │
+                         │                         └▶ /admin/metrics (JSON, Prometheus)     │
                          └──────────────────────────────────────────────────────────────────┘
 
  Network enforcement: the LLM server host default-denies egress with nftables and
@@ -58,6 +58,7 @@
 ## Limitations
 
 - Media inspection has residual risks: adversarial image and audio perturbations are only weakened (re-encoding, 16 kHz normalisation), OCR covers Korean, English, Chinese and Japanese, and video is refused. See [05, section T](05-defense-techniques.md).
+- The Responses API history that Shield keeps for cross-turn inspection is bounded: an instruction in the middle of a long chain falls out of the window.
 - Prompt injection detection is **probabilistic**, so 100% blocking is impossible. The design is therefore a layered defense that overlaps with deterministic controls such as canary, egress blocking, and tool-call restrictions.
 - The effectiveness of egress blocking depends on the host firewall configuration.
 - The hold-back buffer size for streaming DLP is a trade-off between latency and detection rate.
