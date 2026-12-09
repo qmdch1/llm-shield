@@ -1,0 +1,433 @@
+//! Configuration reload of the running proxy: SIGHUP, `POST /admin/reload`
+//! and `shield reload` (which calls the admin API) all end up in
+//! [`Controller::reload`].
+//!
+//! A reload:
+//!
+//! 1. re-reads the configuration file (and the files it references: TLS
+//!    certificates and keys, JWT keys, the canary tokens file) and checks it
+//!    exactly like a start would (`Config::load`, the pre-flight checks);
+//! 2. plans it (`shield_config::reload::plan`): the reloadable keys are
+//!    taken over, the others keep their running value and are reported as
+//!    needing a restart;
+//! 3. builds the new snapshot off the async runtime: detectors, policy,
+//!    response DLP and the `AppState`, which shares every piece of security
+//!    state with the running one (`AppState::reconfigured`), and loads the
+//!    new TLS certificates of the running listeners;
+//! 4. only when all of that worked, swaps the snapshot and the
+//!    certificates in (nothing can fail any more at that point), then
+//!    stores the webhook targets (best effort, as at startup).
+//!
+//! Any failure in steps 1-3 rejects the reload as a whole: the running
+//! configuration, snapshot and certificates stay as they were. A reload is
+//! stricter than a start in one way: an optional part of a reloadable
+//! component that would stop working (the canary check with an unreadable
+//! tokens file) rejects the reload, because the running one still works;
+//! at startup there is nothing to fall back to, so that part is disabled
+//! instead.
+//!
+//! Reloads are serialised (one at a time); SIGHUPs that arrive while one
+//! is waiting are folded into it. Every reload, applied or rejected, is
+//! logged and recorded as a `system.config_reload` event.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
+
+use shield_config::reload::{ReloadOutcome, ReloadReport, ReloadStats};
+use shield_config::Config;
+use shield_core::{Detector, Registry, ResponseModerator, Severity};
+use shield_proxy::reload::PreparedSnapshot;
+use shield_proxy::tls::{CertSwap, PreparedCert};
+use shield_proxy::{AppState, LiveState};
+
+use crate::preflight::{MediaCheck, Preflight};
+
+/// Startup budget of the DNS checks of webhook targets, also used on reload.
+const NOTIFY_VET_BUDGET: Duration = Duration::from_secs(3);
+
+/// The guard model's detectors and moderators (`guard` is restart-required:
+/// a reload keeps them, with their circuit breaker and verdict cache).
+#[derive(Clone, Default)]
+pub struct GuardParts {
+    pub detectors: Vec<Arc<dyn Detector>>,
+    pub moderators: Vec<Arc<dyn ResponseModerator>>,
+}
+
+/// What the running proxy was built from.
+struct Running {
+    /// The running configuration (restart-required keys as at startup).
+    config: Arc<Config>,
+    guard: GuardParts,
+    /// Response DLP parts that are already off (e.g. the canary check with
+    /// an unreadable file at startup): a reload may keep them off.
+    dlp_degraded: Vec<&'static str>,
+}
+
+/// Runs reloads (see the module docs).
+pub struct Controller {
+    path: PathBuf,
+    live: LiveState,
+    running: tokio::sync::Mutex<Running>,
+    api_tls: Option<CertSwap>,
+    /// Set once the admin listener runs with TLS.
+    admin_tls: OnceLock<CertSwap>,
+    history: Arc<shield_history::HistorySink>,
+    notifier: Option<shield_notify::Notifier>,
+    /// A SIGHUP reload is queued (not started yet).
+    hup_queued: AtomicBool,
+    stats: Mutex<ReloadStats>,
+}
+
+/// Everything [`Controller::new`] needs.
+pub struct Parts {
+    pub path: PathBuf,
+    pub config: Arc<Config>,
+    pub live: LiveState,
+    pub guard: GuardParts,
+    pub dlp_degraded: Vec<&'static str>,
+    pub api_tls: Option<CertSwap>,
+    pub history: Arc<shield_history::HistorySink>,
+    pub notifier: Option<shield_notify::Notifier>,
+}
+
+/// A checked new configuration, ready to be swapped in.
+struct Prepared {
+    config: Arc<Config>,
+    snapshot: PreparedSnapshot,
+    applied: Vec<String>,
+    restart_required: Vec<String>,
+    warnings: Vec<String>,
+    dlp_degraded: Vec<&'static str>,
+    api_cert: Option<(CertSwap, PreparedCert)>,
+    admin_cert: Option<(CertSwap, PreparedCert)>,
+}
+
+impl Controller {
+    pub fn new(p: Parts) -> Self {
+        Self {
+            path: p.path,
+            live: p.live,
+            running: tokio::sync::Mutex::new(Running {
+                config: p.config,
+                guard: p.guard,
+                dlp_degraded: p.dlp_degraded,
+            }),
+            api_tls: p.api_tls,
+            admin_tls: OnceLock::new(),
+            history: p.history,
+            notifier: p.notifier,
+            hup_queued: AtomicBool::new(false),
+            stats: Mutex::new(ReloadStats {
+                applied_total: 0,
+                rejected_total: 0,
+                last_successful: true,
+                last_success_unix_s: unix_now(),
+            }),
+        }
+    }
+
+    /// The admin listener's certificate handle, once it serves TLS (its
+    /// certificate is rotated by reloads from then on).
+    pub fn set_admin_tls(&self, swap: CertSwap) {
+        let _ = self.admin_tls.set(swap);
+    }
+
+    /// SIGHUP: queues a reload unless one is already queued (a burst of
+    /// signals reloads once more after the running reload, not once per
+    /// signal).
+    pub fn sighup(self: &Arc<Self>) {
+        if self.hup_queued.swap(true, Ordering::AcqRel) {
+            tracing::info!("SIGHUP: a configuration reload is already queued");
+            return;
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            let running = this.running.lock().await;
+            this.hup_queued.store(false, Ordering::Release);
+            this.reload_locked(running, "sighup".into()).await;
+        });
+    }
+
+    /// Reloads the configuration (one reload at a time).
+    pub async fn reload(&self, trigger: String) -> ReloadReport {
+        let running = self.running.lock().await;
+        self.reload_locked(running, trigger).await
+    }
+
+    async fn reload_locked(
+        &self,
+        mut running: tokio::sync::MutexGuard<'_, Running>,
+        trigger: String,
+    ) -> ReloadReport {
+        let started = Instant::now();
+        tracing::info!(trigger = %trigger, config = %self.path.display(), "reloading the configuration");
+        let job = {
+            let path = self.path.clone();
+            let config = running.config.clone();
+            let guard = running.guard.clone();
+            let dlp_degraded = running.dlp_degraded.clone();
+            let current = self.live.state();
+            let (api_tls, admin_tls) = (self.api_tls.clone(), self.admin_tls.get().cloned());
+            tokio::task::spawn_blocking(move || {
+                prepare(
+                    &path,
+                    &config,
+                    &current,
+                    &guard,
+                    &dlp_degraded,
+                    api_tls,
+                    admin_tls,
+                )
+            })
+        };
+        let prepared = match job.await {
+            Ok(r) => r,
+            Err(e) => Err(format!("the reload task failed: {e}")),
+        };
+        let mut report = ReloadReport {
+            outcome: ReloadOutcome::Rejected,
+            trigger,
+            config: self.path.display().to_string(),
+            applied: Vec::new(),
+            restart_required: Vec::new(),
+            warnings: Vec::new(),
+            error: None,
+            duration_ms: 0,
+        };
+        match prepared {
+            Err(e) => report.error = Some(e),
+            Ok(p) => {
+                // Commit: infallible from here on.
+                self.live.install_prepared(p.snapshot);
+                for (swap, cert) in [p.api_cert, p.admin_cert].into_iter().flatten() {
+                    swap.install(cert);
+                }
+                let targets_changed = p.applied.iter().any(|k| k.starts_with("notify.targets"));
+                running.config = p.config.clone();
+                running.dlp_degraded = p.dlp_degraded;
+                report.outcome = ReloadOutcome::Applied;
+                report.applied = p.applied;
+                report.restart_required = p.restart_required;
+                report.warnings = p.warnings;
+                if targets_changed {
+                    let w = self.sync_notify_targets(&p.config).await;
+                    report.warnings.extend(w);
+                }
+            }
+        }
+        drop(running);
+        report.duration_ms = started.elapsed().as_millis() as u64;
+        self.record(&report).await;
+        report
+    }
+
+    /// Logs the outcome, updates the counters, records the event.
+    async fn record(&self, report: &ReloadReport) {
+        {
+            let mut s = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            match report.outcome {
+                ReloadOutcome::Applied => {
+                    s.applied_total += 1;
+                    s.last_successful = true;
+                    s.last_success_unix_s = unix_now();
+                }
+                ReloadOutcome::Rejected => {
+                    s.rejected_total += 1;
+                    s.last_successful = false;
+                }
+            }
+        }
+        let summary = report.summary();
+        match report.outcome {
+            ReloadOutcome::Applied => {
+                tracing::info!(
+                    trigger = %report.trigger,
+                    applied = report.applied.len(),
+                    restart_required = report.restart_required.len(),
+                    duration_ms = report.duration_ms,
+                    "{summary}"
+                );
+                if !report.restart_required.is_empty() {
+                    tracing::warn!(
+                        keys = %report.restart_required.join(", "),
+                        "these settings changed in the configuration file but keep their running \
+                         value until Shield is restarted"
+                    );
+                }
+            }
+            ReloadOutcome::Rejected => tracing::error!(
+                trigger = %report.trigger,
+                error = report.error.as_deref().unwrap_or(""),
+                "{summary}"
+            ),
+        }
+        for w in &report.warnings {
+            tracing::warn!(target: "shield::reload", "{w}");
+        }
+        shield_proxy::reload::announce_reload(self.live.state().registry(), report).await;
+    }
+
+    /// Stores `notify.targets` in the history database and vets them like
+    /// at startup (a target the SSRF policy refuses is disabled). Problems
+    /// are returned as warnings (the reload itself is applied).
+    async fn sync_notify_targets(&self, cfg: &Config) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let store = self.history.store();
+        if let Err(e) = store.sync_config_targets(&cfg.notify.targets).await {
+            warnings.push(format!(
+                "notify.targets: cannot store the webhook targets in the history database ({e}); \
+                 the targets stored before keep working, reload again once it is writable"
+            ));
+        }
+        let Some(notifier) = &self.notifier else {
+            return warnings;
+        };
+        let deadline = tokio::time::Instant::now() + NOTIFY_VET_BUDGET;
+        for t in &cfg.notify.targets {
+            let vetted = tokio::time::timeout_at(deadline, notifier.vet_url(&t.url)).await;
+            if let Ok(Err(shield_notify::VetError::Rejected(e))) = vetted {
+                let id = shield_history::config_target_id(&t.url);
+                store.disable_target(&id, &e);
+                let reason = format!(
+                    "notify target {id} disabled: {e}. To use an internal webhook receiver, add \
+                     its network to notify.allowed_nets (or SHIELD_NOTIFY_ALLOWED_NETS) and restart"
+                );
+                self.history.report_degraded(
+                    &format!("notify_target:{id}"),
+                    &reason,
+                    Severity::High,
+                );
+                warnings.push(reason);
+            }
+        }
+        warnings
+    }
+
+    pub fn stats(&self) -> ReloadStats {
+        *self.stats.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// `POST /admin/reload` through the shared [`Controller`].
+pub struct AdminReloader(pub Arc<Controller>);
+
+impl shield_admin::Reloader for AdminReloader {
+    fn reload(
+        &self,
+        trigger: String,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ReloadReport> + Send>> {
+        let c = self.0.clone();
+        Box::pin(async move { c.reload(trigger).await })
+    }
+
+    fn stats(&self) -> ReloadStats {
+        self.0.stats()
+    }
+}
+
+/// Steps 1-3 of the module docs (blocking: file reads, regex compilation).
+#[allow(clippy::too_many_arguments)]
+fn prepare(
+    path: &Path,
+    running: &Config,
+    current: &AppState,
+    guard: &GuardParts,
+    dlp_degraded: &[&'static str],
+    api_tls: Option<CertSwap>,
+    admin_tls: Option<CertSwap>,
+) -> Result<Prepared, String> {
+    let loaded = Config::load(path).map_err(|e| e.to_string())?;
+    let pf = Preflight::run_with(&loaded, path, MediaCheck::Settings);
+    if !pf.fatal.is_empty() {
+        return Err(format!(
+            "Shield would refuse to start with this configuration: {}",
+            pf.fatal.join("; ")
+        ));
+    }
+    let mut warnings: Vec<String> = loaded.warnings();
+    warnings.extend(pf.warnings.iter().cloned());
+    for (component, why) in pf.disabled.iter().chain(&pf.degraded) {
+        // The response DLP is judged below, on the planned configuration.
+        if component.starts_with("response_dlp") {
+            continue;
+        }
+        warnings.push(format!("on the next restart, {component}: {why}"));
+    }
+
+    let plan = shield_config::reload::plan(running, &loaded).map_err(|e| e.to_string())?;
+    let mut applied = plan.applied;
+    let config = Arc::new(plan.effective);
+
+    // Detectors, policy, response DLP from the planned configuration; the
+    // guard model, block list, sinks and active requests carried over.
+    let mut fresh = shield_detect::register(Registry::new(), &config)
+        .map_err(|e| format!("inbound.detectors: {e}"))?
+        .with_policy(Arc::new(
+            shield_policy::WeightedPolicy::new(&config).map_err(|e| format!("policy: {e}"))?,
+        ));
+    let opts = shield_dlp::DlpOptions::from_config(&config.response_dlp);
+    let dlp = shield_dlp::DlpFactory::build(&config.response_dlp, &opts, false)
+        .map_err(|e| format!("response_dlp: {e:#}"))?;
+    let mut new_dlp_degraded = Vec::new();
+    for d in dlp.degraded {
+        if !dlp_degraded.contains(&d.part) {
+            return Err(format!(
+                "{}: {} (the running {} keeps working)",
+                d.part, d.reason, d.part
+            ));
+        }
+        warnings.push(format!("{} is still off: {}", d.part, d.reason));
+        new_dlp_degraded.push(d.part);
+    }
+    if !dlp.factory.is_empty() {
+        fresh = fresh.with_response_inspector(Arc::new(dlp.factory));
+    }
+    for d in &guard.detectors {
+        fresh = fresh.with_detector(d.clone());
+    }
+    for m in &guard.moderators {
+        fresh = fresh.with_response_moderator(m.clone());
+    }
+    let registry = shield_proxy::reload::carry_registry(current.registry(), fresh);
+    let state = current
+        .reconfigured(config.clone(), registry)
+        .map_err(|e| e.to_string())?;
+
+    // Certificates of the running TLS listeners, re-read even when the
+    // paths are unchanged (rotation replaces the files in place).
+    let mut cert = |swap: Option<CertSwap>,
+                    tls: Option<&shield_config::TlsConfig>,
+                    key: &str|
+     -> Result<Option<(CertSwap, PreparedCert)>, String> {
+        let (Some(swap), Some(tls)) = (swap, tls.filter(|t| t.enabled)) else {
+            return Ok(None);
+        };
+        let prepared = swap.prepare(tls).map_err(|e| format!("{key}: {e}"))?;
+        if prepared.changed {
+            applied.push(format!("{key}.cert"));
+        }
+        Ok(Some((swap, prepared)))
+    };
+    let api_cert = cert(api_tls, config.tls.as_ref(), "tls")?;
+    let admin_cert = cert(admin_tls, config.admin.tls.as_ref(), "admin.tls")?;
+    applied.sort();
+    applied.dedup();
+    Ok(Prepared {
+        config,
+        snapshot: LiveState::prepare(state),
+        applied,
+        restart_required: plan.restart_required,
+        warnings,
+        dlp_degraded: new_dlp_degraded,
+        api_cert,
+        admin_cert,
+    })
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}

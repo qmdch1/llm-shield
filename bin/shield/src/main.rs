@@ -13,6 +13,7 @@ mod init;
 mod logging;
 mod models;
 mod preflight;
+mod reload;
 mod setup;
 
 use std::io::Read;
@@ -35,7 +36,7 @@ use crate::preflight::{Preflight, ADMIN, EGRESS, KERNEL_DROP};
     name = "shield",
     version,
     about = "LLM Shield security reverse proxy",
-    after_help = "Quick start:\n  shield start                      (finds the local LLM automatically; LAN clients only)\n  shield set allow 203.0.113.0/24   (allow another client network)\n  shield set alert https://hooks.example.com/shield\n  shield set input block|alert|off\n  shield set output block|mask|mask-full|alert|off\n  shield status\n\nBlocked clients (admin API):\n  shield blocks                     (active blocks)\n  shield why 203.0.113.7            (why: block state and recent events)\n  shield unblock 203.0.113.7 --note \"false positive\"\n  shield events --since 1h"
+    after_help = "Quick start:\n  shield start                      (finds the local LLM automatically; LAN clients only)\n  shield set allow 203.0.113.0/24   (allow another client network)\n  shield set alert https://hooks.example.com/shield\n  shield set input block|alert|off\n  shield set output block|mask|mask-full|alert|off\n  shield status\n\nBlocked clients (admin API):\n  shield blocks                     (active blocks)\n  shield why 203.0.113.7            (why: block state and recent events)\n  shield unblock 203.0.113.7 --note \"false positive\"\n  shield events --since 1h\n\nConfiguration changes (no restart):\n  shield reload                     (or: systemctl reload shield / kill -HUP <pid>)"
 )]
 struct Cli {
     /// Path to the YAML configuration file (default: $SHIELD_CONFIG,
@@ -83,6 +84,8 @@ enum Command {
     Block(admin_ops::BlockArgs),
     /// Recent security events: `--since 1h`, `--ip`, `--rule`, `--limit`.
     Events(admin_ops::EventsArgs),
+    /// Reload the configuration of the running Shield without a restart (admin API).
+    Reload(admin_ops::ReloadArgs),
     /// Liveness probe for container health checks: GET /healthz, exit 0/1.
     #[command(hide = true)]
     Health(health::HealthArgs),
@@ -97,10 +100,14 @@ enum LogFormat {
 /// Background services started alongside the proxy, shut down in reverse order.
 struct Services {
     history: shield_history::HistoryHandle,
+    /// The history sink (outbox), for reloads (webhook targets).
+    sink: Arc<shield_history::HistorySink>,
     notify: shield_notify::NotifyHandle,
     admin: Option<shield_admin::AdminState>,
     /// The block list (also in the registry), for release hooks.
     auto_block: Arc<shield_block::AutoBlock>,
+    /// The guard model's registry parts (kept by reloads).
+    guard: reload::GuardParts,
 }
 
 /// Optional components that are not running, `(component, reason)`;
@@ -178,13 +185,22 @@ async fn build_registry(
         .with_sink(history_sink.clone())
         .with_sink(Arc::new(TracingSink));
     let registry = register_dlp(registry, &cfg.response_dlp, pf, degraded)?;
+    let (nd, nm) = (registry.detectors.len(), registry.response_moderators.len());
     let registry = shield_guard::register(registry, cfg).context("guard model")?;
+    let guard = reload::GuardParts {
+        detectors: registry.detectors.get(nd..).unwrap_or_default().to_vec(),
+        moderators: registry
+            .response_moderators
+            .get(nm..)
+            .unwrap_or_default()
+            .to_vec(),
+    };
 
     // Admin tokens come from `admin.tokens` (SHA-256 hashes); the
     // SHIELD_ADMIN_TOKEN environment variable is still accepted.
     let admin = match cfg.listen.admin {
         Some(_) if !pf.is_disabled(ADMIN) => {
-            match shield_admin::AdminState::new(history_sink)
+            match shield_admin::AdminState::new(history_sink.clone())
                 .with_blocks(auto_block.clone())
                 .with_notifier(notify.notifier().clone())
                 .with_allowed_hosts(cfg.admin.allowed_hosts.iter().cloned())
@@ -222,9 +238,11 @@ async fn build_registry(
         registry,
         Services {
             history,
+            sink: history_sink,
             notify,
             admin,
             auto_block,
+            guard,
         },
     ))
 }
@@ -314,12 +332,16 @@ fn init_tracing(format: LogFormat) -> logging::LogGuard {
     logging::LogGuard
 }
 
-/// Shutdown signals. SIGTERM / SIGINT stop Shield (the first drains, a
-/// second exits at once). SIGHUP is ignored with an INFO line: Shield does
-/// not reload its configuration, and the default action (terminate
-/// without draining or saving state) would cut every in-flight request on
-/// a stray `kill -HUP` (log rotation scripts, a closed terminal), and a
-/// clean exit is not restarted by `Restart=on-failure`.
+/// Process signals. SIGTERM / SIGINT stop Shield (the first drains, a
+/// second exits at once). SIGHUP reloads the configuration without a
+/// restart (`reload.rs`; the same as `shield reload` / `POST
+/// /admin/reload`, and `ExecReload=` of the systemd unit): the reloadable
+/// settings apply to new requests, in-flight requests finish with the old
+/// ones, and an invalid file is rejected while the running configuration
+/// keeps serving. During shutdown SIGHUP is ignored. The default action
+/// (terminate without draining or saving state) is never taken, so a stray
+/// `kill -HUP` (log rotation scripts, a closed terminal) cannot cut
+/// in-flight requests.
 struct Signals {
     #[cfg(unix)]
     term: Option<tokio::signal::unix::Signal>,
@@ -351,9 +373,9 @@ impl Signals {
         Self {}
     }
 
-    /// Waits for the next SIGTERM / SIGINT; returns its name.
+    /// Waits for the next signal.
     #[cfg(unix)]
-    async fn next_shutdown(&mut self) -> &'static str {
+    async fn next(&mut self) -> Sig {
         async fn recv(s: &mut Option<tokio::signal::unix::Signal>) {
             let delivered = match s {
                 Some(s) => s.recv().await.is_some(),
@@ -363,36 +385,62 @@ impl Signals {
                 std::future::pending::<()>().await;
             }
         }
-        loop {
-            tokio::select! {
-                () = recv(&mut self.term) => return "SIGTERM",
-                () = recv(&mut self.int) => return "SIGINT",
-                () = recv(&mut self.hup) => tracing::info!(
-                    "SIGHUP ignored: Shield does not reload its configuration; restart it to \
-                     apply changes (SIGTERM drains in-flight requests and stops)"
-                ),
-            }
+        tokio::select! {
+            () = recv(&mut self.term) => Sig::Shutdown("SIGTERM"),
+            () = recv(&mut self.int) => Sig::Shutdown("SIGINT"),
+            () = recv(&mut self.hup) => Sig::Reload,
         }
     }
 
     #[cfg(not(unix))]
-    async fn next_shutdown(&mut self) -> &'static str {
+    async fn next(&mut self) -> Sig {
         let _ = tokio::signal::ctrl_c().await;
-        "SIGINT"
+        Sig::Shutdown("SIGINT")
+    }
+
+    /// Waits for the next SIGTERM / SIGINT (SIGHUP is ignored: shutting
+    /// down); returns its name.
+    async fn next_shutdown(&mut self) -> &'static str {
+        loop {
+            match self.next().await {
+                Sig::Shutdown(name) => return name,
+                Sig::Reload => {
+                    tracing::info!("SIGHUP ignored: Shield is shutting down (no reload)")
+                }
+            }
+        }
     }
 }
 
-/// First signal: records the time and stops all listeners (they drain
-/// concurrently). Second signal: saves risk/quota state (best effort,
-/// 2 s), flushes the log and exits at once (128 + signal number).
+/// A received signal.
+enum Sig {
+    /// SIGTERM / SIGINT.
+    Shutdown(&'static str),
+    /// SIGHUP.
+    Reload,
+}
+
+/// SIGHUP reloads the configuration (`reload.rs`). First SIGTERM / SIGINT:
+/// records the time and stops all listeners (they drain concurrently).
+/// Second signal: saves risk/quota state (best effort, 2 s), flushes the
+/// log and exits at once (128 + signal number).
 async fn signal_loop(
     mut signals: Signals,
     stop: watch::Sender<bool>,
     state: shield_proxy::AppState,
+    reloads: Arc<reload::Controller>,
     grace_s: u64,
     started: Arc<OnceLock<Instant>>,
 ) {
-    let first = signals.next_shutdown().await;
+    let first = loop {
+        match signals.next().await {
+            Sig::Shutdown(name) => break name,
+            Sig::Reload => {
+                tracing::info!("SIGHUP received: reloading the configuration");
+                reloads.sighup();
+            }
+        }
+    };
     let _ = started.set(Instant::now());
     tracing::info!(
         signal = first,
@@ -461,6 +509,9 @@ fn main() -> anyhow::Result<()> {
             };
             let _log = init_tracing(cli.log_format);
             return serve(&path, config);
+        }
+        Some(Command::Reload(args)) => {
+            std::process::exit(admin_ops::reload(args, cli.config.as_deref()))
         }
         None => setup::resolve_config_path(cli.config.as_deref()),
     };
@@ -544,7 +595,7 @@ fn serve(path: &Path, mut config: Config) -> anyhow::Result<()> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(run(config, pf))
+        .block_on(run(path, config, pf))
 }
 
 /// Notifier stop budget (pending deliveries stay in the outbox).
@@ -553,7 +604,7 @@ const NOTIFY_STOP: Duration = Duration::from_secs(2);
 /// the drain used the whole grace period.
 const MIN_STOP: Duration = Duration::from_millis(500);
 
-async fn run(config: Config, pf: Preflight) -> anyhow::Result<()> {
+async fn run(path: &Path, config: Config, pf: Preflight) -> anyhow::Result<()> {
     // Handlers first: from here on SIGHUP no longer terminates the process
     // and an early SIGTERM is not lost.
     let signals = Signals::new();
@@ -568,10 +619,20 @@ async fn run(config: Config, pf: Preflight) -> anyhow::Result<()> {
     let (registry, services) = build_registry(&config, &pf, &mut degraded).await?;
     let Services {
         history,
+        sink,
         notify,
         admin,
         auto_block,
+        guard,
     } = services;
+    // Response DLP parts already off (reported above): a reload may keep
+    // them off, but must not switch off one that works.
+    let dlp_degraded: Vec<&'static str> = degraded
+        .iter()
+        .chain(&pf.disabled)
+        .map(|(c, _)| *c)
+        .filter(|c| c.starts_with("response_dlp"))
+        .collect();
     let state = shield_proxy::AppState::new(config.clone(), registry.clone())?;
     // Media inspection: the models are loaded once (and checked) off the
     // runtime before serving, each engine independently. Kinds whose
@@ -615,10 +676,15 @@ async fn run(config: Config, pf: Preflight) -> anyhow::Result<()> {
     // outlive the release).
     auto_block.add_release_hook(state.risk_release_hook());
     drop(auto_block);
-    let tls = shield_proxy::tls::acceptor(config.tls.as_ref())?;
-    if tls.is_none() {
-        tracing::warn!("TLS is disabled; serving plain HTTP");
-    }
+    // The certificate is served through a swappable resolver (rotation on
+    // reload).
+    let (tls, api_certs) = match shield_proxy::tls::reloadable_acceptor(config.tls.as_ref())? {
+        Some((acceptor, swap)) => (Some(acceptor), Some(swap)),
+        None => {
+            tracing::warn!("TLS is disabled; serving plain HTTP");
+            (None, None)
+        }
+    };
     if config.mode == shield_config::Mode::Shadow {
         tracing::warn!("shadow mode: detections are recorded but not enforced");
     }
@@ -631,17 +697,48 @@ async fn run(config: Config, pf: Preflight) -> anyhow::Result<()> {
     // Optional listeners: a failure disables that listener, never the proxy.
     let (stop_tx, stop_rx) = watch::channel(false);
     let drain = config.listen.drain_timeout();
-    let admin_task = match (config.listen.admin, admin) {
-        (Some(addr), Some(admin_state)) => {
-            match start_admin(&config, addr, admin_state, drain, stop_rx.clone()).await {
-                Ok(t) => Some(t),
+    // The admin listener's TLS (also swappable). Unusable files disable
+    // the admin API, never the proxy.
+    let admin = match (config.listen.admin, admin) {
+        (Some(addr), Some(admin_state)) => match admin_tls(&config) {
+            Ok(tls) => Some((addr, admin_state, tls)),
+            Err(why) => {
+                disable(&mut degraded, ADMIN, why);
+                None
+            }
+        },
+        _ => None,
+    };
+    let live = shield_proxy::LiveState::new(state.clone());
+    let reloads = Arc::new(reload::Controller::new(reload::Parts {
+        path: path.to_path_buf(),
+        config: config.clone(),
+        live: live.clone(),
+        guard,
+        dlp_degraded,
+        api_tls: api_certs,
+        history: sink,
+        notifier: Some(notify.notifier().clone()),
+    }));
+    let admin_task = match admin {
+        Some((addr, admin_state, tls)) => {
+            let admin_state =
+                admin_state.with_reloader(Arc::new(reload::AdminReloader(reloads.clone())));
+            let (acceptor, swap) = tls.unzip();
+            match start_admin(&config, addr, admin_state, acceptor, drain, stop_rx.clone()).await {
+                Ok(t) => {
+                    if let Some(swap) = swap {
+                        reloads.set_admin_tls(swap);
+                    }
+                    Some(t)
+                }
                 Err(why) => {
                     disable(&mut degraded, ADMIN, why);
                     None
                 }
             }
         }
-        _ => None,
+        None => None,
     };
     let egress_task = match config.listen.egress {
         Some(addr) => match start_egress(&config, &registry, addr, stop_rx.clone()).await {
@@ -672,6 +769,7 @@ async fn run(config: Config, pf: Preflight) -> anyhow::Result<()> {
         signals,
         stop_tx.clone(),
         state.clone(),
+        reloads,
         config.listen.shutdown_grace_s,
         started.clone(),
     ));
@@ -684,7 +782,8 @@ async fn run(config: Config, pf: Preflight) -> anyhow::Result<()> {
     drop(stop_rx);
     // Returns after the API drain (listen.drain_timeout()); the admin and
     // egress listeners got the same stop signal and drain meanwhile.
-    let result = shield_proxy::serve(listener, state, tls, api_stop).await;
+    drop(state);
+    let result = shield_proxy::serve_live(listener, live, tls, api_stop).await;
     let _ = stop_tx.send(true);
     let t0 = started.get().copied().unwrap_or_else(Instant::now);
     let deadline = t0 + config.listen.shutdown_grace();
@@ -732,18 +831,30 @@ async fn run(config: Config, pf: Preflight) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What the admin listener shows when it is not running.
+const ADMIN_NOT_STARTED: &str = "the admin API is NOT started (the proxy runs normally)";
+
+/// The admin listener's TLS acceptor and its certificate handle (`None`:
+/// plaintext). `Err` explains why the admin API is not started.
+#[allow(clippy::type_complexity)]
+fn admin_tls(
+    cfg: &Config,
+) -> Result<Option<(tokio_rustls::TlsAcceptor, shield_proxy::tls::CertSwap)>, String> {
+    shield_proxy::tls::reloadable_acceptor(cfg.admin.tls.as_ref().filter(|t| t.enabled))
+        .map_err(|e| format!("admin.tls: {e}; {ADMIN_NOT_STARTED}"))
+}
+
 /// Binds and starts the admin listener (supervised: re-bound and restarted
 /// if it panics). `Err` explains why it is not running.
 async fn start_admin(
     cfg: &Arc<Config>,
     addr: SocketAddr,
     admin_state: shield_admin::AdminState,
+    acceptor: Option<tokio_rustls::TlsAcceptor>,
     drain: Duration,
     stop: watch::Receiver<bool>,
 ) -> Result<JoinHandle<()>, String> {
-    let not_started = "the admin API is NOT started (the proxy runs normally)";
-    let acceptor =
-        preflight::admin_acceptor(cfg).map_err(|e| format!("admin.tls: {e}; {not_started}"))?;
+    let not_started = ADMIN_NOT_STARTED;
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| format!("binding admin {addr}: {e}; {not_started}"))?;

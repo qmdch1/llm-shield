@@ -1,5 +1,6 @@
 //! Operator commands on the running Shield's admin API: `shield blocks`,
-//! `shield why`, `shield unblock`, `shield block`, `shield events`.
+//! `shield why`, `shield unblock`, `shield block`, `shield events`,
+//! `shield reload`.
 //!
 //! They make the same requests an operator would make with curl, so they
 //! also work inside the container (`docker compose exec shield shield
@@ -201,6 +202,25 @@ pub struct EventsArgs {
     #[arg(long, value_name = "N", default_value_t = 50)]
     pub limit: u32,
     /// Print the admin API's JSON instead of a table.
+    #[arg(long)]
+    pub json: bool,
+    #[command(flatten)]
+    pub conn: Conn,
+}
+
+#[derive(Debug, clap::Args)]
+#[command(
+    after_help = "Re-reads the configuration file of the running Shield (and the certificate, key \
+                  and token files it names) and applies it without a restart: API keys, rate \
+                  limits, quotas, detection and DLP policy, webhooks, stream and upstream \
+                  timeouts, TLS certificates. Requests in flight finish with the old settings. \
+                  Settings that need a restart (listen addresses, history, media, egress, \
+                  auto_block, ...) are listed and keep their running value. An invalid file is \
+                  rejected and the running configuration stays (exit code 1).\n\nSame as \
+                  `systemctl reload shield` or `kill -HUP <pid>`.\n\nExample:\n  shield reload"
+)]
+pub struct ReloadArgs {
+    /// Print the admin API's JSON report instead of text.
     #[arg(long)]
     pub json: bool,
     #[command(flatten)]
@@ -560,6 +580,82 @@ pub fn events(args: EventsArgs, global_config: Option<&Path>) -> i32 {
         }
         Ok(())
     })())
+}
+
+/// `shield reload`: `POST /admin/reload`; exit code 1 when the running
+/// Shield rejected the new configuration.
+pub fn reload(args: ReloadArgs, global_config: Option<&Path>) -> i32 {
+    finish((|| {
+        let admin = Admin::connect(&args.conn, global_config).map_err(|e| {
+            if args.conn.url.is_some() {
+                return e;
+            }
+            e.context(
+                "nothing was sent: the running Shield keeps its configuration. Fix the file \
+                 and run `shield reload` again (with --url <admin URL> the running Shield \
+                 checks the file and reports what is wrong)",
+            )
+        })?;
+        let (status, v) = admin.post_report(&["admin", "reload"], &json!({}))?;
+        let applied = status == 200 && v["outcome"] == "applied";
+        if args.json {
+            print_json(&v)?;
+        } else if applied {
+            print!("{}", reload_text(&v));
+        }
+        if applied {
+            return Ok(());
+        }
+        if args.json {
+            bail!("the configuration was NOT reloaded");
+        }
+        bail!(
+            "the configuration was NOT reloaded; the running configuration keeps serving.\n{}",
+            v["error"].as_str().unwrap_or("no reason given")
+        )
+    })())
+}
+
+/// The text report of an applied reload.
+fn reload_text(v: &Value) -> String {
+    let list = |k: &str| -> Vec<String> {
+        v[k].as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| cell(s, 200))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let (applied, restart, warnings) =
+        (list("applied"), list("restart_required"), list("warnings"));
+    let mut out = format!(
+        "Configuration reloaded from {} ({} ms).\n",
+        cell(v["config"].as_str().unwrap_or("?"), 300),
+        v["duration_ms"].as_u64().unwrap_or(0)
+    );
+    if applied.is_empty() {
+        out.push_str("No setting changed (certificate and key files were re-read).\n");
+    } else {
+        out.push_str(&format!(
+            "Applied ({}): {}\n",
+            applied.len(),
+            applied.join(", ")
+        ));
+    }
+    if !restart.is_empty() {
+        out.push_str(&format!(
+            "Restart required ({}): {}\n  These changed in the file but keep their running value \
+             until Shield is restarted.\n",
+            restart.len(),
+            restart.join(", ")
+        ));
+    }
+    for w in warnings {
+        out.push_str(&format!("Warning: {w}\n"));
+    }
+    out
 }
 
 fn print_json(v: &Value) -> anyhow::Result<()> {
@@ -1197,6 +1293,12 @@ impl Admin {
         self.call(Method::POST, self.url(segments, &[]), Some(body))
     }
 
+    /// A POST whose 422 answer carries a report too (`/admin/reload`):
+    /// `(status, body)` for 2xx and 422, an explained error otherwise.
+    fn post_report(&self, segments: &[&str], body: &Value) -> anyhow::Result<(u16, Value)> {
+        self.send(Method::POST, self.url(segments, &[]), Some(body), &[422])
+    }
+
     /// Up to `limit` events (newest first), paging through the admin API;
     /// returns them with the cursor of the rest, if any.
     fn events(
@@ -1224,6 +1326,18 @@ impl Admin {
     }
 
     fn call(&self, method: Method, url: Url, body: Option<&Value>) -> anyhow::Result<Value> {
+        self.send(method, url, body, &[]).map(|(_, v)| v)
+    }
+
+    /// Sends one request; `(status, JSON body)` for 2xx and the `also`
+    /// statuses, an explained error for the rest.
+    fn send(
+        &self,
+        method: Method,
+        url: Url,
+        body: Option<&Value>,
+        also: &[u16],
+    ) -> anyhow::Result<(u16, Value)> {
         self.rt.block_on(async {
             let mut req = self
                 .client
@@ -1242,8 +1356,8 @@ impl Admin {
                 .map(str::to_string);
             let text = resp.text().await.map_err(|e| self.transport_error(&e))?;
             let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-            if (200..300).contains(&status) {
-                return Ok(v);
+            if (200..300).contains(&status) || also.contains(&status) {
+                return Ok((status, v));
             }
             Err(self.status_error(status, &v, retry_after.as_deref()))
         })
@@ -1312,8 +1426,10 @@ impl Admin {
                 .map_or_else(String::new, |p| format!(" ({})", p.display()));
             return anyhow!(
                 "the admin listener at {url} presented a certificate other than admin.tls.cert{pin}. \
-                 If the certificate was replaced, restart Shield; otherwise another program holds \
-                 this port. --ca <CA.pem> verifies against a CA instead"
+                 If the certificate file was replaced, the running Shield presents the old one \
+                 until it reloads: send it SIGHUP (systemctl reload shield) or restart it; \
+                 otherwise another program holds this port. --ca <CA.pem> verifies against a CA \
+                 instead"
             );
         }
         if self.trace.cert_requested.load(Ordering::Relaxed) && !self.has_identity {
