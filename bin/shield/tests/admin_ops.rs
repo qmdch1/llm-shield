@@ -752,3 +752,109 @@ fn admin_api_over_mtls() {
         "{e}"
     );
 }
+
+/// A leaf for `127.0.0.1` (IP SAN), so `--ca` verifies it.
+fn leaf_ip(ca: &Ca) -> (String, String) {
+    use rcgen::{CertificateParams, DnType, KeyPair, SanType};
+    let key = KeyPair::generate().unwrap();
+    let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+    p.distinguished_name.push(DnType::CommonName, "127.0.0.1");
+    p.subject_alt_names = vec![SanType::IpAddress([127, 0, 0, 1].into())];
+    let cert = p.signed_by(&key, &ca.issuer).unwrap();
+    (cert.pem(), key.serialize_pem())
+}
+
+/// A TLS admin listener (no client certificate) through every way the
+/// commands can check its certificate. reqwest has no crypto provider of
+/// its own (`rustls-no-provider`): a client built without installing one
+/// panics (exit 101), which `fails` / `ok` would report. The OS trust
+/// store path (`--url https://..` without `admin.tls`) is the one that
+/// uses reqwest's own TLS settings: it must fail cleanly with a hint,
+/// with and without `--client-cert`, since the private CA is not trusted
+/// by the system.
+#[test]
+fn admin_api_over_tls_every_trust_mode() {
+    let t = Tmp::new();
+    let (api, admin) = (free_port(), free_port());
+    let server_ca = ca("server ca");
+    let (scert, skey) = leaf_ip(&server_ca);
+    let client_ca = ca("client ca");
+    let (ccert, ckey) = leaf(&client_ca, "ops.local");
+    for (f, v) in [
+        ("s.pem", &scert),
+        ("s.key", &skey),
+        ("server-ca.pem", &server_ca.pem),
+        ("c.pem", &ccert),
+        ("c.key", &ckey),
+    ] {
+        std::fs::write(t.path(f), v).unwrap();
+    }
+    let mut tls = serde_yaml::Mapping::new();
+    tls.insert("cert".into(), t.s("s.pem").into());
+    tls.insert("key".into(), t.s("s.key").into());
+    let (cfg, _, _) = config(&t, api, admin, |m| set(m, "admin", "tls", tls.into()));
+    let _p = Proc::start(&cfg);
+    let url = format!("https://127.0.0.1:{admin}/");
+
+    // Pinned admin.tls.cert (the default with admin.tls in the config).
+    assert_eq!(ok(&cfg, &["blocks"]).trim(), "No active blocks.");
+    // --ca: chains to the CA and names 127.0.0.1.
+    let ca_path = t.s("server-ca.pem");
+    let out = ok(
+        &cfg,
+        &[
+            "block",
+            "203.0.113.20",
+            "--for",
+            "1h",
+            "--reason",
+            "tls",
+            "--ca",
+            &ca_path,
+        ],
+    );
+    assert!(out.starts_with("Blocked ip:203.0.113.20"), "{out}");
+    let v = ok_json(&cfg, &["blocks", "--url", &url, "--ca", &ca_path]);
+    assert_eq!(items(&v).len(), 1, "{v}");
+
+    // A config without admin.tls next to the same token file: `--url
+    // https://..` checks the certificate against the OS trust store.
+    let plain = t.s("plain.yaml");
+    let mut y: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    set(
+        y.as_mapping_mut().unwrap(),
+        "admin",
+        "tls",
+        serde_yaml::Value::Null,
+    );
+    std::fs::write(&plain, serde_yaml::to_string(&y).unwrap()).unwrap();
+    let (c, k) = (t.s("c.pem"), t.s("c.key"));
+    for extra in [vec![], vec!["--client-cert", &c, "--client-key", &k]] {
+        let mut args = vec!["blocks", "--url", &url];
+        args.extend(extra);
+        let e = fails(&plain, &args, &[]);
+        assert!(
+            e.contains("not trusted by this system's certificate store") && e.contains("--ca"),
+            "{e}"
+        );
+        assert!(!e.contains("panicked"), "{e}");
+    }
+    // --insecure skips the check; --ca works without admin.tls too.
+    let v = ok_json(&plain, &["blocks", "--url", &url, "--insecure"]);
+    assert_eq!(items(&v).len(), 1, "{v}");
+    let out = ok(
+        &plain,
+        &[
+            "unblock",
+            "203.0.113.20",
+            "--note",
+            "tls",
+            "--url",
+            &url,
+            "--ca",
+            &ca_path,
+        ],
+    );
+    assert!(out.starts_with("Released"), "{out}");
+}

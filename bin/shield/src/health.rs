@@ -189,7 +189,7 @@ fn loopback_tls_client(
         }
         None => builder.with_client_cert_resolver(Arc::new(NoClientCert(trace.clone()))),
     };
-    Ok(reqwest::Client::builder()
+    Ok(shield_proxy::tls::http_client_builder()
         .timeout(timeout)
         .connect_timeout(timeout)
         .use_preconfigured_tls(config)
