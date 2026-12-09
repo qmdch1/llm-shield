@@ -514,3 +514,38 @@ fn mutated_inputs_never_panic() {
         }
     }
 }
+
+/// BMP and TIFF are accepted formats now: a real one declared as another
+/// type is a MIME mismatch (415), not an unsupported format.
+#[test]
+fn valid_bmp_and_tiff_declared_as_another_type_are_mismatches() {
+    let (w, h) = (8u32, 8u32);
+    let rgb: Vec<u8> = [200u8, 10, 10].repeat((w * h) as usize);
+    let mut tiff = std::io::Cursor::new(Vec::new());
+    tiff::encoder::TiffEncoder::new(&mut tiff)
+        .unwrap()
+        .write_image::<tiff::encoder::colortype::RGB8>(w, h, &rgb)
+        .unwrap();
+    let mut bmp = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(w, h, rgb).unwrap())
+        .write_to(&mut bmp, image::ImageFormat::Bmp)
+        .unwrap();
+    for (bytes, want) in [
+        (tiff.into_inner(), "image/tiff"),
+        (bmp.into_inner(), "image/bmp"),
+    ] {
+        let e = prepare(
+            &bytes,
+            Some("image/jpeg"),
+            None,
+            &ImageConfig::default(),
+            dl(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(e, MediaError::MimeMismatch { detected, .. } if detected == want),
+            "{want}: {e:?}"
+        );
+        assert_eq!(e.http_status(), 415);
+    }
+}

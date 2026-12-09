@@ -206,8 +206,15 @@ pub fn identify_other(b: &[u8]) -> Option<&'static str> {
     if starts(b"\0\0\0\x0cjP  \r\n\x87\n") || starts(b"\xff\x4f\xff\x51") {
         return Some("image/jp2");
     }
+    if starts(b"fLaC") {
+        return Some("audio/flac");
+    }
+    if starts(b"OggS") {
+        return Some("audio/ogg");
+    }
     if head.len() >= 12 && &head[4..8] == b"ftyp" {
         return Some(match &head[8..12] {
+            b"M4A " | b"M4B " => "audio/mp4",
             b"avif" | b"avis" => "image/avif",
             b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" | b"heim" | b"heis" => {
                 "image/heic"
@@ -246,6 +253,11 @@ pub fn identify_other(b: &[u8]) -> Option<&'static str> {
     }
     if starts(b"\x1f\x8b") {
         return Some("application/gzip");
+    }
+    // ADTS AAC (sync word, layer 0) before the MPEG audio check it would
+    // also match.
+    if head.len() >= 2 && head[0] == 0xff && head[1] & 0xf6 == 0xf0 {
+        return Some("audio/aac");
     }
     if starts(b"ID3") || (head.len() >= 2 && head[0] == 0xff && head[1] & 0xe0 == 0xe0) {
         return Some("audio/mpeg");
@@ -428,6 +440,15 @@ mod tests {
             Some("application/postscript")
         );
         assert_eq!(identify_other(b"II*\0\x08\0\0\0"), Some("image/tiff"));
+        // Audio sent where an image or document is expected: named.
+        assert_eq!(identify_other(b"fLaC\0\0\0\x22"), Some("audio/flac"));
+        assert_eq!(identify_other(b"OggS\0\x02\0\0"), Some("audio/ogg"));
+        assert_eq!(
+            identify_other(b"\0\0\0\x20ftypM4A \0\0\0\0"),
+            Some("audio/mp4")
+        );
+        assert_eq!(identify_other(b"\xff\xf1\x50\x80"), Some("audio/aac"));
+        assert_eq!(identify_other(b"\xff\xfb\x90\x64"), Some("audio/mpeg"));
         assert_eq!(identify_other(b"\x01\0\0\0\x6c\0\0\0"), None);
         assert_eq!(identify_other(b"MM\0*\0\0\0\x08"), Some("image/tiff"));
         assert_eq!(
