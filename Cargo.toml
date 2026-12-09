@@ -92,8 +92,15 @@ thiserror = "2"
 anyhow = "1"
 
 # media inspection (shield-media). Pure Rust decoders only: no default
-# features, so no TIFF/BMP/ICO/AVIF/EXR/... decoders are even compiled in.
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# features, so no ICO/AVIF/EXR/... decoders are even compiled in. BMP
+# (incl. the bare DIBs of WMF / EMF / OLE pictures) is decoded by the image
+# crate's own pure-Rust codec.
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+# TIFF (shield-media::image): the pure-Rust decoder the image crate itself
+# uses (MIT), called directly because image decodes only the first page of
+# a multi-page TIFF. Codecs: LZW, Deflate (flate2 / miniz_oxide), JPEG
+# (zune-jpeg) and CCITT G3 / G4 (fax, MIT).
+tiff = { version = "0.11.2", default-features = false, features = ["deflate", "lzw", "jpeg", "fax"] }
 # Pure Rust ONNX inference for the OCR models. `transformers` (default) is
 # not needed for PaddleOCR graphs.
 tract-onnx = { version = "0.23.11", default-features = false }

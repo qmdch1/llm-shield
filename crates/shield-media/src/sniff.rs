@@ -10,6 +10,11 @@ pub enum ImageType {
     Jpeg,
     Gif,
     Webp,
+    /// Windows bitmap (`BM` file header; bare DIBs found in metafiles and
+    /// Office pictures are wrapped into one first).
+    Bmp,
+    /// TIFF / BigTIFF, single or multi-page.
+    Tiff,
 }
 
 impl ImageType {
@@ -19,6 +24,8 @@ impl ImageType {
             Self::Jpeg => "image/jpeg",
             Self::Gif => "image/gif",
             Self::Webp => "image/webp",
+            Self::Bmp => "image/bmp",
+            Self::Tiff => "image/tiff",
         }
     }
 
@@ -28,6 +35,8 @@ impl ImageType {
             Self::Jpeg => &["jpg", "jpeg", "jpe", "jfif"],
             Self::Gif => &["gif"],
             Self::Webp => &["webp"],
+            Self::Bmp => &["bmp", "dib"],
+            Self::Tiff => &["tif", "tiff"],
         }
     }
 }
@@ -46,9 +55,122 @@ pub fn image_type(b: &[u8]) -> Option<ImageType> {
         && matches!(&b[12..16], b"VP8 " | b"VP8L" | b"VP8X")
     {
         Some(ImageType::Webp)
+    } else if is_tiff(b) {
+        Some(ImageType::Tiff)
+    } else if is_bmp(b) {
+        Some(ImageType::Bmp)
     } else {
         None
     }
+}
+
+/// TIFF (`II*\0` / `MM\0*`) or BigTIFF (`II+\0` / `MM\0+`) whose first
+/// IFD lies inside the file and has at least one entry (a header alone is
+/// no image).
+fn is_tiff(b: &[u8]) -> bool {
+    let be = match b.get(..2) {
+        Some(b"II") => false,
+        Some(b"MM") => true,
+        _ => return false,
+    };
+    let u16_at = |at: usize| -> Option<u64> {
+        let s = b.get(at..at.checked_add(2)?)?;
+        let v = [s[0], s[1]];
+        Some(u64::from(if be {
+            u16::from_be_bytes(v)
+        } else {
+            u16::from_le_bytes(v)
+        }))
+    };
+    let u32_at = |at: usize| -> Option<u64> {
+        let s = b.get(at..at.checked_add(4)?)?;
+        let v = [s[0], s[1], s[2], s[3]];
+        Some(u64::from(if be {
+            u32::from_be_bytes(v)
+        } else {
+            u32::from_le_bytes(v)
+        }))
+    };
+    let u64_at = |at: usize| -> Option<u64> {
+        let v: [u8; 8] = b.get(at..at.checked_add(8)?)?.try_into().ok()?;
+        Some(if be {
+            u64::from_be_bytes(v)
+        } else {
+            u64::from_le_bytes(v)
+        })
+    };
+    let fits = |ifd: u64, count_len: u64, entry: u64, count: Option<u64>| -> bool {
+        let Some(count) = count.filter(|&c| c >= 1) else {
+            return false;
+        };
+        ifd.checked_add(count_len)
+            .and_then(|v| v.checked_add(count.checked_mul(entry)?))
+            .is_some_and(|end| end <= b.len() as u64)
+    };
+    match u16_at(2) {
+        Some(42) => {
+            let Some(ifd) = u32_at(4).filter(|&o| o >= 8) else {
+                return false;
+            };
+            let at = usize::try_from(ifd).unwrap_or(usize::MAX);
+            fits(ifd, 2, 12, u16_at(at))
+        }
+        Some(43) => {
+            if u16_at(4) != Some(8) || u16_at(6) != Some(0) {
+                return false;
+            }
+            let Some(ifd) = u64_at(8).filter(|&o| o >= 16) else {
+                return false;
+            };
+            let at = usize::try_from(ifd).unwrap_or(usize::MAX);
+            fits(ifd, 8, 20, u64_at(at))
+        }
+        _ => false,
+    }
+}
+
+/// A Windows bitmap file: `BM`, a known DIB header size, a pixel-data
+/// offset inside the file, non-zero dimensions, one plane and a valid bit
+/// count. `BM` alone would also match text ("BMW ..."), so the header has
+/// to be consistent before the bytes count as an image.
+fn is_bmp(b: &[u8]) -> bool {
+    let le16 = |at: usize| b.get(at..at + 2).map(|s| u16::from_le_bytes([s[0], s[1]]));
+    let le32 = |at: usize| {
+        b.get(at..at + 4)
+            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    if !b.starts_with(b"BM") || b.len() < 26 {
+        return false;
+    }
+    let (Some(off), Some(hdr)) = (le32(10), le32(14)) else {
+        return false;
+    };
+    if !matches!(hdr, 12 | 16 | 40 | 52 | 56 | 64 | 108 | 124) {
+        return false;
+    }
+    let off = off as usize;
+    if off < 14 + hdr as usize || off >= b.len() {
+        return false;
+    }
+    let (w, h, planes, bits) = if hdr == 12 {
+        (
+            le16(18).map(u32::from),
+            le16(20).map(i64::from),
+            le16(22),
+            le16(24),
+        )
+    } else {
+        (
+            le32(18),
+            le32(22).map(|v| i64::from(v as i32)),
+            le16(26),
+            le16(28),
+        )
+    };
+    matches!(planes, Some(1))
+        && w.is_some_and(|w| w != 0 && w <= i32::MAX as u32)
+        && h.is_some_and(|h| h != 0)
+        && matches!(bits, Some(0 | 1 | 2 | 4 | 8 | 16 | 24 | 32))
 }
 
 /// Best-effort name of a format that is *not* accepted, for error messages
@@ -161,8 +283,9 @@ pub(crate) fn require_image(b: &[u8]) -> Result<ImageType, MediaError> {
         MediaError::UnsupportedFormat {
             kind: MediaKind::Image,
             detected,
-            reason: "only PNG, JPEG, GIF and WebP images are accepted (checked by magic bytes)"
-                .into(),
+            reason:
+                "only PNG, JPEG, GIF, WebP, BMP and TIFF images are accepted (checked by magic bytes)"
+                    .into(),
         }
     })
 }
@@ -182,6 +305,12 @@ pub(crate) fn normalize_mime(declared: &str) -> Option<String> {
         "image/jpg" | "image/pjpeg" | "image/jpe" => "image/jpeg".to_string(),
         "image/x-png" | "image/apng" | "image/vnd.mozilla.apng" => "image/png".to_string(),
         "image/x-webp" => "image/webp".to_string(),
+        "image/x-ms-bmp"
+        | "image/x-bmp"
+        | "image/x-windows-bmp"
+        | "image/ms-bmp"
+        | "image/x-dib" => "image/bmp".to_string(),
+        "image/tif" | "image/x-tiff" | "image/x-tif" => "image/tiff".to_string(),
         _ => m,
     };
     Some(m)
@@ -235,6 +364,53 @@ mod tests {
         );
         assert_eq!(image_type(b"RIFF\x10\0\0\0WEBPJUNK...."), None);
         assert_eq!(image_type(b""), None);
+        // One IFD entry (width) is enough to count as a TIFF.
+        let tiff = b"II*\0\x08\0\0\0\x01\0\0\x01\x03\0\x01\0\0\0\x10\0\0\0\0\0\0\0";
+        assert_eq!(image_type(tiff), Some(ImageType::Tiff));
+        let tiff = b"MM\0*\0\0\0\x08\0\x01\x01\0\0\x03\0\0\0\x01\0\x10\0\0\0\0\0\0";
+        assert_eq!(image_type(tiff), Some(ImageType::Tiff));
+        // A header without an IFD, an empty IFD, an IFD past the end.
+        assert_eq!(image_type(b"II*\0"), None);
+        assert_eq!(image_type(b"II*\0\x08\0\0\0\0\0\0\0\0\0\0\0"), None);
+        assert_eq!(image_type(b"II*\0\xff\0\0\0\x01\0"), None);
+        assert_eq!(image_type(b"II+\0\x08\0\0\0"), None);
+    }
+
+    /// A minimal BMP header: 40-byte DIB header, `w` x `h`, 24 bits.
+    fn bmp_header(w: i32, h: i32, off: u32, len: usize) -> Vec<u8> {
+        let mut b = b"BM".to_vec();
+        b.extend_from_slice(&(len as u32).to_le_bytes());
+        b.extend_from_slice(&[0; 4]);
+        b.extend_from_slice(&off.to_le_bytes());
+        b.extend_from_slice(&40u32.to_le_bytes());
+        b.extend_from_slice(&w.to_le_bytes());
+        b.extend_from_slice(&h.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&24u16.to_le_bytes());
+        b.resize(len, 0);
+        b
+    }
+
+    #[test]
+    fn bmp_needs_a_consistent_header() {
+        assert_eq!(image_type(&bmp_header(4, 4, 54, 102)), Some(ImageType::Bmp));
+        // Top-down.
+        assert_eq!(
+            image_type(&bmp_header(4, -4, 54, 102)),
+            Some(ImageType::Bmp)
+        );
+        // Text that starts with "BM".
+        assert_eq!(
+            image_type(b"BMW is a car maker from Munich, Germany. It builds cars."),
+            None
+        );
+        // Pixel offset past the end, zero width, bad header size.
+        assert_eq!(image_type(&bmp_header(4, 4, 500, 102)), None);
+        assert_eq!(image_type(&bmp_header(0, 4, 54, 102)), None);
+        let mut b = bmp_header(4, 4, 54, 102);
+        b[14] = 41;
+        assert_eq!(image_type(&b), None);
+        assert_eq!(image_type(b"BM"), None);
     }
 
     #[test]
@@ -252,6 +428,7 @@ mod tests {
             Some("application/postscript")
         );
         assert_eq!(identify_other(b"II*\0\x08\0\0\0"), Some("image/tiff"));
+        assert_eq!(identify_other(b"\x01\0\0\0\x6c\0\0\0"), None);
         assert_eq!(identify_other(b"MM\0*\0\0\0\x08"), Some("image/tiff"));
         assert_eq!(
             identify_other(b"BM\x36\0\0\0\0\0\0\0\x36\0\0\0"),
@@ -271,6 +448,17 @@ mod tests {
             Some("image/jpeg")
         );
         assert_eq!(normalize_mime("application/octet-stream"), None);
+        assert_eq!(
+            normalize_mime("image/x-ms-bmp").as_deref(),
+            Some("image/bmp")
+        );
+        assert_eq!(
+            normalize_mime("image/x-tiff").as_deref(),
+            Some("image/tiff")
+        );
+        assert!(check_declared(Some("image/x-windows-bmp"), ImageType::Bmp).is_ok());
+        assert!(check_declared(Some("image/png"), ImageType::Tiff).is_err());
+        assert_eq!(extension_mismatch("scan.TIF", ImageType::Tiff), None);
         assert!(check_declared(Some("image/jpg"), ImageType::Jpeg).is_ok());
         assert!(check_declared(None, ImageType::Png).is_ok());
         assert!(matches!(

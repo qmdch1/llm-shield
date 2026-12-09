@@ -446,8 +446,9 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
         .collect();
     let has_text = sections.iter().any(|s| !s.is_empty());
     let data = ole.read_opt("Data", cx)?.unwrap_or_default();
-    let mut pictures = blips(&data, 64);
-    pictures.extend(blips(&word, 64usize.saturating_sub(pictures.len())));
+    let mut pictures = blips(&data, 64, cx)?;
+    let more = 64usize.saturating_sub(pictures.len());
+    pictures.extend(blips(&word, more, cx)?);
     ocr_pictures(&pictures, !has_text, cx, &mut sections)?;
     Ok(Doc {
         label: "DOC".into(),

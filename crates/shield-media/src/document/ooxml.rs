@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use super::sniff::OoxmlKind;
 use super::xml::{self, Handler, Ns, Start};
 use super::zip::{short, Archive};
-use super::{floor_char_boundary, Ctx, Doc, ImageOutcome, Section};
+use super::{floor_char_boundary, Ctx, Doc, Section};
 use crate::{MediaError, MediaKind, Severity, TextSource};
 
 // ---------------------------------------------------------------------------
@@ -1412,32 +1412,14 @@ pub(crate) fn ocr_package_images(
         let name = archive.entries[i].name.clone();
         let location = format!("image {}", short(&name));
         let data = archive.read(i, cx)?;
-        let Some(_) = crate::sniff::image_type(&data) else {
-            let what = crate::sniff::identify_other(&data).unwrap_or("unknown format");
-            if mandatory {
-                return Err(MediaError::UnsupportedFormat {
-                    kind: MediaKind::Document,
-                    detected: Some(what),
-                    reason: format!(
-                        "the document has no text and its image {} cannot be OCR'd",
-                        short(&name)
-                    ),
-                });
-            }
-            cx.image_skipped(&location, &format!("{what} images are not OCR'd"));
-            continue;
-        };
         let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&data).into();
         if !seen.insert(digest) {
             continue;
         }
-        match cx.ocr_image(&data, None, &location, mandatory)? {
-            ImageOutcome::Read(r) => {
-                read_any = true;
-                push_ocr_sections(sections, &location, &r, other_text);
-            }
-            ImageOutcome::Skipped(why) => cx.image_skipped(&location, &why),
-        }
+        // PNG / JPEG / GIF / WebP / BMP / TIFF are OCR'd, WMF / EMF read
+        // structurally (super::picture); other media are reported.
+        let _ = other_text;
+        read_any |= super::picture::inspect(cx, &data, &location, mandatory, sections)?;
     }
     let _ = read_any;
     Ok(())

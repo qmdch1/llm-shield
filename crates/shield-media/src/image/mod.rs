@@ -1,9 +1,11 @@
 //! The image pipeline.
 //!
-//! 1. **Sniff** the magic bytes: PNG, JPEG, GIF, WebP only. SVG, EPS/PS,
-//!    TIFF, BMP, HEIC/AVIF, ICO, ... are refused whatever MIME type was
-//!    declared; a declared type that contradicts the content is refused
-//!    (`strict_mime`).
+//! 1. **Sniff** the magic bytes: PNG, JPEG, GIF, WebP, BMP (a consistent
+//!    `BM` file header) and TIFF / BigTIFF only. SVG, EPS/PS, HEIC/AVIF,
+//!    ICO, JPEG XL, ... are refused whatever MIME type was declared (HEIC,
+//!    AVIF and JPEG XL have no acceptable pure-Rust decoder; ICO / CUR
+//!    bundle several images and are not needed); a declared type that
+//!    contradicts the content is refused (`strict_mime`).
 //! 2. **Walk the container** (no pixel decoding): text-bearing metadata
 //!    (EXIF ImageDescription/UserComment/XP*, PNG tEXt/zTXt/iTXt, XMP,
 //!    IPTC, JPEG COM, GIF comments) is extracted for the text detectors —
@@ -12,14 +14,20 @@
 //!    markers and unknown chunks become [`Signal`]s.
 //! 3. **Decode** with limits checked on the header before any pixel buffer
 //!    exists (width, height, pixels, allocation), then enforced again by
-//!    the decoders. Animations (GIF, WebP, APNG): every frame up to
-//!    `max_frames` is decoded and inspected, more frames are refused. Only
-//!    frame 0 (the default image) is forwarded: that is what VLM servers
-//!    read, and the forwarded image is a still image.
+//!    the decoders. Animations (GIF, WebP, APNG) and multi-page TIFF:
+//!    every frame / page up to `max_frames` is decoded and inspected, more
+//!    frames are refused. Only frame 0 (the default image, the first TIFF
+//!    page) is forwarded: that is what VLM servers read, and the forwarded
+//!    image is a still image. TIFF pages are decoded with the `tiff`
+//!    crate (uncompressed, LZW, Deflate, PackBits, JPEG, CCITT G3 / G4;
+//!    gray, palette, RGB(A), CMYK, YCbCr; 1-16 bits); planar colour,
+//!    float / signed samples and Lab are refused.
 //! 4. **Normalise**: 8-bit RGB, longest side <= `max_side` by area
 //!    averaging, EXIF orientation applied, transparency composited on the
 //!    forward background (and kept on the other background for OCR).
-//! 5. **Re-encode** (JPEG q90 by default, or PNG), no metadata. With JPEG
+//! 5. **Re-encode** (JPEG q90 by default, or PNG), no metadata. The
+//!    forwarded MIME type is that of the re-encoded image (a BMP or TIFF
+//!    upload is forwarded as `image/jpeg` / `image/png`). With JPEG
 //!    the bytes are decoded again and *those* pixels are OCR'd: OCR sees
 //!    exactly what the model will see.
 //! 6. **OCR passes** on the forwarded pixels (see [`crate::OcrPass`]):
@@ -51,6 +59,7 @@
 
 pub(crate) mod container;
 pub(crate) mod decode;
+pub(crate) mod dib;
 pub(crate) mod enhance;
 pub(crate) mod meta;
 pub(crate) mod normalize;

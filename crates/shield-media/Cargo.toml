@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 image.workspace = true
+tiff.workspace = true
 tract-onnx.workspace = true
 miniz_oxide.workspace = true
 sha2.workspace = true

@@ -722,7 +722,7 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
     f.forward = false;
     sections.push(f);
     let has_text = sections.iter().filter(|s| s.forward).any(|s| !s.is_empty());
-    let pictures = blips(&drawing_group, 64);
+    let pictures = blips(&drawing_group, 64, cx)?;
     ocr_pictures(&pictures, !has_text, cx, &mut sections)?;
     if sections.is_empty() && sheets.is_empty() {
         return Err(bad("no sheets"));

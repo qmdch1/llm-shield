@@ -51,10 +51,14 @@
 //! 5. **OCR** images: image-only (scanned) pages first — a page with no
 //!    text whose image cannot be OCR'd is refused (without the OCR models:
 //!    [`MediaError::ModelsMissing`]; text-based documents need no model) —
-//!    then other embedded images, through the full image pipeline
+//!    then other embedded pictures (PNG, JPEG, GIF, WebP, BMP, TIFF and
+//!    bare DIBs), through the full image pipeline
 //!    ([`MediaInspector::inspect_embedded_image`]); at most
-//!    [`DocumentConfig::max_images`] per document. Images are never
-//!    forwarded, only their OCR text.
+//!    [`DocumentConfig::max_images`] per document. WMF / EMF / EMF+
+//!    pictures are read structurally (`metafile.rs`): their text records
+//!    become document text at the picture's location and their bitmaps
+//!    are OCR'd within the same budget. Pictures are never forwarded, only
+//!    the text read from them.
 //! 6. **Forward** the text in a deterministic layout:
 //!
 //!    ```text
@@ -86,8 +90,8 @@
 //!
 //! | id | severity | meaning |
 //! |---|---|---|
-//! | `doc.hidden_text` | High | text a reader cannot see: PDF render mode 3/7, fill alpha 0, colour ≈ background, effective size < 1 pt, horizontal scale < 5 %, outside the page / clip, hidden optional-content layer; DOCX / DOC `w:vanish` (`sprmCFVanish`) / white-on-white / < 2 pt; PPTX < 2 pt; XLSX / XLS very-hidden sheets, `;;;` formats, white cells; RTF `\v` / white / tiny; ODF hidden text / paragraphs / sections; HWP / HWPX < 2 pt, < 10 % width, white without a dark fill |
-//! | `doc.hidden_content` | Medium | routinely hidden but legitimate containers that hold text: hidden sheets / rows / columns, hidden slides or shapes, off-slide shapes, hidden annotations, HTML hidden elements, invisible PDF text over an image that OCR could not verify, HWP hidden comments (숨은 설명), HWP / HWPX white text whose background (picture, shape, cell) is unknown |
+//! | `doc.hidden_text` | High | text a reader cannot see: PDF render mode 3/7, fill alpha 0, colour ≈ background, effective size < 1 pt, horizontal scale < 5 %, outside the page / clip, hidden optional-content layer; DOCX / DOC `w:vanish` (`sprmCFVanish`) / white-on-white / < 2 pt; PPTX < 2 pt; XLSX / XLS very-hidden sheets, `;;;` formats, white cells; RTF `\v` / white / tiny; ODF hidden text / paragraphs / sections; HWP / HWPX < 2 pt, < 10 % width, white without a dark fill; WMF / EMF pictures: white text with nothing dark drawn below, text in its opaque background colour, text lower than 1/150 of the picture, text outside the picture frame, fully transparent EMF+ text |
+//! | `doc.hidden_content` | Medium | routinely hidden but legitimate containers that hold text: hidden sheets / rows / columns, hidden slides or shapes, off-slide shapes, hidden annotations, HTML hidden elements, invisible PDF text over an image that OCR could not verify, HWP hidden comments (숨은 설명), HWP / HWPX white text whose background (picture, shape, cell) is unknown, white WMF / EMF text over a drawn shape or bitmap |
 //! | `doc.pdf_ocr_layer` | Info | invisible PDF text over a scanned image that matches its OCR (searchable scan) |
 //! | `doc.pdf_javascript` | High | `/JS`, `/S /JavaScript`, JavaScript name tree (incl. via OpenAction / AA) |
 //! | `doc.pdf_launch` | High | `/Launch` action |
@@ -117,7 +121,7 @@
 //! | `doc.alternate_content_differs` | Medium | `mc:Fallback` text differs from `mc:Choice` text |
 //! | `doc.ooxml_embedded_package` | Low | embedded OOXML package (chart data), not opened, not forwarded |
 //! | `doc.embedded_chart` | Low | embedded chart object (Hancom chart OLE object in HWP / HWPX), not opened, not forwarded |
-//! | `doc.image_not_inspected` | Low | image skipped (codec, budget, disabled OCR) on a part that has text |
+//! | `doc.image_not_inspected` | Low | picture skipped on a part that has text: codec, budget, disabled OCR, a WMF / EMF that only draws shapes (text as outlines) or glyph indices, DIBs with palette indices, PICT / SVM / unknown formats, metafile records cut at a limit |
 //! | `doc.unmapped_text` | Low | glyphs without a Unicode mapping (forwarded as U+FFFD) |
 //! | `doc.text_encoding` | Info / Low | text decoded from a legacy encoding (which one, declared or detected); Low: invalid UTF-8 sequences replaced with U+FFFD |
 //! | `doc.text_truncated` | Low | forwarded text cut at `max_text_bytes` |
@@ -176,18 +180,25 @@
 //!   read (it could not be forwarded anyway, `doc.text_truncated`).
 //! * Encrypted documents are refused. HWP 5 / HWPX hidden-text checks know
 //!   character shapes and (HWPX) cell / shape fills, not page layout:
-//!   white text on a picture or an unknown fill is Medium, not High. BMP /
-//!   WMF / EMF pictures (frequent in HWP) are not OCR'd.
+//!   white text on a picture or an unknown fill is Medium, not High.
+//! * WMF / EMF pictures are not rasterised: text drawn as outlines / paths
+//!   cannot be read (reported, refused when it is the only content),
+//!   device-dependent bitmaps (`META_BITBLT`) and DIBs with palette
+//!   indices are not decoded, clipping regions are not followed, and EMF+
+//!   text gets colour / transparency checks only (EMF+ keeps its own
+//!   transforms). PICT (Mac) and SVM (StarOffice) pictures are not read.
 //! * Background colour for white-text checks is estimated from filled
 //!   rectangles / paths and images painted earlier on the PDF page, and
 //!   from run / paragraph / cell shading in DOCX.
 
 mod encoding;
 mod hwpx;
+mod metafile;
 mod odf;
 mod ole;
 mod ooxml;
 mod pdf;
+mod picture;
 mod plain;
 mod rtf;
 mod sniff;
@@ -664,6 +675,10 @@ pub(crate) struct Ctx<'a> {
     ticks: u32,
     /// Glyphs / characters that could not be mapped to Unicode.
     pub unmapped: usize,
+    /// Code page of the document's 8-bit text where the format says (HWP:
+    /// CP949, RTF `\ansicpg`, DOC language), for 8-bit text in embedded
+    /// metafiles whose font names no character set. `None`: windows-1252.
+    pub codepage: Option<&'static encoding_rs::Encoding>,
 }
 
 /// Outcome of [`Ctx::ocr_image`].
@@ -696,6 +711,7 @@ impl<'a> Ctx<'a> {
             images_ocrd: 0,
             ticks: 0,
             unmapped: 0,
+            codepage: None,
         }
     }
 
@@ -1039,5 +1055,46 @@ pub(crate) fn text_overlap(layer: &str, ocr: &str) -> f32 {
     hit as f32 / lw.len() as f32
 }
 
+/// Runs `f` with a fresh context (default settings, a fake OCR that
+/// reads "FAKE OCR TEXT" from every accepted image).
+#[cfg(test)]
+pub(crate) fn test_ctx<R>(f: impl FnOnce(&mut Ctx<'_>) -> R) -> R {
+    test_ctx_deadline(Deadline::after(Duration::from_secs(60)), f)
+}
+
+/// [`test_ctx`] with a given deadline.
+#[cfg(test)]
+pub(crate) fn test_ctx_deadline<R>(deadline: Deadline, f: impl FnOnce(&mut Ctx<'_>) -> R) -> R {
+    let cfg = DocumentConfig::default();
+    let img = ImageConfig::default();
+    let ocr = |b: &[u8], page: Option<u32>, _d: Deadline| -> Result<Inspected, MediaError> {
+        crate::sniff::require_image(b)?;
+        Ok(Inspected {
+            kind: MediaKind::Image,
+            extracted_text: vec![TextChunk {
+                text: "FAKE OCR TEXT".into(),
+                source: TextSource::Ocr {
+                    pass: crate::OcrPass::Base,
+                    frame: 0,
+                    page,
+                    background: crate::Background::White,
+                    bbox: [0, 0, 1, 1],
+                },
+                confidence: 0.9,
+            }],
+            forward: Forward::Bytes {
+                mime: "image/png",
+                data: Vec::new(),
+            },
+            signals: Vec::new(),
+            stats: Stats::default(),
+        })
+    };
+    let mut cx = Ctx::new(&cfg, &img, deadline, Instant::now(), &ocr);
+    f(&mut cx)
+}
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_pictures;

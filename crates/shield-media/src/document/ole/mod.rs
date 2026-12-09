@@ -32,7 +32,7 @@ pub(crate) use hwp::script_has_code;
 use std::io::{Cursor, Read};
 
 use super::sniff::OleKind;
-use super::{Ctx, Doc, ImageOutcome, Section};
+use super::{Ctx, Doc, Section};
 use crate::{MediaError, MediaKind, Severity, TextSource};
 
 /// Most entries listed per storage.
@@ -311,27 +311,51 @@ pub(crate) fn local_path(target: &str) -> bool {
         || (t.len() > 2 && t.as_bytes()[1] == b':' && t.as_bytes()[0].is_ascii_alphabetic())
 }
 
-/// Embedded PNG / JPEG pictures of an OfficeArt BLIP store (DOC `Data`,
-/// PPT `Pictures`, XLS drawing groups): `(offset, bytes)` of each image.
-pub(crate) fn blips(b: &[u8], max: usize) -> Vec<&[u8]> {
-    let mut out = Vec::new();
+/// Pictures of an OfficeArt BLIP store (DOC `Data`, PPT `Pictures`, XLS
+/// drawing groups; MS-ODRAW): PNG, JPEG, TIFF and DIB BLIPs as stored (a
+/// UID or two and a tag byte before the data), EMF / WMF / PICT BLIPs
+/// inflated from their `OfficeArtMetafileHeader` (bounded by the stream
+/// budget). Data that does not look like its declared type is ignored.
+pub(crate) fn blips<'a>(
+    b: &'a [u8],
+    max: usize,
+    cx: &mut Ctx<'_>,
+) -> Result<Vec<std::borrow::Cow<'a, [u8]>>, MediaError> {
+    use std::borrow::Cow;
+    let mut out: Vec<Cow<'a, [u8]>> = Vec::new();
     let mut i = 0usize;
     while i + 8 <= b.len() && out.len() < max {
+        if i.is_multiple_of(4096) {
+            cx.tick("ole:blips")?;
+        }
         let ver_inst = u16_at(b, i).unwrap_or(0);
         let typ = u16_at(b, i + 2).unwrap_or(0);
-        if ver_inst & 0x0F == 0 && matches!(typ, 0xF01D | 0xF01E | 0xF02A) {
+        let raster = matches!(typ, 0xF01D | 0xF01E | 0xF01F | 0xF029 | 0xF02A);
+        let meta = matches!(typ, 0xF01A..=0xF01C);
+        if ver_inst & 0x0F == 0 && (raster || meta) {
             let len = u32_at(b, i + 4).unwrap_or(0) as usize;
             let end = i.saturating_add(8).saturating_add(len);
             if len > 17 && end <= b.len() {
                 let body = &b[i + 8..end];
-                // One or two 16-byte UIDs, then a tag byte.
-                for skip in [17usize, 33] {
-                    if let Some(img) = body.get(skip..) {
-                        if crate::sniff::image_type(img).is_some() {
-                            out.push(img);
+                let two_uids = (ver_inst >> 4) & 1 == 1;
+                if raster {
+                    // One or two 16-byte UIDs, then a tag byte.
+                    for skip in [17usize, 33] {
+                        let Some(img) = body.get(skip..) else {
+                            continue;
+                        };
+                        let ok = if typ == 0xF01F {
+                            crate::image::dib::looks_like_dib(img)
+                        } else {
+                            crate::sniff::image_type(img).is_some()
+                        };
+                        if ok {
+                            out.push(Cow::Borrowed(img));
                             break;
                         }
                     }
+                } else if let Some(m) = metafile_blip(body, two_uids, typ, cx)? {
+                    out.push(Cow::Owned(m));
                 }
                 i = end;
                 continue;
@@ -339,7 +363,54 @@ pub(crate) fn blips(b: &[u8], max: usize) -> Vec<&[u8]> {
         }
         i += 1;
     }
-    out
+    Ok(out)
+}
+
+/// The metafile of an EMF / WMF / PICT BLIP: UID(s), a 34-byte
+/// `OfficeArtMetafileHeader` (uncompressed size, bounds, size, saved size,
+/// compression 0 = deflate / 0xFE = none, filter), then the data.
+fn metafile_blip(
+    body: &[u8],
+    two_uids: bool,
+    typ: u16,
+    cx: &mut Ctx<'_>,
+) -> Result<Option<Vec<u8>>, MediaError> {
+    let h = if two_uids { 32 } else { 16 };
+    let (Some(raw_size), Some(saved), Some(&compression)) =
+        (u32_at(body, h), u32_at(body, h + 28), body.get(h + 32))
+    else {
+        return Ok(None);
+    };
+    let Some(data) = body.get(h + 34..(h + 34).saturating_add(saved as usize)) else {
+        return Ok(None);
+    };
+    let budget = cx.stream_budget();
+    let m = match compression {
+        0xFE => data.to_vec(),
+        0 => {
+            if u64::from(raw_size) > budget {
+                return Err(MediaError::too_large(
+                    "decompressed_bytes",
+                    cx.cfg.max_stream_bytes,
+                    u64::from(raw_size),
+                ));
+            }
+            let limit = (raw_size as usize).max(1);
+            match miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(data, limit) {
+                Ok(v) => v,
+                Err(_) => return Ok(None),
+            }
+        }
+        _ => return Ok(None),
+    };
+    cx.charge(m.len() as u64)?;
+    let ok = match typ {
+        0xF01A => super::metafile::is_emf(&m),
+        0xF01B => super::metafile::is_wmf(&m),
+        // PICT: kept so that it is reported as a picture that cannot be read.
+        _ => !m.is_empty(),
+    };
+    Ok(ok.then_some(m))
 }
 
 /// What an embedded OLE object (a compound file) is.
@@ -387,9 +458,10 @@ pub(crate) fn signal_embedded(data: &[u8], location: &str, cx: &mut Ctx<'_>) {
     }
 }
 
-/// OCRs embedded pictures; `mandatory`: the document has no text.
+/// Inspects embedded pictures (OCR, metafile text; see
+/// `document/picture.rs`); `mandatory`: the document has no text.
 pub(crate) fn ocr_pictures(
-    pictures: &[&[u8]],
+    pictures: &[std::borrow::Cow<'_, [u8]>],
     mandatory: bool,
     cx: &mut Ctx<'_>,
     sections: &mut Vec<Section>,
@@ -402,13 +474,7 @@ pub(crate) fn ocr_pictures(
             continue;
         }
         let location = format!("picture {}", n + 1);
-        match cx.ocr_image(p, None, &location, mandatory && !read_any)? {
-            ImageOutcome::Read(r) => {
-                read_any = true;
-                super::ooxml::push_ocr_sections(sections, &location, &r, "");
-            }
-            ImageOutcome::Skipped(why) => cx.image_skipped(&location, &why),
-        }
+        read_any |= super::picture::inspect(cx, p, &location, mandatory && !read_any, sections)?;
     }
     Ok(())
 }
@@ -589,8 +655,8 @@ mod tests {
         rec.extend_from_slice(&png);
         let mut data = vec![1u8, 2, 3];
         data.extend_from_slice(&rec);
-        let found = blips(&data, 8);
+        let found = crate::document::test_ctx(|cx| blips(&data, 8, cx)).expect("blips");
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0], &png[..]);
+        assert_eq!(&found[0][..], &png[..]);
     }
 }
