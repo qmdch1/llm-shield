@@ -332,9 +332,15 @@ fn attachment_bytes(
             // markup, metadata of its pictures): inspected only here too.
             let mut extra = Section::new(format!("{loc} (inspected only)"));
             extra.forward = false;
+            // Forwarded chunks come first and in order: one cursor through
+            // the forwarded text finds them in linear time.
+            let mut pos = 0usize;
             for c in r.extracted_text {
-                if !fwd.contains(c.text.trim()) {
-                    extra.chunks.push(c);
+                cx.tick("document:attachments")?;
+                let t = c.text.trim();
+                match fwd.get(pos..).and_then(|rest| rest.find(t)) {
+                    Some(at) if !t.is_empty() => pos += at + t.len(),
+                    _ => extra.chunks.push(c),
                 }
             }
             sections.push(extra);
