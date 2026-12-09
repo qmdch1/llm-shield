@@ -6,8 +6,8 @@
 //!   only a truncated top-level `mdat` is tolerated, with
 //!   `media.audio_truncated`), at most [`MAX_DEPTH`] levels and
 //!   [`MAX_BOXES`] boxes.
-//! * Tracks: a video track (`hdlr` `vide`, or a visual sample entry)
-//!   makes the file video, which is refused. Without an audio track the
+//! * Tracks: a video track (`mdia` `hdlr` `vide`, `pict` or `auxv`, or a
+//!   visual sample entry) makes the file video, which is refused. Without an audio track the
 //!   item is refused. Further audio tracks and non-audio tracks (text,
 //!   timecode, hint, ...) are dropped with `media.unknown_chunks`.
 //!   Encrypted audio is refused.
@@ -125,7 +125,9 @@ struct Track {
 
 impl Track {
     fn video(&self) -> bool {
-        self.handler == Some(*b"vide") || self.entry.is_some_and(|e| VISUAL.contains(&&e))
+        // Video, image sequences and their auxiliary (alpha, depth) tracks.
+        matches!(self.handler.as_ref(), Some(b"vide" | b"pict" | b"auxv"))
+            || self.entry.is_some_and(|e| VISUAL.contains(&&e))
     }
 
     fn audio(&self) -> bool {
@@ -149,6 +151,8 @@ struct Walker<'a, 's> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ctx {
     Plain,
+    /// Children of a track's `mdia` (its `hdlr` names the track type).
+    Mdia,
     Udta,
     Ilst,
 }
@@ -213,10 +217,9 @@ impl Walker<'_, '_> {
                     self.tracks.push(t);
                 }
             }
-            b"mdia" | b"minf" | b"stbl" | b"dinf" | b"edts" | b"mvex" | b"moof" | b"traf"
-            | b"tref" | b"sinf" | b"schi" => {
-                self.children(h.payload, h.end, depth + 1, Ctx::Plain)?
-            }
+            b"mdia" => self.children(h.payload, h.end, depth + 1, Ctx::Mdia)?,
+            b"minf" | b"stbl" | b"dinf" | b"edts" | b"mvex" | b"moof" | b"traf" | b"tref"
+            | b"sinf" | b"schi" => self.children(h.payload, h.end, depth + 1, Ctx::Plain)?,
             b"udta" => self.children(h.payload, h.end, depth + 1, Ctx::Udta)?,
             b"meta" => {
                 // ISO meta is a full box; QuickTime's has no version and
@@ -225,7 +228,7 @@ impl Walker<'_, '_> {
                 self.children((h.payload + skip).min(h.end), h.end, depth + 1, Ctx::Plain)?
             }
             b"ilst" => self.children(h.payload, h.end, depth + 1, Ctx::Ilst)?,
-            b"hdlr" => {
+            b"hdlr" if ctx == Ctx::Mdia => {
                 // version/flags, pre_defined, handler type.
                 if let (Some(t), Some(handler)) = (
                     self.current.as_mut(),

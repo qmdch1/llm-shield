@@ -133,6 +133,11 @@ fn find_box(b: &[u8], start: usize, end: usize, typ: &[u8; 4]) -> Option<usize> 
 /// that `mdat` and the chunk offsets do not move (the afconvert fixtures
 /// have moov, free, mdat in that order).
 fn m4a_insert(m4a: &[u8], path: &[&[u8; 4]], child: &[u8]) -> Vec<u8> {
+    m4a_insert_at(m4a, path, child, false)
+}
+
+/// [`m4a_insert`], as the first child when `first`.
+fn m4a_insert_at(m4a: &[u8], path: &[&[u8; 4]], child: &[u8], first: bool) -> Vec<u8> {
     let mut chain = Vec::new();
     let (mut start, mut end) = (0, m4a.len());
     for t in path {
@@ -141,9 +146,10 @@ fn m4a_insert(m4a: &[u8], path: &[&[u8; 4]], child: &[u8]) -> Vec<u8> {
         start = off + 8 + if *t == b"meta" { 4 } else { 0 };
         end = off + be32(m4a, off);
     }
-    let mut out = m4a[..end].to_vec();
+    let at = if first { start } else { end };
+    let mut out = m4a[..at].to_vec();
     out.extend_from_slice(child);
-    out.extend_from_slice(&m4a[end..]);
+    out.extend_from_slice(&m4a[at..]);
     for &off in &chain {
         let s = (be32(&out, off) + child.len()) as u32;
         out[off..off + 4].copy_from_slice(&s.to_be_bytes());
@@ -418,6 +424,24 @@ fn mp4_with_a_video_track_is_refused() {
         }) => assert!(reason.contains("video track"), "{reason}"),
         other => panic!("{other:?}"),
     }
+    // An image-sequence track is visual too; a `vide` handler outside
+    // `mdia` (here in the track's udta/meta) names no track type.
+    let mut pict = vec![0u8; 8];
+    pict.extend_from_slice(b"pict");
+    pict.extend_from_slice(&[0; 12]);
+    let trak = mp4_box(b"trak", &mp4_box(b"mdia", &mp4_box(b"hdlr", &pict)));
+    assert!(matches!(
+        run(&m4a_insert(M4A, &[b"moov"], &trak)),
+        Err(MediaError::UnsupportedFormat {
+            detected: Some("video/mp4"),
+            ..
+        })
+    ));
+    let mut meta = vec![0u8; 4];
+    meta.extend(mp4_box(b"hdlr", &hdlr));
+    let udta = mp4_box(b"udta", &mp4_box(b"meta", &meta));
+    let o = ok(&m4a_insert_at(M4A, &[b"moov", b"trak"], &udta, true));
+    assert_eq!(o.d.rate, 22_050);
     // A visual sample entry without a video handler is video too.
     let mut stsd = vec![0u8; 4];
     stsd.extend_from_slice(&1u32.to_be_bytes());
