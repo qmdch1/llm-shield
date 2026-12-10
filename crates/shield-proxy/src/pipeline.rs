@@ -43,6 +43,20 @@
 //! the request gave up on therefore ends soon after its deadline instead
 //! of keeping its thread busy, so a flood of slow inputs cannot leave the
 //! workers saturated after it stops.
+//!
+//! With an inspection result cache in the registry
+//! (`inbound.inspect_cache_mb`, built by `shield_detect::register`), each
+//! per-segment job first looks up the remembered result of the normalizer
+//! and of the cacheable cheap detectors for its text, stage, role and
+//! client; a hit skips normalizing the segment and running those detectors
+//! on it (and is not charged to the detection budget), so a conversation
+//! that re-sends its earlier turns only pays for the new ones. Findings,
+//! their order, `fresh`, `finding_segments` and the texts handed to the
+//! expensive pass are exactly those of an uncached run; detectors outside
+//! the cache's scope still run on every job; only complete results are
+//! stored. The joined jobs are not cached (they change with every turn).
+//! Without a cache (`inspect_cache_mb: 0`, or a registry built by hand)
+//! nothing changes. Details: [`crate::inspect_cache`].
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -56,6 +70,7 @@ use shield_core::{
     SecurityEvent, Severity, Stage,
 };
 
+use crate::inspect_cache::{joined_reported, JobCache, JobKind, Recorder, RequestCache};
 use crate::request::{Segment, RESPONSE_FORMAT_ROLE, TOOL_DEFINITION_ROLE};
 
 /// Extra time past the per-detector timeout before the pass deadline fires
@@ -190,9 +205,11 @@ pub struct FreshContent {
 #[derive(Clone)]
 struct Job {
     ctx: InspectCtx,
-    texts: Vec<String>,
+    texts: Arc<[String]>,
     /// Index of the segment this job inspects (`None` for joined jobs).
     segment: Option<usize>,
+    /// Inspection result cache state (see [`crate::inspect_cache`]).
+    cache: JobCache,
 }
 
 /// Appends the words of `text` to `out`, one space between words.
@@ -402,10 +419,64 @@ fn text_bytes(texts: &[String]) -> usize {
 /// cheap deadline). Inside a detection budget, the texts of each job are
 /// charged to it, and normalization stops at the first exhausted check
 /// (see [`Prepared::exhausted`]).
-fn prepare(normalizer: &dyn Normalizer, base: &InspectCtx, segments: &[Segment]) -> Prepared {
+fn prepare(
+    normalizer: &dyn Normalizer,
+    base: &InspectCtx,
+    segments: &[Segment],
+    cache: Option<&RequestCache>,
+) -> Prepared {
     let mut p = Prepared::default();
-    p.exhausted = prepare_into(&mut p, normalizer, base, segments).err();
+    p.exhausted = prepare_into(&mut p, normalizer, base, segments, cache).err();
     p
+}
+
+/// Normalized output of one job: staged normalizer findings, the texts
+/// the detectors scan and the job's cache state, from the cache or
+/// computed now. The caller charges computed texts to the budget (cached
+/// ones are not scanned again: see [`charge_job`]).
+fn normalize_job(
+    normalizer: &dyn Normalizer,
+    cache: Option<&RequestCache>,
+    kind: JobKind,
+    stage: Stage,
+    role: Option<&str>,
+    text: &str,
+) -> (Vec<Finding>, Arc<[String]>, JobCache) {
+    let key = cache.map(|c| c.key(kind, stage, role, text));
+    if let (Some(c), Some(key)) = (cache, &key) {
+        if let Some(hit) = c.get(key) {
+            return (
+                hit.normalizer_findings.clone(),
+                hit.texts.clone(),
+                JobCache::Hit(hit),
+            );
+        }
+    }
+    let normalized = normalizer.normalize(text);
+    let findings: Vec<Finding> = normalized
+        .findings
+        .iter()
+        .map(|f| f.clone().with_stage(stage))
+        .collect();
+    let texts = make_texts(normalized);
+    let state = match key {
+        Some(key) => JobCache::Miss {
+            key,
+            normalizer_findings: findings.clone(),
+        },
+        None => JobCache::Off,
+    };
+    (findings, texts.into(), state)
+}
+
+/// Charges the texts of a job computed now to the detection budget (a
+/// normalizer that stopped early on the budget left them partial, which
+/// fails the check). Texts served from the cache are not charged.
+fn charge_job(texts: &[String], state: &JobCache) -> Result<(), Exhausted> {
+    match state {
+        JobCache::Hit(_) => budget::check(),
+        _ => budget::charge(text_bytes(texts)),
+    }
 }
 
 fn prepare_into(
@@ -413,29 +484,36 @@ fn prepare_into(
     normalizer: &dyn Normalizer,
     base: &InspectCtx,
     segments: &[Segment],
+    cache: Option<&RequestCache>,
 ) -> Result<(), Exhausted> {
     for (si, seg) in segments.iter().enumerate() {
         budget::check()?;
-        let normalized = normalizer.normalize(&seg.text);
-        for f in &normalized.findings {
-            let f = f.clone().with_stage(seg.stage);
+        let (findings, texts, state) = normalize_job(
+            normalizer,
+            cache,
+            JobKind::Segment,
+            seg.stage,
+            seg.role.as_deref(),
+            &seg.text,
+        );
+        for f in findings {
             p.segment_findings.push((si, f.clone()));
             p.findings.push(f);
         }
+        let primary = texts.first().map_or("", String::as_str);
         if seg.stage == Stage::RequestPrompt {
             if !p.prompt_text.is_empty() {
                 p.prompt_text.push('\n');
             }
-            p.prompt_text.push_str(&normalized.primary);
+            p.prompt_text.push_str(primary);
         }
-        p.last_user.push(seg, &normalized.primary);
-        let texts = make_texts(normalized);
-        // A normalizer that stopped early on the budget left `texts` partial.
-        budget::charge(text_bytes(&texts))?;
+        p.last_user.push(seg, primary);
+        charge_job(&texts, &state)?;
         p.jobs.push(Job {
             ctx: segment_ctx(base, seg),
             texts,
             segment: Some(si),
+            cache: state,
         });
     }
     budget::check()?;
@@ -445,21 +523,30 @@ fn prepare_into(
         // limit hit only by the (longer) joined text: that one
         // (`normalization_incomplete`, a detector failure) fails closed
         // here too, or the dropped part would go unscanned.
-        let normalized = normalizer.normalize(&joined);
-        for f in &normalized.findings {
-            if f.category == shield_core::Category::DetectorFailure {
-                p.findings.push(f.clone().with_stage(stage));
-            }
-        }
+        // Joined texts are not cached: they grow with every turn of a
+        // conversation, so an entry would only be hit by an identical
+        // re-send, while their size (the whole conversation and its
+        // variants) would push the per-segment entries out (measured with
+        // `shield-bench --scenario conversation`).
+        let (findings, texts, state) = normalize_job(
+            normalizer,
+            None,
+            JobKind::Joined,
+            stage,
+            Some(role),
+            &joined,
+        );
+        p.findings
+            .extend(findings.into_iter().filter(joined_reported));
+        charge_job(&texts, &state)?;
         let mut ctx = base.with_stage(stage);
         ctx.role = Some(role.to_string());
         ctx.message_index = None;
-        let texts = make_texts(normalized);
-        budget::charge(text_bytes(&texts))?;
         p.jobs.push(Job {
             ctx,
             texts,
             segment: None,
+            cache: state,
         });
     }
     Ok(())
@@ -479,8 +566,9 @@ fn prepare_raw(base: &InspectCtx, segments: &[Segment]) -> Prepared {
         p.last_user.push(seg, &seg.text);
         p.jobs.push(Job {
             ctx: segment_ctx(base, seg),
-            texts: vec![seg.text.clone()],
+            texts: vec![seg.text.clone()].into(),
             segment: Some(si),
+            cache: JobCache::Off,
         });
     }
     for (stage, role, joined) in joined_jobs(segments) {
@@ -489,8 +577,9 @@ fn prepare_raw(base: &InspectCtx, segments: &[Segment]) -> Prepared {
         ctx.message_index = None;
         p.jobs.push(Job {
             ctx,
-            texts: vec![joined],
+            texts: vec![joined].into(),
             segment: None,
+            cache: JobCache::Off,
         });
     }
     p
@@ -633,23 +722,62 @@ fn expected_results(dets: &[Arc<dyn Detector>], jobs: &[Job]) -> HashMap<&'stati
 /// (blocking) thread, pushing each outcome into `collected` as it finishes.
 /// Once the detection budget of the thread is exhausted, the remaining
 /// pairs are reported as such without running.
+///
+/// With `cache` (cheap pass only), a cacheable detector on a job served
+/// from the inspection cache reports its remembered findings instead of
+/// running (in the same position of the outcome order), and the outcomes
+/// of cacheable detectors on the other jobs are recorded for storing.
 fn detect_blocking(
     handle: &tokio::runtime::Handle,
     jobs: &[Job],
     dets: &[Arc<dyn Detector>],
     timeout: Duration,
     collected: &Mutex<Vec<Outcome>>,
+    cache: Option<(&RequestCache, &Recorder)>,
 ) {
     handle.block_on(async {
         let mut futs = Vec::new();
         for (ji, job) in jobs.iter().enumerate() {
-            for det in dets.iter().filter(|d| d.stages().contains(&job.ctx.stage)) {
-                for text in &job.texts {
+            for (di, det) in dets
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| d.stages().contains(&job.ctx.stage))
+            {
+                let slot = cache.and_then(|(rc, _)| rc.slot(di));
+                for (ti, text) in job.texts.iter().enumerate() {
+                    let remembered = match (&job.cache, slot) {
+                        (JobCache::Hit(hit), Some(s)) => hit
+                            .detections
+                            .get(s)
+                            .and_then(Option::as_ref)
+                            .and_then(|per_text| per_text.get(ti)),
+                        _ => None,
+                    };
+                    let record = match (&job.cache, slot) {
+                        (JobCache::Miss { .. }, Some(s)) => Some(s),
+                        _ => None,
+                    };
                     futs.push(async move {
-                        let mut out = match budget::check() {
-                            Ok(()) => run_one(det.as_ref(), &job.ctx, text, timeout).await,
-                            Err(e) => Outcome::failed(det.id(), job.ctx.stage, e.into()),
+                        let mut out = match remembered {
+                            Some(findings) => Outcome {
+                                id: det.id(),
+                                job: 0,
+                                stage: job.ctx.stage,
+                                findings: findings.clone(),
+                                error: None,
+                            },
+                            None => match budget::check() {
+                                Ok(()) => run_one(det.as_ref(), &job.ctx, text, timeout).await,
+                                Err(e) => Outcome::failed(det.id(), job.ctx.stage, e.into()),
+                            },
                         };
+                        if let Some((_, rec)) = cache {
+                            match (&out.error, record) {
+                                (Some(_), _) => rec.fail(),
+                                (None, Some(s)) => rec.record(ji, s, ti, &out.findings),
+                                (None, None) => {}
+                            }
+                        }
                         out.job = ji;
                         if let Ok(mut c) = collected.lock() {
                             c.push(out);
@@ -707,6 +835,13 @@ async fn prepare_and_cheap_pass(
     let dets = detectors_of(registry, Cost::Cheap);
     let collected: Arc<Mutex<Vec<Outcome>>> = Arc::default();
     let (tx, rx) = tokio::sync::oneshot::channel::<PrepMsg>();
+    let cache = RequestCache::new(registry, base, &dets);
+    let abandoned = cache.as_ref().map(RequestCache::abandoned);
+    let give_up = || {
+        if let Some(a) = &abandoned {
+            a.store(true, std::sync::atomic::Ordering::Release);
+        }
+    };
     let task = {
         let base = base.clone();
         let segments: Vec<Segment> = segments.to_vec();
@@ -719,7 +854,7 @@ async fn prepare_and_cheap_pass(
             // Contained here so a normalizer panic is told apart from a
             // detector panic (which fails the task, see `await_pass`).
             let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                prepare(normalizer.as_ref(), &base, &segments)
+                prepare(normalizer.as_ref(), &base, &segments, cache.as_ref())
             }));
             let Ok(mut p) = prepared else {
                 let _ = tx.send(None);
@@ -732,9 +867,24 @@ async fn prepare_and_cheap_pass(
                 // falls back to the raw text.
                 return;
             }
+            let recorder = Recorder::default();
             if !dets.is_empty() {
                 scope.set_deadline(deadline(Instant::now(), timeout));
-                detect_blocking(&handle, &jobs, &dets, timeout, &collected);
+                let c = cache.as_ref().map(|c| (c, &recorder));
+                detect_blocking(&handle, &jobs, &dets, timeout, &collected, c);
+            }
+            if let Some(c) = &cache {
+                // Still inside the budget scope: an exhausted budget stores
+                // nothing.
+                let described: Vec<(Stage, Arc<[String]>, JobCache)> = jobs
+                    .iter()
+                    .map(|j| (j.ctx.stage, j.texts.clone(), j.cache.clone()))
+                    .collect();
+                recorder.store(c, &described, |slot, stage| {
+                    dets.iter()
+                        .enumerate()
+                        .any(|(di, d)| c.slot(di) == Some(slot) && d.stages().contains(&stage))
+                });
             }
         })
     };
@@ -745,7 +895,10 @@ async fn prepare_and_cheap_pass(
             let e = DetectorError::Failed("normalizer panicked".into());
             return Err((e, Vec::new()));
         }
-        Err(_) => return Err((DetectorError::Timeout, Vec::new())),
+        Err(_) => {
+            give_up();
+            return Err((DetectorError::Timeout, Vec::new()));
+        }
     };
     if let Some(e) = prepared.exhausted {
         return Err((e.into(), prepared.findings));
@@ -753,6 +906,9 @@ async fn prepare_and_cheap_pass(
     let expected = expected_results(&dets, &jobs);
     if !expected.is_empty() {
         let pass_failure = await_pass(task, timeout).await;
+        if pass_failure == Some(true) {
+            give_up();
+        }
         // Breaker announcements are for the expensive pass only.
         let _ = collect_pass(cheap, &expected, &collected, pass_failure);
     }
@@ -1073,7 +1229,7 @@ async fn run_pass(
         let handed_off = Instant::now();
         offload::run(move || {
             let _scope = budget::Scope::enter(deadline(handed_off, timeout), usize::MAX);
-            detect_blocking(&handle, &jobs, &dets, timeout, &collected);
+            detect_blocking(&handle, &jobs, &dets, timeout, &collected, None);
         })
     };
     let pass_failure = await_pass(task, timeout).await;
@@ -1313,7 +1469,7 @@ mod tests {
     fn joined_text_normalization_failure_fails_closed() {
         let a = seg(Stage::RequestPrompt, Some("user"), "first short part");
         let b = seg(Stage::RequestPrompt, Some("user"), "second short part");
-        let p = prepare(&JoinLimitNormalizer, &base(), &[a, b]);
+        let p = prepare(&JoinLimitNormalizer, &base(), &[a, b], None);
         assert!(p.segment_findings.is_empty());
         let failed: Vec<_> = p
             .findings
@@ -1833,3 +1989,6 @@ mod tests {
 
 #[cfg(test)]
 mod fresh_tests;
+
+#[cfg(test)]
+mod cache_tests;
