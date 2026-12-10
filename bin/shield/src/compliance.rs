@@ -2561,7 +2561,10 @@ mod tests {
         expect("DATA-03", &cfg(""), &f, Status::Pass);
         let raw = cfg("history: { store_raw: true, raw_encryption_key_file: /k }\n");
         expect("DATA-03", &raw, &f, Status::Pass);
-        let clear = cfg("history: { store_raw: true }\n");
+        // Not loadable from a file any more (the configuration check
+        // refuses it); the check still answers for a config built in code.
+        let mut clear = cfg("");
+        clear.history.store_raw = true;
         expect("DATA-03", &clear, &f, Status::Fail);
     }
 

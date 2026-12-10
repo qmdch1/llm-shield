@@ -360,6 +360,17 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     if cfg.history.queue_size == 0 {
         e.push("history.queue_size must be > 0".into());
     }
+    // Raw request bodies are only ever stored encrypted: without a key the
+    // history store refuses to start, so say it here (`shield --check`)
+    // instead of at the next restart.
+    if cfg.history.store_raw && cfg.history.raw_encryption_key_file.is_none() {
+        e.push(
+            "history.store_raw: true requires history.raw_encryption_key_file (32 random bytes, \
+             e.g. `openssl rand -hex 32 > /etc/shield/secrets/raw.key`, mode 0600); or set \
+             history.store_raw: false"
+                .into(),
+        );
+    }
 
     // integrity_probe
     let ip = &cfg.integrity_probe;
@@ -709,6 +720,26 @@ mod tests {
             ),
             |_| None,
         )
+    }
+
+    /// Raw bodies are stored encrypted or not at all: `store_raw` without
+    /// a key is refused when the configuration is checked, not at the next
+    /// start of the history store.
+    #[test]
+    fn store_raw_needs_an_encryption_key() {
+        let err = load("history: { store_raw: true }\n").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("history.store_raw: true requires history.raw_encryption_key_file"),
+            "{err}"
+        );
+        load("history: { store_raw: true, raw_encryption_key_file: /etc/shield/raw.key }\n")
+            .unwrap();
+        // A key without raw storage is fine (the Responses state key is
+        // derived from it too).
+        load("history: { store_raw: false, raw_encryption_key_file: /etc/shield/raw.key }\n")
+            .unwrap();
+        load("history: { store_raw: false }\n").unwrap();
     }
 
     /// 0.1.0 (and `shield init --admin 0.0.0.0:..` there) wrote non-loopback
