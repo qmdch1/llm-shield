@@ -49,6 +49,8 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: THIRD-PARTY-LICENSES.md is up to date
+        run: python3 scripts/gen-third-party-licenses.py --check
 
   # The media inspection tests need every registry model file: the OCR models (~107 MB: the
   # detector, the Korean, Chinese/Japanese and English recognisers and the eight opt-in
@@ -168,10 +170,15 @@ jobs:
         with:
           persist-credentials: false
       - run: sh -n install.sh
+      - run: sh -n scripts/build-packages.sh
+      - run: sh -n scripts/make-offline-bundle.sh
+      - run: sh -n deploy/offline/install-offline.sh
+      - run: for f in deploy/packaging/scripts/*.sh; do sh -n "$f" || exit 1; done
       - name: shellcheck (preinstalled on ubuntu runners)
         run: |
           if command -v shellcheck >/dev/null 2>&1; then
-            shellcheck -s sh install.sh
+            shellcheck -s sh install.sh scripts/build-packages.sh scripts/make-offline-bundle.sh \
+              deploy/offline/install-offline.sh deploy/packaging/scripts/*.sh
           else
             echo "shellcheck not installed on this runner; skipped"
           fi
