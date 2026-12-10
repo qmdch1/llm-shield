@@ -31,13 +31,21 @@ pub mod hangul;
 pub mod rejoin;
 pub mod split;
 
+#[cfg(test)]
+#[path = "../../benches/worst_case.rs"]
+mod bench_worst_case;
+#[cfg(test)]
+mod differential_tests;
+#[cfg(test)]
+mod reference;
+
 use std::cell::{Cell, OnceCell};
 use std::sync::OnceLock;
 
+use crate::uniclass::{self as uc, is_combining_mark, lowercase};
 use regex::Regex;
 use serde::Deserialize;
 use shield_core::{budget, Category, Finding, Method, NormalizedText, Normalizer};
-use unicode_normalization::char::is_combining_mark;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::variant;
@@ -179,7 +187,7 @@ fn is_emojiish(c: char) -> bool {
 }
 
 fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric()
+    uc::is_alphanumeric(c)
 }
 
 /// Scripts written without spaces between words that use U+200B ZERO
@@ -227,6 +235,19 @@ struct Scan {
     tag_count: usize,
 }
 
+/// Ends a run of sneaky bits: every complete byte is kept.
+fn flush_bits(bit_acc: &mut Vec<u8>, bits: &mut Vec<u8>) {
+    if bit_acc.is_empty() {
+        return;
+    }
+    if bit_acc.len() >= 8 {
+        for chunk in bit_acc.chunks(8).filter(|c| c.len() == 8) {
+            bits.push(chunk.iter().fold(0, |a, b| (a << 1) | b));
+        }
+    }
+    bit_acc.clear();
+}
+
 fn scan(raw: &str) -> Scan {
     let chars: Vec<char> = raw.chars().collect();
     let mut s = Scan {
@@ -245,6 +266,17 @@ fn scan(raw: &str) -> Scan {
     let mut bit_acc: Vec<u8> = Vec::new();
     while i < chars.len() {
         let c = chars[i];
+
+        // Printable ASCII and Hangul syllables (most of every text): none of
+        // the special cases below applies, so only their side effects on the
+        // pending sneaky bits and the combining-mark run remain.
+        if matches!(c, ' '..='~' | '\u{AC00}'..='\u{D7A3}') {
+            flush_bits(&mut bit_acc, &mut s.hidden.bits);
+            mark_run = 0;
+            s.cleaned.push(c);
+            i += 1;
+            continue;
+        }
 
         // Unicode tag block.
         if is_tag(c) {
@@ -287,15 +319,8 @@ fn scan(raw: &str) -> Scan {
             bit_acc.push(u8::from(c == '\u{2064}'));
             i += 1;
             continue;
-        } else if !bit_acc.is_empty() {
-            if bit_acc.len() >= 8 {
-                for chunk in bit_acc.chunks(8).filter(|c| c.len() == 8) {
-                    s.hidden
-                        .bits
-                        .push(chunk.iter().fold(0, |a, b| (a << 1) | b));
-                }
-            }
-            bit_acc.clear();
+        } else {
+            flush_bits(&mut bit_acc, &mut s.hidden.bits);
         }
 
         if is_bidi_override(c) {
@@ -375,7 +400,7 @@ fn scan(raw: &str) -> Scan {
                     continue;
                 }
             }
-            c if c.is_control() && !matches!(c, '\n' | '\t' | '\r') => {}
+            c if uc::is_control(c) && !matches!(c, '\n' | '\t' | '\r') => {}
             c => s.cleaned.push(c),
         }
         i += 1;
@@ -481,17 +506,38 @@ fn fold(primary: &str) -> String {
             }
             continue;
         }
-        out.extend(c.to_lowercase());
+        if uc::lowercase_is_self(c) {
+            out.push(c);
+        } else {
+            out.extend(c.to_lowercase());
+        }
     }
     // Leetspeak: digits anywhere in a token, symbols only between letters.
+    // Tokens (whitespace-separated) without any leetspeak character are
+    // kept as they are, so only the tokens around a leetspeak byte are
+    // looked at; everything else is copied in bulk.
     let mut res = String::with_capacity(out.len());
-    for (tok, is_sep) in tokens(&out) {
-        // Tokens without any leetspeak character are kept as they are
-        // (the common case; skips the per-char pass below).
-        if is_sep || !tok.bytes().any(|b| leet(b as char).is_some()) {
-            res.push_str(tok);
-            continue;
-        }
+    let mut copied = 0;
+    while let Some(k) = out.as_bytes()[copied..]
+        .iter()
+        .position(|&b| leet(b as char).is_some())
+        .map(|k| copied + k)
+    {
+        // A leetspeak byte is ASCII and not whitespace: it sits inside a
+        // non-separator token, which runs from the last whitespace before it
+        // to the first one after it.
+        let start = out[copied..k]
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| uc::is_whitespace(c))
+            .map_or(copied, |(i, c)| copied + i + c.len_utf8());
+        let end = out[k..]
+            .char_indices()
+            .find(|&(_, c)| uc::is_whitespace(c))
+            .map_or(out.len(), |(i, _)| k + i);
+        res.push_str(&out[copied..start]);
+        copied = end;
+        let tok = &out[start..end];
         if tok.is_ascii() {
             // Same rules on bytes. With two or more letters the mapped token
             // is emitted (it equals `tok` when nothing changed).
@@ -514,13 +560,13 @@ fn fold(primary: &str) -> String {
             continue;
         }
         let cs: Vec<char> = tok.chars().collect();
-        let letters = cs.iter().filter(|c| c.is_alphabetic()).count();
+        let letters = cs.iter().filter(|c| uc::is_alphabetic(**c)).count();
         let mut mapped = String::with_capacity(tok.len());
         let mut changed = 0;
         for (k, &c) in cs.iter().enumerate() {
             let between_letters = k > 0
-                && cs[k - 1].is_alphabetic()
-                && cs.get(k + 1).is_some_and(|n| n.is_alphabetic());
+                && uc::is_alphabetic(cs[k - 1])
+                && cs.get(k + 1).is_some_and(|n| uc::is_alphabetic(*n));
             let m = if c.is_ascii_digit() || between_letters {
                 leet(c)
             } else {
@@ -540,30 +586,8 @@ fn fold(primary: &str) -> String {
             res.push_str(tok);
         }
     }
+    res.push_str(&out[copied..]);
     res
-}
-
-/// Splits into (token, is_separator) on whitespace.
-fn tokens(s: &str) -> Vec<(&str, bool)> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut in_ws = None;
-    for (i, c) in s.char_indices() {
-        let ws = c.is_whitespace();
-        match in_ws {
-            None => in_ws = Some(ws),
-            Some(prev) if prev != ws => {
-                out.push((&s[start..i], prev));
-                start = i;
-                in_ws = Some(ws);
-            }
-            _ => {}
-        }
-    }
-    if start < s.len() {
-        out.push((&s[start..], in_ws.unwrap_or(false)));
-    }
-    out
 }
 
 fn split_chars_re() -> &'static Regex {
@@ -577,7 +601,7 @@ fn split_chars_re() -> &'static Regex {
 }
 
 fn skeleton(folded: &str) -> String {
-    folded.chars().filter(|c| c.is_alphanumeric()).collect()
+    folded.chars().filter(|c| uc::is_alphanumeric(*c)).collect()
 }
 
 fn truncate_bytes(mut s: String, max: usize) -> String {
@@ -616,7 +640,7 @@ fn collapse_newlines(s: &str) -> Option<String> {
         }
         if let Some(pe) = prev_end {
             let starts_word =
-                line.starts_with(|c: char| c.is_alphabetic() || c == '"' || c == '\'');
+                line.starts_with(|c: char| uc::is_alphabetic(c) || c == '"' || c == '\'');
             let boundary =
                 blank || !starts_word || matches!(pe, '.' | '!' | '?' | ':' | ';' | '。' | '|');
             out.push_str(if boundary && !matches!(pe, '.' | '!' | '?' | '。') {
@@ -637,7 +661,7 @@ fn collapse_newlines(s: &str) -> Option<String> {
 /// `prev'ious`, `Ignore:all:previous`, `시스#템`). Not letters, digits,
 /// blanks, controls or combining marks (those belong to the letter).
 fn is_word_joiner(c: char) -> bool {
-    !c.is_alphanumeric() && !c.is_whitespace() && !c.is_control() && !is_combining_mark(c)
+    uc::is_joiner_class(c)
 }
 
 /// Longest run of joiners read as one cut / one word gap (`Ig--nore`,
@@ -671,7 +695,7 @@ fn n_inside_cut_word(cs: &[char], i: usize) -> bool {
         k -= 1;
         run += 1;
     }
-    run > 0 && k > 0 && (cs[k - 1].is_alphabetic() || is_combining_mark(cs[k - 1]))
+    run > 0 && k > 0 && (uc::is_alphabetic(cs[k - 1]) || is_combining_mark(cs[k - 1]))
 }
 
 /// A negating apostrophe `cs[i..j]` (one apostrophe, or one escaped with a
@@ -697,8 +721,8 @@ fn negating_apostrophe(cs: &[char], i: usize, j: usize, cut: Cut) -> bool {
         return false;
     }
     let t_word = cs.get(j).is_some_and(|c| c.eq_ignore_ascii_case(&'t'))
-        && !cs.get(j + 1).is_some_and(|c| c.is_alphabetic());
-    let one_letter_word = i < 2 || !(cs[i - 2].is_alphabetic() || is_combining_mark(cs[i - 2]));
+        && !cs.get(j + 1).is_some_and(|c| uc::is_alphabetic(*c));
+    let one_letter_word = i < 2 || !(uc::is_alphabetic(cs[i - 2]) || is_combining_mark(cs[i - 2]));
     t_word || (cut == Cut::Blank && one_letter_word)
 }
 
@@ -708,8 +732,8 @@ fn negating_apostrophe(cs: &[char], i: usize, j: usize, cut: Cut) -> bool {
 /// `முந்#தைய` is a mark, not `Alphabetic`).
 fn joiner_run(cs: &[char], i: usize, cut: Cut) -> Option<usize> {
     if i == 0
-        || !(cs[i - 1].is_alphabetic() || is_combining_mark(cs[i - 1]))
         || !is_word_joiner(cs[i])
+        || !(uc::is_alphabetic(cs[i - 1]) || is_combining_mark(cs[i - 1]))
     {
         return None;
     }
@@ -720,7 +744,9 @@ fn joiner_run(cs: &[char], i: usize, cut: Cut) -> Option<usize> {
     if negating_apostrophe(cs, i, j, cut) {
         return None;
     }
-    cs.get(j).is_some_and(|n| n.is_alphabetic()).then_some(j)
+    cs.get(j)
+        .is_some_and(|n| uc::is_alphabetic(*n))
+        .then_some(j)
 }
 
 /// Splits `camelCase`, `PascalCase`, `snake_case`, `kebab-case`,
@@ -742,11 +768,11 @@ fn split_words(s: &str) -> Option<String> {
             i = j;
             continue;
         }
-        if c.is_uppercase() {
+        if uc::is_uppercase(c) {
             if let Some(p) = prev {
                 // aB -> a B ; ABc -> A Bc
-                let boundary =
-                    p.is_lowercase() || (p.is_uppercase() && next.is_some_and(char::is_lowercase));
+                let boundary = uc::is_lowercase(p)
+                    || (uc::is_uppercase(p) && next.is_some_and(uc::is_lowercase));
                 if boundary {
                     out.push(' ');
                     changed = true;
@@ -829,7 +855,7 @@ fn revealed(kind: &'static str, body: &str, primary: usize) -> &'static str {
 /// Detects words mixing ASCII Latin with confusable-script letters.
 fn mixed_script_words(primary: &str) -> usize {
     primary
-        .split(|c: char| !c.is_alphabetic())
+        .split(|c: char| !uc::is_alphabetic(c))
         .filter(|w| {
             let latin = w.chars().any(|c| c.is_ascii_alphabetic());
             let conf = w.chars().any(|c| {
@@ -1023,7 +1049,7 @@ impl Normalizer for ShieldNormalizer {
             }
             // ---- fold / skeleton
             let folded = fold(&primary);
-            let lower = primary.to_lowercase();
+            let lower = lowercase(&primary);
             let fold_differs = folded != lower;
             let primary_words = OnceCell::new();
             let primary_words = || *primary_words.get_or_init(|| override_phrases_any(&primary));
@@ -1058,7 +1084,7 @@ impl Normalizer for ShieldNormalizer {
                 add("fuzzy", f, &mut variants);
             }
             if let Some(k) = fuzzy::correct_ko(&primary) {
-                let k = fuzzy::correct_en(&k.to_lowercase()).unwrap_or(k);
+                let k = fuzzy::correct_en(&lowercase(&k)).unwrap_or(k);
                 add("ko", k, &mut variants);
             }
             if spent() {
@@ -1088,7 +1114,7 @@ impl Normalizer for ShieldNormalizer {
             if let Some(split) = split_words(&primary) {
                 let mut forms = vec![fold(&split)];
                 if unfolded_too {
-                    forms.push(split.to_lowercase());
+                    forms.push(lowercase(&split));
                 }
                 for w in forms {
                     let w = collapse_newlines(&w).unwrap_or(w);
@@ -1129,7 +1155,10 @@ impl Normalizer for ShieldNormalizer {
                 if vows >= 2 {
                     let (composed, _) = hangul::compose_jamo(&primary);
                     if composed != primary {
-                        let sk: String = composed.chars().filter(|c| !c.is_whitespace()).collect();
+                        let sk: String = composed
+                            .chars()
+                            .filter(|c| !uc::is_whitespace(*c))
+                            .collect();
                         add("hangul", composed, &mut variants);
                         add("hangul", sk, &mut variants);
                     }
@@ -1143,7 +1172,7 @@ impl Normalizer for ShieldNormalizer {
                         0.3,
                         format!("{score} initial-consonant-only jamo"),
                     ));
-                    let sk: String = primary.chars().filter(|c| !c.is_whitespace()).collect();
+                    let sk: String = primary.chars().filter(|c| !uc::is_whitespace(*c)).collect();
                     add("skel", sk, &mut variants);
                 }
             }
