@@ -31,6 +31,7 @@ tracing.workspace = true
 tower.workspace = true
 http-body-util.workspace = true
 tempfile = "3.10"
+uuid.workspace = true
 serde_yaml.workspace = true
 # Same version/features as shield-history (already in the tree): tests
 # simulate audit-log write failures with SQL triggers.

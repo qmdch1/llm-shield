@@ -190,6 +190,98 @@ async fn events_stats_verify_and_access_log() {
     e.handle.shutdown().await;
 }
 
+/// `GET /admin/requests`: access records with filters and paging.
+#[tokio::test]
+async fn access_records_are_listed_filtered_and_paged() {
+    use shield_core::{AccessRecord, AccessVerdict, RequestRecorder};
+    let e = env().await;
+    let base = shield_core::datetime::UtcDateTime::now();
+    for (i, (ip, user, verdict, status)) in [
+        ("10.0.0.1", Some("kim"), AccessVerdict::Allow, 200u16),
+        ("10.0.0.2", None, AccessVerdict::Block, 403),
+        ("10.0.0.1", Some("lee"), AccessVerdict::Redact, 200),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut source = src(ip);
+        source.user_id = user.map(str::to_string);
+        RequestRecorder::record(
+            &*e.sink,
+            &AccessRecord {
+                request_id: uuid::Uuid::now_v7(),
+                ts: base + shield_core::datetime::SignedDuration::seconds(i as i64),
+                source,
+                method: "POST".into(),
+                path: "/v1/chat/completions".into(),
+                model: Some("llama3".into()),
+                status,
+                verdict,
+                stream: false,
+                prompt_tokens: Some(10),
+                completion_tokens: Some(20),
+                latency_ms: 30,
+            },
+        );
+    }
+    e.sink.flush().await.unwrap();
+
+    let (st, v) = call(&e.app, Method::GET, "/admin/requests", None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let items = v["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    // Newest first; metadata only.
+    assert_eq!(items[0]["user_id"], "lee");
+    assert_eq!(items[0]["verdict"], "redact");
+    assert_eq!(items[0]["client_ip"], "10.0.0.1");
+    assert_eq!(items[0]["key_id"], "team-a");
+    assert_eq!(items[0]["model"], "llama3");
+    assert_eq!(items[0]["path"], "/v1/chat/completions");
+    assert_eq!(items[0]["status"], 200);
+    assert_eq!(items[0]["prompt_tokens"], 10);
+    assert_eq!(items[0]["completion_tokens"], 20);
+    assert_eq!(items[0]["latency_ms"], 30);
+    assert!(items[0]["request_id"].as_str().unwrap().starts_with("req_"));
+    assert!(items[0].get("ts_ms").is_none(), "internal field: {v}");
+    assert!(v["next_cursor"].is_null());
+
+    let (_, v) = call(&e.app, Method::GET, "/admin/requests?verdict=block", None).await;
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
+    assert_eq!(v["items"][0]["client_ip"], "10.0.0.2");
+    let (_, v) = call(
+        &e.app,
+        Method::GET,
+        "/admin/requests?ip=10.0.0.1&user_id=kim",
+        None,
+    )
+    .await;
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
+    let (_, v) = call(&e.app, Method::GET, "/admin/requests?status=403", None).await;
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
+
+    // Paging.
+    let (_, v) = call(&e.app, Method::GET, "/admin/requests?limit=2", None).await;
+    assert_eq!(v["items"].as_array().unwrap().len(), 2);
+    let cursor = v["next_cursor"].as_str().unwrap().to_string();
+    let (_, v) = call(
+        &e.app,
+        Method::GET,
+        &format!("/admin/requests?limit=2&cursor={cursor}"),
+        None,
+    )
+    .await;
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
+    assert_eq!(v["items"][0]["user_id"], "kim");
+    assert!(v["next_cursor"].is_null());
+
+    // Bad input is a 400, not a 500.
+    let (st, _) = call(&e.app, Method::GET, "/admin/requests?verdict=nope", None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = call(&e.app, Method::GET, "/admin/requests?cursor=nope", None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    e.handle.shutdown().await;
+}
+
 #[tokio::test]
 async fn blocks_list_and_release() {
     let e = env().await;

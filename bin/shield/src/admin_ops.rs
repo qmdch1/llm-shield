@@ -218,6 +218,74 @@ pub struct EventsArgs {
     pub conn: Conn,
 }
 
+/// What Shield did with a request (`shield requests --verdict`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Verdict {
+    /// Forwarded; nothing was found.
+    Allow,
+    /// Forwarded; something was recorded.
+    Alert,
+    /// Forwarded or answered with content masked.
+    Redact,
+    /// Refused by a security decision.
+    Block,
+    /// Refused for another reason, or the upstream failed.
+    Error,
+}
+
+impl Verdict {
+    fn as_str(self) -> &'static str {
+        match self {
+            Verdict::Allow => "allow",
+            Verdict::Alert => "alert",
+            Verdict::Redact => "redact",
+            Verdict::Block => "block",
+            Verdict::Error => "error",
+        }
+    }
+}
+
+#[derive(Debug, clap::Args)]
+#[command(
+    after_help = "The access records: one line per finished API request (who, when, from which \
+                  address, route, model, result, tokens, latency). Metadata only, never the \
+                  prompt. Kept for history.retention.request_log_days.\n\nExamples:\n  \
+                  shield requests --since 1h\n  \
+                  shield requests --user kim --verdict block --since 7d\n  \
+                  shield requests --ip 203.0.113.7 --limit 500 --json"
+)]
+pub struct RequestsArgs {
+    /// Only requests newer than this (e.g. 30m, 1h, 7d).
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+    pub since: Option<u64>,
+    /// Client IP address.
+    #[arg(long)]
+    pub ip: Option<String>,
+    /// API key id.
+    #[arg(long, value_name = "ID")]
+    pub key: Option<String>,
+    /// User id.
+    #[arg(long, value_name = "ID")]
+    pub user: Option<String>,
+    /// Model name.
+    #[arg(long)]
+    pub model: Option<String>,
+    /// What Shield did with the request.
+    #[arg(long, value_enum)]
+    pub verdict: Option<Verdict>,
+    /// HTTP status sent to the client (e.g. 403).
+    #[arg(long)]
+    pub status: Option<u16>,
+    /// Number of requests (newest first).
+    #[arg(long, value_name = "N", default_value_t = 50)]
+    pub limit: u32,
+    /// Print the admin API's JSON instead of a table.
+    #[arg(long)]
+    pub json: bool,
+    #[command(flatten)]
+    pub conn: Conn,
+}
+
 #[derive(Debug, clap::Args)]
 #[command(
     after_help = "Re-reads the configuration file of the running Shield (and the certificate, key \
@@ -586,6 +654,49 @@ pub fn events(args: EventsArgs, global_config: Option<&Path>) -> i32 {
             println!(
                 "{} event(s) shown, newest first; more match (raise --limit or narrow --since).",
                 events.len()
+            );
+        }
+        Ok(())
+    })())
+}
+
+/// `shield requests`: the access records, filtered.
+pub fn requests(args: RequestsArgs, global_config: Option<&Path>) -> i32 {
+    finish((|| {
+        let admin = Admin::connect(&args.conn, global_config)?;
+        let mut q: Vec<(&str, String)> = Vec::new();
+        if let Some(s) = args.since {
+            q.push(("from", since_rfc3339(s)?));
+        }
+        for (k, v) in [
+            ("ip", &args.ip),
+            ("key_id", &args.key),
+            ("user_id", &args.user),
+            ("model", &args.model),
+        ] {
+            if let Some(v) = v {
+                q.push((k, v.clone()));
+            }
+        }
+        if let Some(v) = args.verdict {
+            q.push(("verdict", v.as_str().to_string()));
+        }
+        if let Some(s) = args.status {
+            q.push(("status", s.to_string()));
+        }
+        let (rows, next) = admin.paged(&["admin", "requests"], q, args.limit)?;
+        if args.json {
+            return print_json(&json!({ "items": rows, "next_cursor": next }));
+        }
+        if rows.is_empty() {
+            println!("No requests.");
+            return Ok(());
+        }
+        print!("{}", requests_table(&rows));
+        if next.is_some() {
+            println!(
+                "{} request(s) shown, newest first; more match (raise --limit or narrow --since).",
+                rows.len()
             );
         }
         Ok(())
@@ -1160,6 +1271,51 @@ fn events_table(events: &[Value]) -> String {
     )
 }
 
+/// `in/out` tokens of an access record (`-` for an unknown side).
+fn tokens_cell(r: &Value) -> String {
+    let n = |k: &str| {
+        r[k].as_u64()
+            .map_or_else(|| "-".to_string(), |n| n.to_string())
+    };
+    match (r["prompt_tokens"].as_u64(), r["completion_tokens"].as_u64()) {
+        (None, None) => "-".into(),
+        _ => format!("{}/{}", n("prompt_tokens"), n("completion_tokens")),
+    }
+}
+
+fn requests_table(rows: &[Value]) -> String {
+    let cells: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| {
+            vec![
+                short_time(str_of(r, "ts")),
+                opt_cell(r, "verdict", 8),
+                opt_cell(r, "status", 4),
+                client_cell(r),
+                opt_cell(r, "model", 40),
+                opt_cell(r, "path", 40),
+                tokens_cell(r),
+                opt_cell(r, "latency_ms", 12),
+                opt_cell(r, "request_id", 40),
+            ]
+        })
+        .collect();
+    table(
+        &[
+            "TIME (UTC)",
+            "VERDICT",
+            "STATUS",
+            "CLIENT",
+            "MODEL",
+            "PATH",
+            "TOKENS IN/OUT",
+            "MS",
+            "REQUEST",
+        ],
+        &cells,
+    )
+}
+
 // ------------------------------------------------------------------ client
 
 /// The admin token; never printed (`Debug` is redacted).
@@ -1338,6 +1494,18 @@ impl Admin {
         filter: Vec<(&str, String)>,
         limit: u32,
     ) -> anyhow::Result<(Vec<Value>, Option<String>)> {
+        self.paged(&["admin", "events"], filter, limit)
+    }
+
+    /// Up to `limit` items (newest first) of a paged admin list
+    /// (`{"items": [...], "next_cursor": ...}`), with the cursor of the
+    /// rest, if any.
+    fn paged(
+        &self,
+        segments: &[&str],
+        filter: Vec<(&str, String)>,
+        limit: u32,
+    ) -> anyhow::Result<(Vec<Value>, Option<String>)> {
         let limit = limit.clamp(1, MAX_EVENTS) as usize;
         let mut out: Vec<Value> = Vec::new();
         let mut cursor: Option<String> = None;
@@ -1348,7 +1516,7 @@ impl Admin {
             if let Some(c) = &cursor {
                 q.push(("cursor", c.clone()));
             }
-            let v = self.get(&["admin", "events"], &q)?;
+            let v = self.get(segments, &q)?;
             out.extend(items(&v).iter().cloned());
             cursor = v["next_cursor"].as_str().map(str::to_string);
             if cursor.is_none() || out.len() >= limit {
@@ -2124,6 +2292,54 @@ mod tests {
         assert_eq!(
             rule_cell(&json!({"type": "principal.quarantined", "rule_id": null})),
             "[principal.quarantined]"
+        );
+    }
+
+    #[test]
+    fn requests_table_lines() {
+        let out = requests_table(&[
+            json!({"request_id": "req_01", "ts": "2026-12-08T10:00:01.500Z", "key_id": "team-a",
+                   "user_id": "kim", "client_ip": "10.0.0.7", "model": "llama3",
+                   "path": "/v1/chat/completions", "prompt_tokens": 120,
+                   "completion_tokens": 40, "latency_ms": 812, "status": 200,
+                   "verdict": "allow"}),
+            json!({"request_id": "req_02", "ts": "2026-12-08T10:00:00Z", "key_id": null,
+                   "user_id": null, "client_ip": "203.0.113.7", "model": null,
+                   "path": "/v1/chat/completions\n\x1b[31mforged", "prompt_tokens": null,
+                   "completion_tokens": null, "latency_ms": 3, "status": 403,
+                   "verdict": "block"}),
+        ]);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "{out}");
+        assert!(lines[0].starts_with("TIME (UTC)"), "{out}");
+        for want in [
+            "2026-12-08 10:00:01",
+            "allow",
+            "200",
+            "10.0.0.7 user:kim",
+            "llama3",
+            "120/40",
+            "812",
+            "req_01",
+        ] {
+            assert!(lines[1].contains(want), "missing {want:?} in {out}");
+        }
+        // No model, no tokens, no identity: dashes; client text cannot add
+        // a line or an escape sequence.
+        assert!(
+            lines[2].contains("block") && lines[2].contains("403"),
+            "{out}"
+        );
+        assert!(lines[2].contains("203.0.113.7"), "{out}");
+        for column in ["MODEL", "TOKENS IN/OUT"] {
+            let at = lines[0].find(column).unwrap();
+            assert!(lines[2][at..].starts_with("- "), "{column}: {out}");
+        }
+        assert!(!out.contains('\x1b'), "{out:?}");
+        assert_eq!(lines[0].find("VERDICT"), lines[1].find("allow"));
+        assert_eq!(
+            tokens_cell(&json!({"prompt_tokens": 5, "completion_tokens": null})),
+            "5/-"
         );
     }
 

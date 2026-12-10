@@ -36,7 +36,7 @@ use crate::preflight::{Preflight, ADMIN, EGRESS, KERNEL_DROP, SIEM};
     name = "shield",
     version,
     about = "LLM Shield security reverse proxy",
-    after_help = "Quick start:\n  shield start                      (finds the local LLM automatically; LAN clients only)\n  shield set allow 203.0.113.0/24   (allow another client network)\n  shield set alert https://hooks.example.com/shield\n  shield set input block|alert|off\n  shield set output block|mask|mask-full|alert|off\n  shield status\n\nBlocked clients (admin API):\n  shield blocks                     (active blocks)\n  shield why 203.0.113.7            (why: block state and recent events)\n  shield unblock 203.0.113.7 --note \"false positive\"\n  shield events --since 1h\n\nConfiguration changes (no restart):\n  shield reload                     (or: systemctl reload shield / kill -HUP <pid>)"
+    after_help = "Quick start:\n  shield start                      (finds the local LLM automatically; LAN clients only)\n  shield set allow 203.0.113.0/24   (allow another client network)\n  shield set alert https://hooks.example.com/shield\n  shield set input block|alert|off\n  shield set output block|mask|mask-full|alert|off\n  shield status\n\nBlocked clients (admin API):\n  shield blocks                     (active blocks)\n  shield why 203.0.113.7            (why: block state and recent events)\n  shield unblock 203.0.113.7 --note \"false positive\"\n  shield events --since 1h\n  shield requests --since 1h        (access records: who, when, from where, result)\n\nConfiguration changes (no restart):\n  shield reload                     (or: systemctl reload shield / kill -HUP <pid>)"
 )]
 struct Cli {
     /// Path to the YAML configuration file (default: $SHIELD_CONFIG,
@@ -84,6 +84,8 @@ enum Command {
     Block(admin_ops::BlockArgs),
     /// Recent security events: `--since 1h`, `--ip`, `--rule`, `--limit`.
     Events(admin_ops::EventsArgs),
+    /// Access records, one per finished API request: `--since 1h`, `--user`, `--verdict block`.
+    Requests(admin_ops::RequestsArgs),
     /// Reload the configuration of the running Shield without a restart (admin API).
     Reload(admin_ops::ReloadArgs),
     /// Liveness probe for container health checks: GET /healthz, exit 0/1.
@@ -574,6 +576,9 @@ fn main() -> anyhow::Result<()> {
         }
         Some(Command::Events(args)) => {
             std::process::exit(admin_ops::events(args, cli.config.as_deref()))
+        }
+        Some(Command::Requests(args)) => {
+            std::process::exit(admin_ops::requests(args, cli.config.as_deref()))
         }
         Some(Command::Doctor(mut args)) => {
             let flag = args.config.as_deref().or(cli.config.as_deref());

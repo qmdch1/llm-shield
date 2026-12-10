@@ -125,8 +125,8 @@ use shield_core::{
     SecurityEvent, Severity, Source, Stage,
 };
 use shield_history::{
-    BlockOp, EventFilter, HistoryError, HistorySink, LogThrottle, NewTarget, StatsGroup,
-    TargetPatch, VerifyError,
+    BlockOp, EventFilter, HistoryError, HistorySink, LogThrottle, NewTarget, RequestLogFilter,
+    StatsGroup, TargetPatch, VerifyError,
 };
 use shield_notify::{vet_target_url, Notifier, SystemLookup, UrlPolicy, VetError};
 use subtle::ConstantTimeEq;
@@ -773,6 +773,7 @@ pub(crate) fn routes() -> rbac::Routes {
         .add(M::GET, "/admin/whoami", whoami)
         .add(M::GET, "/admin/events", list_events)
         .add(M::GET, "/admin/events/{id}", get_event)
+        .add(M::GET, "/admin/requests", list_requests)
         .add(M::GET, "/admin/stats", stats)
         .add(M::GET, "/admin/stats/top-attackers", top_attackers)
         .add(M::GET, "/admin/blocks", list_blocks)
@@ -1537,6 +1538,30 @@ async fn list_events(State(st): State<AdminState>, Query(f): Query<EventFilter>)
     let page = st.history.store().list_events(&f).await?;
     Ok(Json(json!({
         "items": page.items.iter().map(|e| e.to_json()).collect::<Vec<_>>(),
+        "next_cursor": page.next_cursor,
+    })))
+}
+
+/// `GET /admin/requests`: the access records (one per finished API
+/// request: who, when, from which address, route, model, result, tokens,
+/// latency; never the prompt), newest first. Filters: `from`, `to`
+/// (RFC 3339), `ip`, `user_id`, `key_id`, `model`, `verdict` (`allow`,
+/// `alert`, `redact`, `block`, `error`), `status`; paging with `limit`
+/// and `cursor`.
+async fn list_requests(
+    State(st): State<AdminState>,
+    Query(f): Query<RequestLogFilter>,
+) -> ApiResult {
+    if let Some(v) = &f.verdict {
+        if !["allow", "alert", "redact", "block", "error"].contains(&v.as_str()) {
+            return Err(ApiError::BadRequest(
+                "verdict must be one of allow, alert, redact, block, error".into(),
+            ));
+        }
+    }
+    let page = st.history.store().list_request_log(&f).await?;
+    Ok(Json(json!({
+        "items": page.items,
         "next_cursor": page.next_cursor,
     })))
 }

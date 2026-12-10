@@ -25,6 +25,7 @@ pub const PERMISSIONS: &[(&str, &str, AdminRole)] = &[
     ("GET", "/admin/whoami", AdminRole::Auditor),
     ("GET", "/admin/events", AdminRole::Auditor),
     ("GET", "/admin/events/{id}", AdminRole::Auditor),
+    ("GET", "/admin/requests", AdminRole::Auditor),
     ("GET", "/admin/stats", AdminRole::Auditor),
     ("GET", "/admin/stats/top-attackers", AdminRole::Auditor),
     ("GET", "/admin/blocks", AdminRole::Auditor),
