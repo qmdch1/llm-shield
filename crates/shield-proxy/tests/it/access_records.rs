@@ -241,6 +241,95 @@ async fn the_liveness_path_is_not_recorded() {
     assert_eq!(records[0].path, "/v1/chat/completions");
 }
 
+/// `inbound.dlp` of the DLP tests below.
+const DLP: &str =
+    "  dlp:\n    enabled: true\n    pii: { phone: redact, rrn: alert }\n    secrets: null\n";
+
+/// A shield with request-side DLP ([`DLP`]) and the recorder.
+async fn shield_with_dlp(rec: &Arc<Rec>, tweak: fn(String) -> String) -> Shield {
+    let r = rec.clone();
+    start(
+        move |y| tweak(y + DLP),
+        move |reg| {
+            let yaml = base_yaml("127.0.0.1:1".parse().unwrap()) + DLP;
+            let cfg = shield_config::Config::from_yaml_str_with(&yaml, |_| None).unwrap();
+            shield_dlp::register_prompt(reg, &cfg.inbound.dlp)
+                .unwrap()
+                .with_recorder(r)
+        },
+    )
+    .await
+}
+
+/// Request-side DLP: a request that was forwarded with values masked is a
+/// `redact`, also when the value came with an earlier turn (masked again,
+/// no event of its own); a match that is only recorded is an `alert`.
+#[tokio::test]
+async fn a_request_forwarded_masked_is_a_redact() {
+    let rec = Arc::new(Rec::default());
+    let s = shield_with_dlp(&rec, |y| y).await;
+
+    // A new value: masked, one event.
+    let resp = s.chat(chat_body("call 010-1234-5678", false)).await;
+    assert_eq!(resp.status(), 200);
+    let _ = resp.bytes().await;
+    assert_eq!(
+        s.mock.last().2["messages"][0]["content"],
+        "call ***-****-5678"
+    );
+    // The same value in an earlier turn, nothing new: masked again.
+    let resp = s
+        .chat(json!({"model":"m","messages":[
+            {"role":"user","content":"call 010-1234-5678"},
+            {"role":"assistant","content":"ok"},
+            {"role":"user","content":"thanks"}
+        ]}))
+        .await;
+    assert_eq!(resp.status(), 200);
+    let _ = resp.bytes().await;
+    assert_eq!(
+        s.mock.last().2["messages"][0]["content"],
+        "call ***-****-5678"
+    );
+    // Recorded only: forwarded as sent.
+    let resp = s.chat(chat_body("id 900101-1234568", false)).await;
+    assert_eq!(resp.status(), 200);
+    let _ = resp.bytes().await;
+    assert_eq!(
+        s.mock.last().2["messages"][0]["content"],
+        "id 900101-1234568"
+    );
+
+    let records = rec.wait(3).await;
+    let verdicts: Vec<AccessVerdict> = records.iter().map(|r| r.verdict).collect();
+    assert_eq!(
+        verdicts,
+        [
+            AccessVerdict::Redact,
+            AccessVerdict::Redact,
+            AccessVerdict::Alert
+        ],
+        "{records:?}"
+    );
+}
+
+/// Shadow mode masks nothing, so nothing is a `redact`: the request is
+/// forwarded as sent and recorded as an `alert`.
+#[tokio::test]
+async fn shadow_mode_never_records_a_redact() {
+    let rec = Arc::new(Rec::default());
+    let s = shield_with_dlp(&rec, |y| y.replace("mode: enforce", "mode: shadow")).await;
+    let resp = s.chat(chat_body("call 010-1234-5678", false)).await;
+    assert_eq!(resp.status(), 200);
+    let _ = resp.bytes().await;
+    assert_eq!(
+        s.mock.last().2["messages"][0]["content"],
+        "call 010-1234-5678"
+    );
+    let records = rec.wait(1).await;
+    assert_eq!(records[0].verdict, AccessVerdict::Alert, "{records:?}");
+}
+
 /// A request whose client goes away mid-stream still gets its record.
 #[tokio::test]
 async fn an_abandoned_stream_is_recorded() {

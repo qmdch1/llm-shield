@@ -186,6 +186,7 @@ async fn alert_forwards_and_records_masked_evidence() {
     assert_eq!(evs.len(), 1);
     assert_eq!(evs[0].findings[0].rule_id, "dlp.pii.phone_mobile");
     assert!(evs[0].findings[0].evidence.contains("***"));
+    assert_eq!(evs[0].action, shield_core::Action::AllowWithAlert);
     assert_no_raw(&evs, &[PHONE]);
 }
 
@@ -217,6 +218,13 @@ async fn redact_chat_completions_strings_and_parts() {
     assert_eq!(evs.len(), 1);
     assert_eq!(evs[0].findings.len(), 1, "{:?}", evs[0].findings);
     assert!(evs[0].findings[0].evidence.contains("message 3"));
+    // The event says what was done: the value was masked, not only seen.
+    assert!(
+        matches!(evs[0].action, shield_core::Action::Redact(_)),
+        "{:?}",
+        evs[0].action
+    );
+    assert!(!evs[0].shadow);
     assert_no_raw(&evs, &[RRN, PHONE]);
 
     // Streaming request: the forwarded body is masked as well.

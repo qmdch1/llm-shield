@@ -2207,6 +2207,13 @@ async fn prompt_dlp(
             } else if openai {
                 prepared.modified = true;
             }
+            // What is forwarded is not what the client sent: the access
+            // record says so, also when this request brought nothing new
+            // (values of earlier turns are masked again every time and,
+            // under `scope: new`, not reported again).
+            if let Some(trace) = state.inner.access.get(&cx.request_id) {
+                trace.note(shield_core::AccessVerdict::Redact);
+            }
         }
         dlp::redact_segments(&scanned, &mut prepared.segments, opaque);
     }
@@ -2222,12 +2229,15 @@ async fn prompt_dlp(
         if more > 0 {
             reason.push_str(&format!(" (+{more} more findings)"));
         }
+        // `redact` when values were masked (in shadow mode: would have
+        // been), `alert` when the request was only recorded.
+        let action = if verdict.redacted > 0 {
+            Action::Redact(Vec::new())
+        } else {
+            Action::AllowWithAlert
+        };
         let ev = cx
-            .event(
-                EventKind::InboundAlert,
-                Stage::RequestPrompt,
-                Action::AllowWithAlert,
-            )
+            .event(EventKind::InboundAlert, Stage::RequestPrompt, action)
             .with_severity(Severity::Low)
             .with_model(prepared.model.clone())
             .with_findings(findings)

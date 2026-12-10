@@ -168,7 +168,10 @@ impl Trace {
         );
     }
 
-    fn note(&self, verdict: AccessVerdict) {
+    /// A decision about the request (the strongest one stays). Normally
+    /// taken from the request's security events ([`VerdictSink`]); called
+    /// directly for a decision that has no event of its own.
+    pub(crate) fn note(&self, verdict: AccessVerdict) {
         let mut f = self.facts();
         if f.verdict.is_none_or(|v| rank(verdict) > rank(v)) {
             f.verdict = Some(verdict);
