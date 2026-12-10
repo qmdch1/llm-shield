@@ -33,6 +33,7 @@ X-Shield-User-Signature: t=<unix seconds>,v1=<hex(HMAC_SHA256(secret, "<t>.<key_
 - `t` must be within 300 seconds of Shield's clock.
 - `<key_id>` is the `id` of the API key the request authenticates with (`-` for a request without a key), so a signature cannot be replayed with another key.
 - The user id must be 1-128 characters without `:`, `|`, control characters or surrounding spaces.
+- With `auth.signed_user_secret` set, do not use an API key id that contains `.` or equals `-`: the signed string becomes ambiguous (key `a.b` with user `c` signs the same string as key `a` with user `b.c`). Shield warns about such ids; rename the keys.
 - The old format `hex(HMAC_SHA256(secret, user))` (no timestamp, not key-bound, replayable) is accepted only with `auth.legacy_user_signature: true` (default `false`); use it only while migrating app servers.
 
 Example (Python app server):
@@ -46,18 +47,23 @@ def shield_user_headers(secret: bytes, key_id: str, user: str) -> dict:
     return {"X-Shield-User": user, "X-Shield-User-Signature": f"t={t},v1={mac}"}
 ```
 
+### Long verified identities
+
+Identities from a JWT claim or an mTLS certificate are escaped (`%`, `:`, `|` and control characters are percent-encoded). An escaped identity longer than 128 characters becomes its first 110 characters, `%~` and 16 hex digits of the SHA-256 of the whole escaped identity. Events and `shield why user:...` show that form, and a `never_block_users` entry for such a user must use it. Blocks and quota counters recorded under the earlier form (cut at 128 characters) do not carry over.
+
 ### Trusted proxies and IP blocks
 
-- `X-Forwarded-For` is walked from the right: hops in `trusted_proxies` are skipped and the first untrusted address is the client. At most 64 hops / 8 KiB are examined; if no untrusted address is found within that bound, the last trusted hop is used (never an entry the client wrote). `0.0.0.0/0` and `::/0` are rejected in `trusted_proxies`.
+- `X-Forwarded-For` is walked from the right: hops in `trusted_proxies` are skipped and the first untrusted address is the client. Entries are read one by one; an entry that is not visible ASCII stops the walk at that entry, and the hops to its right still count. At most 64 hops / 8 KiB are examined; if no untrusted address is found within that bound, the last trusted hop is used (never an entry the client wrote). `0.0.0.0/0` and `::/0` are rejected in `trusted_proxies`.
 - The IP block list is checked before authentication for **every** request. A request on a blocked IP gets through only with a **valid** credential (API key or JWT), which is then checked against its own key / user block. Any invalid credential (bogus key, `Authorization: Basic ...`) on a blocked IP is refused with 403.
 - Rejections of unauthenticated traffic (404, admin-endpoint probes, 401, 429, IP deny) are rate limited per IP before any event is emitted, and summarized: at most one event per IP and rule per 60 seconds, with the number of suppressed repeats in the finding evidence.
 
 ## What Counts as a Strike
 
-Only evidence of an attack by the requester counts toward a block. These never do: detector failures (timeouts, guard outages, `detect_budget_exhausted`), blocks by the risk engine (`risk.cumulative`, `risk.oracle`), request-shape and parameter-policy rejections (unknown or server-owned fields, size limits), rate limits, authentication failures (brute force is counted separately, see `auth_failure_threshold`), and anything found in tool results, retrieved documents, model responses or egress traffic. Canary leaks, PII and secret findings are also not strikes. Add your own with `no_strike_rules` (rule ids or categories).
+Only evidence of an attack by the requester counts toward a block. These never do: detector failures (timeouts, guard outages, `detect_budget_exhausted`, `normalizer/normalization_incomplete`), blocks by the risk engine (`risk.cumulative`, `risk.oracle`), request-shape and parameter-policy rejections (unknown or server-owned fields, size limits), rate limits, authentication failures (brute force is counted separately, see `auth_failure_threshold`), and anything found in tool results, retrieved documents, model responses or egress traffic. Canary leaks, PII and secret findings are also not strikes. Add your own with `no_strike_rules` (rule ids or categories).
 
 - `strike_dedup_window` (default `60s`): the same rule and stage by one principal within the window counts once, so an agent retrying a rejected request does not collect several strikes.
 - `strike_threshold` (default 3) strikes within `window` trigger the first block.
+- At most max(`strike_threshold`, `ip_strike_threshold`) + 1 strike timestamps (at least 64) are kept per principal, and a block's `strike_count` is capped at that value.
 - **Shared addresses.** An IP-only principal (an unauthenticated client, or `identity_priority` resolving to the IP) may be a NAT or a chat front-end used by many people. `shared_ip_policy`: `threshold` (default) needs `ip_strike_threshold` (default 10) strikes, and an instant trigger from request content counts as one strike (only transport-level triggers, e.g. probes, block at once); `alert_only` blocks IP-only principals only on transport-level triggers; `block` applies the same rules as keys and users (the 0.1.0 behaviour).
 - An address taken from `X-Forwarded-For` (via `trusted_proxies`) never escalates beyond level 1.
 - `never_block_keys` (API key ids) and `never_block_users` (signed user ids) work like `never_block_ip`: violations are logged and alerted, never blocked.

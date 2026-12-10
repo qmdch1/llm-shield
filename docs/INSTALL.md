@@ -51,7 +51,9 @@ systemctl daemon-reload && systemctl enable --now shield
 
 Run directly: `shield start` (uses the config created on first run).
 
-`shield init --systemd` refuses a binary, config or data path under `/home`, `/root`, `/run/user`, `/tmp` or `/var/tmp`: the shipped unit hides those directories from the service (`ProtectHome=yes`, `PrivateTmp=yes`), so the service would fail to start. Install the binary under `/usr/local/bin` and keep the config in `/etc/shield`.
+`shield init --systemd` refuses a binary, config or data path under `/home`, `/root`, `/run/user`, `/tmp` or `/var/tmp`: the shipped unit hides those directories from the service (`ProtectHome=yes`, `PrivateTmp=yes`), so the service would fail to start. Install the binary under `/usr/local/bin` and keep the config in `/etc/shield`. It also refuses paths with characters other than letters, digits and `/ . _ - + @ : , = ~` (the paths are written into the unit as they are).
+
+`shield init --print` is a dry run that writes nothing. The generated client API key and admin token are printed (on stderr) only when stderr is a terminal; otherwise a note says so.
 
 ### Stopping, signals and degraded mode
 
@@ -70,6 +72,8 @@ SHIELD_API_KEY=sk-shield-... shield doctor --config ./shield.yaml --self-test
 ```
 
 `shield --check` runs the same pre-flight as startup, so it tells you what a restart would do. Exit code 0 means the proxy would start. Optional components that would be disabled (see "Degraded mode") are printed as `error: <component> will not be started: ...` lines and the final line says so, but they do not make the check fail, so `ExecStartPre=shield --check` never blocks a start that would work; read its output. A non-zero exit means Shield would refuse to start (configuration errors, an unreadable API certificate, a world-writable config file, ...).
+
+`shield doctor` checks the upstream TLS certificate the same way the proxy does and does not follow redirects: an `https://` upstream with an untrusted certificate is `upstream: fail` "TLS certificate not trusted" (`upstream.api_key` is not sent).
 
 `--self-test` verifies that a normal request returns 2xx, a prompt injection request returns 403, and a request without a key returns 401. On failure the exit code is non-zero. `--json` gives machine-readable output, and `--model NAME` selects the model.
 
@@ -116,7 +120,7 @@ Restart required for everything else, notably `listen.*`, the TLS settings other
 - **Auto-block.** Active blocks keep their level, expiry and scope. `strike_threshold`, `ip_strike_threshold` and `auth_failure_threshold` are compared at the principal's next strike or authentication failure, together with what is already recorded in the window: with 2 strikes and the threshold lowered from 3 to 2, nobody is blocked at reload time; the next strike makes 3 and blocks. A raised threshold keeps the strikes and needs more of them. A new `escalation` ladder applies to the next block, at the level the kept escalation history gives. A shorter `auto_block.window` takes effect only after the old window has run out (no strike expires early); a longer one applies at once.
 - **Cumulative risk.** Scores, trips and fingerprints are kept. A lowered `block_threshold` trips at the principal's next counted alert, not at reload time, and a tripped principal is released when its score decays below half the threshold in force. A shorter `inbound.risk.window` decays scores faster from then on. `oracle: false` keeps the stored fingerprints until they expire. A tracker that was off at startup and is turned on by a reload keeps its state in memory only until a restart (the reload reports a warning).
 - **Notifications.** The outbox, digest windows, token buckets and circuit breakers survive. A lowered `rate_burst` caps the tokens a bucket holds; a raised one does not refill it. A new `max_pending_per_target` applies at the next delivery pass.
-- **Admin API.** The request that runs `shield reload` finishes even if it removes its own token; from the next request on the removed token gets 401. A token from `SHIELD_ADMIN_TOKEN` is kept across reloads. An empty `admin.tokens` gives the warning that the admin API refuses every request from now on (SIGHUP still reloads).
+- **Admin API.** The request that runs `shield reload` finishes even if it removes its own token; from the next request on the removed token gets 401. A token from `SHIELD_ADMIN_TOKEN` is kept across reloads. That token is trimmed and must be at least 16 characters: a shorter one is not accepted by the admin API, and `shield --check` and the startup log say so. An empty `admin.tokens` gives the warning that the admin API refuses every request from now on (SIGHUP still reloads).
 
 #### Rotating the admin token
 
@@ -234,7 +238,9 @@ docker compose -f deploy/docker/compose.ollama.yml exec shield shield why 203.0.
 docker compose -f deploy/docker/compose.ollama.yml exec shield shield unblock 203.0.113.7 --note "false positive"
 ```
 
-See the README section "Unblocking a client" and [06](06-auto-block.md).
+See the README section "Unblocking a client" and [06](06-auto-block.md). A token set in `SHIELD_ADMIN_TOKEN` must be at least 16 characters.
+
+The admin listener closes a connection with no request in flight after twice `inbound.http.header_read_timeout_s` (at least 2 s; 20 s with the default 10 s) and closes every connection gracefully after 10 minutes. Without TLS it speaks HTTP/1.1 only (no h2c); over TLS it also sends HTTP/2 keep-alive pings. The `shield` admin commands and curl need no change.
 
 ## 3. Building from Source
 
@@ -336,8 +342,9 @@ Most changes loosen over-strict defaults that blocked normal coding-agent and ch
 | A world-writable config file (`chmod o+w`) is refused at startup (unless the file is on a read-only mount); a config owned by another non-root user only warns | `chmod 600 shield.yaml` |
 | A non-loopback `listen.admin` without `admin.allow_non_loopback: true` no longer starts the admin listener (ERROR + `system.degraded`; the proxy runs) | Keep the admin API on loopback and use SSH, or set `allow_non_loopback` together with `admin.tls` (a container needs the port published on the host's loopback only) |
 | Optional components (admin and egress listeners, integrity `prompts_file`, `kernel_drop`, notify targets, history, canary file) disable themselves on errors instead of stopping Shield | Watch the log and `system.degraded` events; `shield --check` lists them as `error:` lines |
+| A `SHIELD_ADMIN_TOKEN` shorter than 16 characters is not accepted by the admin API | Use a long random token (as `shield init` writes to `secrets/admin-token`) |
 | New `listen.shutdown_grace_s` (25): state is saved first, listeners drain concurrently, a second signal exits at once; SIGHUP reloads the configuration (see "Reloading the configuration") | Keep it below `TimeoutStopSec` / `stop_grace_period` (45 s in the shipped files) |
-| `shield health` supports required mTLS (`--client-cert`, `--client-key`); over the per-IP connection cap a client gets 429 + `Retry-After` instead of a reset; `shield init --systemd` refuses paths under `/home`, `/root`, `/tmp` | |
+| `shield health` supports required mTLS (`--client-cert`, `--client-key`); over the per-IP connection cap a client gets 429 + `Retry-After` instead of a reset; `shield init --systemd` refuses paths under `/home`, `/root`, `/tmp` (and paths with characters other than letters, digits and `/ . _ - + @ : , = ~`) | |
 | History never blocks startup (falls back to memory); key files readable by group/world are accepted with a warning; disk watermarks `min_free_disk_mb` (1024) / `min_free_disk_pct` (2) pause non-critical inserts | Size the volume accordingly; `max_db_mb` is off by default |
 | Notify: per-target rate limit (`rate_per_minute` 60, `rate_burst` 30, overflow becomes digests), `max_pending_per_target` 10000, `allowed_nets` for internal receivers; `system.checkpoint` events go only to targets that list that type in `types` | Add `types: ["system.checkpoint"]` to a target that must receive checkpoints; set `allowed_nets` for an on-prem receiver |
 | Audit verification is incremental; the full walk is `/admin/audit/verify` (single-flight, 429 when repeated); failed admin logins are throttled (10 a minute, 429); state-changing admin requests get 503 when the audit row cannot be written | |

@@ -61,4 +61,4 @@
 - The Responses API history that Shield keeps for cross-turn inspection is bounded: an instruction in the middle of a long chain falls out of the window.
 - Prompt injection detection is **probabilistic**, so 100% blocking is impossible. The design is therefore a layered defense that overlaps with deterministic controls such as canary, egress blocking, and tool-call restrictions.
 - The effectiveness of egress blocking depends on the host firewall configuration.
-- The hold-back buffer size for streaming DLP is a trade-off between latency and detection rate.
+- The hold-back buffer size for streaming DLP is a trade-off between latency and detection rate. Constructs that may still be growing are held longer than `holdback_chars`: markdown constructs up to about 3.6 KB, an open reference definition up to about 6.3 KB.
