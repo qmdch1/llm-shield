@@ -2,7 +2,24 @@
 //!
 //! Kinds: `rrn` (resident / foreigner registration number), `phone`, `card`,
 //! `account`, `brn` (business registration number), `passport`,
-//! `driver_license`, `email`.
+//! `driver_license`, `email`, `address`, `name`.
+//!
+//! `address` (Korean postal addresses) and `name` (personal names next to a
+//! label such as `성명:`) have no checksum and no fixed format, so a match is
+//! a good guess: like phone numbers they are only reported, not rewritten,
+//! inside code under `redact_in_code: high_confidence`.
+//!
+//! * `address`: [시/도] + 시/군/구 from a built-in list + [읍/면] + road name
+//!   and building number, or 동/리 and lot number, + [동 / 호 / 층 detail].
+//!   Masks: `partial` keeps 시/도 and 시/군/구 (`서울특별시 강남구 ***`), `full`
+//!   is `***`. Addresses written in English, without a district name or
+//!   without a number are not found.
+//! * `name`: only behind a label (성명, 이름, 담당자, 고객명, ... then `:`,
+//!   `=` or spaces), 2 to 4 syllables starting with a common Korean family
+//!   name. Masks: `partial` keeps the first and last syllable (`홍*동`, `홍*`,
+//!   `남**수`), `full` is `***`. Names without a label (free text) are not
+//!   found, on purpose: a bare word of three syllables cannot be told from an
+//!   ordinary word.
 //!
 //! Besides the strict ASCII regexes, a tolerant "digit view" finds numbers
 //! written with fullwidth / other-script digits and with arbitrary separators
@@ -32,6 +49,8 @@ pub const RULE_BRN: &str = "dlp.pii.brn";
 pub const RULE_PASSPORT: &str = "dlp.pii.passport";
 pub const RULE_DRIVER_LICENSE: &str = "dlp.pii.driver_license";
 pub const RULE_EMAIL: &str = "dlp.pii.email";
+pub const RULE_ADDRESS: &str = "dlp.pii.address";
+pub const RULE_NAME: &str = "dlp.pii.name";
 pub const RULE_BULK: &str = "dlp.pii.bulk_exposure";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -44,11 +63,15 @@ pub enum Kind {
     Passport,
     DriverLicense,
     Email,
+    /// Korean postal address (see the module documentation for the limits).
+    Address,
+    /// Personal name next to a label; names in free text are not found.
+    Name,
 }
 
 impl Kind {
     /// Every supported PII kind.
-    pub const ALL: [Kind; 8] = [
+    pub const ALL: [Kind; 10] = [
         Kind::Rrn,
         Kind::Phone,
         Kind::Card,
@@ -57,6 +80,8 @@ impl Kind {
         Kind::Passport,
         Kind::DriverLicense,
         Kind::Email,
+        Kind::Address,
+        Kind::Name,
     ];
 
     pub fn from_key(k: &str) -> Option<Kind> {
@@ -69,6 +94,8 @@ impl Kind {
             "passport" => Kind::Passport,
             "driver_license" | "license" => Kind::DriverLicense,
             "email" => Kind::Email,
+            "address" => Kind::Address,
+            "name" => Kind::Name,
             _ => return None,
         })
     }
@@ -83,6 +110,8 @@ impl Kind {
             Kind::Passport => "passport",
             Kind::DriverLicense => "driver_license",
             Kind::Email => "email",
+            Kind::Address => "address",
+            Kind::Name => "name",
         }
     }
 }
@@ -189,7 +218,8 @@ impl Cand {
     /// test numbers never get here). Phone numbers, account-like runs,
     /// e-mail addresses, passport / driver licence numbers (no checksum)
     /// and business registration numbers (public, not personal) are
-    /// usually fixtures in code: reported only.
+    /// usually fixtures in code: reported only. So are addresses and names
+    /// (no checksum).
     pub fn high_confidence(&self) -> bool {
         !self.low
             && self.method == Method::Deterministic
@@ -1019,6 +1049,12 @@ fn find_strict(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Vec<Cand> {
             &mut out,
         );
     }
+    if kinds.contains(&Kind::Address) {
+        crate::address::find(buf, from, &mut out);
+    }
+    if kinds.contains(&Kind::Name) {
+        crate::names::find(buf, from, &mut out);
+    }
     out
 }
 
@@ -1026,15 +1062,19 @@ fn find_strict(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Vec<Cand> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PiiMask {
     /// Keep the non-identifying part (RRN birth date + gender digit, last
-    /// four card / phone digits, first letter of an e-mail ...). Default.
+    /// four card / phone digits, first letter of an e-mail, the district of
+    /// an address, the first and last syllable of a name ...). Default.
     #[default]
     Partial,
-    /// Mask every digit (and the whole e-mail local part).
+    /// Mask every digit (and the whole e-mail local part, address or name).
     Full,
 }
 
 /// Applies [`PiiMask::Full`] to a partially masked value.
 pub(crate) fn mask_fully(kind: Kind, masked: &str) -> String {
+    if matches!(kind, Kind::Address | Kind::Name) {
+        return "***".into();
+    }
     if kind == Kind::Email {
         return match masked.split_once('@') {
             Some((_, domain)) => format!("***@{domain}"),
@@ -1085,7 +1125,9 @@ impl PiiScanner {
 
 impl Scanner for PiiScanner {
     fn holdback(&self) -> usize {
-        // longest tolerant candidate: 19 digits with up to 3 separators each
+        // longest tolerant candidate: 19 digits with up to 3 separators each;
+        // it also covers an address (at most `address::MAX_CHARS` = 80) or a
+        // labelled name together with the text behind it that decides it
         96
     }
 
