@@ -56,7 +56,10 @@
 //! 11. forward upstream (cache salt, decoy tool, response inspection)
 //!
 //! Every response gets `Cache-Control: no-store` (`no-store, no-cache` for
-//! event streams) and `Vary` (D105).
+//! event streams) and `Vary` (D105); on a TLS connection with
+//! `tls.hsts_max_age_s > 0` also `Strict-Transport-Security` (never on
+//! plain HTTP: browsers ignore it there, and it must not suggest that the
+//! plaintext listener is protected).
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -350,6 +353,7 @@ pub async fn handle(State(state): State<AppState>, req: Request) -> Response {
     let cors = guard.cors_origin(req.headers());
     // Ollama's native routes answer errors in Ollama's shape.
     let native_errors = crate::ollama::native_error_format(state.config(), req.uri().path());
+    let hsts = hsts_value(state.config(), req.extensions().get::<ConnInfo>());
     // An app origin (desktop client) accepted after authentication.
     let mut cors_app = None;
     let mut resp = match handle_inner(&state, request_id, &guard, req, &mut cors_app).await {
@@ -386,7 +390,20 @@ pub async fn handle(State(state): State<AppState>, req: Request) -> Response {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    if let Some(v) = hsts {
+        h.insert(header::STRICT_TRANSPORT_SECURITY, v);
+    }
     resp
+}
+
+/// `Strict-Transport-Security` for a request on `conn`: only when the
+/// connection is TLS and `tls.hsts_max_age_s > 0`.
+fn hsts_value(cfg: &shield_config::Config, conn: Option<&ConnInfo>) -> Option<HeaderValue> {
+    let max_age = cfg.tls.as_ref()?.hsts_max_age_s;
+    if max_age == 0 || !conn.is_some_and(|c| c.tls) {
+        return None;
+    }
+    HeaderValue::from_str(&format!("max-age={max_age}")).ok()
 }
 
 /// The TCP peer, canonical (an IPv4-mapped peer of a dual-stack listener

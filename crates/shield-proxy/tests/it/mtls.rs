@@ -255,3 +255,88 @@ fn client_cert_identities_order() {
     assert_eq!(c.allowed_identity(&["the-cn".into()]), Some("the-cn"));
     assert_eq!(c.allowed_identity(&["nobody".into()]), None);
 }
+
+/// `tls.hsts_max_age_s`: `Strict-Transport-Security` on every response of
+/// a TLS API listener (success, refusals, liveness), never when 0.
+#[tokio::test]
+async fn hsts_header_on_tls_listener_only_when_configured() {
+    let pki = pki();
+    let (url, _) = start_tls(
+        &pki,
+        "  client_auth: optional\n  hsts_max_age_s: 31536000\n",
+    )
+    .await;
+    let c = client(&pki, None);
+    let ok = c
+        .post(format!("{url}/v1/chat/completions"))
+        .bearer_auth(CLIENT_KEY)
+        .json(&chat_body("hi", false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 200);
+    assert_eq!(
+        ok.headers()["strict-transport-security"],
+        "max-age=31536000"
+    );
+    // Refusals and the liveness endpoint carry it too.
+    for r in [
+        c.post(format!("{url}/v1/chat/completions"))
+            .json(&chat_body("hi", false))
+            .send()
+            .await
+            .unwrap(),
+        c.get(format!("{url}/nope")).send().await.unwrap(),
+        c.get(format!("{url}/healthz")).send().await.unwrap(),
+    ] {
+        assert_eq!(
+            r.headers()["strict-transport-security"],
+            "max-age=31536000",
+            "{}",
+            r.status()
+        );
+    }
+
+    // 0 (the default): no header.
+    let (url, _) = start_tls(&pki, "  client_auth: optional\n").await;
+    let r = c.get(format!("{url}/healthz")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(r.headers().get("strict-transport-security").is_none());
+    cleanup(&pki.dir);
+}
+
+/// The same configuration served without TLS (plain listener): never HSTS.
+#[tokio::test]
+async fn hsts_header_never_on_plaintext_listener() {
+    let pki = pki();
+    let (up, _mock) = start_mock().await;
+    let d = pki.dir.display();
+    let yaml = format!(
+        "{}tls:\n  cert: \"{d}/server.pem\"\n  key: \"{d}/server.key\"\n  hsts_max_age_s: 600\n",
+        base_yaml(up)
+    );
+    let config = Arc::new(Config::from_yaml_str_with(&yaml, |_| None).expect("config"));
+    let state = shield_proxy::AppState::new(config, Registry::new()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        shield_proxy::serve(listener, state, None, std::future::pending())
+            .await
+            .unwrap();
+    });
+    let c = shield_proxy::tls::http_client_builder()
+        .no_proxy()
+        .build()
+        .unwrap();
+    let r = c
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .bearer_auth(CLIENT_KEY)
+        .json(&chat_body("hi", false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(r.headers().get("strict-transport-security").is_none());
+    assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+    cleanup(&pki.dir);
+}
