@@ -150,7 +150,7 @@ inbound:
   inspect_cache_mb: 64           # remembers the inspection result of message text already inspected (clients re-send the whole conversation every turn; only new text then costs detection time). Kept per client identity, dropped on reload; 0 = off
   dlp:                           # request-side DLP: personal data, credentials and keywords in prompts, tool results and attached documents, before they reach the model. Not attack detection: never a block-list strike, and a blocked request names the kind that was found (403 sensitive_data_blocked)
     enabled: false               # off by default: it changes what users may send
-    pii: { rrn: block, card: block }   # per kind: block | redact (forward with the value masked) | alert. Kinds: rrn, phone, card, account, brn, passport, driver_license, email. Kinds not listed are not checked
+    pii: { rrn: block, card: block }   # per kind: block | redact (forward with the value masked) | alert. Kinds: rrn, phone, card, account, brn, passport, driver_license, email, address (Korean postal addresses), name (Korean names next to a label such as 성명 / 이름 / 담당자). Kinds not listed are not checked
     pii_mask: partial            # partial | full (mask every digit)
     secrets: alert               # provider-format credentials and literal passwords in the request: alert | block | redact | null (off)
     keywords: []                 # operator keyword lists, e.g. [{ id: classification, terms: ["대외비", "Confidential"], action: block }] (case-insensitive; action: alert | block | redact)
@@ -260,6 +260,7 @@ admin:
   #     role: operator           # admin (default: everything) | operator (read + block / unblock / reload / retry / test) | auditor (read-only)
   #     expires_at: "2027-06-30T00:00:00Z"   # the token stops working then (default: never)
   #     allowed_ips: ["10.0.9.0/24"]         # networks this token may be used from, on top of admin.allowed_ips
+  #     totp_secret_file: /etc/shield/secrets/kim.ops.totp   # second factor: the token also needs a one-time code (X-Shield-OTP, `--otp`). Create the secret with `shield totp new --id kim.ops --out <file>`
   allowed_ips: []                # networks (CIDR) admin requests may come from, by TCP peer; empty = any address that can reach the listener
   allow_non_loopback: false      # D83: a non-loopback listen.admin is not started unless true (ERROR + system.degraded; the proxy keeps running). Use with admin.tls
   # tls:                         # D83: same fields as the top-level tls section; client_ca + client_auth: required = mTLS
@@ -272,6 +273,19 @@ admin:
   allowed_hosts: []              # D106: extra Host names (exact or *.suffix) the admin API accepts
   max_connections: 64            # D83: admin connections in total; over a cap the connection is closed before the TLS handshake
   max_connections_per_ip: 16     # D83: per client IP (IPv6 counted per /64)
+  mfa:
+    session_minutes: 15          # a verified one-time code stays good this long for the same token from the same client address (1..=1440)
+  # jwt:                         # single sign-on: the admin API also accepts JWTs issued by your identity provider (the administrator signs in there, second factor included)
+  #   issuer: https://sso.corp.local/realms/corp
+  #   audience: [llm-shield-admin]
+  #   jwks_url: https://sso.corp.local/realms/corp/protocol/openid-connect/certs   # or public_keys: [/etc/shield/sso-pub.pem] on hosts that cannot reach the identity provider
+  #   id_claim: preferred_username     # written to the audit trail as sso:<value> (default: sub)
+  #   role_claim: realm_access.roles   # string or array of strings; a dotted path reaches into objects (default: roles)
+  #   roles: { admin: [shield-admin], operator: [shield-ops], auditor: [shield-audit] }   # claim values per role; no match = refused
+  #   require_amr: [mfa, otp]          # refuse tokens whose `amr` claim names none of these (empty = not checked)
+  console:
+    enabled: false               # true: serve the web console under /console/ on the admin listener (status, events, access records, blocks, audit trail). Off: every browser request to the admin API is refused
+    # language: ko               # en | ko (default: messages.language)
 
 # Syslog forwarding to a SIEM / log collector: every security event and (admin_audit) one message per admin API
 # request. Messages are queued per target and sent in the background; the request path never waits for a collector.
@@ -293,6 +307,19 @@ admin:
 #   app_name: shield
 #   admin_audit: true                     # also send the admin audit trail (type admin.audit)
 #   access_log: false                     # also send one message per finished API request (type request.log: who, when, from where, route, model, result; never the prompt)
+
+# Several Shield instances behind one load balancer share their block state: a block, a release and the violations
+# that lead to an automatic block are sent to the other instances (peers), so a client blocked on one instance is
+# blocked on all of them. Not shared: rate-limit counters, token quotas, the history database and the audit chain.
+# cluster:
+#   node: shield-01                       # this instance's name (default: notify.node, else the host name); must differ from every peer's
+#   listen: "10.0.1.11:9443"              # where the peers send their changes; needs cluster.tls unless it is loopback
+#   tls: { cert: /etc/shield/tls/cluster.pem, key: /etc/shield/tls/cluster.key, ca: /etc/shield/tls/ca.pem }   # ca: who issued the peers' certificates (default: the OS trust store)
+#   secret_file: /etc/shield/secrets/cluster.key   # the secret every instance shares (>= 32 bytes, mode 0600): `openssl rand -hex 32`. Every message is authenticated with it
+#   peers:
+#     - { name: shield-02, url: "https://10.0.1.12:9443" }
+#   sync_interval: 60s                    # how often active blocks are compared with each peer (repairs lost messages and restarts)
+#   queue_size: 10000                     # changes kept per peer while it is unreachable; then the oldest is dropped and counted
 
 # Texts shown to API clients when Shield refuses or replaces something. Error codes are never translated.
 # messages:
