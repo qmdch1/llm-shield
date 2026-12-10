@@ -11,6 +11,7 @@ llm-shield/
 │   ├── shield-proxy/     # axum/hyper reverse proxy, SSE stream inspection
 │   ├── shield-egress/    # CONNECT forward proxy, DNS guard, context binding
 │   ├── shield-notify/    # outbox consumption, webhook delivery, retry, circuit breaker
+│   ├── shield-siem/      # syslog forwarding to a SIEM (CEF / JSON over UDP, TCP, TLS)
 │   ├── shield-history/   # History DB (sqlx: SQLite/PostgreSQL), hash chain, query API
 │   └── shield-config/    # YAML schema (serde), validation, hot reload
 ├── bin/shield/           # main: listener assembly, runtime startup

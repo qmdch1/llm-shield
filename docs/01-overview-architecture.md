@@ -32,6 +32,7 @@
                          │  Event Bus (tokio mpsc) ─▶ History DB (hash chain)               │
                          │                         └▶ Webhook Notifier ─▶ registered host   │
                          │                         └▶ /admin/metrics (JSON, Prometheus)     │
+                         │                         └▶ Syslog (CEF/JSON) ─▶ SIEM             │
                          └──────────────────────────────────────────────────────────────────┘
 
  Network enforcement: the LLM server host default-denies egress with nftables and

@@ -254,7 +254,7 @@ curl -sS -H @<(AUTH_AUDITOR) 'http://127.0.0.1:9000/admin/audit/access-log?limit
 - 인증 실패와 사전 거부(브라우저, 접속 IP)는 `admin_id` 가 `-` 이며, 기록이 무한히 늘지 않도록 분당 1건으로 요약합니다(`suppressed=<건수>`).
 - 차단 해제에는 사유(`shield unblock <대상> --note "<사유>"`)가 필수이며 차단 이력에 행위자와 함께 남습니다.
 - 토큰 값과 `Authorization` 헤더는 어떤 기록에도 남지 않습니다.
-- `client_ip` 는 이 버전부터 기록합니다. 업그레이드 전에 쓰인 행은 값이 비어 있습니다.
+- `client_ip` 는 0.2.0 부터 기록합니다. 업그레이드 전에 쓰인 행은 값이 비어 있습니다.
 
 감사 추적은 Shield 서버 안에 있으므로, 서버 관리자 권한을 가진 사람으로부터 독립된 사본이 필요합니다. `siem.admin_audit: true`(기본)로 SIEM 에 실시간 전송하십시오([siem.md](siem.md)). 유형은 `admin.audit`, 결과는 `allowed`, `denied`, `unauthenticated`, `rejected` 입니다.
 

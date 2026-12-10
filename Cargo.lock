@@ -2770,7 +2770,7 @@ dependencies = [
 
 [[package]]
 name = "shield"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2807,7 +2807,7 @@ dependencies = [
 
 [[package]]
 name = "shield-admin"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "axum",
@@ -2834,7 +2834,7 @@ dependencies = [
 
 [[package]]
 name = "shield-bench"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2857,7 +2857,7 @@ dependencies = [
 
 [[package]]
 name = "shield-block"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -2876,7 +2876,7 @@ dependencies = [
 
 [[package]]
 name = "shield-config"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hex",
  "ipnet",
@@ -2889,7 +2889,7 @@ dependencies = [
 
 [[package]]
 name = "shield-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "dashmap",
@@ -2905,7 +2905,7 @@ dependencies = [
 
 [[package]]
 name = "shield-detect"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aho-corasick",
  "async-trait",
@@ -2927,7 +2927,7 @@ dependencies = [
 
 [[package]]
 name = "shield-dlp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -2955,7 +2955,7 @@ dependencies = [
 
 [[package]]
 name = "shield-egress"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "http",
@@ -2972,7 +2972,7 @@ dependencies = [
 
 [[package]]
 name = "shield-guard"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2992,7 +2992,7 @@ dependencies = [
 
 [[package]]
 name = "shield-history"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -3019,7 +3019,7 @@ dependencies = [
 
 [[package]]
 name = "shield-media"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cfb",
  "chardetng",
@@ -3057,7 +3057,7 @@ dependencies = [
 
 [[package]]
 name = "shield-notify"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "axum",
@@ -3082,7 +3082,7 @@ dependencies = [
 
 [[package]]
 name = "shield-policy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "serde",
@@ -3095,7 +3095,7 @@ dependencies = [
 
 [[package]]
 name = "shield-proxy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3146,7 +3146,7 @@ dependencies = [
 
 [[package]]
 name = "shield-siem"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "rcgen",

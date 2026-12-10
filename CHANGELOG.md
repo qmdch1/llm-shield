@@ -2,9 +2,9 @@
 
 Changes that operators and integrators need to know about, newest first. Upgrade instructions: [docs/INSTALL.md, section 6](docs/INSTALL.md#6-upgrading).
 
-## Unreleased: enterprise round (2026-12)
+## 0.2.0 (beta): enterprise round (2026-12)
 
-The version number of this round is not assigned yet: the binary still reports the previous version until the release is cut.
+`shield --version` reports 0.2.0. Still a beta: see "Known limits".
 
 ### Added
 

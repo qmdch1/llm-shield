@@ -354,9 +354,9 @@ Browser requests are also checked against DNS rebinding. A browser that reaches 
 - Docker: `docker compose -f deploy/docker/compose.ollama.yml pull shield && docker compose -f deploy/docker/compose.ollama.yml up -d shield`
 - After upgrading, run `shield --check` (read its `error:` lines), restart, then verify with `shield doctor --self-test`.
 - Coming from 0.1.0: read the next section first.
-- Coming from any earlier version or build: also read "Enterprise round (2026-12)" and "Security follow-up round (2026-12)" below.
+- Coming from any earlier version or build: also read "Upgrading to 0.2.0" and "Security follow-up round (2026-12)" below.
 
-### Enterprise round (2026-12)
+### Upgrading to 0.2.0 (enterprise round, 2026-12)
 
 | Change | What to do |
 |---|---|
