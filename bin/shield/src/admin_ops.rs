@@ -23,6 +23,13 @@
 //!   point `listen.admin` at their own server. An explicit `--config` /
 //!   `SHIELD_CONFIG`, `/etc/shield/shield.yaml`, `--url`, and a token from
 //!   `secrets/admin-token` (it sits next to that config) are not affected.
+//! - One-time code: a token with a second factor
+//!   (`admin.tokens[].totp_secret_file`) also needs the current 6-digit
+//!   code from the authenticator app: `--otp <CODE>`, else
+//!   `SHIELD_ADMIN_OTP`. It is sent as `X-Shield-OTP` with the first
+//!   request only (a code works once); the admin API then remembers this
+//!   address for `admin.mfa.session_minutes`, so later requests and later
+//!   commands from here need no code until that runs out.
 //! - TLS: the server must present the configured `admin.tls.cert` (pinned;
 //!   its handshake signature proves the key), or a certificate that chains
 //!   to `--ca`; `--insecure` skips the check. `--client-cert` /
@@ -54,6 +61,10 @@ use url::Url;
 
 /// Env var holding the admin token (also read by the server).
 pub const TOKEN_ENV: &str = "SHIELD_ADMIN_TOKEN";
+/// Env var holding a one-time code (when `--otp` is not given).
+pub const OTP_ENV: &str = "SHIELD_ADMIN_OTP";
+/// Header that carries the one-time code (`shield_admin::OTP_HEADER`).
+const OTP_HEADER: &str = "X-Shield-OTP";
 /// Free-text limit of the admin API for notes and reasons.
 const MAX_NOTE: usize = 500;
 /// Largest page the admin API returns.
@@ -95,6 +106,12 @@ pub struct Conn {
     /// Request timeout in seconds.
     #[arg(long, value_name = "SECS", default_value_t = 10)]
     pub timeout: u64,
+    /// One-time code from the authenticator app, for a token with a second
+    /// factor (default: $SHIELD_ADMIN_OTP). Sent once; the admin API then
+    /// accepts this token from this address without a code for
+    /// admin.mfa.session_minutes.
+    #[arg(long, value_name = "CODE")]
+    pub otp: Option<String>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -1372,6 +1389,13 @@ struct Admin {
     system_trust: bool,
     trace: Arc<TlsTrace>,
     timeout: u64,
+    /// The one-time code (`--otp` / `SHIELD_ADMIN_OTP`), 6 digits.
+    otp: Option<String>,
+    /// The code has not been sent yet: it goes with the first request only
+    /// (a second use would be refused as a replay).
+    otp_pending: AtomicBool,
+    /// `admin.mfa.session_minutes` of the loaded config (for hints).
+    mfa_session_minutes: Option<u32>,
 }
 
 impl Admin {
@@ -1400,6 +1424,7 @@ impl Admin {
             Err(e) => return Err(e),
         };
         let (base, tls_cfg) = admin_url(conn, cfg.as_ref(), &config_path)?;
+        let otp = otp_code(conn.otp.as_deref(), std::env::var(OTP_ENV).ok().as_deref())?;
         let (token, token_source) = read_token(&config_path)?;
         let matched = cfg.as_ref().map(|c| {
             let h = shield_proxy::hash_key(&token.0);
@@ -1464,6 +1489,9 @@ impl Admin {
             system_trust: matches!(trust, Trust::Public),
             trace,
             timeout,
+            otp_pending: AtomicBool::new(otp.is_some()),
+            otp,
+            mfa_session_minutes: cfg.as_ref().map(|c| c.admin.mfa.session_minutes),
         })
     }
 
@@ -1556,7 +1584,16 @@ impl Admin {
             if let Some(b) = body {
                 req = req.json(b);
             }
+            let otp = self
+                .otp
+                .as_deref()
+                .filter(|_| self.otp_pending.load(Ordering::Relaxed));
+            if let Some(code) = otp {
+                req = req.header(OTP_HEADER, code);
+            }
             let resp = req.send().await.map_err(|e| self.transport_error(&e))?;
+            // Answered: the code was used (or refused); never send it again.
+            self.otp_pending.store(false, Ordering::Relaxed);
             let status = resp.status().as_u16();
             let retry_after = resp
                 .headers()
@@ -1577,6 +1614,15 @@ impl Admin {
         let msg = v["error"].as_str().unwrap_or("");
         let cfg = self.config_path.display();
         match status {
+            401 if msg.starts_with("otp_") => anyhow!(
+                "{}",
+                otp_hint(
+                    msg,
+                    &self.token_source,
+                    self.otp.is_some(),
+                    self.mfa_session_minutes
+                )
+            ),
             401 => {
                 let hint = match &self.token_match {
                     Some(Some(id)) if self.token_expired.is_some() => format!(
@@ -1908,6 +1954,67 @@ fn admin_url<'a>(
     let scheme = if tls.is_some() { "https" } else { "http" };
     let url = Url::parse(&format!("{scheme}://{host}:{}/", addr.port()))?;
     Ok((url, tls))
+}
+
+/// The one-time code: `--otp`, else `SHIELD_ADMIN_OTP` (blank = none),
+/// without the spaces authenticator apps show ("123 456"); it must be 6
+/// ASCII digits (checked here: a malformed code would count as a failed
+/// login at the admin API). Never echoed.
+fn otp_code(flag: Option<&str>, env: Option<&str>) -> anyhow::Result<Option<String>> {
+    let (raw, from) = match (flag, env) {
+        (Some(f), _) => (f, "--otp"),
+        (None, Some(e)) if !e.trim().is_empty() => (e, OTP_ENV),
+        _ => return Ok(None),
+    };
+    let code: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        bail!(
+            "{from} must be the 6-digit one-time code from the authenticator app (e.g. --otp \
+             123456)"
+        );
+    }
+    Ok(Some(code))
+}
+
+/// The explanation of a 401 about the second factor (`otp_required`,
+/// `otp_invalid`, `otp_unavailable`). Never shows the token or the code.
+fn otp_hint(
+    error: &str,
+    token_source: &str,
+    code_sent: bool,
+    session_minutes: Option<u32>,
+) -> String {
+    let session = match session_minutes {
+        Some(m) => format!("{m} minute{}", if m == 1 { "" } else { "s" }),
+        None => "admin.mfa.session_minutes (15 by default)".to_string(),
+    };
+    match error {
+        "otp_required" => format!(
+            "the admin token from {token_source} needs a one-time code (401 otp_required){}: \
+             pass --otp <CODE> (or set {OTP_ENV}) with the current 6-digit code of this token \
+             from the authenticator app. One accepted code lets this address use the token \
+             without a code for {session}",
+            if code_sent {
+                "; the session of the code sent earlier has ended"
+            } else {
+                ""
+            }
+        ),
+        "otp_invalid" => "the admin API refused the one-time code (401 otp_invalid): it is \
+             wrong or was already used (each code works once). Wait for the next code in the \
+             authenticator app and pass it with --otp; if codes keep failing, check the clock of \
+             this machine and of the phone. Wrong codes count as failed logins: repeated failures \
+             lock this address out of the admin API for a while"
+            .to_string(),
+        "otp_unavailable" => format!(
+            "the admin API cannot check the second factor of the admin token from \
+             {token_source} (401 otp_unavailable): the totp_secret_file of its admin.tokens \
+             entry is missing or unusable, so the token is refused. The Shield log says why; \
+             fix the file (base32, mode 0600) and reload the configuration (`systemctl reload \
+             shield`, SIGHUP, or `shield reload` with another admin token)"
+        ),
+        other => format!("the admin API refused the request (401 {other})"),
+    }
 }
 
 /// `SHIELD_ADMIN_TOKEN` (trimmed), when set and not blank.
@@ -2449,5 +2556,81 @@ mod tests {
     #[test]
     fn token_is_redacted() {
         assert_eq!(format!("{:?}", Token("secret".into())), "Token(<redacted>)");
+    }
+
+    #[test]
+    fn otp_codes_from_flag_or_environment() {
+        assert_eq!(otp_code(None, None).unwrap(), None);
+        assert_eq!(otp_code(None, Some("  ")).unwrap(), None);
+        assert_eq!(
+            otp_code(Some("123456"), None).unwrap().as_deref(),
+            Some("123456")
+        );
+        // As the app shows it; the flag wins over the environment.
+        assert_eq!(
+            otp_code(Some(" 123 456 "), Some("999999"))
+                .unwrap()
+                .as_deref(),
+            Some("123456")
+        );
+        assert_eq!(
+            otp_code(None, Some("012345\n")).unwrap().as_deref(),
+            Some("012345")
+        );
+        // The message never depends on (echoes) what was given.
+        let want = otp_code(Some("x"), None).unwrap_err().to_string();
+        assert!(want.contains("--otp must be the 6-digit"), "{want}");
+        for bad in ["12345", "1234567", "12a456", "", "١٢٣٤٥٦"] {
+            let err = otp_code(Some(bad), None).unwrap_err().to_string();
+            assert_eq!(err, want, "{bad:?}");
+        }
+        let err = otp_code(None, Some("abc")).unwrap_err().to_string();
+        assert!(err.starts_with("SHIELD_ADMIN_OTP must be"), "{err}");
+    }
+
+    #[test]
+    fn otp_flag_is_a_connection_option() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            conn: Conn,
+        }
+        let c = Cli::try_parse_from(["blocks", "--otp", "123456"]).unwrap();
+        assert_eq!(c.conn.otp.as_deref(), Some("123456"));
+        let c = Cli::try_parse_from(["blocks"]).unwrap();
+        assert_eq!(c.conn.otp, None);
+    }
+
+    #[test]
+    fn otp_hints() {
+        let src = "$SHIELD_ADMIN_TOKEN";
+        let h = otp_hint("otp_required", src, false, Some(15));
+        assert!(h.contains("401 otp_required"), "{h}");
+        assert!(h.contains("--otp <CODE>"), "{h}");
+        assert!(h.contains("SHIELD_ADMIN_OTP"), "{h}");
+        assert!(h.contains("for 15 minutes"), "{h}");
+        assert!(h.contains(src), "{h}");
+        assert!(!h.contains("ended"), "{h}");
+        let h = otp_hint("otp_required", src, true, Some(1));
+        assert!(h.contains("for 1 minute"), "{h}");
+        assert!(h.contains("has ended"), "{h}");
+        let h = otp_hint("otp_required", src, false, None);
+        assert!(
+            h.contains("admin.mfa.session_minutes (15 by default)"),
+            "{h}"
+        );
+        let h = otp_hint("otp_invalid", src, true, Some(15));
+        assert!(h.contains("401 otp_invalid"), "{h}");
+        assert!(h.contains("already used"), "{h}");
+        assert!(h.contains("lock this address out"), "{h}");
+        let h = otp_hint("otp_unavailable", src, false, Some(15));
+        assert!(h.contains("totp_secret_file"), "{h}");
+        assert!(h.contains("Shield log"), "{h}");
+        assert!(otp_hint("otp_other", src, false, None).contains("401 otp_other"));
+        // One line each.
+        for e in ["otp_required", "otp_invalid", "otp_unavailable"] {
+            assert!(!otp_hint(e, src, false, Some(15)).contains('\n'));
+        }
     }
 }

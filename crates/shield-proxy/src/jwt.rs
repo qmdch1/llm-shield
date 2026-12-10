@@ -9,6 +9,9 @@
 //! `iss` a string equal to the configured issuer, `aud` a string or array of
 //! strings containing an accepted audience, the user claim a string.
 //! `jku` / `x5u` / `jwk` headers are never followed; `crit` is rejected.
+//! [`JwtVerifier::verify`] returns the user claim,
+//! [`JwtVerifier::verify_claims`] (same checks) every claim and `exp`
+//! (single sign-on of the admin API maps roles from them).
 //!
 //! Keys come from PEM files (SPKI) or a JWKS URL cached for
 //! `jwks_refresh_s`; an unknown `kid` triggers an early refresh at most
@@ -402,6 +405,18 @@ enum KeySource {
     Jwks(Arc<JwksCache>),
 }
 
+/// A verified token ([`JwtVerifier::verify_claims`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerifiedToken {
+    /// Every claim of the token. Checked: `exp`, `nbf`, `iat`, `iss`,
+    /// `aud` and the user claim; the others are as the issuer signed them.
+    pub claims: Map<String, Value>,
+    /// `exp` (unix seconds).
+    pub exp: f64,
+    /// The user claim (`user_claim`).
+    pub user: String,
+}
+
 /// Verifies JWT bearer tokens for `auth.jwt`.
 pub struct JwtVerifier {
     cfg: JwtConfig,
@@ -470,7 +485,17 @@ impl JwtVerifier {
         self.verify_at(token, now_secs()).await
     }
 
+    /// Verifies `token` exactly like [`JwtVerifier::verify`]; returns all
+    /// its claims, `exp` and the user claim (e.g. for role claims).
+    pub async fn verify_claims(&self, token: &str) -> Result<VerifiedToken, JwtError> {
+        self.verify_claims_at(token, now_secs()).await
+    }
+
     async fn verify_at(&self, token: &str, now: f64) -> Result<String, JwtError> {
+        self.verify_claims_at(token, now).await.map(|v| v.user)
+    }
+
+    async fn verify_claims_at(&self, token: &str, now: f64) -> Result<VerifiedToken, JwtError> {
         if token.len() > MAX_TOKEN_BYTES {
             return Err(JwtError::Malformed);
         }
@@ -519,11 +544,15 @@ impl JwtVerifier {
         }
 
         let claims = crate::strict_json::parse(&b64(p)?, 16).map_err(|_| JwtError::Malformed)?;
-        let claims = claims.as_object().ok_or(JwtError::Malformed)?;
-        self.check_claims(claims, now)
+        let Value::Object(claims) = claims else {
+            return Err(JwtError::Malformed);
+        };
+        let (user, exp) = self.check_claims(&claims, now)?;
+        Ok(VerifiedToken { claims, exp, user })
     }
 
-    fn check_claims(&self, c: &Map<String, Value>, now: f64) -> Result<String, JwtError> {
+    /// The user claim and `exp` of checked claims.
+    fn check_claims(&self, c: &Map<String, Value>, now: f64) -> Result<(String, f64), JwtError> {
         let leeway = self.cfg.leeway_s as f64;
         let num = |k: &'static str| match c.get(k) {
             None => Ok(None),
@@ -555,7 +584,9 @@ impl JwtVerifier {
             return Err(JwtError::Claims("aud"));
         }
         match c.get(&self.cfg.user_claim) {
-            Some(Value::String(u)) if !u.trim().is_empty() && u.len() <= 256 => Ok(u.clone()),
+            Some(Value::String(u)) if !u.trim().is_empty() && u.len() <= 256 => {
+                Ok((u.clone(), exp))
+            }
             _ => Err(JwtError::Claims("user")),
         }
     }
@@ -688,6 +719,60 @@ mod tests {
         // Within leeway.
         let tok = bad(&|c| c["exp"] = json!(now as i64 - 30));
         assert!(v.verify(&tok).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn verify_claims_returns_the_claims_and_exp() {
+        let es = Es::new();
+        let v = verifier(vec![es.public(Some("k1"))]);
+        let now = now_secs();
+        let hdr = json!({"alg":"ES256","kid":"k1"});
+        let mut c = claims(now);
+        c["realm_access"] = json!({"roles": ["shield-ops"]});
+        c["amr"] = json!(["pwd", "otp"]);
+        let tok = es.sign(hdr.clone(), c.clone());
+        let got = v.verify_claims(&tok).await.unwrap();
+        assert_eq!(got.user, "alice");
+        assert_eq!(got.exp, (now as i64 + 300) as f64);
+        assert_eq!(Value::Object(got.claims.clone()), c);
+        assert_eq!(v.verify(&tok).await.unwrap(), got.user);
+
+        // The same checks as verify, with the same errors.
+        let expired = {
+            let mut c = claims(now);
+            c["exp"] = json!(now as i64 - 61);
+            es.sign(hdr.clone(), c)
+        };
+        assert_eq!(
+            v.verify_claims(&expired).await.unwrap_err(),
+            JwtError::Claims("exp")
+        );
+        let wrong_aud = {
+            let mut c = claims(now);
+            c["aud"] = json!("other");
+            es.sign(hdr.clone(), c)
+        };
+        assert_eq!(
+            v.verify_claims(&wrong_aud).await.unwrap_err(),
+            JwtError::Claims("aud")
+        );
+        let other_key = Es::new().sign(hdr, claims(now));
+        assert_eq!(
+            v.verify_claims(&other_key).await.unwrap_err(),
+            JwtError::Signature
+        );
+        // Claims that are not an object.
+        let msg = format!(
+            "{}.{}",
+            enc(&json!({"alg":"ES256","kid":"k1"})),
+            enc(&json!(["x"]))
+        );
+        let sig = es.pair.sign(&SystemRandom::new(), msg.as_bytes()).unwrap();
+        let array = format!("{msg}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()));
+        assert_eq!(
+            v.verify_claims(&array).await.unwrap_err(),
+            JwtError::Malformed
+        );
     }
 
     #[tokio::test]
