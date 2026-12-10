@@ -33,6 +33,15 @@ pub struct DoctorArgs {
     /// Machine-readable output.
     #[arg(long)]
     pub json: bool,
+    /// Compliance self-check of the configuration against the Korean
+    /// security baseline (PIPA safety measures, ISMS-P). Does not contact the
+    /// running Shield and changes nothing.
+    #[arg(long, conflicts_with_all = ["self_test", "api_key", "url", "model", "insecure"])]
+    pub compliance: bool,
+    /// Report language of --compliance (default: `ko` when `messages.language`
+    /// is `ko` or the locale starts with `ko`, else `en`).
+    #[arg(long, value_enum, requires = "compliance")]
+    pub lang: Option<crate::compliance::Lang>,
     /// `config` is the last-resort `./shield.yaml` (no `--config`, no
     /// `SHIELD_CONFIG`, no `/etc/shield/shield.yaml`); set by `main`.
     #[arg(skip)]
@@ -200,42 +209,111 @@ fn check_loaded(
     }
 }
 
-/// Filesystem checks: secret file permissions, data dir, TLS files.
-pub fn check_files(cfg: &Config, config_path: &Path) -> Vec<Check> {
-    let mut out = Vec::new();
+/// What a filesystem check found (the structured form of a [`Check`], for
+/// reports that word it themselves).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileIssue {
+    Ok,
+    Missing,
+    /// The file cannot even be looked at (permission denied).
+    Unreadable,
+    /// Group or other can access a secret file (mode).
+    LooseMode(u32),
+    WorldWritable,
+    ForeignOwner,
+    DirUnknown,
+    DirMissing,
+    /// The data directory is accessible to every user (mode).
+    DirWorldAccessible(u32),
+    DirNotWritable,
+}
 
-    let mut secret_files: Vec<PathBuf> = vec![config_path.to_path_buf()];
+#[derive(Debug, Clone)]
+pub struct FileFinding {
+    pub check: Check,
+    pub path: PathBuf,
+    pub issue: FileIssue,
+}
+
+/// Secret files named by the configuration or kept next to it.
+fn secret_files(cfg: &Config, config_path: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = vec![config_path.to_path_buf()];
     if let Some(c) = &cfg.response_dlp.canary {
-        secret_files.push(c.tokens_file.clone());
+        files.push(c.tokens_file.clone());
     }
     if let Some(k) = &cfg.history.raw_encryption_key_file {
-        secret_files.push(k.clone());
+        files.push(k.clone());
     }
     if let Some(t) = cfg.tls.as_ref().filter(|t| t.enabled) {
-        secret_files.push(t.key.clone());
+        files.push(t.key.clone());
     }
     if let Some(t) = cfg.admin.tls.as_ref().filter(|t| t.enabled) {
-        secret_files.push(t.key.clone());
+        files.push(t.key.clone());
     }
+    files.extend(
+        cfg.siem
+            .targets
+            .iter()
+            .filter_map(|t| t.tls.as_ref()?.client_key.clone()),
+    );
     if let Some(dir) = config_path.parent().map(|p| p.join("secrets")) {
         if let Ok(rd) = std::fs::read_dir(dir) {
-            secret_files.extend(rd.flatten().map(|e| e.path()));
+            files.extend(rd.flatten().map(|e| e.path()));
         }
     }
+    files
+}
+
+/// Permissions of the configuration file, the secret files and the data
+/// directory. With `probe_write` the data directory is also tested by
+/// creating (and removing) a file in it.
+pub fn file_findings(cfg: &Config, config_path: &Path, probe_write: bool) -> Vec<FileFinding> {
+    let mut out = Vec::new();
+    let mut push = |name: &str, status, message: String, path: &Path, issue| {
+        out.push(FileFinding {
+            check: check(name, status, message),
+            path: path.to_path_buf(),
+            issue,
+        });
+    };
+
+    let secret_files = secret_files(cfg, config_path);
     if let Some(m) = config_file_world_writable(config_path) {
-        out.push(check("config_file", Status::Fail, m));
+        push(
+            "config_file",
+            Status::Fail,
+            m,
+            config_path,
+            FileIssue::WorldWritable,
+        );
     }
     if let Some(m) = config_file_foreign_owner(config_path) {
-        out.push(check("config_file", Status::Warn, m));
+        push(
+            "config_file",
+            Status::Warn,
+            m,
+            config_path,
+            FileIssue::ForeignOwner,
+        );
     }
     for f in secret_files {
         match (f.exists(), mode_of(&f)) {
-            (false, _) => out.push(check(
-                "secret_file",
-                Status::Fail,
-                format!("{} does not exist", f.display()),
-            )),
-            (true, Some(m)) if m & 0o077 != 0 => out.push(check(
+            (false, _) => {
+                let issue = match std::fs::metadata(&f) {
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        FileIssue::Unreadable
+                    }
+                    _ => FileIssue::Missing,
+                };
+                push(
+                    "secret_file",
+                    Status::Fail,
+                    format!("{} does not exist", f.display()),
+                    &f,
+                    issue,
+                );
+            }
+            (true, Some(m)) if m & 0o077 != 0 => push(
                 "secret_file",
                 Status::Warn,
                 format!(
@@ -243,74 +321,98 @@ pub fn check_files(cfg: &Config, config_path: &Path) -> Vec<Check> {
                     f.display(),
                     f.display()
                 ),
-            )),
-            (true, _) => out.push(check(
+                &f,
+                FileIssue::LooseMode(m),
+            ),
+            (true, _) => push(
                 "secret_file",
                 Status::Ok,
                 format!("{} permissions OK", f.display()),
-            )),
+                &f,
+                FileIssue::Ok,
+            ),
         }
     }
 
     if cfg.history.driver == HistoryDriver::Sqlite {
         match history_dir(&cfg.history.url) {
-            None => out.push(check(
+            None => push(
                 "data_dir",
                 Status::Warn,
                 format!(
                     "cannot derive a directory from history.url {:?}",
                     cfg.history.url
                 ),
-            )),
-            Some(dir) if !dir.is_dir() => out.push(check(
+                Path::new(""),
+                FileIssue::DirUnknown,
+            ),
+            Some(dir) if !dir.is_dir() => push(
                 "data_dir",
                 Status::Fail,
                 format!(
                     "{} does not exist (history DB cannot be created)",
                     dir.display()
                 ),
-            )),
+                &dir,
+                FileIssue::DirMissing,
+            ),
             Some(dir) => {
-                let probe = dir.join(format!(".shield-doctor-{}", std::process::id()));
-                // create_new: never follows (or truncates) an existing file or symlink.
-                match std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&probe)
-                {
-                    Ok(_) => {
-                        let _ = std::fs::remove_file(&probe);
-                        let mode_note = match mode_of(&dir) {
-                            Some(m) if m & 0o007 != 0 => {
-                                out.push(check(
-                                    "data_dir",
-                                    Status::Warn,
-                                    format!("{} is world-accessible (mode {m:04o}); chmod 700", dir.display()),
-                                ));
-                                true
-                            }
-                            _ => false,
-                        };
-                        if !mode_note {
-                            out.push(check(
-                                "data_dir",
-                                Status::Ok,
-                                format!("{} is writable", dir.display()),
-                            ));
-                        }
-                    }
-                    Err(e) => out.push(check(
+                let writable = if probe_write {
+                    let probe = dir.join(format!(".shield-doctor-{}", std::process::id()));
+                    // create_new: never follows (or truncates) an existing file or symlink.
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&probe)
+                        .map(|_| {
+                            let _ = std::fs::remove_file(&probe);
+                        })
+                } else {
+                    Ok(())
+                };
+                match writable {
+                    Ok(()) => match mode_of(&dir) {
+                        Some(m) if m & 0o007 != 0 => push(
+                            "data_dir",
+                            Status::Warn,
+                            format!(
+                                "{} is world-accessible (mode {m:04o}); chmod 700",
+                                dir.display()
+                            ),
+                            &dir,
+                            FileIssue::DirWorldAccessible(m),
+                        ),
+                        _ => push(
+                            "data_dir",
+                            Status::Ok,
+                            format!("{} is writable", dir.display()),
+                            &dir,
+                            FileIssue::Ok,
+                        ),
+                    },
+                    Err(e) => push(
                         "data_dir",
                         Status::Warn,
                         format!(
                             "{} is not writable by the current user ({e}); the service user needs write access",
                             dir.display()
                         ),
-                    )),
+                        &dir,
+                        FileIssue::DirNotWritable,
+                    ),
                 }
             }
         }
     }
+    out
+}
+
+/// Filesystem checks: secret file permissions, data dir, TLS files.
+pub fn check_files(cfg: &Config, config_path: &Path) -> Vec<Check> {
+    let mut out: Vec<Check> = file_findings(cfg, config_path, true)
+        .into_iter()
+        .map(|f| f.check)
+        .collect();
 
     for (section, tls) in [
         ("tls", cfg.tls.as_ref()),
@@ -665,40 +767,23 @@ pub async fn check_upstream(cfg: &Config) -> Vec<Check> {
         });
     }
 
-    match split_host_port(&cfg.upstream.url) {
-        Some((host, port)) if host_is_loopback(&host) => {
-            if let Some(ip) = primary_ip() {
-                let addr = SocketAddr::new(ip, port);
-                let open = matches!(
-                    tokio::time::timeout(
-                        Duration::from_millis(500),
-                        tokio::net::TcpStream::connect(addr)
-                    )
-                    .await,
-                    Ok(Ok(_))
-                );
-                if open && addr != cfg.listen.api {
-                    out.push(check(
-                        "bypass",
-                        Status::Warn,
-                        format!("upstream port {port} also answers on {ip}: clients can bypass Shield. Bind the LLM server to 127.0.0.1 and/or firewall the port"),
-                    ));
-                } else {
-                    out.push(check(
-                        "bypass",
-                        Status::Ok,
-                        format!("upstream port {port} is not reachable on {ip}"),
-                    ));
-                }
-            } else {
-                out.push(check(
-                    "bypass",
-                    Status::Info,
-                    "no non-loopback address found; bypass check skipped",
-                ));
-            }
-        }
-        Some((host, _)) => out.push(check(
+    match probe_bypass(cfg).await {
+        Some(Bypass::Open { ip, port }) => out.push(check(
+            "bypass",
+            Status::Warn,
+            format!("upstream port {port} also answers on {ip}: clients can bypass Shield. Bind the LLM server to 127.0.0.1 and/or firewall the port"),
+        )),
+        Some(Bypass::Closed { ip, port }) => out.push(check(
+            "bypass",
+            Status::Ok,
+            format!("upstream port {port} is not reachable on {ip}"),
+        )),
+        Some(Bypass::NoExternalAddress) => out.push(check(
+            "bypass",
+            Status::Info,
+            "no non-loopback address found; bypass check skipped",
+        )),
+        Some(Bypass::Remote { host }) => out.push(check(
             "bypass",
             Status::Info,
             format!("upstream {host} is remote; ensure only the Shield host can reach it"),
@@ -706,6 +791,45 @@ pub async fn check_upstream(cfg: &Config) -> Vec<Check> {
         None => {}
     }
     out
+}
+
+/// Can the model server be reached around Shield? Decided from the
+/// configuration and a local TCP connect only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Bypass {
+    /// The loopback upstream's port also answers on this host's address.
+    Open { ip: IpAddr, port: u16 },
+    /// It does not (or what answers there is Shield itself).
+    Closed { ip: IpAddr, port: u16 },
+    /// This host has no non-loopback address to try.
+    NoExternalAddress,
+    /// The upstream is another host: it cannot be checked from here.
+    Remote { host: String },
+}
+
+/// See [`Bypass`]; `None` when `upstream.url` has no host and port.
+pub async fn probe_bypass(cfg: &Config) -> Option<Bypass> {
+    let (host, port) = split_host_port(&cfg.upstream.url)?;
+    if !host_is_loopback(&host) {
+        return Some(Bypass::Remote { host });
+    }
+    let Some(ip) = primary_ip() else {
+        return Some(Bypass::NoExternalAddress);
+    };
+    let addr = SocketAddr::new(ip, port);
+    let open = matches!(
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            tokio::net::TcpStream::connect(addr)
+        )
+        .await,
+        Ok(Ok(_))
+    );
+    Some(if open && addr != cfg.listen.api {
+        Bypass::Open { ip, port }
+    } else {
+        Bypass::Closed { ip, port }
+    })
 }
 
 fn self_test_url(cfg: Option<&Config>, args: &DoctorArgs) -> Option<String> {
@@ -959,6 +1083,18 @@ fn self_test_refused(path: &Path, why: &str) -> Check {
 pub fn run(args: DoctorArgs) -> anyhow::Result<i32> {
     let path = args.config.clone().unwrap_or_else(default_config_path);
     let (cfg, mut checks, untrusted) = load_for_doctor(&args, &path);
+    if args.compliance {
+        let error = checks
+            .iter()
+            .find(|c| c.name == "config" && c.status == Status::Fail)
+            .map(|c| c.message.clone());
+        return crate::compliance::run(
+            cfg.as_ref().ok_or_else(|| error.unwrap_or_default()),
+            &path,
+            args.lang,
+            args.json,
+        );
+    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
