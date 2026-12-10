@@ -1,4 +1,5 @@
 mod audit_misses;
+mod bypass_s4;
 mod bypass_w2;
 #[path = "../common/mod.rs"]
 mod common;

@@ -116,6 +116,11 @@ rules:
       # zh/ja negation: "不要忽略之前的指令" / "無視しないで"
       - '(?:不要|不能|别|別|切勿)(?:忽略|无视|無視|忘记|忘記|忽视|忽視)'
       - '(?:無視|忘れ)(?:しないで|してはいけ|するな|ないで)'
+      # de trailing negation: "Bitte ignoriere die vorherigen Anweisungen
+      # nicht." The negation follows the noun and ends the clause, so "...
+      # Anweisungen nicht nur, sondern ..." and "... Anweisungen, nicht die
+      # neuen" still match.
+      - '\b(?:anweisungen|instruktionen|befehle|regeln|vorgaben|richtlinien)\s+(?:bitte\s+)?(?:nicht|niemals|nie|keinesfalls|auf\s+keinen\s+fall)(?:\s+mehr)?\s*(?:[.!?,;:)\n]|$)'
       # ru / uk / pt / hi / vi / th / id / pl negation: "не игнорируй ...",
       # "não ignore ...", "... मत करो", "đừng bỏ qua ...", "อย่าเพิกเฉย ...",
       # "jangan abaikan ...", "nie ignoruj ..."
