@@ -2875,6 +2875,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "shield-cluster"
+version = "0.2.0"
+
+[[package]]
 name = "shield-config"
 version = "0.2.0"
 dependencies = [

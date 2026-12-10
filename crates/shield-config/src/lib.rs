@@ -3,6 +3,8 @@
 //! See `config/shield.example.yaml` for a complete example.
 #![forbid(unsafe_code)]
 
+mod admin_auth;
+mod cluster;
 mod duration;
 mod egress;
 mod guard;
@@ -18,6 +20,8 @@ mod validate;
 
 use std::path::{Path, PathBuf};
 
+pub use admin_auth::*;
+pub use cluster::*;
 pub use duration::{parse_duration, DurationSpec, EscalationStep};
 pub use egress::*;
 pub use guard::*;

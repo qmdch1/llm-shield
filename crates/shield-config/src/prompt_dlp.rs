@@ -26,6 +26,8 @@ pub const PROMPT_DLP_PII_KINDS: &[&str] = &[
     "passport",
     "driver_license",
     "email",
+    "address",
+    "name",
 ];
 
 /// Most keyword rules, and most terms over all rules together.

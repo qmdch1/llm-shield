@@ -160,6 +160,8 @@ pub fn kind_label(kind: &str, lang: MessageLanguage) -> &str {
         "passport" => ("passport number", "여권번호"),
         "driver_license" => ("driver's licence number", "운전면허번호"),
         "email" => ("e-mail address", "이메일 주소"),
+        "address" => ("postal address", "주소"),
+        "name" => ("personal name", "성명"),
         "secret" => ("credential or secret key", "인증정보(비밀키·토큰)"),
         "keyword" => ("restricted keyword", "제한 키워드"),
         other => return other,

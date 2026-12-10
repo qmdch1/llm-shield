@@ -69,6 +69,9 @@ pub struct Config {
     /// Client-facing block notices (language, wording) — see `messages.rs`.
     #[serde(default)]
     pub messages: MessagesConfig,
+    /// Block state shared between instances — see `cluster.rs`.
+    #[serde(default)]
+    pub cluster: crate::ClusterConfig,
 }
 
 /// Upstream refusal-integrity probe (D120): periodically sends should-refuse
@@ -204,6 +207,16 @@ pub struct AdminConfig {
     /// at. A token's own `allowed_ips` narrows this further.
     #[serde(default)]
     pub allowed_ips: Vec<IpNet>,
+    /// Second factor (one-time codes) — see `admin_auth.rs`.
+    #[serde(default)]
+    pub mfa: crate::AdminMfaConfig,
+    /// Single sign-on with tokens of an identity provider — see
+    /// `admin_auth.rs`. Default: off.
+    #[serde(default)]
+    pub jwt: Option<crate::AdminJwtConfig>,
+    /// Web console — see `admin_auth.rs`. Default: off.
+    #[serde(default)]
+    pub console: crate::AdminConsoleConfig,
 }
 
 impl Default for AdminConfig {
@@ -216,6 +229,9 @@ impl Default for AdminConfig {
             max_connections: d_admin_max_connections(),
             max_connections_per_ip: d_admin_max_connections_per_ip(),
             allowed_ips: Vec::new(),
+            mfa: crate::AdminMfaConfig::default(),
+            jwt: None,
+            console: crate::AdminConsoleConfig::default(),
         }
     }
 }
@@ -246,6 +262,11 @@ pub struct AdminTokenConfig {
     /// on top of `admin.allowed_ips`. Empty (default) = no extra limit.
     #[serde(default)]
     pub allowed_ips: Vec<IpNet>,
+    /// Second factor: file with the token's TOTP secret (base32, RFC 4648;
+    /// mode 0600). When set, the token also needs a one-time code from the
+    /// administrator's authenticator app (see `admin.mfa`). Default: none.
+    #[serde(default)]
+    pub totp_secret_file: Option<PathBuf>,
 }
 
 /// Role of an admin token (`admin.tokens[].role`): separation of duties

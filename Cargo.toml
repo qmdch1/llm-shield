@@ -16,6 +16,7 @@ members = [
     "crates/shield-bench",
     "crates/shield-media",
     "crates/shield-siem",
+    "crates/shield-cluster",
     "bin/shield",
 ]
 
@@ -42,6 +43,7 @@ shield-egress = { path = "crates/shield-egress" }
 shield-guard = { path = "crates/shield-guard" }
 shield-media = { path = "crates/shield-media" }
 shield-siem = { path = "crates/shield-siem" }
+shield-cluster = { path = "crates/shield-cluster" }
 
 # async / runtime
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
