@@ -641,6 +641,15 @@ impl AutoBlock {
         if prev.as_ref().is_some_and(|b| b.since >= rec.since) {
             return RemoteOutcome::Stale;
         }
+        // A full map evicts unauthenticated-IP / key-from-IP blocks: do
+        // not take new ones from a peer (each comparison would re-adopt
+        // what the cap just evicted).
+        if prev.is_none()
+            && matches!(key, Key::Anon(_) | Key::Shared(..))
+            && st.active.len() >= self.max_tracked
+        {
+            return RemoteOutcome::Ignored;
+        }
         let block = ActiveBlock {
             level: rec.level.max(1),
             until: rec.until,

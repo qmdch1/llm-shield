@@ -441,3 +441,38 @@ fn block_keys_round_trip() {
     assert_eq!(k.scope(), BlockScope::KeyFromIp);
     assert_eq!(k.ip(), Some("192.0.2.1".parse().unwrap()));
 }
+
+/// A full map does not take new unauthenticated-IP blocks from peers (the
+/// cap would evict them again at every comparison); other blocks still
+/// replicate.
+#[tokio::test]
+async fn a_full_map_does_not_adopt_soft_blocks() {
+    use shield_block::BlockRecord;
+    let clock = ManualClock::fixed();
+    let b = ab(&clock).with_max_tracked(16);
+    let block = |key: &str, i: i64| Change {
+        id: uuid::Uuid::now_v7(),
+        at: clock.now(),
+        kind: ChangeKind::Block {
+            block: BlockRecord {
+                key: key.parse().unwrap(),
+                level: 1,
+                until: Some(clock.now() + time_minutes(10 + i)),
+                strike_count: 3,
+                since: clock.now(),
+                kernel: false,
+            },
+            actor: "auto".into(),
+            note: None,
+            auth_reset: false,
+        },
+    };
+    for i in 0..16 {
+        let c = block(&format!("unauth-ip:198.51.100.{i}"), i);
+        assert_eq!(b.apply_remote(&c, "a"), RemoteOutcome::Applied);
+    }
+    let extra = block("unauth-ip:198.51.100.200", 0);
+    assert_eq!(b.apply_remote(&extra, "a"), RemoteOutcome::Ignored);
+    let user = block("user:u", 0);
+    assert_eq!(b.apply_remote(&user, "a"), RemoteOutcome::Applied);
+}
