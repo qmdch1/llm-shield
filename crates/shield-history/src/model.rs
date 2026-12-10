@@ -422,6 +422,9 @@ pub struct AdminAccessRow {
     pub endpoint: String,
     pub query: Option<String>,
     pub status: Option<i64>,
+    /// Where the request came from (the TCP peer). `None` for rows
+    /// written before the address was recorded (schema v4).
+    pub client_ip: Option<String>,
 }
 
 /// `*` / `?` wildcard match (event type filters such as `inbound.*`).

@@ -513,6 +513,17 @@ async fn denied_role_is_audited_and_queryable() {
         denied[0]["query"],
         "denied insufficient_role: required=operator role=auditor"
     );
+    // Every row says where the request came from.
+    assert_eq!(denied[0]["client_ip"], "127.0.0.1");
+    assert!(
+        r.body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["client_ip"] == "127.0.0.1"),
+        "{}",
+        r.body
+    );
     // A denied state-changing request has no intent row (it never ran).
     let rows = e.sink.store().admin_access_log(100).await.unwrap();
     assert!(!rows

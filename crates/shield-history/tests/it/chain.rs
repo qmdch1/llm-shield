@@ -364,6 +364,80 @@ async fn block_history_and_admin_log_are_chained() {
     handle.shutdown().await;
 }
 
+/// The address an admin request came from is stored and is part of the
+/// chain: rows without one (older releases) and rows with one verify
+/// together, and changing or removing a stored address is detected.
+#[tokio::test]
+async fn admin_log_client_address_is_stored_and_chained() {
+    let e = env();
+    let (sink, handle) = e.start().await;
+    let store = sink.store().clone();
+    // A row as older releases wrote it, then rows with an address.
+    store
+        .log_admin_access("ops", "GET /admin/blocks", None, Some(200))
+        .await
+        .unwrap();
+    store
+        .log_admin_access_from(
+            "kim.ops",
+            "POST /admin/blocks",
+            None,
+            Some(201),
+            Some("10.0.9.7".parse().unwrap()),
+        )
+        .await
+        .unwrap();
+    // An IPv4-mapped IPv6 peer is the IPv4 address.
+    store
+        .log_admin_access_from(
+            "lee.audit",
+            "GET /admin/events",
+            Some("limit=10"),
+            Some(200),
+            Some("::ffff:192.0.2.5".parse().unwrap()),
+        )
+        .await
+        .unwrap();
+
+    let rows = store.admin_access_log(10).await.unwrap();
+    let by_admin = |id: &str| rows.iter().find(|r| r.admin_id == id).unwrap();
+    assert_eq!(by_admin("ops").client_ip, None);
+    assert_eq!(by_admin("kim.ops").client_ip.as_deref(), Some("10.0.9.7"));
+    assert_eq!(
+        by_admin("lee.audit").client_ip.as_deref(),
+        Some("192.0.2.5")
+    );
+    let rep = store.verify_chain().await.unwrap();
+    assert!(rep.ok, "{rep:?}");
+
+    for tamper in [
+        "UPDATE admin_access_log SET client_ip = '10.0.9.8' WHERE admin_id = 'kim.ops'",
+        "UPDATE admin_access_log SET client_ip = NULL WHERE admin_id = 'kim.ops'",
+        "UPDATE admin_access_log SET client_ip = '127.0.0.1' WHERE admin_id = 'ops'",
+    ] {
+        sqlx::query(tamper).execute(store.pool()).await.unwrap();
+        let rep = store.verify_chain().await.unwrap();
+        assert!(!rep.ok, "{tamper}: {rep:?}");
+        assert!(
+            rep.reason
+                .as_deref()
+                .unwrap()
+                .starts_with("admin_access_log"),
+            "{rep:?}"
+        );
+        // Put the original value back for the next case.
+        sqlx::query(
+            "UPDATE admin_access_log SET client_ip = CASE admin_id \
+             WHEN 'kim.ops' THEN '10.0.9.7' WHEN 'ops' THEN NULL ELSE client_ip END",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        assert!(store.verify_chain().await.unwrap().ok, "{tamper}: restored");
+    }
+    handle.shutdown().await;
+}
+
 #[tokio::test]
 async fn retention_signs_anchors_for_all_chains() {
     let e = env();

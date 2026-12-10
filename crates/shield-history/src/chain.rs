@@ -223,6 +223,10 @@ pub(crate) fn block_history_content(
     })
 }
 
+/// Hashed content of an `admin_access_log` row. `client_ip` is part of it
+/// only when the row has one: rows written before schema v4 (no address)
+/// keep the content, and the hash, they were chained with.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn admin_access_content(
     id: &str,
     ts: i64,
@@ -231,11 +235,16 @@ pub(crate) fn admin_access_content(
     query: Option<&str>,
     status: Option<i64>,
     seq: i64,
+    client_ip: Option<&str>,
 ) -> Value {
-    json!({
+    let mut content = json!({
         "id": id, "ts": ts, "admin_id": admin_id, "endpoint": endpoint,
         "query": query, "status": status, "seq": seq,
-    })
+    });
+    if let Some(ip) = client_ip {
+        content["client_ip"] = json!(ip);
+    }
+    content
 }
 
 struct AuxRow {
@@ -271,6 +280,7 @@ fn aux_row(chain: &str, r: &AnyRow) -> Result<AuxRow, sqlx::Error> {
             r.try_get::<Option<String>, _>("query")?.as_deref(),
             r.try_get::<Option<i64>, _>("status")?,
             seq,
+            r.try_get::<Option<String>, _>("client_ip")?.as_deref(),
         )
     };
     Ok(AuxRow {
@@ -288,7 +298,7 @@ fn aux_cols(chain: &str) -> &'static str {
     if chain == BLOCK_HISTORY_CHAIN {
         "id, target, request_id, action, level, until, actor, note, ts, seq, prev_hash, hash"
     } else {
-        "id, ts, admin_id, endpoint, query, status, seq, prev_hash, hash"
+        "id, ts, admin_id, endpoint, query, status, seq, prev_hash, hash, client_ip"
     }
 }
 

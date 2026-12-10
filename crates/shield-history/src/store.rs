@@ -1386,6 +1386,7 @@ impl HistoryStore {
 
     // ------------------------------------------------------------ admin log
 
+    /// [`Self::log_admin_access_from`] without a client address.
     pub async fn log_admin_access(
         &self,
         admin_id: &str,
@@ -1393,6 +1394,24 @@ impl HistoryStore {
         query: Option<&str>,
         status: Option<u16>,
     ) -> Result<(), HistoryError> {
+        self.log_admin_access_from(admin_id, endpoint, query, status, None)
+            .await
+    }
+
+    /// Appends one row to the admin audit trail (hash chained): who
+    /// (`admin_id`), what (`endpoint`, `query`), the result (`status`;
+    /// `None` for the row written before a state-changing request runs)
+    /// and where the request came from (`client_ip`, the TCP peer in its
+    /// canonical form).
+    pub async fn log_admin_access_from(
+        &self,
+        admin_id: &str,
+        endpoint: &str,
+        query: Option<&str>,
+        status: Option<u16>,
+        client_ip: Option<std::net::IpAddr>,
+    ) -> Result<(), HistoryError> {
+        let client_ip = client_ip.map(|ip| ip.to_canonical().to_string());
         // Holding the head lock across the insert keeps the chain ordered.
         let mut heads = self.inner.aux_heads.lock().await;
         let (prev_seq, prev_hash) = heads
@@ -1403,7 +1422,16 @@ impl HistoryStore {
         let ts = to_ms(self.now());
         let seq = prev_seq + 1;
         let status = status.map(i64::from);
-        let content = admin_access_content(&id, ts, admin_id, endpoint, query, status, seq);
+        let content = admin_access_content(
+            &id,
+            ts,
+            admin_id,
+            endpoint,
+            query,
+            status,
+            seq,
+            client_ip.as_deref(),
+        );
         let hash = aux_chain_hash(
             &self.inner.chain_key,
             ADMIN_ACCESS_CHAIN,
@@ -1411,8 +1439,8 @@ impl HistoryStore {
             &content,
         );
         sqlx::query(
-            "INSERT INTO admin_access_log (id, ts, admin_id, endpoint, query, status, seq, prev_hash, hash) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            "INSERT INTO admin_access_log (id, ts, admin_id, endpoint, query, status, seq, prev_hash, hash, client_ip) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(id)
         .bind(ts)
@@ -1423,6 +1451,7 @@ impl HistoryStore {
         .bind(seq)
         .bind(prev_hash)
         .bind(hash.clone())
+        .bind(client_ip)
         .execute(&self.inner.pool)
         .await?;
         heads.insert(ADMIN_ACCESS_CHAIN.to_string(), (seq, hash));
@@ -1431,7 +1460,7 @@ impl HistoryStore {
 
     pub async fn admin_access_log(&self, limit: u32) -> Result<Vec<AdminAccessRow>, HistoryError> {
         let rows = sqlx::query(
-            "SELECT id, ts, admin_id, endpoint, query, status FROM admin_access_log ORDER BY ts DESC, id DESC LIMIT $1",
+            "SELECT id, ts, admin_id, endpoint, query, status, client_ip FROM admin_access_log ORDER BY ts DESC, id DESC LIMIT $1",
         )
         .bind(limit.clamp(1, MAX_LIMIT) as i64)
         .fetch_all(&self.inner.pool)
@@ -1445,6 +1474,7 @@ impl HistoryStore {
                     endpoint: s(r, "endpoint")?,
                     query: os(r, "query")?,
                     status: oi(r, "status")?,
+                    client_ip: os(r, "client_ip")?,
                 })
             })
             .collect()

@@ -998,7 +998,13 @@ impl BrowserGuard {
         if let Err(e) = self
             .history
             .store()
-            .log_admin_access(REJECTED_ADMIN_ID, endpoint, Some(&detail), Some(403))
+            .log_admin_access_from(
+                REJECTED_ADMIN_ID,
+                endpoint,
+                Some(&detail),
+                Some(403),
+                req.peer,
+            )
             .await
         {
             tracing::error!(error = %e, "failed to write admin access log");
@@ -1388,7 +1394,7 @@ async fn auth_and_audit(State(st): State<AdminState>, mut req: Request, next: Ne
             "admin request denied"
         );
         if let Err(e) = store
-            .log_admin_access(&admin_id, &endpoint, Some(&detail), Some(403))
+            .log_admin_access_from(&admin_id, &endpoint, Some(&detail), Some(403), peer)
             .await
         {
             tracing::error!(error = %e, "failed to write admin access log");
@@ -1415,7 +1421,7 @@ async fn auth_and_audit(State(st): State<AdminState>, mut req: Request, next: Ne
             );
         }
         if let Err(e) = store
-            .log_admin_access(&admin_id, &endpoint, query.as_deref(), None)
+            .log_admin_access_from(&admin_id, &endpoint, query.as_deref(), None, peer)
             .await
         {
             tracing::error!(error = %e, endpoint = %endpoint, "cannot write the admin audit log; refusing a state-changing request");
@@ -1437,7 +1443,7 @@ async fn auth_and_audit(State(st): State<AdminState>, mut req: Request, next: Ne
     let resp = next.run(req).await;
     let status = resp.status().as_u16();
     if let Err(e) = store
-        .log_admin_access(&admin_id, &endpoint, query.as_deref(), Some(status))
+        .log_admin_access_from(&admin_id, &endpoint, query.as_deref(), Some(status), peer)
         .await
     {
         tracing::error!(error = %e, "failed to write admin access log");
@@ -1527,11 +1533,12 @@ async fn audit_rejection(st: &AdminState, facts: &RequestFacts, status: u16) {
     if let Err(e) = st
         .history
         .store()
-        .log_admin_access(
+        .log_admin_access_from(
             REJECTED_ADMIN_ID,
             &facts.endpoint_printable(),
             Some(&detail),
             Some(status),
+            peer,
         )
         .await
     {
