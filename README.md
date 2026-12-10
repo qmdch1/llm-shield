@@ -82,7 +82,7 @@ Make sure clients can no longer reach the LLM server directly (bind it to `127.0
 
 ## Unblocking a client (false positive or pentest)
 
-The admin commands talk to the running Shield's admin API. The token comes from `SHIELD_ADMIN_TOKEN` (at least 16 characters) or `secrets/admin-token` next to the config (never from a flag). In Docker, run them in the container: `docker compose -f deploy/docker/compose.ollama.yml exec shield shield unblock ...`.
+The admin commands talk to the running Shield's admin API. The token comes from `SHIELD_ADMIN_TOKEN` (at least 16 characters) or `secrets/admin-token` next to the config (never from a flag); `SHIELD_ADMIN_TOKEN` is not sent on the strength of a `./shield.yaml` from the current directory that other users can change (name it with `--config`). In Docker, run them in the container: `docker compose -f deploy/docker/compose.ollama.yml exec shield shield unblock ...`.
 
 ```sh
 shield blocks                                              # active blocks

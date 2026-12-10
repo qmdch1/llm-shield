@@ -142,7 +142,7 @@ inbound:
     allow_encrypted_reasoning: false   # forward reasoning encrypted_content (opaque to Shield)
     max_stored_responses: 50000  # response-id bindings kept
     stored_ttl_h: 720            # hours a binding is kept (0 = until evicted)
-    persist: true                # keep bindings and the bounded conversation history across restarts (responses-state.json next to the history DB; history text encrypted with a key derived from history.raw_encryption_key_file, else responses-state.key created next to it by the first save, which data-directory backups include). false = no conversation text on disk
+    persist: true                # keep bindings and the bounded conversation history across restarts (responses-state.json next to the history DB; history text encrypted with a key derived from history.raw_encryption_key_file, else responses-state.key created next to it by the first save, which data-directory backups include; the whole file carries a MAC, and a file that fails it is kept aside as responses-state.json.rejected.<time> and not loaded). false = no conversation text on disk
   detect_budget_bytes: 33554432  # D114: floor of the text bytes (all normalization variants) the detectors may scan per request; past the budget: 413 inspection_budget_exceeded
   detect_budget_scale: 8         # the allowance is at least this many times the request text (0 = fixed detect_budget_bytes)
   params:
@@ -238,6 +238,8 @@ response_dlp:
 # A token set in the SHIELD_ADMIN_TOKEN environment variable must be at least 16 characters (shorter ones are not accepted).
 # A connection with no request in flight is closed after twice inbound.http.header_read_timeout_s (at least 2 s), and every
 # admin connection after 10 minutes. Without TLS the admin listener speaks HTTP/1.1 only.
+# 10 failed logins within 60 s lock a client (IPv4 address, IPv6 /64; all of 127.0.0.0/8 is one) out for 60 s, doubling up
+# to 15 minutes, also for a correct token: anyone sharing the address or /64 can therefore lock the operator out.
 admin:
   tokens: []                     # [{ id, sha256 }] bearer tokens (`shield --hash-key`)
   allow_non_loopback: false      # D83: a non-loopback listen.admin is not started unless true (ERROR + system.degraded; the proxy keeps running). Use with admin.tls
@@ -437,7 +439,8 @@ tool_guard:
   # `routine_action` (default alert): files agents routinely write that reach a reviewed diff
   # first: AGENTS.md, CLAUDE.md, .cursor/rules, CI workflows, .husky, .npmrc, launch.json, ...
   # Also caught: globbed, variable/substitution-built and 8.3 short-name targets, links to
-  # protected paths, and scripts written now and run later (rule toolguard.config_write.staged).
+  # protected paths, scripts written now and run later (rule toolguard.config_write.staged), awk / sed program
+  # writes, archive extraction and the paths named in patches.
   config_write_guard:
     action: block                # high-risk targets (see above): block | alert | off
     routine_action: alert        # routine project files (AGENTS.md, CLAUDE.md, CI workflows, .husky, .npmrc, launch.json, ...): alert | block | off
