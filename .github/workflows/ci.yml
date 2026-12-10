@@ -173,15 +173,43 @@ jobs:
       - run: sh -n scripts/build-packages.sh
       - run: sh -n scripts/make-offline-bundle.sh
       - run: sh -n deploy/offline/install-offline.sh
-      - run: for f in deploy/packaging/scripts/*.sh; do sh -n "$f" || exit 1; done
+      - run: for f in deploy/packaging/scripts/*.sh deploy/packaging/test-signing.sh; do sh -n "$f" || exit 1; done
       - name: shellcheck (preinstalled on ubuntu runners)
         run: |
           if command -v shellcheck >/dev/null 2>&1; then
             shellcheck -s sh install.sh scripts/build-packages.sh scripts/make-offline-bundle.sh \
-              deploy/offline/install-offline.sh deploy/packaging/scripts/*.sh
+              deploy/offline/install-offline.sh deploy/packaging/scripts/*.sh deploy/packaging/test-signing.sh
           else
             echo "shellcheck not installed on this runner; skipped"
           fi
+
+  # Signed rpm / deb with a throwaway key, verified with gpg and rpm -K. nfpm is
+  # the version release.yml uses.
+  package-signing:
+    runs-on: ubuntu-latest
+    env:
+      NFPM_VERSION: "2.49.1"
+      NFPM_SHA256: 381db5efc5b65219f14b91aae0493577191ac399d1108abd5d1387a6ff900dd6  # Linux_x86_64.tar.gz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install nfpm (pinned version, SHA-256 verified) and rpm
+        run: |
+          set -euo pipefail
+          tgz="nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$RUNNER_TEMP/$tgz" \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/$tgz"
+          echo "$NFPM_SHA256  $RUNNER_TEMP/$tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/nfpm"
+          tar -xzf "$RUNNER_TEMP/$tgz" -C "$RUNNER_TEMP/nfpm" nfpm
+          echo "$RUNNER_TEMP/nfpm" >> "$GITHUB_PATH"
+          command -v rpm >/dev/null || { sudo apt-get update && sudo apt-get install -y rpm; }
+      - name: Sign and verify packages (an rpm check that did not run is a failure)
+        run: |
+          set -o pipefail
+          sh deploy/packaging/test-signing.sh | tee signing.log
+          ! grep -q '^NOT CHECKED' signing.log
 
   # The image bakes in the default model set (OCR for Korean, English, Chinese and Japanese
   # + whisper-small, 8 files, ~1.0 GB). The build needs ~10 GB (Rust image, release build,
