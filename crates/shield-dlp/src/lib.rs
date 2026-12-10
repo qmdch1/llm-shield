@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+mod address;
 pub mod badges;
 pub mod canary;
 pub mod code;
