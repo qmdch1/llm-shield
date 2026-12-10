@@ -102,7 +102,7 @@ OpenAI 호환 API 를 제공하는 서버를 지원합니다(Ollama, vLLM, llama
 | RHEL / Rocky Linux / Ubuntu 실제 서버 설치 | 확인하지 않았습니다. RPM, DEB, 오프라인 설치기는 개발 장비에서 만들고 시험했으며 실제 대상 OS 에 설치한 이력은 없습니다. systemd, SELinux, firewalld 동작은 설치 시 확인하십시오. |
 | 실제 모델 서버와의 연동 | 시험용 모델 서버로 확인했습니다. 납품 환경의 모델 서버(vLLM, Ollama 등)와 모델로 [acceptance-test.md](acceptance-test.md) 를 수행하십시오. |
 | 성능 수치 | 개발 장비에서 측정한 값입니다([deployment-ha.md 6장](deployment-ha.md#6-성능-측정-결과)). 납품 장비의 값이 아닙니다. |
-| 이미지·음성·문서 검사의 검수 | 검사 모델이 설치된 환경에서의 검수 항목은 [acceptance-test.md](acceptance-test.md) 의 T-25 가 모델 파일 확인까지만 다룹니다. 실제 파일을 이용한 시험은 포함되어 있지 않습니다. |
+| 이미지·음성 검사의 검수 | [acceptance-test.md](acceptance-test.md) 는 검사 모델 파일 확인(T-25)과 텍스트 첨부 문서의 차단(T-31)까지 다룹니다. 이미지(문자 인식)와 음성(음성 인식)을 실제 파일로 시험하는 항목은 포함되어 있지 않습니다. |
 | `shield doctor --compliance` 의 의미 | 설정과 실행 호스트의 상태를 판정합니다. 실행 중인 서비스의 동작을 시험하지 않습니다. 따라서 `PASS` 는 기능이 실제로 동작한다는 증거가 아닙니다. 동작은 검수 절차로 확인합니다. |
 
 접속기록(`shield requests`, `GET /admin/requests`, SIEM 의 `request.log`), 요청 DLP(`inbound.dlp`), 차단 안내 문구(`messages`), 역할별 권한, SIEM 전송은 실제 실행 파일을 띄워 [data-protection.md](data-protection.md), [siem.md](siem.md), [admin-security.md](admin-security.md) 에 적힌 응답과 메시지를 확인했습니다.
