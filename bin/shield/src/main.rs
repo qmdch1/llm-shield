@@ -489,9 +489,10 @@ fn main() -> anyhow::Result<()> {
             std::process::exit(admin_ops::events(args, cli.config.as_deref()))
         }
         Some(Command::Doctor(mut args)) => {
-            args.config = Some(setup::resolve_config_path(
-                args.config.as_deref().or(cli.config.as_deref()),
-            ));
+            let flag = args.config.as_deref().or(cli.config.as_deref());
+            let path = setup::resolve_config_path(flag);
+            args.implicit_config = admin_ops::implicit_cwd_config(flag, &path);
+            args.config = Some(path);
             std::process::exit(doctor::run(args)?)
         }
         Some(Command::Set(args)) => return setup::set(args),
