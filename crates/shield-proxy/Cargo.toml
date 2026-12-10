@@ -55,6 +55,9 @@ brotli-decompressor.workspace = true
 ruzstd.workspace = true
 
 [dev-dependencies]
+# The real request-side DLP engine for the inbound.dlp tests (the proxy
+# itself only sees shield_core::PromptInspector).
+shield-dlp = { path = "../shield-dlp" }
 tokio = { workspace = true, features = ["test-util"] }
 # Test images for the media inspection tests (already used by shield-media).
 image.workspace = true

@@ -52,11 +52,20 @@
 //!    detector failures alone is 503 `inspection_unavailable` with
 //!    `Retry-After` (413 `inspection_budget_exceeded` for the byte
 //!    allowance), never a block-list violation.
+//!    Then (9b) request-side DLP (`inbound.dlp`, see `crate::prompt_dlp`):
+//!    judged `block` matches answer 403 `sensitive_data_blocked` naming the
+//!    kinds found, `redact` rewrites the forwarded body, `alert` records.
+//!    Never a block-list strike or a risk verdict; an attack block takes
+//!    precedence; applies under `inbound.action: off` too (shadow mode and
+//!    `inbound.action: alert` only record).
 //! 10. token quota reservation
 //! 11. forward upstream (cache salt, decoy tool, response inspection)
 //!
 //! Every response gets `Cache-Control: no-store` (`no-store, no-cache` for
-//! event streams) and `Vary` (D105).
+//! event streams) and `Vary` (D105); on a TLS connection with
+//! `tls.hsts_max_age_s > 0` also `Strict-Transport-Security` (never on
+//! plain HTTP: browsers ignore it there, and it must not suggest that the
+//! plaintext listener is protected).
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -350,6 +359,7 @@ pub async fn handle(State(state): State<AppState>, req: Request) -> Response {
     let cors = guard.cors_origin(req.headers());
     // Ollama's native routes answer errors in Ollama's shape.
     let native_errors = crate::ollama::native_error_format(state.config(), req.uri().path());
+    let hsts = hsts_value(state.config(), req.extensions().get::<ConnInfo>());
     // An app origin (desktop client) accepted after authentication.
     let mut cors_app = None;
     let mut resp = match handle_inner(&state, request_id, &guard, req, &mut cors_app).await {
@@ -386,7 +396,20 @@ pub async fn handle(State(state): State<AppState>, req: Request) -> Response {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    if let Some(v) = hsts {
+        h.insert(header::STRICT_TRANSPORT_SECURITY, v);
+    }
     resp
+}
+
+/// `Strict-Transport-Security` for a request on `conn`: only when the
+/// connection is TLS and `tls.hsts_max_age_s > 0`.
+fn hsts_value(cfg: &shield_config::Config, conn: Option<&ConnInfo>) -> Option<HeaderValue> {
+    let max_age = cfg.tls.as_ref()?.hsts_max_age_s;
+    if max_age == 0 || !conn.is_some_and(|c| c.tls) {
+        return None;
+    }
+    HeaderValue::from_str(&format!("max-age={max_age}")).ok()
 }
 
 /// The TCP peer, canonical (an IPv4-mapped peer of a dual-stack listener
@@ -790,7 +813,7 @@ async fn handle_inner(
             false,
         )
         .await;
-        return Err(ApiError::blocked());
+        return Err(ApiError::blocked(&cfg.messages));
     }
     // Pre-auth block list check (IP principal) for every request. A
     // request that presents credentials may continue only to prove them:
@@ -808,7 +831,7 @@ async fn handle_inner(
         .await
         .is_some();
     if ip_blocked && !presents_token {
-        return Err(ApiError::blocked());
+        return Err(ApiError::blocked(&cfg.messages));
     }
 
     // Per-IP rate limit, before anything that can emit an event, so an
@@ -1108,9 +1131,9 @@ async fn handle_inner(
     };
     let key = match outcome {
         AuthOutcome::Ok(idx) => Some(state.inner.auth.key(idx).clone()),
-        AuthOutcome::Anonymous if ip_blocked => return Err(ApiError::blocked()),
+        AuthOutcome::Anonymous if ip_blocked => return Err(ApiError::blocked(&cfg.messages)),
         AuthOutcome::Anonymous => None,
-        AuthOutcome::Failed if ip_blocked => return Err(ApiError::blocked()),
+        AuthOutcome::Failed if ip_blocked => return Err(ApiError::blocked(&cfg.messages)),
         AuthOutcome::Failed => {
             let block = state
                 .registry()
@@ -1186,7 +1209,7 @@ async fn handle_inner(
             .await
             .is_some()
     {
-        return Err(ApiError::blocked());
+        return Err(ApiError::blocked(&cfg.messages));
     }
 
     // 7. Rate limits by identity. JWT users (D13) each have a bucket at
@@ -1768,7 +1791,7 @@ async fn handle_inner(
             return Err(if inspection_failed {
                 inspection_error(&result.failures)
             } else {
-                media_blocked(&media_rules)
+                media_blocked(&cfg.messages, &media_rules)
             });
         }
     } else if (matches!(action, Action::AllowWithAlert | Action::Redact(_)) && !findings.is_empty())
@@ -1792,6 +1815,22 @@ async fn handle_inner(
             .with_shadow(shadow);
         state.registry().publish(&ev).await;
     }
+
+    // 9b. Request-side DLP (`inbound.dlp`): personal data, credentials and
+    // keywords. Not attack detection (no strike, no risk score); an attack
+    // block above takes precedence. Its own switch: it applies under
+    // `inbound.action: off` too, while shadow mode and `inbound.action:
+    // alert` only record.
+    prompt_dlp(
+        &cx,
+        &mut prepared,
+        resp_native.as_mut(),
+        &media.opaque,
+        timeout,
+        shadow,
+        (trusted_messages, system_replaced),
+    )
+    .await?;
 
     // 10. Token quota (D68/D69): input estimate + max_tokens x n must fit
     // in the key's daily/monthly quota (per-key overrides first) and, when
@@ -1929,6 +1968,207 @@ async fn handle_inner(
     forward_generation(state, endpoint, &path, body, prepared.stream, rctx, held).await
 }
 
+// ------------------------------------------------------------- prompt DLP
+
+/// Rule id of the request-side DLP's inspection failures.
+const RULE_PROMPT_DLP_FAILURE: &str = "prompt_dlp_failure";
+
+/// The forwarded bodies of a request for the request-side DLP rewrite: the
+/// native body of an Ollama route / the Responses API, else the OpenAI
+/// body.
+fn dlp_bodies<'a>(
+    body: &'a mut serde_json::Map<String, Value>,
+    native: Option<&'a mut crate::ollama::NativeRequest>,
+    resp: Option<&'a mut crate::responses_api::Native>,
+    (trusted_messages, system_replaced): (usize, bool),
+) -> crate::prompt_dlp::BodyRef<'a> {
+    use crate::prompt_dlp::BodyRef;
+    if let Some(n) = native {
+        let (body, trusted_messages, trusted_fields) = n.dlp_target(system_replaced);
+        return BodyRef {
+            body,
+            trusted_messages,
+            trusted_fields,
+        };
+    }
+    if let Some(n) = resp {
+        let (body, trusted_fields) = n.dlp_target(system_replaced);
+        return BodyRef {
+            body,
+            trusted_messages: 0,
+            trusted_fields,
+        };
+    }
+    BodyRef {
+        body,
+        trusted_messages,
+        trusted_fields: &[],
+    }
+}
+
+/// Step 9b: request-side DLP (see `crate::prompt_dlp`). Refuses the
+/// request (403 `sensitive_data_blocked`) for judged `block` matches,
+/// rewrites the forwarded body for `redact` matches, publishes one event
+/// per request; never records a block-list violation or a risk verdict.
+/// `shadow`: record only. An inspection failure follows `failure_policy`
+/// like a detector failure (closed: 503 `inspection_unavailable`, no
+/// strike; open: forwarded unchanged).
+async fn prompt_dlp(
+    cx: &Ctx<'_>,
+    prepared: &mut crate::request::Prepared,
+    mut resp: Option<&mut crate::responses_api::Native>,
+    opaque: &[usize],
+    deadline: Duration,
+    shadow: bool,
+    trust: (usize, bool),
+) -> Result<(), ApiError> {
+    use crate::prompt_dlp::{self as dlp, Job};
+    let state = cx.state;
+    let cfg = state.config();
+    let dcfg = &cfg.inbound.dlp;
+    let inspectors = &state.registry().prompt_inspectors;
+    if !dcfg.active() || inspectors.is_empty() {
+        return Ok(());
+    }
+    let rewrite = dcfg.redacts() && !shadow;
+    let mut job = Job::new(dcfg, &prepared.segments, rewrite);
+    if rewrite {
+        let mut b = [dlp_bodies(
+            &mut prepared.body,
+            prepared.native.as_mut(),
+            resp.as_deref_mut(),
+            trust,
+        )];
+        job.set_body_texts(dlp::collect(&mut b, &dcfg.roles));
+    }
+    if job.is_empty() {
+        return Ok(());
+    }
+    let scanned = match dlp::scan(inspectors, job, deadline).await {
+        Ok(s) => s,
+        Err(failure) => {
+            let closed = state.fail_closed();
+            let finding = Finding::new(
+                dlp::FAILURE_ID,
+                RULE_PROMPT_DLP_FAILURE,
+                Category::DetectorFailure,
+                DetMethod::Deterministic,
+                1.0,
+            )
+            .with_stage(Stage::RequestPrompt)
+            .with_evidence(failure.error().to_string());
+            let ev = cx
+                .event(
+                    EventKind::SystemDegraded,
+                    Stage::RequestPrompt,
+                    if closed {
+                        Action::Block {
+                            reason: "detector_failure".into(),
+                        }
+                    } else {
+                        Action::Allow
+                    },
+                )
+                .with_severity(Severity::High)
+                .with_model(prepared.model.clone())
+                .with_findings(vec![finding])
+                .with_shadow(shadow)
+                .with_reason(if closed {
+                    "prompt DLP failure (fail-closed)"
+                } else {
+                    "prompt DLP failure (fail-open)"
+                });
+            state.registry().publish(&ev).await;
+            if closed && !shadow {
+                return Err(inspection_error(&[(dlp::FAILURE_ID, failure.error())]));
+            }
+            return Ok(());
+        }
+    };
+    let verdict = dlp::verdict(&scanned, &prepared.segments, opaque);
+    if verdict.blocks() {
+        let mut findings = verdict.block.clone();
+        findings.extend(verdict.alert.iter().cloned());
+        let more = dlp::cap(&mut findings);
+        let kinds: Vec<String> = verdict
+            .block_kinds
+            .iter()
+            .map(|(k, n)| format!("{k}={n}"))
+            .collect();
+        let mut reason = format!("sensitive data in request ({})", kinds.join(", "));
+        if more > 0 {
+            reason.push_str(&format!(" (+{more} more findings)"));
+        }
+        let ev = cx
+            .event(
+                EventKind::InboundBlocked,
+                Stage::RequestPrompt,
+                Action::Block {
+                    reason: "sensitive_data".into(),
+                },
+            )
+            .with_severity(Severity::Medium)
+            .with_model(prepared.model.clone())
+            .with_findings(findings)
+            .with_shadow(shadow)
+            .with_reason(reason);
+        state.registry().publish(&ev).await;
+        if shadow {
+            return Ok(());
+        }
+        return Err(ApiError::sensitive_data(&cfg.messages, &verdict.kinds()));
+    }
+    if rewrite {
+        let native = prepared.native.is_some();
+        let openai = !native && resp.is_none();
+        let changed = {
+            let mut b = [dlp_bodies(
+                &mut prepared.body,
+                prepared.native.as_mut(),
+                resp,
+                trust,
+            )];
+            dlp::rewrite(&mut b, &dcfg.roles, &scanned)
+        };
+        if changed.first() == Some(&true) {
+            if native {
+                if let Some(n) = prepared.native.as_mut() {
+                    n.mark_modified();
+                }
+            } else if openai {
+                prepared.modified = true;
+            }
+        }
+        dlp::redact_segments(&scanned, &mut prepared.segments, opaque);
+    }
+    if !verdict.alert.is_empty() {
+        let mut findings = verdict.alert;
+        let total = findings.len();
+        let more = dlp::cap(&mut findings);
+        let mut reason = format!(
+            "sensitive data in request ({} redacted, {} alert)",
+            verdict.redacted,
+            total - verdict.redacted
+        );
+        if more > 0 {
+            reason.push_str(&format!(" (+{more} more findings)"));
+        }
+        let ev = cx
+            .event(
+                EventKind::InboundAlert,
+                Stage::RequestPrompt,
+                Action::AllowWithAlert,
+            )
+            .with_severity(Severity::Low)
+            .with_model(prepared.model.clone())
+            .with_findings(findings)
+            .with_shadow(shadow)
+            .with_reason(reason);
+        state.registry().publish(&ev).await;
+    }
+    Ok(())
+}
+
 // ------------------------------------------------------------------ media
 
 /// Detector id of media findings (signals and item sources).
@@ -1943,6 +2183,10 @@ struct MediaOutcome {
     /// `(segment index, source finding)` for every item whose text was
     /// added as a segment.
     sources: Vec<(usize, Finding)>,
+    /// Segment indices (ascending) of text from items forwarded as media
+    /// (images re-encoded, not replaced by text): the request-side DLP
+    /// cannot rewrite them.
+    opaque: Vec<usize>,
 }
 
 impl MediaOutcome {
@@ -1960,9 +2204,9 @@ impl MediaOutcome {
 
 /// 403 for a request blocked by the policy: `media_attack_detected` naming
 /// the media rules when media signals are among the reasons.
-fn media_blocked(rules: &[String]) -> ApiError {
+fn media_blocked(messages: &shield_config::MessagesConfig, rules: &[String]) -> ApiError {
     if rules.is_empty() {
-        return ApiError::blocked();
+        return ApiError::blocked(messages);
     }
     let mut rules: Vec<&str> = rules.iter().map(String::as_str).collect();
     rules.sort_unstable();
@@ -2208,6 +2452,9 @@ async fn inspect_media(
             }
         }
         for text in texts.into_iter().filter(|t| !t.trim().is_empty()) {
+            if matches!(insp.forward, Forward::Bytes { .. }) {
+                out.opaque.push(prepared.segments.len());
+            }
             out.sources.push((prepared.segments.len(), source()));
             prepared.segments.push(crate::request::Segment {
                 stage: it.carrier.stage,

@@ -2948,6 +2948,7 @@ dependencies = [
  "shield-proxy",
  "tokio",
  "tracing",
+ "unicode-normalization",
  "url",
  "uuid",
 ]
@@ -3128,6 +3129,7 @@ dependencies = [
  "shield-config",
  "shield-core",
  "shield-detect",
+ "shield-dlp",
  "shield-history",
  "shield-media",
  "subtle",

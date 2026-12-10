@@ -28,6 +28,7 @@ mod ollama;
 pub mod origin;
 mod pipeline;
 pub mod probe;
+mod prompt_dlp;
 mod quota;
 mod ratelimit;
 pub mod reload;

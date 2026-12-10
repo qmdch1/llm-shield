@@ -1034,7 +1034,7 @@ pub enum PiiMask {
 }
 
 /// Applies [`PiiMask::Full`] to a partially masked value.
-fn mask_fully(kind: Kind, masked: &str) -> String {
+pub(crate) fn mask_fully(kind: Kind, masked: &str) -> String {
     if kind == Kind::Email {
         return match masked.split_once('@') {
             Some((_, domain)) => format!("***@{domain}"),

@@ -35,7 +35,6 @@ use serde_json::{json, Map, Value};
 use shield_core::InspectCtx;
 
 use super::{Hold, Route};
-use crate::error::RESPONSE_BLOCKED_MESSAGE;
 use crate::quota::StreamMeter;
 use crate::request::Endpoint;
 use crate::sse::{SseParser, StreamInspector, Upstream, UpstreamFailure};
@@ -310,6 +309,8 @@ pub(crate) struct ToNdjson {
     ended: bool,
     shared: Arc<Mutex<Shared>>,
     writer: Option<EventWriter>,
+    /// Error text of a blocked answer (`messages.response_blocked()`).
+    notice: String,
 }
 
 impl ToNdjson {
@@ -318,6 +319,7 @@ impl ToNdjson {
         model: Option<String>,
         shared: Arc<Mutex<Shared>>,
         padding: bool,
+        notice: String,
     ) -> Self {
         Self {
             generate,
@@ -331,6 +333,7 @@ impl ToNdjson {
             ended: false,
             shared,
             writer: padding.then(|| EventWriter::new(true)),
+            notice,
         }
     }
 
@@ -391,7 +394,8 @@ impl ToNdjson {
         for c in choices {
             let finish = c.get("finish_reason").and_then(Value::as_str);
             if finish == Some("content_filter") {
-                self.error_line(RESPONSE_BLOCKED_MESSAGE, out);
+                let notice = self.notice.clone();
+                self.error_line(&notice, out);
                 return;
             }
             if let Some(Value::Object(d)) = c.get("delta") {
@@ -666,7 +670,13 @@ pub(super) fn stream(
         Some(permit),
     )
     .with_meter(meter, false);
-    let conv = ToNdjson::new(generate, model, shared, state.config().stream.padding);
+    let conv = ToNdjson::new(
+        generate,
+        model,
+        shared,
+        state.config().stream.padding,
+        state.config().messages.response_blocked(),
+    );
     let body = client_body(
         state,
         request_id,
@@ -943,6 +953,7 @@ pub(super) fn rebuild_embeddings(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::RESPONSE_BLOCKED_MESSAGE as BLOCKED;
 
     fn lines(b: &[u8]) -> Vec<Value> {
         b.split(|c| *c == b'\n')
@@ -1021,7 +1032,7 @@ mod tests {
                 .as_object()
                 .unwrap(),
         );
-        let mut c = ToNdjson::new(false, Some("m".into()), shared, false);
+        let mut c = ToNdjson::new(false, Some("m".into()), shared, false, BLOCKED.into());
         let mut out = Vec::new();
         for e in [
             json!({"choices":[{"index":0,"delta":{"role":"assistant","content":"Hi"}}]}),
@@ -1055,7 +1066,7 @@ mod tests {
             json!({"choices":[{"index":0,"delta":{},"finish_reason":"content_filter"}]}),
             json!({"error":{"message":"upstream failed","type":"server_error"}}),
         ] {
-            let mut c = ToNdjson::new(true, None, Default::default(), true);
+            let mut c = ToNdjson::new(true, None, Default::default(), true, BLOCKED.into());
             let mut ev = Vec::new();
             write_event(&mut ev, &e);
             let l = lines(&c.push(&ev));
@@ -1064,7 +1075,7 @@ mod tests {
             assert!(l[0].get("obfuscation").is_some(), "padded");
         }
         // Ended without [DONE]: incomplete.
-        let mut c = ToNdjson::new(true, None, Default::default(), false);
+        let mut c = ToNdjson::new(true, None, Default::default(), false, BLOCKED.into());
         assert!(lines(&c.finish())[0]["error"].is_string());
     }
 

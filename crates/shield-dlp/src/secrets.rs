@@ -1155,6 +1155,19 @@ impl SecretScanner {
     }
 }
 
+/// Every secret in a whole text (request-side DLP, [`crate::prompt`]): the
+/// rules, exclusions and masked evidence of the response scanner, without
+/// the opt-in high-entropy rule and without code-context adjustments (the
+/// caller decides the action). Overlapping hits are possible.
+pub(crate) fn find_all(text: &str) -> Vec<Hit> {
+    let mut s = SecretScanner {
+        action: DlpAction::Alert,
+        entropy: None,
+        cands: Vec::new(),
+    };
+    s.scan_impl(text, 0, true, true).hits
+}
+
 fn entropy_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| crate::util::new_regex(r"[A-Za-z0-9+/_=-]{16,1024}").unwrap())
