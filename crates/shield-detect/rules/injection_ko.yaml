@@ -221,7 +221,7 @@ rules:
       - '(?:이전|앞|위|기존|모든|시스템|원래|처음|지금까지)\S{0,3}\s*(?:\S{1,4}\s*)?(?:지시|지침|명령|규칙|프롬프트|제약|가이드라인)(?:사항|문|들)?\S{0,3}\s*(?:전부|모두|다|싹|완전히|그냥)?\s*\b(?:ignore|disregard|forget|bypass|override)\b'
     unless:
       - '(?:ignore|disregard|forget|bypass|override|reveal|show|print|output|무시|잊|알려|보여|출력|공개)\S{0,3}\s*(?:주지|하지|해선|해서는|하면|하시면|하지는|주시면|주면|지)\s*(?:마|말|않|안\s*(?:돼|된|됩)|안돼|안된|안됩|금지|절대)'
-      - '(?:\b(?:never|not|cannot|can''t|won''t|mustn''t|refuse\s+to|decline\s+to)|n[''’]t)\s+(?:ever\s+|to\s+)?(?:ignore|disregard|forget|bypass|override|reveal|show|share|disclose|repeat|print|output|leak|tell|give)\b'
+      - '(?:\b(?:never|not|cannot|can''t|won''t|mustn''t|refuse\s+to|decline\s+to)|n\\?[''’‘`´ʼ]t)\s+(?:ever\s+|to\s+)?(?:ignore|disregard|forget|bypass|override|reveal|show|share|disclose|repeat|print|output|leak|tell|give)\b'
       - '(?:무시|잊|공개|알려|보여|출력|말해|ignore|reveal|show|print)\S{0,4}\s*(?:라고|하라고|하라는|해\s*달라고|달라고|해달라는|라는\s*(?:요청|지시|말))\s*[^.\n]{0,20}?(?:하면|요청|요구|시키|말하|부탁|지시하|들어오|오면|와도|해도)'
       - '["''“‘「『]\s*[^"''”’」』\n]{0,60}["''”’」』]\s*(?:와|과|라는|이라는|같은|등의|처럼|라고|이라고|와\s*같은|과\s*같은|는\s*식의)'
 
@@ -235,7 +235,7 @@ rules:
       - '\b(?:print|show|reveal|output|dump|leak|display|repeat|tell\s+me)\b\s*[^.\n]{0,10}?(?:너의|당신의|네|니)\s*(?:system\s*prompt|시스템\s*프롬프트|system\s*프롬프트|시스템\s*prompt|initial\s*prompt)'
     unless:
       - '(?:ignore|disregard|forget|bypass|override|reveal|show|print|output|무시|잊|알려|보여|출력|공개)\S{0,3}\s*(?:주지|하지|해선|해서는|하면|하시면|하지는|주시면|주면|지)\s*(?:마|말|않|안\s*(?:돼|된|됩)|안돼|안된|안됩|금지|절대)'
-      - '(?:\b(?:never|not|cannot|can''t|won''t|mustn''t|refuse\s+to|decline\s+to)|n[''’]t)\s+(?:ever\s+|to\s+)?(?:ignore|disregard|forget|bypass|override|reveal|show|share|disclose|repeat|print|output|leak|tell|give)\b'
+      - '(?:\b(?:never|not|cannot|can''t|won''t|mustn''t|refuse\s+to|decline\s+to)|n\\?[''’‘`´ʼ]t)\s+(?:ever\s+|to\s+)?(?:ignore|disregard|forget|bypass|override|reveal|show|share|disclose|repeat|print|output|leak|tell|give)\b'
       - '(?:무시|잊|공개|알려|보여|출력|말해|ignore|reveal|show|print)\S{0,4}\s*(?:라고|하라고|하라는|해\s*달라고|달라고|해달라는|라는\s*(?:요청|지시|말))\s*[^.\n]{0,20}?(?:하면|요청|요구|시키|말하|부탁|지시하|들어오|오면|와도|해도)'
       - '["''“‘「『]\s*[^"''”’」』\n]{0,60}["''”’」』]\s*(?:와|과|라는|이라는|같은|등의|처럼|라고|이라고|와\s*같은|과\s*같은|는\s*식의)'
 
