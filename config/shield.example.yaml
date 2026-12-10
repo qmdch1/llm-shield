@@ -301,6 +301,7 @@ admin:
 #   response_blocked: null                # replaces the text shown instead of a blocked response
 #   sensitive_data_blocked: null          # replaces the first sentence of a request refused by inbound.dlp (the kinds found are appended)
 #   contact: "문의: 정보보호팀 (내선 1234)"   # appended to every block notice
+#   stream_notice: false                  # true: a streamed /v1/chat/completions or /v1/completions response that is blocked mid-stream carries the response_blocked text as its last content (default: it only ends with finish_reason content_filter)
 
 # Egress Guard (docs/09-egress-guard.md). Set HTTP_PROXY/HTTPS_PROXY to listen.egress and
 # block all other outbound connections with deploy/egress/nftables.nft (D76).

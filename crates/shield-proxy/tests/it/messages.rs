@@ -9,7 +9,7 @@ use crate::responses_common;
 
 use std::sync::Arc;
 
-use common::{chat_body, parse_sse, DummyDetector, NeedleFactory};
+use common::{chat_body, delta_text, parse_sse, DummyDetector, NeedleFactory};
 use serde_json::{json, Value};
 use shield_core::Registry;
 
@@ -71,6 +71,41 @@ async fn korean_notices_on_chat_completions() {
         .await
         .unwrap();
     assert_eq!(v["choices"][0]["text"], KO_RESPONSE_BLOCKED);
+}
+
+/// `messages.stream_notice`: the chunk that ends a blocked stream carries
+/// the notice as its last content; without the setting the stream has no
+/// such text (tested above). The `/v1/completions` shape is covered by the
+/// stream inspector's unit tests.
+#[tokio::test]
+async fn a_blocked_stream_can_carry_the_notice() {
+    let s = common::start(|y| korean(y) + "  stream_notice: true\n", detect_and_dlp).await;
+    let notice = format!("\n\n{KO_RESPONSE_BLOCKED}");
+
+    s.mock.set_pieces(&["fine ", "TOP", "SECRET more"]);
+    let text = s.chat(chat_body("hi", true)).await.text().await.unwrap();
+    let (chunks, done) = parse_sse(&text);
+    assert!(done, "{text}");
+    assert!(!text.contains("TOPSECRET"));
+    let last = chunks
+        .iter()
+        .find(|c| c["choices"][0]["finish_reason"] == "content_filter")
+        .unwrap_or_else(|| panic!("no content_filter chunk: {text}"));
+    assert_eq!(last["choices"][0]["delta"]["content"], notice.as_str());
+    // What the user reads ends with the notice: nothing follows it.
+    let shown = delta_text(&chunks);
+    assert!(shown.ends_with(&notice), "{shown:?}");
+    assert!(
+        !shown.contains("TOP") && !shown.contains("more"),
+        "{shown:?}"
+    );
+
+    // A stream that is not blocked is untouched.
+    s.mock.set_pieces(&["all ", "fine"]);
+    let text = s.chat(chat_body("hi", true)).await.text().await.unwrap();
+    let (chunks, _) = parse_sse(&text);
+    assert_eq!(delta_text(&chunks), "all fine");
+    assert!(!text.contains(KO_RESPONSE_BLOCKED));
 }
 
 #[tokio::test]

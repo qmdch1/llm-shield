@@ -783,6 +783,9 @@ impl StreamInspector {
     }
 
     /// Terminates the stream with a `content_filter` finish for every choice.
+    /// With `messages.stream_notice` that last chunk also carries the block
+    /// notice as content (after a blank line: text may already be on the
+    /// client's screen), so the user is told why the answer stops.
     fn block_now(&mut self, index: u64) {
         self.tracker.blocked = true;
         self.stash.clear();
@@ -790,10 +793,21 @@ impl StreamInspector {
         if !indices.contains(&index) {
             indices.push(index);
         }
+        let notice: Vec<(FieldKey, String)> = {
+            let cfg = self.state.config();
+            if cfg.messages.stream_notice {
+                vec![(
+                    FieldKey::Content,
+                    format!("\n\n{}", cfg.messages.response_blocked()),
+                )]
+            } else {
+                Vec::new()
+            }
+        };
         let mut chunk = self.chunk_template();
         let choices: Vec<Value> = indices
             .iter()
-            .map(|i| self.choice_value(*i, &[], Some("content_filter")))
+            .map(|i| self.choice_value(*i, &notice, Some("content_filter")))
             .collect();
         chunk.insert("choices".into(), Value::Array(choices));
         self.push_data(&Value::Object(chunk));
@@ -1488,6 +1502,67 @@ mod tests {
         // Nothing after the block point reached the client.
         assert!(!text.contains(" w49"), "{text}");
         assert!(text.matches("poem").count() < 60);
+    }
+
+    /// The chunk that ends a blocked stream: no text by default, the block
+    /// notice with `messages.stream_notice` (as `delta.content` on chat
+    /// completions, as `text` on completions).
+    #[tokio::test]
+    async fn the_block_chunk_carries_the_notice_when_configured() {
+        const BLOCK: &str = "stream:\n  loop_breaker:\n    action: block\n";
+        const NOTICE: &str = "messages: { stream_notice: true, contact: 'ext. 1234' }\n";
+        let mut p = vec!["Here is a poem: ".to_string()];
+        for _ in 0..100 {
+            p.push("po".into());
+            p.push("em ".into());
+        }
+        let last_chunk = |body: Vec<Bytes>| -> Value {
+            let events = normalized(&body);
+            let n = events.len();
+            assert_eq!(events[n - 1], Value::String("data: [DONE]".into()));
+            events[n - 2].clone()
+        };
+
+        // Chat completions, default: the stream only ends.
+        let last = last_chunk(collect(inspector(state(BLOCK), ready(items(&p)))).await);
+        assert_eq!(last["choices"][0]["finish_reason"], "content_filter");
+        assert_eq!(last["choices"][0]["delta"], json!({}));
+
+        // Chat completions with the notice.
+        let extra = format!("{BLOCK}{NOTICE}");
+        let last = last_chunk(collect(inspector(state(&extra), ready(items(&p)))).await);
+        assert_eq!(last["choices"][0]["finish_reason"], "content_filter");
+        let want = format!("\n\n{} ext. 1234", shield_config::RESPONSE_BLOCKED_EN);
+        assert_eq!(last["choices"][0]["delta"]["content"], want.as_str());
+
+        // Completions: the same text in `text`.
+        let completion_items: Vec<Bytes> = p
+            .iter()
+            .map(|t| {
+                let v = json!({"id":"c1","object":"text_completion","created":1,"model":"m",
+                    "choices":[{"index":0,"text":t,"logprobs":null,"finish_reason":null}]});
+                Bytes::from(format!("data: {v}\n\n"))
+            })
+            .chain([Bytes::from_static(b"data: [DONE]\n\n")])
+            .collect();
+        let source = Source::from_peer(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let ctx = InspectCtx::new(
+            uuid::Uuid::nil(),
+            source,
+            Stage::ResponseChunk,
+            "/v1/completions",
+        );
+        let st = StreamInspector::new(
+            state(&extra),
+            Endpoint::Completions,
+            ready(completion_items),
+            ctx,
+            None,
+            None,
+        );
+        let last = last_chunk(collect(st).await);
+        assert_eq!(last["choices"][0]["finish_reason"], "content_filter");
+        assert_eq!(last["choices"][0]["text"], want.as_str());
     }
 }
 

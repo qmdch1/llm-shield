@@ -32,6 +32,16 @@ pub struct MessagesConfig {
     /// Appended to every block notice, e.g. where users can ask for help.
     #[serde(default)]
     pub contact: Option<String>,
+    /// A streamed OpenAI-shaped response (`/v1/chat/completions`,
+    /// `/v1/completions`) that is blocked mid-stream ends with
+    /// `finish_reason: "content_filter"`. `true`: the chunk that ends it
+    /// also carries the `response_blocked` text as its last piece of
+    /// content, so a chat UI shows why the answer stops. `false`
+    /// (default): no text, the stream shape of releases without this
+    /// setting. Buffered responses, Ollama's native routes and the
+    /// Responses API always carry the text.
+    #[serde(default)]
+    pub stream_notice: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

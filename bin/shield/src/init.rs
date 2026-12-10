@@ -869,7 +869,9 @@ fn render(spec: &ConfigSpec<'_>, enterprise: Option<&Enterprise<'_>>) -> String 
         }
     }
     if enterprise.is_some() {
-        y.push_str("messages: { language: ko }\n");
+        y.push_str(
+            "# Block notices in Korean; a streamed answer that is blocked ends with the notice\n# text. Add `contact:` (e.g. the help desk) so users know where to ask.\nmessages: { language: ko, stream_notice: true }\n",
+        );
         y.push_str(
             "# Send security events, the administrator audit trail and the access records to\n# your SIEM (checks LOG-04 / LOG-05 / LOG-07 of `shield doctor --compliance`):\n# siem:\n#   targets:\n#     - address: \"siem.corp.local:6514\"\n#       transport: tls          # udp | tcp | tls\n#       format: cef             # cef | json\n#       tls: { ca: /etc/shield/tls/siem-ca.pem }\n#   admin_audit: true\n#   access_log: true          # one message per API request (never the prompt)\n",
         );
