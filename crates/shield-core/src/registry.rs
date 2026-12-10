@@ -7,6 +7,7 @@ use crate::blocklist::{BlockList, NoopBlockList};
 use crate::detector::Detector;
 use crate::event::SecurityEvent;
 use crate::inspect::ResponseInspectorFactory;
+use crate::inspect_cache::InspectCache;
 use crate::moderate::ResponseModerator;
 use crate::normalize::{IdentityNormalizer, Normalizer};
 use crate::policy::{PolicyEngine, ThresholdPolicy};
@@ -39,6 +40,9 @@ pub struct Registry {
     /// Request-side data inspectors (`inbound.dlp`): personal data,
     /// credentials and keywords in prompts. Empty = no request-side DLP.
     pub prompt_inspectors: Vec<Arc<dyn PromptInspector>>,
+    /// Inbound inspection result cache (`inbound.inspect_cache_mb`), built
+    /// with the normalizer and detectors it covers. `None` = no cache.
+    pub inspect_cache: Option<Arc<InspectCache>>,
 }
 
 impl Default for Registry {
@@ -53,6 +57,7 @@ impl Default for Registry {
             blocklist: Arc::new(NoopBlockList),
             active_requests: ActiveRequestTable::new(),
             prompt_inspectors: Vec::new(),
+            inspect_cache: None,
         }
     }
 }
@@ -109,6 +114,12 @@ impl Registry {
     /// Request-side data inspectors run in registration order.
     pub fn with_prompt_inspector(mut self, p: Arc<dyn PromptInspector>) -> Self {
         self.prompt_inspectors.push(p);
+        self
+    }
+
+    /// Inbound inspection result cache (see [`InspectCache`]).
+    pub fn with_inspect_cache(mut self, c: Arc<InspectCache>) -> Self {
+        self.inspect_cache = Some(c);
         self
     }
 
