@@ -132,13 +132,15 @@ impl LiveState {
 /// A snapshot ready for [`LiveState::install_prepared`].
 pub struct PreparedSnapshot(Arc<Snapshot>);
 
-/// A fresh registry (detectors, policy, response inspectors and moderators
-/// built from the new configuration) that keeps the block list, the event
-/// sinks (history outbox first) and the active request table of `old`.
+/// A fresh registry (detectors, policy, prompt inspectors, response
+/// inspectors and moderators built from the new configuration) that keeps
+/// the block list, the event sinks (history outbox first), the access
+/// record receivers and the active request table of `old`.
 pub fn carry_registry(old: &Registry, fresh: Registry) -> Registry {
     Registry {
         blocklist: old.blocklist.clone(),
         sinks: old.sinks.clone(),
+        recorders: old.recorders.clone(),
         active_requests: old.active_requests.clone(),
         ..fresh
     }

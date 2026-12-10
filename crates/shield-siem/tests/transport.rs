@@ -180,6 +180,19 @@ async fn only_unfixable_problems_fail_start() {
     let e = tls(json!({ "server_name": "not a name" })).expect_err("name");
     assert!(matches!(e, SiemError::ServerName { .. }), "{e}");
 
+    // `check` reports the same problems without starting anything.
+    let check = |tls: Value| {
+        shield_siem::check(&config(
+            json!([{ "address": "127.0.0.1:6514", "transport": "tls", "tls": tls }]),
+        ))
+    };
+    let e = check(json!({ "ca": dir.path().join("missing.pem") })).expect_err("no CA");
+    assert!(matches!(e, SiemError::Tls { .. }), "{e}");
+    let e = check(json!({ "server_name": "not a name" })).expect_err("name");
+    assert!(matches!(e, SiemError::ServerName { .. }), "{e}");
+    assert!(shield_siem::check(&SiemConfig::default()).is_ok());
+    assert!(shield_siem::check(&config(json!([{ "address": unresolvable() }]))).is_ok());
+
     // An unreachable collector is not an error, nor is an unknown name.
     for address in [closed_port().await.to_string(), unresolvable()] {
         let siem = start(&config(json!([{ "address": address }])));

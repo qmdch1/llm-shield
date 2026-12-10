@@ -30,7 +30,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing_subscriber::EnvFilter;
 
-use crate::preflight::{Preflight, ADMIN, EGRESS, KERNEL_DROP};
+use crate::preflight::{Preflight, ADMIN, EGRESS, KERNEL_DROP, SIEM};
 #[derive(Debug, Parser)]
 #[command(
     name = "shield",
@@ -108,6 +108,8 @@ struct Services {
     auto_block: Arc<shield_block::AutoBlock>,
     /// The guard model's registry parts (kept by reloads).
     guard: reload::GuardParts,
+    /// Syslog forwarding (`siem`), when a target is configured.
+    siem: Option<shield_siem::Siem>,
 }
 
 /// Optional components that are not running, `(component, reason)`;
@@ -179,11 +181,54 @@ async fn build_registry(
         .await
         .context("starting notifier")?;
 
-    let registry = shield_detect::register(Registry::new(), cfg)?
+    // Syslog forwarding (SIEM). Optional: a target that cannot be set up
+    // (unreadable TLS files) leaves forwarding off, never the proxy. An
+    // unreachable collector is not an error: its sender keeps retrying.
+    let siem = if pf.is_disabled(SIEM) {
+        None
+    } else {
+        let opts = shield_siem::SiemOptions {
+            node: cfg.notify.node.clone(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        };
+        match shield_siem::start(&cfg.siem, opts) {
+            Ok(siem) => {
+                if let Some(s) = &siem {
+                    tracing::info!(
+                        targets = s.stats().len(),
+                        admin_audit = cfg.siem.admin_audit,
+                        access_log = cfg.siem.access_log,
+                        "syslog forwarding started"
+                    );
+                }
+                siem
+            }
+            Err(e) => {
+                disable(
+                    degraded,
+                    SIEM,
+                    format!("{e}; syslog forwarding is NOT started (the proxy runs normally)"),
+                );
+                None
+            }
+        }
+    };
+
+    // Sinks: history first (the outbox), then syslog, then the log. Access
+    // records: the history store (`request_log`), and syslog when
+    // `siem.access_log` is on.
+    let mut registry = shield_detect::register(Registry::new(), cfg)?
         .with_policy(Arc::new(shield_policy::WeightedPolicy::new(cfg)?))
         .with_blocklist(auto_block.clone())
         .with_sink(history_sink.clone())
-        .with_sink(Arc::new(TracingSink));
+        .with_recorder(history_sink.clone());
+    if let Some(s) = &siem {
+        registry = registry.with_sink(s.event_sink());
+        if let Some(r) = s.recorder() {
+            registry = registry.with_recorder(r);
+        }
+    }
+    let registry = registry.with_sink(Arc::new(TracingSink));
     let registry = register_dlp(registry, &cfg.response_dlp, pf, degraded)?;
     let (nd, nm) = (registry.detectors.len(), registry.response_moderators.len());
     let registry = shield_guard::register(registry, cfg).context("guard model")?;
@@ -231,6 +276,16 @@ async fn build_registry(
                             "no admin tokens configured; admin API refuses all requests"
                         );
                     }
+                    // The admin audit trail also leaves the machine, and
+                    // the forwarder's state shows in status and metrics.
+                    if let Some(s) = &siem {
+                        if let Some(sink) = s.audit_sink() {
+                            state = state.with_audit_sink(sink);
+                        }
+                        let s = s.clone();
+                        state = state
+                            .with_status_source("siem", Arc::new(move || siem_status(&s.stats())));
+                    }
                     Some(state)
                 }
                 Err(e) => {
@@ -255,8 +310,30 @@ async fn build_registry(
             admin,
             auto_block,
             guard,
+            siem,
         },
     ))
+}
+
+/// `siem` of `/admin/status` and `/admin/metrics`: one object per target.
+fn siem_status(stats: &[shield_siem::SiemTargetStats]) -> serde_json::Value {
+    serde_json::Value::Array(
+        stats
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "name": t.name,
+                    "transport": t.transport,
+                    "connected": t.connected,
+                    "queued": t.queued,
+                    "sent": t.sent,
+                    "dropped": t.dropped,
+                    "failed": t.failed,
+                    "last_error": t.last_error,
+                })
+            })
+            .collect(),
+    )
 }
 
 /// Starts the nft worker for `auto_block.kernel_drop` (Linux nftables).
@@ -613,6 +690,8 @@ fn serve(path: &Path, mut config: Config) -> anyhow::Result<()> {
 
 /// Notifier stop budget (pending deliveries stay in the outbox).
 const NOTIFY_STOP: Duration = Duration::from_secs(2);
+/// Budget for sending the syslog messages still queued at shutdown.
+const SIEM_STOP: Duration = Duration::from_secs(2);
 /// Minimum stop budget for the notifier and the history store, even when
 /// the drain used the whole grace period.
 const MIN_STOP: Duration = Duration::from_millis(500);
@@ -637,6 +716,7 @@ async fn run(path: &Path, config: Config, pf: Preflight) -> anyhow::Result<()> {
         admin,
         auto_block,
         guard,
+        siem,
     } = services;
     // Response DLP parts already off (reported above): a reload may keep
     // them off, but must not switch off one that works.
@@ -819,6 +899,11 @@ async fn run(path: &Path, config: Config, pf: Preflight) -> anyhow::Result<()> {
     summaries.abort();
     TracingSink::flush_all_suppressed();
     let left = || deadline.saturating_duration_since(Instant::now());
+    // Syslog: send what is queued (events of the drained requests); what
+    // cannot be sent in time is lost (the history store keeps the events).
+    if let Some(siem) = siem {
+        siem.shutdown(left().min(SIEM_STOP).max(MIN_STOP)).await;
+    }
     // Pending deliveries stay in the outbox and resume on the next start.
     let budget = left().min(NOTIFY_STOP).max(MIN_STOP);
     if tokio::time::timeout(budget, notify.shutdown())

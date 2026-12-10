@@ -38,6 +38,8 @@ pub const ADMIN: &str = "admin";
 
 pub const KERNEL_DROP: &str = "kernel_drop";
 pub const EGRESS: &str = "egress";
+/// Syslog forwarding (`siem`).
+pub const SIEM: &str = "siem";
 
 /// Shortest `SHIELD_ADMIN_TOKEN` the admin API accepts.
 pub const MIN_ENV_TOKEN_CHARS: usize = 16;
@@ -127,6 +129,15 @@ impl Preflight {
                     ),
                 ));
             }
+        }
+        if let Err(e) = shield_siem::check(&cfg.siem) {
+            p.disabled.push((
+                SIEM,
+                format!(
+                    "{e}; syslog forwarding is NOT started (the proxy runs normally; fix it and \
+                     restart)"
+                ),
+            ));
         }
         if let Err(e) = shield_proxy::integrity_prompts(&cfg.integrity_probe) {
             p.disabled.push((

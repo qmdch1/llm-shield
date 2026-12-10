@@ -2796,6 +2796,7 @@ dependencies = [
  "shield-notify",
  "shield-policy",
  "shield-proxy",
+ "shield-siem",
  "tempfile",
  "tokio",
  "tokio-rustls",

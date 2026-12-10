@@ -35,7 +35,8 @@
 //! - the notifier (`Notifier::reconfigure`): `notify` digest window, rate
 //!   limit, backlog cap and targets; the outbox and delivery state are
 //!   kept;
-//! - the admin API: `admin.tokens` and `admin.allowed_hosts` (a request
+//! - the admin API: `admin.tokens` (with their roles, expiry and source
+//!   networks), `admin.allowed_hosts` and `admin.allowed_ips` (a request
 //!   already authenticated finishes; the next one uses the new set);
 //! - TLS certificate files of running listeners.
 //!
@@ -273,6 +274,7 @@ const RELOADABLE: &[Key] = &[
     // admin API; a request already authenticated finishes).
     key!("admin.tokens", admin.tokens),
     key!("admin.allowed_hosts", admin.allowed_hosts),
+    key!("admin.allowed_ips", admin.allowed_ips),
     // Stream shaping, tool policy.
     key!("stream", stream),
     key!("tool_guard", tool_guard),
@@ -568,7 +570,7 @@ mod tests {
              listen: { admin: '127.0.0.1:9001', shutdown_grace_s: 9 }\n\
              admin: { tls: { cert: /etc/d.pem, key: /etc/d.key }, max_connections: 9, \
                max_connections_per_ip: 3, allow_non_loopback: true, \
-               allowed_hosts: [admin.corp.example], \
+               allowed_hosts: [admin.corp.example], allowed_ips: [10.0.9.0/24], \
                tokens: [ { id: rotated, sha256: \
                  0000000000000000000000000000000000000000000000000000000000000001 } ] }\n\
              mode: shadow\nfailure_policy: open\n\

@@ -478,9 +478,18 @@ pub struct AdminState {
     pub reloader: Option<Arc<dyn Reloader>>,
     /// Receives one [`AdminAuditRecord`] per request (SIEM forwarding).
     audit_sink: Option<Arc<dyn AdminAuditSink>>,
+    /// State of other components for `/admin/status` and `/admin/metrics`
+    /// (see [`AdminState::with_status_source`]).
+    status_sources: Vec<(&'static str, StatusSource)>,
     auth_failures: Arc<AuthThrottle>,
     metrics_cache: Arc<tokio::sync::Mutex<Option<(Instant, Value)>>>,
 }
+
+/// Reads the current state of a component the admin API does not know
+/// itself (for example the syslog forwarder), as JSON. Called on every
+/// `/admin/status` and `/admin/metrics` request: it must be cheap and must
+/// not block.
+pub type StatusSource = Arc<dyn Fn() -> Value + Send + Sync>;
 
 impl AdminState {
     pub fn new(history: Arc<HistorySink>) -> Self {
@@ -496,6 +505,7 @@ impl AdminState {
             )))),
             reloader: None,
             audit_sink: None,
+            status_sources: Vec::new(),
             auth_failures: Arc::new(AuthThrottle::new()),
             metrics_cache: Arc::new(tokio::sync::Mutex::new(None)),
         }
@@ -576,6 +586,28 @@ impl AdminState {
     pub fn with_audit_sink(mut self, sink: Arc<dyn AdminAuditSink>) -> Self {
         self.audit_sink = Some(sink);
         self
+    }
+
+    /// Adds the state of another component to `GET /admin/status` and
+    /// `GET /admin/metrics` under `key` (for example `siem`: one object
+    /// per syslog target). The Prometheus text format exports the keys it
+    /// knows (see [`prometheus`]). A key the documents already use is
+    /// ignored.
+    pub fn with_status_source(mut self, key: &'static str, source: StatusSource) -> Self {
+        self.status_sources.push((key, source));
+        self
+    }
+
+    /// `doc` with every status source added (existing keys win).
+    fn with_sources(&self, mut doc: Value) -> Value {
+        if let Some(map) = doc.as_object_mut() {
+            for (key, source) in &self.status_sources {
+                if !map.contains_key(*key) {
+                    map.insert((*key).to_string(), source());
+                }
+            }
+        }
+        doc
     }
 
     /// Adds a plaintext token (stored hashed; role `admin`, no expiry, no
@@ -2056,7 +2088,7 @@ async fn metrics_doc(st: &AdminState) -> Result<Value, ApiError> {
         None => store.active_blocks().await?.len(),
     };
     let status = st.history.status();
-    Ok(json!({
+    Ok(st.with_sources(json!({
         "events_total": store.event_count_fast().await?,
         "request_log_total": counted["request_log_total"],
         "history_queue": st.history.stats().snapshot(),
@@ -2068,7 +2100,7 @@ async fn metrics_doc(st: &AdminState) -> Result<Value, ApiError> {
         "circuits": st.notifier.as_ref().map(|n| to_value(&n.circuits())),
         "notify": st.notifier.as_ref().map(|n| to_value(&n.stats())),
         "config_reload": st.reloader.as_ref().map(|r| to_value(&r.stats())),
-    }))
+    })))
 }
 
 // ---------------------------------------------------------------- reload
@@ -2111,11 +2143,11 @@ async fn status(State(st): State<AdminState>) -> ApiResult {
             "disabled_targets": disabled,
         })
     });
-    Ok(Json(json!({
+    Ok(Json(st.with_sources(json!({
         "ok": history.ok,
         "history": history,
         "notify": notify,
-    })))
+    }))))
 }
 
 #[cfg(test)]

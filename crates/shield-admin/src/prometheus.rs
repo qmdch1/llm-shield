@@ -217,6 +217,61 @@ const FAMILIES: &[Family] = &[
         sample: Sample::Number("/notify/backoff_remaining_s"),
     },
     Family {
+        name: "shield_siem_target_connected",
+        kind: "gauge",
+        help: "1 while a syslog (SIEM) target is connected (udp: once its socket exists).",
+        sample: Sample::PerItem {
+            pointer: "/siem",
+            id: "name",
+            label: "target",
+            field: "connected",
+        },
+    },
+    Family {
+        name: "shield_siem_target_queued",
+        kind: "gauge",
+        help: "Syslog messages waiting to be sent to a target.",
+        sample: Sample::PerItem {
+            pointer: "/siem",
+            id: "name",
+            label: "target",
+            field: "queued",
+        },
+    },
+    Family {
+        name: "shield_siem_target_sent_total",
+        kind: "counter",
+        help: "Syslog messages written to a target.",
+        sample: Sample::PerItem {
+            pointer: "/siem",
+            id: "name",
+            label: "target",
+            field: "sent",
+        },
+    },
+    Family {
+        name: "shield_siem_target_dropped_total",
+        kind: "counter",
+        help: "Syslog messages dropped because a target's queue was full.",
+        sample: Sample::PerItem {
+            pointer: "/siem",
+            id: "name",
+            label: "target",
+            field: "dropped",
+        },
+    },
+    Family {
+        name: "shield_siem_target_failed_total",
+        kind: "counter",
+        help: "Connect and send errors of a syslog target.",
+        sample: Sample::PerItem {
+            pointer: "/siem",
+            id: "name",
+            label: "target",
+            field: "failed",
+        },
+    },
+    Family {
         name: "shield_config_reloads_total",
         kind: "counter",
         help: "Configuration reloads since startup, by result.",

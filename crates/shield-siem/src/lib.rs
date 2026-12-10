@@ -119,6 +119,24 @@ struct Inner {
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
+/// Checks everything [`start`] can fail on (addresses, TLS server names,
+/// CA bundles, client certificates and keys) without starting anything, so
+/// `shield --check` reports what a start would do. Needs no runtime.
+pub fn check(cfg: &SiemConfig) -> Result<(), SiemError> {
+    let mut roots = tls::SystemRoots::default();
+    for t in &cfg.targets {
+        let label = t.label().to_string();
+        let (host, _) =
+            shield_config::split_host_port(&t.address).ok_or_else(|| SiemError::Address {
+                target: label.clone(),
+            })?;
+        if t.transport == SiemTransport::Tls {
+            tls::client(t, &label, host, &mut roots)?;
+        }
+    }
+    Ok(())
+}
+
 /// Starts one background sender per target. `Ok(None)` when no target is
 /// configured. Must be called inside a tokio runtime. Fails only for problems
 /// that no retry can fix (unreadable TLS files, an invalid server name); an
