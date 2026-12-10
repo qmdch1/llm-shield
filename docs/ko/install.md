@@ -1,0 +1,574 @@
+# LLM Shield 설치 가이드
+
+이 문서는 LLM Shield(`shield`)를 RHEL / Rocky Linux 8·9 또는 Ubuntu LTS 서버에 설치하는 절차를 설명합니다. 대상은 인터넷에 연결되지 않은 폐쇄망 서버를 설치하는 인프라 담당자입니다. 사전 요구사항, TLS 인증서 준비, 설치, 우회 차단, 클라이언트 연결, 업그레이드·제거, 문제 해결을 다룹니다.
+
+> **확인 범위.** RPM, DEB 패키지와 오프라인 설치기는 개발 장비에서 만들고 시험했습니다. 실제 RHEL, Rocky Linux, Ubuntu 서버에는 아직 설치해 보지 않았습니다. systemd, SELinux, 방화벽 관련 동작은 설치 중에 직접 확인하십시오. 그 밖의 확인 범위는 [README.md 4장](README.md#4-문서-작성-시-확인-범위) 을 참조하십시오.
+
+## 0. 표기 방법
+
+각 단계 제목의 `[root · 변경]` 은 root 계정으로 실행하며 시스템을 변경한다는 뜻입니다. `[읽기]` 는 시스템을 변경하지 않습니다.
+
+명령의 `< >` 부분은 환경에 맞는 값으로 바꾸십시오.
+
+| 표기 | 뜻 |
+|---|---|
+| `<VERSION>`, `<TARGET>` | 번들 파일 이름의 버전과 대상. 예: `shield-offline-<VERSION>-x86_64-unknown-linux-musl` |
+| `<SHIELD_HOST>`, `<SHIELD_IP>` | 클라이언트가 Shield 에 접속할 때 쓰는 DNS 이름과 IP 주소 |
+| `<LLM_URL>` | 모델 서버의 기본 URL. 예: `http://127.0.0.1:11434` |
+| `<MODEL>` | 모델 서버에 올라 있는 모델 이름 |
+| `<SUPPLIER_KEY_FILE>` | 공급자가 별도 경로로 전달한 GPG 공개키 파일 |
+
+## 1. 사전 요구사항
+
+| 항목 | 요구사항 |
+|---|---|
+| OS | RHEL / Rocky Linux 8·9, Ubuntu LTS. systemd 가 필요합니다. |
+| 아키텍처 | x86_64(amd64): 정적 바이너리로 RHEL 8 에서 실행됩니다. arm64 패키지는 glibc 2.35 이상이 필요하므로 RHEL / Rocky 8·9 에 설치할 수 없습니다. |
+| 메모리 | 텍스트만 검사하면 유휴 약 140 MB. 기본 설정(OCR 4개 언어 + Whisper small)은 유휴 약 1.5 GB, 부하 시 약 3.2 GB(추정치). 모델 서버의 메모리는 별도입니다. |
+| CPU | 최소 사양은 정해져 있지 않습니다. 이미지 검사 1건은 CPU 코어를 점유합니다(기본 최대 4 스레드). |
+| 디스크 | 검사 모델 약 1 GB. 폐쇄망 설치 시에는 반입 파일, 압축 해제본, 설치본이 함께 놓이므로 3 GB 이상의 여유를 권장합니다. 이력 DB 공간은 별도로 필요합니다. 여유 공간이 `history.min_free_disk_mb`(기본 1024 MB) 또는 `history.min_free_disk_pct`(기본 2 %) 아래로 내려가면 중요하지 않은 기록이 중단됩니다. |
+| 계정 | 설치는 root. 서비스는 전용 계정 `shield`(로그인 불가)로 실행합니다. 설치기와 패키지가 계정을 만듭니다. |
+| 도구 | `tar`, `sha256sum`, `openssl`, `curl`. 서명 검증 시 `gpg`. |
+| 시각 | NTP / chrony 로 조직의 표준 시각 서버와 동기화하십시오. |
+| 모델 서버 | 이미 설치되어 동작해야 합니다. Shield 는 모델 서버를 포함하지 않습니다. |
+
+### 포트
+
+| 포트 | 방향 | 용도 | 비고 |
+|---|---|---|---|
+| 8443/tcp | 클라이언트 → Shield | API | 방화벽에서 허용합니다. `listen.api` |
+| 9000/tcp | 로컬 | 관리 API | `127.0.0.1` 에만 바인딩합니다. 방화벽에서 열지 않습니다. `listen.admin` |
+| 11434 등 | Shield → 모델 서버 | 모델 서버 | 클라이언트의 접속은 차단합니다([7장](#7-우회-차단-필수)). |
+| 3128/tcp | 모델 서버 → Shield | Egress Guard | `listen.egress` 를 설정한 경우에만 사용합니다. |
+| 수집기 포트 | Shield → SIEM | syslog | `siem.targets` 를 설정한 경우. 예: 6514 |
+
+## 2. 설치 방법 선택
+
+| 방법 | 인터넷 | 바이너리 위치 | systemd 유닛 위치 | 사용하는 경우 |
+|---|---|---|---|---|
+| 오프라인 번들 + `install-offline.sh` | 불필요 | `/usr/local/bin/shield` | `/etc/systemd/system/shield.service` | 폐쇄망의 기본 방법 |
+| RPM / DEB | 불필요(번들에 포함된 경우) | `/usr/bin/shield` | `/usr/lib/systemd/system/shield.service` | 패키지 관리 도구로 관리해야 하는 경우 |
+| 온라인 `install.sh` | 필요 | root: `/usr/local/bin/shield` | `shield init --systemd` 로 생성 | 인터넷이 되는 서버 |
+| Docker | 이미지 반입 필요 | 이미지 내부 | 해당 없음 | 컨테이너 표준을 사용하는 경우 |
+
+한 서버에는 오프라인 설치기와 패키지 중 **하나만** 사용하십시오. 패키지가 설치된 서버에서 설치기를 실행하면 설치기가 중단합니다.
+
+어느 방법도 설정 파일과 비밀 값을 만들지 않으며, 서비스를 활성화하거나 기동하지 않습니다.
+
+## 3. TLS 인증서 준비 (설치 전)
+
+`--profile enterprise` 로 외부에 열린 주소(`0.0.0.0` 등)를 사용하려면 TLS 인증서가 필요합니다. 조직의 사설 CA 에서 발급받으십시오.
+
+| 파일 | 내용 | 형식 | 권한 |
+|---|---|---|---|
+| `/etc/shield/tls/cert.pem` | 서버 인증서. 중간 CA 인증서가 있으면 서버 인증서 뒤에 이어 붙입니다. | PEM | `0644`, 소유자 `shield` |
+| `/etc/shield/tls/key.pem` | 서버 개인키. **암호(passphrase)가 없어야 합니다.** | PEM | `0600`, 소유자 `shield` |
+| `/etc/shield/tls/ca.pem` | 루트 CA 인증서. 접속 확인과 클라이언트 배포에 사용합니다. | PEM | `0644` |
+
+인증서의 SAN(Subject Alternative Name)에는 클라이언트가 접속에 사용하는 DNS 이름과 IP 주소를 모두 넣으십시오. CN 만 지정하고 SAN 이 없는 인증서는 클라이언트가 거부합니다.
+
+CSR 은 5.6 단계에서 만듭니다.
+
+## 4. 반입 파일
+
+공급자에게서 다음을 받습니다.
+
+| 파일 | 전달 경로 |
+|---|---|
+| `shield-offline-<VERSION>-<TARGET>.tar.gz` | 승인된 반입 매체 |
+| 위 파일의 SHA-256 값(`.sha256`) | 매체와 **다른** 경로. 매체와 함께 온 체크섬은 손상만 확인할 수 있습니다. |
+| 서명 번들인 경우 GPG 공개키와 지문 | 매체와 **다른** 경로 |
+
+번들의 구성은 다음과 같습니다.
+
+| 경로 | 내용 |
+|---|---|
+| `shield` | 실행 파일 |
+| `models/` | 미디어 검사 모델(약 1 GB) |
+| `packages/` | RPM / DEB (번들을 만들 때 포함한 경우) |
+| `systemd/shield.service` | 서비스 유닛 |
+| `config/shield.example.yaml` | 설정 참고 파일 |
+| `docs/` | 영문 문서 |
+| `LICENSE`, `NOTICE`, `THIRD-PARTY-LICENSES.md` | 라이선스 고지 |
+| `install-offline.sh` | 설치기 |
+| `SHA256SUMS`, `SHA256SUMS.asc` | 전체 파일 체크섬과 서명(서명 번들) |
+
+## 5. 폐쇄망 설치 절차 (RHEL 8 기준)
+
+Rocky Linux 8·9, RHEL 9, Ubuntu LTS 에서도 같은 순서로 진행합니다. 방화벽 명령만 다릅니다.
+
+### 5.1 반입 파일 체크섬 확인 [읽기]
+
+반입 파일과 `.sha256` 파일이 있는 디렉터리에서 실행합니다.
+
+```sh
+sha256sum -c shield-offline-<VERSION>-<TARGET>.tar.gz.sha256
+```
+
+`OK` 가 아니면 중단하고 다시 반입하십시오. 별도 경로로 받은 값과도 눈으로 비교하십시오.
+
+```sh
+sha256sum shield-offline-<VERSION>-<TARGET>.tar.gz
+```
+
+### 5.2 압축 해제와 서명 확인 [root · 변경]
+
+`/tmp` 가 `noexec` 로 마운트되어 있으면 `/tmp` 아래에 풀지 마십시오.
+
+```sh
+mkdir -p /root/shield-install
+tar -xzf shield-offline-<VERSION>-<TARGET>.tar.gz -C /root/shield-install
+cd /root/shield-install/shield-offline-<VERSION>-<TARGET>
+sha256sum -c SHA256SUMS
+```
+
+서명 번들(`SHA256SUMS.asc` 가 있는 경우)은 서명도 확인합니다.
+
+```sh
+gpg --import <SUPPLIER_KEY_FILE>
+gpg --fingerprint                              # 별도 경로로 받은 지문과 비교하십시오
+gpg --verify SHA256SUMS.asc SHA256SUMS         # "Good signature" 를 확인하십시오
+```
+
+### 5.3 설치 [root · 변경]
+
+먼저 변경 없이 예정 작업을 확인합니다.
+
+```sh
+sh install-offline.sh --dry-run
+```
+
+서명 번들은 다음과 같이 설치합니다. 서명이 없는 번들은 `--require-signature` 를 빼야 하며, 이 경우 설치기가 경고를 출력합니다.
+
+```sh
+sh install-offline.sh --require-signature
+```
+
+설치기는 다음을 수행합니다.
+
+- 번들 파일 체크섬 확인(불일치 시 아무것도 변경하지 않고 중단)
+- `shield` 계정과 그룹 생성
+- `/etc/shield`, `/var/lib/shield` 생성(`shield:shield`, `0700`)
+- 모델을 `/var/lib/shield/models` 에 복사하고 확인
+- 바이너리와 서비스 유닛 설치, SELinux 레이블 복원(`restorecon`)
+
+RHEL 의 `sudo` 는 `/usr/local/bin` 을 검색하지 않습니다. 이후 root 셸에서 다음을 실행해 두십시오.
+
+```sh
+export PATH=$PATH:/usr/local/bin
+shield --version
+shield init --help | grep -- --profile       # 출력이 없으면 이 문서의 기능이 없는 빌드입니다
+```
+
+### 5.4 (대안) RPM / DEB 로 설치 [root · 변경]
+
+5.3 대신 사용합니다. 번들에 `packages/` 가 있어야 합니다. 5.2 의 체크섬·서명 확인을 먼저 하십시오. 패키지 파일 자체에는 GPG 서명이 없으며, 번들의 `SHA256SUMS` 로 확인합니다.
+
+```sh
+rpm -Uvh packages/llm-shield-*.x86_64.rpm        # RHEL / Rocky
+dpkg -i packages/llm-shield_*_amd64.deb          # Ubuntu (위 명령 대신)
+shield models fetch --from models --dir /var/lib/shield/models   # 복사와 확인만 하며 네트워크를 사용하지 않습니다
+```
+
+패키지 설치 후 바이너리는 `/usr/bin/shield`, 문서는 `/usr/share/doc/llm-shield/` 에 있습니다.
+
+### 5.5 모델 파일 확인 [root]
+
+```sh
+shield models verify --dir /var/lib/shield/models
+```
+
+종료 코드가 0 이면 정상입니다. 누락되거나 변경된 파일이 있으면 1 로 끝나고 파일 이름을 출력합니다. 모델이 없어도 텍스트 요청은 처리하지만, 이미지·음성·스캔 문서는 503 `media_inspection_unavailable` 로 거부합니다.
+
+### 5.6 TLS 인증서 배치 [root · 변경]
+
+```sh
+install -d -m 0700 -o shield -g shield /etc/shield/tls
+cd /etc/shield/tls
+(umask 077; openssl req -newkey rsa:3072 -nodes -keyout key.pem -out shield.csr \
+  -subj "/CN=<SHIELD_HOST>" -addext "subjectAltName=DNS:<SHIELD_HOST>,IP:<SHIELD_IP>")
+```
+
+`shield.csr` 을 사내 CA 에 제출하여 서버 인증서를 받습니다. CA 가 SAN 을 그대로 넣었는지 확인하십시오. 받은 파일을 `server.crt`, 중간 CA 를 `intermediate.crt`, 루트 CA 를 `ca.pem` 으로 저장합니다.
+
+```sh
+cat server.crt intermediate.crt > cert.pem      # 중간 CA 가 없으면: cp server.crt cert.pem
+chown shield:shield cert.pem key.pem ca.pem
+chmod 0644 cert.pem ca.pem
+chmod 0600 key.pem
+openssl x509 -in cert.pem -noout -subject -enddate -ext subjectAltName
+```
+
+### 5.7 설정 생성: `shield init --profile enterprise` [root · 변경]
+
+```sh
+shield init --profile enterprise \
+  --upstream <LLM_URL> \
+  --tls-cert /etc/shield/tls/cert.pem \
+  --tls-key  /etc/shield/tls/key.pem
+```
+
+`--systemd` 는 붙이지 마십시오. 유닛은 5.3(또는 5.4)에서 이미 설치되었습니다.
+
+root 로 실행하면 다음 파일이 만들어집니다.
+
+| 파일 | 내용 |
+|---|---|
+| `/etc/shield/shield.yaml` | 설정(비밀 값은 해시만 저장) |
+| `/etc/shield/secrets/client-api-key` | 클라이언트 API 키 |
+| `/etc/shield/secrets/admin-token` | 관리자 토큰(role `admin`) |
+| `/etc/shield/secrets/auditor-token` | 감사자 토큰(role `auditor`, 조회 전용) |
+| `/etc/shield/canary.txt` | 카나리 토큰 |
+
+- enterprise 프로필은 비밀 값을 화면에 출력하지 않습니다. 파일에서 읽으십시오. 파일 내용을 로그, 메신저, 티켓에 붙여 넣지 마십시오.
+- 두 관리자 토큰은 **생성 시점부터 365일 후 만료**됩니다. 만료일은 명령 출력의 `note:` 줄과 설정 파일의 `expires_at` 에 있습니다. 교체 절차는 [operations.md 9장](operations.md#9-인증서-api-키-관리자-토큰-교체) 을 참조하십시오.
+- 외부에 열린 주소를 사용하면서 `--tls-cert` / `--tls-key` 가 없으면 다음 오류로 중단합니다: `--profile enterprise requires TLS on the non-loopback address`.
+- 앞단의 TLS 프록시에서 TLS 를 종료하려면 `--listen 127.0.0.1:8443` 을 사용합니다. 이 경우 Shield 는 평문 HTTP 를 사용하므로 같은 서버의 프록시만 접속해야 합니다.
+- 파일이 이미 있으면 덮어쓰지 않습니다. `--force` 는 API 키와 관리자 토큰을 새로 만드므로 신중하게 사용하십시오.
+- 파일을 만들지 않고 설정만 확인하려면 `--print` 를 추가하십시오.
+
+enterprise 프로필의 주요 설정은 다음과 같습니다.
+
+| 항목 | 값 |
+|---|---|
+| 관리 API | `127.0.0.1:9000` |
+| 클라이언트 인증 | `auth.required: true`, 키 1개(`default`) |
+| 보존 기간 | `history.retention`: `events_days: 730`, `request_log_days: 730` |
+| 차단 안내 언어, 요청·응답 DLP | `messages.language: ko`, `inbound.dlp`, `response_dlp.pii` ([data-protection.md](data-protection.md) 참조) |
+| SIEM | 주석 처리된 `siem:` 예시([siem.md](siem.md) 참조) |
+
+### 5.8 설정 검토 [root · 변경]
+
+`/etc/shield/shield.yaml` 을 편집합니다. 같은 최상위 키를 두 번 쓰지 말고, 이미 있는 항목 아래에 추가하십시오.
+
+| 검토 항목 | 설정 |
+|---|---|
+| 모델 서버가 Ollama 이고 클라이언트가 `/api/*` 를 사용 | `upstream` 아래에 `flavor: ollama` (`--upstream` 으로 만든 설정에는 없습니다) |
+| 접속 허용 대역 제한 | `inbound` 아래에 `ip_allow: ["127.0.0.0/8", "<CLIENT_CIDR>"]`. enterprise 프로필은 기본으로 모든 주소를 허용합니다(이 키는 `config/shield.example.yaml` 에 예시가 없습니다). `127.0.0.0/8` 을 빼면 자체 시험이 403 이 됩니다. |
+| API 키 | 부서·시스템별 키와 `expires_at` 추가([operations.md 9.2](operations.md#92-클라이언트-api-키)) |
+| SIEM 연동 | `siem` ([siem.md](siem.md)) |
+| 관리자 계정 | 담당자별 `admin.tokens` 항목([admin-security.md](admin-security.md)) |
+
+`shield set` 명령은 설정 파일을 다시 쓰면서 머리말 이외의 주석을 삭제합니다. 주석을 유지하려면 편집기로 수정하십시오.
+
+### 5.9 소유권 설정 [root · 변경]
+
+`shield init` 을 root 로 실행하면 파일 소유자가 root 이고 권한이 `0600` 이므로 서비스 계정이 읽을 수 없습니다. 반드시 실행하십시오.
+
+```sh
+chown -R shield:shield /etc/shield /var/lib/shield
+```
+
+### 5.10 기동 전 점검 [root]
+
+서비스 계정으로 실행해야 파일 권한 문제를 함께 확인할 수 있습니다.
+
+```sh
+runuser -u shield -- "$(command -v shield)" --check --config /etc/shield/shield.yaml
+```
+
+- 마지막 줄이 `configuration OK` 이고 `error:` 줄이 없어야 합니다.
+- `error:` 줄이 있으면 [10.1](#101-shield---check-출력-읽는-법) 에 따라 해결하십시오. 종료 코드가 0 이어도 `error:` 줄은 문제입니다.
+- 다음 `warning:` 은 enterprise 프로필에서 나타날 수 있습니다. `egress.binding is any_active ...`(Egress Guard 를 사용하지 않으면 해당 없음), `inbound.client_system_role is allow ...`(클라이언트의 system 메시지를 그대로 전달. 업무 시스템이 system 메시지를 보내지 않으면 `reject` 또는 `replace` 를 검토하십시오).
+
+### 5.11 서비스 등록과 기동 [root · 변경]
+
+```sh
+systemctl daemon-reload
+systemctl enable --now shield
+systemctl status shield --no-pager
+journalctl -u shield -n 50 --no-pager
+```
+
+RHEL 8 의 이전 버전 systemd 는 유닛의 일부 보안 설정(`ProtectClock`, `ProtectProc` 등)을 무시한다는 메시지를 남길 수 있습니다.
+
+로그에서 `"level":"ERROR"` 를 확인하십시오. 선택 기능(관리 API, 이력, siem 등)이 시작하지 못하면 서비스는 계속 동작하지만 설정과 다르게 동작합니다.
+
+### 5.12 방화벽에서 API 포트 허용 [root · 변경]
+
+적용 전에 조직의 방화벽 정책을 확인하십시오.
+
+```sh
+firewall-cmd --permanent --add-port=8443/tcp     # RHEL / Rocky
+firewall-cmd --reload
+```
+
+```sh
+ufw allow 8443/tcp                               # Ubuntu
+```
+
+### 5.13 자체 시험: `shield doctor --self-test` [root]
+
+```sh
+SHIELD_API_KEY=$(cat /etc/shield/secrets/client-api-key) shield doctor --self-test
+```
+
+모델을 지정하려면 `--model <MODEL>` 을 추가합니다. 정상이면 마지막에 `All required checks passed.` 가 출력되고 다음 항목이 `OK` 입니다.
+
+| 항목 | 의미 |
+|---|---|
+| `self_test.benign` | 정상 요청이 2xx |
+| `self_test.injection` | 프롬프트 인젝션 요청이 403 |
+| `self_test.auth` | API 키 없는 요청이 401 |
+
+- `bypass` 가 `WARN` 이면 [7장](#7-우회-차단-필수) 을 수행하십시오.
+- 로컬 주소로 접속하는 자체 시험은 인증서를 검증하지 않습니다. 인증서는 다음 명령으로 따로 확인하십시오.
+
+```sh
+curl --cacert /etc/shield/tls/ca.pem https://<SHIELD_HOST>:8443/healthz      # 출력: ok
+```
+
+- 자체 시험의 공격 요청은 보안 이벤트로 기록됩니다.
+
+### 5.14 컴플라이언스 자체 점검 [root]
+
+```sh
+shield doctor --compliance --lang ko
+```
+
+29개 항목을 `PASS`, `WARN`, `FAIL`, `MANUAL`, `N/A` 로 판정합니다. `FAIL` 이 하나라도 있으면 종료 코드가 1 입니다. 설정 파일과 이 서버만 확인하며 실행 중인 Shield 는 조회하지 않습니다. 인증이 아닙니다.
+
+위 절차를 그대로 따른 직후에는 다음이 남을 수 있습니다.
+
+| 항목 | 판정 | 처리 |
+|---|---|---|
+| AUTH-02 | WARN | API 키에 `expires_at` 설정 |
+| LOG-04, LOG-05, LOG-07 | WARN | SIEM 연동([siem.md](siem.md)) |
+| NET-02 | WARN | Egress Guard 구성 |
+| LOG-06 | MANUAL | `timedatectl`, `chronyc tracking` 으로 시각 동기화 확인 |
+| SYS-03 | MANUAL | 배포물 체크섬·서명 확인 기록 |
+| NET-01 | 환경에 따라 | 모델 서버 우회 접근을 직접 확인 |
+
+판정 근거와 대응은 [compliance.md](compliance.md) 를 참조하십시오. 이어서 [acceptance-test.md](acceptance-test.md) 로 검수합니다.
+
+## 6. 다른 설치 방법
+
+### 6.1 온라인 설치 (`install.sh`)
+
+인터넷에 연결된 서버에서만 사용합니다. `<TAG>` 는 설치할 릴리스 태그입니다. `main` 은 사용하지 마십시오.
+
+```sh
+TAG=<TAG>
+curl --proto '=https' --tlsv1.2 -fsSL "https://raw.githubusercontent.com/qmdch1/llm-shield/$TAG/install.sh" | sh -s -- --version "$TAG"
+shield --version
+shield init --help | grep -- --profile
+```
+
+- 마지막 명령의 출력이 없으면 해당 릴리스에는 enterprise 프로필 등 이 문서의 기능이 없습니다. 오프라인 번들을 사용하십시오.
+- 설치 파일은 SHA-256 확인 후 설치합니다. `gh` 가 있으면 빌드 출처(provenance)도 확인합니다.
+- 이 방법은 서비스 계정, 디렉터리, 유닛을 만들지 않습니다. 다음 순서로 진행합니다.
+
+```sh
+useradd --system --no-create-home --shell /usr/sbin/nologin shield      # root
+install -d -m 0700 -o shield -g shield /etc/shield /var/lib/shield
+```
+
+이어서 5.6, 5.7 을 수행하되 5.7 의 명령에 `--systemd` 를 추가합니다. 그 다음 `shield models fetch`, `shield models verify` 를 실행하고 5.8 부터 계속합니다. `shield init --systemd` 는 `/home`, `/root`, `/tmp` 아래의 바이너리·설정·데이터 경로를 거부합니다.
+
+### 6.2 Docker
+
+`deploy/docker/compose.ollama.yml`, `compose.vllm.yml` 을 사용합니다. 이미지에는 미디어 검사 모델이 포함되어 있습니다. 절차는 [docs/INSTALL.md 2장](../INSTALL.md#2-docker)(영문)을 참조하십시오.
+
+- 폐쇄망 반입 절차는 이 문서에서 다루지 않으며 확인하지 않았습니다.
+- Docker 가 게시한 포트는 `ufw`, `firewalld` 의 INPUT 규칙을 거치지 않습니다. 특정 주소에만 게시하거나 `DOCKER-USER` 체인에서 제한하십시오.
+- 컨테이너에서는 `0.0.0.0` 으로 수신해야 하므로 enterprise 프로필에 TLS 인증서가 필요합니다.
+
+## 7. 우회 차단 (필수)
+
+클라이언트가 모델 서버에 직접 접속할 수 있으면 Shield 는 아무것도 보호하지 못합니다. 모델 서버를 재시작하게 되므로 서비스 담당자와 일정을 협의하십시오.
+
+### 7.1 모델 서버가 Shield 와 같은 서버에 있는 경우 [root · 변경]
+
+모델 서버를 `127.0.0.1` 에만 바인딩합니다.
+
+| 모델 서버 | 설정 |
+|---|---|
+| Ollama | 환경 변수 `OLLAMA_HOST=127.0.0.1:11434` |
+| vLLM, SGLang, llama.cpp | `--host 127.0.0.1` |
+| TGI | `--hostname 127.0.0.1` |
+| LM Studio | "Serve on local network" 끄기 |
+
+### 7.2 모델 서버가 다른 서버에 있는 경우 [root · 변경, 모델 서버에서 실행]
+
+Shield 서버에서 오는 접속만 허용합니다. 먼저 현재 규칙을 확인하십시오(`firewall-cmd --list-all`).
+
+```sh
+firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="<SHIELD_IP>" port port="11434" protocol="tcp" accept'
+firewall-cmd --permanent --remove-port=11434/tcp
+firewall-cmd --reload
+```
+
+방화벽 영역(zone)의 서비스 정의 등으로 해당 포트가 열려 있으면 함께 제거해야 합니다. 평문 구간이 서버 밖을 지나면 `upstream.url` 을 `https://` 로 구성하십시오.
+
+### 7.3 확인 [읽기]
+
+클라이언트 PC 에서 접속이 **실패해야** 합니다.
+
+```sh
+curl -m 5 http://<LLM_HOST>:11434/v1/models
+```
+
+`<LLM_HOST>` 는 모델 서버 주소입니다. Shield 서버에서는 `shield doctor` 의 `bypass` 항목이 `OK` 여야 합니다.
+
+## 8. 클라이언트 연결
+
+| 항목 | 값 |
+|---|---|
+| Base URL | `https://<SHIELD_HOST>:8443/v1` |
+| API 키 | `/etc/shield/secrets/client-api-key` 의 값 또는 추가한 키. 안전한 경로로 전달하십시오. |
+| CA 인증서 | 사설 CA 인증서를 클라이언트에 등록합니다. |
+
+CA 등록 예:
+
+```sh
+cp ca.pem /etc/pki/ca-trust/source/anchors/shield-ca.pem && update-ca-trust        # RHEL / Rocky 클라이언트
+```
+
+```sh
+cp ca.pem /usr/local/share/ca-certificates/shield-ca.crt && update-ca-certificates   # Ubuntu 클라이언트
+```
+
+일부 SDK 는 OS 의 인증서 저장소를 사용하지 않습니다. 이 경우 SDK 의 CA 지정 옵션을 사용하십시오. 인증서 검증을 끄지 마십시오.
+
+Python(OpenAI SDK) 예:
+
+```python
+import httpx
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="https://<SHIELD_HOST>:8443/v1",
+    api_key="<API_KEY>",
+    http_client=httpx.Client(verify="<CA_FILE>"),
+)
+```
+
+curl 예:
+
+```sh
+curl --cacert <CA_FILE> https://<SHIELD_HOST>:8443/v1/chat/completions \
+  -H @<(printf 'Authorization: Bearer %s\n' "$(cat <KEY_FILE>)") \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"<MODEL>","messages":[{"role":"user","content":"안녕하세요"}]}'
+```
+
+`<API_KEY>` 는 API 키, `<CA_FILE>` 은 CA 인증서 경로, `<KEY_FILE>` 은 키를 저장한 파일입니다. 위 curl 명령은 bash 에서 실행하며, 키가 프로세스 목록에 노출되지 않습니다.
+
+- 환경 변수를 사용하는 도구: `OPENAI_BASE_URL`, `OPENAI_API_KEY`.
+- Ollama 네이티브 클라이언트: `OLLAMA_HOST=https://<SHIELD_HOST>:8443` 과 `upstream.flavor: ollama`. Ollama 클라이언트가 API 키를 보낼 수 있는지 확인하십시오. `auth.required: true` 인 상태에서 키를 보내지 않으면 401 입니다.
+- 브라우저의 JavaScript 에서 직접 호출하는 웹 화면은 `inbound.http.browser.allowed_origins` 에 출처를 등록해야 합니다. 서버에서 호출하는 방식은 해당 없습니다.
+
+## 9. 업그레이드, 롤백, 제거
+
+### 9.1 업그레이드 [root · 변경]
+
+1. 새 번들을 5.1, 5.2 와 같이 확인합니다.
+2. 백업합니다. 백업에는 비밀 값이 포함됩니다. 이력 DB 를 일관되게 백업하려면 서비스를 먼저 정지합니다.
+
+```sh
+systemctl stop shield
+tar -czf /root/shield-backup-$(date +%F).tar.gz -C / etc/shield var/lib/shield
+```
+
+3. 설치합니다(새 번들 디렉터리에서). 설치기 방식과 패키지 방식 중 처음에 사용한 방식을 사용하십시오.
+
+```sh
+sh install-offline.sh --require-signature          # 설치기 방식
+```
+
+```sh
+rpm -Uvh packages/llm-shield-*.x86_64.rpm          # 패키지 방식 (Ubuntu: dpkg -i packages/llm-shield_*_amd64.deb)
+shield models fetch --from models --dir /var/lib/shield/models
+chown -R shield:shield /var/lib/shield
+```
+
+4. 확인하고 기동합니다.
+
+```sh
+shield --check --config /etc/shield/shield.yaml     # "error:" 줄을 모두 읽으십시오
+systemctl start shield
+SHIELD_API_KEY=$(cat /etc/shield/secrets/client-api-key) shield doctor --self-test
+```
+
+- 설치기는 설정 파일을 변경하지 않습니다. 유닛을 교체하면 기존 파일을 `shield.service.bak` 으로 저장합니다. 유닛의 로컬 변경은 `/etc/systemd/system/shield.service.d/` 에 두십시오.
+- 패키지 업그레이드는 서비스를 자동으로 재시작하지 않습니다.
+- 변경된 기본값과 동작은 [docs/INSTALL.md 6장](../INSTALL.md#6-upgrading)(영문)에서 확인하십시오.
+
+### 9.2 롤백 [root · 변경]
+
+이전 번들의 `install-offline.sh` 를 실행하거나, 이전 패키지를 `rpm -Uvh --oldpackage` / `dpkg -i` 로 설치합니다. 그 다음 `shield --check` 와 `systemctl restart shield` 를 실행합니다.
+
+새 버전이 이력 DB 나 상태 파일의 형식을 바꾸었으면 이전 버전이 읽지 못할 수 있습니다. 이 경우 서비스를 정지하고, 새 버전의 데이터 디렉터리를 별도로 보관한 뒤, 업그레이드 전 백업을 복원하십시오. 복원 이후의 기록은 별도 보관본에만 남습니다.
+
+### 9.3 제거 (감사 이력 보존) [root · 변경]
+
+제거 전에 클라이언트를 원래 접속처로 되돌리고, 7장에서 바꾼 설정을 원복하십시오. 모델 서버를 직접 노출하면 보호가 없어집니다.
+
+패키지 방식:
+
+```sh
+rpm -e llm-shield                  # Ubuntu: apt-get remove llm-shield
+```
+
+설치기 방식:
+
+```sh
+systemctl disable --now shield
+rm -f /etc/systemd/system/shield.service /etc/systemd/system/shield.service.bak
+rm -f /usr/local/bin/shield
+systemctl daemon-reload
+```
+
+두 방식 모두 `/etc/shield`(설정, 키), `/var/lib/shield`(감사 이력, 모델), `shield` 계정을 남깁니다. 보존 의무를 확인하고 백업한 뒤에만 삭제하십시오. 삭제한 이력은 복구할 수 없습니다.
+
+## 10. 문제 해결
+
+### 10.1 `shield --check` 출력 읽는 법
+
+```sh
+shield --check --config /etc/shield/shield.yaml
+```
+
+| 출력 | 의미 | 종료 코드 |
+|---|---|---|
+| `warning:` | 동작에는 지장이 없으나 검토가 필요한 설정 | 0 |
+| `error:` 후 `configuration OK: the proxy starts, but ...` | 프록시는 시작하지만 **해당 기능이 빠지거나 제한된 상태**로 동작 | 0 |
+| `Error: Shield would refuse to start ...` 또는 `Error: loading ...` | 시작하지 않음 | 1 |
+
+종료 코드 0 만으로 정상으로 판단하지 마십시오. `shield --check` 는 수신 포트가 이미 사용 중인지는 확인하지 않습니다.
+
+### 10.2 자주 나는 오류
+
+| 메시지 | 원인과 조치 |
+|---|---|
+| `... is world-writable (mode 0666): ...` | 설정 파일을 누구나 쓸 수 있습니다. `chmod 600 /etc/shield/shield.yaml` |
+| `cannot read config file ...: No such file or directory` | 경로가 틀렸거나 `shield init` 을 하지 않았습니다. |
+| `cannot read config file ...: Permission denied` | `chown -R shield:shield /etc/shield /var/lib/shield` |
+| `invalid YAML: unknown field ...` | 키 이름 또는 들여쓰기 오류. `config/shield.example.yaml` 과 비교하십시오. |
+| `environment variable <NAME> is not set` | 설정의 `${NAME}` 에 해당하는 환경 변수가 없습니다. 서비스라면 `systemctl edit shield` 로 `EnvironmentFile=` 을 지정하십시오. |
+| `tls: cannot read certificate ...` | 인증서 경로 또는 권한 문제 |
+| `tls: cannot read private key ...` | 키 경로·권한 문제, 또는 암호가 걸린 키. 암호 없는 PEM 키를 사용하십시오. |
+| `Error: binding <주소> ... Address already in use` (기동 로그) | 포트를 다른 프로세스가 사용 중입니다. `ss -ltnp` 로 확인하십시오. |
+| `error: siem will not be started: ...` | SIEM 설정 오류. 프록시는 동작하지만 syslog 는 전송하지 않습니다. 수정 후 재시작하십시오. |
+| `error: media_inspection is degraded: ...` | 검사 모델이 없거나 손상되었습니다. 5.5 를 수행하고 재시작하십시오. |
+| `refusing to overwrite existing file(s): ...` | `shield init` 이 이미 실행되었습니다. 기존 설정을 사용하거나, 의도한 경우에만 `--force` 를 사용하십시오. |
+
+### 10.3 클라이언트에서 보는 오류
+
+| 응답 | 확인할 것 |
+|---|---|
+| 401 `invalid_api_key` | API 키가 없거나 틀리거나 만료되었습니다. |
+| 403 `request_blocked` | 보안 정책 차단, 자동 차단 상태, 또는 `inbound.ip_allow` 밖의 주소입니다. 응답의 `x-request-id` 로 `shield why --request-id <ID>` 를 조회합니다([operations.md 4장](operations.md#4-차단된-사용자-대응)). |
+| 404 | 지원하지 않는 경로. Ollama 네이티브 경로는 `upstream.flavor` 를 확인하십시오. |
+| 429 `rate_limit_exceeded` | 분당 요청 제한(`inbound.rate_limit`) |
+| 502 `upstream_error` | 모델 서버가 응답하지 않거나 오류입니다. `shield status` 로 확인합니다. |
+| 503 `media_inspection_unavailable` | 검사 모델 미설치 |
+| 503 `inspection_unavailable` | 검사기 실패 또는 시간 초과(fail-closed) |
+| 인증서 오류 | 클라이언트에 CA 미등록, 또는 SAN 에 접속 이름이 없음 |
+
+### 10.4 로그 확인 [읽기]
+
+```sh
+journalctl -u shield -n 100 --no-pager
+journalctl -u shield --since "1 hour ago" --no-pager | grep -E '"level":"(ERROR|WARN)"'
+```
