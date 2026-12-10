@@ -549,7 +549,8 @@ sh install-offline.sh --require-signature                         # root; --dry-
 - The x86_64 binary is static (musl) and runs on RHEL 8 / 9 and Ubuntu LTS. The arm64 packages need glibc 2.35 or later.
 - Neither the installer nor the packages write a configuration or a secret, enable the service or restart a running one. Use one of the two on a host, not both.
 - `THIRD-PARTY-LICENSES.md` lists every bundled crate with its licence (`scripts/gen-third-party-licenses.py`; CI fails when it is out of date).
-- Not done yet: the packages are not GPG-signed (the bundle's `SHA256SUMS` can be), and the installer and packages have been built and tested on a development machine only, not on a real RHEL or Ubuntu host.
+- Signing: `scripts/build-packages.sh --sign-key FILE` (passphrase in `SHIELD_SIGN_PASSPHRASE`) signs the rpm and the deb and writes the public key (`RPM-GPG-KEY-llm-shield`) and `SHA256SUMS.asc` next to them; the offline bundle carries them. On the target: `rpm --import RPM-GPG-KEY-llm-shield && rpm -K <rpm>` (expect `digests signatures OK`), or for the deb the `ar` + `gpg --verify _gpgorigin` steps in [deploy/packaging/README.md](../deploy/packaging/README.md). Compare the key's fingerprint with one received by another channel. Without `--sign-key` the packages are unsigned and the script says so.
+- Not done yet: the installer and packages have been built and tested on a development machine and in CI only, not installed on a real RHEL or Ubuntu host.
 
 ### The enterprise profile and the compliance self-check
 

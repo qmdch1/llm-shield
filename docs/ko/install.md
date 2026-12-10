@@ -162,7 +162,32 @@ shield init --help | grep -- --profile       # 출력이 없으면 이 문서의
 
 ### 5.4 (대안) RPM / DEB 로 설치 [root · 변경]
 
-5.3 대신 사용합니다. 번들에 `packages/` 가 있어야 합니다. 5.2 의 체크섬·서명 확인을 먼저 하십시오. 패키지 파일 자체에는 GPG 서명이 없으며, 번들의 `SHA256SUMS` 로 확인합니다.
+5.3 대신 사용합니다. 번들에 `packages/` 가 있어야 합니다. 5.2 의 체크섬·서명 확인을 먼저 하십시오.
+
+공급자가 패키지에 GPG 서명을 한 경우 `packages/` 에 공개키 파일 `RPM-GPG-KEY-llm-shield` 가 함께 있습니다. **공개키의 지문은 반입 매체와 다른 경로로 받은 값과 비교하십시오.** 매체에 함께 온 공개키만으로는 위조 여부를 알 수 없습니다.
+
+```sh
+gpg --show-keys --with-fingerprint packages/RPM-GPG-KEY-llm-shield     # 별도 경로로 받은 지문과 비교
+```
+
+RHEL / Rocky:
+
+```sh
+rpm --import packages/RPM-GPG-KEY-llm-shield
+rpm -K packages/llm-shield-*.x86_64.rpm          # "digests signatures OK" 이어야 합니다
+```
+
+서명이 없는 패키지도 `digests OK` 는 출력하므로 **`signatures` 라는 단어가 있는지** 확인하십시오.
+
+Ubuntu / Debian (deb 는 `_gpgorigin` 서명을 가집니다. `dpkg-sig` 는 이 형식을 확인하지 못합니다):
+
+```sh
+gpg --import packages/RPM-GPG-KEY-llm-shield
+d=$(mktemp -d); cp packages/llm-shield_*_amd64.deb "$d/p.deb"
+(cd "$d" && ar x p.deb && cat debian-binary control.tar.gz data.tar.gz | gpg --verify _gpgorigin -)   # "Good signature"
+```
+
+위 도구가 없으면 `packages/` 에서 `gpg --verify SHA256SUMS.asc SHA256SUMS && sha256sum -c SHA256SUMS` 로 확인합니다. 공개키 파일이 없는 번들의 패키지는 서명되지 않은 것이며, 번들의 `SHA256SUMS`(5.2)로만 확인할 수 있습니다. 서명 방법과 확인 절차의 상세는 번들의 `PACKAGES.md`(영문)에 있습니다.
 
 ```sh
 rpm -Uvh packages/llm-shield-*.x86_64.rpm        # RHEL / Rocky

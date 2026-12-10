@@ -15,7 +15,7 @@ Changes that operators and integrators need to know about, newest first. Upgrade
 - **Client texts** (`messages`): block notices in English or Korean, replaceable, with a contact line. `messages.stream_notice` lets a blocked stream end with the notice text.
 - **SIEM forwarding** (`siem`): security events, the admin audit trail (`admin.audit`) and access records (`request.log`) as syslog (RFC 5424 / 3164) with a CEF or JSON payload over UDP, TCP or TLS; per-target filters, bounded queues, state in `/admin/status` and Prometheus.
 - **Compliance self-check**: `shield doctor --compliance` (30 checks, English and Korean, JSON output, exit code 1 on a `FAIL`) and `shield init --profile enterprise`.
-- **Packaging**: rpm and deb packages, an offline bundle with an installer for air-gapped hosts, `THIRD-PARTY-LICENSES.md`.
+- **Packaging**: rpm and deb packages, an offline bundle with an installer for air-gapped hosts, `THIRD-PARTY-LICENSES.md`. `scripts/build-packages.sh --sign-key FILE` signs both packages with a GPG key (RSA, 2048 bits or more) and ships the public key and signed checksums with them; the release workflow signs when the `PKG_SIGNING_KEY` / `PKG_SIGNING_PASSPHRASE` secrets exist ([deploy/packaging/README.md](deploy/packaging/README.md)).
 - **Inspection result cache** (`inbound.inspect_cache_mb`, default 64): text a client re-sends is not inspected again; results are unchanged.
 - **Hardening**: core dumps are disabled at start; `tls.hsts_max_age_s` adds HSTS.
 - `/admin/status` lists optional components that are not running (`components`) and the inspection cache counters; new Prometheus families `shield_siem_target_*` and `shield_inspect_cache_*`.
@@ -53,7 +53,7 @@ Changes that operators and integrators need to know about, newest first. Upgrade
 - No clustering: instances share no block list, rate-limit counters or history.
 - No web console; administrators authenticate with bearer tokens (no SSO, LDAP or MFA).
 - No CC, GS or KCMVP certification. The compliance self-check is a checklist aid.
-- The rpm / deb packages are not signed, and the packages and the offline installer have not been installed on a real RHEL or Ubuntu host yet.
+- The packages and the offline installer have not been installed on a real RHEL or Ubuntu host yet, and `rpm -K` on a signed rpm has only been exercised in CI.
 - The request-side and response DLP find values with a known format and operator keywords, not free-form personal data such as names or addresses.
 
 ## 0.1.x
