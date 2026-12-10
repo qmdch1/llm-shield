@@ -2945,6 +2945,7 @@ dependencies = [
  "shield-proxy",
  "tokio",
  "tracing",
+ "unicode-normalization",
  "url",
  "uuid",
 ]
