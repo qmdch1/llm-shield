@@ -155,7 +155,7 @@ symphonia-codec-vorbis = { version = "0.6.1", default-features = false }
 encoding_rs = "0.8.44"
 # Undeclared single-byte legacy text (shield-media::document::encoding):
 # Mozilla's encoding detector (Firefox), Apache-2.0 OR MIT, on encoding_rs.
-chardetng = "0.1.17"
+chardetng = "1.0.0"
 # Legacy binary documents (HWP 5, DOC, XLS, PPT): compound file (OLE)
 # reader. Pure Rust; hardened against malformed FAT chains, directories
 # and deep nesting (0.17). No features.
