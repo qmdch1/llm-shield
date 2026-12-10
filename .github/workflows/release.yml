@@ -169,6 +169,8 @@ jobs:
   # musl binary (the glibc one does not start on RHEL 8); arm64 has no static
   # build in the matrix, so it carries the glibc binary and the packages require
   # glibc 2.35 or later. Also runs in a build-only dry run.
+  # Releases are GPG-signed when the secrets PKG_SIGNING_KEY (ASCII-armored
+  # private key) and PKG_SIGNING_PASSPHRASE exist; see deploy/packaging/README.md.
   packages:
     name: rpm and deb packages
     needs: [prepare, build]
@@ -201,8 +203,27 @@ jobs:
       - name: Build packages
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
+          PUBLISH: ${{ needs.prepare.outputs.publish }}
+          # Only releases are signed: a dry run can be started from any branch.
+          PKG_SIGNING_KEY: ${{ needs.prepare.outputs.publish == 'true' && secrets.PKG_SIGNING_KEY || '' }}
+          PKG_SIGNING_PASSPHRASE: ${{ needs.prepare.outputs.publish == 'true' && secrets.PKG_SIGNING_PASSPHRASE || '' }}
         run: |
           set -euo pipefail
+          sign=()
+          if [ -n "$PKG_SIGNING_KEY" ]; then
+            keyfile="$RUNNER_TEMP/pkg-signing.asc"
+            trap 'rm -f "$keyfile"' EXIT
+            (umask 077; printf '%s\n' "$PKG_SIGNING_KEY" > "$keyfile")
+            export SHIELD_SIGN_PASSPHRASE="$PKG_SIGNING_PASSPHRASE"
+            sign=(--sign-key "$keyfile")
+            summary="Linux packages: signed with the key of the secret PKG_SIGNING_KEY."
+          else
+            reason="the secret PKG_SIGNING_KEY is not set"
+            [ "$PUBLISH" = "true" ] || reason="build-only dry runs are not signed"
+            echo "::warning::the rpm and deb are NOT signed: $reason"
+            summary="**Linux packages are NOT signed:** $reason (deploy/packaging/README.md)."
+          fi
+          unset PKG_SIGNING_KEY PKG_SIGNING_PASSPHRASE
           if [ -n "$TAG" ]; then
             version="${TAG#v}"
           else
@@ -214,8 +235,14 @@ jobs:
             mkdir -p "unpacked/$1"
             tar -xzf "bin/shield-$1.tar.gz" -C "unpacked/$1" ./shield
             sh scripts/build-packages.sh --binary "unpacked/$1/shield" \
-              --version "$version" --arch "$2" --out "out/$2"
+              --version "$version" --arch "$2" --out "out/$2" ${sign[@]+"${sign[@]}"}
             cp "out/$2"/*.rpm "out/$2"/*.deb dist/
+            if [ -f "out/$2/SHA256SUMS.asc" ]; then
+              cp "out/$2/RPM-GPG-KEY-llm-shield" dist/
+              # Renamed with its signature: the content, and so the signature, is unchanged.
+              cp "out/$2/SHA256SUMS" "dist/SHA256SUMS-$2"
+              cp "out/$2/SHA256SUMS.asc" "dist/SHA256SUMS-$2.asc"
+            fi
           }
           # The musl build is best effort (see `build`): without it there is no amd64 package.
           if [ -f bin/shield-x86_64-unknown-linux-musl.tar.gz ]; then
@@ -224,6 +251,7 @@ jobs:
             echo "::warning::no musl binary: the amd64 rpm and deb are NOT part of this release"
           fi
           package aarch64-unknown-linux-gnu arm64
+          echo "$summary" >> "$GITHUB_STEP_SUMMARY"
           cd dist
           for f in *.rpm *.deb; do
             # A pre-release has "~" in its file name; GitHub would rename such an
