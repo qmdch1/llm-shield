@@ -1,0 +1,519 @@
+# LLM Shield 운영 가이드
+
+이 문서는 설치된 LLM Shield 를 운영하는 담당자를 위한 것입니다. 기동·정지와 설정 반영, 상태 확인, 차단 해제, 이벤트·접속기록 조회, 로그와 이력 DB, 백업·복구, 인증서·키·토큰 교체, 장애 시 동작, 정기 점검을 다룹니다. 설치는 [install.md](install.md), 용어는 [README.md](README.md#5-용어-정리) 를 참조하십시오.
+
+## 1. 운영 전 준비
+
+이 문서의 명령은 systemd 로 설치한 서버에서 root 로 실행하는 것을 기준으로 합니다. 설정 파일은 `/etc/shield/shield.yaml`, 데이터 디렉터리는 `/var/lib/shield` 입니다.
+
+오프라인 설치기를 사용했다면 root 셸에서 먼저 실행합니다.
+
+```sh
+export PATH=$PATH:/usr/local/bin
+```
+
+`shield` 의 관리 명령(`blocks`, `why`, `unblock`, `block`, `events`, `requests`, `reload`)은 실행 중인 Shield 의 관리 API 에 접속합니다. 관리 토큰은 환경 변수 `SHIELD_ADMIN_TOKEN` 또는 설정 파일 옆의 `secrets/admin-token` 에서 읽습니다. 토큰을 명령행 인자로 넘기지 마십시오. `SHIELD_ADMIN_TOKEN` 은 만료가 없으므로 상시 사용하지 않는 것을 권장합니다.
+
+`curl` 로 관리 API 를 호출할 때는 다음 함수를 bash 에서 정의해 두면 토큰이 프로세스 목록에 남지 않습니다.
+
+```sh
+AUTH_ADMIN()   { printf 'Authorization: Bearer %s\n' "$(cat /etc/shield/secrets/admin-token)"; }
+AUTH_AUDITOR() { printf 'Authorization: Bearer %s\n' "$(cat /etc/shield/secrets/auditor-token)"; }
+```
+
+조회 작업에는 `auditor` 토큰을 사용하십시오. 관리 API 는 `127.0.0.1:9000` 에서만 응답합니다. 원격에서는 SSH 로 서버에 접속하여 사용합니다.
+
+## 2. 기동, 정지, 재시작, 설정 반영
+
+| 작업 | 명령 |
+|---|---|
+| 기동 | `systemctl start shield` |
+| 정지 | `systemctl stop shield` |
+| 재시작 | `systemctl restart shield` |
+| 설정 리로드 | `systemctl reload shield` 또는 `shield reload` |
+| 부팅 시 자동 기동 | `systemctl enable shield` |
+| 상태 | `systemctl status shield --no-pager` |
+
+정지 신호를 받으면 위험 점수·할당량 상태를 저장하고, 진행 중인 요청을 `listen.shutdown_grace_s`(기본 25초) 안에 마칩니다. 유닛의 `TimeoutStopSec` 은 45초입니다.
+
+설정을 바꾸기 전에는 파일을 복사해 두고, 반영 전에 점검하십시오.
+
+```sh
+cp -p /etc/shield/shield.yaml /etc/shield/shield.yaml.bak       # 편집 전
+chown shield:shield /etc/shield/shield.yaml                     # 편집 후: 일부 편집기는 소유자를 바꿉니다
+chmod 600 /etc/shield/shield.yaml
+runuser -u shield -- "$(command -v shield)" --check --config /etc/shield/shield.yaml
+```
+
+### 2.1 설정 리로드
+
+```sh
+shield reload
+```
+
+- 전부 적용되거나 전부 거부됩니다. 종료 코드 0 은 적용, 1 은 거부 또는 실패입니다. 거부되면 기존 설정으로 계속 동작합니다.
+- 출력의 `Applied (n):` 은 반영된 키, `Restart required (n):` 은 재시작해야 반영되는 키, `Warning:` 은 검토 사항입니다. 변경이 없으면 `No setting changed` 를 출력합니다.
+- 파일의 YAML 오류가 있으면 CLI 가 `error: nothing was sent: the running Shield keeps its configuration.` 을 출력합니다.
+- `systemctl reload shield` 는 결과를 반환하지 않습니다. `journalctl -u shield` 로 확인하십시오.
+- 진행 중인 요청은 이전 설정으로 마칩니다. 차단 목록, 위반 횟수, 속도 제한 카운터, 이력은 유지됩니다. 리로드만으로 누구도 차단되거나 해제되지 않습니다.
+- 속도 제한을 바꾸면 한 번의 재충전 구간(1분~1시간) 동안 이전 값과 새 값이 함께 적용됩니다.
+
+리로드로 반영되는 키는 다음과 같습니다.
+
+| 영역 | 리로드 가능 |
+|---|---|
+| 인증 | `auth` |
+| 이미 켜져 있는 TLS 의 인증서 | `tls.cert`, `tls.key`, `admin.tls.cert`, `admin.tls.key`(같은 경로의 파일 교체도 반영) |
+| 모델 서버 | `upstream` 의 `timeout_s`, `connect_timeout_s`, `idle_timeout_s`, `max_stream_s`, `max_response_s`, `max_response_mb`, `max_buffered_response_mb`, `cache_isolation`, `cache_salt_secret`, `require_request_id_echo` |
+| 요청 정책 | `inbound` 의 `action`, `max_body_kb`, `max_messages`, `max_input_tokens`, `max_embedding_input_tokens`, `max_embedding_batch_tokens`, `json_max_depth`, `unknown_fields`, `client_system_role`, `system_prompt`, `allowed_paths`, `ip_allow`, `ip_deny`, `server_owned_fields`, `server_owned_action`, `params`, `http.browser`, `ollama` |
+| 탐지 | `inbound.detectors`, `detector_timeout_ms`, `detector_timeout_per_mib_ms`, `detect_budget_bytes`, `detect_budget_scale`, `thresholds` |
+| 제한 | `inbound.rate_limit`(`ipv6_prefix` 제외), `inbound.quota` 의 토큰 한도(`persist` 제외), `inbound.risk`(`max_principals`, `persist` 제외) |
+| 자동 차단 | `auto_block` 의 `identity_priority`, `signed_user_header`, `instant_triggers`, `no_auto_block_stages`, `escalation`, `window`, `auth_failure_threshold`, `strike_threshold`, `shared_ip_policy`, `ip_strike_threshold`, `strike_dedup_window`, `no_strike_rules` |
+| 응답 | `response_dlp`, `stream`, `tool_guard` |
+| 알림 | `notify` 의 `targets`, `dedup_window_s`, `rate_per_minute`, `rate_burst`, `max_pending_per_target` |
+| 관리 | `admin` 의 `tokens`, `allowed_hosts`, `allowed_ips` |
+
+`ip_allow`, `ip_deny`, `server_owned_fields` 는 지원하는 키이지만 `config/shield.example.yaml` 에는 예시가 없습니다.
+
+위에 없는 키는 **재시작이 필요합니다.** 특히 `listen.*`, `upstream.url`, `upstream.flavor`, `upstream.api_key`, `mode`, `failure_policy`, `inbound.media`, `inbound.responses_api`, `egress`, `history`, `siem`, `integrity_probe`, `guard`, TLS 켜기, `auto_block.mode`, `never_block_ip`, `never_block_keys`, `never_block_users`, `trusted_proxies`, `kernel_drop` 이 해당합니다. `${VAR}` 로 참조하는 환경 변수 값이 바뀐 경우에도 재시작하십시오.
+
+## 3. 상태 확인
+
+### 3.1 `shield status` [읽기]
+
+```sh
+shield status
+```
+
+설정 파일 경로, 수신 주소와 실행 여부, 모델 서버 접속 가능 여부, 입력·출력 정책, 알림 대상, 모드, 인증 방식을 한 화면에 보여 줍니다. `upstream ... NOT reachable` 이면 모델 서버를 확인하십시오.
+
+### 3.2 `/healthz` (L4 / L7 상태 확인)
+
+```sh
+curl --cacert /etc/shield/tls/ca.pem https://<SHIELD_HOST>:8443/healthz
+```
+
+정상이면 HTTP 200 과 `ok` 를 반환합니다. 인증이 필요 없으며 모델 서버를 호출하지 않습니다. 로드 밸런서 상태 확인에는 이 경로를 사용합니다. Shield 가 살아 있는지만 확인하며 **모델 서버가 정상인지는 알 수 없습니다.** `<SHIELD_HOST>` 는 인증서 SAN 에 있는 접속 이름입니다.
+
+서버 안에서는 `shield health --url https://127.0.0.1:8443` 도 사용할 수 있습니다(종료 코드 0 이면 정상). 종단 간 확인은 `shield doctor --self-test` 를 사용합니다.
+
+### 3.3 관리 API `/admin/status` [읽기]
+
+```sh
+curl -sS -H @<(AUTH_AUDITOR) http://127.0.0.1:9000/admin/status
+```
+
+| 필드 | 의미 |
+|---|---|
+| `ok` | 이력 저장 계층에 이상이 있으면 `false` |
+| `history.mode` | `durable` 정상, `memory` 는 DB 를 열 수 없어 메모리에만 저장 중 |
+| `history.degraded`, `history.disk_low`, `history.integrity` | 저장 계층 상태 |
+| `history.stats.dropped`, `write_failures` | 유실·실패 건수. 증가하면 조치합니다. |
+| `notify` | webhook 전송 상태 |
+| `siem[]` | 수집기별 `connected`, `queued`, `sent`, `dropped`, `failed`, `last_error` (`siem` 설정 시) |
+
+`ok: true` 는 모든 기능이 정상이라는 뜻이 아닙니다. 확인한 빌드에서는 검사 모델이 없어도 `ok` 가 `true` 였습니다. 모델 상태는 `shield models verify` 와 `shield --check` 로 확인하고, 기동 로그의 `ERROR` 를 함께 확인하십시오.
+
+### 3.4 Prometheus 메트릭
+
+```sh
+curl -sS -H @<(AUTH_AUDITOR) 'http://127.0.0.1:9000/admin/metrics?format=prometheus'
+```
+
+수집 설정 예(관리 API 가 루프백이므로 Prometheus 는 같은 서버에서 수집합니다):
+
+```yaml
+scrape_configs:
+  - job_name: shield
+    metrics_path: /admin/metrics
+    params: { format: [prometheus] }
+    authorization: { credentials_file: <TOKEN_FILE> }
+    static_configs: [{ targets: ['127.0.0.1:9000'] }]
+```
+
+`<TOKEN_FILE>` 은 Prometheus 계정이 읽을 수 있는 감사자 토큰 파일의 경로입니다. 별도의 수집 전용 토큰을 `admin.tokens` 에 `role: auditor` 로 추가하는 것을 권장합니다.
+
+| 메트릭 | 확인할 내용 |
+|---|---|
+| `shield_degraded` | 0 이어야 합니다. |
+| `shield_history_mode{mode="memory"}` | 0 이어야 합니다. |
+| `shield_history_dropped_total`, `shield_history_write_failures_total`, `shield_history_low_disk_dropped_total` | 증가하지 않아야 합니다. |
+| `shield_active_blocks` | 현재 차단 수 |
+| `shield_notify_deliveries{status="dead"}` | 전달 실패한 알림 |
+| `shield_siem_target_connected`, `shield_siem_target_dropped_total`, `shield_siem_target_failed_total` | SIEM 전송 상태 |
+| `shield_config_last_reload_successful` | 마지막 리로드 성공 여부 |
+
+## 4. 차단된 사용자 대응
+
+### 4.1 원인 확인
+
+사용자에게 다음을 요청합니다: 발생 시각, 사용한 업무 시스템, 응답 헤더의 `x-request-id`.
+
+```sh
+shield blocks                                   # 현재 자동·수동 차단 목록
+shield why <CLIENT_IP>                          # 해당 대상의 차단 상태, 이력, 최근 이벤트
+shield why --request-id <REQUEST_ID>            # 요청 한 건의 이벤트
+shield events --since 1h --ip <CLIENT_IP>
+```
+
+`<CLIENT_IP>` 는 대상 IP(또는 `key:<ID>`, `user:<ID>`), `<REQUEST_ID>` 는 `x-request-id` 값입니다.
+
+차단 대상 표기:
+
+| 대상 | 의미 |
+|---|---|
+| `ip:<주소>` | IP 에 대한 차단. `scope` 가 `unauthenticated` 이면 인증하지 않은 요청만 막습니다. |
+| `key:<ID>` (scope `key from <주소>`) | 해당 주소에서 해당 API 키를 사용하는 요청만 차단 |
+| `key:<ID>` (scope `all`) | 해당 키의 모든 요청 차단 |
+| `user:<ID>` | 서명된 사용자 ID 차단 |
+
+차단 사유에 따라 `shield events` 의 `RULE` 값이 달라집니다. 예: `en.ignore_previous`, `ko.ignore_previous`(지시 무시 시도), `auth_failure`(인증 실패), `rate_limit_key`(속도 제한, 위반 횟수에 포함하지 않음).
+
+### 4.2 해제
+
+```sh
+shield unblock <CLIENT_IP> --note "<사유와 접수번호>"
+```
+
+- 해당 대상의 활성 차단을 모두 해제하고 위반 횟수, 단계, 위험 점수를 초기화합니다. IP 를 지정하면 그 IP 의 비인증 차단과 "해당 IP 에서의 키" 차단도 함께 해제합니다.
+- `--note` 는 필수이며 감사 추적에 기록됩니다. 해제에는 `operator` 이상 권한이 필요합니다.
+- 해제 후에도 같은 요청을 다시 보내면 그 요청은 다시 차단됩니다.
+
+### 4.3 오탐(정상 요청이 차단된 경우) 처리 절차
+
+1. `shield why --request-id <REQUEST_ID>` 로 규칙(`RULE`)과 근거를 확인합니다.
+2. 사용자의 업무 목적과 요청 내용을 확인합니다. 보안 담당자가 판단합니다.
+3. 대상이 자동 차단 상태이면 `shield unblock` 으로 해제합니다.
+4. 같은 규칙의 오탐이 반복되면 `auto_block.no_strike_rules` 에 규칙 ID 를 추가하고 `shield reload` 합니다. 이 설정은 **자동 차단에 합산하지 않게 할 뿐이며, 해당 요청 자체는 계속 403** 입니다.
+5. 특정 규칙 하나만 끄는 설정은 `config/shield.example.yaml` 에 없습니다. 요청 자체를 통과시켜야 하면 공급자에게 규칙 ID, 요청 ID, 재현 내용(개인정보 제거)을 전달하십시오. `inbound.action: alert` 는 모든 공격을 통과시키므로 보안 승인 없이 사용하지 마십시오.
+
+### 4.4 수동 차단
+
+```sh
+shield block <CLIENT_IP> --for 24h --reason "<사유>"
+shield block key:<KEY_ID> --reason "<사유>"          # 기간을 지정하지 않으면 해제할 때까지 유지
+```
+
+`<KEY_ID>` 는 `auth.keys[].id` 입니다.
+
+### 4.5 자동 차단 동작 요약
+
+- 공격 증거만 위반 횟수(strike)로 셉니다. 같은 규칙·단계의 반복은 `strike_dedup_window`(60초) 안에서 1회로 셉니다.
+- 키·사용자는 `strike_threshold`(3), IP 만 식별되는 대상은 `ip_strike_threshold`(10)에서 처음 차단합니다.
+- 차단 시간은 10분, 1시간, 24시간 순으로 늘어납니다. 자동 차단은 무기한이 되지 않습니다.
+- 인증 실패는 `auth_failure_threshold`(10회) 에서 IP 를 차단합니다. 업무 시스템에 잘못된 키가 설정되면 이 차단이 발생합니다. 유효한 키를 가진 요청은 통과합니다.
+- 모의해킹 등 승인된 시험은 사전에 `auto_block.never_block_ip`, `never_block_keys`, `never_block_users` 에 등록하고 시험 후 삭제합니다. 이 세 항목은 **재시작해야 반영**됩니다.
+
+## 5. 이벤트와 접속기록 조회
+
+### 5.1 보안 이벤트 (`shield events`) [읽기]
+
+```sh
+shield events --since 24h --limit 100
+shield events --type inbound.blocked --severity high
+shield events --key <KEY_ID> --since 7d
+shield events --since 1h --json
+```
+
+출력 예(시험 환경의 값):
+
+```text
+TIME (UTC)           TYPE               SEVERITY  ACTION  RULE                CLIENT                 REQUEST                               REASON
+2026-12-10 03:41:35  response.redacted  medium    redact  dlp.pii.rrn         127.0.0.1 key:default  req_01a25e0acd59760c9f3de32cf577f2bb  개인정보(rrn) 응답 마스킹 (default, 127.0.0.1)
+2026-12-10 03:41:35  inbound.blocked    high      block   en.ignore_previous  127.0.0.1 key:default  req_01a25e0acd3d74ea97503207c5178225  quarantine:rules.injection/en.ignore_previous:1.00
+```
+
+| 열 | 의미 |
+|---|---|
+| `TIME (UTC)` | 발생 시각(UTC). 한국 시각은 9시간을 더합니다. |
+| `TYPE` | `inbound.alert`, `inbound.blocked`, `response.redacted`, `response.blocked`, `egress.blocked`, `principal.quarantined`, `principal.released`, `digest`, `system.degraded`, `system.config_reload`, `system.checkpoint`, `system.model_integrity` |
+| `SEVERITY` | `info`, `low`, `medium`, `high`, `critical` |
+| `ACTION` | 조치(`allow`, `block`, `redact`, `quarantine` 등) |
+| `RULE` | 탐지 규칙 ID |
+| `CLIENT` | 클라이언트 IP 와 `key:` 또는 `user:` |
+| `REQUEST` | 요청 ID. `req_` 뒤의 값은 `x-request-id` 에서 `-` 를 뺀 것입니다. |
+| `REASON` | 사유 요약. 일부 값의 `quarantine:` 접두어는 위반 횟수에 반영되는 탐지임을 뜻하며, 그 자체로 대상이 차단되었다는 뜻이 아닙니다. 차단 여부는 `shield blocks` 로 확인합니다. |
+
+원문 프롬프트는 기본적으로 저장하지 않습니다. 이벤트에는 마스킹한 발췌(최대 200자)만 남습니다.
+
+### 5.2 접속기록 (`shield requests`) [읽기]
+
+> **확인 상태.** 문서를 작성할 때 확인한 빌드에서는 접속기록이 생성되지 않았습니다. 명령은 `No requests.` 를 출력했고 `request_log` 건수 메트릭(`shield_history_request_log_rows`)은 0 이었습니다. 납품 빌드에서 [검수 T-19](acceptance-test.md#t-19-접속기록-조회) 를 통과하기 전에는 접속기록이 남는다고 간주하지 마십시오. 그 경우 감사 근거는 보안 이벤트, 감사 추적, 모델 서버 또는 앞단 프록시의 접속 로그로 확보하십시오.
+
+접속기록 기능의 설계는 API 요청 1건당 1건의 메타데이터를 남기는 것입니다. 프롬프트 내용은 포함하지 않습니다. 보존 기간은 `history.retention.request_log_days`(enterprise 프로필 730일)입니다.
+
+```sh
+shield requests --since 1h
+shield requests --user <USER_ID> --verdict block --since 7d
+shield requests --ip <CLIENT_IP> --limit 500 --json
+```
+
+필터: `--since`, `--ip`, `--key`, `--user`, `--model`, `--verdict`, `--status`, `--limit`(기본 50). `<USER_ID>` 는 사용자 ID 입니다.
+
+| 열 | 의미 |
+|---|---|
+| `TIME (UTC)` | 요청 도착 시각(UTC) |
+| `VERDICT` | `allow` 전달(탐지 없음), `alert` 전달(기록 있음), `redact` 마스킹, `block` 보안 결정에 의한 거부, `error` 그 밖의 거부 또는 모델 서버 오류 |
+| `STATUS` | 클라이언트에 보낸 HTTP 상태 |
+| `CLIENT` | IP 와 `key:` / `user:` |
+| `MODEL` | 요청한 모델 |
+| `PATH` | 요청 경로 |
+| `TOKENS IN/OUT` | 입력/출력 토큰 수. 모델에 도달하지 않으면 `-` |
+| `MS` | 처리 시간(밀리초) |
+| `REQUEST` | 요청 ID |
+
+### 5.3 감사 추적 (관리자 접속기록) [읽기]
+
+모든 관리 API 요청은 토큰 ID, 대상 경로, 결과와 함께 기록됩니다.
+
+```sh
+curl -sS -H @<(AUTH_AUDITOR) 'http://127.0.0.1:9000/admin/audit/access-log?limit=50'
+```
+
+권한 부족 등으로 거부된 요청은 `status` 403, `query` 가 `denied insufficient_role: ...` 형태입니다. 인증 실패는 `admin_id` 가 `-` 입니다(간격을 두고 요약 기록).
+
+## 6. 로그
+
+서비스 유닛은 JSON 형식(`--log-format json`)으로 journald 에 기록합니다.
+
+```sh
+journalctl -u shield -f
+journalctl -u shield --since today --no-pager | grep '"target":"shield::audit"'
+```
+
+| `target` | 내용 |
+|---|---|
+| `shield::event` | 보안 이벤트 요약(`kind`, `severity`, `request_id`, `client_ip`, `key_id`, `rules`) |
+| `shield::audit` | 관리 API 거부, 감사 체인 체크포인트 |
+| 그 밖 | 기동, 설정 경고, 구성 요소 상태 |
+
+- 로그 출력이 막히면 요청을 늦추는 대신 로그 줄을 버립니다. 반복되는 보안 이벤트 줄은 요약합니다. 로그만으로 감사 근거를 삼지 말고 이력 DB 와 SIEM 을 사용하십시오.
+- 로그 수준은 환경 변수 `RUST_LOG`(기본 `info`)로 정합니다. `systemctl edit shield` 로 `Environment=RUST_LOG=...` 를 지정합니다.
+- journald 의 보존 기간과 용량은 `journald.conf` 에서 설정합니다.
+- 코어 덤프는 비활성화되어 있습니다(`LimitCORE=0`, 기동 시 프로세스 설정). `SHIELD_ALLOW_CORE_DUMPS=1` 은 장애 분석용이며 코어 파일에 프롬프트와 키가 남으므로 운영 환경에서 사용하지 마십시오.
+
+## 7. 이력 DB 관리
+
+기본 DB 는 SQLite 파일 `/var/lib/shield/history.db` 입니다.
+
+| 설정 | 기본값 | 의미 |
+|---|---|---|
+| `history.retention.events_days` | 365 (enterprise 730) | 보안 이벤트 보존 일수. 지나면 자동 삭제 |
+| `history.retention.request_log_days` | 90 (enterprise 730) | 접속기록 보존 일수 |
+| `history.max_db_mb` | 0(끔) | DB 크기 상한. 넘으면 가장 오래된 이벤트부터 앞당겨 삭제. **보존 의무가 있으면 사용에 주의** |
+| `history.min_free_disk_mb` / `min_free_disk_pct` | 1024 / 2 | 여유 공간이 부족하면 중요하지 않은 기록을 중단 |
+
+`history` 설정 변경은 재시작이 필요합니다.
+
+**디스크 부족 시 동작.** 중요하지 않은 이벤트, 접속기록, 원문 저장을 중단하고 `system.degraded` 이벤트를 남깁니다. 공간이 확보되면 자동으로 재개합니다. 디스크 사용률을 외부 감시 도구로도 감시하십시오.
+
+**DB 를 열 수 없는 경우.** 기동은 계속하며 최근 10,000건만 메모리에 보관합니다(`history.mode: memory`). 재시작하면 사라집니다. 원인을 해결하고 재시작하십시오.
+
+### 7.1 무결성 검증
+
+```sh
+curl -sS -H @<(AUTH_AUDITOR) http://127.0.0.1:9000/admin/audit/verify
+```
+
+`"ok":true` 이면 해시 체인에 이상이 없습니다. `false` 이면 `broken_seq`, `reason` 을 기록하고 즉시 DB 파일을 보존하십시오. 검증은 한 번에 하나만 실행하며 반복 요청에는 429 를 반환할 수 있습니다.
+
+### 7.2 체크포인트 외부 보관
+
+DB 와 키를 모두 가진 공격자는 체인을 다시 만들 수 있습니다. 주기적으로 서명된 체크포인트를 서버 밖에 보관하십시오(`admin` 권한 필요).
+
+```sh
+curl -sS -X POST -H @<(AUTH_ADMIN) http://127.0.0.1:9000/admin/audit/checkpoint > checkpoint-$(date +%F).json
+```
+
+보관한 체크포인트로 검증합니다(`auditor` 권한).
+
+```sh
+curl -sS -X POST -H @<(AUTH_AUDITOR) -H 'Content-Type: application/json' \
+  --data-binary @<CHECKPOINT_FILE> http://127.0.0.1:9000/admin/audit/verify
+```
+
+`<CHECKPOINT_FILE>` 은 보관한 파일입니다. 감사 체인 키(`/var/lib/shield/history.db.chain.key`)도 접근을 제한하십시오.
+
+## 8. 백업과 복구
+
+### 8.1 백업 대상
+
+| 경로 | 내용 |
+|---|---|
+| `/etc/shield` | 설정, `secrets/`, `canary.txt`, TLS 인증서·키 |
+| `/var/lib/shield` | 이력 DB, 체인 키, 상태 파일, `responses-state.key`, 모델(`models/`) |
+| `/etc/systemd/system/shield.service.d` | 유닛 로컬 변경(있는 경우) |
+
+백업에는 비밀 값과 키가 들어 있으므로 암호화하여 접근을 제한하십시오. `models/` 는 번들에서 다시 설치할 수 있어 제외할 수 있습니다. `history.raw_encryption_key_file` 을 별도 위치에 두었다면 함께 백업하십시오.
+
+### 8.2 백업 [root · 변경: 서비스 정지]
+
+DB 를 일관되게 백업하려면 서비스를 정지합니다.
+
+```sh
+systemctl stop shield
+tar -czf /root/shield-backup-$(date +%F).tar.gz --exclude=var/lib/shield/models -C / etc/shield var/lib/shield
+systemctl start shield
+```
+
+### 8.3 복구 [root · 변경]
+
+같은 버전의 Shield 를 설치한 뒤 실행합니다.
+
+```sh
+systemctl stop shield
+tar -xzf <BACKUP_FILE> -C /
+chown -R shield:shield /etc/shield /var/lib/shield
+runuser -u shield -- "$(command -v shield)" --check --config /etc/shield/shield.yaml
+systemctl start shield
+```
+
+`<BACKUP_FILE>` 은 백업 파일입니다. 기동 후 [7.1](#71-무결성-검증) 의 검증을 수행하십시오. Responses API 상태 파일은 이전 사본이 복원되면 삭제했던 대화 연결이 다시 나타날 수 있습니다.
+
+## 9. 인증서, API 키, 관리자 토큰 교체
+
+### 9.1 TLS 인증서
+
+만료일 확인:
+
+```sh
+openssl x509 -in /etc/shield/tls/cert.pem -noout -enddate
+```
+
+교체(같은 경로의 파일을 바꾸면 재시작 없이 반영됩니다):
+
+```sh
+cd /etc/shield/tls
+cp -p cert.pem cert.pem.old && cp -p key.pem key.pem.old
+install -m 0644 -o shield -g shield <NEW_CERT> cert.pem
+install -m 0600 -o shield -g shield <NEW_KEY> key.pem
+shield reload
+openssl s_client -connect <SHIELD_HOST>:8443 -CAfile ca.pem </dev/null 2>/dev/null | openssl x509 -noout -enddate
+```
+
+`<NEW_CERT>`, `<NEW_KEY>` 는 새 인증서(체인 포함)와 개인키입니다. 리로드가 거부되면 기존 인증서로 계속 동작하며 출력의 오류를 확인하십시오. 루트 CA 가 바뀌면 클라이언트에 새 CA 를 먼저 배포하십시오.
+
+### 9.2 클라이언트 API 키
+
+키는 `auth.keys` 에 해시(`sha256`)로 등록합니다. 키 ID 는 이벤트와 접속기록에 남습니다. 부서·업무 시스템별로 하나씩 발급하십시오.
+
+1. 새 키를 만듭니다.
+
+```sh
+(umask 077; openssl rand -hex 32 > /etc/shield/secrets/<KEY_ID>.key)
+shield --hash-key < /etc/shield/secrets/<KEY_ID>.key
+```
+
+2. 출력된 해시를 `shield.yaml` 에 추가합니다.
+
+```yaml
+auth:
+  required: true
+  keys:
+    - id: <KEY_ID>
+      sha256: "<위에서 출력한 해시>"
+      expires_at: "<만료 시각, 예: 2027-12-31T00:00:00Z>"
+```
+
+3. `shield reload` 를 실행합니다.
+4. 업무 시스템에 새 키를 배포합니다.
+5. 이전 키 항목을 삭제하고 다시 `shield reload` 합니다. 삭제한 키는 즉시 401 이 됩니다.
+
+`<KEY_ID>` 는 새 키의 식별자(영문·숫자)입니다. 키를 배포한 뒤에는 `/etc/shield/secrets/<KEY_ID>.key` 를 삭제하는 것을 권장합니다.
+
+### 9.3 관리자 토큰 (365일 만료)
+
+`shield init --profile enterprise` 가 만든 `admin`, `auditor` 토큰은 생성 365일 후 만료됩니다. 만료 시각부터 해당 토큰은 401 이 됩니다. **만료 30일 전에 교체하십시오.**
+
+만료일 확인:
+
+```sh
+grep -B3 'expires_at' /etc/shield/shield.yaml
+```
+
+교체 절차(`admin` 토큰의 예):
+
+```sh
+cd /etc/shield
+cp -p shield.yaml shield.yaml.bak
+(umask 077; openssl rand -hex 32 > secrets/admin-token.new)
+shield --hash-key < secrets/admin-token.new                 # 새 sha256 값
+date -u -d '+365 days' +%Y-%m-%dT00:00:00Z                  # 새 expires_at 값
+```
+
+편집기로 `admin.tokens` 의 `id: admin` 항목에서 `sha256` 과 `expires_at` 을 위의 값으로 바꿉니다. 그 다음:
+
+```sh
+shield reload                                               # 이전 토큰으로 인증합니다
+mv secrets/admin-token.new secrets/admin-token              # 리로드 성공 직후에 실행합니다
+chown shield:shield secrets/admin-token
+shield blocks                                               # 새 토큰 확인
+```
+
+- `shield reload` 가 실패하면 `mv` 를 실행하지 마십시오.
+- `auditor` 토큰은 같은 방법으로 `secrets/auditor-token` 을 교체합니다. Prometheus 등 사본을 쓰는 곳도 갱신합니다.
+- 담당자를 바꿀 때에는 새 `id` 항목을 추가하고 이전 항목을 삭제하십시오. 토큰은 한 사람이 하나만 사용합니다.
+- 만료된 항목은 삭제하십시오. `shield doctor --compliance` 의 `ADM-05` 에 만료 토큰 목록이 표시됩니다.
+
+**토큰이 이미 만료된 경우.** `shield reload` 가 401 로 실패합니다(메시지에는 "설정이 다르거나 재시작이 필요하다"고 나올 수 있으나 원인은 만료입니다. 서버 로그의 `token expired` 로 확인합니다). 위 절차로 파일을 수정한 뒤 `shield reload` 대신 다음을 사용합니다. 이 방법은 관리 토큰이 필요 없습니다.
+
+```sh
+systemctl reload shield
+mv secrets/admin-token.new secrets/admin-token
+chown shield:shield secrets/admin-token
+journalctl -u shield -n 20 --no-pager      # "applied" 확인
+```
+
+**로그인 실패 잠금.** 60초 안에 10회 실패하면 해당 접속 주소는 60초(반복 시 최대 15분) 잠기며 올바른 토큰도 429 를 받습니다. `127.0.0.0/8` 전체가 한 접속 주소로 취급됩니다. 잘못된 토큰을 반복 사용하는 수집기가 없는지 확인하십시오.
+
+## 10. 장애 시 동작
+
+| 상황 | 동작 | 조치 |
+|---|---|---|
+| 검사기 실패·시간 초과 | `failure_policy: closed`(기본)이면 503 `inspection_unavailable`. 위반 횟수에 포함하지 않음 | 로그와 부하 확인 |
+| 모델 서버 중단 | 502 `upstream_error` 등. `/healthz` 는 200 | 모델 서버 확인, `shield status` |
+| 검사 모델 없음·손상 | 텍스트는 처리, 해당 이미지·음성·스캔 문서는 503 `media_inspection_unavailable` | `shield models verify`, 재설치 후 재시작 |
+| 이력 DB 를 열 수 없음 | 메모리 저장으로 계속 동작, `system.degraded` | 원인 해결 후 재시작 |
+| 디스크 부족 | 중요하지 않은 기록 중단 | 공간 확보 |
+| 관리 API, Egress 리스너, 알림 대상, SIEM, 카나리 파일 등 선택 기능 시작 실패 | 해당 기능만 꺼지고 프록시는 동작. `ERROR` 로그와 `system.degraded`(SIEM 은 `error: siem ...`) | `shield --check` 의 `error:` 줄 확인 |
+| API 리스너, API TLS 인증서, 설정 파일 오류, 누구나 쓸 수 있는 설정 파일 | 기동하지 않음 | 로그 확인 |
+| 서비스 비정상 종료 | systemd 가 5초 후 재시작(`Restart=on-failure`). 차단 상태는 DB 에서 복원 | 로그 확인 |
+| Shield 서버 전체 장애 | 요청이 전달되지 않음. 내장 이중화 없음 | [deployment-ha.md](deployment-ha.md) |
+
+모델 서버를 클라이언트에 직접 노출하여 장애를 우회하지 마십시오. 노출하면 검사 없이 사용됩니다.
+
+## 11. 정기 점검 체크리스트
+
+### 매일
+
+| 점검 | 명령 |
+|---|---|
+| 서비스 상태 | `systemctl is-active shield`, `shield status` |
+| 저장·구성 요소 상태 | `/admin/status` 의 `ok`, `history.mode`, `siem[]` |
+| 기동·운영 오류 로그 | `journalctl -u shield --since yesterday \| grep '"level":"ERROR"'` |
+| 차단 현황과 고위험 이벤트 | `shield blocks`, `shield events --since 24h --severity high` (`critical` 도 확인) |
+| 디스크 여유 | `df -h /var/lib/shield` |
+
+### 매월
+
+| 점검 | 방법 |
+|---|---|
+| 접속기록 점검 | `shield requests --since 30d --verdict block` 등. 접속기록이 생성되지 않는 빌드에서는 [5.2](#52-접속기록-shield-requests-읽기) 의 대체 근거를 점검하고 사유를 기록 |
+| 감사 추적 점검 | [5.3](#53-감사-추적-관리자-접속기록-읽기): 비정상 접속, 거부된 요청, 해제 사유 확인 |
+| 이벤트 점검 | `shield events --since 30d --type principal.quarantined` |
+| 관리자 토큰·API 키 만료일 | `grep -B3 'expires_at' /etc/shield/shield.yaml` |
+| 인증서 만료일 | `openssl x509 -in /etc/shield/tls/cert.pem -noout -enddate` |
+| 컴플라이언스 자체 점검 | `shield doctor --compliance --lang ko`. `FAIL` 0, `WARN`·`MANUAL` 사유 기록 |
+| 이력 무결성 | `/admin/audit/verify`, 체크포인트 외부 보관([7.2](#72-체크포인트-외부-보관)) |
+| 우회 차단 | 클라이언트 PC 에서 모델 서버 포트 접속 실패 확인 |
+
+### 분기
+
+| 점검 | 방법 |
+|---|---|
+| 계정·권한 검토 | `admin.tokens`, `auth.keys` 의 담당자·사용 여부 확인, 불필요한 항목 삭제 |
+| 백업 복구 시험 | 시험 서버에 [8.3](#83-복구-root--변경) 수행 |
+| 버전·취약점 | 설치본의 `shield --version` 과 공급자의 보안 공지 확인. `cargo audit bin <바이너리 경로>` 를 사용할 수 있는 환경에서는 의존성 점검 |
+| 검수 재수행 | 변경이 있었다면 [acceptance-test.md](acceptance-test.md) 의 관련 항목 재시험 |
+
+`<바이너리 경로>` 는 `command -v shield` 의 출력입니다. `cargo audit` 는 별도 설치와 취약점 DB 반입이 필요합니다.
