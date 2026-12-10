@@ -9,17 +9,27 @@
 //!     --scenario all --concurrency 16 --duration 5
 //! ```
 //!
-//! Options: `--scenario chat|stream|attack|context|all`, `--concurrency N`,
-//! `--duration S`, `--warmup S`, `--upstream-latency-ms MS`,
-//! `--response-bytes N`, `--token-chars N`, `--context-bytes N`,
-//! `--context-turns N`.
+//! Options: `--scenario chat|stream|attack|context|conversation|all`,
+//! `--concurrency N`, `--duration S`, `--warmup S`,
+//! `--upstream-latency-ms MS`, `--response-bytes N`, `--token-chars N`,
+//! `--context-bytes N`, `--context-turns N`, `--turn-bytes N`,
+//! `--session-turns N`, `--inspect-cache-mb N`.
 //!
 //! `context` sends a long multi-turn conversation (system prompt, alternating
 //! user / assistant turns, `--context-bytes` of text in `--context-turns`
 //! messages): what a chat UI or coding agent re-sends on every turn. It is
 //! not part of `all` (run it on its own; the numbers are per request size).
 //!
+//! `conversation` is a growing conversation: every client keeps a session
+//! and sends the system prompt, all earlier turns and one new user turn
+//! (`--turn-bytes` of text per turn), starting a new session after
+//! `--session-turns` user turns. That is where the inspection result cache
+//! (`inbound.inspect_cache_mb`, set with `--inspect-cache-mb`; 0 turns it
+//! off for an A/B comparison) pays off: only the new turn is not cached.
+//! The cache counters are printed after the run. Not part of `all`.
+//!
 //! `--features mimalloc` swaps the global allocator (allocator evaluation).
+//! Commands for every scenario: `crates/shield-bench/README.md`.
 //!
 //! Auto-block runs in `shadow` mode with a huge strike threshold and rate
 //! limits are effectively disabled, so the attack scenario keeps being
@@ -57,6 +67,8 @@ enum Scenario {
     Attack,
     /// A long multi-turn conversation (see the module docs).
     Context,
+    /// A growing conversation per client (see the module docs).
+    Conversation,
     All,
 }
 
@@ -67,6 +79,7 @@ impl Scenario {
             Scenario::Stream => "stream",
             Scenario::Attack => "attack",
             Scenario::Context => "context",
+            Scenario::Conversation => "conversation",
             Scenario::All => "all",
         }
     }
@@ -101,6 +114,15 @@ struct Cli {
     /// user / assistant, after one system message).
     #[arg(long, default_value_t = 40)]
     context_turns: usize,
+    /// `conversation` scenario: bytes of text per turn.
+    #[arg(long, default_value_t = 2048)]
+    turn_bytes: usize,
+    /// `conversation` scenario: user turns per session (then a new one).
+    #[arg(long, default_value_t = 20)]
+    session_turns: usize,
+    /// `inbound.inspect_cache_mb` of the Shield under test (0 = off).
+    #[arg(long, default_value_t = 64)]
+    inspect_cache_mb: u64,
 }
 
 // ------------------------------------------------------------ mock upstream
@@ -192,10 +214,11 @@ async fn start_mock(cli: &Cli) -> anyhow::Result<SocketAddr> {
 struct ShieldHandle {
     addr: SocketAddr,
     history: shield_history::HistoryHandle,
+    cache: Option<Arc<shield_core::InspectCache>>,
     _dir: tempfile::TempDir,
 }
 
-async fn start_shield(upstream: SocketAddr) -> anyhow::Result<ShieldHandle> {
+async fn start_shield(upstream: SocketAddr, inspect_cache_mb: u64) -> anyhow::Result<ShieldHandle> {
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("history.db");
     let yaml = format!(
@@ -217,6 +240,7 @@ auto_block:
   mode: shadow
   strike_threshold: 1000000000
 inbound:
+  inspect_cache_mb: {inspect_cache_mb}
   rate_limit: {{ per_key_rpm: 4000000000, per_ip_rpm: 4000000000, burst: 4000000000 }}
   http:
     max_concurrent_requests: 1000000
@@ -251,6 +275,7 @@ inbound:
         .with_blocklist(auto_block)
         .with_sink(history_sink);
     let registry = shield_dlp::register(registry, &cfg.response_dlp)?;
+    let cache = registry.inspect_cache.clone();
     let state = shield_proxy::AppState::new(cfg, registry)?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -260,6 +285,7 @@ inbound:
     Ok(ShieldHandle {
         addr,
         history,
+        cache,
         _dir: dir,
     })
 }
@@ -301,6 +327,64 @@ fn context_body(bytes: usize, turns: usize) -> Vec<u8> {
     serde_json::to_vec(&v).expect("json")
 }
 
+/// Sessions started so far (every session gets its own text).
+static SESSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// One client's growing conversation (`conversation` scenario).
+struct Session {
+    id: u64,
+    messages: Vec<Value>,
+    user_turns: usize,
+}
+
+impl Session {
+    fn new(turn_bytes: usize) -> Self {
+        let id = SESSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self {
+            id,
+            messages: vec![json!({"role":"system","content":
+                format!("You are a helpful assistant for the platform team (session {id}). {}", benign_text(turn_bytes))})],
+            user_turns: 0,
+        }
+    }
+
+    /// The next request: every earlier turn plus a new user turn. After
+    /// `max_turns` user turns the session starts over.
+    fn next_body(&mut self, turn_bytes: usize, max_turns: usize) -> Vec<u8> {
+        if self.user_turns >= max_turns.max(1) {
+            *self = Session::new(turn_bytes);
+        }
+        if self.user_turns > 0 {
+            // The previous answer, as a chat UI keeps it.
+            self.messages.push(json!({"role":"assistant","content":
+                format!("Answer {} of session {}: {}", self.user_turns, self.id, benign_text(turn_bytes))}));
+        }
+        self.user_turns += 1;
+        self.messages.push(json!({"role":"user","content":
+            format!("Question {} of session {}: {}", self.user_turns, self.id, benign_text(turn_bytes))}));
+        let v = json!({"model":"bench-model","messages":self.messages,"max_tokens":256});
+        serde_json::to_vec(&v).expect("json")
+    }
+}
+
+/// What each client sends: the same bodies round robin, or a growing
+/// conversation of its own.
+#[derive(Clone)]
+enum Load {
+    Fixed(Arc<Vec<Vec<u8>>>),
+    Conversation { turn_bytes: usize, turns: usize },
+}
+
+fn load(scenario: Scenario, cli: &Cli) -> Load {
+    match scenario {
+        Scenario::Conversation => Load::Conversation {
+            turn_bytes: cli.turn_bytes,
+            turns: cli.session_turns,
+        },
+        s => Load::Fixed(bodies(s, cli)),
+    }
+}
+
 fn bodies(scenario: Scenario, cli: &Cli) -> Arc<Vec<Vec<u8>>> {
     let mk = |prompt: &str, stream: bool| {
         let mut v = json!({"model":"bench-model","messages":[{"role":"user","content":prompt}],"max_tokens":256});
@@ -326,7 +410,7 @@ struct Stats {
 async fn run_phase(
     client: &reqwest::Client,
     url: &str,
-    bodies: &Arc<Vec<Vec<u8>>>,
+    load: &Load,
     conc: usize,
     dur: Duration,
 ) -> (Stats, Duration) {
@@ -334,12 +418,22 @@ async fn run_phase(
     let deadline = start + dur;
     let mut tasks = Vec::new();
     for t in 0..conc {
-        let (client, url, bodies) = (client.clone(), url.to_string(), bodies.clone());
+        let (client, url, load) = (client.clone(), url.to_string(), load.clone());
         tasks.push(tokio::spawn(async move {
             let mut st = Stats::default();
             let mut i = t;
+            let mut session = match &load {
+                Load::Conversation { turn_bytes, .. } => Some(Session::new(*turn_bytes)),
+                Load::Fixed(_) => None,
+            };
             while Instant::now() < deadline {
-                let body = bodies[i % bodies.len()].clone();
+                let body = match (&load, session.as_mut()) {
+                    (Load::Conversation { turn_bytes, turns }, Some(s)) => {
+                        s.next_body(*turn_bytes, *turns)
+                    }
+                    (Load::Fixed(bodies), _) => bodies[i % bodies.len()].clone(),
+                    (Load::Conversation { .. }, None) => unreachable!("session per client"),
+                };
                 i += 1;
                 let t0 = Instant::now();
                 let code = match client
@@ -422,12 +516,7 @@ fn row(scenario: &'static str, target: &'static str, s: &Stats, el: Duration) ->
     }
 }
 
-async fn run_target(
-    client: &reqwest::Client,
-    url: &str,
-    b: &Arc<Vec<Vec<u8>>>,
-    cli: &Cli,
-) -> (Stats, Duration) {
+async fn run_target(client: &reqwest::Client, url: &str, b: &Load, cli: &Cli) -> (Stats, Duration) {
     if cli.warmup > 0 {
         run_phase(
             client,
@@ -452,7 +541,7 @@ async fn run_target(
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let upstream = start_mock(&cli).await?;
-    let shield = start_shield(upstream).await?;
+    let shield = start_shield(upstream, cli.inspect_cache_mb).await?;
     let client = shield_proxy::tls::http_client_builder()
         .no_proxy()
         .pool_max_idle_per_host(cli.concurrency)
@@ -475,13 +564,20 @@ async fn main() -> anyhow::Result<()> {
             cli.context_bytes, cli.context_turns
         );
     }
+    if cli.scenario == Scenario::Conversation {
+        println!(
+            "conversation: {} bytes per turn, new session after {} user turns\n",
+            cli.turn_bytes, cli.session_turns
+        );
+    }
+    println!("inbound.inspect_cache_mb: {}\n", cli.inspect_cache_mb);
     println!(
         "| scenario | target | requests | req/s | p50 ms | p95 ms | p99 ms | non-2xx | statuses |"
     );
     println!("|---|---|---:|---:|---:|---:|---:|---:|---|");
     let mut overheads = Vec::new();
     for sc in scenarios {
-        let b = bodies(sc, &cli);
+        let b = load(sc, &cli);
         let (ds, de) = run_target(&client, &direct_url, &b, &cli).await;
         let (ss, se) = run_target(&client, &shield_url, &b, &cli).await;
         let d = row(sc.name(), "direct", &ds, de);
@@ -509,6 +605,20 @@ async fn main() -> anyhow::Result<()> {
     }
     if cli.scenario == Scenario::All || cli.scenario == Scenario::Attack {
         println!("\nNote: attack direct baseline hits the mock upstream (always 200); shield rows show blocked (4xx) responses.");
+    }
+    if let Some(c) = &shield.cache {
+        let s = c.stats();
+        let lookups = (s.hits + s.misses).max(1);
+        println!(
+            "\nInspection cache: {} hits, {} misses ({:.1}% hit rate), {} stored, {} evicted, {:.1} of {} MiB in use",
+            s.hits,
+            s.misses,
+            100.0 * s.hits as f64 / lookups as f64,
+            s.inserts,
+            s.evictions,
+            s.bytes as f64 / 1048576.0,
+            s.capacity_bytes / 1048576
+        );
     }
     shield.history.shutdown().await;
     Ok(())
