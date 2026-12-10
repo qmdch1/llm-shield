@@ -2877,6 +2877,35 @@ dependencies = [
 [[package]]
 name = "shield-cluster"
 version = "0.2.0"
+dependencies = [
+ "bytes",
+ "futures",
+ "hex",
+ "hmac",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rand",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "sha2",
+ "shield-block",
+ "shield-config",
+ "shield-core",
+ "shield-history",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "uuid",
+]
 
 [[package]]
 name = "shield-config"
