@@ -1782,6 +1782,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "metrics"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb1b882a87a42420c952fbb7173ff4fa5d380b51eb26c95bf77435811201db7a"
+dependencies = [
+ "portable-atomic",
+ "rapidhash",
+]
+
+[[package]]
 name = "mimalloc"
 version = "0.1.52"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3002,7 +3012,7 @@ dependencies = [
  "hmac",
  "ipnet",
  "libsqlite3-sys",
- "metrics",
+ "metrics 0.25.1",
  "rustix",
  "serde",
  "serde_json",
@@ -3971,7 +3981,7 @@ dependencies = [
  "lazy_static",
  "log",
  "maplit",
- "metrics",
+ "metrics 0.24.6",
  "ndarray",
  "num-complex",
  "num-integer",
