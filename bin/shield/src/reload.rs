@@ -19,9 +19,9 @@
 //! 4. only when all of that worked, swaps everything in (nothing can fail
 //!    any more at that point): the snapshot, the certificates, the block
 //!    list settings (`AutoBlock::reconfigure`), the notifier settings
-//!    (`Notifier::reconfigure`) and the admin tokens and `Host` names
-//!    (`AdminAccessHandle::install`), then stores the webhook targets (best
-//!    effort, as at startup).
+//!    (`Notifier::reconfigure`) and the admin tokens, `Host` names and
+//!    networks (`AdminAccessHandle::install`), then stores the webhook
+//!    targets (best effort, as at startup).
 //!
 //! The block list, the notifier and the admin API are shared by every
 //! snapshot, so their new settings apply from the swap on to everything
@@ -451,19 +451,17 @@ fn prepare(
         );
     }
 
-    // Admin tokens and `Host` names: checked now, swapped at the commit.
-    let admin_keys = applied
-        .iter()
-        .any(|k| k.starts_with("admin.tokens") || k.starts_with("admin.allowed_hosts"));
+    // Admin tokens (with roles, expiry, networks), `Host` names and
+    // `admin.allowed_ips`: checked now, swapped together at the commit.
+    let admin_keys = applied.iter().any(|k| {
+        k.starts_with("admin.tokens")
+            || k.starts_with("admin.allowed_hosts")
+            || k.starts_with("admin.allowed_ips")
+    });
     let admin_access = match admin_access.filter(|_| admin_keys) {
         Some(handle) => {
-            let tokens = config
-                .admin
-                .tokens
-                .iter()
-                .map(|t| (t.id.clone(), t.sha256.clone()));
             let access = handle
-                .prepare(tokens, &config.admin.allowed_hosts)
+                .prepare_config(&config.admin)
                 .map_err(|e| format!("admin.tokens: {e}"))?;
             if access.locks_out(&handle) {
                 warnings.push(
@@ -472,13 +470,20 @@ fn prepare(
                         .into(),
                 );
             }
+            let expired = access.expired_ids(shield_core::datetime::UtcDateTime::now());
+            if !expired.is_empty() {
+                warnings.push(format!(
+                    "admin.tokens: already expired, not accepted: {}",
+                    expired.join(", ")
+                ));
+            }
             Some((handle, access))
         }
         None => {
             if admin_keys {
                 warnings.push(
-                    "admin.tokens / admin.allowed_hosts: the admin API is not running; the new \
-                     values apply when it starts (restart)"
+                    "admin.tokens / admin.allowed_hosts / admin.allowed_ips: the admin API is not \
+                     running; the new values apply when it starts (restart)"
                         .into(),
                 );
             }
