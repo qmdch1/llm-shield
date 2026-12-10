@@ -88,7 +88,7 @@ CSR 은 5.6 단계에서 만듭니다.
 | `packages/` | RPM / DEB (번들을 만들 때 포함한 경우) |
 | `systemd/shield.service` | 서비스 유닛 |
 | `config/shield.example.yaml` | 설정 참고 파일 |
-| `docs/` | 영문 문서 |
+| `docs/` | 영문 문서와 한국어 문서(`docs/ko/`) |
 | `LICENSE`, `NOTICE`, `THIRD-PARTY-LICENSES.md` | 라이선스 고지 |
 | `install-offline.sh` | 설치기 |
 | `SHA256SUMS`, `SHA256SUMS.asc` | 전체 파일 체크섬과 서명(서명 번들) |
@@ -234,7 +234,8 @@ enterprise 프로필의 주요 설정은 다음과 같습니다.
 | 관리 API | `127.0.0.1:9000` |
 | 클라이언트 인증 | `auth.required: true`, 키 1개(`default`) |
 | 보존 기간 | `history.retention`: `events_days: 730`, `request_log_days: 730` |
-| 차단 안내 언어, 요청·응답 DLP | `messages.language: ko`, `inbound.dlp`, `response_dlp.pii` ([data-protection.md](data-protection.md) 참조) |
+| 차단 안내 문구 | `messages.language: ko`, `stream_notice: true`. 문의처(`messages.contact`)는 직접 추가합니다([data-protection.md 4장](data-protection.md#4-차단-안내-문구-messages)). |
+| 요청·응답 DLP | `inbound.dlp`(주민등록번호·카드번호 차단, 그 밖은 기록), `response_dlp.pii`(마스킹) ([data-protection.md](data-protection.md) 참조) |
 | SIEM | 주석 처리된 `siem:` 예시([siem.md](siem.md) 참조) |
 
 ### 5.8 설정 검토 [root · 변경]
@@ -244,7 +245,7 @@ enterprise 프로필의 주요 설정은 다음과 같습니다.
 | 검토 항목 | 설정 |
 |---|---|
 | 모델 서버가 Ollama 이고 클라이언트가 `/api/*` 를 사용 | `upstream` 아래에 `flavor: ollama` (`--upstream` 으로 만든 설정에는 없습니다) |
-| 접속 허용 대역 제한 | `inbound` 아래에 `ip_allow: ["127.0.0.0/8", "<CLIENT_CIDR>"]`. enterprise 프로필은 기본으로 모든 주소를 허용합니다(이 키는 `config/shield.example.yaml` 에 예시가 없습니다). `127.0.0.0/8` 을 빼면 자체 시험이 403 이 됩니다. |
+| 접속 허용 대역 제한 | `inbound` 아래에 `ip_allow: ["127.0.0.0/8", "<CLIENT_CIDR>"]`. enterprise 프로필은 기본으로 모든 주소를 허용합니다. `127.0.0.0/8` 을 빼면 자체 시험이 403 이 됩니다. |
 | API 키 | 부서·시스템별 키와 `expires_at` 추가([operations.md 9.2](operations.md#92-클라이언트-api-키)) |
 | SIEM 연동 | `siem` ([siem.md](siem.md)) |
 | 관리자 계정 | 담당자별 `admin.tokens` 항목([admin-security.md](admin-security.md)) |
@@ -500,6 +501,8 @@ SHIELD_API_KEY=$(cat /etc/shield/secrets/client-api-key) shield doctor --self-te
 
 새 버전이 이력 DB 나 상태 파일의 형식을 바꾸었으면 이전 버전이 읽지 못할 수 있습니다. 이 경우 서비스를 정지하고, 새 버전의 데이터 디렉터리를 별도로 보관한 뒤, 업그레이드 전 백업을 복원하십시오. 복원 이후의 기록은 별도 보관본에만 남습니다.
 
+**이 버전은 이력 DB 의 형식을 바꿉니다**(감사 추적에 접속 주소 추가, 스키마 4). 처음 기동할 때 자동으로 변환하며 기존 기록의 무결성 검증은 그대로 유지됩니다. 다만 이 버전이 쓴 감사 추적은 이전 버전이 검증하지 못하므로(무결성 오류로 표시), 0.1.0 으로 롤백할 때에는 위와 같이 **업그레이드 전 백업을 복원**하십시오.
+
 ### 9.3 제거 (감사 이력 보존) [root · 변경]
 
 제거 전에 클라이언트를 원래 접속처로 되돌리고, 7장에서 바꾼 설정을 원복하십시오. 모델 서버를 직접 노출하면 보호가 없어집니다.
@@ -559,6 +562,8 @@ shield --check --config /etc/shield/shield.yaml
 |---|---|
 | 401 `invalid_api_key` | API 키가 없거나 틀리거나 만료되었습니다. |
 | 403 `request_blocked` | 보안 정책 차단, 자동 차단 상태, 또는 `inbound.ip_allow` 밖의 주소입니다. 응답의 `x-request-id` 로 `shield why --request-id <ID>` 를 조회합니다([operations.md 4장](operations.md#4-차단된-사용자-대응)). |
+| 403 `sensitive_data_blocked` | 요청에 개인정보·인증정보·제한 키워드가 있습니다(요청 DLP). 메시지에 탐지 종류가 표시됩니다. 자동 차단으로 이어지지 않습니다([data-protection.md 2장](data-protection.md#2-요청-dlp-inbounddlp)). |
+| 200 이지만 `finish_reason` 이 `content_filter` | 응답이 응답 DLP 에 의해 차단되었습니다([data-protection.md 3장](data-protection.md#3-응답-dlp-response_dlp)). |
 | 404 | 지원하지 않는 경로. Ollama 네이티브 경로는 `upstream.flavor` 를 확인하십시오. |
 | 429 `rate_limit_exceeded` | 분당 요청 제한(`inbound.rate_limit`) |
 | 502 `upstream_error` | 모델 서버가 응답하지 않거나 오류입니다. `shield status` 로 확인합니다. |

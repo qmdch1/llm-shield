@@ -1,0 +1,285 @@
+# LLM Shield 관리자 계정·권한 가이드
+
+이 문서는 LLM Shield 의 관리 API 에 누가, 어디서, 무엇을 할 수 있는지를 정하는 방법을 설명합니다. 대상 독자는 관리자 계정을 발급·회수하는 운영 책임자와, 접근통제·직무 분리·접속기록을 검토하는 정보보호 담당자입니다. 표기 방법은 [install.md 0장](install.md#0-표기-방법), 용어는 [README.md 5장](README.md#5-용어-정리) 을 따릅니다.
+
+`shield blocks`, `shield unblock`, `shield events`, `shield requests`, `shield reload` 같은 관리 명령과 `/admin/*` 경로는 모두 관리 API 를 사용합니다. 웹 관리 콘솔은 없습니다.
+
+## 1. 접근통제 구조
+
+관리 API 요청은 아래 순서로 검사하며, 한 단계에서 거부되면 다음 단계로 가지 않습니다.
+
+| 순서 | 검사 | 거부 시 응답 | 관련 설정 |
+|---|---|---|---|
+| 1 | 수신 주소. 기본값은 `127.0.0.1:9000` 이며 서버 밖에서는 접속할 수 없습니다. | 접속 불가 | `listen.admin`, `admin.allow_non_loopback` |
+| 2 | 연결 수 제한(전체 64, IP 당 16) | 연결 종료 | `admin.max_connections`, `admin.max_connections_per_ip` |
+| 3 | 웹 브라우저에서 온 요청, 허용하지 않은 `Host` 이름 | 403 `browser_request` 등 | `admin.allowed_hosts` |
+| 4 | 접속 IP 허용 목록(TCP 접속 주소 기준) | 403 `ip_not_allowed` | `admin.allowed_ips` |
+| 5 | 로그인 실패 잠금 | 429 | (고정값, [6장](#6-로그인-실패-잠금)) |
+| 6 | 토큰. 없거나, 틀리거나, 만료된 토큰은 구분 없이 같은 응답 | 401 `unauthorized` | `admin.tokens` |
+| 7 | 토큰별 접속 IP 허용 목록 | 403 `token_ip_not_allowed` | `admin.tokens[].allowed_ips` |
+| 8 | 역할(권한) | 403 `insufficient_role` | `admin.tokens[].role` |
+
+- 3, 4 단계는 토큰을 확인하기 전에 수행합니다. 허용되지 않은 위치에서는 토큰이 맞는지조차 알 수 없습니다.
+- 7, 8 단계에서 거부된 요청은 인증된 요청이므로 **토큰 ID 와 함께** 감사 추적에 남습니다([7장](#7-감사-추적-관리자-접속기록)).
+- 모든 응답에 `Cache-Control: no-store` 가 붙습니다. CORS 헤더는 보내지 않습니다.
+
+## 2. 역할
+
+역할은 세 가지이며 위 역할이 아래 역할의 권한을 포함합니다(`auditor` < `operator` < `admin`). 표에 없는 경로와 메서드는 `admin` 만 사용할 수 있습니다(기본 거부).
+
+| 역할 | 용도 | 할 수 있는 일 |
+|---|---|---|
+| `auditor` | 감사·보안 관제·수집기 계정 | 조회만 가능: 보안 이벤트, 접속기록, 차단 현황·이력, 감사 추적, 통계, 상태, 메트릭, 무결성 검증, 알림 대상 목록 |
+| `operator` | 일상 운영 | `auditor` 의 권한 + 차단·해제, 위반 횟수 초기화, 알림 재전송·시험, 설정 리로드 |
+| `admin` | 책임자 | 전부. 알림 대상의 생성·변경·삭제, 감사 체인 체크포인트 발급, **저장된 원문 조회** 포함 |
+
+역할별 경로는 다음과 같습니다.
+
+| 메서드와 경로 | 최소 역할 |
+|---|---|
+| `GET /admin/whoami` | auditor |
+| `GET /admin/events`, `GET /admin/events/{id}` | auditor |
+| `GET /admin/requests` | auditor |
+| `GET /admin/stats`, `GET /admin/stats/top-attackers` | auditor |
+| `GET /admin/blocks`, `GET /admin/blocks/history` | auditor |
+| `GET /admin/deliveries` | auditor |
+| `GET /admin/audit/verify`, `POST /admin/audit/verify` | auditor |
+| `GET /admin/audit/access-log` | auditor |
+| `GET /admin/notify/targets` | auditor (URL 은 `scheme://host/...` 까지만 표시) |
+| `GET /admin/metrics`, `GET /admin/status` | auditor |
+| `POST /admin/blocks`, `DELETE /admin/blocks/{target}` | operator |
+| `POST /admin/blocks/{target}/release`, `POST /admin/blocks/{target}/forgive` | operator |
+| `POST /admin/deliveries/{id}/retry` | operator |
+| `POST /admin/notify/targets/{id}/test` | operator |
+| `POST /admin/reload` | operator |
+| `GET /admin/events/{id}/raw` | admin |
+| `POST /admin/notify/targets`, `PATCH`·`DELETE /admin/notify/targets/{id}` | admin |
+| `POST /admin/audit/checkpoint` | admin |
+
+`shield` 명령과 역할의 관계는 다음과 같습니다.
+
+| 명령 | 최소 역할 |
+|---|---|
+| `shield blocks`, `shield why`, `shield events`, `shield requests` | auditor |
+| `shield block`, `shield unblock`, `shield reload` | operator |
+
+저장된 원문(`GET /admin/events/{id}/raw`)은 클라이언트가 보낸 요청 본문이므로 개인정보가 들어 있을 수 있습니다. 그래서 조회 전용 역할이 아니라 `admin` 에게만 허용합니다. 원문은 `history.store_raw: true` 일 때만 저장됩니다([data-protection.md 6장](data-protection.md#6-저장-데이터-보호)).
+
+### 2.1 내 권한 확인 [읽기]
+
+```sh
+curl -sS -H @<(AUTH_AUDITOR) http://127.0.0.1:9000/admin/whoami
+```
+
+`AUTH_AUDITOR` 는 [operations.md 1장](operations.md#1-운영-전-준비) 의 함수입니다. 응답 예:
+
+```json
+{"expires_at":"2027-12-10T04:28:08Z","id":"auditor","permissions":["GET /admin/whoami","GET /admin/events","..."],"role":"auditor"}
+```
+
+권한이 부족한 요청의 응답 예(HTTP 403):
+
+```json
+{"error":"forbidden","reason":"insufficient_role","required_role":"operator","role":"auditor"}
+```
+
+## 3. 관리자 토큰
+
+토큰은 설정 파일의 `admin.tokens` 에 **해시(SHA-256)만** 저장합니다. 원래 값은 발급받은 사람만 가집니다.
+
+| 필드 | 필수 | 의미 |
+|---|---|---|
+| `id` | 예 | 토큰 소유자의 식별자. 감사 추적과 SIEM 메시지에 그대로 남습니다. 사람 이름이나 사번처럼 개인을 식별할 수 있는 값을 쓰십시오. |
+| `sha256` | 예 | 토큰의 SHA-256 해시(`shield --hash-key` 출력) |
+| `role` | 아니오 | `admin`(기본), `operator`, `auditor` |
+| `expires_at` | 아니오 | 만료 시각(RFC 3339, 예: `2027-06-30T00:00:00Z`). 생략하면 만료되지 않습니다. |
+| `allowed_ips` | 아니오 | 이 토큰을 쓸 수 있는 접속 대역(CIDR). `admin.allowed_ips` 에 더해 적용됩니다. |
+
+원칙:
+
+- **한 사람에 토큰 하나.** 토큰을 공유하면 감사 추적에서 행위자를 구분할 수 없습니다.
+- **역할은 필요한 만큼만.** 조회만 하는 사람과 수집기에는 `auditor` 를 발급합니다.
+- **만료일을 반드시 지정합니다.** 만료 시각은 요청마다 시계와 비교하므로 리로드 없이도 그 시각부터 401 이 됩니다.
+- `id` 가 중복되거나 `env` 이면 관리 API 가 시작되지 않거나 리로드가 거부됩니다. 이때에도 프록시는 계속 동작합니다.
+
+### 3.1 발급 [root · 변경]
+
+`<ADMIN_ID>` 는 새 관리자의 식별자입니다.
+
+1. 토큰을 만들고 해시를 구합니다.
+
+```sh
+(umask 077; openssl rand -hex 32 > /etc/shield/secrets/<ADMIN_ID>.token)
+shield --hash-key < /etc/shield/secrets/<ADMIN_ID>.token
+date -u -d '+180 days' +%Y-%m-%dT00:00:00Z        # expires_at 에 쓸 값
+```
+
+2. `/etc/shield/shield.yaml` 의 `admin.tokens` 에 항목을 추가합니다.
+
+```yaml
+admin:
+  tokens:
+    - id: <ADMIN_ID>
+      sha256: "<위에서 출력한 해시>"
+      role: operator
+      expires_at: "<만료 시각>"
+      allowed_ips: ["<관리 단말 대역, 예: 10.0.9.0/24>"]   # 원격 접속을 허용한 경우에만
+```
+
+3. 반영하고 확인합니다.
+
+```sh
+chown shield:shield /etc/shield/shield.yaml && chmod 600 /etc/shield/shield.yaml
+shield reload                                    # 출력: Applied (1): admin.tokens
+```
+
+4. 토큰 파일을 당사자에게 안전한 경로로 전달한 뒤 서버의 사본(`/etc/shield/secrets/<ADMIN_ID>.token`)을 삭제합니다. 메신저, 전자우편, 티켓에 토큰 값을 붙여 넣지 마십시오.
+
+### 3.2 사용
+
+`shield` 관리 명령은 환경 변수 `SHIELD_ADMIN_TOKEN` 을 먼저 읽고, 없으면 설정 파일 옆의 `secrets/admin-token` 을 읽습니다. 개인 토큰은 본인 계정만 읽을 수 있는 파일(권한 0600)에 두고 다음과 같이 사용합니다. `<TOKEN_FILE>` 은 본인의 토큰 파일입니다.
+
+```sh
+SHIELD_ADMIN_TOKEN="$(cat <TOKEN_FILE>)" shield blocks
+```
+
+`curl` 을 쓸 때는 토큰이 프로세스 목록과 셸 기록에 남지 않도록 함수로 헤더를 전달합니다.
+
+```sh
+AUTH() { printf 'Authorization: Bearer %s\n' "$(cat <TOKEN_FILE>)"; }
+curl -sS -H @<(AUTH) http://127.0.0.1:9000/admin/whoami
+```
+
+토큰을 명령행 인자(`-H 'Authorization: Bearer ...'`)로 직접 쓰지 마십시오.
+
+### 3.3 회수와 교체 [root · 변경]
+
+| 상황 | 조치 |
+|---|---|
+| 담당자 변경·퇴직 | `admin.tokens` 에서 해당 `id` 항목을 삭제하고 `shield reload`. 그 토큰은 다음 요청부터 401 입니다. |
+| 유출 의심 | 즉시 위와 같이 삭제하고, [7장](#7-감사-추적-관리자-접속기록)의 감사 추적에서 해당 `id` 의 사용 내역을 확인합니다. |
+| 만료 임박 | [operations.md 9.3](operations.md#93-관리자-토큰-365일-만료) 의 절차로 교체합니다. |
+| 모든 `admin` 토큰 분실·만료 | root 로 설정 파일을 수정한 뒤 `systemctl reload shield`. 이 방법은 관리 토큰이 필요 없습니다. |
+
+진행 중이던 요청은 정상 종료하며, 리로드 이후의 요청부터 새 토큰 목록으로 검사합니다.
+
+### 3.4 `SHIELD_ADMIN_TOKEN` 환경 변수(서비스 측)
+
+**서비스의 환경**에 `SHIELD_ADMIN_TOKEN` 을 넣으면 그 값은 `id` 가 `env`, 역할이 `admin`, 만료와 접속 대역 제한이 없는 토큰으로 동작합니다. 개인을 식별할 수 없고 만료되지 않으므로 운영 환경의 유닛 파일에는 넣지 마십시오. `shield doctor --compliance` 의 `ADM-03` 이 이 사용을 `WARN` 으로 표시합니다.
+
+위 3.2 의 사용법은 **명령을 실행하는 사람의 셸**에서 변수를 주는 것이며 서비스 환경과 무관합니다.
+
+## 4. 접속 위치 제한
+
+### 4.1 기본 구성: 서버 안에서만 사용
+
+`listen.admin` 의 기본값은 `127.0.0.1:9000` 입니다. 관리자는 SSH 로 서버에 접속한 뒤 명령을 실행합니다. 이 구성에서는 서버의 SSH 접근통제(계정, 접속 대역, 다중 인증, 세션 기록)가 관리 API 의 접근통제에 더해집니다. **이 구성을 권장합니다.**
+
+### 4.2 접속 IP 허용 목록
+
+```yaml
+admin:
+  allowed_ips: ["127.0.0.0/8", "10.0.9.0/24"]
+```
+
+- TCP 접속 주소를 기준으로 합니다. 프록시가 붙이는 헤더(`X-Forwarded-For` 등)는 보지 않습니다.
+- 빈 목록(기본)은 수신 주소에 도달할 수 있는 모든 주소를 허용한다는 뜻입니다.
+- `shield` 관리 명령을 서버 안에서 쓰려면 `127.0.0.0/8` 을 포함하십시오.
+- 리로드로 반영됩니다.
+
+### 4.3 원격 접속을 허용해야 하는 경우
+
+루프백이 아닌 주소에서 관리 API 를 열려면 아래와 같이 설정합니다. `admin.allow_non_loopback: true` 가 없으면 관리 API 만 시작되지 않고(`ERROR` 로그, `system.degraded` 이벤트) 프록시는 계속 동작합니다. `admin.tls` 없이도 시작은 되지만 토큰이 평문으로 전송되므로 반드시 TLS 를 함께 설정하십시오(`shield doctor --compliance` 의 `ADM-01` 이 `FAIL` 로 표시합니다).
+
+```yaml
+listen:
+  admin: "<관리망 IP>:9000"
+admin:
+  allow_non_loopback: true
+  allowed_ips: ["<관리 단말 대역>"]
+  tls:
+    enabled: true
+    cert: /etc/shield/tls/admin-cert.pem
+    key: /etc/shield/tls/admin-key.pem
+    client_ca: /etc/shield/tls/admin-ca.pem      # 클라이언트 인증서 검증(mTLS)
+    client_auth: required
+    client_allowed_identities: ["<관리 단말 인증서의 이름>"]
+```
+
+- 이 변경은 재시작이 필요합니다.
+- 관리 API 는 방화벽에서도 관리망으로만 허용하십시오.
+- 원격 단말에서는 `shield blocks --url https://<관리망 이름>:9000 --ca <CA_FILE> --client-cert <CERT> --client-key <KEY>` 와 같이 사용합니다.
+- `Host` 이름이 IP, `localhost`, 한 단어 이름, 서버의 호스트 이름이 아니면 `admin.allowed_hosts` 에 추가해야 합니다.
+
+## 5. 웹 브라우저 차단
+
+관리 API 는 브라우저용 화면이 없으므로 브라우저에서 온 것으로 보이는 요청(`Origin`, `Sec-Fetch-*`, `Referer`, `Cookie` 헤더, `Mozilla/` 로 시작하는 User-Agent 등)을 토큰과 무관하게 403 으로 거부합니다. 관리자의 브라우저를 경유한 공격(CSRF, DNS 리바인딩)을 막기 위한 것입니다.
+
+```json
+{"error":"forbidden","reason":"browser_request"}
+```
+
+## 6. 로그인 실패 잠금
+
+| 항목 | 값 |
+|---|---|
+| 잠금 조건 | 같은 접속 주소에서 60초 안에 인증 실패 10회 |
+| 잠금 시간 | 60초. 반복되면 늘어나며 최대 15분 |
+| 잠금 중 응답 | 429. 올바른 토큰도 거부됩니다. |
+| 접속 주소 단위 | IPv4 주소 1개, IPv6 는 /64. `127.0.0.0/8` 은 전체를 하나로 봅니다. |
+
+- 만료된 토큰도 인증 실패로 계산합니다. 만료된 토큰을 계속 보내는 수집기는 같은 서버의 다른 관리자까지 잠글 수 있습니다. 만료 전에 교체하십시오.
+- 동시에 4096개를 넘는 접속 주소가 실패하면 일부는 계산되지 않습니다. 토큰은 `openssl rand -hex 32` 와 같은 긴 무작위 값을 쓰십시오.
+- 잠금 값은 설정으로 바꿀 수 없습니다.
+
+## 7. 감사 추적 (관리자 접속기록)
+
+모든 관리 API 요청은 이력 DB 의 감사 추적에 기록됩니다. 기록은 해시 체인으로 연결되어 있어 수정·삭제를 [무결성 검증](operations.md#71-무결성-검증)으로 확인할 수 있습니다.
+
+```sh
+curl -sS -H @<(AUTH_AUDITOR) 'http://127.0.0.1:9000/admin/audit/access-log?limit=50'
+```
+
+| 필드 | 의미 |
+|---|---|
+| `ts` | 일시(UTC) |
+| `admin_id` | 토큰 ID. 인증되지 않은 요청은 `-` |
+| `client_ip` | 접속 주소(TCP 접속 주소) |
+| `endpoint` | 메서드와 경로. 예: `POST /admin/blocks` |
+| `query` | 조회 조건(쿼리 문자열) 또는 거부 사유 |
+| `status` | 응답 상태. 상태를 바꾸는 요청은 실행 **전**에 `status` 가 비어 있는 행을 먼저 쓰고, 실행 후 결과 행을 씁니다. |
+
+- 상태를 바꾸는 요청(차단, 해제, 리로드 등)은 감사 기록을 쓸 수 없으면 **실행하지 않고 거부**합니다. 조회는 계속됩니다.
+- 권한 부족(403)은 `query` 가 `denied insufficient_role: required=<역할> role=<역할>`, 토큰별 대역 위반은 `denied token_ip_not_allowed` 로 시작합니다. "`admin_id` 가 `-` 가 아니고 `status` 가 403" 인 행이 권한 밖의 시도입니다.
+- 인증 실패와 사전 거부(브라우저, 접속 IP)는 `admin_id` 가 `-` 이며, 기록이 무한히 늘지 않도록 분당 1건으로 요약합니다(`suppressed=<건수>`).
+- 차단 해제에는 사유(`shield unblock <대상> --note "<사유>"`)가 필수이며 차단 이력에 행위자와 함께 남습니다.
+- 토큰 값과 `Authorization` 헤더는 어떤 기록에도 남지 않습니다.
+- `client_ip` 는 이 버전부터 기록합니다. 업그레이드 전에 쓰인 행은 값이 비어 있습니다.
+
+감사 추적은 Shield 서버 안에 있으므로, 서버 관리자 권한을 가진 사람으로부터 독립된 사본이 필요합니다. `siem.admin_audit: true`(기본)로 SIEM 에 실시간 전송하십시오([siem.md](siem.md)). 유형은 `admin.audit`, 결과는 `allowed`, `denied`, `unauthenticated`, `rejected` 입니다.
+
+## 8. 점검 항목
+
+| 주기 | 점검 | 방법 |
+|---|---|---|
+| 분기 | 계정 검토: 사용하지 않는 토큰, 퇴직·전보자, 과도한 역할 | `admin.tokens` 의 `id`·`role`·`expires_at` 을 인사 정보와 대조 |
+| 월 | 권한 밖의 시도, 인증 실패 급증 | 감사 추적에서 `status` 403·401·429 확인, SIEM 의 `admin.audit` |
+| 월 | 만료 임박 토큰 | `grep -B3 'expires_at' /etc/shield/shield.yaml` |
+| 변경 시 | 자체 점검 | `shield doctor --compliance --lang ko` 의 `ADM-01` ~ `ADM-05` |
+
+자체 점검 항목과 근거 기준은 [compliance.md](compliance.md) 를 참조하십시오.
+
+| ID | 점검 내용 |
+|---|---|
+| `ADM-01` | 관리 API 노출 범위(루프백 또는 TLS) |
+| `ADM-02` | 관리자 접속 IP 제한 |
+| `ADM-03` | 개인별 계정 사용(토큰 2개 이상, `SHIELD_ADMIN_TOKEN` 미사용) |
+| `ADM-04` | 직무 분리(`admin` 과 별도의 `operator` 또는 `auditor`) |
+| `ADM-05` | 토큰 유효기간 |
+
+## 9. 한계
+
+- 토큰은 소지 기반 인증입니다. 다중 인증(MFA), 사내 SSO·계정 시스템(AD, LDAP, SAML, OIDC) 연동은 제공하지 않습니다. 다중 인증이 필요하면 SSH 접속 단계에서 적용하고 관리 API 를 루프백으로 유지하십시오.
+- 역할은 세 가지로 고정되어 있으며 경로별 사용자 정의 권한은 없습니다.
+- 토큰 발급·회수는 설정 파일 편집과 리로드로 합니다. 설정 파일을 수정할 수 있는 OS 계정(root, `shield`)은 관리자 토큰을 만들 수 있으므로, 서버 계정 관리와 설정 파일 변경 감시가 함께 필요합니다.
+- 비밀번호 복잡도·주기 변경 강제 기능은 없습니다. 유효기간(`expires_at`)과 무작위 생성으로 대신합니다.

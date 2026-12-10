@@ -72,7 +72,7 @@ shield doctor --compliance --config /etc/shield/shield.yaml --json > compliance-
 |---|---|---|---|---|
 | DATA-01 | 요청 내 고유식별정보(주민등록번호) 유출 방지 | `inbound.dlp` 사용, `rrn` 이 `block` 또는 `redact`, `roles` 에 `user` 포함, shadow 모드 아님 | `inbound.dlp` | 개인정보 보호법 제24조의2(주민등록번호 처리의 제한), 개인정보 보호법 제29조(안전조치의무) |
 | DATA-02 | 응답 내 개인정보 유출 방지 | `response_dlp.enabled` 이고 `rrn` 이 `redact` 또는 `block`. 꺼져 있으면 FAIL | `response_dlp` | 위와 같음 |
-| DATA-03 | 저장 원문 암호화 | `history.store_raw: false`, 또는 true 이면서 `raw_encryption_key_file` 지정. 키 파일 없이 true 이면 FAIL | `history.store_raw` | 개인정보의 안전성 확보조치 기준 제7조(개인정보의 암호화), ISMS-P 2.7.1 암호정책 적용 |
+| DATA-03 | 저장 원문 암호화 | `history.store_raw: false`, 또는 true 이면서 `raw_encryption_key_file` 지정. 키 파일 없이 true 인 설정은 설정 오류로 거부되어(`shield --check`) 기동하지 않습니다 | `history.store_raw` | 개인정보의 안전성 확보조치 기준 제7조(개인정보의 암호화), ISMS-P 2.7.1 암호정책 적용 |
 | DATA-04 | 설정·키 파일 접근권한 | 설정 파일 0600, 데이터 디렉터리 0700, 키 파일 0600 | (파일 권한) | ISMS-P 2.7.2 암호키 관리, ISMS-P 2.6.2 정보시스템 접근 |
 
 ### 3.5 보안 정책 운영, 네트워크, 시스템

@@ -65,14 +65,15 @@ OpenAI 호환 API 를 제공하는 서버를 지원합니다(Ollama, vLLM, llama
 |---|---|---|
 | 공격 차단 | 규칙·구조 기반 탐지 후 403 `request_blocked` | `inbound.action: block`, `mode: enforce` |
 | 응답 DLP | 개인정보·비밀 값 마스킹 또는 차단 | `response_dlp` |
-| 요청 DLP, 차단 안내 문구 | 별도 문서 참조: [data-protection.md](data-protection.md) | `inbound.dlp`, `messages` |
+| 요청 DLP | 요청에 든 개인정보·인증정보·지정 키워드를 모델에 전달하기 전에 차단·마스킹. 403 `sensitive_data_blocked` | `inbound.dlp` (기본 꺼짐, enterprise 프로필 켜짐) |
+| 차단 안내 문구 | 차단 시 사용자에게 보이는 문구(한국어)와 문의처 | `messages` |
 | 미디어 검사 | 이미지·음성·문서를 내부에서 검사 | `inbound.media` |
 | 인증 | API 키, mTLS, JWT | `auth` |
 | 속도·사용량 제한 | 키·사용자·IP 별 분당 요청 수, 토큰 할당량 | `inbound.rate_limit`, `inbound.quota` |
 | 자동 차단 | 위반이 누적된 대상(IP, API 키, 사용자)을 단계적으로 차단 | `auto_block` |
 | 이력 | 보안 이벤트, 차단 이력, 감사 추적(해시 체인) | `history` |
-| 접속기록 | API 요청 1건당 1건의 메타데이터 | `history.retention.request_log_days`. [4장 확인 상태](#4-문서-작성-시-확인-범위) 참조 |
-| 알림·연동 | webhook, syslog(CEF/JSON) | `notify`, `siem` |
+| 접속기록 | API 요청 1건당 1건(누가, 언제, 어디서, 어떤 경로·모델, 결과). 프롬프트 내용은 남기지 않음 | `history.retention.request_log_days`, `shield requests` |
+| 알림·연동 | webhook, syslog(CEF/JSON)로 이벤트·감사 추적·접속기록 전송 | `notify`, `siem` |
 | 관리 | 관리 API, `shield` 명령, 역할(admin/operator/auditor), Prometheus | `admin`, `listen.admin` |
 | 무중단 설정 반영 | `shield reload` 또는 SIGHUP | 일부 키는 재시작 필요 |
 | 자체 점검 | `shield doctor --compliance` | 인증이 아닌 점검 보조 도구 |
@@ -94,14 +95,17 @@ OpenAI 호환 API 를 제공하는 서버를 지원합니다(Ollama, vLLM, llama
 
 ## 4. 문서 작성 시 확인 범위
 
-이 문서의 명령과 결과는 개발 장비(macOS, arm64)에서 시험용 모델 서버를 두고 확인한 것과, 소스 코드 및 영문 문서를 근거로 한 것입니다. 다음 사항은 확인되지 않았거나, 작성 시점에 확인한 빌드에서 동작하지 않았습니다.
+이 문서의 명령과 결과는 개발 장비(macOS, arm64)에서 시험용 모델 서버를 두고 실제 실행 파일로 확인한 것과, 소스 코드 및 자동화 시험을 근거로 한 것입니다. 다음 사항은 확인되지 않았습니다. 도입 검토와 검수 시 직접 확인하십시오.
 
 | 항목 | 상태 |
 |---|---|
 | RHEL / Rocky Linux / Ubuntu 실제 서버 설치 | 확인하지 않았습니다. RPM, DEB, 오프라인 설치기는 개발 장비에서 만들고 시험했으며 실제 대상 OS 에 설치한 이력은 없습니다. systemd, SELinux, firewalld 동작은 설치 시 확인하십시오. |
-| 접속기록(`shield requests`, `GET /admin/requests`, `siem.access_log`) | 확인한 빌드에서는 접속기록이 생성되지 않았습니다. 조회 결과는 `No requests.` 이며 `request.log` syslog 메시지도 전송되지 않았습니다. 납품 빌드에서 [검수 항목 T-19](acceptance-test.md#t-19-접속기록-조회) 로 반드시 확인하십시오. |
-| 요청 DLP(`inbound.dlp`), 차단 안내 문구(`messages`) | 확인한 빌드에서는 설정 파일에 값이 있어도 동작에 반영되지 않았습니다. 납품 빌드의 동작은 [data-protection.md](data-protection.md) 의 절차로 확인하십시오. |
-| `shield doctor --compliance` 의 의미 | 설정과 실행 호스트의 상태를 판정합니다. 실행 중인 서비스의 동작을 시험하지 않습니다. 따라서 `PASS` 는 기능이 실제로 동작한다는 증거가 아닙니다. |
+| 실제 모델 서버와의 연동 | 시험용 모델 서버로 확인했습니다. 납품 환경의 모델 서버(vLLM, Ollama 등)와 모델로 [acceptance-test.md](acceptance-test.md) 를 수행하십시오. |
+| 성능 수치 | 개발 장비에서 측정한 값입니다([deployment-ha.md 6장](deployment-ha.md#6-성능-측정-결과)). 납품 장비의 값이 아닙니다. |
+| 이미지·음성·문서 검사의 검수 | 검사 모델이 설치된 환경에서의 검수 항목은 [acceptance-test.md](acceptance-test.md) 의 T-25 가 모델 파일 확인까지만 다룹니다. 실제 파일을 이용한 시험은 포함되어 있지 않습니다. |
+| `shield doctor --compliance` 의 의미 | 설정과 실행 호스트의 상태를 판정합니다. 실행 중인 서비스의 동작을 시험하지 않습니다. 따라서 `PASS` 는 기능이 실제로 동작한다는 증거가 아닙니다. 동작은 검수 절차로 확인합니다. |
+
+접속기록(`shield requests`, `GET /admin/requests`, SIEM 의 `request.log`), 요청 DLP(`inbound.dlp`), 차단 안내 문구(`messages`), 역할별 권한, SIEM 전송은 실제 실행 파일을 띄워 [data-protection.md](data-protection.md), [siem.md](siem.md), [admin-security.md](admin-security.md) 에 적힌 응답과 메시지를 확인했습니다.
 
 ## 5. 용어 정리
 
@@ -128,6 +132,8 @@ OpenAI 호환 API 를 제공하는 서버를 지원합니다(Ollama, vLLM, llama
 ### 6.1 제공하지 않는 것
 
 - 웹 관리 콘솔(UI)이 없습니다. 관리는 `shield` 명령과 관리 API 로 합니다.
+- 관리자 다중 인증(MFA)과 사내 계정 시스템(AD, LDAP, SSO) 연동이 없습니다. 관리자 인증은 개인별 토큰입니다([admin-security.md](admin-security.md)).
+- 이름·주소처럼 형식이 없는 개인정보는 찾지 못합니다. 요청·응답 DLP 는 정해진 형식의 값(주민등록번호, 카드번호 등)과 지정 키워드를 대상으로 합니다([data-protection.md 9장](data-protection.md#9-한계)).
 - 내장 클러스터링과 인스턴스 간 상태 공유가 없습니다. 차단 목록, 속도 제한 카운터, 위험 점수, 이력 DB 는 인스턴스마다 따로 유지합니다. 구성 방안은 [deployment-ha.md](deployment-ha.md) 를 참조하십시오.
 - CC 인증, GS 인증, KCMVP 검증을 보유하고 있지 않습니다. `shield doctor --compliance` 는 자체 점검 보조 도구이며 인증이나 법률 자문이 아닙니다.
 - `history.driver: postgres` 는 아직 구현되지 않았습니다. SQLite 를 사용하십시오.

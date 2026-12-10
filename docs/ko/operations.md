@@ -63,17 +63,16 @@ shield reload
 | 영역 | 리로드 가능 |
 |---|---|
 | 인증 | `auth` |
-| 이미 켜져 있는 TLS 의 인증서 | `tls.cert`, `tls.key`, `admin.tls.cert`, `admin.tls.key`(같은 경로의 파일 교체도 반영) |
+| 이미 켜져 있는 TLS 의 인증서 | `tls.cert`, `tls.key`, `admin.tls.cert`, `admin.tls.key`(같은 경로의 파일 교체도 반영), `tls.hsts_max_age_s` |
 | 모델 서버 | `upstream` 의 `timeout_s`, `connect_timeout_s`, `idle_timeout_s`, `max_stream_s`, `max_response_s`, `max_response_mb`, `max_buffered_response_mb`, `cache_isolation`, `cache_salt_secret`, `require_request_id_echo` |
 | 요청 정책 | `inbound` 의 `action`, `max_body_kb`, `max_messages`, `max_input_tokens`, `max_embedding_input_tokens`, `max_embedding_batch_tokens`, `json_max_depth`, `unknown_fields`, `client_system_role`, `system_prompt`, `allowed_paths`, `ip_allow`, `ip_deny`, `server_owned_fields`, `server_owned_action`, `params`, `http.browser`, `ollama` |
-| 탐지 | `inbound.detectors`, `detector_timeout_ms`, `detector_timeout_per_mib_ms`, `detect_budget_bytes`, `detect_budget_scale`, `thresholds` |
+| 요청 DLP, 안내 문구 | `inbound.dlp`, `messages` |
+| 탐지 | `inbound.detectors`, `detector_timeout_ms`, `detector_timeout_per_mib_ms`, `detect_budget_bytes`, `detect_budget_scale`, `thresholds`, `inspect_cache_mb`(리로드하면 캐시를 비웁니다) |
 | 제한 | `inbound.rate_limit`(`ipv6_prefix` 제외), `inbound.quota` 의 토큰 한도(`persist` 제외), `inbound.risk`(`max_principals`, `persist` 제외) |
 | 자동 차단 | `auto_block` 의 `identity_priority`, `signed_user_header`, `instant_triggers`, `no_auto_block_stages`, `escalation`, `window`, `auth_failure_threshold`, `strike_threshold`, `shared_ip_policy`, `ip_strike_threshold`, `strike_dedup_window`, `no_strike_rules` |
 | 응답 | `response_dlp`, `stream`, `tool_guard` |
 | 알림 | `notify` 의 `targets`, `dedup_window_s`, `rate_per_minute`, `rate_burst`, `max_pending_per_target` |
 | 관리 | `admin` 의 `tokens`, `allowed_hosts`, `allowed_ips` |
-
-`ip_allow`, `ip_deny`, `server_owned_fields` 는 지원하는 키이지만 `config/shield.example.yaml` 에는 예시가 없습니다.
 
 위에 없는 키는 **재시작이 필요합니다.** 특히 `listen.*`, `upstream.url`, `upstream.flavor`, `upstream.api_key`, `mode`, `failure_policy`, `inbound.media`, `inbound.responses_api`, `egress`, `history`, `siem`, `integrity_probe`, `guard`, TLS 켜기, `auto_block.mode`, `never_block_ip`, `never_block_keys`, `never_block_users`, `trusted_proxies`, `kernel_drop` 이 해당합니다. `${VAR}` 로 참조하는 환경 변수 값이 바뀐 경우에도 재시작하십시오.
 
@@ -105,14 +104,22 @@ curl -sS -H @<(AUTH_AUDITOR) http://127.0.0.1:9000/admin/status
 
 | 필드 | 의미 |
 |---|---|
-| `ok` | 이력 저장 계층에 이상이 있으면 `false` |
+| `ok` | 이력 저장 계층에 이상이 있거나 `components` 가 비어 있지 않으면 `false` |
+| `components[]` | 시작하지 못했거나 기능이 줄어든 채 동작 중인 구성 요소(`component`, `reason`). 예: 검사 모델 없음(`media_inspection`), SIEM 설정 오류(`siem`), 관리 API·Egress 리스너 시작 실패. 정상이면 빈 목록 |
 | `history.mode` | `durable` 정상, `memory` 는 DB 를 열 수 없어 메모리에만 저장 중 |
-| `history.degraded`, `history.disk_low`, `history.integrity` | 저장 계층 상태 |
-| `history.stats.dropped`, `write_failures` | 유실·실패 건수. 증가하면 조치합니다. |
+| `history.degraded`, `history.disk_low`, `history.integrity` | 저장 계층 상태. `integrity` 가 `ok` 가 아니면 [7.1](#71-무결성-검증) 을 수행합니다. |
+| `history.stats.dropped`, `write_failures`, `request_log_dropped` | 유실·실패 건수. 증가하면 조치합니다. |
 | `notify` | webhook 전송 상태 |
 | `siem[]` | 수집기별 `connected`, `queued`, `sent`, `dropped`, `failed`, `last_error` (`siem` 설정 시) |
+| `inspect_cache` | 검사 결과 캐시의 `hits`, `misses`, `evictions`, `bytes`, `capacity_bytes` |
 
-`ok: true` 는 모든 기능이 정상이라는 뜻이 아닙니다. 확인한 빌드에서는 검사 모델이 없어도 `ok` 가 `true` 였습니다. 모델 상태는 `shield models verify` 와 `shield --check` 로 확인하고, 기동 로그의 `ERROR` 를 함께 확인하십시오.
+`ok: false` 이면 `components` 와 `history` 를 확인하십시오. 예를 들어 검사 모델이 없으면 다음과 같이 표시됩니다.
+
+```json
+{"components":[{"component":"media_inspection","reason":"image: missing OCR models, ..."}], "ok": false, "...": "..."}
+```
+
+`components` 는 기동할 때 정해집니다. 원인을 해결한 뒤 재시작하면 사라집니다. `ok: true` 라도 모델 서버의 상태는 포함하지 않으므로 `shield status` 를 함께 확인하십시오.
 
 ### 3.4 Prometheus 메트릭
 
@@ -135,13 +142,15 @@ scrape_configs:
 
 | 메트릭 | 확인할 내용 |
 |---|---|
-| `shield_degraded` | 0 이어야 합니다. |
+| `shield_degraded` | 0 이어야 합니다. 1 이면 `/admin/status` 의 `components` 와 `history` 를 확인합니다. |
 | `shield_history_mode{mode="memory"}` | 0 이어야 합니다. |
 | `shield_history_dropped_total`, `shield_history_write_failures_total`, `shield_history_low_disk_dropped_total` | 증가하지 않아야 합니다. |
 | `shield_active_blocks` | 현재 차단 수 |
 | `shield_notify_deliveries{status="dead"}` | 전달 실패한 알림 |
 | `shield_siem_target_connected`, `shield_siem_target_dropped_total`, `shield_siem_target_failed_total` | SIEM 전송 상태 |
 | `shield_config_last_reload_successful` | 마지막 리로드 성공 여부 |
+| `shield_history_request_log_rows`, `shield_history_request_log_dropped_total` | 접속기록 건수, 대기열 초과로 버린 건수(증가하지 않아야 합니다) |
+| `shield_inspect_cache_hits_total`, `shield_inspect_cache_misses_total`, `shield_inspect_cache_evictions_total`, `shield_inspect_cache_bytes`, `shield_inspect_cache_capacity_bytes` | 검사 결과 캐시([deployment-ha.md 8장](deployment-ha.md#8-성능-관련-설정)) |
 
 ## 4. 차단된 사용자 대응
 
@@ -168,6 +177,8 @@ shield events --since 1h --ip <CLIENT_IP>
 | `user:<ID>` | 서명된 사용자 ID 차단 |
 
 차단 사유에 따라 `shield events` 의 `RULE` 값이 달라집니다. 예: `en.ignore_previous`, `ko.ignore_previous`(지시 무시 시도), `auth_failure`(인증 실패), `rate_limit_key`(속도 제한, 위반 횟수에 포함하지 않음).
+
+사용자가 받은 오류 코드가 `sensitive_data_blocked` 이면 요청에 개인정보·인증정보·제한 키워드가 있어 그 요청만 거부된 것입니다(`RULE` 이 `dlp.` 로 시작). 사용자는 차단된 상태가 아니며 해제할 것이 없습니다. 메시지에 표시된 종류의 정보를 빼고 다시 보내도록 안내하십시오([data-protection.md 2장](data-protection.md#2-요청-dlp-inbounddlp)).
 
 ### 4.2 해제
 
@@ -238,9 +249,7 @@ TIME (UTC)           TYPE               SEVERITY  ACTION  RULE                CL
 
 ### 5.2 접속기록 (`shield requests`) [읽기]
 
-> **확인 상태.** 문서를 작성할 때 확인한 빌드에서는 접속기록이 생성되지 않았습니다. 명령은 `No requests.` 를 출력했고 `request_log` 건수 메트릭(`shield_history_request_log_rows`)은 0 이었습니다. 납품 빌드에서 [검수 T-19](acceptance-test.md#t-19-접속기록-조회) 를 통과하기 전에는 접속기록이 남는다고 간주하지 마십시오. 그 경우 감사 근거는 보안 이벤트, 감사 추적, 모델 서버 또는 앞단 프록시의 접속 로그로 확보하십시오.
-
-접속기록 기능의 설계는 API 요청 1건당 1건의 메타데이터를 남기는 것입니다. 프롬프트 내용은 포함하지 않습니다. 보존 기간은 `history.retention.request_log_days`(enterprise 프로필 730일)입니다.
+API 요청 1건마다 응답이 끝난 시점에 1건을 기록합니다. 거부된 요청(인증 실패, 차단, 속도 제한, 없는 경로)과 클라이언트가 중간에 끊은 요청도 기록합니다. `/healthz` 는 기록하지 않습니다. 프롬프트와 응답의 내용은 포함하지 않습니다. 보존 기간은 `history.retention.request_log_days`(기본 90일, enterprise 프로필 730일)입니다.
 
 ```sh
 shield requests --since 1h
@@ -248,29 +257,49 @@ shield requests --user <USER_ID> --verdict block --since 7d
 shield requests --ip <CLIENT_IP> --limit 500 --json
 ```
 
-필터: `--since`, `--ip`, `--key`, `--user`, `--model`, `--verdict`, `--status`, `--limit`(기본 50). `<USER_ID>` 는 사용자 ID 입니다.
+필터: `--since`, `--ip`, `--key`, `--user`, `--model`, `--verdict`, `--status`, `--limit`(기본 50). `<USER_ID>` 는 사용자 ID 입니다. 관리 API 로는 `GET /admin/requests` 입니다(`auditor` 이상).
+
+출력 예(시험 환경의 값):
+
+```text
+TIME (UTC)           VERDICT  STATUS  CLIENT                 MODEL       PATH                  TOKENS IN/OUT  MS  REQUEST
+2026-12-10 04:29:49  redact   200     127.0.0.1 key:default  mock-model  /v1/chat/completions  12/9           3   req_01a25e36f3da7688b9f00829de9bd8dc
+2026-12-10 04:28:57  block    403     127.0.0.1 key:default  mock-model  /v1/chat/completions  28/-           3   req_01a25e36274e70cd96186e65a6035b68
+2026-12-10 04:28:56  allow    200     127.0.0.1 key:default  mock-model  /v1/chat/completions  12/9           57  req_01a25e36265f72ddb65e73ad6b58ad42
+```
 
 | 열 | 의미 |
 |---|---|
 | `TIME (UTC)` | 요청 도착 시각(UTC) |
-| `VERDICT` | `allow` 전달(탐지 없음), `alert` 전달(기록 있음), `redact` 마스킹, `block` 보안 결정에 의한 거부, `error` 그 밖의 거부 또는 모델 서버 오류 |
-| `STATUS` | 클라이언트에 보낸 HTTP 상태 |
+| `VERDICT` | `allow` 전달(탐지 없음), `alert` 전달(기록 있음), `redact` 요청 또는 응답의 값을 가리고 전달, `block` 보안 결정에 의한 거부(공격 차단, 요청 DLP, 응답 차단), `error` 그 밖의 거부(인증 실패, 속도 제한 등) 또는 모델 서버 오류 |
+| `STATUS` | 클라이언트에 보낸 HTTP 상태. 응답이 차단된 경우는 `block` 이면서 200 입니다. 클라이언트가 응답 전에 끊으면 499 |
 | `CLIENT` | IP 와 `key:` / `user:` |
 | `MODEL` | 요청한 모델 |
 | `PATH` | 요청 경로 |
-| `TOKENS IN/OUT` | 입력/출력 토큰 수. 모델에 도달하지 않으면 `-` |
+| `TOKENS IN/OUT` | 입력/출력 토큰 수. 모델 서버가 사용량을 알려 주면 그 값, 아니면 입력은 Shield 의 추정치. 모델에 도달하지 않은 요청의 출력은 `-` |
 | `MS` | 처리 시간(밀리초) |
 | `REQUEST` | 요청 ID |
 
 ### 5.3 감사 추적 (관리자 접속기록) [읽기]
 
-모든 관리 API 요청은 토큰 ID, 대상 경로, 결과와 함께 기록됩니다.
+모든 관리 API 요청은 토큰 ID, 접속 주소(`client_ip`), 대상 경로, 결과와 함께 기록됩니다. 필드의 의미와 점검 방법은 [admin-security.md 7장](admin-security.md#7-감사-추적-관리자-접속기록) 을 참조하십시오.
 
 ```sh
 curl -sS -H @<(AUTH_AUDITOR) 'http://127.0.0.1:9000/admin/audit/access-log?limit=50'
 ```
 
 권한 부족 등으로 거부된 요청은 `status` 403, `query` 가 `denied insufficient_role: ...` 형태입니다. 인증 실패는 `admin_id` 가 `-` 입니다(간격을 두고 요약 기록).
+
+### 5.4 저장 원문 조회 [읽기 · admin]
+
+`history.store_raw: true` 인 경우에만 해당합니다. 공격으로 탐지된 요청의 본문을 사고 분석을 위해 조회합니다. 본문에는 개인정보가 있을 수 있으므로 `admin` 역할만 조회할 수 있고 조회 사실이 감사 추적에 남습니다.
+
+```sh
+shield events --since 24h --type inbound.blocked --json | grep -o '"event_id": *"[^"]*"'
+curl -sS -H @<(AUTH_ADMIN) http://127.0.0.1:9000/admin/events/<EVENT_ID>/raw
+```
+
+`<EVENT_ID>` 는 `evt_` 로 시작하는 이벤트 ID 입니다. 원문이 없는 이벤트(요청 DLP, 응답 측 탐지, 저장을 켜기 전의 이벤트)는 404 입니다. 설정과 주의 사항은 [data-protection.md 6.1](data-protection.md#61-원문-저장-historystore_raw) 을 참조하십시오.
 
 ## 6. 로그
 
@@ -345,6 +374,8 @@ curl -sS -X POST -H @<(AUTH_AUDITOR) -H 'Content-Type: application/json' \
 | `/etc/systemd/system/shield.service.d` | 유닛 로컬 변경(있는 경우) |
 
 백업에는 비밀 값과 키가 들어 있으므로 암호화하여 접근을 제한하십시오. `models/` 는 번들에서 다시 설치할 수 있어 제외할 수 있습니다. `history.raw_encryption_key_file` 을 별도 위치에 두었다면 함께 백업하십시오.
+
+이력 DB 와 키는 **한 묶음**입니다. 감사 체인 키(`history.db.chain.key`, 또는 이 파일이 없는 설치에서는 원문 암호화 키) 없이 DB 만 복원하면 무결성 검증이 실패합니다. 키를 교체할 때의 주의 사항은 [data-protection.md 6.2](data-protection.md#62-키와-파일-권한) 를 참조하십시오.
 
 ### 8.2 백업 [root · 변경: 서비스 정지]
 
@@ -475,7 +506,7 @@ journalctl -u shield -n 20 --no-pager      # "applied" 확인
 | 검사 모델 없음·손상 | 텍스트는 처리, 해당 이미지·음성·스캔 문서는 503 `media_inspection_unavailable` | `shield models verify`, 재설치 후 재시작 |
 | 이력 DB 를 열 수 없음 | 메모리 저장으로 계속 동작, `system.degraded` | 원인 해결 후 재시작 |
 | 디스크 부족 | 중요하지 않은 기록 중단 | 공간 확보 |
-| 관리 API, Egress 리스너, 알림 대상, SIEM, 카나리 파일 등 선택 기능 시작 실패 | 해당 기능만 꺼지고 프록시는 동작. `ERROR` 로그와 `system.degraded`(SIEM 은 `error: siem ...`) | `shield --check` 의 `error:` 줄 확인 |
+| 관리 API, Egress 리스너, 알림 대상, SIEM, 카나리 파일 등 선택 기능 시작 실패 | 해당 기능만 꺼지고 프록시는 동작. `ERROR` 로그와 `system.degraded`(SIEM 은 `error: siem ...`), `/admin/status` 의 `components` 에 표시되고 `ok` 가 `false`, `shield_degraded` 가 1 | `shield --check` 의 `error:` 줄 확인 |
 | API 리스너, API TLS 인증서, 설정 파일 오류, 누구나 쓸 수 있는 설정 파일 | 기동하지 않음 | 로그 확인 |
 | 서비스 비정상 종료 | systemd 가 5초 후 재시작(`Restart=on-failure`). 차단 상태는 DB 에서 복원 | 로그 확인 |
 | Shield 서버 전체 장애 | 요청이 전달되지 않음. 내장 이중화 없음 | [deployment-ha.md](deployment-ha.md) |
@@ -489,7 +520,7 @@ journalctl -u shield -n 20 --no-pager      # "applied" 확인
 | 점검 | 명령 |
 |---|---|
 | 서비스 상태 | `systemctl is-active shield`, `shield status` |
-| 저장·구성 요소 상태 | `/admin/status` 의 `ok`, `history.mode`, `siem[]` |
+| 저장·구성 요소 상태 | `/admin/status` 의 `ok`, `components`, `history.mode`, `siem[]` |
 | 기동·운영 오류 로그 | `journalctl -u shield --since yesterday \| grep '"level":"ERROR"'` |
 | 차단 현황과 고위험 이벤트 | `shield blocks`, `shield events --since 24h --severity high` (`critical` 도 확인) |
 | 디스크 여유 | `df -h /var/lib/shield` |
@@ -498,7 +529,7 @@ journalctl -u shield -n 20 --no-pager      # "applied" 확인
 
 | 점검 | 방법 |
 |---|---|
-| 접속기록 점검 | `shield requests --since 30d --verdict block` 등. 접속기록이 생성되지 않는 빌드에서는 [5.2](#52-접속기록-shield-requests-읽기) 의 대체 근거를 점검하고 사유를 기록 |
+| 접속기록 점검 | `shield requests --since 30d --verdict block`, `--verdict redact` 등으로 차단·마스킹 내역과 비정상적인 사용(업무 시간 외, 특정 키의 급증)을 확인하고 점검 결과를 기록 |
 | 감사 추적 점검 | [5.3](#53-감사-추적-관리자-접속기록-읽기): 비정상 접속, 거부된 요청, 해제 사유 확인 |
 | 이벤트 점검 | `shield events --since 30d --type principal.quarantined` |
 | 관리자 토큰·API 키 만료일 | `grep -B3 'expires_at' /etc/shield/shield.yaml` |
