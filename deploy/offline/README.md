@@ -8,7 +8,8 @@ For servers without internet access: RHEL / Rocky Linux 8 and 9, Ubuntu LTS.
 |---|---|
 | `shield` | the binary (x86_64: static build, runs on any distribution) |
 | `models/` | media inspection models (about 1 GB) |
-| `packages/` | optional rpm / deb |
+| `packages/` | optional rpm / deb; for signed packages also their public key (`RPM-GPG-KEY-llm-shield`), `SHA256SUMS` and `SHA256SUMS.asc` |
+| `PACKAGES.md` | package signing: how to verify the rpm / deb |
 | `systemd/shield.service` | the service unit |
 | `config/shield.example.yaml` | configuration reference |
 | `docs/` | documentation |
@@ -30,6 +31,8 @@ sh scripts/make-offline-bundle.sh --binary ./shield-linux --models ./models \
 `shield-x86_64-unknown-linux-musl.tar.gz` (verify it first:
 `gh attestation verify <archive> --repo qmdch1/llm-shield`). `--packages` and
 `--sign` are optional; packages need [nfpm](https://nfpm.goreleaser.com).
+`--sign` signs the bundle's checksums; the rpm and deb themselves are signed by
+`build-packages.sh --sign-key` (see `PACKAGES.md` in the bundle).
 The result is `dist/shield-offline-X.Y.Z-<target>.tar.gz` and its `.sha256`.
 Keep about 3 GB free. The build host should be able to run the binary:
 otherwise the script says that the models were not verified there.
@@ -58,7 +61,25 @@ sh install-offline.sh --dry-run
 sh install-offline.sh                             # add --require-signature for a signed bundle
 ```
 
-**Package** (binary in `/usr/bin`):
+**Package** (binary in `/usr/bin`). Verify the package first. An unsigned one
+installs but nothing shows who built it; `rpm -U` and `dpkg -i` do not require
+a signature. For signed packages, compare the fingerprint of
+`packages/RPM-GPG-KEY-llm-shield` with the one the supplier sent you by a
+channel **other than this medium** (a key that travels with the packages proves
+nothing by itself):
+
+```sh
+cd packages
+gpg --show-keys --with-fingerprint RPM-GPG-KEY-llm-shield
+# RHEL / Rocky: each file must show "digests signatures OK"
+rpm --import RPM-GPG-KEY-llm-shield && rpm -K llm-shield-*.rpm
+# Ubuntu: "Good signature" from that fingerprint, then every file OK
+gpg --import RPM-GPG-KEY-llm-shield
+gpg --verify SHA256SUMS.asc SHA256SUMS && sha256sum -c SHA256SUMS
+cd ..
+```
+
+Other ways to check the deb signature itself: `PACKAGES.md`. Then install:
 
 ```sh
 rpm -Uvh packages/llm-shield-*.x86_64.rpm         # RHEL / Rocky

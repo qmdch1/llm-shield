@@ -86,3 +86,14 @@ overrides:
 rpm:
   group: Applications/Internet
   summary: Security reverse proxy for on-prem LLM servers (LLM Shield)
+  # Empty values (a build without --sign-key) mean: not signed.
+  signature:
+    key_file: "@SIGN_KEY_FILE@"
+    key_id: "@SIGN_KEY_ID@"
+
+deb:
+  signature:
+    method: debsign # _gpgorigin: debsig-verify, or ar + gpg --verify
+    type: origin
+    key_file: "@SIGN_KEY_FILE@"
+    key_id: "@SIGN_KEY_ID@"

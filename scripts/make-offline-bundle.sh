@@ -9,7 +9,9 @@
 #
 #   --binary    the Linux `shield` binary (x86_64: use the static musl build)
 #   --models    a models directory made by `shield models fetch --dir DIR`
-#   --packages  also include the *.rpm / *.deb of this directory
+#   --packages  also include the *.rpm / *.deb of this directory and, for signed
+#               packages (build-packages.sh --sign-key), their public key
+#               RPM-GPG-KEY-llm-shield, SHA256SUMS and SHA256SUMS.asc
 #   --sign      add SHA256SUMS.asc, a detached GPG signature of SHA256SUMS
 #
 # SOURCE_DATE_EPOCH sets the file times (default: the time of the last commit).
@@ -89,7 +91,8 @@ sha256_file() {
 
 SRC=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 for f in LICENSE NOTICE THIRD-PARTY-LICENSES.md config/shield.example.yaml \
-    deploy/systemd/shield.service deploy/offline/install-offline.sh deploy/offline/README.md; do
+    deploy/systemd/shield.service deploy/offline/install-offline.sh deploy/offline/README.md \
+    deploy/packaging/README.md; do
     [ -f "$SRC/$f" ] || die "missing file in the source tree: $f"
 done
 
@@ -114,6 +117,7 @@ mkdir "$B" "$B/models" "$B/systemd" "$B/config" "$B/docs"
 cp "$BINARY" "$B/shield"
 chmod 755 "$B/shield"
 cp "$SRC/deploy/offline/install-offline.sh" "$B/"
+cp "$SRC/deploy/packaging/README.md" "$B/PACKAGES.md"
 cp "$SRC/deploy/offline/README.md" "$SRC/LICENSE" "$SRC/NOTICE" "$SRC/THIRD-PARTY-LICENSES.md" "$B/"
 # What changed in this release, with the upgrade notes, when the tree has it.
 [ ! -f "$SRC/CHANGELOG.md" ] || cp "$SRC/CHANGELOG.md" "$B/"
@@ -155,6 +159,40 @@ if [ -n "$PACKAGES" ]; then
     done
     [ "$count" -gt 0 ] || die "no *.rpm or *.deb in $PACKAGES"
     log "copied $count packages"
+
+    # The public key of signed packages travels with them.
+    key=RPM-GPG-KEY-llm-shield
+    if [ -f "$PACKAGES/$key" ]; then
+        grep -q -e '-----BEGIN PGP PUBLIC KEY BLOCK-----' "$PACKAGES/$key" ||
+            die "$PACKAGES/$key is not an ASCII-armored public key"
+        ! grep -q 'PRIVATE KEY' "$PACKAGES/$key" || die "$PACKAGES/$key holds a private key; not bundled"
+        cp "$PACKAGES/$key" "$B/packages/"
+        log "copied the public key of the packages ($key)"
+    else
+        log "NOTE: no $key in $PACKAGES: the packages are taken to be unsigned"
+    fi
+    # The signed checksums of build-packages.sh, only if they describe exactly
+    # these files (they do not after two builds into one directory).
+    if [ -f "$PACKAGES/SHA256SUMS" ] && [ -f "$PACKAGES/SHA256SUMS.asc" ]; then
+        matches=1
+        while IFS= read -r line; do
+            file=${line#*  }
+            case "$file" in
+                '' | */*) matches=0 ;;
+                *) [ -f "$B/packages/$file" ] && [ "$(cd "$B/packages" && sha256_file "$file")" = "$line" ] ||
+                    matches=0 ;;
+            esac
+        done <"$PACKAGES/SHA256SUMS"
+        for f in "$B"/packages/*; do
+            grep -qF "  $(basename "$f")" "$PACKAGES/SHA256SUMS" || matches=0
+        done
+        if [ "$matches" = 1 ]; then
+            cp "$PACKAGES/SHA256SUMS" "$PACKAGES/SHA256SUMS.asc" "$B/packages/"
+            log "copied the signed checksums of the packages"
+        else
+            log "NOTE: $PACKAGES/SHA256SUMS does not describe these packages; not copied"
+        fi
+    fi
 fi
 
 # Verify the copied models with the bundled binary, when it runs here.
