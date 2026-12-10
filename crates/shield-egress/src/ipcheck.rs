@@ -23,7 +23,7 @@ fn v4_internal(v: Ipv4Addr) -> bool {
 /// unspecified, reserved, documentation and the IPv6 equivalents (ULA
 /// `fc00::/7` incl. `fd00:ec2::254`, link-local, site-local). IPv4 embedded
 /// in IPv6 (mapped, compatible, NAT64 `64:ff9b::/96`, IPv4-translated
-/// `::ffff:0:0/96`, 6to4) is checked as IPv4; the local-use NAT64 prefix
+/// `::ffff:0:0:0/96`, 6to4) is checked as IPv4; the local-use NAT64 prefix
 /// `64:ff9b:1::/48` (RFC 8215) is always internal.
 pub fn is_internal_ip(ip: IpAddr) -> bool {
     match ip {
