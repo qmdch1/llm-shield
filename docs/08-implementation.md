@@ -16,8 +16,8 @@ This is the result of turning [03. Rust Design](03-rust-design.md) into actual c
 | `shield-notify` | webhook delivery (HMAC signature), retry, circuit breaker, digest, per-target rate limit, `allowed_nets`; delivery settings reconfigurable on reload | Implemented |
 | `shield-dlp` | Response DLP (PII, secrets, canary, system prompt leak, exfil links, Unicode smuggling) | Implemented |
 | `shield-block` | Auto-block `BlockList` (identity priority, strikes from attack evidence only, shared-IP policy, tiered blocking, release forgives, kernel drop via `nft -f -` with restore on restart; thresholds and ladder reconfigurable on reload) | Implemented |
-| `shield-admin` | Admin API (`listen.admin`, Bearer token = `admin.tokens` or the `SHIELD_ADMIN_TOKEN` environment variable, at least 16 characters; `/admin/status`, login throttle, `/admin/metrics` in JSON and Prometheus text, `POST /admin/reload`; tokens and allowed hosts rotated on reload) | Implemented |
-| `bin/shield` | CLI (`--config`, `--check`, `--hash-key`, `shield models fetch \| verify`, `shield reload`), assembly, configuration reload (`reload.rs`), pre-flight (optional components disable themselves), graceful shutdown (`listen.shutdown_grace_s`) | Implemented |
+| `shield-admin` | Admin API (`listen.admin`, Bearer token = `admin.tokens` or the `SHIELD_ADMIN_TOKEN` environment variable, at least 16 characters; `/admin/status`, failed-login lockout per IPv4 address or IPv6 /64 with 127.0.0.0/8 as one client, `/admin/metrics` in JSON and Prometheus text, `POST /admin/reload`; tokens and allowed hosts rotated on reload) | Implemented |
+| `bin/shield` | CLI (`--config`, `--check`, `--hash-key`, `shield models fetch \| verify`, `shield reload`), assembly, configuration reload (`reload.rs`), pre-flight (optional components disable themselves), graceful shutdown (`listen.shutdown_grace_s`); the admin commands and `shield doctor` send no environment secret on the strength of a `./shield.yaml` from the current directory that others can change | Implemented |
 
 ## Request Processing Order (`shield-proxy/src/handler.rs`)
 
@@ -93,7 +93,7 @@ Operators and agents had hit outages caused by Shield's own defaults, so this ro
 | Area | Change |
 |---|---|
 | Ollama native API | `upstream.flavor: openai \| ollama \| auto`; `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings` inspected through the `/v1` pipeline; `/api/tags`, `/api/ps` (filtered by the key's model allowlist), `/api/version`, `/api/show` (Modelfile fields removed); management routes never served; NDJSON streams share the DLP, tool guard and stream shaping |
-| Responses API | `/v1/responses` with response ids bound to the creating principal, retrieved responses re-scanned, built-in tools stripped or rejected; state in `responses-state.json` |
+| Responses API | `/v1/responses` with response ids bound to the creating principal, retrieved responses re-scanned, built-in tools stripped or rejected; state in `responses-state.json` (version 3, authenticated as a whole; see [INSTALL.md](INSTALL.md#responses-api-state-and-backups)) |
 | Media | Images and audio accepted by default (`inbound.media`), magic-byte checked. Round 5 forwarded them uninspected; that was replaced by the media inspection round below |
 | Memory | `inbound.max_buffered_request_mb` request-body budget next to the response budget |
 | Detection | User self-override alerts instead of blocking unless combined with an attack target; special tokens are neutralized by default; badge host allowlist for markdown exfil; `redact_in_code: high_confidence` |

@@ -77,6 +77,22 @@ SHIELD_API_KEY=sk-shield-... shield doctor --config ./shield.yaml --self-test
 
 `--self-test` verifies that a normal request returns 2xx, a prompt injection request returns 403, and a request without a key returns 401. On failure the exit code is non-zero. `--json` gives machine-readable output, and `--model NAME` selects the model.
 
+### Admin commands: config and token
+
+`shield blocks`, `why`, `unblock`, `block`, `events`, `reload` and `shield doctor` find the config the same way: `--config`, else `$SHIELD_CONFIG`, else `/etc/shield/shield.yaml` (when it exists, or when run as root), else `./shield.yaml`. The admin token is `SHIELD_ADMIN_TOKEN`, else `secrets/admin-token` next to the config.
+
+A `./shield.yaml` reached by that last fallback was not named by anyone, and whoever can change it chooses where secrets go. So on Unix `SHIELD_ADMIN_TOKEN` is sent on the strength of it only when the file is owned by you or root and is not writable by group or others, and its directory is owned by you or root and is not writable by others (a sticky directory such as `/tmp` counts as writable). Otherwise the command exits 1 without connecting:
+
+```text
+error: refusing to send SHIELD_ADMIN_TOKEN: the admin address would come from ./shield.yaml, which was picked up from the current directory (no --config, no SHIELD_CONFIG, no /etc/shield/shield.yaml), and <reason>. Whoever can change that file could point listen.admin at their own server and collect the token. If it is your config, name it explicitly (--config ./shield.yaml), or give the admin address with --url <admin URL>
+```
+
+`<reason>` is one of `it is owned by uid <N>, not by you (uid <M>) or root`, `it is writable by its group or by others (mode 0664)`, or `its directory <dir>` followed by `is owned by uid <N>, not by you (uid <M>) or root`, `is writable by all users (mode 1777)` or `cannot be checked (<error>)`. A path that is not a regular file gives `loading shield.yaml: cannot read config file shield.yaml: not a regular file`. Fix it with `chmod 600 shield.yaml` (or the directory's permissions), or pass `--config ./shield.yaml` or `--url`. `--config`, `SHIELD_CONFIG`, `/etc/shield/shield.yaml`, `--url` and the token file `secrets/admin-token` are not affected. With `--url` the file is still read for `admin.tls`; on non-Unix systems nothing is checked.
+
+`shield doctor` applies the same test before it sends a secret. For such a file the check `upstream` is `fail` (`not probed: ...`), because `${VAR}` in `upstream.url` / `upstream.api_key` could carry any variable of your environment to the file's server; with `--self-test`, an API key (`SHIELD_API_KEY` or `--api-key`) and no `--url`, the check `self_test` is `fail` (`refusing to send the API key: ...`). The local checks still run. `shield doctor --config ./shield.yaml` probes as usual.
+
+Failed admin logins lock a client out (10 in 60 s, then 429 with `Retry-After`; [04](04-notification-history.md)). A client is an IPv4 address or an IPv6 /64, and all of 127.0.0.0/8 is one, so anyone who shares your address or /64 can lock you out for up to 15 minutes, even if your token is correct.
+
 ### Reloading the configuration
 
 SIGHUP, `shield reload` and `POST /admin/reload` all do the same thing:
@@ -164,9 +180,13 @@ The JSON form carries the reload numbers as `config_reload: {applied_total, reje
 With `inbound.responses_api.persist` (default) and a file-backed history database, Shield keeps the response-id bindings and the bounded conversation history used for cross-turn inspection in `responses-state.json` next to the database (up to about 64 MiB plus about 80 bytes per binding).
 
 - **The history text is encrypted** (AES-256-GCM). The key is derived from `history.raw_encryption_key_file` when that is set; otherwise it is `responses-state.key` next to the state file (32 random bytes, created with mode 0600 by the first save, not at start; an existing key is loaded and checked at start, mode and owner like the history key files). Without a usable key nothing is persisted and the bindings stay in memory.
-- A state file that does not decrypt with the current key (lost or replaced key, edited file) is ignored as a whole, and a file writable by group or others is not loaded. Shield then starts without bindings: clients get 404 and resend their history.
+- **The whole file is authenticated** (version 3: `{"version":3,"body":{...},"mac":"<64 hex>"}`, HMAC-SHA256 over everything before the MAC, keyed from the same base key). The body holds a generation counter, the save time, the sealed history texts and the bindings, so no binding or text can be edited, moved, reordered or cut off.
+- **Refused files.** A file is not loaded when it is version 1 or 2 (no MAC) or another version, is not valid or fails the MAC (edited, truncated, reformatted or written with another key), has no key to check it, was saved more than 300 s in the future, is older than the one this process last wrote or loaded, does not decrypt, or is not a regular file, writable by group or others, larger than 256 MiB or unreadable. Shield then starts without bindings, logs one WARN line (target `shield::responses`: `<reason>; starting without stored-response bindings (the file is kept as <path>.rejected.<unix time>)`) and renames the file to `responses-state.json.rejected.<unix time>` (`.<n>` is appended if that name is taken); if the rename fails, the line says so and the next save replaces the file. Shield never reads `.rejected.*` files: delete them when no longer needed, or, if only the key was wrong, restore the key, stop Shield and rename the file back.
+- **What clients see** for an id from a refused file: `previous_response_id` gets 404 `previous_response_not_found` and nothing is sent upstream; the client resends the conversation, which is then inspected in full. GET, DELETE, cancel and input_items on the id get 404 `not_found`.
+- **Clock.** A host whose clock was ahead when the file was saved, and was corrected before the restart, refuses that file. Bindings created more than 300 s in the future are dropped on load.
+- **Rollback limit.** The generation is only remembered inside the running process, so across restarts an older copy written with the same key (a backup restore, for example) is loaded. It cannot forge or reassign anything, but can bring back bindings deleted since then and older history windows, no older than `stored_ttl_h` (720 h by default; no such bound with 0). Replacing the key invalidates every old copy, and the current bindings with it.
 - **Backups** of the whole data directory include the key. To keep the key elsewhere, set `history.raw_encryption_key_file`; to keep no conversation text on disk at all, set `inbound.responses_api.persist: false`. Treat the backup as sensitive either way: it also holds the history database and other keys.
-- A version 1 file (no history) loads with empty histories and is rewritten as version 2. An older Shield reading a version 2 file starts without bindings.
+- Files written by earlier builds (versions 1 and 2) are not continued, see [Upgrading](#6-upgrading). An older Shield reading a version 3 file starts without bindings.
 
 ### Media inspection models
 
@@ -330,6 +350,15 @@ Browser requests are also checked against DNS rebinding. A browser that reaches 
 - Docker: `docker compose -f deploy/docker/compose.ollama.yml pull shield && docker compose -f deploy/docker/compose.ollama.yml up -d shield`
 - After upgrading, run `shield --check` (read its `error:` lines), restart, then verify with `shield doctor --self-test`.
 - Coming from 0.1.0: read the next section first.
+- Coming from any earlier version or build: also read "Security follow-up round (2026-12)" below.
+
+### Security follow-up round (2026-12)
+
+| Change | What to do |
+|---|---|
+| `responses-state.json` is version 3 with a MAC. The first start refuses the old file with a warning and keeps it as `responses-state.json.rejected.<unix time>`: Responses chains from before the upgrade are not continued, and an old `previous_response_id` gets 404 `previous_response_not_found` | Clients start a new chain by resending the conversation. Delete the kept file when you no longer need it |
+| With the token in `SHIELD_ADMIN_TOKEN`, admin commands refuse a `./shield.yaml` picked up from the current directory that is group- or world-writable (for example a hand-made 0664 file under umask 002), owned by another non-root user, or in a directory that others can write; `shield doctor` fails its network checks for it | `chmod 600 shield.yaml`, or pass `--config ./shield.yaml` (see "Admin commands: config and token") |
+| An agent tool call that extracts an archive of unknown contents into the home directory or `/` (`tar -C ~ -xzf go.tgz`) now raises a `toolguard.config_write.shell_persistence` alert | Nothing to do: the default `config_write_guard.routine_action: alert` does not block it |
 
 ### Upgrading from 0.1.0
 
@@ -444,7 +473,7 @@ Other rejections of media requests keep their earlier codes: `invalid_media` (40
 | FLAC, Ogg, M4A and AAC audio, BMP and TIFF images, `.msg` / `.eml` messages, Word 6/95 and Excel 5/95 and detected single-byte text, refused before, are now inspected and accepted | |
 | E-mail is forwarded as extracted text. Before, an `.eml` not declared `message/rfc822` was forwarded verbatim, base64 attachments included; now an attachment that cannot be inspected blocks (`doc.embedded_object`) | Remove such attachments before sending |
 | `previous_response_id` continuations are inspected with the stored history, so a conversation can now be blocked for an injection split across turns | |
-| `responses-state.json` is version 2 with encrypted history (up to about 64 MiB); a downgraded Shield starts without bindings | See "Responses API state and backups" |
+| `responses-state.json` holds the history encrypted (up to about 64 MiB), since the security follow-up round as version 3; a downgraded Shield starts without bindings | See "Responses API state and backups" |
 | `POST /v1/responses/{id}/cancel` is forwarded (it answered 400); a cancelled response is shown as `cancelled`, not `failed` | |
 | SIGHUP reloads the configuration (it was ignored); `shield reload`, `POST /admin/reload`, `system.config_reload` events | Check tooling that sends SIGHUP to Shield |
 | A reload also applies auto-block thresholds and windows, `inbound.thresholds`, `inbound.risk`, notify delivery settings and admin tokens / allowed hosts, see "Reloading the configuration" | After rotating a token, update `secrets/admin-token` |
