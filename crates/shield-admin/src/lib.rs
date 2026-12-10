@@ -7,6 +7,68 @@
 //! listener (`listen.admin`). Every request needs `Authorization: Bearer
 //! <token>` and is written to `admin_access_log`.
 //!
+//! # Access model
+//!
+//! Every token ([`AdminToken`], `admin.tokens[]`) has an id (who it
+//! belongs to; written to the audit trail), a role ([`AdminRole`]: `admin`
+//! by default, `operator`, `auditor`), an optional expiry and optional
+//! source networks. `SHIELD_ADMIN_TOKEN` is id `env` ([`ENV_TOKEN_ID`]),
+//! role `admin`, no expiry, no network limit; a configured token cannot
+//! take that id (refused like a duplicate id: the admin API is not
+//! started, or the reload is rejected; the proxy keeps running).
+//!
+//! A request is checked in this order (each step answers on its own):
+//!
+//! 1. security headers on every response (outermost);
+//! 2. browser signals and the `Host` name (below), then `admin.allowed_ips`
+//!    against the TCP peer (`ConnectInfo`, canonical form: an IPv4-mapped
+//!    IPv6 peer counts as IPv4; no `ConnectInfo` = outside): 403
+//!    `{"error":"forbidden","reason":"ip_not_allowed"}` before the token is
+//!    looked at. Rejections of this step are audited at most once a minute;
+//! 3. the failed-login lockout (429), then the token (constant time over
+//!    all tokens). Unknown, missing and expired tokens all get the same
+//!    401 `{"error":"unauthorized"}` and count as a failed login; only the
+//!    server log says that a token id expired. Expiry is compared with the
+//!    clock on every request, so a token stops working at `expires_at`
+//!    without a reload;
+//! 4. the token's own `allowed_ips`: 403
+//!    `{"error":"forbidden","reason":"token_ip_not_allowed"}`;
+//! 5. the role: 403 `{"error":"forbidden","reason":"insufficient_role",
+//!    "required_role":"operator","role":"auditor"}`.
+//!
+//! Requests refused in 4 and 5 are authenticated: they are written to
+//! `admin_access_log` with the token id, status 403 and a `query` that
+//! starts with `denied token_ip_not_allowed` or `denied insufficient_role:
+//! required=<role> role=<role>` (followed by `; query=<the request's
+//! query>` when it had one). Rows of unauthenticated requests use the
+//! admin id `-`, so "admin id not `-` and status 403" are exactly the
+//! denied requests.
+//!
+//! Roles nest (auditor < operator < admin); the table is
+//! [`rbac::PERMISSIONS`], exhaustive and deny by default (a route or method
+//! without an entry needs `admin`):
+//!
+//! - auditor: every `GET` (also `GET /admin/whoami`) and `POST
+//!   /admin/audit/verify` (verification against a supplied checkpoint);
+//! - operator: also creating, revoking, releasing and forgiving blocks,
+//!   retrying deliveries, testing a notify target and `POST /admin/reload`;
+//! - admin: everything, also creating / changing / deleting notify targets
+//!   and `POST /admin/audit/checkpoint`.
+//!
+//! `GET /admin/whoami` (any role) answers `{"id", "role", "expires_at"
+//! (RFC 3339 or null), "permissions"}`, where `permissions` lists what the
+//! token may do as `"METHOD /route/template"` strings in table order, e.g.
+//! `"GET /admin/events/{id}"`, `"POST /admin/reload"`. Below the admin role
+//! `GET /admin/notify/targets` shows target URLs as `scheme://host/...`.
+//!
+//! Every request also produces one [`AdminAuditRecord`] for an
+//! [`AdminAuditSink`] when one is set ([`AdminState::with_audit_sink`]),
+//! after the response status is known: `allowed` (the handler ran or the
+//! audit log refused a state-changing request), `denied` (steps 4 and 5),
+//! `unauthenticated` (401 / 429) and `rejected` (step 2); the last two
+//! are rate limited like their `admin_access_log` rows. A record never
+//! holds a token or an `Authorization` value.
+//!
 //! Browser protection (D106), checked before the token and for every
 //! request: the API has no browser UI, so a request with a browser signal
 //! (`Origin`, `Sec-Fetch-*`, a `Mozilla/` user agent, `Referer`, `Cookie`,
@@ -19,9 +81,11 @@
 //! Every response (including 401/403/404) carries `Cache-Control: no-store`,
 //! `X-Content-Type-Options: nosniff` and a non-HTML `Content-Type` (D105).
 //!
-//! Token rotation without a restart: the accepted tokens and `Host` names
+//! Token rotation without a restart: the accepted tokens (with their
+//! roles, expiry and networks), the `Host` names and `admin.allowed_ips`
 //! live behind one `ArcSwap` ([`AdminAccessHandle`]) that a configuration
-//! reload replaces (`admin.tokens`, `admin.allowed_hosts`). Each request
+//! reload replaces in one step (`admin.tokens`, `admin.allowed_hosts`,
+//! `admin.allowed_ips`; [`AdminAccessHandle::prepare_config`]). Each request
 //! loads it once, when it is checked: a request already authenticated
 //! finishes normally, the next request is checked against the new set (a
 //! removed token gets 401 from then on). Tokens added in code rather than
@@ -30,6 +94,7 @@
 #![forbid(unsafe_code)]
 
 pub mod prometheus;
+pub mod rbac;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -40,21 +105,24 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use axum::extract::{ConnectInfo, Extension, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, Extension, MatchedPath, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use ipnet::IpNet;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use shield_block::AutoBlock;
 use shield_config::reload::{ReloadOutcome, ReloadReport, ReloadStats};
+pub use shield_config::AdminRole;
+use shield_config::{AdminConfig, AdminTokenConfig};
 use shield_core::browser::{browser_signal, system_hostnames, HostRule};
 use shield_core::datetime::{self, Rfc3339, SignedDuration, UtcDateTime};
 use shield_core::{
-    Action, BlockInfo, EventKind, Principal, SecurityEvent, Severity, Source, Stage,
+    Action, AdminAuditOutcome, AdminAuditRecord, AdminAuditSink, BlockInfo, EventKind, Principal,
+    SecurityEvent, Severity, Source, Stage,
 };
 use shield_history::{
     BlockOp, EventFilter, HistoryError, HistorySink, LogThrottle, NewTarget, StatsGroup,
@@ -74,32 +142,47 @@ pub trait Reloader: Send + Sync + 'static {
     fn stats(&self) -> ReloadStats;
 }
 
-/// One accepted admin token, stored only as its SHA-256.
+/// Token id of `SHIELD_ADMIN_TOKEN`; a configured token cannot take it.
+pub const ENV_TOKEN_ID: &str = "env";
+
+/// One accepted admin token, stored only as its SHA-256, with its role,
+/// optional expiry and optional source networks.
 #[derive(Clone)]
 pub struct AdminToken {
     pub id: String,
     sha256: [u8; 32],
+    role: AdminRole,
+    expires_at: Option<UtcDateTime>,
+    allowed_ips: Vec<IpNet>,
 }
 
 impl std::fmt::Debug for AdminToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AdminToken")
             .field("id", &self.id)
+            .field("role", &self.role)
+            .field("expires_at", &self.expires_at.map(Rfc3339))
+            .field("allowed_ips", &self.allowed_ips)
             .finish_non_exhaustive()
     }
 }
 
 impl AdminToken {
-    /// From a plaintext token (hashed immediately; the plaintext is not kept).
+    /// From a plaintext token (hashed immediately; the plaintext is not
+    /// kept). Role `admin`, no expiry, no network limit.
     pub fn from_plain(id: impl Into<String>, token: &str) -> Self {
         Self {
             id: id.into(),
             sha256: Sha256::digest(token.as_bytes()).into(),
+            role: AdminRole::Admin,
+            expires_at: None,
+            allowed_ips: Vec::new(),
         }
     }
 
     /// From a pre-hashed token: 64 hex chars of SHA-256(token)
-    /// (the `admin.tokens[].sha256` config format).
+    /// (the `admin.tokens[].sha256` config format). Role `admin`, no
+    /// expiry, no network limit.
     pub fn from_sha256_hex(id: impl Into<String>, sha256_hex: &str) -> Result<Self, String> {
         let id = id.into();
         let bytes = hex::decode(sha256_hex.trim())
@@ -110,26 +193,123 @@ impl AdminToken {
         if id.is_empty() {
             return Err("admin token id must not be empty".into());
         }
-        Ok(Self { id, sha256 })
+        Ok(Self {
+            id,
+            sha256,
+            role: AdminRole::Admin,
+            expires_at: None,
+            allowed_ips: Vec::new(),
+        })
+    }
+
+    /// From an `admin.tokens[]` entry (all fields).
+    pub fn from_config(t: &AdminTokenConfig) -> Result<Self, String> {
+        Ok(Self::from_sha256_hex(t.id.clone(), &t.sha256)?
+            .with_role(t.role)
+            .with_expiry(t.expires_at)
+            .with_allowed_ips(t.allowed_ips.iter().copied()))
+    }
+
+    pub fn with_role(mut self, role: AdminRole) -> Self {
+        self.role = role;
+        self
+    }
+
+    /// The token stops working at `at` (`None`: never).
+    pub fn with_expiry(mut self, at: Option<UtcDateTime>) -> Self {
+        self.expires_at = at;
+        self
+    }
+
+    /// Networks the token may be used from (empty: no limit of its own).
+    pub fn with_allowed_ips(mut self, nets: impl IntoIterator<Item = IpNet>) -> Self {
+        self.allowed_ips = nets.into_iter().map(|n| canonical_net(n).trunc()).collect();
+        self
+    }
+
+    pub fn role(&self) -> AdminRole {
+        self.role
+    }
+
+    pub fn expires_at(&self) -> Option<UtcDateTime> {
+        self.expires_at
+    }
+
+    pub fn allowed_ips(&self) -> &[IpNet] {
+        &self.allowed_ips
+    }
+
+    /// Expired at `now` (`expires_at <= now`).
+    pub fn is_expired(&self, now: UtcDateTime) -> bool {
+        self.expires_at.is_some_and(|e| e <= now)
     }
 }
 
+/// An IPv4-mapped IPv6 network (`::ffff:10.0.0.0/104`) as the IPv4
+/// network it denotes, so it matches canonical (IPv4) peers.
+fn canonical_net(n: IpNet) -> IpNet {
+    if let IpNet::V6(v6) = n {
+        if let Some(v4) = v6.addr().to_ipv4_mapped() {
+            if v6.prefix_len() >= 96 {
+                if let Ok(net) = ipnet::Ipv4Net::new(v4, v6.prefix_len() - 96) {
+                    return IpNet::V4(net);
+                }
+            }
+        }
+    }
+    n
+}
+
+/// `peer` (canonical form) is in one of `nets`. An unknown peer (no
+/// `ConnectInfo`) is in none: fail closed.
+fn ip_allowed(nets: &[IpNet], peer: Option<IpAddr>) -> bool {
+    peer.is_some_and(|p| {
+        let p = p.to_canonical();
+        nets.iter().any(|n| n.contains(&p))
+    })
+}
+
+/// Checks configured tokens (ids unique, not [`ENV_TOKEN_ID`]).
+fn check_configured(tokens: &[AdminToken], taken: &[&AdminToken]) -> Result<(), String> {
+    for (i, t) in tokens.iter().enumerate() {
+        if t.id == ENV_TOKEN_ID {
+            return Err(format!(
+                "admin token id {ENV_TOKEN_ID:?} is reserved for the SHIELD_ADMIN_TOKEN \
+                 environment variable; give the token another id"
+            ));
+        }
+        if tokens[..i]
+            .iter()
+            .chain(taken.iter().copied())
+            .any(|x| x.id == t.id)
+        {
+            return Err(format!("duplicate admin token id {:?}", t.id));
+        }
+    }
+    Ok(())
+}
+
 /// Who may use the admin API: the accepted tokens (hashed; none = every
-/// request is rejected, the API is never open by default) and the extra
+/// request is rejected, the API is never open by default), the extra
 /// accepted `Host` names (exact or `*.suffix`) besides IP literals,
 /// `localhost`, single-label names and the machine's host names, e.g. a
-/// DNS name of a reverse proxy in front of the admin API.
+/// DNS name of a reverse proxy in front of the admin API, and the source
+/// networks (`admin.allowed_ips`).
 #[derive(Debug, Clone)]
 struct AdminAccess {
     /// Added in code ([`AdminState::with_token`],
-    /// [`AdminState::with_token_sha256`]): kept by reloads.
+    /// [`AdminState::with_token_sha256`], [`AdminState::with_admin_token`]):
+    /// kept by reloads.
     fixed: Vec<AdminToken>,
     /// From the configuration (`admin.tokens`,
-    /// [`AdminState::with_hashed_tokens`]): replaced by reloads.
+    /// [`AdminState::with_hashed_tokens`], [`AdminState::with_access_config`]):
+    /// replaced by reloads.
     configured: Vec<AdminToken>,
     allowed_hosts: Vec<String>,
     /// `allowed_hosts` plus the built-in names, compiled.
     hosts: HostRule,
+    /// `admin.allowed_ips` (canonical; empty = any address).
+    allowed_ips: Vec<IpNet>,
 }
 
 impl AdminAccess {
@@ -137,6 +317,7 @@ impl AdminAccess {
         fixed: Vec<AdminToken>,
         configured: Vec<AdminToken>,
         allowed_hosts: Vec<String>,
+        allowed_ips: Vec<IpNet>,
     ) -> Self {
         let mut hosts = HostRule::new(true);
         for h in system_hostnames().iter().chain(&allowed_hosts) {
@@ -147,24 +328,36 @@ impl AdminAccess {
             configured,
             allowed_hosts,
             hosts,
+            allowed_ips: allowed_ips
+                .into_iter()
+                .map(|n| canonical_net(n).trunc())
+                .collect(),
         }
     }
 
     fn tokens(&self) -> impl Iterator<Item = &AdminToken> {
         self.fixed.iter().chain(&self.configured)
     }
+
+    /// `peer` passes `admin.allowed_ips`.
+    fn peer_allowed(&self, peer: Option<IpAddr>) -> bool {
+        self.allowed_ips.is_empty() || ip_allowed(&self.allowed_ips, peer)
+    }
 }
 
-/// Swaps the admin tokens and `Host` names of a running admin API
-/// (configuration reload; see the crate docs). Cheap to clone.
+/// Swaps the admin tokens, `Host` names and source networks of a running
+/// admin API (configuration reload; see the crate docs). Cheap to clone.
 #[derive(Clone)]
 pub struct AdminAccessHandle(Arc<ArcSwap<AdminAccess>>);
 
-/// A checked token set and host list, ready for
+/// A checked token set, host list and network list, ready for
 /// [`AdminAccessHandle::install`].
 pub struct PreparedAccess {
     configured: Vec<AdminToken>,
     allowed_hosts: Vec<String>,
+    /// `None`: keep the running `admin.allowed_ips`
+    /// ([`AdminAccessHandle::prepare`] does not know them).
+    allowed_ips: Option<Vec<IpNet>>,
 }
 
 impl PreparedAccess {
@@ -173,12 +366,24 @@ impl PreparedAccess {
     pub fn locks_out(&self, handle: &AdminAccessHandle) -> bool {
         self.configured.is_empty() && handle.0.load().fixed.is_empty()
     }
+
+    /// Ids of configured tokens already expired at `now` (they are
+    /// installed but never accepted).
+    pub fn expired_ids(&self, now: UtcDateTime) -> Vec<String> {
+        self.configured
+            .iter()
+            .filter(|t| t.is_expired(now))
+            .map(|t| t.id.clone())
+            .collect()
+    }
 }
 
 impl AdminAccessHandle {
-    /// Checks the configured tokens as `(id, sha256_hex)` pairs (the
-    /// `admin.tokens` format; ids unique) and the `admin.allowed_hosts`
-    /// list, without applying anything.
+    /// Checks the configured tokens as `(id, sha256_hex)` pairs (role
+    /// `admin`, no expiry, no network limit; ids unique, not `env`) and
+    /// the `admin.allowed_hosts` list, without applying anything. The
+    /// running `admin.allowed_ips` are kept by the install; use
+    /// [`AdminAccessHandle::prepare_config`] for the whole `admin` section.
     pub fn prepare<I, A, B>(
         &self,
         tokens: I,
@@ -189,35 +394,64 @@ impl AdminAccessHandle {
         A: Into<String>,
         B: AsRef<str>,
     {
-        let mut configured: Vec<AdminToken> = Vec::new();
-        for (id, h) in tokens {
-            let t = AdminToken::from_sha256_hex(id, h.as_ref())?;
-            if configured.iter().any(|x| x.id == t.id) {
-                return Err(format!("duplicate admin token id {:?}", t.id));
-            }
-            configured.push(t);
-        }
+        let configured = tokens
+            .into_iter()
+            .map(|(id, h)| AdminToken::from_sha256_hex(id, h.as_ref()))
+            .collect::<Result<Vec<_>, _>>()?;
+        check_configured(&configured, &[])?;
         Ok(PreparedAccess {
             configured,
             allowed_hosts: allowed_hosts.to_vec(),
+            allowed_ips: None,
         })
     }
 
-    /// Publishes a prepared token set and host list (one atomic swap; the
-    /// tokens added in code are kept). Requests checked from now on use
-    /// it; a request already authenticated finishes normally.
+    /// Checks the whole access part of the `admin` section: `tokens` (all
+    /// fields: role, expiry, networks; ids unique, not `env`),
+    /// `allowed_hosts` and `allowed_ips`, without applying anything.
+    pub fn prepare_config(&self, admin: &AdminConfig) -> Result<PreparedAccess, String> {
+        let configured = admin
+            .tokens
+            .iter()
+            .map(AdminToken::from_config)
+            .collect::<Result<Vec<_>, _>>()?;
+        check_configured(&configured, &[])?;
+        Ok(PreparedAccess {
+            configured,
+            allowed_hosts: admin.allowed_hosts.clone(),
+            allowed_ips: Some(admin.allowed_ips.clone()),
+        })
+    }
+
+    /// Publishes a prepared token set, host list and network list (one
+    /// atomic swap; the tokens added in code are kept). Requests checked
+    /// from now on use it; a request already authenticated finishes
+    /// normally.
     pub fn install(&self, p: PreparedAccess) {
-        let fixed = self.0.load().fixed.clone();
+        let cur = self.0.load();
+        let allowed_ips = p.allowed_ips.unwrap_or_else(|| cur.allowed_ips.clone());
+        let fixed = cur.fixed.clone();
         self.0.store(Arc::new(AdminAccess::new(
             fixed,
             p.configured,
             p.allowed_hosts,
+            allowed_ips,
         )));
     }
 
     /// Ids of the accepted tokens.
     pub fn token_ids(&self) -> Vec<String> {
         self.0.load().tokens().map(|t| t.id.clone()).collect()
+    }
+
+    /// The accepted tokens (hashed), with their roles, expiry and networks.
+    pub fn tokens(&self) -> Vec<AdminToken> {
+        self.0.load().tokens().cloned().collect()
+    }
+
+    /// The running `admin.allowed_ips`.
+    pub fn allowed_ips(&self) -> Vec<IpNet> {
+        self.0.load().allowed_ips.clone()
     }
 
     fn update(&self, f: impl FnOnce(&mut AdminAccess)) {
@@ -227,6 +461,7 @@ impl AdminAccessHandle {
             a.fixed,
             a.configured,
             a.allowed_hosts,
+            a.allowed_ips,
         )));
     }
 }
@@ -237,10 +472,12 @@ pub struct AdminState {
     pub history: Arc<HistorySink>,
     pub blocks: Option<Arc<AutoBlock>>,
     pub notifier: Option<Notifier>,
-    /// Accepted tokens and `Host` names (see [`AdminAccessHandle`]).
+    /// Accepted tokens, `Host` names and networks (see [`AdminAccessHandle`]).
     access: AdminAccessHandle,
     /// `POST /admin/reload` (503 when `None`).
     pub reloader: Option<Arc<dyn Reloader>>,
+    /// Receives one [`AdminAuditRecord`] per request (SIEM forwarding).
+    audit_sink: Option<Arc<dyn AdminAuditSink>>,
     auth_failures: Arc<AuthThrottle>,
     metrics_cache: Arc<tokio::sync::Mutex<Option<(Instant, Value)>>>,
 }
@@ -255,23 +492,25 @@ impl AdminState {
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
+                Vec::new(),
             )))),
             reloader: None,
+            audit_sink: None,
             auth_failures: Arc::new(AuthThrottle::new()),
             metrics_cache: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
-    /// The handle a configuration reload uses to swap the tokens and
-    /// `Host` names (shared with every clone of this state and with the
-    /// router built from it).
+    /// The handle a configuration reload uses to swap the tokens, `Host`
+    /// names and networks (shared with every clone of this state and with
+    /// the router built from it).
     pub fn access(&self) -> AdminAccessHandle {
         self.access.clone()
     }
 
     /// The accepted tokens (hashed).
     pub fn tokens(&self) -> Vec<AdminToken> {
-        self.access.0.load().tokens().cloned().collect()
+        self.access.tokens()
     }
 
     /// The extra accepted `Host` names.
@@ -290,6 +529,29 @@ impl AdminState {
         self
     }
 
+    /// Adds networks to `admin.allowed_ips` (empty = any address).
+    pub fn with_allowed_ips(self, nets: impl IntoIterator<Item = IpNet>) -> Self {
+        self.access.update(|a| a.allowed_ips.extend(nets));
+        self
+    }
+
+    /// The access part of the `admin` section in one step: the configured
+    /// tokens with all their fields (replaced by reloads), the extra `Host`
+    /// names and `admin.allowed_ips`. Same checks as
+    /// [`AdminAccessHandle::prepare_config`]; ids must also differ from the
+    /// tokens already added.
+    pub fn with_access_config(self, admin: &AdminConfig) -> Result<Self, String> {
+        let p = self.access.prepare_config(admin)?;
+        let current = self.access.0.load_full();
+        check_configured(&p.configured, &current.tokens().collect::<Vec<_>>())?;
+        self.access.update(|a| {
+            a.configured.extend(p.configured);
+            a.allowed_hosts.extend(p.allowed_hosts);
+            a.allowed_ips.extend(p.allowed_ips.unwrap_or_default());
+        });
+        Ok(self)
+    }
+
     pub fn with_blocks(mut self, blocks: Arc<AutoBlock>) -> Self {
         self.blocks = Some(blocks);
         self
@@ -306,14 +568,32 @@ impl AdminState {
         self
     }
 
-    /// Adds a plaintext token (stored hashed). Empty tokens are ignored.
-    /// Kept by configuration reloads (e.g. `SHIELD_ADMIN_TOKEN`).
+    /// Sends one [`AdminAuditRecord`] per admin request to `sink`, after
+    /// the response status is known (also for refused requests; the
+    /// unauthenticated and pre-authentication rejections are rate limited
+    /// like their `admin_access_log` rows). Called inline: the sink must
+    /// only enqueue. Set it before [`router`] is built.
+    pub fn with_audit_sink(mut self, sink: Arc<dyn AdminAuditSink>) -> Self {
+        self.audit_sink = Some(sink);
+        self
+    }
+
+    /// Adds a plaintext token (stored hashed; role `admin`, no expiry, no
+    /// network limit). Empty tokens are ignored. Kept by configuration
+    /// reloads (e.g. `SHIELD_ADMIN_TOKEN`, id [`ENV_TOKEN_ID`]).
     pub fn with_token(self, admin_id: impl Into<String>, token: impl Into<String>) -> Self {
         let token = token.into();
         if !token.is_empty() {
             let t = AdminToken::from_plain(admin_id, &token);
             self.access.update(|a| a.fixed.push(t));
         }
+        self
+    }
+
+    /// Adds one token built in code (any role, expiry, networks). Kept by
+    /// configuration reloads.
+    pub fn with_admin_token(self, token: AdminToken) -> Self {
+        self.access.update(|a| a.fixed.push(token));
         self
     }
 
@@ -329,8 +609,8 @@ impl AdminState {
         Ok(self)
     }
 
-    /// Adds pre-hashed tokens as `(id, sha256_hex)` pairs, e.g. from the
-    /// `admin.tokens: [{id, sha256}]` config section. Ids must be unique.
+    /// Adds pre-hashed tokens as `(id, sha256_hex)` pairs (role `admin`,
+    /// no expiry, no network limit). Ids must be unique and not `env`.
     /// A configuration reload replaces them ([`AdminAccessHandle`]).
     pub fn with_hashed_tokens<I, A, B>(self, tokens: I) -> Result<Self, String>
     where
@@ -339,22 +619,19 @@ impl AdminState {
         B: AsRef<str>,
     {
         let current = self.access.0.load_full();
-        let mut added: Vec<AdminToken> = Vec::new();
-        for (id, h) in tokens {
-            let t = AdminToken::from_sha256_hex(id, h.as_ref())?;
-            if current.tokens().chain(&added).any(|x| x.id == t.id) {
-                return Err(format!("duplicate admin token id {:?}", t.id));
-            }
-            added.push(t);
-        }
+        let added = tokens
+            .into_iter()
+            .map(|(id, h)| AdminToken::from_sha256_hex(id, h.as_ref()))
+            .collect::<Result<Vec<_>, _>>()?;
+        check_configured(&added, &current.tokens().collect::<Vec<_>>())?;
         self.access.update(|a| a.configured.extend(added));
         Ok(self)
     }
 
     /// Hashes the presented token and compares it in constant time against
     /// every accepted hash (no early exit, no length leak). One load of the
-    /// current token set.
-    fn authenticate(&self, header: Option<&str>) -> Option<String> {
+    /// current token set. Expiry is not checked here.
+    fn authenticate(&self, header: Option<&str>) -> Option<AdminToken> {
         let presented = header?.strip_prefix("Bearer ")?.trim();
         if presented.is_empty() {
             return None;
@@ -364,16 +641,33 @@ impl AdminState {
         let mut found = None;
         for t in access.tokens() {
             if bool::from(t.sha256.ct_eq(&digest)) {
-                found = Some(t.id.clone());
+                found = Some(t);
             }
         }
-        found
+        found.cloned()
+    }
+
+    /// Hands `record` to the audit sink, if one is set (inline, never
+    /// awaited).
+    fn emit(&self, record: impl FnOnce() -> AdminAuditRecord) {
+        if let Some(sink) = &self.audit_sink {
+            sink.record(&record());
+        }
     }
 }
 
 /// Authenticated admin id, put into request extensions by the auth layer.
 #[derive(Debug, Clone)]
 pub struct AdminId(pub String);
+
+/// The authenticated token's id, role and expiry, put into request
+/// extensions by the auth layer (next to [`AdminId`]).
+#[derive(Debug, Clone)]
+pub struct AdminPrincipal {
+    pub id: String,
+    pub role: AdminRole,
+    pub expires_at: Option<UtcDateTime>,
+}
 
 /// API error -> JSON `{"error": "..."}`. Internal details are logged, not returned.
 #[derive(Debug)]
@@ -439,39 +733,44 @@ fn to_value<T: serde::Serialize>(v: &T) -> Value {
     serde_json::to_value(v).unwrap_or(Value::Null)
 }
 
-/// Builds the admin router (all routes under `/admin`).
+/// Every route of the admin API (registered through [`rbac::Routes`], so
+/// the permission table can be checked against it).
+pub(crate) fn routes() -> rbac::Routes {
+    use axum::http::Method as M;
+    rbac::Routes::new()
+        .add(M::GET, "/admin/whoami", whoami)
+        .add(M::GET, "/admin/events", list_events)
+        .add(M::GET, "/admin/events/{id}", get_event)
+        .add(M::GET, "/admin/stats", stats)
+        .add(M::GET, "/admin/stats/top-attackers", top_attackers)
+        .add(M::GET, "/admin/blocks", list_blocks)
+        .add(M::POST, "/admin/blocks", create_block)
+        .add(M::DELETE, "/admin/blocks/{target}", revoke_block)
+        .add(M::GET, "/admin/blocks/history", block_history)
+        .add(M::POST, "/admin/blocks/{target}/release", release_block)
+        .add(M::POST, "/admin/blocks/{target}/forgive", forgive_block)
+        .add(M::GET, "/admin/deliveries", list_deliveries)
+        .add(M::POST, "/admin/deliveries/{id}/retry", retry_delivery)
+        .add(M::GET, "/admin/audit/verify", verify_chain)
+        .add(M::POST, "/admin/audit/verify", verify_chain_against)
+        .add(M::POST, "/admin/audit/checkpoint", create_checkpoint)
+        .add(M::GET, "/admin/audit/access-log", access_log)
+        .add(M::GET, "/admin/notify/targets", list_targets)
+        .add(M::POST, "/admin/notify/targets", create_target)
+        .add(M::PATCH, "/admin/notify/targets/{id}", update_target)
+        .add(M::DELETE, "/admin/notify/targets/{id}", delete_target)
+        .add(M::POST, "/admin/notify/targets/{id}/test", test_target)
+        .add(M::GET, "/admin/metrics", metrics)
+        .add(M::GET, "/admin/status", status)
+        .add(M::POST, "/admin/reload", reload)
+}
+
+/// Builds the admin router (all routes under `/admin`). Add routes in
+/// [`routes`] only, each with an entry in [`rbac::PERMISSIONS`].
 pub fn router(state: AdminState) -> Router {
     let guard = Arc::new(BrowserGuard::new(&state));
-    Router::new()
-        .route("/admin/events", get(list_events))
-        .route("/admin/events/{id}", get(get_event))
-        .route("/admin/stats", get(stats))
-        .route("/admin/stats/top-attackers", get(top_attackers))
-        .route("/admin/blocks", get(list_blocks).post(create_block))
-        .route("/admin/blocks/{target}", delete(revoke_block))
-        .route("/admin/blocks/history", get(block_history))
-        .route("/admin/blocks/{target}/release", post(release_block))
-        .route("/admin/blocks/{target}/forgive", post(forgive_block))
-        .route("/admin/deliveries", get(list_deliveries))
-        .route("/admin/deliveries/{id}/retry", post(retry_delivery))
-        .route(
-            "/admin/audit/verify",
-            get(verify_chain).post(verify_chain_against),
-        )
-        .route("/admin/audit/checkpoint", post(create_checkpoint))
-        .route("/admin/audit/access-log", get(access_log))
-        .route(
-            "/admin/notify/targets",
-            get(list_targets).post(create_target),
-        )
-        .route(
-            "/admin/notify/targets/{id}",
-            axum::routing::patch(update_target).delete(delete_target),
-        )
-        .route("/admin/notify/targets/{id}/test", post(test_target))
-        .route("/admin/metrics", get(metrics))
-        .route("/admin/status", get(status))
-        .route("/admin/reload", post(reload))
+    routes()
+        .into_router()
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_and_audit,
@@ -522,6 +821,8 @@ enum Rejected {
     Browser(&'static str),
     /// `what` (`host` / `authority`) is not an accepted name.
     Host { what: &'static str, value: String },
+    /// The TCP peer is not in `admin.allowed_ips` (`None`: unknown peer).
+    Address(Option<IpAddr>),
 }
 
 impl Rejected {
@@ -529,6 +830,7 @@ impl Rejected {
         match self {
             Rejected::Browser(_) => "browser_request",
             Rejected::Host { .. } => "host_not_allowed",
+            Rejected::Address(_) => "ip_not_allowed",
         }
     }
 
@@ -537,14 +839,19 @@ impl Rejected {
         match self {
             Rejected::Browser(signal) => format!("browser signal: {signal}"),
             Rejected::Host { what, value } => format!("{what}={value}"),
+            Rejected::Address(peer) => match peer {
+                Some(p) => format!("peer={p} not in admin.allowed_ips"),
+                None => "peer unknown; admin.allowed_ips is set".into(),
+            },
         }
     }
 }
 
 struct BrowserGuard {
-    /// The accepted `Host` names (swapped by reloads).
+    /// The accepted `Host` names and networks (swapped by reloads).
     access: AdminAccessHandle,
     history: Arc<HistorySink>,
+    audit_sink: Option<Arc<dyn AdminAuditSink>>,
     start: Instant,
     /// Millis since `start` of the last audit row, `u64::MAX` before the first.
     last_logged: AtomicU64,
@@ -556,15 +863,17 @@ impl BrowserGuard {
         Self {
             access: state.access.clone(),
             history: state.history.clone(),
+            audit_sink: state.audit_sink.clone(),
             start: Instant::now(),
             last_logged: AtomicU64::new(u64::MAX),
             suppressed: AtomicU64::new(0),
         }
     }
 
-    /// No browser signal, and every `Host` / authority acceptable.
-    /// Allocation-free for requests that pass with an IP-literal Host.
-    fn check(&self, uri: &Uri, headers: &HeaderMap) -> Result<(), Rejected> {
+    /// No browser signal, every `Host` / authority acceptable, and the
+    /// peer in `admin.allowed_ips` (when set). Allocation-free for
+    /// requests that pass with an IP-literal Host.
+    fn check(&self, uri: &Uri, headers: &HeaderMap, peer: Option<IpAddr>) -> Result<(), Rejected> {
         if let Some(signal) =
             browser_signal(headers.iter().map(|(n, v)| (n.as_str(), v.as_bytes())))
         {
@@ -581,6 +890,9 @@ impl BrowserGuard {
             if !v.to_str().is_ok_and(|h| hosts.allows_raw(h)) {
                 return Err(Rejected::host("host", v.as_bytes()));
             }
+        }
+        if !access.peer_allowed(peer) {
+            return Err(Rejected::Address(peer));
         }
         Ok(())
     }
@@ -606,10 +918,19 @@ impl BrowserGuard {
         }
     }
 
-    async fn record(&self, endpoint: &str, why: &Rejected) {
+    async fn record(&self, req: &RequestFacts, why: &Rejected) {
         let Some(suppressed) = self.admit_log() else {
             return;
         };
+        if let Some(sink) = &self.audit_sink {
+            sink.record(&req.record(
+                self.history.store().now(),
+                None,
+                403,
+                AdminAuditOutcome::Rejected,
+            ));
+        }
+        let endpoint = &req.endpoint_printable();
         let evidence = why.evidence();
         tracing::warn!(
             reason = why.reason(),
@@ -652,12 +973,70 @@ fn printable(s: &str) -> String {
         .collect()
 }
 
+/// The canonical TCP peer of a request (`ConnectInfo`), if the server
+/// provides it.
+fn peer_of(req: &Request) -> Option<IpAddr> {
+    req.extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip().to_canonical())
+}
+
+/// What the audit trail records of a request (never a header value).
+struct RequestFacts {
+    peer: Option<IpAddr>,
+    method: String,
+    path: String,
+    /// Without the leading `?`; empty when there is none.
+    query: String,
+}
+
+impl RequestFacts {
+    fn of(req: &Request) -> Self {
+        Self {
+            peer: peer_of(req),
+            method: req.method().as_str().to_string(),
+            path: req.uri().path().to_string(),
+            query: req.uri().query().unwrap_or_default().to_string(),
+        }
+    }
+
+    /// `admin_access_log.endpoint`: `METHOD /path`.
+    fn endpoint(&self) -> String {
+        format!("{} {}", self.method, self.path)
+    }
+
+    /// [`RequestFacts::endpoint`] shortened to printable characters (rows
+    /// of requests refused before authentication).
+    fn endpoint_printable(&self) -> String {
+        format!("{} {}", self.method, printable(&self.path))
+    }
+
+    fn record(
+        &self,
+        ts: UtcDateTime,
+        who: Option<&AdminToken>,
+        status: u16,
+        outcome: AdminAuditOutcome,
+    ) -> AdminAuditRecord {
+        AdminAuditRecord {
+            ts,
+            admin_id: who.map(|t| t.id.clone()),
+            role: who.map(|t| t.role.as_str()),
+            peer: self.peer.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            method: self.method.clone(),
+            endpoint: self.path.clone(),
+            query: self.query.clone(),
+            status,
+            outcome,
+        }
+    }
+}
+
 async fn browser_guard(State(g): State<Arc<BrowserGuard>>, req: Request, next: Next) -> Response {
-    match g.check(req.uri(), req.headers()) {
+    match g.check(req.uri(), req.headers(), peer_of(&req)) {
         Ok(()) => next.run(req).await,
         Err(why) => {
-            let endpoint = format!("{} {}", req.method(), printable(req.uri().path()));
-            g.record(&endpoint, &why).await;
+            g.record(&RequestFacts::of(&req), &why).await;
             // No CORS headers, ever: a browser can neither preflight nor
             // read this.
             (
@@ -869,13 +1248,10 @@ fn is_mutating(method: &axum::http::Method, path: &str) -> bool {
 }
 
 async fn auth_and_audit(State(st): State<AdminState>, mut req: Request, next: Next) -> Response {
-    let peer = req
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|c| c.0.ip().to_canonical());
+    let facts = RequestFacts::of(&req);
+    let peer = facts.peer;
     if let Some(wait) = st.auth_failures.blocked(peer) {
-        let endpoint = format!("{} {}", req.method(), printable(req.uri().path()));
-        audit_rejection(&st, endpoint, peer, 429).await;
+        audit_rejection(&st, &facts, 429).await;
         return ApiError::TooMany(
             "too many failed authentication attempts".into(),
             Some(wait.as_secs().max(1)),
@@ -886,7 +1262,23 @@ async fn auth_and_audit(State(st): State<AdminState>, mut req: Request, next: Ne
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
-    let Some(admin_id) = st.authenticate(auth) else {
+    let now = st.history.store().now();
+    // An expired token is answered exactly like an unknown one (401,
+    // counted as a failed login); only the server log says why.
+    let token = st.authenticate(auth).filter(|t| {
+        if t.is_expired(now) {
+            tracing::warn!(
+                admin_id = %t.id,
+                expires_at = %t.expires_at.map(datetime::format_rfc3339).unwrap_or_default(),
+                peer = ?peer,
+                "admin API: token expired; request refused as unauthorized"
+            );
+            false
+        } else {
+            true
+        }
+    });
+    let Some(token) = token else {
         match st.auth_failures.failure(peer) {
             AuthFailure::Counted => {}
             AuthFailure::LockedOut(lock) => tracing::warn!(
@@ -908,8 +1300,7 @@ async fn auth_and_audit(State(st): State<AdminState>, mut req: Request, next: Ne
                 }
             }
         }
-        let endpoint = format!("{} {}", req.method(), printable(req.uri().path()));
-        audit_rejection(&st, endpoint, peer, 401).await;
+        audit_rejection(&st, &facts, 401).await;
         return (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Bearer")],
@@ -917,10 +1308,48 @@ async fn auth_and_audit(State(st): State<AdminState>, mut req: Request, next: Ne
         )
             .into_response();
     };
-    req.extensions_mut().insert(AdminId(admin_id.clone()));
-    let endpoint = format!("{} {}", req.method(), req.uri().path());
+    let admin_id = token.id.clone();
+    let endpoint = facts.endpoint();
     let query = req.uri().query().map(str::to_string);
     let store = st.history.store();
+
+    // Authenticated from here on: refusals are audited with the admin id.
+    let route = req.extensions().get::<MatchedPath>().map(|m| m.as_str());
+    let required = rbac::required_role(req.method(), route);
+    let denied = if !token.allowed_ips.is_empty() && !ip_allowed(&token.allowed_ips, peer) {
+        Some(Denied::Address)
+    } else if !rbac::satisfies(token.role, required) {
+        Some(Denied::Role { required })
+    } else {
+        None
+    };
+    if let Some(why) = denied {
+        let detail = why.detail(&token, query.as_deref());
+        tracing::warn!(
+            target: "shield::audit",
+            admin_id = %admin_id,
+            role = token.role.as_str(),
+            endpoint = %endpoint,
+            peer = ?peer,
+            reason = %detail,
+            "admin request denied"
+        );
+        if let Err(e) = store
+            .log_admin_access(&admin_id, &endpoint, Some(&detail), Some(403))
+            .await
+        {
+            tracing::error!(error = %e, "failed to write admin access log");
+        }
+        st.emit(|| facts.record(now, Some(&token), 403, AdminAuditOutcome::Denied));
+        return (StatusCode::FORBIDDEN, Json(why.body(&token))).into_response();
+    }
+
+    req.extensions_mut().insert(AdminId(admin_id.clone()));
+    req.extensions_mut().insert(AdminPrincipal {
+        id: admin_id.clone(),
+        role: token.role,
+        expires_at: token.expires_at,
+    });
     // State-changing requests are audited before they run; if the audit
     // row cannot be written the action is refused (reads still work).
     if is_mutating(req.method(), req.uri().path()) {
@@ -937,33 +1366,101 @@ async fn auth_and_audit(State(st): State<AdminState>, mut req: Request, next: Ne
             .await
         {
             tracing::error!(error = %e, endpoint = %endpoint, "cannot write the admin audit log; refusing a state-changing request");
-            return ApiError::Unavailable(
+            let resp = ApiError::Unavailable(
                 "admin audit log unavailable; state-changing requests are refused",
             )
             .into_response();
+            st.emit(|| {
+                facts.record(
+                    st.history.store().now(),
+                    Some(&token),
+                    resp.status().as_u16(),
+                    AdminAuditOutcome::Allowed,
+                )
+            });
+            return resp;
         }
     }
     let resp = next.run(req).await;
+    let status = resp.status().as_u16();
     if let Err(e) = store
-        .log_admin_access(
-            &admin_id,
-            &endpoint,
-            query.as_deref(),
-            Some(resp.status().as_u16()),
-        )
+        .log_admin_access(&admin_id, &endpoint, query.as_deref(), Some(status))
         .await
     {
         tracing::error!(error = %e, "failed to write admin access log");
     }
+    st.emit(|| {
+        facts.record(
+            st.history.store().now(),
+            Some(&token),
+            status,
+            AdminAuditOutcome::Allowed,
+        )
+    });
     resp
 }
 
-/// Audit row for a failed / throttled authentication: at most one per
-/// interval (with the number held back), never the presented token.
-async fn audit_rejection(st: &AdminState, endpoint: String, peer: Option<IpAddr>, status: u16) {
+/// Why an authenticated request is refused (403).
+enum Denied {
+    /// The peer is outside the token's `allowed_ips`.
+    Address,
+    /// The token's role is below the route's.
+    Role { required: AdminRole },
+}
+
+impl Denied {
+    /// `admin_access_log.query` of the refused request: starts with
+    /// `denied <reason>`, then the request's own query (if any).
+    fn detail(&self, token: &AdminToken, query: Option<&str>) -> String {
+        let mut d = match self {
+            Denied::Address => format!("denied {DENIED_TOKEN_IP}"),
+            Denied::Role { required } => format!(
+                "denied {DENIED_ROLE}: required={} role={}",
+                required.as_str(),
+                token.role.as_str()
+            ),
+        };
+        if let Some(q) = query.filter(|q| !q.is_empty()) {
+            d.push_str("; query=");
+            d.push_str(q);
+        }
+        d
+    }
+
+    fn body(&self, token: &AdminToken) -> Value {
+        match self {
+            Denied::Address => json!({"error": "forbidden", "reason": DENIED_TOKEN_IP}),
+            Denied::Role { required } => json!({
+                "error": "forbidden",
+                "reason": DENIED_ROLE,
+                "required_role": required.as_str(),
+                "role": token.role.as_str(),
+            }),
+        }
+    }
+}
+
+/// `reason` of a 403 for a token used outside its `allowed_ips`.
+const DENIED_TOKEN_IP: &str = "token_ip_not_allowed";
+/// `reason` of a 403 for a role below the route's.
+const DENIED_ROLE: &str = "insufficient_role";
+
+/// Audit row (and audit-sink record) for a failed / throttled
+/// authentication: at most one per interval (with the number held back),
+/// never the presented token.
+async fn audit_rejection(st: &AdminState, facts: &RequestFacts, status: u16) {
     let Some(suppressed) = st.auth_failures.audit.admit() else {
         return;
     };
+    st.emit(|| {
+        facts.record(
+            st.history.store().now(),
+            None,
+            status,
+            AdminAuditOutcome::Unauthenticated,
+        )
+    });
+    let peer = facts.peer;
     let who = peer.map_or_else(|| "unknown".to_string(), |p| p.to_string());
     let detail = format!(
         "{} from {who}; suppressed={suppressed}",
@@ -977,11 +1474,29 @@ async fn audit_rejection(st: &AdminState, endpoint: String, peer: Option<IpAddr>
     if let Err(e) = st
         .history
         .store()
-        .log_admin_access(REJECTED_ADMIN_ID, &endpoint, Some(&detail), Some(status))
+        .log_admin_access(
+            REJECTED_ADMIN_ID,
+            &facts.endpoint_printable(),
+            Some(&detail),
+            Some(status),
+        )
         .await
     {
         tracing::error!(error = %e, "failed to write admin access log");
     }
+}
+
+// ---------------------------------------------------------------- whoami
+
+/// `GET /admin/whoami` (any role): the calling token's id, role, expiry
+/// and permissions (`"METHOD /route"`, see [`rbac::PERMISSIONS`]).
+async fn whoami(Extension(me): Extension<AdminPrincipal>) -> ApiResult {
+    Ok(Json(json!({
+        "id": me.id,
+        "role": me.role.as_str(),
+        "expires_at": me.expires_at.map(Rfc3339),
+        "permissions": rbac::permissions_of(me.role),
+    })))
 }
 
 // ---------------------------------------------------------------- events
@@ -1370,8 +1885,45 @@ fn url_policy(st: &AdminState) -> UrlPolicy {
         .unwrap_or_default()
 }
 
-async fn list_targets(State(st): State<AdminState>) -> ApiResult {
-    Ok(Json(json!({ "items": st.history.store().targets() })))
+/// `GET /admin/notify/targets`. The webhook secret is never shown (only
+/// `has_secret`). Below the admin role the URL is shown as
+/// `scheme://host[:port]/...` (`url_redacted: true`): webhook URLs often
+/// carry a credential in their path or query (Slack / Teams hooks,
+/// `?token=`), and only an admin may change targets.
+async fn list_targets(
+    State(st): State<AdminState>,
+    Extension(me): Extension<AdminPrincipal>,
+) -> ApiResult {
+    let mut items = to_value(&st.history.store().targets());
+    if me.role != AdminRole::Admin {
+        if let Some(rows) = items.as_array_mut() {
+            for row in rows {
+                if let Some(url) = row.get("url").and_then(Value::as_str) {
+                    let red = redact_url(url);
+                    row["url"] = Value::String(red);
+                    row["url_redacted"] = Value::Bool(true);
+                }
+            }
+        }
+    }
+    Ok(Json(json!({ "items": items })))
+}
+
+/// `scheme://host[:port]` of `url`, plus `/...` when anything followed
+/// (path, query, fragment); user info is dropped.
+fn redact_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return "...".into();
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let tail = if end < rest.len() && &rest[end..] != "/" {
+        "/..."
+    } else {
+        ""
+    };
+    format!("{scheme}://{host}{tail}")
 }
 
 /// Full SSRF vetting (static checks + DNS resolution) of a target URL. A
@@ -1594,6 +2146,40 @@ mod tests {
             }
         }
         panic!("{peer:?} was not locked out")
+    }
+
+    #[test]
+    fn urls_are_redacted_to_scheme_and_host() {
+        assert_eq!(
+            redact_url("https://hooks.slack.com/services/T0/B0/XYZ"),
+            "https://hooks.slack.com/..."
+        );
+        assert_eq!(
+            redact_url("https://u:p@hook.example:8443?token=s"),
+            "https://hook.example:8443/..."
+        );
+        assert_eq!(redact_url("http://10.0.0.5/"), "http://10.0.0.5");
+        assert_eq!(redact_url("http://10.0.0.5"), "http://10.0.0.5");
+        assert_eq!(redact_url("garbage"), "...");
+    }
+
+    #[test]
+    fn mapped_networks_match_ipv4_peers() {
+        let n = |s: &str| canonical_net(s.parse().unwrap()).trunc();
+        assert_eq!(
+            n("::ffff:10.0.0.0/104"),
+            "10.0.0.0/8".parse::<IpNet>().unwrap()
+        );
+        assert_eq!(
+            n("2001:db8::/32"),
+            "2001:db8::/32".parse::<IpNet>().unwrap()
+        );
+        let nets = vec![n("::ffff:192.0.2.0/120"), n("2001:db8::/32")];
+        assert!(ip_allowed(&nets, "192.0.2.7".parse().ok()));
+        assert!(ip_allowed(&nets, "::ffff:192.0.2.7".parse().ok()));
+        assert!(ip_allowed(&nets, "2001:db8::1".parse().ok()));
+        assert!(!ip_allowed(&nets, "198.51.100.1".parse().ok()));
+        assert!(!ip_allowed(&nets, None), "unknown peer: fail closed");
     }
 
     #[test]

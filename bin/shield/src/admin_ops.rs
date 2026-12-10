@@ -1428,6 +1428,23 @@ impl Admin {
                     "the admin API refused the client certificate (403): its identity is not in \
                      admin.tls.client_allowed_identities"
                 ),
+                "insufficient_role" => anyhow!(
+                    "the admin token from {} has role {:?}, but this needs role {:?} or higher \
+                     (403 insufficient_role; roles: auditor < operator < admin). Use a token with \
+                     that role, or ask an administrator to change admin.tokens",
+                    self.token_source,
+                    v["role"].as_str().unwrap_or("?"),
+                    v["required_role"].as_str().unwrap_or("?")
+                ),
+                "ip_not_allowed" => anyhow!(
+                    "the admin API refused this machine's address (403 ip_not_allowed): it is not \
+                     in admin.allowed_ips"
+                ),
+                "token_ip_not_allowed" => anyhow!(
+                    "the admin token from {} may not be used from this machine's address (403 \
+                     token_ip_not_allowed): it is not in the token's allowed_ips in admin.tokens",
+                    self.token_source
+                ),
                 r => anyhow!(
                     "the admin API refused the request (403{}{})",
                     if r.is_empty() { "" } else { " " },

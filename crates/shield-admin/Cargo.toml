@@ -14,13 +14,17 @@ shield-block.workspace = true
 shield-notify.workspace = true
 # Admin tokens and Host names swapped by a reload (`AdminAccessHandle`).
 arc-swap.workspace = true
-axum.workspace = true
+# `matched-path` (no extra dependency): the permission table is keyed by the
+# route template the request matched.
+axum = { workspace = true, features = ["matched-path"] }
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 subtle.workspace = true
 sha2.workspace = true
 hex.workspace = true
+# admin.allowed_ips / admin.tokens[].allowed_ips.
+ipnet.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

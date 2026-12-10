@@ -196,25 +196,35 @@ async fn build_registry(
             .to_vec(),
     };
 
-    // Admin tokens come from `admin.tokens` (SHA-256 hashes); the
-    // SHIELD_ADMIN_TOKEN environment variable is still accepted.
+    // Admin tokens come from `admin.tokens` (SHA-256 hashes, with role,
+    // expiry and source networks); the SHIELD_ADMIN_TOKEN environment
+    // variable is still accepted (id `env`, role admin). A bad token entry
+    // (duplicate id, the reserved id `env`, bad hash) disables the admin
+    // API, never the proxy.
     let admin = match cfg.listen.admin {
         Some(_) if !pf.is_disabled(ADMIN) => {
             match shield_admin::AdminState::new(history_sink.clone())
                 .with_blocks(auto_block.clone())
                 .with_notifier(notify.notifier().clone())
-                .with_allowed_hosts(cfg.admin.allowed_hosts.iter().cloned())
-                .with_hashed_tokens(
-                    cfg.admin
-                        .tokens
-                        .iter()
-                        .map(|t| (t.id.clone(), t.sha256.clone())),
-                ) {
+                .with_access_config(&cfg.admin)
+            {
                 Ok(mut state) => {
                     // A too short token is refused (the pre-flight warned).
                     let env_token = preflight::env_admin_token().ok().flatten();
                     if let Some(token) = &env_token {
-                        state = state.with_token("env", token.as_str());
+                        state = state.with_token(shield_admin::ENV_TOKEN_ID, token.as_str());
+                    }
+                    let now = history_sink.store().now();
+                    for t in cfg
+                        .admin
+                        .tokens
+                        .iter()
+                        .filter(|t| t.expires_at.is_some_and(|e| e <= now))
+                    {
+                        tracing::warn!(
+                            admin_id = %t.id,
+                            "admin token has already expired; it is not accepted"
+                        );
                     }
                     if cfg.admin.tokens.is_empty() && env_token.is_none() {
                         tracing::warn!(

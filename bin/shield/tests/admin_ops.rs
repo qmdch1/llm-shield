@@ -858,3 +858,161 @@ fn admin_api_over_tls_every_trust_mode() {
     );
     assert!(out.starts_with("Released"), "{out}");
 }
+
+/// `shield --hash-key` of `token`.
+fn hash_key(token: &str) -> String {
+    let mut c = cmd()
+        .arg("--hash-key")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.stdin.take().unwrap().write_all(token.as_bytes()).unwrap();
+    let o = c.wait_with_output().unwrap();
+    assert!(o.status.success());
+    stdout(&o).trim().to_string()
+}
+
+/// `admin.tokens` of `cfg`, rewritten to `default` plus `extra`.
+fn set_admin_tokens(m: &mut serde_yaml::Mapping, extra: &str) {
+    let admin = m.get_mut("admin").unwrap().as_mapping_mut().unwrap();
+    let tokens = admin.get_mut("tokens").unwrap().as_sequence_mut().unwrap();
+    tokens.truncate(1);
+    let more: Vec<serde_yaml::Value> = serde_yaml::from_str(extra).unwrap();
+    tokens.extend(more);
+}
+
+#[test]
+fn roles_and_networks_explain_403() {
+    const AUDITOR: &str = "auditor-token-for-the-cli-test-0123";
+    const LIMITED: &str = "limited-token-for-the-cli-test-0123";
+    let t = Tmp::new();
+    let (api, admin) = (free_port(), free_port());
+    let tokens = format!(
+        "- {{id: audrey, sha256: {}, role: auditor}}\n\
+         - {{id: lan-only, sha256: {}, allowed_ips: [192.0.2.0/24]}}\n",
+        hash_key(AUDITOR),
+        hash_key(LIMITED)
+    );
+    let (cfg, _, token) = config(&t, api, admin, |m| set_admin_tokens(m, &tokens));
+    let _p = Proc::start(&cfg);
+    let cfg = cfg.as_str();
+
+    // An auditor reads...
+    let o = shield_env(
+        &["blocks", "--config", cfg],
+        &[("SHIELD_ADMIN_TOKEN", AUDITOR)],
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    // ... but cannot release a block or reload: the role is explained.
+    for args in [
+        &["unblock", "203.0.113.7", "--note", "x"][..],
+        &["reload"][..],
+        &["unblock", "203.0.113.7", "--note", "x", "--json"][..],
+    ] {
+        let e = fails(cfg, args, &[("SHIELD_ADMIN_TOKEN", AUDITOR)]);
+        assert!(e.contains("403 insufficient_role"), "{e}");
+        assert!(
+            e.contains("role \"auditor\"") && e.contains("needs role \"operator\""),
+            "{e}"
+        );
+        assert!(!e.contains(AUDITOR), "{e}");
+    }
+    // A token limited to another network.
+    let e = fails(cfg, &["blocks"], &[("SHIELD_ADMIN_TOKEN", LIMITED)]);
+    assert!(e.contains("403 token_ip_not_allowed"), "{e}");
+    assert!(e.contains("allowed_ips"), "{e}");
+    // The full token still does everything.
+    let o = shield_env(
+        &["reload", "--config", cfg],
+        &[("SHIELD_ADMIN_TOKEN", &token)],
+    );
+    assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
+}
+
+#[test]
+fn reload_changes_a_role() {
+    const AUDITOR: &str = "auditor-token-for-the-reload-test-01";
+    let t = Tmp::new();
+    let (api, admin) = (free_port(), free_port());
+    let tokens = format!(
+        "- {{id: audrey, sha256: {}, role: auditor}}\n",
+        hash_key(AUDITOR)
+    );
+    let (cfg, _, token) = config(&t, api, admin, |m| set_admin_tokens(m, &tokens));
+    let _p = Proc::start(&cfg);
+    let e = fails(&cfg, &["reload"], &[("SHIELD_ADMIN_TOKEN", AUDITOR)]);
+    assert!(e.contains("insufficient_role"), "{e}");
+
+    // audrey becomes operator.
+    let mut y: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    let m = y.as_mapping_mut().unwrap();
+    let tokens = format!(
+        "- {{id: audrey, sha256: {}, role: operator}}\n",
+        hash_key(AUDITOR)
+    );
+    set_admin_tokens(m, &tokens);
+    std::fs::write(&cfg, serde_yaml::to_string(&y).unwrap()).unwrap();
+    let o = shield_env(
+        &["reload", "--config", &cfg, "--json"],
+        &[("SHIELD_ADMIN_TOKEN", AUDITOR)],
+    );
+    // Still an auditor until the reload is applied: refused.
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    let o = shield_env(
+        &["reload", "--config", &cfg, "--json"],
+        &[("SHIELD_ADMIN_TOKEN", &token)],
+    );
+    assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
+    let v: Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert!(
+        v["applied"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k.as_str().unwrap().starts_with("admin.tokens")),
+        "{v}"
+    );
+    // Now an operator.
+    let o = shield_env(
+        &["reload", "--config", &cfg],
+        &[("SHIELD_ADMIN_TOKEN", AUDITOR)],
+    );
+    assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
+}
+
+#[test]
+fn a_configured_env_token_id_disables_only_the_admin_api() {
+    let t = Tmp::new();
+    let (api, admin) = (free_port(), free_port());
+    let tokens = format!(
+        "- {{id: env, sha256: {}}}\n",
+        hash_key("x-token-0123456789abcdef")
+    );
+    let (cfg, _, _) = config(&t, api, admin, |m| set_admin_tokens(m, &tokens));
+    let mut child = cmd()
+        .args(["--config", &cfg])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The proxy serves; the admin listener is not started.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut served = false;
+    while Instant::now() < deadline {
+        if TcpStream::connect(("127.0.0.1", api)).is_ok() {
+            served = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let admin_up = TcpStream::connect(("127.0.0.1", admin)).is_ok();
+    let _ = child.kill();
+    let out = child.wait_with_output().unwrap();
+    let log = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(served, "{log}");
+    assert!(!admin_up, "{log}");
+    assert!(log.contains("reserved"), "{log}");
+}
