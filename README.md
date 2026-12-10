@@ -90,7 +90,7 @@ For a security review, an air-gapped host or a regulated environment (details: [
 sh install-offline.sh --require-signature          # from the offline bundle (or the rpm / deb): no network access
 shield init --profile enterprise --upstream http://127.0.0.1:11434 \
   --tls-cert /etc/shield/tls/cert.pem --tls-key /etc/shield/tls/key.pem
-shield doctor --compliance                         # 29 checks mapped to the Korean safety-measures standard and ISMS-P
+shield doctor --compliance                         # 30 checks mapped to the Korean safety-measures standard and ISMS-P
 ```
 
 | Need | What Shield provides |

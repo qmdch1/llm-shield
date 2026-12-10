@@ -561,7 +561,7 @@ shield doctor --compliance --config /etc/shield/shield.yaml      # --lang ko | e
 
 `--profile enterprise` refuses a non-loopback listener without TLS, writes an `admin` and an `auditor` token that expire after 365 days (files under `secrets/`, never printed), turns on request-side DLP (resident registration and card numbers blocked, the rest recorded) and response masking for the other personal-data kinds, keeps events and access records for 730 days, and sets Korean block notices (`messages: { language: ko, stream_notice: true }`).
 
-`shield doctor --compliance` judges 29 checks (`PASS`, `WARN`, `FAIL`, `MANUAL`, `N/A`) from the configuration file and the host it runs on, names the setting to change for each one that is not `PASS`, and maps them to the Korean Personal Information Safety Measures standard and ISMS-P controls. Exit code 1 when any check is `FAIL`. It does not query the running Shield and it is not a certification: LLM Shield has no CC, GS or KCMVP certificate.
+`shield doctor --compliance` judges 30 checks (`PASS`, `WARN`, `FAIL`, `MANUAL`, `N/A`) from the configuration file and the host it runs on, names the setting to change for each one that is not `PASS`, and maps them to the Korean Personal Information Safety Measures standard and ISMS-P controls. Exit code 1 when any check is `FAIL`. It does not query the running Shield and it is not a certification: LLM Shield has no CC, GS or KCMVP certificate.
 
 ### Admin roles and tokens
 

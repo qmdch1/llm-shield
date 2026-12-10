@@ -30,7 +30,7 @@ shield doctor --compliance --config /etc/shield/shield.yaml --json > compliance-
 - `SHIELD_ADMIN_TOKEN`, `SHIELD_ALLOW_CORE_DUMPS` 는 점검 명령을 실행한 셸의 환경변수를 읽습니다. 서비스의 환경과 같은지 확인하십시오.
 - 기본 설정(`shield init`)은 `LOG-02` 가 FAIL 입니다(요청 기록 보존 90일). `shield init --profile enterprise` 로 만든 설정은 FAIL 이 없도록 생성됩니다. 남는 WARN / MANUAL 항목은 SIEM 주소처럼 생성 시점에 알 수 없는 값입니다.
 
-## 3. 점검 항목 (29개)
+## 3. 점검 항목 (30개)
 
 판정 기준은 요약입니다. 정확한 판정 사유와 조치 방법은 도구 출력의 "확인 내용", "조치 방법"을 따르십시오.
 
@@ -53,6 +53,7 @@ shield doctor --compliance --config /etc/shield/shield.yaml --json > compliance-
 | ADM-03 | 관리자 개인별 계정 사용 | 만료되지 않은 서로 다른 토큰 2개 이상. 토큰 1개 또는 `SHIELD_ADMIN_TOKEN` 사용이면 WARN | `admin.tokens` | 개인정보의 안전성 확보조치 기준 제5조(접근 권한의 관리), ISMS-P 2.5.1 사용자 계정 관리, ISMS-P 2.5.2 사용자 식별 |
 | ADM-04 | 직무 분리(관리자 역할 구분) | `admin` 토큰과 별도의 `operator` 또는 `auditor` 토큰 | `admin.tokens[].role` | ISMS-P 2.2.2 직무 분리, ISMS-P 2.5.5 특수 계정 및 권한 관리 |
 | ADM-05 | 관리자 토큰 유효기간 설정 | 모든 토큰에 미래 시점의 `expires_at` | `admin.tokens[].expires_at` | ISMS-P 2.5.4 비밀번호 관리, ISMS-P 2.5.6 접근권한 검토 |
+| ADM-06 | 관리자 다중 인증(2단계 인증) | 미만료 토큰 전부에 일회용 코드(`totp_secret_file`), SSO 사용 시 `admin.jwt.require_amr` 지정. 없으면 루프백 수신은 MANUAL(서버 로그인 단계의 2단계 인증을 수동 확인), 그 밖의 주소는 WARN | `admin.tokens[].totp_secret_file`, `admin.jwt.require_amr` | 개인정보의 안전성 확보조치 기준 제6조(접근통제), ISMS-P 2.5.3 사용자 인증, ISMS-P 2.6.6 원격접근 통제 |
 
 ### 3.3 로그 및 접속기록
 

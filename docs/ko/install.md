@@ -327,13 +327,14 @@ curl --cacert /etc/shield/tls/ca.pem https://<SHIELD_HOST>:8443/healthz      # �
 shield doctor --compliance --lang ko
 ```
 
-29개 항목을 `PASS`, `WARN`, `FAIL`, `MANUAL`, `N/A` 로 판정합니다. `FAIL` 이 하나라도 있으면 종료 코드가 1 입니다. 설정 파일과 이 서버만 확인하며 실행 중인 Shield 는 조회하지 않습니다. 인증이 아닙니다.
+30개 항목을 `PASS`, `WARN`, `FAIL`, `MANUAL`, `N/A` 로 판정합니다. `FAIL` 이 하나라도 있으면 종료 코드가 1 입니다. 설정 파일과 이 서버만 확인하며 실행 중인 Shield 는 조회하지 않습니다. 인증이 아닙니다.
 
 위 절차를 그대로 따른 직후에는 다음이 남을 수 있습니다.
 
 | 항목 | 판정 | 처리 |
 |---|---|---|
 | AUTH-02 | WARN | API 키에 `expires_at` 설정 |
+| ADM-06 | MANUAL | 서버 로그인(SSH)에 2단계 인증이 적용되어 있는지 확인하거나, 관리자 토큰에 일회용 코드를 적용([admin-security.md](admin-security.md)) |
 | LOG-04, LOG-05, LOG-07 | WARN | SIEM 연동([siem.md](siem.md)) |
 | NET-02 | WARN | Egress Guard 구성 |
 | LOG-06 | MANUAL | `timedatectl`, `chronyc tracking` 으로 시각 동기화 확인 |

@@ -14,7 +14,7 @@ Changes that operators and integrators need to know about, newest first. Upgrade
 - **Request-side DLP** (`inbound.dlp`, off by default): personal data, credentials and operator keywords in prompts, tool results and attached documents are blocked (403 `sensitive_data_blocked`, the kinds found are named), masked before forwarding, or recorded. Never a block-list strike.
 - **Client texts** (`messages`): block notices in English or Korean, replaceable, with a contact line. `messages.stream_notice` lets a blocked stream end with the notice text.
 - **SIEM forwarding** (`siem`): security events, the admin audit trail (`admin.audit`) and access records (`request.log`) as syslog (RFC 5424 / 3164) with a CEF or JSON payload over UDP, TCP or TLS; per-target filters, bounded queues, state in `/admin/status` and Prometheus.
-- **Compliance self-check**: `shield doctor --compliance` (29 checks, English and Korean, JSON output, exit code 1 on a `FAIL`) and `shield init --profile enterprise`.
+- **Compliance self-check**: `shield doctor --compliance` (30 checks, English and Korean, JSON output, exit code 1 on a `FAIL`) and `shield init --profile enterprise`.
 - **Packaging**: rpm and deb packages, an offline bundle with an installer for air-gapped hosts, `THIRD-PARTY-LICENSES.md`.
 - **Inspection result cache** (`inbound.inspect_cache_mb`, default 64): text a client re-sends is not inspected again; results are unchanged.
 - **Hardening**: core dumps are disabled at start; `tls.hsts_max_age_s` adds HSTS.

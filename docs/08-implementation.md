@@ -136,7 +136,7 @@ What changed in the code for the enterprise release (operator view: [INSTALL.md]
 | SIEM | `crates/shield-siem` | `start()` returns a handle with an `EventSink`, an `AdminAuditSink` and a `RequestRecorder`; one bounded queue and one sender task per target; publishing never does I/O. An optional component (`preflight::SIEM`) |
 | Status | `shield-admin` `with_status_source`, `COMPONENTS_KEY` | Sources add keys to `/admin/status`; a non-empty `components` makes `ok` false and `shield_degraded` 1 |
 | Inspection speed | `shield-detect` normalizer, `shield-core/src/inspect_cache.rs`, `pipeline.rs` | Normalizer hot paths rewritten with identical output (a frozen reference implementation and differential tests guard it); `InspectCache` keeps per-identity results of inspected segments, never of the joined-text jobs; hits are not charged to the detect budget |
-| Compliance | `bin/shield/src/compliance.rs`, `init.rs`, `hardening.rs` | 29 checks with English and Korean texts; `--profile enterprise`; core dumps disabled at start (`SHIELD_ALLOW_CORE_DUMPS=1` to keep them) |
+| Compliance | `bin/shield/src/compliance.rs`, `init.rs`, `hardening.rs` | 30 checks with English and Korean texts; `--profile enterprise`; core dumps disabled at start (`SHIELD_ALLOW_CORE_DUMPS=1` to keep them) |
 | Packaging | `deploy/packaging`, `deploy/offline`, `scripts/` | nfpm rpm / deb, offline bundle and installer, `THIRD-PARTY-LICENSES.md` generator with a CI check |
 
 ## Tests
