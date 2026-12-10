@@ -858,6 +858,14 @@ pub struct InboundConfig {
     /// stays bounded). `0` = a fixed `detect_budget_bytes`.
     #[serde(default = "d_detect_budget_scale")]
     pub detect_budget_scale: usize,
+    /// Memory, in MiB, for remembering the inspection result of message
+    /// text that was already inspected (chat clients and agents re-send
+    /// the whole conversation on every turn; only the new part then costs
+    /// detection time). Results are kept per client identity and dropped
+    /// on a configuration reload. `0` = off: everything is inspected again
+    /// on every request.
+    #[serde(default = "d_inspect_cache_mb")]
+    pub inspect_cache_mb: u64,
     /// Detector sections keyed by detector name. `enabled`/`weight` are
     /// common; everything else is detector-specific (see [`DetectorConfig::settings`]).
     #[serde(default)]
@@ -895,6 +903,10 @@ impl Default for InboundConfig {
     fn default() -> Self {
         serde_yaml::from_str("{}").expect("defaults")
     }
+}
+
+fn d_inspect_cache_mb() -> u64 {
+    64
 }
 
 fn d_max_buffered_request_mb() -> u64 {

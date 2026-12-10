@@ -23,6 +23,7 @@ tls:                             # Omitted or enabled: false means plain HTTP (f
   # client_auth: required        # required | optional (clients without a certificate are still allowed via API key)
   # client_allowed_identities: ["billing-app.svc.corp"]   # exact SAN/CN match. If empty, any cert issued by the CA is accepted
   # client_identity_as_user: false                         # use the certificate identity as the end-user id
+  hsts_max_age_s: 0              # > 0: `Strict-Transport-Security: max-age=<n>` on API responses while TLS is on (e.g. 31536000). HSTS binds the whole host name, not this port: enable it only when that name serves HTTPS exclusively
 
 upstream:
   url: "http://127.0.0.1:8000"
@@ -143,6 +144,15 @@ inbound:
     max_stored_responses: 50000  # response-id bindings kept
     stored_ttl_h: 720            # hours a binding is kept (0 = until evicted)
     persist: true                # keep bindings and the bounded conversation history across restarts (responses-state.json next to the history DB; history text encrypted with a key derived from history.raw_encryption_key_file, else responses-state.key created next to it by the first save, which data-directory backups include; the whole file carries a MAC, and a file that fails it is kept aside as responses-state.json.rejected.<time> and not loaded). false = no conversation text on disk
+  inspect_cache_mb: 64           # remembers the inspection result of message text already inspected (clients re-send the whole conversation every turn; only new text then costs detection time). Kept per client identity, dropped on reload; 0 = off
+  dlp:                           # request-side DLP: personal data, credentials and keywords in prompts, tool results and attached documents, before they reach the model. Not attack detection: never a block-list strike, and a blocked request names the kind that was found (403 sensitive_data_blocked)
+    enabled: false               # off by default: it changes what users may send
+    pii: { rrn: block, card: block }   # per kind: block | redact (forward with the value masked) | alert. Kinds: rrn, phone, card, account, brn, passport, driver_license, email. Kinds not listed are not checked
+    pii_mask: partial            # partial | full (mask every digit)
+    secrets: alert               # provider-format credentials and literal passwords in the request: alert | block | redact | null (off)
+    keywords: []                 # operator keyword lists, e.g. [{ id: classification, terms: ["대외비", "Confidential"], action: block }] (case-insensitive; action: alert | block | redact)
+    scope: new                   # new (only what is new in this request is judged for block / alert) | all (the whole conversation every time). redact always rewrites the whole forwarded request
+    roles: [user, tool]          # message roles checked: user, tool, system, assistant
   detect_budget_bytes: 33554432  # D114: floor of the text bytes (all normalization variants) the detectors may scan per request; past the budget: 413 inspection_budget_exceeded
   detect_budget_scale: 8         # the allowance is at least this many times the request text (0 = fixed detect_budget_bytes)
   params:
@@ -241,7 +251,13 @@ response_dlp:
 # 10 failed logins within 60 s lock a client (IPv4 address, IPv6 /64; all of 127.0.0.0/8 is one) out for 60 s, doubling up
 # to 15 minutes, also for a correct token: anyone sharing the address or /64 can therefore lock the operator out.
 admin:
-  tokens: []                     # [{ id, sha256 }] bearer tokens (`shield --hash-key`)
+  tokens: []                     # [{ id, sha256, role, expires_at, allowed_ips }] bearer tokens (`shield --hash-key`). One token per administrator (the id is written to the audit trail)
+  #   - id: kim.ops
+  #     sha256: "..."
+  #     role: operator           # admin (default: everything) | operator (read + block / unblock / reload / retry / test) | auditor (read-only)
+  #     expires_at: "2027-06-30T00:00:00Z"   # the token stops working then (default: never)
+  #     allowed_ips: ["10.0.9.0/24"]         # networks this token may be used from, on top of admin.allowed_ips
+  allowed_ips: []                # networks (CIDR) admin requests may come from, by TCP peer; empty = any address that can reach the listener
   allow_non_loopback: false      # D83: a non-loopback listen.admin is not started unless true (ERROR + system.degraded; the proxy keeps running). Use with admin.tls
   # tls:                         # D83: same fields as the top-level tls section; client_ca + client_auth: required = mTLS
   #   enabled: true
@@ -253,6 +269,34 @@ admin:
   allowed_hosts: []              # D106: extra Host names (exact or *.suffix) the admin API accepts
   max_connections: 64            # D83: admin connections in total; over a cap the connection is closed before the TLS handshake
   max_connections_per_ip: 16     # D83: per client IP (IPv6 counted per /64)
+
+# Syslog forwarding to a SIEM / log collector: every security event and (admin_audit) one message per admin API
+# request. Messages are queued per target and sent in the background; the request path never waits for a collector.
+# siem:
+#   targets:
+#     - name: soc
+#       address: "siem.corp.local:6514"   # host:port
+#       transport: tls                    # udp | tcp (default) | tls (RFC 5425)
+#       format: cef                       # cef (ArcSight CEF, default) | json
+#       header: rfc5424                   # rfc5424 (default) | rfc3164 (legacy collectors)
+#       # framing: octet_counting         # tcp / tls: newline (tcp default) | octet_counting (tls default)
+#       facility: local0                  # user, daemon, auth, authpriv, audit, alert, local0..local7
+#       min_severity: low                 # info | low | medium | high | critical (default: everything)
+#       types: []                         # event type patterns, e.g. ["inbound.*", "admin.audit"]; empty = all
+#       tls: { ca: /etc/shield/tls/siem-ca.pem }   # + server_name, client_cert, client_key. Default CA: the OS trust store
+#       max_message_bytes: 8192           # longer messages are cut (UDP: at most 1400)
+#   queue_size: 10000                     # messages kept per target while its collector is unreachable; then the oldest is dropped and counted
+#   hostname: null                        # syslog HOSTNAME (default: notify.node, else the machine's host name)
+#   app_name: shield
+#   admin_audit: true                     # also send the admin audit trail (type admin.audit)
+
+# Texts shown to API clients when Shield refuses or replaces something. Error codes are never translated.
+# messages:
+#   language: ko                          # en (default) | ko: language of the built-in texts
+#   blocked: null                         # replaces the text of a blocked request (must not say why it was blocked)
+#   response_blocked: null                # replaces the text shown instead of a blocked response
+#   sensitive_data_blocked: null          # replaces the first sentence of a request refused by inbound.dlp (the kinds found are appended)
+#   contact: "문의: 정보보호팀 (내선 1234)"   # appended to every block notice
 
 # Egress Guard (docs/09-egress-guard.md). Set HTTP_PROXY/HTTPS_PROXY to listen.egress and
 # block all other outbound connections with deploy/egress/nftables.nft (D76).

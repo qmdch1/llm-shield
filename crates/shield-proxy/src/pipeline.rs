@@ -510,7 +510,7 @@ fn prepare_raw(base: &InspectCtx, segments: &[Segment]) -> Prepared {
 /// task, independent of where the job runs, and inside the job by the
 /// detection budget the job installs (see the module docs), so a job the
 /// caller abandoned frees its thread soon after the deadline.
-mod offload {
+pub(crate) mod offload {
     use std::future::Future;
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -582,7 +582,7 @@ mod offload {
 
     /// Runs `f` off the async runtime. The future resolves to `Err(())` if
     /// `f` panicked (the panic is contained, like a `JoinError`).
-    pub(super) fn run<F, R>(f: F) -> impl Future<Output = Result<R, ()>>
+    pub(crate) fn run<F, R>(f: F) -> impl Future<Output = Result<R, ()>>
     where
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
@@ -876,7 +876,7 @@ fn finding_segments(
 /// segments after the last assistant message (all of them when there is
 /// none). System, developer, assistant, tool-definition, response-format
 /// and request-parameter text is never fresh.
-fn fresh_segments(segments: &[Segment]) -> Vec<usize> {
+pub(crate) fn fresh_segments(segments: &[Segment]) -> Vec<usize> {
     let last_assistant = segments
         .iter()
         .filter(|s| s.role.as_deref() == Some("assistant"))

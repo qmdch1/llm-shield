@@ -10,6 +10,7 @@ use crate::inspect::ResponseInspectorFactory;
 use crate::moderate::ResponseModerator;
 use crate::normalize::{IdentityNormalizer, Normalizer};
 use crate::policy::{PolicyEngine, ThresholdPolicy};
+use crate::prompt::PromptInspector;
 use crate::sink::EventSink;
 
 /// All extension points in one place. Built in `bin/shield` (or tests) and
@@ -35,6 +36,9 @@ pub struct Registry {
     pub blocklist: Arc<dyn BlockList>,
     /// Shared with the egress guard.
     pub active_requests: ActiveRequestTable,
+    /// Request-side data inspectors (`inbound.dlp`): personal data,
+    /// credentials and keywords in prompts. Empty = no request-side DLP.
+    pub prompt_inspectors: Vec<Arc<dyn PromptInspector>>,
 }
 
 impl Default for Registry {
@@ -48,6 +52,7 @@ impl Default for Registry {
             sinks: Vec::new(),
             blocklist: Arc::new(NoopBlockList),
             active_requests: ActiveRequestTable::new(),
+            prompt_inspectors: Vec::new(),
         }
     }
 }
@@ -98,6 +103,12 @@ impl Registry {
 
     pub fn with_active_requests(mut self, t: ActiveRequestTable) -> Self {
         self.active_requests = t;
+        self
+    }
+
+    /// Request-side data inspectors run in registration order.
+    pub fn with_prompt_inspector(mut self, p: Arc<dyn PromptInspector>) -> Self {
+        self.prompt_inspectors.push(p);
         self
     }
 

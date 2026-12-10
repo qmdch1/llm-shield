@@ -18,6 +18,7 @@ pub mod inspect;
 pub mod moderate;
 pub mod normalize;
 pub mod policy;
+pub mod prompt;
 pub mod registry;
 pub mod sink;
 pub mod types;
@@ -31,6 +32,7 @@ pub use inspect::{InspectOutcome, InspectorChain, ResponseInspector, ResponseIns
 pub use moderate::ResponseModerator;
 pub use normalize::{IdentityNormalizer, NormalizedText, Normalizer};
 pub use policy::{PolicyEngine, ThresholdPolicy, Thresholds};
+pub use prompt::{PromptAction, PromptInspector, PromptMatch};
 pub use registry::Registry;
 pub use sink::{EventSink, MemorySink, TracingSink};
 pub use types::{
