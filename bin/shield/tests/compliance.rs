@@ -144,6 +144,10 @@ fn open_items(statuses: &BTreeMap<String, String>) -> Vec<(&str, &str)> {
 /// to the operator (SYS-01 depends on who runs the tests).
 fn enterprise_open_items(cfg: &str) -> Vec<(&'static str, &'static str)> {
     let mut v = vec![
+        // The admin API is on loopback and the generated tokens have no
+        // one-time code: the second factor of the host login is checked
+        // by hand.
+        ("ADM-06", "MANUAL"),
         // A client key without an expiry (as in the default profile).
         ("AUTH-02", "WARN"),
         // No SIEM / webhook address to know.
@@ -282,7 +286,7 @@ fn enterprise_profile_end_to_end() {
     );
 
     let (code, statuses) = compliance(&t.cfg(), &[]);
-    assert_eq!(statuses.len(), 29);
+    assert_eq!(statuses.len(), 30);
     assert_eq!(open_items(&statuses), enterprise_open_items(&t.cfg()));
     assert_eq!(code, 0, "no FAIL");
 

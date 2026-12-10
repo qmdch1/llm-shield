@@ -414,6 +414,16 @@ const CHECKS: &[Def] = &[
         run: adm_05,
     },
     Def {
+        id: "ADM-06",
+        area: Area::Access,
+        title: (
+            "Administrators use a second factor",
+            "관리자 다중 인증(2단계 인증)",
+        ),
+        references: &[SM_ACCESS_CONTROL, ISMS_2_5_3, ISMS_2_6_6],
+        run: adm_06,
+    },
+    Def {
         id: "LOG-01",
         area: Area::Logging,
         title: (
@@ -1084,6 +1094,78 @@ fn adm_04(cfg: &Config, f: &Facts, l: Lang) -> Outcome {
             "Add a reviewer account: admin.tokens: [..., {{ id: lee.audit, sha256: \"...\", role: auditor }}].",
             "검토자 계정을 추가하십시오: admin.tokens: [..., {{ id: lee.audit, sha256: \"...\", role: auditor }}]."
         ),
+    )
+}
+
+/// A second factor for every administrator: a one-time code per token
+/// (`totp_secret_file`), or single sign-on that insists on the identity
+/// provider's second factor (`admin.jwt.require_amr`). On a loopback
+/// listener the host login is the way in, so its second factor has to be
+/// checked by hand.
+fn adm_06(cfg: &Config, f: &Facts, l: Lang) -> Outcome {
+    let Some(a) = cfg.listen.admin else {
+        return no_admin(l);
+    };
+    let active = active_tokens(cfg, f);
+    let without = ids(active
+        .iter()
+        .filter(|t| t.totp_secret_file.is_none())
+        .map(|t| t.id.as_str()));
+    let tokens_ok = without == "-" && !f.env_admin_token;
+    let sso = cfg.admin.jwt.as_ref();
+    let sso_ok = sso.is_none_or(|j| !j.require_amr.is_empty());
+    let env = if f.env_admin_token {
+        l.pick(
+            "SHIELD_ADMIN_TOKEN is set and has no second factor. ",
+            "SHIELD_ADMIN_TOKEN 이 설정되어 있으며 2단계 인증이 없습니다. ",
+        )
+    } else {
+        ""
+    };
+    let fix = tr!(
+        l,
+        "Give every token a one-time code: `shield totp new --id <token id> --out /etc/shield/secrets/<id>.totp`, then admin.tokens[].totp_secret_file: that file. With single sign-on set admin.jwt.require_amr: [mfa, otp]. Do not set SHIELD_ADMIN_TOKEN.",
+        "모든 토큰에 일회용 코드를 적용하십시오: `shield totp new --id <토큰 ID> --out /etc/shield/secrets/<ID>.totp` 실행 후 admin.tokens[].totp_secret_file 에 그 파일을 지정합니다. SSO 를 쓰면 admin.jwt.require_amr: [mfa, otp] 를 설정하십시오. SHIELD_ADMIN_TOKEN 은 사용하지 마십시오."
+    );
+    if tokens_ok && sso_ok && (!active.is_empty() || sso.is_some()) {
+        return Outcome::pass(match sso {
+            Some(_) => tr!(
+                l,
+                "Every unexpired admin token has a one-time code (totp_secret_file) and single sign-on requires the identity provider's second factor (admin.jwt.require_amr).",
+                "미만료 관리자 토큰 전부에 일회용 코드(totp_secret_file)가 적용되어 있고, SSO 는 인증 서버의 2단계 인증을 요구합니다(admin.jwt.require_amr)."
+            ),
+            None => tr!(
+                l,
+                "Every unexpired admin token has a one-time code (totp_secret_file).",
+                "미만료 관리자 토큰 전부에 일회용 코드(totp_secret_file)가 적용되어 있습니다."
+            ),
+        });
+    }
+    let sso_note = if sso_ok {
+        ""
+    } else {
+        l.pick(
+            " admin.jwt is set without require_amr, so Shield does not insist on the identity provider's second factor.",
+            " admin.jwt 에 require_amr 이 없어 인증 서버의 2단계 인증 여부를 확인하지 않습니다.",
+        )
+    };
+    if loopback(a) {
+        return Outcome::manual(
+            tr!(
+                l,
+                "{env}listen.admin {a} is reachable from this host only, and these admin tokens have no one-time code: {without}.{sso_note} The second factor is then the login to this host: confirm that SSH (or the access gateway) requires one.",
+                "{env}listen.admin({a})은 이 호스트에서만 접속할 수 있으며, 다음 관리자 토큰에는 일회용 코드가 없습니다: {without}.{sso_note} 이 경우 2단계 인증은 서버 로그인 단계에서 이루어져야 하므로, SSH(또는 접근제어 게이트웨이)에 2단계 인증이 적용되어 있는지 확인하십시오."
+            ),
+            fix,
+        );
+    }
+    Outcome::warn(
+        tr!(
+            l,
+            "{env}listen.admin {a} is reachable from other hosts and these admin tokens have no second factor: {without}.{sso_note}",
+            "{env}listen.admin({a})은 다른 호스트에서 접속할 수 있는데, 다음 관리자 토큰에는 2단계 인증이 없습니다: {without}.{sso_note}"
+        ),
+        fix,
     )
 }
 
@@ -2343,6 +2425,88 @@ mod tests {
         );
     }
 
+    /// ADM-06: a second factor for every administrator. On loopback the
+    /// host login carries it (MANUAL); from other hosts its absence is a
+    /// WARN; one-time codes on every token, or single sign-on with
+    /// `require_amr`, pass.
+    #[test]
+    fn admin_second_factor_check() {
+        let f = facts();
+        let exp = format!(", expires_at: '{LATER}'");
+        let totp = format!(", totp_secret_file: /etc/shield/secrets/x.totp{exp}");
+        // Loopback, no codes: check the host login by hand.
+        let plain = tokens(&format!(
+            "{}, {}",
+            token("kim", HASH_A, &exp),
+            token("lee", HASH_B, &format!(", role: auditor{exp}"))
+        ));
+        let x = expect("ADM-06", &plain, &f, Status::Manual);
+        assert!(
+            x.detail.contains("kim") && x.detail.contains("lee"),
+            "{}",
+            x.detail
+        );
+        // Every token has a code.
+        let coded = tokens(&format!(
+            "{}, {}",
+            token("kim", HASH_A, &totp),
+            token("lee", HASH_B, &format!(", role: auditor{totp}"))
+        ));
+        expect("ADM-06", &coded, &f, Status::Pass);
+        // One token without a code is named.
+        let mixed = tokens(&format!(
+            "{}, {}",
+            token("kim", HASH_A, &totp),
+            token("lee", HASH_B, &format!(", role: auditor{exp}"))
+        ));
+        let x = expect("ADM-06", &mixed, &f, Status::Manual);
+        assert!(
+            x.detail.contains("lee") && !x.detail.contains("kim"),
+            "{}",
+            x.detail
+        );
+        // The environment token has no second factor.
+        let env = Facts {
+            env_admin_token: true,
+            ..facts()
+        };
+        let x = expect("ADM-06", &coded, &env, Status::Manual);
+        assert!(x.detail.contains("SHIELD_ADMIN_TOKEN"), "{}", x.detail);
+        // Reachable from other hosts: a warning without codes, fine with.
+        let lan_tokens = |list: &str| {
+            cfg(&format!(
+                "listen: {{ admin: '10.0.0.5:9000' }}
+admin: {{ allow_non_loopback: true, tokens: [{list}] }}
+"
+            ))
+        };
+        expect(
+            "ADM-06",
+            &lan_tokens(&token("kim", HASH_A, &exp)),
+            &f,
+            Status::Warn,
+        );
+        expect(
+            "ADM-06",
+            &lan_tokens(&token("kim", HASH_A, &totp)),
+            &f,
+            Status::Pass,
+        );
+        // Single sign-on: only with require_amr does Shield insist on the
+        // identity provider's second factor.
+        let sso = |amr: &str| {
+            cfg(&format!(
+                "listen: {{ admin: '10.0.0.5:9000' }}
+admin:\n  allow_non_loopback: true\n  jwt: {{ issuer: i, audience: [a], jwks_url: 'https://sso.corp.local/jwks', roles: {{ admin: [shield-admin] }}{amr} }}\n"
+            ).replace("\\n", "\n"))
+        };
+        expect("ADM-06", &sso(", require_amr: [mfa]"), &f, Status::Pass);
+        let x = expect("ADM-06", &sso(""), &f, Status::Warn);
+        assert!(x.detail.contains("require_amr"), "{}", x.detail);
+        // No admin listener: not applicable.
+        expect("ADM-06", &cfg(""), &f, Status::NotApplicable);
+    }
+
     #[test]
     fn admin_account_checks() {
         let f = facts();
@@ -2715,9 +2879,9 @@ mod tests {
         let ko = evaluate(&c, &facts(), Lang::Ko);
         let want = [
             "TLS-01", "TLS-02", "AUTH-01", "AUTH-02", "AUTH-03", "ADM-01", "ADM-02", "ADM-03",
-            "ADM-04", "ADM-05", "LOG-01", "LOG-02", "LOG-03", "LOG-04", "LOG-05", "LOG-06",
-            "LOG-07", "DATA-01", "DATA-02", "DATA-03", "DATA-04", "POL-01", "POL-02", "POL-03",
-            "NET-01", "NET-02", "SYS-01", "SYS-02", "SYS-03",
+            "ADM-04", "ADM-05", "ADM-06", "LOG-01", "LOG-02", "LOG-03", "LOG-04", "LOG-05",
+            "LOG-06", "LOG-07", "DATA-01", "DATA-02", "DATA-03", "DATA-04", "POL-01", "POL-02",
+            "POL-03", "NET-01", "NET-02", "SYS-01", "SYS-02", "SYS-03",
         ];
         assert_eq!(en.iter().map(|f| f.id).collect::<Vec<_>>(), want);
         let hangul = |s: &str| s.chars().any(|c| ('가'..='힣').contains(&c));
@@ -2811,7 +2975,7 @@ mod tests {
         assert_eq!(v["generated_at"], "2026-12-10T01:02:03Z");
         assert_eq!(v["lang"], "ko");
         let checks = v["checks"].as_array().unwrap();
-        assert_eq!(checks.len(), 29);
+        assert_eq!(checks.len(), 30);
         for c in checks {
             let keys: Vec<&str> = c.as_object().unwrap().keys().map(String::as_str).collect();
             assert_eq!(
@@ -2832,7 +2996,7 @@ mod tests {
             .iter()
             .map(|k| s[k].as_u64().unwrap())
             .sum();
-        assert_eq!(total, 29);
+        assert_eq!(total, 30);
         // LOG-02 and TLS-01 fail on this configuration.
         assert_eq!(s["fail"], 2);
         assert_eq!(r.exit_code(), 1);
@@ -2880,7 +3044,7 @@ mod tests {
         );
         assert!(text.contains("    Fix: Set history: { retention: { request_log_days: 730 } }"));
         assert!(
-            text.trim_end().ends_with("FAIL 2, MANUAL 2, N/A 4"),
+            text.trim_end().ends_with("FAIL 2, MANUAL 2, N/A 5"),
             "{text}"
         );
         assert!(text.find("ISMS-P 2.2.2") < text.find("ISMS-P 2.10.1"));
