@@ -451,6 +451,13 @@ impl AppState {
             .with_state(self.clone())
     }
 
+    /// Access records of cheaply refused requests (wrong key, rate limit,
+    /// unknown path, blocked client) that were not written because their
+    /// client address had used up its allowance, since start.
+    pub fn access_records_suppressed(&self) -> u64 {
+        self.inner.access.suppressed()
+    }
+
     pub fn config(&self) -> &Config {
         &self.inner.config
     }

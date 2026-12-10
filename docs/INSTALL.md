@@ -172,6 +172,7 @@ Use an IP address as the target, or add the host name to `admin.allowed_hosts`. 
 | History | `shield_history_events`, `shield_history_request_log_rows`, `shield_history_queue_depth`, `shield_history_enqueued_total`, `shield_history_dropped_total`, `shield_history_write_failures_total`, `shield_history_request_log_dropped_total`, `shield_history_block_queue_depth`, `shield_history_block_dropped_total`, `shield_history_low_disk_dropped_total`, `shield_history_mode{mode}` |
 | Status | `shield_degraded` (1 while the history layer is degraded or an optional component is not running: see `components` in `/admin/status`), `shield_active_blocks` |
 | SIEM | `shield_siem_target_connected{target}`, `shield_siem_target_queued{target}`, `shield_siem_target_sent_total{target}`, `shield_siem_target_dropped_total{target}`, `shield_siem_target_failed_total{target}` |
+| Access records | `shield_access_records_suppressed_total` (records of cheap refusals beyond the per-client allowance) |
 | Inspection cache | `shield_inspect_cache_hits_total`, `shield_inspect_cache_misses_total`, `shield_inspect_cache_evictions_total`, `shield_inspect_cache_bytes`, `shield_inspect_cache_capacity_bytes` |
 | Notifications | `shield_notify_deliveries{status}`, `shield_notify_targets`, `shield_notify_target_consecutive_failures{target_id}`, `shield_notify_target_circuit_open_until_timestamp_seconds{target_id}`, `shield_notify_backlog_dropped_total`, `shield_notify_given_up_total`, `shield_notify_rate_limited_total`, `shield_notify_bookkeeping_failures_total`, `shield_notify_backoff_remaining_seconds` |
 | Reload | `shield_config_reloads_total{result="applied"\|"rejected"}`, `shield_config_last_reload_successful`, `shield_config_last_reload_success_timestamp_seconds` |
@@ -617,6 +618,8 @@ shield requests --user alice --verdict block --since 7d
 ```
 
 `GET /admin/requests` (auditor) is the API. Kept for `history.retention.request_log_days` (default 90; 365 or more for the Korean access-record rules). About 185 bytes per record including indexes.
+
+A request refused before it names a model (wrong key, rate limit, unknown path, blocked client, malformed body) costs its sender nothing, so a flood of them must not fill the request log: the first 60 such records per client address (IPv6: per /64) per minute are written and the rest is counted (`shield_access_records_suppressed_total`, `access_records.suppressed_refused_total` in `/admin/status`). Served requests, and refusals of requests that were parsed and inspected (attack blocks, request-side DLP), are always recorded.
 
 With `history.store_raw: true` and `history.raw_encryption_key_file`, the body of a request that a detector blocked or alerted on (up to 1 MiB) is stored encrypted (AES-256-GCM) and can be read back by the `admin` role only: `GET /admin/events/{id}/raw`. Requests refused by the request-side DLP are not stored.
 

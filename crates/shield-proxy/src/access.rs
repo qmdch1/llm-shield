@@ -21,12 +21,22 @@
 //! The verdict of a refused request comes from its error code (a security
 //! decision is `block`, everything else `error`), not from events: events
 //! of floods are aggregated, so not every refused request has one.
+//!
+//! Records of floods are bounded too ([`RefusalGate`]): a request that is
+//! refused before it names a model (wrong key, rate limit, unknown path,
+//! blocked client, malformed body) costs its sender nothing, so only the
+//! first [`REFUSED_RECORDS_PER_WINDOW`] such records per client address
+//! and window are written and the rest is counted. Requests that are
+//! served, and refusals of requests that were parsed and inspected, are
+//! always recorded.
 
-use std::net::IpAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv6Addr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use axum::body::{Body, Bytes};
@@ -54,6 +64,99 @@ const CLIENT_CLOSED_CODE: &str = "client_closed_request";
 
 /// Longest path / method / model kept in a record, in characters.
 const MAX_FIELD_CHARS: usize = 512;
+
+/// Records of requests refused before they named a model: at most this
+/// many per client address per [`REFUSED_WINDOW`].
+pub(crate) const REFUSED_RECORDS_PER_WINDOW: u32 = 60;
+const REFUSED_WINDOW: Duration = Duration::from_secs(60);
+/// Client addresses tracked at once; refusals of further addresses are
+/// not recorded until entries expire.
+const REFUSED_MAX_CLIENTS: usize = 16_384;
+/// Shortest time between two sweeps of a full table.
+const REFUSED_SWEEP_EVERY: Duration = Duration::from_secs(1);
+
+/// The address a client is counted under: an IPv4 address, or the /64 of
+/// an IPv6 address (one host or site can use all of it).
+fn client_key(addr: IpAddr) -> IpAddr {
+    match addr.to_canonical() {
+        IpAddr::V6(v6) => {
+            let mut s = v6.segments();
+            s[4..].fill(0);
+            IpAddr::V6(Ipv6Addr::from(s))
+        }
+        v4 => v4,
+    }
+}
+
+#[derive(Debug)]
+struct RefusalClients {
+    /// Window start and records admitted in it, per client.
+    map: HashMap<IpAddr, (Instant, u32)>,
+    last_sweep: Option<Instant>,
+}
+
+/// Bounds the records of cheaply refused requests per client address
+/// (see the module docs).
+#[derive(Debug)]
+struct RefusalGate {
+    clients: Mutex<RefusalClients>,
+    suppressed: AtomicU64,
+}
+
+impl Default for RefusalGate {
+    fn default() -> Self {
+        Self {
+            clients: Mutex::new(RefusalClients {
+                map: HashMap::new(),
+                last_sweep: None,
+            }),
+            suppressed: AtomicU64::new(0),
+        }
+    }
+}
+
+impl RefusalGate {
+    /// Whether the record of a refusal from `addr` is written now.
+    fn admit(&self, addr: IpAddr, now: Instant) -> bool {
+        let admitted = self.admit_inner(client_key(addr), now);
+        if !admitted {
+            self.suppressed.fetch_add(1, Ordering::Relaxed);
+        }
+        admitted
+    }
+
+    fn admit_inner(&self, key: IpAddr, now: Instant) -> bool {
+        let mut c = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((start, n)) = c.map.get_mut(&key) {
+            if now.duration_since(*start) >= REFUSED_WINDOW {
+                (*start, *n) = (now, 1);
+                return true;
+            }
+            if *n < REFUSED_RECORDS_PER_WINDOW {
+                *n += 1;
+                return true;
+            }
+            return false;
+        }
+        if c.map.len() >= REFUSED_MAX_CLIENTS {
+            // Make room from expired windows, but never scan the table
+            // for every request of a flood from many addresses.
+            let due = c
+                .last_sweep
+                .is_none_or(|t| now.duration_since(t) >= REFUSED_SWEEP_EVERY);
+            if due {
+                c.last_sweep = Some(now);
+                c.map
+                    .retain(|_, (start, _)| now.duration_since(*start) < REFUSED_WINDOW);
+            }
+            if c.map.len() >= REFUSED_MAX_CLIENTS {
+                return false;
+            }
+        }
+        c.map.insert(key, (now, 1));
+        true
+    }
+}
 
 fn clip(s: &str) -> String {
     s.chars().take(MAX_FIELD_CHARS).collect()
@@ -183,6 +286,7 @@ impl Trace {
 #[derive(Debug, Default)]
 pub(crate) struct AccessTable {
     live: DashMap<Uuid, Arc<Trace>>,
+    refusals: RefusalGate,
 }
 
 impl AccessTable {
@@ -224,6 +328,13 @@ impl AccessTable {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.live.len()
+    }
+
+    /// Records of cheaply refused requests that were not written because
+    /// their client address had used up its allowance (see the module
+    /// docs), since start.
+    pub(crate) fn suppressed(&self) -> u64 {
+        self.refusals.suppressed.load(Ordering::Relaxed)
     }
 
     /// Writes the record of `trace` (once) and forgets the request.
@@ -269,6 +380,14 @@ impl AccessTable {
                 latency_ms: u64::try_from(trace.started.elapsed().as_millis()).unwrap_or(u64::MAX),
             }
         };
+        // A refusal before the request named a model is free for its
+        // sender: a flood of them must not fill the request log.
+        if refused.is_some()
+            && record.model.is_none()
+            && !self.refusals.admit(record.source.client_ip, Instant::now())
+        {
+            return;
+        }
         for r in recorders {
             r.record(&record);
         }
@@ -484,6 +603,83 @@ mod tests {
             shield_core::Category::Other("x".into()),
         )])
         .with_shadow(shadow)
+    }
+
+    /// Records of cheap refusals are bounded per client address and
+    /// window; the rest is counted.
+    #[test]
+    fn refusal_gate_bounds_records_per_client() {
+        let gate = RefusalGate::default();
+        let t0 = Instant::now();
+        let a: IpAddr = "10.0.0.9".parse().unwrap();
+        let b: IpAddr = "10.0.0.10".parse().unwrap();
+        let limit = REFUSED_RECORDS_PER_WINDOW as usize;
+        let admitted = (0..limit + 25).filter(|_| gate.admit(a, t0)).count();
+        assert_eq!(admitted, limit);
+        assert_eq!(gate.suppressed.load(Ordering::Relaxed), 25);
+        // Another client has its own allowance.
+        assert!(gate.admit(b, t0));
+        // An IPv4-mapped address is the IPv4 client.
+        assert!(!gate.admit("::ffff:10.0.0.9".parse().unwrap(), t0));
+        // A new window starts when the old one is over.
+        assert!(!gate.admit(a, t0 + REFUSED_WINDOW - Duration::from_millis(1)));
+        assert!(gate.admit(a, t0 + REFUSED_WINDOW));
+        // One IPv6 /64 is one client.
+        let v6 = |host: u16| -> IpAddr { format!("2001:db8:1:2::{host:x}").parse().unwrap() };
+        let admitted = (0..(limit as u16) + 10)
+            .filter(|i| gate.admit(v6(*i + 1), t0))
+            .count();
+        assert_eq!(admitted, limit);
+        assert!(gate.admit("2001:db8:1:3::1".parse().unwrap(), t0));
+    }
+
+    /// A full table refuses records of further clients (counted) until
+    /// windows expire, and is not swept for every request.
+    #[test]
+    fn refusal_gate_table_is_bounded() {
+        let gate = RefusalGate::default();
+        let t0 = Instant::now();
+        let ip = |n: usize| IpAddr::from([10, (n >> 16) as u8, (n >> 8) as u8, n as u8]);
+        for n in 0..REFUSED_MAX_CLIENTS {
+            assert!(gate.admit(ip(n), t0));
+        }
+        assert!(!gate.admit(ip(REFUSED_MAX_CLIENTS), t0));
+        assert_eq!(gate.clients.lock().unwrap().map.len(), REFUSED_MAX_CLIENTS);
+        // Known clients keep their allowance.
+        assert!(gate.admit(ip(0), t0));
+        // Once the windows are over there is room again.
+        let later = t0 + REFUSED_WINDOW + REFUSED_SWEEP_EVERY;
+        assert!(gate.admit(ip(REFUSED_MAX_CLIENTS), later));
+        assert_eq!(gate.clients.lock().unwrap().map.len(), 1);
+    }
+
+    /// Only refusals before a model was named are limited: served requests
+    /// and refusals of parsed requests are always recorded.
+    #[tokio::test]
+    async fn only_cheap_refusals_are_limited() {
+        let (table, rec, recorders) = setup();
+        let limit = REFUSED_RECORDS_PER_WINDOW as usize;
+        // Refused before a model was named (for example a wrong key).
+        for _ in 0..limit + 30 {
+            let pending = begin(&table, &recorders);
+            drop(pending.respond(Body::empty(), 401, Some("invalid_api_key")));
+        }
+        assert_eq!(rec.0.lock().unwrap().len(), limit);
+        assert_eq!(table.suppressed(), 30);
+        // From the same client: served requests, and a refusal of a
+        // request that was parsed (it named its model).
+        for refused in [None, Some("request_blocked")] {
+            for _ in 0..limit + 5 {
+                let pending = begin(&table, &recorders);
+                let trace = table.get(&pending.trace.request_id).unwrap();
+                trace.set_model(Some("llama3"));
+                let status = if refused.is_some() { 403 } else { 200 };
+                drop(pending.respond(Body::empty(), status, refused));
+            }
+        }
+        assert_eq!(rec.0.lock().unwrap().len(), limit + 2 * (limit + 5));
+        assert_eq!(table.suppressed(), 30);
+        assert_eq!(table.len(), 0, "suppressed requests leave no trace entry");
     }
 
     #[tokio::test]

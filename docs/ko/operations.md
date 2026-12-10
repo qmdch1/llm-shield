@@ -112,6 +112,7 @@ curl -sS -H @<(AUTH_AUDITOR) http://127.0.0.1:9000/admin/status
 | `notify` | webhook 전송 상태 |
 | `siem[]` | 수집기별 `connected`, `queued`, `sent`, `dropped`, `failed`, `last_error` (`siem` 설정 시) |
 | `inspect_cache` | 검사 결과 캐시의 `hits`, `misses`, `evictions`, `bytes`, `capacity_bytes` |
+| `access_records.suppressed_refused_total` | 상한을 넘어 기록하지 않은 거부 요청의 수([5.2](#52-접속기록-shield-requests-읽기)) |
 
 `ok: false` 이면 `components` 와 `history` 를 확인하십시오. 예를 들어 검사 모델이 없으면 다음과 같이 표시됩니다.
 
@@ -150,6 +151,7 @@ scrape_configs:
 | `shield_siem_target_connected`, `shield_siem_target_dropped_total`, `shield_siem_target_failed_total` | SIEM 전송 상태 |
 | `shield_config_last_reload_successful` | 마지막 리로드 성공 여부 |
 | `shield_history_request_log_rows`, `shield_history_request_log_dropped_total` | 접속기록 건수, 대기열 초과로 버린 건수(증가하지 않아야 합니다) |
+| `shield_access_records_suppressed_total` | 상한을 넘어 기록하지 않은 거부 요청의 수([5.2](#52-접속기록-shield-requests-읽기)). 급증하면 잘못 설정된 클라이언트나 공격을 의심합니다. |
 | `shield_inspect_cache_hits_total`, `shield_inspect_cache_misses_total`, `shield_inspect_cache_evictions_total`, `shield_inspect_cache_bytes`, `shield_inspect_cache_capacity_bytes` | 검사 결과 캐시([deployment-ha.md 8장](deployment-ha.md#8-성능-관련-설정)) |
 
 ## 4. 차단된 사용자 대응
@@ -250,6 +252,8 @@ TIME (UTC)           TYPE               SEVERITY  ACTION  RULE                CL
 ### 5.2 접속기록 (`shield requests`) [읽기]
 
 API 요청 1건마다 응답이 끝난 시점에 1건을 기록합니다. 거부된 요청(인증 실패, 차단, 속도 제한, 없는 경로)과 클라이언트가 중간에 끊은 요청도 기록합니다. `/healthz` 는 기록하지 않습니다. 프롬프트와 응답의 내용은 포함하지 않습니다. 보존 기간은 `history.retention.request_log_days`(기본 90일, enterprise 프로필 730일)입니다.
+
+**거부 요청의 기록 상한.** 모델 이름을 읽기도 전에 거부된 요청(잘못된 키, 속도 제한 초과, 없는 경로, 차단된 대상, 형식이 잘못된 본문)은 보내는 쪽에 비용이 들지 않으므로, 대량으로 보내 접속기록을 가득 채우는 것을 막기 위해 **접속 주소 하나당 1분에 60건까지만** 기록하고 나머지는 건수만 셉니다(`shield_access_records_suppressed_total`, `/admin/status` 의 `access_records.suppressed_refused_total`). 정상 처리된 요청과, 본문을 읽고 검사한 뒤 거부한 요청(공격 차단, 요청 DLP 등)은 건수와 무관하게 모두 기록합니다. 이 값이 계속 증가하면 특정 주소에서 거부 요청이 반복되고 있는 것이므로 `shield requests --status 401 --since 1h` 등으로 주소를 확인하십시오.
 
 ```sh
 shield requests --since 1h

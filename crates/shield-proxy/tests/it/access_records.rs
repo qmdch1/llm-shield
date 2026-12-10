@@ -330,6 +330,41 @@ async fn shadow_mode_never_records_a_redact() {
     assert_eq!(records[0].verdict, AccessVerdict::Alert, "{records:?}");
 }
 
+/// A flood of refusals that cost the sender nothing (here: a wrong key)
+/// does not fill the request log: the first ones are recorded, the rest
+/// is counted. Requests that are served are recorded whatever happened.
+#[tokio::test]
+async fn a_flood_of_cheap_refusals_is_bounded() {
+    let rec = Arc::new(Rec::default());
+    let s = shield(&rec).await;
+    let refused = 75;
+    for _ in 0..refused {
+        let resp = s
+            .client
+            .post(format!("{}/v1/chat/completions", s.url))
+            .bearer_auth("not-a-key")
+            .json(&chat_body("hello", false))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 401);
+        let _ = resp.bytes().await;
+    }
+    for _ in 0..5 {
+        let resp = s.chat(chat_body("hello", false)).await;
+        assert_eq!(resp.status(), 200);
+        let _ = resp.bytes().await;
+    }
+    let records = rec.wait(60 + 5).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let records_now = rec.records.lock().unwrap().len();
+    assert_eq!(records_now, 60 + 5, "{} records", records.len());
+    let by_status = |st: u16| records.iter().filter(|r| r.status == st).count();
+    assert_eq!(by_status(401), 60);
+    assert_eq!(by_status(200), 5);
+    assert_eq!(s.state.access_records_suppressed(), refused - 60);
+}
+
 /// A request whose client goes away mid-stream still gets its record.
 #[tokio::test]
 async fn an_abandoned_stream_is_recorded() {

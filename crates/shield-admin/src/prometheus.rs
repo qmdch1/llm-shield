@@ -248,6 +248,12 @@ const FAMILIES: &[Family] = &[
         sample: Sample::Number("/inspect_cache/capacity_bytes"),
     },
     Family {
+        name: "shield_access_records_suppressed_total",
+        kind: "counter",
+        help: "Access records not written: refusals before a model was named (wrong key, rate limit, unknown path, blocked client) beyond the per-client allowance.",
+        sample: Sample::Number("/access_records/suppressed_refused_total"),
+    },
+    Family {
         name: "shield_siem_target_connected",
         kind: "gauge",
         help: "1 while a syslog (SIEM) target is connected (udp: once its socket exists).",

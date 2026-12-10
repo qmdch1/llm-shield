@@ -877,7 +877,16 @@ async fn run(path: &Path, config: Config, pf: Preflight) -> anyhow::Result<()> {
                 .with_status_source(
                     "inspect_cache",
                     Arc::new(move || inspect_cache_status(&cache_of.state())),
-                );
+                )
+                .with_status_source("access_records", {
+                    let live = live.clone();
+                    Arc::new(move || {
+                        serde_json::json!({
+                            "suppressed_refused_total":
+                                live.state().access_records_suppressed(),
+                        })
+                    })
+                });
             let access = admin_state.access();
             let (acceptor, swap) = tls.unzip();
             match start_admin(&config, addr, admin_state, acceptor, drain, stop_rx.clone()).await {
