@@ -217,6 +217,37 @@ const FAMILIES: &[Family] = &[
         sample: Sample::Number("/notify/backoff_remaining_s"),
     },
     Family {
+        name: "shield_inspect_cache_hits_total",
+        kind: "counter",
+        help:
+            "Message texts whose inspection result came from the cache (inbound.inspect_cache_mb).",
+        sample: Sample::Number("/inspect_cache/hits"),
+    },
+    Family {
+        name: "shield_inspect_cache_misses_total",
+        kind: "counter",
+        help: "Message texts inspected because the cache had no result for them.",
+        sample: Sample::Number("/inspect_cache/misses"),
+    },
+    Family {
+        name: "shield_inspect_cache_evictions_total",
+        kind: "counter",
+        help: "Inspection results evicted from the cache to make room.",
+        sample: Sample::Number("/inspect_cache/evictions"),
+    },
+    Family {
+        name: "shield_inspect_cache_bytes",
+        kind: "gauge",
+        help: "Bytes held by the inspection result cache.",
+        sample: Sample::Number("/inspect_cache/bytes"),
+    },
+    Family {
+        name: "shield_inspect_cache_capacity_bytes",
+        kind: "gauge",
+        help: "Size limit of the inspection result cache (0: off).",
+        sample: Sample::Number("/inspect_cache/capacity_bytes"),
+    },
+    Family {
         name: "shield_siem_target_connected",
         kind: "gauge",
         help: "1 while a syslog (SIEM) target is connected (udp: once its socket exists).",

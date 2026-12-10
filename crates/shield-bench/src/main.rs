@@ -270,11 +270,15 @@ inbound:
             ..Default::default()
         },
     ));
+    // Assembled like the binary: the history store also receives the
+    // access record of every request.
     let registry = shield_detect::register(Registry::new(), &cfg)?
         .with_policy(Arc::new(shield_policy::WeightedPolicy::new(&cfg)?))
         .with_blocklist(auto_block)
-        .with_sink(history_sink);
+        .with_sink(history_sink.clone())
+        .with_recorder(history_sink);
     let registry = shield_dlp::register(registry, &cfg.response_dlp)?;
+    let registry = shield_dlp::register_prompt(registry, &cfg.inbound.dlp)?;
     let cache = registry.inspect_cache.clone();
     let state = shield_proxy::AppState::new(cfg, registry)?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;

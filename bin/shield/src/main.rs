@@ -323,6 +323,27 @@ async fn build_registry(
     ))
 }
 
+/// `inspect_cache` of `/admin/status` and `/admin/metrics`: the counters of
+/// the running snapshot's inspection result cache (`capacity_bytes: 0`
+/// while `inbound.inspect_cache_mb` is 0).
+fn inspect_cache_status(state: &shield_proxy::AppState) -> serde_json::Value {
+    let s = state
+        .registry()
+        .inspect_cache
+        .as_ref()
+        .map(|c| c.stats())
+        .unwrap_or_default();
+    serde_json::json!({
+        "hits": s.hits,
+        "misses": s.misses,
+        "inserts": s.inserts,
+        "evictions": s.evictions,
+        "bytes": s.bytes,
+        "entries": s.entries,
+        "capacity_bytes": s.capacity_bytes,
+    })
+}
+
 /// `siem` of `/admin/status` and `/admin/metrics`: one object per target.
 fn siem_status(stats: &[shield_siem::SiemTargetStats]) -> serde_json::Value {
     serde_json::Value::Array(
@@ -848,8 +869,15 @@ async fn run(path: &Path, config: Config, pf: Preflight) -> anyhow::Result<()> {
     }));
     let admin_task = match admin {
         Some((addr, admin_state, tls)) => {
-            let admin_state =
-                admin_state.with_reloader(Arc::new(reload::AdminReloader(reloads.clone())));
+            // The inspection result cache belongs to a snapshot (a reload
+            // starts a new one): read the current one.
+            let cache_of = live.clone();
+            let admin_state = admin_state
+                .with_reloader(Arc::new(reload::AdminReloader(reloads.clone())))
+                .with_status_source(
+                    "inspect_cache",
+                    Arc::new(move || inspect_cache_status(&cache_of.state())),
+                );
             let access = admin_state.access();
             let (acceptor, swap) = tls.unzip();
             match start_admin(&config, addr, admin_state, acceptor, drain, stop_rx.clone()).await {

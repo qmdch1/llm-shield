@@ -168,6 +168,9 @@ const RELOADABLE: &[Key] = &[
     ),
     key!("inbound.detect_budget_bytes", inbound.detect_budget_bytes),
     key!("inbound.detect_budget_scale", inbound.detect_budget_scale),
+    // The inspection result cache is built with the detectors of every
+    // snapshot (a reload always starts it empty).
+    key!("inbound.inspect_cache_mb", inbound.inspect_cache_mb),
     key!("inbound.detectors", inbound.detectors),
     // Request-side DLP: the inspector is rebuilt with the snapshot.
     key!("inbound.dlp", inbound.dlp),
@@ -599,6 +602,7 @@ mod tests {
              \x20 http: { browser: { action: alert }, max_connections_per_ip: 9 }\n\
              \x20 detector_timeout_ms: 99\n  detector_timeout_per_mib_ms: 99\n\
              \x20 detect_budget_bytes: 2097152\n  detect_budget_scale: 3\n\
+             \x20 inspect_cache_mb: 7\n\
              \x20 detectors: { structure: { enabled: false } }\n\
              \x20 dlp: { enabled: true, pii: { phone: redact } }\n\
              \x20 ollama: { allow_raw: true }\n\
