@@ -559,7 +559,10 @@ async fn whoami_lists_the_permissions_of_the_role() {
         r.body["permissions"].as_array().unwrap().len(),
         rbac::PERMISSIONS.len()
     );
-    assert_eq!(r.body.as_object().unwrap().len(), 4);
+    // id, role, expires_at, mfa (no second factor: no session field),
+    // permissions.
+    assert_eq!(r.body["mfa"], false);
+    assert_eq!(r.body.as_object().unwrap().len(), 5);
     e.handle.shutdown().await;
 }
 

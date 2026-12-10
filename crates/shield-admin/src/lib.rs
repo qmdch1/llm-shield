@@ -11,11 +11,21 @@
 //!
 //! Every token ([`AdminToken`], `admin.tokens[]`) has an id (who it
 //! belongs to; written to the audit trail), a role ([`AdminRole`]: `admin`
-//! by default, `operator`, `auditor`), an optional expiry and optional
-//! source networks. `SHIELD_ADMIN_TOKEN` is id `env` ([`ENV_TOKEN_ID`]),
-//! role `admin`, no expiry, no network limit; a configured token cannot
-//! take that id (refused like a duplicate id: the admin API is not
-//! started, or the reload is rejected; the proxy keeps running).
+//! by default, `operator`, `auditor`), an optional expiry, optional
+//! source networks and an optional second factor (a TOTP secret,
+//! `totp_secret_file`, see [`totp`]). `SHIELD_ADMIN_TOKEN` is id `env`
+//! ([`ENV_TOKEN_ID`]), role `admin`, no expiry, no network limit and no
+//! second factor (it is the bootstrap token: give administrators tokens of
+//! their own in `admin.tokens`); a configured token cannot take that id,
+//! nor an id starting with `sso:` (refused like a duplicate id: the admin
+//! API is not started, or the reload is rejected; the proxy keeps
+//! running).
+//!
+//! With single sign-on (`admin.jwt`, an [`AdminSso`] given to
+//! [`AdminState::with_sso`]; see [`sso`]) the API also accepts bearer
+//! tokens of the organisation's identity provider: the administrator id is
+//! `sso:<id claim>`, the role comes from the role claim, the token's `exp`
+//! ends it.
 //!
 //! A request is checked in this order (each step answers on its own):
 //!
@@ -25,24 +35,65 @@
 //!    IPv6 peer counts as IPv4; no `ConnectInfo` = outside): 403
 //!    `{"error":"forbidden","reason":"ip_not_allowed"}` before the token is
 //!    looked at. Rejections of this step are audited at most once a minute;
-//! 3. the failed-login lockout (429), then the token (constant time over
-//!    all tokens). Unknown, missing and expired tokens all get the same
-//!    401 `{"error":"unauthorized"}` and count as a failed login; only the
-//!    server log says that a token id expired. Expiry is compared with the
-//!    clock on every request, so a token stops working at `expires_at`
-//!    without a reload;
+//! 3. the failed-login lockout (429), then the token: first the admin
+//!    tokens (constant time over all of them); a bearer token that is none
+//!    of them goes to the single sign-on authenticator when one is set
+//!    (signature, issuer, audience, `exp` / `nbf`, role mapping and
+//!    `require_amr` are checked there). Unknown, missing and expired tokens
+//!    and refused single sign-on tokens all get the same 401
+//!    `{"error":"unauthorized"}` and count as a failed login; only the
+//!    server log says that a token id expired or why a single sign-on
+//!    token was refused. Expiry is compared with the clock on every
+//!    request, so a token stops working at `expires_at` without a reload;
 //! 4. the token's own `allowed_ips`: 403
 //!    `{"error":"forbidden","reason":"token_ip_not_allowed"}`;
-//! 5. the role: 403 `{"error":"forbidden","reason":"insufficient_role",
+//! 5. the second factor of a token with a `totp_secret_file`: the request
+//!    needs a one-time code in `X-Shield-OTP: 123456` ([`OTP_HEADER`];
+//!    RFC 6238: HMAC-SHA1, 6 digits, 30 s; the current step and one either
+//!    side are accepted), unless a session exists (below). No code and no
+//!    session: 401 `{"error":"otp_required"}` (not a failed login). A
+//!    wrong, malformed or already used code: 401 `{"error":"otp_invalid"}`,
+//!    counted as a failed login (10 a minute, then 429), so codes cannot be
+//!    guessed. A token whose secret file cannot be used: 401
+//!    `{"error":"otp_unavailable"}` (not a failed login; the token is never
+//!    accepted with one factor). Neither `SHIELD_ADMIN_TOKEN` nor single
+//!    sign-on tokens have this step (the identity provider enforces its
+//!    own second factor; `admin.jwt.require_amr` makes Shield insist on
+//!    it);
+//! 6. the role: 403 `{"error":"forbidden","reason":"insufficient_role",
 //!    "required_role":"operator","role":"auditor"}`.
 //!
-//! Requests refused in 4 and 5 are authenticated: they are written to
-//! `admin_access_log` with the token id, status 403 and a `query` that
-//! starts with `denied token_ip_not_allowed` or `denied insufficient_role:
-//! required=<role> role=<role>` (followed by `; query=<the request's
-//! query>` when it had one). Rows of unauthenticated requests use the
-//! admin id `-`, so "admin id not `-` and status 403" are exactly the
-//! denied requests.
+//! Requests refused in 4 to 6 are authenticated: they are written to
+//! `admin_access_log` with the token id, status 403 (401 for step 5) and a
+//! `query` that starts with `denied token_ip_not_allowed`, `denied
+//! otp_required`, `denied otp_invalid`, `denied otp_unavailable` or
+//! `denied insufficient_role: required=<role> role=<role>` (followed by
+//! `; query=<the request's query>` when it had one). Rows of
+//! unauthenticated requests use the admin id `-`, so "admin id not `-`
+//! and a query starting with `denied `" are exactly the denied requests.
+//!
+//! One-time codes are single use per token: the last accepted step of
+//! every token id is remembered and a code of that step or an earlier one
+//! is refused (replay), also across reloads. An accepted code opens a
+//! session for the pair (token id, canonical client address) that lasts
+//! `admin.mfa.session_minutes` (default 15) from the code's acceptance:
+//! within it requests of that token from that address need no code. It is
+//! not extended by use, only by a new code; a request that carries a code
+//! is always checked, also within a session. A session ends early when the
+//! token or its secret is replaced (reload) or the clock goes back; a
+//! request without `ConnectInfo` never gets a session (every request then
+//! needs a new code). At most 1024 sessions are held (expired ones are
+//! dropped first, then the oldest). The secret is read when the access set
+//! is built (start and reload), so replacing the file and reloading
+//! rotates it. A `totp_secret_file` that is missing, unreadable, writable
+//! by group or others (readable is accepted with a warning, like the audit
+//! chain keys), not base32 or shorter than 16 bytes: at start-up
+//! ([`AdminState::with_access_config`]) the token is installed refused
+//! (`otp_unavailable`) while the other tokens work, the problem is logged
+//! and returned by [`AdminState::with_access_config_report`] /
+//! [`AdminAccessHandle::mfa_problems`]; a reload with such a file is
+//! rejected ([`AdminAccessHandle::prepare_config`]) and the running set
+//! stays.
 //!
 //! Roles nest (auditor < operator < admin); the table is
 //! [`rbac::PERMISSIONS`], exhaustive and deny by default (a route or method
@@ -60,18 +111,24 @@
 //!   data).
 //!
 //! `GET /admin/whoami` (any role) answers `{"id", "role", "expires_at"
-//! (RFC 3339 or null), "permissions"}`, where `permissions` lists what the
-//! token may do as `"METHOD /route/template"` strings in table order, e.g.
+//! (RFC 3339 or null), "mfa", "permissions"}` and, when the request was
+//! accepted in a second-factor session (or opened one),
+//! `"mfa_session_expires_at"` (RFC 3339). `mfa` is true for a token with a
+//! `totp_secret_file` and for a single sign-on administrator whose token
+//! passed `admin.jwt.require_amr`; for single sign-on `expires_at` is the
+//! token's `exp`. `permissions` lists what the token may do as `"METHOD
+//! /route/template"` strings in table order, e.g.
 //! `"GET /admin/events/{id}"`, `"POST /admin/reload"`. Below the admin role
 //! `GET /admin/notify/targets` shows target URLs as `scheme://host/...`.
 //!
 //! Every request also produces one [`AdminAuditRecord`] for an
 //! [`AdminAuditSink`] when one is set ([`AdminState::with_audit_sink`]),
 //! after the response status is known: `allowed` (the handler ran or the
-//! audit log refused a state-changing request), `denied` (steps 4 and 5),
-//! `unauthenticated` (401 / 429) and `rejected` (step 2); the last two
-//! are rate limited like their `admin_access_log` rows. A record never
-//! holds a token or an `Authorization` value.
+//! audit log refused a state-changing request), `denied` (steps 4 to 6,
+//! with the admin id), `unauthenticated` (401 / 429 of step 3) and
+//! `rejected` (step 2); the last two are rate limited like their
+//! `admin_access_log` rows. A record never holds a token, an
+//! `Authorization` value or a one-time code.
 //!
 //! Browser protection (D106), checked before the token and for every
 //! request: the API has no browser UI, so a request with a browser signal
@@ -86,10 +143,13 @@
 //! `X-Content-Type-Options: nosniff` and a non-HTML `Content-Type` (D105).
 //!
 //! Token rotation without a restart: the accepted tokens (with their
-//! roles, expiry and networks), the `Host` names and `admin.allowed_ips`
-//! live behind one `ArcSwap` ([`AdminAccessHandle`]) that a configuration
-//! reload replaces in one step (`admin.tokens`, `admin.allowed_hosts`,
-//! `admin.allowed_ips`; [`AdminAccessHandle::prepare_config`]). Each request
+//! roles, expiry, networks and TOTP secrets), the `Host` names,
+//! `admin.allowed_ips`, `admin.mfa.session_minutes` and the single sign-on
+//! authenticator live behind one `ArcSwap` ([`AdminAccessHandle`]) that a
+//! configuration reload replaces in one step (`admin.tokens`,
+//! `admin.allowed_hosts`, `admin.allowed_ips`, `admin.mfa`;
+//! [`AdminAccessHandle::prepare_config`]; `admin.jwt` with
+//! [`AdminAccessHandle::set_sso`]). Each request
 //! loads it once, when it is checked: a request already authenticated
 //! finishes normally, the next request is checked against the new set (a
 //! removed token gets 401 from then on). Tokens added in code rather than
@@ -99,7 +159,10 @@
 
 pub mod prometheus;
 pub mod rbac;
+pub mod sso;
 pub mod totp;
+
+pub use sso::{AdminSso, SsoAdmin, SsoFuture};
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -151,7 +214,7 @@ pub trait Reloader: Send + Sync + 'static {
 pub const ENV_TOKEN_ID: &str = "env";
 
 /// One accepted admin token, stored only as its SHA-256, with its role,
-/// optional expiry and optional source networks.
+/// optional expiry, optional source networks and optional second factor.
 #[derive(Clone)]
 pub struct AdminToken {
     pub id: String,
@@ -159,6 +222,22 @@ pub struct AdminToken {
     role: AdminRole,
     expires_at: Option<UtcDateTime>,
     allowed_ips: Vec<IpNet>,
+    factor: Factor,
+}
+
+/// The second factor of a token.
+#[derive(Clone)]
+enum Factor {
+    /// None: the bearer token alone.
+    None,
+    /// A one-time code (`totp_secret_file`).
+    Totp(Arc<totp::TotpSecret>),
+    /// `totp_secret_file` is set but cannot be used (the reason): the token
+    /// is refused until it is fixed, never accepted with one factor.
+    Unusable(Arc<str>),
+    /// Checked by the identity provider (single sign-on with
+    /// `admin.jwt.require_amr`).
+    External,
 }
 
 impl std::fmt::Debug for AdminToken {
@@ -168,6 +247,7 @@ impl std::fmt::Debug for AdminToken {
             .field("role", &self.role)
             .field("expires_at", &self.expires_at.map(Rfc3339))
             .field("allowed_ips", &self.allowed_ips)
+            .field("mfa", &self.has_mfa())
             .finish_non_exhaustive()
     }
 }
@@ -182,6 +262,24 @@ impl AdminToken {
             role: AdminRole::Admin,
             expires_at: None,
             allowed_ips: Vec::new(),
+            factor: Factor::None,
+        }
+    }
+
+    /// The administrator of a single sign-on token (never in the token
+    /// set: it cannot be presented as a static token).
+    fn sso(a: SsoAdmin) -> Self {
+        Self {
+            id: a.id,
+            sha256: [0; 32],
+            role: a.role,
+            expires_at: a.expires_at,
+            allowed_ips: Vec::new(),
+            factor: if a.mfa {
+                Factor::External
+            } else {
+                Factor::None
+            },
         }
     }
 
@@ -204,15 +302,59 @@ impl AdminToken {
             role: AdminRole::Admin,
             expires_at: None,
             allowed_ips: Vec::new(),
+            factor: Factor::None,
         })
     }
 
-    /// From an `admin.tokens[]` entry (all fields).
+    /// From an `admin.tokens[]` entry (all fields). The TOTP secret is
+    /// read from `totp_secret_file` now; a file that cannot be used does
+    /// not make this fail: the token is built refused (see
+    /// [`AdminToken::totp_problem`]), never with one factor.
     pub fn from_config(t: &AdminTokenConfig) -> Result<Self, String> {
-        Ok(Self::from_sha256_hex(t.id.clone(), &t.sha256)?
+        let token = Self::from_sha256_hex(t.id.clone(), &t.sha256)?
             .with_role(t.role)
             .with_expiry(t.expires_at)
-            .with_allowed_ips(t.allowed_ips.iter().copied()))
+            .with_allowed_ips(t.allowed_ips.iter().copied());
+        Ok(match &t.totp_secret_file {
+            None => token,
+            Some(path) => match totp::load_secret_file(path) {
+                Ok(secret) => token.with_totp(secret),
+                Err(e) => {
+                    let why = format!(
+                        "admin token {:?}: totp_secret_file: {e}; the token is refused until the \
+                         file is fixed",
+                        t.id
+                    );
+                    Self {
+                        factor: Factor::Unusable(why.into()),
+                        ..token
+                    }
+                }
+            },
+        })
+    }
+
+    /// Requires a one-time code of `secret` besides the token (see the
+    /// crate docs, step 5).
+    pub fn with_totp(mut self, secret: totp::TotpSecret) -> Self {
+        self.factor = Factor::Totp(Arc::new(secret));
+        self
+    }
+
+    /// The token has a second factor: a TOTP secret (also one that cannot
+    /// be used: such a token is refused), or for a single sign-on
+    /// administrator the identity provider's (`admin.jwt.require_amr`).
+    pub fn has_mfa(&self) -> bool {
+        !matches!(self.factor, Factor::None)
+    }
+
+    /// Why the token's `totp_secret_file` cannot be used (the token is
+    /// refused until it is fixed); `None` when it can or there is none.
+    pub fn totp_problem(&self) -> Option<&str> {
+        match &self.factor {
+            Factor::Unusable(why) => Some(why),
+            _ => None,
+        }
     }
 
     pub fn with_role(mut self, role: AdminRole) -> Self {
@@ -274,13 +416,22 @@ fn ip_allowed(nets: &[IpNet], peer: Option<IpAddr>) -> bool {
     })
 }
 
-/// Checks configured tokens (ids unique, not [`ENV_TOKEN_ID`]).
+/// Checks configured tokens (ids unique, not [`ENV_TOKEN_ID`], not
+/// starting with [`sso::SSO_ID_PREFIX`]).
 fn check_configured(tokens: &[AdminToken], taken: &[&AdminToken]) -> Result<(), String> {
     for (i, t) in tokens.iter().enumerate() {
         if t.id == ENV_TOKEN_ID {
             return Err(format!(
                 "admin token id {ENV_TOKEN_ID:?} is reserved for the SHIELD_ADMIN_TOKEN \
                  environment variable; give the token another id"
+            ));
+        }
+        if t.id.starts_with(sso::SSO_ID_PREFIX) {
+            return Err(format!(
+                "admin token id {:?}: ids starting with {:?} are reserved for single sign-on \
+                 administrators (admin.jwt); give the token another id",
+                t.id,
+                sso::SSO_ID_PREFIX
             ));
         }
         if tokens[..i]
@@ -315,6 +466,21 @@ struct AdminAccess {
     hosts: HostRule,
     /// `admin.allowed_ips` (canonical; empty = any address).
     allowed_ips: Vec<IpNet>,
+    /// `admin.mfa.session_minutes`.
+    mfa_session_minutes: u32,
+    /// Single sign-on (`admin.jwt`), asked for bearer tokens that match no
+    /// token.
+    sso: SsoSlot,
+}
+
+/// The single sign-on authenticator, if any.
+#[derive(Clone, Default)]
+struct SsoSlot(Option<Arc<dyn AdminSso>>);
+
+impl std::fmt::Debug for SsoSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "Some(..)" } else { "None" })
+    }
 }
 
 impl AdminAccess {
@@ -337,6 +503,23 @@ impl AdminAccess {
                 .into_iter()
                 .map(|n| canonical_net(n).trunc())
                 .collect(),
+            mfa_session_minutes: shield_config::AdminMfaConfig::default().session_minutes,
+            sso: SsoSlot::default(),
+        }
+    }
+
+    /// `self` with the `Host` rule and networks compiled again (after a
+    /// change of the lists).
+    fn rebuilt(self) -> Self {
+        Self {
+            mfa_session_minutes: self.mfa_session_minutes,
+            sso: self.sso,
+            ..Self::new(
+                self.fixed,
+                self.configured,
+                self.allowed_hosts,
+                self.allowed_ips,
+            )
         }
     }
 
@@ -363,9 +546,21 @@ pub struct PreparedAccess {
     /// `None`: keep the running `admin.allowed_ips`
     /// ([`AdminAccessHandle::prepare`] does not know them).
     allowed_ips: Option<Vec<IpNet>>,
+    /// `None`: keep the running `admin.mfa.session_minutes`.
+    mfa_session_minutes: Option<u32>,
+    /// Tokens whose second factor cannot be used (they are refused).
+    problems: Vec<String>,
 }
 
 impl PreparedAccess {
+    /// Configured tokens whose `totp_secret_file` cannot be used, one
+    /// line each (the token id, the file, why). Such a token is installed
+    /// refused, never with one factor. Always empty for a set from
+    /// [`AdminAccessHandle::prepare_config`], which refuses these.
+    pub fn mfa_problems(&self) -> &[String] {
+        &self.problems
+    }
+
     /// No token at all would be accepted after the install (the
     /// configuration lists none and none was added in code).
     pub fn locks_out(&self, handle: &AdminAccessHandle) -> bool {
@@ -408,40 +603,87 @@ impl AdminAccessHandle {
             configured,
             allowed_hosts: allowed_hosts.to_vec(),
             allowed_ips: None,
+            mfa_session_minutes: None,
+            problems: Vec::new(),
         })
     }
 
     /// Checks the whole access part of the `admin` section: `tokens` (all
-    /// fields: role, expiry, networks; ids unique, not `env`),
-    /// `allowed_hosts` and `allowed_ips`, without applying anything.
+    /// fields: role, expiry, networks, the TOTP secret read from
+    /// `totp_secret_file`; ids unique, not `env`, not `sso:...`),
+    /// `allowed_hosts`, `allowed_ips` and `mfa.session_minutes`, without
+    /// applying anything. A `totp_secret_file` that cannot be used is an
+    /// error (a reload with it is rejected and the running set stays).
     pub fn prepare_config(&self, admin: &AdminConfig) -> Result<PreparedAccess, String> {
+        let p = self.prepare_config_lenient(admin)?;
+        if !p.problems.is_empty() {
+            return Err(p.problems.join("; "));
+        }
+        Ok(p)
+    }
+
+    /// [`AdminAccessHandle::prepare_config`], except that tokens whose
+    /// `totp_secret_file` cannot be used are kept, refused, and listed in
+    /// [`PreparedAccess::mfa_problems`] (start-up: the other tokens work).
+    fn prepare_config_lenient(&self, admin: &AdminConfig) -> Result<PreparedAccess, String> {
         let configured = admin
             .tokens
             .iter()
             .map(AdminToken::from_config)
             .collect::<Result<Vec<_>, _>>()?;
         check_configured(&configured, &[])?;
+        let problems = configured
+            .iter()
+            .filter_map(|t| t.totp_problem().map(str::to_string))
+            .collect();
         Ok(PreparedAccess {
             configured,
             allowed_hosts: admin.allowed_hosts.clone(),
             allowed_ips: Some(admin.allowed_ips.clone()),
+            mfa_session_minutes: Some(admin.mfa.session_minutes),
+            problems,
         })
     }
 
     /// Publishes a prepared token set, host list and network list (one
-    /// atomic swap; the tokens added in code are kept). Requests checked
-    /// from now on use it; a request already authenticated finishes
-    /// normally.
+    /// atomic swap; the tokens added in code and the single sign-on
+    /// authenticator are kept). Requests checked from now on use it; a
+    /// request already authenticated finishes normally.
     pub fn install(&self, p: PreparedAccess) {
         let cur = self.0.load();
         let allowed_ips = p.allowed_ips.unwrap_or_else(|| cur.allowed_ips.clone());
         let fixed = cur.fixed.clone();
-        self.0.store(Arc::new(AdminAccess::new(
-            fixed,
-            p.configured,
-            p.allowed_hosts,
-            allowed_ips,
-        )));
+        let mut next = AdminAccess::new(fixed, p.configured, p.allowed_hosts, allowed_ips);
+        next.mfa_session_minutes = p.mfa_session_minutes.unwrap_or(cur.mfa_session_minutes);
+        next.sso = cur.sso.clone();
+        self.0.store(Arc::new(next));
+    }
+
+    /// Replaces the single sign-on authenticator (`None`: off). For a
+    /// reload that changes `admin.jwt`; like [`AdminAccessHandle::install`]
+    /// it must not run concurrently with another change of the set.
+    pub fn set_sso(&self, sso: Option<Arc<dyn AdminSso>>) {
+        self.update(|a| a.sso = SsoSlot(sso));
+    }
+
+    /// Single sign-on is on.
+    pub fn has_sso(&self) -> bool {
+        self.0.load().sso.0.is_some()
+    }
+
+    /// The running `admin.mfa.session_minutes`.
+    pub fn mfa_session_minutes(&self) -> u32 {
+        self.0.load().mfa_session_minutes
+    }
+
+    /// Accepted tokens whose `totp_secret_file` cannot be used (they are
+    /// refused until it is fixed), one line each.
+    pub fn mfa_problems(&self) -> Vec<String> {
+        self.0
+            .load()
+            .tokens()
+            .filter_map(|t| t.totp_problem().map(str::to_string))
+            .collect()
     }
 
     /// Ids of the accepted tokens.
@@ -462,12 +704,7 @@ impl AdminAccessHandle {
     fn update(&self, f: impl FnOnce(&mut AdminAccess)) {
         let mut a = AdminAccess::clone(&self.0.load());
         f(&mut a);
-        self.0.store(Arc::new(AdminAccess::new(
-            a.fixed,
-            a.configured,
-            a.allowed_hosts,
-            a.allowed_ips,
-        )));
+        self.0.store(Arc::new(a.rebuilt()));
     }
 }
 
@@ -487,6 +724,9 @@ pub struct AdminState {
     /// (see [`AdminState::with_status_source`]).
     status_sources: Vec<(&'static str, StatusSource)>,
     auth_failures: Arc<AuthThrottle>,
+    /// Accepted one-time codes and second-factor sessions (kept by
+    /// reloads).
+    mfa: Arc<Mutex<MfaTable>>,
     metrics_cache: Arc<tokio::sync::Mutex<Option<(Instant, Value)>>>,
 }
 
@@ -518,6 +758,7 @@ impl AdminState {
             audit_sink: None,
             status_sources: Vec::new(),
             auth_failures: Arc::new(AuthThrottle::new()),
+            mfa: Arc::new(Mutex::new(MfaTable::default())),
             metrics_cache: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
@@ -558,19 +799,53 @@ impl AdminState {
 
     /// The access part of the `admin` section in one step: the configured
     /// tokens with all their fields (replaced by reloads), the extra `Host`
-    /// names and `admin.allowed_ips`. Same checks as
-    /// [`AdminAccessHandle::prepare_config`]; ids must also differ from the
-    /// tokens already added.
+    /// names, `admin.allowed_ips` and `admin.mfa.session_minutes`. Same
+    /// checks as [`AdminAccessHandle::prepare_config`] (ids must also
+    /// differ from the tokens already added), except one: a token whose
+    /// `totp_secret_file` cannot be used does not fail this (start-up: the
+    /// admin API runs with the other tokens); it is installed refused and
+    /// the problem is logged. [`AdminState::with_access_config_report`]
+    /// also returns these problems.
     pub fn with_access_config(self, admin: &AdminConfig) -> Result<Self, String> {
-        let p = self.access.prepare_config(admin)?;
+        self.with_access_config_report(admin).map(|(s, _)| s)
+    }
+
+    /// [`AdminState::with_access_config`], also returning the tokens whose
+    /// `totp_secret_file` cannot be used (one line each, see
+    /// [`PreparedAccess::mfa_problems`]; logged as errors here) so the
+    /// caller can report a degraded admin API.
+    pub fn with_access_config_report(
+        self,
+        admin: &AdminConfig,
+    ) -> Result<(Self, Vec<String>), String> {
+        let p = self.access.prepare_config_lenient(admin)?;
         let current = self.access.0.load_full();
         check_configured(&p.configured, &current.tokens().collect::<Vec<_>>())?;
+        for problem in &p.problems {
+            tracing::error!(
+                problem = %problem,
+                "admin API: a token's second factor cannot be used; the token is refused until \
+                 its totp_secret_file is fixed (then `shield reload`)"
+            );
+        }
+        let problems = p.problems;
         self.access.update(|a| {
             a.configured.extend(p.configured);
             a.allowed_hosts.extend(p.allowed_hosts);
             a.allowed_ips.extend(p.allowed_ips.unwrap_or_default());
+            if let Some(m) = p.mfa_session_minutes {
+                a.mfa_session_minutes = m;
+            }
         });
-        Ok(self)
+        Ok((self, problems))
+    }
+
+    /// Single sign-on: bearer tokens that match no admin token are given
+    /// to `sso` (see [`AdminSso`] and the crate docs). Kept by reloads of
+    /// the token set; [`AdminAccessHandle::set_sso`] replaces it.
+    pub fn with_sso(self, sso: Arc<dyn AdminSso>) -> Self {
+        self.access.set_sso(Some(sso));
+        self
     }
 
     pub fn with_blocks(mut self, blocks: Arc<AutoBlock>) -> Self {
@@ -680,23 +955,53 @@ impl AdminState {
         Ok(self)
     }
 
-    /// Hashes the presented token and compares it in constant time against
-    /// every accepted hash (no early exit, no length leak). One load of the
-    /// current token set. Expiry is not checked here.
-    fn authenticate(&self, header: Option<&str>) -> Option<AdminToken> {
-        let presented = header?.strip_prefix("Bearer ")?.trim();
-        if presented.is_empty() {
-            return None;
-        }
-        let digest: [u8; 32] = Sha256::digest(presented.as_bytes()).into();
-        let access = self.access.0.load();
-        let mut found = None;
-        for t in access.tokens() {
-            if bool::from(t.sha256.ct_eq(&digest)) {
-                found = Some(t);
+    /// Checks the second factor of an authenticated token (crate docs,
+    /// step 5): `Ok(session end)` when it passes (`None`: no session, e.g.
+    /// a token without a second factor), the refusal otherwise. Records an
+    /// accepted code (replay) and opens or renews the session of the token
+    /// from `peer`.
+    fn second_factor(
+        &self,
+        token: &AdminToken,
+        otp: Otp,
+        peer: Option<IpAddr>,
+        now: UtcDateTime,
+        session_minutes: u32,
+    ) -> Result<Option<UtcDateTime>, Denied> {
+        let secret = match &token.factor {
+            Factor::None | Factor::External => return Ok(None),
+            Factor::Unusable(_) => return Err(Denied::OtpUnavailable),
+            Factor::Totp(s) => s,
+        };
+        let len = SignedDuration::minutes(i64::from(session_minutes));
+        let binding = session_binding(token, secret);
+        match otp {
+            Otp::Missing => {
+                let mut table = self.mfa_table();
+                peer.and_then(|p| table.session(&token.id, p, &binding, now, len))
+                    .map(Some)
+                    .ok_or(Denied::OtpRequired)
+            }
+            Otp::Malformed => Err(Denied::OtpInvalid("malformed")),
+            Otp::Code(code) => {
+                let unix = u64::try_from(datetime::unix_millis(now).div_euclid(1000)).unwrap_or(0);
+                let step = secret
+                    .verify(&code, unix)
+                    .ok_or(Denied::OtpInvalid("wrong"))?;
+                let mut table = self.mfa_table();
+                if !table.accept(&token.id, step, totp::step_of(unix)) {
+                    return Err(Denied::OtpInvalid("replayed"));
+                }
+                Ok(peer.map(|p| {
+                    table.open(&token.id, p, binding, now, len);
+                    datetime::saturating_add(now, len)
+                }))
             }
         }
-        found.cloned()
+    }
+
+    fn mfa_table(&self) -> std::sync::MutexGuard<'_, MfaTable> {
+        self.mfa.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Hands `record` to the audit sink, if one is set (inline, never
@@ -705,6 +1010,191 @@ impl AdminState {
         if let Some(sink) = &self.audit_sink {
             sink.record(&record());
         }
+    }
+}
+
+/// The bearer token of an `Authorization` value (`None`: none or empty).
+fn bearer_of(header: Option<&str>) -> Option<&str> {
+    let presented = header?.strip_prefix("Bearer ")?.trim();
+    (!presented.is_empty()).then_some(presented)
+}
+
+/// Hashes the presented token and compares it in constant time against
+/// every accepted hash of `access` (no early exit, no length leak).
+/// Expiry is not checked here.
+fn authenticate(access: &AdminAccess, bearer: Option<&str>) -> Option<AdminToken> {
+    let digest: [u8; 32] = Sha256::digest(bearer?.as_bytes()).into();
+    let mut found = None;
+    for t in access.tokens() {
+        if bool::from(t.sha256.ct_eq(&digest)) {
+            found = Some(t);
+        }
+    }
+    found.cloned()
+}
+
+/// Asks the single sign-on authenticator about a bearer token that is no
+/// admin token. Refusals are logged (the reason, never the token).
+async fn authenticate_sso(
+    sso: &Arc<dyn AdminSso>,
+    bearer: &str,
+    peer: Option<IpAddr>,
+) -> Option<AdminToken> {
+    match sso.authenticate(bearer).await? {
+        Err(reason) => {
+            tracing::warn!(
+                peer = ?peer,
+                reason = %printable(&reason),
+                "admin API: single sign-on token refused; request refused as unauthorized"
+            );
+            None
+        }
+        Ok(a) if !sso::valid_id(&a.id) => {
+            tracing::error!(
+                peer = ?peer,
+                "admin API: the single sign-on authenticator returned an administrator id that \
+                 is not `sso:<printable value>`; request refused as unauthorized"
+            );
+            None
+        }
+        Ok(a) => Some(AdminToken::sso(a)),
+    }
+}
+
+/// Header that carries the one-time code of a token with a second factor.
+pub const OTP_HEADER: &str = "x-shield-otp";
+
+/// The one-time code a request carries.
+enum Otp {
+    /// No `X-Shield-OTP` (or an empty one).
+    Missing,
+    /// Not 6 ASCII digits, not text, or more than one header.
+    Malformed,
+    /// 6 ASCII digits.
+    Code(String),
+}
+
+fn otp_of(headers: &HeaderMap) -> Otp {
+    let mut values = headers.get_all(OTP_HEADER).iter();
+    let Some(v) = values.next() else {
+        return Otp::Missing;
+    };
+    if values.next().is_some() {
+        return Otp::Malformed;
+    }
+    match v.to_str().map(str::trim) {
+        Ok("") => Otp::Missing,
+        Ok(code) if totp::parse_code(code).is_some() => Otp::Code(code.to_string()),
+        _ => Otp::Malformed,
+    }
+}
+
+/// What a second-factor session is bound to besides the token id and the
+/// address: the token's hash and the secret. A new token or a new secret
+/// (reload) ends the sessions of the old one.
+fn session_binding(token: &AdminToken, secret: &totp::TotpSecret) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"shield-admin-mfa-session\0");
+    h.update(token.sha256);
+    h.update(secret.fingerprint());
+    h.finalize().into()
+}
+
+/// Second-factor sessions held at once; when full, expired ones are
+/// dropped first, then the oldest.
+const MFA_MAX_SESSIONS: usize = 1024;
+/// Size of the replay table above which steps that can no longer be
+/// replayed (older than the window) are dropped.
+const MFA_REPLAY_PRUNE_AT: usize = 1024;
+
+/// Accepted one-time codes (replay protection) and the sessions they
+/// opened.
+#[derive(Default)]
+struct MfaTable {
+    /// Last accepted step per token id: a code of that step or an earlier
+    /// one is refused.
+    last_step: HashMap<String, u64>,
+    /// (token id, canonical client address) -> session.
+    sessions: HashMap<(String, IpAddr), MfaSession>,
+}
+
+struct MfaSession {
+    accepted_at: UtcDateTime,
+    binding: [u8; 32],
+}
+
+impl MfaTable {
+    /// End of the live session of token `id` from `peer`, if any (`len`:
+    /// the current `admin.mfa.session_minutes`). A session from before a
+    /// clock jump back, of another token or secret, or past its end is
+    /// dropped.
+    fn session(
+        &mut self,
+        id: &str,
+        peer: IpAddr,
+        binding: &[u8; 32],
+        now: UtcDateTime,
+        len: SignedDuration,
+    ) -> Option<UtcDateTime> {
+        let key = (id.to_string(), peer);
+        let s = self.sessions.get(&key)?;
+        let end = datetime::saturating_add(s.accepted_at, len);
+        if s.accepted_at <= now && now < end && bool::from(s.binding.ct_eq(binding)) {
+            Some(end)
+        } else {
+            self.sessions.remove(&key);
+            None
+        }
+    }
+
+    /// Records an accepted code of `step` for token `id`; `false` (and
+    /// nothing recorded) when that step or a later one was accepted
+    /// before: a replay.
+    fn accept(&mut self, id: &str, step: u64, current: u64) -> bool {
+        if self.last_step.get(id).is_some_and(|&last| step <= last) {
+            return false;
+        }
+        if self.last_step.len() >= MFA_REPLAY_PRUNE_AT {
+            // Codes of steps before `current - WINDOW` are refused anyway.
+            self.last_step
+                .retain(|_, last| last.saturating_add(totp::WINDOW) >= current);
+        }
+        self.last_step.insert(id.to_string(), step);
+        true
+    }
+
+    /// Opens (or renews) the session of token `id` from `peer` at `now`.
+    fn open(
+        &mut self,
+        id: &str,
+        peer: IpAddr,
+        binding: [u8; 32],
+        now: UtcDateTime,
+        len: SignedDuration,
+    ) {
+        let key = (id.to_string(), peer);
+        if !self.sessions.contains_key(&key) && self.sessions.len() >= MFA_MAX_SESSIONS {
+            self.sessions.retain(|_, s| {
+                s.accepted_at <= now && now < datetime::saturating_add(s.accepted_at, len)
+            });
+            if self.sessions.len() >= MFA_MAX_SESSIONS {
+                let oldest = self
+                    .sessions
+                    .iter()
+                    .min_by_key(|(_, s)| s.accepted_at)
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = oldest {
+                    self.sessions.remove(&k);
+                }
+            }
+        }
+        self.sessions.insert(
+            key,
+            MfaSession {
+                accepted_at: now,
+                binding,
+            },
+        );
     }
 }
 
@@ -719,6 +1209,11 @@ pub struct AdminPrincipal {
     pub id: String,
     pub role: AdminRole,
     pub expires_at: Option<UtcDateTime>,
+    /// The token has a second factor ([`AdminToken::has_mfa`]).
+    pub mfa: bool,
+    /// End of the second-factor session this request was accepted in (or
+    /// opened), if any.
+    pub mfa_session_expires_at: Option<UtcDateTime>,
 }
 
 /// API error -> JSON `{"error": "..."}`. Internal details are logged, not returned.
@@ -1318,55 +1813,39 @@ async fn auth_and_audit(State(st): State<AdminState>, mut req: Request, next: Ne
         )
         .into_response();
     }
-    let auth = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok());
+    let bearer = bearer_of(
+        req.headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()),
+    )
+    .map(str::to_string);
     let now = st.history.store().now();
-    // An expired token is answered exactly like an unknown one (401,
-    // counted as a failed login); only the server log says why.
-    let token = st.authenticate(auth).filter(|t| {
-        if t.is_expired(now) {
+    // One load of the token set (and its single sign-on authenticator)
+    // for the whole check.
+    let access = st.access.0.load_full();
+    let token = match authenticate(&access, bearer.as_deref()) {
+        // An expired token is answered exactly like an unknown one (401,
+        // counted as a failed login); only the server log says why.
+        Some(t) if t.is_expired(now) => {
             tracing::warn!(
                 admin_id = %t.id,
                 expires_at = %t.expires_at.map(datetime::format_rfc3339).unwrap_or_default(),
                 peer = ?peer,
                 "admin API: token expired; request refused as unauthorized"
             );
-            false
-        } else {
-            true
+            None
         }
-    });
+        Some(t) => Some(t),
+        // No admin token: maybe a token of the identity provider.
+        None => match (&access.sso.0, bearer.as_deref()) {
+            (Some(sso), Some(b)) => authenticate_sso(sso, b, peer).await,
+            _ => None,
+        },
+    };
     let Some(token) = token else {
-        match st.auth_failures.failure(peer) {
-            AuthFailure::Counted => {}
-            AuthFailure::LockedOut(lock) => tracing::warn!(
-                peer = ?peer,
-                client = %auth_client_label(peer.map(auth_client)),
-                lockout_s = lock.as_secs(),
-                "admin API: too many failed authentications; client locked out"
-            ),
-            AuthFailure::Untracked => {
-                if let Some(suppressed) = st.auth_failures.full_log.admit() {
-                    tracing::warn!(
-                        peer = ?peer,
-                        tracked = AUTH_MAX_CLIENTS,
-                        suppressed,
-                        "admin API: failed-authentication table is full (every tracked client \
-                         failed within the last minute or is locked out); failures from new \
-                         clients are not counted and do not lock them out"
-                    );
-                }
-            }
-        }
+        count_failure(&st, peer);
         audit_rejection(&st, &facts, 401).await;
-        return (
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Bearer")],
-            Json(json!({"error": "unauthorized"})),
-        )
-            .into_response();
+        return unauthorized(json!({"error": "unauthorized"}));
     };
     let admin_id = token.id.clone();
     let endpoint = facts.endpoint();
@@ -1376,14 +1855,34 @@ async fn auth_and_audit(State(st): State<AdminState>, mut req: Request, next: Ne
     // Authenticated from here on: refusals are audited with the admin id.
     let route = req.extensions().get::<MatchedPath>().map(|m| m.as_str());
     let required = rbac::required_role(req.method(), route);
-    let denied = if !token.allowed_ips.is_empty() && !ip_allowed(&token.allowed_ips, peer) {
-        Some(Denied::Address)
-    } else if !rbac::satisfies(token.role, required) {
-        Some(Denied::Role { required })
-    } else {
+    let mut mfa_session = None;
+    let denied = 'check: {
+        if !token.allowed_ips.is_empty() && !ip_allowed(&token.allowed_ips, peer) {
+            break 'check Some(Denied::Address);
+        }
+        match st.second_factor(
+            &token,
+            otp_of(req.headers()),
+            peer,
+            now,
+            access.mfa_session_minutes,
+        ) {
+            Ok(session) => mfa_session = session,
+            Err(why) => break 'check Some(why),
+        }
+        if !rbac::satisfies(token.role, required) {
+            break 'check Some(Denied::Role { required });
+        }
         None
     };
+    drop(access);
     if let Some(why) = denied {
+        // A wrong code is a failed login (codes cannot be guessed); a
+        // missing one is not.
+        if matches!(why, Denied::OtpInvalid(_)) {
+            count_failure(&st, peer);
+        }
+        let status = why.status();
         let detail = why.detail(&token, query.as_deref());
         tracing::warn!(
             target: "shield::audit",
@@ -1392,16 +1891,35 @@ async fn auth_and_audit(State(st): State<AdminState>, mut req: Request, next: Ne
             endpoint = %endpoint,
             peer = ?peer,
             reason = %detail,
+            cause = why.cause(),
+            problem = token.totp_problem().unwrap_or_default(),
             "admin request denied"
         );
         if let Err(e) = store
-            .log_admin_access_from(&admin_id, &endpoint, Some(&detail), Some(403), peer)
+            .log_admin_access_from(
+                &admin_id,
+                &endpoint,
+                Some(&detail),
+                Some(status.as_u16()),
+                peer,
+            )
             .await
         {
             tracing::error!(error = %e, "failed to write admin access log");
         }
-        st.emit(|| facts.record(now, Some(&token), 403, AdminAuditOutcome::Denied));
-        return (StatusCode::FORBIDDEN, Json(why.body(&token))).into_response();
+        st.emit(|| {
+            facts.record(
+                now,
+                Some(&token),
+                status.as_u16(),
+                AdminAuditOutcome::Denied,
+            )
+        });
+        return if status == StatusCode::UNAUTHORIZED {
+            unauthorized(why.body(&token))
+        } else {
+            (status, Json(why.body(&token))).into_response()
+        };
     }
 
     req.extensions_mut().insert(AdminId(admin_id.clone()));
@@ -1409,6 +1927,8 @@ async fn auth_and_audit(State(st): State<AdminState>, mut req: Request, next: Ne
         id: admin_id.clone(),
         role: token.role,
         expires_at: token.expires_at,
+        mfa: token.has_mfa(),
+        mfa_session_expires_at: mfa_session,
     });
     // State-changing requests are audited before they run; if the audit
     // row cannot be written the action is refused (reads still work).
@@ -1460,20 +1980,84 @@ async fn auth_and_audit(State(st): State<AdminState>, mut req: Request, next: Ne
     resp
 }
 
-/// Why an authenticated request is refused (403).
+/// A 401 with `body` (and `WWW-Authenticate: Bearer`).
+fn unauthorized(body: Value) -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "Bearer")],
+        Json(body),
+    )
+        .into_response()
+}
+
+/// Counts a failed login of the client `peer` belongs to (lockout).
+fn count_failure(st: &AdminState, peer: Option<IpAddr>) {
+    match st.auth_failures.failure(peer) {
+        AuthFailure::Counted => {}
+        AuthFailure::LockedOut(lock) => tracing::warn!(
+            peer = ?peer,
+            client = %auth_client_label(peer.map(auth_client)),
+            lockout_s = lock.as_secs(),
+            "admin API: too many failed authentications; client locked out"
+        ),
+        AuthFailure::Untracked => {
+            if let Some(suppressed) = st.auth_failures.full_log.admit() {
+                tracing::warn!(
+                    peer = ?peer,
+                    tracked = AUTH_MAX_CLIENTS,
+                    suppressed,
+                    "admin API: failed-authentication table is full (every tracked client \
+                     failed within the last minute or is locked out); failures from new \
+                     clients are not counted and do not lock them out"
+                );
+            }
+        }
+    }
+}
+
+/// Why an authenticated request is refused (403, or 401 for the second
+/// factor).
 enum Denied {
     /// The peer is outside the token's `allowed_ips`.
     Address,
+    /// The token needs a one-time code and the request has none (and no
+    /// session).
+    OtpRequired,
+    /// The one-time code is wrong, malformed or replayed (the cause, for
+    /// the server log only).
+    OtpInvalid(&'static str),
+    /// The token's `totp_secret_file` cannot be used.
+    OtpUnavailable,
     /// The token's role is below the route's.
     Role { required: AdminRole },
 }
 
 impl Denied {
+    fn status(&self) -> StatusCode {
+        match self {
+            Denied::Address | Denied::Role { .. } => StatusCode::FORBIDDEN,
+            Denied::OtpRequired | Denied::OtpInvalid(_) | Denied::OtpUnavailable => {
+                StatusCode::UNAUTHORIZED
+            }
+        }
+    }
+
+    /// For the server log only.
+    fn cause(&self) -> &'static str {
+        match self {
+            Denied::OtpInvalid(c) => c,
+            _ => "",
+        }
+    }
+
     /// `admin_access_log.query` of the refused request: starts with
     /// `denied <reason>`, then the request's own query (if any).
     fn detail(&self, token: &AdminToken, query: Option<&str>) -> String {
         let mut d = match self {
             Denied::Address => format!("denied {DENIED_TOKEN_IP}"),
+            Denied::OtpRequired => format!("denied {OTP_REQUIRED}"),
+            Denied::OtpInvalid(_) => format!("denied {OTP_INVALID}"),
+            Denied::OtpUnavailable => format!("denied {OTP_UNAVAILABLE}"),
             Denied::Role { required } => format!(
                 "denied {DENIED_ROLE}: required={} role={}",
                 required.as_str(),
@@ -1490,6 +2074,9 @@ impl Denied {
     fn body(&self, token: &AdminToken) -> Value {
         match self {
             Denied::Address => json!({"error": "forbidden", "reason": DENIED_TOKEN_IP}),
+            Denied::OtpRequired => json!({"error": OTP_REQUIRED}),
+            Denied::OtpInvalid(_) => json!({"error": OTP_INVALID}),
+            Denied::OtpUnavailable => json!({"error": OTP_UNAVAILABLE}),
             Denied::Role { required } => json!({
                 "error": "forbidden",
                 "reason": DENIED_ROLE,
@@ -1504,6 +2091,12 @@ impl Denied {
 const DENIED_TOKEN_IP: &str = "token_ip_not_allowed";
 /// `reason` of a 403 for a role below the route's.
 const DENIED_ROLE: &str = "insufficient_role";
+/// `error` of a 401: the token needs a one-time code (`X-Shield-OTP`).
+pub const OTP_REQUIRED: &str = "otp_required";
+/// `error` of a 401: the one-time code is wrong, malformed or used.
+pub const OTP_INVALID: &str = "otp_invalid";
+/// `error` of a 401: the token's `totp_secret_file` cannot be used.
+pub const OTP_UNAVAILABLE: &str = "otp_unavailable";
 
 /// Audit row (and audit-sink record) for a failed / throttled
 /// authentication: at most one per interval (with the number held back),
@@ -1549,15 +2142,22 @@ async fn audit_rejection(st: &AdminState, facts: &RequestFacts, status: u16) {
 
 // ---------------------------------------------------------------- whoami
 
-/// `GET /admin/whoami` (any role): the calling token's id, role, expiry
-/// and permissions (`"METHOD /route"`, see [`rbac::PERMISSIONS`]).
+/// `GET /admin/whoami` (any role): the calling token's id, role, expiry,
+/// second factor (`mfa`, and `mfa_session_expires_at` when the request
+/// was accepted in or opened a session) and permissions (`"METHOD
+/// /route"`, see [`rbac::PERMISSIONS`]).
 async fn whoami(Extension(me): Extension<AdminPrincipal>) -> ApiResult {
-    Ok(Json(json!({
+    let mut doc = json!({
         "id": me.id,
         "role": me.role.as_str(),
         "expires_at": me.expires_at.map(Rfc3339),
+        "mfa": me.mfa,
         "permissions": rbac::permissions_of(me.role),
-    })))
+    });
+    if let Some(end) = me.mfa_session_expires_at {
+        doc["mfa_session_expires_at"] = json!(Rfc3339(end));
+    }
+    Ok(Json(doc))
 }
 
 // ---------------------------------------------------------------- events
@@ -2426,5 +3026,58 @@ mod tests {
         assert!(!g.clients.contains_key(&v4(0)));
         assert!(g.clients.contains_key(&new.map(auth_client)));
         assert_eq!(g.clients.len(), AUTH_MAX_CLIENTS);
+    }
+
+    fn at(secs: i64) -> UtcDateTime {
+        datetime::from_unix_millis(secs * 1000).unwrap()
+    }
+
+    #[test]
+    fn mfa_sessions_are_bounded() {
+        let mut t = MfaTable::default();
+        let len = SignedDuration::minutes(60);
+        let b = [7u8; 32];
+        let ip = |i: usize| IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + i as u32));
+        for i in 0..MFA_MAX_SESSIONS {
+            t.open("kim", ip(i), b, at(1_000 + i as i64), len);
+        }
+        assert_eq!(t.sessions.len(), MFA_MAX_SESSIONS);
+        // Full of live sessions: the oldest goes.
+        t.open("kim", ip(5000), b, at(2_100), len);
+        assert_eq!(t.sessions.len(), MFA_MAX_SESSIONS);
+        assert!(t.session("kim", ip(0), &b, at(2_100), len).is_none());
+        assert!(t.session("kim", ip(1), &b, at(2_100), len).is_some());
+        // Renewing an existing session does not evict another one.
+        t.open("kim", ip(1), b, at(2_101), len);
+        assert_eq!(t.sessions.len(), MFA_MAX_SESSIONS);
+        // Later, expired sessions are swept first.
+        t.open("kim", ip(6000), b, at(1_000 + 3_600 + 600), len);
+        assert!(t.sessions.len() < MFA_MAX_SESSIONS, "{}", t.sessions.len());
+        // Another binding (token or secret replaced) or a clock jump back
+        // ends a session.
+        t.open("kim", ip(7000), b, at(5_000), len);
+        assert!(t
+            .session("kim", ip(7000), &[8u8; 32], at(5_001), len)
+            .is_none());
+        t.open("kim", ip(7001), b, at(5_000), len);
+        assert!(t.session("kim", ip(7001), &b, at(4_999), len).is_none());
+        assert!(t.session("kim", ip(7001), &b, at(5_000), len).is_none());
+    }
+
+    #[test]
+    fn replay_entries_are_pruned_only_when_they_no_longer_matter() {
+        let mut t = MfaTable::default();
+        assert!(t.accept("kim", 100, 100));
+        assert!(!t.accept("kim", 100, 100));
+        assert!(!t.accept("kim", 99, 100));
+        assert!(t.accept("kim", 101, 101));
+        for i in 0..MFA_REPLAY_PRUNE_AT {
+            assert!(t.accept(&format!("t{i}"), 10, 10));
+        }
+        // Pruned at step 1000: every entry older than the window goes,
+        // a live one would stay.
+        assert!(t.accept("lee", 1_000, 1_000));
+        assert_eq!(t.last_step.len(), 1);
+        assert!(!t.accept("lee", 999, 1_000));
     }
 }
