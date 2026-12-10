@@ -363,6 +363,106 @@ async fn raw_requests_are_encrypted() {
     assert!(start_with(&cfg, opts(&e.clock)).await.is_err());
 }
 
+/// A 32-byte key file (hex, mode 0600) named `name` in the test directory.
+fn raw_key_file(e: &Env, name: &str) -> std::path::PathBuf {
+    let key = e._dir.path().join(name);
+    std::fs::write(&key, hex::encode([9u8; 32])).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    key
+}
+
+/// Turning raw storage on later must not change the audit chain key. A
+/// database that was started without a raw-body key keeps the key file
+/// next to it: the rows written before still verify (under a key derived
+/// from the new raw-body key an intact audit trail would be reported as
+/// tampered with), and new rows continue the same chain.
+#[tokio::test]
+async fn enabling_raw_storage_later_keeps_the_audit_chain_key() {
+    let mut e = env();
+    let key_file = e._dir.path().join("h.db.chain.key");
+
+    // As installed: no raw-body key, the chain key is the file next to
+    // the database.
+    let (sink, handle) = start_with(&e.cfg, opts(&e.clock)).await.unwrap();
+    publish(
+        &sink,
+        &event(EventKind::InboundBlocked, "10.0.0.1", &e.clock),
+    )
+    .await;
+    sink.flush().await.unwrap();
+    sink.store()
+        .log_admin_access_from(
+            "ops",
+            "POST /admin/blocks",
+            None,
+            Some(201),
+            Some("10.0.9.7".parse().unwrap()),
+        )
+        .await
+        .unwrap();
+    assert!(sink.store().verify_chain().await.unwrap().ok);
+    handle.shutdown().await;
+    let key_before = std::fs::read(&key_file).expect("chain key file next to the database");
+
+    // The operator turns raw storage on (restart).
+    e.cfg.store_raw = true;
+    e.cfg.raw_encryption_key_file = Some(raw_key_file(&e, "raw.key"));
+    let (sink, handle) = start_with(&e.cfg, opts(&e.clock)).await.unwrap();
+    assert!(sink.is_persistent(), "{:?}", sink.status());
+    let rep = sink.store().verify_chain().await.unwrap();
+    assert!(rep.ok, "the rows written before still verify: {rep:?}");
+    assert_eq!(std::fs::read(&key_file).unwrap(), key_before);
+    // Raw bodies are stored (encrypted with the raw-body key) and new rows
+    // continue the chain.
+    let ev = event(EventKind::InboundBlocked, "10.0.0.2", &e.clock);
+    sink.store_raw(ev.request_id.unwrap(), b"secret prompt")
+        .unwrap();
+    publish(&sink, &ev).await;
+    sink.flush().await.unwrap();
+    let page = sink
+        .store()
+        .list_events(&EventFilter::default())
+        .await
+        .unwrap();
+    let raw_ref = page
+        .items
+        .iter()
+        .find_map(|i| i.row.raw_ref.clone())
+        .expect("raw body stored");
+    assert_eq!(
+        sink.store().read_raw(&raw_ref).await.unwrap().unwrap(),
+        b"secret prompt"
+    );
+    let rep = sink.store().verify_chain().await.unwrap();
+    assert!(rep.ok, "{rep:?}");
+    assert_eq!(sink.status().integrity, "ok", "{:?}", sink.status());
+    handle.shutdown().await;
+
+    // A database that starts with a raw-body key has no key file: the key
+    // stays derived from the raw-body key across restarts.
+    let mut e = env();
+    let key_file = e._dir.path().join("h.db.chain.key");
+    e.cfg.store_raw = true;
+    e.cfg.raw_encryption_key_file = Some(raw_key_file(&e, "raw.key"));
+    for round in 0..2 {
+        let (sink, handle) = start_with(&e.cfg, opts(&e.clock)).await.unwrap();
+        publish(
+            &sink,
+            &event(EventKind::InboundBlocked, "10.0.0.3", &e.clock),
+        )
+        .await;
+        sink.flush().await.unwrap();
+        let rep = sink.store().verify_chain().await.unwrap();
+        assert!(rep.ok, "round {round}: {rep:?}");
+        handle.shutdown().await;
+        assert!(!key_file.exists(), "round {round}: no key file is created");
+    }
+}
+
 #[tokio::test]
 async fn batched_writes_keep_the_chain_and_isolate_a_bad_event() {
     let e = env();

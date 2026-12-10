@@ -1230,8 +1230,24 @@ fn key_file_source(p: &std::path::Path) -> Result<KeySource, OpenError> {
     }
 }
 
-/// Chain key: dedicated key file, else derived from the raw-body key, else
-/// a key file next to a SQLite database file, else (in-memory) random.
+/// The key file next to a SQLite database file (`<db>.chain.key`).
+fn chain_key_beside_db(cfg: &HistoryConfig) -> Option<PathBuf> {
+    let mut name = db::sqlite_file_path(&cfg.url)?.as_os_str().to_owned();
+    name.push(".chain.key");
+    Some(PathBuf::from(name))
+}
+
+/// Chain key: dedicated key file, else the key file that already exists
+/// next to the SQLite database file, else derived from the raw-body key,
+/// else a new key file next to the database, else (in-memory) random.
+///
+/// A key file that exists next to the database is the key the existing
+/// rows were chained with, so it stays the chain key when a raw-body key
+/// is configured later (`history.raw_encryption_key_file`, to turn on
+/// `history.store_raw`): switching to a key derived from the raw-body key
+/// at that point would make every existing row fail verification and
+/// report an intact audit trail as tampered with. A database that was
+/// started with a raw-body key has no key file and keeps the derived key.
 fn resolve_chain_key(
     cfg: &HistoryConfig,
     opts: &HistoryOptions,
@@ -1239,6 +1255,16 @@ fn resolve_chain_key(
 ) -> Result<KeySource, OpenError> {
     if let Some(p) = &opts.chain_key_file {
         return key_file_source(p);
+    }
+    if let Some(p) = chain_key_beside_db(cfg).filter(|p| p.exists()) {
+        if raw_key.is_some() {
+            tracing::info!(
+                path = %p.display(),
+                "the audit chain keeps the key file it was started with; \
+                 history.raw_encryption_key_file encrypts stored raw bodies only"
+            );
+        }
+        return key_file_source(&p);
     }
     if let Some(k) = raw_key {
         return Ok(KeySource::Ready(ChainKey::derive_from(k)));
@@ -1248,10 +1274,7 @@ fn resolve_chain_key(
             .map(KeySource::Ready)
             .map_err(|e| OpenError::Unavailable(e.to_string()));
     }
-    if let Some(db) = db::sqlite_file_path(&cfg.url) {
-        let mut name = db.as_os_str().to_owned();
-        name.push(".chain.key");
-        let p = PathBuf::from(name);
+    if let Some(p) = chain_key_beside_db(cfg) {
         tracing::warn!(
             path = %p.display(),
             "no dedicated audit chain key configured; using a key file next to the database \
