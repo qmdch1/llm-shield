@@ -24,11 +24,11 @@ Use synthetic data. Never send real secrets, personal data or confidential promp
 Report privately (security vulnerabilities):
 
 - **Detection bypass**: input that gets an attack Shield claims to block (prompt injection, jailbreak, protocol attack, special tokens, hidden text in images, audio or documents) through to the model with the default configuration or a documented one. This includes encoding, normalisation, chunking and streaming tricks. A bypass that works on default settings works on every such deployment, so it is in scope even if it is "just a prompt".
-- **Data leaving past the guards**: secrets, personal data, canaries or the system prompt getting past response DLP, the egress guard or request-context binding.
-- **Authentication and authorisation**: getting past client authentication (API keys, mTLS, JWT), the admin API (tokens, `allowed_hosts`) or the egress allowlist.
+- **Data leaving past the guards**: secrets, personal data, canaries or the system prompt getting past response DLP, the egress guard or request-context binding; a value of a kind the request-side DLP (`inbound.dlp`) is configured to block or mask reaching the model in a form the documentation says is covered.
+- **Authentication and authorisation**: getting past client authentication (API keys, mTLS, JWT), the admin API (tokens, their roles, expiry and networks, `allowed_ips`, `allowed_hosts`) or the egress allowlist. A lower admin role doing what the role table reserves for a higher one counts, and so does an expired token that still works.
 - **Auto-block**: escaping an active block, or getting someone else blocked (for example by spoofing `X-Forwarded-For` or the signed user header with `trusted_proxies` and `signed_user_header` configured as documented).
 - **Crashes and resource exhaustion from request input**: a request, or a small number of them, that crashes or hangs Shield, or uses memory or CPU well beyond the configured limits (parser bugs, decompression bombs, media files).
-- **Integrity and confidentiality of stored data**: changing the history database without the hash chain noticing, reading the sealed Responses API state without its key, or reading secrets Shield holds.
+- **Integrity and confidentiality of stored data**: changing the history database (events, block history, the admin audit trail) without the hash chain noticing, reading stored raw requests without the `admin` role or without the key, reading the sealed Responses API state without its key, reading secrets Shield holds, or prompt text, API keys or tokens appearing in logs, access records or syslog messages.
 - **Supply chain**: getting an unverified model file, release binary or install script accepted (Shield checks SHA-256 hashes and build-provenance attestations).
 
 If you are not sure whether something is in scope, report it privately anyway.

@@ -12,9 +12,10 @@ This is the result of turning [03. Rust Design](03-rust-design.md) into actual c
 | `shield-media` | Media inspection in pure Rust: safe image decoding (PNG, JPEG, GIF, WebP, BMP, TIFF) and re-encoding, PaddleOCR (Korean, English, Chinese, Japanese by default; opt-in Latin, Cyrillic, Arabic, Devanagari, Thai, Greek, Tamil, Telugu) on `tract`, audio decoding (WAV, MP3, FLAC, Ogg, MP4 / AAC through Symphonia) / 16 kHz normalisation / Whisper speech-to-text, document parsing (PDF, OOXML, ODF, RTF, HWP / HWPX, legacy Office DOC / XLS / PPT, e-mail, WMF / EMF pictures, text in UTF-8 and legacy encodings) with hidden-text and structural signals, pinned and SHA-256-verified model registry (`models.rs`). No dependency on other Shield crates | Implemented |
 | `shield-detect` | Normalization (NFKC, zero-width, confusables, Korean, decoding variants), rule detectors (injection EN/KO and override / extraction phrasings in other languages, with user self-override handling, special token detect/neutralize, structure) | Implemented |
 | `shield-policy` | `WeightedPolicy` (detector and stage weights, per-category aggregation) | Implemented |
-| `shield-history` | History DB (SQLite, schema v3), hash chain, outbox, non-blocking `EventSink`; degrades to a bounded in-memory store instead of blocking startup, disk watermarks | Implemented |
+| `shield-history` | History DB (SQLite, schema v4), hash chain, outbox, non-blocking `EventSink`, access records (`RequestRecorder`) and encrypted raw evidence; degrades to a bounded in-memory store instead of blocking startup, disk watermarks | Implemented |
+| `shield-siem` | Syslog forwarding (RFC 5424 / 3164, CEF / JSON, UDP / TCP / TLS) of security events, the admin audit trail and access records; bounded per-target queues, background senders | Implemented |
 | `shield-notify` | webhook delivery (HMAC signature), retry, circuit breaker, digest, per-target rate limit, `allowed_nets`; delivery settings reconfigurable on reload | Implemented |
-| `shield-dlp` | Response DLP (PII, secrets, canary, system prompt leak, exfil links, Unicode smuggling) | Implemented |
+| `shield-dlp` | Response DLP (PII, secrets, canary, system prompt leak, exfil links, Unicode smuggling); request-side DLP engine (`PromptDlp`: PII, secrets, keywords) | Implemented |
 | `shield-block` | Auto-block `BlockList` (identity priority, strikes from attack evidence only, shared-IP policy, tiered blocking, release forgives, kernel drop via `nft -f -` with restore on restart; thresholds and ladder reconfigurable on reload) | Implemented |
 | `shield-admin` | Admin API (`listen.admin`, Bearer token = `admin.tokens` or the `SHIELD_ADMIN_TOKEN` environment variable, at least 16 characters; `/admin/status`, failed-login lockout per IPv4 address or IPv6 /64 with 127.0.0.0/8 as one client, `/admin/metrics` in JSON and Prometheus text, `POST /admin/reload`; tokens and allowed hosts rotated on reload) | Implemented |
 | `bin/shield` | CLI (`--config`, `--check`, `--hash-key`, `shield models fetch \| verify`, `shield reload`), assembly, configuration reload (`reload.rs`), pre-flight (optional components disable themselves), graceful shutdown (`listen.shutdown_grace_s`); the admin commands and `shield doctor` send no environment secret on the strength of a `./shield.yaml` from the current directory that others can change | Implemented |
@@ -58,6 +59,10 @@ SIGHUP, `POST /admin/reload` and `shield reload` reload the configuration (`bin/
 | `EventSink` | `Registry::with_sink` | Receives every `SecurityEvent`. It is awaited in order before the response, so enqueue quickly and return. Register the history sink first |
 | `BlockList` | `Registry::with_blocklist` | `is_blocked`, `record_violation`, `record_auth_failure`. Immediate block signals, identity priority, `never_block_ip`, and tiered blocking are decided by the implementation. When a block occurs it returns `BlockInfo`, and the proxy emits a `principal.quarantined` event |
 | `ActiveRequestTable` | `Registry::with_active_requests` | In-flight requests (DashMap). The egress guard shares the same instance |
+| `PromptInspector` | `Registry::with_prompt_inspector` | Request-side DLP: `scan(text)` returns `PromptMatch { span, kind, action, replacement, finding }`. Pure and thread-safe; the proxy applies the result |
+| `RequestRecorder` | `Registry::with_recorder` | Receives one `AccessRecord` per finished API request; `stores_raw()` / `store_raw()` for raw evidence. Called from the response path: enqueue and return |
+| `AdminAuditSink` | `AdminState::with_audit_sink` | Receives one `AdminAuditRecord` per admin API request (never a token) |
+| `InspectCache` | `Registry::with_inspect_cache` | Shared cache of inbound inspection results (sized by `inbound.inspect_cache_mb`) |
 
 Registration example (`build_registry` in `bin/shield/src/main.rs`):
 
@@ -116,6 +121,24 @@ Every non-text input is inspected inside Shield before it is forwarded; attacks 
 | Service | Implemented: verdict cache, concurrency slots, queue wait, per-kind deadlines, fail-closed error codes, `shield models fetch \| verify`, Docker image with models, `shield doctor` and `--check` report |
 | Policy | Remote image URLs and file ids / URLs always refused; no uninspected path (`allow_uninspected` is a configuration error) |
 
+## 2026-12 Enterprise Round
+
+What changed in the code for the enterprise release (operator view: [INSTALL.md](INSTALL.md#8-enterprise-deployment)).
+
+| Area | Where | Notes |
+|---|---|---|
+| Admin roles | `shield-admin/src/rbac.rs` (`PERMISSIONS`), `shield-config` `AdminTokenConfig` | One table of `(method, route template, minimum role)`, exhaustive and deny by default; a unit test fails when a registered route has no entry. Expiry is checked per request. `AdminAuditSink` (core) gets one `AdminAuditRecord` per request |
+| Admin audit trail | `shield-history` schema v4, `HistoryStore::log_admin_access_from` | `client_ip` is part of the hashed chain content only when a row has one, so rows of older releases keep their hashes |
+| Access records | `shield-proxy/src/access.rs`, `shield-core/src/access.rs` | `AccessTable` holds one `Trace` per in-flight request; `Pending` (a guard) and the `Recorded` body wrapper write the `AccessRecord` exactly once: when the body ends, fails or is dropped, or when the handler future is dropped (499). `VerdictSink` is an `EventSink` that turns the request's events into its verdict. Nothing is traced without a `RequestRecorder` |
+| Raw evidence | `handler.rs` `store_raw_evidence`, `HistorySink::store_raw` | Before the `inbound.blocked` / `inbound.alert` event of a detector, up to 1 MiB, encrypted; read by `GET /admin/events/{id}/raw` (admin) |
+| Request-side DLP | `shield-proxy/src/prompt_dlp.rs` (step 9b), `shield-dlp/src/prompt.rs` | The engine (`PromptInspector`) only finds; the proxy decides what is judged (`roles`, `scope`), refuses or records, and rewrites the forwarded body (OpenAI, native Ollama and native Responses shapes). Never a strike |
+| Client texts | `shield-config/src/messages.rs`, `ApiError`, `sse.rs` `block_now` | `messages.stream_notice` puts the notice into the chunk that ends a blocked stream |
+| SIEM | `crates/shield-siem` | `start()` returns a handle with an `EventSink`, an `AdminAuditSink` and a `RequestRecorder`; one bounded queue and one sender task per target; publishing never does I/O. An optional component (`preflight::SIEM`) |
+| Status | `shield-admin` `with_status_source`, `COMPONENTS_KEY` | Sources add keys to `/admin/status`; a non-empty `components` makes `ok` false and `shield_degraded` 1 |
+| Inspection speed | `shield-detect` normalizer, `shield-core/src/inspect_cache.rs`, `pipeline.rs` | Normalizer hot paths rewritten with identical output (a frozen reference implementation and differential tests guard it); `InspectCache` keeps per-identity results of inspected segments, never of the joined-text jobs; hits are not charged to the detect budget |
+| Compliance | `bin/shield/src/compliance.rs`, `init.rs`, `hardening.rs` | 29 checks with English and Korean texts; `--profile enterprise`; core dumps disabled at start (`SHIELD_ALLOW_CORE_DUMPS=1` to keep them) |
+| Packaging | `deploy/packaging`, `deploy/offline`, `scripts/` | nfpm rpm / deb, offline bundle and installer, `THIRD-PARTY-LICENSES.md` generator with a CI check |
+
 ## Tests
 
 `cargo test --workspace`. `crates/shield-proxy/tests/` starts a mock upstream (axum) and Shield on 127.0.0.1:0 and verifies pass-through (normal and streaming), authentication failure, rate limit, path blocking, body size, forbidden parameters, detector blocking, mid-stream blocking, response masking, shadow mode, and fail-closed/open. The test detector, inspector, and sink implementations (`tests/common/mod.rs`) also serve as usage examples of the extension points.
@@ -123,6 +146,9 @@ Every non-text input is inspected inside Shield before it is forwarded; attacks 
 ## Not Yet Done
 
 - PostgreSQL history driver (`history.driver: postgres` is accepted but only SQLite is implemented)
+- Clustering: instances share no state (block list, rate limits, history); see [INSTALL.md](INSTALL.md#high-availability-and-sizing)
+- Admin authentication beyond bearer tokens (no SSO / LDAP / MFA), no web console
+- Signed rpm / deb packages; installation tested on real RHEL / Ubuntu hosts
 - Reloading every setting: only the reloadable keys apply without a restart, see [INSTALL.md](INSTALL.md#reloading-the-configuration)
 - Accurate token counting (input tokens are estimated from character count; quotas are corrected using the upstream `usage`)
 - Media inspection gaps: video (frame-sampled OCR, audio track; D121), Opus, Speex and other audio codecs, HEIC / AVIF / ICO images (no acceptable pure-Rust decoder), encrypted / DRM HWP and encrypted documents, HWP 3, Word 2, Excel 4 and older, PowerPoint 95, Visio, pictures inside Word 6/95 files, WMF device-dependent bitmaps / PICT / SVM pictures, Vietnamese tone marks and OCR of scripts that have no model (the opt-in scripts of `inbound.media.inspect.languages` cover Latin, Cyrillic, Arabic, Devanagari, Thai, Greek, Tamil and Telugu), defenses against adversarial image and audio perturbation (only weakened by re-encoding and normalisation)

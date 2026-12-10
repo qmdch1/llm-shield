@@ -97,6 +97,16 @@ Shield only protects traffic that goes through it. Clients must not be able to r
 
 Re-run `shield doctor` after the user approves and applies these; `bypass` should turn `ok`.
 
+### Enterprise installs (security review, air-gapped hosts)
+
+When the user asks for an install that has to pass a security review, or the host has no internet access, use the enterprise path instead of `shield start`:
+
+- Install from the offline bundle (`sh install-offline.sh --require-signature`) or the rpm / deb; they write no configuration and start nothing.
+- `shield init --profile enterprise --upstream <URL> --tls-cert FILE --tls-key FILE` (TLS is required on a non-loopback listener). It writes an `admin` and an `auditor` token (365 days) under `secrets/` and never prints them: report the paths.
+- **ASK FIRST** before changing what users may send: the profile turns on request-side DLP (resident registration and card numbers are refused with 403 `sensitive_data_blocked`).
+- `chown -R shield:shield /etc/shield /var/lib/shield`, `shield --check`, start the service, `shield doctor --self-test`, then `shield doctor --compliance` and report every `FAIL`, `WARN` and `MANUAL` line. The self-check is not a certification: say so.
+- Per-person admin tokens, SIEM forwarding and the acceptance test: `docs/INSTALL.md` section 8; Korean operator guides: `docs/ko/`.
+
 ### Step 6: report back to the user
 
 Give them, in this order:
@@ -129,4 +139,4 @@ B="$HOME/shield-backup-$(date +%F)"; mkdir -p -m 0700 "$B" && cp -a /etc/shield 
 
 ## For contributors
 
-Workspace layout and request flow: `docs/08-implementation.md`. Full config reference: `config/shield.example.yaml`. Before committing: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`. MSRV 1.94. No `unsafe`. Full rules: `CONTRIBUTING.md`. If you find a way past Shield (detection bypass, leak, authentication bypass, crash from request input), tell the user to report it privately as described in `SECURITY.md`; never put it in a public issue, pull request or commit message.
+Workspace layout and request flow: `docs/08-implementation.md` (the enterprise round there lists where admin roles, access records, request-side DLP, SIEM forwarding and the inspection cache live). Full config reference: `config/shield.example.yaml`. A new admin route needs an entry in `shield-admin/src/rbac.rs` `PERMISSIONS` (a test fails without one); a new configuration key is restart-only unless it is added to `RELOADABLE` in `shield-config/src/reload.rs` with test data; an optional component that cannot start disables itself and reports through `announce_degraded`, it never stops Shield; a change to what a chained table hashes must leave existing rows verifiable. Before committing: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`. MSRV 1.94. No `unsafe`. Full rules: `CONTRIBUTING.md`. If you find a way past Shield (detection bypass, leak, authentication bypass, crash from request input), tell the user to report it privately as described in `SECURITY.md`; never put it in a public issue, pull request or commit message.

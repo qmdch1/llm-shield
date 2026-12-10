@@ -198,8 +198,9 @@ events(
   prev_hash, hash            -- hash chain
 )
 findings(event_id FK, detector, rule_id, category, method, score, evidence)
-request_log(request_id PK, ts, key_id, user_id, client_ip, model,
-            prompt_tokens, completion_tokens, latency_ms, verdict)   -- metadata for all requests (no raw text)
+request_log(request_id PK, ts, key_id, user_id, client_ip, model, path, status,
+            prompt_tokens, completion_tokens, latency_ms, verdict)   -- access records: one per finished API request (no raw text)
+raw_requests(id PK, request_id, ts, nonce, ciphertext)               -- history.store_raw: bodies of detected requests, AES-256-GCM
 notify_targets(id PK, url, secret_enc, min_severity, types JSON, enabled, created_at, source)  -- source: config | api
 deliveries(id PK, event_id FK, target_id FK, status, attempts,
            next_attempt_at, last_http_status, last_error, delivered_at)
@@ -214,7 +215,9 @@ block_history(
 active_blocks(target PK, level, until, until_ms, strike_count, last_event_id, created_at,
               kernel_drop)   -- current state, not chained; kernel_drop (schema v3): 1/0 = qualifies for
                              -- auto_block.kernel_drop, NULL = written before v3
-admin_access_log(id PK, ts, admin_id, endpoint, query)   -- admin query log
+admin_access_log(id PK, ts, admin_id, endpoint, query, status,
+                 client_ip,                               -- schema v4: the TCP peer; NULL for older rows
+                 seq, prev_hash, hash)                    -- its own hash chain
 ```
 
 ## 6. Query API
@@ -222,6 +225,10 @@ admin_access_log(id PK, ts, admin_id, endpoint, query)   -- admin query log
 ```
 GET  /admin/events?from=&to=&severity=&type=&ip=&user_id=&key_id=&rule_id=&category=&cursor=
 GET  /admin/events/{id}                       # includes findings and delivery history
+GET  /admin/events/{id}/raw                   # admin role only: the stored raw request (history.store_raw), 404 without one
+GET  /admin/requests?from=&to=&ip=&user_id=&key_id=&model=&verdict=&status=&cursor=&limit=   # access records
+GET  /admin/whoami                            # id, role, expires_at and permissions of the token
+GET  /admin/audit/access-log?limit=           # the admin audit trail: admin_id, client_ip, endpoint, query, status
 GET  /admin/stats?group_by=category|key_id|day
 GET  /admin/stats/top-attackers?days=7
 GET  /admin/blocks?active=true
@@ -238,7 +245,11 @@ POST /admin/reload                            # re-read the config file: 200 app
 
 `POST /admin/blocks/{target}/release` also clears the principal's strikes, escalation level and risk score ([06](06-auto-block.md)).
 
-The `shield blocks`, `why`, `unblock`, `block` and `events` commands call these endpoints (token from `SHIELD_ADMIN_TOKEN` or `secrets/admin-token`; `--json` prints the raw response; a `SHIELD_ADMIN_TOKEN` shorter than 16 characters is not accepted by the admin API), also inside the container: `docker compose exec shield shield unblock <target> --note "..."`. A `./shield.yaml` that was only picked up from the current directory and that other users can change does not get the token ([INSTALL.md](INSTALL.md#admin-commands-config-and-token)).
+Roles: every `GET` above except `/admin/events/{id}/raw` needs `auditor`; block, release, forgive, retry and reload need `operator`; the rest needs `admin` ([INSTALL.md](INSTALL.md#admin-roles-and-tokens)).
+
+**Access records.** One row per finished API request, written when the response body is done: also for refused requests (401, 403, 404, 429), responses blocked or masked by the response DLP, and requests the client abandoned (status 499 when no response was sent). `/healthz` is not recorded. `verdict` is the strongest decision of the request: `block` > `redact` > `alert` > `error` > `allow` (shadow-mode decisions count as `alert`). Token counts are the model server's own usage when it reports one, else Shield's input estimate. The writer is batched and separate from the event writer; a full queue drops records and counts them (`shield_history_request_log_dropped_total`).
+
+The `shield blocks`, `why`, `unblock`, `block`, `events` and `requests` commands call these endpoints (token from `SHIELD_ADMIN_TOKEN` or `secrets/admin-token`; `--json` prints the raw response; a `SHIELD_ADMIN_TOKEN` shorter than 16 characters is not accepted by the admin API), also inside the container: `docker compose exec shield shield unblock <target> --note "..."`. A `./shield.yaml` that was only picked up from the current directory and that other users can change does not get the token ([INSTALL.md](INSTALL.md#admin-commands-config-and-token)).
 
 **Failed logins.** 10 failures within 60 s lock a client out for 60 s; the lockout doubles on each repeat, up to 15 minutes. While locked out, every request of that client gets 429 with `Retry-After`, also one with a correct token, so a guess is never confirmed. A client is an IPv4 address (all of 127.0.0.0/8 is one client, and an IPv4-mapped IPv6 address counts as the IPv4 address) or an IPv6 /64. The trade-off is that anyone who shares your address or /64 can lock you out for up to 15 minutes: wait it out, or connect from another client address. At most 4096 clients are tracked. When the table is full, expired entries are evicted; if all are still live, a new client is not tracked (and so never locked out) and a warning is logged at most once a minute (`admin API: failed-authentication table is full (every tracked client failed within the last minute or is locked out); failures from new clients are not counted and do not lock them out`). There is deliberately no shared bucket for such clients, so a full table cannot be used to lock everyone out. The lockout warning (`admin API: too many failed authentications; client locked out`) carries a `client` field such as `2001:db8::/64` or `127.0.0.0/8`; audit rows keep the full peer address.
 
@@ -248,10 +259,31 @@ The `shield blocks`, `why`, `unblock`, `block` and `events` commands call these 
 - **Key files** (`history.raw_encryption_key_file`, the chain key): group- or world-readable files are accepted with a warning (`chmod 600`); files writable by others are refused and history degrades as above.
 - **Verification** is incremental from the last signed checkpoint, so it stays cheap on a large history. A full walk of the whole chain runs only through `GET /admin/audit/verify`; it is single-flight and rate limited (429 while another run is in progress or too soon after the last).
 - **Disk protection.** `history.min_free_disk_mb` (default 1024) and `history.min_free_disk_pct` (default 2): below the smaller of the two watermarks non-critical events, request-log rows and raw bodies are not written, a `system.degraded` event is raised, and writing resumes by itself when space returns. `history.max_db_mb` (default 0 = off) removes the oldest events early when the database exceeds the cap, with a signed retention anchor. It never removes the newest 1000 events or anything from the last hour, runs one trim at a time, and pauses (ERROR + `system.degraded` component `history_db_size`) when the cap cannot be reached by removing old events, so with a very small cap the database may stay above it. The SQLite WAL is capped at 64 MiB.
-- **Admin audit.** A state-changing admin request (block, release, notify target change, checkpoint) is refused with 503 when its audit row cannot be written. Failed admin logins are throttled per client (10 a minute, then 429; see "Failed logins" above).
+- **Admin audit.** A state-changing admin request (block, release, notify target change, checkpoint) is refused with 503 when its audit row cannot be written. Failed admin logins are throttled per client (10 a minute, then 429; see "Failed logins" above). Every row carries the token id and the client address; denied requests (role, token network) are rows with the token id and status 403.
+- **Chain key.** The audit chain key is `<db>.chain.key` next to the database. Only a database that was created with `history.raw_encryption_key_file` already set has no such file and derives the key from the raw-body key: there, replacing or removing that key makes the existing rows fail verification. Configuring a raw-body key later does not change the chain key.
 
 ## 8. Retention and Privacy
 
 - `events` are kept for 365 days and `request_log` for 90 days by default, then automatically deleted. `history.retention` values are clamped: 0 becomes 1 day and anything above 36500 is lowered to 36500 (with a warning).
-- Raw prompts are not stored by default. If `store_raw: true` is enabled for forensics, they are encrypted with AES-GCM and stored in a separate table.
+- Raw prompts are not stored by default. If `store_raw: true` is enabled for forensics, the body (up to 1 MiB) of a request that a detector blocked or alerted on is encrypted with AES-256-GCM (`history.raw_encryption_key_file`, required) and stored in a separate table for as long as `request_log` rows. Only the `admin` role can read it back, and the read is audited. Requests refused by the request-side DLP and response-side detections store no body.
 - IP addresses and user IDs may be treated as personal information, so access to the admin API is permission-controlled and queries are logged.
+
+## 9. Syslog forwarding to a SIEM
+
+The `siem` section sends every security event, the admin audit trail (`siem.admin_audit`, type `admin.audit`) and, opt-in, one message per finished API request (`siem.access_log`, type `request.log`) to log collectors as syslog. Configuration, delivery behaviour and state: [INSTALL.md](INSTALL.md#siem-syslog); complete field tables with sample messages: [ko/siem.md](ko/siem.md).
+
+- Header: RFC 5424 (default; MSGID is the message type) or RFC 3164. PRI is the target's `facility` and the syslog severity of the message (critical 2, high 3, medium 4, low 5, info 6). The RFC 3164 timestamp is UTC without a zone: read the time from the payload (`rt`, `occurred_at`) when the collector assumes local time.
+- Transport: UDP (one datagram per message, cut at 1400 bytes, no guarantee), TCP, or TLS (RFC 5425; the collector's certificate is always verified). TCP / TLS framing: `newline` or `octet_counting`.
+- Payload `cef`: `CEF:0|LLM Shield|shield|<version>|<signature id>|<name>|<severity>|<extensions>`.
+
+| | Security event | `admin.audit` | `request.log` |
+|---|---|---|---|
+| Signature id | first rule id, else the event type | `admin.audit` | `request.log` |
+| Name | event type | outcome: `allowed`, `denied`, `unauthenticated`, `rejected` | verdict: `allow`, `alert`, `redact`, `block`, `error` |
+| Severity (0-10) | info 1, low 3, medium 5, high 8, critical 10 | allowed 1, otherwise 5 | block 5, alert / redact 3, allow / error 1 |
+| Extensions | `rt`, `externalId` (event id), `act`, `src`, `suser`, `dvchost`, `cs1` keyId, `cs2` rules, `cs3` category, `cs4` requestId, `cs5` stage, `cn1` score, `flexString1` shadow, `flexString2` blockTarget, `cs6` model, `request`, `msg` | `rt`, `outcome`, `suser` (token id), `src`, `dvchost`, `requestMethod`, `cs1` role, `cn1` status, `request`, `cs2` query | `rt`, `outcome`, `src`, `suser`, `dvchost`, `requestMethod`, `cs1` keyId, `cs2` promptTokens, `cs3` completionTokens, `cs4` requestId, `cn1` status, `cn2` latencyMs, `flexString1` stream, `cs6` model, `request` |
+
+- Payload `json`: one object per message with stable field names (`version`, `type`, `occurred_at`, `node`, ...). An event carries `event_id`, `severity`, `action`, `stage`, `shadow`, `score`, `reason`, `request{request_id, key_id, user_id, client_ip, peer_ip, path, model}` and `findings[]`; `admin.audit` carries `admin_id`, `role`, `peer_ip`, `method`, `endpoint`, `query`, `status`, `outcome`; `request.log` carries `request_id`, `verdict`, `status`, `method`, `path`, `model`, `stream`, `key_id`, `user_id`, `client_ip`, `peer_ip`, `prompt_tokens`, `completion_tokens`, `latency_ms`. Parsers must ignore unknown fields.
+- A request and its events share the request id (`cs4` / `request_id`), which is also the client's `x-request-id` header.
+- Messages longer than `max_message_bytes` are cut: CEF shortens `msg` first, JSON sets `"truncated": true`.
+- The forwarded copy never carries more than the stored event: masked evidence excerpts, never a prompt or a response.

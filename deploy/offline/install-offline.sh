@@ -411,10 +411,13 @@ if [ ! -f "$ROOT$CONFIG" ]; then
 
 Next steps (as root):
   $S init --upstream http://127.0.0.1:11434    # your LLM server (or --detect); no --systemd
+                                                # for a security review add: --profile enterprise --tls-cert FILE --tls-key FILE
   chown -R shield:shield /etc/shield /var/lib/shield
   $S models verify --dir $MODELS_DIR
   systemctl enable --now shield
   SHIELD_API_KEY=\$(cat /etc/shield/secrets/client-api-key) $S doctor --self-test
+  $S doctor --compliance                        # the compliance self-check (--lang ko)
+Guides: docs/INSTALL.md (section 8) and docs/ko/ in this bundle.
 NEXT
 else
     cat <<NEXT

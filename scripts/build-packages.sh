@@ -134,7 +134,7 @@ DOC="$STAGE/root/usr/share/doc/llm-shield"
 mkdir -p "$STAGE/root/usr/bin" "$STAGE/root/usr/lib/systemd/system" "$DOC/docs" "$DOC/config" "$STAGE/scripts" "$STAGE/pkg"
 cp "$BINARY" "$STAGE/root/usr/bin/shield"
 cp "$SRC/LICENSE" "$SRC/NOTICE" "$SRC/THIRD-PARTY-LICENSES.md" "$DOC/"
-for f in "$SRC/README.md" "$SRC/SECURITY.md"; do
+for f in "$SRC/README.md" "$SRC/SECURITY.md" "$SRC/CHANGELOG.md"; do
     [ ! -f "$f" ] || cp "$f" "$DOC/"
 done
 cp "$SRC"/docs/*.md "$DOC/docs/"

@@ -115,6 +115,8 @@ cp "$BINARY" "$B/shield"
 chmod 755 "$B/shield"
 cp "$SRC/deploy/offline/install-offline.sh" "$B/"
 cp "$SRC/deploy/offline/README.md" "$SRC/LICENSE" "$SRC/NOTICE" "$SRC/THIRD-PARTY-LICENSES.md" "$B/"
+# What changed in this release, with the upgrade notes, when the tree has it.
+[ ! -f "$SRC/CHANGELOG.md" ] || cp "$SRC/CHANGELOG.md" "$B/"
 cp "$SRC/deploy/systemd/shield.service" "$B/systemd/"
 cp "$SRC/config/shield.example.yaml" "$B/config/"
 cp "$SRC"/docs/*.md "$B/docs/"

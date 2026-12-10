@@ -7,9 +7,11 @@ A **Rust security proxy** that sits in front of on-prem LLMs (vLLM, Ollama, llam
 - **Inspects images, audio and files**: OCR (Korean, English, Chinese and Japanese by default; more scripts opt-in) of images and scanned pages, speech-to-text of audio, hidden-text extraction of PDF/Office/OpenDocument/RTF/HWP files and e-mail with its attachments, all inside Shield and through the same detectors as typed text; the model receives only what was inspected (re-encoded image, normalised audio, extracted text), attacks are blocked and anything that cannot be inspected is refused. Needs about 1 GB of models: `shield models fetch` (the Docker image includes them).
 - **Honest limits**: adversarial image and audio perturbations are only weakened, not removed; OCR reads Korean, English, Chinese and Japanese by default (Latin with diacritics, Cyrillic, Arabic, Devanagari, Thai, Greek, Tamil and Telugu are opt-in; other scripts are read poorly, and Vietnamese tone marks not at all); video is refused; the Responses API history re-inspected on a continuation is bounded, so the middle of a long chain drops out. See [05, section T](docs/05-defense-techniques.md).
 - **Alerts and history**: blocked events are sent to registered webhook hosts and stored in a tamper-evident (hash-chained) history database.
+- **Keeps personal data out of prompts**: request-side DLP (`inbound.dlp`) blocks or masks resident registration numbers, card numbers, credentials and operator keywords before the model sees them; the refusal names the kind of data that was found, in Korean if configured (`messages`).
+- **Built for a security review**: admin roles with per-person expiring tokens, an access record for every request, syslog forwarding to a SIEM (CEF / JSON), a compliance self-check, rpm / deb packages and an offline bundle. See [Enterprise deployment](#enterprise-deployment).
 - **Operations without restarts**: `shield reload` (or SIGHUP) applies changed keys, certificates, limits, auto-block thresholds and admin tokens while requests keep running; `/admin/metrics` also speaks Prometheus.
 
-> **Status**: the proxy, inbound detection and policy, response DLP, history (hash chain), webhook alerts, auto-block, admin API, Egress Guard, guard-model integration (Llama Guard / TEI), tool-call guard, mTLS / JWT auth, and the one-command setup (`shield start`, `shield set`, `shield status`) are implemented. See [08. Implementation](docs/08-implementation.md). Upgrading from 0.1.0? Defaults and behaviour changed: read [Upgrading from 0.1.0](docs/INSTALL.md#upgrading-from-010) first.
+> **Status**: the proxy, inbound detection and policy, response DLP, history (hash chain), webhook alerts, auto-block, admin API, Egress Guard, guard-model integration (Llama Guard / TEI), tool-call guard, mTLS / JWT auth, and the one-command setup (`shield start`, `shield set`, `shield status`) are implemented. See [08. Implementation](docs/08-implementation.md). The enterprise round adds admin roles, access records, request-side DLP, SIEM forwarding, a compliance self-check and packages ([Enterprise deployment](#enterprise-deployment)). Upgrading? Read [Upgrading](docs/INSTALL.md#6-upgrading) first: the history database schema changes, and coming from 0.1.0 defaults and behaviour changed ([Upgrading from 0.1.0](docs/INSTALL.md#upgrading-from-010)).
 
 ### What Shield inspects
 
@@ -80,6 +82,29 @@ Ollama clients that use the native API (`/api/chat`, ...) need `upstream.flavor:
 
 Make sure clients can no longer reach the LLM server directly (bind it to `127.0.0.1` or firewall its port); otherwise they can bypass Shield. Networking, TLS and client authentication are left to your infrastructure; see the [install guide](docs/INSTALL.md) for Docker, systemd, API keys and TLS.
 
+## Enterprise deployment
+
+For a security review, an air-gapped host or a regulated environment (details: [install guide, section 8](docs/INSTALL.md#8-enterprise-deployment); Korean operator guides: [docs/ko](docs/ko/README.md)):
+
+```sh
+sh install-offline.sh --require-signature          # from the offline bundle (or the rpm / deb): no network access
+shield init --profile enterprise --upstream http://127.0.0.1:11434 \
+  --tls-cert /etc/shield/tls/cert.pem --tls-key /etc/shield/tls/key.pem
+shield doctor --compliance                         # 29 checks mapped to the Korean safety-measures standard and ISMS-P
+```
+
+| Need | What Shield provides |
+|---|---|
+| Separation of duties | Admin roles `admin` / `operator` / `auditor`, one expiring token per person, source-network limits, a hash-chained audit trail with the token id and client address |
+| Access records | One record per API request: who, when, from where, route, model, verdict, tokens; never the prompt (`shield requests`, `GET /admin/requests`) |
+| Personal data in prompts | Request-side DLP: resident registration, card, phone, account, passport and licence numbers, e-mail, credentials, keywords; block, mask or record (`inbound.dlp`) |
+| User-facing notices | Block notices in Korean with a contact line (`messages`); error codes stay stable |
+| Central logging | Syslog to a SIEM: CEF or JSON over UDP, TCP or TLS; events, the admin audit trail and access records (`siem`) |
+| Evidence | Optional encrypted storage of the raw request of a detected attack, readable by the `admin` role only (`history.store_raw`) |
+| Delivery | Static x86_64 binary, rpm / deb, offline bundle with checksums, third-party licence list |
+
+What it does not have: clustering or shared state between instances, a web console, SSO / LDAP / MFA for administrators, and CC, GS or KCMVP certification. `shield doctor --compliance` is a checklist aid, not a certificate.
+
 ## Unblocking a client (false positive or pentest)
 
 The admin commands talk to the running Shield's admin API. The token comes from `SHIELD_ADMIN_TOKEN` (at least 16 characters) or `secrets/admin-token` next to the config (never from a flag); `SHIELD_ADMIN_TOKEN` is not sent on the strength of a `./shield.yaml` from the current directory that other users can change (name it with `--config`). In Docker, run them in the container: `docker compose -f deploy/docker/compose.ollama.yml exec shield shield unblock ...`.
@@ -90,6 +115,7 @@ shield why 203.0.113.7                                     # why: the block, its
 shield unblock 203.0.113.7 --note "false positive, ticket 123"   # release and forgive: strikes, level and risk score are reset
 shield block 203.0.113.7 --for 24h --reason "credential stuffing"   # or --until 2026-12-31T00:00:00Z; without either, until unblocked
 shield events --since 1h --ip 203.0.113.7                  # filters: --rule --category --severity --type --key --user --limit
+shield requests --since 1h --verdict block                  # access records: who, when, from where, result (filters: --ip --key --user --model --status)
 ```
 
 Every command takes `--json`. `--note` and `--reason` are required and written to the admin audit log.
@@ -121,21 +147,32 @@ Every block event is first written to the History DB (SHA-256 hash chain), then 
 
 ## Performance
 
-End-to-end results from the bundled `shield-bench` harness: full inspection pipeline (detection, policy, response DLP, history), mock OpenAI-compatible upstream, 16 concurrent clients, release build with mimalloc, Apple M4 Pro; median of three 10-second runs.
+End-to-end results from the bundled `shield-bench` harness: full inspection pipeline (detection, policy, response DLP, history, one access record per request), mock OpenAI-compatible upstream with zero latency, 16 concurrent clients, release build with mimalloc, plain HTTP, Apple M4 Pro (14 cores); median of three 6-second runs. Latency is the whole round trip through Shield (0.1 to 0.3 ms without it).
 
-| Scenario | Throughput | p50 latency | p99 latency |
-|---|---|---|---|
-| Chat (2 KB response) | ~40,000 req/s | 0.39 ms | 0.63 ms |
-| Streaming (4-char deltas, 2 KB) | ~3,600 req/s | 4.4 ms | 5.4 ms |
-| Attack (blocked with 403) | ~82,000 req/s | 0.19 ms | 0.35 ms |
+| Scenario | Throughput | p50 | p99 |
+|---|---:|---:|---:|
+| Chat, short prompt (2 KB response) | 37,600 req/s | 0.42 ms | 0.69 ms |
+| Streaming (4-char deltas, 2 KB = 512 deltas) | 3,550 req/s | 4.5 ms | 5.4 ms |
+| Attack (blocked with 403) | 79,200 req/s | 0.19 ms | 0.37 ms |
+| Conversation of 8 KB in 8 messages | 6,260 req/s | 2.3 ms | 5.7 ms |
+| Conversation of 32 KB in 16 messages | 2,180 req/s | 7.0 ms | 12.5 ms |
+| Conversation of 128 KB in 40 messages | 605 req/s | 25.4 ms | 41.9 ms |
+| Growing conversations (2 KB per turn, 20 turns), inspection cache off | 1,670 req/s | 9.3 ms | 21.3 ms |
+| Growing conversations, inspection cache on (64 MiB, the default) | 2,470 req/s | 6.3 ms | 12.9 ms |
 
-Streaming latency is the total for 512 deltas sent back to back by a zero-latency mock (about 8.5 µs of inspection per delta); against a real model generating tokens it adds only that per-token cost. The dangerous-code scanner in response DLP (D96, on by default in alert mode) accounts for about 5% of the chat figure.
+Every row but the last was measured with the inspection result cache off (`--inspect-cache-mb 0`), so every byte of every request is inspected: the harness re-sends identical prompts, which the cache would answer from memory. No scenario produced an error response (other than the intended 403s).
 
-Reproduce:
+Compared with the previous release on the same machine in the same session: long conversations are inspected 1.56x (8 KB), 1.77x (32 KB) and 1.83x (128 KB) faster with identical detection results; the cache adds 1.48x on growing conversations; short chat requests are about 5% slower (0.02 ms each) because every request now gets an access record; streaming is unchanged within noise.
+
+Streaming latency is the total for 512 deltas sent back to back by a zero-latency mock; against a real model generating tokens it adds only the per-delta inspection cost. These are numbers from a development laptop, not a server sizing: measure on the target hardware. Sizing notes (CPU, memory, disk per access record): [docs/ko/deployment-ha.md](docs/ko/deployment-ha.md).
+
+Reproduce (all commands: [crates/shield-bench/README.md](crates/shield-bench/README.md)):
 
 ```sh
-cargo run --release -p shield-bench --features mimalloc -- --scenario chat --concurrency 16 --duration 12
-cargo run --release -p shield-bench --features mimalloc -- --scenario stream --concurrency 16 --duration 12
+cargo build --release --locked -p shield-bench --features shield-bench/mimalloc
+target/release/shield-bench --scenario all --inspect-cache-mb 0 --concurrency 16 --duration 6
+target/release/shield-bench --scenario context --context-bytes 131072 --context-turns 40 --inspect-cache-mb 0 --concurrency 16 --duration 6
+target/release/shield-bench --scenario conversation --turn-bytes 2048 --session-turns 20 --inspect-cache-mb 64 --concurrency 16 --duration 6
 ```
 
 ## Documentation
@@ -152,7 +189,9 @@ cargo run --release -p shield-bench --features mimalloc -- --scenario stream --c
 | [08. Implementation](docs/08-implementation.md) | Crate layout, request processing order, extension points |
 | [09. Egress Guard](docs/09-egress-guard.md) | Forward proxy, allowlist, DNS pinning, request binding, deployment |
 | [10. Guard model](docs/10-guard-model.md) | Llama Guard / TEI classifier integration |
-| [Install guide](docs/INSTALL.md) | Binary, Docker, source, client configuration, shutdown and degraded mode, reload, metrics, backups, upgrade, uninstall |
+| [Install guide](docs/INSTALL.md) | Binary, Docker, source, client configuration, shutdown and degraded mode, reload, metrics, backups, upgrade, uninstall, enterprise deployment (packages, enterprise profile, admin roles, request-side DLP, access records, SIEM) |
+| [한국어 문서 (Korean operator guides)](docs/ko/README.md) | 설치(폐쇄망), 운영, 검수 절차, 관리자 권한, 개인정보 보호, SIEM 연동, 컴플라이언스 대응, 구성·이중화·용량 |
+| [Changelog](CHANGELOG.md) | What changed per release, with upgrade notes |
 | [Upgrading from 0.1.0](docs/INSTALL.md#upgrading-from-010) | Changed defaults, new error codes and behaviour changes operators must know |
 | [AGENTS.md](AGENTS.md) | Install procedure for AI agents |
 | [Example config](config/shield.example.yaml) | Full configuration file example |
@@ -162,8 +201,9 @@ cargo run --release -p shield-bench --features mimalloc -- --scenario stream --c
 | Stage | Scope |
 |---|---|
 | Done | Reverse proxy (incl. streaming), auth (API keys, mTLS, JWT), rate limits, rule detection, Korean PII / secret DLP, canaries, webhook alerts, history DB, auto-block, shadow mode, Egress Guard + request-context binding, nftables templates, guard models, tool-call guard, tenant prefix-cache isolation, stream shaping, daily/monthly token quotas, dangerous-code output scanning, detection CPU budget, kernel-level drop of repeat attackers (nftables), admin TLS/mTLS, long-stream and large-context robustness (idle timeouts, SSE keepalives, 128k-context limits), strikes from attack evidence only, graceful degradation of optional components, Ollama native API, OpenAI Responses API, image/audio/file inspection (OCR, speech-to-text, document text extraction), special-token neutralization, gzip/deflate/br/zstd upstream decoding, admin CLI (blocks, why, unblock, events), FLAC / Ogg / M4A / AAC audio, BMP / TIFF images, WMF / EMF pictures, e-mail (`.msg`, `.eml`), Word 6/95 and Excel 5/95, single-byte encoding detection, cross-turn inspection and cancel on the Responses API, Prometheus metrics, configuration reload without a restart (including auto-block, risk, notify and admin token settings), opt-in OCR scripts, override and extraction rules in more languages |
+| Done (enterprise round) | Admin roles with expiring per-person tokens and source networks, client address in the hash-chained admin audit trail, access records for every request, encrypted raw evidence, request-side DLP, Korean block notices, syslog forwarding to a SIEM (CEF / JSON over UDP / TCP / TLS), compliance self-check and enterprise profile, core-dump hardening, HSTS, rpm / deb packages and offline bundle, third-party licence list, faster long-context inspection and the inspection result cache, Korean operator guides |
 | Next | ONNX classifier |
-| Later | Video inspection, indirect-injection inspection, full DNS guard, admin UI, multi-tenant policies |
+| Later | Video inspection, indirect-injection inspection, full DNS guard, admin UI, multi-tenant policies, shared state between instances (clustering), SSO for administrators, signed packages |
 
 ## Security
 

@@ -14,6 +14,8 @@
 | API surfaces | OpenAI `/v1` (chat, completions, embeddings, models), OpenAI Responses API (`/v1/responses`, `inbound.responses_api`), Ollama native `/api/*` (`upstream.flavor: ollama \| auto`), all through the same pipeline. A `previous_response_id` continuation re-inspects the stored, bounded history of the chain like a resent chat history, so an injection split across turns is blocked | `shield-proxy` |
 | Media input | Images (PNG/JPEG/GIF/WebP/BMP/TIFF `data:` URIs, Ollama `images`), audio (WAV, MP3, FLAC, Ogg Vorbis/FLAC, M4A/MP4 with AAC-LC or ALAC, ADTS AAC) and files (PDF, DOCX, XLSX, PPTX, ODT/ODS/ODP, RTF, HWP/HWPX, legacy DOC/XLS/PPT, e-mail `.msg`/`.eml` with its attachments, text in UTF-8 or a legacy encoding) are **inspected inside Shield** before forwarding: OCR (Korean, English, Chinese, Japanese by default; opt-in Latin, Cyrillic, Arabic, Devanagari, Thai, Greek, Tamil, Telugu) of images and scanned pages, speech-to-text of audio, hidden-text extraction of documents, all through the same detectors as typed text. Hidden or active content blocks (403 `media_attack_detected`); anything that cannot be inspected is refused; the model gets only the re-encoded image, 16 kHz WAV or extracted text. Remote URLs and file ids are always refused. Needs the inspection models (`shield models fetch`, about 1 GB; included in the Docker image) | `inbound.media`, `shield-media` |
 | Tool-call Guard | Validate function calls requested by the model against an allowlist and argument schema | JSON Schema validation |
+| Request-side DLP | Personal data (resident registration, card, phone, account, business registration, passport, driver's licence numbers, e-mail), credentials and operator keywords in prompts, tool results and attached documents, before they reach the model: `block` (403 `sensitive_data_blocked`, the kinds found are named), `redact` (forwarded with the values masked) or `alert`. Not attack detection: never a strike. Off by default (`inbound.dlp`) | `shield-dlp` `PromptDlp` (`PromptInspector`) |
+| Inspection result cache | Clients re-send the whole conversation every turn; the result of text already inspected for the same client identity is reused, so only new text costs detection time. Changes no result; the joined-text pass is never cached (`inbound.inspect_cache_mb`, default 64) | `shield-core` `InspectCache` |
 
 **Score aggregation**: each detector emits `Finding { score, category, evidence }`. The Policy Engine computes a weighted sum and picks an action based on thresholds.
 
@@ -45,7 +47,7 @@
 
 ## 4. Notifications and History
 
-See [04. Notifications and History](04-notification-history.md).
+See [04. Notifications and History](04-notification-history.md). In short: security events (hash-chained), one access record per API request (who, when, from where, route, model, verdict; never the prompt), the admin audit trail, webhooks, and syslog forwarding of all three to a SIEM (CEF or JSON over UDP, TCP or TLS).
 
 ## 5. Auto-block
 
@@ -58,4 +60,8 @@ See [06. Auto-block](06-auto-block.md).
 - **Failure policy**: on detector error or timeout, `fail-closed` (default; the client gets 503 `inspection_unavailable` with `Retry-After`, never a 403 or a strike) or `fail-open`. The guard model has its own `guard.failure_policy` (default open).
 - **Degraded mode**: optional components that cannot start (admin listener, egress listener, kernel drop, history store, notify targets, canary file) disable themselves with an ERROR and a `system.degraded` event instead of stopping Shield; `shield --check` lists them.
 - **Upstream encodings**: `gzip`, `deflate`, `br` and `zstd` response bodies are decoded (Shield still asks for `identity`); stacked codings get 502 `upstream_encoding`; decompression is bounded (`upstream_response_too_large`). A zstd stream reaches the client in bursts (the decoder holds up to a window, at most 8 MiB, until the frame ends), but every decoded block counts as progress, so a long zstd SSE generation does not hit `idle_timeout_s`.
-- **Admin API**: block history lookup, unblocking and forgiving, `GET /admin/status`, `/admin/metrics` (JSON, or the Prometheus text format), `POST /admin/reload`. Exposed only on a localhost or mTLS-only port.
+- **Admin API**: block history lookup, unblocking and forgiving, access records (`GET /admin/requests`), `GET /admin/status` (with the optional components that are not running), `/admin/metrics` (JSON, or the Prometheus text format), `POST /admin/reload`. Exposed only on a localhost or mTLS-only port.
+- **Admin roles**: every token has an id, a role (`admin`, `operator`, `auditor`), an optional expiry and optional source networks; the route table is exhaustive and denies by default; every request is written to the hash-chained audit trail with the token id and the client address ([INSTALL.md](INSTALL.md#admin-roles-and-tokens)).
+- **Client texts**: the block notices shown to API clients are configurable and available in Korean (`messages`); error codes are never translated. A blocked stream can end with the notice text (`messages.stream_notice`).
+- **Compliance self-check**: `shield doctor --compliance` judges 29 checks against the configuration and the host and maps them to the Korean Personal Information Safety Measures standard and ISMS-P controls. A checklist aid, not a certification.
+- **Packaging**: static x86_64 binary, RPM and DEB packages, an offline bundle with its installer, a third-party licence list ([INSTALL.md](INSTALL.md#8-enterprise-deployment)).

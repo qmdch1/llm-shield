@@ -79,7 +79,7 @@ SHIELD_API_KEY=sk-shield-... shield doctor --config ./shield.yaml --self-test
 
 ### Admin commands: config and token
 
-`shield blocks`, `why`, `unblock`, `block`, `events`, `reload` and `shield doctor` find the config the same way: `--config`, else `$SHIELD_CONFIG`, else `/etc/shield/shield.yaml` (when it exists, or when run as root), else `./shield.yaml`. The admin token is `SHIELD_ADMIN_TOKEN`, else `secrets/admin-token` next to the config.
+`shield blocks`, `why`, `unblock`, `block`, `events`, `requests`, `reload` and `shield doctor` find the config the same way: `--config`, else `$SHIELD_CONFIG`, else `/etc/shield/shield.yaml` (when it exists, or when run as root), else `./shield.yaml`. The admin token is `SHIELD_ADMIN_TOKEN`, else `secrets/admin-token` next to the config.
 
 A `./shield.yaml` reached by that last fallback was not named by anyone, and whoever can change it chooses where secrets go. So on Unix `SHIELD_ADMIN_TOKEN` is sent on the strength of it only when the file is owned by you or root and is not writable by group or others, and its directory is owned by you or root and is not writable by others (a sticky directory such as `/tmp` counts as writable). Otherwise the command exits 1 without connecting:
 
@@ -113,18 +113,19 @@ shield reload --config /etc/shield/shield.yaml    # through the admin API; print
 | Section | Reloadable |
 |---|---|
 | Authentication | `auth` |
-| Certificates of already enabled TLS listeners | `tls.cert`, `tls.key`, `admin.tls.cert`, `admin.tls.key` (a file replaced under the same path is picked up) |
+| Certificates of already enabled TLS listeners | `tls.cert`, `tls.key`, `admin.tls.cert`, `admin.tls.key` (a file replaced under the same path is picked up); `tls.hsts_max_age_s` |
 | `upstream` | `timeout_s`, `connect_timeout_s`, `idle_timeout_s`, `max_stream_s`, `max_response_s`, `max_response_mb`, `max_buffered_response_mb`, `cache_isolation`, `cache_salt_secret`, `require_request_id_echo` |
 | `inbound` request policy | `action`, `max_body_kb`, `max_messages`, `max_input_tokens`, `max_embedding_input_tokens`, `max_embedding_batch_tokens`, `json_max_depth`, `unknown_fields`, `client_system_role`, `system_prompt`, `allowed_paths`, `ip_allow`, `ip_deny`, `server_owned_fields`, `server_owned_action`, `params`, `http.browser`, `ollama` |
-| `inbound` detection | `detectors`, `detector_timeout_ms`, `detector_timeout_per_mib_ms`, `detect_budget_bytes`, `detect_budget_scale` |
+| `inbound` detection | `detectors`, `detector_timeout_ms`, `detector_timeout_per_mib_ms`, `detect_budget_bytes`, `detect_budget_scale`, `inspect_cache_mb` (a reload empties the cache) |
+| Request-side DLP and client texts | `inbound.dlp`, `messages` |
 | Limits | `inbound.rate_limit.*` except `ipv6_prefix`; the token limits of `inbound.quota` (not `persist`) |
 | Thresholds and cumulative risk | `inbound.thresholds`; `inbound.risk`: `enabled`, `window`, `block_threshold`, `oracle`, `oracle_similarity`, `oracle_min_matches`, `oracle_ring`, `min_score` |
 | `auto_block` | `identity_priority`, `signed_user_header`, `instant_triggers`, `no_auto_block_stages`, `escalation`, `window`, `auth_failure_threshold`, `strike_threshold`, `shared_ip_policy`, `ip_strike_threshold`, `strike_dedup_window`, `no_strike_rules` |
 | Responses | `response_dlp`, `stream`, `tool_guard` |
 | `notify` | `targets` (their payload format too), `dedup_window_s`, `rate_per_minute`, `rate_burst`, `max_pending_per_target` |
-| `admin` | `tokens`, `allowed_hosts` |
+| `admin` | `tokens` (with their roles, expiry and networks), `allowed_hosts`, `allowed_ips` |
 
-Restart required for everything else, notably `listen.*`, the TLS settings other than the certificate and key files (including turning TLS on), `upstream.url`, `upstream.flavor`, `upstream.api_key`, `mode`, `failure_policy`, `inbound.media`, `inbound.responses_api`, `egress`, `history`, `integrity_probe` and `guard`. In the sections above it also covers:
+Restart required for everything else, notably `listen.*`, the TLS settings other than the certificate and key files (including turning TLS on), `upstream.url`, `upstream.flavor`, `upstream.api_key`, `mode`, `failure_policy`, `inbound.media`, `inbound.responses_api`, `egress`, `history`, `siem`, `integrity_probe` and `guard`. In the sections above it also covers:
 
 - `auto_block.mode`, `never_block_ip`, `never_block_keys`, `never_block_users`, `trusted_proxies` and `kernel_drop`: shadow mode or a new exemption would stop enforcing blocks that are already active, and a reload must never unblock anyone.
 - `inbound.risk.max_principals` and `persist`.
@@ -169,7 +170,9 @@ Use an IP address as the target, or add the host name to `admin.allowed_hosts`. 
 | Group | Metrics |
 |---|---|
 | History | `shield_history_events`, `shield_history_request_log_rows`, `shield_history_queue_depth`, `shield_history_enqueued_total`, `shield_history_dropped_total`, `shield_history_write_failures_total`, `shield_history_request_log_dropped_total`, `shield_history_block_queue_depth`, `shield_history_block_dropped_total`, `shield_history_low_disk_dropped_total`, `shield_history_mode{mode}` |
-| Status | `shield_degraded`, `shield_active_blocks` |
+| Status | `shield_degraded` (1 while the history layer is degraded or an optional component is not running: see `components` in `/admin/status`), `shield_active_blocks` |
+| SIEM | `shield_siem_target_connected{target}`, `shield_siem_target_queued{target}`, `shield_siem_target_sent_total{target}`, `shield_siem_target_dropped_total{target}`, `shield_siem_target_failed_total{target}` |
+| Inspection cache | `shield_inspect_cache_hits_total`, `shield_inspect_cache_misses_total`, `shield_inspect_cache_evictions_total`, `shield_inspect_cache_bytes`, `shield_inspect_cache_capacity_bytes` |
 | Notifications | `shield_notify_deliveries{status}`, `shield_notify_targets`, `shield_notify_target_consecutive_failures{target_id}`, `shield_notify_target_circuit_open_until_timestamp_seconds{target_id}`, `shield_notify_backlog_dropped_total`, `shield_notify_given_up_total`, `shield_notify_rate_limited_total`, `shield_notify_bookkeeping_failures_total`, `shield_notify_backoff_remaining_seconds` |
 | Reload | `shield_config_reloads_total{result="applied"\|"rejected"}`, `shield_config_last_reload_successful`, `shield_config_last_reload_success_timestamp_seconds` |
 
@@ -350,7 +353,22 @@ Browser requests are also checked against DNS rebinding. A browser that reaches 
 - Docker: `docker compose -f deploy/docker/compose.ollama.yml pull shield && docker compose -f deploy/docker/compose.ollama.yml up -d shield`
 - After upgrading, run `shield --check` (read its `error:` lines), restart, then verify with `shield doctor --self-test`.
 - Coming from 0.1.0: read the next section first.
-- Coming from any earlier version or build: also read "Security follow-up round (2026-12)" below.
+- Coming from any earlier version or build: also read "Enterprise round (2026-12)" and "Security follow-up round (2026-12)" below.
+
+### Enterprise round (2026-12)
+
+| Change | What to do |
+|---|---|
+| The history database moves to schema 4 on the first start (the admin audit trail records the client address). Existing rows keep their hashes and still verify. A release without schema 4 cannot verify audit rows written by this one | Back up before upgrading (stop the service first). To roll back, restore that backup instead of only swapping the binary |
+| Every API request now gets an access record (`request_log`); before, the table stayed empty. About 185 bytes per request, kept for `history.retention.request_log_days` (default 90) | Check the disk budget. `shield requests` and `GET /admin/requests` list them |
+| `history.store_raw: true` now really stores the bodies of detected requests (encrypted); before it stored nothing. Readable by the `admin` role only | Decide whether you want that; the default stays `false` |
+| `history.store_raw: true` without `history.raw_encryption_key_file` fails `shield --check` and the configuration load (before: the check passed and the start failed) | Add the key file or set `store_raw: false` |
+| Turning on `history.raw_encryption_key_file` later no longer changes the audit chain key when `<db>.chain.key` exists (before, the next start reported the intact audit trail as tampered with) | Nothing. If the database was created with a raw-body key (no `.chain.key` file), the chain key is derived from that key: do not replace or remove it |
+| `admin.tokens[]` gained `role` (default `admin`), `expires_at` and `allowed_ips`; `admin.allowed_ips` is new | Existing tokens keep full access. Issue per-person tokens with the smallest role |
+| `/admin/status` gained `components` and answers `ok: false` while an optional component is not running (media models missing, SIEM unusable); `shield_degraded` follows | Monitoring that alerts on `ok` or `shield_degraded` now also fires for those: fix the component or adjust the alert |
+| A request-side DLP redaction is recorded as action `redact` (event) and verdict `redact` (access record) | Only relevant if you already parse those values |
+| New optional sections: `siem`, `messages`, `inbound.dlp`, `inbound.inspect_cache_mb` (default 64), `tls.hsts_max_age_s` (default 0) | Nothing: all off or neutral by default except the inspection cache, which changes no result |
+| Long conversations are inspected 1.6 to 1.8 times faster; results are identical | Nothing |
 
 ### Security follow-up round (2026-12)
 
@@ -507,3 +525,124 @@ docker compose -f deploy/docker/compose.ollama.yml down      # if using Docker; 
 ```
 
 Before uninstalling, point clients back to the LLM server's original address and revert the binding and firewall changes.
+
+## 8. Enterprise deployment
+
+For a security review or a regulated environment. Operator guides in Korean (install, operations, acceptance test, admin security, data protection, SIEM, compliance mapping, deployment and sizing): [docs/ko](ko/README.md).
+
+### Packages and the offline bundle
+
+No network access is needed on the target host.
+
+| Artifact | Made by | Installs |
+|---|---|---|
+| `shield-offline-<version>-<target>.tar.gz` (+ `.sha256`) | `scripts/make-offline-bundle.sh` | binary, media models, systemd unit, docs, licence notices, `install-offline.sh` |
+| `llm-shield-<version>.x86_64.rpm`, `llm-shield_<version>_amd64.deb` | `scripts/build-packages.sh` (needs `nfpm`) | `/usr/bin/shield`, `/usr/lib/systemd/system/shield.service`, user `shield` |
+
+```sh
+sha256sum -c shield-offline-<version>-<target>.tar.gz.sha256      # the value must come from a channel other than the media
+tar -xzf shield-offline-<version>-<target>.tar.gz && cd shield-offline-<version>-<target>
+sh install-offline.sh --require-signature                         # root; --dry-run prints what would be done
+```
+
+- The x86_64 binary is static (musl) and runs on RHEL 8 / 9 and Ubuntu LTS. The arm64 packages need glibc 2.35 or later.
+- Neither the installer nor the packages write a configuration or a secret, enable the service or restart a running one. Use one of the two on a host, not both.
+- `THIRD-PARTY-LICENSES.md` lists every bundled crate with its licence (`scripts/gen-third-party-licenses.py`; CI fails when it is out of date).
+- Not done yet: the packages are not GPG-signed (the bundle's `SHA256SUMS` can be), and the installer and packages have been built and tested on a development machine only, not on a real RHEL or Ubuntu host.
+
+### The enterprise profile and the compliance self-check
+
+```sh
+shield init --profile enterprise --upstream http://127.0.0.1:11434 \
+  --tls-cert /etc/shield/tls/cert.pem --tls-key /etc/shield/tls/key.pem
+shield doctor --compliance --config /etc/shield/shield.yaml      # --lang ko | en, --json
+```
+
+`--profile enterprise` refuses a non-loopback listener without TLS, writes an `admin` and an `auditor` token that expire after 365 days (files under `secrets/`, never printed), turns on request-side DLP (resident registration and card numbers blocked, the rest recorded) and response masking for the other personal-data kinds, keeps events and access records for 730 days, and sets Korean block notices (`messages: { language: ko, stream_notice: true }`).
+
+`shield doctor --compliance` judges 29 checks (`PASS`, `WARN`, `FAIL`, `MANUAL`, `N/A`) from the configuration file and the host it runs on, names the setting to change for each one that is not `PASS`, and maps them to the Korean Personal Information Safety Measures standard and ISMS-P controls. Exit code 1 when any check is `FAIL`. It does not query the running Shield and it is not a certification: LLM Shield has no CC, GS or KCMVP certificate.
+
+### Admin roles and tokens
+
+```yaml
+admin:
+  allowed_ips: ["127.0.0.0/8", "10.0.9.0/24"]     # by TCP peer; empty = any address that reaches the listener
+  tokens:
+    - id: kim.ops                                 # one token per person: the id is written to the audit trail
+      sha256: "<shield --hash-key>"
+      role: operator                              # admin (default) | operator | auditor
+      expires_at: "2027-06-30T00:00:00Z"
+      allowed_ips: ["10.0.9.0/24"]
+```
+
+| Role | May do |
+|---|---|
+| `auditor` | every read: events, access records, blocks, the audit trail, stats, status, metrics, chain verification |
+| `operator` | also block / unblock / forgive, retry and test deliveries, `POST /admin/reload` |
+| `admin` | everything: notify target changes, `POST /admin/audit/checkpoint`, and `GET /admin/events/{id}/raw` (stored raw requests) |
+
+- A request is checked in this order: browser signals and `Host`, `admin.allowed_ips` (403 `ip_not_allowed`), the failed-login lockout (429), the token (401 for unknown, missing and expired alike), the token's own `allowed_ips` (403 `token_ip_not_allowed`), the role (403 `insufficient_role`). The table is exhaustive and denies by default.
+- `GET /admin/whoami` answers `{"id", "role", "expires_at", "permissions"}`.
+- Expiry is compared with the clock on every request. `admin.tokens` and `admin.allowed_ips` are reloadable. `SHIELD_ADMIN_TOKEN` in the service environment is id `env`, role `admin`, no expiry: avoid it in production.
+- Every request is written to the hash-chained audit trail (`GET /admin/audit/access-log`: `admin_id`, `client_ip`, `endpoint`, `query`, `status`); state-changing requests are refused when the row cannot be written.
+
+### Request-side DLP and block notices
+
+```yaml
+inbound:
+  dlp:
+    enabled: true
+    pii: { rrn: block, card: block, phone: redact, email: redact }   # kinds not listed are not checked
+    secrets: alert
+    keywords: [{ id: classification, terms: ["대외비", "Confidential"], action: block }]
+messages:
+  language: ko
+  contact: "문의: 정보보호팀 (내선 1234)"
+  stream_notice: true
+```
+
+- `block` refuses the request with 403 `sensitive_data_blocked` and names the kinds and counts that were found (never the values); `redact` forwards the request with the values masked (`900101-1******`, `[REDACTED:aws_access_key]`); `alert` forwards it unchanged and records an event.
+- Not attack detection: a match is never a block-list strike and never feeds the risk score. It applies under `inbound.action: off` too; shadow mode and `inbound.action: alert` only record.
+- `scope: new` (default) judges what is new in the request for `block` / `alert`; `redact` always rewrites the whole forwarded conversation. `roles` (default `[user, tool]`) selects the message roles. Text of an image or audio item cannot be rewritten: a `redact` match there refuses the request.
+- A candidate that fails its checksum (for example a resident registration number with a wrong check digit) is masked instead of refused under `block`.
+- `messages` sets the texts shown to clients (error codes are never translated). `stream_notice: true` makes a streamed `/v1` response that is blocked mid-stream end with the notice text in its last chunk instead of only `finish_reason: "content_filter"`.
+
+### Access records
+
+One record per finished API request (also refused ones and abandoned streams, not `/healthz`): time, client address, key and user id, method, path, model, status, verdict (`allow`, `alert`, `redact`, `block`, `error`), token counts, latency. Never the prompt or the response.
+
+```sh
+shield requests --since 1h                          # filters: --ip --key --user --model --verdict --status --limit, --json
+shield requests --user alice --verdict block --since 7d
+```
+
+`GET /admin/requests` (auditor) is the API. Kept for `history.retention.request_log_days` (default 90; 365 or more for the Korean access-record rules). About 185 bytes per record including indexes.
+
+With `history.store_raw: true` and `history.raw_encryption_key_file`, the body of a request that a detector blocked or alerted on (up to 1 MiB) is stored encrypted (AES-256-GCM) and can be read back by the `admin` role only: `GET /admin/events/{id}/raw`. Requests refused by the request-side DLP are not stored.
+
+### SIEM (syslog)
+
+```yaml
+siem:
+  targets:
+    - name: soc
+      address: "siem.corp.local:6514"
+      transport: tls                    # udp | tcp | tls (RFC 5425)
+      format: cef                       # cef | json
+      tls: { ca: /etc/shield/tls/siem-ca.pem }
+  admin_audit: true                     # type admin.audit: one message per admin API request
+  access_log: true                      # type request.log: one message per finished API request
+```
+
+- Every security event, the admin audit trail and (opt-in) the access records, as RFC 5424 (or RFC 3164) syslog with a CEF or JSON payload. Per target: `types` patterns, `min_severity`, `facility`, `framing`, `max_message_bytes`. `min_severity` also filters `admin.audit` and `request.log` (allowed requests are `info`).
+- The request path never waits for a collector: messages are queued per target (`siem.queue_size`, oldest dropped and counted when full) and sent in the background; TCP / TLS reconnect with backoff. TLS always verifies the collector.
+- An unreachable collector does not stop Shield. A target that cannot be used (bad address, unreadable CA) disables forwarding only: `error: siem ...` at start-up, `components` in `/admin/status`, `shield_degraded` 1.
+- `siem` needs a restart. State: `/admin/status` (`siem[]`: `connected`, `queued`, `sent`, `dropped`, `failed`, `last_error`) and the `shield_siem_target_*` metrics. Field reference with sample messages: [docs/ko/siem.md](ko/siem.md).
+
+### Status of optional components
+
+`GET /admin/status` lists optional components that are not running or run degraded in `components` (`[{component, reason}]`: media inspection without its models, an unusable SIEM target, an admin or egress listener that did not start) and answers `ok: false` while the list is not empty; `shield_degraded` is 1. `inspect_cache` holds the counters of the inspection result cache (`inbound.inspect_cache_mb`).
+
+### High availability and sizing
+
+There is no built-in clustering: block list, strikes, rate-limit counters, quota, the history database, the audit chain and the Responses state are per instance. Run instances behind a load balancer with source-IP stickiness and collect the records in a SIEM; apply manual blocks on every instance. `GET /healthz` checks the process only; use `GET /v1/models` with a dedicated key to include the model server. Sizing figures and measured overhead: [docs/ko/deployment-ha.md](ko/deployment-ha.md).
