@@ -3,11 +3,11 @@
 use std::net::IpAddr;
 
 use serde::Serialize;
-use shield_config::SIEM_ADMIN_AUDIT_TYPE;
+use shield_config::{SIEM_ACCESS_LOG_TYPE, SIEM_ADMIN_AUDIT_TYPE};
 use shield_core::datetime::format_millis;
-use shield_core::{AdminAuditRecord, BlockInfo, Finding, Method, SecurityEvent};
+use shield_core::{AccessRecord, AdminAuditRecord, BlockInfo, Finding, Method, SecurityEvent};
 
-use crate::message::{audit_severity, clip, Body, Formatter};
+use crate::message::{access_severity, audit_severity, clip, Body, Formatter};
 
 const VERSION: &str = "1";
 
@@ -73,13 +73,93 @@ struct Audit {
     truncated: bool,
 }
 
+/// One finished request (`type: "request.log"`).
+#[derive(Serialize)]
+struct Access {
+    version: &'static str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    occurred_at: String,
+    request_id: String,
+    verdict: &'static str,
+    status: u16,
+    method: String,
+    path: String,
+    model: Option<String>,
+    stream: bool,
+    key_id: Option<String>,
+    user_id: Option<String>,
+    client_ip: IpAddr,
+    peer_ip: IpAddr,
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+    latency_ms: u64,
+    node: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    truncated: bool,
+}
+
 /// The JSON object, at most `budget` bytes when that is possible at all (the
 /// smallest object is about 200 bytes).
 pub(crate) fn body(f: &Formatter, body: &Body<'_>, budget: usize) -> String {
     match body {
         Body::Event(e) => event(f, e, budget),
         Body::Audit(r) => audit(f, r, budget),
+        Body::Access(r) => access(f, r, budget),
     }
+}
+
+fn access(f: &Formatter, r: &AccessRecord, budget: usize) -> String {
+    let text = |s: &str| clip(s, budget).to_string();
+    let mut out = Access {
+        version: VERSION,
+        kind: SIEM_ACCESS_LOG_TYPE,
+        occurred_at: format_millis(r.ts),
+        request_id: r.request_id.to_string(),
+        verdict: r.verdict.as_str(),
+        status: r.status,
+        method: text(&r.method),
+        path: text(&r.path),
+        model: r.model.as_deref().map(text),
+        stream: r.stream,
+        key_id: r.source.key_id.as_deref().map(text),
+        user_id: r.source.user_id.as_deref().map(text),
+        client_ip: r.source.client_ip,
+        peer_ip: r.source.peer_ip,
+        prompt_tokens: r.prompt_tokens,
+        completion_tokens: r.completion_tokens,
+        latency_ms: r.latency_ms,
+        node: text(&f.node),
+        truncated: false,
+    };
+    let line = to_json(&out);
+    if line.len() <= budget {
+        return line;
+    }
+    out.truncated = true;
+    // The path goes first, the identifiers last.
+    for (path, id) in [(1024, 256), (256, 128), (64, 64), (16, 16)] {
+        shorten(&mut out.path, path);
+        shorten(&mut out.method, 32);
+        shorten_opt(&mut out.model, id);
+        shorten_opt(&mut out.key_id, id);
+        shorten_opt(&mut out.user_id, id);
+        shorten(&mut out.node, id);
+        let line = to_json(&out);
+        if line.len() <= budget {
+            return line;
+        }
+    }
+    to_json(&serde_json::json!({
+        "version": VERSION,
+        "type": out.kind,
+        "occurred_at": out.occurred_at,
+        "severity": access_severity(r.verdict).as_str(),
+        "request_id": out.request_id,
+        "verdict": out.verdict,
+        "status": out.status,
+        "truncated": true,
+    }))
 }
 
 fn to_json<T: Serialize>(value: &T) -> String {
@@ -249,9 +329,64 @@ fn audit(f: &Formatter, r: &AdminAuditRecord, budget: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::message::tests::{audit as record, event as sample, formatter};
+    use crate::message::tests::{access as request, audit as record, event as sample, formatter};
     use serde_json::{json, Value};
     use shield_core::Principal;
+
+    #[test]
+    fn access_field_names_and_values() {
+        let v = payload(&formatter(json!({ "format": "json" })).access(&request()));
+        assert_eq!(
+            keys(&v),
+            [
+                "client_ip",
+                "completion_tokens",
+                "key_id",
+                "latency_ms",
+                "method",
+                "model",
+                "node",
+                "occurred_at",
+                "path",
+                "peer_ip",
+                "prompt_tokens",
+                "request_id",
+                "status",
+                "stream",
+                "type",
+                "user_id",
+                "verdict",
+                "version"
+            ]
+        );
+        assert_eq!(v["type"], "request.log");
+        assert_eq!(v["verdict"], "allow");
+        assert_eq!(v["status"], 200);
+        assert_eq!(v["client_ip"], "203.0.113.7");
+        assert_eq!(v["peer_ip"], "10.0.0.2");
+        assert_eq!(v["key_id"], "team-a");
+        assert_eq!(v["user_id"], "kim");
+        assert_eq!(v["prompt_tokens"], 1200);
+        assert_eq!(v["completion_tokens"], 340);
+        assert_eq!(v["latency_ms"], 2715);
+        assert_eq!(v["stream"], true);
+        assert_eq!(v["occurred_at"], "2026-12-05T09:12:33.120Z");
+    }
+
+    #[test]
+    fn a_long_access_record_stays_valid_json() {
+        let mut r = request();
+        r.path = format!("/v1/{}", "가".repeat(4000));
+        r.model = Some("m".repeat(3000));
+        for max in [2048usize, 700, 480] {
+            let m = formatter(json!({ "format": "json", "max_message_bytes": max })).access(&r);
+            assert!(m.len() <= max, "{} > {max}", m.len());
+            let v = payload(&m);
+            assert_eq!(v["truncated"], true);
+            assert_eq!(v["type"], "request.log");
+            assert_eq!(v["verdict"], "allow");
+        }
+    }
 
     fn payload(message: &str) -> Value {
         serde_json::from_str(&message[message.find(" - {").expect("JSON") + 3..]).expect("valid")

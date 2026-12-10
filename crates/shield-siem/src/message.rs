@@ -1,11 +1,13 @@
 //! One syslog message: header (RFC 5424 / RFC 3164), PRI, length limit.
 
 use shield_config::{
-    SiemFormat, SiemTarget, SiemTransport, SyslogFacility, SyslogHeader, SIEM_ADMIN_AUDIT_TYPE,
-    SIEM_MAX_UDP_BYTES,
+    SiemFormat, SiemTarget, SiemTransport, SyslogFacility, SyslogHeader, SIEM_ACCESS_LOG_TYPE,
+    SIEM_ADMIN_AUDIT_TYPE, SIEM_MAX_UDP_BYTES,
 };
 use shield_core::datetime::{format_millis, UtcDateTime};
-use shield_core::{AdminAuditOutcome, AdminAuditRecord, SecurityEvent, Severity};
+use shield_core::{
+    AccessRecord, AccessVerdict, AdminAuditOutcome, AdminAuditRecord, SecurityEvent, Severity,
+};
 
 use crate::{cef, json};
 
@@ -81,9 +83,22 @@ pub(crate) fn hostname(configured: Option<&str>, node: Option<&str>) -> String {
 }
 
 /// The body of a message in one of the two payload formats.
+/// Severity of an access record: a request Shield refused for a security
+/// reason is `medium`, one it let through with something recorded or
+/// rewritten is `low`, everything else (allowed, or refused for a routine
+/// reason such as a rate limit) is `info`.
+pub(crate) fn access_severity(verdict: AccessVerdict) -> Severity {
+    match verdict {
+        AccessVerdict::Block => Severity::Medium,
+        AccessVerdict::Alert | AccessVerdict::Redact => Severity::Low,
+        AccessVerdict::Allow | AccessVerdict::Error => Severity::Info,
+    }
+}
+
 pub(crate) enum Body<'a> {
     Event(&'a SecurityEvent),
     Audit(&'a AdminAuditRecord),
+    Access(&'a AccessRecord),
 }
 
 /// Formats the messages of one target.
@@ -143,6 +158,16 @@ impl Formatter {
             record.ts,
             SIEM_ADMIN_AUDIT_TYPE,
             Body::Audit(record),
+        )
+    }
+
+    /// One finished request (`siem.access_log`).
+    pub(crate) fn access(&self, record: &AccessRecord) -> String {
+        self.message(
+            access_severity(record.verdict),
+            record.ts,
+            SIEM_ACCESS_LOG_TYPE,
+            Body::Access(record),
         )
     }
 
@@ -250,6 +275,27 @@ pub(crate) mod tests {
         e.request_id = Some("01938f2a-7b00-7000-8000-000000000001".parse().unwrap());
         e.ts = parse_rfc3339("2026-12-05T09:12:33.120Z").unwrap();
         e
+    }
+
+    pub(crate) fn access() -> AccessRecord {
+        let mut source = Source::from_peer("10.0.0.2".parse().unwrap());
+        source.client_ip = "203.0.113.7".parse().unwrap();
+        source.user_id = Some("kim".into());
+        source.key_id = Some("team-a".into());
+        AccessRecord {
+            request_id: "01938f2a-7b00-7000-8000-000000000001".parse().unwrap(),
+            ts: parse_rfc3339("2026-12-05T09:12:33.120Z").unwrap(),
+            source,
+            method: "POST".into(),
+            path: "/v1/chat/completions".into(),
+            model: Some("qwen3-32b".into()),
+            status: 200,
+            verdict: AccessVerdict::Allow,
+            stream: true,
+            prompt_tokens: Some(1200),
+            completion_tokens: Some(340),
+            latency_ms: 2715,
+        }
     }
 
     pub(crate) fn audit() -> AdminAuditRecord {

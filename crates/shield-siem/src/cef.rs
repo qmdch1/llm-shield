@@ -5,9 +5,9 @@
 //! a line cut at the length limit still carries the rules and the verdict.
 
 use shield_core::datetime::unix_millis;
-use shield_core::{AdminAuditRecord, SecurityEvent, Severity};
+use shield_core::{AccessRecord, AdminAuditRecord, SecurityEvent, Severity};
 
-use crate::message::{audit_severity, clip, clip_bytes, Body, Formatter};
+use crate::message::{access_severity, audit_severity, clip, clip_bytes, Body, Formatter};
 
 /// Longest identifier (user, key, model, rule id) in characters.
 const MAX_ID_CHARS: usize = 256;
@@ -111,6 +111,7 @@ pub(crate) fn body(f: &Formatter, body: &Body<'_>, budget: usize) -> String {
     let (mut line, msg) = match body {
         Body::Event(e) => event(f, e),
         Body::Audit(r) => (audit(f, r), None),
+        Body::Access(r) => (access(f, r), None),
     };
     if let Some(msg) = msg.filter(|m| !m.is_empty()) {
         // No point in escaping more than can ever be sent.
@@ -223,12 +224,100 @@ fn audit(f: &Formatter, r: &AdminAuditRecord) -> String {
     line
 }
 
+/// One finished request: signature id `request.log`, name = the verdict.
+fn access(f: &Formatter, r: &AccessRecord) -> String {
+    let id = |s: &Option<String>| s.as_deref().map(|s| clip(s, MAX_ID_CHARS).to_string());
+    let number = |n: Option<u64>| n.map(|n| n.to_string());
+
+    let mut x = Extensions::default();
+    x.push("rt", &unix_millis(r.ts).to_string());
+    x.push("outcome", r.verdict.as_str());
+    x.push("src", &r.source.client_ip.to_string());
+    x.push(
+        "suser",
+        id(&r.source.user_id).as_deref().unwrap_or_default(),
+    );
+    x.push("dvchost", &f.hostname);
+    x.push("requestMethod", clip(&r.method, 32));
+    x.labelled("cs1", "keyId", id(&r.source.key_id).as_deref());
+    x.labelled("cs2", "promptTokens", number(r.prompt_tokens).as_deref());
+    x.labelled(
+        "cs3",
+        "completionTokens",
+        number(r.completion_tokens).as_deref(),
+    );
+    x.labelled("cs4", "requestId", Some(&r.request_id.to_string()));
+    x.labelled("cn1", "status", Some(&r.status.to_string()));
+    x.labelled("cn2", "latencyMs", Some(&r.latency_ms.to_string()));
+    x.labelled(
+        "flexString1",
+        "stream",
+        Some(if r.stream { "true" } else { "false" }),
+    );
+    x.labelled("cs6", "model", id(&r.model).as_deref());
+    x.push("request", clip(&r.path, MAX_PATH_CHARS));
+
+    let mut line = prefix(
+        &f.version,
+        shield_config::SIEM_ACCESS_LOG_TYPE,
+        r.verdict.as_str(),
+        access_severity(r.verdict),
+    );
+    line.push_str(&x.0);
+    line
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::message::tests::{audit as record, event as sample, formatter};
+    use crate::message::tests::{access as request, audit as record, event as sample, formatter};
     use serde_json::json;
-    use shield_core::{BlockInfo, Principal};
+    use shield_core::{AccessVerdict, BlockInfo, Principal};
+
+    #[test]
+    fn access_line() {
+        let m = formatter(json!({})).access(&request());
+        assert!(
+            m.starts_with("<134>1 2026-12-05T09:12:33.120Z gw01 shield 4242 request.log - "),
+            "{m}"
+        );
+        assert_eq!(
+            cef(&m),
+            "CEF:0|LLM Shield|shield|1.2.3|request.log|allow|1|\
+             rt=1796461953120 outcome=allow src=203.0.113.7 suser=kim dvchost=gw01 \
+             requestMethod=POST cs1Label=keyId cs1=team-a cs2Label=promptTokens cs2=1200 \
+             cs3Label=completionTokens cs3=340 cs4Label=requestId \
+             cs4=01938f2a-7b00-7000-8000-000000000001 cn1Label=status cn1=200 \
+             cn2Label=latencyMs cn2=2715 flexString1Label=stream flexString1=true \
+             cs6Label=model cs6=qwen3-32b request=/v1/chat/completions"
+        );
+        // A refused request: no tokens, no model, anonymous; severity medium.
+        let mut r = request();
+        r.verdict = AccessVerdict::Block;
+        r.status = 403;
+        r.source.user_id = None;
+        r.source.key_id = None;
+        r.model = None;
+        r.prompt_tokens = None;
+        r.completion_tokens = None;
+        r.path = "/v1/chat/completions\nforged=1|x".into();
+        let m = formatter(json!({})).access(&r);
+        assert!(m.starts_with("<132>1 "), "{m}");
+        assert!(
+            cef(&m).starts_with("CEF:0|LLM Shield|shield|1.2.3|request.log|block|5|"),
+            "{m}"
+        );
+        assert!(
+            !m.contains("suser=") && !m.contains("cs1") && !m.contains("cs2") && !m.contains("cs6"),
+            "{m}"
+        );
+        // Client text cannot start a new line or a new extension.
+        assert!(!m.contains('\n'), "{m}");
+        assert!(
+            m.ends_with("request=/v1/chat/completions\\nforged\\=1|x"),
+            "{m}"
+        );
+    }
 
     /// The CEF part of a message.
     fn cef(message: &str) -> &str {

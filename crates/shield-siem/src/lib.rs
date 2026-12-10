@@ -3,8 +3,9 @@
 //!
 //! Entry point: [`start`]. It starts one background sender per target and
 //! returns a [`Siem`] handle whose [`Siem::event_sink`] is registered with
-//! `Registry::with_sink` and whose [`Siem::audit_sink`] is given to the admin
-//! API.
+//! `Registry::with_sink`, whose [`Siem::audit_sink`] is given to the admin
+//! API and whose [`Siem::recorder`] (`siem.access_log`) is registered with
+//! `Registry::with_recorder`.
 //!
 //! # The request path never waits
 //!
@@ -41,8 +42,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use shield_config::{SiemConfig, SiemTransport, SIEM_ADMIN_AUDIT_TYPE};
-use shield_core::{AdminAuditRecord, AdminAuditSink, EventSink, SecurityEvent, Severity};
+use shield_config::{SiemConfig, SiemTransport, SIEM_ACCESS_LOG_TYPE, SIEM_ADMIN_AUDIT_TYPE};
+use shield_core::{
+    AccessRecord, AdminAuditRecord, AdminAuditSink, EventSink, RequestRecorder, SecurityEvent,
+    Severity,
+};
 use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -108,6 +112,7 @@ pub struct Siem {
 struct Inner {
     targets: Vec<Arc<Target>>,
     admin_audit: bool,
+    access_log: bool,
     /// `Some(deadline)` once shutdown was asked for. Dropping the last
     /// handle (and sink) stops the senders too.
     stop: watch::Sender<Option<Instant>>,
@@ -178,6 +183,7 @@ pub fn start(cfg: &SiemConfig, opts: SiemOptions) -> Result<Option<Siem>, SiemEr
         inner: Arc::new(Inner {
             targets,
             admin_audit: cfg.admin_audit,
+            access_log: cfg.access_log,
             stop,
             tasks: Mutex::new(tasks),
         }),
@@ -195,6 +201,14 @@ impl Siem {
         self.inner
             .admin_audit
             .then(|| Arc::new(Sink(self.inner.clone())) as Arc<dyn AdminAuditSink>)
+    }
+
+    /// One message per finished request (the access record); `None` when
+    /// `siem.access_log` is false. Raw request bodies are never sent.
+    pub fn recorder(&self) -> Option<Arc<dyn RequestRecorder>> {
+        self.inner
+            .access_log
+            .then(|| Arc::new(Sink(self.inner.clone())) as Arc<dyn RequestRecorder>)
     }
 
     /// Per-target counters and state, for status / metrics.
@@ -263,6 +277,19 @@ impl AdminAuditSink for Sink {
         for target in &self.0.targets {
             if target.filter.accepts(SIEM_ADMIN_AUDIT_TYPE, severity) {
                 target.queue.push(target.formatter.audit(record));
+            }
+        }
+    }
+}
+
+/// Access records only: `stores_raw` stays false, request bodies never
+/// leave through syslog.
+impl RequestRecorder for Sink {
+    fn record(&self, record: &AccessRecord) {
+        let severity: Severity = message::access_severity(record.verdict);
+        for target in &self.0.targets {
+            if target.filter.accepts(SIEM_ACCESS_LOG_TYPE, severity) {
+                target.queue.push(target.formatter.access(record));
             }
         }
     }

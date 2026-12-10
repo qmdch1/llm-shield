@@ -12,13 +12,15 @@ use serde_json::{json, Value};
 use shield_config::SiemConfig;
 use shield_core::datetime::UtcDateTime;
 use shield_core::{
-    Action, AdminAuditOutcome, AdminAuditRecord, EventKind, SecurityEvent, Severity, Source, Stage,
+    AccessRecord, AccessVerdict, Action, AdminAuditOutcome, AdminAuditRecord, EventKind,
+    SecurityEvent, Severity, Source, Stage,
 };
 use shield_siem::{Siem, SiemError, SiemOptions, SiemTargetStats};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsAcceptor;
+use uuid::Uuid;
 
 /// Generous: only reached when something is broken.
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -325,6 +327,85 @@ async fn admin_audit_records_and_per_target_filters() {
     assert_eq!(line(&mut audit).await, None);
     let sent: Vec<u64> = siem.stats().iter().map(|s| s.sent).collect();
     assert_eq!(sent, [3, 1, 1]);
+}
+
+fn access_record(path: &str, verdict: AccessVerdict, status: u16) -> AccessRecord {
+    let mut source = Source::from_peer("10.9.8.7".parse().unwrap());
+    source.key_id = Some("team-a".into());
+    AccessRecord {
+        request_id: Uuid::now_v7(),
+        ts: UtcDateTime::now(),
+        source,
+        method: "POST".into(),
+        path: path.into(),
+        model: Some("llama3".into()),
+        status,
+        verdict,
+        stream: false,
+        prompt_tokens: Some(12),
+        completion_tokens: Some(34),
+        latency_ms: 56,
+    }
+}
+
+/// `siem.access_log`: off by default; on, every finished request is one
+/// `request.log` message, subject to the same per-target filters.
+#[tokio::test]
+async fn access_records_are_opt_in_and_filtered() {
+    let cfg = config(json!([{ "address": closed_port().await.to_string() }]));
+    let siem = start(&cfg);
+    assert!(siem.recorder().is_none(), "access_log is off by default");
+    siem.shutdown(Duration::ZERO).await;
+
+    let (all, all_addr) = listener().await;
+    let (blocked, blocked_addr) = listener().await;
+    let (events, events_addr) = listener().await;
+    let mut cfg = config(json!([
+        { "address": all_addr.to_string(), "format": "json" },
+        { "address": blocked_addr.to_string(), "types": ["request.*"], "min_severity": "medium" },
+        { "address": events_addr.to_string(), "types": ["inbound.*"] },
+    ]));
+    cfg.access_log = true;
+    let siem = start(&cfg);
+    let recorder = siem.recorder().expect("recorder");
+    assert!(!recorder.stores_raw(), "request bodies never go to syslog");
+    recorder.record(&access_record(
+        "/v1/chat/completions",
+        AccessVerdict::Allow,
+        200,
+    ));
+    recorder.record(&access_record("/v1/embeddings", AccessVerdict::Block, 403));
+    publish(&siem, "event").await;
+
+    let mut all = BufReader::new(accept(&all).await);
+    let mut blocked = BufReader::new(accept(&blocked).await);
+    let mut events = BufReader::new(accept(&events).await);
+    let m = line(&mut all).await.unwrap();
+    assert!(m.contains(" request.log - {"), "{m}");
+    let v: Value = serde_json::from_str(&m[m.find(" - ").unwrap() + 3..]).expect("JSON");
+    assert_eq!(v["type"], "request.log");
+    assert_eq!(v["path"], "/v1/chat/completions");
+    assert_eq!(v["verdict"], "allow");
+    assert_eq!(v["key_id"], "team-a");
+    assert_eq!(v["client_ip"], "10.9.8.7");
+    assert!(line(&mut all)
+        .await
+        .unwrap()
+        .contains("\"verdict\":\"block\""));
+    assert!(line(&mut all)
+        .await
+        .unwrap()
+        .contains("\"reason\":\"event\""));
+    // Only the refused request is `medium`.
+    let m = line(&mut blocked).await.unwrap();
+    assert!(m.contains("|request.log|block|5|"), "{m}");
+    assert!(m.contains(" request=/v1/embeddings"), "{m}");
+    // A target that asks for events only gets no access record.
+    assert!(line(&mut events).await.unwrap().ends_with(" msg=event"));
+
+    siem.shutdown(Duration::from_secs(5)).await;
+    assert_eq!(line(&mut blocked).await, None);
+    assert_eq!(line(&mut events).await, None);
 }
 
 #[tokio::test]
