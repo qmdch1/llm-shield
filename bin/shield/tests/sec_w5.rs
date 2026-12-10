@@ -176,17 +176,6 @@ fn closed_within(s: &mut std::net::TcpStream, wait: std::time::Duration) -> bool
     }
 }
 
-/// The admin listener must not let connections that never send a request
-/// keep their slot: `admin.max_connections_per_ip` (16 by default; every
-/// local user shares 127.0.0.1) is otherwise exhausted by idle sockets
-/// and the operator's `shield unblock` / `shield reload` is refused until
-/// Shield restarts. Here the cap is 2 and the request-head timeout 1 s:
-/// a silent TCP connection and an HTTP/2 connection that sent only its
-/// preface must both be closed within a few seconds.
-///
-/// Proven failing on the W5 audit (both still open after 40 s, the third
-/// connection reset). The fix is in `shield-proxy/src/tls.rs`
-/// (`serve_admin_with_drain`), outside this audit's files.
 /// A config from `shield init` with the API and admin listeners on free
 /// loopback ports and media off; `edit` changes the YAML. Returns the
 /// config path and the admin port.
@@ -301,8 +290,18 @@ fn weak_admin_env_token_is_refused() {
     assert_eq!(admin_status(admin, long.trim()), 200);
 }
 
+/// The admin listener must not let connections that never send a request
+/// keep their slot: `admin.max_connections_per_ip` (16 by default; every
+/// local user shares 127.0.0.1) is otherwise exhausted by idle sockets
+/// and the operator's `shield unblock` / `shield reload` is refused until
+/// Shield restarts. Here the cap is 2 and the request-head timeout 1 s:
+/// a silent TCP connection and an HTTP/2 connection that sent only its
+/// preface must both be closed within a few seconds.
+///
+/// Before the fix both were still open after 40 s and the third
+/// connection was reset (`tls::serve_admin_with_drain` now closes admin
+/// connections with no request in flight after twice the head timeout).
 #[test]
-#[ignore = "W5: needs the admin listener fix in shield-proxy/src/tls.rs; run with --ignored"]
 fn admin_listener_closes_idle_connections() {
     use std::process::Stdio;
     use std::time::{Duration, Instant};

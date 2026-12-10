@@ -849,6 +849,24 @@ fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> FetchError + '_ {
     }
 }
 
+/// Creates the partial file of a download. Whatever is at `tmp` (a
+/// leftover of an interrupted fetch, or a file or symlink someone else put
+/// there: the name is predictable) is removed, never written through, and
+/// the file is created anew (`O_CREAT|O_EXCL`, which does not follow a
+/// symlink), so a link planted at this path cannot redirect the write.
+fn create_partial(tmp: &Path) -> Result<fs::File, FetchError> {
+    match fs::remove_file(tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_err(tmp)(e)),
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp)
+        .map_err(io_err(tmp))
+}
+
 /// Fetches every file of [`REGISTRY`] into `models_dir` (created if
 /// needed). Files already present with the right checksum are kept. Each
 /// file is written to a temporary name in `models_dir`, checked (size while
@@ -975,7 +993,7 @@ async fn download(
             reason: format!("HTTP {}", resp.status()),
         });
     }
-    let mut out = fs::File::create(tmp).map_err(io_err(tmp))?;
+    let mut out = create_partial(tmp)?;
     let mut hasher = Sha256::new();
     let mut n = 0u64;
     while let Some(chunk) = resp.chunk().await.map_err(http)? {
@@ -995,7 +1013,7 @@ async fn download(
 
 fn copy_file(src: &Path, tmp: &Path, m: &ModelFile) -> Result<(), FetchError> {
     let mut input = fs::File::open(src).map_err(io_err(src))?;
-    let mut out = fs::File::create(tmp).map_err(io_err(tmp))?;
+    let mut out = create_partial(tmp)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 16];
     let mut n = 0u64;
@@ -1047,6 +1065,38 @@ fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A symlink planted at the predictable partial-file name is replaced,
+    /// not followed: the file it points to stays untouched.
+    #[cfg(unix)]
+    #[test]
+    fn partial_file_never_writes_through_a_planted_symlink() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "shield-models-partial-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim");
+        fs::write(&victim, b"keep me").unwrap();
+        let tmp = dir.join(".m.onnx.partial-1");
+        std::os::unix::fs::symlink(&victim, &tmp).unwrap();
+        let mut f = create_partial(&tmp).unwrap();
+        f.write_all(b"model bytes").unwrap();
+        drop(f);
+        assert_eq!(fs::read(&victim).unwrap(), b"keep me");
+        assert!(!fs::symlink_metadata(&tmp).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&tmp).unwrap(), b"model bytes");
+        // A leftover regular file is replaced too.
+        let mut f = create_partial(&tmp).unwrap();
+        f.write_all(b"again").unwrap();
+        drop(f);
+        assert_eq!(fs::read(&tmp).unwrap(), b"again");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn registry_is_consistent() {

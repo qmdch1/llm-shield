@@ -269,6 +269,13 @@ fn init_print_writes_nothing() {
     assert!(out.status.success());
     Config::from_yaml_str(&String::from_utf8(out.stdout).unwrap()).unwrap();
     assert!(!t.path("shield.yaml").exists() && !t.path("data").exists());
+    // stderr is a pipe here: no secret values in it.
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("shown only on a terminal"), "{err}");
+    assert!(
+        !err.contains("sk-") && !err.contains("admin token:"),
+        "{err}"
+    );
 }
 
 #[test]

@@ -186,6 +186,12 @@ impl AdminConnLimits {
 const ADMIN_V6_PREFIX: u8 = 64;
 /// At most one "connection cap reached" warning per this interval.
 const ADMIN_REJECT_LOG_EVERY: Duration = Duration::from_secs(60);
+/// An admin connection with no request in flight is closed after this many
+/// request-head timeouts (at least 2 s), counted from its last request or,
+/// for a connection that never sends one, from `accept`.
+const ADMIN_IDLE_FACTOR: u32 = 2;
+/// Admin connections are closed gracefully at this age.
+const ADMIN_MAX_CONNECTION_AGE: Duration = Duration::from_secs(600);
 
 /// Serves the admin `router` on `listener` until `shutdown` resolves, then
 /// lets in-flight connections finish (up to 30s). `tls`: the acceptor and
@@ -197,7 +203,12 @@ const ADMIN_REJECT_LOG_EVERY: Duration = Duration::from_secs(60);
 /// logged at most once a minute with the number of rejections.
 ///
 /// Request heads (and TLS handshakes) are bounded by `handshake_timeout`,
-/// like on the API listener. When the allowlist is `Some` (client
+/// like on the API listener. A connection with no request in flight (one
+/// that never sends a byte, an HTTP/2 connection that only sent its
+/// preface, an idle keep-alive) is closed after twice that (at least 2 s),
+/// and every connection is closed gracefully after 10 minutes, so idle
+/// sockets cannot hold the connection slots and lock operators out of
+/// `shield unblock` / `shield reload`. When the allowlist is `Some` (client
 /// certificates are verified, `client_ca` set), a request on a connection
 /// whose verified certificate has no identity in the list (any identity
 /// when the list is empty) gets 403 before it reaches the router;
@@ -241,9 +252,9 @@ pub async fn serve_admin_with_drain(
 ) {
     use crate::mtls::ClientCert;
     use crate::ratelimit::Counter;
+    use crate::server::{drive, ConnLimits, ConnStats, CountedBody, End};
     use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
     use hyper_util::server::conn::auto;
-    use hyper_util::server::graceful::GracefulShutdown;
     use tower::ServiceExt;
 
     let mut builder = auto::Builder::new(TokioExecutor::new());
@@ -251,10 +262,33 @@ pub async fn serve_admin_with_drain(
         .http1()
         .timer(TokioTimer::new())
         .header_read_timeout(handshake_timeout);
-    let graceful = GracefulShutdown::new();
+    // An HTTP/2 peer that sends its preface and then nothing would otherwise
+    // keep the connection: graceful close waits for a PING ack that never
+    // comes. Keep-alive pings bound that wait to the handshake timeout.
+    let ping = handshake_timeout.max(Duration::from_secs(1));
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .keep_alive_interval(Some(ping))
+        .keep_alive_timeout(ping);
+    // No admin client speaks h2c, so plaintext admin is HTTP/1.1 only, like
+    // the main listener without `allow_h2c`.
+    if tls.is_none() {
+        builder = builder.http1_only();
+    }
+    let conn_limits = ConnLimits {
+        handshake_timeout,
+        idle: Some((handshake_timeout * ADMIN_IDLE_FACTOR).max(Duration::from_secs(2))),
+        max_age: Some(ADMIN_MAX_CONNECTION_AGE),
+        max_streams_per_sec: 0,
+    };
+    // Server shutdown: every connection closes gracefully; the drain below
+    // waits until all of them have returned their slot.
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(());
     let tls = tls.map(|(acceptor, allowed)| (acceptor, Arc::new(allowed)));
     let per_ip = Counter::new(limits.max_connections_per_ip.max(1), ADMIN_V6_PREFIX);
-    let slots = Arc::new(tokio::sync::Semaphore::new(limits.max_connections.max(1)));
+    let total_slots = limits.max_connections.max(1);
+    let slots = Arc::new(tokio::sync::Semaphore::new(total_slots));
     let mut rejected: u64 = 0;
     let mut last_warn: Option<tokio::time::Instant> = None;
     tokio::pin!(shutdown);
@@ -294,31 +328,49 @@ pub async fn serve_admin_with_drain(
             continue;
         };
         let _ = stream.set_nodelay(true);
+        let accepted = tokio::time::Instant::now();
         let (builder, router, tls) = (builder.clone(), router.clone(), tls.clone());
-        let watcher = graceful.watcher();
+        let stop = stop_rx.clone();
         tokio::spawn(async move {
             let _caps = (ip_guard, slot);
+            // Requests in flight, for the idle close.
+            let stats = Arc::new(ConnStats::new(0));
             let svc = |cert_ok: bool| {
+                let stats = stats.clone();
                 hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
                     let router = router.clone();
+                    let (stream, _) = stats.open(false);
                     async move {
-                        if !cert_ok {
+                        let resp = if cert_ok {
+                            // The peer for the handlers (the admin API keys its
+                            // failed-login throttle by client IP).
+                            let mut req = req.map(axum::body::Body::new);
+                            req.extensions_mut()
+                                .insert(axum::extract::ConnectInfo(peer));
+                            router.oneshot(req).await?
+                        } else {
                             tracing::warn!(%peer, "admin client certificate identity not allowed");
-                            return Ok(forbidden_cert());
-                        }
-                        // The peer for the handlers (the admin API keys its
-                        // failed-login throttle by client IP).
-                        let mut req = req.map(axum::body::Body::new);
-                        req.extensions_mut()
-                            .insert(axum::extract::ConnectInfo(peer));
-                        router.oneshot(req).await
+                            forbidden_cert()
+                        };
+                        Ok::<_, std::convert::Infallible>(resp.map(|inner| CountedBody {
+                            inner,
+                            _stream: stream,
+                        }))
                     }
                 })
             };
-            let res = match tls {
+            let end = match tls {
                 None => {
                     let conn = builder.serve_connection(TokioIo::new(stream), svc(true));
-                    watcher.watch(conn.into_owned()).await
+                    drive(
+                        conn,
+                        |c| c.graceful_shutdown(),
+                        &stats,
+                        conn_limits,
+                        accepted,
+                        stop,
+                    )
+                    .await
                 }
                 Some((acceptor, allowed)) => {
                     let tls_stream = match tokio::time::timeout(
@@ -345,20 +397,34 @@ pub async fn serve_admin_with_drain(
                         _ => true,
                     };
                     let conn = builder.serve_connection(TokioIo::new(tls_stream), svc(cert_ok));
-                    watcher.watch(conn.into_owned()).await
+                    drive(
+                        conn,
+                        |c| c.graceful_shutdown(),
+                        &stats,
+                        conn_limits,
+                        accepted,
+                        stop,
+                    )
+                    .await
                 }
             };
-            if let Err(e) = res {
+            if let End::Closed(Err(e)) = end {
                 tracing::debug!(%peer, error = %e, "admin connection error");
             }
         });
     }
     drop(listener);
-    tokio::select! {
-        _ = graceful.shutdown() => {}
-        _ = tokio::time::sleep(drain) => {
-            tracing::warn!("admin graceful shutdown timed out after {}s", drain.as_secs());
-        }
+    let _ = stop_tx.send(());
+    // Every connection task holds one slot until it ends.
+    let all = u32::try_from(total_slots).unwrap_or(u32::MAX);
+    if tokio::time::timeout(drain, slots.acquire_many(all))
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            "admin graceful shutdown timed out after {}s",
+            drain.as_secs()
+        );
     }
 }
 

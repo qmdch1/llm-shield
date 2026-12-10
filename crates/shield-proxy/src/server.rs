@@ -502,20 +502,21 @@ where
     let _ = conn.await;
 }
 
-/// Per-connection limits (from `inbound.http`).
+/// Per-connection limits (from `inbound.http`; the admin listener builds
+/// its own, see `tls::serve_admin_with_drain`).
 #[derive(Clone, Copy)]
-struct ConnLimits {
-    handshake_timeout: Duration,
+pub(crate) struct ConnLimits {
+    pub(crate) handshake_timeout: Duration,
     /// Close after this long without an open stream.
-    idle: Option<Duration>,
+    pub(crate) idle: Option<Duration>,
     /// Close gracefully at this age.
-    max_age: Option<Duration>,
+    pub(crate) max_age: Option<Duration>,
     /// HTTP/2 streams per connection per second (`0` = no limit).
-    max_streams_per_sec: u64,
+    pub(crate) max_streams_per_sec: u64,
 }
 
 /// Stream counters of one connection, shared with its request service.
-struct ConnStats {
+pub(crate) struct ConnStats {
     /// Requests (HTTP/2 streams) received so far.
     opened: AtomicU64,
     /// Requests whose response has not been fully sent (or reset) yet.
@@ -596,7 +597,7 @@ impl StreamWindow {
 }
 
 impl ConnStats {
-    fn new(max_streams_per_sec: u64) -> Self {
+    pub(crate) fn new(max_streams_per_sec: u64) -> Self {
         Self {
             opened: AtomicU64::new(0),
             active: AtomicUsize::new(0),
@@ -611,7 +612,7 @@ impl ConnStats {
     /// Counts a new stream; it stays open until the guard is dropped. The
     /// flag is true when the HTTP/2 stream rate is exceeded (the stream is
     /// refused and the connection dropped).
-    fn open(self: &Arc<Self>, h2: bool) -> (StreamGuard, bool) {
+    pub(crate) fn open(self: &Arc<Self>, h2: bool) -> (StreamGuard, bool) {
         self.opened.fetch_add(1, Ordering::Relaxed);
         self.active.fetch_add(1, Ordering::Relaxed);
         let guard = StreamGuard(self.clone());
@@ -637,7 +638,7 @@ impl ConnStats {
 
 /// One open stream; dropped with the response body (sent or reset) or with
 /// the request future (cancelled before a response).
-struct StreamGuard(Arc<ConnStats>);
+pub(crate) struct StreamGuard(Arc<ConnStats>);
 
 impl Drop for StreamGuard {
     fn drop(&mut self) {
@@ -647,9 +648,9 @@ impl Drop for StreamGuard {
 
 /// Response body that keeps its stream counted as open until hyper drops
 /// it. A plain wrapper (no allocation), delegating everything.
-struct CountedBody {
-    inner: Body,
-    _stream: StreamGuard,
+pub(crate) struct CountedBody {
+    pub(crate) inner: Body,
+    pub(crate) _stream: StreamGuard,
 }
 
 impl hyper::body::Body for CountedBody {
@@ -673,7 +674,7 @@ impl hyper::body::Body for CountedBody {
 }
 
 /// How a connection ended.
-enum End<E> {
+pub(crate) enum End<E> {
     /// The connection future finished (client closed, error, or a
     /// graceful close completed).
     Closed(Result<(), E>),
@@ -726,7 +727,7 @@ async fn idle_tick(w: &mut Option<IdleWatch>) {
 /// Drives one connection: completes it, or starts a graceful close on
 /// server shutdown, idle timeout or max age (in-flight requests finish).
 /// A stream flood ends it at once (the connection is dropped).
-async fn drive<C, E>(
+pub(crate) async fn drive<C, E>(
     conn: C,
     graceful: fn(Pin<&mut C>),
     stats: &ConnStats,
@@ -840,14 +841,23 @@ impl Conn {
                             return;
                         }
                     };
-                // Verified by rustls during the handshake (mTLS).
+                // Verified by rustls during the handshake (mTLS). A
+                // certificate rustls accepted but x509-parser cannot read
+                // counts as one with no identity, so the identity
+                // allowlist refuses it instead of being skipped.
                 let client_cert = tls_stream
                     .get_ref()
                     .1
                     .peer_certificates()
                     .and_then(|c| c.first())
-                    .and_then(|der| ClientCert::from_der(der))
-                    .map(Arc::new);
+                    .map(|der| {
+                        Arc::new(ClientCert::from_der(der).unwrap_or_else(|| {
+                            tracing::debug!(%peer, "client certificate not parseable");
+                            ClientCert {
+                                identities: Vec::new(),
+                            }
+                        }))
+                    });
                 let conn =
                     builder.serve_connection(TokioIo::new(tls_stream), make_svc(client_cert));
                 drive(

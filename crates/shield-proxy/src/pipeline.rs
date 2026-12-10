@@ -441,8 +441,16 @@ fn prepare_into(
     budget::check()?;
     for (stage, role, joined) in joined_jobs(segments) {
         budget::check()?;
-        // Normalizer findings were already reported per segment.
+        // Normalizer findings were already reported per segment, except a
+        // limit hit only by the (longer) joined text: that one
+        // (`normalization_incomplete`, a detector failure) fails closed
+        // here too, or the dropped part would go unscanned.
         let normalized = normalizer.normalize(&joined);
+        for f in &normalized.findings {
+            if f.category == shield_core::Category::DetectorFailure {
+                p.findings.push(f.clone().with_stage(stage));
+            }
+        }
         let mut ctx = base.with_stage(stage);
         ctx.role = Some(role.to_string());
         ctx.message_index = None;
@@ -1274,6 +1282,46 @@ mod tests {
                 ..Default::default()
             }
         }
+    }
+
+    /// Reports `normalization_incomplete` only for text longer than any one
+    /// segment (the joined text), like a size limit only the join exceeds.
+    struct JoinLimitNormalizer;
+
+    impl Normalizer for JoinLimitNormalizer {
+        fn normalize(&self, text: &str) -> shield_core::NormalizedText {
+            let findings = if text.len() > 20 {
+                vec![Finding::new(
+                    "normalizer",
+                    "normalization_incomplete",
+                    shield_core::Category::DetectorFailure,
+                    shield_core::Method::Deterministic,
+                    1.0,
+                )]
+            } else {
+                Vec::new()
+            };
+            shield_core::NormalizedText {
+                primary: text.to_string(),
+                findings,
+                ..Default::default()
+            }
+        }
+    }
+
+    #[test]
+    fn joined_text_normalization_failure_fails_closed() {
+        let a = seg(Stage::RequestPrompt, Some("user"), "first short part");
+        let b = seg(Stage::RequestPrompt, Some("user"), "second short part");
+        let p = prepare(&JoinLimitNormalizer, &base(), &[a, b]);
+        assert!(p.segment_findings.is_empty());
+        let failed: Vec<_> = p
+            .findings
+            .iter()
+            .filter(|f| f.category == shield_core::Category::DetectorFailure)
+            .collect();
+        assert!(!failed.is_empty(), "{:?}", p.findings);
+        assert!(failed.iter().all(|f| f.stage == Stage::RequestPrompt));
     }
 
     fn base() -> InspectCtx {

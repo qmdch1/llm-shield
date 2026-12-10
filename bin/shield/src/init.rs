@@ -1000,10 +1000,19 @@ pub fn run(args: InitArgs) -> anyhow::Result<()> {
 
     if args.print {
         print!("{yaml}");
-        eprintln!(
-            "# dry run: nothing written. Client API key for this config (shown once): {api_key}\n\
-             # admin token: {admin_token}"
-        );
+        // Secret values go to a terminal only, never to logs or pipes
+        // (stderr of a CI job or a script is usually captured).
+        if std::io::stderr().is_terminal() {
+            eprintln!(
+                "# dry run: nothing written. Client API key for this config (shown once): {api_key}\n\
+                 # admin token: {admin_token}"
+            );
+        } else {
+            eprintln!(
+                "# dry run: nothing written. The client API key and admin token are shown only \
+                 on a terminal; run without --print to write them to 0600 files."
+            );
+        }
         return Ok(());
     }
 

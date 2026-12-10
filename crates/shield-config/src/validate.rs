@@ -441,6 +441,22 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
     w.extend(cfg.upstream.warnings());
     let ib = &cfg.inbound;
 
+    // The signed user header covers "<t>.<key id or ->.<user>": a key id
+    // with a '.' or named "-" makes two (key, user) pairs sign the same
+    // string (key "a.b" + user "c" = key "a" + user "b.c"; key "-" = no key).
+    if cfg.auth.signed_user_secret.is_some() {
+        for k in &cfg.auth.keys {
+            if k.id.contains('.') || k.id == "-" {
+                w.push(format!(
+                    "auth key id {:?}: with auth.signed_user_secret set, a key id containing '.' \
+                     or equal to '-' lets a user signature made for one key and user verify for \
+                     another; rename the key (letters, digits, '-', '_')",
+                    k.id
+                ));
+            }
+        }
+    }
+
     if !ib.media.allowed_url_hosts.is_empty() {
         w.push(
             "inbound.media.allowed_url_hosts is ignored: remote image URLs are always refused, \
@@ -732,6 +748,35 @@ mod tests {
         };
         assert!(warned(&load(&tls("optional")).unwrap()));
         assert!(!warned(&load(&tls("required")).unwrap()));
+    }
+
+    /// A key id with '.' (or "-") makes signed-user payloads ambiguous:
+    /// warned when user signatures are verified, silent otherwise.
+    #[test]
+    fn dotted_key_ids_warn_with_signed_users() {
+        let cfg = |id: &str, secret: bool| {
+            let secret = if secret {
+                ", signed_user_secret: s3cret"
+            } else {
+                ""
+            };
+            crate::Config::from_yaml_str_with(
+                &format!(
+                    "upstream: {{ url: 'http://127.0.0.1:1' }}\nauth: {{ keys: [ {{ id: {id:?}, key: secret }} ]{secret} }}\n"
+                ),
+                |_| None,
+            )
+            .unwrap()
+        };
+        let warned = |c: &crate::Config| {
+            c.warnings()
+                .iter()
+                .any(|w| w.contains("signed_user_secret"))
+        };
+        assert!(warned(&cfg("team.prod", true)));
+        assert!(warned(&cfg("-", true)));
+        assert!(!warned(&cfg("team-prod", true)));
+        assert!(!warned(&cfg("team.prod", false)));
     }
 
     #[test]
