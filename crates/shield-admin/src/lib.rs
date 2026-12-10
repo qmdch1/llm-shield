@@ -99,6 +99,7 @@
 
 pub mod prometheus;
 pub mod rbac;
+pub mod totp;
 
 use std::collections::HashMap;
 use std::future::Future;

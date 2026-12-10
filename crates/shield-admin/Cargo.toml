@@ -26,6 +26,14 @@ hex.workspace = true
 # admin.allowed_ips / admin.tokens[].allowed_ips.
 ipnet.workspace = true
 tracing.workspace = true
+# TOTP second factor (`totp`): HMAC-SHA1 (RFC 6238) and the random secrets
+# of `shield totp new`. Already in the tree (rustls, shield-proxy's JWT).
+ring = "0.17"
+
+[target.'cfg(unix)'.dependencies]
+# Owner check of TOTP secret files (effective uid, no unsafe code); same
+# version and features as shield-history (already in the tree).
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process"] }
 
 [dev-dependencies]
 tower.workspace = true
