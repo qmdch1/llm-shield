@@ -15,6 +15,7 @@ pub mod engine;
 pub mod examples;
 pub mod exfil;
 pub mod leak;
+mod names;
 pub mod pii;
 pub mod prompt;
 pub mod sanitize;
