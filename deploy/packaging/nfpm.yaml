@@ -1,0 +1,88 @@
+# nfpm (https://nfpm.goreleaser.com) configuration of the llm-shield rpm and deb.
+#
+# Do not run nfpm on this file directly: scripts/build-packages.sh builds a
+# staging directory (binary, systemd unit generated from
+# deploy/systemd/shield.service, documentation, maintainer scripts), replaces
+# the @...@ placeholders and runs nfpm from that directory.
+#
+# Never add a configuration file, a secret or a service enablement here: the
+# operator runs `shield init` and enables the service. /etc/shield and
+# /var/lib/shield are shipped as empty directories, so removing the package
+# keeps whatever is in them.
+name: llm-shield
+arch: "@ARCH@"
+platform: linux
+version: "@VERSION@"
+release: "@RELEASE@"
+section: net
+priority: optional
+maintainer: "qmdch1 <qmdch1@users.noreply.github.com>"
+vendor: LLM Shield
+homepage: https://github.com/qmdch1/llm-shield
+license: Apache-2.0
+description: |-
+  Security reverse proxy for on-prem LLM servers (LLM Shield)
+  Blocks prompt injection and abuse, filters responses and records
+  everything in a tamper-evident history.
+  @LIBC_NOTE@
+umask: 0o022
+
+contents:
+  - src: ./root/usr/bin/shield
+    dst: /usr/bin/shield
+    file_info:
+      mode: 0755
+      owner: root
+      group: root
+  - src: ./root/usr/lib/systemd/system/shield.service
+    dst: /usr/lib/systemd/system/shield.service
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+  # LICENSE, NOTICE, THIRD-PARTY-LICENSES.md, the example configuration and
+  # the Markdown documentation.
+  - src: ./root/usr/share/doc/llm-shield
+    dst: /usr/share/doc/llm-shield
+    type: tree
+    file_info:
+      owner: root
+      group: root
+  - dst: /etc/shield
+    type: dir
+    file_info:
+      mode: 0700
+      owner: shield
+      group: shield
+  - dst: /var/lib/shield
+    type: dir
+    file_info:
+      mode: 0700
+      owner: shield
+      group: shield
+
+scripts:
+  preinstall: ./scripts/preinstall.sh
+  postinstall: ./scripts/postinstall.sh
+  preremove: ./scripts/preremove.sh
+  postremove: ./scripts/postremove.sh
+
+overrides:
+  rpm:
+    depends:
+      - shadow-utils
+      @GLIBC_DEPENDS_RPM@
+    recommends:
+      - systemd
+      - ca-certificates
+  deb:
+    depends:
+      - passwd
+      @GLIBC_DEPENDS_DEB@
+    recommends:
+      - systemd
+      - ca-certificates
+
+rpm:
+  group: Applications/Internet
+  summary: Security reverse proxy for on-prem LLM servers (LLM Shield)

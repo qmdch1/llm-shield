@@ -14,3 +14,6 @@ crates/shield-media/tools/gen-fixtures/target/
 crates/shield-media/tools/gen-fixtures/Cargo.lock
 crates/shield-media/tools/gen-audio-fixtures/target/
 crates/shield-media/tools/gen-audio-fixtures/Cargo.lock
+
+# Packages and offline bundles (scripts/build-packages.sh, scripts/make-offline-bundle.sh)
+/dist/
