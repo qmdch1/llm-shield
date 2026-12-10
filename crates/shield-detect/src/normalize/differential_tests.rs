@@ -204,8 +204,8 @@ fn generated(rng: &mut Rng, n: usize) -> Vec<String> {
         let k = 1 + rng.below(8);
         let mut s = String::new();
         for _ in 0..k {
-            s.push_str(rng.pick(PIECES));
-            s.push_str(rng.pick(SEPS));
+            s.push_str(rng.pick::<&str>(PIECES));
+            s.push_str(rng.pick::<&str>(SEPS));
         }
         out.push(s);
     }
