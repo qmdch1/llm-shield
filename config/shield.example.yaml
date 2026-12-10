@@ -289,6 +289,7 @@ admin:
 #   hostname: null                        # syslog HOSTNAME (default: notify.node, else the machine's host name)
 #   app_name: shield
 #   admin_audit: true                     # also send the admin audit trail (type admin.audit)
+#   access_log: false                     # also send one message per finished API request (type request.log: who, when, from where, route, model, result; never the prompt)
 
 # Texts shown to API clients when Shield refuses or replaces something. Error codes are never translated.
 # messages:

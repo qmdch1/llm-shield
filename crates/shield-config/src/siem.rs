@@ -34,6 +34,12 @@ pub struct SiemConfig {
     /// audit trail is kept outside the machine it describes.
     #[serde(default = "d_true")]
     pub admin_audit: bool,
+    /// Also send one message per finished API request (the access record:
+    /// who, when, from which address, which route and model, with what
+    /// result; never the prompt). Off by default: it is one message per
+    /// request, where security events are a few per attack.
+    #[serde(default)]
+    pub access_log: bool,
 }
 
 impl Default for SiemConfig {
@@ -44,6 +50,7 @@ impl Default for SiemConfig {
             hostname: None,
             app_name: d_app_name(),
             admin_audit: true,
+            access_log: false,
         }
     }
 }
@@ -220,6 +227,10 @@ impl SyslogFacility {
 /// Event type of admin audit messages, for `types` patterns.
 pub const SIEM_ADMIN_AUDIT_TYPE: &str = "admin.audit";
 
+/// Event type of access record messages (`siem.access_log`), for `types`
+/// patterns.
+pub const SIEM_ACCESS_LOG_TYPE: &str = "request.log";
+
 /// UDP datagrams are never longer than this (no IP fragmentation).
 pub const SIEM_MAX_UDP_BYTES: usize = 1400;
 
@@ -363,6 +374,7 @@ mod tests {
         assert_eq!(c.queue_size, 10_000);
         assert_eq!(c.app_name, "shield");
         assert!(c.admin_audit);
+        assert!(!c.access_log);
         assert!(errors(&c).is_empty());
         assert_eq!(parse("{}"), c);
     }
