@@ -1,0 +1,593 @@
+//! Access records: one [`AccessRecord`] per API request, handed to the
+//! registry's [`shield_core::RequestRecorder`]s (the history store's
+//! `request_log`, syslog) when the response is finished: for a stream,
+//! when the stream ends or the client goes away.
+//!
+//! A request is traced from the moment it arrives ([`AccessTable::begin`]).
+//! While it is handled, the code that learns something about it tells the
+//! trace: the handler the client identity and the model, the stream meter
+//! the token usage, and every security event of the request its verdict
+//! (through [`VerdictSink`], so no publisher has to know about traces).
+//! [`Recorded`] wraps the response body and writes the record when the
+//! body is done.
+//!
+//! The record is metadata only: never the prompt, the response or a
+//! credential. The liveness path (`/healthz`) is not recorded: a load
+//! balancer polls it every few seconds.
+//!
+//! The verdict of a refused request comes from its error code (a security
+//! decision is `block`, everything else `error`), not from events: events
+//! of floods are aggregated, so not every refused request has one.
+
+use std::net::IpAddr;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Instant;
+
+use async_trait::async_trait;
+use axum::body::{Body, Bytes};
+use dashmap::DashMap;
+use hyper::body::{Body as HttpBody, Frame, SizeHint};
+use shield_core::datetime::UtcDateTime;
+use shield_core::{
+    AccessRecord, AccessVerdict, Action, EventKind, EventSink, RequestRecorder, SecurityEvent,
+    Source,
+};
+use uuid::Uuid;
+
+/// Error codes of refusals that are security decisions (verdict `block`).
+const BLOCK_CODES: &[&str] = &[
+    "request_blocked",
+    "media_attack_detected",
+    "sensitive_data_blocked",
+];
+
+/// Longest path / method / model kept in a record, in characters.
+const MAX_FIELD_CHARS: usize = 512;
+
+fn clip(s: &str) -> String {
+    s.chars().take(MAX_FIELD_CHARS).collect()
+}
+
+/// How strong a verdict is: the strongest one of a request wins.
+fn rank(v: AccessVerdict) -> u8 {
+    match v {
+        AccessVerdict::Allow => 0,
+        AccessVerdict::Error => 1,
+        AccessVerdict::Alert => 2,
+        AccessVerdict::Redact => 3,
+        AccessVerdict::Block => 4,
+    }
+}
+
+/// What a security event says about its request (`None`: nothing).
+fn verdict_of(e: &SecurityEvent) -> Option<AccessVerdict> {
+    match e.kind {
+        // Recorded only (shadow mode): the request went on.
+        EventKind::InboundBlocked | EventKind::ResponseBlocked if e.shadow => {
+            Some(AccessVerdict::Alert)
+        }
+        EventKind::InboundBlocked | EventKind::ResponseBlocked => Some(AccessVerdict::Block),
+        EventKind::ResponseRedacted if e.shadow => Some(AccessVerdict::Alert),
+        EventKind::ResponseRedacted => Some(AccessVerdict::Redact),
+        EventKind::InboundAlert | EventKind::ResponseAlert => {
+            if matches!(e.action, Action::Redact(_)) && !e.shadow {
+                Some(AccessVerdict::Redact)
+            } else {
+                Some(AccessVerdict::Alert)
+            }
+        }
+        EventKind::EgressBlocked
+        | EventKind::PrincipalQuarantined
+        | EventKind::PrincipalReleased
+        | EventKind::SystemDegraded
+        | EventKind::ModelIntegrity
+        | EventKind::ConfigReload => None,
+    }
+}
+
+#[derive(Debug, Default)]
+struct Facts {
+    source: Option<Source>,
+    model: Option<String>,
+    stream: bool,
+    /// Strongest verdict of the request's events.
+    verdict: Option<AccessVerdict>,
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+    /// The record was written.
+    done: bool,
+}
+
+/// One request being handled.
+#[derive(Debug)]
+pub(crate) struct Trace {
+    request_id: Uuid,
+    ts: UtcDateTime,
+    started: Instant,
+    method: String,
+    path: String,
+    peer: IpAddr,
+    facts: Mutex<Facts>,
+}
+
+impl Trace {
+    fn facts(&self) -> std::sync::MutexGuard<'_, Facts> {
+        self.facts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The client identity as far as it is known (addresses first, key and
+    /// user once authenticated).
+    pub(crate) fn set_source(&self, source: &Source) {
+        self.facts().source = Some(source.clone());
+    }
+
+    pub(crate) fn set_model(&self, model: Option<&str>) {
+        self.facts().model = model.map(clip);
+    }
+
+    pub(crate) fn set_stream(&self, stream: bool) {
+        self.facts().stream = stream;
+    }
+
+    /// Token counts: Shield's estimate first, the upstream's `usage` when
+    /// it arrives. `None` leaves a side as it is.
+    pub(crate) fn set_usage(&self, prompt: Option<u64>, completion: Option<u64>) {
+        let mut f = self.facts();
+        if prompt.is_some() {
+            f.prompt_tokens = prompt;
+        }
+        if completion.is_some() {
+            f.completion_tokens = completion;
+        }
+    }
+
+    /// Token counts from an OpenAI-style `usage` object (`prompt_tokens` /
+    /// `completion_tokens`, or the Responses API's `input_tokens` /
+    /// `output_tokens`).
+    pub(crate) fn set_usage_from(&self, usage: &serde_json::Value) {
+        let n = |a: &str, b: &str| {
+            usage
+                .get(a)
+                .or_else(|| usage.get(b))
+                .and_then(serde_json::Value::as_u64)
+        };
+        self.set_usage(
+            n("prompt_tokens", "input_tokens"),
+            n("completion_tokens", "output_tokens"),
+        );
+    }
+
+    fn note(&self, verdict: AccessVerdict) {
+        let mut f = self.facts();
+        if f.verdict.is_none_or(|v| rank(verdict) > rank(v)) {
+            f.verdict = Some(verdict);
+        }
+    }
+}
+
+/// The requests being handled, by request id.
+#[derive(Debug, Default)]
+pub(crate) struct AccessTable {
+    live: DashMap<Uuid, Arc<Trace>>,
+}
+
+impl AccessTable {
+    /// Starts tracing a request.
+    pub(crate) fn begin(
+        &self,
+        request_id: Uuid,
+        method: &str,
+        path: &str,
+        peer: IpAddr,
+    ) -> Arc<Trace> {
+        let trace = Arc::new(Trace {
+            request_id,
+            ts: UtcDateTime::now(),
+            started: Instant::now(),
+            method: clip(method),
+            path: clip(path),
+            peer,
+            facts: Mutex::new(Facts::default()),
+        });
+        self.live.insert(request_id, trace.clone());
+        trace
+    }
+
+    /// The trace of a request that is still being handled.
+    pub(crate) fn get(&self, request_id: &Uuid) -> Option<Arc<Trace>> {
+        self.live.get(request_id).map(|t| t.clone())
+    }
+
+    /// Requests being traced (for tests and leak checks).
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.live.len()
+    }
+
+    /// Writes the record of `trace` (once) and forgets the request.
+    /// `refused`: the error code when the handler refused the request.
+    fn finish(
+        &self,
+        trace: &Trace,
+        status: u16,
+        refused: Option<&str>,
+        recorders: &[Arc<dyn RequestRecorder>],
+    ) {
+        self.live.remove(&trace.request_id);
+        let record = {
+            let mut f = trace.facts();
+            if f.done {
+                return;
+            }
+            f.done = true;
+            let verdict = match refused {
+                Some(code) if BLOCK_CODES.contains(&code) => AccessVerdict::Block,
+                Some(_) => AccessVerdict::Error,
+                None => match f.verdict {
+                    Some(v) => v,
+                    None if status >= 400 => AccessVerdict::Error,
+                    None => AccessVerdict::Allow,
+                },
+            };
+            AccessRecord {
+                request_id: trace.request_id,
+                ts: trace.ts,
+                source: f
+                    .source
+                    .take()
+                    .unwrap_or_else(|| Source::from_peer(trace.peer)),
+                method: trace.method.clone(),
+                path: trace.path.clone(),
+                model: f.model.take(),
+                status,
+                verdict,
+                stream: f.stream,
+                prompt_tokens: f.prompt_tokens,
+                completion_tokens: f.completion_tokens,
+                latency_ms: u64::try_from(trace.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            }
+        };
+        for r in recorders {
+            r.record(&record);
+        }
+    }
+}
+
+/// Tells the trace of a request what its security events decided.
+/// Registered by `AppState` next to the registry's own sinks.
+pub(crate) struct VerdictSink(pub(crate) Arc<AccessTable>);
+
+#[async_trait]
+impl EventSink for VerdictSink {
+    fn name(&self) -> &'static str {
+        "access"
+    }
+
+    async fn publish(&self, event: &SecurityEvent) {
+        let (Some(id), Some(verdict)) = (event.request_id, verdict_of(event)) else {
+            return;
+        };
+        if let Some(trace) = self.0.get(&id) {
+            trace.note(verdict);
+        }
+    }
+}
+
+/// Writes the access record when the response is finished.
+struct Finisher {
+    table: Arc<AccessTable>,
+    trace: Arc<Trace>,
+    recorders: Vec<Arc<dyn RequestRecorder>>,
+    status: u16,
+    refused: Option<&'static str>,
+}
+
+impl Finisher {
+    fn finish(&self) {
+        self.table
+            .finish(&self.trace, self.status, self.refused, &self.recorders);
+    }
+}
+
+/// A response body that writes the access record of its request when it
+/// ends: after the last frame, on an error, or when it is dropped (the
+/// client went away mid-stream). Size hint and end-of-stream are the inner
+/// body's, so a buffered response keeps its `Content-Length`.
+pub(crate) struct Recorded {
+    /// `None` once the inner body is finished (dropped first, so what it
+    /// settles on drop, e.g. the token usage, is in the record).
+    inner: Option<Body>,
+    finisher: Finisher,
+}
+
+impl Recorded {
+    /// Wraps `body`; the record is written when it is done. `refused`: the
+    /// error code when the handler refused the request.
+    pub(crate) fn wrap(
+        body: Body,
+        table: Arc<AccessTable>,
+        trace: Arc<Trace>,
+        recorders: Vec<Arc<dyn RequestRecorder>>,
+        status: u16,
+        refused: Option<&'static str>,
+    ) -> Body {
+        Body::new(Recorded {
+            inner: Some(body),
+            finisher: Finisher {
+                table,
+                trace,
+                recorders,
+                status,
+                refused,
+            },
+        })
+    }
+
+    fn done(&mut self) {
+        // The inner body first: a stream meter settles its usage on drop.
+        self.inner = None;
+        self.finisher.finish();
+    }
+}
+
+impl HttpBody for Recorded {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        let Some(inner) = self.inner.as_mut() else {
+            return Poll::Ready(None);
+        };
+        match Pin::new(inner).poll_frame(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
+            Poll::Ready(Some(Err(e))) => {
+                self.done();
+                Poll::Ready(Some(Err(e)))
+            }
+            Poll::Ready(None) => {
+                self.done();
+                Poll::Ready(None)
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.as_ref().is_none_or(HttpBody::is_end_stream)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match &self.inner {
+            Some(b) => b.size_hint(),
+            None => SizeHint::with_exact(0),
+        }
+    }
+}
+
+impl Drop for Recorded {
+    fn drop(&mut self) {
+        self.done();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+    use shield_core::{Finding, Stage};
+
+    #[derive(Default)]
+    struct Rec(Mutex<Vec<AccessRecord>>);
+    impl RequestRecorder for Rec {
+        fn record(&self, r: &AccessRecord) {
+            self.0.lock().unwrap().push(r.clone());
+        }
+    }
+
+    fn setup() -> (Arc<AccessTable>, Arc<Rec>, Vec<Arc<dyn RequestRecorder>>) {
+        let rec = Arc::new(Rec::default());
+        let recorders: Vec<Arc<dyn RequestRecorder>> = vec![rec.clone()];
+        (Arc::new(AccessTable::default()), rec, recorders)
+    }
+
+    fn begin(table: &AccessTable) -> Arc<Trace> {
+        table.begin(
+            Uuid::now_v7(),
+            "POST",
+            "/v1/chat/completions",
+            "10.0.0.9".parse().unwrap(),
+        )
+    }
+
+    fn event(trace: &Trace, kind: EventKind, action: Action, shadow: bool) -> SecurityEvent {
+        SecurityEvent::new(
+            kind,
+            Source::from_peer(trace.peer),
+            Stage::RequestPrompt,
+            action,
+        )
+        .with_request(trace.request_id, "/v1/chat/completions")
+        .with_findings(vec![Finding::deterministic(
+            "t",
+            "r",
+            shield_core::Category::Other("x".into()),
+        )])
+        .with_shadow(shadow)
+    }
+
+    #[tokio::test]
+    async fn the_record_is_written_once_when_the_body_ends() {
+        let (table, rec, recorders) = setup();
+        let trace = begin(&table);
+        let mut source = Source::from_peer("10.0.0.9".parse().unwrap());
+        source.key_id = Some("team-a".into());
+        source.user_id = Some("kim".into());
+        trace.set_source(&source);
+        trace.set_model(Some("llama3"));
+        trace.set_stream(true);
+        trace.set_usage(Some(100), None);
+        trace.set_usage_from(&serde_json::json!({"prompt_tokens": 120, "completion_tokens": 40}));
+        assert_eq!(table.len(), 1);
+
+        let body = Recorded::wrap(
+            Body::from("hello"),
+            table.clone(),
+            trace,
+            recorders,
+            200,
+            None,
+        );
+        // A buffered body keeps its exact length (Content-Length).
+        assert_eq!(body.size_hint().exact(), Some(5));
+        assert!(rec.0.lock().unwrap().is_empty(), "not before the body ends");
+        let bytes = body.collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..], b"hello");
+
+        let records = rec.0.lock().unwrap().clone();
+        assert_eq!(records.len(), 1, "exactly one record (end + drop)");
+        let r = &records[0];
+        assert_eq!(r.verdict, AccessVerdict::Allow);
+        assert_eq!(r.status, 200);
+        assert_eq!(r.method, "POST");
+        assert_eq!(r.path, "/v1/chat/completions");
+        assert_eq!(r.model.as_deref(), Some("llama3"));
+        assert_eq!(r.source.key_id.as_deref(), Some("team-a"));
+        assert_eq!(r.source.user_id.as_deref(), Some("kim"));
+        assert!(r.stream);
+        assert_eq!(
+            (r.prompt_tokens, r.completion_tokens),
+            (Some(120), Some(40))
+        );
+        assert_eq!(table.len(), 0, "the request is forgotten");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_stream_is_recorded_too() {
+        let (table, rec, recorders) = setup();
+        let trace = begin(&table);
+        let stream = futures::stream::pending::<Result<Bytes, std::io::Error>>();
+        let body = Recorded::wrap(
+            Body::from_stream(stream),
+            table.clone(),
+            trace,
+            recorders,
+            200,
+            None,
+        );
+        assert!(rec.0.lock().unwrap().is_empty());
+        drop(body);
+        let records = rec.0.lock().unwrap().clone();
+        assert_eq!(records.len(), 1);
+        // No identity was learnt: the peer address stands in.
+        assert_eq!(records[0].source.client_ip.to_string(), "10.0.0.9");
+        assert_eq!(table.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn events_and_error_codes_decide_the_verdict() {
+        let (table, rec, recorders) = setup();
+        let sink = VerdictSink(table.clone());
+        let finish = |trace: Arc<Trace>, status: u16, refused: Option<&'static str>| {
+            drop(Recorded::wrap(
+                Body::empty(),
+                table.clone(),
+                trace,
+                recorders.clone(),
+                status,
+                refused,
+            ));
+            rec.0.lock().unwrap().last().unwrap().verdict
+        };
+
+        // Refusals: by error code, whatever events there were.
+        for (code, want) in [
+            ("request_blocked", AccessVerdict::Block),
+            ("sensitive_data_blocked", AccessVerdict::Block),
+            ("media_attack_detected", AccessVerdict::Block),
+            ("rate_limit_exceeded", AccessVerdict::Error),
+            ("invalid_api_key", AccessVerdict::Error),
+        ] {
+            assert_eq!(finish(begin(&table), 403, Some(code)), want, "{code}");
+        }
+
+        // Forwarded requests: the strongest event wins.
+        let allow = Action::Allow;
+        let block = || Action::Block { reason: "x".into() };
+        let t = begin(&table);
+        assert_eq!(finish(t, 200, None), AccessVerdict::Allow);
+        let t = begin(&table);
+        sink.publish(&event(
+            &t,
+            EventKind::InboundAlert,
+            Action::AllowWithAlert,
+            false,
+        ))
+        .await;
+        assert_eq!(finish(t, 200, None), AccessVerdict::Alert);
+        let t = begin(&table);
+        sink.publish(&event(
+            &t,
+            EventKind::InboundAlert,
+            Action::AllowWithAlert,
+            false,
+        ))
+        .await;
+        sink.publish(&event(
+            &t,
+            EventKind::ResponseRedacted,
+            allow.clone(),
+            false,
+        ))
+        .await;
+        assert_eq!(finish(t, 200, None), AccessVerdict::Redact);
+        // A response blocked mid-stream is a 200 with the verdict `block`.
+        let t = begin(&table);
+        sink.publish(&event(&t, EventKind::ResponseBlocked, block(), false))
+            .await;
+        sink.publish(&event(
+            &t,
+            EventKind::ResponseAlert,
+            Action::AllowWithAlert,
+            false,
+        ))
+        .await;
+        assert_eq!(finish(t, 200, None), AccessVerdict::Block);
+        // Shadow mode: recorded, not enforced.
+        let t = begin(&table);
+        sink.publish(&event(&t, EventKind::InboundBlocked, block(), true))
+            .await;
+        assert_eq!(finish(t, 200, None), AccessVerdict::Alert);
+        // An upstream failure passed on, with no event.
+        assert_eq!(finish(begin(&table), 502, None), AccessVerdict::Error);
+        // System events say nothing about the request.
+        let t = begin(&table);
+        sink.publish(&event(&t, EventKind::SystemDegraded, allow, false))
+            .await;
+        assert_eq!(finish(t, 200, None), AccessVerdict::Allow);
+        // An event of a request that is no longer traced is ignored.
+        let t = begin(&table);
+        let late = event(&t, EventKind::ResponseBlocked, block(), false);
+        assert_eq!(finish(t, 200, None), AccessVerdict::Allow);
+        sink.publish(&late).await;
+        assert_eq!(table.len(), 0);
+    }
+
+    #[test]
+    fn long_client_text_is_cut() {
+        let table = AccessTable::default();
+        let t = table.begin(
+            Uuid::now_v7(),
+            "POST",
+            &"/x".repeat(2000),
+            "10.0.0.9".parse().unwrap(),
+        );
+        assert_eq!(t.path.chars().count(), MAX_FIELD_CHARS);
+        t.set_model(Some(&"m".repeat(5000)));
+        assert_eq!(t.facts().model.as_ref().unwrap().len(), MAX_FIELD_CHARS);
+    }
+}

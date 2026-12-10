@@ -409,8 +409,9 @@ fn prepare(
     let mut applied = plan.applied;
     let config = Arc::new(plan.effective);
 
-    // Detectors, policy, response DLP from the planned configuration; the
-    // guard model, block list, sinks and active requests carried over.
+    // Detectors, policy, request and response DLP from the planned
+    // configuration; the guard model, block list, sinks, access record
+    // receivers and active requests carried over.
     let mut fresh = shield_detect::register(Registry::new(), &config)
         .map_err(|e| format!("inbound.detectors: {e}"))?
         .with_policy(Arc::new(
@@ -433,6 +434,9 @@ fn prepare(
     if !dlp.factory.is_empty() {
         fresh = fresh.with_response_inspector(Arc::new(dlp.factory));
     }
+    // Request-side DLP from the planned configuration.
+    fresh = shield_dlp::register_prompt(fresh, &config.inbound.dlp)
+        .map_err(|e| format!("inbound.dlp: {e:#}"))?;
     for d in &guard.detectors {
         fresh = fresh.with_detector(d.clone());
     }

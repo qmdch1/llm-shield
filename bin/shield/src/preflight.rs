@@ -168,6 +168,10 @@ impl Preflight {
             ),
             Err(e) => p.fatal.push(format!("response_dlp: {e:#}")),
         }
+        if let Err(e) = shield_dlp::register_prompt(shield_core::Registry::new(), &cfg.inbound.dlp)
+        {
+            p.fatal.push(format!("inbound.dlp: {e:#}"));
+        }
         if let Some(k) = &cfg.history.raw_encryption_key_file {
             if let Err(e) = shield_history::crypto::load_key_file(k) {
                 p.fatal

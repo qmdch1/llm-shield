@@ -408,6 +408,35 @@ async fn redact_rewrites_old_turns_but_reports_only_new_ones() {
     );
 }
 
+/// With a redact rule configured the forwarded body is rewritten; a value
+/// of a `block` kind in an earlier turn (not judged under `scope: new`)
+/// is then masked too, and a new one still refuses the request.
+#[tokio::test]
+async fn block_kinds_in_earlier_turns_are_masked_when_the_body_is_rewritten() {
+    let s = start(
+        "enabled: true\npii: { rrn: block, phone: redact }",
+        |y| y,
+        |r| r,
+    )
+    .await;
+    let old = format!("my number is {RRN}, call {PHONE}");
+    let (status, _) = json_of(s.chat(conversation(&old, "thanks")).await).await;
+    assert_eq!(status, 200);
+    let sent = s.mock.last().2["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!sent.contains(RRN) && !sent.contains(PHONE), "{sent}");
+    assert!(sent.contains("900101-1******"), "{sent}");
+    assert_eq!(s.mock.last().2["messages"][2]["content"], "thanks");
+    // New content with the block kind is refused as before.
+    let hits = s.mock.hits();
+    let (status, v) = json_of(s.chat(conversation("hi", &format!("my {RRN}"))).await).await;
+    assert_eq!(status, 403);
+    assert_eq!(v["error"]["code"], "sensitive_data_blocked");
+    assert_eq!(s.mock.hits(), hits);
+}
+
 #[tokio::test]
 async fn roles_select_what_is_checked() {
     // Only tool results: the user's own text passes.

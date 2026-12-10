@@ -654,7 +654,8 @@ pub(super) fn stream(
     let shared = Arc::new(Mutex::new(Shared::default()));
     // The meter settles the quota from the usage chunk ToSse derives from
     // `prompt_eval_count` / `eval_count`.
-    let meter = StreamMeter::new(reservation, input_tokens);
+    let meter =
+        StreamMeter::new(reservation, input_tokens).traced(state.inner.access.get(&ctx.request_id));
     let upstream = to_sse(
         crate::sse::watch(body, idle, deadline),
         ToSse::new(generate, input_tokens, shared.clone()),
@@ -864,6 +865,9 @@ pub(super) async fn inspect_json(
     };
     let (mut v, stats, ids) = to_completion(&o, generate, hold.input_tokens)?;
     drop(o);
+    if let (Some(t), Some(usage)) = (state.inner.access.get(&ctx.request_id), v.get("usage")) {
+        t.set_usage_from(usage);
+    }
     if let Some(r) = hold.reservation.take() {
         let actual = v
             .pointer("/usage/total_tokens")

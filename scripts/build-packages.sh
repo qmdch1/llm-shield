@@ -138,6 +138,11 @@ for f in "$SRC/README.md" "$SRC/SECURITY.md"; do
     [ ! -f "$f" ] || cp "$f" "$DOC/"
 done
 cp "$SRC"/docs/*.md "$DOC/docs/"
+# The Korean operator guides, when the tree has them.
+if [ -d "$SRC/docs/ko" ]; then
+    mkdir "$DOC/docs/ko"
+    cp "$SRC"/docs/ko/*.md "$DOC/docs/ko/"
+fi
 cp "$SRC/config/shield.example.yaml" "$DOC/config/"
 cp "$SRC"/deploy/packaging/scripts/*.sh "$STAGE/scripts/"
 find "$STAGE/root" -type d -exec chmod 755 {} +

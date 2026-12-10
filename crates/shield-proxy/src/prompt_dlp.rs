@@ -19,7 +19,9 @@
 //! * **Redact** rewrites every string of a judged role in the body that is
 //!   actually forwarded (OpenAI body, native Ollama body, native Responses
 //!   API body), whatever `scope` says: clients re-send the whole
-//!   conversation every turn. Only prompt-bearing fields are touched (never
+//!   conversation every turn. While a body is rewritten, values of `block`
+//!   kinds in earlier turns (not judged under `scope: new`) are masked as
+//!   well. Only prompt-bearing fields are touched (never
 //!   ids, model names, `stop`, schemas, media data, encrypted reasoning).
 //!   Text of an image / audio item that is forwarded as media (OCR /
 //!   transcript of [`shield_media::Forward::Bytes`]) cannot be rewritten:
@@ -298,13 +300,18 @@ pub(crate) fn cap(findings: &mut Vec<Finding>) -> usize {
 
 // ---------------------------------------------------------------- rewrite
 
-/// Applies the `redact` matches of `ms` to `text` (`ms` ascending and
-/// disjoint, spans on char boundaries of `text`). Returns whether it
-/// changed.
+/// Applies the `redact` and `block` matches of `ms` to `text` (`ms`
+/// ascending and disjoint, spans on char boundaries of `text`). Returns
+/// whether it changed.
+///
+/// `block` matches are masked too: a request with a judged `block` match
+/// was refused before anything is rewritten, so a `block` match that is
+/// still here sits in content that is not judged (an earlier turn under
+/// `scope: new`). The request goes on, but the value does not.
 fn apply(text: &mut String, ms: &[PromptMatch]) -> bool {
     let redacts: Vec<&PromptMatch> = ms
         .iter()
-        .filter(|m| m.action == PromptAction::Redact && valid_span(text, &m.span))
+        .filter(|m| m.action != PromptAction::Alert && valid_span(text, &m.span))
         .collect();
     if redacts.is_empty() {
         return false;
@@ -767,7 +774,9 @@ mod tests {
         assert_eq!(job.segs, [(2, true)]);
         let mut segs = segments.clone();
         redact_segments(&scanned, &mut segs, &[3]);
-        assert_eq!(segs[0].text, "old BLOCKME [X]");
+        // A `block` value in an earlier, unjudged turn is masked with the
+        // redactions: the request goes on, the value does not.
+        assert_eq!(segs[0].text, "old [X] [X]");
         assert_eq!(segs[2].text, "new [X]");
         assert_eq!(segs[3].text, "ocr SECRET1");
     }

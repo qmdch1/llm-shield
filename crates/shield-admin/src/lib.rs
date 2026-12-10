@@ -48,12 +48,16 @@
 //! [`rbac::PERMISSIONS`], exhaustive and deny by default (a route or method
 //! without an entry needs `admin`):
 //!
-//! - auditor: every `GET` (also `GET /admin/whoami`) and `POST
-//!   /admin/audit/verify` (verification against a supplied checkpoint);
+//! - auditor: every `GET` except the stored raw request of an event (also
+//!   `GET /admin/whoami`, the access records of `GET /admin/requests`) and
+//!   `POST /admin/audit/verify` (verification against a supplied
+//!   checkpoint);
 //! - operator: also creating, revoking, releasing and forgiving blocks,
 //!   retrying deliveries, testing a notify target and `POST /admin/reload`;
-//! - admin: everything, also creating / changing / deleting notify targets
-//!   and `POST /admin/audit/checkpoint`.
+//! - admin: everything, also creating / changing / deleting notify targets,
+//!   `POST /admin/audit/checkpoint` and `GET /admin/events/{id}/raw` (what
+//!   a client sent, kept with `history.store_raw`: it can hold personal
+//!   data).
 //!
 //! `GET /admin/whoami` (any role) answers `{"id", "role", "expires_at"
 //! (RFC 3339 or null), "permissions"}`, where `permissions` lists what the
@@ -773,6 +777,7 @@ pub(crate) fn routes() -> rbac::Routes {
         .add(M::GET, "/admin/whoami", whoami)
         .add(M::GET, "/admin/events", list_events)
         .add(M::GET, "/admin/events/{id}", get_event)
+        .add(M::GET, "/admin/events/{id}/raw", get_event_raw)
         .add(M::GET, "/admin/requests", list_requests)
         .add(M::GET, "/admin/stats", stats)
         .add(M::GET, "/admin/stats/top-attackers", top_attackers)
@@ -1578,6 +1583,34 @@ async fn get_event(State(st): State<AdminState>, Path(id): Path<String>) -> ApiR
     v["deliveries"] = to_value(&d.deliveries);
     v["payload"] = d.event.payload();
     Ok(Json(v))
+}
+
+/// `GET /admin/events/{id}/raw` (admin only): the raw request body kept
+/// for an event (`history.store_raw`; at most its first MiB), decrypted.
+/// 404 when the event has none: raw storage is off, the event is not an
+/// attack detection, or the body has passed its retention. The body is
+/// what the client sent, so it can hold personal data: every read is in
+/// the admin audit trail like any other request.
+async fn get_event_raw(State(st): State<AdminState>, Path(id): Path<String>) -> ApiResult {
+    let store = st.history.store();
+    let d = store.get_event(&id).await?.ok_or(ApiError::NotFound)?;
+    let raw_ref = d.event.row.raw_ref.as_deref().ok_or(ApiError::NotFound)?;
+    let body = match store.read_raw(raw_ref).await {
+        Ok(Some(b)) => b,
+        Ok(None) => return Err(ApiError::NotFound),
+        Err(e) => {
+            tracing::error!(error = %e, "cannot read a stored raw request");
+            return Err(ApiError::Unavailable(
+                "the stored raw request cannot be decrypted (check history.raw_encryption_key_file)",
+            ));
+        }
+    };
+    Ok(Json(json!({
+        "event_id": d.event.row.id,
+        "request_id": d.event.row.request_id,
+        "bytes": body.len(),
+        "body": String::from_utf8_lossy(&body),
+    })))
 }
 
 #[derive(Deserialize)]

@@ -34,6 +34,9 @@ rand.workspace = true
 hmac.workspace = true
 hex.workspace = true
 uuid.workspace = true
+# In-flight access traces by request id (already in the tree: governor,
+# shield-core's active request table).
+dashmap.workspace = true
 ipnet.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

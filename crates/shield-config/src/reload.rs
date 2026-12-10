@@ -21,7 +21,9 @@
 //! is swapped):
 //!
 //! - per-request snapshot (`AppState`): `auth`, the upstream timeouts and
-//!   limits, request policy and detection, `inbound.thresholds` and
+//!   limits, request policy and detection, request-side DLP
+//!   (`inbound.dlp`), the client-facing texts (`messages`) and
+//!   `tls.hsts_max_age_s`, `inbound.thresholds` and
 //!   `inbound.risk` (the risk tracker's settings, published together with
 //!   the policy built from the same thresholds; scores and fingerprints
 //!   are kept), rate limits and quotas (buckets and counters kept),
@@ -167,6 +169,8 @@ const RELOADABLE: &[Key] = &[
     key!("inbound.detect_budget_bytes", inbound.detect_budget_bytes),
     key!("inbound.detect_budget_scale", inbound.detect_budget_scale),
     key!("inbound.detectors", inbound.detectors),
+    // Request-side DLP: the inspector is rebuilt with the snapshot.
+    key!("inbound.dlp", inbound.dlp),
     key!("inbound.ollama", inbound.ollama),
     // Policy thresholds and the risk tracker's settings: one snapshot
     // carries the policy and the tracker built from the same values
@@ -278,6 +282,16 @@ const RELOADABLE: &[Key] = &[
     // Stream shaping, tool policy.
     key!("stream", stream),
     key!("tool_guard", tool_guard),
+    // Client-facing texts and the HSTS header (read per request).
+    key!("messages", messages),
+    Key {
+        path: "tls.hsts_max_age_s",
+        apply: |e, n| {
+            if let (Some(e), Some(n)) = (e.tls.as_mut(), n.tls.as_ref()) {
+                e.hsts_max_age_s = n.hsts_max_age_s;
+            }
+        },
+    },
 ];
 
 /// Dotted paths of the reloadable keys (a changed key below one of them is
@@ -566,7 +580,7 @@ mod tests {
                flavor: ollama, api_key: up }\n\
              auth: { keys: [ { id: b, key: secret-b } ], legacy_user_signature: true }\n\
              history: { url: 'sqlite::memory:', queue_size: 99 }\n\
-             tls: { cert: /etc/c.pem, key: /etc/c.key, min_version: '1.3' }\n\
+             tls: { cert: /etc/c.pem, key: /etc/c.key, min_version: '1.3', hsts_max_age_s: 600 }\n\
              listen: { admin: '127.0.0.1:9001', shutdown_grace_s: 9 }\n\
              admin: { tls: { cert: /etc/d.pem, key: /etc/d.key }, max_connections: 9, \
                max_connections_per_ip: 3, allow_non_loopback: true, \
@@ -586,6 +600,7 @@ mod tests {
              \x20 detector_timeout_ms: 99\n  detector_timeout_per_mib_ms: 99\n\
              \x20 detect_budget_bytes: 2097152\n  detect_budget_scale: 3\n\
              \x20 detectors: { structure: { enabled: false } }\n\
+             \x20 dlp: { enabled: true, pii: { phone: redact } }\n\
              \x20 ollama: { allow_raw: true }\n\
              \x20 rate_limit: { per_key_rpm: 9, per_ip_rpm: 9, per_ip_authenticated_rpm: 99, \
                per_user_rpm: 9, jwt_org_rpm: 9, burst: 9, ipv6_prefix: 48 }\n\
@@ -601,6 +616,7 @@ mod tests {
                node: other, admin_base_url: 'https://admin.example.com', \
                allowed_nets: [10.9.0.0/16] }\n\
              stream: { coalesce_ms: 9 }\n\
+             messages: { language: ko, contact: 'ext. 1234' }\n\
              tool_guard: { enabled: false }\n\
              auto_block: { strike_threshold: 9, ip_strike_threshold: 19, \
                auth_failure_threshold: 4, window: 2h, strike_dedup_window: 5s, \

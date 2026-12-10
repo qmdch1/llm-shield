@@ -360,12 +360,32 @@ pub async fn handle(State(state): State<AppState>, req: Request) -> Response {
     // Ollama's native routes answer errors in Ollama's shape.
     let native_errors = crate::ollama::native_error_format(state.config(), req.uri().path());
     let hsts = hsts_value(state.config(), req.extensions().get::<ConnInfo>());
+    // The access record of this request, written when the response is
+    // finished (`crate::access`). Not for the liveness path, and not when
+    // nobody records.
+    let recorders = &state.registry().recorders;
+    let trace = (!recorders.is_empty() && req.uri().path() != HEALTH_PATH).then(|| {
+        state.inner.access.begin(
+            request_id,
+            req.method().as_str(),
+            req.uri().path(),
+            peer_of(&req),
+        )
+    });
     // An app origin (desktop client) accepted after authentication.
     let mut cors_app = None;
+    // The error code of a refusal (the access record's verdict).
+    let mut refused = None;
     let mut resp = match handle_inner(&state, request_id, &guard, req, &mut cors_app).await {
         Ok(r) => r,
-        Err(e) if native_errors => crate::ollama::error_response(e),
-        Err(e) => e.into_response(),
+        Err(e) => {
+            refused = Some(e.code);
+            if native_errors {
+                crate::ollama::error_response(e)
+            } else {
+                e.into_response()
+            }
+        }
     };
     let h = resp.headers_mut();
     if let Ok(v) = HeaderValue::from_str(&request_id.to_string()) {
@@ -399,7 +419,37 @@ pub async fn handle(State(state): State<AppState>, req: Request) -> Response {
     if let Some(v) = hsts {
         h.insert(header::STRICT_TRANSPORT_SECURITY, v);
     }
-    resp
+    match trace {
+        Some(trace) => {
+            let status = resp.status().as_u16();
+            let (table, recorders) = (state.inner.access.clone(), recorders.clone());
+            resp.map(|body| {
+                crate::access::Recorded::wrap(body, table, trace, recorders, status, refused)
+            })
+        }
+        None => resp,
+    }
+}
+
+/// Most bytes of a request body kept as raw evidence (its beginning).
+const RAW_EVIDENCE_MAX_BYTES: usize = 1024 * 1024;
+
+/// Keeps the raw body of a request whose attack detection is about to
+/// publish an event, when a recorder stores raw bodies (the history store
+/// with `history.store_raw`, encrypted): what was sent, for the review of
+/// a block or an alert. Called before the event is published, so the
+/// stored event refers to it. At most the first
+/// [`RAW_EVIDENCE_MAX_BYTES`]. Never for request-side DLP events: those
+/// bodies are the personal data the check exists to keep out.
+fn store_raw_evidence(state: &AppState, request_id: Uuid, body: &[u8]) {
+    let recorders = &state.registry().recorders;
+    if !recorders.iter().any(|r| r.stores_raw()) {
+        return;
+    }
+    let body = &body[..body.len().min(RAW_EVIDENCE_MAX_BYTES)];
+    for r in recorders.iter().filter(|r| r.stores_raw()) {
+        r.store_raw(request_id, body);
+    }
 }
 
 /// `Strict-Transport-Security` for a request on `conn`: only when the
@@ -792,6 +842,12 @@ async fn handle_inner(
         path: path.clone(),
         source: source.clone(),
     };
+    // The access record's identity: the addresses now, key and user once
+    // they are authenticated.
+    let trace = state.inner.access.get(&request_id);
+    if let Some(t) = &trace {
+        t.set_source(&source);
+    }
 
     // 2. Static IP allow/deny lists (D3), the block list (IP only), the
     // per-IP rate limit.
@@ -1199,6 +1255,9 @@ async fn handle_inner(
     let jwt_identity = via_jwt && verified_user.is_some();
     source.user_id = verified_user.or_else(|| signed_user(state, req.headers(), &source));
     cx.source = source.clone();
+    if let Some(t) = &trace {
+        t.set_source(&source);
+    }
 
     // 6. Block list with identity.
     if (source.key_id.is_some() || source.user_id.is_some())
@@ -1474,6 +1533,13 @@ async fn handle_inner(
             return Err(rej.into_error());
         }
     };
+    // The access record: model, streaming, and Shield's input estimate
+    // until the upstream reports its own count.
+    if let Some(t) = &trace {
+        t.set_model(prepared.model.as_deref());
+        t.set_stream(prepared.stream);
+        t.set_usage(Some(prepared.input_tokens), None);
+    }
     // Media: the body limit with media (they are inspected below, once the
     // cheaper checks passed).
     crate::media::check_body_size(bytes.len(), &prepared.media, &cfg.inbound)?;
@@ -1774,6 +1840,9 @@ async fn handle_inner(
             .collect();
         findings.extend(tool_alerts);
         findings.extend(media.sources_for(&result.finding_segments));
+        if !inspection_failed {
+            store_raw_evidence(state, request_id, &bytes);
+        }
         let ev = cx
             .event(
                 EventKind::InboundBlocked,
@@ -1803,6 +1872,7 @@ async fn handle_inner(
         findings.extend(tool_alerts);
         let severity = severity_for(&findings, &Action::AllowWithAlert);
         findings.extend(media.sources_for(&result.finding_segments));
+        store_raw_evidence(state, request_id, &bytes);
         let ev = cx
             .event(
                 EventKind::InboundAlert,
@@ -3501,7 +3571,8 @@ async fn forward_generation(
             client_usage,
         } = held;
         // The meter settles the quota from the upstream chunks (ING-5).
-        let meter = StreamMeter::new(reservation, input_tokens);
+        let meter = StreamMeter::new(reservation, input_tokens)
+            .traced(state.inner.access.get(&ctx.request_id));
         let upstream = crate::sse::watch(
             body,
             idle,
@@ -3559,6 +3630,11 @@ async fn forward_generation(
     if endpoint == Endpoint::Embeddings {
         // Rebuilt from the allowlist: no upstream free text (RSP-3).
         let rebuilt = crate::response::rebuild_embeddings(bytes, ctx.model.as_deref());
+        if let (Some(t), Some((_, Some(used)))) =
+            (state.inner.access.get(&ctx.request_id), rebuilt.as_ref())
+        {
+            t.set_usage(Some(*used), None);
+        }
         if let Some(r) = held.reservation.take() {
             r.settle(
                 rebuilt
@@ -3578,6 +3654,9 @@ async fn forward_generation(
     let parsed = serde_json::from_slice::<Value>(&bytes);
     drop(bytes);
     let mut v = parsed.map_err(|_| ApiError::upstream(StatusCode::BAD_GATEWAY))?;
+    if let (Some(t), Some(usage)) = (state.inner.access.get(&ctx.request_id), v.get("usage")) {
+        t.set_usage_from(usage);
+    }
     if let Some(r) = held.reservation.take() {
         let actual = usage_total(&v)
             .unwrap_or_else(|| held.input_tokens.saturating_add(estimate_output_tokens(&v)));
@@ -3742,7 +3821,8 @@ async fn forward_responses(
             input_tokens,
             ..
         } = held;
-        let meter = StreamMeter::new(reservation, input_tokens);
+        let meter = StreamMeter::new(reservation, input_tokens)
+            .traced(state.inner.access.get(&ctx.request_id));
         let upstream = crate::sse::watch(
             body,
             idle,
@@ -3785,6 +3865,9 @@ async fn forward_responses(
     let parsed = serde_json::from_slice::<Value>(&bytes);
     drop(bytes);
     let v = parsed.map_err(|_| ApiError::upstream(StatusCode::BAD_GATEWAY))?;
+    if let (Some(t), Some(usage)) = (state.inner.access.get(&ctx.request_id), v.get("usage")) {
+        t.set_usage_from(usage);
+    }
     if let Some(r) = held.reservation.take() {
         let actual = crate::responses_out::usage_total(&v).unwrap_or_else(|| {
             held.input_tokens

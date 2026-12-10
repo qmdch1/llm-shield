@@ -3106,6 +3106,7 @@ dependencies = [
  "bytes",
  "crc32fast",
  "criterion",
+ "dashmap",
  "futures",
  "governor",
  "hex",

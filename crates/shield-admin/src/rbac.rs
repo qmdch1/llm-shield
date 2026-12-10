@@ -59,6 +59,9 @@ pub const PERMISSIONS: &[(&str, &str, AdminRole)] = &[
     ),
     ("POST", "/admin/reload", AdminRole::Operator),
     // Everything else: admin.
+    // The stored raw request of an event: what a client sent, which can
+    // hold personal data and attack text.
+    ("GET", "/admin/events/{id}/raw", AdminRole::Admin),
     ("POST", "/admin/notify/targets", AdminRole::Admin),
     ("PATCH", "/admin/notify/targets/{id}", AdminRole::Admin),
     ("DELETE", "/admin/notify/targets/{id}", AdminRole::Admin),
@@ -206,11 +209,20 @@ mod tests {
         );
     }
 
+    /// Reads are open to auditors, with one deliberate exception: the
+    /// stored raw request of an event is what a client sent (it can hold
+    /// personal data), so only an admin may read it.
     #[test]
     fn every_get_is_auditor_and_roles_nest() {
+        const ADMIN_ONLY_READS: &[&str] = &["/admin/events/{id}/raw"];
         for (m, p, r) in PERMISSIONS {
             if *m == "GET" {
-                assert_eq!(*r, AdminRole::Auditor, "{m} {p}");
+                let want = if ADMIN_ONLY_READS.contains(p) {
+                    AdminRole::Admin
+                } else {
+                    AdminRole::Auditor
+                };
+                assert_eq!(*r, want, "{m} {p}");
             }
         }
         let a = permissions_of(AdminRole::Auditor);

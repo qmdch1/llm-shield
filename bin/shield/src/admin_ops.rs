@@ -1362,6 +1362,8 @@ struct Admin {
     /// `Some(id)` when the token's hash is one of `admin.tokens`, `None`
     /// when it is none of them; unknown without a loaded config.
     token_match: Option<Option<String>>,
+    /// `expires_at` of the matching configured token when it has passed.
+    token_expired: Option<String>,
     pin_path: Option<PathBuf>,
     has_identity: bool,
     /// The certificate is verified against `--ca`.
@@ -1399,14 +1401,20 @@ impl Admin {
         };
         let (base, tls_cfg) = admin_url(conn, cfg.as_ref(), &config_path)?;
         let (token, token_source) = read_token(&config_path)?;
-        let token_match = cfg.as_ref().map(|c| {
+        let matched = cfg.as_ref().map(|c| {
             let h = shield_proxy::hash_key(&token.0);
             c.admin
                 .tokens
                 .iter()
                 .find(|t| t.sha256.trim().eq_ignore_ascii_case(&h))
-                .map(|t| t.id.clone())
         });
+        let token_match = matched.map(|t| t.map(|t| t.id.clone()));
+        // An expired token is answered like an unknown one (401).
+        let token_expired = matched
+            .flatten()
+            .and_then(|t| t.expires_at)
+            .filter(|at| *at <= now())
+            .map(datetime::format_rfc3339);
         let timeout = conn.timeout.max(1);
         let trace = Arc::new(TlsTrace::default());
         let identity = match (&conn.client_cert, &conn.client_key) {
@@ -1449,6 +1457,7 @@ impl Admin {
             config_path,
             token_source,
             token_match,
+            token_expired,
             pin_path,
             has_identity: identity.is_some(),
             verify_ca: matches!(trust, Trust::Roots(_)),
@@ -1570,6 +1579,12 @@ impl Admin {
         match status {
             401 => {
                 let hint = match &self.token_match {
+                    Some(Some(id)) if self.token_expired.is_some() => format!(
+                        "; it matches admin.tokens id {id:?} in {cfg}, which expired at {}: \
+                         issue a new token (`shield --hash-key`), replace the entry and its \
+                         expires_at, run `shield reload` (or SIGHUP) and update the token file",
+                        self.token_expired.as_deref().unwrap_or_default()
+                    ),
                     Some(None) => format!(
                         "; its SHA-256 matches none of admin.tokens in {cfg} (`shield --hash-key` \
                          prints a token's hash)"

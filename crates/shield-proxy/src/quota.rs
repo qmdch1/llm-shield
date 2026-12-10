@@ -496,6 +496,9 @@ pub struct StreamMeter {
     input_tokens: u64,
     out_chars: u64,
     usage: Option<u64>,
+    /// The request's access trace: gets the token counts of the usage
+    /// chunk (with or without a quota).
+    trace: Option<std::sync::Arc<crate::access::Trace>>,
 }
 
 /// Characters of every string value under `v` (keys excluded).
@@ -515,11 +518,23 @@ impl StreamMeter {
             input_tokens,
             out_chars: 0,
             usage: None,
+            trace: None,
         }
+    }
+
+    /// Reports the upstream's token counts to the request's access trace.
+    pub(crate) fn traced(mut self, trace: Option<std::sync::Arc<crate::access::Trace>>) -> Self {
+        self.trace = trace;
+        self
     }
 
     /// Accounts one parsed upstream chunk (before any sanitizing).
     pub fn observe_chunk(&mut self, chunk: &serde_json::Map<String, serde_json::Value>) {
+        if let Some(trace) = &self.trace {
+            if let Some(usage) = chunk.get("usage").filter(|u| u.is_object()) {
+                trace.set_usage_from(usage);
+            }
+        }
         if self.reservation.is_none() {
             return;
         }

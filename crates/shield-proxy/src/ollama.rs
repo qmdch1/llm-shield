@@ -396,6 +396,11 @@ pub(crate) async fn forward(
     let out = match route {
         Route::Embed | Route::Embeddings => {
             let rebuilt = response::rebuild_embeddings(route, bytes, ctx.model.as_deref());
+            if let (Some(t), Some((_, Some(used)))) =
+                (state.inner.access.get(&ctx.request_id), rebuilt.as_ref())
+            {
+                t.set_usage(Some(*used), None);
+            }
             if let Some(r) = hold.reservation.take() {
                 r.settle(
                     rebuilt

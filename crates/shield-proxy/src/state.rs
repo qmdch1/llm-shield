@@ -91,6 +91,9 @@ pub(crate) struct Inner {
     pub tool_policy: crate::toolguard::ToolPolicyCache,
     /// Media inspection (`inbound.media`): inspector, slots, verdict cache.
     pub media: Arc<crate::media_inspect::MediaService>,
+    /// Requests being handled, for their access records (shared by every
+    /// snapshot: a request that started before a reload finishes after it).
+    pub access: Arc<crate::access::AccessTable>,
 }
 
 /// Component name of the refusal-integrity probe in
@@ -163,8 +166,18 @@ impl AppState {
             .transpose()
             .map_err(BuildError::Jwt)?;
         let response_budget = response_budget(&config);
+        // Access records: the verdict of a request comes from its events,
+        // so the table listens to them. Only when someone records (a
+        // reload carries this sink over with the others).
+        let access = Arc::new(crate::access::AccessTable::default());
+        let registry = if registry.recorders.is_empty() {
+            registry
+        } else {
+            registry.with_sink(Arc::new(crate::access::VerdictSink(access.clone())))
+        };
         Ok(Self {
             inner: Arc::new(Inner {
+                access,
                 auth: Authenticator::from_config(&config.auth),
                 limits: Limits::new(&config.inbound.rate_limit),
                 upstream_base: config.upstream.url.trim_end_matches('/').to_string(),
@@ -304,6 +317,7 @@ impl AppState {
                 responses: old.responses.clone(),
                 tool_policy: crate::toolguard::ToolPolicyCache::new(&config.tool_guard),
                 media: old.media.clone(),
+                access: old.access.clone(),
                 registry,
                 config,
             }),

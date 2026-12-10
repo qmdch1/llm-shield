@@ -11,6 +11,7 @@
 //! ```
 #![forbid(unsafe_code)]
 
+mod access;
 pub mod auth;
 pub mod client_ip;
 mod decode;

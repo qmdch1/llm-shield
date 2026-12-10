@@ -438,7 +438,11 @@ pub(crate) fn disabled_components(cfg: &Config) -> Vec<(&'static str, String)> {
 pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
     let mut w = Vec::new();
     crate::siem::warnings(&cfg.siem, &mut w);
-    w.extend(cfg.egress.warnings());
+    // Only while the egress guard listens: its settings mean nothing
+    // otherwise, and a warning about them on every start is noise.
+    if cfg.listen.egress.is_some() {
+        w.extend(cfg.egress.warnings());
+    }
     w.extend(cfg.guard.warnings());
     w.extend(cfg.tool_guard.warnings());
     w.extend(cfg.stream.warnings());

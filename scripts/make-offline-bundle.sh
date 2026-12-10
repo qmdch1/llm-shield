@@ -118,6 +118,11 @@ cp "$SRC/deploy/offline/README.md" "$SRC/LICENSE" "$SRC/NOTICE" "$SRC/THIRD-PART
 cp "$SRC/deploy/systemd/shield.service" "$B/systemd/"
 cp "$SRC/config/shield.example.yaml" "$B/config/"
 cp "$SRC"/docs/*.md "$B/docs/"
+# The Korean operator guides, when the tree has them.
+if [ -d "$SRC/docs/ko" ]; then
+    mkdir "$B/docs/ko"
+    cp "$SRC"/docs/ko/*.md "$B/docs/ko/"
+fi
 
 # plain_name NAME: only names that are safe in SHA256SUMS and in the installer.
 plain_name() {

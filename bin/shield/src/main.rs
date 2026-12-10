@@ -234,6 +234,10 @@ async fn build_registry(
     }
     let registry = registry.with_sink(Arc::new(TracingSink));
     let registry = register_dlp(registry, &cfg.response_dlp, pf, degraded)?;
+    // Request-side DLP (`inbound.dlp`): personal data, credentials and
+    // keywords in prompts. Nothing is registered while it is off.
+    let registry =
+        shield_dlp::register_prompt(registry, &cfg.inbound.dlp).context("inbound.dlp")?;
     let (nd, nm) = (registry.detectors.len(), registry.response_moderators.len());
     let registry = shield_guard::register(registry, cfg).context("guard model")?;
     let guard = reload::GuardParts {
