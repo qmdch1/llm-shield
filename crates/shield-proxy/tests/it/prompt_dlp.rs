@@ -651,4 +651,20 @@ async fn document_attachment_with_an_rrn() {
     let (status, v) = json_of(s.chat(body).await).await;
     assert_eq!(status, 403, "{v}");
     assert_eq!(v["error"]["code"], "sensitive_data_blocked");
+    // The one number in the file is counted once, in the notice and in
+    // the event.
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("resident registration number (1)"),
+        "one value, one count: {msg}"
+    );
+    let evs = s
+        .events_where(|e| e.kind == EventKind::InboundBlocked)
+        .await;
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].findings.len(), 1, "{:?}", evs[0].findings);
+    assert_eq!(
+        evs[0].reason_text.as_deref(),
+        Some("sensitive data in request (rrn=1)")
+    );
 }

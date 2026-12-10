@@ -29,7 +29,7 @@
 //! * Shadow mode and `inbound.action: alert` record what would have
 //!   happened and change nothing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
@@ -254,17 +254,58 @@ fn event_finding(m: &PromptMatch, s: &Segment, note: &str) -> Finding {
     f
 }
 
+/// What identifies a match that decided something, within one request: its
+/// message (stage, role, index), the kind and masked form of the value,
+/// the action, and whether it refused media that cannot be rewritten.
+type Decided<'a> = (
+    Stage,
+    Option<&'a str>,
+    usize,
+    &'a str,
+    &'a str,
+    PromptAction,
+    bool,
+);
+
 /// Decides the request from the segment matches. `opaque`: segment indices
 /// whose text comes from media forwarded as media (sorted).
 pub(crate) fn verdict(scanned: &Scanned, segments: &[Segment], opaque: &[usize]) -> Verdict {
     let mut v = Verdict::default();
     let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+    // One message can be several segments that hold the same content: the
+    // text of an attached file is inspected as extracted and, when it
+    // differs, as it is forwarded. A value that already decided something
+    // for an earlier segment of the same message (same kind, same masked
+    // form, same outcome) is not counted or reported again. Values within
+    // one segment all count, and a value in media that cannot be rewritten
+    // is never taken for the same value in text that can.
+    let mut seen: HashSet<Decided<'_>> = HashSet::new();
     for (&(si, judged), ms) in scanned.segs.iter().zip(&scanned.seg_matches) {
         let s = &segments[si];
         let media = opaque.binary_search(&si).is_ok();
+        let mut here = Vec::new();
         for m in ms {
+            // Matches that decide nothing (an earlier turn that is not
+            // judged) are not remembered either.
+            let refuses_media = media && m.action == PromptAction::Redact;
+            if !judged && !refuses_media {
+                continue;
+            }
+            let key = (
+                s.stage,
+                s.role.as_deref(),
+                s.index,
+                m.kind.as_str(),
+                m.finding.evidence.as_str(),
+                m.action,
+                refuses_media,
+            );
+            if seen.contains(&key) {
+                continue;
+            }
+            here.push(key);
             match m.action {
-                PromptAction::Block if judged => {
+                PromptAction::Block => {
                     *kinds.entry(m.kind.clone()).or_default() += 1;
                     v.block.push(event_finding(m, s, ""));
                 }
@@ -278,14 +319,14 @@ pub(crate) fn verdict(scanned: &Scanned, segments: &[Segment], opaque: &[usize])
                         ", in media forwarded as media: blocked",
                     ));
                 }
-                PromptAction::Redact if judged => {
+                PromptAction::Redact => {
                     v.redacted += 1;
                     v.alert.push(event_finding(m, s, ""));
                 }
-                PromptAction::Alert if judged => v.alert.push(event_finding(m, s, "")),
-                _ => {}
+                PromptAction::Alert => v.alert.push(event_finding(m, s, "")),
             }
         }
+        seen.extend(here);
     }
     v.block_kinds = kinds.into_iter().collect();
     v
@@ -779,6 +820,77 @@ mod tests {
         assert_eq!(segs[0].text, "old [X] [X]");
         assert_eq!(segs[2].text, "new [X]");
         assert_eq!(segs[3].text, "ocr SECRET1");
+    }
+
+    /// The text of an attached file is two segments of one message (as
+    /// extracted, as forwarded): a value in both is counted once. Values
+    /// within one segment, in other messages, and a value in an image that
+    /// cannot be rewritten all still count.
+    #[test]
+    fn a_value_in_two_segments_of_one_message_counts_once() {
+        let cfg = PromptDlpConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let insp: Vec<Arc<dyn PromptInspector>> = vec![Arc::new(Needle)];
+        let run = |segments: &[Segment], opaque: &[usize]| {
+            let scanned = scan_all(&insp, Job::new(&cfg, segments, true));
+            verdict(&scanned, segments, opaque)
+        };
+
+        // A file with one blocked value: extracted text and forwarded text.
+        let file = [
+            seg(Stage::RequestPrompt, Some("user"), 0, "Summarise the file."),
+            seg(Stage::RequestPrompt, Some("user"), 0, "list BLOCKME"),
+            seg(
+                Stage::RequestPrompt,
+                Some("user"),
+                0,
+                "[list.txt]\nlist BLOCKME",
+            ),
+        ];
+        let v = run(&file, &[]);
+        assert_eq!(v.block_kinds, [("keyword".to_string(), 1)]);
+        assert_eq!(v.block.len(), 1);
+
+        // Two values in one segment are two.
+        let twice = [seg(
+            Stage::RequestPrompt,
+            Some("user"),
+            0,
+            "BLOCKME and BLOCKME",
+        )];
+        assert_eq!(run(&twice, &[]).block_kinds, [("keyword".to_string(), 2)]);
+
+        // Redactions likewise: once per message, again in another message.
+        let redacted = [
+            seg(Stage::RequestPrompt, Some("user"), 0, "a SECRET1"),
+            seg(Stage::RequestPrompt, Some("user"), 0, "[f.txt]\na SECRET1"),
+            seg(Stage::RequestPrompt, Some("user"), 1, "b SECRET1"),
+        ];
+        let v = run(&redacted, &[]);
+        assert_eq!(v.redacted, 2);
+        assert_eq!(v.alert.len(), 2);
+        assert!(v.block.is_empty());
+
+        // The same value typed (masked) and in an image (cannot be masked):
+        // the image still refuses the request.
+        let image = [
+            seg(Stage::RequestPrompt, Some("user"), 0, "typed SECRET1"),
+            seg(Stage::RequestPrompt, Some("user"), 0, "ocr SECRET1"),
+        ];
+        let v = run(&image, &[1]);
+        assert_eq!(v.redacted, 1);
+        assert_eq!(v.block_kinds, [("keyword".to_string(), 1)]);
+        assert!(v.block[0].evidence.contains("in media forwarded as media"));
+        // Also when the image comes first.
+        let image_first = [
+            seg(Stage::RequestPrompt, Some("user"), 0, "ocr SECRET1"),
+            seg(Stage::RequestPrompt, Some("user"), 0, "typed SECRET1"),
+        ];
+        let v = run(&image_first, &[0]);
+        assert_eq!(v.redacted, 1);
+        assert_eq!(v.block_kinds, [("keyword".to_string(), 1)]);
     }
 
     #[test]
