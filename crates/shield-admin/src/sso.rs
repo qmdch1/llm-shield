@@ -7,9 +7,10 @@
 //! into an administrator with [`map_claims`] (the binary's adapter on
 //! `shield_proxy::jwt`). The rules of [`map_claims`]:
 //!
-//! - id: the `admin.jwt.id_claim` claim (a non-empty string without
-//!   control, bidi or zero-width characters), clipped to [`MAX_ID_CHARS`]
-//!   characters and written to the audit trail as `sso:<value>`;
+//! - id: the `admin.jwt.id_claim` claim (top level; a non-empty string
+//!   without control, bidi or zero-width characters), clipped to
+//!   [`MAX_ID_CHARS`] characters and written to the audit trail as
+//!   `sso:<value>`;
 //! - role: the highest role (admin > operator > auditor) whose list in
 //!   `admin.jwt.roles` contains one of the values of `admin.jwt.role_claim`
 //!   (a string or an array of strings); no match is refused;
@@ -17,7 +18,7 @@
 //!   strings, or one string) must contain at least one of its values;
 //! - the session ends at the token's `exp`.
 //!
-//! A claim name is looked up as it is first (namespaced claims such as
+//! The role claim is looked up as it is first (namespaced claims such as
 //! `https://corp.example/roles` contain dots), then as a dotted path into
 //! objects (`realm_access.roles`).
 
@@ -150,7 +151,8 @@ pub fn role_of(cfg: &AdminJwtConfig, values: &[&str]) -> Option<AdminRole> {
 /// `exp` and `nbf` already checked by the verifier); the rules are in the
 /// module docs. The error is for the server log.
 pub fn map_claims(cfg: &AdminJwtConfig, claims: &Map<String, Value>) -> Result<SsoAdmin, String> {
-    let id = match claim(claims, &cfg.id_claim) {
+    // A top-level claim (the verifier checks it as its user claim).
+    let id = match claims.get(&cfg.id_claim) {
         Some(Value::String(s)) => s.as_str(),
         Some(_) => return Err(format!("claim {:?} is not a string", cfg.id_claim)),
         None => return Err(format!("claim {:?} is missing", cfg.id_claim)),
@@ -263,13 +265,21 @@ mod tests {
         .unwrap();
         assert_eq!(a.role, AdminRole::Operator);
         c.role_claim = "groups".into();
-        c.id_claim = "user.name".into();
+        c.id_claim = "email".into();
         let a = map_claims(
+            &c,
+            &obj(json!({"email": "choi@corp.example", "groups": ["shield-admin"]})),
+        )
+        .unwrap();
+        assert_eq!(a.id, "sso:choi@corp.example");
+        // The id claim is a top-level claim only.
+        c.id_claim = "user.name".into();
+        let err = map_claims(
             &c,
             &obj(json!({"user": {"name": "choi"}, "groups": ["shield-admin"]})),
         )
-        .unwrap();
-        assert_eq!(a.id, "sso:choi");
+        .unwrap_err();
+        assert!(err.contains("missing"), "{err}");
     }
 
     #[test]
