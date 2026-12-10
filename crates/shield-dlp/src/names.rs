@@ -11,7 +11,9 @@
 //! word cannot be told from an ordinary word. Also not found: a name written
 //! with spaces (`홍 길 동`), foreign and Latin-script names, very rare family
 //! names, the second and later names of a list, and a label whose value is
-//! on the next line, in a table cell or behind quotes (`"이름": "…"`).
+//! on the next line or in a table cell. Quoted labels and values as in JSON
+//! (`"이름": "홍길동"`) are found: tool results and retrieved records look
+//! like that.
 //!
 //! To keep ordinary words after a label out (`담당자 변경 안내`):
 //!
@@ -186,6 +188,11 @@ fn labels() -> &'static AhoCorasick {
 
 /// Bytes of the separator between a label and a name, and whether it holds
 /// `:` / `=`. `None` without any separator.
+///
+/// Quoted forms are separators too, because tool results and retrieved
+/// records are usually JSON: `"이름": "홍길동"`, `'성명': '홍길동'`,
+/// `담당자: "홍길동"`. A quote that closes the label needs the `:` / `=`
+/// behind it (`"이름" 홍길동` is not a labelled name).
 fn separator(s: &str) -> Option<(usize, bool)> {
     let gaps = |s: &str| -> usize {
         s.chars()
@@ -194,14 +201,26 @@ fn separator(s: &str) -> Option<(usize, bool)> {
             .map(char::len_utf8)
             .sum()
     };
-    let mut n = gaps(s);
+    let quote = |s: &str| -> usize {
+        s.chars()
+            .next()
+            .filter(|c| matches!(c, '"' | '\'' | '“' | '”' | '‘' | '’'))
+            .map_or(0, char::len_utf8)
+    };
+    let closing = quote(s);
+    let mut n = closing + gaps(&s[closing..]);
     let colon = s[n..]
         .chars()
         .next()
         .filter(|c| matches!(c, ':' | '：' | '﹕' | '=' | '＝'));
-    if let Some(c) = colon {
-        n += c.len_utf8();
-        n += gaps(&s[n..]);
+    match colon {
+        Some(c) => {
+            n += c.len_utf8();
+            n += gaps(&s[n..]);
+            n += quote(&s[n..]);
+        }
+        None if closing > 0 => return None,
+        None => {}
     }
     (n > 0).then_some((n, colon.is_some()))
 }

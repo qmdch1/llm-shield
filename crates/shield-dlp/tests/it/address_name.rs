@@ -410,6 +410,59 @@ fn name_variants() {
     assert_found(&dlp, cases);
 }
 
+/// Tool results and retrieved records are usually JSON: quoted labels and
+/// values are labelled names too, and the address inside quotes is found
+/// as anywhere else.
+#[test]
+fn names_and_addresses_in_json() {
+    let d = request("name");
+    assert_found(
+        &d,
+        &[
+            (r#"{"성명": "홍길동", "부서": "영업1팀"}"#, "홍길동"),
+            (r#"{"이름":"김민수"}"#, "김민수"),
+            ("{'담당자': '박서준'}", "박서준"),
+            (r#"고객명: "이하늘""#, "이하늘"),
+            (r#"{ "예금주" : "남궁민수" }"#, "남궁민수"),
+            ("“성명”: “최지우”", "최지우"),
+        ],
+    );
+    assert_clean(
+        &d,
+        &[
+            r#"{"이름": "미정"}"#,
+            r#"{"담당자": "변경 안내"}"#,
+            r#"{"성명": ""}"#,
+            r#"{"이름": null}"#,
+            // a quote that closes the label needs the colon
+            r#""이름" 홍길동"#,
+            r#"{"name": "John"}"#,
+            r#"{"담당자": "정보보호팀"}"#,
+        ],
+    );
+    let a = request("address");
+    assert_found(
+        &a,
+        &[(
+            r#"{"성명": "홍길동", "주소": "서울특별시 강남구 테헤란로 123"}"#,
+            "서울특별시 강남구 테헤란로 123",
+        )],
+    );
+    // Both kinds in one record, masked in place.
+    let both = engine("enabled: true\nsecrets: null\npii: { name: redact, address: redact }");
+    let text = r#"{"성명": "홍길동", "주소": "서울특별시 강남구 테헤란로 123"}"#;
+    let mut masked = text.to_string();
+    let mut ms = both.scan(text);
+    ms.sort_by_key(|m| std::cmp::Reverse(m.span.start));
+    for m in ms {
+        masked.replace_range(m.span.clone(), &m.replacement);
+    }
+    assert_eq!(
+        masked,
+        r#"{"성명": "홍*동", "주소": "서울특별시 강남구 ***"}"#
+    );
+}
+
 #[test]
 fn several_names_in_one_text() {
     let dlp = request("name");
