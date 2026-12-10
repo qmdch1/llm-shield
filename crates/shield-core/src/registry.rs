@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use crate::access::RequestRecorder;
 use crate::active::ActiveRequestTable;
 use crate::blocklist::{BlockList, NoopBlockList};
 use crate::detector::Detector;
@@ -39,6 +40,9 @@ pub struct Registry {
     /// Request-side data inspectors (`inbound.dlp`): personal data,
     /// credentials and keywords in prompts. Empty = no request-side DLP.
     pub prompt_inspectors: Vec<Arc<dyn PromptInspector>>,
+    /// Access record receivers (history store, SIEM): one record per
+    /// finished request. Empty = no access records.
+    pub recorders: Vec<Arc<dyn RequestRecorder>>,
 }
 
 impl Default for Registry {
@@ -53,6 +57,7 @@ impl Default for Registry {
             blocklist: Arc::new(NoopBlockList),
             active_requests: ActiveRequestTable::new(),
             prompt_inspectors: Vec::new(),
+            recorders: Vec::new(),
         }
     }
 }
@@ -109,6 +114,12 @@ impl Registry {
     /// Request-side data inspectors run in registration order.
     pub fn with_prompt_inspector(mut self, p: Arc<dyn PromptInspector>) -> Self {
         self.prompt_inspectors.push(p);
+        self
+    }
+
+    /// Access record receivers are called in registration order.
+    pub fn with_recorder(mut self, r: Arc<dyn RequestRecorder>) -> Self {
+        self.recorders.push(r);
         self
     }
 

@@ -355,6 +355,47 @@ pub struct VerifyReport {
     pub truncation: Option<crate::chain::Truncation>,
 }
 
+/// Filters for `GET /admin/requests` (the access records of
+/// `request_log`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RequestLogFilter {
+    #[serde(default, with = "shield_core::datetime::serde_rfc3339::option")]
+    pub from: Option<UtcDateTime>,
+    #[serde(default, with = "shield_core::datetime::serde_rfc3339::option")]
+    pub to: Option<UtcDateTime>,
+    /// Client address.
+    pub ip: Option<String>,
+    pub user_id: Option<String>,
+    pub key_id: Option<String>,
+    pub model: Option<String>,
+    /// `allow`, `alert`, `redact`, `block` or `error`.
+    pub verdict: Option<String>,
+    /// HTTP status sent to the client.
+    pub status: Option<u16>,
+    pub cursor: Option<String>,
+    pub limit: Option<u32>,
+}
+
+/// One access record as the admin API returns it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RequestLogRow {
+    pub request_id: String,
+    /// When the request arrived (RFC 3339).
+    pub ts: String,
+    #[serde(skip)]
+    pub ts_ms: i64,
+    pub key_id: Option<String>,
+    pub user_id: Option<String>,
+    pub client_ip: Option<String>,
+    pub model: Option<String>,
+    pub path: Option<String>,
+    pub prompt_tokens: Option<i64>,
+    pub completion_tokens: Option<i64>,
+    pub latency_ms: Option<i64>,
+    pub status: Option<i64>,
+    pub verdict: String,
+}
+
 /// One `request_log` row (metadata only, never the prompt).
 #[derive(Debug, Clone)]
 pub struct RequestLogEntry {

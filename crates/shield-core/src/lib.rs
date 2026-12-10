@@ -6,6 +6,7 @@
 //! to `shield-proxy`; feature crates only depend on `shield-core`.
 #![forbid(unsafe_code)]
 
+pub mod access;
 pub mod active;
 pub mod audit;
 pub mod blocklist;
@@ -23,6 +24,7 @@ pub mod registry;
 pub mod sink;
 pub mod types;
 
+pub use access::{AccessRecord, AccessVerdict, RequestRecorder};
 pub use active::{ActiveRequest, ActiveRequestGuard, ActiveRequestTable};
 pub use audit::{AdminAuditOutcome, AdminAuditRecord, AdminAuditSink};
 pub use blocklist::{BlockInfo, BlockList, NoopBlockList, Violation};

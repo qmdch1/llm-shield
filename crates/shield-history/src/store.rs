@@ -1485,6 +1485,91 @@ impl HistoryStore {
         Ok(())
     }
 
+    /// Access records, newest first (`GET /admin/requests`). The cursor is
+    /// `<ms>:<request id>` of the last row of the previous page.
+    pub async fn list_request_log(
+        &self,
+        f: &RequestLogFilter,
+    ) -> Result<Page<RequestLogRow>, HistoryError> {
+        let mut w = Where::default();
+        if let Some(t) = f.from {
+            w.push("ts >= {}", vec![Bind::I64(to_ms(t))]);
+        }
+        if let Some(t) = f.to {
+            w.push("ts < {}", vec![Bind::I64(to_ms(t))]);
+        }
+        if let Some(ip) = &f.ip {
+            // Stored in canonical form; accept any spelling of the address.
+            let ip = ip
+                .parse::<std::net::IpAddr>()
+                .map(|i| i.to_string())
+                .unwrap_or_else(|_| ip.clone());
+            w.push("client_ip = {}", vec![Bind::Str(ip)]);
+        }
+        if let Some(u) = &f.user_id {
+            w.push("user_id = {}", vec![Bind::Str(u.clone())]);
+        }
+        if let Some(k) = &f.key_id {
+            w.push("key_id = {}", vec![Bind::Str(k.clone())]);
+        }
+        if let Some(m) = &f.model {
+            w.push("model = {}", vec![Bind::Str(m.clone())]);
+        }
+        if let Some(v) = &f.verdict {
+            w.push("verdict = {}", vec![Bind::Str(v.clone())]);
+        }
+        if let Some(st) = f.status {
+            w.push("status = {}", vec![Bind::I64(i64::from(st))]);
+        }
+        if let Some(c) = &f.cursor {
+            let (ms, id) = parse_ts_cursor(c)?;
+            w.push(
+                "(ts < {} OR (ts = {} AND request_id < {}))",
+                vec![Bind::I64(ms), Bind::I64(ms), Bind::Str(id)],
+            );
+        }
+        let limit = limit_of(f.limit);
+        let lp = w.bind(Bind::I64(limit + 1));
+        let sql = format!(
+            "SELECT request_id, ts, key_id, user_id, client_ip, model, path, prompt_tokens, \
+             completion_tokens, latency_ms, status, verdict FROM request_log{} \
+             ORDER BY ts DESC, request_id DESC LIMIT {lp}",
+            w.sql()
+        );
+        let mut items = sqlx::query_with(sqlx::AssertSqlSafe(sql), w.args())
+            .fetch_all(&self.inner.pool)
+            .await?
+            .iter()
+            .map(|r| {
+                let ts_ms = i(r, "ts")?;
+                Ok(RequestLogRow {
+                    request_id: s(r, "request_id")?,
+                    ts: fmt_ms(ts_ms),
+                    ts_ms,
+                    key_id: os(r, "key_id")?,
+                    user_id: os(r, "user_id")?,
+                    client_ip: os(r, "client_ip")?,
+                    model: os(r, "model")?,
+                    path: os(r, "path")?,
+                    prompt_tokens: oi(r, "prompt_tokens")?,
+                    completion_tokens: oi(r, "completion_tokens")?,
+                    latency_ms: oi(r, "latency_ms")?,
+                    status: oi(r, "status")?,
+                    verdict: s(r, "verdict")?,
+                })
+            })
+            .collect::<Result<Vec<_>, sqlx::Error>>()?;
+        let next_cursor = if items.len() as i64 > limit {
+            items.truncate(limit as usize);
+            items
+                .last()
+                .map(|r| format!("{}:{}", r.ts_ms, r.request_id))
+        } else {
+            None
+        };
+        Ok(Page { items, next_cursor })
+    }
+
     pub async fn request_log_count(&self) -> Result<i64, HistoryError> {
         Ok(sqlx::query("SELECT COUNT(*) AS n FROM request_log")
             .fetch_one(&self.inner.pool)

@@ -484,6 +484,46 @@ impl HistorySink {
     }
 }
 
+/// Access records go to `request_log` (batched by its own writer, dropped
+/// and counted when its queue is full); raw bodies of requests that
+/// produce events go to the encrypted `raw_requests` table when
+/// `history.store_raw` is on.
+impl shield_core::RequestRecorder for HistorySink {
+    fn record(&self, r: &shield_core::AccessRecord) {
+        self.log_request(RequestLogEntry {
+            request_id: r.request_id,
+            ts: r.ts,
+            key_id: r.source.key_id.clone(),
+            user_id: r.source.user_id.clone(),
+            client_ip: Some(r.source.client_ip),
+            model: r.model.clone(),
+            path: Some(r.path.clone()),
+            prompt_tokens: r.prompt_tokens,
+            completion_tokens: r.completion_tokens,
+            latency_ms: Some(r.latency_ms),
+            status: Some(r.status),
+            verdict: r.verdict.as_str().to_string(),
+        });
+    }
+
+    fn stores_raw(&self) -> bool {
+        self.raw_enabled
+    }
+
+    fn store_raw(&self, request_id: Uuid, body: &[u8]) {
+        if let Err(e) = HistorySink::store_raw(self, request_id, body) {
+            if let Some(suppressed) = self.drop_log.admit() {
+                tracing::warn!(
+                    %request_id,
+                    error = %e,
+                    suppressed,
+                    "raw request body not stored"
+                );
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl EventSink for HistorySink {
     fn name(&self) -> &'static str {
