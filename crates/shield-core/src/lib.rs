@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod active;
+pub mod audit;
 pub mod blocklist;
 pub mod browser;
 pub mod budget;
@@ -22,6 +23,7 @@ pub mod sink;
 pub mod types;
 
 pub use active::{ActiveRequest, ActiveRequestGuard, ActiveRequestTable};
+pub use audit::{AdminAuditOutcome, AdminAuditRecord, AdminAuditSink};
 pub use blocklist::{BlockInfo, BlockList, NoopBlockList, Violation};
 pub use detector::{Cost, Detector, DetectorError};
 pub use event::{severity_for, EventKind, SecurityEvent};

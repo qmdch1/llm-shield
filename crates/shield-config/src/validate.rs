@@ -11,6 +11,9 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     e.extend(cfg.tool_guard.validate());
     e.extend(cfg.stream.validate());
     e.extend(cfg.upstream.validate());
+    crate::siem::validate(&cfg.siem, &mut e);
+    crate::prompt_dlp::validate(&cfg.inbound.dlp, &mut e);
+    crate::messages::validate(&cfg.messages, &mut e);
 
     // upstream
     if !(cfg.upstream.url.starts_with("http://") || cfg.upstream.url.starts_with("https://")) {
@@ -434,6 +437,7 @@ pub(crate) fn disabled_components(cfg: &Config) -> Vec<(&'static str, String)> {
 /// that are not implemented yet.
 pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
     let mut w = Vec::new();
+    crate::siem::warnings(&cfg.siem, &mut w);
     w.extend(cfg.egress.warnings());
     w.extend(cfg.guard.warnings());
     w.extend(cfg.tool_guard.warnings());

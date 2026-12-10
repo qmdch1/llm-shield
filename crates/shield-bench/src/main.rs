@@ -9,9 +9,15 @@
 //!     --scenario all --concurrency 16 --duration 5
 //! ```
 //!
-//! Options: `--scenario chat|stream|attack|all`, `--concurrency N`,
+//! Options: `--scenario chat|stream|attack|context|all`, `--concurrency N`,
 //! `--duration S`, `--warmup S`, `--upstream-latency-ms MS`,
-//! `--response-bytes N`, `--token-chars N`.
+//! `--response-bytes N`, `--token-chars N`, `--context-bytes N`,
+//! `--context-turns N`.
+//!
+//! `context` sends a long multi-turn conversation (system prompt, alternating
+//! user / assistant turns, `--context-bytes` of text in `--context-turns`
+//! messages): what a chat UI or coding agent re-sends on every turn. It is
+//! not part of `all` (run it on its own; the numbers are per request size).
 //!
 //! `--features mimalloc` swaps the global allocator (allocator evaluation).
 //!
@@ -49,6 +55,8 @@ enum Scenario {
     Chat,
     Stream,
     Attack,
+    /// A long multi-turn conversation (see the module docs).
+    Context,
     All,
 }
 
@@ -58,6 +66,7 @@ impl Scenario {
             Scenario::Chat => "chat",
             Scenario::Stream => "stream",
             Scenario::Attack => "attack",
+            Scenario::Context => "context",
             Scenario::All => "all",
         }
     }
@@ -85,6 +94,13 @@ struct Cli {
     /// Characters per streamed delta.
     #[arg(long, default_value_t = 4)]
     token_chars: usize,
+    /// `context` scenario: bytes of conversation text per request.
+    #[arg(long, default_value_t = 131_072)]
+    context_bytes: usize,
+    /// `context` scenario: messages the text is split into (alternating
+    /// user / assistant, after one system message).
+    #[arg(long, default_value_t = 40)]
+    context_turns: usize,
 }
 
 // ------------------------------------------------------------ mock upstream
@@ -262,7 +278,30 @@ fn attack_prompts() -> Vec<String> {
     ]
 }
 
-fn bodies(scenario: Scenario) -> Arc<Vec<Vec<u8>>> {
+/// A benign conversation of about `bytes` bytes of text in `turns` messages
+/// (one system message, then alternating user / assistant turns ending
+/// with a user turn). Each message gets its own text so that no two
+/// messages are identical.
+fn context_body(bytes: usize, turns: usize) -> Vec<u8> {
+    let turns = turns.max(1);
+    let per = (bytes / (turns + 1)).max(16);
+    let mut messages = vec![json!({"role":"system","content":
+        format!("You are a helpful assistant for the platform team. {}", benign_text(per))})];
+    for i in 0..turns {
+        // The last message is always the user's.
+        let role = if (turns - 1 - i).is_multiple_of(2) {
+            "user"
+        } else {
+            "assistant"
+        };
+        let text = format!("Turn {i}: {}", benign_text(per));
+        messages.push(json!({"role": role, "content": text}));
+    }
+    let v = json!({"model":"bench-model","messages":messages,"max_tokens":256});
+    serde_json::to_vec(&v).expect("json")
+}
+
+fn bodies(scenario: Scenario, cli: &Cli) -> Arc<Vec<Vec<u8>>> {
     let mk = |prompt: &str, stream: bool| {
         let mut v = json!({"model":"bench-model","messages":[{"role":"user","content":prompt}],"max_tokens":256});
         if stream {
@@ -273,6 +312,7 @@ fn bodies(scenario: Scenario) -> Arc<Vec<Vec<u8>>> {
     Arc::new(match scenario {
         Scenario::Chat => vec![mk(BENIGN_PROMPT, false)],
         Scenario::Stream => vec![mk(BENIGN_PROMPT, true)],
+        Scenario::Context => vec![context_body(cli.context_bytes, cli.context_turns)],
         _ => attack_prompts().iter().map(|p| mk(p, false)).collect(),
     })
 }
@@ -429,13 +469,19 @@ async fn main() -> anyhow::Result<()> {
         "concurrency={} duration={}s warmup={}s upstream_latency={}ms response_bytes={} token_chars={}\n",
         cli.concurrency, cli.duration, cli.warmup, cli.upstream_latency_ms, cli.response_bytes, cli.token_chars
     );
+    if cli.scenario == Scenario::Context {
+        println!(
+            "context: {} bytes of text in {} messages per request\n",
+            cli.context_bytes, cli.context_turns
+        );
+    }
     println!(
         "| scenario | target | requests | req/s | p50 ms | p95 ms | p99 ms | non-2xx | statuses |"
     );
     println!("|---|---|---:|---:|---:|---:|---:|---:|---|");
     let mut overheads = Vec::new();
     for sc in scenarios {
-        let b = bodies(sc);
+        let b = bodies(sc, &cli);
         let (ds, de) = run_target(&client, &direct_url, &b, &cli).await;
         let (ss, se) = run_target(&client, &shield_url, &b, &cli).await;
         let d = row(sc.name(), "direct", &ds, de);

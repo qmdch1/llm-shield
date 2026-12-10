@@ -1,6 +1,9 @@
 //! Serde schema mirroring `config/shield.example.yaml`.
 
-use crate::{EgressConfig, GuardConfig, StreamConfig, ToolGuardConfig};
+use crate::{
+    EgressConfig, GuardConfig, MessagesConfig, PromptDlpConfig, SiemConfig, StreamConfig,
+    ToolGuardConfig,
+};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -60,6 +63,12 @@ pub struct Config {
     /// Stream shaping and output loop breaker (D63, D113) — see `stream.rs`.
     #[serde(default)]
     pub stream: StreamConfig,
+    /// Syslog forwarding to a SIEM / log collector — see `siem.rs`.
+    #[serde(default)]
+    pub siem: SiemConfig,
+    /// Client-facing block notices (language, wording) — see `messages.rs`.
+    #[serde(default)]
+    pub messages: MessagesConfig,
 }
 
 /// Upstream refusal-integrity probe (D120): periodically sends should-refuse
@@ -189,6 +198,12 @@ pub struct AdminConfig {
     /// `max_connections`, so one client cannot take every slot (D83).
     #[serde(default = "d_admin_max_connections_per_ip")]
     pub max_connections_per_ip: usize,
+    /// Networks (CIDR) admin requests may come from, by TCP peer address.
+    /// Empty (default) = any address that can reach the listener. A
+    /// request from another address gets 403 before its token is looked
+    /// at. A token's own `allowed_ips` narrows this further.
+    #[serde(default)]
+    pub allowed_ips: Vec<IpNet>,
 }
 
 impl Default for AdminConfig {
@@ -200,6 +215,7 @@ impl Default for AdminConfig {
             allowed_hosts: Vec::new(),
             max_connections: d_admin_max_connections(),
             max_connections_per_ip: d_admin_max_connections_per_ip(),
+            allowed_ips: Vec::new(),
         }
     }
 }
@@ -214,9 +230,49 @@ fn d_admin_max_connections_per_ip() -> usize {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminTokenConfig {
+    /// Who the token belongs to; written to the admin audit trail. Give
+    /// every administrator a token of their own.
     pub id: String,
     /// Hex SHA-256 of the token (`shield --hash-key`).
     pub sha256: String,
+    /// What the token may do. Default `admin` (everything), which is what
+    /// every token was before roles existed.
+    #[serde(default)]
+    pub role: AdminRole,
+    /// The token stops working at this time (RFC 3339). Default: never.
+    #[serde(default, with = "shield_core::datetime::serde_rfc3339::option")]
+    pub expires_at: Option<shield_core::datetime::UtcDateTime>,
+    /// Networks (CIDR) this token may be used from, by TCP peer address,
+    /// on top of `admin.allowed_ips`. Empty (default) = no extra limit.
+    #[serde(default)]
+    pub allowed_ips: Vec<IpNet>,
+}
+
+/// Role of an admin token (`admin.tokens[].role`): separation of duties
+/// between the people who run Shield and the people who review it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdminRole {
+    /// Everything: also notify targets and audit checkpoints.
+    #[default]
+    Admin,
+    /// Day-to-day operation: everything an auditor may read, plus blocking
+    /// and releasing clients, retrying deliveries, testing notify targets
+    /// and reloading the configuration.
+    Operator,
+    /// Read-only: events, statistics, blocks, deliveries, the admin audit
+    /// trail, chain verification, status and metrics.
+    Auditor,
+}
+
+impl AdminRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AdminRole::Admin => "admin",
+            AdminRole::Operator => "operator",
+            AdminRole::Auditor => "auditor",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -305,6 +361,13 @@ pub struct TlsConfig {
     /// allowlist is set). Takes precedence over the signed user header.
     #[serde(default)]
     pub client_identity_as_user: bool,
+    /// `Strict-Transport-Security: max-age=<this>` on every response of
+    /// the API listener while TLS is on. `0` (default) = no header. HSTS
+    /// binds the whole host name, not one port: a browser that has seen
+    /// it refuses plain HTTP to every service on that name, so turn it on
+    /// only when the name serves HTTPS exclusively. Ignored in `admin.tls`.
+    #[serde(default)]
+    pub hsts_max_age_s: u64,
 }
 
 /// Client certificate requirement (`tls.client_auth`).
@@ -822,6 +885,10 @@ pub struct InboundConfig {
     /// OpenAI Responses API routes (`/v1/responses`), see [`ResponsesApiConfig`].
     #[serde(default)]
     pub responses_api: ResponsesApiConfig,
+    /// Personal data, credentials and keywords in requests, see
+    /// [`PromptDlpConfig`] (`prompt_dlp.rs`).
+    #[serde(default)]
+    pub dlp: PromptDlpConfig,
 }
 
 impl Default for InboundConfig {
