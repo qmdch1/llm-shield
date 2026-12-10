@@ -18,6 +18,7 @@ mod decode;
 pub mod error;
 mod event_gate;
 mod handler;
+mod inspect_cache;
 pub mod integrity;
 pub mod jwt;
 mod media;

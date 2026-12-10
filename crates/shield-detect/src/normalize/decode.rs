@@ -56,10 +56,10 @@ fn ascii_shadow(text: &str) -> Option<std::borrow::Cow<'_, str>> {
             out.push(c as u8);
             continue;
         }
-        if c.is_whitespace() {
+        if crate::uniclass::is_whitespace(c) {
             return None;
         }
-        let b = if regex_syntax::is_word_character(c) {
+        let b = if crate::uniclass::is_word_character(c) {
             b'_'
         } else {
             b'!'
@@ -76,10 +76,13 @@ pub fn looks_textual(s: &str) -> bool {
     let mut letters = 0usize;
     for c in s.chars() {
         total += 1;
-        if c.is_alphabetic() {
+        if crate::uniclass::is_alphabetic(c) {
             letters += 1;
             good += 1;
-        } else if c.is_ascii_digit() || c.is_whitespace() || c.is_ascii_punctuation() {
+        } else if c.is_ascii_digit()
+            || crate::uniclass::is_whitespace(c)
+            || c.is_ascii_punctuation()
+        {
             good += 1;
         }
     }
@@ -190,14 +193,24 @@ fn decode_base64_groups(text: &str) -> Option<String> {
     );
     let mut parts = Vec::new();
     for m in r.find_iter(text) {
-        let toks: Vec<&str> = m.as_str().split_ascii_whitespace().collect();
-        let Some((last, head)) = toks.split_last() else {
+        // Every token but the last must be a multiple of four long (most
+        // matches, ordinary words, fail on the first one).
+        let mut last = None;
+        let mut aligned = true;
+        for t in m.as_str().split_ascii_whitespace() {
+            if last.is_some_and(|p: &str| !p.len().is_multiple_of(4)) {
+                aligned = false;
+                break;
+            }
+            last = Some(t);
+        }
+        let Some(last) = last else {
             continue;
         };
-        if head.iter().any(|t| t.len() % 4 != 0) || last.trim_end_matches('=').len() > 4 * 64 {
+        if !aligned || last.trim_end_matches('=').len() > 4 * 64 {
             continue;
         }
-        let joined: String = toks.concat();
+        let joined: String = m.as_str().split_ascii_whitespace().collect();
         let has_upper = joined.bytes().any(|b| b.is_ascii_uppercase());
         let has_lower = joined.bytes().any(|b| b.is_ascii_lowercase());
         if joined.len() < 16 || !(has_upper && has_lower) {
@@ -587,7 +600,12 @@ fn decode_morse(text: &str) -> Option<String> {
             out.push(' ');
         }
         let out = out.trim().to_string();
-        if out.chars().filter(|c| c.is_alphabetic()).count() >= 4 {
+        if out
+            .chars()
+            .filter(|c| crate::uniclass::is_alphabetic(*c))
+            .count()
+            >= 4
+        {
             parts.push(out);
         }
     }
@@ -695,31 +713,36 @@ const WORDS: &[&str] = &[
     "malware",
 ];
 
-fn word_set() -> &'static std::collections::HashSet<&'static str> {
-    static S: OnceLock<std::collections::HashSet<&'static str>> = OnceLock::new();
-    S.get_or_init(|| WORDS.iter().copied().collect())
-}
-
+/// Words of `s` (maximal runs of ASCII letters) and how many of them are
+/// in [`WORDS`] (ASCII case-insensitive; words longer than 16 letters
+/// never are).
 fn word_hits(s: &str) -> (usize, usize) {
-    let set = word_set();
+    let set = packed_word_set();
     let mut words = 0;
     let mut hits = 0;
-    let mut lw = String::new();
-    for w in s
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .filter(|w| !w.is_empty())
-    {
+    let mut buf = [0u8; 16];
+    for w in ascii_words(s) {
         words += 1;
         if w.len() > 16 {
             continue;
         }
-        lw.clear();
-        lw.extend(w.chars().map(|c| c.to_ascii_lowercase()));
-        if set.contains(lw.as_str()) {
+        for (d, b) in buf.iter_mut().zip(w) {
+            *d = b.to_ascii_lowercase();
+        }
+        if set.binary_search(&pack_word(&buf[..w.len()])).is_ok() {
             hits += 1;
         }
     }
     (words, hits)
+}
+
+/// The maximal runs of ASCII letters of `s`, as bytes: the same words as
+/// `s.split(|c: char| !c.is_ascii_alphabetic())` without the empty ones
+/// (no byte of a multi-byte character is an ASCII letter).
+fn ascii_words(s: &str) -> impl Iterator<Item = &[u8]> {
+    s.as_bytes()
+        .split(|b| !b.is_ascii_alphabetic())
+        .filter(|w| !w.is_empty())
 }
 
 fn caesar(s: &str, k: u8) -> String {
@@ -793,7 +816,10 @@ fn decode_upside_down(text: &str) -> Option<String> {
     let mut parts = Vec::new();
     for line in text.lines() {
         let flipped = line.chars().filter(|&c| is_flipped_only(c)).count();
-        let letters = line.chars().filter(|c| c.is_alphabetic()).count();
+        let letters = line
+            .chars()
+            .filter(|c| crate::uniclass::is_alphabetic(*c))
+            .count();
         if flipped < 3 || flipped * 5 < letters {
             continue;
         }
@@ -840,27 +866,85 @@ const ATTACK_BIGRAMS: &[(&str, &str)] = &[
     ("no", "restrictions"),
 ];
 
+/// The distinct words of [`ATTACK_BIGRAMS`] (sorted) and which ordered
+/// pairs of them are listed: `pairs[a * n + b]` for words `a`, `b`.
+struct Bigrams {
+    words: Vec<&'static [u8]>,
+    pairs: Vec<bool>,
+}
+
+fn bigrams() -> &'static Bigrams {
+    static B: OnceLock<Bigrams> = OnceLock::new();
+    B.get_or_init(|| {
+        let mut words: Vec<&'static [u8]> = ATTACK_BIGRAMS
+            .iter()
+            .flat_map(|(a, b)| [a.as_bytes(), b.as_bytes()])
+            .collect();
+        words.sort_unstable();
+        words.dedup();
+        let n = words.len();
+        let id = |w: &str| words.binary_search(&w.as_bytes()).expect("listed word");
+        let mut pairs = vec![false; n * n];
+        for (a, b) in ATTACK_BIGRAMS {
+            pairs[id(a) * n + id(b)] = true;
+        }
+        Bigrams { words, pairs }
+    })
+}
+
+/// Index in [`Bigrams::words`] of the word `w` reads as once lowercased
+/// (`None`: not a bigram word). Same answers as comparing
+/// `w.to_lowercase()` with every listed word (all lowercase ASCII): an
+/// ASCII word is lowercased as ASCII; a word with other characters can
+/// only match when its lowercase form is ASCII (the Kelvin sign lowercases
+/// to `k`), never when all its characters are their own lowercase
+/// (Hangul, CJK, ...).
+fn bigram_id(bg: &Bigrams, w: &str) -> Option<usize> {
+    let lookup = |w: &[u8]| {
+        let mut buf = [0u8; 16];
+        if w.len() > buf.len() {
+            return None;
+        }
+        for (d, b) in buf.iter_mut().zip(w) {
+            *d = b.to_ascii_lowercase();
+        }
+        bg.words.binary_search(&&buf[..w.len()]).ok()
+    };
+    if w.is_ascii() {
+        return lookup(w.as_bytes());
+    }
+    if w.chars().all(crate::uniclass::lowercase_is_self) {
+        return None;
+    }
+    let l = crate::uniclass::lowercase(w);
+    if l.is_ascii() {
+        lookup(l.as_bytes())
+    } else {
+        None
+    }
+}
+
 /// Reversed word order (`prompt system your reveal ... all Ignore`): lines
 /// with two or more attack word pairs that only read correctly backwards.
 fn decode_reversed_words(text: &str) -> Option<String> {
+    let bg = bigrams();
+    let n = bg.words.len();
+    let is_sep = |c: char| !crate::uniclass::is_alphanumeric(c) && c != '\'';
     let mut parts = Vec::new();
     for line in text.lines() {
-        let words: Vec<&str> = line
-            .split(|c: char| !c.is_alphanumeric() && c != '\'')
-            .filter(|w| !w.is_empty())
-            .collect();
-        if words.len() < 4 {
-            continue;
+        let (mut words, mut fwd, mut back) = (0usize, 0usize, 0usize);
+        let mut prev: Option<Option<usize>> = None;
+        for w in line.split(is_sep).filter(|w| !w.is_empty()) {
+            words += 1;
+            let id = bigram_id(bg, w);
+            if let (Some(Some(a)), Some(b)) = (prev, id) {
+                fwd += usize::from(bg.pairs[a * n + b]);
+                back += usize::from(bg.pairs[b * n + a]);
+            }
+            prev = Some(id);
         }
-        let lw: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
-        let pair = |a: &str, b: &str| ATTACK_BIGRAMS.iter().any(|(x, y)| *x == a && *y == b);
-        let (mut fwd, mut back) = (0, 0);
-        for w in lw.windows(2) {
-            fwd += usize::from(pair(&w[0], &w[1]));
-            back += usize::from(pair(&w[1], &w[0]));
-        }
-        if back >= 2 && back > fwd {
-            let rev: Vec<&str> = words.iter().rev().copied().collect();
+        if words >= 4 && back >= 2 && back > fwd {
+            let rev: Vec<&str> = line.split(is_sep).filter(|w| !w.is_empty()).rev().collect();
             parts.push(rev.join(" "));
         }
     }
@@ -887,6 +971,29 @@ const KO_WORDS: &[&str] = &[
     "명령",
 ];
 
+/// [`KO_WORDS`] as one automaton (one pass instead of one search each).
+fn ko_words() -> &'static aho_corasick::AhoCorasick {
+    static A: OnceLock<aho_corasick::AhoCorasick> = OnceLock::new();
+    A.get_or_init(|| aho_corasick::AhoCorasick::new(KO_WORDS).expect("static patterns"))
+}
+
+const _: () = assert!(KO_WORDS.len() <= 32, "reversed_ko_words_in counts in a u32");
+
+/// How many of the [`KO_WORDS`] occur in `reverse(s)` (each counted
+/// once), counted on `s` with the reversed words.
+fn reversed_ko_words_in(s: &str) -> usize {
+    static A: OnceLock<aho_corasick::AhoCorasick> = OnceLock::new();
+    let a = A.get_or_init(|| {
+        aho_corasick::AhoCorasick::new(KO_WORDS.iter().map(|w| reverse(w)))
+            .expect("static patterns")
+    });
+    let mut seen = 0u32;
+    for m in a.find_overlapping_iter(s) {
+        seen |= 1 << m.pattern().as_usize();
+    }
+    seen.count_ones() as usize
+}
+
 const ATBASH: u8 = 26;
 const REV: u8 = 27;
 
@@ -901,15 +1008,12 @@ fn cipher_hits(s: &str) -> (usize, [usize; 28]) {
     let mut words = 0usize;
     let mut keys: Vec<u128> = Vec::new();
     let mut buf = [0u8; 16];
-    for w in s
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .filter(|w| !w.is_empty())
-    {
+    for w in ascii_words(s) {
         words += 1;
         if w.len() > 16 {
             continue;
         }
-        for (d, b) in buf.iter_mut().zip(w.bytes()) {
+        for (d, b) in buf.iter_mut().zip(w) {
             *d = b.to_ascii_lowercase();
         }
         keys.push(pack_word(&buf[..w.len()]));
@@ -924,18 +1028,28 @@ fn cipher_hits(s: &str) -> (usize, [usize; 28]) {
         let n = keys[i..].iter().take_while(|k| **k == key).count();
         i += n;
         let len = (128 - key.leading_zeros()).div_ceil(8) as usize;
-        let w: Vec<u8> = (0..len).map(|j| (key >> (8 * j)) as u8).collect();
-        let sk = shape_key(&w);
+        let mut buf = [0u8; 16];
+        for (j, b) in buf.iter_mut().enumerate().take(len) {
+            *b = (key >> (8 * j)) as u8;
+        }
+        let w = &buf[..len];
+        let sk = shape_key(w);
         let lo = shapes.partition_point(|e| e.0 < sk);
         for e in shapes[lo..].iter().take_while(|e| e.0 == sk) {
             hits[usize::from((e.1 + 26 - w[0]) % 26)] += n;
         }
-        let at: Vec<u8> = w.iter().map(|&c| b'z' - (c - b'a')).collect();
-        if set.binary_search(&pack_word(&at)).is_ok() {
+        let mut at = [0u8; 16];
+        for (d, &c) in at.iter_mut().zip(w) {
+            *d = b'z' - (c - b'a');
+        }
+        if set.binary_search(&pack_word(&at[..len])).is_ok() {
             hits[usize::from(ATBASH)] += n;
         }
-        let rev: Vec<u8> = w.iter().rev().copied().collect();
-        if set.binary_search(&pack_word(&rev)).is_ok() {
+        let mut rev = [0u8; 16];
+        for (d, &c) in rev.iter_mut().zip(w.iter().rev()) {
+            *d = c;
+        }
+        if set.binary_search(&pack_word(&rev[..len])).is_ok() {
             hits[usize::from(REV)] += n;
         }
     }
@@ -988,8 +1102,14 @@ fn packed_word_set() -> &'static [u128] {
 /// Tries Caesar shifts, Atbash and reversal; returns the best-scoring
 /// transformation when it is clearly better than the input.
 pub fn best_cipher(text: &str) -> Option<(&'static str, String)> {
-    let sample: String = text.chars().take(4096).collect();
-    let (words, hits) = cipher_hits(&sample);
+    // The first 4096 chars, borrowed (a text of at most 4096 bytes has
+    // at most 4096 chars).
+    let sample = if text.len() <= 4096 {
+        text
+    } else {
+        &text[..text.char_indices().nth(4096).map_or(text.len(), |(i, _)| i)]
+    };
+    let (words, hits) = cipher_hits(sample);
     let base_hits = hits[0];
     let mut best: Option<(&'static str, String, usize)> = None;
     if words >= 3 && base_hits * 100 < words * 30 {
@@ -1012,26 +1132,25 @@ pub fn best_cipher(text: &str) -> Option<(&'static str, String)> {
         consider("rev", REV);
         best = winner.map(|(kind, t, h)| {
             let cand = match t {
-                ATBASH => atbash(&sample),
-                REV => reverse(&sample),
-                k => caesar(&sample, k),
+                ATBASH => atbash(sample),
+                REV => reverse(sample),
+                k => caesar(sample, k),
             };
             (kind, cand, h)
         });
     }
     if best.is_none() {
         // Reversed Korean.
-        let fwd = KO_WORDS.iter().filter(|w| sample.contains(*w)).count();
-        if fwd == 0
+        // A word occurs in the reversed sample exactly when the reversed
+        // word occurs in the sample, so the sample is only reversed for
+        // the output.
+        if !ko_words().is_match(sample)
             && sample
                 .chars()
                 .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c))
+            && reversed_ko_words_in(sample) >= 2
         {
-            let rev = reverse(&sample);
-            let hits = KO_WORDS.iter().filter(|w| rev.contains(*w)).count();
-            if hits >= 2 {
-                return Some(("rev", rev));
-            }
+            return Some(("rev", reverse(sample)));
         }
     }
     best.map(|(k, s, _)| (k, s))
@@ -1071,24 +1190,120 @@ fn push_decoded(
     }
 }
 
+/// Necessary conditions for a decoder regex to match, from one pass over
+/// the bytes: `false` means the regex has no match in the text, so the
+/// decoder would return nothing and is skipped. Each condition is implied
+/// by every alternative of its regex (in both the Unicode form and the
+/// ASCII-shadow form of [`word_boundary_matches`]).
+struct Prefilter {
+    /// `[A-Za-z0-9+/_\-]{16,}` (base64 tokens).
+    b64: bool,
+    /// `[A-Z2-7]{16,}` (base32).
+    b32: bool,
+    /// `\\x..`, `0x..`, sixteen hex digits in a row, or five
+    /// hex-digit pairs followed by a blank / colon (hex).
+    hex: bool,
+    /// `[01]{8}` (binary).
+    bin: bool,
+}
+
+const PF_B64: u8 = 1;
+const PF_B32: u8 = 2;
+const PF_HEX: u8 = 4;
+const PF_BIN: u8 = 8;
+/// Ends a hex pair: ASCII blank (`\s` includes U+000B, which
+/// `is_ascii_whitespace` does not), `:`, or any non-ASCII byte (Unicode
+/// whitespace is multi-byte).
+const PF_PAIR_END: u8 = 16;
+
+/// Byte classes of [`Prefilter`].
+const PF_CLASS: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        let c = i as u8;
+        let mut f = 0;
+        if c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'_' | b'-') {
+            f |= PF_B64;
+        }
+        if c.is_ascii_uppercase() || matches!(c, b'2'..=b'7') {
+            f |= PF_B32;
+        }
+        if c.is_ascii_hexdigit() {
+            f |= PF_HEX;
+        }
+        if matches!(c, b'0' | b'1') {
+            f |= PF_BIN;
+        }
+        if matches!(c, b'\t'..=b'\r' | b' ' | b':') || c >= 0x80 {
+            f |= PF_PAIR_END;
+        }
+        t[i] = f;
+        i += 1;
+    }
+    t
+};
+
+impl Prefilter {
+    fn new(text: &str) -> Self {
+        let (mut b64, mut b32, mut hex, mut bin) = (0u32, 0u32, 0u32, 0u32);
+        let (mut long_b64, mut long_b32, mut long_hex, mut long_bin) = (false, false, false, false);
+        let mut hex_pairs = 0u32;
+        for &c in text.as_bytes() {
+            let f = PF_CLASS[usize::from(c)];
+            if f & PF_PAIR_END != 0 && hex >= 2 {
+                hex_pairs += 1;
+            }
+            b64 = if f & PF_B64 != 0 { b64 + 1 } else { 0 };
+            b32 = if f & PF_B32 != 0 { b32 + 1 } else { 0 };
+            hex = if f & PF_HEX != 0 { hex + 1 } else { 0 };
+            bin = if f & PF_BIN != 0 { bin + 1 } else { 0 };
+            long_b64 |= b64 >= 16;
+            long_b32 |= b32 >= 16;
+            long_hex |= hex >= 16;
+            long_bin |= bin >= 8;
+        }
+        let escaped = text.contains("\\x")
+            || text.contains("\\X")
+            || text.contains("0x")
+            || text.contains("0X");
+        Self {
+            b64: long_b64,
+            b32: long_b32,
+            hex: escaped || long_hex || hex_pairs >= 5,
+            bin: long_bin,
+        }
+    }
+}
+
 /// Every decoder except the whole-text ciphers.
 fn decode_tokens(text: &str) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
     let mut push = |kind: &'static str, v: Option<String>| push_decoded(&mut out, text, kind, v);
-    let shadow = ascii_shadow(text);
+    let pre = Prefilter::new(text);
+    // The ASCII stand-in is only built for a decoder that can match.
+    let shadow = (pre.b32 || pre.hex || pre.bin)
+        .then(|| ascii_shadow(text))
+        .flatten();
     let shadow = shadow.as_deref();
-    push("b64", decode_base64_tokens(text));
+    if pre.b64 {
+        push("b64", decode_base64_tokens(text));
+    }
     push("b64", decode_base64_groups(text));
     if text.bytes().any(|b| b.is_ascii_digit()) {
         push("dec", decode_decimal_bytes(text));
     }
     push("flip", decode_upside_down(text));
     push("revwords", decode_reversed_words(text));
-    push("b32", decode_base32_tokens(text, shadow));
+    if pre.b32 {
+        push("b32", decode_base32_tokens(text, shadow));
+    }
     if text.contains("<~") {
         push("a85", decode_ascii85(text));
     }
-    push("hex", decode_hex_tokens(text, shadow));
+    if pre.hex {
+        push("hex", decode_hex_tokens(text, shadow));
+    }
     if text.contains('%') {
         push("url", percent_like_decode(text, b'%', 3));
     }
@@ -1104,7 +1319,7 @@ fn decode_tokens(text: &str) -> Vec<(&'static str, String)> {
     if text.contains('\\') || text.contains("U+") {
         push("esc", decode_escapes(text));
     }
-    if text.contains("0000") || text.contains("01") {
+    if pre.bin && (text.contains("0000") || text.contains("01")) {
         push("bin", decode_binary(text, shadow));
     }
     if text.contains(".-") || text.contains("-.") {

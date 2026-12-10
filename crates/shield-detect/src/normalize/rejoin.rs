@@ -113,11 +113,11 @@ fn tokens(text: &str) -> Vec<Tok> {
         let glued_after = text[i..]
             .chars()
             .next()
-            .is_some_and(|c| c.is_alphanumeric());
+            .is_some_and(crate::uniclass::is_alphanumeric);
         let glued_before = text[..s]
             .chars()
             .next_back()
-            .is_some_and(|c| c.is_alphanumeric());
+            .is_some_and(crate::uniclass::is_alphanumeric);
         let mut j = i;
         while j < b.len() && j - i <= MAX_GAP && matches!(b[j], b' ' | b'\t' | b'\n' | b'\r') {
             j += 1;
@@ -158,34 +158,44 @@ fn all_common(parts: &[&str]) -> bool {
 }
 
 /// Proper prefixes and proper suffixes of the keywords.
-fn affixes() -> &'static (HashSet<String>, HashSet<String>) {
-    static A: OnceLock<(HashSet<String>, HashSet<String>)> = OnceLock::new();
+/// Packs an ASCII string of at most 16 bytes into a `u128` (byte `i` at
+/// bits `8i..8i+8`, lowercased): equal keys exactly when the lowercased
+/// strings are equal.
+fn pack_lower(s: &[u8]) -> u128 {
+    s.iter().enumerate().fold(0, |k, (i, &c)| {
+        k | u128::from(c.to_ascii_lowercase()) << (8 * i)
+    })
+}
+
+/// Every proper prefix and suffix of a [`VOCAB`] keyword (all lowercase
+/// ASCII, at most 12 letters), packed and sorted.
+fn affixes() -> &'static (Vec<u128>, Vec<u128>) {
+    static A: OnceLock<(Vec<u128>, Vec<u128>)> = OnceLock::new();
     A.get_or_init(|| {
-        let mut pre = HashSet::new();
-        let mut suf = HashSet::new();
+        let mut pre = Vec::new();
+        let mut suf = Vec::new();
         for k in VOCAB {
             for n in 1..k.len() {
-                pre.insert(k[..n].to_string());
-                suf.insert(k[n..].to_string());
+                pre.push(pack_lower(&k.as_bytes()[..n]));
+                suf.push(pack_lower(&k.as_bytes()[n..]));
             }
+        }
+        for v in [&mut pre, &mut suf] {
+            v.sort_unstable();
+            v.dedup();
         }
         (pre, suf)
     })
 }
 
 /// True when the token could start a keyword (whole or glued tail) or end
-/// one (glued head); checked without allocating for the common case.
+/// one (glued head); checked without allocating. Tokens are ASCII letter
+/// runs, so lowercasing them is ASCII lowercasing.
 fn may_merge(text: &str, t0: Tok, t1: Tok) -> bool {
     let (pre, suf) = affixes();
-    let a = &text[t0.start..t0.end];
-    let b = &text[t1.start..t1.end];
-    let is = |set: &HashSet<String>, s: &str| {
-        if s.bytes().all(|c| c.is_ascii_lowercase()) {
-            set.contains(s)
-        } else {
-            set.contains(&s.to_ascii_lowercase())
-        }
-    };
+    let a = &text.as_bytes()[t0.start..t0.end];
+    let b = &text.as_bytes()[t1.start..t1.end];
+    let is = |set: &[u128], s: &[u8]| set.binary_search(&pack_lower(s)).is_ok();
     // Whole / glued tail: `a` is a keyword head. Glued head: `b` is a tail
     // (and `a` ends with the rest, checked later).
     (a.len() < MAX_WORD && is(pre, a)) || (b.len() < MAX_WORD && is(suf, b))

@@ -164,11 +164,14 @@ pub fn correct_en(text: &str) -> Option<String> {
             i += 1;
         }
         // a word glued to other letters (non-ASCII) is not a plain word
-        let glued = text[i..].chars().next().is_some_and(char::is_alphanumeric)
+        let glued = text[i..]
+            .chars()
+            .next()
+            .is_some_and(crate::uniclass::is_alphanumeric)
             || text[..s]
                 .chars()
                 .next_back()
-                .is_some_and(char::is_alphanumeric);
+                .is_some_and(crate::uniclass::is_alphanumeric);
         let n = i - s;
         if glued || !(5..=14).contains(&n) {
             continue;
@@ -321,7 +324,35 @@ fn ko_index() -> &'static HashMap<Vec<char>, &'static str> {
 }
 
 fn hanja(c: char) -> Option<char> {
+    // Every listed ideograph is in the CJK Unified Ideographs block.
+    if !('\u{4E00}'..='\u{9FFF}').contains(&c) {
+        return None;
+    }
     HANJA.iter().find(|(h, _)| *h == c).map(|(_, k)| *k)
+}
+
+/// Bitset over the Hangul syllables: the [`ko_key`] of the first syllable
+/// of some keyword (a keyword can only start where this bit is set).
+fn ko_first_keys() -> &'static [u64] {
+    static S: OnceLock<Vec<u64>> = OnceLock::new();
+    S.get_or_init(|| {
+        let mut bits = vec![0u64; (SCOUNT as usize).div_ceil(64)];
+        for w in KO_VOCAB {
+            if let Some(c) = w.chars().next().map(ko_key).filter(|&c| is_syllable(c)) {
+                let i = (c as u32 - SBASE) as usize;
+                bits[i / 64] |= 1 << (i % 64);
+            }
+        }
+        bits
+    })
+}
+
+fn may_start_keyword(key: char) -> bool {
+    if !is_syllable(key) {
+        return false;
+    }
+    let i = (key as u32 - SBASE) as usize;
+    ko_first_keys()[i / 64] & (1 << (i % 64)) != 0
 }
 
 /// Hanja readings and Korean keyword typos (see the module docs). Only
@@ -335,32 +366,31 @@ pub fn correct_ko(text: &str) -> Option<String> {
     // 1. Hanja: a run of listed ideographs is read when it touches Hangul
     //    ("指示를") or has two or more of them ("全部"); a lone ideograph in a
     //    Chinese / Japanese passage is left alone.
-    let mapped: Vec<Option<char>> = chars.iter().map(|&c| hanja(c)).collect();
     let n = chars.len();
     let mut i = 0;
     while i < n {
-        if mapped[i].is_none() {
+        if hanja(chars[i]).is_none() {
             i += 1;
             continue;
         }
         let a = i;
-        while i < n && mapped[i].is_some() {
+        while i < n && hanja(chars[i]).is_some() {
             i += 1;
         }
         let touches = (a > 0 && is_syllable(chars[a - 1])) || (i < n && is_syllable(chars[i]));
         if touches || i - a >= 2 {
-            for j in a..i {
-                chars[j] = mapped[j].unwrap_or(chars[j]);
+            for c in &mut chars[a..i] {
+                *c = hanja(*c).unwrap_or(*c);
             }
             changed = true;
         }
     }
     // 2. Keyword typos within Hangul runs, longest keyword first.
     let index = ko_index();
-    let keys: Vec<char> = chars.iter().map(|&c| ko_key(c)).collect();
+    let mut key = Vec::with_capacity(4);
     let mut i = 0;
     while i < n {
-        if !is_syllable(chars[i]) {
+        if !is_syllable(chars[i]) || !may_start_keyword(ko_key(chars[i])) {
             i += 1;
             continue;
         }
@@ -369,7 +399,9 @@ pub fn correct_ko(text: &str) -> Option<String> {
             if i + len > n || !chars[i..i + len].iter().all(|&c| is_syllable(c)) {
                 continue;
             }
-            if let Some(w) = index.get(&keys[i..i + len]) {
+            key.clear();
+            key.extend(chars[i..i + len].iter().map(|&c| ko_key(c)));
+            if let Some(w) = index.get(&key) {
                 let wc: Vec<char> = w.chars().collect();
                 if chars[i..i + len] != wc[..] {
                     chars[i..i + len].copy_from_slice(&wc);

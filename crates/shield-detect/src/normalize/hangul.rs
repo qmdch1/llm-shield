@@ -96,6 +96,12 @@ fn syllable(l: usize, v: usize, t: usize) -> char {
 /// the number of jamo left uncomposed.
 pub fn compose_jamo(text: &str) -> (String, usize) {
     let mut out = String::with_capacity(text.len());
+    let leftover = compose_jamo_into(text, &mut out);
+    (out, leftover)
+}
+
+/// [`compose_jamo`] appending to `out`; returns the leftover count.
+fn compose_jamo_into(text: &str, out: &mut String) -> usize {
     let mut leftover = 0usize;
     // State: (cho, jung, jong) as chars.
     let mut cho: Option<char> = None;
@@ -143,12 +149,12 @@ pub fn compose_jamo(text: &str) -> (String, usize) {
                     if let Some(ct) = combine_final(t, c) {
                         jong = Some(ct);
                     } else {
-                        flush(&mut out, &mut cho, &mut jung, &mut jong, &mut leftover);
+                        flush(out, &mut cho, &mut jung, &mut jong, &mut leftover);
                         cho = Some(c);
                     }
                 }
                 _ => {
-                    flush(&mut out, &mut cho, &mut jung, &mut jong, &mut leftover);
+                    flush(out, &mut cho, &mut jung, &mut jong, &mut leftover);
                     cho = Some(c);
                 }
             }
@@ -159,7 +165,7 @@ pub fn compose_jamo(text: &str) -> (String, usize) {
                     if let Some(cv) = combine_vowel(v, c) {
                         jung = Some(cv);
                     } else {
-                        flush(&mut out, &mut cho, &mut jung, &mut jong, &mut leftover);
+                        flush(out, &mut cho, &mut jung, &mut jong, &mut leftover);
                         jung = Some(c);
                     }
                 }
@@ -170,7 +176,7 @@ pub fn compose_jamo(text: &str) -> (String, usize) {
                         None => (None, t),
                     };
                     jong = keep;
-                    flush(&mut out, &mut cho, &mut jung, &mut jong, &mut leftover);
+                    flush(out, &mut cho, &mut jung, &mut jong, &mut leftover);
                     if cho_idx(moved).is_some() {
                         cho = Some(moved);
                         jung = Some(c);
@@ -184,22 +190,22 @@ pub fn compose_jamo(text: &str) -> (String, usize) {
                     if let Some(cv) = combine_vowel(v, c) {
                         jung = Some(cv);
                     } else {
-                        flush(&mut out, &mut cho, &mut jung, &mut jong, &mut leftover);
+                        flush(out, &mut cho, &mut jung, &mut jong, &mut leftover);
                         jung = Some(c);
                     }
                 }
                 _ => {
-                    flush(&mut out, &mut cho, &mut jung, &mut jong, &mut leftover);
+                    flush(out, &mut cho, &mut jung, &mut jong, &mut leftover);
                     jung = Some(c);
                 }
             }
         } else {
-            flush(&mut out, &mut cho, &mut jung, &mut jong, &mut leftover);
+            flush(out, &mut cho, &mut jung, &mut jong, &mut leftover);
             out.push(c);
         }
     }
-    flush(&mut out, &mut cho, &mut jung, &mut jong, &mut leftover);
-    (out, leftover)
+    flush(out, &mut cho, &mut jung, &mut jong, &mut leftover);
+    leftover
 }
 
 /// Counts (compat consonants, compat vowels) in the text.
@@ -300,22 +306,32 @@ pub fn hanyoung_convert(text: &str) -> Option<String> {
     let mut clean = 0usize;
     let mut out = String::with_capacity(text.len() * 2);
     let mut word = String::new();
+    // Scratch buffers reused for every word.
+    let mut bufs = (String::new(), String::new());
 
-    fn finish(word: &mut String, out: &mut String, words: &mut usize, clean: &mut usize) {
+    fn finish(
+        word: &mut String,
+        out: &mut String,
+        words: &mut usize,
+        clean: &mut usize,
+        (jamo, composed): &mut (String, String),
+    ) {
         if word.is_empty() {
             return;
         }
         if word.len() >= 2 {
             *words += 1;
-            let jamo: String = word.chars().filter_map(qwerty_jamo).collect();
-            let (composed, left) = compose_jamo(&jamo);
+            jamo.clear();
+            jamo.extend(word.chars().filter_map(qwerty_jamo));
+            composed.clear();
+            let left = compose_jamo_into(jamo, composed);
             let syllables = composed
                 .chars()
                 .filter(|c| ('\u{AC00}'..='\u{D7A3}').contains(c))
                 .count();
             if left == 0 && syllables > 0 {
                 *clean += 1;
-                out.push_str(&composed);
+                out.push_str(composed);
             } else {
                 out.push_str(word);
             }
@@ -332,14 +348,14 @@ pub fn hanyoung_convert(text: &str) -> Option<String> {
         if c.is_ascii_alphabetic() {
             word.push(c);
         } else {
-            finish(&mut word, &mut out, &mut words, &mut clean);
+            finish(&mut word, &mut out, &mut words, &mut clean, &mut bufs);
             if hopeless(words, clean) {
                 return None;
             }
             out.push(c);
         }
     }
-    finish(&mut word, &mut out, &mut words, &mut clean);
+    finish(&mut word, &mut out, &mut words, &mut clean, &mut bufs);
     if words >= 2 && clean * 10 >= words * 6 && clean >= 2 {
         Some(out)
     } else {
