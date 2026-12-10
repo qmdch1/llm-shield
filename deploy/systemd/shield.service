@@ -27,6 +27,8 @@ RestartSec=5s
 # Graceful drain of in-flight streams takes up to ~25-30 s.
 TimeoutStopSec=45s
 LimitNOFILE=65536
+# No core dumps: a core file would contain prompts and keys.
+LimitCORE=0
 
 # Hardening: the process only needs to write its data directory.
 NoNewPrivileges=yes

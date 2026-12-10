@@ -8,6 +8,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod admin_ops;
 mod doctor;
 mod fdlimit;
+mod hardening;
 mod health;
 mod init;
 mod logging;
@@ -582,6 +583,8 @@ fn check(path: &Path, config: &Config) -> anyhow::Result<()> {
 }
 
 fn serve(path: &Path, mut config: Config) -> anyhow::Result<()> {
+    // Before anything else handles a key or a request: no core dumps.
+    hardening::apply();
     // The media models are verified while they load (per kind, below).
     let pf = Preflight::run_with(&config, path, preflight::MediaCheck::Settings);
     for w in &pf.warnings {
