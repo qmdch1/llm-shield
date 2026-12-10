@@ -133,7 +133,7 @@ OpenAI 호환 API 를 제공하는 서버를 지원합니다(Ollama, vLLM, llama
 
 - 웹 관리 콘솔(UI)이 없습니다. 관리는 `shield` 명령과 관리 API 로 합니다.
 - 관리자 다중 인증(MFA)과 사내 계정 시스템(AD, LDAP, SSO) 연동이 없습니다. 관리자 인증은 개인별 토큰입니다([admin-security.md](admin-security.md)).
-- 이름·주소처럼 형식이 없는 개인정보는 찾지 못합니다. 요청·응답 DLP 는 정해진 형식의 값(주민등록번호, 카드번호 등)과 지정 키워드를 대상으로 합니다([data-protection.md 9장](data-protection.md#9-한계)).
+- 형식이 없는 개인정보는 일부만 찾습니다. 요청·응답 DLP 는 정해진 형식의 값(주민등록번호, 카드번호 등), 한국 주소, 라벨이 붙은 성명(`성명: 홍길동`), 지정 키워드를 대상으로 하며, 라벨 없이 문장 속에 쓰인 이름은 찾지 못합니다([data-protection.md 9장](data-protection.md#9-한계)).
 - 내장 클러스터링과 인스턴스 간 상태 공유가 없습니다. 차단 목록, 속도 제한 카운터, 위험 점수, 이력 DB 는 인스턴스마다 따로 유지합니다. 구성 방안은 [deployment-ha.md](deployment-ha.md) 를 참조하십시오.
 - CC 인증, GS 인증, KCMVP 검증을 보유하고 있지 않습니다. `shield doctor --compliance` 는 자체 점검 보조 도구이며 인증이나 법률 자문이 아닙니다.
 - `history.driver: postgres` 는 아직 구현되지 않았습니다. SQLite 를 사용하십시오.
