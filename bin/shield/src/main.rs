@@ -6,6 +6,7 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod admin_ops;
+mod compliance;
 mod doctor;
 mod fdlimit;
 mod hardening;
