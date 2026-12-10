@@ -2079,6 +2079,21 @@ impl Native {
     /// text; the echoed request fields keep the client's text. Under
     /// `client_system_role: replace` the `instructions` are Shield's and
     /// left alone. Returns the number of tokens rewritten.
+    /// The native body for the request-side DLP rewrite
+    /// (`crate::prompt_dlp`; it is always re-serialized) and the top-level
+    /// fields Shield wrote itself (never rewritten).
+    pub(crate) fn dlp_target(
+        &mut self,
+        system_replaced: bool,
+    ) -> (&mut Map<String, Value>, &'static [&'static str]) {
+        let trusted: &'static [&'static str] = if system_replaced {
+            &["instructions"]
+        } else {
+            &[]
+        };
+        (&mut self.body, trusted)
+    }
+
     pub(crate) fn neutralize(&mut self, system_replaced: bool) -> usize {
         let trusted: &[&str] = if system_replaced {
             &["instructions"]

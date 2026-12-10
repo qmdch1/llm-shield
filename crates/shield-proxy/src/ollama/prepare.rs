@@ -221,6 +221,28 @@ impl NativeRequest {
     /// neutralized too: clients that send pre-templated prompts need
     /// `special_token.action: alert`. Returns the number of tokens
     /// rewritten.
+    /// The native body for the request-side DLP rewrite
+    /// (`crate::prompt_dlp`): the body, the leading messages and the
+    /// top-level fields Shield wrote itself (never rewritten). Call
+    /// [`NativeRequest::mark_modified`] when it changed.
+    pub(crate) fn dlp_target(
+        &mut self,
+        system_replaced: bool,
+    ) -> (&mut Map<String, Value>, usize, &'static [&'static str]) {
+        let (messages, fields): (usize, &'static [&'static str]) =
+            match (self.route, system_replaced) {
+                (Route::Chat, true) => (1, &[]),
+                (Route::Generate, true) => (0, &["system"]),
+                _ => (0, &[]),
+            };
+        (&mut self.body, messages, fields)
+    }
+
+    /// The body was rewritten: forward it re-serialized.
+    pub(crate) fn mark_modified(&mut self) {
+        self.modified = true;
+    }
+
     pub(crate) fn neutralize(&mut self, system_replaced: bool) -> usize {
         let (messages, fields): (usize, &[&str]) = match (self.route, system_replaced) {
             (Route::Chat, true) => (1, &[]),

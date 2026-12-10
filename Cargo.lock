@@ -3126,6 +3126,7 @@ dependencies = [
  "shield-config",
  "shield-core",
  "shield-detect",
+ "shield-dlp",
  "shield-history",
  "shield-media",
  "subtle",

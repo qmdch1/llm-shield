@@ -24,6 +24,7 @@ mod ollama_api;
 mod ollama_support;
 mod ops_request;
 mod origin_guard;
+mod prompt_dlp;
 mod proxy;
 mod quota_persist;
 mod quota_stream;
