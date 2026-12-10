@@ -91,6 +91,27 @@ pub struct AdminJwtConfig {
     pub jwks_max_age_s: u64,
 }
 
+impl AdminJwtConfig {
+    /// The settings of the JWT verifier (signature, `iss`, `aud`, `exp`,
+    /// `nbf`; the same verifier as `auth.jwt`) for these tokens: its user
+    /// claim is `id_claim` (a top-level string claim, at most 256 bytes).
+    /// `key` (an `auth.keys` id) means nothing here and is empty.
+    pub fn verifier_config(&self) -> crate::JwtConfig {
+        crate::JwtConfig {
+            issuer: self.issuer.clone(),
+            audience: self.audience.clone(),
+            jwks_url: self.jwks_url.clone(),
+            public_keys: self.public_keys.clone(),
+            algorithms: self.algorithms.clone(),
+            user_claim: self.id_claim.clone(),
+            key: String::new(),
+            leeway_s: self.leeway_s,
+            jwks_refresh_s: self.jwks_refresh_s,
+            jwks_max_age_s: self.jwks_max_age_s,
+        }
+    }
+}
+
 /// Claim values per admin role (`admin.jwt.roles`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -162,7 +183,31 @@ pub(crate) fn validate(
         (Some(_), false) | (None, true) => {
             errors.push("admin.jwt needs exactly one of jwks_url and public_keys".into())
         }
+        (Some(u), true) if !(u.starts_with("https://") || loopback_http(u)) => errors.push(
+            format!("admin.jwt.jwks_url must be https:// (http only on loopback): {u:?}"),
+        ),
         _ => {}
+    }
+    if j.leeway_s > 600 {
+        errors.push("admin.jwt.leeway_s must be <= 600".into());
+    }
+    if j.jwks_refresh_s < 30 {
+        errors.push("admin.jwt.jwks_refresh_s must be >= 30".into());
+    }
+    if j.jwks_max_age_s < j.jwks_refresh_s {
+        errors.push("admin.jwt.jwks_max_age_s must be >= jwks_refresh_s".into());
+    }
+    let r = &j.roles;
+    if r.admin
+        .iter()
+        .chain(&r.operator)
+        .chain(&r.auditor)
+        .any(|v| v.trim().is_empty())
+    {
+        errors.push("admin.jwt.roles: claim values must not be empty".into());
+    }
+    if j.require_amr.iter().any(|v| v.trim().is_empty()) {
+        errors.push("admin.jwt.require_amr: values must not be empty".into());
     }
     if j.algorithms.is_empty() {
         errors.push("admin.jwt.algorithms must not be empty".into());
@@ -177,6 +222,26 @@ pub(crate) fn validate(
                 .into(),
         );
     }
+}
+
+/// `http://` with a loopback host (`localhost`, `*.localhost`, a loopback
+/// IP literal).
+fn loopback_http(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => authority.split(':').next().unwrap_or_default(),
+    }
+    .to_ascii_lowercase();
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 #[cfg(test)]
@@ -235,9 +300,64 @@ mod tests {
                 "admin: { jwt: { issuer: i, audience: [], jwks_url: 'https://x/jwks', roles: { admin: [x] } } }\n",
                 "admin.jwt.audience",
             ),
+            (
+                "admin: { jwt: { issuer: i, audience: [a], jwks_url: 'http://sso.corp/jwks', roles: { admin: [x] } } }\n",
+                "admin.jwt.jwks_url must be https://",
+            ),
+            (
+                "admin: { jwt: { issuer: i, audience: [a], jwks_url: 'https://x/jwks', roles: { admin: [x] }, leeway_s: 601 } }\n",
+                "leeway_s",
+            ),
+            (
+                "admin: { jwt: { issuer: i, audience: [a], jwks_url: 'https://x/jwks', roles: { admin: [x] }, jwks_refresh_s: 10 } }\n",
+                "jwks_refresh_s must be >= 30",
+            ),
+            (
+                "admin: { jwt: { issuer: i, audience: [a], jwks_url: 'https://x/jwks', roles: { admin: [x] }, jwks_refresh_s: 600, jwks_max_age_s: 300 } }\n",
+                "jwks_max_age_s",
+            ),
+            (
+                "admin: { jwt: { issuer: i, audience: [a], jwks_url: 'https://x/jwks', roles: { admin: [x, ''] } } }\n",
+                "claim values must not be empty",
+            ),
+            (
+                "admin: { jwt: { issuer: i, audience: [a], jwks_url: 'https://x/jwks', roles: { admin: [x] }, require_amr: [' '] } }\n",
+                "require_amr",
+            ),
         ] {
             let err = load(bad).unwrap_err().to_string();
             assert!(err.contains(want), "{bad}: {err}");
         }
+        // http on loopback is accepted.
+        for url in [
+            "http://127.0.0.1:8080/jwks",
+            "http://localhost/jwks",
+            "http://[::1]:9000/jwks",
+        ] {
+            let c = load(&format!(
+                "admin: {{ jwt: {{ issuer: i, audience: [a], jwks_url: '{url}', roles: {{ admin: [x] }} }} }}\n"
+            ));
+            assert!(c.is_ok(), "{url}: {:?}", c.err());
+        }
+    }
+
+    #[test]
+    fn verifier_config_uses_the_id_claim_as_user_claim() {
+        let c = load(
+            "admin:\n  jwt:\n    issuer: https://sso\n    audience: [shield]\n    \
+             public_keys: [/etc/shield/sso.pem]\n    id_claim: email\n    \
+             roles: { auditor: [audit] }\n    leeway_s: 30\n",
+        )
+        .unwrap();
+        let v = c.admin.jwt.unwrap().verifier_config();
+        assert_eq!(v.issuer, "https://sso");
+        assert_eq!(v.audience, ["shield"]);
+        assert_eq!(v.user_claim, "email");
+        assert_eq!(v.public_keys.len(), 1);
+        assert!(v.jwks_url.is_none());
+        assert_eq!(v.leeway_s, 30);
+        assert_eq!(v.jwks_refresh_s, 300);
+        assert_eq!(v.jwks_max_age_s, 86400);
+        assert_eq!(v.algorithms.len(), 3);
     }
 }
