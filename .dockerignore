@@ -5,6 +5,7 @@ target
 docs
 *.md
 !README.md
+!THIRD-PARTY-LICENSES.md
 shield-data
 shield.yaml
 secrets

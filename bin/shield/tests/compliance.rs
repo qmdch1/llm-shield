@@ -150,6 +150,7 @@ fn enterprise_open_items(cfg: &str) -> Vec<(&'static str, &'static str)> {
         ("LOG-04", "WARN"),
         ("LOG-05", "WARN"),
         ("LOG-06", "MANUAL"),
+        ("LOG-07", "WARN"),
         // The model server is not running here.
         ("NET-01", "MANUAL"),
         ("NET-02", "WARN"),
@@ -281,7 +282,7 @@ fn enterprise_profile_end_to_end() {
     );
 
     let (code, statuses) = compliance(&t.cfg(), &[]);
-    assert_eq!(statuses.len(), 28);
+    assert_eq!(statuses.len(), 29);
     assert_eq!(open_items(&statuses), enterprise_open_items(&t.cfg()));
     assert_eq!(code, 0, "no FAIL");
 
@@ -333,9 +334,11 @@ fn the_commented_siem_example_is_valid() {
     let cfg = Config::load(t.path("shield.yaml")).unwrap();
     assert_eq!(cfg.siem.targets.len(), 1);
     assert!(cfg.siem.admin_audit);
+    assert!(cfg.siem.access_log);
     let (_, statuses) = compliance(&t.cfg(), &[]);
     assert_eq!(statuses["LOG-04"], "PASS");
     assert_eq!(statuses["LOG-05"], "PASS");
+    assert_eq!(statuses["LOG-07"], "PASS");
 }
 
 #[test]

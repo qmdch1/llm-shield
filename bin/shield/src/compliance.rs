@@ -18,7 +18,7 @@ use serde_json::json;
 use shield_config::{
     AdminRole, AdminTokenConfig, ClientAuthMode, Config, DlpAction, EgressDefault, FailurePolicy,
     HistoryDriver, InboundAction, MessageLanguage, Mode, PromptDlpRole, TlsConfig,
-    SIEM_ADMIN_AUDIT_TYPE,
+    SIEM_ACCESS_LOG_TYPE, SIEM_ADMIN_AUDIT_TYPE,
 };
 use shield_core::datetime::{self, UtcDateTime};
 
@@ -466,6 +466,16 @@ const CHECKS: &[Def] = &[
         title: ("Clock synchronisation", "시각 동기화"),
         references: &[ISMS_2_9_6],
         run: log_06,
+    },
+    Def {
+        id: "LOG-07",
+        area: Area::Logging,
+        title: (
+            "Access records leave the machine",
+            "요청(접속) 기록 외부 전송",
+        ),
+        references: &[SM_ACCESS_LOGS, ISMS_2_9_4, ISMS_2_9_5],
+        run: log_07,
     },
     Def {
         id: "DATA-01",
@@ -1260,19 +1270,45 @@ fn log_04(cfg: &Config, _: &Facts, l: Lang) -> Outcome {
     Outcome::warn(detail, siem_fix(l))
 }
 
-fn log_05(cfg: &Config, _: &Facts, l: Lang) -> Outcome {
-    let reaches = cfg.siem.targets.iter().any(|t| {
-        t.types.is_empty()
-            || t.types
-                .iter()
-                .any(|p| glob_matches(p, SIEM_ADMIN_AUDIT_TYPE))
+/// Some syslog target takes messages of `kind` at severity `info` (the
+/// severity of an allowed admin request and of an allowed API request):
+/// its `types` include the kind and its `min_severity` does not cut them.
+fn siem_takes_info(cfg: &Config, kind: &str) -> (bool, bool) {
+    let by_type: Vec<&shield_config::SiemTarget> = cfg
+        .siem
+        .targets
+        .iter()
+        .filter(|t| t.types.is_empty() || t.types.iter().any(|p| glob_matches(p, kind)))
+        .collect();
+    let all = by_type.iter().any(|t| {
+        t.min_severity
+            .is_none_or(|s| s == shield_core::Severity::Info)
     });
-    if cfg.siem.enabled() && cfg.siem.admin_audit && reaches {
+    (!by_type.is_empty(), all)
+}
+
+fn log_05(cfg: &Config, _: &Facts, l: Lang) -> Outcome {
+    let (reaches, complete) = siem_takes_info(cfg, SIEM_ADMIN_AUDIT_TYPE);
+    if cfg.siem.enabled() && cfg.siem.admin_audit && reaches && complete {
         return Outcome::pass(tr!(
             l,
             "The admin audit trail is sent to siem.targets (siem.admin_audit).",
             "관리자 접속기록이 siem.targets 로 전송됩니다(siem.admin_audit)."
         ));
+    }
+    if cfg.siem.enabled() && cfg.siem.admin_audit && reaches {
+        return Outcome::warn(
+            tr!(
+                l,
+                "Every siem target that takes admin.audit has a min_severity above info: only refused admin requests are sent, the allowed ones (what administrators did) are not.",
+                "admin.audit 유형을 받는 모든 siem 대상의 min_severity 가 info 보다 높습니다. 거부된 관리자 요청만 전송되고, 허용된 요청(관리자가 수행한 작업)은 전송되지 않습니다."
+            ),
+            tr!(
+                l,
+                "Add a target without min_severity for the audit trail: siem: {{ targets: [..., {{ address: \"siem.corp.local:6514\", transport: tls, types: [\"admin.audit\"] }}] }}.",
+                "관리자 접속기록용으로 min_severity 가 없는 대상을 추가하십시오: siem: {{ targets: [..., {{ address: \"siem.corp.local:6514\", transport: tls, types: [\"admin.audit\"] }}] }}."
+            ),
+        );
     }
     let detail = if !cfg.siem.enabled() {
         tr!(
@@ -1307,6 +1343,50 @@ fn log_06(_: &Config, _: &Facts, l: Lang) -> Outcome {
             l,
             "On the host, confirm NTP / chrony is synchronised to the organisation's time server (timedatectl, chronyc tracking).",
             "서버에서 NTP / chrony 가 조직의 표준 시각 서버와 동기화되는지 확인하십시오(timedatectl, chronyc tracking)."
+        ),
+    )
+}
+
+fn log_07(cfg: &Config, _: &Facts, l: Lang) -> Outcome {
+    let (reaches, complete) = siem_takes_info(cfg, SIEM_ACCESS_LOG_TYPE);
+    if cfg.siem.enabled() && cfg.siem.access_log && reaches && complete {
+        return Outcome::pass(tr!(
+            l,
+            "Access records (one per API request) are sent to siem.targets (siem.access_log).",
+            "요청(접속) 기록이 요청마다 siem.targets 로 전송됩니다(siem.access_log)."
+        ));
+    }
+    let detail = if !cfg.siem.enabled() {
+        tr!(
+            l,
+            "No siem.targets: the only copy of the access records (request_log) is on this machine.",
+            "siem.targets 가 없어 요청(접속) 기록(request_log) 사본이 이 서버에만 있습니다."
+        )
+    } else if !cfg.siem.access_log {
+        tr!(
+            l,
+            "siem.access_log is false: access records stay in the local history database only.",
+            "siem.access_log 가 false 이어서 요청(접속) 기록이 이 서버의 이력 DB 에만 남습니다."
+        )
+    } else if !reaches {
+        tr!(
+            l,
+            "No siem target's types pattern includes request.log.",
+            "request.log 유형을 포함하는 siem 대상(types)이 없습니다."
+        )
+    } else {
+        tr!(
+            l,
+            "Every siem target that takes request.log has a min_severity above info: allowed requests are not sent.",
+            "request.log 유형을 받는 모든 siem 대상의 min_severity 가 info 보다 높아 허용된 요청의 기록이 전송되지 않습니다."
+        )
+    };
+    Outcome::warn(
+        detail,
+        tr!(
+            l,
+            "Set siem: {{ targets: [{{ address: \"siem.corp.local:6514\", transport: tls }}], access_log: true }} (one message per request; never the prompt).",
+            "siem: {{ targets: [{{ address: \"siem.corp.local:6514\", transport: tls }}], access_log: true }} 를 설정하십시오(요청당 1건, 프롬프트 내용은 포함되지 않음)."
         ),
     )
 }
@@ -2405,6 +2485,32 @@ mod tests {
             expect("LOG-05", &c, &f, status);
         }
         expect("LOG-06", &cfg(""), &f, Status::Manual);
+
+        // A severity floor on every audit target cuts the allowed requests.
+        let floor = cfg("siem: { targets: [ { address: 'siem:514', min_severity: medium } ] }\n");
+        expect("LOG-05", &floor, &f, Status::Warn);
+        let two = cfg(
+            "siem: { targets: [ { address: 'a:514', min_severity: high }, \
+             { address: 'b:514', types: ['admin.audit'] } ] }\n",
+        );
+        expect("LOG-05", &two, &f, Status::Pass);
+
+        // Access records: off by default, on with siem.access_log.
+        expect("LOG-07", &cfg(""), &f, Status::Warn);
+        expect("LOG-07", &cfg(siem), &f, Status::Warn);
+        let on = "siem: { access_log: true, targets: [ { address: 'siem:514' } ] }\n";
+        expect("LOG-07", &cfg(on), &f, Status::Pass);
+        for (target, status) in [
+            ("types: ['inbound.*']", Status::Warn),
+            ("types: ['request.*']", Status::Pass),
+            ("min_severity: low", Status::Warn),
+            ("min_severity: info", Status::Pass),
+        ] {
+            let c = cfg(&format!(
+                "siem: {{ access_log: true, targets: [ {{ address: 'siem:514', {target} }} ] }}\n"
+            ));
+            expect("LOG-07", &c, &f, status);
+        }
     }
 
     #[test]
@@ -2607,8 +2713,8 @@ mod tests {
         let want = [
             "TLS-01", "TLS-02", "AUTH-01", "AUTH-02", "AUTH-03", "ADM-01", "ADM-02", "ADM-03",
             "ADM-04", "ADM-05", "LOG-01", "LOG-02", "LOG-03", "LOG-04", "LOG-05", "LOG-06",
-            "DATA-01", "DATA-02", "DATA-03", "DATA-04", "POL-01", "POL-02", "POL-03", "NET-01",
-            "NET-02", "SYS-01", "SYS-02", "SYS-03",
+            "LOG-07", "DATA-01", "DATA-02", "DATA-03", "DATA-04", "POL-01", "POL-02", "POL-03",
+            "NET-01", "NET-02", "SYS-01", "SYS-02", "SYS-03",
         ];
         assert_eq!(en.iter().map(|f| f.id).collect::<Vec<_>>(), want);
         let hangul = |s: &str| s.chars().any(|c| ('가'..='힣').contains(&c));
@@ -2702,7 +2808,7 @@ mod tests {
         assert_eq!(v["generated_at"], "2026-12-10T01:02:03Z");
         assert_eq!(v["lang"], "ko");
         let checks = v["checks"].as_array().unwrap();
-        assert_eq!(checks.len(), 28);
+        assert_eq!(checks.len(), 29);
         for c in checks {
             let keys: Vec<&str> = c.as_object().unwrap().keys().map(String::as_str).collect();
             assert_eq!(
@@ -2723,7 +2829,7 @@ mod tests {
             .iter()
             .map(|k| s[k].as_u64().unwrap())
             .sum();
-        assert_eq!(total, 28);
+        assert_eq!(total, 29);
         // LOG-02 and TLS-01 fail on this configuration.
         assert_eq!(s["fail"], 2);
         assert_eq!(r.exit_code(), 1);

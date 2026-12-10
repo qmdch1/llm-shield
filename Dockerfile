@@ -51,7 +51,7 @@ RUN apt-get update \
     && install -d -o shield -g shield -m 0700 /etc/shield /var/lib/shield
 COPY --from=builder /out/shield /usr/local/bin/shield
 # License and third-party notices (Adobe CMap data in the binary, the model files below).
-COPY LICENSE NOTICE /usr/share/doc/shield/
+COPY LICENSE NOTICE THIRD-PARTY-LICENSES.md /usr/share/doc/shield/
 # Read-only, root-owned models outside the data volume (updated with the image); the proxy
 # finds them through SHIELD_MODELS_DIR unless inbound.media.inspect.models_dir says otherwise.
 COPY --from=builder /out/models/ /usr/share/shield/models/
