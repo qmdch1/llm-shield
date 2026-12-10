@@ -1,0 +1,136 @@
+# LLM Shield offline bundle
+
+For servers without internet access: RHEL / Rocky Linux 8 and 9, Ubuntu LTS.
+
+## Contents
+
+| Path | What it is |
+|---|---|
+| `shield` | the binary (x86_64: static build, runs on any distribution) |
+| `models/` | media inspection models (about 1 GB) |
+| `packages/` | optional rpm / deb |
+| `systemd/shield.service` | the service unit |
+| `config/shield.example.yaml` | configuration reference |
+| `docs/` | documentation |
+| `LICENSE`, `NOTICE`, `THIRD-PARTY-LICENSES.md` | licences and notices |
+| `install-offline.sh` | installer (POSIX sh, no network access) |
+| `SHA256SUMS` (`SHA256SUMS.asc`) | checksum of every file, and its GPG signature if signed |
+
+## Build (on a connected machine)
+
+```sh
+shield models fetch --dir ./models           # once; about 1 GB
+sh scripts/build-packages.sh --binary ./shield-linux --version X.Y.Z --arch amd64 --out dist/packages
+sh scripts/make-offline-bundle.sh --binary ./shield-linux --models ./models \
+    --version X.Y.Z --target x86_64-unknown-linux-musl --out dist \
+    --packages dist/packages --sign YOUR_KEY_ID
+```
+
+`./shield-linux` is the binary of the release archive
+`shield-x86_64-unknown-linux-musl.tar.gz` (verify it first:
+`gh attestation verify <archive> --repo qmdch1/llm-shield`). `--packages` and
+`--sign` are optional; packages need [nfpm](https://nfpm.goreleaser.com).
+The result is `dist/shield-offline-X.Y.Z-<target>.tar.gz` and its `.sha256`.
+Keep about 3 GB free. The build host should be able to run the binary:
+otherwise the script says that the models were not verified there.
+
+## Carry it across and verify
+
+Carry the `.tar.gz` on your approved medium. Send the `.sha256` value (and, for
+a signed bundle, the public key and its fingerprint) by a **separate** channel:
+a checksum that travels with the files only detects damage. On the server:
+
+```sh
+sha256sum -c shield-offline-X.Y.Z-<target>.tar.gz.sha256
+tar -xzf shield-offline-X.Y.Z-<target>.tar.gz     # not under /tmp if it is mounted noexec
+cd shield-offline-X.Y.Z-<target>
+gpg --import /path/to/supplier-key.asc            # signed bundles only
+```
+
+## Install
+
+As root, with one of the two methods (not both).
+
+**Installer** (binary in `/usr/local/bin`):
+
+```sh
+sh install-offline.sh --dry-run
+sh install-offline.sh                             # add --require-signature for a signed bundle
+```
+
+**Package** (binary in `/usr/bin`):
+
+```sh
+rpm -Uvh packages/llm-shield-*.x86_64.rpm         # RHEL / Rocky
+dpkg -i packages/llm-shield_*_amd64.deb           # Ubuntu
+shield models fetch --from models --dir /var/lib/shield/models   # copies and verifies; no network
+```
+
+Neither method creates a configuration or secrets, or enables or starts the
+service. Then, as root (`/usr/local/bin/shield` after the installer; RHEL's
+`sudo` does not search `/usr/local/bin`):
+
+```sh
+shield init --upstream http://127.0.0.1:11434     # your LLM server; no --systemd
+chown -R shield:shield /etc/shield /var/lib/shield
+shield models verify --dir /var/lib/shield/models
+systemctl enable --now shield
+SHIELD_API_KEY=$(cat /etc/shield/secrets/client-api-key) shield doctor --self-test
+```
+
+Open the client port (8443) in the firewall and close the LLM server's own port
+(see "Bypass Prevention" in `docs/INSTALL.md`). The older systemd of RHEL 8
+may log that it ignores some hardening settings of the unit (for example
+`ProtectClock`, `ProtectProc`).
+
+## Upgrade
+
+Unpack the new bundle, verify it as above, then:
+
+```sh
+tar -czf /root/shield-backup-$(date +%F).tar.gz -C / etc/shield var/lib/shield   # contains secrets
+sh install-offline.sh                             # or: rpm -Uvh / dpkg -i the new package
+shield --check                                    # read every "error:" line
+systemctl restart shield                          # in your maintenance window
+SHIELD_API_KEY=$(cat /etc/shield/secrets/client-api-key) shield doctor --self-test
+```
+
+With a package, also run
+`shield models fetch --from models --dir /var/lib/shield/models` and
+`chown -R shield:shield /var/lib/shield` before the restart.
+
+The installer replaces only the binary, the unit and changed model files. It
+saves a unit it replaces as `shield.service.bak` and lists the settings that
+the new one lacks; keep local changes in `/etc/systemd/system/shield.service.d/`.
+Nothing restarts by itself.
+
+For a consistent backup of the history database, stop the service first.
+
+## Roll back
+
+Run the previous bundle's `install-offline.sh` (or
+`rpm -Uvh --oldpackage` / `dpkg -i` with the previous package), then
+`shield --check` and `systemctl restart shield`. Read the release notes first:
+a newer version may have migrated the history database or state files in
+`/var/lib/shield` to a format the old one cannot use. In that case stop the
+service and restore the backup made before the upgrade (events recorded since
+then are lost; keep a copy of the newer directory if they are needed).
+
+## Uninstall, keeping the audit history
+
+Point clients back to the LLM server first, and revert firewall changes.
+
+Package: `rpm -e llm-shield` or `apt-get remove llm-shield`.
+
+Installer:
+
+```sh
+systemctl disable --now shield
+rm -f /etc/systemd/system/shield.service /etc/systemd/system/shield.service.bak
+rm -f /usr/local/bin/shield
+systemctl daemon-reload
+```
+
+Both keep `/etc/shield` (configuration, keys), `/var/lib/shield` (audit history,
+models) and the `shield` user. Archive them before deleting them; deleting the
+history cannot be undone.

@@ -1,0 +1,206 @@
+#!/bin/sh
+# Assembles the offline (air-gapped) installation bundle of LLM Shield.
+#
+#   sh scripts/make-offline-bundle.sh --binary PATH --models DIR --version X.Y.Z \
+#       --target TRIPLE --out DIR [--packages DIR] [--sign KEYID]
+#
+# Writes DIR/shield-offline-<version>-<target>/, the same as a .tar.gz and its
+# .sha256. No network access. See deploy/offline/README.md.
+#
+#   --binary    the Linux `shield` binary (x86_64: use the static musl build)
+#   --models    a models directory made by `shield models fetch --dir DIR`
+#   --packages  also include the *.rpm / *.deb of this directory
+#   --sign      add SHA256SUMS.asc, a detached GPG signature of SHA256SUMS
+#
+# SOURCE_DATE_EPOCH sets the file times (default: the time of the last commit).
+# SHIELD_BUNDLE_ALLOW_ANY_BINARY=1 skips the Linux binary check (tests only).
+set -eu
+
+usage() {
+    cat <<USAGE
+Usage: make-offline-bundle.sh --binary PATH --models DIR --version X.Y.Z --target TRIPLE --out DIR
+                              [--packages DIR] [--sign KEYID]
+USAGE
+}
+
+log() { printf '%s\n' "make-offline-bundle.sh: $*" >&2; }
+die() { log "error: $*"; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+BINARY=""
+MODELS=""
+VERSION=""
+TARGET=""
+OUT=""
+PACKAGES=""
+SIGN=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --binary | --models | --version | --target | --out | --packages | --sign)
+            [ $# -ge 2 ] || die "$1 needs a value"
+            case "$1" in
+                --binary) BINARY=$2 ;;
+                --models) MODELS=$2 ;;
+                --version) VERSION=$2 ;;
+                --target) TARGET=$2 ;;
+                --out) OUT=$2 ;;
+                --packages) PACKAGES=$2 ;;
+                --sign) SIGN=$2 ;;
+            esac
+            shift 2 ;;
+        -h | --help) usage; exit 0 ;;
+        *) usage >&2; die "unknown argument: $1" ;;
+    esac
+done
+
+[ -n "$BINARY" ] && [ -n "$MODELS" ] && [ -n "$VERSION" ] && [ -n "$TARGET" ] && [ -n "$OUT" ] ||
+    { usage >&2; die "missing argument"; }
+[ -f "$BINARY" ] || die "no such binary: $BINARY"
+[ -d "$MODELS" ] || die "no such models directory: $MODELS"
+[ -z "$PACKAGES" ] || [ -d "$PACKAGES" ] || die "no such packages directory: $PACKAGES"
+case "$VERSION" in
+    *[!A-Za-z0-9.+-]*) die "--version contains unexpected characters: $VERSION" ;;
+esac
+case "$TARGET" in
+    *[!A-Za-z0-9_-]*) die "--target contains unexpected characters: $TARGET" ;;
+    x86_64-*linux*) want_machine=3e00 ;;
+    aarch64-*linux*) want_machine=b700 ;;
+    *) die "--target must be an x86_64 or aarch64 Linux target: $TARGET" ;;
+esac
+if [ "${SHIELD_BUNDLE_ALLOW_ANY_BINARY:-0}" != 1 ]; then
+    magic=$(od -An -tx1 -N4 "$BINARY" | tr -d ' \n')
+    machine=$(od -An -tx1 -j18 -N2 "$BINARY" | tr -d ' \n')
+    [ "$magic" = 7f454c46 ] && [ "$machine" = "$want_machine" ] || die "$BINARY is not a Linux binary for $TARGET"
+fi
+if [ -n "$SIGN" ]; then
+    have gpg || die "--sign needs gpg, which is not installed"
+fi
+
+sha256_file() {
+    if have sha256sum; then
+        sha256sum "$1"
+    elif have shasum; then
+        shasum -a 256 "$1"
+    else
+        die "sha256sum or shasum is required"
+    fi
+}
+
+SRC=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+for f in LICENSE NOTICE THIRD-PARTY-LICENSES.md config/shield.example.yaml \
+    deploy/systemd/shield.service deploy/offline/install-offline.sh deploy/offline/README.md; do
+    [ -f "$SRC/$f" ] || die "missing file in the source tree: $f"
+done
+
+NAME="shield-offline-$VERSION-$TARGET"
+umask 022
+mkdir -p "$OUT"
+OUT=$(CDPATH='' cd -- "$OUT" && pwd)
+B="$OUT/$NAME"
+[ ! -e "$B" ] && [ ! -e "$B.tar.gz" ] || die "$B or $B.tar.gz exists already; remove it or choose another --out"
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/shield-bundle.XXXXXX")
+done_ok=0
+cleanup() {
+    rm -rf "$WORK"
+    # Never leave a half-made bundle that looks complete.
+    [ "$done_ok" = 1 ] || rm -rf "$B" "$B.tar.gz" "$B.tar.gz.sha256"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
+
+mkdir "$B" "$B/models" "$B/systemd" "$B/config" "$B/docs"
+cp "$BINARY" "$B/shield"
+chmod 755 "$B/shield"
+cp "$SRC/deploy/offline/install-offline.sh" "$B/"
+cp "$SRC/deploy/offline/README.md" "$SRC/LICENSE" "$SRC/NOTICE" "$SRC/THIRD-PARTY-LICENSES.md" "$B/"
+cp "$SRC/deploy/systemd/shield.service" "$B/systemd/"
+cp "$SRC/config/shield.example.yaml" "$B/config/"
+cp "$SRC"/docs/*.md "$B/docs/"
+
+# plain_name NAME: only names that are safe in SHA256SUMS and in the installer.
+plain_name() {
+    case "$1" in
+        *[!A-Za-z0-9._+~-]*) die "unexpected characters in the file name: $1" ;;
+    esac
+}
+
+count=0
+for f in "$MODELS"/*; do
+    [ ! -d "$f" ] || die "$MODELS has a subdirectory ($f). Pass a directory in the installed layout: shield models fetch --from $MODELS --dir NEW_DIR"
+    [ -f "$f" ] || continue
+    plain_name "$(basename "$f")"
+    cp "$f" "$B/models/"
+    count=$((count + 1))
+done
+[ "$count" -gt 0 ] || die "no model files in $MODELS"
+log "copied $count model files"
+
+if [ -n "$PACKAGES" ]; then
+    mkdir "$B/packages"
+    count=0
+    for f in "$PACKAGES"/*.rpm "$PACKAGES"/*.deb; do
+        [ -f "$f" ] || continue
+        plain_name "$(basename "$f")"
+        cp "$f" "$B/packages/"
+        count=$((count + 1))
+    done
+    [ "$count" -gt 0 ] || die "no *.rpm or *.deb in $PACKAGES"
+    log "copied $count packages"
+fi
+
+# Verify the copied models with the bundled binary, when it runs here.
+if "$B/shield" --version >/dev/null 2>&1; then
+    log "verifying the models with $("$B/shield" --version)"
+    (
+        unset SHIELD_CONFIG
+        cd "$WORK"
+        "$B/shield" models verify --dir "$B/models"
+    ) >&2 || die "the models in $MODELS did not verify"
+else
+    log "NOTE: the binary cannot run on this host, so the models were NOT verified here."
+    log "      Run 'shield models verify --dir DIR' on a host that can run it."
+fi
+
+# Fixed modes and times, so that the same inputs give the same archive.
+if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
+    SOURCE_DATE_EPOCH=$(git -C "$SRC" log -1 --format=%ct 2>/dev/null || date +%s)
+fi
+stamp=$(date -u -d "@$SOURCE_DATE_EPOCH" +%Y%m%d%H%M.%S 2>/dev/null ||
+    date -u -r "$SOURCE_DATE_EPOCH" +%Y%m%d%H%M.%S) || die "cannot format SOURCE_DATE_EPOCH"
+find "$B" -type d -exec chmod 755 {} +
+find "$B" -type f -exec chmod 644 {} +
+chmod 755 "$B/shield" "$B/install-offline.sh"
+
+(cd "$B" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) >"$WORK/files"
+while IFS= read -r f; do
+    (cd "$B" && sha256_file "$f")
+done <"$WORK/files" >"$B/SHA256SUMS"
+chmod 644 "$B/SHA256SUMS"
+
+if [ -n "$SIGN" ]; then
+    gpg --armor --local-user "$SIGN" --output "$B/SHA256SUMS.asc" --detach-sign "$B/SHA256SUMS" ||
+        die "gpg could not sign SHA256SUMS with $SIGN"
+    chmod 644 "$B/SHA256SUMS.asc"
+    log "signed SHA256SUMS with $SIGN"
+fi
+
+TZ=UTC0 find "$B" -exec touch -t "$stamp" {} +
+
+# Sorted entries, relative to OUT, owned by root:root.
+(cd "$OUT" && find "$NAME" | LC_ALL=C sort) >"$WORK/entries"
+if tar --version 2>/dev/null | grep -q 'GNU tar'; then
+    (cd "$OUT" && tar --format=ustar --owner=0 --group=0 --numeric-owner --no-recursion \
+        -cf "$WORK/bundle.tar" -T "$WORK/entries")
+else
+    (cd "$OUT" && COPYFILE_DISABLE=1 tar --format ustar --uid 0 --gid 0 --uname root --gname root -n \
+        -cf "$WORK/bundle.tar" -T "$WORK/entries")
+fi
+gzip -n -c "$WORK/bundle.tar" >"$B.tar.gz"
+(cd "$OUT" && sha256_file "$NAME.tar.gz") >"$B.tar.gz.sha256"
+
+done_ok=1
+log "wrote $B/"
+log "wrote $B.tar.gz"
+log "wrote $B.tar.gz.sha256 (send it to the receiving side by a separate channel)"

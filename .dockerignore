@@ -25,3 +25,5 @@ target-msrv/
 crates/shield-media/tools/*/target/
 **/*.onnx
 **/*.safetensors
+# Packages and offline bundles
+dist/
