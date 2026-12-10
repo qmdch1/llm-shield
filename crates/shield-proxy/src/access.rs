@@ -9,7 +9,10 @@
 //! the token usage, and every security event of the request its verdict
 //! (through [`VerdictSink`], so no publisher has to know about traces).
 //! [`Recorded`] wraps the response body and writes the record when the
-//! body is done.
+//! body is done. A request that never gets a response (the client went
+//! away while it was handled, or the handler panicked) is recorded by
+//! [`Pending`] when it is dropped, with status 499: no request stays in
+//! the table.
 //!
 //! The record is metadata only: never the prompt, the response or a
 //! credential. The liveness path (`/healthz`) is not recorded: a load
@@ -42,6 +45,12 @@ const BLOCK_CODES: &[&str] = &[
     "media_attack_detected",
     "sensitive_data_blocked",
 ];
+
+/// HTTP status of a request that ended without a response (the client
+/// closed the connection first): nginx's "client closed request".
+pub(crate) const CLIENT_CLOSED_STATUS: u16 = 499;
+/// Its pseudo error code (verdict `error`).
+const CLIENT_CLOSED_CODE: &str = "client_closed_request";
 
 /// Longest path / method / model kept in a record, in characters.
 const MAX_FIELD_CHARS: usize = 512;
@@ -174,14 +183,17 @@ pub(crate) struct AccessTable {
 }
 
 impl AccessTable {
-    /// Starts tracing a request.
+    /// Starts tracing a request. The returned [`Pending`] writes the
+    /// record: through the response body ([`Pending::respond`]), or when
+    /// it is dropped without one.
     pub(crate) fn begin(
-        &self,
+        self: &Arc<Self>,
         request_id: Uuid,
         method: &str,
         path: &str,
         peer: IpAddr,
-    ) -> Arc<Trace> {
+        recorders: Vec<Arc<dyn RequestRecorder>>,
+    ) -> Pending {
         let trace = Arc::new(Trace {
             request_id,
             ts: UtcDateTime::now(),
@@ -192,7 +204,12 @@ impl AccessTable {
             facts: Mutex::new(Facts::default()),
         });
         self.live.insert(request_id, trace.clone());
-        trace
+        Pending {
+            table: self.clone(),
+            trace,
+            recorders,
+            responded: false,
+        }
     }
 
     /// The trace of a request that is still being handled.
@@ -255,6 +272,51 @@ impl AccessTable {
     }
 }
 
+/// A traced request that has no response yet.
+pub(crate) struct Pending {
+    table: Arc<AccessTable>,
+    trace: Arc<Trace>,
+    recorders: Vec<Arc<dyn RequestRecorder>>,
+    responded: bool,
+}
+
+impl Pending {
+    /// The response is ready: its body writes the record when it is done.
+    /// `refused`: the error code when the handler refused the request.
+    pub(crate) fn respond(
+        mut self,
+        body: Body,
+        status: u16,
+        refused: Option<&'static str>,
+    ) -> Body {
+        self.responded = true;
+        Recorded::wrap(
+            body,
+            self.table.clone(),
+            self.trace.clone(),
+            std::mem::take(&mut self.recorders),
+            status,
+            refused,
+        )
+    }
+}
+
+impl Drop for Pending {
+    /// No response was produced: the client closed the connection while
+    /// the request was handled (its future was dropped), or the handler
+    /// panicked. Recorded all the same, and forgotten.
+    fn drop(&mut self) {
+        if !self.responded {
+            self.table.finish(
+                &self.trace,
+                CLIENT_CLOSED_STATUS,
+                Some(CLIENT_CLOSED_CODE),
+                &self.recorders,
+            );
+        }
+    }
+}
+
 /// Tells the trace of a request what its security events decided.
 /// Registered by `AppState` next to the registry's own sinks.
 pub(crate) struct VerdictSink(pub(crate) Arc<AccessTable>);
@@ -305,7 +367,7 @@ pub(crate) struct Recorded {
 impl Recorded {
     /// Wraps `body`; the record is written when it is done. `refused`: the
     /// error code when the handler refused the request.
-    pub(crate) fn wrap(
+    fn wrap(
         body: Body,
         table: Arc<AccessTable>,
         trace: Arc<Trace>,
@@ -395,12 +457,13 @@ mod tests {
         (Arc::new(AccessTable::default()), rec, recorders)
     }
 
-    fn begin(table: &AccessTable) -> Arc<Trace> {
+    fn begin(table: &Arc<AccessTable>, recorders: &[Arc<dyn RequestRecorder>]) -> Pending {
         table.begin(
             Uuid::now_v7(),
             "POST",
             "/v1/chat/completions",
             "10.0.0.9".parse().unwrap(),
+            recorders.to_vec(),
         )
     }
 
@@ -423,7 +486,8 @@ mod tests {
     #[tokio::test]
     async fn the_record_is_written_once_when_the_body_ends() {
         let (table, rec, recorders) = setup();
-        let trace = begin(&table);
+        let pending = begin(&table, &recorders);
+        let trace = table.get(&pending.trace.request_id).expect("traced");
         let mut source = Source::from_peer("10.0.0.9".parse().unwrap());
         source.key_id = Some("team-a".into());
         source.user_id = Some("kim".into());
@@ -434,14 +498,7 @@ mod tests {
         trace.set_usage_from(&serde_json::json!({"prompt_tokens": 120, "completion_tokens": 40}));
         assert_eq!(table.len(), 1);
 
-        let body = Recorded::wrap(
-            Body::from("hello"),
-            table.clone(),
-            trace,
-            recorders,
-            200,
-            None,
-        );
+        let body = pending.respond(Body::from("hello"), 200, None);
         // A buffered body keeps its exact length (Content-Length).
         assert_eq!(body.size_hint().exact(), Some(5));
         assert!(rec.0.lock().unwrap().is_empty(), "not before the body ends");
@@ -469,39 +526,64 @@ mod tests {
     #[tokio::test]
     async fn a_dropped_stream_is_recorded_too() {
         let (table, rec, recorders) = setup();
-        let trace = begin(&table);
+        let pending = begin(&table, &recorders);
         let stream = futures::stream::pending::<Result<Bytes, std::io::Error>>();
-        let body = Recorded::wrap(
-            Body::from_stream(stream),
-            table.clone(),
-            trace,
-            recorders,
-            200,
-            None,
-        );
+        let body = pending.respond(Body::from_stream(stream), 200, None);
         assert!(rec.0.lock().unwrap().is_empty());
         drop(body);
         let records = rec.0.lock().unwrap().clone();
         assert_eq!(records.len(), 1);
         // No identity was learnt: the peer address stands in.
         assert_eq!(records[0].source.client_ip.to_string(), "10.0.0.9");
+        assert_eq!(records[0].status, 200);
         assert_eq!(table.len(), 0);
+    }
+
+    /// The client hangs up (the handler's future is dropped) or the
+    /// handler panics before there is a response: still one record, and
+    /// the table does not keep the request.
+    #[test]
+    fn a_request_without_a_response_is_recorded_and_forgotten() {
+        let (table, rec, recorders) = setup();
+        for _ in 0..3 {
+            let pending = begin(&table, &recorders);
+            let trace = table.get(&pending.trace.request_id).expect("traced");
+            trace.set_model(Some("llama3"));
+            assert_eq!(table.len(), 1);
+            drop(pending);
+            assert_eq!(table.len(), 0, "no entry is left behind");
+        }
+        let records = rec.0.lock().unwrap().clone();
+        assert_eq!(records.len(), 3);
+        for r in &records {
+            assert_eq!(r.status, CLIENT_CLOSED_STATUS);
+            assert_eq!(r.verdict, AccessVerdict::Error);
+            assert_eq!(r.model.as_deref(), Some("llama3"));
+        }
+        // Unwinding drops it the same way.
+        let t2 = table.clone();
+        let r2 = recorders.clone();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _pending = begin(&t2, &r2);
+            panic!("handler bug");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(table.len(), 0);
+        assert_eq!(rec.0.lock().unwrap().len(), 4);
     }
 
     #[tokio::test]
     async fn events_and_error_codes_decide_the_verdict() {
         let (table, rec, recorders) = setup();
         let sink = VerdictSink(table.clone());
-        let finish = |trace: Arc<Trace>, status: u16, refused: Option<&'static str>| {
-            drop(Recorded::wrap(
-                Body::empty(),
-                table.clone(),
-                trace,
-                recorders.clone(),
-                status,
-                refused,
-            ));
+        let finish = |pending: Pending, status: u16, refused: Option<&'static str>| {
+            drop(pending.respond(Body::empty(), status, refused));
             rec.0.lock().unwrap().last().unwrap().verdict
+        };
+        let start = || {
+            let pending = begin(&table, &recorders);
+            let trace = table.get(&pending.trace.request_id).expect("traced");
+            (pending, trace)
         };
 
         // Refusals: by error code, whatever events there were.
@@ -512,15 +594,14 @@ mod tests {
             ("rate_limit_exceeded", AccessVerdict::Error),
             ("invalid_api_key", AccessVerdict::Error),
         ] {
-            assert_eq!(finish(begin(&table), 403, Some(code)), want, "{code}");
+            assert_eq!(finish(start().0, 403, Some(code)), want, "{code}");
         }
 
         // Forwarded requests: the strongest event wins.
         let allow = Action::Allow;
         let block = || Action::Block { reason: "x".into() };
-        let t = begin(&table);
-        assert_eq!(finish(t, 200, None), AccessVerdict::Allow);
-        let t = begin(&table);
+        assert_eq!(finish(start().0, 200, None), AccessVerdict::Allow);
+        let (p, t) = start();
         sink.publish(&event(
             &t,
             EventKind::InboundAlert,
@@ -528,8 +609,8 @@ mod tests {
             false,
         ))
         .await;
-        assert_eq!(finish(t, 200, None), AccessVerdict::Alert);
-        let t = begin(&table);
+        assert_eq!(finish(p, 200, None), AccessVerdict::Alert);
+        let (p, t) = start();
         sink.publish(&event(
             &t,
             EventKind::InboundAlert,
@@ -544,9 +625,9 @@ mod tests {
             false,
         ))
         .await;
-        assert_eq!(finish(t, 200, None), AccessVerdict::Redact);
+        assert_eq!(finish(p, 200, None), AccessVerdict::Redact);
         // A response blocked mid-stream is a 200 with the verdict `block`.
-        let t = begin(&table);
+        let (p, t) = start();
         sink.publish(&event(&t, EventKind::ResponseBlocked, block(), false))
             .await;
         sink.publish(&event(
@@ -556,38 +637,42 @@ mod tests {
             false,
         ))
         .await;
-        assert_eq!(finish(t, 200, None), AccessVerdict::Block);
+        assert_eq!(finish(p, 200, None), AccessVerdict::Block);
         // Shadow mode: recorded, not enforced.
-        let t = begin(&table);
+        let (p, t) = start();
         sink.publish(&event(&t, EventKind::InboundBlocked, block(), true))
             .await;
-        assert_eq!(finish(t, 200, None), AccessVerdict::Alert);
+        assert_eq!(finish(p, 200, None), AccessVerdict::Alert);
         // An upstream failure passed on, with no event.
-        assert_eq!(finish(begin(&table), 502, None), AccessVerdict::Error);
+        assert_eq!(finish(start().0, 502, None), AccessVerdict::Error);
         // System events say nothing about the request.
-        let t = begin(&table);
+        let (p, t) = start();
         sink.publish(&event(&t, EventKind::SystemDegraded, allow, false))
             .await;
-        assert_eq!(finish(t, 200, None), AccessVerdict::Allow);
+        assert_eq!(finish(p, 200, None), AccessVerdict::Allow);
         // An event of a request that is no longer traced is ignored.
-        let t = begin(&table);
+        let (p, t) = start();
         let late = event(&t, EventKind::ResponseBlocked, block(), false);
-        assert_eq!(finish(t, 200, None), AccessVerdict::Allow);
+        assert_eq!(finish(p, 200, None), AccessVerdict::Allow);
         sink.publish(&late).await;
         assert_eq!(table.len(), 0);
     }
 
     #[test]
     fn long_client_text_is_cut() {
-        let table = AccessTable::default();
-        let t = table.begin(
+        let (table, _rec, recorders) = setup();
+        let pending = table.begin(
             Uuid::now_v7(),
             "POST",
             &"/x".repeat(2000),
             "10.0.0.9".parse().unwrap(),
+            recorders,
         );
-        assert_eq!(t.path.chars().count(), MAX_FIELD_CHARS);
-        t.set_model(Some(&"m".repeat(5000)));
-        assert_eq!(t.facts().model.as_ref().unwrap().len(), MAX_FIELD_CHARS);
+        assert_eq!(pending.trace.path.chars().count(), MAX_FIELD_CHARS);
+        pending.trace.set_model(Some(&"m".repeat(5000)));
+        assert_eq!(
+            pending.trace.facts().model.as_ref().unwrap().len(),
+            MAX_FIELD_CHARS
+        );
     }
 }

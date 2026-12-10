@@ -361,15 +361,17 @@ pub async fn handle(State(state): State<AppState>, req: Request) -> Response {
     let native_errors = crate::ollama::native_error_format(state.config(), req.uri().path());
     let hsts = hsts_value(state.config(), req.extensions().get::<ConnInfo>());
     // The access record of this request, written when the response is
-    // finished (`crate::access`). Not for the liveness path, and not when
+    // finished, or when this future is dropped without one: the client
+    // hung up (`crate::access`). Not for the liveness path, and not when
     // nobody records.
     let recorders = &state.registry().recorders;
-    let trace = (!recorders.is_empty() && req.uri().path() != HEALTH_PATH).then(|| {
+    let pending = (!recorders.is_empty() && req.uri().path() != HEALTH_PATH).then(|| {
         state.inner.access.begin(
             request_id,
             req.method().as_str(),
             req.uri().path(),
             peer_of(&req),
+            recorders.clone(),
         )
     });
     // An app origin (desktop client) accepted after authentication.
@@ -419,13 +421,10 @@ pub async fn handle(State(state): State<AppState>, req: Request) -> Response {
     if let Some(v) = hsts {
         h.insert(header::STRICT_TRANSPORT_SECURITY, v);
     }
-    match trace {
-        Some(trace) => {
+    match pending {
+        Some(pending) => {
             let status = resp.status().as_u16();
-            let (table, recorders) = (state.inner.access.clone(), recorders.clone());
-            resp.map(|body| {
-                crate::access::Recorded::wrap(body, table, trace, recorders, status, refused)
-            })
+            resp.map(|body| pending.respond(body, status, refused))
         }
         None => resp,
     }
