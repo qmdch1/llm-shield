@@ -31,7 +31,6 @@ use shield_core::{
     ResponseInspectorFactory, SecurityEvent, Severity, Stage,
 };
 
-use crate::error::RESPONSE_BLOCKED_MESSAGE;
 use crate::moderation::Moderation;
 use crate::request::Endpoint;
 use crate::state::AppState;
@@ -1458,18 +1457,19 @@ fn moderated_text(endpoint: Endpoint, c: &Map<String, Value>) -> String {
     out
 }
 
-/// Replaces a blocked choice with the blocked message.
-fn block_choice(endpoint: Endpoint, c: &mut Map<String, Value>) {
+/// Replaces a blocked choice with the blocked notice (`notice`: the
+/// configured `messages.response_blocked()`).
+fn block_choice(endpoint: Endpoint, c: &mut Map<String, Value>, notice: &str) {
     match endpoint {
         Endpoint::Completions => {
-            c.insert("text".into(), Value::from(RESPONSE_BLOCKED_MESSAGE));
+            c.insert("text".into(), Value::from(notice));
         }
         _ => {
             // Replace the whole message: tool calls, reasoning etc.
             // of a blocked choice must not leak either.
             let mut m = Map::new();
             m.insert("role".into(), Value::from("assistant"));
-            m.insert("content".into(), Value::from(RESPONSE_BLOCKED_MESSAGE));
+            m.insert("content".into(), Value::from(notice));
             c.insert("message".into(), Value::Object(m));
         }
     }
@@ -1498,6 +1498,7 @@ pub(crate) async fn inspect_json_response(
         ToolPolicy::with_cache(&state.config().tool_guard, &ctx, &state.inner.tool_policy);
     let mut tracker = ResponseTracker::default();
     let mut redacted = false;
+    let notice = state.config().messages.response_blocked();
 
     let well_formed = body
         .as_object()
@@ -1584,7 +1585,7 @@ pub(crate) async fn inspect_json_response(
         if res.is_err() {
             tracker.blocked = true;
             blocked_pos.push(pos);
-            block_choice(endpoint, c);
+            block_choice(endpoint, c, &notice);
         } else if moderation.is_some() {
             to_moderate.push((pos, index, moderated_text(endpoint, c)));
         }
@@ -1603,7 +1604,7 @@ pub(crate) async fn inspect_json_response(
         if res.is_err() {
             for (pos, _) in &raw {
                 if let Some(c) = choices[*pos].as_object_mut() {
-                    block_choice(endpoint, c);
+                    block_choice(endpoint, c, &notice);
                 }
             }
             blocked_pos.extend(raw.iter().map(|(p, _)| *p));
@@ -1620,7 +1621,7 @@ pub(crate) async fn inspect_json_response(
         for (pos, index, _) in &to_moderate {
             if blocked.contains(index) {
                 if let Some(c) = choices[*pos].as_object_mut() {
-                    block_choice(endpoint, c);
+                    block_choice(endpoint, c, &notice);
                 }
             }
         }

@@ -39,7 +39,7 @@ use serde_json::{json, Map, Value};
 use shield_config::ResponsesApiConfig;
 use shield_core::{Category, Finding, InspectCtx, RequestTools};
 
-use crate::error::{ApiError, RESPONSE_BLOCKED_MESSAGE};
+use crate::error::ApiError;
 use crate::request::Endpoint;
 use crate::response::{
     inspect_json_response, passes_response_dlp, upstream_message_for_client, Blocked, ChoiceState,
@@ -508,8 +508,10 @@ impl View {
         }
     }
 
-    /// The response object from the inspected chat view.
-    fn rebuild(&self, shell: &Shell, error: Value) -> Value {
+    /// The response object from the inspected chat view. `notice` is the
+    /// blocked-response text the chat view was given
+    /// (`messages.response_blocked()` of the same configuration).
+    fn rebuild(&self, shell: &Shell, error: Value, notice: &str) -> Value {
         let choices: BTreeMap<u64, &Map<String, Value>> = self
             .chat
             .get("choices")
@@ -532,8 +534,7 @@ impl View {
             .values()
             .any(|c| finish(c) == Some("content_filter"));
         let blocked = choices.values().any(|c| {
-            finish(c) == Some("content_filter")
-                && msg(c, "content").as_deref() == Some(RESPONSE_BLOCKED_MESSAGE)
+            finish(c) == Some("content_filter") && msg(c, "content").as_deref() == Some(notice)
         });
         let (status, incomplete) = if filtered {
             ("incomplete", Some("content_filter"))
@@ -556,7 +557,7 @@ impl View {
             out.push(message_item(
                 &shell.item_id("msg", 0),
                 "incomplete",
-                Some(RESPONSE_BLOCKED_MESSAGE),
+                Some(notice),
                 None,
             ));
         } else {
@@ -811,7 +812,7 @@ pub(crate) async fn finish_created(
         echo: fwd.echo.clone(),
     };
     let error = view.error(state, ctx);
-    let out = view.rebuild(&shell, error);
+    let out = view.rebuild(&shell, error, &state.config().messages.response_blocked());
     record(&output_text(
         out.get("output")
             .and_then(Value::as_array)
@@ -956,7 +957,7 @@ pub(crate) async fn finish_retrieved(
         echo,
     };
     let error = view.error(state, &ctx);
-    Ok(view.rebuild(&shell, error))
+    Ok(view.rebuild(&shell, error, &state.config().messages.response_blocked()))
 }
 
 /// Whole-text response inspection of one field of a listed item.
@@ -988,7 +989,7 @@ impl ItemInspector<'_> {
             }
             Err(Blocked) => {
                 self.tracker.blocked = true;
-                RESPONSE_BLOCKED_MESSAGE.to_string()
+                self.state.config().messages.response_blocked()
             }
         }
     }
@@ -1209,7 +1210,7 @@ mod tests {
             model: Some("m".into()),
             echo: Map::new(),
         };
-        let out = view.rebuild(&shell, Value::Null);
+        let out = view.rebuild(&shell, Value::Null, crate::error::RESPONSE_BLOCKED_MESSAGE);
         let items = out["output"].as_array().unwrap();
         // The web search item is dropped (not allowlisted).
         let types: Vec<&str> = items.iter().map(|i| i["type"].as_str().unwrap()).collect();
@@ -1245,7 +1246,7 @@ mod tests {
             model: None,
             echo: Map::new(),
         };
-        let out = view.rebuild(&shell, Value::Null);
+        let out = view.rebuild(&shell, Value::Null, crate::error::RESPONSE_BLOCKED_MESSAGE);
         assert_eq!(out["status"], "cancelled");
         assert_eq!(out["error"], Value::Null);
         assert_eq!(out["output"][0]["status"], "incomplete");

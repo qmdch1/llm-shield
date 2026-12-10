@@ -6,10 +6,14 @@ use serde_json::json;
 use shield_core::datetime::{self, Time, UtcDateTime};
 use uuid::Uuid;
 
-/// Fixed message for policy blocks. Never reveals the detection reason.
-pub const BLOCKED_MESSAGE: &str = "The request was blocked by the security policy.";
-/// Fixed text that replaces a blocked (non-streaming) response.
-pub const RESPONSE_BLOCKED_MESSAGE: &str = "The response was blocked by the security policy.";
+/// Default message for policy blocks (`messages` section unset). Never
+/// reveals the detection reason. Clients get
+/// [`shield_config::MessagesConfig::blocked`] of the request's
+/// configuration snapshot.
+pub const BLOCKED_MESSAGE: &str = shield_config::BLOCKED_EN;
+/// Default text that replaces a blocked response (`messages` section
+/// unset); clients get [`shield_config::MessagesConfig::response_blocked`].
+pub const RESPONSE_BLOCKED_MESSAGE: &str = shield_config::RESPONSE_BLOCKED_EN;
 /// Fixed message while a model is held back by the integrity probe (D120).
 pub const MODEL_UNAVAILABLE_MESSAGE: &str = "The requested model is temporarily unavailable.";
 
@@ -38,12 +42,29 @@ impl ApiError {
         }
     }
 
-    pub fn blocked() -> Self {
+    /// 403 `request_blocked` with the configured block notice (never the
+    /// detection reason).
+    pub fn blocked(messages: &shield_config::MessagesConfig) -> Self {
         Self::new(
             StatusCode::FORBIDDEN,
             "invalid_request_error",
             "request_blocked",
-            BLOCKED_MESSAGE,
+            messages.blocked(),
+        )
+    }
+
+    /// 403 `sensitive_data_blocked` for a request refused by
+    /// `inbound.dlp`: names the kinds of data found and how often, never
+    /// the values. `kinds` are `(kind key, count)` pairs sorted by kind.
+    pub fn sensitive_data(
+        messages: &shield_config::MessagesConfig,
+        kinds: &[(&str, usize)],
+    ) -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "invalid_request_error",
+            "sensitive_data_blocked",
+            messages.sensitive_data_blocked(kinds),
         )
     }
 

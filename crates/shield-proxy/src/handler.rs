@@ -790,7 +790,7 @@ async fn handle_inner(
             false,
         )
         .await;
-        return Err(ApiError::blocked());
+        return Err(ApiError::blocked(&cfg.messages));
     }
     // Pre-auth block list check (IP principal) for every request. A
     // request that presents credentials may continue only to prove them:
@@ -808,7 +808,7 @@ async fn handle_inner(
         .await
         .is_some();
     if ip_blocked && !presents_token {
-        return Err(ApiError::blocked());
+        return Err(ApiError::blocked(&cfg.messages));
     }
 
     // Per-IP rate limit, before anything that can emit an event, so an
@@ -1108,9 +1108,9 @@ async fn handle_inner(
     };
     let key = match outcome {
         AuthOutcome::Ok(idx) => Some(state.inner.auth.key(idx).clone()),
-        AuthOutcome::Anonymous if ip_blocked => return Err(ApiError::blocked()),
+        AuthOutcome::Anonymous if ip_blocked => return Err(ApiError::blocked(&cfg.messages)),
         AuthOutcome::Anonymous => None,
-        AuthOutcome::Failed if ip_blocked => return Err(ApiError::blocked()),
+        AuthOutcome::Failed if ip_blocked => return Err(ApiError::blocked(&cfg.messages)),
         AuthOutcome::Failed => {
             let block = state
                 .registry()
@@ -1186,7 +1186,7 @@ async fn handle_inner(
             .await
             .is_some()
     {
-        return Err(ApiError::blocked());
+        return Err(ApiError::blocked(&cfg.messages));
     }
 
     // 7. Rate limits by identity. JWT users (D13) each have a bucket at
@@ -1768,7 +1768,7 @@ async fn handle_inner(
             return Err(if inspection_failed {
                 inspection_error(&result.failures)
             } else {
-                media_blocked(&media_rules)
+                media_blocked(&cfg.messages, &media_rules)
             });
         }
     } else if (matches!(action, Action::AllowWithAlert | Action::Redact(_)) && !findings.is_empty())
@@ -1960,9 +1960,9 @@ impl MediaOutcome {
 
 /// 403 for a request blocked by the policy: `media_attack_detected` naming
 /// the media rules when media signals are among the reasons.
-fn media_blocked(rules: &[String]) -> ApiError {
+fn media_blocked(messages: &shield_config::MessagesConfig, rules: &[String]) -> ApiError {
     if rules.is_empty() {
-        return ApiError::blocked();
+        return ApiError::blocked(messages);
     }
     let mut rules: Vec<&str> = rules.iter().map(String::as_str).collect();
     rules.sort_unstable();
