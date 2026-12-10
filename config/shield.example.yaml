@@ -196,6 +196,10 @@ inbound:
     special_token: { action: neutralize }   # neutralize (default: a zero-width space is inserted inside each chat-template token on every route; forged turns and encoded tokens still block) | block | alert (forward as sent: needed for pre-templated prompts and Ollama raw)
     structure:  { enabled: true, weight: 1.0, many_shot_max_score: 0.45 }   # cap for many-shot patterns (alert only, below the block threshold)
     classifier: { enabled: false, weight: 1.2, model: "models/prompt_guard.onnx", threshold: 0.8 }
+    # normalizer: size limits of the decoded / folded text variants (defaults apply). max_variant_bytes and
+    # max_total_variant_bytes are floors, raised to 4x and 12x the input text; max_decode_total_bytes is raised to cover
+    # the whole text; max_variants counts decoded variants only (0 turns all variants off). A limit that would still drop
+    # content fails closed: finding normalizer/normalization_incomplete, which blocks the request.
   thresholds: { alert: 0.4, block: 0.7, quarantine: 0.9 }
 
 response_dlp:
@@ -231,6 +235,9 @@ response_dlp:
   markdown_exfil: { action: block, links: alert, autoload_without_data: alert, url_allowlist: ["*.corp.local"] }
 
 # Admin API (listen.admin). Keep it on loopback and reach it through SSH, or turn on TLS/mTLS.
+# A token set in the SHIELD_ADMIN_TOKEN environment variable must be at least 16 characters (shorter ones are not accepted).
+# A connection with no request in flight is closed after twice inbound.http.header_read_timeout_s (at least 2 s), and every
+# admin connection after 10 minutes. Without TLS the admin listener speaks HTTP/1.1 only.
 admin:
   tokens: []                     # [{ id, sha256 }] bearer tokens (`shield --hash-key`)
   allow_non_loopback: false      # D83: a non-loopback listen.admin is not started unless true (ERROR + system.degraded; the proxy keeps running). Use with admin.tls

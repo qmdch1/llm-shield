@@ -73,6 +73,8 @@ X-Shield-Signature: v1=<hex(HMAC_SHA256(secret, timestamp + "." + body))>   # wh
 
 Rule ids added for the native APIs and media (all without a block-list strike): `media_inspected` (info: a request carried images, audio or files and all were inspected; item descriptions and low / info signals; replaces the earlier `unscanned_media`), `media_signal` findings of medium media signals (alert), a refusal event per item Shield could not inspect with the error code as rule id (`media_inspection_unavailable`, `media_inspection_busy`, `media_inspection_timeout`, `media_unsupported_format`, `media_too_large`, ...; low severity, never a strike). High media signals block as `media_attack_detected` (a strike), `response_not_found` (Responses API: unknown response id, or one that belongs to another principal), `responses_item_withheld` (a Responses output item that could not be inspected was withheld), `special_token_neutralized` (alert: special tokens in client text were rewritten before forwarding).
 
+`normalizer/normalization_incomplete` (category `detector_failure`) means part of a text did not fit into the variants the detectors scan. It blocks the request and is not a block-list strike.
+
 ## 3. Host Registration
 
 **Config file**: write just one URL line and defaults apply for the rest.
@@ -236,7 +238,7 @@ POST /admin/reload                            # re-read the config file: 200 app
 
 `POST /admin/blocks/{target}/release` also clears the principal's strikes, escalation level and risk score ([06](06-auto-block.md)).
 
-The `shield blocks`, `why`, `unblock`, `block` and `events` commands call these endpoints (token from `SHIELD_ADMIN_TOKEN` or `secrets/admin-token`; `--json` prints the raw response), also inside the container: `docker compose exec shield shield unblock <target> --note "..."`.
+The `shield blocks`, `why`, `unblock`, `block` and `events` commands call these endpoints (token from `SHIELD_ADMIN_TOKEN` or `secrets/admin-token`; `--json` prints the raw response; a `SHIELD_ADMIN_TOKEN` shorter than 16 characters is not accepted by the admin API), also inside the container: `docker compose exec shield shield unblock <target> --note "..."`.
 
 ## 7. Operation and Failure Behaviour
 
