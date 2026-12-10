@@ -489,6 +489,12 @@ pub struct AdminState {
     metrics_cache: Arc<tokio::sync::Mutex<Option<(Instant, Value)>>>,
 }
 
+/// Key of the status source that lists the optional components that are
+/// not running or run degraded, as `[{"component", "reason"}]` (set by
+/// the binary: media inspection without its models, a syslog target that
+/// could not be set up, the egress listener, ...).
+pub const COMPONENTS_KEY: &str = "components";
+
 /// Reads the current state of a component the admin API does not know
 /// itself (for example the syslog forwarder), as JSON. Called on every
 /// `/admin/status` and `/admin/metrics` request: it must be cheap and must
@@ -612,6 +618,15 @@ impl AdminState {
             }
         }
         doc
+    }
+
+    /// The source [`COMPONENTS_KEY`] lists optional components that are
+    /// not running or run degraded (a non-empty array): `/admin/status`
+    /// is then not `ok` and the `shield_degraded` metric is 1.
+    fn components_degraded(doc: &Value) -> bool {
+        doc.get(COMPONENTS_KEY)
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
     }
 
     /// Adds a plaintext token (stored hashed; role `admin`, no expiry, no
@@ -2146,7 +2161,7 @@ async fn metrics_doc(st: &AdminState) -> Result<Value, ApiError> {
         None => store.active_blocks().await?.len(),
     };
     let status = st.history.status();
-    Ok(st.with_sources(json!({
+    let mut doc = st.with_sources(json!({
         "events_total": store.event_count_fast().await?,
         "request_log_total": counted["request_log_total"],
         "history_queue": st.history.stats().snapshot(),
@@ -2158,7 +2173,11 @@ async fn metrics_doc(st: &AdminState) -> Result<Value, ApiError> {
         "circuits": st.notifier.as_ref().map(|n| to_value(&n.circuits())),
         "notify": st.notifier.as_ref().map(|n| to_value(&n.stats())),
         "config_reload": st.reloader.as_ref().map(|r| to_value(&r.stats())),
-    })))
+    }));
+    if AdminState::components_degraded(&doc) {
+        doc["degraded"] = json!(true);
+    }
+    Ok(doc)
 }
 
 // ---------------------------------------------------------------- reload
@@ -2201,11 +2220,15 @@ async fn status(State(st): State<AdminState>) -> ApiResult {
             "disabled_targets": disabled,
         })
     });
-    Ok(Json(st.with_sources(json!({
+    let mut doc = st.with_sources(json!({
         "ok": history.ok,
         "history": history,
         "notify": notify,
-    }))))
+    }));
+    if AdminState::components_degraded(&doc) {
+        doc["ok"] = json!(false);
+    }
+    Ok(Json(doc))
 }
 
 #[cfg(test)]

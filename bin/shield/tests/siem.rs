@@ -337,6 +337,9 @@ fn events_and_the_admin_audit_trail_reach_the_collector() {
     let (status, body) = admin_get(admin, &token, "/admin/status", "application/json");
     assert_eq!(status, 200, "{body}");
     let v: Value = serde_json::from_str(&body).unwrap();
+    // Everything runs: no degraded component, `ok`.
+    assert_eq!(v["components"], serde_json::json!([]), "{v}");
+    assert_eq!(v["ok"], true, "{v}");
     let target = &v["siem"][0];
     assert_eq!(target["name"], "soc");
     assert_eq!(target["transport"], "tcp");
@@ -500,6 +503,19 @@ fn an_unusable_target_disables_forwarding_only() {
     assert_eq!(status, 200, "{body}");
     let v: Value = serde_json::from_str(&body).unwrap();
     assert!(v.get("siem").is_none(), "{v}");
+    // The status says what is not running, and is not `ok`.
+    assert_eq!(v["ok"], false, "{v}");
+    let components = v["components"].as_array().unwrap();
+    assert!(
+        components.iter().any(|c| c["component"] == "siem"
+            && c["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("missing-ca.pem"))),
+        "{v}"
+    );
+    let (status, body) = admin_get(admin, &token, "/admin/metrics", "text/plain;version=0.0.4");
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\nshield_degraded 1\n"), "{body}");
 }
 
 /// An unreachable collector is not an error: Shield starts, serves, and

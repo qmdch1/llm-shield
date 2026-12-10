@@ -731,6 +731,26 @@ async fn run(path: &Path, config: Config, pf: Preflight) -> anyhow::Result<()> {
         guard,
         siem,
     } = services;
+    // Optional components that are not running or run degraded, for
+    // `/admin/status` (`components`, and `ok: false`) and the
+    // `shield_degraded` metric. Filled once the startup is through.
+    let components: Arc<std::sync::Mutex<Vec<(String, String)>>> = Arc::default();
+    let admin = admin.map(|a| {
+        let list = components.clone();
+        a.with_status_source(
+            shield_admin::COMPONENTS_KEY,
+            Arc::new(move || {
+                let list = list.lock().unwrap_or_else(|e| e.into_inner());
+                serde_json::Value::Array(
+                    list.iter()
+                        .map(|(component, reason)| {
+                            serde_json::json!({ "component": component, "reason": reason })
+                        })
+                        .collect(),
+                )
+            }),
+        )
+    });
     // Response DLP parts already off (reported above): a reload may keep
     // them off, but must not switch off one that works.
     let dlp_degraded: Vec<&'static str> = degraded
@@ -862,6 +882,10 @@ async fn run(path: &Path, config: Config, pf: Preflight) -> anyhow::Result<()> {
     for (component, why) in &degraded {
         shield_proxy::announce_degraded(&registry, component, why).await;
     }
+    components
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(degraded.iter().map(|(c, why)| (c.to_string(), why.clone())));
     // Summaries of security-event log lines held back by the rate limit.
     let summaries = shield_proxy::supervise("event_log_summary", stop_rx.clone(), || {
         tokio::spawn(async {

@@ -86,6 +86,9 @@ inbound:
   client_system_role: allow      # allow | reject | replace
   system_prompt: null            # system prompt to force in when set to replace
   allowed_paths: ["/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/models"]
+  # ip_allow: ["10.0.0.0/8"]      # client networks that may use the API; empty (default) = any. Both the client address and the connecting peer (e.g. a trusted proxy) must be listed
+  # ip_deny: ["10.9.9.0/24"]      # refused networks, checked before ip_allow
+  # server_owned_fields: [...]    # backend-only request fields never accepted from clients (the built-in list covers router / scheduler fields); a trailing * matches a prefix. See server_owned_action
   # per_ip_rpm applies to requests without (valid) credentials; authenticated requests are limited per key/user
   # and only capped per IP by per_ip_authenticated_rpm (default 10x per_ip_rpm).
   # per_user_rpm: mTLS/signed users default to half of per_key_rpm; JWT users each get their own bucket at per_user_rpm (default per_key_rpm).
