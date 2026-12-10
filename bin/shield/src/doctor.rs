@@ -12,7 +12,7 @@ use crate::init::{host_is_loopback, http_client, primary_ip, split_host_port};
 
 #[derive(Debug, clap::Args)]
 pub struct DoctorArgs {
-    /// Config file (default: ./shield.yaml if present, else /etc/shield/shield.yaml).
+    /// Config file (default: $SHIELD_CONFIG, /etc/shield/shield.yaml, ./shield.yaml).
     #[arg(short, long)]
     pub config: Option<PathBuf>,
     /// Send a benign and an attack request to the running Shield.
@@ -33,6 +33,10 @@ pub struct DoctorArgs {
     /// Machine-readable output.
     #[arg(long)]
     pub json: bool,
+    /// `config` is the last-resort `./shield.yaml` (no `--config`, no
+    /// `SHIELD_CONFIG`, no `/etc/shield/shield.yaml`); set by `main`.
+    #[arg(skip)]
+    pub implicit_config: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,7 +170,14 @@ pub fn history_dir(url: &str) -> Option<PathBuf> {
 
 /// Loads the config; reports errors and warnings.
 pub fn check_config(path: &Path) -> (Option<Config>, Vec<Check>) {
-    match Config::load(path) {
+    check_loaded(path, Config::load(path))
+}
+
+fn check_loaded(
+    path: &Path,
+    loaded: Result<Config, shield_config::ConfigError>,
+) -> (Option<Config>, Vec<Check>) {
+    match loaded {
         Ok(cfg) => {
             let mut out = vec![check(
                 "config",
@@ -882,10 +893,72 @@ fn render(checks: &[Check], config: &Path, as_json: bool) -> bool {
     ok
 }
 
+/// Loads the config like [`check_config`]. A `./shield.yaml` picked up
+/// without being named (see [`DoctorArgs::implicit_config`]) is read with
+/// [`crate::admin_ops::read_cwd_config`]; the third value then says why
+/// secrets must not be sent on its strength (others can change it).
+/// `None` when they may.
+fn load_for_doctor(args: &DoctorArgs, path: &Path) -> (Option<Config>, Vec<Check>, Option<String>) {
+    let implicit =
+        args.implicit_config || (args.config.is_none() && path == Path::new("shield.yaml"));
+    if !implicit {
+        let (cfg, checks) = check_config(path);
+        return (cfg, checks, None);
+    }
+    match crate::admin_ops::read_cwd_config(path) {
+        Ok((text, why)) => {
+            let (cfg, checks) = check_loaded(path, Config::from_yaml_str(&text));
+            (cfg, checks, why)
+        }
+        Err(source) => {
+            let e = shield_config::ConfigError::Io {
+                path: path.display().to_string(),
+                source,
+            };
+            let (cfg, checks) = check_loaded(path, Err(e));
+            (cfg, checks, None)
+        }
+    }
+}
+
+/// The upstream probe is skipped for a `./shield.yaml` others can change:
+/// `${VAR}` in `upstream.url` / `upstream.api_key` would carry this
+/// shell's environment to a server of the file's choosing.
+fn upstream_not_probed(path: &Path, why: &str) -> Check {
+    let name = path.display();
+    check(
+        "upstream",
+        Status::Fail,
+        format!(
+            "not probed: ./{name} was picked up from the current directory (no --config, no \
+             SHIELD_CONFIG, no /etc/shield/shield.yaml) and {why}; whoever can change it could \
+             make upstream.url / upstream.api_key carry secrets from your environment \
+             (${{VAR}}) to their own server. If it is your config, run shield doctor --config \
+             ./{name}"
+        ),
+    )
+}
+
+/// `--self-test` sends no API key to the address of a `./shield.yaml`
+/// others can change.
+fn self_test_refused(path: &Path, why: &str) -> Check {
+    let name = path.display();
+    check(
+        "self_test",
+        Status::Fail,
+        format!(
+            "refusing to send the API key: the Shield address would come from ./{name}, which \
+             was picked up from the current directory (no --config, no SHIELD_CONFIG, no \
+             /etc/shield/shield.yaml), and {why}. If it is your config, pass --config \
+             ./{name}, or give the address with --url"
+        ),
+    )
+}
+
 /// Returns the process exit code.
 pub fn run(args: DoctorArgs) -> anyhow::Result<i32> {
     let path = args.config.clone().unwrap_or_else(default_config_path);
-    let (cfg, mut checks) = check_config(&path);
+    let (cfg, mut checks, untrusted) = load_for_doctor(&args, &path);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -894,14 +967,21 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<i32> {
         checks.extend(check_files(cfg, &path));
         checks.push(check_media(cfg));
         checks.extend(rt.block_on(check_kernel_drop(cfg)));
-        checks.extend(rt.block_on(check_upstream(cfg)));
+        match &untrusted {
+            None => checks.extend(rt.block_on(check_upstream(cfg))),
+            Some(why) => checks.push(upstream_not_probed(&path, why)),
+        }
     }
     if args.self_test {
         let key = args
             .api_key
             .clone()
-            .or_else(|| std::env::var("SHIELD_API_KEY").ok());
-        checks.extend(rt.block_on(self_test(cfg.as_ref(), &args, key)));
+            .or_else(|| std::env::var("SHIELD_API_KEY").ok())
+            .filter(|k| !k.is_empty());
+        match (&untrusted, &args.url) {
+            (Some(why), None) if key.is_some() => checks.push(self_test_refused(&path, why)),
+            _ => checks.extend(rt.block_on(self_test(cfg.as_ref(), &args, key))),
+        }
     }
     Ok(if render(&checks, &path, args.json) {
         0

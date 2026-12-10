@@ -13,6 +13,16 @@
 //! - Token: `SHIELD_ADMIN_TOKEN`, else `secrets/admin-token` next to the
 //!   config (written by `shield init` / `shield start`). Never a flag (it
 //!   would show in `ps` and shell history) and never printed.
+//! - `SHIELD_ADMIN_TOKEN` and the last-resort `./shield.yaml` (no
+//!   `--config`, no `SHIELD_CONFIG`, no `/etc/shield/shield.yaml`): the
+//!   token is only sent to that file's `listen.admin` when (Unix) the file
+//!   is a regular file owned by this user or root that group and others
+//!   cannot write, in a directory owned by this user or root that others
+//!   cannot write (a sticky `/tmp` counts as writable). Otherwise the
+//!   command refuses before connecting: whoever can change that file could
+//!   point `listen.admin` at their own server. An explicit `--config` /
+//!   `SHIELD_CONFIG`, `/etc/shield/shield.yaml`, `--url`, and a token from
+//!   `secrets/admin-token` (it sits next to that config) are not affected.
 //! - TLS: the server must present the configured `admin.tls.cert` (pinned;
 //!   its handshake signature proves the key), or a certificate that chains
 //!   to `--ca`; `--insecure` skips the check. `--client-cert` /
@@ -1208,9 +1218,24 @@ struct Admin {
 
 impl Admin {
     fn connect(conn: &Conn, global_config: Option<&Path>) -> anyhow::Result<Self> {
-        let config_path =
-            crate::setup::resolve_config_path(conn.config.as_deref().or(global_config));
-        let cfg = match load_config(&config_path) {
+        let flag = conn.config.as_deref().or(global_config);
+        let config_path = crate::setup::resolve_config_path(flag);
+        // The env token goes to the config's `listen.admin`: a config found
+        // in the current directory must be one nobody else can change (see
+        // the module docs). Its text is read from the checked file.
+        let loaded = if conn.url.is_none()
+            && env_token().is_some()
+            && implicit_cwd_config(flag, &config_path)
+        {
+            match read_cwd_config(&config_path) {
+                Ok((_, Some(why))) => return Err(cwd_config_refusal(&config_path, &why)),
+                Ok((text, None)) => parse_config(&config_path, &text),
+                Err(source) => Err(config_read_error(&config_path, source)),
+            }
+        } else {
+            load_config(&config_path)
+        };
+        let cfg = match loaded {
             Ok(c) => Some(c),
             // The URL is given: the config is only needed for the token file.
             Err(_) if conn.url.is_some() => None,
@@ -1505,20 +1530,140 @@ impl Admin {
 /// admin settings rarely use variables, so missing ones are replaced by a
 /// placeholder for this read.
 fn load_config(path: &Path) -> anyhow::Result<Config> {
+    let text = std::fs::read_to_string(path).map_err(|e| config_read_error(path, e))?;
+    parse_config(path, &text)
+}
+
+/// [`load_config`] of text already read from `path`.
+fn parse_config(path: &Path, text: &str) -> anyhow::Result<Config> {
     const PLACEHOLDER: &str = "unset-in-this-shell-for-shield-admin-commands";
-    match Config::load(path) {
+    match Config::from_yaml_str(text) {
         Ok(c) => Ok(c),
-        Err(e @ shield_config::ConfigError::Env(_)) => std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| {
-                Config::from_yaml_str_with(&text, |k| {
-                    Some(std::env::var(k).unwrap_or_else(|_| PLACEHOLDER.into()))
-                })
-                .ok()
-            })
-            .ok_or_else(|| anyhow!("loading {}: {e}", path.display())),
+        Err(e @ shield_config::ConfigError::Env(_)) => Config::from_yaml_str_with(text, |k| {
+            Some(std::env::var(k).unwrap_or_else(|_| PLACEHOLDER.into()))
+        })
+        .map_err(|_| anyhow!("loading {}: {e}", path.display())),
         Err(e) => Err(anyhow!("loading {}: {e}", path.display())),
     }
+}
+
+fn config_read_error(path: &Path, source: std::io::Error) -> anyhow::Error {
+    let e = shield_config::ConfigError::Io {
+        path: path.display().to_string(),
+        source,
+    };
+    anyhow!("loading {}: {e}", path.display())
+}
+
+/// `resolved` is the last-resort `./shield.yaml` of
+/// [`crate::setup::resolve_config_path`]: no `--config`, no
+/// `SHIELD_CONFIG`, no `/etc/shield/shield.yaml`.
+pub(crate) fn implicit_cwd_config(flag: Option<&Path>, resolved: &Path) -> bool {
+    flag.is_none()
+        && std::env::var_os(crate::setup::CONFIG_ENV).is_none_or(|v| v.is_empty())
+        && resolved == Path::new("shield.yaml")
+}
+
+/// Refusal to send `SHIELD_ADMIN_TOKEN` to the admin address of an
+/// implicit `./shield.yaml` that others can change (`why`).
+fn cwd_config_refusal(path: &Path, why: &str) -> anyhow::Error {
+    let name = path.display();
+    anyhow!(
+        "refusing to send {TOKEN_ENV}: the admin address would come from ./{name}, which was \
+         picked up from the current directory (no --config, no {}, no \
+         /etc/shield/shield.yaml), and {why}. Whoever can change that file could point \
+         listen.admin at their own server and collect the token. If it is your config, name it \
+         explicitly (--config ./{name}), or give the admin address with --url <admin URL>",
+        crate::setup::CONFIG_ENV
+    )
+}
+
+/// Reads a config that was picked up from the current directory without
+/// being named (`./shield.yaml`) and says why a secret from the
+/// environment must not be sent on its strength: `Some(why)` when (Unix)
+/// the file is owned by someone other than this user or root, or group or
+/// others can write it, or its directory is owned by someone other than
+/// this user or root, or others can write it (sticky or not). The checks
+/// use the opened file (`fstat`), and the text is read from that same
+/// file, so a swap after the check is not read. A path that is not a
+/// regular file is an error. Not checked on other systems (`None`).
+pub(crate) fn read_cwd_config(path: &Path) -> std::io::Result<(String, Option<String>)> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let why = untrusted_cwd_config(path, &f)?;
+    let mut text = String::new();
+    f.read_to_string(&mut text)?;
+    Ok((text, why))
+}
+
+#[cfg(unix)]
+fn untrusted_cwd_config(path: &Path, f: &std::fs::File) -> std::io::Result<Option<String>> {
+    use std::os::unix::fs::MetadataExt;
+    let me = rustix::process::geteuid().as_raw();
+    let md = f.metadata()?;
+    if let Some(why) = cwd_file_problem(md.uid(), md.mode(), me) {
+        return Ok(Some(why));
+    }
+    let dir = std::path::absolute(path)?
+        .parent()
+        .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
+    Ok(match std::fs::metadata(&dir) {
+        Ok(d) => cwd_dir_problem(&dir, d.uid(), d.mode(), me),
+        Err(e) => Some(format!(
+            "its directory {} cannot be checked ({e})",
+            dir.display()
+        )),
+    })
+}
+
+#[cfg(not(unix))]
+fn untrusted_cwd_config(_: &Path, _: &std::fs::File) -> std::io::Result<Option<String>> {
+    Ok(None)
+}
+
+/// Why a config file owned by `uid` with `mode` cannot be trusted by the
+/// user `me` (see [`read_cwd_config`]).
+#[cfg(unix)]
+fn cwd_file_problem(uid: u32, mode: u32, me: u32) -> Option<String> {
+    if uid != me && uid != 0 {
+        return Some(format!(
+            "it is owned by uid {uid}, not by you (uid {me}) or root"
+        ));
+    }
+    if mode & 0o022 != 0 {
+        return Some(format!(
+            "it is writable by its group or by others (mode {:04o})",
+            mode & 0o7777
+        ));
+    }
+    None
+}
+
+/// Why the directory `dir` (owned by `uid`, `mode`) of such a config
+/// cannot be trusted by the user `me`. A group-writable directory is
+/// accepted (the file itself is checked).
+#[cfg(unix)]
+fn cwd_dir_problem(dir: &Path, uid: u32, mode: u32, me: u32) -> Option<String> {
+    if uid != me && uid != 0 {
+        return Some(format!(
+            "its directory {} is owned by uid {uid}, not by you (uid {me}) or root",
+            dir.display()
+        ));
+    }
+    if mode & 0o002 != 0 {
+        return Some(format!(
+            "its directory {} is writable by all users (mode {:04o})",
+            dir.display(),
+            mode & 0o7777
+        ));
+    }
+    None
 }
 
 /// The admin base URL and the `admin.tls` section that applies to it.
@@ -1565,14 +1710,18 @@ fn admin_url<'a>(
     Ok((url, tls))
 }
 
+/// `SHIELD_ADMIN_TOKEN` (trimmed), when set and not blank.
+fn env_token() -> Option<Token> {
+    let t = std::env::var(TOKEN_ENV).ok()?;
+    let t = t.trim();
+    (!t.is_empty()).then(|| Token(t.to_string()))
+}
+
 /// The token: `SHIELD_ADMIN_TOKEN`, else `secrets/admin-token` next to
 /// the config. Returns it with a description of where it came from.
 fn read_token(config_path: &Path) -> anyhow::Result<(Token, String)> {
-    if let Ok(t) = std::env::var(TOKEN_ENV) {
-        let t = t.trim();
-        if !t.is_empty() {
-            return Ok((Token(t.to_string()), TOKEN_ENV.to_string()));
-        }
+    if let Some(t) = env_token() {
+        return Ok((t, TOKEN_ENV.to_string()));
     }
     let file = std::path::absolute(config_path)?
         .parent()
@@ -1983,6 +2132,70 @@ mod tests {
             "{a:?}"
         );
         assert!(a.starts_with('\''), "{a}");
+    }
+
+    /// The trust rule for an implicit `./shield.yaml` (owner checks with
+    /// fake uids: tests cannot chown).
+    #[cfg(unix)]
+    #[test]
+    fn cwd_config_owner_and_mode_rule() {
+        let me = 501;
+        // Owned by this user or root, not writable by group / others.
+        for (uid, mode) in [
+            (me, 0o100600),
+            (me, 0o100644),
+            (0, 0o100644),
+            (me, 0o100400),
+        ] {
+            assert_eq!(cwd_file_problem(uid, mode, me), None, "{uid} {mode:o}");
+        }
+        assert_eq!(
+            cwd_file_problem(1002, 0o100600, me).as_deref(),
+            Some("it is owned by uid 1002, not by you (uid 501) or root")
+        );
+        for mode in [0o100664, 0o100620, 0o100666, 0o100602] {
+            let why = cwd_file_problem(me, mode, me).unwrap();
+            assert!(
+                why.starts_with("it is writable by its group or by others (mode 06"),
+                "{why}"
+            );
+        }
+        // Root running the command: root-owned files are its own.
+        assert_eq!(cwd_file_problem(0, 0o100600, 0), None);
+        assert!(cwd_file_problem(501, 0o100600, 0).is_some());
+
+        let d = Path::new("/work/dir");
+        for (uid, mode) in [(me, 0o40755), (me, 0o40775), (0, 0o40755), (me, 0o40700)] {
+            assert_eq!(cwd_dir_problem(d, uid, mode, me), None, "{uid} {mode:o}");
+        }
+        assert_eq!(
+            cwd_dir_problem(d, 1002, 0o40755, me).as_deref(),
+            Some("its directory /work/dir is owned by uid 1002, not by you (uid 501) or root")
+        );
+        // World-writable, sticky (/tmp) or not.
+        assert_eq!(
+            cwd_dir_problem(Path::new("/tmp"), 0, 0o41777, me).as_deref(),
+            Some("its directory /tmp is writable by all users (mode 1777)")
+        );
+        assert!(cwd_dir_problem(d, me, 0o40777, me).is_some());
+    }
+
+    #[test]
+    fn only_the_last_resort_cwd_config_is_implicit() {
+        // (The test environment does not set SHIELD_CONFIG.)
+        if std::env::var_os(crate::setup::CONFIG_ENV).is_some_and(|v| !v.is_empty()) {
+            return;
+        }
+        assert!(implicit_cwd_config(None, Path::new("shield.yaml")));
+        assert!(!implicit_cwd_config(
+            Some(Path::new("shield.yaml")),
+            Path::new("shield.yaml")
+        ));
+        assert!(!implicit_cwd_config(
+            None,
+            Path::new("/etc/shield/shield.yaml")
+        ));
+        assert!(!implicit_cwd_config(None, Path::new("./shield.yaml")));
     }
 
     #[test]
