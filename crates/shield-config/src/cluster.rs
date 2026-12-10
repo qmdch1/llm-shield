@@ -19,7 +19,10 @@ use serde::{Deserialize, Serialize};
 use crate::duration::DurationSpec;
 
 /// Block-state replication between Shield instances (`cluster`). No peer
-/// and no listener = off.
+/// and no listener = off; when either is set both are required (an
+/// instance must receive its peers' changes as well as send its own).
+/// The protocol, its guarantees and its limits are described in the
+/// `shield-cluster` crate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClusterConfig {
@@ -37,10 +40,14 @@ pub struct ClusterConfig {
     #[serde(default)]
     pub tls: Option<ClusterTlsConfig>,
     /// File with the secret every instance of the cluster shares (at
-    /// least 32 bytes, mode 0600). Every message between peers is
-    /// authenticated with it (HMAC-SHA256 over a timestamp, a nonce and
-    /// the body); a message with a wrong or missing signature, an old
-    /// timestamp or a repeated nonce is refused.
+    /// least 32 bytes after surrounding whitespace, mode 0600 / 0400; a
+    /// file writable by group or others is refused like the history keys).
+    /// Every message between peers is authenticated with it (HMAC-SHA256
+    /// over a timestamp, a nonce, the sender's node name, the method, the
+    /// path and the body; responses too); a message with a wrong or
+    /// missing signature, a timestamp more than 30 s off, a repeated nonce
+    /// or an unknown sender is refused. Whoever holds it can block and
+    /// unblock any principal on every instance.
     #[serde(default)]
     pub secret_file: Option<PathBuf>,
     /// The other instances.
@@ -50,9 +57,11 @@ pub struct ClusterConfig {
     /// to repair what a lost message or a restart left out.
     #[serde(default = "d_sync_interval")]
     pub sync_interval: DurationSpec,
-    /// Changes kept per peer while it is unreachable. When the queue is
-    /// full the oldest change is dropped and counted; the next full
-    /// comparison repairs it. Must be > 0.
+    /// Changes kept per peer while it is unreachable (plus the batch being
+    /// sent). When the queue is full the oldest change is dropped and
+    /// counted; the next full comparison repairs dropped blocks and
+    /// releases (dropped strikes and auth failures are not repaired).
+    /// Must be > 0.
     #[serde(default = "d_queue_size")]
     pub queue_size: usize,
 }
@@ -103,6 +112,37 @@ impl ClusterConfig {
     }
 }
 
+/// A node name: 1..=64 characters of `[A-Za-z0-9._-]`.
+fn valid_node_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// `http://` URL whose host is loopback (`127.0.0.0/8`, `[::1]`,
+/// `localhost`), checked on the host itself (not a prefix, so
+/// `http://localhost.example` is not loopback).
+fn loopback_http(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 fn d_sync_interval() -> DurationSpec {
     DurationSpec(std::time::Duration::from_secs(60))
 }
@@ -123,6 +163,20 @@ pub(crate) fn validate(cfg: &ClusterConfig, errors: &mut Vec<String>) {
     if cfg.sync_interval.0 < std::time::Duration::from_secs(5) {
         errors.push("cluster.sync_interval must be at least 5s".into());
     }
+    if cfg.listen.is_none() {
+        errors.push(
+            "cluster needs cluster.listen: the address the other instances send their changes to"
+                .into(),
+        );
+    }
+    if cfg.peers.is_empty() {
+        errors.push("cluster needs at least one entry in cluster.peers".into());
+    }
+    if let Some(node) = &cfg.node {
+        if !valid_node_name(node) {
+            errors.push("cluster.node must be 1..=64 characters of [A-Za-z0-9._-]".into());
+        }
+    }
     if cfg.secret_file.is_none() {
         errors.push(
             "cluster needs cluster.secret_file: the secret shared by every instance \
@@ -139,12 +193,7 @@ pub(crate) fn validate(cfg: &ClusterConfig, errors: &mut Vec<String>) {
     }
     let mut names = std::collections::HashSet::new();
     for (i, p) in cfg.peers.iter().enumerate() {
-        let name_ok = !p.name.is_empty()
-            && p.name.len() <= 64
-            && p.name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
-        if !name_ok {
+        if !valid_node_name(&p.name) {
             errors.push(format!(
                 "cluster.peers[{i}].name must be 1..=64 characters of [A-Za-z0-9._-]"
             ));
@@ -161,10 +210,7 @@ pub(crate) fn validate(cfg: &ClusterConfig, errors: &mut Vec<String>) {
                 p.name
             ));
         }
-        let loopback_http = p.url.starts_with("http://127.0.0.1")
-            || p.url.starts_with("http://localhost")
-            || p.url.starts_with("http://[::1]");
-        if !(p.url.starts_with("https://") || loopback_http) {
+        if !(p.url.starts_with("https://") || loopback_http(&p.url)) {
             errors.push(format!(
                 "cluster.peers[{i}].url must be https:// (http:// only for loopback): {:?}",
                 p.url
@@ -226,5 +272,51 @@ mod tests {
         }
         // Loopback needs no TLS (tests, a local tunnel).
         load("cluster: { listen: '127.0.0.1:9443', secret_file: /k, peers: [ { name: b, url: 'http://127.0.0.1:9444' } ] }\n").unwrap();
+    }
+
+    #[test]
+    fn listener_peers_names_and_loopback_urls() {
+        let base = "listen: '127.0.0.1:9443', secret_file: /k";
+        for (bad, want) in [
+            (
+                "cluster: { secret_file: /k, peers: [ { name: b, url: 'https://b:1' } ] }\n"
+                    .to_string(),
+                "cluster.listen",
+            ),
+            (format!("cluster: {{ {base} }}\n"), "cluster.peers"),
+            (
+                format!("cluster: {{ {base}, node: 'a b', peers: [ {{ name: b, url: 'https://b:1' }} ] }}\n"),
+                "cluster.node must be",
+            ),
+            (
+                format!("cluster: {{ {base}, peers: [ {{ name: b, url: 'http://localhost.example.com:1' }} ] }}\n"),
+                "must be https://",
+            ),
+            (
+                format!("cluster: {{ {base}, peers: [ {{ name: b, url: 'http://127.0.0.1@evil:1' }} ] }}\n"),
+                "must be https://",
+            ),
+            (
+                format!("cluster: {{ {base}, queue_size: 0, sync_interval: 1s, peers: [ {{ name: b, url: 'https://b:1' }} ] }}\n"),
+                "queue_size",
+            ),
+        ] {
+            let err = load(&bad).unwrap_err().to_string();
+            assert!(err.contains(want), "{bad}: {err}");
+        }
+        for ok in [
+            "http://localhost:9444",
+            "http://LOCALHOST:9444/",
+            "http://127.0.0.2:9444",
+            "http://[::1]:9444",
+        ] {
+            load(&format!(
+                "cluster: {{ {base}, node: shield-01, peers: [ {{ name: b, url: '{ok}' }} ] }}\n"
+            ))
+            .unwrap();
+        }
+        assert!(super::loopback_http("http://[::1]"));
+        assert!(!super::loopback_http("https://127.0.0.1:1"));
+        assert!(!super::loopback_http("http://10.0.0.1:1"));
     }
 }
