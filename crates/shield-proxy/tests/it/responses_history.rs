@@ -304,12 +304,16 @@ async fn history_survives_a_restart() {
     drop(h);
     let text = std::fs::read_to_string(dir.state()).unwrap();
     let file: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(file["version"], 2);
+    assert_eq!(file["version"], 3);
+    assert!(
+        file["mac"].as_str().is_some_and(|m| m.len() == 64),
+        "{text}"
+    );
     // The inspected text (the input, and the output as the client got it)
     // is sealed: none of it, masked or not, is readable in the file.
     assert!(!text.contains(FIRST_HALF), "{text}");
     assert!(!text.contains("[REDACTED]") && !text.contains("sk-live-123"));
-    assert_eq!(file["texts"].as_array().unwrap().len(), 2, "{text}");
+    assert_eq!(file["body"]["texts"].as_array().unwrap().len(), 2, "{text}");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -328,41 +332,53 @@ async fn history_survives_a_restart() {
     assert_eq!(body["previous_response_id"], "resp_up0");
 }
 
+/// Version 1 and 2 state files (no MAC) are not loaded: Shield starts
+/// without bindings and keeps the file aside; an old id is unknown (404),
+/// so the client resends its history, and new conversations work.
 #[tokio::test]
-async fn version_1_state_file_loads_and_keeps_working() {
-    let dir = Dir::new();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let v1 = json!({"version": 1, "entries": [{"id": "resp_legacy1", "owner": "key:test-key",
-        "upstream": "resp_uplegacy", "created": now, "model": "m"}]});
-    std::fs::write(dir.state(), v1.to_string()).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir.state(), std::fs::Permissions::from_mode(0o600)).unwrap();
+async fn unauthenticated_state_files_are_set_aside() {
+    for version in [1, 2] {
+        let dir = Dir::new();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let old = json!({"version": version, "entries": [{"id": "resp_legacy1",
+            "owner": "key:test-key", "upstream": "resp_uplegacy", "created": now, "model": "m"}]})
+        .to_string();
+        std::fs::write(dir.state(), &old).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.state(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let (h, state) = shield_on(&dir, Arc::new(TestBlockList::default())).await;
+        let (status, v) = turn(&h, FIRST_HALF, Some("resp_legacy1")).await;
+        assert_eq!(status, 404, "{v}");
+        assert_eq!(v["error"]["code"], "previous_response_not_found");
+        assert_eq!(h.up.hits(), 0);
+        let kept: Vec<PathBuf> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("responses-state.json.rejected.")
+            })
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        // A new conversation works and is saved as version 3; the kept
+        // file is left alone.
+        let (status, v) = turn(&h, FIRST_HALF, None).await;
+        assert_eq!(status, 200, "{v}");
+        state.flush_state();
+        let file: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.state()).unwrap()).unwrap();
+        assert_eq!(file["version"], 3);
+        assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), old);
     }
-    let (h, state) = shield_on(&dir, Arc::new(TestBlockList::default())).await;
-    // The old binding: continued with an empty history.
-    let (status, v) = turn(&h, FIRST_HALF, Some("resp_legacy1")).await;
-    assert_eq!(status, 200, "{v}");
-    let (_, body) = h.up.last();
-    assert_eq!(body["previous_response_id"], "resp_uplegacy");
-    // Its continuation has a history from now on.
-    let (status, _) = turn(&h, SECOND_HALF, Some(&id_of(&v))).await;
-    assert_eq!(status, 403);
-    // Another principal still cannot use it.
-    let (status, _) = h
-        .create_as(
-            OTHER_KEY,
-            json!({"model":"m","input":"x","previous_response_id":"resp_legacy1"}),
-        )
-        .await;
-    assert_eq!(status, 404);
-    state.flush_state();
-    let file: Value = serde_json::from_str(&std::fs::read_to_string(dir.state()).unwrap()).unwrap();
-    assert_eq!(file["version"], 2, "rewritten in the new format");
 }
 
 #[tokio::test]
