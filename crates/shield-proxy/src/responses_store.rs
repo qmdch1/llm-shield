@@ -52,27 +52,46 @@
 //! file-backed history database the bindings and their history are
 //! written to [`STATE_FILE`] next to it (atomic 0600 writes, stale temp
 //! file cleanup and write back-off of [`crate::state_file`], like the risk
-//! and quota state; a file writable by group or others is not loaded) and
-//! loaded on start; otherwise they live in memory and a restart makes
-//! earlier ids unknown (the client then resends its history). Version 1
-//! files (bindings without history) load with an empty history.
+//! and quota state) and loaded on start; otherwise they live in memory and
+//! a restart makes earlier ids unknown (the client then resends its
+//! history).
 //!
-//! The history text in the file is sealed (AES-256-GCM, each entry once,
-//! its role as associated data) with a key derived from
+//! # State file (version 3)
+//!
+//! `{"version":3,"body":{...},"mac":"<64 hex>"}`, written in exactly this
+//! layout. The body holds a generation counter (one more than the file
+//! this process last wrote or loaded), the save time, every history entry
+//! once (`texts`: its text sealed with AES-256-GCM, its role as associated
+//! data) and the bindings (owner, upstream id, `previous`, `decoy` ...,
+//! each listing its window by index into `texts`). The MAC (HMAC-SHA256)
+//! covers every byte before it, so no binding field, sealed text, index or
+//! count can be changed, moved to another conversation, reordered or cut
+//! off. Both keys are derived (each with its own label) from
 //! `history.raw_encryption_key_file` when configured, else from
 //! [`KEY_FILE`] next to the state file (32 random bytes, created 0600 by
-//! the first save, mode and owner checked like the history key files). Without
-//! a usable key nothing is persisted (bindings stay in memory). A file
-//! that does not decrypt with the current key (a lost or replaced key, an
-//! edited file) is ignored as a whole: Shield starts without bindings, so
-//! clients get 404 and resend their history rather than continue without
-//! its inspection.
+//! the first save, mode and owner checked like the history key files).
+//! Without a usable key nothing is persisted (bindings stay in memory).
+//!
+//! A file is not loaded when it is not a regular file, is writable by
+//! group or others, is too large, unreadable or corrupt, has another
+//! version (versions 1 and 2 had no MAC: refused as well), fails the MAC
+//! (edited, truncated, written with another key, or no key to check it),
+//! was saved more than [`MAX_CLOCK_SKEW_S`] in the future, is older than
+//! the file this process last wrote or loaded at that path, or does not
+//! decrypt. Shield then starts without bindings (clients get 404 and
+//! resend their history, which is inspected in full, rather than continue
+//! without its inspection), logs one warning and renames the file to
+//! `<state file>.rejected.<unix time>` so the next save does not replace
+//! it. Expired bindings (and ones created in the future) are dropped on
+//! load: an older file put back while Shield is stopped (the generation
+//! is only remembered within a process) brings back at most bindings
+//! younger than `stored_ttl_h`, exactly as Shield wrote them.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, TryLockError};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, TryLockError};
 use std::time::Instant;
 
 use hmac::{Hmac, KeyInit, Mac};
@@ -86,17 +105,35 @@ use crate::state_file::{sweep_stale_tmp, write_atomic_with, FailureLog, SaveBack
 
 /// Name of the persisted state file (next to the history database).
 pub(crate) const STATE_FILE: &str = "responses-state.json";
-/// Largest state file read (a larger one is ignored). A full store at the
+/// Largest state file read (a larger one is refused). A full store at the
 /// defaults writes well under half of it (history budget plus bindings).
 const MAX_STATE_READ: u64 = 256 * 1024 * 1024;
-/// Version written; version 1 (no history) is still read.
-const STATE_VERSION: u32 = 2;
-/// Key of the history text in the state file (next to it, 0600, created on
-/// first use) when no `history.raw_encryption_key_file` is configured.
+/// Version written and read (1 and 2 had no MAC and are refused).
+const STATE_VERSION: u32 = 3;
+/// Key of the state file (next to it, 0600, created on first use) when no
+/// `history.raw_encryption_key_file` is configured.
 pub(crate) const KEY_FILE: &str = "responses-state.key";
-/// Domain separation of the state-file key (the raw-body key it may be
-/// derived from also encrypts stored prompts).
-const KEY_DOMAIN: &[u8] = b"shield.responses-state.v2";
+/// Domain separation of the key that seals the history text (the raw-body
+/// key it may be derived from also encrypts stored prompts; unchanged
+/// since version 2), also the prefix of its associated data.
+const CIPHER_DOMAIN: &[u8] = b"shield.responses-state.v2";
+/// Domain separation of the key of the file MAC.
+const MAC_DOMAIN: &[u8] = b"shield.responses-state.v3.mac";
+/// Start of a version 3 file, up to its body.
+const V3_PREFIX: &[u8] = br#"{"version":3,"body":"#;
+/// Between the body and the hex MAC.
+const MAC_FIELD: &[u8] = br#","mac":""#;
+/// End of the file.
+const V3_END: &[u8] = br#""}"#;
+/// MAC field, 64 hex digits and the end.
+const MAC_TRAILER_LEN: usize = MAC_FIELD.len() + 64 + V3_END.len();
+/// A file saved further in the future than this is refused.
+pub(crate) const MAX_CLOCK_SKEW_S: u64 = 300;
+/// Refused files are renamed to `<state file>.rejected.<unix time>`.
+const REJECTED_SUFFIX: &str = ".rejected";
+/// The MAC check failed.
+const INTEGRITY_FAILED: &str =
+    "responses state file fails its integrity check (edited, truncated or written with another key)";
 
 /// Longest entry kept (JSON-escaped bytes): its two edges.
 pub(crate) const MAX_ENTRY_BYTES: usize = 2 * ENTRY_EDGE_BYTES;
@@ -382,14 +419,46 @@ struct Inner {
     budget: usize,
     ttl_s: u64,
     state_path: Option<PathBuf>,
-    /// Encrypts the history text of the state file: set at start from an
-    /// existing key, or at the first save that creates [`KEY_FILE`].
-    cipher: OnceLock<Cipher>,
+    /// Keys of the state file: set at start from an existing key, or at
+    /// the first save that creates [`KEY_FILE`].
+    keys: OnceLock<Keys>,
     /// [`KEY_FILE`] to create at the first save (no key existed at start).
     key_file: Option<PathBuf>,
+    /// Generation of the state file this process last wrote or loaded
+    /// (shared by every store of the same path in the process).
+    generation: Arc<Mutex<Generation>>,
     dirty: AtomicBool,
     save_backoff: SaveBackoff,
     save_lock: Mutex<()>,
+}
+
+/// The two keys of the state file, derived from one base key.
+struct Keys {
+    /// Seals the history text.
+    cipher: Cipher,
+    /// Keyed MAC of the whole file (cloned per use).
+    mac: Hmac<Sha256>,
+}
+
+/// The last state file this process wrote or loaded at one path: a file
+/// with a lower generation, or the same generation and another MAC, is an
+/// older copy put back (refused).
+#[derive(Debug, Default)]
+struct Generation {
+    /// 0: none yet.
+    n: u64,
+    mac: Option<[u8; 32]>,
+}
+
+/// The generation record of `path` (one per path and process).
+fn generation_of(path: &Path) -> Arc<Mutex<Generation>> {
+    static ALL: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<Generation>>>>> =
+        LazyLock::new(Mutex::default);
+    ALL.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(path.to_path_buf())
+        .or_default()
+        .clone()
 }
 
 #[derive(Default)]
@@ -471,9 +540,10 @@ pub(crate) fn valid_id(id: &str) -> bool {
 
 impl Store {
     /// A store for `cfg`; `state_path` when bindings are persisted, with
-    /// the history text encrypted by a key derived from `raw_key_file`
-    /// (`history.raw_encryption_key_file`) or from [`KEY_FILE`] next to
-    /// the state file. Without a usable key nothing is persisted.
+    /// the history text encrypted and the file authenticated by keys
+    /// derived from `raw_key_file` (`history.raw_encryption_key_file`) or
+    /// from [`KEY_FILE`] next to the state file. Without a usable key
+    /// nothing is persisted.
     pub(crate) fn new(
         cfg: &ResponsesApiConfig,
         state_path: Option<PathBuf>,
@@ -489,7 +559,7 @@ impl Store {
         budget: usize,
     ) -> Self {
         let mut state_path = state_path.filter(|_| cfg.persist);
-        let cipher = OnceLock::new();
+        let keys = OnceLock::new();
         let mut key_file = None;
         if let Some(path) = &state_path {
             // A key that exists is loaded (and checked) now; a missing key
@@ -505,10 +575,10 @@ impl Store {
                     None
                 }
             };
-            match key.map(|k| k.map_err(|e| e.to_string()).and_then(derive_cipher)) {
+            match key.map(|k| k.map_err(|e| e.to_string()).and_then(derive_keys)) {
                 None => {}
-                Some(Ok(c)) => {
-                    let _ = cipher.set(c);
+                Some(Ok(k)) => {
+                    let _ = keys.set(k);
                 }
                 Some(Err(e)) => {
                     // Fail closed: no conversation text on disk unencrypted.
@@ -525,20 +595,24 @@ impl Store {
                 tracing::info!(target: "shield::responses", removed, path = %path.display(), "removed stale responses state temp files");
             }
         }
+        let generation = state_path.as_deref().map(generation_of).unwrap_or_default();
         let inner = Inner {
             map: Mutex::new(Map::default()),
             max: cfg.max_stored_responses.max(1),
             budget,
             ttl_s: cfg.stored_ttl_h.saturating_mul(3600),
             state_path,
-            cipher,
+            keys,
             key_file,
+            generation,
             dirty: AtomicBool::new(false),
             save_backoff: SaveBackoff::default(),
             save_lock: Mutex::new(()),
         };
-        if let Some(file) = inner.state_path.as_deref().and_then(read_state) {
-            inner.load(file);
+        if let Some(path) = inner.state_path.as_deref() {
+            if let Err(reason) = inner.load(path) {
+                set_aside(path, &reason);
+            }
         }
         Self {
             inner: Arc::new(inner),
@@ -675,34 +749,74 @@ impl Inner {
         }
     }
 
-    /// Loads a state file read at start (oldest first, so eviction keeps
-    /// the newest).
-    fn load(&self, file: StateIn) {
+    /// Loads the state file at start (oldest bindings first, so eviction
+    /// keeps the newest). `Err`: why the file is refused (nothing is
+    /// loaded; see the module docs). A missing file is `Ok`.
+    fn load(&self, path: &Path) -> Result<(), String> {
+        let Some(data) = read_file(path)? else {
+            return Ok(());
+        };
+        let Some((signed, mac)) = split_v3(&data) else {
+            return Err(not_v3(&data));
+        };
+        let Some(keys) = self.keys.get() else {
+            return Err(format!(
+                "responses state file cannot be verified without its key ({KEY_FILE} is missing)"
+            ));
+        };
+        let mut check = keys.mac.clone();
+        check.update(signed);
+        if check.verify_slice(&mac).is_err() {
+            return Err(INTEGRITY_FAILED.into());
+        }
+        let body: BodyIn = serde_json::from_slice(&signed[V3_PREFIX.len()..])
+            .map_err(|e| format!("responses state file is corrupt ({e})"))?;
         let now = now_s();
-        let mut pool: Vec<Arc<Entry>> = Vec::with_capacity(file.texts.len());
-        for e in file.texts {
-            let opened = self
-                .cipher
-                .get()
-                .map(|c| c.open_str(&e.sealed, &aad(e.role)));
-            let Some(Ok(text)) = opened else {
-                // Another key (lost or replaced key file) or an edited file.
-                let path = self.state_path.as_deref().unwrap_or(Path::new(STATE_FILE));
-                tracing::warn!(target: "shield::responses", path = %path.display(), "responses state file does not decrypt with the current key; starting without stored-response bindings");
-                return;
+        let latest = now.saturating_add(MAX_CLOCK_SKEW_S);
+        if body.saved > latest {
+            return Err(format!(
+                "responses state file was saved in the future (at {}, now {now})",
+                body.saved
+            ));
+        }
+        // Held until the file is accepted (a store of the same path saving
+        // meanwhile waits).
+        let mut generation = self.generation.lock().unwrap_or_else(|e| e.into_inner());
+        if body.generation < generation.n {
+            return Err(format!(
+                "responses state file is older than the one this process last wrote or loaded \
+                 (generation {} < {})",
+                body.generation, generation.n
+            ));
+        }
+        if body.generation == generation.n && generation.mac.is_some_and(|m| m != mac) {
+            return Err(format!(
+                "responses state file is not the one this process last wrote or loaded \
+                 (generation {}, other content)",
+                body.generation
+            ));
+        }
+        let mut pool: Vec<Arc<Entry>> = Vec::with_capacity(body.texts.len());
+        for e in body.texts {
+            let Ok(text) = keys.cipher.open_str(&e.sealed, &aad(e.role)) else {
+                return Err("responses state file does not decrypt with the current key".into());
             };
-            // Clipped again: the file may have been edited.
+            // Clipped again (the MAC already rules out edits).
             let entry = Entry::new(e.role, &text);
             if entry.text == text && !entry.is_gap() {
                 let _ = entry.sealed.set(e.sealed);
             }
             pool.push(entry);
         }
-        let mut entries = file.entries;
+        let mut entries = body.entries;
         entries.sort_by_key(|e| e.binding.created);
         let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
         for e in entries {
-            if self.expired(&e.binding, now) || !valid_id(&e.id) || !valid_id(&e.binding.upstream) {
+            if self.expired(&e.binding, now)
+                || e.binding.created > latest
+                || !valid_id(&e.id)
+                || !valid_id(&e.binding.upstream)
+            {
                 continue;
             }
             let mut binding = e.binding;
@@ -718,6 +832,9 @@ impl Inner {
             }
         }
         self.evict(&mut map);
+        generation.n = body.generation;
+        generation.mac = Some(mac);
+        Ok(())
     }
 
     fn persist(&self, wait: bool) {
@@ -773,8 +890,8 @@ impl Inner {
                 .map(|(id, b)| (id.clone(), b.clone()))
                 .collect()
         };
-        let cipher = match self.cipher.get() {
-            Some(c) => c,
+        let keys = match self.keys.get() {
+            Some(k) => k,
             None => {
                 // First save without a key: create it (0600) now.
                 let Some(kf) = &self.key_file else {
@@ -782,9 +899,9 @@ impl Inner {
                 };
                 let created = shield_history::crypto::load_or_create_key_file(kf)
                     .map_err(|e| e.to_string())
-                    .and_then(derive_cipher);
+                    .and_then(derive_keys);
                 match created {
-                    Ok(c) => self.cipher.get_or_init(|| c),
+                    Ok(k) => self.keys.get_or_init(|| k),
                     Err(e) => {
                         self.dirty.store(true, Ordering::Release);
                         return Err(std::io::Error::other(e));
@@ -794,31 +911,148 @@ impl Inner {
         };
         // Sealed before the file is opened: an encryption failure writes
         // nothing (never plain text).
-        let state = match StateOut::of(&snapshot, cipher) {
+        let mut body = match BodyOut::of(&snapshot, &keys.cipher) {
             Ok(s) => s,
             Err(e) => {
                 self.dirty.store(true, Ordering::Release);
                 return Err(e);
             }
         };
-        let result = write_atomic_with(path, &[], |f, _| {
-            let mut w = std::io::BufWriter::new(f);
-            serde_json::to_writer(&mut w, &state).map_err(std::io::Error::other)?;
-            w.flush()
-        });
-        if result.is_err() {
-            self.dirty.store(true, Ordering::Release);
+        let mut generation = self.generation.lock().unwrap_or_else(|e| e.into_inner());
+        body.generation = generation.n.saturating_add(1);
+        body.saved = now_s();
+        match write_state(path, &body, &keys.mac) {
+            Ok(mac) => {
+                generation.n = body.generation;
+                generation.mac = Some(mac);
+                Ok(())
+            }
+            Err(e) => {
+                self.dirty.store(true, Ordering::Release);
+                Err(e)
+            }
         }
-        result
     }
 }
 
-/// The state file as written: every history entry once (`texts`, its
-/// text sealed with AES-256-GCM, the role as associated data), each
-/// binding listing its window by index.
+/// Writes `body` as a version 3 state file: [`V3_PREFIX`], the body, the
+/// MAC of everything before it ([`MAC_FIELD`], 64 lowercase hex digits)
+/// and [`V3_END`]. Streamed (the MAC is computed while writing). Returns
+/// the MAC.
+fn write_state(path: &Path, body: &BodyOut<'_>, mac: &Hmac<Sha256>) -> std::io::Result<[u8; 32]> {
+    let mut tag = [0u8; 32];
+    write_atomic_with(path, &[], |f, _| {
+        let mut w = MacWriter {
+            inner: std::io::BufWriter::new(f),
+            mac: mac.clone(),
+        };
+        w.write_all(V3_PREFIX)?;
+        serde_json::to_writer(&mut w, body).map_err(std::io::Error::other)?;
+        let MacWriter { inner: mut w, mac } = w;
+        tag = mac.finalize().into_bytes().into();
+        w.write_all(MAC_FIELD)?;
+        w.write_all(hex::encode(tag).as_bytes())?;
+        w.write_all(V3_END)?;
+        w.flush()
+    })?;
+    Ok(tag)
+}
+
+/// Feeds everything written to a MAC.
+struct MacWriter<W> {
+    inner: W,
+    mac: Hmac<Sha256>,
+}
+
+impl<W: Write> Write for MacWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.mac.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// `(signed bytes, MAC)` of a file in the version 3 layout: the signed
+/// bytes are everything before [`MAC_FIELD`] (starting with
+/// [`V3_PREFIX`]). `None` when the layout does not match.
+fn split_v3(data: &[u8]) -> Option<(&[u8], [u8; 32])> {
+    if !data.starts_with(V3_PREFIX) {
+        return None;
+    }
+    let at = data
+        .len()
+        .checked_sub(MAC_TRAILER_LEN)
+        .filter(|&at| at >= V3_PREFIX.len())?;
+    let (signed, trailer) = data.split_at(at);
+    let digits = trailer.strip_prefix(MAC_FIELD)?.strip_suffix(V3_END)?;
+    let mut mac = [0u8; 32];
+    hex::decode_to_slice(digits, &mut mac).ok()?;
+    Some((signed, mac))
+}
+
+/// Why a file not in the version 3 layout is refused.
+fn not_v3(data: &[u8]) -> String {
+    #[derive(Deserialize)]
+    struct Version {
+        version: u32,
+    }
+    if data.starts_with(V3_PREFIX) {
+        return INTEGRITY_FAILED.into();
+    }
+    match serde_json::from_slice::<Version>(data) {
+        Ok(Version {
+            version: STATE_VERSION,
+        }) => INTEGRITY_FAILED.into(),
+        Ok(Version {
+            version: v @ (1 | 2),
+        }) => {
+            format!("responses state file has version {v}, which has no integrity protection")
+        }
+        Ok(Version { version: v }) => {
+            format!("responses state file has an unsupported version ({v})")
+        }
+        Err(e) => format!("responses state file is corrupt ({e})"),
+    }
+}
+
+/// Logs (once) why the state file at `path` is refused and renames it to
+/// `<path>.rejected.<unix time>` (`.<n>` appended when taken), so the
+/// next save does not replace it.
+fn set_aside(path: &Path, reason: &str) {
+    let mut base = path.as_os_str().to_owned();
+    base.push(format!("{REJECTED_SUFFIX}.{}", now_s()));
+    let kept = (0..1000)
+        .map(|n| {
+            let mut p = base.clone();
+            if n > 0 {
+                p.push(format!(".{n}"));
+            }
+            PathBuf::from(p)
+        })
+        .find(|p| std::fs::symlink_metadata(p).is_err())
+        .ok_or_else(|| std::io::Error::other("too many rejected state files"))
+        .and_then(|p| std::fs::rename(path, &p).map(|()| p));
+    match kept {
+        Ok(kept) => {
+            tracing::warn!(target: "shield::responses", path = %path.display(), kept = %kept.display(), "{reason}; starting without stored-response bindings (the file is kept as {})", kept.display());
+        }
+        Err(e) => {
+            tracing::warn!(target: "shield::responses", path = %path.display(), error = %e, "{reason}; starting without stored-response bindings (the file cannot be moved aside, the next save replaces it)");
+        }
+    }
+}
+
+/// The body of the state file as written: generation, save time, every
+/// history entry once (`texts`, its text sealed with AES-256-GCM, the
+/// role as associated data), each binding listing its window by index.
 #[derive(Serialize)]
-struct StateOut<'a> {
-    version: u32,
+struct BodyOut<'a> {
+    generation: u64,
+    saved: u64,
     texts: Vec<SealedOut<'a>>,
     entries: Vec<StateEntryOut<'a>>,
 }
@@ -835,20 +1069,28 @@ struct SealedIn {
     sealed: String,
 }
 
-/// Associated data of a sealed entry: binds its role.
+/// Associated data of a sealed entry: binds its role. Its binding and
+/// position are bound by the file MAC: an entry is shared by the bindings
+/// of a chain and sealed once for all later saves (its index changes from
+/// save to save), so they cannot be part of its associated data.
 fn aad(role: Role) -> Vec<u8> {
     let name = serde_json::to_string(&role).unwrap_or_default();
-    [KEY_DOMAIN, b":", name.as_bytes()].concat()
+    [CIPHER_DOMAIN, b":", name.as_bytes()].concat()
 }
 
-/// The state-file cipher derived from a 256-bit key (the raw-body key or
+/// The state-file keys derived from a 256-bit key (the raw-body key or
 /// [`KEY_FILE`]; both read with the mode and owner checks of the history
-/// key files).
-fn derive_cipher(base: [u8; 32]) -> Result<Cipher, String> {
-    let mut m = Hmac::<Sha256>::new_from_slice(&base).map_err(|e| e.to_string())?;
-    m.update(KEY_DOMAIN);
-    let key: [u8; 32] = m.finalize().into_bytes().into();
-    Ok(Cipher::new(&key))
+/// key files), each with its own label.
+fn derive_keys(base: [u8; 32]) -> Result<Keys, String> {
+    let derive = |label: &[u8]| -> Result<[u8; 32], String> {
+        let mut m = Hmac::<Sha256>::new_from_slice(&base).map_err(|e| e.to_string())?;
+        m.update(label);
+        Ok(m.finalize().into_bytes().into())
+    };
+    Ok(Keys {
+        cipher: Cipher::new(&derive(CIPHER_DOMAIN)?),
+        mac: Hmac::<Sha256>::new_from_slice(&derive(MAC_DOMAIN)?).map_err(|e| e.to_string())?,
+    })
 }
 
 #[derive(Serialize)]
@@ -860,7 +1102,9 @@ struct StateEntryOut<'a> {
     history: Vec<u32>,
 }
 
-impl<'a> StateOut<'a> {
+impl<'a> BodyOut<'a> {
+    /// The body of `snapshot` (generation and save time set by the
+    /// caller).
     fn of(snapshot: &'a [(String, Binding)], cipher: &Cipher) -> std::io::Result<Self> {
         let mut index: HashMap<usize, u32> = HashMap::new();
         let mut texts: Vec<&'a Entry> = Vec::new();
@@ -891,20 +1135,20 @@ impl<'a> StateOut<'a> {
             })
             .collect::<std::io::Result<_>>()?;
         Ok(Self {
-            version: STATE_VERSION,
+            generation: 0,
+            saved: 0,
             texts,
             entries,
         })
     }
 }
 
-/// The state file as read (version 1 has no `texts` and no `history`).
+/// The body as read (after its MAC was checked).
 #[derive(Deserialize)]
-struct StateIn {
-    version: u32,
-    #[serde(default)]
+struct BodyIn {
+    generation: u64,
+    saved: u64,
     texts: Vec<SealedIn>,
-    #[serde(default)]
     entries: Vec<StateEntryIn>,
 }
 
@@ -917,50 +1161,37 @@ struct StateEntryIn {
     binding: Binding,
 }
 
-/// Reads the state file; `None` (with a warning unless it does not exist)
-/// when missing, not a regular file, writable by group or others, too big,
-/// unreadable, corrupt or of another version. Version 1 loads with empty
-/// histories.
-fn read_state(path: &Path) -> Option<StateIn> {
-    let warn = |what: &str| {
-        tracing::warn!(target: "shield::responses", path = %path.display(), "{what}; starting without stored-response bindings");
-        None
-    };
+/// The bytes of the state file; `Ok(None)` when it does not exist, `Err`
+/// (why it is refused) when it is not a regular file, writable by group or
+/// others, too large or unreadable.
+fn read_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(e) => return warn(&format!("cannot read responses state file ({e})")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read responses state file ({e})")),
     };
     if !meta.file_type().is_file() {
-        return warn("responses state file is not a regular file");
+        return Err("responses state file is not a regular file".into());
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         // It holds conversation text and decides who owns which response.
         if meta.permissions().mode() & 0o022 != 0 {
-            return warn("responses state file is writable by group or others");
+            return Err("responses state file is writable by group or others".into());
         }
     }
     if meta.len() > MAX_STATE_READ {
-        return warn("responses state file is too large");
+        return Err("responses state file is too large".into());
     }
     let mut data = Vec::new();
-    let read =
-        std::fs::File::open(path).and_then(|f| f.take(MAX_STATE_READ + 1).read_to_end(&mut data));
-    if let Err(e) = read {
-        return warn(&format!("cannot read responses state file ({e})"));
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_STATE_READ + 1).read_to_end(&mut data))
+        .map_err(|e| format!("cannot read responses state file ({e})"))?;
+    if data.len() as u64 > MAX_STATE_READ {
+        return Err("responses state file is too large".into());
     }
-    match serde_json::from_slice::<StateIn>(&data) {
-        Ok(mut s) if s.version == 1 => {
-            s.texts.clear();
-            s.entries.iter_mut().for_each(|e| e.history.clear());
-            Some(s)
-        }
-        Ok(s) if s.version == STATE_VERSION => Some(s),
-        Ok(_) => warn("responses state file has an unsupported version"),
-        Err(e) => warn(&format!("responses state file is corrupt ({e})")),
-    }
+    Ok(Some(data))
 }
 
 /// Groups chat segments of one turn into history entries: one per message
@@ -1033,6 +1264,247 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// Collects the warnings of `shield::responses` (messages only).
+    struct Warnings(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Message(String);
+            impl tracing::field::Visit for Message {
+                fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                    if f.name() == "message" {
+                        self.0 = format!("{v:?}");
+                    }
+                }
+            }
+            let meta = event.metadata();
+            if *meta.level() == tracing::Level::WARN && meta.target() == "shield::responses" {
+                let mut m = Message(String::new());
+                event.record(&mut m);
+                self.0.lock().unwrap().push(m.0);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// Runs `f` and returns its result with the warnings it logged.
+    fn warnings<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        let logged = Arc::new(Mutex::new(Vec::new()));
+        let out = tracing::subscriber::with_default(Warnings(logged.clone()), f);
+        let logged = logged.lock().unwrap().clone();
+        (out, logged)
+    }
+
+    /// A store of `path` and the warnings its start logged.
+    fn load_logged(path: &Path) -> (Store, Vec<String>) {
+        warnings(|| Store::new(&cfg(10, 1), Some(path.to_path_buf()), None))
+    }
+
+    /// Writes `data` 0600.
+    fn write_private(path: &Path, data: &[u8]) {
+        std::fs::write(path, data).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    /// The base key of the store in `dir` (created like the first save).
+    fn key_of(dir: &Dir) -> [u8; 32] {
+        shield_history::crypto::load_or_create_key_file(&dir.0.join(KEY_FILE)).unwrap()
+    }
+
+    /// `signed` (starting with [`V3_PREFIX`]) completed with its MAC under
+    /// `base`, as Shield writes it.
+    fn sign(mut signed: Vec<u8>, base: [u8; 32]) -> Vec<u8> {
+        let mut m = derive_keys(base).unwrap().mac;
+        m.update(&signed);
+        let mac: [u8; 32] = m.finalize().into_bytes().into();
+        signed.extend_from_slice(MAC_FIELD);
+        signed.extend_from_slice(hex::encode(mac).as_bytes());
+        signed.extend_from_slice(V3_END);
+        signed
+    }
+
+    /// Writes a version 3 file of `body` with a valid MAC under `base`.
+    fn write_signed(path: &Path, base: [u8; 32], body: &serde_json::Value) {
+        let mut signed = V3_PREFIX.to_vec();
+        signed.extend_from_slice(body.to_string().as_bytes());
+        write_private(path, &sign(signed, base));
+    }
+
+    /// The parsed body of the state file.
+    fn body_of(path: &Path) -> serde_json::Value {
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(v["version"], 3);
+        v["body"].clone()
+    }
+
+    /// The body as written (field order of [`BodyOut`]), to edit a file
+    /// byte-exactly.
+    #[derive(Serialize, Deserialize)]
+    struct BodyEdit {
+        generation: u64,
+        saved: u64,
+        texts: Vec<TextEdit>,
+        entries: Vec<EntryEdit>,
+    }
+
+    #[derive(Clone, Serialize, Deserialize)]
+    struct TextEdit {
+        role: Role,
+        sealed: String,
+    }
+
+    #[derive(Clone, Serialize, Deserialize)]
+    struct EntryEdit {
+        id: String,
+        #[serde(flatten)]
+        binding: Binding,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        history: Vec<u32>,
+    }
+
+    /// One edit of a body.
+    type Edit = Box<dyn Fn(&mut BodyEdit)>;
+
+    impl BodyEdit {
+        fn entry(&mut self, id: &str) -> &mut EntryEdit {
+            self.entries.iter_mut().find(|e| e.id == id).unwrap()
+        }
+    }
+
+    /// `file` with its body changed by `edit`: with the original MAC
+    /// (`resign: None`, forged without the key) or a valid one.
+    fn edit_file(
+        file: &[u8],
+        resign: Option<[u8; 32]>,
+        edit: impl FnOnce(&mut BodyEdit),
+    ) -> Vec<u8> {
+        let (signed, _) = split_v3(file).unwrap();
+        let mut body: BodyEdit = serde_json::from_slice(&signed[V3_PREFIX.len()..]).unwrap();
+        edit(&mut body);
+        let mut out = V3_PREFIX.to_vec();
+        serde_json::to_writer(&mut out, &body).unwrap();
+        match resign {
+            Some(base) => sign(out, base),
+            None => {
+                out.extend_from_slice(&file[file.len() - MAC_TRAILER_LEN..]);
+                out
+            }
+        }
+    }
+
+    /// Files set aside next to `path`, sorted.
+    fn rejected(path: &Path) -> Vec<PathBuf> {
+        let prefix = format!(
+            "{}{REJECTED_SUFFIX}.",
+            path.file_name().unwrap().to_string_lossy()
+        );
+        let mut v: Vec<PathBuf> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(&prefix)
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// A restart: the process forgets the generation of `path`.
+    fn restart(path: &Path) {
+        *generation_of(path).lock().unwrap() = Generation::default();
+    }
+
+    /// Asserts that a start with `bytes` at `path` refuses the file: no
+    /// bindings, one warning naming `why` and where the file is kept, the
+    /// file kept aside unchanged. Returns the kept file.
+    fn assert_refused(path: &Path, bytes: &[u8], why: &str) -> PathBuf {
+        write_private(path, bytes);
+        let before = rejected(path);
+        let (s, warns) = load_logged(path);
+        assert_eq!(s.len(), 0, "{why}");
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        assert!(warns[0].contains(why), "expected {why:?}: {warns:?}");
+        assert!(
+            warns[0].contains("; starting without stored-response bindings (the file is kept as "),
+            "{warns:?}"
+        );
+        assert!(!path.exists(), "moved aside");
+        let new: Vec<PathBuf> = rejected(path)
+            .into_iter()
+            .filter(|p| !before.contains(p))
+            .collect();
+        assert_eq!(new.len(), 1, "{new:?}");
+        assert_eq!(std::fs::read(&new[0]).unwrap(), bytes);
+        assert!(
+            warns[0].contains(&new[0].display().to_string()),
+            "{warns:?}"
+        );
+        new[0].clone()
+    }
+
+    /// [`assert_refused`], then the kept file is removed.
+    fn assert_refused_once(path: &Path, bytes: &[u8], why: &str) {
+        let kept = assert_refused(path, bytes, why);
+        std::fs::remove_file(kept).unwrap();
+    }
+
+    /// A saved state of two conversations: `resp_a` (`key:a`) and its
+    /// continuation `resp_b` (with a decoy), and `resp_c` (`key:c`).
+    /// Returns the file.
+    fn saved_fixture(path: &Path) -> Vec<u8> {
+        let s = Store::new(&cfg(10, 1), Some(path.to_path_buf()), None);
+        s.bind(
+            "resp_a",
+            with_history("key:a", "up_a", vec![Entry::new(Role::User, "FIRST")]),
+        );
+        s.set_output("resp_a", "up_a", "ANSWER");
+        let Lookup::Owned(a) = s.lookup("resp_a", "key:a") else {
+            panic!()
+        };
+        let mut h = a.history;
+        h.push(Entry::new(Role::User, "SECOND"));
+        s.bind(
+            "resp_b",
+            Binding {
+                previous: Some("resp_a".into()),
+                decoy: Some("decoy_tool".into()),
+                ..with_history("key:a", "up_b", h)
+            },
+        );
+        s.bind(
+            "resp_c",
+            with_history("key:c", "up_c", vec![Entry::new(Role::User, "OTHER")]),
+        );
+        s.persist(true);
+        std::fs::read(path).unwrap()
+    }
+
+    /// Index in `texts` of the entry with `text`.
+    fn text_index(store: &Store, body: &BodyEdit, id: &str, owner: &str, text: &str) -> u32 {
+        let Lookup::Owned(b) = store.lookup(id, owner) else {
+            panic!()
+        };
+        let at = b.history.iter().position(|e| e.text == text).unwrap();
+        body.entries.iter().find(|e| e.id == id).unwrap().history[at]
     }
 
     #[test]
@@ -1294,8 +1766,7 @@ mod tests {
         // Each entry once, and sealed: no conversation text in the file.
         assert!(!text.contains("SHARED-FIRST"), "{text}");
         assert!(!text.contains("answer one"), "{text}");
-        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(v["version"], 2);
+        let v = body_of(&path);
         assert_eq!(v["texts"].as_array().unwrap().len(), 4, "{text}");
         #[cfg(unix)]
         {
@@ -1325,42 +1796,433 @@ mod tests {
         assert_eq!(s2.history_bytes(), s.history_bytes());
     }
 
+    /// A save writes version 3 (generation, save time, MAC); a restart
+    /// loads it and the chains go on, the generation continuing from the
+    /// file's.
     #[test]
-    fn version_1_files_load_with_empty_history() {
+    fn v3_round_trip_keeps_chains_across_restarts() {
+        let dir = Dir::new();
+        let path = dir.0.join(STATE_FILE);
+        let before = now_s();
+        let file = saved_fixture(&path);
+        assert!(file.starts_with(V3_PREFIX));
+        assert!(split_v3(&file).is_some());
+        let text = String::from_utf8(file.clone()).unwrap();
+        assert!(
+            !text.contains("FIRST") && !text.contains("ANSWER"),
+            "{text}"
+        );
+        let body = body_of(&path);
+        assert_eq!(body["generation"], 1);
+        let saved = body["saved"].as_u64().unwrap();
+        assert!(saved >= before && saved <= now_s(), "{saved}");
+
+        for restarted in [false, true] {
+            if restarted {
+                restart(&path);
+            }
+            let (s, warns) = load_logged(&path);
+            assert!(warns.is_empty(), "{warns:?}");
+            assert_eq!(s.len(), 3);
+            let Lookup::Owned(b) = s.lookup("resp_b", "key:a") else {
+                panic!()
+            };
+            assert_eq!(texts(&b.history), ["FIRST", "ANSWER", "SECOND"]);
+            assert_eq!(b.previous.as_deref(), Some("resp_a"));
+            assert_eq!(b.decoy.as_deref(), Some("decoy_tool"));
+            assert_eq!(b.upstream, "up_b");
+            assert!(matches!(
+                s.lookup("resp_c", "key:a"),
+                Lookup::NotFound { foreign: true }
+            ));
+        }
+
+        // The chain goes on after the restart.
+        let s = Store::new(&cfg(10, 1), Some(path.clone()), None);
+        let Lookup::Owned(b) = s.lookup("resp_b", "key:a") else {
+            panic!()
+        };
+        let mut h = b.history;
+        h.push(Entry::new(Role::User, "THIRD"));
+        s.bind(
+            "resp_d",
+            Binding {
+                previous: Some("resp_b".into()),
+                ..with_history("key:a", "up_d", h)
+            },
+        );
+        s.persist(true);
+        assert_eq!(body_of(&path)["generation"], 2);
+        restart(&path);
+        let s = Store::new(&cfg(10, 1), Some(path.clone()), None);
+        let Lookup::Owned(d) = s.lookup("resp_d", "key:a") else {
+            panic!()
+        };
+        assert_eq!(texts(&d.history), ["FIRST", "ANSWER", "SECOND", "THIRD"]);
+        s.remove("resp_a");
+        s.persist(true);
+        assert_eq!(body_of(&path)["generation"], 3);
+        assert!(rejected(&path).is_empty());
+    }
+
+    /// Any change to a binding (or to the generation and save time) without
+    /// the key fails the MAC: the file is refused and kept aside.
+    #[test]
+    fn tampered_bindings_are_refused() {
+        let dir = Dir::new();
+        let path = dir.0.join(STATE_FILE);
+        let file = saved_fixture(&path);
+        // The edits below change only what they name.
+        assert_eq!(edit_file(&file, None, |_| {}), file);
+        let edits: Vec<(&str, Edit)> = vec![
+            (
+                "owner",
+                Box::new(|b| b.entry("resp_c").binding.owner = "key:a".into()),
+            ),
+            (
+                "upstream",
+                Box::new(|b| b.entry("resp_b").binding.upstream = "up_x".into()),
+            ),
+            (
+                "previous",
+                Box::new(|b| b.entry("resp_b").binding.previous = Some("resp_c".into())),
+            ),
+            (
+                "previous removed",
+                Box::new(|b| b.entry("resp_b").binding.previous = None),
+            ),
+            (
+                "decoy",
+                Box::new(|b| b.entry("resp_b").binding.decoy = Some("other".into())),
+            ),
+            (
+                "decoy removed",
+                Box::new(|b| b.entry("resp_b").binding.decoy = None),
+            ),
+            (
+                "created",
+                Box::new(|b| b.entry("resp_a").binding.created += 3600),
+            ),
+            (
+                "model",
+                Box::new(|b| b.entry("resp_a").binding.model = Some("n".into())),
+            ),
+            ("id", Box::new(|b| b.entry("resp_c").id = "resp_z".into())),
+            (
+                "history cleared",
+                Box::new(|b| b.entry("resp_b").history.clear()),
+            ),
+            (
+                "binding removed",
+                Box::new(|b| b.entries.retain(|e| e.id != "resp_a")),
+            ),
+            (
+                "binding added",
+                Box::new(|b| {
+                    let mut e = b.entry("resp_c").clone();
+                    e.id = "resp_new".into();
+                    e.binding.owner = "key:a".into();
+                    b.entries.push(e);
+                }),
+            ),
+            ("generation", Box::new(|b| b.generation += 1)),
+            ("save time", Box::new(|b| b.saved -= 1)),
+        ];
+        for (what, edit) in &edits {
+            let forged = edit_file(&file, None, edit);
+            assert_ne!(forged, file, "{what}");
+            assert_refused_once(&path, &forged, INTEGRITY_FAILED);
+        }
+        // The original still loads.
+        write_private(&path, &file);
+        assert_eq!(Store::new(&cfg(10, 1), Some(path.clone()), None).len(), 3);
+
+        // The MAC is what stops it: the same edit with a valid MAC (only
+        // possible with the key) loads after a restart.
+        restart(&path);
+        let key = key_of(&dir);
+        write_private(&path, &edit_file(&file, Some(key), &*edits[0].1));
+        let s = Store::new(&cfg(10, 1), Some(path.clone()), None);
+        assert!(matches!(s.lookup("resp_c", "key:a"), Lookup::Owned(_)));
+    }
+
+    /// Sealed entries cannot be reordered, moved to another conversation
+    /// or dropped: the MAC covers their position and every binding's index
+    /// list (their associated data binds only the role).
+    #[test]
+    fn moved_or_reordered_sealed_entries_are_refused() {
+        let dir = Dir::new();
+        let path = dir.0.join(STATE_FILE);
+        let file = saved_fixture(&path);
+        let s = Store::new(&cfg(10, 1), Some(path.clone()), None);
+        let (signed, _) = split_v3(&file).unwrap();
+        let body: BodyEdit = serde_json::from_slice(&signed[V3_PREFIX.len()..]).unwrap();
+        let first = text_index(&s, &body, "resp_a", "key:a", "FIRST") as usize;
+        let second = text_index(&s, &body, "resp_b", "key:a", "SECOND") as usize;
+        let other = text_index(&s, &body, "resp_c", "key:c", "OTHER");
+        drop(s);
+        let swap_texts = move |b: &mut BodyEdit| b.texts.swap(first, second);
+        let moves: Vec<(&str, Edit)> = vec![
+            ("texts swapped (same role)", Box::new(swap_texts)),
+            (
+                "entry of another conversation",
+                Box::new(move |b| b.entry("resp_a").history = vec![other]),
+            ),
+            (
+                "history reordered",
+                Box::new(|b| b.entry("resp_b").history.reverse()),
+            ),
+            (
+                "text replaced by another",
+                Box::new(move |b| b.texts[first] = b.texts[second].clone()),
+            ),
+            ("text dropped", Box::new(|b| drop(b.texts.pop()))),
+        ];
+        for (what, edit) in &moves {
+            let forged = edit_file(&file, None, edit);
+            assert_ne!(forged, file, "{what}");
+            assert_refused_once(&path, &forged, INTEGRITY_FAILED);
+        }
+
+        // Without the MAC a same-role swap would load (the associated data
+        // binds only the role) ...
+        let key = key_of(&dir);
+        restart(&path);
+        write_private(&path, &edit_file(&file, Some(key), swap_texts));
+        let s = Store::new(&cfg(10, 1), Some(path.clone()), None);
+        let Lookup::Owned(a) = s.lookup("resp_a", "key:a") else {
+            panic!()
+        };
+        assert_eq!(texts(&a.history), ["SECOND", "ANSWER"]);
+        // ... while a relabelled role does not decrypt even with a valid MAC.
+        restart(&path);
+        let relabel = |b: &mut BodyEdit| b.texts[first].role = Role::Tool;
+        assert_refused_once(
+            &path,
+            &edit_file(&file, Some(key), relabel),
+            "responses state file does not decrypt with the current key",
+        );
+    }
+
+    /// A truncated file, or one with any single byte changed, is refused.
+    #[test]
+    fn truncated_or_flipped_files_are_refused() {
+        let dir = Dir::new();
+        let path = dir.0.join(STATE_FILE);
+        let file = saved_fixture(&path);
+        for len in [
+            0,
+            1,
+            V3_PREFIX.len() - 1,
+            V3_PREFIX.len(),
+            file.len() / 2,
+            file.len() - MAC_TRAILER_LEN,
+            file.len() - 2,
+            file.len() - 1,
+        ] {
+            let why = if len < V3_PREFIX.len() {
+                "responses state file is corrupt"
+            } else {
+                INTEGRITY_FAILED
+            };
+            assert_refused_once(&path, &file[..len], why);
+        }
+        for at in 0..file.len() {
+            let mut flipped = file.clone();
+            flipped[at] ^= 0x01;
+            assert_refused_once(&path, &flipped, "responses state file ");
+        }
+        // Trailing data after the MAC is refused too.
+        let mut longer = file.clone();
+        longer.push(b'\n');
+        assert_refused_once(&path, &longer, INTEGRITY_FAILED);
+        write_private(&path, &file);
+        assert_eq!(Store::new(&cfg(10, 1), Some(path.clone()), None).len(), 3);
+    }
+
+    /// Within one process an older file (lower generation, or the same
+    /// generation with other content) is never loaded, and the next save
+    /// still counts up. After a restart an older file loads (the
+    /// documented limit), bounded by the expiry on load.
+    #[test]
+    fn older_generation_is_refused_within_a_process() {
+        let dir = Dir::new();
+        let path = dir.0.join(STATE_FILE);
+        let s = Store::new(&cfg(10, 1), Some(path.clone()), None);
+        s.bind("resp_a", b("key:a", "up_a"));
+        s.persist(true);
+        let gen1 = std::fs::read(&path).unwrap();
+        s.remove("resp_a");
+        s.bind("resp_b", b("key:a", "up_b"));
+        s.persist(true);
+        let gen2 = std::fs::read(&path).unwrap();
+        assert_eq!(body_of(&path)["generation"], 2);
+
+        // The deleted binding cannot be brought back by the older file.
+        let kept = assert_refused(
+            &path,
+            &gen1,
+            "responses state file is older than the one this process last wrote or loaded \
+             (generation 1 < 2)",
+        );
+        // Another file of the same generation (only possible with the key).
+        let key = key_of(&dir);
+        let other = edit_file(&gen2, Some(key), |b| b.entry("resp_b").binding.model = None);
+        assert_refused_once(
+            &path,
+            &other,
+            "responses state file is not the one this process last wrote or loaded \
+             (generation 2, other content)",
+        );
+        // The current file loads again.
+        write_private(&path, &gen2);
+        let s2 = Store::new(&cfg(10, 1), Some(path.clone()), None);
+        assert_eq!(s2.len(), 1);
+        assert!(matches!(
+            s2.lookup("resp_a", "key:a"),
+            Lookup::NotFound { .. }
+        ));
+        // The store that started empty after a refusal writes a higher
+        // generation, and the refused file is still there.
+        std::fs::remove_file(&path).unwrap();
+        let s3 = Store::new(&cfg(10, 1), Some(path.clone()), None);
+        s3.bind("resp_c", b("key:a", "up_c"));
+        s3.persist(true);
+        assert_eq!(body_of(&path)["generation"], 3);
+        assert_eq!(std::fs::read(&kept).unwrap(), gen1);
+
+        // Across a restart the generation is not known: the older file
+        // loads, but only with bindings that have not expired.
+        restart(&path);
+        write_private(&path, &gen1);
+        assert_eq!(Store::new(&cfg(10, 1), Some(path.clone()), None).len(), 1);
+    }
+
+    /// Files without a MAC (versions 1 and 2), of an unknown version, not
+    /// JSON, or not in the exact version 3 layout are refused and kept
+    /// aside; the next save does not replace them.
+    #[test]
+    fn unauthenticated_versions_are_refused() {
         let dir = Dir::new();
         let path = dir.0.join(STATE_FILE);
         let now = now_s();
         let v1 = serde_json::json!({"version": 1, "entries": [
-            {"id": "resp_old", "owner": "key:a", "upstream": "up_old", "created": now, "model": "m"},
-            {"id": "resp_bad", "owner": "key:a", "upstream": "../x", "created": now}
+            {"id": "resp_old", "owner": "key:a", "upstream": "up_old", "created": now}
         ]});
-        write_atomic_with(&path, v1.to_string().as_bytes(), |f, d| f.write_all(d)).unwrap();
+        let sealed = derive_keys(key_of(&dir))
+            .unwrap()
+            .cipher
+            .seal_str("old text", &aad(Role::User))
+            .unwrap();
+        let v2 = serde_json::json!({"version": 2,
+            "texts": [{"role": "user", "sealed": sealed}],
+            "entries": [{"id": "resp_old", "owner": "key:a", "upstream": "up_old",
+                         "created": now, "history": [0]}]});
+        let kept1 = assert_refused(
+            &path,
+            v1.to_string().as_bytes(),
+            "responses state file has version 1, which has no integrity protection",
+        );
+        let kept2 = assert_refused(
+            &path,
+            v2.to_string().as_bytes(),
+            "responses state file has version 2, which has no integrity protection",
+        );
+        assert_ne!(kept1, kept2);
+        assert_refused_once(
+            &path,
+            br#"{"version": 4, "body": {}}"#,
+            "responses state file has an unsupported version (4)",
+        );
+        assert_refused_once(&path, b"{not json", "responses state file is corrupt");
+        assert_refused_once(&path, b"", "responses state file is corrupt");
+
+        // A valid file reformatted (same content, other bytes).
+        let file = saved_fixture(&path);
+        let pretty =
+            serde_json::to_vec_pretty(&serde_json::from_slice::<serde_json::Value>(&file).unwrap())
+                .unwrap();
+        assert_refused_once(&path, &pretty, INTEGRITY_FAILED);
+
+        // The next save writes version 3 and leaves the kept files alone.
         let s = Store::new(&cfg(10, 1), Some(path.clone()), None);
-        let Lookup::Owned(old) = s.lookup("resp_old", "key:a") else {
-            panic!()
+        s.bind("resp_new", b("key:a", "up_new"));
+        s.persist(true);
+        assert!(std::fs::read(&path).unwrap().starts_with(V3_PREFIX));
+        assert_eq!(std::fs::read(&kept1).unwrap(), v1.to_string().as_bytes());
+        assert_eq!(std::fs::read(&kept2).unwrap(), v2.to_string().as_bytes());
+    }
+
+    /// A file saved in the future (beyond the clock skew) is refused.
+    #[test]
+    fn future_save_time_is_refused() {
+        let dir = Dir::new();
+        let path = dir.0.join(STATE_FILE);
+        let key = key_of(&dir);
+        let now = now_s();
+        let body = |saved: u64| {
+            serde_json::json!({"generation": 1, "saved": saved, "texts": [],
+                "entries": [{"id": "resp_a", "owner": "key:a", "upstream": "up_a", "created": now}]})
         };
-        assert_eq!(old.upstream, "up_old");
-        assert!(old.history.is_empty());
-        assert_eq!(s.len(), 1);
-        // A continuation of it gets a history; the next write is version 2.
+        write_signed(&path, key, &body(now + MAX_CLOCK_SKEW_S + 3600));
+        let bytes = std::fs::read(&path).unwrap();
+        assert_refused_once(
+            &path,
+            &bytes,
+            "responses state file was saved in the future",
+        );
+        // Within the skew: loaded.
+        write_signed(&path, key, &body(now + 60));
+        assert_eq!(Store::new(&cfg(10, 1), Some(path.clone()), None).len(), 1);
+    }
+
+    /// Expired bindings, and bindings created in the future, are dropped
+    /// on load (with their history).
+    #[test]
+    fn expired_bindings_are_dropped_on_load() {
+        let dir = Dir::new();
+        let path = dir.0.join(STATE_FILE);
+        let s = Store::new(&cfg(10, 1), Some(path.clone()), None);
+        let mut old = with_history("key:a", "up_old", vec![Entry::new(Role::User, "OLD")]);
+        old.created = now_s() - 7200;
+        s.bind("resp_old", old);
         s.bind(
             "resp_new",
-            with_history("key:a", "up_new", vec![Entry::new(Role::User, "hi")]),
+            with_history("key:a", "up_new", vec![Entry::new(Role::User, "NEW")]),
         );
         s.persist(true);
-        let v: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(v["version"], 2);
-        // Unknown versions and corrupt files are ignored.
-        for bad in [r#"{"version": 3, "entries": []}"#, "{not json"] {
-            std::fs::write(&path, bad).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-            }
-            assert_eq!(Store::new(&cfg(10, 1), Some(path.clone()), None).len(), 0);
-        }
+        assert_eq!(
+            body_of(&path)["entries"].as_array().unwrap().len(),
+            2,
+            "written while not yet swept"
+        );
+        restart(&path);
+        let s2 = Store::new(&cfg(10, 1), Some(path.clone()), None);
+        assert_eq!(s2.len(), 1);
+        assert!(matches!(s2.lookup("resp_new", "key:a"), Lookup::Owned(_)));
+        assert_eq!(
+            s2.history_bytes(),
+            Entry::new(Role::User, "NEW").cost() + REF_COST
+        );
+        // No expiry (`stored_ttl_h: 0`): kept.
+        restart(&path);
+        assert_eq!(Store::new(&cfg(10, 0), Some(path.clone()), None).len(), 2);
+
+        // Created in the future (a valid MAC, so written by Shield with a
+        // wrong clock): dropped, the rest loads.
+        let key = key_of(&dir);
+        let now = now_s();
+        write_signed(
+            &path,
+            key,
+            &serde_json::json!({"generation": 9, "saved": now, "texts": [], "entries": [
+                {"id": "resp_future", "owner": "key:a", "upstream": "up_f", "created": now + 3600},
+                {"id": "resp_now", "owner": "key:a", "upstream": "up_n", "created": now}
+            ]}),
+        );
+        let s3 = Store::new(&cfg(10, 0), Some(path.clone()), None);
+        assert_eq!(s3.len(), 1);
+        assert!(matches!(s3.lookup("resp_now", "key:a"), Lookup::Owned(_)));
     }
 
     #[cfg(unix)]
@@ -1372,26 +2234,44 @@ mod tests {
         let s = Store::new(&cfg(10, 1), Some(path.clone()), None);
         s.bind("resp_a", b("key:a", "up_1"));
         s.persist(true);
+        let file = std::fs::read(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o620)).unwrap();
-        assert_eq!(Store::new(&cfg(10, 1), Some(path.clone()), None).len(), 0);
+        let (s, warns) = load_logged(&path);
+        assert_eq!(s.len(), 0);
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        assert!(warns[0].contains("responses state file is writable by group or others"));
+        let kept = rejected(&path);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), file);
+        // Put back with a safe mode, it loads.
+        std::fs::rename(&kept[0], &path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(Store::new(&cfg(10, 1), Some(path.clone()), None).len(), 1);
     }
 
+    /// Entries are clipped again and out-of-range indexes skipped on load
+    /// (defense in depth behind the MAC); a body that does not parse is
+    /// refused as a whole.
     #[test]
-    fn edited_state_files_stay_bounded() {
+    fn loaded_state_stays_bounded() {
         let dir = Dir::new();
         let path = dir.0.join(STATE_FILE);
         let now = now_s();
         let huge = "h".repeat(100_000);
-        let key = shield_history::crypto::load_or_create_key_file(&dir.0.join(KEY_FILE)).unwrap();
-        let cipher = derive_cipher(key).unwrap();
-        let sealed = cipher.seal_str(&huge, &aad(Role::User)).unwrap();
-        let v2 = serde_json::json!({"version": 2,
-            "texts": [{"role": "user", "sealed": sealed}],
-            "entries": [{"id": "resp_a", "owner": "key:a", "upstream": "up", "created": now,
-                         "history": [0, 0, 7, 0]}]});
-        write_atomic_with(&path, v2.to_string().as_bytes(), |f, d| f.write_all(d)).unwrap();
+        let key = key_of(&dir);
+        let sealed = derive_keys(key)
+            .unwrap()
+            .cipher
+            .seal_str(&huge, &aad(Role::User))
+            .unwrap();
+        write_signed(
+            &path,
+            key,
+            &serde_json::json!({"generation": 1, "saved": now,
+                "texts": [{"role": "user", "sealed": sealed}],
+                "entries": [{"id": "resp_a", "owner": "key:a", "upstream": "up", "created": now,
+                             "history": [0, 0, 7, 0]}]}),
+        );
         let s = Store::new(&cfg(10, 1), Some(path.clone()), None);
         let Lookup::Owned(a) = s.lookup("resp_a", "key:a") else {
             panic!()
@@ -1399,17 +2279,21 @@ mod tests {
         // Out-of-range index skipped; each entry clipped.
         assert_eq!(a.history.len(), 3);
         assert!(json_len(&a.history[0].text) <= MAX_ENTRY_BYTES + ELISION.len());
-        // An unknown role makes the file corrupt (ignored as a whole).
-        let bad = serde_json::json!({"version": 2, "texts": [{"role": "root", "sealed": "x"}],
-            "entries": []});
-        write_atomic_with(&path, bad.to_string().as_bytes(), |f, d| f.write_all(d)).unwrap();
-        assert_eq!(Store::new(&cfg(10, 1), Some(path.clone()), None).len(), 0);
+        // An unknown role: the body does not parse (refused as a whole).
+        write_signed(
+            &path,
+            key,
+            &serde_json::json!({"generation": 2, "saved": now,
+                "texts": [{"role": "root", "sealed": "x"}], "entries": []}),
+        );
+        let bytes = std::fs::read(&path).unwrap();
+        assert_refused_once(&path, &bytes, "responses state file is corrupt");
     }
 
     /// The history text is sealed with a key file created 0600 next to the
-    /// state file; another key (a replaced key file, or the raw-body key
-    /// configured later) or a changed role cannot read it, and Shield
-    /// starts without bindings rather than with history-less ones.
+    /// state file; a file written with another key (a replaced key file, or
+    /// the raw-body key configured later), or with no key left to check it,
+    /// is refused and kept aside (it loads again once its key is back).
     #[test]
     fn history_is_sealed_and_needs_its_key() {
         let dir = Dir::new();
@@ -1431,30 +2315,38 @@ mod tests {
             let mode = std::fs::metadata(&key).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
-        let file = std::fs::read_to_string(&path).unwrap();
-        assert!(!file.contains("PLANTED-SECRET"), "{file}");
+        let file = std::fs::read(&path).unwrap();
+        assert!(!String::from_utf8_lossy(&file).contains("PLANTED-SECRET"));
         assert_eq!(Store::new(&cfg(10, 1), Some(path.clone()), None).len(), 1);
 
-        // The role is bound: a sealed user entry relabelled as a tool
-        // result does not open.
-        let swapped = file.replacen("\"role\":\"user\"", "\"role\":\"tool\"", 1);
-        assert_ne!(swapped, file);
-        write_atomic_with(&path, swapped.as_bytes(), |f, d| f.write_all(d)).unwrap();
-        assert_eq!(Store::new(&cfg(10, 1), Some(path.clone()), None).len(), 0);
-        write_atomic_with(&path, file.as_bytes(), |f, d| f.write_all(d)).unwrap();
-
-        // A configured raw-body key derives another key.
+        // A configured raw-body key derives other keys.
         let raw = dir.0.join("raw.key");
         write_atomic_with(&raw, &[7u8; 32], |f, d| f.write_all(d)).unwrap();
-        assert_eq!(
-            Store::new(&cfg(10, 1), Some(path.clone()), Some(&raw)).len(),
-            0
-        );
+        write_private(&path, &file);
+        let (s, warns) = warnings(|| Store::new(&cfg(10, 1), Some(path.clone()), Some(&raw)));
+        assert_eq!(s.len(), 0);
+        assert_eq!(warns.len(), 1);
+        assert!(warns[0].contains(INTEGRITY_FAILED), "{warns:?}");
+        let kept = rejected(&path);
+        assert_eq!(kept.len(), 1);
+        // Back with its key: loads.
+        std::fs::rename(&kept[0], &path).unwrap();
+        assert_eq!(Store::new(&cfg(10, 1), Some(path.clone()), None).len(), 1);
 
-        // A replaced key file: the old file cannot be read.
+        // No key file left to check it.
+        let saved_key = std::fs::read(&key).unwrap();
         std::fs::remove_file(&key).unwrap();
-        write_atomic_with(&path, file.as_bytes(), |f, d| f.write_all(d)).unwrap();
-        assert_eq!(Store::new(&cfg(10, 1), Some(path.clone()), None).len(), 0);
+        assert_refused_once(
+            &path,
+            &file,
+            "responses state file cannot be verified without its key (responses-state.key is missing)",
+        );
+        // A replaced key file.
+        write_private(&key, &[3u8; 32]);
+        assert_refused_once(&path, &file, INTEGRITY_FAILED);
+        write_private(&key, &saved_key);
+        write_private(&path, &file);
+        assert_eq!(Store::new(&cfg(10, 1), Some(path.clone()), None).len(), 1);
     }
 
     /// The key file is created by the first save, not by merely starting
