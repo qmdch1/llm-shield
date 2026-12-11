@@ -131,7 +131,7 @@ ruzstd = { version = "0.9.1", default-features = false, features = ["std", "hash
 # and memchr are already in the tree (via image / png / tract): PDF LZW,
 # ZIP CRC checks and byte searches.
 quick-xml = { version = "0.42", default-features = false }
-weezl = "0.1.12"
+weezl = "0.2.1"
 crc32fast = "1.5"
 memchr = "2.8"
 # Audio (shield-media): pure Rust MP3 decoder (a safe port of minimp3,
