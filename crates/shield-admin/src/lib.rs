@@ -4,8 +4,12 @@
 //! [`Reloader`]).
 //!
 //! Entry point: [`router`], mounted by the binary on the separate admin
-//! listener (`listen.admin`). Every request needs `Authorization: Bearer
-//! <token>` and is written to `admin_access_log`.
+//! listener (`listen.admin`). Every API request needs `Authorization:
+//! Bearer <token>` and is written to `admin_access_log`. The only requests
+//! without a token are those for the files of the web console ([`console`],
+//! served only when [`AdminState::with_console`] was called): the page,
+//! its scripts and style sheet and its non-secret settings, which hold no
+//! data.
 //!
 //! # Access model
 //!
@@ -29,12 +33,18 @@
 //!
 //! A request is checked in this order (each step answers on its own):
 //!
-//! 1. security headers on every response (outermost);
-//! 2. browser signals and the `Host` name (below), then `admin.allowed_ips`
-//!    against the TCP peer (`ConnectInfo`, canonical form: an IPv4-mapped
-//!    IPv6 peer counts as IPv4; no `ConnectInfo` = outside): 403
-//!    `{"error":"forbidden","reason":"ip_not_allowed"}` before the token is
-//!    looked at. Rejections of this step are audited at most once a minute;
+//! 1. security headers on every response (outermost; the console's files
+//!    keep their own `Content-Type` and security headers);
+//! 2. browser signals (with the console enabled: except the console's own
+//!    requests, see "Browser protection" below) and the `Host` name, then
+//!    `admin.allowed_ips` against the TCP peer (`ConnectInfo`, canonical
+//!    form: an IPv4-mapped IPv6 peer counts as IPv4; no `ConnectInfo` =
+//!    outside): 403 `{"error":"forbidden","reason":"ip_not_allowed"}`
+//!    before the token is looked at. Rejections of this step are audited
+//!    at most once a minute. With the console enabled, its files
+//!    (`/console`, `/console/`, the scripts, the style sheet and
+//!    `/console/config.json`) are answered right after this step: no token,
+//!    no audit row, no lockout count; every other path goes on to step 3;
 //! 3. the failed-login lockout (429), then the token: first the admin
 //!    tokens (constant time over all of them); a bearer token that is none
 //!    of them goes to the single sign-on authenticator when one is set
@@ -131,16 +141,59 @@
 //! `Authorization` value or a one-time code.
 //!
 //! Browser protection (D106), checked before the token and for every
-//! request: the API has no browser UI, so a request with a browser signal
-//! (`Origin`, `Sec-Fetch-*`, a `Mozilla/` user agent, `Referer`, `Cookie`,
-//! ... see [`shield_core::browser`]) gets 403, and so does a request whose
-//! `Host` / `:authority` is not an IP literal, `localhost` /
+//! request: the API is not for browsers, so a request with a browser
+//! signal (`Origin`, `Sec-Fetch-*`, a `Mozilla/` user agent, `Referer`,
+//! `Cookie`, ... see [`shield_core::browser`]) gets 403
+//! `{"error":"forbidden","reason":"browser_request"}`, and so does a
+//! request whose `Host` / `:authority` is not an IP literal, `localhost` /
 //! `*.localhost`, a single-label name, the machine's host name or an
-//! [`AdminState::with_allowed_hosts`] entry (DNS rebinding). No CORS header
-//! is ever sent; preflights (`OPTIONS` with `Origin`) get 403.
+//! [`AdminState::with_allowed_hosts`] entry (`host_not_allowed`; DNS
+//! rebinding). No CORS header is ever sent; preflights (`OPTIONS` with
+//! `Origin`) get 403.
 //!
-//! Every response (including 401/403/404) carries `Cache-Control: no-store`,
-//! `X-Content-Type-Options: nosniff` and a non-HTML `Content-Type` (D105).
+//! The web console is the one exception to the browser-signal rule, and
+//! only when it is enabled ([`AdminState::with_console`],
+//! `admin.console.enabled`). A request with a browser signal then passes
+//! that rule when [`console::browser_request_allowed`] recognises it as
+//! one of the console's own requests, from Fetch Metadata that scripts
+//! cannot set:
+//!
+//! - the navigation to the page: `GET /console` or `/console/` with
+//!   `Sec-Fetch-Mode: navigate`, `Sec-Fetch-Dest: document` and
+//!   `Sec-Fetch-Site: none` (typed address, bookmark) or `same-origin`;
+//! - the page's scripts and style sheet: `GET` with `Sec-Fetch-Site:
+//!   same-origin` and the `Sec-Fetch-Dest` of that file;
+//! - the page's API calls: `GET` or `POST` to `/admin/*` (and `GET
+//!   /console/config.json`) with `Sec-Fetch-Site: same-origin`,
+//!   `Sec-Fetch-Mode` `same-origin` or `cors`, `Sec-Fetch-Dest: empty` and
+//!   `X-Shield-Console: 1` ([`console::CONSOLE_HEADER`]; another origin
+//!   cannot add it without a preflight, which is refused);
+//!
+//! on all three an `Origin`, when present, must name the request's own
+//! host and port, and each of these headers must appear once. Everything
+//! else with a browser signal stays refused exactly as without the
+//! console: links and frames from other sites, cross-site and same-site
+//! fetches, `no-cors` requests (images, forms), navigations to `/admin/*`,
+//! preflights, `PATCH` / `DELETE`, other console paths, and every request
+//! without `Sec-Fetch-Site` (browsers send Fetch Metadata only over HTTPS
+//! or to loopback; old browsers not at all). The exception never relaxes
+//! anything else: the `Host` names and `admin.allowed_ips` are checked
+//! for the console's requests as for all others, and its API calls take
+//! steps 3 to 6 like any client (lockout, token, the token's networks,
+//! second factor, role) and are audited the same way. Without the console
+//! [`console::browser_request_allowed`] is never called. The binary must
+//! not enable the console on a listener [`console::serve_check`] refuses
+//! (a non-loopback address without `admin.tls`).
+//!
+//! Every response (including 401/403/404) carries `Cache-Control: no-store`
+//! and `X-Content-Type-Options: nosniff`, and every API response a
+//! non-HTML `Content-Type` (D105). The console's files are HTML,
+//! JavaScript, CSS and JSON with a `Content-Security-Policy` that allows
+//! nothing but the listener's own scripts, style sheet and API
+//! (`default-src 'none'`, no inline code, `frame-ancestors 'none'`),
+//! `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and
+//! `Cross-Origin-Resource-Policy` / `Cross-Origin-Opener-Policy:
+//! same-origin`.
 //!
 //! Token rotation without a restart: the accepted tokens (with their
 //! roles, expiry, networks and TOTP secrets), the `Host` names,
@@ -175,7 +228,7 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use axum::extract::{ConnectInfo, Extension, MatchedPath, Path, Query, Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
@@ -729,6 +782,8 @@ pub struct AdminState {
     /// reloads).
     mfa: Arc<Mutex<MfaTable>>,
     metrics_cache: Arc<tokio::sync::Mutex<Option<(Instant, Value)>>>,
+    /// The web console (`admin.console`), see [`AdminState::with_console`].
+    console: Option<console::ConsoleSettings>,
 }
 
 /// Key of the status source that lists the optional components that are
@@ -761,7 +816,25 @@ impl AdminState {
             auth_failures: Arc::new(AuthThrottle::new()),
             mfa: Arc::new(Mutex::new(MfaTable::default())),
             metrics_cache: Arc::new(tokio::sync::Mutex::new(None)),
+            console: None,
         }
+    }
+
+    /// Serves the web console (`admin.console.enabled`, see [`console`])
+    /// under `/console/` and lets the console's own browser requests pass
+    /// the browser protection (the narrow exception of
+    /// [`console::browser_request_allowed`]; the crate docs say exactly
+    /// what changes). Set it before [`router`] is built, and only on a
+    /// listener [`console::serve_check`] accepts. Without it there is no
+    /// console route and every request with a browser signal is refused.
+    pub fn with_console(mut self, settings: console::ConsoleSettings) -> Self {
+        self.console = Some(settings);
+        self
+    }
+
+    /// The console settings when the console is served.
+    pub fn console(&self) -> Option<&console::ConsoleSettings> {
+        self.console.as_ref()
     }
 
     /// The handle a configuration reload uses to swap the tokens, `Host`
@@ -1315,16 +1388,19 @@ pub(crate) fn routes() -> rbac::Routes {
         .add(M::POST, "/admin/reload", reload)
 }
 
-/// Builds the admin router (all routes under `/admin`). Add routes in
-/// [`routes`] only, each with an entry in [`rbac::PERMISSIONS`].
+/// Builds the admin router (all routes under `/admin`, and the console's
+/// under `/console` when [`AdminState::with_console`] was called). Add API
+/// routes in `routes()` only, each with an entry in [`rbac::PERMISSIONS`].
 pub fn router(state: AdminState) -> Router {
     let guard = Arc::new(BrowserGuard::new(&state));
-    routes()
-        .into_router()
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            auth_and_audit,
-        ))
+    let api = routes().into_router().layer(middleware::from_fn_with_state(
+        state.clone(),
+        auth_and_audit,
+    ));
+    // The console's files are added after the token layer (they need no
+    // token and are not audited: they hold no data) and before the browser
+    // guard (the `Host` names and `admin.allowed_ips` apply to them).
+    console::mount(api, state.console.clone())
         // Outermost: runs before the token check.
         .layer(middleware::from_fn_with_state(guard, browser_guard))
         .with_state(state)
@@ -1333,15 +1409,21 @@ pub fn router(state: AdminState) -> Router {
 }
 
 /// D105: no caching of admin responses, no MIME sniffing, and a
-/// `Content-Type` that a browser cannot render as HTML.
+/// `Content-Type` that a browser cannot render as HTML. The console's
+/// files ([`console::is_console_response`]) keep their own `Content-Type`
+/// (HTML, JavaScript, CSS) and security headers.
 async fn harden_headers(req: Request, next: Next) -> Response {
     let mut resp = next.run(req).await;
+    let console = console::is_console_response(&resp);
     let h = resp.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    if console {
+        return resp;
+    }
     let safe = h
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -1406,6 +1488,9 @@ struct BrowserGuard {
     /// Millis since `start` of the last audit row, `u64::MAX` before the first.
     last_logged: AtomicU64,
     suppressed: AtomicU64,
+    /// The web console is served ([`AdminState::with_console`]): its own
+    /// browser requests may pass (see [`BrowserGuard::check`]).
+    console: bool,
 }
 
 impl BrowserGuard {
@@ -1417,17 +1502,32 @@ impl BrowserGuard {
             start: Instant::now(),
             last_logged: AtomicU64::new(u64::MAX),
             suppressed: AtomicU64::new(0),
+            console: state.console.is_some(),
         }
     }
 
     /// No browser signal, every `Host` / authority acceptable, and the
     /// peer in `admin.allowed_ips` (when set). Allocation-free for
     /// requests that pass with an IP-literal Host.
-    fn check(&self, uri: &Uri, headers: &HeaderMap, peer: Option<IpAddr>) -> Result<(), Rejected> {
+    ///
+    /// With the console served, a request with a browser signal passes the
+    /// first check only when [`console::browser_request_allowed`] says it
+    /// is one of the console's own requests; the `Host` and address checks
+    /// below apply to it unchanged. Without the console that function is
+    /// never called.
+    fn check(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+        peer: Option<IpAddr>,
+    ) -> Result<(), Rejected> {
         if let Some(signal) =
             browser_signal(headers.iter().map(|(n, v)| (n.as_str(), v.as_bytes())))
         {
-            return Err(Rejected::Browser(signal));
+            if !(self.console && console::browser_request_allowed(method, uri, headers)) {
+                return Err(Rejected::Browser(signal));
+            }
         }
         let access = self.access.0.load();
         let hosts = &access.hosts;
@@ -1589,7 +1689,7 @@ impl RequestFacts {
 }
 
 async fn browser_guard(State(g): State<Arc<BrowserGuard>>, req: Request, next: Next) -> Response {
-    match g.check(req.uri(), req.headers(), peer_of(&req)) {
+    match g.check(req.method(), req.uri(), req.headers(), peer_of(&req)) {
         Ok(()) => next.run(req).await,
         Err(why) => {
             g.record(&RequestFacts::of(&req), &why).await;
@@ -1797,8 +1897,7 @@ impl AuthThrottle {
 }
 
 /// True for requests that change state (audited before they run).
-fn is_mutating(method: &axum::http::Method, path: &str) -> bool {
-    use axum::http::Method;
+fn is_mutating(method: &Method, path: &str) -> bool {
     !(matches!(*method, Method::GET | Method::HEAD)
         || (*method == Method::POST && path == "/admin/audit/verify"))
 }

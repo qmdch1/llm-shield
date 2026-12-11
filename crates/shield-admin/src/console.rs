@@ -1,23 +1,29 @@
 //! Web console of the admin API (`admin.console`): a static page served by
 //! the admin listener itself under `/console/`, which uses the existing
 //! `/admin/*` API with the administrator's bearer token. No server-side
-//! session, no cookie, no login endpoint, no CORS header: the page is three
+//! session, no cookie, no login endpoint, no CORS header: the page is five
 //! embedded files plus [`ConsoleSettings`] (`/console/config.json`).
 //!
-//! # What this module provides
+//! # Turning it on
 //!
-//! - [`routes`] / [`mount`]: the console's routes (index, scripts, style
-//!   sheet, `config.json`). They need no token (they hold no data) and are
-//!   not audited; mount them inside the browser guard (the `Host`
-//!   allow-list and `admin.allowed_ips` apply) and outside the token check.
-//! - [`browser_request_allowed`]: the narrow exception to the browser guard
-//!   (D106) for the console's own requests. Whether the console is enabled
-//!   is the caller's concern: with `admin.console.enabled: false` the guard
-//!   must not call it at all, so nothing changes for such installations.
-//! - [`is_console_response`]: lets the outer header layer keep the console's
-//!   `Content-Type` (HTML, JavaScript, CSS) instead of forcing JSON.
-//! - [`serve_check`]: refuses a console on a non-loopback listener without
-//!   TLS.
+//! [`crate::AdminState::with_console`] with [`ConsoleSettings`], before
+//! [`crate::router`] is built, and only on a listener [`serve_check`]
+//! accepts (loopback, or `admin.tls`). The router then
+//!
+//! - mounts the console's routes after the token layer and before the
+//!   browser guard: the `Host` allow-list and `admin.allowed_ips` apply to
+//!   them, no token is needed and nothing is audited (they hold no data);
+//! - lets [`browser_request_allowed`] decide, inside the browser guard,
+//!   whether a request with a browser signal is one of the console's own
+//!   (the narrow exception to D106 below); everything else with a browser
+//!   signal is refused as before. Without the console the guard never
+//!   calls it, so nothing changes for such installations;
+//! - keeps the console files' own `Content-Type` (HTML, JavaScript, CSS)
+//!   and security headers in the outer header layer, which forces a JSON
+//!   `Content-Type` on everything else.
+//!
+//! The console's API calls then go through exactly the same lockout,
+//! token, second-factor, role and audit path as any other client.
 //!
 //! # Requests a browser may make (everything else stays refused)
 //!
@@ -129,21 +135,33 @@ pub const ASSETS: &[Asset] = &[
 /// Path of the non-secret settings the page reads before sign-in.
 pub const CONFIG_PATH: &str = "/console/config.json";
 
-/// Non-secret settings of `/console/config.json`.
+/// Non-secret settings of `/console/config.json` (anyone who may reach the
+/// listener can read them: no secret, no path, no configuration value
+/// beyond these three).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsoleSettings {
     language: MessageLanguage,
+    version: String,
     node: Option<String>,
 }
 
 impl ConsoleSettings {
-    /// `language`: initial language of the page; `node`: name of this
-    /// instance shown in the header (`None`: not shown).
+    /// `language`: initial language of the page (the user can switch);
+    /// `node`: name of this instance shown in the header (`None` or blank:
+    /// not shown). The version shown is this crate's (the workspace
+    /// version) unless [`ConsoleSettings::with_version`] replaces it.
     pub fn new(language: MessageLanguage, node: Option<String>) -> Self {
         Self {
             language,
+            version: env!("CARGO_PKG_VERSION").to_string(),
             node: node.filter(|n| !n.trim().is_empty()),
         }
+    }
+
+    /// The version shown in the page's footer (e.g. the binary's own).
+    pub fn with_version(mut self, version: impl Into<String>) -> Self {
+        self.version = version.into();
+        self
     }
 
     /// From `admin.console` (its `language`, else `messages.language`) and
@@ -157,14 +175,14 @@ impl ConsoleSettings {
         Self::new(console.language.unwrap_or(messages_language), node)
     }
 
-    /// `{"language":"ko"|"en","version":"<crate version>","node":<name or null>}`.
+    /// `{"language":"ko"|"en","version":"<version>","node":<name or null>}`.
     pub fn config_json(&self) -> String {
         serde_json::json!({
             "language": match self.language {
                 MessageLanguage::Ko => "ko",
                 MessageLanguage::En => "en",
             },
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": self.version,
             "node": self.node,
         })
         .to_string()
@@ -174,19 +192,19 @@ impl ConsoleSettings {
 /// Response extension of every response the console's routes produce (see
 /// [`is_console_response`]).
 #[derive(Debug, Clone, Copy)]
-pub struct ConsoleResponse;
+pub(crate) struct ConsoleResponse;
 
 /// The response was produced by one of the console's routes: its
 /// `Content-Type` (HTML, JavaScript, CSS, JSON) and security headers are
 /// final. The admin API's outer header layer, which forces a JSON
 /// `Content-Type` on everything else, must keep them for these.
-pub fn is_console_response(resp: &Response) -> bool {
+pub(crate) fn is_console_response(resp: &Response) -> bool {
     resp.extensions().get::<ConsoleResponse>().is_some()
 }
 
 /// Sets the console's security headers on `h` (every console response
 /// carries them).
-pub fn set_security_headers(h: &mut HeaderMap) {
+pub(crate) fn set_security_headers(h: &mut HeaderMap) {
     for (name, value) in [
         (header::CONTENT_SECURITY_POLICY, CONTENT_SECURITY_POLICY),
         (header::X_FRAME_OPTIONS, "DENY"),
@@ -223,7 +241,7 @@ fn respond(content_type: &'static str, body: Body) -> Response {
 /// mount them inside the browser guard and outside the token check (see
 /// [`mount`]). `GET` only (axum answers `HEAD` too, and 405 for other
 /// methods).
-pub fn routes<S>(settings: ConsoleSettings) -> Router<S>
+pub(crate) fn routes<S>(settings: ConsoleSettings) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
@@ -255,7 +273,7 @@ where
 /// of the router merged in, and both routers have the default one, so the
 /// console router must be the receiver; unrouted paths then keep the
 /// API's (layered) fallback and its token check.
-pub fn mount<S>(api: Router<S>, settings: Option<ConsoleSettings>) -> Router<S>
+pub(crate) fn mount<S>(api: Router<S>, settings: Option<ConsoleSettings>) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
@@ -290,7 +308,9 @@ enum Kind {
     /// A script or style sheet with this `Sec-Fetch-Dest`.
     Asset(&'static str),
     /// `/admin/*` (`post`: true) or [`CONFIG_PATH`] (`GET` only).
-    Api { post: bool },
+    Api {
+        post: bool,
+    },
     Other,
 }
 
@@ -428,6 +448,11 @@ mod tests {
     }
     use Want::*;
 
+    /// Request headers, in order (repeats allowed).
+    type Hdrs = Vec<(&'static str, String)>;
+    /// Name, method, path, headers, expected answer.
+    type Case = (&'static str, &'static str, &'static str, Hdrs, Want);
+
     fn check(method: &str, path: &str, hdrs: &[(&str, &str)]) -> bool {
         let uri: Uri = path.parse().unwrap();
         let mut h = HeaderMap::new();
@@ -441,7 +466,7 @@ mod tests {
     }
 
     /// What Chromium sends for the address typed into the address bar.
-    fn nav(site: &str) -> Vec<(&'static str, String)> {
+    fn nav(site: &str) -> Hdrs {
         vec![
             ("host", HOST.into()),
             ("sec-fetch-site", site.into()),
@@ -454,7 +479,7 @@ mod tests {
         ]
     }
 
-    fn script(site: &str, dest: &str) -> Vec<(&'static str, String)> {
+    fn script(site: &str, dest: &str) -> Hdrs {
         vec![
             ("host", HOST.into()),
             ("sec-fetch-site", site.into()),
@@ -465,7 +490,7 @@ mod tests {
     }
 
     /// The console's `fetch` (mode `same-origin`).
-    fn api(site: &str) -> Vec<(&'static str, String)> {
+    fn api(site: &str) -> Hdrs {
         vec![
             ("host", HOST.into()),
             ("sec-fetch-site", site.into()),
@@ -477,18 +502,18 @@ mod tests {
         ]
     }
 
-    fn with(mut base: Vec<(&'static str, String)>, add: &[(&'static str, &str)]) -> Vec<(&'static str, String)> {
+    fn with(mut base: Hdrs, add: &[(&'static str, &str)]) -> Hdrs {
         for (n, v) in add {
             base.push((n, v.to_string()));
         }
         base
     }
 
-    fn without(base: Vec<(&'static str, String)>, name: &str) -> Vec<(&'static str, String)> {
+    fn without(base: Hdrs, name: &str) -> Hdrs {
         base.into_iter().filter(|(n, _)| *n != name).collect()
     }
 
-    fn set(base: Vec<(&'static str, String)>, name: &'static str, v: &str) -> Vec<(&'static str, String)> {
+    fn set(base: Hdrs, name: &'static str, v: &str) -> Hdrs {
         let mut b = without(base, name);
         b.push((name, v.to_string()));
         b
@@ -496,84 +521,483 @@ mod tests {
 
     #[test]
     fn table() {
-        let cases: Vec<(&str, &str, &str, Vec<(&'static str, String)>, Want)> = vec![
+        let cases: Vec<Case> = vec![
             // --- navigation to the page
             ("typed address", "GET", "/console/", nav("none"), Allow),
             ("without slash", "GET", "/console", nav("none"), Allow),
             ("reload", "GET", "/console/", nav("same-origin"), Allow),
             ("query string", "GET", "/console/?x=1", nav("none"), Allow),
-            ("link from another site", "GET", "/console/", nav("cross-site"), Deny),
-            ("link from a sibling host", "GET", "/console/", nav("same-site"), Deny),
-            ("framed", "GET", "/console/", set(nav("same-origin"), "sec-fetch-dest", "iframe"), Deny),
-            ("not navigate", "GET", "/console/", set(nav("same-origin"), "sec-fetch-mode", "no-cors"), Deny),
-            ("POST to the page", "POST", "/console/", nav("same-origin"), Deny),
+            (
+                "link from another site",
+                "GET",
+                "/console/",
+                nav("cross-site"),
+                Deny,
+            ),
+            (
+                "link from a sibling host",
+                "GET",
+                "/console/",
+                nav("same-site"),
+                Deny,
+            ),
+            (
+                "framed",
+                "GET",
+                "/console/",
+                set(nav("same-origin"), "sec-fetch-dest", "iframe"),
+                Deny,
+            ),
+            (
+                "not navigate",
+                "GET",
+                "/console/",
+                set(nav("same-origin"), "sec-fetch-mode", "no-cors"),
+                Deny,
+            ),
+            (
+                "POST to the page",
+                "POST",
+                "/console/",
+                nav("same-origin"),
+                Deny,
+            ),
             ("HEAD of the page", "HEAD", "/console/", nav("none"), Deny),
-            ("navigation to the API", "GET", "/admin/status", nav("none"), Deny),
-            ("navigation to config.json", "GET", "/console/config.json", nav("none"), Deny),
-            ("navigation to a script", "GET", "/console/app.js", nav("none"), Deny),
-            ("unknown console path", "GET", "/console/index.html", nav("none"), Deny),
+            (
+                "navigation to the API",
+                "GET",
+                "/admin/status",
+                nav("none"),
+                Deny,
+            ),
+            (
+                "navigation to config.json",
+                "GET",
+                "/console/config.json",
+                nav("none"),
+                Deny,
+            ),
+            (
+                "navigation to a script",
+                "GET",
+                "/console/app.js",
+                nav("none"),
+                Deny,
+            ),
+            (
+                "unknown console path",
+                "GET",
+                "/console/index.html",
+                nav("none"),
+                Deny,
+            ),
             ("other path", "GET", "/", nav("none"), Deny),
-            ("dot segments", "GET", "/console/../admin/status", nav("none"), Deny),
-            ("cookie of another app", "GET", "/console/", with(nav("none"), &[("cookie", "JSESSIONID=x")]), Allow),
-            ("referer is not looked at", "GET", "/console/", with(nav("same-origin"), &[("referer", "https://10.0.0.5:9000/console/")]), Allow),
-            ("no fetch metadata (plain HTTP, old browser)", "GET", "/console/", without(without(without(nav("none"), "sec-fetch-site"), "sec-fetch-mode"), "sec-fetch-dest"), Deny),
-            ("no Sec-Fetch-Site", "GET", "/console/", without(nav("none"), "sec-fetch-site"), Deny),
-            ("no Sec-Fetch-Dest", "GET", "/console/", without(nav("none"), "sec-fetch-dest"), Deny),
-            ("no Sec-Fetch-Mode", "GET", "/console/", without(nav("none"), "sec-fetch-mode"), Deny),
-            ("Site twice", "GET", "/console/", with(nav("none"), &[("sec-fetch-site", "none")]), Deny),
-            ("upper case value", "GET", "/console/", set(nav("none"), "sec-fetch-site", "None"), Deny),
-            ("navigation with a foreign Origin", "GET", "/console/", with(nav("same-origin"), &[("origin", "https://evil.example")]), Deny),
+            (
+                "dot segments",
+                "GET",
+                "/console/../admin/status",
+                nav("none"),
+                Deny,
+            ),
+            (
+                "cookie of another app",
+                "GET",
+                "/console/",
+                with(nav("none"), &[("cookie", "JSESSIONID=x")]),
+                Allow,
+            ),
+            (
+                "referer is not looked at",
+                "GET",
+                "/console/",
+                with(
+                    nav("same-origin"),
+                    &[("referer", "https://10.0.0.5:9000/console/")],
+                ),
+                Allow,
+            ),
+            (
+                "no fetch metadata (plain HTTP, old browser)",
+                "GET",
+                "/console/",
+                without(
+                    without(without(nav("none"), "sec-fetch-site"), "sec-fetch-mode"),
+                    "sec-fetch-dest",
+                ),
+                Deny,
+            ),
+            (
+                "no Sec-Fetch-Site",
+                "GET",
+                "/console/",
+                without(nav("none"), "sec-fetch-site"),
+                Deny,
+            ),
+            (
+                "no Sec-Fetch-Dest",
+                "GET",
+                "/console/",
+                without(nav("none"), "sec-fetch-dest"),
+                Deny,
+            ),
+            (
+                "no Sec-Fetch-Mode",
+                "GET",
+                "/console/",
+                without(nav("none"), "sec-fetch-mode"),
+                Deny,
+            ),
+            (
+                "Site twice",
+                "GET",
+                "/console/",
+                with(nav("none"), &[("sec-fetch-site", "none")]),
+                Deny,
+            ),
+            (
+                "upper case value",
+                "GET",
+                "/console/",
+                set(nav("none"), "sec-fetch-site", "None"),
+                Deny,
+            ),
+            (
+                "navigation with a foreign Origin",
+                "GET",
+                "/console/",
+                with(nav("same-origin"), &[("origin", "https://evil.example")]),
+                Deny,
+            ),
             // --- scripts and style sheet
-            ("script", "GET", "/console/app.js", script("same-origin", "script"), Allow),
-            ("core script", "GET", "/console/core.js", script("same-origin", "script"), Allow),
-            ("i18n script", "GET", "/console/i18n.js", script("same-origin", "script"), Allow),
-            ("style sheet", "GET", "/console/app.css", script("same-origin", "style"), Allow),
-            ("script as cors", "GET", "/console/app.js", set(script("same-origin", "script"), "sec-fetch-mode", "cors"), Allow),
-            ("script from another site", "GET", "/console/app.js", script("cross-site", "script"), Deny),
-            ("script from a sibling host", "GET", "/console/app.js", script("same-site", "script"), Deny),
-            ("script with site none", "GET", "/console/app.js", script("none", "script"), Deny),
-            ("css as script", "GET", "/console/app.css", script("same-origin", "script"), Deny),
-            ("js as style", "GET", "/console/app.js", script("same-origin", "style"), Deny),
-            ("script as service worker", "GET", "/console/app.js", script("same-origin", "serviceworker"), Deny),
-            ("script as image", "GET", "/console/app.js", script("same-origin", "image"), Deny),
-            ("unknown file", "GET", "/console/app.js.map", script("same-origin", "script"), Deny),
-            ("favicon", "GET", "/favicon.ico", script("same-origin", "image"), Deny),
-            ("POST to a script", "POST", "/console/app.js", script("same-origin", "script"), Deny),
+            (
+                "script",
+                "GET",
+                "/console/app.js",
+                script("same-origin", "script"),
+                Allow,
+            ),
+            (
+                "core script",
+                "GET",
+                "/console/core.js",
+                script("same-origin", "script"),
+                Allow,
+            ),
+            (
+                "i18n script",
+                "GET",
+                "/console/i18n.js",
+                script("same-origin", "script"),
+                Allow,
+            ),
+            (
+                "style sheet",
+                "GET",
+                "/console/app.css",
+                script("same-origin", "style"),
+                Allow,
+            ),
+            (
+                "script as cors",
+                "GET",
+                "/console/app.js",
+                set(script("same-origin", "script"), "sec-fetch-mode", "cors"),
+                Allow,
+            ),
+            (
+                "script from another site",
+                "GET",
+                "/console/app.js",
+                script("cross-site", "script"),
+                Deny,
+            ),
+            (
+                "script from a sibling host",
+                "GET",
+                "/console/app.js",
+                script("same-site", "script"),
+                Deny,
+            ),
+            (
+                "script with site none",
+                "GET",
+                "/console/app.js",
+                script("none", "script"),
+                Deny,
+            ),
+            (
+                "css as script",
+                "GET",
+                "/console/app.css",
+                script("same-origin", "script"),
+                Deny,
+            ),
+            (
+                "js as style",
+                "GET",
+                "/console/app.js",
+                script("same-origin", "style"),
+                Deny,
+            ),
+            (
+                "script as service worker",
+                "GET",
+                "/console/app.js",
+                script("same-origin", "serviceworker"),
+                Deny,
+            ),
+            (
+                "script as image",
+                "GET",
+                "/console/app.js",
+                script("same-origin", "image"),
+                Deny,
+            ),
+            (
+                "unknown file",
+                "GET",
+                "/console/app.js.map",
+                script("same-origin", "script"),
+                Deny,
+            ),
+            (
+                "favicon",
+                "GET",
+                "/favicon.ico",
+                script("same-origin", "image"),
+                Deny,
+            ),
+            (
+                "POST to a script",
+                "POST",
+                "/console/app.js",
+                script("same-origin", "script"),
+                Deny,
+            ),
             // --- API calls
-            ("API GET", "GET", "/admin/events?limit=50", api("same-origin"), Allow),
+            (
+                "API GET",
+                "GET",
+                "/admin/events?limit=50",
+                api("same-origin"),
+                Allow,
+            ),
             ("whoami", "GET", "/admin/whoami", api("same-origin"), Allow),
-            ("config.json", "GET", "/console/config.json", api("same-origin"), Allow),
-            ("API GET with cors mode", "GET", "/admin/status", set(api("same-origin"), "sec-fetch-mode", "cors"), Allow),
-            ("API POST with own Origin", "POST", "/admin/reload", with(api("same-origin"), &[("origin", "https://10.0.0.5:9000")]), Allow),
-            ("own Origin over http", "POST", "/admin/blocks", with(api("same-origin"), &[("origin", "http://10.0.0.5:9000")]), Allow),
-            ("API with a cookie", "GET", "/admin/status", with(api("same-origin"), &[("cookie", "a=b")]), Allow),
-            ("cross-site fetch", "GET", "/admin/status", api("cross-site"), Deny),
-            ("same-site fetch", "GET", "/admin/status", api("same-site"), Deny),
+            (
+                "config.json",
+                "GET",
+                "/console/config.json",
+                api("same-origin"),
+                Allow,
+            ),
+            (
+                "API GET with cors mode",
+                "GET",
+                "/admin/status",
+                set(api("same-origin"), "sec-fetch-mode", "cors"),
+                Allow,
+            ),
+            (
+                "API POST with own Origin",
+                "POST",
+                "/admin/reload",
+                with(api("same-origin"), &[("origin", "https://10.0.0.5:9000")]),
+                Allow,
+            ),
+            (
+                "own Origin over http",
+                "POST",
+                "/admin/blocks",
+                with(api("same-origin"), &[("origin", "http://10.0.0.5:9000")]),
+                Allow,
+            ),
+            (
+                "API with a cookie",
+                "GET",
+                "/admin/status",
+                with(api("same-origin"), &[("cookie", "a=b")]),
+                Allow,
+            ),
+            (
+                "cross-site fetch",
+                "GET",
+                "/admin/status",
+                api("cross-site"),
+                Deny,
+            ),
+            (
+                "same-site fetch",
+                "GET",
+                "/admin/status",
+                api("same-site"),
+                Deny,
+            ),
             ("site none", "GET", "/admin/status", api("none"), Deny),
-            ("foreign Origin", "POST", "/admin/reload", with(api("same-origin"), &[("origin", "https://evil.example:9000")]), Deny),
-            ("Origin with another port", "POST", "/admin/reload", with(api("same-origin"), &[("origin", "https://10.0.0.5:9001")]), Deny),
-            ("Origin with default port", "POST", "/admin/reload", with(api("same-origin"), &[("origin", "https://10.0.0.5")]), Deny),
-            ("Origin null", "POST", "/admin/reload", with(api("same-origin"), &[("origin", "null")]), Deny),
-            ("Origin with a path", "POST", "/admin/reload", with(api("same-origin"), &[("origin", "https://10.0.0.5:9000/x")]), Deny),
-            ("Origin twice", "POST", "/admin/reload", with(api("same-origin"), &[("origin", "https://10.0.0.5:9000"), ("origin", "https://10.0.0.5:9000")]), Deny),
-            ("Origin of another scheme", "POST", "/admin/reload", with(api("same-origin"), &[("origin", "ftp://10.0.0.5:9000")]), Deny),
-            ("missing custom header", "GET", "/admin/status", without(api("same-origin"), "x-shield-console"), Deny),
-            ("custom header 0", "GET", "/admin/status", set(api("same-origin"), "x-shield-console", "0"), Deny),
-            ("custom header twice", "GET", "/admin/status", with(api("same-origin"), &[("x-shield-console", "1")]), Deny),
-            ("config.json without custom header", "GET", "/console/config.json", without(api("same-origin"), "x-shield-console"), Deny),
-            ("no-cors fetch (img, form)", "GET", "/admin/status", set(api("same-origin"), "sec-fetch-mode", "no-cors"), Deny),
-            ("API as image", "GET", "/admin/status", set(api("same-origin"), "sec-fetch-dest", "image"), Deny),
-            ("websocket", "GET", "/admin/status", set(api("same-origin"), "sec-fetch-mode", "websocket"), Deny),
-            ("PATCH is not used by the console", "PATCH", "/admin/notify/targets/x", api("same-origin"), Deny),
-            ("DELETE is not used by the console", "DELETE", "/admin/blocks/ip:10.0.0.7", api("same-origin"), Deny),
-            ("preflight", "OPTIONS", "/admin/reload", with(api("same-origin"), &[("origin", "https://10.0.0.5:9000")]), Deny),
-            ("POST to config.json", "POST", "/console/config.json", api("same-origin"), Deny),
-            ("not under /admin/", "GET", "/adminx/status", api("same-origin"), Deny),
-            ("encoded slash", "GET", "/admin%2Fstatus", api("same-origin"), Deny),
-            ("API without Sec-Fetch-Site", "GET", "/admin/status", without(api("same-origin"), "sec-fetch-site"), Deny),
+            (
+                "foreign Origin",
+                "POST",
+                "/admin/reload",
+                with(
+                    api("same-origin"),
+                    &[("origin", "https://evil.example:9000")],
+                ),
+                Deny,
+            ),
+            (
+                "Origin with another port",
+                "POST",
+                "/admin/reload",
+                with(api("same-origin"), &[("origin", "https://10.0.0.5:9001")]),
+                Deny,
+            ),
+            (
+                "Origin with default port",
+                "POST",
+                "/admin/reload",
+                with(api("same-origin"), &[("origin", "https://10.0.0.5")]),
+                Deny,
+            ),
+            (
+                "Origin null",
+                "POST",
+                "/admin/reload",
+                with(api("same-origin"), &[("origin", "null")]),
+                Deny,
+            ),
+            (
+                "Origin with a path",
+                "POST",
+                "/admin/reload",
+                with(api("same-origin"), &[("origin", "https://10.0.0.5:9000/x")]),
+                Deny,
+            ),
+            (
+                "Origin twice",
+                "POST",
+                "/admin/reload",
+                with(
+                    api("same-origin"),
+                    &[
+                        ("origin", "https://10.0.0.5:9000"),
+                        ("origin", "https://10.0.0.5:9000"),
+                    ],
+                ),
+                Deny,
+            ),
+            (
+                "Origin of another scheme",
+                "POST",
+                "/admin/reload",
+                with(api("same-origin"), &[("origin", "ftp://10.0.0.5:9000")]),
+                Deny,
+            ),
+            (
+                "missing custom header",
+                "GET",
+                "/admin/status",
+                without(api("same-origin"), "x-shield-console"),
+                Deny,
+            ),
+            (
+                "custom header 0",
+                "GET",
+                "/admin/status",
+                set(api("same-origin"), "x-shield-console", "0"),
+                Deny,
+            ),
+            (
+                "custom header twice",
+                "GET",
+                "/admin/status",
+                with(api("same-origin"), &[("x-shield-console", "1")]),
+                Deny,
+            ),
+            (
+                "config.json without custom header",
+                "GET",
+                "/console/config.json",
+                without(api("same-origin"), "x-shield-console"),
+                Deny,
+            ),
+            (
+                "no-cors fetch (img, form)",
+                "GET",
+                "/admin/status",
+                set(api("same-origin"), "sec-fetch-mode", "no-cors"),
+                Deny,
+            ),
+            (
+                "API as image",
+                "GET",
+                "/admin/status",
+                set(api("same-origin"), "sec-fetch-dest", "image"),
+                Deny,
+            ),
+            (
+                "websocket",
+                "GET",
+                "/admin/status",
+                set(api("same-origin"), "sec-fetch-mode", "websocket"),
+                Deny,
+            ),
+            (
+                "PATCH is not used by the console",
+                "PATCH",
+                "/admin/notify/targets/x",
+                api("same-origin"),
+                Deny,
+            ),
+            (
+                "DELETE is not used by the console",
+                "DELETE",
+                "/admin/blocks/ip:10.0.0.7",
+                api("same-origin"),
+                Deny,
+            ),
+            (
+                "preflight",
+                "OPTIONS",
+                "/admin/reload",
+                with(api("same-origin"), &[("origin", "https://10.0.0.5:9000")]),
+                Deny,
+            ),
+            (
+                "POST to config.json",
+                "POST",
+                "/console/config.json",
+                api("same-origin"),
+                Deny,
+            ),
+            (
+                "not under /admin/",
+                "GET",
+                "/adminx/status",
+                api("same-origin"),
+                Deny,
+            ),
+            (
+                "encoded slash",
+                "GET",
+                "/admin%2Fstatus",
+                api("same-origin"),
+                Deny,
+            ),
+            (
+                "API without Sec-Fetch-Site",
+                "GET",
+                "/admin/status",
+                without(api("same-origin"), "sec-fetch-site"),
+                Deny,
+            ),
             // --- no browser signal at all: not this function's business
             // (the guard lets such requests through without asking it).
-            ("curl", "GET", "/admin/status", vec![("host", HOST.into()), ("user-agent", "curl/8".into())], Deny),
+            (
+                "curl",
+                "GET",
+                "/admin/status",
+                vec![("host", HOST.into()), ("user-agent", "curl/8".into())],
+                Deny,
+            ),
         ];
         let mut failures = Vec::new();
         for (name, method, path, hdrs, want) in &cases {
@@ -600,14 +1024,23 @@ mod tests {
             check("POST", "/admin/reload", &pairs)
         };
         assert!(post("shield.corp.example", "https://shield.corp.example"));
-        assert!(post("shield.corp.example:443", "https://shield.corp.example"));
+        assert!(post(
+            "shield.corp.example:443",
+            "https://shield.corp.example"
+        ));
         assert!(post("Shield.Corp.Example", "https://shield.corp.example"));
         assert!(post("localhost:9000", "http://localhost:9000"));
         assert!(post("[::1]:9000", "http://[::1]:9000"));
         assert!(post("127.0.0.1:9000", "http://127.0.0.1:9000"));
         assert!(!post("127.0.0.1:9000", "http://localhost:9000"));
-        assert!(!post("shield.corp.example", "https://shield.corp.example.evil"));
-        assert!(!post("shield.corp.example:9000", "https://shield.corp.example"));
+        assert!(!post(
+            "shield.corp.example",
+            "https://shield.corp.example.evil"
+        ));
+        assert!(!post(
+            "shield.corp.example:9000",
+            "https://shield.corp.example"
+        ));
         assert!(!post("", "https://shield.corp.example"), "no Host at all");
         // Two Host headers: refused.
         let mut h = api("same-origin");
@@ -619,7 +1052,9 @@ mod tests {
 
     #[test]
     fn http2_authority_is_the_requests_host() {
-        let uri: Uri = "https://shield.corp.example:9000/admin/reload".parse().unwrap();
+        let uri: Uri = "https://shield.corp.example:9000/admin/reload"
+            .parse()
+            .unwrap();
         let mut h = HeaderMap::new();
         for (n, v) in [
             ("sec-fetch-site", "same-origin"),
@@ -634,10 +1069,16 @@ mod tests {
             );
         }
         assert!(browser_request_allowed(&Method::POST, &uri, &h));
-        h.insert(header::ORIGIN, HeaderValue::from_static("https://evil.example:9000"));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example:9000"),
+        );
         assert!(!browser_request_allowed(&Method::POST, &uri, &h));
         // :authority and Host disagree.
-        h.insert(header::ORIGIN, HeaderValue::from_static("https://shield.corp.example:9000"));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://shield.corp.example:9000"),
+        );
         h.insert(header::HOST, HeaderValue::from_static("other.example:9000"));
         assert!(!browser_request_allowed(&Method::POST, &uri, &h));
     }
@@ -650,7 +1091,10 @@ mod tests {
         assert!(serve_check(a("[::ffff:127.0.0.1]:9000"), false).is_ok());
         assert!(serve_check(a("10.0.9.5:9000"), true).is_ok());
         let e = serve_check(a("10.0.9.5:9000"), false).unwrap_err();
-        assert!(e.contains("admin.tls") && e.contains("10.0.9.5:9000"), "{e}");
+        assert!(
+            e.contains("admin.tls") && e.contains("10.0.9.5:9000"),
+            "{e}"
+        );
         assert!(serve_check(a("0.0.0.0:9000"), false).is_err());
     }
 
@@ -679,5 +1123,8 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&s.config_json()).unwrap();
         assert_eq!(v["language"], "en");
         assert_eq!(v["node"], "shield-a");
+        let v: serde_json::Value =
+            serde_json::from_str(&s.with_version("0.2.0+site.1").config_json()).unwrap();
+        assert_eq!(v["version"], "0.2.0+site.1");
     }
 }
