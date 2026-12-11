@@ -68,15 +68,15 @@ OpenAI 호환 API 를 제공하는 서버를 지원합니다(Ollama, vLLM, llama
 | 요청 DLP | 요청에 든 개인정보·인증정보·지정 키워드를 모델에 전달하기 전에 차단·마스킹. 403 `sensitive_data_blocked` | `inbound.dlp` (기본 꺼짐, enterprise 프로필 켜짐) |
 | 차단 안내 문구 | 차단 시 사용자에게 보이는 문구(한국어)와 문의처 | `messages` |
 | 미디어 검사 | 이미지·음성·문서를 내부에서 검사 | `inbound.media` |
-| 인증 | API 키, mTLS, JWT | `auth` |
+| 인증 | API 키(키별 허용 모델·만료일·접속 허용 대역), mTLS, JWT | `auth`, `auth.keys[].allowed_ips` |
 | 속도·사용량 제한 | 키·사용자·IP 별 분당 요청 수, 토큰 할당량 | `inbound.rate_limit`, `inbound.quota` |
 | 자동 차단 | 위반이 누적된 대상(IP, API 키, 사용자)을 단계적으로 차단 | `auto_block` |
-| 이력 | 보안 이벤트, 차단 이력, 감사 추적(해시 체인) | `history` |
-| 접속기록 | API 요청 1건당 1건(누가, 언제, 어디서, 어떤 경로·모델, 결과). 프롬프트 내용은 남기지 않음 | `history.retention.request_log_days`, `shield requests` |
+| 이력 | 보안 이벤트, 차단 이력, 감사 추적, 접속기록을 해시 체인으로 보관(위·변조 검증) | `history`, `GET /admin/audit/verify` |
+| 접속기록 | API 요청 1건당 1건(누가, 언제, 어디서, 어떤 경로·모델, 결과). 프롬프트 내용은 남기지 않음. 한 번 기록되면 바뀌지 않음 | `history.retention.request_log_days`, `shield requests` |
 | 알림·연동 | webhook, syslog(CEF/JSON)로 이벤트·감사 추적·접속기록 전송 | `notify`, `siem` |
-| 관리 | 관리 API, `shield` 명령, 역할(admin/operator/auditor), Prometheus | `admin`, `listen.admin` |
+| 관리 | 관리 API, `shield` 명령, 역할(admin/operator/auditor), 2단계 인증과 세션 종료, SSO(만료 전 차단 목록), 웹 콘솔(선택, 무활동 자동 로그아웃), Prometheus | `admin`, `listen.admin` |
 | 무중단 설정 반영 | `shield reload` 또는 SIGHUP | 일부 키는 재시작 필요 |
-| 자체 점검 | `shield doctor --compliance` | 인증이 아닌 점검 보조 도구 |
+| 자체 점검 | `shield doctor --compliance` (32개 항목) | 인증이 아닌 점검 보조 도구 |
 
 ## 3. 문서 목록
 
