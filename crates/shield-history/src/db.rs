@@ -20,6 +20,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         4,
         include_str!("../migrations/0004_admin_access_client_ip.sql"),
     ),
+    (5, include_str!("../migrations/0005_request_log_chain.sql")),
 ];
 
 pub(crate) fn is_sqlite_url(url: &str) -> bool {

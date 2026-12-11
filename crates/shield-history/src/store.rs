@@ -15,8 +15,8 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::chain::{
-    admin_access_content, anchor_key, block_history_content, parse_anchor, ADMIN_ACCESS_CHAIN,
-    BLOCK_HISTORY_CHAIN,
+    admin_access_content, anchor_key, block_history_content, parse_anchor, RequestLogContent,
+    ADMIN_ACCESS_CHAIN, BLOCK_HISTORY_CHAIN, REQUEST_LOG_CHAIN, REQUEST_LOG_COLS,
 };
 use crate::clock::{fmt_ms, fmt_ts, to_ms, SharedClock};
 use crate::crypto::{ChainKey, Cipher};
@@ -1482,37 +1482,103 @@ impl HistoryStore {
 
     // ------------------------------------------------------------ request log / raw
 
+    /// Writes a batch of access records, chained after the `request_log`
+    /// head, in one transaction with the head they lead to: either every
+    /// row of the batch and its chain link is committed, or nothing (and
+    /// the head stays where it was). Hashing happens here, in the
+    /// request-log writer task, never on the request path.
+    ///
+    /// Access records are append-only: a second record of a request id in
+    /// the same batch updates the first one before it is hashed (token
+    /// counts, latency, status and verdict, as the upsert of schema v4
+    /// did), but a record that is already committed is never changed: a
+    /// later one with its id is not written and reported in
+    /// [`RequestLogWrite::duplicates`].
     pub(crate) async fn insert_request_logs(
         &self,
         entries: &[RequestLogEntry],
-    ) -> Result<(), HistoryError> {
+    ) -> Result<RequestLogWrite, HistoryError> {
+        let mut rows = merge_request_logs(entries);
+        // Lock order everywhere: head lock, then the transaction. Holding it
+        // keeps retention (which cuts this chain) out until the commit.
+        let mut heads = self.inner.aux_heads.lock().await;
+        let start = heads
+            .get(REQUEST_LOG_CHAIN)
+            .cloned()
+            .unwrap_or((0, GENESIS_HASH.to_string()));
+        // Fast path: none of the request ids is stored yet (the proxy writes
+        // one record per request). If the insert skipped a stored id, its
+        // chain position would stay empty: the transaction is rolled back
+        // and the batch written again without the stored ids.
+        let mut duplicates = 0;
         let mut tx = self.inner.pool.begin().await?;
-        for e in entries {
-            sqlx::query(
-                "INSERT INTO request_log (request_id, ts, key_id, user_id, client_ip, model, path, \
-                 prompt_tokens, completion_tokens, latency_ms, status, verdict) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
-                 ON CONFLICT (request_id) DO UPDATE SET prompt_tokens = excluded.prompt_tokens, \
-                 completion_tokens = excluded.completion_tokens, latency_ms = excluded.latency_ms, \
-                 status = excluded.status, verdict = excluded.verdict",
-            )
-            .bind(crate::record::request_id_str(&e.request_id))
-            .bind(to_ms(e.ts))
-            .bind(e.key_id.clone())
-            .bind(e.user_id.clone())
-            .bind(e.client_ip.map(|i| i.to_string()))
-            .bind(e.model.clone())
-            .bind(e.path.clone())
-            .bind(e.prompt_tokens.map(|v| v as i64))
-            .bind(e.completion_tokens.map(|v| v as i64))
-            .bind(e.latency_ms.map(|v| v as i64))
-            .bind(e.status.map(i64::from))
-            .bind(e.verdict.clone())
-            .execute(&mut *tx)
-            .await?;
+        if !self.insert_chained_logs(&mut tx, &mut rows, &start).await? {
+            tx.rollback().await?;
+            tx = self.inner.pool.begin().await?;
+            let existing = existing_request_ids(&mut tx, &rows).await?;
+            let before = rows.len();
+            rows.retain(|r| !existing.contains(&r.request_id));
+            duplicates = (before - rows.len()) as u64;
+            if !self.insert_chained_logs(&mut tx, &mut rows, &start).await? {
+                return Err(HistoryError::Internal(
+                    "request_log: a request id was stored while the batch was written".into(),
+                ));
+            }
         }
         tx.commit().await?;
-        Ok(())
+        if let Some(last) = rows.last() {
+            heads.insert(REQUEST_LOG_CHAIN.to_string(), (last.seq, last.hash.clone()));
+        }
+        Ok(RequestLogWrite {
+            written: rows.len() as u64,
+            duplicates,
+        })
+    }
+
+    /// Chains `rows` after `start` (seq and hash of each) and inserts them,
+    /// skipping request ids that are already stored. Returns false when one
+    /// was skipped: the batch then has a hole and must not be committed.
+    async fn insert_chained_logs(
+        &self,
+        tx: &mut sqlx::Transaction<'static, sqlx::Any>,
+        rows: &mut [LogRow],
+        start: &Head,
+    ) -> Result<bool, HistoryError> {
+        let key = &self.inner.chain_key;
+        let (mut seq, mut head) = start.clone();
+        for r in rows.iter_mut() {
+            seq += 1;
+            r.seq = seq;
+            r.hash = r.content().chain_hash(key, &head);
+            head.clone_from(&r.hash);
+        }
+        let mut rest = &rows[..];
+        while !rest.is_empty() {
+            let (chunk, tail) = rest.split_at(insert_chunk(rest.len()));
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(request_log_insert_sql(chunk.len())));
+            for r in chunk {
+                q = q
+                    .bind(r.request_id.clone())
+                    .bind(r.ts)
+                    .bind(r.key_id.clone())
+                    .bind(r.user_id.clone())
+                    .bind(r.client_ip.clone())
+                    .bind(r.model.clone())
+                    .bind(r.path.clone())
+                    .bind(r.prompt_tokens)
+                    .bind(r.completion_tokens)
+                    .bind(r.latency_ms)
+                    .bind(r.status)
+                    .bind(r.verdict.clone())
+                    .bind(r.seq)
+                    .bind(r.hash.clone());
+            }
+            if q.execute(&mut **tx).await?.rows_affected() != chunk.len() as u64 {
+                return Ok(false);
+            }
+            rest = tail;
+        }
+        Ok(true)
     }
 
     /// Access records, newest first (`GET /admin/requests`). The cursor is
@@ -1685,6 +1751,164 @@ impl HistoryStore {
     }
 }
 
+/// Outcome of [`HistoryStore::insert_request_logs`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RequestLogWrite {
+    /// Access records committed (and chained).
+    pub written: u64,
+    /// Records not written because their request id is already stored.
+    pub duplicates: u64,
+}
+
+/// An access record as stored (and hashed).
+struct LogRow {
+    request_id: String,
+    ts: i64,
+    key_id: Option<String>,
+    user_id: Option<String>,
+    client_ip: Option<String>,
+    model: Option<String>,
+    path: Option<String>,
+    prompt_tokens: Option<i64>,
+    completion_tokens: Option<i64>,
+    latency_ms: Option<i64>,
+    status: Option<i64>,
+    verdict: String,
+    seq: i64,
+    hash: String,
+}
+
+impl LogRow {
+    fn new(e: &RequestLogEntry) -> Self {
+        Self {
+            request_id: crate::record::request_id_str(&e.request_id),
+            ts: to_ms(e.ts),
+            key_id: e.key_id.clone(),
+            user_id: e.user_id.clone(),
+            client_ip: e.client_ip.map(|i| i.to_string()),
+            model: e.model.clone(),
+            path: e.path.clone(),
+            prompt_tokens: e.prompt_tokens.map(|v| v as i64),
+            completion_tokens: e.completion_tokens.map(|v| v as i64),
+            latency_ms: e.latency_ms.map(|v| v as i64),
+            status: e.status.map(i64::from),
+            verdict: e.verdict.clone(),
+            seq: 0,
+            hash: String::new(),
+        }
+    }
+
+    fn content(&self) -> RequestLogContent<'_> {
+        RequestLogContent {
+            request_id: &self.request_id,
+            ts: self.ts,
+            key_id: self.key_id.as_deref(),
+            user_id: self.user_id.as_deref(),
+            client_ip: self.client_ip.as_deref(),
+            model: self.model.as_deref(),
+            path: self.path.as_deref(),
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.completion_tokens,
+            latency_ms: self.latency_ms,
+            status: self.status,
+            verdict: &self.verdict,
+            seq: self.seq,
+        }
+    }
+}
+
+/// Rows of a batch in arrival order, one per request id: a later entry
+/// of the same id updates what the schema v4 upsert updated (token
+/// counts, latency, status, verdict) and keeps the rest of the first.
+fn merge_request_logs(entries: &[RequestLogEntry]) -> Vec<LogRow> {
+    let mut rows: Vec<LogRow> = Vec::with_capacity(entries.len());
+    let mut at: HashMap<Uuid, usize> = HashMap::with_capacity(entries.len());
+    for e in entries {
+        match at.get(&e.request_id) {
+            Some(&i) => {
+                let r = &mut rows[i];
+                r.prompt_tokens = e.prompt_tokens.map(|v| v as i64);
+                r.completion_tokens = e.completion_tokens.map(|v| v as i64);
+                r.latency_ms = e.latency_ms.map(|v| v as i64);
+                r.status = e.status.map(i64::from);
+                r.verdict.clone_from(&e.verdict);
+            }
+            None => {
+                at.insert(e.request_id, rows.len());
+                rows.push(LogRow::new(e));
+            }
+        }
+    }
+    rows
+}
+
+/// Most access records per INSERT statement (14 bound values each).
+const INSERT_CHUNK_MAX: usize = 64;
+
+/// Rows of the next statement: the largest power of two up to
+/// [`INSERT_CHUNK_MAX`], so only a handful of distinct statements exist
+/// (each one prepared once per connection and cached).
+fn insert_chunk(remaining: usize) -> usize {
+    let n = remaining.min(INSERT_CHUNK_MAX);
+    1 << (usize::BITS - 1 - n.leading_zeros())
+}
+
+/// `INSERT INTO request_log (...) VALUES (...), ... ON CONFLICT DO
+/// NOTHING` for `rows` rows (a power of two up to [`INSERT_CHUNK_MAX`]).
+fn request_log_insert_sql(rows: usize) -> &'static str {
+    static SQL: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let all = SQL.get_or_init(|| {
+        let cols = REQUEST_LOG_COLS.split(',').count();
+        (0..=INSERT_CHUNK_MAX.trailing_zeros())
+            .map(|p| {
+                let n = 1usize << p;
+                let values: Vec<String> = (0..n)
+                    .map(|r| {
+                        let phs: Vec<String> =
+                            (1..=cols).map(|c| format!("${}", r * cols + c)).collect();
+                        format!("({})", phs.join(", "))
+                    })
+                    .collect();
+                format!(
+                    "INSERT INTO request_log ({REQUEST_LOG_COLS}) VALUES {} \
+                     ON CONFLICT (request_id) DO NOTHING",
+                    values.join(", ")
+                )
+            })
+            .collect()
+    });
+    &all[rows.trailing_zeros() as usize]
+}
+
+/// Request ids of `rows` that are already stored.
+async fn existing_request_ids(
+    conn: &mut AnyConnection,
+    rows: &[LogRow],
+) -> Result<std::collections::HashSet<String>, sqlx::Error> {
+    let mut found = std::collections::HashSet::new();
+    let mut rest = rows;
+    while !rest.is_empty() {
+        let (chunk, tail) = rest.split_at(insert_chunk(rest.len()));
+        let mut w = Where::default();
+        let phs: Vec<String> = chunk
+            .iter()
+            .map(|r| w.bind(Bind::Str(r.request_id.clone())))
+            .collect();
+        let sql = format!(
+            "SELECT request_id FROM request_log WHERE request_id IN ({})",
+            phs.join(", ")
+        );
+        for r in sqlx::query_with(sqlx::AssertSqlSafe(sql), w.args())
+            .fetch_all(&mut *conn)
+            .await?
+        {
+            found.insert(s(&r, "request_id")?);
+        }
+        rest = tail;
+    }
+    Ok(found)
+}
+
 /// Fields of a new `block_history` row.
 struct BlockHistoryInsert<'a> {
     target: &'a str,
@@ -1742,7 +1966,86 @@ async fn insert_block_history(
 
 #[cfg(test)]
 mod tests {
-    use super::scrub_urls;
+    use super::*;
+
+    #[test]
+    fn insert_chunks_are_powers_of_two() {
+        for (n, want) in [
+            (1, 1),
+            (2, 2),
+            (3, 2),
+            (36, 32),
+            (63, 32),
+            (64, 64),
+            (100, 64),
+            (256, 64),
+        ] {
+            assert_eq!(insert_chunk(n), want, "{n}");
+        }
+        let mut sizes = std::collections::BTreeSet::new();
+        for total in 1..=600usize {
+            let (mut rest, mut sum) = (total, 0);
+            while rest > 0 {
+                let c = insert_chunk(rest);
+                sizes.insert(c);
+                sum += c;
+                rest -= c;
+            }
+            assert_eq!(sum, total);
+        }
+        assert_eq!(sizes.len(), 7, "{sizes:?}");
+        for size in sizes {
+            let sql = request_log_insert_sql(size);
+            assert_eq!(sql.matches('(').count(), size + 2, "{sql}");
+            assert!(
+                sql.contains(&format!("${}) ON CONFLICT", size * 14)),
+                "{sql}"
+            );
+        }
+    }
+
+    /// A second record of a request id in the same batch updates what the
+    /// schema v4 upsert updated and keeps everything else of the first.
+    #[test]
+    fn batch_duplicates_merge_like_the_old_upsert() {
+        let id = Uuid::now_v7();
+        let first = RequestLogEntry {
+            request_id: id,
+            ts: shield_core::datetime::UtcDateTime::now(),
+            key_id: Some("k".into()),
+            user_id: Some("u".into()),
+            client_ip: Some("10.0.0.1".parse().unwrap()),
+            model: Some("m".into()),
+            path: Some("/v1/chat/completions".into()),
+            prompt_tokens: Some(1),
+            completion_tokens: Some(2),
+            latency_ms: Some(3),
+            status: Some(200),
+            verdict: "allow".into(),
+        };
+        let other = RequestLogEntry {
+            request_id: Uuid::now_v7(),
+            ..first.clone()
+        };
+        let second = RequestLogEntry {
+            key_id: Some("changed".into()),
+            prompt_tokens: None,
+            completion_tokens: Some(9),
+            latency_ms: Some(30),
+            status: Some(499),
+            verdict: "error".into(),
+            ..first.clone()
+        };
+        let rows = merge_request_logs(&[first, other, second]);
+        assert_eq!(rows.len(), 2);
+        let r = &rows[0];
+        assert_eq!(r.key_id.as_deref(), Some("k"));
+        assert_eq!(
+            (r.prompt_tokens, r.completion_tokens, r.latency_ms, r.status),
+            (None, Some(9), Some(30), Some(499))
+        );
+        assert_eq!(r.verdict, "error");
+    }
 
     #[test]
     fn urls_are_scrubbed_from_messages() {

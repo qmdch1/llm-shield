@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::chain::{
     anchor_key, sign_anchor, ChainHead, Checkpoint, AUX_CHAINS, BLOCK_HISTORY_CHAIN,
-    META_CHECKPOINT,
+    META_CHECKPOINT, REQUEST_LOG_CHAIN, TABLE_CHAINS,
 };
 use crate::clock::{fmt_ts, to_ms};
 use crate::health::Health;
@@ -207,6 +207,7 @@ impl Writer {
     pub async fn new(d: WriterDeps, startup: bool) -> Result<Self, HistoryError> {
         let (last_seq, last_hash) = d.store.chain_head().await?;
         d.store.seal_legacy().await?;
+        d.store.seal_request_log_legacy().await?;
         d.store.init_aux_heads().await?;
         d.store.set_live_events_head((last_seq, last_hash.clone()));
         let w = Self {
@@ -992,7 +993,7 @@ impl Writer {
             seq: self.last_seq,
             head: self.last_hash.clone(),
         }];
-        for c in AUX_CHAINS {
+        for c in TABLE_CHAINS {
             let (seq, head) = aux.get(c).cloned().unwrap_or((0, GENESIS_HASH.to_string()));
             heads.push(ChainHead {
                 chain: c.into(),
@@ -1233,11 +1234,17 @@ impl Writer {
             HistoryStore::set_meta(&mut *tx, &anchor_key(EVENTS_CHAIN), &anchor).await?;
         }
         if let Some(f) = trim {
-            // Not chained: cut by time, interpolated between the oldest and
-            // newest row (O(1) with the ts index, no COUNT).
-            let r = sqlx::query("SELECT MIN(ts) AS lo, MAX(ts) AS hi FROM request_log")
-                .fetch_one(&mut *tx)
-                .await?;
+            // Cut by time, interpolated between the oldest and newest access
+            // record (O(1) with the ts index, no COUNT); the chain is then
+            // cut in chain order at that time (see `prune_request_log`).
+            // Two subqueries: one MIN or MAX each is an index lookup, both
+            // in one query would scan the whole index.
+            let r = sqlx::query(
+                "SELECT (SELECT MIN(ts) FROM request_log) AS lo, \
+                 (SELECT MAX(ts) FROM request_log) AS hi",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
             if let (Some(lo), Some(hi)) = (
                 r.try_get::<Option<i64>, _>("lo")?,
                 r.try_get::<Option<i64>, _>("hi")?,
@@ -1246,17 +1253,17 @@ impl Writer {
                 log_cut = log_cut.max(cut.saturating_add(1).min(young_cut));
             }
         }
-        for sql in [
-            "DELETE FROM request_log WHERE ts < $1",
-            "DELETE FROM raw_requests WHERE ts < $1",
-        ] {
-            let n = sqlx::query(sql)
-                .bind(log_cut)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
-            outcome.other_removed = outcome.other_removed.saturating_add(n);
-        }
+        let n = sqlx::query("DELETE FROM raw_requests WHERE ts < $1")
+            .bind(log_cut)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        outcome.other_removed = outcome.other_removed.saturating_add(n);
+        let log_head = aux.get(REQUEST_LOG_CHAIN).map(|h| h.0).unwrap_or(0);
+        let n = self
+            .prune_request_log(&mut tx, log_cut, log_head, now_ms)
+            .await?;
+        outcome.other_removed = outcome.other_removed.saturating_add(n);
         // Auxiliary chains: remove a contiguous prefix and sign an anchor.
         for chain in AUX_CHAINS {
             sqlx::query(safe_sql!(
@@ -1303,15 +1310,81 @@ impl Writer {
         }
         Ok(outcome)
     }
+
+    /// Removes access records older than `cut`. Unchained rows (from before
+    /// schema v5) go by time as before. The chain loses a contiguous prefix
+    /// in chain order, up to the first row that is not older than `cut`,
+    /// and its last removed row becomes the signed anchor. Rows are chained
+    /// when the response is done while `ts` is when the request arrived, so
+    /// an old row written after a newer one (a long stream) stays until the
+    /// rows before it are old enough too: removed a little late, never out
+    /// of order. `head_seq` is the chain head (all rows may be old).
+    async fn prune_request_log(
+        &self,
+        tx: &mut sqlx::Transaction<'static, sqlx::Any>,
+        cut: i64,
+        head_seq: i64,
+        now_ms: i64,
+    ) -> Result<u64, HistoryError> {
+        let mut removed = sqlx::query("DELETE FROM request_log WHERE seq IS NULL AND ts < $1")
+            .bind(cut)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
+        // `+ts`: walk the chain in seq order (seq index) and stop at the
+        // first young row, instead of reading every newer row through the
+        // ts index. A row dated more than a day ahead (system clock set
+        // wrong at the time) does not count as young: it would hold back
+        // the pruning of every row after it.
+        let keep_from: Option<i64> = sqlx::query(
+            "SELECT seq FROM request_log WHERE seq IS NOT NULL AND +ts >= $1 AND +ts <= $2 \
+             ORDER BY seq LIMIT 1",
+        )
+        .bind(cut)
+        .bind(now_ms.saturating_add(FUTURE_TS_SLACK_MS))
+        .fetch_optional(&mut **tx)
+        .await?
+        .map(|r| r.try_get::<i64, _>("seq"))
+        .transpose()?;
+        let delete_below = keep_from.unwrap_or(head_seq.saturating_add(1));
+        let last = sqlx::query(
+            "SELECT seq, hash FROM request_log WHERE seq IS NOT NULL AND seq < $1 \
+             ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(delete_below)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if let Some(r) = last {
+            let seq: i64 = r.try_get("seq")?;
+            let hash: String = r.try_get("hash")?;
+            let n = sqlx::query("DELETE FROM request_log WHERE seq IS NOT NULL AND seq < $1")
+                .bind(delete_below)
+                .execute(&mut **tx)
+                .await?
+                .rows_affected();
+            removed = removed.saturating_add(n);
+            let anchor = sign_anchor(self.d.store.chain_key()?, REQUEST_LOG_CHAIN, seq, &hash);
+            HistoryStore::set_meta(&mut **tx, &anchor_key(REQUEST_LOG_CHAIN), &anchor).await?;
+        }
+        Ok(removed)
+    }
 }
+
+/// How far ahead of the clock an access record's `ts` may be and still
+/// hold back the pruning of the access-record chain.
+const FUTURE_TS_SLACK_MS: i64 = 86_400_000;
 
 /// `raw_ref` for a request id.
 pub fn raw_ref_for(request_id: &Uuid) -> String {
     format!("raw_{}", request_id.simple())
 }
 
-/// Batches request-log entries into one transaction per batch. Rows are
-/// dropped (and counted) while free disk space is below the watermark.
+/// Batches request-log entries into one transaction per batch, chained
+/// (see [`HistoryStore::insert_request_logs`]): the hashing happens here,
+/// off the request path. Rows are dropped (and counted) while free disk
+/// space is below the watermark, when the write fails (the chain head then
+/// stays where it was) and when their request id is already stored; such
+/// rows never enter the chain.
 pub(crate) async fn run_request_log_writer(
     store: HistoryStore,
     rx: Arc<AsyncMutex<mpsc::Receiver<LogCmd>>>,
@@ -1320,6 +1393,7 @@ pub(crate) async fn run_request_log_writer(
 ) -> Result<(), String> {
     let mut rx = rx.lock().await;
     let mut batch: Vec<RequestLogEntry> = Vec::with_capacity(256);
+    let duplicate_log = crate::health::LogThrottle::new(Duration::from_secs(60));
     loop {
         let Some(cmd) = rx.recv().await else { break };
         let mut done: Option<oneshot::Sender<()>> = None;
@@ -1334,15 +1408,30 @@ pub(crate) async fn run_request_log_writer(
             }
         }
         if !batch.is_empty() {
+            let dropped = |n: u64| {
+                stats.request_log_dropped.fetch_add(n, Ordering::Relaxed);
+            };
             if health.disk_low() {
-                stats
-                    .request_log_dropped
-                    .fetch_add(batch.len() as u64, Ordering::Relaxed);
-            } else if let Err(e) = store.insert_request_logs(&batch).await {
-                tracing::error!(error = %e, n = batch.len(), "request_log write failed");
-                stats
-                    .request_log_dropped
-                    .fetch_add(batch.len() as u64, Ordering::Relaxed);
+                dropped(batch.len() as u64);
+            } else {
+                match store.insert_request_logs(&batch).await {
+                    Ok(w) if w.duplicates > 0 => {
+                        dropped(w.duplicates);
+                        if let Some(suppressed) = duplicate_log.admit() {
+                            tracing::warn!(
+                                n = w.duplicates,
+                                suppressed,
+                                "access records not written: a record of the same request id \
+                                 is already stored (access records are never changed once written)"
+                            );
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::error!(error = %e, n = batch.len(), "request_log write failed");
+                        dropped(batch.len() as u64);
+                    }
+                }
             }
             batch.clear();
         }

@@ -5,7 +5,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use shield_config::{HistoryConfig, NotifyTarget};
-use shield_core::{Action, EventKind, EventSink, SecurityEvent, Severity, Source, Stage};
+use shield_core::{
+    AccessRecord, AccessVerdict, Action, EventKind, EventSink, RequestRecorder, SecurityEvent,
+    Severity, Source, Stage,
+};
 use shield_history::{
     start_with, BlockOp, Checkpoint, Clock, HistoryHandle, HistoryOptions, HistorySink,
     ManualClock, CHECKPOINT_EVENT,
@@ -77,6 +80,23 @@ async fn publish_n(sink: &HistorySink, n: usize, clock: &ManualClock) {
         sink.publish(&event(&format!("10.0.0.{i}"), clock)).await;
     }
     sink.flush().await.unwrap();
+}
+
+fn access(ip: &str, clock: &ManualClock) -> AccessRecord {
+    AccessRecord {
+        request_id: Uuid::now_v7(),
+        ts: clock.now(),
+        source: Source::from_peer(ip.parse::<IpAddr>().unwrap()),
+        method: "POST".into(),
+        path: "/v1/chat/completions".into(),
+        model: Some("m".into()),
+        status: 200,
+        verdict: AccessVerdict::Allow,
+        stream: false,
+        prompt_tokens: Some(10),
+        completion_tokens: Some(5),
+        latency_ms: 30,
+    }
 }
 
 fn block(target: &str, clock: &ManualClock) -> BlockOp {
@@ -329,7 +349,14 @@ async fn block_history_and_admin_log_are_chained() {
         .iter()
         .map(|t| (t.chain.as_str(), t.checked))
         .collect();
-    assert_eq!(t, vec![("block_history", 2), ("admin_access_log", 3)]);
+    assert_eq!(
+        t,
+        vec![
+            ("block_history", 2),
+            ("admin_access_log", 3),
+            ("request_log", 0)
+        ]
+    );
 
     sqlx::query("UPDATE block_history SET actor = 'someone' WHERE seq = 1")
         .execute(store.pool())
@@ -445,6 +472,7 @@ async fn retention_signs_anchors_for_all_chains() {
     let store = sink.store().clone();
     publish_n(&sink, 3, &e.clock).await;
     sink.record_block(block("key:a", &e.clock)).unwrap();
+    RequestRecorder::record(&*sink, &access("10.0.0.1", &e.clock));
     sink.flush().await.unwrap();
     store
         .log_admin_access("admin", "/admin/old", None, Some(200))
@@ -453,6 +481,8 @@ async fn retention_signs_anchors_for_all_chains() {
     e.clock.advance(std::time::Duration::from_secs(400 * 86400));
     publish_n(&sink, 1, &e.clock).await;
     sink.record_block(block("key:b", &e.clock)).unwrap();
+    RequestRecorder::record(&*sink, &access("10.0.0.2", &e.clock));
+    sink.flush().await.unwrap();
     sink.run_retention().unwrap();
     sink.flush().await.unwrap();
     store
