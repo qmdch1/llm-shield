@@ -1,0 +1,96 @@
+// Generator of this fixture, run against the v0.2.0 sources (schema 4, commit 24fee75):
+//   git archive 24fee75 | tar -x -C old && cp gen_fixture.rs.txt old/crates/shield-history/tests/gen_fixture.rs
+//   (cd old && FIXTURE_OUT=$PWD/out cargo test -p shield-history --test gen_fixture)
+// The chain key it creates is a throwaway key for this fixture only.
+//! Generates a v0.2.0 history fixture (run with FIXTURE_OUT=dir): events,
+//! blocks, admin log and unchained access records (request_log), a periodic
+//! checkpoint (periodic-checkpoint.json) and the shutdown checkpoint (file
+//! and meta), none of which knows a request_log chain.
+use std::sync::Arc;
+
+use shield_config::HistoryConfig;
+use shield_core::{
+    AccessRecord, AccessVerdict, Action, Category, EventKind, EventSink, Finding,
+    RequestRecorder, SecurityEvent, Severity, Source, Stage,
+};
+use shield_history::{start_with, BlockOp, Clock, HistoryOptions, ManualClock};
+
+#[tokio::test]
+async fn gen() {
+    let Ok(out) = std::env::var("FIXTURE_OUT") else { return };
+    let dir = std::path::PathBuf::from(out);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = HistoryConfig {
+        url: format!("sqlite://{}", dir.join("h.db").display()),
+        ..Default::default()
+    };
+    let clock = ManualClock::fixed();
+    let opts = HistoryOptions {
+        retention_interval: None,
+        checkpoint_interval: None,
+        maintenance_interval: None,
+        chain_key_file: Some(dir.join("chain.key")),
+        clock: Arc::new(clock.clone()),
+        node: "v020".into(),
+        ..Default::default()
+    };
+    let (sink, handle) = start_with(&cfg, opts).await.unwrap();
+    let ev = |i: usize| {
+        let mut src = Source::from_peer(format!("10.0.0.{i}").parse().unwrap());
+        src.key_id = Some("team-a".into());
+        let mut e = SecurityEvent::new(EventKind::InboundBlocked, src, Stage::RequestPrompt, Action::Block { reason: "x".into() })
+            .with_severity(Severity::High)
+            .with_findings(vec![Finding::deterministic("rules", "r1", Category::PromptInjection)]);
+        e.ts = shield_history::clock::from_ms(shield_history::clock::to_ms(clock.now()));
+        e
+    };
+    // ts offsets (seconds before "now") and fields of the access records;
+    // written in this order, so `ts` is not write order (long streams).
+    let access = |i: usize, back_s: i64, ip: &str, user: Option<&str>, verdict: AccessVerdict, status: u16| {
+        let mut source = Source::from_peer(ip.parse().unwrap());
+        source.key_id = Some(format!("team-{}", i % 3));
+        source.user_id = user.map(str::to_string);
+        AccessRecord {
+            request_id: uuid::Uuid::from_u128(0x0193_0000_0000_7000_8000_0000_0000_0000 + i as u128),
+            ts: clock.now() - shield_core::datetime::SignedDuration::seconds(back_s),
+            source,
+            method: "POST".into(),
+            path: "/v1/chat/completions".into(),
+            model: (i % 4 != 3).then(|| "llama-3.3-70b".to_string()),
+            status,
+            verdict,
+            stream: i % 2 == 0,
+            prompt_tokens: (status == 200).then_some(100 + i as u64),
+            completion_tokens: (status == 200).then_some(20 + i as u64),
+            latency_ms: 500 + i as u64,
+        }
+    };
+    for i in 0..5 { sink.publish(&ev(i)).await; }
+    sink.record_block(BlockOp::Apply { target: "key:old".into(), action: "blocked", level: 1, until: None, strike_count: 1, request_id: None, actor: "auto".into(), note: None, at: clock.now(), kernel_drop: false }).unwrap();
+    sink.flush().await.unwrap();
+    sink.store().log_admin_access_from("ops", "GET /admin/requests", Some("limit=50"), Some(200), Some("10.9.0.1".parse().unwrap())).await.unwrap();
+    clock.advance(std::time::Duration::from_secs(400 * 86400));
+    for i in 5..10 { sink.publish(&ev(i)).await; }
+    sink.run_retention().unwrap();
+    sink.flush().await.unwrap();
+    let records = [
+        access(0, 30, "10.1.0.1", Some("kim"), AccessVerdict::Allow, 200),
+        access(1, 5, "10.1.0.2", None, AccessVerdict::Block, 403),
+        access(2, 600, "2001:db8::7", Some("lee"), AccessVerdict::Redact, 200),
+        access(3, 2, "10.1.0.1", Some("kim"), AccessVerdict::Error, 429),
+        access(4, 1, "10.1.0.3", Some("park"), AccessVerdict::Alert, 200),
+        access(5, 3600, "10.1.0.4", Some("choi"), AccessVerdict::Allow, 499),
+    ];
+    for r in &records {
+        RequestRecorder::record(&*sink, r);
+    }
+    sink.flush().await.unwrap();
+    let cp = sink.checkpoint().await.unwrap();
+    for i in 10..13 { sink.publish(&ev(i)).await; }
+    sink.flush().await.unwrap();
+    assert!(sink.store().verify_chain().await.unwrap().ok);
+    assert_eq!(sink.store().request_log_count().await.unwrap(), 6);
+    std::fs::write(dir.join("periodic-checkpoint.json"), serde_json::to_string(&cp).unwrap()).unwrap();
+    handle.shutdown().await;
+    sink.store().close().await;
+}
