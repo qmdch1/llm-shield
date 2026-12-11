@@ -38,6 +38,9 @@ pub const PERMISSIONS: &[(&str, &str, AdminRole)] = &[
     ("GET", "/admin/notify/targets", AdminRole::Auditor),
     ("GET", "/admin/metrics", AdminRole::Auditor),
     ("GET", "/admin/status", AdminRole::Auditor),
+    // Ends the caller's own second-factor session (sign-out): it only
+    // takes access away, from the caller itself.
+    ("POST", "/admin/session/end", AdminRole::Auditor),
     // Day-to-day operation: operator.
     ("POST", "/admin/blocks", AdminRole::Operator),
     ("DELETE", "/admin/blocks/{target}", AdminRole::Operator),
@@ -232,6 +235,7 @@ mod tests {
         assert!(o.iter().all(|x| ad.contains(x)));
         assert_eq!(ad.len(), PERMISSIONS.len());
         assert!(a.contains(&"POST /admin/audit/verify".to_string()));
+        assert!(a.contains(&"POST /admin/session/end".to_string()));
         assert!(!a.contains(&"POST /admin/reload".to_string()));
         assert!(o.contains(&"POST /admin/reload".to_string()));
         assert!(!o.contains(&"POST /admin/audit/checkpoint".to_string()));
