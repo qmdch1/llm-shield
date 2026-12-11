@@ -1639,8 +1639,8 @@ fn data_04(_: &Config, f: &Facts, l: Lang) -> Outcome {
             ),
             FileIssue::ForeignOwner => tr!(
                 l,
-                "{p} is owned by another account than root or the one running this check",
-                "{p} 의 소유자가 root 또는 점검 실행 계정이 아닙니다"
+                "{p} is owned by another account than root, the service account or the one running this check",
+                "{p} 의 소유자가 root, 서비스 계정 또는 점검 실행 계정이 아닙니다"
             ),
             FileIssue::DirUnknown => tr!(
                 l,

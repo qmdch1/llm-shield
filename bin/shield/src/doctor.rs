@@ -136,20 +136,25 @@ pub fn config_file_world_writable(p: &Path) -> Option<String> {
     }
 }
 
-/// The config file belongs to another non-root user. Only a warning: a
-/// Docker bind mount of a host file (host uid 1000, image uid 10001) looks
-/// like this, and the file is not writable by others (that case is
-/// [`config_file_world_writable`]). `None` when fine or not checkable.
+/// The config file belongs to an account that is neither root, nor the
+/// caller, nor the account the installed service runs as
+/// ([`service_account_uid`]: an administrator who checks a packaged
+/// installation as root looks at files owned by `shield`, which is the
+/// documented layout). Only a warning: a Docker bind mount of a host file
+/// (host uid 1000, image uid 10001) looks like this, and the file is not
+/// writable by others (that case is [`config_file_world_writable`]).
+/// `None` when fine or not checkable.
 pub fn config_file_foreign_owner(p: &Path) -> Option<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let md = std::fs::metadata(p).ok()?;
         let me = rustix::process::geteuid().as_raw();
-        if md.uid() != me && md.uid() != 0 {
+        if md.uid() != me && md.uid() != 0 && service_account_uid() != Some(md.uid()) {
             return Some(format!(
-                "{} is owned by uid {} (not this user, uid {me}, or root): whoever owns it can \
-                 change Shield's security policy; make it owned by root or the service user",
+                "{} is owned by uid {} (not root, this user (uid {me}) or the account the \
+                 shield service runs as): whoever owns it can change Shield's security \
+                 policy; make it owned by root or the service account",
                 p.display(),
                 md.uid()
             ));
@@ -158,6 +163,80 @@ pub fn config_file_foreign_owner(p: &Path) -> Option<String> {
     #[cfg(not(unix))]
     let _ = p;
     None
+}
+
+/// Unit files of the Shield service, the one systemd uses first (a unit in
+/// `/etc` replaces the packaged one).
+#[cfg(unix)]
+const SERVICE_UNITS: [&str; 3] = [
+    "/etc/systemd/system/shield.service",
+    "/usr/lib/systemd/system/shield.service",
+    "/lib/systemd/system/shield.service",
+];
+#[cfg(unix)]
+const SERVICE_DROP_INS: &str = "/etc/systemd/system/shield.service.d";
+
+/// Uid of the account the installed `shield.service` runs as (`User=` of
+/// the unit the packages and the offline installer install, with its
+/// drop-ins), or `None`: no unit, no `User=` (the service then runs as
+/// root), or an account that `/etc/passwd` does not list.
+#[cfg(unix)]
+pub fn service_account_uid() -> Option<u32> {
+    let unit = SERVICE_UNITS.iter().map(Path::new).find(|p| p.is_file())?;
+    let mut texts = vec![std::fs::read_to_string(unit).ok()?];
+    if let Ok(rd) = std::fs::read_dir(SERVICE_DROP_INS) {
+        let mut drop_ins: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "conf"))
+            .collect();
+        drop_ins.sort();
+        texts.extend(
+            drop_ins
+                .iter()
+                .filter_map(|p| std::fs::read_to_string(p).ok()),
+        );
+    }
+    let user = service_user(texts.iter().map(String::as_str))?;
+    uid_of(&user, &std::fs::read_to_string("/etc/passwd").ok()?)
+}
+
+/// The effective `User=` of a unit and its drop-ins, read in order: the
+/// last assignment in a `[Service]` section wins, an empty one resets.
+#[cfg(unix)]
+fn service_user<'a>(texts: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut user = None;
+    for text in texts {
+        let mut in_service = false;
+        for line in text.lines().map(str::trim) {
+            if line.starts_with('[') {
+                in_service = line == "[Service]";
+            } else if in_service {
+                // systemd ignores white space around the "=".
+                if let Some((key, v)) = line.split_once('=') {
+                    if key.trim_end() == "User" {
+                        let v = v.trim();
+                        user = (!v.is_empty()).then(|| v.to_string());
+                    }
+                }
+            }
+        }
+    }
+    user
+}
+
+/// Uid of `user` (a name of `passwd`, the text of `/etc/passwd`, or a
+/// number).
+#[cfg(unix)]
+fn uid_of(user: &str, passwd: &str) -> Option<u32> {
+    if let Ok(uid) = user.parse::<u32>() {
+        return Some(uid);
+    }
+    passwd.lines().find_map(|l| {
+        let mut f = l.split(':');
+        (f.next()? == user).then_some(())?;
+        f.nth(1)?.parse().ok()
+    })
 }
 
 /// True when `p` is on a file system mounted read-only.
@@ -1129,6 +1208,33 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The service account of the ownership checks: `User=` of the unit,
+    /// overridden by drop-ins in order; names resolved through passwd.
+    #[cfg(unix)]
+    #[test]
+    fn service_account_of_a_unit_and_its_drop_ins() {
+        let unit = "[Unit]\nDescription=x\nUser=not-here\n[Service]\nType=simple\nUser=shield\nGroup=shield\n[Install]\nUser=nor-here\n";
+        assert_eq!(service_user([unit].into_iter()).as_deref(), Some("shield"));
+        // A drop-in replaces it; an empty assignment resets to none (root).
+        let other = "[Service]\nUser=first\n# User=commented\nUser = llm\nUserFoo=x\n";
+        assert_eq!(
+            service_user([unit, other].into_iter()).as_deref(),
+            Some("llm")
+        );
+        assert_eq!(service_user([unit, "[Service]\nUser=\n"].into_iter()), None);
+        assert_eq!(
+            service_user(["[Service]\nExecStart=/usr/bin/shield\n"].into_iter()),
+            None
+        );
+
+        let passwd = "root:x:0:0:root:/root:/bin/bash\nshield:x:998:997::/nonexistent:/usr/sbin/nologin\nshield2:x:1001:1001::/h:/bin/sh\n";
+        assert_eq!(uid_of("shield", passwd), Some(998));
+        assert_eq!(uid_of("shield2", passwd), Some(1001));
+        assert_eq!(uid_of("shiel", passwd), None);
+        assert_eq!(uid_of("1500", passwd), Some(1500));
+        assert_eq!(uid_of("shield", "shield:x:notanumber:1::/:/bin/sh\n"), None);
+    }
 
     fn cfg_with(extra: &str) -> Config {
         let base = format!(
