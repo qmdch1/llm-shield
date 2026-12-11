@@ -139,7 +139,7 @@ fn access(i: usize) -> AccessRecord {
         model: Some("llama-3.3-70b-instruct".into()),
         status: 200,
         verdict: AccessVerdict::Allow,
-        stream: i % 2 == 0,
+        stream: i.is_multiple_of(2),
         prompt_tokens: Some(812 + i as u64 % 100),
         completion_tokens: Some(233),
         latency_ms: 1840,
@@ -213,6 +213,19 @@ fn bench_request_log(c: &mut Criterion) {
         eprintln!(
             "request_log: {rows} rows, {total} bytes in table + indexes = {:.1} bytes/row ({per:?})",
             total as f64 / rows.max(1) as f64
+        );
+        // One full verification of everything written (streamed in pages).
+        let t = Instant::now();
+        let rep = sink.store().verify_chain().await.unwrap();
+        assert!(rep.ok, "{:?}", rep.reason);
+        let checked = rep
+            .tables
+            .iter()
+            .find(|t| t.chain == "request_log")
+            .map(|t| t.checked);
+        eprintln!(
+            "full verification: {checked:?} access records in {:.2} s",
+            t.elapsed().as_secs_f64()
         );
     });
     rt.block_on(handle.shutdown());
