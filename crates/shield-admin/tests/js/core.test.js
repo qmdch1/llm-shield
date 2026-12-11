@@ -334,3 +334,130 @@ test('config.json is fetched without a token', async () => {
   assert.equal(f.calls[0].init.credentials, 'omit');
   assert.equal(f.calls[0].init.mode, 'same-origin');
 });
+
+// ------------------------------------------------------------ idle clock, sign-out, notice
+
+test('the idle clock: warning a minute before, input resets, the limit passed while away is final', () => {
+  const MIN = 60000;
+  const t0 = 1_000_000;
+  const idle = Core.createIdle(10 * MIN, t0);
+  assert.equal(idle.warnMs, MIN);
+  assert.deepEqual(idle.state(t0), { phase: 'active', remainingMs: 10 * MIN });
+  assert.equal(idle.state(t0 + 9 * MIN - 1).phase, 'active');
+  assert.deepEqual(idle.state(t0 + 9 * MIN), { phase: 'warn', remainingMs: MIN });
+  assert.equal(idle.state(t0 + 10 * MIN - 1).phase, 'warn');
+  assert.equal(idle.state(t0 + 10 * MIN).phase, 'expired');
+  // Looking at the clock (ticks, refreshes) does not move it.
+  for (let i = 0; i < 100; i++) idle.state(t0 + i * 1000);
+  assert.equal(idle.state(t0 + 10 * MIN).phase, 'expired');
+
+  // Input moves it (at most once a second).
+  const b = Core.createIdle(10 * MIN, t0);
+  const t1 = t0 + 9 * MIN + 30000;
+  assert.equal(b.state(t1).phase, 'warn');
+  assert.equal(b.input(t1), 'active', 'input during the warning');
+  assert.equal(b.state(t1 + 9 * MIN - 1).phase, 'active');
+  assert.equal(b.input(t1 + 500), 'active');
+  assert.equal(b.state(t1 + 10 * MIN).phase, 'expired', 'the input 0.5 s later did not move it');
+  assert.equal(b.input(t1 + 10 * MIN + 5000), 'expired', 'already over (asleep): input does not save it');
+  assert.equal(b.state(t1 + 10 * MIN + 5001).phase, 'expired', 'still over');
+
+  // A short limit warns at half of it; 0 (or nonsense) is off.
+  const c = Core.createIdle(MIN, t0);
+  assert.equal(c.warnMs, 30000);
+  assert.equal(c.state(t0 + 29999).phase, 'active');
+  assert.equal(c.state(t0 + 30000).phase, 'warn');
+  for (const off of [0, -5, NaN, undefined]) {
+    const o = Core.createIdle(off, t0);
+    assert.equal(o.state(t0 + 1e12).phase, 'off');
+    assert.equal(o.input(t0 + 1e12), 'off');
+  }
+  // A clock set back starts the count again from the new time.
+  const d = Core.createIdle(10 * MIN, t0);
+  assert.equal(d.state(t0 - 60 * MIN).phase, 'active');
+  assert.equal(d.state(t0 - 51 * MIN).phase, 'warn');
+  assert.equal(d.state(t0 - 50 * MIN).phase, 'expired');
+});
+
+test('idle_minutes of config.json', () => {
+  assert.equal(Core.idleMinutes(0), 0);
+  assert.equal(Core.idleMinutes(1), 1);
+  assert.equal(Core.idleMinutes(720), 720);
+  for (const bad of [721, -1, 1.5, '10', null, undefined, NaN, Infinity, {}]) {
+    assert.equal(Core.idleMinutes(bad), Core.IDLE_DEFAULT_MINUTES, String(bad));
+  }
+  assert.equal(Core.IDLE_DEFAULT_MINUTES, 10);
+});
+
+test('the sign-in notice is cleaned text, never markup', () => {
+  assert.equal(Core.noticeText('a\r\nb\rc\n\td'), 'a\nb\nc\n\td');
+  assert.equal(Core.noticeText('<img src=x onerror=alert(1)></script>'), '<img src=x onerror=alert(1)></script>');
+  assert.equal(Core.noticeText('x\u202ey\u2066z\u200b!\u0007'), 'x y z !');
+  assert.equal(Core.noticeText('trailing  \n\n'), 'trailing');
+  for (const none of [null, undefined, '', '  \n\t ', 5, {}]) assert.equal(Core.noticeText(none), null);
+  const long = Core.noticeText('가'.repeat(5000));
+  assert.equal(Array.from(long).length, Core.MAX_NOTICE);
+});
+
+test('previous access of whoami', () => {
+  assert.deepEqual(Core.previousAccess({ previous_access: { ts: '2026-12-10T01:02:03Z', client_ip: '10.0.0.9' } }),
+    { ts: '2026-12-10T01:02:03Z', clientIp: '10.0.0.9' });
+  assert.deepEqual(Core.previousAccess({ previous_access: { ts: '2026-12-10T01:02:03.250Z', client_ip: null } }),
+    { ts: '2026-12-10T01:02:03.250Z', clientIp: null });
+  assert.equal(Core.previousAccess({ previous_access: null }), null);
+  for (const bad of [{}, null, undefined, { previous_access: 'x' }, { previous_access: { ts: 'yesterday' } },
+    { previous_access: { client_ip: '10.0.0.9' } }]) {
+    assert.equal(Core.previousAccess(bad), undefined, JSON.stringify(bad));
+  }
+});
+
+test('session end at sign-out: best effort, bounded, never rejects', async () => {
+  const seen = [];
+  const answer = (status, body) => async (url, init) => {
+    seen.push({ url, init });
+    return { ok: status < 300, status, headers: { get: () => null }, text: async () => JSON.stringify(body) };
+  };
+  const timers = () => {
+    const t = { pending: new Map(), next: 1 };
+    t.setTimeout = (fn, ms) => { const id = t.next++; t.pending.set(id, { fn, ms }); return id; };
+    t.clearTimeout = (id) => { t.pending.delete(id); };
+    t.AbortController = AbortController;
+    return t;
+  };
+  let t = timers();
+  assert.equal(await Core.endSession(answer(200, { ended: true }), 'tok-1', t), true);
+  assert.equal(t.pending.size, 0, 'timeout cleared');
+  const c = seen[0];
+  assert.equal(c.url, '/admin/session/end');
+  assert.equal(c.init.method, 'POST');
+  assert.equal(c.init.body, '{}');
+  assert.equal(c.init.credentials, 'omit');
+  assert.equal(c.init.mode, 'same-origin');
+  assert.equal(c.init.cache, 'no-store');
+  assert.equal(c.init.redirect, 'error');
+  assert.equal(c.init.headers.Authorization, 'Bearer tok-1');
+  assert.equal(c.init.headers['X-Shield-Console'], '1');
+  assert.ok(c.init.signal);
+  assert.equal(await Core.endSession(answer(200, { ended: false }), 'tok-1', timers()), false);
+  assert.equal(await Core.endSession(answer(401, { error: 'otp_required' }), 'tok-1', timers()), false);
+  assert.equal(await Core.endSession(answer(401, { error: 'unauthorized' }), 'tok-1', timers()), null);
+  assert.equal(await Core.endSession(answer(503, { error: 'x' }), 'tok-1', timers()), null);
+  assert.equal(await Core.endSession(async () => { throw new TypeError('offline'); }, 'tok-1', timers()), null);
+  assert.equal(await Core.endSession(answer(200, {}), '', timers()), null, 'no token: nothing sent');
+  assert.equal(seen.length, 5, 'the empty token sent nothing');
+  // No answer: the timeout settles it and aborts the request.
+  t = timers();
+  let signal = null;
+  const hanging = Core.endSession((url, init) => {
+    signal = init.signal;
+    return new Promise((resolve, reject) => init.signal.addEventListener('abort', () => reject(new Error('abort'))));
+  }, 'tok-1', t);
+  const [timeout] = [...t.pending.values()];
+  assert.equal(timeout.ms, Core.END_SESSION_TIMEOUT_MS);
+  assert.ok(Core.END_SESSION_TIMEOUT_MS <= 5000);
+  timeout.fn();
+  assert.equal(await hanging, null);
+  assert.equal(signal.aborted, true);
+  // Without timers it still never rejects.
+  assert.equal(await Core.endSession(async () => { throw new Error('x'); }, 'tok-1'), null);
+});

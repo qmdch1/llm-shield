@@ -316,6 +316,7 @@ async fn console_off_serves_no_page_and_refuses_every_browser_request() {
         (Method::GET, "/admin/whoami", false),
         (Method::GET, "/admin/status", false),
         (Method::POST, "/admin/reload", true),
+        (Method::POST, "/admin/session/end", true),
     ] {
         let a = send(&app, method, uri, &api(HOST, ADMIN, post), None, None).await;
         assert_eq!(a.status, StatusCode::FORBIDDEN, "{uri}");
@@ -355,11 +356,21 @@ async fn console_files_have_their_types_and_every_security_header() {
     // config.json: the non-secret settings only.
     let a = send(&app, Method::GET, CONFIG_PATH, &curl(None), None, None).await;
     let v = a.json();
-    let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys.len(), 3, "{v}");
+    let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["idle_minutes", "language", "node", "notice", "version"],
+        "{v}"
+    );
     assert_eq!(v["language"], "ko");
     assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(v["node"], "shield-a");
+    assert_eq!(
+        v["idle_minutes"], 10,
+        "the default of admin.console.idle_minutes"
+    );
+    assert_eq!(v["notice"], Value::Null);
     let en = router(
         e.state()
             .with_console(ConsoleSettings::new(MessageLanguage::En, None)),
@@ -369,7 +380,8 @@ async fn console_files_have_their_types_and_every_security_header() {
         .json();
     assert_eq!(
         v,
-        json!({"language": "en", "version": env!("CARGO_PKG_VERSION"), "node": null})
+        json!({"language": "en", "version": env!("CARGO_PKG_VERSION"), "node": null,
+            "idle_minutes": 10, "notice": null})
     );
     // Holding no data, the files are neither audited nor counted.
     assert!(e.access_log().await.is_empty());
@@ -404,6 +416,156 @@ async fn api_responses_keep_the_json_hardening_with_the_console_on() {
         .to_str()
         .unwrap()
         .starts_with("application/json"));
+    e.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_json_carries_the_idle_limit_and_the_notice_and_nothing_else() {
+    let e = env().await;
+    let notice = "\u{acbd}\u{ace0}: \u{c778}\u{ac00}\u{b41c} \u{c0ac}\u{c6a9}\u{c790}\u{b9cc}\r\n\
+                  <img src=x onerror=alert(1)></script>\n\tline 3";
+    let cfg: AdminConfig = serde_yaml::from_str(&format!(
+        "tokens: []\nconsole: {{ enabled: true, idle_minutes: 3, notice: {} }}\n",
+        serde_json::to_string(notice).unwrap()
+    ))
+    .unwrap();
+    let s = ConsoleSettings::from_config(&cfg.console, MessageLanguage::En, Some("n1".into()));
+    assert_eq!(s.idle_minutes(), 3);
+    let app = router(e.state().with_console(s));
+    for headers in [api(HOST, "", false), curl(None)] {
+        let a = send(
+            &app,
+            Method::GET,
+            CONFIG_PATH,
+            &headers,
+            Some("127.0.0.1"),
+            None,
+        )
+        .await;
+        assert_eq!(a.status, StatusCode::OK);
+        assert_eq!(a.headers["content-type"], "application/json; charset=utf-8");
+        let v = a.json();
+        assert_eq!(v.as_object().unwrap().len(), 5, "{v}");
+        assert_eq!(v["idle_minutes"], 3);
+        // As configured (line breaks as \n), never touched otherwise: the
+        // page shows it as text.
+        assert_eq!(v["notice"], notice.replace("\r\n", "\n").as_str(), "{v}");
+        // No token, hash, address or path of the configuration in it.
+        let body = String::from_utf8_lossy(&a.body).to_string();
+        let dir = e.dir.path().display().to_string();
+        for leak in [
+            ADMIN, AUDITOR, MFA, SECRET, "sha256", "allowed", "tokens", &dir,
+        ] {
+            assert!(!body.contains(leak), "{leak}: {body}");
+        }
+    }
+    // Off, and the second line of defence for settings built in code:
+    // control and bidi override characters are dropped, the length is
+    // capped, a blank notice is none, the limit is capped at 720.
+    let s = ConsoleSettings::new(MessageLanguage::Ko, None)
+        .with_idle_minutes(0)
+        .with_notice(Some("a\u{202e}b\u{0007}c\rd\u{2066}".into()));
+    let v: Value = serde_json::from_str(&s.config_json()).unwrap();
+    assert_eq!(v["idle_minutes"], 0);
+    assert_eq!(v["notice"], "abc\nd");
+    let s = ConsoleSettings::new(MessageLanguage::Ko, None)
+        .with_idle_minutes(100_000)
+        .with_notice(Some(" \n\t ".into()));
+    assert_eq!(s.idle_minutes(), console::IDLE_MAX_MINUTES);
+    assert_eq!(s.notice(), None);
+    let long = "\u{ac00}".repeat(5000);
+    let s = ConsoleSettings::new(MessageLanguage::Ko, None).with_notice(Some(long));
+    assert_eq!(
+        s.notice().unwrap().chars().count(),
+        shield_config::CONSOLE_NOTICE_MAX_CHARS
+    );
+    e.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_consoles_policy_enforces_trusted_types() {
+    let e = env().await;
+    let app = e.on();
+    let csp = console::CONTENT_SECURITY_POLICY;
+    for want in [
+        "default-src 'none'",
+        "script-src 'self'",
+        "frame-ancestors 'none'",
+        "form-action 'none'",
+        "base-uri 'none'",
+        "require-trusted-types-for 'script'",
+        "trusted-types 'none'",
+    ] {
+        assert!(csp.split(';').any(|d| d.trim() == want), "{want} in {csp}");
+    }
+    assert!(!csp.contains("unsafe"), "{csp}");
+    for (path, _, headers) in console_paths() {
+        let a = send(&app, Method::GET, path, &headers, Some("127.0.0.1"), None).await;
+        assert_eq!(a.headers["content-security-policy"], csp, "{path}");
+    }
+    e.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn console_sign_out_ends_the_second_factor_session() {
+    let e = env().await;
+    let app = e.on();
+    let peer = Some("127.0.0.1");
+    let mut h = api(HOST, MFA, false);
+    h.push(("x-shield-otp", e.code()));
+    let a = send(&app, Method::GET, "/admin/whoami", &h, peer, None).await;
+    assert_eq!(a.status, StatusCode::OK, "{:?}", a.json());
+    assert_eq!(a.json()["previous_access"], Value::Null);
+    // The page's sign-out: a same-origin POST with its header and Origin.
+    let a = send(
+        &app,
+        Method::POST,
+        "/admin/session/end",
+        &api(HOST, MFA, true),
+        peer,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::OK, "{:?}", a.json());
+    assert_eq!(a.json(), json!({"ended": true}));
+    // The next call needs a new code; a second sign-out is "already ended".
+    for (method, uri, post) in [
+        (Method::GET, "/admin/whoami", false),
+        (Method::POST, "/admin/session/end", true),
+    ] {
+        let a = send(&app, method, uri, &api(HOST, MFA, post), peer, None).await;
+        assert_eq!(a.status, StatusCode::UNAUTHORIZED, "{uri}");
+        assert_eq!(a.json()["error"], "otp_required", "{uri}");
+    }
+    // Tokens without a second factor (the auditor, the lowest role): ended
+    // false, and whoami shows the previous request.
+    let a = send(
+        &app,
+        Method::POST,
+        "/admin/session/end",
+        &api(HOST, AUDITOR, true),
+        peer,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(a.json(), json!({"ended": false}));
+    let a = send(
+        &app,
+        Method::GET,
+        "/admin/whoami",
+        &api(HOST, AUDITOR, false),
+        peer,
+        None,
+    )
+    .await;
+    assert_eq!(a.json()["previous_access"]["client_ip"], "127.0.0.1");
+    let rows = e.access_log().await;
+    assert!(rows.iter().any(|r| r.admin_id == "kim"
+        && r.endpoint == "POST /admin/session/end"
+        && r.status == Some(200)));
+    assert!(rows.iter().any(|r| r.admin_id == "audrey"
+        && r.endpoint == "POST /admin/session/end"
+        && r.status == Some(200)));
     e.handle.shutdown().await;
 }
 
@@ -499,6 +661,14 @@ async fn only_the_consoles_own_browser_requests_pass_the_guard() {
             "/admin/stats",
             with(&a, "cookie", "JSESSIONID=x"),
             None,
+            StatusCode::OK,
+        ),
+        (
+            "sign-out (session end)",
+            post.clone(),
+            "/admin/session/end",
+            p.clone(),
+            Some(json!({})),
             StatusCode::OK,
         ),
         // Refused: everything else a browser can send.
@@ -666,6 +836,76 @@ async fn only_the_consoles_own_browser_requests_pass_the_guard() {
             get.clone(),
             CONFIG_PATH,
             without(&api(HOST, "", false), "x-shield-console"),
+            None,
+            StatusCode::FORBIDDEN,
+        ),
+        // The new route is no exception: another site cannot sign the
+        // administrator out either.
+        (
+            "session end from another site",
+            post.clone(),
+            "/admin/session/end",
+            with(&p, "sec-fetch-site", "cross-site"),
+            Some(json!({})),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "session end from a sibling host",
+            post.clone(),
+            "/admin/session/end",
+            with(&p, "sec-fetch-site", "same-site"),
+            Some(json!({})),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "session end from another Origin",
+            post.clone(),
+            "/admin/session/end",
+            with(&p, "origin", "https://evil.example"),
+            Some(json!({})),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "session end without the console header",
+            post.clone(),
+            "/admin/session/end",
+            without(&p, "x-shield-console"),
+            Some(json!({})),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "session end as a form (no-cors)",
+            post.clone(),
+            "/admin/session/end",
+            with(&p, "sec-fetch-mode", "no-cors"),
+            Some(json!({})),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "session end as a navigation",
+            post.clone(),
+            "/admin/session/end",
+            with(
+                &nav(HOST, "same-origin"),
+                "authorization",
+                &format!("Bearer {ADMIN}"),
+            ),
+            None,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "session end without Fetch Metadata",
+            post.clone(),
+            "/admin/session/end",
+            without(&p, "sec-fetch-site"),
+            Some(json!({})),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "session end preflight",
+            Method::OPTIONS,
+            "/admin/session/end",
+            with(&p, "access-control-request-method", "POST"),
             None,
             StatusCode::FORBIDDEN,
         ),

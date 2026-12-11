@@ -215,6 +215,36 @@ textarea { width: 100%; min-width: 260px; resize: vertical; }
 }
 .signin input { width: 100%; }
 
+/* The operator's sign-in notice: plain text with its own line breaks. */
+.notice {
+  max-width: 460px;
+  margin: 24px auto -16px;
+  padding: 12px 14px;
+  border: 1px solid var(--warn-text);
+  border-radius: 6px;
+  background: var(--warn-bg);
+  color: var(--text);
+}
+
+.notice-text {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Warning before the automatic sign-out. */
+.idle-warning {
+  margin: 8px 16px 0;
+  padding: 10px 12px;
+  border: 2px solid var(--warn-text);
+  border-radius: 6px;
+  background: var(--warn-bg);
+  color: var(--text);
+}
+
+.idle-warning p { margin: 0 0 6px; }
+.idle-count { font-weight: 600; color: var(--warn-text); }
+
 /* ------------------------------------------------------------ panels */
 
 .panel {

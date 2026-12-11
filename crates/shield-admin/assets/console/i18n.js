@@ -39,6 +39,10 @@
       'hdr.mfa_ended': '2차 인증 세션 종료: 다음 요청에 일회용 코드 필요',
       'hdr.mfa_on': '2차 인증 사용',
       'hdr.mfa_off': '2차 인증 없음',
+      'hdr.prev': '이전 접속:',
+      'hdr.prev_ip': '접속 IP {ip}',
+      'hdr.prev_ip_unknown': '접속 IP 알 수 없음',
+      'hdr.prev_none': '이전 접속: 마지막 재시작 이후 기록 없음',
 
       'signin.title': '관리 콘솔 로그인',
       'signin.note': '관리자 토큰(또는 SSO 토큰)을 붙여 넣으십시오. 토큰은 이 탭의 메모리에만 있고 어디에도 저장하지 않습니다. 페이지를 새로 고치거나 닫으면 로그아웃됩니다.',
@@ -50,6 +54,14 @@
       'signin.signed_out': '로그아웃했습니다.',
       'signin.no_views': '이 토큰의 역할로 사용할 수 있는 화면이 없습니다.',
       'signin.welcome': '{id} 토큰으로 로그인했습니다.',
+      'signin.notice': '접속 안내',
+      'signin.idle_note': '{minutes}분 동안 키보드·마우스·터치 입력이 없으면 자동으로 로그아웃합니다.',
+
+      'idle.label': '자동 로그아웃 경고',
+      'idle.warning': '한동안 입력이 없어 {seconds}초 후 자동으로 로그아웃합니다. 계속 사용하려면 아무 키나 누르거나 아래 단추를 누르십시오.',
+      'idle.countdown': '{seconds}초 남음',
+      'idle.stay': '로그인 유지',
+      'idle.signed_out': '{minutes}분 동안 입력이 없어 자동으로 로그아웃했습니다. 다시 로그인하십시오.',
 
       'time.in': '{rel} 후',
       'time.ago': '{rel} 전',
@@ -348,6 +360,10 @@
       'hdr.mfa_ended': 'Second-factor session over: the next request needs a one-time code',
       'hdr.mfa_on': 'Second factor in use',
       'hdr.mfa_off': 'No second factor',
+      'hdr.prev': 'Previous access:',
+      'hdr.prev_ip': 'from {ip}',
+      'hdr.prev_ip_unknown': 'from an unknown address',
+      'hdr.prev_none': 'Previous access: none recorded since the last restart',
 
       'signin.title': 'Sign in to the admin console',
       'signin.note': 'Paste your admin token (or single sign-on token). It stays in the memory of this tab only and is not stored anywhere; reloading or closing the page signs you out.',
@@ -359,6 +375,15 @@
       'signin.signed_out': 'You are signed out.',
       'signin.no_views': 'The role of this token may not use any view of the console.',
       'signin.welcome': 'Signed in with token {id}.',
+      'signin.notice': 'Access notice',
+      'signin.idle_note': 'You are signed out automatically after {minutes} minutes without keyboard, mouse or touch input.',
+
+      'idle.label': 'Automatic sign-out warning',
+      'idle.warning': 'No input for a while: you will be signed out automatically in {seconds} seconds. ' +
+        'Press any key or the button below to stay signed in.',
+      'idle.countdown': '{seconds} seconds left',
+      'idle.stay': 'Stay signed in',
+      'idle.signed_out': 'You were signed out automatically after {minutes} minutes without input. Sign in again.',
 
       'time.in': 'in {rel}',
       'time.ago': '{rel} ago',
