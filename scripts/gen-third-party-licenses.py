@@ -3,6 +3,14 @@
 
     python3 scripts/gen-third-party-licenses.py           # (re)write the file
     python3 scripts/gen-third-party-licenses.py --check   # fail if it is out of date
+    python3 scripts/gen-third-party-licenses.py --check --allow-version-drift
+                                                          # fail only if a crate or a licence changed
+
+`--check` is what a release needs: the list ships with the binary and must name
+the exact versions. `--allow-version-drift` is what continuous integration runs:
+a pull request that only moves crates to other versions (a Dependabot update)
+passes with a warning, one that adds or drops a crate or changes a licence
+fails until the list is regenerated and reviewed.
 
 The set is every normal and build dependency of the `shield` package, resolved
 for x86_64 Linux. Dev-dependencies and the workspace's own crates are left out.
@@ -14,6 +22,7 @@ standard library only.
 """
 
 import json
+import os
 import subprocess
 import sys
 from collections import Counter
@@ -150,21 +159,60 @@ def render(packages):
     return "\n".join(lines) + "\n"
 
 
+def listed_crates(text):
+    """Counter of (name, licence) and {name: [versions]} of a rendered list's crate table."""
+    pairs, versions, in_table = Counter(), {}, False
+    for line in text.splitlines():
+        if line.startswith("| Name | Version | Licence | Source |"):
+            in_table = True
+            continue
+        if not in_table or not line.startswith("| ") or line.startswith("|---"):
+            continue
+        # Cells never hold an unescaped "|" (see `cell`).
+        cells = [c.strip() for c in line.replace("\\|", "\0").strip("|").split("|")]
+        if len(cells) != 4:
+            sys.exit("error: {}: cannot read the row: {}".format(OUTPUT.name, line))
+        name, version, licence = (c.replace("\0", "|") for c in cells[:3])
+        pairs[(name, licence)] += 1
+        versions.setdefault(name, []).append(version)
+    return pairs, versions
+
+
+def version_drift(current, wanted):
+    """Crates whose versions differ, or None when a crate or a licence differs too."""
+    have, have_versions = listed_crates(current)
+    want, want_versions = listed_crates(wanted)
+    if not want or have != want:
+        return None
+    return sorted(n for n in want_versions if sorted(have_versions[n]) != sorted(want_versions[n]))
+
+
+REGENERATE = "run: python3 scripts/gen-third-party-licenses.py and commit the result"
+
+
 def main(argv):
-    if argv not in ([], ["--check"]):
-        sys.exit("usage: gen-third-party-licenses.py [--check]")
+    if argv not in ([], ["--check"], ["--check", "--allow-version-drift"]):
+        sys.exit("usage: gen-third-party-licenses.py [--check [--allow-version-drift]]")
     text = render(shipped_packages(cargo_metadata(), compiled_crates())).encode("utf-8")
     if not argv:
         OUTPUT.write_bytes(text)
         print("wrote {}".format(OUTPUT.name))
         return
     current = OUTPUT.read_bytes() if OUTPUT.exists() else b""
-    if current != text:
-        sys.exit(
-            "error: {} is out of date; run: python3 scripts/gen-third-party-licenses.py "
-            "and commit the result".format(OUTPUT.name)
-        )
-    print("{} is up to date".format(OUTPUT.name))
+    if current == text:
+        print("{} is up to date".format(OUTPUT.name))
+        return
+    drift = None
+    if "--allow-version-drift" in argv:
+        drift = version_drift(current.decode("utf-8", "replace"), text.decode("utf-8"))
+    if drift is None:
+        sys.exit("error: {} is out of date; {}".format(OUTPUT.name, REGENERATE))
+    note = "{} lists other versions of {} crate(s) ({}); before a release, {}".format(
+        OUTPUT.name, len(drift), ", ".join(drift[:8]) + (", ..." if len(drift) > 8 else ""), REGENERATE
+    )
+    # A warning on the pull request when run by GitHub Actions.
+    print(("::warning::" if os.environ.get("GITHUB_ACTIONS") else "warning: ") + note)
+    print("{}: crates and licences are unchanged".format(OUTPUT.name))
 
 
 if __name__ == "__main__":

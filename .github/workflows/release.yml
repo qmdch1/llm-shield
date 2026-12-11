@@ -120,6 +120,11 @@ jobs:
         with:
           toolchain: "1.94.0"
           targets: ${{ matrix.target }}
+      # The list ships in the packages and the offline bundle: it must name
+      # the versions this build compiles (CI only warns about version drift).
+      - name: THIRD-PARTY-LICENSES.md is exact
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: python3 scripts/gen-third-party-licenses.py --check
       - name: Install musl tools
         if: matrix.musl
         run: sudo apt-get update && sudo apt-get install -y musl-tools
