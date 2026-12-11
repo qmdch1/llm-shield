@@ -17,6 +17,7 @@ members = [
     "crates/shield-media",
     "crates/shield-siem",
     "crates/shield-cluster",
+    "crates/shield-tls",
     "bin/shield",
 ]
 
@@ -44,6 +45,7 @@ shield-guard = { path = "crates/shield-guard" }
 shield-media = { path = "crates/shield-media" }
 shield-siem = { path = "crates/shield-siem" }
 shield-cluster = { path = "crates/shield-cluster" }
+shield-tls = { path = "crates/shield-tls" }
 
 # async / runtime
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
@@ -61,9 +63,11 @@ tower = { version = "0.5", features = ["util"] }
 rand = "0.10"
 # rustls only (no native-tls / OpenSSL). reqwest 0.13's `rustls` feature
 # brings aws-lc-rs (C, cmake); `rustls-no-provider` does not: every crate
-# that builds a client installs rustls' ring provider process-wide first
-# (`shield_proxy::tls::http_client_builder`, or the same one-liner where
-# shield-proxy is not a dependency); building a client without one panics.
+# that builds a client installs Shield's provider process-wide first
+# (`shield_tls::install_crypto_provider`, which
+# `shield_proxy::tls::http_client_builder` calls); building a client
+# without one panics. The provider itself is chosen in one place:
+# crates/shield-tls.
 # Server certificates are verified by rustls-platform-verifier (the OS
 # trust store: ca-certificates on Linux, the keychain on macOS).
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls-no-provider"] }
@@ -157,7 +161,7 @@ symphonia-codec-vorbis = { version = "0.6.1", default-features = false }
 encoding_rs = "0.8.44"
 # Undeclared single-byte legacy text (shield-media::document::encoding):
 # Mozilla's encoding detector (Firefox), Apache-2.0 OR MIT, on encoding_rs.
-chardetng = "0.1.17"
+chardetng = "1.0.0"
 # Legacy binary documents (HWP 5, DOC, XLS, PPT): compound file (OLE)
 # reader. Pure Rust; hardened against malformed FAT chains, directories
 # and deep nesting (0.17). No features.

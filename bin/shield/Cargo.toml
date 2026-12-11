@@ -11,6 +11,7 @@ name = "shield"
 path = "src/main.rs"
 
 [dependencies]
+shield-tls.workspace = true
 shield-core.workspace = true
 shield-config.workspace = true
 shield-proxy.workspace = true

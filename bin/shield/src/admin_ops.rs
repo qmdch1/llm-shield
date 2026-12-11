@@ -2108,7 +2108,7 @@ fn tls_config(
     identity: Option<(&Path, &Path)>,
     trace: &Arc<TlsTrace>,
 ) -> anyhow::Result<rustls::ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = shield_tls::shared_crypto_provider();
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()?;
     let builder = match trust {

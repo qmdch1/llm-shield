@@ -200,7 +200,7 @@ async fn read_to_end(s: &mut TcpStream) -> Vec<u8> {
 }
 
 fn tls_config() -> Arc<rustls::ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = shield_tls::shared_crypto_provider();
     Arc::new(
         rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

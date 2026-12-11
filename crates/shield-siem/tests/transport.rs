@@ -580,7 +580,7 @@ impl Ca {
     /// A server with a certificate of this CA; with `clients`, one that
     /// requires a client certificate of that CA.
     fn server(&self, names: &[&str], clients: Option<&Ca>) -> TlsAcceptor {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = shield_tls::shared_crypto_provider();
         let (cert, key) = self.issue(names);
         let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()

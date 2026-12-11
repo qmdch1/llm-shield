@@ -29,13 +29,17 @@ cargo test --workspace --locked
 cargo deny check          # licences, bans, advisories, sources (cargo install cargo-deny)
 cargo audit               # RustSec advisories (cargo install cargo-audit)
 cargo +1.94 check --workspace --all-targets --locked   # MSRV
+python3 scripts/gen-third-party-licenses.py --check    # the shipped licence list matches Cargo.lock
 ```
+
+When a change adds, removes or updates a dependency, regenerate the list (`python3 scripts/gen-third-party-licenses.py`) and commit it. CI fails when a crate or a licence differs from the list and only warns when versions alone differ, so that Dependabot updates pass; the release workflow requires the exact list.
 
 `install.sh` changes also need `sh -n install.sh` and `shellcheck -s sh install.sh`.
 
 ## Rules for changes
 
 - **No `unsafe`.** Crates declare `#![forbid(unsafe_code)]`.
+- **TLS**: no crate names a rustls crypto provider; every TLS configuration and HTTP client takes it from `shield-tls` (`crypto_provider`, `install_crypto_provider`).
 - **Dependencies**: pure Rust (no C/C++ `-sys` crates), a permissive licence (`deny.toml` lists the allowed ones; Symphonia's MPL-2.0 is the single narrow exception), from crates.io (no git dependencies). Say in the pull request why a new dependency is needed and what it pulls in.
 - **Fail closed.** Anything Shield cannot inspect is refused, never forwarded unchecked. A detector or parser error must not let a request through.
 - **Bounded work.** Parsers and decoders that read client input need limits on size, depth, count and time, and a test with hostile input (truncated, oversized, nested, decompression bombs).

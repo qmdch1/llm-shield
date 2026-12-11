@@ -35,7 +35,7 @@
 //!    IBM866 / ISO-8859-5, Greek, Hebrew, Arabic, Thai, Central European,
 //!    Turkish, Baltic, Vietnamese, ISO-8859-x): Mozilla's `chardetng`
 //!    (the Firefox detector) proposes an encoding, which is accepted only
-//!    when it is single-byte, chardetng ranks it above another candidate,
+//!    when it is single-byte,
 //!    the bytes decode without a single error, and the decoded text reads
 //!    as that encoding's script: at least [`MIN_SCRIPT_CHARS`] characters
 //!    of the script and >= 95 % of the non-ASCII characters letters of
@@ -593,12 +593,16 @@ fn common_symbol(c: char) -> bool {
 /// An undeclared single-byte encoding, by `chardetng` and the checks of
 /// step 4 above.
 fn single_byte(b: &[u8]) -> Option<(&'static Encoding, String)> {
-    let mut det = chardetng::EncodingDetector::new();
+    // ISO-2022-JP stays a possible guess, as before chardetng 1.0: it is
+    // not a single-byte encoding, so `script_of` refuses it below (7-bit
+    // ISO-2022-JP has its own rule: `iso_2022_jp`). UTF-8 is never guessed
+    // here: the structural tests of steps 1 and 2 decide about it.
+    let mut det = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Allow);
     det.feed(b, true);
-    let (enc, ranked) = det.guess_assess(None, false);
-    if !ranked {
-        return None;
-    }
+    // The guess alone proves nothing (chardetng always answers, with
+    // windows-1252 when it has no evidence): what accepts it are the
+    // checks below.
+    let enc = det.guess(None, chardetng::Utf8Detection::Deny);
     let script = script_of(enc)?;
     let text = strict(enc, b)?;
     let mut non_ascii = 0usize;

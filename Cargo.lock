@@ -152,9 +152,9 @@ checksum = "fb5dfbc6d8d2675589ccbe4d0fd61df2419075625f8c1a62325e718e2b0049f9"
 
 [[package]]
 name = "arc-swap"
-version = "1.9.2"
+version = "1.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c049c0be4daef0b145cb3555416b3b8ef5b7888a38aea1a3a155801fe7b0810b"
+checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
 dependencies = [
  "rustversion",
 ]
@@ -462,9 +462,9 @@ dependencies = [
 
 [[package]]
 name = "chardetng"
-version = "0.1.17"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14b8f0b65b7b08ae3c8187e8d77174de20cb6777864c6b832d8ad365999cf1ea"
+checksum = "13de944a44b5064ee5d3a5ceccc49a41bfec50f2580e66f82e87703acdb88b53"
 dependencies = [
  "cfg-if",
  "encoding_rs",
@@ -2344,9 +2344,9 @@ checksum = "60a357793950651c4ed0f3f52338f53b2f809f32d83a07f72909fa13e4c6c1e3"
 
 [[package]]
 name = "rcgen"
-version = "0.14.10"
+version = "0.14.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8774e05a7d0de114588e6a28fe7e71694b82614ed569d86d8b389dfbc98b8ad8"
+checksum = "583c44c2a24fa99b42f798a62fb22a13ec819d1d381d58a424453ebfda8e724e"
 dependencies = [
  "pem",
  "ring",
@@ -2500,9 +2500,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.46"
+version = "0.23.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
  "log",
  "once_cell",
@@ -2798,6 +2798,7 @@ dependencies = [
  "shield-policy",
  "shield-proxy",
  "shield-siem",
+ "shield-tls",
  "tempfile",
  "tokio",
  "tokio-rustls",
@@ -2902,6 +2903,7 @@ dependencies = [
  "shield-config",
  "shield-core",
  "shield-history",
+ "shield-tls",
  "tempfile",
  "thiserror",
  "tokio",
@@ -2999,6 +3001,7 @@ dependencies = [
  "ipnet",
  "shield-config",
  "shield-core",
+ "shield-tls",
  "thiserror",
  "tokio",
  "tokio-rustls",
@@ -3020,6 +3023,7 @@ dependencies = [
  "sha2",
  "shield-config",
  "shield-core",
+ "shield-tls",
  "thiserror",
  "tokio",
  "tracing",
@@ -3075,6 +3079,7 @@ dependencies = [
  "rustls",
  "serde_json",
  "sha2",
+ "shield-tls",
  "symphonia-bundle-flac",
  "symphonia-codec-aac",
  "symphonia-codec-alac",
@@ -3108,6 +3113,7 @@ dependencies = [
  "shield-config",
  "shield-core",
  "shield-history",
+ "shield-tls",
  "sqlx",
  "tempfile",
  "tokio",
@@ -3169,6 +3175,7 @@ dependencies = [
  "shield-dlp",
  "shield-history",
  "shield-media",
+ "shield-tls",
  "subtle",
  "thiserror",
  "tokio",
@@ -3192,12 +3199,20 @@ dependencies = [
  "serde_json",
  "shield-config",
  "shield-core",
+ "shield-tls",
  "tempfile",
  "thiserror",
  "tokio",
  "tokio-rustls",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "shield-tls"
+version = "0.2.0"
+dependencies = [
+ "rustls",
 ]
 
 [[package]]

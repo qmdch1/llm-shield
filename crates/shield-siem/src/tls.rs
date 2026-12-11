@@ -89,11 +89,10 @@ pub(crate) fn client(
         None => system.load().map_err(fail)?,
     };
 
-    let builder =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| fail(format!("TLS setup: {e}")))?
-            .with_root_certificates(roots);
+    let builder = ClientConfig::builder_with_provider(shield_tls::shared_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| fail(format!("TLS setup: {e}")))?
+        .with_root_certificates(roots);
     let config = match (&settings.client_cert, &settings.client_key) {
         (None, None) => builder.with_no_client_auth(),
         (Some(cert), Some(key)) => {

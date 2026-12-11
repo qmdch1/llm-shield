@@ -307,7 +307,8 @@ async fn shared_ip_with_valid_keys_is_not_throttled_by_per_ip_rpm() {
 struct Signer(EcdsaKeyPair, String);
 
 fn signer() -> Signer {
-    let kp = rcgen::KeyPair::generate().unwrap();
+    // P-256 by name (rcgen's default is P-384 since 0.14.12); signed as ES256 below.
+    let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let pair = EcdsaKeyPair::from_pkcs8(
         &ECDSA_P256_SHA256_FIXED_SIGNING,
         &kp.serialize_der(),

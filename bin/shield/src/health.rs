@@ -170,7 +170,7 @@ fn loopback_tls_client(
     identity: Option<(&Path, &Path)>,
     trace: &Arc<HandshakeTrace>,
 ) -> anyhow::Result<reqwest::Client> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = shield_tls::shared_crypto_provider();
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()?
         .dangerous()

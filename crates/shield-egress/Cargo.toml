@@ -19,4 +19,5 @@ httparse = "1.10"
 base64 = "0.23"
 
 [dev-dependencies]
+shield-tls.workspace = true
 tokio-rustls.workspace = true

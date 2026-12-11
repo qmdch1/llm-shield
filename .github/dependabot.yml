@@ -12,6 +12,18 @@ updates:
       interval: weekly
     commit-message:
       prefix: "deps"
+    # Patch releases arrive as one pull request; anything that can change an
+    # interface (minor of a 0.x crate, major) gets its own.
+    groups:
+      cargo-patch:
+        update-types: ["patch"]
+    ignore:
+      # tract-core 0.23 (shield-media's inference, its latest release) needs
+      # metrics ^0.24: 0.25 would put a second copy of the crate into the
+      # binary, with its own recorder (see crates/shield-history/Cargo.toml).
+      # Remove when tract moves to metrics 0.25.
+      - dependency-name: "metrics"
+        versions: [">=0.25"]
   - package-ecosystem: docker
     directory: "/"
     schedule:

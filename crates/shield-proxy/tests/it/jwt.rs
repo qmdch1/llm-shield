@@ -42,7 +42,9 @@ struct Signer {
 }
 
 fn signer() -> Signer {
-    let kp = rcgen::KeyPair::generate().unwrap(); // ECDSA P-256
+    // The algorithm is named: rcgen's default changed from P-256 to P-384
+    // in 0.14.12, and the signer below is P-256 (ES256).
+    let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let pair = EcdsaKeyPair::from_pkcs8(
         &ECDSA_P256_SHA256_FIXED_SIGNING,
         &kp.serialize_der(),

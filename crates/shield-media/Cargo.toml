@@ -8,6 +8,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+shield-tls.workspace = true
 image.workspace = true
 tiff.workspace = true
 tract-onnx.workspace = true

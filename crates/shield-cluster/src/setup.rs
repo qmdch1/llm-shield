@@ -35,7 +35,7 @@ pub(crate) struct Common {
 }
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    shield_tls::shared_crypto_provider()
 }
 
 /// This instance's name: `cluster.node`, else `notify.node`, else the
@@ -286,7 +286,7 @@ pub(crate) fn http_client(
 ) -> Result<reqwest::Client, ClusterError> {
     // reqwest is built without a crypto provider of its own (see the
     // workspace manifest): install ring process-wide first.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    shield_tls::install_crypto_provider();
     reqwest::Client::builder()
         .tls_backend_preconfigured(tls)
         .http1_only()

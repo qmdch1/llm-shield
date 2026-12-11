@@ -1,0 +1,11 @@
+[package]
+name = "shield-tls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "The one place that chooses the TLS crypto provider of every Shield component"
+
+[dependencies]
+rustls.workspace = true

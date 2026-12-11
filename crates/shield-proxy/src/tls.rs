@@ -41,7 +41,7 @@ pub enum TlsError {
 /// `rustls-no-provider` (its `rustls` feature would bring aws-lc-rs, C
 /// code): it takes the process default and panics when there is none.
 pub fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    shield_tls::install_crypto_provider();
 }
 
 /// `reqwest::Client::builder()` after [`install_crypto_provider`]: use it
@@ -75,7 +75,7 @@ pub fn reloadable_acceptor(
         TlsVersion::V1_2 => &[&rustls::version::TLS13, &rustls::version::TLS12],
         TlsVersion::V1_3 => &[&rustls::version::TLS13],
     };
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = shield_tls::shared_crypto_provider();
     let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(versions)?;
     let builder = match &cfg.client_ca {
@@ -128,7 +128,7 @@ impl CertSwap {
             .map_err(|e| TlsError::Cert(cfg.cert.display().to_string(), e.to_string()))?;
         let key = PrivateKeyDer::from_pem_file(&cfg.key)
             .map_err(|e| TlsError::Key(cfg.key.display().to_string(), e.to_string()))?;
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = shield_tls::crypto_provider();
         Ok(Arc::new(CertifiedKey::from_der(certs, key, &provider)?))
     }
 
@@ -476,7 +476,7 @@ mod tests {
     }
 
     fn client(server_ca: &str, identity: Option<&(String, String)>) -> reqwest::Client {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = shield_tls::shared_crypto_provider();
         let mut roots = RootCertStore::empty();
         for c in CertificateDer::pem_slice_iter(server_ca.as_bytes()) {
             roots.add(c.unwrap()).unwrap();

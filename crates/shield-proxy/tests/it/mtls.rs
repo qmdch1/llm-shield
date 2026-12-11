@@ -129,7 +129,7 @@ async fn start_tls(pki: &Pki, tls_extra: &str) -> (String, Arc<UserCapture>) {
 }
 
 fn client(pki: &Pki, identity: Option<&(String, String)>) -> reqwest::Client {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = shield_tls::shared_crypto_provider();
     let mut roots = rustls::RootCertStore::empty();
     for c in CertificateDer::pem_slice_iter(pki.ca_pem.as_bytes()) {
         roots.add(c.unwrap()).unwrap();

@@ -55,14 +55,12 @@ fn untrusted_tls_upstream(secret: &'static str) -> (u16, Arc<AtomicBool>) {
     let cert = p.self_signed(&key).unwrap();
     let certs = vec![cert.der().clone()];
     let pk = rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into());
-    let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(certs, pk)
-    .unwrap();
+    let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(shield_tls::crypto_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(certs, pk)
+        .unwrap();
     let cfg = Arc::new(cfg);
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();

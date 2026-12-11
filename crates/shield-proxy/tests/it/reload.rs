@@ -435,7 +435,7 @@ impl rustls::client::danger::ServerCertVerifier for Capture {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &shield_tls::crypto_provider().signature_verification_algorithms,
         )
     }
     fn verify_tls13_signature(
@@ -448,11 +448,11 @@ impl rustls::client::danger::ServerCertVerifier for Capture {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &shield_tls::crypto_provider().signature_verification_algorithms,
         )
     }
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        shield_tls::crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -461,14 +461,12 @@ impl rustls::client::danger::ServerCertVerifier for Capture {
 /// A TLS connection to `addr`; returns it with the certificate it saw.
 async fn tls_connect(addr: SocketAddr) -> (tokio_rustls::client::TlsStream<TcpStream>, Vec<u8>) {
     let capture = Arc::new(Capture::default());
-    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .dangerous()
-    .with_custom_certificate_verifier(capture.clone())
-    .with_no_client_auth();
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(shield_tls::crypto_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(capture.clone())
+        .with_no_client_auth();
     let tcp = TcpStream::connect(addr).await.unwrap();
     let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
     let tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))

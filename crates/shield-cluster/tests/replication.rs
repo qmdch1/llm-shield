@@ -567,7 +567,7 @@ async fn try_post(url: &str, signed: Option<&protocol::Signed>, body: Vec<u8>) -
     if let Some(s) = signed {
         write_signed(&mut headers, s);
     }
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    shield_tls::install_crypto_provider();
     reqwest::Client::builder()
         .no_proxy()
         .build()
