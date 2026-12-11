@@ -11,6 +11,28 @@ use shield_config::{Config, DlpAction, InboundAction, Mode, NotifyFormat};
 
 static N: AtomicU32 = AtomicU32::new(0);
 
+/// True (with a note) when the tests run as root. Two tests check the
+/// defaults of an unprivileged user: the data directory next to the
+/// configuration. As root those defaults are `/etc/shield` and
+/// `/var/lib/shield`, which a test neither asserts on nor writes to.
+/// Container build pipelines often run as root; CI does not.
+#[cfg(unix)]
+fn running_as_root(test: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let t = Tmp::new();
+    let root = std::fs::metadata(&t.0).is_ok_and(|m| m.uid() == 0);
+    if root {
+        eprintln!(
+            "SKIPPED {test}: it checks the defaults of an unprivileged user (running as root)"
+        );
+    }
+    root
+}
+#[cfg(not(unix))]
+fn running_as_root(_: &str) -> bool {
+    false
+}
+
 struct Tmp(PathBuf);
 impl Tmp {
     fn new() -> Self {
@@ -75,6 +97,9 @@ fn mode(p: &std::path::Path) -> u32 {
 
 #[test]
 fn start_creates_minimal_config() {
+    if running_as_root("start_creates_minimal_config") {
+        return;
+    }
     let t = Tmp::new();
     let out = t.init();
     assert!(out.contains("base_url to http://"), "{out}");
@@ -556,6 +581,9 @@ fn set_before_start_creates_config() {
 #[test]
 fn refuses_symlinks_and_world_writable_dirs() {
     use std::os::unix::fs::{symlink, PermissionsExt};
+    if running_as_root("refuses_symlinks_and_world_writable_dirs") {
+        return;
+    }
     // config path is a dangling symlink planted by someone else: never
     // written through.
     let t = Tmp::new();
