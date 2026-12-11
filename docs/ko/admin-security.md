@@ -17,10 +17,12 @@
 | 5 | 로그인 실패 잠금 | 429 | (고정값, [6장](#6-로그인-실패-잠금)) |
 | 6 | 토큰. 없거나, 틀리거나, 만료된 토큰은 구분 없이 같은 응답 | 401 `unauthorized` | `admin.tokens` |
 | 7 | 토큰별 접속 IP 허용 목록 | 403 `token_ip_not_allowed` | `admin.tokens[].allowed_ips` |
-| 8 | 역할(권한) | 403 `insufficient_role` | `admin.tokens[].role` |
+| 8 | 2단계 인증(일회용 코드). 설정한 토큰만 | 401 `otp_required` / `otp_invalid` / `otp_unavailable` | `admin.tokens[].totp_secret_file`, `admin.mfa` ([9장](#9-2단계-인증-일회용-코드)) |
+| 9 | 역할(권한) | 403 `insufficient_role` | `admin.tokens[].role` |
 
 - 3, 4 단계는 토큰을 확인하기 전에 수행합니다. 허용되지 않은 위치에서는 토큰이 맞는지조차 알 수 없습니다.
-- 7, 8 단계에서 거부된 요청은 인증된 요청이므로 **토큰 ID 와 함께** 감사 추적에 남습니다([7장](#7-감사-추적-관리자-접속기록)).
+- 7 ~ 9 단계에서 거부된 요청은 토큰이 확인된 요청이므로 **토큰 ID 와 함께** 감사 추적에 남습니다([7장](#7-감사-추적-관리자-접속기록)).
+- 6 단계에서 `admin.tokens` 에 없는 토큰은, SSO 를 설정한 경우 사내 인증 서버가 발급한 토큰인지 확인합니다([10장](#10-sso-사내-인증-서버의-토큰)).
 - 모든 응답에 `Cache-Control: no-store` 가 붙습니다. CORS 헤더는 보내지 않습니다.
 
 ## 2. 역할
@@ -94,13 +96,14 @@ curl -sS -H @<(AUTH_AUDITOR) http://127.0.0.1:9000/admin/whoami
 | `role` | 아니오 | `admin`(기본), `operator`, `auditor` |
 | `expires_at` | 아니오 | 만료 시각(RFC 3339, 예: `2027-06-30T00:00:00Z`). 생략하면 만료되지 않습니다. |
 | `allowed_ips` | 아니오 | 이 토큰을 쓸 수 있는 접속 대역(CIDR). `admin.allowed_ips` 에 더해 적용됩니다. |
+| `totp_secret_file` | 아니오 | 2단계 인증(일회용 코드)의 비밀 값 파일. 지정하면 토큰과 함께 코드가 필요합니다([9장](#9-2단계-인증-일회용-코드)). |
 
 원칙:
 
 - **한 사람에 토큰 하나.** 토큰을 공유하면 감사 추적에서 행위자를 구분할 수 없습니다.
 - **역할은 필요한 만큼만.** 조회만 하는 사람과 수집기에는 `auditor` 를 발급합니다.
 - **만료일을 반드시 지정합니다.** 만료 시각은 요청마다 시계와 비교하므로 리로드 없이도 그 시각부터 401 이 됩니다.
-- `id` 가 중복되거나 `env` 이면 관리 API 가 시작되지 않거나 리로드가 거부됩니다. 이때에도 프록시는 계속 동작합니다.
+- `id` 가 중복되거나, `env` 이거나, `sso:` 로 시작하면 관리 API 가 시작되지 않거나 리로드가 거부됩니다. 이때에도 프록시는 계속 동작합니다.
 
 ### 3.1 발급 [root · 변경]
 
@@ -265,7 +268,7 @@ curl -sS -H @<(AUTH_AUDITOR) 'http://127.0.0.1:9000/admin/audit/access-log?limit
 | 분기 | 계정 검토: 사용하지 않는 토큰, 퇴직·전보자, 과도한 역할 | `admin.tokens` 의 `id`·`role`·`expires_at` 을 인사 정보와 대조 |
 | 월 | 권한 밖의 시도, 인증 실패 급증 | 감사 추적에서 `status` 403·401·429 확인, SIEM 의 `admin.audit` |
 | 월 | 만료 임박 토큰 | `grep -B3 'expires_at' /etc/shield/shield.yaml` |
-| 변경 시 | 자체 점검 | `shield doctor --compliance --lang ko` 의 `ADM-01` ~ `ADM-05` |
+| 변경 시 | 자체 점검 | `shield doctor --compliance --lang ko` 의 `ADM-01` ~ `ADM-06` |
 
 자체 점검 항목과 근거 기준은 [compliance.md](compliance.md) 를 참조하십시오.
 
@@ -276,10 +279,124 @@ curl -sS -H @<(AUTH_AUDITOR) 'http://127.0.0.1:9000/admin/audit/access-log?limit
 | `ADM-03` | 개인별 계정 사용(토큰 2개 이상, `SHIELD_ADMIN_TOKEN` 미사용) |
 | `ADM-04` | 직무 분리(`admin` 과 별도의 `operator` 또는 `auditor`) |
 | `ADM-05` | 토큰 유효기간 |
+| `ADM-06` | 2단계 인증(토큰별 일회용 코드 또는 SSO 의 `require_amr`) |
 
-## 9. 한계
+## 9. 2단계 인증 (일회용 코드)
 
-- 토큰은 소지 기반 인증입니다. 다중 인증(MFA), 사내 SSO·계정 시스템(AD, LDAP, SAML, OIDC) 연동은 제공하지 않습니다. 다중 인증이 필요하면 SSH 접속 단계에서 적용하고 관리 API 를 루프백으로 유지하십시오.
+관리자 토큰에 시간 기반 일회용 코드(TOTP, RFC 6238: 6자리, 30초 주기)를 두 번째 인증 수단으로 추가할 수 있습니다. 토큰(알고 있는 것)과 인증 앱이 설치된 기기(가지고 있는 것)를 함께 요구하므로, 토큰 파일이 유출되어도 그것만으로는 관리 API 를 쓸 수 없습니다. Google Authenticator, Microsoft Authenticator, FreeOTP 등 표준 TOTP 앱을 그대로 사용합니다.
+
+### 9.1 적용 [root · 변경]
+
+1. 토큰별 비밀 값을 만듭니다. `<ADMIN_ID>` 는 `admin.tokens` 의 `id` 입니다.
+
+```sh
+shield totp new --id <ADMIN_ID> --out /etc/shield/secrets/<ADMIN_ID>.totp
+chown shield:shield /etc/shield/secrets/<ADMIN_ID>.totp
+```
+
+이 명령은 비밀 값을 파일(권한 0600)에 쓰고, 인증 앱에 등록할 `otpauth://` 주소와 직접 입력용 문자열을 화면에 **한 번만** 출력합니다. 당사자가 그 자리에서 인증 앱에 등록하게 하고, 출력 내용을 로그·메신저·티켓에 남기지 마십시오. 이미 있는 파일은 덮어쓰지 않습니다.
+
+2. 해당 토큰 항목에 파일을 지정하고 반영합니다.
+
+```yaml
+admin:
+  mfa:
+    session_minutes: 15          # 코드 확인 후 같은 토큰·같은 접속 주소에서 코드 없이 쓸 수 있는 시간(1 ~ 1440분)
+  tokens:
+    - id: <ADMIN_ID>
+      sha256: "..."
+      role: operator
+      expires_at: "2027-06-30T00:00:00Z"
+      totp_secret_file: /etc/shield/secrets/<ADMIN_ID>.totp
+```
+
+```sh
+shield --check --config /etc/shield/shield.yaml     # "admin_mfa" 오류가 없어야 합니다
+shield reload
+```
+
+### 9.2 사용
+
+```sh
+shield blocks --otp 123456                       # 인증 앱에 표시된 현재 코드
+SHIELD_ADMIN_OTP=123456 shield unblock <CLIENT_IP> --note "<사유>"
+curl -sS -H @<(AUTH) -H 'X-Shield-OTP: 123456' http://127.0.0.1:9000/admin/whoami
+```
+
+| 동작 | 내용 |
+|---|---|
+| 코드 확인 후 | 같은 토큰을 **같은 접속 주소**에서 `session_minutes` 동안 코드 없이 사용합니다. 사용한다고 시간이 늘어나지 않으며, 새 코드를 내면 그때부터 다시 계산합니다. |
+| 코드의 유효 범위 | 현재 30초 구간과 앞뒤 한 구간(시계 오차 약 ±30초 허용) |
+| 재사용 | 한 번 받아들인 코드와 그 이전 구간의 코드는 다시 받지 않습니다. 같은 30초 안에 두 번째 명령을 실행하려면 세션을 이용하거나 다음 코드를 기다리십시오. |
+| `GET /admin/whoami` | `mfa`(2단계 인증 적용 여부), `mfa_session_expires_at`(세션 만료 시각) |
+
+오류 응답은 모두 HTTP 401 이며 `shield` 명령이 해야 할 일을 한 줄로 안내합니다.
+
+| `error` | 의미 | 로그인 실패 잠금에 포함 |
+|---|---|---|
+| `otp_required` | 토큰은 맞지만 코드가 필요합니다. | 아니오 |
+| `otp_invalid` | 코드가 틀렸거나, 형식이 잘못되었거나, 이미 사용한 코드입니다. | **예** (60초에 10회 실패 시 잠금: 코드를 추측할 수 없습니다) |
+| `otp_unavailable` | 서버에서 이 토큰의 비밀 값 파일을 사용할 수 없습니다(파일 없음, 권한 문제 등). 서버 담당자가 조치해야 합니다. | 아니오 |
+
+세 경우 모두 토큰 ID 와 함께 감사 추적에 남습니다(`query` 가 `denied otp_required` 등으로 시작).
+
+### 9.3 운영 시 알아 둘 점
+
+- **비밀 값 파일을 쓸 수 없으면 그 토큰은 거부됩니다.** 2단계 인증이 설정된 토큰이 1단계만으로 통과되는 일은 없습니다. 다른 토큰과 프록시는 정상 동작하며, 기동 로그와 `/admin/status` 의 `components` 에 `admin_mfa` 로 표시됩니다. 리로드 시점에 파일을 쓸 수 없으면 리로드가 거부되고 기존 설정이 유지됩니다.
+- **교체**: 파일을 지우고 `shield totp new` 로 다시 만든 뒤 `shield reload` 합니다(비밀 값은 리로드할 때마다 다시 읽습니다). 교체하면 기존 세션은 끝납니다. 기기 분실·교체, 담당자 변경 시 수행하십시오.
+- **시각 동기화**: 서버와 인증 앱 기기의 시계가 30초 이상 어긋나면 코드가 맞지 않습니다. 서버는 NTP 로 동기화하십시오.
+- **세션의 범위**: 세션은 토큰 ID 와 접속 주소의 조합에 묶입니다. 같은 서버(127.0.0.1)에서 같은 토큰을 쓰는 다른 프로세스(예: 수집기)도 그 시간 동안 코드 없이 통과합니다. 수집기에는 2단계 인증이 없는 별도의 `auditor` 토큰을 발급하십시오.
+- `SHIELD_ADMIN_TOKEN`(서비스 환경 변수의 토큰)에는 2단계 인증을 걸 수 없습니다. 운영 환경에서는 사용하지 마십시오.
+- 비밀 값 파일은 서버에 평문(base32)으로 있습니다. 설정 파일·키 파일과 같은 수준으로 보호하고 백업 대상에 포함하십시오([operations.md 8장](operations.md#8-백업과-복구)).
+- `shield totp code --secret-file <FILE>` 은 현재 코드를 출력합니다. 검수와 자동화용이며, 이 명령을 쓸 수 있는 사람(서버의 root)에게는 2단계 인증이 의미가 없다는 점을 감안하십시오.
+- 자체 점검 `ADM-06` 은 미만료 토큰 전부에 일회용 코드가 적용되어 있으면 `PASS` 입니다. 관리 API 가 루프백이면 `MANUAL`(서버 로그인 단계의 2단계 인증 확인), 다른 호스트에서 접속 가능하면 `WARN` 입니다.
+
+## 10. SSO (사내 인증 서버의 토큰)
+
+사내 인증 서버(IdP: Keycloak, ADFS, Okta 등 OIDC 호환 제품)가 발급한 JWT 를 관리 API 의 토큰으로 받을 수 있습니다. 관리자는 인증 서버에 로그인하고(2단계 인증은 인증 서버가 수행), 발급받은 토큰을 `shield` 명령이나 API 호출에 사용합니다. Shield 는 서명, 발급자, 대상, 만료를 검증하고 토큰의 클레임에서 ID 와 역할을 읽습니다.
+
+```yaml
+admin:
+  jwt:
+    issuer: https://sso.corp.local/realms/corp
+    audience: [llm-shield-admin]
+    jwks_url: https://sso.corp.local/realms/corp/protocol/openid-connect/certs
+    # public_keys: [/etc/shield/sso-pub.pem]      # 인증 서버에 접속할 수 없는 망에서는 공개키 파일 사용
+    id_claim: preferred_username                 # 감사 추적에 sso:<값> 으로 기록 (기본 sub)
+    role_claim: realm_access.roles               # 문자열 또는 문자열 배열. 점으로 객체 안을 가리킵니다 (기본 roles)
+    roles:
+      admin: [shield-admin]
+      operator: [shield-ops]
+      auditor: [shield-audit]
+    require_amr: [mfa, otp]                      # 토큰의 amr 클레임에 이 중 하나가 없으면 거부
+```
+
+```sh
+SHIELD_ADMIN_TOKEN="$(cat <인증 서버에서 받은 토큰 파일>)" shield blocks
+```
+
+| 항목 | 동작 |
+|---|---|
+| 검증 | 비대칭 서명(RS256, ES256, EdDSA 등 `algorithms` 에 적은 것만), `iss`, `aud`, `exp`, `nbf`. `none` 과 HMAC 서명은 받지 않습니다. |
+| 관리자 ID | `sso:<id_claim 값>`. 감사 추적과 SIEM 에 이 값이 남습니다. |
+| 역할 | `role_claim` 의 값 중 `roles` 목록에 있는 것. 여러 개가 해당하면 가장 높은 역할. **해당하는 값이 없으면 거부**합니다. 대소문자를 구분합니다. |
+| 2단계 인증 | `require_amr` 을 설정하면 인증 서버가 `amr` 클레임으로 2단계 인증을 수행했다고 알린 토큰만 받습니다. 9장의 일회용 코드는 SSO 토큰에 적용하지 않습니다. |
+| 만료 | 토큰의 `exp` 까지. `whoami` 의 `expires_at` 에 표시됩니다. |
+| 거부 | 다른 인증 실패와 같은 401 이며 로그인 실패 잠금에 포함됩니다. 거부 사유는 서버 로그에만 남습니다. |
+| `admin.tokens` 와의 관계 | 함께 쓸 수 있습니다. 설정된 토큰을 먼저 확인합니다. `admin.allowed_ips` 는 SSO 토큰에도 적용됩니다. |
+| 설정 반영 | `admin.jwt` 는 재시작이 필요합니다. 키를 읽을 수 없으면 SSO 만 꺼지고(`admin_sso` 로 표시) `admin.tokens` 는 계속 동작합니다. |
+
+알아 둘 점:
+
+- Shield 는 로그인 화면이나 리다이렉트 흐름을 제공하지 않습니다. 토큰은 인증 서버의 도구(CLI, 포털)로 발급받습니다.
+- **토큰은 만료 전에 회수할 수 없습니다.** 인증 서버에서 계정을 잠가도 이미 발급된 토큰은 `exp` 까지 유효합니다. 관리용 토큰의 수명을 짧게(예: 15분 ~ 1시간) 발급하도록 인증 서버를 설정하십시오.
+- `jwks_url` 을 쓰면 Shield 서버에서 인증 서버로의 접속이 필요합니다. 키는 캐시하며(`jwks_refresh_s`), 갱신 실패가 `jwks_max_age_s`(기본 24시간)를 넘으면 SSO 인증을 거부합니다.
+- 역할 매핑은 인증 서버의 그룹·역할 관리에 의존합니다. 그 그룹에 누가 들어 있는지가 곧 Shield 관리 권한이므로 정기 검토 대상에 포함하십시오.
+
+## 12. 한계
+
+- 2단계 인증은 TOTP 일회용 코드 한 가지입니다. FIDO2 보안 키, 인증서 기반 2단계 인증, 푸시 승인은 제공하지 않습니다(관리 API 의 mTLS 는 별도로 사용할 수 있습니다: [4.3](#43-원격-접속을-허용해야-하는-경우)).
+- SSO 는 인증 서버가 발급한 JWT 를 받는 방식입니다. SAML, LDAP 직접 연동, 로그인 리다이렉트 화면, 발급된 토큰의 조기 회수는 제공하지 않습니다.
 - 역할은 세 가지로 고정되어 있으며 경로별 사용자 정의 권한은 없습니다.
 - 토큰 발급·회수는 설정 파일 편집과 리로드로 합니다. 설정 파일을 수정할 수 있는 OS 계정(root, `shield`)은 관리자 토큰을 만들 수 있으므로, 서버 계정 관리와 설정 파일 변경 감시가 함께 필요합니다.
 - 비밀번호 복잡도·주기 변경 강제 기능은 없습니다. 유효기간(`expires_at`)과 무작위 생성으로 대신합니다.
