@@ -569,6 +569,83 @@ fn single_sign_on_with_identity_provider_tokens() {
         (403, &json!("insufficient_role")),
         "{body}"
     );
+
+    // Shutting an administrator out before the token expires: the
+    // revocation list, applied by a reload (no restart, the identity
+    // provider's keys are not re-read). The token itself still verifies.
+    let frank = jwt(
+        &key,
+        claims("frank", json!(["shield-audit"]), json!(["otp"]), now + 600),
+    );
+    assert_eq!(admin_get(admin, &frank, "/admin/whoami", "").0, 200);
+    edit(&cfg, |y| {
+        let jwt = admin_section(y)
+            .get_mut("jwt")
+            .unwrap()
+            .as_mapping_mut()
+            .unwrap();
+        jwt.insert(
+            "revoked".into(),
+            serde_yaml::from_str("[alice, 'jti:lost-laptop']").unwrap(),
+        );
+    });
+    let o = cmd()
+        .env("SHIELD_ADMIN_TOKEN", &static_token)
+        .args(["reload", "--config", &cfg])
+        .output()
+        .unwrap();
+    let out = format!("{}{}", text(&o.stdout), text(&o.stderr));
+    assert!(o.status.success(), "{out}\n{}", p.log());
+    assert!(out.contains("admin.jwt.revoked"), "{out}");
+    assert!(!out.contains("restart"), "{out}");
+    let (status, body) = admin_get(admin, &ops, "/admin/whoami", "");
+    assert_eq!(
+        (status, &body["error"]),
+        (401, &json!("unauthorized")),
+        "alice is revoked: {body}"
+    );
+    // The reason is in the server log (as one token: its spaces are
+    // replaced), never in the answer; the others are not affected.
+    p.wait_log("administrator?is?listed?in?admin.jwt.revoked");
+    assert_eq!(admin_get(admin, &frank, "/admin/whoami", "").0, 200);
+    // One token by its jti, whoever holds it.
+    let mut lost = claims("frank", json!(["shield-audit"]), json!(["otp"]), now + 600);
+    lost["jti"] = json!("lost-laptop");
+    assert_eq!(
+        admin_get(admin, &jwt(&key, lost), "/admin/whoami", "").0,
+        401
+    );
+
+    // A token age limit, also by reload: tokens say when they were
+    // issued, and one issued too long ago is refused whatever its exp.
+    edit(&cfg, |y| {
+        let jwt = admin_section(y)
+            .get_mut("jwt")
+            .unwrap()
+            .as_mapping_mut()
+            .unwrap();
+        jwt.insert("max_age_s".into(), 600.into());
+    });
+    let o = cmd()
+        .env("SHIELD_ADMIN_TOKEN", &static_token)
+        .args(["reload", "--config", &cfg])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}{}", text(&o.stdout), text(&o.stderr));
+    let issued = |ago: u64| {
+        let mut c = claims(
+            "grace",
+            json!(["shield-audit"]),
+            json!(["otp"]),
+            now + 86_400,
+        );
+        c["iat"] = json!(now - ago);
+        jwt(&key, c)
+    };
+    assert_eq!(admin_get(admin, &issued(30), "/admin/whoami", "").0, 200);
+    assert_eq!(admin_get(admin, &issued(3600), "/admin/whoami", "").0, 401);
+    // No iat at all: refused once the limit is set (frank's token has none).
+    assert_eq!(admin_get(admin, &frank, "/admin/whoami", "").0, 401);
 }
 
 /// One request to the admin listener with the given request line and

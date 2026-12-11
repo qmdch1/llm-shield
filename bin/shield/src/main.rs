@@ -112,6 +112,9 @@ struct Services {
     sink: Arc<shield_history::HistorySink>,
     notify: shield_notify::NotifyHandle,
     admin: Option<shield_admin::AdminState>,
+    /// Single sign-on of the admin API (`admin.jwt`), when it runs: reloads
+    /// replace its revocation list and token age limit.
+    admin_sso: Option<Arc<admin_sso::JwtAdminSso>>,
     /// The block list (also in the registry), for release hooks.
     auto_block: Arc<shield_block::AutoBlock>,
     /// The guard model's registry parts (kept by reloads).
@@ -301,6 +304,7 @@ async fn build_registry(
     // variable is still accepted (id `env`, role admin). A bad token entry
     // (duplicate id, the reserved id `env`, bad hash) disables the admin
     // API, never the proxy.
+    let mut admin_sso = None;
     let admin = match cfg.listen.admin {
         Some(_) if !pf.is_disabled(ADMIN) => {
             match shield_admin::AdminState::new(history_sink.clone())
@@ -326,8 +330,11 @@ async fn build_registry(
                     // its keys cannot be loaded the admin API runs with
                     // admin.tokens only.
                     if let Some(jwt) = &cfg.admin.jwt {
-                        match admin_sso::from_config(jwt) {
-                            Ok(sso) => state = state.with_sso(sso),
+                        match admin_sso::build(jwt) {
+                            Ok(sso) => {
+                                state = state.with_sso(sso.clone());
+                                admin_sso = Some(sso);
+                            }
                             Err(e) => disable(
                                 degraded,
                                 preflight::ADMIN_SSO,
@@ -396,6 +403,7 @@ async fn build_registry(
             sink: history_sink,
             notify,
             admin,
+            admin_sso,
             auto_block,
             guard,
             siem,
@@ -858,6 +866,7 @@ async fn run(path: &Path, config: Config, pf: Preflight) -> anyhow::Result<()> {
         sink,
         notify,
         admin,
+        admin_sso,
         auto_block,
         guard,
         siem,
@@ -1030,6 +1039,9 @@ async fn run(path: &Path, config: Config, pf: Preflight) -> anyhow::Result<()> {
                     }
                     // Token rotation without a restart (`admin.tokens`).
                     reloads.set_admin_access(access);
+                    if let Some(sso) = admin_sso {
+                        reloads.set_admin_sso(sso);
+                    }
                     Some(t)
                 }
                 Err(why) => {

@@ -93,6 +93,9 @@ pub struct Controller {
     /// Set once the admin listener runs (its tokens and `Host` names are
     /// swapped by reloads from then on).
     admin_access: OnceLock<shield_admin::AdminAccessHandle>,
+    /// Set once the admin API runs with single sign-on (`admin.jwt`): its
+    /// revocation list and token age limit are replaced by reloads.
+    admin_sso: OnceLock<Arc<crate::admin_sso::JwtAdminSso>>,
     /// A SIGHUP reload is queued (not started yet).
     hup_queued: AtomicBool,
     stats: Mutex<ReloadStats>,
@@ -144,6 +147,7 @@ impl Controller {
             notifier: p.notifier,
             blocks: p.blocks,
             admin_access: OnceLock::new(),
+            admin_sso: OnceLock::new(),
             hup_queued: AtomicBool::new(false),
             stats: Mutex::new(ReloadStats {
                 applied_total: 0,
@@ -164,6 +168,12 @@ impl Controller {
     /// reloads from then on).
     pub fn set_admin_access(&self, access: shield_admin::AdminAccessHandle) {
         let _ = self.admin_access.set(access);
+    }
+
+    /// The running admin API's single sign-on (`admin.jwt.revoked` and
+    /// `admin.jwt.max_age_s` are replaced by reloads from then on).
+    pub fn set_admin_sso(&self, sso: Arc<crate::admin_sso::JwtAdminSso>) {
+        let _ = self.admin_sso.set(sso);
     }
 
     /// SIGHUP: queues a reload unless one is already queued (a burst of
@@ -252,6 +262,14 @@ impl Controller {
                 if let Some((handle, access)) = p.admin_access {
                     handle.install(access);
                 }
+                // Single sign-on: the revocation list and the age limit.
+                let mut sso_not_running = false;
+                if changed("admin.jwt.") {
+                    match (self.admin_sso.get(), p.config.admin.jwt.as_ref()) {
+                        (Some(sso), Some(jwt)) => sso.set_policy(jwt),
+                        _ => sso_not_running = true,
+                    }
+                }
                 let targets_changed = changed("notify.targets");
                 running.config = p.config.clone();
                 running.dlp_degraded = p.dlp_degraded;
@@ -259,6 +277,14 @@ impl Controller {
                 report.applied = p.applied;
                 report.restart_required = p.restart_required;
                 report.warnings = p.warnings;
+                if sso_not_running {
+                    report.warnings.push(
+                        "admin.jwt.revoked / admin.jwt.max_age_s: single sign-on is not running \
+                         (see the admin_sso component in /admin/status); the new values apply \
+                         when it starts (restart)"
+                            .into(),
+                    );
+                }
                 if targets_changed {
                     let w = self.sync_notify_targets(&p.config).await;
                     report.warnings.extend(w);

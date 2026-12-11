@@ -10,33 +10,133 @@
 //! `require_amr`, session end = `exp`). A bearer token that does not look
 //! like a JWT is not one of its tokens (`None`).
 //!
-//! Wiring (main): `AdminState::with_sso(admin_sso::from_config(jwt)?)`
-//! when `admin.jwt` is set; on a reload that changes `admin.jwt`,
-//! `AdminAccessHandle::set_sso(Some(from_config(..)?))` (or `None`).
+//! On top of the identity provider's own word, Shield keeps a [`Policy`]
+//! of its own: `admin.jwt.revoked` (administrators and single tokens that
+//! are refused although their token verifies: the way to shut someone out
+//! before the token expires) and `admin.jwt.max_age_s` (the longest time
+//! since `iat`). `shield reload` replaces the policy
+//! ([`JwtAdminSso::set_policy`]); the keys, the issuer and the claim
+//! mapping need a restart.
+//!
+//! Wiring (main): `AdminState::with_sso(admin_sso::build(jwt)?)` when
+//! `admin.jwt` is set, and the same `Arc` to the reload controller.
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, RwLock};
 
 use shield_admin::sso::{map_claims, SsoFuture};
 use shield_admin::AdminSso;
 use shield_config::AdminJwtConfig;
-use shield_proxy::jwt::{looks_like_jwt, JwtVerifier};
+use shield_proxy::jwt::{looks_like_jwt, JwtVerifier, VerifiedToken};
+
+/// Prefix of an `admin.jwt.revoked` entry that names one token by its
+/// `jti` claim; any other entry is a value of the id claim.
+const JTI_PREFIX: &str = "jti:";
 
 /// JWT single sign-on (`admin.jwt`).
 pub struct JwtAdminSso {
     cfg: AdminJwtConfig,
     verifier: JwtVerifier,
+    /// Replaced as a whole by a reload; read once per authentication.
+    policy: RwLock<Arc<Policy>>,
+}
+
+/// What Shield refuses although the identity provider's token verifies
+/// (`admin.jwt.revoked`, `admin.jwt.max_age_s`).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Policy {
+    /// Refused values of the id claim.
+    ids: HashSet<String>,
+    /// Refused `jti` values.
+    jtis: HashSet<String>,
+    max_age_s: Option<u64>,
+    /// `admin.jwt.leeway_s`: clock skew allowed for `iat`.
+    leeway_s: u64,
+}
+
+impl Policy {
+    fn from_config(cfg: &AdminJwtConfig) -> Self {
+        let mut p = Policy {
+            max_age_s: cfg.max_age_s,
+            leeway_s: cfg.leeway_s,
+            ..Policy::default()
+        };
+        for entry in cfg.revoked.iter().map(|e| e.trim()) {
+            match entry.strip_prefix(JTI_PREFIX) {
+                Some(jti) => p.jtis.insert(jti.to_string()),
+                None => p.ids.insert(entry.to_string()),
+            };
+        }
+        p
+    }
+
+    /// The reason `token` (verified) is refused at `now` (unix seconds), if
+    /// it is. The reason names the rule, never a token or a claim value.
+    fn refusal(&self, token: &VerifiedToken, now: f64) -> Option<&'static str> {
+        if self.ids.contains(token.user.trim()) {
+            return Some("the administrator is listed in admin.jwt.revoked");
+        }
+        if !self.jtis.is_empty() {
+            if let Some(jti) = token.claims.get("jti").and_then(|v| v.as_str()) {
+                if self.jtis.contains(jti) {
+                    return Some("the token (jti) is listed in admin.jwt.revoked");
+                }
+            }
+        }
+        if let Some(max) = self.max_age_s {
+            let Some(iat) = token.claims.get("iat").and_then(|v| v.as_f64()) else {
+                return Some("admin.jwt.max_age_s is set and the token has no iat");
+            };
+            if now - iat > (max + self.leeway_s) as f64 {
+                return Some("the token was issued longer ago than admin.jwt.max_age_s");
+            }
+        }
+        None
+    }
 }
 
 /// The authenticator for `admin.jwt`: reads the PEM keys now (or prepares
 /// the JWKS cache; keys are fetched on first use). The error names the
 /// file or URL problem.
-pub fn from_config(cfg: &AdminJwtConfig) -> Result<Arc<dyn AdminSso>, String> {
+pub fn build(cfg: &AdminJwtConfig) -> Result<Arc<JwtAdminSso>, String> {
     let verifier =
         JwtVerifier::new(&cfg.verifier_config()).map_err(|e| format!("admin.jwt: {e}"))?;
     Ok(Arc::new(JwtAdminSso {
         cfg: cfg.clone(),
         verifier,
+        policy: RwLock::new(Arc::new(Policy::from_config(cfg))),
     }))
+}
+
+/// [`build`], as the admin API takes it.
+pub fn from_config(cfg: &AdminJwtConfig) -> Result<Arc<dyn AdminSso>, String> {
+    build(cfg).map(|sso| sso as Arc<dyn AdminSso>)
+}
+
+impl JwtAdminSso {
+    /// Replaces `admin.jwt.revoked` and `admin.jwt.max_age_s` with those of
+    /// `cfg` (a reload). Requests being authenticated finish with the old
+    /// policy; the next one uses the new one. Nothing else of `cfg` is
+    /// taken: the keys, the issuer and the claim mapping need a restart.
+    pub fn set_policy(&self, cfg: &AdminJwtConfig) {
+        let mut next = Policy::from_config(cfg);
+        // The verifier keeps the leeway it was built with.
+        next.leeway_s = self.cfg.leeway_s;
+        *self.policy.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
+    }
+
+    fn policy(&self) -> Arc<Policy> {
+        self.policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+fn now_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
 }
 
 impl AdminSso for JwtAdminSso {
@@ -46,7 +146,10 @@ impl AdminSso for JwtAdminSso {
                 return None;
             }
             Some(match self.verifier.verify_claims(bearer).await {
-                Ok(token) => map_claims(&self.cfg, &token.claims),
+                Ok(token) => match self.policy().refusal(&token, now_secs()) {
+                    Some(reason) => Err(format!("JWT: {reason}")),
+                    None => map_claims(&self.cfg, &token.claims),
+                },
                 Err(e) => Err(format!("JWT: {e}")),
             })
         })
@@ -198,6 +301,97 @@ mod tests {
         no_role["realm_access"] = json!({"roles": ["employees"]});
         let err = refused(idp.sign(no_role)).await;
         assert!(err.contains("matches no role"), "{err}");
+    }
+
+    /// `admin.jwt.revoked` shuts out an administrator or one token although
+    /// the identity provider's token verifies, and a reload changes the
+    /// list without touching the keys.
+    #[tokio::test]
+    async fn revoked_administrators_and_tokens_are_refused() {
+        let idp = Idp::new("revoked: [' lee ', 'jti:tok-7']\n");
+        let sso = build(&idp.cfg).unwrap();
+        let token = |user: &str, jti: Option<&str>| {
+            let mut c = claims(json!(["shield-admin"]));
+            c["preferred_username"] = json!(user);
+            if let Some(j) = jti {
+                c["jti"] = json!(j);
+            }
+            idp.sign(c)
+        };
+        let ok = |t: String| {
+            let sso = sso.clone();
+            async move { sso.authenticate(&t).await.unwrap() }
+        };
+        assert_eq!(ok(token("kim", None)).await.unwrap().id, "sso:kim");
+        assert_eq!(ok(token("kim", Some("tok-8"))).await.unwrap().id, "sso:kim");
+        // The listed administrator, with any token.
+        for t in [token("lee", None), token("lee", Some("tok-1"))] {
+            let err = ok(t).await.unwrap_err();
+            assert!(
+                err.contains("administrator is listed in admin.jwt.revoked"),
+                "{err}"
+            );
+            assert!(!err.contains("lee"), "no claim value in the reason: {err}");
+        }
+        // The listed token, whoever holds it; a jti is not an id.
+        let err = ok(token("kim", Some("tok-7"))).await.unwrap_err();
+        assert!(err.contains("token (jti) is listed"), "{err}");
+        assert!(ok(token("tok-7", None)).await.is_ok());
+        assert!(ok(token("jti:tok-7", None)).await.is_ok());
+        // Exact match only.
+        assert!(ok(token("Lee", None)).await.is_ok());
+        assert!(ok(token("lee2", None)).await.is_ok());
+
+        // A reload: kim is shut out, lee and tok-7 are let in again.
+        let mut next = idp.cfg.clone();
+        next.revoked = vec!["kim".into()];
+        sso.set_policy(&next);
+        assert!(ok(token("kim", None)).await.is_err());
+        assert!(ok(token("lee", Some("tok-7"))).await.is_ok());
+        next.revoked.clear();
+        sso.set_policy(&next);
+        assert!(ok(token("kim", None)).await.is_ok());
+    }
+
+    /// `admin.jwt.max_age_s` caps a token's life from `iat`, whatever its
+    /// `exp` says; a token without `iat` is refused when it is set.
+    #[tokio::test]
+    async fn tokens_older_than_max_age_are_refused() {
+        let idp = Idp::new("max_age_s: 600\nleeway_s: 30\n");
+        let sso = build(&idp.cfg).unwrap();
+        let aged = |age: i64| {
+            let mut c = claims(json!(["shield-admin"]));
+            c["exp"] = json!(now() + 86_400);
+            c["iat"] = json!(now() - age);
+            idp.sign(c)
+        };
+        assert!(sso.authenticate(&aged(10)).await.unwrap().is_ok());
+        assert!(sso.authenticate(&aged(600)).await.unwrap().is_ok());
+        // Within the leeway.
+        assert!(sso.authenticate(&aged(620)).await.unwrap().is_ok());
+        let err = sso.authenticate(&aged(700)).await.unwrap().unwrap_err();
+        assert!(err.contains("longer ago than admin.jwt.max_age_s"), "{err}");
+        // No iat.
+        let mut c = claims(json!(["shield-admin"]));
+        c["exp"] = json!(now() + 86_400);
+        let err = sso
+            .authenticate(&idp.sign(c.clone()))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("has no iat"), "{err}");
+        // A reload lifts or tightens the limit.
+        let mut next = idp.cfg.clone();
+        next.max_age_s = None;
+        sso.set_policy(&next);
+        assert!(sso.authenticate(&idp.sign(c)).await.unwrap().is_ok());
+        assert!(sso.authenticate(&aged(700)).await.unwrap().is_ok());
+        next.max_age_s = Some(60);
+        sso.set_policy(&next);
+        assert!(sso.authenticate(&aged(200)).await.unwrap().is_err());
+        // Without the setting nothing changes for tokens without iat.
+        let plain = build(&Idp::new("").cfg);
+        assert!(plain.is_ok());
     }
 
     #[test]

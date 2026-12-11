@@ -39,7 +39,8 @@
 //!   kept;
 //! - the admin API: `admin.tokens` (with their roles, expiry and source
 //!   networks), `admin.allowed_hosts` and `admin.allowed_ips` (a request
-//!   already authenticated finishes; the next one uses the new set);
+//!   already authenticated finishes; the next one uses the new set), and
+//!   for single sign-on `admin.jwt.revoked` and `admin.jwt.max_age_s`;
 //! - TLS certificate files of running listeners.
 //!
 //! Restart-required on purpose (besides listeners, history, guard model,
@@ -285,6 +286,25 @@ const RELOADABLE: &[Key] = &[
     // How long a verified one-time code stays good (existing sessions take
     // the new length); the secrets themselves are re-read on every reload.
     key!("admin.mfa", admin.mfa),
+    // Single sign-on: who and which tokens are shut out although the
+    // identity provider's token verifies, and the longest token age. The
+    // provider's keys, the issuer and the claim mapping need a restart.
+    Key {
+        path: "admin.jwt.revoked",
+        apply: |e, n| {
+            if let (Some(e), Some(n)) = (e.admin.jwt.as_mut(), n.admin.jwt.as_ref()) {
+                e.revoked = n.revoked.clone();
+            }
+        },
+    },
+    Key {
+        path: "admin.jwt.max_age_s",
+        apply: |e, n| {
+            if let (Some(e), Some(n)) = (e.admin.jwt.as_mut(), n.admin.jwt.as_ref()) {
+                e.max_age_s = n.max_age_s;
+            }
+        },
+    },
     // Stream shaping, tool policy.
     key!("stream", stream),
     key!("tool_guard", tool_guard),
@@ -577,7 +597,9 @@ mod tests {
     fn every_reloadable_key_applies_and_nothing_else() {
         let running = cfg("tls: { cert: /etc/a.pem, key: /etc/a.key }\n\
              listen: { admin: '127.0.0.1:9000' }\n\
-             admin: { tls: { cert: /etc/b.pem, key: /etc/b.key } }\n");
+             admin: { tls: { cert: /etc/b.pem, key: /etc/b.key }, \
+               jwt: { issuer: i, audience: [a], jwks_url: 'https://sso.example/jwks', \
+                 roles: { admin: [x] } } }\n");
         let loaded = Config::from_yaml_str_with(
             "upstream: { url: 'http://127.0.0.1:2', timeout_s: 7, connect_timeout_s: 2, \
                idle_timeout_s: 40, max_stream_s: 90, max_response_s: 99, max_response_mb: 9, \
@@ -592,6 +614,8 @@ mod tests {
                max_connections_per_ip: 3, allow_non_loopback: true, \
                allowed_hosts: [admin.corp.example], allowed_ips: [10.0.9.0/24], \
                mfa: { session_minutes: 9 }, \
+               jwt: { issuer: i, audience: [a], jwks_url: 'https://sso.example/jwks', \
+                 roles: { admin: [x] }, revoked: [kim, 'jti:t1'], max_age_s: 900 }, \
                tokens: [ { id: rotated, sha256: \
                  0000000000000000000000000000000000000000000000000000000000000001 } ] }\n\
              mode: shadow\nfailure_policy: open\n\
