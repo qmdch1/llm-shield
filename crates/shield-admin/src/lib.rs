@@ -97,6 +97,7 @@
 //! `SHIELD_ADMIN_TOKEN`) are kept by a reload.
 #![forbid(unsafe_code)]
 
+pub mod console;
 pub mod prometheus;
 pub mod rbac;
 
