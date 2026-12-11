@@ -220,7 +220,15 @@ rename the download to the listed name.
 ## What has been tested
 
 The signatures are checked by `test-signing.sh` (deb and checksums with gpg;
-rpm with `rpm -K` where rpm is installed, as in CI). The commands above have
-not been run on installed RHEL, Rocky Linux, Debian or Ubuntu servers; the
-exact wording of `rpm` and `debsig-verify` messages can differ between
-releases.
+rpm with `rpm -K` where rpm is installed, as in CI).
+
+The packages and the offline bundle are installed, following the install
+guide, by the scripts in [install-test/](install-test/README.md): in
+containers of Rocky Linux 9 and 10, Ubuntu 22.04 and 24.04 and Debian 12
+with systemd as PID 1 (signature check, installation, service start with
+the unit's hardening, self-test, upgrade from the previous build, removal),
+on Rocky Linux 8 without systemd, and with the offline installer in a
+container that has no network. Run them before a release. They were last
+run on arm64 packages; they do not cover a real host's kernel (SELinux,
+firewalld, the nftables kernel drop, a reboot). The exact wording of `rpm`
+and `debsig-verify` messages can differ between releases.

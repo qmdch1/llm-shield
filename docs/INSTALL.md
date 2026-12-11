@@ -555,9 +555,9 @@ sh install-offline.sh --require-signature                         # root; --dry-
 
 - The x86_64 binary is static (musl) and runs on RHEL 8 / 9 and Ubuntu LTS. The arm64 packages need glibc 2.35 or later.
 - Neither the installer nor the packages write a configuration or a secret, enable the service or restart a running one. Use one of the two on a host, not both.
-- `THIRD-PARTY-LICENSES.md` lists every bundled crate with its licence (`scripts/gen-third-party-licenses.py`; CI fails when it is out of date).
+- `THIRD-PARTY-LICENSES.md` lists every bundled crate with its licence (`scripts/gen-third-party-licenses.py`; CI fails when a crate or a licence differs from it, the release workflow when a version does).
 - Signing: `scripts/build-packages.sh --sign-key FILE` (passphrase in `SHIELD_SIGN_PASSPHRASE`) signs the rpm and the deb and writes the public key (`RPM-GPG-KEY-llm-shield`) and `SHA256SUMS.asc` next to them; the offline bundle carries them. On the target: `rpm --import RPM-GPG-KEY-llm-shield && rpm -K <rpm>` (expect `digests signatures OK`), or for the deb the `ar` + `gpg --verify _gpgorigin` steps in [deploy/packaging/README.md](../deploy/packaging/README.md). Compare the key's fingerprint with one received by another channel. Without `--sign-key` the packages are unsigned and the script says so.
-- Not done yet: the installer and packages have been built and tested on a development machine and in CI only, not installed on a real RHEL or Ubuntu host.
+- Tested by installing them: `deploy/packaging/install-test/run.sh` follows this guide in containers of Rocky Linux 8, 9 and 10, Ubuntu 22.04 and 24.04 and Debian 12 (systemd as PID 1 except on Rocky Linux 8; the offline installer without a network; an upgrade from the previous build) and checks every step ([what it covers](../deploy/packaging/install-test/README.md)). Last run on arm64 packages. Not covered: a real host's kernel (SELinux, firewalld, the nftables kernel drop), a reboot, an x86_64 host.
 
 ### The enterprise profile and the compliance self-check
 

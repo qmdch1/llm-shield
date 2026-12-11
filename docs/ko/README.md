@@ -99,7 +99,7 @@ OpenAI 호환 API 를 제공하는 서버를 지원합니다(Ollama, vLLM, llama
 
 | 항목 | 상태 |
 |---|---|
-| RHEL / Rocky Linux / Ubuntu 설치 | 컨테이너(arm64)에서 [install.md 5장](install.md#5-폐쇄망-설치-절차-rhel-8-기준) 절차대로 확인했습니다. Rocky Linux 9·10, Ubuntu 22.04·24.04, Debian 12 에서 패키지 서명 확인, RPM / DEB 설치, systemd 기동(유닛의 보안 설정 포함), 자체 시험, 이전 빌드에서의 업그레이드(이력 DB 변환 포함), 제거까지 수행했고, Rocky Linux 9 에서는 네트워크가 없는 상태에서 오프라인 설치기로 설치했습니다. Rocky Linux 8 은 시험 환경에서 systemd 가 기동하지 않아 서명 확인, 패키지 설치, 직접 실행까지만 확인했습니다. **확인하지 않은 것**: x86_64 장비에서의 설치(패키지는 x86_64 로 빌드되지만 설치 시험은 arm64 로만 수행), 실제 커널의 SELinux·firewalld·nftables 커널 차단, 서버 재부팅 후 자동 기동, RHEL 8 의 systemd 239 에서의 유닛 동작. 납품 장비에서 설치 절차와 검수를 수행하십시오. |
+| RHEL / Rocky Linux / Ubuntu 설치 | 컨테이너(arm64)에서 [install.md 5장](install.md#5-폐쇄망-설치-절차-rhel-8-기준) 절차대로 확인했습니다. Rocky Linux 9·10, Ubuntu 22.04·24.04, Debian 12 에서 패키지 서명 확인, RPM / DEB 설치, systemd 기동(유닛의 보안 설정 포함), 자체 시험, 이전 빌드에서의 업그레이드(이력 DB 변환 포함), 제거까지 수행했고, Rocky Linux 9 에서는 네트워크가 없는 상태에서 오프라인 설치기로 설치했습니다. Rocky Linux 8 은 시험 환경에서 systemd 가 기동하지 않아 서명 확인, 패키지 설치, 직접 실행까지만 확인했습니다. **확인하지 않은 것**: x86_64 장비에서의 설치(패키지는 x86_64 로 빌드되지만 설치 시험은 arm64 로만 수행), 실제 커널의 SELinux·firewalld·nftables 커널 차단, 서버 재부팅 후 자동 기동, RHEL 8 의 systemd 239 에서의 유닛 동작. 납품 장비에서 설치 절차와 검수를 수행하십시오. 이 확인은 저장소의 `deploy/packaging/install-test/run.sh` 로 다시 실행할 수 있습니다(영문 설명: `deploy/packaging/install-test/README.md`). |
 | 실제 모델 서버와의 연동 | 시험용 모델 서버로 확인했습니다. 납품 환경의 모델 서버(vLLM, Ollama 등)와 모델로 [acceptance-test.md](acceptance-test.md) 를 수행하십시오. |
 | 성능 수치 | 개발 장비에서 측정한 값입니다([deployment-ha.md 6장](deployment-ha.md#6-성능-측정-결과)). 납품 장비의 값이 아닙니다. |
 | 이미지·음성 검사의 검수 | [acceptance-test.md](acceptance-test.md) 는 검사 모델 파일 확인(T-25)과 텍스트 첨부 문서의 차단(T-31)까지 다룹니다. 이미지(문자 인식)와 음성(음성 인식)을 실제 파일로 시험하는 항목은 포함되어 있지 않습니다. |

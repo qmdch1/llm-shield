@@ -176,12 +176,13 @@ jobs:
       - run: sh -n scripts/build-packages.sh
       - run: sh -n scripts/make-offline-bundle.sh
       - run: sh -n deploy/offline/install-offline.sh
-      - run: for f in deploy/packaging/scripts/*.sh deploy/packaging/test-signing.sh; do sh -n "$f" || exit 1; done
+      - run: for f in deploy/packaging/scripts/*.sh deploy/packaging/test-signing.sh deploy/packaging/install-test/*.sh; do sh -n "$f" || exit 1; done
       - name: shellcheck (preinstalled on ubuntu runners)
         run: |
           if command -v shellcheck >/dev/null 2>&1; then
             shellcheck -s sh install.sh scripts/build-packages.sh scripts/make-offline-bundle.sh \
-              deploy/offline/install-offline.sh deploy/packaging/scripts/*.sh deploy/packaging/test-signing.sh
+              deploy/offline/install-offline.sh deploy/packaging/scripts/*.sh deploy/packaging/test-signing.sh \
+              deploy/packaging/install-test/*.sh
           else
             echo "shellcheck not installed on this runner; skipped"
           fi
