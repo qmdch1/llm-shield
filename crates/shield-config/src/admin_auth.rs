@@ -23,12 +23,19 @@ pub struct AdminMfaConfig {
     /// 1..=1440.
     #[serde(default = "d_session_minutes")]
     pub session_minutes: u32,
+    /// One second-factor session per token: a code accepted from another
+    /// client address ends the token's sessions from every other address
+    /// (no two places work with one administrator's token at once).
+    /// Default false.
+    #[serde(default)]
+    pub single_session: bool,
 }
 
 impl Default for AdminMfaConfig {
     fn default() -> Self {
         Self {
             session_minutes: d_session_minutes(),
+            single_session: false,
         }
     }
 }
@@ -89,6 +96,21 @@ pub struct AdminJwtConfig {
     /// last keys keep being used, but only until they are this old.
     #[serde(default = "d_jwks_max_age")]
     pub jwks_max_age_s: u64,
+    /// Longest accepted age of a token, in seconds since its `iat`: a
+    /// token without `iat`, or issued longer ago (plus `leeway_s`), is
+    /// refused whatever its `exp` says. Caps the lifetime of an
+    /// administrator's token when the identity provider issues long-lived
+    /// ones. `None` (default) = only `exp` limits it. 60..=86400.
+    #[serde(default)]
+    pub max_age_s: Option<u64>,
+    /// Administrators and tokens that are refused although the identity
+    /// provider's token is valid: the way to shut out a token before it
+    /// expires (a leaver, a lost laptop). An entry is the value of
+    /// `id_claim` (the name after `sso:` in the audit trail), or
+    /// `jti:<value>` for one token by its `jti` claim. Exact match.
+    /// Applied by `shield reload`. At most 10000 entries.
+    #[serde(default)]
+    pub revoked: Vec<String>,
 }
 
 impl AdminJwtConfig {
@@ -152,7 +174,7 @@ fn d_jwks_max_age() -> u64 {
 /// commands do (status, events, access records, blocks, the audit trail).
 /// Off by default: with it off the admin API refuses every request that
 /// comes from a browser.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminConsoleConfig {
     /// Serve the console under `/console/` on the admin listener.
@@ -161,18 +183,89 @@ pub struct AdminConsoleConfig {
     /// Language of the console. Default: `messages.language`.
     #[serde(default)]
     pub language: Option<MessageLanguage>,
+    /// Minutes without keyboard, pointer or touch input after which the
+    /// console signs out by itself: it forgets the token and ends the
+    /// token's second-factor session on the server. 1..=720; 0 turns the
+    /// idle sign-out off. Default 10.
+    #[serde(default = "d_idle_minutes")]
+    pub idle_minutes: u32,
+    /// Text shown on the console's sign-in page before anyone signs in
+    /// (an access warning, a legal notice). Shown as plain text with its
+    /// line breaks; no markup. At most 2000 characters. `None` (default)
+    /// = no notice.
+    #[serde(default)]
+    pub notice: Option<String>,
 }
+
+impl Default for AdminConsoleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            language: None,
+            idle_minutes: d_idle_minutes(),
+            notice: None,
+        }
+    }
+}
+
+fn d_idle_minutes() -> u32 {
+    10
+}
+
+/// Largest `admin.console.notice`, in characters.
+pub const CONSOLE_NOTICE_MAX_CHARS: usize = 2000;
+/// Largest `admin.jwt.revoked` list.
+pub const JWT_REVOKED_MAX: usize = 10_000;
 
 /// Configuration errors of `admin.mfa`, `admin.jwt` and `admin.console`.
 pub(crate) fn validate(
     mfa: &AdminMfaConfig,
     jwt: Option<&AdminJwtConfig>,
+    console: &AdminConsoleConfig,
     errors: &mut Vec<String>,
 ) {
     if !(1..=1440).contains(&mfa.session_minutes) {
         errors.push("admin.mfa.session_minutes must be 1..=1440".into());
     }
+    if console.idle_minutes > 720 {
+        errors.push("admin.console.idle_minutes must be 0 (off) or 1..=720".into());
+    }
+    if let Some(n) = &console.notice {
+        if n.chars().count() > CONSOLE_NOTICE_MAX_CHARS {
+            errors.push(format!(
+                "admin.console.notice must be at most {CONSOLE_NOTICE_MAX_CHARS} characters"
+            ));
+        }
+        // Line breaks and tabs are kept; anything else that does not print
+        // (other controls, bidi overrides) has no place in a notice.
+        if n.chars().any(|c| {
+            (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+                || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        }) {
+            errors.push(
+                "admin.console.notice must not hold control or bidi override characters".into(),
+            );
+        }
+    }
     let Some(j) = jwt else { return };
+    if j.max_age_s.is_some_and(|s| !(60..=86_400).contains(&s)) {
+        errors.push("admin.jwt.max_age_s must be 60..=86400".into());
+    }
+    if j.revoked.len() > JWT_REVOKED_MAX {
+        errors.push(format!(
+            "admin.jwt.revoked must list at most {JWT_REVOKED_MAX} entries"
+        ));
+    }
+    if j.revoked.iter().any(|v| {
+        let v = v.trim();
+        v.is_empty() || v == "jti:" || v.chars().count() > 256
+    }) {
+        errors.push(
+            "admin.jwt.revoked: entries must be an id claim value or jti:<value>, \
+             not empty and at most 256 characters"
+                .into(),
+        );
+    }
     if j.issuer.trim().is_empty() {
         errors.push("admin.jwt.issuer must not be empty".into());
     }
@@ -263,6 +356,10 @@ mod tests {
         assert_eq!(c.admin.mfa.session_minutes, 15);
         assert!(c.admin.jwt.is_none());
         assert!(!c.admin.console.enabled);
+        assert!(!c.admin.mfa.single_session);
+        assert_eq!(c.admin.console.idle_minutes, 10);
+        assert!(c.admin.console.notice.is_none());
+        assert!(c.auth.keys.iter().all(|k| k.allowed_ips.is_empty()));
         assert!(c.admin.tokens.iter().all(|t| t.totp_secret_file.is_none()));
     }
 
@@ -323,6 +420,23 @@ mod tests {
             (
                 "admin: { jwt: { issuer: i, audience: [a], jwks_url: 'https://x/jwks', roles: { admin: [x] }, require_amr: [' '] } }\n",
                 "require_amr",
+            ),
+            (
+                "admin: { jwt: { issuer: i, audience: [a], jwks_url: 'https://x/jwks', roles: { admin: [x] }, max_age_s: 30 } }\n",
+                "max_age_s must be 60..=86400",
+            ),
+            (
+                "admin: { jwt: { issuer: i, audience: [a], jwks_url: 'https://x/jwks', roles: { admin: [x] }, revoked: ['jti:'] } }\n",
+                "admin.jwt.revoked",
+            ),
+            (
+                "admin: { jwt: { issuer: i, audience: [a], jwks_url: 'https://x/jwks', roles: { admin: [x] }, revoked: [''] } }\n",
+                "admin.jwt.revoked",
+            ),
+            ("admin: { console: { idle_minutes: 721 } }\n", "idle_minutes"),
+            (
+                "admin: { console: { notice: \"a\\u202Eb\" } }\n",
+                "admin.console.notice must not hold",
             ),
         ] {
             let err = load(bad).unwrap_err().to_string();

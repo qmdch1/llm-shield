@@ -311,6 +311,7 @@ mod tests {
                     deny: Vec::new(),
                     max_input_tokens: None,
                     client_system_role: None,
+                    allowed_ips: Vec::new(),
                 },
                 ApiKeyConfig {
                     id: "b".into(),
@@ -327,6 +328,7 @@ mod tests {
                     deny: Vec::new(),
                     max_input_tokens: None,
                     client_system_role: None,
+                    allowed_ips: Vec::new(),
                 },
             ],
             signed_user_secret: Some("s".into()),
@@ -375,6 +377,7 @@ mod tests {
             deny: Vec::new(),
             max_input_tokens: None,
             client_system_role: None,
+            allowed_ips: Vec::new(),
         });
         let a = Authenticator::from_config(&cfg);
         assert_eq!(a.authenticate(&HeaderMap::new()), AuthOutcome::Anonymous);

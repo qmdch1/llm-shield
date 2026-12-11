@@ -14,7 +14,12 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     crate::siem::validate(&cfg.siem, &mut e);
     crate::prompt_dlp::validate(&cfg.inbound.dlp, &mut e);
     crate::messages::validate(&cfg.messages, &mut e);
-    crate::admin_auth::validate(&cfg.admin.mfa, cfg.admin.jwt.as_ref(), &mut e);
+    crate::admin_auth::validate(
+        &cfg.admin.mfa,
+        cfg.admin.jwt.as_ref(),
+        &cfg.admin.console,
+        &mut e,
+    );
     crate::cluster::validate(&cfg.cluster, &mut e);
 
     // upstream

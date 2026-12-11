@@ -1104,6 +1104,7 @@ mod tests {
             &AdminConsoleConfig {
                 enabled: true,
                 language: None,
+                ..Default::default()
             },
             MessageLanguage::Ko,
             Some(" ".into()),
@@ -1116,6 +1117,7 @@ mod tests {
             &AdminConsoleConfig {
                 enabled: true,
                 language: Some(MessageLanguage::En),
+                ..Default::default()
             },
             MessageLanguage::Ko,
             Some("shield-a".into()),

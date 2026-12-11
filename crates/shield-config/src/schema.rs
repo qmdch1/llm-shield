@@ -761,6 +761,17 @@ pub struct ApiKeyConfig {
     /// untrusted end users while internal keys keep `allow`).
     #[serde(default)]
     pub client_system_role: Option<SystemRolePolicy>,
+    /// Networks this key may be used from (CIDR). A request that presents
+    /// the key from any other client address is refused exactly like a
+    /// request with a wrong key (the answer does not tell a thief that the
+    /// key is valid), and recorded with the real reason. Empty (default) =
+    /// no limit of its own. Checked on top of `inbound.ip_allow` /
+    /// `inbound.ip_deny`, against the client address Shield resolved: the
+    /// TCP peer, or the forwarded address when the peer is one of
+    /// `trusted_proxies`. Also applies to JWT users served under this
+    /// key's policy (`auth.jwt.key`).
+    #[serde(default)]
+    pub allowed_ips: Vec<IpNet>,
 }
 
 impl ApiKeyConfig {
