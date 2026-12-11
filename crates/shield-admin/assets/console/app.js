@@ -1,0 +1,1700 @@
+/*
+ * LLM Shield admin console: the page (DOM).
+ *
+ * Rules this file keeps (a test scans for them):
+ * - every value from the API is untrusted (event evidence is attacker
+ *   text): it reaches the page only as text nodes and plain attribute
+ *   values, through h() / text() below; never as markup;
+ * - no markup parser, no code from strings, no URL attributes;
+ * - the token and the one-time code live only in variables of start():
+ *   nothing is written to storage, cookies, URLs or the browser console.
+ *
+ * Loaded by the page as a classic script after i18n.js and core.js; the
+ * Node tests require() it and call start() with a stub document.
+ */
+(function (root, factory) {
+  'use strict';
+  if (typeof module === 'object' && module.exports) {
+    module.exports = factory(require('./i18n.js'), require('./core.js'));
+  } else {
+    const app = factory(root.ShieldI18n, root.ShieldCore);
+    root.ShieldConsole = app;
+    app.start({
+      document: root.document,
+      fetch: root.fetch.bind(root),
+      setInterval: root.setInterval.bind(root),
+      clearInterval: root.clearInterval.bind(root),
+      now: function () { return Date.now(); }
+    });
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : this, function (I18N, Core) {
+  'use strict';
+
+  const EVENT_TYPES = [
+    'inbound.alert', 'inbound.blocked', 'response.alert', 'response.redacted', 'response.blocked',
+    'egress.blocked', 'principal.quarantined', 'principal.released', 'digest', 'system.degraded',
+    'system.config_reload', 'system.checkpoint', 'system.model_integrity'
+  ];
+  const SEVERITIES = ['info', 'low', 'medium', 'high', 'critical'];
+  const SEVERITY_BADGE = { info: 'muted', low: 'info', medium: 'warn', high: 'bad', critical: 'bad' };
+  const SEVERITY_LABELS = { info: 'sev.info', low: 'sev.low', medium: 'sev.medium', high: 'sev.high', critical: 'sev.critical' };
+  const VERDICTS = ['allow', 'alert', 'redact', 'block', 'error'];
+  const VERDICT_BADGE = { allow: 'ok', alert: 'warn', redact: 'info', block: 'bad', error: 'muted' };
+  const VERDICT_LABELS = {
+    allow: 'verdict.allow', alert: 'verdict.alert', redact: 'verdict.redact', block: 'verdict.block', error: 'verdict.error'
+  };
+  const VIEW_TITLES = {
+    overview: 'nav.overview',
+    events: 'nav.events',
+    requests: 'nav.requests',
+    blocks: 'nav.blocks',
+    audit: 'nav.audit',
+    reload: 'nav.reload'
+  };
+  const RANGE_LABELS = {
+    '1h': 'range.1h', '24h': 'range.24h', '7d': 'range.7d', '30d': 'range.30d',
+    all: 'range.all', custom: 'range.custom'
+  };
+  const SCOPE_LABELS = { all: 'scope.all', unauthenticated: 'scope.unauthenticated', key_from_ip: 'scope.key_from_ip' };
+  const DURATIONS = {
+    '10m': 'dur.10m', '1h': 'dur.1h', '24h': 'dur.24h', '7d': 'dur.7d', '30d': 'dur.30d',
+    custom: 'dur.custom', until: 'dur.until', indefinite: 'dur.indefinite'
+  };
+  const LIMITS = ['50', '100', '200', '500'];
+  const REFRESH_MS = 30000;
+  const CLOCK_MS = 15000;
+  /** Attributes h() may set; anything else (event handlers, URLs, inline style) throws. */
+  const ATTRS = new Set([
+    'class', 'id', 'type', 'title', 'role', 'scope', 'colspan', 'lang', 'tabindex', 'autocomplete',
+    'inputmode', 'maxlength', 'min', 'max', 'step', 'placeholder', 'spellcheck', 'autocapitalize',
+    'rows', 'size', 'datetime', 'aria-live', 'aria-label', 'aria-describedby', 'aria-current',
+    'aria-pressed', 'aria-busy', 'aria-hidden', 'aria-invalid', 'aria-atomic', 'required'
+  ]);
+  const PROPS = new Set(['value', 'checked', 'disabled', 'hidden']);
+
+  function start(env) {
+    const doc = env.document;
+    const now = env.now;
+    const S = {
+      lang: 'en',
+      version: '',
+      node: null,
+      token: null,
+      otp: null,
+      me: null,
+      caps: null,
+      view: null,
+      signin: { key: null, params: {}, needOtp: false },
+      clock: null,
+      // Incremented at sign-in and sign-out: answers to requests of an
+      // earlier session are dropped (see `api`).
+      gen: 0
+    };
+    const client = Core.createClient(env.fetch, function () {
+      return { token: S.token, otp: S.otp };
+    });
+
+    /** `promise`, settled only while the session that started it lasts. */
+    function current(promise) {
+      const gen = S.gen;
+      return new Promise(function (resolve, reject) {
+        promise.then(function (v) { if (gen === S.gen) resolve(v); },
+          function (e) { if (gen === S.gen) reject(e); });
+      });
+    }
+
+    /** The API client of signed-in views. */
+    const api = {
+      get: function (path, query) { return current(client.get(path, query)); },
+      post: function (path, body) { return current(client.post(path, body)); }
+    };
+    const R = {};
+
+    // ---------------------------------------------------------- helpers
+
+    function t(key, params) {
+      return Core.translate(I18N, S.lang, key, params);
+    }
+
+    function append(el, child) {
+      if (child === undefined || child === null || child === false) return;
+      if (Array.isArray(child)) {
+        for (const c of child) append(el, c);
+      } else if (typeof child === 'object' && child.nodeType) {
+        el.appendChild(child);
+      } else {
+        el.appendChild(doc.createTextNode(String(child)));
+      }
+    }
+
+    /** An element with whitelisted attributes and text / element children. */
+    function h(tag, attrs) {
+      const el = doc.createElement(tag);
+      if (attrs) {
+        for (const k of Object.keys(attrs)) {
+          const v = attrs[k];
+          if (v === undefined || v === null || v === false) continue;
+          if (PROPS.has(k)) {
+            el[k] = v;
+          } else if (ATTRS.has(k)) {
+            el.setAttribute(k, v === true ? '' : Core.clean(v));
+          } else {
+            throw new Error('attribute not allowed: ' + k);
+          }
+        }
+      }
+      for (let i = 2; i < arguments.length; i++) append(el, arguments[i]);
+      return el;
+    }
+
+    /** A data value as a text node ('-' when empty, unsafe characters removed). */
+    function text(value, max) {
+      const s = Core.display(value);
+      return doc.createTextNode(max ? Core.truncate(s, max) : s);
+    }
+
+    function clear(el) {
+      while (el.firstChild) el.removeChild(el.firstChild);
+    }
+
+    function on(el, type, fn) {
+      el.addEventListener(type, fn);
+      return el;
+    }
+
+    function button(label, cls, fn) {
+      return on(h('button', { type: 'button', class: cls || 'secondary' }, label), 'click', fn);
+    }
+
+    function badge(kind, label) {
+      return h('span', { class: 'badge badge-' + kind }, label);
+    }
+
+    /** A time from the API: local time, UTC in the title. */
+    function time(iso) {
+      if (iso === undefined || iso === null || iso === '') return text(null);
+      return h('time', { datetime: iso, title: Core.formatUtc(iso) }, Core.formatLocal(iso));
+    }
+
+    function relative(iso) {
+      const s = Core.secondsUntil(iso, now());
+      if (Number.isNaN(s)) return '';
+      return s > 0 ? t('time.in', { rel: Core.humanSecs(s) }) : t('time.ago', { rel: Core.humanSecs(-s) });
+    }
+
+    /** A table: `columns` = [label, ...], `rows` = [[cell, ...], ...]. */
+    function table(columns, rows, caption) {
+      const head = h('tr', null, columns.map(function (c) { return h('th', { scope: 'col' }, c); }));
+      const body = h('tbody', null, rows.map(function (r) {
+        return h('tr', null, r.map(function (c) { return h('td', null, c); }));
+      }));
+      return h('div', { class: 'table-wrap' },
+        h('table', null, caption ? h('caption', null, caption) : null, h('thead', null, head), body));
+    }
+
+    /** Key / value rows of an object from the API (nested values as text). */
+    function kvTable(pairs) {
+      return h('div', { class: 'table-wrap' }, h('table', { class: 'kv' }, h('tbody', null,
+        pairs.map(function (p) {
+          return h('tr', null, h('th', { scope: 'row' }, p[0]), h('td', null, p[1]));
+        }))));
+    }
+
+    function objectPairs(obj) {
+      if (!obj || typeof obj !== 'object') return [];
+      return Object.keys(obj).map(function (k) {
+        const v = obj[k];
+        return [text(k), v !== null && typeof v === 'object' ? text(v, 400) : text(v)];
+      });
+    }
+
+    function select(options, value, label, onChange) {
+      const el = h('select', { 'aria-label': label },
+        options.map(function (o) { return h('option', { value: o[0] }, o[1]); }));
+      el.value = value;
+      if (onChange) on(el, 'change', function () { onChange(el.value); });
+      return el;
+    }
+
+    function field(label, control, hint) {
+      return h('label', { class: 'field' }, h('span', { class: 'field-label' }, label), control,
+        hint ? h('span', { class: 'hint' }, hint) : null);
+    }
+
+    function input(type, value, attrs, onInput) {
+      const el = h('input', Object.assign({ type: type, value: value || '', spellcheck: 'false', autocomplete: 'off' }, attrs || {}));
+      if (onInput) on(el, 'input', function () { onInput(el.value); });
+      return el;
+    }
+
+    function errorBox() {
+      return h('p', { class: 'error', role: 'alert', hidden: true });
+    }
+
+    function setMessage(box, message) {
+      clear(box);
+      if (message) {
+        box.appendChild(doc.createTextNode(message));
+        box.hidden = false;
+      } else {
+        box.hidden = true;
+      }
+    }
+
+    function announce(message) {
+      if (R.live) setMessage(R.live, message);
+    }
+
+    /** Handles a failed request: the session ends, or `box` explains. */
+    function fail(err, box) {
+      const d = Core.describeError(err);
+      if (d.signOut) {
+        signOut(d);
+        return;
+      }
+      if (box) setMessage(box, t(d.key, d.params));
+    }
+
+    function nowLocalStamp() {
+      return Core.formatLocal(Core.toIso(now()));
+    }
+
+    // ---------------------------------------------------------- shell
+
+    function buildShell() {
+      const root = doc.getElementById('app');
+      clear(root);
+      R.lang = select([['ko', '한국어'], ['en', 'English']], S.lang, t('hdr.language'), function (v) {
+        S.lang = v === 'ko' ? 'ko' : 'en';
+        renderAll();
+        if (R.lang) R.lang.focus();
+      });
+      R.session = h('div', { class: 'session', hidden: true });
+      R.signout = button(t('hdr.signout'), 'secondary', function () {
+        signOut({ key: 'signin.signed_out', params: {}, needOtp: false });
+      });
+      R.signout.hidden = true;
+      R.nav = h('nav', { class: 'tabs', 'aria-label': t('nav.label'), hidden: true });
+      R.main = h('main', { id: 'main', tabindex: '-1' });
+      R.live = h('p', { class: 'live', role: 'status', 'aria-live': 'polite', hidden: true });
+      const zone = timeZone();
+      root.appendChild(h('header', { class: 'topbar' },
+        h('div', { class: 'brand' }, h('strong', null, 'LLM Shield'), ' ', h('span', null, t('app.title')),
+          S.node ? h('span', { class: 'node', title: t('hdr.node') }, text(S.node)) : null),
+        R.session,
+        h('div', { class: 'tools' }, R.lang, R.signout)));
+      root.appendChild(R.nav);
+      root.appendChild(R.live);
+      root.appendChild(R.main);
+      root.appendChild(h('footer', null,
+        h('span', null, t('footer.times', { zone: zone, offset: Core.offsetLabel(Core.localOffset(now())) })),
+        S.version ? h('span', null, t('footer.version', { version: S.version })) : null));
+      doc.documentElement.setAttribute('lang', S.lang);
+      doc.title = t('app.page_title');
+    }
+
+    function timeZone() {
+      try {
+        return Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+      } catch (e) {
+        return '';
+      }
+    }
+
+    function renderSession() {
+      clear(R.session);
+      if (!S.me) {
+        R.session.hidden = true;
+        return;
+      }
+      const me = S.me;
+      const parts = [
+        h('span', null, t('hdr.signed_in_as'), ' ', h('strong', null, text(me.id))),
+        badge('info', Core.display(me.role))
+      ];
+      if (me.expires_at) {
+        parts.push(h('span', null, t('hdr.token_expires'), ' ', time(me.expires_at), ' (', relative(me.expires_at), ')'));
+      } else {
+        parts.push(h('span', null, t('hdr.token_no_expiry')));
+      }
+      if (me.mfa === true) {
+        const left = me.mfa_session_expires_at ? Core.secondsUntil(me.mfa_session_expires_at, now()) : NaN;
+        if (Number.isNaN(left)) {
+          parts.push(h('span', null, t('hdr.mfa_on')));
+        } else if (left > 0) {
+          parts.push(h('span', { title: Core.formatUtc(me.mfa_session_expires_at) },
+            t('hdr.mfa_left', { rel: Core.humanSecs(left) })));
+        } else {
+          parts.push(badge('warn', t('hdr.mfa_ended')));
+        }
+      } else if (me.mfa === false) {
+        parts.push(h('span', null, t('hdr.mfa_off')));
+      }
+      append(R.session, parts);
+      R.session.hidden = false;
+    }
+
+    function renderNav() {
+      clear(R.nav);
+      if (!S.caps) {
+        R.nav.hidden = true;
+        return;
+      }
+      for (const id of S.caps.views) {
+        const b = button(t(VIEW_TITLES[id]), 'tab', function () { show(id); });
+        if (id === S.view) b.setAttribute('aria-current', 'page');
+        R.nav.appendChild(b);
+      }
+      R.nav.hidden = false;
+    }
+
+    function renderAll() {
+      buildShell();
+      if (S.me) {
+        renderSession();
+        renderNav();
+        R.signout.hidden = false;
+        drawView();
+      } else {
+        renderSignin();
+      }
+    }
+
+    function drawView() {
+      clear(R.main);
+      const v = VIEWS[S.view];
+      R.main.appendChild(h('h1', null, t(VIEW_TITLES[S.view])));
+      v.render(R.main);
+    }
+
+    function show(id) {
+      if (!S.caps || S.caps.views.indexOf(id) < 0) return;
+      if (S.view && VIEWS[S.view].leave) VIEWS[S.view].leave();
+      S.view = id;
+      renderNav();
+      drawView();
+      VIEWS[id].enter();
+      R.main.focus();
+    }
+
+    // ---------------------------------------------------------- sign-in
+
+    function renderSignin() {
+      clear(R.main);
+      const box = errorBox();
+      const token = input('password', S.token || '', {
+        autocomplete: 'off', autocapitalize: 'off', 'aria-describedby': 'signin-note', required: true
+      });
+      const otp = input('text', '', {
+        inputmode: 'numeric', autocomplete: 'one-time-code', maxlength: '8', placeholder: '123456'
+      });
+      const otpField = field(t('signin.otp'), otp, t('signin.otp_hint'));
+      otpField.hidden = !S.signin.needOtp;
+      const submit = h('button', { type: 'submit', class: 'primary' }, t('signin.submit'));
+      const form = h('form', { class: 'signin', 'aria-label': t('signin.title') },
+        h('h1', null, t('signin.title')),
+        h('p', { id: 'signin-note', class: 'note' }, t('signin.note')),
+        field(t('signin.token'), token),
+        otpField,
+        h('div', { class: 'actions' }, submit),
+        box);
+      on(form, 'submit', function (ev) {
+        ev.preventDefault();
+        const tk = Core.checkToken(token.value);
+        if (!tk.ok) {
+          setMessage(box, t(tk.key));
+          token.focus();
+          return;
+        }
+        let code = null;
+        if (!otpField.hidden) {
+          const c = Core.checkOtp(otp.value);
+          if (!c.ok) {
+            setMessage(box, t(c.key));
+            otp.focus();
+            return;
+          }
+          code = c.value;
+        }
+        submit.disabled = true;
+        setMessage(box, t('signin.checking'));
+        S.token = tk.value;
+        S.otp = code;
+        client.get('/admin/whoami').then(function (res) {
+          // The code is good for the second-factor session: never sent again.
+          S.otp = null;
+          token.value = '';
+          otp.value = '';
+          signedIn(res.data);
+        }, function (err) {
+          S.otp = null;
+          otp.value = '';
+          submit.disabled = false;
+          const d = Core.describeError(err);
+          if (d.needOtp) {
+            otpField.hidden = false;
+            S.signin = { key: d.key, params: d.params, needOtp: true };
+            setMessage(box, t(d.key, d.params));
+            otp.focus();
+            return;
+          }
+          S.token = null;
+          setMessage(box, t(d.key, d.params));
+          token.focus();
+        });
+      });
+      R.main.appendChild(form);
+      if (S.signin.key) setMessage(box, t(S.signin.key, S.signin.params));
+      (S.signin.needOtp ? otp : token).focus();
+    }
+
+    function signedIn(me) {
+      S.gen += 1;
+      S.me = me && typeof me === 'object' ? me : {};
+      S.caps = Core.capabilities(S.me);
+      S.signin = { key: null, params: {}, needOtp: false };
+      resetViews();
+      if (S.caps.views.length === 0) {
+        signOut({ key: 'signin.no_views', params: {}, needOtp: false });
+        return;
+      }
+      S.view = S.caps.views[0];
+      renderAll();
+      VIEWS[S.view].enter();
+      if (S.clock === null) S.clock = env.setInterval(renderSession, CLOCK_MS);
+      announce(t('signin.welcome', { id: Core.display(S.me.id) }));
+    }
+
+    /**
+     * Ends the session: forgets the code, the answers already shown and,
+     * unless only a new one-time code is needed, the token.
+     */
+    function signOut(d) {
+      if (S.view && VIEWS[S.view].leave) VIEWS[S.view].leave();
+      if (S.clock !== null) {
+        env.clearInterval(S.clock);
+        S.clock = null;
+      }
+      S.gen += 1;
+      const needOtp = !!(d && d.needOtp);
+      if (!needOtp) S.token = null;
+      S.otp = null;
+      S.me = null;
+      S.caps = null;
+      S.view = null;
+      resetViews();
+      S.signin = { key: d ? d.key : null, params: d ? d.params : {}, needOtp: needOtp };
+      renderAll();
+    }
+
+    // ---------------------------------------------------------- shared pieces
+
+    function rangeControls(st, onChange) {
+      const from = input('datetime-local', st.from, { step: '1' }, function (v) { st.from = v; });
+      const to = input('datetime-local', st.to, { step: '1' }, function (v) { st.to = v; });
+      const custom = h('span', { class: 'custom-range' }, field(t('form.from'), from), field(t('form.to'), to));
+      custom.hidden = st.range !== 'custom';
+      const choice = select(['1h', '24h', '7d', 'custom'].map(function (r) { return [r, t(RANGE_LABELS[r])]; }),
+        st.range, t('form.range'), function (v) {
+          st.range = v;
+          custom.hidden = v !== 'custom';
+          if (onChange) onChange();
+        });
+      return [field(t('form.range'), choice), custom];
+    }
+
+    function textFilter(st, key, label, attrs) {
+      return field(label, input('text', st[key], attrs, function (v) { st[key] = v; }));
+    }
+
+    function selectFilter(st, key, label, values, labels) {
+      const opts = [['', t('form.any')]].concat(values.map(function (v) {
+        return [v, labels ? t(labels[v]) : v];
+      }));
+      return field(label, select(opts, st[key], label, function (v) { st[key] = v; }));
+    }
+
+    function limitFilter(st) {
+      return field(t('form.limit'), select(LIMITS.map(function (l) { return [l, l]; }), st.limit, t('form.limit'),
+        function (v) { st.limit = v; }));
+    }
+
+    /**
+     * A paged list (cursor paging): `st.list` = {query, cursors, current,
+     * items, next, loading}. `fetchPage(query)` returns the request
+     * promise; `render(el)` draws it.
+     */
+    function newList() {
+      return { query: null, cursors: [], current: null, items: null, next: null, loading: false };
+    }
+
+    function loadPage(st, path, cursor, redraw) {
+      const list = st.list;
+      list.loading = true;
+      redraw();
+      const q = Object.assign({}, list.query, { cursor: cursor || undefined });
+      return api.get(path, q).then(function (res) {
+        const data = res.data || {};
+        list.items = Array.isArray(data.items) ? data.items : [];
+        list.next = typeof data.next_cursor === 'string' && data.next_cursor ? data.next_cursor : null;
+        list.current = cursor || null;
+        list.loading = false;
+        st.error = null;
+        redraw();
+      }, function (err) {
+        list.loading = false;
+        st.error = err;
+        redraw();
+      });
+    }
+
+    function pager(st, path, redraw) {
+      const list = st.list;
+      const page = list.cursors.length + 1;
+      const prev = button(t('list.prev'), 'secondary', function () {
+        loadPage(st, path, list.cursors.pop(), redraw);
+      });
+      prev.disabled = list.cursors.length === 0 || list.loading;
+      const first = button(t('list.first'), 'secondary', function () {
+        list.cursors = [];
+        loadPage(st, path, null, redraw);
+      });
+      first.disabled = list.cursors.length === 0 || list.loading;
+      const next = button(t('list.next'), 'secondary', function () {
+        list.cursors.push(list.current);
+        loadPage(st, path, list.next, redraw);
+      });
+      next.disabled = !list.next || list.loading;
+      return h('div', { class: 'pager' }, first, prev, h('span', null, t('list.page', { page: page })), next);
+    }
+
+    /** Shows a list's error, loading state or emptiness; false when there is nothing to draw. */
+    function listStatus(el, st, emptyKey) {
+      if (st.error) {
+        const box = errorBox();
+        el.appendChild(box);
+        fail(st.error, box);
+        st.error = null;
+        return false;
+      }
+      if (st.list.loading) {
+        el.appendChild(h('p', { class: 'muted', 'aria-busy': 'true' }, t('common.loading')));
+        return false;
+      }
+      if (st.list.items === null) return false;
+      if (st.list.items.length === 0) {
+        el.appendChild(h('p', { class: 'muted' }, t(emptyKey)));
+        return false;
+      }
+      return true;
+    }
+
+    function clientCell(r) {
+      const ip = r.client_ip || r.peer_ip || '-';
+      let who = '';
+      if (r.user_id) who = ' user:' + r.user_id;
+      else if (r.key_id) who = ' key:' + r.key_id;
+      return text(ip + who, 80);
+    }
+
+    function confirmPanel(opts) {
+      const box = errorBox();
+      const ok = h('button', { type: 'button', class: opts.danger ? 'danger' : 'primary' }, opts.confirm);
+      const back = h('button', { type: 'button', class: 'secondary' }, t('common.back'));
+      const panel = h('section', { class: 'confirm', role: 'group', 'aria-label': opts.title },
+        h('h3', null, opts.title),
+        opts.warn ? h('p', { class: 'warn' }, opts.warn) : null,
+        kvTable(opts.rows),
+        h('div', { class: 'actions' }, ok, back),
+        box);
+      on(ok, 'click', function () {
+        ok.disabled = true;
+        back.disabled = true;
+        Promise.resolve(opts.run(box)).then(function () {
+          ok.disabled = false;
+          back.disabled = false;
+        });
+      });
+      on(back, 'click', opts.back);
+      return { panel: panel, focus: function () { back.focus(); } };
+    }
+
+    // ---------------------------------------------------------- views
+
+    const VIEWS = {};
+
+    function resetViews() {
+      for (const id of Object.keys(VIEWS)) VIEWS[id].reset();
+    }
+
+    // ----- overview
+
+    VIEWS.overview = (function () {
+      let st;
+      function reset() {
+        if (st && st.timer !== null) env.clearInterval(st.timer);
+        st = { status: null, stats: null, statusErr: null, statsErr: null, updated: null, auto: true,
+          timer: null, statsRange: '24h', statsGroup: 'category', el: null, loading: false };
+      }
+      reset();
+
+      function load() {
+        if (!S.caps) return Promise.resolve();
+        const jobs = [];
+        st.loading = true;
+        if (S.caps.can.status) {
+          jobs.push(api.get('/admin/status').then(function (r) { st.status = r.data; st.statusErr = null; },
+            function (e) { st.statusErr = e; }));
+        }
+        if (S.caps.can.stats) jobs.push(loadStats());
+        return Promise.all(jobs).then(function () {
+          st.loading = false;
+          st.updated = now();
+          redraw();
+        });
+      }
+
+      function loadStats() {
+        const range = Core.rangeQuery(st.statsRange, null, now());
+        const q = { group_by: st.statsGroup, from: range.from };
+        return api.get('/admin/stats', q).then(function (r) { st.stats = r.data; st.statsErr = null; },
+          function (e) { st.statsErr = e; });
+      }
+
+      function tick() {
+        if (doc.hidden || S.view !== 'overview') return;
+        load();
+      }
+
+      function startTimer() {
+        if (st.timer === null && st.auto) st.timer = env.setInterval(tick, REFRESH_MS);
+      }
+
+      function stopTimer() {
+        if (st.timer !== null) {
+          env.clearInterval(st.timer);
+          st.timer = null;
+        }
+      }
+
+      function render(main) {
+        const refresh = button(t('common.refresh'), 'primary', function () { load(); });
+        const auto = h('input', { type: 'checkbox', checked: st.auto });
+        on(auto, 'change', function () {
+          st.auto = auto.checked;
+          if (st.auto) startTimer();
+          else stopTimer();
+        });
+        const updated = h('span', { class: 'muted' });
+        st.el = { status: h('section', { class: 'panel' }), stats: h('section', { class: 'panel' }), updated: updated };
+        main.appendChild(h('div', { class: 'toolbar' }, refresh,
+          h('label', { class: 'check' }, auto, ' ', t('ov.auto')), updated));
+        main.appendChild(st.el.status);
+        main.appendChild(st.el.stats);
+        redraw();
+      }
+
+      function redraw() {
+        if (!st.el || S.view !== 'overview') return;
+        clear(st.el.updated);
+        st.el.updated.appendChild(doc.createTextNode(st.loading && !st.updated ? t('common.loading')
+          : st.updated ? t('ov.updated', { time: Core.formatLocal(Core.toIso(st.updated)) }) : ''));
+        drawStatus(st.el.status);
+        drawStats(st.el.stats);
+      }
+
+      function drawStatus(el) {
+        clear(el);
+        if (!S.caps.can.status) {
+          el.hidden = true;
+          return;
+        }
+        el.hidden = false;
+        el.appendChild(h('h2', null, t('ov.status')));
+        if (st.statusErr) {
+          const box = errorBox();
+          el.appendChild(box);
+          fail(st.statusErr, box);
+          return;
+        }
+        const s = st.status;
+        if (!s) {
+          el.appendChild(h('p', { class: 'muted' }, t('common.loading')));
+          return;
+        }
+        el.appendChild(h('p', { class: 'overall' }, s.ok === true
+          ? [badge('ok', t('ov.ok')), ' ', t('ov.ok_text')]
+          : [badge('bad', t('ov.not_ok')), ' ', t('ov.not_ok_text')]));
+        const comps = Array.isArray(s.components) ? s.components : [];
+        el.appendChild(h('h3', null, t('ov.components')));
+        if (comps.length === 0) {
+          el.appendChild(h('p', { class: 'muted' }, t('ov.components_none')));
+        } else {
+          el.appendChild(table([t('col.component'), t('col.reason')], comps.map(function (c) {
+            return [text(c && c.component), text(c && c.reason, 400)];
+          })));
+        }
+        const hist = s.history && typeof s.history === 'object' ? s.history : null;
+        if (hist) {
+          el.appendChild(h('h3', null, t('ov.history')));
+          const integrity = String(hist.integrity || '');
+          el.appendChild(kvTable([
+            [t('ov.history_mode'), hist.mode === 'durable' ? badge('ok', 'durable')
+              : badge('bad', Core.display(hist.mode))],
+            [t('ov.integrity'), [integrity === 'ok' ? badge('ok', 'ok')
+              : badge(integrity === 'pending' ? 'warn' : 'bad', Core.display(integrity)),
+            hist.integrity_reason ? [' ', text(hist.integrity_reason, 300)] : null]],
+            [t('ov.disk_low'), hist.disk_low === true ? badge('bad', t('common.yes')) : t('common.no')]
+          ].concat(objectPairs(hist.stats))));
+          const degraded = Array.isArray(hist.degraded) ? hist.degraded : [];
+          if (degraded.length) {
+            el.appendChild(table([t('col.component'), t('col.reason'), t('col.since')], degraded.map(function (d) {
+              return [text(d.component), text(d.reason, 300), time(d.since)];
+            }), t('ov.degraded')));
+          }
+          const tasks = Array.isArray(hist.tasks) ? hist.tasks : [];
+          if (tasks.length) {
+            el.appendChild(table([t('col.task'), t('col.state'), t('col.restarts'), t('col.last_error')],
+              tasks.map(function (k) {
+                return [text(k.name), text(k.state), text(k.restarts), text(k.last_error, 200)];
+              }), t('ov.tasks')));
+          }
+        }
+        if (Array.isArray(s.siem)) {
+          el.appendChild(h('h3', null, t('ov.siem')));
+          if (s.siem.length === 0) {
+            el.appendChild(h('p', { class: 'muted' }, t('common.none')));
+          } else {
+            el.appendChild(table([t('col.name'), t('col.transport'), t('col.connected'), t('col.queued'),
+              t('col.sent'), t('col.dropped'), t('col.failed'), t('col.last_error')], s.siem.map(function (x) {
+              return [text(x.name), text(x.transport),
+                x.connected === true ? badge('ok', t('common.yes')) : badge('bad', t('common.no')),
+                text(x.queued), text(x.sent), text(x.dropped), text(x.failed), text(x.last_error, 200)];
+            })));
+          }
+        }
+        if (s.cluster && typeof s.cluster === 'object') {
+          el.appendChild(h('h3', null, t('ov.cluster')));
+          el.appendChild(kvTable(objectPairs(s.cluster)));
+        }
+        if (s.inspect_cache && typeof s.inspect_cache === 'object') {
+          el.appendChild(h('h3', null, t('ov.inspect_cache')));
+          el.appendChild(kvTable(objectPairs(s.inspect_cache)));
+        }
+        if (s.access_records && typeof s.access_records === 'object') {
+          el.appendChild(h('h3', null, t('ov.access_records')));
+          el.appendChild(kvTable([[t('ov.suppressed'), text(s.access_records.suppressed_refused_total)]]));
+        }
+        if (s.notify && typeof s.notify === 'object') {
+          el.appendChild(h('h3', null, t('ov.notify')));
+          el.appendChild(kvTable(objectPairs(s.notify.stats)));
+          const off = Array.isArray(s.notify.disabled_targets) ? s.notify.disabled_targets : [];
+          if (off.length) {
+            el.appendChild(table([t('col.target'), t('col.reason')], off.map(function (d) {
+              return [text(d.target_id), text(d.reason, 300)];
+            }), t('ov.disabled_targets')));
+          }
+        }
+      }
+
+      function drawStats(el) {
+        clear(el);
+        if (!S.caps.can.stats) {
+          el.hidden = true;
+          return;
+        }
+        el.hidden = false;
+        el.appendChild(h('h2', null, t('ov.stats')));
+        const range = select(['24h', '7d', '30d', 'all'].map(function (r) { return [r, t(RANGE_LABELS[r])]; }),
+          st.statsRange, t('form.range'), function (v) { st.statsRange = v; loadStats().then(redraw); });
+        const group = select([['category', t('ov.by_category')], ['key_id', t('ov.by_key')], ['day', t('ov.by_day')]],
+          st.statsGroup, t('ov.group'), function (v) { st.statsGroup = v; loadStats().then(redraw); });
+        el.appendChild(h('div', { class: 'filters' }, field(t('form.range'), range), field(t('ov.group'), group)));
+        if (st.statsErr) {
+          const box = errorBox();
+          el.appendChild(box);
+          fail(st.statsErr, box);
+          return;
+        }
+        const items = st.stats && Array.isArray(st.stats.items) ? st.stats.items : null;
+        if (!items) {
+          el.appendChild(h('p', { class: 'muted' }, t('common.loading')));
+          return;
+        }
+        if (items.length === 0) {
+          el.appendChild(h('p', { class: 'muted' }, t('ov.stats_none')));
+          return;
+        }
+        let total = 0;
+        for (const i of items) total += Number(i.count) || 0;
+        el.appendChild(table([t('col.key'), t('col.count')], items.map(function (i) {
+          return [text(i.key === null || i.key === undefined ? t('ov.none_key') : i.key), text(i.count)];
+        }).concat([[h('strong', null, t('ov.total')), h('strong', null, String(total))]])));
+      }
+
+      return {
+        reset: reset,
+        render: render,
+        enter: function () { load(); startTimer(); },
+        leave: function () { stopTimer(); st.el = null; }
+      };
+    })();
+
+    // ----- security events
+
+    VIEWS.events = (function () {
+      let st;
+      function defaults() {
+        return { range: '24h', from: '', to: '', type: '', severity: '', ip: '', key_id: '', user_id: '',
+          rule_id: '', limit: '50' };
+      }
+      function reset() {
+        st = { f: defaults(), list: newList(), error: null, el: null, detail: null };
+      }
+      reset();
+
+      function search(box) {
+        const r = Core.rangeQuery(st.f.range, { from: st.f.from, to: st.f.to }, now());
+        if (r.error) {
+          setMessage(box, t(r.error));
+          return;
+        }
+        setMessage(box, null);
+        st.list = newList();
+        st.list.query = { from: r.from, to: r.to, type: st.f.type, severity: st.f.severity, ip: st.f.ip,
+          key_id: st.f.key_id, user_id: st.f.user_id, rule_id: st.f.rule_id, limit: st.f.limit };
+        st.detail = null;
+        drawDetail();
+        loadPage(st, '/admin/events', null, drawList);
+      }
+
+      function render(main) {
+        const box = errorBox();
+        const form = h('form', { class: 'filters', 'aria-label': t('form.filters') },
+          rangeControls(st.f),
+          selectFilter(st.f, 'type', t('col.type'), EVENT_TYPES),
+          selectFilter(st.f, 'severity', t('col.severity'), SEVERITIES, SEVERITY_LABELS),
+          textFilter(st.f, 'ip', t('col.client_ip'), { placeholder: '10.0.0.7' }),
+          textFilter(st.f, 'key_id', t('col.key_id')),
+          textFilter(st.f, 'user_id', t('col.user_id')),
+          textFilter(st.f, 'rule_id', t('col.rule'), { placeholder: 'en.ignore_previous' }),
+          limitFilter(st.f),
+          h('div', { class: 'actions' }, h('button', { type: 'submit', class: 'primary' }, t('common.search')),
+            button(t('common.reset'), 'secondary', function () { st.f = defaults(); drawView(); })),
+          box);
+        on(form, 'submit', function (ev) { ev.preventDefault(); search(box); });
+        st.el = { list: h('section', { class: 'panel', 'aria-label': t('ev.results') }), detail: h('section', { class: 'panel detail', hidden: true }) };
+        main.appendChild(form);
+        main.appendChild(st.el.list);
+        main.appendChild(st.el.detail);
+        drawList();
+        drawDetail();
+      }
+
+      function drawList() {
+        if (!st.el || S.view !== 'events') return;
+        const el = st.el.list;
+        clear(el);
+        if (!listStatus(el, st, 'ev.none')) return;
+        const canDetail = S.caps.can.eventDetail;
+        el.appendChild(table([t('col.time'), t('col.type'), t('col.severity'), t('col.action'), t('col.rule'),
+          t('col.client'), t('col.request'), t('col.reason'), canDetail ? t('col.detail') : null].filter(Boolean),
+        st.list.items.map(function (e) {
+          const reason = e.reason_text || e.summary || '';
+          const row = [time(e.ts), text(e.type), sevBadge(e.severity), text(e.action), text(e.rule_id, 60),
+            clientCell(e), text(e.request_id), h('span', { title: Core.clean(reason) }, text(reason, 160))];
+          if (canDetail) {
+            row.push(button(t('ev.show'), 'link', function () { openDetail(e.event_id || e.id); }));
+          }
+          return row;
+        })));
+        el.appendChild(pager(st, '/admin/events', drawList));
+      }
+
+      function sevBadge(sev) {
+        const k = Object.prototype.hasOwnProperty.call(SEVERITY_BADGE, sev) ? SEVERITY_BADGE[sev] : 'muted';
+        const label = SEVERITIES.indexOf(sev) >= 0 ? t(SEVERITY_LABELS[sev]) : Core.display(sev);
+        return badge(k, label);
+      }
+
+      function openDetail(id) {
+        if (typeof id !== 'string' || id === '') return;
+        st.detail = { id: id, data: null, error: null, raw: null, rawStep: null };
+        drawDetail();
+        let path;
+        try {
+          path = '/admin/events/' + Core.pathSegment(id);
+        } catch (e) {
+          st.detail.error = new Core.ApiError(404, null, null);
+          drawDetail();
+          return;
+        }
+        api.get(path).then(function (r) {
+          if (!st.detail || st.detail.id !== id) return;
+          st.detail.data = r.data || {};
+          drawDetail();
+        }, function (err) {
+          if (!st.detail || st.detail.id !== id) return;
+          st.detail.error = err;
+          drawDetail();
+        });
+        if (st.el) st.el.detail.focus();
+      }
+
+      function drawDetail() {
+        if (!st.el || S.view !== 'events') return;
+        const el = st.el.detail;
+        clear(el);
+        const d = st.detail;
+        if (!d) {
+          el.hidden = true;
+          return;
+        }
+        el.hidden = false;
+        el.setAttribute('tabindex', '-1');
+        el.appendChild(h('div', { class: 'toolbar' }, h('h2', null, t('ev.detail'), ' ', h('code', null, text(d.id))),
+          button(t('common.close'), 'secondary', function () { st.detail = null; drawDetail(); })));
+        if (d.error) {
+          const box = errorBox();
+          el.appendChild(box);
+          fail(d.error, box);
+          return;
+        }
+        if (!d.data) {
+          el.appendChild(h('p', { class: 'muted' }, t('common.loading')));
+          return;
+        }
+        const e = d.data;
+        const fields = [
+          ['col.time', time(e.ts)], ['col.type', text(e.type)], ['col.severity', sevBadge(e.severity)],
+          ['col.action', text(e.action)], ['col.stage', text(e.stage)], ['col.rule', text(e.rule_id)],
+          ['col.category', text(e.category)], ['col.score', text(e.score)],
+          ['col.client_ip', text(e.client_ip)], ['col.peer_ip', text(e.peer_ip)],
+          ['col.key_id', text(e.key_id)], ['col.user_id', text(e.user_id)],
+          ['col.model', text(e.model)], ['col.method', text(e.method)], ['col.path', text(e.path)],
+          ['col.request', text(e.request_id)], ['col.user_agent', text(e.user_agent, 300)],
+          ['col.reason', text(e.reason_text, 1000)], ['col.summary', text(e.summary, 1000)],
+          ['col.block_target', text(e.block_target)], ['col.level', text(e.block_level)],
+          ['col.until', time(e.block_until)], ['col.strikes', text(e.strike_count)],
+          ['col.shadow', e.shadow === true ? t('common.yes') : t('common.no')],
+          ['col.body_size', text(e.body_size)], ['col.prompt_tokens', text(e.prompt_tokens)]
+        ];
+        el.appendChild(kvTable(fields.map(function (f) { return [t(f[0]), f[1]]; })));
+        const findings = Array.isArray(e.findings) ? e.findings : [];
+        el.appendChild(h('h3', null, t('ev.findings')));
+        if (findings.length === 0) {
+          el.appendChild(h('p', { class: 'muted' }, t('common.none')));
+        } else {
+          el.appendChild(h('p', { class: 'note' }, t('ev.evidence_note')));
+          el.appendChild(table(['#', t('col.detector'), t('col.rule'), t('col.category'), t('col.method'),
+            t('col.score'), t('col.stage'), t('col.evidence')], findings.map(function (f) {
+            return [text(f.idx), text(f.detector), text(f.rule_id), text(f.category), text(f.method),
+              text(f.score), text(f.stage), h('span', { class: 'evidence' }, text(f.evidence, 500))];
+          })));
+        }
+        const deliveries = Array.isArray(e.deliveries) ? e.deliveries : [];
+        el.appendChild(h('h3', null, t('ev.deliveries')));
+        if (deliveries.length === 0) {
+          el.appendChild(h('p', { class: 'muted' }, t('common.none')));
+        } else {
+          el.appendChild(table([t('col.target'), t('col.status'), t('col.attempts'), t('col.http'),
+            t('col.last_error'), t('col.delivered_at'), t('col.created_at')], deliveries.map(function (x) {
+            return [text(x.target_url || x.target_id, 120), text(x.status), text(x.attempts),
+              text(x.last_http_status), text(x.last_error, 200), time(x.delivered_at), time(x.created_at)];
+          })));
+        }
+        if (S.caps.can.eventRaw) drawRaw(el, d);
+      }
+
+      function drawRaw(el, d) {
+        el.appendChild(h('h3', null, t('ev.raw')));
+        if (d.raw && d.raw.data) {
+          const r = d.raw.data;
+          el.appendChild(h('p', { class: 'warn' }, t('ev.raw_shown', { bytes: Core.display(r.bytes) })));
+          el.appendChild(h('pre', { class: 'raw' }, doc.createTextNode(Core.clean(String(r.body || ''), true))));
+          el.appendChild(button(t('ev.raw_hide'), 'secondary', function () { d.raw = null; drawDetail(); }));
+          return;
+        }
+        if (d.rawStep === 'confirm') {
+          const c = confirmPanel({
+            title: t('ev.raw_confirm_title'),
+            warn: t('ev.raw_warning'),
+            rows: [[t('ev.detail'), text(d.id)]],
+            confirm: t('ev.raw_show'),
+            danger: true,
+            back: function () { d.rawStep = null; drawDetail(); },
+            run: function (box) {
+              return api.get('/admin/events/' + Core.pathSegment(d.id) + '/raw').then(function (r) {
+                d.raw = { data: r.data || {} };
+                d.rawStep = null;
+                drawDetail();
+              }, function (err) { fail(err, box); });
+            }
+          });
+          el.appendChild(c.panel);
+          c.focus();
+          return;
+        }
+        el.appendChild(h('p', { class: 'note' }, t('ev.raw_note')));
+        el.appendChild(button(t('ev.raw_button'), 'secondary', function () { d.rawStep = 'confirm'; drawDetail(); }));
+      }
+
+      return {
+        reset: reset,
+        render: render,
+        enter: function () {
+          if (st.list.query === null) search(errorBox());
+        },
+        leave: function () { st.el = null; }
+      };
+    })();
+
+    // ----- access records
+
+    VIEWS.requests = (function () {
+      let st;
+      function defaults() {
+        return { range: '24h', from: '', to: '', ip: '', key_id: '', user_id: '', model: '', verdict: '',
+          status: '', limit: '50' };
+      }
+      function reset() {
+        st = { f: defaults(), list: newList(), error: null, el: null };
+      }
+      reset();
+
+      function search(box) {
+        const r = Core.rangeQuery(st.f.range, { from: st.f.from, to: st.f.to }, now());
+        if (r.error) {
+          setMessage(box, t(r.error));
+          return;
+        }
+        const status = st.f.status.trim();
+        if (status !== '' && !/^[1-5]\d\d$/.test(status)) {
+          setMessage(box, t('form.status_invalid'));
+          return;
+        }
+        setMessage(box, null);
+        st.list = newList();
+        st.list.query = { from: r.from, to: r.to, ip: st.f.ip, key_id: st.f.key_id, user_id: st.f.user_id,
+          model: st.f.model, verdict: st.f.verdict, status: status, limit: st.f.limit };
+        loadPage(st, '/admin/requests', null, drawList);
+      }
+
+      function render(main) {
+        const box = errorBox();
+        const form = h('form', { class: 'filters', 'aria-label': t('form.filters') },
+          rangeControls(st.f),
+          textFilter(st.f, 'ip', t('col.client_ip'), { placeholder: '10.0.0.7' }),
+          textFilter(st.f, 'key_id', t('col.key_id')),
+          textFilter(st.f, 'user_id', t('col.user_id')),
+          textFilter(st.f, 'model', t('col.model')),
+          selectFilter(st.f, 'verdict', t('col.verdict'), VERDICTS, VERDICT_LABELS),
+          textFilter(st.f, 'status', t('col.status'), { inputmode: 'numeric', maxlength: '3', size: '4', placeholder: '403' }),
+          limitFilter(st.f),
+          h('div', { class: 'actions' }, h('button', { type: 'submit', class: 'primary' }, t('common.search')),
+            button(t('common.reset'), 'secondary', function () { st.f = defaults(); drawView(); })),
+          box);
+        on(form, 'submit', function (ev) { ev.preventDefault(); search(box); });
+        main.appendChild(h('p', { class: 'note' }, t('rq.note')));
+        st.el = { list: h('section', { class: 'panel', 'aria-label': t('rq.results') }) };
+        main.appendChild(form);
+        main.appendChild(st.el.list);
+        drawList();
+      }
+
+      function drawList() {
+        if (!st.el || S.view !== 'requests') return;
+        const el = st.el.list;
+        clear(el);
+        if (!listStatus(el, st, 'rq.none')) return;
+        el.appendChild(table([t('col.time'), t('col.verdict'), t('col.status'), t('col.client'), t('col.model'),
+          t('col.path'), t('col.tokens'), t('col.latency'), t('col.request')], st.list.items.map(function (r) {
+          const v = String(r.verdict || '');
+          const label = VERDICTS.indexOf(v) >= 0 ? t(VERDICT_LABELS[v]) : Core.display(v);
+          const tokens = r.prompt_tokens === null && r.completion_tokens === null ? '-'
+            : Core.display(r.prompt_tokens) + '/' + Core.display(r.completion_tokens);
+          return [time(r.ts), badge(VERDICT_BADGE[v] || 'muted', label), text(r.status), clientCell(r),
+            text(r.model, 60), text(r.path, 60), text(tokens), text(r.latency_ms), text(r.request_id)];
+        })));
+        el.appendChild(pager(st, '/admin/requests', drawList));
+      }
+
+      return {
+        reset: reset,
+        render: render,
+        enter: function () {
+          if (st.list.query === null) search(errorBox());
+        },
+        leave: function () { st.el = null; }
+      };
+    })();
+
+    // ----- blocks
+
+    VIEWS.blocks = (function () {
+      let st;
+      function reset() {
+        st = {
+          active: null, activeErr: null,
+          histTarget: '', list: newList(), error: null,
+          block: { target: '', duration: '1h', custom: '', until: '', reason: '', step: 'form' },
+          release: null,
+          el: null
+        };
+      }
+      reset();
+
+      function loadActive() {
+        if (!S.caps.can.blocksActive) return Promise.resolve();
+        return api.get('/admin/blocks').then(function (r) {
+          st.active = r.data && Array.isArray(r.data.items) ? r.data.items : [];
+          st.activeErr = null;
+          drawActive();
+        }, function (err) {
+          st.activeErr = err;
+          drawActive();
+        });
+      }
+
+      function loadHistory() {
+        if (!S.caps.can.blocksHistory) return Promise.resolve();
+        st.list = newList();
+        st.list.query = { target: st.histTarget, limit: '50' };
+        return loadPage(st, '/admin/blocks/history', null, drawHistory);
+      }
+
+      function render(main) {
+        st.el = {
+          release: h('section', { class: 'panel', hidden: true }),
+          active: h('section', { class: 'panel' }),
+          create: h('section', { class: 'panel' }),
+          history: h('section', { class: 'panel' })
+        };
+        main.appendChild(st.el.release);
+        main.appendChild(st.el.active);
+        main.appendChild(st.el.create);
+        main.appendChild(st.el.history);
+        drawRelease();
+        drawActive();
+        drawCreate();
+        drawHistory();
+      }
+
+      function drawActive() {
+        if (!st.el || S.view !== 'blocks') return;
+        const el = st.el.active;
+        clear(el);
+        if (!S.caps.can.blocksActive) {
+          el.hidden = true;
+          return;
+        }
+        el.appendChild(h('div', { class: 'toolbar' }, h('h2', null, t('bl.active')),
+          button(t('common.refresh'), 'secondary', function () { loadActive(); })));
+        if (st.activeErr) {
+          const box = errorBox();
+          el.appendChild(box);
+          fail(st.activeErr, box);
+          return;
+        }
+        if (st.active === null) {
+          el.appendChild(h('p', { class: 'muted' }, t('common.loading')));
+          return;
+        }
+        if (st.active.length === 0) {
+          el.appendChild(h('p', { class: 'muted' }, t('bl.none')));
+          return;
+        }
+        const canRelease = S.caps.can.blockRelease;
+        el.appendChild(table([t('col.target'), t('col.scope'), t('col.level'), t('col.until'), t('col.strikes'),
+          t('col.suppressed_hits'), canRelease ? t('col.actions') : null].filter(Boolean), st.active.map(function (b) {
+          const scope = Object.prototype.hasOwnProperty.call(SCOPE_LABELS, b.scope)
+            ? t(SCOPE_LABELS[b.scope], { ip: Core.display(b.ip) }) : Core.display(b.scope);
+          const row = [h('code', null, text(b.target)), text(scope), text(b.level),
+            b.until ? h('span', null, time(b.until), ' (', relative(b.until), ')') : badge('warn', t('bl.indefinite')),
+            text(b.strike_count), text(b.suppressed_hits)];
+          if (canRelease) {
+            row.push(button(t('bl.release'), 'secondary', function () {
+              st.release = { target: String(b.target || ''), note: '', forgive: false, step: 'form' };
+              drawRelease();
+            }));
+          }
+          return row;
+        })));
+      }
+
+      function drawRelease() {
+        if (!st.el || S.view !== 'blocks') return;
+        const el = st.el.release;
+        clear(el);
+        const r = st.release;
+        if (!r) {
+          el.hidden = true;
+          return;
+        }
+        el.hidden = false;
+        if (r.step === 'confirm') {
+          const c = confirmPanel({
+            title: t('bl.release_confirm_title'),
+            rows: [[t('col.target'), h('code', null, text(r.target))], [t('bl.note'), text(r.note)],
+              [t('bl.forgive'), r.forgive ? t('common.yes') : t('common.no')]],
+            confirm: t('bl.release_run'),
+            back: function () { r.step = 'form'; drawRelease(); },
+            run: function (box) {
+              let path;
+              try {
+                path = '/admin/blocks/' + Core.pathSegment(r.target) + (r.forgive ? '/forgive' : '/release');
+              } catch (e) {
+                setMessage(box, t('form.target_invalid'));
+                return null;
+              }
+              return api.post(path, { note: r.note }).then(function () {
+                announce(t('bl.released', { target: Core.display(r.target) }));
+                st.release = null;
+                drawRelease();
+                loadActive();
+                loadHistory();
+              }, function (err) { fail(err, box); });
+            }
+          });
+          el.appendChild(c.panel);
+          c.focus();
+          return;
+        }
+        const box = errorBox();
+        const note = h('textarea', { rows: '2', maxlength: String(Core.MAX_NOTE), required: true });
+        note.value = r.note;
+        on(note, 'input', function () { r.note = note.value; });
+        const forgive = h('input', { type: 'checkbox', checked: r.forgive });
+        forgive.disabled = !S.caps.can.blockForgive;
+        on(forgive, 'change', function () { r.forgive = forgive.checked; });
+        const form = h('form', { class: 'stack', 'aria-label': t('bl.release_title') },
+          h('h2', null, t('bl.release_title'), ' ', h('code', null, text(r.target))),
+          field(t('bl.note'), note, t('bl.note_hint')),
+          h('label', { class: 'check' }, forgive, ' ', t('bl.forgive_label')),
+          h('div', { class: 'actions' }, h('button', { type: 'submit', class: 'primary' }, t('common.continue')),
+            button(t('common.cancel'), 'secondary', function () { st.release = null; drawRelease(); })),
+          box);
+        on(form, 'submit', function (ev) {
+          ev.preventDefault();
+          const n = Core.checkNote(note.value);
+          if (!n.ok) {
+            setMessage(box, t(n.key, { max: Core.MAX_NOTE }));
+            note.focus();
+            return;
+          }
+          r.note = n.value;
+          r.step = 'confirm';
+          drawRelease();
+        });
+        el.appendChild(form);
+        note.focus();
+      }
+
+      function blockSummary(b) {
+        if (b.duration === 'indefinite') return t('bl.summary_indefinite');
+        if (b.duration === 'until') return t('bl.summary_until', { time: Core.formatLocal(b.untilIso) });
+        return t('bl.summary_for', { rel: Core.humanSecs(b.secs) });
+      }
+
+      function drawCreate() {
+        if (!st.el || S.view !== 'blocks') return;
+        const el = st.el.create;
+        clear(el);
+        if (!S.caps.can.blockCreate) {
+          el.hidden = true;
+          return;
+        }
+        const b = st.block;
+        el.appendChild(h('h2', null, t('bl.create')));
+        if (b.step === 'confirm') {
+          const c = confirmPanel({
+            title: t('bl.create_confirm_title'),
+            warn: b.duration === 'indefinite' ? t('bl.indefinite_warning') : null,
+            rows: [[t('col.target'), h('code', null, text(b.normalized))], [t('bl.duration'), blockSummary(b)],
+              [t('bl.reason'), text(b.reason)]],
+            confirm: t('bl.create_run'),
+            danger: true,
+            back: function () { b.step = 'form'; drawCreate(); },
+            run: function (box) {
+              const body = { target: b.normalized, reason: b.reason };
+              if (b.duration === 'until') body.until = b.untilIso;
+              else if (b.duration !== 'indefinite') body.duration_secs = b.secs;
+              return api.post('/admin/blocks', body).then(function (res) {
+                const data = res.data || {};
+                announce(t('bl.created', { target: Core.display(data.target || b.normalized) }));
+                st.block = { target: '', duration: '1h', custom: '', until: '', reason: '', step: 'form' };
+                drawCreate();
+                loadActive();
+                loadHistory();
+              }, function (err) { fail(err, box); });
+            }
+          });
+          el.appendChild(c.panel);
+          c.focus();
+          return;
+        }
+        const box = errorBox();
+        const target = input('text', b.target, { placeholder: 'ip:10.0.0.7 / key:<id> / user:<id>', required: true },
+          function (v) { b.target = v; });
+        const custom = input('text', b.custom, { placeholder: '90m, 12h, 3d', size: '8' }, function (v) { b.custom = v; });
+        const customField = field(t('dur.custom'), custom, t('bl.duration_hint'));
+        customField.hidden = b.duration !== 'custom';
+        const until = input('datetime-local', b.until, { step: '1' }, function (v) { b.until = v; });
+        const untilField = field(t('dur.until'), until);
+        untilField.hidden = b.duration !== 'until';
+        const duration = select(Object.keys(DURATIONS).map(function (d) { return [d, t(DURATIONS[d])]; }),
+          b.duration, t('bl.duration'), function (v) {
+            b.duration = v;
+            customField.hidden = v !== 'custom';
+            untilField.hidden = v !== 'until';
+          });
+        const reason = h('textarea', { rows: '2', maxlength: String(Core.MAX_NOTE), required: true });
+        reason.value = b.reason;
+        on(reason, 'input', function () { b.reason = reason.value; });
+        const form = h('form', { class: 'filters', 'aria-label': t('bl.create') },
+          field(t('col.target'), target, t('bl.target_hint')),
+          field(t('bl.duration'), duration), customField, untilField,
+          field(t('bl.reason'), reason, t('bl.note_hint')),
+          h('div', { class: 'actions' }, h('button', { type: 'submit', class: 'primary' }, t('common.continue'))),
+          box);
+        on(form, 'submit', function (ev) {
+          ev.preventDefault();
+          const normalized = Core.normalizeTarget(b.target);
+          if (!normalized) {
+            setMessage(box, t('form.target_invalid'));
+            target.focus();
+            return;
+          }
+          const n = Core.checkNote(b.reason);
+          if (!n.ok) {
+            setMessage(box, t(n.key, { max: Core.MAX_NOTE }));
+            reason.focus();
+            return;
+          }
+          let secs = null;
+          let untilIso = null;
+          if (b.duration === 'custom') {
+            secs = Core.parseDuration(b.custom);
+            if (secs === null) {
+              setMessage(box, t('form.duration_invalid'));
+              custom.focus();
+              return;
+            }
+          } else if (b.duration === 'until') {
+            untilIso = Core.localInputToIso(b.until);
+            if (!untilIso || Date.parse(untilIso) <= now()) {
+              setMessage(box, t('form.until_invalid'));
+              until.focus();
+              return;
+            }
+          } else if (b.duration !== 'indefinite') {
+            secs = Core.parseDuration(b.duration);
+          }
+          b.normalized = normalized;
+          b.reason = n.value;
+          b.secs = secs;
+          b.untilIso = untilIso;
+          b.step = 'confirm';
+          drawCreate();
+        });
+        el.appendChild(form);
+      }
+
+      function drawHistory() {
+        if (!st.el || S.view !== 'blocks') return;
+        const el = st.el.history;
+        clear(el);
+        if (!S.caps.can.blocksHistory) {
+          el.hidden = true;
+          return;
+        }
+        el.appendChild(h('h2', null, t('bl.history')));
+        const target = input('text', st.histTarget, { placeholder: 'ip:10.0.0.7' }, function (v) { st.histTarget = v; });
+        const form = h('form', { class: 'filters', 'aria-label': t('bl.history') },
+          field(t('col.target'), target, t('bl.history_hint')),
+          h('div', { class: 'actions' }, h('button', { type: 'submit', class: 'primary' }, t('common.search'))));
+        on(form, 'submit', function (ev) { ev.preventDefault(); loadHistory(); });
+        el.appendChild(form);
+        if (!listStatus(el, st, 'bl.history_none')) return;
+        el.appendChild(table([t('col.time'), t('col.action'), t('col.target'), t('col.level'), t('col.until'),
+          t('col.actor'), t('col.note'), t('col.request')], st.list.items.map(function (r) {
+          return [time(r.ts), text(r.action), h('code', null, text(r.target)), text(r.level), time(r.until),
+            text(r.actor), text(r.note, 200), text(r.request_id)];
+        })));
+        el.appendChild(pager(st, '/admin/blocks/history', drawHistory));
+      }
+
+      return {
+        reset: reset,
+        render: render,
+        enter: function () {
+          if (st.active === null) loadActive();
+          if (st.list.query === null) loadHistory();
+        },
+        leave: function () { st.el = null; }
+      };
+    })();
+
+    // ----- audit trail
+
+    VIEWS.audit = (function () {
+      let st;
+      function reset() {
+        st = { rows: null, error: null, limit: '100', deniedOnly: false, verify: null, verifyErr: null,
+          verifying: false, el: null };
+      }
+      reset();
+
+      function loadLog() {
+        if (!S.caps.can.accessLog) return Promise.resolve();
+        st.rows = null;
+        drawLog();
+        return api.get('/admin/audit/access-log', { limit: st.limit }).then(function (r) {
+          st.rows = r.data && Array.isArray(r.data.items) ? r.data.items : [];
+          st.error = null;
+          drawLog();
+        }, function (err) {
+          st.error = err;
+          st.rows = [];
+          drawLog();
+        });
+      }
+
+      function runVerify() {
+        st.verifying = true;
+        st.verify = null;
+        st.verifyErr = null;
+        drawVerify();
+        return api.get('/admin/audit/verify').then(function (r) {
+          st.verifying = false;
+          st.verify = r.data || {};
+          drawVerify();
+        }, function (err) {
+          st.verifying = false;
+          st.verifyErr = err;
+          drawVerify();
+        });
+      }
+
+      function render(main) {
+        st.el = { verify: h('section', { class: 'panel' }), log: h('section', { class: 'panel' }) };
+        main.appendChild(h('p', { class: 'note' }, t('au.note')));
+        main.appendChild(st.el.verify);
+        main.appendChild(st.el.log);
+        drawVerify();
+        drawLog();
+      }
+
+      function drawVerify() {
+        if (!st.el || S.view !== 'audit') return;
+        const el = st.el.verify;
+        clear(el);
+        if (!S.caps.can.verify) {
+          el.hidden = true;
+          return;
+        }
+        const run = button(t('au.verify_run'), 'primary', function () { runVerify(); });
+        run.disabled = st.verifying;
+        el.appendChild(h('div', { class: 'toolbar' }, h('h2', null, t('au.verify')), run));
+        el.appendChild(h('p', { class: 'note' }, t('au.verify_note')));
+        if (st.verifying) {
+          el.appendChild(h('p', { class: 'muted', 'aria-busy': 'true' }, t('au.verifying')));
+          return;
+        }
+        if (st.verifyErr) {
+          const box = errorBox();
+          el.appendChild(box);
+          fail(st.verifyErr, box);
+          return;
+        }
+        const v = st.verify;
+        if (!v) return;
+        el.appendChild(h('p', { class: 'overall', role: 'status' }, v.ok === true
+          ? [badge('ok', t('au.chain_ok')), ' ', t('au.chain_ok_text')]
+          : [badge('bad', t('au.chain_broken')), ' ', t('au.chain_broken_text')]));
+        const rows = [
+          [t('au.checked'), text(v.checked)],
+          [t('au.seq_range'), text(Core.display(v.first_seq) + ' - ' + Core.display(v.last_seq))]
+        ];
+        if (v.ok !== true) {
+          rows.push([t('au.broken_seq'), text(v.broken_seq)]);
+          rows.push([t('au.broken_event'), text(v.broken_event_id)]);
+          rows.push([t('col.reason'), text(v.reason, 500)]);
+        }
+        rows.push([t('au.incremental'), v.incremental === true ? t('common.yes') : t('common.no')]);
+        if (v.checkpoint_seq !== null && v.checkpoint_seq !== undefined) {
+          rows.push([t('au.checkpoint'), [text(v.checkpoint_seq), ' ', time(v.checkpoint_ts)]]);
+        }
+        el.appendChild(kvTable(rows));
+        const tables = Array.isArray(v.tables) ? v.tables : [];
+        if (tables.length) {
+          el.appendChild(table([t('au.chain'), t('col.result'), t('au.checked'), t('au.broken_seq'), t('col.reason')],
+            tables.map(function (x) {
+              return [text(x.chain), x.ok === true ? badge('ok', t('au.chain_ok')) : badge('bad', t('au.chain_broken')),
+                text(x.checked), text(x.broken_seq), text(x.reason, 300)];
+            })));
+        }
+      }
+
+      function drawLog() {
+        if (!st.el || S.view !== 'audit') return;
+        const el = st.el.log;
+        clear(el);
+        if (!S.caps.can.accessLog) {
+          el.hidden = true;
+          return;
+        }
+        el.appendChild(h('h2', null, t('au.log')));
+        const limit = select(['50', '100', '500'].map(function (l) { return [l, l]; }), st.limit, t('form.limit'),
+          function (v) { st.limit = v; });
+        const denied = h('input', { type: 'checkbox', checked: st.deniedOnly });
+        on(denied, 'change', function () { st.deniedOnly = denied.checked; drawLog(); });
+        const form = h('form', { class: 'filters', 'aria-label': t('au.log') },
+          field(t('form.limit'), limit),
+          h('label', { class: 'check' }, denied, ' ', t('au.denied_only')),
+          h('div', { class: 'actions' }, h('button', { type: 'submit', class: 'primary' }, t('common.refresh'))));
+        on(form, 'submit', function (ev) { ev.preventDefault(); loadLog(); });
+        el.appendChild(form);
+        if (st.error) {
+          const box = errorBox();
+          el.appendChild(box);
+          fail(st.error, box);
+          st.error = null;
+          return;
+        }
+        if (st.rows === null) {
+          el.appendChild(h('p', { class: 'muted' }, t('common.loading')));
+          return;
+        }
+        const rows = st.deniedOnly ? st.rows.filter(function (r) { return r.admin_id !== '-' && r.status === 403; })
+          : st.rows;
+        if (rows.length === 0) {
+          el.appendChild(h('p', { class: 'muted' }, t('au.none')));
+          return;
+        }
+        el.appendChild(table([t('col.time'), t('col.admin_id'), t('col.client_ip'), t('col.endpoint'), t('col.query'),
+          t('col.status')], rows.map(function (r) {
+          const status = r.status === null || r.status === undefined ? t('au.pending_status') : r.status;
+          return [time(r.ts), text(r.admin_id), text(r.client_ip), text(r.endpoint, 120), text(r.query, 200),
+            r.status === 403 ? badge('bad', '403') : text(status)];
+        })));
+      }
+
+      return {
+        reset: reset,
+        render: render,
+        enter: function () {
+          if (st.rows === null) loadLog();
+        },
+        leave: function () { st.el = null; }
+      };
+    })();
+
+    // ----- configuration reload
+
+    VIEWS.reload = (function () {
+      let st;
+      function reset() {
+        st = { step: 'idle', report: null, error: null, el: null };
+      }
+      reset();
+
+      function render(main) {
+        st.el = h('section', { class: 'panel' });
+        main.appendChild(st.el);
+        draw();
+      }
+
+      function list(title, items, kind) {
+        const arr = Array.isArray(items) ? items : [];
+        return [h('h3', null, title, ' (' + arr.length + ')'),
+          arr.length === 0 ? h('p', { class: 'muted' }, t('common.none'))
+            : h('ul', { class: kind ? 'list-' + kind : 'list' }, arr.map(function (x) { return h('li', null, text(x, 500)); }))];
+      }
+
+      function draw() {
+        if (!st.el || S.view !== 'reload') return;
+        const el = st.el;
+        clear(el);
+        el.appendChild(h('p', { class: 'note' }, t('rl.note')));
+        if (st.step === 'confirm') {
+          const c = confirmPanel({
+            title: t('rl.confirm_title'),
+            warn: t('rl.confirm_warn'),
+            rows: [[t('rl.trigger'), text(S.me ? 'admin:' + S.me.id : '')]],
+            confirm: t('rl.run'),
+            back: function () { st.step = 'idle'; draw(); },
+            run: function (box) {
+              return api.post('/admin/reload', {}).then(function (r) {
+                st.report = r.data || {};
+                st.step = 'idle';
+                draw();
+              }, function (err) {
+                if (err && err.status === 422 && err.body) {
+                  st.report = err.body;
+                  st.step = 'idle';
+                  draw();
+                  return;
+                }
+                fail(err, box);
+              });
+            }
+          });
+          el.appendChild(c.panel);
+          c.focus();
+          return;
+        }
+        el.appendChild(h('div', { class: 'actions' },
+          button(t('rl.start'), 'primary', function () { st.step = 'confirm'; draw(); })));
+        const r = st.report;
+        if (!r) return;
+        const applied = r.outcome === 'applied';
+        el.appendChild(h('h2', null, t('rl.result')));
+        el.appendChild(h('p', { class: 'overall', role: 'status' }, applied
+          ? [badge('ok', t('rl.applied')), ' ', t('rl.applied_text')]
+          : [badge('bad', t('rl.rejected')), ' ', t('rl.rejected_text')]));
+        el.appendChild(kvTable([
+          [t('rl.config'), text(r.config)], [t('rl.trigger'), text(r.trigger)],
+          [t('rl.duration'), text(Core.display(r.duration_ms) + ' ms')]
+        ]));
+        if (!applied && r.error) {
+          el.appendChild(h('h3', null, t('rl.error')));
+          el.appendChild(h('pre', { class: 'raw' }, doc.createTextNode(Core.clean(String(r.error), true))));
+        }
+        append(el, list(t('rl.applied_keys'), r.applied));
+        append(el, list(t('rl.restart_keys'), r.restart_required, 'warn'));
+        append(el, list(t('rl.warnings'), r.warnings, 'warn'));
+      }
+
+      return { reset: reset, render: render, enter: function () {}, leave: function () { st.el = null; } };
+    })();
+
+    // ---------------------------------------------------------- start
+
+    function boot() {
+      renderAll();
+      return Core.fetchConfig(env.fetch).then(function (res) {
+        const c = res.data || {};
+        S.lang = c.language === 'ko' ? 'ko' : 'en';
+        S.version = typeof c.version === 'string' ? c.version : '';
+        S.node = typeof c.node === 'string' && c.node ? c.node : null;
+      }, function (err) {
+        const d = Core.describeError(err);
+        S.signin = { key: d.key, params: d.params, needOtp: false };
+      }).then(function () {
+        if (!S.me) renderAll();
+      });
+    }
+
+    const ready = boot();
+    // For the tests: no access to the token or the code.
+    return {
+      ready: ready,
+      view: function () { return S.view; },
+      signedIn: function () { return S.me !== null; },
+      language: function () { return S.lang; }
+    };
+  }
+
+  return { start: start };
+});
