@@ -91,7 +91,9 @@ pub struct Stats {
     /// Events dropped after repeated database write failures (or while the
     /// database is backed off after failures).
     pub write_failures: AtomicU64,
-    /// Request-log rows dropped (queue full, write failure or low disk).
+    /// Request-log rows dropped (queue full, write failure or low disk, or
+    /// a record of a request id that is already stored: access records are
+    /// never changed once written).
     pub request_log_dropped: AtomicU64,
     /// Block changes queued for the writer.
     pub block_queue_depth: AtomicI64,
@@ -563,8 +565,14 @@ pub struct HistoryHandle {
 
 impl HistoryHandle {
     pub async fn shutdown(self) {
-        // Integrity / maintenance / retention tasks first (no checkpoint
-        // racing the drain).
+        // Access records already queued are written first, so the final
+        // checkpoint covers them too.
+        let (ltx, lrx) = oneshot::channel();
+        if self.log_tx.send(LogCmd::Flush(ltx)).await.is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(10), lrx).await;
+        }
+        // Integrity / maintenance / retention / request-log tasks next (no
+        // checkpoint racing the drain).
         let _ = self.aux_stop.send(true);
         // Write everything queued, verify what was written, then let the
         // writer sign the final checkpoint of exactly those heads.
@@ -603,10 +611,6 @@ impl HistoryHandle {
         }
         let _ = self.writer_stop.send(true);
         let _ = self.writer.await;
-        let (ltx, lrx) = oneshot::channel();
-        if self.log_tx.send(LogCmd::Flush(ltx)).await.is_ok() {
-            let _ = tokio::time::timeout(Duration::from_secs(10), lrx).await;
-        }
         for t in self.aux_tasks {
             let _ = t.await;
         }
@@ -1189,6 +1193,7 @@ async fn db_has_chained_rows(pool: &sqlx::AnyPool) -> Result<bool, HistoryError>
         "SELECT 1 AS x FROM meta WHERE key LIKE 'chain_anchor%' OR key = 'chain_checkpoint' LIMIT 1",
         "SELECT 1 AS x FROM block_history WHERE seq IS NOT NULL LIMIT 1",
         "SELECT 1 AS x FROM admin_access_log WHERE seq IS NOT NULL LIMIT 1",
+        "SELECT 1 AS x FROM request_log WHERE seq IS NOT NULL LIMIT 1",
     ] {
         if sqlx::query(sql).fetch_optional(pool).await?.is_some() {
             return Ok(true);

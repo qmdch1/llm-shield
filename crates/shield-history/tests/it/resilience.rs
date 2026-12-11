@@ -987,16 +987,16 @@ async fn v010_database_key_and_checkpoint_still_load() {
         sink.store().target_secret(&t[0]).unwrap().as_deref(),
         Some("old-secret")
     );
-    // Schema v3 (kernel_drop column) and v4 (client address of admin
-    // requests) were applied on top of v2; the v0.1.0 rows have no
-    // eligibility and no address stored (NULL = unknown), and still verify
-    // (checked above).
+    // Schema v3 (kernel_drop column), v4 (client address of admin
+    // requests) and v5 (access-record chain) were applied on top of v2; the
+    // v0.1.0 rows have no eligibility and no address stored (NULL =
+    // unknown), and still verify (checked above).
     let versions: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM schema_version ORDER BY version")
             .fetch_all(sink.store().pool())
             .await
             .unwrap();
-    assert_eq!(versions, vec![1, 2, 3, 4]);
+    assert_eq!(versions, vec![1, 2, 3, 4, 5]);
     let old_admin_rows = sink.store().admin_access_log(100).await.unwrap();
     assert!(!old_admin_rows.is_empty());
     assert!(

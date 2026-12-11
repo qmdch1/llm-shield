@@ -1,12 +1,24 @@
 //! Keyed tamper-evident chains (audit M14).
 //!
-//! Three chains are kept, all HMAC-SHA256 with the chain key
+//! Four chains are kept, all HMAC-SHA256 with the chain key
 //! ([`crate::crypto::ChainKey`], loaded from a 0600 key file):
 //!
 //! - `events` (with findings), see [`crate::record::chain_hash`];
 //! - `block_history` and `admin_access_log`, see
 //!   [`crate::record::aux_chain_hash`]. `block_history.event_id` is a
-//!   back-link filled in after the row is written and is not covered.
+//!   back-link filled in after the row is written and is not covered;
+//! - `request_log` (the access records: who, when, from where, what, with
+//!   which result), also [`crate::record::aux_chain_hash`] over every
+//!   stored column (see [`RequestLogContent`]). The request-log writer
+//!   task hashes a batch and commits it together with the rows; the
+//!   previous row's hash is not stored again (verification walks the rows
+//!   in `seq` order). Rows written before schema v5 stay unchained and are
+//!   reported as `legacy_unchained`; their number and newest timestamp at
+//!   the upgrade are sealed with the key (`request_log_legacy[_seal]`), so
+//!   an unchained row inserted later is reported, not counted as legacy.
+//!   Its retention cuts a prefix in chain order (rows are written when the
+//!   response is done, so `ts` is not chain order): a row older than the
+//!   cut is kept until every row before it in the chain is older too.
 //!
 //! Retention deletes a contiguous prefix of each chain and stores a signed
 //! anchor (`seq:hash:mac`), so a deleted prefix cannot be replaced by a
@@ -50,12 +62,22 @@ use crate::HistoryError;
 pub const BLOCK_HISTORY_CHAIN: &str = "block_history";
 /// Chain name of `admin_access_log`.
 pub const ADMIN_ACCESS_CHAIN: &str = "admin_access_log";
-/// Auxiliary chained tables.
+/// Auxiliary chained tables kept (and pruned) together with the events.
 pub const AUX_CHAINS: [&str; 2] = [BLOCK_HISTORY_CHAIN, ADMIN_ACCESS_CHAIN];
+/// Chain name of `request_log` (the access records).
+pub const REQUEST_LOG_CHAIN: &str = "request_log";
+/// Every chain reported in [`crate::VerifyReport::tables`], in report
+/// order. Their live heads are kept in memory by the store.
+pub const TABLE_CHAINS: [&str; 3] = [BLOCK_HISTORY_CHAIN, ADMIN_ACCESS_CHAIN, REQUEST_LOG_CHAIN];
 
 pub(crate) const META_CHECKPOINT: &str = "chain_checkpoint";
 pub(crate) const META_LEGACY_SEQ: &str = "legacy_chain_seq";
 pub(crate) const META_LEGACY_SEAL: &str = "legacy_chain_seal";
+/// `<rows>:<max ts>` of the unchained access records found by migration
+/// 0005 (absent when there were none).
+pub(crate) const META_REQUEST_LOG_LEGACY: &str = "request_log_legacy";
+/// HMAC of [`META_REQUEST_LOG_LEGACY`], written on the first start.
+pub(crate) const META_REQUEST_LOG_LEGACY_SEAL: &str = "request_log_legacy_seal";
 
 /// Meta key of a chain's retention anchor.
 pub(crate) fn anchor_key(chain: &str) -> String {
@@ -115,6 +137,34 @@ fn legacy_seal_ok(key: &ChainKey, seq: i64, hash: &str, seal: &str) -> bool {
             s.as_bytes(),
             hash.as_bytes(),
         ],
+        seal,
+    )
+}
+
+/// The unchained access records found by migration 0005.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RequestLogLegacy {
+    pub rows: i64,
+    /// Newest `ts` (unix ms) among them.
+    pub max_ts: i64,
+}
+
+pub(crate) fn parse_request_log_legacy(v: &str) -> Option<RequestLogLegacy> {
+    let (rows, max_ts) = v.split_once(':')?;
+    Some(RequestLogLegacy {
+        rows: rows.parse().ok()?,
+        max_ts: max_ts.parse().ok()?,
+    })
+}
+
+/// `HMAC(key, "legacy" | "request_log" | "<rows>:<max ts>")`.
+pub(crate) fn request_log_legacy_seal(key: &ChainKey, value: &str) -> String {
+    key.sign(&[b"legacy", REQUEST_LOG_CHAIN.as_bytes(), value.as_bytes()])
+}
+
+fn request_log_legacy_seal_ok(key: &ChainKey, value: &str, seal: &str) -> bool {
+    key.verify(
+        &[b"legacy", REQUEST_LOG_CHAIN.as_bytes(), value.as_bytes()],
         seal,
     )
 }
@@ -186,7 +236,9 @@ pub struct TableReport {
     pub broken_id: Option<String>,
     pub broken_seq: Option<i64>,
     pub reason: Option<String>,
-    /// Rows written before the chain existed (migration 0002); not covered.
+    /// Rows written before the chain existed (migration 0002 for
+    /// `block_history` / `admin_access_log`, 0005 for `request_log`); not
+    /// covered by the chain.
     pub legacy_unchained: i64,
     /// Incremental runs: seq of the checkpoint head the walk started after.
     pub verified_from_seq: Option<i64>,
@@ -247,15 +299,172 @@ pub(crate) fn admin_access_content(
     content
 }
 
+/// Hashed content of a `request_log` row: every stored column but the
+/// chain's own `hash`. Its canonical JSON is the one of [`Self::value`]
+/// (sorted keys, no whitespace), written directly without building a
+/// [`Value`] because the request-log writer hashes every access record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestLogContent<'a> {
+    pub request_id: &'a str,
+    /// When the request arrived (unix ms).
+    pub ts: i64,
+    pub key_id: Option<&'a str>,
+    pub user_id: Option<&'a str>,
+    pub client_ip: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub path: Option<&'a str>,
+    pub prompt_tokens: Option<i64>,
+    pub completion_tokens: Option<i64>,
+    pub latency_ms: Option<i64>,
+    pub status: Option<i64>,
+    pub verdict: &'a str,
+    pub seq: i64,
+}
+
+/// A JSON value of [`RequestLogContent`].
+enum Field<'a> {
+    Str(Option<&'a str>),
+    Int(Option<i64>),
+}
+
+impl<'a> RequestLogContent<'a> {
+    /// Fields in canonical (sorted) key order.
+    fn fields(&self) -> [(&'static str, Field<'a>); 13] {
+        [
+            ("client_ip", Field::Str(self.client_ip)),
+            ("completion_tokens", Field::Int(self.completion_tokens)),
+            ("key_id", Field::Str(self.key_id)),
+            ("latency_ms", Field::Int(self.latency_ms)),
+            ("model", Field::Str(self.model)),
+            ("path", Field::Str(self.path)),
+            ("prompt_tokens", Field::Int(self.prompt_tokens)),
+            ("request_id", Field::Str(Some(self.request_id))),
+            ("seq", Field::Int(Some(self.seq))),
+            ("status", Field::Int(self.status)),
+            ("ts", Field::Int(Some(self.ts))),
+            ("user_id", Field::Str(self.user_id)),
+            ("verdict", Field::Str(Some(self.verdict))),
+        ]
+    }
+
+    /// The content as a JSON object.
+    pub fn value(&self) -> Value {
+        let mut m = serde_json::Map::new();
+        for (k, f) in self.fields() {
+            let v = match f {
+                Field::Str(s) => json!(s),
+                Field::Int(i) => json!(i),
+            };
+            m.insert(k.to_string(), v);
+        }
+        Value::Object(m)
+    }
+
+    /// `canonical_json(&self.value())`, byte for byte.
+    pub fn canonical(&self) -> Vec<u8> {
+        use std::io::Write;
+        let mut out = Vec::with_capacity(320);
+        out.push(b'{');
+        for (i, (k, f)) in self.fields().into_iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            out.push(b'"');
+            out.extend_from_slice(k.as_bytes());
+            out.extend_from_slice(b"\":");
+            match f {
+                Field::Str(None) | Field::Int(None) => out.extend_from_slice(b"null"),
+                // Same escaping as `canonical_json` (serde_json strings).
+                Field::Str(Some(s)) => {
+                    let _ = serde_json::to_writer(&mut out, s);
+                }
+                Field::Int(Some(n)) => {
+                    let _ = write!(out, "{n}");
+                }
+            }
+        }
+        out.push(b'}');
+        out
+    }
+
+    /// Chain hash of the row after `prev_hash`; equal to
+    /// `aux_chain_hash(key, "request_log", prev_hash, &self.value())`.
+    pub fn chain_hash(&self, key: &ChainKey, prev_hash: &str) -> String {
+        key.sign(&[
+            REQUEST_LOG_CHAIN.as_bytes(),
+            prev_hash.as_bytes(),
+            &self.canonical(),
+        ])
+    }
+}
+
+/// Columns of `request_log` in the order the writer inserts them.
+pub(crate) const REQUEST_LOG_COLS: &str = "request_id, ts, key_id, user_id, client_ip, model, \
+    path, prompt_tokens, completion_tokens, latency_ms, status, verdict, seq, hash";
+
+/// Hashed content of a stored row.
+enum Content {
+    Json(Value),
+    /// Canonical JSON already written (`request_log`).
+    Canonical(Vec<u8>),
+}
+
 struct AuxRow {
     id: String,
     seq: i64,
-    prev_hash: String,
+    /// `None` for chains that do not store it (`request_log`).
+    prev_hash: Option<String>,
     hash: String,
-    content: Value,
+    content: Content,
+}
+
+impl AuxRow {
+    fn expected_hash(&self, key: &ChainKey, chain: &str, prev_hash: &str) -> String {
+        match &self.content {
+            Content::Json(v) => aux_chain_hash(key, chain, prev_hash, v),
+            Content::Canonical(c) => key.sign(&[chain.as_bytes(), prev_hash.as_bytes(), c]),
+        }
+    }
+}
+
+fn request_log_row(r: &AnyRow) -> Result<AuxRow, sqlx::Error> {
+    let id: String = r.try_get("request_id")?;
+    let seq: i64 = r.try_get("seq")?;
+    let key_id: Option<String> = r.try_get("key_id")?;
+    let user_id: Option<String> = r.try_get("user_id")?;
+    let client_ip: Option<String> = r.try_get("client_ip")?;
+    let model: Option<String> = r.try_get("model")?;
+    let path: Option<String> = r.try_get("path")?;
+    let verdict: String = r.try_get("verdict")?;
+    let canonical = RequestLogContent {
+        request_id: &id,
+        ts: r.try_get("ts")?,
+        key_id: key_id.as_deref(),
+        user_id: user_id.as_deref(),
+        client_ip: client_ip.as_deref(),
+        model: model.as_deref(),
+        path: path.as_deref(),
+        prompt_tokens: r.try_get("prompt_tokens")?,
+        completion_tokens: r.try_get("completion_tokens")?,
+        latency_ms: r.try_get("latency_ms")?,
+        status: r.try_get("status")?,
+        verdict: &verdict,
+        seq,
+    }
+    .canonical();
+    Ok(AuxRow {
+        seq,
+        prev_hash: None,
+        hash: r.try_get::<Option<String>, _>("hash")?.unwrap_or_default(),
+        content: Content::Canonical(canonical),
+        id,
+    })
 }
 
 fn aux_row(chain: &str, r: &AnyRow) -> Result<AuxRow, sqlx::Error> {
+    if chain == REQUEST_LOG_CHAIN {
+        return request_log_row(r);
+    }
     let seq: i64 = r.try_get("seq")?;
     let id: String = r.try_get("id")?;
     let content = if chain == BLOCK_HISTORY_CHAIN {
@@ -286,19 +495,31 @@ fn aux_row(chain: &str, r: &AnyRow) -> Result<AuxRow, sqlx::Error> {
     Ok(AuxRow {
         id,
         seq,
-        prev_hash: r
-            .try_get::<Option<String>, _>("prev_hash")?
-            .unwrap_or_default(),
+        prev_hash: Some(
+            r.try_get::<Option<String>, _>("prev_hash")?
+                .unwrap_or_default(),
+        ),
         hash: r.try_get::<Option<String>, _>("hash")?.unwrap_or_default(),
-        content,
+        content: Content::Json(content),
     })
 }
 
 fn aux_cols(chain: &str) -> &'static str {
     if chain == BLOCK_HISTORY_CHAIN {
         "id, target, request_id, action, level, until, actor, note, ts, seq, prev_hash, hash"
+    } else if chain == REQUEST_LOG_CHAIN {
+        REQUEST_LOG_COLS
     } else {
         "id, ts, admin_id, endpoint, query, status, seq, prev_hash, hash, client_ip"
+    }
+}
+
+/// Rows per page of a verification walk.
+fn page_rows(chain: &str) -> i64 {
+    if chain == REQUEST_LOG_CHAIN {
+        2000
+    } else {
+        500
     }
 }
 
@@ -448,7 +669,7 @@ impl HistoryStore {
     /// Loads the auxiliary chain heads into memory (start-up).
     pub(crate) async fn init_aux_heads(&self) -> Result<(), HistoryError> {
         let mut heads = self.inner.aux_heads.lock().await;
-        for c in AUX_CHAINS {
+        for c in TABLE_CHAINS {
             if !heads.contains_key(c) {
                 let h = self.load_aux_head(c).await?;
                 heads.insert(c.to_string(), h);
@@ -510,6 +731,45 @@ impl HistoryStore {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Seals the record of the access records written before the
+    /// `request_log` chain existed (migration 0005): their number and
+    /// newest timestamp, signed with the key (trust on first use). Only
+    /// before the first chained access record: a missing seal next to a
+    /// chain that already grew is left missing, and verification reports it.
+    pub(crate) async fn seal_request_log_legacy(&self) -> Result<(), HistoryError> {
+        let Some(value) = self.meta(META_REQUEST_LOG_LEGACY).await? else {
+            return Ok(());
+        };
+        if self.meta(META_REQUEST_LOG_LEGACY_SEAL).await?.is_some() {
+            return Ok(());
+        }
+        let chained = sqlx::query("SELECT 1 AS x FROM request_log WHERE seq IS NOT NULL LIMIT 1")
+            .fetch_optional(self.pool())
+            .await?
+            .is_some()
+            || self.meta(&anchor_key(REQUEST_LOG_CHAIN)).await?.is_some();
+        if chained {
+            return Ok(());
+        }
+        let key = self.chain_key()?;
+        Self::set_meta(
+            self.pool(),
+            META_REQUEST_LOG_LEGACY_SEAL,
+            &request_log_legacy_seal(key, &value),
+        )
+        .await?;
+        let legacy = parse_request_log_legacy(&value);
+        tracing::warn!(
+            legacy_rows = legacy.map(|l| l.rows),
+            legacy_until = legacy.map(|l| crate::clock::fmt_ms(l.max_ts)),
+            "access records (request_log) written before this upgrade are not covered by the \
+             new keyed access-record chain: they are kept, listed and pruned as before and \
+             reported as legacy_unchained by audit verification; every access record written \
+             from now on is chained"
+        );
         Ok(())
     }
 
@@ -664,7 +924,7 @@ impl HistoryStore {
             seq: ev_head.0,
             head: ev_head.1,
         });
-        for c in AUX_CHAINS {
+        for c in TABLE_CHAINS {
             let start = self
                 .pick_start(c, starts.remove(c).unwrap_or_default())
                 .await?;
@@ -901,12 +1161,21 @@ impl HistoryStore {
         expected: Vec<Expected>,
         start: Option<(i64, String)>,
     ) -> Result<(TableReport, (i64, String), Option<Truncation>), HistoryError> {
-        let legacy_unchained: i64 = sqlx::query(safe_sql!(
-            "SELECT COUNT(*) AS n FROM {chain} WHERE seq IS NULL"
+        // `+ts`: MAX over the (few) unchained rows via the seq index, not a
+        // backwards walk of the ts index over every chained row.
+        let r = sqlx::query(safe_sql!(
+            "SELECT COUNT(*) AS n, MAX(+ts) AS m FROM {chain} WHERE seq IS NULL"
         ))
         .fetch_one(self.pool())
-        .await?
-        .try_get("n")?;
+        .await?;
+        let legacy_unchained: i64 = r.try_get("n")?;
+        let legacy_max_ts: Option<i64> = r.try_get("m")?;
+        let legacy_problem = if chain == REQUEST_LOG_CHAIN {
+            self.request_log_legacy_problem(key, legacy_unchained, legacy_max_ts)
+                .await?
+        } else {
+            None
+        };
         let mut t = TableReport {
             chain: chain.to_string(),
             ok: true,
@@ -951,11 +1220,13 @@ impl HistoryStore {
             .await?;
         let wanted: HashSet<i64> = expected.iter().map(|e| e.seq).collect();
         let cols = aux_cols(chain);
+        let page = page_rows(chain);
         loop {
             let rows = sqlx::query(safe_sql!(
-                "SELECT {cols} FROM {chain} WHERE seq IS NOT NULL AND seq > $1 ORDER BY seq LIMIT 500"
+                "SELECT {cols} FROM {chain} WHERE seq IS NOT NULL AND seq > $1 ORDER BY seq LIMIT $2"
             ))
             .bind(after)
+            .bind(page)
             .fetch_all(self.pool())
             .await?;
             if rows.is_empty() {
@@ -971,10 +1242,16 @@ impl HistoryStore {
                         "sequence gap: expected {expect_seq}, found {}",
                         row.seq
                     ))
-                } else if row.prev_hash != expect_prev {
+                } else if row.prev_hash.as_ref().is_some_and(|p| *p != expect_prev) {
                     Some("prev_hash does not match the previous row".into())
-                } else if aux_chain_hash(key, chain, &row.prev_hash, &row.content) != row.hash {
-                    Some("content hash mismatch (row modified)".into())
+                } else if row.expected_hash(key, chain, &expect_prev) != row.hash {
+                    Some(if row.prev_hash.is_some() {
+                        "content hash mismatch (row modified)".into()
+                    } else {
+                        // The previous hash is not stored: a changed,
+                        // re-ordered or swapped row looks the same.
+                        "hash mismatch (row modified, or rows re-ordered)".into()
+                    })
                 } else {
                     None
                 };
@@ -1002,7 +1279,84 @@ impl HistoryStore {
                 return Ok((t, (head_seq, expect_prev), f.truncation));
             }
         }
+        if let Some(reason) = legacy_problem {
+            t.ok = false;
+            t.reason = Some(reason);
+        }
         Ok((t, (head_seq, expect_prev), None))
+    }
+
+    /// Unchained `request_log` rows must be the ones sealed at the upgrade
+    /// (no more of them, none newer); anything else was inserted outside
+    /// the chained writer. Returns the problem, if any.
+    async fn request_log_legacy_problem(
+        &self,
+        key: &ChainKey,
+        unchained: i64,
+        unchained_max_ts: Option<i64>,
+    ) -> Result<Option<String>, HistoryError> {
+        let legacy = match self.meta(META_REQUEST_LOG_LEGACY).await? {
+            None => None,
+            Some(v) => {
+                match self.meta(META_REQUEST_LOG_LEGACY_SEAL).await? {
+                    Some(seal) if request_log_legacy_seal_ok(key, &v, &seal) => {}
+                    Some(_) => {
+                        return Ok(Some(
+                            "the sealed record of the access records from before the upgrade \
+                             (meta request_log_legacy) does not match its signature"
+                                .into(),
+                        ))
+                    }
+                    // Not sealed yet: the writer seals it before the first
+                    // chained access record (trust on first use).
+                    None if self.aux_head(REQUEST_LOG_CHAIN).await?.0 == 0
+                        && self.meta(&anchor_key(REQUEST_LOG_CHAIN)).await?.is_none() => {}
+                    None => {
+                        return Ok(Some(
+                            "the record of the access records from before the upgrade \
+                             (meta request_log_legacy) is not sealed although the chain grew \
+                             (seal deleted)"
+                                .into(),
+                        ))
+                    }
+                }
+                match parse_request_log_legacy(&v) {
+                    Some(l) => Some(l),
+                    None => return Ok(Some("meta request_log_legacy is malformed".into())),
+                }
+            }
+        };
+        if unchained == 0 {
+            return Ok(None);
+        }
+        let outside = "inserted outside the chained writer (forged rows, or an older release \
+                       wrote to this database)";
+        Ok(match legacy {
+            None => Some(format!(
+                "{unchained} unchained access records, but the table held none when the chain \
+                 was introduced: {outside}"
+            )),
+            Some(l) if unchained > l.rows => Some(format!(
+                "{unchained} unchained access records, but only {} existed when the chain was \
+                 introduced: {outside}",
+                l.rows
+            )),
+            Some(l) if unchained_max_ts.is_some_and(|m| m > l.max_ts) => Some(format!(
+                "an unchained access record is newer ({}) than the newest one when the chain \
+                 was introduced ({}): {outside}",
+                crate::clock::fmt_ms(unchained_max_ts.unwrap_or_default()),
+                crate::clock::fmt_ms(l.max_ts)
+            )),
+            Some(_) => None,
+        })
+    }
+
+    /// `(seq, hash)` of a table chain: the live head, else the stored one.
+    async fn aux_head(&self, chain: &str) -> Result<(i64, String), HistoryError> {
+        if let Some(h) = self.inner.aux_heads.lock().await.get(chain) {
+            return Ok(h.clone());
+        }
+        self.load_aux_head(chain).await
     }
 }
 
@@ -1100,5 +1454,157 @@ fn check_expected(
             "{} head at seq {} is missing from the stored chain (rows deleted)",
             e.source, e.seq
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn content<'a>(s: &'a str, n: Option<i64>, seq: i64) -> RequestLogContent<'a> {
+        RequestLogContent {
+            request_id: s,
+            ts: seq.wrapping_mul(-7),
+            key_id: Some(s),
+            user_id: (seq % 2 == 0).then_some(s),
+            client_ip: Some("2001:db8::7"),
+            model: None,
+            path: Some(s),
+            prompt_tokens: n,
+            completion_tokens: n.map(|v| v.wrapping_neg()),
+            latency_ms: None,
+            status: Some(499),
+            verdict: s,
+            seq,
+        }
+    }
+
+    /// The directly written canonical JSON is the one `canonical_json`
+    /// writes for the same object, so the access-record chain uses exactly
+    /// the construction of the other table chains (`aux_chain_hash`).
+    #[test]
+    fn request_log_canonical_matches_canonical_json() {
+        let key = ChainKey::new([7u8; 32]);
+        let tricky = [
+            "",
+            "plain",
+            "quote \" backslash \\ slash /",
+            "ctrl \u{0} \u{1f} \n \r \t \u{8} \u{c} \u{7f}",
+            "한글 키 · 사용자",
+            "emoji 🙂 and bidi \u{202e}gnp \u{2066}x\u{2069} zw\u{200b}",
+            "\u{fffd}\u{feff}",
+        ];
+        let nums = [
+            None,
+            Some(0),
+            Some(-1),
+            Some(42),
+            Some(i64::MAX),
+            Some(i64::MIN),
+        ];
+        for (i, s) in tricky.iter().enumerate() {
+            for (j, n) in nums.iter().enumerate() {
+                let seq = (i * nums.len() + j) as i64 - 3;
+                let c = content(s, *n, seq);
+                let want = canonical_json(&c.value());
+                assert_eq!(
+                    String::from_utf8(c.canonical()).unwrap(),
+                    want,
+                    "{s:?} {n:?}"
+                );
+                assert_eq!(
+                    c.chain_hash(&key, GENESIS_HASH),
+                    aux_chain_hash(&key, REQUEST_LOG_CHAIN, GENESIS_HASH, &c.value())
+                );
+            }
+        }
+    }
+
+    /// Every stored column is part of the hash (changing any one changes it).
+    #[test]
+    fn every_request_log_column_is_hashed() {
+        let key = ChainKey::new([9u8; 32]);
+        let base = content("req_1", Some(10), 5);
+        let h = base.chain_hash(&key, GENESIS_HASH);
+        let variants = [
+            RequestLogContent {
+                request_id: "req_2",
+                ..base
+            },
+            RequestLogContent { ts: 1, ..base },
+            RequestLogContent {
+                key_id: None,
+                ..base
+            },
+            RequestLogContent {
+                user_id: Some("x"),
+                ..base
+            },
+            RequestLogContent {
+                client_ip: Some("10.0.0.1"),
+                ..base
+            },
+            RequestLogContent {
+                model: Some("m"),
+                ..base
+            },
+            RequestLogContent { path: None, ..base },
+            RequestLogContent {
+                prompt_tokens: Some(11),
+                ..base
+            },
+            RequestLogContent {
+                completion_tokens: None,
+                ..base
+            },
+            RequestLogContent {
+                latency_ms: Some(0),
+                ..base
+            },
+            RequestLogContent {
+                status: Some(200),
+                ..base
+            },
+            RequestLogContent {
+                verdict: "block",
+                ..base
+            },
+            RequestLogContent { seq: 6, ..base },
+        ];
+        for v in variants {
+            assert_ne!(v.chain_hash(&key, GENESIS_HASH), h, "{v:?}");
+        }
+        // And the previous hash (chain position).
+        assert_ne!(base.chain_hash(&key, &"1".repeat(64)), h);
+        // A null and an empty string are different values.
+        let empty = RequestLogContent {
+            model: Some(""),
+            ..base
+        };
+        assert_ne!(empty.chain_hash(&key, GENESIS_HASH), h);
+    }
+
+    #[test]
+    fn request_log_legacy_record_parses_and_seals() {
+        let key = ChainKey::new([3u8; 32]);
+        assert_eq!(
+            parse_request_log_legacy("12:1796613944720"),
+            Some(RequestLogLegacy {
+                rows: 12,
+                max_ts: 1_796_613_944_720
+            })
+        );
+        assert_eq!(parse_request_log_legacy("12"), None);
+        assert_eq!(parse_request_log_legacy("x:1"), None);
+        let seal = request_log_legacy_seal(&key, "12:5");
+        assert!(request_log_legacy_seal_ok(&key, "12:5", &seal));
+        assert!(!request_log_legacy_seal_ok(&key, "13:5", &seal));
+        assert!(!request_log_legacy_seal_ok(
+            &ChainKey::new([4u8; 32]),
+            "12:5",
+            &seal
+        ));
+        // Not interchangeable with the events legacy seal.
+        assert!(!legacy_seal_ok(&key, 12, "5", &seal));
     }
 }

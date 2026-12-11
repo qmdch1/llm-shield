@@ -342,7 +342,8 @@ pub struct VerifyReport {
     /// Events-chain seq of the newest checkpoint verified against.
     pub checkpoint_seq: Option<i64>,
     pub checkpoint_ts: Option<String>,
-    /// Auxiliary chains (`block_history`, `admin_access_log`).
+    /// The other chains, in this order: `block_history`,
+    /// `admin_access_log`, `request_log` (access records).
     pub tables: Vec<crate::chain::TableReport>,
     /// Only rows after the newest verified checkpoint were walked.
     pub incremental: bool,
