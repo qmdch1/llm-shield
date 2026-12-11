@@ -36,7 +36,12 @@
 //!    see `responses_api`): creation continues through steps 5-11 on a chat
 //!    view of the request, the stored-response routes are answered after
 //!    step 7
-//! 5. API key / JWT auth
+//! 5. API key / JWT auth. A valid key used from a client address outside
+//!    its `auth.keys[].allowed_ips` (also the `auth.jwt.key` policy key of
+//!    a JWT user) is answered and counted exactly like a wrong key (401
+//!    `invalid_api_key`, `record_auth_failure`, the per-IP rate limit) and
+//!    recorded as `key_ip_not_allowed` with the key id (see
+//!    [`RULE_KEY_IP_NOT_ALLOWED`])
 //! 6. block list (key/user)
 //! 7. per-user (key + user) and per-key rate limits; JWT users each get
 //!    a bucket at the policy key's rate (optional `jwt_org_rpm` ceiling)
@@ -118,6 +123,12 @@ pub(crate) const RULE_UPGRADE: &str = "protocol_upgrade";
 pub(crate) const RULE_CONNECT: &str = "protocol_connect";
 /// Wrong method for a served path; also `TRACE` (refused for every path).
 pub(crate) const RULE_METHOD_NOT_ALLOWED: &str = "method_not_allowed";
+/// A valid API key (or the `auth.jwt.key` policy key of a JWT user) used
+/// from a client address outside the key's `auth.keys[].allowed_ips`, or
+/// from an unknown address. The client gets the wrong-key answer; the
+/// event (category `auth_failure`, severity medium, the key id in
+/// `source.key_id`) and the access record carry the real reason.
+pub const RULE_KEY_IP_NOT_ALLOWED: &str = "key_ip_not_allowed";
 
 /// Transport rejections that unauthenticated or flooding clients can
 /// trigger once per request or connection (404, probes, 401, 405, 429, IP
@@ -133,6 +144,7 @@ const AGGREGATED_RULES: &[&str] = &[
     "admin_endpoint_probe",
     RULE_METHOD_NOT_ALLOWED,
     "auth_failure",
+    RULE_KEY_IP_NOT_ALLOWED,
     crate::origin::RULE_CROSS_SITE,
     crate::origin::RULE_NULL,
     crate::origin::RULE_HOST,
@@ -698,6 +710,125 @@ fn truncate_path(p: &str) -> String {
     p.chars().take(120).collect()
 }
 
+/// A valid key refused because of the client address (step 5).
+struct NetworkRefusal {
+    /// The request's source with the key id (and, for a JWT user, the
+    /// user id): who the event and the access record name.
+    who: Source,
+    /// The resolved client address; `None` when unknown.
+    client: Option<IpAddr>,
+    /// The key is the `auth.jwt.key` policy key of a JWT user.
+    jwt: bool,
+}
+
+impl NetworkRefusal {
+    fn reason(&self) -> String {
+        let key = self.who.key_id.as_deref().unwrap_or("-");
+        let whose = if self.jwt {
+            format!("api key {key} (auth.jwt.key policy of a jwt user)")
+        } else {
+            format!("api key {key}")
+        };
+        match self.client {
+            Some(ip) => format!(
+                "{whose} used from {ip}, outside the networks the key is limited to \
+                 (auth.keys[].allowed_ips)"
+            ),
+            None => format!(
+                "{whose} used from an unknown client address; the key is limited to \
+                 auth.keys[].allowed_ips"
+            ),
+        }
+    }
+}
+
+/// The step 5 refusal of presented credentials. A wrong, disabled or
+/// expired key, a refused JWT (`network: None`) and a valid key from a
+/// forbidden network (`Some`) get the same answer (401 `invalid_api_key`,
+/// 429 once the per-IP bucket is empty) and the same accounting
+/// (`record_auth_failure`, the per-IP bucket, a resulting block); only the
+/// event differs: `auth_failure` (low) or [`RULE_KEY_IP_NOT_ALLOWED`]
+/// (medium, the key id, the client address in the reason). Both are
+/// aggregated per client address and rule (OPS-1); the rules have gates
+/// of their own, so a wrong key sent first does not hide a stolen one.
+async fn refuse_credentials(
+    cx: &Ctx<'_>,
+    presents_token: bool,
+    network: Option<NetworkRefusal>,
+) -> ApiError {
+    let state = cx.state;
+    let source = &cx.source;
+    let block = state.registry().blocklist.record_auth_failure(source).await;
+    // Failed credentials count against the per-IP bucket (before
+    // authentication they only met the credentialed ceiling).
+    let err = match presents_token.then(|| state.inner.limits.check_ip(&source.client_ip)) {
+        Some(Err(retry)) => ApiError::rate_limited(retry),
+        _ => ApiError::unauthorized(),
+    };
+    let rule = if network.is_some() {
+        RULE_KEY_IP_NOT_ALLOWED
+    } else {
+        "auth_failure"
+    };
+    let admitted = cx.gate(rule);
+    if admitted.is_none() && block.is_none() {
+        return err;
+    }
+    let ev = match network {
+        None => {
+            let finding = Finding::deterministic(DETECTOR, "auth_failure", Category::AuthFailure)
+                .with_stage(Stage::Transport);
+            let ev = cx
+                .event(
+                    EventKind::InboundBlocked,
+                    Stage::Transport,
+                    Action::Block {
+                        reason: "authentication failed".into(),
+                    },
+                )
+                .with_severity(Severity::Low)
+                .with_findings(vec![finding]);
+            match admitted {
+                Some(n) if n > 0 => {
+                    ev.with_reason(format!("authentication failed (+{n} similar suppressed)"))
+                }
+                _ => ev,
+            }
+        }
+        Some(refusal) => {
+            let mut reason = refusal.reason();
+            let mut evidence = match refusal.client {
+                Some(ip) => format!("{} client={ip}", truncate_path(&cx.path)),
+                None => format!("{} client=unknown", truncate_path(&cx.path)),
+            };
+            if let Some(n) = admitted.filter(|&n| n > 0) {
+                reason.push_str(&format!(" (+{n} similar suppressed)"));
+                evidence.push_str(&format!(" (+{n} similar suppressed)"));
+            }
+            let finding =
+                Finding::deterministic(DETECTOR, RULE_KEY_IP_NOT_ALLOWED, Category::AuthFailure)
+                    .with_stage(Stage::Transport)
+                    .with_evidence(evidence);
+            SecurityEvent::new(
+                EventKind::InboundBlocked,
+                refusal.who,
+                Stage::Transport,
+                Action::Block {
+                    reason: "api key not allowed from this network".into(),
+                },
+            )
+            .with_request(cx.request_id, cx.path.clone())
+            .with_severity(Severity::Medium)
+            .with_findings(vec![finding])
+            .with_reason(reason)
+        }
+    };
+    let ev = ev.with_block(block.clone());
+    state.registry().publish(&ev).await;
+    cx.publish_quarantine(block).await;
+    err
+}
+
 /// 403 for a browser origin / Host rejection, naming the setting that
 /// allows it.
 fn origin_rejected(rule: &str) -> ApiError {
@@ -1158,7 +1289,12 @@ async fn handle_inner(
     }
 
     // 5. Authentication.
-    // JWT bearer tokens (D13) carry the policy of `auth.jwt.key`.
+    // JWT bearer tokens (D13) carry the policy of `auth.jwt.key`. A key's
+    // `allowed_ips` meet the resolved client address (the peer, or the
+    // forwarded address behind a trusted proxy); a request without
+    // connection info has no known address, so a key with networks fails
+    // closed there.
+    let client = (!source.peer_ip.is_unspecified()).then_some(source.client_ip);
     let mut jwt_user = None;
     let outcome = match (
         &state.inner.jwt,
@@ -1167,14 +1303,16 @@ async fn handle_inner(
         (Some(jwt), Some(token)) if crate::jwt::looks_like_jwt(token) => {
             match jwt.verify(token).await {
                 Ok(user) => {
-                    let policy = cfg.auth.jwt.as_ref().map(|j| j.key.as_str());
-                    match policy.and_then(|id| state.inner.auth.usable_key(id)) {
-                        Some(idx) => {
-                            jwt_user = Some(user);
-                            AuthOutcome::Ok(idx)
-                        }
-                        None => AuthOutcome::Failed,
+                    let outcome = cfg.auth.jwt.as_ref().map_or(AuthOutcome::Failed, |j| {
+                        state.inner.auth.policy_key(&j.key, client)
+                    });
+                    if matches!(
+                        outcome,
+                        AuthOutcome::Ok(_) | AuthOutcome::KeyIpNotAllowed(_)
+                    ) {
+                        jwt_user = Some(user);
                     }
+                    outcome
                 }
                 Err(e) => {
                     tracing::debug!(error = %e, "JWT rejected");
@@ -1182,51 +1320,37 @@ async fn handle_inner(
                 }
             }
         }
-        _ => state.inner.auth.authenticate(req.headers()),
+        _ => state.inner.auth.authenticate_from(req.headers(), client),
     };
     let key = match outcome {
         AuthOutcome::Ok(idx) => Some(state.inner.auth.key(idx).clone()),
         AuthOutcome::Anonymous if ip_blocked => return Err(ApiError::blocked(&cfg.messages)),
         AuthOutcome::Anonymous => None,
-        AuthOutcome::Failed if ip_blocked => return Err(ApiError::blocked(&cfg.messages)),
+        AuthOutcome::Failed | AuthOutcome::KeyIpNotAllowed(_) if ip_blocked => {
+            return Err(ApiError::blocked(&cfg.messages))
+        }
         AuthOutcome::Failed => {
-            let block = state
-                .registry()
-                .blocklist
-                .record_auth_failure(&source)
-                .await;
-            // Failed credentials count against the per-IP bucket (before
-            // authentication they only met the credentialed ceiling).
-            let err = match presents_token.then(|| state.inner.limits.check_ip(&source.client_ip)) {
-                Some(Err(retry)) => ApiError::rate_limited(retry),
-                _ => ApiError::unauthorized(),
-            };
-            let admitted = cx.gate("auth_failure");
-            if admitted.is_none() && block.is_none() {
-                return Err(err);
+            return Err(refuse_credentials(&cx, presents_token, None).await);
+        }
+        // Answered and counted exactly like a wrong key; recorded with the
+        // real reason and the key id (the event and the access record).
+        AuthOutcome::KeyIpNotAllowed(idx) => {
+            let k = state.inner.auth.key(idx);
+            let mut who = source.clone();
+            who.key_id = Some(k.id.clone());
+            who.user_id = jwt_user
+                .as_deref()
+                .map(crate::auth::escape_principal_id)
+                .filter(|u| !u.is_empty());
+            if let Some(t) = &trace {
+                t.set_source(&who);
             }
-            let finding = Finding::deterministic(DETECTOR, "auth_failure", Category::AuthFailure)
-                .with_stage(Stage::Transport);
-            let ev = cx
-                .event(
-                    EventKind::InboundBlocked,
-                    Stage::Transport,
-                    Action::Block {
-                        reason: "authentication failed".into(),
-                    },
-                )
-                .with_severity(Severity::Low)
-                .with_findings(vec![finding])
-                .with_block(block.clone());
-            let ev = match admitted {
-                Some(n) if n > 0 => {
-                    ev.with_reason(format!("authentication failed (+{n} similar suppressed)"))
-                }
-                _ => ev,
+            let refusal = NetworkRefusal {
+                who,
+                client,
+                jwt: jwt_user.is_some(),
             };
-            state.registry().publish(&ev).await;
-            cx.publish_quarantine(block).await;
-            return Err(err);
+            return Err(refuse_credentials(&cx, presents_token, Some(refusal)).await);
         }
     };
     // App origin with credentials (step 2): a valid key or JWT passes and

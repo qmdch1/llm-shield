@@ -1,6 +1,6 @@
 //! Request-path micro benchmarks: strict JSON parsing and request
 //! preparation (validation + text extraction + re-serialization) for
-//! small / medium / large chat bodies.
+//! small / medium / large chat bodies; API key authentication.
 //!
 //! Run: `cargo bench -p shield-proxy --bench request_path`
 
@@ -141,5 +141,64 @@ fn bench_prepare(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, bench_parse, bench_prepare);
+/// `Authorization: Bearer <key>` of 16 configured keys (the matching key
+/// last; the lookup is constant time over all keys anyway), and a wrong
+/// key. `valid_key` / `wrong_key` are the request path of a key without
+/// `allowed_ips` (no address needed); `*_from_client` pass the client
+/// address as the handler does; `limited_*` use a key with four networks
+/// (`auth.keys[].allowed_ips`).
+fn bench_auth(c: &mut Criterion) {
+    use shield_proxy::auth::{hash_key, Authenticator};
+    let mut keys: Vec<Value> = (0..16)
+        .map(|i| json!({"id": format!("k{i}"), "sha256": hash_key(&format!("secret-{i}"))}))
+        .collect();
+    let build = |keys: &[Value]| {
+        let cfg: shield_config::AuthConfig =
+            serde_json::from_value(json!({ "required": true, "keys": keys })).unwrap();
+        Authenticator::from_config(&cfg)
+    };
+    let auth = build(&keys);
+    // The same 16 keys, the last one with networks.
+    keys[15]["allowed_ips"] = json!([
+        "10.1.0.0/16",
+        "192.0.2.0/24",
+        "2001:db8:5::/48",
+        "198.51.100.7/32"
+    ]);
+    let auth_limited = build(&keys);
+    let header = |key: &str| {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {key}").parse().unwrap(),
+        );
+        h
+    };
+    let valid = header("secret-15");
+    let wrong = header("not-a-configured-key");
+    let mut g = c.benchmark_group("auth");
+    g.bench_function("valid_key", |b| {
+        b.iter(|| auth.authenticate(black_box(&valid)))
+    });
+    g.bench_function("wrong_key", |b| {
+        b.iter(|| auth.authenticate(black_box(&wrong)))
+    });
+    let client: Option<std::net::IpAddr> = Some("198.51.100.7".parse().unwrap());
+    let outside: Option<std::net::IpAddr> = Some("203.0.113.9".parse().unwrap());
+    g.bench_function("valid_key_from_client", |b| {
+        b.iter(|| auth.authenticate_from(black_box(&valid), black_box(client)))
+    });
+    g.bench_function("wrong_key_from_client", |b| {
+        b.iter(|| auth.authenticate_from(black_box(&wrong), black_box(client)))
+    });
+    g.bench_function("limited_key_inside", |b| {
+        b.iter(|| auth_limited.authenticate_from(black_box(&valid), black_box(client)))
+    });
+    g.bench_function("limited_key_outside", |b| {
+        b.iter(|| auth_limited.authenticate_from(black_box(&valid), black_box(outside)))
+    });
+    g.finish();
+}
+
+criterion_group!(benches, bench_parse, bench_prepare, bench_auth);
 criterion_main!(benches);

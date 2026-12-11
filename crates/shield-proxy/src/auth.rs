@@ -1,7 +1,34 @@
 //! API key authentication: SHA-256 hashes, constant-time comparison.
+//!
+//! # Per-key networks (`auth.keys[].allowed_ips`)
+//!
+//! A key with `allowed_ips` may only be used from a client address inside
+//! one of its networks: the address Shield resolved for the request (the
+//! TCP peer, or the forwarded address when the peer is one of
+//! `auto_block.trusted_proxies`; `Source::client_ip`), canonical (an
+//! IPv4-mapped IPv6 address is its IPv4 address) and matched with
+//! [`crate::client_ip::net_contains`]. The proxy's own address does not
+//! have to be listed. A request whose address is unknown (no connection
+//! information: the unspecified address) never matches: fail closed.
+//!
+//! The check runs at authentication, after the secret, `enabled` and
+//! `expires_at`: only a key that is otherwise valid gets
+//! [`AuthOutcome::KeyIpNotAllowed`], so a wrong key and a forbidden network
+//! never differ in what is computed before the answer. The handler answers
+//! it exactly like [`AuthOutcome::Failed`] and records the real reason. A
+//! JWT user served under `auth.jwt.key` meets the networks of that key
+//! ([`Authenticator::policy_key`]). Keys without networks cost one empty
+//! slice check.
+//!
+//! The networks live in the [`KeyEntry`] of the configuration snapshot, so
+//! a reload applies them to the next request (keep-alive connections
+//! included: the snapshot is loaded per request).
+
+use std::net::IpAddr;
 
 use axum::http::HeaderMap;
 use hmac::{Hmac, KeyInit, Mac};
+use ipnet::IpNet;
 use sha2::{Digest, Sha256};
 use shield_config::AuthConfig;
 use shield_core::datetime::UtcDateTime;
@@ -28,6 +55,9 @@ pub struct KeyEntry {
     pub max_input_tokens: Option<u64>,
     /// Per-key client system role policy (overrides the global one).
     pub client_system_role: Option<shield_config::SystemRolePolicy>,
+    /// Networks the key may be used from (`auth.keys[].allowed_ips`;
+    /// empty = any). See the module docs.
+    pub allowed_ips: Vec<IpNet>,
 }
 
 impl KeyEntry {
@@ -43,6 +73,23 @@ impl KeyEntry {
 
     pub fn allows_all_models(&self) -> bool {
         self.models.iter().any(|m| m == "*")
+    }
+
+    /// Whether a client at `client` may use this key (`None`: the address
+    /// is unknown). A key without `allowed_ips` may be used from anywhere;
+    /// one with networks needs a known address inside one of them,
+    /// compared in canonical form ([`crate::client_ip::net_contains`]). The
+    /// unspecified address (`0.0.0.0`, `::`) is never inside: it is what a
+    /// request without connection information resolves to.
+    #[inline]
+    pub fn allows_client(&self, client: Option<IpAddr>) -> bool {
+        self.allowed_ips.is_empty() || client.is_some_and(|ip| self.network_allows(ip))
+    }
+
+    #[cold]
+    fn network_allows(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        !ip.is_unspecified() && crate::client_ip::in_nets(&ip, &self.allowed_ips)
     }
 }
 
@@ -123,6 +170,12 @@ pub enum AuthOutcome {
     /// Auth not required and no key presented.
     Anonymous,
     Failed,
+    /// The key (index) is valid (right secret, enabled, not expired) but
+    /// the client address is outside its `allowed_ips`, or unknown. Must be
+    /// answered exactly like [`AuthOutcome::Failed`] (a thief must not
+    /// learn that the key is valid) and counted like it; only what is
+    /// recorded differs. See the module docs.
+    KeyIpNotAllowed(usize),
 }
 
 impl Authenticator {
@@ -148,6 +201,7 @@ impl Authenticator {
                     deny: k.deny.clone(),
                     max_input_tokens: k.max_input_tokens,
                     client_system_role: k.client_system_role,
+                    allowed_ips: k.allowed_ips.clone(),
                 })
             })
             .collect();
@@ -166,11 +220,40 @@ impl Authenticator {
         &self.keys[idx]
     }
 
-    /// Index of an enabled, unexpired key by id (JWT key policy).
+    /// Index of an enabled, unexpired key by id that may be used without a
+    /// known client address: a key with `allowed_ips` is `None` here (fail
+    /// closed). The request path uses [`Authenticator::policy_key`].
     pub fn usable_key(&self, id: &str) -> Option<usize> {
-        let idx = self.keys.iter().position(|k| k.id == id)?;
+        match self.policy_key(id, None) {
+            AuthOutcome::Ok(idx) => Some(idx),
+            _ => None,
+        }
+    }
+
+    /// The key whose policy serves a JWT user (`auth.jwt.key`), for a
+    /// client at `client` (`None`: unknown): [`AuthOutcome::Ok`] when the
+    /// key exists, is enabled, unexpired and its `allowed_ips` admit the
+    /// client; [`AuthOutcome::KeyIpNotAllowed`] when only the networks
+    /// refuse; [`AuthOutcome::Failed`] otherwise.
+    pub fn policy_key(&self, id: &str, client: Option<IpAddr>) -> AuthOutcome {
+        let Some(idx) = self.keys.iter().position(|k| k.id == id) else {
+            return AuthOutcome::Failed;
+        };
+        self.usable(idx, client)
+    }
+
+    /// The outcome for a key whose secret matched.
+    #[inline]
+    fn usable(&self, idx: usize, client: Option<IpAddr>) -> AuthOutcome {
         let k = &self.keys[idx];
-        (k.enabled && k.expires_at.is_none_or(|t| t > UtcDateTime::now())).then_some(idx)
+        let expired = k.expires_at.is_some_and(|t| t <= UtcDateTime::now());
+        if !k.enabled || expired {
+            AuthOutcome::Failed
+        } else if k.allows_client(client) {
+            AuthOutcome::Ok(idx)
+        } else {
+            AuthOutcome::KeyIpNotAllowed(idx)
+        }
     }
 
     /// The bearer token of the request, if any.
@@ -185,12 +268,22 @@ impl Authenticator {
             .filter(|t| !t.is_empty())
     }
 
-    /// Extracts `Authorization: Bearer <key>` and verifies it. A present
-    /// but invalid (or non-Bearer) `Authorization` header always fails,
-    /// whatever `auth.required` says: only a request without credentials
-    /// can be anonymous, so a bad key never falls back to keyless access
-    /// that skips per-key RBAC (ING-4).
+    /// [`Authenticator::authenticate_from`] without a known client
+    /// address: a key with `allowed_ips` is never accepted here (fail
+    /// closed, [`AuthOutcome::KeyIpNotAllowed`]).
     pub fn authenticate(&self, headers: &HeaderMap) -> AuthOutcome {
+        self.authenticate_from(headers, None)
+    }
+
+    /// Extracts `Authorization: Bearer <key>` and verifies it for a client
+    /// at `client` (the resolved client address, `None` when unknown). A
+    /// present but invalid (or non-Bearer) `Authorization` header always
+    /// fails, whatever `auth.required` says: only a request without
+    /// credentials can be anonymous, so a bad key never falls back to
+    /// keyless access that skips per-key RBAC (ING-4). A valid key used
+    /// from outside its `allowed_ips` is [`AuthOutcome::KeyIpNotAllowed`]
+    /// (see the module docs).
+    pub fn authenticate_from(&self, headers: &HeaderMap, client: Option<IpAddr>) -> AuthOutcome {
         let Some(token) = Self::bearer(headers) else {
             return if self.required || headers.contains_key(axum::http::header::AUTHORIZATION) {
                 AuthOutcome::Failed
@@ -199,15 +292,7 @@ impl Authenticator {
             };
         };
         match self.lookup(token) {
-            Some(idx) => {
-                let k = &self.keys[idx];
-                let expired = k.expires_at.is_some_and(|t| t <= UtcDateTime::now());
-                if k.enabled && !expired {
-                    AuthOutcome::Ok(idx)
-                } else {
-                    AuthOutcome::Failed
-                }
-            }
+            Some(idx) => self.usable(idx, client),
             None => AuthOutcome::Failed,
         }
     }
@@ -386,6 +471,175 @@ mod tests {
         assert_eq!(a.authenticate(&hdr("Basic x")), AuthOutcome::Failed);
         assert_eq!(a.authenticate(&hdr("Bearer nope")), AuthOutcome::Failed);
         assert_eq!(a.authenticate(&hdr("Bearer")), AuthOutcome::Failed);
+    }
+
+    /// `a` (no networks), `n` (10.1.0.0/16, 192.0.2.7/32, 2001:db8:5::/48,
+    /// 2001:db8::9/128), `off` (networks, disabled), `old` (networks,
+    /// expired).
+    fn net_auth() -> Authenticator {
+        let key = |id: &str, nets: &[&str]| ApiKeyConfig {
+            id: id.into(),
+            sha256: Some(hash_key(&format!("k{id}"))),
+            key: None,
+            models: vec!["*".into()],
+            enabled: true,
+            expires_at: None,
+            allow_tools: None,
+            max_tokens_cap: None,
+            max_n: None,
+            daily_tokens: None,
+            monthly_tokens: None,
+            deny: Vec::new(),
+            max_input_tokens: None,
+            client_system_role: None,
+            allowed_ips: nets.iter().map(|n| n.parse().unwrap()).collect(),
+        };
+        let nets = [
+            "10.1.0.0/16",
+            "192.0.2.7/32",
+            "2001:db8:5::/48",
+            "2001:db8::9/128",
+        ];
+        let mut off = key("off", &nets);
+        off.enabled = false;
+        let mut old = key("old", &nets);
+        old.expires_at = Some(UtcDateTime::from_unix_timestamp(1_600_000_000).unwrap());
+        Authenticator::from_config(&AuthConfig {
+            required: true,
+            keys: vec![key("a", &[]), key("n", &nets), off, old],
+            signed_user_secret: None,
+            legacy_user_signature: false,
+            jwt: None,
+        })
+    }
+
+    fn ip(s: &str) -> Option<IpAddr> {
+        Some(s.parse().unwrap())
+    }
+
+    #[test]
+    fn key_networks_match_the_client_address() {
+        let a = net_auth();
+        let n = a.key(1);
+        // IPv4 inside / outside, the /32 exactly.
+        for inside in ["10.1.0.1", "10.1.255.254", "192.0.2.7"] {
+            assert!(n.allows_client(ip(inside)), "{inside}");
+        }
+        for outside in ["10.2.0.1", "192.0.2.6", "192.0.2.8", "127.0.0.1"] {
+            assert!(!n.allows_client(ip(outside)), "{outside}");
+        }
+        // IPv6 inside / outside, the /128 exactly.
+        for inside in ["2001:db8:5::1", "2001:db8:5:ffff::2", "2001:db8::9"] {
+            assert!(n.allows_client(ip(inside)), "{inside}");
+        }
+        for outside in ["2001:db8:6::1", "2001:db8::8", "2001:db8::a", "::1"] {
+            assert!(!n.allows_client(ip(outside)), "{outside}");
+        }
+        // An IPv4 client of a dual-stack listener (`::ffff:a.b.c.d`) is its
+        // IPv4 address; never an IPv6 net that does not map it.
+        assert!(n.allows_client(ip("::ffff:10.1.2.3")));
+        assert!(n.allows_client(ip("::ffff:192.0.2.7")));
+        assert!(!n.allows_client(ip("::ffff:192.0.2.8")));
+        // Unknown address (no connection info): fail closed, also for a
+        // net that would contain the unspecified address.
+        assert!(!n.allows_client(None));
+        assert!(!n.allows_client(ip("0.0.0.0")));
+        assert!(!n.allows_client(ip("::")));
+        let mut any = n.clone();
+        any.allowed_ips = vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()];
+        assert!(any.allows_client(ip("203.0.113.9")));
+        assert!(!any.allows_client(ip("0.0.0.0")));
+        assert!(!any.allows_client(ip("::ffff:0.0.0.0")));
+        assert!(!any.allows_client(None));
+        // Nets written in IPv4-mapped form match IPv4 clients.
+        let mut mapped = n.clone();
+        mapped.allowed_ips = vec!["::ffff:10.9.0.0/112".parse().unwrap()];
+        assert!(mapped.allows_client(ip("10.9.1.1")));
+        assert!(!mapped.allows_client(ip("10.8.1.1")));
+        // Empty = any address, known or not.
+        let open = a.key(0);
+        for any in ["203.0.113.9", "2001:db8:6::1", "0.0.0.0"] {
+            assert!(open.allows_client(ip(any)), "{any}");
+        }
+        assert!(open.allows_client(None));
+    }
+
+    #[test]
+    fn key_networks_at_authentication() {
+        let a = net_auth();
+        let inside = ip("10.1.0.5");
+        let outside = ip("203.0.113.9");
+        // Valid key: the networks decide.
+        assert_eq!(
+            a.authenticate_from(&hdr("Bearer kn"), inside),
+            AuthOutcome::Ok(1)
+        );
+        assert_eq!(
+            a.authenticate_from(&hdr("Bearer kn"), ip("::ffff:10.1.0.5")),
+            AuthOutcome::Ok(1)
+        );
+        assert_eq!(
+            a.authenticate_from(&hdr("Bearer kn"), outside),
+            AuthOutcome::KeyIpNotAllowed(1)
+        );
+        assert_eq!(
+            a.authenticate_from(&hdr("Bearer kn"), None),
+            AuthOutcome::KeyIpNotAllowed(1)
+        );
+        // Without an address: fail closed.
+        assert_eq!(
+            a.authenticate(&hdr("Bearer kn")),
+            AuthOutcome::KeyIpNotAllowed(1)
+        );
+        // Only an otherwise valid key reaches the networks: a disabled or
+        // expired key, a wrong key, no key fail as before, from anywhere.
+        for (header, client) in [
+            ("Bearer koff", inside),
+            ("Bearer koff", outside),
+            ("Bearer kold", inside),
+            ("Bearer kold", outside),
+            ("Bearer nope", inside),
+            ("Bearer nope", outside),
+            ("Basic kn", inside),
+        ] {
+            assert_eq!(
+                a.authenticate_from(&hdr(header), client),
+                AuthOutcome::Failed,
+                "{header} {client:?}"
+            );
+        }
+        assert_eq!(
+            a.authenticate_from(&HeaderMap::new(), inside),
+            AuthOutcome::Failed
+        );
+        // A key without networks: unchanged, address known or not.
+        for client in [inside, outside, None] {
+            assert_eq!(
+                a.authenticate_from(&hdr("Bearer ka"), client),
+                AuthOutcome::Ok(0)
+            );
+        }
+        assert_eq!(a.authenticate(&hdr("Bearer ka")), AuthOutcome::Ok(0));
+    }
+
+    /// `auth.jwt.key`: the policy key's networks apply to its JWT users.
+    #[test]
+    fn jwt_policy_key_meets_its_networks() {
+        let a = net_auth();
+        assert_eq!(a.policy_key("n", ip("10.1.0.5")), AuthOutcome::Ok(1));
+        assert_eq!(
+            a.policy_key("n", ip("203.0.113.9")),
+            AuthOutcome::KeyIpNotAllowed(1)
+        );
+        assert_eq!(a.policy_key("n", None), AuthOutcome::KeyIpNotAllowed(1));
+        assert_eq!(a.policy_key("a", ip("203.0.113.9")), AuthOutcome::Ok(0));
+        assert_eq!(a.policy_key("off", ip("10.1.0.5")), AuthOutcome::Failed);
+        assert_eq!(a.policy_key("old", ip("10.1.0.5")), AuthOutcome::Failed);
+        assert_eq!(a.policy_key("missing", ip("10.1.0.5")), AuthOutcome::Failed);
+        // Without an address only keys without networks are usable.
+        assert_eq!(a.usable_key("a"), Some(0));
+        assert_eq!(a.usable_key("n"), None);
+        assert_eq!(a.usable_key("off"), None);
     }
 
     #[test]
