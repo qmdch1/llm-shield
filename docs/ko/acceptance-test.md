@@ -500,6 +500,34 @@ curl -sS -H @<(AUDITOR) "$ADMIN_URL/admin/status"; echo
 
 기대 결과: B 의 `shield blocks` 에 `ip:203.0.113.9` 가 있고 `shield why` 에 행위자 `peer:<A 의 노드 이름>` 이 보입니다. B 에서 해제한 뒤 A 의 `shield blocks` 에서 사라집니다. `/admin/status` 의 `cluster.peers[]` 에서 `connected` `true`, `dropped` 0, `components` 에 `cluster` 없음.
 
+### T-34 웹 콘솔 (조건부)
+
+조건: `admin.console.enabled: true` 로 웹 콘솔을 켠 경우에만 시험합니다([admin-security.md 11장](admin-security.md#11-웹-콘솔)). 켜지 않았으면 아래 첫 명령만 실행해 `HTTP 401` 인지 확인하고 "해당 없음(콘솔 미사용)"으로 기록합니다.
+
+목적: 콘솔은 켠 경우에만 제공되고, 콘솔 자신의 요청이 아닌 브라우저 요청은 유효한 토큰이 있어도 거부되며, 콘솔에서 한 작업이 감사 추적에 남습니다.
+
+```sh
+curl -sS -o /dev/null -w 'HTTP %{http_code}\n' "$ADMIN_URL/console/"
+curl -sS -o /dev/null -D - "$ADMIN_URL/console/" | grep -i -E 'content-security-policy|x-frame-options|cache-control'
+curl -sS -w '\nHTTP %{http_code}\n' -H @<(ADMIN) -H 'Origin: https://evil.example' -H 'Sec-Fetch-Site: cross-site' \
+     -H 'Sec-Fetch-Mode: cors' -H 'Sec-Fetch-Dest: empty' -H 'X-Shield-Console: 1' "$ADMIN_URL/admin/whoami"
+curl -sS -w '\nHTTP %{http_code}\n' -H @<(ADMIN) -H 'Sec-Fetch-Site: same-origin' \
+     -H 'Sec-Fetch-Mode: cors' -H 'Sec-Fetch-Dest: empty' "$ADMIN_URL/admin/whoami"
+```
+
+기대 결과: 차례로 `HTTP 200`; `Content-Security-Policy: default-src 'none'; ...`, `X-Frame-Options: DENY`, `Cache-Control: no-store` 세 헤더; `HTTP 403` `"reason":"browser_request"`(다른 사이트에서 온 요청); `HTTP 403` `"reason":"browser_request"`(콘솔 헤더가 없는 요청).
+
+이어서 관리자 PC 의 브라우저로 접속해(루프백이면 SSH 터널 경유) 아래를 확인합니다.
+
+| 확인 | 기대 결과 |
+|---|---|
+| 토큰 없이 접속 | 로그인 화면만 보이고 데이터가 없습니다. |
+| `auditor` 토큰으로 로그인 | 개요·보안 이벤트·접속기록·차단·감사 추적이 보이고, 차단·해제 버튼과 "설정 리로드" 메뉴는 보이지 않습니다. |
+| (T-32 를 적용한 경우) 2단계 인증 토큰으로 로그인 | 일회용 코드를 요구합니다. 틀린 코드는 거부됩니다. |
+| 페이지 새로 고침 | 로그인 화면으로 돌아갑니다(토큰이 저장되지 않음). |
+| 주소창에 `<관리 주소>/admin/status` 입력 | `403` `browser_request`. |
+| "감사 추적" 화면 | 방금 한 조회가 토큰 ID, 접속 IP 와 함께 있습니다. |
+
 ## 4. 시험 후 정리
 
 ```sh
@@ -547,5 +575,6 @@ unset -f KEY ADMIN AUDITOR chat
 | T-31 | 첨부 문서 검사 | 403 `request_blocked` |  |  |
 | T-32 | 2단계 인증(조건부) | 코드 없이 401, 틀린 코드 401, 맞는 코드 200 |  |  |
 | T-33 | 차단 공유(조건부) | 다른 인스턴스에 차단·해제 적용 |  |  |
+| T-34 | 웹 콘솔(조건부) | 켠 경우에만 제공, 다른 출처·헤더 없는 브라우저 요청 403, 감사 추적 기록 |  |  |
 
 시험 일시: ______  시험자: ______  확인자: ______  `shield --version`: ______

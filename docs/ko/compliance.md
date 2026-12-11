@@ -150,7 +150,7 @@ shield doctor --compliance --config /etc/shield/shield.yaml --json > compliance-
 | CC 인증, GS 인증 | 보유하지 않습니다. |
 | 암호모듈 검증(KCMVP) | 검증필 암호모듈을 사용하지 않습니다. 국산 알고리즘(ARIA, SEED, LEA)을 지원하지 않습니다. TLS 는 rustls(ring) 구현으로 TLS 1.2 / 1.3, AEAD 암호 스위트(AES-GCM, ChaCha20-Poly1305), ECDHE 키 교환만 사용합니다. 저장 암호화는 AES-256-GCM, 해시는 SHA-256, 이력 체인은 HMAC-SHA-256 입니다. |
 | 인증정보 저장 | API 키와 관리자 토큰은 솔트 없는 SHA-256 해시로 저장합니다. 충분히 긴 무작위 값을 전제로 한 방식이므로, `shield init` 이 생성한 값이나 동등한 무작위 값을 사용하십시오. 사람이 정한 짧은 문자열을 키로 쓰지 마십시오. |
-| 관리 화면 | 웹 관리 콘솔이 없습니다. 명령줄(`shield ...`)과 관리자 API 로 운영합니다. |
+| 관리 화면 | 명령줄(`shield ...`)과 관리자 API 로 운영합니다. 웹 콘솔은 선택 기능이며(기본 꺼짐) 조회와 차단·해제·리로드만 제공합니다. 켜는 경우 관리자 PC 의 브라우저가 관리 경로에 포함되므로 [admin-security.md 11.4](admin-security.md#114-운영-시-유의-사항) 의 유의 사항을 검토하십시오. |
 | 관리자 인증 | 비밀번호 로그인이 없습니다. 토큰(Bearer) 방식이며, 토큰별 일회용 코드(TOTP)로 2단계 인증을 적용할 수 있고, 사내 인증 서버가 발급한 JWT(SSO)를 받을 수 있습니다. 선택적으로 mTLS 를 함께 씁니다. SAML·LDAP 직접 연동과 FIDO2 는 없습니다([admin-security.md](admin-security.md)). |
 | 이중화 | 인스턴스 사이에 공유되는 것은 차단 상태뿐입니다(`cluster` 설정 시). 속도 제한, 할당량, 이력 DB 는 인스턴스별로 적용됩니다. [deployment-ha.md](deployment-ha.md) 를 참조하십시오. |
 | 접속기록 | 요청(접속) 기록은 해시 체인 대상이 아닙니다([4.1](#41-개인정보의-안전성-확보조치-기준) 유의 사항). 프롬프트 내용은 기록하지 않습니다. |

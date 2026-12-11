@@ -98,6 +98,7 @@ shield doctor --compliance                         # 30 checks mapped to the Kor
 | Separation of duties | Admin roles `admin` / `operator` / `auditor`, one expiring token per person, source-network limits, a hash-chained audit trail with the token id and client address |
 | Administrator sign-on | A second factor per token (TOTP one-time codes, `shield totp`), or single sign-on with the identity provider's JWTs and role mapping (`admin.jwt`) |
 | Several instances | Blocks, releases and strikes shared between instances over an authenticated link (`cluster`) |
+| Web console | Optional page on the admin listener (`admin.console`, off by default): status, security events, access records, blocks, the audit trail and reload, with the same tokens, roles, second factor and audit trail as the command line; no external resource, Korean and English |
 | Access records | One record per API request: who, when, from where, route, model, verdict, tokens; never the prompt (`shield requests`, `GET /admin/requests`) |
 | Personal data in prompts | Request-side DLP: resident registration, card, phone, account, passport and licence numbers, e-mail, Korean postal addresses, labelled names, credentials, keywords; block, mask or record (`inbound.dlp`) |
 | User-facing notices | Block notices in Korean with a contact line (`messages`); error codes stay stable |
@@ -105,7 +106,7 @@ shield doctor --compliance                         # 30 checks mapped to the Kor
 | Evidence | Optional encrypted storage of the raw request of a detected attack, readable by the `admin` role only (`history.store_raw`) |
 | Delivery | Static x86_64 binary, rpm / deb (GPG-signed when built with a key), offline bundle with checksums, third-party licence list |
 
-What it does not have: clustering or shared state between instances, a web console, SSO / LDAP / MFA for administrators, and CC, GS or KCMVP certification. `shield doctor --compliance` is a checklist aid, not a certificate.
+What it does not have: CC, GS or KCMVP certification (`shield doctor --compliance` is a checklist aid, not a certificate); shared rate-limit counters, quotas or history between instances (only the block state is shared); SAML, direct LDAP / AD or FIDO2 for administrators (one-time codes and identity-provider JWTs only); configuration editing or token management in the web console; detection of personal names in free text (labelled names and postal addresses only).
 
 ## Unblocking a client (false positive or pentest)
 

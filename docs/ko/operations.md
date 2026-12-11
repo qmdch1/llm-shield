@@ -105,7 +105,7 @@ curl -sS -H @<(AUTH_AUDITOR) http://127.0.0.1:9000/admin/status
 | 필드 | 의미 |
 |---|---|
 | `ok` | 이력 저장 계층에 이상이 있거나 `components` 가 비어 있지 않으면 `false` |
-| `components[]` | 시작하지 못했거나 기능이 줄어든 채 동작 중인 구성 요소(`component`, `reason`). 예: 검사 모델 없음(`media_inspection`), SIEM 설정 오류(`siem`), 차단 상태 공유 시작 실패(`cluster`), 관리자 토큰의 2단계 인증 비밀 값 파일 문제(`admin_mfa`), SSO 키 문제(`admin_sso`), 관리 API·Egress 리스너 시작 실패. 정상이면 빈 목록 |
+| `components[]` | 시작하지 못했거나 기능이 줄어든 채 동작 중인 구성 요소(`component`, `reason`). 예: 검사 모델 없음(`media_inspection`), SIEM 설정 오류(`siem`), 차단 상태 공유 시작 실패(`cluster`), 관리자 토큰의 2단계 인증 비밀 값 파일 문제(`admin_mfa`), SSO 키 문제(`admin_sso`), TLS 없는 원격 주소에서의 웹 콘솔(`admin_console`), 관리 API·Egress 리스너 시작 실패. 정상이면 빈 목록 |
 | `history.mode` | `durable` 정상, `memory` 는 DB 를 열 수 없어 메모리에만 저장 중 |
 | `history.degraded`, `history.disk_low`, `history.integrity` | 저장 계층 상태. `integrity` 가 `ok` 가 아니면 [7.1](#71-무결성-검증) 을 수행합니다. |
 | `history.stats.dropped`, `write_failures`, `request_log_dropped` | 유실·실패 건수. 증가하면 조치합니다. |
@@ -150,6 +150,7 @@ scrape_configs:
 | `shield_active_blocks` | 현재 차단 수 |
 | `shield_notify_deliveries{status="dead"}` | 전달 실패한 알림 |
 | `shield_siem_target_connected`, `shield_siem_target_dropped_total`, `shield_siem_target_failed_total` | SIEM 전송 상태 |
+| `shield_cluster_peer_connected`, `shield_cluster_peer_queued`, `shield_cluster_peer_dropped_total`, `shield_cluster_peer_failed_total`, `shield_cluster_rejected_total` | 차단 상태 공유의 상태(`cluster` 설정 시. 기준은 [deployment-ha.md 3.1](deployment-ha.md#31-차단-상태-공유-cluster)) |
 | `shield_config_last_reload_successful` | 마지막 리로드 성공 여부 |
 | `shield_history_request_log_rows`, `shield_history_request_log_dropped_total` | 접속기록 건수, 대기열 초과로 버린 건수(증가하지 않아야 합니다) |
 | `shield_access_records_suppressed_total` | 상한을 넘어 기록하지 않은 거부 요청의 수([5.2](#52-접속기록-shield-requests-읽기)). 급증하면 잘못 설정된 클라이언트나 공격을 의심합니다. |

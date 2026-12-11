@@ -164,6 +164,8 @@ curl -sS -H @<(AUTH_AUDITOR) http://127.0.0.1:9000/admin/status
 | `peers[].last_sync` | 마지막으로 비교에 성공한 시각. `sync_interval` 보다 오래되면 확인합니다. |
 | `rejected`, `last_rejection` | 이 인스턴스가 거부한 메시지 수와 최근 사유. 늘면 비밀 값 불일치, 시각 차이, 허가되지 않은 접속 시도를 의심합니다. |
 
+같은 값이 Prometheus 메트릭으로도 나옵니다(`/admin/metrics?format=prometheus`): `shield_cluster_peer_connected{peer}`, `shield_cluster_peer_queued{peer}`, `shield_cluster_peer_sent_total{peer}`, `shield_cluster_peer_dropped_total{peer}`, `shield_cluster_peer_failed_total{peer}`, `shield_cluster_peer_received_total{peer}`, `shield_cluster_rejected_total`. 경보는 `shield_cluster_peer_connected` 가 0 인 상태의 지속, `dropped_total` 과 `rejected_total` 의 증가에 거는 것을 권장합니다.
+
 주의할 점:
 
 - **공유 비밀 값을 가진 사람은 모든 인스턴스에서 누구든 차단하고 해제할 수 있습니다.** 이력 DB 키와 같은 수준으로 보호하고, 유출이 의심되면 모든 인스턴스의 파일을 바꾸고 재시작하십시오(교체하는 동안 인스턴스 사이의 메시지는 거부됩니다).

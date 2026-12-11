@@ -103,6 +103,7 @@ OpenAI 호환 API 를 제공하는 서버를 지원합니다(Ollama, vLLM, llama
 | 실제 모델 서버와의 연동 | 시험용 모델 서버로 확인했습니다. 납품 환경의 모델 서버(vLLM, Ollama 등)와 모델로 [acceptance-test.md](acceptance-test.md) 를 수행하십시오. |
 | 성능 수치 | 개발 장비에서 측정한 값입니다([deployment-ha.md 6장](deployment-ha.md#6-성능-측정-결과)). 납품 장비의 값이 아닙니다. |
 | 이미지·음성 검사의 검수 | [acceptance-test.md](acceptance-test.md) 는 검사 모델 파일 확인(T-25)과 텍스트 첨부 문서의 차단(T-31)까지 다룹니다. 이미지(문자 인식)와 음성(음성 인식)을 실제 파일로 시험하는 항목은 포함되어 있지 않습니다. |
+| 웹 콘솔의 브라우저 호환성 | 개발 장비의 Chrome 한 가지 버전에서 루프백 주소로 로그인, 전체 화면, 수동 차단·해제, 로그아웃을 확인했습니다. Edge, Firefox, Safari 와 `admin.tls` 를 통한 원격 접속은 실제 브라우저로 확인하지 않았습니다. 사용할 브라우저로 [acceptance-test.md](acceptance-test.md) T-34 를 수행하십시오. |
 | `shield doctor --compliance` 의 의미 | 설정과 실행 호스트의 상태를 판정합니다. 실행 중인 서비스의 동작을 시험하지 않습니다. 따라서 `PASS` 는 기능이 실제로 동작한다는 증거가 아닙니다. 동작은 검수 절차로 확인합니다. |
 
 접속기록(`shield requests`, `GET /admin/requests`, SIEM 의 `request.log`), 요청 DLP(`inbound.dlp`), 차단 안내 문구(`messages`), 역할별 권한, SIEM 전송은 실제 실행 파일을 띄워 [data-protection.md](data-protection.md), [siem.md](siem.md), [admin-security.md](admin-security.md) 에 적힌 응답과 메시지를 확인했습니다.
@@ -131,8 +132,8 @@ OpenAI 호환 API 를 제공하는 서버를 지원합니다(Ollama, vLLM, llama
 
 ### 6.1 제공하지 않는 것
 
-- 웹 관리 콘솔(UI)이 없습니다. 관리는 `shield` 명령과 관리 API 로 합니다.
-- 관리자 다중 인증(MFA)과 사내 계정 시스템(AD, LDAP, SSO) 연동이 없습니다. 관리자 인증은 개인별 토큰입니다([admin-security.md](admin-security.md)).
+- 웹 콘솔은 조회와 차단·해제·리로드만 제공하는 선택 기능입니다(기본 꺼짐). 설정 편집, 토큰 관리, 보고서 출력, 자동 로그아웃은 없으며 그 작업은 `shield` 명령과 설정 파일로 합니다([admin-security.md 11장](admin-security.md#11-웹-콘솔)).
+- 관리자 2단계 인증은 TOTP 일회용 코드, SSO 는 사내 인증 서버가 발급한 JWT 를 받는 방식입니다. SAML, LDAP·AD 직접 연동, 로그인 리다이렉트 화면, FIDO2 보안 키는 없습니다([admin-security.md 12장](admin-security.md#12-한계)).
 - 형식이 없는 개인정보는 일부만 찾습니다. 요청·응답 DLP 는 정해진 형식의 값(주민등록번호, 카드번호 등), 한국 주소, 라벨이 붙은 성명(`성명: 홍길동`), 지정 키워드를 대상으로 하며, 라벨 없이 문장 속에 쓰인 이름은 찾지 못합니다([data-protection.md 9장](data-protection.md#9-한계)).
 - 인스턴스 사이에 공유되는 것은 차단 상태(차단·해제·위반 횟수)뿐이며 `cluster` 설정이 필요합니다. 속도 제한 카운터, 할당량, 위험 점수, 이력 DB 는 인스턴스마다 따로 유지합니다. 구성 방안은 [deployment-ha.md](deployment-ha.md) 를 참조하십시오.
 - CC 인증, GS 인증, KCMVP 검증을 보유하고 있지 않습니다. `shield doctor --compliance` 는 자체 점검 보조 도구이며 인증이나 법률 자문이 아닙니다.

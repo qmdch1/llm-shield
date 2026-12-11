@@ -173,6 +173,7 @@ Use an IP address as the target, or add the host name to `admin.allowed_hosts`. 
 | History | `shield_history_events`, `shield_history_request_log_rows`, `shield_history_queue_depth`, `shield_history_enqueued_total`, `shield_history_dropped_total`, `shield_history_write_failures_total`, `shield_history_request_log_dropped_total`, `shield_history_block_queue_depth`, `shield_history_block_dropped_total`, `shield_history_low_disk_dropped_total`, `shield_history_mode{mode}` |
 | Status | `shield_degraded` (1 while the history layer is degraded or an optional component is not running: see `components` in `/admin/status`), `shield_active_blocks` |
 | SIEM | `shield_siem_target_connected{target}`, `shield_siem_target_queued{target}`, `shield_siem_target_sent_total{target}`, `shield_siem_target_dropped_total{target}`, `shield_siem_target_failed_total{target}` |
+| Cluster | `shield_cluster_peer_connected{peer}`, `shield_cluster_peer_queued{peer}`, `shield_cluster_peer_sent_total{peer}`, `shield_cluster_peer_dropped_total{peer}`, `shield_cluster_peer_failed_total{peer}`, `shield_cluster_peer_received_total{peer}`, `shield_cluster_rejected_total` (with `cluster` configured) |
 | Access records | `shield_access_records_suppressed_total` (records of cheap refusals beyond the per-client allowance) |
 | Inspection cache | `shield_inspect_cache_hits_total`, `shield_inspect_cache_misses_total`, `shield_inspect_cache_evictions_total`, `shield_inspect_cache_bytes`, `shield_inspect_cache_capacity_bytes` |
 | Notifications | `shield_notify_deliveries{status}`, `shield_notify_targets`, `shield_notify_target_consecutive_failures{target_id}`, `shield_notify_target_circuit_open_until_timestamp_seconds{target_id}`, `shield_notify_backlog_dropped_total`, `shield_notify_given_up_total`, `shield_notify_rate_limited_total`, `shield_notify_bookkeeping_failures_total`, `shield_notify_backoff_remaining_seconds` |
@@ -623,6 +624,26 @@ admin:
 - Verified like `auth.jwt`: asymmetric signatures only, `iss`, `aud`, `exp`, `nbf`. The role is the highest one whose list holds a value of `role_claim`; no match is refused. A refused token is a 401 like any failed login (reason in the server log only).
 - Configured tokens are checked first and keep working next to single sign-on; `admin.allowed_ips` applies to both. `admin.jwt` needs a restart; keys that cannot be loaded turn single sign-on off only (component `admin_sso`).
 - Shield has no login page and cannot revoke an issued token before its `exp`: have the identity provider issue short-lived tokens for this audience.
+
+### Web console (`admin.console`)
+
+```yaml
+admin:
+  console:
+    enabled: true        # default false: every browser request to the admin API is refused
+    # language: ko       # initial language of the page (ko, en); default: messages.language
+```
+
+An optional page on the admin listener under `/console/`: overview (`/admin/status`, components that are not running, statistics), security events (with the stored raw request for the `admin` role, behind a confirmation), access records, blocks (list, history, manual block, release with a note), the audit trail (with chain verification) and configuration reload. A token sees the views of its role. Token management, second-factor enrolment and configuration editing stay with the configuration file and the `shield` commands.
+
+- **Nothing new on the server.** The page is five files embedded in the binary (about 130 KB, no external script, font or image, so it works in an air-gapped network) and calls the existing `/admin/*` API with the administrator's token. There is no console account, session, cookie or login endpoint: the source-address limits, the lockout, the token, the second factor, the role and the audit trail apply exactly as they do to the command line.
+- **Reaching it.** On the default loopback listener: `ssh -N -L 9000:127.0.0.1:9000 <admin>@<shield-host>`, then `http://127.0.0.1:9000/console/`. On a listener other hosts can reach, `admin.tls` is required: without it the console is not served, the proxy and the admin API run, and `shield --check` and `/admin/status` report the component `admin_console`. `admin.console` needs a restart.
+- **Signing in.** Paste the admin token (or the single sign-on token); a token with a second factor is asked for its one-time code. The token stays in the memory of that tab only (no cookie, no local or session storage): reloading or closing the page signs out.
+- **What a browser may send.** With the console on, the browser guard lets through only the console's own requests: a navigation to `/console/` (typed address, bookmark, reload; not a link from another site, not a frame), the page's scripts and style sheet, and API calls with `Sec-Fetch-Site: same-origin`, the header `X-Shield-Console: 1` and, when present, an `Origin` naming the request's own host. Other sites cannot produce these through the administrator's browser, no CORS header is sent, and the token is never attached by the browser on its own. Every console response carries a strict `Content-Security-Policy` (no inline script, nothing from another origin, no framing), `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and `Cache-Control: no-store`.
+- **Browsers.** Fetch Metadata is required (Chrome / Edge 76, Firefox 90, Safari 16.4 or later), and browsers send it only over HTTPS or to loopback addresses, which is why the two ways above are the only ones.
+- **What the console adds to the risk.** The administrator's browser becomes part of the admin path: a malicious extension or a compromised workstation can read the token from the tab. Use a dedicated browser profile without extensions, do not let the browser or a password manager store the token, and sign out when leaving (there is no idle sign-out). Signing out forgets the token in the tab; the second-factor session on the server lasts until `admin.mfa.session_minutes` have passed. For a console reached over the network, give every token a second factor (or use `require_amr`) and set `admin.allowed_ips`. If nobody needs the console, leave it off.
+
+Korean guide: [docs/ko/admin-security.md](ko/admin-security.md#11-웹-콘솔).
 
 ### Request-side DLP and block notices
 
