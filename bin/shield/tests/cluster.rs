@@ -384,6 +384,23 @@ fn blocks_releases_and_strikes_are_shared_between_two_instances() {
         assert_eq!(c["rejected"], 0, "{st}");
         assert_eq!(st["components"], serde_json::json!([]), "{st}");
     }
+    // And in the Prometheus metrics.
+    let (status, metrics) = http(
+        a.admin,
+        &format!(
+            "GET /admin/metrics?format=prometheus HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             Authorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            a.token
+        ),
+    );
+    assert_eq!(status, 200, "{metrics}");
+    for want in [
+        "shield_cluster_peer_connected{peer=\"shield-b\"} 1",
+        "shield_cluster_peer_dropped_total{peer=\"shield-b\"} 0",
+        "shield_cluster_rejected_total 0",
+    ] {
+        assert!(metrics.contains(want), "{want}:\n{metrics}");
+    }
     // The shared secret is in no log.
     for p in [&pa, &pb] {
         assert!(

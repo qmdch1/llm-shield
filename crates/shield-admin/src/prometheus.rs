@@ -254,6 +254,78 @@ const FAMILIES: &[Family] = &[
         sample: Sample::Number("/access_records/suppressed_refused_total"),
     },
     Family {
+        name: "shield_cluster_peer_connected",
+        kind: "gauge",
+        help: "1 while the last request to a cluster peer (send or comparison) succeeded.",
+        sample: Sample::PerItem {
+            pointer: "/cluster/peers",
+            id: "name",
+            label: "peer",
+            field: "connected",
+        },
+    },
+    Family {
+        name: "shield_cluster_peer_queued",
+        kind: "gauge",
+        help: "Block-state changes waiting to be sent to a cluster peer.",
+        sample: Sample::PerItem {
+            pointer: "/cluster/peers",
+            id: "name",
+            label: "peer",
+            field: "queued",
+        },
+    },
+    Family {
+        name: "shield_cluster_peer_sent_total",
+        kind: "counter",
+        help: "Block-state changes a cluster peer acknowledged.",
+        sample: Sample::PerItem {
+            pointer: "/cluster/peers",
+            id: "name",
+            label: "peer",
+            field: "sent",
+        },
+    },
+    Family {
+        name: "shield_cluster_peer_dropped_total",
+        kind: "counter",
+        help: "Block-state changes dropped because a peer's queue was full (blocks and releases are repaired by the next comparison).",
+        sample: Sample::PerItem {
+            pointer: "/cluster/peers",
+            id: "name",
+            label: "peer",
+            field: "dropped",
+        },
+    },
+    Family {
+        name: "shield_cluster_peer_failed_total",
+        kind: "counter",
+        help: "Failed requests to a cluster peer (send or comparison).",
+        sample: Sample::PerItem {
+            pointer: "/cluster/peers",
+            id: "name",
+            label: "peer",
+            field: "failed",
+        },
+    },
+    Family {
+        name: "shield_cluster_peer_received_total",
+        kind: "counter",
+        help: "Changes received from a cluster peer that changed the state here.",
+        sample: Sample::PerItem {
+            pointer: "/cluster/peers",
+            id: "name",
+            label: "peer",
+            field: "received",
+        },
+    },
+    Family {
+        name: "shield_cluster_rejected_total",
+        kind: "counter",
+        help: "Messages the cluster listener refused (signature, timestamp, replay, unknown sender, size, throttling).",
+        sample: Sample::Number("/cluster/rejected"),
+    },
+    Family {
         name: "shield_siem_target_connected",
         kind: "gauge",
         help: "1 while a syslog (SIEM) target is connected (udp: once its socket exists).",

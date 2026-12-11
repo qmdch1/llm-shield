@@ -1,6 +1,7 @@
-//! The second factor (one-time codes) and single sign-on of the admin API
-//! of a running `shield`, through the real commands: `shield totp`,
-//! `--otp`, `shield reload`, `shield --check`, `/admin/status`.
+//! The second factor (one-time codes), single sign-on and the web console
+//! of the admin API of a running `shield`, through the real commands:
+//! `shield totp`, `--otp`, `shield reload`, `shield --check`,
+//! `/admin/status`, `/console/`.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -567,5 +568,190 @@ fn single_sign_on_with_identity_provider_tokens() {
         (status, &body["reason"]),
         (403, &json!("insufficient_role")),
         "{body}"
+    );
+}
+
+/// One request to the admin listener with the given request line and
+/// header lines; returns (status, head, body).
+fn raw(admin: u16, request_line: &str, headers: &str) -> (u16, String, String) {
+    let mut s = TcpStream::connect(("127.0.0.1", admin)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    s.write_all(
+        format!("{request_line} HTTP/1.1\r\nHost: 127.0.0.1:{admin}\r\n{headers}Connection: close\r\n\r\n")
+            .as_bytes(),
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).unwrap();
+    let out = String::from_utf8_lossy(&out).into_owned();
+    let status = out
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let (head, body) = out.split_once("\r\n\r\n").unwrap_or((&out, ""));
+    (status, head.to_ascii_lowercase(), body.to_string())
+}
+
+/// What a browser sends when the operator types the console address.
+const NAVIGATE: &str =
+    "User-Agent: Mozilla/5.0\r\nSec-Fetch-Site: none\r\nSec-Fetch-Mode: navigate\r\n\
+                        Sec-Fetch-Dest: document\r\nAccept: text/html\r\n";
+
+#[test]
+fn the_web_console_is_off_by_default_and_same_origin_only_when_on() {
+    let t = Tmp::new();
+    let (api, admin) = (free_port(), free_port());
+    let (cfg, token) = config(&t, api, admin);
+
+    // Off (the default): the page is not served and a browser gets
+    // nothing from the admin API, as before.
+    {
+        let p = Proc::start(&cfg);
+        let (status, _, body) = raw(admin, "GET /console/", NAVIGATE);
+        assert_eq!(status, 403, "{body}\n{}", p.log());
+        assert!(body.contains("browser_request"), "{body}");
+    }
+
+    edit(&cfg, |y| {
+        let console: serde_yaml::Value =
+            serde_yaml::from_str("{ enabled: true, language: ko }").unwrap();
+        admin_section(y).insert("console".into(), console);
+    });
+    let check = shield(&["--check", "--config", &cfg]);
+    assert!(
+        check.status.success() && !text(&check.stderr).contains("admin_console"),
+        "{}",
+        text(&check.stderr)
+    );
+    let p = Proc::start(&cfg);
+    p.wait_log("admin web console enabled");
+
+    // The page: served to a typed address, with the headers that pin it
+    // down, and nothing from another origin in it.
+    let (status, head, body) = raw(admin, "GET /console/", NAVIGATE);
+    assert_eq!(status, 200, "{head}\n{}", p.log());
+    assert!(head.contains("content-type: text/html"), "{head}");
+    for want in [
+        "content-security-policy: default-src 'none'",
+        "frame-ancestors 'none'",
+        "x-frame-options: deny",
+        "cache-control: no-store",
+        "x-content-type-options: nosniff",
+    ] {
+        assert!(head.contains(want), "{want}: {head}");
+    }
+    assert!(
+        body.contains("/console/app.js") && !body.contains("http://") && !body.contains("https://"),
+        "{body}"
+    );
+    let (status, _, body) = raw(
+        admin,
+        "GET /console/config.json",
+        "User-Agent: Mozilla/5.0\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: cors\r\n\
+         Sec-Fetch-Dest: empty\r\nX-Shield-Console: 1\r\n",
+    );
+    assert_eq!(status, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["language"], json!("ko"), "{v}");
+    assert_eq!(v["version"], json!(env!("CARGO_PKG_VERSION")), "{v}");
+
+    // The page's own API call: same origin, the console header, the token.
+    let same_origin = format!(
+        "User-Agent: Mozilla/5.0\r\nOrigin: http://127.0.0.1:{admin}\r\nSec-Fetch-Site: same-origin\r\n\
+         Sec-Fetch-Mode: cors\r\nSec-Fetch-Dest: empty\r\nX-Shield-Console: 1\r\n\
+         Authorization: Bearer {token}\r\n"
+    );
+    let (status, _, body) = raw(admin, "GET /admin/whoami", &same_origin);
+    assert_eq!(status, 200, "{body}\n{}", p.log());
+    assert!(body.contains("\"role\":\"admin\""), "{body}");
+
+    // Everything else a browser can send stays refused, with a valid
+    // token too: another site, another origin, no console header, a
+    // navigation to the API, a link from another site to the page.
+    for (what, line, headers) in [
+        (
+            "cross-site fetch",
+            "GET /admin/whoami",
+            same_origin.replace("Sec-Fetch-Site: same-origin", "Sec-Fetch-Site: cross-site"),
+        ),
+        (
+            "another origin",
+            "GET /admin/whoami",
+            same_origin.replace(
+                &format!("Origin: http://127.0.0.1:{admin}"),
+                "Origin: http://evil.example",
+            ),
+        ),
+        (
+            "no console header",
+            "GET /admin/whoami",
+            same_origin.replace("X-Shield-Console: 1\r\n", ""),
+        ),
+        (
+            "navigation to the API",
+            "GET /admin/status",
+            format!("{NAVIGATE}Authorization: Bearer {token}\r\n"),
+        ),
+        (
+            "link from another site",
+            "GET /console/",
+            NAVIGATE.replace("Sec-Fetch-Site: none", "Sec-Fetch-Site: cross-site"),
+        ),
+    ] {
+        let (status, _, body) = raw(admin, line, &headers);
+        assert_eq!(status, 403, "{what}: {body}");
+    }
+    // The command line is unaffected.
+    let o = shield(&["blocks", "--config", &cfg]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    // The console's API call is in the audit trail like any other.
+    let (_, log) = admin_get(admin, &token, "/admin/audit/access-log?limit=20", "");
+    assert!(
+        log["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["endpoint"] == "GET /admin/whoami" && r["status"] == 200),
+        "{log}"
+    );
+}
+
+/// A console beyond loopback needs TLS: without it the page is not served
+/// (reported), and the admin API and the proxy run.
+#[test]
+fn the_console_is_not_served_in_clear_text_beyond_loopback() {
+    let t = Tmp::new();
+    let (api, admin) = (free_port(), free_port());
+    let (cfg, _token) = config(&t, api, admin);
+    edit(&cfg, |y| {
+        let a = admin_section(y);
+        a.insert("allow_non_loopback".into(), true.into());
+        a.insert(
+            "console".into(),
+            serde_yaml::from_str("{ enabled: true }").unwrap(),
+        );
+        y.as_mapping_mut()
+            .unwrap()
+            .get_mut("listen")
+            .unwrap()
+            .as_mapping_mut()
+            .unwrap()
+            .insert("admin".into(), format!("0.0.0.0:{admin}").into());
+    });
+    let check = shield(&["--check", "--config", &cfg]);
+    let err = text(&check.stderr);
+    assert!(check.status.success(), "{err}");
+    assert!(
+        err.contains("error: admin_console will not be started") && err.contains("admin.tls"),
+        "{err}"
+    );
+    let p = Proc::start(&cfg);
+    let (status, _, body) = raw(admin, "GET /console/", NAVIGATE);
+    assert_eq!(status, 403, "{body}\n{}", p.log());
+    assert!(
+        !p.log().contains("admin web console enabled"),
+        "{}",
+        p.log()
     );
 }

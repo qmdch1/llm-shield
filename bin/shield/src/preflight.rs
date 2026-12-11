@@ -46,6 +46,8 @@ pub const CLUSTER: &str = "cluster";
 pub const ADMIN_MFA: &str = "admin_mfa";
 /// Single sign-on of the admin API (`admin.jwt`).
 pub const ADMIN_SSO: &str = "admin_sso";
+/// The web console of the admin API (`admin.console`).
+pub const ADMIN_CONSOLE: &str = "admin_console";
 
 /// Shortest `SHIELD_ADMIN_TOKEN` the admin API accepts.
 pub const MIN_ENV_TOKEN_CHARS: usize = 16;
@@ -152,6 +154,16 @@ impl Preflight {
                             t.id
                         ),
                     ));
+                }
+            }
+            // The web console is not served in clear text beyond loopback
+            // (the admin API itself keeps running).
+            if cfg.admin.console.enabled {
+                if let Some(addr) = cfg.listen.admin {
+                    let tls = cfg.admin.tls.as_ref().is_some_and(|t| t.enabled);
+                    if let Err(why) = shield_admin::console::serve_check(addr, tls) {
+                        p.disabled.push((ADMIN_CONSOLE, why));
+                    }
                 }
             }
             // Single sign-on: unusable key files turn it off, nothing else.

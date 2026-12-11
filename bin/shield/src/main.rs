@@ -1000,6 +1000,29 @@ async fn run(path: &Path, config: Config, pf: Preflight) -> anyhow::Result<()> {
                 });
             let access = admin_state.access();
             let (acceptor, swap) = tls.unzip();
+            // The web console (`admin.console`): a static page served by
+            // this listener. Off unless configured; never in clear text
+            // beyond loopback (the pre-flight reported that, and the API
+            // runs without the page).
+            let admin_state = if config.admin.console.enabled
+                && shield_admin::console::serve_check(addr, acceptor.is_some()).is_ok()
+            {
+                tracing::info!("admin web console enabled at /console/ on the admin listener");
+                admin_state.with_console(
+                    shield_admin::console::ConsoleSettings::from_config(
+                        &config.admin.console,
+                        config.messages.language,
+                        config
+                            .cluster
+                            .node
+                            .clone()
+                            .or_else(|| config.notify.node.clone()),
+                    )
+                    .with_version(env!("CARGO_PKG_VERSION")),
+                )
+            } else {
+                admin_state
+            };
             match start_admin(&config, addr, admin_state, acceptor, drain, stop_rx.clone()).await {
                 Ok(t) => {
                     if let Some(swap) = swap {
