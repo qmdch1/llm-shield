@@ -928,10 +928,35 @@ mod command_runner {
     use super::*;
     use shield_block::kernel::CommandRunner;
 
+    /// An executable shell script `name` in `dir`.
+    ///
+    /// The file is written by a child process, never by this one. A
+    /// descriptor that this process holds open for writing is inherited by
+    /// every child another test thread forks at that moment (until that
+    /// child's `exec` closes it), and executing the script while such a
+    /// child exists fails with ETXTBSY, "Text file busy": the runner under
+    /// test then reported a spawn error instead of the failure or timeout
+    /// the test was about (seen on a loaded CI runner).
     fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
         let p = dir.join(name);
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut sh = Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(&p)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        sh.stdin
+            .take()
+            .unwrap()
+            .write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
+            .unwrap();
+        assert!(sh.wait().unwrap().success(), "writing {}", p.display());
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
         p
     }
 

@@ -24,6 +24,11 @@ updates:
       # Remove when tract moves to metrics 0.25.
       - dependency-name: "metrics"
         versions: [">=0.25"]
+      # shield-media uses weezl (PDF LZW) because it is in the tree already:
+      # gif 0.14 (through image) depends on weezl ^0.1, so 0.2 here would add
+      # a second copy of the crate. Remove when image / gif move to weezl 0.2.
+      - dependency-name: "weezl"
+        versions: [">=0.2"]
   - package-ecosystem: docker
     directory: "/"
     schedule:

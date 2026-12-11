@@ -28,7 +28,6 @@
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::net::IpAddr;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -435,8 +434,22 @@ impl Netns {
             line.push_str(&format!(" '{part}'"));
         }
         let p = self.dir.path().join(name);
-        std::fs::write(&p, format!("#!/bin/sh\n{line} \"$@\"\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Written by a child process, not by this one: a descriptor open
+        // for writing here would be inherited by children that other test
+        // threads fork at that moment, and executing the script meanwhile
+        // fails with ETXTBSY ("Text file busy").
+        let mut sh = std::process::Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(&p)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(
+            &mut sh.stdin.take().unwrap(),
+            format!("#!/bin/sh\n{line} \"$@\"\n").as_bytes(),
+        )
+        .unwrap();
+        assert!(sh.wait().unwrap().success(), "writing {}", p.display());
         p
     }
 
