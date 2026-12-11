@@ -1,0 +1,573 @@
+/*
+ * LLM Shield admin console: logic without the DOM (permissions, query
+ * strings, time formatting, validation, error messages, the API client).
+ *
+ * Loaded by the page as a classic script (global `ShieldCore`) and by the
+ * Node tests with require(). No dependencies, no build step.
+ */
+(function (root, factory) {
+  'use strict';
+  if (typeof module === 'object' && module.exports) {
+    module.exports = factory();
+  } else {
+    root.ShieldCore = factory();
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+  'use strict';
+
+  // ------------------------------------------------------------ permissions
+
+  /** Permission strings (`GET /admin/whoami` -> `permissions`) per action. */
+  const ACTIONS = {
+    status: 'GET /admin/status',
+    stats: 'GET /admin/stats',
+    events: 'GET /admin/events',
+    eventDetail: 'GET /admin/events/{id}',
+    eventRaw: 'GET /admin/events/{id}/raw',
+    requests: 'GET /admin/requests',
+    blocksActive: 'GET /admin/blocks',
+    blocksHistory: 'GET /admin/blocks/history',
+    blockCreate: 'POST /admin/blocks',
+    blockRelease: 'POST /admin/blocks/{target}/release',
+    blockForgive: 'POST /admin/blocks/{target}/forgive',
+    accessLog: 'GET /admin/audit/access-log',
+    verify: 'GET /admin/audit/verify',
+    reload: 'POST /admin/reload'
+  };
+
+  /** Views in menu order, each shown when the token may use any of `any`. */
+  const VIEWS = [
+    { id: 'overview', any: ['status', 'stats'] },
+    { id: 'events', any: ['events'] },
+    { id: 'requests', any: ['requests'] },
+    { id: 'blocks', any: ['blocksActive', 'blocksHistory'] },
+    { id: 'audit', any: ['accessLog', 'verify'] },
+    { id: 'reload', any: ['reload'] }
+  ];
+
+  /**
+   * What a signed-in token may do, from the `GET /admin/whoami` answer:
+   * `{views: [...ids], can: {action: bool}}`. Unknown or malformed input
+   * gives nothing.
+   */
+  function capabilities(me) {
+    const perms = new Set();
+    if (me && Array.isArray(me.permissions)) {
+      for (const p of me.permissions) {
+        if (typeof p === 'string') perms.add(p);
+      }
+    }
+    const can = {};
+    for (const name of Object.keys(ACTIONS)) can[name] = perms.has(ACTIONS[name]);
+    // The stored raw request can hold personal data: admin role only, on
+    // top of the permission.
+    can.eventRaw = can.eventRaw && !!me && me.role === 'admin';
+    const views = VIEWS.filter(function (v) {
+      return v.any.some(function (a) { return can[a]; });
+    }).map(function (v) { return v.id; });
+    return { views: views, can: can };
+  }
+
+  // ------------------------------------------------------------ query strings
+
+  /**
+   * `?k=v&...` of the non-empty values of `params` (strings are trimmed;
+   * null, undefined, '' and non-finite numbers are left out), in key order
+   * of the object. '' when nothing is left.
+   */
+  function buildQuery(params) {
+    const parts = [];
+    for (const key of Object.keys(params || {})) {
+      let v = params[key];
+      if (v === undefined || v === null) continue;
+      if (typeof v === 'number') {
+        if (!Number.isFinite(v)) continue;
+        v = String(v);
+      } else if (typeof v === 'boolean') {
+        v = v ? 'true' : 'false';
+      } else if (typeof v !== 'string') {
+        continue;
+      }
+      v = v.trim();
+      if (v === '') continue;
+      parts.push(encodeURIComponent(key) + '=' + encodeURIComponent(v));
+    }
+    return parts.length ? '?' + parts.join('&') : '';
+  }
+
+  /**
+   * One path segment for an API URL. Refuses the empty segment and the dot
+   * segments, which a browser would resolve to another path.
+   */
+  function pathSegment(value) {
+    const s = String(value);
+    if (s === '' || s === '.' || s === '..') {
+      throw new Error('invalid path segment');
+    }
+    return encodeURIComponent(s);
+  }
+
+  // ------------------------------------------------------------ time
+
+  const PRESETS = { '1h': 3600, '24h': 86400, '7d': 604800, '30d': 2592000 };
+
+  function pad(n, width) {
+    let s = String(n);
+    while (s.length < (width || 2)) s = '0' + s;
+    return s;
+  }
+
+  /** RFC 3339 UTC without fractions, e.g. `2026-12-10T03:41:35Z`. */
+  function toIso(ms) {
+    const d = new Date(ms);
+    return d.getUTCFullYear() + '-' + pad(d.getUTCMonth() + 1) + '-' + pad(d.getUTCDate()) +
+      'T' + pad(d.getUTCHours()) + ':' + pad(d.getUTCMinutes()) + ':' + pad(d.getUTCSeconds()) + 'Z';
+  }
+
+  function parseTime(iso) {
+    if (typeof iso !== 'string' || iso === '') return NaN;
+    return Date.parse(iso);
+  }
+
+  /** Minutes east of UTC of the browser's zone at `ms`. */
+  function localOffset(ms) {
+    return -new Date(ms).getTimezoneOffset();
+  }
+
+  function stamp(ms) {
+    const d = new Date(ms);
+    return d.getUTCFullYear() + '-' + pad(d.getUTCMonth() + 1) + '-' + pad(d.getUTCDate()) + ' ' +
+      pad(d.getUTCHours()) + ':' + pad(d.getUTCMinutes()) + ':' + pad(d.getUTCSeconds());
+  }
+
+  /**
+   * `YYYY-MM-DD HH:MM:SS` in local time (`offsetMinutes` east of UTC;
+   * default: the browser's zone). A value that does not parse is returned
+   * as given; empty values give ''.
+   */
+  function formatLocal(iso, offsetMinutes) {
+    const ms = parseTime(iso);
+    if (Number.isNaN(ms)) return typeof iso === 'string' ? iso : '';
+    const off = typeof offsetMinutes === 'number' ? offsetMinutes : localOffset(ms);
+    return stamp(ms + off * 60000);
+  }
+
+  /** `YYYY-MM-DD HH:MM:SS UTC`, or the value as given when it does not parse. */
+  function formatUtc(iso) {
+    const ms = parseTime(iso);
+    if (Number.isNaN(ms)) return typeof iso === 'string' ? iso : '';
+    return stamp(ms) + ' UTC';
+  }
+
+  /** `UTC+09:00`, `UTC-04:30`, `UTC+00:00`. */
+  function offsetLabel(offsetMinutes) {
+    const sign = offsetMinutes < 0 ? '-' : '+';
+    const m = Math.abs(offsetMinutes);
+    return 'UTC' + sign + pad(Math.floor(m / 60)) + ':' + pad(m % 60);
+  }
+
+  /**
+   * The value of a `datetime-local` input (`YYYY-MM-DDTHH:MM[:SS]`, local
+   * time) as RFC 3339 UTC, or null when it is not one.
+   */
+  function localInputToIso(value, offsetMinutes) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(String(value || ''));
+    if (!m) return null;
+    const y = +m[1], mo = +m[2], d = +m[3], h = +m[4], mi = +m[5], s = +(m[6] || 0);
+    if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || s > 59) return null;
+    const asUtc = Date.UTC(y, mo - 1, d, h, mi, s);
+    const off = typeof offsetMinutes === 'number'
+      ? offsetMinutes
+      : -new Date(y, mo - 1, d, h, mi, s).getTimezoneOffset();
+    return toIso(asUtc - off * 60000);
+  }
+
+  /**
+   * `from` / `to` of a time-range choice: a preset (`1h`, `24h`, `7d`,
+   * `30d`), `all`, or `custom` with `datetime-local` values. Returns
+   * `{from?, to?}` or `{error: 'form.range_invalid'}`.
+   */
+  function rangeQuery(preset, custom, nowMs, offsetMinutes) {
+    if (Object.prototype.hasOwnProperty.call(PRESETS, preset)) {
+      return { from: toIso(nowMs - PRESETS[preset] * 1000) };
+    }
+    if (preset === 'custom') {
+      const c = custom || {};
+      const out = {};
+      if (c.from) {
+        out.from = localInputToIso(c.from, offsetMinutes);
+        if (!out.from) return { error: 'form.range_invalid' };
+      }
+      if (c.to) {
+        out.to = localInputToIso(c.to, offsetMinutes);
+        if (!out.to) return { error: 'form.range_invalid' };
+      }
+      if (out.from && out.to && Date.parse(out.from) > Date.parse(out.to)) {
+        return { error: 'form.range_invalid' };
+      }
+      return out;
+    }
+    return {};
+  }
+
+  /** `1d2h`, `23h59m`, `5m`, `40s` (as the `shield` commands print it). */
+  function humanSecs(secs) {
+    const s0 = Math.max(0, Math.floor(secs));
+    const d = Math.floor(s0 / 86400), h = Math.floor(s0 % 86400 / 3600);
+    const m = Math.floor(s0 % 3600 / 60), s = s0 % 60;
+    if (d === 0 && h === 0 && m === 0) return s + 's';
+    if (d === 0 && h === 0) return m + 'm';
+    if (d === 0) return m === 0 ? h + 'h' : h + 'h' + m + 'm';
+    return h === 0 ? d + 'd' : d + 'd' + h + 'h';
+  }
+
+  /** Seconds from `now` until `iso` (negative when past); NaN when unparsable. */
+  function secondsUntil(iso, nowMs) {
+    const ms = parseTime(iso);
+    if (Number.isNaN(ms)) return NaN;
+    return Math.floor((ms - nowMs) / 1000);
+  }
+
+  // ------------------------------------------------------------ validation
+
+  /** Longest manual block with an explicit duration (as the admin API). */
+  const MAX_BLOCK_SECS = 10 * 365 * 24 * 3600;
+  /** Longest reason / note (characters), as the admin API. */
+  const MAX_NOTE = 500;
+
+  /**
+   * Seconds from `30s`, `15m`, `24h`, `7d`, `2w`, combinations such as
+   * `1h30m`, or a plain number of seconds (the `shield block --for`
+   * syntax). null when invalid, zero or longer than 10 years.
+   */
+  function parseDuration(text) {
+    const s = String(text || '').trim();
+    if (s === '') return null;
+    let total = 0;
+    if (/^\d+$/.test(s)) {
+      total = Number(s);
+    } else {
+      const re = /(\d+)([smhdw])/g;
+      const units = { s: 1, m: 60, h: 3600, d: 86400, w: 604800 };
+      let consumed = 0;
+      let m;
+      while ((m = re.exec(s)) !== null) {
+        if (m.index !== consumed) return null;
+        consumed = re.lastIndex;
+        total += Number(m[1]) * units[m[2]];
+      }
+      if (consumed !== s.length || consumed === 0) return null;
+    }
+    if (!Number.isSafeInteger(total) || total <= 0 || total > MAX_BLOCK_SECS) return null;
+    return total;
+  }
+
+  function isIpv4(s) {
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s);
+    return !!m && m.slice(1).every(function (p) { return Number(p) <= 255; });
+  }
+
+  function isIpv6(s) {
+    if (!/^[0-9A-Fa-f:.]+$/.test(s) || s.indexOf(':') < 0) return false;
+    const colons = s.split(':').length - 1;
+    return colons >= 2 && colons <= 7 && s.indexOf(':::') < 0;
+  }
+
+  /**
+   * A block target as the admin API takes it: `ip:<address>`,
+   * `key:<id>`, `user:<id>`, or a bare IP address (made `ip:...`). null
+   * when it is none of these (the API checks the details).
+   */
+  function normalizeTarget(text) {
+    const s = String(text || '').trim();
+    if (/^(ip|key|user):\S/.test(s)) return s;
+    const bare = s.replace(/^\[/, '').replace(/\]$/, '');
+    if (isIpv4(bare) || isIpv6(bare)) return 'ip:' + bare;
+    return null;
+  }
+
+  /** Characters (code points) of `s`. */
+  function charCount(s) {
+    return Array.from(String(s)).length;
+  }
+
+  /**
+   * A mandatory free-text reason or note: `{ok: true, value}` (trimmed) or
+   * `{ok: false, key}` with the message key.
+   */
+  function checkNote(text) {
+    const s = String(text || '').trim();
+    if (s === '') return { ok: false, key: 'form.note_required' };
+    if (charCount(s) > MAX_NOTE) return { ok: false, key: 'form.note_too_long' };
+    return { ok: true, value: s };
+  }
+
+  /** A pasted token: trimmed, visible ASCII only (it goes into a header). */
+  function checkToken(text) {
+    const s = String(text || '').trim();
+    if (s === '') return { ok: false, key: 'err.token_missing' };
+    if (!/^[\x21-\x7e]+$/.test(s)) return { ok: false, key: 'err.token_format' };
+    return { ok: true, value: s };
+  }
+
+  /** A one-time code: six digits (spaces are ignored). */
+  function checkOtp(text) {
+    const s = String(text || '').replace(/\s+/g, '');
+    if (!/^\d{6}$/.test(s)) return { ok: false, key: 'err.otp_format' };
+    return { ok: true, value: s };
+  }
+
+  // ------------------------------------------------------------ display
+
+  // Controls, bidi overrides / isolates, zero-width and line-separator
+  // characters: they hide or reorder text (event fields come from
+  // clients). The same set as the `shield` commands neutralise.
+  const UNSAFE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2028\u2029\u2060-\u2064\u2066-\u2069\ufeff]/g;
+  const UNSAFE_LINE = /[\t\n]/g;
+
+  /**
+   * Text for display: unsafe characters become a space; with
+   * `multiline` false (default) new lines and tabs too.
+   */
+  function clean(value, multiline) {
+    let s = String(value);
+    s = s.replace(UNSAFE, ' ');
+    if (!multiline) s = s.replace(UNSAFE_LINE, ' ');
+    return s;
+  }
+
+  /** At most `max` characters, with an ellipsis when cut. */
+  function truncate(s, max) {
+    const chars = Array.from(String(s));
+    if (chars.length <= max) return chars.join('');
+    return chars.slice(0, Math.max(0, max - 1)).join('') + '\u2026';
+  }
+
+  /** A cell value: '-' for null / undefined / '', else cleaned text. */
+  function display(value) {
+    if (value === undefined || value === null || value === '') return '-';
+    if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+    if (typeof value === 'string') return clean(value);
+    return clean(JSON.stringify(value));
+  }
+
+  // ------------------------------------------------------------ i18n
+
+  /**
+   * `dict[lang][key]` with `{name}` placeholders filled from `params`
+   * (missing language: English; missing key: the key itself).
+   */
+  function translate(dict, lang, key, params) {
+    const table = dict[lang] || dict.en || {};
+    let s = Object.prototype.hasOwnProperty.call(table, key) ? table[key] : key;
+    if (params) {
+      s = s.replace(/\{([a-z_]+)\}/g, function (all, name) {
+        return Object.prototype.hasOwnProperty.call(params, name) && params[name] !== undefined &&
+          params[name] !== null ? String(params[name]) : all;
+      });
+    }
+    return s;
+  }
+
+  // ------------------------------------------------------------ errors
+
+  /** An API answer other than 2xx (or no answer at all). */
+  function ApiError(status, body, retryAfter) {
+    this.name = 'ApiError';
+    this.status = status;
+    this.body = body && typeof body === 'object' ? body : null;
+    this.retryAfter = retryAfter || null;
+    this.message = 'admin API answered ' + status;
+  }
+  ApiError.prototype = Object.create(Error.prototype);
+  ApiError.prototype.constructor = ApiError;
+
+  function serverText(body) {
+    return body && typeof body.error === 'string' ? body.error : '';
+  }
+
+  /**
+   * What to tell the user about an error: `{key, params, signOut,
+   * needOtp}`. `signOut`: the session is over (sign-in view);
+   * `needOtp`: show the one-time code field (the token is kept for it).
+   *
+   * The three answers of the second factor (401): `otp_required` (no
+   * code and no second-factor session) and `otp_invalid` (wrong, malformed
+   * or used code; counts toward the lockout) ask for a code;
+   * `otp_unavailable` (the token's secret file is unusable on the server)
+   * cannot be fixed in the console: the token is dropped and the message
+   * says that an administrator must fix the server.
+   */
+  function describeError(err) {
+    if (!err || err.status === undefined || err.status === 0) {
+      return { key: 'err.network', params: {}, signOut: false, needOtp: false };
+    }
+    const body = err.body || {};
+    const msg = serverText(body);
+    const out = { key: 'err.http', params: { status: err.status, message: msg }, signOut: false, needOtp: false };
+    switch (err.status) {
+      case 401:
+        out.signOut = true;
+        if (msg === 'otp_required') {
+          out.key = 'err.otp_required';
+          out.needOtp = true;
+        } else if (msg === 'otp_invalid') {
+          out.key = 'err.otp_invalid';
+          out.needOtp = true;
+        } else if (msg === 'otp_unavailable') {
+          out.key = 'err.otp_unavailable';
+        } else {
+          out.key = 'err.unauthorized';
+        }
+        return out;
+      case 403: {
+        const reasons = {
+          insufficient_role: 'err.insufficient_role',
+          token_ip_not_allowed: 'err.token_ip_not_allowed',
+          ip_not_allowed: 'err.ip_not_allowed',
+          browser_request: 'err.browser_request',
+          host_not_allowed: 'err.host_not_allowed'
+        };
+        const r = typeof body.reason === 'string' ? body.reason : '';
+        out.key = Object.prototype.hasOwnProperty.call(reasons, r) ? reasons[r] : 'err.forbidden';
+        out.params = {
+          role: typeof body.role === 'string' ? body.role : '?',
+          required: typeof body.required_role === 'string' ? body.required_role : '?'
+        };
+        return out;
+      }
+      case 404:
+        out.key = 'err.not_found';
+        return out;
+      case 400:
+        out.key = 'err.bad_request';
+        return out;
+      case 422:
+        out.key = 'err.rejected';
+        return out;
+      case 429: {
+        const n = parseInt(err.retryAfter, 10);
+        out.params.seconds = Number.isFinite(n) && n > 0 ? n : 60;
+        out.key = /failed authentication/i.test(msg) ? 'err.locked' : 'err.busy';
+        return out;
+      }
+      case 503:
+        out.key = 'err.unavailable';
+        return out;
+      default:
+        return out;
+    }
+  }
+
+  // ------------------------------------------------------------ API client
+
+  /** Options of every request: no cookie, no cache, no referrer, no redirect. */
+  function fetchInit(method, headers, body) {
+    const init = {
+      method: method,
+      headers: headers,
+      cache: 'no-store',
+      credentials: 'omit',
+      mode: 'same-origin',
+      referrerPolicy: 'no-referrer',
+      redirect: 'error'
+    };
+    if (body !== undefined) init.body = body;
+    return init;
+  }
+
+  async function readJson(res) {
+    let text = '';
+    try {
+      text = await res.text();
+    } catch (e) {
+      return null;
+    }
+    if (!text) return null;
+    try {
+      return JSON.parse(text);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function send(fetchFn, url, init) {
+    let res;
+    try {
+      res = await fetchFn(url, init);
+    } catch (e) {
+      throw new ApiError(0, null, null);
+    }
+    const data = await readJson(res);
+    if (res.ok) return { status: res.status, data: data };
+    const retry = res.headers && typeof res.headers.get === 'function' ? res.headers.get('Retry-After') : null;
+    throw new ApiError(res.status, data, retry);
+  }
+
+  /** `GET /console/config.json` (no token). */
+  function fetchConfig(fetchFn) {
+    return send(fetchFn, '/console/config.json',
+      fetchInit('GET', { 'Accept': 'application/json', 'X-Shield-Console': '1' }));
+  }
+
+  /**
+   * The admin API client. `credentials()` returns `{token, otp}` at call
+   * time (the code only while it is still to be sent). Each call resolves
+   * to `{status, data}` or rejects with an ApiError.
+   */
+  function createClient(fetchFn, credentials) {
+    function call(method, path, query, body) {
+      const c = credentials() || {};
+      if (!c.token) return Promise.reject(new ApiError(401, { error: 'unauthorized' }, null));
+      const headers = {
+        'Accept': 'application/json',
+        'Authorization': 'Bearer ' + c.token,
+        'X-Shield-Console': '1'
+      };
+      if (c.otp) headers['X-Shield-OTP'] = c.otp;
+      let payload;
+      if (body !== undefined) {
+        headers['Content-Type'] = 'application/json';
+        payload = JSON.stringify(body);
+      }
+      return send(fetchFn, path + buildQuery(query), fetchInit(method, headers, payload));
+    }
+    return {
+      get: function (path, query) { return call('GET', path, query); },
+      post: function (path, body) { return call('POST', path, undefined, body === undefined ? {} : body); }
+    };
+  }
+
+  return {
+    ACTIONS: ACTIONS,
+    VIEWS: VIEWS,
+    PRESETS: PRESETS,
+    MAX_NOTE: MAX_NOTE,
+    MAX_BLOCK_SECS: MAX_BLOCK_SECS,
+    capabilities: capabilities,
+    buildQuery: buildQuery,
+    pathSegment: pathSegment,
+    toIso: toIso,
+    formatLocal: formatLocal,
+    formatUtc: formatUtc,
+    offsetLabel: offsetLabel,
+    localOffset: localOffset,
+    localInputToIso: localInputToIso,
+    rangeQuery: rangeQuery,
+    humanSecs: humanSecs,
+    secondsUntil: secondsUntil,
+    parseDuration: parseDuration,
+    normalizeTarget: normalizeTarget,
+    checkNote: checkNote,
+    checkToken: checkToken,
+    checkOtp: checkOtp,
+    clean: clean,
+    truncate: truncate,
+    display: display,
+    translate: translate,
+    ApiError: ApiError,
+    describeError: describeError,
+    fetchConfig: fetchConfig,
+    createClient: createClient
+  };
+});

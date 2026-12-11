@@ -4,7 +4,7 @@
 //! [`PERMISSIONS`] is the one table. It is exhaustive and denies by
 //! default: a request whose route and method have no entry needs
 //! [`AdminRole::Admin`] (also unrouted paths and methods a route does not
-//! serve). Routes are only registered through [`Routes::add`], which
+//! serve). Routes are only registered through `Routes::add`, which
 //! records them, and a unit test fails when a registered route has no
 //! entry, so a route added later cannot silently become reachable by a
 //! lower role.
