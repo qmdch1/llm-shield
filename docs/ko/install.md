@@ -195,7 +195,7 @@ dpkg -i packages/llm-shield_*_amd64.deb          # Ubuntu (위 명령 대신)
 shield models fetch --from models --dir /var/lib/shield/models   # 복사와 확인만 하며 네트워크를 사용하지 않습니다
 ```
 
-패키지 설치 후 바이너리는 `/usr/bin/shield`, 문서는 `/usr/share/doc/llm-shield/` 에 있습니다.
+패키지 설치 후 바이너리는 `/usr/bin/shield`, 문서는 `/usr/share/doc/llm-shield/` 에 있습니다. 최소 설치(minimized) Ubuntu 이미지는 dpkg 가 `/usr/share/doc` 아래 파일을 설치하지 않도록 설정되어 있어(`/etc/dpkg/dpkg.cfg.d/excludes`) 문서가 설치되지 않습니다. 이 경우 번들의 `docs/` 를 사용하십시오.
 
 ### 5.5 모델 파일 확인 [root]
 
@@ -352,13 +352,15 @@ curl --cacert /etc/shield/tls/ca.pem https://<SHIELD_HOST>:8443/healthz      # �
 shield doctor --compliance --lang ko
 ```
 
-30개 항목을 `PASS`, `WARN`, `FAIL`, `MANUAL`, `N/A` 로 판정합니다. `FAIL` 이 하나라도 있으면 종료 코드가 1 입니다. 설정 파일과 이 서버만 확인하며 실행 중인 Shield 는 조회하지 않습니다. 인증이 아닙니다.
+32개 항목을 `PASS`, `WARN`, `FAIL`, `MANUAL`, `N/A` 로 판정합니다. `FAIL` 이 하나라도 있으면 종료 코드가 1 입니다. 설정 파일과 이 서버만 확인하며 실행 중인 Shield 는 조회하지 않습니다. 인증이 아닙니다.
 
 위 절차를 그대로 따른 직후에는 다음이 남을 수 있습니다.
 
 | 항목 | 판정 | 처리 |
 |---|---|---|
 | AUTH-02 | WARN | API 키에 `expires_at` 설정 |
+| AUTH-04 | WARN | API 키에 접속 허용 대역(`auth.keys[].allowed_ips`) 또는 `inbound.ip_allow` 설정([operations.md 9.2](operations.md#92-클라이언트-api-키)) |
+| ADM-07 | N/A | 웹 콘솔을 켜지 않았으므로 해당 없음. 켜면 `admin.console.idle_minutes` 를 판정 |
 | ADM-06 | MANUAL | 서버 로그인(SSH)에 2단계 인증이 적용되어 있는지 확인하거나, 관리자 토큰에 일회용 코드를 적용([admin-security.md](admin-security.md)) |
 | LOG-04, LOG-05, LOG-07 | WARN | SIEM 연동([siem.md](siem.md)) |
 | NET-02 | WARN | Egress Guard 구성 |
@@ -527,7 +529,10 @@ SHIELD_API_KEY=$(cat /etc/shield/secrets/client-api-key) shield doctor --self-te
 
 새 버전이 이력 DB 나 상태 파일의 형식을 바꾸었으면 이전 버전이 읽지 못할 수 있습니다. 이 경우 서비스를 정지하고, 새 버전의 데이터 디렉터리를 별도로 보관한 뒤, 업그레이드 전 백업을 복원하십시오. 복원 이후의 기록은 별도 보관본에만 남습니다.
 
-**0.2.0 은 이력 DB 의 형식을 바꿉니다**(감사 추적에 접속 주소 추가, 스키마 4). 처음 기동할 때 자동으로 변환하며 기존 기록의 무결성 검증은 그대로 유지됩니다. 다만 이 버전이 쓴 감사 추적은 이전 버전이 검증하지 못하므로(무결성 오류로 표시), 0.1.0 으로 롤백할 때에는 위와 같이 **업그레이드 전 백업을 복원**하십시오.
+**0.2.0 은 이력 DB 의 형식을 바꿉니다**(스키마 5: 감사 추적에 접속 주소 추가, 접속기록에 해시 체인 추가). 처음 기동할 때 자동으로 변환하며 기존 기록의 무결성 검증은 그대로 유지됩니다.
+
+- 변환 후 첫 기동 로그에 `history schema migrated` 가 버전별로 한 줄씩 남고, 접속기록이 이미 있던 DB 는 "업그레이드 전에 쓰인 접속기록은 접속기록 체인에 포함되지 않는다"는 경고가 한 번 남습니다. 이 기록은 계속 조회되며 무결성 검증에서 `legacy_unchained` 건수로 표시됩니다([operations.md 7.1](operations.md#71-무결성-검증)).
+- 이 버전이 쓴 감사 추적과 접속기록은 이전 버전이 검증하지 못합니다(무결성 오류로 표시하거나 체인에 빈 곳을 만듭니다). 0.1.0 이나 0.2.0 의 이전 빌드로 롤백할 때에는 위와 같이 **업그레이드 전 백업을 복원**하십시오.
 
 ### 9.3 제거 (감사 이력 보존) [root · 변경]
 

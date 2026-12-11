@@ -362,7 +362,9 @@ Browser requests are also checked against DNS rebinding. A browser that reaches 
 
 | Change | What to do |
 |---|---|
-| The history database moves to schema 4 on the first start (the admin audit trail records the client address). Existing rows keep their hashes and still verify. A release without schema 4 cannot verify audit rows written by this one | Back up before upgrading (stop the service first). To roll back, restore that backup instead of only swapping the binary |
+| The history database moves to schema 5 on the first start: the admin audit trail records the client address (4), and access records join the tamper-evident chains (5). Existing rows keep their hashes and still verify. An older build cannot verify audit rows written by this one, and writes access records this one reports as forged | Back up before upgrading (stop the service first). To roll back, restore that backup instead of only swapping the binary |
+| Access records written before schema 5 are kept and listed but are not covered by the new chain: verification reports them as `legacy_unchained` (a count), never as damage, and the first start logs one warning. They age out with `history.retention.request_log_days` | Nothing. For records that must be provable from day one, forward them (`siem.access_log`) as before |
+| An access record is written once: a second record of a request id that is already stored is not written (counted in `shield_history_request_log_dropped_total`). Checkpoints (`system.checkpoint`) are now also signed for intervals in which only access records were written | Nothing; expect more checkpoint events on a busy instance |
 | Every API request now gets an access record (`request_log`); before, the table stayed empty. About 185 bytes per request, kept for `history.retention.request_log_days` (default 90) | Check the disk budget. `shield requests` and `GET /admin/requests` list them |
 | `history.store_raw: true` now really stores the bodies of detected requests (encrypted); before it stored nothing. Readable by the `admin` role only | Decide whether you want that; the default stays `false` |
 | `history.store_raw: true` without `history.raw_encryption_key_file` fails `shield --check` and the configuration load (before: the check passed and the start failed) | Add the key file or set `store_raw: false` |
@@ -370,8 +372,10 @@ Browser requests are also checked against DNS rebinding. A browser that reaches 
 | `admin.tokens[]` gained `role` (default `admin`), `expires_at` and `allowed_ips`; `admin.allowed_ips` is new | Existing tokens keep full access. Issue per-person tokens with the smallest role |
 | `/admin/status` gained `components` and answers `ok: false` while an optional component is not running (media models missing, SIEM unusable); `shield_degraded` follows | Monitoring that alerts on `ok` or `shield_degraded` now also fires for those: fix the component or adjust the alert |
 | A request-side DLP redaction is recorded as action `redact` (event) and verdict `redact` (access record) | Only relevant if you already parse those values |
-| New optional sections: `siem`, `messages`, `inbound.dlp`, `inbound.inspect_cache_mb` (default 64), `tls.hsts_max_age_s` (default 0), `cluster`, `admin.mfa`, `admin.jwt`, `admin.console`, `admin.tokens[].totp_secret_file`; new PII kinds `address` and `name` | Nothing: all off or neutral by default except the inspection cache, which changes no result |
-| `shield doctor --compliance` has a 30th check, ADM-06 (a second factor for administrators): MANUAL on a loopback admin listener without one-time codes, WARN when the listener is reachable from other hosts | Give the tokens a one-time code, or confirm the host login has a second factor |
+| New optional sections and keys: `siem`, `messages`, `inbound.dlp`, `inbound.inspect_cache_mb` (default 64), `tls.hsts_max_age_s` (default 0), `cluster`, `admin.mfa`, `admin.jwt`, `admin.console`, `admin.tokens[].totp_secret_file`, `auth.keys[].allowed_ips`; new PII kinds `address` and `name` | Nothing: all off or neutral by default except the inspection cache, which changes no result, and the console's idle sign-out (10 minutes), which applies once the console is turned on |
+| `shield doctor --compliance` has 32 checks. New: ADM-06 (a second factor for administrators: MANUAL on a loopback admin listener without one-time codes, WARN when the listener is reachable from other hosts), AUTH-04 (API keys that work from any address: WARN) and ADM-07 (the web console's idle sign-out: FAIL when the console is on and `idle_minutes` is 0) | Give the tokens a one-time code or confirm the host login has a second factor; give API keys `allowed_ips` or set `inbound.ip_allow` |
+| `shield doctor`, `shield --check` and the compliance check DATA-04 accept a configuration file owned by the account the installed service runs as (`User=` of `shield.service`); before, the documented layout (`chown -R shield:shield /etc/shield`) was reported as a foreign owner when checked by root | Nothing |
+| `shield start --require-key` on a configuration that has `auth.keys` but `auth.required: false` keeps those keys (before, it replaced the list with one new key) | Nothing |
 | Long conversations are inspected 1.6 to 1.8 times faster; results are identical | Nothing |
 
 ### Security follow-up round (2026-12)
@@ -565,7 +569,7 @@ shield doctor --compliance --config /etc/shield/shield.yaml      # --lang ko | e
 
 `--profile enterprise` refuses a non-loopback listener without TLS, writes an `admin` and an `auditor` token that expire after 365 days (files under `secrets/`, never printed), turns on request-side DLP (resident registration and card numbers blocked, the rest recorded) and response masking for the other personal-data kinds, keeps events and access records for 730 days, and sets Korean block notices (`messages: { language: ko, stream_notice: true }`).
 
-`shield doctor --compliance` judges 30 checks (`PASS`, `WARN`, `FAIL`, `MANUAL`, `N/A`) from the configuration file and the host it runs on, names the setting to change for each one that is not `PASS`, and maps them to the Korean Personal Information Safety Measures standard and ISMS-P controls. Exit code 1 when any check is `FAIL`. It does not query the running Shield and it is not a certification: LLM Shield has no CC, GS or KCMVP certificate.
+`shield doctor --compliance` judges 32 checks (`PASS`, `WARN`, `FAIL`, `MANUAL`, `N/A`) from the configuration file and the host it runs on, names the setting to change for each one that is not `PASS`, and maps them to the Korean Personal Information Safety Measures standard and ISMS-P controls. Exit code 1 when any check is `FAIL`. It does not query the running Shield and it is not a certification: LLM Shield has no CC, GS or KCMVP certificate.
 
 ### Admin roles and tokens
 
@@ -591,6 +595,22 @@ admin:
 - Expiry is compared with the clock on every request. `admin.tokens` and `admin.allowed_ips` are reloadable. `SHIELD_ADMIN_TOKEN` in the service environment is id `env`, role `admin`, no expiry: avoid it in production.
 - Every request is written to the hash-chained audit trail (`GET /admin/audit/access-log`: `admin_id`, `client_ip`, `endpoint`, `query`, `status`); state-changing requests are refused when the row cannot be written.
 
+### API keys limited to source networks (`auth.keys[].allowed_ips`)
+
+```yaml
+auth:
+  keys:
+    - id: billing-batch
+      sha256: "..."
+      expires_at: "2027-12-31T00:00:00Z"
+      allowed_ips: ["10.20.0.0/16", "10.30.4.7/32"]   # empty (default): no limit of its own
+```
+
+- The address that is matched is the client address Shield resolved: the TCP peer, or the forwarded address when the peer is one of `auto_block.trusted_proxies` (the proxy's own address need not be listed; `X-Forwarded-For` from anyone else is ignored). It narrows `inbound.ip_allow` / `ip_deny`, which apply to every client first.
+- A key presented from anywhere else gets exactly the answer of a wrong key: 401 `invalid_api_key`, same body and headers, so that someone trying a stolen key learns nothing about it. The accounting is that of a wrong key too (the address counts toward the auth-failure block; the key and its users get no strike and lose none of their rate limit).
+- What Shield records is the real reason: event `inbound.blocked`, rule `key_ip_not_allowed`, severity medium, with the key id and the client address (never the key or the list of networks), at most one event per address per minute; the access record carries the key id (status 401). Find them with `shield events --rule key_ip_not_allowed --since 1d` and `shield requests --key <id> --status 401`.
+- Also applies to JWT users served under the key's policy (`auth.jwt.key`). Applied by `shield reload`. Behind a NAT every client shares one address; behind a proxy that is not in `trusted_proxies` every client looks like the proxy. The compliance check AUTH-04 remarks on keys that work from any address.
+
 ### Second factor and single sign-on for administrators
 
 **One-time codes (TOTP, RFC 6238: SHA-1, 6 digits, 30 s).** A token with a `totp_secret_file` needs a code from the administrator's authenticator app besides the token.
@@ -605,7 +625,9 @@ shield blocks --otp 123456            # or SHIELD_ADMIN_OTP; the API header is X
 - After an accepted code the same token works from the same client address without a code for `admin.mfa.session_minutes` (default 15; not extended by use). A code is single use (the accepted step and earlier ones are refused); the current step and one either side are accepted.
 - Answers (all 401): `otp_required` (token right, code needed; not a failed login), `otp_invalid` (wrong, malformed or replayed; counts toward the lockout), `otp_unavailable` (the secret file cannot be used on the server). All three are audited with the token id.
 - A token whose secret file cannot be used is refused, never accepted with one factor; the other tokens and the proxy work (component `admin_mfa` in `shield --check`, the log and `/admin/status`). A reload with an unusable secret file is rejected. Secrets are re-read on every reload, so replacing the file and `shield reload` rotates one (its sessions end).
-- `GET /admin/whoami` adds `mfa` and `mfa_session_expires_at`. `SHIELD_ADMIN_TOKEN` (id `env`) has no second factor. `shield totp code --secret-file FILE` prints the current code (scripts, acceptance tests).
+- `GET /admin/whoami` adds `mfa`, `mfa_session_expires_at` and `previous_access` (`{"ts", "client_ip"}` of the administrator's authenticated request before this one, from any address; kept in memory, `null` after a restart): the way to notice a token used at a time or from a place that was not you. `SHIELD_ADMIN_TOKEN` (id `env`) has no second factor. `shield totp code --secret-file FILE` prints the current code (scripts, acceptance tests).
+- **Ending a session.** `shield signout` (`POST /admin/session/end`, any role, audited) ends the token's session from this client address at once: `{"ended": true}`, or `false` when there was none (a token without a code, a single sign-on token). A session that had already run out answers 401 `otp_required`, which `shield signout` reports as already ended. The code that opened the session cannot be used again: signing in right afterwards needs the next code.
+- **One session per token.** `admin.mfa.single_session: true` (reloadable): a code accepted from another client address ends the token's sessions from every other address, which get `otp_required` on their next request. Sessions, `single_session` and `previous_access` are per instance.
 
 **Single sign-on (`admin.jwt`).** The admin API also accepts JWTs issued by the organisation's identity provider (OIDC access or ID tokens): the administrator signs in there, second factor included, and uses the token like any admin token (`SHIELD_ADMIN_TOKEN=<jwt> shield blocks`).
 
@@ -619,11 +641,14 @@ admin:
     role_claim: realm_access.roles        # string or array; dotted path into objects
     roles: { admin: [shield-admin], operator: [shield-ops], auditor: [shield-audit] }
     require_amr: [mfa, otp]               # refuse tokens whose amr names none of these
+    max_age_s: 3600                       # refuse tokens issued (iat) longer ago, whatever exp says
+    revoked: [kim, "jti:3f9c"]            # shut out before expiry: an id_claim value, or one token by its jti
 ```
 
 - Verified like `auth.jwt`: asymmetric signatures only, `iss`, `aud`, `exp`, `nbf`. The role is the highest one whose list holds a value of `role_claim`; no match is refused. A refused token is a 401 like any failed login (reason in the server log only).
-- Configured tokens are checked first and keep working next to single sign-on; `admin.allowed_ips` applies to both. `admin.jwt` needs a restart; keys that cannot be loaded turn single sign-on off only (component `admin_sso`).
-- Shield has no login page and cannot revoke an issued token before its `exp`: have the identity provider issue short-lived tokens for this audience.
+- Configured tokens are checked first and keep working next to single sign-on; `admin.allowed_ips` applies to both. Keys that cannot be loaded turn single sign-on off only (component `admin_sso`).
+- **Shutting someone out before the token expires.** Shield does not ask the identity provider about a token again: locking the account there does not stop a token already issued. Add the administrator (the value of `id_claim`, the name after `sso:` in the audit trail) or one token (`jti:<value>`) to `admin.jwt.revoked` and run `shield reload`: from then on the token is refused with the same 401 as any failed login (reason in the server log only). Exact match, at most 10000 entries, one list per instance. `admin.jwt.max_age_s` (60..=86400) refuses a token issued longer ago, and one without `iat`, whatever its `exp`: a cap for identity providers that issue long-lived tokens.
+- `admin.jwt.revoked` and `admin.jwt.max_age_s` are applied by `shield reload`; the rest of `admin.jwt` (keys, issuer, claims) needs a restart. Shield has no login page: have the identity provider issue short-lived tokens for this audience.
 
 ### Web console (`admin.console`)
 
@@ -632,16 +657,20 @@ admin:
   console:
     enabled: true        # default false: every browser request to the admin API is refused
     # language: ko       # initial language of the page (ko, en); default: messages.language
+    idle_minutes: 10     # sign out after this long without input (1..=720; 0 = never)
+    # notice: |          # plain text shown on the sign-in page (an access warning), at most 2000 characters
+    #   Authorised administrators only. Access is recorded.
 ```
 
 An optional page on the admin listener under `/console/`: overview (`/admin/status`, components that are not running, statistics), security events (with the stored raw request for the `admin` role, behind a confirmation), access records, blocks (list, history, manual block, release with a note), the audit trail (with chain verification) and configuration reload. A token sees the views of its role. Token management, second-factor enrolment and configuration editing stay with the configuration file and the `shield` commands.
 
 - **Nothing new on the server.** The page is five files embedded in the binary (about 130 KB, no external script, font or image, so it works in an air-gapped network) and calls the existing `/admin/*` API with the administrator's token. There is no console account, session, cookie or login endpoint: the source-address limits, the lockout, the token, the second factor, the role and the audit trail apply exactly as they do to the command line.
 - **Reaching it.** On the default loopback listener: `ssh -N -L 9000:127.0.0.1:9000 <admin>@<shield-host>`, then `http://127.0.0.1:9000/console/`. On a listener other hosts can reach, `admin.tls` is required: without it the console is not served, the proxy and the admin API run, and `shield --check` and `/admin/status` report the component `admin_console`. `admin.console` needs a restart.
-- **Signing in.** Paste the admin token (or the single sign-on token); a token with a second factor is asked for its one-time code. The token stays in the memory of that tab only (no cookie, no local or session storage): reloading or closing the page signs out.
-- **What a browser may send.** With the console on, the browser guard lets through only the console's own requests: a navigation to `/console/` (typed address, bookmark, reload; not a link from another site, not a frame), the page's scripts and style sheet, and API calls with `Sec-Fetch-Site: same-origin`, the header `X-Shield-Console: 1` and, when present, an `Origin` naming the request's own host. Other sites cannot produce these through the administrator's browser, no CORS header is sent, and the token is never attached by the browser on its own. Every console response carries a strict `Content-Security-Policy` (no inline script, nothing from another origin, no framing), `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and `Cache-Control: no-store`.
+- **Signing in.** Paste the admin token (or the single sign-on token); a token with a second factor is asked for its one-time code. The token stays in the memory of that tab only (no cookie, no local or session storage): reloading or closing the page signs out. The sign-in page shows `admin.console.notice` as plain text when it is set (it is readable without a token, like the page itself: `/console/config.json` holds the language, the version, the instance name, the idle limit and the notice, nothing else). After sign-in the header shows the administrator's previous access (time and address, from `whoami`).
+- **Signing out.** The button, and the page by itself after `admin.console.idle_minutes` (default 10) without keyboard, pointer or touch input, forget the token and the loaded data and end the second-factor session on the server (`POST /admin/session/end`), so the next sign-in needs a new code. A warning with a countdown appears a minute before. The page's own refreshes are not input; a limit that passed while the computer slept or the tab was hidden signs out on return, before anything is drawn. The idle sign-out is the page's doing, not the server's: the limits the server enforces are `admin.mfa.session_minutes` and the token's expiry. Closing the tab does not end the server session; use the button.
+- **What a browser may send.** With the console on, the browser guard lets through only the console's own requests: a navigation to `/console/` (typed address, bookmark, reload; not a link from another site, not a frame), the page's scripts and style sheet, and API calls with `Sec-Fetch-Site: same-origin`, the header `X-Shield-Console: 1` and, when present, an `Origin` naming the request's own host. Other sites cannot produce these through the administrator's browser, no CORS header is sent, and the token is never attached by the browser on its own. Every console response carries a strict `Content-Security-Policy` (no inline script, nothing from another origin, no framing, and Trusted Types required with no policy allowed, so the browser refuses any string-to-markup or string-to-script conversion; enforced by Chromium browsers, ignored by the others), `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and `Cache-Control: no-store`.
 - **Browsers.** Fetch Metadata is required (Chrome / Edge 76, Firefox 90, Safari 16.4 or later), and browsers send it only over HTTPS or to loopback addresses, which is why the two ways above are the only ones.
-- **What the console adds to the risk.** The administrator's browser becomes part of the admin path: a malicious extension or a compromised workstation can read the token from the tab. Use a dedicated browser profile without extensions, do not let the browser or a password manager store the token, and sign out when leaving (there is no idle sign-out). Signing out forgets the token in the tab; the second-factor session on the server lasts until `admin.mfa.session_minutes` have passed. For a console reached over the network, give every token a second factor (or use `require_amr`) and set `admin.allowed_ips`. If nobody needs the console, leave it off.
+- **What the console adds to the risk.** The administrator's browser becomes part of the admin path: a malicious extension or a compromised workstation can read the token from the tab. Use a dedicated browser profile without extensions, do not let the browser or a password manager store the token, and sign out when leaving (the idle sign-out is a safety net run by the page, which a tampered page would not honour). For a console reached over the network, give every token a second factor (or use `require_amr`) and set `admin.allowed_ips`. If nobody needs the console, leave it off.
 
 Korean guide: [docs/ko/admin-security.md](ko/admin-security.md#11-웹-콘솔).
 
@@ -676,7 +705,9 @@ shield requests --since 1h                          # filters: --ip --key --user
 shield requests --user alice --verdict block --since 7d
 ```
 
-`GET /admin/requests` (auditor) is the API. Kept for `history.retention.request_log_days` (default 90; 365 or more for the Korean access-record rules). About 185 bytes per record including indexes.
+`GET /admin/requests` (auditor) is the API. Kept for `history.retention.request_log_days` (default 90; 365 or more for the Korean access-record rules). About 300 bytes per record including indexes and the chain.
+
+Access records are tamper-evident: each one is given a sequence number and a keyed hash (HMAC-SHA256 over its columns and the previous record's hash) when the batch writer stores it, and is never changed afterwards. `GET /admin/audit/verify` reports the chain as `request_log` in `tables`, next to `block_history` and `admin_access_log` (the events chain is the top level): a changed, deleted, re-ordered or forged record fails it, a truncated tail is caught against the signed checkpoints, and a pruned prefix is replaced by a signed anchor. `history.integrity` in `/admin/status` turns `failed` with it. Records from before the upgrade to schema 5 are listed as `legacy_unchained` and are not covered. Verification of a million records takes about four seconds.
 
 A request refused before it names a model (wrong key, rate limit, unknown path, blocked client, malformed body) costs its sender nothing, so a flood of them must not fill the request log: the first 60 such records per client address (IPv6: per /64) per minute are written and the rest is counted (`shield_access_records_suppressed_total`, `access_records.suppressed_refused_total` in `/admin/status`). Served requests, and refusals of requests that were parsed and inspected (attack blocks, request-side DLP), are always recorded.
 

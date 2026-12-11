@@ -99,7 +99,7 @@ OpenAI 호환 API 를 제공하는 서버를 지원합니다(Ollama, vLLM, llama
 
 | 항목 | 상태 |
 |---|---|
-| RHEL / Rocky Linux / Ubuntu 실제 서버 설치 | 확인하지 않았습니다. RPM, DEB, 오프라인 설치기는 개발 장비에서 만들고 시험했으며 실제 대상 OS 에 설치한 이력은 없습니다. systemd, SELinux, firewalld 동작은 설치 시 확인하십시오. |
+| RHEL / Rocky Linux / Ubuntu 설치 | 컨테이너(arm64)에서 [install.md 5장](install.md#5-폐쇄망-설치-절차-rhel-8-기준) 절차대로 확인했습니다. Rocky Linux 9·10, Ubuntu 22.04·24.04, Debian 12 에서 패키지 서명 확인, RPM / DEB 설치, systemd 기동(유닛의 보안 설정 포함), 자체 시험, 이전 빌드에서의 업그레이드(이력 DB 변환 포함), 제거까지 수행했고, Rocky Linux 9 에서는 네트워크가 없는 상태에서 오프라인 설치기로 설치했습니다. Rocky Linux 8 은 시험 환경에서 systemd 가 기동하지 않아 서명 확인, 패키지 설치, 직접 실행까지만 확인했습니다. **확인하지 않은 것**: x86_64 장비에서의 설치(패키지는 x86_64 로 빌드되지만 설치 시험은 arm64 로만 수행), 실제 커널의 SELinux·firewalld·nftables 커널 차단, 서버 재부팅 후 자동 기동, RHEL 8 의 systemd 239 에서의 유닛 동작. 납품 장비에서 설치 절차와 검수를 수행하십시오. |
 | 실제 모델 서버와의 연동 | 시험용 모델 서버로 확인했습니다. 납품 환경의 모델 서버(vLLM, Ollama 등)와 모델로 [acceptance-test.md](acceptance-test.md) 를 수행하십시오. |
 | 성능 수치 | 개발 장비에서 측정한 값입니다([deployment-ha.md 6장](deployment-ha.md#6-성능-측정-결과)). 납품 장비의 값이 아닙니다. |
 | 이미지·음성 검사의 검수 | [acceptance-test.md](acceptance-test.md) 는 검사 모델 파일 확인(T-25)과 텍스트 첨부 문서의 차단(T-31)까지 다룹니다. 이미지(문자 인식)와 음성(음성 인식)을 실제 파일로 시험하는 항목은 포함되어 있지 않습니다. |
@@ -132,8 +132,9 @@ OpenAI 호환 API 를 제공하는 서버를 지원합니다(Ollama, vLLM, llama
 
 ### 6.1 제공하지 않는 것
 
-- 웹 콘솔은 조회와 차단·해제·리로드만 제공하는 선택 기능입니다(기본 꺼짐). 설정 편집, 토큰 관리, 보고서 출력, 자동 로그아웃은 없으며 그 작업은 `shield` 명령과 설정 파일로 합니다([admin-security.md 11장](admin-security.md#11-웹-콘솔)).
-- 관리자 2단계 인증은 TOTP 일회용 코드, SSO 는 사내 인증 서버가 발급한 JWT 를 받는 방식입니다. SAML, LDAP·AD 직접 연동, 로그인 리다이렉트 화면, FIDO2 보안 키는 없습니다([admin-security.md 12장](admin-security.md#12-한계)).
+- 웹 콘솔은 조회와 차단·해제·리로드만 제공하는 선택 기능입니다(기본 꺼짐). 설정 편집, 토큰 관리, 보고서 출력은 없으며 그 작업은 `shield` 명령과 설정 파일로 합니다. 무활동 자동 로그아웃은 콘솔 페이지가 수행하며 서버가 강제하지 않습니다([admin-security.md 11장](admin-security.md#11-웹-콘솔)).
+- 관리자 2단계 인증은 TOTP 일회용 코드, SSO 는 사내 인증 서버가 발급한 JWT 를 받는 방식입니다. SAML, LDAP·AD 직접 연동, 로그인 리다이렉트 화면, FIDO2 보안 키는 없습니다. SSO 토큰의 만료 전 차단은 설정 파일의 목록으로 하며 인증 서버의 폐기 상태를 조회하지 않습니다([admin-security.md 12장](admin-security.md#12-한계)).
+- TLS 에 양자내성(PQC) 키 교환이 없습니다. TLS 1.2 / 1.3 의 ECDHE(X25519, P-256, P-384)와 AEAD 암호 스위트만 사용합니다([compliance.md 5장](compliance.md#5-보유하지-않은-인증과-제약)).
 - 형식이 없는 개인정보는 일부만 찾습니다. 요청·응답 DLP 는 정해진 형식의 값(주민등록번호, 카드번호 등), 한국 주소, 라벨이 붙은 성명(`성명: 홍길동`), 지정 키워드를 대상으로 하며, 라벨 없이 문장 속에 쓰인 이름은 찾지 못합니다([data-protection.md 9장](data-protection.md#9-한계)).
 - 인스턴스 사이에 공유되는 것은 차단 상태(차단·해제·위반 횟수)뿐이며 `cluster` 설정이 필요합니다. 속도 제한 카운터, 할당량, 위험 점수, 이력 DB 는 인스턴스마다 따로 유지합니다. 구성 방안은 [deployment-ha.md](deployment-ha.md) 를 참조하십시오.
 - CC 인증, GS 인증, KCMVP 검증을 보유하고 있지 않습니다. `shield doctor --compliance` 는 자체 점검 보조 도구이며 인증이나 법률 자문이 아닙니다.

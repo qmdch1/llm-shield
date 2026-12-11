@@ -72,9 +72,9 @@ shield reload
 | 자동 차단 | `auto_block` 의 `identity_priority`, `signed_user_header`, `instant_triggers`, `no_auto_block_stages`, `escalation`, `window`, `auth_failure_threshold`, `strike_threshold`, `shared_ip_policy`, `ip_strike_threshold`, `strike_dedup_window`, `no_strike_rules` |
 | 응답 | `response_dlp`, `stream`, `tool_guard` |
 | 알림 | `notify` 의 `targets`, `dedup_window_s`, `rate_per_minute`, `rate_burst`, `max_pending_per_target` |
-| 관리 | `admin` 의 `tokens`(2단계 인증 비밀 값 파일은 리로드할 때마다 다시 읽습니다), `allowed_hosts`, `allowed_ips`, `mfa` |
+| 관리 | `admin` 의 `tokens`(2단계 인증 비밀 값 파일은 리로드할 때마다 다시 읽습니다), `allowed_hosts`, `allowed_ips`, `mfa`(`session_minutes`, `single_session`), `jwt.revoked`, `jwt.max_age_s` |
 
-위에 없는 키는 **재시작이 필요합니다.** 특히 `listen.*`, `upstream.url`, `upstream.flavor`, `upstream.api_key`, `mode`, `failure_policy`, `inbound.media`, `inbound.responses_api`, `egress`, `history`, `siem`, `cluster`, `admin.jwt`, `admin.console`, `integrity_probe`, `guard`, TLS 켜기, `auto_block.mode`, `never_block_ip`, `never_block_keys`, `never_block_users`, `trusted_proxies`, `kernel_drop` 이 해당합니다. `${VAR}` 로 참조하는 환경 변수 값이 바뀐 경우에도 재시작하십시오.
+위에 없는 키는 **재시작이 필요합니다.** 특히 `listen.*`, `upstream.url`, `upstream.flavor`, `upstream.api_key`, `mode`, `failure_policy`, `inbound.media`, `inbound.responses_api`, `egress`, `history`, `siem`, `cluster`, `admin.jwt`(`revoked`, `max_age_s` 제외), `admin.console`, `integrity_probe`, `guard`, TLS 켜기, `auto_block.mode`, `never_block_ip`, `never_block_keys`, `never_block_users`, `trusted_proxies`, `kernel_drop` 이 해당합니다. `${VAR}` 로 참조하는 환경 변수 값이 바뀐 경우에도 재시작하십시오.
 
 ## 3. 상태 확인
 
@@ -180,7 +180,7 @@ shield events --since 1h --ip <CLIENT_IP>
 | `key:<ID>` (scope `all`) | 해당 키의 모든 요청 차단 |
 | `user:<ID>` | 서명된 사용자 ID 차단 |
 
-차단 사유에 따라 `shield events` 의 `RULE` 값이 달라집니다. 예: `en.ignore_previous`, `ko.ignore_previous`(지시 무시 시도), `auth_failure`(인증 실패), `rate_limit_key`(속도 제한, 위반 횟수에 포함하지 않음).
+차단 사유에 따라 `shield events` 의 `RULE` 값이 달라집니다. 예: `en.ignore_previous`, `ko.ignore_previous`(지시 무시 시도), `auth_failure`(인증 실패), `key_ip_not_allowed`(유효한 키가 허용 대역 밖에서 사용됨. [9.2](#92-클라이언트-api-키)), `rate_limit_key`(속도 제한, 위반 횟수에 포함하지 않음).
 
 사용자가 받은 오류 코드가 `sensitive_data_blocked` 이면 요청에 개인정보·인증정보·제한 키워드가 있어 그 요청만 거부된 것입니다(`RULE` 이 `dlp.` 로 시작). 사용자는 차단된 상태가 아니며 해제할 것이 없습니다. 메시지에 표시된 종류의 정보를 빼고 다시 보내도록 안내하십시오([data-protection.md 2장](data-protection.md#2-요청-dlp-inbounddlp)).
 
@@ -352,6 +352,24 @@ curl -sS -H @<(AUTH_AUDITOR) http://127.0.0.1:9000/admin/audit/verify
 
 `"ok":true` 이면 해시 체인에 이상이 없습니다. `false` 이면 `broken_seq`, `reason` 을 기록하고 즉시 DB 파일을 보존하십시오. 검증은 한 번에 하나만 실행하며 반복 요청에는 429 를 반환할 수 있습니다.
 
+체인은 네 개이며 모두 HMAC-SHA-256 으로 연결됩니다. 어느 하나라도 실패하면 전체가 `"ok":false` 이고 `/admin/status` 의 `history.integrity` 가 `ok` 가 아니게 됩니다.
+
+| 체인 | 대상 | 응답에서의 위치 |
+|---|---|---|
+| `events` | 보안 이벤트 | 최상위(`checked`, `first_seq`, `broken_seq` 등) |
+| `block_history` | 차단·해제 이력 | `tables[]` |
+| `admin_access_log` | 감사 추적(관리자 접속기록) | `tables[]` |
+| `request_log` | 접속기록(API 요청 1건당 1행) | `tables[]` |
+
+각 체인은 행의 수정, 중간 행의 삭제, 순서 변경, 위조한 행의 삽입을 검출하고, 가장 최근 행의 삭제(끝부분 절단)는 체크포인트와의 비교로 검출합니다([7.2](#72-체크포인트-외부-보관)). 보존 기간이 지나 삭제한 앞부분은 서명된 기준점(anchor)으로 대체되므로 정상입니다.
+
+**접속기록 체인(0.2.0 의 스키마 5 부터).** 접속기록은 기록 시점에 순번(`seq`)과 해시를 받으며 그 뒤로는 바뀌지 않습니다.
+
+- 스키마 4 이하에서 올라온 DB 에는 체인 적용 전의 접속기록이 남아 있습니다. 이 기록은 조회되지만 검증 대상이 아니며, `tables[]` 의 `request_log` 항목에 `legacy_unchained`(건수)로 표시됩니다. 손상으로 판정하지 않습니다. 업그레이드 후 첫 기동 때 서버 로그에 경고가 한 번 남고, 해당 기록은 보존 기간이 지나면 사라집니다. 업그레이드 시점의 건수와 가장 최근 시각은 서명해 두므로, 그 뒤에 체인 없는 행을 끼워 넣으면 검출됩니다. **업그레이드 전 기록 자체의 수정·삭제는 검출하지 못합니다.**
+- 같은 요청 ID 의 접속기록은 한 번만 기록합니다. 이미 기록된 요청 ID 가 다시 들어오면 쓰지 않고 `shield_history_request_log_dropped_total` 에 셉니다(정상 운영에서는 발생하지 않습니다).
+- 보존 기간에 따른 삭제는 기록된 순서대로 앞에서부터 합니다. 응답이 늦게 끝난 요청(긴 스트림) 때문에 오래된 행이 약간 늦게 지워질 수 있습니다.
+- 100만 건 검증에 약 4초가 걸립니다(개발 장비 측정값). 행당 저장 공간은 약 86바이트 늘어납니다.
+
 ### 7.2 체크포인트 외부 보관
 
 DB 와 키를 모두 가진 공격자는 체인을 다시 만들 수 있습니다. 주기적으로 서명된 체크포인트를 서버 밖에 보관하십시오(`admin` 권한 필요).
@@ -368,6 +386,8 @@ curl -sS -X POST -H @<(AUTH_AUDITOR) -H 'Content-Type: application/json' \
 ```
 
 `<CHECKPOINT_FILE>` 은 보관한 파일입니다. 감사 체인 키(`/var/lib/shield/history.db.chain.key`)도 접근을 제한하십시오.
+
+체크포인트에는 네 체인의 최신 위치가 들어 있습니다. 접속기록이 쓰인 구간마다 체크포인트가 갱신되므로(`system.checkpoint` 이벤트), 요청이 계속 들어오는 서버에서는 이전 버전보다 체크포인트가 자주 발급됩니다. 이전 버전(접속기록 체인이 없던 때)에 보관한 체크포인트도 그대로 검증에 쓸 수 있습니다.
 
 ## 8. 백업과 복구
 
@@ -458,6 +478,39 @@ auth:
 
 `<KEY_ID>` 는 새 키의 식별자(영문·숫자)입니다. 키를 배포한 뒤에는 `/etc/shield/secrets/<KEY_ID>.key` 를 삭제하는 것을 권장합니다.
 
+**키별 접속 허용 대역(`allowed_ips`).** 키를 사용하는 업무 시스템의 주소가 정해져 있으면 그 대역으로 제한하십시오. 키가 유출되어도 다른 위치에서는 쓸 수 없습니다.
+
+```yaml
+auth:
+  keys:
+    - id: <KEY_ID>
+      sha256: "<해시>"
+      expires_at: "2027-12-31T00:00:00Z"
+      allowed_ips: ["10.20.0.0/16", "10.30.4.7/32"]     # 비우면(기본) 키 자체의 제한 없음
+```
+
+| 항목 | 동작 |
+|---|---|
+| 비교 대상 | Shield 가 판단한 클라이언트 주소입니다. TCP 접속 주소이며, 접속한 쪽이 `auto_block.trusted_proxies` 에 있는 프록시이면 그 프록시가 전달한 주소(`X-Forwarded-For`)입니다. 프록시 자신의 주소는 목록에 넣지 않아도 됩니다. 신뢰하지 않는 접속이 보낸 `X-Forwarded-For` 는 쓰지 않습니다. |
+| 허용 대역 밖에서 사용 | **틀린 키와 똑같이** 응답합니다(401 `invalid_api_key`, 본문·헤더 동일). 키를 훔친 쪽이 그 키가 유효한지 알 수 없게 하기 위한 것입니다. |
+| 기록 | 보안 이벤트 `inbound.blocked`, 규칙 `key_ip_not_allowed`, 위험도 `medium`(틀린 키는 `low`), **키 ID 포함**. 사유에 클라이언트 주소가 들어가며 허용 대역 목록과 키 값은 들어가지 않습니다. 접속기록에도 키 ID 가 남습니다(상태 401, `error`). 같은 주소에서 반복되면 1분에 1건으로 묶습니다. |
+| 차단 집계 | 틀린 키와 같습니다. 그 주소의 인증 실패로 세어 자동 차단 대상이 되며, 키와 키 사용자에게는 위반 횟수가 쌓이지 않습니다. 외부의 시도가 정상 사용자의 속도 제한을 소모하지도 않습니다. |
+| JWT 사용자 | `auth.jwt.key` 로 그 키의 정책을 적용받는 JWT 요청에도 같은 대역 제한이 적용됩니다. |
+| `inbound.ip_allow` 와의 관계 | `inbound.ip_allow` / `ip_deny` 는 모든 클라이언트에 먼저 적용되고, `allowed_ips` 는 그 위에 키별로 더 좁힙니다. |
+| 반영 | `shield reload` (다음 요청부터) |
+
+업무 시스템이 401 을 받는다고 알려 오면 먼저 다음으로 사유를 확인하십시오.
+
+```sh
+shield events --rule key_ip_not_allowed --since 1d
+shield requests --key <KEY_ID> --status 401 --since 1d
+```
+
+- 업무 시스템의 주소가 바뀌었으면(이전, NAT 변경) `allowed_ips` 를 고치고 `shield reload` 합니다. 본 적 없는 주소이면 키 유출을 의심하고 키를 교체하십시오.
+- 여러 시스템이 하나의 NAT 주소 뒤에 있으면 그 주소를 허용한 키는 그 뒤의 모든 시스템에서 쓸 수 있습니다.
+- 앞단에 L7 프록시가 있는데 `trusted_proxies` 를 설정하지 않으면 모든 클라이언트가 프록시의 주소로 보이므로 키별 제한이 의미가 없습니다([deployment-ha.md](deployment-ha.md)).
+- 자체 점검 `AUTH-04` 는 API 리스너가 다른 호스트에서 접속 가능하고 `inbound.ip_allow` 가 비어 있을 때, `allowed_ips` 가 없는 키를 `WARN` 으로 알립니다.
+
 ### 9.3 관리자 토큰 (365일 만료)
 
 `shield init --profile enterprise` 가 만든 `admin`, `auditor` 토큰은 생성 365일 후 만료됩니다. 만료 시각부터 해당 토큰은 401 이 됩니다. **만료 30일 전에 교체하십시오.**
@@ -538,17 +591,18 @@ journalctl -u shield -n 20 --no-pager      # "applied" 확인
 | 접속기록 점검 | `shield requests --since 30d --verdict block`, `--verdict redact` 등으로 차단·마스킹 내역과 비정상적인 사용(업무 시간 외, 특정 키의 급증)을 확인하고 점검 결과를 기록 |
 | 감사 추적 점검 | [5.3](#53-감사-추적-관리자-접속기록-읽기): 비정상 접속, 거부된 요청, 해제 사유 확인 |
 | 이벤트 점검 | `shield events --since 30d --type principal.quarantined` |
+| 허용 대역 밖의 키 사용 | `shield events --since 30d --rule key_ip_not_allowed`: 있으면 키 유출 여부를 확인([9.2](#92-클라이언트-api-키)) |
 | 관리자 토큰·API 키 만료일 | `grep -B3 'expires_at' /etc/shield/shield.yaml` |
 | 인증서 만료일 | `openssl x509 -in /etc/shield/tls/cert.pem -noout -enddate` |
 | 컴플라이언스 자체 점검 | `shield doctor --compliance --lang ko`. `FAIL` 0, `WARN`·`MANUAL` 사유 기록 |
-| 이력 무결성 | `/admin/audit/verify`, 체크포인트 외부 보관([7.2](#72-체크포인트-외부-보관)) |
+| 이력 무결성 | `/admin/audit/verify`(보안 이벤트, 차단 이력, 감사 추적, 접속기록의 네 체인), 체크포인트 외부 보관([7.2](#72-체크포인트-외부-보관)) |
 | 우회 차단 | 클라이언트 PC 에서 모델 서버 포트 접속 실패 확인 |
 
 ### 분기
 
 | 점검 | 방법 |
 |---|---|
-| 계정·권한 검토 | `admin.tokens`, `auth.keys` 의 담당자·사용 여부 확인, 불필요한 항목 삭제 |
+| 계정·권한 검토 | `admin.tokens`, `auth.keys` 의 담당자·사용 여부와 키별 `allowed_ips` 확인, 불필요한 항목 삭제. SSO 를 쓰면 `admin.jwt.revoked` 에서 만료가 지난 항목 정리 |
 | 백업 복구 시험 | 시험 서버에 [8.3](#83-복구-root--변경) 수행 |
 | 버전·취약점 | 설치본의 `shield --version` 과 공급자의 보안 공지 확인. `cargo audit bin <바이너리 경로>` 를 사용할 수 있는 환경에서는 의존성 점검 |
 | 검수 재수행 | 변경이 있었다면 [acceptance-test.md](acceptance-test.md) 의 관련 항목 재시험 |

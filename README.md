@@ -90,23 +90,24 @@ For a security review, an air-gapped host or a regulated environment (details: [
 sh install-offline.sh --require-signature          # from the offline bundle (or the rpm / deb): no network access
 shield init --profile enterprise --upstream http://127.0.0.1:11434 \
   --tls-cert /etc/shield/tls/cert.pem --tls-key /etc/shield/tls/key.pem
-shield doctor --compliance                         # 30 checks mapped to the Korean safety-measures standard and ISMS-P
+shield doctor --compliance                         # 32 checks mapped to the Korean safety-measures standard and ISMS-P
 ```
 
 | Need | What Shield provides |
 |---|---|
 | Separation of duties | Admin roles `admin` / `operator` / `auditor`, one expiring token per person, source-network limits, a hash-chained audit trail with the token id and client address |
-| Administrator sign-on | A second factor per token (TOTP one-time codes, `shield totp`), or single sign-on with the identity provider's JWTs and role mapping (`admin.jwt`) |
+| Administrator sign-on | A second factor per token (TOTP one-time codes, `shield totp`) with sessions that can be ended (`shield signout`) and limited to one place (`admin.mfa.single_session`), or single sign-on with the identity provider's JWTs, role mapping, a revocation list and a token age limit (`admin.jwt`); `whoami` shows the previous access |
 | Several instances | Blocks, releases and strikes shared between instances over an authenticated link (`cluster`) |
-| Web console | Optional page on the admin listener (`admin.console`, off by default): status, security events, access records, blocks, the audit trail and reload, with the same tokens, roles, second factor and audit trail as the command line; no external resource, Korean and English |
-| Access records | One record per API request: who, when, from where, route, model, verdict, tokens; never the prompt (`shield requests`, `GET /admin/requests`) |
+| Web console | Optional page on the admin listener (`admin.console`, off by default): status, security events, access records, blocks, the audit trail and reload, with the same tokens, roles, second factor and audit trail as the command line; idle sign-out, an access notice on the sign-in page, no external resource, Korean and English |
+| Access records | One record per API request: who, when, from where, route, model, verdict, tokens; never the prompt (`shield requests`, `GET /admin/requests`). Tamper-evident like the events and the audit trail: a keyed hash chain with signed checkpoints (`GET /admin/audit/verify`) |
+| API keys | Per key: models, tools, quotas, expiry and the networks it may be used from (`auth.keys[].allowed_ips`); a key used from elsewhere is answered like a wrong key and recorded with its id |
 | Personal data in prompts | Request-side DLP: resident registration, card, phone, account, passport and licence numbers, e-mail, Korean postal addresses, labelled names, credentials, keywords; block, mask or record (`inbound.dlp`) |
 | User-facing notices | Block notices in Korean with a contact line (`messages`); error codes stay stable |
 | Central logging | Syslog to a SIEM: CEF or JSON over UDP, TCP or TLS; events, the admin audit trail and access records (`siem`) |
 | Evidence | Optional encrypted storage of the raw request of a detected attack, readable by the `admin` role only (`history.store_raw`) |
 | Delivery | Static x86_64 binary, rpm / deb (GPG-signed when built with a key), offline bundle with checksums, third-party licence list |
 
-What it does not have: CC, GS or KCMVP certification (`shield doctor --compliance` is a checklist aid, not a certificate); shared rate-limit counters, quotas or history between instances (only the block state is shared); SAML, direct LDAP / AD or FIDO2 for administrators (one-time codes and identity-provider JWTs only); configuration editing or token management in the web console; detection of personal names in free text (labelled names and postal addresses only).
+What it does not have: CC, GS or KCMVP certification (`shield doctor --compliance` is a checklist aid, not a certificate); shared rate-limit counters, quotas or history between instances (only the block state is shared); SAML, direct LDAP / AD or FIDO2 for administrators (one-time codes and identity-provider JWTs only); configuration editing or token management in the web console; detection of personal names in free text (labelled names and postal addresses only); post-quantum key exchange in TLS (ECDHE only).
 
 ## Unblocking a client (false positive or pentest)
 

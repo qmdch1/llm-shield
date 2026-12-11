@@ -323,7 +323,7 @@ curl -sS -H @<(AUDITOR) "$ADMIN_URL/admin/audit/access-log?limit=50"; echo
 curl -sS -w '\nHTTP %{http_code}\n' -H @<(AUDITOR) "$ADMIN_URL/admin/audit/verify"
 ```
 
-기대 결과: `HTTP 200`, 응답에 `"ok":true`. `HTTP 429` 면 잠시 후 다시 실행합니다.
+기대 결과: `HTTP 200`, 응답에 `"ok":true`. `HTTP 429` 면 잠시 후 다시 실행합니다. `tables` 에 `block_history`, `admin_access_log`, `request_log` 세 항목이 모두 `"ok":true` 이고, `request_log` 의 `checked` 가 앞선 시험에서 보낸 요청 수 이상입니다. 이전 버전에서 업그레이드한 서버는 `request_log` 에 `legacy_unchained`(체인 적용 전 접속기록 건수)가 0 보다 클 수 있으며 정상입니다([operations.md 7.1](operations.md#71-무결성-검증)).
 
 ### T-22 설정 리로드
 
@@ -478,7 +478,16 @@ curl -sS -w '\nHTTP %{http_code}\n' -H @<(ADMIN) -H "X-Shield-OTP: $(shield totp
 curl -sS -w '\nHTTP %{http_code}\n' -H @<(ADMIN) "$ADMIN_URL/admin/whoami"
 ```
 
-기대 결과: 차례로 `HTTP 401` `"error":"otp_required"`, `HTTP 401` `"error":"otp_invalid"`, `HTTP 200`(`"mfa":true`, `mfa_session_expires_at` 있음), `HTTP 200`(세션 안이므로 코드 없이 통과). 실제 운영에서는 `shield totp code` 대신 담당자의 인증 앱에 표시된 코드를 사용합니다. T-20 의 감사 추적에 `denied otp_required`, `denied otp_invalid` 가 토큰 ID 와 함께 남았는지도 확인합니다.
+기대 결과: 차례로 `HTTP 401` `"error":"otp_required"`, `HTTP 401` `"error":"otp_invalid"`, `HTTP 200`(`"mfa":true`, `mfa_session_expires_at` 있음, `previous_access` 에 직전 요청의 시각과 접속 주소), `HTTP 200`(세션 안이므로 코드 없이 통과). 실제 운영에서는 `shield totp code` 대신 담당자의 인증 앱에 표시된 코드를 사용합니다. T-20 의 감사 추적에 `denied otp_required`, `denied otp_invalid` 가 토큰 ID 와 함께 남았는지도 확인합니다.
+
+이어서 세션 종료를 확인합니다.
+
+```sh
+curl -sS -w '\nHTTP %{http_code}\n' -X POST -H @<(ADMIN) "$ADMIN_URL/admin/session/end"
+curl -sS -w '\nHTTP %{http_code}\n' -H @<(ADMIN) "$ADMIN_URL/admin/whoami"
+```
+
+기대 결과: 차례로 `HTTP 200` `{"ended":true}`, `HTTP 401` `"error":"otp_required"`(세션이 서버에서 끝났으므로 다시 코드가 필요). `shield signout` 명령도 같은 동작을 합니다. `admin.mfa.single_session: true` 를 쓰는 경우에는 두 번째 PC 에서 코드로 접속한 뒤 첫 번째 PC 의 요청이 `otp_required` 가 되는지도 확인합니다.
 
 ### T-33 인스턴스 간 차단 공유 (조건부)
 
@@ -526,7 +535,30 @@ curl -sS -w '\nHTTP %{http_code}\n' -H @<(ADMIN) -H 'Sec-Fetch-Site: same-origin
 | (T-32 를 적용한 경우) 2단계 인증 토큰으로 로그인 | 일회용 코드를 요구합니다. 틀린 코드는 거부됩니다. |
 | 페이지 새로 고침 | 로그인 화면으로 돌아갑니다(토큰이 저장되지 않음). |
 | 주소창에 `<관리 주소>/admin/status` 입력 | `403` `browser_request`. |
-| "감사 추적" 화면 | 방금 한 조회가 토큰 ID, 접속 IP 와 함께 있습니다. |
+| "감사 추적" 화면 | 방금 한 조회가 토큰 ID, 접속 IP 와 함께 있습니다. "무결성 검증"을 실행하면 차단 이력, 감사 추적, 접속기록 체인이 모두 "정상"입니다. |
+| 로그인 화면 | `admin.console.notice` 를 설정했으면 접속 안내문이 입력란 위에 그대로 보이고, 자동 로그아웃 시간이 안내됩니다. |
+| 로그인 직후 화면 위쪽 | "이전 접속" 에 직전에 이 토큰을 쓴 시각과 접속 주소(예: 앞선 `curl` 시험)가 보입니다. |
+| 자동 로그아웃 | `admin.console.idle_minutes` 동안 입력하지 않으면 1분 전에 경고가 나오고, 시간이 지나면 로그인 화면으로 돌아가며 사유가 표시됩니다. 검수 시간을 줄이려면 시험 동안만 `idle_minutes: 1` 로 설정하고 재시작한 뒤 원래 값으로 되돌립니다. |
+| (2단계 인증 토큰) 로그아웃 후 즉시 재로그인 | 다시 일회용 코드를 요구합니다(서버의 세션이 끝났음). 직전에 쓴 코드는 받지 않으므로 다음 코드를 사용합니다. |
+
+### T-35 API 키 접속 허용 대역 (조건부)
+
+조건: API 키에 `allowed_ips` 를 설정한 경우에만 시험합니다([operations.md 9.2](operations.md#92-클라이언트-api-키)). 설정하지 않았으면 "해당 없음"으로 기록하고, 자체 점검 `AUTH-04` 의 판정을 비고에 적습니다. 아래 요청은 그 키의 **허용 대역 밖에 있는 장비**에서 보냅니다(그런 장비가 없으면 시험 동안만 `allowed_ips` 를 시험 PC 가 속하지 않는 대역으로 바꾸고 `shield reload` 한 뒤, 끝나면 되돌립니다).
+
+목적: 유효한 키라도 허용 대역 밖에서는 쓸 수 없고, 응답은 틀린 키와 구분되지 않으며, 실제 사유가 기록됩니다.
+
+```sh
+chat '안녕하세요'
+curl -sS --cacert "$CA" -w '\nHTTP %{http_code}\n' -H 'Authorization: Bearer sk-shield-wrong-key-0000000000000000' \
+     -H 'Content-Type: application/json' \
+     -d "{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"안녕하세요\"}]}" \
+     "$SHIELD_URL/v1/chat/completions"
+sleep 2
+shield events --rule key_ip_not_allowed --since 10m
+shield requests --key <KEY_ID> --status 401 --since 10m
+```
+
+기대 결과: 두 요청 모두 `HTTP 401` 이고 본문이 같습니다(`"code":"invalid_api_key"`). `shield events` 에 `inbound.blocked`, `RULE` `key_ip_not_allowed`, `CLIENT` 에 요청을 보낸 주소와 `key:<KEY_ID>` 가 있는 행이 있고, `shield requests` 에 상태 401 인 행이 있습니다. 허용 대역 안의 장비에서 같은 키로 보낸 요청은 정상(T-01)입니다. 같은 주소에서 인증 실패가 누적되면 자동 차단되므로, 시험 후 `shield blocks` 를 확인하고 필요하면 해제합니다.
 
 ## 4. 시험 후 정리
 
@@ -562,7 +594,7 @@ unset -f KEY ADMIN AUDITOR chat
 | T-18 | 브라우저 거부 | 403 `browser_request` |  |  |
 | T-19 | 접속기록 | 정상·차단 요청의 행 |  |  |
 | T-20 | 감사 추적 | 행위자·거부 기록 |  |  |
-| T-21 | 무결성 검증 | `"ok":true` |  |  |
+| T-21 | 무결성 검증 | `"ok":true`, 네 체인 모두 정상 |  |  |
 | T-22 | 설정 리로드 | 적용 0, 거부 1 |  |  |
 | T-23 | 자체 시험 | 모두 `OK` |  |  |
 | T-24 | 우회 차단 | 직접 접속 실패 |  |  |
@@ -573,8 +605,9 @@ unset -f KEY ADMIN AUDITOR chat
 | T-29 | 요청 DLP | 403 `sensitive_data_blocked`, 차단 대상 없음 |  |  |
 | T-30 | 원문 조회 권한(조건부) | auditor 403, admin 200 |  |  |
 | T-31 | 첨부 문서 검사 | 403 `request_blocked` |  |  |
-| T-32 | 2단계 인증(조건부) | 코드 없이 401, 틀린 코드 401, 맞는 코드 200 |  |  |
+| T-32 | 2단계 인증(조건부) | 코드 없이 401, 틀린 코드 401, 맞는 코드 200, 세션 종료 후 401 |  |  |
 | T-33 | 차단 공유(조건부) | 다른 인스턴스에 차단·해제 적용 |  |  |
-| T-34 | 웹 콘솔(조건부) | 켠 경우에만 제공, 다른 출처·헤더 없는 브라우저 요청 403, 감사 추적 기록 |  |  |
+| T-34 | 웹 콘솔(조건부) | 켠 경우에만 제공, 다른 출처·헤더 없는 브라우저 요청 403, 감사 추적 기록, 자동 로그아웃, 이전 접속 표시 |  |  |
+| T-35 | API 키 접속 허용 대역(조건부) | 허용 대역 밖 401(틀린 키와 동일), `key_ip_not_allowed` 이벤트 |  |  |
 
 시험 일시: ______  시험자: ______  확인자: ______  `shield --version`: ______

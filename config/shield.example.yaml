@@ -62,6 +62,7 @@ auth:
       # max_input_tokens: 8000       # lower of this and inbound.max_input_tokens
       # client_system_role: reject   # e.g. keys used by untrusted end users
       # allow_tools: ["lookup"]      # tool names this key may declare
+      # allowed_ips: ["10.20.0.0/16", "10.30.4.7/32"]   # networks this key may be used from (on top of inbound.ip_allow). From anywhere else the key is refused exactly like a wrong key (401), and the event (rule key_ip_not_allowed) names the key id. Matched against the client address Shield resolved (the forwarded address behind auto_block.trusted_proxies)
   signed_user_secret: ${SHIELD_USER_HMAC_SECRET}   # key to verify the X-Shield-User signature (HMAC-SHA256)
   # jwt:                         # D13 JWT bearer (alongside API keys). none/HS* are always rejected
   #   issuer: "https://idp.corp.example/realms/main"
@@ -274,7 +275,8 @@ admin:
   max_connections: 64            # D83: admin connections in total; over a cap the connection is closed before the TLS handshake
   max_connections_per_ip: 16     # D83: per client IP (IPv6 counted per /64)
   mfa:
-    session_minutes: 15          # a verified one-time code stays good this long for the same token from the same client address (1..=1440)
+    session_minutes: 15          # a verified one-time code stays good this long for the same token from the same client address (1..=1440); `shield signout` (POST /admin/session/end) ends it earlier
+    single_session: false        # true: a code accepted from another client address ends the token's sessions from every other address (no two places work with one token at once)
   # jwt:                         # single sign-on: the admin API also accepts JWTs issued by your identity provider (the administrator signs in there, second factor included)
   #   issuer: https://sso.corp.local/realms/corp
   #   audience: [llm-shield-admin]
@@ -283,9 +285,14 @@ admin:
   #   role_claim: realm_access.roles   # string or array of strings; a dotted path reaches into objects (default: roles)
   #   roles: { admin: [shield-admin], operator: [shield-ops], auditor: [shield-audit] }   # claim values per role; no match = refused
   #   require_amr: [mfa, otp]          # refuse tokens whose `amr` claim names none of these (empty = not checked)
+  #   max_age_s: 3600                  # refuse a token issued (iat) longer ago than this, whatever its exp says; a token without iat is refused too (60..=86400; unset = only exp limits it). Applied by `shield reload`
+  #   revoked: [kim, "jti:3f9c"]       # shut out before the token expires: an administrator by the value of id_claim, or one token by its jti. Applied by `shield reload`
   console:
     enabled: false               # true: serve the web console under /console/ on the admin listener (status, events, access records, blocks, audit trail). Off: every browser request to the admin API is refused
     # language: ko               # en | ko (default: messages.language)
+    idle_minutes: 10             # the console signs out by itself after this many minutes without keyboard, pointer or touch input, and ends the second-factor session (1..=720; 0 = never: the compliance check ADM-07 then fails)
+    # notice: |                  # plain text shown on the sign-in page before anyone signs in (an access warning); at most 2000 characters
+    #   This system is for authorised administrators only. Access is recorded.
 
 # Syslog forwarding to a SIEM / log collector: every security event and (admin_audit) one message per admin API
 # request. Messages are queued per target and sent in the background; the request path never waits for a collector.

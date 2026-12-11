@@ -218,6 +218,10 @@ active_blocks(target PK, level, until, until_ms, strike_count, last_event_id, cr
 admin_access_log(id PK, ts, admin_id, endpoint, query, status,
                  client_ip,                               -- schema v4: the TCP peer; NULL for older rows
                  seq, prev_hash, hash)                    -- its own hash chain
+request_log(request_id PK, ts, key_id, user_id, client_ip, model, path,
+            prompt_tokens, completion_tokens, latency_ms, status, verdict,
+            seq, hash)                                   -- schema v5: its own hash chain; both NULL for rows
+                                                         -- written before v5 (listed, not covered)
 ```
 
 ## 6. Query API
@@ -261,6 +265,7 @@ The `shield blocks`, `why`, `unblock`, `block`, `events` and `requests` commands
 
 - **History never blocks startup.** If the database cannot be opened (or its key file is writable by others), Shield starts with a bounded in-memory store (10,000 events): webhooks still work, blocks live in memory, an ERROR is logged and `system.degraded` is emitted. Fix the cause and restart. `GET /admin/status` shows `history_mode` (`durable` or `memory`).
 - **Key files** (`history.raw_encryption_key_file`, the chain key): group- or world-readable files are accepted with a warning (`chmod 600`); files writable by others are refused and history degrades as above.
+- **Four chains.** `events`, `block_history`, `admin_access_log` and (schema v5) `request_log` are each an HMAC-SHA256 chain with a signed retention anchor; signed checkpoints carry the head of all four. `GET /admin/audit/verify` reports the events chain at the top level and the other three in `tables` (`chain`, `ok`, `checked`, `first_seq`, `last_seq`, `broken_seq`, `reason`, and for `request_log` also `legacy_unchained`: rows from before v5, counted, never judged). An access record is hashed by the batch writer in the transaction that stores it, never on the request path, and is written once: a second record of a stored request id is dropped and counted. Retention removes access records as a prefix in chain order, so a record of a long-running request may go a little late, never out of order.
 - **Verification** is incremental from the last signed checkpoint, so it stays cheap on a large history. A full walk of the whole chain runs only through `GET /admin/audit/verify`; it is single-flight and rate limited (429 while another run is in progress or too soon after the last).
 - **Disk protection.** `history.min_free_disk_mb` (default 1024) and `history.min_free_disk_pct` (default 2): below the smaller of the two watermarks non-critical events, request-log rows and raw bodies are not written, a `system.degraded` event is raised, and writing resumes by itself when space returns. `history.max_db_mb` (default 0 = off) removes the oldest events early when the database exceeds the cap, with a signed retention anchor. It never removes the newest 1000 events or anything from the last hour, runs one trim at a time, and pauses (ERROR + `system.degraded` component `history_db_size`) when the cap cannot be reached by removing old events, so with a very small cap the database may stay above it. The SQLite WAL is capped at 64 MiB.
 - **Admin audit.** A state-changing admin request (block, release, notify target change, checkpoint) is refused with 503 when its audit row cannot be written. Failed admin logins are throttled per client (10 a minute, then 429; see "Failed logins" above). Every row carries the token id and the client address; denied requests (role, token network) are rows with the token id and status 403.
