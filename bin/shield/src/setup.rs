@@ -250,6 +250,15 @@ impl ConfigDoc {
         self.map_mut(path).insert(key(field), v);
     }
 
+    /// Number of entries of `auth.keys` (0 when there is no such list).
+    fn configured_keys(&self) -> usize {
+        self.root
+            .get(key("auth"))
+            .and_then(|a| a.get("keys"))
+            .and_then(Value::as_sequence)
+            .map_or(0, Vec::len)
+    }
+
     /// `inbound.ip_allow`, created as an empty list if missing.
     fn ip_allow_mut(&mut self) -> &mut Vec<Value> {
         let inbound = self.map_mut(&["inbound"]);
@@ -826,18 +835,28 @@ pub fn start(args: StartArgs) -> anyhow::Result<Option<(PathBuf, Config)>> {
         }
         let mut new_key = None;
         if args.require_key && !current.as_ref().is_some_and(|c| c.auth.required) {
-            let (k, file) = new_client_key(&path)?;
-            let mut entry = Mapping::new();
-            entry.insert(key("id"), key("default"));
-            entry.insert(key("sha256"), key(&shield_proxy::hash_key(&k)));
             doc.set(&["auth"], "required", Value::Bool(true));
-            doc.set(
-                &["auth"],
-                "keys",
-                Value::Sequence(vec![Value::Mapping(entry)]),
-            );
-            changes.push("client API key required".into());
-            new_key = Some((k, file));
+            // Keys that are already configured (with their models, limits
+            // and networks) are kept: only a configuration without any
+            // gets a new one.
+            match doc.configured_keys() {
+                0 => {
+                    let (k, file) = new_client_key(&path)?;
+                    let mut entry = Mapping::new();
+                    entry.insert(key("id"), key("default"));
+                    entry.insert(key("sha256"), key(&shield_proxy::hash_key(&k)));
+                    doc.set(
+                        &["auth"],
+                        "keys",
+                        Value::Sequence(vec![Value::Mapping(entry)]),
+                    );
+                    changes.push("client API key required".into());
+                    new_key = Some((k, file));
+                }
+                n => changes.push(format!(
+                    "client API key required (the {n} configured key(s) are kept)"
+                )),
+            }
         }
         if let Some((k, file)) = &new_key {
             // Key file first: the config never requires a key nobody has.

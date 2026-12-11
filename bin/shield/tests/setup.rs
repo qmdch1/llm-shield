@@ -754,4 +754,33 @@ fn start_listen_loopback_and_require_key() {
         std::fs::read_to_string(t.0.join("secrets/client-api-key")).unwrap(),
         key
     );
+
+    // --require-key on a configuration that has keys but does not require
+    // them yet: the keys stay as they are (ids, models, networks) and no
+    // new one is made.
+    let t = Tmp::new();
+    std::fs::write(
+        t.0.join("shield.yaml"),
+        format!(
+            "upstream: {{ url: 'http://127.0.0.1:9' }}\nauth:\n  required: false\n  keys:\n    \
+             - {{ id: team-a, sha256: '{}', models: [m1], allowed_ips: [10.1.0.0/16] }}\n    \
+             - {{ id: team-b, sha256: '{}' }}\n",
+            shield_proxy::hash_key("key-of-team-a"),
+            shield_proxy::hash_key("key-of-team-b"),
+        ),
+    )
+    .unwrap();
+    let out = t.ok(&["start", "--require-key", "--no-run"]);
+    assert!(out.contains("the 2 configured key(s) are kept"), "{out}");
+    let cfg = t.load();
+    assert!(cfg.auth.required);
+    let ids: Vec<&str> = cfg.auth.keys.iter().map(|k| k.id.as_str()).collect();
+    assert_eq!(ids, ["team-a", "team-b"]);
+    assert_eq!(
+        cfg.auth.keys[0].sha256,
+        Some(shield_proxy::hash_key("key-of-team-a"))
+    );
+    assert_eq!(cfg.auth.keys[0].models, ["m1"]);
+    assert_eq!(cfg.auth.keys[0].allowed_ips.len(), 1);
+    assert!(!t.0.join("secrets/client-api-key").exists());
 }
