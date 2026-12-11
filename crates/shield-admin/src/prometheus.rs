@@ -104,7 +104,7 @@ const FAMILIES: &[Family] = &[
     Family {
         name: "shield_history_request_log_dropped_total",
         kind: "counter",
-        help: "Request log entries dropped (queue full or write failure).",
+        help: "Access records not written (queue full, write failure, or a second record of a request id that is already stored).",
         sample: Sample::Number("/history_queue/request_log_dropped"),
     },
     Family {

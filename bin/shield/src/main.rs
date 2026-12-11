@@ -92,6 +92,8 @@ enum Command {
     Requests(admin_ops::RequestsArgs),
     /// Reload the configuration of the running Shield without a restart (admin API).
     Reload(admin_ops::ReloadArgs),
+    /// End this admin token's second-factor session: the next command needs a new one-time code.
+    Signout(admin_ops::SignoutArgs),
     /// One-time-code (second factor) secrets of admin tokens: `shield totp new --id <ID> --out <FILE>`.
     Totp(totp_cmd::TotpArgs),
     /// Liveness probe for container health checks: GET /healthz, exit 0/1.
@@ -750,6 +752,9 @@ fn main() -> anyhow::Result<()> {
         Some(Command::Totp(args)) => return totp_cmd::run(&args),
         Some(Command::Reload(args)) => {
             std::process::exit(admin_ops::reload(args, cli.config.as_deref()))
+        }
+        Some(Command::Signout(args)) => {
+            std::process::exit(admin_ops::signout(args, cli.config.as_deref()))
         }
         None => setup::resolve_config_path(cli.config.as_deref()),
     };

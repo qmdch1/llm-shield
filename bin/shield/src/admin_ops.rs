@@ -322,6 +322,24 @@ pub struct ReloadArgs {
     pub conn: Conn,
 }
 
+/// `shield signout`: ends the second-factor session of this token from
+/// this machine.
+#[derive(Debug, clap::Args)]
+#[command(
+    long_about = "Ends the second-factor session of the admin token from this client address \
+                  (POST /admin/session/end): the next admin command needs a new one-time code. \
+                  Without it a session lasts admin.mfa.session_minutes from the code's \
+                  acceptance. For a token without a one-time code (and for single sign-on \
+                  tokens) there is no session to end.\n\nExample:\n  shield signout"
+)]
+pub struct SignoutArgs {
+    /// Print the admin API's JSON answer instead of text.
+    #[arg(long)]
+    pub json: bool,
+    #[command(flatten)]
+    pub conn: Conn,
+}
+
 // ------------------------------------------------------------------ commands
 
 /// Runs an operator command; returns the process exit code.
@@ -752,6 +770,37 @@ pub fn reload(args: ReloadArgs, global_config: Option<&Path>) -> i32 {
             v["error"].as_str().unwrap_or("no reason given")
         )
     })())
+}
+
+/// `shield signout`: `POST /admin/session/end`. A session that had already
+/// ended (the API then asks for a code: 401 `otp_required`) is a success.
+pub fn signout(args: SignoutArgs, global_config: Option<&Path>) -> i32 {
+    finish((|| {
+        let admin = Admin::connect(&args.conn, global_config)?;
+        let (status, v) = admin.send(
+            Method::POST,
+            admin.url(&["admin", "session", "end"], &[]),
+            Some(&json!({})),
+            &[401],
+        )?;
+        if status == 401 && v["error"] != "otp_required" {
+            bail!("the admin API refused the token (401): nothing was ended");
+        }
+        if args.json {
+            return print_json(&v);
+        }
+        println!("{}", signout_text(status, &v));
+        Ok(())
+    })())
+}
+
+/// The text answer of `shield signout`.
+fn signout_text(status: u16, v: &Value) -> &'static str {
+    match (status, v["ended"].as_bool()) {
+        (401, _) => "The second-factor session had already ended: the next command needs a one-time code.",
+        (_, Some(true)) => "Second-factor session ended: the next command needs a new one-time code.",
+        _ => "No second-factor session was open for this token from this address (a token without a one-time code has none).",
+    }
 }
 
 /// The text report of an applied reload.

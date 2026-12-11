@@ -351,6 +351,82 @@ fn a_token_with_a_one_time_code_end_to_end() {
     );
 }
 
+/// `shield signout` ends the second-factor session at once (it does not
+/// have to run out), and `whoami` tells an administrator when and from
+/// where the token was used before.
+#[test]
+fn signing_out_ends_the_session_and_whoami_shows_the_previous_access() {
+    let t = Tmp::new();
+    let (api, admin) = (free_port(), free_port());
+    let (cfg, token) = config(&t, api, admin);
+    let secret = t.s("default.totp");
+    let o = shield(&["totp", "new", "--id", "default", "--out", &secret]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    require_code(&cfg, &secret);
+    let p = Proc::start(&cfg);
+
+    // Nothing to end before a code was accepted: the API asks for one.
+    let o = shield(&["signout", "--config", &cfg]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    assert!(
+        text(&o.stdout).contains("had already ended"),
+        "{}",
+        text(&o.stdout)
+    );
+
+    let c = code(&secret);
+    let o = shield(&["blocks", "--config", &cfg, "--otp", &c]);
+    assert!(o.status.success(), "{}\n{}", text(&o.stderr), p.log());
+    // First use of the token since the start: no previous access yet was
+    // recorded before that command; now there is one, from this machine.
+    let (status, me) = admin_get(admin, &token, "/admin/whoami", "");
+    assert_eq!(status, 200, "{me}");
+    assert_eq!(
+        me["previous_access"]["client_ip"],
+        json!("127.0.0.1"),
+        "{me}"
+    );
+    assert!(me["previous_access"]["ts"].is_string(), "{me}");
+
+    let o = shield(&["signout", "--config", &cfg]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    assert!(
+        text(&o.stdout).contains("Second-factor session ended"),
+        "{}",
+        text(&o.stdout)
+    );
+    // The session is gone on the server: the token alone is refused again.
+    let (status, body) = admin_get(admin, &token, "/admin/whoami", "");
+    assert_eq!(
+        (status, &body["error"]),
+        (401, &json!("otp_required")),
+        "{body}"
+    );
+    let o = shield(&["blocks", "--config", &cfg]);
+    assert!(!o.status.success());
+    assert!(
+        text(&o.stderr).contains("otp_required"),
+        "{}",
+        text(&o.stderr)
+    );
+    // Signing out twice is not an error, and JSON output is the API's answer.
+    let o = shield(&["signout", "--config", &cfg, "--json"]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    assert!(
+        text(&o.stdout).contains("otp_required"),
+        "{}",
+        text(&o.stdout)
+    );
+    // A wrong token is an error, not "ended".
+    let o = cmd()
+        .env("SHIELD_ADMIN_TOKEN", "not-the-admin-token-0000000000")
+        .args(["signout", "--config", &cfg])
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "{}", text(&o.stdout));
+    assert!(!p.log().contains(&token), "{}", p.log());
+}
+
 #[test]
 fn an_unusable_secret_never_makes_the_token_single_factor() {
     let t = Tmp::new();

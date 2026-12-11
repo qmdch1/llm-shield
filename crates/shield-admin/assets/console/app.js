@@ -58,6 +58,13 @@
     audit: 'nav.audit',
     reload: 'nav.reload'
   };
+
+  /** Titles of the table chains of a verification report (`tables[].chain`). */
+  const CHAIN_TITLES = {
+    block_history: 'au.chain_blocks',
+    admin_access_log: 'au.chain_admin',
+    request_log: 'au.chain_requests'
+  };
   const RANGE_LABELS = {
     '1h': 'range.1h', '24h': 'range.24h', '7d': 'range.7d', '30d': 'range.30d',
     all: 'range.all', custom: 'range.custom'
@@ -1758,8 +1765,17 @@
         if (tables.length) {
           el.appendChild(table([t('au.chain'), t('col.result'), t('au.checked'), t('au.broken_seq'), t('col.reason')],
             tables.map(function (x) {
-              return [text(x.chain), x.ok === true ? badge('ok', t('au.chain_ok')) : badge('bad', t('au.chain_broken')),
-                text(x.checked), text(x.broken_seq), text(x.reason, 300)];
+              // The chain's own name stays visible: it is what the API, the
+              // logs and the guides call it.
+              const label = Object.prototype.hasOwnProperty.call(CHAIN_TITLES, x.chain)
+                ? [t(CHAIN_TITLES[x.chain]), ' (', text(x.chain), ')'] : text(x.chain);
+              // Access records from before the chain existed are listed
+              // but not covered: said here, never shown as damage.
+              const legacy = typeof x.legacy_unchained === 'number' && x.legacy_unchained > 0
+                ? t('au.legacy_unchained', { n: String(x.legacy_unchained) }) : null;
+              const note = x.reason ? [text(x.reason, 300), legacy ? ' ' : null, legacy] : (legacy || text(x.reason, 300));
+              return [label, x.ok === true ? badge('ok', t('au.chain_ok')) : badge('bad', t('au.chain_broken')),
+                text(x.checked), text(x.broken_seq), note];
             })));
         }
       }
