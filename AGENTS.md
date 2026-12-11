@@ -105,7 +105,7 @@ When the user asks for an install that has to pass a security review, or the hos
 - `shield init --profile enterprise --upstream <URL> --tls-cert FILE --tls-key FILE` (TLS is required on a non-loopback listener). It writes an `admin` and an `auditor` token (365 days) under `secrets/` and never prints them: report the paths.
 - **ASK FIRST** before changing what users may send: the profile turns on request-side DLP (resident registration and card numbers are refused with 403 `sensitive_data_blocked`).
 - `chown -R shield:shield /etc/shield /var/lib/shield`, `shield --check`, start the service, `shield doctor --self-test`, then `shield doctor --compliance` and report every `FAIL`, `WARN` and `MANUAL` line. The self-check is not a certification: say so.
-- Per-person admin tokens, SIEM forwarding and the acceptance test: `docs/INSTALL.md` section 8; Korean operator guides: `docs/ko/`.
+- Per-person admin tokens, their second factor (`shield totp new` prints a secret once: let the user run it, never capture or repeat its output), single sign-on, SIEM forwarding, block-state sharing between instances and the acceptance test: `docs/INSTALL.md` section 8; Korean operator guides: `docs/ko/`.
 
 ### Step 6: report back to the user
 

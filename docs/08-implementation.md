@@ -13,6 +13,7 @@ This is the result of turning [03. Rust Design](03-rust-design.md) into actual c
 | `shield-detect` | Normalization (NFKC, zero-width, confusables, Korean, decoding variants), rule detectors (injection EN/KO and override / extraction phrasings in other languages, with user self-override handling, special token detect/neutralize, structure) | Implemented |
 | `shield-policy` | `WeightedPolicy` (detector and stage weights, per-category aggregation) | Implemented |
 | `shield-history` | History DB (SQLite, schema v4), hash chain, outbox, non-blocking `EventSink`, access records (`RequestRecorder`) and encrypted raw evidence; degrades to a bounded in-memory store instead of blocking startup, disk watermarks | Implemented |
+| `shield-cluster` | Block-state replication between instances (`cluster`): signed peer protocol (HMAC-SHA256 over TLS), per-peer queues and senders, periodic comparison with release tombstones; applies peers' changes through `shield-block`'s change hooks | Implemented |
 | `shield-siem` | Syslog forwarding (RFC 5424 / 3164, CEF / JSON, UDP / TCP / TLS) of security events, the admin audit trail and access records; bounded per-target queues, background senders | Implemented |
 | `shield-notify` | webhook delivery (HMAC signature), retry, circuit breaker, digest, per-target rate limit, `allowed_nets`; delivery settings reconfigurable on reload | Implemented |
 | `shield-dlp` | Response DLP (PII, secrets, canary, system prompt leak, exfil links, Unicode smuggling); request-side DLP engine (`PromptDlp`: PII, secrets, keywords) | Implemented |
@@ -136,6 +137,9 @@ What changed in the code for the enterprise release (operator view: [INSTALL.md]
 | SIEM | `crates/shield-siem` | `start()` returns a handle with an `EventSink`, an `AdminAuditSink` and a `RequestRecorder`; one bounded queue and one sender task per target; publishing never does I/O. An optional component (`preflight::SIEM`) |
 | Status | `shield-admin` `with_status_source`, `COMPONENTS_KEY` | Sources add keys to `/admin/status`; a non-empty `components` makes `ok` false and `shield_degraded` 1 |
 | Inspection speed | `shield-detect` normalizer, `shield-core/src/inspect_cache.rs`, `pipeline.rs` | Normalizer hot paths rewritten with identical output (a frozen reference implementation and differential tests guard it); `InspectCache` keeps per-identity results of inspected segments, never of the joined-text jobs; hits are not charged to the detect budget |
+| Second factor, single sign-on | `shield-admin/src/totp.rs`, `sso.rs`, `bin/shield/src/admin_sso.rs`, `totp_cmd.rs`, `shield-proxy/src/jwt.rs` (`verify_claims`) | The code check sits after the token's own `allowed_ips` and before the role; sessions are (token id, client address) for `admin.mfa.session_minutes`; the last accepted step per token defeats replays; an unusable secret file refuses the token. `AdminSso` is a trait in shield-admin, implemented in the binary with the proxy's JWT verifier |
+| Cluster | `crates/shield-cluster`, `shield-block/src/replication.rs` | `AutoBlock` change hooks report strikes, auth failures, blocks, releases; remote changes are applied without re-notifying. Most recent version wins; releases leave tombstones (30 days). An optional component (`preflight::CLUSTER`) |
+| More PII kinds | `shield-dlp/src/address.rs`, `names.rs` | Hand-written matchers (district lists, labels, family names, stop lists); `Kind::FIXED_FORMAT` is what one-word settings mean by "all personal data" |
 | Compliance | `bin/shield/src/compliance.rs`, `init.rs`, `hardening.rs` | 30 checks with English and Korean texts; `--profile enterprise`; core dumps disabled at start (`SHIELD_ALLOW_CORE_DUMPS=1` to keep them) |
 | Packaging | `deploy/packaging`, `deploy/offline`, `scripts/` | nfpm rpm / deb, offline bundle and installer, `THIRD-PARTY-LICENSES.md` generator with a CI check |
 
@@ -146,9 +150,9 @@ What changed in the code for the enterprise release (operator view: [INSTALL.md]
 ## Not Yet Done
 
 - PostgreSQL history driver (`history.driver: postgres` is accepted but only SQLite is implemented)
-- Clustering: instances share no state (block list, rate limits, history); see [INSTALL.md](INSTALL.md#high-availability-and-sizing)
-- Admin authentication beyond bearer tokens (no SSO / LDAP / MFA), no web console
-- Signed rpm / deb packages; installation tested on real RHEL / Ubuntu hosts
+- Shared state beyond the block list (rate-limit counters, quotas, risk scores, history); see [INSTALL.md](INSTALL.md#high-availability-and-sizing)
+- Administrator sign-on beyond bearer tokens, TOTP and identity-provider JWTs (no SAML, LDAP, FIDO2, login page)
+- Installation tested on real RHEL / Ubuntu hosts
 - Reloading every setting: only the reloadable keys apply without a restart, see [INSTALL.md](INSTALL.md#reloading-the-configuration)
 - Accurate token counting (input tokens are estimated from character count; quotas are corrected using the upstream `usage`)
 - Media inspection gaps: video (frame-sampled OCR, audio track; D121), Opus, Speex and other audio codecs, HEIC / AVIF / ICO images (no acceptable pure-Rust decoder), encrypted / DRM HWP and encrypted documents, HWP 3, Word 2, Excel 4 and older, PowerPoint 95, Visio, pictures inside Word 6/95 files, WMF device-dependent bitmaps / PICT / SVM pictures, Vietnamese tone marks and OCR of scripts that have no model (the opt-in scripts of `inbound.media.inspect.languages` cover Latin, Cyrillic, Arabic, Devanagari, Thai, Greek, Tamil and Telugu), defenses against adversarial image and audio perturbation (only weakened by re-encoding and normalisation)

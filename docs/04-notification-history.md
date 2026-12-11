@@ -227,7 +227,7 @@ GET  /admin/events?from=&to=&severity=&type=&ip=&user_id=&key_id=&rule_id=&categ
 GET  /admin/events/{id}                       # includes findings and delivery history
 GET  /admin/events/{id}/raw                   # admin role only: the stored raw request (history.store_raw), 404 without one
 GET  /admin/requests?from=&to=&ip=&user_id=&key_id=&model=&verdict=&status=&cursor=&limit=   # access records
-GET  /admin/whoami                            # id, role, expires_at and permissions of the token
+GET  /admin/whoami                            # id, role, expires_at, permissions, mfa and mfa_session_expires_at of the token
 GET  /admin/audit/access-log?limit=           # the admin audit trail: admin_id, client_ip, endpoint, query, status
 GET  /admin/stats?group_by=category|key_id|day
 GET  /admin/stats/top-attackers?days=7
@@ -238,12 +238,14 @@ GET  /admin/deliveries?status=failed|dead
 POST /admin/deliveries/{id}/retry
 GET  /admin/audit/verify                      # full hash chain walk (see section 7)
 POST /admin/blocks/{target}/forgive           # reset strikes and level of a principal without a block
-GET  /admin/status                            # degraded components, history mode, notify state (`ok` is false when anything is degraded)
+GET  /admin/status                            # degraded components, history mode, notify state, siem, cluster, inspect_cache, access_records (`ok` is false when anything is degraded)
 GET  /admin/metrics                           # JSON; Prometheus text with ?format=prometheus (see INSTALL.md)
 POST /admin/reload                            # re-read the config file: 200 applied, 422 rejected, 503 unavailable
 ```
 
 `POST /admin/blocks/{target}/release` also clears the principal's strikes, escalation level and risk score ([06](06-auto-block.md)).
+
+A token with a second factor also needs `X-Shield-OTP: <code>` unless its session is open (401 `otp_required` / `otp_invalid` / `otp_unavailable`); a bearer token may also be a JWT of the identity provider (`admin.jwt`, id `sso:<name>`). See [INSTALL.md](INSTALL.md#second-factor-and-single-sign-on-for-administrators).
 
 Roles: every `GET` above except `/admin/events/{id}/raw` needs `auditor`; block, release, forgive, retry and reload need `operator`; the rest needs `admin` ([INSTALL.md](INSTALL.md#admin-roles-and-tokens)).
 
