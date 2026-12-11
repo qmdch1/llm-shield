@@ -96,12 +96,14 @@ shield doctor --compliance                         # 30 checks mapped to the Kor
 | Need | What Shield provides |
 |---|---|
 | Separation of duties | Admin roles `admin` / `operator` / `auditor`, one expiring token per person, source-network limits, a hash-chained audit trail with the token id and client address |
+| Administrator sign-on | A second factor per token (TOTP one-time codes, `shield totp`), or single sign-on with the identity provider's JWTs and role mapping (`admin.jwt`) |
+| Several instances | Blocks, releases and strikes shared between instances over an authenticated link (`cluster`) |
 | Access records | One record per API request: who, when, from where, route, model, verdict, tokens; never the prompt (`shield requests`, `GET /admin/requests`) |
-| Personal data in prompts | Request-side DLP: resident registration, card, phone, account, passport and licence numbers, e-mail, credentials, keywords; block, mask or record (`inbound.dlp`) |
+| Personal data in prompts | Request-side DLP: resident registration, card, phone, account, passport and licence numbers, e-mail, Korean postal addresses, labelled names, credentials, keywords; block, mask or record (`inbound.dlp`) |
 | User-facing notices | Block notices in Korean with a contact line (`messages`); error codes stay stable |
 | Central logging | Syslog to a SIEM: CEF or JSON over UDP, TCP or TLS; events, the admin audit trail and access records (`siem`) |
 | Evidence | Optional encrypted storage of the raw request of a detected attack, readable by the `admin` role only (`history.store_raw`) |
-| Delivery | Static x86_64 binary, rpm / deb, offline bundle with checksums, third-party licence list |
+| Delivery | Static x86_64 binary, rpm / deb (GPG-signed when built with a key), offline bundle with checksums, third-party licence list |
 
 What it does not have: clustering or shared state between instances, a web console, SSO / LDAP / MFA for administrators, and CC, GS or KCMVP certification. `shield doctor --compliance` is a checklist aid, not a certificate.
 

@@ -9,16 +9,20 @@ Changes that operators and integrators need to know about, newest first. Upgrade
 ### Added
 
 - **Admin roles.** `admin.tokens[]` gained `role` (`admin` by default, `operator`, `auditor`), `expires_at` and `allowed_ips`; `admin.allowed_ips` limits where the admin API may be used from. The route table is exhaustive and denies by default. `GET /admin/whoami` shows a token's role and permissions. Refused requests are audited with the token id.
+- **Second factor for administrators.** `admin.tokens[].totp_secret_file` adds a time-based one-time code (RFC 6238) to a token: `shield totp new` creates the secret for the authenticator app, the admin commands take `--otp` (API header `X-Shield-OTP`), a verified code is good for `admin.mfa.session_minutes` from the same address, codes are single use, wrong codes count toward the lockout, and a token whose secret cannot be read is refused rather than accepted with one factor.
+- **Single sign-on for administrators** (`admin.jwt`): the admin API accepts JWTs of the organisation's identity provider, takes the administrator's id (`sso:<name>`) and role from claims, and can insist on the provider's second factor (`require_amr`).
+- **Block state shared between instances** (`cluster`): blocks, releases, strikes and failed authentications are replicated to peer instances over an authenticated link (HMAC-SHA256 with a shared secret, TLS), with per-peer queues and a periodic comparison that repairs what was missed. A client blocked on one instance is blocked on all; strikes add up across instances.
 - **Access records.** One record per finished API request (who, when, from where, route, model, status, verdict, token counts, latency; never the prompt): `shield requests`, `GET /admin/requests`. Refused requests and abandoned streams are recorded too; refusals before a model was named (wrong key, rate limit, unknown path) are limited to 60 records per client address per minute so that a flood cannot fill the log.
 - **Raw evidence.** With `history.store_raw` and `history.raw_encryption_key_file`, the body of a request a detector blocked or alerted on is stored encrypted and can be read by the `admin` role only (`GET /admin/events/{id}/raw`).
+- **Two more PII kinds** for both DLP directions: `address` (Korean postal addresses) and `name` (Korean personal names next to a label such as 성명 / 이름 / 담당자, also in JSON form). Opt-in like every kind; not part of `shield set output ...`.
 - **Request-side DLP** (`inbound.dlp`, off by default): personal data, credentials and operator keywords in prompts, tool results and attached documents are blocked (403 `sensitive_data_blocked`, the kinds found are named), masked before forwarding, or recorded. Never a block-list strike.
 - **Client texts** (`messages`): block notices in English or Korean, replaceable, with a contact line. `messages.stream_notice` lets a blocked stream end with the notice text.
 - **SIEM forwarding** (`siem`): security events, the admin audit trail (`admin.audit`) and access records (`request.log`) as syslog (RFC 5424 / 3164) with a CEF or JSON payload over UDP, TCP or TLS; per-target filters, bounded queues, state in `/admin/status` and Prometheus.
-- **Compliance self-check**: `shield doctor --compliance` (30 checks, English and Korean, JSON output, exit code 1 on a `FAIL`) and `shield init --profile enterprise`.
+- **Compliance self-check**: `shield doctor --compliance` (30 checks, English and Korean, JSON output, exit code 1 on a `FAIL`; ADM-06 judges the administrators' second factor) and `shield init --profile enterprise`.
 - **Packaging**: rpm and deb packages, an offline bundle with an installer for air-gapped hosts, `THIRD-PARTY-LICENSES.md`. `scripts/build-packages.sh --sign-key FILE` signs both packages with a GPG key (RSA, 2048 bits or more) and ships the public key and signed checksums with them; the release workflow signs when the `PKG_SIGNING_KEY` / `PKG_SIGNING_PASSPHRASE` secrets exist ([deploy/packaging/README.md](deploy/packaging/README.md)).
 - **Inspection result cache** (`inbound.inspect_cache_mb`, default 64): text a client re-sends is not inspected again; results are unchanged.
 - **Hardening**: core dumps are disabled at start; `tls.hsts_max_age_s` adds HSTS.
-- `/admin/status` lists optional components that are not running (`components`) and the inspection cache counters; new Prometheus families `shield_siem_target_*` and `shield_inspect_cache_*`.
+- `/admin/status` lists optional components that are not running (`components`), the inspection cache counters, the suppressed access records and the cluster link; new Prometheus families `shield_siem_target_*`, `shield_inspect_cache_*` and `shield_access_records_suppressed_total`.
 - Korean operator guides under `docs/ko/`.
 
 ### Changed
@@ -50,11 +54,11 @@ Changes that operators and integrators need to know about, newest first. Upgrade
 
 ### Known limits
 
-- No clustering: instances share no block list, rate-limit counters or history.
-- No web console; administrators authenticate with bearer tokens (no SSO, LDAP or MFA).
+- Between instances only the block state is shared (`cluster`): rate-limit counters, token quotas, risk scores, the history database and the audit chain stay per instance; peers are a static list.
+- Administrator sign-on: one-time codes (TOTP) and identity-provider JWTs. No SAML, no direct LDAP, no FIDO2, no login page, and an issued single sign-on token cannot be revoked before it expires.
 - No CC, GS or KCMVP certification. The compliance self-check is a checklist aid.
 - The packages and the offline installer have not been installed on a real RHEL or Ubuntu host yet, and `rpm -K` on a signed rpm has only been exercised in CI.
-- The request-side and response DLP find values with a known format and operator keywords, not free-form personal data such as names or addresses.
+- The request-side and response DLP find values with a known format, Korean postal addresses, labelled Korean names and operator keywords: not names in free text, and not other free-form personal data.
 
 ## 0.1.x
 

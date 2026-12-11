@@ -79,7 +79,7 @@ SHIELD_API_KEY=sk-shield-... shield doctor --config ./shield.yaml --self-test
 
 ### Admin commands: config and token
 
-`shield blocks`, `why`, `unblock`, `block`, `events`, `requests`, `reload` and `shield doctor` find the config the same way: `--config`, else `$SHIELD_CONFIG`, else `/etc/shield/shield.yaml` (when it exists, or when run as root), else `./shield.yaml`. The admin token is `SHIELD_ADMIN_TOKEN`, else `secrets/admin-token` next to the config.
+`shield blocks`, `why`, `unblock`, `block`, `events`, `requests`, `reload` and `shield doctor` find the config the same way (each admin command also takes `--otp <CODE>` / `SHIELD_ADMIN_OTP` for a token with a second factor, see section 8): `--config`, else `$SHIELD_CONFIG`, else `/etc/shield/shield.yaml` (when it exists, or when run as root), else `./shield.yaml`. The admin token is `SHIELD_ADMIN_TOKEN`, else `secrets/admin-token` next to the config.
 
 A `./shield.yaml` reached by that last fallback was not named by anyone, and whoever can change it chooses where secrets go. So on Unix `SHIELD_ADMIN_TOKEN` is sent on the strength of it only when the file is owned by you or root and is not writable by group or others, and its directory is owned by you or root and is not writable by others (a sticky directory such as `/tmp` counts as writable). Otherwise the command exits 1 without connecting:
 
@@ -123,14 +123,15 @@ shield reload --config /etc/shield/shield.yaml    # through the admin API; print
 | `auto_block` | `identity_priority`, `signed_user_header`, `instant_triggers`, `no_auto_block_stages`, `escalation`, `window`, `auth_failure_threshold`, `strike_threshold`, `shared_ip_policy`, `ip_strike_threshold`, `strike_dedup_window`, `no_strike_rules` |
 | Responses | `response_dlp`, `stream`, `tool_guard` |
 | `notify` | `targets` (their payload format too), `dedup_window_s`, `rate_per_minute`, `rate_burst`, `max_pending_per_target` |
-| `admin` | `tokens` (with their roles, expiry and networks), `allowed_hosts`, `allowed_ips` |
+| `admin` | `tokens` (with their roles, expiry, networks and one-time-code secret files, which are re-read on every reload), `allowed_hosts`, `allowed_ips`, `mfa` |
 
 Restart required for everything else, notably `listen.*`, the TLS settings other than the certificate and key files (including turning TLS on), `upstream.url`, `upstream.flavor`, `upstream.api_key`, `mode`, `failure_policy`, `inbound.media`, `inbound.responses_api`, `egress`, `history`, `siem`, `integrity_probe` and `guard`. In the sections above it also covers:
 
 - `auto_block.mode`, `never_block_ip`, `never_block_keys`, `never_block_users`, `trusted_proxies` and `kernel_drop`: shadow mode or a new exemption would stop enforcing blocks that are already active, and a reload must never unblock anyone.
 - `inbound.risk.max_principals` and `persist`.
 - `notify.node`, `admin_base_url` and `allowed_nets`.
-- `admin.max_connections`, `max_connections_per_ip` and `allow_non_loopback`.
+- `admin.max_connections`, `max_connections_per_ip`, `allow_non_loopback`, `admin.jwt` and `admin.console`.
+- `cluster`.
 
 **How kept state meets new settings.** A reload never blocks, releases or forgets anyone by itself.
 
@@ -368,7 +369,8 @@ Browser requests are also checked against DNS rebinding. A browser that reaches 
 | `admin.tokens[]` gained `role` (default `admin`), `expires_at` and `allowed_ips`; `admin.allowed_ips` is new | Existing tokens keep full access. Issue per-person tokens with the smallest role |
 | `/admin/status` gained `components` and answers `ok: false` while an optional component is not running (media models missing, SIEM unusable); `shield_degraded` follows | Monitoring that alerts on `ok` or `shield_degraded` now also fires for those: fix the component or adjust the alert |
 | A request-side DLP redaction is recorded as action `redact` (event) and verdict `redact` (access record) | Only relevant if you already parse those values |
-| New optional sections: `siem`, `messages`, `inbound.dlp`, `inbound.inspect_cache_mb` (default 64), `tls.hsts_max_age_s` (default 0) | Nothing: all off or neutral by default except the inspection cache, which changes no result |
+| New optional sections: `siem`, `messages`, `inbound.dlp`, `inbound.inspect_cache_mb` (default 64), `tls.hsts_max_age_s` (default 0), `cluster`, `admin.mfa`, `admin.jwt`, `admin.console`, `admin.tokens[].totp_secret_file`; new PII kinds `address` and `name` | Nothing: all off or neutral by default except the inspection cache, which changes no result |
+| `shield doctor --compliance` has a 30th check, ADM-06 (a second factor for administrators): MANUAL on a loopback admin listener without one-time codes, WARN when the listener is reachable from other hosts | Give the tokens a one-time code, or confirm the host login has a second factor |
 | Long conversations are inspected 1.6 to 1.8 times faster; results are identical | Nothing |
 
 ### Security follow-up round (2026-12)
@@ -588,13 +590,47 @@ admin:
 - Expiry is compared with the clock on every request. `admin.tokens` and `admin.allowed_ips` are reloadable. `SHIELD_ADMIN_TOKEN` in the service environment is id `env`, role `admin`, no expiry: avoid it in production.
 - Every request is written to the hash-chained audit trail (`GET /admin/audit/access-log`: `admin_id`, `client_ip`, `endpoint`, `query`, `status`); state-changing requests are refused when the row cannot be written.
 
+### Second factor and single sign-on for administrators
+
+**One-time codes (TOTP, RFC 6238: SHA-1, 6 digits, 30 s).** A token with a `totp_secret_file` needs a code from the administrator's authenticator app besides the token.
+
+```sh
+shield totp new --id kim.ops --out /etc/shield/secrets/kim.ops.totp   # writes the secret (0600), prints the otpauth:// URI once
+# admin.tokens: [ { id: kim.ops, sha256: "...", role: operator, totp_secret_file: /etc/shield/secrets/kim.ops.totp } ]
+shield reload
+shield blocks --otp 123456            # or SHIELD_ADMIN_OTP; the API header is X-Shield-OTP
+```
+
+- After an accepted code the same token works from the same client address without a code for `admin.mfa.session_minutes` (default 15; not extended by use). A code is single use (the accepted step and earlier ones are refused); the current step and one either side are accepted.
+- Answers (all 401): `otp_required` (token right, code needed; not a failed login), `otp_invalid` (wrong, malformed or replayed; counts toward the lockout), `otp_unavailable` (the secret file cannot be used on the server). All three are audited with the token id.
+- A token whose secret file cannot be used is refused, never accepted with one factor; the other tokens and the proxy work (component `admin_mfa` in `shield --check`, the log and `/admin/status`). A reload with an unusable secret file is rejected. Secrets are re-read on every reload, so replacing the file and `shield reload` rotates one (its sessions end).
+- `GET /admin/whoami` adds `mfa` and `mfa_session_expires_at`. `SHIELD_ADMIN_TOKEN` (id `env`) has no second factor. `shield totp code --secret-file FILE` prints the current code (scripts, acceptance tests).
+
+**Single sign-on (`admin.jwt`).** The admin API also accepts JWTs issued by the organisation's identity provider (OIDC access or ID tokens): the administrator signs in there, second factor included, and uses the token like any admin token (`SHIELD_ADMIN_TOKEN=<jwt> shield blocks`).
+
+```yaml
+admin:
+  jwt:
+    issuer: https://sso.corp.local/realms/corp
+    audience: [llm-shield-admin]
+    jwks_url: https://sso.corp.local/realms/corp/protocol/openid-connect/certs   # or public_keys: [file.pem]
+    id_claim: preferred_username          # audit trail: sso:<value>
+    role_claim: realm_access.roles        # string or array; dotted path into objects
+    roles: { admin: [shield-admin], operator: [shield-ops], auditor: [shield-audit] }
+    require_amr: [mfa, otp]               # refuse tokens whose amr names none of these
+```
+
+- Verified like `auth.jwt`: asymmetric signatures only, `iss`, `aud`, `exp`, `nbf`. The role is the highest one whose list holds a value of `role_claim`; no match is refused. A refused token is a 401 like any failed login (reason in the server log only).
+- Configured tokens are checked first and keep working next to single sign-on; `admin.allowed_ips` applies to both. `admin.jwt` needs a restart; keys that cannot be loaded turn single sign-on off only (component `admin_sso`).
+- Shield has no login page and cannot revoke an issued token before its `exp`: have the identity provider issue short-lived tokens for this audience.
+
 ### Request-side DLP and block notices
 
 ```yaml
 inbound:
   dlp:
     enabled: true
-    pii: { rrn: block, card: block, phone: redact, email: redact }   # kinds not listed are not checked
+    pii: { rrn: block, card: block, phone: redact, email: redact }   # kinds not listed are not checked; also account, brn, passport, driver_license, address, name
     secrets: alert
     keywords: [{ id: classification, terms: ["대외비", "Confidential"], action: block }]
 messages:
@@ -607,6 +643,7 @@ messages:
 - Not attack detection: a match is never a block-list strike and never feeds the risk score. It applies under `inbound.action: off` too; shadow mode and `inbound.action: alert` only record.
 - `scope: new` (default) judges what is new in the request for `block` / `alert`; `redact` always rewrites the whole forwarded conversation. `roles` (default `[user, tool]`) selects the message roles. Text of an image or audio item cannot be rewritten: a `redact` match there refuses the request.
 - A candidate that fails its checksum (for example a resident registration number with a wrong check digit) is masked instead of refused under `block`.
+- `address` finds Korean postal addresses (a district followed by a road name and building number, or a 동 / 리 and lot number) and `name` finds Korean personal names next to a label (`성명: 홍길동`, `담당자 김훈 과장`, `"이름": "홍길동"`); names in free text are deliberately not found. Both are less precise than the fixed-format kinds: start `name` on `alert`. `shield set output ...` does not include them.
 - `messages` sets the texts shown to clients (error codes are never translated). `stream_notice: true` makes a streamed `/v1` response that is blocked mid-stream end with the notice text in its last chunk instead of only `finish_reason: "content_filter"`.
 
 ### Access records
@@ -647,6 +684,24 @@ siem:
 
 `GET /admin/status` lists optional components that are not running or run degraded in `components` (`[{component, reason}]`: media inspection without its models, an unusable SIEM target, an admin or egress listener that did not start) and answers `ok: false` while the list is not empty; `shield_degraded` is 1. `inspect_cache` holds the counters of the inspection result cache (`inbound.inspect_cache_mb`).
 
+### Sharing the block state between instances (`cluster`)
+
+```yaml
+cluster:
+  node: shield-01                          # this instance; must differ from every peer's name
+  listen: "10.0.1.11:9443"                 # where the peers send their changes; TLS required unless loopback
+  tls: { cert: /etc/shield/tls/cluster.pem, key: /etc/shield/tls/cluster.key, ca: /etc/shield/tls/ca.pem }
+  secret_file: /etc/shield/secrets/cluster.key   # the same file on every instance: openssl rand -hex 32, mode 0600
+  peers:
+    - { name: shield-02, url: "https://10.0.1.12:9443" }
+```
+
+- Shared: blocks (automatic and manual, every scope), releases and forgives, strikes and failed authentications. A client blocked on one instance is blocked on all, and strikes add up however the load balancer spreads the requests. Not shared: rate-limit counters, token quotas, risk scores, the history database, the audit chain. Keep `auto_block` settings identical on all instances.
+- The request path never waits for a peer: changes are queued per peer (`cluster.queue_size`, oldest dropped and counted) and sent in the background, normally within a second; an unreachable peer is retried with backoff. Every `cluster.sync_interval` (default 60 s), after a reconnect and shortly after start, the instances compare their block lists and repair missed blocks and releases. The most recent change of a principal wins; releases are remembered for 30 days so a returning instance cannot resurrect a block. Eventually consistent: during a partition each side enforces what it knows.
+- Every message is authenticated with the shared secret (HMAC-SHA256 over timestamp, nonce, sender, method, path, body); wrong signatures, clocks more than 30 s apart, replays and unknown senders are refused. Whoever holds the secret can block or unblock anyone on every instance: protect it like the history keys and firewall the listener to the peers.
+- A replicated block is recorded on the receiving instance with actor `peer:<node>` (`shield why` explains it) and survives a restart; only the originating instance publishes the security event.
+- A cluster that cannot start (unreadable secret or certificate, bind error) leaves each instance with its own block list and never stops the proxy (component `cluster`). The section needs a restart. State: `cluster` in `/admin/status` (per peer: `connected`, `queued`, `sent`, `dropped`, `failed`, `last_error`, `last_sync`, `received`, `adopted`, `released`; `rejected` for refused messages).
+
 ### High availability and sizing
 
-There is no built-in clustering: block list, strikes, rate-limit counters, quota, the history database, the audit chain and the Responses state are per instance. Run instances behind a load balancer with source-IP stickiness and collect the records in a SIEM; apply manual blocks on every instance. `GET /healthz` checks the process only; use `GET /v1/models` with a dedicated key to include the model server. Sizing figures and measured overhead: [docs/ko/deployment-ha.md](ko/deployment-ha.md).
+Only the block state is shared between instances, and only with `cluster` configured (above): rate-limit counters, quota, risk scores, the history database, the audit chain and the Responses state are per instance. Run instances behind a load balancer with source-IP stickiness and collect the records in a SIEM. `GET /healthz` checks the process only; use `GET /v1/models` with a dedicated key to include the model server. Sizing figures and measured overhead: [docs/ko/deployment-ha.md](ko/deployment-ha.md).

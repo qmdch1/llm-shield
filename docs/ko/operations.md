@@ -72,9 +72,9 @@ shield reload
 | 자동 차단 | `auto_block` 의 `identity_priority`, `signed_user_header`, `instant_triggers`, `no_auto_block_stages`, `escalation`, `window`, `auth_failure_threshold`, `strike_threshold`, `shared_ip_policy`, `ip_strike_threshold`, `strike_dedup_window`, `no_strike_rules` |
 | 응답 | `response_dlp`, `stream`, `tool_guard` |
 | 알림 | `notify` 의 `targets`, `dedup_window_s`, `rate_per_minute`, `rate_burst`, `max_pending_per_target` |
-| 관리 | `admin` 의 `tokens`, `allowed_hosts`, `allowed_ips` |
+| 관리 | `admin` 의 `tokens`(2단계 인증 비밀 값 파일은 리로드할 때마다 다시 읽습니다), `allowed_hosts`, `allowed_ips`, `mfa` |
 
-위에 없는 키는 **재시작이 필요합니다.** 특히 `listen.*`, `upstream.url`, `upstream.flavor`, `upstream.api_key`, `mode`, `failure_policy`, `inbound.media`, `inbound.responses_api`, `egress`, `history`, `siem`, `integrity_probe`, `guard`, TLS 켜기, `auto_block.mode`, `never_block_ip`, `never_block_keys`, `never_block_users`, `trusted_proxies`, `kernel_drop` 이 해당합니다. `${VAR}` 로 참조하는 환경 변수 값이 바뀐 경우에도 재시작하십시오.
+위에 없는 키는 **재시작이 필요합니다.** 특히 `listen.*`, `upstream.url`, `upstream.flavor`, `upstream.api_key`, `mode`, `failure_policy`, `inbound.media`, `inbound.responses_api`, `egress`, `history`, `siem`, `cluster`, `admin.jwt`, `admin.console`, `integrity_probe`, `guard`, TLS 켜기, `auto_block.mode`, `never_block_ip`, `never_block_keys`, `never_block_users`, `trusted_proxies`, `kernel_drop` 이 해당합니다. `${VAR}` 로 참조하는 환경 변수 값이 바뀐 경우에도 재시작하십시오.
 
 ## 3. 상태 확인
 
@@ -105,7 +105,7 @@ curl -sS -H @<(AUTH_AUDITOR) http://127.0.0.1:9000/admin/status
 | 필드 | 의미 |
 |---|---|
 | `ok` | 이력 저장 계층에 이상이 있거나 `components` 가 비어 있지 않으면 `false` |
-| `components[]` | 시작하지 못했거나 기능이 줄어든 채 동작 중인 구성 요소(`component`, `reason`). 예: 검사 모델 없음(`media_inspection`), SIEM 설정 오류(`siem`), 관리 API·Egress 리스너 시작 실패. 정상이면 빈 목록 |
+| `components[]` | 시작하지 못했거나 기능이 줄어든 채 동작 중인 구성 요소(`component`, `reason`). 예: 검사 모델 없음(`media_inspection`), SIEM 설정 오류(`siem`), 차단 상태 공유 시작 실패(`cluster`), 관리자 토큰의 2단계 인증 비밀 값 파일 문제(`admin_mfa`), SSO 키 문제(`admin_sso`), 관리 API·Egress 리스너 시작 실패. 정상이면 빈 목록 |
 | `history.mode` | `durable` 정상, `memory` 는 DB 를 열 수 없어 메모리에만 저장 중 |
 | `history.degraded`, `history.disk_low`, `history.integrity` | 저장 계층 상태. `integrity` 가 `ok` 가 아니면 [7.1](#71-무결성-검증) 을 수행합니다. |
 | `history.stats.dropped`, `write_failures`, `request_log_dropped` | 유실·실패 건수. 증가하면 조치합니다. |
@@ -113,6 +113,7 @@ curl -sS -H @<(AUTH_AUDITOR) http://127.0.0.1:9000/admin/status
 | `siem[]` | 수집기별 `connected`, `queued`, `sent`, `dropped`, `failed`, `last_error` (`siem` 설정 시) |
 | `inspect_cache` | 검사 결과 캐시의 `hits`, `misses`, `evictions`, `bytes`, `capacity_bytes` |
 | `access_records.suppressed_refused_total` | 상한을 넘어 기록하지 않은 거부 요청의 수([5.2](#52-접속기록-shield-requests-읽기)) |
+| `cluster` | 차단 상태 공유의 상태: 동료별 `connected`, `queued`, `dropped`, `failed`, `last_sync` 등(`cluster` 설정 시. [deployment-ha.md 3.1](deployment-ha.md#31-차단-상태-공유-cluster)) |
 
 `ok: false` 이면 `components` 와 `history` 를 확인하십시오. 예를 들어 검사 모델이 없으면 다음과 같이 표시됩니다.
 

@@ -465,6 +465,41 @@ shield events --since 1m
 
 이미지(문자 인식)와 음성(음성 인식)은 시험용 파일이 필요하여 이 절차서에 포함하지 않았습니다. 해당 기능을 사용하는 경우 업무에서 쓰는 형식의 파일로 별도 시험하십시오.
 
+### T-32 관리자 2단계 인증 (조건부)
+
+조건: 관리자 토큰에 일회용 코드를 적용한 경우에만 시험합니다([admin-security.md 9장](admin-security.md#9-2단계-인증-일회용-코드)). 적용하지 않았으면 "해당 없음"으로 기록하고, 서버 로그인 단계의 2단계 인증 적용 여부를 비고에 적습니다. 아래에서 `<TOTP_FILE>` 은 `admin` 토큰의 `totp_secret_file` 입니다. 15분(`admin.mfa.session_minutes`) 안에 코드를 사용한 적이 있으면 첫 요청이 통과하므로, 그 시간이 지난 뒤 수행하십시오.
+
+목적: 토큰만으로는 관리 API 를 쓸 수 없고, 코드가 있어야 하며, 틀린 코드는 거부됩니다.
+
+```sh
+curl -sS -w '\nHTTP %{http_code}\n' -H @<(ADMIN) "$ADMIN_URL/admin/whoami"
+curl -sS -w '\nHTTP %{http_code}\n' -H @<(ADMIN) -H 'X-Shield-OTP: 000000' "$ADMIN_URL/admin/whoami"
+curl -sS -w '\nHTTP %{http_code}\n' -H @<(ADMIN) -H "X-Shield-OTP: $(shield totp code --secret-file <TOTP_FILE>)" "$ADMIN_URL/admin/whoami"
+curl -sS -w '\nHTTP %{http_code}\n' -H @<(ADMIN) "$ADMIN_URL/admin/whoami"
+```
+
+기대 결과: 차례로 `HTTP 401` `"error":"otp_required"`, `HTTP 401` `"error":"otp_invalid"`, `HTTP 200`(`"mfa":true`, `mfa_session_expires_at` 있음), `HTTP 200`(세션 안이므로 코드 없이 통과). 실제 운영에서는 `shield totp code` 대신 담당자의 인증 앱에 표시된 코드를 사용합니다. T-20 의 감사 추적에 `denied otp_required`, `denied otp_invalid` 가 토큰 ID 와 함께 남았는지도 확인합니다.
+
+### T-33 인스턴스 간 차단 공유 (조건부)
+
+조건: 인스턴스를 2대 이상 두고 `cluster` 를 설정한 경우에만 시험합니다([deployment-ha.md 3.1](deployment-ha.md#31-차단-상태-공유-cluster)). 아니면 "해당 없음"으로 기록합니다. 인스턴스 A 와 B 에서 각각 실행합니다.
+
+목적: 한 인스턴스의 차단과 해제가 다른 인스턴스에 적용됩니다.
+
+```sh
+# A 에서
+shield block 203.0.113.9 --for 10m --reason "검수 T-33"
+# B 에서 (수 초 뒤)
+shield blocks
+shield why 203.0.113.9
+shield unblock 203.0.113.9 --note "검수 T-33 해제"
+# A 에서 (수 초 뒤)
+shield blocks
+curl -sS -H @<(AUDITOR) "$ADMIN_URL/admin/status"; echo
+```
+
+기대 결과: B 의 `shield blocks` 에 `ip:203.0.113.9` 가 있고 `shield why` 에 행위자 `peer:<A 의 노드 이름>` 이 보입니다. B 에서 해제한 뒤 A 의 `shield blocks` 에서 사라집니다. `/admin/status` 의 `cluster.peers[]` 에서 `connected` `true`, `dropped` 0, `components` 에 `cluster` 없음.
+
 ## 4. 시험 후 정리
 
 ```sh
@@ -510,5 +545,7 @@ unset -f KEY ADMIN AUDITOR chat
 | T-29 | 요청 DLP | 403 `sensitive_data_blocked`, 차단 대상 없음 |  |  |
 | T-30 | 원문 조회 권한(조건부) | auditor 403, admin 200 |  |  |
 | T-31 | 첨부 문서 검사 | 403 `request_blocked` |  |  |
+| T-32 | 2단계 인증(조건부) | 코드 없이 401, 틀린 코드 401, 맞는 코드 200 |  |  |
+| T-33 | 차단 공유(조건부) | 다른 인스턴스에 차단·해제 적용 |  |  |
 
 시험 일시: ______  시험자: ______  확인자: ______  `shield --version`: ______
