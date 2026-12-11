@@ -457,11 +457,19 @@ fn prepare(
 
     // Admin tokens (with roles, expiry, networks), `Host` names and
     // `admin.allowed_ips`: checked now, swapped together at the commit.
+    // One-time-code secrets are files: like certificates they are re-read
+    // on every reload, also when no key changed (rotation replaces the
+    // file in place). An unusable secret file rejects the reload.
     let admin_keys = applied.iter().any(|k| {
         k.starts_with("admin.tokens")
             || k.starts_with("admin.allowed_hosts")
             || k.starts_with("admin.allowed_ips")
-    });
+            || k.starts_with("admin.mfa")
+    }) || config
+        .admin
+        .tokens
+        .iter()
+        .any(|t| t.totp_secret_file.is_some());
     let admin_access = match admin_access.filter(|_| admin_keys) {
         Some(handle) => {
             let access = handle

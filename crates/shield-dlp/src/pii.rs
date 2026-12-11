@@ -84,6 +84,22 @@ impl Kind {
         Kind::Name,
     ];
 
+    /// The kinds with a fixed format (numbers with separators or check
+    /// digits, e-mail addresses): every kind but `address` and `name`.
+    /// Those two are sentence-like, less precise and meant to be chosen
+    /// deliberately, so one-word settings that mean "all personal data"
+    /// (`shield set output mask`) cover this list.
+    pub const FIXED_FORMAT: [Kind; 8] = [
+        Kind::Rrn,
+        Kind::Phone,
+        Kind::Card,
+        Kind::Account,
+        Kind::Brn,
+        Kind::Passport,
+        Kind::DriverLicense,
+        Kind::Email,
+    ];
+
     pub fn from_key(k: &str) -> Option<Kind> {
         Some(match k {
             "rrn" | "frn" => Kind::Rrn,

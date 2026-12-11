@@ -6,6 +6,7 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod admin_ops;
+mod admin_sso;
 mod compliance;
 mod doctor;
 mod fdlimit;
@@ -17,6 +18,7 @@ mod models;
 mod preflight;
 mod reload;
 mod setup;
+mod totp_cmd;
 
 use std::io::Read;
 use std::net::SocketAddr;
@@ -90,6 +92,8 @@ enum Command {
     Requests(admin_ops::RequestsArgs),
     /// Reload the configuration of the running Shield without a restart (admin API).
     Reload(admin_ops::ReloadArgs),
+    /// One-time-code (second factor) secrets of admin tokens: `shield totp new --id <ID> --out <FILE>`.
+    Totp(totp_cmd::TotpArgs),
     /// Liveness probe for container health checks: GET /healthz, exit 0/1.
     #[command(hide = true)]
     Health(health::HealthArgs),
@@ -259,9 +263,35 @@ async fn build_registry(
             match shield_admin::AdminState::new(history_sink.clone())
                 .with_blocks(auto_block.clone())
                 .with_notifier(notify.notifier().clone())
-                .with_access_config(&cfg.admin)
+                .with_access_config_report(&cfg.admin)
             {
-                Ok(mut state) => {
+                Ok((mut state, mfa_problems)) => {
+                    // A token whose one-time-code secret cannot be used is
+                    // refused (never accepted with one factor); the other
+                    // tokens work.
+                    for problem in mfa_problems {
+                        disable(
+                            degraded,
+                            preflight::ADMIN_MFA,
+                            format!(
+                                "{problem}; that admin token is refused until the file is fixed \
+                                 (then `shield reload`)"
+                            ),
+                        );
+                    }
+                    // Single sign-on: tokens of the identity provider. If
+                    // its keys cannot be loaded the admin API runs with
+                    // admin.tokens only.
+                    if let Some(jwt) = &cfg.admin.jwt {
+                        match admin_sso::from_config(jwt) {
+                            Ok(sso) => state = state.with_sso(sso),
+                            Err(e) => disable(
+                                degraded,
+                                preflight::ADMIN_SSO,
+                                format!("{e}; single sign-on is off, admin.tokens keep working"),
+                            ),
+                        }
+                    }
                     // A too short token is refused (the pre-flight warned).
                     let env_token = preflight::env_admin_token().ok().flatten();
                     if let Some(token) = &env_token {
@@ -632,6 +662,7 @@ fn main() -> anyhow::Result<()> {
             let _log = init_tracing(cli.log_format);
             return serve(&path, config);
         }
+        Some(Command::Totp(args)) => return totp_cmd::run(&args),
         Some(Command::Reload(args)) => {
             std::process::exit(admin_ops::reload(args, cli.config.as_deref()))
         }

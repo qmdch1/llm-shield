@@ -282,6 +282,9 @@ const RELOADABLE: &[Key] = &[
     key!("admin.tokens", admin.tokens),
     key!("admin.allowed_hosts", admin.allowed_hosts),
     key!("admin.allowed_ips", admin.allowed_ips),
+    // How long a verified one-time code stays good (existing sessions take
+    // the new length); the secrets themselves are re-read on every reload.
+    key!("admin.mfa", admin.mfa),
     // Stream shaping, tool policy.
     key!("stream", stream),
     key!("tool_guard", tool_guard),
@@ -588,6 +591,7 @@ mod tests {
              admin: { tls: { cert: /etc/d.pem, key: /etc/d.key }, max_connections: 9, \
                max_connections_per_ip: 3, allow_non_loopback: true, \
                allowed_hosts: [admin.corp.example], allowed_ips: [10.0.9.0/24], \
+               mfa: { session_minutes: 9 }, \
                tokens: [ { id: rotated, sha256: \
                  0000000000000000000000000000000000000000000000000000000000000001 } ] }\n\
              mode: shadow\nfailure_policy: open\n\

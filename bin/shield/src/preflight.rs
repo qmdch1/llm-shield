@@ -40,6 +40,10 @@ pub const KERNEL_DROP: &str = "kernel_drop";
 pub const EGRESS: &str = "egress";
 /// Syslog forwarding (`siem`).
 pub const SIEM: &str = "siem";
+/// The second factor of an admin token (`admin.tokens[].totp_secret_file`).
+pub const ADMIN_MFA: &str = "admin_mfa";
+/// Single sign-on of the admin API (`admin.jwt`).
+pub const ADMIN_SSO: &str = "admin_sso";
 
 /// Shortest `SHIELD_ADMIN_TOKEN` the admin API accepts.
 pub const MIN_ENV_TOKEN_CHARS: usize = 16;
@@ -128,6 +132,34 @@ impl Preflight {
                          fix the file and restart)"
                     ),
                 ));
+            }
+        }
+        if cfg.listen.admin.is_some() && !p.is_disabled(ADMIN) {
+            // A token whose one-time-code secret cannot be used is refused
+            // (never accepted with one factor); the others keep working.
+            for t in &cfg.admin.tokens {
+                let Some(file) = &t.totp_secret_file else {
+                    continue;
+                };
+                if let Err(e) = shield_admin::totp::load_secret_file(file) {
+                    p.degraded.push((
+                        ADMIN_MFA,
+                        format!(
+                            "admin token {:?}: totp_secret_file: {e}; that token is refused \
+                             until the file is fixed (the other tokens and the proxy work)",
+                            t.id
+                        ),
+                    ));
+                }
+            }
+            // Single sign-on: unusable key files turn it off, nothing else.
+            if let Some(jwt) = &cfg.admin.jwt {
+                if let Err(e) = crate::admin_sso::from_config(jwt) {
+                    p.degraded.push((
+                        ADMIN_SSO,
+                        format!("{e}; single sign-on is off, admin.tokens keep working"),
+                    ));
+                }
             }
         }
         if let Err(e) = shield_siem::check(&cfg.siem) {

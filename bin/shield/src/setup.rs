@@ -309,7 +309,7 @@ pub fn output_setting(cfg: &Config) -> &'static str {
     if !dlp.enabled {
         return "off";
     }
-    let mut actions = Kind::ALL.iter().map(|k| {
+    let mut actions = Kind::FIXED_FORMAT.iter().map(|k| {
         dlp.pii
             .iter()
             .find(|(name, _)| Kind::from_key(name) == Some(*k))
@@ -355,7 +355,9 @@ fn apply_output(doc: &mut ConfigDoc, v: OutputSetting) {
     let name = dlp_action_name(action);
     doc.set(&["response_dlp"], "enabled", Value::Bool(true));
     let mut pii = Mapping::new();
-    for k in Kind::ALL {
+    // The fixed-format kinds. `address` and `name` are less precise and
+    // stay a deliberate choice in the configuration file.
+    for k in Kind::FIXED_FORMAT {
         pii.insert(key(k.key()), key(name));
     }
     doc.set(&["response_dlp"], "pii", Value::Mapping(pii));
