@@ -55,7 +55,7 @@ mod toolguard;
 
 pub use auth::hash_key;
 pub use error::{ApiError, BLOCKED_MESSAGE, MODEL_UNAVAILABLE_MESSAGE, RESPONSE_BLOCKED_MESSAGE};
-pub use handler::{ConnInfo, HEALTH_PATH};
+pub use handler::{ConnInfo, HEALTH_PATH, RULE_KEY_IP_NOT_ALLOWED};
 pub use media_inspect::{
     inspect_config, media_degraded_reason, MediaReady, FETCH_COMMAND, MEDIA_INSPECTION,
 };
