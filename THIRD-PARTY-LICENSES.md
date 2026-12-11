@@ -163,13 +163,13 @@ are not part of the binary.
 | heck | 0.5.0 | MIT OR Apache-2.0 | https://github.com/withoutboats/heck |
 | hex | 0.4.3 | MIT OR Apache-2.0 | https://github.com/KokaKiwi/rust-hex |
 | hmac | 0.13.0 | MIT OR Apache-2.0 | https://github.com/RustCrypto/MACs |
-| http | 1.5.0 | MIT OR Apache-2.0 | https://github.com/hyperium/http |
+| http | 1.6.0 | MIT OR Apache-2.0 | https://github.com/hyperium/http |
 | http-body | 1.1.0 | MIT | https://github.com/hyperium/http-body |
 | http-body-util | 0.1.5 | MIT | https://github.com/hyperium/http-body |
 | httparse | 1.10.1 | MIT OR Apache-2.0 | https://github.com/seanmonstar/httparse |
 | httpdate | 1.0.3 | MIT OR Apache-2.0 | https://github.com/pyfisch/httpdate |
 | hybrid-array | 0.4.15 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hybrid-array |
-| hyper | 1.13.0 | MIT | https://github.com/hyperium/hyper |
+| hyper | 1.13.1 | MIT | https://github.com/hyperium/hyper |
 | hyper-rustls | 0.27.10 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/hyper-rustls |
 | hyper-util | 0.1.21 | MIT | https://github.com/hyperium/hyper-util |
 | icu_collections | 2.4.0 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
@@ -203,7 +203,7 @@ are not part of the binary.
 | matchers | 0.2.0 | MIT | https://github.com/hawkw/matchers |
 | matchit | 0.8.4 | MIT AND BSD-3-Clause | https://github.com/ibraheemdev/matchit |
 | matrixmultiply | 0.3.11 | MIT OR Apache-2.0 | https://github.com/bluss/matrixmultiply/ |
-| memchr | 2.8.3 | Unlicense OR MIT | https://github.com/BurntSushi/memchr |
+| memchr | 2.8.4 | Unlicense OR MIT | https://github.com/BurntSushi/memchr |
 | memmap2 | 0.9.12 | MIT OR Apache-2.0 | https://github.com/RazrFalcon/memmap2-rs |
 | metrics | 0.24.6 | MIT | https://github.com/metrics-rs/metrics |
 | mimalloc | 0.1.52 | MIT | https://github.com/purpleprotocol/mimalloc_rust |
