@@ -25,6 +25,7 @@ shield-egress.workspace = true
 shield-guard.workspace = true
 shield-media.workspace = true
 shield-siem.workspace = true
+shield-cluster.workspace = true
 mimalloc = { version = "0.1.48", default-features = false }
 tokio.workspace = true
 clap.workspace = true

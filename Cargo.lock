@@ -2785,6 +2785,7 @@ dependencies = [
  "serde_norway",
  "shield-admin",
  "shield-block",
+ "shield-cluster",
  "shield-config",
  "shield-core",
  "shield-detect",

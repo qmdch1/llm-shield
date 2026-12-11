@@ -40,6 +40,8 @@ pub const KERNEL_DROP: &str = "kernel_drop";
 pub const EGRESS: &str = "egress";
 /// Syslog forwarding (`siem`).
 pub const SIEM: &str = "siem";
+/// Block-state replication between instances (`cluster`).
+pub const CLUSTER: &str = "cluster";
 /// The second factor of an admin token (`admin.tokens[].totp_secret_file`).
 pub const ADMIN_MFA: &str = "admin_mfa";
 /// Single sign-on of the admin API (`admin.jwt`).
@@ -168,6 +170,15 @@ impl Preflight {
                 format!(
                     "{e}; syslog forwarding is NOT started (the proxy runs normally; fix it and \
                      restart)"
+                ),
+            ));
+        }
+        if let Err(e) = shield_cluster::check(&cfg.cluster) {
+            p.disabled.push((
+                CLUSTER,
+                format!(
+                    "{e}; block-state replication is NOT started: this instance keeps its own \
+                     block list (the proxy runs normally; fix it and restart)"
                 ),
             ));
         }

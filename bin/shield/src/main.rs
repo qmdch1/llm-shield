@@ -34,7 +34,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing_subscriber::EnvFilter;
 
-use crate::preflight::{Preflight, ADMIN, EGRESS, KERNEL_DROP, SIEM};
+use crate::preflight::{Preflight, ADMIN, CLUSTER, EGRESS, KERNEL_DROP, SIEM};
 #[derive(Debug, Parser)]
 #[command(
     name = "shield",
@@ -118,6 +118,9 @@ struct Services {
     guard: reload::GuardParts,
     /// Syslog forwarding (`siem`), when a target is configured.
     siem: Option<shield_siem::Siem>,
+    /// Block-state replication between instances (`cluster`), when peers
+    /// are configured.
+    cluster: Option<shield_cluster::Cluster>,
 }
 
 /// Optional components that are not running, `(component, reason)`;
@@ -184,6 +187,46 @@ async fn build_registry(
     }
     // Flush the nft sets and re-add the restored blocks (kernel_drop).
     auto_block.kernel_drop_resync();
+
+    // Block-state replication between instances. Optional: a secret or
+    // certificate that cannot be used leaves it off and this instance
+    // keeps its own block list. An unreachable peer is not an error. After
+    // the restore, so the first comparison offers the restored blocks.
+    let cluster = if pf.is_disabled(CLUSTER) {
+        None
+    } else {
+        let opts = shield_cluster::ClusterOptions {
+            node: cfg.notify.node.clone(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            ..Default::default()
+        };
+        match shield_cluster::start(&cfg.cluster, opts, auto_block.clone()).await {
+            Ok(cluster) => {
+                if let Some(c) = &cluster {
+                    let s = c.stats();
+                    tracing::info!(
+                        node = %s.node,
+                        listen = ?s.listen,
+                        tls = s.tls,
+                        peers = s.peers.len(),
+                        "block-state replication started"
+                    );
+                }
+                cluster
+            }
+            Err(e) => {
+                disable(
+                    degraded,
+                    CLUSTER,
+                    format!(
+                        "{e}; block-state replication is NOT started: this instance keeps its \
+                         own block list (the proxy runs normally)"
+                    ),
+                );
+                None
+            }
+        }
+    };
 
     let notify = shield_notify::spawn(&cfg.notify, history_sink.clone())
         .await
@@ -324,6 +367,13 @@ async fn build_registry(
                         state = state
                             .with_status_source("siem", Arc::new(move || siem_status(&s.stats())));
                     }
+                    if let Some(c) = &cluster {
+                        let c = c.clone();
+                        state = state.with_status_source(
+                            "cluster",
+                            Arc::new(move || cluster_status(&c.stats())),
+                        );
+                    }
                     Some(state)
                 }
                 Err(e) => {
@@ -349,8 +399,35 @@ async fn build_registry(
             auto_block,
             guard,
             siem,
+            cluster,
         },
     ))
+}
+
+/// `cluster` of `/admin/status` and `/admin/metrics`: this node, its
+/// listener and one object per peer.
+fn cluster_status(s: &shield_cluster::ClusterStats) -> serde_json::Value {
+    serde_json::json!({
+        "node": s.node,
+        "listen": s.listen.map(|a| a.to_string()),
+        "tls": s.tls,
+        "rejected": s.rejected,
+        "last_rejection": s.last_rejection,
+        "peers": s.peers.iter().map(|p| serde_json::json!({
+            "name": p.name,
+            "url": p.url,
+            "connected": p.connected,
+            "queued": p.queued,
+            "sent": p.sent,
+            "dropped": p.dropped,
+            "failed": p.failed,
+            "last_error": p.last_error,
+            "last_sync": p.last_sync.map(shield_core::datetime::format_rfc3339),
+            "received": p.received,
+            "adopted": p.adopted,
+            "released": p.released,
+        })).collect::<Vec<_>>(),
+    })
 }
 
 /// `inspect_cache` of `/admin/status` and `/admin/metrics`: the counters of
@@ -757,6 +834,8 @@ fn serve(path: &Path, mut config: Config) -> anyhow::Result<()> {
 const NOTIFY_STOP: Duration = Duration::from_secs(2);
 /// Budget for sending the syslog messages still queued at shutdown.
 const SIEM_STOP: Duration = Duration::from_secs(2);
+/// Longest wait for the peers to take the queued block changes.
+const CLUSTER_STOP: Duration = Duration::from_secs(2);
 /// Minimum stop budget for the notifier and the history store, even when
 /// the drain used the whole grace period.
 const MIN_STOP: Duration = Duration::from_millis(500);
@@ -782,6 +861,7 @@ async fn run(path: &Path, config: Config, pf: Preflight) -> anyhow::Result<()> {
         auto_block,
         guard,
         siem,
+        cluster,
     } = services;
     // Optional components that are not running or run degraded, for
     // `/admin/status` (`components`, and `ok: false`) and the
@@ -1004,6 +1084,13 @@ async fn run(path: &Path, config: Config, pf: Preflight) -> anyhow::Result<()> {
     summaries.abort();
     TracingSink::flush_all_suppressed();
     let left = || deadline.saturating_duration_since(Instant::now());
+    // Peers: send the block changes still queued; what cannot be sent in
+    // time is repaired by the peers' next comparison (blocks, releases).
+    if let Some(cluster) = cluster {
+        cluster
+            .shutdown(left().min(CLUSTER_STOP).max(MIN_STOP))
+            .await;
+    }
     // Syslog: send what is queued (events of the drained requests); what
     // cannot be sent in time is lost (the history store keeps the events).
     if let Some(siem) = siem {
