@@ -12,6 +12,7 @@ mod inbound_action;
 mod ingress_security;
 mod integrity;
 mod jwt;
+mod key_networks;
 mod media_audio_formats;
 mod media_documents_more;
 mod media_input;
