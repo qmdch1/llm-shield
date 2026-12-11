@@ -93,7 +93,33 @@
 //! token or its secret is replaced (reload) or the clock goes back; a
 //! request without `ConnectInfo` never gets a session (every request then
 //! needs a new code). At most 1024 sessions are held (expired ones are
-//! dropped first, then the oldest). The secret is read when the access set
+//! dropped first, then the oldest).
+//!
+//! A session also ends on request: `POST /admin/session/end` (any role;
+//! the console's sign-out) ends the session of the calling token from the
+//! calling address and answers 200 `{"ended": true}`, or `{"ended":
+//! false}` when there was none (a token without a second factor,
+//! `SHIELD_ADMIN_TOKEN`, a single sign-on token, a request without
+//! `ConnectInfo`). It is checked and audited like every state-changing
+//! request: a session that is already over never gets there, the request
+//! is refused with 401 `otp_required` like any other without a code (the
+//! caller takes that as "already ended"); when the audit row cannot be
+//! written it is refused with 503 and the session lasts until its normal
+//! end. A request that carries a code opens the session with it and then
+//! ends it. The token's sessions from other addresses, other tokens'
+//! sessions and the record of used codes stay: the code that opened the
+//! session cannot open another one, so the next request of that token
+//! from that address needs the next code.
+//!
+//! With `admin.mfa.single_session` a token holds a session from one
+//! address at a time: an accepted code ends the token's sessions from
+//! every other address (a code accepted without `ConnectInfo`: from every
+//! address; logged at warning level with the addresses), and the earlier
+//! place gets `otp_required` on its next request. When the setting is
+//! turned on by a reload while a token holds sessions from several
+//! addresses, only the most recent one stays (the others end at their next
+//! request). A wrong code ends nothing. Reloaded with the rest of
+//! `admin.mfa`. The secret is read when the access set
 //! is built (start and reload), so replacing the file and reloading
 //! rotates it. A `totp_secret_file` that is missing, unreadable, writable
 //! by group or others (readable is accepted with a warning, like the audit
@@ -110,9 +136,10 @@
 //! without an entry needs `admin`):
 //!
 //! - auditor: every `GET` except the stored raw request of an event (also
-//!   `GET /admin/whoami`, the access records of `GET /admin/requests`) and
+//!   `GET /admin/whoami`, the access records of `GET /admin/requests`),
 //!   `POST /admin/audit/verify` (verification against a supplied
-//!   checkpoint);
+//!   checkpoint) and `POST /admin/session/end` (ending one's own
+//!   second-factor session: it only takes access away);
 //! - operator: also creating, revoking, releasing and forgiving blocks,
 //!   retrying deliveries, testing a notify target and `POST /admin/reload`;
 //! - admin: everything, also creating / changing / deleting notify targets,
@@ -121,9 +148,18 @@
 //!   data).
 //!
 //! `GET /admin/whoami` (any role) answers `{"id", "role", "expires_at"
-//! (RFC 3339 or null), "mfa", "permissions"}` and, when the request was
-//! accepted in a second-factor session (or opened one),
-//! `"mfa_session_expires_at"` (RFC 3339). `mfa` is true for a token with a
+//! (RFC 3339 or null), "mfa", "permissions", "previous_access"}` and, when
+//! the request was accepted in a second-factor session (or opened one),
+//! `"mfa_session_expires_at"` (RFC 3339). `previous_access` is `{"ts":
+//! <RFC 3339 UTC>, "client_ip": <canonical address, or null without
+//! ConnectInfo>}` of the same administrator id's (token id or `sso:<id>`)
+//! authenticated request before this one, from any address, or null when
+//! there was none since the admin API started. Every request that passes
+//! authentication (token, its networks, second factor) updates it, also
+//! one the role then refuses; refused tokens, codes and networks never do.
+//! It is kept in memory only (no database query, never fails), for at most
+//! 4096 ids (the id used longest ago is forgotten first), and is empty
+//! after a restart. `mfa` is true for a token with a
 //! `totp_secret_file` and for a single sign-on administrator whose token
 //! passed `admin.jwt.require_amr`; for single sign-on `expires_at` is the
 //! token's `exp`. `permissions` lists what the token may do as `"METHOD
@@ -197,7 +233,8 @@
 //!
 //! Token rotation without a restart: the accepted tokens (with their
 //! roles, expiry, networks and TOTP secrets), the `Host` names,
-//! `admin.allowed_ips`, `admin.mfa.session_minutes` and the single sign-on
+//! `admin.allowed_ips`, `admin.mfa` (`session_minutes`, `single_session`)
+//! and the single sign-on
 //! authenticator live behind one `ArcSwap` ([`AdminAccessHandle`]) that a
 //! configuration reload replaces in one step (`admin.tokens`,
 //! `admin.allowed_hosts`, `admin.allowed_ips`, `admin.mfa`;
@@ -522,6 +559,8 @@ struct AdminAccess {
     allowed_ips: Vec<IpNet>,
     /// `admin.mfa.session_minutes`.
     mfa_session_minutes: u32,
+    /// `admin.mfa.single_session`: one second-factor session per token.
+    mfa_single_session: bool,
     /// Single sign-on (`admin.jwt`), asked for bearer tokens that match no
     /// token.
     sso: SsoSlot,
@@ -558,6 +597,7 @@ impl AdminAccess {
                 .map(|n| canonical_net(n).trunc())
                 .collect(),
             mfa_session_minutes: shield_config::AdminMfaConfig::default().session_minutes,
+            mfa_single_session: shield_config::AdminMfaConfig::default().single_session,
             sso: SsoSlot::default(),
         }
     }
@@ -567,6 +607,7 @@ impl AdminAccess {
     fn rebuilt(self) -> Self {
         Self {
             mfa_session_minutes: self.mfa_session_minutes,
+            mfa_single_session: self.mfa_single_session,
             sso: self.sso,
             ..Self::new(
                 self.fixed,
@@ -602,6 +643,8 @@ pub struct PreparedAccess {
     allowed_ips: Option<Vec<IpNet>>,
     /// `None`: keep the running `admin.mfa.session_minutes`.
     mfa_session_minutes: Option<u32>,
+    /// `None`: keep the running `admin.mfa.single_session`.
+    mfa_single_session: Option<bool>,
     /// Tokens whose second factor cannot be used (they are refused).
     problems: Vec<String>,
 }
@@ -658,6 +701,7 @@ impl AdminAccessHandle {
             allowed_hosts: allowed_hosts.to_vec(),
             allowed_ips: None,
             mfa_session_minutes: None,
+            mfa_single_session: None,
             problems: Vec::new(),
         })
     }
@@ -665,8 +709,8 @@ impl AdminAccessHandle {
     /// Checks the whole access part of the `admin` section: `tokens` (all
     /// fields: role, expiry, networks, the TOTP secret read from
     /// `totp_secret_file`; ids unique, not `env`, not `sso:...`),
-    /// `allowed_hosts`, `allowed_ips` and `mfa.session_minutes`, without
-    /// applying anything. A `totp_secret_file` that cannot be used is an
+    /// `allowed_hosts`, `allowed_ips`, `mfa.session_minutes` and
+    /// `mfa.single_session`, without applying anything. A `totp_secret_file` that cannot be used is an
     /// error (a reload with it is rejected and the running set stays).
     pub fn prepare_config(&self, admin: &AdminConfig) -> Result<PreparedAccess, String> {
         let p = self.prepare_config_lenient(admin)?;
@@ -695,6 +739,7 @@ impl AdminAccessHandle {
             allowed_hosts: admin.allowed_hosts.clone(),
             allowed_ips: Some(admin.allowed_ips.clone()),
             mfa_session_minutes: Some(admin.mfa.session_minutes),
+            mfa_single_session: Some(admin.mfa.single_session),
             problems,
         })
     }
@@ -709,6 +754,7 @@ impl AdminAccessHandle {
         let fixed = cur.fixed.clone();
         let mut next = AdminAccess::new(fixed, p.configured, p.allowed_hosts, allowed_ips);
         next.mfa_session_minutes = p.mfa_session_minutes.unwrap_or(cur.mfa_session_minutes);
+        next.mfa_single_session = p.mfa_single_session.unwrap_or(cur.mfa_single_session);
         next.sso = cur.sso.clone();
         self.0.store(Arc::new(next));
     }
@@ -728,6 +774,13 @@ impl AdminAccessHandle {
     /// The running `admin.mfa.session_minutes`.
     pub fn mfa_session_minutes(&self) -> u32 {
         self.0.load().mfa_session_minutes
+    }
+
+    /// The running `admin.mfa.single_session` (set with the rest of
+    /// `admin.mfa` by [`AdminState::with_access_config`] and by
+    /// [`AdminAccessHandle::prepare_config`] + [`AdminAccessHandle::install`]).
+    pub fn mfa_single_session(&self) -> bool {
+        self.0.load().mfa_single_session
     }
 
     /// Accepted tokens whose `totp_secret_file` cannot be used (they are
@@ -781,6 +834,9 @@ pub struct AdminState {
     /// Accepted one-time codes and second-factor sessions (kept by
     /// reloads).
     mfa: Arc<Mutex<MfaTable>>,
+    /// The most recent authenticated request of every administrator id
+    /// (memory only; `previous_access` of `GET /admin/whoami`).
+    last_access: Arc<Mutex<LastAccessTable>>,
     metrics_cache: Arc<tokio::sync::Mutex<Option<(Instant, Value)>>>,
     /// The web console (`admin.console`), see [`AdminState::with_console`].
     console: Option<console::ConsoleSettings>,
@@ -815,6 +871,7 @@ impl AdminState {
             status_sources: Vec::new(),
             auth_failures: Arc::new(AuthThrottle::new()),
             mfa: Arc::new(Mutex::new(MfaTable::default())),
+            last_access: Arc::new(Mutex::new(LastAccessTable::default())),
             metrics_cache: Arc::new(tokio::sync::Mutex::new(None)),
             console: None,
         }
@@ -873,7 +930,8 @@ impl AdminState {
 
     /// The access part of the `admin` section in one step: the configured
     /// tokens with all their fields (replaced by reloads), the extra `Host`
-    /// names, `admin.allowed_ips` and `admin.mfa.session_minutes`. Same
+    /// names, `admin.allowed_ips` and `admin.mfa` (`session_minutes`,
+    /// `single_session`). Same
     /// checks as [`AdminAccessHandle::prepare_config`] (ids must also
     /// differ from the tokens already added), except one: a token whose
     /// `totp_secret_file` cannot be used does not fail this (start-up: the
@@ -909,6 +967,9 @@ impl AdminState {
             a.allowed_ips.extend(p.allowed_ips.unwrap_or_default());
             if let Some(m) = p.mfa_session_minutes {
                 a.mfa_session_minutes = m;
+            }
+            if let Some(single) = p.mfa_single_session {
+                a.mfa_single_session = single;
             }
         });
         Ok((self, problems))
@@ -1033,7 +1094,8 @@ impl AdminState {
     /// step 5): `Ok(session end)` when it passes (`None`: no session, e.g.
     /// a token without a second factor), the refusal otherwise. Records an
     /// accepted code (replay) and opens or renews the session of the token
-    /// from `peer`.
+    /// from `peer`; with `single_session` it also ends the token's sessions
+    /// from every other address (`admin.mfa.single_session`).
     fn second_factor(
         &self,
         token: &AdminToken,
@@ -1041,6 +1103,7 @@ impl AdminState {
         peer: Option<IpAddr>,
         now: UtcDateTime,
         session_minutes: u32,
+        single_session: bool,
     ) -> Result<Option<UtcDateTime>, Denied> {
         let secret = match &token.factor {
             Factor::None | Factor::External => return Ok(None),
@@ -1052,7 +1115,7 @@ impl AdminState {
         match otp {
             Otp::Missing => {
                 let mut table = self.mfa_table();
-                peer.and_then(|p| table.session(&token.id, p, &binding, now, len))
+                peer.and_then(|p| table.session(&token.id, p, &binding, now, len, single_session))
                     .map(Some)
                     .ok_or(Denied::OtpRequired)
             }
@@ -1066,6 +1129,20 @@ impl AdminState {
                 if !table.accept(&token.id, step, totp::step_of(unix)) {
                     return Err(Denied::OtpInvalid("replayed"));
                 }
+                if single_session {
+                    let ended = table.end_others(&token.id, peer);
+                    if !ended.is_empty() {
+                        tracing::warn!(
+                            target: "shield::audit",
+                            admin_id = %token.id,
+                            peer = ?peer,
+                            ended = ended.len(),
+                            ended_from = ?&ended[..ended.len().min(16)],
+                            "admin API: a one-time code was accepted; the token's second-factor \
+                             sessions from other addresses were ended (admin.mfa.single_session)"
+                        );
+                    }
+                }
                 Ok(peer.map(|p| {
                     table.open(&token.id, p, binding, now, len);
                     datetime::saturating_add(now, len)
@@ -1076,6 +1153,15 @@ impl AdminState {
 
     fn mfa_table(&self) -> std::sync::MutexGuard<'_, MfaTable> {
         self.mfa.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Records an authenticated request of `id` at `now` from `peer`;
+    /// returns the one before it (memory only, never fails).
+    fn record_access(&self, id: &str, now: UtcDateTime, peer: Option<IpAddr>) -> Option<Access> {
+        self.last_access
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(id, Access { ts: now, peer })
     }
 
     /// Hands `record` to the audit sink, if one is set (inline, never
@@ -1201,7 +1287,9 @@ impl MfaTable {
     /// End of the live session of token `id` from `peer`, if any (`len`:
     /// the current `admin.mfa.session_minutes`). A session from before a
     /// clock jump back, of another token or secret, or past its end is
-    /// dropped.
+    /// dropped. With `single` (`admin.mfa.single_session`) so is a session
+    /// that is not the token's most recent live one (two places held
+    /// sessions when the setting was turned on: the newer one stays).
     fn session(
         &mut self,
         id: &str,
@@ -1209,16 +1297,49 @@ impl MfaTable {
         binding: &[u8; 32],
         now: UtcDateTime,
         len: SignedDuration,
+        single: bool,
     ) -> Option<UtcDateTime> {
         let key = (id.to_string(), peer);
         let s = self.sessions.get(&key)?;
         let end = datetime::saturating_add(s.accepted_at, len);
-        if s.accepted_at <= now && now < end && bool::from(s.binding.ct_eq(binding)) {
+        let live = |s: &MfaSession| {
+            s.accepted_at <= now
+                && now < datetime::saturating_add(s.accepted_at, len)
+                && bool::from(s.binding.ct_eq(binding))
+        };
+        let superseded = single && {
+            let mine = (s.accepted_at, peer);
+            self.sessions
+                .iter()
+                .any(|((i, p), o)| i == id && *p != peer && live(o) && (o.accepted_at, *p) > mine)
+        };
+        if live(s) && !superseded {
             Some(end)
         } else {
             self.sessions.remove(&key);
             None
         }
+    }
+
+    /// Ends the session of token `id` from `peer` (`POST
+    /// /admin/session/end`); true when there was one.
+    fn end(&mut self, id: &str, peer: IpAddr) -> bool {
+        self.sessions.remove(&(id.to_string(), peer)).is_some()
+    }
+
+    /// Ends the sessions of token `id` from every address but `keep`
+    /// (`None`: from every address); the addresses whose session ended.
+    fn end_others(&mut self, id: &str, keep: Option<IpAddr>) -> Vec<IpAddr> {
+        let mut ended = Vec::new();
+        self.sessions.retain(|(i, p), _| {
+            let other = i == id && Some(*p) != keep;
+            if other {
+                ended.push(*p);
+            }
+            !other
+        });
+        ended.sort();
+        ended
     }
 
     /// Records an accepted code of `step` for token `id`; `false` (and
@@ -1270,6 +1391,63 @@ impl MfaTable {
             },
         );
     }
+}
+
+/// Administrator ids whose most recent authenticated request is kept;
+/// when full, the id used longest ago is dropped.
+const LAST_ACCESS_MAX_IDS: usize = 4096;
+
+/// When and from where an administrator id last made an authenticated
+/// request (`previous_access` of `GET /admin/whoami`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Access {
+    ts: UtcDateTime,
+    /// Canonical client address; `None` without `ConnectInfo`.
+    peer: Option<IpAddr>,
+}
+
+/// The most recent authenticated request per administrator id (token id
+/// or `sso:<id>`), in memory only: empty after a restart, bounded to
+/// [`LAST_ACCESS_MAX_IDS`] ids.
+#[derive(Default)]
+struct LastAccessTable {
+    /// id -> (last access, order of the update).
+    entries: HashMap<String, (Access, u64)>,
+    counter: u64,
+}
+
+impl LastAccessTable {
+    /// Records an authenticated request of `id`; returns the one before
+    /// it (`None`: none since the start, or the id was dropped).
+    fn record(&mut self, id: &str, now: Access) -> Option<Access> {
+        self.counter += 1;
+        let order = self.counter;
+        if let Some(e) = self.entries.get_mut(id) {
+            return Some(std::mem::replace(e, (now, order)).0);
+        }
+        if self.entries.len() >= LAST_ACCESS_MAX_IDS {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, o))| *o)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest {
+                self.entries.remove(&k);
+            }
+        }
+        self.entries.insert(id.to_string(), (now, order));
+        None
+    }
+}
+
+/// What the auth layer knows about an accepted request besides
+/// [`AdminPrincipal`] (request extension, crate-private).
+#[derive(Debug, Clone, Copy)]
+struct RequestContext {
+    /// Canonical client address (`ConnectInfo`).
+    peer: Option<IpAddr>,
+    /// The administrator's authenticated request before this one.
+    previous: Option<Access>,
 }
 
 /// Authenticated admin id, put into request extensions by the auth layer.
@@ -1360,6 +1538,7 @@ pub(crate) fn routes() -> rbac::Routes {
     use axum::http::Method as M;
     rbac::Routes::new()
         .add(M::GET, "/admin/whoami", whoami)
+        .add(M::POST, "/admin/session/end", end_session)
         .add(M::GET, "/admin/events", list_events)
         .add(M::GET, "/admin/events/{id}", get_event)
         .add(M::GET, "/admin/events/{id}/raw", get_event_raw)
@@ -1966,6 +2145,7 @@ async fn auth_and_audit(State(st): State<AdminState>, mut req: Request, next: Ne
             peer,
             now,
             access.mfa_session_minutes,
+            access.mfa_single_session,
         ) {
             Ok(session) => mfa_session = session,
             Err(why) => break 'check Some(why),
@@ -1976,6 +2156,13 @@ async fn auth_and_audit(State(st): State<AdminState>, mut req: Request, next: Ne
         None
     };
     drop(access);
+    // Authentication is complete (token, its networks, second factor):
+    // this is the administrator's latest access, also when the role then
+    // refuses the request. Refused tokens, codes and networks never count.
+    let previous = match denied {
+        None | Some(Denied::Role { .. }) => st.record_access(&admin_id, now, peer),
+        Some(_) => None,
+    };
     if let Some(why) = denied {
         // A wrong code is a failed login (codes cannot be guessed); a
         // missing one is not.
@@ -2030,6 +2217,8 @@ async fn auth_and_audit(State(st): State<AdminState>, mut req: Request, next: Ne
         mfa: token.has_mfa(),
         mfa_session_expires_at: mfa_session,
     });
+    req.extensions_mut()
+        .insert(RequestContext { peer, previous });
     // State-changing requests are audited before they run; if the audit
     // row cannot be written the action is refused (reads still work).
     if is_mutating(req.method(), req.uri().path()) {
@@ -2244,20 +2433,56 @@ async fn audit_rejection(st: &AdminState, facts: &RequestFacts, status: u16) {
 
 /// `GET /admin/whoami` (any role): the calling token's id, role, expiry,
 /// second factor (`mfa`, and `mfa_session_expires_at` when the request
-/// was accepted in or opened a session) and permissions (`"METHOD
-/// /route"`, see [`rbac::PERMISSIONS`]).
-async fn whoami(Extension(me): Extension<AdminPrincipal>) -> ApiResult {
+/// was accepted in or opened a session), permissions (`"METHOD /route"`,
+/// see [`rbac::PERMISSIONS`]) and `previous_access` (`{"ts",
+/// "client_ip"}` of the administrator's authenticated request before this
+/// one, or null; memory only).
+async fn whoami(
+    Extension(me): Extension<AdminPrincipal>,
+    Extension(ctx): Extension<RequestContext>,
+) -> ApiResult {
     let mut doc = json!({
         "id": me.id,
         "role": me.role.as_str(),
         "expires_at": me.expires_at.map(Rfc3339),
         "mfa": me.mfa,
         "permissions": rbac::permissions_of(me.role),
+        "previous_access": ctx.previous.map(|a| json!({
+            "ts": Rfc3339(a.ts),
+            "client_ip": a.peer.map(|p| p.to_string()),
+        })),
     });
     if let Some(end) = me.mfa_session_expires_at {
         doc["mfa_session_expires_at"] = json!(Rfc3339(end));
     }
     Ok(Json(doc))
+}
+
+/// `POST /admin/session/end` (any role): ends the second-factor session of
+/// the calling token from the calling address, so that the next request
+/// of that token from there needs a new one-time code. `{"ended": true}`
+/// when the request was accepted in a session (or opened one with its
+/// code) and that session is now over; `{"ended": false}` when there was
+/// none (a token without a second factor, a single sign-on token, a
+/// request without `ConnectInfo`). An expired session never gets here: the
+/// request is refused with 401 `otp_required` like any other (the caller
+/// takes that as "already ended"). Other addresses of the token, other
+/// tokens and the replay record of used codes are left as they are.
+async fn end_session(
+    State(st): State<AdminState>,
+    Extension(me): Extension<AdminPrincipal>,
+    Extension(ctx): Extension<RequestContext>,
+) -> ApiResult {
+    let removed = ctx.peer.is_some_and(|p| st.mfa_table().end(&me.id, p));
+    let ended = removed && me.mfa_session_expires_at.is_some();
+    tracing::info!(
+        target: "shield::audit",
+        admin_id = %me.id,
+        peer = ?ctx.peer,
+        ended,
+        "admin API: second-factor session end requested"
+    );
+    Ok(Json(json!({ "ended": ended })))
 }
 
 // ---------------------------------------------------------------- events
@@ -3145,8 +3370,8 @@ mod tests {
         // Full of live sessions: the oldest goes.
         t.open("kim", ip(5000), b, at(2_100), len);
         assert_eq!(t.sessions.len(), MFA_MAX_SESSIONS);
-        assert!(t.session("kim", ip(0), &b, at(2_100), len).is_none());
-        assert!(t.session("kim", ip(1), &b, at(2_100), len).is_some());
+        assert!(t.session("kim", ip(0), &b, at(2_100), len, false).is_none());
+        assert!(t.session("kim", ip(1), &b, at(2_100), len, false).is_some());
         // Renewing an existing session does not evict another one.
         t.open("kim", ip(1), b, at(2_101), len);
         assert_eq!(t.sessions.len(), MFA_MAX_SESSIONS);
@@ -3157,11 +3382,93 @@ mod tests {
         // ends a session.
         t.open("kim", ip(7000), b, at(5_000), len);
         assert!(t
-            .session("kim", ip(7000), &[8u8; 32], at(5_001), len)
+            .session("kim", ip(7000), &[8u8; 32], at(5_001), len, false)
             .is_none());
         t.open("kim", ip(7001), b, at(5_000), len);
-        assert!(t.session("kim", ip(7001), &b, at(4_999), len).is_none());
-        assert!(t.session("kim", ip(7001), &b, at(5_000), len).is_none());
+        assert!(t
+            .session("kim", ip(7001), &b, at(4_999), len, false)
+            .is_none());
+        assert!(t
+            .session("kim", ip(7001), &b, at(5_000), len, false)
+            .is_none());
+    }
+
+    #[test]
+    fn single_session_keeps_only_the_newest_session_of_a_token() {
+        let mut t = MfaTable::default();
+        let len = SignedDuration::minutes(60);
+        let b = [7u8; 32];
+        let a: IpAddr = "192.0.2.1".parse().unwrap();
+        let c: IpAddr = "192.0.2.2".parse().unwrap();
+        t.open("kim", a, b, at(1_000), len);
+        t.open("kim", c, b, at(1_010), len);
+        t.open("lee", a, b, at(1_020), len);
+        // Off: both places keep their sessions.
+        assert!(t.session("kim", a, &b, at(1_100), len, false).is_some());
+        assert!(t.session("kim", c, &b, at(1_100), len, false).is_some());
+        // On (e.g. turned on by a reload): the older session is dropped,
+        // the newer one and other tokens' sessions stay.
+        assert!(t.session("kim", a, &b, at(1_100), len, true).is_none());
+        assert!(!t.sessions.contains_key(&("kim".to_string(), a)));
+        assert!(t.session("kim", c, &b, at(1_100), len, true).is_some());
+        assert!(t.session("lee", a, &b, at(1_100), len, true).is_some());
+        // A newer session of another binding (old token or secret), or one
+        // that is not live (from after a clock jump back), does not
+        // supersede a live one; a live newer one does.
+        t.open("kim", a, [9u8; 32], at(1_200), len);
+        assert!(t.session("kim", c, &b, at(1_201), len, true).is_some());
+        t.open("kim", a, b, at(5_000), len);
+        assert!(t.session("kim", c, &b, at(1_202), len, true).is_some());
+        t.open("kim", a, b, at(1_300), len);
+        assert!(t.session("kim", c, &b, at(1_301), len, true).is_none());
+        // Ending: one address, all others, all.
+        let mut t = MfaTable::default();
+        for (ip, at_s) in [(a, 1_000), (c, 1_001)] {
+            t.open("kim", ip, b, at(at_s), len);
+        }
+        t.open("lee", c, b, at(1_002), len);
+        assert_eq!(t.end_others("kim", Some(a)), vec![c]);
+        assert!(t.session("kim", a, &b, at(1_003), len, true).is_some());
+        assert!(t.session("lee", c, &b, at(1_003), len, true).is_some());
+        assert!(t.end("kim", a));
+        assert!(!t.end("kim", a), "already ended");
+        t.open("kim", a, b, at(1_004), len);
+        t.open("kim", c, b, at(1_005), len);
+        assert_eq!(t.end_others("kim", None), vec![a, c]);
+        assert_eq!(t.sessions.len(), 1, "lee's session stays");
+    }
+
+    #[test]
+    fn last_access_is_per_id_and_bounded() {
+        let mut t = LastAccessTable::default();
+        let acc = |s: i64, ip: &str| Access {
+            ts: at(s),
+            peer: ip.parse().ok(),
+        };
+        assert_eq!(t.record("kim", acc(1, "192.0.2.1")), None);
+        assert_eq!(t.record("lee", acc(2, "192.0.2.9")), None);
+        assert_eq!(
+            t.record("kim", acc(3, "192.0.2.2")),
+            Some(acc(1, "192.0.2.1"))
+        );
+        assert_eq!(t.record("kim", acc(4, "x")), Some(acc(3, "192.0.2.2")));
+        assert_eq!(t.record("kim", acc(5, "192.0.2.3")), Some(acc(4, "x")));
+        // Full: the id updated longest ago goes ("lee", then the oldest
+        // fillers), "kim" stays.
+        for i in 0..LAST_ACCESS_MAX_IDS {
+            if i == 10 {
+                t.record("kim", acc(6, "192.0.2.4"));
+            }
+            t.record(&format!("t{i}"), acc(10, "192.0.2.5"));
+        }
+        assert_eq!(t.entries.len(), LAST_ACCESS_MAX_IDS);
+        assert!(!t.entries.contains_key("lee"));
+        assert!(!t.entries.contains_key("t0"));
+        assert_eq!(
+            t.record("kim", acc(7, "192.0.2.6")),
+            Some(acc(6, "192.0.2.4"))
+        );
+        assert_eq!(t.record("lee", acc(8, "192.0.2.9")), None, "dropped: none");
     }
 
     #[test]

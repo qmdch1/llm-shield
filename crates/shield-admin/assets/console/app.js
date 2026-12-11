@@ -7,7 +7,10 @@
  *   values, through h() / text() below; never as markup;
  * - no markup parser, no code from strings, no URL attributes;
  * - the token and the one-time code live only in variables of start():
- *   nothing is written to storage, cookies, URLs or the browser console.
+ *   nothing is written to storage, cookies, URLs or the browser console;
+ * - sign-out (also the automatic one after `idle_minutes` without input)
+ *   forgets the token and everything loaded before it asks the server to
+ *   end the second-factor session, and never waits for that answer.
  *
  * Loaded by the page as a classic script after i18n.js and core.js; the
  * Node tests require() it and call start() with a stub document.
@@ -21,9 +24,13 @@
     root.ShieldConsole = app;
     app.start({
       document: root.document,
+      window: root,
       fetch: root.fetch.bind(root),
       setInterval: root.setInterval.bind(root),
       clearInterval: root.clearInterval.bind(root),
+      setTimeout: root.setTimeout.bind(root),
+      clearTimeout: root.clearTimeout.bind(root),
+      AbortController: root.AbortController,
       now: function () { return Date.now(); }
     });
   }
@@ -65,6 +72,19 @@
   const STATUS_KNOWN = ['ok', 'components', 'history', 'siem', 'cluster', 'inspect_cache', 'access_records', 'notify'];
   const REFRESH_MS = 30000;
   const CLOCK_MS = 15000;
+  /** How often the idle clock is compared with the time (it is not a counter). */
+  const IDLE_TICK_MS = 1000;
+  /** Input that counts as activity (the page's own refreshes and API answers do not). */
+  const INPUT_EVENTS = ['keydown', 'pointerdown', 'pointermove', 'wheel', 'touchstart'];
+  /** Moments the page may come back from a hidden tab or a sleeping computer. */
+  const RETURN_EVENTS = ['focus', 'pageshow'];
+  /** Input listeners: passive, and on the capture phase (nothing in the page can hide input from them). */
+  const LISTEN = { capture: true, passive: true };
+  /**
+   * Return listeners: the window's and document's own events only (not the
+   * focus changes inside the page, which do not bubble).
+   */
+  const RETURN = { passive: true };
   /** Attributes h() may set; anything else (event handlers, URLs, inline style) throws. */
   const ATTRS = new Set([
     'class', 'id', 'type', 'title', 'role', 'scope', 'colspan', 'lang', 'tabindex', 'autocomplete',
@@ -76,11 +96,24 @@
 
   function start(env) {
     const doc = env.document;
+    const win = env.window || null;
     const now = env.now;
     const S = {
       lang: 'en',
       version: '',
       node: null,
+      // From config.json: minutes without input before the automatic
+      // sign-out (0: off) and the sign-in notice (text or null).
+      idleMinutes: Core.IDLE_DEFAULT_MINUTES,
+      notice: null,
+      // The idle clock while the tab holds a token (Core.createIdle), its
+      // timer and whether the warning is shown.
+      idle: null,
+      idleTimer: null,
+      idleWarn: false,
+      // `{value}` of `previous_access` captured at sign-in (kept while only
+      // a new one-time code is asked for); null before.
+      prev: null,
       token: null,
       otp: null,
       me: null,
@@ -301,10 +334,12 @@
       });
       R.session = h('div', { class: 'session', hidden: true });
       R.signout = button(t('hdr.signout'), 'secondary', function () {
-        signOut({ key: 'signin.signed_out', params: {}, needOtp: false });
+        signOut({ key: 'signin.signed_out', params: {}, needOtp: false }, true);
       });
       R.signout.hidden = true;
       R.nav = h('nav', { class: 'tabs', 'aria-label': t('nav.label'), hidden: true });
+      R.idle = h('section', { class: 'idle-warning', 'aria-label': t('idle.label'), hidden: true });
+      R.idleCount = null;
       R.main = h('main', { id: 'main', tabindex: '-1' });
       R.live = h('p', { class: 'live', role: 'status', 'aria-live': 'polite', hidden: true });
       const zone = timeZone();
@@ -313,6 +348,7 @@
           S.node ? h('span', { class: 'node', title: t('hdr.node') }, text(S.node)) : null),
         R.session,
         h('div', { class: 'tools' }, R.lang, R.signout)));
+      root.appendChild(R.idle);
       root.appendChild(R.nav);
       root.appendChild(R.live);
       root.appendChild(R.main);
@@ -321,6 +357,7 @@
         S.version ? h('span', null, t('footer.version', { version: S.version })) : null));
       doc.documentElement.setAttribute('lang', S.lang);
       doc.title = t('app.page_title');
+      drawIdleWarning(null);
     }
 
     function timeZone() {
@@ -359,6 +396,13 @@
         }
       } else if (me.mfa === false) {
         parts.push(h('span', null, t('hdr.mfa_off')));
+      }
+      const prev = S.prev ? S.prev.value : undefined;
+      if (prev === null) {
+        parts.push(h('span', { class: 'prev' }, t('hdr.prev_none')));
+      } else if (prev) {
+        parts.push(h('span', { class: 'prev' }, t('hdr.prev'), ' ', time(prev.ts), ' ',
+          prev.clientIp ? t('hdr.prev_ip', { ip: Core.display(prev.clientIp) }) : t('hdr.prev_ip_unknown')));
       }
       append(R.session, parts);
       R.session.hidden = false;
@@ -424,6 +468,7 @@
       const form = h('form', { class: 'signin', 'aria-label': t('signin.title') },
         h('h1', null, t('signin.title')),
         h('p', { id: 'signin-note', class: 'note' }, t('signin.note')),
+        S.idleMinutes > 0 ? h('p', { class: 'note' }, t('signin.idle_note', { minutes: S.idleMinutes })) : null,
         field(t('signin.token'), token),
         otpField,
         h('div', { class: 'actions' }, submit),
@@ -450,6 +495,7 @@
         setMessage(box, t('signin.checking'));
         S.token = tk.value;
         S.otp = code;
+        idleStart();
         client.get('/admin/whoami').then(function (res) {
           // The code is good for the second-factor session: never sent again.
           S.otp = null;
@@ -468,8 +514,11 @@
             otp.focus();
             return;
           }
-          // Refused (or no answer): the token is dropped, also from the field.
+          // Refused (or no answer): the token is dropped, also from the field,
+          // with what its earlier sign-in captured.
           S.token = null;
+          S.prev = null;
+          idleStop();
           token.value = '';
           otpField.hidden = true;
           S.signin = { key: d.key, params: d.params, needOtp: false };
@@ -477,6 +526,12 @@
           token.focus();
         });
       });
+      if (S.notice) {
+        // Operator text, readable by anyone who reaches the listener: a
+        // text node only (line breaks kept by the style sheet).
+        R.main.appendChild(h('section', { class: 'notice', role: 'region', 'aria-label': t('signin.notice') },
+          h('p', { class: 'notice-text' }, S.notice)));
+      }
       R.main.appendChild(form);
       if (S.signin.key) setMessage(box, t(S.signin.key, S.signin.params));
       (S.signin.needOtp ? otp : token).focus();
@@ -487,23 +542,36 @@
       S.me = me && typeof me === 'object' ? me : {};
       S.caps = Core.capabilities(S.me);
       S.signin = { key: null, params: {}, needOtp: false };
+      // The previous access as the first sign-in of this token found it;
+      // a new code after the second-factor session ended keeps it.
+      if (S.prev === null) S.prev = { value: Core.previousAccess(S.me) };
       resetViews();
       if (S.caps.views.length === 0) {
-        signOut({ key: 'signin.no_views', params: {}, needOtp: false });
+        signOut({ key: 'signin.no_views', params: {}, needOtp: false }, true);
         return;
       }
+      idleStart();
       S.view = S.caps.views[0];
       renderAll();
       VIEWS[S.view].enter();
-      if (S.clock === null) S.clock = env.setInterval(renderSession, CLOCK_MS);
+      if (S.clock === null) {
+        S.clock = env.setInterval(function () {
+          if (!idleCheck()) renderSession();
+        }, CLOCK_MS);
+      }
       announce(t('signin.welcome', { id: Core.display(S.me.id) }));
     }
 
     /**
      * Ends the session: forgets the code, the answers already shown and,
-     * unless only a new one-time code is needed, the token.
+     * unless only a new one-time code is needed, the token. With
+     * `endServerSession` (the sign-out button, the idle sign-out) it then
+     * asks the server to end the token's second-factor session, with the
+     * token it has just forgotten; the page does not wait for the answer.
      */
-    function signOut(d) {
+    function signOut(d, endServerSession) {
+      const token = S.token;
+      const wasSignedIn = S.me !== null;
       if (S.view && VIEWS[S.view].leave) VIEWS[S.view].leave();
       if (S.clock !== null) {
         env.clearInterval(S.clock);
@@ -511,7 +579,11 @@
       }
       S.gen += 1;
       const needOtp = !!(d && d.needOtp);
-      if (!needOtp) S.token = null;
+      if (!needOtp) {
+        S.token = null;
+        S.prev = null;
+        idleStop();
+      }
       S.otp = null;
       S.me = null;
       S.caps = null;
@@ -519,6 +591,120 @@
       resetViews();
       S.signin = { key: d ? d.key : null, params: d ? d.params : {}, needOtp: needOtp };
       renderAll();
+      if (endServerSession && token && wasSignedIn) {
+        Core.endSession(env.fetch, token, {
+          setTimeout: env.setTimeout, clearTimeout: env.clearTimeout, AbortController: env.AbortController
+        });
+      }
+    }
+
+    // ---------------------------------------------------------- idle sign-out
+
+    /**
+     * Starts the idle clock while the tab holds a token (no-op when it runs
+     * or `idle_minutes` is 0). Input listeners are passive and on the
+     * capture phase; the clock is compared with the time on every tick and
+     * whenever the page may come back from a hidden tab or a sleeping
+     * computer.
+     */
+    function idleStart() {
+      if (S.idle !== null || !(S.idleMinutes > 0)) return;
+      S.idle = Core.createIdle(S.idleMinutes * 60000, now());
+      S.idleWarn = false;
+      if (win) {
+        for (const type of INPUT_EVENTS) win.addEventListener(type, onInput, LISTEN);
+        for (const type of RETURN_EVENTS) win.addEventListener(type, onReturn, RETURN);
+      }
+      doc.addEventListener('visibilitychange', onReturn, RETURN);
+      S.idleTimer = env.setInterval(onReturn, IDLE_TICK_MS);
+    }
+
+    /** Stops the idle clock and removes its listeners and timer. */
+    function idleStop() {
+      if (S.idle === null) return;
+      S.idle = null;
+      if (win) {
+        for (const type of INPUT_EVENTS) win.removeEventListener(type, onInput, LISTEN);
+        for (const type of RETURN_EVENTS) win.removeEventListener(type, onReturn, RETURN);
+      }
+      doc.removeEventListener('visibilitychange', onReturn, RETURN);
+      if (S.idleTimer !== null) env.clearInterval(S.idleTimer);
+      S.idleTimer = null;
+      if (S.idleWarn) {
+        S.idleWarn = false;
+        drawIdleWarning(null);
+      }
+    }
+
+    /**
+     * Compares the idle clock with the time: signs out when the limit has
+     * passed (true), shows or updates the warning when it is due, removes
+     * it otherwise.
+     */
+    function idleCheck() {
+      if (S.idle === null) return false;
+      const st = S.idle.state(now());
+      if (st.phase === 'expired') {
+        idleSignOut();
+        return true;
+      }
+      const seconds = Math.ceil(st.remainingMs / 1000);
+      if (st.phase === 'warn') {
+        if (!S.idleWarn) {
+          S.idleWarn = true;
+          drawIdleWarning(seconds);
+        } else if (R.idleCount) {
+          clear(R.idleCount);
+          R.idleCount.appendChild(doc.createTextNode(t('idle.countdown', { seconds: seconds })));
+        }
+      } else if (S.idleWarn) {
+        S.idleWarn = false;
+        drawIdleWarning(null);
+      }
+      return false;
+    }
+
+    function onReturn() {
+      idleCheck();
+    }
+
+    /** Real input: signs out if the limit passed while away, else counts as activity. */
+    function onInput() {
+      if (S.idle === null) return;
+      if (S.idle.input(now()) === 'expired') {
+        idleSignOut();
+        return;
+      }
+      if (S.idleWarn) idleCheck();
+    }
+
+    function idleSignOut() {
+      signOut({ key: 'idle.signed_out', params: { minutes: S.idleMinutes }, needOtp: false }, true);
+    }
+
+    /**
+     * The warning (`seconds` left; null: none): announced once by screen
+     * readers when it appears (role alert); the countdown is a timer that
+     * is not read out on every change.
+     */
+    function drawIdleWarning(seconds) {
+      if (!R.idle) return;
+      clear(R.idle);
+      R.idleCount = null;
+      if (!S.idleWarn || S.idle === null) {
+        R.idle.hidden = true;
+        return;
+      }
+      const secs = seconds !== null ? seconds : Math.ceil(S.idle.state(now()).remainingMs / 1000);
+      R.idleCount = h('span', { role: 'timer', 'aria-live': 'off' }, t('idle.countdown', { seconds: secs }));
+      const stay = button(t('idle.stay'), 'primary', function () {
+        onInput();
+        if (R.main) R.main.focus();
+      });
+      R.idle.appendChild(h('p', { role: 'alert' }, t('idle.warning', { seconds: secs })));
+      R.idle.appendChild(h('p', { class: 'idle-count' }, R.idleCount));
+      R.idle.appendChild(h('div', { class: 'actions' }, stay));
+      R.idle.hidden = false;
     }
 
     // ---------------------------------------------------------- shared pieces
@@ -696,7 +882,9 @@
       }
 
       function tick() {
-        if (doc.hidden || S.view !== 'overview') return;
+        // An automatic refresh is not activity, and never runs past the
+        // idle limit (a timer may fire first after the computer slept).
+        if (idleCheck() || doc.hidden || S.view !== 'overview') return;
         load();
       }
 
@@ -1718,6 +1906,8 @@
         S.lang = c.language === 'ko' ? 'ko' : 'en';
         S.version = typeof c.version === 'string' ? c.version : '';
         S.node = typeof c.node === 'string' && c.node ? c.node : null;
+        S.idleMinutes = Core.idleMinutes(c.idle_minutes);
+        S.notice = Core.noticeText(c.notice);
       }, function (err) {
         const d = Core.describeError(err);
         S.signin = { key: d.key, params: d.params, needOtp: false };
@@ -1732,7 +1922,8 @@
       ready: ready,
       view: function () { return S.view; },
       signedIn: function () { return S.me !== null; },
-      language: function () { return S.lang; }
+      language: function () { return S.lang; },
+      idle: function () { return S.idle === null ? 'stopped' : S.idle.state(now()).phase; }
     };
   }
 

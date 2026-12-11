@@ -132,6 +132,60 @@ class Element extends Node {
   }
 }
 
+/**
+ * Listeners as browsers keep them: one entry per (type, function, capture
+ * flag); options are remembered so tests can check them.
+ */
+class Listeners {
+  constructor() {
+    this.entries = [];
+  }
+
+  static capture(opts) {
+    return typeof opts === 'boolean' ? opts : !!(opts && opts.capture);
+  }
+
+  add(type, fn, opts) {
+    const capture = Listeners.capture(opts);
+    if (this.entries.some((e) => e.type === type && e.fn === fn && e.capture === capture)) return;
+    this.entries.push({ type, fn, capture, passive: !!(opts && typeof opts === 'object' && opts.passive) });
+  }
+
+  remove(type, fn, opts) {
+    const capture = Listeners.capture(opts);
+    this.entries = this.entries.filter((e) => !(e.type === type && e.fn === fn && e.capture === capture));
+  }
+
+  of(type) {
+    return this.entries.filter((e) => e.type === type);
+  }
+
+  dispatch(target, type, init) {
+    const ev = Object.assign({ type, target }, init || {});
+    for (const e of this.of(type)) e.fn.call(target, ev);
+    return ev;
+  }
+}
+
+/** The page's `window` as far as app.js uses it: an event target. */
+class Window {
+  constructor() {
+    this.listeners = new Listeners();
+  }
+
+  addEventListener(type, fn, opts) {
+    this.listeners.add(type, fn, opts);
+  }
+
+  removeEventListener(type, fn, opts) {
+    this.listeners.remove(type, fn, opts);
+  }
+
+  dispatch(type, init) {
+    return this.listeners.dispatch(this, type, init);
+  }
+}
+
 function forbid(proto, name) {
   Object.defineProperty(proto, name, {
     get() { throw new Error(name + ' read'); },
@@ -151,6 +205,7 @@ class Document {
     this.title = '';
     this.hidden = false;
     this.activeElement = null;
+    this.listeners = new Listeners();
     const app = this.createElement('div');
     app.setAttribute('id', 'app');
     this.body.appendChild(app);
@@ -172,7 +227,17 @@ class Document {
     return found;
   }
 
-  addEventListener() {}
+  addEventListener(type, fn, opts) {
+    this.listeners.add(type, fn, opts);
+  }
+
+  removeEventListener(type, fn, opts) {
+    this.listeners.remove(type, fn, opts);
+  }
+
+  dispatch(type, init) {
+    return this.listeners.dispatch(this, type, init);
+  }
 
   write() { throw new Error('document.write used'); }
 
@@ -238,4 +303,4 @@ function pageText(doc) {
   return out.join(' ');
 }
 
-module.exports = { Document, Element, Text, walk, elements, texts, button, hasButton, field, pageText };
+module.exports = { Document, Element, Text, Window, walk, elements, texts, button, hasButton, field, pageText };

@@ -4,8 +4,10 @@
 // stub fetch that plays the admin API. Walks sign-in with a one-time code,
 // the overview, security events with attacker text in every field, the
 // raw request step, blocks, audit trail, reload, the end of the
-// second-factor session and sign-out; then the views of an auditor and
-// the sign-in errors.
+// second-factor session and sign-out; then the views of an auditor, the
+// sign-in errors, the automatic sign-out after a time without input (with
+// a fake clock), sign-out that ends the server's second-factor session,
+// the sign-in notice and the previous access.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -42,8 +44,8 @@ function permissions(role) {
 }
 
 function whoami(role, extra) {
-  return Object.assign({ id: role + '-1', role, expires_at: null, mfa: false, permissions: permissions(role) },
-    extra || {});
+  return Object.assign({ id: role + '-1', role, expires_at: null, mfa: false, permissions: permissions(role),
+    previous_access: null }, extra || {});
 }
 
 const EVENT = {
@@ -89,16 +91,19 @@ const BLOCK = { target: 'ip:10.0.0.7', scope: 'all', ip: null, level: 2, until: 
   strike_count: 3, suppressed_hits: 0 };
 
 /**
- * The admin API: `role`, `mfa` (the token needs a code), and `hooks` to
- * change answers. Every call is kept (URL and init).
+ * The admin API: `role`, `mfa` (the token needs a code), `config` (more
+ * values of config.json), `me` (more fields of whoami, or a function of
+ * the whoami count), and `answer` to change answers. Every call is kept
+ * (URL and init).
  */
 function api(opts) {
   const o = Object.assign({ role: 'admin', mfa: false }, opts);
-  const state = { sessionOpen: !o.mfa, ended: false };
+  const state = { sessionOpen: !o.mfa, ended: 0, whoami: 0 };
   return function (url, init) {
     const h = init.headers || {};
     if (url === '/console/config.json') {
-      return { status: 200, body: { language: o.language || 'en', version: '0.2.0', node: 'shield-a' } };
+      return { status: 200, body: Object.assign({ language: o.language || 'en', version: '0.2.0', node: 'shield-a' },
+        o.config || {}) };
     }
     if (o.answer) {
       const a = o.answer(url, init, state);
@@ -110,7 +115,10 @@ function api(opts) {
       if (h['X-Shield-OTP'] !== '123456') return { status: 401, body: { error: 'otp_invalid' } };
       state.sessionOpen = true;
     }
-    const me = whoami(o.role, o.mfa ? { mfa: true, mfa_session_expires_at: '2026-12-10T03:15:00Z' } : {});
+    if (init.method === 'GET' && url === '/admin/whoami') state.whoami += 1;
+    const more = typeof o.me === 'function' ? o.me(state.whoami) : o.me;
+    const me = whoami(o.role, Object.assign(o.mfa ? { mfa: true, mfa_session_expires_at: '2026-12-10T03:15:00Z' } : {},
+      more || {}));
     const allowed = (method, route) => me.permissions.indexOf(method + ' ' + route) >= 0;
     const deny = (route) => allowed(init.method, route) ? null
       : { status: 403, body: { error: 'forbidden', reason: 'insufficient_role', required_role: 'operator', role: o.role } };
@@ -135,7 +143,13 @@ function api(opts) {
       ['GET', '/admin/audit/verify', '/admin/audit/verify', () => ({ ok: true, checked: 14, first_seq: 1, last_seq: 14,
         incremental: false, tables: [] })],
       ['POST', '/admin/reload', '/admin/reload', () => ({ outcome: 'applied', config: '/etc/shield/shield.yaml',
-        trigger: 'admin:admin-1', duration_ms: 12, applied: ['detect.rules'], restart_required: [], warnings: [] })]
+        trigger: 'admin:admin-1', duration_ms: 12, applied: ['detect.rules'], restart_required: [], warnings: [] })],
+      ['POST', '/admin/session/end', '/admin/session/end', () => {
+        state.ended += 1;
+        const ended = o.mfa && state.sessionOpen;
+        if (o.mfa) state.sessionOpen = false;
+        return { ended };
+      }]
     ];
     for (const [method, route, template, answer] of routes) {
       if (init.method === method && p === route) return deny(template) || { status: 200, body: answer() };
@@ -144,30 +158,55 @@ function api(opts) {
   };
 }
 
-/** A page with a stub fetch answering through `handler`. */
+/**
+ * A page with a stub fetch answering through `handler` (an answer, or
+ * 'hang': never answers until aborted, or 'reject': no connection), a
+ * stub window, a clock that only moves with `advance(ms)` and timers that
+ * only run when a test runs them (`timers`: intervals by id, `timeouts`).
+ */
 function page(handler) {
   const doc = new D.Document();
+  const win = new D.Window();
   const calls = [];
   const timers = new Map();
+  const timeouts = new Map();
   let nextTimer = 1;
+  let clock = NOW;
   const env = {
     document: doc,
-    fetch: async function (url, init) {
+    window: win,
+    fetch: function (url, init) {
       calls.push({ url, init: Object.assign({}, init, { headers: Object.assign({}, init.headers) }) });
       const a = handler(url, init);
-      return {
+      if (a === 'reject') return Promise.reject(new TypeError('Failed to fetch'));
+      if (a === 'hang') {
+        return new Promise(function (resolve, reject) {
+          if (init.signal) {
+            init.signal.addEventListener('abort', function () { reject(new Error('AbortError')); });
+          }
+        });
+      }
+      return Promise.resolve({
         ok: a.status >= 200 && a.status < 300,
         status: a.status,
         headers: { get: (n) => (a.headers || {})[n] || null },
         text: async () => JSON.stringify(a.body)
-      };
+      });
     },
-    setInterval: function (fn) { const id = nextTimer++; timers.set(id, fn); return id; },
+    setInterval: function (fn, ms) { const id = nextTimer++; timers.set(id, Object.assign(fn.bind(null), { ms })); return id; },
     clearInterval: function (id) { timers.delete(id); },
-    now: () => NOW
+    setTimeout: function (fn, ms) { const id = nextTimer++; timeouts.set(id, { fn, ms }); return id; },
+    clearTimeout: function (id) { timeouts.delete(id); },
+    AbortController: AbortController,
+    now: () => clock
   };
   const app = start(env);
-  return { doc, calls, timers, app };
+  return {
+    doc, win, calls, timers, timeouts, app,
+    advance: function (ms) { clock += ms; },
+    /** Runs every interval once (as a browser would after `advance`). */
+    tick: function () { for (const fn of Array.from(timers.values())) fn(); }
+  };
 }
 
 /** Lets the stub fetch answers and the promise chains behind them run. */
@@ -585,4 +624,426 @@ test('sign-in errors: unusable second factor, wrong token, lockout, no reachable
   assert.deepEqual(alerts(p.doc), [EN['err.browser_request']]);
   form = formLabelled(p.doc, EN['signin.title']);
   assert.ok(fieldIn(form, EN['signin.token']));
+});
+
+// ------------------------------------------------------------ idle sign-out, sign-out, notice
+
+const MIN = 60000;
+
+function idleWarning(doc) {
+  return visibleElements(doc.documentElement, 'section').find((s) => s.getAttribute('class') === 'idle-warning') || null;
+}
+
+function sessionEnds(calls) {
+  return calls.filter((c) => c.url === '/admin/session/end');
+}
+
+/** Requests other than the session end made after `from` (an index into `calls`). */
+function dataRequests(calls, from) {
+  return calls.slice(from).filter((c) => c.url !== '/admin/session/end');
+}
+
+/** The page signed out by the idle clock: the sign-in form, the reason, nothing loaded, nothing listening. */
+function assertIdleSignedOut(p, minutes) {
+  const { doc, win } = p;
+  assert.equal(p.app.signedIn(), false);
+  assert.equal(p.app.idle(), 'stopped');
+  const form = formLabelled(doc, EN['signin.title']);
+  assert.equal(fieldIn(form, EN['signin.token']).value, '');
+  assert.deepEqual(alerts(doc), [EN['idle.signed_out'].replace('{minutes}', String(minutes))]);
+  assert.equal(nav(doc), undefined, 'no menu');
+  assert.equal(idleWarning(doc), null);
+  assert.ok(!D.pageText(doc).includes(EN['ov.ok_text']), 'no data left in the page');
+  assert.deepEqual(win.listeners.entries, [], 'input listeners removed');
+  assert.deepEqual(doc.listeners.entries, [], 'visibility listener removed');
+  assert.equal(p.timers.size, 0, 'no timer left');
+  assertNoSecretInPage(doc);
+}
+
+test('idle sign-out: warning a minute before, input resets, automatic refresh does not', async () => {
+  const p = page(api({ role: 'admin', config: { idle_minutes: 3 } }));
+  const { doc, win, calls } = p;
+  await p.app.ready;
+  assert.ok(D.pageText(doc).includes(EN['signin.idle_note'].replace('{minutes}', '3')), 'said on the sign-in page');
+  assert.equal(p.app.idle(), 'stopped', 'no token, no clock');
+  assert.deepEqual(win.listeners.entries, []);
+  await signIn(doc, TOKEN);
+  assert.equal(p.app.signedIn(), true);
+  assert.equal(p.app.idle(), 'active');
+  // Listeners: passive, on the capture phase; the return events too.
+  for (const type of ['keydown', 'pointerdown', 'pointermove', 'wheel', 'touchstart']) {
+    const l = win.listeners.of(type);
+    assert.equal(l.length, 1, type);
+    assert.ok(l[0].passive && l[0].capture, type);
+  }
+  assert.equal(win.listeners.of('focus').length, 1);
+  assert.equal(win.listeners.of('pageshow').length, 1);
+  assert.equal(doc.listeners.of('visibilitychange').length, 1);
+  const tick = [...p.timers.values()].find((f) => f.ms === 1000);
+  assert.ok(tick, 'a one-second idle tick');
+
+  // Two minutes of automatic refreshes (the overview polls every 30 s) and
+  // their answers: not activity.
+  for (let i = 0; i < 4; i++) {
+    p.advance(30000);
+    p.tick();
+    await settle();
+  }
+  assert.ok(calls.filter((c) => c.url === '/admin/status').length >= 5, 'the overview polled');
+  assert.equal(p.app.idle(), 'warn');
+  let w = idleWarning(doc);
+  assert.ok(w, 'warning shown at T-60 s');
+  assert.equal(w.getAttribute('aria-label'), EN['idle.label']);
+  const alert = visibleElements(w, 'p').find((x) => x.getAttribute('role') === 'alert');
+  assert.equal(alert.textContent, EN['idle.warning'].replace('{seconds}', '60'));
+  const timer = visibleElements(w, 'span').find((x) => x.getAttribute('role') === 'timer');
+  assert.equal(timer.getAttribute('aria-live'), 'off', 'the countdown is not read out every second');
+  assert.equal(timer.textContent, EN['idle.countdown'].replace('{seconds}', '60'));
+  p.advance(15000);
+  tick();
+  assert.equal(timer.textContent, EN['idle.countdown'].replace('{seconds}', '45'), 'counts down');
+  assert.equal(visibleElements(w, 'p').filter((x) => x.getAttribute('role') === 'alert').length, 1, 'announced once');
+
+  // Any real input counts: the warning goes, the clock starts again.
+  win.dispatch('pointermove');
+  assert.equal(idleWarning(doc), null);
+  assert.equal(p.app.idle(), 'active');
+  p.advance(2 * MIN);
+  tick();
+  assert.ok(idleWarning(doc), 'warning again two minutes after the input');
+  // "Stay signed in" (as a screen reader activates it: a click alone).
+  buttonIn(idleWarning(doc), EN['idle.stay']).click();
+  assert.equal(idleWarning(doc), null);
+  assert.equal(p.app.idle(), 'active');
+  // The language switch keeps a shown warning.
+  p.advance(2 * MIN + 30000);
+  tick();
+  const lang = visibleElements(doc.documentElement, 'select').find((s) => s.getAttribute('aria-label') === EN['hdr.language']);
+  lang.value = 'ko';
+  lang.dispatch('change');
+  w = idleWarning(doc);
+  assert.ok(w && w.textContent.includes(KO['idle.warning'].replace('{seconds}', '30')), 'warning in Korean');
+  lang.value = 'en';
+  lang.dispatch('change');
+
+  // Throttled: inputs less than a second apart move the clock once.
+  win.dispatch('keydown');
+  const t0 = calls.length;
+  p.advance(500);
+  win.dispatch('pointermove');
+  p.advance(3 * MIN - 500);
+  tick();
+  // Signed out exactly at the limit counted from the first input.
+  assertIdleSignedOut(p, 3);
+  const ends = sessionEnds(calls);
+  assert.equal(ends.length, 1, 'the server session is ended');
+  assert.equal(ends[0].init.method, 'POST');
+  assert.equal(ends[0].init.headers.Authorization, 'Bearer ' + TOKEN);
+  assert.deepEqual(dataRequests(calls, t0), [], 'no data request at or after the limit');
+  // Nothing runs any more.
+  const n = calls.length;
+  p.advance(10 * MIN);
+  p.tick();
+  win.dispatch('pointermove');
+  doc.dispatch('visibilitychange');
+  await settle();
+  assert.equal(calls.length, n);
+  assertRequestPolicy(calls);
+});
+
+test('idle limit passed while the tab was hidden or the computer slept: signed out on return, before drawing', async () => {
+  const cases = [
+    ['visibilitychange', (p) => { p.doc.hidden = false; p.doc.dispatch('visibilitychange'); }],
+    ['focus', (p) => p.win.dispatch('focus')],
+    ['pageshow', (p) => p.win.dispatch('pageshow', { persisted: true })],
+    ['the first input after waking', (p) => p.win.dispatch('pointermove')],
+    ['the first key after waking', (p) => p.win.dispatch('keydown')],
+    ['the one-second tick', (p) => [...p.timers.values()].find((f) => f.ms === 1000)()],
+    ['the overview refresh firing first', (p) => [...p.timers.values()].find((f) => f.ms === 30000)()],
+    ['the header clock firing first', (p) => [...p.timers.values()].find((f) => f.ms === 15000)()]
+  ];
+  for (const [what, wake] of cases) {
+    const p = page(api({ role: 'auditor', mfa: true, config: { idle_minutes: 1 } }));
+    await p.app.ready;
+    await signIn(p.doc, TOKEN);
+    await signIn(p.doc, TOKEN, '123456');
+    assert.equal(p.app.signedIn(), true, what);
+    // Hidden, then asleep for two minutes: no timer ran in between.
+    p.doc.hidden = true;
+    p.advance(2 * MIN);
+    const before = p.calls.length;
+    wake(p);
+    assertIdleSignedOut(p, 1);
+    assert.deepEqual(dataRequests(p.calls, before), [], what + ': nothing loaded');
+    assert.equal(sessionEnds(p.calls).length, 1, what + ': session end sent');
+    await settle();
+    assert.equal(p.app.signedIn(), false, what);
+    p.doc.hidden = false;
+  }
+  // Within the limit, returning keeps the session.
+  const p = page(api({ role: 'admin', config: { idle_minutes: 2 } }));
+  await p.app.ready;
+  await signIn(p.doc, TOKEN);
+  p.advance(MIN);
+  p.doc.dispatch('visibilitychange');
+  p.win.dispatch('pageshow');
+  assert.equal(p.app.signedIn(), true);
+  assert.equal(p.app.idle(), 'warn', 'a one-minute warning (half of two minutes is more than 60 s: 60 s)');
+});
+
+test('idle_minutes 0 turns the automatic sign-out off; a bad value means the default', async () => {
+  let p = page(api({ role: 'auditor', config: { idle_minutes: 0 } }));
+  await p.app.ready;
+  assert.ok(!D.pageText(p.doc).includes('without keyboard'), 'no idle note');
+  await signIn(p.doc, TOKEN);
+  assert.equal(p.app.idle(), 'stopped');
+  assert.deepEqual(p.win.listeners.entries, []);
+  p.advance(24 * 60 * MIN);
+  p.tick();
+  await settle();
+  assert.equal(p.app.signedIn(), true);
+  for (const bad of ['5', -1, 1.5, 721, null]) {
+    p = page(api({ config: { idle_minutes: bad } }));
+    await p.app.ready;
+    assert.ok(D.pageText(p.doc).includes(EN['signin.idle_note'].replace('{minutes}', '10')), JSON.stringify(bad));
+  }
+});
+
+test('the token kept for a new one-time code is forgotten after the idle limit too', async () => {
+  const p = page(api({ role: 'operator', mfa: true, config: { idle_minutes: 1 } }));
+  await p.app.ready;
+  await signIn(p.doc, TOKEN);
+  assert.ok(alerts(p.doc).includes(EN['err.otp_required']));
+  assert.equal(p.app.idle(), 'active', 'the tab holds the token while it waits for the code');
+  p.advance(MIN);
+  p.tick();
+  assert.equal(p.app.idle(), 'stopped');
+  const form = formLabelled(p.doc, EN['signin.title']);
+  assert.throws(() => fieldIn(form, EN['signin.otp']), /field/, 'back to the token');
+  assert.equal(fieldIn(form, EN['signin.token']).value, '');
+  assert.equal(sessionEnds(p.calls).length, 0, 'never signed in: nothing to end');
+  assertNoSecretInPage(p.doc);
+});
+
+test('sign-out ends the server session and always completes, also when that request fails or hangs', async () => {
+  for (const mode of ['ok', 'otp_required', 'error', 'reject', 'hang']) {
+    const handler = api({
+      role: 'auditor',
+      mfa: true,
+      answer: (url) => {
+        if (url !== '/admin/session/end') return null;
+        if (mode === 'otp_required') return { status: 401, body: { error: 'otp_required' } };
+        if (mode === 'error') return { status: 503, body: { error: 'admin audit log unavailable' } };
+        if (mode === 'reject' || mode === 'hang') return mode;
+        return null;
+      }
+    });
+    const p = page(handler);
+    await p.app.ready;
+    await signIn(p.doc, TOKEN);
+    await signIn(p.doc, TOKEN, '123456');
+    assert.equal(p.app.signedIn(), true, mode);
+    buttonIn(p.doc.documentElement, EN['hdr.signout']).click();
+    // Signed out at once, before any answer.
+    assert.equal(p.app.signedIn(), false, mode);
+    assert.equal(p.app.idle(), 'stopped', mode);
+    assert.deepEqual(alerts(p.doc), [EN['signin.signed_out']], mode);
+    assertNoSecretInPage(p.doc);
+    const ends = sessionEnds(p.calls);
+    assert.equal(ends.length, 1, mode);
+    assert.equal(ends[0].init.headers.Authorization, 'Bearer ' + TOKEN, mode);
+    assert.equal(ends[0].init.headers['X-Shield-OTP'], undefined, mode);
+    assert.equal(ends[0].init.body, '{}', mode);
+    assert.ok(ends[0].init.signal, mode + ': can be cancelled');
+    // A short timeout cancels a request that does not answer.
+    const timeout = [...p.timeouts.values()];
+    assert.equal(timeout.length, 1, mode);
+    assert.ok(timeout[0].ms <= 5000, mode);
+    await settle();
+    if (mode === 'hang') {
+      assert.equal(ends[0].init.signal.aborted, false);
+      timeout[0].fn();
+      await settle();
+      assert.equal(ends[0].init.signal.aborted, true, 'aborted after the timeout');
+    } else {
+      assert.equal(p.timeouts.size, 0, mode + ': timeout cleared after the answer');
+    }
+    // Whatever the answer: still signed out, the sign-in form as it was
+    // (no code field: the answer is not looked at), nothing else sent.
+    assert.equal(p.app.signedIn(), false, mode);
+    const form = formLabelled(p.doc, EN['signin.title']);
+    assert.throws(() => fieldIn(form, EN['signin.otp']), /field/, mode);
+    assert.deepEqual(alerts(p.doc), [EN['signin.signed_out']], mode);
+    assert.equal(p.calls.length, ends.length + p.calls.indexOf(ends[0]), mode + ': nothing after it');
+    assertRequestPolicy(p.calls);
+    // Signing in again works: with a code where the server ended the
+    // session, without one where it could not.
+    await signIn(p.doc, TOKEN);
+    if (mode === 'ok') {
+      assert.deepEqual(alerts(p.doc), [EN['err.otp_required']]);
+      await signIn(p.doc, TOKEN, '123456');
+    }
+    assert.equal(p.app.signedIn(), true, mode);
+  }
+});
+
+test('the sign-in notice is plain text with its line breaks, before and after a session', async () => {
+  const notice = '경고: 인가된 사용자만\r\nAuthorized use only.\n' + XSS +
+    '</script>' + XSS2 + '\n\tline\u202e 4';
+  const p = page(api({ role: 'auditor', config: { notice } }));
+  const { doc } = p;
+  await p.app.ready;
+  const region = visibleElements(doc.documentElement, 'section').find((s) => s.getAttribute('class') === 'notice');
+  assert.ok(region, 'notice shown');
+  assert.equal(region.getAttribute('role'), 'region');
+  assert.equal(region.getAttribute('aria-label'), EN['signin.notice']);
+  const text = region.childNodes[0];
+  assert.equal(text.tagName, 'P');
+  assert.equal(text.getAttribute('class'), 'notice-text');
+  assert.equal(text.childNodes.length, 1);
+  assert.equal(text.childNodes[0].nodeType, 3, 'one text node');
+  assert.equal(text.childNodes[0].data,
+    '경고: 인가된 사용자만\nAuthorized use only.\n' + XSS + '</script>' + XSS2 +
+    '\n\tline  4');
+  // Above the form.
+  const parent = region.parentNode;
+  assert.ok(parent.childNodes.indexOf(region) < parent.childNodes.indexOf(formLabelled(doc, EN['signin.title'])));
+  assertNoInjectedElements(doc);
+  // Not on the signed-in pages; back after sign-out.
+  await signIn(doc, TOKEN);
+  assert.equal(p.app.signedIn(), true);
+  assert.ok(!visibleElements(doc.documentElement, 'section').some((s) => s.getAttribute('class') === 'notice'));
+  buttonIn(doc.documentElement, EN['hdr.signout']).click();
+  assert.ok(visibleElements(doc.documentElement, 'section').some((s) => s.getAttribute('class') === 'notice'));
+  assertNoInjectedElements(doc);
+
+  // None, or blank: no region.
+  for (const none of [null, '', ' \n ', 42]) {
+    const q = page(api({ config: { notice: none } }));
+    await q.app.ready;
+    assert.ok(!visibleElements(q.doc.documentElement, 'section').some((s) => s.getAttribute('class') === 'notice'),
+      JSON.stringify(none));
+  }
+});
+
+test('the previous access is shown as the first sign-in found it', async () => {
+  const first = { ts: '2026-12-09T23:41:35Z', client_ip: '10.0.0.9' };
+  const later = { ts: '2026-12-10T02:59:00Z', client_ip: '127.0.0.1' };
+  let expire = false;
+  const p = page(api({
+    role: 'auditor',
+    mfa: true,
+    me: (n) => ({ id: 'sso:lee', previous_access: n <= 2 ? first : later }),
+    answer: (url, init, state) => {
+      if (expire && init.headers['X-Shield-OTP'] === undefined) {
+        state.sessionOpen = false;
+        expire = false;
+        return { status: 401, body: { error: 'otp_required' } };
+      }
+      return null;
+    }
+  }));
+  const { doc } = p;
+  await p.app.ready;
+  await signIn(doc, TOKEN);
+  await signIn(doc, TOKEN, '123456');
+  assert.equal(p.app.signedIn(), true);
+  const prevOf = () => visibleElements(doc.documentElement, 'span').find((s) => s.getAttribute('class') === 'prev');
+  let prev = prevOf();
+  assert.ok(prev, 'shown in the header');
+  assert.ok(prev.textContent.startsWith(EN['hdr.prev']), prev.textContent);
+  assert.ok(prev.textContent.includes(EN['hdr.prev_ip'].replace('{ip}', '10.0.0.9')), prev.textContent);
+  const t = visibleElements(prev, 'time')[0];
+  assert.equal(t.getAttribute('datetime'), first.ts);
+  assert.equal(t.getAttribute('title'), '2026-12-09 23:41:35 UTC', 'UTC on hover');
+  assert.equal(t.textContent, require('../../assets/console/core.js').formatLocal(first.ts), 'local time');
+  // The header clock redraws it: still the value of the sign-in.
+  [...p.timers.values()].find((f) => f.ms === 15000)();
+  assert.equal(prevOf().textContent, prev.textContent);
+  // The second-factor session ends; a new code: still the first value.
+  expire = true;
+  buttonIn(nav(doc), EN['nav.events']).click();
+  await settle();
+  assert.equal(p.app.signedIn(), false);
+  type(fieldIn(formLabelled(doc, EN['signin.title']), EN['signin.otp']), '123456');
+  submit(formLabelled(doc, EN['signin.title']));
+  await settle();
+  assert.equal(p.app.signedIn(), true);
+  prev = prevOf();
+  assert.ok(prev.textContent.includes('10.0.0.9') && !prev.textContent.includes('127.0.0.1'), prev.textContent);
+  // A new sign-in after sign-out takes the server's new value (the
+  // sign-out ended the second-factor session: a code again).
+  buttonIn(doc.documentElement, EN['hdr.signout']).click();
+  await signIn(doc, TOKEN);
+  assert.ok(alerts(doc).includes(EN['err.otp_required']));
+  await signIn(doc, TOKEN, '123456');
+  assert.ok(prevOf().textContent.includes('127.0.0.1'), prevOf().textContent);
+  assertNoInjectedElements(doc);
+
+  // None recorded since the restart (Korean too); an older server without
+  // the field shows nothing; an unknown address.
+  for (const [value, lang, want] of [
+    [null, 'en', EN['hdr.prev_none']],
+    [null, 'ko', KO['hdr.prev_none']],
+    [{ ts: first.ts, client_ip: null }, 'en', EN['hdr.prev_ip_unknown']],
+    [{ ts: 'not a time', client_ip: XSS }, 'en', null],
+    [undefined, 'en', null]
+  ]) {
+    const q = page(api({ role: 'admin', language: lang, me: () => (value === undefined ? { previous_access: undefined } : { previous_access: value }) }));
+    await q.app.ready;
+    const form = formLabelled(q.doc, (lang === 'ko' ? KO : EN)['signin.title']);
+    type(fieldIn(form, (lang === 'ko' ? KO : EN)['signin.token']), TOKEN);
+    submit(form);
+    await settle();
+    assert.equal(q.app.signedIn(), true);
+    const span = visibleElements(q.doc.documentElement, 'span').find((s) => s.getAttribute('class') === 'prev');
+    if (want === null) assert.equal(span, undefined, JSON.stringify(value));
+    else assert.ok(span && span.textContent.includes(want), JSON.stringify(value));
+    assertNoInjectedElements(q.doc);
+  }
+});
+
+test('a token refused while the page waits for a new code takes its previous access with it', async () => {
+  let refuse = false;
+  let expire = false;
+  const p = page(api({
+    role: 'operator',
+    mfa: true,
+    me: (n) => ({ previous_access: { ts: '2026-12-0' + Math.min(n, 9) + 'T00:00:00Z', client_ip: '10.0.0.' + n } }),
+    answer: (url, init, state) => {
+      if (refuse) {
+        refuse = false;
+        return { status: 401, body: { error: 'unauthorized' } };
+      }
+      if (expire && init.headers['X-Shield-OTP'] === undefined) {
+        state.sessionOpen = false;
+        expire = false;
+        return { status: 401, body: { error: 'otp_required' } };
+      }
+      return null;
+    }
+  }));
+  const { doc } = p;
+  await p.app.ready;
+  await signIn(doc, TOKEN);
+  await signIn(doc, TOKEN, '123456');
+  const prev = () => visibleElements(doc.documentElement, 'span').find((x) => x.getAttribute('class') === 'prev');
+  assert.ok(prev().textContent.includes('10.0.0.1'), prev().textContent);
+  // The session ends on the server, then the token is refused (revoked).
+  expire = true;
+  buttonIn(nav(doc), EN['nav.events']).click();
+  await settle();
+  assert.equal(p.app.signedIn(), false);
+  refuse = true;
+  type(fieldIn(formLabelled(doc, EN['signin.title']), EN['signin.otp']), '123456');
+  submit(formLabelled(doc, EN['signin.title']));
+  await settle();
+  assert.deepEqual(alerts(doc), [EN['err.unauthorized']]);
+  assert.equal(p.app.idle(), 'stopped', 'the token is gone');
+  // The next sign-in shows what the server says now.
+  await signIn(doc, TOKEN);
+  await signIn(doc, TOKEN, '123456');
+  assert.equal(p.app.signedIn(), true);
+  assert.ok(prev().textContent.includes('10.0.0.2'), prev().textContent);
+  assertNoSecretInPage(doc);
 });

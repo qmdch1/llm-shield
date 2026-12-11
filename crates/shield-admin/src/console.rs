@@ -55,6 +55,42 @@
 //! every kind. Each of these headers must appear at most once. `Cookie` is
 //! not looked at (other applications on the same host name may have set
 //! cookies; the console never uses them) and does not make a request fail.
+//!
+//! # Settings, sign-out, idle sign-out and the sign-in notice
+//!
+//! [`CONFIG_PATH`] serves exactly five values, readable without a token by
+//! anyone who can reach the listener: `language`, `version`, `node`,
+//! `idle_minutes` (`admin.console.idle_minutes`, 0 = off) and `notice`
+//! (`admin.console.notice`, text or null).
+//!
+//! - Sign-out (the button, and the idle sign-out below) forgets the token,
+//!   the one-time code and every answer already loaded, in memory and in
+//!   the page, and then sends `POST /admin/session/end` with the token it
+//!   just dropped (best effort, at most 3 seconds; the page is signed out
+//!   whatever the answer, also when the server cannot be reached). That
+//!   ends the token's second-factor session from this address on the
+//!   server.
+//! - Idle sign-out: after `idle_minutes` without keyboard, pointer, wheel
+//!   or touch input the page signs out by itself and says why; a warning
+//!   with the remaining seconds and a "stay signed in" button comes one
+//!   minute before (half the limit for a one-minute limit). Idleness is
+//!   measured with the clock, not by counting timer ticks, so a hidden tab
+//!   or a sleeping computer is signed out as soon as it is used again,
+//!   before anything is drawn. The page's own refreshes and API answers do
+//!   not count as activity. This is enforced by the page, not by the
+//!   server: a token used outside the page, or a page whose scripts were
+//!   changed on the administrator's machine, is not signed out by it. On
+//!   the server, `admin.mfa.session_minutes` and the token's expiry are
+//!   the limits.
+//! - The notice is shown above the sign-in form as text (the page never
+//!   interprets it as markup; line breaks are kept).
+//! - After sign-in the page shows the administrator's previous access
+//!   (`previous_access` of `GET /admin/whoami`, captured at sign-in).
+//!
+//! Nothing is written to cookies, `localStorage`, `sessionStorage` or the
+//! URL. [`CONTENT_SECURITY_POLICY`] also enforces Trusted Types with no
+//! policy, so no string can reach a markup or script sink in browsers that
+//! support them.
 
 use std::net::SocketAddr;
 
@@ -63,7 +99,7 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::Response;
 use axum::routing::get;
 use axum::Router;
-use shield_config::{AdminConsoleConfig, MessageLanguage};
+use shield_config::{AdminConsoleConfig, MessageLanguage, CONSOLE_NOTICE_MAX_CHARS};
 use shield_core::browser::split_authority;
 
 /// Path prefix of the console.
@@ -73,10 +109,17 @@ pub const BASE: &str = "/console";
 pub const CONSOLE_HEADER: &str = "x-shield-console";
 
 /// `Content-Security-Policy` of every console response: no inline script or
-/// style, nothing from another origin, no framing, no form submission.
+/// style, nothing from another origin, no framing, no form submission, and
+/// Trusted Types enforced with no policy at all (`require-trusted-types-for
+/// 'script'; trusted-types 'none'`): in browsers that support them, a
+/// string can never reach a markup, script or script-URL sink, whatever
+/// the page's code does (the scripts build the page from elements and text
+/// nodes only; `tests/console.rs` and `tests/js/scripts.test.js` scan for
+/// the sinks).
 pub const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; \
      style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; \
-     form-action 'none'; frame-ancestors 'none'";
+     form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; \
+     trusted-types 'none'";
 
 /// One embedded file of the console.
 #[derive(Debug, Clone, Copy)]
@@ -136,13 +179,41 @@ pub const ASSETS: &[Asset] = &[
 pub const CONFIG_PATH: &str = "/console/config.json";
 
 /// Non-secret settings of `/console/config.json` (anyone who may reach the
-/// listener can read them: no secret, no path, no configuration value
-/// beyond these three).
+/// listener can read them before signing in: no secret, no path, no
+/// configuration value beyond these five: the language, the version, the
+/// instance name, `admin.console.idle_minutes` and `admin.console.notice`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsoleSettings {
     language: MessageLanguage,
     version: String,
     node: Option<String>,
+    /// Minutes without input before the page signs out by itself (0: off).
+    idle_minutes: u32,
+    /// Text of the sign-in page (plain text, line breaks kept).
+    notice: Option<String>,
+}
+
+/// Largest `idle_minutes` (as `admin.console.idle_minutes`).
+pub const IDLE_MAX_MINUTES: u32 = 720;
+
+/// `notice` as the page may show it: line breaks as `\n`, no other control
+/// or bidi override character (the configuration refuses them; this is the
+/// second line of defence for settings built in code), at most
+/// [`shield_config::CONSOLE_NOTICE_MAX_CHARS`] characters, `None` when
+/// nothing printable is left.
+fn clean_notice(notice: &str) -> Option<String> {
+    let text: String = notice
+        .replace("\r\n", "\n")
+        .chars()
+        .map(|c| if c == '\r' { '\n' } else { c })
+        .filter(|c| {
+            !((c.is_control() && !matches!(c, '\n' | '\t'))
+                || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+        })
+        .take(CONSOLE_NOTICE_MAX_CHARS)
+        .collect();
+    let text = text.trim_end();
+    (!text.trim().is_empty()).then(|| text.to_string())
 }
 
 impl ConsoleSettings {
@@ -150,12 +221,50 @@ impl ConsoleSettings {
     /// `node`: name of this instance shown in the header (`None` or blank:
     /// not shown). The version shown is this crate's (the workspace
     /// version) unless [`ConsoleSettings::with_version`] replaces it.
+    ///
+    /// The idle sign-out takes the default of `admin.console.idle_minutes`
+    /// (10 minutes) and there is no notice; see
+    /// [`ConsoleSettings::with_idle_minutes`] and
+    /// [`ConsoleSettings::with_notice`] ([`ConsoleSettings::from_config`]
+    /// sets both from the configuration).
     pub fn new(language: MessageLanguage, node: Option<String>) -> Self {
         Self {
             language,
             version: env!("CARGO_PKG_VERSION").to_string(),
             node: node.filter(|n| !n.trim().is_empty()),
+            idle_minutes: AdminConsoleConfig::default().idle_minutes,
+            notice: None,
         }
+    }
+
+    /// Minutes without keyboard, pointer, wheel or touch input after which
+    /// the page signs out by itself (0: never; more than
+    /// [`IDLE_MAX_MINUTES`] counts as that). Enforced by the page, not by
+    /// the server: see the module docs.
+    pub fn with_idle_minutes(mut self, minutes: u32) -> Self {
+        self.idle_minutes = minutes.min(IDLE_MAX_MINUTES);
+        self
+    }
+
+    /// Text shown on the sign-in page before anyone signs in (`None` or
+    /// blank: none). Plain text: the page never interprets it as markup;
+    /// line breaks are kept, other control and bidi override characters
+    /// are dropped, and it is cut to
+    /// [`shield_config::CONSOLE_NOTICE_MAX_CHARS`] characters. Anyone who
+    /// can reach the listener can read it.
+    pub fn with_notice(mut self, notice: Option<String>) -> Self {
+        self.notice = notice.as_deref().and_then(clean_notice);
+        self
+    }
+
+    /// The idle sign-out in minutes (0: off).
+    pub fn idle_minutes(&self) -> u32 {
+        self.idle_minutes
+    }
+
+    /// The sign-in page's notice, as served.
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
     }
 
     /// The version shown in the page's footer (e.g. the binary's own).
@@ -164,18 +273,21 @@ impl ConsoleSettings {
         self
     }
 
-    /// From `admin.console` (its `language`, else `messages.language`) and
-    /// the instance name the binary resolved (`cluster.node`, `notify.node`
-    /// or the host name).
+    /// From `admin.console` (its `language`, else `messages.language`;
+    /// `idle_minutes`; `notice`) and the instance name the binary resolved
+    /// (`cluster.node`, `notify.node` or the host name).
     pub fn from_config(
         console: &AdminConsoleConfig,
         messages_language: MessageLanguage,
         node: Option<String>,
     ) -> Self {
         Self::new(console.language.unwrap_or(messages_language), node)
+            .with_idle_minutes(console.idle_minutes)
+            .with_notice(console.notice.clone())
     }
 
-    /// `{"language":"ko"|"en","version":"<version>","node":<name or null>}`.
+    /// `{"language":"ko"|"en","version":"<version>","node":<name or null>,
+    /// "idle_minutes":<0..=720>,"notice":<text or null>}`.
     pub fn config_json(&self) -> String {
         serde_json::json!({
             "language": match self.language {
@@ -184,6 +296,8 @@ impl ConsoleSettings {
             },
             "version": self.version,
             "node": self.node,
+            "idle_minutes": self.idle_minutes,
+            "notice": self.notice,
         })
         .to_string()
     }

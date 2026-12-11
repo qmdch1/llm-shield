@@ -1,6 +1,7 @@
 /*
  * LLM Shield admin console: logic without the DOM (permissions, query
- * strings, time formatting, validation, error messages, the API client).
+ * strings, time formatting, validation, error messages, the API client,
+ * the idle clock).
  *
  * Loaded by the page as a classic script (global `ShieldCore`) and by the
  * Node tests with require(). No dependencies, no build step.
@@ -462,7 +463,7 @@
   // ------------------------------------------------------------ API client
 
   /** Options of every request: no cookie, no cache, no referrer, no redirect. */
-  function fetchInit(method, headers, body) {
+  function fetchInit(method, headers, body, signal) {
     const init = {
       method: method,
       headers: headers,
@@ -473,6 +474,7 @@
       redirect: 'error'
     };
     if (body !== undefined) init.body = body;
+    if (signal) init.signal = signal;
     return init;
   }
 
@@ -538,6 +540,137 @@
     };
   }
 
+  /** Longest wait for `POST /admin/session/end` at sign-out. */
+  const END_SESSION_TIMEOUT_MS = 3000;
+
+  /**
+   * Best-effort `POST /admin/session/end` with `token` (sign-out ends the
+   * token's second-factor session from this address on the server).
+   * Resolves to true (a session was ended), false (there was none, or it
+   * was over already: 401 otp_required) or null (no token, no answer
+   * within the timeout, no connection, any other answer). Never rejects
+   * and never waits longer than the timeout when `timers` has
+   * `setTimeout` (and `clearTimeout`, `AbortController` to cancel the
+   * request).
+   */
+  function endSession(fetchFn, token, timers) {
+    if (!token) return Promise.resolve(null);
+    const t = timers || {};
+    const abort = typeof t.AbortController === 'function' ? new t.AbortController() : null;
+    const headers = {
+      'Accept': 'application/json',
+      'Authorization': 'Bearer ' + token,
+      'X-Shield-Console': '1',
+      'Content-Type': 'application/json'
+    };
+    const request = send(fetchFn, '/admin/session/end',
+      fetchInit('POST', headers, '{}', abort ? abort.signal : null)).then(function (res) {
+      return !!(res.data && res.data.ended === true);
+    }, function (err) {
+      return err && err.status === 401 && serverText(err.body) === 'otp_required' ? false : null;
+    });
+    if (typeof t.setTimeout !== 'function') return request;
+    let timer = null;
+    const timeout = new Promise(function (resolve) {
+      timer = t.setTimeout(function () {
+        if (abort) abort.abort();
+        resolve(null);
+      }, END_SESSION_TIMEOUT_MS);
+    });
+    return Promise.race([request, timeout]).then(function (v) {
+      if (typeof t.clearTimeout === 'function') t.clearTimeout(timer);
+      return v;
+    });
+  }
+
+  // ------------------------------------------------------------ session facts
+
+  /**
+   * `previous_access` of a `GET /admin/whoami` answer: `{ts, clientIp}`
+   * (clientIp null when the server did not know the address), null when
+   * the server recorded none since its start, undefined when the answer
+   * has no such field (an older server) or it is malformed.
+   */
+  function previousAccess(me) {
+    if (!me || typeof me !== 'object' || !Object.prototype.hasOwnProperty.call(me, 'previous_access')) {
+      return undefined;
+    }
+    const p = me.previous_access;
+    if (p === null) return null;
+    if (!p || typeof p !== 'object' || Number.isNaN(parseTime(p.ts))) return undefined;
+    return { ts: p.ts, clientIp: typeof p.client_ip === 'string' && p.client_ip ? p.client_ip : null };
+  }
+
+  /** Longest notice shown (characters), as `admin.console.notice`. */
+  const MAX_NOTICE = 2000;
+
+  /**
+   * The sign-in notice of config.json as display text: line breaks kept
+   * (as \n), hiding and reordering characters removed, at most
+   * MAX_NOTICE characters; null when there is none. It is shown as a text
+   * node, never as markup.
+   */
+  function noticeText(value) {
+    if (typeof value !== 'string') return null;
+    const s = truncate(clean(value.replace(/\r\n?/g, '\n'), true), MAX_NOTICE).replace(/\s+$/, '');
+    return s.trim() === '' ? null : s;
+  }
+
+  // ------------------------------------------------------------ idle clock
+
+  /** The server's default of `admin.console.idle_minutes`. */
+  const IDLE_DEFAULT_MINUTES = 10;
+  const IDLE_MAX_MINUTES = 720;
+  /** Inputs closer together than this move the clock only once. */
+  const IDLE_THROTTLE_MS = 1000;
+  /** The warning comes this long before the sign-out (half the limit for a shorter limit). */
+  const IDLE_WARN_MS = 60000;
+
+  /**
+   * `idle_minutes` of config.json: a whole number 0..720 (0: off); any
+   * other value gives the server's default.
+   */
+  function idleMinutes(value) {
+    return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= IDLE_MAX_MINUTES
+      ? value : IDLE_DEFAULT_MINUTES;
+  }
+
+  /**
+   * The idle clock of a signed-in page: `limitMs` without input (0: off),
+   * counted from `startMs`. Measured with timestamps, never by counting
+   * timer ticks (browsers slow timers down in background tabs and stop
+   * them while the computer sleeps).
+   *
+   * - `state(nowMs)`: `{phase, remainingMs}`, phase `off`, `active`,
+   *   `warn` (the warning is due) or `expired` (sign out now);
+   * - `input(nowMs)`: a keyboard, pointer, wheel or touch input. Returns
+   *   `expired` without moving the clock when the limit had passed
+   *   already (the tab was hidden or the computer slept: the input that
+   *   wakes the page must not save it), else the phase after the input.
+   *   Inputs less than a second apart move the clock once.
+   *
+   * A clock set back restarts the count from the new time.
+   */
+  function createIdle(limitMs, startMs) {
+    const limit = Number.isFinite(limitMs) && limitMs > 0 ? limitMs : 0;
+    const warnMs = Math.min(IDLE_WARN_MS, limit / 2);
+    let last = startMs;
+    function state(nowMs) {
+      if (limit === 0) return { phase: 'off', remainingMs: Infinity };
+      if (nowMs < last) last = nowMs;
+      const remainingMs = last + limit - nowMs;
+      if (remainingMs <= 0) return { phase: 'expired', remainingMs: 0 };
+      return { phase: remainingMs <= warnMs ? 'warn' : 'active', remainingMs: remainingMs };
+    }
+    function input(nowMs) {
+      const before = state(nowMs);
+      if (before.phase === 'off' || before.phase === 'expired') return before.phase;
+      if (nowMs - last >= IDLE_THROTTLE_MS) last = nowMs;
+      return state(nowMs).phase;
+    }
+    return { state: state, input: input, limitMs: limit, warnMs: warnMs };
+  }
+
   return {
     ACTIONS: ACTIONS,
     VIEWS: VIEWS,
@@ -568,6 +701,15 @@
     ApiError: ApiError,
     describeError: describeError,
     fetchConfig: fetchConfig,
-    createClient: createClient
+    createClient: createClient,
+    END_SESSION_TIMEOUT_MS: END_SESSION_TIMEOUT_MS,
+    endSession: endSession,
+    previousAccess: previousAccess,
+    MAX_NOTICE: MAX_NOTICE,
+    noticeText: noticeText,
+    IDLE_DEFAULT_MINUTES: IDLE_DEFAULT_MINUTES,
+    IDLE_WARN_MS: IDLE_WARN_MS,
+    idleMinutes: idleMinutes,
+    createIdle: createIdle
   };
 });

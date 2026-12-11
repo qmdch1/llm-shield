@@ -208,6 +208,7 @@ async fn role_route_matrix() {
         ),
         (Method::POST, "/admin/audit/checkpoint", OPERATOR, true),
         (Method::POST, "/admin/audit/checkpoint", ADMIN, false),
+        (Method::POST, "/admin/session/end", AUDITOR, false),
     ] {
         let r = send(&app, m.clone(), uri, Some(role), Some("127.0.0.1"), &[]).await;
         assert_eq!(
@@ -560,9 +561,11 @@ async fn whoami_lists_the_permissions_of_the_role() {
         rbac::PERMISSIONS.len()
     );
     // id, role, expires_at, mfa (no second factor: no session field),
-    // permissions.
+    // permissions, previous_access (the admin's first request: none).
     assert_eq!(r.body["mfa"], false);
-    assert_eq!(r.body.as_object().unwrap().len(), 5);
+    assert_eq!(r.body["previous_access"], Value::Null);
+    assert_eq!(r.body.as_object().unwrap().len(), 6);
+    assert!(perms.contains(&"POST /admin/session/end".to_string()));
     e.handle.shutdown().await;
 }
 
