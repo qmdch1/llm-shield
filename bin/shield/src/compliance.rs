@@ -376,6 +376,16 @@ const CHECKS: &[Def] = &[
         run: auth_03,
     },
     Def {
+        id: "AUTH-04",
+        area: Area::Access,
+        title: (
+            "API keys are limited to source networks",
+            "API 키 접속 위치 제한",
+        ),
+        references: &[SM_ACCESS_CONTROL, ISMS_2_6_1, ISMS_2_6_2],
+        run: auth_04,
+    },
+    Def {
         id: "ADM-01",
         area: Area::Access,
         title: ("Admin API exposure", "관리자 API 노출 범위"),
@@ -422,6 +432,16 @@ const CHECKS: &[Def] = &[
         ),
         references: &[SM_ACCESS_CONTROL, ISMS_2_5_3, ISMS_2_6_6],
         run: adm_06,
+    },
+    Def {
+        id: "ADM-07",
+        area: Area::Access,
+        title: (
+            "The web console signs out idle administrators",
+            "웹 콘솔 무활동 자동 로그아웃",
+        ),
+        references: &[SM_ACCESS_CONTROL, ISMS_2_6_2],
+        run: adm_07,
     },
     Def {
         id: "LOG-01",
@@ -912,6 +932,61 @@ fn auth_03(cfg: &Config, _: &Facts, l: Lang) -> Outcome {
     )
 }
 
+/// Where API keys may be used from: `inbound.ip_allow` for every client,
+/// or `auth.keys[].allowed_ips` per key. A key that works from any address
+/// is only as safe as the secrecy of the key.
+fn auth_04(cfg: &Config, _: &Facts, l: Lang) -> Outcome {
+    let enabled: Vec<_> = cfg.auth.keys.iter().filter(|k| k.enabled).collect();
+    if enabled.is_empty() {
+        return Outcome::na(tr!(
+            l,
+            "No enabled API key is configured.",
+            "활성화된 API 키가 없습니다."
+        ));
+    }
+    let api = cfg.listen.api;
+    if loopback(api) {
+        return Outcome::pass(tr!(
+            l,
+            "listen.api {api} is reachable from this host only.",
+            "listen.api({api})은 이 호스트에서만 접속할 수 있습니다."
+        ));
+    }
+    if !cfg.inbound.ip_allow.is_empty() {
+        let n = cfg.inbound.ip_allow.len();
+        return Outcome::pass(tr!(
+            l,
+            "inbound.ip_allow limits every client to {n} network(s).",
+            "inbound.ip_allow 로 모든 클라이언트의 접속 위치를 {n}개 대역으로 제한합니다."
+        ));
+    }
+    let open: Vec<&str> = enabled
+        .iter()
+        .filter(|k| k.allowed_ips.is_empty())
+        .map(|k| k.id.as_str())
+        .collect();
+    if open.is_empty() {
+        return Outcome::pass(tr!(
+            l,
+            "Every enabled API key is limited to its own networks (auth.keys[].allowed_ips).",
+            "모든 활성 API 키에 접속 허용 대역(auth.keys[].allowed_ips)이 설정되어 있습니다."
+        ));
+    }
+    let open = ids(open.into_iter());
+    Outcome::warn(
+        tr!(
+            l,
+            "These API keys work from any address (no auth.keys[].allowed_ips, and inbound.ip_allow is empty): {open}. A leaked key can be used from anywhere that reaches {api}.",
+            "다음 API 키는 어느 주소에서나 사용할 수 있습니다(auth.keys[].allowed_ips 가 없고 inbound.ip_allow 도 비어 있음): {open}. 키가 유출되면 {api} 에 접속할 수 있는 모든 위치에서 사용할 수 있습니다."
+        ),
+        tr!(
+            l,
+            "Give each key the networks of the systems that use it: auth.keys[].allowed_ips: [\"10.20.0.0/16\"] (or limit every client with inbound.ip_allow), then `shield reload`.",
+            "키마다 그 키를 사용하는 시스템의 대역을 지정하십시오: auth.keys[].allowed_ips: [\"10.20.0.0/16\"] (또는 inbound.ip_allow 로 전체 클라이언트를 제한). 이후 `shield reload` 를 실행합니다."
+        ),
+    )
+}
+
 // ------------------------------------------------------------ admin API
 
 fn adm_01(cfg: &Config, _: &Facts, l: Lang) -> Outcome {
@@ -1167,6 +1242,59 @@ fn adm_06(cfg: &Config, f: &Facts, l: Lang) -> Outcome {
         ),
         fix,
     )
+}
+
+/// Longest idle time of the web console this check accepts without a
+/// remark, in minutes (the upper end of what Korean guidance commonly
+/// names: 10 to 30 minutes).
+const CONSOLE_IDLE_MAX_MINUTES: u32 = 30;
+
+/// Automatic disconnection after a period without activity, for the one
+/// place where an administrator's session lives in a browser.
+fn adm_07(cfg: &Config, _: &Facts, l: Lang) -> Outcome {
+    if cfg.listen.admin.is_none() {
+        return no_admin(l);
+    }
+    let console = &cfg.admin.console;
+    if !console.enabled {
+        return Outcome::na(tr!(
+            l,
+            "admin.console is off: administrators use the shield commands, which keep no browser session.",
+            "admin.console 이 꺼져 있어 관리자는 shield 명령만 사용하며, 브라우저 세션이 없습니다."
+        ));
+    }
+    let idle = console.idle_minutes;
+    let session = cfg.admin.mfa.session_minutes;
+    let fix = tr!(
+        l,
+        "Set admin.console.idle_minutes to what the organisation's policy says (10 is the default; {CONSOLE_IDLE_MAX_MINUTES} or less) and restart Shield.",
+        "admin.console.idle_minutes 를 조직의 정책에 맞게 설정하고(기본값 10, {CONSOLE_IDLE_MAX_MINUTES} 이하) Shield 를 재시작하십시오."
+    );
+    if idle == 0 {
+        return Outcome::fail(
+            tr!(
+                l,
+                "admin.console.idle_minutes is 0: a console left open stays signed in until the tab is closed.",
+                "admin.console.idle_minutes 가 0 이어서, 열어 둔 콘솔이 탭을 닫을 때까지 로그인 상태로 남습니다."
+            ),
+            fix,
+        );
+    }
+    if idle > CONSOLE_IDLE_MAX_MINUTES {
+        return Outcome::warn(
+            tr!(
+                l,
+                "admin.console.idle_minutes is {idle}: the console signs out only after {idle} minutes without input.",
+                "admin.console.idle_minutes 가 {idle} 이어서, 입력이 없어도 {idle}분 동안 로그인 상태가 유지됩니다."
+            ),
+            fix,
+        );
+    }
+    Outcome::pass(tr!(
+        l,
+        "The console signs out after {idle} minutes without input and ends the second-factor session (admin.console.idle_minutes); on the server a second-factor session lasts at most {session} minutes (admin.mfa.session_minutes).",
+        "콘솔은 입력 없이 {idle}분이 지나면 자동 로그아웃하고 2단계 인증 세션을 종료합니다(admin.console.idle_minutes). 서버의 2단계 인증 세션은 최대 {session}분입니다(admin.mfa.session_minutes)."
+    ))
 }
 
 fn adm_05(cfg: &Config, f: &Facts, l: Lang) -> Outcome {
@@ -2872,16 +3000,109 @@ admin:\n  allow_non_loopback: true\n  jwt: {{ issuer: i, audience: [a], jwks_url
         expect("SYS-03", &c, &facts(), Status::Manual);
     }
 
+    /// AUTH-04: a key that works from any address is a remark unless the
+    /// listener is local or every client is limited by `inbound.ip_allow`.
+    #[test]
+    fn api_keys_limited_to_networks() {
+        let f = facts();
+        // Reachable from other hosts, no limit at all.
+        let open = cfg("listen: { api: '0.0.0.0:8443' }\n");
+        let x = expect("AUTH-04", &open, &f, Status::Warn);
+        assert!(x.detail.contains("app"), "{}", x.detail);
+        assert!(x.remediation.contains("allowed_ips"), "{}", x.remediation);
+        // Local listener; a global list; every key with its networks.
+        expect(
+            "AUTH-04",
+            &cfg("listen: { api: '127.0.0.1:8443' }\n"),
+            &f,
+            Status::Pass,
+        );
+        expect(
+            "AUTH-04",
+            &cfg("listen: { api: '0.0.0.0:8443' }\ninbound: { ip_allow: [10.0.0.0/8] }\n"),
+            &f,
+            Status::Pass,
+        );
+        let keys = |list: &str| {
+            parse(&format!(
+                "upstream: {{ url: 'http://127.0.0.1:8000' }}\nlisten: {{ api: '0.0.0.0:8443' }}\nauth: {{ keys: [ {list} ] }}\n"
+            ))
+        };
+        expect(
+            "AUTH-04",
+            &keys("{ id: a, key: k-secret-value-a, allowed_ips: [10.1.0.0/16] }, { id: b, key: k-secret-value-b, allowed_ips: [10.2.0.7/32] }"),
+            &f,
+            Status::Pass,
+        );
+        // One key without networks is named; a disabled one is not counted.
+        let x = expect(
+            "AUTH-04",
+            &keys("{ id: a, key: k-secret-value-a, allowed_ips: [10.1.0.0/16] }, { id: b, key: k-secret-value-b }, { id: off, key: k-secret-value-c, enabled: false }"),
+            &f,
+            Status::Warn,
+        );
+        assert!(
+            x.detail.contains(": b.") && !x.detail.contains("off"),
+            "{}",
+            x.detail
+        );
+        let none = parse("upstream: { url: 'http://127.0.0.1:1' }\nauth: { required: false }\n");
+        expect("AUTH-04", &none, &f, Status::NotApplicable);
+    }
+
+    /// ADM-07: the web console must sign out idle administrators.
+    #[test]
+    fn console_idle_sign_out() {
+        let f = facts();
+        let admin = |console: &str| {
+            cfg(&format!(
+                "listen: {{ admin: '127.0.0.1:9000' }}\nadmin: {{ console: {console} }}\n"
+            ))
+        };
+        // No admin API, or no console: nothing to judge.
+        expect("ADM-07", &cfg(""), &f, Status::NotApplicable);
+        expect(
+            "ADM-07",
+            &admin("{ enabled: false, idle_minutes: 0 }"),
+            &f,
+            Status::NotApplicable,
+        );
+        // The default (10 minutes) and the upper end pass.
+        let x = expect("ADM-07", &admin("{ enabled: true }"), &f, Status::Pass);
+        assert!(x.detail.contains("10 minutes"), "{}", x.detail);
+        expect(
+            "ADM-07",
+            &admin("{ enabled: true, idle_minutes: 30 }"),
+            &f,
+            Status::Pass,
+        );
+        // Longer is a remark; off fails.
+        let x = expect(
+            "ADM-07",
+            &admin("{ enabled: true, idle_minutes: 60 }"),
+            &f,
+            Status::Warn,
+        );
+        assert!(x.detail.contains("60"), "{}", x.detail);
+        let x = expect(
+            "ADM-07",
+            &admin("{ enabled: true, idle_minutes: 0 }"),
+            &f,
+            Status::Fail,
+        );
+        assert!(x.remediation.contains("idle_minutes"), "{}", x.remediation);
+    }
+
     #[test]
     fn the_checklist_is_complete_and_translated() {
         let c = cfg("");
         let en = evaluate(&c, &facts(), Lang::En);
         let ko = evaluate(&c, &facts(), Lang::Ko);
         let want = [
-            "TLS-01", "TLS-02", "AUTH-01", "AUTH-02", "AUTH-03", "ADM-01", "ADM-02", "ADM-03",
-            "ADM-04", "ADM-05", "ADM-06", "LOG-01", "LOG-02", "LOG-03", "LOG-04", "LOG-05",
-            "LOG-06", "LOG-07", "DATA-01", "DATA-02", "DATA-03", "DATA-04", "POL-01", "POL-02",
-            "POL-03", "NET-01", "NET-02", "SYS-01", "SYS-02", "SYS-03",
+            "TLS-01", "TLS-02", "AUTH-01", "AUTH-02", "AUTH-03", "AUTH-04", "ADM-01", "ADM-02",
+            "ADM-03", "ADM-04", "ADM-05", "ADM-06", "ADM-07", "LOG-01", "LOG-02", "LOG-03",
+            "LOG-04", "LOG-05", "LOG-06", "LOG-07", "DATA-01", "DATA-02", "DATA-03", "DATA-04",
+            "POL-01", "POL-02", "POL-03", "NET-01", "NET-02", "SYS-01", "SYS-02", "SYS-03",
         ];
         assert_eq!(en.iter().map(|f| f.id).collect::<Vec<_>>(), want);
         let hangul = |s: &str| s.chars().any(|c| ('가'..='힣').contains(&c));
@@ -2975,7 +3196,7 @@ admin:\n  allow_non_loopback: true\n  jwt: {{ issuer: i, audience: [a], jwks_url
         assert_eq!(v["generated_at"], "2026-12-10T01:02:03Z");
         assert_eq!(v["lang"], "ko");
         let checks = v["checks"].as_array().unwrap();
-        assert_eq!(checks.len(), 30);
+        assert_eq!(checks.len(), 32);
         for c in checks {
             let keys: Vec<&str> = c.as_object().unwrap().keys().map(String::as_str).collect();
             assert_eq!(
@@ -2996,7 +3217,7 @@ admin:\n  allow_non_loopback: true\n  jwt: {{ issuer: i, audience: [a], jwks_url
             .iter()
             .map(|k| s[k].as_u64().unwrap())
             .sum();
-        assert_eq!(total, 30);
+        assert_eq!(total, 32);
         // LOG-02 and TLS-01 fail on this configuration.
         assert_eq!(s["fail"], 2);
         assert_eq!(r.exit_code(), 1);
@@ -3044,7 +3265,7 @@ admin:\n  allow_non_loopback: true\n  jwt: {{ issuer: i, audience: [a], jwks_url
         );
         assert!(text.contains("    Fix: Set history: { retention: { request_log_days: 730 } }"));
         assert!(
-            text.trim_end().ends_with("FAIL 2, MANUAL 2, N/A 5"),
+            text.trim_end().ends_with("FAIL 2, MANUAL 2, N/A 6"),
             "{text}"
         );
         assert!(text.find("ISMS-P 2.2.2") < text.find("ISMS-P 2.10.1"));

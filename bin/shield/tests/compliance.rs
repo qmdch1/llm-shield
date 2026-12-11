@@ -148,6 +148,8 @@ fn enterprise_open_items(cfg: &str) -> Vec<(&'static str, &'static str)> {
         // one-time code: the second factor of the host login is checked
         // by hand.
         ("ADM-06", "MANUAL"),
+        // The web console is off: nothing to sign out.
+        ("ADM-07", "N/A"),
         // A client key without an expiry (as in the default profile).
         ("AUTH-02", "WARN"),
         // No SIEM / webhook address to know.
@@ -286,7 +288,7 @@ fn enterprise_profile_end_to_end() {
     );
 
     let (code, statuses) = compliance(&t.cfg(), &[]);
-    assert_eq!(statuses.len(), 30);
+    assert_eq!(statuses.len(), 32);
     assert_eq!(open_items(&statuses), enterprise_open_items(&t.cfg()));
     assert_eq!(code, 0, "no FAIL");
 
