@@ -4,6 +4,12 @@
 //! events followed by `flush`, so the measured time covers the whole
 //! enqueue -> hash chain -> SQLite path; criterion reports events/s.
 //!
+//! `request_log` measures the access-record writer the same way: a burst
+//! of access records handed to the `RequestRecorder` (what the proxy calls
+//! when a response is done), then `flush`; criterion reports records/s.
+//! After the run, the bytes per stored access record (table and indexes,
+//! from SQLite's `dbstat`) are printed.
+//!
 //! ```text
 //! cargo bench -p shield-history --bench writer
 //! ```
@@ -14,7 +20,8 @@ use std::time::{Duration, Instant};
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use shield_config::HistoryConfig;
 use shield_core::{
-    Action, Category, EventKind, EventSink, Finding, Method, SecurityEvent, Severity, Source, Stage,
+    AccessRecord, AccessVerdict, Action, Category, EventKind, EventSink, Finding, Method,
+    RequestRecorder, SecurityEvent, Severity, Source, Stage,
 };
 use shield_history::{start_with, HistoryOptions};
 use uuid::Uuid;
@@ -115,12 +122,108 @@ fn bench(c: &mut Criterion) {
     rt.block_on(handle.shutdown());
 }
 
+fn access(i: usize) -> AccessRecord {
+    let mut source = Source::from_peer(
+        format!("10.1.{}.{}", i / 250 % 250, i % 250)
+            .parse()
+            .unwrap(),
+    );
+    source.key_id = Some(format!("team-{}", i % 7));
+    source.user_id = Some(format!("user{:04}", i % 1000));
+    AccessRecord {
+        request_id: Uuid::now_v7(),
+        ts: shield_core::datetime::UtcDateTime::now(),
+        source,
+        method: "POST".into(),
+        path: "/v1/chat/completions".into(),
+        model: Some("llama-3.3-70b-instruct".into()),
+        status: 200,
+        verdict: AccessVerdict::Allow,
+        stream: i % 2 == 0,
+        prompt_tokens: Some(812 + i as u64 % 100),
+        completion_tokens: Some(233),
+        latency_ms: 1840,
+    }
+}
+
+fn bench_request_log(c: &mut Criterion) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = HistoryConfig {
+        url: format!("sqlite://{}", dir.path().join("bench.db").display()),
+        ..Default::default()
+    };
+    let opts = HistoryOptions {
+        request_log_capacity: 100_000,
+        retention_interval: None,
+        checkpoint_interval: None,
+        chain_key_file: Some(dir.path().join("chain.key")),
+        ..Default::default()
+    };
+    let (sink, handle) = rt.block_on(start_with(&cfg, opts)).unwrap();
+
+    let mut g = c.benchmark_group("request_log");
+    for burst in [1usize, 100, 1000, 10_000] {
+        g.throughput(Throughput::Elements(burst as u64));
+        g.bench_with_input(BenchmarkId::new("records", burst), &burst, |b, &n| {
+            b.iter_custom(|iters| {
+                rt.block_on(async {
+                    let mut total = Duration::ZERO;
+                    for _ in 0..iters {
+                        // Request ids are primary keys: fresh ones each time.
+                        let fresh: Vec<AccessRecord> = (0..n).map(access).collect();
+                        let t = Instant::now();
+                        for r in &fresh {
+                            RequestRecorder::record(&*sink, r);
+                        }
+                        sink.flush().await.unwrap();
+                        total += t.elapsed();
+                    }
+                    total
+                })
+            })
+        });
+    }
+    g.finish();
+    let st = sink.stats().snapshot();
+    assert_eq!(
+        st.request_log_dropped, 0,
+        "access records dropped during the bench"
+    );
+    rt.block_on(async {
+        let pool = sink.store().pool();
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_log")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        // Table plus its indexes (autoindex of the primary key, ts, ...).
+        let per: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT d.name, CAST(SUM(d.pgsize) AS BIGINT) FROM dbstat d \
+             JOIN sqlite_master m ON m.name = d.name \
+             WHERE m.tbl_name = 'request_log' GROUP BY d.name ORDER BY d.name",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        let total: i64 = per.iter().map(|(_, b)| b).sum();
+        eprintln!(
+            "request_log: {rows} rows, {total} bytes in table + indexes = {:.1} bytes/row ({per:?})",
+            total as f64 / rows.max(1) as f64
+        );
+    });
+    rt.block_on(handle.shutdown());
+}
+
 criterion_group! {
     name = benches;
     config = Criterion::default()
         .sample_size(10)
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(4));
-    targets = bench
+    targets = bench, bench_request_log
 }
 criterion_main!(benches);
