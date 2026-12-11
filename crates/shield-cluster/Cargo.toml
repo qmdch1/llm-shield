@@ -7,3 +7,38 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+shield-core.workspace = true
+shield-config.workspace = true
+shield-block.workspace = true
+# Key-file permission rules shared with the history keys.
+shield-history.workspace = true
+tokio.workspace = true
+# The peer listener: plain hyper (two endpoints, explicit body limits),
+# TLS with rustls' ring provider.
+hyper.workspace = true
+hyper-util.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+rustls-native-certs.workspace = true
+# Sending to the peers (rustls, preconfigured with the cluster CA).
+reqwest.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# HMAC-SHA256 message authentication, digests of the block lists.
+hmac.workspace = true
+sha2.workspace = true
+hex.workspace = true
+rand.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+tempfile = "3.10"
+serde_yaml.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

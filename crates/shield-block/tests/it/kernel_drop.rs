@@ -1053,3 +1053,58 @@ mod command_runner {
         assert!(matches!(err, NftError::Spawn(_)), "{err}");
     }
 }
+
+// ------------------------------------------------- cluster replication
+
+/// A block replicated from a peer follows the receiver's kernel-drop
+/// rules with the origin's evidence decision: a manual (indefinite) IP
+/// block is dropped, an automatic level-1 block is not (below
+/// `after_level`), and a replicated release removes the element.
+#[tokio::test]
+async fn replicated_blocks_follow_the_kernel_drop_rules() {
+    use shield_block::{Change, ChangeKind};
+    let r = rig(3);
+    let origin = AutoBlock::with_options(
+        &serde_yaml::from_str::<AutoBlockConfig>(&ip_first()).unwrap(),
+        None,
+        AutoBlockOptions {
+            clock: Arc::new(r.clock.clone()),
+            ..Default::default()
+        },
+    );
+    let seen: Arc<Mutex<Vec<Change>>> = Arc::default();
+    let s = seen.clone();
+    origin.add_change_hook(Arc::new(move |c: &Change| {
+        s.lock().unwrap().push(c.clone())
+    }));
+    let take = || std::mem::take(&mut *seen.lock().unwrap());
+
+    origin.block_manual(ip("192.0.2.80"), None, "alice", None);
+    // Automatic, level 1, direct attack: eligible, but below after_level.
+    origin
+        .record_violation(&attack(src("192.0.2.81", None, None)))
+        .await
+        .expect("blocked");
+    let changes = take();
+    assert!(changes.iter().any(
+        |c| matches!(&c.kind, ChangeKind::Block { block, .. } if block.kernel && block.level == 1)
+    ));
+    for c in &changes {
+        r.b.apply_remote(c, "shield-01");
+    }
+    r.idle().await;
+    assert_eq!(r.rec.calls(), [upsert("shield_block", "192.0.2.80", None)]);
+
+    origin.release(&ip("192.0.2.80"), "alice", None);
+    for c in take() {
+        r.b.apply_remote(&c, "shield-01");
+    }
+    r.idle().await;
+    assert_eq!(
+        r.rec.calls(),
+        [
+            upsert("shield_block", "192.0.2.80", None),
+            remove("shield_block", "192.0.2.80")
+        ]
+    );
+}

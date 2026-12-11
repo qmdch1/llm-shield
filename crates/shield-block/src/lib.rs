@@ -102,6 +102,16 @@
 //! shadow mode. Every change of a qualifying block (apply, manual block,
 //! release, expiry, eviction) recomputes the kernel element of that IP.
 //!
+//! # Cluster replication
+//!
+//! [`AutoBlock::add_change_hook`] reports every strike, auth failure,
+//! block, release and forgive to an observer (the `shield-cluster` crate),
+//! and [`AutoBlock::apply_remote`] / [`AutoBlock::merge_remote_snapshot`]
+//! apply a peer's changes without reporting them again. Block versions,
+//! tombstones and the rules that make this idempotent and convergent are
+//! described in the `replication` module ([`Change`]). With no hook
+//! registered nothing is collected.
+//!
 //! # Reconfiguration
 //!
 //! [`AutoBlock::reconfigure`] (configuration reload) swaps the settings
@@ -139,10 +149,12 @@
 #![forbid(unsafe_code)]
 
 pub mod kernel;
+mod replication;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::net::{IpAddr, Ipv6Addr};
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -156,6 +168,11 @@ use shield_core::{BlockInfo, BlockList, Category, Finding, Principal, Source, St
 use shield_history::{BlockOp, HistoryError, HistorySink, SharedClock, SystemClock};
 
 use kernel::{Element, KernelDrop, Op};
+use replication::Outbox;
+pub use replication::{
+    BlockKey, BlockRecord, Change, ChangeHook, ChangeHookId, ChangeKind, MergeOutcome,
+    RemoteOutcome, ReplicationSnapshot, StrikeRule, Tombstone, DEFAULT_TOMBSTONE_RETENTION,
+};
 
 /// Default cap on each per-principal state map.
 pub const DEFAULT_MAX_TRACKED: usize = 100_000;
@@ -421,6 +438,11 @@ struct ActiveBlock {
     /// whose client address was the TCP peer. Persisted with the block
     /// (`active_blocks.kernel_drop`), so [`AutoBlock::restore`] keeps it.
     kernel: bool,
+    /// When this version of the block was applied (whole milliseconds).
+    /// Orders concurrent changes between instances (cluster replication:
+    /// the most recent version wins, a release removes the versions it is
+    /// not older than) and is the block's entry in the escalation history.
+    since: UtcDateTime,
 }
 
 /// Strike de-duplication key: (principal, rule id, stage).
@@ -438,6 +460,15 @@ struct State {
     /// When a (principal, rule, stage) last counted as a strike.
     recent: HashMap<DedupKey, UtcDateTime>,
     last_sweep: Option<UtcDateTime>,
+    /// Cluster replication only: when each key was last released or
+    /// forgiven (a release of a principal is recorded on its own key and
+    /// covers its scoped keys). A block version that is not newer is not
+    /// adopted from a peer. Empty while no change hook is registered.
+    tombstones: HashMap<Key, UtcDateTime>,
+    /// Ids of the changes received from peers recently (applying one
+    /// twice is a no-op), oldest first in `seen_order`.
+    seen: HashSet<uuid::Uuid>,
+    seen_order: VecDeque<uuid::Uuid>,
 }
 
 impl State {
@@ -449,6 +480,9 @@ impl State {
             auth_failures: HashMap::new(),
             recent: HashMap::new(),
             last_sweep: None,
+            tombstones: HashMap::new(),
+            seen: HashSet::new(),
+            seen_order: VecDeque::new(),
         }
     }
 }
@@ -462,6 +496,9 @@ struct ApplyCtx {
     level_cap: Option<u8>,
     /// See [`ActiveBlock::kernel`].
     kernel: bool,
+    /// The block comes from `auth_failure_threshold`, whose counter was
+    /// reset (peers reset theirs too).
+    auth_reset: bool,
 }
 
 /// Auto-block [`BlockList`] implementation.
@@ -484,6 +521,15 @@ pub struct AutoBlock {
     history: Option<Arc<HistorySink>>,
     kernel: Option<KernelDrop>,
     release_hooks: Mutex<Vec<ReleaseHook>>,
+    /// Cluster replication ([`Self::add_change_hook`]).
+    change_hooks: Mutex<Vec<(u64, ChangeHook)>>,
+    next_change_hook: AtomicU64,
+    /// At least one change hook is registered: changes are collected and
+    /// releases leave tombstones. Off for a single instance.
+    replicating: AtomicBool,
+    /// How long a release is remembered against older block versions from
+    /// peers ([`Self::with_tombstone_retention`]).
+    tombstone_retention: SignedDuration,
     /// Reloadable settings ([`Self::reconfigure`]); loaded once per call.
     policy: ArcSwap<Policy>,
     state: Mutex<State>,
@@ -738,6 +784,11 @@ impl AutoBlock {
             history,
             kernel: None,
             release_hooks: Mutex::new(Vec::new()),
+            change_hooks: Mutex::new(Vec::new()),
+            next_change_hook: AtomicU64::new(1),
+            replicating: AtomicBool::new(false),
+            tombstone_retention: datetime::duration_from_std(DEFAULT_TOMBSTONE_RETENTION)
+                .unwrap_or(SignedDuration::days(30)),
             policy: ArcSwap::from_pointee(Policy::new(
                 cfg,
                 opts.strike_threshold,
@@ -990,11 +1041,14 @@ impl AutoBlock {
         let since = self.policy.load().since(now);
         let hist = store.block_actions_since(since).await?;
 
-        // Latest apply actor per target (manual blocks keep kernel drop).
+        // Latest apply actor per target (manual blocks keep kernel drop)
+        // and its time (the version of the block, see `ActiveBlock::since`).
         let mut actor: HashMap<String, bool> = HashMap::new();
+        let mut applied: HashMap<String, i64> = HashMap::new();
         for r in &hist {
             if r.action == "blocked" || r.action == "extended" {
                 actor.insert(r.target.clone(), r.actor != "auto");
+                applied.insert(r.target.clone(), r.ts_ms);
             }
         }
         let mut expired = Vec::new();
@@ -1009,12 +1063,19 @@ impl AutoBlock {
                 expired.push(key);
                 continue;
             }
+            // Blocks applied before the window: their row's creation time.
+            let since = applied
+                .get(&r.target)
+                .map(|ms| shield_history::clock::from_ms(*ms))
+                .or_else(|| datetime::parse_rfc3339(&r.created_at).ok())
+                .map_or_else(|| replication::whole_ms(now), replication::whole_ms);
             let b = ActiveBlock {
                 level: r.level.clamp(1, u8::MAX as i64) as u8,
                 until,
                 strike_count: r.strike_count.max(0) as u32,
                 suppressed: 0,
                 kernel: r.kernel_drop.unwrap_or(false),
+                since,
             };
             match key {
                 Key::P(_) => hard.push((key, b, r.target, r.kernel_drop.is_none())),
@@ -1209,6 +1270,7 @@ impl AutoBlock {
     /// Counts the violation's (rule, stage) pairs for de-duplication.
     /// `false` when every pair already counted within the window (an
     /// automatic retry of the same rejected request).
+    /// `fresh_out` (cluster replication) receives the pairs that counted.
     fn dedup_fresh(
         &self,
         p: &Policy,
@@ -1216,8 +1278,12 @@ impl AutoBlock {
         key: &Key,
         findings: &[&Finding],
         now: UtcDateTime,
+        mut fresh_out: Option<&mut Vec<StrikeRule>>,
     ) -> bool {
         if p.dedup_window <= SignedDuration::ZERO {
+            if let Some(out) = fresh_out {
+                out.extend(findings.iter().map(|f| StrikeRule::of(f)));
+            }
             return true;
         }
         let since = datetime::saturating_sub(now, p.dedup_window);
@@ -1229,6 +1295,9 @@ impl AutoBlock {
                 _ => {
                     st.recent.insert(k, now);
                     fresh = true;
+                    if let Some(out) = fresh_out.as_deref_mut() {
+                        out.push(StrikeRule::of(f));
+                    }
                 }
             }
         }
@@ -1286,23 +1355,31 @@ impl AutoBlock {
     }
 
     /// Applies a block (the caller decided one is due).
-    fn apply(&self, p: &Policy, st: &mut State, key: Key, ctx: ApplyCtx) -> Option<BlockInfo> {
+    fn apply(
+        &self,
+        p: &Policy,
+        st: &mut State,
+        key: Key,
+        ctx: ApplyCtx,
+        out: &mut Outbox,
+    ) -> Option<BlockInfo> {
         let ApplyCtx {
             strike_count,
             request_id,
             note,
             level_cap,
             kernel,
+            auth_reset,
         } = ctx;
         let now = self.now();
-        let since = p.since(now);
+        let window_start = p.since(now);
         // Already blocked (OPS-1): count the hit on the existing block; do
         // not re-apply, escalate, persist or report a new block.
         if self.suppress_if_blocked(st, &key, strike_count, now) {
             return None;
         }
         let blocks = st.blocks.entry(key.clone()).or_default();
-        prune(blocks, since);
+        prune(blocks, window_start);
         let max = level_cap.map_or(p.max_auto_level, |c| c.clamp(1, p.max_auto_level));
         let level = (blocks.len() + 1).min(max as usize) as u8;
         let until = match p.step_for(level) {
@@ -1332,17 +1409,19 @@ impl AutoBlock {
             tracing::info!(target: "shield::block", principal = %target, scope = ?key.scope(), level, "shadow: would block");
             return None;
         }
-        blocks.push_back(now);
+        let since = Self::next_version(st, &key, now);
+        st.blocks.entry(key.clone()).or_default().push_back(since);
         let block = ActiveBlock {
             level,
             until,
             strike_count,
             suppressed: 0,
             kernel,
+            since,
         };
         let prev = st.active.insert(key.clone(), block.clone());
         self.kernel_touch(st, &key, prev.as_ref(), Some(&block), now);
-        cap_queue_map(&mut st.blocks, self.max_tracked, since);
+        cap_queue_map(&mut st.blocks, self.max_tracked, window_start);
         self.cap_active(st);
         let action = if prev.is_some() {
             "extended"
@@ -1350,6 +1429,7 @@ impl AutoBlock {
             "blocked"
         };
         tracing::warn!(target: "shield::block", principal = %target, scope = ?key.scope(), level, until = ?until.map(Rfc3339), strike_count, "principal blocked");
+        out.block(&key, &block, "auto", note.as_deref(), auth_reset);
         if let Some(h) = &self.history {
             let op = BlockOp::Apply {
                 target: key.persisted(),
@@ -1360,7 +1440,7 @@ impl AutoBlock {
                 request_id,
                 actor: "auto".into(),
                 note,
-                at: now,
+                at: since,
                 kernel_drop: kernel,
             };
             if let Err(e) = h.record_block(op) {
@@ -1540,6 +1620,7 @@ impl AutoBlock {
         let now = self.now();
         let target = self.canonical(target);
         let root = Key::P(target.clone());
+        let mut out = self.outbox();
         let mut st = self.lock();
         // Every key the principal covers (IP: anon + key-from-IP; key:
         // key-from-IP), wherever it has state.
@@ -1566,12 +1647,16 @@ impl AutoBlock {
             reset |= st.auth_failures.remove(ip).is_some();
         }
         let mut level = None;
+        // Cluster replication: the release is newer than every version it
+        // removes, also one stamped by a peer whose clock runs ahead.
+        let mut at = replication::whole_ms(now);
         for k in &keys {
             reset |= st.strikes.remove(k).is_some();
             reset |= st.blocks.remove(k).is_some();
             let Some(removed) = st.active.remove(k) else {
                 continue;
             };
+            at = at.max(removed.since);
             self.kernel_touch(&st, k, Some(&removed), None, now);
             level = Some(level.map_or(removed.level, |l: u8| l.max(removed.level)));
             self.persist_remove(k, "released", actor, note.clone(), now);
@@ -1579,7 +1664,12 @@ impl AutoBlock {
         let before = st.recent.len();
         st.recent.retain(|(k, ..), _| !root.covers(k));
         reset |= st.recent.len() != before;
+        if out.is_on() {
+            self.remember_tombstone(&mut st, root.clone(), at);
+            out.release(&target, at, actor, note.as_deref(), audit_idle);
+        }
         drop(st);
+        self.emit(out);
         if level.is_none() && audit_idle {
             self.persist_remove(&root, "forgiven", actor, note, now);
         }
@@ -1602,10 +1692,12 @@ impl AutoBlock {
         let now = self.now();
         let target = self.canonical(&target);
         let key = Key::P(target.clone());
+        let mut out = self.outbox();
         let mut st = self.lock();
         let prev = st.active.get(&key).map(|b| (b.level, b.suppressed));
         let level = prev.map_or(1, |p| p.0);
         let strike_count = st.strikes.get(&key).map_or(0, |q| q.len() as u32);
+        let since = Self::next_version(&st, &key, now);
         let block = ActiveBlock {
             level,
             until,
@@ -1613,10 +1705,12 @@ impl AutoBlock {
             suppressed: prev.map_or(0, |p| p.1),
             // A human chose this address.
             kernel: true,
+            since,
         };
         let old = st.active.insert(key.clone(), block.clone());
         self.kernel_touch(&st, &key, old.as_ref(), Some(&block), now);
         self.cap_active(&mut st);
+        out.block(&key, &block, actor, note.as_deref(), false);
         tracing::warn!(target: "shield::block", principal = %target, until = ?until.map(Rfc3339), actor, "manual block");
         if let Some(h) = &self.history {
             if let Err(e) = h.record_block(BlockOp::Apply {
@@ -1632,12 +1726,14 @@ impl AutoBlock {
                 request_id: None,
                 actor: actor.to_string(),
                 note,
-                at: now,
+                at: since,
                 kernel_drop: true,
             }) {
                 tracing::error!(error = %e, "failed to queue manual block");
             }
         }
+        drop(st);
+        self.emit(out);
         BlockInfo {
             target,
             level,
@@ -1771,15 +1867,20 @@ impl BlockList for AutoBlock {
                 .any(|f| f.category != Category::AdminEndpointProbe);
         let now = self.now();
         let since = p.since(now);
+        let mut out = self.outbox();
+        let mut fresh = Vec::new();
         let mut st = self.lock();
         self.sweep(&mut st, now, false);
         // An automatic retry of the same rejected request: one strike.
-        if !self.dedup_fresh(&p, &mut st, &key, &countable, now) {
+        let fresh_out = out.is_on().then_some(&mut fresh);
+        if !self.dedup_fresh(&p, &mut st, &key, &countable, now, fresh_out) {
             tracing::debug!(target: "shield::block", principal = %key.principal(), rule = ?rule, "repeated violation within the de-duplication window: no new strike");
             if !instant {
                 return None;
             }
         }
+        // Peers count the strike too (not a retry: only fresh pairs).
+        out.strike(&key, fresh, now);
         let q = st.strikes.entry(key.clone()).or_default();
         prune(q, since);
         q.push_back(now);
@@ -1798,9 +1899,11 @@ impl BlockList for AutoBlock {
             {
                 tracing::warn!(target: "shield::block", principal = %key.principal(), strikes, "shared_ip_policy alert_only: IP-only principal reached ip_strike_threshold; not blocked");
             }
+            drop(st);
+            self.emit(out);
             return None;
         }
-        self.apply(
+        let applied = self.apply(
             &p,
             &mut st,
             key,
@@ -1810,8 +1913,13 @@ impl BlockList for AutoBlock {
                 note: rule,
                 level_cap: via_proxy.then_some(1),
                 kernel,
+                auth_reset: false,
             },
-        )
+            &mut out,
+        );
+        drop(st);
+        self.emit(out);
+        applied
     }
 
     async fn record_auth_failure(&self, source: &Source) -> Option<BlockInfo> {
@@ -1823,20 +1931,24 @@ impl BlockList for AutoBlock {
         let p = self.policy.load_full();
         let now = self.now();
         let since = p.since(now);
+        let mut out = self.outbox();
         let mut st = self.lock();
         self.sweep(&mut st, now, false);
         let q = st.auth_failures.entry(ip).or_default();
         prune(q, since);
         q.push_back(now);
         let n = q.len() as u32;
+        out.auth_failure(ip, now);
         if n < p.auth_failure_threshold {
             cap_queue_map(&mut st.auth_failures, self.max_tracked, since);
+            drop(st);
+            self.emit(out);
             return None;
         }
         st.auth_failures.remove(&ip);
         // Failed auth carries no key/user identity: block unauthenticated
         // requests from the IP; a client with a valid key is unaffected.
-        self.apply(
+        let applied = self.apply(
             &p,
             &mut st,
             Key::Anon(ip),
@@ -1847,8 +1959,13 @@ impl BlockList for AutoBlock {
                 level_cap: None,
                 // Never in the kernel: the address may be a shared NAT.
                 kernel: false,
+                auth_reset: true,
             },
-        )
+            &mut out,
+        );
+        drop(st);
+        self.emit(out);
+        applied
     }
 }
 
