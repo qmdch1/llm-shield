@@ -61,6 +61,8 @@
     custom: 'dur.custom', until: 'dur.until', indefinite: 'dur.indefinite'
   };
   const LIMITS = ['50', '100', '200', '500'];
+  /** Top-level keys of `/admin/status` drawn by name; any other key is drawn generically. */
+  const STATUS_KNOWN = ['ok', 'components', 'history', 'siem', 'cluster', 'inspect_cache', 'access_records', 'notify'];
   const REFRESH_MS = 30000;
   const CLOCK_MS = 15000;
   /** Attributes h() may set; anything else (event handlers, URLs, inline style) throws. */
@@ -200,12 +202,40 @@
         }))));
     }
 
-    function objectPairs(obj) {
+    /** Rows of an object; `labels` names known keys (others show the key itself). */
+    function objectPairs(obj, labels) {
       if (!obj || typeof obj !== 'object') return [];
       return Object.keys(obj).map(function (k) {
         const v = obj[k];
-        return [text(k), v !== null && typeof v === 'object' ? text(v, 400) : text(v)];
+        const label = labels && Object.prototype.hasOwnProperty.call(labels, k) ? labels[k] : text(k, 80);
+        return [label, v !== null && typeof v === 'object' ? text(v, 400) : text(v)];
       });
+    }
+
+    /**
+     * Any JSON value as a table, list or text: sections of `/admin/status`
+     * this page does not know yet (added by a later version or another
+     * component) are still shown, never dropped or trusted as markup.
+     */
+    function genericValue(v) {
+      if (Array.isArray(v)) {
+        if (v.length === 0) return h('p', { class: 'muted' }, t('common.none'));
+        const rows = v.slice(0, 200);
+        if (rows.every(function (x) { return x !== null && typeof x === 'object' && !Array.isArray(x); })) {
+          const cols = [];
+          for (const x of rows) {
+            for (const k of Object.keys(x)) {
+              if (cols.indexOf(k) < 0 && cols.length < 12) cols.push(k);
+            }
+          }
+          return table(cols.map(function (c) { return text(c, 80); }), rows.map(function (x) {
+            return cols.map(function (c) { return text(x[c], 200); });
+          }));
+        }
+        return h('ul', { class: 'list' }, rows.map(function (x) { return h('li', null, text(x, 400)); }));
+      }
+      if (v !== null && typeof v === 'object') return kvTable(objectPairs(v));
+      return h('p', null, text(v, 400));
     }
 
     function select(options, value, label, onChange) {
@@ -438,7 +468,11 @@
             otp.focus();
             return;
           }
+          // Refused (or no answer): the token is dropped, also from the field.
           S.token = null;
+          token.value = '';
+          otpField.hidden = true;
+          S.signin = { key: d.key, params: d.params, needOtp: false };
           setMessage(box, t(d.key, d.params));
           token.focus();
         });
@@ -783,7 +817,8 @@
         }
         if (s.access_records && typeof s.access_records === 'object') {
           el.appendChild(h('h3', null, t('ov.access_records')));
-          el.appendChild(kvTable([[t('ov.suppressed'), text(s.access_records.suppressed_refused_total)]]));
+          el.appendChild(kvTable(objectPairs(s.access_records,
+            { suppressed_refused_total: t('ov.suppressed') })));
         }
         if (s.notify && typeof s.notify === 'object') {
           el.appendChild(h('h3', null, t('ov.notify')));
@@ -794,6 +829,11 @@
               return [text(d.target_id), text(d.reason, 300)];
             }), t('ov.disabled_targets')));
           }
+        }
+        for (const key of Object.keys(s)) {
+          if (STATUS_KNOWN.indexOf(key) >= 0 || s[key] === null || s[key] === undefined) continue;
+          el.appendChild(h('h3', null, text(key, 80)));
+          el.appendChild(genericValue(s[key]));
         }
       }
 
@@ -1334,7 +1374,7 @@
           return;
         }
         const box = errorBox();
-        const target = input('text', b.target, { placeholder: 'ip:10.0.0.7 / key:<id> / user:<id>', required: true },
+        const target = input('text', b.target, { placeholder: 'ip:10.0.0.7', required: true },
           function (v) { b.target = v; });
         const custom = input('text', b.custom, { placeholder: '90m, 12h, 3d', size: '8' }, function (v) { b.custom = v; });
         const customField = field(t('dur.custom'), custom, t('bl.duration_hint'));

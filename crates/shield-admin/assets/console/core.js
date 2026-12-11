@@ -389,7 +389,14 @@
   /**
    * What to tell the user about an error: `{key, params, signOut,
    * needOtp}`. `signOut`: the session is over (sign-in view);
-   * `needOtp`: show the one-time code field.
+   * `needOtp`: show the one-time code field (the token is kept for it).
+   *
+   * The three answers of the second factor (401): `otp_required` (no
+   * code and no second-factor session) and `otp_invalid` (wrong, malformed
+   * or used code; counts toward the lockout) ask for a code;
+   * `otp_unavailable` (the token's secret file is unusable on the server)
+   * cannot be fixed in the console: the token is dropped and the message
+   * says that an administrator must fix the server.
    */
   function describeError(err) {
     if (!err || err.status === undefined || err.status === 0) {
@@ -407,6 +414,8 @@
         } else if (msg === 'otp_invalid') {
           out.key = 'err.otp_invalid';
           out.needOtp = true;
+        } else if (msg === 'otp_unavailable') {
+          out.key = 'err.otp_unavailable';
         } else {
           out.key = 'err.unauthorized';
         }

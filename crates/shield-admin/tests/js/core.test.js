@@ -226,6 +226,9 @@ test('error messages', () => {
     [E(401, null), 'err.unauthorized', true, false],
     [E(401, { error: 'otp_required' }), 'err.otp_required', true, true],
     [E(401, { error: 'otp_invalid' }), 'err.otp_invalid', true, true],
+    // The secret file is unusable on the server: nothing to type in.
+    [E(401, { error: 'otp_unavailable' }), 'err.otp_unavailable', true, false],
+    [E(401, { error: 'something_new' }), 'err.unauthorized', true, false],
     [E(403, { error: 'forbidden', reason: 'insufficient_role', required_role: 'operator', role: 'auditor' }),
       'err.insufficient_role', false, false],
     [E(403, { error: 'forbidden', reason: 'token_ip_not_allowed' }), 'err.token_ip_not_allowed', false, false],

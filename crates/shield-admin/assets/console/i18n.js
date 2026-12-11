@@ -79,7 +79,7 @@
       'form.note_required': '사유를 입력하십시오. 감사 추적에 기록됩니다.',
       'form.note_too_long': '사유는 {max}자 이하로 입력하십시오.',
       'form.status_invalid': 'HTTP 상태는 100~599 사이의 숫자로 입력하십시오.',
-      'form.target_invalid': '대상은 ip:<주소>, key:<ID>, user:<ID> 또는 IP 주소로 입력하십시오.',
+      'form.target_invalid': '대상은 ip:주소, key:API 키 ID, user:사용자 ID 또는 IP 주소로 입력하십시오(예: ip:10.0.0.7).',
       'form.duration_invalid': '기간은 90m, 12h, 3d 와 같이 입력하십시오(최대 10년).',
       'form.until_invalid': '종료 시각은 현재보다 뒤의 시각이어야 합니다.',
 
@@ -248,7 +248,7 @@
       'bl.release_run': '해제 실행',
       'bl.released': '{target} 의 차단을 해제했습니다.',
       'bl.create': '수동 차단',
-      'bl.target_hint': 'ip:<주소>, key:<API 키 ID>, user:<사용자 ID> 또는 IP 주소',
+      'bl.target_hint': 'ip:주소, key:API 키 ID, user:사용자 ID 또는 IP 주소(예: ip:10.0.0.7, key:team-a)',
       'bl.duration': '기간',
       'bl.duration_hint': '예: 90m, 12h, 3d (최대 10년)',
       'bl.reason': '사유',
@@ -260,7 +260,7 @@
       'bl.summary_until': '{time}(현지 시각)까지',
       'bl.summary_indefinite': '해제할 때까지',
       'bl.history': '차단 이력',
-      'bl.history_hint': '비워 두면 전체. 예: ip:10.0.0.7, key:<ID>',
+      'bl.history_hint': '비워 두면 전체. 예: ip:10.0.0.7, key:team-a',
       'bl.history_none': '차단 이력이 없습니다.',
 
       'au.note': '감사 추적은 관리 API 사용 기록(어느 관리자 토큰이 무엇을 했는지)이며 접속기록과 구분합니다. 이 콘솔의 조회도 모두 기록됩니다.',
@@ -307,6 +307,8 @@
       'err.otp_required': '이 토큰은 일회용 코드가 필요합니다. 인증 앱의 코드를 입력하십시오.',
       'err.otp_invalid': '일회용 코드가 틀렸거나 이미 사용되었습니다. 다음 코드를 입력하십시오.',
       'err.otp_format': '일회용 코드는 6자리 숫자입니다.',
+      'err.otp_unavailable': '이 토큰의 2차 인증 비밀 파일(totp_secret_file)을 서버에서 사용할 수 없어 로그인할 수 없습니다. ' +
+        'Shield 관리자가 서버에서 파일을 고친 뒤 설정을 리로드해야 합니다(서버 로그 참고).',
       'err.token_missing': '토큰을 입력하십시오.',
       'err.token_format': '토큰에 공백이나 사용할 수 없는 문자가 있습니다.',
       'err.insufficient_role': '현재 역할({role})로는 이 작업을 할 수 없습니다. {required} 이상의 역할이 필요합니다.',
@@ -386,7 +388,7 @@
       'form.note_required': 'Enter a reason: it is recorded in the audit trail.',
       'form.note_too_long': 'The reason must not be longer than {max} characters.',
       'form.status_invalid': 'The HTTP status must be a number from 100 to 599.',
-      'form.target_invalid': 'Give the target as ip:<address>, key:<id>, user:<id> or an IP address.',
+      'form.target_invalid': 'Give the target as ip:address, key:API key id, user:user id or an IP address (for example ip:10.0.0.7).',
       'form.duration_invalid': 'Give the duration like 90m, 12h or 3d (at most 10 years).',
       'form.until_invalid': 'The end time must be in the future.',
 
@@ -555,7 +557,7 @@
       'bl.release_run': 'Release',
       'bl.released': 'Released {target}.',
       'bl.create': 'Manual block',
-      'bl.target_hint': 'ip:<address>, key:<API key id>, user:<user id> or an IP address',
+      'bl.target_hint': 'ip:address, key:API key id, user:user id or an IP address (for example ip:10.0.0.7, key:team-a)',
       'bl.duration': 'Duration',
       'bl.duration_hint': 'For example 90m, 12h, 3d (at most 10 years)',
       'bl.reason': 'Reason',
@@ -567,7 +569,7 @@
       'bl.summary_until': 'until {time} (local time)',
       'bl.summary_indefinite': 'until released',
       'bl.history': 'Block history',
-      'bl.history_hint': 'Empty: all targets. For example ip:10.0.0.7, key:<id>',
+      'bl.history_hint': 'Empty: all targets. For example ip:10.0.0.7, key:team-a',
       'bl.history_none': 'No block history.',
 
       'au.note': 'The audit trail records the use of the admin API (which admin token did what); it is separate from the access records. Everything this console reads is recorded too.',
@@ -591,7 +593,8 @@
       'au.none': 'No matching records.',
       'au.pending_status': '(recorded before running)',
 
-      'rl.note': 'Re-reads the configuration file and applies the keys that can be reloaded. All or nothing: when the new configuration is refused, the running one keeps serving. Requests in progress finish with the old configuration.',
+      'rl.note': 'Re-reads the configuration file and applies the keys that can be reloaded. ' +
+        'All or nothing: when the new configuration is refused, the running one keeps serving. Requests in progress finish with the old configuration.',
       'rl.start': 'Reload configuration...',
       'rl.confirm_title': 'Reload the configuration',
       'rl.confirm_warn': 'The running Shield re-reads and applies its configuration file. This is recorded in the audit trail.',
@@ -614,6 +617,8 @@
       'err.otp_required': 'This token needs a one-time code: enter the code of your authenticator app.',
       'err.otp_invalid': 'The one-time code is wrong or was already used: enter the next code.',
       'err.otp_format': 'A one-time code is 6 digits.',
+      'err.otp_unavailable': 'This token cannot sign in: its second-factor secret file (totp_secret_file) is unusable on the server. ' +
+        'A Shield administrator must fix the file on the server and reload the configuration (see the server log).',
       'err.token_missing': 'Enter a token.',
       'err.token_format': 'The token contains spaces or characters that cannot be sent.',
       'err.insufficient_role': 'Your role ({role}) may not do this: it needs role {required} or higher.',
