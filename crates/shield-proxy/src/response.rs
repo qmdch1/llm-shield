@@ -1089,6 +1089,28 @@ pub(crate) fn passes_response_dlp(state: &AppState, ctx: &InspectCtx, text: &str
     out == text
 }
 
+/// Inspects a short identifier-like text the client gets whole outside the
+/// chat view (a function call's tool `namespace`): like a tool name
+/// ([`ChoiceState::ident`]), a finding that would mask or block it blocks
+/// the response; alert findings are recorded in `tracker`. In shadow mode
+/// it never blocks.
+pub(crate) fn inspect_identifier(
+    state: &AppState,
+    ctx: &InspectCtx,
+    text: &str,
+    tracker: &mut ResponseTracker,
+) -> Result<(), Blocked> {
+    let factories = &state.registry().response_inspectors;
+    if factories.is_empty() || text.is_empty() {
+        return Ok(());
+    }
+    let mut st = ChoiceState::new(factories, ctx);
+    if st.is_passthrough() {
+        return Ok(());
+    }
+    st.ident(IdentKey::FunctionCallName, text, ctx.shadow, tracker)
+}
+
 /// [`client_safe_message`] + [`passes_response_dlp`].
 pub(crate) fn upstream_message_for_client(
     state: &AppState,

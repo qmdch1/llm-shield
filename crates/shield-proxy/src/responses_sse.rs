@@ -50,6 +50,7 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use crate::quota::StreamMeter;
 use crate::request::Endpoint;
+use crate::response::{inspect_identifier, ResponseTracker};
 use crate::responses_api::{builtin_item_allowed, Fwd};
 use crate::responses_out::{
     call_args, call_item, call_namespace, chat_usage, item_passes, message_item, message_texts,
@@ -848,6 +849,9 @@ impl Back {
     }
 
     fn choice(&mut self, c: &Value) {
+        if self.final_sent {
+            return;
+        }
         let idx = c.get("index").and_then(Value::as_u64).unwrap_or(0);
         let empty = Map::new();
         let delta = c.get("delta").and_then(Value::as_object).unwrap_or(&empty);
@@ -1024,6 +1028,9 @@ impl Back {
     }
 
     fn call_delta(&mut self, choice: u64, tc: &Value) {
+        if self.final_sent {
+            return;
+        }
         let k = tc.get("index").and_then(Value::as_u64).unwrap_or(0);
         let name = tc.pointer("/function/name").and_then(Value::as_str);
         let pos = match self.calls.get(&k) {
@@ -1034,6 +1041,13 @@ impl Back {
                 p
             }
             None => {
+                let namespace = lock(&self.shared).call_ns.get(&k).cloned();
+                if namespace
+                    .as_deref()
+                    .is_some_and(|ns| self.blocks_namespace(ns))
+                {
+                    return;
+                }
                 // A new call: the earlier ones are complete.
                 let open: Vec<usize> = self.calls.values().copied().collect();
                 for p in open {
@@ -1047,7 +1061,7 @@ impl Back {
                     .unwrap_or_default()
                     .to_string();
                 item.name = name.unwrap_or_default().to_string();
-                item.namespace = lock(&self.shared).call_ns.get(&k).cloned();
+                item.namespace = namespace;
                 self.items.push(item);
                 self.calls.insert(k, pos);
                 self.added(pos);
@@ -1072,6 +1086,31 @@ impl Back {
             f.insert("delta".into(), Value::from(a));
             self.emit("response.function_call_arguments.delta", f);
         }
+    }
+
+    /// Inspects the namespace of a new function call like a tool name
+    /// ([`inspect_identifier`]: it reaches the client whole, outside the
+    /// chat view). A blocked one ends the response like a block of the
+    /// inspector (`content_filter`) before the call is shown, and nothing
+    /// more is read from the upstream.
+    fn blocks_namespace(&mut self, ns: &str) -> bool {
+        let mut tracker = ResponseTracker::default();
+        let blocked = inspect_identifier(&self.state, &self.ctx, ns, &mut tracker).is_err();
+        if blocked {
+            tracker.blocked = true;
+        }
+        if let Some(ev) = tracker.take_event(&self.ctx, false) {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let state = self.state.clone();
+                handle.spawn(async move { state.registry().publish(&ev).await });
+            }
+        }
+        if blocked {
+            self.filter = true;
+            self.finalize();
+            self.eof = true;
+        }
+        blocked
     }
 
     /// Emits the `done` events of an item.

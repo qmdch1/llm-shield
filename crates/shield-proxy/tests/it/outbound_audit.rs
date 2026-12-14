@@ -6,10 +6,93 @@ use crate::common;
 use crate::responses_common;
 
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
-use common::CLIENT_KEY;
-use responses_common::{start, OTHER_KEY};
+use common::{NeedleFactory, CLIENT_KEY};
+use responses_common::{last, start, OTHER_KEY};
 use serde_json::{json, Value};
+use shield_core::{EventKind, Registry};
+
+const CANARY: &str = "CANARY-7f3a9";
+
+fn needle(needle: &'static str) -> impl FnOnce(Registry) -> Registry {
+    move |r: Registry| {
+        r.with_response_inspector(Arc::new(NeedleFactory {
+            needle,
+            redact: None,
+        }))
+    }
+}
+
+// ---------------------------------------------------------------- namespaces
+
+fn namespace_request() -> Value {
+    json!({"model":"m","input":"hi","tools":[
+        {"type":"namespace","name":"agents","description":"d","tools":[
+            {"type":"function","name":"lookup","parameters":{"type":"object","properties":{}}}]}]})
+}
+
+fn namespaced_call(namespace: &str) -> Value {
+    json!([{"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup",
+            "namespace": namespace, "arguments":"{}","status":"completed"}])
+}
+
+/// The `namespace` of a function call is model output the client gets
+/// whole: it is inspected like the tool name, on both paths.
+#[tokio::test]
+async fn responses_call_namespace_is_inspected() {
+    let h = start("", |y| y, needle(CANARY)).await;
+    h.up.set_output(namespaced_call(CANARY));
+
+    let (status, v) = h.create(namespace_request()).await;
+    assert_eq!(status, 200, "{v}");
+    assert!(!v.to_string().contains(CANARY), "non-stream: {v}");
+    assert_eq!(v["status"], "incomplete", "{v}");
+    assert_eq!(v["incomplete_details"]["reason"], "content_filter", "{v}");
+    assert!(v["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|i| i["type"] != "function_call"));
+    let evs = h
+        .events_where(|e| e.kind == EventKind::ResponseBlocked)
+        .await;
+    assert!(!evs.is_empty(), "a blocked response event");
+
+    let (status, events, raw) = h.stream(CLIENT_KEY, namespace_request()).await;
+    assert_eq!(status, 200);
+    assert!(!raw.contains(CANARY), "stream: {raw}");
+    let end = last(&events);
+    assert_eq!(end["type"], "response.incomplete", "{raw}");
+    assert_eq!(
+        end["response"]["incomplete_details"]["reason"], "content_filter",
+        "{raw}"
+    );
+}
+
+/// A namespace that passes the inspectors reaches the client unchanged.
+#[tokio::test]
+async fn responses_clean_call_namespace_passes() {
+    let h = start("", |y| y, needle(CANARY)).await;
+    h.up.set_output(namespaced_call("agents"));
+
+    let (status, v) = h.create(namespace_request()).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["status"], "completed", "{v}");
+    assert_eq!(v["output"][0]["type"], "function_call", "{v}");
+    assert_eq!(v["output"][0]["namespace"], "agents", "{v}");
+    assert_eq!(v["output"][0]["name"], "lookup", "{v}");
+
+    let (status, events, raw) = h.stream(CLIENT_KEY, namespace_request()).await;
+    assert_eq!(status, 200);
+    assert_eq!(last(&events)["type"], "response.completed", "{raw}");
+    let done: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == "response.output_item.done")
+        .collect();
+    assert_eq!(done.len(), 1, "{raw}");
+    assert_eq!(done[0]["item"]["namespace"], "agents", "{raw}");
+}
 
 // ---------------------------------------------------------------- bindings
 

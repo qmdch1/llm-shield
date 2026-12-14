@@ -37,13 +37,13 @@ use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
 use shield_config::ResponsesApiConfig;
-use shield_core::{Category, Finding, InspectCtx, RequestTools};
+use shield_core::{Category, Finding, InspectCtx, RequestTools, Stage};
 
 use crate::error::ApiError;
 use crate::request::Endpoint;
 use crate::response::{
-    inspect_json_response, passes_response_dlp, upstream_message_for_client, Blocked, ChoiceState,
-    FieldKey, ResponseTracker,
+    inspect_identifier, inspect_json_response, passes_response_dlp, upstream_message_for_client,
+    Blocked, ChoiceState, FieldKey, ResponseTracker,
 };
 use crate::responses_api::{builtin_item_allowed, Fwd};
 use crate::responses_store::{valid_id, Binding};
@@ -508,6 +508,41 @@ impl View {
         }
     }
 
+    /// Function-call namespaces are model output the client gets whole,
+    /// outside the chat view: inspected like tool names
+    /// ([`inspect_identifier`]). A blocked one blocks the response: the
+    /// calls choice gets the blocked notice, so [`Self::rebuild`] replaces
+    /// the whole output.
+    async fn gate_namespaces(&mut self, state: &AppState, ctx: &InspectCtx, notice: &str) {
+        if self.call_ns.iter().all(Option::is_none) {
+            return;
+        }
+        let ctx = ctx.with_stage(Stage::ResponseFinal);
+        let mut tracker = ResponseTracker::default();
+        let blocked = self
+            .call_ns
+            .iter()
+            .flatten()
+            .any(|ns| inspect_identifier(state, &ctx, ns, &mut tracker).is_err());
+        if blocked {
+            tracker.blocked = true;
+            let ci = self.calls_choice;
+            if let Some(choices) = self.chat.get_mut("choices").and_then(Value::as_array_mut) {
+                for c in choices
+                    .iter_mut()
+                    .filter(|c| c.get("index").and_then(Value::as_u64) == ci)
+                {
+                    *c = json!({"index": ci,
+                        "message": {"role": "assistant", "content": notice},
+                        "finish_reason": "content_filter"});
+                }
+            }
+        }
+        if let Some(ev) = tracker.take_event(&ctx, false) {
+            state.registry().publish(&ev).await;
+        }
+    }
+
     /// The response object from the inspected chat view. `notice` is the
     /// blocked-response text the chat view was given
     /// (`messages.response_blocked()` of the same configuration).
@@ -804,6 +839,8 @@ pub(crate) async fn finish_created(
         record("");
         return Err(malformed());
     }
+    let notice = state.config().messages.response_blocked();
+    view.gate_namespaces(state, ctx, &notice).await;
     view.gate_others(state, ctx).await;
     let shell = Shell {
         id: fwd.shield_id.clone(),
@@ -812,7 +849,7 @@ pub(crate) async fn finish_created(
         echo: fwd.echo.clone(),
     };
     let error = view.error(state, ctx);
-    let out = view.rebuild(&shell, error, &state.config().messages.response_blocked());
+    let out = view.rebuild(&shell, error, &notice);
     record(&output_text(
         out.get("output")
             .and_then(Value::as_array)
@@ -949,6 +986,8 @@ pub(crate) async fn finish_retrieved(
     inspect_json_response(state, Endpoint::ChatCompletions, &ctx, &mut view.chat)
         .await
         .map_err(|_| malformed())?;
+    let notice = state.config().messages.response_blocked();
+    view.gate_namespaces(state, &ctx, &notice).await;
     view.gate_others(state, &ctx).await;
     let shell = Shell {
         id: id.to_string(),
@@ -957,7 +996,7 @@ pub(crate) async fn finish_retrieved(
         echo,
     };
     let error = view.error(state, &ctx);
-    Ok(view.rebuild(&shell, error, &state.config().messages.response_blocked()))
+    Ok(view.rebuild(&shell, error, &notice))
 }
 
 /// Whole-text response inspection of one field of a listed item.
