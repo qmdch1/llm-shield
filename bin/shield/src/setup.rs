@@ -6,7 +6,6 @@
 //! commands edit the YAML config in place (validated before the file is
 //! replaced) so the common settings never require opening the file.
 
-use std::fs;
 use std::io::IsTerminal as _;
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -206,12 +205,13 @@ fn parse_net(s: &str) -> anyhow::Result<IpNet> {
 
 impl ConfigDoc {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
-        let text = fs::read_to_string(path).with_context(|| {
-            format!(
-                "cannot read {} (create one with `shield start`)",
-                path.display()
-            )
-        })?;
+        let text = crate::fsafe::read_to_string_limited(path, crate::fsafe::MAX_CONFIG_BYTES)
+            .with_context(|| {
+                format!(
+                    "cannot read {} (create one with `shield start`)",
+                    path.display()
+                )
+            })?;
         let header: String = text
             .lines()
             .take_while(|l| l.trim_start().starts_with('#'))
@@ -535,7 +535,9 @@ pub fn set(args: SetArgs) -> anyhow::Result<()> {
             init::check_url("alert", &url, false)?;
             // The config's notify.allowed_nets applies like at startup (a
             // config that does not load yet: the environment only).
-            let notify = Config::load(&path).map(|c| c.notify).unwrap_or_default();
+            let notify = crate::fsafe::load_config(&path)
+                .map(|c| c.notify)
+                .unwrap_or_default();
             vet_alert_url(&url, &notify)?;
             let mut entry = Mapping::new();
             entry.insert(key("url"), lit(&url));
@@ -642,7 +644,7 @@ fn load(path: &Path) -> anyhow::Result<Config> {
             path.display()
         );
     }
-    Config::load(path).with_context(|| format!("loading {}", path.display()))
+    crate::fsafe::load_config(path).with_context(|| format!("loading {}", path.display()))
 }
 
 fn connect_addr(a: SocketAddr) -> SocketAddr {
@@ -818,7 +820,7 @@ pub fn start(args: StartArgs) -> anyhow::Result<Option<(PathBuf, Config)>> {
         .map(init::normalize_upstream)
         .transpose()?;
     if path.exists() {
-        let current = Config::load(&path).ok();
+        let current = crate::fsafe::load_config(&path).ok();
         let mut doc = ConfigDoc::open(&path)?;
         let mut changes = Vec::new();
         if let Some(u) = &upstream {
@@ -994,7 +996,7 @@ fn create_config(path: &Path, opts: &NewConfig) -> anyhow::Result<()> {
     }
     init::write_private(&admin_file, &format!("{admin_token}\n"))?;
     init::write_private(&config_path, &yaml)?;
-    Config::load(&config_path).context("written configuration failed to load")?;
+    crate::fsafe::load_config(&config_path).context("written configuration failed to load")?;
 
     let host = if listen.ip().is_unspecified() {
         init::primary_ip().map_or_else(|| "<this-host>".to_string(), |ip| ip.to_string())

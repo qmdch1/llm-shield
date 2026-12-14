@@ -10,6 +10,7 @@ mod admin_sso;
 mod compliance;
 mod doctor;
 mod fdlimit;
+mod fsafe;
 mod hardening;
 mod health;
 mod init;
@@ -770,8 +771,8 @@ fn main() -> anyhow::Result<()> {
     }
 
     let _log = init_tracing(cli.log_format);
-    let config =
-        Config::load(&config_path).with_context(|| format!("loading {}", config_path.display()))?;
+    let config = fsafe::load_config(&config_path)
+        .with_context(|| format!("loading {}", config_path.display()))?;
     if cli.check {
         return check(&config_path, &config);
     }

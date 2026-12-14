@@ -92,10 +92,29 @@ fn new_secret(a: &TotpNewArgs, out: &mut dyn Write) -> anyhow::Result<()> {
         bail!("--issuer must be a printable name");
     }
     let secret = totp::generate_secret().map_err(|e| anyhow!(e))?;
-    totp::write_secret_file(&a.out, &secret).map_err(|e| anyhow!(e))?;
     let b32 = totp::base32_encode(&secret);
+    write_secret_file(&a.out, &b32)?;
     out.write_all(new_text(id, issuer, &a.out, &b32).as_bytes())?;
     Ok(())
+}
+
+/// Writes a new secret file (base32 and a newline, the format
+/// `totp::load_secret_file` reads), mode 0600, never replacing anything:
+/// see [`crate::fsafe::create_new_private`] (a symbolic link on the way in
+/// a directory another account controls is not followed, and a full disk
+/// leaves no partial file under the name).
+fn write_secret_file(path: &Path, b32: &str) -> anyhow::Result<()> {
+    crate::fsafe::create_new_private(path, format!("{b32}\n").as_bytes()).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            anyhow!(
+                "{} already exists; it is not overwritten (remove it first, or choose another \
+                 file)",
+                path.display()
+            )
+        } else {
+            anyhow!("cannot create {}: {e}", path.display())
+        }
+    })
 }
 
 /// What `shield totp new` prints.

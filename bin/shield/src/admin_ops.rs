@@ -1825,7 +1825,8 @@ impl Admin {
 /// admin settings rarely use variables, so missing ones are replaced by a
 /// placeholder for this read.
 fn load_config(path: &Path) -> anyhow::Result<Config> {
-    let text = std::fs::read_to_string(path).map_err(|e| config_read_error(path, e))?;
+    let text = crate::fsafe::read_to_string_limited(path, crate::fsafe::MAX_CONFIG_BYTES)
+        .map_err(|e| config_read_error(path, e))?;
     parse_config(path, &text)
 }
 
@@ -1884,16 +1885,38 @@ fn cwd_config_refusal(path: &Path, why: &str) -> anyhow::Error {
 /// regular file is an error. Not checked on other systems (`None`).
 pub(crate) fn read_cwd_config(path: &Path) -> std::io::Result<(String, Option<String>)> {
     use std::io::Read;
-    let mut f = std::fs::File::open(path)?;
-    if !f.metadata()?.is_file() {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    // A FIFO in place of the file must not block the command.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let f = opts.open(path)?;
+    let md = f.metadata()?;
+    if !md.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "not a regular file",
         ));
     }
+    let max = crate::fsafe::MAX_CONFIG_BYTES;
+    if md.len() > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("larger than {max} bytes"),
+        ));
+    }
     let why = untrusted_cwd_config(path, &f)?;
     let mut text = String::new();
-    f.read_to_string(&mut text)?;
+    f.take(max + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("larger than {max} bytes"),
+        ));
+    }
     Ok((text, why))
 }
 
@@ -2084,7 +2107,7 @@ fn read_token(config_path: &Path) -> anyhow::Result<(Token, String)> {
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
         .join("secrets")
         .join("admin-token");
-    let text = match std::fs::read_to_string(&file) {
+    let text = match crate::fsafe::read_to_string_limited(&file, crate::fsafe::MAX_SECRET_BYTES) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
             "no admin token: {} does not exist and {TOKEN_ENV} is not set. `shield init` and \

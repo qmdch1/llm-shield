@@ -258,7 +258,7 @@ pub fn history_dir(url: &str) -> Option<PathBuf> {
 
 /// Loads the config; reports errors and warnings.
 pub fn check_config(path: &Path) -> (Option<Config>, Vec<Check>) {
-    check_loaded(path, Config::load(path))
+    check_loaded(path, crate::fsafe::load_config(path))
 }
 
 fn check_loaded(

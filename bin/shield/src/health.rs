@@ -65,7 +65,7 @@ pub fn probe_url(url: Option<&str>, cfg: Option<&Config>) -> String {
 /// Returns the process exit code.
 pub fn run(args: HealthArgs, config: Option<&Path>) -> i32 {
     let cfg = if args.url.is_none() {
-        Config::load(crate::setup::resolve_config_path(config)).ok()
+        crate::fsafe::load_config(&crate::setup::resolve_config_path(config)).ok()
     } else {
         None
     };
