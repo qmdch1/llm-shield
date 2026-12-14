@@ -189,3 +189,149 @@ fn zero_detector_timeout_is_refused() {
     // A fixed timeout without the per-MiB part stays valid.
     load("inbound: { detector_timeout_ms: 1, detector_timeout_per_mib_ms: 0 }\n").unwrap();
 }
+
+fn warned(c: &Config, needle: &str) -> bool {
+    c.warnings().iter().any(|w| w.contains(needle))
+}
+
+/// Protections that are configured but never run: a section filled in
+/// without its `enabled: true`, a detector section nothing implements,
+/// per-user limits without any source of user identity. Each loads (the
+/// configuration may be staged on purpose) and says so in a warning.
+#[test]
+fn configured_protections_that_never_run_warn() {
+    for (yaml, needle) in [
+        (
+            "inbound: { dlp: { pii: { rrn: block, phone: redact } } }\n",
+            "inbound.dlp",
+        ),
+        (
+            "inbound: { dlp: { enabled: false, keywords: [ { id: c, terms: [Confidential], action: block } ] } }\n",
+            "inbound.dlp",
+        ),
+        (
+            "guard: { kind: llama_guard, endpoint: 'http://127.0.0.1:8000', failure_policy: closed }\n",
+            "guard",
+        ),
+        (
+            "integrity_probe: { models: [llama-3.3-70b], on_failure: block }\n",
+            "integrity_probe",
+        ),
+        (
+            "inbound: { detectors: { classifier: { enabled: true, model: m.onnx, threshold: 0.8 } } }\n",
+            "inbound.detectors.classifier",
+        ),
+        (
+            "inbound: { quota: { per_user_daily_tokens: 1000 } }\n",
+            "per_user",
+        ),
+        (
+            "inbound: { rate_limit: { per_user_rpm: 10 } }\n",
+            "per_user",
+        ),
+    ] {
+        let c = load(yaml).unwrap();
+        assert!(warned(&c, needle), "{yaml}: {:?}", c.warnings());
+    }
+    // Not warned: the defaults, an explicitly enabled section, the
+    // example's disabled classifier, per-user limits with a user source.
+    for yaml in [
+        "",
+        "inbound: { dlp: { enabled: false } }\n",
+        "inbound: { dlp: { enabled: true, pii: { rrn: block } } }\n",
+        "guard: { enabled: false }\n",
+        "guard: { enabled: true, endpoint: 'http://127.0.0.1:8000' }\n",
+        "integrity_probe: { enabled: false, interval: 30m }\n",
+        "inbound: { detectors: { classifier: { enabled: false, weight: 1.2, model: m.onnx } } }\n",
+    ] {
+        let c = load(yaml).unwrap();
+        for needle in [
+            "inbound.dlp",
+            "guard.",
+            "integrity_probe",
+            "classifier",
+            "per_user",
+        ] {
+            assert!(!warned(&c, needle), "{yaml}: {:?}", c.warnings());
+        }
+    }
+    let users = Config::from_yaml_str_with(
+        "upstream: { url: 'http://127.0.0.1:1' }\nauth: { keys: [ { id: a, key: secret-a } ], signed_user_secret: s3cret }\ninbound: { quota: { per_user_daily_tokens: 1000 } }\n",
+        |_| None,
+    )
+    .unwrap();
+    assert!(!warned(&users, "per_user"), "{:?}", users.warnings());
+}
+
+/// Phrases of the warnings and disabled-component reasons added by these
+/// checks: none may appear for the shipped example or snippets.
+const NEW_FINDINGS: &[&str] = &[
+    "inbound.dlp is configured",
+    "guard is configured",
+    "integrity_probe is configured",
+    "inbound.detectors.classifier",
+    "per_user",
+];
+
+fn example_env(k: &str) -> Option<String> {
+    Some(format!("value-of-{k}-0123456789"))
+}
+
+/// `snippet` merged section by section over a minimal configuration (as
+/// the snippets' headers tell operators to do).
+fn with_snippet(snippet: &str) -> Config {
+    let mut base: serde_yaml::Mapping = serde_yaml::from_str(
+        "upstream: { url: 'http://127.0.0.1:1' }\nauth: { keys: [ { id: team-a, sha256: '0000000000000000000000000000000000000000000000000000000000000000' } ] }\n",
+    )
+    .unwrap();
+    let snippet: serde_yaml::Mapping = serde_yaml::from_str(snippet).unwrap();
+    for (k, v) in snippet {
+        match (base.get_mut(&k), v) {
+            (Some(serde_yaml::Value::Mapping(b)), serde_yaml::Value::Mapping(s)) => b.extend(s),
+            (_, v) => {
+                base.insert(k, v);
+            }
+        }
+    }
+    let yaml = serde_yaml::to_string(&base).unwrap();
+    Config::from_yaml_str_with(&yaml, example_env).expect("snippet loads")
+}
+
+#[test]
+fn shipped_configurations_raise_none_of_the_new_findings() {
+    let mut configs = vec![(
+        "example",
+        Config::from_yaml_str_with(
+            include_str!("../../../../config/shield.example.yaml"),
+            example_env,
+        )
+        .expect("example loads"),
+    )];
+    for (name, text) in [
+        (
+            "egress",
+            include_str!("../../../../config/snippets/egress.yaml"),
+        ),
+        (
+            "guard",
+            include_str!("../../../../config/snippets/guard.yaml"),
+        ),
+        (
+            "proxy",
+            include_str!("../../../../config/snippets/proxy.yaml"),
+        ),
+        (
+            "response",
+            include_str!("../../../../config/snippets/response.yaml"),
+        ),
+    ] {
+        configs.push((name, with_snippet(text)));
+    }
+    for (name, c) in &configs {
+        let mut found: Vec<String> = c.warnings();
+        found.extend(c.disabled_components().into_iter().map(|(_, why)| why));
+        for f in &found {
+            assert!(!NEW_FINDINGS.iter().any(|n| f.contains(n)), "{name}: {f}");
+        }
+    }
+}

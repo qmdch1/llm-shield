@@ -655,6 +655,65 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
             ));
         }
     }
+    // Protections filled in but switched off by their own `enabled` flag
+    // (`inbound.dlp` and `guard` are off by default, so a section without
+    // `enabled: true` looks configured and does nothing).
+    let mut dlp = ib.dlp.clone();
+    dlp.enabled = false;
+    if !ib.dlp.enabled && !is_default(&dlp, &crate::PromptDlpConfig::default()) {
+        w.push(
+            "inbound.dlp is configured but inbound.dlp.enabled is false: request-side DLP does \
+             not run; set enabled: true"
+                .into(),
+        );
+    }
+    let mut guard = cfg.guard.clone();
+    guard.enabled = false;
+    if !cfg.guard.enabled && !is_default(&guard, &crate::GuardConfig::default()) {
+        w.push(
+            "guard is configured but guard.enabled is false: the guard model is not used; set \
+             enabled: true"
+                .into(),
+        );
+    }
+    let mut probe = cfg.integrity_probe.clone();
+    probe.enabled = false;
+    if !cfg.integrity_probe.enabled && !is_default(&probe, &IntegrityProbeConfig::default()) {
+        w.push(
+            "integrity_probe is configured but integrity_probe.enabled is false: no probe runs; \
+             set enabled: true"
+                .into(),
+        );
+    }
+    // Nothing reads `inbound.detectors.classifier` (the example lists it
+    // disabled); turning it on must not look like a running classifier.
+    if ib.detectors.get("classifier").is_some_and(|d| d.enabled) {
+        w.push(
+            "inbound.detectors.classifier is not implemented: no classifier runs, whatever its \
+             settings; for a classifier model use the guard section (kind: tei_classifier)"
+                .into(),
+        );
+    }
+    // Per-user limits need an end-user identity: a JWT, a client
+    // certificate used as the user, or a signed user header.
+    let user_source = cfg.auth.signed_user_secret.is_some()
+        || cfg.auth.jwt.is_some()
+        || cfg
+            .tls
+            .as_ref()
+            .is_some_and(|t| t.enabled && t.client_ca.is_some() && t.client_identity_as_user);
+    if !user_source
+        && (ib.quota.per_user_daily_tokens.is_some()
+            || ib.quota.per_user_monthly_tokens.is_some()
+            || ib.rate_limit.per_user_rpm.is_some())
+    {
+        w.push(
+            "inbound.quota.per_user_* / inbound.rate_limit.per_user_rpm never apply: no request \
+             carries an end-user identity (set auth.signed_user_secret, auth.jwt or \
+             tls.client_identity_as_user)"
+                .into(),
+        );
+    }
     if cfg.listen.egress.is_none() && !is_default(&cfg.egress, &EgressConfig::default()) {
         w.push(
             "egress.* is configured but listen.egress is not set; the egress guard is not \
