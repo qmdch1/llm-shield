@@ -69,7 +69,8 @@
 //!    codes out for a minute (doubling for repeats, at most 15 minutes,
 //!    until a code is accepted): a request with a code of that token is
 //!    then answered 429 `{"error":"too many failed authentication
-//!    attempts"}` with `Retry-After` and the code is not checked, so
+//!    attempts","reason":"otp_locked"}` with `Retry-After` and the code is
+//!    not checked, so
 //!    guesses spread over many addresses gain nothing. Open sessions, other
 //!    tokens and requests without a code are not affected. A token whose
 //!    secret file cannot be used: 401
@@ -2510,7 +2511,10 @@ impl Denied {
             Denied::OtpInvalid(_) => json!({"error": OTP_INVALID}),
             // The answer of every lockout (the console and the `shield`
             // commands show it as one).
-            Denied::OtpLocked(_) => json!({"error": "too many failed authentication attempts"}),
+            Denied::OtpLocked(_) => json!({
+                "error": "too many failed authentication attempts",
+                "reason": OTP_LOCKED,
+            }),
             Denied::OtpUnavailable => json!({"error": OTP_UNAVAILABLE}),
             Denied::Role { required } => json!({
                 "error": "forbidden",

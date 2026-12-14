@@ -241,6 +241,10 @@ test('error messages', () => {
     [E(400, { error: 'duration_secs must be > 0' }), 'err.bad_request', false, false],
     [E(422, { outcome: 'rejected', error: 'bad yaml' }), 'err.rejected', false, false],
     [E(429, { error: 'too many failed authentication attempts' }, '42'), 'err.locked', false, false],
+    // Too many wrong codes for the token: the token stays, a code is asked
+    // for again.
+    [E(429, { error: 'too many failed authentication attempts', reason: 'otp_locked' }, '42'),
+      'err.otp_locked', false, true],
     [E(429, { error: 'a verification is already running' }, '60'), 'err.busy', false, false],
     [E(503, { error: 'auto-block is not running' }), 'err.unavailable', false, false],
     [E(500, { error: 'internal error' }), 'err.http', false, false]

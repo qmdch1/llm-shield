@@ -337,6 +337,7 @@
       'err.bad_request': '요청이 거부되었습니다: {message}',
       'err.rejected': '거부되었습니다: {message}',
       'err.locked': '인증 실패가 반복되어 이 주소의 접속이 잠겼습니다. {seconds}초 후에 다시 시도하십시오.',
+      'err.otp_locked': '이 토큰으로 틀린 일회용 코드가 너무 많이 입력되어(접속 주소와 무관) 당분간 코드를 받지 않습니다. {seconds}초 후에 다음 코드를 입력하십시오.',
       'err.busy': '요청이 너무 잦습니다({message}). {seconds}초 후에 다시 시도하십시오.',
       'err.unavailable': '지금은 이 작업을 할 수 없습니다: {message}',
       'err.http': '관리 API 가 HTTP {status} 로 응답했습니다. {message}'
@@ -664,6 +665,7 @@
       'err.bad_request': 'The request was refused: {message}',
       'err.rejected': 'Refused: {message}',
       'err.locked': 'Too many failed sign-ins: this address is locked out. Try again in {seconds} seconds.',
+      'err.otp_locked': 'Too many wrong one-time codes for this token (from any address): its codes are refused for now. Enter the next code in {seconds} seconds.',
       'err.busy': 'Too many requests ({message}). Try again in {seconds} seconds.',
       'err.unavailable': 'This cannot be done now: {message}',
       'err.http': 'The admin API answered HTTP {status}. {message}'

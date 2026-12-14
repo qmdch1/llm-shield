@@ -813,7 +813,10 @@ async fn wrong_codes_are_limited_per_token_across_addresses() {
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
     assert_eq!(
         r.body,
-        serde_json::json!({"error": "too many failed authentication attempts"})
+        serde_json::json!({
+            "error": "too many failed authentication attempts",
+            "reason": "otp_locked",
+        })
     );
     let last = sink.0.lock().unwrap().last().cloned().unwrap();
     assert_eq!(last.outcome, AdminAuditOutcome::Denied);
