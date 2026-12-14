@@ -1742,11 +1742,7 @@ impl Admin {
                 ),
             },
             404 => anyhow!("{}", if msg.is_empty() { "not found" } else { msg }),
-            429 => anyhow!(
-                "the admin API locked this address out after too many failed authentications; \
-                 retry in {}s",
-                retry_after.unwrap_or("60")
-            ),
+            429 => anyhow!("{}", lockout_hint(v, retry_after, &self.token_source)),
             503 => anyhow!("the admin API cannot do this now (503): {msg}"),
             s => anyhow!(
                 "the admin API answered HTTP {s}{}{msg}",
@@ -2062,6 +2058,31 @@ fn otp_code(flag: Option<&str>, env: Option<&str>) -> anyhow::Result<Option<Stri
 
 /// The explanation of a 401 about the second factor (`otp_required`,
 /// `otp_invalid`, `otp_unavailable`). Never shows the token or the code.
+/// A 429 of the admin API, explained: the one-time codes of this token are
+/// locked (`"reason": "otp_locked"`, wrong codes from any address), or this
+/// address is locked out (failed authentications from it), and how long
+/// to wait (`Retry-After`, in seconds).
+fn lockout_hint(v: &Value, retry_after: Option<&str>, token_source: &str) -> String {
+    let wait = retry_after
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .map_or_else(|| "a minute".to_string(), |s| format!("{s} s"));
+    match v["reason"].as_str() {
+        Some("otp_locked") => format!(
+            "the admin API refuses one-time codes for the admin token from {token_source} for \
+             now (429 otp_locked): too many wrong or reused codes were entered for this token, \
+             from any address. Wait {wait} (Retry-After), then run the command again with the \
+             next code; the lock doubles if it happens again (at most 15 minutes). Other tokens \
+             and open sessions are not affected. If nobody here entered those codes, someone else \
+             has this token: replace it"
+        ),
+        _ => format!(
+            "the admin API locked this address out after too many failed authentications (429): \
+             wait {wait} (Retry-After), then try again with a valid token"
+        ),
+    }
+}
+
 fn otp_hint(
     error: &str,
     token_source: &str,
@@ -2743,6 +2764,39 @@ mod tests {
         assert_eq!(c.conn.otp.as_deref(), Some("123456"));
         let c = Cli::try_parse_from(["blocks"]).unwrap();
         assert_eq!(c.conn.otp, None);
+    }
+
+    /// 429: a token whose one-time codes are locked is told apart from an
+    /// address lockout, with the wait of `Retry-After`.
+    #[test]
+    fn lockout_hints() {
+        let src = "/etc/shield/secrets/admin-token";
+        let otp = serde_json::json!({
+            "error": "too many failed authentication attempts",
+            "reason": "otp_locked",
+        });
+        let h = lockout_hint(&otp, Some("120"), src);
+        assert!(h.contains("429 otp_locked"), "{h}");
+        assert!(h.contains("Wait 120 s"), "{h}");
+        assert!(h.contains(src), "{h}");
+        assert!(h.contains("from any address"), "{h}");
+        assert!(!h.contains("locked this address"), "{h}");
+        let addr = serde_json::json!({"error": "too many failed authentication attempts"});
+        let h = lockout_hint(&addr, Some("42"), src);
+        assert!(h.contains("locked this address out"), "{h}");
+        assert!(h.contains("wait 42 s"), "{h}");
+        // No or an unusable Retry-After (an HTTP date, garbage).
+        for ra in [None, Some(""), Some("Wed, 21 Oct 2026 07:28:00 GMT")] {
+            assert!(
+                lockout_hint(&addr, ra, src).contains("wait a minute"),
+                "{ra:?}"
+            );
+            assert!(
+                lockout_hint(&otp, ra, src).contains("Wait a minute"),
+                "{ra:?}"
+            );
+        }
+        assert!(!lockout_hint(&otp, Some("1"), src).contains('\n'));
     }
 
     #[test]
