@@ -1663,6 +1663,13 @@ fn message_text(
                         ));
                     }
                 }
+                // Forwarded as is but never inspected: a position, no text.
+                if !c.get("index").is_none_or(|v| v.is_null() || v.is_u64()) {
+                    return Err(protocol(
+                        "invalid_tool_calls",
+                        "'tool_calls[].index' must be a non-negative integer.",
+                    ));
+                }
                 let f = c.get_mut("function").ok_or_else(|| {
                     protocol("invalid_tool_calls", "'tool_calls[].function' is required.")
                 })?;

@@ -135,3 +135,31 @@ async fn unknown_nested_fields_kept_under_allow_are_inspected() {
         "tools":[{"type":"function","function":{"name":"f","examples":"look up a city"}}]});
     assert_eq!(s.chat(benign).await.status(), 200);
 }
+
+/// `tool_calls[].index` (echoed by clients that rebuild streamed tool
+/// calls) is forwarded only as a non-negative integer: no text rides in it.
+#[tokio::test]
+async fn tool_call_index_carries_no_text() {
+    let s = start(|y| y, |r| r.with_detector(Arc::new(DummyDetector))).await;
+    let body = |index: serde_json::Value| {
+        json!({"model":"m","messages":[
+            {"role":"user","content":"hi"},
+            {"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function",
+                "index":index,"function":{"name":"lookup","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"c1","content":"ok"}]})
+    };
+    for bad in [
+        json!("BADWORD"),
+        json!(-1),
+        json!(1.5),
+        json!({"x":"BADWORD"}),
+    ] {
+        let r = s.chat(body(bad.clone())).await;
+        assert_eq!(r.status(), 400, "index {bad}");
+    }
+    assert_eq!(s.mock.hits(), 0);
+    for ok in [json!(0), json!(3), serde_json::Value::Null] {
+        let r = s.chat(body(ok.clone())).await;
+        assert_eq!(r.status(), 200, "index {ok}");
+    }
+}
