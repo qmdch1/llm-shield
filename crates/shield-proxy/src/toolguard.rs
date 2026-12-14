@@ -1549,8 +1549,13 @@ impl CallKey {
 #[derive(Debug, Default)]
 struct CallState {
     name: String,
-    /// Raw (uninspected) argument text, to see when the JSON is complete.
+    /// Raw (uninspected) argument text, to see when the JSON is complete
+    /// (at most [`MAX_HELD_ARGS`] bytes: longer arguments are cut anyway).
     raw: String,
+    /// Structure of `raw` so far ([`JsonProgress`]).
+    progress: JsonProgress,
+    /// Listed in [`StreamCalls::grown`].
+    grown: bool,
     /// Inspected argument text waiting for the call to complete.
     held: String,
     complete: bool,
@@ -1570,6 +1575,17 @@ pub(crate) struct StreamCalls {
     calls: BTreeMap<CallKey, CallState>,
     /// A call of this response is classed private-data (D117).
     private_seen: bool,
+    /// Calls whose raw arguments grew since a new call last started: only
+    /// they can have become complete JSON (work per delta stays bounded
+    /// however many calls a response opens).
+    grown: Vec<CallKey>,
+    /// Calls whose name had no session-flow decision when they started.
+    unflowed: Vec<CallKey>,
+    /// The call that started last (a name fragment of any other call is
+    /// final: another call started after it).
+    last: Option<CallKey>,
+    /// `too_many_tool_calls` fired (reported once per response).
+    over_count: bool,
 }
 
 /// Upper bound for held argument text of one call.
@@ -1614,17 +1630,27 @@ impl StreamCalls {
             if !self.calls.contains_key(&key) {
                 // A new call: earlier calls whose arguments already form a
                 // complete JSON value are done; every earlier name is final.
-                for (k, c) in self.calls.iter() {
-                    if !c.complete && !completed.contains(k) && json_complete(&c.raw) {
-                        completed.push(*k);
+                let mut grown = std::mem::take(&mut self.grown);
+                grown.sort_unstable();
+                for k in grown {
+                    if let Some(c) = self.calls.get_mut(&k) {
+                        c.grown = false;
+                        if !c.complete && !completed.contains(&k) && c.progress.complete(&c.raw) {
+                            completed.push(k);
+                        }
                     }
                 }
-                let earlier: Vec<CallKey> = self.calls.keys().copied().collect();
-                for k in earlier {
+                for k in std::mem::take(&mut self.unflowed) {
                     self.flow(k, policy, out);
                 }
                 self.calls.insert(key, CallState::default());
-                policy.check_count(self.calls.len(), out);
+                self.unflowed.push(key);
+                self.last = Some(key);
+                if !self.over_count {
+                    let before = out.len();
+                    policy.check_count(self.calls.len(), out);
+                    self.over_count = out.len() > before;
+                }
             } else if name.is_none() {
                 // A delta for a known call without a name fragment.
                 self.flow(key, policy, out);
@@ -1637,7 +1663,7 @@ impl StreamCalls {
                     policy.check_name_prefix(&c.name, out);
                     c.name_flagged = out.len() > before;
                 }
-                if args.is_some() || policy.name_final(&c.name) {
+                if args.is_some() || policy.name_final(&c.name) || self.last != Some(key) {
                     self.flow(key, policy, out);
                 }
             }
@@ -1650,8 +1676,16 @@ impl StreamCalls {
                         GuardAction::Block,
                         &c.name,
                     ));
+                } else if c.raw.len() + a.len() > MAX_HELD_ARGS {
+                    // Cut when held: never complete before the call ends.
+                    c.progress.dead = true;
                 } else {
                     c.raw.push_str(a);
+                    c.progress.feed(a);
+                    if !c.grown {
+                        c.grown = true;
+                        self.grown.push(key);
+                    }
                 }
             }
         }
@@ -1767,6 +1801,99 @@ impl StreamCalls {
             policy.check_flow(&c.name, Some(&args), c.private_before, out);
         }
         args
+    }
+}
+
+/// Whether the raw argument text of a streamed call is one complete JSON
+/// value ([`json_complete`]), decided as the text arrives: the structure
+/// (nesting, strings, escapes) is tracked byte by byte and the text is
+/// parsed once, when its top-level object, array or string closes. Before,
+/// every new call re-parsed the whole text of every open call, so one long
+/// unfinished call followed by many short ones cost their product.
+#[derive(Debug, Default)]
+struct JsonProgress {
+    depth: usize,
+    in_str: bool,
+    esc: bool,
+    /// First non-blank byte (0: none yet).
+    top: u8,
+    /// The top-level object, array or string closed.
+    closed: bool,
+    /// Can no longer be one complete value: text after the top-level value,
+    /// not valid JSON, or over [`MAX_HELD_ARGS`].
+    dead: bool,
+    /// Parsed once closed: valid.
+    valid: bool,
+}
+
+/// Longest top-level scalar (`123`, `true`) parsed to decide completeness;
+/// arguments must be an object, so longer ones simply wait for the call to
+/// end.
+const MAX_SCALAR_ARGS: usize = 64;
+
+impl JsonProgress {
+    fn feed(&mut self, s: &str) {
+        for &b in s.as_bytes() {
+            if self.dead {
+                return;
+            }
+            if self.closed {
+                self.dead = !b.is_ascii_whitespace();
+                continue;
+            }
+            if self.top == 0 {
+                if !b.is_ascii_whitespace() {
+                    self.top = b;
+                    match b {
+                        b'{' | b'[' => self.depth = 1,
+                        b'"' => self.in_str = true,
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+            if !matches!(self.top, b'{' | b'[' | b'"') {
+                continue;
+            }
+            if self.in_str {
+                if self.esc {
+                    self.esc = false;
+                } else if b == b'\\' {
+                    self.esc = true;
+                } else if b == b'"' {
+                    self.in_str = false;
+                    self.closed = self.depth == 0;
+                }
+                continue;
+            }
+            match b {
+                b'"' => self.in_str = true,
+                b'{' | b'[' => self.depth += 1,
+                b'}' | b']' => {
+                    self.depth = self.depth.saturating_sub(1);
+                    self.closed = self.depth == 0;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// `raw`: the text fed so far.
+    fn complete(&mut self, raw: &str) -> bool {
+        if self.dead || self.top == 0 {
+            return false;
+        }
+        if !matches!(self.top, b'{' | b'[' | b'"') {
+            return raw.len() <= MAX_SCALAR_ARGS && json_complete(raw);
+        }
+        if !self.closed {
+            return false;
+        }
+        if !self.valid {
+            self.valid = json_complete(raw);
+            self.dead = !self.valid;
+        }
+        self.valid
     }
 }
 
@@ -2349,6 +2476,69 @@ mod tests {
                 t.elapsed()
             );
         }
+    }
+
+    #[test]
+    fn json_progress_agrees_with_a_full_parse() {
+        for text in [
+            r#"{"a":1}"#,
+            r#"  {"a": [ {"b": "}]"} ], "c": "\\"}  "#,
+            r#"{"a":"x}y\"z"}"#,
+            "[1,2,[3]]",
+            r#""str\"ing""#,
+            "123",
+            "true",
+            r#"{"a":1}x"#,
+            "{]",
+            r#"{"a" "b"}"#,
+            r#"{"a":"\"}"#,
+            "{}{}",
+        ] {
+            let mut p = JsonProgress::default();
+            let mut raw = String::new();
+            for ch in text.chars() {
+                let mut buf = [0u8; 4];
+                let piece = ch.encode_utf8(&mut buf);
+                raw.push_str(piece);
+                p.feed(piece);
+                assert_eq!(p.complete(&raw), json_complete(&raw), "{text:?} at {raw:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn streamed_calls_cost_stays_linear() {
+        let cfg = ToolGuardConfig {
+            max_tool_calls_action: GuardAction::Alert,
+            ..Default::default()
+        };
+        let p = ToolPolicy::new(&cfg, &ctx_with(None)).unwrap();
+        let mut calls = StreamCalls::default();
+        let mut v = Vec::new();
+        // One call that never finishes its JSON, then many short calls.
+        let open = format!("{{\"a\":\"{}", "x".repeat(MAX_HELD_ARGS - 16));
+        let d = json!({"tool_calls":[{"index":0,"function":{"name":"search","arguments":open}}]});
+        calls.observe(&p, d.as_object().unwrap(), &mut v);
+        let t = std::time::Instant::now();
+        for i in 1..20_000u64 {
+            let d =
+                json!({"tool_calls":[{"index":i,"function":{"name":"search","arguments":"{}"}}]});
+            let done = calls.observe(&p, d.as_object().unwrap(), &mut v);
+            if i > 1 {
+                assert_eq!(done, vec![CallKey::Tool(i - 1)]);
+            }
+        }
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            t.elapsed()
+        );
+        let over: Vec<_> = v
+            .iter()
+            .filter(|v| v.finding.rule_id == "too_many_tool_calls")
+            .collect();
+        assert_eq!(over.len(), 1, "reported once");
+        assert!(calls.incomplete().contains(&CallKey::Tool(0)));
     }
 
     #[test]
