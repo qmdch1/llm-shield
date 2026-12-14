@@ -1582,8 +1582,19 @@ async fn handle_inner(
     let permit = global_permit(state)?;
 
     let depth = cfg.inbound.json_max_depth;
-    let parsed = match crate::strict_json::parse(&bytes, depth) {
+    // The parsed tree costs a fixed slot per value (far more than the
+    // value's bytes in the body): capped, and charged to the request-body
+    // budget while it is built.
+    let parsed = match crate::strict_json::parse_metered(
+        &bytes,
+        depth,
+        crate::strict_json::MAX_REQUEST_VALUES,
+        &mut |n| body_budget.charge(n),
+    ) {
         Ok(v) => v,
+        Err(crate::strict_json::StrictJsonError::Budget) => {
+            return Err(crate::media::budget_exhausted())
+        }
         Err(e) => {
             let rule = e.rule_id();
             cx.transport_event(

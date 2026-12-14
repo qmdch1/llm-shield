@@ -760,6 +760,34 @@ impl BodyBudget {
         }))
     }
 
+    /// Charges `bytes` more (memory the request holds besides its body,
+    /// such as the parsed JSON tree) without waiting, held like the body's
+    /// share until this budget is dropped. False (and
+    /// [`BodyBudget::exhausted`]) when there is no room.
+    pub fn charge(&self, bytes: usize) -> bool {
+        let Some(sem) = &self.sem else {
+            return true;
+        };
+        let Ok(n) = u32::try_from(bytes.div_ceil(UNIT)) else {
+            self.exhausted.store(true, Ordering::Release);
+            return false;
+        };
+        match sem.clone().try_acquire_many_owned(n) {
+            Ok(p) => {
+                let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+                match held.as_mut() {
+                    Some(h) => h.merge(p),
+                    None => *held = Some(p),
+                }
+                true
+            }
+            Err(_) => {
+                self.exhausted.store(true, Ordering::Release);
+                false
+            }
+        }
+    }
+
     /// The budget refused this request's body.
     pub fn exhausted(&self) -> bool {
         self.exhausted.load(Ordering::Acquire)

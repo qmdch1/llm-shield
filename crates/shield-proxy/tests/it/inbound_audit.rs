@@ -213,3 +213,76 @@ async fn media_verdict_cache_is_not_shared_between_identities() {
     assert_eq!(s.state.media_inspections(), 2, "no hit across identities");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A JSON array of a pad value repeated `n` times.
+fn dense_array(n: usize) -> String {
+    let mut p = String::with_capacity(2 * n + 2);
+    p.push('[');
+    for i in 0..n {
+        if i > 0 {
+            p.push(',');
+        }
+        p.push('0');
+    }
+    p.push(']');
+    p
+}
+
+async fn post_raw(s: &common::Shield, body: String) -> reqwest::Response {
+    s.post("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+}
+
+/// The parsed JSON tree of a request body is bounded: a body of millions
+/// of tiny values (each a fixed-size slot once parsed, many times its
+/// bytes) is refused while it is parsed, wherever the values sit.
+#[tokio::test]
+async fn request_body_value_count_is_bounded() {
+    let s = start(|y| y, |r| r).await;
+    let msgs = r#"[{"role":"user","content":"hi"}]"#;
+    let over = shield_proxy::strict_json::MAX_REQUEST_VALUES + 10;
+    let body = format!(
+        r#"{{"model":"m","messages":{msgs},"pad":{}}}"#,
+        dense_array(over)
+    );
+    let r = post_raw(&s, body).await;
+    assert_eq!(r.status(), 400);
+    let text = r.text().await.unwrap();
+    assert!(text.contains("too many JSON values"), "{text}");
+    assert_eq!(s.mock.hits(), 0);
+    // Benign: a large but real-sized array is parsed (and the unknown
+    // field stripped) as before.
+    let body = format!(
+        r#"{{"model":"m","messages":{msgs},"pad":{}}}"#,
+        dense_array(100_000)
+    );
+    assert_eq!(post_raw(&s, body).await.status(), 200);
+}
+
+/// The parsed tree is charged to the request-body memory budget
+/// (`inbound.max_buffered_request_mb`): a body whose tree does not fit is
+/// answered 503 + `Retry-After` like a body that does not fit.
+#[tokio::test]
+async fn parsed_tree_is_charged_to_the_request_body_budget() {
+    let s = start(inbound("  max_buffered_request_mb: 8\n"), |r| r).await;
+    let msgs = r#"[{"role":"user","content":"hi"}]"#;
+    // 400k values: about 0.8 MB of body, about 25 MB once parsed.
+    let body = format!(
+        r#"{{"model":"m","messages":{msgs},"pad":{}}}"#,
+        dense_array(400_000)
+    );
+    let r = post_raw(&s, body).await;
+    assert_eq!(r.status(), 503);
+    assert_eq!(r.headers()["retry-after"], "2");
+    let text = r.text().await.unwrap();
+    assert!(text.contains("inbound.max_buffered_request_mb"), "{text}");
+    // A normal request still fits.
+    assert_eq!(
+        s.chat(common::chat_body("hello", false)).await.status(),
+        200
+    );
+}
