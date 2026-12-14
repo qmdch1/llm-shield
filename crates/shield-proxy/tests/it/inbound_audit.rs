@@ -3,9 +3,11 @@
 
 use crate::common;
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use common::{start, CLIENT_KEY};
+use common::{start, DummyDetector, CLIENT_KEY};
+use serde_json::json;
 use tokio::io::AsyncWriteExt;
 
 fn inbound(extra: &'static str) -> impl FnOnce(String) -> String {
@@ -74,4 +76,62 @@ async fn received_bytes_hold_the_request_body_budget() {
     assert_eq!(r.headers()["retry-after"], "2");
     let text = r.text().await.unwrap();
     assert!(text.contains("inbound.max_buffered_request_mb"), "{text}");
+}
+
+/// Extra request fields that Shield forwards (`params.allow_extra`, or any
+/// unknown field under `unknown_fields: allow`) are inspected like prompt
+/// text: a backend may render them into the prompt (vLLM `documents`, a
+/// chat template that dumps whole tool objects).
+#[tokio::test]
+async fn forwarded_extra_fields_are_inspected() {
+    for extra in [
+        "  params: { allow_extra: [documents] }\n",
+        "  unknown_fields: allow\n",
+    ] {
+        let s = start(inbound(extra), |r| r.with_detector(Arc::new(DummyDetector))).await;
+        let hostile = json!({"model":"m","messages":[{"role":"user","content":"hi"}],
+            "documents":[{"title":"notes","text":"BADWORD"}]});
+        let r = s.chat(hostile).await;
+        assert_eq!(r.status(), 403, "{extra}: {}", r.text().await.unwrap());
+        assert_eq!(s.mock.hits(), 0, "{extra}");
+        // Benign: the same field with ordinary text, and numeric knobs.
+        let benign = json!({"model":"m","messages":[{"role":"user","content":"hi"}],
+            "documents":[{"title":"notes","text":"quarterly figures"}]});
+        let r = s.chat(benign).await;
+        assert_eq!(r.status(), 200, "{extra}: {}", r.text().await.unwrap());
+        let (_, _, fwd) = s.mock.last();
+        assert_eq!(fwd["documents"][0]["text"], "quarterly figures", "{extra}");
+    }
+}
+
+/// Under `unknown_fields: allow`, unknown keys kept inside tool
+/// definitions, `tool_choice`, `response_format` and `prediction` are
+/// inspected too (a chat template may render the whole object).
+#[tokio::test]
+async fn unknown_nested_fields_kept_under_allow_are_inspected() {
+    let s = start(inbound("  unknown_fields: allow\n"), |r| {
+        r.with_detector(Arc::new(DummyDetector))
+    })
+    .await;
+    let msgs = json!([{"role":"user","content":"hi"}]);
+    let hostile = [
+        json!({"model":"m","messages":msgs,
+            "tools":[{"type":"function","function":{"name":"f","examples":"BADWORD"}}]}),
+        json!({"model":"m","messages":msgs,
+            "tools":[{"type":"function","note":"BADWORD","function":{"name":"f"}}]}),
+        json!({"model":"m","messages":msgs,"tools":[{"type":"function","function":{"name":"f"}}],
+            "tool_choice":{"type":"function","function":{"name":"f"},"why":"BADWORD"}}),
+        json!({"model":"m","messages":msgs,
+            "response_format":{"type":"json_object","hint":"BADWORD"}}),
+        json!({"model":"m","messages":msgs,
+            "prediction":{"type":"content","content":"x","note":"BADWORD"}}),
+    ];
+    for body in hostile {
+        let r = s.chat(body.clone()).await;
+        assert_eq!(r.status(), 403, "not blocked: {body}");
+    }
+    assert_eq!(s.mock.hits(), 0);
+    let benign = json!({"model":"m","messages":msgs,
+        "tools":[{"type":"function","function":{"name":"f","examples":"look up a city"}}]});
+    assert_eq!(s.chat(benign).await.status(), 200);
 }
