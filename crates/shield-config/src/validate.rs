@@ -218,6 +218,17 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     }
     // `detector_timeout_per_mib_ms: 0` and `detect_budget_scale: 0` are
     // meaningful (a fixed detector timeout / scan allowance).
+    // `detector_timeout_ms: 0` is not: the deadline of the normalizer and
+    // the cheap detectors has passed before they start, so every request
+    // with text fails inspection (503 under `failure_policy: closed`,
+    // forwarded uninspected under `open`).
+    if ib.detector_timeout_ms == 0 {
+        e.push(
+            "inbound.detector_timeout_ms must be > 0: with 0 no request text can be inspected \
+             in time"
+                .into(),
+        );
+    }
     if ib.max_embedding_input_tokens == 0 || ib.max_embedding_batch_tokens == 0 {
         e.push(
             "inbound.max_embedding_input_tokens / max_embedding_batch_tokens must be > 0".into(),

@@ -173,3 +173,19 @@ fn auto_block_values_that_never_block_are_refused() {
     // `strike_dedup_window: 0s` stays the documented "off".
     load("auto_block: { strike_dedup_window: 0s }\n").unwrap();
 }
+
+/// `inbound.detector_timeout_ms: 0` gives the normalizer and the cheap
+/// detectors a deadline that has passed before they start: every request
+/// with text fails inspection (503 with `failure_policy: closed`, and with
+/// `open` every request is forwarded uninspected).
+#[test]
+fn zero_detector_timeout_is_refused() {
+    for policy in ["closed", "open"] {
+        let e = errors(&format!(
+            "failure_policy: {policy}\ninbound: {{ detector_timeout_ms: 0 }}\n"
+        ));
+        assert!(e.contains("inbound.detector_timeout_ms"), "{e}");
+    }
+    // A fixed timeout without the per-MiB part stays valid.
+    load("inbound: { detector_timeout_ms: 1, detector_timeout_per_mib_ms: 0 }\n").unwrap();
+}
