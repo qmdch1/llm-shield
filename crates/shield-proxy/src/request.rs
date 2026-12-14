@@ -263,6 +263,12 @@ const TOOL_CHOICE_FIELDS: &[&str] = &["type", "function"];
 const TOOL_CHOICE_FN_FIELDS: &[&str] = &["name"];
 
 const MAX_TOOLS: usize = 128;
+/// Most strings in a `prompt` (completions) or `input` (embeddings) array:
+/// OpenAI's documented limit for an embeddings batch. Every item becomes
+/// an inspection job of its own (about a kilobyte of state each, however
+/// short the item), so the count needs a bound of its own next to the
+/// token limits. (Candidate configuration key: `inbound.max_input_items`.)
+pub(crate) const MAX_INPUT_ITEMS: usize = 2048;
 const MAX_STOP: usize = 16;
 const MAX_NAME_LEN: usize = 256;
 const MAX_METADATA_KEYS: usize = 16;
@@ -524,6 +530,11 @@ struct Policy<'a> {
     any_stripped: Cell<bool>,
     /// Media items seen so far.
     media_seen: RefCell<crate::media::MediaSet>,
+    /// Keys and string values of fields kept outside the known shape
+    /// (`unknown_fields: allow`, `params.allow_extra`), outside messages
+    /// (unknown message keys stay in their message's segment): inspected
+    /// as one request-parameter segment.
+    extra_text: RefCell<String>,
 }
 
 impl Deref for Policy<'_> {
@@ -540,6 +551,20 @@ impl<'a> Policy<'a> {
             stripped: RefCell::new(Vec::new()),
             any_stripped: Cell::new(false),
             media_seen: RefCell::new(Default::default()),
+            extra_text: RefCell::new(String::new()),
+        }
+    }
+
+    /// Notes the keys of `obj` outside `known` (with every string under
+    /// them) for inspection: they are forwarded, and a backend may render
+    /// them into the prompt.
+    fn note_extra(&self, obj: &Map<String, Value>, known: &[&str]) {
+        let mut out = self.extra_text.borrow_mut();
+        for (k, v) in obj {
+            if !known.contains(&k.as_str()) {
+                push_line(&mut out, k);
+                collect_strings(v, &mut out);
+            }
         }
     }
 
@@ -632,8 +657,10 @@ pub fn prepare_with(
         }
     }
     // What is left besides known fields (`allow`, `params.allow_extra`)
-    // must not be read as a known field by a Go server.
+    // must not be read as a known field by a Go server, and is forwarded:
+    // its text is inspected.
     strip_shadows(&mut body, known, "", cfg);
+    cfg.note_extra(&body, known);
 
     // Denied parameters (present with a non-null/non-false value).
     for p in cfg.params.deny.iter().chain(&limits.extra_deny) {
@@ -725,6 +752,12 @@ pub fn prepare_with(
         structured_outputs(&mut body, cfg, &mut ex)?;
     }
     param_segments(endpoint, &body, &mut ex);
+    ex.push(
+        Stage::RequestPrompt,
+        Some(REQUEST_PARAM_ROLE),
+        0,
+        policy.extra_text.take(),
+    );
     modified |= cfg.any_stripped.get();
 
     let input_tokens = check_input_size(endpoint, &ex.segments, limits, cfg)?;
@@ -745,6 +778,53 @@ pub fn prepare_with(
         media: policy.media_seen.take(),
         native: None,
     })
+}
+
+/// Rewrites the special tokens (`shield_detect::neutralize_special_tokens`)
+/// in every string and object key of the top-level fields of `body` that
+/// are outside the endpoint's known fields: what `params.allow_extra` or
+/// `unknown_fields: allow` kept. They are forwarded and a backend may
+/// render them into the prompt; the known prompt fields are rewritten by
+/// `shield_detect::neutralize_request`. Returns whether anything changed.
+pub(crate) fn neutralize_extra_fields(endpoint: Endpoint, body: &mut Map<String, Value>) -> bool {
+    fn walk(v: &mut Value) -> bool {
+        match v {
+            Value::String(s) => match shield_detect::neutralize_special_tokens(s) {
+                std::borrow::Cow::Owned(o) => {
+                    *s = o;
+                    true
+                }
+                std::borrow::Cow::Borrowed(_) => false,
+            },
+            Value::Array(a) => a.iter_mut().fold(false, |c, x| walk(x) | c),
+            Value::Object(o) => {
+                let mut changed = o.values_mut().fold(false, |c, x| walk(x) | c);
+                let renamed: Vec<(String, String)> = o
+                    .keys()
+                    .filter_map(|k| match shield_detect::neutralize_special_tokens(k) {
+                        std::borrow::Cow::Owned(n) => Some((k.clone(), n)),
+                        std::borrow::Cow::Borrowed(_) => None,
+                    })
+                    .collect();
+                for (old, new) in renamed {
+                    if let Some(x) = o.remove(&old) {
+                        o.insert(new, x);
+                        changed = true;
+                    }
+                }
+                changed
+            }
+            _ => false,
+        }
+    }
+    let known = endpoint.known_fields();
+    let mut changed = false;
+    for (k, v) in body.iter_mut() {
+        if !known.contains(&k.as_str()) {
+            changed |= walk(v);
+        }
+    }
+    changed
 }
 
 /// 400 for a server-owned field under `server_owned_action: reject`. A
@@ -1022,7 +1102,7 @@ fn validate_common_generation(
     match body.get_mut("stream_options") {
         None | Some(Value::Null) => {}
         Some(Value::Object(o)) => {
-            enforce_keys(o, STREAM_OPTIONS_FIELDS, "stream_options", cfg)?;
+            enforce_keys_inspected(o, STREAM_OPTIONS_FIELDS, "stream_options", cfg)?;
             if !o.values().all(|v| v.is_boolean() || v.is_null()) {
                 return Err(protocol(
                     "invalid_stream_options",
@@ -1223,6 +1303,23 @@ fn strip_shadows(
         !shadow
     });
     obj.len() != before
+}
+
+/// [`enforce_keys`] for an object outside messages whose unknown keys,
+/// when kept (`unknown_fields: allow`), are inspected with the request's
+/// other extra fields ([`Policy::note_extra`]). Inside messages,
+/// [`unknown_message_text`] does this for the message's own segment.
+fn enforce_keys_inspected(
+    obj: &mut Map<String, Value>,
+    allowed: &[&str],
+    what: &str,
+    cfg: &Policy<'_>,
+) -> Result<(), Rejection> {
+    enforce_keys(obj, allowed, what, cfg)?;
+    if cfg.unknown_fields == UnknownFieldsPolicy::Allow {
+        cfg.note_extra(obj, allowed);
+    }
+    Ok(())
 }
 
 fn enforce_keys(
@@ -1461,7 +1558,7 @@ fn chat_segments(
             Value::Array(items) if items.len() <= MAX_TOOLS => {
                 for t in items.iter_mut() {
                     let t = as_object_mut(t, "invalid_tools", "tools[]")?;
-                    enforce_keys(t, TOOL_FIELDS, "tools[]", cfg)?;
+                    enforce_keys_inspected(t, TOOL_FIELDS, "tools[]", cfg)?;
                     if opt_str(t, "type", "invalid_tools", "tools[].type")? != Some("function") {
                         return Err(protocol(
                             "invalid_tools",
@@ -1618,6 +1715,13 @@ fn message_text(
                             "'tool_calls[].type' must be \"function\".",
                         ));
                     }
+                }
+                // Forwarded as is but never inspected: a position, no text.
+                if !c.get("index").is_none_or(|v| v.is_null() || v.is_u64()) {
+                    return Err(protocol(
+                        "invalid_tool_calls",
+                        "'tool_calls[].index' must be a non-negative integer.",
+                    ));
                 }
                 let f = c.get_mut("function").ok_or_else(|| {
                     protocol("invalid_tool_calls", "'tool_calls[].function' is required.")
@@ -1825,7 +1929,7 @@ fn function_def(
     out: &mut String,
     names: &mut Vec<String>,
 ) -> Result<(), Rejection> {
-    enforce_keys(f, FUNCTION_DEF_FIELDS, "function definition", cfg)?;
+    enforce_keys_inspected(f, FUNCTION_DEF_FIELDS, "function definition", cfg)?;
     let name = req_str(f, "name", "invalid_tools", "function.name")?;
     if name.is_empty() || name.chars().count() > MAX_NAME_LEN {
         return Err(protocol("invalid_tools", "'function.name' is invalid."));
@@ -1875,7 +1979,7 @@ fn tool_choice(v: &mut Value, key: &str, cfg: &Policy<'_>) -> Result<Option<Stri
         Value::Null => Ok(None),
         Value::String(s) if matches!(s.as_str(), "none" | "auto" | "required") => Ok(None),
         Value::Object(o) if key == "function_call" => {
-            enforce_keys(o, TOOL_CHOICE_FN_FIELDS, key, cfg)?;
+            enforce_keys_inspected(o, TOOL_CHOICE_FN_FIELDS, key, cfg)?;
             named(req_str(
                 o,
                 "name",
@@ -1884,13 +1988,13 @@ fn tool_choice(v: &mut Value, key: &str, cfg: &Policy<'_>) -> Result<Option<Stri
             )?)
         }
         Value::Object(o) => {
-            enforce_keys(o, TOOL_CHOICE_FIELDS, key, cfg)?;
+            enforce_keys_inspected(o, TOOL_CHOICE_FIELDS, key, cfg)?;
             if o.get("type").and_then(Value::as_str) != Some("function") {
                 return Err(bad());
             }
             let f = o.get_mut("function").ok_or_else(bad)?;
             let f = as_object_mut(f, "invalid_tool_choice", "tool_choice.function")?;
-            enforce_keys(f, TOOL_CHOICE_FN_FIELDS, key, cfg)?;
+            enforce_keys_inspected(f, TOOL_CHOICE_FN_FIELDS, key, cfg)?;
             named(req_str(
                 f,
                 "name",
@@ -1913,7 +2017,7 @@ fn response_format(v: &mut Value, cfg: &Policy<'_>, out: &mut String) -> Result<
             ))
         }
     };
-    enforce_keys(o, RESPONSE_FORMAT_FIELDS, "response_format", cfg)?;
+    enforce_keys_inspected(o, RESPONSE_FORMAT_FIELDS, "response_format", cfg)?;
     let rtype = opt_str(o, "type", "invalid_response_format", "response_format.type")?;
     match o.get("schema") {
         None | Some(Value::Null) => {}
@@ -2123,7 +2227,7 @@ fn chat_extras(
         match pred {
             Value::Null => {}
             Value::Object(o) => {
-                enforce_keys(o, PREDICTION_FIELDS, "prediction", cfg)?;
+                enforce_keys_inspected(o, PREDICTION_FIELDS, "prediction", cfg)?;
                 if o.get("type").and_then(Value::as_str) != Some("content") {
                     return Err(bad());
                 }
@@ -2137,7 +2241,12 @@ fn chat_extras(
                             if po.get("type").and_then(Value::as_str) != Some("text") {
                                 return Err(bad());
                             }
-                            enforce_keys(po, CONTENT_PART_FIELDS, "prediction content part", cfg)?;
+                            enforce_keys_inspected(
+                                po,
+                                CONTENT_PART_FIELDS,
+                                "prediction content part",
+                                cfg,
+                            )?;
                             match po.get("text") {
                                 Some(Value::String(t)) => push_line(&mut text, t),
                                 _ => return Err(bad()),
@@ -2238,6 +2347,16 @@ fn string_or_strings(body: &Map<String, Value>, key: &str) -> Result<Vec<Segment
     };
     match body.get(key) {
         Some(Value::String(s)) => Ok(vec![seg(0, s)]),
+        Some(Value::Array(items)) if items.len() > MAX_INPUT_ITEMS => Err(reject(
+            "invalid_request",
+            "max_input_items",
+            Category::ResourceAbuse,
+            format!(
+                "'{key}' has {} items; at most {MAX_INPUT_ITEMS} are accepted per request \
+                 (send larger batches in several requests).",
+                items.len()
+            ),
+        )),
         Some(Value::Array(items)) if !items.is_empty() => {
             if items.iter().any(is_token_ids) {
                 return Err(token_ids());

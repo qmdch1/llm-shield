@@ -1530,8 +1530,10 @@ async fn handle_inner(
     if declared.is_some_and(|n| n > limit) {
         return Err(crate::media::body_too_large(&cfg.inbound, accepts_media));
     }
-    // Request bodies held in memory share `inbound.max_buffered_request_mb`
-    // (released when this request returns).
+    // Request bodies held in memory share `inbound.max_buffered_request_mb`:
+    // charged as their bytes arrive, released when this request returns. A
+    // declared length only waits for room (it holds none: a client cannot
+    // take the budget by declaring bodies it never sends).
     let body_budget = crate::media::BodyBudget::new(
         state
             .inner
@@ -1540,7 +1542,7 @@ async fn handle_inner(
     );
     if let Some(n) = declared {
         body_budget
-            .reserve(n, cfg.inbound.max_buffered_request_mb)
+            .admit(n, cfg.inbound.max_buffered_request_mb)
             .await?;
     }
     // Total timeout plus a minimum average rate after a grace period, so
@@ -1580,8 +1582,19 @@ async fn handle_inner(
     let permit = global_permit(state)?;
 
     let depth = cfg.inbound.json_max_depth;
-    let parsed = match crate::strict_json::parse(&bytes, depth) {
+    // The parsed tree costs a fixed slot per value (far more than the
+    // value's bytes in the body): capped, and charged to the request-body
+    // budget while it is built.
+    let parsed = match crate::strict_json::parse_metered(
+        &bytes,
+        depth,
+        crate::strict_json::MAX_REQUEST_VALUES,
+        &mut |n| body_budget.charge(n),
+    ) {
         Ok(v) => v,
+        Err(crate::strict_json::StrictJsonError::Budget) => {
+            return Err(crate::media::budget_exhausted())
+        }
         Err(e) => {
             let rule = e.rule_id();
             cx.transport_event(
@@ -2070,6 +2083,11 @@ async fn handle_inner(
     // changed, and the tool guard reads the view).
     if inbound_on && !shadow && shield_detect::neutralize_enabled(cfg) {
         if shield_detect::neutralize_request(&mut prepared.body, trusted_messages) > 0 {
+            prepared.modified = true;
+        }
+        // Extra fields kept by `params.allow_extra` / `unknown_fields:
+        // allow` are forwarded too.
+        if crate::request::neutralize_extra_fields(endpoint, &mut prepared.body) {
             prepared.modified = true;
         }
         if let Some(n) = prepared.native.as_mut() {
@@ -2622,7 +2640,7 @@ async fn inspect_media(
             bytes,
         });
     }
-    let verdicts = match service.inspect_all(inputs).await {
+    let verdicts = match service.inspect_all(inputs, &cx.source).await {
         Ok(v) => v,
         Err((n, failure)) => return Err(media_refused(cx, &items[n], n, &failure).await),
     };
@@ -2824,8 +2842,12 @@ async fn read_body(
                         None if buf.is_empty() => first = Some(c),
                         prev => {
                             if let Some(f) = prev {
-                                let want = size_hint.unwrap_or(0).max(f.len() + c.len());
-                                buf.reserve(want.min(limit));
+                                // The declared size is only a hint: never
+                                // allocate more than twice what arrived
+                                // (the memory budget charges arrived bytes).
+                                let have = f.len() + c.len();
+                                let want = size_hint.unwrap_or(0).min(have.saturating_mul(2));
+                                buf.reserve(want.max(have).min(limit));
                                 buf.extend_from_slice(&f);
                             }
                             buf.extend_from_slice(&c);

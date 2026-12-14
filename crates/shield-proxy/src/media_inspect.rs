@@ -13,8 +13,14 @@
 //!   restarted; text is always served.
 //! * Per item: the payload is base64-decoded (its size was checked from the
 //!   base64 length before), hashed (SHA-256), looked up in a bounded
-//!   verdict cache (key: SHA-256 + kind, declared type, file name and the
-//!   inspection settings; capacity in bytes, least recently used out). On a
+//!   verdict cache (key: SHA-256 + kind, declared type, file name, the
+//!   inspection settings and the client identity; capacity in bytes, least
+//!   recently used out). The identity is the one of the inbound inspection
+//!   cache (`crate::inspect_cache`: user with its key, else key, else
+//!   client IP): a hit is answered in milliseconds where an inspection
+//!   takes seconds, so a cache shared between clients would tell one of
+//!   them, from the response time, that another already sent the same
+//!   file. On a
 //!   miss the item waits at most `inbound.media.inspect.queue_wait_ms` for
 //!   one of `concurrency` inspection slots (503 `media_inspection_busy`
 //!   with `Retry-After` after), then runs in `spawn_blocking` with the
@@ -49,6 +55,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use shield_config::{Config, MediaOcrLanguage, MediaReencode, MediaSpeechModel};
+use shield_core::Source;
 use shield_media::audio::SpeechModel;
 use shield_media::{
     Availability, Forward, InspectConfig, Inspected, KindDeadlines, MediaError, MediaInput,
@@ -480,9 +487,12 @@ impl MediaService {
 
     /// Inspects `inputs` (in order). `Err((i, why))`: item `i` could not be
     /// inspected (the request must be refused).
+    /// `client`: the request's source; verdicts are cached per client
+    /// identity (see the module docs).
     pub(crate) async fn inspect_all(
         &self,
         inputs: Vec<MediaInput>,
+        client: &Source,
     ) -> Result<Vec<Verdict>, (usize, Failure)> {
         let (inspector, fp) = self.ready().map_err(|f| (0, f))?;
         // Identical items (same key) are inspected once.
@@ -493,7 +503,7 @@ impl MediaService {
             let sha: [u8; 32] = Sha256::digest(&input.bytes).into();
             let key = Key {
                 sha256: sha,
-                variant: variant(&input, fp),
+                variant: variant(&input, fp, client),
             };
             keys.push(key);
             if let std::collections::hash_map::Entry::Vacant(e) = first.entry(key) {
@@ -633,31 +643,47 @@ fn fingerprint(cfg: &InspectConfig) -> u64 {
     h.finish()
 }
 
-/// Everything besides the bytes that can change a verdict: kind, declared
-/// type (strict MIME check), file name (signals) and the settings.
-fn variant(input: &MediaInput, fingerprint: u64) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    fingerprint.hash(&mut h);
-    input.kind.as_str().hash(&mut h);
-    input
-        .declared_mime
-        .as_deref()
-        .map(|m| {
-            m.split(';')
+/// Domain separation and format version of [`variant`].
+const VARIANT_DOMAIN: &[u8] = b"llm-shield/media-verdict-cache/v2";
+
+/// Everything besides the bytes that a verdict depends on or belongs to:
+/// kind, declared type (strict MIME check), file name (signals), the
+/// settings and the client identity. SHA-256 with length-prefixed fields:
+/// a client-chosen file name cannot collide with another entry's.
+fn variant(input: &MediaInput, fingerprint: u64, client: &Source) -> [u8; 32] {
+    use crate::inspect_cache::field;
+    let mut h = Sha256::new();
+    field(&mut h, VARIANT_DOMAIN);
+    field(&mut h, &fingerprint.to_le_bytes());
+    field(&mut h, input.kind.as_str().as_bytes());
+    match input.declared_mime.as_deref() {
+        Some(m) => {
+            let m = m
+                .split(';')
                 .next()
                 .unwrap_or("")
                 .trim()
-                .to_ascii_lowercase()
-        })
-        .hash(&mut h);
-    input.filename.hash(&mut h);
-    h.finish()
+                .to_ascii_lowercase();
+            h.update([1]);
+            field(&mut h, m.as_bytes());
+        }
+        None => h.update([0]),
+    }
+    match input.filename.as_deref() {
+        Some(f) => {
+            h.update([1]);
+            field(&mut h, f.as_bytes());
+        }
+        None => h.update([0]),
+    }
+    crate::inspect_cache::identity(&mut h, client);
+    h.finalize().into()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Key {
     sha256: [u8; 32],
-    variant: u64,
+    variant: [u8; 32],
 }
 
 /// Bytes an entry keeps alive.
@@ -761,8 +787,48 @@ mod tests {
     fn key(b: u8) -> Key {
         Key {
             sha256: [b; 32],
-            variant: 1,
+            variant: [1; 32],
         }
+    }
+
+    fn input(filename: Option<&str>) -> MediaInput {
+        MediaInput {
+            kind: MediaKind::Document,
+            declared_mime: Some("text/plain; charset=utf-8".into()),
+            filename: filename.map(str::to_string),
+            bytes: b"x".to_vec(),
+        }
+    }
+
+    /// The cache key separates client identities, file names and the
+    /// absence of a name; the declared type is compared without
+    /// parameters and case.
+    #[test]
+    fn variant_separates_identities_and_names() {
+        let ip = |a: &str| Source::from_peer(a.parse().unwrap());
+        let with_key = |k: &str, u: Option<&str>| {
+            let mut s = ip("10.0.0.1");
+            s.key_id = Some(k.into());
+            s.user_id = u.map(str::to_string);
+            s
+        };
+        let a = with_key("a", None);
+        let v = |i: &MediaInput, s: &Source| variant(i, 7, s);
+        let base = v(&input(Some("n.txt")), &a);
+        assert_eq!(base, v(&input(Some("n.txt")), &a), "deterministic");
+        assert_ne!(base, v(&input(Some("n.txt")), &with_key("b", None)));
+        assert_ne!(base, v(&input(Some("n.txt")), &with_key("a", Some("u"))));
+        assert_ne!(base, v(&input(Some("n.txt")), &ip("10.0.0.1")));
+        assert_ne!(
+            v(&input(None), &ip("10.0.0.1")),
+            v(&input(None), &ip("10.0.0.2"))
+        );
+        assert_ne!(base, v(&input(None), &a));
+        assert_ne!(v(&input(Some("")), &a), v(&input(None), &a));
+        assert_ne!(base, variant(&input(Some("n.txt")), 8, &a), "settings");
+        let mut upper = input(Some("n.txt"));
+        upper.declared_mime = Some("TEXT/PLAIN".into());
+        assert_eq!(base, v(&upper, &a));
     }
 
     #[test]

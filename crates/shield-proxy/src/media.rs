@@ -31,9 +31,12 @@
 //! ([`replace`]).
 //!
 //! The request-body budget bounds the bytes of request bodies held in
-//! memory across all requests: a declared `Content-Length` is reserved
-//! before the body is read (waiting briefly for room, then 503 with
-//! `Retry-After`), a chunked body is charged as it arrives.
+//! memory across all requests. Every body is charged as its bytes arrive
+//! (503 with `Retry-After` when there is no room); a declared
+//! `Content-Length` is only an admission check (waiting briefly for that
+//! much room, 413 when it exceeds the whole budget) and holds nothing, so
+//! uploads that declare large bodies and send nothing cannot take the
+//! budget from other clients.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -655,6 +658,8 @@ pub(crate) fn check_body_size(
 const UNIT: usize = 1024;
 /// How long a request waits for budget before getting 503.
 const BUDGET_WAIT: Duration = Duration::from_secs(2);
+/// How often a waiting request looks for room ([`BodyBudget::admit`]).
+const ADMIT_POLL: Duration = Duration::from_millis(20);
 /// `Retry-After` of a 503 for an exhausted budget.
 const BUDGET_RETRY_AFTER_S: u64 = 2;
 
@@ -687,10 +692,14 @@ impl BodyBudget {
         }
     }
 
-    /// Reserves a declared body length before reading it: waits at most
-    /// [`BUDGET_WAIT`] for room (503 after), 413 for a body larger than
-    /// the whole budget (`mb` = `inbound.max_buffered_request_mb`).
-    pub async fn reserve(&self, bytes: usize, mb: u64) -> Result<(), ApiError> {
+    /// Admits a body of a declared length before it is read: 413 for a
+    /// body larger than the whole budget (`mb` =
+    /// `inbound.max_buffered_request_mb`), else waits at most
+    /// [`BUDGET_WAIT`] until that much room is free (503 after). Nothing
+    /// is taken, neither while waiting nor after: only bytes that arrive
+    /// are charged ([`BodyBudget::wrap`]), so a length that is declared but
+    /// never sent holds nothing.
+    pub async fn admit(&self, bytes: usize, mb: u64) -> Result<(), ApiError> {
         let Some(sem) = &self.sem else {
             return Ok(());
         };
@@ -702,28 +711,27 @@ impl BodyBudget {
                  ({mb} MiB, inbound.max_buffered_request_mb)."
             )));
         }
-        let Ok(n) = u32::try_from(need) else {
-            return Err(budget_exhausted());
-        };
-        if n == 0 {
-            return Ok(());
-        }
-        match tokio::time::timeout(BUDGET_WAIT, sem.clone().acquire_many_owned(n)).await {
-            Ok(Ok(p)) => {
-                *self.held.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
-                Ok(())
+        // Polled, not queued on the semaphore: a queued acquisition takes
+        // the free permits at once and keeps them while it waits for the
+        // rest, so a declaration that cannot fit would hold the free room
+        // (and stall every request behind it) for the whole wait.
+        let deadline = tokio::time::Instant::now() + BUDGET_WAIT;
+        loop {
+            if sem.available_permits() >= need {
+                return Ok(());
             }
-            _ => {
+            if tokio::time::Instant::now() >= deadline {
                 self.exhausted.store(true, Ordering::Release);
-                Err(budget_exhausted())
+                return Err(budget_exhausted());
             }
+            tokio::time::sleep(ADMIT_POLL).await;
         }
     }
 
-    /// The body with every byte beyond the reservation charged as it
-    /// arrives (no waiting): a refused charge ends the body stream with an
-    /// error, and [`BodyBudget::exhausted`] tells it apart from other
-    /// failures.
+    /// The body with every byte charged as it arrives (no waiting) and held
+    /// until this budget is dropped: a refused charge ends the body stream
+    /// with an error, and [`BodyBudget::exhausted`] tells it apart from
+    /// other failures.
     pub fn wrap(&self, body: Body) -> Body {
         let Some(sem) = self.sem.clone() else {
             return body;
@@ -754,6 +762,34 @@ impl BodyBudget {
             }
             Ok(chunk)
         }))
+    }
+
+    /// Charges `bytes` more (memory the request holds besides its body,
+    /// such as the parsed JSON tree) without waiting, held like the body's
+    /// share until this budget is dropped. False (and
+    /// [`BodyBudget::exhausted`]) when there is no room.
+    pub fn charge(&self, bytes: usize) -> bool {
+        let Some(sem) = &self.sem else {
+            return true;
+        };
+        let Ok(n) = u32::try_from(bytes.div_ceil(UNIT)) else {
+            self.exhausted.store(true, Ordering::Release);
+            return false;
+        };
+        match sem.clone().try_acquire_many_owned(n) {
+            Ok(p) => {
+                let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+                match held.as_mut() {
+                    Some(h) => h.merge(p),
+                    None => *held = Some(p),
+                }
+                true
+            }
+            Err(_) => {
+                self.exhausted.store(true, Ordering::Release);
+                false
+            }
+        }
     }
 
     /// The budget refused this request's body.
@@ -999,17 +1035,34 @@ mod tests {
         ));
     }
 
+    /// Admission checks a declared length without keeping room; the bytes
+    /// that arrive are charged and held until the budget is dropped, and a
+    /// declared length that does not fit waits, then gets 503.
     #[tokio::test(start_paused = true)]
-    async fn budget_reserves_and_refuses() {
+    async fn budget_admits_charges_arrivals_and_refuses() {
+        use http_body_util::BodyExt;
         let sem = Arc::new(Semaphore::new(4));
         let a = BodyBudget::new(Some(sem.clone()));
-        a.reserve(3 * 1024, 0).await.unwrap_err(); // larger than a 0 MiB budget
-        a.reserve(3 * 1024, 1).await.unwrap();
-        assert_eq!(sem.available_permits(), 1);
+        a.admit(3 * 1024, 0).await.unwrap_err(); // larger than a 0 MiB budget
+        a.admit(3 * 1024, 1).await.unwrap();
+        assert_eq!(
+            sem.available_permits(),
+            4,
+            "a declared length holds nothing"
+        );
+        let body = a.wrap(Body::from(vec![0u8; 3 * 1024]));
+        assert_eq!(body.collect().await.unwrap().to_bytes().len(), 3 * 1024);
+        assert_eq!(sem.available_permits(), 1, "arrived bytes are held");
         let b = BodyBudget::new(Some(sem.clone()));
-        let e = b.reserve(2 * 1024, 1).await.unwrap_err();
+        let e = b.admit(2 * 1024, 1).await.unwrap_err();
         assert_eq!(e.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(e.retry_after_s, Some(2));
+        assert!(b.exhausted());
+        // Without a declared length the arrival itself is refused.
+        let c = BodyBudget::new(Some(sem.clone()));
+        let err = c.wrap(Body::from(vec![0u8; 2 * 1024])).collect().await;
+        assert!(err.is_err());
+        assert!(c.exhausted());
         drop(a);
         assert_eq!(sem.available_permits(), 4);
     }
