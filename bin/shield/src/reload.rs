@@ -57,6 +57,24 @@ use shield_proxy::{AppState, LiveState};
 
 use crate::preflight::{MediaCheck, Preflight};
 
+/// The outcome of a reload for systemd's status line (one line).
+fn reload_outcome(r: &ReloadReport) -> String {
+    match r.outcome {
+        ReloadOutcome::Applied if r.restart_required.is_empty() => {
+            format!("applied ({} setting(s) changed)", r.applied.len())
+        }
+        ReloadOutcome::Applied => format!(
+            "applied ({} setting(s) changed; restart required for: {})",
+            r.applied.len(),
+            r.restart_required.join(", ")
+        ),
+        ReloadOutcome::Rejected => format!(
+            "REJECTED, the running configuration stays: {}",
+            r.error.as_deref().unwrap_or("see the log")
+        ),
+    }
+}
+
 /// Startup budget of the DNS checks of webhook targets, also used on reload.
 const NOTIFY_VET_BUDGET: Duration = Duration::from_secs(3);
 
@@ -204,6 +222,7 @@ impl Controller {
         trigger: String,
     ) -> ReloadReport {
         let started = Instant::now();
+        crate::service::reloading();
         tracing::info!(trigger = %trigger, config = %self.path.display(), "reloading the configuration");
         let job = {
             let path = self.path.clone();
@@ -294,6 +313,7 @@ impl Controller {
         drop(running);
         report.duration_ms = started.elapsed().as_millis() as u64;
         self.record(&report).await;
+        crate::service::reloaded(&reload_outcome(&report));
         report
     }
 
@@ -565,4 +585,36 @@ fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// systemd's status line after a reload says what happened, in one
+    /// line.
+    #[test]
+    fn reload_outcome_for_the_status_line() {
+        let mut r = ReloadReport {
+            outcome: ReloadOutcome::Applied,
+            trigger: "sighup".into(),
+            config: "/etc/shield/shield.yaml".into(),
+            applied: vec!["auto_block.strike_threshold".into()],
+            restart_required: Vec::new(),
+            warnings: Vec::new(),
+            error: None,
+            duration_ms: 3,
+        };
+        assert_eq!(reload_outcome(&r), "applied (1 setting(s) changed)");
+        r.restart_required = vec!["upstream.url".into()];
+        assert_eq!(
+            reload_outcome(&r),
+            "applied (1 setting(s) changed; restart required for: upstream.url)"
+        );
+        r.outcome = ReloadOutcome::Rejected;
+        r.error = Some("invalid configuration:\n  - listen.api: bad".into());
+        let s = crate::service::one_line(&reload_outcome(&r));
+        assert!(s.starts_with("REJECTED, the running configuration stays: invalid"));
+        assert!(!s.contains('\n'));
+    }
 }

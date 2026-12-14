@@ -1210,6 +1210,12 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<i32> {
     if let Some(cfg) = &cfg {
         checks.extend(check_addresses(cfg));
         checks.extend(check_files(cfg, &path));
+        #[cfg(unix)]
+        if let Some(w) =
+            crate::provision::stop_timeout_warning(cfg, &path, &crate::provision::Layout::system())
+        {
+            checks.push(check("service.stop_timeout", Status::Warn, w));
+        }
         checks.push(check_media(cfg));
         checks.extend(rt.block_on(check_kernel_drop(cfg)));
         // The service account's configuration checked by root: its

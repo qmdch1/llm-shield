@@ -548,6 +548,9 @@ pub struct UnitInfo {
     pub models_dir: Option<PathBuf>,
     /// `ReadWritePaths=`.
     pub rw_paths: Vec<PathBuf>,
+    /// `TimeoutStopSec=` (or `TimeoutSec=`) when set: `Some(None)` is no
+    /// limit (`infinity`, `0`).
+    pub timeout_stop: Option<Option<Duration>>,
 }
 
 impl UnitInfo {
@@ -600,6 +603,12 @@ impl UnitInfo {
                             }
                         }
                     }
+                    "TimeoutStopSec" | "TimeoutSec" if value.is_empty() => u.timeout_stop = None,
+                    "TimeoutStopSec" | "TimeoutSec" => {
+                        if let Some(t) = parse_timespan(value) {
+                            u.timeout_stop = Some(t);
+                        }
+                    }
                     "ReadWritePaths" if value.is_empty() => u.rw_paths.clear(),
                     "ReadWritePaths" => u.rw_paths.extend(
                         value
@@ -612,6 +621,139 @@ impl UnitInfo {
         }
         u
     }
+}
+
+/// A systemd time span (`45s`, `1min 30s`, `90`: seconds, `500ms`,
+/// `infinity`); `Some(None)` is no limit (`infinity`, `0`), `None` a value
+/// systemd would refuse.
+pub fn parse_timespan(value: &str) -> Option<Option<Duration>> {
+    let v = value.trim();
+    if v == "infinity" {
+        return Some(None);
+    }
+    let mut total = 0f64;
+    let mut rest = v;
+    let mut any = false;
+    while !rest.trim_start().is_empty() {
+        rest = rest.trim_start();
+        let num_end = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        let n: f64 = rest[..num_end].parse().ok()?;
+        rest = rest[num_end..].trim_start();
+        let unit_end = rest
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(rest.len());
+        let secs = match &rest[..unit_end] {
+            "" | "s" | "sec" | "second" | "seconds" => 1.0,
+            "us" | "usec" | "\u{b5}s" => 1e-6,
+            "ms" | "msec" => 1e-3,
+            "m" | "min" | "minute" | "minutes" => 60.0,
+            "h" | "hr" | "hour" | "hours" => 3600.0,
+            "d" | "day" | "days" => 86_400.0,
+            "w" | "week" | "weeks" => 604_800.0,
+            _ => return None,
+        };
+        rest = &rest[unit_end..];
+        total += n * secs;
+        any = true;
+    }
+    if !any {
+        return None;
+    }
+    Some((total > 0.0).then(|| Duration::from_secs_f64(total)))
+}
+
+/// systemd's stop timeout when the unit sets none (`DefaultTimeoutStopSec=`).
+const DEFAULT_TIMEOUT_STOP: Duration = Duration::from_secs(90);
+/// What a stop takes beyond `listen.shutdown_grace_s` (saving state, the
+/// last log lines, the runtime's own shutdown).
+const STOP_MARGIN: Duration = Duration::from_secs(5);
+
+/// The installed `shield.service` systemd uses (the first of
+/// [`Layout::units`]) with its drop-ins.
+#[cfg(unix)]
+pub fn installed_unit(layout: &Layout) -> Option<(PathBuf, UnitInfo)> {
+    let path = layout.units.iter().find(|p| p.is_file())?.clone();
+    let texts = unit_texts(&path, &layout.drop_ins).ok()?;
+    let info = UnitInfo::parse(texts.iter().map(String::as_str));
+    Some((path, info))
+}
+
+/// The unit's text and its drop-ins' (sorted by name).
+#[cfg(unix)]
+fn unit_texts(unit: &Path, drop_ins: &Path) -> std::io::Result<Vec<String>> {
+    let mut texts = vec![crate::fsafe::read_to_string_limited(unit, 1 << 20)?];
+    if let Ok(rd) = std::fs::read_dir(drop_ins) {
+        let mut files: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "conf"))
+            .collect();
+        files.sort();
+        for f in files {
+            texts.push(crate::fsafe::read_to_string_limited(&f, 1 << 20)?);
+        }
+    }
+    Ok(texts)
+}
+
+/// Why systemd would kill Shield in the middle of its shutdown: the unit
+/// that runs `config_path` stops it after less than
+/// `listen.shutdown_grace_s` plus [`STOP_MARGIN`]. `None` when it fits or
+/// no installed unit runs this configuration.
+#[cfg(unix)]
+pub fn stop_timeout_warning(
+    cfg: &shield_config::Config,
+    config_path: &Path,
+    layout: &Layout,
+) -> Option<String> {
+    let (unit, info) = installed_unit(layout)?;
+    let runs = info.config.clone().unwrap_or_else(|| layout.config.clone());
+    let same = match (std::fs::metadata(&runs), std::fs::metadata(config_path)) {
+        (Ok(a), Ok(b)) => {
+            use std::os::unix::fs::MetadataExt as _;
+            (a.dev(), a.ino()) == (b.dev(), b.ino())
+        }
+        _ => runs == config_path,
+    };
+    if !same {
+        return None;
+    }
+    stop_timeout_problem(cfg.listen.shutdown_grace_s, info.timeout_stop, &unit)
+}
+
+/// [`stop_timeout_warning`] for a grace and the unit's setting.
+fn stop_timeout_problem(
+    grace_s: u64,
+    timeout_stop: Option<Option<Duration>>,
+    unit: &Path,
+) -> Option<String> {
+    let (limit, how) = match timeout_stop {
+        Some(None) => return None,
+        Some(Some(t)) => (t, format!("TimeoutStopSec={}s", t.as_secs())),
+        None => (
+            DEFAULT_TIMEOUT_STOP,
+            format!(
+                "systemd's default stop timeout ({} s; the unit sets no TimeoutStopSec=)",
+                DEFAULT_TIMEOUT_STOP.as_secs()
+            ),
+        ),
+    };
+    let need = Duration::from_secs(grace_s) + STOP_MARGIN;
+    (need > limit).then(|| {
+        format!(
+            "listen.shutdown_grace_s is {grace_s} s, but {} stops Shield after {how}: Shield \
+             needs up to {} s to drain in-flight requests and save its state, so systemd would \
+             kill it in the middle of draining (SIGKILL). Lower listen.shutdown_grace_s to {} or \
+             less, or raise the stop timeout: systemctl edit shield, then [Service] \
+             TimeoutStopSec={}s",
+            unit.display(),
+            need.as_secs(),
+            limit.saturating_sub(STOP_MARGIN).as_secs(),
+            need.as_secs() + 10
+        )
+    })
 }
 
 // ----------------------------------------------------------------- steps
@@ -969,19 +1111,7 @@ impl<H: Host> Run<'_, H> {
 
     /// The unit's text and its drop-ins' (sorted).
     fn unit_texts(&self, unit: &Path) -> std::io::Result<Vec<String>> {
-        let mut texts = vec![crate::fsafe::read_to_string_limited(unit, 1 << 20)?];
-        if let Ok(rd) = std::fs::read_dir(&self.layout.drop_ins) {
-            let mut files: Vec<PathBuf> = rd
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|x| x == "conf"))
-                .collect();
-            files.sort();
-            for f in files {
-                texts.push(crate::fsafe::read_to_string_limited(&f, 1 << 20)?);
-            }
-        }
-        Ok(texts)
+        unit_texts(unit, &self.layout.drop_ins)
     }
 
     fn service_active(&mut self) -> Flow<bool> {
@@ -2881,6 +3011,118 @@ mod tests {
         );
         assert_eq!(r.exit, 1);
         assert!(text.contains("[FAIL] preflight: --tls-cert"), "{text}");
+    }
+
+    #[test]
+    fn timespans_like_systemd() {
+        let s = |v: &str| parse_timespan(v);
+        assert_eq!(s("45s"), Some(Some(Duration::from_secs(45))));
+        assert_eq!(s("45"), Some(Some(Duration::from_secs(45))));
+        assert_eq!(s("1min 30s"), Some(Some(Duration::from_secs(90))));
+        assert_eq!(s("1m30s"), Some(Some(Duration::from_secs(90))));
+        assert_eq!(s("2min"), Some(Some(Duration::from_secs(120))));
+        assert_eq!(s("1h"), Some(Some(Duration::from_secs(3600))));
+        assert_eq!(s("500ms"), Some(Some(Duration::from_millis(500))));
+        assert_eq!(s("infinity"), Some(None));
+        assert_eq!(s("0"), Some(None));
+        for bad in ["", "abc", "5 parsecs", "-1s"] {
+            assert_eq!(s(bad), None, "{bad}");
+        }
+    }
+
+    /// `shield --check` and `shield doctor` warn when the unit that runs
+    /// the configuration stops Shield before it can drain.
+    #[test]
+    fn a_stop_timeout_shorter_than_the_grace_is_reported() {
+        let sys = Sys::new();
+        sys.packaged_unit();
+        std::fs::create_dir_all(sys.layout.config.parent().unwrap()).unwrap();
+        let load = |grace: u64| {
+            let text = format!(
+                "upstream: {{ url: 'http://127.0.0.1:1' }}\nauth: {{ required: false }}\nlisten: {{ shutdown_grace_s: {grace} }}\n"
+            );
+            std::fs::write(&sys.layout.config, &text).unwrap();
+            crate::fsafe::parse_config(&text).unwrap()
+        };
+        // The shipped unit (TimeoutStopSec=45s) and the default grace.
+        let cfg = load(25);
+        assert_eq!(
+            stop_timeout_warning(&cfg, &sys.layout.config, &sys.layout),
+            None
+        );
+        let cfg = load(60);
+        let w = stop_timeout_warning(&cfg, &sys.layout.config, &sys.layout).unwrap();
+        assert!(w.contains("listen.shutdown_grace_s is 60 s"), "{w}");
+        assert!(w.contains("TimeoutStopSec=45s"), "{w}");
+        assert!(w.contains("needs up to 65 s"), "{w}");
+        assert!(
+            w.contains("Lower listen.shutdown_grace_s to 40 or less"),
+            "{w}"
+        );
+        assert!(w.contains("TimeoutStopSec=75s"), "{w}");
+        // A drop-in raises it: fits.
+        std::fs::create_dir_all(&sys.layout.drop_ins).unwrap();
+        std::fs::write(
+            sys.layout.drop_ins.join("timeout.conf"),
+            "[Service]\nTimeoutStopSec=2min\n",
+        )
+        .unwrap();
+        assert_eq!(
+            stop_timeout_warning(&cfg, &sys.layout.config, &sys.layout),
+            None
+        );
+        // Another configuration than the unit's: not its business.
+        let other = sys.root.join("other.yaml");
+        std::fs::write(&other, "x").unwrap();
+        std::fs::remove_file(sys.layout.drop_ins.join("timeout.conf")).unwrap();
+        assert_eq!(stop_timeout_warning(&cfg, &other, &sys.layout), None);
+        assert!(stop_timeout_warning(&cfg, &sys.layout.config, &sys.layout).is_some());
+        // No limit, or systemd's default of 90 s.
+        let unit = Path::new("/u");
+        assert_eq!(stop_timeout_problem(600, Some(None), unit), None);
+        assert_eq!(stop_timeout_problem(80, None, unit), None);
+        let w = stop_timeout_problem(86, None, unit).unwrap();
+        assert!(w.contains("default stop timeout (90 s"), "{w}");
+    }
+
+    /// The shipped unit: readiness notification, no restart on a refused
+    /// configuration, a start timeout that covers loading the models, a
+    /// stop timeout that covers the default grace, the watchdog offered
+    /// but off.
+    #[test]
+    fn the_shipped_unit_supervises_the_service() {
+        let text = crate::init::unit_text(
+            Path::new("/usr/bin/shield"),
+            Path::new("/etc/shield/shield.yaml"),
+            Path::new("/var/lib/shield"),
+        )
+        .unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        for want in [
+            "Type=notify",
+            "NotifyAccess=main",
+            "Restart=on-failure",
+            "RestartPreventExitStatus=78",
+            "TimeoutStartSec=300s",
+            "TimeoutStopSec=45s",
+            "ExecReload=/bin/kill -HUP $MAINPID",
+            "#WatchdogSec=30s",
+            "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
+        ] {
+            assert!(lines.contains(&want), "missing {want:?}");
+        }
+        assert!(!lines.iter().any(|l| l.starts_with("WatchdogSec=")));
+        assert_eq!(
+            crate::service::EX_CONFIG.to_string(),
+            "78",
+            "RestartPreventExitStatus= of the unit"
+        );
+        let u = UnitInfo::parse(std::iter::once(text.as_str()));
+        assert_eq!(u.timeout_stop, Some(Some(Duration::from_secs(45))));
+        assert_eq!(
+            stop_timeout_problem(25, u.timeout_stop, Path::new("/u")),
+            None
+        );
     }
 
     #[test]

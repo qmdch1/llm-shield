@@ -1,19 +1,29 @@
 # LLM Shield systemd unit.
 #
-#   useradd --system --no-create-home --shell /usr/sbin/nologin shield
-#   shield init --detect --systemd        # as root: writes config, data dir and this unit
-#   systemctl daemon-reload && systemctl enable --now shield
+# The rpm, the deb and the offline installer install this unit; then, as root:
+#   shield setup --upstream http://127.0.0.1:11434     # your model server, or --detect
+# (account, configuration, ownership, check, enable and start, self-test).
+# By hand: useradd --system --no-create-home --shell /usr/sbin/nologin shield,
+# shield init --detect --systemd, systemctl daemon-reload && systemctl enable --now shield.
 [Unit]
 Description=LLM Shield security reverse proxy
 Documentation=https://github.com/qmdch1/llm-shield
 After=network-online.target
 Wants=network-online.target
-# Never give up restarting: without this, ~5 failed starts in 10 s leave the unit
-# in start-limit-hit and the LLM unreachable until an operator intervenes.
+# Never give up restarting after a failure that can go away (a port still in
+# use, a network address not up yet): without this, ~5 failed starts in 10 s
+# leave the unit in start-limit-hit and the LLM unreachable until an operator
+# intervenes. A start refused by the configuration is not restarted at all
+# (RestartPreventExitStatus= below).
 StartLimitIntervalSec=0
 
 [Service]
-Type=simple
+# Shield tells systemd when it is ready (every listener bound, the
+# configuration active), when it reloads and when it stops: `systemctl start`
+# returns once Shield serves, or fails with the reason, and `systemctl status`
+# shows its status line (addresses, mode, degraded components).
+Type=notify
+NotifyAccess=main
 User=shield
 Group=shield
 ExecStart=/usr/local/bin/shield --config /etc/shield/shield.yaml --log-format json
@@ -24,8 +34,29 @@ ExecStart=/usr/local/bin/shield --config /etc/shield/shield.yaml --log-format js
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5s
-# Graceful drain of in-flight streams takes up to ~25-30 s.
+# A configuration that does not load, and every other reason `shield --check`
+# gives for refusing to start, end the start with exit status 78: restarting
+# cannot help, so the unit stays failed with the reason in `systemctl status`.
+# Fix it, then `systemctl restart shield`. Every other failure is restarted.
+RestartPreventExitStatus=78
+# The start loads and verifies the media inspection models (about 1 GB; more
+# with additional OCR scripts) and migrates the history database: allow for a
+# slow disk.
+TimeoutStartSec=300s
+# The stop drains in-flight requests for up to listen.shutdown_grace_s (25 s
+# by default) and then saves state; `shield --check` and `shield doctor` warn
+# when the configured grace does not fit in this timeout.
 TimeoutStopSec=45s
+# Watchdog, off by default. With WatchdogSec= systemd restarts Shield when its
+# request-handling runtime stops running tasks for that long (a deadlock,
+# every worker stuck). Shield reports every quarter of the interval while the
+# runtime runs; a busy Shield, slow clients or an unreachable model server do
+# not stop the reports. To enable it, uncomment the line (or put it in a
+# drop-in: systemctl edit shield); below 10s, heavy CPU contention can cause
+# needless restarts.
+#WatchdogSec=30s
+# Two descriptors per client connection (inbound.http.max_connections, 8192 by
+# default) plus listeners, the history database and logs.
 LimitNOFILE=65536
 # No core dumps: a core file would contain prompts and keys.
 LimitCORE=0
@@ -51,6 +82,7 @@ RestrictRealtime=yes
 RestrictNamespaces=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
+# AF_UNIX is also how Shield reaches systemd's notification socket.
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 SystemCallArchitectures=native
 SystemCallFilter=@system-service

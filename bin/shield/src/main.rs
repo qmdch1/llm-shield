@@ -19,6 +19,7 @@ mod models;
 mod preflight;
 mod provision;
 mod reload;
+mod service;
 mod setup;
 mod totp_cmd;
 
@@ -282,8 +283,13 @@ async fn build_registry(
     // Sinks: history first (the outbox), then syslog, then the log. Access
     // records: the history store (`request_log`), and syslog when
     // `siem.access_log` is on.
-    let mut registry = shield_detect::register(Registry::new(), cfg)?
-        .with_policy(Arc::new(shield_policy::WeightedPolicy::new(cfg)?))
+    // Invalid detector, policy, DLP or guard settings refuse the start
+    // (`shield --check` reports them the same way): exit status 78.
+    let mut registry = shield_detect::register(Registry::new(), cfg)
+        .map_err(service::refused)?
+        .with_policy(Arc::new(
+            shield_policy::WeightedPolicy::new(cfg).map_err(service::refused)?,
+        ))
         .with_blocklist(auto_block.clone())
         .with_sink(history_sink.clone())
         .with_recorder(history_sink.clone());
@@ -294,13 +300,17 @@ async fn build_registry(
         }
     }
     let registry = registry.with_sink(Arc::new(TracingSink));
-    let registry = register_dlp(registry, &cfg.response_dlp, pf, degraded)?;
+    let registry =
+        register_dlp(registry, &cfg.response_dlp, pf, degraded).map_err(service::refused)?;
     // Request-side DLP (`inbound.dlp`): personal data, credentials and
     // keywords in prompts. Nothing is registered while it is off.
-    let registry =
-        shield_dlp::register_prompt(registry, &cfg.inbound.dlp).context("inbound.dlp")?;
+    let registry = shield_dlp::register_prompt(registry, &cfg.inbound.dlp)
+        .context("inbound.dlp")
+        .map_err(service::refused)?;
     let (nd, nm) = (registry.detectors.len(), registry.response_moderators.len());
-    let registry = shield_guard::register(registry, cfg).context("guard model")?;
+    let registry = shield_guard::register(registry, cfg)
+        .context("guard model")
+        .map_err(service::refused)?;
     let guard = reload::GuardParts {
         detectors: registry.detectors.get(nd..).unwrap_or_default().to_vec(),
         moderators: registry
@@ -686,6 +696,9 @@ async fn signal_loop(
         }
     };
     let _ = started.set(Instant::now());
+    service::stopping(&format!(
+        "stopping ({first}): draining in-flight requests for up to {grace_s} s"
+    ));
     tracing::info!(
         signal = first,
         grace_s,
@@ -709,6 +722,30 @@ async fn signal_loop(
 }
 
 fn main() -> anyhow::Result<()> {
+    let result = cli_main();
+    if let Err(e) = &result {
+        if service::is_refused(e) {
+            exit_refused(e);
+        }
+    }
+    result
+}
+
+/// A start refused because of the configuration: the reason on stderr
+/// (the journal) and in systemd's status line, exit status 78
+/// ([`service::EX_CONFIG`]; the shipped unit does not restart on it).
+fn exit_refused(e: &anyhow::Error) -> ! {
+    eprintln!("Error: {e:?}");
+    service::status(&format!(
+        "refusing to start (exit status {}, no automatic restart): {e:#}; fix it, then \
+         systemctl restart shield",
+        service::EX_CONFIG
+    ));
+    logging::flush(Duration::from_millis(500));
+    std::process::exit(service::EX_CONFIG)
+}
+
+fn cli_main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     let config_path = match cli.command {
@@ -780,8 +817,18 @@ fn main() -> anyhow::Result<()> {
     }
 
     let _log = init_tracing(cli.log_format);
-    let config = fsafe::load_config(&config_path)
-        .with_context(|| format!("loading {}", config_path.display()))?;
+    let config = match fsafe::load_config(&config_path) {
+        Ok(c) => c,
+        // `--check` keeps its exit status (1); a start does not restart
+        // on a configuration that does not load.
+        Err(e) if cli.check => {
+            return Err(e).with_context(|| format!("loading {}", config_path.display()))
+        }
+        Err(e) => {
+            return Err(service::refused(e))
+                .with_context(|| format!("loading {}", config_path.display()))
+        }
+    };
     if cli.check {
         return check(&config_path, &config);
     }
@@ -843,7 +890,10 @@ fn serve(path: &Path, mut config: Config) -> anyhow::Result<()> {
         for f in &pf.fatal {
             tracing::error!("{f}");
         }
-        anyhow::bail!("refusing to start: {}", pf.fatal.join("; "));
+        return Err(service::refused(anyhow::anyhow!(
+            "refusing to start: {}",
+            pf.fatal.join("; ")
+        )));
     }
     tracing::info!(config = %path.display(), "configuration loaded");
     fdlimit::apply(&mut config);
@@ -886,6 +936,9 @@ async fn run(path: &Path, config: Config, pf: Preflight) -> anyhow::Result<()> {
     // Handlers first: from here on SIGHUP no longer terminates the process
     // and an early SIGTERM is not lost.
     let signals = Signals::new();
+    // systemd's watchdog (`WatchdogSec=` in the unit): fed from a thread
+    // while this runtime runs its tasks.
+    let _watchdog = service::Watchdog::start();
     let config = Arc::new(config);
     let mut degraded: Degraded = Vec::new();
     for (component, why) in &pf.disabled {
@@ -1114,6 +1167,15 @@ async fn run(path: &Path, config: Config, pf: Preflight) -> anyhow::Result<()> {
         })
     });
 
+    // Every listener is bound and the configuration is active: systemd
+    // (`Type=notify`) lets `systemctl start` return now.
+    service::ready(&ready_status(
+        &config,
+        tls.is_some(),
+        admin_task.is_some(),
+        egress_task.is_some(),
+        &degraded,
+    ));
     let started = Arc::new(OnceLock::new());
     let signal_task = tokio::spawn(signal_loop(
         signals,
@@ -1191,6 +1253,37 @@ async fn run(path: &Path, config: Config, pf: Preflight) -> anyhow::Result<()> {
     result?;
     tracing::info!(shutdown_ms = t0.elapsed().as_millis() as u64, "stopped");
     Ok(())
+}
+
+/// The status line of the running service (`systemctl status shield`):
+/// listening addresses, mode, degraded components.
+fn ready_status(cfg: &Config, tls: bool, admin: bool, egress: bool, degraded: &Degraded) -> String {
+    let mut s = format!(
+        "listening on {} ({})",
+        cfg.listen.api,
+        if tls { "TLS" } else { "plain HTTP" }
+    );
+    if let Some(a) = cfg.listen.admin.filter(|_| admin) {
+        s.push_str(&format!(", admin {a}"));
+    }
+    if let Some(e) = cfg.listen.egress.filter(|_| egress) {
+        s.push_str(&format!(", egress {e}"));
+    }
+    s.push_str(match cfg.mode {
+        shield_config::Mode::Enforce => "; mode enforce",
+        shield_config::Mode::Shadow => "; mode shadow (record only)",
+    });
+    if degraded.is_empty() {
+        s.push_str("; all components running");
+    } else {
+        let mut names: Vec<&str> = degraded.iter().map(|(c, _)| *c).collect();
+        names.dedup();
+        s.push_str(&format!(
+            "; degraded: {} (see the log or /admin/status)",
+            names.join(", ")
+        ));
+    }
+    s
 }
 
 /// What the admin listener shows when it is not running.
