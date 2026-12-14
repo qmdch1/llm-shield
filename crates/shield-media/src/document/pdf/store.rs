@@ -359,13 +359,33 @@ impl<'a> Store<'a> {
                 }
             }
             let offset = self.entries[si].offset;
+            // Each member is parsed only up to the next member's offset (the
+            // layout the format prescribes): every byte of the stream is
+            // parsed at most once, and an offset at most once.
+            let mut starts: Vec<usize> = pairs
+                .iter()
+                .filter_map(|&(_, off)| first.checked_add(off).filter(|&a| a < data.len()))
+                .collect();
+            starts.sort_unstable();
+            starts.dedup();
+            let mut taken = vec![false; starts.len()];
             for (k, (num, off)) in pairs.into_iter().enumerate() {
+                cx.tick("pdf:objstm")?;
                 let Some(at) = first.checked_add(off).filter(|&a| a < data.len()) else {
                     continue;
                 };
-                let mut lx = Lexer::new(&data, at);
-                let obj = parse_obj(&mut lx, 0, self.max_depth).unwrap_or(Obj::Null);
-                self.obfuscated.append(&mut lx.obfuscated);
+                let slot = starts.partition_point(|&s| s < at);
+                let end = starts.get(slot + 1).copied().unwrap_or(data.len());
+                let obj = if std::mem::replace(&mut taken[slot], true) {
+                    // A second member at the same offset.
+                    self.anomalies.unparsable += 1;
+                    Obj::Null
+                } else {
+                    let mut lx = Lexer::new(&data[..end], at);
+                    let obj = parse_obj(&mut lx, 0, self.max_depth).unwrap_or(Obj::Null);
+                    self.obfuscated.append(&mut lx.obfuscated);
+                    obj
+                };
                 self.entries.push(Entry {
                     num,
                     gen: 0,
@@ -793,5 +813,91 @@ impl<'a> Store<'a> {
     /// number (earlier revisions, freed objects).
     pub(crate) fn is_current(&self, i: usize) -> bool {
         self.effective.get(&self.entries[i].num) == Some(&i)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::test_ctx;
+
+    fn nodes(o: &Obj) -> usize {
+        match o {
+            Obj::Array(a) => 1 + a.iter().map(nodes).sum::<usize>(),
+            Obj::Dict(d) => 1 + d.0.iter().map(|(_, v)| nodes(v)).sum::<usize>(),
+            _ => 1,
+        }
+    }
+
+    /// An object stream whose header lists `members` objects at the same
+    /// offset, in front of one array of `ints` integers.
+    fn objstm_pdf(members: usize, ints: usize, step: usize) -> Vec<u8> {
+        let mut head = String::new();
+        for k in 0..members {
+            head.push_str(&format!("{} {} ", 10 + k, k * step));
+        }
+        let first = head.len();
+        let body = format!("[{}]", "0 ".repeat(ints));
+        let stm = format!("{head}{body}");
+        let z = miniz_oxide::deflate::compress_to_vec_zlib(stm.as_bytes(), 9);
+        let mut out = b"%PDF-1.5\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n".to_vec();
+        out.extend(
+            format!(
+                "3 0 obj\n<< /Type /ObjStm /N {members} /First {first} /Filter /FlateDecode /Length {} >>\nstream\n",
+                z.len()
+            )
+            .as_bytes(),
+        );
+        out.extend(&z);
+        out.extend(b"\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n");
+        out
+    }
+
+    /// Every byte of an object stream is parsed at most once, whatever
+    /// offsets its header lists; well-formed members are all kept.
+    #[test]
+    fn object_stream_members_parse_each_byte_once() {
+        let ints = 10_000;
+        for (members, step) in [(1000, 0), (1000, 2)] {
+            let pdf = objstm_pdf(members, ints, step);
+            assert!(pdf.len() < 8 * 1024, "{}", pdf.len());
+            let total = test_ctx(|cx| {
+                let s = Store::open(&pdf, 0, cx).expect("store");
+                s.entries.iter().map(|e| nodes(&e.obj)).sum::<usize>()
+            });
+            // One array, plus a node per listed member.
+            assert!(
+                total <= ints + 2 * members + 16,
+                "{members}/{step}: {total} nodes"
+            );
+        }
+        // A well-formed stream keeps every member.
+        let mut head = String::new();
+        let mut body = String::new();
+        for k in 0..5 {
+            head.push_str(&format!("{} {} ", 10 + k, body.len()));
+            body.push_str(&format!("<< /K {k} /A [1 2 3] >> "));
+        }
+        let stm = format!("{head}{body}");
+        let mut pdf = b"%PDF-1.5\n".to_vec();
+        pdf.extend(
+            format!(
+                "3 0 obj\n<< /Type /ObjStm /N 5 /First {} /Length {} >>\nstream\n{stm}\nendstream\nendobj\n",
+                head.len(),
+                stm.len()
+            )
+            .as_bytes(),
+        );
+        test_ctx(|cx| {
+            let s = Store::open(&pdf, 0, cx).expect("store");
+            for k in 0..5u32 {
+                let d = s.get(10 + k).and_then(Entry::dict).expect("member");
+                assert_eq!(d.get(b"K").and_then(Obj::as_int), Some(i64::from(k)));
+                assert_eq!(
+                    d.get(b"A").and_then(Obj::as_array).map(<[Obj]>::len),
+                    Some(3)
+                );
+            }
+        });
     }
 }
