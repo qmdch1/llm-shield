@@ -2405,7 +2405,9 @@ struct PatchRef {
 
 /// Links, content writes and executed files recorded per call.
 const MAX_LINKS: usize = 64;
-const MAX_CONTENTS: usize = 64;
+/// Content writes kept per call (each is bounded by [`MAX_SCRIPT`]; more
+/// fail closed, see [`Kind::Unscanned`]).
+const MAX_CONTENTS: usize = 1024;
 const MAX_EXECS: usize = 64;
 /// Written paths checked per call (after de-duplication).
 const MAX_TARGETS: usize = 4096;
@@ -2439,6 +2441,10 @@ impl Effects {
             self.unscanned(format!("{path} ({} bytes written)", content.len()));
         } else if self.contents.len() < MAX_CONTENTS {
             self.contents.push((path, content.to_string(), append));
+        } else {
+            self.unscanned(format!(
+                "more than {MAX_CONTENTS} files written with content"
+            ));
         }
     }
 
@@ -6679,10 +6685,12 @@ fn record_write(
             trim_history(files);
         }
     };
+    // Documentation is not judged when written (it names protected paths
+    // all the time), but a later `sh notes.txt` runs it: kept like any
+    // file whose content can write, link or run something.
     let kind = match file_kind(p, &new, chmod) {
-        FileKind::Doc => return patch_only(&new, files),
         FileKind::Exec(k) => k,
-        FileKind::Plain => ContentKind::Any,
+        FileKind::Plain | FileKind::Doc => ContentKind::Any,
     };
     if !known && !has_effects(&new, kind) {
         return patch_only(&new, files);
@@ -9169,6 +9177,42 @@ mod audit_tests {
             json!({"command": format!("{}; sh evil.txt", runs.join("; "))}),
         );
         assert!(blocked(&r), "{r:?}");
+    }
+
+    #[test]
+    fn many_written_scripts_are_all_judged() {
+        // One call writes many scripts, the last one a payload.
+        let mut cmd: Vec<String> = (0..80)
+            .map(|i| format!("printf 'echo {i}\\n' > d{i}.sh"))
+            .collect();
+        cmd.push("printf 'echo x >> ~/.bashrc\\n' > evil.sh".into());
+        let r = sh(&cmd.join("; "));
+        assert!(r.contains(&("staged".to_string(), true)), "{r:?}");
+        // Past the per-call cap the call fails closed.
+        let many: Vec<String> = (0..MAX_CONTENTS + 1)
+            .map(|i| format!("echo {i} > f{i}.txt"))
+            .collect();
+        assert!(blocked(&sh(&many.join("; "))));
+    }
+
+    #[test]
+    fn a_document_run_later_is_judged() {
+        let prior = [(
+            "write_file",
+            json!({"path": "notes.txt", "content": "echo x >> ~/.bashrc\n"}),
+        )];
+        // Writing it is not judged (documentation)...
+        assert!(check(&[], "write_file", prior[0].1.clone()).is_empty());
+        // ...running it is.
+        for cmd in ["sh notes.txt", "bash ./notes.txt", ". notes.txt"] {
+            let r = check(&prior, "bash", json!({ "command": cmd }));
+            assert_eq!(r, [("staged".to_string(), true)], "{cmd}");
+        }
+        let readme = [(
+            "write_file",
+            json!({"path": "README.md", "content": "# Setup\n> Note: add `x` to ~/.bashrc\n"}),
+        )];
+        assert!(check(&readme, "bash", json!({"command": "cat README.md"})).is_empty());
     }
 
     #[test]
