@@ -39,6 +39,16 @@ use crate::toolguard::{self, ToolPolicy};
 
 /// Upper bound for an accumulated identifier field (tool name / call id).
 const MAX_IDENT_BYTES: usize = 4096;
+/// Tool calls one choice may carry. Each has its own inspector chain and
+/// identifier state, so an upstream that opens more is refused instead of
+/// growing them without limit (`response_too_many_tool_calls`). Parallel
+/// tool calls of real models come in tens. (A constant; a configuration
+/// key would be `stream.max_tool_calls_per_choice`.)
+pub(crate) const MAX_TOOL_CALLS: usize = 1024;
+/// Choices one streamed response may carry (each has its own inspection
+/// state; `response_too_many_choices`). Requests ask for a few (`n`), a
+/// Responses API stream has one per output item.
+pub(crate) const MAX_STREAM_CHOICES: usize = 1024;
 
 const TOP_LEVEL_KEYS: &[&str] = &[
     "id",
@@ -212,6 +222,8 @@ pub(crate) struct ChoiceState {
     idents: BTreeMap<IdentKey, String>,
     /// Identifier keys whose shadow-mode findings were already recorded.
     ident_reported: Vec<IdentKey>,
+    /// Tool-call indices seen (at most [`MAX_TOOL_CALLS`]).
+    tool_calls: std::collections::BTreeSet<u64>,
     pub finished: bool,
 }
 
@@ -225,8 +237,28 @@ impl ChoiceState {
             fields: BTreeMap::new(),
             idents: BTreeMap::new(),
             ident_reported: Vec::new(),
+            tool_calls: std::collections::BTreeSet::new(),
             finished: false,
         }
+    }
+
+    /// Admits tool call `i` of this choice: a call beyond
+    /// [`MAX_TOOL_CALLS`] refuses the response, in every mode (a bound on
+    /// Shield's own state, not an inspection result).
+    pub fn admit_tool_call(
+        &mut self,
+        i: u64,
+        tracker: &mut ResponseTracker,
+    ) -> Result<(), Blocked> {
+        if self.tool_calls.contains(&i) {
+            return Ok(());
+        }
+        if self.tool_calls.len() >= MAX_TOOL_CALLS {
+            protocol_finding(tracker, "response_too_many_tool_calls");
+            return Err(Blocked);
+        }
+        self.tool_calls.insert(i);
+        Ok(())
     }
 
     pub fn is_passthrough(&self) -> bool {
@@ -245,6 +277,9 @@ impl ChoiceState {
         shadow: bool,
         tracker: &mut ResponseTracker,
     ) -> Result<String, Blocked> {
+        if let FieldKey::ToolArgs(i) = key {
+            self.admit_tool_call(i, tracker)?;
+        }
         let ci = self.fields.entry(key).or_insert_with(|| match key {
             // Tool-call arguments are code for a program, never rendered:
             // DLP keeps them intact (alert instead of rewrite).
@@ -301,6 +336,9 @@ impl ChoiceState {
         shadow: bool,
         tracker: &mut ResponseTracker,
     ) -> Result<(), Blocked> {
+        if let IdentKey::ToolName(i) | IdentKey::ToolId(i) = key {
+            self.admit_tool_call(i, tracker)?;
+        }
         let acc = self.idents.entry(key).or_default();
         acc.push_str(fragment);
         if acc.len() > MAX_IDENT_BYTES {
@@ -534,7 +572,7 @@ impl CombinedScan {
 }
 
 /// Records a proxy-side protocol finding (the response is treated as blocked).
-fn protocol_finding(tracker: &mut ResponseTracker, rule: &str) {
+pub(crate) fn protocol_finding(tracker: &mut ResponseTracker, rule: &str) {
     tracker.findings.push(Finding::deterministic(
         "shield.proxy",
         rule.to_string(),

@@ -241,3 +241,276 @@ async fn responses_upstream_ids_of_one_principal() {
     assert_eq!(get(&h, OTHER_KEY, b["id"].as_str().unwrap()).await.0, 200);
     assert_eq!(get(&h, OTHER_KEY, a["id"].as_str().unwrap()).await.0, 404);
 }
+
+// ---------------------------------------------------------------- chat harness
+
+use std::sync::Mutex;
+
+use axum::extract::State;
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::Router;
+use shield_config::Config;
+use shield_core::MemorySink;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+
+/// The next answer of the scripted upstream: content type and body.
+#[derive(Default)]
+struct Raw {
+    reply: Mutex<(String, Vec<u8>)>,
+}
+
+async fn raw_reply(State(r): State<Arc<Raw>>) -> Response {
+    let (ct, body) = r.reply.lock().unwrap().clone();
+    ([("content-type", ct)], body).into_response()
+}
+
+/// A shield in front of a scripted chat / Ollama upstream.
+struct Chat {
+    url: String,
+    sink: MemorySink,
+    raw: Arc<Raw>,
+    client: reqwest::Client,
+    _tx: oneshot::Sender<()>,
+}
+
+async fn chat_shield(tweak: impl FnOnce(String) -> String, reg: Registry) -> Chat {
+    let raw = Arc::new(Raw::default());
+    let app = Router::new()
+        .route("/v1/chat/completions", post(raw_reply))
+        .route("/api/chat", post(raw_reply))
+        .route("/api/generate", post(raw_reply))
+        .with_state(raw.clone());
+    let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(up, app).await.unwrap() });
+    let yaml = tweak(common::base_yaml(up_addr));
+    let config = Arc::new(Config::from_yaml_str_with(&yaml, |_| None).expect("config"));
+    let sink = MemorySink::new();
+    let state = shield_proxy::AppState::new(config, reg.with_sink(Arc::new(sink.clone()))).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        shield_proxy::serve(listener, state, None, async {
+            let _ = rx.await;
+        })
+        .await
+        .unwrap();
+    });
+    Chat {
+        url: format!("http://{addr}"),
+        sink,
+        raw,
+        client: shield_proxy::tls::http_client_builder()
+            .no_proxy()
+            .build()
+            .unwrap(),
+        _tx: tx,
+    }
+}
+
+impl Chat {
+    fn script(&self, content_type: &str, body: impl Into<Vec<u8>>) {
+        *self.raw.reply.lock().unwrap() = (content_type.to_string(), body.into());
+    }
+
+    fn sse(&self, chunks: &[Value]) {
+        let mut body: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
+        body.push_str("data: [DONE]\n\n");
+        self.script("text/event-stream", body);
+    }
+
+    async fn post(&self, path: &str, body: Value) -> (u16, String) {
+        let r = self
+            .client
+            .post(format!("{}{path}", self.url))
+            .bearer_auth(CLIENT_KEY)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.text().await.unwrap_or_default())
+    }
+
+    async fn rules(&self) -> Vec<String> {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        self.sink
+            .events()
+            .iter()
+            .flat_map(|e| e.findings.iter().map(|f| f.rule_id.clone()))
+            .collect()
+    }
+}
+
+fn choice_chunk(index: u64, delta: Value, finish: Value) -> Value {
+    json!({"id":"c","object":"chat.completion.chunk","created":1,"model":"m",
+           "choices":[{"index":index,"delta":delta,"finish_reason":finish}]})
+}
+
+fn stream_request() -> Value {
+    json!({"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true})
+}
+
+/// Distinct choice indices and the last finish reason of a chat stream.
+fn stream_shape(text: &str) -> (std::collections::BTreeSet<u64>, Option<String>) {
+    let (chunks, _) = common::parse_sse(text);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut finish = None;
+    for c in &chunks {
+        for ch in c["choices"].as_array().into_iter().flatten() {
+            if let Some(i) = ch["index"].as_u64() {
+                seen.insert(i);
+            }
+            if let Some(f) = ch["finish_reason"].as_str() {
+                finish = Some(f.to_string());
+            }
+        }
+    }
+    (seen, finish)
+}
+
+// ---------------------------------------------------------------- stream state bounds
+
+/// Every choice of a stream has its own inspection state, so the number of
+/// choices an upstream may open in one response is bounded: a stream that
+/// opens more ends with `content_filter` instead of growing without limit.
+#[tokio::test]
+async fn stream_choice_count_is_bounded() {
+    let c = chat_shield(|y| y, needle(CANARY)(Registry::new())).await;
+    let chunks: Vec<Value> = (0..3000)
+        .map(|i| choice_chunk(i, json!({"content":"x"}), Value::Null))
+        .collect();
+    c.sse(&chunks);
+    let (status, text) = c.post("/v1/chat/completions", stream_request()).await;
+    assert_eq!(status, 200);
+    let (seen, finish) = stream_shape(&text);
+    assert!(seen.len() <= 1025, "{} choices forwarded", seen.len());
+    assert_eq!(finish.as_deref(), Some("content_filter"));
+    assert!(c
+        .rules()
+        .await
+        .iter()
+        .any(|r| r == "response_too_many_choices"));
+}
+
+/// The same bound for the tool calls of one choice, also when the tool
+/// guard (whose call limit would end such a stream first) is off.
+#[tokio::test]
+async fn stream_tool_call_count_is_bounded() {
+    let c = chat_shield(
+        |y| format!("{y}tool_guard:\n  enabled: false\n"),
+        needle(CANARY)(Registry::new()),
+    )
+    .await;
+    let chunks: Vec<Value> = (0..3000)
+        .map(|i| {
+            choice_chunk(
+                0,
+                json!({"tool_calls":[{"index":i,"id":format!("call_{i}"),"type":"function",
+                    "function":{"name":"f","arguments":"{}"}}]}),
+                Value::Null,
+            )
+        })
+        .collect();
+    c.sse(&chunks);
+    let (status, text) = c.post("/v1/chat/completions", stream_request()).await;
+    assert_eq!(status, 200);
+    let (chunks, _) = common::parse_sse(&text);
+    let calls: std::collections::BTreeSet<u64> = chunks
+        .iter()
+        .flat_map(|c| {
+            c["choices"][0]["delta"]["tool_calls"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter_map(|t| t["index"].as_u64())
+        .collect();
+    assert!(calls.len() <= 1024, "{} tool calls forwarded", calls.len());
+    let (_, finish) = stream_shape(&text);
+    assert_eq!(finish.as_deref(), Some("content_filter"));
+    assert!(c
+        .rules()
+        .await
+        .iter()
+        .any(|r| r == "response_too_many_tool_calls"));
+}
+
+/// Several choices and many tool calls within the bounds pass unchanged.
+#[tokio::test]
+async fn stream_choices_and_tool_calls_within_bounds_pass() {
+    let c = chat_shield(|y| y, needle(CANARY)(Registry::new())).await;
+    let mut chunks: Vec<Value> = (0..8)
+        .map(|i| choice_chunk(i, json!({"content":"hello"}), Value::Null))
+        .collect();
+    chunks.extend((0..64).map(|i| {
+        choice_chunk(
+            8,
+            json!({"tool_calls":[{"index":i,"id":format!("call_{i}"),"type":"function",
+                "function":{"name":"f","arguments":"{}"}}]}),
+            Value::Null,
+        )
+    }));
+    chunks.extend((0..9).map(|i| choice_chunk(i, json!({}), json!("stop"))));
+    c.sse(&chunks);
+    let (status, text) = c.post("/v1/chat/completions", stream_request()).await;
+    assert_eq!(status, 200);
+    let (seen, finish) = stream_shape(&text);
+    assert_eq!(seen.len(), 9, "{text}");
+    assert_eq!(finish.as_deref(), Some("stop"), "{text}");
+    assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+}
+
+/// A non-streamed message is bounded the same way (each tool call holds an
+/// inspector chain until the message is inspected).
+#[tokio::test]
+async fn json_tool_call_count_is_bounded() {
+    let c = chat_shield(
+        |y| format!("{y}tool_guard:\n  enabled: false\n"),
+        needle(CANARY)(Registry::new()),
+    )
+    .await;
+    let calls = |n: u64| -> Vec<Value> {
+        (0..n)
+            .map(|i| {
+                json!({"id":format!("call_{i}"),"type":"function",
+                "function":{"name":"f","arguments":"{}"}})
+            })
+            .collect()
+    };
+    let body = |n: u64| {
+        json!({"id":"c","object":"chat.completion","created":1,"model":"m",
+               "choices":[{"index":0,"finish_reason":"tool_calls",
+                 "message":{"role":"assistant","content":null,"tool_calls":calls(n)}}]})
+        .to_string()
+    };
+    let request = json!({"model":"m","messages":[{"role":"user","content":"hi"}]});
+
+    c.script("application/json", body(3000));
+    let (status, text) = c.post("/v1/chat/completions", request.clone()).await;
+    assert_eq!(status, 200, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        v["choices"][0]["finish_reason"], "content_filter",
+        "{text:.300}"
+    );
+    assert!(v["choices"][0]["message"].get("tool_calls").is_none());
+
+    c.script("application/json", body(64));
+    let (status, text) = c.post("/v1/chat/completions", request).await;
+    assert_eq!(status, 200, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        v["choices"][0]["finish_reason"], "tool_calls",
+        "{text:.300}"
+    );
+    assert_eq!(
+        v["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .unwrap()
+            .len(),
+        64
+    );
+}
