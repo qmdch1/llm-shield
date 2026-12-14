@@ -467,3 +467,46 @@ fn a_leading_byte_order_mark_is_ignored() {
     // Only a leading one: elsewhere it stays part of the text.
     assert!(Config::from_yaml_str_with(&format!("{MIN}\u{feff}mode: shadow\n"), |_| None).is_err());
 }
+
+/// Deeply nested flow collections (`[[[[...`) cost the YAML parser time
+/// that grows with the square of the depth before it reports its
+/// recursion limit (60 000 levels: seconds; a megabyte of brackets:
+/// about an hour), on every start, `--check` and reload. They are refused
+/// before parsing, with the line.
+#[test]
+fn deeply_nested_collections_are_refused_quickly() {
+    let n = 60_000;
+    let deep = format!(
+        "{MIN}inbound:\n  detectors:\n    rules:\n      x: {}{}\n",
+        "[".repeat(n),
+        "]".repeat(n)
+    );
+    let t = std::time::Instant::now();
+    let e = Config::from_yaml_str_with(&deep, |_| None)
+        .map(|_| ())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(2),
+        "{:?}",
+        t.elapsed()
+    );
+    assert!(e.contains("line 6") && e.contains("nested"), "{e}");
+    let deep = format!("{MIN}x: {}{}\n", "{a: ".repeat(n), "}".repeat(n));
+    let e = Config::from_yaml_str_with(&deep, |_| None)
+        .map(|_| ())
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("line 3") && e.contains("nested"), "{e}");
+
+    // Brackets inside quoted strings, comments and block scalars are
+    // text, not nesting.
+    let c = load(&format!(
+        "# {open}\ninbound:\n  system_prompt: \"{open} it's \\\" {open}\"\n  server_owned_fields: ['{open}''x', \"{brace}\"]\nadmin:\n  console:\n    notice: |\n      {short}\n",
+        open = "[".repeat(3000),
+        brace = "{".repeat(3000),
+        short = "[".repeat(1500),
+    ))
+    .expect("loads");
+    assert!(c.inbound.system_prompt.unwrap().starts_with("[[["));
+}
