@@ -46,6 +46,7 @@ const WARN_EVERY: Duration = Duration::from_secs(60);
 const ORPHAN_BUDGET: Duration = Duration::from_secs(1);
 const MAX_ERROR_CHARS: usize = 200;
 
+#[derive(Clone)]
 pub(crate) enum Connector {
     Udp,
     Tcp,
@@ -72,10 +73,20 @@ pub(crate) struct Target {
     connected: AtomicBool,
     sent: AtomicU64,
     failed: AtomicU64,
+    /// Restarts of the sender task after it ended unexpectedly (a panic).
+    restarts: AtomicU64,
     last_error: Mutex<Option<String>>,
     /// Unit tests only: the next this many udp sends fail.
     #[cfg(test)]
     pub(crate) fail_sends: std::sync::atomic::AtomicU32,
+    /// Unit tests only: the sender panics before it writes the next message.
+    #[cfg(test)]
+    pub(crate) panic_next: AtomicBool,
+    /// Unit tests only: a restart waits while this is set.
+    #[cfg(test)]
+    pub(crate) hold_restart: AtomicBool,
+    #[cfg(test)]
+    pub(crate) restart_released: tokio::sync::Notify,
 }
 
 impl Target {
@@ -95,9 +106,16 @@ impl Target {
             connected: AtomicBool::new(false),
             sent: AtomicU64::new(0),
             failed: AtomicU64::new(0),
+            restarts: AtomicU64::new(0),
             last_error: Mutex::new(None),
             #[cfg(test)]
             fail_sends: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(test)]
+            panic_next: AtomicBool::new(false),
+            #[cfg(test)]
+            hold_restart: AtomicBool::new(false),
+            #[cfg(test)]
+            restart_released: tokio::sync::Notify::new(),
         }
     }
 
@@ -110,6 +128,7 @@ impl Target {
             sent: self.sent.load(Ordering::Relaxed),
             dropped: self.queue.dropped(),
             failed: self.failed.load(Ordering::Relaxed),
+            restarts: self.restarts.load(Ordering::Relaxed),
             last_error: self
                 .last_error
                 .lock()
@@ -122,6 +141,95 @@ impl Target {
     fn delivered(&self) {
         self.sent.fetch_add(1, Ordering::Relaxed);
         self.queue.done();
+    }
+
+    /// Unit tests only: panics when a test asked for it.
+    #[cfg(test)]
+    fn panic_if_asked(&self) {
+        if self.panic_next.swap(false, Ordering::Relaxed) {
+            panic!("siem sender panic requested by a test");
+        }
+    }
+}
+
+/// Aborts the task when dropped (the supervisor itself is aborted at the
+/// end of a shutdown budget).
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Runs the sender of one target ([`run`]) as a task of its own and starts
+/// it again when it ends unexpectedly (a panic): the status shows the
+/// target as not connected, counts the restart and names the panic in
+/// `last_error`; the next start follows after a back-off (1 s doubling up
+/// to 60 s, reset after a minute without a panic). Messages stay queued
+/// meanwhile. A message that was being written at two panics in a row is
+/// given up (counted in `dropped`), so one message cannot stop the
+/// target for good. Returns when the sender ends normally (shutdown).
+pub(crate) async fn supervise(
+    target: std::sync::Arc<Target>,
+    connector: Connector,
+    host: String,
+    port: u16,
+    framing: SyslogFraming,
+    mut stop: Stop,
+) {
+    let mut backoff = Backoff::new();
+    let mut in_flight_at_last_panic: Option<std::sync::Arc<str>> = None;
+    loop {
+        let started = Instant::now();
+        let mut task = AbortOnDrop(tokio::spawn(run(
+            target.clone(),
+            connector.clone(),
+            host.clone(),
+            port,
+            framing,
+            stop.clone(),
+        )));
+        let res = (&mut task.0).await;
+        drop(task);
+        let err = match res {
+            Ok(()) => return,
+            Err(e) if e.is_cancelled() => return,
+            Err(e) => e,
+        };
+        target.connected.store(false, Ordering::Relaxed);
+        let in_flight = target.queue.in_flight();
+        let repeat = in_flight
+            .as_ref()
+            .zip(in_flight_at_last_panic.as_ref())
+            .is_some_and(|(a, b)| std::sync::Arc::ptr_eq(a, b));
+        if repeat {
+            target.queue.give_up();
+            in_flight_at_last_panic = None;
+        } else {
+            in_flight_at_last_panic = in_flight;
+        }
+        if started.elapsed() >= Duration::from_secs(60) {
+            backoff.reset();
+        }
+        let delay = backoff.next();
+        let why = clip(&err.to_string(), MAX_ERROR_CHARS).to_string();
+        let restarts = target.restarts.fetch_add(1, Ordering::Relaxed) + 1;
+        *target.last_error.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(format!("sender task panicked ({why}); restarting"));
+        tracing::error!(
+            siem_target = %target.name,
+            error = %why,
+            restarts,
+            gave_up_message = repeat,
+            restart_in_s = delay.as_secs(),
+            "siem sender task failed; restarting it (messages stay queued)"
+        );
+        #[cfg(test)]
+        while target.hold_restart.load(Ordering::Relaxed) {
+            target.restart_released.notified().await;
+        }
+        pause(delay, &mut stop).await;
     }
 }
 
@@ -397,6 +505,8 @@ async fn run_stream(
                 }
                 continue;
             };
+            #[cfg(test)]
+            target.panic_if_asked();
             match write(&mut stream, &frame(&message, framing)).await {
                 Ok(()) => target.delivered(),
                 Err(e) => break e,
@@ -488,6 +598,8 @@ async fn run_udp(target: &Target, host: &str, port: u16, mut stop: Stop) {
             continue;
         };
         #[cfg(test)]
+        target.panic_if_asked();
+        #[cfg(test)]
         let sent = if target.fail_sends.load(Ordering::Relaxed) > 0 {
             target.fail_sends.fetch_sub(1, Ordering::Relaxed);
             Err(io::Error::other("send failure injected by a test"))
@@ -572,6 +684,103 @@ mod tests {
             "{s:?}"
         );
         drop(stop_tx);
+    }
+
+    /// A sender task that panics is started again: until then the status
+    /// says the target is not connected and names the panic, the restart is
+    /// counted, and the message it was writing is sent after the restart.
+    #[tokio::test]
+    async fn a_panicking_sender_is_restarted_and_the_status_says_so() {
+        let collector = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = collector.local_addr().unwrap().port();
+        let target = udp_target();
+        target.hold_restart.store(true, Ordering::Relaxed);
+        target.panic_next.store(true, Ordering::Relaxed);
+        let (stop_tx, stop) = watch::channel(None);
+        let task = tokio::spawn(supervise(
+            target.clone(),
+            Connector::Udp,
+            "127.0.0.1".into(),
+            port,
+            SyslogFraming::Newline,
+            stop,
+        ));
+        target.queue.push("first".into());
+        // Held before the restart: the state right after the panic.
+        let mut seen = None;
+        for _ in 0..500 {
+            let s = target.stats();
+            if s.restarts == 1 {
+                seen = Some(s);
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        let s = seen.expect("the panic was not noticed");
+        assert!(!s.connected, "{s:?}");
+        assert_eq!((s.sent, s.queued, s.dropped), (0, 1, 0), "{s:?}");
+        assert!(
+            s.last_error.as_deref().unwrap().contains("panicked"),
+            "{s:?}"
+        );
+        target.hold_restart.store(false, Ordering::Relaxed);
+        target.restart_released.notify_one();
+        let mut buf = [0u8; 64];
+        let n = timeout(Duration::from_secs(10), collector.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"first");
+        let s = target.stats();
+        assert!(s.connected, "{s:?}");
+        assert_eq!((s.sent, s.restarts, s.dropped), (1, 1, 0), "{s:?}");
+        drop(stop_tx);
+        timeout(Duration::from_secs(10), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// A message that is being written at two panics in a row is given up
+    /// (counted in `dropped`) so that it cannot stop the target for good.
+    #[tokio::test]
+    async fn a_message_at_two_panics_in_a_row_is_given_up() {
+        let collector = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = collector.local_addr().unwrap().port();
+        let target = udp_target();
+        target.queue.push("poison".into());
+        target.queue.push("next".into());
+        target.panic_next.store(true, Ordering::Relaxed);
+        let (stop_tx, stop) = watch::channel(None);
+        let task = tokio::spawn(supervise(
+            target.clone(),
+            Connector::Udp,
+            "127.0.0.1".into(),
+            port,
+            SyslogFraming::Newline,
+            stop,
+        ));
+        // Panic again on the restart, with the same message in flight.
+        for _ in 0..500 {
+            if target.stats().restarts == 1 {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+        target.panic_next.store(true, Ordering::Relaxed);
+        let mut buf = [0u8; 64];
+        let n = timeout(Duration::from_secs(20), collector.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"next");
+        let s = target.stats();
+        assert_eq!((s.sent, s.restarts, s.dropped), (1, 2, 1), "{s:?}");
+        drop(stop_tx);
+        timeout(Duration::from_secs(10), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[test]

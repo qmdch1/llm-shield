@@ -59,6 +59,11 @@ impl Queue {
         state.in_flight.clone()
     }
 
+    /// The message being written, if any.
+    pub(crate) fn in_flight(&self) -> Option<Arc<str>> {
+        self.state().in_flight.clone()
+    }
+
     /// Forgets the message in flight (written).
     pub(crate) fn done(&self) {
         self.state().in_flight = None;
