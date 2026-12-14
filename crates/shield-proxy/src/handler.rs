@@ -2085,6 +2085,11 @@ async fn handle_inner(
         if shield_detect::neutralize_request(&mut prepared.body, trusted_messages) > 0 {
             prepared.modified = true;
         }
+        // Extra fields kept by `params.allow_extra` / `unknown_fields:
+        // allow` are forwarded too.
+        if crate::request::neutralize_extra_fields(endpoint, &mut prepared.body) {
+            prepared.modified = true;
+        }
         if let Some(n) = prepared.native.as_mut() {
             n.neutralize(system_replaced);
         }

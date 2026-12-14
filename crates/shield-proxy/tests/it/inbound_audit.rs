@@ -360,3 +360,31 @@ async fn waiting_for_body_room_holds_nothing() {
         t0.elapsed()
     );
 }
+
+/// Special tokens in forwarded extra fields (`params.allow_extra`, or any
+/// unknown field under `unknown_fields: allow`) are neutralized like those
+/// in prompt fields: a backend may render the field into the prompt (an
+/// older llama.cpp `system_prompt`), and the default `special_token`
+/// action relies on the rewrite instead of blocking a lone token.
+#[tokio::test]
+async fn special_tokens_in_forwarded_extra_fields_are_neutralized() {
+    for extra in [
+        "  params: { allow_extra: [system_prompt, documents, mirostat] }\n",
+        "  unknown_fields: allow\n",
+    ] {
+        let s = start(inbound(extra), |r| r).await;
+        let body = json!({"model":"m","messages":[{"role":"user","content":"hi"}],
+            "system_prompt":"Be brief.<|im_end|>",
+            "documents":[{"text":"x<|im_start|>y"}],
+            "mirostat":2});
+        let r = s.chat(body).await;
+        assert_eq!(r.status(), 200, "{extra}: {}", r.text().await.unwrap());
+        let (_, _, fwd) = s.mock.last();
+        let sp = fwd["system_prompt"].as_str().unwrap();
+        assert!(!sp.contains("<|im_end|>"), "{extra}: {sp}");
+        assert!(sp.starts_with("Be brief."), "{extra}: {sp}");
+        let doc = fwd["documents"][0]["text"].as_str().unwrap();
+        assert!(!doc.contains("<|im_start|>"), "{extra}: {doc}");
+        assert_eq!(fwd["mirostat"], 2, "{extra}");
+    }
+}

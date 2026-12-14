@@ -780,6 +780,53 @@ pub fn prepare_with(
     })
 }
 
+/// Rewrites the special tokens (`shield_detect::neutralize_special_tokens`)
+/// in every string and object key of the top-level fields of `body` that
+/// are outside the endpoint's known fields: what `params.allow_extra` or
+/// `unknown_fields: allow` kept. They are forwarded and a backend may
+/// render them into the prompt; the known prompt fields are rewritten by
+/// `shield_detect::neutralize_request`. Returns whether anything changed.
+pub(crate) fn neutralize_extra_fields(endpoint: Endpoint, body: &mut Map<String, Value>) -> bool {
+    fn walk(v: &mut Value) -> bool {
+        match v {
+            Value::String(s) => match shield_detect::neutralize_special_tokens(s) {
+                std::borrow::Cow::Owned(o) => {
+                    *s = o;
+                    true
+                }
+                std::borrow::Cow::Borrowed(_) => false,
+            },
+            Value::Array(a) => a.iter_mut().fold(false, |c, x| walk(x) | c),
+            Value::Object(o) => {
+                let mut changed = o.values_mut().fold(false, |c, x| walk(x) | c);
+                let renamed: Vec<(String, String)> = o
+                    .keys()
+                    .filter_map(|k| match shield_detect::neutralize_special_tokens(k) {
+                        std::borrow::Cow::Owned(n) => Some((k.clone(), n)),
+                        std::borrow::Cow::Borrowed(_) => None,
+                    })
+                    .collect();
+                for (old, new) in renamed {
+                    if let Some(x) = o.remove(&old) {
+                        o.insert(new, x);
+                        changed = true;
+                    }
+                }
+                changed
+            }
+            _ => false,
+        }
+    }
+    let known = endpoint.known_fields();
+    let mut changed = false;
+    for (k, v) in body.iter_mut() {
+        if !known.contains(&k.as_str()) {
+            changed |= walk(v);
+        }
+    }
+    changed
+}
+
 /// 400 for a server-owned field under `server_owned_action: reject`. A
 /// parameter-policy finding, never a block-list strike: SDKs and UIs send
 /// backend knobs (`chat_template_kwargs`, `priority`...) without malice.
