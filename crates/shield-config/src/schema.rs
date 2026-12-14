@@ -457,7 +457,7 @@ pub struct UpstreamConfig {
     pub max_buffered_response_mb: u64,
     /// Internal credential sent upstream as `Authorization: Bearer`. The
     /// client's credential is never forwarded.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::secret::upstream_api_key")]
     pub api_key: Option<String>,
     /// Tenant prefix-cache isolation (D112). When not `off`, Shield sets
     /// the vLLM `cache_salt` request field to
@@ -470,7 +470,11 @@ pub struct UpstreamConfig {
     /// HMAC key for `cache_isolation`, at least 16 bytes (e.g.
     /// `${SHIELD_CACHE_SALT_SECRET}`). When unset a random key is generated at startup, so
     /// salts change on restart and differ between Shield replicas.
-    #[serde(default, skip_serializing)]
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "crate::secret::cache_salt_secret"
+    )]
     pub cache_salt_secret: Option<String>,
     /// Require the upstream to echo Shield's `x-request-id` (D81). Off by
     /// default because Ollama and llama.cpp do not echo it; vLLM does.
@@ -607,7 +611,7 @@ pub struct AuthConfig {
     /// `t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<key_id or ->.<user>")>`,
     /// accepted within 300 s of the proxy clock. Without a secret the user
     /// header is ignored (it is never trusted by peer address).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::secret::signed_user_secret")]
     pub signed_user_secret: Option<String>,
     /// Also accept the old signature format `hex(HMAC-SHA256(secret, user))`
     /// (no timestamp, not bound to the API key: replayable). Migration only.
@@ -731,7 +735,11 @@ pub struct ApiKeyConfig {
     #[serde(default)]
     pub sha256: Option<String>,
     /// Plaintext key (e.g. `${TEAM_A_KEY}`); hashed at load time and dropped.
-    #[serde(default, skip_serializing)]
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "crate::secret::auth_key"
+    )]
     pub key: Option<String>,
     /// Allowed models; `["*"]` = all.
     #[serde(default = "d_all_models")]
@@ -2897,7 +2905,7 @@ pub struct NotifyTarget {
     /// Glob patterns over event types (`inbound.*`); empty = all.
     #[serde(default)]
     pub types: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::secret::notify_secret")]
     pub secret: Option<String>,
     /// Payload format. Default: `slack` for `hooks.slack.com` URLs,
     /// otherwise `generic` (the Shield event JSON).

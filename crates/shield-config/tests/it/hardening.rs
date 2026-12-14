@@ -510,3 +510,54 @@ fn deeply_nested_collections_are_refused_quickly() {
     .expect("loads");
     assert!(c.inbound.system_prompt.unwrap().starts_with("[[["));
 }
+
+/// A secret written as a number, a list or a map is refused without
+/// repeating it (the error reaches the log and the terminal) and with the
+/// key it belongs to.
+#[test]
+fn secret_values_of_the_wrong_type_are_not_repeated() {
+    for (yaml, key) in [
+        (
+            "upstream: { url: 'http://127.0.0.1:1' }\nauth: { keys: [ { id: a, key: 98765432123 } ] }\n",
+            "auth.keys[].key",
+        ),
+        (
+            "upstream: { url: 'http://127.0.0.1:1', api_key: 98765432123 }\nauth: { required: false }\n",
+            "upstream.api_key",
+        ),
+        (
+            "upstream: { url: 'http://127.0.0.1:1', cache_salt_secret: 98765432123.5 }\nauth: { required: false }\n",
+            "upstream.cache_salt_secret",
+        ),
+        (
+            "upstream: { url: 'http://127.0.0.1:1' }\nauth: { required: false, signed_user_secret: 98765432123 }\n",
+            "auth.signed_user_secret",
+        ),
+        (
+            "upstream: { url: 'http://127.0.0.1:1' }\nauth: { required: false }\nnotify: { targets: [ { url: 'https://x.example', secret: 98765432123 } ] }\n",
+            "notify.targets[].secret",
+        ),
+        (
+            "upstream: { url: 'http://127.0.0.1:1' }\nauth: { required: false }\nguard: { api_key: [98765432123] }\n",
+            "guard.api_key",
+        ),
+    ] {
+        let e = Config::from_yaml_str_with(yaml, |_| None)
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert!(!e.contains("98765432123"), "{yaml}: {e}");
+        assert!(e.contains(key), "{yaml}: {e}");
+    }
+    // Strings (quoted numbers included) and null are accepted as before.
+    let c = Config::from_yaml_str_with(
+        "upstream: { url: 'http://127.0.0.1:1', api_key: '98765432123', cache_salt_secret: null }\nauth: { keys: [ { id: a, key: \"0123\" } ], signed_user_secret: s3cret }\n",
+        |_| None,
+    )
+    .unwrap();
+    assert_eq!(c.upstream.api_key.as_deref(), Some("98765432123"));
+    assert_eq!(
+        c.auth.keys[0].sha256.as_deref(),
+        Some(sha256_hex("0123").as_str())
+    );
+}

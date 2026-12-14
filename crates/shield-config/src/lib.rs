@@ -14,6 +14,7 @@ mod nesting;
 mod prompt_dlp;
 pub mod reload;
 mod schema;
+mod secret;
 mod siem;
 mod stream;
 mod tools;
