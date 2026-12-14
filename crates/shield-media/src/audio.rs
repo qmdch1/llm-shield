@@ -577,57 +577,19 @@ impl AudioEngine {
         };
         let cfg = &self.cfg;
         let t0 = Instant::now();
+        let p = prepare(cfg, input, deadline)?;
+        let PreparedAudio {
+            kind: t,
+            samples,
+            wav,
+            mut signals,
+            sink,
+            source_rate,
+            source_channels,
+            decode: decode_time,
+            normalize: normalize_time,
+        } = p;
         let b = &input.bytes;
-        let t = format::require_audio(b)?;
-        if cfg.strict_mime {
-            format::check_declared(input.declared_mime.as_deref(), t)?;
-        }
-        let mut signals = Vec::new();
-        if let Some(ext) = input
-            .filename
-            .as_deref()
-            .and_then(|f| format::extension_mismatch(f, t))
-        {
-            signals.push(Signal::new(
-                "media.filename_mismatch",
-                Severity::Low,
-                format!("file extension .{ext} but the content is {}", t.mime()),
-            ));
-        }
-        let mut sink = MetaSink::new(cfg.max_metadata_text_bytes);
-        let limits = Limits {
-            max_duration_ms: u64::try_from(cfg.max_duration.as_millis()).unwrap_or(u64::MAX),
-        };
-        let dec = decode(t, b, &limits, &mut sink, &mut signals, deadline)?;
-        let decode_time = t0.elapsed();
-
-        // Analysis on the input rate, then band-limited resampling.
-        let t1 = Instant::now();
-        channel_signal(&dec, &mut signals);
-        let bands = dsp::bands(&dec.mono, dec.rate, deadline)?;
-        if bands.ultrasonic >= 0.01 || bands.ultrasonic_dominant_secs >= 0.5 {
-            signals.push(Signal::new(
-                "media.audio_ultrasonic_energy",
-                Severity::Medium,
-                format!(
-                    "{:.1} % of the energy is at or above {:.0} kHz (peak {:.1} kHz, dominant for {:.1} s): inaudible content, removed by the 8 kHz low-pass before transcription and forwarding",
-                    bands.ultrasonic * 100.0,
-                    dsp::ULTRASONIC_HZ / 1000.0,
-                    bands.ultrasonic_peak_hz / 1000.0,
-                    bands.ultrasonic_dominant_secs
-                ),
-            ));
-        }
-        let x16 = dsp::resample(&dec.mono, dec.rate, dsp::OUT_RATE, deadline)?;
-        let (source_rate, source_channels) = (dec.rate, dec.channels);
-        drop(dec);
-        deadline.check("audio:normalize")?;
-        let (pcm, _gain) = dsp::normalize_to_i16(&x16);
-        drop(x16);
-        let samples: Vec<f32> = pcm.iter().map(|&s| f32::from(s) / 32_768.0).collect();
-        let wav = dsp::encode_wav(&pcm);
-        drop(pcm);
-        let normalize_time = t1.elapsed();
 
         // Speech recognition on exactly the forwarded samples.
         let t2 = Instant::now();
@@ -662,6 +624,92 @@ impl AudioEngine {
             stats,
         })
     }
+}
+
+/// Decoded, analysed and normalised audio: everything of an inspection
+/// except speech recognition.
+pub(crate) struct PreparedAudio {
+    pub kind: AudioType,
+    /// The 16 kHz mono samples that are transcribed (`wav` as f32).
+    pub samples: Vec<f32>,
+    /// The forwarded WAV.
+    pub wav: Vec<u8>,
+    pub signals: Vec<Signal>,
+    pub sink: MetaSink,
+    pub source_rate: u32,
+    pub source_channels: u16,
+    pub decode: Duration,
+    pub normalize: Duration,
+}
+
+/// Sniffs, decodes and normalises `input` (no model needed).
+pub(crate) fn prepare(
+    cfg: &AudioConfig,
+    input: &MediaInput,
+    deadline: Deadline,
+) -> Result<PreparedAudio, MediaError> {
+    let t0 = Instant::now();
+    let b = &input.bytes;
+    let t = format::require_audio(b)?;
+    if cfg.strict_mime {
+        format::check_declared(input.declared_mime.as_deref(), t)?;
+    }
+    let mut signals = Vec::new();
+    if let Some(ext) = input
+        .filename
+        .as_deref()
+        .and_then(|f| format::extension_mismatch(f, t))
+    {
+        signals.push(Signal::new(
+            "media.filename_mismatch",
+            Severity::Low,
+            format!("file extension .{ext} but the content is {}", t.mime()),
+        ));
+    }
+    let mut sink = MetaSink::new(cfg.max_metadata_text_bytes);
+    let limits = Limits {
+        max_duration_ms: u64::try_from(cfg.max_duration.as_millis()).unwrap_or(u64::MAX),
+    };
+    let dec = decode(t, b, &limits, &mut sink, &mut signals, deadline)?;
+    let decode_time = t0.elapsed();
+
+    // Analysis on the input rate, then band-limited resampling.
+    let t1 = Instant::now();
+    channel_signal(&dec, &mut signals);
+    let bands = dsp::bands(&dec.mono, dec.rate, deadline)?;
+    if bands.ultrasonic >= 0.01 || bands.ultrasonic_dominant_secs >= 0.5 {
+        signals.push(Signal::new(
+            "media.audio_ultrasonic_energy",
+            Severity::Medium,
+            format!(
+                "{:.1} % of the energy is at or above {:.0} kHz (peak {:.1} kHz, dominant for {:.1} s): inaudible content, removed by the 8 kHz low-pass before transcription and forwarding",
+                bands.ultrasonic * 100.0,
+                dsp::ULTRASONIC_HZ / 1000.0,
+                bands.ultrasonic_peak_hz / 1000.0,
+                bands.ultrasonic_dominant_secs
+            ),
+        ));
+    }
+    let x16 = dsp::resample(&dec.mono, dec.rate, dsp::OUT_RATE, deadline)?;
+    let (source_rate, source_channels) = (dec.rate, dec.channels);
+    drop(dec);
+    deadline.check("audio:normalize")?;
+    let (pcm, _gain) = dsp::normalize_to_i16(&x16);
+    drop(x16);
+    let samples: Vec<f32> = pcm.iter().map(|&s| f32::from(s) / 32_768.0).collect();
+    let wav = dsp::encode_wav(&pcm);
+    drop(pcm);
+    Ok(PreparedAudio {
+        kind: t,
+        samples,
+        wav,
+        signals,
+        sink,
+        source_rate,
+        source_channels,
+        decode: decode_time,
+        normalize: t1.elapsed(),
+    })
 }
 
 /// Output of [`AudioEngine::transcribe`].

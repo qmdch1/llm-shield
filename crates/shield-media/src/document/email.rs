@@ -372,4 +372,4 @@ fn attachment_bytes(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
