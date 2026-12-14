@@ -25,8 +25,8 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     // upstream
     if !(cfg.upstream.url.starts_with("http://") || cfg.upstream.url.starts_with("https://")) {
         e.push(format!(
-            "upstream.url must start with http:// or https:// (got {:?})",
-            cfg.upstream.url
+            "upstream.url must start with http:// or https:// ({})",
+            url_scheme_hint(&cfg.upstream.url)
         ));
     }
     if cfg.upstream.timeout_s == 0 {
@@ -158,7 +158,8 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
                     u.starts_with("http://") && url_host(u).is_some_and(|h| is_loopback_host(&h));
                 if !(u.starts_with("https://") || loopback_http) {
                     e.push(format!(
-                        "auth.jwt.jwks_url must be https:// (http only on loopback): {u:?}"
+                        "auth.jwt.jwks_url must be https:// (http only on loopback; {})",
+                        url_scheme_hint(u)
                     ));
                 }
             }
@@ -475,14 +476,20 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     }
 
     // notify
-    for t in &cfg.notify.targets {
+    for (i, t) in cfg.notify.targets.iter().enumerate() {
         if !(t.url.starts_with("https://") || t.url.starts_with("http://")) {
-            e.push(format!("notify target url must be http(s): {:?}", t.url));
+            e.push(format!(
+                "notify target url must be http(s): notify.targets[{i}].url ({})",
+                url_scheme_hint(&t.url)
+            ));
         }
     }
     if let Some(u) = &cfg.notify.admin_base_url {
         if !(u.starts_with("https://") || u.starts_with("http://")) {
-            e.push(format!("notify.admin_base_url must be http(s): {u:?}"));
+            e.push(format!(
+                "notify.admin_base_url must be http(s) ({})",
+                url_scheme_hint(u)
+            ));
         }
     }
 
@@ -1035,6 +1042,25 @@ const SYSTEM_TEXT_TEMPLATE_KWARGS: &[&str] = &[
 
 fn is_default<T: serde::Serialize>(a: &T, b: &T) -> bool {
     serde_yaml::to_value(a).ok() == serde_yaml::to_value(b).ok()
+}
+
+/// How a URL that failed validation is described in a message: by its
+/// scheme only. The URL itself is never repeated: a webhook's path is its
+/// credential, user info may hold a password, and the message reaches the
+/// log, the terminal and the reload report.
+pub(crate) fn url_scheme_hint(u: &str) -> String {
+    match u.split_once("://") {
+        Some((scheme, _))
+            if !scheme.is_empty()
+                && scheme.len() <= 16
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) =>
+        {
+            format!("the value starts with {scheme:?}; the URL is not repeated here")
+        }
+        _ => "the value has no scheme://; the URL is not repeated here".into(),
+    }
 }
 
 /// Host part of an http(s) URL (brackets removed for IPv6).

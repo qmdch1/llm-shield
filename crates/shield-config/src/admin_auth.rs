@@ -296,9 +296,12 @@ pub(crate) fn validate(
         (Some(_), false) | (None, true) => {
             errors.push("admin.jwt needs exactly one of jwks_url and public_keys".into())
         }
-        (Some(u), true) if !(u.starts_with("https://") || loopback_http(u)) => errors.push(
-            format!("admin.jwt.jwks_url must be https:// (http only on loopback): {u:?}"),
-        ),
+        (Some(u), true) if !(u.starts_with("https://") || loopback_http(u)) => {
+            errors.push(format!(
+                "admin.jwt.jwks_url must be https:// (http only on loopback; {})",
+                crate::validate::url_scheme_hint(u)
+            ))
+        }
         _ => {}
     }
     if j.leeway_s > 600 {

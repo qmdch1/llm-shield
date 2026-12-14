@@ -752,3 +752,43 @@ fn values_that_overflow_at_runtime_are_refused() {
         up(MAX_SECS).unwrap();
     }
 }
+
+/// URLs carry secrets (a webhook path is the webhook's credential, user
+/// info may hold a password): a URL that fails validation is described by
+/// its key and scheme, never repeated.
+#[test]
+fn url_errors_do_not_repeat_the_url() {
+    for (yaml, key) in [
+        (
+            "upstream: { url: 'htp://user:hunter2@model.corp/v1' }\nauth: { required: false }\n",
+            "upstream.url",
+        ),
+        (
+            "upstream: { url: 'http://127.0.0.1:1' }\nauth: { required: false }\nnotify: { targets: [ { url: 'htps://hooks.slack.com/services/T0/B0/hunter2' } ] }\n",
+            "notify.targets[0].url",
+        ),
+        (
+            "upstream: { url: 'http://127.0.0.1:1' }\nauth: { required: false }\nnotify: { admin_base_url: 'admin.corp/hunter2' }\n",
+            "notify.admin_base_url",
+        ),
+        (
+            "upstream: { url: 'http://127.0.0.1:1' }\nauth: { keys: [ { id: a, key: k } ], jwt: { issuer: i, audience: [a], key: a, jwks_url: 'http://u:hunter2@idp.corp/jwks' } }\n",
+            "auth.jwt.jwks_url",
+        ),
+        (
+            "upstream: { url: 'http://127.0.0.1:1' }\nauth: { required: false }\nadmin: { jwt: { issuer: i, audience: [a], roles: { admin: [x] }, jwks_url: 'http://u:hunter2@idp.corp/jwks' } }\n",
+            "admin.jwt.jwks_url",
+        ),
+        (
+            "upstream: { url: 'http://127.0.0.1:1' }\nauth: { required: false }\ncluster: { listen: '127.0.0.1:9443', secret_file: /etc/shield/c.key, peers: [ { name: b, url: 'http://u:hunter2@10.0.0.2:9443' } ] }\n",
+            "cluster.peers[0].url",
+        ),
+    ] {
+        let e = Config::from_yaml_str_with(yaml, |_| None)
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(key), "{yaml}: {e}");
+        assert!(!e.contains("hunter2"), "{yaml}: {e}");
+    }
+}
