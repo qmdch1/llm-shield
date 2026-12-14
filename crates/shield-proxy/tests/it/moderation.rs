@@ -461,3 +461,6 @@ async fn non_applicable_moderator_is_skipped() {
     assert_eq!(last_finish(&chunks), "stop");
     assert!(sh.sink.events().is_empty());
 }
+
+#[path = "moderation_audit.rs"]
+mod moderation_audit;

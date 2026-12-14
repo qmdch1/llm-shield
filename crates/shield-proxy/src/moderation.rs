@@ -260,6 +260,10 @@ struct ModChoice {
     held: VecDeque<(FieldKey, String, usize)>,
     final_started: bool,
     finals_left: usize,
+    /// Byte length of the text the final checks judge: text that arrives
+    /// after they started (an upstream that keeps sending for a finished
+    /// choice) is never covered by a check and never released.
+    final_upto: usize,
 }
 
 /// What a completed check releases for one choice.
@@ -352,6 +356,7 @@ impl StreamModeration {
             return ch.finals_left > 0;
         }
         ch.final_started = true;
+        ch.final_upto = ch.text.len();
         if ch.text.is_empty() {
             return false;
         }
@@ -418,7 +423,7 @@ impl StreamModeration {
             p.inflight = false;
         }
         let safe = if final_done {
-            usize::MAX
+            ch.final_upto
         } else {
             holders
                 .iter()
@@ -511,6 +516,22 @@ mod tests {
         assert_eq!(rel.pieces, vec![(FieldKey::Content, "ef".to_string())]);
         assert!(rel.final_done);
         assert!(!s.finals_pending());
+    }
+
+    #[tokio::test]
+    async fn text_after_the_final_checks_started_is_never_released() {
+        let mut s = sm(true, 0);
+        assert_eq!(s.push(0, FieldKey::Content, "ok".into()), None);
+        assert!(s.begin_final(0));
+        // More text for the finished choice while its final check runs.
+        assert_eq!(s.push(0, FieldKey::Content, " late".into()), None);
+        let r = s.next().await;
+        let rel = s.complete(r);
+        assert_eq!(rel.pieces, vec![(FieldKey::Content, "ok".to_string())]);
+        assert!(rel.final_done);
+        // And after it passed.
+        assert_eq!(s.push(0, FieldKey::Content, " later".into()), None);
+        assert!(!s.has_inflight());
     }
 
     #[tokio::test]
