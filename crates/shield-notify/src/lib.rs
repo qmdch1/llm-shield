@@ -176,7 +176,15 @@ fn parse_allowed_nets(v: &str) -> (Vec<IpNet>, Vec<String>) {
             .parse::<IpNet>()
             .or_else(|_| part.parse::<IpAddr>().map(IpNet::from))
         {
-            Ok(n) => nets.push(n),
+            // The same rules as `notify.allowed_nets` (docs/04): never a
+            // catch-all, link-local / metadata or broader-than-loopback entry.
+            Ok(n) => match config_net_problem(&n) {
+                None => nets.push(n),
+                Some(why) => invalid.push(format!(
+                    "SHIELD_NOTIFY_ALLOWED_NETS entry {n} ignored: {why}; list the receiver's \
+                     network more narrowly"
+                )),
+            },
             Err(_) => invalid.push(format!(
                 "SHIELD_NOTIFY_ALLOWED_NETS: invalid network {part:?} (ignored)"
             )),
@@ -1962,6 +1970,35 @@ mod tests {
         assert!(p.ip_allowed("10.1.2.3".parse().unwrap()));
         assert!(!p.ip_allowed("169.254.169.254".parse().unwrap()));
         assert!(!p.ip_allowed("172.16.0.1".parse().unwrap()));
+    }
+
+    /// `SHIELD_NOTIFY_ALLOWED_NETS` follows the rules of
+    /// `notify.allowed_nets`: an entry that allows every address or
+    /// contains a link-local / cloud metadata address (or loopback beyond a
+    /// loopback-only entry) is refused and reported, never allowed.
+    #[test]
+    fn environment_allowed_nets_refuse_catch_all_and_metadata() {
+        let (nets, bad) = parse_allowed_nets(
+            "0.0.0.0/0,::/0,169.254.169.254/32,169.254.0.0/16,fe80::/10,\
+             ::ffff:169.254.0.0/112,0.0.0.0/1,10.0.0.0/8,127.0.0.1/32",
+        );
+        let allowed: Vec<String> = nets.iter().map(|n| n.to_string()).collect();
+        assert_eq!(allowed, vec!["10.0.0.0/8", "127.0.0.1/32"], "{bad:?}");
+        assert_eq!(bad.len(), 7, "{bad:?}");
+        assert!(bad.iter().all(|m| m.contains("SHIELD_NOTIFY_ALLOWED_NETS")));
+        let p = UrlPolicy {
+            allowed_nets: nets,
+            ..Default::default()
+        };
+        for ip in [
+            "169.254.169.254",
+            "fe80::1",
+            "::ffff:169.254.169.254",
+            "127.0.0.2",
+        ] {
+            assert!(!p.ip_allowed(ip.parse().unwrap()), "{ip}");
+        }
+        assert!(p.ip_allowed("10.1.2.3".parse().unwrap()));
     }
 
     #[test]

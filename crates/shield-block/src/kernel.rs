@@ -584,9 +584,19 @@ const NFT_PATHS: [&str; 4] = ["/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft", "/bi
 
 /// The `nft` binary: the standard locations, then `$PATH`.
 pub fn find_nft() -> Option<PathBuf> {
+    find_nft_in(std::env::var_os("PATH").as_deref())
+}
+
+/// [`find_nft`] with an explicit `PATH` value (`None` = unset).
+fn find_nft_in(path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     let fixed = NFT_PATHS.iter().map(PathBuf::from);
-    let path: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).map(|d| d.join("nft")).collect())
+    let path: Vec<PathBuf> = path
+        .map(|p| {
+            std::env::split_paths(p)
+                .filter(|d| d.is_absolute())
+                .map(|d| d.join("nft"))
+                .collect()
+        })
         .unwrap_or_default();
     fixed.chain(path).find(|p| p.is_file())
 }
@@ -1166,6 +1176,28 @@ pub fn cap_eff_has_net_admin(status: &str) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
+    /// Only absolute `PATH` entries are searched for `nft`: a relative or
+    /// empty entry (the working directory) never supplies the program that
+    /// runs with `CAP_NET_ADMIN`.
+    #[test]
+    fn nft_is_never_taken_from_a_relative_path_entry() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        std::fs::write(dir.path().join("nft"), b"#!/bin/sh\n").unwrap();
+        let rel = dir.path().file_name().unwrap().to_owned();
+        let dot = std::path::Path::new(".").join(&rel);
+        let abs = std::fs::canonicalize(dir.path()).unwrap();
+        for entry in [rel.clone(), dot.into_os_string()] {
+            let found = super::find_nft_in(Some(&entry));
+            assert!(
+                found.as_ref().is_none_or(|p| p.is_absolute()),
+                "{entry:?} -> {found:?}"
+            );
+        }
+        // An absolute entry is still searched (after the standard paths).
+        let found = super::find_nft_in(Some(abs.as_os_str())).unwrap();
+        assert!(found.is_absolute(), "{found:?}");
+    }
+
     #[test]
     fn set_full_gets_its_own_hint() {
         // Real nft 1.1.6 output for a set at its `size` limit (ENFILE).

@@ -663,3 +663,276 @@ async fn existing_db_without_checkpoint_file_adopts_the_stored_checkpoint() {
     assert!(e.checkpoint_path().exists());
     handle.shutdown().await;
 }
+
+/// Rows without chain columns in `block_history` and `admin_access_log`
+/// can only be rows written before the chains existed (schema v1), so
+/// they are older than every chained row. One that is newer than the
+/// oldest chained row, or that is left after retention removed the whole
+/// chain, was inserted outside the chained writer and is reported; rows
+/// that are older than the chain still verify as legacy.
+#[tokio::test]
+async fn unchained_rows_newer_than_the_chain_are_reported() {
+    let e = env();
+    let (sink, handle) = e.start().await;
+    let store = sink.store().clone();
+    e.clock.advance(std::time::Duration::from_secs(3600));
+    sink.record_block(block("key:a", &e.clock)).unwrap();
+    sink.flush().await.unwrap();
+    store
+        .log_admin_access("admin", "/admin/blocks", None, Some(200))
+        .await
+        .unwrap();
+    let now = shield_history::clock::to_ms(e.clock.now());
+    let chain_start = now;
+    let rep = store.verify_chain().await.unwrap();
+    assert!(rep.ok, "{rep:?}");
+
+    let tables = |rep: &shield_history::VerifyReport| -> Vec<(String, bool, i64)> {
+        rep.tables
+            .iter()
+            .map(|t| (t.chain.clone(), t.ok, t.legacy_unchained))
+            .collect()
+    };
+
+    // A forged admin audit row and a forged block history row, dated after
+    // the chains started.
+    for (sql, chain) in [
+        (
+            "INSERT INTO admin_access_log (id, ts, admin_id, endpoint, query, status) \
+             VALUES ('forged-1', $1, 'admin', '/admin/blocks/ip:10.9.9.9/release', NULL, 200)",
+            "admin_access_log",
+        ),
+        (
+            "INSERT INTO block_history (id, target, action, level, actor, ts) \
+             VALUES ('forged-2', 'ip:10.9.9.9', 'released', NULL, 'admin:admin', $1)",
+            "block_history",
+        ),
+    ] {
+        sqlx::query(sql)
+            .bind(now + 1000)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let rep = store.verify_chain().await.unwrap();
+        assert!(!rep.ok, "{chain}: {:?}", tables(&rep));
+        let t = rep.tables.iter().find(|t| t.chain == chain).unwrap();
+        assert!(!t.ok, "{t:?}");
+        assert!(
+            t.reason.as_deref().unwrap_or("").contains("unchained"),
+            "{t:?}"
+        );
+        let rep = sink.verify_incremental().await.unwrap();
+        assert!(!rep.ok, "incremental: {chain}: {:?}", tables(&rep));
+        // Rows from before the chain (an upgraded schema v1 database) are
+        // still accepted.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {chain} SET ts = $1 WHERE seq IS NULL"
+        )))
+        .bind(chain_start - 3_600_000)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let rep = store.verify_chain().await.unwrap();
+        assert!(rep.ok, "{chain}: {rep:?}");
+        let t = rep.tables.iter().find(|t| t.chain == chain).unwrap();
+        assert_eq!(t.legacy_unchained, 1, "{t:?}");
+    }
+    handle.shutdown().await;
+}
+
+/// Once retention removed every chained row of a table (only the signed
+/// anchor is left), an unchained row cannot be a leftover from before the
+/// chain (retention removes both with the same cut): it is reported.
+#[tokio::test]
+async fn unchained_rows_after_a_fully_pruned_chain_are_reported() {
+    let e = env();
+    let (sink, handle) = e.start().await;
+    let store = sink.store().clone();
+    sink.record_block(block("key:a", &e.clock)).unwrap();
+    sink.flush().await.unwrap();
+    store
+        .log_admin_access("admin", "/admin/old", None, Some(200))
+        .await
+        .unwrap();
+    e.clock.advance(std::time::Duration::from_secs(400 * 86400));
+    sink.run_retention().unwrap();
+    sink.flush().await.unwrap();
+    assert_eq!(
+        count(store.pool(), "SELECT COUNT(*) AS n FROM block_history").await,
+        0
+    );
+    let rep = store.verify_chain().await.unwrap();
+    assert!(rep.ok, "{rep:?}");
+    let now = shield_history::clock::to_ms(e.clock.now());
+    sqlx::query(
+        "INSERT INTO block_history (id, target, action, level, actor, ts) \
+         VALUES ('forged', 'ip:10.9.9.9', 'released', NULL, 'admin:admin', $1)",
+    )
+    .bind(now)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let rep = store.verify_chain().await.unwrap();
+    assert!(!rep.ok, "{rep:?}");
+    let t = rep
+        .tables
+        .iter()
+        .find(|t| t.chain == "block_history")
+        .unwrap();
+    assert!(!t.ok && t.legacy_unchained == 1, "{t:?}");
+    handle.shutdown().await;
+}
+
+/// Only a database that has never been keyed (schema v1, upgraded) gets
+/// its legacy head sealed and an unsigned retention anchor signed at
+/// start (trust on first use). Once the chain is keyed, an unsigned anchor
+/// or an unsealed legacy marker is never signed, and removed events stay a
+/// finding of both the full and the incremental verification.
+#[tokio::test]
+async fn an_unsigned_anchor_is_not_signed_once_the_chain_is_keyed() {
+    let e = env();
+    let (sink, handle) = e.start().await;
+    publish_n(&sink, 10, &e.clock).await;
+    sink.checkpoint().await.unwrap();
+    publish_n(&sink, 5, &e.clock).await;
+    handle.shutdown().await;
+    drop(sink);
+
+    let pool = raw_pool(&e).await;
+    let hash6: String = sqlx::query_scalar("SELECT hash FROM events WHERE seq = 6")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    for sql in [
+        "DELETE FROM deliveries WHERE event_id IN (SELECT id FROM events WHERE seq <= 6)",
+        "DELETE FROM findings WHERE event_id IN (SELECT id FROM events WHERE seq <= 6)",
+        "DELETE FROM events WHERE seq <= 6",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    for (k, v) in [
+        ("chain_anchor", format!("6:{hash6}")),
+        ("legacy_chain_seq", "6".to_string()),
+    ] {
+        sqlx::query(
+            "INSERT INTO meta (key, value) VALUES ($1, $2) \
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(k)
+        .bind(v)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    pool.close().await;
+
+    let (sink, handle) = e.start().await;
+    let store = sink.store().clone();
+    let anchor: String = sqlx::query_scalar("SELECT value FROM meta WHERE key = 'chain_anchor'")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    let rep = store.verify_chain().await.unwrap();
+    assert!(!rep.ok, "deleted prefix verified: {rep:?}");
+    let rep = sink.verify_incremental().await.unwrap();
+    assert!(!rep.ok, "deleted prefix verified incrementally: {rep:?}");
+    assert_eq!(anchor.split(':').count(), 2, "anchor was signed: {anchor}");
+    let seal: Option<String> =
+        sqlx::query_scalar("SELECT value FROM meta WHERE key = 'legacy_chain_seal'")
+            .fetch_optional(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(seal, None, "legacy marker was sealed");
+    handle.shutdown().await;
+}
+
+/// The trust-on-first-use seal still applies to a database whose chain was
+/// never keyed (events chained with unkeyed SHA-256 before migration 0002,
+/// no checkpoint anywhere): its legacy head is sealed on the first start
+/// and its unsigned anchor is signed.
+#[tokio::test]
+async fn a_never_keyed_database_is_sealed_on_first_start() {
+    use shield_history::record::legacy_chain_hash;
+    let e = env();
+    let (sink, handle) = e.start().await;
+    publish_n(&sink, 4, &e.clock).await;
+    let store = sink.store().clone();
+    let mut events = store
+        .list_events(&shield_history::EventFilter::default())
+        .await
+        .unwrap()
+        .items;
+    events.sort_by_key(|ev| ev.row.seq);
+    let mut legacy = Vec::new();
+    for ev in &events {
+        legacy.push((ev.row.clone(), store.findings_of(&ev.row.id).await.unwrap()));
+    }
+    handle.shutdown().await;
+    drop(sink);
+    drop(store);
+
+    // Rewrite it as a schema v1 database would have left it: unkeyed
+    // hashes, the oldest event removed by retention under an unsigned
+    // anchor, the legacy head recorded, no checkpoint.
+    let pool = raw_pool(&e).await;
+    let mut prev = shield_history::GENESIS_HASH.to_string();
+    let mut anchor = String::new();
+    for (row, findings) in &legacy {
+        let hash = legacy_chain_hash(&prev, row, findings);
+        sqlx::query("UPDATE events SET prev_hash = $1, hash = $2 WHERE seq = $3")
+            .bind(prev.clone())
+            .bind(hash.clone())
+            .bind(row.seq)
+            .execute(&pool)
+            .await
+            .unwrap();
+        if row.seq == 1 {
+            anchor = format!("1:{hash}");
+        }
+        prev = hash;
+    }
+    for sql in [
+        "DELETE FROM deliveries WHERE event_id IN (SELECT id FROM events WHERE seq = 1)",
+        "DELETE FROM findings WHERE event_id IN (SELECT id FROM events WHERE seq = 1)",
+        "DELETE FROM events WHERE seq = 1",
+        "DELETE FROM meta",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    for (k, v) in [("chain_anchor", anchor), ("legacy_chain_seq", "4".into())] {
+        sqlx::query("INSERT INTO meta (key, value) VALUES ($1, $2)")
+            .bind(k)
+            .bind(v)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    pool.close().await;
+    std::fs::remove_file(e.checkpoint_path()).unwrap();
+
+    let (sink, handle) = e.start().await;
+    let store = sink.store().clone();
+    let meta = |k: &'static str| {
+        let pool = store.pool().clone();
+        async move {
+            sqlx::query_scalar::<_, String>("SELECT value FROM meta WHERE key = $1")
+                .bind(k)
+                .fetch_optional(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let key = std::fs::read_to_string(e.key_path()).unwrap();
+    let key: [u8; 32] = hex::decode(key.trim()).unwrap().try_into().unwrap();
+    let key = shield_history::ChainKey::new(key);
+    let head = prev;
+    let seal = meta("legacy_chain_seal")
+        .await
+        .expect("legacy head not sealed");
+    assert!(key.verify(&[b"legacy", b"events", b"4", head.as_bytes()], &seal));
+    let anchor = meta("chain_anchor").await.unwrap();
+    let parts: Vec<&str> = anchor.split(':').collect();
+    assert_eq!(parts.len(), 3, "anchor not signed: {anchor}");
+    assert!(key.verify(&[b"anchor", b"events", b"1", parts[1].as_bytes()], parts[2]));
+    handle.shutdown().await;
+}

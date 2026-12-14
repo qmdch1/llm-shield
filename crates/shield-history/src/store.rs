@@ -290,6 +290,14 @@ fn parse_ts_cursor(c: &str) -> Result<(i64, String), HistoryError> {
     Ok((ms, id.to_string()))
 }
 
+/// The `raw_requests` row stored under `raw_ref` belongs to the request
+/// `rid` (`req_<uuid>`): `raw_ref` is exactly `raw_ref_for` of it.
+fn raw_ref_matches(raw_ref: &str, rid: &str) -> bool {
+    rid.strip_prefix("req_")
+        .and_then(|u| Uuid::parse_str(u).ok())
+        .is_some_and(|u| crate::writer::raw_ref_for(&u) == raw_ref)
+}
+
 /// `AND col NOT IN (...)` for a list of target ids.
 fn exclude_targets(w: &mut Where, col: &'static str, exclude: &[String]) {
     if exclude.is_empty() {
@@ -1685,6 +1693,15 @@ impl HistoryStore {
                 .await?;
         let Some(r) = row else { return Ok(None) };
         let rid = s(&r, "request_id")?;
+        // The authenticated data is the request id stored in the row, so
+        // the row must be the one of this reference: otherwise a row copied
+        // from another request (id, nonce and ciphertext) would decrypt as
+        // this event's evidence.
+        if !raw_ref_matches(raw_ref, &rid) {
+            return Err(HistoryError::Crypto(
+                "stored raw request does not belong to this reference (tampered)".into(),
+            ));
+        }
         Ok(Some(c.decrypt(
             &s(&r, "nonce")?,
             &s(&r, "ciphertext")?,
