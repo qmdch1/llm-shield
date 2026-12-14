@@ -50,10 +50,11 @@
 //! than 30 s away from its clock, a nonce seen before (remembered for
 //! 60 s, bounded; when full, requests are refused rather than replays
 //! accepted), a sender that is not in `cluster.peers`, a body over 1 MiB,
-//! and an address that had 30 refused requests in the last minute (429).
-//! Connections are capped (64, 16 per address), handshakes, request heads
-//! and bodies must arrive within 10 s and connections close after 5
-//! minutes. The secret is never logged.
+//! and an address that had 30 refused requests in the last minute (429;
+//! at most 4096 addresses are counted at once). Connections are capped
+//! (64, 16 per address), handshakes, request heads and bodies must arrive
+//! within 10 s and connections close after 5 minutes. The secret is never
+//! logged.
 //!
 //! # Delivery and repair
 //!
@@ -89,7 +90,12 @@
 //!
 //! Expiry times are absolute: clocks must agree within 30 s (NTP);
 //! messages from a peer whose clock is further off are refused (counted,
-//! `last_error` / the peer's `rejected` counter says why). Within that
+//! `last_error` / the peer's `rejected` counter says why). A block version,
+//! release or tombstone stamped more than 5 minutes ahead of the receiving
+//! instance's clock (made while the peer's clock was wrong, then kept in
+//! its list) is refused too, in pushed changes (`invalid`) and in the
+//! comparison (skipped, logged): as the most recent version it would
+//! outrank every later change of that principal. Within that
 //! window, two changes of the same principal made on different instances
 //! closer together than their clock difference may be ordered either way
 //! (the later one by the clocks wins).

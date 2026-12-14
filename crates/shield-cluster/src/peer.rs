@@ -13,9 +13,9 @@ use tokio::sync::{watch, Notify};
 use tokio::time::{sleep, sleep_until, Instant};
 
 use crate::protocol::{
-    digest, read_signed, read_snapshot, unix_ms_now, write_signed, BlocksRequest, BlocksResponse,
-    ChangesRequest, ChangesResponse, Signer, WireChange, BLOCKS_PATH, CHANGES_PATH, MAX_BATCH,
-    MAX_REQUEST_BODY, MAX_RESPONSE_BODY, VERSION,
+    digest, read_signed, read_snapshot_at, unix_ms_now, write_signed, BlocksRequest,
+    BlocksResponse, ChangesRequest, ChangesResponse, Signer, WireChange, BLOCKS_PATH, CHANGES_PATH,
+    MAX_BATCH, MAX_REQUEST_BODY, MAX_RESPONSE_BODY, VERSION,
 };
 use crate::queue::Queue;
 use crate::{PeerStats, Timing};
@@ -142,12 +142,29 @@ impl Peer {
     }
 }
 
+/// `s` as one line of at most [`MAX_ERROR_CHARS`] characters: control,
+/// bidi and zero-width characters become spaces. Error answers of a peer
+/// are not signed, and this text reaches the log and the status page.
 fn clip(s: &str) -> String {
-    if s.chars().count() <= MAX_ERROR_CHARS {
-        return s.to_string();
+    let unsafe_char = |c: char| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{200B}'..='\u{200F}'
+                    | '\u{2028}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+    };
+    let mut out: String = s
+        .chars()
+        .take(MAX_ERROR_CHARS)
+        .map(|c| if unsafe_char(c) { ' ' } else { c })
+        .collect();
+    if s.chars().nth(MAX_ERROR_CHARS).is_some() {
+        out.push('…');
     }
-    let mut out: String = s.chars().take(MAX_ERROR_CHARS).collect();
-    out.push('…');
     out
 }
 
@@ -459,9 +476,9 @@ async fn sync_once(link: &Link, peer: &Peer) -> Result<MergeOutcome, CallError> 
     if resp.same {
         return Ok(MergeOutcome::default());
     }
-    let (remote, bad) = read_snapshot(&resp.blocks, &resp.tombstones);
+    let (remote, bad) = read_snapshot_at(&resp.blocks, &resp.tombstones, unix_ms_now());
     if bad > 0 {
-        tracing::warn!(cluster_peer = %peer.name, unreadable = bad, "cluster peer sent block list entries that cannot be read; skipped");
+        tracing::warn!(cluster_peer = %peer.name, unreadable = bad, "cluster peer sent block list entries that cannot be read or are stamped too far ahead of this clock; skipped");
     }
     Ok(merge_chunked(&link.blocks, remote, &peer.name).await)
 }
@@ -493,4 +510,32 @@ async fn merge_chunked(
         tokio::task::yield_now().await;
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The text of an error answer is not authenticated (only successful
+    /// answers are signed): what reaches `last_error` (status page) and
+    /// the log is one line of printable text, at most 200 characters.
+    #[test]
+    fn peer_errors_are_one_printable_line() {
+        let p = Peer::new("b".into(), "http://127.0.0.1:1".into(), 4);
+        p.down(
+            "send",
+            "HTTP 500: denied\n2026-12-01T00:00:00Z ERROR forged line\r\u{1b}[31m\u{202e}x",
+        );
+        let e = p.stats().last_error.unwrap();
+        assert!(!e.chars().any(|c| c.is_control()), "{e:?}");
+        assert!(!e.contains('\u{202e}'), "{e:?}");
+        assert!(e.starts_with("send: HTTP 500: denied 2026-12-01"), "{e:?}");
+        let long = "x".repeat(500);
+        p.down("send", &long);
+        let e = p.stats().last_error.unwrap();
+        assert!(
+            e.chars().count() <= "send: ".len() + MAX_ERROR_CHARS + 1,
+            "{e}"
+        );
+    }
 }

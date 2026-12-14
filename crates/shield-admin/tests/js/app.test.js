@@ -617,6 +617,17 @@ test('sign-in errors: unusable second factor, wrong token, lockout, no reachable
   await signIn(p.doc, TOKEN);
   assert.deepEqual(alerts(p.doc), [EN['err.locked'].replace('{seconds}', '42')]);
 
+  // The token's codes are locked (too many wrong ones): the token is kept
+  // and the code field stays, for the next code after the wait.
+  p = page(api({ answer: () => ({ status: 429,
+    body: { error: 'too many failed authentication attempts', reason: 'otp_locked' },
+    headers: { 'Retry-After': '60' } }) }));
+  await p.app.ready;
+  await signIn(p.doc, TOKEN);
+  assert.deepEqual(alerts(p.doc), [EN['err.otp_locked'].replace('{seconds}', '60')]);
+  assert.equal(p.app.signedIn(), false);
+  fieldIn(formLabelled(p.doc, EN['signin.title']), EN['signin.otp']);
+
   // The browser guard refused (console off, or plain HTTP to a remote address).
   p = page((url) => ({ status: 403, body: { error: 'forbidden', reason: 'browser_request' } }));
   await p.app.ready;

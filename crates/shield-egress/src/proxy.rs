@@ -25,9 +25,13 @@ use crate::splice::{pump, splice, Counters, Dir, End, Limits};
 /// How often an open connection re-checks its request context.
 const CONTEXT_POLL: Duration = Duration::from_millis(500);
 
-/// Request headers never forwarded upstream (hop-by-hop and Shield-internal).
+/// Request headers never copied from the client's head (hop-by-hop and
+/// Shield-internal). `Host` and `Content-Length` are written by the proxy
+/// itself: the forwarded body is framed by the length the proxy read, and a
+/// `Connection` list cannot remove that framing.
 const DROP_HEADERS: &[&str] = &[
     "host",
+    "content-length",
     "connection",
     "proxy-connection",
     "keep-alive",
@@ -544,39 +548,61 @@ impl Inner {
             return;
         }
 
+        // Until the first bytes are on their way, the tunnel exists only if
+        // its request is still in flight (D78): the ClientHello check, the
+        // connection and the first write race against the request's end,
+        // so nothing of the client leaves after it.
+        let limits = self.limits();
         let mut first = head.rest;
-        match self.check_hello(&mut client, &mut first, &auth.host).await {
-            Ok(()) => {}
-            Err(Some((reason, detail))) => {
-                self.report(
-                    peer,
-                    &target,
-                    reason,
-                    &detail,
-                    auth.bound.as_ref(),
-                    &auth.candidates,
-                )
-                .await;
-                return; // dropping the socket closes the tunnel
+        let opened = async {
+            match self.check_hello(&mut client, &mut first, &auth.host).await {
+                Ok(()) => {}
+                Err(Some((reason, detail))) => {
+                    self.report(
+                        peer,
+                        &target,
+                        reason,
+                        &detail,
+                        auth.bound.as_ref(),
+                        &auth.candidates,
+                    )
+                    .await;
+                    return None; // dropping the socket closes the tunnel
+                }
+                Err(None) => {
+                    tracing::debug!(target: "shield::egress", %peer, dest = %target, "tunnel closed before ClientHello");
+                    return None;
+                }
             }
-            Err(None) => {
-                tracing::debug!(target: "shield::egress", %peer, dest = %target, "tunnel closed before ClientHello");
+            let Some((mut upstream, ip)) = self.dial(&auth.ips, port).await else {
+                tracing::warn!(target: "shield::egress", %peer, dest = %target, "egress connect failed");
+                return None;
+            };
+            if let Err(end) = counters.account(Dir::Up, first.len() as u64, &limits) {
+                self.end_event(peer, &target, &end, &counters, &auth).await;
+                return None;
+            }
+            if upstream.write_all(&first).await.is_err() {
+                return None;
+            }
+            Some((upstream, ip))
+        };
+        let (upstream, ip) = tokio::select! {
+            opened = opened => match opened {
+                Some(v) => v,
+                None => return,
+            },
+            _ = self.context_lost(&auth) => {
+                tracing::info!(
+                    target: "shield::egress",
+                    %peer,
+                    dest = %target,
+                    request_id = ?auth.bound.as_ref().map(|b| b.request_id),
+                    "egress tunnel not opened: its request ended first"
+                );
                 return;
             }
-        }
-
-        let Some((mut upstream, ip)) = self.dial(&auth.ips, port).await else {
-            tracing::warn!(target: "shield::egress", %peer, dest = %target, "egress connect failed");
-            return;
         };
-        let limits = self.limits();
-        if let Err(end) = counters.account(Dir::Up, first.len() as u64, &limits) {
-            self.end_event(peer, &target, &end, &counters, &auth).await;
-            return;
-        }
-        if upstream.write_all(&first).await.is_err() {
-            return;
-        }
         let end = tokio::select! {
             e = splice(client, upstream, &counters, &limits) => e,
             _ = self.context_lost(&auth) => End::ContextEnded,
@@ -721,6 +747,13 @@ impl Inner {
             out.extend_from_slice(value);
             out.extend_from_slice(b"\r\n");
         }
+        // The body is forwarded with exactly the length read here (one
+        // value, also for a repeated or listed `Content-Length`), so the
+        // upstream frames it as the proxy did and never reads part of it
+        // as a request of its own.
+        if !cls.is_empty() {
+            out.extend_from_slice(format!("Content-Length: {body_len}\r\n").as_bytes());
+        }
         out.extend_from_slice(b"Connection: close\r\n\r\n");
 
         // The forwarded head carries client data too: charge head + declared
@@ -747,32 +780,56 @@ impl Inner {
             return;
         }
 
-        let Some((mut upstream, ip)) = self.dial(&auth.ips, port).await else {
-            tracing::warn!(target: "shield::egress", %peer, dest = %target, "egress connect failed");
-            respond(&mut client, 502, "").await;
-            return;
-        };
-        let early = head.rest.len().min(body_len as usize);
-        if upstream.write_all(&out).await.is_err()
-            || upstream.write_all(&head.rest[..early]).await.is_err()
-        {
-            respond(&mut client, 502, "").await;
-            return;
-        }
-        let mut remaining = body_len - early as u64;
-        let mut buf = vec![0u8; 16 * 1024];
-        while remaining > 0 {
-            let want = buf.len().min(remaining as usize);
-            match tokio::time::timeout(limits.idle, client.read(&mut buf[..want])).await {
-                Ok(Ok(n)) if n > 0 => {
-                    if upstream.write_all(&buf[..n]).await.is_err() {
-                        return;
-                    }
-                    remaining -= n as u64;
-                }
-                _ => return, // client went away or stalled mid-body
+        // From the connection to the last byte of the body, the request
+        // goes out only while the request it is attributed to is in flight
+        // (D78: like a tunnel, it is cut when that request ends, also in
+        // the middle of the body).
+        let sent = async {
+            let Some((mut upstream, ip)) = self.dial(&auth.ips, port).await else {
+                tracing::warn!(target: "shield::egress", %peer, dest = %target, "egress connect failed");
+                respond(&mut client, 502, "").await;
+                return None;
+            };
+            let early = head.rest.len().min(body_len as usize);
+            if upstream.write_all(&out).await.is_err()
+                || upstream.write_all(&head.rest[..early]).await.is_err()
+            {
+                respond(&mut client, 502, "").await;
+                return None;
             }
-        }
+            let mut remaining = body_len - early as u64;
+            let mut buf = vec![0u8; 16 * 1024];
+            while remaining > 0 {
+                let want = buf.len().min(remaining as usize);
+                match tokio::time::timeout(limits.idle, client.read(&mut buf[..want])).await {
+                    Ok(Ok(n)) if n > 0 => {
+                        if upstream.write_all(&buf[..n]).await.is_err() {
+                            return None;
+                        }
+                        remaining -= n as u64;
+                    }
+                    _ => return None, // client went away or stalled mid-body
+                }
+            }
+            Some((upstream, ip))
+        };
+        let (mut upstream, ip) = tokio::select! {
+            sent = sent => match sent {
+                Some(v) => v,
+                None => return,
+            },
+            _ = self.context_lost(&auth) => {
+                tracing::info!(
+                    target: "shield::egress",
+                    %peer,
+                    dest = %target,
+                    bytes_up = counters.up(),
+                    request_id = ?auth.bound.as_ref().map(|b| b.request_id),
+                    "egress request cut before it was sent: its request ended"
+                );
+                return;
+            }
+        };
 
         let end = tokio::select! {
             e = pump(&mut upstream, &mut client, Dir::Down, &counters, &limits) => e,

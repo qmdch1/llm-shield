@@ -822,3 +822,194 @@ async fn any_active_attribution_with_several_requests() {
     }
     drop(b);
 }
+
+/// Server that records every byte it receives on a connection (until the
+/// client is quiet for 300 ms), then answers `200` and closes.
+async fn raw_server() -> (u16, Arc<Mutex<Vec<Vec<u8>>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let log = log.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(Ok(n)) =
+                    tokio::time::timeout(Duration::from_millis(300), s.read(&mut chunk)).await
+                {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                log.lock().unwrap().push(buf);
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            });
+        }
+    });
+    (port, seen)
+}
+
+/// The `Content-Length` values of a forwarded request head.
+fn forwarded_lengths(raw: &[u8]) -> Vec<String> {
+    let end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("a complete head");
+    String::from_utf8_lossy(&raw[..end])
+        .lines()
+        .filter_map(|l| {
+            let (n, v) = l.split_once(':')?;
+            n.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().to_string())
+        })
+        .collect()
+}
+
+/// The body a plain-HTTP request carries is always forwarded with its
+/// length: naming `Content-Length` in `Connection` (a hop-by-hop list) must
+/// not strip the framing while the body is still sent, which the upstream
+/// would read as a second request that no check has seen.
+#[tokio::test]
+async fn forwarded_body_always_keeps_its_length() {
+    let (port, seen) = raw_server().await;
+    let h = start(base_cfg()).await;
+    let _req = h.activate();
+    let inner = "GET /other HTTP/1.1\r\nHost: evil.test\r\n\r\n";
+    for connection in [
+        "content-length",
+        "Content-Length, keep-alive",
+        "close,CONTENT-LENGTH",
+    ] {
+        let mut s = TcpStream::connect(h.addr).await.unwrap();
+        let msg = format!(
+            "POST http://api.test:{port}/a HTTP/1.1\r\nHost: api.test:{port}\r\n\
+             Connection: {connection}\r\nContent-Length: {}\r\n\r\n{inner}",
+            inner.len()
+        );
+        s.write_all(msg.as_bytes()).await.unwrap();
+        let resp = String::from_utf8(read_to_end(&mut s).await).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200"), "{connection}: {resp}");
+        let got = seen.lock().unwrap().pop().expect("forwarded");
+        assert_eq!(
+            forwarded_lengths(&got),
+            [inner.len().to_string()],
+            "{connection}: {}",
+            String::from_utf8_lossy(&got)
+        );
+        assert!(got.ends_with(inner.as_bytes()));
+    }
+    // Benign: other names listed in Connection are still dropped, and a
+    // repeated identical length is forwarded once.
+    let mut s = TcpStream::connect(h.addr).await.unwrap();
+    let msg = format!(
+        "POST http://api.test:{port}/a HTTP/1.1\r\nHost: api.test:{port}\r\n\
+         Connection: x-hop\r\nX-Hop: 1\r\nX-End: 2\r\nContent-Length: 3, 3\r\n\
+         Content-Length: 3\r\n\r\nabc"
+    );
+    s.write_all(msg.as_bytes()).await.unwrap();
+    let resp = String::from_utf8(read_to_end(&mut s).await).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    let got = seen.lock().unwrap().pop().expect("forwarded");
+    let text = String::from_utf8_lossy(&got).to_string();
+    assert_eq!(forwarded_lengths(&got), ["3"], "{text}");
+    assert!(!text.to_ascii_lowercase().contains("x-hop"), "{text}");
+    assert!(text.contains("X-End: 2\r\n"), "{text}");
+    assert!(text.ends_with("\r\n\r\nabc"), "{text}");
+    // A request without a body is forwarded without a length.
+    let mut s = TcpStream::connect(h.addr).await.unwrap();
+    let msg = format!("GET http://api.test:{port}/a HTTP/1.1\r\nHost: api.test:{port}\r\n\r\n");
+    s.write_all(msg.as_bytes()).await.unwrap();
+    let resp = String::from_utf8(read_to_end(&mut s).await).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    let got = seen.lock().unwrap().pop().expect("forwarded");
+    assert!(forwarded_lengths(&got).is_empty());
+}
+
+/// Server that keeps every byte it receives on a connection until the
+/// client closes it (or 5 s pass), and never answers.
+async fn sink_server() -> (u16, Arc<Mutex<Vec<u8>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let log = log.clone();
+            tokio::spawn(async move {
+                let mut chunk = [0u8; 4096];
+                while let Ok(Ok(n)) =
+                    tokio::time::timeout(Duration::from_secs(5), s.read(&mut chunk)).await
+                {
+                    if n == 0 {
+                        break;
+                    }
+                    log.lock().unwrap().extend_from_slice(&chunk[..n]);
+                }
+            });
+        }
+    });
+    (port, seen)
+}
+
+/// A plain-HTTP request whose body is still arriving is cut when the
+/// request it is attributed to ends, like a tunnel: the rest of the body
+/// never leaves.
+#[tokio::test]
+async fn plain_http_body_stops_when_request_ends() {
+    let (port, seen) = sink_server().await;
+    let h = start(base_cfg()).await;
+    let req = h.activate();
+    let mut s = TcpStream::connect(h.addr).await.unwrap();
+    let msg = format!(
+        "POST http://api.test:{port}/a HTTP/1.1\r\nHost: api.test:{port}\r\n\
+         Content-Length: 10\r\n\r\nab"
+    );
+    s.write_all(msg.as_bytes()).await.unwrap();
+    for _ in 0..200 {
+        if seen.lock().unwrap().ends_with(b"\r\n\r\nab") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(seen.lock().unwrap().ends_with(b"\r\n\r\nab"));
+    drop(req); // the user request finished
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let _ = s.write_all(b"cdefghij").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let got = seen.lock().unwrap().clone();
+    assert!(
+        got.ends_with(b"\r\n\r\nab"),
+        "{}",
+        String::from_utf8_lossy(&got)
+    );
+    let started = std::time::Instant::now();
+    assert!(read_to_end(&mut s).await.is_empty());
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+/// A tunnel whose request ended before the ClientHello arrived never
+/// reaches the destination (nothing of the client is sent after the
+/// request ended).
+#[tokio::test]
+async fn tunnel_is_not_opened_after_request_ends() {
+    let (port, accepted) = echo_server().await;
+    let h = start(base_cfg()).await;
+    let req = h.activate();
+    let (mut s, head) = connect(h.addr, &format!("api.test:{port}"), "").await;
+    assert_eq!(status(&head), 200);
+    drop(req); // the user request finished before the tunnel was used
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let _ = s.write_all(&client_hello("api.test")).await;
+    let started = std::time::Instant::now();
+    assert!(read_to_end(&mut s).await.is_empty());
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(accepted.load(Ordering::SeqCst), 0, "no upstream connection");
+}

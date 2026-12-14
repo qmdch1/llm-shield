@@ -397,7 +397,9 @@
    * or used code; counts toward the lockout) ask for a code;
    * `otp_unavailable` (the token's secret file is unusable on the server)
    * cannot be fixed in the console: the token is dropped and the message
-   * says that an administrator must fix the server.
+   * says that an administrator must fix the server. A 429 with reason
+   * `otp_locked` (too many wrong codes for this token, from any address)
+   * keeps the token and asks for a code again once the wait is over.
    */
   function describeError(err) {
     if (!err || err.status === undefined || err.status === 0) {
@@ -449,6 +451,11 @@
       case 429: {
         const n = parseInt(err.retryAfter, 10);
         out.params.seconds = Number.isFinite(n) && n > 0 ? n : 60;
+        if (body.reason === 'otp_locked') {
+          out.key = 'err.otp_locked';
+          out.needOtp = true;
+          return out;
+        }
         out.key = /failed authentication/i.test(msg) ? 'err.locked' : 'err.busy';
         return out;
       }
