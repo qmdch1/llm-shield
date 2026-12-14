@@ -135,8 +135,10 @@ impl UrlPolicy {
 
     /// Adds `notify.allowed_nets` from the (trusted) config file. Entries
     /// that would open loopback, link-local or cloud-metadata addresses
-    /// (or everything) are refused unless they name loopback exactly;
-    /// returns one message per refused entry.
+    /// (or everything) are refused unless they name loopback exactly: any
+    /// entry that overlaps a link-local network ([`LINK_LOCAL_NETS`]) or
+    /// holds a known metadata address. Returns one message per refused
+    /// entry.
     pub fn with_config_nets(mut self, nets: &[IpNet]) -> (Self, Vec<String>) {
         let mut refused = Vec::new();
         for n in nets {
@@ -193,10 +195,34 @@ fn parse_allowed_nets(v: &str) -> (Vec<IpNet>, Vec<String>) {
     (nets, invalid)
 }
 
+/// Link-local networks (docs/04: they stay refused in `notify.allowed_nets`
+/// and `SHIELD_NOTIFY_ALLOWED_NETS`): IPv4 169.254.0.0/16, IPv6 fe80::/10,
+/// and every IPv6 form of IPv4 link-local that [`is_internal_ip`] reads as
+/// IPv4 (mapped, compatible, translated, NAT64, 6to4).
+const LINK_LOCAL_NETS: &[&str] = &[
+    "169.254.0.0/16",
+    "fe80::/10",
+    "::ffff:169.254.0.0/112",
+    "::169.254.0.0/112",
+    "::ffff:0:169.254.0.0/112",
+    "64:ff9b::169.254.0.0/112",
+    "2002:a9fe::/32",
+];
+
 /// Why a `notify.allowed_nets` entry is refused, if it is.
 fn config_net_problem(n: &IpNet) -> Option<String> {
     if n.prefix_len() == 0 {
         return Some("it allows every address".into());
+    }
+    for l in LINK_LOCAL_NETS {
+        let ll: IpNet = l.parse().expect("static network");
+        // Two prefixes overlap exactly when one contains the other.
+        if n.contains(&ll) || ll.contains(n) {
+            return Some(format!(
+                "it overlaps the link-local network {ll} (cloud metadata services live there), \
+                 which always stays refused"
+            ));
+        }
     }
     const METADATA: &[&str] = &[
         "169.254.169.254",
@@ -1999,6 +2025,101 @@ mod tests {
             assert!(!p.ip_allowed(ip.parse().unwrap()), "{ip}");
         }
         assert!(p.ip_allowed("10.1.2.3".parse().unwrap()));
+    }
+
+    /// docs/04: link-local networks stay refused in `notify.allowed_nets`
+    /// and `SHIELD_NOTIFY_ALLOWED_NETS`, whether or not an entry holds one
+    /// of the known metadata addresses: any entry that overlaps IPv4
+    /// link-local (169.254.0.0/16), IPv6 link-local (fe80::/10) or an IPv6
+    /// form of IPv4 link-local the address checks read as IPv4. Private
+    /// networks next to them stay accepted.
+    #[test]
+    fn link_local_networks_are_refused_private_networks_accepted() {
+        let refused = [
+            "169.254.1.0/24",
+            "169.254.0.0/16",
+            "169.254.255.255/32",
+            "169.254.0.0/15",
+            "169.0.0.0/8",
+            "128.0.0.0/2",
+            "fe80:0:0:1::/64",
+            "fe80::/10",
+            "febf:ffff::/32",
+            "fe80::1234/128",
+            "fe00::/7",
+            "::ffff:169.254.1.0/120",
+            "::ffff:169.254.0.0/112",
+            "::ffff:169.0.0.0/104",
+            "::169.254.1.0/120",
+            "::ffff:0:169.254.1.0/120",
+            "64:ff9b::169.254.1.0/120",
+            "2002:a9fe:100::/40",
+        ];
+        let accepted = [
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.1.0/24",
+            "100.64.0.0/10",
+            "169.253.0.0/16",
+            "169.255.0.0/16",
+            "168.0.0.0/8",
+            "fd12::/16",
+            "fd12:3456::/32",
+            "fec0::/10",
+            "fe00::/9",
+            "fec0::1/128",
+            "::ffff:10.0.0.0/104",
+            "::ffff:169.253.0.0/112",
+            "64:ff9b::10.0.0.0/104",
+            "127.0.0.1/32",
+            "::1/128",
+        ];
+        for n in refused {
+            let net: IpNet = n.parse().unwrap();
+            let why = config_net_problem(&net).unwrap_or_else(|| panic!("{n} accepted"));
+            assert!(why.contains("link-local"), "{n}: {why}");
+        }
+        for n in accepted {
+            let net: IpNet = n.parse().unwrap();
+            assert_eq!(config_net_problem(&net), None, "{n}");
+        }
+        // Both lists apply the rule.
+        let all: Vec<IpNet> = refused
+            .iter()
+            .chain(accepted.iter())
+            .map(|n| n.parse().unwrap())
+            .collect();
+        let (p, bad) = UrlPolicy::default().with_config_nets(&all);
+        assert_eq!(p.allowed_nets.len(), accepted.len(), "{bad:?}");
+        assert_eq!(bad.len(), refused.len());
+        let (nets, bad) = parse_allowed_nets(
+            &refused
+                .iter()
+                .chain(accepted.iter())
+                .copied()
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        assert_eq!(nets.len(), accepted.len(), "{bad:?}");
+        assert_eq!(bad.len(), refused.len());
+        let p = UrlPolicy {
+            allowed_nets: nets,
+            ..Default::default()
+        };
+        for ip in [
+            "169.254.1.7",
+            "169.254.0.1",
+            "fe80:0:0:1::7",
+            "fe80::1",
+            "::ffff:169.254.1.7",
+            "64:ff9b::169.254.1.7",
+            "2002:a9fe:107::1",
+        ] {
+            assert!(!p.ip_allowed(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["10.1.2.3", "192.168.1.9", "fd12::7", "::ffff:10.0.0.1"] {
+            assert!(p.ip_allowed(ip.parse().unwrap()), "{ip}");
+        }
     }
 
     #[test]
