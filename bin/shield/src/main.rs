@@ -838,10 +838,29 @@ fn serve(path: &Path, mut config: Config) -> anyhow::Result<()> {
     }
     tracing::info!(config = %path.display(), "configuration loaded");
     fdlimit::apply(&mut config);
-    tokio::runtime::Builder::new_multi_thread()
+    let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
-        .block_on(run(path, config, pf))
+        .build()?;
+    block_on_bounded(rt, run(path, config, pf), RUNTIME_STOP)
+}
+
+/// Longest wait, after the shutdown sequence, for blocking work still
+/// running (a media inspection, a DNS lookup of a stalled upstream).
+const RUNTIME_STOP: Duration = Duration::from_secs(1);
+
+/// Runs `fut` to completion on `rt`, then shuts the runtime down waiting
+/// at most `stop` for blocking tasks. Dropping a runtime waits for every
+/// blocking task without limit, which would keep a stopping Shield alive
+/// past `listen.shutdown_grace_s` (until systemd's SIGKILL) whenever such
+/// work is still running.
+fn block_on_bounded<F: std::future::Future>(
+    rt: tokio::runtime::Runtime,
+    fut: F,
+    stop: Duration,
+) -> F::Output {
+    let out = rt.block_on(fut);
+    rt.shutdown_timeout(stop);
+    out
 }
 
 /// Notifier stop budget (pending deliveries stay in the outbox).
@@ -1274,6 +1293,27 @@ async fn start_egress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Blocking work still running when the shutdown sequence is done
+    /// does not hold the process beyond the bound.
+    #[test]
+    fn runtime_shutdown_does_not_wait_for_blocking_work() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let t = Instant::now();
+        let out = block_on_bounded(
+            rt,
+            async {
+                tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_secs(5)));
+                7
+            },
+            Duration::from_millis(200),
+        );
+        assert_eq!(out, 7);
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    }
 
     #[test]
     fn pii_mask_reaches_dlp_options() {
