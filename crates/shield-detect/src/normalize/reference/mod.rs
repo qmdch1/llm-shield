@@ -831,6 +831,40 @@ pub(crate) fn revealed(kind: &'static str, body: &str, primary: usize) -> &'stat
     }
 }
 
+/// A decoded text as the detectors scan it: `(text, scanned)`, the text
+/// and, one per line, its folded (removed characters as blanks), split-word
+/// and recomposed-jamo readings where they differ, line breaks joined.
+pub(crate) fn decoded_readings(decoded: &str) -> (String, String) {
+    let sc = scan(decoded);
+    let text = nfkc_protected(&sc.cleaned);
+    let base = match sc.spaced() {
+        Some(s) => nfkc_protected(&s),
+        None => text.clone(),
+    };
+    let mut readings = Vec::new();
+    readings.push(fold(&base));
+    if let Some(w) = split_words(&base) {
+        readings.push(fold(&w));
+    }
+    let (cons, vows) = hangul::jamo_counts(&text);
+    if cons + vows >= 3 && vows >= 2 {
+        readings.push(hangul::compose_jamo(&text).0.to_lowercase());
+    }
+    let mut scanned = text.clone();
+    let mut seen = vec![text.to_lowercase()];
+    for r in readings {
+        let r = match collapse_newlines(&r) {
+            Some(c) => c,
+            None => r,
+        };
+        if seen.iter().all(|s| s != &r) {
+            scanned = format!("{scanned}\n{r}");
+            seen.push(r);
+        }
+    }
+    (text, scanned)
+}
+
 /// Detects words mixing ASCII Latin with confusable-script letters.
 pub(crate) fn mixed_script_words(primary: &str) -> usize {
     primary
@@ -1208,13 +1242,13 @@ impl Normalizer for ShieldNormalizer {
                     if spent() {
                         break 'variants;
                     }
-                    let decoded = nfkc_protected(&scan(&decoded).cleaned);
+                    let (decoded, scanned) = decoded_readings(&decoded);
                     let kp = if path.is_empty() {
                         kind.to_string()
                     } else {
                         format!("{path}>{kind}")
                     };
-                    if add(&kp, decoded.clone(), &mut variants) {
+                    if add(&kp, scanned, &mut variants) {
                         queue.push((kp, decoded, depth + 1));
                     }
                 }

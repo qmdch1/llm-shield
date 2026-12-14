@@ -18,7 +18,9 @@
 //!   payload-split reconstruction, and recursively decoded text (base64,
 //!   base32, base85, hex, URL, quoted-printable, HTML entities, escapes,
 //!   binary, decimal byte codes, UTF-16, Morse, Caesar/ROT13, Atbash,
-//!   reversal, upside-down text, reversed word order).
+//!   reversal, upside-down text, reversed word order). A decoded variant
+//!   also holds the folded / word-split / line-joined readings of the
+//!   decoded text (see [`decoded_readings`]).
 //! * `findings`: deterministic obfuscation signals seen while normalizing.
 //!
 //! Inside a detection budget ([`shield_core::budget`], D114) the variant
@@ -917,6 +919,41 @@ fn revealed(kind: &'static str, body: &str, primary: usize) -> &'static str {
     }
 }
 
+/// A decoded text as the detectors scan it: `(text, scanned)`. `text` is
+/// the decoded text cleaned like the primary text (it is decoded further);
+/// `scanned` is `text` followed, one per line, by the readings the
+/// fixed-set variants give the primary text, where they differ: folded
+/// (case, homoglyphs, leetspeak, diacritics) with removed characters read
+/// as blanks, its camelCase / punctuation-split words, recomposed jamo;
+/// line breaks joined. An encoded payload is read like one written out.
+/// The readings share the decoded variant, so encoded data does not use
+/// up `max_variants`.
+fn decoded_readings(decoded: &str) -> (String, String) {
+    let sc = scan(decoded);
+    let text = nfkc_protected(&sc.cleaned);
+    let spaced = sc.spaced().map(|s| nfkc_protected(&s));
+    let base = spaced.as_deref().unwrap_or(&text);
+    let mut readings = vec![fold(base)];
+    if let Some(w) = split_words(base) {
+        readings.push(fold(&w));
+    }
+    let (cons, vows) = hangul::jamo_counts(&text);
+    if cons + vows >= 3 && vows >= 2 {
+        readings.push(lowercase(&hangul::compose_jamo(&text).0));
+    }
+    let mut seen = vec![lowercase(&text)];
+    let mut scanned = text.clone();
+    for r in readings {
+        let r = collapse_newlines(&r).unwrap_or(r);
+        if !seen.contains(&r) {
+            scanned.push('\n');
+            scanned.push_str(&r);
+            seen.push(r);
+        }
+    }
+    (text, scanned)
+}
+
 /// Detects words mixing ASCII Latin with confusable-script letters.
 fn mixed_script_words(primary: &str) -> usize {
     primary
@@ -1297,13 +1334,13 @@ impl Normalizer for ShieldNormalizer {
                     if spent() {
                         break 'variants;
                     }
-                    let decoded = nfkc_protected(&scan(&decoded).cleaned);
+                    let (decoded, scanned) = decoded_readings(&decoded);
                     let kp = if path.is_empty() {
                         kind.to_string()
                     } else {
                         format!("{path}>{kind}")
                     };
-                    if add(&kp, decoded.clone(), &mut variants) {
+                    if add(&kp, scanned, &mut variants) {
                         queue.push((kp, decoded, depth + 1));
                     }
                 }

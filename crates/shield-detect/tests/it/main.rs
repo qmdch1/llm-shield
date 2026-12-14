@@ -4,6 +4,7 @@ mod bypass_w2;
 #[path = "../common/mod.rs"]
 mod common;
 mod corpus;
+mod decoded;
 mod fp_r5;
 mod review_r3;
 mod separators;
