@@ -932,3 +932,84 @@ async fn forwarded_body_always_keeps_its_length() {
     let got = seen.lock().unwrap().pop().expect("forwarded");
     assert!(forwarded_lengths(&got).is_empty());
 }
+
+/// Server that keeps every byte it receives on a connection until the
+/// client closes it (or 5 s pass), and never answers.
+async fn sink_server() -> (u16, Arc<Mutex<Vec<u8>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let log = log.clone();
+            tokio::spawn(async move {
+                let mut chunk = [0u8; 4096];
+                while let Ok(Ok(n)) =
+                    tokio::time::timeout(Duration::from_secs(5), s.read(&mut chunk)).await
+                {
+                    if n == 0 {
+                        break;
+                    }
+                    log.lock().unwrap().extend_from_slice(&chunk[..n]);
+                }
+            });
+        }
+    });
+    (port, seen)
+}
+
+/// A plain-HTTP request whose body is still arriving is cut when the
+/// request it is attributed to ends, like a tunnel: the rest of the body
+/// never leaves.
+#[tokio::test]
+async fn plain_http_body_stops_when_request_ends() {
+    let (port, seen) = sink_server().await;
+    let h = start(base_cfg()).await;
+    let req = h.activate();
+    let mut s = TcpStream::connect(h.addr).await.unwrap();
+    let msg = format!(
+        "POST http://api.test:{port}/a HTTP/1.1\r\nHost: api.test:{port}\r\n\
+         Content-Length: 10\r\n\r\nab"
+    );
+    s.write_all(msg.as_bytes()).await.unwrap();
+    for _ in 0..200 {
+        if seen.lock().unwrap().ends_with(b"\r\n\r\nab") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(seen.lock().unwrap().ends_with(b"\r\n\r\nab"));
+    drop(req); // the user request finished
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let _ = s.write_all(b"cdefghij").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let got = seen.lock().unwrap().clone();
+    assert!(
+        got.ends_with(b"\r\n\r\nab"),
+        "{}",
+        String::from_utf8_lossy(&got)
+    );
+    let started = std::time::Instant::now();
+    assert!(read_to_end(&mut s).await.is_empty());
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+/// A tunnel whose request ended before the ClientHello arrived never
+/// reaches the destination (nothing of the client is sent after the
+/// request ended).
+#[tokio::test]
+async fn tunnel_is_not_opened_after_request_ends() {
+    let (port, accepted) = echo_server().await;
+    let h = start(base_cfg()).await;
+    let req = h.activate();
+    let (mut s, head) = connect(h.addr, &format!("api.test:{port}"), "").await;
+    assert_eq!(status(&head), 200);
+    drop(req); // the user request finished before the tunnel was used
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let _ = s.write_all(&client_hello("api.test")).await;
+    let started = std::time::Instant::now();
+    assert!(read_to_end(&mut s).await.is_empty());
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(accepted.load(Ordering::SeqCst), 0, "no upstream connection");
+}
