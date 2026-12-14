@@ -1159,6 +1159,35 @@ fn self_test_refused(path: &Path, why: &str) -> Check {
     )
 }
 
+/// True when `upstream.api_key` in the file at `path` takes anything from
+/// the environment (a `${VAR}` reference; `$$` is a literal `$`), or the
+/// file cannot be read again to tell.
+fn api_key_uses_environment(path: &Path) -> bool {
+    use serde_yaml::Value;
+    let Ok(text) = crate::fsafe::read_to_string_limited(path, crate::fsafe::MAX_CONFIG_BYTES)
+    else {
+        return true;
+    };
+    let Ok(doc) = serde_yaml::from_str::<Value>(&text) else {
+        return true;
+    };
+    let mut key = doc.get("upstream").and_then(|u| u.get("api_key"));
+    while let Some(Value::Tagged(t)) = key {
+        key = Some(&t.value);
+    }
+    match key {
+        Some(Value::String(s)) => {
+            let used = std::cell::Cell::new(false);
+            let _ = shield_config::interpolate_env(s, &|_| {
+                used.set(true);
+                Some(String::new())
+            });
+            used.get()
+        }
+        _ => false,
+    }
+}
+
 /// Returns the process exit code.
 pub fn run(args: DoctorArgs) -> anyhow::Result<i32> {
     let path = args.config.clone().unwrap_or_else(default_config_path);
@@ -1185,21 +1214,26 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<i32> {
         checks.extend(rt.block_on(check_kernel_drop(cfg)));
         // The service account's configuration checked by root: its
         // upstream.url could point anywhere, and `${VAR}` in
-        // upstream.api_key is resolved from this shell's environment.
+        // upstream.api_key is resolved from this shell's environment. A
+        // key written in the file is the owner's already and is sent.
         let foreign = crate::fsafe::foreign_owner(&path);
+        let withhold =
+            foreign.is_some() && cfg.upstream.api_key.is_some() && api_key_uses_environment(&path);
         match &untrusted {
-            None => checks.extend(rt.block_on(check_upstream_with(cfg, foreign.is_none()))),
+            None => checks.extend(rt.block_on(check_upstream_with(cfg, !withhold))),
             Some(why) => checks.push(upstream_not_probed(&path, why)),
         }
-        if let (Some(uid), Some(_), None) = (foreign, &cfg.upstream.api_key, &untrusted) {
+        if let (Some(uid), true, None) = (foreign, withhold, &untrusted) {
             checks.push(check(
                 "upstream",
                 Status::Info,
                 format!(
-                    "upstream.api_key was not sent with the probes: {} belongs to uid {uid}, \
-                     another account, which could point upstream.url anywhere and resolve \
-                     ${{VAR}} in the key from this shell's environment. To probe with the key, \
-                     run doctor as that account (runuser -u <account> -- shield doctor)",
+                    "upstream.api_key was not sent with the probes: it takes ${{VAR}} from the \
+                     environment, which is this shell's here, and {} belongs to uid {uid}, \
+                     another account, which could point upstream.url anywhere. A 401 from the \
+                     model server is expected then. To probe with the key, run doctor as that \
+                     account with the service's environment (runuser -u <account> -- shield \
+                     doctor)",
                     path.display()
                 ),
             ));
@@ -1298,15 +1332,20 @@ mod tests {
     }
 
     /// Root checking the service account's configuration does not send
-    /// `upstream.api_key` (whose `${VAR}` comes from root's environment)
-    /// to the `upstream.url` that account chose; its own configuration
-    /// it does.
+    /// an `upstream.api_key` that takes `${VAR}` from root's environment
+    /// to the `upstream.url` that account chose; a key written in the
+    /// file, and its own configuration's key, it does.
     #[test]
-    fn upstream_key_is_not_sent_for_another_accounts_configuration() {
+    fn upstream_key_from_the_environment_is_not_sent_for_another_accounts_configuration() {
         use std::io::{Read as _, Write as _};
+        // An environment variable every test process has.
+        let Ok(home) = std::env::var("HOME") else {
+            return;
+        };
+        assert!(home.len() > 1, "HOME={home:?}");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("shield.yaml");
-        let serve = || {
+        let serve = |key: &str| {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = l.local_addr().unwrap();
             let got = std::thread::spawn(move || {
@@ -1321,7 +1360,7 @@ mod tests {
             std::fs::write(
                 &path,
                 format!(
-                    "upstream: {{ url: 'http://{addr}', api_key: 'KEY-FROM-THE-ENVIRONMENT-42' }}\nauth: {{ required: false }}\ninbound: {{ media: {{ max_items: 0 }} }}\n"
+                    "upstream: {{ url: 'http://{addr}', api_key: '{key}' }}\nauth: {{ required: false }}\ninbound: {{ media: {{ max_items: 0 }} }}\n"
                 ),
             )
             .unwrap();
@@ -1339,18 +1378,26 @@ mod tests {
             lang: None,
             implicit_config: false,
         };
-        let got = serve();
+        // Another account's configuration, the key from the environment.
+        let got = serve("key-${HOME}");
         let _ = crate::fsafe::as_another_account(|| run(args()));
         let req = got.join().unwrap();
         assert!(req.starts_with("GET /v1/models"), "{req}");
-        assert!(!req.contains("KEY-FROM-THE-ENVIRONMENT-42"), "{req}");
+        assert!(!req.contains(&home), "{req}");
+        assert!(!req.to_ascii_lowercase().contains("authorization"), "{req}");
+        assert!(api_key_uses_environment(&path));
         // This user's own configuration: the key is sent.
-        let got = serve();
+        let got = serve("key-${HOME}");
         let _ = run(args());
-        assert!(got
-            .join()
-            .unwrap()
-            .contains("Bearer KEY-FROM-THE-ENVIRONMENT-42"));
+        assert!(got.join().unwrap().contains(&format!("Bearer key-{home}")));
+        // Another account's configuration with the key written in it
+        // (`$$` is a literal `$`): the file's owner knows it; sent, so the
+        // documented layout gets no 401 from a model server that needs it.
+        let got = serve("KEY-IN-THE-FILE-42$${HOME}");
+        assert!(!api_key_uses_environment(&path));
+        let _ = crate::fsafe::as_another_account(|| run(args()));
+        let req = got.join().unwrap();
+        assert!(req.contains("Bearer KEY-IN-THE-FILE-42${HOME}"), "{req}");
     }
 
     #[test]
