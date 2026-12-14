@@ -935,7 +935,7 @@ impl RulesDetector {
 fn as_written(kind: Option<&str>) -> bool {
     match kind {
         None => true,
-        Some(k) => matches!(k, "fold" | "nl" | "words" | "join"),
+        Some(k) => matches!(k, "fold" | "nl" | "words" | "join" | "ansi"),
     }
 }
 

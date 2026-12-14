@@ -1,8 +1,9 @@
 //! `ShieldNormalizer`: the L2 normalization layer (docs/02, docs/05 D).
 //!
 //! * `primary`: NFKC (Hangul compatibility jamo protected), invisible /
-//!   format / bidi / tag / variation-selector characters removed, ANSI
-//!   escapes and C0 controls removed.
+//!   format / bidi / tag / variation-selector characters removed, ANSI CSI
+//!   sequences (ECMA-48 grammar, bounded) and C0 / C1 controls removed,
+//!   vertical tab and form feed read as line breaks.
 //! * `variants` (tagged, see [`crate::variant`]): hidden payloads (tags,
 //!   variation selectors, sneaky bits), homoglyph/leet/diacritic fold,
 //!   misspelled attack keywords (`fuzzy`), Hanja readings / Korean keyword
@@ -10,7 +11,9 @@
 //!   separator-stripped skeleton, newline-collapsed text (`nl`), split
 //!   camelCase / `snake_case` words (`words`), re-joined hyphen/dot-split
 //!   words (`join`), invisible characters between letters read as blanks
-//!   (`zw`), attack keywords split by blanks re-joined (`rejoin`, see
+//!   (`zw`; also controls, variation selectors, soft hyphens and ANSI
+//!   sequences, and a run of them counts once), ANSI sequences kept as
+//!   written (`ansi`), attack keywords split by blanks re-joined (`rejoin`, see
 //!   [`rejoin`]), recomposed jamo, 한영타 conversion,
 //!   payload-split reconstruction, and recursively decoded text (base64,
 //!   base32, base85, hex, URL, quoted-printable, HTML entities, escapes,
@@ -220,12 +223,20 @@ struct Hidden {
 
 struct Scan {
     cleaned: String,
-    /// Offsets in `cleaned` where an invisible character between two word
-    /// characters was removed. A zero-width space can glue words
-    /// (`previous\u{200B}instructions`) as well as split one
+    /// Offsets in `cleaned` where a removed character (invisible, variation
+    /// selector, tag, control, ANSI escape sequence; a run of them counts
+    /// once) separated two word characters. A zero-width space can glue
+    /// words (`previous\u{200B}instructions`) as well as split one
     /// (`ign\u{200B}ore`); [`Scan::spaced`] gives detectors the other
     /// reading.
     blank_at: Vec<usize>,
+    /// `cleaned` with the ANSI CSI sequences kept (only their `ESC`
+    /// removed), as a reader that does not interpret them sees the text.
+    /// `None` when the text has no CSI sequence.
+    literal: Option<String>,
+    /// A character was removed right after a word character: a word
+    /// character pushed next is preceded by a blank in [`Scan::spaced`].
+    gap: bool,
     hidden: Hidden,
     intra_word_invisible: usize,
     invisible_total: usize,
@@ -233,6 +244,55 @@ struct Scan {
     bidi_embed: usize,
     zalgo_stacks: usize,
     tag_count: usize,
+}
+
+impl Scan {
+    /// Appends a kept character.
+    #[inline]
+    fn push(&mut self, c: char) {
+        if self.gap {
+            self.gap = false;
+            if is_word_char(c) && self.blank_at.last() != Some(&self.cleaned.len()) {
+                self.blank_at.push(self.cleaned.len());
+            }
+        }
+        self.cleaned.push(c);
+        if let Some(l) = self.literal.as_mut() {
+            l.push(c);
+        }
+    }
+
+    /// Records a removed character (it may have separated two words).
+    #[inline]
+    fn removed(&mut self) {
+        if !self.gap && self.cleaned.chars().next_back().is_some_and(is_word_char) {
+            self.gap = true;
+        }
+    }
+}
+
+/// Longest ANSI CSI sequence removed (`ESC [` included): real ones are
+/// short (`ESC[38;2;255;255;255m` has 19 characters).
+const MAX_CSI_CHARS: usize = 32;
+
+/// End (exclusive) of the ANSI CSI sequence starting at `chars[i]` (an
+/// `ESC`): `[`, parameter bytes `0-9:;<=>?`, intermediate bytes `
+/// !"#$%&'()*+,-./`, one final byte `@`..`~` (ECMA-48), at most
+/// [`MAX_CSI_CHARS`] characters. `None` for anything else: text after a
+/// lone or malformed `ESC` is kept.
+fn csi_end(chars: &[char], i: usize) -> Option<usize> {
+    if chars.get(i + 1) != Some(&'[') {
+        return None;
+    }
+    let limit = chars.len().min(i + MAX_CSI_CHARS);
+    let mut j = i + 2;
+    while j < limit && matches!(chars[j], '0'..='?') {
+        j += 1;
+    }
+    while j < limit && matches!(chars[j], ' '..='/') {
+        j += 1;
+    }
+    (j < limit && matches!(chars[j], '@'..='~')).then_some(j + 1)
 }
 
 /// Ends a run of sneaky bits: every complete byte is kept.
@@ -253,6 +313,8 @@ fn scan(raw: &str) -> Scan {
     let mut s = Scan {
         cleaned: String::with_capacity(raw.len()),
         blank_at: Vec::new(),
+        literal: None,
+        gap: false,
         hidden: Hidden::default(),
         intra_word_invisible: 0,
         invisible_total: 0,
@@ -273,7 +335,7 @@ fn scan(raw: &str) -> Scan {
         if matches!(c, ' '..='~' | '\u{AC00}'..='\u{D7A3}') {
             flush_bits(&mut bit_acc, &mut s.hidden.bits);
             mark_run = 0;
-            s.cleaned.push(c);
+            s.push(c);
             i += 1;
             continue;
         }
@@ -297,6 +359,7 @@ fn scan(raw: &str) -> Scan {
             if (0x20..0x7F).contains(&cp) {
                 s.hidden.tags.push(cp as u8 as char);
             }
+            s.removed();
             i += 1;
             continue;
         }
@@ -310,6 +373,7 @@ fn scan(raw: &str) -> Scan {
             if j - i >= 4 {
                 s.hidden.vs.extend(chars[i..j].iter().map(|&c| vs_byte(c)));
             }
+            s.removed();
             i = j;
             continue;
         }
@@ -317,6 +381,7 @@ fn scan(raw: &str) -> Scan {
         // Sneaky bits: U+2062 = 0, U+2064 = 1.
         if c == '\u{2062}' || c == '\u{2064}' {
             bit_acc.push(u8::from(c == '\u{2064}'));
+            s.removed();
             i += 1;
             continue;
         } else {
@@ -363,14 +428,11 @@ fn scan(raw: &str) -> Scan {
                     s.intra_word_invisible += 1;
                 }
             }
-            // Soft hyphens and joiners inside a word are not blanks.
-            if between_words
-                && !benign_joiner
-                && !benign_filler
-                && c != '\u{00AD}'
-                && s.blank_at.last() != Some(&s.cleaned.len())
-            {
-                s.blank_at.push(s.cleaned.len());
+            // Joiners inside an emoji / Arabic / Indic word and Arabic
+            // stretching are not blanks; everything else may be one (a soft
+            // hyphen too: `Ignore\u{AD}all` reads as two words).
+            if !benign_joiner && !benign_filler {
+                s.removed();
             }
             i += 1;
             continue;
@@ -386,22 +448,25 @@ fn scan(raw: &str) -> Scan {
         }
 
         match c {
-            '\u{2028}' | '\u{2029}' | '\u{0085}' => s.cleaned.push('\n'),
+            // Line separators, and the vertical tab / form feed every reader
+            // takes as a line break.
+            '\u{2028}' | '\u{2029}' | '\u{0085}' | '\u{0B}' | '\u{0C}' => s.push('\n'),
             // Braille / Hangul blank and other non-NFKC "space" fillers.
-            '\u{2800}' | '\u{1680}' => s.cleaned.push(' '),
+            '\u{2800}' | '\u{1680}' => s.push(' '),
             '\u{1B}' => {
-                // ANSI CSI sequence: ESC [ params final.
-                if chars.get(i + 1) == Some(&'[') {
-                    let mut j = i + 2;
-                    while j < chars.len() && !('@'..='~').contains(&chars[j]) {
-                        j += 1;
-                    }
-                    i = j + 1;
+                // ANSI CSI sequence: removed from `cleaned`, kept (without
+                // the ESC) in `literal`.
+                if let Some(end) = csi_end(&chars, i) {
+                    let lit = s.literal.get_or_insert_with(|| s.cleaned.clone());
+                    lit.extend(&chars[i + 1..end]);
+                    s.removed();
+                    i = end;
                     continue;
                 }
+                s.removed();
             }
-            c if uc::is_control(c) && !matches!(c, '\n' | '\t' | '\r') => {}
-            c => s.cleaned.push(c),
+            c if uc::is_control(c) && !matches!(c, '\n' | '\t' | '\r') => s.removed(),
+            c => s.push(c),
         }
         i += 1;
     }
@@ -1046,6 +1111,11 @@ impl Normalizer for ShieldNormalizer {
         'variants: {
             if st.max_variants == 0 || spent() {
                 break 'variants;
+            }
+            // ---- ANSI escape sequences as written (`ESC[1mIgnore` is
+            // `[1mIgnore` to a reader that does not interpret them).
+            if let Some(literal) = &sc.literal {
+                add("ansi", nfkc_protected(literal), &mut variants);
             }
             // ---- fold / skeleton
             let folded = fold(&primary);

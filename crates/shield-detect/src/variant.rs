@@ -49,6 +49,7 @@ pub fn is_decoded(kind: &str) -> bool {
             | "ko"
             | "zw"
             | "rejoin"
+            | "ansi"
     )
 }
 

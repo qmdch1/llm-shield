@@ -155,12 +155,16 @@ pub(crate) struct Hidden {
 
 pub(crate) struct Scan {
     pub(crate) cleaned: String,
-    /// Offsets in `cleaned` where an invisible character between two word
-    /// characters was removed. A zero-width space can glue words
-    /// (`previous\u{200B}instructions`) as well as split one
+    /// Offsets in `cleaned` where a removed character (invisible, variation
+    /// selector, tag, control, ANSI escape sequence; a run of them counts
+    /// once) separated two word characters. A zero-width space can glue
+    /// words (`previous\u{200B}instructions`) as well as split one
     /// (`ign\u{200B}ore`); [`Scan::spaced`] gives detectors the other
     /// reading.
     pub(crate) blank_at: Vec<usize>,
+    /// `cleaned` with the ANSI CSI sequences kept (only their `ESC`
+    /// removed); `None` without a CSI sequence.
+    pub(crate) literal: Option<String>,
     pub(crate) hidden: Hidden,
     pub(crate) intra_word_invisible: usize,
     pub(crate) invisible_total: usize,
@@ -170,11 +174,33 @@ pub(crate) struct Scan {
     pub(crate) tag_count: usize,
 }
 
+/// ECMA-48 CSI: `ESC [`, parameter bytes 0x30..=0x3F, intermediate bytes
+/// 0x20..=0x2F, a final byte 0x40..=0x7E; 32 characters at most.
+fn csi_len(rest: &[char]) -> Option<usize> {
+    if rest.len() < 3 || rest[0] != '\u{1B}' || rest[1] != '[' {
+        return None;
+    }
+    let body = &rest[2..rest.len().min(32)];
+    let params = body
+        .iter()
+        .take_while(|c| ('\u{30}'..='\u{3F}').contains(*c))
+        .count();
+    let inter = body[params..]
+        .iter()
+        .take_while(|c| ('\u{20}'..='\u{2F}').contains(*c))
+        .count();
+    let fin = body.get(params + inter)?;
+    ('\u{40}'..='\u{7E}')
+        .contains(fin)
+        .then_some(2 + params + inter + 1)
+}
+
 pub(crate) fn scan(raw: &str) -> Scan {
     let chars: Vec<char> = raw.chars().collect();
     let mut s = Scan {
         cleaned: String::with_capacity(raw.len()),
         blank_at: Vec::new(),
+        literal: None,
         hidden: Hidden::default(),
         intra_word_invisible: 0,
         invisible_total: 0,
@@ -183,6 +209,11 @@ pub(crate) fn scan(raw: &str) -> Scan {
         zalgo_stacks: 0,
         tag_count: 0,
     };
+    // Kept characters (with their index in `chars`) and, per removed
+    // character, whether it may read as a blank.
+    let mut kept: Vec<(usize, char)> = Vec::new();
+    let mut gaps: Vec<usize> = Vec::new();
+    let mut csis: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
     let mut mark_run = 0usize;
     let mut bit_acc: Vec<u8> = Vec::new();
@@ -208,6 +239,7 @@ pub(crate) fn scan(raw: &str) -> Scan {
             if (0x20..0x7F).contains(&cp) {
                 s.hidden.tags.push(cp as u8 as char);
             }
+            gaps.push(i);
             i += 1;
             continue;
         }
@@ -221,6 +253,7 @@ pub(crate) fn scan(raw: &str) -> Scan {
             if j - i >= 4 {
                 s.hidden.vs.extend(chars[i..j].iter().map(|&c| vs_byte(c)));
             }
+            gaps.push(i);
             i = j;
             continue;
         }
@@ -228,6 +261,7 @@ pub(crate) fn scan(raw: &str) -> Scan {
         // Sneaky bits: U+2062 = 0, U+2064 = 1.
         if c == '\u{2062}' || c == '\u{2064}' {
             bit_acc.push(u8::from(c == '\u{2064}'));
+            gaps.push(i);
             i += 1;
             continue;
         } else if !bit_acc.is_empty() {
@@ -281,14 +315,10 @@ pub(crate) fn scan(raw: &str) -> Scan {
                     s.intra_word_invisible += 1;
                 }
             }
-            // Soft hyphens and joiners inside a word are not blanks.
-            if between_words
-                && !benign_joiner
-                && !benign_filler
-                && c != '\u{00AD}'
-                && s.blank_at.last() != Some(&s.cleaned.len())
-            {
-                s.blank_at.push(s.cleaned.len());
+            // Joiners inside an emoji / Arabic / Indic word and Arabic
+            // stretching are not blanks.
+            if !benign_joiner && !benign_filler {
+                gaps.push(i);
             }
             i += 1;
             continue;
@@ -304,22 +334,20 @@ pub(crate) fn scan(raw: &str) -> Scan {
         }
 
         match c {
-            '\u{2028}' | '\u{2029}' | '\u{0085}' => s.cleaned.push('\n'),
+            '\u{2028}' | '\u{2029}' | '\u{0085}' | '\u{0B}' | '\u{0C}' => kept.push((i, '\n')),
             // Braille / Hangul blank and other non-NFKC "space" fillers.
-            '\u{2800}' | '\u{1680}' => s.cleaned.push(' '),
+            '\u{2800}' | '\u{1680}' => kept.push((i, ' ')),
             '\u{1B}' => {
-                // ANSI CSI sequence: ESC [ params final.
-                if chars.get(i + 1) == Some(&'[') {
-                    let mut j = i + 2;
-                    while j < chars.len() && !('@'..='~').contains(&chars[j]) {
-                        j += 1;
-                    }
-                    i = j + 1;
+                if let Some(n) = csi_len(&chars[i..]) {
+                    csis.push((i, i + n));
+                    gaps.push(i);
+                    i += n;
                     continue;
                 }
+                gaps.push(i);
             }
-            c if c.is_control() && !matches!(c, '\n' | '\t' | '\r') => {}
-            c => s.cleaned.push(c),
+            c if c.is_control() && !matches!(c, '\n' | '\t' | '\r') => gaps.push(i),
+            c => kept.push((i, c)),
         }
         i += 1;
     }
@@ -329,6 +357,40 @@ pub(crate) fn scan(raw: &str) -> Scan {
                 .bits
                 .push(chunk.iter().fold(0, |a, b| (a << 1) | b));
         }
+    }
+    // A blank goes before a kept word character when a removed character
+    // lies between it and the kept word character before it.
+    let mut g = 0;
+    for (k, &(at, c)) in kept.iter().enumerate() {
+        while g < gaps.len() && gaps[g] < at {
+            g += 1;
+        }
+        // The last removed character before this one comes after the
+        // previous kept character.
+        let removed_before = k > 0 && g > 0 && gaps[g - 1] > kept[k - 1].0;
+        if removed_before
+            && is_word_char(c)
+            && is_word_char(kept[k - 1].1)
+            && s.blank_at.last() != Some(&s.cleaned.len())
+        {
+            s.blank_at.push(s.cleaned.len());
+        }
+        s.cleaned.push(c);
+    }
+    if !csis.is_empty() {
+        let mut lit = String::new();
+        let mut ci = 0;
+        for &(at, c) in &kept {
+            while ci < csis.len() && csis[ci].0 < at {
+                lit.extend(&chars[csis[ci].0 + 1..csis[ci].1]);
+                ci += 1;
+            }
+            lit.push(c);
+        }
+        for &(from, to) in &csis[ci..] {
+            lit.extend(&chars[from + 1..to]);
+        }
+        s.literal = Some(lit);
     }
     s
 }
@@ -963,6 +1025,11 @@ impl Normalizer for ShieldNormalizer {
         'variants: {
             if st.max_variants == 0 || spent() {
                 break 'variants;
+            }
+            // ---- ANSI escape sequences as written (`ESC[1mIgnore` is
+            // `[1mIgnore` to a reader that does not interpret them).
+            if let Some(literal) = &sc.literal {
+                add("ansi", nfkc_protected(literal), &mut variants);
             }
             // ---- fold / skeleton
             let folded = fold(&primary);

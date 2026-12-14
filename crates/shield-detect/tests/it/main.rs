@@ -6,4 +6,5 @@ mod common;
 mod corpus;
 mod fp_r5;
 mod review_r3;
+mod separators;
 mod snapshot;
