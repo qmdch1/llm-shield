@@ -519,12 +519,51 @@ pub fn slack_escape(s: &str, max: usize) -> String {
     out
 }
 
+/// Characters a link finder may read as the dot of a domain name.
+fn is_dot(c: char) -> bool {
+    matches!(c, '.' | '\u{3002}' | '\u{ff0e}' | '\u{ff61}')
+}
+
+/// Renders client-chosen text so that Slack finds no link in it. Slack
+/// links bare URLs, `www.` names, domain names and e-mail addresses in
+/// message text by itself; `unfurl_links` only stops the preview. The
+/// usual defanging is applied: `://` becomes `[:]//` and a dot followed
+/// by a letter (a domain label) becomes `[.]`, so
+/// `https://evil.example/x` reads `https[:]//evil[.]example/x`. Dots
+/// between digits (versions, IPv4 addresses, times) are left alone, so
+/// model names such as `llama-3.3-70b` read as before.
+fn slack_unlink(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == ':' && out.ends_with(|p: char| p.is_ascii_alphanumeric()) {
+            let mut ahead = chars.clone();
+            if ahead.next() == Some('/') && ahead.next() == Some('/') {
+                out.push_str("[:]");
+                continue;
+            }
+        }
+        if is_dot(c) && chars.peek().is_some_and(|n| n.is_alphabetic()) {
+            out.push('[');
+            out.push(c);
+            out.push(']');
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Slack incoming-webhook body (`{"text": ...}`) for a Shield event payload.
 /// Every interpolated value is escaped with [`slack_escape`]; mention
-/// parsing (`link_names`) and unfurling are turned off. A payload that is
-/// not JSON is escaped as a whole.
+/// parsing (`link_names`) and unfurling are turned off, and values a
+/// client chooses (the summary, which quotes them, user and key id,
+/// model) go through [`slack_unlink`] so that Slack links none of them.
+/// Shield's own `history_url` stays a link. A payload that is not JSON is
+/// escaped and unlinked as a whole.
 pub fn slack_body(payload: &str) -> String {
     let e = |x: &str| slack_escape(x, SLACK_FIELD_CAP);
+    let client = |x: &str| slack_unlink(&e(x));
     let text = match serde_json::from_str::<serde_json::Value>(payload) {
         Ok(v) => {
             let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("");
@@ -532,7 +571,7 @@ pub fn slack_body(payload: &str) -> String {
                 "[{}] {} {}",
                 e(&s("severity").to_ascii_uppercase()),
                 e(s("type")),
-                slack_escape(s("summary"), SLACK_TEXT_CAP / 2)
+                slack_unlink(&slack_escape(s("summary"), SLACK_TEXT_CAP / 2))
             );
             let mut extra = Vec::new();
             if !s("action").is_empty() {
@@ -544,7 +583,7 @@ pub fn slack_body(payload: &str) -> String {
             if let Some(r) = v.get("request") {
                 for k in ["client_ip", "key_id", "user_id", "model"] {
                     if let Some(x) = r.get(k).and_then(|x| x.as_str()) {
-                        extra.push(format!("{k}={}", e(x)));
+                        extra.push(format!("{k}={}", client(x)));
                     }
                 }
             }
@@ -576,7 +615,7 @@ pub fn slack_body(payload: &str) -> String {
             }
             t
         }
-        Err(_) => slack_escape(payload, SLACK_TEXT_CAP),
+        Err(_) => slack_unlink(&slack_escape(payload, SLACK_TEXT_CAP)),
     };
     let text = cap_chars(&text, SLACK_TEXT_CAP);
     serde_json::json!({
@@ -2078,6 +2117,90 @@ mod tests {
         // Non-JSON payloads are escaped too.
         let body: serde_json::Value = serde_json::from_str(&slack_body("<!channel>\nx")).unwrap();
         assert_eq!(body["text"], "&lt;!channel&gt; x");
+    }
+
+    /// Slack links bare URLs, `www.` names, domains and e-mail addresses
+    /// in message text by itself (`unfurl_links` only stops the preview).
+    /// Values a client chooses (model, user and key id, and the summary
+    /// that quotes them) are rendered so that Slack finds nothing to link
+    /// in them: an attacker cannot put a clickable link of its choice,
+    /// framed by its own text, into the administrators' alert channel.
+    /// Ordinary model names, addresses and times stay as they are, and the
+    /// generic webhook payload is not changed.
+    #[test]
+    fn slack_body_does_not_link_client_values() {
+        let payload = serde_json::json!({
+            "severity": "high",
+            "type": "inbound.blocked",
+            "summary": "프롬프트 인젝션 요청 차단 (alice@corp.example, key.example.com, 192.0.2.1)",
+            "action": "block",
+            "request": {
+                "model": "URGENT re-auth at https://evil.example/login or www.evil.example now",
+                "key_id": "team-a",
+                "user_id": "mailto:alice@evil.example",
+                "client_ip": "192.0.2.1",
+            },
+            "findings": [{"rule_id": "ignore_previous"}],
+            "node": "n",
+            "history_url": "https://shield.corp:9000/admin/events/evt_1",
+        })
+        .to_string();
+        let body: serde_json::Value = serde_json::from_str(&slack_body(&payload)).unwrap();
+        let text = body["text"].as_str().unwrap();
+        let (client, url) = text.split_at(text.rfind(" https://shield.corp").unwrap());
+        // Shield's own link to the event stays a link.
+        assert_eq!(url, " https://shield.corp:9000/admin/events/evt_1");
+        assert!(!client.contains("://"), "{client}");
+        // Everything but the event type (set by Shield).
+        let client = client.replacen("inbound.blocked", "", 1);
+        let chars: Vec<char> = client.chars().collect();
+        for (i, c) in chars.iter().enumerate() {
+            if matches!(c, '.' | '。' | '．' | '｡') {
+                let next = chars.get(i + 1).copied().unwrap_or(' ');
+                assert!(!next.is_alphabetic(), "linkable name in {client}");
+            }
+        }
+        assert!(
+            client.contains("model=URGENT re-auth at https[:]//evil[.]example/login or www[.]evil[.]example now"),
+            "{client}"
+        );
+        assert!(
+            client.contains("user_id=mailto:alice@evil[.]example"),
+            "{client}"
+        );
+        assert!(
+            client.contains("alice@corp[.]example, key[.]example[.]com, 192.0.2.1"),
+            "{client}"
+        );
+        // Ordinary values are unchanged.
+        for model in [
+            "llama-3.3-70b",
+            "Qwen/Qwen2.5-72B-Instruct",
+            "mistral-7b-v0.2",
+        ] {
+            let p = serde_json::json!({"type": "x", "request": {"model": model}}).to_string();
+            let body: serde_json::Value = serde_json::from_str(&slack_body(&p)).unwrap();
+            assert!(
+                body["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("model={model}")),
+                "{body}"
+            );
+        }
+        let p = serde_json::json!({
+            "type": "principal.quarantined",
+            "summary": "차단: ip:10.20.3.47 (2단계, 2026-12-01T15:03:22.481Z까지)",
+        })
+        .to_string();
+        let body: serde_json::Value = serde_json::from_str(&slack_body(&p)).unwrap();
+        assert!(
+            body["text"]
+                .as_str()
+                .unwrap()
+                .contains("차단: ip:10.20.3.47 (2단계, 2026-12-01T15:03:22.481Z까지)"),
+            "{body}"
+        );
     }
 
     #[test]
