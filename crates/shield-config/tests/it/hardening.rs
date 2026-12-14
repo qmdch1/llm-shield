@@ -139,3 +139,37 @@ fn entries_that_share_a_secret_are_refused() {
     ))
     .unwrap();
 }
+
+/// Auto-block settings that load but never block: a `0s` window keeps no
+/// earlier strike or failed login (no threshold above 1 is ever reached),
+/// an escalation step of `0s` blocks for no time, and a duration beyond
+/// the supported range counts as zero in the block list.
+#[test]
+fn auto_block_values_that_never_block_are_refused() {
+    for (bad, want) in [
+        ("auto_block: { window: 0s }\n", "auto_block.window"),
+        (
+            "auto_block: { window: 200000000000d }\n",
+            "auto_block.window",
+        ),
+        (
+            "auto_block: { escalation: [0s, 1h, manual] }\n",
+            "auto_block.escalation",
+        ),
+        (
+            "auto_block: { escalation: [10m, 0s] }\n",
+            "auto_block.escalation",
+        ),
+        (
+            "auto_block: { escalation: [200000000000d] }\n",
+            "auto_block.escalation",
+        ),
+    ] {
+        let e = errors(bad);
+        assert!(e.contains(want), "{bad}: {e}");
+    }
+    let c = load("auto_block: { window: 1s, escalation: [1s, 36500d, manual] }\n").unwrap();
+    assert_eq!(c.auto_block.escalation.len(), 3);
+    // `strike_dedup_window: 0s` stays the documented "off".
+    load("auto_block: { strike_dedup_window: 0s }\n").unwrap();
+}

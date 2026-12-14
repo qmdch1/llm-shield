@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use crate::schema::*;
-use crate::EgressConfig;
+use crate::{EgressConfig, EscalationStep};
 
 pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     let mut e = Vec::new();
@@ -342,6 +342,37 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     }
     if cfg.auto_block.escalation.is_empty() {
         e.push("auto_block.escalation must not be empty".into());
+    }
+    // The block list keeps no strike older than `window` and blocks for
+    // each step's duration. A duration it cannot represent (above
+    // `i64::MAX` milliseconds) becomes one day for the window and zero for
+    // a step there. A zero step or a zero window never blocks anybody.
+    let representable =
+        |d: std::time::Duration| shield_core::datetime::duration_from_std(d).is_some();
+    let window = cfg.auto_block.window.0;
+    if window.is_zero() {
+        e.push(
+            "auto_block.window must be > 0: with 0s no earlier strike or failed login is kept, so \
+             strike_threshold, ip_strike_threshold and auth_failure_threshold are never reached"
+                .into(),
+        );
+    } else if !representable(window) {
+        e.push("auto_block.window is too large (beyond the supported range)".into());
+    }
+    for (i, step) in cfg.auto_block.escalation.iter().enumerate() {
+        if let EscalationStep::For(d) = step {
+            if d.is_zero() {
+                e.push(format!(
+                    "auto_block.escalation[{i}] is 0s: a block of that level would last no time; \
+                     use a positive duration or manual"
+                ));
+            } else if !representable(*d) {
+                e.push(format!(
+                    "auto_block.escalation[{i}] is too large (beyond the supported range); \
+                     use manual for an indefinite block"
+                ));
+            }
+        }
     }
     for n in &cfg.auto_block.trusted_proxies {
         if n.prefix_len() == 0 {
