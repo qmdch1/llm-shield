@@ -520,6 +520,9 @@ mod tests {
     /// a broken `${...}` reference) reaches the history and the webhooks.
     #[test]
     fn redaction_survives_escaped_quotes_in_values() {
+        // The configuration errors themselves no longer repeat such a
+        // value (shield-config); what reaches the event has none either
+        // way.
         for yaml in [
             "upstream: { url: 'ftp://ops:pa\"ss-SECRET-1@llm.internal' }\n",
             "upstream: { url: 'http://127.0.0.1:1', api_key: 'x\"SECRET-2${' }\n",
@@ -527,8 +530,18 @@ mod tests {
             let err = shield_config::Config::from_yaml_str_with(yaml, |_| None)
                 .unwrap_err()
                 .to_string();
-            assert!(err.contains("SECRET"), "{err}");
+            assert!(!err.contains("SECRET"), "{err}");
             let red = redact_values(&err);
+            assert!(!red.contains("SECRET"), "{red}");
+        }
+        // A message that does quote a value (a parser, another crate, a
+        // later change) is still cut at the value's own closing quote.
+        for msg in [
+            r#"upstream.url: invalid URL "ftp://ops:pa\"ss-SECRET-1@llm.internal""#,
+            r#"upstream.api_key: unterminated reference in "x\"SECRET-2${""#,
+            "upstream.api_key: got x\"SECRET-3 instead",
+        ] {
+            let red = redact_values(msg);
             assert!(!red.contains("SECRET"), "{red}");
         }
         assert_eq!(
