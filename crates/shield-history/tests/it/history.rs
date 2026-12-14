@@ -586,3 +586,66 @@ async fn legacy_plain_secrets_are_resealed_on_open() {
     );
     handle.shutdown().await;
 }
+
+/// A stored raw body only decrypts under the reference of its own request:
+/// the evidence of an event is never the body of another request.
+#[tokio::test]
+async fn raw_evidence_is_bound_to_its_own_reference() {
+    let mut e = env();
+    e.cfg.store_raw = true;
+    e.cfg.raw_encryption_key_file = Some(raw_key_file(&e, "raw.key"));
+    let (sink, handle) = start_with(&e.cfg, opts(&e.clock)).await.unwrap();
+    let a = event(EventKind::InboundBlocked, "10.0.0.1", &e.clock);
+    let b = event(EventKind::InboundBlocked, "10.0.0.2", &e.clock);
+    sink.store_raw(a.request_id.unwrap(), b"body of request a")
+        .unwrap();
+    sink.store_raw(b.request_id.unwrap(), b"body of request b")
+        .unwrap();
+    publish(&sink, &a).await;
+    publish(&sink, &b).await;
+    sink.flush().await.unwrap();
+    let store = sink.store().clone();
+    let ref_a = shield_history::raw_ref_for(&a.request_id.unwrap());
+    let ref_b = shield_history::raw_ref_for(&b.request_id.unwrap());
+    assert_eq!(
+        store.read_raw(&ref_a).await.unwrap().unwrap(),
+        b"body of request a"
+    );
+
+    // Move b's blob (with b's request id) under a's reference.
+    let (rid, nonce, ct): (String, String, String) =
+        sqlx::query_as("SELECT request_id, nonce, ciphertext FROM raw_requests WHERE id = $1")
+            .bind(ref_b.clone())
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    sqlx::query(
+        "UPDATE raw_requests SET request_id = $1, nonce = $2, ciphertext = $3 WHERE id = $4",
+    )
+    .bind(rid)
+    .bind(nonce.clone())
+    .bind(ct.clone())
+    .bind(ref_a.clone())
+    .execute(store.pool())
+    .await
+    .unwrap();
+    assert!(
+        store.read_raw(&ref_a).await.is_err(),
+        "a blob moved to another reference must not decrypt"
+    );
+    // Keeping a's request id but b's ciphertext does not decrypt either.
+    let rid_a = format!("req_{}", a.request_id.unwrap().simple());
+    sqlx::query("UPDATE raw_requests SET request_id = $1 WHERE id = $2")
+        .bind(rid_a)
+        .bind(ref_a.clone())
+        .execute(store.pool())
+        .await
+        .unwrap();
+    assert!(store.read_raw(&ref_a).await.is_err());
+    // The untouched row still reads.
+    assert_eq!(
+        store.read_raw(&ref_b).await.unwrap().unwrap(),
+        b"body of request b"
+    );
+    handle.shutdown().await;
+}
