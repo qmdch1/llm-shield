@@ -42,27 +42,42 @@ impl ThresholdPolicy {
     }
 }
 
+/// The score a policy compares: a score that is not a number counts as
+/// the highest (fail closed: it must neither hide another finding's score
+/// nor let its own finding pass).
+pub fn policy_score(score: f32) -> f32 {
+    if score.is_nan() {
+        1.0
+    } else {
+        score
+    }
+}
+
 impl PolicyEngine for ThresholdPolicy {
     fn decide(&self, _ctx: &InspectCtx, findings: &[Finding]) -> Action {
-        let Some(top) = findings.iter().max_by(|a, b| a.score.total_cmp(&b.score)) else {
+        let Some(top) = findings
+            .iter()
+            .max_by(|a, b| policy_score(a.score).total_cmp(&policy_score(b.score)))
+        else {
             return Action::Allow;
         };
         let t = &self.thresholds;
-        if top.method == Method::Deterministic && top.score >= 1.0 {
+        let score = policy_score(top.score);
+        if top.method == Method::Deterministic && score >= 1.0 {
             return Action::Block {
                 reason: format!("deterministic:{}", top.rule_id),
             };
         }
-        if top.score >= t.block {
-            let tier = if top.score >= t.quarantine {
+        if score >= t.block || top.score.is_nan() {
+            let tier = if score >= t.quarantine {
                 "quarantine"
             } else {
                 "block"
             };
             Action::Block {
-                reason: format!("{tier}:{}:{:.2}", top.rule_id, top.score),
+                reason: format!("{tier}:{}:{:.2}", top.rule_id, score),
             }
-        } else if top.score >= t.alert {
+        } else if score >= t.alert {
             Action::AllowWithAlert
         } else {
             Action::Allow
@@ -102,5 +117,38 @@ mod tests {
         assert!(p.decide(&ctx(), &[f(0.8)]).is_blocking());
         let d = Finding::deterministic("d", "r", Category::SpecialTokenInjection);
         assert!(p.decide(&ctx(), &[d]).is_blocking());
+    }
+
+    /// A score that is not a number (a detector's arithmetic gone wrong)
+    /// fails closed: it never hides another finding's score and blocks on
+    /// its own.
+    #[test]
+    fn nan_scores_fail_closed() {
+        let p = ThresholdPolicy::default();
+        let f = |s| {
+            Finding::new(
+                "d",
+                "r",
+                Category::PromptInjection,
+                Method::Probabilistic,
+                s,
+            )
+        };
+        let mut nan = f(0.0);
+        nan.score = f32::NAN;
+        let mut neg_nan = f(0.0);
+        neg_nan.score = -f32::NAN;
+        for findings in [
+            vec![f(0.95), nan.clone()],
+            vec![nan.clone(), f(0.95)],
+            vec![nan.clone()],
+            vec![neg_nan.clone()],
+            vec![f(0.1), neg_nan],
+        ] {
+            assert!(p.decide(&ctx(), &findings).is_blocking(), "{findings:?}");
+        }
+        assert_eq!(f(f32::NAN).score, 1.0);
+        assert_eq!(f(f32::INFINITY).score, 1.0);
+        assert_eq!(f(f32::NEG_INFINITY).score, 0.0);
     }
 }

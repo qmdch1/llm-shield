@@ -88,7 +88,7 @@ pub struct GuardConfig {
     #[serde(default = "d_model")]
     pub model: String,
     /// Optional Bearer token. Use `${GUARD_API_KEY}`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::secret::guard_api_key")]
     pub api_key: Option<String>,
     /// Per guard call (connecting is capped at 1s of it).
     #[serde(default = "d_timeout")]

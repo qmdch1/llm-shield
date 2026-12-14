@@ -212,8 +212,8 @@ pub(crate) fn validate(cfg: &ClusterConfig, errors: &mut Vec<String>) {
         }
         if !(p.url.starts_with("https://") || loopback_http(&p.url)) {
             errors.push(format!(
-                "cluster.peers[{i}].url must be https:// (http:// only for loopback): {:?}",
-                p.url
+                "cluster.peers[{i}].url must be https:// (http:// only for loopback; {})",
+                crate::validate::url_scheme_hint(&p.url)
             ));
         }
     }

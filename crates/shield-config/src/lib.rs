@@ -10,9 +10,11 @@ mod egress;
 mod guard;
 mod interpolate;
 mod messages;
+mod nesting;
 mod prompt_dlp;
 pub mod reload;
 mod schema;
+mod secret;
 mod siem;
 mod stream;
 mod tools;
@@ -70,7 +72,24 @@ impl Config {
         text: &str,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, ConfigError> {
+        // A UTF-8 byte-order mark (Windows editors save one) starts the
+        // stream; the parser would take it for a second document.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        nesting::check_flow_depth(text)
+            .map_err(|e| ConfigError::Yaml(<serde_yaml::Error as serde::de::Error>::custom(e)))?;
         let mut value: serde_yaml::Value = serde_yaml::from_str(text)?;
+        if let Some(at) = nesting::merge_key_path(&value) {
+            let at = if at.is_empty() {
+                "the top level".to_string()
+            } else {
+                at
+            };
+            return Err(ConfigError::Yaml(
+                <serde_yaml::Error as serde::de::Error>::custom(format!(
+                    "{at}: YAML merge keys (<<) are not supported; write the keys out"
+                )),
+            ));
+        }
         interpolate::interpolate_value(&mut value, &lookup).map_err(ConfigError::Env)?;
         let mut cfg: Config = serde_yaml::from_value(value)?;
         cfg.finalize()?;

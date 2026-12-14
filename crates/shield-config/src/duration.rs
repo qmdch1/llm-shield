@@ -3,21 +3,29 @@ use std::time::Duration;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// Parses `30s`, `10m`, `1h`, `7d` (also plain seconds like `45`).
+/// Parses `30s`, `10m`, `1h`, `7d` (also plain seconds like `45`). A value
+/// whose seconds do not fit in 64 bits is an error (never a wrapped,
+/// silently small duration).
 pub fn parse_duration(s: &str) -> Result<Duration, String> {
     let s = s.trim();
     let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     let (num, unit) = s.split_at(split);
-    let n: u64 = num
-        .parse()
-        .map_err(|_| format!("invalid duration: {s:?}"))?;
-    let secs = match unit.trim() {
-        "" | "s" => n,
-        "m" => n * 60,
-        "h" => n * 3600,
-        "d" => n * 86400,
+    let too_large = || format!("duration {s:?} is too large");
+    let n: u64 = num.parse().map_err(|e: std::num::ParseIntError| {
+        if num.is_empty() || !matches!(e.kind(), std::num::IntErrorKind::PosOverflow) {
+            format!("invalid duration: {s:?}")
+        } else {
+            too_large()
+        }
+    })?;
+    let factor: u64 = match unit.trim() {
+        "" | "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86400,
         other => return Err(format!("invalid duration unit {other:?} in {s:?}")),
     };
+    let secs = n.checked_mul(factor).ok_or_else(too_large)?;
     Ok(Duration::from_secs(secs))
 }
 

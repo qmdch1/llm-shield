@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use crate::schema::*;
-use crate::EgressConfig;
+use crate::{EgressConfig, EscalationStep};
 
 pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     let mut e = Vec::new();
@@ -25,8 +25,8 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     // upstream
     if !(cfg.upstream.url.starts_with("http://") || cfg.upstream.url.starts_with("https://")) {
         e.push(format!(
-            "upstream.url must start with http:// or https:// (got {:?})",
-            cfg.upstream.url
+            "upstream.url must start with http:// or https:// ({})",
+            url_scheme_hint(&cfg.upstream.url)
         ));
     }
     if cfg.upstream.timeout_s == 0 {
@@ -121,6 +121,21 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
         }
     }
 
+    // HMAC with an empty key: everybody can sign `X-Shield-User` for any
+    // user (typically `${VAR}` of a variable that exists but is empty).
+    if cfg
+        .auth
+        .signed_user_secret
+        .as_deref()
+        .is_some_and(|s| s.trim().is_empty())
+    {
+        e.push(
+            "auth.signed_user_secret is empty: anyone could sign the user header for any user; \
+             set a long random secret, or remove the key to ignore the header"
+                .into(),
+        );
+    }
+
     if let Some(jwt) = &cfg.auth.jwt {
         if jwt.issuer.is_empty() {
             e.push("auth.jwt.issuer must not be empty".into());
@@ -143,7 +158,8 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
                     u.starts_with("http://") && url_host(u).is_some_and(|h| is_loopback_host(&h));
                 if !(u.starts_with("https://") || loopback_http) {
                     e.push(format!(
-                        "auth.jwt.jwks_url must be https:// (http only on loopback): {u:?}"
+                        "auth.jwt.jwks_url must be https:// (http only on loopback; {})",
+                        url_scheme_hint(u)
                     ));
                 }
             }
@@ -182,6 +198,7 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
             ));
         }
     }
+    shared_secrets(cfg, &mut e);
     // A non-loopback `listen.admin` without `admin.allow_non_loopback` (D83)
     // and an invalid `auto_block.kernel_drop.ipset` are not load errors:
     // they disable that one component (see `disabled_components`), so a
@@ -203,6 +220,56 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
         }
     }
 
+    // Counts that become tokio semaphores or channels, which panic above
+    // this many permits (at start), and seconds that are added to the
+    // current instant on every connection or request, which overflows it
+    // (a panic) near `u64::MAX`. Only values no deployment can use.
+    const MAX_COUNT: usize = usize::MAX >> 3;
+    for (key, v, used) in [
+        (
+            "inbound.http.max_concurrent_requests",
+            cfg.inbound.http.max_concurrent_requests,
+            true,
+        ),
+        ("admin.max_connections", cfg.admin.max_connections, true),
+        (
+            "egress.max_tunnels",
+            cfg.egress.max_tunnels,
+            cfg.listen.egress.is_some(),
+        ),
+        ("history.queue_size", cfg.history.queue_size, true),
+        (
+            "guard.max_concurrency",
+            cfg.guard.max_concurrency,
+            cfg.guard.enabled,
+        ),
+    ] {
+        if used && v > MAX_COUNT {
+            e.push(format!("{key} is too large (at most {MAX_COUNT})"));
+        }
+    }
+    const MAX_SECS: u64 = (i64::MAX / 2) as u64;
+    let up = &cfg.upstream;
+    for (key, v) in [
+        (
+            "inbound.http.header_read_timeout_s",
+            cfg.inbound.http.header_read_timeout_s,
+        ),
+        (
+            "inbound.http.body_read_timeout_s",
+            cfg.inbound.http.body_read_timeout_s,
+        ),
+        ("upstream.timeout_s", up.timeout_s),
+        ("upstream.connect_timeout_s", up.connect_timeout_s),
+        ("upstream.idle_timeout_s", up.idle_timeout_s),
+        ("upstream.max_stream_s", up.max_stream_s),
+        ("upstream.max_response_s", up.max_response_s),
+    ] {
+        if v > MAX_SECS {
+            e.push(format!("{key} is too large (at most {MAX_SECS} seconds)"));
+        }
+    }
+
     if !(1..=3600).contains(&cfg.listen.shutdown_grace_s) {
         e.push("listen.shutdown_grace_s must be in 1..=3600".into());
     }
@@ -217,6 +284,17 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     }
     // `detector_timeout_per_mib_ms: 0` and `detect_budget_scale: 0` are
     // meaningful (a fixed detector timeout / scan allowance).
+    // `detector_timeout_ms: 0` is not: the deadline of the normalizer and
+    // the cheap detectors has passed before they start, so every request
+    // with text fails inspection (503 under `failure_policy: closed`,
+    // forwarded uninspected under `open`).
+    if ib.detector_timeout_ms == 0 {
+        e.push(
+            "inbound.detector_timeout_ms must be > 0: with 0 no request text can be inspected \
+             in time"
+                .into(),
+        );
+    }
     if ib.max_embedding_input_tokens == 0 || ib.max_embedding_batch_tokens == 0 {
         e.push(
             "inbound.max_embedding_input_tokens / max_embedding_batch_tokens must be > 0".into(),
@@ -305,6 +383,10 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
         if r.max_principals == 0 {
             e.push("inbound.risk.max_principals must be > 0".into());
         }
+        // Finding scores are 0..=1: above 1 no finding would ever count.
+        if !(0.0..=1.0).contains(&r.min_score) {
+            e.push("inbound.risk.min_score must be in [0, 1]".into());
+        }
     }
     if ib.http.max_header_bytes < 8192 {
         e.push("inbound.http.max_header_bytes must be >= 8192".into());
@@ -336,11 +418,53 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     }
 
     // auto_block
-    if cfg.auto_block.signed_user_header.is_empty() {
+    let user_header = &cfg.auto_block.signed_user_header;
+    if user_header.is_empty() {
         e.push("auto_block.signed_user_header must not be empty".into());
+    } else if !user_header
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+    {
+        // Looked up by name: anything but an HTTP token never matches a
+        // header, so no request would ever carry a signed user.
+        e.push(format!(
+            "auto_block.signed_user_header {user_header:?} is not an HTTP header name (letters, \
+             digits and -, no spaces or colon)"
+        ));
     }
     if cfg.auto_block.escalation.is_empty() {
         e.push("auto_block.escalation must not be empty".into());
+    }
+    // The block list keeps no strike older than `window` and blocks for
+    // each step's duration. A duration it cannot represent (above
+    // `i64::MAX` milliseconds) becomes one day for the window and zero for
+    // a step there. A zero step or a zero window never blocks anybody.
+    let representable =
+        |d: std::time::Duration| shield_core::datetime::duration_from_std(d).is_some();
+    let window = cfg.auto_block.window.0;
+    if window.is_zero() {
+        e.push(
+            "auto_block.window must be > 0: with 0s no earlier strike or failed login is kept, so \
+             strike_threshold, ip_strike_threshold and auth_failure_threshold are never reached"
+                .into(),
+        );
+    } else if !representable(window) {
+        e.push("auto_block.window is too large (beyond the supported range)".into());
+    }
+    for (i, step) in cfg.auto_block.escalation.iter().enumerate() {
+        if let EscalationStep::For(d) = step {
+            if d.is_zero() {
+                e.push(format!(
+                    "auto_block.escalation[{i}] is 0s: a block of that level would last no time; \
+                     use a positive duration or manual"
+                ));
+            } else if !representable(*d) {
+                e.push(format!(
+                    "auto_block.escalation[{i}] is too large (beyond the supported range); \
+                     use manual for an indefinite block"
+                ));
+            }
+        }
     }
     for n in &cfg.auto_block.trusted_proxies {
         if n.prefix_len() == 0 {
@@ -352,14 +476,20 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     }
 
     // notify
-    for t in &cfg.notify.targets {
+    for (i, t) in cfg.notify.targets.iter().enumerate() {
         if !(t.url.starts_with("https://") || t.url.starts_with("http://")) {
-            e.push(format!("notify target url must be http(s): {:?}", t.url));
+            e.push(format!(
+                "notify target url must be http(s): notify.targets[{i}].url ({})",
+                url_scheme_hint(&t.url)
+            ));
         }
     }
     if let Some(u) = &cfg.notify.admin_base_url {
         if !(u.starts_with("https://") || u.starts_with("http://")) {
-            e.push(format!("notify.admin_base_url must be http(s): {u:?}"));
+            e.push(format!(
+                "notify.admin_base_url must be http(s) ({})",
+                url_scheme_hint(u)
+            ));
         }
     }
 
@@ -409,6 +539,71 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     e
 }
 
+/// Hex SHA-256 → bytes (`None` when malformed; reported elsewhere).
+fn secret_digest(hex_hash: &str) -> Option<[u8; 32]> {
+    hex::decode(hex_hash).ok()?.try_into().ok()
+}
+
+/// Entries that share a secret, errors part. The proxy and the admin API
+/// compare the presented secret with every entry and keep the last match,
+/// so of two API keys with one secret the earlier is never used: its
+/// models, networks and limits silently do not apply. An admin token with
+/// the secret of an API key opens the admin API to every holder of that
+/// key. Hashes are compared as bytes (hex case does not matter); values
+/// are never quoted. Two admin tokens with one secret are a warning (see
+/// [`warnings`]): the compliance report counts them as one account.
+fn shared_secrets(cfg: &Config, e: &mut Vec<String>) {
+    let mut keys: Vec<([u8; 32], &str)> = Vec::new();
+    for k in &cfg.auth.keys {
+        let Some(d) = k.sha256.as_deref().and_then(secret_digest) else {
+            continue;
+        };
+        if let Some((_, first)) = keys.iter().find(|(h, _)| *h == d) {
+            e.push(format!(
+                "auth.keys {first:?} and {:?} have the same secret: only one of them is ever \
+                 matched, so the other's settings never apply; give each key its own secret",
+                k.id
+            ));
+        } else {
+            keys.push((d, &k.id));
+        }
+    }
+    for t in &cfg.admin.tokens {
+        let Some(d) = secret_digest(&t.sha256) else {
+            continue;
+        };
+        if let Some((_, key)) = keys.iter().find(|(h, _)| *h == d) {
+            e.push(format!(
+                "admin.tokens {:?} has the same secret as auth.keys {key:?}: whoever holds the API \
+                 key could use the admin API; give the admin token its own secret",
+                t.id
+            ));
+        }
+    }
+}
+
+/// Two admin tokens with one secret: only the later entry is ever matched,
+/// so the earlier one's role, expiry, networks and second factor never
+/// apply.
+fn shared_admin_secrets(cfg: &Config, w: &mut Vec<String>) {
+    let mut tokens: Vec<([u8; 32], &str)> = Vec::new();
+    for t in &cfg.admin.tokens {
+        let Some(d) = secret_digest(&t.sha256) else {
+            continue;
+        };
+        if let Some((_, first)) = tokens.iter().find(|(h, _)| *h == d) {
+            w.push(format!(
+                "admin.tokens {first:?} and {:?} have the same secret: only {:?} is ever \
+                 matched, so the role, expiry, networks and second factor of {first:?} never \
+                 apply; give each administrator their own token",
+                t.id, t.id
+            ));
+        } else {
+            tokens.push((d, &t.id));
+        }
+    }
+}
+
 /// Optional components the configuration disables: `(component, reason)`.
 /// The proxy starts without them; the caller logs each reason as an error
 /// (and `--check` / `shield doctor` report it). Not repeated in
@@ -434,6 +629,59 @@ pub(crate) fn disabled_components(cfg: &Config) -> Vec<(&'static str, String)> {
             ));
         }
     }
+    if let Some(admin) = cfg.listen.admin {
+        if same_listener(admin, cfg.listen.api) {
+            d.push((
+                "admin",
+                format!(
+                    "listen.admin {admin} and listen.api {} use the same address and port, so \
+                     both cannot listen: the admin API is NOT started (the proxy runs normally); \
+                     give listen.admin its own port",
+                    cfg.listen.api
+                ),
+            ));
+        }
+        // shield-admin refuses these ids when it starts (the admin API is
+        // then not started); say it here too, so `--check` reports it.
+        for t in &cfg.admin.tokens {
+            let reserved = if t.id == "env" {
+                Some("for the SHIELD_ADMIN_TOKEN environment variable")
+            } else if t.id.starts_with("sso:") {
+                Some("for single sign-on administrators (ids starting with \"sso:\")")
+            } else {
+                None
+            };
+            if let Some(what) = reserved {
+                d.push((
+                    "admin",
+                    format!(
+                        "admin token id {:?} is reserved {what}: the admin API is NOT started \
+                         (the proxy runs normally); give the token another id",
+                        t.id
+                    ),
+                ));
+            }
+        }
+    }
+    if let Some(peer) = cfg.cluster.listen.filter(|_| cfg.cluster.enabled()) {
+        let taken = [
+            Some(("listen.api", cfg.listen.api)),
+            cfg.listen.admin.map(|a| ("listen.admin", a)),
+            cfg.listen.egress.map(|a| ("listen.egress", a)),
+        ];
+        for (name, addr) in taken.into_iter().flatten() {
+            if same_listener(peer, addr) {
+                d.push((
+                    "cluster",
+                    format!(
+                        "cluster.listen {peer} and {name} {addr} use the same address and port, \
+                         so both cannot listen: block-state replication is NOT started (the \
+                         proxy runs normally); give cluster.listen its own port"
+                    ),
+                ));
+            }
+        }
+    }
     // auto_block.kernel_drop.ipset reaches the nft command line: same rule
     // as shield-block's parser (which cannot be called from here). 0.1.0
     // accepted any value (kernel_drop was a no-op there).
@@ -451,6 +699,17 @@ pub(crate) fn disabled_components(cfg: &Config) -> Vec<(&'static str, String)> {
     d
 }
 
+/// Two listeners that cannot both bind: the same port on the same address,
+/// or on an address and the wildcard of its family (`[::]` also covers
+/// IPv4: dual-stack).
+fn same_listener(a: std::net::SocketAddr, b: std::net::SocketAddr) -> bool {
+    let covers = |wild: std::net::IpAddr, other: std::net::IpAddr| {
+        wild.is_unspecified() && (wild.is_ipv6() || other.is_ipv4())
+    };
+    let (ia, ib) = (a.ip().to_canonical(), b.ip().to_canonical());
+    a.port() == b.port() && (ia == ib || covers(a.ip(), ib) || covers(b.ip(), ia))
+}
+
 /// Non-fatal findings: insecure-but-legal settings and configured keys
 /// that are not implemented yet.
 pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
@@ -466,6 +725,7 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
     w.extend(cfg.stream.warnings());
     w.extend(cfg.upstream.warnings());
     let ib = &cfg.inbound;
+    shared_admin_secrets(cfg, &mut w);
 
     // The signed user header covers "<t>.<key id or ->.<user>": a key id
     // with a '.' or named "-" makes two (key, user) pairs sign the same
@@ -483,6 +743,37 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
         }
     }
 
+    // Secrets that are empty (an empty `${VAR}`): an API key or admin
+    // token that is the hash of "" never matches (an empty bearer token is
+    // refused); a webhook signed with an empty key proves nothing.
+    const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    for k in &cfg.auth.keys {
+        if k.sha256
+            .as_deref()
+            .is_some_and(|h| h.eq_ignore_ascii_case(EMPTY_SHA256))
+        {
+            w.push(format!(
+                "auth key {:?} has an empty secret (an empty ${{VAR}}?): it can never be used",
+                k.id
+            ));
+        }
+    }
+    for t in &cfg.admin.tokens {
+        if t.sha256.eq_ignore_ascii_case(EMPTY_SHA256) {
+            w.push(format!(
+                "admin token {:?} has an empty secret (an empty ${{VAR}}?): it can never be used",
+                t.id
+            ));
+        }
+    }
+    for (i, t) in cfg.notify.targets.iter().enumerate() {
+        if t.secret.as_deref().is_some_and(str::is_empty) {
+            w.push(format!(
+                "notify.targets[{i}].secret is an empty secret: its webhook signatures prove \
+                 nothing; set the secret or remove the key"
+            ));
+        }
+    }
     if !ib.media.allowed_url_hosts.is_empty() {
         w.push(
             "inbound.media.allowed_url_hosts is ignored: remote image URLs are always refused, \
@@ -560,6 +851,115 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
                  reachable only through Shield (D11)"
             ));
         }
+    }
+    if let Some(egress) = cfg.listen.egress {
+        for (name, addr) in [
+            Some(("listen.api", cfg.listen.api)),
+            cfg.listen.admin.map(|a| ("listen.admin", a)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if same_listener(egress, addr) {
+                w.push(format!(
+                    "listen.egress {egress} and {name} {addr} use the same address and port, so \
+                     both cannot listen: the egress guard will not start; give listen.egress its \
+                     own port"
+                ));
+            }
+        }
+    }
+    // Zero values that do not mean "off" for these keys and make the
+    // service misbehave (keys whose 0 means "off" are documented as such).
+    let http = &ib.http;
+    for (zero, text) in [
+        (
+            http.header_read_timeout_s == 0,
+            "inbound.http.header_read_timeout_s is 0: every TLS handshake and every request \
+             head not read at once times out immediately (it does not turn the limit off)",
+        ),
+        (
+            http.body_read_timeout_s == 0,
+            "inbound.http.body_read_timeout_s is 0: request bodies still on their way are \
+             refused at once (it does not turn the limit off)",
+        ),
+        (
+            http.max_headers == 0,
+            "inbound.http.max_headers is 0: every HTTP/1 request is refused",
+        ),
+        (
+            http.http2_max_concurrent_streams == 0,
+            "inbound.http.http2_max_concurrent_streams is 0: HTTP/2 clients cannot send any \
+             request",
+        ),
+        (
+            ib.rate_limit.jwt_org_rpm == Some(0),
+            "inbound.rate_limit.jwt_org_rpm is 0: all JWT users together get one request per \
+             minute; remove the key for no shared ceiling",
+        ),
+    ] {
+        if zero {
+            w.push(text.into());
+        }
+    }
+    // Protections filled in but switched off by their own `enabled` flag
+    // (`inbound.dlp` and `guard` are off by default, so a section without
+    // `enabled: true` looks configured and does nothing).
+    let mut dlp = ib.dlp.clone();
+    dlp.enabled = false;
+    if !ib.dlp.enabled && !is_default(&dlp, &crate::PromptDlpConfig::default()) {
+        w.push(
+            "inbound.dlp is configured but inbound.dlp.enabled is false: request-side DLP does \
+             not run; set enabled: true"
+                .into(),
+        );
+    }
+    let mut guard = cfg.guard.clone();
+    guard.enabled = false;
+    if !cfg.guard.enabled && !is_default(&guard, &crate::GuardConfig::default()) {
+        w.push(
+            "guard is configured but guard.enabled is false: the guard model is not used; set \
+             enabled: true"
+                .into(),
+        );
+    }
+    let mut probe = cfg.integrity_probe.clone();
+    probe.enabled = false;
+    if !cfg.integrity_probe.enabled && !is_default(&probe, &IntegrityProbeConfig::default()) {
+        w.push(
+            "integrity_probe is configured but integrity_probe.enabled is false: no probe runs; \
+             set enabled: true"
+                .into(),
+        );
+    }
+    // Nothing reads `inbound.detectors.classifier` (the example lists it
+    // disabled); turning it on must not look like a running classifier.
+    if ib.detectors.get("classifier").is_some_and(|d| d.enabled) {
+        w.push(
+            "inbound.detectors.classifier is not implemented: no classifier runs, whatever its \
+             settings; for a classifier model use the guard section (kind: tei_classifier)"
+                .into(),
+        );
+    }
+    // Per-user limits need an end-user identity: a JWT, a client
+    // certificate used as the user, or a signed user header.
+    let user_source = cfg.auth.signed_user_secret.is_some()
+        || cfg.auth.jwt.is_some()
+        || cfg
+            .tls
+            .as_ref()
+            .is_some_and(|t| t.enabled && t.client_ca.is_some() && t.client_identity_as_user);
+    if !user_source
+        && (ib.quota.per_user_daily_tokens.is_some()
+            || ib.quota.per_user_monthly_tokens.is_some()
+            || ib.rate_limit.per_user_rpm.is_some())
+    {
+        w.push(
+            "inbound.quota.per_user_* / inbound.rate_limit.per_user_rpm never apply: no request \
+             carries an end-user identity (set auth.signed_user_secret, auth.jwt or \
+             tls.client_identity_as_user)"
+                .into(),
+        );
     }
     if cfg.listen.egress.is_none() && !is_default(&cfg.egress, &EgressConfig::default()) {
         w.push(
@@ -642,6 +1042,25 @@ const SYSTEM_TEXT_TEMPLATE_KWARGS: &[&str] = &[
 
 fn is_default<T: serde::Serialize>(a: &T, b: &T) -> bool {
     serde_yaml::to_value(a).ok() == serde_yaml::to_value(b).ok()
+}
+
+/// How a URL that failed validation is described in a message: by its
+/// scheme only. The URL itself is never repeated: a webhook's path is its
+/// credential, user info may hold a password, and the message reaches the
+/// log, the terminal and the reload report.
+pub(crate) fn url_scheme_hint(u: &str) -> String {
+    match u.split_once("://") {
+        Some((scheme, _))
+            if !scheme.is_empty()
+                && scheme.len() <= 16
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) =>
+        {
+            format!("the value starts with {scheme:?}; the URL is not repeated here")
+        }
+        _ => "the value has no scheme://; the URL is not repeated here".into(),
+    }
 }
 
 /// Host part of an http(s) URL (brackets removed for IPv6).
