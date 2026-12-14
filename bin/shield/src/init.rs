@@ -2,7 +2,7 @@
 //! (optionally) a systemd unit, non-interactively.
 
 use std::fs;
-use std::io::{IsTerminal as _, Write as _};
+use std::io::IsTerminal as _;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -15,7 +15,7 @@ use shield_config::Config;
 use shield_core::datetime::{self, SignedDuration, UtcDateTime};
 
 const UNIT_TEMPLATE: &str = include_str!("../../../deploy/systemd/shield.service");
-const SYSTEMD_PATH: &str = "/etc/systemd/system/shield.service";
+pub const SYSTEMD_PATH: &str = "/etc/systemd/system/shield.service";
 
 /// Lifetime of the admin tokens of `--profile enterprise`.
 const ADMIN_TOKEN_DAYS: i64 = 365;
@@ -510,92 +510,23 @@ pub fn set_mode(_: &Path, _: u32) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Refuses `path` if it is a symbolic link (writing through it could
-/// clobber an unrelated file).
-pub fn refuse_symlink(path: &Path) -> anyhow::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => bail!(
-            "{} is a symbolic link; refusing to use it (replace it with a regular file or directory)",
-            path.display()
-        ),
-        _ => Ok(()),
-    }
-}
-
-/// Refuses a directory that every user can write: another local user could
-/// swap or pre-create files in it.
-pub fn refuse_world_writable(dir: &Path) -> anyhow::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let meta = fs::metadata(dir).with_context(|| format!("reading {}", dir.display()))?;
-        if meta.permissions().mode() & 0o002 != 0 {
-            bail!(
-                "{} is writable by every user; refusing to keep Shield files there \
-                 (use a private directory, e.g. --config /etc/shield/shield.yaml or one under $HOME)",
-                dir.display()
-            );
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = dir;
-    Ok(())
-}
-
-/// Creates a private directory (mode `mode`); refuses symlinks and
-/// world-writable parents.
+/// Creates a private directory (mode `mode`) and missing parents; refuses
+/// symlinks and world-writable parents. Paths are opened component by
+/// component: a symbolic link in a directory another account controls is
+/// not followed (see [`crate::fsafe`]).
 pub fn ensure_dir(path: &Path, mode: u32) -> anyhow::Result<()> {
-    refuse_symlink(path)?;
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-        refuse_world_writable(parent)?;
-    }
-    match fs::create_dir(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
-    }
-    refuse_symlink(path)?;
-    if !path.is_dir() {
-        bail!("{} exists and is not a directory", path.display());
-    }
-    set_mode(path, mode).with_context(|| format!("chmod {}", path.display()))
+    crate::fsafe::ensure_dir(path, mode)
 }
 
 /// Writes a file readable only by its owner, atomically: the content goes to
 /// a fresh randomly named temp file (`O_CREAT|O_EXCL`, mode 0600) in the same
 /// directory, which then replaces `path` by rename. Never follows a symlink
-/// at `path` (refused) and refuses a world-writable directory. The owner of
-/// an existing file is kept when possible (e.g. shield:shield edited as root).
+/// at `path` (refused) or in a directory another account controls, and
+/// refuses a world-writable directory. The owner of an existing file is
+/// kept when possible (e.g. shield:shield edited as root). See
+/// [`crate::fsafe`].
 pub fn write_private(path: &Path, contents: &str) -> anyhow::Result<()> {
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    refuse_world_writable(dir)?;
-    refuse_symlink(path)?;
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".shield-")
-        .suffix(".tmp")
-        .tempfile_in(dir)
-        .with_context(|| format!("creating a temp file in {}", dir.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))?;
-        if let Ok(meta) = fs::symlink_metadata(path) {
-            let _ = std::os::unix::fs::fchown(tmp.as_file(), Some(meta.uid()), Some(meta.gid()));
-        }
-    }
-    tmp.write_all(contents.as_bytes())
-        .and_then(|()| tmp.as_file().sync_all())
-        .with_context(|| format!("writing {}", path.display()))?;
-    tmp.persist(path)
-        .map_err(|e| e.error)
-        .with_context(|| format!("replacing {}", path.display()))?;
-    Ok(())
+    crate::fsafe::write_private(path, contents.as_bytes())
 }
 
 fn run_ok(cmd: &str, args: &[&str]) -> bool {
@@ -619,14 +550,15 @@ pub fn kind_hint(kind: &str) -> &'static str {
 
 // ---------------------------------------------------------------- generation
 
-struct Plan {
-    config_path: PathBuf,
-    data_dir: PathBuf,
-    secrets_dir: PathBuf,
-    canary_path: PathBuf,
-    key_file: PathBuf,
-    admin_file: PathBuf,
-    auditor_file: PathBuf,
+/// Where `shield init` writes.
+pub struct Plan {
+    pub config_path: PathBuf,
+    pub data_dir: PathBuf,
+    pub secrets_dir: PathBuf,
+    pub canary_path: PathBuf,
+    pub key_file: PathBuf,
+    pub admin_file: PathBuf,
+    pub auditor_file: PathBuf,
 }
 
 /// Inputs of a generated configuration (shared by `init` and `start`).
@@ -903,7 +835,7 @@ fn check_enterprise_flags(args: &InitArgs) -> anyhow::Result<()> {
 /// Directories the shipped unit hides from the service: `ProtectHome=yes`
 /// (/home, /root, /run/user) and `PrivateTmp=yes` (/tmp, /var/tmp, each
 /// replaced by an empty private directory).
-const UNIT_HIDDEN_DIRS: &[&str] = &["/home", "/root", "/run/user", "/tmp", "/var/tmp"];
+pub const UNIT_HIDDEN_DIRS: &[&str] = &["/home", "/root", "/run/user", "/tmp", "/var/tmp"];
 
 /// The hidden directory `p` is in, if any.
 fn hidden_from_unit(p: &Path) -> Option<&'static str> {
@@ -936,6 +868,26 @@ fn render_unit(exe: &Path, config: &Path, data_dir: &Path) -> anyhow::Result<Str
             exe.display()
         );
     }
+    for (what, p, fix) in [
+        ("config file", config, "--out /etc/shield/shield.yaml"),
+        ("data directory", data_dir, "--data-dir /var/lib/shield"),
+    ] {
+        if let Some(dir) = hidden_from_unit(p) {
+            bail!(
+                "--systemd: the {what} {} is under {dir}, which the unit's ProtectHome=yes / \
+                 PrivateTmp=yes hide from the service; run as root with {fix} (the defaults \
+                 as root)",
+                p.display()
+            );
+        }
+    }
+    unit_text(exe, config, data_dir)
+}
+
+/// The shipped unit with `exe`, `config` and `data_dir` written into
+/// `ExecStart=` and `ReadWritePaths=` (no check of hidden directories:
+/// that is the caller's, see [`render_unit`]).
+pub fn unit_text(exe: &Path, config: &Path, data_dir: &Path) -> anyhow::Result<String> {
     // The paths go into `ExecStart=` and `ReadWritePaths=` verbatim: a
     // newline would add a directive (`ExecStartPre=+...` runs as root),
     // whitespace splits the command line or the path list, and systemd
@@ -957,19 +909,6 @@ fn render_unit(exe: &Path, config: &Path, data_dir: &Path) -> anyhow::Result<Str
             );
         }
     }
-    for (what, p, fix) in [
-        ("config file", config, "--out /etc/shield/shield.yaml"),
-        ("data directory", data_dir, "--data-dir /var/lib/shield"),
-    ] {
-        if let Some(dir) = hidden_from_unit(p) {
-            bail!(
-                "--systemd: the {what} {} is under {dir}, which the unit's ProtectHome=yes / \
-                 PrivateTmp=yes hide from the service; run as root with {fix} (the defaults \
-                 as root)",
-                p.display()
-            );
-        }
-    }
     Ok(UNIT_TEMPLATE
         .replace("/usr/local/bin/shield", &exe.to_string_lossy())
         .replace("/etc/shield/shield.yaml", &config.to_string_lossy())
@@ -978,11 +917,34 @@ fn render_unit(exe: &Path, config: &Path, data_dir: &Path) -> anyhow::Result<Str
 
 // ----------------------------------------------------------------------- run
 
-pub fn run(args: InitArgs) -> anyhow::Result<()> {
+/// A configuration `shield init` (and `shield setup`) is about to write:
+/// decided and validated, nothing written yet. It holds the new secret
+/// values, which only `run` shows (on a terminal, never for the
+/// enterprise profile).
+pub struct Prepared {
+    pub plan: Plan,
+    pub upstream: String,
+    pub kind: String,
+    pub detected: bool,
+    pub enterprise: bool,
+    pub cfg: Config,
+    pub yaml: String,
+    pub warnings: Vec<String>,
+    pub expires_at: String,
+    api_key: String,
+    admin_token: String,
+    auditor_token: Option<String>,
+}
+
+/// Steps 1-3 of `shield init`: the upstream (`--detect` probes
+/// localhost), the paths, the refusal to overwrite existing files (unless
+/// `--force` or `--print`), the secrets and the validated configuration.
+/// Writes nothing.
+pub fn prepare(args: &InitArgs) -> anyhow::Result<Prepared> {
     let root = is_root();
     let enterprise = args.profile == Profile::Enterprise;
     if enterprise {
-        check_enterprise_flags(&args)?;
+        check_enterprise_flags(args)?;
     }
 
     // 1. upstream
@@ -1102,6 +1064,74 @@ pub fn run(args: InitArgs) -> anyhow::Result<()> {
         );
     }
 
+    Ok(Prepared {
+        plan,
+        upstream,
+        kind,
+        detected,
+        enterprise,
+        cfg,
+        yaml,
+        warnings,
+        expires_at,
+        api_key,
+        admin_token,
+        auditor_token,
+    })
+}
+
+/// Writes a prepared configuration, all or nothing: the data and
+/// `secrets/` directories are created, then every file (canary, client
+/// key, admin and auditor tokens, the configuration) is written and synced
+/// under a temporary name in its directory before the first one is
+/// renamed into place, the configuration last. A failure while writing
+/// (a full disk, a directory or a link in the way) therefore replaces
+/// nothing: an existing installation keeps secrets that match its
+/// configuration, and a first installation can simply be run again.
+pub fn write(p: &Prepared) -> anyhow::Result<()> {
+    let plan = &p.plan;
+    ensure_dir(&plan.data_dir, 0o700)?;
+    ensure_dir(&plan.secrets_dir, 0o700)?;
+    let mut files: Vec<(&Path, String)> = vec![
+        (&plan.canary_path, new_canary_file()),
+        (&plan.key_file, format!("{}\n", p.api_key)),
+        (&plan.admin_file, format!("{}\n", p.admin_token)),
+    ];
+    if let Some(t) = &p.auditor_token {
+        files.push((&plan.auditor_file, format!("{t}\n")));
+    }
+    files.push((&plan.config_path, p.yaml.clone()));
+    let staged = files
+        .iter()
+        .map(|(path, text)| crate::fsafe::stage_private(path, text.as_bytes()))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    for s in staged {
+        s.commit()?;
+    }
+    // Re-load from disk: this is what the service will do.
+    crate::fsafe::load_config(&plan.config_path).context("written configuration failed to load")?;
+    Ok(())
+}
+
+pub fn run(args: InitArgs) -> anyhow::Result<()> {
+    let root = is_root();
+    let prepared = prepare(&args)?;
+    let Prepared {
+        plan,
+        upstream,
+        kind,
+        detected,
+        enterprise,
+        cfg,
+        yaml,
+        warnings,
+        expires_at,
+        api_key,
+        admin_token,
+        ..
+    } = &prepared;
+    let (detected, enterprise) = (*detected, *enterprise);
+
     // 4. systemd unit text
     let unit = args
         .systemd
@@ -1129,7 +1159,7 @@ pub fn run(args: InitArgs) -> anyhow::Result<()> {
     if args.print {
         print!("{yaml}");
         if enterprise {
-            for w in &warnings {
+            for w in warnings {
                 eprintln!("warning: {w}");
             }
             eprintln!(
@@ -1155,17 +1185,7 @@ pub fn run(args: InitArgs) -> anyhow::Result<()> {
     }
 
     // 6. write
-    ensure_dir(&plan.data_dir, 0o700)?;
-    ensure_dir(&plan.secrets_dir, 0o700)?;
-    write_private(&plan.canary_path, &new_canary_file())?;
-    write_private(&plan.key_file, &format!("{api_key}\n"))?;
-    write_private(&plan.admin_file, &format!("{admin_token}\n"))?;
-    if let Some(t) = &auditor_token {
-        write_private(&plan.auditor_file, &format!("{t}\n"))?;
-    }
-    write_private(&plan.config_path, &yaml)?;
-    // Re-load from disk: this is what the service will do.
-    Config::load(&plan.config_path).context("written configuration failed to load")?;
+    write(&prepared)?;
 
     let mut unit_path: Option<String> = None;
     let mut notes: Vec<String> = Vec::new();
@@ -1208,9 +1228,9 @@ pub fn run(args: InitArgs) -> anyhow::Result<()> {
     let cfg_s = plan.config_path.to_string_lossy().into_owned();
     let mut next = Vec::new();
     // Media inspection models are not downloaded unless asked: say how.
-    if crate::preflight::media_problem(&cfg, crate::preflight::MediaCheck::Files).is_some() {
+    if crate::preflight::media_problem(cfg, crate::preflight::MediaCheck::Files).is_some() {
         let dir = cfg.media_models_dir();
-        let files = shield_media::models::required_for(&shield_proxy::inspect_config(&cfg));
+        let files = shield_media::models::required_for(&shield_proxy::inspect_config(cfg));
         next.push(format!("shield models fetch --dir {}", dir.display()));
         notes.push(format!(
             "media inspection needs its models (OCR and the speech model, {} in {} files, \
@@ -1241,7 +1261,7 @@ pub fn run(args: InitArgs) -> anyhow::Result<()> {
     ));
     let mut advice = vec![format!(
         "Make Shield the only way in: {}. Firewall the LLM server port so only Shield can reach it.",
-        kind_hint(&kind)
+        kind_hint(kind)
     )];
     if args.tls_cert.is_none() && !args.listen.ip().is_loopback() {
         advice.push(
@@ -1338,7 +1358,7 @@ pub fn run(args: InitArgs) -> anyhow::Result<()> {
     for n in &notes {
         println!("note: {n}");
     }
-    for w in &warnings {
+    for w in warnings {
         eprintln!("warning: {w}");
     }
     println!();
@@ -1454,6 +1474,74 @@ mod tests {
             u.contains("ExecStart=/opt/shield-1.2_x/bin/shield --config /etc/shield/prod.v2.yaml ")
         );
         assert!(u.contains("ReadWritePaths=/srv/shield@a+b\n"), "{u}");
+    }
+
+    fn args(dir: &Path, force: bool) -> InitArgs {
+        InitArgs {
+            upstream: Some("http://127.0.0.1:1".into()),
+            detect: false,
+            detect_ports: Vec::new(),
+            listen: "127.0.0.1:8443".parse().unwrap(),
+            admin: "127.0.0.1:9000".parse().unwrap(),
+            out: Some(dir.join("shield.yaml")),
+            data_dir: Some(dir.join("data")),
+            shadow: false,
+            webhook: None,
+            webhook_secret: None,
+            tls_cert: None,
+            tls_key: None,
+            force,
+            systemd: false,
+            json: true,
+            print: false,
+            profile: Profile::Default,
+        }
+    }
+
+    /// `shield init --force` that cannot write the configuration replaces
+    /// nothing: the secrets keep matching the configuration that runs.
+    /// (Before, the client key and admin token were rotated first and the
+    /// configuration with their new hashes was then not written.)
+    #[test]
+    fn init_writes_all_files_or_none() {
+        let dir = tempfile::tempdir().unwrap();
+        run(args(dir.path(), false)).unwrap();
+        let secrets = [
+            "secrets/admin-token",
+            "secrets/client-api-key",
+            "canary.txt",
+        ];
+        let read = |f: &str| std::fs::read_to_string(dir.path().join(f)).unwrap();
+        let before: Vec<String> = secrets.iter().map(|f| read(f)).collect();
+        let config = read("shield.yaml");
+        // The configuration cannot be replaced (a directory took its place).
+        let yaml = dir.path().join("shield.yaml");
+        std::fs::remove_file(&yaml).unwrap();
+        std::fs::create_dir(&yaml).unwrap();
+        assert!(run(args(dir.path(), true)).is_err());
+        let after: Vec<String> = secrets.iter().map(|f| read(f)).collect();
+        assert_eq!(
+            before, after,
+            "secrets were replaced without the configuration"
+        );
+        std::fs::remove_dir(&yaml).unwrap();
+        std::fs::write(&yaml, &config).unwrap();
+        // No temporary file is left behind.
+        for d in [dir.path().to_path_buf(), dir.path().join("secrets")] {
+            for e in std::fs::read_dir(d).unwrap() {
+                let n = e.unwrap().file_name().into_string().unwrap();
+                assert!(!n.ends_with(".tmp"), "{n}");
+            }
+        }
+        // A forced re-run that can write rotates everything together.
+        run(args(dir.path(), true)).unwrap();
+        let cfg = Config::load(&yaml).unwrap();
+        let admin = read("secrets/admin-token");
+        assert_ne!(admin, before[0]);
+        assert_eq!(
+            cfg.admin.tokens[0].sha256,
+            shield_proxy::hash_key(admin.trim())
+        );
     }
 
     #[test]

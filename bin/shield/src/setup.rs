@@ -6,7 +6,6 @@
 //! commands edit the YAML config in place (validated before the file is
 //! replaced) so the common settings never require opening the file.
 
-use std::fs;
 use std::io::IsTerminal as _;
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -206,12 +205,13 @@ fn parse_net(s: &str) -> anyhow::Result<IpNet> {
 
 impl ConfigDoc {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
-        let text = fs::read_to_string(path).with_context(|| {
-            format!(
-                "cannot read {} (create one with `shield start`)",
-                path.display()
-            )
-        })?;
+        let text = crate::fsafe::read_to_string_limited(path, crate::fsafe::MAX_CONFIG_BYTES)
+            .with_context(|| {
+                format!(
+                    "cannot read {} (create one with `shield start`)",
+                    path.display()
+                )
+            })?;
         let header: String = text
             .lines()
             .take_while(|l| l.trim_start().starts_with('#'))
@@ -290,15 +290,25 @@ impl ConfigDoc {
     /// Validates the edited config (same rules as `Config::load`), then
     /// atomically replaces the file (temp + rename, mode 0600, owner kept).
     pub fn save(&self) -> anyhow::Result<Config> {
+        let (cfg, staged) = self.stage()?;
+        staged.commit()?;
+        Ok(cfg)
+    }
+
+    /// [`Self::save`] up to the rename: validated and written under a
+    /// temporary name, for changes that write more than this file.
+    fn stage(&self) -> anyhow::Result<(Config, crate::fsafe::Staged)> {
         let text = self.render()?;
-        let cfg = Config::from_yaml_str(&text).map_err(|e| {
+        let cfg = crate::fsafe::parse_config(&text).map_err(|e| {
             anyhow::anyhow!(
                 "the change would make {} invalid; file left unchanged:\n{e}",
                 self.path.display()
             )
         })?;
-        init::write_private(&self.path, &text)?;
-        Ok(cfg)
+        Ok((
+            cfg,
+            crate::fsafe::stage_private(&self.path, text.as_bytes())?,
+        ))
     }
 }
 
@@ -535,7 +545,9 @@ pub fn set(args: SetArgs) -> anyhow::Result<()> {
             init::check_url("alert", &url, false)?;
             // The config's notify.allowed_nets applies like at startup (a
             // config that does not load yet: the environment only).
-            let notify = Config::load(&path).map(|c| c.notify).unwrap_or_default();
+            let notify = crate::fsafe::load_config(&path)
+                .map(|c| c.notify)
+                .unwrap_or_default();
             vet_alert_url(&url, &notify)?;
             let mut entry = Mapping::new();
             entry.insert(key("url"), lit(&url));
@@ -642,7 +654,7 @@ fn load(path: &Path) -> anyhow::Result<Config> {
             path.display()
         );
     }
-    Config::load(path).with_context(|| format!("loading {}", path.display()))
+    crate::fsafe::load_config(path).with_context(|| format!("loading {}", path.display()))
 }
 
 fn connect_addr(a: SocketAddr) -> SocketAddr {
@@ -818,7 +830,7 @@ pub fn start(args: StartArgs) -> anyhow::Result<Option<(PathBuf, Config)>> {
         .map(init::normalize_upstream)
         .transpose()?;
     if path.exists() {
-        let current = Config::load(&path).ok();
+        let current = crate::fsafe::load_config(&path).ok();
         let mut doc = ConfigDoc::open(&path)?;
         let mut changes = Vec::new();
         if let Some(u) = &upstream {
@@ -858,12 +870,18 @@ pub fn start(args: StartArgs) -> anyhow::Result<Option<(PathBuf, Config)>> {
                 )),
             }
         }
-        if let Some((k, file)) = &new_key {
-            // Key file first: the config never requires a key nobody has.
-            init::write_private(file, &format!("{k}\n"))?;
-        }
         if !changes.is_empty() {
-            doc.save()?;
+            // Both files are written before either is replaced; the key
+            // file goes first: the config never requires a key nobody has.
+            let key_file = new_key
+                .as_ref()
+                .map(|(k, file)| crate::fsafe::stage_private(file, format!("{k}\n").as_bytes()))
+                .transpose()?;
+            let (_, config_file) = doc.stage()?;
+            if let Some(k) = key_file {
+                k.commit()?;
+            }
+            config_file.commit()?;
             println!("{} in {}", changes.join(", "), path.display());
         }
         if let Some((_, file)) = new_key {
@@ -988,13 +1006,22 @@ fn create_config(path: &Path, opts: &NewConfig) -> anyhow::Result<()> {
         anyhow::anyhow!("generated configuration is invalid (check --upstream): {e}")
     })?;
     init::ensure_dir(&data_dir, 0o700)?;
-    init::write_private(&canary_path, &init::new_canary_file())?;
+    // All or nothing (see `init::write`): every file is written before
+    // the first is renamed into place, the configuration last.
+    let mut files: Vec<(&Path, String)> = vec![(&canary_path, init::new_canary_file())];
     if let Some((k, file)) = &client_key {
-        init::write_private(file, &format!("{k}\n"))?;
+        files.push((file, format!("{k}\n")));
     }
-    init::write_private(&admin_file, &format!("{admin_token}\n"))?;
-    init::write_private(&config_path, &yaml)?;
-    Config::load(&config_path).context("written configuration failed to load")?;
+    files.push((&admin_file, format!("{admin_token}\n")));
+    files.push((&config_path, yaml.clone()));
+    let staged = files
+        .iter()
+        .map(|(p, text)| crate::fsafe::stage_private(p, text.as_bytes()))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    for f in staged {
+        f.commit()?;
+    }
+    crate::fsafe::load_config(&config_path).context("written configuration failed to load")?;
 
     let host = if listen.ip().is_unspecified() {
         init::primary_ip().map_or_else(|| "<this-host>".to_string(), |ip| ip.to_string())

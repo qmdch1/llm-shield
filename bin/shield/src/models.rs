@@ -35,7 +35,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use serde_json::json;
-use shield_config::Config;
 use shield_media::models::{self, ModelFile, ModelSource};
 use shield_media::{Availability, EngineStatus, InspectConfig, OcrLanguage};
 
@@ -139,7 +138,7 @@ fn target(args: &DirArgs, global_config: Option<&Path>) -> anyhow::Result<Target
     let path = crate::setup::resolve_config_path(args.config.as_deref().or(global_config));
     // `--dir --all` needs nothing from the configuration.
     let cfg = if path.exists() && !(args.all && args.dir.is_some()) {
-        Some(Config::load(&path).with_context(|| {
+        Some(crate::fsafe::load_config(&path).with_context(|| {
             format!(
                 "loading {} to find the models directory and the models it needs (pass --dir \
                  and --all to skip it)",
@@ -324,7 +323,7 @@ fn fetch(args: FetchArgs, global_config: Option<&Path>) -> anyhow::Result<i32> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let report = match rt.block_on(models::fetch_only(&t.dir, &source, &t.files)) {
+    let report = match fetch_files(&rt, &t.dir, &source, &t.files) {
         Ok(r) => r,
         Err(e) => {
             if args.target.json {
@@ -388,6 +387,63 @@ fn fetch(args: FetchArgs, global_config: Option<&Path>) -> anyhow::Result<i32> {
         );
     }
     Ok(0)
+}
+
+/// The models directory, created when missing and opened, so the fetch
+/// writes into exactly that directory: a symbolic link another account
+/// planted in its place (or on the way to it) is refused, and on Linux the
+/// files are written through `/proc/self/fd/N`, so the directory cannot be
+/// swapped for a link while the fetch runs.
+struct PinnedDir {
+    #[cfg(unix)]
+    _handle: crate::fsafe::DirHandle,
+    path: PathBuf,
+}
+
+fn pin_dir(dir: &Path) -> Result<PinnedDir, String> {
+    let fail = |e: std::io::Error| format!("{}: {e}", dir.display());
+    crate::fsafe::create_dir_all(dir).map_err(fail)?;
+    #[cfg(unix)]
+    {
+        let handle = crate::fsafe::DirHandle::open_following(dir).map_err(fail)?;
+        #[cfg(target_os = "linux")]
+        let path = {
+            use std::os::fd::AsRawFd as _;
+            let p = PathBuf::from(format!("/proc/self/fd/{}", handle.fd().as_raw_fd()));
+            if p.is_dir() {
+                p
+            } else {
+                dir.to_path_buf()
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let path = dir.to_path_buf();
+        Ok(PinnedDir {
+            _handle: handle,
+            path,
+        })
+    }
+    #[cfg(not(unix))]
+    Ok(PinnedDir {
+        path: dir.to_path_buf(),
+    })
+}
+
+/// Fetches `files` into `dir` (see [`PinnedDir`]); errors name `dir`.
+pub fn fetch_files(
+    rt: &tokio::runtime::Runtime,
+    dir: &Path,
+    source: &ModelSource,
+    files: &[&'static ModelFile],
+) -> Result<models::FetchReport, String> {
+    let pinned = pin_dir(dir)?;
+    rt.block_on(models::fetch_only(&pinned.path, source, files))
+        .map_err(|e| {
+            e.to_string().replace(
+                &pinned.path.display().to_string(),
+                &dir.display().to_string(),
+            )
+        })
 }
 
 fn verify(args: &DirArgs, global_config: Option<&Path>) -> anyhow::Result<i32> {
@@ -652,6 +708,47 @@ mod tests {
         );
         assert!(f("ppocrv5_te_dict.txt").starts_with("OCR telugu"));
         assert_eq!(f("whisper-small.safetensors"), "");
+    }
+
+    /// Root fetching into the service account's models directory: a
+    /// symbolic link planted in place of the directory is not written
+    /// through (the files are written under temporary names in the
+    /// directory first, so a link would place them elsewhere).
+    #[cfg(unix)]
+    #[test]
+    fn fetch_does_not_write_through_a_planted_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, other, src) = (
+            dir.path().join("svc"),
+            dir.path().join("other"),
+            dir.path().join("src"),
+        );
+        for d in [&svc, &other, &src] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::os::unix::fs::symlink(&other, svc.join("models")).unwrap();
+        // Every file of the default set in the source (wrong content: the
+        // copy is refused after it started).
+        for m in models::required_for(&InspectConfig::default()) {
+            std::fs::write(src.join(m.file), b"x").unwrap();
+        }
+        let before = std::fs::metadata(&other).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let args = FetchArgs {
+            target: DirArgs {
+                dir: Some(svc.join("models")),
+                config: Some(dir.path().join("absent.yaml")),
+                all: false,
+                json: true,
+            },
+            from: Some(src.clone()),
+            mirror: None,
+        };
+        let r = crate::fsafe::as_another_account(|| fetch(args, None));
+        assert!(!matches!(r, Ok(0)));
+        let after = std::fs::metadata(&other).unwrap().modified().unwrap();
+        assert_eq!(before, after, "a file was created in the link's target");
+        assert_eq!(std::fs::read_dir(&other).unwrap().count(), 0);
     }
 
     #[test]

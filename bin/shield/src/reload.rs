@@ -413,7 +413,7 @@ fn prepare(
     admin_tls: Option<CertSwap>,
     admin_access: Option<shield_admin::AdminAccessHandle>,
 ) -> Result<Prepared, String> {
-    let loaded = Config::load(path).map_err(|e| e.to_string())?;
+    let loaded = crate::fsafe::load_config(path).map_err(|e| e.to_string())?;
     let pf = Preflight::run_with(&loaded, path, MediaCheck::Settings);
     if !pf.fatal.is_empty() {
         return Err(format!(

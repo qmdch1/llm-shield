@@ -1650,7 +1650,19 @@ impl Admin {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
             let text = resp.text().await.map_err(|e| self.transport_error(&e))?;
-            let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            let parsed = serde_json::from_str::<Value>(&text);
+            if (200..300).contains(&status) && parsed.is_err() && !text.trim().is_empty() {
+                // Another program on the admin port (a web server, a
+                // proxy): its page must not read as "nothing found".
+                return Err(anyhow!(
+                    "the admin API at {} answered HTTP {status} with something that is not JSON \
+                     (the admin API answers JSON): another program may be listening there. Check \
+                     listen.admin in {} and what listens on that port",
+                    self.base,
+                    self.config_path.display()
+                ));
+            }
+            let v: Value = parsed.unwrap_or(Value::Null);
             if (200..300).contains(&status) || also.contains(&status) {
                 return Ok((status, v));
             }
@@ -1825,16 +1837,17 @@ impl Admin {
 /// admin settings rarely use variables, so missing ones are replaced by a
 /// placeholder for this read.
 fn load_config(path: &Path) -> anyhow::Result<Config> {
-    let text = std::fs::read_to_string(path).map_err(|e| config_read_error(path, e))?;
+    let text = crate::fsafe::read_to_string_limited(path, crate::fsafe::MAX_CONFIG_BYTES)
+        .map_err(|e| config_read_error(path, e))?;
     parse_config(path, &text)
 }
 
 /// [`load_config`] of text already read from `path`.
 fn parse_config(path: &Path, text: &str) -> anyhow::Result<Config> {
     const PLACEHOLDER: &str = "unset-in-this-shell-for-shield-admin-commands";
-    match Config::from_yaml_str(text) {
+    match crate::fsafe::parse_config(text) {
         Ok(c) => Ok(c),
-        Err(e @ shield_config::ConfigError::Env(_)) => Config::from_yaml_str_with(text, |k| {
+        Err(e @ shield_config::ConfigError::Env(_)) => crate::fsafe::parse_config_with(text, |k| {
             Some(std::env::var(k).unwrap_or_else(|_| PLACEHOLDER.into()))
         })
         .map_err(|_| anyhow!("loading {}: {e}", path.display())),
@@ -1884,16 +1897,38 @@ fn cwd_config_refusal(path: &Path, why: &str) -> anyhow::Error {
 /// regular file is an error. Not checked on other systems (`None`).
 pub(crate) fn read_cwd_config(path: &Path) -> std::io::Result<(String, Option<String>)> {
     use std::io::Read;
-    let mut f = std::fs::File::open(path)?;
-    if !f.metadata()?.is_file() {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    // A FIFO in place of the file must not block the command.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let f = opts.open(path)?;
+    let md = f.metadata()?;
+    if !md.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "not a regular file",
         ));
     }
+    let max = crate::fsafe::MAX_CONFIG_BYTES;
+    if md.len() > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("larger than {max} bytes"),
+        ));
+    }
     let why = untrusted_cwd_config(path, &f)?;
     let mut text = String::new();
-    f.read_to_string(&mut text)?;
+    f.take(max + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("larger than {max} bytes"),
+        ));
+    }
     Ok((text, why))
 }
 
@@ -2084,7 +2119,7 @@ fn read_token(config_path: &Path) -> anyhow::Result<(Token, String)> {
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
         .join("secrets")
         .join("admin-token");
-    let text = match std::fs::read_to_string(&file) {
+    let text = match crate::fsafe::read_to_string_limited(&file, crate::fsafe::MAX_SECRET_BYTES) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
             "no admin token: {} does not exist and {TOKEN_ENV} is not set. `shield init` and \
@@ -2329,6 +2364,65 @@ fn in_container() -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// Another program answering 200 with a page on the admin port is an
+    /// error, not "No active blocks." with exit status 0.
+    #[test]
+    fn a_non_json_answer_is_an_error_not_an_empty_list() {
+        use std::io::{Read as _, Write as _};
+        let dir = tempfile::tempdir().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::fs::create_dir(dir.path().join("secrets")).unwrap();
+        std::fs::write(
+            dir.path().join("secrets/admin-token"),
+            "shield-admin-0123456789abcdef\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("shield.yaml"),
+            format!(
+                "upstream: {{ url: 'http://127.0.0.1:1' }}\nauth: {{ required: false }}\nlisten: {{ admin: '{addr}' }}\n"
+            ),
+        )
+        .unwrap();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = l.accept().unwrap();
+                let mut buf = vec![0u8; 8192];
+                let _ = s.read(&mut buf);
+                let body = "<html>Welcome to nginx</html>";
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        let conn = Conn {
+            config: Some(dir.path().join("shield.yaml")),
+            url: None,
+            client_cert: None,
+            client_key: None,
+            ca: None,
+            insecure: false,
+            timeout: 3,
+            otp: None,
+        };
+        let admin = Admin::connect(&conn, None).unwrap();
+        let err = admin
+            .get(&["admin", "blocks"], &[])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("not JSON") && err.contains("another program"),
+            "{err}"
+        );
+        let code = blocks(BlocksArgs { json: false, conn }, None);
+        assert_eq!(code, 1);
+    }
+
     use super::*;
 
     #[test]

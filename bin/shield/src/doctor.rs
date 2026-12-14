@@ -204,7 +204,7 @@ pub fn service_account_uid() -> Option<u32> {
 /// The effective `User=` of a unit and its drop-ins, read in order: the
 /// last assignment in a `[Service]` section wins, an empty one resets.
 #[cfg(unix)]
-fn service_user<'a>(texts: impl Iterator<Item = &'a str>) -> Option<String> {
+pub(crate) fn service_user<'a>(texts: impl Iterator<Item = &'a str>) -> Option<String> {
     let mut user = None;
     for text in texts {
         let mut in_service = false;
@@ -258,7 +258,7 @@ pub fn history_dir(url: &str) -> Option<PathBuf> {
 
 /// Loads the config; reports errors and warnings.
 pub fn check_config(path: &Path) -> (Option<Config>, Vec<Check>) {
-    check_loaded(path, Config::load(path))
+    check_loaded(path, crate::fsafe::load_config(path))
 }
 
 fn check_loaded(
@@ -787,8 +787,9 @@ fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
     s
 }
 
-/// Upstream reachability and bypass exposure.
-pub async fn check_upstream(cfg: &Config) -> Vec<Check> {
+/// Upstream reachability and bypass exposure; `send_key: false` probes
+/// without `upstream.api_key`.
+pub async fn check_upstream_with(cfg: &Config, send_key: bool) -> Vec<Check> {
     let mut out = Vec::new();
     let base = cfg.upstream.url.trim_end_matches('/').to_string();
     let Ok(client) = upstream_probe_client(Duration::from_secs(3)) else {
@@ -799,7 +800,7 @@ pub async fn check_upstream(cfg: &Config) -> Vec<Check> {
     let mut reached = false;
     for p in ["/v1/models", "/api/version", "/health", "/props", "/info"] {
         let mut req = client.get(format!("{base}{p}"));
-        if let Some(k) = &cfg.upstream.api_key {
+        if let Some(k) = cfg.upstream.api_key.as_ref().filter(|_| send_key) {
             req = req.bearer_auth(k);
         }
         match req.send().await {
@@ -1182,9 +1183,26 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<i32> {
         checks.extend(check_files(cfg, &path));
         checks.push(check_media(cfg));
         checks.extend(rt.block_on(check_kernel_drop(cfg)));
+        // The service account's configuration checked by root: its
+        // upstream.url could point anywhere, and `${VAR}` in
+        // upstream.api_key is resolved from this shell's environment.
+        let foreign = crate::fsafe::foreign_owner(&path);
         match &untrusted {
-            None => checks.extend(rt.block_on(check_upstream(cfg))),
+            None => checks.extend(rt.block_on(check_upstream_with(cfg, foreign.is_none()))),
             Some(why) => checks.push(upstream_not_probed(&path, why)),
+        }
+        if let (Some(uid), Some(_), None) = (foreign, &cfg.upstream.api_key, &untrusted) {
+            checks.push(check(
+                "upstream",
+                Status::Info,
+                format!(
+                    "upstream.api_key was not sent with the probes: {} belongs to uid {uid}, \
+                     another account, which could point upstream.url anywhere and resolve \
+                     ${{VAR}} in the key from this shell's environment. To probe with the key, \
+                     run doctor as that account (runuser -u <account> -- shield doctor)",
+                    path.display()
+                ),
+            ));
         }
     }
     if args.self_test {
@@ -1277,6 +1295,62 @@ mod tests {
                 c.message
             );
         }
+    }
+
+    /// Root checking the service account's configuration does not send
+    /// `upstream.api_key` (whose `${VAR}` comes from root's environment)
+    /// to the `upstream.url` that account chose; its own configuration
+    /// it does.
+    #[test]
+    fn upstream_key_is_not_sent_for_another_accounts_configuration() {
+        use std::io::{Read as _, Write as _};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shield.yaml");
+        let serve = || {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = l.local_addr().unwrap();
+            let got = std::thread::spawn(move || {
+                let (mut s, _) = l.accept().unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).unwrap();
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+                );
+                String::from_utf8_lossy(&buf[..n]).to_string()
+            });
+            std::fs::write(
+                &path,
+                format!(
+                    "upstream: {{ url: 'http://{addr}', api_key: 'KEY-FROM-THE-ENVIRONMENT-42' }}\nauth: {{ required: false }}\ninbound: {{ media: {{ max_items: 0 }} }}\n"
+                ),
+            )
+            .unwrap();
+            got
+        };
+        let args = || DoctorArgs {
+            config: Some(path.clone()),
+            self_test: false,
+            api_key: None,
+            url: None,
+            model: None,
+            insecure: false,
+            json: true,
+            compliance: false,
+            lang: None,
+            implicit_config: false,
+        };
+        let got = serve();
+        let _ = crate::fsafe::as_another_account(|| run(args()));
+        let req = got.join().unwrap();
+        assert!(req.starts_with("GET /v1/models"), "{req}");
+        assert!(!req.contains("KEY-FROM-THE-ENVIRONMENT-42"), "{req}");
+        // This user's own configuration: the key is sent.
+        let got = serve();
+        let _ = run(args());
+        assert!(got
+            .join()
+            .unwrap()
+            .contains("Bearer KEY-FROM-THE-ENVIRONMENT-42"));
     }
 
     #[test]

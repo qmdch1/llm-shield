@@ -10,12 +10,14 @@ mod admin_sso;
 mod compliance;
 mod doctor;
 mod fdlimit;
+mod fsafe;
 mod hardening;
 mod health;
 mod init;
 mod logging;
 mod models;
 mod preflight;
+mod provision;
 mod reload;
 mod setup;
 mod totp_cmd;
@@ -40,7 +42,7 @@ use crate::preflight::{Preflight, ADMIN, CLUSTER, EGRESS, KERNEL_DROP, SIEM};
     name = "shield",
     version,
     about = "LLM Shield security reverse proxy",
-    after_help = "Quick start:\n  shield start                      (finds the local LLM automatically; LAN clients only)\n  shield set allow 203.0.113.0/24   (allow another client network)\n  shield set alert https://hooks.example.com/shield\n  shield set input block|alert|off\n  shield set output block|mask|mask-full|alert|off\n  shield status\n\nBlocked clients (admin API):\n  shield blocks                     (active blocks)\n  shield why 203.0.113.7            (why: block state and recent events)\n  shield unblock 203.0.113.7 --note \"false positive\"\n  shield events --since 1h\n  shield requests --since 1h        (access records: who, when, from where, result)\n\nConfiguration changes (no restart):\n  shield reload                     (or: systemctl reload shield / kill -HUP <pid>)"
+    after_help = "Quick start:\n  shield setup --upstream URL       (Linux, as root: configure, start and verify the service)\n  shield start                      (finds the local LLM automatically; LAN clients only)\n  shield set allow 203.0.113.0/24   (allow another client network)\n  shield set alert https://hooks.example.com/shield\n  shield set input block|alert|off\n  shield set output block|mask|mask-full|alert|off\n  shield status\n\nBlocked clients (admin API):\n  shield blocks                     (active blocks)\n  shield why 203.0.113.7            (why: block state and recent events)\n  shield unblock 203.0.113.7 --note \"false positive\"\n  shield events --since 1h\n  shield requests --since 1h        (access records: who, when, from where, result)\n\nConfiguration changes (no restart):\n  shield reload                     (or: systemctl reload shield / kill -HUP <pid>)"
 )]
 struct Cli {
     /// Path to the YAML configuration file (default: $SHIELD_CONFIG,
@@ -64,6 +66,13 @@ struct Cli {
 enum Command {
     /// Run Shield; on first run create a config for `--upstream` (or a detected local LLM).
     Start(setup::StartArgs),
+    /// Linux, as root: configure, start and verify the Shield service (systemd).
+    #[command(
+        long_about = provision::LONG_ABOUT,
+        after_help = provision::AFTER_HELP,
+        override_usage = provision::USAGE
+    )]
+    Setup(provision::SetupArgs),
     /// Change a setting: upstream, alert, input, output, mode, allow.
     Set(setup::SetArgs),
     /// Remove a setting: alert <URL>|all, allow <CIDR>|all.
@@ -704,6 +713,7 @@ fn main() -> anyhow::Result<()> {
 
     let config_path = match cli.command {
         Some(Command::Init(args)) => return init::run(args),
+        Some(Command::Setup(args)) => std::process::exit(provision::run(args)),
         Some(Command::Health(args)) => std::process::exit(health::run(args, cli.config.as_deref())),
         Some(Command::Models(args)) => {
             std::process::exit(models::run(args, cli.config.as_deref())?)
@@ -770,8 +780,8 @@ fn main() -> anyhow::Result<()> {
     }
 
     let _log = init_tracing(cli.log_format);
-    let config =
-        Config::load(&config_path).with_context(|| format!("loading {}", config_path.display()))?;
+    let config = fsafe::load_config(&config_path)
+        .with_context(|| format!("loading {}", config_path.display()))?;
     if cli.check {
         return check(&config_path, &config);
     }
@@ -837,10 +847,29 @@ fn serve(path: &Path, mut config: Config) -> anyhow::Result<()> {
     }
     tracing::info!(config = %path.display(), "configuration loaded");
     fdlimit::apply(&mut config);
-    tokio::runtime::Builder::new_multi_thread()
+    let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
-        .block_on(run(path, config, pf))
+        .build()?;
+    block_on_bounded(rt, run(path, config, pf), RUNTIME_STOP)
+}
+
+/// Longest wait, after the shutdown sequence, for blocking work still
+/// running (a media inspection, a DNS lookup of a stalled upstream).
+const RUNTIME_STOP: Duration = Duration::from_secs(1);
+
+/// Runs `fut` to completion on `rt`, then shuts the runtime down waiting
+/// at most `stop` for blocking tasks. Dropping a runtime waits for every
+/// blocking task without limit, which would keep a stopping Shield alive
+/// past `listen.shutdown_grace_s` (until systemd's SIGKILL) whenever such
+/// work is still running.
+fn block_on_bounded<F: std::future::Future>(
+    rt: tokio::runtime::Runtime,
+    fut: F,
+    stop: Duration,
+) -> F::Output {
+    let out = rt.block_on(fut);
+    rt.shutdown_timeout(stop);
+    out
 }
 
 /// Notifier stop budget (pending deliveries stay in the outbox).
@@ -1273,6 +1302,27 @@ async fn start_egress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Blocking work still running when the shutdown sequence is done
+    /// does not hold the process beyond the bound.
+    #[test]
+    fn runtime_shutdown_does_not_wait_for_blocking_work() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let t = Instant::now();
+        let out = block_on_bounded(
+            rt,
+            async {
+                tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_secs(5)));
+                7
+            },
+            Duration::from_millis(200),
+        );
+        assert_eq!(out, 7);
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    }
 
     #[test]
     fn pii_mask_reaches_dlp_options() {
