@@ -64,7 +64,15 @@
 //!    session: 401 `{"error":"otp_required"}` (not a failed login). A
 //!    wrong, malformed or already used code: 401 `{"error":"otp_invalid"}`,
 //!    counted as a failed login (10 a minute, then 429), so codes cannot be
-//!    guessed. A token whose secret file cannot be used: 401
+//!    guessed. Wrong and already used codes are also counted per token,
+//!    from every address together: 10 within a minute lock the token's
+//!    codes out for a minute (doubling for repeats, at most 15 minutes,
+//!    until a code is accepted): a request with a code of that token is
+//!    then answered 429 `{"error":"too many failed authentication
+//!    attempts"}` with `Retry-After` and the code is not checked, so
+//!    guesses spread over many addresses gain nothing. Open sessions, other
+//!    tokens and requests without a code are not affected. A token whose
+//!    secret file cannot be used: 401
 //!    `{"error":"otp_unavailable"}` (not a failed login; the token is never
 //!    accepted with one factor). Neither `SHIELD_ADMIN_TOKEN` nor single
 //!    sign-on tokens have this step (the identity provider enforces its
@@ -76,7 +84,8 @@
 //! Requests refused in 4 to 6 are authenticated: they are written to
 //! `admin_access_log` with the token id, status 403 (401 for step 5) and a
 //! `query` that starts with `denied token_ip_not_allowed`, `denied
-//! otp_required`, `denied otp_invalid`, `denied otp_unavailable` or
+//! otp_required`, `denied otp_invalid`, `denied otp_locked` (status 429),
+//! `denied otp_unavailable` or
 //! `denied insufficient_role: required=<role> role=<role>` (followed by
 //! `; query=<the request's query>` when it had one). Rows of
 //! unauthenticated requests use the admin id `-`, so "admin id not `-`
@@ -1122,13 +1131,21 @@ impl AdminState {
             Otp::Malformed => Err(Denied::OtpInvalid("malformed")),
             Otp::Code(code) => {
                 let unix = u64::try_from(datetime::unix_millis(now).div_euclid(1000)).unwrap_or(0);
-                let step = secret
-                    .verify(&code, unix)
-                    .ok_or(Denied::OtpInvalid("wrong"))?;
+                // The lock check, the comparison and the count happen under
+                // one lock: concurrent guesses cannot pass the limit.
                 let mut table = self.mfa_table();
+                if let Some(wait) = table.code_lock(&token.id, now) {
+                    return Err(Denied::OtpLocked(wait));
+                }
+                let Some(step) = secret.verify(&code, unix) else {
+                    table.code_failed(&token.id, now);
+                    return Err(Denied::OtpInvalid("wrong"));
+                };
                 if !table.accept(&token.id, step, totp::step_of(unix)) {
+                    table.code_failed(&token.id, now);
                     return Err(Denied::OtpInvalid("replayed"));
                 }
+                table.code_failures.remove(&token.id);
                 if single_session {
                     let ended = table.end_others(&token.id, peer);
                     if !ended.is_empty() {
@@ -1266,6 +1283,16 @@ const MFA_MAX_SESSIONS: usize = 1024;
 /// Size of the replay table above which steps that can no longer be
 /// replayed (older than the window) are dropped.
 const MFA_REPLAY_PRUNE_AT: usize = 1024;
+/// Wrong (or already used) one-time codes of one token, from any address,
+/// within [`AUTH_WINDOW`] before the token's codes are locked out for
+/// [`AUTH_LOCKOUT`] (doubling for repeats up to [`AUTH_MAX_LOCKOUT`]).
+/// The per-address lockout alone would let guesses spread over many
+/// addresses through: a six-digit code needs a limit of its own.
+const OTP_TOKEN_MAX_FAILURES: u32 = AUTH_MAX_FAILURES;
+/// Size of the per-token failure table above which entries whose window
+/// and lock are over are dropped (it only holds ids of tokens with a
+/// second factor, which come from the configuration).
+const OTP_TOKEN_PRUNE_AT: usize = 1024;
 
 /// Accepted one-time codes (replay protection) and the sessions they
 /// opened.
@@ -1276,6 +1303,29 @@ struct MfaTable {
     last_step: HashMap<String, u64>,
     /// (token id, canonical client address) -> session.
     sessions: HashMap<(String, IpAddr), MfaSession>,
+    /// Wrong codes per token id, from every address together.
+    code_failures: HashMap<String, CodeFailures>,
+}
+
+/// Wrong one-time codes of one token (see [`OTP_TOKEN_MAX_FAILURES`]).
+struct CodeFailures {
+    window_start: UtcDateTime,
+    failures: u32,
+    locked_until: Option<UtcDateTime>,
+    lockouts: u32,
+}
+
+impl CodeFailures {
+    /// Neither the failure window nor the lock is running at `now`.
+    fn over(&self, now: UtcDateTime) -> bool {
+        let window_end = datetime::saturating_add(self.window_start, std_duration(AUTH_WINDOW));
+        now >= window_end && self.locked_until.is_none_or(|u| now >= u)
+    }
+}
+
+/// `d` as a [`SignedDuration`] (the constants used here always fit).
+fn std_duration(d: Duration) -> SignedDuration {
+    datetime::duration_from_std(d).unwrap_or(datetime::MAX_DURATION)
 }
 
 struct MfaSession {
@@ -1340,6 +1390,53 @@ impl MfaTable {
         });
         ended.sort();
         ended
+    }
+
+    /// The remaining lock of token `id`'s one-time codes at `now`, if any.
+    fn code_lock(&self, id: &str, now: UtcDateTime) -> Option<SignedDuration> {
+        let until = self.code_failures.get(id)?.locked_until?;
+        (now < until).then(|| until - now)
+    }
+
+    /// Counts a wrong (or already used) code of token `id` at `now`; locks
+    /// the token's codes out at [`OTP_TOKEN_MAX_FAILURES`] within the
+    /// window. Returns the lock when this failure started one.
+    fn code_failed(&mut self, id: &str, now: UtcDateTime) -> Option<SignedDuration> {
+        if !self.code_failures.contains_key(id) && self.code_failures.len() >= OTP_TOKEN_PRUNE_AT {
+            self.code_failures.retain(|_, f| !f.over(now));
+        }
+        let f = self
+            .code_failures
+            .entry(id.to_string())
+            .or_insert(CodeFailures {
+                window_start: now,
+                failures: 0,
+                locked_until: None,
+                lockouts: 0,
+            });
+        let window_end = datetime::saturating_add(f.window_start, std_duration(AUTH_WINDOW));
+        if now >= window_end || now < f.window_start {
+            f.window_start = now;
+            f.failures = 0;
+        }
+        f.failures = f.failures.saturating_add(1);
+        if f.failures < OTP_TOKEN_MAX_FAILURES {
+            return None;
+        }
+        let lock = (AUTH_LOCKOUT * 2u32.saturating_pow(f.lockouts.min(4))).min(AUTH_MAX_LOCKOUT);
+        let lock = std_duration(lock);
+        f.lockouts = f.lockouts.saturating_add(1);
+        f.failures = 0;
+        f.window_start = now;
+        f.locked_until = Some(datetime::saturating_add(now, lock));
+        tracing::warn!(
+            target: "shield::audit",
+            admin_id = %id,
+            lockout_s = lock.whole_seconds(),
+            "admin API: too many wrong one-time codes for this token (from any address); its \
+             codes are refused until the lock ends (open sessions are kept)"
+        );
+        Some(lock)
     }
 
     /// Records an accepted code of `step` for token `id`; `false` (and
@@ -2202,11 +2299,16 @@ async fn auth_and_audit(State(st): State<AdminState>, mut req: Request, next: Ne
                 AdminAuditOutcome::Denied,
             )
         });
-        return if status == StatusCode::UNAUTHORIZED {
+        let mut resp = if status == StatusCode::UNAUTHORIZED {
             unauthorized(why.body(&token))
         } else {
             (status, Json(why.body(&token))).into_response()
         };
+        if let Some(secs) = why.retry_after() {
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(secs));
+        }
+        return resp;
     }
 
     req.extensions_mut().insert(AdminId(admin_id.clone()));
@@ -2315,6 +2417,9 @@ enum Denied {
     /// The one-time code is wrong, malformed or replayed (the cause, for
     /// the server log only).
     OtpInvalid(&'static str),
+    /// The token's codes are locked out (too many wrong ones, from any
+    /// address) for this long: the code was not checked.
+    OtpLocked(SignedDuration),
     /// The token's `totp_secret_file` cannot be used.
     OtpUnavailable,
     /// The token's role is below the route's.
@@ -2328,6 +2433,17 @@ impl Denied {
             Denied::OtpRequired | Denied::OtpInvalid(_) | Denied::OtpUnavailable => {
                 StatusCode::UNAUTHORIZED
             }
+            Denied::OtpLocked(_) => StatusCode::TOO_MANY_REQUESTS,
+        }
+    }
+
+    /// `Retry-After` seconds of the answer, if it has one.
+    fn retry_after(&self) -> Option<u64> {
+        match self {
+            Denied::OtpLocked(wait) => {
+                Some(u64::try_from(wait.whole_seconds()).unwrap_or(0).max(1))
+            }
+            _ => None,
         }
     }
 
@@ -2335,6 +2451,7 @@ impl Denied {
     fn cause(&self) -> &'static str {
         match self {
             Denied::OtpInvalid(c) => c,
+            Denied::OtpLocked(_) => "token_codes_locked",
             _ => "",
         }
     }
@@ -2346,6 +2463,7 @@ impl Denied {
             Denied::Address => format!("denied {DENIED_TOKEN_IP}"),
             Denied::OtpRequired => format!("denied {OTP_REQUIRED}"),
             Denied::OtpInvalid(_) => format!("denied {OTP_INVALID}"),
+            Denied::OtpLocked(_) => format!("denied {OTP_LOCKED}"),
             Denied::OtpUnavailable => format!("denied {OTP_UNAVAILABLE}"),
             Denied::Role { required } => format!(
                 "denied {DENIED_ROLE}: required={} role={}",
@@ -2365,6 +2483,9 @@ impl Denied {
             Denied::Address => json!({"error": "forbidden", "reason": DENIED_TOKEN_IP}),
             Denied::OtpRequired => json!({"error": OTP_REQUIRED}),
             Denied::OtpInvalid(_) => json!({"error": OTP_INVALID}),
+            // The answer of every lockout (the console and the `shield`
+            // commands show it as one).
+            Denied::OtpLocked(_) => json!({"error": "too many failed authentication attempts"}),
             Denied::OtpUnavailable => json!({"error": OTP_UNAVAILABLE}),
             Denied::Role { required } => json!({
                 "error": "forbidden",
@@ -2386,6 +2507,9 @@ pub const OTP_REQUIRED: &str = "otp_required";
 pub const OTP_INVALID: &str = "otp_invalid";
 /// `error` of a 401: the token's `totp_secret_file` cannot be used.
 pub const OTP_UNAVAILABLE: &str = "otp_unavailable";
+/// Reason in the audit trail (`denied otp_locked`, status 429): the
+/// token's one-time codes are locked out after too many wrong ones.
+const OTP_LOCKED: &str = "otp_locked";
 
 /// Audit row (and audit-sink record) for a failed / throttled
 /// authentication: at most one per interval (with the number held back),
@@ -3469,6 +3593,50 @@ mod tests {
             Some(acc(6, "192.0.2.4"))
         );
         assert_eq!(t.record("lee", acc(8, "192.0.2.9")), None, "dropped: none");
+    }
+
+    #[test]
+    fn wrong_codes_lock_a_token_escalate_and_are_bounded() {
+        let mut t = MfaTable::default();
+        let secs = SignedDuration::seconds;
+        for i in 0..OTP_TOKEN_MAX_FAILURES - 1 {
+            assert_eq!(t.code_failed("kim", at(1_000 + i64::from(i))), None);
+        }
+        assert_eq!(t.code_failed("kim", at(1_020)), Some(secs(60)));
+        assert_eq!(t.code_lock("kim", at(1_020)), Some(secs(60)));
+        assert_eq!(t.code_lock("kim", at(1_079)), Some(secs(1)));
+        assert_eq!(t.code_lock("kim", at(1_080)), None);
+        assert_eq!(t.code_lock("lee", at(1_020)), None, "per token");
+        // Failures spread over more than the window do not lock.
+        let mut u = MfaTable::default();
+        for i in 0..3 * OTP_TOKEN_MAX_FAILURES {
+            assert_eq!(u.code_failed("kim", at(1_000 + 7 * i64::from(i))), None);
+        }
+        // A repeat is locked out twice as long, up to the maximum.
+        for _ in 0..OTP_TOKEN_MAX_FAILURES - 1 {
+            t.code_failed("kim", at(1_100));
+        }
+        assert_eq!(t.code_failed("kim", at(1_100)), Some(secs(120)));
+        // A clock set back keeps the lock.
+        assert!(t.code_lock("kim", at(1_050)).is_some());
+        let mut last = None;
+        for round in 0..6 {
+            let now = at(2_000 + round * 1_000);
+            for _ in 0..OTP_TOKEN_MAX_FAILURES {
+                last = t.code_failed("kim", now);
+            }
+        }
+        assert_eq!(last, Some(secs(900)));
+        // Bounded: entries that are over go when the table is full.
+        let mut b = MfaTable::default();
+        for i in 0..OTP_TOKEN_PRUNE_AT {
+            b.code_failed(&format!("t{i}"), at(1_000));
+        }
+        assert_eq!(b.code_failures.len(), OTP_TOKEN_PRUNE_AT);
+        b.code_failed("new", at(1_030));
+        assert_eq!(b.code_failures.len(), OTP_TOKEN_PRUNE_AT + 1, "all live");
+        b.code_failed("newer", at(2_000));
+        assert_eq!(b.code_failures.len(), 1);
     }
 
     #[test]

@@ -772,3 +772,94 @@ async fn sso_prefix_is_reserved_for_configured_ids() {
     assert!(state.access().prepare_config(&cfg).is_err());
     e.handle.shutdown().await;
 }
+
+/// Wrong one-time codes are also counted per token, whatever address they
+/// come from: ten within a minute lock that token's codes out (429, the
+/// code is not checked, also a right one), so spreading guesses over many
+/// addresses (each below the address lockout) gains nothing. Sessions
+/// already open, other tokens and other addresses' sessions keep working;
+/// the lock ends, a right code then works and clears the count.
+#[tokio::test]
+async fn wrong_codes_are_limited_per_token_across_addresses() {
+    let e = history().await;
+    let file = e.secret_file("kim.totp", SECRET_A);
+    let sink = Arc::new(Collect::default());
+    let app = router(
+        AdminState::new(e.sink.clone())
+            .with_access_config(&cfg_with(&file, ""))
+            .unwrap()
+            .with_audit_sink(sink.clone()),
+    );
+    // The administrator's own session, opened before the guessing.
+    let c = e.code(SECRET_A);
+    assert_eq!(
+        get(&app, "/admin/whoami", KIM, "192.0.2.50", &[&c])
+            .await
+            .status,
+        StatusCode::OK
+    );
+    e.clock.advance(Duration::from_secs(30));
+    let wrong = e.wrong_code(SECRET_A);
+    for i in 1..=10 {
+        let peer = format!("198.51.100.{i}");
+        assert_otp(
+            &get(&app, "/admin/status", KIM, &peer, &[&wrong]).await,
+            "otp_invalid",
+        );
+    }
+    // The right code from yet another address is not even checked.
+    let right = e.code(SECRET_A);
+    let r = get(&app, "/admin/whoami", KIM, "198.51.100.11", &[&right]).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+    assert_eq!(
+        r.body,
+        serde_json::json!({"error": "too many failed authentication attempts"})
+    );
+    let last = sink.0.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(last.outcome, AdminAuditOutcome::Denied);
+    assert_eq!(last.admin_id.as_deref(), Some("kim"));
+    assert_eq!(last.status, 429);
+    // None of these addresses is locked out (one failure each), the open
+    // session works without a code, another token with a code works.
+    assert_eq!(
+        get(&app, "/admin/status", ALICE, "198.51.100.1", &[])
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get(&app, "/admin/whoami", KIM, "192.0.2.50", &[])
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get(&app, "/admin/whoami", AUDREY, "198.51.100.12", &[&right])
+            .await
+            .status,
+        StatusCode::OK
+    );
+    // Over: the next code works and the count starts again.
+    e.clock.advance(Duration::from_secs(61));
+    let next = e.code(SECRET_A);
+    let r = get(&app, "/admin/whoami", KIM, "198.51.100.11", &[&next]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    e.clock.advance(Duration::from_secs(30));
+    let wrong = e.wrong_code(SECRET_A);
+    for i in 20..29 {
+        let peer = format!("198.51.100.{i}");
+        assert_otp(
+            &get(&app, "/admin/status", KIM, &peer, &[&wrong]).await,
+            "otp_invalid",
+        );
+    }
+    let next = e.code(SECRET_A);
+    assert_eq!(
+        get(&app, "/admin/whoami", KIM, "198.51.100.30", &[&next])
+            .await
+            .status,
+        StatusCode::OK,
+        "nine wrong codes, then the right one: accepted"
+    );
+    e.handle.shutdown().await;
+}
