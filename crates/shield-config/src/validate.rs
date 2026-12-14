@@ -655,6 +655,39 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
             ));
         }
     }
+    // Zero values that do not mean "off" for these keys and make the
+    // service misbehave (keys whose 0 means "off" are documented as such).
+    let http = &ib.http;
+    for (zero, text) in [
+        (
+            http.header_read_timeout_s == 0,
+            "inbound.http.header_read_timeout_s is 0: every TLS handshake and every request \
+             head not read at once times out immediately (it does not turn the limit off)",
+        ),
+        (
+            http.body_read_timeout_s == 0,
+            "inbound.http.body_read_timeout_s is 0: request bodies still on their way are \
+             refused at once (it does not turn the limit off)",
+        ),
+        (
+            http.max_headers == 0,
+            "inbound.http.max_headers is 0: every HTTP/1 request is refused",
+        ),
+        (
+            http.http2_max_concurrent_streams == 0,
+            "inbound.http.http2_max_concurrent_streams is 0: HTTP/2 clients cannot send any \
+             request",
+        ),
+        (
+            ib.rate_limit.jwt_org_rpm == Some(0),
+            "inbound.rate_limit.jwt_org_rpm is 0: all JWT users together get one request per \
+             minute; remove the key for no shared ceiling",
+        ),
+    ] {
+        if zero {
+            w.push(text.into());
+        }
+    }
     // Protections filled in but switched off by their own `enabled` flag
     // (`inbound.dlp` and `guard` are off by default, so a section without
     // `enabled: true` looks configured and does nothing).

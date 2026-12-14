@@ -564,6 +564,13 @@ impl UpstreamConfig {
         if self.max_stream_s != 0 && self.max_stream_s < self.timeout_s {
             w.push("upstream.max_stream_s is shorter than upstream.timeout_s".into());
         }
+        if self.connect_timeout_s == 0 {
+            w.push(
+                "upstream.connect_timeout_s is 0: every connection to the model server times out \
+                 at once (it does not turn the limit off)"
+                    .into(),
+            );
+        }
         w
     }
 }

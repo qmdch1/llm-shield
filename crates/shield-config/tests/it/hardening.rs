@@ -271,6 +271,12 @@ const NEW_FINDINGS: &[&str] = &[
     "integrity_probe is configured",
     "inbound.detectors.classifier",
     "per_user",
+    "header_read_timeout_s is 0",
+    "body_read_timeout_s is 0",
+    "connect_timeout_s is 0",
+    "max_headers is 0",
+    "http2_max_concurrent_streams is 0",
+    "jwt_org_rpm is 0",
 ];
 
 fn example_env(k: &str) -> Option<String> {
@@ -333,5 +339,60 @@ fn shipped_configurations_raise_none_of_the_new_findings() {
         for f in &found {
             assert!(!NEW_FINDINGS.iter().any(|n| f.contains(n)), "{name}: {f}");
         }
+    }
+}
+
+/// Zero values that load but make the service misbehave: they do not mean
+/// "off" for these keys. A zero header timeout fails every TLS handshake
+/// and every HTTP/1 request whose head is not read at once; a zero body
+/// timeout refuses bodies still on their way; a zero connect timeout fails
+/// every upstream connection; zero headers or streams refuse every
+/// request; a zero JWT organisation rate still lets one request a minute
+/// through for all JWT users together.
+#[test]
+fn zero_values_that_break_the_service_warn() {
+    for (yaml, needle) in [
+        (
+            "inbound: { http: { header_read_timeout_s: 0 } }\n",
+            "inbound.http.header_read_timeout_s is 0",
+        ),
+        (
+            "inbound: { http: { body_read_timeout_s: 0 } }\n",
+            "inbound.http.body_read_timeout_s is 0",
+        ),
+        (
+            "inbound: { http: { max_headers: 0 } }\n",
+            "inbound.http.max_headers is 0",
+        ),
+        (
+            "inbound: { http: { http2_max_concurrent_streams: 0 } }\n",
+            "inbound.http.http2_max_concurrent_streams is 0",
+        ),
+        (
+            "inbound: { rate_limit: { jwt_org_rpm: 0 } }\n",
+            "inbound.rate_limit.jwt_org_rpm is 0",
+        ),
+    ] {
+        let c = load(yaml).unwrap();
+        assert!(warned(&c, needle), "{yaml}: {:?}", c.warnings());
+    }
+    let c = Config::from_yaml_str_with(
+        "upstream: { url: 'http://127.0.0.1:1', connect_timeout_s: 0 }\nauth: { required: false }\n",
+        |_| None,
+    )
+    .unwrap();
+    assert!(
+        warned(&c, "upstream.connect_timeout_s is 0"),
+        "{:?}",
+        c.warnings()
+    );
+    // Keys whose 0 is documented as "off" stay silent.
+    let c = load(
+        "inbound: { http: { max_connections: 0, http2_idle_timeout_s: 0, max_connection_age_s: 0, \
+         min_body_rate_bps: 0, http2_max_streams_per_sec: 0 } }\n",
+    )
+    .unwrap();
+    for n in NEW_FINDINGS {
+        assert!(!warned(&c, n), "{n}: {:?}", c.warnings());
     }
 }
