@@ -182,6 +182,7 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
             ));
         }
     }
+    shared_secrets(cfg, &mut e);
     // A non-loopback `listen.admin` without `admin.allow_non_loopback` (D83)
     // and an invalid `auto_block.kernel_drop.ipset` are not load errors:
     // they disable that one component (see `disabled_components`), so a
@@ -407,6 +408,57 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     }
 
     e
+}
+
+/// Entries that share a secret. The proxy and the admin API compare the
+/// presented secret with every entry and keep the last match, so of two
+/// entries with one secret the earlier is never used: its models,
+/// networks, limits, role or second factor silently do not apply. An admin
+/// token with the secret of an API key opens the admin API to every holder
+/// of that key. Hashes are compared as bytes (hex case does not matter);
+/// malformed hashes are reported elsewhere. Values are never quoted.
+fn shared_secrets(cfg: &Config, e: &mut Vec<String>) {
+    fn digest(hex_hash: &str) -> Option<[u8; 32]> {
+        hex::decode(hex_hash).ok()?.try_into().ok()
+    }
+    let mut keys: Vec<([u8; 32], &str)> = Vec::new();
+    for k in &cfg.auth.keys {
+        let Some(d) = k.sha256.as_deref().and_then(digest) else {
+            continue;
+        };
+        if let Some((_, first)) = keys.iter().find(|(h, _)| *h == d) {
+            e.push(format!(
+                "auth.keys {first:?} and {:?} have the same secret: only one of them is ever \
+                 matched, so the other's settings never apply; give each key its own secret",
+                k.id
+            ));
+        } else {
+            keys.push((d, &k.id));
+        }
+    }
+    let mut tokens: Vec<([u8; 32], &str)> = Vec::new();
+    for t in &cfg.admin.tokens {
+        let Some(d) = digest(&t.sha256) else {
+            continue;
+        };
+        if let Some((_, first)) = tokens.iter().find(|(h, _)| *h == d) {
+            e.push(format!(
+                "admin.tokens {first:?} and {:?} have the same secret: only one of them is ever \
+                 matched, so the other's role, expiry, networks and second factor never apply; \
+                 give each administrator their own token",
+                t.id
+            ));
+        } else {
+            tokens.push((d, &t.id));
+        }
+        if let Some((_, key)) = keys.iter().find(|(h, _)| *h == d) {
+            e.push(format!(
+                "admin.tokens {:?} has the same secret as auth.keys {key:?}: whoever holds the API \
+                 key could use the admin API; give the admin token its own secret",
+                t.id
+            ));
+        }
+    }
 }
 
 /// Optional components the configuration disables: `(component, reason)`.

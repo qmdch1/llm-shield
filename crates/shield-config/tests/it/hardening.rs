@@ -78,3 +78,64 @@ fn interpolation_errors_name_the_key_and_hide_the_value() {
         Err(ConfigError::Env(_))
     ));
 }
+
+fn sha256_hex(s: &str) -> String {
+    use sha2::Digest as _;
+    hex::encode(sha2::Sha256::digest(s.as_bytes()))
+}
+
+fn load_with(yaml: &str) -> Result<Config, ConfigError> {
+    Config::from_yaml_str_with(
+        &format!("upstream: {{ url: 'http://127.0.0.1:1' }}\n{yaml}"),
+        |_| None,
+    )
+}
+
+/// The proxy and the admin API compare a presented secret with every
+/// entry and keep the last match: of two entries with one secret, the
+/// earlier one is never used (its models, networks, limits, role or
+/// second factor silently do not apply). An admin token with the secret
+/// of an API key gives every holder of that key the admin API.
+#[test]
+fn entries_that_share_a_secret_are_refused() {
+    let h = sha256_hex("shared-secret");
+    let upper = h.to_ascii_uppercase();
+    for (yaml, want) in [
+        (
+            "auth: { keys: [ { id: a, key: shared-secret }, { id: b, key: shared-secret, models: [small] } ] }\n".to_string(),
+            "auth.keys",
+        ),
+        (
+            format!("auth: {{ keys: [ {{ id: a, sha256: '{h}' }}, {{ id: b, sha256: '{upper}' }} ] }}\n"),
+            "auth.keys",
+        ),
+        (
+            format!("auth: {{ keys: [ {{ id: a, key: shared-secret }}, {{ id: b, sha256: '{h}', enabled: false }} ] }}\n"),
+            "auth.keys",
+        ),
+        (
+            format!(
+                "auth: {{ keys: [ {{ id: a, key: other }} ] }}\nadmin: {{ tokens: [ \
+                 {{ id: ops, sha256: '{h}', role: auditor, totp_secret_file: /etc/shield/ops.totp }}, \
+                 {{ id: lee, sha256: '{upper}' }} ] }}\n"
+            ),
+            "admin.tokens",
+        ),
+        (
+            format!(
+                "auth: {{ keys: [ {{ id: app, key: shared-secret }} ] }}\nadmin: {{ tokens: [ {{ id: ops, sha256: '{h}' }} ] }}\n"
+            ),
+            "admin.tokens",
+        ),
+    ] {
+        let e = load_with(&yaml).map(|_| ()).expect_err(&yaml).to_string();
+        assert!(e.contains(want) && e.contains("same secret"), "{yaml}: {e}");
+        assert!(!e.contains(&h) && !e.contains(&upper), "{e}");
+    }
+    // Distinct secrets load.
+    load_with(&format!(
+        "auth: {{ keys: [ {{ id: a, key: one }}, {{ id: b, key: two }} ] }}\nadmin: {{ tokens: [ {{ id: ops, sha256: '{}' }}, {{ id: lee, sha256: '{h}' }} ] }}\n",
+        sha256_hex("three")
+    ))
+    .unwrap();
+}
