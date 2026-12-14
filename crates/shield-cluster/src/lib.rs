@@ -50,10 +50,11 @@
 //! than 30 s away from its clock, a nonce seen before (remembered for
 //! 60 s, bounded; when full, requests are refused rather than replays
 //! accepted), a sender that is not in `cluster.peers`, a body over 1 MiB,
-//! and an address that had 30 refused requests in the last minute (429).
-//! Connections are capped (64, 16 per address), handshakes, request heads
-//! and bodies must arrive within 10 s and connections close after 5
-//! minutes. The secret is never logged.
+//! and an address that had 30 refused requests in the last minute (429;
+//! at most 4096 addresses are counted at once). Connections are capped
+//! (64, 16 per address), handshakes, request heads and bodies must arrive
+//! within 10 s and connections close after 5 minutes. The secret is never
+//! logged.
 //!
 //! # Delivery and repair
 //!

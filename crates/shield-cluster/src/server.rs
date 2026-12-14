@@ -35,8 +35,18 @@ const IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Connections are closed gracefully at this age.
 const MAX_CONNECTION_AGE: Duration = Duration::from_secs(300);
 /// Refused requests per address and minute before the address is answered
-/// with 429 without any further work.
+/// with 429 without any further work. (Per address, not per IPv6 /64:
+/// peers that share a subnet must not share a throttle with whatever else
+/// is on it. The throttle only saves work; the shared secret is not
+/// guessable.)
 const MAX_REFUSALS_PER_MINUTE: u32 = 30;
+/// Window of [`MAX_REFUSALS_PER_MINUTE`].
+const REFUSAL_WINDOW: Duration = Duration::from_secs(60);
+/// Addresses whose refusals are counted at once. When the table is full
+/// of addresses refused within the last minute, a new address is not
+/// counted (it is refused normally, just not throttled): the table never
+/// grows beyond this, whatever number of addresses sends requests.
+const MAX_REFUSAL_CLIENTS: usize = 4096;
 /// Nonces remembered (each for twice the clock-skew window).
 const NONCE_CAP: usize = 100_000;
 /// Rejection / cap warnings.
@@ -50,8 +60,63 @@ pub(crate) struct Server {
     nonces: Mutex<NonceCache>,
     pub(crate) rejected: AtomicU64,
     pub(crate) last_rejection: Mutex<Option<String>>,
-    refusals: Mutex<HashMap<IpAddr, (Instant, u32)>>,
+    refusals: Mutex<Refusals>,
     warn: Mutex<(Option<Instant>, u64)>,
+}
+
+/// Refused requests per address within the current minute (bounded, see
+/// [`MAX_REFUSAL_CLIENTS`]).
+struct Refusals {
+    /// Canonical address -> (start of its minute, refusals).
+    by_client: HashMap<IpAddr, (Instant, u32)>,
+    /// No entry's minute ends before this (a lower bound), so a full table
+    /// is only swept when the sweep can free something.
+    next_expiry: Instant,
+}
+
+impl Refusals {
+    fn new() -> Self {
+        Self {
+            by_client: HashMap::new(),
+            next_expiry: Instant::now(),
+        }
+    }
+
+    /// Counts a refusal of `client` at `now` (not counted when the table
+    /// is full of live entries).
+    fn count(&mut self, client: IpAddr, now: Instant) {
+        if !self.by_client.contains_key(&client) {
+            if self.by_client.len() >= MAX_REFUSAL_CLIENTS {
+                if now < self.next_expiry {
+                    return;
+                }
+                self.by_client
+                    .retain(|_, (start, _)| now.duration_since(*start) < REFUSAL_WINDOW);
+                self.next_expiry = self
+                    .by_client
+                    .values()
+                    .map(|(start, _)| *start + REFUSAL_WINDOW)
+                    .min()
+                    .unwrap_or(now);
+                if self.by_client.len() >= MAX_REFUSAL_CLIENTS {
+                    return;
+                }
+            }
+            self.next_expiry = self.next_expiry.min(now + REFUSAL_WINDOW);
+        }
+        let e = self.by_client.entry(client).or_insert((now, 0));
+        if now.duration_since(e.0) >= REFUSAL_WINDOW {
+            *e = (now, 0);
+        }
+        e.1 = e.1.saturating_add(1);
+    }
+
+    /// `client` was refused too often within its current minute.
+    fn throttled(&self, client: IpAddr, now: Instant) -> bool {
+        self.by_client.get(&client).is_some_and(|(start, n)| {
+            now.duration_since(*start) < REFUSAL_WINDOW && *n >= MAX_REFUSALS_PER_MINUTE
+        })
+    }
 }
 
 impl Server {
@@ -69,17 +134,17 @@ impl Server {
             nonces: Mutex::new(NonceCache::default()),
             rejected: AtomicU64::new(0),
             last_rejection: Mutex::new(None),
-            refusals: Mutex::new(HashMap::new()),
+            refusals: Mutex::new(Refusals::new()),
             warn: Mutex::new((None, 0)),
         }
     }
 
     /// Too many refused requests from `ip` this minute.
     fn throttled(&self, ip: IpAddr) -> bool {
-        let r = self.refusals.lock().unwrap_or_else(|e| e.into_inner());
-        r.get(&ip).is_some_and(|(start, n)| {
-            start.elapsed() < Duration::from_secs(60) && *n >= MAX_REFUSALS_PER_MINUTE
-        })
+        self.refusals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .throttled(ip.to_canonical(), Instant::now())
     }
 
     /// Counts and (rate-limited) logs a refused request. Never logs
@@ -90,17 +155,10 @@ impl Server {
             .last_rejection
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(format!("{reason} (from {ip})"));
-        {
-            let mut r = self.refusals.lock().unwrap_or_else(|e| e.into_inner());
-            if r.len() > 10_000 {
-                r.retain(|_, (start, _)| start.elapsed() < Duration::from_secs(60));
-            }
-            let e = r.entry(ip).or_insert((Instant::now(), 0));
-            if e.0.elapsed() >= Duration::from_secs(60) {
-                *e = (Instant::now(), 0);
-            }
-            e.1 = e.1.saturating_add(1);
-        }
+        self.refusals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .count(ip.to_canonical(), Instant::now());
         let mut w = self.warn.lock().unwrap_or_else(|e| e.into_inner());
         if w.0.is_some_and(|at| at.elapsed() < WARN_EVERY) {
             w.1 += 1;
@@ -452,6 +510,75 @@ pub(crate) fn local_addr(l: &TcpListener) -> Option<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::Secret;
+    use std::net::Ipv6Addr;
+
+    fn server() -> Server {
+        let blocks = Arc::new(AutoBlock::with_options(
+            &shield_config::AutoBlockConfig::default(),
+            None,
+            Default::default(),
+        ));
+        let signer = Signer::new(Secret::new(vec![7u8; 32]).unwrap());
+        Server::new("a".into(), signer, blocks, HashMap::new())
+    }
+
+    fn tracked(s: &Server) -> usize {
+        s.refusals.lock().unwrap().by_client.len()
+    }
+
+    /// Refusals before authentication are counted in a bounded table,
+    /// however many addresses send them within a minute.
+    #[test]
+    fn refused_addresses_are_counted_in_a_bounded_table() {
+        let s = server();
+        let first: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        for _ in 0..MAX_REFUSALS_PER_MINUTE {
+            assert!(!s.throttled(first));
+            s.refuse(first, StatusCode::UNAUTHORIZED, "test");
+        }
+        assert!(s.throttled(first));
+        for i in 0..20_000u128 {
+            let ip = IpAddr::V6(Ipv6Addr::from((0x2001_0db8_u128 << 96) | (i << 64) | 7));
+            s.refuse(ip, StatusCode::UNAUTHORIZED, "test");
+        }
+        assert!(tracked(&s) <= 4096, "{} addresses tracked", tracked(&s));
+        assert_eq!(MAX_REFUSAL_CLIENTS, 4096);
+        // Tracked addresses are still counted and throttled.
+        assert!(s.throttled(first));
+        // Per address: a peer that shares the /64 (or a NAT-free subnet) is
+        // not throttled by another address's refusals; IPv4-mapped is IPv4.
+        assert!(!s.throttled("2001:db8:1:2::2".parse().unwrap()));
+        let mut r = Refusals::new();
+        let t0 = Instant::now();
+        let v4: IpAddr = "::ffff:192.0.2.7".parse().unwrap();
+        for _ in 0..MAX_REFUSALS_PER_MINUTE {
+            r.count(v4.to_canonical(), t0);
+        }
+        assert!(r.throttled("192.0.2.7".parse().unwrap(), t0));
+        assert!(!r.throttled("192.0.2.8".parse().unwrap(), t0));
+        // A minute later the count starts again.
+        let later = t0 + REFUSAL_WINDOW;
+        assert!(!r.throttled("192.0.2.7".parse().unwrap(), later));
+    }
+
+    /// A full table makes room once entries are older than a minute, and
+    /// is swept only when that can free something.
+    #[test]
+    fn a_full_refusal_table_is_swept_when_entries_expire() {
+        let mut r = Refusals::new();
+        let t0 = Instant::now();
+        for i in 0..MAX_REFUSAL_CLIENTS as u32 {
+            r.count(IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + i)), t0);
+        }
+        let new = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1));
+        r.count(new, t0 + Duration::from_secs(30));
+        assert!(!r.by_client.contains_key(&new), "full of live entries");
+        assert_eq!(r.next_expiry, t0 + REFUSAL_WINDOW);
+        r.count(new, t0 + REFUSAL_WINDOW);
+        assert_eq!(r.by_client.len(), 1);
+        assert!(r.by_client.contains_key(&new));
+    }
 
     #[test]
     fn nonces_are_single_use_within_the_window() {
