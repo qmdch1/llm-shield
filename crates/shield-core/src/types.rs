@@ -249,6 +249,8 @@ pub struct Finding {
 }
 
 impl Finding {
+    /// A finding; `score` is clamped to `0.0..=1.0`, and a score that is
+    /// not a number becomes 1.0 (a detector failure fails closed).
     pub fn new(
         detector: impl Into<String>,
         rule_id: impl Into<String>,
@@ -261,7 +263,11 @@ impl Finding {
             rule_id: rule_id.into(),
             category,
             method,
-            score: score.clamp(0.0, 1.0),
+            score: if score.is_nan() {
+                1.0
+            } else {
+                score.clamp(0.0, 1.0)
+            },
             stage: Stage::RequestPrompt,
             span: None,
             evidence: String::new(),
