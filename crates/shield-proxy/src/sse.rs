@@ -597,6 +597,11 @@ impl StreamInspector {
     }
 
     fn on_upstream(&mut self, item: Option<Result<Bytes, UpstreamFailure>>) {
+        self.handle_upstream(item);
+        self.tracker.bound();
+    }
+
+    fn handle_upstream(&mut self, item: Option<Result<Bytes, UpstreamFailure>>) {
         match item {
             Some(Ok(bytes)) => match self.parser.push(&bytes) {
                 Ok(events) => {

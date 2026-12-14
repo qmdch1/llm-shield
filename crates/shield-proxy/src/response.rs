@@ -1360,6 +1360,10 @@ pub(crate) fn drop_logprobs(state: &AppState) -> bool {
 
 // ------------------------------------------------------------- tracker
 
+/// Findings listed in one response event (the first of every rule are
+/// always kept, see [`ResponseTracker::bound`]).
+pub(crate) const MAX_EVENT_FINDINGS: usize = 32;
+
 #[derive(Debug, Default)]
 pub(crate) struct ResponseTracker {
     pub findings: Vec<Finding>,
@@ -1367,11 +1371,71 @@ pub(crate) struct ResponseTracker {
     published: bool,
     /// Minimum severity of the response event (e.g. a decoy tool call).
     severity_floor: Severity,
+    /// Findings left out of the list by [`Self::bound`].
+    cut: usize,
 }
 
 impl ResponseTracker {
     pub fn raise_severity(&mut self, s: Severity) {
         self.severity_floor = self.severity_floor.max(s);
+    }
+
+    /// Keeps the findings list bounded while a long response is inspected
+    /// (a stream of many masked values would otherwise grow it, and the
+    /// event, with the answer): over twice [`MAX_EVENT_FINDINGS`] it is
+    /// cut back to the first finding of every rule (so the event's kinds,
+    /// categories and severity stay those of the whole response), its
+    /// highest score, and the earliest others up to the limit.
+    pub fn bound(&mut self) {
+        if self.findings.len() > 2 * MAX_EVENT_FINDINGS {
+            self.compact(MAX_EVENT_FINDINGS);
+        }
+    }
+
+    fn compact(&mut self, limit: usize) {
+        let n = self.findings.len();
+        if n <= limit {
+            return;
+        }
+        let mut keep = vec![false; n];
+        let mut kept = 0;
+        let mut rules: Vec<(&str, &str, &Category, shield_core::Method)> = Vec::new();
+        for (i, f) in self.findings.iter().enumerate() {
+            let key = (
+                f.detector.as_str(),
+                f.rule_id.as_str(),
+                &f.category,
+                f.method,
+            );
+            if !rules.contains(&key) {
+                rules.push(key);
+                keep[i] = true;
+                kept += 1;
+            }
+        }
+        if let Some((i, _)) = self
+            .findings
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.score.total_cmp(&b.1.score).then(b.0.cmp(&a.0)))
+        {
+            if !keep[i] {
+                keep[i] = true;
+                kept += 1;
+            }
+        }
+        for k in keep.iter_mut() {
+            if kept >= limit {
+                break;
+            }
+            if !*k {
+                *k = true;
+                kept += 1;
+            }
+        }
+        let mut flags = keep.into_iter();
+        self.findings.retain(|_| flags.next().unwrap_or(false));
+        self.cut += n - self.findings.len();
     }
 
     /// Builds the response event once (if anything was found). `redacted`
@@ -1399,19 +1463,26 @@ impl ResponseTracker {
         } else {
             (EventKind::ResponseAlert, Action::AllowWithAlert)
         };
+        // Severity from every finding still held, before the final cut.
+        let severity = severity_for(&self.findings, &action).max(self.severity_floor);
+        self.compact(MAX_EVENT_FINDINGS);
         let findings: Vec<Finding> = std::mem::take(&mut self.findings)
             .into_iter()
             .map(|f| f.with_stage(ctx.stage))
             .collect();
-        let severity = severity_for(&findings, &action).max(self.severity_floor);
-        Some(
-            SecurityEvent::new(kind, ctx.source.clone(), ctx.stage, action)
-                .with_severity(severity)
-                .with_request(ctx.request_id, ctx.path.clone())
-                .with_model(ctx.model.clone())
-                .with_findings(findings)
-                .with_shadow(ctx.shadow),
-        )
+        let mut ev = SecurityEvent::new(kind, ctx.source.clone(), ctx.stage, action)
+            .with_severity(severity)
+            .with_request(ctx.request_id, ctx.path.clone())
+            .with_model(ctx.model.clone())
+            .with_findings(findings)
+            .with_shadow(ctx.shadow);
+        if self.cut > 0 {
+            ev.reason_text = Some(format!(
+                "{} more findings of the same rules not listed",
+                self.cut
+            ));
+        }
+        Some(ev)
     }
 }
 
@@ -1760,6 +1831,64 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.rule_id == "response_cross_field_leak"));
+    }
+
+    /// A bounded findings list keeps what the event's kind and severity
+    /// depend on: every rule (a late canary among thousands of masked
+    /// values) and the highest score.
+    #[test]
+    fn tracker_bound_keeps_every_rule_and_the_top_score() {
+        let mut t = ResponseTracker::default();
+        for i in 0..5000 {
+            t.findings.push(
+                Finding::new(
+                    "dlp",
+                    "pii.email",
+                    Category::Pii("email".into()),
+                    shield_core::Method::Deterministic,
+                    0.5,
+                )
+                .with_evidence(format!("{i}")),
+            );
+            if i == 4321 {
+                t.findings
+                    .push(Finding::deterministic("dlp", "canary", Category::Canary));
+            }
+            t.bound();
+            assert!(t.findings.len() <= 2 * MAX_EVENT_FINDINGS + 1);
+        }
+        t.blocked = true;
+        let ev = t.take_event(&ctx(), false).unwrap();
+        assert!(ev.findings.len() <= MAX_EVENT_FINDINGS);
+        assert!(ev.findings.iter().any(|f| f.category == Category::Canary));
+        assert_eq!(ev.score, Some(1.0));
+        assert_eq!(ev.severity, Severity::Critical);
+        // The earliest ones stay, in order.
+        assert_eq!(ev.findings[0].evidence, "0");
+        assert!(ev.reason_text.unwrap().contains("not listed"));
+        // A late higher score is kept (the event's score).
+        let mut t = ResponseTracker::default();
+        for i in 0..5000 {
+            let score = if i == 4000 { 0.95 } else { 0.5 };
+            t.findings.push(Finding::new(
+                "m",
+                "flagged",
+                Category::Other("x".into()),
+                shield_core::Method::Probabilistic,
+                score,
+            ));
+            t.bound();
+        }
+        let ev = t.take_event(&ctx(), false).unwrap();
+        assert_eq!(ev.score, Some(0.95));
+        // Short lists are untouched.
+        let mut t = ResponseTracker::default();
+        t.findings
+            .push(Finding::deterministic("dlp", "canary", Category::Canary));
+        t.bound();
+        let ev = t.take_event(&ctx(), false).unwrap();
+        assert_eq!(ev.findings.len(), 1);
+        assert_eq!(ev.reason_text, None);
     }
 
     fn json_map(v: Value) -> Map<String, Value> {

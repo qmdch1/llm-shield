@@ -514,3 +514,51 @@ async fn json_tool_call_count_is_bounded() {
         64
     );
 }
+
+// ---------------------------------------------------------------- events
+
+/// The response event of a long stream with many findings keeps a bounded
+/// list (the first finding of every rule and the earliest others), so
+/// neither the stream's memory nor the stored event grows with the
+/// answer's length; the event says how many were left out.
+#[tokio::test]
+async fn response_event_findings_are_bounded() {
+    let reg = Registry::new().with_response_inspector(Arc::new(NeedleFactory {
+        needle: CANARY,
+        redact: Some("sk-live-123"),
+    }));
+    let c = chat_shield(|y| y, reg).await;
+    let mut chunks: Vec<Value> = (0..4000)
+        .map(|i| {
+            choice_chunk(
+                0,
+                json!({"content": format!("{i} sk-live-123 ")}),
+                Value::Null,
+            )
+        })
+        .collect();
+    chunks.push(choice_chunk(0, json!({}), json!("stop")));
+    c.sse(&chunks);
+    let (status, text) = c.post("/v1/chat/completions", stream_request()).await;
+    assert_eq!(status, 200);
+    assert!(!text.contains("sk-live-123"));
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let evs: Vec<_> = c
+        .sink
+        .events()
+        .into_iter()
+        .filter(|e| e.kind == EventKind::ResponseRedacted)
+        .collect();
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    let n = evs[0].findings.len();
+    assert!((1..=64).contains(&n), "{n} findings in one event");
+    assert!(evs[0].findings.iter().all(|f| f.rule_id == "redact_word"));
+    assert!(
+        evs[0]
+            .reason_text
+            .as_deref()
+            .is_some_and(|r| r.contains("not listed")),
+        "{:?}",
+        evs[0].reason_text
+    );
+}
