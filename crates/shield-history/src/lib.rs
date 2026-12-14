@@ -43,6 +43,9 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+#[doc(hidden)]
+#[cfg(debug_assertions)]
+pub use chain::WalkPause;
 pub use chain::{ChainHead, Checkpoint, TableReport, Truncation};
 pub use clock::{Clock, ManualClock, SharedClock, SystemClock, TokioClock};
 pub use crypto::{ChainKey, Cipher};
@@ -465,6 +468,19 @@ impl HistorySink {
     /// Triggers a retention run now.
     pub fn run_retention(&self) -> Result<(), HistoryError> {
         self.enqueue(WriteCmd::Retention)
+    }
+
+    /// Debug builds only: runs one early-retention trim (`history.max_db_mb`)
+    /// of `fraction` now and returns the number of rows it removed.
+    #[doc(hidden)]
+    #[cfg(debug_assertions)]
+    pub async fn trim_for_tests(&self, fraction: f64) -> Result<u64, HistoryError> {
+        let (reply, rx) = oneshot::channel();
+        self.enqueue(WriteCmd::Trim { fraction, reply })?;
+        rx.await
+            .map_err(|_| HistoryError::Closed)?
+            .map(|o| o.removed())
+            .ok_or_else(|| HistoryError::Internal("early retention failed".into()))
     }
 
     /// Waits until the start-up verification finished and everything queued

@@ -96,6 +96,9 @@ pub(crate) struct StoreInner {
     disabled: RwLock<HashMap<String, String>>,
     /// Signalled when new deliveries are committed.
     pub wake: Notify,
+    /// Debug builds only: pause point of a verification walk (tests).
+    #[cfg(debug_assertions)]
+    pub walk_hook: Mutex<Option<Arc<crate::chain::WalkHook>>>,
 }
 
 // ---------------------------------------------------------------- row helpers
@@ -357,6 +360,8 @@ impl HistoryStore {
                 targets: RwLock::new(Vec::new()),
                 disabled: RwLock::new(HashMap::new()),
                 wake: Notify::new(),
+                #[cfg(debug_assertions)]
+                walk_hook: Mutex::new(None),
             }),
         };
         store.reseal_legacy_secrets().await?;
