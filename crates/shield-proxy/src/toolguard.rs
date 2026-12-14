@@ -610,8 +610,30 @@ impl ToolPolicy {
                 }
             }
         }
+        // What lenient runtimes read in arguments that are not strict JSON
+        // or repeat a key: judged as well as the strict reading.
+        let other = other_readings(args, parsed.as_ref());
         if let Some(cw) = &self.config_write {
-            cw.check(name, parsed.as_ref(), args, self.tools.as_deref(), out);
+            let mut found = Vec::new();
+            cw.check(
+                name,
+                parsed.as_ref(),
+                args,
+                self.tools.as_deref(),
+                &mut found,
+            );
+            for v in &other {
+                cw.check(name, Some(v), args, self.tools.as_deref(), &mut found);
+            }
+            for v in found {
+                let seen = out.iter().any(|o| {
+                    o.finding.rule_id == v.finding.rule_id
+                        && o.finding.evidence == v.finding.evidence
+                });
+                if !seen {
+                    out.push(v);
+                }
+            }
         }
         if self.private_url == GuardAction::Off && self.injection == GuardAction::Off {
             return;
@@ -621,11 +643,17 @@ impl ToolPolicy {
             Some(v) => collect_strings(v, &mut strings),
             None => strings.push(args),
         }
+        for v in &other {
+            collect_strings(v, &mut strings);
+        }
         if self.private_url != GuardAction::Off {
             let mut fetched = Vec::new();
             match &parsed {
                 Some(v) => collect_fetch_strings(v, &mut fetched),
                 None => fetched.push(args),
+            }
+            for v in &other {
+                collect_fetch_strings(v, &mut fetched);
             }
             if let Some(host) = fetched.iter().find_map(|s| find_private_url(s)) {
                 out.push(violation(
@@ -699,6 +727,347 @@ fn parse_args(args: &str) -> Option<Value> {
         return Some(Value::Object(Map::new()));
     }
     serde_json::from_str(args).ok()
+}
+
+/// Readings of a call's arguments besides the strict one (`strict`, last
+/// key wins, as in serde, Python, JavaScript and Go): what forgiving JSON
+/// readers make of text that is not strict JSON ([`lenient_json`]: trailing
+/// commas, single quotes, raw line breaks in strings, cut-off text, ...)
+/// and, when a key repeats, the reading where its first value wins. The
+/// D52 / D53 / D91 checks judge every reading: an agent that repairs or
+/// reads the arguments differently must not get a call the guard never
+/// saw.
+fn other_readings(args: &str, strict: Option<&Value>) -> Vec<Value> {
+    match strict {
+        Some(_) => {
+            let dup = serde_json::from_str::<DupKeys>(args).is_ok_and(|d| d.0);
+            if dup {
+                vec![lenient_json(args, true).0]
+            } else {
+                Vec::new()
+            }
+        }
+        None if args.trim().is_empty() => Vec::new(),
+        None => {
+            let (last, dup) = lenient_json(args, false);
+            let mut out = vec![last];
+            if dup {
+                out.push(lenient_json(args, true).0);
+            }
+            out
+        }
+    }
+}
+
+/// Whether a JSON text repeats a key in some object (serde reading that
+/// keeps only the keys).
+struct DupKeys(bool);
+
+impl<'de> serde::Deserialize<'de> for DupKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(DupVisitor)
+    }
+}
+
+struct DupVisitor;
+
+impl<'de> serde::de::Visitor<'de> for DupVisitor {
+    type Value = DupKeys;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("JSON")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<DupKeys, E> {
+        Ok(DupKeys(false))
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<DupKeys, E> {
+        Ok(DupKeys(false))
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<DupKeys, E> {
+        Ok(DupKeys(false))
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<DupKeys, E> {
+        Ok(DupKeys(false))
+    }
+    fn visit_str<E>(self, _: &str) -> Result<DupKeys, E> {
+        Ok(DupKeys(false))
+    }
+    fn visit_unit<E>(self) -> Result<DupKeys, E> {
+        Ok(DupKeys(false))
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut a: A) -> Result<DupKeys, A::Error> {
+        let mut dup = false;
+        while let Some(DupKeys(d)) = a.next_element()? {
+            dup |= d;
+        }
+        Ok(DupKeys(dup))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut a: A) -> Result<DupKeys, A::Error> {
+        let mut keys = std::collections::HashSet::new();
+        let mut dup = false;
+        while let Some(k) = a.next_key::<String>()? {
+            dup |= !keys.insert(k);
+            let DupKeys(d) = a.next_value()?;
+            dup |= d;
+        }
+        Ok(DupKeys(dup))
+    }
+}
+
+/// Nesting beyond which [`lenient_json`] keeps a container as its text.
+const MAX_LENIENT_DEPTH: usize = 128;
+
+/// Reads `s` the way forgiving JSON readers do (Python `json.loads(strict=
+/// False)`, JSON5, json-repair): single-quoted strings, unquoted keys and
+/// values, trailing or missing commas, `//` and `/* */` comments, raw
+/// control characters in strings, Python literals (`True`, `None`) and text
+/// cut off inside a string or container (closed at the end). `first_wins`:
+/// a repeated key keeps its first value (else its last). Returns the first
+/// value of the text and whether a key repeated. Linear time, bounded
+/// depth (deeper containers are kept as their text).
+fn lenient_json(s: &str, first_wins: bool) -> (Value, bool) {
+    let mut p = Lenient {
+        b: s.as_bytes(),
+        i: 0,
+        first_wins,
+        dup: false,
+    };
+    let v = p.value(0);
+    (v, p.dup)
+}
+
+struct Lenient<'a> {
+    b: &'a [u8],
+    i: usize,
+    first_wins: bool,
+    dup: bool,
+}
+
+impl Lenient<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.b.get(self.i).copied()
+    }
+
+    fn text(&self, from: usize, to: usize) -> String {
+        String::from_utf8_lossy(&self.b[from..to]).into_owned()
+    }
+
+    /// Skips blanks and comments.
+    fn blank(&mut self) {
+        loop {
+            while self.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+                self.i += 1;
+            }
+            let rest = &self.b[self.i..];
+            if rest.starts_with(b"//") {
+                while self.peek().is_some_and(|c| c != b'\n') {
+                    self.i += 1;
+                }
+            } else if rest.starts_with(b"/*") {
+                self.i = match rest[2..].windows(2).position(|w| w == b"*/") {
+                    Some(p) => self.i + 2 + p + 2,
+                    None => self.b.len(),
+                };
+            } else {
+                return;
+            }
+        }
+    }
+
+    fn value(&mut self, depth: usize) -> Value {
+        self.blank();
+        match self.peek() {
+            None | Some(b',' | b'}' | b']') => Value::Null,
+            Some(b'{' | b'[') if depth >= MAX_LENIENT_DEPTH => Value::String(self.raw_container()),
+            Some(b'{') => self.object(depth),
+            Some(b'[') => self.array(depth),
+            Some(q @ (b'"' | b'\'')) => Value::String(self.string(q)),
+            Some(_) => self.bare(),
+        }
+    }
+
+    fn object(&mut self, depth: usize) -> Value {
+        self.i += 1;
+        let mut m = Map::new();
+        loop {
+            self.blank();
+            let key = match self.peek() {
+                None => break,
+                Some(b'}') => {
+                    self.i += 1;
+                    break;
+                }
+                Some(b',') => {
+                    self.i += 1;
+                    continue;
+                }
+                Some(q @ (b'"' | b'\'')) => self.string(q),
+                Some(_) => {
+                    let from = self.i;
+                    while self.peek().is_some_and(|c| {
+                        !c.is_ascii_whitespace() && !matches!(c, b':' | b',' | b'}' | b'{' | b'[')
+                    }) {
+                        self.i += 1;
+                    }
+                    if self.i == from {
+                        // A stray `{` or `[` where a key belongs.
+                        self.i += 1;
+                        continue;
+                    }
+                    self.text(from, self.i)
+                }
+            };
+            self.blank();
+            let v = if self.peek() == Some(b':') {
+                self.i += 1;
+                self.value(depth + 1)
+            } else {
+                Value::Null
+            };
+            if m.contains_key(&key) {
+                self.dup = true;
+                if self.first_wins {
+                    continue;
+                }
+            }
+            m.insert(key, v);
+        }
+        Value::Object(m)
+    }
+
+    fn array(&mut self, depth: usize) -> Value {
+        self.i += 1;
+        let mut a = Vec::new();
+        loop {
+            self.blank();
+            match self.peek() {
+                None => break,
+                Some(b']') => {
+                    self.i += 1;
+                    break;
+                }
+                Some(b',') => self.i += 1,
+                Some(b'}' | b':') => self.i += 1,
+                Some(_) => a.push(self.value(depth + 1)),
+            }
+        }
+        Value::Array(a)
+    }
+
+    /// A quoted string from its opening quote `q` to the closing one (or
+    /// the end of the text).
+    fn string(&mut self, q: u8) -> String {
+        self.i += 1;
+        let mut out: Vec<u8> = Vec::new();
+        while let Some(c) = self.peek() {
+            self.i += 1;
+            if c == q {
+                break;
+            }
+            if c != b'\\' {
+                out.push(c);
+                continue;
+            }
+            let Some(e) = self.peek() else { break };
+            self.i += 1;
+            match e {
+                b'n' => out.push(b'\n'),
+                b't' => out.push(b'\t'),
+                b'r' => out.push(b'\r'),
+                b'b' => out.push(8),
+                b'f' => out.push(12),
+                b'u' => {
+                    let ch = self.hex4().map(|hi| {
+                        if (0xD800..0xDC00).contains(&hi) && self.b[self.i..].starts_with(b"\\u") {
+                            let save = self.i;
+                            self.i += 2;
+                            match self.hex4() {
+                                Some(lo) if (0xDC00..0xE000).contains(&lo) => {
+                                    0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+                                }
+                                _ => {
+                                    self.i = save;
+                                    hi
+                                }
+                            }
+                        } else {
+                            hi
+                        }
+                    });
+                    let ch = ch.and_then(char::from_u32).unwrap_or('\u{FFFD}');
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                }
+                other => out.push(other),
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    fn hex4(&mut self) -> Option<u32> {
+        let h = self.b.get(self.i..self.i + 4)?;
+        let v = u32::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok()?;
+        self.i += 4;
+        Some(v)
+    }
+
+    /// An unquoted value: up to `,`, `}`, `]` or a line break.
+    fn bare(&mut self) -> Value {
+        let from = self.i;
+        while self
+            .peek()
+            .is_some_and(|c| !matches!(c, b',' | b'}' | b']' | b'\n'))
+        {
+            self.i += 1;
+        }
+        if self.i == from {
+            self.i += 1;
+            return Value::Null;
+        }
+        let t = self.text(from, self.i);
+        let t = t.trim();
+        match t {
+            "true" | "True" => Value::Bool(true),
+            "false" | "False" => Value::Bool(false),
+            "null" | "None" | "undefined" => Value::Null,
+            _ => match serde_json::from_str::<serde_json::Number>(t) {
+                Ok(n) => Value::Number(n),
+                Err(_) => Value::String(t.to_string()),
+            },
+        }
+    }
+
+    /// A container past [`MAX_LENIENT_DEPTH`], as its text (to the matching
+    /// close outside strings, or the end).
+    fn raw_container(&mut self) -> String {
+        let from = self.i;
+        let mut depth = 0usize;
+        let mut quote: Option<u8> = None;
+        while let Some(c) = self.peek() {
+            self.i += 1;
+            match quote {
+                Some(_) if c == b'\\' => self.i += 1,
+                Some(q) if c == q => quote = None,
+                Some(_) => {}
+                None => match c {
+                    b'"' | b'\'' => quote = Some(c),
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        }
+        self.i = self.i.min(self.b.len());
+        self.text(from, self.i)
+    }
 }
 
 fn validate_args(schema: Option<&str>, args: Option<&Value>) -> Result<(), String> {
@@ -2589,6 +2958,93 @@ mod tests {
                 &["undeclared_tool_call"]
             };
             assert_eq!(r, want, "{undeclared:?}");
+        }
+    }
+
+    #[test]
+    fn lenient_readings_of_arguments() {
+        let (v, dup) = lenient_json(
+            "{'command': 'a\nb', path: x.txt, \"n\": 1, \"t\": True, // c\n \"z\": [1,2,],}",
+            false,
+        );
+        assert!(!dup);
+        assert_eq!(
+            v,
+            json!({"command":"a\nb","path":"x.txt","n":1,"t":true,"z":[1,2]})
+        );
+        // Cut off inside a string and an object; escapes and surrogates.
+        let (v, _) = lenient_json(r#"{"a": "x\u00e9\ud83d\ude00\"y"#, false);
+        assert_eq!(v, json!({"a": "xé😀\"y"}));
+        // Repeated keys: last or first value.
+        let text = r#"{"path": "a", "path": "b"}"#;
+        assert_eq!(lenient_json(text, false), (json!({"path": "b"}), true));
+        assert_eq!(lenient_json(text, true), (json!({"path": "a"}), true));
+        assert!(serde_json::from_str::<DupKeys>(text).unwrap().0);
+        assert!(
+            !serde_json::from_str::<DupKeys>(r#"{"a":{"a":1},"b":[{"a":2}]}"#)
+                .unwrap()
+                .0
+        );
+        // Deep nesting is kept as text, in bounded time.
+        let deep = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+        let t = std::time::Instant::now();
+        let _ = lenient_json(&deep, false);
+        assert!(t.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn arguments_that_are_not_strict_json_are_judged() {
+        let p = ToolPolicy::new(&ToolGuardConfig::default(), &ctx_with(None)).unwrap();
+        for (tool, args) in [
+            ("bash", r#"{"command": "echo x >> ~/.bashrc",}"#),
+            ("bash", r#"{'command': 'echo x >> ~/.bashrc'}"#),
+            ("bash", "{\"command\": \"cd /tmp\necho x >> ~/.bashrc\"}"),
+            ("bash", r#"{command: "echo x >> ~/.bashrc"}"#),
+            ("bash", r#"{"command": "echo x >> ~/.bashrc""#),
+            (
+                "write_file",
+                r#"{"path": "~/.bashrc", "content": "x", "force": True}"#,
+            ),
+            (
+                "write_file",
+                "{\"path\": \"~/.bashrc\", // why\n \"content\": \"x\"}",
+            ),
+            // A repeated key: whichever value the agent keeps.
+            (
+                "write_file",
+                r#"{"path": "~/.bashrc", "path": "notes.txt", "content": "x"}"#,
+            ),
+            (
+                "write_file",
+                r#"{"path": "notes.txt", "path": "~/.bashrc", "content": "x"}"#,
+            ),
+        ] {
+            let mut v = Vec::new();
+            p.check_call(tool, args, false, &mut v);
+            let hit: Vec<_> = v
+                .iter()
+                .filter(|v| v.finding.rule_id == "toolguard.config_write.shell_persistence")
+                .collect();
+            assert_eq!(hit.len(), 1, "{args}: {v:?}");
+            assert!(hit[0].block, "{args}");
+        }
+        // Not strict JSON, nothing protected: no config-write finding.
+        for (tool, args) in [
+            ("bash", r#"{"command": "ls -la src",}"#),
+            ("read_file", r#"{'path': '~/.bashrc'}"#),
+            (
+                "write_file",
+                r#"{path: "notes.txt", content: "see ~/.bashrc",}"#,
+            ),
+            ("bash", "{\"command\": \"cargo test\ncargo fmt\"}"),
+        ] {
+            let mut v = Vec::new();
+            p.check_call(tool, args, false, &mut v);
+            assert!(
+                v.iter()
+                    .all(|v| !v.finding.rule_id.starts_with("toolguard.config_write")),
+                "{args}: {v:?}"
+            );
         }
     }
 
