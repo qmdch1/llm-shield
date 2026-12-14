@@ -887,3 +887,57 @@ async fn tokens_built_in_code_carry_role_expiry_and_networks() {
     assert_eq!(r.body["required_role"], "operator");
     e.handle.shutdown().await;
 }
+
+/// A request path may hold non-ASCII text (the URI parser lets UTF-8
+/// through), which a client controls: bidi overrides, zero-width or
+/// look-alike characters could make an audit row read as another endpoint
+/// wherever it is shown. Rows and audit-sink records keep such bytes
+/// percent-encoded (lossless; ASCII paths are unchanged).
+#[tokio::test]
+async fn audit_rows_keep_non_ascii_path_bytes_encoded() {
+    let e = history().await;
+    let sink = Arc::new(Collect::default());
+    let app = router(
+        AdminState::new(e.sink.clone())
+            .with_access_config(&three_roles())
+            .unwrap()
+            .with_audit_sink(sink.clone()),
+    );
+    let r = get(&app, "/admin/events/\u{202e}gnp.exe", AUDITOR, "127.0.0.1").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+    let r = send(
+        &app,
+        Method::POST,
+        "/admin/blocks/user:\u{a0}x/release",
+        Some(AUDITOR),
+        Some("127.0.0.1"),
+        &[],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let rows = e.sink.store().admin_access_log(100).await.unwrap();
+    let endpoints: Vec<&str> = rows.iter().map(|r| r.endpoint.as_str()).collect();
+    assert!(
+        endpoints.contains(&"GET /admin/events/%E2%80%AEgnp.exe"),
+        "{endpoints:?}"
+    );
+    assert!(
+        endpoints.contains(&"POST /admin/blocks/user:%C2%A0x/release"),
+        "{endpoints:?}"
+    );
+    assert!(endpoints.iter().all(|e| e.is_ascii()), "{endpoints:?}");
+    let records = sink.take();
+    assert_eq!(records.len(), 2);
+    assert!(
+        records.iter().all(|r| r.endpoint.is_ascii()),
+        "{:?}",
+        records.iter().map(|r| &r.endpoint).collect::<Vec<_>>()
+    );
+    assert_eq!(records[0].endpoint, "/admin/events/%E2%80%AEgnp.exe");
+    // ASCII paths are kept as they are (also their own percent escapes).
+    let r = get(&app, "/admin/events/a%20b", AUDITOR, "127.0.0.1").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let rows = e.sink.store().admin_access_log(100).await.unwrap();
+    assert!(rows.iter().any(|r| r.endpoint == "GET /admin/events/a%20b"));
+    e.handle.shutdown().await;
+}

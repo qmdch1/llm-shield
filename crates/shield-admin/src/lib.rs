@@ -183,7 +183,11 @@
 //! with the admin id), `unauthenticated` (401 / 429 of step 3) and
 //! `rejected` (step 2); the last two are rate limited like their
 //! `admin_access_log` rows. A record never holds a token, an
-//! `Authorization` value or a one-time code.
+//! `Authorization` value or a one-time code. Rows and records keep the
+//! request's path and query with every byte outside printable ASCII
+//! percent-encoded (a path may carry UTF-8 the client chose, such as bidi
+//! overrides); rows of requests refused before authentication keep at
+//! most 120 printable characters of the path.
 //!
 //! Browser protection (D106), checked before the token and for every
 //! request: the API is not for browsers, so a request with a browser
@@ -1917,9 +1921,30 @@ fn peer_of(req: &Request) -> Option<IpAddr> {
 struct RequestFacts {
     peer: Option<IpAddr>,
     method: String,
+    /// The path, ASCII only (see [`audit_text`]).
     path: String,
-    /// Without the leading `?`; empty when there is none.
+    /// Without the leading `?`; empty when there is none. ASCII only.
     query: String,
+}
+
+/// `s` with every byte outside printable ASCII percent-encoded (`%E2%80%AE`).
+/// The URI parser lets UTF-8 through in a path, which the client chooses:
+/// bidi overrides, zero-width or look-alike characters must not make an
+/// audit row read as another endpoint wherever it is shown. Lossless, and
+/// ASCII text (also its own `%` escapes) is kept as it is.
+fn audit_text(s: &str) -> String {
+    if s.bytes().all(|b| b.is_ascii_graphic()) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 16);
+    for b in s.bytes() {
+        if b.is_ascii_graphic() {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 impl RequestFacts {
@@ -1927,8 +1952,8 @@ impl RequestFacts {
         Self {
             peer: peer_of(req),
             method: req.method().as_str().to_string(),
-            path: req.uri().path().to_string(),
-            query: req.uri().query().unwrap_or_default().to_string(),
+            path: audit_text(req.uri().path()),
+            query: audit_text(req.uri().query().unwrap_or_default()),
         }
     }
 
@@ -2225,7 +2250,7 @@ async fn auth_and_audit(State(st): State<AdminState>, mut req: Request, next: Ne
     };
     let admin_id = token.id.clone();
     let endpoint = facts.endpoint();
-    let query = req.uri().query().map(str::to_string);
+    let query = (!facts.query.is_empty()).then(|| facts.query.clone());
     let store = st.history.store();
 
     // Authenticated from here on: refusals are audited with the admin id.
