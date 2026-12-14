@@ -121,6 +121,21 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
         }
     }
 
+    // HMAC with an empty key: everybody can sign `X-Shield-User` for any
+    // user (typically `${VAR}` of a variable that exists but is empty).
+    if cfg
+        .auth
+        .signed_user_secret
+        .as_deref()
+        .is_some_and(|s| s.trim().is_empty())
+    {
+        e.push(
+            "auth.signed_user_secret is empty: anyone could sign the user header for any user; \
+             set a long random secret, or remove the key to ignore the header"
+                .into(),
+        );
+    }
+
     if let Some(jwt) = &cfg.auth.jwt {
         if jwt.issuer.is_empty() {
             e.push("auth.jwt.issuer must not be empty".into());
@@ -641,6 +656,37 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
         }
     }
 
+    // Secrets that are empty (an empty `${VAR}`): an API key or admin
+    // token that is the hash of "" never matches (an empty bearer token is
+    // refused); a webhook signed with an empty key proves nothing.
+    const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    for k in &cfg.auth.keys {
+        if k.sha256
+            .as_deref()
+            .is_some_and(|h| h.eq_ignore_ascii_case(EMPTY_SHA256))
+        {
+            w.push(format!(
+                "auth key {:?} has an empty secret (an empty ${{VAR}}?): it can never be used",
+                k.id
+            ));
+        }
+    }
+    for t in &cfg.admin.tokens {
+        if t.sha256.eq_ignore_ascii_case(EMPTY_SHA256) {
+            w.push(format!(
+                "admin token {:?} has an empty secret (an empty ${{VAR}}?): it can never be used",
+                t.id
+            ));
+        }
+    }
+    for (i, t) in cfg.notify.targets.iter().enumerate() {
+        if t.secret.as_deref().is_some_and(str::is_empty) {
+            w.push(format!(
+                "notify.targets[{i}].secret is an empty secret: its webhook signatures prove \
+                 nothing; set the secret or remove the key"
+            ));
+        }
+    }
     if !ib.media.allowed_url_hosts.is_empty() {
         w.push(
             "inbound.media.allowed_url_hosts is ignored: remote image URLs are always refused, \

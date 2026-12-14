@@ -279,6 +279,7 @@ const NEW_FINDINGS: &[&str] = &[
     "jwt_org_rpm is 0",
     "same address and port",
     "is reserved",
+    "empty secret",
 ];
 
 fn example_env(k: &str) -> Option<String> {
@@ -559,5 +560,50 @@ fn secret_values_of_the_wrong_type_are_not_repeated() {
     assert_eq!(
         c.auth.keys[0].sha256.as_deref(),
         Some(sha256_hex("0123").as_str())
+    );
+}
+
+/// An empty secret, typically an environment variable that exists but is
+/// empty: the user-signature key `""` is known to everybody, so anyone
+/// could sign `X-Shield-User` for any user (escape a block, get someone
+/// else blocked, use another user's quota). An empty API key or webhook
+/// secret never authenticates anything / proves nothing.
+#[test]
+fn empty_secrets_are_refused_or_reported() {
+    let env = |k: &str| (k == "EMPTY").then(String::new);
+    let load_env = |yaml: &str| {
+        Config::from_yaml_str_with(
+            &format!("upstream: {{ url: 'http://127.0.0.1:1' }}\n{yaml}"),
+            env,
+        )
+    };
+    for secret in ["'${EMPTY}'", "''", "'  '"] {
+        let e = load_env(&format!(
+            "auth: {{ keys: [ {{ id: a, key: k }} ], signed_user_secret: {secret} }}\n"
+        ))
+        .map(|_| ())
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("auth.signed_user_secret"), "{secret}: {e}");
+    }
+    let c =
+        load_env("auth: { keys: [ { id: a, key: '${EMPTY}' }, { id: b, key: k } ] }\n").unwrap();
+    assert!(
+        c.warnings()
+            .iter()
+            .any(|w| w.contains("auth key \"a\"") && w.contains("empty secret")),
+        "{:?}",
+        c.warnings()
+    );
+    let c = load_env(
+        "auth: { keys: [ { id: a, key: k } ] }\nnotify: { targets: [ { url: 'https://x.example', secret: '${EMPTY}' } ] }\n",
+    )
+    .unwrap();
+    assert!(
+        c.warnings()
+            .iter()
+            .any(|w| w.contains("notify.targets[0].secret") && w.contains("empty secret")),
+        "{:?}",
+        c.warnings()
     );
 }
