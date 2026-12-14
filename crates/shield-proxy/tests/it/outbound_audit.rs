@@ -685,3 +685,55 @@ async fn responses_stream_retained_output_is_bounded() {
     assert_eq!(status, 200);
     assert_eq!(last(&ev)["type"], "response.completed");
 }
+
+/// The native Ollama stream keeps its tool calls until the final line:
+/// bounded the same way.
+#[tokio::test]
+async fn ollama_stream_retained_calls_are_bounded() {
+    let c = chat_shield(
+        |y| {
+            format!(
+                "{}tool_guard:\n  enabled: false\n",
+                y.replace(
+                    "upstream:\n",
+                    "upstream:\n  flavor: ollama\n  max_response_mb: 1\n"
+                )
+            )
+        },
+        needle(CANARY)(Registry::new()),
+    )
+    .await;
+    let lines = |calls: usize| -> String {
+        let big = "abcdefghij".repeat(10_000);
+        let mut out = String::new();
+        for _ in 0..calls {
+            let l = json!({"model":"m","created_at":"2025-01-01T00:00:00Z",
+                "message":{"role":"assistant","content":"",
+                  "tool_calls":[{"function":{"name":"f","arguments":{"x": big}}}]},
+                "done":false});
+            out.push_str(&format!("{l}\n"));
+        }
+        out.push_str(
+            "{\"model\":\"m\",\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\"}\n",
+        );
+        out
+    };
+    let request = json!({"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true});
+
+    c.script("application/x-ndjson", lines(30));
+    let (status, text) = c.post("/api/chat", request.clone()).await;
+    assert_eq!(status, 200);
+    let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    assert!(
+        last.get("error").is_some(),
+        "{:.300}",
+        text.lines().last().unwrap()
+    );
+    assert!(text.len() < 1024 * 1024, "{} bytes", text.len());
+
+    c.script("application/x-ndjson", lines(3));
+    let (status, text) = c.post("/api/chat", request).await;
+    assert_eq!(status, 200);
+    let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    assert_eq!(last["done"], true, "{:.300}", text.lines().last().unwrap());
+}
