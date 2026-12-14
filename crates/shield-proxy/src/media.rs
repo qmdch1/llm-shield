@@ -658,6 +658,8 @@ pub(crate) fn check_body_size(
 const UNIT: usize = 1024;
 /// How long a request waits for budget before getting 503.
 const BUDGET_WAIT: Duration = Duration::from_secs(2);
+/// How often a waiting request looks for room ([`BodyBudget::admit`]).
+const ADMIT_POLL: Duration = Duration::from_millis(20);
 /// `Retry-After` of a 503 for an exhausted budget.
 const BUDGET_RETRY_AFTER_S: u64 = 2;
 
@@ -693,9 +695,10 @@ impl BodyBudget {
     /// Admits a body of a declared length before it is read: 413 for a
     /// body larger than the whole budget (`mb` =
     /// `inbound.max_buffered_request_mb`), else waits at most
-    /// [`BUDGET_WAIT`] until that much room is free (503 after). The room
-    /// is not kept: only bytes that arrive are charged ([`BodyBudget::wrap`]),
-    /// so a length that is declared but never sent holds nothing.
+    /// [`BUDGET_WAIT`] until that much room is free (503 after). Nothing
+    /// is taken, neither while waiting nor after: only bytes that arrive
+    /// are charged ([`BodyBudget::wrap`]), so a length that is declared but
+    /// never sent holds nothing.
     pub async fn admit(&self, bytes: usize, mb: u64) -> Result<(), ApiError> {
         let Some(sem) = &self.sem else {
             return Ok(());
@@ -708,19 +711,20 @@ impl BodyBudget {
                  ({mb} MiB, inbound.max_buffered_request_mb)."
             )));
         }
-        let Ok(n) = u32::try_from(need) else {
-            return Err(budget_exhausted());
-        };
-        if n == 0 {
-            return Ok(());
-        }
-        match tokio::time::timeout(BUDGET_WAIT, sem.acquire_many(n)).await {
-            // Released at once: the body is charged as it arrives.
-            Ok(Ok(_room)) => Ok(()),
-            _ => {
-                self.exhausted.store(true, Ordering::Release);
-                Err(budget_exhausted())
+        // Polled, not queued on the semaphore: a queued acquisition takes
+        // the free permits at once and keeps them while it waits for the
+        // rest, so a declaration that cannot fit would hold the free room
+        // (and stall every request behind it) for the whole wait.
+        let deadline = tokio::time::Instant::now() + BUDGET_WAIT;
+        loop {
+            if sem.available_permits() >= need {
+                return Ok(());
             }
+            if tokio::time::Instant::now() >= deadline {
+                self.exhausted.store(true, Ordering::Release);
+                return Err(budget_exhausted());
+            }
+            tokio::time::sleep(ADMIT_POLL).await;
         }
     }
 

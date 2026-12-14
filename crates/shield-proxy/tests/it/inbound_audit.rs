@@ -314,3 +314,49 @@ async fn prompt_and_input_arrays_are_bounded() {
         assert_eq!(r.status(), 200, "{path}: {}", r.text().await.unwrap());
     }
 }
+
+/// A request waiting for room for its declared length takes no room while
+/// it waits: an upload that declares more than is free (and sends nothing)
+/// neither holds the free part of the budget nor queues other requests
+/// behind it.
+#[tokio::test]
+async fn waiting_for_body_room_holds_nothing() {
+    use tokio::io::AsyncReadExt;
+    let s = start(inbound("  max_buffered_request_mb: 1\n"), |r| r).await;
+    let addr = s.url.trim_start_matches("http://").to_string();
+    // 100 KiB really sent (held), then a declaration that cannot fit.
+    let _held = partial_upload(&addr, 200 * 1024, 100 * 1024).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _waiting = partial_upload(&addr, 1000 * 1024, 0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // A chunked upload (no declared length: charged as it arrives) and a
+    // declared one, both of 300 KiB, fit in the free room.
+    let body = serde_json::to_vec(&common::chat_body(&"a ".repeat(150 * 1024), false)).unwrap();
+    let mut c = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let head = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {CLIENT_KEY}\r\n\
+         content-type: application/json\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n{:x}\r\n",
+        body.len()
+    );
+    c.write_all(head.as_bytes()).await.unwrap();
+    c.write_all(&body).await.unwrap();
+    c.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+    let mut out = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(10), c.read_to_end(&mut out)).await;
+    let text = String::from_utf8_lossy(&out);
+    assert!(
+        text.starts_with("HTTP/1.1 200"),
+        "{read:?}: {}",
+        &text[..text.len().min(400)]
+    );
+    let t0 = std::time::Instant::now();
+    let r = s
+        .chat(common::chat_body(&"a ".repeat(150 * 1024), false))
+        .await;
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    assert!(
+        t0.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        t0.elapsed()
+    );
+}
