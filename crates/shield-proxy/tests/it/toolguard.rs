@@ -544,3 +544,6 @@ async fn non_stream_too_many_calls_blocked() {
     let v = h.json(None).await;
     assert_eq!(v["choices"][0]["finish_reason"], "content_filter");
 }
+
+#[path = "guards_audit.rs"]
+mod guards_audit;

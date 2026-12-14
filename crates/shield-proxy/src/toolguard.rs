@@ -1159,27 +1159,136 @@ fn url_private_host(u: &url::Url) -> Option<String> {
 /// crate): `http:127.0.0.1`, `http:/x`, IDNA-mapped hosts (Unicode digits
 /// and dots), numeric IPv4 forms. Every `scheme:` in each token is tried.
 fn find_private_url_whatwg(s: &str) -> Option<String> {
-    let tokens = s.split(|c: char| {
+    s.split(|c: char| {
         c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`' | ',' | '(' | ')' | '=')
-    });
-    for tok in tokens {
-        for (i, _) in tok.match_indices(':') {
-            let start = tok[..i]
-                .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
-                .map_or(0, |p| p + 1);
-            let scheme = &tok[start..i];
-            if scheme.is_empty()
-                || scheme.len() > 32
-                || !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-            {
-                continue;
+    })
+    .filter(|t| t.contains(':'))
+    .find_map(whatwg_token)
+}
+
+/// Longest host text handed to the URL parser. A longer one cannot be an
+/// address or a DNS name; it is still judged by name and literal address on
+/// its decoded text.
+const MAX_URL_HOST: usize = 1024;
+/// Longest bracketed (IPv6) host: `[` + 45 characters + `]`, with room.
+const MAX_BRACKET_HOST: usize = 64;
+
+/// First index `>= from` whose byte satisfies `pred` (or `b.len()`),
+/// answered from a cursor: the queries of one token come in non-decreasing
+/// order, so each byte is examined once (an earlier `from` rescans).
+struct NextByte<F: Fn(u8) -> bool> {
+    pred: F,
+    /// (last `from`, its answer)
+    last: Option<(usize, usize)>,
+}
+
+impl<F: Fn(u8) -> bool> NextByte<F> {
+    fn new(pred: F) -> Self {
+        Self { pred, last: None }
+    }
+
+    fn at(&mut self, b: &[u8], from: usize) -> usize {
+        if let Some((f, k)) = self.last {
+            if f <= from && k >= from {
+                return k;
             }
-            if let Some(h) = url::Url::parse(&tok[start..])
-                .ok()
-                .and_then(|u| url_private_host(&u))
-            {
-                return Some(h);
+        }
+        let mut k = from;
+        while k < b.len() && !(self.pred)(b[k]) {
+            k += 1;
+        }
+        self.last = Some((from, k));
+        k
+    }
+}
+
+/// [`find_private_url_whatwg`] on one token (already folded: `\` is `/`).
+///
+/// Linear in the token: for every `scheme:` only the host of the authority
+/// that follows is handed to the parser (userinfo, port, path, query and
+/// fragment never change the host; the host follows the last `@` of the
+/// authority and ends at `:` or, bracketed, at `]`), and a host shared by
+/// consecutive candidates is judged once. Special schemes skip any number
+/// of slashes (`http:127.0.0.1`, `http:///x`); `file` and other schemes
+/// need `//` for a host.
+fn whatwg_token(tok: &str) -> Option<String> {
+    let b = tok.as_bytes();
+    let mut end = NextByte::new(|c| matches!(c, b'/' | b'?' | b'#'));
+    let mut colon = NextByte::new(|c| c == b':');
+    let mut close = NextByte::new(|c| c == b']');
+    // Last `@` before `at_scanned` (the authority ends only move forward).
+    let (mut at_scanned, mut last_at) = (0usize, None::<usize>);
+    let mut judged: Option<(usize, usize)> = None;
+    // Start of the run of scheme characters that ends at the current byte.
+    let mut run = 0usize;
+    for (i, c) in tok.char_indices() {
+        if c != ':' {
+            if !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+                run = i + c.len_utf8();
             }
+            continue;
+        }
+        let scheme = &tok[run..i];
+        run = i + 1;
+        if scheme.is_empty()
+            || scheme.len() > 32
+            || !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        {
+            continue;
+        }
+        let lower = scheme.to_ascii_lowercase();
+        let special = matches!(lower.as_str(), "http" | "https" | "ws" | "wss" | "ftp");
+        let mut j = i + 1;
+        if special {
+            while b.get(j) == Some(&b'/') {
+                j += 1;
+            }
+        } else if tok[j..].starts_with("//") {
+            j += 2;
+        } else {
+            continue;
+        }
+        let e = end.at(b, j);
+        let mut h = j;
+        if lower != "file" {
+            while at_scanned < e {
+                if b[at_scanned] == b'@' {
+                    last_at = Some(at_scanned);
+                }
+                at_scanned += 1;
+            }
+            if let Some(a) = last_at.filter(|a| *a >= j && *a < e) {
+                h = a + 1;
+            }
+        }
+        let host_end = if b.get(h) == Some(&b'[') {
+            (close.at(b, h) + 1).min(e)
+        } else if lower == "file" {
+            e
+        } else {
+            colon.at(b, h).min(e)
+        };
+        if host_end <= h || judged == Some((h, host_end)) {
+            continue;
+        }
+        judged = Some((h, host_end));
+        let host = &tok[h..host_end];
+        if host.starts_with('[') && host.len() > MAX_BRACKET_HOST {
+            continue;
+        }
+        if host.len() > MAX_URL_HOST {
+            let d = percent_decode(host).to_lowercase();
+            let d = d.trim_end_matches('.');
+            if is_private_host(d, true) {
+                return Some(d.to_string());
+            }
+            continue;
+        }
+        if let Some(h) = url::Url::parse(&format!("{lower}://{host}/"))
+            .ok()
+            .and_then(|u| url_private_host(&u))
+        {
+            return Some(h);
         }
     }
     None
@@ -2177,6 +2286,68 @@ mod tests {
             "ratio 3:2 and std::map",
         ] {
             assert_eq!(find_private_url(s), None, "{s}");
+        }
+    }
+
+    #[test]
+    fn url_scan_handles_any_text_before_a_colon() {
+        // Non-ASCII text right before `:` (common in Korean arguments).
+        for s in ["요약:내용", "éa:b", "日本語:説明 http:x", "Ⅻ:", "가:나:다"] {
+            assert_eq!(find_private_url(s), None, "{s}");
+        }
+        for s in [
+            "한국어http://127.0.0.1/",
+            "설명:http://169.254.169.254/latest",
+            "é:http:127.1",
+        ] {
+            assert!(find_private_url(s).is_some(), "{s}");
+        }
+        let p = ToolPolicy::new(&ToolGuardConfig::default(), &ctx_with(None)).unwrap();
+        assert!(rules(&p, "search", r#"{"query":"요약:회의록"}"#).is_empty());
+    }
+
+    #[test]
+    fn url_scan_hosts_behind_long_userinfo_or_names() {
+        for s in [
+            format!("http:{}@0x7f.1/", "a".repeat(5000)),
+            format!("http://{}:pw@10.0.0.1/", "u".repeat(5000)),
+            format!("http://{}.localhost/", "a".repeat(2000)),
+            format!("http://{}127.0.0.1.nip.io/", "a.".repeat(1000)),
+            format!("{}http://127.0.0.1/", "x:".repeat(3000)),
+        ] {
+            assert!(find_private_url(&s).is_some(), "{:.60}", s);
+        }
+        assert_eq!(
+            find_private_url(&format!("http://{}/", "a".repeat(5000))),
+            None
+        );
+        assert_eq!(
+            find_private_url(&format!("http://[{}]/", ":".repeat(500))),
+            None
+        );
+    }
+
+    #[test]
+    fn url_scan_is_linear_in_the_argument() {
+        let p = ToolPolicy::new(&ToolGuardConfig::default(), &ctx_with(None)).unwrap();
+        let n = 256 * 1024;
+        for text in [
+            "a:".repeat(n / 2),
+            "ab:cd".repeat(n / 5),
+            "http:".repeat(n / 5),
+            "http:@".repeat(n / 6),
+            "x://[".repeat(n / 5),
+            "file://".repeat(n / 7),
+        ] {
+            let args = json!({ "q": text }).to_string();
+            let t = std::time::Instant::now();
+            rules(&p, "search", &args);
+            assert!(
+                t.elapsed() < std::time::Duration::from_secs(5),
+                "{:.20}: {:?}",
+                text,
+                t.elapsed()
+            );
         }
     }
 
