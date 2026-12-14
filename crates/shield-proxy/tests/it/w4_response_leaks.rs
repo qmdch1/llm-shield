@@ -57,3 +57,6 @@ async fn builtin_item_object_keys_pass_the_dlp() {
     assert_eq!(v["output"][0]["type"], "web_search_call", "{v}");
     assert_eq!(v["output"][0]["action"]["query"], "weather");
 }
+
+#[path = "outbound_audit.rs"]
+mod outbound_audit;
