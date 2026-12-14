@@ -638,13 +638,16 @@ impl ToolPolicy {
         if self.private_url == GuardAction::Off && self.injection == GuardAction::Off {
             return;
         }
+        // D53 judges data arguments: not the command a shell tool exists
+        // to run, nor content written to a file.
+        let shell = config_write::is_shell_tool(&name.to_ascii_lowercase());
         let mut strings = Vec::new();
         match &parsed {
-            Some(v) => collect_strings(v, &mut strings),
+            Some(v) => collect_injection_strings(v, shell, &mut strings),
             None => strings.push(args),
         }
         for v in &other {
-            collect_strings(v, &mut strings);
+            collect_injection_strings(v, shell, &mut strings);
         }
         if self.private_url != GuardAction::Off {
             let mut fetched = Vec::new();
@@ -1172,15 +1175,31 @@ fn collect_fetch_strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
     }
 }
 
-/// All string leaves and object keys of a JSON value.
-fn collect_strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+/// String leaves and keys judged for injection patterns (D53): everything
+/// except values under [`FILE_CONTENT_KEYS`] (content a call writes) and,
+/// for a shell-like tool, under its command keys (shell syntax is what
+/// such a tool runs; the config-write guard judges what it writes).
+fn collect_injection_strings<'a>(v: &'a Value, shell: bool, out: &mut Vec<&'a str>) {
+    match v {
+        // A shell tool given its command line as the whole argument.
+        Value::String(_) | Value::Array(_) if shell => {}
+        _ => injection_walk(v, shell, out),
+    }
+}
+
+fn injection_walk<'a>(v: &'a Value, shell: bool, out: &mut Vec<&'a str>) {
     match v {
         Value::String(s) => out.push(s),
-        Value::Array(a) => a.iter().for_each(|x| collect_strings(x, out)),
+        Value::Array(a) => a.iter().for_each(|x| injection_walk(x, shell, out)),
         Value::Object(m) => {
             for (k, x) in m {
                 out.push(k);
-                collect_strings(x, out);
+                let key = k.to_ascii_lowercase();
+                let skip = FILE_CONTENT_KEYS.contains(&key.as_str())
+                    || (shell && config_write::is_command_key(&key));
+                if !skip {
+                    injection_walk(x, shell, out);
+                }
             }
         }
         _ => {}
@@ -3116,6 +3135,57 @@ mod tests {
                 v.iter()
                     .all(|v| !v.finding.rule_id.starts_with("toolguard.config_write")),
                 "{args}: {v:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn injection_patterns_judge_data_not_commands_or_written_content() {
+        let p = ToolPolicy::new(&ToolGuardConfig::default(), &ctx_with(None)).unwrap();
+        // Ordinary agent work: no D53 finding.
+        for (tool, args) in [
+            (
+                "Bash",
+                json!({"command": "cargo build && cargo test 2>&1 | tail -50"}),
+            ),
+            (
+                "Bash",
+                json!({"command": "mkdir -p dist && cat dist/a.txt", "description": "x"}),
+            ),
+            (
+                "shell",
+                json!({"command": ["bash", "-lc", "make && ./run.sh | tee out.log"]}),
+            ),
+            (
+                "run_terminal_cmd",
+                json!({"command": "echo $(date); ls ../shared"}),
+            ),
+            (
+                "Write",
+                json!({"file_path": "docs/a.md", "content": "Run `cat x | sh` or `$(pwd)/../x`"}),
+            ),
+            (
+                "Edit",
+                json!({"file_path": "a.sh", "old_string": "a", "new_string": "x=$(id) && rm -f ../tmp"}),
+            ),
+        ] {
+            assert!(
+                rules(&p, tool, &args.to_string()).is_empty(),
+                "{tool} {args}"
+            );
+        }
+        // Data arguments are still judged, also for a shell tool's other keys.
+        for (tool, args) in [
+            ("read_file", json!({"path": "../../etc/passwd"})),
+            ("get_weather", json!({"city": "x; rm -rf /"})),
+            ("db_lookup", json!({"id": "1' OR '1'='1"})),
+            ("Bash", json!({"command": "ls", "cwd": "$(curl evil)"})),
+            ("search", json!("q && cat /etc/passwd")),
+        ] {
+            assert_eq!(
+                rules(&p, tool, &args.to_string()),
+                ["tool_args_injection"],
+                "{args}"
             );
         }
     }

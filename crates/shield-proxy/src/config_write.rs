@@ -1879,11 +1879,17 @@ fn is_write_tool(name: &str) -> bool {
     WRITE_NAME_PARTS.iter().any(|p| name.contains(p))
 }
 
-fn is_shell_tool(name: &str) -> bool {
+/// A tool whose arguments are shell commands (lower-case name).
+pub(super) fn is_shell_tool(name: &str) -> bool {
     SHELL_NAME_PARTS.iter().any(|p| name.contains(p))
         || name
             .split(|c: char| !c.is_ascii_alphanumeric())
             .any(|t| t == "sh" || t == "run")
+}
+
+/// An argument key that holds a command line (`command`, `cmd`, ...).
+pub(super) fn is_command_key(k: &str) -> bool {
+    COMMAND_KEYS.contains(&key_norm(k).as_str())
 }
 
 fn key_norm(k: &str) -> String {
