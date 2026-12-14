@@ -644,3 +644,27 @@ fn revocation_entries_that_never_match_are_refused() {
     let c = load(&jwt("[kim, ' lee ', 'jti:3f9c', ' jti:t-1 ']")).unwrap();
     assert_eq!(c.admin.jwt.unwrap().revoked.len(), 4);
 }
+
+/// YAML merge keys (`<<: *anchor`) are not applied by the parser. In a
+/// typed section they failed as an unknown field `<<`; in a free-form map
+/// (detector settings) they loaded and the merged settings silently did
+/// not apply. Both are now one clear error that names where.
+#[test]
+fn merge_keys_are_refused_with_their_location() {
+    for (yaml, at) in [
+        (
+            "inbound:\n  detectors:\n    rules: &r { enabled: false }\n    structure: { <<: *r, many_shot_max_score: 0.8 }\n",
+            "inbound.detectors.structure",
+        ),
+        (
+            "inbound:\n  rate_limit: &rl { per_key_rpm: 5 }\n  quota: { <<: *rl }\n",
+            "inbound.quota",
+        ),
+    ] {
+        let e = errors(yaml);
+        assert!(e.contains("<<") && e.contains(at), "{yaml}: {e}");
+    }
+    // Anchors and aliases themselves keep working.
+    let c = load("inbound:\n  params: { deny: &d [logit_bias, logprobs] }\nauto_block: { no_strike_rules: *d }\n").unwrap();
+    assert_eq!(c.auto_block.no_strike_rules, ["logit_bias", "logprobs"]);
+}

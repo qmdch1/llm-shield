@@ -143,6 +143,54 @@ fn block_scalar_end(b: &[u8], i: usize, line: &mut usize) -> Option<usize> {
     }
 }
 
+/// Dotted path of the first YAML merge key (`<<`) in `v`, if any. The
+/// parser does not apply merge keys: in a typed section `<<` would fail as
+/// an unknown field, in a free-form map (detector settings) the merged
+/// keys would silently not apply.
+pub(crate) fn merge_key_path(v: &serde_yaml::Value) -> Option<String> {
+    use serde_yaml::Value;
+    fn walk(v: &Value, path: &mut String) -> bool {
+        match v {
+            Value::Mapping(m) => {
+                for (k, item) in m {
+                    let len = path.len();
+                    if !path.is_empty() {
+                        path.push('.');
+                    }
+                    match k {
+                        Value::String(k) if k == "<<" => {
+                            path.truncate(len);
+                            return true;
+                        }
+                        Value::String(k) => path.push_str(k),
+                        _ => path.push('?'),
+                    }
+                    if walk(item, path) {
+                        return true;
+                    }
+                    path.truncate(len);
+                }
+                false
+            }
+            Value::Sequence(seq) => {
+                for (i, item) in seq.iter().enumerate() {
+                    let len = path.len();
+                    path.push_str(&format!("[{i}]"));
+                    if walk(item, path) {
+                        return true;
+                    }
+                    path.truncate(len);
+                }
+                false
+            }
+            Value::Tagged(t) => walk(&t.value, path),
+            _ => false,
+        }
+    }
+    let mut path = String::new();
+    walk(v, &mut path).then_some(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

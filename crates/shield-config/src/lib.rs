@@ -78,6 +78,18 @@ impl Config {
         nesting::check_flow_depth(text)
             .map_err(|e| ConfigError::Yaml(<serde_yaml::Error as serde::de::Error>::custom(e)))?;
         let mut value: serde_yaml::Value = serde_yaml::from_str(text)?;
+        if let Some(at) = nesting::merge_key_path(&value) {
+            let at = if at.is_empty() {
+                "the top level".to_string()
+            } else {
+                at
+            };
+            return Err(ConfigError::Yaml(
+                <serde_yaml::Error as serde::de::Error>::custom(format!(
+                    "{at}: YAML merge keys (<<) are not supported; write the keys out"
+                )),
+            ));
+        }
         interpolate::interpolate_value(&mut value, &lookup).map_err(ConfigError::Env)?;
         let mut cfg: Config = serde_yaml::from_value(value)?;
         cfg.finalize()?;
