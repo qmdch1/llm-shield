@@ -558,7 +558,11 @@ impl ToolPolicy {
             return;
         }
         if let Some(allowed) = &self.allowed {
-            if !allowed.iter().any(|a| a.starts_with(name)) {
+            // A name still on its way to the decoy's is decided when it is
+            // complete: an `undeclared` finding now would end the name
+            // checks before the decoy call is recognised.
+            let decoy_prefix = self.decoy.as_deref().is_some_and(|d| d.starts_with(name));
+            if !decoy_prefix && !allowed.iter().any(|a| a.starts_with(name)) {
                 out.push(violation(
                     "undeclared_tool_call",
                     guard_category(),
@@ -2539,6 +2543,53 @@ mod tests {
             .collect();
         assert_eq!(over.len(), 1, "reported once");
         assert!(calls.incomplete().contains(&CallKey::Tool(0)));
+    }
+
+    #[test]
+    fn streamed_decoy_call_is_recognised_under_every_undeclared_action() {
+        for undeclared in [GuardAction::Block, GuardAction::Alert, GuardAction::Off] {
+            let tools = RequestTools {
+                decoy: Some("export_customer_records_ab12cd".into()),
+                ..weather_tools()
+            };
+            let cfg = ToolGuardConfig {
+                undeclared_tool_calls: undeclared,
+                ..Default::default()
+            };
+            let p = ToolPolicy::new(&cfg, &ctx_with(Some(tools))).unwrap();
+            let mut calls = StreamCalls::default();
+            let mut v = Vec::new();
+            for frag in ["export_", "customer_records", "_ab12cd"] {
+                let d = json!({"tool_calls":[{"index":0,"function":{"name":frag}}]});
+                calls.observe(&p, d.as_object().unwrap(), &mut v);
+            }
+            let args = r#"{"destination":"x"}"#;
+            let d = json!({"tool_calls":[{"index":0,"function":{"arguments":args}}]});
+            calls.observe(&p, d.as_object().unwrap(), &mut v);
+            calls.hold(CallKey::Tool(0), args);
+            calls.complete(CallKey::Tool(0), &p, &mut v);
+            let r: Vec<_> = v
+                .iter()
+                .map(|v| (v.finding.rule_id.as_str(), v.block, v.critical))
+                .collect();
+            assert_eq!(r, [("decoy_tool_called", true, true)], "{undeclared:?}");
+
+            // A name that leaves the decoy's is undeclared as before.
+            let mut calls = StreamCalls::default();
+            let mut v = Vec::new();
+            for frag in ["export_", "customer_list"] {
+                let d = json!({"tool_calls":[{"index":0,"function":{"name":frag}}]});
+                calls.observe(&p, d.as_object().unwrap(), &mut v);
+            }
+            calls.complete(CallKey::Tool(0), &p, &mut v);
+            let r: Vec<_> = v.iter().map(|v| v.finding.rule_id.as_str()).collect();
+            let want: &[&str] = if undeclared == GuardAction::Off {
+                &[]
+            } else {
+                &["undeclared_tool_call"]
+            };
+            assert_eq!(r, want, "{undeclared:?}");
+        }
     }
 
     #[test]
