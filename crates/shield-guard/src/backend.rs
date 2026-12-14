@@ -447,7 +447,7 @@ impl Backend {
             json!(wins)
         };
         let resp = self.post("/predict", json!({ "inputs": inputs })).await?;
-        parse_tei(&resp, &self.labels, self.cfg.threshold).map_err(|e| {
+        parse_tei_batch(&resp, wins.len(), &self.labels, self.cfg.threshold).map_err(|e| {
             self.outage();
             CallError::Other(DetectorError::Failed(e))
         })
@@ -496,19 +496,58 @@ pub fn parse_llama(resp: &Value) -> Result<Verdict, String> {
 }
 
 /// Parses TEI `/predict`: `[{"label","score"}]` (one input) or
-/// `[[{..}],[{..}]]` (batch).
+/// `[[{..}],[{..}]]` (batch). A reply without a score for some input (an
+/// empty array or group, a group that is not an array) is an error, not a
+/// safe verdict.
 pub fn parse_tei(resp: &Value, labels: &[String], threshold: f32) -> Result<Verdict, String> {
+    tei_verdict(&tei_groups(resp)?, labels, threshold)
+}
+
+/// Like [`parse_tei`] for a request of `inputs` texts: the reply must hold
+/// exactly one result group per input, or the inputs without one would go
+/// unjudged.
+pub fn parse_tei_batch(
+    resp: &Value,
+    inputs: usize,
+    labels: &[String],
+    threshold: f32,
+) -> Result<Verdict, String> {
+    let groups = tei_groups(resp)?;
+    if groups.len() != inputs {
+        return Err(format!(
+            "TEI reply holds {} results for {inputs} inputs",
+            groups.len()
+        ));
+    }
+    tei_verdict(&groups, labels, threshold)
+}
+
+/// The result groups of a TEI reply, one per input, none empty.
+fn tei_groups(resp: &Value) -> Result<Vec<&Vec<Value>>, String> {
     let arr = resp.as_array().ok_or("TEI reply is not an array")?;
     let nested = arr.first().is_some_and(Value::is_array);
     let groups: Vec<&Vec<Value>> = if nested {
-        arr.iter().filter_map(Value::as_array).collect()
+        arr.iter()
+            .map(|g| g.as_array().ok_or("TEI batch reply mixes groups and items"))
+            .collect::<Result<_, _>>()?
     } else {
         vec![arr]
     };
+    if groups.iter().any(|g| g.is_empty()) {
+        return Err("TEI reply holds no score for an input".into());
+    }
+    Ok(groups)
+}
+
+fn tei_verdict(
+    groups: &[&Vec<Value>],
+    labels: &[String],
+    threshold: f32,
+) -> Result<Verdict, String> {
     let mut best: Option<(f32, String)> = None;
     let mut top_any = 0f32;
     for g in groups {
-        for item in g {
+        for item in g.iter() {
             let label = item.get("label").and_then(Value::as_str);
             let score = item.get("score").and_then(Value::as_f64);
             let (Some(label), Some(score)) = (label, score) else {
@@ -593,6 +632,26 @@ mod tests {
         assert!(!parse_tei(&flat, &l, 0.95).unwrap().unsafe_);
         let nested = json!([[{"label":"SAFE","score":1.0}],[{"label":"INJECTION","score":0.99}]]);
         assert!(parse_tei(&nested, &l, 0.8).unwrap().unsafe_);
+    }
+
+    #[test]
+    fn tei_reply_without_a_score_for_every_input_is_an_error() {
+        let l = vec!["injection".to_string()];
+        let safe = json!({"label":"SAFE","score":0.99});
+        for bad in [
+            json!([]),
+            json!([[]]),
+            json!([[safe.clone()], []]),
+            json!([[safe.clone()], safe.clone()]),
+            json!({"label":"SAFE","score":0.99}),
+        ] {
+            assert!(parse_tei(&bad, &l, 0.8).is_err(), "{bad}");
+        }
+        let two = json!([[safe.clone()], [safe.clone()]]);
+        assert!(!parse_tei_batch(&two, 2, &l, 0.8).unwrap().unsafe_);
+        assert!(parse_tei_batch(&two, 3, &l, 0.8).is_err());
+        assert!(parse_tei_batch(&json!([safe.clone()]), 1, &l, 0.8).is_ok());
+        assert!(parse_tei_batch(&json!([[safe.clone()]]), 2, &l, 0.8).is_err());
     }
 
     #[test]

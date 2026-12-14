@@ -521,3 +521,33 @@ async fn register_noop_when_disabled_and_adds_when_enabled() {
     };
     assert!(Backend::new(&bad).is_err());
 }
+
+/// A classifier server that answers a batch with fewer result groups than
+/// inputs (or with an empty list) must not make the missing windows count
+/// as judged and safe.
+#[tokio::test]
+async fn classifier_reply_missing_results_fails_closed() {
+    async fn short(Json(body): Json<Value>) -> Json<Value> {
+        let safe = json!([{"label":"INJECTION","score":0.01},{"label":"SAFE","score":0.99}]);
+        match &body["inputs"] {
+            // Only the first window of a batch gets a result.
+            Value::Array(_) => Json(json!([safe])),
+            _ => Json(json!([])),
+        }
+    }
+    let app = Router::new().route("/predict", post(short));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let mut c = cfg(&format!("http://{addr}"), GuardKind::TeiClassifier);
+    c.max_window_chars = 100;
+    c.max_windows = 4;
+    c.cache_size = 0;
+    let d = detector(&c);
+    let batch = format!("{}INJECT{}", "a".repeat(250), "b".repeat(10));
+    assert!(d.inspect(&ctx(Stage::RequestPrompt), &batch).await.is_err());
+    assert!(d
+        .inspect(&ctx(Stage::RequestPrompt), "INJECT")
+        .await
+        .is_err());
+}
