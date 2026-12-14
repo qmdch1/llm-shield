@@ -136,6 +136,18 @@ pub(crate) struct Env<'s, 'a> {
     pub max_depth: usize,
 }
 
+/// Image uses recorded per page (or annotation / orphan stream); the OCR
+/// planning pairs them with invisible text runs, so both lists are
+/// bounded. Later uses are not OCR'd (`doc.image_not_inspected`);
+/// invisible text over them counts as not over an image (High).
+pub(crate) const MAX_IMAGE_USES: usize = 1024;
+/// Invisible text runs (render mode 3 / 7) recorded per page with their
+/// position; the characters of later runs are counted as invisible text
+/// that is not over an image (High).
+pub(crate) const MAX_INVISIBLE_RUNS: usize = 16_384;
+/// Bytes of inline image data copied per page (each `BI` copies its data).
+const MAX_INLINE_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Cs {
     Gray,
@@ -239,6 +251,14 @@ pub(crate) struct Interp<'e, 's, 'a> {
     pub images: Vec<ImageUse>,
     painted: Vec<(Rect, Option<f32>)>,
     pub invisible: Vec<InvisibleRun>,
+    /// Characters of invisible runs beyond [`MAX_INVISIBLE_RUNS`].
+    pub invisible_extra: usize,
+    /// Image uses beyond [`MAX_IMAGE_USES`] or the inline-image budget.
+    pub images_dropped: usize,
+    inline_bytes: usize,
+    /// Largest operand stack seen (tests).
+    #[cfg(test)]
+    peak_operands: usize,
     forms: Vec<usize>,
     marked: Vec<Marked>,
     pub unmapped: usize,
@@ -291,6 +311,11 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
             images: Vec::new(),
             painted: Vec::new(),
             invisible: Vec::new(),
+            invisible_extra: 0,
+            images_dropped: 0,
+            inline_bytes: 0,
+            #[cfg(test)]
+            peak_operands: 0,
             forms: Vec::new(),
             marked: Vec::new(),
             unmapped: 0,
@@ -442,6 +467,7 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
     }
 
     /// Classifies one text run.
+    #[allow(clippy::too_many_arguments)]
     fn classify(
         &mut self,
         gs: &GState,
@@ -449,6 +475,7 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
         bbox: Rect,
         size: f64,
         squeezed: bool,
+        keep_text: bool,
         cx: &mut Ctx<'_>,
     ) {
         if !self.check_hidden {
@@ -463,10 +490,20 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
         let fill_mode = matches!(mode, 0 | 2 | 4 | 6);
         let stroke_mode = matches!(mode, 1 | 2 | 5 | 6);
         if mode == 3 || mode == 7 {
+            if self.invisible.len() >= MAX_INVISIBLE_RUNS {
+                self.invisible_extra = self.invisible_extra.saturating_add(n);
+                return;
+            }
+            // The text (for OCR verification) only while the page-text
+            // budget lasts; position and count always.
             self.invisible.push(InvisibleRun {
                 bbox,
                 chars: n,
-                text: text.to_string(),
+                text: if keep_text {
+                    text.to_string()
+                } else {
+                    String::new()
+                },
             });
             return;
         }
@@ -581,7 +618,7 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
             (last.0 + up.0, last.1 + up.1),
         ];
         let bbox = bbox_of(&pts);
-        self.classify(gs, &run, bbox, size_eff, squeezed, cx);
+        self.classify(gs, &run, bbox, size_eff, squeezed, collect, cx);
     }
 
     fn tick(&self, cx: &mut Ctx<'_>) -> Result<(), MediaError> {
@@ -609,6 +646,15 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
         let mut pending_clip = false;
         let mut lx = Lexer::new(data, 0);
         loop {
+            // Operators read at most the last 64 operands: a run of operands
+            // without an operator must not grow the stack with the stream.
+            if ops.len() >= 128 {
+                ops.drain(..ops.len() - 64);
+            }
+            #[cfg(test)]
+            {
+                self.peak_operands = self.peak_operands.max(ops.len());
+            }
             let save = lx.pos;
             let Some(tok) = lx.next() else { break };
             let op: &[u8] = match tok {
@@ -907,11 +953,15 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
                     lx.pos = self.inline_image(data, lx.pos, &gs);
                 }
                 // Marked content.
-                b"BMC" => self.marked.push(Marked {
-                    hidden: false,
-                    actual: None,
-                    start: self.out.out.len(),
-                }),
+                b"BMC" => {
+                    if self.marked.len() < 256 {
+                        self.marked.push(Marked {
+                            hidden: false,
+                            actual: None,
+                            start: self.out.out.len(),
+                        });
+                    }
+                }
                 b"BDC" => {
                     let tag = ops
                         .len()
@@ -966,7 +1016,12 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
                                         self.location.clone(),
                                     );
                                 }
-                                self.out.line(&a);
+                                // Replacement text is page text: same budget.
+                                let left = self.env.text_left.get();
+                                if left > 0 {
+                                    self.out.line(&a);
+                                    self.env.text_left.set(left.saturating_sub(a.len()));
+                                }
                             }
                         }
                     }
@@ -997,10 +1052,14 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
         match store.get_in(d, b"Subtype").as_name() {
             Some(b"Image") => {
                 let bbox = transform_rect(gs.ctm, [0.0, 0.0, 1.0, 1.0]);
-                self.images.push(ImageUse {
-                    src: ImgSrc::Obj(idx),
-                    bbox,
-                });
+                if self.images.len() < MAX_IMAGE_USES {
+                    self.images.push(ImageUse {
+                        src: ImgSrc::Obj(idx),
+                        bbox,
+                    });
+                } else {
+                    self.images_dropped += 1;
+                }
                 self.paint(intersect(bbox, gs.clip), None);
             }
             Some(b"Form") => {
@@ -1153,13 +1212,20 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
                 }
             }
         });
-        let bytes = data[start..data_end.max(start)].to_vec();
-        if bytes.len() <= 8 * 1024 * 1024 {
+        let raw = &data[start..data_end.max(start)];
+        if raw.len() <= 8 * 1024 * 1024 {
             let bbox = transform_rect(gs.ctm, [0.0, 0.0, 1.0, 1.0]);
-            self.images.push(ImageUse {
-                src: ImgSrc::Inline(d, bytes),
-                bbox,
-            });
+            if self.images.len() < MAX_IMAGE_USES
+                && self.inline_bytes.saturating_add(raw.len()) <= MAX_INLINE_IMAGE_BYTES
+            {
+                self.inline_bytes += raw.len();
+                self.images.push(ImageUse {
+                    src: ImgSrc::Inline(d, raw.to_vec()),
+                    bbox,
+                });
+            } else {
+                self.images_dropped += 1;
+            }
             self.paint(intersect(bbox, gs.clip), None);
         }
         after
@@ -1235,4 +1301,130 @@ pub(crate) fn oc_hidden(env: &Env<'_, '_>, o: &Obj) -> bool {
 pub(crate) fn looks_like_text_content(d: &[u8]) -> bool {
     let has = |k: &[u8]| memchr::memmem::find(d, k).is_some();
     has(b"BT") && (has(b"Tj") || has(b"TJ") || has(b"'") || has(b"\""))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::test_ctx;
+    use crate::document::tests::docs::{self, Pdf};
+
+    /// Interprets the first page of `pdf` and hands the interpreter to `f`.
+    fn page<R>(pdf: &[u8], f: impl FnOnce(&Interp<'_, '_, '_>, &Env<'_, '_>) -> R) -> R {
+        test_ctx(|cx| {
+            let store = Store::open(pdf, 0, cx).expect("store");
+            let env = Env {
+                store: &store,
+                fonts: RefCell::new(HashMap::new()),
+                ocg_off: HashSet::new(),
+                interpreted: RefCell::new(HashSet::new()),
+                ops: Cell::new(0),
+                text_left: Cell::new(cx.cfg.max_text_bytes * 2),
+                max_depth: cx.cfg.max_nesting_depth as usize * 8,
+            };
+            let d = store
+                .entries
+                .iter()
+                .filter_map(|e| e.dict())
+                .find(|d| d.is_type(b"Page"))
+                .expect("page")
+                .clone();
+            let res = store
+                .dict(d.get(b"Resources").unwrap_or(&Obj::Null))
+                .cloned()
+                .unwrap_or_default();
+            let ci = store
+                .ref_index(d.get(b"Contents").unwrap_or(&Obj::Null))
+                .expect("contents");
+            let Ok(Content::Data(data)) = store.stream(ci, cx) else {
+                panic!("content stream");
+            };
+            let mut it = Interp::new(
+                &env,
+                "page 1".into(),
+                [0.0, 0.0, 612.0, 792.0],
+                true,
+                cx.cfg.max_content_ops,
+            );
+            it.run_top(&data, &res, IDENTITY, cx).expect("run");
+            f(&it, &env)
+        })
+    }
+
+    /// A page whose resources are `/I` (an image) and `/F` (a form with
+    /// `form` as content), drawing `content`.
+    fn pdf(content: &str, form: &str) -> Vec<u8> {
+        let mut p = Pdf::new();
+        let catalog = p.reserve();
+        let pages = p.reserve();
+        let img = p.stream(
+            "/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8",
+            &[0u8; 4],
+        );
+        let fm = p.flate(
+            "/Type /XObject /Subtype /Form /BBox [0 0 10 10]",
+            form.as_bytes(),
+        );
+        let cs = p.flate("", content.as_bytes());
+        let f1 = p.add(docs::HELVETICA);
+        let page = p.add(format!(
+            "<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 {f1} 0 R >> /XObject << /I {img} 0 R /F {fm} 0 R >> >> /Contents {cs} 0 R >>"
+        ));
+        p.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"),
+        );
+        p.set(catalog, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
+        p.finish(catalog, None)
+    }
+
+    /// What one page records grows with its operators only up to fixed
+    /// caps (image uses, invisible runs, marked-content levels, operand
+    /// stack), and every invisible character is still counted.
+    #[test]
+    fn page_records_are_capped() {
+        let mut c = String::from("BT /F1 12 Tf 12 0 0 12 300 300 Tm 3 Tr ");
+        c.push_str(&"(a) Tj ".repeat(20_000));
+        c.push_str("ET ");
+        c.push_str(&"/I Do ".repeat(2_000));
+        c.push_str(&"BI /W 1 /H 1 /CS /G /BPC 8 ID x EI ".repeat(2_000));
+        c.push_str(&"/X BMC ".repeat(1_000));
+        c.push_str(&"0 ".repeat(100_000));
+        c.push('n');
+        let pdf = pdf(&c, "");
+        page(&pdf, |it, _| {
+            assert!(it.images.len() <= MAX_IMAGE_USES, "{}", it.images.len());
+            assert_eq!(it.images.len() + it.images_dropped, 4_000);
+            assert!(
+                it.invisible.len() <= MAX_INVISIBLE_RUNS,
+                "{}",
+                it.invisible.len()
+            );
+            let chars: usize = it.invisible.iter().map(|r| r.chars).sum();
+            assert_eq!(chars + it.invisible_extra, 20_000);
+            assert!(it.marked.len() <= 256, "{}", it.marked.len());
+            assert!(it.peak_operands <= 128, "{}", it.peak_operands);
+        });
+    }
+
+    /// Text that a form adds each time it is drawn (replacement text,
+    /// invisible runs) is held only within the page-text budget, and every
+    /// invisible character is still counted.
+    #[test]
+    fn repeated_form_text_stays_in_the_budget() {
+        let big = "A".repeat(100 * 1024);
+        let form = format!(
+            "/P <</ActualText ({big})>> BDC EMC BT /F1 12 Tf 12 0 0 12 300 300 Tm 3 Tr ({big}) Tj ET"
+        );
+        let pdf = pdf(&"/F Do ".repeat(100), &form);
+        page(&pdf, |it, env| {
+            let budget = 2 * 1024 * 1024 + 2 * big.len();
+            assert!(it.out.out.len() <= budget, "page text {}", it.out.out.len());
+            let kept: usize = it.invisible.iter().map(|r| r.text.len()).sum();
+            assert!(kept <= budget, "invisible text {kept}");
+            let chars: usize = it.invisible.iter().map(|r| r.chars).sum();
+            assert_eq!(chars + it.invisible_extra, 100 * big.len());
+            assert_eq!(env.text_left.get(), 0);
+        });
+    }
 }

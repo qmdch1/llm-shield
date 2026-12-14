@@ -494,6 +494,8 @@ struct PageOut {
     annots: String,
     images: Vec<ImageUse>,
     invisible: Vec<content::InvisibleRun>,
+    /// Invisible characters beyond the recorded runs (not over an image).
+    invisible_extra: usize,
 }
 
 fn strings_of(store: &Store<'_>, d: &Dict) -> Vec<(String, String)> {
@@ -612,6 +614,17 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, bytes: &[u8], offset: usize) -> Result<D
         cx.unmapped += it.unmapped;
         let images = std::mem::take(&mut it.images);
         let invisible = std::mem::take(&mut it.invisible);
+        let invisible_extra = it.invisible_extra;
+        if it.images_dropped > 0 {
+            cx.image_skipped(
+                &location,
+                &format!(
+                    "{} image uses beyond the first {}",
+                    it.images_dropped,
+                    content::MAX_IMAGE_USES
+                ),
+            );
+        }
         let text = it.into_text();
 
         // Annotations.
@@ -713,6 +726,7 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, bytes: &[u8], offset: usize) -> Result<D
             annots,
             images,
             invisible,
+            invisible_extra,
         });
     }
 
@@ -1051,7 +1065,9 @@ fn ocr_pages(
     }
     let mut jobs: Vec<(Kind, usize, usize)> = Vec::new();
     for (pi, p) in outs.iter().enumerate() {
-        let has_text = !p.text.trim().is_empty() || !p.invisible.is_empty();
+        cx.deadline.check("pdf:ocr_plan")?;
+        let has_text =
+            !p.text.trim().is_empty() || !p.invisible.is_empty() || p.invisible_extra > 0;
         let mut order: Vec<usize> = (0..p.images.len()).collect();
         order.sort_by(|&a, &b| area(p.images[b].bbox).total_cmp(&area(p.images[a].bbox)));
         let overlay = order.iter().copied().find(|&k| {
@@ -1170,7 +1186,8 @@ fn ocr_pages(
     }
     // Invisible text: OCR layer of a scan, or hidden.
     for (pi, p) in outs.iter().enumerate() {
-        if p.invisible.is_empty() {
+        cx.deadline.check("pdf:ocr_plan")?;
+        if p.invisible.is_empty() && p.invisible_extra == 0 {
             continue;
         }
         let location = format!("page {}", pi + 1);
@@ -1183,7 +1200,7 @@ fn ocr_pages(
             })
         };
         let (over, free): (Vec<_>, Vec<_>) = p.invisible.iter().partition(|r| over_image(r));
-        let free_chars: usize = free.iter().map(|r| r.chars).sum();
+        let free_chars: usize = free.iter().map(|r| r.chars).sum::<usize>() + p.invisible_extra;
         cx.hidden.add(
             "invisible text (render mode 3 / 7)",
             free_chars,
