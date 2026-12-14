@@ -1630,6 +1630,18 @@ struct Tally {
 struct Run {
     tallies: BTreeMap<&'static str, Tally>,
     failures: Vec<(String, String)>,
+    /// Peak resident set size (MiB) and the cases running then (long run).
+    peak_rss: Option<(u64, Vec<String>)>,
+}
+
+/// Resident set size of this process in MiB (`ps`; no unsafe code).
+fn rss_mib() -> Option<u64> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .ok()?;
+    let kib: u64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    Some(kib / 1024)
 }
 
 fn env_usize(name: &str, default: usize) -> usize {
@@ -1640,8 +1652,16 @@ fn env_usize(name: &str, default: usize) -> usize {
 }
 
 /// Runs `cases` cases per seed (case indices `start..start + cases`) on
-/// `threads` threads. Writes failing inputs to `out` when given.
-fn drive(seeds: &[Seed], start: usize, cases: usize, threads: usize, out: Option<&Path>) -> Run {
+/// `threads` threads. Writes failing inputs to `out` when given; samples
+/// the resident set size when `watch_rss`.
+fn drive(
+    seeds: &[Seed],
+    start: usize,
+    cases: usize,
+    threads: usize,
+    out: Option<&Path>,
+    watch_rss: bool,
+) -> Run {
     // Group seeds by format for splices.
     let mut by_format: BTreeMap<&'static str, Vec<usize>> = BTreeMap::new();
     for (i, s) in seeds.iter().enumerate() {
@@ -1663,81 +1683,151 @@ fn drive(seeds: &[Seed], start: usize, cases: usize, threads: usize, out: Option
     let run = Mutex::new(Run {
         tallies: BTreeMap::new(),
         failures: Vec::new(),
+        peak_rss: None,
     });
     let progress = AtomicUsize::new(0);
+    let running: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let done = AtomicBool::new(false);
     let t0 = Instant::now();
     std::thread::scope(|scope| {
-        for _ in 0..threads.max(1) {
-            scope.spawn(|| loop {
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                let j = next.fetch_add(1, Ordering::Relaxed);
-                let Some(&(si, c)) = jobs.get(j) else { break };
-                let s = &seeds[si];
-                let same = &by_format[s.format];
-                let local = same.iter().position(|&k| k == si).unwrap_or(0);
-                let id = format!("{}#{local}/{c}", s.format);
-                if only.as_deref().is_some_and(|o| o != id) || skip.contains(&id) {
-                    continue;
-                }
-                let mut r = Rng::for_case(&id);
-                let other = &seeds[same[r.below(same.len())]].bytes;
-                let mut b = mutate(&s.bytes, other, &mut r);
-                if let Some(w) = &s.wrap {
-                    b = w(&b);
-                }
-                let input = b.clone();
-                let res = run_case(&id, s.target, b);
-                let done = progress.fetch_add(1, Ordering::Relaxed) + 1;
-                if done.is_multiple_of(20_000) {
-                    eprintln!(
-                        "[mutation] {done} cases, {:.0} s",
-                        t0.elapsed().as_secs_f64()
-                    );
-                }
-                let mut g = run.lock().unwrap_or_else(|e| e.into_inner());
-                let t = g.tallies.entry(s.format).or_default();
-                t.cases += 1;
-                match res {
-                    Ok((outcome, took)) => {
-                        if outcome.is_ok() {
-                            t.inspected += 1;
-                        } else {
-                            t.refused += 1;
-                        }
-                        t.max = t.max.max(took);
-                        if took > Duration::from_secs(2) && t.slow.len() < 8 {
-                            t.slow.push((id, took));
+        if watch_rss {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    if let Some(mib) = rss_mib() {
+                        let mut g = run.lock().unwrap_or_else(|e| e.into_inner());
+                        if g.peak_rss.as_ref().is_none_or(|(p, _)| mib > *p) {
+                            let now = running.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                            g.peak_rss = Some((mib, now));
                         }
                     }
-                    Err(f) => {
-                        let what = match &f {
-                            Failure::Panic(m) => format!("panic: {m}"),
-                            Failure::Hang => format!("no answer within {:?}", DEADLINE + GRACE),
-                        };
-                        eprintln!("[mutation] FAILED {id}: {what}");
-                        if let Some(dir) = out {
-                            let _ = std::fs::create_dir_all(dir);
-                            let _ = std::fs::write(
-                                dir.join(format!("{}.bin", id.replace(['#', '/'], "-"))),
-                                &input,
-                            );
-                        }
-                        g.failures.push((id, what));
-                        if matches!(f, Failure::Hang) {
-                            // A runaway thread keeps a core busy: stop.
-                            stop.store(true, Ordering::Relaxed);
-                        }
-                    }
+                    std::thread::sleep(Duration::from_millis(200));
                 }
             });
         }
+        let workers: Vec<_> = (0..threads.max(1))
+            .map(|_| {
+                scope.spawn(|| {
+                    work(
+                        seeds,
+                        &jobs,
+                        &by_format,
+                        &next,
+                        &stop,
+                        &run,
+                        &progress,
+                        &running,
+                        only.as_deref(),
+                        &skip,
+                        out,
+                        t0,
+                    );
+                })
+            })
+            .collect();
+        for w in workers {
+            let _ = w.join();
+        }
+        done.store(true, Ordering::Relaxed);
     });
     run.into_inner().unwrap_or_else(|e| e.into_inner())
 }
 
+/// One worker of [`drive`]: takes jobs until none is left.
+#[allow(clippy::too_many_arguments)]
+fn work(
+    seeds: &[Seed],
+    jobs: &[(usize, usize)],
+    by_format: &BTreeMap<&'static str, Vec<usize>>,
+    next: &AtomicUsize,
+    stop: &AtomicBool,
+    run: &Mutex<Run>,
+    progress: &AtomicUsize,
+    running: &Mutex<Vec<String>>,
+    only: Option<&str>,
+    skip: &[String],
+    out: Option<&Path>,
+    t0: Instant,
+) {
+    {
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let j = next.fetch_add(1, Ordering::Relaxed);
+            let Some(&(si, c)) = jobs.get(j) else { break };
+            let s = &seeds[si];
+            let same = &by_format[s.format];
+            let local = same.iter().position(|&k| k == si).unwrap_or(0);
+            let id = format!("{}#{local}/{c}", s.format);
+            if only.is_some_and(|o| o != id) || skip.contains(&id) {
+                continue;
+            }
+            let mut r = Rng::for_case(&id);
+            let other = &seeds[same[r.below(same.len())]].bytes;
+            let mut b = mutate(&s.bytes, other, &mut r);
+            if let Some(w) = &s.wrap {
+                b = w(&b);
+            }
+            let input = b.clone();
+            running
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(id.clone());
+            let res = run_case(&id, s.target, b);
+            running
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|r| *r != id);
+            let done = progress.fetch_add(1, Ordering::Relaxed) + 1;
+            if done.is_multiple_of(20_000) {
+                eprintln!(
+                    "[mutation] {done} cases, {:.0} s",
+                    t0.elapsed().as_secs_f64()
+                );
+            }
+            let mut g = run.lock().unwrap_or_else(|e| e.into_inner());
+            let t = g.tallies.entry(s.format).or_default();
+            t.cases += 1;
+            match res {
+                Ok((outcome, took)) => {
+                    if outcome.is_ok() {
+                        t.inspected += 1;
+                    } else {
+                        t.refused += 1;
+                    }
+                    t.max = t.max.max(took);
+                    if took > Duration::from_secs(2) && t.slow.len() < 8 {
+                        t.slow.push((id, took));
+                    }
+                }
+                Err(f) => {
+                    let what = match &f {
+                        Failure::Panic(m) => format!("panic: {m}"),
+                        Failure::Hang => format!("no answer within {:?}", DEADLINE + GRACE),
+                    };
+                    eprintln!("[mutation] FAILED {id}: {what}");
+                    if let Some(dir) = out {
+                        let _ = std::fs::create_dir_all(dir);
+                        let _ = std::fs::write(
+                            dir.join(format!("{}.bin", id.replace(['#', '/'], "-"))),
+                            &input,
+                        );
+                    }
+                    g.failures.push((id, what));
+                    if matches!(f, Failure::Hang) {
+                        // A runaway thread keeps a core busy: stop.
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn report(run: &Run) {
+    if let Some((mib, ids)) = &run.peak_rss {
+        eprintln!("[mutation] peak RSS {mib} MiB while running {ids:?}");
+    }
     for (f, t) in &run.tallies {
         eprintln!(
             "[mutation] {f:8} {:7} cases, {:6} inspected, {:6} refused, slowest {:?}{}",
@@ -1775,7 +1865,14 @@ fn mutation_seeds_are_inspected() {
 #[test]
 fn mutation_short() {
     let seeds = seeds();
-    let run = drive(&seeds, 0, env_usize("SHIELD_MUTATION_SHORT", 12), 2, None);
+    let run = drive(
+        &seeds,
+        0,
+        env_usize("SHIELD_MUTATION_SHORT", 12),
+        2,
+        None,
+        false,
+    );
     report(&run);
     assert!(run.failures.is_empty(), "{:#?}", run.failures);
 }
@@ -1796,6 +1893,7 @@ fn mutation_long() {
         env_usize("SHIELD_MUTATION_CASES", 4000),
         env_usize("SHIELD_MUTATION_THREADS", 3),
         out.as_deref(),
+        true,
     );
     report(&run);
     assert!(run.failures.is_empty(), "{:#?}", run.failures);
