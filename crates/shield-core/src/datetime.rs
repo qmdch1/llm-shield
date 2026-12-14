@@ -456,8 +456,10 @@ pub fn parse_rfc3339(s: &str) -> Result<UtcDateTime, ParseError> {
     let sod = utc_secs.rem_euclid(86_400);
     let time = Time::from_hms((sod / 3600) as u8, (sod / 60 % 60) as u8, (sod % 60) as u8)
         .map_err(|_| OUT_OF_RANGE)?;
+    // A leap second on the last supported day would land after `MAX`.
     UtcDateTime::new(utc_date, time)
         .checked_add(SignedDuration::nanoseconds(i64::from(frac)))
+        .and_then(in_range)
         .ok_or(IMPOSSIBLE)
 }
 
@@ -645,6 +647,36 @@ mod tests {
     fn leap_second_is_the_next_second() {
         assert_eq!(at("2026-12-31T23:59:60.5Z"), at("2027-01-01T00:00:00.5Z"));
         assert_eq!(at("2027-01-01T08:59:60+09:00"), at("2027-01-01T00:00:00Z"));
+    }
+
+    /// Every parsed instant is inside `MIN ..= MAX`, so it round-trips
+    /// through unix milliseconds; a leap second on the last supported day
+    /// would land after `MAX`.
+    #[test]
+    fn parsed_instants_stay_in_range() {
+        for s in [
+            "+262142-12-31T23:59:60Z",
+            "+262142-12-31T23:59:60.5Z",
+            "+262143-01-01T08:59:60+09:00",
+            "+262142-12-31T23:59:59-00:01",
+            "-262144-12-31T23:59:59Z",
+        ] {
+            assert!(parse_rfc3339(s).is_err(), "{s}");
+        }
+        for s in [
+            "+262142-12-31T23:59:59.999999999Z",
+            "+262142-12-31T23:59:59Z",
+            "-262143-01-01T00:00:00Z",
+            "+262142-12-31T23:59:59+00:30",
+        ] {
+            let t = at(s);
+            assert!((MIN..=MAX).contains(&t), "{s}");
+            assert_eq!(
+                from_unix_millis(unix_millis(t)).map(unix_millis),
+                Some(unix_millis(t)),
+                "{s}"
+            );
+        }
     }
 
     #[test]
