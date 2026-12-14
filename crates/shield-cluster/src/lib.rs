@@ -90,7 +90,12 @@
 //!
 //! Expiry times are absolute: clocks must agree within 30 s (NTP);
 //! messages from a peer whose clock is further off are refused (counted,
-//! `last_error` / the peer's `rejected` counter says why). Within that
+//! `last_error` / the peer's `rejected` counter says why). A block version,
+//! release or tombstone stamped more than 5 minutes ahead of the receiving
+//! instance's clock (made while the peer's clock was wrong, then kept in
+//! its list) is refused too, in pushed changes (`invalid`) and in the
+//! comparison (skipped, logged): as the most recent version it would
+//! outrank every later change of that principal. Within that
 //! window, two changes of the same principal made on different instances
 //! closer together than their clock difference may be ordered either way
 //! (the later one by the clocks wins).

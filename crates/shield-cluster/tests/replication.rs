@@ -849,3 +849,116 @@ async fn check_and_start_report_what_cannot_work() {
         Err(ClusterError::Peer { .. })
     ));
 }
+
+/// Signed `POST /cluster/v1/changes` from `shield-1` with `changes`; the
+/// status and the counts of the answer.
+async fn push(url: &str, changes: Vec<WireChange>) -> (u16, serde_json::Value) {
+    let body = serde_json::to_vec(&ChangesRequest {
+        v: protocol::VERSION,
+        changes,
+    })
+    .unwrap();
+    let signer = Signer::new(Secret::new(SECRET.as_bytes().to_vec()).unwrap());
+    let s = signer.sign_request("shield-1", "POST", CHANGES_PATH, &body);
+    let mut headers = http::HeaderMap::new();
+    write_signed(&mut headers, &s);
+    shield_tls::install_crypto_provider();
+    let r = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(url)
+        .headers(headers)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let status = r.status().as_u16();
+    (status, r.json().await.unwrap_or_default())
+}
+
+fn wire_block(user: &str, since_ms: i64, until_ms: Option<i64>) -> WireChange {
+    WireChange::Block {
+        id: uuid::Uuid::now_v7(),
+        at_ms: since_ms,
+        block: WireBlock {
+            key: format!("user:{user}"),
+            level: 1,
+            until_ms,
+            strike_count: 0,
+            since_ms,
+            kernel: false,
+        },
+        actor: "auto".into(),
+        note: None,
+        auth_reset: false,
+    }
+}
+
+fn wire_release(user: &str, at_ms: i64) -> WireChange {
+    WireChange::Release {
+        id: uuid::Uuid::now_v7(),
+        at_ms,
+        target: format!("user:{user}"),
+        actor: "alice".into(),
+        note: None,
+        forgive: false,
+    }
+}
+
+/// A block or release stamped far ahead of this instance's clock (made by
+/// a peer whose clock was wrong at the time) is not adopted: as the most
+/// recent version it would outrank every later change of that principal,
+/// and a block would last until a time the wrong clock chose. Versions
+/// within the clock difference the cluster tolerates are adopted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn versions_far_ahead_of_the_clock_are_not_adopted() {
+    let dir = tempfile::tempdir().unwrap();
+    let ports = reserve(2).await;
+    let net = Net::new(
+        &ports.iter().map(|p| p.1).collect::<Vec<_>>(),
+        secret_file(dir.path()),
+    );
+    let mut it = ports.into_iter();
+    let (la, addr) = it.next().unwrap();
+    let a = block_list(None);
+    let na = net.start(0, la, a.clone(), None).await;
+    let url = format!("http://{addr}{CHANGES_PATH}");
+    let now = protocol::unix_ms_now();
+    let year = 365 * 24 * 3600 * 1000;
+
+    // A one-hour block made by a clock a year ahead.
+    let (st, out) = push(
+        &url,
+        vec![wire_block(
+            "ahead",
+            now + year,
+            Some(now + year + 3_600_000),
+        )],
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(out["applied"], 0, "{out}");
+    assert_eq!(out["invalid"], 1, "{out}");
+    assert!(!blocked(&a, &user_src("ahead")));
+
+    // A release made by such a clock does not shut out later blocks.
+    let (_, out) = push(&url, vec![wire_release("pinned", now + year)]).await;
+    assert_eq!(out["invalid"], 1, "{out}");
+    let (_, out) = push(&url, vec![wire_block("pinned", now, None)]).await;
+    assert_eq!(out["applied"], 1, "{out}");
+    assert!(blocked(&a, &user_src("pinned")));
+
+    // Within the tolerated clock difference: adopted.
+    let (_, out) = push(
+        &url,
+        vec![wire_block("skewed", now + 20_000, Some(now + 3_600_000))],
+    )
+    .await;
+    assert_eq!(out["applied"], 1, "{out}");
+    assert!(blocked(&a, &user_src("skewed")));
+    let (_, out) = push(&url, vec![wire_release("skewed", now + 25_000)]).await;
+    assert_eq!(out["applied"], 1, "{out}");
+    assert!(!blocked(&a, &user_src("skewed")));
+    na.shutdown(BUDGET).await;
+}

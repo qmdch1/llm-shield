@@ -264,10 +264,19 @@ impl Server {
             return Err("too many changes in one request");
         }
         let mut out = ChangesResponse::default();
+        let now = unix_ms_now();
         for wc in &req.changes {
-            let Ok(change) = wc.to_change() else {
-                out.invalid += 1;
-                continue;
+            let change = match wc.to_change_at(now) {
+                Ok(c) => c,
+                Err(why) => {
+                    out.invalid += 1;
+                    tracing::warn!(
+                        cluster_peer = %peer.name,
+                        reason = %why,
+                        "cluster change from a peer refused"
+                    );
+                    continue;
+                }
             };
             match self.blocks.apply_remote(&change, &peer.name) {
                 RemoteOutcome::Applied => out.applied += 1,

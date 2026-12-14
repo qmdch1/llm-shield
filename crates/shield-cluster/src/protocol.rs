@@ -41,6 +41,15 @@ pub const MAX_BATCH: usize = 256;
 /// A message whose timestamp differs from the receiver's clock by more is
 /// refused: the clocks of the instances must agree within this (NTP).
 pub const MAX_SKEW: Duration = Duration::from_secs(30);
+/// How far ahead of the receiver's clock a block version (`since`), a
+/// release or a tombstone may be stamped. Messages are only accepted from
+/// clocks within [`MAX_SKEW`], and a version is bumped past an older one by
+/// a millisecond at a time, so a time further ahead was made by a clock
+/// that was wrong at the time: as the most recent version it would outrank
+/// every later change of the principal (a release would shut out later
+/// blocks, a block could not be replaced and would last until the wrong
+/// clock's expiry). Such entries are refused like unreadable ones.
+pub const MAX_VERSION_AHEAD: Duration = Duration::from_secs(300);
 /// Most (rule, stage) pairs per strike.
 const MAX_RULES: usize = 64;
 /// Longest rule id / actor / note accepted (bytes).
@@ -448,6 +457,20 @@ fn from_ms(v: i64) -> Result<UtcDateTime, String> {
     datetime::from_unix_millis(v).ok_or_else(|| format!("time out of range: {v}"))
 }
 
+/// `Err` when the version time `v` is more than [`MAX_VERSION_AHEAD`]
+/// ahead of `now_ms`.
+fn not_ahead(v: i64, now_ms: i64, what: &str) -> Result<(), String> {
+    let limit = i64::try_from(MAX_VERSION_AHEAD.as_millis()).unwrap_or(i64::MAX);
+    if v > now_ms.saturating_add(limit) {
+        return Err(format!(
+            "{what} is stamped {} s ahead of this instance's clock (more than {} s)",
+            v.saturating_sub(now_ms) / 1000,
+            MAX_VERSION_AHEAD.as_secs()
+        ));
+    }
+    Ok(())
+}
+
 fn field(s: &str, what: &str) -> Result<String, String> {
     if s.len() > MAX_FIELD {
         return Err(format!("{what} longer than {MAX_FIELD} bytes"));
@@ -473,6 +496,13 @@ impl From<&BlockRecord> for WireBlock {
 }
 
 impl WireBlock {
+    /// [`WireBlock::to_record`], refused when its version (`since`) is
+    /// more than [`MAX_VERSION_AHEAD`] ahead of `now_ms`.
+    pub fn to_record_at(&self, now_ms: i64) -> Result<BlockRecord, String> {
+        not_ahead(self.since_ms, now_ms, "the block")?;
+        self.to_record()
+    }
+
     pub fn to_record(&self) -> Result<BlockRecord, String> {
         if self.level == 0 {
             return Err("block level 0".into());
@@ -498,6 +528,13 @@ impl From<&Tombstone> for WireTombstone {
 }
 
 impl WireTombstone {
+    /// [`WireTombstone::to_tombstone`], refused when it is more than
+    /// [`MAX_VERSION_AHEAD`] ahead of `now_ms`.
+    pub fn to_tombstone_at(&self, now_ms: i64) -> Result<Tombstone, String> {
+        not_ahead(self.at_ms, now_ms, "the release")?;
+        self.to_tombstone()
+    }
+
     pub fn to_tombstone(&self) -> Result<Tombstone, String> {
         Ok(Tombstone {
             key: self.key.parse()?,
@@ -554,6 +591,20 @@ impl From<&Change> for WireChange {
 }
 
 impl WireChange {
+    /// The change as received at `now_ms` (the receiver's clock), or why
+    /// it cannot be used: [`WireChange::to_change`], and a block version or
+    /// release more than [`MAX_VERSION_AHEAD`] ahead of `now_ms` is refused
+    /// (strikes and failed authentications are counted at the receiver's
+    /// time at the latest anyway).
+    pub fn to_change_at(&self, now_ms: i64) -> Result<Change, String> {
+        match self {
+            WireChange::Block { block, .. } => not_ahead(block.since_ms, now_ms, "the block")?,
+            WireChange::Release { at_ms, .. } => not_ahead(*at_ms, now_ms, "the release")?,
+            WireChange::Strike { .. } | WireChange::AuthFailure { .. } => {}
+        }
+        self.to_change()
+    }
+
     /// The change, or why it cannot be read.
     pub fn to_change(&self) -> Result<Change, String> {
         let (id, at_ms, kind) = match self {
@@ -632,8 +683,28 @@ pub fn wire_snapshot(s: &ReplicationSnapshot) -> (Vec<WireBlock>, Vec<WireTombst
     )
 }
 
+/// Reads a peer's lists received at `now_ms` (the receiver's clock);
+/// entries that cannot be read, and block versions and tombstones more than
+/// [`MAX_VERSION_AHEAD`] ahead of `now_ms`, are skipped and counted.
+pub fn read_snapshot_at(
+    blocks: &[WireBlock],
+    tombstones: &[WireTombstone],
+    now_ms: i64,
+) -> (ReplicationSnapshot, usize) {
+    let mut bad = 0usize;
+    let blocks = blocks
+        .iter()
+        .filter_map(|b| b.to_record_at(now_ms).map_err(|_| bad += 1).ok())
+        .collect();
+    let tombstones = tombstones
+        .iter()
+        .filter_map(|t| t.to_tombstone_at(now_ms).map_err(|_| bad += 1).ok())
+        .collect();
+    (ReplicationSnapshot { blocks, tombstones }, bad)
+}
+
 /// Reads a peer's lists; entries that cannot be read are skipped and
-/// counted.
+/// counted. (No clock check: see [`read_snapshot_at`].)
 pub fn read_snapshot(
     blocks: &[WireBlock],
     tombstones: &[WireTombstone],
@@ -866,5 +937,76 @@ mod tests {
                 ..block
             }))
         );
+    }
+
+    /// Block versions, releases and tombstones stamped more than
+    /// `MAX_VERSION_AHEAD` ahead of the receiver's clock are refused, in
+    /// pushed changes and in a compared list; strikes are not (the block
+    /// list counts them at its own time at the latest), and times within
+    /// the limit (or in the past) are taken.
+    #[test]
+    fn versions_far_ahead_of_the_receivers_clock_are_refused() {
+        let now = 1_765_000_000_000i64;
+        let ahead = i64::try_from(MAX_VERSION_AHEAD.as_millis()).unwrap();
+        let block = |since_ms: i64| WireBlock {
+            key: "user:u".into(),
+            level: 1,
+            until_ms: Some(since_ms.saturating_add(3_600_000)),
+            strike_count: 0,
+            since_ms,
+            kernel: false,
+        };
+        let change = |b: WireBlock| WireChange::Block {
+            id: Uuid::now_v7(),
+            at_ms: b.since_ms,
+            block: b,
+            actor: "auto".into(),
+            note: None,
+            auth_reset: false,
+        };
+        let release = |at_ms: i64| WireChange::Release {
+            id: Uuid::now_v7(),
+            at_ms,
+            target: "user:u".into(),
+            actor: "alice".into(),
+            note: None,
+            forgive: false,
+        };
+        for ok in [now - 86_400_000, now, now + 30_000, now + ahead] {
+            assert!(change(block(ok)).to_change_at(now).is_ok(), "{ok}");
+            assert!(release(ok).to_change_at(now).is_ok(), "{ok}");
+        }
+        for bad in [now + ahead + 1, now + 365 * 86_400_000, i64::MAX] {
+            assert!(change(block(bad)).to_change_at(now).is_err(), "{bad}");
+            assert!(release(bad).to_change_at(now).is_err(), "{bad}");
+            // Without the clock check (decoding only) they read.
+            if bad != i64::MAX {
+                assert!(change(block(bad)).to_change().is_ok());
+            }
+        }
+        let strike = WireChange::Strike {
+            id: Uuid::now_v7(),
+            at_ms: now + 365 * 86_400_000,
+            key: "user:u".into(),
+            rules: vec![WireRule {
+                rule: "r".into(),
+                stage: Stage::Transport,
+            }],
+        };
+        assert!(strike.to_change_at(now).is_ok());
+        let tomb = |at_ms: i64| WireTombstone {
+            key: "user:v".into(),
+            at_ms,
+        };
+        let (snap, bad) = read_snapshot_at(
+            &[block(now), block(now + ahead + 1)],
+            &[tomb(now - 1_000), tomb(now + 365 * 86_400_000)],
+            now,
+        );
+        assert_eq!(bad, 2);
+        assert_eq!(snap.blocks.len(), 1);
+        assert_eq!(snap.tombstones.len(), 1);
+        assert_eq!(datetime::unix_millis(snap.blocks[0].since), now);
+        assert_eq!(datetime::unix_millis(snap.tombstones[0].at), now - 1_000);
     }
 }

@@ -13,9 +13,9 @@ use tokio::sync::{watch, Notify};
 use tokio::time::{sleep, sleep_until, Instant};
 
 use crate::protocol::{
-    digest, read_signed, read_snapshot, unix_ms_now, write_signed, BlocksRequest, BlocksResponse,
-    ChangesRequest, ChangesResponse, Signer, WireChange, BLOCKS_PATH, CHANGES_PATH, MAX_BATCH,
-    MAX_REQUEST_BODY, MAX_RESPONSE_BODY, VERSION,
+    digest, read_signed, read_snapshot_at, unix_ms_now, write_signed, BlocksRequest,
+    BlocksResponse, ChangesRequest, ChangesResponse, Signer, WireChange, BLOCKS_PATH, CHANGES_PATH,
+    MAX_BATCH, MAX_REQUEST_BODY, MAX_RESPONSE_BODY, VERSION,
 };
 use crate::queue::Queue;
 use crate::{PeerStats, Timing};
@@ -459,9 +459,9 @@ async fn sync_once(link: &Link, peer: &Peer) -> Result<MergeOutcome, CallError> 
     if resp.same {
         return Ok(MergeOutcome::default());
     }
-    let (remote, bad) = read_snapshot(&resp.blocks, &resp.tombstones);
+    let (remote, bad) = read_snapshot_at(&resp.blocks, &resp.tombstones, unix_ms_now());
     if bad > 0 {
-        tracing::warn!(cluster_peer = %peer.name, unreadable = bad, "cluster peer sent block list entries that cannot be read; skipped");
+        tracing::warn!(cluster_peer = %peer.name, unreadable = bad, "cluster peer sent block list entries that cannot be read or are stamped too far ahead of this clock; skipped");
     }
     Ok(merge_chunked(&link.blocks, remote, &peer.name).await)
 }
