@@ -7,4 +7,5 @@ mod hardening;
 mod prompt_dlp;
 mod proxy_tool_args;
 mod snapshot;
+mod stream_cost;
 mod w4_exfil;

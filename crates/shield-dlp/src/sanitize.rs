@@ -13,7 +13,7 @@ use shield_core::{Category, Finding, InspectCtx, Method};
 
 use crate::engine::{Act, CodeRule, Hit, Scan, ScanFactory, Scanner};
 use crate::exfil::open_construct;
-use crate::util::{drive_regex, find_ci};
+use crate::util::{drive_regex, find_ci, TagFinder};
 
 pub const DETECTOR: &str = "dlp.sanitize";
 pub const RULE_SCRIPT: &str = "dlp.sanitize.script";
@@ -27,7 +27,6 @@ const JS_SCHEME: &str =
 
 struct Res {
     script_open: Regex,
-    tag: Regex,
     on_attr: Regex,
     js_attr: Regex,
     md_js: Regex,
@@ -37,8 +36,6 @@ fn res() -> &'static Res {
     static R: OnceLock<Res> = OnceLock::new();
     R.get_or_init(|| Res {
         script_open: crate::util::new_regex(r"(?i)<script\b").unwrap(),
-        tag: crate::util::new_regex(r#"<([A-Za-z][A-Za-z0-9:-]{0,31})((?:[^>"']|"[^"]*"|'[^']*'){0,2048})>"#)
-            .unwrap(),
         on_attr: crate::util::new_regex(
             r#"(?is)[\s/"']((?:on[a-z]{2,30})\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))"#,
         )
@@ -88,8 +85,11 @@ impl Scanner for SanitizeScanner {
         let mut hits = Vec::new();
         let mut open_from = None;
 
-        // <script> elements
+        // <script> elements. The closing tags and `>` after the first
+        // opening tag are located once per scan: many opening tags must not
+        // each search the next 16 KiB again.
         let mut pos = from;
+        let mut marks: Option<(Vec<usize>, Vec<usize>)> = None;
         while let Some(m) = r.script_open.find_at(buf, pos) {
             let s = m.start();
             let rest = &buf[s..];
@@ -97,8 +97,16 @@ impl Scanner for SanitizeScanner {
                 .rev()
                 .find(|&k| rest.is_char_boundary(k))
                 .unwrap_or(0);
-            let close = find_ci(&rest[..cap_end], "</script", 0)
-                .and_then(|i| rest[i..cap_end].find('>').map(|j| s + i + j + 1));
+            let (closes, gts) = marks.get_or_insert_with(|| script_marks(buf, s));
+            let next_gt = |at: usize| gts.get(gts.partition_point(|&g| g < at)).copied();
+            // First `</script` that fits in the cap, then its `>` in the cap.
+            let close = closes
+                .get(closes.partition_point(|&c| c < s))
+                .copied()
+                .filter(|&c| c + "</script".len() <= s + cap_end)
+                .and_then(next_gt)
+                .filter(|&g| g < s + cap_end)
+                .map(|g| g + 1);
             match close {
                 Some(end) => {
                     hits.push(self.hit(RULE_SCRIPT, s, end, "", "<script> element"));
@@ -110,26 +118,29 @@ impl Scanner for SanitizeScanner {
                         break;
                     }
                     // no closing tag in range: disarm only the opening tag
-                    let tag_end = rest.find('>').map_or(m.end(), |j| s + j + 1);
+                    let tag_end = next_gt(s).map_or(m.end(), |g| g + 1);
                     hits.push(self.hit(RULE_SCRIPT, s, tag_end, "", "unterminated <script> tag"));
                     pos = tag_end;
                 }
             }
         }
 
-        // event handlers / javascript: URLs inside tags
-        let mut found = Vec::new();
-        drive_regex(
-            &r.tag,
-            buf,
-            from,
-            |c| {
-                let m = c.get(0)?;
-                let attrs = c.get(2)?;
-                let base = attrs.start();
-                let mut local = Vec::new();
-                for a in r.on_attr.captures_iter(attrs.as_str()) {
-                    let g = a.get(1)?;
+        // event handlers / javascript: URLs inside tags. A tag without
+        // either rules out every later tag inside its attributes that closes
+        // at the same `>`: their attributes are a suffix of its own.
+        let mut tags = TagFinder::new(buf);
+        let mut clean_to: Option<usize> = None;
+        let mut pos = from;
+        while let Some(t) = tags.next_from(pos) {
+            if clean_to == Some(t.end) {
+                pos = t.start + 1;
+                continue;
+            }
+            let attrs = &buf[t.attrs.clone()];
+            let base = t.attrs.start;
+            let mut local = Vec::new();
+            for a in r.on_attr.captures_iter(attrs) {
+                if let Some(g) = a.get(1) {
                     local.push(self.hit(
                         RULE_EVENT_HANDLER,
                         base + g.start(),
@@ -138,26 +149,26 @@ impl Scanner for SanitizeScanner {
                         "inline event handler",
                     ));
                 }
-                for a in r.js_attr.captures_iter(attrs.as_str()) {
-                    let g = a.get(1)?;
-                    let name = a.get(2)?.as_str().to_string();
+            }
+            for a in r.js_attr.captures_iter(attrs) {
+                if let (Some(g), Some(name)) = (a.get(1), a.get(2)) {
                     local.push(self.hit(
                         RULE_JS_URL,
                         base + g.start(),
                         base + g.end(),
-                        &format!("{name}=\"#\""),
+                        &format!("{}=\"#\"", name.as_str()),
                         "script URL in attribute",
                     ));
                 }
-                if local.is_empty() {
-                    return None;
-                }
-                found.extend(local);
-                Some((m.end(), ()))
-            },
-            &mut Vec::new(),
-        );
-        hits.extend(found);
+            }
+            if local.is_empty() {
+                clean_to = Some(t.end);
+                pos = t.start + 1;
+            } else {
+                hits.extend(local);
+                pos = t.end;
+            }
+        }
 
         // markdown links with script URLs
         let mut found = Vec::new();
@@ -187,6 +198,24 @@ impl Scanner for SanitizeScanner {
         }
         Scan { hits, open_from }
     }
+}
+
+/// Byte offsets, at or after `start`, of every `</script` (any case) and of
+/// every `>` in `buf`, in order.
+fn script_marks(buf: &str, start: usize) -> (Vec<usize>, Vec<usize>) {
+    let mut closes = Vec::new();
+    let mut at = start;
+    while let Some(i) = find_ci(buf, "</script", at) {
+        closes.push(i);
+        at = i + 1;
+    }
+    let gts = buf.as_bytes()[start..]
+        .iter()
+        .enumerate()
+        .filter(|&(_, &b)| b == b'>')
+        .map(|(i, _)| start + i)
+        .collect();
+    (closes, gts)
 }
 
 pub fn factory(

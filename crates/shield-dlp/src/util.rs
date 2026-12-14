@@ -281,6 +281,148 @@ pub fn new_regex(pat: &str) -> Result<regex::Regex, regex::Error> {
         .build()
 }
 
+// ---------------------------------------------------------------- HTML tags
+
+/// Most attribute units (a character outside quotes, or a whole quoted
+/// value) between a tag's name and its `>`.
+pub const MAX_TAG_UNITS: u32 = 2048;
+
+/// A tag `<name attrs>` (byte offsets into the scanned text).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tag {
+    pub start: usize,
+    pub end: usize,
+    pub name: std::ops::Range<usize>,
+    pub attrs: std::ops::Range<usize>,
+}
+
+/// What is known about the attribute walk from a position (outside quotes).
+#[derive(Debug, Clone, Copy)]
+enum Walk {
+    /// The tag closes at the `>` at this offset, this many units later.
+    End(usize, u32),
+    /// No `>` follows (end of text, or a quote that is never closed).
+    Fail,
+    /// After `units` units the walk is at `at` (nothing known past it).
+    Cut { at: usize, units: u32 },
+}
+
+/// Finds tags exactly as the regex
+/// `<([A-Za-z][A-Za-z0-9:-]{0,31})((?:[^>"']|"[^"]*"|'[^']*'){0,2048})>`
+/// matches them at each start, in time (near) linear in the text for all
+/// starts together.
+///
+/// The regex's counted repetition defeats the lazy DFA on text with many
+/// `<` (every start is a thread with its own count), so each search ran
+/// on the PikeVM at thousands of steps per byte. The walk over the
+/// attributes is deterministic (the next `>` outside quotes; a quote
+/// spans to the next equal quote), and walks from different starts merge
+/// once they reach the same position: results are memoized per position
+/// (with path compression), and only the cap on units depends on the
+/// start.
+pub struct TagFinder<'a> {
+    buf: &'a str,
+    memo: std::collections::HashMap<usize, Walk>,
+}
+
+impl<'a> TagFinder<'a> {
+    pub fn new(buf: &'a str) -> Self {
+        Self {
+            buf,
+            memo: std::collections::HashMap::new(),
+        }
+    }
+
+    /// The tag starting at byte `s`, if the regex matches there.
+    pub fn at(&mut self, s: usize) -> Option<Tag> {
+        let b = self.buf.as_bytes();
+        if b.get(s) != Some(&b'<') || !b.get(s + 1).is_some_and(u8::is_ascii_alphabetic) {
+            return None;
+        }
+        let name_len = 1 + b[s + 2..]
+            .iter()
+            .take(31)
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b':' | b'-'))
+            .count();
+        let a = s + 1 + name_len;
+        match self.walk(a) {
+            Walk::End(g, units) if units <= MAX_TAG_UNITS => Some(Tag {
+                start: s,
+                end: g + 1,
+                name: s + 1..a,
+                attrs: a..g,
+            }),
+            _ => None,
+        }
+    }
+
+    /// The first tag starting at or after byte `pos`.
+    pub fn next_from(&mut self, mut pos: usize) -> Option<Tag> {
+        while pos < self.buf.len() {
+            let s = pos + self.buf.as_bytes()[pos..].iter().position(|&c| c == b'<')?;
+            if let Some(t) = self.at(s) {
+                return Some(t);
+            }
+            pos = s + 1;
+        }
+        None
+    }
+
+    /// Walks the attributes from `a` (at most past [`MAX_TAG_UNITS`]).
+    fn walk(&mut self, a: usize) -> Walk {
+        let b = self.buf.as_bytes();
+        let mut i = a;
+        let mut used: u32 = 0;
+        // Positions passed, with the units used up to them.
+        let mut path: Vec<(usize, u32)> = Vec::new();
+        let outcome = loop {
+            if used > MAX_TAG_UNITS {
+                break Walk::Cut { at: i, units: used };
+            }
+            if let Some(w) = self.memo.get(&i).copied() {
+                match w {
+                    Walk::End(g, u) => break Walk::End(g, used + u),
+                    Walk::Fail => break Walk::Fail,
+                    Walk::Cut { at, units } => {
+                        path.push((i, used));
+                        used += units;
+                        i = at;
+                        continue;
+                    }
+                }
+            }
+            path.push((i, used));
+            match b.get(i) {
+                None => break Walk::Fail,
+                Some(b'>') => break Walk::End(i, used),
+                Some(&q @ (b'"' | b'\'')) => match b[i + 1..].iter().position(|&c| c == q) {
+                    Some(k) => {
+                        used += 1;
+                        i += k + 2;
+                    }
+                    None => break Walk::Fail,
+                },
+                Some(_) => {
+                    used += 1;
+                    i += self.buf[i..].chars().next().map_or(1, char::len_utf8);
+                }
+            }
+        };
+        for (pos, u) in path {
+            let w = match outcome {
+                Walk::End(g, total) => Walk::End(g, total - u),
+                Walk::Fail => Walk::Fail,
+                Walk::Cut { at, units } => Walk::Cut {
+                    at,
+                    units: units - u,
+                },
+            };
+            self.memo.insert(pos, w);
+        }
+        outcome
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,5 +466,59 @@ mod tests {
     fn ci_find() {
         assert_eq!(find_ci("xx</ScRiPt>", "</script", 0), Some(2));
         assert_eq!(find_ci("abc", "abcd", 0), None);
+    }
+
+    /// The tag finder gives the regex's matches, start by start.
+    #[test]
+    fn tag_finder_matches_the_regex() {
+        let re = regex::Regex::new(
+            r#"^<([A-Za-z][A-Za-z0-9:-]{0,31})((?:[^>"']|"[^"]*"|'[^']*'){0,2048})>"#,
+        )
+        .unwrap();
+        let pieces = [
+            "<", ">", "\"", "'", "a", "img", " ", "=", "src", "on", "x", "é", "\n", "<a ",
+            "<script", "</", "-", ":", "9",
+        ];
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut texts: Vec<String> = vec![
+            "<a href=\"x>y\" b='c'>".into(),
+            format!("<a {}>", "x".repeat(2048)),
+            format!("<a {}>", "x".repeat(2047)),
+            format!("<a {}>", "x".repeat(2046)),
+            format!("{}>", "<a ".repeat(1500)),
+            format!("<{}x>", "a".repeat(40)),
+            "<a \"unclosed> <b>".into(),
+        ];
+        for _ in 0..400 {
+            let n = (next() % 60) as usize;
+            texts.push(
+                (0..n)
+                    .map(|_| pieces[(next() % pieces.len() as u64) as usize])
+                    .collect(),
+            );
+        }
+        for t in &texts {
+            // Memoized walks must not depend on the order of the starts.
+            let forward: Vec<usize> = t.char_indices().map(|(i, _)| i).collect();
+            let backward: Vec<usize> = forward.iter().rev().copied().collect();
+            for order in [forward, backward] {
+                let mut f = TagFinder::new(t);
+                for s in order {
+                    let want = re.captures(&t[s..]).map(|c| Tag {
+                        start: s,
+                        end: s + c.get(0).unwrap().end(),
+                        name: s + c.get(1).unwrap().start()..s + c.get(1).unwrap().end(),
+                        attrs: s + c.get(2).unwrap().start()..s + c.get(2).unwrap().end(),
+                    });
+                    assert_eq!(f.at(s), want, "{t:?} at {s}");
+                }
+            }
+        }
     }
 }

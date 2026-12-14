@@ -35,7 +35,7 @@ use shield_config::DlpAction;
 use shield_core::{Category, Finding, InspectCtx, Method};
 
 use crate::engine::{Act, CodeRule, Hit, Scan, ScanFactory, Scanner};
-use crate::util::{drive_regex, entropy};
+use crate::util::{drive_regex, entropy, TagFinder};
 
 pub const DETECTOR: &str = "dlp.exfil";
 pub const RULE_MD_IMAGE: &str = "dlp.exfil.md_image";
@@ -74,7 +74,6 @@ impl Allowlist {
 }
 
 struct Res {
-    tag: Regex,
     attr: Regex,
     css: Regex,
     mermaid: Regex,
@@ -86,8 +85,6 @@ struct Res {
 fn res() -> &'static Res {
     static R: OnceLock<Res> = OnceLock::new();
     R.get_or_init(|| Res {
-        tag: crate::util::new_regex(r#"<([A-Za-z][A-Za-z0-9:-]{0,31})((?:[^>"']|"[^"]*"|'[^']*'){0,2048})>"#)
-            .unwrap(),
         attr: crate::util::new_regex(
             r#"(?is)(?:^|[\s/"'])(src|href|xlink:href|data|action|formaction|poster|background|srcset|ping)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#,
         )
@@ -724,11 +721,14 @@ impl ExfilScanner {
                 worst = Some(j);
             }
         };
-        for c in r.tag.captures_iter(doc) {
-            if let Some((_, j)) = self.judge_tag(&c[1], c.get(2).map_or("", |a| a.as_str()), depth)
+        let mut tags = TagFinder::new(doc);
+        let mut pos = 0;
+        while let Some(t) = tags.next_from(pos) {
+            if let Some((_, j)) = self.judge_tag(&doc[t.name.clone()], &doc[t.attrs.clone()], depth)
             {
                 consider(j);
             }
+            pos = t.end;
         }
         for c in r.css.captures_iter(doc) {
             let raw = &c[1];
@@ -1242,27 +1242,25 @@ impl Scanner for ExfilScanner {
         }
 
         // HTML tags
-        let mut found = Vec::new();
-        drive_regex(
-            &r.tag,
-            buf,
-            from,
-            |c| {
-                let m = c.get(0)?;
-                let mut tmp = Vec::new();
-                self.scan_tag(
-                    m.start(),
-                    m.end(),
-                    &c[1],
-                    c.get(2).map_or("", |a| a.as_str()),
-                    &mut tmp,
-                );
-                let h = tmp.pop()?;
-                Some((m.end(), h))
-            },
-            &mut found,
-        );
-        hits.extend(found);
+        let mut tags = TagFinder::new(buf);
+        let mut pos = from;
+        while let Some(t) = tags.next_from(pos) {
+            let mut tmp = Vec::new();
+            self.scan_tag(
+                t.start,
+                t.end,
+                &buf[t.name.clone()],
+                &buf[t.attrs.clone()],
+                &mut tmp,
+            );
+            match tmp.pop() {
+                Some(h) => {
+                    hits.push(h);
+                    pos = t.end;
+                }
+                None => pos = t.start + 1,
+            }
+        }
 
         // CSS url()/@import, mermaid click
         for (re, rule) in [(&r.css, RULE_CSS_URL), (&r.mermaid, RULE_MERMAID)] {

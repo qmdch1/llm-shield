@@ -154,10 +154,24 @@ pub trait Scanner: Send {
     }
 }
 
+/// While more than this many bytes are held back (an open construct such as
+/// an unterminated `<script>` or PEM block, a hit that may still grow),
+/// a feed is scanned only once the text added since the last scan is at
+/// least 1/[`RESCAN_DIVISOR`] of the held text. Scanning a held window
+/// again for every small chunk made a stream quadratic in the window (a
+/// 16 KiB window re-read for every 32 chars); deferred, each byte is
+/// scanned a bounded number of times. Nothing is released while text is
+/// held, so the output is the same, only found a few chunks later.
+const DEFER_HELD_BYTES: usize = 2048;
+/// See [`DEFER_HELD_BYTES`].
+const RESCAN_DIVISOR: usize = 8;
+
 /// Generic hold-back inspector around a [`Scanner`].
 pub struct Windowed<S: Scanner> {
     scanner: S,
     buf: String,
+    /// Bytes at the end of `buf` fed since the last scan.
+    unscanned: usize,
     tail_len: usize,
     abs_base: usize,
     holdback: usize,
@@ -186,6 +200,7 @@ impl<S: Scanner> Windowed<S> {
         Self {
             scanner,
             buf: String::new(),
+            unscanned: 0,
             tail_len: 0,
             abs_base: 0,
             holdback,
@@ -365,10 +380,17 @@ impl<S: Scanner> ResponseInspector for Windowed<S> {
             return InspectOutcome::blocked(Vec::new());
         }
         self.buf.push_str(chunk);
+        self.unscanned += chunk.len();
+        let held = self.buf.len() - self.tail_len - self.unscanned;
+        if held > DEFER_HELD_BYTES && self.unscanned * RESCAN_DIVISOR < held {
+            return InspectOutcome::default();
+        }
+        self.unscanned = 0;
         self.process(false)
     }
 
     fn finish(&mut self) -> InspectOutcome {
+        self.unscanned = 0;
         let out = self.process(true);
         self.buf.clear();
         self.tail_len = 0;
