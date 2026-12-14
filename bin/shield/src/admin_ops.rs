@@ -1833,9 +1833,9 @@ fn load_config(path: &Path) -> anyhow::Result<Config> {
 /// [`load_config`] of text already read from `path`.
 fn parse_config(path: &Path, text: &str) -> anyhow::Result<Config> {
     const PLACEHOLDER: &str = "unset-in-this-shell-for-shield-admin-commands";
-    match Config::from_yaml_str(text) {
+    match crate::fsafe::parse_config(text) {
         Ok(c) => Ok(c),
-        Err(e @ shield_config::ConfigError::Env(_)) => Config::from_yaml_str_with(text, |k| {
+        Err(e @ shield_config::ConfigError::Env(_)) => crate::fsafe::parse_config_with(text, |k| {
             Some(std::env::var(k).unwrap_or_else(|_| PLACEHOLDER.into()))
         })
         .map_err(|_| anyhow!("loading {}: {e}", path.display())),

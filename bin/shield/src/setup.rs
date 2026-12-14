@@ -299,7 +299,7 @@ impl ConfigDoc {
     /// temporary name, for changes that write more than this file.
     fn stage(&self) -> anyhow::Result<(Config, crate::fsafe::Staged)> {
         let text = self.render()?;
-        let cfg = Config::from_yaml_str(&text).map_err(|e| {
+        let cfg = crate::fsafe::parse_config(&text).map_err(|e| {
             anyhow::anyhow!(
                 "the change would make {} invalid; file left unchanged:\n{e}",
                 self.path.display()

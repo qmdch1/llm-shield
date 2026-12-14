@@ -137,7 +137,8 @@ pub fn read_to_string_limited(path: &Path, max: u64) -> io::Result<String> {
 }
 
 /// A configuration file: [`read_to_string_limited`] with
-/// [`MAX_CONFIG_BYTES`], then parsed and validated like `Config::load`.
+/// [`MAX_CONFIG_BYTES`], then parsed and validated like `Config::load`
+/// ([`parse_config`]).
 pub fn load_config(path: &Path) -> Result<shield_config::Config, shield_config::ConfigError> {
     let text = read_to_string_limited(path, MAX_CONFIG_BYTES).map_err(|source| {
         shield_config::ConfigError::Io {
@@ -145,7 +146,49 @@ pub fn load_config(path: &Path) -> Result<shield_config::Config, shield_config::
             source,
         }
     })?;
-    shield_config::Config::from_yaml_str(&text)
+    parse_config(&text)
+}
+
+/// `Config::from_yaml_str`, with the key and the line in a YAML error.
+pub fn parse_config(text: &str) -> Result<shield_config::Config, shield_config::ConfigError> {
+    parse_config_with(text, |k| std::env::var(k).ok())
+}
+
+/// [`parse_config`] with a custom variable lookup.
+pub fn parse_config_with(
+    text: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<shield_config::Config, shield_config::ConfigError> {
+    match shield_config::Config::from_yaml_str_with(text, lookup) {
+        Err(shield_config::ConfigError::Yaml(e)) => {
+            Err(shield_config::ConfigError::Yaml(locate(text, e)))
+        }
+        r => r,
+    }
+}
+
+/// The configuration is parsed, interpolated (`${VAR}`) and then
+/// deserialized, which loses the key path and the line of a type error or
+/// an unknown key ("unknown field `apii`"). Deserializing the text itself
+/// finds them ("listen: unknown field `apii`, ... at line 3 column 3");
+/// that error is used when it reports the same problem.
+fn locate(text: &str, e: serde_yaml::Error) -> serde_yaml::Error {
+    if e.location().is_some() {
+        return e;
+    }
+    let plain = e.to_string();
+    match serde_yaml::from_str::<shield_config::Config>(text) {
+        Err(direct) => {
+            let d = direct.to_string();
+            let core = d.split_once(" at line ").map_or(d.as_str(), |(a, _)| a);
+            if core == plain || core.ends_with(&format!(": {plain}")) {
+                direct
+            } else {
+                e
+            }
+        }
+        Ok(_) => e,
+    }
 }
 
 /// Writes `contents` to `path`, readable only by its owner, atomically
@@ -1203,6 +1246,42 @@ pub(crate) mod tests {
         assert!(err.contains("writable by every user"), "{err}");
         let mut f = std::fs::File::create(dir.path().join("probe")).unwrap();
         f.write_all(b"x").unwrap();
+    }
+
+    /// A configuration error names the key and the line (an upgrade that
+    /// left a key the new version does not know, a typo).
+    #[test]
+    fn configuration_errors_name_the_key_and_the_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("shield.yaml");
+        for (yaml, want) in [
+            (
+                "upstream: { url: 'http://127.0.0.1:1' }\nlisten:\n  apii: '0.0.0.0:1'\n",
+                "invalid YAML: listen: unknown field `apii`, expected one of",
+            ),
+            (
+                "upstream: { url: 'http://127.0.0.1:1' }\ninbound:\n  max_body_kb: lots\n",
+                "invalid YAML: inbound.max_body_kb: invalid type: string \"lots\", expected usize at line 3 column 16",
+            ),
+            (
+                "upstream: { url: 'http://127.0.0.1:1' }\nmode: shadoww\n",
+                "invalid YAML: mode: unknown variant `shadoww`, expected `enforce` or `shadow` at line 2 column 7",
+            ),
+        ] {
+            std::fs::write(&p, yaml).unwrap();
+            let e = load_config(&p).unwrap_err().to_string();
+            assert!(e.starts_with(want), "{e}");
+            assert!(e.contains(" at line "), "{e}");
+        }
+        // A value that only fails after `${VAR}` was replaced keeps the
+        // message of the interpolated value.
+        let e = parse_config_with(
+            "upstream: { url: 'http://127.0.0.1:1' }\ninbound:\n  max_body_kb: ${N}\n",
+            |_| Some("many".into()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("\"many\""), "{e}");
     }
 
     /// Relative paths, `..`, links in trusted directories.
