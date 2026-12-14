@@ -456,3 +456,14 @@ fn listener_clashes_and_reserved_admin_ids_are_reported() {
     // Without listen.admin the token ids are not looked at here.
     load("admin: { tokens: [ { id: env, sha256: '0000000000000000000000000000000000000000000000000000000000000001' } ] }\n").unwrap();
 }
+
+/// A file saved with a UTF-8 byte-order mark (Windows editors) is the
+/// same configuration; it was refused as "more than one document".
+#[test]
+fn a_leading_byte_order_mark_is_ignored() {
+    let c = Config::from_yaml_str_with(&format!("\u{feff}{MIN}mode: shadow\n"), |_| None)
+        .expect("loads");
+    assert_eq!(c.mode, shield_config::Mode::Shadow);
+    // Only a leading one: elsewhere it stays part of the text.
+    assert!(Config::from_yaml_str_with(&format!("{MIN}\u{feff}mode: shadow\n"), |_| None).is_err());
+}

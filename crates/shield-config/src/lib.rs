@@ -70,6 +70,9 @@ impl Config {
         text: &str,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, ConfigError> {
+        // A UTF-8 byte-order mark (Windows editors save one) starts the
+        // stream; the parser would take it for a second document.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut value: serde_yaml::Value = serde_yaml::from_str(text)?;
         interpolate::interpolate_value(&mut value, &lookup).map_err(ConfigError::Env)?;
         let mut cfg: Config = serde_yaml::from_value(value)?;
