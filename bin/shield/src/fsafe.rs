@@ -191,6 +191,23 @@ fn locate(text: &str, e: serde_yaml::Error) -> serde_yaml::Error {
     }
 }
 
+/// The owner of `path` when it is another account than root and this
+/// process' user (the service account's configuration checked by root):
+/// whoever that is chooses every address and `${VAR}` reference in it.
+pub fn foreign_owner(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let uid = std::fs::metadata(path).ok()?.uid();
+        (!Trust::process().owner_ok(uid)).then_some(uid)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// Writes `contents` to `path`, readable only by its owner, atomically
 /// (see the module docs). Missing parent directories are created. A
 /// symbolic link or a directory at `path` and a world-writable directory
