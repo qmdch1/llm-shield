@@ -802,6 +802,38 @@ struct DedupWindow {
     samples: Vec<String>,
 }
 
+impl DedupWindow {
+    /// The digest of a window that folded something (`end`: when it closed).
+    fn digest(
+        self,
+        target_id: String,
+        dedup_key: String,
+        end: UtcDateTime,
+    ) -> Option<DigestRecord> {
+        (self.suppressed > 0).then_some(DigestRecord {
+            target_id,
+            severity: self.severity,
+            dedup_key,
+            suppressed: self.suppressed,
+            window_start: self.start,
+            window_end: end,
+            sample_event_ids: self.samples,
+        })
+    }
+}
+
+/// Most dedup windows kept at once, over all targets (one per target and
+/// principal / category per `notify.dedup_window_s`; about 0.5 KiB each).
+/// Principals are client-controlled (every source address of an IPv6
+/// prefix is one), so without a bound the table grows with the event rate.
+/// When it is full, closed windows are flushed first, then the oldest
+/// tenth of the open ones is closed early: their digests are queued at
+/// once (nothing folded is lost) and those principals may notify again
+/// before their window would have ended, still under the per-target rate
+/// limit. A constant until it needs tuning (proposed key:
+/// `notify.max_dedup_windows`).
+const MAX_DEDUP_WINDOWS: usize = 10_000;
+
 #[derive(Debug, Clone, Copy)]
 struct Bucket {
     tokens: f64,
@@ -941,6 +973,65 @@ fn dedup_key(d: &DueDelivery) -> String {
         .or_else(|| d.client_ip.as_ref().map(|i| format!("ip:{i}")))
         .unwrap_or_else(|| "-".into());
     format!("{who}|{}", d.category.as_deref().unwrap_or("-"))
+}
+
+/// Removes the windows of `map` that closed by `now` and returns the
+/// digests of those that folded something (`key` names the digest).
+fn take_closed(
+    map: &mut HashMap<(String, String), DedupWindow>,
+    window: SignedDuration,
+    now: UtcDateTime,
+    key: &dyn Fn(&str) -> String,
+) -> Vec<DigestRecord> {
+    let closed: Vec<_> = map
+        .iter()
+        .filter(|(_, w)| now - w.start >= window)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut out = Vec::new();
+    for k in closed {
+        let Some(w) = map.remove(&k) else { continue };
+        let end = datetime::saturating_add(w.start, window);
+        out.extend(w.digest(k.0, key(&k.1), end));
+    }
+    out
+}
+
+/// Frees room in a full dedup table ([`MAX_DEDUP_WINDOWS`]): closed windows
+/// first, then the oldest tenth of the open ones, closed early at `now`.
+/// Returns the digests of the removed windows that folded something.
+fn make_room(
+    map: &mut HashMap<(String, String), DedupWindow>,
+    window: SignedDuration,
+    now: UtcDateTime,
+) -> Vec<DigestRecord> {
+    let mut out = take_closed(map, window, now, &|k| k.to_string());
+    if map.len() < MAX_DEDUP_WINDOWS {
+        return out;
+    }
+    let mut by_age: Vec<(UtcDateTime, (String, String))> =
+        map.iter().map(|(k, w)| (w.start, k.clone())).collect();
+    let n = (MAX_DEDUP_WINDOWS / 10).max(1).min(by_age.len());
+    by_age.select_nth_unstable_by(n - 1, |a, b| a.0.cmp(&b.0));
+    by_age.truncate(n);
+    for (_, k) in by_age {
+        let Some(w) = map.remove(&k) else { continue };
+        out.extend(w.digest(k.0, k.1, now));
+    }
+    static FULL: std::sync::OnceLock<LogThrottle> = std::sync::OnceLock::new();
+    if let Some(suppressed) = FULL
+        .get_or_init(|| LogThrottle::new(Duration::from_secs(60)))
+        .admit()
+    {
+        tracing::warn!(
+            max = MAX_DEDUP_WINDOWS,
+            closed_early = n,
+            suppressed,
+            "notify dedup table full (many distinct principals within the dedup window); the \
+             oldest windows were closed early and their digests sent"
+        );
+    }
+    out
 }
 
 /// Host of a URL for messages (never the path: it can be a credential).
@@ -1169,6 +1260,7 @@ impl Notifier {
     /// is backed off.
     async fn housekeeping(&self) -> bool {
         self.flush_digests();
+        self.prune_target_state();
         if self.backoff_remaining().is_some() {
             return false;
         }
@@ -1177,6 +1269,32 @@ impl Notifier {
             return false;
         }
         true
+    }
+
+    /// Drops circuit-breaker and rate-limit state of targets that no longer
+    /// exist (removed from the config or through the admin API), so these
+    /// per-target maps stay bounded by the targets that do.
+    fn prune_target_state(&self) {
+        let ids: HashSet<String> = self
+            .inner
+            .store
+            .targets()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        let mut breakers = self
+            .inner
+            .breakers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if breakers.len() > ids.len() {
+            breakers.retain(|k, _| ids.contains(k));
+        }
+        drop(breakers);
+        let mut buckets = self.inner.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if buckets.len() > ids.len() {
+            buckets.retain(|k, _| ids.contains(k));
+        }
     }
 
     /// Caps undelivered rows per target (drops the oldest lowest-severity).
@@ -1500,30 +1618,47 @@ impl Notifier {
         }
         let key = dedup_key(d);
         let sev = d.severity.parse::<Severity>().unwrap_or_default();
-        let mut g = self.inner.dedup.lock().unwrap_or_else(|e| e.into_inner());
-        let k = (d.target_id.clone(), key);
-        match g.get_mut(&k) {
-            Some(w) if now - w.start < dedup_window => {
-                w.suppressed += 1;
-                w.severity = w.severity.max(sev);
-                if w.samples.len() < 10 {
-                    w.samples.push(d.event_id.clone());
+        let mut evicted = Vec::new();
+        let suppressed = {
+            let mut g = self.inner.dedup.lock().unwrap_or_else(|e| e.into_inner());
+            let k = (d.target_id.clone(), key);
+            match g.get_mut(&k) {
+                Some(w) if now - w.start < dedup_window => {
+                    w.suppressed += 1;
+                    w.severity = w.severity.max(sev);
+                    if w.samples.len() < 10 {
+                        w.samples.push(d.event_id.clone());
+                    }
+                    true
                 }
-                true
+                _ => {
+                    if !g.contains_key(&k) && g.len() >= MAX_DEDUP_WINDOWS {
+                        evicted = make_room(&mut g, dedup_window, now);
+                    }
+                    if let Some(old) = g.insert(
+                        k.clone(),
+                        DedupWindow {
+                            start: now,
+                            severity: sev,
+                            suppressed: 0,
+                            samples: Vec::new(),
+                        },
+                    ) {
+                        // The key's previous window has closed: its digest
+                        // goes out now instead of being overwritten.
+                        let end = datetime::saturating_add(old.start, dedup_window);
+                        evicted.extend(old.digest(k.0, k.1, end));
+                    }
+                    false
+                }
             }
-            _ => {
-                g.insert(
-                    k,
-                    DedupWindow {
-                        start: now,
-                        severity: sev,
-                        suppressed: 0,
-                        samples: Vec::new(),
-                    },
-                );
-                false
+        };
+        for rec in evicted {
+            if let Err(e) = self.inner.history.record_digest(rec) {
+                tracing::error!(error = %e, "failed to queue digest");
             }
         }
+        suppressed
     }
 
     /// Per-target token bucket for first attempts of foldable events;
@@ -1580,26 +1715,7 @@ impl Notifier {
                         window: SignedDuration,
                         key: &dyn Fn(&str) -> String| {
             let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
-            let keys: Vec<_> = g
-                .iter()
-                .filter(|(_, w)| now - w.start >= window)
-                .map(|(k, _)| k.clone())
-                .collect();
-            for k in keys {
-                let Some(w) = g.remove(&k) else { continue };
-                if w.suppressed == 0 {
-                    continue;
-                }
-                out.push(DigestRecord {
-                    target_id: k.0,
-                    severity: w.severity,
-                    dedup_key: key(&k.1),
-                    suppressed: w.suppressed,
-                    window_start: w.start,
-                    window_end: datetime::saturating_add(w.start, window),
-                    sample_event_ids: w.samples,
-                });
-            }
+            out.extend(take_closed(&mut g, window, now, key));
         };
         let settings = self.inner.settings.load_full();
         take(&self.inner.dedup, settings.dedup_window, &|k| k.to_string());
@@ -2120,6 +2236,142 @@ mod tests {
         for ip in ["10.1.2.3", "192.168.1.9", "fd12::7", "::ffff:10.0.0.1"] {
             assert!(p.ip_allowed(ip.parse().unwrap()), "{ip}");
         }
+    }
+
+    async fn memory_notifier(targets: Vec<NotifyTarget>, dedup_s: u64) -> Notifier {
+        let (sink, _handle) = shield_history::start_with(
+            &shield_config::HistoryConfig {
+                url: "sqlite::memory:".into(),
+                ..Default::default()
+            },
+            shield_history::HistoryOptions {
+                retention_interval: None,
+                checkpoint_interval: None,
+                maintenance_interval: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        sink.store().sync_config_targets(&targets).await.unwrap();
+        let cfg = NotifyConfig {
+            dedup_window_s: dedup_s,
+            targets,
+            ..Default::default()
+        };
+        Notifier::new(&cfg, sink, NotifyOptions::default()).unwrap()
+    }
+
+    fn config_target(url: &str) -> NotifyTarget {
+        NotifyTarget {
+            url: url.into(),
+            min_severity: None,
+            types: Vec::new(),
+            secret: None,
+            format: None,
+        }
+    }
+
+    fn due(target: &str, n: usize, ip: &str) -> DueDelivery {
+        DueDelivery {
+            id: format!("d{n}"),
+            event_id: format!("evt_{n}"),
+            target_id: target.into(),
+            target_url: "https://hooks.example.com/x".into(),
+            secret: None,
+            attempts: 0,
+            created_at_ms: 0,
+            event_type: "inbound.blocked".into(),
+            severity: "high".into(),
+            payload: "{}".into(),
+            key_id: None,
+            user_id: None,
+            client_ip: Some(ip.into()),
+            category: Some("prompt_injection".into()),
+            block_target: None,
+            block_level: None,
+            next_attempt_at_ms: 0,
+            secret_error: None,
+        }
+    }
+
+    /// The dedup table holds one window per target and principal: requests
+    /// from ever new source addresses (an IPv6 prefix) cannot grow it past
+    /// its bound. When it is full the oldest windows are closed early: what
+    /// they folded is sent as a digest at once, nothing is lost, and recent
+    /// principals keep being folded.
+    #[tokio::test]
+    async fn dedup_table_is_bounded_and_eviction_keeps_the_counts() {
+        const BOUND: usize = MAX_DEDUP_WINDOWS;
+        let url = "https://hooks.example.com/soc";
+        let n = memory_notifier(vec![config_target(url)], 300).await;
+        let t = shield_history::config_target_id(url);
+        let start = n.now();
+        let at = |ms: usize| start + SignedDuration::milliseconds(ms as i64);
+        // An early principal that repeats: one window that folds 2.
+        let early = "2001:db8::1";
+        assert!(!n.suppress(&due(&t, 0, early), at(0)));
+        assert!(n.suppress(&due(&t, 1, early), at(1)));
+        assert!(n.suppress(&due(&t, 2, early), at(2)));
+        // Then a flood of new principals, one event each, all within the
+        // 300 s window.
+        let flood = BOUND + 5000;
+        for i in 0..flood {
+            let ip = format!("2001:db8:0:1::{:x}", i + 2);
+            assert!(!n.suppress(&due(&t, i + 3, &ip), at(i + 3)));
+            let len = n.inner.dedup.lock().unwrap().len();
+            assert!(len <= BOUND, "{len} windows");
+        }
+        // Recent principals are still folded.
+        let recent = format!("2001:db8:0:1::{:x}", flood + 1);
+        assert!(n.suppress(&due(&t, flood + 10, &recent), at(flood + 10)));
+        // The early window was closed early: its digest carries both.
+        n.inner.history.flush().await.unwrap();
+        let page = n
+            .inner
+            .store
+            .list_events(&shield_history::EventFilter {
+                kind: Some("digest".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let digest = page
+            .items
+            .iter()
+            .find(|e| e.row.payload.contains(early))
+            .unwrap_or_else(|| panic!("no digest for {early}: {page:?}"));
+        assert!(
+            digest.row.payload.contains("\"suppressed\":2"),
+            "{}",
+            digest.row.payload
+        );
+        assert_eq!(page.items.len(), 1, "{page:?}");
+    }
+
+    /// Circuit breakers and rate-limit buckets are kept per target; state
+    /// of a target that no longer exists is dropped by the housekeeping.
+    #[tokio::test]
+    async fn per_target_state_of_removed_targets_is_dropped() {
+        let url = "https://hooks.example.com/kept";
+        let n = memory_notifier(vec![config_target(url)], 0).await;
+        let kept = shield_history::config_target_id(url);
+        let now = n.now();
+        for t in [kept.as_str(), "removed-1", "removed-2"] {
+            n.record_result(t, false, now);
+            n.inner.buckets.lock().unwrap().insert(
+                t.into(),
+                Bucket {
+                    tokens: 1.0,
+                    last: now,
+                },
+            );
+        }
+        assert!(n.housekeeping().await);
+        let breakers: Vec<String> = n.inner.breakers.lock().unwrap().keys().cloned().collect();
+        assert_eq!(breakers, vec![kept.clone()]);
+        let buckets: Vec<String> = n.inner.buckets.lock().unwrap().keys().cloned().collect();
+        assert_eq!(buckets, vec![kept]);
     }
 
     #[test]
