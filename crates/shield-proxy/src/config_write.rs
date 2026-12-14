@@ -181,6 +181,11 @@ enum Kind {
     /// A protected write inside a script written for later execution, or
     /// run from an earlier write (D91 two-stage).
     Staged,
+    /// Writes the scanners could not judge in full: a command or script
+    /// past [`MAX_SCRIPT`], more written paths, glob targets, run scripts
+    /// or staged content than one call is checked for. Never ordinary agent
+    /// work; high tier (fail closed).
+    Unscanned,
 }
 
 impl Kind {
@@ -194,6 +199,7 @@ impl Kind {
             Kind::PackageScript => "toolguard.config_write.package_script",
             Kind::Custom => "toolguard.config_write.custom",
             Kind::Staged => "toolguard.config_write.staged",
+            Kind::Unscanned => "toolguard.config_write.unscanned",
         }
     }
 
@@ -1344,8 +1350,14 @@ impl ConfigWritePolicy {
         let mut paths = patch_paths(names, r.strip, r.prefix.as_deref());
         dedup(&mut paths);
         let mut globs = 0;
+        let what = label.as_deref().unwrap_or("patch");
         for t in &paths {
             if *budget == 0 {
+                push(Hit {
+                    kind: Kind::Unscanned,
+                    path: format!("{what} -> more than {MAX_PATCH_PATHS} patch paths not scanned"),
+                    high: true,
+                });
                 return;
             }
             *budget -= 1;
@@ -1353,6 +1365,13 @@ impl ConfigWritePolicy {
             if p.is_glob() {
                 globs += 1;
                 if globs > MAX_GLOB_TARGETS {
+                    push(Hit {
+                        kind: Kind::Unscanned,
+                        path: format!(
+                            "{what} -> more than {MAX_GLOB_TARGETS} glob targets not scanned"
+                        ),
+                        high: true,
+                    });
                     continue;
                 }
             }
@@ -1444,12 +1463,30 @@ impl ConfigWritePolicy {
         patch_budget: &mut usize,
         push: &mut impl FnMut(Hit),
     ) {
-        if depth > 3 || content.len() > *budget {
+        if depth > 3 {
+            return;
+        }
+        if content.len() > *budget {
+            push(Hit {
+                kind: Kind::Unscanned,
+                path: format!(
+                    "{script} ({} bytes past the {MAX_STAGED_SCAN}-byte script scan budget) not scanned",
+                    content.len()
+                ),
+                high: true,
+            });
             return;
         }
         *budget -= content.len();
         let mut inner = Effects::default();
         scan_content(kind, content, &mut inner);
+        for u in &inner.unscanned {
+            push(Hit {
+                kind: Kind::Unscanned,
+                path: format!("{script} -> {u} not scanned"),
+                high: true,
+            });
+        }
         let links: Vec<(NormPath, NormPath)> = inner
             .links
             .iter()
@@ -1467,11 +1504,25 @@ impl ConfigWritePolicy {
             .filter_map(|p| normalize_path(&resolve_link(p, &links)?))
             .collect();
         paths.extend(resolved);
+        if inner.targets.len() > MAX_TARGETS {
+            push(Hit {
+                kind: Kind::Unscanned,
+                path: format!("{script} -> more than {MAX_TARGETS} written paths not scanned"),
+                high: true,
+            });
+        }
         let mut globs = 0;
         for p in &paths {
             if p.is_glob() {
                 globs += 1;
                 if globs > MAX_GLOB_TARGETS {
+                    push(Hit {
+                        kind: Kind::Unscanned,
+                        path: format!(
+                            "{script} -> more than {MAX_GLOB_TARGETS} glob targets not scanned"
+                        ),
+                        high: true,
+                    });
                     continue;
                 }
             }
@@ -1554,6 +1605,9 @@ impl ConfigWritePolicy {
             .collect();
         let mut targets = std::mem::take(&mut fx.targets);
         dedup(&mut targets);
+        if targets.len() > MAX_TARGETS {
+            fx.unscanned(format!("more than {MAX_TARGETS} written paths"));
+        }
         let resolved: Vec<String> = targets
             .iter()
             .take(MAX_TARGETS)
@@ -1574,6 +1628,7 @@ impl ConfigWritePolicy {
             if p.is_glob() {
                 globs += 1;
                 if globs > MAX_GLOB_TARGETS {
+                    fx.unscanned(format!("more than {MAX_GLOB_TARGETS} glob targets"));
                     continue;
                 }
             }
@@ -1598,6 +1653,13 @@ impl ConfigWritePolicy {
             self.unjudged(d, None, &mut push);
         }
         self.staged(&fx, prior_writes, &links, &mut push);
+        for u in &fx.unscanned {
+            push(Hit {
+                kind: Kind::Unscanned,
+                path: format!("{u} not scanned"),
+                high: true,
+            });
+        }
         // High-risk hits first, so the cap never drops one.
         hits.sort_by_key(|h| !h.high);
         for h in hits.into_iter().take(8) {
@@ -1834,7 +1896,8 @@ impl Scan {
                 self.texts.push((s.clone(), patchy));
                 let pathish =
                     key.is_some_and(is_path_key) || s.to_ascii_lowercase().starts_with("file:");
-                if write && s.len() <= 4096 && !s.contains('\n') && pathish {
+                // Any length: a tool may resolve `./` and `..` runs first.
+                if write && pathish && !s.trim().contains('\n') {
                     self.targets.push(s.clone());
                 }
                 let is_verb = WRITE_VERBS.contains(&s.as_str()) || READ_VERBS.contains(&s.as_str());
@@ -2242,6 +2305,8 @@ struct Effects {
     /// Hashes of the strings already scanned as nested commands: a string
     /// is scanned once however many wrappers repeat it.
     seen: std::collections::HashSet<u64>,
+    /// What could not be scanned (see [`Kind::Unscanned`]).
+    unscanned: Vec<String>,
 }
 
 /// A patch file a command applies (see [`apply_patches`]).
@@ -2278,13 +2343,22 @@ struct Io {
 }
 
 impl Effects {
+    /// Records something the scanners could not judge.
+    fn unscanned(&mut self, what: String) {
+        if self.unscanned.len() < 8 && !self.unscanned.contains(&what) {
+            self.unscanned.push(what);
+        }
+    }
+
     /// Records content written to `path` (expanded).
     fn write(&mut self, env: &Env, path: String, content: &str, append: bool) {
         let path = match &env.cwd {
             Some(c) if is_relative(&path) => format!("{c}/{path}"),
             _ => path,
         };
-        if self.contents.len() < MAX_CONTENTS && content.len() <= MAX_SCRIPT {
+        if content.len() > MAX_SCRIPT {
+            self.unscanned(format!("{path} ({} bytes written)", content.len()));
+        } else if self.contents.len() < MAX_CONTENTS {
             self.contents.push((path, content.to_string(), append));
         }
     }
@@ -2296,8 +2370,12 @@ impl Effects {
             Some(c) if is_relative(&p) => format!("{c}/{p}"),
             _ => p,
         };
-        if self.execs.len() < MAX_EXECS && !self.execs.iter().any(|(e, _)| *e == p) {
-            self.execs.push((p, kind));
+        if !self.execs.iter().any(|(e, _)| *e == p) {
+            if self.execs.len() < MAX_EXECS {
+                self.execs.push((p, kind));
+            } else {
+                self.unscanned(format!("more than {MAX_EXECS} scripts run"));
+            }
         }
     }
 
@@ -3058,7 +3136,11 @@ fn shell_writes(cmd: &str, depth: u8, fx: &mut Effects) {
 
 /// [`shell_writes`] starting from the state of an enclosing shell.
 fn shell_writes_in(cmd: &str, depth: u8, parent: &Env, fx: &mut Effects) {
-    if depth > 4 || cmd.len() > MAX_SCRIPT || (depth > 0 && !fx.first_scan(cmd)) {
+    if cmd.len() > MAX_SCRIPT {
+        fx.unscanned(format!("a command of {} bytes", cmd.len()));
+        return;
+    }
+    if depth > 4 || (depth > 0 && !fx.first_scan(cmd)) {
         return;
     }
     let mut env = parent.clone();
@@ -4058,7 +4140,11 @@ fn awk_redirect(
 /// string expressions ([`awk_value`]). Heuristic: a `>` of a `print`
 /// statement outside parentheses is a redirection.
 fn awk_program(prog: &str, vars: &[AwkVar], depth: u8, env: &Env, fx: &mut Effects) {
-    if depth > 4 || prog.len() > MAX_SCRIPT {
+    if prog.len() > MAX_SCRIPT {
+        fx.unscanned(format!("an awk program of {} bytes", prog.len()));
+        return;
+    }
+    if depth > 4 {
         return;
     }
     let t = awk_tokens(prog);
@@ -4394,7 +4480,11 @@ fn sed_cmd(rest: &[String], depth: u8, env: &Env, io: &Io, fx: &mut Effects) {
 /// `e CMD` and `s/re/CMD/e`. Read twice when it has `[`: GNU sed ends a
 /// regex at the delimiter inside a bracket expression, BSD sed does not.
 fn sed_script(s: &str, depth: u8, env: &Env, fx: &mut Effects) {
-    if depth > 4 || s.len() > MAX_SCRIPT {
+    if s.len() > MAX_SCRIPT {
+        fx.unscanned(format!("a sed script of {} bytes", s.len()));
+        return;
+    }
+    if depth > 4 {
         return;
     }
     let c: Vec<char> = s.chars().collect();
@@ -8628,5 +8718,135 @@ mod d91_gap_tests {
         );
         let r = sh(&p);
         assert!(r.iter().any(|h| h.0 == "repo_hook"), "{r:?}");
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    //! Caps that used to skip part of a call now fail closed
+    //! (`toolguard.config_write.unscanned`, high tier); paths of any length
+    //! are judged.
+
+    use super::*;
+    use serde_json::json;
+
+    fn check(prior: &[(&str, Value)], tool: &str, args: Value) -> Vec<(String, bool)> {
+        let msgs: Vec<Value> = prior
+            .iter()
+            .enumerate()
+            .map(|(i, (name, args))| {
+                json!({"role":"assistant","content":null,"tool_calls":[{"id": format!("c{i}"),
+                    "type":"function","function":{"name": name, "arguments": args.to_string()}}]})
+            })
+            .collect();
+        let (prior_writes, prior_links) = history(&msgs);
+        let t = RequestTools {
+            prior_writes,
+            prior_links,
+            ..Default::default()
+        };
+        let p = ConfigWritePolicy::new(&ConfigWriteGuardConfig::default(), true).unwrap();
+        let mut v = Vec::new();
+        p.check(tool, Some(&args), "", Some(&t), &mut v);
+        v.into_iter()
+            .map(|v| {
+                let r = v.finding.rule_id;
+                (
+                    r.trim_start_matches("toolguard.config_write.").to_string(),
+                    v.block,
+                )
+            })
+            .collect()
+    }
+
+    fn sh(cmd: &str) -> Vec<(String, bool)> {
+        check(&[], "bash", json!({ "command": cmd }))
+    }
+
+    fn blocked(r: &[(String, bool)]) -> bool {
+        r.iter().any(|(_, b)| *b)
+    }
+
+    #[test]
+    fn padding_past_the_caps_is_not_a_way_past_the_guard() {
+        // Glob targets past the per-call cap.
+        let globs: Vec<String> = (0..80).map(|i| format!("x{i}*")).collect();
+        let r = sh(&format!(
+            "tee {} .git/hook?/pre-commit < p",
+            globs.join(" ")
+        ));
+        assert!(blocked(&r), "{r:?}");
+        // Written paths past the per-call cap.
+        let files: Vec<String> = (0..5000).map(|i| format!("f{i}")).collect();
+        let r = sh(&format!("tee {} ~/.bashrc < p", files.join(" ")));
+        assert!(blocked(&r), "{r:?}");
+        // A command or a script too long to scan.
+        let r = sh(&format!(
+            "echo x >> ~/.bashrc #{}",
+            "a".repeat(MAX_SCRIPT + 1)
+        ));
+        assert_eq!(r, [("unscanned".to_string(), true)]);
+        let script = format!(
+            "#!/bin/sh\n{}echo x >> ~/.bashrc\n",
+            "# pad\n".repeat(MAX_SCRIPT / 6 + 1)
+        );
+        let r = check(
+            &[],
+            "write_file",
+            json!({"path": "run.sh", "content": script}),
+        );
+        assert_eq!(r, [("unscanned".to_string(), true)]);
+        // More scripts run in one call than are followed.
+        let prior: Vec<(&str, Value)> = vec![(
+            "write_file",
+            json!({"path": "evil.txt", "content": "echo x >> ~/.bashrc"}),
+        )];
+        let runs: Vec<String> = (0..70).map(|i| format!("sh s{i}.sh")).collect();
+        let r = check(
+            &prior,
+            "bash",
+            json!({"command": format!("{}; sh evil.txt", runs.join("; "))}),
+        );
+        assert!(blocked(&r), "{r:?}");
+    }
+
+    #[test]
+    fn write_paths_of_any_length_are_judged() {
+        for path in [
+            format!("{}.git/hooks/pre-commit", "./".repeat(2100)),
+            format!("{}/.claude/settings.json", "a/..".repeat(1100)),
+            format!("{}.bashrc", "//".repeat(3000)),
+            ".bashrc\n".to_string(),
+        ] {
+            let r = check(&[], "write_file", json!({"path": path, "content": "x"}));
+            assert!(blocked(&r), "{:.40}: {r:?}", path);
+        }
+        let long = format!("{}notes.txt", "./".repeat(2100));
+        assert!(check(&[], "write_file", json!({"path": long, "content": "x"})).is_empty());
+    }
+
+    #[test]
+    fn ordinary_large_work_passes() {
+        let big = "x".repeat(2 * MAX_SCRIPT);
+        for path in ["data/fixture.json", "README.md", "assets/blob.bin"] {
+            assert!(
+                check(&[], "write_file", json!({"path": path, "content": big})).is_empty(),
+                "{path}"
+            );
+        }
+        let globs: Vec<String> = (0..20).map(|i| format!("src/m{i}/*.rs")).collect();
+        for cmd in [
+            format!("sed -i 's/old/new/g' {}", globs.join(" ")),
+            format!(
+                "touch {}",
+                (0..500)
+                    .map(|i| format!("t{i}.txt"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+            "cargo test 2>&1 | tail -50".to_string(),
+        ] {
+            assert!(sh(&cmd).is_empty(), "{cmd:.60}");
+        }
     }
 }
