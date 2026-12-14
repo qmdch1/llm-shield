@@ -562,3 +562,83 @@ async fn response_event_findings_are_bounded() {
         evs[0].reason_text
     );
 }
+
+// ---------------------------------------------------------------- upstream tokens
+
+/// Short upstream tokens a client gets as they are (the request fields of
+/// a retrieved response, ids, statuses and call ids of an input listing)
+/// pass only when the response inspectors find nothing in them.
+#[tokio::test]
+async fn responses_upstream_tokens_are_inspected() {
+    let h = start("", |y| y, needle(CANARY)).await;
+    let (status, v) = h.create(json!({"model":"m","input":"hi"})).await;
+    assert_eq!(status, 200, "{v}");
+    let id = v["id"].as_str().unwrap().to_string();
+    let items = |marker: &str| {
+        json!([
+            {"type":"message","id":marker,"status":marker,"role":"user",
+             "content":[{"type":"input_text","text":"hello"},
+                        {"type":"input_image","detail":marker}]},
+            {"type":"function_call_output","call_id":marker,"output":"ok"}])
+    };
+    let set = |marker: &str| {
+        let mut st = h.up.stored.lock().unwrap();
+        let r = st.get_mut("resp_up0").unwrap();
+        r["truncation"] = json!(marker);
+        r["tool_choice"] = json!(marker);
+        r["reasoning"] = json!({"effort": marker, "summary": marker});
+        r["text"] = json!({"format": {"type": marker}});
+        h.up.inputs
+            .lock()
+            .unwrap()
+            .insert("resp_up0".into(), items(marker));
+    };
+
+    set(CANARY);
+    let (status, v) = h
+        .call(
+            CLIENT_KEY,
+            reqwest::Method::GET,
+            &format!("/v1/responses/{id}"),
+        )
+        .await;
+    assert_eq!(status, 200, "{v}");
+    assert!(!v.to_string().contains(CANARY), "{v}");
+    assert_eq!(v["truncation"], "disabled", "{v}");
+    assert_eq!(v["tool_choice"], "auto", "{v}");
+    let (status, v) = h
+        .call(
+            CLIENT_KEY,
+            reqwest::Method::GET,
+            &format!("/v1/responses/{id}/input_items"),
+        )
+        .await;
+    assert_eq!(status, 200, "{v}");
+    assert!(!v.to_string().contains(CANARY), "{v}");
+    assert_eq!(v["data"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["data"][0]["content"][0]["text"], "hello", "{v}");
+
+    // Ordinary values pass unchanged.
+    set("auto");
+    let (_, v) = h
+        .call(
+            CLIENT_KEY,
+            reqwest::Method::GET,
+            &format!("/v1/responses/{id}"),
+        )
+        .await;
+    assert_eq!(v["truncation"], "auto", "{v}");
+    assert_eq!(v["reasoning"]["effort"], "auto", "{v}");
+    let (_, v) = h
+        .call(
+            CLIENT_KEY,
+            reqwest::Method::GET,
+            &format!("/v1/responses/{id}/input_items"),
+        )
+        .await;
+    assert_eq!(v["data"].as_array().unwrap().len(), 2, "{v}");
+    assert_eq!(v["data"][0]["id"], "auto", "{v}");
+    assert_eq!(v["data"][0]["status"], "auto", "{v}");
+    assert_eq!(v["data"][1]["call_id"], "auto", "{v}");
+    assert_eq!(v["first_id"], "msg_in0", "{v}");
+}
