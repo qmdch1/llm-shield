@@ -266,9 +266,12 @@ impl<'a> Archive<'a> {
                 ));
             }
             // Local header.
+            // The offset may come from a ZIP64 extra field (any u64).
             let lh = usize::try_from(local.saturating_add(prefix))
-                .map_err(|_| bad("local header offset"))?;
-            if lh + 30 > data.len() || !data[lh..].starts_with(b"PK\x03\x04") {
+                .ok()
+                .filter(|&l| l.checked_add(30).is_some_and(|e| e <= data.len()))
+                .ok_or_else(|| bad("local header missing"))?;
+            if !data[lh..].starts_with(b"PK\x03\x04") {
                 return Err(bad("local header missing"));
             }
             let lflags = u16_at(data, lh + 6).unwrap_or(0);
@@ -414,5 +417,44 @@ mod tests {
         assert!(unsafe_name("C:/x").is_some());
         assert!(unsafe_name("a\\b").is_some());
         assert!(unsafe_name("a\u{0}b").is_some());
+    }
+
+    /// Local header offsets anywhere in the 64-bit range (ZIP64 extra
+    /// field) are refused as a corrupt archive.
+    #[test]
+    fn zip64_local_offsets_out_of_range_are_refused() {
+        let z = crate::document::tests::docs::zip(&[("a.xml", b"<a/>")]);
+        let cd = z
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .expect("central directory");
+        for local in [u64::MAX, u64::MAX - 10, 1 << 63] {
+            // Central entry: local offset 0xFFFFFFFF + a ZIP64 extra field.
+            let mut b = z[..cd].to_vec();
+            let mut central = z[cd..].to_vec();
+            let eocd = central
+                .windows(4)
+                .position(|w| w == b"PK\x05\x06")
+                .expect("eocd");
+            let mut tail = central.split_off(eocd);
+            central[42..46].copy_from_slice(&u32::MAX.to_le_bytes());
+            central[30..32].copy_from_slice(&12u16.to_le_bytes());
+            let name_end = 46 + 5;
+            let mut extra = 1u16.to_le_bytes().to_vec();
+            extra.extend(8u16.to_le_bytes());
+            extra.extend(local.to_le_bytes());
+            central.splice(name_end..name_end, extra);
+            tail[12..16].copy_from_slice(&(central.len() as u32).to_le_bytes());
+            b.extend(&central);
+            b.extend(&tail);
+            let r = std::panic::catch_unwind(|| {
+                crate::document::test_ctx(|cx| Archive::open(&b, cx).map(|a| a.entries.len()))
+            });
+            match r {
+                Ok(Err(e)) => assert!(e.to_string().contains("local header"), "{e}"),
+                Ok(Ok(n)) => panic!("accepted {n} entries"),
+                Err(_) => panic!("panicked on local offset {local:#x}"),
+            }
+        }
     }
 }
