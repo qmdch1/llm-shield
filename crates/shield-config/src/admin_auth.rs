@@ -266,6 +266,26 @@ pub(crate) fn validate(
                 .into(),
         );
     }
+    // Entries are trimmed and then matched exactly: with the id claim value
+    // (the audit trail shows it as `sso:<value>`) or, after `jti:`, with the
+    // token's `jti`. These forms never match, so the token stays usable.
+    for v in &j.revoked {
+        let v = v.trim();
+        if let Some(jti) = v.strip_prefix("jti:") {
+            if !jti.is_empty() && jti.trim() != jti {
+                errors.push(format!(
+                    "admin.jwt.revoked entry {v:?}: write jti:<value> without spaces after the \
+                     colon, or it never matches"
+                ));
+            }
+        } else if let Some(id) = v.strip_prefix("sso:") {
+            errors.push(format!(
+                "admin.jwt.revoked entry {v:?}: write the id claim value without the sso: \
+                 prefix of the audit trail ({:?}), or it never matches",
+                id.trim()
+            ));
+        }
+    }
     if j.issuer.trim().is_empty() {
         errors.push("admin.jwt.issuer must not be empty".into());
     }

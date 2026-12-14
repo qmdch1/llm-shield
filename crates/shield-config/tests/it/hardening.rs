@@ -623,3 +623,24 @@ fn risk_min_score_out_of_range_is_refused() {
     // Not checked while the risk tracker is off (like its other values).
     load("inbound: { risk: { enabled: false, min_score: 1.5 } }\n").unwrap();
 }
+
+/// `admin.jwt.revoked` entries are matched exactly (after trimming) with
+/// the id claim value or, after `jti:`, with the token's `jti`. An entry
+/// copied from the audit trail (`sso:kim`) or written with a space after
+/// `jti:` never matches, so the token it was meant to shut out keeps
+/// working.
+#[test]
+fn revocation_entries_that_never_match_are_refused() {
+    let jwt = |revoked: &str| {
+        format!(
+            "admin: {{ jwt: {{ issuer: i, audience: [a], jwks_url: 'https://sso.example/jwks', \
+             roles: {{ admin: [x] }}, revoked: {revoked} }} }}\n"
+        )
+    };
+    for bad in ["['jti: 3f9c']", "['jti:3f9c ', 'sso:kim']", "[' sso:lee ']"] {
+        let e = errors(&jwt(bad));
+        assert!(e.contains("admin.jwt.revoked"), "{bad}: {e}");
+    }
+    let c = load(&jwt("[kim, ' lee ', 'jti:3f9c', ' jti:t-1 ']")).unwrap();
+    assert_eq!(c.admin.jwt.unwrap().revoked.len(), 4);
+}
