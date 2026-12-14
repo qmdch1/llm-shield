@@ -109,17 +109,32 @@ pub enum MediaProblem {
 
 impl Preflight {
     /// Checks `cfg` (loaded from `config_path`) and the files it names,
-    /// including the media models (`--check`).
+    /// including the media models, and builds the detectors, the policy
+    /// and the guard model client the way a start does (`--check`: a
+    /// setting the start refuses is fatal here too).
     pub fn run(cfg: &Config, config_path: &Path) -> Self {
-        Self::run_with(cfg, config_path, MediaCheck::Files)
+        let mut p = Self::run_with(cfg, config_path, MediaCheck::Files);
+        if p.fatal.is_empty() {
+            p.registry(cfg);
+        }
+        p
     }
 
-    /// [`Self::run`] with the media check of `media`.
+    /// [`Self::run`] with the media check of `media` and without building
+    /// the registry (the start and a reload build it themselves and stop
+    /// on its errors).
     pub fn run_with(cfg: &Config, config_path: &Path, media: MediaCheck) -> Self {
         let mut p = Self {
             disabled: cfg.disabled_components(),
             ..Self::default()
         };
+        // Before anything opens them: a FIFO named by the configuration
+        // would block the start (or `--check`) forever, a device or a huge
+        // file would be read into memory.
+        p.fatal.extend(unusable_named_files(cfg));
+        if !p.fatal.is_empty() {
+            return p;
+        }
         p.files(cfg, config_path);
         if let Err(e) = shield_proxy::tls::acceptor(cfg.tls.as_ref()) {
             p.fatal.push(format!("tls: {e}"));
@@ -236,6 +251,21 @@ impl Preflight {
         p
     }
 
+    /// What `build_registry` (startup) and a reload refuse: invalid
+    /// detector settings (free-form `inbound.detectors.<name>`), policy
+    /// options and the guard model client.
+    fn registry(&mut self, cfg: &Config) {
+        if let Err(e) = shield_detect::register(shield_core::Registry::new(), cfg) {
+            self.fatal.push(format!("inbound.detectors: {e}"));
+        }
+        if let Err(e) = shield_policy::WeightedPolicy::new(cfg) {
+            self.fatal.push(format!("policy: {e}"));
+        }
+        if let Err(e) = shield_guard::register(shield_core::Registry::new(), cfg) {
+            self.fatal.push(format!("guard: {e}"));
+        }
+    }
+
     /// True when `component` will not be started.
     pub fn is_disabled(&self, component: &str) -> bool {
         self.disabled.iter().any(|(c, _)| *c == component)
@@ -261,6 +291,131 @@ impl Preflight {
                 ));
             }
         }
+    }
+}
+
+/// Largest file the configuration may name (certificates, keys, token and
+/// prompt lists are far smaller).
+const MAX_NAMED_FILE: u64 = 64 << 20;
+
+/// Every file the configuration names that Shield reads at start or on
+/// reload, with its key.
+pub fn named_files(cfg: &Config) -> Vec<(String, &Path)> {
+    let mut out: Vec<(String, &Path)> = Vec::new();
+    for (key, t) in [
+        ("tls", cfg.tls.as_ref()),
+        ("admin.tls", cfg.admin.tls.as_ref()),
+    ] {
+        if let Some(t) = t.filter(|t| t.enabled) {
+            out.push((format!("{key}.cert"), &t.cert));
+            out.push((format!("{key}.key"), &t.key));
+            if let Some(ca) = &t.client_ca {
+                out.push((format!("{key}.client_ca"), ca));
+            }
+        }
+    }
+    for t in &cfg.admin.tokens {
+        if let Some(f) = &t.totp_secret_file {
+            out.push((format!("admin.tokens[{}].totp_secret_file", t.id), f));
+        }
+    }
+    if let Some(j) = &cfg.admin.jwt {
+        out.extend(
+            j.public_keys
+                .iter()
+                .map(|k| ("admin.jwt.public_keys".into(), k.as_path())),
+        );
+    }
+    if let Some(j) = &cfg.auth.jwt {
+        out.extend(
+            j.public_keys
+                .iter()
+                .map(|k| ("auth.jwt.public_keys".into(), k.as_path())),
+        );
+    }
+    if let Some(c) = &cfg.response_dlp.canary {
+        out.push(("response_dlp.canary.tokens_file".into(), &c.tokens_file));
+    }
+    if let Some(f) = &cfg.integrity_probe.prompts_file {
+        out.push(("integrity_probe.prompts_file".into(), f));
+    }
+    if let Some(f) = &cfg.history.raw_encryption_key_file {
+        out.push(("history.raw_encryption_key_file".into(), f));
+    }
+    for t in &cfg.siem.targets {
+        if let Some(tls) = &t.tls {
+            for (k, f) in [
+                ("ca", &tls.ca),
+                ("client_cert", &tls.client_cert),
+                ("client_key", &tls.client_key),
+            ] {
+                if let Some(f) = f {
+                    out.push((format!("siem.targets[].tls.{k}"), f));
+                }
+            }
+        }
+    }
+    if let Some(t) = &cfg.cluster.tls {
+        out.push(("cluster.tls.cert".into(), &t.cert));
+        out.push(("cluster.tls.key".into(), &t.key));
+        if let Some(ca) = &t.ca {
+            out.push(("cluster.tls.ca".into(), ca));
+        }
+    }
+    if let Some(f) = &cfg.cluster.secret_file {
+        out.push(("cluster.secret_file".into(), f));
+    }
+    out
+}
+
+/// Files the configuration names that exist but cannot be read as a
+/// file: not a regular file (a FIFO blocks the reader, a device never
+/// ends) or larger than [`MAX_NAMED_FILE`]. Missing or unreadable files
+/// are left to the checks that read them.
+fn unusable_named_files(cfg: &Config) -> Vec<String> {
+    named_files(cfg)
+        .into_iter()
+        .filter_map(|(key, path)| {
+            let md = std::fs::metadata(path).ok()?;
+            if !md.is_file() {
+                let what = describe_type(&md);
+                return Some(format!(
+                    "{key}: {} is {what}, not a regular file; Shield reads it at start and on \
+                     reload (it would block or never end): point {key} at a regular file",
+                    path.display()
+                ));
+            }
+            (md.len() > MAX_NAMED_FILE).then(|| {
+                format!(
+                    "{key}: {} is {} bytes, larger than the {MAX_NAMED_FILE} bytes a file named \
+                     by the configuration may have",
+                    path.display(),
+                    md.len()
+                )
+            })
+        })
+        .collect()
+}
+
+fn describe_type(md: &std::fs::Metadata) -> &'static str {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        let t = md.file_type();
+        if t.is_fifo() {
+            return "a FIFO (named pipe)";
+        }
+        if t.is_char_device() || t.is_block_device() {
+            return "a device";
+        }
+        if t.is_socket() {
+            return "a socket";
+        }
+    }
+    if md.is_dir() {
+        "a directory"
+    } else {
+        "not a regular file"
     }
 }
 
@@ -440,6 +595,75 @@ pub(crate) mod tests {
             assert_eq!(media_problem(&c, MediaCheck::Files), None);
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A FIFO (or a device) named by the configuration does not block
+    /// `shield --check`, the start or a reload: it is fatal before any
+    /// loader opens it.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_named_by_the_configuration_is_fatal_not_a_hang() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shield.yaml");
+        std::fs::write(&path, "x").unwrap();
+        let fifo = dir.path().join("canary.txt");
+        crate::fsafe::tests::mkfifo(&fifo);
+        let c = cfg(&format!(
+            "response_dlp: {{ canary: {{ tokens_file: {fifo:?} }} }}\ninbound: {{ media: {{ max_items: 0 }} }}\n"
+        ));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p2 = path.clone();
+        let c2 = c.clone();
+        let done =
+            crate::fsafe::tests::finishes(std::time::Duration::from_secs(5), &fifo, move || {
+                let _ = tx.send(Preflight::run(&c2, &p2));
+            });
+        assert!(
+            done,
+            "shield --check blocked on a FIFO named by the configuration"
+        );
+        let p = rx.recv().unwrap();
+        assert_eq!(p.fatal.len(), 1, "{:?}", p.fatal);
+        assert!(
+            p.fatal[0].starts_with("response_dlp.canary.tokens_file: ")
+                && p.fatal[0].contains("FIFO"),
+            "{:?}",
+            p.fatal
+        );
+        // The start's variant too.
+        let p = Preflight::run_with(&c, &path, MediaCheck::Settings);
+        assert_eq!(p.fatal.len(), 1, "{:?}", p.fatal);
+        let c = cfg("tls: { cert: /dev/null, key: /dev/zero }\n");
+        let p = Preflight::run(&c, &path);
+        assert!(
+            p.fatal
+                .iter()
+                .any(|f| f.starts_with("tls.key: /dev/zero is a device")),
+            "{:?}",
+            p.fatal
+        );
+    }
+
+    /// `--check` refuses what the start refuses when it builds the
+    /// detectors (free-form detector settings).
+    #[test]
+    fn check_builds_the_detectors_like_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shield.yaml");
+        std::fs::write(&path, "x").unwrap();
+        let c = cfg(
+            "inbound: { detectors: { rules: { evasion_bonus: nope } }, media: { max_items: 0 } }\n",
+        );
+        assert!(shield_detect::register(shield_core::Registry::new(), &c).is_err());
+        let p = Preflight::run(&c, &path);
+        assert!(
+            p.fatal.iter().any(|f| f.starts_with("inbound.detectors: ")),
+            "{:?}",
+            p.fatal
+        );
+        assert!(crate::check(&path, &c).is_err());
+        let ok = cfg("inbound: { media: { max_items: 0 } }\n");
+        assert!(Preflight::run(&ok, &path).fatal.is_empty());
     }
 
     #[cfg(unix)]
