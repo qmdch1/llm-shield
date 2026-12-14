@@ -25,9 +25,13 @@ use crate::splice::{pump, splice, Counters, Dir, End, Limits};
 /// How often an open connection re-checks its request context.
 const CONTEXT_POLL: Duration = Duration::from_millis(500);
 
-/// Request headers never forwarded upstream (hop-by-hop and Shield-internal).
+/// Request headers never copied from the client's head (hop-by-hop and
+/// Shield-internal). `Host` and `Content-Length` are written by the proxy
+/// itself: the forwarded body is framed by the length the proxy read, and a
+/// `Connection` list cannot remove that framing.
 const DROP_HEADERS: &[&str] = &[
     "host",
+    "content-length",
     "connection",
     "proxy-connection",
     "keep-alive",
@@ -720,6 +724,13 @@ impl Inner {
             out.extend_from_slice(b": ");
             out.extend_from_slice(value);
             out.extend_from_slice(b"\r\n");
+        }
+        // The body is forwarded with exactly the length read here (one
+        // value, also for a repeated or listed `Content-Length`), so the
+        // upstream frames it as the proxy did and never reads part of it
+        // as a request of its own.
+        if !cls.is_empty() {
+            out.extend_from_slice(format!("Content-Length: {body_len}\r\n").as_bytes());
         }
         out.extend_from_slice(b"Connection: close\r\n\r\n");
 
