@@ -1383,6 +1383,36 @@ const WILDCARD_DNS_SUFFIXES: &[&str] = &[
     "localho.st",
 ];
 
+/// Name suffixes reserved or used by convention for internal networks:
+/// cloud and corporate DNS (`.internal`, `.corp`, `.intranet`), mDNS
+/// (`.local`), home networks and Kubernetes services. Judged only as the
+/// host of a URL with a scheme (`.env.local` in prose is a file name).
+const INTERNAL_URL_SUFFIXES: &[&str] = &[
+    ".internal",
+    ".local",
+    ".localdomain",
+    ".lan",
+    ".home.arpa",
+    ".intranet",
+    ".corp",
+    ".svc",
+];
+
+/// The host of a URL with a scheme names an internal service by
+/// convention: a single label (`http://jenkins/`, `redis://cache:6379`,
+/// resolved through the local search domains) or an internal suffix
+/// ([`INTERNAL_URL_SUFFIXES`]). `host` is lower-case without a trailing dot.
+fn is_internal_url_name(host: &str) -> bool {
+    let name_like = host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if !name_like || host.parse::<IpAddr>().is_ok() || parse_ipv4_lenient(host).is_some() {
+        return false;
+    }
+    (!host.is_empty() && !host.contains('.'))
+        || INTERNAL_URL_SUFFIXES.iter().any(|x| host.ends_with(x))
+}
+
 fn is_private_name(host: &str) -> bool {
     PRIVATE_NAMES.contains(&host)
         || host.ends_with(".localhost")
@@ -1457,8 +1487,14 @@ fn private_v6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return private_v4(v4);
     }
-    // IPv4-compatible (::a.b.c.d), NAT64 (64:ff9b::/96), 6to4 (2002::/16).
+    // Local-use NAT64 (64:ff9b:1::/48, RFC 8215): internal by definition.
+    if s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1 {
+        return true;
+    }
+    // IPv4-compatible (::a.b.c.d), IPv4-translated (::ffff:0:a.b.c.d),
+    // NAT64 (64:ff9b::/96), 6to4 (2002::/16).
     if s[..6].iter().all(|x| *x == 0)
+        || (s[..4].iter().all(|x| *x == 0) && s[4] == 0xffff && s[5] == 0)
         || (s[0] == 0x64 && s[1] == 0xff9b && s[2..6].iter().all(|x| *x == 0))
     {
         return private_v4(embedded(s[6], s[7]));
@@ -1523,7 +1559,7 @@ fn url_private_host(u: &url::Url) -> Option<String> {
         url::Host::Domain(d) => {
             let h = percent_decode(d).to_ascii_lowercase();
             let h = h.trim_end_matches('.');
-            is_private_host(h, true).then(|| h.to_string())
+            (is_private_host(h, true) || is_internal_url_name(h)).then(|| h.to_string())
         }
     }
 }
@@ -1687,7 +1723,7 @@ fn find_private_url_raw(s: &str) -> Option<String> {
         let at = from + p + 3;
         let end = s[at..].find(authority_end).map_or(s.len(), |e| at + e);
         let host = host_of(&s[at..end]);
-        if !host.is_empty() && is_private_host(&host, true) {
+        if !host.is_empty() && (is_private_host(&host, true) || is_internal_url_name(&host)) {
             return Some(host);
         }
         from = at;
@@ -2766,6 +2802,36 @@ mod tests {
     }
 
     #[test]
+    fn internal_names_and_more_ipv6_forms() {
+        for s in [
+            "http://kubernetes.default.svc/api/v1/secrets",
+            "http://db.internal:5432/",
+            "http://printer.local/",
+            "https://wiki.corp/x",
+            "http://router.home.arpa/",
+            "http://jenkins:8080/job/x",
+            "redis://cache:6379/0",
+            "http://gitlab/group/repo",
+            "http://[64:ff9b:1::a00:1]/",
+            "http://[::ffff:0:a9fe:a9fe]/latest",
+        ] {
+            assert!(find_private_url(s).is_some(), "{s}");
+        }
+        // Only as the host of a URL: file names and prose pass.
+        for s in [
+            "cp .env.local .env",
+            "edit settings.local.json",
+            "see app.internal docs",
+            "https://example.com/local",
+            "https://docs.rs/tokio",
+            "https://example.com.",
+            "http://[64:ff9b::808:808]/",
+        ] {
+            assert_eq!(find_private_url(s), None, "{s}");
+        }
+    }
+
+    #[test]
     fn public_urls_and_numbers_pass() {
         for s in [
             "https://example.com/docs/127.0.0.1.html",
@@ -2792,7 +2858,13 @@ mod tests {
     #[test]
     fn url_scan_handles_any_text_before_a_colon() {
         // Non-ASCII text right before `:` (common in Korean arguments).
-        for s in ["요약:내용", "éa:b", "日本語:説明 http:x", "Ⅻ:", "가:나:다"] {
+        for s in [
+            "요약:내용",
+            "éa:b",
+            "日本語:説明 https://example.com/x",
+            "Ⅻ:",
+            "가:나:다",
+        ] {
             assert_eq!(find_private_url(s), None, "{s}");
         }
         for s in [
@@ -2818,7 +2890,7 @@ mod tests {
             assert!(find_private_url(&s).is_some(), "{:.60}", s);
         }
         assert_eq!(
-            find_private_url(&format!("http://{}/", "a".repeat(5000))),
+            find_private_url(&format!("http://{}.com/", "a".repeat(5000))),
             None
         );
         assert_eq!(
