@@ -53,8 +53,10 @@ const UNIT: &str = "shield";
 /// Health checks after a start (one per second).
 const READY_TRIES: u32 = 60;
 
-pub const USAGE: &str = "shield setup [--profile default|enterprise] [--upstream URL | --detect]\n       \
-[--tls-cert FILE --tls-key FILE] [--listen ADDR] [--admin ADDR] [--models DIR] [--no-start] [--json]";
+pub const USAGE: &str =
+    "shield setup [--profile default|enterprise] [--upstream URL | --detect]\n       \
+[--tls-cert FILE --tls-key FILE] [--listen ADDR] [--admin ADDR] [--models DIR]\n       \
+[--no-start | --restart] [--json]";
 
 pub const LONG_ABOUT: &str =
     "Linux, as root: takes a host where the package or the offline bundle \
@@ -69,15 +71,18 @@ also the compliance self-check).\n\n\
 byte for byte).\n\n\
 Each step prints one line on stderr: [ok], [skip] or [FAIL]. A failed step stops with the error \
 and the fix; what was done stays, and running the same command again continues. A running \
-service is not restarted. Secrets are written to 0600 files and never shown.";
+service is not restarted, unless --restart is given (after an upgrade: the new binary is checked \
+as the service account first, and restarted only when that passes). Secrets are written to 0600 \
+files and never shown.";
 
 pub const AFTER_HELP: &str = "Exit status: 0 everything passed (with --no-start: prepared and \
 checked), 1 a step failed, 2 usage error or unsupported platform. Not Linux, not root or no \
 systemd: run `shield start` in the foreground, or write a configuration with `shield init`.\n\n\
 Examples:\n  shield setup --upstream http://127.0.0.1:11434\n  shield setup --profile enterprise \
 --upstream http://10.0.0.7:8000 --tls-cert /etc/shield/tls/cert.pem --tls-key \
-/etc/shield/tls/key.pem --models /media/usb/models\n  shield setup        (again, after a \
-change or an upgrade: checks everything and starts the service if it is not running)";
+/etc/shield/tls/key.pem --models /media/usb/models\n  shield setup              (again: \
+checks everything and starts the service if it is not running)\n  shield setup --restart    (after \
+an upgrade: checks the new binary, then restarts and verifies the service)";
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct SetupArgs {
@@ -115,6 +120,10 @@ pub struct SetupArgs {
     /// service (the commands are printed).
     #[arg(long)]
     pub no_start: bool,
+    /// Restart a running service once every check passed (after an
+    /// upgrade or a change that needs a restart); a stopped one is started.
+    #[arg(long, conflicts_with = "no_start")]
+    pub restart: bool,
     /// One JSON document on stdout at the end (the step lines stay on
     /// stderr).
     #[arg(long)]
@@ -1807,34 +1816,101 @@ impl<H: Host> Run<'_, H> {
                 );
             }
         }
-        if self
+        let running = self
             .run_cmd(STEP, "systemctl", &["is-active", "--quiet", UNIT])?
-            .success()
-        {
+            .success();
+        if running && !self.args.restart {
             self.ok(
                 STEP,
                 format!(
                     "enabled; already running, so it was NOT restarted: a new binary, a changed unit \
-                     or a setting that needs a restart takes effect with `systemctl restart {UNIT}`"
+                     or a setting that needs a restart takes effect with `shield setup --restart` \
+                     (or `systemctl restart {UNIT}`)"
                 ),
             );
             return Ok(());
         }
-        let o = self.run_cmd(STEP, "systemctl", &["start", UNIT])?;
+        let verb = if running { "restart" } else { "start" };
+        // With the shipped unit (Type=notify) this returns once Shield
+        // serves, or fails with the reason.
+        let o = self.run_cmd(STEP, "systemctl", &[verb, UNIT])?;
         if !o.success() {
             let mut more = o.tail(3);
-            more.extend(self.journal());
+            more.extend(self.failure_details());
             more.push(format!(
                 "fix: read `journalctl -u {UNIT}`, correct the cause, then run shield setup again"
             ));
-            return self.fail(STEP, format!("systemctl start {UNIT} failed"), more);
+            return self.fail(STEP, format!("systemctl {verb} {UNIT} failed"), more);
         }
         let _ = ctx;
         self.ok(
             STEP,
-            format!("enabled (starts at boot) and started {UNIT}.service"),
+            if running {
+                format!("enabled (starts at boot) and restarted {UNIT}.service (--restart)")
+            } else {
+                format!("enabled (starts at boot) and started {UNIT}.service")
+            },
         );
         Ok(())
+    }
+
+    /// Why the service is not running: systemd's result, the exit status
+    /// (78: refused by the configuration, not restarted), Shield's status
+    /// line and the last lines of its log.
+    fn failure_details(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Ok(o) = self.host.run(
+            "systemctl",
+            &[
+                "show",
+                UNIT,
+                "-p",
+                "ActiveState",
+                "-p",
+                "SubState",
+                "-p",
+                "Result",
+                "-p",
+                "ExecMainStatus",
+                "-p",
+                "StatusText",
+            ],
+        ) {
+            let get = |k: &str| {
+                o.stdout
+                    .lines()
+                    .find_map(|l| l.strip_prefix(k)?.strip_prefix('='))
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+            };
+            let state = [get("ActiveState"), get("SubState")]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("/");
+            let code = get("ExecMainStatus").filter(|c| c != "0");
+            let mut line = format!("systemd: {}", if state.is_empty() { "?" } else { &state });
+            if let Some(r) = get("Result").filter(|r| r != "success") {
+                line.push_str(&format!(", result {r}"));
+            }
+            match code.as_deref() {
+                Some(c) if c == crate::service::EX_CONFIG.to_string() => line.push_str(&format!(
+                    ", exit status {c}: the configuration was refused, so systemd does not restart \
+                     it"
+                )),
+                Some(c) => line.push_str(&format!(
+                    ", exit status {c} (systemd restarts it after RestartSec=)"
+                )),
+                None => {}
+            }
+            out.push(line);
+            if let Some(t) = get("StatusText") {
+                out.push(format!("status: {}", truncate(&t, 300)));
+            }
+        }
+        out.extend(self.journal());
+        out
     }
 
     /// The last lines of the service's log.
@@ -1867,7 +1943,7 @@ impl<H: Host> Run<'_, H> {
             let state = state.stdout.trim().to_string();
             if state == "failed" || waited >= READY_TRIES {
                 let mut more = vec![format!("last answer: {last}")];
-                more.extend(self.journal());
+                more.extend(self.failure_details());
                 more.push(format!("fix: read `journalctl -u {UNIT}`, correct the cause, then run shield setup again"));
                 let why = if state == "failed" {
                     format!("{UNIT}.service failed while starting")
@@ -2374,6 +2450,14 @@ mod tests {
                     self.active = true;
                     ok
                 }
+                ("systemctl", ["show", ..]) if !self.start_ok => Output {
+                    code: Some(0),
+                    stdout: "ActiveState=failed\nSubState=failed\nResult=exit-code\n\
+                             ExecMainStatus=78\nStatusText=refusing to start (exit status 78, no \
+                             automatic restart): tls: cannot read /etc/shield/tls/key.pem\n"
+                        .into(),
+                    ..Output::default()
+                },
                 ("journalctl", _) => Output {
                     code: Some(0),
                     stdout: "Error: refusing to start: tls: cannot read /etc/shield/tls/key.pem\n".into(),
@@ -2704,6 +2788,50 @@ mod tests {
         assert!(text.contains("held by the running Shield"), "{text}");
     }
 
+    /// `--restart` restarts a running service once the checks passed (the
+    /// upgrade path); without it a running service is left alone; with a
+    /// failed check nothing is restarted.
+    #[test]
+    fn restart_only_when_asked_and_after_the_checks() {
+        let sys = Sys::new();
+        sys.packaged_unit();
+        let mut host = Fake::new(sys.exe.clone()).with_account();
+        let (r, text) = sys.setup(&mut host, UPSTREAM);
+        assert_eq!(r.exit, 0, "{text}");
+        host.commands.clear();
+        let (r, text) = sys.setup(&mut host, &["--restart"]);
+        assert_eq!(r.exit, 0, "{text}");
+        assert!(
+            text.contains(
+                "[ok] service: enabled (starts at boot) and restarted shield.service (--restart)"
+            ),
+            "{text}"
+        );
+        assert!(host
+            .commands
+            .contains(&"systemctl restart shield".to_string()));
+        let check = host
+            .commands
+            .iter()
+            .position(|c| c.contains("--check"))
+            .unwrap();
+        let restart = host
+            .commands
+            .iter()
+            .position(|c| c == "systemctl restart shield")
+            .unwrap();
+        assert!(check < restart, "{:?}", host.commands);
+        // A failed check: nothing is restarted.
+        host.commands.clear();
+        host.check.code = Some(1);
+        let (r, text) = sys.setup(&mut host, &["--restart"]);
+        assert_eq!(r.exit, 1, "{text}");
+        assert!(!host.commands.iter().any(|c| c.contains("restart")));
+        // --restart and --no-start exclude each other.
+        let cli = Cli::try_parse_from(["setup", "--restart", "--no-start"]);
+        assert!(cli.is_err());
+    }
+
     /// Without a configuration, --upstream or --detect is needed and the
     /// message names them (exit status 2, nothing changed); with one, a
     /// rerun needs neither and keeps it byte for byte.
@@ -2906,6 +3034,17 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("  | Error: refusing to start: tls"), "{text}");
+        assert!(
+            text.contains(
+                "    systemd: failed/failed, result exit-code, exit status 78: the configuration \
+                 was refused, so systemd does not restart it"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("    status: refusing to start (exit status 78"),
+            "{text}"
+        );
         host.start_ok = true;
         let (r, text) = sys.setup(&mut host, UPSTREAM);
         assert_eq!(r.exit, 0, "{text}");

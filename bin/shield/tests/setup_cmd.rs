@@ -49,6 +49,7 @@ fn help_describes_setup() {
         "--tls-cert <FILE>",
         "--models <DIR>",
         "--no-start",
+        "--restart",
         "--json",
         "Exit status: 0 everything passed",
         "`shield start`",
@@ -71,9 +72,18 @@ fn help_describes_setup() {
 #[test]
 fn usage_errors_exit_2() {
     let dir = tempfile::tempdir().unwrap();
-    let o = shield(&["setup"], dir.path());
+    // Without --upstream / --detect: valid once a configuration exists;
+    // without one the preflight step names the flag to add, exit status
+    // 2 (provision.rs tests). Here (not root on a Linux host with
+    // systemd) the platform answers first, also with 2.
+    if !could_really_run() {
+        let o = shield(&["setup"], dir.path());
+        assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+        assert!(stderr(&o).contains("Nothing was changed"), "{}", stderr(&o));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+    let o = shield(&["setup", "--restart", "--no-start"], dir.path());
     assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
-    assert!(stderr(&o).contains("--upstream"), "{}", stderr(&o));
     let o = shield(
         &["setup", "--upstream", "http://127.0.0.1:1", "--detect"],
         dir.path(),
