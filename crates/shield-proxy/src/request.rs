@@ -263,6 +263,12 @@ const TOOL_CHOICE_FIELDS: &[&str] = &["type", "function"];
 const TOOL_CHOICE_FN_FIELDS: &[&str] = &["name"];
 
 const MAX_TOOLS: usize = 128;
+/// Most strings in a `prompt` (completions) or `input` (embeddings) array:
+/// OpenAI's documented limit for an embeddings batch. Every item becomes
+/// an inspection job of its own (about a kilobyte of state each, however
+/// short the item), so the count needs a bound of its own next to the
+/// token limits. (Candidate configuration key: `inbound.max_input_items`.)
+pub(crate) const MAX_INPUT_ITEMS: usize = 2048;
 const MAX_STOP: usize = 16;
 const MAX_NAME_LEN: usize = 256;
 const MAX_METADATA_KEYS: usize = 16;
@@ -2294,6 +2300,16 @@ fn string_or_strings(body: &Map<String, Value>, key: &str) -> Result<Vec<Segment
     };
     match body.get(key) {
         Some(Value::String(s)) => Ok(vec![seg(0, s)]),
+        Some(Value::Array(items)) if items.len() > MAX_INPUT_ITEMS => Err(reject(
+            "invalid_request",
+            "max_input_items",
+            Category::ResourceAbuse,
+            format!(
+                "'{key}' has {} items; at most {MAX_INPUT_ITEMS} are accepted per request \
+                 (send larger batches in several requests).",
+                items.len()
+            ),
+        )),
         Some(Value::Array(items)) if !items.is_empty() => {
             if items.iter().any(is_token_ids) {
                 return Err(token_ids());

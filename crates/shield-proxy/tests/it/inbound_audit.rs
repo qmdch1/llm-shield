@@ -286,3 +286,31 @@ async fn parsed_tree_is_charged_to_the_request_body_budget() {
         200
     );
 }
+
+/// `prompt` / `input` arrays hold at most 2048 strings (OpenAI's batch
+/// limit): every item is inspected as a job of its own, so a body of a
+/// million one-character inputs would cost gigabytes. A full batch of
+/// 2048 still passes.
+#[tokio::test]
+async fn prompt_and_input_arrays_are_bounded() {
+    let s = start(|y| y, |r| r).await;
+    let items = |n: usize| vec![serde_json::Value::from("a"); n];
+    for (path, field) in [("/v1/embeddings", "input"), ("/v1/completions", "prompt")] {
+        let r = s
+            .post(path)
+            .json(&json!({"model":"m", field: items(2049)}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400, "{path}");
+        let text = r.text().await.unwrap();
+        assert!(text.contains("at most 2048"), "{path}: {text}");
+        let r = s
+            .post(path)
+            .json(&json!({"model":"m", field: items(2048)}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "{path}: {}", r.text().await.unwrap());
+    }
+}
