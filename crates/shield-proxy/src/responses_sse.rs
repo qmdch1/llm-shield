@@ -143,6 +143,13 @@ struct Forward {
     /// Binding recorded once the upstream id is known (stored responses).
     bind: Option<(Store, Fwd)>,
     out: Vec<u8>,
+    /// Bytes of chat chunks written so far: the text this stream keeps
+    /// (here and in [`Back`]) for the items' `done` events and the final
+    /// response object.
+    written: usize,
+    /// Most bytes kept, as for a buffered answer
+    /// (`upstream.max_response_mb`).
+    limit: usize,
 }
 
 impl Stream for Forward {
@@ -160,6 +167,7 @@ impl Stream for Forward {
                         Ok(events) => {
                             for data in events {
                                 this.on_event(&data);
+                                this.check_size();
                             }
                         }
                         Err(_) => this.error_chunk(
@@ -190,9 +198,11 @@ impl Stream for Forward {
 
 impl Forward {
     fn write(&mut self, v: &Value) {
+        let before = self.out.len();
         self.out.extend_from_slice(b"data: ");
         serde_json::to_writer(&mut self.out, v).expect("serializing a JSON value cannot fail");
         self.out.extend_from_slice(b"\n\n");
+        self.written = self.written.saturating_add(self.out.len() - before);
     }
 
     fn chunk(&mut self, index: u64, delta: Value, finish: Option<&str>) {
@@ -201,6 +211,21 @@ impl Forward {
         }
         let v = json!({"choices": [{"index": index, "delta": delta, "finish_reason": finish}]});
         self.write(&v);
+    }
+
+    /// Ends the stream once it keeps more than [`Self::limit`] (the items
+    /// are held until the response ends, unlike a chat stream's text).
+    fn check_size(&mut self) {
+        if self.written > self.limit && !self.ended {
+            tracing::warn!(
+                limit = self.limit,
+                "upstream Responses stream exceeds upstream.max_response_mb"
+            );
+            self.error_chunk(
+                "The model server response is too large; the response is incomplete.",
+                "upstream_response_too_large",
+            );
+        }
     }
 
     fn error_chunk(&mut self, message: &str, code: &str) {
@@ -1317,6 +1342,10 @@ pub(crate) fn stream_body<H: Send + 'static>(
         rcfg,
         bind,
         out: Vec::new(),
+        written: 0,
+        limit: usize::try_from(state.config().upstream.max_response_mb.max(1))
+            .unwrap_or(usize::MAX)
+            .saturating_mul(1024 * 1024),
     };
     let request_id = ctx.request_id;
     let inspector = StreamInspector::new(

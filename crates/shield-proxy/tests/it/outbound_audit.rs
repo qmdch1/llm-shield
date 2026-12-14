@@ -642,3 +642,46 @@ async fn responses_upstream_tokens_are_inspected() {
     assert_eq!(v["data"][1]["call_id"], "auto", "{v}");
     assert_eq!(v["first_id"], "msg_in0", "{v}");
 }
+
+// ---------------------------------------------------------------- retained output
+
+/// A Responses API stream keeps the text of its items for their `done`
+/// events and the final response object, so what it holds is bounded like
+/// a buffered answer (`upstream.max_response_mb`): a longer stream ends
+/// with `response.failed` instead of growing without limit.
+#[tokio::test]
+async fn responses_stream_retained_output_is_bounded() {
+    let h = start(
+        "",
+        |y| y.replace("upstream:\n", "upstream:\n  max_response_mb: 1\n"),
+        needle(CANARY),
+    )
+    .await;
+    let events = |pieces: usize| -> Vec<Value> {
+        let mut v = vec![
+            json!({"type":"response.created","response":{"id":"resp_up9","status":"in_progress","output":[]}}),
+            json!({"type":"response.output_item.added","output_index":0,
+                   "item":{"type":"message","id":"m","role":"assistant","status":"in_progress","content":[]}}),
+        ];
+        let piece = "abcdefghij".repeat(100);
+        v.extend((0..pieces).map(|_| {
+            json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":piece})
+        }));
+        v.push(json!({"type":"response.output_item.done","output_index":0,
+            "item":{"type":"message","id":"m","role":"assistant","status":"completed","content":[]}}));
+        v.push(json!({"type":"response.completed","response":{"id":"resp_up9","status":"completed","output":[]}}));
+        v
+    };
+    let body = json!({"model":"m","input":"hi"});
+
+    h.up.set_events(events(3000));
+    let (status, ev, _) = h.stream(CLIENT_KEY, body.clone()).await;
+    assert_eq!(status, 200);
+    assert_eq!(last(&ev)["type"], "response.failed");
+
+    // Within the bound: complete.
+    h.up.set_events(events(300));
+    let (status, ev, _) = h.stream(CLIENT_KEY, body).await;
+    assert_eq!(status, 200);
+    assert_eq!(last(&ev)["type"], "response.completed");
+}
