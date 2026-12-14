@@ -680,7 +680,11 @@ impl HistoryStore {
 
     /// Seals rows chained before the keyed chain existed (migration 0002):
     /// signs the legacy head and re-signs an unsigned retention anchor.
-    /// Trust-on-first-use: whatever is in the DB at this moment is sealed.
+    /// Trust-on-first-use: whatever is in the DB at this moment is sealed,
+    /// but only while the database has never been keyed (see
+    /// [`Self::keyed_already`]). Afterwards a missing seal or an unsigned
+    /// anchor is left as it is and verification reports it: nothing the
+    /// keyed chain already covers is ever signed by trust on first use.
     pub(crate) async fn seal_legacy(&self) -> Result<(), HistoryError> {
         let key = self.chain_key()?.clone();
         let Some(legacy_seq) = self
@@ -690,7 +694,29 @@ impl HistoryStore {
         else {
             return Ok(());
         };
-        if self.meta(META_LEGACY_SEAL).await?.is_none() {
+        let seal_missing = self.meta(META_LEGACY_SEAL).await?.is_none();
+        let unsigned_anchor = match self.meta(&anchor_key(EVENTS_CHAIN)).await? {
+            Some(v) => parse_anchor(&key, EVENTS_CHAIN, &v)
+                .filter(|a| a.signed.is_none() && a.seq <= legacy_seq),
+            None => None,
+        };
+        if !seal_missing && unsigned_anchor.is_none() {
+            return Ok(());
+        }
+        if let Some(why) = self.keyed_already(legacy_seq).await? {
+            tracing::error!(
+                target: "shield::audit",
+                legacy_seq,
+                seal_missing,
+                unsigned_anchor = unsigned_anchor.is_some(),
+                why,
+                "the audit database holds an unsealed legacy marker or an unsigned retention \
+                 anchor although its chains are already keyed; it is not signed (audit \
+                 verification reports it)"
+            );
+            return Ok(());
+        }
+        if seal_missing {
             let hash: Option<String> = sqlx::query("SELECT hash FROM events WHERE seq = $1")
                 .bind(legacy_seq)
                 .fetch_optional(self.pool())
@@ -719,19 +745,62 @@ impl HistoryStore {
                  (trust on first use); they are verified with unkeyed SHA-256 up to this seq"
             );
         }
-        if let Some(v) = self.meta(&anchor_key(EVENTS_CHAIN)).await? {
-            if let Some(a) = parse_anchor(&key, EVENTS_CHAIN, &v) {
-                if a.signed.is_none() && a.seq <= legacy_seq {
-                    Self::set_meta(
-                        self.pool(),
-                        &anchor_key(EVENTS_CHAIN),
-                        &sign_anchor(&key, EVENTS_CHAIN, a.seq, &a.hash),
-                    )
-                    .await?;
-                }
-            }
+        if let Some(a) = unsigned_anchor {
+            Self::set_meta(
+                self.pool(),
+                &anchor_key(EVENTS_CHAIN),
+                &sign_anchor(&key, EVENTS_CHAIN, a.seq, &a.hash),
+            )
+            .await?;
         }
         Ok(())
+    }
+
+    /// Why the chains are known to be keyed already (trust on first use of
+    /// [`Self::seal_legacy`] no longer applies), if they are: a checkpoint
+    /// file beside the key or a stored checkpoint (checkpoints came with
+    /// the keyed chains, after the first seal), a signed retention anchor,
+    /// a chained row of a table chain, or an event after the legacy head.
+    async fn keyed_already(&self, legacy_seq: i64) -> Result<Option<&'static str>, HistoryError> {
+        if matches!(
+            self.read_checkpoint_file(),
+            CheckpointFile::Present(_) | CheckpointFile::Invalid(_)
+        ) {
+            return Ok(Some("a checkpoint file exists"));
+        }
+        if self.meta(META_CHECKPOINT).await?.is_some() {
+            return Ok(Some("a checkpoint is stored"));
+        }
+        let key = self.chain_key()?.clone();
+        for chain in [EVENTS_CHAIN].into_iter().chain(TABLE_CHAINS) {
+            let signed = self
+                .meta(&anchor_key(chain))
+                .await?
+                .and_then(|v| parse_anchor(&key, chain, &v))
+                .is_some_and(|a| a.signed.is_some());
+            if signed {
+                return Ok(Some("a signed retention anchor exists"));
+            }
+        }
+        for chain in TABLE_CHAINS {
+            let chained = sqlx::query(safe_sql!(
+                "SELECT 1 AS x FROM {chain} WHERE seq IS NOT NULL LIMIT 1"
+            ))
+            .fetch_optional(self.pool())
+            .await?
+            .is_some();
+            if chained {
+                return Ok(Some("a table chain has chained rows"));
+            }
+        }
+        let newest: Option<i64> = sqlx::query("SELECT MAX(seq) AS m FROM events")
+            .fetch_one(self.pool())
+            .await?
+            .try_get("m")?;
+        if newest.is_some_and(|m| m > legacy_seq) {
+            return Ok(Some("events were written after the legacy head"));
+        }
+        Ok(None)
     }
 
     /// Seals the record of the access records written before the
