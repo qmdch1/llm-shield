@@ -1530,8 +1530,10 @@ async fn handle_inner(
     if declared.is_some_and(|n| n > limit) {
         return Err(crate::media::body_too_large(&cfg.inbound, accepts_media));
     }
-    // Request bodies held in memory share `inbound.max_buffered_request_mb`
-    // (released when this request returns).
+    // Request bodies held in memory share `inbound.max_buffered_request_mb`:
+    // charged as their bytes arrive, released when this request returns. A
+    // declared length only waits for room (it holds none: a client cannot
+    // take the budget by declaring bodies it never sends).
     let body_budget = crate::media::BodyBudget::new(
         state
             .inner
@@ -1540,7 +1542,7 @@ async fn handle_inner(
     );
     if let Some(n) = declared {
         body_budget
-            .reserve(n, cfg.inbound.max_buffered_request_mb)
+            .admit(n, cfg.inbound.max_buffered_request_mb)
             .await?;
     }
     // Total timeout plus a minimum average rate after a grace period, so
@@ -2824,8 +2826,12 @@ async fn read_body(
                         None if buf.is_empty() => first = Some(c),
                         prev => {
                             if let Some(f) = prev {
-                                let want = size_hint.unwrap_or(0).max(f.len() + c.len());
-                                buf.reserve(want.min(limit));
+                                // The declared size is only a hint: never
+                                // allocate more than twice what arrived
+                                // (the memory budget charges arrived bytes).
+                                let have = f.len() + c.len();
+                                let want = size_hint.unwrap_or(0).min(have.saturating_mul(2));
+                                buf.reserve(want.max(have).min(limit));
                                 buf.extend_from_slice(&f);
                             }
                             buf.extend_from_slice(&c);

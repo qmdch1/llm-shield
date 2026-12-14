@@ -9,6 +9,7 @@ mod detect_budget;
 mod hardening;
 mod health;
 mod inbound_action;
+mod inbound_audit;
 mod ingress_security;
 mod integrity;
 mod jwt;

@@ -253,7 +253,8 @@ async fn request_body_budget_answers_503_when_exhausted() {
     )
     .await;
     let addr = s.url.trim_start_matches("http://").to_string();
-    // A slow upload holding 900 KiB of the 1 MiB budget.
+    // A slow upload holding about 900 KiB of the 1 MiB budget: the budget
+    // counts the bytes that arrived, so it sends all but the last 100.
     let len = 900 * 1024;
     let mut slow = tokio::net::TcpStream::connect(&addr).await.unwrap();
     slow.write_all(
@@ -265,7 +266,8 @@ async fn request_body_budget_answers_503_when_exhausted() {
     )
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    slow.write_all(&vec![b' '; len - 113]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
     let body = common::chat_body(&"a".repeat(len - 100), false);
     let r = s.chat(body).await;
     assert_eq!(r.status(), 503);
