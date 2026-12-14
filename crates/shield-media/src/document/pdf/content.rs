@@ -147,6 +147,10 @@ pub(crate) const MAX_IMAGE_USES: usize = 1024;
 pub(crate) const MAX_INVISIBLE_RUNS: usize = 16_384;
 /// Bytes of inline image data copied per page (each `BI` copies its data).
 const MAX_INLINE_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+/// Bytes of operand data (shown strings, form content, inline images)
+/// processed between two deadline checks: one operator can carry megabytes,
+/// so counting operators alone leaves seconds between checks.
+const WORK_PER_CHECK: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Cs {
@@ -256,6 +260,8 @@ pub(crate) struct Interp<'e, 's, 'a> {
     /// Image uses beyond [`MAX_IMAGE_USES`] or the inline-image budget.
     pub images_dropped: usize,
     inline_bytes: usize,
+    /// Operand bytes processed since the last deadline check.
+    work: usize,
     /// Largest operand stack seen (tests).
     #[cfg(test)]
     peak_operands: usize,
@@ -314,6 +320,7 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
             invisible_extra: 0,
             images_dropped: 0,
             inline_bytes: 0,
+            work: 0,
             #[cfg(test)]
             peak_operands: 0,
             forms: Vec::new(),
@@ -621,6 +628,17 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
         self.classify(gs, &run, bbox, size_eff, squeezed, collect, cx);
     }
 
+    /// Accounts `bytes` of operand data; checks the deadline every
+    /// [`WORK_PER_CHECK`] bytes.
+    fn spend(&mut self, bytes: usize, cx: &mut Ctx<'_>) -> Result<(), MediaError> {
+        self.work = self.work.saturating_add(bytes);
+        if self.work >= WORK_PER_CHECK {
+            self.work = 0;
+            cx.deadline.check("pdf:content")?;
+        }
+        Ok(())
+    }
+
     fn tick(&self, cx: &mut Ctx<'_>) -> Result<(), MediaError> {
         let n = self.env.ops.get() + 1;
         self.env.ops.set(n);
@@ -859,6 +877,7 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
                     if let Some(Obj::Str(s)) = ops.last() {
                         let s = s.clone();
                         self.show(&gs, &mut tm, &s, cx);
+                        self.spend(s.len(), cx)?;
                     }
                 }
                 b"'" | b"\"" => {
@@ -871,6 +890,7 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
                     if let Some(Obj::Str(s)) = ops.last() {
                         let s = s.clone();
                         self.show(&gs, &mut tm, &s, cx);
+                        self.spend(s.len(), cx)?;
                     }
                 }
                 b"TJ" => {
@@ -878,7 +898,10 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
                         let a = a.clone();
                         for el in &a {
                             match el {
-                                Obj::Str(s) => self.show(&gs, &mut tm, s, cx),
+                                Obj::Str(s) => {
+                                    self.show(&gs, &mut tm, s, cx);
+                                    self.spend(s.len(), cx)?;
+                                }
                                 o => {
                                     if let Some(v) = o.as_f64() {
                                         let shift = -v / 1000.0 * gs.size;
@@ -950,7 +973,9 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
                     }
                 }
                 b"BI" => {
+                    let from = lx.pos;
                     lx.pos = self.inline_image(data, lx.pos, &gs);
+                    self.spend(lx.pos.saturating_sub(from), cx)?;
                 }
                 // Marked content.
                 b"BMC" => {
@@ -1106,6 +1131,7 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
                     .cloned();
                 let sub_res = sub_res.unwrap_or_else(|| res.clone());
                 self.forms.push(idx);
+                self.spend(data.len(), cx)?;
                 let r = self.run(&data, &sub_res, g, cx);
                 self.forms.pop();
                 r?;
@@ -1312,6 +1338,19 @@ mod tests {
     /// Interprets the first page of `pdf` and hands the interpreter to `f`.
     fn page<R>(pdf: &[u8], f: impl FnOnce(&Interp<'_, '_, '_>, &Env<'_, '_>) -> R) -> R {
         test_ctx(|cx| {
+            run_page(pdf, cx, |r, it, env| {
+                r.expect("run");
+                f(it, env)
+            })
+        })
+    }
+
+    fn run_page<R>(
+        pdf: &[u8],
+        cx: &mut Ctx<'_>,
+        f: impl FnOnce(Result<(), MediaError>, &Interp<'_, '_, '_>, &Env<'_, '_>) -> R,
+    ) -> R {
+        {
             let store = Store::open(pdf, 0, cx).expect("store");
             let env = Env {
                 store: &store,
@@ -1346,9 +1385,9 @@ mod tests {
                 true,
                 cx.cfg.max_content_ops,
             );
-            it.run_top(&data, &res, IDENTITY, cx).expect("run");
-            f(&it, &env)
-        })
+            let r = it.run_top(&data, &res, IDENTITY, cx);
+            f(r, &it, &env)
+        }
     }
 
     /// A page whose resources are `/I` (an image) and `/F` (a form with
@@ -1426,5 +1465,23 @@ mod tests {
             assert_eq!(chars + it.invisible_extra, 100 * big.len());
             assert_eq!(env.text_left.get(), 0);
         });
+    }
+
+    /// The deadline is checked by the amount of operand data processed, not
+    /// only every so many operators: interpretation stops soon after the
+    /// deadline however large the operands are.
+    #[test]
+    fn deadline_is_checked_within_long_operands() {
+        use std::time::{Duration, Instant};
+        let s = "A".repeat(3_900_000);
+        let pdf = pdf(&"/F Do ".repeat(3000), &format!("({s}) Tj"));
+        let t = Instant::now();
+        let deadline = crate::deadline::Deadline::after(Duration::from_secs(1));
+        let r = crate::document::test_ctx_deadline(deadline, |cx| run_page(&pdf, cx, |r, _, _| r));
+        assert!(
+            matches!(r, Err(MediaError::DeadlineExceeded { .. })),
+            "{r:?}"
+        );
+        assert!(t.elapsed() < Duration::from_secs(6), "{:?}", t.elapsed());
     }
 }
