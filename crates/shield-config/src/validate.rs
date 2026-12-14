@@ -532,20 +532,23 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     e
 }
 
-/// Entries that share a secret. The proxy and the admin API compare the
-/// presented secret with every entry and keep the last match, so of two
-/// entries with one secret the earlier is never used: its models,
-/// networks, limits, role or second factor silently do not apply. An admin
-/// token with the secret of an API key opens the admin API to every holder
-/// of that key. Hashes are compared as bytes (hex case does not matter);
-/// malformed hashes are reported elsewhere. Values are never quoted.
+/// Hex SHA-256 → bytes (`None` when malformed; reported elsewhere).
+fn secret_digest(hex_hash: &str) -> Option<[u8; 32]> {
+    hex::decode(hex_hash).ok()?.try_into().ok()
+}
+
+/// Entries that share a secret, errors part. The proxy and the admin API
+/// compare the presented secret with every entry and keep the last match,
+/// so of two API keys with one secret the earlier is never used: its
+/// models, networks and limits silently do not apply. An admin token with
+/// the secret of an API key opens the admin API to every holder of that
+/// key. Hashes are compared as bytes (hex case does not matter); values
+/// are never quoted. Two admin tokens with one secret are a warning (see
+/// [`warnings`]): the compliance report counts them as one account.
 fn shared_secrets(cfg: &Config, e: &mut Vec<String>) {
-    fn digest(hex_hash: &str) -> Option<[u8; 32]> {
-        hex::decode(hex_hash).ok()?.try_into().ok()
-    }
     let mut keys: Vec<([u8; 32], &str)> = Vec::new();
     for k in &cfg.auth.keys {
-        let Some(d) = k.sha256.as_deref().and_then(digest) else {
+        let Some(d) = k.sha256.as_deref().and_then(secret_digest) else {
             continue;
         };
         if let Some((_, first)) = keys.iter().find(|(h, _)| *h == d) {
@@ -558,27 +561,38 @@ fn shared_secrets(cfg: &Config, e: &mut Vec<String>) {
             keys.push((d, &k.id));
         }
     }
-    let mut tokens: Vec<([u8; 32], &str)> = Vec::new();
     for t in &cfg.admin.tokens {
-        let Some(d) = digest(&t.sha256) else {
+        let Some(d) = secret_digest(&t.sha256) else {
             continue;
         };
-        if let Some((_, first)) = tokens.iter().find(|(h, _)| *h == d) {
-            e.push(format!(
-                "admin.tokens {first:?} and {:?} have the same secret: only one of them is ever \
-                 matched, so the other's role, expiry, networks and second factor never apply; \
-                 give each administrator their own token",
-                t.id
-            ));
-        } else {
-            tokens.push((d, &t.id));
-        }
         if let Some((_, key)) = keys.iter().find(|(h, _)| *h == d) {
             e.push(format!(
                 "admin.tokens {:?} has the same secret as auth.keys {key:?}: whoever holds the API \
                  key could use the admin API; give the admin token its own secret",
                 t.id
             ));
+        }
+    }
+}
+
+/// Two admin tokens with one secret: only the later entry is ever matched,
+/// so the earlier one's role, expiry, networks and second factor never
+/// apply.
+fn shared_admin_secrets(cfg: &Config, w: &mut Vec<String>) {
+    let mut tokens: Vec<([u8; 32], &str)> = Vec::new();
+    for t in &cfg.admin.tokens {
+        let Some(d) = secret_digest(&t.sha256) else {
+            continue;
+        };
+        if let Some((_, first)) = tokens.iter().find(|(h, _)| *h == d) {
+            w.push(format!(
+                "admin.tokens {first:?} and {:?} have the same secret: only {:?} is ever \
+                 matched, so the role, expiry, networks and second factor of {first:?} never \
+                 apply; give each administrator their own token",
+                t.id, t.id
+            ));
+        } else {
+            tokens.push((d, &t.id));
         }
     }
 }
@@ -704,6 +718,7 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
     w.extend(cfg.stream.warnings());
     w.extend(cfg.upstream.warnings());
     let ib = &cfg.inbound;
+    shared_admin_secrets(cfg, &mut w);
 
     // The signed user header covers "<t>.<key id or ->.<user>": a key id
     // with a '.' or named "-" makes two (key, user) pairs sign the same

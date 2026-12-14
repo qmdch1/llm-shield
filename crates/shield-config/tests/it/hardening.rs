@@ -115,14 +115,6 @@ fn entries_that_share_a_secret_are_refused() {
         ),
         (
             format!(
-                "auth: {{ keys: [ {{ id: a, key: other }} ] }}\nadmin: {{ tokens: [ \
-                 {{ id: ops, sha256: '{h}', role: auditor, totp_secret_file: /etc/shield/ops.totp }}, \
-                 {{ id: lee, sha256: '{upper}' }} ] }}\n"
-            ),
-            "admin.tokens",
-        ),
-        (
-            format!(
                 "auth: {{ keys: [ {{ id: app, key: shared-secret }} ] }}\nadmin: {{ tokens: [ {{ id: ops, sha256: '{h}' }} ] }}\n"
             ),
             "admin.tokens",
@@ -132,6 +124,25 @@ fn entries_that_share_a_secret_are_refused() {
         assert!(e.contains(want) && e.contains("same secret"), "{yaml}: {e}");
         assert!(!e.contains(&h) && !e.contains(&upper), "{e}");
     }
+    // Two admin tokens with one secret load (the compliance report counts
+    // them as one account) with a warning naming the token that is used.
+    let c = load_with(&format!(
+        "auth: {{ keys: [ {{ id: a, key: other }} ] }}\nadmin: {{ tokens: [ \
+         {{ id: ops, sha256: '{h}', role: auditor, totp_secret_file: /etc/shield/ops.totp }}, \
+         {{ id: lee, sha256: '{upper}' }} ] }}\n"
+    ))
+    .unwrap();
+    let w: Vec<String> = c
+        .warnings()
+        .into_iter()
+        .filter(|w| w.contains("same secret"))
+        .collect();
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(
+        w[0].contains("admin.tokens") && w[0].contains("\"lee\" is ever matched"),
+        "{w:?}"
+    );
+    assert!(!w[0].contains(&h) && !w[0].contains(&upper), "{w:?}");
     // Distinct secrets load.
     load_with(&format!(
         "auth: {{ keys: [ {{ id: a, key: one }}, {{ id: b, key: two }} ] }}\nadmin: {{ tokens: [ {{ id: ops, sha256: '{}' }}, {{ id: lee, sha256: '{h}' }} ] }}\n",
@@ -280,6 +291,7 @@ const NEW_FINDINGS: &[&str] = &[
     "same address and port",
     "is reserved",
     "empty secret",
+    "same secret",
 ];
 
 fn example_env(k: &str) -> Option<String> {
