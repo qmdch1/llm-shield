@@ -135,6 +135,40 @@ async fn responses_error_code_is_inspected() {
     assert_eq!(v["error"]["code"], "rate_limit_exceeded", "{v}");
 }
 
+// ---------------------------------------------------------------- built-in items
+
+const BUILTIN: &str = "  responses_api:\n    allow_builtin_tools: [web_search]\n";
+
+fn search_call(n: Value) -> Value {
+    json!([{"type":"web_search_call","id":"ws_1","status":"completed",
+            "action":{"type":"search","query":"weather","n": n}}])
+}
+
+/// Numbers inside a passed built-in tool item reach the client as they
+/// are, so they are inspected with its strings.
+#[tokio::test]
+async fn responses_builtin_item_numbers_are_inspected() {
+    const CARD: &str = "4111111111111111";
+    let h = start(BUILTIN, |y| y, needle(CARD)).await;
+    let body = json!({"model":"m","input":"hi","tools":[{"type":"web_search"}]});
+    h.up.set_output(search_call(json!(4_111_111_111_111_111u64)));
+
+    let (status, v) = h.create(body.clone()).await;
+    assert_eq!(status, 200, "{v}");
+    assert!(!v.to_string().contains(CARD), "non-stream: {v}");
+
+    let (status, _, raw) = h.stream(CLIENT_KEY, body.clone()).await;
+    assert_eq!(status, 200);
+    assert!(!raw.contains(CARD), "stream: {raw}");
+
+    // An item with harmless numbers still passes.
+    h.up.set_output(search_call(json!(3)));
+    let (status, v) = h.create(body).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["output"][0]["type"], "web_search_call", "{v}");
+    assert_eq!(v["output"][0]["action"]["n"], 3, "{v}");
+}
+
 // ---------------------------------------------------------------- bindings
 
 fn answer(text: &str) -> Value {
