@@ -332,6 +332,10 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
         if r.max_principals == 0 {
             e.push("inbound.risk.max_principals must be > 0".into());
         }
+        // Finding scores are 0..=1: above 1 no finding would ever count.
+        if !(0.0..=1.0).contains(&r.min_score) {
+            e.push("inbound.risk.min_score must be in [0, 1]".into());
+        }
     }
     if ib.http.max_header_bytes < 8192 {
         e.push("inbound.http.max_header_bytes must be >= 8192".into());

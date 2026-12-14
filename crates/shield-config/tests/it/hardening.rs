@@ -607,3 +607,19 @@ fn empty_secrets_are_refused_or_reported() {
         c.warnings()
     );
 }
+
+/// Finding scores are at most 1.0: an `inbound.risk.min_score` above it
+/// keeps every finding out of the cumulative risk score, which then never
+/// blocks. Checked like the other risk values.
+#[test]
+fn risk_min_score_out_of_range_is_refused() {
+    for bad in ["1.5", "-0.1", ".nan", ".inf"] {
+        let e = errors(&format!("inbound: {{ risk: {{ min_score: {bad} }} }}\n"));
+        assert!(e.contains("inbound.risk.min_score"), "{bad}: {e}");
+    }
+    for ok in ["0", "0.5", "1"] {
+        load(&format!("inbound: {{ risk: {{ min_score: {ok} }} }}\n")).unwrap();
+    }
+    // Not checked while the risk tracker is off (like its other values).
+    load("inbound: { risk: { enabled: false, min_score: 1.5 } }\n").unwrap();
+}
