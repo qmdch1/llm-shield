@@ -36,9 +36,9 @@ use crate::moderation::{CheckResult, Moderation, StreamModeration};
 use crate::quota::StreamMeter;
 use crate::request::Endpoint;
 use crate::response::{
-    drop_logprobs, error_event, sanitize_choice, sanitize_message, sanitize_top_level,
-    upstream_stream_error, Blocked, ChoiceState, CombinedScan, FieldKey, IdentKey, ResponseMeta,
-    ResponseTracker, TEXT_FIELDS,
+    drop_logprobs, error_event, protocol_finding, sanitize_choice, sanitize_message,
+    sanitize_top_level, upstream_stream_error, Blocked, ChoiceState, CombinedScan, FieldKey,
+    IdentKey, ResponseMeta, ResponseTracker, MAX_STREAM_CHOICES, TEXT_FIELDS,
 };
 use crate::state::AppState;
 use crate::stream_shape::{Coalescer, EventWriter, LoopDetector};
@@ -597,6 +597,11 @@ impl StreamInspector {
     }
 
     fn on_upstream(&mut self, item: Option<Result<Bytes, UpstreamFailure>>) {
+        self.handle_upstream(item);
+        self.tracker.bound();
+    }
+
+    fn handle_upstream(&mut self, item: Option<Result<Bytes, UpstreamFailure>>) {
         match item {
             Some(Ok(bytes)) => match self.parser.push(&bytes) {
                 Ok(events) => {
@@ -945,11 +950,28 @@ impl StreamInspector {
         let finished = c.get("finish_reason").is_some_and(|v| !v.is_null());
 
         if !self.choices.contains_key(&index) {
+            // Shield's state per choice is bounded, in every mode.
+            if self.choices.len() >= MAX_STREAM_CHOICES {
+                protocol_finding(&mut self.tracker, "response_too_many_choices");
+                return Err(Blocked);
+            }
             let st = self.new_choice(index);
             self.choices.insert(index, st);
         }
         let shadow = self.shadow;
 
+        // Tool calls are admitted before any state is kept for them (the
+        // tool guard's included).
+        if let Some(Value::Array(calls)) = c.get("delta").and_then(|d| d.get("tool_calls")) {
+            let st = self.choices.get_mut(&index).expect("inserted");
+            for (pos, tc) in calls.iter().enumerate() {
+                let i = tc
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(pos as u64);
+                st.admit_tool_call(i, &mut self.tracker)?;
+            }
+        }
         if self.loops_on {
             self.check_loop(index, c, chat)?;
         }

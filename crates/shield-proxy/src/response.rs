@@ -39,6 +39,16 @@ use crate::toolguard::{self, ToolPolicy};
 
 /// Upper bound for an accumulated identifier field (tool name / call id).
 const MAX_IDENT_BYTES: usize = 4096;
+/// Tool calls one choice may carry. Each has its own inspector chain and
+/// identifier state, so an upstream that opens more is refused instead of
+/// growing them without limit (`response_too_many_tool_calls`). Parallel
+/// tool calls of real models come in tens. (A constant; a configuration
+/// key would be `stream.max_tool_calls_per_choice`.)
+pub(crate) const MAX_TOOL_CALLS: usize = 1024;
+/// Choices one streamed response may carry (each has its own inspection
+/// state; `response_too_many_choices`). Requests ask for a few (`n`), a
+/// Responses API stream has one per output item.
+pub(crate) const MAX_STREAM_CHOICES: usize = 1024;
 
 const TOP_LEVEL_KEYS: &[&str] = &[
     "id",
@@ -212,6 +222,8 @@ pub(crate) struct ChoiceState {
     idents: BTreeMap<IdentKey, String>,
     /// Identifier keys whose shadow-mode findings were already recorded.
     ident_reported: Vec<IdentKey>,
+    /// Tool-call indices seen (at most [`MAX_TOOL_CALLS`]).
+    tool_calls: std::collections::BTreeSet<u64>,
     pub finished: bool,
 }
 
@@ -225,8 +237,28 @@ impl ChoiceState {
             fields: BTreeMap::new(),
             idents: BTreeMap::new(),
             ident_reported: Vec::new(),
+            tool_calls: std::collections::BTreeSet::new(),
             finished: false,
         }
+    }
+
+    /// Admits tool call `i` of this choice: a call beyond
+    /// [`MAX_TOOL_CALLS`] refuses the response, in every mode (a bound on
+    /// Shield's own state, not an inspection result).
+    pub fn admit_tool_call(
+        &mut self,
+        i: u64,
+        tracker: &mut ResponseTracker,
+    ) -> Result<(), Blocked> {
+        if self.tool_calls.contains(&i) {
+            return Ok(());
+        }
+        if self.tool_calls.len() >= MAX_TOOL_CALLS {
+            protocol_finding(tracker, "response_too_many_tool_calls");
+            return Err(Blocked);
+        }
+        self.tool_calls.insert(i);
+        Ok(())
     }
 
     pub fn is_passthrough(&self) -> bool {
@@ -245,6 +277,9 @@ impl ChoiceState {
         shadow: bool,
         tracker: &mut ResponseTracker,
     ) -> Result<String, Blocked> {
+        if let FieldKey::ToolArgs(i) = key {
+            self.admit_tool_call(i, tracker)?;
+        }
         let ci = self.fields.entry(key).or_insert_with(|| match key {
             // Tool-call arguments are code for a program, never rendered:
             // DLP keeps them intact (alert instead of rewrite).
@@ -301,6 +336,9 @@ impl ChoiceState {
         shadow: bool,
         tracker: &mut ResponseTracker,
     ) -> Result<(), Blocked> {
+        if let IdentKey::ToolName(i) | IdentKey::ToolId(i) = key {
+            self.admit_tool_call(i, tracker)?;
+        }
         let acc = self.idents.entry(key).or_default();
         acc.push_str(fragment);
         if acc.len() > MAX_IDENT_BYTES {
@@ -534,7 +572,7 @@ impl CombinedScan {
 }
 
 /// Records a proxy-side protocol finding (the response is treated as blocked).
-fn protocol_finding(tracker: &mut ResponseTracker, rule: &str) {
+pub(crate) fn protocol_finding(tracker: &mut ResponseTracker, rule: &str) {
     tracker.findings.push(Finding::deterministic(
         "shield.proxy",
         rule.to_string(),
@@ -1089,6 +1127,28 @@ pub(crate) fn passes_response_dlp(state: &AppState, ctx: &InspectCtx, text: &str
     out == text
 }
 
+/// Inspects a short identifier-like text the client gets whole outside the
+/// chat view (a function call's tool `namespace`): like a tool name
+/// ([`ChoiceState::ident`]), a finding that would mask or block it blocks
+/// the response; alert findings are recorded in `tracker`. In shadow mode
+/// it never blocks.
+pub(crate) fn inspect_identifier(
+    state: &AppState,
+    ctx: &InspectCtx,
+    text: &str,
+    tracker: &mut ResponseTracker,
+) -> Result<(), Blocked> {
+    let factories = &state.registry().response_inspectors;
+    if factories.is_empty() || text.is_empty() {
+        return Ok(());
+    }
+    let mut st = ChoiceState::new(factories, ctx);
+    if st.is_passthrough() {
+        return Ok(());
+    }
+    st.ident(IdentKey::FunctionCallName, text, ctx.shadow, tracker)
+}
+
 /// [`client_safe_message`] + [`passes_response_dlp`].
 pub(crate) fn upstream_message_for_client(
     state: &AppState,
@@ -1300,6 +1360,10 @@ pub(crate) fn drop_logprobs(state: &AppState) -> bool {
 
 // ------------------------------------------------------------- tracker
 
+/// Findings listed in one response event (the first of every rule are
+/// always kept, see [`ResponseTracker::bound`]).
+pub(crate) const MAX_EVENT_FINDINGS: usize = 32;
+
 #[derive(Debug, Default)]
 pub(crate) struct ResponseTracker {
     pub findings: Vec<Finding>,
@@ -1307,11 +1371,71 @@ pub(crate) struct ResponseTracker {
     published: bool,
     /// Minimum severity of the response event (e.g. a decoy tool call).
     severity_floor: Severity,
+    /// Findings left out of the list by [`Self::bound`].
+    cut: usize,
 }
 
 impl ResponseTracker {
     pub fn raise_severity(&mut self, s: Severity) {
         self.severity_floor = self.severity_floor.max(s);
+    }
+
+    /// Keeps the findings list bounded while a long response is inspected
+    /// (a stream of many masked values would otherwise grow it, and the
+    /// event, with the answer): over twice [`MAX_EVENT_FINDINGS`] it is
+    /// cut back to the first finding of every rule (so the event's kinds,
+    /// categories and severity stay those of the whole response), its
+    /// highest score, and the earliest others up to the limit.
+    pub fn bound(&mut self) {
+        if self.findings.len() > 2 * MAX_EVENT_FINDINGS {
+            self.compact(MAX_EVENT_FINDINGS);
+        }
+    }
+
+    fn compact(&mut self, limit: usize) {
+        let n = self.findings.len();
+        if n <= limit {
+            return;
+        }
+        let mut keep = vec![false; n];
+        let mut kept = 0;
+        let mut rules: Vec<(&str, &str, &Category, shield_core::Method)> = Vec::new();
+        for (i, f) in self.findings.iter().enumerate() {
+            let key = (
+                f.detector.as_str(),
+                f.rule_id.as_str(),
+                &f.category,
+                f.method,
+            );
+            if !rules.contains(&key) {
+                rules.push(key);
+                keep[i] = true;
+                kept += 1;
+            }
+        }
+        if let Some((i, _)) = self
+            .findings
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.score.total_cmp(&b.1.score).then(b.0.cmp(&a.0)))
+        {
+            if !keep[i] {
+                keep[i] = true;
+                kept += 1;
+            }
+        }
+        for k in keep.iter_mut() {
+            if kept >= limit {
+                break;
+            }
+            if !*k {
+                *k = true;
+                kept += 1;
+            }
+        }
+        let mut flags = keep.into_iter();
+        self.findings.retain(|_| flags.next().unwrap_or(false));
+        self.cut += n - self.findings.len();
     }
 
     /// Builds the response event once (if anything was found). `redacted`
@@ -1339,19 +1463,26 @@ impl ResponseTracker {
         } else {
             (EventKind::ResponseAlert, Action::AllowWithAlert)
         };
+        // Severity from every finding still held, before the final cut.
+        let severity = severity_for(&self.findings, &action).max(self.severity_floor);
+        self.compact(MAX_EVENT_FINDINGS);
         let findings: Vec<Finding> = std::mem::take(&mut self.findings)
             .into_iter()
             .map(|f| f.with_stage(ctx.stage))
             .collect();
-        let severity = severity_for(&findings, &action).max(self.severity_floor);
-        Some(
-            SecurityEvent::new(kind, ctx.source.clone(), ctx.stage, action)
-                .with_severity(severity)
-                .with_request(ctx.request_id, ctx.path.clone())
-                .with_model(ctx.model.clone())
-                .with_findings(findings)
-                .with_shadow(ctx.shadow),
-        )
+        let mut ev = SecurityEvent::new(kind, ctx.source.clone(), ctx.stage, action)
+            .with_severity(severity)
+            .with_request(ctx.request_id, ctx.path.clone())
+            .with_model(ctx.model.clone())
+            .with_findings(findings)
+            .with_shadow(ctx.shadow);
+        if self.cut > 0 {
+            ev.reason_text = Some(format!(
+                "{} more findings of the same rules not listed",
+                self.cut
+            ));
+        }
+        Some(ev)
     }
 }
 
@@ -1700,6 +1831,64 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.rule_id == "response_cross_field_leak"));
+    }
+
+    /// A bounded findings list keeps what the event's kind and severity
+    /// depend on: every rule (a late canary among thousands of masked
+    /// values) and the highest score.
+    #[test]
+    fn tracker_bound_keeps_every_rule_and_the_top_score() {
+        let mut t = ResponseTracker::default();
+        for i in 0..5000 {
+            t.findings.push(
+                Finding::new(
+                    "dlp",
+                    "pii.email",
+                    Category::Pii("email".into()),
+                    shield_core::Method::Deterministic,
+                    0.5,
+                )
+                .with_evidence(format!("{i}")),
+            );
+            if i == 4321 {
+                t.findings
+                    .push(Finding::deterministic("dlp", "canary", Category::Canary));
+            }
+            t.bound();
+            assert!(t.findings.len() <= 2 * MAX_EVENT_FINDINGS + 1);
+        }
+        t.blocked = true;
+        let ev = t.take_event(&ctx(), false).unwrap();
+        assert!(ev.findings.len() <= MAX_EVENT_FINDINGS);
+        assert!(ev.findings.iter().any(|f| f.category == Category::Canary));
+        assert_eq!(ev.score, Some(1.0));
+        assert_eq!(ev.severity, Severity::Critical);
+        // The earliest ones stay, in order.
+        assert_eq!(ev.findings[0].evidence, "0");
+        assert!(ev.reason_text.unwrap().contains("not listed"));
+        // A late higher score is kept (the event's score).
+        let mut t = ResponseTracker::default();
+        for i in 0..5000 {
+            let score = if i == 4000 { 0.95 } else { 0.5 };
+            t.findings.push(Finding::new(
+                "m",
+                "flagged",
+                Category::Other("x".into()),
+                shield_core::Method::Probabilistic,
+                score,
+            ));
+            t.bound();
+        }
+        let ev = t.take_event(&ctx(), false).unwrap();
+        assert_eq!(ev.score, Some(0.95));
+        // Short lists are untouched.
+        let mut t = ResponseTracker::default();
+        t.findings
+            .push(Finding::deterministic("dlp", "canary", Category::Canary));
+        t.bound();
+        let ev = t.take_event(&ctx(), false).unwrap();
+        assert_eq!(ev.findings.len(), 1);
+        assert_eq!(ev.reason_text, None);
     }
 
     fn json_map(v: Value) -> Map<String, Value> {

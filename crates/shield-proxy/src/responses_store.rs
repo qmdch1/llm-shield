@@ -464,6 +464,9 @@ fn generation_of(path: &Path) -> Arc<Mutex<Generation>> {
 #[derive(Default)]
 struct Map {
     entries: HashMap<String, Binding>,
+    /// Shield id bound to each upstream id (one at most, see
+    /// [`Map::claim`]).
+    by_upstream: HashMap<String, String>,
     /// Insertion order for eviction (may hold ids already removed).
     order: VecDeque<String>,
     /// How many references the bindings hold to each history entry, keyed
@@ -504,22 +507,60 @@ impl Map {
             .saturating_sub(h.len().saturating_mul(REF_COST));
     }
 
-    /// Inserts (or replaces) a binding; true when the id is new.
+    /// Inserts (or replaces) a binding; true when the id is new. The
+    /// caller has [`Map::claim`]ed its upstream id.
     fn insert(&mut self, id: String, b: Binding) -> bool {
         self.hold(&b.history);
-        match self.entries.insert(id, b) {
-            Some(old) => {
-                self.release(&old.history);
-                false
+        let upstream = b.upstream.clone();
+        let old = self.entries.insert(id.clone(), b);
+        if let Some(old) = &old {
+            self.release(&old.history);
+            if old.upstream != upstream && self.by_upstream.get(&old.upstream) == Some(&id) {
+                self.by_upstream.remove(&old.upstream);
             }
-            None => true,
         }
+        self.by_upstream.insert(upstream, id);
+        old.is_none()
     }
 
     fn remove(&mut self, id: &str) -> Option<Binding> {
         let b = self.entries.remove(id)?;
         self.release(&b.history);
+        if self.by_upstream.get(&b.upstream).is_some_and(|i| i == id) {
+            self.by_upstream.remove(&b.upstream);
+        }
         Some(b)
+    }
+
+    /// Before `id` is bound to `b.upstream`: an upstream id names one
+    /// stored response, so a binding of another Shield id to the same
+    /// upstream id is stale (the model server reused the id: its ids
+    /// restarted, or it answers with a fixed one) and is removed. When
+    /// that binding belonged to another principal, the new one is refused
+    /// too (`false`): which conversation the upstream id names now is not
+    /// known, and either binding could show one principal the other's.
+    fn claim(&mut self, id: &str, b: &Binding) -> bool {
+        let Some(other) = self.by_upstream.get(&b.upstream).cloned() else {
+            return true;
+        };
+        if other == id {
+            return true;
+        }
+        let same_owner = self.entries.get(&other).is_some_and(|o| o.owner == b.owner);
+        self.remove(&other);
+        if !same_owner {
+            if let Some(n) = crate::handler::UPSTREAM_LOG.admit() {
+                tracing::warn!(
+                    target: "shield::responses",
+                    suppressed = n,
+                    "the model server returned a response id that is already bound to a response \
+                     of another principal; both responses are forgotten (retrieval and \
+                     previous_response_id answer 404). The model server must give every stored \
+                     response its own id"
+                );
+            }
+        }
+        same_owner
     }
 }
 
@@ -620,14 +661,16 @@ impl Store {
     }
 
     /// Records a stored response (replaces an earlier binding of the id).
-    /// Its history is trimmed to the chain window.
+    /// Its history is trimmed to the chain window. An upstream id is bound
+    /// to one Shield id at most: an earlier binding of it is removed, and
+    /// this one is refused when another principal held it ([`Map::claim`]).
     pub(crate) fn bind(&self, id: &str, mut binding: Binding) {
         if !valid_id(id) || !valid_id(&binding.upstream) {
             return;
         }
         binding.history = trim(binding.history);
         let mut map = self.inner.map.lock().unwrap_or_else(|e| e.into_inner());
-        if map.insert(id.to_string(), binding) {
+        if map.claim(id, &binding) && map.insert(id.to_string(), binding) {
             map.order.push_back(id.to_string());
         }
         self.inner.evict(&mut map);
@@ -827,7 +870,7 @@ impl Inner {
                     .cloned()
                     .collect(),
             );
-            if map.insert(e.id.clone(), binding) {
+            if map.claim(&e.id, &binding) && map.insert(e.id.clone(), binding) {
                 map.order.push_back(e.id);
             }
         }
@@ -1543,6 +1586,39 @@ mod tests {
         ));
     }
 
+    /// An upstream id names one stored response: when the model server
+    /// reuses one, no principal keeps a binding that could show it another
+    /// principal's conversation.
+    #[test]
+    fn reused_upstream_ids_stay_with_one_principal() {
+        let s = Store::new(&cfg(16, 1), None, None);
+        s.bind("resp_a", b("key:a", "up_1"));
+        s.bind("resp_b", b("key:b", "up_1"));
+        for (id, owner) in [("resp_a", "key:a"), ("resp_b", "key:b")] {
+            assert_eq!(s.lookup(id, owner), Lookup::NotFound { foreign: false });
+        }
+        // The same principal: the newer binding replaces the older one.
+        s.bind("resp_c", b("key:a", "up_2"));
+        s.bind("resp_d", b("key:a", "up_2"));
+        assert_eq!(
+            s.lookup("resp_c", "key:a"),
+            Lookup::NotFound { foreign: false }
+        );
+        assert_eq!(
+            s.lookup("resp_d", "key:a"),
+            Lookup::Owned(b("key:a", "up_2"))
+        );
+        // Removed and refused ids free their upstream id; a binding that
+        // is replaced in place (its output added) keeps it.
+        s.remove("resp_d");
+        s.bind("resp_e", b("key:b", "up_2"));
+        s.bind("resp_f", b("key:a", "up_1"));
+        s.set_output("resp_e", "up_2", "out");
+        assert!(matches!(s.lookup("resp_e", "key:b"), Lookup::Owned(_)));
+        assert!(matches!(s.lookup("resp_f", "key:a"), Lookup::Owned(_)));
+        assert_eq!(s.len(), 2);
+    }
+
     #[test]
     fn expired_bindings_are_unknown() {
         let s = Store::new(&cfg(10, 1), None, None);
@@ -1702,7 +1778,10 @@ mod tests {
                 .collect()
         };
         for n in 0..10 {
-            s.bind(&format!("resp_{n}"), with_history("key:a", "up", big(n)));
+            s.bind(
+                &format!("resp_{n}"),
+                with_history("key:a", &format!("up{n}"), big(n)),
+            );
             assert!(s.history_bytes() <= budget, "{}", s.history_bytes());
         }
         // ~28 KiB per binding: three fit.
@@ -1717,7 +1796,7 @@ mod tests {
         // Bindings without history are not affected by the budget.
         let s = Store::with_budget(&cfg(1000, 1), None, None, 1);
         for n in 0..50 {
-            s.bind(&format!("resp_{n}"), b("key:a", "up"));
+            s.bind(&format!("resp_{n}"), b("key:a", &format!("up{n}")));
         }
         assert_eq!(s.len(), 50);
     }
@@ -2456,7 +2535,10 @@ mod tests {
                 let h: History = (0..40)
                     .map(|k| Entry::new(Role::User, &format!("{n}/{k} {}", "w".repeat(1600))))
                     .collect();
-                s.bind(&format!("resp_{n}"), with_history("key:a", "up", h));
+                s.bind(
+                    &format!("resp_{n}"),
+                    with_history("key:a", &format!("up{n}"), h),
+                );
             }
             report("A independent full chains", &s, &path, before);
         }
@@ -2479,7 +2561,7 @@ mod tests {
                         &format!("{c}/{turn} {}", "a".repeat(1000)),
                     ));
                     let id = format!("resp_{c}_{turn}");
-                    s.bind(&id, with_history("key:a", "up", next));
+                    s.bind(&id, with_history("key:a", &format!("up{c}_{turn}"), next));
                     *h = match s.lookup(&id, "key:a") {
                         Lookup::Owned(b) => b.history,
                         Lookup::NotFound { .. } => Vec::new(),
@@ -2495,7 +2577,7 @@ mod tests {
             let before = rss_kib();
             let s = Store::new(&cfg(max, 0), Some(path.clone()), None);
             for n in 0..max {
-                s.bind(&format!("resp_{n}"), b("key:a", "up"));
+                s.bind(&format!("resp_{n}"), b("key:a", &format!("up{n}")));
             }
             report("C bindings without history", &s, &path, before);
         }

@@ -37,13 +37,13 @@ use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
 use shield_config::ResponsesApiConfig;
-use shield_core::{Category, Finding, InspectCtx, RequestTools};
+use shield_core::{Category, Finding, InspectCtx, RequestTools, Stage};
 
 use crate::error::ApiError;
 use crate::request::Endpoint;
 use crate::response::{
-    inspect_json_response, passes_response_dlp, upstream_message_for_client, Blocked, ChoiceState,
-    FieldKey, ResponseTracker,
+    inspect_identifier, inspect_json_response, passes_response_dlp, upstream_message_for_client,
+    Blocked, ChoiceState, FieldKey, ResponseTracker,
 };
 use crate::responses_api::{builtin_item_allowed, Fwd};
 use crate::responses_store::{valid_id, Binding};
@@ -131,6 +131,18 @@ fn token(v: Option<&Value>) -> Option<&str> {
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
     })
+}
+
+/// An upstream token the client gets as it is (an id or an enum-like
+/// field): passed only when the response inspectors find nothing in it.
+/// The charset checks alone leave room for a short secret or canary.
+fn clean<'v>(state: &AppState, ctx: &InspectCtx, t: Option<&'v str>) -> Option<&'v str> {
+    t.filter(|t| passes_response_dlp(state, ctx, t))
+}
+
+/// [`token`] + [`clean`].
+fn clean_token<'v>(state: &AppState, ctx: &InspectCtx, v: Option<&'v Value>) -> Option<&'v str> {
+    clean(state, ctx, token(v))
 }
 
 /// The response object around `output`.
@@ -508,6 +520,41 @@ impl View {
         }
     }
 
+    /// Function-call namespaces are model output the client gets whole,
+    /// outside the chat view: inspected like tool names
+    /// ([`inspect_identifier`]). A blocked one blocks the response: the
+    /// calls choice gets the blocked notice, so [`Self::rebuild`] replaces
+    /// the whole output.
+    async fn gate_namespaces(&mut self, state: &AppState, ctx: &InspectCtx, notice: &str) {
+        if self.call_ns.iter().all(Option::is_none) {
+            return;
+        }
+        let ctx = ctx.with_stage(Stage::ResponseFinal);
+        let mut tracker = ResponseTracker::default();
+        let blocked = self
+            .call_ns
+            .iter()
+            .flatten()
+            .any(|ns| inspect_identifier(state, &ctx, ns, &mut tracker).is_err());
+        if blocked {
+            tracker.blocked = true;
+            let ci = self.calls_choice;
+            if let Some(choices) = self.chat.get_mut("choices").and_then(Value::as_array_mut) {
+                for c in choices
+                    .iter_mut()
+                    .filter(|c| c.get("index").and_then(Value::as_u64) == ci)
+                {
+                    *c = json!({"index": ci,
+                        "message": {"role": "assistant", "content": notice},
+                        "finish_reason": "content_filter"});
+                }
+            }
+        }
+        if let Some(ev) = tracker.take_event(&ctx, false) {
+            state.registry().publish(&ev).await;
+        }
+    }
+
     /// The response object from the inspected chat view. `notice` is the
     /// blocked-response text the chat view was given
     /// (`messages.response_blocked()` of the same configuration).
@@ -646,8 +693,8 @@ fn values_text(v: &Value, out: &mut String) {
     }
 }
 
-/// Every object key and string value under `v` (the item is passed on as
-/// is, so its keys reach the client too).
+/// Every object key, string and number under `v` (the item is passed on
+/// as is, so its keys and numbers reach the client too).
 fn keys_and_values_text(v: &Value, out: &mut String) {
     fn line(out: &mut String, s: &str) {
         if !out.is_empty() {
@@ -657,6 +704,9 @@ fn keys_and_values_text(v: &Value, out: &mut String) {
     }
     match v {
         Value::String(s) => line(out, s),
+        // Digits carry data too (card or account numbers): inspected as
+        // the client gets them.
+        Value::Number(n) => line(out, &n.to_string()),
         Value::Array(a) => a.iter().for_each(|x| keys_and_values_text(x, out)),
         Value::Object(o) => {
             for (k, x) in o {
@@ -668,8 +718,8 @@ fn keys_and_values_text(v: &Value, out: &mut String) {
     }
 }
 
-/// An item passes when all its strings, object keys included, pass the
-/// response DLP unchanged.
+/// An item passes when all its strings, object keys and numbers included,
+/// pass the response DLP unchanged.
 pub(crate) fn item_passes(state: &AppState, ctx: &InspectCtx, item: &Value) -> bool {
     let mut text = String::new();
     keys_and_values_text(item, &mut text);
@@ -688,12 +738,18 @@ pub(crate) fn spawn_withheld_event(state: &AppState, ctx: &InspectCtx) {
     }
 }
 
-/// The `error` object of a failed response (known code; the upstream
-/// message only when it is safe and passes the response DLP).
+/// The `error` object of a failed response (the upstream code and message
+/// only when they are safe and pass the response DLP).
 pub(crate) fn error_object(state: &AppState, ctx: &InspectCtx, t: &Terminal) -> Value {
     match t {
         Terminal::Failed { code, message } => json!({
-            "code": code,
+            // Upstream text too: passed only when the response inspectors
+            // find nothing in it.
+            "code": if passes_response_dlp(state, ctx, code) {
+                code.as_str()
+            } else {
+                "server_error"
+            },
             "message": upstream_message_for_client(state, ctx, message.as_deref())
                 .unwrap_or_else(|| "The model server failed to generate the response.".into()),
         }),
@@ -804,6 +860,8 @@ pub(crate) async fn finish_created(
         record("");
         return Err(malformed());
     }
+    let notice = state.config().messages.response_blocked();
+    view.gate_namespaces(state, ctx, &notice).await;
     view.gate_others(state, ctx).await;
     let shell = Shell {
         id: fwd.shield_id.clone(),
@@ -812,7 +870,7 @@ pub(crate) async fn finish_created(
         echo: fwd.echo.clone(),
     };
     let error = view.error(state, ctx);
-    let out = view.rebuild(&shell, error, &state.config().messages.response_blocked());
+    let out = view.rebuild(&shell, error, &notice);
     record(&output_text(
         out.get("output")
             .and_then(Value::as_array)
@@ -875,13 +933,18 @@ fn retrieval_tools(v: &Value, decoy: Option<&str>) -> Option<Arc<RequestTools>> 
 /// Request fields of a retrieved response: only enum-like and numeric
 /// values of the upstream echo (its free text could reveal a replaced
 /// system prompt, the decoy tool or other tenants' data).
-fn retrieval_echo(v: &Value, b: &Binding) -> Map<String, Value> {
+fn retrieval_echo(
+    state: &AppState,
+    ctx: &InspectCtx,
+    v: &Value,
+    b: &Binding,
+) -> Map<String, Value> {
     let mut e = Map::new();
     e.insert("instructions".into(), Value::Null);
     e.insert("tools".into(), json!([]));
     e.insert(
         "tool_choice".into(),
-        Value::from(token(v.get("tool_choice")).unwrap_or("auto")),
+        Value::from(clean_token(state, ctx, v.get("tool_choice")).unwrap_or("auto")),
     );
     e.insert(
         "parallel_tool_calls".into(),
@@ -893,16 +956,16 @@ fn retrieval_echo(v: &Value, b: &Binding) -> Map<String, Value> {
     );
     e.insert(
         "text".into(),
-        json!({"format": {"type": token(v.pointer("/text/format/type")).unwrap_or("text")}}),
+        json!({"format": {"type": clean_token(state, ctx, v.pointer("/text/format/type")).unwrap_or("text")}}),
     );
     e.insert(
         "reasoning".into(),
-        json!({"effort": token(v.pointer("/reasoning/effort")),
-               "summary": token(v.pointer("/reasoning/summary"))}),
+        json!({"effort": clean_token(state, ctx, v.pointer("/reasoning/effort")),
+               "summary": clean_token(state, ctx, v.pointer("/reasoning/summary"))}),
     );
     e.insert(
         "truncation".into(),
-        Value::from(token(v.get("truncation")).unwrap_or("disabled")),
+        Value::from(clean_token(state, ctx, v.get("truncation")).unwrap_or("disabled")),
     );
     e.insert("metadata".into(), json!({}));
     for k in ["temperature", "top_p"] {
@@ -942,13 +1005,18 @@ pub(crate) async fn finish_retrieved(
     let rcfg = &state.config().inbound.responses_api;
     let mut view = View::of(&v, rcfg).ok_or_else(malformed)?;
     let mut ctx = ctx.clone();
-    ctx.model = b.model.clone().or_else(|| view.model.clone());
+    ctx.model = b
+        .model
+        .clone()
+        .or_else(|| clean(state, &ctx, view.model.as_deref()).map(str::to_string));
     ctx.tools = retrieval_tools(&v, b.decoy.as_deref());
-    let echo = retrieval_echo(&v, b);
+    let echo = retrieval_echo(state, &ctx, &v, b);
     drop(v);
     inspect_json_response(state, Endpoint::ChatCompletions, &ctx, &mut view.chat)
         .await
         .map_err(|_| malformed())?;
+    let notice = state.config().messages.response_blocked();
+    view.gate_namespaces(state, &ctx, &notice).await;
     view.gate_others(state, &ctx).await;
     let shell = Shell {
         id: id.to_string(),
@@ -957,7 +1025,7 @@ pub(crate) async fn finish_retrieved(
         echo,
     };
     let error = view.error(state, &ctx);
-    Ok(view.rebuild(&shell, error, &state.config().messages.response_blocked()))
+    Ok(view.rebuild(&shell, error, &notice))
 }
 
 /// Whole-text response inspection of one field of a listed item.
@@ -1024,12 +1092,22 @@ impl ItemInspector<'_> {
                 }
                 // The client's own media are not echoed back.
                 "input_image" => out.push(json!({"type": "input_image", "image_url": null,
-                    "detail": token(p.get("detail"))})),
+                    "detail": clean(self.state, self.ctx, token(p.get("detail")))})),
                 "input_file" => out.push(json!({"type": "input_file", "filename": null})),
                 _ => {}
             }
         }
         out
+    }
+
+    /// An item left out of the listing (with a finding when the inspectors
+    /// refused part of it).
+    fn withhold(&mut self, inspected: bool) -> Option<Value> {
+        if inspected {
+            self.tracker.findings.push(withheld_finding());
+            self.redacted = true;
+        }
+        None
     }
 
     /// One input item of a listing, rebuilt (or `None`).
@@ -1043,23 +1121,35 @@ impl ItemInspector<'_> {
             } else {
                 ""
             });
+        let (state, ctx) = (self.state, self.ctx);
         let mut out = Map::new();
         out.insert("type".into(), Value::from(ty));
-        if let Some(id) = o.get("id").and_then(Value::as_str).filter(|i| valid_id(i)) {
+        let id = o.get("id").and_then(Value::as_str).filter(|i| valid_id(i));
+        if let Some(id) = clean(state, ctx, id) {
             out.insert("id".into(), Value::from(id));
         }
-        if let Some(s) = token(o.get("status")) {
+        if let Some(s) = clean(state, ctx, token(o.get("status"))) {
             out.insert("status".into(), Value::from(s));
         }
-        let call_id = |out: &mut Map<String, Value>| -> Option<()> {
-            let id = o.get("call_id").and_then(Value::as_str)?;
+        // `Err(true)`: the call id does not pass the inspectors, and the
+        // item is withheld (the id ties a call to its output: it cannot be
+        // left out); `Err(false)`: missing or malformed.
+        let call_id = |out: &mut Map<String, Value>| -> Result<(), bool> {
+            let Some(id) = o.get("call_id").and_then(Value::as_str) else {
+                return Err(false);
+            };
             let ok = (1..=64).contains(&id.len())
                 && id
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'));
-            ok.then(|| {
-                out.insert("call_id".into(), Value::from(id));
-            })
+            if !ok {
+                return Err(false);
+            }
+            if !passes_response_dlp(state, ctx, id) {
+                return Err(true);
+            }
+            out.insert("call_id".into(), Value::from(id));
+            Ok(())
         };
         match ty {
             "message" => {
@@ -1078,7 +1168,9 @@ impl ItemInspector<'_> {
                 out.insert("content".into(), content);
             }
             "function_call" => {
-                call_id(&mut out)?;
+                if let Err(inspected) = call_id(&mut out) {
+                    return self.withhold(inspected);
+                }
                 let name = o.get("name").and_then(Value::as_str)?;
                 if !self.ident(name) {
                     self.tracker.blocked = true;
@@ -1089,7 +1181,9 @@ impl ItemInspector<'_> {
                 out.insert("arguments".into(), Value::from(args));
             }
             "function_call_output" => {
-                call_id(&mut out)?;
+                if let Err(inspected) = call_id(&mut out) {
+                    return self.withhold(inspected);
+                }
                 let output = match o.get("output") {
                     Some(Value::String(s)) => Value::from(self.text(s, false)),
                     Some(parts @ Value::Array(_)) => Value::Array(self.parts_text(parts)),
@@ -1166,10 +1260,8 @@ pub(crate) async fn finish_input_items(
         state.registry().publish(&ev).await;
     }
     let id = |k: &str| {
-        o.get(k)
-            .and_then(Value::as_str)
-            .filter(|i| valid_id(i))
-            .map_or(Value::Null, Value::from)
+        let id = o.get(k).and_then(Value::as_str).filter(|i| valid_id(i));
+        clean(state, ctx, id).map_or(Value::Null, Value::from)
     };
     Ok(json!({
         "object": "list",

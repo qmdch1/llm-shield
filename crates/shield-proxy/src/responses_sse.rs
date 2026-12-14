@@ -50,6 +50,7 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use crate::quota::StreamMeter;
 use crate::request::Endpoint;
+use crate::response::{inspect_identifier, ResponseTracker};
 use crate::responses_api::{builtin_item_allowed, Fwd};
 use crate::responses_out::{
     call_args, call_item, call_namespace, chat_usage, item_passes, message_item, message_texts,
@@ -142,6 +143,13 @@ struct Forward {
     /// Binding recorded once the upstream id is known (stored responses).
     bind: Option<(Store, Fwd)>,
     out: Vec<u8>,
+    /// Bytes of chat chunks written so far: the text this stream keeps
+    /// (here and in [`Back`]) for the items' `done` events and the final
+    /// response object.
+    written: usize,
+    /// Most bytes kept, as for a buffered answer
+    /// (`upstream.max_response_mb`).
+    limit: usize,
 }
 
 impl Stream for Forward {
@@ -159,6 +167,7 @@ impl Stream for Forward {
                         Ok(events) => {
                             for data in events {
                                 this.on_event(&data);
+                                this.check_size();
                             }
                         }
                         Err(_) => this.error_chunk(
@@ -189,9 +198,11 @@ impl Stream for Forward {
 
 impl Forward {
     fn write(&mut self, v: &Value) {
+        let before = self.out.len();
         self.out.extend_from_slice(b"data: ");
         serde_json::to_writer(&mut self.out, v).expect("serializing a JSON value cannot fail");
         self.out.extend_from_slice(b"\n\n");
+        self.written = self.written.saturating_add(self.out.len() - before);
     }
 
     fn chunk(&mut self, index: u64, delta: Value, finish: Option<&str>) {
@@ -200,6 +211,21 @@ impl Forward {
         }
         let v = json!({"choices": [{"index": index, "delta": delta, "finish_reason": finish}]});
         self.write(&v);
+    }
+
+    /// Ends the stream once it keeps more than [`Self::limit`] (the items
+    /// are held until the response ends, unlike a chat stream's text).
+    fn check_size(&mut self) {
+        if self.written > self.limit && !self.ended {
+            tracing::warn!(
+                limit = self.limit,
+                "upstream Responses stream exceeds upstream.max_response_mb"
+            );
+            self.error_chunk(
+                "The model server response is too large; the response is incomplete.",
+                "upstream_response_too_large",
+            );
+        }
     }
 
     fn error_chunk(&mut self, message: &str, code: &str) {
@@ -848,6 +874,9 @@ impl Back {
     }
 
     fn choice(&mut self, c: &Value) {
+        if self.final_sent {
+            return;
+        }
         let idx = c.get("index").and_then(Value::as_u64).unwrap_or(0);
         let empty = Map::new();
         let delta = c.get("delta").and_then(Value::as_object).unwrap_or(&empty);
@@ -1024,6 +1053,9 @@ impl Back {
     }
 
     fn call_delta(&mut self, choice: u64, tc: &Value) {
+        if self.final_sent {
+            return;
+        }
         let k = tc.get("index").and_then(Value::as_u64).unwrap_or(0);
         let name = tc.pointer("/function/name").and_then(Value::as_str);
         let pos = match self.calls.get(&k) {
@@ -1034,6 +1066,13 @@ impl Back {
                 p
             }
             None => {
+                let namespace = lock(&self.shared).call_ns.get(&k).cloned();
+                if namespace
+                    .as_deref()
+                    .is_some_and(|ns| self.blocks_namespace(ns))
+                {
+                    return;
+                }
                 // A new call: the earlier ones are complete.
                 let open: Vec<usize> = self.calls.values().copied().collect();
                 for p in open {
@@ -1047,7 +1086,7 @@ impl Back {
                     .unwrap_or_default()
                     .to_string();
                 item.name = name.unwrap_or_default().to_string();
-                item.namespace = lock(&self.shared).call_ns.get(&k).cloned();
+                item.namespace = namespace;
                 self.items.push(item);
                 self.calls.insert(k, pos);
                 self.added(pos);
@@ -1072,6 +1111,31 @@ impl Back {
             f.insert("delta".into(), Value::from(a));
             self.emit("response.function_call_arguments.delta", f);
         }
+    }
+
+    /// Inspects the namespace of a new function call like a tool name
+    /// ([`inspect_identifier`]: it reaches the client whole, outside the
+    /// chat view). A blocked one ends the response like a block of the
+    /// inspector (`content_filter`) before the call is shown, and nothing
+    /// more is read from the upstream.
+    fn blocks_namespace(&mut self, ns: &str) -> bool {
+        let mut tracker = ResponseTracker::default();
+        let blocked = inspect_identifier(&self.state, &self.ctx, ns, &mut tracker).is_err();
+        if blocked {
+            tracker.blocked = true;
+        }
+        if let Some(ev) = tracker.take_event(&self.ctx, false) {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let state = self.state.clone();
+                handle.spawn(async move { state.registry().publish(&ev).await });
+            }
+        }
+        if blocked {
+            self.filter = true;
+            self.finalize();
+            self.eof = true;
+        }
+        blocked
     }
 
     /// Emits the `done` events of an item.
@@ -1278,6 +1342,10 @@ pub(crate) fn stream_body<H: Send + 'static>(
         rcfg,
         bind,
         out: Vec::new(),
+        written: 0,
+        limit: usize::try_from(state.config().upstream.max_response_mb.max(1))
+            .unwrap_or(usize::MAX)
+            .saturating_mul(1024 * 1024),
     };
     let request_id = ctx.request_id;
     let inspector = StreamInspector::new(

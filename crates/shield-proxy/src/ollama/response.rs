@@ -311,6 +311,10 @@ pub(crate) struct ToNdjson {
     writer: Option<EventWriter>,
     /// Error text of a blocked answer (`messages.response_blocked()`).
     notice: String,
+    /// Bytes of tool calls kept for the final lines, and their bound (as
+    /// for a buffered answer, `upstream.max_response_mb`).
+    kept: usize,
+    limit: usize,
 }
 
 impl ToNdjson {
@@ -320,6 +324,7 @@ impl ToNdjson {
         shared: Arc<Mutex<Shared>>,
         padding: bool,
         notice: String,
+        limit: usize,
     ) -> Self {
         Self {
             generate,
@@ -334,6 +339,8 @@ impl ToNdjson {
             shared,
             writer: padding.then(|| EventWriter::new(true)),
             notice,
+            kept: 0,
+            limit,
         }
     }
 
@@ -414,16 +421,33 @@ impl ToNdjson {
                             .unwrap_or(pos as u64);
                         let call = self.calls.entry(i).or_default();
                         if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                            self.kept = self.kept.saturating_add(id.len());
                             call.id = Some(id.to_string());
                         }
                         if let Some(f) = tc.get("function") {
                             if let Some(n) = f.get("name").and_then(Value::as_str) {
+                                self.kept = self.kept.saturating_add(n.len());
                                 call.name.push_str(n);
                             }
                             if let Some(a) = f.get("arguments").and_then(Value::as_str) {
+                                self.kept = self.kept.saturating_add(a.len());
                                 call.args.push_str(a);
                             }
                         }
+                    }
+                    // Calls are held until the final lines: bounded like
+                    // a buffered answer.
+                    if self.kept > self.limit {
+                        tracing::warn!(
+                            limit = self.limit,
+                            "tool calls of an Ollama stream exceed upstream.max_response_mb"
+                        );
+                        self.calls.clear();
+                        self.error_line(
+                            "The model server response is too large; the response is incomplete.",
+                            out,
+                        );
+                        return;
                     }
                 }
                 if !content.is_empty() || !thinking.is_empty() {
@@ -677,6 +701,9 @@ pub(super) fn stream(
         shared,
         state.config().stream.padding,
         state.config().messages.response_blocked(),
+        usize::try_from(state.config().upstream.max_response_mb.max(1))
+            .unwrap_or(usize::MAX)
+            .saturating_mul(1024 * 1024),
     );
     let body = client_body(
         state,
@@ -1036,7 +1063,14 @@ mod tests {
                 .as_object()
                 .unwrap(),
         );
-        let mut c = ToNdjson::new(false, Some("m".into()), shared, false, BLOCKED.into());
+        let mut c = ToNdjson::new(
+            false,
+            Some("m".into()),
+            shared,
+            false,
+            BLOCKED.into(),
+            usize::MAX,
+        );
         let mut out = Vec::new();
         for e in [
             json!({"choices":[{"index":0,"delta":{"role":"assistant","content":"Hi"}}]}),
@@ -1070,7 +1104,14 @@ mod tests {
             json!({"choices":[{"index":0,"delta":{},"finish_reason":"content_filter"}]}),
             json!({"error":{"message":"upstream failed","type":"server_error"}}),
         ] {
-            let mut c = ToNdjson::new(true, None, Default::default(), true, BLOCKED.into());
+            let mut c = ToNdjson::new(
+                true,
+                None,
+                Default::default(),
+                true,
+                BLOCKED.into(),
+                usize::MAX,
+            );
             let mut ev = Vec::new();
             write_event(&mut ev, &e);
             let l = lines(&c.push(&ev));
@@ -1079,7 +1120,14 @@ mod tests {
             assert!(l[0].get("obfuscation").is_some(), "padded");
         }
         // Ended without [DONE]: incomplete.
-        let mut c = ToNdjson::new(true, None, Default::default(), false, BLOCKED.into());
+        let mut c = ToNdjson::new(
+            true,
+            None,
+            Default::default(),
+            false,
+            BLOCKED.into(),
+            usize::MAX,
+        );
         assert!(lines(&c.finish())[0]["error"].is_string());
     }
 
