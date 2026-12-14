@@ -1650,7 +1650,19 @@ impl Admin {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
             let text = resp.text().await.map_err(|e| self.transport_error(&e))?;
-            let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            let parsed = serde_json::from_str::<Value>(&text);
+            if (200..300).contains(&status) && parsed.is_err() && !text.trim().is_empty() {
+                // Another program on the admin port (a web server, a
+                // proxy): its page must not read as "nothing found".
+                return Err(anyhow!(
+                    "the admin API at {} answered HTTP {status} with something that is not JSON \
+                     (the admin API answers JSON): another program may be listening there. Check \
+                     listen.admin in {} and what listens on that port",
+                    self.base,
+                    self.config_path.display()
+                ));
+            }
+            let v: Value = parsed.unwrap_or(Value::Null);
             if (200..300).contains(&status) || also.contains(&status) {
                 return Ok((status, v));
             }
@@ -2352,6 +2364,65 @@ fn in_container() -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// Another program answering 200 with a page on the admin port is an
+    /// error, not "No active blocks." with exit status 0.
+    #[test]
+    fn a_non_json_answer_is_an_error_not_an_empty_list() {
+        use std::io::{Read as _, Write as _};
+        let dir = tempfile::tempdir().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::fs::create_dir(dir.path().join("secrets")).unwrap();
+        std::fs::write(
+            dir.path().join("secrets/admin-token"),
+            "shield-admin-0123456789abcdef\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("shield.yaml"),
+            format!(
+                "upstream: {{ url: 'http://127.0.0.1:1' }}\nauth: {{ required: false }}\nlisten: {{ admin: '{addr}' }}\n"
+            ),
+        )
+        .unwrap();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = l.accept().unwrap();
+                let mut buf = vec![0u8; 8192];
+                let _ = s.read(&mut buf);
+                let body = "<html>Welcome to nginx</html>";
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        let conn = Conn {
+            config: Some(dir.path().join("shield.yaml")),
+            url: None,
+            client_cert: None,
+            client_key: None,
+            ca: None,
+            insecure: false,
+            timeout: 3,
+            otp: None,
+        };
+        let admin = Admin::connect(&conn, None).unwrap();
+        let err = admin
+            .get(&["admin", "blocks"], &[])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("not JSON") && err.contains("another program"),
+            "{err}"
+        );
+        let code = blocks(BlocksArgs { json: false, conn }, None);
+        assert_eq!(code, 1);
+    }
+
     use super::*;
 
     #[test]
