@@ -1317,11 +1317,30 @@ impl Normalizer for ShieldNormalizer {
             while qi < queue.len() && dropped.get().is_none() {
                 let (path, body, depth) = queue[qi].clone();
                 qi += 1;
-                if depth >= st.max_depth {
-                    continue;
-                }
                 if spent() {
                     break 'variants;
+                }
+                if depth >= st.max_depth {
+                    // Decoded `max_depth` times and still decoding to text
+                    // not seen yet: that text would go unscanned.
+                    if st.max_depth > 0 {
+                        let deeper = decode::decode_all_chunked(
+                            &body,
+                            st.max_decode_input_bytes,
+                            st.max_decode_total_bytes.max(body.len().saturating_mul(2)),
+                        );
+                        if spent() {
+                            break 'variants;
+                        }
+                        let new_text = deeper.iter().any(|(_, d)| {
+                            let t = nfkc_protected(&scan(d).cleaned);
+                            !queue.iter().any(|q| q.1 == t)
+                        });
+                        if new_text {
+                            drop_part("encodings nested deeper than max_depth");
+                        }
+                    }
+                    continue;
                 }
                 // Decoders read all of the text (with chunk overlap).
                 let decoded_all = decode::decode_all_chunked(
