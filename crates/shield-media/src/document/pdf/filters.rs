@@ -264,7 +264,13 @@ fn predict(data: Vec<u8>, p: Option<&Dict>, limit: usize) -> Result<Vec<u8>, Fil
         }
         return Ok(out);
     }
-    // PNG: each row is prefixed by its filter type.
+    // PNG: each row is prefixed by its filter type. The output (every
+    // row, the last one padded) must fit the limit before any row buffer
+    // is allocated: the row size comes from the parameters, not the data.
+    let rows = data.len().div_ceil(row + 1);
+    if row > limit || rows.saturating_mul(row) > limit {
+        return Err(FilterError::TooLarge);
+    }
     let mut out = Vec::with_capacity(data.len());
     let mut prev = vec![0u8; row];
     for chunk in data.chunks(row + 1) {
@@ -336,5 +342,52 @@ mod tests {
             decode(&big, &[(b"FlateDecode".to_vec(), None)], 1000, &mut partial),
             Err(FilterError::TooLarge)
         ));
+    }
+
+    fn parms(predictor: i64, colors: i64, bpc: i64, columns: i64) -> Dict {
+        Dict(vec![
+            (b"Predictor".to_vec(), Obj::Int(predictor)),
+            (b"Colors".to_vec(), Obj::Int(colors)),
+            (b"BitsPerComponent".to_vec(), Obj::Int(bpc)),
+            (b"Columns".to_vec(), Obj::Int(columns)),
+        ])
+    }
+
+    /// Predictor output that cannot fit the stream limit is refused
+    /// before any row buffer is allocated; ordinary predicted data still
+    /// decodes.
+    #[test]
+    fn predictor_rows_are_bounded_by_the_limit() {
+        let z = miniz_oxide::deflate::compress_to_vec_zlib(&[2, 1, 2, 3], 6);
+        let limit = 64 * 1024 * 1024;
+        let t = std::time::Instant::now();
+        for (colors, bpc, columns) in [(32, 16, 4 << 20), (32, 16, 1 << 24), (5, 8, 1 << 24)] {
+            let f = [(
+                b"FlateDecode".to_vec(),
+                Some(parms(12, colors, bpc, columns)),
+            )];
+            let mut partial = false;
+            assert!(
+                matches!(
+                    decode(&z, &f, limit, &mut partial),
+                    Err(FilterError::TooLarge)
+                ),
+                "{colors} {bpc} {columns}"
+            );
+        }
+        assert!(
+            t.elapsed() < std::time::Duration::from_millis(100),
+            "{:?}",
+            t.elapsed()
+        );
+        // Ordinary predicted data still decodes (two rows of 3 bytes).
+        let rows = [1u8, 10, 1, 1, 2, 1, 1, 1];
+        let z = miniz_oxide::deflate::compress_to_vec_zlib(&rows, 6);
+        let f = [(b"FlateDecode".to_vec(), Some(parms(12, 1, 8, 3)))];
+        let mut partial = false;
+        match decode(&z, &f, limit, &mut partial).unwrap() {
+            Decoded::Data(d) => assert_eq!(d, [10, 11, 12, 11, 12, 13]),
+            Decoded::Image { .. } => panic!(),
+        }
     }
 }

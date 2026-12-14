@@ -2,9 +2,9 @@
 //! (fake OCR: "OCR TEXT FROM IMAGE" for every accepted image).
 
 #[path = "../../../tests/build/msg.rs"]
-mod msg;
+pub(in crate::document) mod msg;
 #[path = "../../../tests/build/ole.rs"]
-mod ole;
+pub(in crate::document) mod ole;
 
 use msg::{Att, Msg};
 

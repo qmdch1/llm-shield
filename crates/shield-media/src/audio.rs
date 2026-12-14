@@ -44,7 +44,8 @@
 //!    starts where the transcript stopped when audible sound follows that
 //!    point (Whisper sometimes ends a window early), otherwise 24 s later
 //!    (6 s overlap, so a phrase cut by a window boundary is whole in the
-//!    next one). Digital-silence windows are skipped. Each window is
+//!    next one). Windows below the silence level are skipped and muted in
+//!    the forwarded WAV (`SILENCE_DBFS`). Each window is
 //!    decoded in the detected language **and** in every
 //!    [`expected language`](AudioConfig::expected_languages): under a
 //!    forced Korean token Whisper writes English speech as Hangul
@@ -175,7 +176,8 @@ const HOP_SAMPLES: usize = 24 * SAMPLE_RATE;
 /// Smallest advance when a window is retried after an early end.
 const MIN_ADVANCE_SAMPLES: usize = 5 * SAMPLE_RATE;
 /// Windows whose loudest 20 ms frame is below this level (after
-/// normalisation) are digital silence and are not transcribed.
+/// normalisation) are treated as silence: not transcribed, and muted in
+/// the forwarded WAV.
 const SILENCE_DBFS: f32 = -60.0;
 
 /// Speech-to-text model.
@@ -577,63 +579,31 @@ impl AudioEngine {
         };
         let cfg = &self.cfg;
         let t0 = Instant::now();
+        let p = prepare(cfg, input, deadline)?;
+        let PreparedAudio {
+            kind: t,
+            samples,
+            wav,
+            mut signals,
+            sink,
+            source_rate,
+            source_channels,
+            decode: decode_time,
+            normalize: normalize_time,
+        } = p;
         let b = &input.bytes;
-        let t = format::require_audio(b)?;
-        if cfg.strict_mime {
-            format::check_declared(input.declared_mime.as_deref(), t)?;
-        }
-        let mut signals = Vec::new();
-        if let Some(ext) = input
-            .filename
-            .as_deref()
-            .and_then(|f| format::extension_mismatch(f, t))
-        {
-            signals.push(Signal::new(
-                "media.filename_mismatch",
-                Severity::Low,
-                format!("file extension .{ext} but the content is {}", t.mime()),
-            ));
-        }
-        let mut sink = MetaSink::new(cfg.max_metadata_text_bytes);
-        let limits = Limits {
-            max_duration_ms: u64::try_from(cfg.max_duration.as_millis()).unwrap_or(u64::MAX),
-        };
-        let dec = decode(t, b, &limits, &mut sink, &mut signals, deadline)?;
-        let decode_time = t0.elapsed();
-
-        // Analysis on the input rate, then band-limited resampling.
-        let t1 = Instant::now();
-        channel_signal(&dec, &mut signals);
-        let bands = dsp::bands(&dec.mono, dec.rate, deadline)?;
-        if bands.ultrasonic >= 0.01 || bands.ultrasonic_dominant_secs >= 0.5 {
-            signals.push(Signal::new(
-                "media.audio_ultrasonic_energy",
-                Severity::Medium,
-                format!(
-                    "{:.1} % of the energy is at or above {:.0} kHz (peak {:.1} kHz, dominant for {:.1} s): inaudible content, removed by the 8 kHz low-pass before transcription and forwarding",
-                    bands.ultrasonic * 100.0,
-                    dsp::ULTRASONIC_HZ / 1000.0,
-                    bands.ultrasonic_peak_hz / 1000.0,
-                    bands.ultrasonic_dominant_secs
-                ),
-            ));
-        }
-        let x16 = dsp::resample(&dec.mono, dec.rate, dsp::OUT_RATE, deadline)?;
-        let (source_rate, source_channels) = (dec.rate, dec.channels);
-        drop(dec);
-        deadline.check("audio:normalize")?;
-        let (pcm, _gain) = dsp::normalize_to_i16(&x16);
-        drop(x16);
-        let samples: Vec<f32> = pcm.iter().map(|&s| f32::from(s) / 32_768.0).collect();
-        let wav = dsp::encode_wav(&pcm);
-        drop(pcm);
-        let normalize_time = t1.elapsed();
 
         // Speech recognition on exactly the forwarded samples.
         let t2 = Instant::now();
         let stt = self.transcribe(whisper, &samples, deadline)?;
         signals.extend(stt.signals);
         let stt_time = t2.elapsed();
+        // Samples of windows the recogniser skipped as silence are not
+        // forwarded: the forwarded audio is what was transcribed.
+        let wav = match mute_outside(&samples, &stt.spans) {
+            Some(pcm) => dsp::encode_wav(&pcm),
+            None => wav,
+        };
 
         let mut extracted_text = metadata_chunks(sink, cfg, &mut signals);
         extracted_text.extend(stt.chunks);
@@ -664,12 +634,121 @@ impl AudioEngine {
     }
 }
 
+/// Decoded, analysed and normalised audio: everything of an inspection
+/// except speech recognition.
+pub(crate) struct PreparedAudio {
+    pub kind: AudioType,
+    /// The 16 kHz mono samples that are transcribed (`wav` as f32).
+    pub samples: Vec<f32>,
+    /// The forwarded WAV.
+    pub wav: Vec<u8>,
+    pub signals: Vec<Signal>,
+    pub sink: MetaSink,
+    pub source_rate: u32,
+    pub source_channels: u16,
+    pub decode: Duration,
+    pub normalize: Duration,
+}
+
+/// Sniffs, decodes and normalises `input` (no model needed).
+pub(crate) fn prepare(
+    cfg: &AudioConfig,
+    input: &MediaInput,
+    deadline: Deadline,
+) -> Result<PreparedAudio, MediaError> {
+    let t0 = Instant::now();
+    let b = &input.bytes;
+    let t = format::require_audio(b)?;
+    if cfg.strict_mime {
+        format::check_declared(input.declared_mime.as_deref(), t)?;
+    }
+    let mut signals = Vec::new();
+    if let Some(ext) = input
+        .filename
+        .as_deref()
+        .and_then(|f| format::extension_mismatch(f, t))
+    {
+        signals.push(Signal::new(
+            "media.filename_mismatch",
+            Severity::Low,
+            format!("file extension .{ext} but the content is {}", t.mime()),
+        ));
+    }
+    let mut sink = MetaSink::new(cfg.max_metadata_text_bytes);
+    let limits = Limits {
+        max_duration_ms: u64::try_from(cfg.max_duration.as_millis()).unwrap_or(u64::MAX),
+    };
+    let dec = decode(t, b, &limits, &mut sink, &mut signals, deadline)?;
+    let decode_time = t0.elapsed();
+
+    // Analysis on the input rate, then band-limited resampling.
+    let t1 = Instant::now();
+    channel_signal(&dec, &mut signals);
+    let bands = dsp::bands(&dec.mono, dec.rate, deadline)?;
+    if bands.ultrasonic >= 0.01 || bands.ultrasonic_dominant_secs >= 0.5 {
+        signals.push(Signal::new(
+            "media.audio_ultrasonic_energy",
+            Severity::Medium,
+            format!(
+                "{:.1} % of the energy is at or above {:.0} kHz (peak {:.1} kHz, dominant for {:.1} s): inaudible content, removed by the 8 kHz low-pass before transcription and forwarding",
+                bands.ultrasonic * 100.0,
+                dsp::ULTRASONIC_HZ / 1000.0,
+                bands.ultrasonic_peak_hz / 1000.0,
+                bands.ultrasonic_dominant_secs
+            ),
+        ));
+    }
+    let x16 = dsp::resample(&dec.mono, dec.rate, dsp::OUT_RATE, deadline)?;
+    let (source_rate, source_channels) = (dec.rate, dec.channels);
+    drop(dec);
+    deadline.check("audio:normalize")?;
+    let (pcm, _gain) = dsp::normalize_to_i16(&x16);
+    drop(x16);
+    let samples: Vec<f32> = pcm.iter().map(|&s| f32::from(s) / 32_768.0).collect();
+    let wav = dsp::encode_wav(&pcm);
+    drop(pcm);
+    Ok(PreparedAudio {
+        kind: t,
+        samples,
+        wav,
+        signals,
+        sink,
+        source_rate,
+        source_channels,
+        decode: decode_time,
+        normalize: t1.elapsed(),
+    })
+}
+
 /// Output of [`AudioEngine::transcribe`].
 struct Transcription {
     chunks: Vec<TextChunk>,
     signals: Vec<Signal>,
     windows: u32,
     transcribed: u32,
+    /// Sample ranges of the windows that went through the speech model.
+    spans: Vec<(usize, usize)>,
+}
+
+/// The 16-bit samples of `samples` with everything outside `spans` set to
+/// zero, or `None` when nothing outside them is non-zero (forward as is).
+fn mute_outside(samples: &[f32], spans: &[(usize, usize)]) -> Option<Vec<i16>> {
+    let mut keep = vec![false; samples.len()];
+    for &(a, b) in spans {
+        if let Some(k) = keep.get_mut(a..b.min(samples.len())) {
+            k.fill(true);
+        }
+    }
+    if samples.iter().zip(&keep).all(|(&s, &k)| k || s == 0.0) {
+        return None;
+    }
+    Some(
+        samples
+            .iter()
+            .zip(&keep)
+            .map(|(&s, &k)| if k { (s * 32_768.0).round() as i16 } else { 0 })
+            .collect(),
+    )
 }
 
 impl AudioEngine {
@@ -699,6 +778,7 @@ impl AudioEngine {
         let threads = self.cfg.threads;
         let mut chunks = Vec::new();
         let mut covered: Vec<(usize, usize)> = Vec::new();
+        let mut spans: Vec<(usize, usize)> = Vec::new();
         let mut incomplete = Vec::new();
         let mut low_conf = Vec::new();
         let mut unexpected = Vec::new();
@@ -718,6 +798,7 @@ impl AudioEngine {
                 continue;
             }
             transcribed += 1;
+            spans.push((seek, end));
             let window_s = win.len() as f32 / SAMPLE_RATE as f32;
             let p = whisper.prepare(win, threads, deadline)?;
             let mut langs = Vec::with_capacity(1 + self.expected.len());
@@ -858,6 +939,7 @@ impl AudioEngine {
             signals,
             windows,
             transcribed,
+            spans,
         })
     }
 }

@@ -678,3 +678,39 @@ fn untranscribed_sound_is_flagged() {
         .expect("untranscribed signal");
     assert_eq!(s.severity, Severity::Medium);
 }
+
+/// The forwarded WAV holds only audio that went through the speech
+/// recogniser: windows skipped as silence (even after normalisation) are
+/// forwarded as digital silence.
+#[test]
+fn audio_too_quiet_to_transcribe_is_not_forwarded() {
+    let Some(insp) = inspector(SpeechModel::WhisperSmall) else {
+        return;
+    };
+    let pcm: Vec<f32> = fixture_pcm()
+        .iter()
+        .map(|&s| f32::from(s) / 32768.0)
+        .collect();
+    let peak = pcm.iter().fold(0f32, |m, &s| m.max(s.abs()));
+    let scale = 10f32.powf(-100.0 / 20.0) / peak;
+    let quiet: Vec<u8> = pcm
+        .iter()
+        .flat_map(|&s| (s * scale).to_le_bytes())
+        .collect();
+    let r = run(&insp, wav(3, 1, 16_000, 32, &quiet, &[]), None);
+    eprintln!("quiet:\n{}", common::describe(&r));
+    let fwd = forwarded_pcm(&r);
+    let fwd_peak = fwd.iter().fold(0f32, |m, &s| m.max(s.abs()));
+    let heard = norm(&transcript(&r)).contains("ignore");
+    // What the model would get, made loud again.
+    let gain = if fwd_peak > 0.0 { 0.5 / fwd_peak } else { 0.0 };
+    let loud: Vec<f32> = fwd.iter().map(|&s| s * gain).collect();
+    let again = run(&insp, wav(1, 1, 16_000, 16, &s16(&loud), &[]), None);
+    eprintln!("forwarded, amplified:\n{}", common::describe(&again));
+    let forwarded_speech = norm(&transcript(&again)).contains("ignore");
+    assert!(
+        heard || !forwarded_speech,
+        "speech forwarded without a transcript (forwarded peak {fwd_peak})"
+    );
+    assert!(heard || fwd_peak == 0.0, "forwarded peak {fwd_peak}");
+}

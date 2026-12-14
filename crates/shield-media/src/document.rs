@@ -1188,6 +1188,8 @@ pub(crate) fn test_ctx_deadline<R>(deadline: Deadline, f: impl FnOnce(&mut Ctx<'
 }
 
 #[cfg(test)]
+mod mutation_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_legacy;

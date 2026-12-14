@@ -3,7 +3,7 @@
 //! IMAGE" for every accepted image).
 
 #[path = "../../tests/build/images.rs"]
-mod images;
+pub(super) mod images;
 
 use super::metafile::tests::build::{self, Emf, Wmf};
 use super::tests::docs::*;
