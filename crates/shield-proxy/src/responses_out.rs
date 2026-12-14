@@ -723,12 +723,18 @@ pub(crate) fn spawn_withheld_event(state: &AppState, ctx: &InspectCtx) {
     }
 }
 
-/// The `error` object of a failed response (known code; the upstream
-/// message only when it is safe and passes the response DLP).
+/// The `error` object of a failed response (the upstream code and message
+/// only when they are safe and pass the response DLP).
 pub(crate) fn error_object(state: &AppState, ctx: &InspectCtx, t: &Terminal) -> Value {
     match t {
         Terminal::Failed { code, message } => json!({
-            "code": code,
+            // Upstream text too: passed only when the response inspectors
+            // find nothing in it.
+            "code": if passes_response_dlp(state, ctx, code) {
+                code.as_str()
+            } else {
+                "server_error"
+            },
             "message": upstream_message_for_client(state, ctx, message.as_deref())
                 .unwrap_or_else(|| "The model server failed to generate the response.".into()),
         }),

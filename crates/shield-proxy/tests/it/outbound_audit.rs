@@ -94,6 +94,47 @@ async fn responses_clean_call_namespace_passes() {
     assert_eq!(done[0]["item"]["namespace"], "agents", "{raw}");
 }
 
+// ---------------------------------------------------------------- error codes
+
+/// Stores a failed upstream response with `code` under the binding of a
+/// fresh response and retrieves it.
+async fn retrieve_failed(h: &responses_common::H, code: &str) -> Value {
+    let (status, v) = h.create(json!({"model":"m","input":"hi"})).await;
+    assert_eq!(status, 200, "{v}");
+    let id = v["id"].as_str().unwrap().to_string();
+    let up = format!("resp_up{}", h.up.counter.load(Ordering::SeqCst) - 1);
+    {
+        let mut st = h.up.stored.lock().unwrap();
+        let r = st.get_mut(&up).unwrap();
+        r["status"] = json!("failed");
+        r["error"] = json!({"code": code, "message": "failed"});
+    }
+    let (status, v) = h
+        .call(
+            CLIENT_KEY,
+            reqwest::Method::GET,
+            &format!("/v1/responses/{id}"),
+        )
+        .await;
+    assert_eq!(status, 200, "{v}");
+    v
+}
+
+/// The `error.code` of a failed response is upstream text: it passes only
+/// when the response inspectors find nothing in it.
+#[tokio::test]
+async fn responses_error_code_is_inspected() {
+    let h = start("", |y| y, needle("canary_7f3a9")).await;
+    let v = retrieve_failed(&h, "canary_7f3a9").await;
+    assert!(!v.to_string().contains("canary_7f3a9"), "{v}");
+    assert_eq!(v["status"], "failed", "{v}");
+    assert_eq!(v["error"]["code"], "server_error", "{v}");
+
+    // A plain code is passed on.
+    let v = retrieve_failed(&h, "rate_limit_exceeded").await;
+    assert_eq!(v["error"]["code"], "rate_limit_exceeded", "{v}");
+}
+
 // ---------------------------------------------------------------- bindings
 
 fn answer(text: &str) -> Value {
