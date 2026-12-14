@@ -277,6 +277,8 @@ const NEW_FINDINGS: &[&str] = &[
     "max_headers is 0",
     "http2_max_concurrent_streams is 0",
     "jwt_org_rpm is 0",
+    "same address and port",
+    "is reserved",
 ];
 
 fn example_env(k: &str) -> Option<String> {
@@ -395,4 +397,62 @@ fn zero_values_that_break_the_service_warn() {
     for n in NEW_FINDINGS {
         assert!(!warned(&c, n), "{n}: {:?}", c.warnings());
     }
+}
+
+fn disabled(c: &Config, component: &str) -> Option<String> {
+    c.disabled_components()
+        .into_iter()
+        .find(|(name, _)| *name == component)
+        .map(|(_, why)| why)
+}
+
+/// Listeners that cannot both bind (the same port on the same address, or
+/// on an address and the wildcard), and admin token ids the admin API
+/// refuses at start: `shield --check` reports the component that will
+/// not start instead of passing.
+#[test]
+fn listener_clashes_and_reserved_admin_ids_are_reported() {
+    for yaml in [
+        "listen: { api: '127.0.0.1:8443', admin: '127.0.0.1:8443' }\n",
+        "listen: { api: '0.0.0.0:8443', admin: '127.0.0.1:8443' }\n",
+        "listen: { api: '[::]:8443', admin: '127.0.0.1:8443' }\n",
+    ] {
+        let c = load(yaml).unwrap();
+        let why = disabled(&c, "admin").unwrap_or_else(|| panic!("{yaml}"));
+        assert!(why.contains("same address and port"), "{why}");
+    }
+    for id in ["env", "sso:kim"] {
+        let c = load(&format!(
+            "listen: {{ admin: '127.0.0.1:9000' }}\nadmin: {{ tokens: [ {{ id: '{id}', sha256: '{}' }} ] }}\n",
+            sha256_hex("admin-token-0123456789")
+        ))
+        .unwrap();
+        let why = disabled(&c, "admin").unwrap_or_else(|| panic!("{id}"));
+        assert!(
+            why.contains("is reserved") && why.contains("NOT started"),
+            "{why}"
+        );
+    }
+    let c = load(
+        "listen: { api: '127.0.0.1:8443', admin: '127.0.0.1:9000' }\ncluster: { listen: '127.0.0.1:9000', \
+         secret_file: /etc/shield/cluster.key, peers: [ { name: b, url: 'https://10.0.0.2:9443' } ] }\n",
+    )
+    .unwrap();
+    let why = disabled(&c, "cluster").expect("cluster");
+    assert!(why.contains("same address and port"), "{why}");
+    let c = load("listen: { api: '0.0.0.0:8443', egress: '10.0.0.5:8443' }\n").unwrap();
+    assert!(warned(&c, "same address and port"), "{:?}", c.warnings());
+
+    // Different ports, or different addresses of one family, are fine.
+    for yaml in [
+        "listen: { api: '0.0.0.0:8443', admin: '127.0.0.1:9000', egress: '10.0.0.5:3128' }\n",
+        "listen: { api: '10.0.0.5:8443', admin: '127.0.0.1:8443' }\n",
+        "listen: { api: '0.0.0.0:8443', admin: '[::1]:8443' }\n",
+    ] {
+        let c = load(yaml).unwrap();
+        assert!(disabled(&c, "admin").is_none(), "{yaml}");
+        assert!(!warned(&c, "same address and port"), "{yaml}");
+    }
+    // Without listen.admin the token ids are not looked at here.
+    load("admin: { tokens: [ { id: env, sha256: '0000000000000000000000000000000000000000000000000000000000000001' } ] }\n").unwrap();
 }

@@ -528,6 +528,59 @@ pub(crate) fn disabled_components(cfg: &Config) -> Vec<(&'static str, String)> {
             ));
         }
     }
+    if let Some(admin) = cfg.listen.admin {
+        if same_listener(admin, cfg.listen.api) {
+            d.push((
+                "admin",
+                format!(
+                    "listen.admin {admin} and listen.api {} use the same address and port, so \
+                     both cannot listen: the admin API is NOT started (the proxy runs normally); \
+                     give listen.admin its own port",
+                    cfg.listen.api
+                ),
+            ));
+        }
+        // shield-admin refuses these ids when it starts (the admin API is
+        // then not started); say it here too, so `--check` reports it.
+        for t in &cfg.admin.tokens {
+            let reserved = if t.id == "env" {
+                Some("for the SHIELD_ADMIN_TOKEN environment variable")
+            } else if t.id.starts_with("sso:") {
+                Some("for single sign-on administrators (ids starting with \"sso:\")")
+            } else {
+                None
+            };
+            if let Some(what) = reserved {
+                d.push((
+                    "admin",
+                    format!(
+                        "admin token id {:?} is reserved {what}: the admin API is NOT started \
+                         (the proxy runs normally); give the token another id",
+                        t.id
+                    ),
+                ));
+            }
+        }
+    }
+    if let Some(peer) = cfg.cluster.listen.filter(|_| cfg.cluster.enabled()) {
+        let taken = [
+            Some(("listen.api", cfg.listen.api)),
+            cfg.listen.admin.map(|a| ("listen.admin", a)),
+            cfg.listen.egress.map(|a| ("listen.egress", a)),
+        ];
+        for (name, addr) in taken.into_iter().flatten() {
+            if same_listener(peer, addr) {
+                d.push((
+                    "cluster",
+                    format!(
+                        "cluster.listen {peer} and {name} {addr} use the same address and port, \
+                         so both cannot listen: block-state replication is NOT started (the \
+                         proxy runs normally); give cluster.listen its own port"
+                    ),
+                ));
+            }
+        }
+    }
     // auto_block.kernel_drop.ipset reaches the nft command line: same rule
     // as shield-block's parser (which cannot be called from here). 0.1.0
     // accepted any value (kernel_drop was a no-op there).
@@ -543,6 +596,17 @@ pub(crate) fn disabled_components(cfg: &Config) -> Vec<(&'static str, String)> {
         }
     }
     d
+}
+
+/// Two listeners that cannot both bind: the same port on the same address,
+/// or on an address and the wildcard of its family (`[::]` also covers
+/// IPv4: dual-stack).
+fn same_listener(a: std::net::SocketAddr, b: std::net::SocketAddr) -> bool {
+    let covers = |wild: std::net::IpAddr, other: std::net::IpAddr| {
+        wild.is_unspecified() && (wild.is_ipv6() || other.is_ipv4())
+    };
+    let (ia, ib) = (a.ip().to_canonical(), b.ip().to_canonical());
+    a.port() == b.port() && (ia == ib || covers(a.ip(), ib) || covers(b.ip(), ia))
 }
 
 /// Non-fatal findings: insecure-but-legal settings and configured keys
@@ -653,6 +717,23 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
                 "upstream.url host {host:?} is not loopback; make sure the model server is \
                  reachable only through Shield (D11)"
             ));
+        }
+    }
+    if let Some(egress) = cfg.listen.egress {
+        for (name, addr) in [
+            Some(("listen.api", cfg.listen.api)),
+            cfg.listen.admin.map(|a| ("listen.admin", a)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if same_listener(egress, addr) {
+                w.push(format!(
+                    "listen.egress {egress} and {name} {addr} use the same address and port, so \
+                     both cannot listen: the egress guard will not start; give listen.egress its \
+                     own port"
+                ));
+            }
         }
     }
     // Zero values that do not mean "off" for these keys and make the
