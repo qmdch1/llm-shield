@@ -174,16 +174,27 @@ impl Formatter {
     fn message(&self, severity: Severity, ts: UtcDateTime, kind: &str, body: Body<'_>) -> String {
         let mut head = self.head(&self.hostname, severity, ts, kind);
         let budget = self.max_len.saturating_sub(head.len());
+        // Without the HOSTNAME (NILVALUE `-`): the room a very long name
+        // leaves can be too small for even the shortest payload.
+        let mut nameless = || {
+            head = self.head("-", severity, ts, kind);
+            self.max_len.saturating_sub(head.len())
+        };
         let body = match self.format {
-            SiemFormat::Cef => cef::body(self, &body, budget),
+            SiemFormat::Cef => match cef::body(self, &body, budget) {
+                Some(line) => line,
+                None => cef::body(self, &body, nameless()).unwrap_or_default(),
+            },
             SiemFormat::Json => {
-                let body = json::body(self, &body, budget);
+                let line = json::body(self, &body, budget);
                 // Even the smallest object does not fit behind a very long
-                // HOSTNAME: give up the name, not the JSON.
-                if body.len() > budget {
-                    head = self.head("-", severity, ts, kind);
+                // HOSTNAME: give up the name, not the JSON, and use the
+                // room it leaves.
+                if line.len() > budget {
+                    json::body(self, &body, nameless())
+                } else {
+                    line
                 }
-                body
             }
         };
         head.push_str(&body);
@@ -422,6 +433,167 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    /// The CEF header of a line: the seven `|`-separated fields before the
+    /// extensions, complete (an unescaped `|` after each).
+    fn cef_header_complete(cef: &str) -> bool {
+        let (mut fields, mut escaped) = (0, false);
+        for c in cef.chars() {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '|' => fields += 1,
+                _ => {}
+            }
+            if fields == 7 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Every CEF extension key.
+    const CEF_KEYS: &[&str] = &[
+        "rt",
+        "externalId",
+        "act",
+        "src",
+        "suser",
+        "dvchost",
+        "outcome",
+        "requestMethod",
+        "request",
+        "msg",
+        "cs1Label",
+        "cs1",
+        "cs2Label",
+        "cs2",
+        "cs3Label",
+        "cs3",
+        "cs4Label",
+        "cs4",
+        "cs5Label",
+        "cs5",
+        "cs6Label",
+        "cs6",
+        "cn1Label",
+        "cn1",
+        "cn2Label",
+        "cn2",
+        "flexString1Label",
+        "flexString1",
+        "flexString2Label",
+        "flexString2",
+    ];
+
+    /// Every message respects `max_message_bytes` (and the UDP cap) in
+    /// every payload format and header, whatever the HOSTNAME, APP-NAME and
+    /// message length, and stays well-formed: a JSON payload parses, a CEF
+    /// payload keeps its complete header and never ends inside a key, and a
+    /// CEF message keeps its HOSTNAME.
+    #[test]
+    fn every_message_respects_the_limit_and_stays_well_formed() {
+        let mut long = event();
+        long.reason_text = Some("사유 ".repeat(5000));
+        long.path = Some(format!("/v1/{}", "가".repeat(4000)));
+        long.model = Some("m".repeat(3000));
+        long.source.user_id = Some("u".repeat(3000));
+        long.findings = (0..50)
+            .map(|i| {
+                let mut f = long.findings[0].clone();
+                f.rule_id = format!("custom.rule.{i:03}.{}", "x".repeat(200));
+                f.evidence = "가\"\\".repeat(100);
+                f
+            })
+            .collect();
+        let mut long_audit = audit();
+        long_audit.endpoint = format!("/admin/{}", "가".repeat(5000));
+        long_audit.query = "q=".repeat(5000);
+        long_audit.admin_id = Some("a".repeat(3000));
+        let mut long_access = access();
+        long_access.path = format!("/v1/{}", "가".repeat(5000));
+        long_access.model = Some("m".repeat(3000));
+        long_access.source.user_id = Some("u".repeat(3000));
+        let mut failures = Vec::new();
+        for format in ["cef", "json"] {
+            for header in ["rfc5424", "rfc3164"] {
+                for transport in ["udp", "tcp"] {
+                    for max in [480usize, 481, 500, 600, 1024, 1400, 8192] {
+                        for host_len in [1usize, 64, 128, 200, 254, 255] {
+                            for app_len in [1usize, 48] {
+                                let mut f = formatter(serde_json::json!({
+                                    "format": format, "header": header,
+                                    "transport": transport, "max_message_bytes": max,
+                                }));
+                                f.hostname = "h".repeat(host_len);
+                                f.app_name = "a".repeat(app_len);
+                                f.pid = u32::MAX;
+                                let limit = if transport == "udp" {
+                                    max.min(SIEM_MAX_UDP_BYTES)
+                                } else {
+                                    max
+                                };
+                                let msgs = [
+                                    ("event", f.event(&event())),
+                                    ("long event", f.event(&long)),
+                                    ("audit", f.audit(&long_audit)),
+                                    ("access", f.access(&long_access)),
+                                ];
+                                for (what, m) in msgs {
+                                    let case = format!(
+                                        "{format} {header} {transport} max {max} host {host_len} \
+                                         app {app_len} {what}"
+                                    );
+                                    if m.len() > limit {
+                                        failures.push(format!("{case}: {} > {limit}", m.len()));
+                                        continue;
+                                    }
+                                    let host_kept = m.contains(&format!(" {} ", f.hostname));
+                                    let ok = match format {
+                                        "json" => m
+                                            .find(" {")
+                                            .and_then(|i| {
+                                                serde_json::from_str::<serde_json::Value>(
+                                                    &m[i + 1..],
+                                                )
+                                                .ok()
+                                            })
+                                            .is_some_and(|v| v["type"].is_string()),
+                                        _ => m
+                                            .find("CEF:0|")
+                                            .is_some_and(|i| cef_header_complete(&m[i..])),
+                                    };
+                                    let last = m.rsplit(' ').next().unwrap_or_default();
+                                    let partial_key = format == "cef"
+                                        && !last.is_empty()
+                                        && !last.contains('=')
+                                        && CEF_KEYS.iter().any(|k| k.starts_with(last));
+                                    if !ok || partial_key {
+                                        failures.push(format!("{case}: malformed: {m}"));
+                                    } else if format == "cef" && !host_kept {
+                                        // JSON gives the name up when even the
+                                        // smallest object does not fit.
+                                        failures.push(format!("{case}: HOSTNAME not kept"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} failures, e.g.:\n{}",
+            failures.len(),
+            failures
+                .iter()
+                .take(12)
+                .map(|f| clip(f, 300))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
     }
 
     /// `cargo test -p shield-siem sample_lines -- --nocapture` prints one

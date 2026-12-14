@@ -37,7 +37,8 @@ const STABLE: Duration = Duration::from_secs(5);
 const SHUTDOWN_RETRY: Duration = Duration::from_millis(100);
 /// How often the address of a udp target is resolved again.
 const UDP_RESOLVE_EVERY: Duration = Duration::from_secs(60);
-/// A datagram that cannot be sent this many times is given up.
+/// A datagram that cannot be sent this many times is given up (counted in
+/// `dropped`).
 const UDP_ATTEMPTS: u32 = 5;
 /// Failure warnings per target.
 const WARN_EVERY: Duration = Duration::from_secs(60);
@@ -72,6 +73,9 @@ pub(crate) struct Target {
     sent: AtomicU64,
     failed: AtomicU64,
     last_error: Mutex<Option<String>>,
+    /// Unit tests only: the next this many udp sends fail.
+    #[cfg(test)]
+    pub(crate) fail_sends: std::sync::atomic::AtomicU32,
 }
 
 impl Target {
@@ -92,6 +96,8 @@ impl Target {
             sent: AtomicU64::new(0),
             failed: AtomicU64::new(0),
             last_error: Mutex::new(None),
+            #[cfg(test)]
+            fail_sends: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -481,7 +487,16 @@ async fn run_udp(target: &Target, host: &str, port: u16, mut stop: Stop) {
             }
             continue;
         };
-        match sender.send(message.as_bytes()).await {
+        #[cfg(test)]
+        let sent = if target.fail_sends.load(Ordering::Relaxed) > 0 {
+            target.fail_sends.fetch_sub(1, Ordering::Relaxed);
+            Err(io::Error::other("send failure injected by a test"))
+        } else {
+            sender.send(message.as_bytes()).await
+        };
+        #[cfg(not(test))]
+        let sent = sender.send(message.as_bytes()).await;
+        match sent {
             Ok(_) => {
                 target.delivered();
                 attempts = 0;
@@ -491,7 +506,8 @@ async fn run_udp(target: &Target, host: &str, port: u16, mut stop: Stop) {
                 failures.record(target, "send", &e.to_string());
                 attempts += 1;
                 if attempts >= UDP_ATTEMPTS {
-                    target.queue.done();
+                    // Lost: counted in `dropped` (docs/ko/siem.md 4.3).
+                    target.queue.give_up();
                     attempts = 0;
                 }
                 choice = choice.wrapping_add(1);
@@ -505,6 +521,58 @@ async fn run_udp(target: &Target, host: &str, port: u16, mut stop: Stop) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn udp_target() -> std::sync::Arc<Target> {
+        let formatter = crate::message::tests::formatter(serde_json::json!({ "transport": "udp" }));
+        std::sync::Arc::new(Target::new(
+            "t".into(),
+            "udp",
+            Filter::new(None, &[]),
+            formatter,
+            16,
+        ))
+    }
+
+    /// docs/ko/siem.md 4.3: `failed` counts send / connect errors and
+    /// `dropped` the messages Shield discarded (non-zero means loss). A udp
+    /// datagram given up after repeated send errors is discarded: it is
+    /// counted in `dropped`, each error in `failed`, and the next message
+    /// is sent.
+    #[tokio::test]
+    async fn a_udp_message_given_up_after_send_errors_is_counted_as_dropped() {
+        let collector = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = collector.local_addr().unwrap().port();
+        let target = udp_target();
+        target.fail_sends.store(UDP_ATTEMPTS, Ordering::Relaxed);
+        target.queue.push("first".into());
+        target.queue.push("second".into());
+        let (stop_tx, stop) = watch::channel(None);
+        // Stopping shortens the pauses between attempts to 100 ms.
+        stop_tx
+            .send(Some(Instant::now() + Duration::from_secs(10)))
+            .unwrap();
+        let run = tokio::spawn({
+            let target = target.clone();
+            async move { run_udp(&target, "127.0.0.1", port, stop).await }
+        });
+        let mut buf = [0u8; 64];
+        let n = timeout(Duration::from_secs(10), collector.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"second");
+        timeout(Duration::from_secs(10), run)
+            .await
+            .unwrap()
+            .unwrap();
+        let s = target.stats();
+        assert_eq!(
+            (s.sent, s.failed, s.dropped, s.queued),
+            (1, u64::from(UDP_ATTEMPTS), 1, 0),
+            "{s:?}"
+        );
+        drop(stop_tx);
+    }
 
     #[test]
     fn backoff_doubles_from_one_second_to_sixty() {

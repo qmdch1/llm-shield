@@ -93,26 +93,71 @@ impl Extensions {
     }
 }
 
-fn prefix(version: &str, signature: &str, name: &str, severity: Severity) -> String {
-    let mut out = String::from("CEF:0|LLM Shield|shield|");
-    header_value(&mut out, version);
-    out.push('|');
-    header_value(&mut out, clip(signature, MAX_ID_CHARS));
-    out.push('|');
-    header_value(&mut out, name);
-    out.push('|');
-    out.push_str(&cef_severity(severity).to_string());
-    out.push('|');
-    out
+/// The header fields of a line that vary.
+struct Header<'a> {
+    signature: &'a str,
+    name: &'a str,
+    severity: Severity,
 }
 
-/// The CEF line, at most `budget` bytes: `msg` is cut first, then the line.
-pub(crate) fn body(f: &Formatter, body: &Body<'_>, budget: usize) -> String {
-    let (mut line, msg) = match body {
+impl Header<'_> {
+    /// `CEF:0|...|severity|` with an already escaped signature.
+    fn render(&self, version: &str, signature: &str) -> String {
+        let mut out = String::from("CEF:0|LLM Shield|shield|");
+        header_value(&mut out, version);
+        out.push('|');
+        out.push_str(signature);
+        out.push('|');
+        header_value(&mut out, self.name);
+        out.push('|');
+        out.push_str(&cef_severity(self.severity).to_string());
+        out.push('|');
+        out
+    }
+
+    /// The seven header fields in at most `budget` bytes: the signature (a
+    /// rule id, the only long field) is shortened when the whole header
+    /// does not fit. `None` when not even an empty signature fits.
+    fn fitting(&self, version: &str, budget: usize) -> Option<String> {
+        let mut signature = String::new();
+        header_value(&mut signature, clip(self.signature, MAX_ID_CHARS));
+        let full = self.render(version, &signature);
+        if full.len() <= budget {
+            return Some(full);
+        }
+        let fixed = full.len() - signature.len();
+        let room = budget.checked_sub(fixed)?;
+        Some(self.render(version, cut(&signature, room)))
+    }
+}
+
+/// True when `s` has a `=` that is not escaped (a `key=`).
+fn has_key(s: &str) -> bool {
+    let mut escaped = false;
+    for c in s.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '=' => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The CEF line, at most `budget` bytes: `msg` is cut first, then the
+/// extensions. The seven header fields are always complete, an extension
+/// is never cut inside its key, and an escape sequence is never split.
+/// `None` when not even the header fits in `budget`.
+pub(crate) fn body(f: &Formatter, body: &Body<'_>, budget: usize) -> Option<String> {
+    let (header, extensions, msg) = match body {
         Body::Event(e) => event(f, e),
-        Body::Audit(r) => (audit(f, r), None),
-        Body::Access(r) => (access(f, r), None),
+        Body::Audit(r) => (audit_header(r), audit(f, r), None),
+        Body::Access(r) => (access_header(r), access(f, r), None),
     };
+    let mut line = header.fitting(&f.version, budget)?;
+    let header_len = line.len();
+    line.push_str(&extensions);
     if let Some(msg) = msg.filter(|m| !m.is_empty()) {
         // No point in escaping more than can ever be sent.
         let msg = extension_value(clip(msg, budget));
@@ -123,13 +168,22 @@ pub(crate) fn body(f: &Formatter, body: &Body<'_>, budget: usize) -> String {
             line.push_str(msg);
         }
     }
-    let end = cut(&line, budget).len();
-    line.truncate(end);
-    line
+    if line.len() > budget {
+        let end = cut(&line, budget).len();
+        line.truncate(end);
+        // Cut inside a key (the last word has no `=`): drop that word, so
+        // no partial key is read as part of the previous value.
+        let extensions = &line[header_len..];
+        let last_word = extensions.rfind(' ').map_or(0, |i| i + 1);
+        if !has_key(&extensions[last_word..]) {
+            line.truncate(header_len + last_word.saturating_sub(1));
+        }
+    }
+    Some(line)
 }
 
-/// Header and extensions without `msg`, and the `msg` value.
-fn event<'a>(f: &Formatter, e: &'a SecurityEvent) -> (String, Option<&'a str>) {
+/// Header, extensions without `msg`, and the `msg` value.
+fn event<'a>(f: &Formatter, e: &'a SecurityEvent) -> (Header<'a>, String, Option<&'a str>) {
     let first = e.findings.first();
     let signature = first
         .map(|x| x.rule_id.as_str())
@@ -190,11 +244,31 @@ fn event<'a>(f: &Formatter, e: &'a SecurityEvent) -> (String, Option<&'a str>) {
         .as_deref()
         .filter(|r| !r.is_empty())
         .or_else(|| first.map(|x| x.evidence.as_str()));
-    let mut line = prefix(&f.version, signature, e.kind.as_str(), e.severity);
-    line.push_str(&x.0);
-    (line, msg)
+    let header = Header {
+        signature,
+        name: e.kind.as_str(),
+        severity: e.severity,
+    };
+    (header, x.0, msg)
 }
 
+fn audit_header(r: &AdminAuditRecord) -> Header<'static> {
+    Header {
+        signature: shield_config::SIEM_ADMIN_AUDIT_TYPE,
+        name: r.outcome.as_str(),
+        severity: audit_severity(r.outcome),
+    }
+}
+
+fn access_header(r: &AccessRecord) -> Header<'static> {
+    Header {
+        signature: shield_config::SIEM_ACCESS_LOG_TYPE,
+        name: r.verdict.as_str(),
+        severity: access_severity(r.verdict),
+    }
+}
+
+/// Extensions of an admin audit record.
 fn audit(f: &Formatter, r: &AdminAuditRecord) -> String {
     let mut x = Extensions::default();
     x.push("rt", &unix_millis(r.ts).to_string());
@@ -214,17 +288,11 @@ fn audit(f: &Formatter, r: &AdminAuditRecord) -> String {
     x.push("request", clip(&r.endpoint, MAX_PATH_CHARS));
     x.labelled("cs2", "query", Some(clip(&r.query, MAX_PATH_CHARS)));
 
-    let mut line = prefix(
-        &f.version,
-        shield_config::SIEM_ADMIN_AUDIT_TYPE,
-        r.outcome.as_str(),
-        audit_severity(r.outcome),
-    );
-    line.push_str(&x.0);
-    line
+    x.0
 }
 
-/// One finished request: signature id `request.log`, name = the verdict.
+/// Extensions of one finished request (signature id `request.log`, name =
+/// the verdict).
 fn access(f: &Formatter, r: &AccessRecord) -> String {
     let id = |s: &Option<String>| s.as_deref().map(|s| clip(s, MAX_ID_CHARS).to_string());
     let number = |n: Option<u64>| n.map(|n| n.to_string());
@@ -257,14 +325,7 @@ fn access(f: &Formatter, r: &AccessRecord) -> String {
     x.labelled("cs6", "model", id(&r.model).as_deref());
     x.push("request", clip(&r.path, MAX_PATH_CHARS));
 
-    let mut line = prefix(
-        &f.version,
-        shield_config::SIEM_ACCESS_LOG_TYPE,
-        r.verdict.as_str(),
-        access_severity(r.verdict),
-    );
-    line.push_str(&x.0);
-    line
+    x.0
 }
 
 #[cfg(test)]

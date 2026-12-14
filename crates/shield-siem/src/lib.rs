@@ -95,9 +95,11 @@ pub struct SiemTargetStats {
     /// Messages waiting to be sent.
     pub queued: usize,
     pub sent: u64,
-    /// Queue overflow.
+    /// Messages discarded without being sent: the oldest message of a full
+    /// queue, or a udp datagram given up after repeated send errors.
+    /// Non-zero means loss.
     pub dropped: u64,
-    /// Send / connect errors.
+    /// Send / connect errors (one per failed attempt, not per message).
     pub failed: u64,
     /// The latest send / connect error (short, no secrets).
     pub last_error: Option<String>,

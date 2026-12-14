@@ -59,9 +59,18 @@ impl Queue {
         state.in_flight.clone()
     }
 
-    /// Forgets the message in flight (written, or given up).
+    /// Forgets the message in flight (written).
     pub(crate) fn done(&self) {
         self.state().in_flight = None;
+    }
+
+    /// Discards the message in flight without writing it (a udp datagram
+    /// that could not be sent): counted in [`Self::dropped`] like an
+    /// overflow, since it is lost the same way.
+    pub(crate) fn give_up(&self) {
+        if self.state().in_flight.take().is_some() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -110,6 +119,20 @@ mod tests {
         assert_eq!(q.take().as_deref(), Some("a"));
         assert_eq!((q.len(), q.dropped()), (3, 1));
         assert_eq!(drain(&q), ["a", "c", "d"]);
+    }
+
+    #[test]
+    fn a_message_given_up_is_dropped() {
+        let q = Queue::new(4);
+        q.push("a".into());
+        q.push("b".into());
+        assert_eq!(q.take().as_deref(), Some("a"));
+        q.give_up();
+        assert_eq!((q.len(), q.dropped()), (1, 1));
+        // Nothing in flight: nothing to count.
+        q.give_up();
+        assert_eq!(q.dropped(), 1);
+        assert_eq!(drain(&q), ["b"]);
     }
 
     #[test]
