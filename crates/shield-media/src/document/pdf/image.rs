@@ -127,10 +127,14 @@ fn rgb_of(space: &Space, v: &[f32]) -> [u8; 3] {
             [to(1.0 - t); 3]
         }
         Space::Indexed { base, palette } => {
+            // The index comes from /Decode, which can hold any number.
             let idx = v[0].max(0.0) as usize;
             let n = base.comps();
             let comps: Vec<f32> = (0..n)
-                .map(|k| f32::from(*palette.get(idx * n + k).unwrap_or(&0)) / 255.0)
+                .map(|k| {
+                    let at = idx.saturating_mul(n).saturating_add(k);
+                    f32::from(*palette.get(at).unwrap_or(&0)) / 255.0
+                })
                 .collect();
             rgb_of(base, &comps)
         }
@@ -255,11 +259,13 @@ pub(crate) fn prepare(
     if w < u64::from(min_side) || h < u64::from(min_side) {
         return Prepared::TooSmall;
     }
+    // Declared sizes are any non-negative i64: multiply only bounded values.
+    let pixels = w.saturating_mul(h);
     if w > u64::from(icfg.limits.max_width)
         || h > u64::from(icfg.limits.max_height)
-        || w * h > icfg.limits.max_pixels
+        || pixels > icfg.limits.max_pixels
     {
-        return Prepared::TooLarge(w * h);
+        return Prepared::TooLarge(pixels);
     }
     let deadline = cx.deadline.instant();
     let parms = filters_used.last().and_then(|(_, p)| p.clone());
@@ -287,7 +293,7 @@ pub(crate) fn prepare(
                         None => Prepared::Unsupported("PNG encoding failed".into()),
                     }
                 }
-                Err(e) if e.contains("over the image limits") => Prepared::TooLarge(w * h),
+                Err(e) if e.contains("over the image limits") => Prepared::TooLarge(pixels),
                 Err(e) => Prepared::Unsupported(e),
             };
         }
