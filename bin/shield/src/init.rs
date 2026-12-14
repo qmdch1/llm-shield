@@ -15,7 +15,7 @@ use shield_config::Config;
 use shield_core::datetime::{self, SignedDuration, UtcDateTime};
 
 const UNIT_TEMPLATE: &str = include_str!("../../../deploy/systemd/shield.service");
-const SYSTEMD_PATH: &str = "/etc/systemd/system/shield.service";
+pub const SYSTEMD_PATH: &str = "/etc/systemd/system/shield.service";
 
 /// Lifetime of the admin tokens of `--profile enterprise`.
 const ADMIN_TOKEN_DAYS: i64 = 365;
@@ -835,7 +835,7 @@ fn check_enterprise_flags(args: &InitArgs) -> anyhow::Result<()> {
 /// Directories the shipped unit hides from the service: `ProtectHome=yes`
 /// (/home, /root, /run/user) and `PrivateTmp=yes` (/tmp, /var/tmp, each
 /// replaced by an empty private directory).
-const UNIT_HIDDEN_DIRS: &[&str] = &["/home", "/root", "/run/user", "/tmp", "/var/tmp"];
+pub const UNIT_HIDDEN_DIRS: &[&str] = &["/home", "/root", "/run/user", "/tmp", "/var/tmp"];
 
 /// The hidden directory `p` is in, if any.
 fn hidden_from_unit(p: &Path) -> Option<&'static str> {
@@ -868,6 +868,26 @@ fn render_unit(exe: &Path, config: &Path, data_dir: &Path) -> anyhow::Result<Str
             exe.display()
         );
     }
+    for (what, p, fix) in [
+        ("config file", config, "--out /etc/shield/shield.yaml"),
+        ("data directory", data_dir, "--data-dir /var/lib/shield"),
+    ] {
+        if let Some(dir) = hidden_from_unit(p) {
+            bail!(
+                "--systemd: the {what} {} is under {dir}, which the unit's ProtectHome=yes / \
+                 PrivateTmp=yes hide from the service; run as root with {fix} (the defaults \
+                 as root)",
+                p.display()
+            );
+        }
+    }
+    unit_text(exe, config, data_dir)
+}
+
+/// The shipped unit with `exe`, `config` and `data_dir` written into
+/// `ExecStart=` and `ReadWritePaths=` (no check of hidden directories:
+/// that is the caller's, see [`render_unit`]).
+pub fn unit_text(exe: &Path, config: &Path, data_dir: &Path) -> anyhow::Result<String> {
     // The paths go into `ExecStart=` and `ReadWritePaths=` verbatim: a
     // newline would add a directive (`ExecStartPre=+...` runs as root),
     // whitespace splits the command line or the path list, and systemd
@@ -886,19 +906,6 @@ fn render_unit(exe: &Path, config: &Path, data_dir: &Path) -> anyhow::Result<Str
                  letters, digits and / . _ - + @ : , = ~ are allowed: whitespace, quotes, %, $, \
                  ; and control characters change the meaning of a unit line); use a plain \
                  absolute path"
-            );
-        }
-    }
-    for (what, p, fix) in [
-        ("config file", config, "--out /etc/shield/shield.yaml"),
-        ("data directory", data_dir, "--data-dir /var/lib/shield"),
-    ] {
-        if let Some(dir) = hidden_from_unit(p) {
-            bail!(
-                "--systemd: the {what} {} is under {dir}, which the unit's ProtectHome=yes / \
-                 PrivateTmp=yes hide from the service; run as root with {fix} (the defaults \
-                 as root)",
-                p.display()
             );
         }
     }

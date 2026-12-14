@@ -204,7 +204,7 @@ pub fn service_account_uid() -> Option<u32> {
 /// The effective `User=` of a unit and its drop-ins, read in order: the
 /// last assignment in a `[Service]` section wins, an empty one resets.
 #[cfg(unix)]
-fn service_user<'a>(texts: impl Iterator<Item = &'a str>) -> Option<String> {
+pub(crate) fn service_user<'a>(texts: impl Iterator<Item = &'a str>) -> Option<String> {
     let mut user = None;
     for text in texts {
         let mut in_service = false;

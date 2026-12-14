@@ -199,7 +199,7 @@ mod imp {
     use std::ffi::OsStr;
     use std::io::Write as _;
     use std::os::fd::{AsFd, OwnedFd};
-    use std::os::unix::ffi::OsStringExt as _;
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 
     use anyhow::{bail, Context as _};
     use rustix::fs::{AtFlags, FileType, Mode, OFlags, CWD};
@@ -746,11 +746,17 @@ mod imp {
     /// An open directory, for walks that must not follow links
     /// (`shield setup`'s ownership step).
     pub struct DirHandle {
-        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
         fd: OwnedFd,
+        path: PathBuf,
     }
 
     impl DirHandle {
+        /// Opens the directory `path`: trusted links on the way are
+        /// followed, a link at `path` itself never is.
+        pub fn open(path: &Path) -> io::Result<Self> {
+            Self::open_with(path, false)
+        }
+
         /// Opens the directory `path`, following trusted links also at
         /// `path` itself (a link another account controls is refused).
         pub fn open_following(path: &Path) -> io::Result<Self> {
@@ -772,15 +778,83 @@ mod imp {
                     }
                 })?
             };
-            Ok(Self { fd })
+            Ok(Self {
+                fd,
+                path: path.to_path_buf(),
+            })
         }
 
-        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+        pub fn path(&self) -> &Path {
+            &self.path
+        }
+
+        pub fn meta(&self) -> io::Result<Meta> {
+            fstat(&self.fd)
+        }
+
+        /// The names in the directory (without `.` and `..`), sorted.
+        pub fn names(&self) -> io::Result<Vec<OsString>> {
+            let mut out = Vec::new();
+            for e in rustix::fs::Dir::read_from(&self.fd)? {
+                let e = e?;
+                let n = e.file_name().to_bytes();
+                if n != b"." && n != b".." {
+                    out.push(OsStr::from_bytes(n).to_os_string());
+                }
+            }
+            out.sort();
+            Ok(out)
+        }
+
+        /// `lstat` of an entry (a link is described, not followed).
+        pub fn lstat(&self, name: &OsStr) -> io::Result<Meta> {
+            lstat_at(&self.fd, name)
+        }
+
+        /// Opens the subdirectory `name` (never through a link).
+        pub fn open_dir(&self, name: &OsStr) -> io::Result<DirHandle> {
+            let fd = rustix::fs::openat(&self.fd, name, dir_flags(), Mode::empty())?;
+            Ok(DirHandle {
+                fd,
+                path: self.path.join(name),
+            })
+        }
+
+        /// Opens the entry `name` for reading its metadata and changing
+        /// its owner and mode (never through a link; a FIFO does not
+        /// block).
+        pub fn open_file(&self, name: &OsStr) -> io::Result<std::fs::File> {
+            let fd = rustix::fs::openat(
+                &self.fd,
+                name,
+                OFlags::RDONLY
+                    | OFlags::NOFOLLOW
+                    | OFlags::NONBLOCK
+                    | OFlags::CLOEXEC
+                    | OFlags::NOCTTY,
+                Mode::empty(),
+            )?;
+            Ok(std::fs::File::from(fd))
+        }
+
         pub fn fd(&self) -> std::os::fd::BorrowedFd<'_> {
             self.fd.as_fd()
         }
     }
+
+    /// Metadata of an open file.
+    pub fn file_meta(f: &std::fs::File) -> io::Result<Meta> {
+        fstat(f)
+    }
+
+    /// Sets the mode of an open file or directory.
+    pub fn fchmod(fd: impl AsFd, mode: u32) -> io::Result<()> {
+        Ok(rustix::fs::fchmod(fd, raw_mode(mode))?)
+    }
 }
+
+#[cfg(unix)]
+pub use imp::{fchmod, file_meta};
 
 #[cfg(not(unix))]
 mod imp {

@@ -17,6 +17,7 @@ mod init;
 mod logging;
 mod models;
 mod preflight;
+mod provision;
 mod reload;
 mod setup;
 mod totp_cmd;
@@ -41,7 +42,7 @@ use crate::preflight::{Preflight, ADMIN, CLUSTER, EGRESS, KERNEL_DROP, SIEM};
     name = "shield",
     version,
     about = "LLM Shield security reverse proxy",
-    after_help = "Quick start:\n  shield start                      (finds the local LLM automatically; LAN clients only)\n  shield set allow 203.0.113.0/24   (allow another client network)\n  shield set alert https://hooks.example.com/shield\n  shield set input block|alert|off\n  shield set output block|mask|mask-full|alert|off\n  shield status\n\nBlocked clients (admin API):\n  shield blocks                     (active blocks)\n  shield why 203.0.113.7            (why: block state and recent events)\n  shield unblock 203.0.113.7 --note \"false positive\"\n  shield events --since 1h\n  shield requests --since 1h        (access records: who, when, from where, result)\n\nConfiguration changes (no restart):\n  shield reload                     (or: systemctl reload shield / kill -HUP <pid>)"
+    after_help = "Quick start:\n  shield setup --upstream URL       (Linux, as root: configure, start and verify the service)\n  shield start                      (finds the local LLM automatically; LAN clients only)\n  shield set allow 203.0.113.0/24   (allow another client network)\n  shield set alert https://hooks.example.com/shield\n  shield set input block|alert|off\n  shield set output block|mask|mask-full|alert|off\n  shield status\n\nBlocked clients (admin API):\n  shield blocks                     (active blocks)\n  shield why 203.0.113.7            (why: block state and recent events)\n  shield unblock 203.0.113.7 --note \"false positive\"\n  shield events --since 1h\n  shield requests --since 1h        (access records: who, when, from where, result)\n\nConfiguration changes (no restart):\n  shield reload                     (or: systemctl reload shield / kill -HUP <pid>)"
 )]
 struct Cli {
     /// Path to the YAML configuration file (default: $SHIELD_CONFIG,
@@ -65,6 +66,13 @@ struct Cli {
 enum Command {
     /// Run Shield; on first run create a config for `--upstream` (or a detected local LLM).
     Start(setup::StartArgs),
+    /// Linux, as root: configure, start and verify the Shield service (systemd).
+    #[command(
+        long_about = provision::LONG_ABOUT,
+        after_help = provision::AFTER_HELP,
+        override_usage = provision::USAGE
+    )]
+    Setup(provision::SetupArgs),
     /// Change a setting: upstream, alert, input, output, mode, allow.
     Set(setup::SetArgs),
     /// Remove a setting: alert <URL>|all, allow <CIDR>|all.
@@ -705,6 +713,7 @@ fn main() -> anyhow::Result<()> {
 
     let config_path = match cli.command {
         Some(Command::Init(args)) => return init::run(args),
+        Some(Command::Setup(args)) => std::process::exit(provision::run(args)),
         Some(Command::Health(args)) => std::process::exit(health::run(args, cli.config.as_deref())),
         Some(Command::Models(args)) => {
             std::process::exit(models::run(args, cli.config.as_deref())?)
