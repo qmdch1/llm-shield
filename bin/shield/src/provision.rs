@@ -53,7 +53,7 @@ const UNIT: &str = "shield";
 /// Health checks after a start (one per second).
 const READY_TRIES: u32 = 60;
 
-pub const USAGE: &str = "shield setup [--profile default|enterprise] (--upstream URL | --detect)\n       \
+pub const USAGE: &str = "shield setup [--profile default|enterprise] [--upstream URL | --detect]\n       \
 [--tls-cert FILE --tls-key FILE] [--listen ADDR] [--admin ADDR] [--models DIR] [--no-start] [--json]";
 
 pub const LONG_ABOUT: &str =
@@ -64,6 +64,9 @@ is kept unchanged), installs the media models from --models DIR, gives the confi
 directories to the service account, checks the configuration as that account (`shield --check`), \
 enables and starts the service, waits for it and runs the self-test (with --profile enterprise \
 also the compliance self-check).\n\n\
+--upstream URL (or --detect) is needed only while there is no configuration: once it exists, \
+`shield setup` alone checks and completes the installation again (the configuration is kept \
+byte for byte).\n\n\
 Each step prints one line on stderr: [ok], [skip] or [FAIL]. A failed step stops with the error \
 and the fix; what was done stays, and running the same command again continues. A running \
 service is not restarted. Secrets are written to 0600 files and never shown.";
@@ -73,7 +76,8 @@ checked), 1 a step failed, 2 usage error or unsupported platform. Not Linux, not
 systemd: run `shield start` in the foreground, or write a configuration with `shield init`.\n\n\
 Examples:\n  shield setup --upstream http://127.0.0.1:11434\n  shield setup --profile enterprise \
 --upstream http://10.0.0.7:8000 --tls-cert /etc/shield/tls/cert.pem --tls-key \
-/etc/shield/tls/key.pem --models /media/usb/models";
+/etc/shield/tls/key.pem --models /media/usb/models\n  shield setup        (again, after a \
+change or an upgrade: checks everything and starts the service if it is not running)";
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct SetupArgs {
@@ -81,8 +85,9 @@ pub struct SetupArgs {
     /// init --help`).
     #[arg(long, value_enum, default_value_t = Profile::Default)]
     pub profile: Profile,
-    /// Upstream LLM server base URL, e.g. http://127.0.0.1:11434.
-    #[arg(long, conflicts_with = "detect", required_unless_present = "detect")]
+    /// Upstream LLM server base URL, e.g. http://127.0.0.1:11434 (needed
+    /// while there is no configuration).
+    #[arg(long, conflicts_with = "detect")]
     pub upstream: Option<String>,
     /// Probe localhost for a known LLM server instead of --upstream.
     #[arg(long)]
@@ -206,6 +211,9 @@ pub struct Report {
     pub next: Vec<String>,
     /// The service runs and passed the checks.
     pub running: bool,
+    /// The exit status of a failed step when it is not 1 (2: a flag is
+    /// missing).
+    pub exit_override: Option<i32>,
 }
 
 impl Report {
@@ -814,7 +822,7 @@ pub fn execute<H: Host>(
     }
     r.report.exit = match r.sequence() {
         Ok(()) => 0,
-        Err(Stop) => 1,
+        Err(Stop) => r.report.exit_override.unwrap_or(1),
     };
     r.report
 }
@@ -1032,6 +1040,19 @@ impl<H: Host> Run<'_, H> {
             );
         }
         let existing = std::fs::symlink_metadata(&config).is_ok();
+        if !existing && self.args.upstream.is_none() && !self.args.detect {
+            self.report.exit_override = Some(2);
+            return self.fail(
+                STEP,
+                format!(
+                    "there is no configuration ({}) yet, so shield setup needs to know the model \
+                     server: add --upstream URL (for example --upstream http://127.0.0.1:11434), or \
+                     --detect to probe this host for a known one",
+                    config.display()
+                ),
+                vec!["nothing was changed".into()],
+            );
+        }
         let addrs: Vec<SocketAddr> = if existing {
             match crate::fsafe::load_config(&config) {
                 Ok(c) => [Some(c.listen.api), c.listen.admin]
@@ -2681,6 +2702,42 @@ mod tests {
         let (r, text) = sys.setup(&mut host, UPSTREAM);
         assert_eq!(r.exit, 0, "{text}");
         assert!(text.contains("held by the running Shield"), "{text}");
+    }
+
+    /// Without a configuration, --upstream or --detect is needed and the
+    /// message names them (exit status 2, nothing changed); with one, a
+    /// rerun needs neither and keeps it byte for byte.
+    #[test]
+    fn a_rerun_needs_no_flags_a_first_run_names_the_missing_one() {
+        let sys = Sys::new();
+        sys.packaged_unit();
+        let mut host = Fake::new(sys.exe.clone()).with_account();
+        let (r, text) = sys.setup(&mut host, &["--no-start"]);
+        assert_eq!(r.exit, 2, "{text}");
+        assert_eq!(names(&r), [("preflight", Status::Fail)], "{text}");
+        assert!(text.contains("add --upstream URL"), "{text}");
+        assert!(text.contains("--detect"), "{text}");
+        assert!(text.contains("nothing was changed"), "{text}");
+        assert!(!sys.root.join("etc/shield").exists());
+        assert!(host.commands.is_empty(), "{:?}", host.commands);
+        assert_eq!(r.to_json()["ok"], false);
+        // The first run with the flag, then the same command without it.
+        let (r, text) = sys.setup(&mut host, UPSTREAM);
+        assert_eq!(r.exit, 0, "{text}");
+        let config = sys.read("etc/shield/shield.yaml");
+        host.commands.clear();
+        let (r, text) = sys.setup(&mut host, &[]);
+        assert_eq!(r.exit, 0, "{text}");
+        assert!(
+            text.contains("[ok] config: kept T/etc/shield/shield.yaml unchanged\n"),
+            "{text}"
+        );
+        assert_eq!(sys.read("etc/shield/shield.yaml"), config);
+        assert!(
+            text.contains("already running, so it was NOT restarted"),
+            "{text}"
+        );
+        assert!(!host.commands.iter().any(|c| c == "systemctl start shield"));
     }
 
     /// A unit in /etc that does not start this binary is refused before
