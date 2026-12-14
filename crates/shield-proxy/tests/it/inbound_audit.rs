@@ -163,3 +163,53 @@ async fn tool_call_index_carries_no_text() {
         assert_eq!(r.status(), 200, "index {ok}");
     }
 }
+
+/// The media verdict cache answers a client only from its own earlier
+/// inspections: a cache hit is much faster than an inspection, so a shared
+/// cache would tell one client that another already sent the same file.
+/// Resending within one identity (the next chat turn) still hits.
+#[tokio::test]
+async fn media_verdict_cache_is_not_shared_between_identities() {
+    // Text documents need no OCR model: an inspector without models works.
+    let dir = std::env::temp_dir().join(format!("shield-inbound-media-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = shield_config::Config::from_yaml_str_with(
+        &common::base_yaml("127.0.0.1:1".parse().unwrap()),
+        |_| None,
+    )
+    .unwrap();
+    let mut ic = shield_proxy::inspect_config(&cfg);
+    ic.models_dir = dir.clone();
+    let insp = Arc::new(shield_media::MediaInspector::new(&ic).unwrap());
+    let s = common::start_with(
+        |y| y,
+        |r| r,
+        |_| {},
+        move |st| st.with_media_inspector(insp),
+    )
+    .await;
+    use base64::Engine as _;
+    let doc = base64::engine::general_purpose::STANDARD.encode("Quarterly notes: revenue grew.\n");
+    let body = json!({"model":"m","messages":[{"role":"user","content":[
+        {"type":"text","text":"Summarize the file."},
+        {"type":"file","file":{"file_data":format!("data:text/plain;base64,{doc}"),
+            "filename":"notes.txt"}}]}]});
+    let send = |key: &'static str| {
+        s.client
+            .post(format!("{}/v1/chat/completions", s.url))
+            .bearer_auth(key)
+            .json(&body)
+            .send()
+    };
+    let r = send(CLIENT_KEY).await.unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    assert_eq!(s.state.media_inspections(), 1);
+    // The same client again: served from the cache.
+    assert_eq!(send(CLIENT_KEY).await.unwrap().status(), 200);
+    assert_eq!(s.state.media_inspections(), 1, "own resend hits");
+    // Another key: inspected again, not served from the first one's entry.
+    let r = send("limited-key-456").await.unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    assert_eq!(s.state.media_inspections(), 2, "no hit across identities");
+    let _ = std::fs::remove_dir_all(dir);
+}

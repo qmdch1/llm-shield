@@ -93,14 +93,15 @@ pub(crate) enum JobKind {
 
 /// Feeds a length-prefixed field into the digest (fields cannot run into
 /// each other).
-fn field(h: &mut Sha256, bytes: &[u8]) {
+pub(crate) fn field(h: &mut Sha256, bytes: &[u8]) {
     h.update((bytes.len() as u64).to_le_bytes());
     h.update(bytes);
 }
 
 /// The client identity of [`Source`] fed into the key (see the module
-/// docs): user (with its key), else key, else client IP.
-fn identity(h: &mut Sha256, source: &Source) {
+/// docs): user (with its key), else key, else client IP. Also keys the
+/// media verdict cache (`crate::media_inspect`).
+pub(crate) fn identity(h: &mut Sha256, source: &Source) {
     match (&source.user_id, &source.key_id) {
         (Some(user), key) => {
             field(h, b"user");

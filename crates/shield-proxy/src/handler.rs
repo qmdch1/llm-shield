@@ -2624,7 +2624,7 @@ async fn inspect_media(
             bytes,
         });
     }
-    let verdicts = match service.inspect_all(inputs).await {
+    let verdicts = match service.inspect_all(inputs, &cx.source).await {
         Ok(v) => v,
         Err((n, failure)) => return Err(media_refused(cx, &items[n], n, &failure).await),
     };
