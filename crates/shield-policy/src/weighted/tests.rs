@@ -219,3 +219,89 @@ fn example_config_loads() {
     assert_eq!(p.thresholds(), c.inbound.thresholds);
     assert_eq!(p.weight_for("classifier"), 0.0); // disabled in the example
 }
+
+#[test]
+fn a_score_that_is_not_a_number_fails_closed() {
+    let p = policy("");
+    let nan = f("ml.classifier", "x", Category::PromptInjection, f32::NAN);
+    let strong = f("rules.injection", "y", Category::Jailbreak, 0.9);
+    // A NaN must not cancel the other findings, and counts as the
+    // strongest signal itself.
+    assert!(p
+        .decide(&ctx(), &[strong.clone(), nan.clone()])
+        .is_blocking());
+    assert!(p.decide(&ctx(), &[nan.clone(), strong]).is_blocking());
+    assert!(p.decide(&ctx(), &[nan]).is_blocking());
+    let a = p.assess(&[f("x", "y", Category::PromptInjection, f32::NAN)]);
+    assert!(a.score.is_finite() && a.score_all.is_finite(), "{a:?}");
+    // An infinite score in a stage weighted 0 (inf * 0 = NaN).
+    let opts = PolicyOptions {
+        stages: HashMap::from([(
+            Stage::ToolResult,
+            StagePolicy {
+                weight: 0.0,
+                ..StagePolicy::default()
+            },
+        )]),
+        ..PolicyOptions::default()
+    };
+    let p = WeightedPolicy::with_options(Thresholds::default(), HashMap::new(), opts);
+    let inf = f("guard", "unsafe", Category::PromptInjection, f32::INFINITY)
+        .with_stage(Stage::ToolResult);
+    assert!(p.assess(&[inf]).score.is_finite());
+}
+
+#[test]
+fn a_secondary_finding_never_lowers_its_category() {
+    let strong = f("rules.injection", "a", Category::PromptInjection, 0.8);
+    let weak = f("rules.injection", "b", Category::PromptInjection, 0.5);
+    for factor in [-10.0, -0.5, f32::NAN, 2.0] {
+        let opts = PolicyOptions {
+            secondary_factor: factor,
+            ..PolicyOptions::default()
+        };
+        let p = WeightedPolicy::with_options(Thresholds::default(), HashMap::new(), opts);
+        let a = p.assess(&[strong.clone(), weak.clone()]);
+        assert!(
+            a.score + 1e-6 >= 0.8 && a.score <= 1.0,
+            "factor {factor}: {a:?}"
+        );
+        assert!(p
+            .decide(&ctx(), &[strong.clone(), weak.clone()])
+            .is_blocking());
+    }
+}
+
+#[test]
+fn invalid_policy_options_are_a_configuration_error() {
+    for bad in [
+        "secondary_factor: -1",
+        "secondary_factor: .nan",
+        "secondary_factor: 1.5",
+        "min_score: -0.1",
+        "min_score: .nan",
+        "stages: { tool_result: { weight: -1 } }",
+        "stages: { rag_context: { weight: .nan } }",
+        "stages: { rag_context: { weight: .inf } }",
+    ] {
+        let c = cfg(&format!(
+            "inbound: {{ detectors: {{ policy: {{ {bad} }} }} }}"
+        ));
+        assert!(
+            matches!(WeightedPolicy::new(&c), Err(PolicyError::Options(_))),
+            "{bad}"
+        );
+    }
+    for good in [
+        "secondary_factor: 0",
+        "secondary_factor: 1",
+        "min_score: 0",
+        "stages: { tool_result: { weight: 0 } }",
+        "stages: { rag_context: { weight: 2.5, max_action: alert } }",
+    ] {
+        let c = cfg(&format!(
+            "inbound: {{ detectors: {{ policy: {{ {good} }} }} }}"
+        ));
+        assert!(WeightedPolicy::new(&c).is_ok(), "{good}");
+    }
+}
