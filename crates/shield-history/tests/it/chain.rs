@@ -663,3 +663,122 @@ async fn existing_db_without_checkpoint_file_adopts_the_stored_checkpoint() {
     assert!(e.checkpoint_path().exists());
     handle.shutdown().await;
 }
+
+/// Rows without chain columns in `block_history` and `admin_access_log`
+/// can only be rows written before the chains existed (schema v1), so
+/// they are older than every chained row. One that is newer than the
+/// oldest chained row, or that is left after retention removed the whole
+/// chain, was inserted outside the chained writer and is reported; rows
+/// that are older than the chain still verify as legacy.
+#[tokio::test]
+async fn unchained_rows_newer_than_the_chain_are_reported() {
+    let e = env();
+    let (sink, handle) = e.start().await;
+    let store = sink.store().clone();
+    e.clock.advance(std::time::Duration::from_secs(3600));
+    sink.record_block(block("key:a", &e.clock)).unwrap();
+    sink.flush().await.unwrap();
+    store
+        .log_admin_access("admin", "/admin/blocks", None, Some(200))
+        .await
+        .unwrap();
+    let now = shield_history::clock::to_ms(e.clock.now());
+    let chain_start = now;
+    let rep = store.verify_chain().await.unwrap();
+    assert!(rep.ok, "{rep:?}");
+
+    let tables = |rep: &shield_history::VerifyReport| -> Vec<(String, bool, i64)> {
+        rep.tables
+            .iter()
+            .map(|t| (t.chain.clone(), t.ok, t.legacy_unchained))
+            .collect()
+    };
+
+    // A forged admin audit row and a forged block history row, dated after
+    // the chains started.
+    for (sql, chain) in [
+        (
+            "INSERT INTO admin_access_log (id, ts, admin_id, endpoint, query, status) \
+             VALUES ('forged-1', $1, 'admin', '/admin/blocks/ip:10.9.9.9/release', NULL, 200)",
+            "admin_access_log",
+        ),
+        (
+            "INSERT INTO block_history (id, target, action, level, actor, ts) \
+             VALUES ('forged-2', 'ip:10.9.9.9', 'released', NULL, 'admin:admin', $1)",
+            "block_history",
+        ),
+    ] {
+        sqlx::query(sql)
+            .bind(now + 1000)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let rep = store.verify_chain().await.unwrap();
+        assert!(!rep.ok, "{chain}: {:?}", tables(&rep));
+        let t = rep.tables.iter().find(|t| t.chain == chain).unwrap();
+        assert!(!t.ok, "{t:?}");
+        assert!(
+            t.reason.as_deref().unwrap_or("").contains("unchained"),
+            "{t:?}"
+        );
+        let rep = sink.verify_incremental().await.unwrap();
+        assert!(!rep.ok, "incremental: {chain}: {:?}", tables(&rep));
+        // Rows from before the chain (an upgraded schema v1 database) are
+        // still accepted.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {chain} SET ts = $1 WHERE seq IS NULL"
+        )))
+        .bind(chain_start - 3_600_000)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let rep = store.verify_chain().await.unwrap();
+        assert!(rep.ok, "{chain}: {rep:?}");
+        let t = rep.tables.iter().find(|t| t.chain == chain).unwrap();
+        assert_eq!(t.legacy_unchained, 1, "{t:?}");
+    }
+    handle.shutdown().await;
+}
+
+/// Once retention removed every chained row of a table (only the signed
+/// anchor is left), an unchained row cannot be a leftover from before the
+/// chain (retention removes both with the same cut): it is reported.
+#[tokio::test]
+async fn unchained_rows_after_a_fully_pruned_chain_are_reported() {
+    let e = env();
+    let (sink, handle) = e.start().await;
+    let store = sink.store().clone();
+    sink.record_block(block("key:a", &e.clock)).unwrap();
+    sink.flush().await.unwrap();
+    store
+        .log_admin_access("admin", "/admin/old", None, Some(200))
+        .await
+        .unwrap();
+    e.clock.advance(std::time::Duration::from_secs(400 * 86400));
+    sink.run_retention().unwrap();
+    sink.flush().await.unwrap();
+    assert_eq!(
+        count(store.pool(), "SELECT COUNT(*) AS n FROM block_history").await,
+        0
+    );
+    let rep = store.verify_chain().await.unwrap();
+    assert!(rep.ok, "{rep:?}");
+    let now = shield_history::clock::to_ms(e.clock.now());
+    sqlx::query(
+        "INSERT INTO block_history (id, target, action, level, actor, ts) \
+         VALUES ('forged', 'ip:10.9.9.9', 'released', NULL, 'admin:admin', $1)",
+    )
+    .bind(now)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let rep = store.verify_chain().await.unwrap();
+    assert!(!rep.ok, "{rep:?}");
+    let t = rep
+        .tables
+        .iter()
+        .find(|t| t.chain == "block_history")
+        .unwrap();
+    assert!(!t.ok && t.legacy_unchained == 1, "{t:?}");
+    handle.shutdown().await;
+}

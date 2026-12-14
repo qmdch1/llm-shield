@@ -1174,7 +1174,7 @@ impl HistoryStore {
             self.request_log_legacy_problem(key, legacy_unchained, legacy_max_ts)
                 .await?
         } else {
-            None
+            self.aux_legacy_problem(chain, legacy_max_ts).await?
         };
         let mut t = TableReport {
             chain: chain.to_string(),
@@ -1348,6 +1348,49 @@ impl HistoryStore {
                 crate::clock::fmt_ms(l.max_ts)
             )),
             Some(_) => None,
+        })
+    }
+
+    /// Unchained `block_history` / `admin_access_log` rows are rows written
+    /// before migration 0002 created the chains, so none of them is newer
+    /// than the oldest chained row still stored; and since retention removes
+    /// both kinds with the same cut, none is left once retention removed
+    /// every chained row (only the anchor remains). An unchained row that
+    /// breaks this was inserted outside the chained writer. Returns the
+    /// problem, if any. `legacy_max_ts` is the newest unchained `ts`.
+    async fn aux_legacy_problem(
+        &self,
+        chain: &str,
+        legacy_max_ts: Option<i64>,
+    ) -> Result<Option<String>, HistoryError> {
+        let Some(newest) = legacy_max_ts else {
+            return Ok(None);
+        };
+        let outside = "inserted outside the chained writer (forged rows, or an older release \
+                       wrote to this database)";
+        let first = sqlx::query(safe_sql!(
+            "SELECT ts FROM {chain} WHERE seq IS NOT NULL ORDER BY seq LIMIT 1"
+        ))
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(match first {
+            Some(r) => {
+                let first_ts: i64 = r.try_get("ts")?;
+                (newest > first_ts).then(|| {
+                    format!(
+                        "an unchained row is newer ({}) than the oldest chained row ({}), but \
+                         unchained rows predate the chain: {outside}",
+                        crate::clock::fmt_ms(newest),
+                        crate::clock::fmt_ms(first_ts)
+                    )
+                })
+            }
+            None => self.meta(&anchor_key(chain)).await?.map(|_| {
+                format!(
+                    "unchained rows remain although retention removed every chained row, and \
+                     unchained rows predate the chain: {outside}"
+                )
+            }),
         })
     }
 
