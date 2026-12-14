@@ -154,8 +154,18 @@ pub fn load_config(path: &Path) -> Result<shield_config::Config, shield_config::
 /// are refused. An existing file keeps its owner when this process may
 /// set it (root editing the service account's file).
 pub fn write_private(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
-    imp::write_private(path, contents, Trust::process())
+    stage_private(path, contents)?.commit()
 }
+
+/// The first half of [`write_private`]: `contents` written and synced
+/// under a temporary name next to `path`. [`Staged::commit`] renames it
+/// into place; dropping it removes the temporary file. Staging every file
+/// of a change before committing any makes the change all or nothing.
+pub fn stage_private(path: &Path, contents: &[u8]) -> anyhow::Result<Staged> {
+    imp::stage_private(path, contents, Trust::process())
+}
+
+pub use imp::Staged;
 
 /// Creates `path` with `contents`, mode 0600, never replacing anything
 /// that exists there: written under a temporary name, synced, then linked
@@ -571,7 +581,42 @@ mod imp {
         }
     }
 
-    pub(super) fn write_private(path: &Path, contents: &[u8], trust: Trust) -> anyhow::Result<()> {
+    /// A file written under a temporary name, waiting to be renamed into
+    /// place (see [`super::stage_private`]).
+    pub struct Staged {
+        dir: OwnedFd,
+        tmp: String,
+        name: OsString,
+        path: PathBuf,
+        committed: bool,
+    }
+
+    impl Staged {
+        /// Renames the file into place (and syncs the directory).
+        pub fn commit(mut self) -> anyhow::Result<()> {
+            rustix::fs::renameat(&self.dir, self.tmp.as_str(), &self.dir, &*self.name)
+                .map_err(io::Error::from)
+                .with_context(|| format!("replacing {}", self.path.display()))?;
+            self.committed = true;
+            // The rename itself survives a crash.
+            let _ = rustix::fs::fsync(&self.dir);
+            Ok(())
+        }
+    }
+
+    impl Drop for Staged {
+        fn drop(&mut self) {
+            if !self.committed {
+                let _ = rustix::fs::unlinkat(&self.dir, self.tmp.as_str(), AtFlags::empty());
+            }
+        }
+    }
+
+    pub(super) fn stage_private(
+        path: &Path,
+        contents: &[u8],
+        trust: Trust,
+    ) -> anyhow::Result<Staged> {
         let r = resolve(path, trust, false, true).with_context(|| {
             format!(
                 "creating {}",
@@ -606,13 +651,16 @@ mod imp {
             );
         }
         drop(f);
-        rustix::fs::renameat(&r.dir, tmp.name.as_str(), &r.dir, &*r.name)
-            .map_err(io::Error::from)
-            .with_context(|| format!("replacing {}", path.display()))?;
+        let name = std::mem::take(&mut tmp.name);
         tmp.armed = false;
-        // The rename itself survives a crash.
-        let _ = rustix::fs::fsync(&r.dir);
-        Ok(())
+        drop(tmp);
+        Ok(Staged {
+            dir: r.dir,
+            tmp: name,
+            name: r.name,
+            path: path.to_path_buf(),
+            committed: false,
+        })
     }
 
     pub(super) fn create_new_private(path: &Path, contents: &[u8], trust: Trust) -> io::Result<()> {
@@ -761,7 +809,22 @@ mod imp {
         Ok(buf)
     }
 
-    pub(super) fn write_private(path: &Path, contents: &[u8], _: Trust) -> anyhow::Result<()> {
+    pub struct Staged {
+        tmp: tempfile::NamedTempFile,
+        path: std::path::PathBuf,
+    }
+
+    impl Staged {
+        pub fn commit(self) -> anyhow::Result<()> {
+            self.tmp
+                .persist(&self.path)
+                .map_err(|e| e.error)
+                .with_context(|| format!("replacing {}", self.path.display()))?;
+            Ok(())
+        }
+    }
+
+    pub(super) fn stage_private(path: &Path, contents: &[u8], _: Trust) -> anyhow::Result<Staged> {
         let dir = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -773,10 +836,10 @@ mod imp {
             .tempfile_in(dir)?;
         tmp.write_all(contents)?;
         tmp.as_file().sync_all()?;
-        tmp.persist(path)
-            .map_err(|e| e.error)
-            .with_context(|| format!("replacing {}", path.display()))?;
-        Ok(())
+        Ok(Staged {
+            tmp,
+            path: path.to_path_buf(),
+        })
     }
 
     pub(super) fn create_new_private(path: &Path, contents: &[u8], _: Trust) -> io::Result<()> {

@@ -290,6 +290,14 @@ impl ConfigDoc {
     /// Validates the edited config (same rules as `Config::load`), then
     /// atomically replaces the file (temp + rename, mode 0600, owner kept).
     pub fn save(&self) -> anyhow::Result<Config> {
+        let (cfg, staged) = self.stage()?;
+        staged.commit()?;
+        Ok(cfg)
+    }
+
+    /// [`Self::save`] up to the rename: validated and written under a
+    /// temporary name, for changes that write more than this file.
+    fn stage(&self) -> anyhow::Result<(Config, crate::fsafe::Staged)> {
         let text = self.render()?;
         let cfg = Config::from_yaml_str(&text).map_err(|e| {
             anyhow::anyhow!(
@@ -297,8 +305,10 @@ impl ConfigDoc {
                 self.path.display()
             )
         })?;
-        init::write_private(&self.path, &text)?;
-        Ok(cfg)
+        Ok((
+            cfg,
+            crate::fsafe::stage_private(&self.path, text.as_bytes())?,
+        ))
     }
 }
 
@@ -860,12 +870,18 @@ pub fn start(args: StartArgs) -> anyhow::Result<Option<(PathBuf, Config)>> {
                 )),
             }
         }
-        if let Some((k, file)) = &new_key {
-            // Key file first: the config never requires a key nobody has.
-            init::write_private(file, &format!("{k}\n"))?;
-        }
         if !changes.is_empty() {
-            doc.save()?;
+            // Both files are written before either is replaced; the key
+            // file goes first: the config never requires a key nobody has.
+            let key_file = new_key
+                .as_ref()
+                .map(|(k, file)| crate::fsafe::stage_private(file, format!("{k}\n").as_bytes()))
+                .transpose()?;
+            let (_, config_file) = doc.stage()?;
+            if let Some(k) = key_file {
+                k.commit()?;
+            }
+            config_file.commit()?;
             println!("{} in {}", changes.join(", "), path.display());
         }
         if let Some((_, file)) = new_key {
@@ -990,12 +1006,21 @@ fn create_config(path: &Path, opts: &NewConfig) -> anyhow::Result<()> {
         anyhow::anyhow!("generated configuration is invalid (check --upstream): {e}")
     })?;
     init::ensure_dir(&data_dir, 0o700)?;
-    init::write_private(&canary_path, &init::new_canary_file())?;
+    // All or nothing (see `init::write`): every file is written before
+    // the first is renamed into place, the configuration last.
+    let mut files: Vec<(&Path, String)> = vec![(&canary_path, init::new_canary_file())];
     if let Some((k, file)) = &client_key {
-        init::write_private(file, &format!("{k}\n"))?;
+        files.push((file, format!("{k}\n")));
     }
-    init::write_private(&admin_file, &format!("{admin_token}\n"))?;
-    init::write_private(&config_path, &yaml)?;
+    files.push((&admin_file, format!("{admin_token}\n")));
+    files.push((&config_path, yaml.clone()));
+    let staged = files
+        .iter()
+        .map(|(p, text)| crate::fsafe::stage_private(p, text.as_bytes()))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    for f in staged {
+        f.commit()?;
+    }
     crate::fsafe::load_config(&config_path).context("written configuration failed to load")?;
 
     let host = if listen.ip().is_unspecified() {
