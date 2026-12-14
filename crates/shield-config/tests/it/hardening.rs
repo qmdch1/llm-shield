@@ -688,3 +688,55 @@ fn signed_user_header_must_be_a_header_name() {
         load(&format!("auto_block: {{ signed_user_header: {ok} }}\n")).unwrap();
     }
 }
+
+/// Counts that become tokio semaphores or channels panic above
+/// 2^61 - 1 (at start), and timeouts that are added to the current
+/// instant overflow it near `u64::MAX` seconds (a panic on every
+/// request). Such values are refused; the largest workable ones load.
+#[test]
+fn values_that_overflow_at_runtime_are_refused() {
+    const MAX_COUNT: u64 = (usize::MAX >> 3) as u64;
+    const MAX_SECS: u64 = (i64::MAX / 2) as u64;
+    for key in [
+        "inbound: { http: { max_concurrent_requests: N } }",
+        "admin: { max_connections: N }",
+        "listen: { egress: '127.0.0.1:3128' }\negress: { max_tunnels: N }",
+        "history: { queue_size: N }",
+        "guard: { enabled: true, endpoint: 'http://127.0.0.1:8000', max_concurrency: N }",
+    ] {
+        let e = errors(&format!(
+            "{}\n",
+            key.replace('N', &(MAX_COUNT + 1).to_string())
+        ));
+        assert!(e.contains("too large"), "{key}: {e}");
+        load(&format!("{}\n", key.replace('N', &MAX_COUNT.to_string()))).unwrap();
+    }
+    for key in [
+        "inbound: { http: { header_read_timeout_s: N } }",
+        "inbound: { http: { body_read_timeout_s: N } }",
+    ] {
+        let e = errors(&format!("{}\n", key.replace('N', &u64::MAX.to_string())));
+        assert!(e.contains("too large"), "{key}: {e}");
+        load(&format!("{}\n", key.replace('N', &MAX_SECS.to_string()))).unwrap();
+    }
+    for key in [
+        "timeout_s",
+        "connect_timeout_s",
+        "idle_timeout_s",
+        "max_stream_s",
+        "max_response_s",
+    ] {
+        let up = |n: u64| {
+            Config::from_yaml_str_with(
+                &format!("upstream: {{ url: 'http://127.0.0.1:1', {key}: {n} }}\nauth: {{ required: false }}\n"),
+                |_| None,
+            )
+        };
+        let e = up(u64::MAX).map(|_| ()).unwrap_err().to_string();
+        assert!(
+            e.contains(&format!("upstream.{key}")) && e.contains("too large"),
+            "{e}"
+        );
+        up(MAX_SECS).unwrap();
+    }
+}

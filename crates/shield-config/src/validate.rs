@@ -219,6 +219,56 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
         }
     }
 
+    // Counts that become tokio semaphores or channels, which panic above
+    // this many permits (at start), and seconds that are added to the
+    // current instant on every connection or request, which overflows it
+    // (a panic) near `u64::MAX`. Only values no deployment can use.
+    const MAX_COUNT: usize = usize::MAX >> 3;
+    for (key, v, used) in [
+        (
+            "inbound.http.max_concurrent_requests",
+            cfg.inbound.http.max_concurrent_requests,
+            true,
+        ),
+        ("admin.max_connections", cfg.admin.max_connections, true),
+        (
+            "egress.max_tunnels",
+            cfg.egress.max_tunnels,
+            cfg.listen.egress.is_some(),
+        ),
+        ("history.queue_size", cfg.history.queue_size, true),
+        (
+            "guard.max_concurrency",
+            cfg.guard.max_concurrency,
+            cfg.guard.enabled,
+        ),
+    ] {
+        if used && v > MAX_COUNT {
+            e.push(format!("{key} is too large (at most {MAX_COUNT})"));
+        }
+    }
+    const MAX_SECS: u64 = (i64::MAX / 2) as u64;
+    let up = &cfg.upstream;
+    for (key, v) in [
+        (
+            "inbound.http.header_read_timeout_s",
+            cfg.inbound.http.header_read_timeout_s,
+        ),
+        (
+            "inbound.http.body_read_timeout_s",
+            cfg.inbound.http.body_read_timeout_s,
+        ),
+        ("upstream.timeout_s", up.timeout_s),
+        ("upstream.connect_timeout_s", up.connect_timeout_s),
+        ("upstream.idle_timeout_s", up.idle_timeout_s),
+        ("upstream.max_stream_s", up.max_stream_s),
+        ("upstream.max_response_s", up.max_response_s),
+    ] {
+        if v > MAX_SECS {
+            e.push(format!("{key} is too large (at most {MAX_SECS} seconds)"));
+        }
+    }
+
     if !(1..=3600).contains(&cfg.listen.shutdown_grace_s) {
         e.push("listen.shutdown_grace_s must be in 1..=3600".into());
     }
