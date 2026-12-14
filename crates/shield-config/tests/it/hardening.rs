@@ -668,3 +668,23 @@ fn merge_keys_are_refused_with_their_location() {
     let c = load("inbound:\n  params: { deny: &d [logit_bias, logprobs] }\nauto_block: { no_strike_rules: *d }\n").unwrap();
     assert_eq!(c.auto_block.no_strike_rules, ["logit_bias", "logprobs"]);
 }
+
+/// The proxy looks the signed user header up by name; a value that is not
+/// an HTTP header name never matches a header, so no request ever carries
+/// a signed user (per-user blocks, quotas and rate limits silently do not
+/// apply).
+#[test]
+fn signed_user_header_must_be_a_header_name() {
+    for bad in [
+        "'X Shield User'",
+        "'X-Shield-User:'",
+        "'X-Shield-Üser'",
+        "'X-User\\t'",
+    ] {
+        let e = errors(&format!("auto_block: {{ signed_user_header: {bad} }}\n"));
+        assert!(e.contains("auto_block.signed_user_header"), "{bad}: {e}");
+    }
+    for ok in ["X-Shield-User", "x-app-user", "X_User"] {
+        load(&format!("auto_block: {{ signed_user_header: {ok} }}\n")).unwrap();
+    }
+}

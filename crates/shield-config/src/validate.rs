@@ -367,8 +367,19 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     }
 
     // auto_block
-    if cfg.auto_block.signed_user_header.is_empty() {
+    let user_header = &cfg.auto_block.signed_user_header;
+    if user_header.is_empty() {
         e.push("auto_block.signed_user_header must not be empty".into());
+    } else if !user_header
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+    {
+        // Looked up by name: anything but an HTTP token never matches a
+        // header, so no request would ever carry a signed user.
+        e.push(format!(
+            "auto_block.signed_user_header {user_header:?} is not an HTTP header name (letters, \
+             digits and -, no spaces or colon)"
+        ));
     }
     if cfg.auto_block.escalation.is_empty() {
         e.push("auto_block.escalation must not be empty".into());
