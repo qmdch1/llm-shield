@@ -73,6 +73,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
@@ -513,6 +514,19 @@ pub(crate) struct ToolPolicy {
     flow: Option<Arc<FlowPolicy>>,
     /// D91; `None` when off.
     config_write: Option<Arc<config_write::ConfigWritePolicy>>,
+    /// D55 for built-in tool calls of the Responses API: the calls of this
+    /// response counted so far ([`ToolPolicy::check_builtin`],
+    /// [`ToolPolicy::count_function_calls`]), shared by the clones of the
+    /// policy, which is built per response.
+    calls: Arc<CallCount>,
+}
+
+/// Calls of one response counted toward `max_tool_calls_per_response`.
+#[derive(Debug, Default)]
+struct CallCount {
+    seen: AtomicUsize,
+    /// `too_many_tool_calls` fired (reported once per response).
+    fired: AtomicBool,
 }
 
 /// Session-flow policy of a tainted session (D116/D117).
@@ -620,6 +634,7 @@ impl ToolPolicy {
             decoy,
             flow: FlowPolicy::new(cfg, ctx.tools.as_deref()).map(Arc::new),
             config_write: cache.config_write.clone(),
+            calls: Arc::default(),
         })
     }
 
@@ -773,8 +788,36 @@ impl ToolPolicy {
     /// tools (the built-in tool was allowed by
     /// `inbound.responses_api.allow_builtin_tools`, and its arguments are
     /// Shield's mapping of the item, not the client's schema).
+    ///
+    /// Each built-in call counts toward `max_tool_calls_per_response` like a
+    /// function call (D55): the policy counts the built-in calls it judged,
+    /// on top of the function calls a caller reported through
+    /// [`ToolPolicy::count_function_calls`], and the call that goes past the
+    /// limit fires `too_many_tool_calls` (once per response).
     pub fn check_builtin(&self, name: &str, args: &str, out: &mut Vec<Violation>) {
+        let seen = self.calls.seen.fetch_add(1, Ordering::Relaxed) + 1;
+        self.check_count_once(seen, out);
         self.check_call_with(name, args, true, false, out);
+    }
+
+    /// Adds `n` function calls of this response to the count that built-in
+    /// calls are judged against ([`ToolPolicy::check_builtin`]): a caller
+    /// that judges built-in items next to function calls reports the
+    /// function calls of the response, so that both kinds count together.
+    /// Not called yet by `responses_out.rs` / `responses_sse.rs`: until they
+    /// do, built-in calls are counted among themselves.
+    #[allow(dead_code)]
+    pub fn count_function_calls(&self, n: usize) {
+        self.calls.seen.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// [`ToolPolicy::check_count`], reported once per response.
+    fn check_count_once(&self, count: usize, out: &mut Vec<Violation>) {
+        let before = out.len();
+        self.check_count(count, out);
+        if out.len() > before && self.calls.fired.swap(true, Ordering::Relaxed) {
+            out.truncate(before);
+        }
     }
 
     fn check_call_with(
@@ -3996,6 +4039,55 @@ mod tests {
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].finding.rule_id, "too_many_tool_calls");
     }
+    /// Built-in tool calls of the Responses API count toward
+    /// `max_tool_calls_per_response` like function calls, alone and on top
+    /// of the function calls of the response; the limit fires once.
+    #[test]
+    fn builtin_calls_count_toward_the_call_limit() {
+        let cfg = ToolGuardConfig {
+            max_tool_calls_per_response: 2,
+            ..Default::default()
+        };
+        let p = ToolPolicy::new(&cfg, &ctx_with(None)).unwrap();
+        let shell = r#"{"commands":["cargo test"]}"#;
+        let mut v = Vec::new();
+        p.check_builtin("shell", shell, &mut v);
+        p.clone().check_builtin("shell", shell, &mut v);
+        assert!(v.is_empty(), "{v:?}");
+        p.clone().check_builtin("shell", shell, &mut v);
+        let r: Vec<_> = v
+            .iter()
+            .map(|v| (v.finding.rule_id.as_str(), v.block))
+            .collect();
+        assert_eq!(r, [("too_many_tool_calls", true)]);
+        p.check_builtin("shell", shell, &mut v);
+        assert_eq!(v.len(), 1, "reported once: {v:?}");
+
+        // Function calls reported by the caller count first.
+        let p = ToolPolicy::new(&cfg, &ctx_with(None)).unwrap();
+        p.count_function_calls(2);
+        let mut v = Vec::new();
+        p.check_builtin("apply_patch", r#"{"input":"x"}"#, &mut v);
+        assert_eq!(v[0].finding.rule_id, "too_many_tool_calls");
+        assert_eq!(v[0].finding.evidence, "3 > 2");
+
+        // A new response starts from zero; the action is kept.
+        let cfg = ToolGuardConfig {
+            max_tool_calls_per_response: 2,
+            max_tool_calls_action: GuardAction::Alert,
+            ..Default::default()
+        };
+        let p = ToolPolicy::new(&cfg, &ctx_with(None)).unwrap();
+        let mut v = Vec::new();
+        for _ in 0..2 {
+            p.check_builtin("shell", shell, &mut v);
+        }
+        assert!(v.is_empty(), "{v:?}");
+        p.check_builtin("shell", shell, &mut v);
+        assert_eq!(v.len(), 1);
+        assert!(!v[0].block);
+    }
+
     #[test]
     fn config_write_stream_split_args() {
         let p = ToolPolicy::new(&ToolGuardConfig::default(), &ctx_with(None)).unwrap();
