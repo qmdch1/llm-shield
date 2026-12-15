@@ -202,6 +202,20 @@ const ACCOUNT_KEYWORDS: &[&str] = &[
     "수협",
 ];
 const PASSPORT_KEYWORDS: &[&str] = &["여권", "passport"];
+/// Labels of a registration number: a 13-digit value next to one is masked
+/// even without a valid check digit (numbers issued since October 2020
+/// have none).
+const RRN_KEYWORDS: &[&str] = &[
+    "주민등록",
+    "주민번호",
+    "외국인등록",
+    "외국인번호",
+    "rrn",
+    "resident registration",
+    "resident no",
+    "registration number",
+    "registration no",
+];
 const LICENSE_KEYWORDS: &[&str] = &["면허", "license", "licence"];
 
 /// Known hyphenated account layouts (digit group lengths).
@@ -817,6 +831,22 @@ fn find_tolerant(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Vec<Cand> {
                             mask_any(text, 7, 0),
                             90,
                         ));
+                    } else if date
+                        && (lens == [6, 7] || lens == [13])
+                        && kw_before(buf, s, RRN_KEYWORDS, 30)
+                    {
+                        // no check digit (issued since October 2020):
+                        // low confidence, masked even under `block`
+                        let mut c = mk(
+                            Kind::Rrn,
+                            rule,
+                            0.5,
+                            Method::Probabilistic,
+                            mask_any(text, 7, 0),
+                            90,
+                        );
+                        c.low = true;
+                        out.push(c);
                     }
                 }
                 if want_lic && n == 12 {

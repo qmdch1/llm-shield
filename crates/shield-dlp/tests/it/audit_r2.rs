@@ -289,6 +289,46 @@ fn masked(f: &DlpFactory, text: &str, cat: &str, secret: &str) {
     assert!(!r.text.contains(secret), "{text:?} -> {:?}", r.text);
 }
 
+/// Registration numbers issued since October 2020 carry no check digit.
+/// Next to a registration-number label they are masked in every written
+/// form the checksummed ones are (as low-confidence values: masked even
+/// under `block`).
+#[test]
+fn registration_numbers_without_check_digit_are_masked_next_to_their_label() {
+    let f = all_pii();
+    for t in [
+        "주민등록번호 2101153123456 입니다",
+        "주민등록번호 210115.3123456 입니다",
+        "주민등록번호 ２１０１１５－３１２３４５６ 입니다",
+        "주민번호: 210115 - 3123456",
+        "외국인등록번호 210115 7123456",
+        "RRN 210115/3123456",
+    ] {
+        masked(&f, t, "rrn", "123456");
+    }
+    let f = factory("pii: { rrn: block }");
+    let r = run_all(&f, "주민등록번호 210115.3123456");
+    assert!(!r.blocked && !r.text.contains("3123456"), "{}", r.text);
+}
+
+#[test]
+fn numbers_with_a_registration_date_shape_but_no_label_or_check_digit_pass() {
+    let f = all_pii();
+    for t in [
+        "주문번호 900101.1234567 확인",
+        "주문번호 2101153123456 확인",
+        "송장 210115.3123456 출고",
+        "주민센터 방문 2024.12.01, 접수번호 2101153123456",
+    ] {
+        let r = run_all(&f, t);
+        assert!(
+            !has(&r, &Category::Pii("rrn".into())),
+            "{t:?}: {:?}",
+            r.text
+        );
+    }
+}
+
 #[test]
 fn phone_numbers_with_a_parenthesised_area_code_are_masked() {
     let f = all_pii();
