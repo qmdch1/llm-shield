@@ -415,3 +415,115 @@ fn pdf_images_beyond_the_ocr_budget_are_not_decoded() {
         s.detail
     );
 }
+
+/// MP3 frame search over dense free-format header candidates, against an
+/// ordinary MP3 (time per byte). Measurement only:
+/// `cargo test -p shield-media --release --lib mp3_free_format -- --ignored --nocapture`.
+#[test]
+#[ignore = "measurement"]
+fn mp3_free_format_candidates_measurement() {
+    let time = |b: Vec<u8>| {
+        let n = b.len();
+        let input = crate::MediaInput {
+            kind: crate::MediaKind::Audio,
+            declared_mime: None,
+            filename: None,
+            bytes: b,
+        };
+        let t = std::time::Instant::now();
+        let r = crate::audio::prepare(
+            &crate::audio::AudioConfig::default(),
+            &input,
+            crate::Deadline::after(std::time::Duration::from_secs(600)),
+        );
+        let e = t.elapsed();
+        (n, e, r.map(|_| ()).map_err(|e| e.code()))
+    };
+    let ordinary = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/audio_ko_injection.mp3"),
+    )
+    .expect("fixture");
+    let (n, e, r) = time(ordinary.repeat(30));
+    eprintln!(
+        "ordinary MP3: {n} bytes in {e:?} ({:.1} ns/byte) {r:?}",
+        e.as_nanos() as f64 / n as f64
+    );
+    let types = [
+        (0xFBu8, 0x00u8),
+        (0xFB, 0x04),
+        (0xFB, 0x08),
+        (0xF3, 0x00),
+        (0xF3, 0x04),
+        (0xF3, 0x08),
+        (0xE3, 0x00),
+        (0xE3, 0x04),
+        (0xE3, 0x08),
+    ];
+    for (label, len, pick) in [
+        (
+            "random of 9 free-format types every 4 bytes",
+            4 * 1024 * 1024,
+            0u8,
+        ),
+        (
+            "one free-format type every 4 bytes, others between",
+            4 * 1024 * 1024,
+            1,
+        ),
+        (
+            "free-format candidate every 4 bytes, alternating 2 types",
+            4 * 1024 * 1024,
+            2,
+        ),
+    ] {
+        let mut b = Vec::with_capacity(len);
+        let mut x = 0x9E37_79B9u32;
+        let mut g = 0usize;
+        while b.len() < len {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let t = match pick {
+                0 => types[(x % 9) as usize],
+                1 => {
+                    types[if g.is_multiple_of(577) {
+                        0
+                    } else {
+                        1 + (x % 8) as usize
+                    }]
+                }
+                _ => types[g % 2],
+            };
+            b.extend_from_slice(&[0xFF, t.0, t.1, 0x00]);
+            g += 1;
+        }
+        let (n, e, r) = time(b);
+        eprintln!(
+            "{label}: {n} bytes in {e:?} ({:.1} ns/byte) {r:?}",
+            e.as_nanos() as f64 / n as f64
+        );
+    }
+    // The densest layout the header rules allow: a candidate every 3
+    // bytes (`FF h1 h2`), 21 header classes (7 layer / version / CRC
+    // classes x 3 sample rates), picked at random.
+    let h1s = [0xF2u8, 0xF4, 0xF6, 0xFA, 0xFC, 0xFE, 0xE2];
+    for len in [1024 * 1024, 4 * 1024 * 1024] {
+        // Real frames first (the item is sniffed as MP3), then the layout.
+        let mut b = ordinary[..4096].to_vec();
+        let mut x = 0x2545_F491u32;
+        while b.len() < len {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let h1 = h1s[(x % 7) as usize];
+            let sr = ((x >> 8) % 3) as u8;
+            b.extend_from_slice(&[0xFF, h1, sr << 2]);
+        }
+        let (n, e, r) = time(b);
+        eprintln!(
+            "candidate every 3 bytes, 21 classes: {n} bytes in {e:?} ({:.1} ns/byte) {r:?}",
+            e.as_nanos() as f64 / n as f64
+        );
+    }
+}
