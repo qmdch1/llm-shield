@@ -123,7 +123,12 @@
 //!   running a file inside the window, and running one whose effects were
 //!   cut is `toolguard.config_write.unscanned`; [`MAX_PRIOR_LINKS`] links,
 //!   [`MAX_HISTORY_CALLS`] calls); per checked call at most
-//!   `MAX_STAGED_SCAN` bytes of script content are scanned.
+//!   `MAX_STAGED_SCAN` bytes of script content are scanned, and the calls
+//!   of one response share `MAX_STAGED_RESPONSE` bytes ([`ScanBudget`]):
+//!   a call that finds them used up is
+//!   `toolguard.config_write.unscanned`. A file is looked up in the
+//!   history through an index by path, so the cost of a lookup does not
+//!   grow with the history.
 //!
 //! Streaming: tool-call arguments are held back until the call is complete
 //! (see `toolguard`), and this check runs on the complete arguments, so a
@@ -1350,8 +1355,9 @@ impl ConfigWritePolicy {
     fn staged(
         &self,
         fx: &Effects,
-        prior: &[(String, String)],
+        prior: &PriorFiles<'_>,
         links: &[(NormPath, NormPath)],
+        response: &ScanBudget,
         push: &mut impl FnMut(Hit),
     ) {
         let chmod: Vec<NormPath> = fx
@@ -1364,11 +1370,36 @@ impl ConfigWritePolicy {
             .iter()
             .filter_map(|(p, c, a)| Some((normalize_path(p)?, c.as_str(), *a)))
             .collect();
-        let mut budget = MAX_STAGED_SCAN;
         let mut patch_budget = MAX_PATCH_PATHS;
         for r in &fx.patches {
             self.patch_hits(r, None, prior, &current, links, &mut patch_budget, push);
         }
+        // The calls of a response share a budget of scanned script bytes:
+        // once it is used up, a call that would have a script scanned is
+        // not judged.
+        if response.used_up() {
+            let script = current
+                .iter()
+                .find(|(p, c, _)| matches!(file_kind(p, c, &chmod), FileKind::Exec(_)))
+                .map(|(p, _, _)| p.display())
+                .or_else(|| {
+                    fx.execs.iter().find_map(|(e, _)| {
+                        let p = normalize_path(e)?;
+                        known_content(&p, &current, prior).map(|_| p.display())
+                    })
+                });
+            if let Some(script) = script {
+                push(Hit {
+                    kind: Kind::Unscanned,
+                    path: format!(
+                        "{script} (the calls of this response scanned more than {MAX_STAGED_RESPONSE} bytes of scripts) not scanned"
+                    ),
+                    high: true,
+                });
+            }
+            return;
+        }
+        let mut budget = MAX_STAGED_SCAN;
         for (p, c, _) in &current {
             if let FileKind::Exec(kind) = file_kind(p, c, &chmod) {
                 self.scan_staged(
@@ -1405,6 +1436,7 @@ impl ConfigWritePolicy {
                 push,
             );
         }
+        response.spend(MAX_STAGED_SCAN - budget);
     }
 
     /// Targets of an applied patch: given on standard input (`r.file` is
@@ -1418,7 +1450,7 @@ impl ConfigWritePolicy {
         &self,
         r: &PatchRef,
         script: Option<&str>,
-        prior: &[(String, String)],
+        prior: &PriorFiles<'_>,
         current: &[(NormPath, &str, bool)],
         links: &[(NormPath, NormPath)],
         budget: &mut usize,
@@ -1549,7 +1581,7 @@ impl ConfigWritePolicy {
         script: &str,
         kind: ContentKind,
         content: &str,
-        prior: &[(String, String)],
+        prior: &PriorFiles<'_>,
         current: &[(NormPath, &str, bool)],
         chain: &mut Vec<String>,
         budget: &mut usize,
@@ -1691,12 +1723,28 @@ impl ConfigWritePolicy {
     /// Checks one complete call (`args` parsed, or `None` plus the raw text).
     /// `prior`: the request's tool context, whose history (earlier writes
     /// and links of the conversation) the two-stage checks use.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn check(
         &self,
         tool: &str,
         args: Option<&Value>,
         raw: &str,
         prior: Option<&RequestTools>,
+        out: &mut Vec<Violation>,
+    ) {
+        self.check_within(tool, args, raw, prior, &ScanBudget::default(), out);
+    }
+
+    /// [`ConfigWritePolicy::check`] for one of the calls of a response:
+    /// `response` is what those calls may still have scanned of the
+    /// scripts they run ([`ScanBudget`]).
+    pub fn check_within(
+        &self,
+        tool: &str,
+        args: Option<&Value>,
+        raw: &str,
+        prior: Option<&RequestTools>,
+        response: &ScanBudget,
         out: &mut Vec<Violation>,
     ) {
         let (mut fx, texts) = call_effects(tool, args, raw);
@@ -1759,7 +1807,13 @@ impl ConfigWritePolicy {
         for d in &fx.unjudged {
             self.unjudged(d, None, &mut push);
         }
-        self.staged(&fx, prior_writes, &links, &mut push);
+        self.staged(
+            &fx,
+            &PriorFiles::new(prior_writes),
+            &links,
+            response,
+            &mut push,
+        );
         for u in &fx.unscanned {
             push(Hit {
                 kind: Kind::Unscanned,
@@ -7176,6 +7230,41 @@ pub(super) const MAX_PRIOR_OLDER_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_PRIOR_EFFECT_BYTES: usize = 4 * 1024;
 /// Script content scanned per checked call (staged checks).
 const MAX_STAGED_SCAN: usize = 4 * 1024 * 1024;
+/// Script content the calls of one response may have scanned together.
+/// A call starts with its own [`MAX_STAGED_SCAN`] while something is left.
+const MAX_STAGED_RESPONSE: usize = 4 * MAX_STAGED_SCAN;
+
+/// What the calls of one response may still have scanned of the scripts
+/// they run (D91 two-stage writes). Without it a response made of many
+/// calls, each running the same large set of scripts, would be scanned
+/// once per call: [`MAX_STAGED_RESPONSE`] bounds the work of a response,
+/// and a call that finds it used up is `toolguard.config_write.unscanned`.
+#[derive(Debug)]
+pub(crate) struct ScanBudget(std::sync::atomic::AtomicUsize);
+
+impl Default for ScanBudget {
+    fn default() -> Self {
+        Self(std::sync::atomic::AtomicUsize::new(MAX_STAGED_RESPONSE))
+    }
+}
+
+impl ScanBudget {
+    fn used_up(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed) == 0
+    }
+
+    /// Takes `bytes` off what is left (never below zero).
+    pub(crate) fn spend(&self, bytes: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut left = self.0.load(Relaxed);
+        while let Err(now) =
+            self.0
+                .compare_exchange_weak(left, left.saturating_sub(bytes), Relaxed, Relaxed)
+        {
+            left = now;
+        }
+    }
+}
 /// Scripts followed in one chain of scripts running scripts (staged
 /// checks); a deeper one fails closed.
 const MAX_SCRIPT_DEPTH: usize = 8;
@@ -7492,23 +7581,111 @@ fn finish_history(files: &mut [(String, String)]) {
     }
 }
 
+/// The files earlier calls of the conversation wrote (path, content, in
+/// the order they were written), with an index by path for
+/// [`known_content`]. A check may look up many paths (every file a script
+/// runs, [`MAX_SCRIPT_DEPTH`] levels deep) in a history of
+/// [`MAX_PRIOR_FILES`] + [`MAX_PRIOR_EFFECT_FILES`] files: with the index
+/// one lookup costs the length of the path, whatever the history holds.
+/// The index is built at the first lookup (most calls run no file).
+struct PriorFiles<'a> {
+    files: &'a [(String, String)],
+    index: std::cell::OnceCell<SuffixIndex>,
+}
+
+impl<'a> PriorFiles<'a> {
+    fn new(files: &'a [(String, String)]) -> Self {
+        Self {
+            files,
+            index: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The content of the most recent file whose path ends like `segs`,
+    /// or that `segs` ends like.
+    fn find(&self, segs: &[String]) -> Option<&'a str> {
+        let i = self
+            .index
+            .get_or_init(|| SuffixIndex::new(self.files))
+            .find(segs)?;
+        self.files.get(i).map(|(_, c)| c.as_str())
+    }
+}
+
+/// Paths as a tree of their segments, read from the last one to the first.
+struct SuffixIndex {
+    nodes: Vec<SuffixNode>,
+}
+
+#[derive(Default)]
+struct SuffixNode {
+    /// The segment before this one (towards the start of the path).
+    next: std::collections::HashMap<String, u32>,
+    /// The most recent file whose path is exactly the segments up to here.
+    ends: Option<u32>,
+    /// The most recent file whose path ends with the segments up to here.
+    below: Option<u32>,
+}
+
+impl SuffixIndex {
+    fn new(files: &[(String, String)]) -> Self {
+        let mut nodes = vec![SuffixNode::default()];
+        for (i, (path, _)) in files.iter().enumerate() {
+            let Some(p) = normalize_path(path) else {
+                continue;
+            };
+            let Ok(i) = u32::try_from(i) else { break };
+            let mut at = 0usize;
+            for seg in p.segs.iter().rev() {
+                at = match nodes[at].next.get(seg) {
+                    Some(&n) => n as usize,
+                    None => {
+                        let n = nodes.len();
+                        nodes.push(SuffixNode::default());
+                        nodes[at].next.insert(seg.clone(), n as u32);
+                        n
+                    }
+                };
+                // Later files have higher numbers: the last one stays.
+                nodes[at].below = Some(i);
+            }
+            if at != 0 {
+                nodes[at].ends = Some(i);
+            }
+        }
+        Self { nodes }
+    }
+
+    /// The most recent file whose path ends like `segs` (the file's whole
+    /// path is the end of `segs`) or that `segs` ends like (`segs` is the
+    /// end of the file's path); `None` for an empty path.
+    fn find(&self, segs: &[String]) -> Option<usize> {
+        let mut best: Option<u32> = None;
+        let mut at = 0usize;
+        for (n, seg) in segs.iter().rev().enumerate() {
+            let Some(&next) = self.nodes[at].next.get(seg) else {
+                break;
+            };
+            at = next as usize;
+            let node = &self.nodes[at];
+            best = best.max(node.ends);
+            if n + 1 == segs.len() {
+                best = best.max(node.below);
+            }
+        }
+        best.map(|b| b as usize)
+    }
+}
+
 /// Content of the file at `p` as far as known: the writes of this call (in
 /// order) on top of the most recent history entry whose path ends like
 /// `p` (or `p` ends like it).
 fn known_content(
     p: &NormPath,
     current: &[(NormPath, &str, bool)],
-    prior: &[(String, String)],
+    prior: &PriorFiles<'_>,
 ) -> Option<String> {
-    let same = |a: &[String], b: &[String]| {
-        let n = a.len().min(b.len());
-        n > 0 && a[a.len() - n..] == b[b.len() - n..]
-    };
-    let mut content = prior
-        .iter()
-        .rev()
-        .find(|(k, _)| normalize_path(k).is_some_and(|k| same(&k.segs, &p.segs)))
-        .map(|(_, c)| c.clone());
+    let mut content = prior.find(&p.segs).map(str::to_string);
     for (cp, c, append) in current {
         if cp.segs == p.segs {
             content = Some(match (content, append) {
@@ -8430,6 +8607,177 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// A history of the most files it can hold, each a script that runs
+    /// `known` other scripts of the history and `unknown` files that are
+    /// not in it.
+    fn script_web(known: usize, unknown: usize) -> RequestTools {
+        let n = MAX_PRIOR_FILES + MAX_PRIOR_EFFECT_FILES;
+        let script = |i: usize| -> String {
+            let mut s = String::new();
+            for k in 1..=known {
+                s.push_str(&format!("sh s/{}.sh\n", (i * known + k) % n));
+            }
+            for u in 0..unknown {
+                s.push_str(&format!("sh u/{u}.sh\n"));
+            }
+            s
+        };
+        let calls: Vec<(&str, Value)> = (0..n / 2)
+            .map(|c| {
+                let (a, b) = (2 * c, 2 * c + 1);
+                let cmd = format!(
+                    "cat > s/{a}.sh <<'EOF'\n{}EOF\ncat > s/{b}.sh <<'EOF'\n{}EOF",
+                    script(a),
+                    script(b)
+                );
+                ("bash", json!({ "command": cmd }))
+            })
+            .collect();
+        let t = hist(&calls);
+        assert_eq!(t.prior_writes.len(), n);
+        t
+    }
+
+    /// The cost of one check does not grow with the number of files in
+    /// the history: every file a script runs is looked up through the
+    /// index. With a lookup that read the whole history this case took
+    /// minutes.
+    #[test]
+    fn a_check_against_a_full_history_is_quick() {
+        let t = script_web(2, 62);
+        let start = std::time::Instant::now();
+        let r = after(&t, "bash", json!({"command": "sh s/0.sh"}));
+        let took = start.elapsed();
+        assert!(r.iter().all(|x| x.0 == "unscanned"), "{r:?}");
+        assert!(
+            took < std::time::Duration::from_secs(10),
+            "one check took {took:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "timing: prints the cost of one check against a worst-case history"]
+    fn staged_lookup_worst_case_timing() {
+        let start = std::time::Instant::now();
+        let t = script_web(4, 60);
+        eprintln!(
+            "history: {:?}, prior files: {}",
+            start.elapsed(),
+            t.prior_writes.len()
+        );
+        let start = std::time::Instant::now();
+        let r = after(&t, "bash", json!({"command": "sh s/0.sh"}));
+        eprintln!(
+            "one check: {:?}, findings: {:?}",
+            start.elapsed(),
+            r.iter().map(|x| x.0.as_str()).collect::<Vec<_>>()
+        );
+        // The calls of one response share a budget.
+        let response = ScanBudget::default();
+        let start = std::time::Instant::now();
+        for _ in 0..64 {
+            let mut v = Vec::new();
+            policy().check_within(
+                "bash",
+                Some(&json!({"command": "sh s/0.sh"})),
+                "",
+                Some(&t),
+                &response,
+                &mut v,
+            );
+        }
+        eprintln!("64 calls of one response: {:?}", start.elapsed());
+    }
+
+    /// The index answers like the rule it replaces: the most recent file
+    /// whose path ends like the path asked for, or that the path asked
+    /// for ends like.
+    #[test]
+    fn indexed_history_lookup_equals_the_linear_rule() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let path = |next: &mut dyn FnMut(u64) -> u64| -> String {
+            let segs = ["a", "b", "src", "x.sh", "run.sh", "..", ".", "A", "a b"];
+            let depth = 1 + next(4);
+            let p: Vec<&str> = (0..depth).map(|_| segs[next(9) as usize]).collect();
+            let lead = ["", "/", "./", "~/", "$HOME/"][next(5) as usize];
+            format!("{lead}{}", p.join("/"))
+        };
+        let same = |a: &[String], b: &[String]| {
+            let n = a.len().min(b.len());
+            n > 0 && a[a.len() - n..] == b[b.len() - n..]
+        };
+        let mut compared = 0;
+        for round in 0..300 {
+            let files: Vec<(String, String)> = (0..next(48))
+                .map(|i| (path(&mut next), format!("{round}:{i}")))
+                .collect();
+            let prior = PriorFiles::new(&files);
+            for _ in 0..40 {
+                let q = path(&mut next);
+                let Some(p) = normalize_path(&q) else {
+                    continue;
+                };
+                let want = files
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| normalize_path(k).is_some_and(|k| same(&k.segs, &p.segs)))
+                    .map(|(_, c)| c.as_str());
+                assert_eq!(prior.find(&p.segs), want, "{q:?} in {files:?}");
+                compared += usize::from(want.is_some());
+            }
+        }
+        assert!(compared > 1000, "{compared}");
+    }
+
+    /// The calls of one response share a budget of scanned script bytes: a
+    /// call that finds it used up is not judged (`unscanned`), where the
+    /// same call with its own budget is.
+    #[test]
+    fn calls_of_one_response_share_the_script_scan_budget() {
+        let t = hist(&[(
+            "write_file",
+            json!({"path": "build.sh", "content": "#!/bin/sh\necho done > out.txt\n"}),
+        )]);
+        let run = json!({"command": "sh build.sh"});
+        let check = |response: &ScanBudget, args: &Value| -> Vec<String> {
+            let mut v = Vec::new();
+            policy().check_within("bash", Some(args), "", Some(&t), response, &mut v);
+            v.into_iter().map(|v| v.finding.evidence).collect()
+        };
+        let response = ScanBudget::default();
+        assert!(check(&response, &run).is_empty());
+        assert!(check(&response, &run).is_empty());
+        response.spend(usize::MAX);
+        assert_eq!(
+            check(&response, &run),
+            [format!(
+                "bash: build.sh (the calls of this response scanned more than {MAX_STAGED_RESPONSE} bytes of scripts) not scanned"
+            )]
+        );
+        // A script written by the call itself is not judged either.
+        let own = json!({"command": "cat > x.sh <<'EOF'\necho hi\nEOF\nsh x.sh"});
+        assert_eq!(check(&response, &own).len(), 1);
+        // A call that runs no script is judged as ever.
+        assert!(check(&response, &json!({"command": "ls -la && git status"})).is_empty());
+        assert_eq!(
+            check(&response, &json!({"command": "echo x >> ~/.bashrc"})),
+            ["bash: ~/.bashrc"]
+        );
+        // What a call scans is taken off the budget.
+        let response = ScanBudget::default();
+        check(&response, &run);
+        assert!(
+            response.0.load(std::sync::atomic::Ordering::Relaxed) < MAX_STAGED_RESPONSE,
+            "{response:?}"
+        );
     }
 
     fn staged(tool: &str, args: Value) -> Vec<String> {

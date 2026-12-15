@@ -521,12 +521,16 @@ pub(crate) struct ToolPolicy {
     calls: Arc<CallCount>,
 }
 
-/// Calls of one response counted toward `max_tool_calls_per_response`.
+/// Calls of one response counted toward `max_tool_calls_per_response`,
+/// and what those calls may still have scanned of the scripts they run.
 #[derive(Debug, Default)]
 struct CallCount {
     seen: AtomicUsize,
     /// `too_many_tool_calls` fired (reported once per response).
     fired: AtomicBool,
+    /// D91 two-stage writes: script bytes left for the calls of this
+    /// response ([`config_write::ScanBudget`]).
+    scripts: config_write::ScanBudget,
 }
 
 /// Session-flow policy of a tainted session (D116/D117).
@@ -868,15 +872,24 @@ impl ToolPolicy {
         let other = other_readings(args, parsed.as_ref());
         if let Some(cw) = &self.config_write {
             let mut found = Vec::new();
-            cw.check(
+            let scripts = &self.calls.scripts;
+            cw.check_within(
                 name,
                 parsed.as_ref(),
                 args,
                 self.tools.as_deref(),
+                scripts,
                 &mut found,
             );
             for v in &other {
-                cw.check(name, Some(v), args, self.tools.as_deref(), &mut found);
+                cw.check_within(
+                    name,
+                    Some(v),
+                    args,
+                    self.tools.as_deref(),
+                    scripts,
+                    &mut found,
+                );
             }
             for v in found {
                 let seen = out.iter().any(|o| {
