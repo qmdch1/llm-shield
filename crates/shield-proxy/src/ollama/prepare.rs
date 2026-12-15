@@ -154,6 +154,28 @@ const RUNTIME_OPTIONS: &[&str] = &[
     "rope_frequency_scale",
 ];
 const MAX_STOP: usize = 16;
+/// Prompt fields rewritten whole by `shield_detect::neutralize_request`
+/// whatever the route (an extra of that name is rewritten there).
+const PROMPT_NATIVE: &[&str] = &[
+    "messages",
+    "prompt",
+    "suffix",
+    "input",
+    "instructions",
+    "system",
+    "tools",
+    "functions",
+    "prediction",
+    "documents",
+];
+
+/// An `options` key Shield knows (sampling, runtime, length, `stop`).
+fn known_option(k: &str) -> bool {
+    SAMPLING.iter().any(|s| s.0 == k)
+        || OPTION_BOOLS.contains(&k)
+        || RUNTIME_OPTIONS.contains(&k)
+        || matches!(k, "num_ctx" | "num_predict" | "seed" | "stop")
+}
 
 impl Route {
     fn known_fields(self) -> &'static [&'static str] {
@@ -249,7 +271,17 @@ impl NativeRequest {
             (Route::Generate, true) => (0, &["system"]),
             _ => (0, &[]),
         };
-        let n = shield_detect::neutralize_request_except(&mut self.body, messages, fields);
+        let mut n = shield_detect::neutralize_request_except(&mut self.body, messages, fields);
+        // What the body keeps outside the known shape (`params.allow_extra`,
+        // `unknown_fields: allow`): top-level extras and unknown options.
+        let known = self.route.known_fields();
+        let mut extra = crate::request::neutralize_entries(&mut self.body, |k| {
+            known.contains(&k) || PROMPT_NATIVE.contains(&k)
+        });
+        if let Some(Value::Object(o)) = self.body.get_mut("options") {
+            extra |= crate::request::neutralize_entries(o, known_option);
+        }
+        n += usize::from(extra);
         if n > 0 {
             self.modified = true;
         }
@@ -530,12 +562,21 @@ pub(crate) fn prepare(
             ));
         }
     }
-    // Unknown fields kept under `allow` are handled like on `/v1`.
-    if cfg.unknown_fields == UnknownFieldsPolicy::Allow {
-        for k in &unknown {
-            if let Some(v) = b.get(k) {
-                tr.insert(k.clone(), v.clone());
-            }
+    // What is left outside the known fields (`unknown_fields: allow`,
+    // `params.allow_extra`) is forwarded natively: it goes into the
+    // translation and is handled like on `/v1` (inspected, validated when
+    // it is a `/v1` field), except where the translation already holds a
+    // field of that name (`messages` of `/api/generate`, `input` of
+    // `/api/embeddings`, ...): that one is what the translation inspects
+    // in its place, so the extra is inspected as a request parameter.
+    for (k, v) in b.iter() {
+        if known.contains(&k.as_str()) {
+            continue;
+        }
+        if tr.contains_key(k) {
+            crate::request::collect_text_and_keys(&json!({ k.as_str(): v }), &mut st.extra_text);
+        } else {
+            tr.insert(k.clone(), v.clone());
         }
     }
 

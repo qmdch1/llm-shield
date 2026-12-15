@@ -409,6 +409,9 @@ const TEXT_FIELDS: &[&str] = &["format", "verbosity"];
 const FORMAT_FIELDS: &[&str] = &["type", "name", "schema", "description", "strict"];
 const REASONING_FIELDS: &[&str] = &["effort", "summary", "generate_summary"];
 const STREAM_OPTIONS_FIELDS: &[&str] = &["include_obfuscation"];
+/// `tool_choice` naming a function (also an entry of `allowed_tools`).
+const TOOL_CHOICE_FUNCTION_FIELDS: &[&str] = &["type", "name", "namespace"];
+const TOOL_CHOICE_ALLOWED_FIELDS: &[&str] = &["type", "mode", "tools"];
 
 const MAX_TOOLS: usize = 128;
 const MAX_INCLUDE: usize = 32;
@@ -931,13 +934,16 @@ pub(crate) fn translate(
                     note(&mut tx.unknown, k.clone());
                 }
             }
-            UnknownFieldsPolicy::Allow => {
-                // Forwarded, so inspected like request parameters.
-                for k in &unknown {
-                    push_line(&mut tx.param_text, k);
-                    collect_strings(&body[k], &mut tx.param_text);
-                }
-            }
+            UnknownFieldsPolicy::Allow => {}
+        }
+    }
+    // What is left outside the known fields (`unknown_fields: allow`,
+    // `params.allow_extra`) is forwarded, so inspected like request
+    // parameters.
+    for (k, v) in body.iter() {
+        if !FIELDS.contains(&k.as_str()) {
+            push_line(&mut tx.param_text, k);
+            collect_strings(v, &mut tx.param_text);
         }
     }
 
@@ -1809,9 +1815,9 @@ fn tool_choice(tx: &mut Tx<'_>, v: &mut Value) -> Result<Option<Value>, Rejectio
                 .unwrap_or_default()
                 .to_string();
             let mut text = String::new();
-            match ty.as_str() {
+            let out = match ty.as_str() {
                 "function" => {
-                    tx.keys(o, &["type", "name", "namespace"], "tool_choice", &mut text)?;
+                    tx.keys(o, TOOL_CHOICE_FUNCTION_FIELDS, "tool_choice", &mut text)?;
                     opt_token(o, "namespace", "tool_choice.namespace")?;
                     let name = o.get("name").and_then(Value::as_str).ok_or_else(bad)?;
                     clean(name)?;
@@ -1820,7 +1826,7 @@ fn tool_choice(tx: &mut Tx<'_>, v: &mut Value) -> Result<Option<Value>, Rejectio
                     ))
                 }
                 "allowed_tools" => {
-                    tx.keys(o, &["type", "mode", "tools"], "tool_choice", &mut text)?;
+                    tx.keys(o, TOOL_CHOICE_ALLOWED_FIELDS, "tool_choice", &mut text)?;
                     let mode = match o.get("mode").and_then(Value::as_str) {
                         Some(m @ ("auto" | "required")) => m.to_string(),
                         _ => return Err(bad()),
@@ -1828,30 +1834,58 @@ fn tool_choice(tx: &mut Tx<'_>, v: &mut Value) -> Result<Option<Value>, Rejectio
                     let Some(Value::Array(tools)) = o.get_mut("tools") else {
                         return Err(bad());
                     };
+                    if tools.len() > MAX_TOOLS {
+                        return Err(bad());
+                    }
                     let mut keep = Vec::with_capacity(tools.len());
                     for t in std::mem::take(tools) {
-                        let t_ty = t.get("type").and_then(Value::as_str).unwrap_or_default();
+                        let Value::Object(mut t) = t else {
+                            return Err(bad());
+                        };
+                        let t_ty = t
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
                         if t_ty == "function" {
+                            // Held to the known shape like every other
+                            // forwarded object (its unknown keys follow
+                            // `unknown_fields`, their text inspected).
+                            tx.keys(
+                                &mut t,
+                                TOOL_CHOICE_FUNCTION_FIELDS,
+                                "tool_choice.tools[]",
+                                &mut text,
+                            )?;
                             clean(t.get("name").and_then(Value::as_str).ok_or_else(bad)?)?;
-                            keep.push(t);
-                        } else if tx.builtin_allowed(t_ty) {
-                            keep.push(t);
+                            keep.push(Value::Object(t));
+                        } else if tx.builtin_allowed(&t_ty) {
+                            // An allowed built-in tool's settings: inspected
+                            // like its entry in `tools`.
+                            collect_strings(&Value::Object(t.clone()), &mut text);
+                            keep.push(Value::Object(t));
                         } else {
-                            let t_ty = t_ty.to_string();
                             tx.refuse_tool(&t_ty, "tool_choice.tools[]")?;
                         }
                     }
                     *tools = keep;
                     Ok(Some(Value::String(mode)))
                 }
-                t if !t.is_empty() && tx.builtin_allowed(t) => Ok(Some(Value::from("auto"))),
+                t if !t.is_empty() && tx.builtin_allowed(t) => {
+                    collect_strings(&Value::Object(o.clone()), &mut text);
+                    Ok(Some(Value::from("auto")))
+                }
                 "" => Err(bad()),
                 t => {
                     let t = t.to_string();
                     tx.refuse_tool(&t, "tool_choice")?;
                     Ok(None)
                 }
-            }
+            };
+            // Unknown keys kept under `allow` and built-in tool settings
+            // are forwarded: inspected with the request parameters.
+            push_line(&mut tx.param_text, &text);
+            out
         }
         _ => Err(bad()),
     }
@@ -2100,7 +2134,47 @@ impl Native {
         } else {
             &[]
         };
-        shield_detect::neutralize_request_except(&mut self.body, 0, trusted)
+        let n = shield_detect::neutralize_request_except(&mut self.body, 0, trusted);
+        n + usize::from(self.neutralize_extra())
+    }
+
+    /// Special tokens in what the body keeps outside the known shape
+    /// (`params.allow_extra`, `unknown_fields: allow`): the top-level
+    /// extras, unknown keys of `text`, `text.format`, `reasoning`,
+    /// `stream_options` and `tool_choice`, and the settings of built-in
+    /// tools named by `tool_choice` (`input`, `instructions` and `tools`
+    /// are prompt fields, rewritten whole). Returns whether anything
+    /// changed.
+    fn neutralize_extra(&mut self) -> bool {
+        use crate::request::{neutralize_entries, neutralize_nested};
+        let b = &mut self.body;
+        let mut changed = neutralize_entries(b, |k| FIELDS.contains(&k));
+        for (key, known) in [
+            ("text", TEXT_FIELDS),
+            ("reasoning", REASONING_FIELDS),
+            ("stream_options", STREAM_OPTIONS_FIELDS),
+        ] {
+            changed |= neutralize_nested(b, key, known);
+        }
+        if let Some(Value::Object(t)) = b.get_mut("text") {
+            changed |= neutralize_nested(t, "format", FORMAT_FIELDS);
+        }
+        let choice_known = |o: &Map<String, Value>| match o.get("type").and_then(Value::as_str) {
+            Some("function") => TOOL_CHOICE_FUNCTION_FIELDS,
+            Some("allowed_tools") => TOOL_CHOICE_ALLOWED_FIELDS,
+            _ => &["type"],
+        };
+        if let Some(Value::Object(tc)) = b.get_mut("tool_choice") {
+            let known = choice_known(tc);
+            changed |= neutralize_entries(tc, |k| known.contains(&k));
+            if let Some(Value::Array(list)) = tc.get_mut("tools") {
+                for t in list.iter_mut().filter_map(Value::as_object_mut) {
+                    let known = choice_known(t);
+                    changed |= neutralize_entries(t, |k| known.contains(&k));
+                }
+            }
+        }
+        changed
     }
 
     /// The inspected messages of this turn (after [`Native::complete`] and

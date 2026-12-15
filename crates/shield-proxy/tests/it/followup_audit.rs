@@ -1,12 +1,15 @@
 //! Follow-up audit of the proxy: items that crossed the border between the
 //! inbound and outbound halves (regression tests).
 
-use crate::common::CLIENT_KEY;
+use crate::common::{DummyDetector, CLIENT_KEY};
+use crate::ollama_support;
 use crate::responses_common;
+
+use std::sync::Arc;
 
 use responses_common::{last, start};
 use serde_json::{json, Value};
-use shield_core::Category;
+use shield_core::{Category, Registry};
 
 // ---------------------------------------------------------------- built-in tool calls
 
@@ -137,5 +140,202 @@ async fn builtin_tool_calls_get_the_tool_call_checks() {
             vec![ty.clone()],
             "{ty}: {raw}"
         );
+    }
+}
+
+// ---------------------------------------------------------------- extra fields on native routes
+
+const EXTRA_POLICIES: [&str; 2] = [
+    "  params: { allow_extra: [documents, system_prompt, mirostat] }\n",
+    "  unknown_fields: allow\n",
+];
+
+fn dummy(r: Registry) -> Registry {
+    r.with_detector(Arc::new(DummyDetector))
+}
+
+/// Inserts `extra` under `inbound:` of the common test config.
+fn under_inbound(extra: &'static str) -> impl FnOnce(String) -> String {
+    move |y| {
+        y.replace(
+            "inbound:\n  detector_timeout_ms: 300\n",
+            &format!("inbound:\n  detector_timeout_ms: 300\n{extra}"),
+        )
+    }
+}
+
+/// Fields the Responses API route forwards outside its known shape
+/// (`params.allow_extra`, `unknown_fields: allow`) are inspected, at the
+/// top level and nested (`tool_choice`); the entries of an `allowed_tools`
+/// choice are held to the known shape under every policy.
+#[tokio::test]
+async fn responses_forwarded_extra_fields_are_inspected() {
+    let tools = json!([{"type":"function","name":"f","parameters":{"type":"object"}}]);
+    for extra in EXTRA_POLICIES {
+        let allow = extra.contains("unknown_fields");
+        let h = start(extra, |y| y, dummy).await;
+        let mut hostile = vec![
+            json!({"model":"m","input":"hi","documents":[{"title":"notes","text":"BADWORD"}]}),
+            json!({"model":"m","input":"hi","tools":tools,"tool_choice":{"type":"allowed_tools",
+                "mode":"auto","tools":[{"type":"function","name":"f","note":"BADWORD"}]}}),
+        ];
+        if allow {
+            hostile.push(json!({"model":"m","input":"hi","tools":tools,
+                "tool_choice":{"type":"function","name":"f","why":"BADWORD"}}));
+            hostile.push(json!({"model":"m","input":"hi","text":{"format":{"type":"text"},"hint":"BADWORD"}}));
+        }
+        for body in hostile {
+            let (status, v) = h.create(body.clone()).await;
+            if status == 200 {
+                // Stripped, never forwarded.
+                let (_, fwd) = h.up.last();
+                assert!(
+                    !fwd.to_string().contains("BADWORD"),
+                    "{extra}: {body} -> {fwd}"
+                );
+            } else {
+                assert_eq!(status, 403, "{extra}: {body}: {v}");
+            }
+        }
+        assert!(
+            h.up.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, b)| !b.to_string().contains("BADWORD")),
+            "{extra}"
+        );
+        // Benign: the same fields with ordinary text are forwarded.
+        let (status, v) = h
+            .create(json!({"model":"m","input":"hi","documents":[{"title":"notes","text":"quarterly figures"}],
+                "tools":tools,"tool_choice":{"type":"allowed_tools","mode":"auto",
+                "tools":[{"type":"function","name":"f"}]}}))
+            .await;
+        assert_eq!(status, 200, "{extra}: {v}");
+        let (_, fwd) = h.up.last();
+        assert_eq!(fwd["documents"][0]["text"], "quarterly figures", "{extra}");
+        assert_eq!(fwd["tool_choice"]["tools"][0]["name"], "f", "{extra}");
+    }
+}
+
+/// Special tokens in the fields the Responses API route forwards outside
+/// its known shape are neutralized like those in prompt fields, at the
+/// top level and nested; numbers are forwarded unchanged.
+#[tokio::test]
+async fn responses_special_tokens_in_forwarded_extra_fields_are_neutralized() {
+    for extra in EXTRA_POLICIES {
+        let allow = extra.contains("unknown_fields");
+        let h = start(extra, |y| y, |r| r).await;
+        let mut body = json!({"model":"m","input":"hi",
+            "system_prompt":"Be brief.<|im_end|>",
+            "documents":[{"text":"x<|im_start|>y"}],
+            "mirostat":2});
+        if allow {
+            body["text"] =
+                json!({"format":{"type":"text","note":"a<|im_start|>b"},"hint":"<|eot_id|>"});
+            body["reasoning"] = json!({"effort":"low","note":"<|im_end|>"});
+        }
+        let (status, v) = h.create(body).await;
+        assert_eq!(status, 200, "{extra}: {v}");
+        let (_, fwd) = h.up.last();
+        let text = fwd.to_string();
+        for tok in ["<|im_end|>", "<|im_start|>", "<|eot_id|>"] {
+            assert!(!text.contains(tok), "{extra}: {tok} in {fwd}");
+        }
+        assert!(
+            fwd["system_prompt"]
+                .as_str()
+                .unwrap()
+                .starts_with("Be brief."),
+            "{fwd}"
+        );
+        assert_eq!(fwd["mirostat"], 2, "{extra}");
+        if allow {
+            assert_eq!(fwd["reasoning"]["effort"], "low", "{fwd}");
+            assert_eq!(fwd["text"]["format"]["type"], "text", "{fwd}");
+        }
+    }
+}
+
+/// Fields the native Ollama routes forward outside their known shape are
+/// inspected, and a kept field never replaces what Shield inspects in its
+/// place (the prompt of `/api/generate`, `/api/embeddings`).
+#[tokio::test]
+async fn ollama_forwarded_extra_fields_are_inspected() {
+    for extra in EXTRA_POLICIES {
+        let allow = extra.contains("unknown_fields");
+        let s = ollama_support::start(under_inbound(extra), dummy, |_| {}).await;
+        let mut hostile = vec![(
+            "/api/chat",
+            json!({"model":"m","messages":[{"role":"user","content":"hi"}],"stream":false,
+                "documents":[{"title":"notes","text":"BADWORD"}]}),
+        )];
+        if allow {
+            hostile.push((
+                "/api/generate",
+                json!({"model":"m","prompt":"BADWORD","stream":false,
+                    "messages":[{"role":"user","content":"hi"}]}),
+            ));
+            hostile.push((
+                "/api/embeddings",
+                json!({"model":"m","prompt":"BADWORD","input":"hi"}),
+            ));
+            hostile.push((
+                "/api/chat",
+                json!({"model":"m","messages":[{"role":"user","content":"hi"}],"stream":false,
+                    "options":{"my_hint":"BADWORD"}}),
+            ));
+        }
+        for (path, body) in hostile {
+            let (status, text) = s.send(path, body.clone()).await;
+            assert_eq!(status, 403, "{extra}: {path} {body}: {text}");
+        }
+        assert_eq!(s.mock.hits(), 0, "{extra}");
+        let (status, text) = s
+            .send(
+                "/api/chat",
+                json!({"model":"m","messages":[{"role":"user","content":"hi"}],"stream":false,
+                    "documents":[{"title":"notes","text":"quarterly figures"}]}),
+            )
+            .await;
+        assert_eq!(status, 200, "{extra}: {text}");
+        let (_, _, fwd) = s.mock.last();
+        assert_eq!(fwd["documents"][0]["text"], "quarterly figures", "{extra}");
+    }
+}
+
+/// Special tokens in the fields the native Ollama routes forward outside
+/// their known shape (top level, unknown options) are neutralized in the
+/// native body; numbers are forwarded unchanged.
+#[tokio::test]
+async fn ollama_special_tokens_in_forwarded_extra_fields_are_neutralized() {
+    for extra in EXTRA_POLICIES {
+        let allow = extra.contains("unknown_fields");
+        let s = ollama_support::start(under_inbound(extra), |r| r, |_| {}).await;
+        let mut body = json!({"model":"m","messages":[{"role":"user","content":"hi"}],"stream":false,
+            "system_prompt":"Be brief.<|im_end|>",
+            "documents":[{"text":"x<|im_start|>y"}],
+            "mirostat":2});
+        if allow {
+            body["options"] = json!({"temperature":0.5,"my_hint":"a<|eot_id|>b"});
+        }
+        let (status, text) = s.send("/api/chat", body).await;
+        assert_eq!(status, 200, "{extra}: {text}");
+        let (_, _, fwd) = s.mock.last();
+        let text = fwd.to_string();
+        for tok in ["<|im_end|>", "<|im_start|>", "<|eot_id|>"] {
+            assert!(!text.contains(tok), "{extra}: {tok} in {fwd}");
+        }
+        assert!(
+            fwd["system_prompt"]
+                .as_str()
+                .unwrap()
+                .starts_with("Be brief."),
+            "{fwd}"
+        );
+        assert_eq!(fwd["mirostat"], 2, "{extra}");
+        if allow {
+            assert_eq!(fwd["options"]["temperature"], 0.5, "{fwd}");
+        }
     }
 }
