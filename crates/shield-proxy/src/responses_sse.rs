@@ -50,7 +50,7 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use crate::quota::StreamMeter;
 use crate::request::Endpoint;
-use crate::response::{inspect_identifier, ResponseTracker};
+use crate::response::{inspect_identifier, ResponseTracker, MAX_STREAM_CHOICES, MAX_TOOL_CALLS};
 use crate::responses_api::{builtin_item_allowed, Fwd};
 use crate::responses_out::{
     call_args, call_item, call_namespace, chat_usage, item_passes, message_item, message_texts,
@@ -151,6 +151,10 @@ struct Forward {
     /// Most bytes kept, as for a buffered answer
     /// (`upstream.max_response_mb`).
     limit: usize,
+    /// Items opened that are not function calls (dropped ones included),
+    /// and function-call items: see [`Forward::ensure`].
+    opened_items: usize,
+    opened_calls: usize,
 }
 
 impl Stream for Forward {
@@ -445,9 +449,13 @@ impl Forward {
         }
     }
 
-    /// Starts tracking an item (emitting its creation chunk).
+    /// Starts tracking an item (emitting its creation chunk). The records
+    /// kept per item are bounded like the per-choice and per-call state
+    /// of the inspector ([`MAX_STREAM_CHOICES`] items that are not
+    /// function calls, dropped ones included; [`MAX_TOOL_CALLS`] function
+    /// calls): an upstream that opens more ends the stream with an error.
     fn ensure(&mut self, idx: u64, item: &Map<String, Value>) {
-        if self.items.contains_key(&idx) {
+        if self.items.contains_key(&idx) || self.ended {
             return;
         }
         let kind = match item.get("type").and_then(Value::as_str).unwrap_or_default() {
@@ -457,6 +465,24 @@ impl Forward {
             t if builtin_item_allowed(&self.rcfg, t) => Kind::Other,
             _ => Kind::Dropped,
         };
+        let (opened, max) = if kind == Kind::Calls {
+            (&mut self.opened_calls, MAX_TOOL_CALLS)
+        } else {
+            (&mut self.opened_items, MAX_STREAM_CHOICES)
+        };
+        if *opened >= max {
+            tracing::warn!(
+                max,
+                "upstream Responses stream opens more output items than Shield keeps"
+            );
+            self.error_chunk(
+                "The model server sent more output items than this gateway accepts; the \
+                 response is incomplete.",
+                "upstream_response_too_large",
+            );
+            return;
+        }
+        *opened += 1;
         let mut track = Track::new(kind);
         match kind {
             Kind::Message | Kind::Reasoning => {
@@ -585,6 +611,9 @@ impl Forward {
         for (i, item) in output.iter().enumerate() {
             self.ensure(i as u64, item);
             self.reconcile(i as u64, item);
+        }
+        if self.ended {
+            return;
         }
         let open: Vec<u64> = self
             .items
@@ -1397,6 +1426,8 @@ pub(crate) fn stream_body<H: Send + 'static>(
         limit: usize::try_from(state.config().upstream.max_response_mb.max(1))
             .unwrap_or(usize::MAX)
             .saturating_mul(1024 * 1024),
+        opened_items: 0,
+        opened_calls: 0,
     };
     let request_id = ctx.request_id;
     let policy = ToolPolicy::with_cache(

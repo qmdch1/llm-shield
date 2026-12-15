@@ -482,3 +482,44 @@ async fn continuation_keeps_the_written_files() {
     assert_eq!(status, 200, "{v}");
     assert_eq!(v["status"], "completed", "{v}");
 }
+
+// ---------------------------------------------------------------- per-item stream state
+
+/// A Responses API stream keeps a record per output item, also for item
+/// types it drops: their number is bounded like the choices of a chat
+/// stream (an upstream that opens item after item ends with
+/// `response.failed`); a stream with a few dropped items completes.
+#[tokio::test]
+async fn responses_stream_item_records_are_bounded() {
+    let h = start("", |y| y, |r| r).await;
+    let events = |dropped: usize| -> Vec<Value> {
+        let mut v = vec![json!({"type":"response.created",
+            "response":{"id":"resp_up7","status":"in_progress","output":[]}})];
+        for i in 0..dropped {
+            v.push(json!({"type":"response.output_item.added","output_index":i,
+                "item":{"type":"web_search_call","id":format!("ws_{i}"),"status":"in_progress"}}));
+        }
+        let m = dropped;
+        v.push(json!({"type":"response.output_item.added","output_index":m,
+            "item":{"type":"message","id":"m","role":"assistant","status":"in_progress","content":[]}}));
+        v.push(json!({"type":"response.output_text.delta","output_index":m,"content_index":0,"delta":"Hi"}));
+        v.push(json!({"type":"response.output_item.done","output_index":m,
+            "item":{"type":"message","id":"m","role":"assistant","status":"completed","content":[]}}));
+        v.push(json!({"type":"response.completed",
+            "response":{"id":"resp_up7","status":"completed","output":[]}}));
+        v
+    };
+    h.up.set_events(events(5000));
+    let (status, ev, raw) = h
+        .stream(CLIENT_KEY, json!({"model":"m","input":"hi"}))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(last(&ev)["type"], "response.failed", "{raw}");
+
+    h.up.set_events(events(10));
+    let (status, ev, raw) = h
+        .stream(CLIENT_KEY, json!({"model":"m","input":"hi"}))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(last(&ev)["type"], "response.completed", "{raw}");
+}
