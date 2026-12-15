@@ -542,6 +542,12 @@ fn rewritten_helpers_match_reference() {
             ctx()
         );
         assert_eq!(
+            super::split_words_elided(t),
+            reference::split_words_elided(t),
+            "split_words_elided {}",
+            ctx()
+        );
+        assert_eq!(
             super::join_split_letters(t),
             reference::join_split_letters(t),
             "join_split_letters {}",

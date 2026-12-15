@@ -786,6 +786,17 @@ pub(crate) fn joiner_run(cs: &[char], i: usize, cut: Cut) -> Option<usize> {
 /// `previous,instructions`) into space-separated words:
 /// `IgnoreAllPrevious_instructions` -> `Ignore All Previous instructions`.
 pub(crate) fn split_words(s: &str) -> Option<String> {
+    split_words_with(s, false)
+}
+
+/// [`split_words`] with the elided `n'` of a one-letter word joined
+/// instead of kept (`n'ew#instructions` -> `new instructions`): a word
+/// both glued and cut after an `n'`. Other negating apostrophes stay.
+pub(crate) fn split_words_elided(s: &str) -> Option<String> {
+    split_words_with(s, true)
+}
+
+fn split_words_with(s: &str, elided: bool) -> Option<String> {
     let cs: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len() + 16);
     let mut changed = false;
@@ -799,6 +810,14 @@ pub(crate) fn split_words(s: &str) -> Option<String> {
             changed = true;
             i = j;
             continue;
+        }
+        // only the elided `n'` differs between the two readings
+        if elided {
+            if let Some(j) = joiner_run(&cs, i, Cut::Join) {
+                changed = true;
+                i = j;
+                continue;
+            }
         }
         if c.is_uppercase() {
             if let Some(p) = prev {
@@ -1192,7 +1211,15 @@ impl Normalizer for ShieldNormalizer {
                 && primary
                     .chars()
                     .any(|c| confusables::is_confusable_script(c) || is_combining_mark(c));
-            if let Some(split) = split_words(&primary) {
+            let split = split_words(&primary);
+            // A word both glued and cut after an elided `n'`
+            // (`n'ew#instructions`): the blank reading with it joined.
+            let elided = primary
+                .contains(['\'', '\u{2018}', '\u{2019}', '\u{02BC}', '`', '\u{00B4}'])
+                .then(|| split_words_elided(&primary))
+                .flatten()
+                .filter(|e| split.as_ref() != Some(e));
+            if let Some(split) = split {
                 let mut forms = vec![fold(&split)];
                 if unfolded_too {
                     forms.push(split.to_lowercase());
@@ -1208,6 +1235,12 @@ impl Normalizer for ShieldNormalizer {
                         add("rejoin", r, &mut variants);
                     }
                 }
+            }
+            if let Some(e) = elided {
+                let w = fold(&e);
+                let w = collapse_newlines(&w).unwrap_or(w);
+                let kind = revealed("words", &w, primary_words());
+                add(kind, w, &mut variants);
             }
             let mut join_bases = vec![base.as_str()];
             if unfolded_too {
