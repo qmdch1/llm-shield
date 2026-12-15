@@ -554,6 +554,12 @@ fn rewritten_helpers_match_reference() {
             ctx()
         );
         assert_eq!(
+            super::join_letter_lines(t),
+            reference::join_letter_lines(t),
+            "join_letter_lines {}",
+            ctx()
+        );
+        assert_eq!(
             super::skeleton(t),
             reference::skeleton(t),
             "skeleton {}",

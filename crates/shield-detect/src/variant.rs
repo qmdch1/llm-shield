@@ -43,6 +43,7 @@ pub fn is_decoded(kind: &str) -> bool {
             | "kbd"
             | "split"
             | "nl"
+            | "lines"
             | "words"
             | "join"
             | "fuzzy"

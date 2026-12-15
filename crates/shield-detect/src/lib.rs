@@ -35,6 +35,7 @@ pub mod normalize;
 pub mod rules;
 pub mod special_tokens;
 pub mod structure;
+pub mod transcribed;
 pub mod uniclass;
 pub mod util;
 pub mod variant;
