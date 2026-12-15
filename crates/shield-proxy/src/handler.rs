@@ -89,7 +89,7 @@ use shield_core::{
 use uuid::Uuid;
 
 use crate::auth::AuthOutcome;
-use crate::client_ip::{in_nets, resolve_source};
+use crate::client_ip::{in_nets, resolve_source_checked};
 use crate::error::ApiError;
 use crate::origin::{BrowserGuard, Rejection};
 
@@ -965,7 +965,20 @@ async fn handle_inner(
     let peer = peer_of(&req);
     let path = req.uri().path().to_string();
     let method = req.method().clone();
-    let mut source = resolve_source(peer, req.headers(), &cfg.auto_block.trusted_proxies);
+    let (mut source, unresolved) =
+        resolve_source_checked(peer, req.headers(), &cfg.auto_block.trusted_proxies);
+    if unresolved {
+        if let Some(n) = FORWARDED_LOG.admit() {
+            tracing::warn!(
+                suppressed = n,
+                proxy = %source.peer_ip,
+                "a trusted proxy sent an X-Forwarded-For entry that is not an address \
+                 (such as `unknown`): the client is unknown, so the request does not pass \
+                 inbound.ip_allow or a key's allowed_ips on the proxy's behalf; configure the \
+                 proxy to send the client address (Squid: forwarded_for on)"
+            );
+        }
+    }
     let mut cx = Ctx {
         state,
         request_id,
@@ -988,8 +1001,13 @@ async fn handle_inner(
     // Both the (XFF-derived) client and the peer must be allowed: a client
     // behind a trusted proxy cannot choose an allowlisted address, and a
     // direct peer cannot pass on a forged client address alone.
+    // A client a trusted proxy could not name (an unreadable
+    // `X-Forwarded-For` entry) is not inside the list on the proxy's
+    // behalf.
     let not_allowed = !ib.ip_allow.is_empty()
-        && !(in_nets(&source.client_ip, &ib.ip_allow) && in_nets(&source.peer_ip, &ib.ip_allow));
+        && (unresolved
+            || !(in_nets(&source.client_ip, &ib.ip_allow)
+                && in_nets(&source.peer_ip, &ib.ip_allow)));
     if denied || not_allowed {
         cx.transport_event(
             Category::Other("ip_denied".into()),
@@ -1294,7 +1312,7 @@ async fn handle_inner(
     // forwarded address behind a trusted proxy); a request without
     // connection info has no known address, so a key with networks fails
     // closed there.
-    let client = (!source.peer_ip.is_unspecified()).then_some(source.client_ip);
+    let client = (!source.peer_ip.is_unspecified() && !unresolved).then_some(source.client_ip);
     let mut jwt_user = None;
     let outcome = match (
         &state.inner.jwt,
@@ -3280,6 +3298,8 @@ impl LogLimiter {
 /// Rate limit of upstream failure log lines (error bodies, encodings, the
 /// response budget). Process-wide: it only shapes the log.
 pub(crate) static UPSTREAM_LOG: LogLimiter = LogLimiter::new();
+/// Warnings about unreadable `X-Forwarded-For` entries of trusted proxies.
+static FORWARDED_LOG: LogLimiter = LogLimiter::new();
 
 /// `b` as one short log-safe line: invalid UTF-8 and control characters
 /// replaced, whitespace collapsed, cut at `max` bytes.

@@ -523,3 +523,78 @@ async fn responses_stream_item_records_are_bounded() {
     assert_eq!(status, 200);
     assert_eq!(last(&ev)["type"], "response.completed", "{raw}");
 }
+
+// ---------------------------------------------------------------- unreadable X-Forwarded-For
+
+const TRUST_LOCAL_PROXY: &str = "auto_block:\n  trusted_proxies: [\"127.0.0.1/32\"]\n";
+
+async fn chat_from(s: &crate::common::Shield, xff: Option<&str>) -> u16 {
+    let mut rb = s.post("/v1/chat/completions");
+    if let Some(x) = xff {
+        rb = rb.header("x-forwarded-for", x);
+    }
+    rb.json(&crate::common::chat_body("hi", false))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+/// A trusted proxy that writes an entry that is not an address
+/// (`unknown`, as Squid does, an empty item, garbage) leaves the client
+/// unknown: the request keeps the proxy's address as its identity (rate
+/// limits, records) but does not pass `ip_allow` or a key's networks on the
+/// proxy's behalf (the proxy is inside them, the client may not be). A
+/// deployment without these lists keeps working, and a header that is
+/// absent stays the proxy's own request.
+#[tokio::test]
+async fn unreadable_forwarded_for_gains_no_allowance() {
+    let unreadable = [
+        "unknown",
+        "garbage!",
+        "",
+        ", unknown",
+        "203.0.113.7, unknown",
+    ];
+    // ip_allow lists the proxy.
+    let s = crate::common::start(
+        |y| {
+            y.replace("inbound:\n", "inbound:\n  ip_allow: [\"127.0.0.1/32\"]\n")
+                + TRUST_LOCAL_PROXY
+        },
+        |r| r,
+    )
+    .await;
+    assert_eq!(chat_from(&s, None).await, 200);
+    assert_eq!(chat_from(&s, Some("127.0.0.1")).await, 200);
+    assert_eq!(chat_from(&s, Some("203.0.113.7")).await, 403);
+    for x in unreadable {
+        assert_eq!(chat_from(&s, Some(x)).await, 403, "{x:?}");
+    }
+    // A key restricted to the proxy's network.
+    let s = crate::common::start(
+        |y| {
+            let line = format!("      key: \"{CLIENT_KEY}\"\n");
+            assert!(y.contains(&line), "{y}");
+            y.replacen(
+                &line,
+                &format!("{line}      allowed_ips: [\"127.0.0.0/8\"]\n"),
+                1,
+            ) + TRUST_LOCAL_PROXY
+        },
+        |r| r,
+    )
+    .await;
+    assert_eq!(chat_from(&s, None).await, 200);
+    assert_eq!(chat_from(&s, Some("127.0.0.9")).await, 200);
+    for x in unreadable {
+        assert_eq!(chat_from(&s, Some(x)).await, 401, "{x:?}");
+    }
+    // Without such lists nothing changes.
+    let s = crate::common::start(|y| y + TRUST_LOCAL_PROXY, |r| r).await;
+    for x in unreadable {
+        assert_eq!(chat_from(&s, Some(x)).await, 200, "{x:?}");
+    }
+    assert_eq!(chat_from(&s, None).await, 200);
+}
