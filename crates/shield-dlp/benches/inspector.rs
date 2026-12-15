@@ -123,6 +123,21 @@ fn bench(c: &mut Criterion) {
         });
     }
     g.finish();
+
+    // Hostile inputs for the decoding pass, streamed and whole.
+    let mut g = c.benchmark_group("dlp_decode_worst/full_redact");
+    for (name, text) in inputs::decode_worst(64 * 1024) {
+        g.throughput(Throughput::Bytes(text.len() as u64));
+        let chunks = inputs::token_chunks(&text, 7);
+        g.bench_with_input(BenchmarkId::new("stream", name), &chunks, |b, ch| {
+            b.iter(|| run(f, &cx, black_box(ch)))
+        });
+        let whole = vec![text];
+        g.bench_with_input(BenchmarkId::new("whole", name), &whole, |b, ch| {
+            b.iter(|| run(f, &cx, black_box(ch)))
+        });
+    }
+    g.finish();
 }
 
 criterion_group! {

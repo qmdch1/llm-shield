@@ -932,6 +932,12 @@ fn find_tolerant(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Vec<Cand> {
 
 /// Finds all candidates of the enabled kinds starting at or after `from`.
 pub fn find_all(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Vec<Cand> {
+    find_all_at(kinds, buf, from, 0)
+}
+
+/// [`find_all`] in text `depth` encoded layers deep (see
+/// [`crate::decoded`]).
+fn find_all_at(kinds: &HashSet<Kind>, buf: &str, from: usize, depth: u8) -> Vec<Cand> {
     let mut out = find_strict(kinds, buf, from);
     for c in find_tolerant(kinds, buf, from) {
         if !out
@@ -941,7 +947,53 @@ pub fn find_all(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Vec<Cand> {
             out.push(c);
         }
     }
+    find_decoded(kinds, buf, from, depth, &mut out);
     out
+}
+
+/// Registration and card numbers written base64- or hex-encoded: the
+/// encoded run is a candidate when its decoded text holds one whose check
+/// digits pass ([`Cand::high_confidence`]); it is masked as a whole with
+/// the mask of the plain value.
+fn find_decoded(kinds: &HashSet<Kind>, buf: &str, from: usize, depth: u8, out: &mut Vec<Cand>) {
+    if depth >= crate::decoded::MAX_DEPTH {
+        return;
+    }
+    let want: HashSet<Kind> = [Kind::Rrn, Kind::Card]
+        .into_iter()
+        .filter(|k| kinds.contains(k))
+        .collect();
+    if want.is_empty() {
+        return;
+    }
+    let found = crate::decoded::find(
+        buf,
+        from,
+        true,
+        crate::decoded::Forms {
+            encoded: true,
+            spaced: false,
+            reversed: false,
+        },
+        &[],
+    );
+    for d in found.list {
+        if out.iter().any(|o| o.start < d.end && d.start < o.end) {
+            continue;
+        }
+        let best = find_all_at(&want, &d.text, 0, depth + 1)
+            .into_iter()
+            .filter(Cand::high_confidence)
+            .max_by_key(|c| c.prio);
+        if let Some(c) = best {
+            out.push(Cand {
+                start: d.start,
+                end: d.end,
+                reach: d.end,
+                ..c
+            });
+        }
+    }
 }
 
 fn find_strict(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Vec<Cand> {
@@ -1481,10 +1533,11 @@ impl Scanner for PiiScanner {
         } else {
             let a = trailing_run_start(buf, 320, |c| !c.is_whitespace());
             let b = digit_tail_start(buf);
-            match (a, b) {
-                (Some(x), Some(y)) => Some(x.min(y)),
-                (x, y) => x.or(y),
-            }
+            // a number may be written encoded (see [`find_decoded`])
+            let c = (self.kinds.contains(&Kind::Rrn) || self.kinds.contains(&Kind::Card))
+                .then(|| crate::decoded::hold_from(buf))
+                .flatten();
+            [a, b, c].into_iter().flatten().min()
         };
         Scan { hits, open_from }
     }

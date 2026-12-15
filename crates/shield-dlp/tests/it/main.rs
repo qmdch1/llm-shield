@@ -4,6 +4,7 @@ mod code;
 mod coding_output;
 mod ctrl;
 mod detectors;
+mod encoded;
 mod hardening;
 mod prompt_dlp;
 mod proxy_tool_args;

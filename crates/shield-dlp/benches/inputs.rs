@@ -195,3 +195,27 @@ pub fn tricky() -> Vec<String> {
 fn hex_str(s: &str) -> String {
     s.bytes().map(|b| format!("{b:02x}")).collect()
 }
+
+/// Worst cases of the decoding pass (`src/decoded.rs`), about `bytes`
+/// bytes each: one unbroken base64 run of text (every byte decoded and
+/// scanned), the same wrapped at 76 chars like MIME, many short runs of
+/// text that decode, and one long line of one-character tokens.
+pub fn decode_worst(bytes: usize) -> Vec<(&'static str, String)> {
+    use base64::Engine;
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+    let plain = response_clean(bytes * 3 / 4);
+    let one_run = b64(&plain);
+    let wrapped: String = one_run
+        .as_bytes()
+        .chunks(76)
+        .map(|c| format!("{}\n", String::from_utf8_lossy(c)))
+        .collect();
+    let short = "aGVsbG8gd29ybGQgaGVsbG8= ".repeat(bytes / 25);
+    let spaced = "a b c d e f g h ".repeat(bytes / 16);
+    vec![
+        ("b64_one_run", one_run),
+        ("b64_mime", wrapped),
+        ("b64_short_runs", short),
+        ("letter_spaced", spaced),
+    ]
+}

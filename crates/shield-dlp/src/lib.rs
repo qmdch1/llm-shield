@@ -11,6 +11,7 @@ pub mod canary;
 pub mod code;
 pub mod codectx;
 pub mod ctrl;
+pub(crate) mod decoded;
 pub mod engine;
 pub mod examples;
 pub mod exfil;
