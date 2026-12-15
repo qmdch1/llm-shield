@@ -105,7 +105,9 @@ use crate::error::ApiError;
 use crate::request::{
     estimate_tokens, Limits, Prepared, Rejection, Segment, REQUEST_PARAM_ROLE, TOOL_DEFINITION_ROLE,
 };
-use crate::responses_store::{entries_of, valid_id, Binding, History, Lookup, Role, Store};
+use crate::responses_store::{
+    entries_of, valid_id, Binding, History, Lookup, Role, Store, ToolContext,
+};
 
 /// The creation route.
 pub(crate) const CREATE_PATH: &str = "/v1/responses";
@@ -409,6 +411,9 @@ const TEXT_FIELDS: &[&str] = &["format", "verbosity"];
 const FORMAT_FIELDS: &[&str] = &["type", "name", "schema", "description", "strict"];
 const REASONING_FIELDS: &[&str] = &["effort", "summary", "generate_summary"];
 const STREAM_OPTIONS_FIELDS: &[&str] = &["include_obfuscation"];
+/// `tool_choice` naming a function (also an entry of `allowed_tools`).
+const TOOL_CHOICE_FUNCTION_FIELDS: &[&str] = &["type", "name", "namespace"];
+const TOOL_CHOICE_ALLOWED_FIELDS: &[&str] = &["type", "mode", "tools"];
 
 const MAX_TOOLS: usize = 128;
 const MAX_INCLUDE: usize = 32;
@@ -448,6 +453,8 @@ pub(crate) struct Native {
     /// Stored history of the continued response (inspected in front of
     /// this turn).
     prior: History,
+    /// Stored tool context of the continued response.
+    prior_tools: Option<Arc<ToolContext>>,
     /// The view's message 0 is the client's `instructions` (never part of
     /// the stored history: the model server does not carry them over).
     instructions_msg: bool,
@@ -467,6 +474,11 @@ pub(crate) struct Fwd {
     /// output text is added once the client got it
     /// ([`crate::responses_store::Store::set_output`]).
     pub history: History,
+    /// The tool guard's context after this turn's input (the chain's plus
+    /// this request's; `None` with the guard off); the output's calls are
+    /// added once the client got them
+    /// ([`crate::toolguard::add_output_calls`]).
+    pub tools: Option<Arc<ToolContext>>,
 }
 
 impl Fwd {
@@ -483,6 +495,7 @@ impl Fwd {
             previous: self.previous.clone(),
             decoy: self.decoy.clone(),
             history: self.history.clone(),
+            tools: self.tools.clone(),
         }
     }
 }
@@ -931,13 +944,16 @@ pub(crate) fn translate(
                     note(&mut tx.unknown, k.clone());
                 }
             }
-            UnknownFieldsPolicy::Allow => {
-                // Forwarded, so inspected like request parameters.
-                for k in &unknown {
-                    push_line(&mut tx.param_text, k);
-                    collect_strings(&body[k], &mut tx.param_text);
-                }
-            }
+            UnknownFieldsPolicy::Allow => {}
+        }
+    }
+    // What is left outside the known fields (`unknown_fields: allow`,
+    // `params.allow_extra`) is forwarded, so inspected like request
+    // parameters.
+    for (k, v) in body.iter() {
+        if !FIELDS.contains(&k.as_str()) {
+            push_line(&mut tx.param_text, k);
+            collect_strings(v, &mut tx.param_text);
         }
     }
 
@@ -1009,6 +1025,7 @@ pub(crate) fn translate(
         }
     };
     let mut prior = History::new();
+    let mut prior_tools = None;
     let previous = match body.get("previous_response_id") {
         None | Some(Value::Null) => None,
         Some(Value::String(id)) => {
@@ -1026,6 +1043,7 @@ pub(crate) fn translate(
                 Lookup::Owned(b) => {
                     let shield = id.clone();
                     prior = b.history;
+                    prior_tools = b.tools;
                     body.insert("previous_response_id".into(), Value::String(b.upstream));
                     Some(shield)
                 }
@@ -1083,10 +1101,37 @@ pub(crate) fn translate(
             msgs.push(m);
         }
         Some(Value::Array(items)) => {
-            let mut keep = Vec::with_capacity(items.len());
+            let mut keep = Vec::with_capacity(items.len().min(cfg.max_messages));
             for mut item in std::mem::take(items) {
                 if input_item(&mut tx, &mut item, &mut msgs)? {
                     keep.push(item);
+                }
+                // The view's bounds (`inbound.max_messages`, tool calls of
+                // one assistant message) are enforced while it is built:
+                // every view message costs about a kilobyte, so a body of
+                // tiny items must not be translated whole first.
+                if msgs.msgs.len() > cfg.max_messages {
+                    return Err(reject(
+                        "too_many_messages",
+                        "max_messages",
+                        Category::ResourceAbuse,
+                        format!(
+                            "Too many messages: the input items make more than {} (the limit \
+                             is {}: inbound.max_messages).",
+                            cfg.max_messages, cfg.max_messages
+                        ),
+                    )
+                    .into());
+                }
+                if msgs.msgs.last().is_some_and(|m| m.calls.len() > MAX_TOOLS) {
+                    return Err(invalid(
+                        "invalid_tool_calls",
+                        format!(
+                            "Too many consecutive function_call items: at most {MAX_TOOLS} \
+                             belong to one assistant turn."
+                        ),
+                    )
+                    .into());
                 }
             }
             *items = keep;
@@ -1407,6 +1452,7 @@ pub(crate) fn translate(
         stripped_owned: tx.owned,
         stripped_unknown: tx.unknown,
         prior,
+        prior_tools,
         instructions_msg,
         body,
     };
@@ -1809,9 +1855,9 @@ fn tool_choice(tx: &mut Tx<'_>, v: &mut Value) -> Result<Option<Value>, Rejectio
                 .unwrap_or_default()
                 .to_string();
             let mut text = String::new();
-            match ty.as_str() {
+            let out = match ty.as_str() {
                 "function" => {
-                    tx.keys(o, &["type", "name", "namespace"], "tool_choice", &mut text)?;
+                    tx.keys(o, TOOL_CHOICE_FUNCTION_FIELDS, "tool_choice", &mut text)?;
                     opt_token(o, "namespace", "tool_choice.namespace")?;
                     let name = o.get("name").and_then(Value::as_str).ok_or_else(bad)?;
                     clean(name)?;
@@ -1820,7 +1866,7 @@ fn tool_choice(tx: &mut Tx<'_>, v: &mut Value) -> Result<Option<Value>, Rejectio
                     ))
                 }
                 "allowed_tools" => {
-                    tx.keys(o, &["type", "mode", "tools"], "tool_choice", &mut text)?;
+                    tx.keys(o, TOOL_CHOICE_ALLOWED_FIELDS, "tool_choice", &mut text)?;
                     let mode = match o.get("mode").and_then(Value::as_str) {
                         Some(m @ ("auto" | "required")) => m.to_string(),
                         _ => return Err(bad()),
@@ -1828,30 +1874,58 @@ fn tool_choice(tx: &mut Tx<'_>, v: &mut Value) -> Result<Option<Value>, Rejectio
                     let Some(Value::Array(tools)) = o.get_mut("tools") else {
                         return Err(bad());
                     };
+                    if tools.len() > MAX_TOOLS {
+                        return Err(bad());
+                    }
                     let mut keep = Vec::with_capacity(tools.len());
                     for t in std::mem::take(tools) {
-                        let t_ty = t.get("type").and_then(Value::as_str).unwrap_or_default();
+                        let Value::Object(mut t) = t else {
+                            return Err(bad());
+                        };
+                        let t_ty = t
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
                         if t_ty == "function" {
+                            // Held to the known shape like every other
+                            // forwarded object (its unknown keys follow
+                            // `unknown_fields`, their text inspected).
+                            tx.keys(
+                                &mut t,
+                                TOOL_CHOICE_FUNCTION_FIELDS,
+                                "tool_choice.tools[]",
+                                &mut text,
+                            )?;
                             clean(t.get("name").and_then(Value::as_str).ok_or_else(bad)?)?;
-                            keep.push(t);
-                        } else if tx.builtin_allowed(t_ty) {
-                            keep.push(t);
+                            keep.push(Value::Object(t));
+                        } else if tx.builtin_allowed(&t_ty) {
+                            // An allowed built-in tool's settings: inspected
+                            // like its entry in `tools`.
+                            collect_strings(&Value::Object(t.clone()), &mut text);
+                            keep.push(Value::Object(t));
                         } else {
-                            let t_ty = t_ty.to_string();
                             tx.refuse_tool(&t_ty, "tool_choice.tools[]")?;
                         }
                     }
                     *tools = keep;
                     Ok(Some(Value::String(mode)))
                 }
-                t if !t.is_empty() && tx.builtin_allowed(t) => Ok(Some(Value::from("auto"))),
+                t if !t.is_empty() && tx.builtin_allowed(t) => {
+                    collect_strings(&Value::Object(o.clone()), &mut text);
+                    Ok(Some(Value::from("auto")))
+                }
                 "" => Err(bad()),
                 t => {
                     let t = t.to_string();
                     tx.refuse_tool(&t, "tool_choice")?;
                     Ok(None)
                 }
-            }
+            };
+            // Unknown keys kept under `allow` and built-in tool settings
+            // are forwarded: inspected with the request parameters.
+            push_line(&mut tx.param_text, &text);
+            out
         }
         _ => Err(bad()),
     }
@@ -2100,7 +2174,47 @@ impl Native {
         } else {
             &[]
         };
-        shield_detect::neutralize_request_except(&mut self.body, 0, trusted)
+        let n = shield_detect::neutralize_request_except(&mut self.body, 0, trusted);
+        n + usize::from(self.neutralize_extra())
+    }
+
+    /// Special tokens in what the body keeps outside the known shape
+    /// (`params.allow_extra`, `unknown_fields: allow`): the top-level
+    /// extras, unknown keys of `text`, `text.format`, `reasoning`,
+    /// `stream_options` and `tool_choice`, and the settings of built-in
+    /// tools named by `tool_choice` (`input`, `instructions` and `tools`
+    /// are prompt fields, rewritten whole). Returns whether anything
+    /// changed.
+    fn neutralize_extra(&mut self) -> bool {
+        use crate::request::{neutralize_entries, neutralize_nested};
+        let b = &mut self.body;
+        let mut changed = neutralize_entries(b, |k| FIELDS.contains(&k));
+        for (key, known) in [
+            ("text", TEXT_FIELDS),
+            ("reasoning", REASONING_FIELDS),
+            ("stream_options", STREAM_OPTIONS_FIELDS),
+        ] {
+            changed |= neutralize_nested(b, key, known);
+        }
+        if let Some(Value::Object(t)) = b.get_mut("text") {
+            changed |= neutralize_nested(t, "format", FORMAT_FIELDS);
+        }
+        let choice_known = |o: &Map<String, Value>| match o.get("type").and_then(Value::as_str) {
+            Some("function") => TOOL_CHOICE_FUNCTION_FIELDS,
+            Some("allowed_tools") => TOOL_CHOICE_ALLOWED_FIELDS,
+            _ => &["type"],
+        };
+        if let Some(Value::Object(tc)) = b.get_mut("tool_choice") {
+            let known = choice_known(tc);
+            changed |= neutralize_entries(tc, |k| known.contains(&k));
+            if let Some(Value::Array(list)) = tc.get_mut("tools") {
+                for t in list.iter_mut().filter_map(Value::as_object_mut) {
+                    let known = choice_known(t);
+                    changed |= neutralize_entries(t, |k| known.contains(&k));
+                }
+            }
+        }
+        changed
     }
 
     /// The inspected messages of this turn (after [`Native::complete`] and
@@ -2118,6 +2232,12 @@ impl Native {
             }
             Some((index, role, s.text.as_str()))
         }))
+    }
+
+    /// The tool context of the continued response (`None`: no
+    /// continuation, or none kept).
+    pub(crate) fn prior_tools(&self) -> Option<&Arc<ToolContext>> {
+        self.prior_tools.as_ref()
     }
 
     /// The bytes to forward: the native body plus what the pipeline added
@@ -2175,6 +2295,7 @@ impl Native {
                 decoy,
                 model,
                 history,
+                tools: None,
             },
         ))
     }
@@ -2207,6 +2328,52 @@ mod tests {
             .map_err(|r| r.rule_id.to_string())?;
         native.complete(&mut p).map_err(|r| r.rule_id.to_string())?;
         Ok((p, native))
+    }
+
+    /// The view's bounds are enforced while it is built: a body of tiny
+    /// input items is refused before it is translated whole (every view
+    /// message costs about a kilobyte: 300,000 one-character items made
+    /// about 260 MB before). Full-sized inputs still translate.
+    #[test]
+    fn input_items_are_bounded_while_translated() {
+        let cfg = InboundConfig::default();
+        let limits = Limits::from_config(&cfg);
+        let tr = |items: Vec<Value>| {
+            translate(
+                &store(),
+                json!({"model": "m", "input": items}),
+                &cfg,
+                &limits,
+                "key:k".into(),
+                uuid::Uuid::nil(),
+            )
+            .map(|(view, _)| view)
+            .map_err(|e| match e {
+                Refusal::Invalid(r) => r.rule_id,
+                Refusal::NotFound { .. } => "not_found",
+            })
+        };
+        let user = |n: usize| -> Vec<Value> {
+            (0..n)
+                .map(|_| json!({"role": "user", "content": "a"}))
+                .collect()
+        };
+        assert_eq!(tr(user(cfg.max_messages + 1)).err(), Some("max_messages"));
+        assert_eq!(tr(user(300_000)).err(), Some("max_messages"));
+        let view = tr(user(cfg.max_messages)).unwrap();
+        assert_eq!(view["messages"].as_array().unwrap().len(), cfg.max_messages);
+        // Function calls merge into one assistant message: at most
+        // MAX_TOOLS of them in a row.
+        let calls = |n: usize| -> Vec<Value> {
+            (0..n)
+                .map(|i| {
+                    json!({"type": "function_call", "call_id": format!("c{i}"),
+                    "name": "f", "arguments": "{}"})
+                })
+                .collect()
+        };
+        assert_eq!(tr(calls(MAX_TOOLS + 1)).err(), Some("invalid_tool_calls"));
+        assert!(run(json!({"model": "m", "input": calls(MAX_TOOLS)}), &cfg).is_ok());
     }
 
     fn texts(p: &Prepared) -> String {
@@ -2465,6 +2632,7 @@ mod tests {
                 previous: None,
                 decoy: None,
                 history: Vec::new(),
+                tools: None,
             },
         );
         let limits = Limits::from_config(&cfg);
@@ -2563,6 +2731,7 @@ mod tests {
                 previous: None,
                 decoy: None,
                 history,
+                tools: None,
             },
         );
     }

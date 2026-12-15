@@ -89,7 +89,7 @@ use shield_core::{
 use uuid::Uuid;
 
 use crate::auth::AuthOutcome;
-use crate::client_ip::{in_nets, resolve_source};
+use crate::client_ip::{in_nets, resolve_source_checked};
 use crate::error::ApiError;
 use crate::origin::{BrowserGuard, Rejection};
 
@@ -965,7 +965,20 @@ async fn handle_inner(
     let peer = peer_of(&req);
     let path = req.uri().path().to_string();
     let method = req.method().clone();
-    let mut source = resolve_source(peer, req.headers(), &cfg.auto_block.trusted_proxies);
+    let (mut source, unresolved) =
+        resolve_source_checked(peer, req.headers(), &cfg.auto_block.trusted_proxies);
+    if unresolved {
+        if let Some(n) = FORWARDED_LOG.admit() {
+            tracing::warn!(
+                suppressed = n,
+                proxy = %source.peer_ip,
+                "a trusted proxy sent an X-Forwarded-For entry that is not an address \
+                 (such as `unknown`): the client is unknown, so the request does not pass \
+                 inbound.ip_allow or a key's allowed_ips on the proxy's behalf; configure the \
+                 proxy to send the client address (Squid: forwarded_for on)"
+            );
+        }
+    }
     let mut cx = Ctx {
         state,
         request_id,
@@ -988,8 +1001,13 @@ async fn handle_inner(
     // Both the (XFF-derived) client and the peer must be allowed: a client
     // behind a trusted proxy cannot choose an allowlisted address, and a
     // direct peer cannot pass on a forged client address alone.
+    // A client a trusted proxy could not name (an unreadable
+    // `X-Forwarded-For` entry) is not inside the list on the proxy's
+    // behalf.
     let not_allowed = !ib.ip_allow.is_empty()
-        && !(in_nets(&source.client_ip, &ib.ip_allow) && in_nets(&source.peer_ip, &ib.ip_allow));
+        && (unresolved
+            || !(in_nets(&source.client_ip, &ib.ip_allow)
+                && in_nets(&source.peer_ip, &ib.ip_allow)));
     if denied || not_allowed {
         cx.transport_event(
             Category::Other("ip_denied".into()),
@@ -1294,7 +1312,7 @@ async fn handle_inner(
     // forwarded address behind a trusted proxy); a request without
     // connection info has no known address, so a key with networks fails
     // closed there.
-    let client = (!source.peer_ip.is_unspecified()).then_some(source.client_ip);
+    let client = (!source.peer_ip.is_unspecified() && !unresolved).then_some(source.client_ip);
     let mut jwt_user = None;
     let outcome = match (
         &state.inner.jwt,
@@ -2101,8 +2119,11 @@ async fn handle_inner(
     // 11. Forward.
     // Only the tool guard reads these (declared tools, session facts and
     // the D91 write history, which scans the whole conversation).
+    // A Responses API continuation brings the stored context of its
+    // earlier turns (the model server holds them, the request does not).
+    let prior_tools = resp_native.as_ref().and_then(|n| n.prior_tools().cloned());
     let mut request_tools = if tool_guard.enabled {
-        crate::toolguard::request_tools(&prepared.body)
+        crate::toolguard::request_tools_with(&prepared.body, prior_tools.as_deref())
     } else {
         None
     };
@@ -2127,7 +2148,14 @@ async fn handle_inner(
     // Responses API: the native body with the view's additions.
     let (body, responses_fwd) = match resp_native.take() {
         Some(n) => {
-            let (b, f) = n.finish(&prepared, request_tools.as_ref())?;
+            let (b, mut f) = n.finish(&prepared, request_tools.as_ref())?;
+            if tool_guard.enabled {
+                f.tools = Some(std::sync::Arc::new(crate::toolguard::context_after(
+                    request_tools.as_deref(),
+                    &prepared.body,
+                    prior_tools.as_deref(),
+                )));
+            }
             (b, Some(f))
         }
         None => (
@@ -2814,7 +2842,7 @@ async fn read_body(
     grace: Duration,
 ) -> Result<Bytes, BodyError> {
     let start = tokio::time::Instant::now();
-    let deadline = start + timeout;
+    let deadline = crate::clock::after(start, timeout);
     let mut stream = body.into_data_stream();
     let mut first: Option<Bytes> = None;
     let mut buf: Vec<u8> = Vec::new();
@@ -2825,7 +2853,7 @@ async fn read_body(
         // The instant at which `received` bytes fall below the floor.
         let slow_at = (min_rate_bps > 0).then(|| {
             let needed = Duration::from_millis(received.saturating_mul(1000) / min_rate_bps);
-            start + grace.max(needed)
+            crate::clock::after(start, grace.max(needed))
         });
         let rate_bound = slow_at.filter(|t| *t < deadline);
         sleep.as_mut().reset(rate_bound.unwrap_or(deadline));
@@ -3027,6 +3055,29 @@ pub(crate) fn secs(s: u64) -> Option<Duration> {
     (s > 0).then(|| Duration::from_secs(s))
 }
 
+/// The deadlines of an upstream request started at `started`: (response
+/// headers, body). A stream waits `upstream.timeout_s` for its headers and
+/// `max_stream_s` in all; a buffered answer `max_response_s` (at least
+/// `timeout_s`) for both. Configured values too large to add are "never"
+/// ([`crate::clock::after`]).
+pub(crate) fn upstream_deadlines(
+    up: &shield_config::UpstreamConfig,
+    started: tokio::time::Instant,
+    stream: bool,
+) -> (Option<tokio::time::Instant>, Option<tokio::time::Instant>) {
+    let at = |d: Duration| crate::clock::after(started, d);
+    if stream {
+        (
+            Some(at(Duration::from_secs(up.timeout_s))),
+            secs(up.max_stream_s).map(at),
+        )
+    } else {
+        let total = secs(up.max_response_s).map(|d| d.max(Duration::from_secs(up.timeout_s)));
+        let deadline = total.map(at);
+        (deadline, deadline)
+    }
+}
+
 /// Sends `rb`, waiting for the response headers until `deadline`.
 pub(crate) async fn send_until(
     rb: reqwest::RequestBuilder,
@@ -3057,8 +3108,15 @@ const BUDGET_UNIT: usize = 1024;
 /// How long a response waits for budget before getting 503.
 const BUDGET_WAIT: Duration = Duration::from_secs(10);
 
+/// How often a response waiting for budget looks for room.
+const BUDGET_POLL: Duration = Duration::from_millis(20);
+
 /// Grows `held` to cover `bytes` buffered bytes, waiting at most
-/// [`BUDGET_WAIT`].
+/// [`BUDGET_WAIT`]. The room is polled for, not queued for on the
+/// semaphore: a queued acquisition takes the free permits at once and
+/// keeps them while it waits for the rest, so a large response that cannot
+/// fit would hold the free room (and stall the smaller responses queued
+/// behind it) for the whole wait.
 async fn charge_budget(
     budget: &Arc<tokio::sync::Semaphore>,
     held: &mut Option<tokio::sync::OwnedSemaphorePermit>,
@@ -3070,15 +3128,27 @@ async fn charge_budget(
         return Ok(());
     }
     let more = u32::try_from(need - have).unwrap_or(u32::MAX);
-    match tokio::time::timeout(BUDGET_WAIT, budget.clone().acquire_many_owned(more)).await {
-        Ok(Ok(p)) => {
+    let deadline = tokio::time::Instant::now() + BUDGET_WAIT;
+    let got = loop {
+        match budget.clone().try_acquire_many_owned(more) {
+            Ok(p) => break Some(p),
+            Err(tokio::sync::TryAcquireError::Closed) => break None,
+            Err(tokio::sync::TryAcquireError::NoPermits) => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break None;
+        }
+        tokio::time::sleep(BUDGET_POLL).await;
+    };
+    match got {
+        Some(p) => {
             match held {
                 Some(h) => h.merge(p),
                 None => *held = Some(p),
             }
             Ok(())
         }
-        _ => {
+        None => {
             if let Some(n) = UPSTREAM_LOG.admit() {
                 tracing::warn!(
                     suppressed = n,
@@ -3165,8 +3235,8 @@ pub(crate) async fn read_limited(
     loop {
         let until = match (idle, deadline) {
             (None, d) => d,
-            (Some(i), None) => Some(tokio::time::Instant::now() + i),
-            (Some(i), Some(d)) => Some(d.min(tokio::time::Instant::now() + i)),
+            (Some(i), None) => Some(crate::clock::after(tokio::time::Instant::now(), i)),
+            (Some(i), Some(d)) => Some(d.min(crate::clock::after(tokio::time::Instant::now(), i))),
         };
         let item = match until {
             Some(u) => tokio::time::timeout_at(u, stream.next())
@@ -3270,6 +3340,8 @@ impl LogLimiter {
 /// Rate limit of upstream failure log lines (error bodies, encodings, the
 /// response budget). Process-wide: it only shapes the log.
 pub(crate) static UPSTREAM_LOG: LogLimiter = LogLimiter::new();
+/// Warnings about unreadable `X-Forwarded-For` entries of trusted proxies.
+static FORWARDED_LOG: LogLimiter = LogLimiter::new();
 
 /// `b` as one short log-safe line: invalid UTF-8 and control characters
 /// replaced, whitespace collapsed, cut at `max` bytes.
@@ -3654,16 +3726,7 @@ async fn forward_generation(
     let up = &state.config().upstream;
     let started = tokio::time::Instant::now();
     let idle = secs(up.idle_timeout_s);
-    let (header_deadline, body_deadline) = if stream {
-        (
-            Some(started + Duration::from_secs(up.timeout_s)),
-            secs(up.max_stream_s).map(|d| started + d),
-        )
-    } else {
-        let total = secs(up.max_response_s).map(|d| d.max(Duration::from_secs(up.timeout_s)));
-        let deadline = total.map(|d| started + d);
-        (deadline, deadline)
-    };
+    let (header_deadline, body_deadline) = upstream_deadlines(up, started, stream);
     let rb = upstream_request(state, Method::POST, path, ctx.request_id)
         .header(header::CONTENT_TYPE, "application/json")
         .header(
@@ -3903,16 +3966,7 @@ async fn forward_responses(
     let up = &state.config().upstream;
     let started = tokio::time::Instant::now();
     let idle = secs(up.idle_timeout_s);
-    let (header_deadline, body_deadline) = if stream {
-        (
-            Some(started + Duration::from_secs(up.timeout_s)),
-            secs(up.max_stream_s).map(|d| started + d),
-        )
-    } else {
-        let total = secs(up.max_response_s).map(|d| d.max(Duration::from_secs(up.timeout_s)));
-        let deadline = total.map(|d| started + d);
-        (deadline, deadline)
-    };
+    let (header_deadline, body_deadline) = upstream_deadlines(up, started, stream);
     let rb = upstream_request(state, Method::POST, path, ctx.request_id)
         .header(header::CONTENT_TYPE, "application/json")
         .header(
@@ -4304,6 +4358,31 @@ mod upstream_tests {
         drop(a);
         assert!(waiter.await.unwrap().unwrap().is_some());
         assert_eq!(sem.available_permits(), 4);
+    }
+
+    /// A response waiting for more room than is free takes none of it
+    /// while it waits: a smaller response that fits in the free room is
+    /// served at once, and the large one gets its room once it is free.
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_budget_holds_no_room() {
+        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut other = None;
+        charge_budget(&sem, &mut other, 2 * 1024).await.unwrap();
+        let sem2 = sem.clone();
+        let big = tokio::spawn(async move {
+            let mut a = None;
+            charge_budget(&sem2, &mut a, 3 * 1024).await.map(|()| a)
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(sem.available_permits(), 2);
+        let t0 = tokio::time::Instant::now();
+        let mut small = None;
+        charge_budget(&sem, &mut small, 1024).await.unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+        drop(small);
+        drop(other);
+        let a = big.await.unwrap().unwrap();
+        assert_eq!(a.as_ref().unwrap().num_permits(), 3);
     }
 }
 

@@ -6,6 +6,7 @@ mod client_identity;
 mod common;
 mod config_write_guard;
 mod detect_budget;
+mod followup_audit;
 mod hardening;
 mod health;
 mod inbound_action;

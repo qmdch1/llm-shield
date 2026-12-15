@@ -265,7 +265,9 @@ impl Stream for Watchdog {
                 if let Some((limit, timer, armed)) = this.idle.as_mut() {
                     if !*armed {
                         *armed = true;
-                        timer.as_mut().reset(tokio::time::Instant::now() + *limit);
+                        timer
+                            .as_mut()
+                            .reset(crate::clock::after(tokio::time::Instant::now(), *limit));
                     }
                     if timer.as_mut().poll(cx).is_ready() {
                         this.ended = true;
@@ -308,6 +310,9 @@ pub(crate) struct StreamInspector {
     coalescer: Option<Coalescer>,
     done: bool,
     saw_done: bool,
+    /// Deltas the upstream sent for choices that had already finished
+    /// (dropped).
+    late_deltas: u64,
     /// Upstream finished (or sent `[DONE]`); waiting for final checks.
     closing: bool,
     /// Send `[DONE]` once closing completes.
@@ -325,6 +330,11 @@ pub(crate) struct StreamInspector {
     tool_policy: Option<ToolPolicy>,
     /// Tool calls per choice (argument text held until complete).
     calls: BTreeMap<u64, StreamCalls>,
+    /// Heads (id, type, name) of streamed tool calls held until the name
+    /// is whole, by (choice, call), and the calls whose head was released
+    /// ([`StreamInspector::hold_heads`]).
+    heads: BTreeMap<(u64, CallKey), Head>,
+    heads_released: std::collections::BTreeSet<(u64, CallKey)>,
     /// Repetition loop detectors per choice (D63); empty when off.
     loops: BTreeMap<u64, LoopDetector>,
     loops_on: bool,
@@ -377,6 +387,7 @@ impl StreamInspector {
             coalescer,
             done: false,
             saw_done: false,
+            late_deltas: 0,
             closing: false,
             close_with_done: true,
             error_event: None,
@@ -388,6 +399,8 @@ impl StreamInspector {
             loops_on,
             tool_policy,
             calls: BTreeMap::new(),
+            heads: BTreeMap::new(),
+            heads_released: std::collections::BTreeSet::new(),
             loops: BTreeMap::new(),
             combined,
             meter: None,
@@ -430,8 +443,9 @@ impl StreamInspector {
             // `last + keepalive`, so a keepalive still goes out exactly
             // when nothing was sent for `keepalive_s`.
             let idle = Duration::from_secs(365 * 24 * 3600);
-            let keepalive_timer = tokio::time::sleep_until(last + keepalive.unwrap_or(idle));
-            let stall_timer = tokio::time::sleep_until(last + idle);
+            let keepalive_timer =
+                tokio::time::sleep_until(crate::clock::after(last, keepalive.unwrap_or(idle)));
+            let stall_timer = tokio::time::sleep_until(crate::clock::after(last, idle));
             tokio::pin!(keepalive_timer, stall_timer);
             loop {
                 let item = tokio::select! {
@@ -443,7 +457,7 @@ impl StreamInspector {
                         None => return,
                     },
                     () = &mut keepalive_timer, if keepalive.is_some() => {
-                        let due = last + keepalive.unwrap_or(idle);
+                        let due = crate::clock::after(last, keepalive.unwrap_or(idle));
                         if due > tokio::time::Instant::now() {
                             keepalive_timer.as_mut().reset(due);
                             continue;
@@ -465,7 +479,7 @@ impl StreamInspector {
                     Some(limit) => {
                         stall_timer
                             .as_mut()
-                            .reset(tokio::time::Instant::now() + limit);
+                            .reset(crate::clock::after(tokio::time::Instant::now(), limit));
                         tokio::select! {
                             biased;
                             r = tx.send(item) => r.is_ok(),
@@ -949,6 +963,24 @@ impl StreamInspector {
         let index = c.get("index").and_then(Value::as_u64).unwrap_or(0);
         let finished = c.get("finish_reason").is_some_and(|v| !v.is_null());
 
+        // A finished choice gets no more content: whatever the upstream
+        // sends for it afterwards is dropped (counted, logged once per
+        // stream, rate-limited).
+        if self.choices.get(&index).is_some_and(|st| st.finished) {
+            self.late_deltas = self.late_deltas.saturating_add(1);
+            if self.late_deltas == 1 {
+                if let Some(n) = crate::handler::UPSTREAM_LOG.admit() {
+                    tracing::warn!(
+                        suppressed = n,
+                        choice = index,
+                        "the model server sent a delta for a choice after its finish_reason; \
+                         dropped"
+                    );
+                }
+            }
+            return Ok(Emit::Skip);
+        }
+
         if !self.choices.contains_key(&index) {
             // Shield's state per choice is bounded, in every mode.
             if self.choices.len() >= MAX_STREAM_CHOICES {
@@ -975,6 +1007,17 @@ impl StreamInspector {
         if self.loops_on {
             self.check_loop(index, c, chat)?;
         }
+        // Calls of this delta as the upstream sent them: which carry an
+        // argument fragment, and which are new (see `hold_heads`).
+        let raw_calls = if chat { raw_calls(c) } else { Vec::new() };
+        let new_calls: Vec<CallKey> = raw_calls
+            .iter()
+            .map(|(k, _)| *k)
+            .filter(|k| {
+                !self.heads.contains_key(&(index, *k))
+                    && !self.heads_released.contains(&(index, *k))
+            })
+            .collect();
         // Raw text of every field, taken before per-field masking and fed
         // to the cross-field scan after it (RSP-7).
         let raw = self.combined.raw_texts(c, chat);
@@ -1010,12 +1053,46 @@ impl StreamInspector {
                 stripped |= self.calls.entry(index).or_default().strip(d);
             }
         }
+        // Tool-call heads are held until the name is whole: released with
+        // the call's first argument fragment, when the next call starts or
+        // when the choice ends.
+        let mut release: Vec<CallKey> = Vec::new();
+        if chat {
+            if let Some(Value::Object(d)) = c.get_mut("delta") {
+                stripped |= self.hold_heads(index, d);
+            }
+            release.extend(raw_calls.iter().filter(|(_, args)| *args).map(|(k, _)| *k));
+            if !new_calls.is_empty() || finished {
+                release.extend(
+                    self.heads
+                        .range((index, CallKey::Legacy)..=(index, CallKey::Tool(u64::MAX)))
+                        .map(|((_, k), _)| *k)
+                        .filter(|k| finished || !new_calls.contains(k)),
+                );
+            }
+        }
         // Completed calls go out before this chunk (which starts a new
         // call); their inspected text from this delta is already held.
         if !completed.is_empty() {
             let pieces = self.complete_calls(index, &completed)?;
-            if !pieces.is_empty() {
-                self.push_choice_value(self.choice_value(index, &pieces, None));
+            let heads = self.take_heads(index, |k| completed.contains(&k));
+            if !pieces.is_empty() || !heads.is_empty() {
+                let mut v = self.choice_value(index, &pieces, None);
+                if let Some(Value::Object(d)) = v.get_mut("delta") {
+                    put_heads(d, heads);
+                }
+                self.push_choice_value(v);
+            }
+        }
+        if !release.is_empty() {
+            let heads = self.take_heads(index, |k| release.contains(&k));
+            if !heads.is_empty() {
+                let d = c
+                    .entry("delta")
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Value::Object(d) = d {
+                    put_heads(d, heads);
+                }
             }
         }
         if let Some(m) = self.moderation.as_mut() {
@@ -1053,6 +1130,75 @@ impl StreamInspector {
             return Ok(Emit::Skip);
         }
         Ok(Emit::Yes)
+    }
+
+    /// Moves the heads (`id`, `type`, `function.name`) of the calls of
+    /// `d` whose head was not released yet into [`Self::heads`] (a name
+    /// may come in fragments: each was inspected on the accumulated name,
+    /// but none is sent before the whole name was seen). Returns whether
+    /// anything was removed from `d`.
+    fn hold_heads(&mut self, index: u64, d: &mut Map<String, Value>) -> bool {
+        let mut removed = false;
+        if let Some(Value::Object(f)) = d.get_mut("function_call") {
+            let key = (index, CallKey::Legacy);
+            if !self.heads_released.contains(&key) {
+                let h = self.heads.entry(key).or_default();
+                removed |= take_head(h, None, f);
+                if f.is_empty() {
+                    d.remove("function_call");
+                }
+            }
+        }
+        if let Some(Value::Array(calls)) = d.get_mut("tool_calls") {
+            for (pos, tc) in calls.iter_mut().enumerate() {
+                let Value::Object(t) = tc else { continue };
+                let i = t.get("index").and_then(Value::as_u64).unwrap_or(pos as u64);
+                let key = (index, CallKey::Tool(i));
+                if self.heads_released.contains(&key) {
+                    continue;
+                }
+                let h = self.heads.entry(key).or_default();
+                let mut f = match t.remove("function") {
+                    Some(Value::Object(f)) => f,
+                    Some(other) => {
+                        t.insert("function".into(), other);
+                        Map::new()
+                    }
+                    None => Map::new(),
+                };
+                removed |= take_head(h, Some(t), &mut f);
+                if !f.is_empty() {
+                    t.insert("function".into(), Value::Object(f));
+                }
+            }
+            let before = calls.len();
+            calls.retain(|tc| {
+                tc.as_object()
+                    .is_some_and(|t| t.keys().any(|k| k != "index"))
+            });
+            removed |= calls.len() != before;
+            if calls.is_empty() {
+                d.remove("tool_calls");
+            }
+        }
+        removed
+    }
+
+    /// Takes the held heads of the calls of choice `index` that `which`
+    /// selects, marking them released.
+    fn take_heads(&mut self, index: u64, which: impl Fn(CallKey) -> bool) -> Vec<(CallKey, Head)> {
+        let keys: Vec<CallKey> = self
+            .heads
+            .range((index, CallKey::Legacy)..=(index, CallKey::Tool(u64::MAX)))
+            .map(|((_, k), _)| *k)
+            .filter(|k| which(*k))
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| {
+                self.heads_released.insert((index, k));
+                self.heads.remove(&(index, k)).map(|h| (k, h))
+            })
+            .collect()
     }
 
     /// Feeds the raw free text of a choice to its loop detector (D63).
@@ -1175,8 +1321,13 @@ impl StreamInspector {
             if let Some(m) = self.moderation.as_mut() {
                 m.begin_final(index);
             }
-            if !flushed.is_empty() {
-                self.push_choice_value(self.choice_value(index, &flushed, None));
+            let heads = self.take_heads(index, |_| true);
+            if !flushed.is_empty() || !heads.is_empty() {
+                let mut v = self.choice_value(index, &flushed, None);
+                if let Some(Value::Object(d)) = v.get_mut("delta") {
+                    put_heads(d, heads);
+                }
+                self.push_choice_value(v);
             }
         }
     }
@@ -1312,6 +1463,146 @@ fn inspect_delta(
     Ok(())
 }
 
+/// The head of a streamed tool call held until its name is whole.
+#[derive(Debug, Default)]
+struct Head {
+    id: Option<Value>,
+    ty: Option<Value>,
+    name: String,
+}
+
+/// The calls of a raw streamed chat choice: (call, carries a non-empty
+/// argument fragment).
+fn raw_calls(c: &Map<String, Value>) -> Vec<(CallKey, bool)> {
+    let Some(Value::Object(d)) = c.get("delta") else {
+        return Vec::new();
+    };
+    let args = |f: Option<&Value>| {
+        f.and_then(|f| f.get("arguments"))
+            .and_then(Value::as_str)
+            .is_some_and(|a| !a.is_empty())
+    };
+    let mut out = Vec::new();
+    if let Some(f) = d.get("function_call").filter(|f| f.is_object()) {
+        out.push((CallKey::Legacy, args(Some(f))));
+    }
+    if let Some(Value::Array(calls)) = d.get("tool_calls") {
+        for (pos, tc) in calls.iter().enumerate() {
+            let i = tc
+                .get("index")
+                .and_then(Value::as_u64)
+                .unwrap_or(pos as u64);
+            out.push((CallKey::Tool(i), args(tc.get("function"))));
+        }
+    }
+    out
+}
+
+/// Moves `id` / `type` (of a tool call `t`) and the name fragment of its
+/// function `f` into `h`; an `arguments: ""` left alone is dropped (it
+/// only gave the head its shape, which the released head gets again).
+/// Returns whether anything was taken.
+fn take_head(h: &mut Head, t: Option<&mut Map<String, Value>>, f: &mut Map<String, Value>) -> bool {
+    let mut taken = false;
+    if let Some(t) = t {
+        if let Some(id) = t.remove("id") {
+            h.id.get_or_insert(id);
+            taken = true;
+        }
+        if let Some(ty) = t.remove("type") {
+            h.ty.get_or_insert(ty);
+            taken = true;
+        }
+    }
+    if let Some(n) = f.remove("name") {
+        if let Value::String(n) = n {
+            h.name.push_str(&n);
+        }
+        taken = true;
+    }
+    if taken && f.len() == 1 && f.get("arguments").and_then(Value::as_str) == Some("") {
+        f.remove("arguments");
+    }
+    taken
+}
+
+/// Puts released heads into a chat `delta`, in front of the call's other
+/// fields, with the shape of a call's first delta (`arguments` present).
+fn put_heads(d: &mut Map<String, Value>, heads: Vec<(CallKey, Head)>) {
+    for (k, h) in heads {
+        match k {
+            CallKey::Legacy => {
+                let f = d
+                    .entry("function_call")
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Value::Object(f) = f {
+                    let mut head = Map::new();
+                    head.insert("name".into(), Value::String(h.name));
+                    head.insert(
+                        "arguments".into(),
+                        f.remove("arguments").unwrap_or_else(|| Value::from("")),
+                    );
+                    head.append(f);
+                    *f = head;
+                }
+            }
+            CallKey::Tool(i) => {
+                let calls = d
+                    .entry("tool_calls")
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if !calls.is_array() {
+                    *calls = Value::Array(Vec::new());
+                }
+                let Value::Array(calls) = calls else { continue };
+                let pos = calls
+                    .iter()
+                    .position(|tc| tc.get("index").and_then(Value::as_u64) == Some(i));
+                let pos = match pos {
+                    Some(p) => p,
+                    None => {
+                        let at = calls
+                            .iter()
+                            .position(|tc| {
+                                tc.get("index")
+                                    .and_then(Value::as_u64)
+                                    .is_some_and(|j| j > i)
+                            })
+                            .unwrap_or(calls.len());
+                        calls.insert(at, json!({ "index": i }));
+                        at
+                    }
+                };
+                let Some(Value::Object(t)) = calls.get_mut(pos) else {
+                    continue;
+                };
+                let mut entry = Map::new();
+                entry.insert("index".into(), Value::from(i));
+                if let Some(id) = h.id {
+                    entry.insert("id".into(), id);
+                }
+                if let Some(ty) = h.ty {
+                    entry.insert("type".into(), ty);
+                }
+                let mut f = Map::new();
+                f.insert("name".into(), Value::String(h.name));
+                let mut old_f = match t.remove("function") {
+                    Some(Value::Object(o)) => o,
+                    _ => Map::new(),
+                };
+                f.insert(
+                    "arguments".into(),
+                    old_f.remove("arguments").unwrap_or_else(|| Value::from("")),
+                );
+                f.append(&mut old_f);
+                t.remove("index");
+                entry.insert("function".into(), Value::Object(f));
+                entry.append(t);
+                *t = entry;
+            }
+        }
+    }
+}
+
 /// Appends released (held-back) text of `key` to a chat `delta`.
 fn merge_emit(delta: &mut Map<String, Value>, key: FieldKey, text: &str) {
     fn append(slot: &mut Map<String, Value>, name: &str, text: &str) {
@@ -1400,6 +1691,22 @@ mod tests {
         assert_eq!(ev.len(), 500);
         assert_eq!(ev[499], "499");
         assert!(p.finish().is_none());
+    }
+
+    /// The bound is on what an incomplete event keeps buffered, not on a
+    /// complete event: the translations that re-parse the inspector's
+    /// output (whole events, written by Shield) accept any released chunk,
+    /// while an upstream event that is still incomplete past the bound
+    /// fails.
+    #[test]
+    fn parser_bounds_incomplete_events_only() {
+        let big = format!("data: {}\n\n", "x".repeat(3 * MAX_EVENT_BYTES));
+        let mut p = SseParser::default();
+        let out = p.push(big.as_bytes()).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].len(), 3 * MAX_EVENT_BYTES);
+        let mut p = SseParser::default();
+        assert!(p.push(&big.as_bytes()[..MAX_EVENT_BYTES + 16]).is_err());
     }
 
     #[test]

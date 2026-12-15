@@ -164,7 +164,7 @@ impl Coalescer {
             index,
             fields,
             chars,
-            deadline: now + self.window,
+            deadline: crate::clock::after_std(now, self.window),
         });
     }
 

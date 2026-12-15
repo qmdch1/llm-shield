@@ -347,9 +347,9 @@ impl MediaService {
             enabled: m.enabled(),
             cfg: inspect_config(config),
             status: RwLock::new(Status::NotLoaded),
-            permits: Arc::new(Semaphore::new(concurrency)),
+            permits: Arc::new(Semaphore::new(crate::clock::permits(concurrency))),
             concurrency,
-            audio_permits: Arc::new(Semaphore::new(audio_concurrency)),
+            audio_permits: Arc::new(Semaphore::new(crate::clock::permits(audio_concurrency))),
             audio_concurrency,
             queue_wait: Duration::from_millis(m.inspect.queue_wait_ms),
             cache_mb: m.inspect.cache_mb,
@@ -616,13 +616,13 @@ impl MediaService {
         permit: OwnedSemaphorePermit,
     ) -> (usize, Key, Result<Arc<Inspected>, Failure>) {
         let budget = inspector.config().deadline_for(input.kind);
-        let deadline = Instant::now() + budget;
+        let deadline = crate::clock::after_std(Instant::now(), budget);
         self.inspections.fetch_add(1, Ordering::Relaxed);
         let task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             inspector.inspect(&input, deadline)
         });
-        let res = match tokio::time::timeout(budget + DEADLINE_GRACE, task).await {
+        let res = match tokio::time::timeout(budget.saturating_add(DEADLINE_GRACE), task).await {
             Err(_) => Err(Failure::Timeout),
             Ok(Err(e)) => Err(Failure::Internal(e.to_string())),
             Ok(Ok(Err(e))) => Err(Failure::Media(e)),

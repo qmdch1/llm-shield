@@ -781,50 +781,99 @@ pub fn prepare_with(
 }
 
 /// Rewrites the special tokens (`shield_detect::neutralize_special_tokens`)
-/// in every string and object key of the top-level fields of `body` that
-/// are outside the endpoint's known fields: what `params.allow_extra` or
-/// `unknown_fields: allow` kept. They are forwarded and a backend may
-/// render them into the prompt; the known prompt fields are rewritten by
-/// `shield_detect::neutralize_request`. Returns whether anything changed.
-pub(crate) fn neutralize_extra_fields(endpoint: Endpoint, body: &mut Map<String, Value>) -> bool {
-    fn walk(v: &mut Value) -> bool {
-        match v {
-            Value::String(s) => match shield_detect::neutralize_special_tokens(s) {
-                std::borrow::Cow::Owned(o) => {
-                    *s = o;
-                    true
-                }
-                std::borrow::Cow::Borrowed(_) => false,
-            },
-            Value::Array(a) => a.iter_mut().fold(false, |c, x| walk(x) | c),
-            Value::Object(o) => {
-                let mut changed = o.values_mut().fold(false, |c, x| walk(x) | c);
-                let renamed: Vec<(String, String)> = o
-                    .keys()
-                    .filter_map(|k| match shield_detect::neutralize_special_tokens(k) {
-                        std::borrow::Cow::Owned(n) => Some((k.clone(), n)),
-                        std::borrow::Cow::Borrowed(_) => None,
-                    })
-                    .collect();
-                for (old, new) in renamed {
-                    if let Some(x) = o.remove(&old) {
-                        o.insert(new, x);
-                        changed = true;
-                    }
-                }
-                changed
-            }
-            _ => false,
+/// in every string and object key under `v`. Returns whether anything
+/// changed.
+pub(crate) fn neutralize_value(v: &mut Value) -> bool {
+    match v {
+        Value::String(s) => neutralize_string(s),
+        Value::Array(a) => a.iter_mut().fold(false, |c, x| neutralize_value(x) | c),
+        Value::Object(o) => neutralize_entries(o, |_| false),
+        _ => false,
+    }
+}
+
+fn neutralize_string(s: &mut String) -> bool {
+    match shield_detect::neutralize_special_tokens(s) {
+        std::borrow::Cow::Owned(o) => {
+            *s = o;
+            true
+        }
+        std::borrow::Cow::Borrowed(_) => false,
+    }
+}
+
+/// [`neutralize_value`] for the entries of `obj` whose key is not
+/// `known(key)`: the key itself and everything under it. Returns whether
+/// anything changed.
+pub(crate) fn neutralize_entries(
+    obj: &mut Map<String, Value>,
+    known: impl Fn(&str) -> bool,
+) -> bool {
+    let mut changed = false;
+    for (k, v) in obj.iter_mut() {
+        if !known(k) {
+            changed |= neutralize_value(v);
         }
     }
-    let known = endpoint.known_fields();
-    let mut changed = false;
-    for (k, v) in body.iter_mut() {
-        if !known.contains(&k.as_str()) {
-            changed |= walk(v);
+    let renamed: Vec<(String, String)> = obj
+        .keys()
+        .filter(|k| !known(k))
+        .filter_map(|k| match shield_detect::neutralize_special_tokens(k) {
+            std::borrow::Cow::Owned(n) => Some((k.clone(), n)),
+            std::borrow::Cow::Borrowed(_) => None,
+        })
+        .collect();
+    for (old, new) in renamed {
+        if let Some(x) = obj.remove(&old) {
+            obj.insert(new, x);
+            changed = true;
         }
     }
     changed
+}
+
+/// [`neutralize_entries`] for the keys outside `known` of the object at
+/// `key` of `obj` (when it is one).
+pub(crate) fn neutralize_nested(obj: &mut Map<String, Value>, key: &str, known: &[&str]) -> bool {
+    match obj.get_mut(key) {
+        Some(Value::Object(o)) => neutralize_entries(o, |k| known.contains(&k)),
+        _ => false,
+    }
+}
+
+/// Rewrites the special tokens (`shield_detect::neutralize_special_tokens`)
+/// in the fields of `body` that are outside the endpoint's known shape:
+/// what `params.allow_extra` or `unknown_fields: allow` kept, at the top
+/// level (keys too) and, on chat completions, in `tool_choice` /
+/// `function_call`, `response_format` and `stream_options` (`tools`,
+/// `prediction` and messages are prompt fields, rewritten whole by
+/// `shield_detect::neutralize_request`). They are forwarded and a backend
+/// may render them into the prompt. Returns whether anything changed.
+pub(crate) fn neutralize_extra_fields(endpoint: Endpoint, body: &mut Map<String, Value>) -> bool {
+    let known = endpoint.known_fields();
+    let mut changed = neutralize_entries(body, |k| known.contains(&k));
+    if endpoint == Endpoint::ChatCompletions {
+        for (key, fields) in [
+            ("tool_choice", TOOL_CHOICE_FIELDS),
+            ("function_call", TOOL_CHOICE_FN_FIELDS),
+            ("response_format", RESPONSE_FORMAT_FIELDS),
+            ("stream_options", STREAM_OPTIONS_FIELDS),
+        ] {
+            changed |= neutralize_nested(body, key, fields);
+        }
+        if let Some(Value::Object(tc)) = body.get_mut("tool_choice") {
+            changed |= neutralize_nested(tc, "function", TOOL_CHOICE_FN_FIELDS);
+        }
+        if let Some(Value::Object(rf)) = body.get_mut("response_format") {
+            changed |= neutralize_nested(rf, "json_schema", JSON_SCHEMA_FIELDS);
+        }
+    }
+    changed
+}
+
+/// Every object key and string under `v`, one per line (for inspection).
+pub(crate) fn collect_text_and_keys(v: &Value, out: &mut String) {
+    collect_strings(v, out);
 }
 
 /// 400 for a server-owned field under `server_owned_action: reject`. A
@@ -2316,6 +2365,19 @@ fn structured_outputs(
     Ok(())
 }
 
+/// 400 for a `prompt` / `input` array of `n` > [`MAX_INPUT_ITEMS`] items.
+pub(crate) fn too_many_input_items(key: &str, n: usize) -> Rejection {
+    reject(
+        "invalid_request",
+        "max_input_items",
+        Category::ResourceAbuse,
+        format!(
+            "'{key}' has {n} items; at most {MAX_INPUT_ITEMS} are accepted per request \
+             (send larger batches in several requests)."
+        ),
+    )
+}
+
 /// `prompt` / `input`: a string or a non-empty array of strings. Token-ID
 /// prompts (integer arrays) are always rejected: detectors cannot see
 /// their content (D19).
@@ -2347,16 +2409,9 @@ fn string_or_strings(body: &Map<String, Value>, key: &str) -> Result<Vec<Segment
     };
     match body.get(key) {
         Some(Value::String(s)) => Ok(vec![seg(0, s)]),
-        Some(Value::Array(items)) if items.len() > MAX_INPUT_ITEMS => Err(reject(
-            "invalid_request",
-            "max_input_items",
-            Category::ResourceAbuse,
-            format!(
-                "'{key}' has {} items; at most {MAX_INPUT_ITEMS} are accepted per request \
-                 (send larger batches in several requests).",
-                items.len()
-            ),
-        )),
+        Some(Value::Array(items)) if items.len() > MAX_INPUT_ITEMS => {
+            Err(too_many_input_items(key, items.len()))
+        }
         Some(Value::Array(items)) if !items.is_empty() => {
             if items.iter().any(is_token_ids) {
                 return Err(token_ids());

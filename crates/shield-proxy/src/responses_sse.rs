@@ -50,17 +50,18 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use crate::quota::StreamMeter;
 use crate::request::Endpoint;
-use crate::response::{inspect_identifier, ResponseTracker};
+use crate::response::{inspect_identifier, ResponseTracker, MAX_STREAM_CHOICES, MAX_TOOL_CALLS};
 use crate::responses_api::{builtin_item_allowed, Fwd};
 use crate::responses_out::{
     call_args, call_item, call_namespace, chat_usage, item_passes, message_item, message_texts,
     now_s, output_text, reasoning_item, reasoning_texts, responses_usage, spawn_withheld_event,
-    Kind, Shell, Terminal,
+    turn_tools, Kind, Shell, Terminal,
 };
 use crate::responses_store::{valid_id, Store};
 use crate::sse::{SseParser, StreamInspector, Upstream, UpstreamFailure, KEEPALIVE};
 use crate::state::AppState;
 use crate::stream_shape::EventWriter;
+use crate::toolguard::{self, ToolPolicy};
 
 /// What the upstream side learned, read by the client side.
 #[derive(Default)]
@@ -150,6 +151,10 @@ struct Forward {
     /// Most bytes kept, as for a buffered answer
     /// (`upstream.max_response_mb`).
     limit: usize,
+    /// Items opened that are not function calls (dropped ones included),
+    /// and function-call items: see [`Forward::ensure`].
+    opened_items: usize,
+    opened_calls: usize,
 }
 
 impl Stream for Forward {
@@ -444,9 +449,13 @@ impl Forward {
         }
     }
 
-    /// Starts tracking an item (emitting its creation chunk).
+    /// Starts tracking an item (emitting its creation chunk). The records
+    /// kept per item are bounded like the per-choice and per-call state
+    /// of the inspector ([`MAX_STREAM_CHOICES`] items that are not
+    /// function calls, dropped ones included; [`MAX_TOOL_CALLS`] function
+    /// calls): an upstream that opens more ends the stream with an error.
     fn ensure(&mut self, idx: u64, item: &Map<String, Value>) {
-        if self.items.contains_key(&idx) {
+        if self.items.contains_key(&idx) || self.ended {
             return;
         }
         let kind = match item.get("type").and_then(Value::as_str).unwrap_or_default() {
@@ -456,6 +465,24 @@ impl Forward {
             t if builtin_item_allowed(&self.rcfg, t) => Kind::Other,
             _ => Kind::Dropped,
         };
+        let (opened, max) = if kind == Kind::Calls {
+            (&mut self.opened_calls, MAX_TOOL_CALLS)
+        } else {
+            (&mut self.opened_items, MAX_STREAM_CHOICES)
+        };
+        if *opened >= max {
+            tracing::warn!(
+                max,
+                "upstream Responses stream opens more output items than Shield keeps"
+            );
+            self.error_chunk(
+                "The model server sent more output items than this gateway accepts; the \
+                 response is incomplete.",
+                "upstream_response_too_large",
+            );
+            return;
+        }
+        *opened += 1;
         let mut track = Track::new(kind);
         match kind {
             Kind::Message | Kind::Reasoning => {
@@ -584,6 +611,9 @@ impl Forward {
         for (i, item) in output.iter().enumerate() {
             self.ensure(i as u64, item);
             self.reconcile(i as u64, item);
+        }
+        if self.ended {
+            return;
         }
         let open: Vec<u64> = self
             .items
@@ -728,7 +758,12 @@ struct Back {
     /// Where the released output text goes (stored responses): recorded
     /// once, at the end of the stream, on failure or when the client goes
     /// away.
-    record: Option<(Store, String)>,
+    record: Option<(Store, Fwd)>,
+    /// The tool guard's policy for built-in tool items that act like tool
+    /// calls (`None`: the guard is off).
+    policy: Option<ToolPolicy>,
+    /// A built-in tool item of this response was classed private-data.
+    builtin_private: bool,
 }
 
 impl Drop for Back {
@@ -792,14 +827,19 @@ impl Back {
     /// Adds the output text released to the client to the history of the
     /// stored response (once).
     fn record_output(&mut self) {
-        let Some((store, id)) = self.record.take() else {
+        let Some((store, fwd)) = self.record.take() else {
             return;
         };
         let Some(up) = lock(&self.shared).bound.clone() else {
             return;
         };
         let items: Vec<Value> = self.items.iter().map(|i| i.json(i.status)).collect();
-        store.set_output(&id, &up, &output_text(&items));
+        store.set_turn(
+            &fwd.shield_id,
+            &up,
+            &output_text(&items),
+            turn_tools(&fwd, &items),
+        );
     }
 
     fn emit(&mut self, ty: &str, mut fields: Map<String, Value>) {
@@ -1231,6 +1271,9 @@ impl Back {
             spawn_withheld_event(&self.state, &self.ctx);
             return;
         }
+        if self.blocks_builtin_call(&item) {
+            return;
+        }
         let pos = self.items.len();
         if let Some(o) = item.as_object_mut() {
             o.insert("id".into(), Value::from(self.shell.item_id("bt", pos)));
@@ -1248,6 +1291,43 @@ impl Back {
         f.insert("output_index".into(), Value::from(pos));
         f.insert("item".into(), item);
         self.emit("response.output_item.done", f);
+    }
+
+    /// The tool guard's per-call checks on a built-in tool item that acts
+    /// like a tool call ([`toolguard::builtin_call`]), before any of it is
+    /// sent, with the actions a function call gets (the function calls
+    /// shown so far count for the session-flow check). A block ends the
+    /// response like a block of the inspector (`content_filter`), and
+    /// nothing more is read from the upstream.
+    fn blocks_builtin_call(&mut self, item: &Value) -> bool {
+        let Some(policy) = self.policy.clone() else {
+            return false;
+        };
+        let Some((name, args)) = item.as_object().and_then(toolguard::builtin_call) else {
+            return false;
+        };
+        let private = self.builtin_private
+            || self
+                .items
+                .iter()
+                .any(|i| i.kind == Kind::Calls && policy.flow_private(&i.name));
+        let mut v = Vec::new();
+        policy.check_builtin(&name, &args, &mut v);
+        self.builtin_private |= policy.check_flow(&name, Some(&args), private, &mut v);
+        let mut tracker = ResponseTracker::default();
+        let blocked = toolguard::apply(v, self.ctx.shadow, &mut tracker).is_err();
+        if let Some(ev) = tracker.take_event(&self.ctx, false) {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let state = self.state.clone();
+                handle.spawn(async move { state.registry().publish(&ev).await });
+            }
+        }
+        if blocked {
+            self.filter = true;
+            self.finalize();
+            self.eof = true;
+        }
+        blocked
     }
 
     /// End of the inspected stream (`[DONE]`).
@@ -1329,7 +1409,7 @@ pub(crate) fn stream_body<H: Send + 'static>(
         .then(|| (state.inner.responses.clone(), fwd.clone()));
     let record = fwd
         .store
-        .then(|| (state.inner.responses.clone(), fwd.shield_id.clone()));
+        .then(|| (state.inner.responses.clone(), fwd.clone()));
     let forward = Forward {
         inner: upstream,
         parser: SseParser::default(),
@@ -1346,8 +1426,15 @@ pub(crate) fn stream_body<H: Send + 'static>(
         limit: usize::try_from(state.config().upstream.max_response_mb.max(1))
             .unwrap_or(usize::MAX)
             .saturating_mul(1024 * 1024),
+        opened_items: 0,
+        opened_calls: 0,
     };
     let request_id = ctx.request_id;
+    let policy = ToolPolicy::with_cache(
+        &state.config().tool_guard,
+        &ctx.with_stage(Stage::ResponseChunk),
+        &state.inner.tool_policy,
+    );
     let inspector = StreamInspector::new(
         state.clone(),
         Endpoint::ChatCompletions,
@@ -1384,6 +1471,8 @@ pub(crate) fn stream_body<H: Send + 'static>(
         eof: false,
         out: Vec::new(),
         record,
+        policy,
+        builtin_private: false,
     };
     client_body(state, request_id, back, hold)
 }
@@ -1422,7 +1511,7 @@ where
         futures::pin_mut!(body);
         let mut last = tokio::time::Instant::now();
         loop {
-            let next_keepalive = keepalive.map(|k| last + k);
+            let next_keepalive = keepalive.map(|k| crate::clock::after(last, k));
             let item = tokio::select! {
                 biased;
                 () = tx.closed() => return,

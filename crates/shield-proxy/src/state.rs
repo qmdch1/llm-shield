@@ -181,7 +181,9 @@ impl AppState {
                 auth: Authenticator::from_config(&config.auth),
                 limits: Limits::new(&config.inbound.rate_limit),
                 upstream_base: config.upstream.url.trim_end_matches('/').to_string(),
-                concurrency: Arc::new(Semaphore::new(config.inbound.http.max_concurrent_requests)),
+                concurrency: Arc::new(Semaphore::new(crate::clock::permits(
+                    config.inbound.http.max_concurrent_requests,
+                ))),
                 connections,
                 inflight,
                 quota: QuotaTracker::with_state_path(

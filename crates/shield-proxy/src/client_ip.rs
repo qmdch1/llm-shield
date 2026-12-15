@@ -85,10 +85,10 @@ fn entries_rev(headers: &HeaderMap) -> Vec<String> {
             // Visible ASCII (as `HeaderValue::to_str`); anything else is
             // unparsable and ends the walk at this entry.
             match std::str::from_utf8(e) {
+                // An empty item is kept: it is not an address (the walk
+                // stops there, see [`resolve_source_checked`]).
                 Ok(s) if s.bytes().all(|b| b == b'\t' || (0x20..0x7f).contains(&b)) => {
-                    if !s.is_empty() {
-                        out.push(s.to_string());
-                    }
+                    out.push(s.to_string());
                 }
                 _ => {
                     out.push(String::new());
@@ -129,10 +129,28 @@ pub fn parse_entry(e: &str) -> Option<IpAddr> {
 /// Builds the [`Source`] for a request (no auth info yet). The peer and
 /// the chosen client address are canonical (IPv4-mapped folded to IPv4).
 pub fn resolve_source(peer_ip: IpAddr, headers: &HeaderMap, trusted: &[IpNet]) -> Source {
+    resolve_source_checked(peer_ip, headers, trusted).0
+}
+
+/// [`resolve_source`], and whether the client is *unresolved*: a trusted
+/// proxy sent `X-Forwarded-For` and the walk met an entry that is not an
+/// address (`unknown`, as Squid writes, an empty item, garbage) before an
+/// untrusted address. The client address is then the last trusted hop
+/// (usually the proxy itself) as before, so rate limits and records keep
+/// a stable identity; but the client behind it is not known, so the
+/// caller must not let it pass checks on the proxy's behalf (`ip_allow`,
+/// a key's networks). An absent header leaves the request the proxy's
+/// own (not unresolved).
+pub fn resolve_source_checked(
+    peer_ip: IpAddr,
+    headers: &HeaderMap,
+    trusted: &[IpNet],
+) -> (Source, bool) {
     let peer_ip = peer_ip.to_canonical();
     let rev = entries_rev(headers);
 
     let mut client_ip = peer_ip;
+    let mut unresolved = false;
     if is_trusted(&peer_ip, trusted) {
         // Right-to-left, skipping trusted hops; the first untrusted entry is
         // the client. An unparsable entry (or the end of the bounded walk)
@@ -146,7 +164,10 @@ pub fn resolve_source(peer_ip: IpAddr, headers: &HeaderMap, trusted: &[IpNet]) -
                         break;
                     }
                 }
-                None => break,
+                None => {
+                    unresolved = true;
+                    break;
+                }
             }
         }
     }
@@ -164,14 +185,17 @@ pub fn resolve_source(peer_ip: IpAddr, headers: &HeaderMap, trusted: &[IpNet]) -
         .and_then(|v| v.to_str().ok())
         .map(|s| s.chars().take(256).collect());
 
-    Source {
-        peer_ip,
-        forwarded_chain,
-        client_ip,
-        user_id: None,
-        key_id: None,
-        user_agent,
-    }
+    (
+        Source {
+            peer_ip,
+            forwarded_chain,
+            client_ip,
+            user_id: None,
+            key_id: None,
+            user_agent,
+        },
+        unresolved,
+    )
 }
 
 #[cfg(test)]
@@ -182,6 +206,42 @@ mod tests {
         let mut m = HeaderMap::new();
         m.insert("x-forwarded-for", xff.parse().unwrap());
         m
+    }
+
+    /// An entry that is not an address, met before an untrusted one,
+    /// leaves the client unresolved (the last trusted hop as its address);
+    /// an absent header, an untrusted peer or a readable chain do not.
+    #[test]
+    fn unreadable_entries_leave_the_client_unresolved() {
+        let trusted: Vec<IpNet> = vec!["10.0.1.0/24".parse().unwrap()];
+        let peer: IpAddr = "10.0.1.5".parse().unwrap();
+        for (xff, client) in [
+            ("unknown", "10.0.1.5"),
+            ("", "10.0.1.5"),
+            ("203.0.113.7, unknown", "10.0.1.5"),
+            ("203.0.113.7,", "10.0.1.5"),
+            ("unknown, 10.0.1.9", "10.0.1.9"),
+            ("1.2.3.4, , 10.0.1.9", "10.0.1.9"),
+        ] {
+            let (s, unresolved) = resolve_source_checked(peer, &h(xff), &trusted);
+            assert!(unresolved, "{xff:?}");
+            assert_eq!(s.client_ip.to_string(), client, "{xff:?}");
+        }
+        for xff in [
+            "203.0.113.7",
+            "unknown, 203.0.113.7",
+            "x, 10.0.1.9, 203.0.113.7",
+        ] {
+            let (s, unresolved) = resolve_source_checked(peer, &h(xff), &trusted);
+            assert!(!unresolved, "{xff:?}");
+            assert_eq!(s.client_ip.to_string(), "203.0.113.7", "{xff:?}");
+        }
+        let (s, unresolved) = resolve_source_checked(peer, &HeaderMap::new(), &trusted);
+        assert!(!unresolved);
+        assert_eq!(s.client_ip, peer);
+        let (_, unresolved) =
+            resolve_source_checked("192.0.2.1".parse().unwrap(), &h("unknown"), &trusted);
+        assert!(!unresolved);
     }
 
     #[test]

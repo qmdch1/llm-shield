@@ -278,7 +278,11 @@ pub async fn serve_admin_with_drain(
     }
     let conn_limits = ConnLimits {
         handshake_timeout,
-        idle: Some((handshake_timeout * ADMIN_IDLE_FACTOR).max(Duration::from_secs(2))),
+        idle: Some(
+            handshake_timeout
+                .saturating_mul(ADMIN_IDLE_FACTOR)
+                .max(Duration::from_secs(2)),
+        ),
         max_age: Some(ADMIN_MAX_CONNECTION_AGE),
         max_streams_per_sec: 0,
     };
@@ -287,7 +291,7 @@ pub async fn serve_admin_with_drain(
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(());
     let tls = tls.map(|(acceptor, allowed)| (acceptor, Arc::new(allowed)));
     let per_ip = Counter::new(limits.max_connections_per_ip.max(1), ADMIN_V6_PREFIX);
-    let total_slots = limits.max_connections.max(1);
+    let total_slots = crate::clock::permits(limits.max_connections.max(1));
     let slots = Arc::new(tokio::sync::Semaphore::new(total_slots));
     let mut rejected: u64 = 0;
     let mut last_warn: Option<tokio::time::Instant> = None;
