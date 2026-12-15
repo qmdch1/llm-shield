@@ -16,17 +16,20 @@ serde_yaml.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
-regex = "1.11"
-regex-syntax = { version = "0.8", default-features = false, features = ["unicode-perl"] }
-aho-corasick = "1.1"
-unicode-normalization = "0.1.24"
+regex.workspace = true
+regex-syntax.workspace = true
+aho-corasick.workspace = true
+unicode-normalization.workspace = true
 
 [dev-dependencies]
 shield-policy.workspace = true
 tokio.workspace = true
 uuid.workspace = true
-criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+criterion.workspace = true
 
 [[bench]]
 name = "inbound"
 harness = false
+
+[lints]
+workspace = true

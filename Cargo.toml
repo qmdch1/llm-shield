@@ -174,10 +174,55 @@ hayro-jpeg2000 = { version = "0.6.0", default-features = false, features = ["std
 hayro-jbig2 = { version = "0.5.0", default-features = false, features = ["std"] }
 hayro-ccitt = { version = "0.6.0", default-features = false, features = ["std"] }
 
+# Storage (shield-history): SQLite through sqlx. libsqlite3-sys is not used
+# directly: the entry pins the bundled SQLite C library to a release with
+# the RUSTSEC-2026-0459 (CVE-2026-119375) fix; its range must stay within
+# the one sqlx accepts.
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "any", "sqlite"] }
+libsqlite3-sys = { version = ">=0.39, <0.41", default-features = false }
+aes-gcm = "0.11.1"
+# Stays on 0.24 although 0.25 is out: tract-core 0.23 (shield-media's
+# inference) depends on metrics ^0.24.6, so 0.25 would add a second copy
+# (.github/dependabot.yml ignores it).
+metrics = "0.24.2"
+
+# Signature verification (JWT, client certificates, TOTP), encodings, URLs.
+ring = "0.17"
+x509-parser = { version = "0.18", default-features = false }
+base64 = "0.23.1"
+url = "2.5"
+httparse = "1.10"
+
+# Detection and DLP engines.
+regex = "1.11"
+regex-syntax = { version = "0.8", default-features = false, features = ["unicode-perl"] }
+aho-corasick = "1.1"
+unicode-normalization = "0.1.24"
+
+# File-descriptor level calls without unsafe code (open-file limit, read-only
+# mounts, opening paths without following links); already in the tree
+# (tempfile).
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process"] }
+tempfile = "3.10"
+# Allocator of the binary (and of shield-bench with its `mimalloc` feature).
+mimalloc = { version = "0.1.48", default-features = false }
+
+# Tests and benches only.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+proptest = "1"
+brotli = { version = "9.1.5", default-features = false, features = ["std"] }
+
 # cli / observability
 clap = { version = "4.5", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+
+# No unsafe code in any target of any crate, tests and benches included
+# (the crates also declare `#![forbid(unsafe_code)]`). Every crate's
+# manifest has `[lints] workspace = true`.
+[workspace.lints.rust]
+unsafe_code = "forbid"
 
 [profile.dev]
 # Keep file:line in backtraces but drop variable/type debug info: the full

@@ -38,9 +38,10 @@ When a change adds, removes or updates a dependency, regenerate the list (`pytho
 
 ## Rules for changes
 
-- **No `unsafe`.** Crates declare `#![forbid(unsafe_code)]`.
+- **No `unsafe`.** Crates declare `#![forbid(unsafe_code)]`, and the workspace lint table (`[workspace.lints]` in the root `Cargo.toml`, taken by every crate with `[lints] workspace = true`) forbids it in every target, tests and benches included.
 - **TLS**: no crate names a rustls crypto provider; every TLS configuration and HTTP client takes it from `shield-tls` (`crypto_provider`, `install_crypto_provider`).
-- **Dependencies**: pure Rust (no C/C++ `-sys` crates), a permissive licence (`deny.toml` lists the allowed ones; Symphonia's MPL-2.0 is the single narrow exception), from crates.io (no git dependencies). Say in the pull request why a new dependency is needed and what it pulls in.
+- **Dependencies**: pure Rust wherever a maintained pure-Rust crate exists. Three dependencies compile C, with a C compiler alone (no cmake, no system library): `ring` (TLS and signature primitives), the SQLite bundled by `libsqlite3-sys` (history database) and `mimalloc` (the binary's allocator). Nothing else may: `deny.toml` bans the OpenSSL, aws-lc, zlib and zstd bindings. A permissive licence (`deny.toml` lists the allowed ones; Symphonia's MPL-2.0 is the single narrow exception), from crates.io (no git dependencies). Say in the pull request why a new dependency is needed and what it pulls in.
+- **Versions in one place.** Every dependency and its version, features included, is declared in `[workspace.dependencies]` of the root `Cargo.toml`; a crate's manifest names it as `name.workspace = true` (adding features or `optional = true` where it needs them) and never spells a version.
 - **Fail closed.** Anything Shield cannot inspect is refused, never forwarded unchecked. A detector or parser error must not let a request through.
 - **Bounded work.** Parsers and decoders that read client input need limits on size, depth, count and time, and a test with hostile input (truncated, oversized, nested, decompression bombs).
 - **Tests** for every behaviour change, including a benign case for each new detection so false positives are caught.

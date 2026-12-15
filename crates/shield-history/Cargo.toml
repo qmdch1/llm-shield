@@ -25,28 +25,31 @@ uuid.workspace = true
 ipnet.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "any", "sqlite"] }
+sqlx.workspace = true
 # Not used directly: pins the SQLite C library to a release with the
 # RUSTSEC-2026-0459 (CVE-2026-119375) fix. Range must stay within sqlx's.
-libsqlite3-sys = { version = ">=0.39, <0.41", default-features = false }
-aes-gcm = "0.11.1"
-base64 = "0.23.1"
+libsqlite3-sys.workspace = true
+aes-gcm.workspace = true
+base64.workspace = true
 # Stays on 0.24 although 0.25 is out: tract-core 0.23 (shield-media's
 # OCR / speech inference, latest release) depends on metrics ^0.24.6, so
 # 0.25 here would add a second copy of the crate.
-metrics = "0.24.2"
+metrics.workspace = true
 
 # Free disk space (statvfs) of the database volume and the effective uid for
 # key-file ownership checks, without `unsafe`. Already in the dependency tree
 # (via tempfile) at the same version; "process" only enables more of it.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process"] }
+rustix.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
-tempfile = "3.10"
-criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+tempfile.workspace = true
+criterion.workspace = true
 
 [[bench]]
 name = "writer"
 harness = false
+
+[lints]
+workspace = true

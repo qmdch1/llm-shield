@@ -15,8 +15,11 @@ thiserror.workspace = true
 [dev-dependencies]
 uuid.workspace = true
 serde_yaml.workspace = true
-criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+criterion.workspace = true
 
 [[bench]]
 name = "policy"
 harness = false
+
+[lints]
+workspace = true

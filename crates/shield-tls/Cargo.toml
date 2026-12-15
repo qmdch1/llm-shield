@@ -9,3 +9,6 @@ description = "The one place that chooses the TLS crypto provider of every Shiel
 
 [dependencies]
 rustls.workspace = true
+
+[lints]
+workspace = true
