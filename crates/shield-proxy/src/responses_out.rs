@@ -48,6 +48,7 @@ use crate::response::{
 use crate::responses_api::{builtin_item_allowed, Fwd};
 use crate::responses_store::{valid_id, Binding};
 use crate::state::AppState;
+use crate::toolguard::{self, ToolPolicy};
 
 /// What an upstream output item is in the chat view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -520,6 +521,89 @@ impl View {
         }
     }
 
+    /// Built-in tool items that act like tool calls (shell commands,
+    /// patches, custom tool input: [`toolguard::builtin_call`]) get the tool
+    /// guard's per-call checks with the actions a function call gets, in
+    /// output order with the function calls (an earlier private-data call
+    /// counts for the session-flow check). A block replaces the whole
+    /// output with the blocked notice, like a blocked function call.
+    async fn gate_builtin_calls(&mut self, state: &AppState, ctx: &InspectCtx, notice: &str) {
+        let any = self
+            .others
+            .iter()
+            .flatten()
+            .any(|o| o.as_object().and_then(toolguard::builtin_call).is_some());
+        if !any {
+            return;
+        }
+        let ctx = ctx.with_stage(Stage::ResponseFinal);
+        let Some(policy) =
+            ToolPolicy::with_cache(&state.config().tool_guard, &ctx, &state.inner.tool_policy)
+        else {
+            return;
+        };
+        let names: Vec<String> = self
+            .calls_choice
+            .and_then(|ci| {
+                self.chat
+                    .get("choices")?
+                    .as_array()?
+                    .iter()
+                    .find(|c| c.get("index").and_then(Value::as_u64) == Some(ci))
+            })
+            .and_then(|c| c.pointer("/message/tool_calls"))
+            .and_then(Value::as_array)
+            .map(|calls| {
+                calls
+                    .iter()
+                    .map(|tc| {
+                        tc.pointer("/function/name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut tracker = ResponseTracker::default();
+        let mut private = false;
+        let mut blocked = false;
+        for slot in &self.slots {
+            match *slot {
+                Slot::Call(k) => {
+                    private |= names.get(k).is_some_and(|n| policy.flow_private(n));
+                }
+                Slot::Other(j) => {
+                    let Some(Some(item)) = self.others.get(j) else {
+                        continue;
+                    };
+                    let Some((name, args)) = item.as_object().and_then(toolguard::builtin_call)
+                    else {
+                        continue;
+                    };
+                    let mut v = Vec::new();
+                    policy.check_builtin(&name, &args, &mut v);
+                    private |= policy.check_flow(&name, Some(&args), private, &mut v);
+                    if toolguard::apply(v, ctx.shadow, &mut tracker).is_err() {
+                        blocked = true;
+                        break;
+                    }
+                }
+                Slot::Choice(..) => {}
+            }
+        }
+        if blocked {
+            if let Some(choices) = self.chat.get_mut("choices").and_then(Value::as_array_mut) {
+                choices.push(json!({"index": u64::from(u32::MAX),
+                    "message": {"role": "assistant", "content": notice},
+                    "finish_reason": "content_filter"}));
+            }
+        }
+        if let Some(ev) = tracker.take_event(&ctx, false) {
+            state.registry().publish(&ev).await;
+        }
+    }
+
     /// Function-call namespaces are model output the client gets whole,
     /// outside the chat view: inspected like tool names
     /// ([`inspect_identifier`]). A blocked one blocks the response: the
@@ -863,6 +947,7 @@ pub(crate) async fn finish_created(
     let notice = state.config().messages.response_blocked();
     view.gate_namespaces(state, ctx, &notice).await;
     view.gate_others(state, ctx).await;
+    view.gate_builtin_calls(state, ctx, &notice).await;
     let shell = Shell {
         id: fwd.shield_id.clone(),
         created_at: now_s(),
@@ -1018,6 +1103,7 @@ pub(crate) async fn finish_retrieved(
     let notice = state.config().messages.response_blocked();
     view.gate_namespaces(state, &ctx, &notice).await;
     view.gate_others(state, &ctx).await;
+    view.gate_builtin_calls(state, &ctx, &notice).await;
     let shell = Shell {
         id: id.to_string(),
         created_at: view.created_at.unwrap_or_else(now_s),

@@ -455,7 +455,7 @@ impl ToolPolicy {
 
     /// Whether `name` is classed private-data for the flow check (false
     /// when the check is off or the session untainted).
-    fn flow_private(&self, name: &str) -> bool {
+    pub(crate) fn flow_private(&self, name: &str) -> bool {
         self.flow
             .as_ref()
             .is_some_and(|f| f.classes.tool_capabilities(name).private_data)
@@ -575,6 +575,28 @@ impl ToolPolicy {
 
     /// Checks a complete call. `name_flagged`: the name already fired.
     pub fn check_call(&self, name: &str, args: &str, name_flagged: bool, out: &mut Vec<Violation>) {
+        self.check_call_with(name, args, name_flagged, true, out);
+    }
+
+    /// Checks a call of an allowlisted built-in tool of the Responses API
+    /// ([`builtin_call`]): what [`ToolPolicy::check_call`] judges in the
+    /// arguments (D91 config writes, D52 private URLs, D53 injection), not
+    /// the declared-name (D51) and schema checks, which belong to function
+    /// tools (the built-in tool was allowed by
+    /// `inbound.responses_api.allow_builtin_tools`, and its arguments are
+    /// Shield's mapping of the item, not the client's schema).
+    pub fn check_builtin(&self, name: &str, args: &str, out: &mut Vec<Violation>) {
+        self.check_call_with(name, args, true, false, out);
+    }
+
+    fn check_call_with(
+        &self,
+        name: &str,
+        args: &str,
+        name_flagged: bool,
+        schema: bool,
+        out: &mut Vec<Violation>,
+    ) {
         if !name_flagged {
             if let Some(v) = self.decoy_violation(name) {
                 out.push(v);
@@ -593,7 +615,7 @@ impl ToolPolicy {
             }
         }
         let parsed = parse_args(args);
-        if self.invalid_args != GuardAction::Off {
+        if schema && self.invalid_args != GuardAction::Off {
             if let Some(tools) = self.tools.as_ref().filter(|t| declares_tools(t)) {
                 let schema = tools
                     .declared
@@ -715,6 +737,81 @@ impl ToolPolicy {
         }
         self.check_count(count, out);
     }
+}
+
+/// A Responses API output item of a built-in tool that acts like a tool
+/// call, as the (name, JSON arguments) pair a function call doing the
+/// same would have, for the per-call checks ([`ToolPolicy::check_builtin`],
+/// [`ToolPolicy::check_flow`]): `shell_call` (`action.commands`) as
+/// `shell`, `local_shell_call` (`action.command`) as `local_shell`,
+/// `apply_patch_call` (`operation`: path and V4A diff, put into an
+/// `apply_patch` envelope) as `apply_patch`, `custom_tool_call` (freeform
+/// `input`, e.g. Codex's `apply_patch`) under its own name,
+/// `code_interpreter_call` (`code`), `computer_call`, `web_search_call`
+/// (`action`) and `file_search_call` (`queries`) under their tool's name.
+/// `None` for other items (outputs, messages, image generation).
+pub(crate) fn builtin_call(item: &Map<String, Value>) -> Option<(String, String)> {
+    let field = |k: &str| item.get(k).filter(|v| !v.is_null()).cloned();
+    let mut args = Map::new();
+    let name = match item.get("type").and_then(Value::as_str)? {
+        "shell_call" => {
+            args = field("action")?.as_object()?.clone();
+            "shell".to_string()
+        }
+        "local_shell_call" => {
+            args = field("action")?.as_object()?.clone();
+            "local_shell".to_string()
+        }
+        "apply_patch_call" => {
+            let op = item.get("operation")?.as_object()?;
+            let s = |k: &str| op.get(k).and_then(Value::as_str).unwrap_or_default();
+            let (verb, path, diff) = (s("type"), s("path"), s("diff"));
+            let head = match verb {
+                "create_file" => "Add File",
+                "delete_file" => "Delete File",
+                _ => "Update File",
+            };
+            let mut patch = format!("*** Begin Patch\n*** {head}: {path}\n");
+            if !diff.is_empty() {
+                patch.push_str(diff);
+                if !diff.ends_with('\n') {
+                    patch.push('\n');
+                }
+            }
+            patch.push_str("*** End Patch\n");
+            args.insert("operation".into(), Value::from(verb));
+            args.insert("path".into(), Value::from(path));
+            args.insert("input".into(), Value::from(patch));
+            "apply_patch".to_string()
+        }
+        "custom_tool_call" => {
+            let input = match field("input") {
+                Some(Value::String(s)) => Value::String(s),
+                Some(v) => Value::String(v.to_string()),
+                None => Value::from(""),
+            };
+            args.insert("input".into(), input);
+            item.get("name").and_then(Value::as_str)?.to_string()
+        }
+        "code_interpreter_call" => {
+            args.insert("code".into(), field("code").unwrap_or(Value::from("")));
+            "code_interpreter".to_string()
+        }
+        "computer_call" => {
+            args = field("action")?.as_object()?.clone();
+            "computer".to_string()
+        }
+        "web_search_call" => {
+            args = field("action").and_then(|a| a.as_object().cloned())?;
+            "web_search".to_string()
+        }
+        "file_search_call" => {
+            args.insert("queries".into(), field("queries").unwrap_or(Value::Null));
+            "file_search".to_string()
+        }
+        _ => return None,
+    };
+    Some((name, Value::Object(args).to_string()))
 }
 
 fn name_args(f: &Map<String, Value>) -> (&str, &str) {

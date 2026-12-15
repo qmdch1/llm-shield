@@ -61,6 +61,7 @@ use crate::responses_store::{valid_id, Store};
 use crate::sse::{SseParser, StreamInspector, Upstream, UpstreamFailure, KEEPALIVE};
 use crate::state::AppState;
 use crate::stream_shape::EventWriter;
+use crate::toolguard::{self, ToolPolicy};
 
 /// What the upstream side learned, read by the client side.
 #[derive(Default)]
@@ -729,6 +730,11 @@ struct Back {
     /// once, at the end of the stream, on failure or when the client goes
     /// away.
     record: Option<(Store, String)>,
+    /// The tool guard's policy for built-in tool items that act like tool
+    /// calls (`None`: the guard is off).
+    policy: Option<ToolPolicy>,
+    /// A built-in tool item of this response was classed private-data.
+    builtin_private: bool,
 }
 
 impl Drop for Back {
@@ -1231,6 +1237,9 @@ impl Back {
             spawn_withheld_event(&self.state, &self.ctx);
             return;
         }
+        if self.blocks_builtin_call(&item) {
+            return;
+        }
         let pos = self.items.len();
         if let Some(o) = item.as_object_mut() {
             o.insert("id".into(), Value::from(self.shell.item_id("bt", pos)));
@@ -1248,6 +1257,43 @@ impl Back {
         f.insert("output_index".into(), Value::from(pos));
         f.insert("item".into(), item);
         self.emit("response.output_item.done", f);
+    }
+
+    /// The tool guard's per-call checks on a built-in tool item that acts
+    /// like a tool call ([`toolguard::builtin_call`]), before any of it is
+    /// sent, with the actions a function call gets (the function calls
+    /// shown so far count for the session-flow check). A block ends the
+    /// response like a block of the inspector (`content_filter`), and
+    /// nothing more is read from the upstream.
+    fn blocks_builtin_call(&mut self, item: &Value) -> bool {
+        let Some(policy) = self.policy.clone() else {
+            return false;
+        };
+        let Some((name, args)) = item.as_object().and_then(toolguard::builtin_call) else {
+            return false;
+        };
+        let private = self.builtin_private
+            || self
+                .items
+                .iter()
+                .any(|i| i.kind == Kind::Calls && policy.flow_private(&i.name));
+        let mut v = Vec::new();
+        policy.check_builtin(&name, &args, &mut v);
+        self.builtin_private |= policy.check_flow(&name, Some(&args), private, &mut v);
+        let mut tracker = ResponseTracker::default();
+        let blocked = toolguard::apply(v, self.ctx.shadow, &mut tracker).is_err();
+        if let Some(ev) = tracker.take_event(&self.ctx, false) {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let state = self.state.clone();
+                handle.spawn(async move { state.registry().publish(&ev).await });
+            }
+        }
+        if blocked {
+            self.filter = true;
+            self.finalize();
+            self.eof = true;
+        }
+        blocked
     }
 
     /// End of the inspected stream (`[DONE]`).
@@ -1348,6 +1394,11 @@ pub(crate) fn stream_body<H: Send + 'static>(
             .saturating_mul(1024 * 1024),
     };
     let request_id = ctx.request_id;
+    let policy = ToolPolicy::with_cache(
+        &state.config().tool_guard,
+        &ctx.with_stage(Stage::ResponseChunk),
+        &state.inner.tool_policy,
+    );
     let inspector = StreamInspector::new(
         state.clone(),
         Endpoint::ChatCompletions,
@@ -1384,6 +1435,8 @@ pub(crate) fn stream_body<H: Send + 'static>(
         eof: false,
         out: Vec::new(),
         record,
+        policy,
+        builtin_private: false,
     };
     client_body(state, request_id, back, hold)
 }
