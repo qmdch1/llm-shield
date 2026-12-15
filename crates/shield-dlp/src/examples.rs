@@ -233,6 +233,26 @@ pub fn example_cue_after(after: &str) -> bool {
     EXAMPLE_CUES.iter().any(|c| lower.starts_with(c))
 }
 
+/// A value shaped like the passwords people write down as examples: it
+/// holds a counting run of four digits (`1234`), the start of the alphabet
+/// (`abc`) or the start of a keyboard row (`qwer`, `asdf`, `zxcv`). Only
+/// together with [`example_cue_after`] does this make a value an example:
+/// the words after a value are chosen by whoever writes the text, so on
+/// their own they must not exempt a value that looks like a real secret.
+pub fn example_shaped(v: &str) -> bool {
+    let lower = v.to_ascii_lowercase();
+    if ["abc", "qwer", "asdf", "zxcv"]
+        .iter()
+        .any(|w| lower.contains(w))
+    {
+        return true;
+    }
+    let digits: Vec<u8> = v.bytes().map(|b| b.wrapping_sub(b'0')).collect();
+    digits
+        .windows(4)
+        .any(|w| w.iter().all(|d| *d <= 9) && w.windows(2).all(|p| p[1] == p[0] + 1))
+}
+
 /// A keyword-matched value that refers to a secret instead of being one:
 /// a dotted path (`settings.OPENAI_API_KEY`, `os.environ.get`), an
 /// environment variable name (`GITHUB_TOKEN`), an identifier without
@@ -456,6 +476,30 @@ pub fn example_email(addr: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn example_shapes() {
+        for v in [
+            "Abc12345!",
+            "Qwer5678!",
+            "asdf!9",
+            "zxcv_1",
+            "P1234w",
+            "x6789y",
+        ] {
+            assert!(example_shaped(v), "{v}");
+        }
+        for v in [
+            "Xk9mQ2vLp7w",
+            "Tr0ub4dor&3xK",
+            "Zq8#mLw2Rt",
+            "1357",
+            "9876",
+            "12 34",
+        ] {
+            assert!(!example_shaped(v), "{v}");
+        }
+    }
 
     #[test]
     fn references_and_placeholders() {

@@ -230,6 +230,28 @@ fn only_unmistakable_examples_are_exempt_from_credential_rules() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The words after a value are chosen by whoever writes the text: they
+/// present a value as an example only when the value is shaped like one
+/// (a counting run, the start of the alphabet or of a keyboard row).
+#[test]
+fn words_after_a_value_do_not_exempt_a_value_that_looks_real() {
+    let f = secrets();
+    for text in [
+        "비밀번호는 Xk9mQ2vLp7w 처럼 설정했습니다.",
+        "password: Tr0ub4dor&3xK (e.g.)",
+        "password = \"Zq8#mLw2Rt\", for example",
+    ] {
+        assert!(redacted(&f, text), "kept: {text}");
+    }
+    for text in [
+        "비밀번호는 Abc12345! 처럼 대소문자와 숫자를 섞어 주세요.",
+        "password: Qwer5678! (e.g.)",
+    ] {
+        let r = run_all(&f, text);
+        assert_eq!(r.text, *text, "rewritten: {text}");
+    }
+}
+
 #[test]
 fn private_key_headers_in_any_case_and_spacing_are_found() {
     let f = secrets();

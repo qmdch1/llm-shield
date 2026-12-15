@@ -1079,7 +1079,9 @@ impl SecretScanner {
                         .nth(examples::EXAMPLE_CUE_WINDOW)
                         .map_or(after.len(), |(i, _)| i);
                     reach = reach.max(g.end() + window);
-                    if examples::example_cue_after(&after[..window]) {
+                    if examples::example_cue_after(&after[..window])
+                        && examples::example_shaped(val)
+                    {
                         return None;
                     }
                 } else if r.id == "dlp.secret.db_password" || r.id == "dlp.secret.url_credentials" {

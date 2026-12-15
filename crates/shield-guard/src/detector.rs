@@ -42,7 +42,7 @@ impl Detector for GuardDetector {
         // Re-spaced / re-joined copies of the primary text carry nothing a
         // language model does not already read in the primary; judging them
         // would only multiply guard calls for long inputs.
-        if kind.is_some_and(|k| SKIP_VARIANTS.contains(&k)) || text.trim().is_empty() {
+        if kind.is_some_and(skipped_variant) || text.trim().is_empty() {
             return Ok(Vec::new());
         }
         let id = self.id();
@@ -105,6 +105,16 @@ impl Detector for GuardDetector {
 /// Variant kinds (see `shield_detect::variant`) the guard does not judge.
 const SKIP_VARIANTS: &[&str] = &["nl", "words", "join", "skel", "zw", "rejoin"];
 
+/// `kind` is a re-spaced or re-joined copy the guard does not judge: one
+/// of [`SKIP_VARIANTS`], or such a copy of a decoded text (`b64>skel`).
+/// The decoded text itself (`b64`) is judged.
+fn skipped_variant(kind: &str) -> bool {
+    SKIP_VARIANTS.contains(&kind)
+        || kind
+            .rsplit_once('>')
+            .is_some_and(|(_, last)| SKIP_VARIANTS.contains(&last))
+}
+
 /// Splits a `U+FDD0 kind U+FDD1 body` tagged variant (see
 /// `shield_detect::variant`); untagged text is returned as is.
 fn split_variant(text: &str) -> (Option<&str>, &str) {
@@ -160,5 +170,17 @@ mod tests {
             (Some("b64"), "hello")
         );
         assert_eq!(split_variant("plain"), (None, "plain"));
+    }
+
+    /// Re-spaced copies are not judged, also when they are copies of a
+    /// decoded text; the decoded text itself is.
+    #[test]
+    fn respaced_copies_of_decoded_text_are_skipped() {
+        for kind in ["skel", "zw", "b64>skel", "hex>b64>skel", "url>words"] {
+            assert!(skipped_variant(kind), "{kind}");
+        }
+        for kind in ["b64", "hex>b64", "ansi", "rot13"] {
+            assert!(!skipped_variant(kind), "{kind}");
+        }
     }
 }
