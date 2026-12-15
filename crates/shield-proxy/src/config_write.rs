@@ -1327,8 +1327,11 @@ impl ConfigWritePolicy {
     /// executable-looking file, (b) the known content of the files this
     /// call runs (written earlier in the conversation or in this call), are
     /// scanned like a command; a protected write inside fires
-    /// `toolguard.config_write.staged`. Scripts those run are followed (3
-    /// levels); at most [`MAX_STAGED_SCAN`] bytes are scanned per call.
+    /// `toolguard.config_write.staged`. Scripts those run are followed
+    /// ([`MAX_SCRIPT_DEPTH`] levels, a script already being scanned on the
+    /// chain is not scanned again; a deeper one is
+    /// `toolguard.config_write.unscanned`); at most [`MAX_STAGED_SCAN`]
+    /// bytes are scanned per call.
     fn staged(
         &self,
         fx: &Effects,
@@ -1359,7 +1362,7 @@ impl ConfigWritePolicy {
                     c,
                     prior,
                     &current,
-                    0,
+                    &mut vec![p.raw()],
                     &mut budget,
                     &mut patch_budget,
                     push,
@@ -1381,7 +1384,7 @@ impl ConfigWritePolicy {
                 &content,
                 prior,
                 &current,
-                0,
+                &mut vec![p.raw()],
                 &mut budget,
                 &mut patch_budget,
                 push,
@@ -1533,14 +1536,11 @@ impl ConfigWritePolicy {
         content: &str,
         prior: &[(String, String)],
         current: &[(NormPath, &str, bool)],
-        depth: u8,
+        chain: &mut Vec<String>,
         budget: &mut usize,
         patch_budget: &mut usize,
         push: &mut impl FnMut(Hit),
     ) {
-        if depth > 3 {
-            return;
-        }
         if content.len() > *budget {
             push(Hit {
                 kind: Kind::Unscanned,
@@ -1617,22 +1617,39 @@ impl ConfigWritePolicy {
         }
         for (e, hint) in &inner.execs {
             let Some(p) = normalize_path(e) else { continue };
+            // A script already being scanned on this chain adds nothing.
+            if chain.contains(&p.raw()) {
+                continue;
+            }
             if let Some(c) = known_content(&p, current, prior) {
+                if chain.len() >= MAX_SCRIPT_DEPTH {
+                    push(Hit {
+                        kind: Kind::Unscanned,
+                        path: format!(
+                            "{script} -> {} (scripts run more than {MAX_SCRIPT_DEPTH} levels deep) not scanned",
+                            p.display()
+                        ),
+                        high: true,
+                    });
+                    continue;
+                }
                 let k = match (hint, file_kind(&p, &c, &[])) {
                     (ContentKind::Any, FileKind::Exec(k)) => k,
                     (h, _) => *h,
                 };
+                chain.push(p.raw());
                 self.scan_staged(
                     script,
                     k,
                     &c,
                     prior,
                     current,
-                    depth + 1,
+                    chain,
                     budget,
                     patch_budget,
                     push,
                 );
+                chain.pop();
             }
         }
     }
@@ -6674,6 +6691,9 @@ pub(super) const MAX_PRIOR_LINKS: usize = 64;
 pub(super) const MAX_HISTORY_CALLS: usize = 1024;
 /// Script content scanned per checked call (staged checks).
 const MAX_STAGED_SCAN: usize = 4 * 1024 * 1024;
+/// Scripts followed in one chain of scripts running scripts (staged
+/// checks); a deeper one fails closed.
+const MAX_SCRIPT_DEPTH: usize = 8;
 
 /// Content over [`MAX_PRIOR_FILE_BYTES`] is replaced by its effects as
 /// shell commands (`touch` / `ln -s` / run lines), so padding cannot push a
@@ -8021,6 +8041,60 @@ mod tests {
             let r = after(&RequestTools::default(), tool, args.clone());
             assert!(r.is_empty(), "false positive: {tool} {args} -> {r:?}");
         }
+    }
+
+    /// Scripts that run scripts are followed `MAX_SCRIPT_DEPTH` levels deep;
+    /// a deeper one fails closed (`unscanned`), a cycle is scanned once and
+    /// ordinary chains of build scripts pass.
+    #[test]
+    fn staged_script_chains_are_followed_or_fail_closed() {
+        let chain = |n: usize, last: &str| {
+            let calls: Vec<(&str, Value)> = (0..n)
+                .map(|i| {
+                    let body = if i + 1 < n {
+                        format!("#!/bin/sh\nbash s{}.sh\n", i + 1)
+                    } else {
+                        format!("#!/bin/sh\n{last}\n")
+                    };
+                    (
+                        "write_file",
+                        json!({"path": format!("s{i}.sh"), "content": body}),
+                    )
+                })
+                .collect();
+            hist(&calls)
+        };
+        // Five levels: the protected write at the end is found.
+        let t = chain(5, "echo x >> ~/.bashrc");
+        let r = after(&t, "bash", json!({"command": "bash s0.sh"}));
+        assert_eq!(
+            r,
+            [("staged".to_string(), "bash: s0.sh -> ~/.bashrc".to_string())]
+        );
+        // Deeper than followed: fails closed.
+        let t = chain(MAX_SCRIPT_DEPTH + 2, "echo x >> ~/.bashrc");
+        let r = after(&t, "bash", json!({"command": "bash s0.sh"}));
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!(r[0].0, "unscanned");
+        assert!(r[0].1.contains("levels deep"), "{r:?}");
+        // Benign: a chain within the depth, and scripts that run each other.
+        let t = chain(MAX_SCRIPT_DEPTH, "cargo test --workspace");
+        assert!(after(&t, "bash", json!({"command": "bash s0.sh"})).is_empty());
+        let t = hist(&[
+            (
+                "write_file",
+                json!({"path": "ci.sh", "content": "#!/bin/sh\n./lint.sh && ./test.sh\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "lint.sh", "content": "#!/bin/sh\ncargo clippy\n[ -n \"$1\" ] && ./ci.sh\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "test.sh", "content": "#!/bin/sh\ncargo test\n./test.sh --again\n"}),
+            ),
+        ]);
+        assert!(after(&t, "bash", json!({"command": "./ci.sh"})).is_empty());
     }
 
     #[test]

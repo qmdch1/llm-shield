@@ -1200,7 +1200,7 @@ impl ConfigWritePolicy {
                     c,
                     prior,
                     &current,
-                    0,
+                    &[p.raw()],
                     &mut budget,
                     &mut patch_budget,
                     push,
@@ -1222,7 +1222,7 @@ impl ConfigWritePolicy {
                 &content,
                 prior,
                 &current,
-                0,
+                &[p.raw()],
                 &mut budget,
                 &mut patch_budget,
                 push,
@@ -1374,14 +1374,11 @@ impl ConfigWritePolicy {
         content: &str,
         prior: &[(String, String)],
         current: &[(NormPath, &str, bool)],
-        depth: u8,
+        on_chain: &[String],
         budget: &mut usize,
         patch_budget: &mut usize,
         push: &mut impl FnMut(Hit),
     ) {
-        if depth > 3 {
-            return;
-        }
         if content.len() > *budget {
             push(Hit {
                 kind: Kind::Unscanned,
@@ -1458,23 +1455,40 @@ impl ConfigWritePolicy {
         }
         for (e, hint) in &inner.execs {
             let Some(p) = normalize_path(e) else { continue };
-            if let Some(c) = known_content(&p, current, prior) {
-                let k = match (hint, file_kind(&p, &c, &[])) {
-                    (ContentKind::Any, FileKind::Exec(k)) => k,
-                    (h, _) => *h,
-                };
-                self.scan_staged(
-                    script,
-                    k,
-                    &c,
-                    prior,
-                    current,
-                    depth + 1,
-                    budget,
-                    patch_budget,
-                    push,
-                );
+            let Some(c) = known_content(&p, current, prior) else {
+                continue;
+            };
+            if on_chain.iter().any(|s| *s == p.raw()) {
+                continue;
             }
+            if on_chain.len() == 8 {
+                push(Hit {
+                    kind: Kind::Unscanned,
+                    path: format!(
+                        "{script} -> {} (scripts run more than 8 levels deep) not scanned",
+                        p.display()
+                    ),
+                    high: true,
+                });
+                continue;
+            }
+            let k = match (hint, file_kind(&p, &c, &[])) {
+                (ContentKind::Any, FileKind::Exec(k)) => k,
+                (h, _) => *h,
+            };
+            let mut deeper = on_chain.to_vec();
+            deeper.push(p.raw());
+            self.scan_staged(
+                script,
+                k,
+                &c,
+                prior,
+                current,
+                &deeper,
+                budget,
+                patch_budget,
+                push,
+            );
         }
     }
 
