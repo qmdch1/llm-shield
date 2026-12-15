@@ -155,6 +155,7 @@ pub mod protocol;
 mod queue;
 mod server;
 mod setup;
+mod supervise;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -268,6 +269,12 @@ pub struct PeerStats {
     pub last_sync: Option<UtcDateTime>,
     /// Changes received from this peer that changed the state here.
     pub received: u64,
+    /// Changes received from this peer that were already known here (a
+    /// comparison applied them first, or a newer version is known).
+    pub stale: u64,
+    /// Restarts of this peer's sender and comparison tasks after a panic
+    /// (`last_error` names the latest).
+    pub restarts: u64,
     /// Block versions adopted from this peer by comparisons.
     pub adopted: u64,
     /// Local blocks removed by this peer's tombstones in comparisons.
@@ -288,7 +295,24 @@ pub struct ClusterStats {
     pub rejected: u64,
     /// The latest refusal reason and address.
     pub last_rejection: Option<String>,
+    /// Restarts of the peer listener after a panic, and the latest reason.
+    pub listener_restarts: u64,
+    pub listener_error: Option<String>,
     pub peers: Vec<PeerStats>,
+}
+
+/// Debug builds only: a background task [`Cluster::panic_for_tests`] makes
+/// panic.
+#[doc(hidden)]
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone)]
+pub enum TestPanic {
+    /// The listener, at its next connection.
+    Listener,
+    /// The sender to this peer, before its next request.
+    Sender(String),
+    /// The comparison with this peer, before its next run.
+    Comparison(String),
 }
 
 /// Handle of the running replication. Cheap to clone; dropping the last
@@ -420,23 +444,65 @@ pub async fn start_with_listener(
     let (stop, stop_rx) = watch::channel(None);
     let mut tasks = Vec::with_capacity(1 + 2 * peers.len());
     let tls = common.acceptor.is_some();
-    tasks.push(tokio::spawn(server::serve(
-        server.clone(),
-        listener,
-        common.acceptor,
-        stop_rx.clone(),
-    )));
+    // Every task is supervised (restarted after a panic, see `supervise`).
+    // The listener stays bound while its task restarts.
+    let listener = Arc::new(listener);
+    let acceptor = common.acceptor;
+    tasks.push(tokio::spawn({
+        let (server, stop) = (server.clone(), stop_rx.clone());
+        let on_panic = {
+            let server = server.clone();
+            move |why: &str| {
+                server.restarts.fetch_add(1, Ordering::Relaxed);
+                *server
+                    .last_task_error
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) =
+                    Some(format!("listener task panicked ({why}); restarted"));
+            }
+        };
+        supervise::supervise(
+            "cluster listener".into(),
+            stop.clone(),
+            move || {
+                server::serve(
+                    server.clone(),
+                    listener.clone(),
+                    acceptor.clone(),
+                    stop.clone(),
+                )
+            },
+            on_panic,
+        )
+    }));
     for p in &peers {
-        tasks.push(tokio::spawn(peer::run_sender(
-            link.clone(),
-            p.clone(),
-            stop_rx.clone(),
-        )));
-        tasks.push(tokio::spawn(peer::run_sync(
-            link.clone(),
-            p.clone(),
-            stop_rx.clone(),
-        )));
+        let mut last_head = None;
+        tasks.push(tokio::spawn({
+            let (link, peer, stop) = (link.clone(), p.clone(), stop_rx.clone());
+            let on_panic = {
+                let peer = peer.clone();
+                move |why: &str| peer.task_panicked(true, why, &mut last_head)
+            };
+            supervise::supervise(
+                format!("cluster sender to {}", p.name),
+                stop.clone(),
+                move || peer::run_sender(link.clone(), peer.clone(), stop.clone()),
+                on_panic,
+            )
+        }));
+        tasks.push(tokio::spawn({
+            let (link, peer, stop) = (link.clone(), p.clone(), stop_rx.clone());
+            let on_panic = {
+                let peer = peer.clone();
+                move |why: &str| peer.task_panicked(false, why, &mut None)
+            };
+            supervise::supervise(
+                format!("cluster comparison with {}", p.name),
+                stop.clone(),
+                move || peer::run_sync(link.clone(), peer.clone(), stop.clone()),
+                on_panic,
+            )
+        }));
     }
     // Registered last: from here on every local change is queued for
     // every peer (the request path only pushes into the queues).
@@ -484,7 +550,38 @@ impl Cluster {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
+            listener_restarts: i.server.restarts.load(Ordering::Relaxed),
+            listener_error: i
+                .server
+                .last_task_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
             peers: i.peers.iter().map(|p| p.stats()).collect(),
+        }
+    }
+
+    /// Debug builds only: makes one background task panic (supervision
+    /// tests).
+    #[doc(hidden)]
+    #[cfg(debug_assertions)]
+    pub fn panic_for_tests(&self, task: TestPanic) {
+        let peer = |name: &str| {
+            self.inner
+                .peers
+                .iter()
+                .find(|p| p.name == name)
+                .cloned()
+                .expect("no such peer")
+        };
+        match task {
+            TestPanic::Listener => self
+                .inner
+                .server
+                .panic_listener
+                .store(true, Ordering::Relaxed),
+            TestPanic::Sender(name) => peer(&name).panic_sender.store(true, Ordering::Relaxed),
+            TestPanic::Comparison(name) => peer(&name).panic_sync.store(true, Ordering::Relaxed),
         }
     }
 
@@ -510,6 +607,9 @@ impl Cluster {
             let grace = deadline + Duration::from_millis(250);
             if tokio::time::timeout_at(grace, &mut task).await.is_err() {
                 task.abort();
+                // Until the aborted task is gone it may still hold the
+                // listener's address: return only after that (bounded).
+                let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
             }
         }
     }

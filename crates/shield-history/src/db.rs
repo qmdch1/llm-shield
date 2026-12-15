@@ -23,6 +23,9 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (5, include_str!("../migrations/0005_request_log_chain.sql")),
 ];
 
+/// Newest schema version this build knows (its last migration).
+const SCHEMA_VERSION: i64 = MIGRATIONS[MIGRATIONS.len() - 1].0;
+
 pub(crate) fn is_sqlite_url(url: &str) -> bool {
     url.starts_with("sqlite:")
 }
@@ -152,13 +155,22 @@ pub(crate) async fn connect(url: &str, max_connections: u32) -> Result<AnyPool, 
         })
         .connect(&normalize_url(url))
         .await?;
+    // Before anything is written: a database of a newer release is not
+    // this build's to change.
+    if let Err(e) = refuse_newer_schema(&pool, db_file).await {
+        pool.close().await;
+        return Err(e);
+    }
     if sqlite && !memory {
         // Persistent per database file.
         sqlx::query("PRAGMA journal_mode = WAL")
             .fetch_optional(&pool)
             .await?;
     }
-    migrate(&pool).await?;
+    if let Err(e) = migrate(&pool, db_file).await {
+        pool.close().await;
+        return Err(e);
+    }
     if let Some(p) = db_file {
         restrict_db_files(p);
     }
@@ -238,7 +250,48 @@ pub(crate) fn is_row_error(e: &HistoryError) -> bool {
     }
 }
 
-async fn migrate(pool: &AnyPool) -> Result<(), HistoryError> {
+/// Refuses a database whose stored schema version is above
+/// [`SCHEMA_VERSION`]: it was written by a newer release (typically an
+/// upgrade followed by a rollback to an older package), and this build
+/// neither knows what that release stores nor may change it (rows it does
+/// not understand, chains it would extend or report as tampered). Read
+/// only; a database without a `schema_version` table (a new one) passes,
+/// and [`migrate`] checks again before it writes anything.
+async fn refuse_newer_schema(
+    pool: &AnyPool,
+    db_file: Option<&std::path::Path>,
+) -> Result<(), HistoryError> {
+    let Ok(row) = sqlx::query("SELECT MAX(version) AS v FROM schema_version")
+        .fetch_one(pool)
+        .await
+    else {
+        return Ok(());
+    };
+    let stored = row.try_get::<Option<i64>, _>("v").ok().flatten();
+    check_schema_version(stored.unwrap_or(0), db_file)
+}
+
+fn check_schema_version(
+    stored: i64,
+    db_file: Option<&std::path::Path>,
+) -> Result<(), HistoryError> {
+    if stored <= SCHEMA_VERSION {
+        return Ok(());
+    }
+    let which = match db_file {
+        Some(p) => format!("the history database {}", p.display()),
+        None => "the history database".to_string(),
+    };
+    Err(HistoryError::Internal(format!(
+        "{which} was written by a newer release of LLM Shield (schema version {stored}; this \
+         release knows schema versions up to {SCHEMA_VERSION}), for example before a rollback \
+         to an older package. It was not opened for writing and is left unchanged. Run the \
+         release that wrote it again, or restore the backup of the history database (with its \
+         chain key and checkpoint files) made before the upgrade to use this release"
+    )))
+}
+
+async fn migrate(pool: &AnyPool, db_file: Option<&std::path::Path>) -> Result<(), HistoryError> {
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS schema_version (version BIGINT PRIMARY KEY, applied_at BIGINT NOT NULL)",
     )
@@ -248,6 +301,7 @@ async fn migrate(pool: &AnyPool) -> Result<(), HistoryError> {
         .fetch_one(pool)
         .await?
         .try_get::<i64, _>("v")?;
+    check_schema_version(current, db_file)?;
     for (version, sql) in MIGRATIONS {
         if *version <= current {
             continue;
@@ -358,6 +412,20 @@ impl Where {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn newer_schema_versions_are_refused() {
+        assert_eq!(SCHEMA_VERSION, MIGRATIONS.len() as i64);
+        for v in [0, 1, SCHEMA_VERSION] {
+            assert!(check_schema_version(v, None).is_ok(), "{v}");
+        }
+        for v in [SCHEMA_VERSION + 1, i64::MAX] {
+            let e = check_schema_version(v, Some(std::path::Path::new("/d/h.db")))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("/d/h.db") && e.contains("newer release"), "{e}");
+        }
+    }
 
     #[test]
     fn splits() {

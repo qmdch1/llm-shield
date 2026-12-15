@@ -122,6 +122,11 @@ pub const DEFAULT_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 pub const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(300);
 /// Longest name accepted for a table or set.
 const MAX_NAME: usize = 64;
+/// Supervised task name of the nft worker (in [`KernelDropOptions::health`]).
+pub const KERNEL_DROP_TASK: &str = "kernel_drop_worker";
+/// At most one `system.degraded` event per this interval for restarts of
+/// the worker (each restart is logged).
+const RESTART_REPORT_EVERY: Duration = Duration::from_secs(3600);
 
 /// Invalid `kernel_drop` configuration or missing runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -690,6 +695,8 @@ pub struct KernelDropStats {
     /// Re-syncs the worker ran from its own mirror (periodic or after a
     /// failure); also counted in `resyncs`.
     pub repairs: AtomicU64,
+    /// Restarts of the worker after it ended unexpectedly (a panic).
+    pub restarts: AtomicU64,
 }
 
 /// Point-in-time copy of [`KernelDropStats`].
@@ -701,6 +708,7 @@ pub struct KernelDropCounters {
     pub commands_failed: u64,
     pub resyncs: u64,
     pub repairs: u64,
+    pub restarts: u64,
 }
 
 /// Tunables of [`KernelDrop::spawn`].
@@ -717,6 +725,11 @@ pub struct KernelDropOptions {
     /// First retry delay after a failed invocation (doubles per failure
     /// up to [`MAX_RETRY_BACKOFF`]).
     pub retry_backoff: Duration,
+    /// Registry the worker is supervised in ([`KERNEL_DROP_TASK`]: state,
+    /// restarts and last error, as in `/admin/status`). The worker is
+    /// restarted after a panic (back-off 1 s .. 60 s) either way; `None`
+    /// uses a registry of its own.
+    pub health: Option<Arc<shield_history::Health>>,
 }
 
 impl Default for KernelDropOptions {
@@ -727,6 +740,7 @@ impl Default for KernelDropOptions {
             events: None,
             resync_interval: None,
             retry_backoff: DEFAULT_RETRY_BACKOFF,
+            health: None,
         }
     }
 }
@@ -777,33 +791,40 @@ impl KernelDrop {
         opts: KernelDropOptions,
     ) -> Result<Self, KernelDropError> {
         let target = NftTarget::parse(&cfg.ipset)?;
-        let rt = tokio::runtime::Handle::try_current()
+        tokio::runtime::Handle::try_current()
             .map_err(|_| KernelDropError("auto_block.kernel_drop needs a Tokio runtime".into()))?;
         let (tx, rx) = mpsc::channel(opts.queue_capacity.max(1));
         let stats = Arc::new(KernelDropStats::default());
         let shared = Arc::new(Shared::default());
         let interval = opts.resync_interval.unwrap_or(cfg.resync_interval.0);
-        let first_backoff = opts.retry_backoff.max(Duration::from_millis(1));
-        let worker = Worker {
+        let seed = WorkerSeed {
             target: target.clone(),
             runner,
             stats: stats.clone(),
             shared: shared.clone(),
             events: opts.events,
             max_batch: opts.max_batch.max(1),
-            failures: 0,
-            suppressed_logs: 0,
-            last_log: None,
-            notified: false,
-            mirror: HashMap::new(),
-            initialized: false,
             resync_interval: (!interval.is_zero()).then_some(interval),
-            next_periodic: None,
-            retry_at: None,
-            first_backoff,
-            backoff: first_backoff,
+            first_backoff: opts.retry_backoff.max(Duration::from_millis(1)),
+            health: opts.health.unwrap_or_default(),
+            last_report: Arc::new(std::sync::Mutex::new(None)),
         };
-        rt.spawn(worker.run(rx));
+        let rx = Arc::new(tokio::sync::Mutex::new(rx));
+        // Never set: the worker ends when every handle is gone (its queue
+        // closes), which also ends the supervision.
+        let (_stop, stop) = tokio::sync::watch::channel(false);
+        let starts = Arc::new(AtomicU64::new(0));
+        shield_history::supervise(KERNEL_DROP_TASK, seed.health.clone(), stop, move || {
+            let restart = starts.fetch_add(1, Ordering::Relaxed) > 0;
+            let (seed, rx) = (seed.clone(), rx.clone());
+            async move {
+                if restart {
+                    seed.restarted().await;
+                }
+                seed.worker().run(rx).await;
+                Ok(())
+            }
+        });
         Ok(Self {
             target,
             after_level: cfg.after_level.max(1),
@@ -830,6 +851,7 @@ impl KernelDrop {
             commands_failed: self.stats.commands_failed.load(Ordering::Relaxed),
             resyncs: self.stats.resyncs.load(Ordering::Relaxed),
             repairs: self.stats.repairs.load(Ordering::Relaxed),
+            restarts: self.stats.restarts.load(Ordering::Relaxed),
         }
     }
 
@@ -892,6 +914,82 @@ impl KernelDrop {
         let (tx, rx) = oneshot::channel();
         if self.tx.send(Msg::Barrier(tx)).await.is_ok() {
             let _ = rx.await;
+        }
+    }
+}
+
+/// What every (re)started worker is built from.
+#[derive(Clone)]
+struct WorkerSeed {
+    target: NftTarget,
+    runner: Arc<dyn NftRunner>,
+    stats: Arc<KernelDropStats>,
+    shared: Arc<Shared>,
+    events: Option<Arc<dyn EventSink>>,
+    max_batch: usize,
+    resync_interval: Option<Duration>,
+    first_backoff: Duration,
+    health: Arc<shield_history::Health>,
+    /// When a restart was last reported as `system.degraded`.
+    last_report: Arc<std::sync::Mutex<Option<Instant>>>,
+}
+
+impl WorkerSeed {
+    /// A worker that knows nothing about the sets yet: it executes queued
+    /// operations and asks for a full snapshot before it repairs anything.
+    fn worker(&self) -> Worker {
+        Worker {
+            target: self.target.clone(),
+            runner: self.runner.clone(),
+            stats: self.stats.clone(),
+            shared: self.shared.clone(),
+            events: self.events.clone(),
+            max_batch: self.max_batch,
+            failures: 0,
+            suppressed_logs: 0,
+            last_log: None,
+            notified: false,
+            mirror: HashMap::new(),
+            initialized: false,
+            resync_interval: self.resync_interval,
+            next_periodic: None,
+            retry_at: None,
+            first_backoff: self.first_backoff,
+            backoff: self.first_backoff,
+        }
+    }
+
+    /// The previous worker ended unexpectedly (the supervisor logged it and
+    /// waited its back-off): count it, ask the block map for a full
+    /// snapshot right away (the new worker's view of the sets is empty and
+    /// operations the old one had taken are lost) and report it.
+    async fn restarted(&self) {
+        let n = self.stats.restarts.fetch_add(1, Ordering::Relaxed) + 1;
+        *self
+            .shared
+            .not_before
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.shared.dirty.store(true, Ordering::Relaxed);
+        let why = self
+            .health
+            .snapshot()
+            .tasks
+            .into_iter()
+            .find(|t| t.name == KERNEL_DROP_TASK)
+            .and_then(|t| t.last_error)
+            .unwrap_or_else(|| "ended unexpectedly".into());
+        tracing::error!(target: "shield::block", restarts = n, error = %why, "kernel_drop: the nft worker was restarted; the sets are re-synced from the block list");
+        let report = {
+            let mut last = self.last_report.lock().unwrap_or_else(|e| e.into_inner());
+            let due = last.is_none_or(|t| t.elapsed() >= RESTART_REPORT_EVERY);
+            if due {
+                *last = Some(Instant::now());
+            }
+            due
+        };
+        if let (true, Some(sink)) = (report, &self.events) {
+            sink.publish(&restart_event(&self.target, &why, n)).await;
         }
     }
 }
@@ -972,7 +1070,10 @@ impl Worker {
         self.resync(entries).await;
     }
 
-    async fn run(mut self, mut rx: mpsc::Receiver<Msg>) {
+    /// Executes queued messages until every handle is gone. The queue
+    /// outlives a worker that panics, so its restart continues with it.
+    async fn run(mut self, rx: Arc<tokio::sync::Mutex<mpsc::Receiver<Msg>>>) {
+        let mut rx = rx.lock().await;
         loop {
             let first = match self.next_wake() {
                 Some(at) => {
@@ -1153,6 +1254,31 @@ fn failure_event(target: &NftTarget, e: &NftError) -> SecurityEvent {
         target.family.as_str(),
         target.table,
         e.hint()
+    ))
+}
+
+fn restart_event(target: &NftTarget, why: &str, restarts: u64) -> SecurityEvent {
+    let finding = Finding::deterministic(
+        "kernel_drop",
+        "kernel_drop_worker_restarted",
+        Category::DetectorFailure,
+    )
+    .with_stage(Stage::Transport)
+    .with_evidence(why);
+    SecurityEvent::new(
+        EventKind::SystemDegraded,
+        Source::from_peer(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+        Stage::Transport,
+        Action::Allow,
+    )
+    .with_severity(Severity::High)
+    .with_findings(vec![finding])
+    .with_reason(format!(
+        "auto_block.kernel_drop: the nft worker for table {} {} stopped unexpectedly ({why}) and \
+         was restarted ({restarts} restarts so far); the kernel sets are re-synced from the block \
+         list. Shield kept blocking these clients itself meanwhile",
+        target.family.as_str(),
+        target.table,
     ))
 }
 

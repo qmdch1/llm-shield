@@ -1133,3 +1133,97 @@ async fn replicated_blocks_follow_the_kernel_drop_rules() {
         ]
     );
 }
+
+// ------------------------------------------------------------ supervision
+
+/// Panics on its first invocation (standing in for a bug on the worker's
+/// path), then records like [`Recorder`].
+#[derive(Default)]
+struct PanicsOnce {
+    panicked: AtomicBool,
+    rec: Recorder,
+}
+
+#[async_trait]
+impl NftRunner for PanicsOnce {
+    async fn run(&self, args: Vec<String>) -> Result<(), NftError> {
+        if !self.panicked.swap(true, Ordering::SeqCst) {
+            panic!("nft runner panic requested by a test");
+        }
+        self.rec.run(args).await
+    }
+}
+
+/// The nft worker does not stop for good when it panics: it is restarted
+/// (after a bounded back-off), asks for a full re-sync because it lost
+/// its view of the sets, executes what comes next, and the panic is
+/// reported as a `system.degraded` event.
+#[tokio::test]
+async fn a_panicking_worker_is_restarted_and_reported() {
+    let events = Arc::new(MemorySink::new());
+    let health = shield_history::Health::new();
+    let runner = Arc::new(PanicsOnce::default());
+    let kd = KernelDrop::spawn(
+        &kd_cfg("shield_block", 1),
+        runner.clone(),
+        KernelDropOptions {
+            events: Some(events.clone()),
+            resync_interval: Some(Duration::ZERO),
+            health: Some(health.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let el = |ip: &str| kd.target().element(ip.parse().unwrap(), 64).unwrap();
+    kd.submit(Op::Add {
+        element: el("203.0.113.7"),
+        timeout: None,
+    });
+    // The restarted worker wants a snapshot (it lost its mirror).
+    let mut due = false;
+    for _ in 0..100 {
+        if kd.take_resync_due() {
+            due = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(due, "no re-sync asked for after the panic");
+    assert!(kd.try_resync(vec![(el("203.0.113.7"), None)]));
+    kd.submit(Op::Add {
+        element: el("203.0.113.8"),
+        timeout: None,
+    });
+    tokio::time::timeout(Duration::from_secs(10), kd.idle())
+        .await
+        .unwrap();
+    let calls = runner.rec.calls();
+    assert!(
+        calls.iter().any(|c| c.contains("203.0.113.7"))
+            && calls.iter().any(|c| c.contains("203.0.113.8")),
+        "{calls:?}"
+    );
+    let degraded: Vec<_> = events
+        .events()
+        .into_iter()
+        .filter(|e| e.kind == EventKind::SystemDegraded)
+        .collect();
+    assert_eq!(degraded.len(), 1, "{degraded:?}");
+    let reason = degraded[0].reason_text.clone().unwrap_or_default();
+    assert!(
+        reason.contains("kernel_drop") && reason.contains("restarted"),
+        "{reason}"
+    );
+    assert!(reason.contains("panic"), "{reason}");
+    // The counters and the supervision registry tell the same.
+    assert_eq!(kd.counters().restarts, 1);
+    let task = health
+        .snapshot()
+        .tasks
+        .into_iter()
+        .find(|t| t.name == shield_block::kernel::KERNEL_DROP_TASK)
+        .unwrap();
+    assert_eq!(task.restarts, 1);
+    assert_eq!(task.state, shield_history::TaskState::Running);
+    assert!(task.last_error.unwrap().contains("panic"));
+}

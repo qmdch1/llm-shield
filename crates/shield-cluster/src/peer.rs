@@ -52,11 +52,21 @@ pub(crate) struct Peer {
     last_sync: Mutex<Option<UtcDateTime>>,
     /// Changes received from this peer that changed the state here.
     pub(crate) received: AtomicU64,
+    /// Changes received from this peer that were already known here.
+    pub(crate) stale: AtomicU64,
+    /// Restarts of this peer's sender and comparison tasks after a panic.
+    pub(crate) restarts: AtomicU64,
     adopted: AtomicU64,
     released: AtomicU64,
     /// Asks the comparison task for a comparison now (after a reconnect).
     sync_now: Notify,
     warn: Mutex<Warn>,
+    /// Debug builds only: the sender panics before its next request.
+    #[cfg(debug_assertions)]
+    pub(crate) panic_sender: AtomicBool,
+    /// Debug builds only: the comparison task panics before its next run.
+    #[cfg(debug_assertions)]
+    pub(crate) panic_sync: AtomicBool,
 }
 
 #[derive(Default)]
@@ -77,10 +87,49 @@ impl Peer {
             last_error: Mutex::new(None),
             last_sync: Mutex::new(None),
             received: AtomicU64::new(0),
+            stale: AtomicU64::new(0),
+            restarts: AtomicU64::new(0),
             adopted: AtomicU64::new(0),
             released: AtomicU64::new(0),
             sync_now: Notify::new(),
             warn: Mutex::new(Warn::default()),
+            #[cfg(debug_assertions)]
+            panic_sender: AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            panic_sync: AtomicBool::new(false),
+        }
+    }
+
+    /// The peer's sender (`sender: true`) or comparison task panicked and
+    /// is restarted: counted, named in `last_error`; after a sender panic
+    /// the link is shown as not connected until a request succeeds again
+    /// (which also starts a comparison). A change that was being sent at
+    /// two sender panics in a row is given up (counted in `dropped`) so
+    /// one change cannot stop the peer's queue for good.
+    pub(crate) fn task_panicked(
+        &self,
+        sender: bool,
+        why: &str,
+        last_head: &mut Option<Arc<Change>>,
+    ) {
+        self.restarts.fetch_add(1, Ordering::Relaxed);
+        let what = if sender { "sender" } else { "comparison" };
+        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(format!("{what} task panicked ({}); restarted", clip(why)));
+        if !sender {
+            return;
+        }
+        self.connected.store(false, Ordering::Relaxed);
+        let head = self.queue.first_in_flight();
+        let repeat = head
+            .as_ref()
+            .zip(last_head.as_ref())
+            .is_some_and(|(a, b)| Arc::ptr_eq(a, b));
+        if repeat {
+            self.queue.give_up_first();
+            *last_head = None;
+        } else {
+            *last_head = head;
         }
     }
 
@@ -100,6 +149,8 @@ impl Peer {
                 .clone(),
             last_sync: *self.last_sync.lock().unwrap_or_else(|e| e.into_inner()),
             received: self.received.load(Ordering::Relaxed),
+            stale: self.stale.load(Ordering::Relaxed),
+            restarts: self.restarts.load(Ordering::Relaxed),
             adopted: self.adopted.load(Ordering::Relaxed),
             released: self.released.load(Ordering::Relaxed),
         }
@@ -316,7 +367,7 @@ async fn deadline(mut stop: Stop) {
 }
 
 /// Waits before another attempt; a shutdown cuts the wait short.
-async fn pause(delay: Duration, stop: &mut Stop) {
+pub(crate) async fn pause(delay: Duration, stop: &mut Stop) {
     if stopping(stop) {
         sleep(SHUTDOWN_RETRY).await;
         return;
@@ -386,10 +437,16 @@ async fn send_loop(link: &Link, peer: &Peer, mut stop: Stop) {
             peer.down("send", "a change is larger than a request may be; dropped");
             continue;
         }
+        #[cfg(debug_assertions)]
+        if peer.panic_sender.swap(false, Ordering::Relaxed) {
+            panic!("cluster sender panic requested by a test");
+        }
         match call(link, peer, CHANGES_PATH, body).await {
             Ok(bytes) => {
-                peer.queue.done(n);
+                // Counted before the queue shrinks: whoever sees the queue
+                // empty sees every acknowledged change counted.
                 peer.sent.fetch_add(n as u64, Ordering::Relaxed);
+                peer.queue.done(n);
                 if let Ok(r) = serde_json::from_slice::<ChangesResponse>(&bytes) {
                     if r.invalid > 0 {
                         tracing::warn!(cluster_peer = %peer.name, invalid = r.invalid, "cluster peer could not read some changes (version mismatch?)");
@@ -429,6 +486,10 @@ pub(crate) async fn run_sync(link: Arc<Link>, peer: Arc<Peer>, mut stop: Stop) {
     loop {
         if stopping(&stop) {
             return;
+        }
+        #[cfg(debug_assertions)]
+        if peer.panic_sync.swap(false, Ordering::Relaxed) {
+            panic!("cluster comparison panic requested by a test");
         }
         match sync_once(&link, &peer).await {
             Ok(out) => {

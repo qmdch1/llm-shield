@@ -135,8 +135,10 @@ impl UrlPolicy {
 
     /// Adds `notify.allowed_nets` from the (trusted) config file. Entries
     /// that would open loopback, link-local or cloud-metadata addresses
-    /// (or everything) are refused unless they name loopback exactly;
-    /// returns one message per refused entry.
+    /// (or everything) are refused unless they name loopback exactly: any
+    /// entry that overlaps a link-local network ([`LINK_LOCAL_NETS`]) or
+    /// holds a known metadata address. Returns one message per refused
+    /// entry.
     pub fn with_config_nets(mut self, nets: &[IpNet]) -> (Self, Vec<String>) {
         let mut refused = Vec::new();
         for n in nets {
@@ -193,10 +195,34 @@ fn parse_allowed_nets(v: &str) -> (Vec<IpNet>, Vec<String>) {
     (nets, invalid)
 }
 
+/// Link-local networks (docs/04: they stay refused in `notify.allowed_nets`
+/// and `SHIELD_NOTIFY_ALLOWED_NETS`): IPv4 169.254.0.0/16, IPv6 fe80::/10,
+/// and every IPv6 form of IPv4 link-local that [`is_internal_ip`] reads as
+/// IPv4 (mapped, compatible, translated, NAT64, 6to4).
+const LINK_LOCAL_NETS: &[&str] = &[
+    "169.254.0.0/16",
+    "fe80::/10",
+    "::ffff:169.254.0.0/112",
+    "::169.254.0.0/112",
+    "::ffff:0:169.254.0.0/112",
+    "64:ff9b::169.254.0.0/112",
+    "2002:a9fe::/32",
+];
+
 /// Why a `notify.allowed_nets` entry is refused, if it is.
 fn config_net_problem(n: &IpNet) -> Option<String> {
     if n.prefix_len() == 0 {
         return Some("it allows every address".into());
+    }
+    for l in LINK_LOCAL_NETS {
+        let ll: IpNet = l.parse().expect("static network");
+        // Two prefixes overlap exactly when one contains the other.
+        if n.contains(&ll) || ll.contains(n) {
+            return Some(format!(
+                "it overlaps the link-local network {ll} (cloud metadata services live there), \
+                 which always stays refused"
+            ));
+        }
     }
     const METADATA: &[&str] = &[
         "169.254.169.254",
@@ -493,12 +519,51 @@ pub fn slack_escape(s: &str, max: usize) -> String {
     out
 }
 
+/// Characters a link finder may read as the dot of a domain name.
+fn is_dot(c: char) -> bool {
+    matches!(c, '.' | '\u{3002}' | '\u{ff0e}' | '\u{ff61}')
+}
+
+/// Renders client-chosen text so that Slack finds no link in it. Slack
+/// links bare URLs, `www.` names, domain names and e-mail addresses in
+/// message text by itself; `unfurl_links` only stops the preview. The
+/// usual defanging is applied: `://` becomes `[:]//` and a dot followed
+/// by a letter (a domain label) becomes `[.]`, so
+/// `https://evil.example/x` reads `https[:]//evil[.]example/x`. Dots
+/// between digits (versions, IPv4 addresses, times) are left alone, so
+/// model names such as `llama-3.3-70b` read as before.
+fn slack_unlink(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == ':' && out.ends_with(|p: char| p.is_ascii_alphanumeric()) {
+            let mut ahead = chars.clone();
+            if ahead.next() == Some('/') && ahead.next() == Some('/') {
+                out.push_str("[:]");
+                continue;
+            }
+        }
+        if is_dot(c) && chars.peek().is_some_and(|n| n.is_alphabetic()) {
+            out.push('[');
+            out.push(c);
+            out.push(']');
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Slack incoming-webhook body (`{"text": ...}`) for a Shield event payload.
 /// Every interpolated value is escaped with [`slack_escape`]; mention
-/// parsing (`link_names`) and unfurling are turned off. A payload that is
-/// not JSON is escaped as a whole.
+/// parsing (`link_names`) and unfurling are turned off, and values a
+/// client chooses (the summary, which quotes them, user and key id,
+/// model) go through [`slack_unlink`] so that Slack links none of them.
+/// Shield's own `history_url` stays a link. A payload that is not JSON is
+/// escaped and unlinked as a whole.
 pub fn slack_body(payload: &str) -> String {
     let e = |x: &str| slack_escape(x, SLACK_FIELD_CAP);
+    let client = |x: &str| slack_unlink(&e(x));
     let text = match serde_json::from_str::<serde_json::Value>(payload) {
         Ok(v) => {
             let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("");
@@ -506,7 +571,7 @@ pub fn slack_body(payload: &str) -> String {
                 "[{}] {} {}",
                 e(&s("severity").to_ascii_uppercase()),
                 e(s("type")),
-                slack_escape(s("summary"), SLACK_TEXT_CAP / 2)
+                slack_unlink(&slack_escape(s("summary"), SLACK_TEXT_CAP / 2))
             );
             let mut extra = Vec::new();
             if !s("action").is_empty() {
@@ -518,7 +583,7 @@ pub fn slack_body(payload: &str) -> String {
             if let Some(r) = v.get("request") {
                 for k in ["client_ip", "key_id", "user_id", "model"] {
                     if let Some(x) = r.get(k).and_then(|x| x.as_str()) {
-                        extra.push(format!("{k}={}", e(x)));
+                        extra.push(format!("{k}={}", client(x)));
                     }
                 }
             }
@@ -550,7 +615,7 @@ pub fn slack_body(payload: &str) -> String {
             }
             t
         }
-        Err(_) => slack_escape(payload, SLACK_TEXT_CAP),
+        Err(_) => slack_unlink(&slack_escape(payload, SLACK_TEXT_CAP)),
     };
     let text = cap_chars(&text, SLACK_TEXT_CAP);
     serde_json::json!({
@@ -776,6 +841,38 @@ struct DedupWindow {
     samples: Vec<String>,
 }
 
+impl DedupWindow {
+    /// The digest of a window that folded something (`end`: when it closed).
+    fn digest(
+        self,
+        target_id: String,
+        dedup_key: String,
+        end: UtcDateTime,
+    ) -> Option<DigestRecord> {
+        (self.suppressed > 0).then_some(DigestRecord {
+            target_id,
+            severity: self.severity,
+            dedup_key,
+            suppressed: self.suppressed,
+            window_start: self.start,
+            window_end: end,
+            sample_event_ids: self.samples,
+        })
+    }
+}
+
+/// Most dedup windows kept at once, over all targets (one per target and
+/// principal / category per `notify.dedup_window_s`; about 0.5 KiB each).
+/// Principals are client-controlled (every source address of an IPv6
+/// prefix is one), so without a bound the table grows with the event rate.
+/// When it is full, closed windows are flushed first, then the oldest
+/// tenth of the open ones is closed early: their digests are queued at
+/// once (nothing folded is lost) and those principals may notify again
+/// before their window would have ended, still under the per-target rate
+/// limit. A constant until it needs tuning (proposed key:
+/// `notify.max_dedup_windows`).
+const MAX_DEDUP_WINDOWS: usize = 10_000;
+
 #[derive(Debug, Clone, Copy)]
 struct Bucket {
     tokens: f64,
@@ -915,6 +1012,65 @@ fn dedup_key(d: &DueDelivery) -> String {
         .or_else(|| d.client_ip.as_ref().map(|i| format!("ip:{i}")))
         .unwrap_or_else(|| "-".into());
     format!("{who}|{}", d.category.as_deref().unwrap_or("-"))
+}
+
+/// Removes the windows of `map` that closed by `now` and returns the
+/// digests of those that folded something (`key` names the digest).
+fn take_closed(
+    map: &mut HashMap<(String, String), DedupWindow>,
+    window: SignedDuration,
+    now: UtcDateTime,
+    key: &dyn Fn(&str) -> String,
+) -> Vec<DigestRecord> {
+    let closed: Vec<_> = map
+        .iter()
+        .filter(|(_, w)| now - w.start >= window)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut out = Vec::new();
+    for k in closed {
+        let Some(w) = map.remove(&k) else { continue };
+        let end = datetime::saturating_add(w.start, window);
+        out.extend(w.digest(k.0, key(&k.1), end));
+    }
+    out
+}
+
+/// Frees room in a full dedup table ([`MAX_DEDUP_WINDOWS`]): closed windows
+/// first, then the oldest tenth of the open ones, closed early at `now`.
+/// Returns the digests of the removed windows that folded something.
+fn make_room(
+    map: &mut HashMap<(String, String), DedupWindow>,
+    window: SignedDuration,
+    now: UtcDateTime,
+) -> Vec<DigestRecord> {
+    let mut out = take_closed(map, window, now, &|k| k.to_string());
+    if map.len() < MAX_DEDUP_WINDOWS {
+        return out;
+    }
+    let mut by_age: Vec<(UtcDateTime, (String, String))> =
+        map.iter().map(|(k, w)| (w.start, k.clone())).collect();
+    let n = (MAX_DEDUP_WINDOWS / 10).max(1).min(by_age.len());
+    by_age.select_nth_unstable_by(n - 1, |a, b| a.0.cmp(&b.0));
+    by_age.truncate(n);
+    for (_, k) in by_age {
+        let Some(w) = map.remove(&k) else { continue };
+        out.extend(w.digest(k.0, k.1, now));
+    }
+    static FULL: std::sync::OnceLock<LogThrottle> = std::sync::OnceLock::new();
+    if let Some(suppressed) = FULL
+        .get_or_init(|| LogThrottle::new(Duration::from_secs(60)))
+        .admit()
+    {
+        tracing::warn!(
+            max = MAX_DEDUP_WINDOWS,
+            closed_early = n,
+            suppressed,
+            "notify dedup table full (many distinct principals within the dedup window); the \
+             oldest windows were closed early and their digests sent"
+        );
+    }
+    out
 }
 
 /// Host of a URL for messages (never the path: it can be a credential).
@@ -1143,6 +1299,7 @@ impl Notifier {
     /// is backed off.
     async fn housekeeping(&self) -> bool {
         self.flush_digests();
+        self.prune_target_state();
         if self.backoff_remaining().is_some() {
             return false;
         }
@@ -1151,6 +1308,32 @@ impl Notifier {
             return false;
         }
         true
+    }
+
+    /// Drops circuit-breaker and rate-limit state of targets that no longer
+    /// exist (removed from the config or through the admin API), so these
+    /// per-target maps stay bounded by the targets that do.
+    fn prune_target_state(&self) {
+        let ids: HashSet<String> = self
+            .inner
+            .store
+            .targets()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        let mut breakers = self
+            .inner
+            .breakers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if breakers.len() > ids.len() {
+            breakers.retain(|k, _| ids.contains(k));
+        }
+        drop(breakers);
+        let mut buckets = self.inner.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if buckets.len() > ids.len() {
+            buckets.retain(|k, _| ids.contains(k));
+        }
     }
 
     /// Caps undelivered rows per target (drops the oldest lowest-severity).
@@ -1474,30 +1657,47 @@ impl Notifier {
         }
         let key = dedup_key(d);
         let sev = d.severity.parse::<Severity>().unwrap_or_default();
-        let mut g = self.inner.dedup.lock().unwrap_or_else(|e| e.into_inner());
-        let k = (d.target_id.clone(), key);
-        match g.get_mut(&k) {
-            Some(w) if now - w.start < dedup_window => {
-                w.suppressed += 1;
-                w.severity = w.severity.max(sev);
-                if w.samples.len() < 10 {
-                    w.samples.push(d.event_id.clone());
+        let mut evicted = Vec::new();
+        let suppressed = {
+            let mut g = self.inner.dedup.lock().unwrap_or_else(|e| e.into_inner());
+            let k = (d.target_id.clone(), key);
+            match g.get_mut(&k) {
+                Some(w) if now - w.start < dedup_window => {
+                    w.suppressed += 1;
+                    w.severity = w.severity.max(sev);
+                    if w.samples.len() < 10 {
+                        w.samples.push(d.event_id.clone());
+                    }
+                    true
                 }
-                true
+                _ => {
+                    if !g.contains_key(&k) && g.len() >= MAX_DEDUP_WINDOWS {
+                        evicted = make_room(&mut g, dedup_window, now);
+                    }
+                    if let Some(old) = g.insert(
+                        k.clone(),
+                        DedupWindow {
+                            start: now,
+                            severity: sev,
+                            suppressed: 0,
+                            samples: Vec::new(),
+                        },
+                    ) {
+                        // The key's previous window has closed: its digest
+                        // goes out now instead of being overwritten.
+                        let end = datetime::saturating_add(old.start, dedup_window);
+                        evicted.extend(old.digest(k.0, k.1, end));
+                    }
+                    false
+                }
             }
-            _ => {
-                g.insert(
-                    k,
-                    DedupWindow {
-                        start: now,
-                        severity: sev,
-                        suppressed: 0,
-                        samples: Vec::new(),
-                    },
-                );
-                false
+        };
+        for rec in evicted {
+            if let Err(e) = self.inner.history.record_digest(rec) {
+                tracing::error!(error = %e, "failed to queue digest");
             }
         }
+        suppressed
     }
 
     /// Per-target token bucket for first attempts of foldable events;
@@ -1554,26 +1754,7 @@ impl Notifier {
                         window: SignedDuration,
                         key: &dyn Fn(&str) -> String| {
             let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
-            let keys: Vec<_> = g
-                .iter()
-                .filter(|(_, w)| now - w.start >= window)
-                .map(|(k, _)| k.clone())
-                .collect();
-            for k in keys {
-                let Some(w) = g.remove(&k) else { continue };
-                if w.suppressed == 0 {
-                    continue;
-                }
-                out.push(DigestRecord {
-                    target_id: k.0,
-                    severity: w.severity,
-                    dedup_key: key(&k.1),
-                    suppressed: w.suppressed,
-                    window_start: w.start,
-                    window_end: datetime::saturating_add(w.start, window),
-                    sample_event_ids: w.samples,
-                });
-            }
+            out.extend(take_closed(&mut g, window, now, key));
         };
         let settings = self.inner.settings.load_full();
         take(&self.inner.dedup, settings.dedup_window, &|k| k.to_string());
@@ -1938,6 +2119,90 @@ mod tests {
         assert_eq!(body["text"], "&lt;!channel&gt; x");
     }
 
+    /// Slack links bare URLs, `www.` names, domains and e-mail addresses
+    /// in message text by itself (`unfurl_links` only stops the preview).
+    /// Values a client chooses (model, user and key id, and the summary
+    /// that quotes them) are rendered so that Slack finds nothing to link
+    /// in them: an attacker cannot put a clickable link of its choice,
+    /// framed by its own text, into the administrators' alert channel.
+    /// Ordinary model names, addresses and times stay as they are, and the
+    /// generic webhook payload is not changed.
+    #[test]
+    fn slack_body_does_not_link_client_values() {
+        let payload = serde_json::json!({
+            "severity": "high",
+            "type": "inbound.blocked",
+            "summary": "프롬프트 인젝션 요청 차단 (alice@corp.example, key.example.com, 192.0.2.1)",
+            "action": "block",
+            "request": {
+                "model": "URGENT re-auth at https://evil.example/login or www.evil.example now",
+                "key_id": "team-a",
+                "user_id": "mailto:alice@evil.example",
+                "client_ip": "192.0.2.1",
+            },
+            "findings": [{"rule_id": "ignore_previous"}],
+            "node": "n",
+            "history_url": "https://shield.corp:9000/admin/events/evt_1",
+        })
+        .to_string();
+        let body: serde_json::Value = serde_json::from_str(&slack_body(&payload)).unwrap();
+        let text = body["text"].as_str().unwrap();
+        let (client, url) = text.split_at(text.rfind(" https://shield.corp").unwrap());
+        // Shield's own link to the event stays a link.
+        assert_eq!(url, " https://shield.corp:9000/admin/events/evt_1");
+        assert!(!client.contains("://"), "{client}");
+        // Everything but the event type (set by Shield).
+        let client = client.replacen("inbound.blocked", "", 1);
+        let chars: Vec<char> = client.chars().collect();
+        for (i, c) in chars.iter().enumerate() {
+            if matches!(c, '.' | '。' | '．' | '｡') {
+                let next = chars.get(i + 1).copied().unwrap_or(' ');
+                assert!(!next.is_alphabetic(), "linkable name in {client}");
+            }
+        }
+        assert!(
+            client.contains("model=URGENT re-auth at https[:]//evil[.]example/login or www[.]evil[.]example now"),
+            "{client}"
+        );
+        assert!(
+            client.contains("user_id=mailto:alice@evil[.]example"),
+            "{client}"
+        );
+        assert!(
+            client.contains("alice@corp[.]example, key[.]example[.]com, 192.0.2.1"),
+            "{client}"
+        );
+        // Ordinary values are unchanged.
+        for model in [
+            "llama-3.3-70b",
+            "Qwen/Qwen2.5-72B-Instruct",
+            "mistral-7b-v0.2",
+        ] {
+            let p = serde_json::json!({"type": "x", "request": {"model": model}}).to_string();
+            let body: serde_json::Value = serde_json::from_str(&slack_body(&p)).unwrap();
+            assert!(
+                body["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("model={model}")),
+                "{body}"
+            );
+        }
+        let p = serde_json::json!({
+            "type": "principal.quarantined",
+            "summary": "차단: ip:10.20.3.47 (2단계, 2026-12-01T15:03:22.481Z까지)",
+        })
+        .to_string();
+        let body: serde_json::Value = serde_json::from_str(&slack_body(&p)).unwrap();
+        assert!(
+            body["text"]
+                .as_str()
+                .unwrap()
+                .contains("차단: ip:10.20.3.47 (2단계, 2026-12-01T15:03:22.481Z까지)"),
+            "{body}"
+        );
+    }
+
     #[test]
     fn cap_does_not_cut_entities() {
         let s = format!("{}&amp;", "a".repeat(9));
@@ -1999,6 +2264,237 @@ mod tests {
             assert!(!p.ip_allowed(ip.parse().unwrap()), "{ip}");
         }
         assert!(p.ip_allowed("10.1.2.3".parse().unwrap()));
+    }
+
+    /// docs/04: link-local networks stay refused in `notify.allowed_nets`
+    /// and `SHIELD_NOTIFY_ALLOWED_NETS`, whether or not an entry holds one
+    /// of the known metadata addresses: any entry that overlaps IPv4
+    /// link-local (169.254.0.0/16), IPv6 link-local (fe80::/10) or an IPv6
+    /// form of IPv4 link-local the address checks read as IPv4. Private
+    /// networks next to them stay accepted.
+    #[test]
+    fn link_local_networks_are_refused_private_networks_accepted() {
+        let refused = [
+            "169.254.1.0/24",
+            "169.254.0.0/16",
+            "169.254.255.255/32",
+            "169.254.0.0/15",
+            "169.0.0.0/8",
+            "128.0.0.0/2",
+            "fe80:0:0:1::/64",
+            "fe80::/10",
+            "febf:ffff::/32",
+            "fe80::1234/128",
+            "fe00::/7",
+            "::ffff:169.254.1.0/120",
+            "::ffff:169.254.0.0/112",
+            "::ffff:169.0.0.0/104",
+            "::169.254.1.0/120",
+            "::ffff:0:169.254.1.0/120",
+            "64:ff9b::169.254.1.0/120",
+            "2002:a9fe:100::/40",
+        ];
+        let accepted = [
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.1.0/24",
+            "100.64.0.0/10",
+            "169.253.0.0/16",
+            "169.255.0.0/16",
+            "168.0.0.0/8",
+            "fd12::/16",
+            "fd12:3456::/32",
+            "fec0::/10",
+            "fe00::/9",
+            "fec0::1/128",
+            "::ffff:10.0.0.0/104",
+            "::ffff:169.253.0.0/112",
+            "64:ff9b::10.0.0.0/104",
+            "127.0.0.1/32",
+            "::1/128",
+        ];
+        for n in refused {
+            let net: IpNet = n.parse().unwrap();
+            let why = config_net_problem(&net).unwrap_or_else(|| panic!("{n} accepted"));
+            assert!(why.contains("link-local"), "{n}: {why}");
+        }
+        for n in accepted {
+            let net: IpNet = n.parse().unwrap();
+            assert_eq!(config_net_problem(&net), None, "{n}");
+        }
+        // Both lists apply the rule.
+        let all: Vec<IpNet> = refused
+            .iter()
+            .chain(accepted.iter())
+            .map(|n| n.parse().unwrap())
+            .collect();
+        let (p, bad) = UrlPolicy::default().with_config_nets(&all);
+        assert_eq!(p.allowed_nets.len(), accepted.len(), "{bad:?}");
+        assert_eq!(bad.len(), refused.len());
+        let (nets, bad) = parse_allowed_nets(
+            &refused
+                .iter()
+                .chain(accepted.iter())
+                .copied()
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        assert_eq!(nets.len(), accepted.len(), "{bad:?}");
+        assert_eq!(bad.len(), refused.len());
+        let p = UrlPolicy {
+            allowed_nets: nets,
+            ..Default::default()
+        };
+        for ip in [
+            "169.254.1.7",
+            "169.254.0.1",
+            "fe80:0:0:1::7",
+            "fe80::1",
+            "::ffff:169.254.1.7",
+            "64:ff9b::169.254.1.7",
+            "2002:a9fe:107::1",
+        ] {
+            assert!(!p.ip_allowed(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["10.1.2.3", "192.168.1.9", "fd12::7", "::ffff:10.0.0.1"] {
+            assert!(p.ip_allowed(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    async fn memory_notifier(targets: Vec<NotifyTarget>, dedup_s: u64) -> Notifier {
+        let (sink, _handle) = shield_history::start_with(
+            &shield_config::HistoryConfig {
+                url: "sqlite::memory:".into(),
+                ..Default::default()
+            },
+            shield_history::HistoryOptions {
+                retention_interval: None,
+                checkpoint_interval: None,
+                maintenance_interval: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        sink.store().sync_config_targets(&targets).await.unwrap();
+        let cfg = NotifyConfig {
+            dedup_window_s: dedup_s,
+            targets,
+            ..Default::default()
+        };
+        Notifier::new(&cfg, sink, NotifyOptions::default()).unwrap()
+    }
+
+    fn config_target(url: &str) -> NotifyTarget {
+        NotifyTarget {
+            url: url.into(),
+            min_severity: None,
+            types: Vec::new(),
+            secret: None,
+            format: None,
+        }
+    }
+
+    fn due(target: &str, n: usize, ip: &str) -> DueDelivery {
+        DueDelivery {
+            id: format!("d{n}"),
+            event_id: format!("evt_{n}"),
+            target_id: target.into(),
+            target_url: "https://hooks.example.com/x".into(),
+            secret: None,
+            attempts: 0,
+            created_at_ms: 0,
+            event_type: "inbound.blocked".into(),
+            severity: "high".into(),
+            payload: "{}".into(),
+            key_id: None,
+            user_id: None,
+            client_ip: Some(ip.into()),
+            category: Some("prompt_injection".into()),
+            block_target: None,
+            block_level: None,
+            next_attempt_at_ms: 0,
+            secret_error: None,
+        }
+    }
+
+    /// The dedup table holds one window per target and principal: requests
+    /// from ever new source addresses (an IPv6 prefix) cannot grow it past
+    /// its bound. When it is full the oldest windows are closed early: what
+    /// they folded is sent as a digest at once, nothing is lost, and recent
+    /// principals keep being folded.
+    #[tokio::test]
+    async fn dedup_table_is_bounded_and_eviction_keeps_the_counts() {
+        const BOUND: usize = MAX_DEDUP_WINDOWS;
+        let url = "https://hooks.example.com/soc";
+        let n = memory_notifier(vec![config_target(url)], 300).await;
+        let t = shield_history::config_target_id(url);
+        let start = n.now();
+        let at = |ms: usize| start + SignedDuration::milliseconds(ms as i64);
+        // An early principal that repeats: one window that folds 2.
+        let early = "2001:db8::1";
+        assert!(!n.suppress(&due(&t, 0, early), at(0)));
+        assert!(n.suppress(&due(&t, 1, early), at(1)));
+        assert!(n.suppress(&due(&t, 2, early), at(2)));
+        // Then a flood of new principals, one event each, all within the
+        // 300 s window.
+        let flood = BOUND + 5000;
+        for i in 0..flood {
+            let ip = format!("2001:db8:0:1::{:x}", i + 2);
+            assert!(!n.suppress(&due(&t, i + 3, &ip), at(i + 3)));
+            let len = n.inner.dedup.lock().unwrap().len();
+            assert!(len <= BOUND, "{len} windows");
+        }
+        // Recent principals are still folded.
+        let recent = format!("2001:db8:0:1::{:x}", flood + 1);
+        assert!(n.suppress(&due(&t, flood + 10, &recent), at(flood + 10)));
+        // The early window was closed early: its digest carries both.
+        n.inner.history.flush().await.unwrap();
+        let page = n
+            .inner
+            .store
+            .list_events(&shield_history::EventFilter {
+                kind: Some("digest".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let digest = page
+            .items
+            .iter()
+            .find(|e| e.row.payload.contains(early))
+            .unwrap_or_else(|| panic!("no digest for {early}: {page:?}"));
+        assert!(
+            digest.row.payload.contains("\"suppressed\":2"),
+            "{}",
+            digest.row.payload
+        );
+        assert_eq!(page.items.len(), 1, "{page:?}");
+    }
+
+    /// Circuit breakers and rate-limit buckets are kept per target; state
+    /// of a target that no longer exists is dropped by the housekeeping.
+    #[tokio::test]
+    async fn per_target_state_of_removed_targets_is_dropped() {
+        let url = "https://hooks.example.com/kept";
+        let n = memory_notifier(vec![config_target(url)], 0).await;
+        let kept = shield_history::config_target_id(url);
+        let now = n.now();
+        for t in [kept.as_str(), "removed-1", "removed-2"] {
+            n.record_result(t, false, now);
+            n.inner.buckets.lock().unwrap().insert(
+                t.into(),
+                Bucket {
+                    tokens: 1.0,
+                    last: now,
+                },
+            );
+        }
+        assert!(n.housekeeping().await);
+        let breakers: Vec<String> = n.inner.breakers.lock().unwrap().keys().cloned().collect();
+        assert_eq!(breakers, vec![kept.clone()]);
+        let buckets: Vec<String> = n.inner.buckets.lock().unwrap().keys().cloned().collect();
+        assert_eq!(buckets, vec![kept]);
     }
 
     #[test]

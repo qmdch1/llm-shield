@@ -62,6 +62,12 @@ pub(crate) struct Server {
     pub(crate) last_rejection: Mutex<Option<String>>,
     refusals: Mutex<Refusals>,
     warn: Mutex<(Option<Instant>, u64)>,
+    /// Restarts of the listener task after a panic, and the latest one.
+    pub(crate) restarts: AtomicU64,
+    pub(crate) last_task_error: Mutex<Option<String>>,
+    /// Debug builds only: the listener panics at its next connection.
+    #[cfg(debug_assertions)]
+    pub(crate) panic_listener: std::sync::atomic::AtomicBool,
 }
 
 /// Refused requests per address within the current minute (bounded, see
@@ -136,6 +142,10 @@ impl Server {
             last_rejection: Mutex::new(None),
             refusals: Mutex::new(Refusals::new()),
             warn: Mutex::new((None, 0)),
+            restarts: AtomicU64::new(0),
+            last_task_error: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            panic_listener: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -287,6 +297,8 @@ impl Server {
         }
         peer.received
             .fetch_add(u64::from(out.applied), Ordering::Relaxed);
+        peer.stale
+            .fetch_add(u64::from(out.stale), Ordering::Relaxed);
         Ok(serde_json::to_vec(&out).unwrap_or_default())
     }
 
@@ -403,7 +415,7 @@ impl Drop for IpSlot {
 /// then closed gracefully.
 pub(crate) async fn serve(
     server: Arc<Server>,
-    listener: TcpListener,
+    listener: Arc<TcpListener>,
     tls: Option<TlsAcceptor>,
     mut stop: Stop,
 ) {
@@ -431,6 +443,10 @@ pub(crate) async fn serve(
                 continue;
             }
         };
+        #[cfg(debug_assertions)]
+        if server.panic_listener.swap(false, Ordering::Relaxed) {
+            panic!("cluster listener panic requested by a test");
+        }
         let ip = peer.ip().to_canonical();
         let ip_slot = IpSlot::acquire(&per_ip, ip);
         let slot = ip_slot

@@ -1087,3 +1087,99 @@ async fn kernel_drop_flag_round_trips_in_memory_fallback() {
     assert_eq!(kd("unauth-ip:192.0.2.8"), Some(false));
     handle.shutdown().await;
 }
+
+/// `h.db` and the size of its WAL (0 when there is none).
+fn db_files(e: &Env) -> (Vec<u8>, u64) {
+    let db = std::fs::read(e.dir.path().join("h.db")).unwrap();
+    let wal = std::fs::metadata(e.dir.path().join("h.db-wal")).map_or(0, |m| m.len());
+    (db, wal)
+}
+
+/// A database written by a newer release (its schema version is one above
+/// this build's, as after an upgrade followed by a rollback to the older
+/// package) is refused: history degrades to the in-memory store with a
+/// message that says what happened and what to do, Shield keeps working,
+/// and the database is never written.
+#[tokio::test]
+async fn database_of_a_newer_release_is_refused_and_never_written() {
+    let e = env();
+    let v020 = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v0.2.0");
+    for f in ["h.db", "chain.key", "chain.key.checkpoint"] {
+        std::fs::copy(v020.join(f), e.dir.path().join(f)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(e.dir.path().join(f), std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+    }
+    // The newer release: this build's schema (migrated and used by this
+    // build), then one schema version more.
+    let (sink, handle) = e.start().await;
+    assert!(sink.is_persistent());
+    publish_n(&sink, 0, 3, &e.clock).await;
+    handle.shutdown().await;
+    sink.store().close().await;
+    drop(sink);
+    let pool = raw_pool(&e.cfg.url).await;
+    let current: i64 = sqlx::query_scalar("SELECT MAX(version) FROM schema_version")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let newer = current + 1;
+    sqlx::query("INSERT INTO schema_version (version, applied_at) VALUES ($1, 0)")
+        .bind(newer)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE added_by_a_newer_release (id TEXT PRIMARY KEY)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    let before = db_files(&e);
+    assert_eq!(before.1, 0);
+
+    let (sink, handle) = e.start().await;
+    let reason = degraded_reason(&sink, "history");
+    for want in [
+        "written by a newer release".to_string(),
+        format!("schema version {newer}"),
+        format!("up to {current}"),
+        "left unchanged".to_string(),
+        "release that wrote it".to_string(),
+        "backup".to_string(),
+    ] {
+        assert!(reason.contains(&want), "{want:?} not in {reason}");
+    }
+    assert_degraded_but_working(&sink, &e.clock).await;
+    sink.run_retention().unwrap();
+    sink.flush().await.unwrap();
+    handle.shutdown().await;
+    sink.store().close().await;
+    drop(sink);
+
+    let after = db_files(&e);
+    assert!(after.0 == before.0, "the database file was written");
+    assert_eq!(after.1, 0, "the WAL was written");
+    let pool = raw_pool(&e.cfg.url).await;
+    let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM schema_version")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(version, newer);
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, events);
+    pool.close().await;
+}

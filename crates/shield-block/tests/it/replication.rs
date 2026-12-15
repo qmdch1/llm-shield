@@ -476,3 +476,87 @@ async fn a_full_map_does_not_adopt_soft_blocks() {
     let user = block("user:u", 0);
     assert_eq!(b.apply_remote(&user, "a"), RemoteOutcome::Applied);
 }
+
+// ------------------------------------------------- same millisecond
+
+/// Strikes and failed authentications recorded after a release or forgive
+/// on the same instance, within the same millisecond, reach the peers:
+/// they are stamped after the release, so a peer that applied the release
+/// counts them like the origin does (a fixed clock makes every change of
+/// the test fall into one millisecond).
+#[tokio::test]
+async fn changes_after_a_release_in_the_same_millisecond_are_counted_by_peers() {
+    let clock = ManualClock::fixed();
+    let (a, seen) = observed(&clock);
+    let b = ab(&clock);
+    let user = src("10.0.0.5", Some("team-a"));
+    a.forgive(&Principal::Key("team-a".into()), "alice", None);
+    for rule in ["r1", "r2"] {
+        assert!(a
+            .record_violation(&strike(user.clone(), rule))
+            .await
+            .is_none());
+    }
+    let brute = src("203.0.113.9", None);
+    a.forgive(&Principal::Ip(brute.client_ip), "alice", None);
+    for _ in 0..2 {
+        assert!(a.record_auth_failure(&brute).await.is_none());
+    }
+    let changes = take(&seen);
+    assert_eq!(
+        kinds(&changes),
+        [
+            "release",
+            "strike",
+            "strike",
+            "release",
+            "auth_failure",
+            "auth_failure"
+        ]
+    );
+    assert!(
+        apply_all(&b, &changes, "a")
+            .iter()
+            .all(|o| *o == RemoteOutcome::Applied),
+        "{changes:?}"
+    );
+    // The third strike / failure reaches the threshold on b as on a.
+    assert!(b.record_violation(&strike(user, "r3")).await.is_some());
+    assert!(b.record_auth_failure(&brute).await.is_some());
+}
+
+/// A second release in the same millisecond also clears, on the peers,
+/// what was recorded after the first one.
+#[tokio::test]
+async fn a_second_release_in_the_same_millisecond_reaches_the_peers() {
+    let clock = ManualClock::fixed();
+    let (a, seen) = observed(&clock);
+    let b = ab(&clock);
+    let user = src("10.0.0.5", Some("team-a"));
+    let key = Principal::Key("team-a".into());
+    a.forgive(&key, "alice", None);
+    assert!(a
+        .record_violation(&strike(user.clone(), "r1"))
+        .await
+        .is_none());
+    a.forgive(&key, "alice", None);
+    let changes = take(&seen);
+    assert_eq!(kinds(&changes), ["release", "strike", "release"]);
+    assert!(
+        apply_all(&b, &changes, "a")
+            .iter()
+            .all(|o| *o == RemoteOutcome::Applied),
+        "{changes:?}"
+    );
+    // Both instances start from zero strikes again: two more do not block.
+    for rule in ["r2", "r3"] {
+        assert!(a
+            .record_violation(&strike(user.clone(), rule))
+            .await
+            .is_none());
+        assert!(b
+            .record_violation(&strike(user.clone(), rule))
+            .await
+            .is_none());
+    }
+}

@@ -22,7 +22,11 @@
 //!
 //! Retention deletes a contiguous prefix of each chain and stores a signed
 //! anchor (`seq:hash:mac`), so a deleted prefix cannot be replaced by a
-//! forged genesis. Truncation of the newest rows is caught by comparing
+//! forged genesis. Verification reads each chain in pages, as separate
+//! statements, while retention keeps running (writers are never held up by
+//! a walk): rows that retention removed ahead of a walk are skipped up to
+//! the new signed anchor, as a walk started afterwards would; a gap or a
+//! changed row that no signed anchor covers is still reported. Truncation of the newest rows is caught by comparing
 //! against chain heads the attacker cannot forge:
 //!
 //! - the live heads held in memory by the running process;
@@ -523,6 +527,50 @@ fn page_rows(chain: &str) -> i64 {
     }
 }
 
+/// Debug builds only: makes the verification walk of one chain read pages
+/// of `page_rows` rows and stop once after its first page until the test
+/// resumes it (verification against concurrent retention).
+#[cfg(debug_assertions)]
+pub(crate) struct WalkHook {
+    chain: String,
+    page_rows: i64,
+    /// Stop after reading the first page of events, before their findings
+    /// (instead of between two pages).
+    before_findings: bool,
+    #[allow(clippy::type_complexity)]
+    pause: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<i64>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+}
+
+/// Debug builds only: a verification walk stopped between two pages by
+/// [`HistoryStore::pause_walk_for_tests`].
+#[doc(hidden)]
+#[cfg(debug_assertions)]
+pub struct WalkPause {
+    reached: tokio::sync::oneshot::Receiver<i64>,
+    resume: tokio::sync::oneshot::Sender<()>,
+}
+
+#[cfg(debug_assertions)]
+impl WalkPause {
+    /// Waits until the walk stopped after its first page; returns the seq
+    /// of the last row it verified.
+    pub async fn paused(&mut self) -> i64 {
+        (&mut self.reached)
+            .await
+            .expect("the verification walk ended before its first page")
+    }
+
+    /// Lets the walk read its next page.
+    pub fn resume(self) {
+        let _ = self.resume.send(());
+    }
+}
+
 // ------------------------------------------------------------------ store side
 
 /// State of the checkpoint file kept outside the database.
@@ -535,6 +583,78 @@ pub(crate) enum CheckpointFile {
 }
 
 impl HistoryStore {
+    /// Debug builds only: the next verification walk of `chain` reads pages
+    /// of `page_rows` rows and stops after its first page until
+    /// [`WalkPause::resume`].
+    #[doc(hidden)]
+    #[cfg(debug_assertions)]
+    pub fn pause_walk_for_tests(&self, chain: &str, page_rows: i64) -> WalkPause {
+        self.set_walk_hook(chain, page_rows, false)
+    }
+
+    /// Debug builds only: the next walk of the events chain reads pages of
+    /// `page_rows` rows and stops after reading its first page, before the
+    /// findings of those events, until [`WalkPause::resume`].
+    #[doc(hidden)]
+    #[cfg(debug_assertions)]
+    pub fn pause_walk_before_findings_for_tests(&self, page_rows: i64) -> WalkPause {
+        self.set_walk_hook(EVENTS_CHAIN, page_rows, true)
+    }
+
+    #[cfg(debug_assertions)]
+    fn set_walk_hook(&self, chain: &str, page_rows: i64, before_findings: bool) -> WalkPause {
+        let (reached_tx, reached) = tokio::sync::oneshot::channel();
+        let (resume, resume_rx) = tokio::sync::oneshot::channel();
+        *self
+            .inner
+            .walk_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(WalkHook {
+            chain: chain.to_string(),
+            page_rows: page_rows.max(1),
+            before_findings,
+            pause: std::sync::Mutex::new(Some((reached_tx, resume_rx))),
+        }));
+        WalkPause { reached, resume }
+    }
+
+    #[cfg(debug_assertions)]
+    fn walk_hook(&self, chain: &str) -> Option<std::sync::Arc<WalkHook>> {
+        self.inner
+            .walk_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|h| h.chain == chain)
+    }
+
+    /// Rows per page of a walk of `chain`.
+    fn walk_page_rows(&self, chain: &str) -> i64 {
+        #[cfg(debug_assertions)]
+        if let Some(h) = self.walk_hook(chain) {
+            return h.page_rows;
+        }
+        page_rows(chain)
+    }
+
+    /// Called by a walk between two pages (`findings`: after reading a page
+    /// of events, before their findings), with no connection held.
+    async fn walk_pause_point(&self, chain: &str, findings: bool, last_seq: i64) {
+        #[cfg(debug_assertions)]
+        {
+            let hook = self
+                .walk_hook(chain)
+                .filter(|h| h.before_findings == findings);
+            let pause = hook.and_then(|h| h.pause.lock().unwrap_or_else(|e| e.into_inner()).take());
+            if let Some((reached, resume)) = pause {
+                let _ = reached.send(last_seq);
+                let _ = resume.await;
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = (chain, findings, last_seq);
+    }
+
     pub(crate) fn checkpoint_file_enabled(&self) -> bool {
         self.inner.checkpoint_file.is_some()
     }
@@ -1126,99 +1246,109 @@ impl HistoryStore {
                 }
             },
         };
-        let (mut expect_prev, mut expect_seq) = match &anchor {
-            Some(a) => (a.hash.clone(), a.seq + 1),
-            None => (GENESIS_HASH.to_string(), 1),
-        };
+        let mut cur = Cursor::new(anchor);
         // A full walk reads from the very first row, so a stray row below
         // the anchor is reported as a gap; an incremental one starts after
         // its checkpoint head.
-        let mut after = i64::MIN;
-        if let Some((s, h)) = start.filter(|(s, _)| *s >= expect_seq) {
-            expect_prev = h;
-            expect_seq = s + 1;
-            after = s;
+        if let Some((s, h)) = start.filter(|(s, _)| *s >= cur.expect_seq) {
+            cur.start_after(s, h);
             report.verified_from_seq = Some(s);
         }
-        let walk_from = expect_seq;
         let mut seen = self
-            .lookup_below(EVENTS_CHAIN, &expected, walk_from, &anchor)
+            .lookup_below(EVENTS_CHAIN, &expected, cur.walk_from, &cur.anchor)
             .await?;
         let wanted: HashSet<i64> = expected.iter().map(|e| e.seq).collect();
-        loop {
+        let page = self.walk_page_rows(EVENTS_CHAIN);
+        let mut first_page = true;
+        'pages: loop {
+            if !first_page {
+                self.walk_pause_point(EVENTS_CHAIN, false, cur.after).await;
+            }
+            first_page = false;
             let rows = sqlx::query(safe_sql!(
-                "SELECT {EVENT_COLS} FROM events WHERE seq > $1 ORDER BY seq LIMIT 500"
+                "SELECT {EVENT_COLS} FROM events WHERE seq > $1 ORDER BY seq LIMIT $2"
             ))
-            .bind(after)
+            .bind(cur.after)
+            .bind(page)
             .fetch_all(self.pool())
             .await?;
             if rows.is_empty() {
+                if self.follow_retention(key, EVENTS_CHAIN, &mut cur).await? {
+                    continue 'pages;
+                }
                 break;
             }
             let events = rows
                 .iter()
                 .map(event_from_row)
                 .collect::<Result<Vec<_>, _>>()?;
+            let page_end = events.last().map_or(cur.after, |e| e.row.seq);
+            self.walk_pause_point(EVENTS_CHAIN, true, page_end).await;
             let findings = self.findings_for(&events).await?;
             for (ev, fs) in events.iter().zip(findings) {
+                let problem = if ev.row.seq != cur.expect_seq {
+                    Some(format!(
+                        "sequence gap: expected {}, found {}",
+                        cur.expect_seq, ev.row.seq
+                    ))
+                } else if ev.prev_hash != cur.expect_prev {
+                    Some("prev_hash does not match the previous event".into())
+                } else {
+                    let legacy = legacy_seq.is_some_and(|l| ev.row.seq <= l);
+                    let h = if legacy {
+                        legacy_chain_hash(&ev.prev_hash, &ev.row, &fs)
+                    } else {
+                        chain_hash(key, &ev.prev_hash, &ev.row, &fs)
+                    };
+                    if h != ev.hash {
+                        Some("content hash mismatch (row or findings modified)".into())
+                    } else if legacy_seq == Some(ev.row.seq)
+                        && !legacy_seal
+                            .as_deref()
+                            .is_some_and(|s| legacy_seal_ok(key, ev.row.seq, &ev.hash, s))
+                    {
+                        Some("legacy chain head does not match its seal".into())
+                    } else {
+                        None
+                    }
+                };
+                if problem.is_some() && self.follow_retention(key, EVENTS_CHAIN, &mut cur).await? {
+                    continue 'pages;
+                }
                 report.checked += 1;
                 report.first_seq.get_or_insert(ev.row.seq);
                 report.last_seq = Some(ev.row.seq);
-                let mut fail = |reason: String| {
+                if let Some(reason) = problem {
                     report.ok = false;
                     report.broken_event_id = Some(ev.row.id.clone());
                     report.broken_seq = Some(ev.row.seq);
                     report.reason = Some(reason);
-                };
-                if ev.row.seq != expect_seq {
-                    fail(format!(
-                        "sequence gap: expected {expect_seq}, found {}",
-                        ev.row.seq
-                    ));
-                    return Ok((expect_seq - 1, expect_prev));
-                }
-                if ev.prev_hash != expect_prev {
-                    fail("prev_hash does not match the previous event".into());
-                    return Ok((expect_seq - 1, expect_prev));
-                }
-                let legacy = legacy_seq.is_some_and(|l| ev.row.seq <= l);
-                let h = if legacy {
-                    legacy_chain_hash(&ev.prev_hash, &ev.row, &fs)
-                } else {
-                    chain_hash(key, &ev.prev_hash, &ev.row, &fs)
-                };
-                if h != ev.hash {
-                    fail("content hash mismatch (row or findings modified)".into());
-                    return Ok((expect_seq - 1, expect_prev));
-                }
-                if legacy_seq == Some(ev.row.seq) {
-                    let ok = legacy_seal
-                        .as_deref()
-                        .is_some_and(|s| legacy_seal_ok(key, ev.row.seq, &ev.hash, s));
-                    if !ok {
-                        fail("legacy chain head does not match its seal".into());
-                        return Ok((expect_seq - 1, expect_prev));
-                    }
+                    return Ok(cur.head());
                 }
                 if wanted.contains(&ev.row.seq) {
                     seen.insert(ev.row.seq, ev.hash.clone());
                 }
-                expect_prev = ev.hash.clone();
-                expect_seq = ev.row.seq + 1;
-                after = ev.row.seq;
+                cur.advance(ev.row.seq, ev.hash.clone());
             }
         }
-        let head_seq = expect_seq - 1;
+        let (head_seq, head) = cur.head();
         for e in expected {
-            if let Some(f) = check_expected(EVENTS_CHAIN, &e, head_seq, walk_from, &anchor, &seen) {
+            if let Some(f) = check_expected(
+                EVENTS_CHAIN,
+                &e,
+                head_seq,
+                cur.walk_from,
+                &cur.anchor,
+                &seen,
+            ) {
                 report.ok = false;
                 report.broken_seq = Some(head_seq + 1);
                 report.reason = Some(f.reason);
                 report.truncation = f.truncation;
-                return Ok((head_seq, expect_prev));
+                return Ok((head_seq, head));
             }
         }
-        Ok((head_seq, expect_prev))
+        Ok((head_seq, head))
     }
 
     /// Walks one auxiliary chain; returns its report, the head reached and
@@ -1231,10 +1361,17 @@ impl HistoryStore {
         start: Option<(i64, String)>,
     ) -> Result<(TableReport, (i64, String), Option<Truncation>), HistoryError> {
         // `+ts`: MAX over the (few) unchained rows via the seq index, not a
-        // backwards walk of the ts index over every chained row.
+        // backwards walk of the ts index over every chained row. One
+        // statement, so the unchained rows, the oldest chained row and the
+        // anchor are one state of the table, never a mix of the states
+        // before and after a retention run.
         let r = sqlx::query(safe_sql!(
-            "SELECT COUNT(*) AS n, MAX(+ts) AS m FROM {chain} WHERE seq IS NULL"
+            "SELECT COUNT(*) AS n, MAX(+ts) AS m, \
+             (SELECT ts FROM {chain} WHERE seq IS NOT NULL ORDER BY seq LIMIT 1) AS first_ts, \
+             (SELECT COUNT(*) FROM meta WHERE key = $1) AS anchored \
+             FROM {chain} WHERE seq IS NULL"
         ))
+        .bind(anchor_key(chain))
         .fetch_one(self.pool())
         .await?;
         let legacy_unchained: i64 = r.try_get("n")?;
@@ -1243,7 +1380,11 @@ impl HistoryStore {
             self.request_log_legacy_problem(key, legacy_unchained, legacy_max_ts)
                 .await?
         } else {
-            self.aux_legacy_problem(chain, legacy_max_ts).await?
+            aux_legacy_problem(
+                legacy_max_ts,
+                r.try_get::<Option<i64>, _>("first_ts")?,
+                r.try_get::<i64, _>("anchored")? > 0,
+            )
         };
         let mut t = TableReport {
             chain: chain.to_string(),
@@ -1271,49 +1412,51 @@ impl HistoryStore {
                 }
             },
         };
-        let (mut expect_prev, mut expect_seq) = match &anchor {
-            Some(a) => (a.hash.clone(), a.seq + 1),
-            None => (GENESIS_HASH.to_string(), 1),
-        };
-        let mut after = i64::MIN;
-        if let Some((s, h)) = start.filter(|(s, _)| *s >= expect_seq) {
-            expect_prev = h;
-            expect_seq = s + 1;
-            after = s;
+        let mut cur = Cursor::new(anchor);
+        if let Some((s, h)) = start.filter(|(s, _)| *s >= cur.expect_seq) {
+            cur.start_after(s, h);
         } else {
             t.verified_from_seq = None;
         }
-        let walk_from = expect_seq;
         let mut seen = self
-            .lookup_below(chain, &expected, walk_from, &anchor)
+            .lookup_below(chain, &expected, cur.walk_from, &cur.anchor)
             .await?;
         let wanted: HashSet<i64> = expected.iter().map(|e| e.seq).collect();
         let cols = aux_cols(chain);
-        let page = page_rows(chain);
-        loop {
+        let page = self.walk_page_rows(chain);
+        let mut first_page = true;
+        'pages: loop {
+            if !first_page {
+                self.walk_pause_point(chain, false, cur.after).await;
+            }
+            first_page = false;
             let rows = sqlx::query(safe_sql!(
                 "SELECT {cols} FROM {chain} WHERE seq IS NOT NULL AND seq > $1 ORDER BY seq LIMIT $2"
             ))
-            .bind(after)
+            .bind(cur.after)
             .bind(page)
             .fetch_all(self.pool())
             .await?;
             if rows.is_empty() {
+                if self.follow_retention(key, chain, &mut cur).await? {
+                    continue 'pages;
+                }
                 break;
             }
             for r in &rows {
                 let row = aux_row(chain, r)?;
-                t.checked += 1;
-                t.first_seq.get_or_insert(row.seq);
-                t.last_seq = Some(row.seq);
-                let reason = if row.seq != expect_seq {
+                let problem = if row.seq != cur.expect_seq {
                     Some(format!(
-                        "sequence gap: expected {expect_seq}, found {}",
-                        row.seq
+                        "sequence gap: expected {}, found {}",
+                        cur.expect_seq, row.seq
                     ))
-                } else if row.prev_hash.as_ref().is_some_and(|p| *p != expect_prev) {
+                } else if row
+                    .prev_hash
+                    .as_ref()
+                    .is_some_and(|p| *p != cur.expect_prev)
+                {
                     Some("prev_hash does not match the previous row".into())
-                } else if row.expected_hash(key, chain, &expect_prev) != row.hash {
+                } else if row.expected_hash(key, chain, &cur.expect_prev) != row.hash {
                     Some(if row.prev_hash.is_some() {
                         "content hash mismatch (row modified)".into()
                     } else {
@@ -1324,35 +1467,76 @@ impl HistoryStore {
                 } else {
                     None
                 };
-                if let Some(reason) = reason {
+                if problem.is_some() && self.follow_retention(key, chain, &mut cur).await? {
+                    continue 'pages;
+                }
+                t.checked += 1;
+                t.first_seq.get_or_insert(row.seq);
+                t.last_seq = Some(row.seq);
+                if let Some(reason) = problem {
                     t.ok = false;
                     t.broken_id = Some(row.id);
                     t.broken_seq = Some(row.seq);
                     t.reason = Some(reason);
-                    return Ok((t, (expect_seq - 1, expect_prev), None));
+                    return Ok((t, cur.head(), None));
                 }
                 if wanted.contains(&row.seq) {
                     seen.insert(row.seq, row.hash.clone());
                 }
-                expect_prev = row.hash;
-                expect_seq = row.seq + 1;
-                after = row.seq;
+                cur.advance(row.seq, row.hash);
             }
         }
-        let head_seq = expect_seq - 1;
+        let (head_seq, head) = cur.head();
         for e in expected {
-            if let Some(f) = check_expected(chain, &e, head_seq, walk_from, &anchor, &seen) {
+            if let Some(f) = check_expected(chain, &e, head_seq, cur.walk_from, &cur.anchor, &seen)
+            {
                 t.ok = false;
                 t.broken_seq = Some(head_seq + 1);
                 t.reason = Some(f.reason);
-                return Ok((t, (head_seq, expect_prev), f.truncation));
+                return Ok((t, (head_seq, head), f.truncation));
             }
         }
         if let Some(reason) = legacy_problem {
             t.ok = false;
             t.reason = Some(reason);
         }
-        Ok((t, (head_seq, expect_prev), None))
+        Ok((t, (head_seq, head), None))
+    }
+
+    /// Retention (and early retention, `history.max_db_mb`) removes a
+    /// prefix of a chain and signs an anchor at its cut in the same
+    /// transaction, while a walk reads the chain in separate pages. When a
+    /// walk finds a gap or a row it cannot verify, or reaches the end of
+    /// the chain, this reads the anchor again: if it is signed and now at
+    /// or past the next row the walk expected, retention removed the rows
+    /// ahead of the walk (the walk then continues from the anchor, like a
+    /// walk started now, and returns true). Otherwise nothing ahead of the
+    /// walk was removed by retention and what the walk found stands; a
+    /// newer anchor behind the walk is still taken for the head checks.
+    /// Each restart moves the walk forward, so a walk restarts at most
+    /// once per retention run that happens while it runs.
+    async fn follow_retention(
+        &self,
+        key: &ChainKey,
+        chain: &str,
+        cur: &mut Cursor,
+    ) -> Result<bool, HistoryError> {
+        let Some(a) = self
+            .meta(&anchor_key(chain))
+            .await?
+            .and_then(|v| parse_anchor(key, chain, &v))
+            .filter(|a| a.signed == Some(true))
+        else {
+            return Ok(false);
+        };
+        if a.seq >= cur.expect_seq {
+            cur.restart_at(a);
+            return Ok(true);
+        }
+        if cur.anchor.as_ref().is_none_or(|old| a.seq > old.seq) {
+            cur.anchor = Some(a);
+        }
+        Ok(false)
     }
 
     /// Unchained `request_log` rows must be the ones sealed at the upgrade
@@ -1420,55 +1604,47 @@ impl HistoryStore {
         })
     }
 
-    /// Unchained `block_history` / `admin_access_log` rows are rows written
-    /// before migration 0002 created the chains, so none of them is newer
-    /// than the oldest chained row still stored; and since retention removes
-    /// both kinds with the same cut, none is left once retention removed
-    /// every chained row (only the anchor remains). An unchained row that
-    /// breaks this was inserted outside the chained writer. Returns the
-    /// problem, if any. `legacy_max_ts` is the newest unchained `ts`.
-    async fn aux_legacy_problem(
-        &self,
-        chain: &str,
-        legacy_max_ts: Option<i64>,
-    ) -> Result<Option<String>, HistoryError> {
-        let Some(newest) = legacy_max_ts else {
-            return Ok(None);
-        };
-        let outside = "inserted outside the chained writer (forged rows, or an older release \
-                       wrote to this database)";
-        let first = sqlx::query(safe_sql!(
-            "SELECT ts FROM {chain} WHERE seq IS NOT NULL ORDER BY seq LIMIT 1"
-        ))
-        .fetch_optional(self.pool())
-        .await?;
-        Ok(match first {
-            Some(r) => {
-                let first_ts: i64 = r.try_get("ts")?;
-                (newest > first_ts).then(|| {
-                    format!(
-                        "an unchained row is newer ({}) than the oldest chained row ({}), but \
-                         unchained rows predate the chain: {outside}",
-                        crate::clock::fmt_ms(newest),
-                        crate::clock::fmt_ms(first_ts)
-                    )
-                })
-            }
-            None => self.meta(&anchor_key(chain)).await?.map(|_| {
-                format!(
-                    "unchained rows remain although retention removed every chained row, and \
-                     unchained rows predate the chain: {outside}"
-                )
-            }),
-        })
-    }
-
     /// `(seq, hash)` of a table chain: the live head, else the stored one.
     async fn aux_head(&self, chain: &str) -> Result<(i64, String), HistoryError> {
         if let Some(h) = self.inner.aux_heads.lock().await.get(chain) {
             return Ok(h.clone());
         }
         self.load_aux_head(chain).await
+    }
+}
+
+/// Unchained `block_history` / `admin_access_log` rows are rows written
+/// before migration 0002 created the chains, so none of them is newer than
+/// the oldest chained row still stored; and since retention removes both
+/// kinds with the same cut, none is left once retention removed every
+/// chained row (only the anchor remains). An unchained row that breaks
+/// this was inserted outside the chained writer. Returns the problem, if
+/// any. `legacy_max_ts` is the newest unchained `ts`, `first_ts` the `ts`
+/// of the oldest chained row and `anchored` whether the chain has a
+/// retention anchor, all read in one statement.
+fn aux_legacy_problem(
+    legacy_max_ts: Option<i64>,
+    first_ts: Option<i64>,
+    anchored: bool,
+) -> Option<String> {
+    let newest = legacy_max_ts?;
+    let outside = "inserted outside the chained writer (forged rows, or an older release \
+                   wrote to this database)";
+    match first_ts {
+        Some(first_ts) => (newest > first_ts).then(|| {
+            format!(
+                "an unchained row is newer ({}) than the oldest chained row ({}), but \
+                 unchained rows predate the chain: {outside}",
+                crate::clock::fmt_ms(newest),
+                crate::clock::fmt_ms(first_ts)
+            )
+        }),
+        None => anchored.then(|| {
+            format!(
+                "unchained rows remain although retention removed every chained row, and \
+                 unchained rows predate the chain: {outside}"
+            )
+        }),
     }
 }
 
@@ -1480,6 +1656,66 @@ pub(crate) struct VerifyMode {
     /// Leave the checkpoint file out (used to tell a database that fell
     /// slightly behind its checkpoint file after a crash from tampering).
     pub ignore_file: bool,
+}
+
+/// Position of a verification walk in one chain.
+struct Cursor {
+    /// `seq` of the next row the chain must hold.
+    expect_seq: i64,
+    /// Hash the next row chains from.
+    expect_prev: String,
+    /// The next page starts after this `seq`.
+    after: i64,
+    /// Rows below it are not walked: covered by the anchor, or below an
+    /// incremental start (their expected heads are looked up).
+    walk_from: i64,
+    /// Newest signed retention anchor seen.
+    anchor: Option<Anchor>,
+}
+
+impl Cursor {
+    fn new(anchor: Option<Anchor>) -> Self {
+        let (expect_prev, expect_seq) = match &anchor {
+            Some(a) => (a.hash.clone(), a.seq + 1),
+            None => (GENESIS_HASH.to_string(), 1),
+        };
+        Self {
+            expect_seq,
+            expect_prev,
+            after: i64::MIN,
+            walk_from: expect_seq,
+            anchor,
+        }
+    }
+
+    /// Starts after a verified checkpoint head (incremental walk).
+    fn start_after(&mut self, seq: i64, hash: String) {
+        self.expect_prev = hash;
+        self.expect_seq = seq + 1;
+        self.after = seq;
+        self.walk_from = self.expect_seq;
+    }
+
+    /// Continues from an anchor retention signed ahead of the walk.
+    fn restart_at(&mut self, a: Anchor) {
+        self.expect_prev = a.hash.clone();
+        self.expect_seq = a.seq + 1;
+        self.after = a.seq;
+        self.walk_from = self.walk_from.max(self.expect_seq);
+        self.anchor = Some(a);
+    }
+
+    /// A verified row.
+    fn advance(&mut self, seq: i64, hash: String) {
+        self.expect_prev = hash;
+        self.expect_seq = seq + 1;
+        self.after = seq;
+    }
+
+    /// `(seq, hash)` of the last verified row (or the start).
+    fn head(&self) -> (i64, String) {
+        (self.expect_seq - 1, self.expect_prev.clone())
+    }
 }
 
 /// A chain that is shorter than an expected head.

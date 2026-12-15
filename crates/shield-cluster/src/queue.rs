@@ -71,6 +71,21 @@ impl<T: Clone> Queue<T> {
         st.in_flight.drain(..n);
     }
 
+    /// The first item in flight, if any.
+    pub(crate) fn first_in_flight(&self) -> Option<T> {
+        self.state().in_flight.first().cloned()
+    }
+
+    /// Gives up the first item in flight without delivering it (counted
+    /// in [`Self::dropped`]).
+    pub(crate) fn give_up_first(&self) {
+        let mut st = self.state();
+        if !st.in_flight.is_empty() {
+            st.in_flight.remove(0);
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn len(&self) -> usize {
         let st = self.state();
         st.waiting.len() + st.in_flight.len()

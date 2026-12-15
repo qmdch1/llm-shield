@@ -1648,8 +1648,9 @@ impl AutoBlock {
         }
         let mut level = None;
         // Cluster replication: the release is newer than every version it
-        // removes, also one stamped by a peer whose clock runs ahead.
-        let mut at = replication::whole_ms(now);
+        // removes, also one stamped by a peer whose clock runs ahead, and
+        // than the previous release of the principal.
+        let mut at = Self::release_stamp(&st, &root, now);
         for k in &keys {
             reset |= st.strikes.remove(k).is_some();
             reset |= st.blocks.remove(k).is_some();
@@ -1880,7 +1881,8 @@ impl BlockList for AutoBlock {
             }
         }
         // Peers count the strike too (not a retry: only fresh pairs).
-        out.strike(&key, fresh, now);
+        let stamp = Self::event_stamp(&st, &key, now);
+        out.strike(&key, fresh, stamp);
         let q = st.strikes.entry(key.clone()).or_default();
         prune(q, since);
         q.push_back(now);
@@ -1934,11 +1936,12 @@ impl BlockList for AutoBlock {
         let mut out = self.outbox();
         let mut st = self.lock();
         self.sweep(&mut st, now, false);
+        let stamp = Self::event_stamp(&st, &Key::Anon(ip), now);
         let q = st.auth_failures.entry(ip).or_default();
         prune(q, since);
         q.push_back(now);
         let n = q.len() as u32;
-        out.auth_failure(ip, now);
+        out.auth_failure(ip, stamp);
         if n < p.auth_failure_threshold {
             cap_queue_map(&mut st.auth_failures, self.max_tracked, since);
             drop(st);

@@ -26,6 +26,10 @@
 //! TLS verifies the collector's certificate; there is no switch to turn that
 //! off.
 //!
+//! Each sender runs supervised: one that panics is started again after a
+//! back-off (1 s to 60 s) and the status says so (`connected` false,
+//! `restarts`, `last_error`); its messages stay queued.
+//!
 //! This crate never publishes security events itself (no feedback loop) and
 //! never logs message contents.
 #![forbid(unsafe_code)]
@@ -95,10 +99,15 @@ pub struct SiemTargetStats {
     /// Messages waiting to be sent.
     pub queued: usize,
     pub sent: u64,
-    /// Queue overflow.
+    /// Messages discarded without being sent: the oldest message of a full
+    /// queue, or a udp datagram given up after repeated send errors.
+    /// Non-zero means loss.
     pub dropped: u64,
-    /// Send / connect errors.
+    /// Send / connect errors (one per failed attempt, not per message).
     pub failed: u64,
+    /// Restarts of the target's sender task after it ended unexpectedly (a
+    /// panic); `last_error` names the latest one.
+    pub restarts: u64,
     /// The latest send / connect error (short, no secrets).
     pub last_error: Option<String>,
 }
@@ -188,7 +197,7 @@ pub fn start(cfg: &SiemConfig, opts: SiemOptions) -> Result<Option<Siem>, SiemEr
     let mut tasks = Vec::with_capacity(planned.len());
     for (target, connector, host, port, framing) in planned {
         targets.push(target.clone());
-        tasks.push(runtime.spawn(sender::run(
+        tasks.push(runtime.spawn(sender::supervise(
             target,
             connector,
             host,
@@ -310,5 +319,62 @@ impl RequestRecorder for Sink {
                 target.queue.push(target.formatter.access(record));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    /// The sender of a target started by [`start`] is supervised: after it
+    /// panics it is started again and the queued message is sent.
+    #[tokio::test]
+    async fn a_started_sender_that_panics_is_restarted() {
+        let collector = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = collector.local_addr().unwrap().to_string();
+        let cfg: SiemConfig = serde_json::from_value(serde_json::json!({
+            "hostname": "gw01",
+            "targets": [{ "name": "soc", "address": address, "transport": "udp" }],
+        }))
+        .unwrap();
+        let siem = start(
+            &cfg,
+            SiemOptions {
+                node: None,
+                version: "9.9.9".into(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        siem.inner.targets[0]
+            .panic_next
+            .store(true, Ordering::Relaxed);
+        let record = AdminAuditRecord {
+            ts: shield_core::datetime::UtcDateTime::now(),
+            admin_id: Some("ops".into()),
+            role: Some("admin"),
+            peer: "192.0.2.10".parse().unwrap(),
+            method: "GET".into(),
+            endpoint: "/admin/status".into(),
+            query: String::new(),
+            status: 200,
+            outcome: shield_core::AdminAuditOutcome::Allowed,
+        };
+        siem.audit_sink().unwrap().record(&record);
+        let mut buf = [0u8; 2048];
+        let n = tokio::time::timeout(Duration::from_secs(10), collector.recv(&mut buf))
+            .await
+            .expect("nothing sent after the panic")
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&buf[..n]).contains("/admin/status"),
+            "{:?}",
+            String::from_utf8_lossy(&buf[..n])
+        );
+        let s = &siem.stats()[0];
+        assert_eq!((s.sent, s.restarts, s.dropped), (1, 1, 0), "{s:?}");
+        assert!(s.connected, "{s:?}");
+        siem.shutdown(Duration::from_secs(2)).await;
     }
 }
