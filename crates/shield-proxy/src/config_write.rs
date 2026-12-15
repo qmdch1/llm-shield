@@ -159,6 +159,8 @@
 //!   other scripts that look Latin (Cyrillic `а`) are not, as they name
 //!   different files on real filesystems.
 
+use std::borrow::Cow;
+
 use serde_json::Value;
 use shield_config::{tool_glob_match, ConfigWriteGuardConfig, GuardAction};
 use shield_core::{Category, Finding, Method, RequestTools};
@@ -1031,7 +1033,7 @@ fn fold(s: &str) -> String {
 /// `unicode-normalization` is no dependency of this crate; compatibility
 /// forms that do not fold to ASCII (CJK, Arabic presentation forms, ...)
 /// cannot hit an ASCII pattern and are left as they are.
-fn nfkc_ascii(s: &str) -> std::borrow::Cow<'_, str> {
+fn nfkc_ascii(s: &str) -> Cow<'_, str> {
     if s.is_ascii() {
         return s.into();
     }
@@ -1920,15 +1922,15 @@ fn is_path_key(k: &str) -> bool {
     PATH_KEY_EXACT.contains(&k.as_str()) || PATH_KEY_PARTS.iter().any(|p| k.contains(p))
 }
 
-struct Scan {
+struct Scan<'a> {
     shell_tool: bool,
     write_tool: bool,
     /// The tool appends / inserts rather than replacing.
     append_tool: bool,
     targets: Vec<String>,
     shell: Vec<String>,
-    /// (text, unified diffs allowed)
-    texts: Vec<(String, bool)>,
+    /// (text, unified diffs allowed): the argument strings, borrowed.
+    texts: Vec<(Cow<'a, str>, bool)>,
     /// Content written by a write tool: (path, content, appended).
     contents: Vec<(String, String, bool)>,
     /// The written path of the enclosing object (content pairs with it).
@@ -1950,7 +1952,7 @@ const WRITE_CONTENT_KEYS: &[&str] = &[
     "newtext",
 ];
 
-impl Scan {
+impl<'a> Scan<'a> {
     fn new(tool: &str) -> Self {
         let name = tool.to_ascii_lowercase();
         Self {
@@ -1966,15 +1968,17 @@ impl Scan {
     }
 
     /// `key`: the key this value sits under; `write`: paths here are written.
-    fn value(&mut self, v: &Value, key: Option<&str>, write: bool) {
+    fn value(&mut self, v: &'a Value, key: Option<&str>, write: bool) {
         let knorm = key.map(key_norm).unwrap_or_default();
         match v {
             Value::String(s) => {
                 let patchy =
                     self.write_tool || self.shell_tool || PATCH_KEYS.contains(&knorm.as_str());
-                self.texts.push((s.clone(), patchy));
-                let pathish =
-                    key.is_some_and(is_path_key) || s.to_ascii_lowercase().starts_with("file:");
+                self.texts.push((Cow::Borrowed(s), patchy));
+                let pathish = key.is_some_and(is_path_key)
+                    || s.as_bytes()
+                        .get(..5)
+                        .is_some_and(|p| p.eq_ignore_ascii_case(b"file:"));
                 // Any length: a tool may resolve `./` and `..` runs first.
                 if write && pathish && !s.trim().contains('\n') {
                     self.targets.push(s.clone());
@@ -3245,10 +3249,15 @@ const PS_WRITERS: &[&str] = &[
     "set-itemproperty",
 ];
 
-fn basename(p: &str) -> String {
-    let p = p.replace('\\', "/");
-    let b = p.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
-    b.strip_suffix(".exe").map(str::to_string).unwrap_or(b)
+/// Last `/` or `\\` segment of `p`, ASCII lower-cased, without `.exe`
+/// (borrowed when nothing changes).
+fn basename(p: &str) -> Cow<'_, str> {
+    let b = p.rsplit(['/', '\\']).next().unwrap_or("");
+    if !b.bytes().any(|c| c.is_ascii_uppercase()) {
+        return Cow::Borrowed(b.strip_suffix(".exe").unwrap_or(b));
+    }
+    let b = b.to_ascii_lowercase();
+    Cow::Owned(b.strip_suffix(".exe").map(str::to_string).unwrap_or(b))
 }
 
 fn non_flags(words: &[String]) -> Vec<&String> {
@@ -3375,7 +3384,7 @@ fn cmd_output(words: &[String], io: &Io) -> Option<String> {
     let first = words.first()?;
     let rest = &words[1..];
     let unescape = |s: String| s.replace("\\n", "\n").replace("\\t", "\t");
-    match basename(first).as_str() {
+    match &*basename(first) {
         "echo" | "write-output" | "write-host" => {
             let args: Vec<&str> = rest
                 .iter()
@@ -3480,10 +3489,7 @@ fn decode_ps_encoded(s: &str) -> Option<String> {
 /// The one file a `cat f` / `Get-Content f` pipe stage prints.
 fn cat_file(words: &[String]) -> Option<String> {
     let first = words.first()?;
-    if !matches!(
-        basename(first).as_str(),
-        "cat" | "type" | "get-content" | "gc"
-    ) {
+    if !matches!(&*basename(first), "cat" | "type" | "get-content" | "gc") {
         return None;
     }
     match non_flags(&words[1..]).as_slice() {
@@ -3534,7 +3540,7 @@ fn eval_words(
     let Some(first) = words.first() else { return };
     let prog = basename(first);
     let rest = &words[1..];
-    let prog = prog.as_str();
+    let prog: &str = &prog;
     script_execs(first, prog, rest, depth, env, io, fx);
 
     if WRAPPERS.contains(&prog) {
@@ -4020,13 +4026,19 @@ const MAX_DOTNET_ARGS: usize = 64 * 1024;
 /// argument is written. Read from the text (the shell lexer takes `(` for a
 /// subshell).
 fn dotnet_file_calls(cmd: &str, env: &Env, fx: &mut Effects) {
-    let lower = cmd.to_ascii_lowercase();
-    for (n, (at, m)) in lower.match_indices("io.file]::").enumerate() {
+    // `io.file]::`, ASCII case-insensitive (the pattern cannot overlap
+    // itself, so every occurrence is a match).
+    let mut n = 0;
+    for (j, _) in cmd.match_indices("]::") {
+        if !(j >= 7 && cmd.as_bytes()[j - 7..j].eq_ignore_ascii_case(b"io.file")) {
+            continue;
+        }
         if n == MAX_DOTNET_CALLS {
             fx.unscanned(format!("more than {MAX_DOTNET_CALLS} .NET file calls"));
             return;
         }
-        let call = &cmd[at + m.len()..];
+        n += 1;
+        let call = &cmd[j + 3..];
         let Some(open) = call.find('(') else { continue };
         let method = call[..open].trim().to_ascii_lowercase();
         let which = match method.as_str() {
@@ -4557,7 +4569,7 @@ fn awk_redirect(
                 .next()
                 .map(basename)
                 .unwrap_or_default();
-            if let Some(l) = literal.as_ref().filter(|_| SHELLS.contains(&prog.as_str())) {
+            if let Some(l) = literal.as_ref().filter(|_| SHELLS.contains(&&*prog)) {
                 shell_writes_in(l, depth + 1, env, fx);
             }
         }
@@ -4694,7 +4706,7 @@ fn canon_long(w: &str, opts: &[&str]) -> String {
 
 /// gawk's in-place extension (`-i inplace`).
 fn is_inplace(name: &str) -> bool {
-    matches!(basename(name).as_str(), "inplace" | "inplace.awk")
+    matches!(&*basename(name), "inplace" | "inplace.awk")
 }
 
 /// `awk [-F FS] [-v A=B] [-f FILE | -e PROG | PROG] [A=B | FILE]...`: the
@@ -6651,14 +6663,29 @@ fn has_effects(content: &str, kind: ContentKind) -> bool {
 
 /// Effects of one complete call, and the argument texts (for diffs and the
 /// `package.json` install-script rule).
-fn call_effects(tool: &str, args: Option<&Value>, raw: &str) -> (Effects, Vec<(String, bool)>) {
+fn call_effects<'a>(
+    tool: &str,
+    args: Option<&'a Value>,
+    raw: &str,
+) -> (Effects, Vec<(Cow<'a, str>, bool)>) {
+    call_effects_with(tool, args, raw, true)
+}
+
+/// [`call_effects`]; `paths`: also the paths diffs in the arguments name
+/// (only checks need them: the history keeps contents and links).
+fn call_effects_with<'a>(
+    tool: &str,
+    args: Option<&'a Value>,
+    raw: &str,
+    paths: bool,
+) -> (Effects, Vec<(Cow<'a, str>, bool)>) {
     let mut scan = Scan::new(tool);
     match args {
         Some(v) => scan.value(v, None, scan.write_tool),
         None => {
             let raw = raw.replace("\\n", "\n");
             scan.shell.push(raw.clone());
-            scan.texts.push((raw, true));
+            scan.texts.push((Cow::Owned(raw), true));
         }
     }
     let mut fx = Effects {
@@ -6670,7 +6697,9 @@ fn call_effects(tool: &str, args: Option<&Value>, raw: &str) -> (Effects, Vec<(S
         shell_writes(&cmd, 0, &mut fx);
     }
     for (text, unified) in &scan.texts {
-        diff_paths(text, *unified, &mut fx.targets);
+        if paths {
+            diff_paths(text, *unified, &mut fx.targets);
+        }
         diff_contents(text, *unified, &mut fx.contents);
     }
     (fx, scan.texts)
@@ -6707,7 +6736,7 @@ pub(super) fn history(messages: &[Value]) -> (Vec<PathPair>, Vec<PathPair>) {
     let mut links: Vec<(String, String)> = Vec::new();
     for (name, args) in &calls[calls.len().saturating_sub(MAX_HISTORY_CALLS)..] {
         let parsed = serde_json::from_str::<Value>(args).ok();
-        let (fx, _) = call_effects(name, parsed.as_ref(), args);
+        let (fx, _) = call_effects_with(name, parsed.as_ref(), args, false);
         for (l, t) in &fx.links {
             if let (Some(l), Some(t)) = (normalize_path(l), normalize_path(t)) {
                 links.retain(|(x, _)| *x != l.raw());
