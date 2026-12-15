@@ -59,20 +59,26 @@ pub(crate) fn boxes_from_prob(
     h: usize,
     p: &DetParams,
 ) -> Vec<TextBox> {
+    // Labelling keeps only the size and score sum of each component (a
+    // noisy map has millions of them); pixel lists are gathered for the
+    // `max_candidates` largest only.
     let mut label = vec![0u32; w * h];
-    let mut comps: Vec<Vec<(u32, u32)>> = Vec::new();
+    let mut sizes: Vec<u32> = Vec::new();
+    let mut sums: Vec<f32> = Vec::new();
     let mut stack: Vec<(u32, u32)> = Vec::new();
     for y in 0..h {
         for x in 0..w {
             if label[y * w + x] != 0 || prob[y * stride + x] <= p.thresh {
                 continue;
             }
-            let id = comps.len() as u32 + 1;
-            let mut pixels = Vec::new();
+            let id = sizes.len() as u32 + 1;
+            let (mut n, mut sum) = (0u32, 0f32);
             label[y * w + x] = id;
             stack.push((x as u32, y as u32));
             while let Some((cx, cy)) = stack.pop() {
-                pixels.push((cx, cy));
+                n += 1;
+                // Summed in visiting order, as the score always was.
+                sum += prob[cy as usize * stride + cx as usize];
                 let (cx, cy) = (cx as i64, cy as i64);
                 for dy in -1..=1i64 {
                     for dx in -1..=1i64 {
@@ -88,26 +94,51 @@ pub(crate) fn boxes_from_prob(
                     }
                 }
             }
-            comps.push(pixels);
+            sizes.push(n);
+            sums.push(sum);
         }
     }
-    if comps.len() > p.max_candidates {
-        comps.sort_by_key(|c| std::cmp::Reverse(c.len()));
-        comps.truncate(p.max_candidates);
+    // Component ids (0-based) in scan order, or the largest first.
+    let mut order: Vec<u32> = (0..sizes.len() as u32).collect();
+    if order.len() > p.max_candidates {
+        order.sort_by_key(|&i| std::cmp::Reverse(sizes[i as usize]));
+        order.truncate(p.max_candidates);
     }
+    // Pixels of the chosen components with at least 3 pixels.
+    let mut slot = vec![u32::MAX; sizes.len()];
+    let mut pixels: Vec<Vec<(u32, u32)>> = Vec::new();
+    for &i in &order {
+        if sizes[i as usize] >= 3 {
+            slot[i as usize] = pixels.len() as u32;
+            pixels.push(Vec::with_capacity(sizes[i as usize] as usize));
+        }
+    }
+    if !pixels.is_empty() {
+        for y in 0..h {
+            for x in 0..w {
+                let id = label[y * w + x];
+                if id == 0 {
+                    continue;
+                }
+                let k = slot[id as usize - 1];
+                if k != u32::MAX {
+                    pixels[k as usize].push((x as u32, y as u32));
+                }
+            }
+        }
+    }
+    drop(label);
     let mut out = Vec::new();
-    for c in comps {
-        if c.len() < 3 {
+    for i in order {
+        let (n, sum) = (sizes[i as usize], sums[i as usize]);
+        if n < 3 {
             continue;
         }
-        let score = c
-            .iter()
-            .map(|&(x, y)| prob[y as usize * stride + x as usize])
-            .sum::<f32>()
-            / c.len() as f32;
+        let score = sum / n as f32;
         if score < p.box_thresh {
             continue;
         }
+        let c = std::mem::take(&mut pixels[slot[i as usize] as usize]);
         let hull = convex_hull(&corner_points(&c));
         let Some(r) = min_area_rect(&hull) else {
             continue;
@@ -315,6 +346,129 @@ fn order_quad(c: [[f32; 2]; 4]) -> [[f32; 2]; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The labelling as it was (a pixel list per component), kept to check
+    /// that keeping only sizes and scores changes no box.
+    fn reference_boxes(
+        prob: &[f32],
+        stride: usize,
+        w: usize,
+        h: usize,
+        p: &DetParams,
+    ) -> Vec<TextBox> {
+        let mut label = vec![0u32; w * h];
+        let mut comps: Vec<Vec<(u32, u32)>> = Vec::new();
+        let mut stack: Vec<(u32, u32)> = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                if label[y * w + x] != 0 || prob[y * stride + x] <= p.thresh {
+                    continue;
+                }
+                let id = comps.len() as u32 + 1;
+                let mut pixels = Vec::new();
+                label[y * w + x] = id;
+                stack.push((x as u32, y as u32));
+                while let Some((cx, cy)) = stack.pop() {
+                    pixels.push((cx, cy));
+                    let (cx, cy) = (cx as i64, cy as i64);
+                    for dy in -1..=1i64 {
+                        for dx in -1..=1i64 {
+                            let (nx, ny) = (cx + dx, cy + dy);
+                            if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
+                                continue;
+                            }
+                            let (nx, ny) = (nx as usize, ny as usize);
+                            if label[ny * w + nx] == 0 && prob[ny * stride + nx] > p.thresh {
+                                label[ny * w + nx] = id;
+                                stack.push((nx as u32, ny as u32));
+                            }
+                        }
+                    }
+                }
+                comps.push(pixels);
+            }
+        }
+        if comps.len() > p.max_candidates {
+            comps.sort_by_key(|c| std::cmp::Reverse(c.len()));
+            comps.truncate(p.max_candidates);
+        }
+        let mut out = Vec::new();
+        for c in comps {
+            if c.len() < 3 {
+                continue;
+            }
+            let score = c
+                .iter()
+                .map(|&(x, y)| prob[y as usize * stride + x as usize])
+                .sum::<f32>()
+                / c.len() as f32;
+            if score < p.box_thresh {
+                continue;
+            }
+            let hull = convex_hull(&corner_points(&c));
+            let Some(r) = min_area_rect(&hull) else {
+                continue;
+            };
+            if r.w.min(r.h) < p.min_size {
+                continue;
+            }
+            let area = r.w * r.h;
+            let perim = 2.0 * (r.w + r.h);
+            let d = area * p.unclip_ratio / perim;
+            let r = Rect {
+                w: r.w + 2.0 * d,
+                h: r.h + 2.0 * d,
+                ..r
+            };
+            if r.w.min(r.h) < p.min_size + 2.0 {
+                continue;
+            }
+            let mut quad = order_quad(r.corners());
+            for q in &mut quad {
+                q[0] = q[0].clamp(0.0, w as f32);
+                q[1] = q[1].clamp(0.0, h as f32);
+            }
+            out.push(TextBox { quad, score });
+        }
+        out
+    }
+
+    /// Same boxes as the reference on noisy maps, with and without the
+    /// candidate cut.
+    #[test]
+    fn boxes_match_the_reference_labelling() {
+        let (w, h) = (97usize, 61usize);
+        let mut x = 0x2545_f491_u32;
+        for round in 0..40 {
+            let mut prob = vec![0f32; w * h];
+            for v in prob.iter_mut() {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                *v = (x % 1000) as f32 / 1000.0;
+            }
+            // Some solid blocks among the noise.
+            for k in 0..(round % 5) {
+                for y in 5 + 10 * k..9 + 10 * k {
+                    for xx in 10..(30 + 7 * k).min(w) {
+                        prob[y * w + xx] = 0.95;
+                    }
+                }
+            }
+            for max_candidates in [3usize, 50, 3000] {
+                let p = DetParams {
+                    max_candidates,
+                    thresh: 0.3 + (round % 4) as f32 * 0.15,
+                    ..params()
+                };
+                assert_eq!(
+                    boxes_from_prob(&prob, w, w, h, &p),
+                    reference_boxes(&prob, w, w, h, &p),
+                    "round {round} max {max_candidates}"
+                );
+            }
+        }
+    }
 
     fn params() -> DetParams {
         DetParams {
