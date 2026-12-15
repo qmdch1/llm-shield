@@ -1114,6 +1114,15 @@ fn ocr_pages(
             }
         }
         let mandatory = kind == Kind::Mandatory;
+        // No work for an image that would not be recognised (budget,
+        // OCR off, time): checked before it is decoded.
+        if let Some(why) = cx.ocr_precheck(mandatory)? {
+            cx.image_skipped(&location, &why);
+            if kind == Kind::Verify {
+                verify_text.insert(pi, None);
+            }
+            continue;
+        }
         let prepared = image::prepare(store, &use_.src, cx, cx.image_cfg, cx.cfg.min_image_side);
         let bytes = match prepared {
             image::Prepared::Bytes(b) => b,

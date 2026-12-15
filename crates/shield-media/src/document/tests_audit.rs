@@ -367,3 +367,51 @@ fn xls_shared_string_references_are_bounded() {
         hc.detail
     );
 }
+
+/// Page images beyond the OCR budget are not decoded: they are reported
+/// as over the budget, not decoded and then dropped.
+#[test]
+fn pdf_images_beyond_the_ocr_budget_are_not_decoded() {
+    let mut p = Pdf::new();
+    let catalog = p.reserve();
+    let pages = p.reserve();
+    let font = p.add(HELVETICA);
+    let jpg = jpeg(64, 64);
+    let mut kids = Vec::new();
+    for k in 0..18 {
+        // Pages 17 and 18: a JPEG 2000 image that cannot be decoded.
+        let im = if k < 16 {
+            p.stream(&jpeg_dict(64, 64), &jpg)
+        } else {
+            p.stream(
+                "/Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /JPXDecode",
+                b"not a codestream",
+            )
+        };
+        let content = format!(
+            "BT /F1 12 Tf 72 720 Td (page {k} text) Tj ET q 200 0 0 200 72 300 cm /Im1 Do Q"
+        );
+        let cs = p.stream("", content.as_bytes());
+        kids.push(p.add(format!(
+            "<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im1 {im} 0 R >> /Font << /F1 {font} 0 R >> >> /Contents {cs} 0 R >>"
+        )));
+    }
+    let refs: Vec<String> = kids.iter().map(|k| format!("{k} 0 R")).collect();
+    p.set(
+        pages,
+        format!(
+            "<< /Type /Pages /Kids [{}] /Count {} >>",
+            refs.join(" "),
+            kids.len()
+        ),
+    );
+    p.set(catalog, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
+    let r = run(p.finish(catalog, None), None);
+    let s = signal(&r, "doc.image_not_inspected").expect("skipped images");
+    assert!(s.detail.contains("max_images"), "{}", s.detail);
+    assert!(
+        !s.detail.contains("JPX"),
+        "decoded before the budget check: {}",
+        s.detail
+    );
+}

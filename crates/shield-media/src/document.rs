@@ -921,6 +921,40 @@ impl<'a> Ctx<'a> {
         self.deadline.remaining() >= self.t0.elapsed()
     }
 
+    /// Whether an image would be OCR'd now, checked before it is decoded:
+    /// `Ok(Some(reason))` when it would be skipped, an error when a
+    /// `mandatory` image cannot be read (see [`Ctx::ocr_image`], which
+    /// checks the same).
+    pub(crate) fn ocr_precheck(&self, mandatory: bool) -> Result<Option<String>, MediaError> {
+        if !self.cfg.ocr_images {
+            if mandatory {
+                return Err(MediaError::Unsupported {
+                    kind: MediaKind::Document,
+                    reason:
+                        "a page consists only of an image and OCR of document images is disabled",
+                });
+            }
+            return Ok(Some("OCR of document images disabled".into()));
+        }
+        if self.images_ocrd >= self.cfg.max_images {
+            if mandatory {
+                return Err(MediaError::too_large(
+                    "images",
+                    u64::from(self.cfg.max_images),
+                    u64::from(self.images_ocrd) + 1,
+                ));
+            }
+            return Ok(Some(format!(
+                "more than max_images ({})",
+                self.cfg.max_images
+            )));
+        }
+        if !mandatory && !self.optional_time_left() {
+            return Ok(Some("time budget".into()));
+        }
+        Ok(None)
+    }
+
     /// OCRs an embedded image. `mandatory`: the image is the only content
     /// of its page, so failing to read it refuses the document.
     pub(crate) fn ocr_image(
