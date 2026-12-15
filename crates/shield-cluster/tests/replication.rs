@@ -240,9 +240,11 @@ async fn blocks_and_releases_replicate_to_every_instance_without_echo() {
     }
     let (a, b, c) = (&lists[0], &lists[1], &lists[2]);
 
-    // A manual IP block on a reaches b and c within about a second.
+    // A manual IP block on a reaches b and c at once: pushed by a's
+    // senders, not by a comparison (the interval is an hour, and b and c
+    // have made no request that would start one), so whatever the load,
+    // it arrived as the pushed change.
     let attacker = ip_src("198.51.100.7");
-    let started = std::time::Instant::now();
     a.block_manual(
         Principal::Ip(attacker.client_ip),
         None,
@@ -253,11 +255,10 @@ async fn blocks_and_releases_replicate_to_every_instance_without_echo() {
         blocked(b, &attacker) && blocked(c, &attacker)
     })
     .await;
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "{:?}",
-        started.elapsed()
-    );
+    for n in &nodes[1..] {
+        let from_a = peer(n, "shield-0");
+        assert_eq!((from_a.received, from_a.adopted), (1, 0), "{from_a:?}");
+    }
 
     // An automatic block (instant trigger) on b reaches a and c.
     let prober = ip_src("198.51.100.8");
@@ -292,9 +293,21 @@ async fn blocks_and_releases_replicate_to_every_instance_without_echo() {
     assert_eq!(sent(&nodes[0]), 2);
     assert_eq!(sent(&nodes[1]), 4);
     assert_eq!(sent(&nodes[2]), 4);
-    assert_eq!(peer(&nodes[1], "shield-0").received, 1);
-    assert_eq!(peer(&nodes[0], "shield-1").received, 2);
-    assert_eq!(peer(&nodes[0], "shield-2").received, 2);
+    // Each pushed change arrived once (an echo would add one). It changed
+    // the state there, or a comparison had applied it already: the
+    // comparison a starts after its first successful request to a peer
+    // can run after b's block or c's release, depending on scheduling.
+    let arrived = |n: &Cluster, from: &str| {
+        let p = peer(n, from);
+        p.received + p.stale
+    };
+    assert_eq!(arrived(&nodes[1], "shield-0"), 1);
+    assert_eq!(arrived(&nodes[0], "shield-1"), 2);
+    assert_eq!(arrived(&nodes[0], "shield-2"), 2);
+    // Nothing went back to its origin.
+    assert_eq!(arrived(&nodes[1], "shield-2"), 2);
+    assert_eq!(arrived(&nodes[2], "shield-0"), 1);
+    assert_eq!(arrived(&nodes[2], "shield-1"), 2);
     for n in &nodes {
         n.shutdown(BUDGET).await;
     }
@@ -410,9 +423,14 @@ async fn a_restart_with_an_empty_queue_is_repaired_by_the_comparison() {
         .restart(1, b.clone(), Some(Duration::from_millis(20)))
         .await;
     eventually("b adopted the block", || blocked(&b, &s)).await;
+    // The counters follow the merge (it yields between chunks).
+    eventually("b counted the comparison", || {
+        let p = peer(&nb, "shield-0");
+        p.adopted == 1 && p.last_sync.is_some()
+    })
+    .await;
     let from_a = peer(&nb, "shield-0");
     assert_eq!((from_a.adopted, from_a.received), (1, 0));
-    assert!(from_a.last_sync.is_some());
     na.shutdown(BUDGET).await;
     nb.shutdown(BUDGET).await;
 }
@@ -848,4 +866,99 @@ async fn check_and_start_report_what_cannot_work() {
         shield_cluster::check(&plain),
         Err(ClusterError::Peer { .. })
     ));
+}
+
+/// The listener, the senders and the comparisons are supervised: a task
+/// that panics is started again (after a back-off of a second), the
+/// status counts it and names the panic, and replication goes on.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn panicking_tasks_are_restarted_and_reported() {
+    use shield_cluster::TestPanic;
+    let dir = tempfile::tempdir().unwrap();
+    let ports = reserve(2).await;
+    let mut net = Net::new(
+        &ports.iter().map(|p| p.1).collect::<Vec<_>>(),
+        secret_file(dir.path()),
+    );
+    net.sync = Duration::from_millis(100);
+    let lists: Vec<Arc<AutoBlock>> = (0..2).map(|_| block_list(None)).collect();
+    let mut nodes = Vec::new();
+    for (i, (l, _)) in ports.into_iter().enumerate() {
+        nodes.push(net.start(i, l, lists[i].clone(), None).await);
+    }
+    let (a, b) = (&lists[0], &lists[1]);
+    // The sender: the restarted sender pushes the block (its `sent`
+    // counts only changes the peer acknowledged).
+    nodes[0].panic_for_tests(TestPanic::Sender("shield-1".into()));
+    let one = ip_src("198.51.100.21");
+    a.block_manual(Principal::Ip(one.client_ip), None, "alice", None);
+    eventually("the sender restarted", || {
+        peer(&nodes[0], "shield-1").restarts == 1
+    })
+    .await;
+    let p = peer(&nodes[0], "shield-1");
+    assert!(
+        p.last_error
+            .as_deref()
+            .unwrap()
+            .contains("sender task panicked"),
+        "{p:?}"
+    );
+    eventually("pushed by the restarted sender", || {
+        let p = peer(&nodes[0], "shield-1");
+        p.sent == 1 && p.queued == 0
+    })
+    .await;
+    assert!(blocked(b, &one));
+
+    // The listener of b (a's sender keeps its connection open, so a new
+    // connection reaches the listener): restarted, it answers again.
+    let rejected = nodes[1].stats().rejected;
+    nodes[1].panic_for_tests(TestPanic::Listener);
+    let probe = tokio::net::TcpStream::connect(net.addrs[1]).await.unwrap();
+    eventually("the listener restarted", || {
+        nodes[1].stats().listener_restarts == 1
+    })
+    .await;
+    drop(probe);
+    assert!(nodes[1]
+        .stats()
+        .listener_error
+        .unwrap()
+        .contains("listener task panicked"));
+    let answer = tokio::time::timeout(Duration::from_secs(10), async {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut c = tokio::net::TcpStream::connect(net.addrs[1]).await.unwrap();
+        c.write_all(
+            format!(
+                "POST {CHANGES_PATH} HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut buf = Vec::new();
+        c.read_to_end(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf).to_string()
+    })
+    .await
+    .expect("the restarted listener does not answer");
+    assert!(answer.starts_with("HTTP/1.1 "), "{answer}");
+    assert!(nodes[1].stats().rejected > rejected);
+
+    // The comparison of b with a: comparisons go on after the restart.
+    nodes[1].panic_for_tests(TestPanic::Comparison("shield-0".into()));
+    eventually("the comparison restarted", || {
+        peer(&nodes[1], "shield-0").restarts == 1
+    })
+    .await;
+    let before = peer(&nodes[1], "shield-0").last_sync;
+    eventually("comparisons go on", || {
+        peer(&nodes[1], "shield-0").last_sync > before
+    })
+    .await;
+    for n in &nodes {
+        n.shutdown(BUDGET).await;
+    }
 }
