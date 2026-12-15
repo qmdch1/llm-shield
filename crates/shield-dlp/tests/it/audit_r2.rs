@@ -166,6 +166,70 @@ fn connection_url_with_empty_user_name_is_a_credential() {
     }
 }
 
+/// Before this rule, every credential of `REAL` was dropped as an example
+/// (a password containing `1234`, `abcd`, `qwerty`, `test` or `secret`, or
+/// a host under `.local` or a container service name).
+const REAL: &[&str] = &[
+    "postgres://erp_app:Qwer1234!@erp-db.corp.local:5432/erp",
+    "mysql://svc:Abcd!9xz2Q@db01.corp.local/hr",
+    "mongodb://admin:Test2024!x@mongo.prod.corp.internal/app",
+    "redis://app:Secret#77Rk@cache.corp.co.kr:6379",
+    "postgres://app:Xk9mQ2vLp7@db:5432/app",
+    "DB_PASSWORD=Qwer1234!",
+    "password: \"Asdf1234!@\"",
+    "비밀번호: Qwerty12#$",
+    "api_key = \"tk_9f8a7b6c5d4e3f2a1b0c\"",
+    "password=Zxcv1234%^",
+    "비밀번호는 Qwer1234! 입니다",
+];
+
+/// Unmistakable examples: documentation and loopback hosts, and passwords
+/// that are a placeholder as a whole.
+const EXAMPLES: &[&str] = &[
+    "postgres://app:Xk9mQ2vLp7@localhost:5432/app",
+    "postgres://app:Xk9mQ2vLp7@127.0.0.1/app",
+    "postgres://app:Xk9mQ2vLp7@[::1]:5432/app",
+    "postgres://app:Xk9mQ2vLp7@db.example.com/app",
+    "mysql://app:Xk9mQ2vLp7@mysql.test/app",
+    "mysql://app:Xk9mQ2vLp7@203.0.113.7/app",
+    "postgres://postgres:postgres@db/app",
+    "postgres://app:password@prod-db.corp.local/app",
+    "postgres://app:changeme@prod-db.corp.local/app",
+    "postgres://app:${DB_PASSWORD}@prod-db.corp.local/app",
+    "postgres://app:<password>@prod-db.corp.local/app",
+    "postgres://app:{{db_password}}@prod-db.corp.local/app",
+    "postgres://app:%s@prod-db.corp.local/app",
+    "postgres://app:********@prod-db.corp.local/app",
+    "postgres://app:xxxxxxxx@prod-db.corp.local/app",
+    "DB_PASSWORD=your_password",
+    "DB_PASSWORD=your-password-here",
+    "password: <your-password>",
+    "password = \"changeme\"",
+    "POSTGRES_PASSWORD=mysecretpassword",
+    "password: ********",
+    "password: xxxxxxxxxx",
+    "비밀번호는 Abc12345! 처럼 대소문자와 숫자를 섞어 주세요.",
+    "password: Abc12345! (e.g.)",
+];
+
+#[test]
+fn only_unmistakable_examples_are_exempt_from_credential_rules() {
+    let f = secrets();
+    let mut wrong = Vec::new();
+    for text in REAL {
+        if !redacted(&f, text) {
+            wrong.push(format!("real credential kept: {text}"));
+        }
+    }
+    for text in EXAMPLES {
+        let r = run_all(&f, text);
+        if r.text != *text || r.findings.iter().any(|x| x.category == Category::Secret) {
+            wrong.push(format!("example rewritten: {text} -> {}", r.text));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn private_key_headers_in_any_case_and_spacing_are_found() {
     let f = secrets();

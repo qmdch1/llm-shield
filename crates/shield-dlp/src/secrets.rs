@@ -915,9 +915,13 @@ fn dev_url_credential(buf: &str, whole: regex::Match<'_>, pass: regex::Match<'_>
     let user_end = pass.start().saturating_sub(whole.start() + 1);
     let user = w.get(user_start..user_end).unwrap_or("");
     let rest = &buf[whole.end()..];
-    let host_end = rest
-        .find(|c: char| c.is_whitespace() || "/:?#\"'`)>,;".contains(c))
-        .unwrap_or(rest.len());
+    // `[::1]:5432`: a bracketed IPv6 literal ends at `]`
+    let host_end = match rest.strip_prefix('[') {
+        Some(r) => r.find(']').map_or(rest.len(), |i| i + 2),
+        None => rest
+            .find(|c: char| c.is_whitespace() || "/:?#\"'`)>,;".contains(c))
+            .unwrap_or(rest.len()),
+    };
     examples::dev_url_credential(user, pass.as_str(), &rest[..host_end])
 }
 
@@ -1034,6 +1038,7 @@ impl SecretScanner {
                     return None;
                 }
                 let mut val = g.as_str();
+                let mut reach = whole.end();
                 let keyword_rule = r.id == "dlp.secret.generic_high_entropy"
                     || r.id == "dlp.secret.password_phrase";
                 if keyword_rule {
@@ -1043,6 +1048,17 @@ impl SecretScanner {
                     e -= val.len() - trimmed.len();
                     val = trimmed;
                     if examples::reference_value(val, next) || !generic_value_ok(val, kw) {
+                        return None;
+                    }
+                    // the words after the value decide whether it is shown
+                    // as an example: keep the hit open until they are in
+                    let after = &buf[g.end()..];
+                    let window = after
+                        .char_indices()
+                        .nth(examples::EXAMPLE_CUE_WINDOW)
+                        .map_or(after.len(), |(i, _)| i);
+                    reach = reach.max(g.end() + window);
+                    if examples::example_cue_after(&after[..window]) {
                         return None;
                     }
                 } else if r.id == "dlp.secret.db_password" || r.id == "dlp.secret.url_credentials" {
@@ -1061,7 +1077,7 @@ impl SecretScanner {
                 if r.id == "dlp.secret.gcp_service_account" || r.id == "dlp.secret.putty_key" {
                     val = whole.as_str();
                 }
-                let h = self.hit(r.id, r.prio, s, e, whole.end(), val);
+                let h = self.hit(r.id, r.prio, s, e, reach, val);
                 Some((whole.end().max(e), h))
             };
             match rule_cands {
