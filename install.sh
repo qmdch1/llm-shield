@@ -4,6 +4,7 @@
 #   curl --proto '=https' --tlsv1.2 -fsSL \
 #     https://raw.githubusercontent.com/qmdch1/llm-shield/vX.Y.Z/install.sh | sh -s -- --version vX.Y.Z
 #   sh install.sh [--version vX.Y.Z] [--prefix DIR] [--from-source [--rev SHA]]
+#                 [--skip-config-check]
 #
 # Installs the `shield` binary to PREFIX/bin (default: /usr/local as root,
 # ~/.local otherwise) from a GitHub release, verified against its SHA-256
@@ -11,6 +12,12 @@
 # If the download or any integrity check fails, the install FAILS: there is no
 # automatic fallback. `--from-source` builds with cargo, pinned to the release
 # tag (--version, or the latest release tag) or to an explicit --rev commit.
+#
+# Run by root on Linux where /etc/shield/shield.yaml exists, the new binary
+# first checks that configuration the way the installed service starts
+# (`shield --check --service`: as the unit's account, with the unit's
+# environment). If it would refuse it, the installed binary is NOT replaced
+# (--skip-config-check installs anyway). The check writes nothing.
 #
 # Environment (mainly for tests): SHIELD_REPO (default qmdch1/llm-shield),
 # SHIELD_DOWNLOAD_BASE (directory URL that holds the release assets; must be
@@ -22,16 +29,22 @@ VERSION=""
 PREFIX=""
 FROM_SOURCE=0
 REV=""
+SKIP_CHECK=0
+CONFIG=/etc/shield/shield.yaml
 
 usage() {
     cat <<USAGE
-Usage: install.sh [--version vX.Y.Z] [--prefix DIR] [--from-source [--rev SHA]] [--help]
+Usage: install.sh [--version vX.Y.Z] [--prefix DIR] [--from-source [--rev SHA]]
+                  [--skip-config-check] [--help]
 
   --version TAG    install a specific release tag (default: latest release)
   --prefix DIR     install to DIR/bin (default: /usr/local as root, ~/.local otherwise)
   --from-source    skip the release binary and build with cargo, pinned to the
                    release tag (never an unpinned branch)
   --rev SHA        with --from-source: build this exact commit instead of a tag
+  --skip-config-check
+                   install even if the new binary refuses the existing service
+                   configuration (correct it before the service restarts)
 USAGE
 }
 
@@ -54,6 +67,7 @@ while [ $# -gt 0 ]; do
             [ $# -ge 2 ] || die "--rev needs a value"
             REV="$2"; shift 2 ;;
         --rev=*) REV="${1#--rev=}"; shift ;;
+        --skip-config-check) SKIP_CHECK=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; die "unknown argument: $1" ;;
     esac
@@ -122,18 +136,60 @@ sha256_of() {
 }
 
 TMP="$(mktemp -d 2>/dev/null || mktemp -d -t shield)"
-trap 'rm -rf "$TMP"' EXIT INT TERM
+NEW=""
+trap 'rm -rf "$TMP"; [ -z "$NEW" ] || rm -f "$NEW"' EXIT INT TERM
+
+# check_config BIN: run by root on Linux where the service configuration
+# exists, BIN (the new binary, staged where the service account can run it)
+# checks it the way the installed service starts. Returns 1 when BIN would
+# refuse it; a check that cannot be made is reported and does not stop.
+check_config() {
+    [ "$(id -u)" = 0 ] && [ "$(uname -s)" = Linux ] && [ -f "$CONFIG" ] || return 0
+    if [ "$SKIP_CHECK" = 1 ]; then
+        log "--skip-config-check: the configuration $CONFIG was NOT checked with the new binary; before the service restarts, run: $BINDIR/shield --check --service"
+        return 0
+    fi
+    rc=0
+    if have timeout; then
+        out=$(timeout -k 10 300 "$1" --check --service </dev/null 2>&1) || rc=$?
+    else
+        out=$("$1" --check --service </dev/null 2>&1) || rc=$?
+    fi
+    case "$rc" in
+        0)
+            log "the configuration $CONFIG passes the check of the new binary (as the service starts it)"
+            return 0 ;;
+        1)
+            log "the new binary REFUSES the configuration $CONFIG: checked the way the service starts it (shield --check --service), the service would not start:"
+            printf '%s\n' "$out" | grep -e '^error:' | head -n 30 | sed 's/^/    /' >&2
+            log "nothing was changed: $BINDIR/shield is the previous binary and a running service keeps running. Either correct the configuration and run install.sh again (it checks again), or install anyway with --skip-config-check and correct the configuration before the service restarts (a restart or a reboot): until then it would not start."
+            return 1 ;;
+        *)
+            if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
+                log "WARNING: the configuration $CONFIG could not be checked with the new binary: the check did not finish within 300 s"
+            else
+                log "WARNING: the configuration $CONFIG could not be checked with the new binary:"
+                printf '%s\n' "$out" | grep -e '^service check: NOT checked' | head -n 3 | sed 's/^/    /' >&2
+            fi
+            log "check it before the service restarts: $BINDIR/shield --check --service"
+            return 0 ;;
+    esac
+}
 
 install_binary() { # install_binary SRC
     mkdir -p "$BINDIR" || die "cannot create $BINDIR (try --prefix or run as root)"
     # A new file of its own (never a name someone else may have put a link
     # at), renamed over the old binary: the old one is replaced, not written
     # through.
-    new="$(mktemp "$BINDIR/.shield.XXXXXX")" || die "cannot write to $BINDIR"
-    if ! cat "$1" >"$new" || ! chmod 755 "$new" || ! mv -f "$new" "$BINDIR/shield"; then
-        rm -f "$new"
+    NEW="$(mktemp "$BINDIR/.shield.XXXXXX")" || die "cannot write to $BINDIR"
+    if ! cat "$1" >"$NEW" || ! chmod 755 "$NEW"; then
         die "cannot write to $BINDIR"
     fi
+    # Checked where it will run (the service account cannot run a file in
+    # this script's private temporary directory), before it replaces anything.
+    check_config "$NEW" || die "the new binary refuses the configuration $CONFIG; the existing install was NOT changed"
+    mv -f "$NEW" "$BINDIR/shield" || die "cannot write to $BINDIR"
+    NEW=""
 }
 
 # Resolve the latest release tag (follows the /releases/latest redirect).
@@ -264,7 +320,14 @@ esac
 log "installed version: $("$BINDIR/shield" --version 2>&1)" || true
 "$BINDIR/shield" --version >/dev/null || die "installed binary does not run"
 
-if [ "$(id -u)" = 0 ] && [ "$(uname -s)" = Linux ] && [ -d /run/systemd/system ]; then
+if [ "$(id -u)" = 0 ] && [ "$(uname -s)" = Linux ] && [ -f "$CONFIG" ]; then
+    cat <<NEXT
+
+The configuration $CONFIG was left as it is. A running service still runs the
+previous binary. In your maintenance window, as root: check, restart and verify
+  $BINDIR/shield setup --restart
+NEXT
+elif [ "$(id -u)" = 0 ] && [ "$(uname -s)" = Linux ] && [ -d /run/systemd/system ]; then
     cat <<NEXT
 
 Next step: configure, start and verify the systemd service in one command
