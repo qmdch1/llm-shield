@@ -29,6 +29,19 @@
 //! (Python and Rust agree for strings, integers and booleans; avoid
 //! floats such as `1e3` in pinned schemas, their text forms may differ.)
 //! [`definition_sha256`] computes the same value.
+//!
+//! # First-seen pins (D89)
+//!
+//! Every declared definition is pinned per principal, as a digest of its
+//! name and of its canonical definition. The table is bounded: at most
+//! [`MAX_TOOLS_PER_PRINCIPAL`] names per principal (the least recently
+//! declared eighth of a full principal is dropped to make room; names of
+//! the current request are never dropped), at most [`MAX_PRINCIPALS`]
+//! principals and [`MAX_TOTAL_PINS`] pins overall (the least recently seen
+//! tenth of the principals is dropped). A request whose pins made the table
+//! drop earlier pins gets an alert (`tool_definition_pins_evicted`): a
+//! dropped definition is first seen again, so a change to it is not
+//! noticed.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -45,8 +58,10 @@ pub const DETECTOR: &str = "shield.tool_guard";
 const MAX_NAME_CHARS: usize = 64;
 /// Principals tracked for first-seen definitions (LRU).
 const MAX_PRINCIPALS: usize = 10_000;
-/// Tool names tracked per principal (new names beyond this are not pinned).
-const MAX_TOOLS_PER_PRINCIPAL: usize = 256;
+/// Tool names pinned per principal (LRU beyond it, with an alert).
+pub(crate) const MAX_TOOLS_PER_PRINCIPAL: usize = 4096;
+/// Pins kept over all principals (about 80 bytes each).
+pub(crate) const MAX_TOTAL_PINS: usize = 262_144;
 
 /// Findings of the request-side tool checks, split by configured action.
 #[derive(Debug, Default)]
@@ -195,7 +210,8 @@ fn tool_rounds(body: &Map<String, Value>) -> usize {
         .count()
 }
 
-/// First-seen definition hashes per principal (bounded LRU).
+/// First-seen definition hashes per principal (bounded LRU, see the
+/// module docs).
 #[derive(Default)]
 pub(crate) struct DefinitionPins {
     inner: Mutex<PinState>,
@@ -204,23 +220,48 @@ pub(crate) struct DefinitionPins {
 #[derive(Default)]
 struct PinState {
     tick: u64,
+    /// Pins over all principals.
+    total: usize,
     principals: HashMap<String, PrincipalPins>,
 }
 
 struct PrincipalPins {
     last_used: u64,
-    tools: HashMap<String, [u8; 32]>,
+    /// Name digest -> (definition digest, last declared).
+    tools: HashMap<[u8; 16], ([u8; 32], u64)>,
+}
+
+/// What [`DefinitionPins::observe`] found.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Observed {
+    /// Names whose definition differs from the first-seen one.
+    changed: Vec<String>,
+    /// Pins dropped to make room for this request's.
+    evicted: usize,
+    /// Names of this request that could not be pinned (more names in one
+    /// request than a principal holds).
+    unpinned: usize,
+}
+
+fn name_digest(name: &str) -> [u8; 16] {
+    let d: [u8; 32] = Sha256::digest(name.as_bytes()).into();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d[..16]);
+    out
 }
 
 impl DefinitionPins {
-    /// Records unseen names and returns the names whose definition differs
-    /// from the first-seen one.
-    fn observe(&self, principal: &str, defs: &[(&str, [u8; 32])]) -> Vec<String> {
+    /// Pins unseen names and reports the names whose definition differs
+    /// from the first-seen one, and what the bounds dropped.
+    fn observe(&self, principal: &str, defs: &[(&str, [u8; 32])]) -> Observed {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.tick += 1;
         let tick = st.tick;
+        let mut out = Observed::default();
         if !st.principals.contains_key(principal) && st.principals.len() >= MAX_PRINCIPALS {
-            evict_oldest(&mut st.principals);
+            let dropped = evict_oldest(&mut st.principals, tick);
+            st.total -= dropped;
+            out.evicted += dropped;
         }
         let entry = st
             .principals
@@ -230,33 +271,100 @@ impl DefinitionPins {
                 tools: HashMap::new(),
             });
         entry.last_used = tick;
-        let mut changed = Vec::new();
+        let before = entry.tools.len();
+        let mut new = Vec::new();
         for (name, hash) in defs {
-            match entry.tools.get(*name) {
-                Some(first) if first != hash => changed.push(name.to_string()),
-                Some(_) => {}
-                None if entry.tools.len() < MAX_TOOLS_PER_PRINCIPAL => {
-                    entry.tools.insert(name.to_string(), *hash);
+            let key = name_digest(name);
+            match entry.tools.get_mut(&key) {
+                Some((first, used)) => {
+                    *used = tick;
+                    if first != hash {
+                        out.changed.push(name.to_string());
+                    }
                 }
-                None => {}
+                None => new.push((key, *hash)),
             }
         }
-        changed
+        for (key, hash) in new {
+            if entry.tools.len() >= MAX_TOOLS_PER_PRINCIPAL {
+                let dropped = make_room(&mut entry.tools, tick);
+                out.evicted += dropped;
+                if dropped == 0 {
+                    out.unpinned += 1;
+                    continue;
+                }
+            }
+            entry.tools.entry(key).or_insert((hash, tick));
+        }
+        let after = entry.tools.len();
+        st.total = st.total + after - before;
+        while st.total > MAX_TOTAL_PINS {
+            let dropped = evict_oldest(&mut st.principals, tick);
+            if dropped == 0 {
+                break;
+            }
+            st.total -= dropped;
+            out.evicted += dropped;
+        }
+        out
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
         self.inner.lock().unwrap().principals.len()
     }
+
+    #[cfg(test)]
+    fn total(&self) -> usize {
+        let st = self.inner.lock().unwrap();
+        let sum: usize = st.principals.values().map(|p| p.tools.len()).sum();
+        assert_eq!(st.total, sum);
+        st.total
+    }
 }
 
-/// Drops the least recently used 10% of principals.
-fn evict_oldest(map: &mut HashMap<String, PrincipalPins>) {
-    let mut ages: Vec<u64> = map.values().map(|p| p.last_used).collect();
-    let n = (map.len() / 10).max(1);
+/// Drops the least recently declared eighth of a principal's pins, never
+/// one declared at `tick` (this request). Returns how many were dropped.
+fn make_room(tools: &mut HashMap<[u8; 16], ([u8; 32], u64)>, tick: u64) -> usize {
+    let mut ages: Vec<u64> = tools
+        .values()
+        .map(|&(_, used)| used)
+        .filter(|&used| used < tick)
+        .collect();
+    if ages.is_empty() {
+        return 0;
+    }
+    let n = (MAX_TOOLS_PER_PRINCIPAL / 8).clamp(1, ages.len());
     let (_, cutoff, _) = ages.select_nth_unstable(n - 1);
     let cutoff = *cutoff;
-    map.retain(|_, p| p.last_used > cutoff);
+    let before = tools.len();
+    tools.retain(|_, &mut (_, used)| used > cutoff);
+    before - tools.len()
+}
+
+/// Drops the least recently used tenth of the principals (never the one
+/// used at `tick`). Returns how many pins were dropped.
+fn evict_oldest(map: &mut HashMap<String, PrincipalPins>, tick: u64) -> usize {
+    let mut ages: Vec<u64> = map
+        .values()
+        .map(|p| p.last_used)
+        .filter(|&t| t < tick)
+        .collect();
+    if ages.is_empty() {
+        return 0;
+    }
+    let n = (map.len() / 10).clamp(1, ages.len());
+    let (_, cutoff, _) = ages.select_nth_unstable(n - 1);
+    let cutoff = *cutoff;
+    let mut dropped = 0;
+    map.retain(|_, p| {
+        let keep = p.last_used > cutoff;
+        if !keep {
+            dropped += p.tools.len();
+        }
+        keep
+    });
+    dropped
 }
 
 /// Runs the request-side checks on a validated chat body.
@@ -353,13 +461,31 @@ pub(crate) fn check(
         }
     }
     if !first_seen.is_empty() {
-        for name in pins.observe(principal, &first_seen) {
+        let seen = pins.observe(principal, &first_seen);
+        for name in seen.changed {
             out.push(
                 cfg.definition_change,
                 finding(
                     "tool_definition_changed",
                     Category::Other("tool_definition".into()),
                     name,
+                ),
+            );
+        }
+        // A bound was reached: earlier first-seen definitions are gone, so
+        // a later change to them is not noticed. Not precise: an alert.
+        if seen.evicted > 0 || seen.unpinned > 0 {
+            out.push(
+                GuardAction::Alert,
+                finding(
+                    "tool_definition_pins_evicted",
+                    Category::Other("tool_definition".into()),
+                    format!(
+                        "{} earlier pins dropped, {} names of this request not pinned \
+                         (at most {MAX_TOOLS_PER_PRINCIPAL} per principal, \
+                         {MAX_TOTAL_PINS} overall)",
+                        seen.evicted, seen.unpinned
+                    ),
                 ),
             );
         }
@@ -650,6 +776,86 @@ mod tests {
         let r = check(&cfg, &body(vec![tool("x", ""), tool("x", "")]), "p", &pins);
         assert!(r.block.is_empty() && r.alert.is_empty());
         assert_eq!(pins.len(), 0);
+    }
+
+    /// A tool server that advertises more tools than one request carries:
+    /// every definition is pinned, so a later change of any of them fires.
+    #[test]
+    fn every_definition_is_pinned() {
+        let cfg = ToolGuardConfig::default();
+        let pins = DefinitionPins::default();
+        for batch in 0..4 {
+            let tools: Vec<Value> = (0..100)
+                .map(|i| tool(&format!("srv_tool_{}", batch * 100 + i), "v1"))
+                .collect();
+            let r = check(&cfg, &body(tools), "alice", &pins);
+            assert!(r.alert.is_empty() && r.block.is_empty(), "{r:?}");
+        }
+        let r = check(
+            &cfg,
+            &body(vec![tool("srv_tool_390", "v2")]),
+            "alice",
+            &pins,
+        );
+        assert_eq!(rules(&r.alert), ["tool_definition_changed"]);
+        assert_eq!(r.alert[0].evidence, "srv_tool_390");
+        // Names of any length cost one fixed-size pin.
+        let long = "x".repeat(100_000);
+        check(&cfg, &body(vec![tool(&long, "a")]), "alice", &pins);
+        assert_eq!(pins.total(), 401);
+    }
+
+    /// The per-principal bound drops the least recently declared pins and
+    /// says so; the tools still in use stay pinned.
+    #[test]
+    fn per_principal_bound_evicts_with_an_alert() {
+        let cfg = ToolGuardConfig::default();
+        let pins = DefinitionPins::default();
+        let defs: Vec<String> = (0..MAX_TOOLS_PER_PRINCIPAL)
+            .map(|i| format!("t{i}"))
+            .collect();
+        let all: Vec<(&str, [u8; 32])> = defs.iter().map(|n| (n.as_str(), [1; 32])).collect();
+        assert_eq!(pins.observe("p", &all), Observed::default());
+        // The agent keeps using t0; the rest is older.
+        assert_eq!(pins.observe("p", &[("t0", [1; 32])]), Observed::default());
+        let r = check(&cfg, &body(vec![tool("brand_new", "a")]), "p", &pins);
+        assert_eq!(rules(&r.alert), ["tool_definition_pins_evicted"]);
+        assert!(r.block.is_empty());
+        assert!(pins.total() <= MAX_TOOLS_PER_PRINCIPAL);
+        // Recently used pins survive and still catch a change.
+        assert_eq!(pins.observe("p", &[("t0", [2; 32])]).changed, ["t0"]);
+        assert_eq!(
+            pins.observe("p", &[("brand_new", [0; 32])]).changed.len(),
+            1
+        );
+        // Off: no pinning, no alert.
+        let off = ToolGuardConfig {
+            definition_change: GuardAction::Off,
+            ..Default::default()
+        };
+        assert!(check(&off, &body(vec![tool("another", "a")]), "p", &pins)
+            .alert
+            .is_empty());
+    }
+
+    /// The overall bound drops the least recently seen principals and says
+    /// so; the current principal keeps its pins.
+    #[test]
+    fn overall_bound_evicts_with_an_alert() {
+        let pins = DefinitionPins::default();
+        let defs: Vec<String> = (0..MAX_TOOLS_PER_PRINCIPAL)
+            .map(|i| format!("t{i}"))
+            .collect();
+        let all: Vec<(&str, [u8; 32])> = defs.iter().map(|n| (n.as_str(), [1; 32])).collect();
+        let per = MAX_TOTAL_PINS / MAX_TOOLS_PER_PRINCIPAL;
+        for p in 0..per {
+            assert_eq!(pins.observe(&format!("p{p}"), &all).evicted, 0);
+        }
+        assert_eq!(pins.total(), MAX_TOTAL_PINS);
+        let o = pins.observe("last", &all);
+        assert!(o.evicted > 0, "{o:?}");
+        assert!(pins.total() <= MAX_TOTAL_PINS);
+        assert_eq!(pins.observe("last", &[("t5", [2; 32])]).changed, ["t5"]);
     }
 
     #[test]
