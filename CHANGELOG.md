@@ -60,6 +60,7 @@ Every crate was reviewed for ways past Shield, for input that crashes, hangs or 
 - **Media**: audio is forwarded only where it was transcribed; one PDF can no longer take hundreds of megabytes or minutes through object streams, repeated page content, predictor rows or operands without a deadline check; a mutation harness (1.6 million cases over 30 formats) is part of the tests.
 - **Administration**: wrong one-time codes are limited per token across addresses (429 `otp_locked`); commands run by root do not follow links planted in the service account's directories; `shield init` writes all files or none; admin commands refuse an answer that is not JSON.
 - **Audit trail**: rows inserted outside the chained writer and a re-sealed legacy head are reported; raw evidence decrypts only under its own event.
+- **Background tasks**: the SIEM senders, the kernel-drop worker and the cluster's tasks are restarted after a panic and counted in the status; audit verification raises no false alarm while retention runs; a history database of a newer release is refused instead of written.
 - **Cluster, egress, notifications, kernel drop**: versions stamped far ahead of the clock are not adopted; forwarded bodies carry the proxy's own length and nothing is sent after a request ended; `SHIELD_NOTIFY_ALLOWED_NETS` follows the `allowed_nets` rules; `nft` is never taken from a relative `PATH` entry.
 
 ### Upgrade notes

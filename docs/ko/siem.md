@@ -312,7 +312,7 @@ curl -sS -H @<(AUTH_AUDITOR) http://127.0.0.1:9000/admin/status
 | `connected` | 연결 상태(UDP 는 소켓 생성 여부) | `false` 가 지속되면 수집기와 방화벽 확인 |
 | `queued` | 전송 대기 중인 메시지 수 | 계속 늘면 수집기 처리량 확인 |
 | `sent` | 전송한 메시지 수 | - |
-| `dropped` | 대기열 초과로 버린 수 | 0 이 아니면 유실. `queue_size` 와 수집기 확인 |
+| `dropped` | 보내지 못하고 버린 수: 대기열 초과, 또는 UDP 전송 오류가 5회 이어져 포기한 메시지 | 0 이 아니면 유실. `queue_size` 와 수집기 확인 |
 | `failed` | 접속·전송 오류 횟수 | 늘면 `last_error` 확인 |
 | `last_error` | 최근 오류 | - |
 
