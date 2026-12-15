@@ -3,7 +3,14 @@
 # (docs/ko/install.md chapter 5, docs/INSTALL.md section 8) and checks every
 # step. Started by run.sh; see README.md next to it.
 #
-#   sh in-container.sh rpm|deb|offline
+#   sh in-container.sh rpm|deb|offline|binary [steps|setup]
+#
+# steps (default): the guide step by step (init, models, chown, check,
+# enable --now). setup: the one command the packages and installers point
+# to, `shield setup`, then what an operator meets afterwards (a rerun,
+# --restart, --no-start, a port taken, an unreadable key, a refused
+# configuration, a failed start, a deleted account). binary: the binary
+# only, as install.sh installs it (no account, no unit; setup path only).
 #
 # Mounted by run.sh:
 #   /t        this directory
@@ -11,6 +18,9 @@
 #             packages are signed, RPM-GPG-KEY-llm-shield)
 #   /bundle   offline mode: the output of scripts/make-offline-bundle.sh
 #   /models   optional: a models directory (shield models fetch --dir)
+#   /rel      binary mode: release assets for install.sh (a glibc archive
+#             whose binary does not run here, the static one)
+#   /install.sh  binary mode: the repository's install.sh
 #
 # The container runs systemd as PID 1 where the engine can boot it. Where it
 # cannot (RHEL 8's systemd 239 on some engines), the package, the account,
@@ -22,14 +32,17 @@
 set -eu
 
 MODE=${1:-}
-case "$MODE" in
-rpm | deb | offline) ;;
+FLOW=${2:-steps}
+case "$MODE:$FLOW" in
+rpm:steps | deb:steps | offline:steps | rpm:setup | deb:setup | offline:setup | binary:setup) ;;
 *)
-    echo "usage: in-container.sh rpm|deb|offline" >&2
+    echo "usage: in-container.sh rpm|deb|offline|binary [steps|setup] (binary: setup only)" >&2
     exit 2
     ;;
 esac
 T=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck source=deploy/packaging/install-test/setup-flow.sh
+. "$T/setup-flow.sh"
 PKG=/pkg
 BUNDLE=/bundle
 MODELS=/models
@@ -132,7 +145,8 @@ self_test() {
 step "OS"
 # shellcheck disable=SC1091
 . /etc/os-release
-echo "$PRETTY_NAME, $(uname -m), $(systemctl --version 2>/dev/null | head -1)"
+echo "$PRETTY_NAME, $(uname -m), $(systemctl --version 2>/dev/null | head -1); path: $FLOW"
+[ "$FLOW" = steps ] || [ "$SYSTEMD" = 1 ] || fail "the shield setup path needs systemd as PID 1"
 if [ "$SYSTEMD" = 1 ]; then
     echo "systemd is PID 1"
 else
@@ -241,14 +255,48 @@ offline)
     sh install-offline.sh --dry-run | tail -4
     [ ! -e /usr/local/bin/shield ] || fail "the dry run installed something"
     step "5.3 install-offline.sh"
+    # The setup path also covers a models directory of its own, which the
+    # unit then names (Environment=SHIELD_MODELS_DIR=).
+    mdir=""
+    [ "$FLOW" = steps ] || mdir="--models-dir /srv/shield/models"
     # shellcheck disable=SC2086
-    sh install-offline.sh $require | grep -v 'installed model'
+    sh install-offline.sh $require $mdir >"$WORK/install-offline.txt" 2>&1 || {
+        cat "$WORK/install-offline.txt"
+        fail "install-offline.sh"
+    }
+    grep -v 'installed model' "$WORK/install-offline.txt"
+    grep -q 'shield setup --upstream' "$WORK/install-offline.txt" || fail "install-offline.sh does not point to shield setup"
+    [ ! -e /etc/shield/shield.yaml ] || fail "install-offline.sh wrote a configuration"
+    if systemctl is-active --quiet shield 2>/dev/null; then fail "install-offline.sh started the service"; fi
+    export PATH="$PATH:/usr/local/bin"
+    BIN=/usr/local/bin/shield
+    UNIT=/etc/systemd/system/shield.service
+    ;;
+binary)
+    step "install.sh: the binary only (a glibc binary that does not run here, then the static one)"
+    SHIELD_DOWNLOAD_BASE=file:///rel SHIELD_ALLOW_INSECURE_BASE=1 sh /install.sh --version v0.0.0 \
+        >"$WORK/install-sh.txt" 2>&1 || {
+        cat "$WORK/install-sh.txt"
+        fail "install.sh"
+    }
+    cat "$WORK/install-sh.txt"
+    grep -q 'trying the static build' "$WORK/install-sh.txt" || fail "install.sh did not fall back to the static build"
+    grep -q '/usr/local/bin/shield setup --upstream' "$WORK/install-sh.txt" || fail "install.sh does not point to shield setup"
+    if [ -e /etc/systemd/system/shield.service ] || getent passwd shield >/dev/null; then
+        fail "install.sh created a unit or an account"
+    fi
     export PATH="$PATH:/usr/local/bin"
     BIN=/usr/local/bin/shield
     UNIT=/etc/systemd/system/shield.service
     ;;
 esac
+if [ "$MODE" != binary ]; then
+    # The package and the installer write no configuration and start nothing.
+    [ ! -e /etc/shield/shield.yaml ] || fail "the installation wrote a configuration"
+    if systemctl is-active --quiet shield 2>/dev/null; then fail "the installation started the service"; fi
+fi
 
+installed_checks() {
 step "installed files, account, permissions"
 [ -x "$BIN" ] || fail "$BIN is not installed"
 [ -f "$UNIT" ] || fail "$UNIT is not installed"
@@ -264,21 +312,32 @@ shield init --help | grep -q -- --profile || fail "this build has no --profile"
 if [ "$SYSTEMD" = 1 ]; then
     systemd-analyze verify "$UNIT" 2>&1 | head -20 || true
 fi
+}
+[ "$MODE" = binary ] || installed_checks
 
-if [ "$COPY_MODELS" = 1 ] && [ "$MODE" != offline ]; then
+if [ "$FLOW" = steps ] && [ "$COPY_MODELS" = 1 ] && [ "$MODE" != offline ]; then
     step "5.4 models (copied from a directory, no network)"
     shield models fetch --from "$MODELS" --dir /var/lib/shield/models | tail -1
 fi
-if [ -d /var/lib/shield/models ]; then
+MDIR=/var/lib/shield/models
+[ "$MODE:$FLOW" != offline:setup ] || MDIR=/srv/shield/models
+if [ -d "$MDIR" ]; then
     step "5.5 shield models verify"
-    shield models verify --dir /var/lib/shield/models | tail -1
+    shield models verify --dir "$MDIR" | tail -1
     WITH_MODELS=1
 elif [ "$MODE" = offline ]; then
     fail "the offline installer did not install the models"
 fi
+# The setup path installs them itself (--models).
+[ "$FLOW" = steps ] || [ "$COPY_MODELS" = 0 ] || WITH_MODELS=1
 
 step "5.6 TLS certificate (a test CA stands in for the organisation's)"
-install -d -m 0700 -o shield -g shield /etc/shield/tls
+# The setup path gives them to the service account itself.
+if [ "$FLOW" = steps ]; then
+    install -d -m 0700 -o shield -g shield /etc/shield/tls
+else
+    install -d -m 0700 /etc/shield/tls
+fi
 cd /etc/shield/tls
 (
     umask 077
@@ -289,12 +348,16 @@ cd /etc/shield/tls
 printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\n' >san.ext
 openssl x509 -req -in shield.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out cert.pem -days 2 \
     -extfile san.ext >/dev/null 2>&1
-chown shield:shield cert.pem key.pem ca.pem
+[ "$FLOW" = setup ] || chown shield:shield cert.pem key.pem ca.pem
 chmod 0644 cert.pem ca.pem
 chmod 0600 key.pem
 openssl x509 -in cert.pem -noout -subject -enddate
 cd /
 
+if [ "$FLOW" = setup ]; then
+    setup_first
+    installed_checks
+else
 step "5.7 shield init --profile enterprise"
 shield init --profile enterprise --upstream http://127.0.0.1:11434 \
     --tls-cert /etc/shield/tls/cert.pem --tls-key /etc/shield/tls/key.pem >"$WORK/init.txt" 2>&1 ||
@@ -349,6 +412,7 @@ else
     chmod 755 "$WORK"
     svc_start
     echo "running (started by hand as the account shield)"
+fi
 fi
 [ "$(ps -o user= -C shield | head -1 | tr -d ' ')" = shield ] || fail "the service does not run as shield"
 if svc_logs | grep '"level":"ERROR"' | grep -v 'missing OCR models' | grep -q .; then
@@ -424,6 +488,11 @@ svc_running || fail "the service is not running after the restart"
 [ "$(curl -sS --cacert "$CA" "$API/healthz")" = ok ] || fail "/healthz after the restart"
 echo "running after reload and restart"
 
+if [ "$SYSTEMD" = 1 ]; then
+    [ "$FLOW" = steps ] || setup_scenarios
+    supervision_checks
+fi
+
 step "9.1 installing again over the installation keeps configuration and history"
 before=$(sha256sum </etc/shield/shield.yaml)
 svc_stop
@@ -432,8 +501,12 @@ rpm) rpm -Uvh --replacepkgs "$rpm_file" >/dev/null 2>&1 || fail "rpm -Uvh --repl
 deb) dpkg -i "$deb_file" >/dev/null 2>&1 || fail "dpkg -i (again)" ;;
 offline)
     # shellcheck disable=SC2086
-    (cd /root/shield-install/shield-offline-* && sh install-offline.sh $require >/dev/null 2>&1) ||
+    (cd /root/shield-install/shield-offline-* && sh install-offline.sh $require $mdir >/dev/null 2>&1) ||
         fail "install-offline.sh (again)"
+    ;;
+binary)
+    SHIELD_DOWNLOAD_BASE=file:///rel SHIELD_ALLOW_INSECURE_BASE=1 sh /install.sh --version v0.0.0 \
+        >/dev/null 2>&1 || fail "install.sh (again)"
     ;;
 esac
 [ "$before" = "$(sha256sum </etc/shield/shield.yaml)" ] || fail "the installation changed the configuration"
@@ -453,7 +526,7 @@ deb)
     [ "$SYSTEMD" = 1 ] || svc_stop
     apt-get remove -y -qq llm-shield >/dev/null 2>&1 || fail "apt-get remove"
     ;;
-offline)
+offline | binary)
     if [ "$SYSTEMD" = 1 ]; then systemctl disable --now shield >/dev/null 2>&1; else svc_stop; fi
     rm -f /etc/systemd/system/shield.service /etc/systemd/system/shield.service.bak /usr/local/bin/shield
     [ "$SYSTEMD" = 0 ] || systemctl daemon-reload
@@ -467,4 +540,4 @@ if svc_running; then fail "the service still runs after the removal"; fi
 getent passwd shield >/dev/null || fail "the account was removed"
 echo "binary and unit removed; configuration, history and account kept"
 
-printf '\n### PASSED %s\n' "$MODE"
+printf '\n### PASSED %s (%s)\n' "$MODE" "$FLOW"

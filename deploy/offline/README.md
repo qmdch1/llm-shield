@@ -121,15 +121,17 @@ may log that it ignores some hardening settings of the unit (for example
 Unpack the new bundle, verify it as above, then:
 
 ```sh
+systemctl stop shield                             # in your maintenance window: a consistent backup
 tar -czf /root/shield-backup-$(date +%F).tar.gz -C / etc/shield var/lib/shield   # contains secrets
 sh install-offline.sh                             # or: rpm -Uvh / dpkg -i the new package
-shield setup --restart                            # in your maintenance window
+shield setup --restart
 ```
 
-The running service keeps running the previous binary until then. `shield
-setup --restart` checks the configuration with the new binary as the service
-account and restarts the service only when that passes, then runs the
-self-test. With a package, add `--models models` to install changed model
+Installing does not touch a running service: it keeps running the previous
+binary. `shield setup --restart` checks the configuration with the new binary
+as the service account and (re)starts the service only when that passes, then
+runs the self-test; if a check fails, nothing is started: fix it and run it
+again, or restore the backup and the previous version. With a package, add `--models models` to install changed model
 files.
 
 Unpack the bundle as root (into a directory only root can write):

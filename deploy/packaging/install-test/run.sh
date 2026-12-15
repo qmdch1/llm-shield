@@ -12,6 +12,8 @@
 #                     offline installer test (in a container without a network)
 #   --bundle-key FILE public key the bundle is signed with (default: the
 #                     packages' RPM-GPG-KEY-llm-shield)
+#   --binary FILE     the static Linux binary of this machine's architecture:
+#                     adds the binary-only target (install.sh, then shield setup)
 #   --models DIR      a models directory: the first rpm and the first deb
 #                     target install the media inspection models from it
 #   --out DIR         where the logs go (default: ./install-test-logs)
@@ -21,9 +23,13 @@
 #                     (default: "1.1.1.1 8.8.8.8"; "" to never touch it)
 #   --keep            leave the containers for inspection
 #
-# TARGET: rocky8 rocky9 rocky10 ubuntu2204 ubuntu2404 debian12 (install
-# tests), upgrade-rocky9 upgrade-ubuntu2404 (need --previous),
-# offline-rocky9 (needs --bundle). Default: every target the options allow.
+# TARGET: rocky8 rocky9 rocky10 ubuntu2204 ubuntu2404 debian12 (the guide
+# step by step), setup-<distribution> (the same with `shield setup`; not
+# rocky8, which needs systemd), upgrade-rocky9 upgrade-ubuntu2404 and
+# upgrade-setup-rocky9 upgrade-setup-ubuntu2404 (need --previous),
+# offline-rocky9 and setup-offline-rocky9 (need --bundle),
+# setup-binary-ubuntu2404 setup-binary-rocky9 (need --binary). Default:
+# every target the options allow.
 #
 # Needs a container engine that runs privileged containers with systemd as
 # PID 1. Containers run the machine's own architecture: the packages must
@@ -31,7 +37,7 @@
 set -eu
 
 usage() {
-    sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,/^set -eu$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
 }
 log() { printf '%s\n' "install-test: $*" >&2; }
 die() {
@@ -44,6 +50,7 @@ PACKAGES=""
 PREVIOUS=""
 BUNDLE=""
 BUNDLE_KEY=""
+BINARY=""
 MODELS=""
 OUT=./install-test-logs
 DOCKER=docker
@@ -53,13 +60,14 @@ TARGETS=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
-    --packages | --previous | --bundle | --bundle-key | --models | --out | --docker | --dns)
+    --packages | --previous | --bundle | --bundle-key | --binary | --models | --out | --docker | --dns)
         [ $# -ge 2 ] || die "$1 needs a value"
         case "$1" in
         --packages) PACKAGES=$2 ;;
         --previous) PREVIOUS=$2 ;;
         --bundle) BUNDLE=$2 ;;
         --bundle-key) BUNDLE_KEY=$2 ;;
+        --binary) BINARY=$2 ;;
         --models) MODELS=$2 ;;
         --out) OUT=$2 ;;
         --docker) DOCKER=$2 ;;
@@ -103,6 +111,29 @@ fi
 "$DOCKER" version >/dev/null 2>&1 || die "'$DOCKER version' failed: is the container engine running?"
 mkdir -p "$OUT"
 OUT=$(abs "$OUT")
+SRC=$(abs "$HERE/../../..")
+if [ -n "$BINARY" ]; then
+    [ -f "$BINARY" ] || die "no such file: $BINARY"
+    # Release assets as install.sh downloads them: a glibc archive whose
+    # binary does not run here (an old glibc) and the static build.
+    case "$(od -An -tx1 -j18 -N2 "$BINARY" | tr -d ' \n')" in
+    3e00) arch=x86_64 ;;
+    b700) arch=aarch64 ;;
+    *) die "$BINARY is not an x86_64 or aarch64 Linux binary" ;;
+    esac
+    REL="$OUT/rel"
+    rm -rf "$REL"
+    mkdir -p "$REL/gnu" "$REL/musl"
+    printf '#!/bin/sh\necho "shield: version GLIBC_2.35 not found" >&2\nexit 1\n' >"$REL/gnu/shield"
+    cp "$BINARY" "$REL/musl/shield"
+    chmod 755 "$REL/gnu/shield" "$REL/musl/shield"
+    for libc in gnu musl; do
+        a="shield-$arch-unknown-linux-$libc.tar.gz"
+        tar -czf "$REL/$a" -C "$REL/$libc" .
+        (cd "$REL" && { sha256sum "$a" 2>/dev/null || shasum -a 256 "$a"; } >"$a.sha256")
+    done
+    rm -rf "$REL/gnu" "$REL/musl"
+fi
 
 has() { # has DIR GLOB
     # shellcheck disable=SC2086
@@ -110,13 +141,20 @@ has() { # has DIR GLOB
     [ -e "$1" ]
 }
 if [ -z "$TARGETS" ]; then
-    if has "$PACKAGES" 'llm-shield-*.rpm'; then TARGETS="$TARGETS rocky9 rocky10 rocky8"; fi
-    if has "$PACKAGES" 'llm-shield_*.deb'; then TARGETS="$TARGETS ubuntu2404 ubuntu2204 debian12"; fi
-    if [ -n "$PREVIOUS" ]; then
-        if has "$PREVIOUS" 'llm-shield-*.rpm'; then TARGETS="$TARGETS upgrade-rocky9"; fi
-        if has "$PREVIOUS" 'llm-shield_*.deb'; then TARGETS="$TARGETS upgrade-ubuntu2404"; fi
+    if has "$PACKAGES" 'llm-shield-*.rpm'; then
+        TARGETS="$TARGETS rocky9 setup-rocky9 rocky10 setup-rocky10 rocky8"
     fi
-    [ -z "$BUNDLE" ] || TARGETS="$TARGETS offline-rocky9"
+    if has "$PACKAGES" 'llm-shield_*.deb'; then
+        TARGETS="$TARGETS ubuntu2404 setup-ubuntu2404 ubuntu2204 setup-ubuntu2204 debian12 setup-debian12"
+    fi
+    if [ -n "$PREVIOUS" ]; then
+        if has "$PREVIOUS" 'llm-shield-*.rpm'; then TARGETS="$TARGETS upgrade-rocky9 upgrade-setup-rocky9"; fi
+        if has "$PREVIOUS" 'llm-shield_*.deb'; then
+            TARGETS="$TARGETS upgrade-ubuntu2404 upgrade-setup-ubuntu2404"
+        fi
+    fi
+    [ -z "$BUNDLE" ] || TARGETS="$TARGETS offline-rocky9 setup-offline-rocky9"
+    [ -z "$BINARY" ] || TARGETS="$TARGETS setup-binary-ubuntu2404"
 fi
 [ -n "$TARGETS" ] || die "nothing to test: no rpm or deb in $PACKAGES"
 
@@ -149,37 +187,58 @@ kind() { # rpm or deb, by distribution
 
 passed=""
 failed=""
-models_rpm=$MODELS
-models_deb=$MODELS
+models_used=""
 for target in $TARGETS; do
     name="llm-shield-install-test-$target-$$"
     logfile="$OUT/$target.log"
+    # The path: the guide step by step, or `shield setup`.
+    flow=steps
     case "$target" in
+    setup-* | upgrade-setup-*) flow=setup ;;
+    esac
+    t=${target#setup-}
+    case "$t" in
     upgrade-*)
         [ -n "$PREVIOUS" ] || die "$target needs --previous"
-        dist=${target#upgrade-}
+        dist=${t#upgrade-}
+        dist=${dist#setup-}
         set -- -v "$PREVIOUS:/old:ro" -v "$PACKAGES:/new:ro"
-        script="/t/upgrade.sh $(kind "$dist")"
+        script="/t/upgrade.sh $(kind "$dist") $flow"
         ;;
     offline-*)
         [ -n "$BUNDLE" ] || die "$target needs --bundle"
-        dist=${target#offline-}
+        dist=${t#offline-}
         set -- --network none -v "$PACKAGES:/pkg:ro" -v "$BUNDLE:/bundle:ro"
         [ -z "$BUNDLE_KEY" ] || set -- "$@" -v "$BUNDLE_KEY:/bundle-key:ro" -e BUNDLE_KEY=/bundle-key
-        script="/t/in-container.sh offline"
+        script="/t/in-container.sh offline $flow"
+        ;;
+    binary-*)
+        [ -n "$BINARY" ] || die "$target needs --binary"
+        dist=${t#binary-}
+        set -- -v "$OUT/rel:/rel:ro" -v "$SRC/install.sh:/install.sh:ro"
+        script="/t/in-container.sh binary setup"
         ;;
     *)
-        dist=$target
+        dist=$t
         set -- -v "$PACKAGES:/pkg:ro"
-        # The models are about 1.4 GB: installed once per package format.
-        if [ "$(kind "$dist")" = rpm ] && [ -n "$models_rpm" ]; then
-            set -- "$@" -v "$models_rpm:/models:ro"
-            models_rpm=""
-        elif [ "$(kind "$dist")" = deb ] && [ -n "$models_deb" ]; then
-            set -- "$@" -v "$models_deb:/models:ro"
-            models_deb=""
-        fi
-        script="/t/in-container.sh $(kind "$dist")"
+        script="/t/in-container.sh $(kind "$dist") $flow"
+        ;;
+    esac
+    # The models are about 1.4 GB: installed once per package format and
+    # path (the offline bundle brings its own).
+    case "$t" in
+    upgrade-* | offline-*) ;;
+    *)
+        key="$(kind "$dist"):$flow"
+        case " $models_used " in
+        *" $key "*) ;;
+        *)
+            if [ -n "$MODELS" ] && [ "${t#binary-}" = "$t" ]; then
+                set -- "$@" -v "$MODELS:/models:ro"
+                models_used="$models_used $key"
+            fi
+            ;;
+        esac
         ;;
     esac
     img=$(image "$dist")
