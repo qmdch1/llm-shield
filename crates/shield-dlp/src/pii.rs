@@ -542,6 +542,186 @@ fn card_layout_ok(lens: &[usize], whole_run: bool) -> bool {
     )
 }
 
+/// Chars scanned on either side of a line break when deciding whether two
+/// digit runs are the two halves of one number (spaces and a hyphen only).
+const MAX_BREAK_PAD: usize = 8;
+
+fn is_break_hyphen(c: char) -> bool {
+    matches!(c, '-' | '\u{2010}'..='\u{2015}' | '\u{2212}' | '\u{FF0D}')
+}
+
+fn is_break_pad(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\u{00A0}' | '\u{3000}') || is_skip(c)
+}
+
+/// The text between two digit runs of one number written over two lines:
+/// exactly one line break (`\n`, `\r\n` or `\r`) and otherwise only spaces
+/// and at most one hyphen.
+fn single_line_break(gap: &str) -> bool {
+    if gap.chars().count() > 2 * MAX_BREAK_PAD + 2 {
+        return false;
+    }
+    let (mut breaks, mut hyphens) = (0, 0);
+    let mut chars = gap.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\n' | '\r' => breaks += 1,
+            c if is_break_hyphen(c) => hyphens += 1,
+            c if is_break_pad(c) => {}
+            _ => return false,
+        }
+    }
+    breaks == 1 && hyphens <= 1
+}
+
+/// True when another digit run sits on the line directly before `pos`
+/// (`pos` starts a line, the line above ends with a digit), so the run at
+/// `pos` is a row of a table or column of numbers.
+fn digit_line_before(buf: &str, pos: usize) -> bool {
+    let mut it = buf[..pos].chars().rev().peekable();
+    let mut n = 0;
+    while let Some(&c) = it.peek() {
+        if !(is_break_pad(c) || is_break_hyphen(c)) || n > MAX_BREAK_PAD {
+            break;
+        }
+        it.next();
+        n += 1;
+    }
+    match it.next() {
+        Some('\n') => {
+            if it.peek() == Some(&'\r') {
+                it.next();
+            }
+        }
+        Some('\r') => {}
+        _ => return false,
+    }
+    for (n, c) in it.enumerate() {
+        if digit_val(c).is_some() {
+            return true;
+        }
+        if !(is_break_pad(c) || is_break_hyphen(c) || c == '|') || n > MAX_BREAK_PAD {
+            return false;
+        }
+    }
+    false
+}
+
+/// Like [`digit_line_before`] for the line after `pos` (`pos` ends a line).
+/// Also returns the end of the text the answer depended on, so a stream
+/// keeps the number open until the next line has started.
+fn digit_line_after(buf: &str, pos: usize) -> (bool, usize) {
+    let mut seen_break = false;
+    let mut n = 0;
+    for (i, c) in buf[pos..].char_indices() {
+        let i = pos + i;
+        if digit_val(c).is_some() {
+            return (seen_break, i + c.len_utf8());
+        }
+        match c {
+            '\r' | '\n' if !seen_break => {
+                seen_break = true;
+                n = 0;
+            }
+            '\n' if buf[..i].ends_with('\r') && n == 0 => {}
+            c if (is_break_pad(c) || is_break_hyphen(c) || c == '|') && n <= MAX_BREAK_PAD => {
+                n += 1
+            }
+            _ => return (false, i + c.len_utf8()),
+        }
+    }
+    (false, buf.len())
+}
+
+/// Registration and card numbers written over two lines (`900101-` /
+/// `1234568`): two whole digit runs separated by exactly one line break
+/// (spaces and one hyphen allowed there), joined only when the joined
+/// number passes its full check (birth date and check digit; length,
+/// issuer range and Luhn) as a whole. A card number is not joined from rows
+/// of a table or column of numbers (a number line directly above or
+/// below), where pairs of rows pass Luhn by chance.
+fn find_line_broken(
+    want_rrn: bool,
+    want_card: bool,
+    buf: &str,
+    from: usize,
+    runs: &[Run],
+) -> Vec<Cand> {
+    let mut out = Vec::new();
+    for pair in runs.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        let (Some(a0), Some(a_last), Some(b0), Some(b_last)) = (
+            a.groups.first(),
+            a.groups.last(),
+            b.groups.first(),
+            b.groups.last(),
+        ) else {
+            continue;
+        };
+        if a0.s < from || !single_line_break(&buf[a_last.e..b0.s]) {
+            continue;
+        }
+        let digits: Vec<u8> = a
+            .groups
+            .iter()
+            .chain(&b.groups)
+            .flat_map(|g| g.digits.iter().copied())
+            .collect();
+        let n = digits.len();
+        if !(13..=19).contains(&n) {
+            continue;
+        }
+        let (s, e) = (a0.s, b_last.e);
+        let text = &buf[s..e];
+        let mk = |kind, rule, masked, reach: usize| Cand {
+            kind,
+            rule,
+            start: s,
+            end: e,
+            reach: reach.max(b.reach).max(e),
+            score: 1.0,
+            method: Method::Deterministic,
+            canon: ascii_digits(&digits),
+            masked,
+            prio: if kind == Kind::Rrn { 90 } else { 70 },
+            low: false,
+        };
+        if want_rrn
+            && n == 13
+            && a.groups.len() == 1
+            && b.groups.len() == 1
+            && a0.digits.len() == 6
+            && (1..=8).contains(&digits[6])
+        {
+            let (yy, mm, dd) = (
+                u32::from(digits[0]) * 10 + u32::from(digits[1]),
+                u32::from(digits[2]) * 10 + u32::from(digits[3]),
+                u32::from(digits[4]) * 10 + u32::from(digits[5]),
+            );
+            let foreign = digits[6] >= 5;
+            let ok = v::valid_birth_date(digits[6], yy, mm, dd)
+                && if foreign {
+                    v::frn_checksum(&digits)
+                } else {
+                    v::rrn_checksum(&digits)
+                };
+            if ok {
+                let rule = if foreign { RULE_FRN } else { RULE_RRN };
+                out.push(mk(Kind::Rrn, rule, mask_any(text, 7, 0), e));
+            }
+        }
+        if want_card && v::luhn(&digits) && v::card_iin_ok(&digits) && !digit_line_before(buf, a0.s)
+        {
+            let (below, reach) = digit_line_after(buf, b_last.e);
+            if !below {
+                out.push(mk(Kind::Card, RULE_CARD, mask_any(text, 0, 4), reach));
+            }
+        }
+    }
+    out
+}
+
 /// Candidates found through the tolerant digit view.
 fn find_tolerant(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Vec<Cand> {
     let want_rrn = kinds.contains(&Kind::Rrn);
@@ -553,7 +733,11 @@ fn find_tolerant(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Vec<Cand> {
     }
     let mut out = Vec::new();
     let begin = run_back_start(buf, from).min(from);
-    for run in digit_runs(buf, begin) {
+    let runs = digit_runs(buf, begin);
+    if want_rrn || want_card {
+        out.extend(find_line_broken(want_rrn, want_card, buf, from, &runs));
+    }
+    for run in runs {
         let g = &run.groups;
         if g.last().is_none_or(|l| l.e <= from) {
             continue;
