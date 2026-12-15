@@ -1167,6 +1167,9 @@ impl Back {
                 {
                     return;
                 }
+                if self.blocks_call_count() {
+                    return;
+                }
                 // A new call: the earlier ones are complete.
                 let open: Vec<usize> = self.calls.values().copied().collect();
                 for p in open {
@@ -1488,6 +1491,35 @@ impl Back {
         let mut v = Vec::new();
         policy.check_builtin(&name, &args, &mut v);
         self.builtin_private |= policy.check_flow(&name, Some(&args), private, &mut v);
+        let mut tracker = ResponseTracker::default();
+        let blocked = toolguard::apply(v, self.ctx.shadow, &mut tracker).is_err();
+        if let Some(ev) = tracker.take_event(&self.ctx, false) {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let state = self.state.clone();
+                handle.spawn(async move { state.registry().publish(&ev).await });
+            }
+        }
+        if blocked {
+            self.filter = true;
+            self.finalize();
+            self.eof = true;
+        }
+        blocked
+    }
+
+    /// One more function call of the response: function calls and built-in
+    /// calls count together toward `max_tool_calls_per_response`
+    /// ([`ToolPolicy::count_function_call`]). A block ends the response
+    /// like a blocked built-in call.
+    fn blocks_call_count(&mut self) -> bool {
+        let Some(policy) = self.policy.clone() else {
+            return false;
+        };
+        let mut v = Vec::new();
+        policy.count_function_call(&mut v);
+        if v.is_empty() {
+            return false;
+        }
         let mut tracker = ResponseTracker::default();
         let blocked = toolguard::apply(v, self.ctx.shadow, &mut tracker).is_err();
         if let Some(ev) = tracker.take_event(&self.ctx, false) {

@@ -569,6 +569,9 @@ impl View {
                     .collect()
             })
             .unwrap_or_default();
+        // Function calls and built-in calls count together toward
+        // `max_tool_calls_per_response`.
+        policy.count_function_calls(names.len());
         let mut tracker = ResponseTracker::default();
         let mut private = false;
         let mut blocked = false;

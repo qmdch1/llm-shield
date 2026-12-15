@@ -516,7 +516,8 @@ pub(crate) struct ToolPolicy {
     config_write: Option<Arc<config_write::ConfigWritePolicy>>,
     /// D55 for built-in tool calls of the Responses API: the calls of this
     /// response counted so far ([`ToolPolicy::check_builtin`],
-    /// [`ToolPolicy::count_function_calls`]), shared by the clones of the
+    /// [`ToolPolicy::count_function_calls`],
+    /// [`ToolPolicy::count_function_call`]), shared by the clones of the
     /// policy, which is built per response.
     calls: Arc<CallCount>,
 }
@@ -525,7 +526,10 @@ pub(crate) struct ToolPolicy {
 /// and what those calls may still have scanned of the scripts they run.
 #[derive(Debug, Default)]
 struct CallCount {
-    seen: AtomicUsize,
+    /// Built-in calls judged so far.
+    builtin: AtomicUsize,
+    /// Function calls of the response a caller reported.
+    functions: AtomicUsize,
     /// `too_many_tool_calls` fired (reported once per response).
     fired: AtomicBool,
     /// D91 two-stage writes: script bytes left for the calls of this
@@ -795,30 +799,43 @@ impl ToolPolicy {
     ///
     /// Each built-in call counts toward `max_tool_calls_per_response` like a
     /// function call (D55): the policy counts the built-in calls it judged,
-    /// on top of the function calls a caller reported through
-    /// [`ToolPolicy::count_function_calls`], and the call that goes past the
+    /// on top of the function calls a caller reported
+    /// ([`ToolPolicy::count_function_calls`],
+    /// [`ToolPolicy::count_function_call`]), and the call that goes past the
     /// limit fires `too_many_tool_calls` (once per response).
     pub fn check_builtin(&self, name: &str, args: &str, out: &mut Vec<Violation>) {
-        let seen = self.calls.seen.fetch_add(1, Ordering::Relaxed) + 1;
-        self.check_count_once(seen, out);
+        self.calls.builtin.fetch_add(1, Ordering::Relaxed);
+        self.check_total(out);
         self.check_call_with(name, args, true, false, out);
     }
 
     /// Adds `n` function calls of this response to the count that built-in
     /// calls are judged against ([`ToolPolicy::check_builtin`]): a caller
-    /// that judges built-in items next to function calls reports the
-    /// function calls of the response, so that both kinds count together.
-    /// Not called yet by `responses_out.rs` / `responses_sse.rs`: until they
-    /// do, built-in calls are counted among themselves.
-    #[allow(dead_code)]
+    /// that judges the built-in items of a complete response reports its
+    /// function calls first, so that both kinds count together.
     pub fn count_function_calls(&self, n: usize) {
-        self.calls.seen.fetch_add(n, Ordering::Relaxed);
+        self.calls.functions.fetch_add(n, Ordering::Relaxed);
     }
 
-    /// [`ToolPolicy::check_count`], reported once per response.
-    fn check_count_once(&self, count: usize, out: &mut Vec<Violation>) {
+    /// One more function call of a response whose built-in calls this
+    /// policy judges as they arrive (a stream): counted with them. It
+    /// fires `too_many_tool_calls` only when a built-in call was judged
+    /// before it; function calls alone are counted where they are judged
+    /// ([`ToolPolicy::check_count`]).
+    pub fn count_function_call(&self, out: &mut Vec<Violation>) {
+        self.calls.functions.fetch_add(1, Ordering::Relaxed);
+        if self.calls.builtin.load(Ordering::Relaxed) > 0 {
+            self.check_total(out);
+        }
+    }
+
+    /// [`ToolPolicy::check_count`] of the built-in and reported function
+    /// calls together, reported once per response.
+    fn check_total(&self, out: &mut Vec<Violation>) {
+        let total = self.calls.builtin.load(Ordering::Relaxed)
+            + self.calls.functions.load(Ordering::Relaxed);
         let before = out.len();
-        self.check_count(count, out);
+        self.check_count(total, out);
         if out.len() > before && self.calls.fired.swap(true, Ordering::Relaxed) {
             out.truncate(before);
         }

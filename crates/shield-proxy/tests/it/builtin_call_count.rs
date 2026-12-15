@@ -73,3 +73,84 @@ async fn builtin_tool_calls_count_toward_the_call_limit() {
         .await;
     assert!(fired.len() >= 2, "{fired:?}");
 }
+
+fn function_call(i: usize) -> Value {
+    json!({"type":"function_call","id":format!("fc_{i}"),"call_id":format!("call_f{i}"),
+           "name":"lookup","arguments":"{\"q\":\"docs\"}","status":"completed"})
+}
+
+/// Function calls and built-in calls of one response count together, in
+/// either order, streamed and not.
+#[tokio::test]
+async fn function_and_builtin_calls_count_together() {
+    let h = start(
+        CODEX_TOOLS,
+        |y| y + "tool_guard:\n  max_tool_calls_per_response: 3\n",
+        |r| r,
+    )
+    .await;
+    let mut request = codex_request();
+    request["tools"].as_array_mut().unwrap().push(json!({
+        "type":"function","name":"lookup",
+        "parameters":{"type":"object","properties":{"q":{"type":"string"}}}}));
+
+    // Three calls of both kinds are within the limit.
+    for within in [
+        vec![
+            function_call(0),
+            shell_call(1, "cargo build"),
+            function_call(2),
+        ],
+        vec![
+            shell_call(0, "cargo build"),
+            function_call(1),
+            patch_call(2),
+        ],
+    ] {
+        h.up.set_output(json!(within));
+        let (status, v) = h.create(request.clone()).await;
+        assert_eq!(
+            (status, v["status"].as_str()),
+            (200, Some("completed")),
+            "{v}"
+        );
+        let (_, ev, raw) = h.stream(CLIENT_KEY, request.clone()).await;
+        assert_eq!(last(&ev)["type"], "response.completed", "{raw}");
+    }
+
+    // Four are not, whichever kind comes last.
+    for (n, over) in [
+        vec![
+            function_call(0),
+            function_call(1),
+            shell_call(2, "cargo build"),
+            shell_call(3, "cargo test --release"),
+        ],
+        vec![
+            shell_call(0, "cargo build"),
+            shell_call(1, "cargo test"),
+            function_call(2),
+            function_call(3),
+        ],
+        vec![
+            shell_call(0, "cargo build"),
+            function_call(1),
+            patch_call(2),
+            function_call(3),
+        ],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        h.up.set_output(json!(over));
+        let (status, v) = h.create(request.clone()).await;
+        assert_eq!(status, 200, "{n}: {v}");
+        assert_eq!(v["status"], "incomplete", "{n}: {v}");
+        assert_eq!(
+            v["incomplete_details"]["reason"], "content_filter",
+            "{n}: {v}"
+        );
+        let (_, ev, raw) = h.stream(CLIENT_KEY, request.clone()).await;
+        assert_eq!(last(&ev)["type"], "response.incomplete", "{n}: {raw}");
+    }
+}
