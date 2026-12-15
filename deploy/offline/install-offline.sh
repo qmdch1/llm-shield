@@ -2,26 +2,34 @@
 # LLM Shield offline installer. Run as root from the unpacked bundle:
 #
 #   sh install-offline.sh [--prefix DIR] [--models-dir DIR] [--enable]
-#                         [--require-signature] [--dry-run] [--root DIR]
+#                         [--require-signature] [--skip-config-check]
+#                         [--dry-run] [--root DIR]
 #
 #   --prefix DIR         install the binary to DIR/bin (default /usr/local)
 #   --models-dir DIR     media inspection models (default /var/lib/shield/models)
 #   --enable             enable and start the service, only if a configuration exists
 #   --require-signature  stop unless SHA256SUMS.asc has a good GPG signature
+#   --skip-config-check  install even if the bundled binary refuses the existing
+#                        configuration (correct it before the service restarts)
 #   --dry-run            print what would be done, change nothing
 #   --root DIR           testing: apply the file changes below DIR; no users,
 #                        ownership, SELinux or systemd changes, no root needed
 #
 # Without --prefix / --models-dir an upgrade keeps the paths of the installed
-# unit. No network access. It never writes a configuration, a secret or a
-# history database, and never restarts a running service. Safe to run again.
+# unit. When a configuration exists and the bundled binary differs from the
+# installed one, the bundled binary first checks the configuration the way
+# the service will start (`shield --check --service`, as the unit's account
+# with the unit's environment); if it would refuse, the installer stops
+# before changing anything. No network access. It never writes a
+# configuration, a secret or a history database, and never restarts a
+# running service. Safe to run again.
 set -eu
 umask 022
 
 usage() {
     cat <<USAGE
 Usage: install-offline.sh [--prefix DIR] [--models-dir DIR] [--enable] [--require-signature]
-                          [--dry-run] [--root DIR]
+                          [--skip-config-check] [--dry-run] [--root DIR]
 USAGE
 }
 
@@ -34,6 +42,7 @@ PREFIX=""
 MODELS_DIR=""
 ENABLE=0
 REQUIRE_SIG=0
+SKIP_CHECK=0
 DRY=0
 ROOT=""
 
@@ -49,6 +58,7 @@ while [ $# -gt 0 ]; do
             shift 2 ;;
         --enable) ENABLE=1; shift ;;
         --require-signature) REQUIRE_SIG=1; shift ;;
+        --skip-config-check) SKIP_CHECK=1; shift ;;
         --dry-run) DRY=1; shift ;;
         -h | --help) usage; exit 0 ;;
         *) usage >&2; die "unknown argument: $1" ;;
@@ -253,6 +263,66 @@ elif [ "$DRY" = 0 ]; then
     fi
 fi
 
+# ---- 3b. the unit to install, and the existing configuration checked with the
+# staged binary the way the service will start, before anything is changed
+
+staged systemd/shield.service "$TMP/unit.src"
+sed "s|^ExecStart=/usr/local/bin/shield |ExecStart=$PREFIX/bin/shield |" "$TMP/unit.src" >"$TMP/unit.0"
+grep -q "^ExecStart=$PREFIX/bin/shield " "$TMP/unit.0" || die "the bundled unit has no 'ExecStart=/usr/local/bin/shield' line"
+if [ "$MODELS_DIR" = /var/lib/shield/models ]; then
+    cp "$TMP/unit.0" "$TMP/unit"
+else
+    awk -v dir="$MODELS_DIR" '{ print } $0 == "[Service]" { print "Environment=SHIELD_MODELS_DIR=" dir }' \
+        "$TMP/unit.0" >"$TMP/unit"
+fi
+
+CONFIG=$(sed -n 's/^ExecStart=.* --config \([^ ]*\).*/\1/p' "$TMP/unit" | tail -n 1)
+CONFIG=${CONFIG:-/etc/shield/shield.yaml}
+
+# The check reads the unit (the one above, with the installed drop-ins), the
+# environment files it names, the configuration and the files it names, as
+# the unit's account with the unit's environment; it writes nothing.
+if [ "$bin_changed" = 1 ] && [ -z "$ROOT" ] && [ -f "$CONFIG" ]; then
+    if [ "$SKIP_CHECK" = 1 ]; then
+        warn "--skip-config-check: the configuration $CONFIG was NOT checked with the bundled binary; before the service restarts, run: $PREFIX/bin/shield --check --service"
+    elif [ "$DRY" = 1 ]; then
+        say "would check the configuration $CONFIG with the bundled binary the way the service starts it (shield --check --service), and stop if it refuses it"
+    else
+        rc=0
+        if have timeout; then
+            timeout -k 10 300 "$NEWBIN" --check --service --unit "$TMP/unit" </dev/null >"$TMP/check.out" 2>&1 || rc=$?
+        else
+            "$NEWBIN" --check --service --unit "$TMP/unit" </dev/null >"$TMP/check.out" 2>&1 || rc=$?
+        fi
+        case "$rc" in
+            0) say "the configuration $CONFIG passes the check of the bundled binary (as the service starts it)" ;;
+            1)
+                {
+                    printf '%s\n' "install-offline: the bundled binary REFUSES the configuration $CONFIG: checked the way the service starts it (shield --check --service), the service would not start:"
+                    grep -e '^error:' "$TMP/check.out" | head -n 30 | sed 's/^/    /'
+                    cat <<STOP
+install-offline: Nothing was changed: the installed binary, the unit and the models are as
+they were, and a running service keeps running. Either
+  - correct the configuration, then run this installer again (it checks again), or
+  - install anyway with --skip-config-check, and correct the configuration before the
+    service restarts (a restart or a reboot): until then it would not start.
+STOP
+                } >&2
+                die "the configuration $CONFIG is refused by the bundled binary; nothing was changed"
+                ;;
+            *)
+                if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
+                    warn "the configuration $CONFIG could not be checked with the bundled binary: the check did not finish within 300 s"
+                else
+                    warn "the configuration $CONFIG could not be checked with the bundled binary:"
+                    grep -e '^service check: NOT checked' "$TMP/check.out" | head -n 3 | sed 's/^/    /' >&2
+                fi
+                warn "check it before the service restarts: $PREFIX/bin/shield --check --service"
+                ;;
+        esac
+    fi
+fi
+
 # ---- 4. user and directories
 
 if ! id -u shield >/dev/null 2>&1 || [ -n "$ROOT" ]; then
@@ -369,16 +439,6 @@ else
     say "installed $BIN"
 fi
 
-staged systemd/shield.service "$TMP/unit.src"
-sed "s|^ExecStart=/usr/local/bin/shield |ExecStart=$PREFIX/bin/shield |" "$TMP/unit.src" >"$TMP/unit.0"
-grep -q "^ExecStart=$PREFIX/bin/shield " "$TMP/unit.0" || die "the bundled unit has no 'ExecStart=/usr/local/bin/shield' line"
-if [ "$MODELS_DIR" = /var/lib/shield/models ]; then
-    cp "$TMP/unit.0" "$TMP/unit"
-else
-    awk -v dir="$MODELS_DIR" '{ print } $0 == "[Service]" { print "Environment=SHIELD_MODELS_DIR=" dir }' \
-        "$TMP/unit.0" >"$TMP/unit"
-fi
-
 unit_changed=0
 if [ -L "$UNIT" ]; then
     warn "$UNIT is a symbolic link (masked or linked unit); left as it is"
@@ -412,9 +472,6 @@ else
     install -m 0644 "$TMP/unit" "$UNIT"
     say "installed $UNIT (not enabled by this step)"
 fi
-
-CONFIG=$(sed -n 's/^ExecStart=.* --config \([^ ]*\).*/\1/p' "$TMP/unit" | tail -n 1)
-CONFIG=${CONFIG:-/etc/shield/shield.yaml}
 
 # ---- 7. SELinux labels, systemd
 

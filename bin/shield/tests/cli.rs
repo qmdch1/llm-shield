@@ -784,3 +784,26 @@ fn startup_warns_on_loose_config_and_canary_modes_but_fails_on_world_writable() 
     assert!(failed, "{log}");
     assert!(log.contains("world-writable"), "{log}");
 }
+
+/// `shield --check --service` needs `--check`; where it cannot check the
+/// way the service starts (here: not root, or not Linux) it says so in
+/// one line, with what to do, and exits with status 2, changing nothing.
+#[test]
+fn check_service_says_when_it_cannot_check() {
+    let o = shield(&["--service"]);
+    assert_eq!(o.status.code(), Some(2), "{o:?}");
+    let o = shield(&["--check", "--unit", "/x.service"]);
+    assert_eq!(o.status.code(), Some(2), "{o:?}");
+    let t = Tmp::new();
+    let o = shield(&["--check", "--service", "--config", &t.s("shield.yaml")]);
+    assert_eq!(o.status.code(), Some(2), "{o:?}");
+    let err = String::from_utf8_lossy(&o.stderr);
+    let lines: Vec<&str> = err.lines().collect();
+    assert_eq!(lines.len(), 1, "{err}");
+    assert!(
+        lines[0].starts_with("service check: NOT checked: "),
+        "{err}"
+    );
+    assert!(o.stdout.is_empty());
+    assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 0);
+}

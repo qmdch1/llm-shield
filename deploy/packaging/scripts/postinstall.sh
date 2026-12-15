@@ -1,6 +1,11 @@
 #!/bin/sh
 # llm-shield post-install (rpm %post, deb postinst). It does not create a
 # configuration or secrets, and does not enable, start or restart the service.
+# When a configuration exists (an upgrade, or a package installed over an
+# earlier manual install), the new binary checks it the way the service will
+# start (`shield --check --service`: as the unit's account, with the unit's
+# environment) and the verdict is shown. The check reads and writes nothing,
+# is stopped after 300 s, and never makes the installation fail.
 #
 # Arguments: rpm passes the number of installed instances (1 = install,
 # 2 or more = upgrade); deb passes "configure" and, on an upgrade or a
@@ -29,7 +34,65 @@ if [ -d /run/systemd/system ]; then
     systemctl daemon-reload || true
 fi
 
-if [ ! -e /etc/shield/shield.yaml ]; then
+# check_config: sets CHECK (ok, refused or unchecked) and CHECK_OUT (what the
+# check printed: no secret value, only names, paths and reasons).
+CHECK=none
+CHECK_OUT=""
+check_config() {
+    if command -v timeout >/dev/null 2>&1; then
+        CHECK_OUT=$(timeout -k 10 300 /usr/bin/shield --check --service 2>&1 </dev/null) && rc=0 || rc=$?
+    else
+        CHECK_OUT=$(/usr/bin/shield --check --service 2>&1 </dev/null) && rc=0 || rc=$?
+    fi
+    case "$rc" in
+        0) CHECK=ok ;;
+        1) CHECK=refused ;;
+        124 | 137) CHECK=unchecked
+            CHECK_OUT="service check: NOT checked: it did not finish within 300 s" ;;
+        *) CHECK=unchecked ;;
+    esac
+}
+# shown LINES...: the lines of the check's output that start with one of
+# the prefixes, indented (at most 30).
+shown() {
+    printf '%s\n' "$CHECK_OUT" | while IFS= read -r line; do
+        for p in "$@"; do
+            case "$line" in "$p"*) printf '    %s\n' "$line"; break ;; esac
+        done
+    done | head -n 30
+}
+[ ! -e /etc/shield/shield.yaml ] || check_config
+
+if [ "$CHECK" = refused ]; then
+    cat <<'MSG'
+llm-shield: ======================================================================
+llm-shield: WARNING: this version REFUSES the existing configuration.
+llm-shield: The new binary checked /etc/shield/shield.yaml the way the service
+llm-shield: starts it (shield --check --service) and would not start:
+MSG
+    shown 'error:'
+    cat <<'MSG'
+llm-shield: The package is installed and nothing was changed or restarted: a
+llm-shield: running service keeps running the previous binary, but it will NOT
+llm-shield: start again after a restart or a reboot until the configuration is
+llm-shield: corrected. Correct it now (what changed: /usr/share/doc/llm-shield/
+llm-shield: docs/INSTALL.md, section 6), then, as root:
+    shield --check --service     # until it ends with "configuration OK" (exit status 0)
+    shield setup --restart       # in your maintenance window: checks again, then restarts
+llm-shield: ======================================================================
+MSG
+elif [ "$CHECK" = unchecked ]; then
+    echo "llm-shield: NOTE: the existing configuration could not be checked with the new binary:"
+    shown 'service check: NOT checked' 'error:'
+    cat <<'MSG'
+llm-shield: Check it before the service restarts (a restart or a reboot), as root:
+    shield --check --service
+MSG
+fi
+
+if [ "$CHECK" = refused ]; then
+    :
+elif [ ! -e /etc/shield/shield.yaml ]; then
     [ "$upgrade" = 0 ] || echo "llm-shield: upgraded (no configuration yet)."
     cat <<'MSG'
 llm-shield: installed. Nothing is configured, enabled or started yet. To

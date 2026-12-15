@@ -307,8 +307,11 @@ pub struct Layout {
     pub data_dir: PathBuf,
     /// Where an installed unit is looked for, in systemd's order.
     pub units: Vec<PathBuf>,
-    /// Drop-in directory of the unit.
+    /// Drop-in directory of the unit (where an operator's own go).
     pub drop_ins: PathBuf,
+    /// Every drop-in directory systemd reads for the unit, highest
+    /// priority first (`drop_ins` among them).
+    pub drop_in_dirs: Vec<PathBuf>,
     /// Where a missing unit is installed.
     pub unit_install: PathBuf,
     /// Directories the unit hides from the service (ProtectHome,
@@ -332,6 +335,21 @@ impl Layout {
             .map(PathBuf::from)
             .collect(),
             drop_ins: PathBuf::from("/etc/systemd/system/shield.service.d"),
+            drop_in_dirs: [
+                "/etc/systemd/system/shield.service.d",
+                "/etc/systemd/system/service.d",
+                "/run/systemd/system/shield.service.d",
+                "/run/systemd/system/service.d",
+                "/usr/local/lib/systemd/system/shield.service.d",
+                "/usr/local/lib/systemd/system/service.d",
+                "/usr/lib/systemd/system/shield.service.d",
+                "/usr/lib/systemd/system/service.d",
+                "/lib/systemd/system/shield.service.d",
+                "/lib/systemd/system/service.d",
+            ]
+            .iter()
+            .map(PathBuf::from)
+            .collect(),
             unit_install: PathBuf::from(crate::init::SYSTEMD_PATH),
             hidden: crate::init::UNIT_HIDDEN_DIRS
                 .iter()
@@ -401,6 +419,16 @@ pub trait Host {
     /// Runs a program (working directory `/`, no stdin); `Err` when it
     /// cannot be started (`NotFound`: not installed).
     fn run(&mut self, program: &str, args: &[&str]) -> std::io::Result<Output>;
+    /// Runs a program like [`Host::run`] with exactly `env` as its
+    /// environment (nothing of this process's own), stopped after `limit`
+    /// (SIGTERM, then SIGKILL): `Err(TimedOut)`.
+    fn run_env(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        env: &[(String, String)],
+        limit: Duration,
+    ) -> std::io::Result<Output>;
     /// `getent passwd NAME`.
     fn account(&mut self, name: &str) -> Option<Account>;
     /// `getent group NAME` succeeds.
@@ -474,6 +502,16 @@ impl Host for SystemHost {
         })
     }
 
+    fn run_env(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        env: &[(String, String)],
+        limit: Duration,
+    ) -> std::io::Result<Output> {
+        run_env_limited(program, args, env, limit)
+    }
+
     fn account(&mut self, name: &str) -> Option<Account> {
         let out = self.run("getent", &["passwd", name]).ok()?;
         if !out.success() {
@@ -538,6 +576,90 @@ impl Host for SystemHost {
     }
 }
 
+/// Largest output kept of a program run with [`Host::run_env`].
+#[cfg(unix)]
+const MAX_RUN_OUTPUT: u64 = 1 << 20;
+
+/// [`Host::run_env`] on the real system. The output is read by two
+/// threads; after a timeout they are left behind (a process the stopped
+/// one started may keep the pipes open) instead of waited for.
+#[cfg(unix)]
+fn run_env_limited(
+    program: &str,
+    args: &[&str],
+    env: &[(String, String)],
+    limit: Duration,
+) -> std::io::Result<Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::Instant;
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .env_clear()
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let reader = |pipe: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = (&mut p).take(MAX_RUN_OUTPUT).read_to_end(&mut buf);
+                let _ = std::io::copy(&mut p, &mut std::io::sink());
+            }
+            let _ = tx.send(buf);
+        });
+        rx
+    };
+    let out = reader(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let err = reader(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let deadline = Instant::now() + limit;
+    let wait_until = |child: &mut std::process::Child, until: Instant| loop {
+        match child.try_wait() {
+            Ok(Some(s)) => return Some(s),
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
+            _ => return None,
+        }
+    };
+    let Some(status) = wait_until(&mut child, deadline) else {
+        // runuser passes SIGTERM on to the program it runs.
+        let _ = rustix::process::kill_process(
+            rustix::process::Pid::from_child(&child),
+            rustix::process::Signal::TERM,
+        );
+        if wait_until(&mut child, Instant::now() + Duration::from_secs(5)).is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("stopped after {} s", limit.as_secs()),
+        ));
+    };
+    let collect = |rx: std::sync::mpsc::Receiver<Vec<u8>>| {
+        String::from_utf8_lossy(&rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default())
+            .into_owned()
+    };
+    Ok(Output {
+        code: status.code(),
+        stdout: collect(out),
+        stderr: collect(err),
+    })
+}
+
 /// uid and gid of `name` in `getent passwd` output.
 fn parse_passwd(text: &str, name: &str) -> Option<Account> {
     text.lines().find_map(|l| {
@@ -578,62 +700,52 @@ impl UnitInfo {
             user: crate::doctor::service_user(texts.clone()),
             ..Self::default()
         };
-        for text in texts {
-            let mut in_service = false;
-            for line in text.lines().map(str::trim) {
-                if line.starts_with('[') {
-                    in_service = line == "[Service]";
-                    continue;
+        for (key, value) in crate::svccheck::service_settings(texts) {
+            let value = value.as_str();
+            match key.as_str() {
+                "ExecStart" if value.is_empty() => {
+                    u.exec = None;
+                    u.config = None;
                 }
-                let Some((key, value)) = line.split_once('=').filter(|_| in_service) else {
-                    continue;
-                };
-                let value = value.trim();
-                match key.trim_end() {
-                    "ExecStart" if value.is_empty() => {
-                        u.exec = None;
-                        u.config = None;
-                    }
-                    "ExecStart" => {
-                        let mut words = value
-                            .trim_start_matches(['-', '@', '+', '!', ':'])
-                            .split_whitespace();
-                        u.exec = words.next().map(PathBuf::from);
-                        u.config = None;
-                        while let Some(w) = words.next() {
-                            if w == "--config" || w == "-c" {
-                                u.config = words.next().map(PathBuf::from);
-                            } else if let Some(p) = w.strip_prefix("--config=") {
-                                u.config = Some(PathBuf::from(p));
-                            }
+                "ExecStart" => {
+                    let mut words = value
+                        .trim_start_matches(['-', '@', '+', '!', ':'])
+                        .split_whitespace();
+                    u.exec = words.next().map(PathBuf::from);
+                    u.config = None;
+                    while let Some(w) = words.next() {
+                        if w == "--config" || w == "-c" {
+                            u.config = words.next().map(PathBuf::from);
+                        } else if let Some(p) = w.strip_prefix("--config=") {
+                            u.config = Some(PathBuf::from(p));
                         }
                     }
-                    "Environment" if value.is_empty() => u.models_dir = None,
-                    "Environment" => {
-                        for w in value.split_whitespace() {
-                            let w = w.trim_matches('"');
-                            if let Some(d) =
-                                w.strip_prefix(&format!("{}=", shield_config::MODELS_DIR_ENV))
-                            {
-                                u.models_dir =
-                                    Some(PathBuf::from(d)).filter(|d| !d.as_os_str().is_empty());
-                            }
-                        }
-                    }
-                    "TimeoutStopSec" | "TimeoutSec" if value.is_empty() => u.timeout_stop = None,
-                    "TimeoutStopSec" | "TimeoutSec" => {
-                        if let Some(t) = parse_timespan(value) {
-                            u.timeout_stop = Some(t);
-                        }
-                    }
-                    "ReadWritePaths" if value.is_empty() => u.rw_paths.clear(),
-                    "ReadWritePaths" => u.rw_paths.extend(
-                        value
-                            .split_whitespace()
-                            .map(|p| PathBuf::from(p.trim_start_matches(['-', '+']))),
-                    ),
-                    _ => {}
                 }
+                "Environment" if value.is_empty() => u.models_dir = None,
+                "Environment" => {
+                    let (words, _) = crate::svccheck::unquote_words(value);
+                    for w in words {
+                        if let Some(d) =
+                            w.strip_prefix(&format!("{}=", shield_config::MODELS_DIR_ENV))
+                        {
+                            u.models_dir =
+                                Some(PathBuf::from(d)).filter(|d| !d.as_os_str().is_empty());
+                        }
+                    }
+                }
+                "TimeoutStopSec" | "TimeoutSec" if value.is_empty() => u.timeout_stop = None,
+                "TimeoutStopSec" | "TimeoutSec" => {
+                    if let Some(t) = parse_timespan(value) {
+                        u.timeout_stop = Some(t);
+                    }
+                }
+                "ReadWritePaths" if value.is_empty() => u.rw_paths.clear(),
+                "ReadWritePaths" => u.rw_paths.extend(
+                    value
+                        .split_whitespace()
+                        .map(|p| PathBuf::from(p.trim_start_matches(['-', '+']))),
+                ),
+                _ => {}
             }
         }
         u
@@ -692,27 +804,9 @@ const STOP_MARGIN: Duration = Duration::from_secs(5);
 #[cfg(unix)]
 pub fn installed_unit(layout: &Layout) -> Option<(PathBuf, UnitInfo)> {
     let path = layout.units.iter().find(|p| p.is_file())?.clone();
-    let texts = unit_texts(&path, &layout.drop_ins).ok()?;
+    let texts = crate::svccheck::unit_texts(&path, &layout.drop_in_dirs).ok()?;
     let info = UnitInfo::parse(texts.iter().map(String::as_str));
     Some((path, info))
-}
-
-/// The unit's text and its drop-ins' (sorted by name).
-#[cfg(unix)]
-fn unit_texts(unit: &Path, drop_ins: &Path) -> std::io::Result<Vec<String>> {
-    let mut texts = vec![crate::fsafe::read_to_string_limited(unit, 1 << 20)?];
-    if let Ok(rd) = std::fs::read_dir(drop_ins) {
-        let mut files: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "conf"))
-            .collect();
-        files.sort();
-        for f in files {
-            texts.push(crate::fsafe::read_to_string_limited(&f, 1 << 20)?);
-        }
-    }
-    Ok(texts)
 }
 
 /// Why systemd would kill Shield in the middle of its shutdown: the unit
@@ -790,6 +884,10 @@ struct Ctx {
     user: String,
     /// `--config` was not given and the configuration existed.
     config_existed: bool,
+    /// The environment the unit gives the service (`Environment=`,
+    /// `EnvironmentFile=`): `${VAR}` of the configuration is taken from
+    /// it, and the check runs with it.
+    env: crate::svccheck::ServiceEnv,
 }
 
 /// Runs `shield setup` against `host` and `layout`, writing the step
@@ -1048,6 +1146,46 @@ impl<H: Host> Run<'_, H> {
                 Vec::new(),
             );
         }
+        // The unit's environment (as systemd assembles it for the service).
+        let env = match &unit_path {
+            None => crate::svccheck::ServiceEnv::default(),
+            Some(path) => {
+                let texts = match self.unit_texts(path) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        return self.fail(
+                            STEP,
+                            format!("cannot read the unit {}: {e}", path.display()),
+                            Vec::new(),
+                        )
+                    }
+                };
+                let settings = crate::svccheck::service_settings(texts.iter().map(String::as_str));
+                let user = unit.user.clone().unwrap_or_else(|| SERVICE_ACCOUNT.into());
+                let uid = self.host.account(&user).map(|a| a.uid);
+                match crate::svccheck::UnitEnv::parse(&settings, &user, uid).resolve() {
+                    Ok(env) => env,
+                    Err(
+                        crate::svccheck::EnvProblem::Refused(why)
+                        | crate::svccheck::EnvProblem::Unsupported(why),
+                    ) => {
+                        return self.fail(
+                            STEP,
+                            format!("the unit {}: {why}", path.display()),
+                            vec![format!(
+                                "fix: correct the unit or its drop-ins (systemctl edit {UNIT}),                                  then run shield setup again"
+                            )],
+                        )
+                    }
+                }
+            }
+        };
+        if let Some(d) = env.vars.get(shield_config::MODELS_DIR_ENV) {
+            unit.models_dir = Some(PathBuf::from(d)).filter(|d| !d.as_os_str().is_empty());
+        }
+        if !env.is_empty() {
+            notes.push(format!("the unit's environment: {}", env.describe()));
+        }
         let existing = std::fs::symlink_metadata(&config).is_ok();
         if !existing && self.args.upstream.is_none() && !self.args.detect {
             self.report.exit_override = Some(2);
@@ -1063,7 +1201,7 @@ impl<H: Host> Run<'_, H> {
             );
         }
         let addrs: Vec<SocketAddr> = if existing {
-            match crate::fsafe::load_config(&config) {
+            match crate::svccheck::load_config_with(&config, &env) {
                 Ok(c) => [Some(c.listen.api), c.listen.admin]
                     .into_iter()
                     .flatten()
@@ -1136,12 +1274,13 @@ impl<H: Host> Run<'_, H> {
             config,
             user,
             config_existed: existing,
+            env,
         })
     }
 
     /// The unit's text and its drop-ins' (sorted).
     fn unit_texts(&self, unit: &Path) -> std::io::Result<Vec<String>> {
-        unit_texts(unit, &self.layout.drop_ins)
+        crate::svccheck::unit_texts(unit, &self.layout.drop_in_dirs)
     }
 
     fn service_active(&mut self) -> Flow<bool> {
@@ -1346,7 +1485,7 @@ impl<H: Host> Run<'_, H> {
                     ));
                 }
                 ctx.config_existed = true;
-                match crate::fsafe::load_config(&path) {
+                match crate::svccheck::load_config_with(&path, &ctx.env) {
                     Ok(cfg) => {
                         self.ok(STEP, detail);
                         Ok(cfg)
@@ -1723,38 +1862,56 @@ impl<H: Host> Run<'_, H> {
     // 6. check ------------------------------------------------------------
 
     fn check(&mut self, ctx: &Ctx, cfg: &shield_config::Config) -> Flow {
+        use crate::svccheck::Verdict;
         const STEP: &str = "check";
-        let exe = ctx.exe.to_string_lossy().into_owned();
-        let config = ctx.config.to_string_lossy().into_owned();
-        let env = ctx
-            .unit
-            .models_dir
-            .as_ref()
-            .map(|d| format!("{}={}", shield_config::MODELS_DIR_ENV, d.display()));
-        let mut argv: Vec<&str> = vec!["-u", &ctx.user, "--"];
-        if let Some(e) = &env {
-            argv.extend(["env", e.as_str()]);
-        }
-        argv.extend([exe.as_str(), "--check", "--config", config.as_str()]);
-        let (ok, last, errors, how) = match self.host.run("runuser", &argv) {
-            Ok(o) => {
-                let errors: Vec<String> = o
-                    .stderr
-                    .lines()
-                    .filter(|l| l.starts_with("error:"))
-                    .map(str::to_string)
-                    .collect();
+        // The same routine as `shield --check --service`: this binary (the
+        // one the unit starts, preflight made sure), as the unit's
+        // account, with the environment the unit gives the service.
+        let with_env = if ctx.env.is_empty() {
+            String::new()
+        } else {
+            format!(" with the unit's environment ({})", ctx.env.describe())
+        };
+        let verdict = crate::svccheck::run_check(
+            &mut *self.host,
+            &ctx.exe,
+            &ctx.user,
+            &ctx.config,
+            &ctx.env,
+            crate::svccheck::LIMIT,
+        );
+        let last_of = |t: &str| {
+            t.lines()
+                .rfind(|l| !l.trim().is_empty())
+                .map(str::to_string)
+        };
+        let (ok, last, errors, how) = match verdict {
+            Ok(Verdict::Accepted(o)) | Ok(Verdict::Refused(o)) => {
+                let errors = crate::svccheck::error_lines(&o.stderr);
                 // `--check` prints its verdict last on stdout ("configuration
                 // OK ..."), a refusal last on stderr.
-                let last_of = |t: &str| {
-                    t.lines()
-                        .rfind(|l| !l.trim().is_empty())
-                        .map(str::to_string)
-                };
                 let last = last_of(&o.stdout)
                     .or_else(|| last_of(&o.stderr))
                     .unwrap_or_default();
-                (o.success(), last, errors, format!("as {}", ctx.user))
+                (
+                    o.success(),
+                    last,
+                    errors,
+                    format!("as {}{with_env}", ctx.user),
+                )
+            }
+            Ok(Verdict::Unchecked(why)) => {
+                return self.fail(
+                    STEP,
+                    format!("shield --check as {}{with_env}: {why}", ctx.user),
+                    vec![format!(
+                        "fix: run shield setup again; to see where it stops: runuser -u {} -- {} \
+                         --check --config {}",
+                        ctx.user,
+                        ctx.exe.display(),
+                        ctx.config.display()
+                    )],
+                )
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 // No runuser: the same checks in this process (as root).
@@ -1787,9 +1944,8 @@ impl<H: Host> Run<'_, H> {
             let mut more = errors;
             more.push(format!(
                 "fix: correct {} (or the files it names), then run shield setup again; `shield --check \
-                 --config {}` prints the same",
+                 --service` prints the same",
                 ctx.config.display(),
-                ctx.config.display()
             ));
             return self.fail(STEP, format!("shield --check {how}: {last}"), more);
         }
@@ -2348,6 +2504,10 @@ mod tests {
         start_ok: bool,
         check: Output,
         runuser_missing: bool,
+        /// The environment of each program run with `run_env`.
+        envs: Vec<Vec<(String, String)>>,
+        /// `run_env` times out.
+        hang: bool,
         self_test: Vec<crate::doctor::Check>,
     }
 
@@ -2371,6 +2531,8 @@ mod tests {
                     stderr: "warning: TLS is disabled; API keys and prompts travel in plaintext\nerror: media_inspection is degraded: image: missing OCR models\n".into(),
                 },
                 runuser_missing: false,
+                envs: Vec::new(),
+                hang: false,
                 self_test: vec![
                     crate::doctor::Check {
                         name: "self_test.benign".into(),
@@ -2472,6 +2634,20 @@ mod tests {
                 _ => ok,
             })
         }
+        fn run_env(
+            &mut self,
+            program: &str,
+            args: &[&str],
+            env: &[(String, String)],
+            _: Duration,
+        ) -> std::io::Result<Output> {
+            self.envs.push(env.to_vec());
+            if self.hang {
+                self.commands.push(format!("{program} {}", args.join(" ")));
+                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+            }
+            self.run(program, args)
+        }
         fn account(&mut self, name: &str) -> Option<Account> {
             self.accounts.get(name).copied()
         }
@@ -2540,6 +2716,11 @@ mod tests {
                     root.join("usr/lib/systemd/system/shield.service"),
                 ],
                 drop_ins: etc_units.join("shield.service.d"),
+                drop_in_dirs: vec![
+                    etc_units.join("shield.service.d"),
+                    root.join("run/systemd/system/shield.service.d"),
+                    root.join("usr/lib/systemd/system/shield.service.d"),
+                ],
                 unit_install: etc_units.join("shield.service"),
                 hidden: Vec::new(),
                 nologin: vec![root.join("usr/sbin/nologin")],
@@ -3065,6 +3246,112 @@ mod tests {
         );
         assert!(!sys2.root.join("etc/shield").exists());
         assert!(!sys2.layout.units[0].exists());
+    }
+
+    /// A configuration that takes `${VAR}` from the unit's environment
+    /// (an `EnvironmentFile=` in a drop-in) loads and is checked with that
+    /// environment, as the service gets it; the value is in no output and
+    /// not on the check's command line.
+    #[test]
+    fn a_configuration_with_variables_of_the_unit_passes() {
+        const SECRET: &str = "sk-team-from-environment-file-0123456789";
+        let sys = Sys::new();
+        sys.packaged_unit();
+        let mut host = Fake::new(sys.exe.clone()).with_account();
+        let (r, text) = sys.setup(&mut host, &[UPSTREAM, &["--no-start"]].concat());
+        assert_eq!(r.exit, 0, "{text}");
+        let config = sys.read("etc/shield/shield.yaml");
+        let config = config
+            .replace(
+                "url: \"http://127.0.0.1:11434\"",
+                "url: \"${UPSTREAM_URL}\"",
+            )
+            .replacen(
+                "  keys:\n",
+                "  keys:\n    - { id: team, key: \"${TEAM_KEY}\" }\n",
+                1,
+            );
+        assert!(config.contains("${TEAM_KEY}") && config.contains("${UPSTREAM_URL}"));
+        std::fs::write(&sys.layout.config, &config).unwrap();
+        // Without the unit's environment the configuration does not load.
+        host.commands.clear();
+        let (r, text) = sys.setup(&mut host, &["--no-start"]);
+        assert_eq!(r.exit, 1, "{text}");
+        assert!(text.contains("[FAIL] config:"), "{text}");
+        // The variables in a file a drop-in names.
+        let env_file = sys.root.join("etc/shield/shield.env");
+        std::fs::write(
+            &env_file,
+            format!(
+                "# for the service\nTEAM_KEY=\"{SECRET}\"\nUPSTREAM_URL=http://127.0.0.1:11434\n"
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(&sys.layout.drop_ins).unwrap();
+        std::fs::write(
+            sys.layout.drop_ins.join("env.conf"),
+            format!("[Service]\nEnvironmentFile={}\n", env_file.display()),
+        )
+        .unwrap();
+        host.commands.clear();
+        host.envs.clear();
+        let (r, text) = sys.setup(&mut host, &["--no-start"]);
+        assert_eq!(r.exit, 0, "{text}");
+        assert!(
+            text.contains("the unit's environment: 0 variables from Environment=, 2 from T/etc/shield/shield.env"),
+            "{text}"
+        );
+        assert!(
+            text.contains("[ok] check: shield --check as shield with the unit's environment (0 variables from Environment=, 2 from T/etc/shield/shield.env): configuration OK"),
+            "{text}"
+        );
+        let check = host
+            .commands
+            .iter()
+            .find(|c| c.contains("--check"))
+            .unwrap();
+        assert_eq!(
+            check.replace(sys.root.to_string_lossy().as_ref(), "T"),
+            "runuser -u shield -- T/usr/bin/shield --check --config T/etc/shield/shield.yaml"
+        );
+        assert_eq!(
+            host.envs.last().unwrap(),
+            &[
+                (
+                    "PATH".to_string(),
+                    crate::svccheck::SERVICE_PATH.to_string()
+                ),
+                ("TEAM_KEY".to_string(), SECRET.to_string()),
+                (
+                    "UPSTREAM_URL".to_string(),
+                    "http://127.0.0.1:11434".to_string()
+                ),
+            ]
+        );
+        let json = r.to_json().to_string();
+        assert!(!text.contains(SECRET) && !json.contains(SECRET));
+        assert!(!host.commands.iter().any(|c| c.contains(SECRET)));
+        // A required file that is missing: systemd would not start the
+        // service, so setup stops before changing anything.
+        std::fs::remove_file(&env_file).unwrap();
+        let (r, text) = sys.setup(&mut host, &["--no-start"]);
+        assert_eq!(r.exit, 1, "{text}");
+        assert!(text.contains("[FAIL] preflight: the unit"), "{text}");
+        assert!(
+            text.contains("systemd does not start the service without it"),
+            "{text}"
+        );
+        // A check that does not finish is stopped and reported.
+        std::fs::write(
+            &env_file,
+            format!("TEAM_KEY={SECRET}\nUPSTREAM_URL=http://127.0.0.1:11434\n"),
+        )
+        .unwrap();
+        host.hang = true;
+        let (r, text) = sys.setup(&mut host, &["--restart"]);
+        assert_eq!(r.exit, 1, "{text}");
+        assert!(text.contains("did not finish within 240 s"), "{text}");
+        assert!(!host.commands.iter().any(|c| c.contains("restart")));
     }
 
     /// `--models DIR` without the files: the step fails with the fix and
