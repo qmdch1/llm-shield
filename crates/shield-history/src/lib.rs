@@ -517,7 +517,9 @@ impl shield_core::RequestRecorder for HistorySink {
             ts: r.ts,
             key_id: r.source.key_id.clone(),
             user_id: r.source.user_id.clone(),
-            client_ip: Some(r.source.client_ip),
+            // A client a trusted proxy did not name: the address in
+            // `client_ip` is the proxy's, so the record holds none.
+            client_ip: (!r.source.client_unknown()).then_some(r.source.client_ip),
             model: r.model.clone(),
             path: Some(r.path.clone()),
             prompt_tokens: r.prompt_tokens,

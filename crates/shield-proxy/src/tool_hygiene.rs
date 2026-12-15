@@ -368,10 +368,26 @@ fn evict_oldest(map: &mut HashMap<String, PrincipalPins>, tick: u64) -> usize {
 }
 
 /// Runs the request-side checks on a validated chat body.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn check(
     cfg: &ToolGuardConfig,
     body: &Map<String, Value>,
     principal: &str,
+    pins: &DefinitionPins,
+) -> ToolHygiene {
+    check_for(cfg, body, Some(principal), pins)
+}
+
+/// [`check`] for a client that may have no identity of its own
+/// (`principal` is `None`: a client a trusted proxy did not name, without
+/// a key or user). First-seen definitions are pinned per principal, and
+/// such clients share only the proxy's address: their definitions are
+/// neither pinned nor compared with what another client declared.
+/// Operator pins and every other check apply as usual.
+pub(crate) fn check_for(
+    cfg: &ToolGuardConfig,
+    body: &Map<String, Value>,
+    principal: Option<&str>,
     pins: &DefinitionPins,
 ) -> ToolHygiene {
     let mut out = ToolHygiene::default();
@@ -460,7 +476,7 @@ pub(crate) fn check(
             first_seen.push((name, hash));
         }
     }
-    if !first_seen.is_empty() {
+    if let Some(principal) = principal.filter(|_| !first_seen.is_empty()) {
         let seen = pins.observe(principal, &first_seen);
         for name in seen.changed {
             out.push(
@@ -780,6 +796,50 @@ mod tests {
 
     /// A tool server that advertises more tools than one request carries:
     /// every definition is pinned, so a later change of any of them fires.
+    /// A client without an identity of its own (`principal` is `None`)
+    /// has no first-seen pins: its definitions are neither pinned nor
+    /// compared, so two such clients behind one proxy do not see each
+    /// other's tools. Operator pins and the other checks still apply.
+    #[test]
+    fn a_client_without_a_principal_has_no_first_seen_pins() {
+        let mut cfg = ToolGuardConfig::default();
+        let pins = DefinitionPins::default();
+        for definition in ["v1", "v2 of another client", "v1"] {
+            let r = check_for(&cfg, &body(vec![tool("f", definition)]), None, &pins);
+            assert!(r.alert.is_empty() && r.block.is_empty(), "{r:?}");
+        }
+        assert_eq!(pins.total(), 0);
+        // The same sequence under one principal is a changed definition.
+        check_for(&cfg, &body(vec![tool("f", "v1")]), Some("alice"), &pins);
+        let r = check_for(
+            &cfg,
+            &body(vec![tool("f", "v2 of another client")]),
+            Some("alice"),
+            &pins,
+        );
+        assert_eq!(rules(&r.alert), ["tool_definition_changed"]);
+        // Operator pins and the name checks do not depend on a principal.
+        cfg.pinned = vec![shield_config::PinnedTool {
+            name: "f".into(),
+            sha256: "00".repeat(32),
+        }];
+        let r = check_for(&cfg, &body(vec![tool("f", "v1")]), None, &pins);
+        assert_eq!(rules(&r.block), ["tool_pin_mismatch"]);
+        let r = check_for(
+            &cfg,
+            &body(vec![tool("g", "v1"), tool("g", "v1")]),
+            None,
+            &pins,
+        );
+        assert!(
+            r.alert
+                .iter()
+                .chain(&r.block)
+                .any(|f| f.rule_id == "tool_duplicate_name"),
+            "{r:?}"
+        );
+    }
+
     #[test]
     fn every_definition_is_pinned() {
         let cfg = ToolGuardConfig::default();

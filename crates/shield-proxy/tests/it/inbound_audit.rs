@@ -214,6 +214,59 @@ async fn media_verdict_cache_is_not_shared_between_identities() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Anonymous clients a trusted proxy did not name share that proxy's
+/// address, which is no identity of their own: the media verdict cache
+/// neither answers them nor keeps their inspections. A client the proxy
+/// names keeps its own entries.
+#[tokio::test]
+async fn media_verdict_cache_is_not_used_for_clients_a_proxy_did_not_name() {
+    let dir = std::env::temp_dir().join(format!("shield-inbound-media-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = shield_config::Config::from_yaml_str_with(
+        &common::base_yaml("127.0.0.1:1".parse().unwrap()),
+        |_| None,
+    )
+    .unwrap();
+    let mut ic = shield_proxy::inspect_config(&cfg);
+    ic.models_dir = dir.clone();
+    let insp = Arc::new(shield_media::MediaInspector::new(&ic).unwrap());
+    let s = common::start_with(
+        |y| {
+            y.replace("auth:\n  keys:", "auth:\n  required: false\n  keys:")
+                + "auto_block:\n  trusted_proxies: [\"127.0.0.1/32\"]\n"
+        },
+        |r| r,
+        |_| {},
+        move |st| st.with_media_inspector(insp),
+    )
+    .await;
+    use base64::Engine as _;
+    let doc = base64::engine::general_purpose::STANDARD.encode("Quarterly notes: revenue grew.\n");
+    let body = json!({"model":"m","messages":[{"role":"user","content":[
+        {"type":"text","text":"Summarize the file."},
+        {"type":"file","file":{"file_data":format!("data:text/plain;base64,{doc}"),
+            "filename":"notes.txt"}}]}]});
+    let send = |xff: &'static str| {
+        s.client
+            .post(format!("{}/v1/chat/completions", s.url))
+            .header("x-forwarded-for", xff)
+            .json(&body)
+            .send()
+    };
+    for n in 1..=3 {
+        let r = send("unknown").await.unwrap();
+        assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+        assert_eq!(s.state.media_inspections(), n, "inspected every time");
+    }
+    assert_eq!(s.state.media_cache_hits(), 0);
+    // A client the proxy names: its resend is served from its own entry.
+    assert_eq!(send("203.0.113.7").await.unwrap().status(), 200);
+    assert_eq!(s.state.media_inspections(), 4);
+    assert_eq!(send("203.0.113.7").await.unwrap().status(), 200);
+    assert_eq!(s.state.media_inspections(), 4, "own resend hits");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A JSON array of a pad value repeated `n` times.
 fn dense_array(n: usize) -> String {
     let mut p = String::with_capacity(2 * n + 2);

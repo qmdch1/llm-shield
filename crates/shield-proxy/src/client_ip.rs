@@ -37,7 +37,7 @@ const KEPT_CHAIN: usize = 32;
 /// a trusted proxy did not name the client ([`resolve_source_checked`]).
 /// It holds a comma, which no `X-Forwarded-For` entry can (entries are
 /// split at commas), so a client cannot write it.
-pub const UNRESOLVED_MARK: &str = "client address unknown, ";
+pub const UNRESOLVED_MARK: &str = Source::CLIENT_UNKNOWN_MARK;
 
 /// The `forwarded_chain` entry that marks an unresolved client: the
 /// address shown as `client_ip` is the trusted proxy's.
@@ -48,10 +48,16 @@ fn unresolved_entry(proxy: IpAddr) -> String {
 /// `source` is a client a trusted proxy did not name (marked by
 /// [`resolve_source_checked`]): its `client_ip` is the proxy's.
 pub fn is_unresolved(source: &Source) -> bool {
-    source
-        .forwarded_chain
-        .first()
-        .is_some_and(|e| e.starts_with(UNRESOLVED_MARK))
+    source.client_unknown()
+}
+
+/// An unresolved client ([`is_unresolved`]) without an API key or user of
+/// its own: its only identity, the proxy's address, is shared by every
+/// such client of that proxy. What Shield keeps per client (stored
+/// responses, the prefix-cache salt, inspection results, first-seen tool
+/// definitions) is not kept under that shared identity.
+pub fn is_anonymous_unresolved(source: &Source) -> bool {
+    is_unresolved(source) && source.key_id.is_none() && source.user_id.is_none()
 }
 
 /// Folds an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) to IPv4.

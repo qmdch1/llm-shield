@@ -135,14 +135,19 @@ pub(crate) struct RequestCache {
 
 impl RequestCache {
     /// `None` when the registry has no cache, or its normalizer is not the
-    /// one the cache was built for.
+    /// one the cache was built for, or the client has no identity of its
+    /// own (a client a trusted proxy did not name, without a key or user:
+    /// under the proxy's address its entries would be shared with every
+    /// such client, and response times would tell one what another sent).
     pub(crate) fn new(
         registry: &Registry,
         base: &InspectCtx,
         cheap: &[Arc<dyn Detector>],
     ) -> Option<Self> {
         let cache = registry.inspect_cache.clone()?;
-        if !cache.covers_normalizer(&registry.normalizer) {
+        if !cache.covers_normalizer(&registry.normalizer)
+            || crate::client_ip::is_anonymous_unresolved(&base.source)
+        {
             return None;
         }
         let mut prefix = Sha256::new();

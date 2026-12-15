@@ -415,6 +415,21 @@ pub struct Source {
 }
 
 impl Source {
+    /// Start of the first `forwarded_chain` entry of a source whose client
+    /// a trusted proxy did not name: `client_ip` is then that proxy's
+    /// address, not the client's. The entry holds a comma, which no
+    /// `X-Forwarded-For` entry can (entries are split at commas), so a
+    /// client cannot write it.
+    pub const CLIENT_UNKNOWN_MARK: &'static str = "client address unknown, ";
+
+    /// The client's own address is not known: a trusted proxy did not name
+    /// it ([`Source::CLIENT_UNKNOWN_MARK`]), and `client_ip` is the proxy's.
+    pub fn client_unknown(&self) -> bool {
+        self.forwarded_chain
+            .first()
+            .is_some_and(|e| e.starts_with(Self::CLIENT_UNKNOWN_MARK))
+    }
+
     pub fn from_peer(peer_ip: IpAddr) -> Self {
         Self {
             peer_ip,

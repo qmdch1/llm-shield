@@ -262,3 +262,59 @@ async fn a_request_has_one_access_record() {
     assert_eq!(rows[0].verdict, "redact");
     handle.shutdown().await;
 }
+
+/// A client a trusted proxy did not name: `client_ip` of its source is
+/// the proxy's address, so the access record holds no client address
+/// (and it is not listed under the proxy's address). A client the proxy
+/// named is recorded with its address.
+#[tokio::test]
+async fn an_unknown_client_address_is_not_recorded_as_the_proxys() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = HistoryConfig {
+        url: format!("sqlite://{}", dir.path().join("h.db").display()),
+        ..Default::default()
+    };
+    let clock = ManualClock::fixed();
+    let (sink, handle) = start_with(&cfg, opts(&clock)).await.unwrap();
+    let recorder: &dyn RequestRecorder = &*sink;
+
+    let mut unnamed = record(
+        &clock,
+        "10.0.0.5",
+        "team-a",
+        None,
+        AccessVerdict::Allow,
+        200,
+    );
+    unnamed.source.forwarded_chain = vec![format!(
+        "{}client_ip 10.0.0.5 is the trusted proxy's",
+        Source::CLIENT_UNKNOWN_MARK
+    )];
+    assert!(unnamed.source.client_unknown());
+    recorder.record(&unnamed);
+    clock.advance(std::time::Duration::from_secs(1));
+    let mut named = record(
+        &clock,
+        "10.0.0.5",
+        "team-a",
+        None,
+        AccessVerdict::Allow,
+        200,
+    );
+    named.source.client_ip = "203.0.113.7".parse().unwrap();
+    named.source.forwarded_chain = vec!["203.0.113.7".into()];
+    assert!(!named.source.client_unknown());
+    recorder.record(&named);
+    sink.flush().await.unwrap();
+
+    let all = sink
+        .store()
+        .list_request_log(&RequestLogFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(all.items.len(), 2);
+    assert_eq!(all.items[0].client_ip.as_deref(), Some("203.0.113.7"));
+    assert_eq!(all.items[1].client_ip, None);
+    assert_eq!(all.items[1].key_id.as_deref(), Some("team-a"));
+    handle.shutdown().await;
+}

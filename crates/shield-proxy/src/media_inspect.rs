@@ -488,13 +488,18 @@ impl MediaService {
     /// Inspects `inputs` (in order). `Err((i, why))`: item `i` could not be
     /// inspected (the request must be refused).
     /// `client`: the request's source; verdicts are cached per client
-    /// identity (see the module docs).
+    /// identity (see the module docs). A client without an identity of its
+    /// own (a client a trusted proxy did not name, without a key or user)
+    /// neither reads nor fills the cache: under the proxy's address it
+    /// would share verdicts with every such client.
     pub(crate) async fn inspect_all(
         &self,
         inputs: Vec<MediaInput>,
         client: &Source,
     ) -> Result<Vec<Verdict>, (usize, Failure)> {
         let (inspector, fp) = self.ready().map_err(|f| (0, f))?;
+        let shared = !crate::client_ip::is_anonymous_unresolved(client);
+        let cached = |key: &Key| shared.then(|| self.cache.get(key)).flatten();
         // Identical items (same key) are inspected once.
         let mut keys = Vec::with_capacity(inputs.len());
         let mut first: HashMap<Key, usize> = HashMap::new();
@@ -526,7 +531,7 @@ impl MediaService {
         let mut done: HashMap<Key, (Arc<Inspected>, bool)> = HashMap::new();
         let mut pending = std::collections::VecDeque::new();
         for (i, key, input) in unique {
-            match self.cache.get(&key) {
+            match cached(&key) {
                 Some(hit) => {
                     self.cache_hits.fetch_add(1, Ordering::Relaxed);
                     done.insert(key, (hit, true));
@@ -548,12 +553,12 @@ impl MediaService {
                     break;
                 };
                 // Another request may have inspected the same item meanwhile.
-                if let Some(hit) = self.cache.get(&key) {
+                if let Some(hit) = cached(&key) {
                     self.cache_hits.fetch_add(1, Ordering::Relaxed);
                     done.insert(key, (hit, true));
                     continue;
                 }
-                running.push(self.run(inspector.clone(), i, key, input, permit));
+                running.push(self.run(inspector.clone(), i, key, input, permit, shared));
             }
             if running.is_empty() {
                 // Nothing of this request runs: wait (bounded) for a slot
@@ -573,12 +578,12 @@ impl MediaService {
                 let Some((i, key, input)) = pending.pop_front() else {
                     break;
                 };
-                if let Some(hit) = self.cache.get(&key) {
+                if let Some(hit) = cached(&key) {
                     self.cache_hits.fetch_add(1, Ordering::Relaxed);
                     done.insert(key, (hit, true));
                     continue;
                 }
-                running.push(self.run(inspector.clone(), i, key, input, permit));
+                running.push(self.run(inspector.clone(), i, key, input, permit, shared));
                 continue;
             }
             match futures::StreamExt::next(&mut running).await {
@@ -606,7 +611,7 @@ impl MediaService {
 
     /// Runs one inspection in `spawn_blocking` with `permit` (held by the
     /// blocking task until the inspection really ends) under the per-kind
-    /// deadline; caches a successful verdict.
+    /// deadline; caches a successful verdict when `store` is set.
     async fn run(
         &self,
         inspector: Arc<MediaInspector>,
@@ -614,6 +619,7 @@ impl MediaService {
         key: Key,
         input: MediaInput,
         permit: OwnedSemaphorePermit,
+        store: bool,
     ) -> (usize, Key, Result<Arc<Inspected>, Failure>) {
         let budget = inspector.config().deadline_for(input.kind);
         let deadline = crate::clock::after_std(Instant::now(), budget);
@@ -628,7 +634,9 @@ impl MediaService {
             Ok(Ok(Err(e))) => Err(Failure::Media(e)),
             Ok(Ok(Ok(inspected))) => {
                 let inspected = Arc::new(inspected);
-                self.cache.put(key, inspected.clone());
+                if store {
+                    self.cache.put(key, inspected.clone());
+                }
                 Ok(inspected)
             }
         };

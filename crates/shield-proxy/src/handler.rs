@@ -473,12 +473,7 @@ fn hsts_value(cfg: &shield_config::Config, conn: Option<&ConnInfo>) -> Option<He
     HeaderValue::from_str(&format!("max-age={max_age}")).ok()
 }
 
-/// A client a trusted proxy did not name ([`crate::client_ip::is_unresolved`])
-/// that has no API key or user of its own: its only identity, the proxy's
-/// address, is shared by every such client of that proxy.
-fn anonymous_unresolved(source: &Source) -> bool {
-    crate::client_ip::is_unresolved(source) && source.key_id.is_none() && source.user_id.is_none()
-}
+use crate::client_ip::is_anonymous_unresolved as anonymous_unresolved;
 
 /// The owner of the Responses API state of a request (stored responses,
 /// `previous_response_id`): its principal. An [`anonymous_unresolved`]
@@ -1826,10 +1821,13 @@ async fn handle_inner(
     let inbound_action = cfg.inbound.action;
     let inbound_on = inbound_action != InboundAction::Off;
     let hygiene = if inbound_on && endpoint == Endpoint::ChatCompletions && tool_guard.enabled {
-        crate::tool_hygiene::check(
+        // First-seen definitions are pinned per principal: a client a
+        // trusted proxy did not name has none of its own.
+        let principal = crate::tenant::principal(&source);
+        crate::tool_hygiene::check_for(
             tool_guard,
             &prepared.body,
-            &crate::tenant::principal(&source),
+            (!anonymous_unresolved(&source)).then_some(principal.as_str()),
             &state.inner.tool_pins,
         )
     } else {

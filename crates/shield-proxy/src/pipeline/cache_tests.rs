@@ -239,6 +239,47 @@ async fn clients_never_hit_each_others_entries() {
     assert!(stats(&reg).hits > before);
 }
 
+/// Clients a trusted proxy did not name share that proxy's address, which
+/// is no identity of their own: without a key or user their requests
+/// neither read nor fill the cache (the result is the same), so response
+/// times tell none of them what another one sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn clients_a_proxy_did_not_name_use_no_cache() {
+    let reg = registry(8);
+    let plain = registry(0);
+    let text = conversation(true, 6);
+    let unnamed = || {
+        let mut s = Source::from_peer("10.0.0.9".parse().unwrap());
+        s.forwarded_chain = vec![format!(
+            "{}client_ip 10.0.0.9 is the trusted proxy's",
+            Source::CLIENT_UNKNOWN_MARK
+        )];
+        assert!(s.client_unknown());
+        s
+    };
+    let want = run_inbound(&plain, &ctx_of(unnamed()), &text, timeouts()).await;
+    for _ in 0..3 {
+        let got = run_inbound(&reg, &ctx_of(unnamed()), &text, timeouts()).await;
+        assert_same(&got, &want, "unnamed client");
+    }
+    let s = stats(&reg);
+    assert_eq!((s.hits, s.inserts), (0, 0), "{s:?}");
+    // With a key of its own such a client is a client like any other.
+    let mut keyed = unnamed();
+    keyed.key_id = Some("a".into());
+    run_inbound(&reg, &ctx_of(keyed.clone()), &text, timeouts()).await;
+    let first = stats(&reg);
+    assert!(first.inserts > 0, "{first:?}");
+    run_inbound(&reg, &ctx_of(keyed), &text, timeouts()).await;
+    assert!(stats(&reg).hits > first.hits);
+    // So is an anonymous client the proxy named.
+    let named = Source::from_peer("10.0.0.10".parse().unwrap());
+    run_inbound(&reg, &ctx_of(named.clone()), &text, timeouts()).await;
+    let first = stats(&reg);
+    run_inbound(&reg, &ctx_of(named), &text, timeouts()).await;
+    assert!(stats(&reg).hits > first.hits);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn memory_stays_within_the_bound_and_old_entries_are_evicted() {
     let reg = registry(1);
