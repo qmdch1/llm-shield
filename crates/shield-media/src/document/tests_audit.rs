@@ -278,3 +278,37 @@ fn xlsx_data_connections_are_signalled() {
         assert!(f.contains(t), "{t} missing\n{f}");
     }
 }
+
+/// An HWP paragraph's character shapes are looked up by position, not
+/// scanned per character: many characters and many shape runs take
+/// linear-logarithmic time.
+#[test]
+fn hwp_character_shape_lookup_is_not_quadratic() {
+    use super::tests::{hwp_docinfo, hwp_file, hwp_rec};
+    let n = 400_000u32;
+    let mut text = Vec::new();
+    for _ in 0..n {
+        text.extend_from_slice(&u16::from(b'A').to_le_bytes());
+    }
+    // One run at 0, then runs that start past the paragraph: a backwards
+    // scan from the end visits all of them for every character.
+    let mut shapes = Vec::new();
+    shapes.extend_from_slice(&0u32.to_le_bytes());
+    shapes.extend_from_slice(&0u32.to_le_bytes());
+    for _ in 0..n {
+        shapes.extend_from_slice(&u32::MAX.to_le_bytes());
+        shapes.extend_from_slice(&0u32.to_le_bytes());
+    }
+    let mut section = hwp_rec(0x42, 0, &[0u8; 22]);
+    section.extend(hwp_rec(0x43, 1, &text));
+    section.extend(hwp_rec(0x44, 1, &shapes));
+    let file = hwp_file(1, &hwp_docinfo(), &section, &[]);
+    let t = std::time::Instant::now();
+    let r = run(file, None);
+    assert!(fwd(&r).contains("AAAA"));
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(3),
+        "{:?}",
+        t.elapsed()
+    );
+}

@@ -378,11 +378,10 @@ fn flush(
     let mut text = String::with_capacity(p.chars.len());
     for (pos, c) in p.chars {
         if !c.is_whitespace() {
-            let id = shapes_runs
-                .iter()
-                .rev()
-                .find(|(start, _)| *start <= pos)
-                .map_or(0, |r| r.1);
+            // `shapes_runs` is sorted by start: the run of `pos` is the
+            // last one starting at or before it.
+            let k = shapes_runs.partition_point(|(start, _)| *start <= pos);
+            let id = k.checked_sub(1).map_or(0, |k| shapes_runs[k].1);
             if let Some(why) = shapes.get(id as usize).and_then(|s| s.hidden) {
                 match hidden.iter_mut().find(|(w, _)| *w == why) {
                     Some(h) => h.1 += 1,
@@ -553,6 +552,10 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
                             )
                         })
                         .collect();
+                    // Sorted by start (the format writes them so; a stable
+                    // sort keeps the record order of equal starts), so
+                    // that a character's run is found by binary search.
+                    runs.sort_by_key(|r| r.0);
                     flush(pending.take(), &runs, &shapes, &mut out, cx);
                 }
                 TAG_CTRL_HEADER => {
