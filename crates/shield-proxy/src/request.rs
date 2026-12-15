@@ -2365,6 +2365,19 @@ fn structured_outputs(
     Ok(())
 }
 
+/// 400 for a `prompt` / `input` array of `n` > [`MAX_INPUT_ITEMS`] items.
+pub(crate) fn too_many_input_items(key: &str, n: usize) -> Rejection {
+    reject(
+        "invalid_request",
+        "max_input_items",
+        Category::ResourceAbuse,
+        format!(
+            "'{key}' has {n} items; at most {MAX_INPUT_ITEMS} are accepted per request \
+             (send larger batches in several requests)."
+        ),
+    )
+}
+
 /// `prompt` / `input`: a string or a non-empty array of strings. Token-ID
 /// prompts (integer arrays) are always rejected: detectors cannot see
 /// their content (D19).
@@ -2396,16 +2409,9 @@ fn string_or_strings(body: &Map<String, Value>, key: &str) -> Result<Vec<Segment
     };
     match body.get(key) {
         Some(Value::String(s)) => Ok(vec![seg(0, s)]),
-        Some(Value::Array(items)) if items.len() > MAX_INPUT_ITEMS => Err(reject(
-            "invalid_request",
-            "max_input_items",
-            Category::ResourceAbuse,
-            format!(
-                "'{key}' has {} items; at most {MAX_INPUT_ITEMS} are accepted per request \
-                 (send larger batches in several requests).",
-                items.len()
-            ),
-        )),
+        Some(Value::Array(items)) if items.len() > MAX_INPUT_ITEMS => {
+            Err(too_many_input_items(key, items.len()))
+        }
         Some(Value::Array(items)) if !items.is_empty() => {
             if items.iter().any(is_token_ids) {
                 return Err(token_ids());

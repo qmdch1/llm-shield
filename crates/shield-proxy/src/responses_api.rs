@@ -1089,10 +1089,37 @@ pub(crate) fn translate(
             msgs.push(m);
         }
         Some(Value::Array(items)) => {
-            let mut keep = Vec::with_capacity(items.len());
+            let mut keep = Vec::with_capacity(items.len().min(cfg.max_messages));
             for mut item in std::mem::take(items) {
                 if input_item(&mut tx, &mut item, &mut msgs)? {
                     keep.push(item);
+                }
+                // The view's bounds (`inbound.max_messages`, tool calls of
+                // one assistant message) are enforced while it is built:
+                // every view message costs about a kilobyte, so a body of
+                // tiny items must not be translated whole first.
+                if msgs.msgs.len() > cfg.max_messages {
+                    return Err(reject(
+                        "too_many_messages",
+                        "max_messages",
+                        Category::ResourceAbuse,
+                        format!(
+                            "Too many messages: the input items make more than {} (the limit \
+                             is {}: inbound.max_messages).",
+                            cfg.max_messages, cfg.max_messages
+                        ),
+                    )
+                    .into());
+                }
+                if msgs.msgs.last().is_some_and(|m| m.calls.len() > MAX_TOOLS) {
+                    return Err(invalid(
+                        "invalid_tool_calls",
+                        format!(
+                            "Too many consecutive function_call items: at most {MAX_TOOLS} \
+                             belong to one assistant turn."
+                        ),
+                    )
+                    .into());
                 }
             }
             *items = keep;
@@ -2281,6 +2308,52 @@ mod tests {
             .map_err(|r| r.rule_id.to_string())?;
         native.complete(&mut p).map_err(|r| r.rule_id.to_string())?;
         Ok((p, native))
+    }
+
+    /// The view's bounds are enforced while it is built: a body of tiny
+    /// input items is refused before it is translated whole (every view
+    /// message costs about a kilobyte: 300,000 one-character items made
+    /// about 260 MB before). Full-sized inputs still translate.
+    #[test]
+    fn input_items_are_bounded_while_translated() {
+        let cfg = InboundConfig::default();
+        let limits = Limits::from_config(&cfg);
+        let tr = |items: Vec<Value>| {
+            translate(
+                &store(),
+                json!({"model": "m", "input": items}),
+                &cfg,
+                &limits,
+                "key:k".into(),
+                uuid::Uuid::nil(),
+            )
+            .map(|(view, _)| view)
+            .map_err(|e| match e {
+                Refusal::Invalid(r) => r.rule_id,
+                Refusal::NotFound { .. } => "not_found",
+            })
+        };
+        let user = |n: usize| -> Vec<Value> {
+            (0..n)
+                .map(|_| json!({"role": "user", "content": "a"}))
+                .collect()
+        };
+        assert_eq!(tr(user(cfg.max_messages + 1)).err(), Some("max_messages"));
+        assert_eq!(tr(user(300_000)).err(), Some("max_messages"));
+        let view = tr(user(cfg.max_messages)).unwrap();
+        assert_eq!(view["messages"].as_array().unwrap().len(), cfg.max_messages);
+        // Function calls merge into one assistant message: at most
+        // MAX_TOOLS of them in a row.
+        let calls = |n: usize| -> Vec<Value> {
+            (0..n)
+                .map(|i| {
+                    json!({"type": "function_call", "call_id": format!("c{i}"),
+                    "name": "f", "arguments": "{}"})
+                })
+                .collect()
+        };
+        assert_eq!(tr(calls(MAX_TOOLS + 1)).err(), Some("invalid_tool_calls"));
+        assert!(run(json!({"model": "m", "input": calls(MAX_TOOLS)}), &cfg).is_ok());
     }
 
     fn texts(p: &Prepared) -> String {

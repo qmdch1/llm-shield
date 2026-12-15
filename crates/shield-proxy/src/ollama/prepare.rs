@@ -33,7 +33,8 @@ use super::Route;
 use crate::media::{self, Carrier, Loc, MediaSet};
 use crate::request::{
     check_schema_size, is_token, prepare_with, protocol, reject, server_owned_rejection,
-    shadows_known, Limits, Prepared, Rejection, Segment, MAX_STRIPPED_NAMES, REQUEST_PARAM_ROLE,
+    shadows_known, too_many_input_items, Limits, Prepared, Rejection, Segment, MAX_INPUT_ITEMS,
+    MAX_STRIPPED_NAMES, REQUEST_PARAM_ROLE,
 };
 
 const CHAT_FIELDS: &[&str] = &[
@@ -154,6 +155,8 @@ const RUNTIME_OPTIONS: &[&str] = &[
     "rope_frequency_scale",
 ];
 const MAX_STOP: usize = 16;
+/// Tool calls of one message (the `/v1` bound, checked there again).
+const MAX_MESSAGE_TOOL_CALLS: usize = 128;
 /// Prompt fields rewritten whole by `shield_detect::neutralize_request`
 /// whatever the route (an extra of that name is rewritten there).
 const PROMPT_NATIVE: &[&str] = &[
@@ -527,6 +530,13 @@ pub(crate) fn prepare(
         Route::Chat => chat(&mut b, &mut st, &mut tr)?,
         Route::Generate => generate(&b, &mut st, &mut tr)?,
         Route::Embed => {
+            // The batch bound of `/v1/embeddings`, before the batch is
+            // copied into the translation.
+            if let Some(Value::Array(a)) = b.get("input") {
+                if a.len() > MAX_INPUT_ITEMS {
+                    return Err(too_many_input_items("input", a.len()));
+                }
+            }
             tr.insert(
                 "input".into(),
                 b.get("input").cloned().unwrap_or(Value::Null),
@@ -976,6 +986,21 @@ fn chat(
     let mut out = Vec::new();
     match b.get_mut("messages") {
         None | Some(Value::Null) => {}
+        // `inbound.max_messages` and the tool calls of one message are
+        // enforced before the translation copies anything: a body of tiny
+        // messages must not be translated whole first.
+        Some(Value::Array(msgs)) if msgs.len() > st.cfg.max_messages => {
+            return Err(reject(
+                "too_many_messages",
+                "max_messages",
+                Category::ResourceAbuse,
+                format!(
+                    "Too many messages: {} (the limit is {}: inbound.max_messages).",
+                    msgs.len(),
+                    st.cfg.max_messages
+                ),
+            ))
+        }
         Some(Value::Array(msgs)) => {
             out.reserve(msgs.len());
             for (i, m) in msgs.iter_mut().enumerate() {
@@ -1056,7 +1081,7 @@ fn tool_calls(
     let allow = st.cfg.unknown_fields == UnknownFieldsPolicy::Allow;
     let calls = match m.get_mut("tool_calls") {
         None | Some(Value::Null) => return Ok(None),
-        Some(Value::Array(calls)) => calls,
+        Some(Value::Array(calls)) if calls.len() <= MAX_MESSAGE_TOOL_CALLS => calls,
         Some(_) => return Err(bad("tool_calls")),
     };
     let mut out = Vec::with_capacity(calls.len());
@@ -1194,6 +1219,49 @@ mod tests {
         let c = cfg();
         let l = Limits::from_config(&c);
         prepare(route, body, &c, l)
+    }
+
+    /// `inbound.max_messages`, the tool calls of a message and the
+    /// embeddings batch bound are enforced before the translation copies
+    /// anything (the last message's invalid content is never reached).
+    #[test]
+    fn batches_are_bounded_before_translation() {
+        let max = cfg().max_messages;
+        let mut msgs: Vec<Value> = (0..=max)
+            .map(|_| json!({"role": "user", "content": "a"}))
+            .collect();
+        msgs[max] = json!({"role": "user", "content": 5});
+        let e = prep(Route::Chat, json!({"model": "m", "messages": msgs})).unwrap_err();
+        assert_eq!(e.rule_id, "max_messages");
+        let ok: Vec<Value> = (0..max)
+            .map(|_| json!({"role": "user", "content": "a"}))
+            .collect();
+        assert!(prep(Route::Chat, json!({"model": "m", "messages": ok})).is_ok());
+
+        let call = json!({"function": {"name": "f", "arguments": {}}});
+        let many = json!({"model": "m", "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "", "tool_calls": vec![call.clone(); 129]}]});
+        assert_eq!(
+            prep(Route::Chat, many).unwrap_err().rule_id,
+            "invalid_tool_calls"
+        );
+
+        let e = prep(
+            Route::Embed,
+            json!({"model": "m", "input": vec![Value::from("a"); 1_000_000]}),
+        )
+        .unwrap_err();
+        assert_eq!(e.rule_id, "max_input_items");
+        assert!(prep(
+            Route::Embed,
+            json!({"model": "m", "input": vec![Value::from("a"); MAX_INPUT_ITEMS]})
+        )
+        .is_ok());
+        // `/api/embeddings` and `/api/generate` take one prompt string.
+        let batch = json!({"model": "m", "prompt": vec![Value::from("a"); 3]});
+        assert!(prep(Route::Embeddings, batch.clone()).is_err());
+        assert!(prep(Route::Generate, batch).is_err());
     }
 
     fn native(p: &Prepared) -> &Map<String, Value> {
