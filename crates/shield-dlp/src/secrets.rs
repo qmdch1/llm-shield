@@ -201,6 +201,7 @@ fn prefilter() -> &'static Prefilter {
                 owners[i].push((ri, r.back.0, r.back.1));
             }
         }
+
         let ac = AhoCorasick::builder()
             .ascii_case_insensitive(true)
             .match_kind(MatchKind::Standard)
@@ -951,9 +952,129 @@ pub struct SecretScanner {
     entropy: Option<HighEntropy>,
     /// Candidate match starts per rule, reused between scans.
     cands: Vec<Vec<usize>>,
+    /// Encoded layers above this scan (0: the original text; see
+    /// [`crate::decoded`]).
+    depth: u8,
+}
+
+/// Rules of a definite form (a key prefix or structure, a private key, a
+/// token, a connection URL with a password): the ones read in decoded
+/// text. The keyword rules need the sentence around a value.
+fn definite_rule(id: &str) -> bool {
+    !matches!(
+        id,
+        "dlp.secret.generic_high_entropy"
+            | "dlp.secret.password_phrase"
+            | "dlp.secret.high_entropy"
+    )
+}
+
+/// Rules whose value is a random token: in a decoded reading it must look
+/// random ([`view_value_ok`]), so that a long identifier written
+/// backwards or encoded is not taken for a key. Structured matches (a
+/// connection URL, a private key, a service account) are judged by their
+/// rule.
+fn token_rule(id: &str) -> bool {
+    !matches!(
+        id,
+        "dlp.secret.db_password"
+            | "dlp.secret.url_credentials"
+            | "dlp.secret.private_key"
+            | "dlp.secret.gcp_service_account"
+            | "dlp.secret.putty_key"
+            | "dlp.secret.aws_secret_key"
+            | "dlp.secret.azure_storage_key"
+            | "dlp.secret.azure_api_key"
+            | "dlp.secret.azure_sas_signature"
+    )
 }
 
 impl SecretScanner {
+    fn new(action: DlpAction, entropy: Option<HighEntropy>) -> Self {
+        Self {
+            action,
+            entropy,
+            cands: Vec::new(),
+            depth: 0,
+        }
+    }
+
+    /// Definite secrets in other written forms of `buf[from..]` (see
+    /// [`crate::decoded`]): one hit on the whole run for base64 and hex,
+    /// hits on the chars of the value for the joined and reversed
+    /// readings. Returns where a reversed private key is still open.
+    fn scan_decoded(
+        &self,
+        buf: &str,
+        from: usize,
+        final_: bool,
+        marks: &[(usize, usize)],
+        hits: &mut Vec<Hit>,
+    ) -> Option<usize> {
+        if self.depth >= crate::decoded::MAX_DEPTH {
+            return None;
+        }
+        let top = self.depth == 0;
+        let found = crate::decoded::find(
+            buf,
+            from,
+            final_,
+            crate::decoded::Forms {
+                encoded: true,
+                spaced: top,
+                reversed: top,
+            },
+            marks,
+        );
+        let overlaps =
+            |hits: &Vec<Hit>, s: usize, e: usize| hits.iter().any(|h| h.start < e && s < h.end);
+        for d in &found.list {
+            if d.map.is_none() && overlaps(hits, d.start, d.end) {
+                continue;
+            }
+            let mut inner = SecretScanner {
+                depth: self.depth + 1,
+                ..SecretScanner::new(self.action, None)
+            };
+            let mut inner_hits = inner.scan_impl(&d.text, 0, true, true).hits;
+            inner_hits.retain(|h| {
+                let id = h.finding.rule_id.as_str();
+                definite_rule(id)
+                    && (!token_rule(id)
+                        || d.text
+                            .get(h.start..h.end)
+                            .is_some_and(|v| view_value_ok(id, v)))
+            });
+            inner_hits.sort_by_key(|h| (h.start, std::cmp::Reverse(h.prio)));
+            if d.map.is_none() {
+                if let Some(best) = inner_hits.iter().max_by_key(|h| h.prio) {
+                    let h = self.decoded_hit(best, d.form, d.start, d.end);
+                    hits.push(h);
+                }
+                continue;
+            }
+            for ih in &inner_hits {
+                let (s, e) = d.source(ih.start, ih.end);
+                if s < from || overlaps(hits, s, e) {
+                    continue;
+                }
+                let h = self.decoded_hit(ih, d.form, s, e).with_reach(d.end);
+                hits.push(h);
+            }
+        }
+        found.open_from
+    }
+
+    /// A hit on `s..e` for the hit `inner` found in a decoded reading.
+    fn decoded_hit(&self, inner: &Hit, form: crate::decoded::Form, s: usize, e: usize) -> Hit {
+        let mut f = inner.finding.clone();
+        f.evidence =
+            shield_core::truncate_evidence(&format!("{} ({} form)", f.evidence, form.label()));
+        Hit::new(s, e, inner.prio, self.act(&f.rule_id), f)
+            .with_reach(e)
+            .with_code(inner.code)
+    }
+
     fn act(&self, id: &str) -> Act {
         let action = match (id, self.entropy) {
             (
@@ -1042,6 +1163,9 @@ impl SecretScanner {
         };
         for (ri, r) in rules().iter().enumerate() {
             let start_pos = if r.group > 0 { lb_start } else { from };
+            if self.depth > 0 && !definite_rule(r.id) {
+                continue;
+            }
             let rule_cands = match &cands {
                 Some(c) if c[ri].is_empty() => continue,
                 Some(c) => Some(&c[ri][..]),
@@ -1176,6 +1300,15 @@ impl SecretScanner {
             }
         }
 
+        let marks = if self.depth == 0 {
+            crate::decoded::reversed_marks(buf, from)
+        } else {
+            Vec::new()
+        };
+        let decoded_open = self.scan_decoded(buf, from, final_, &marks, &mut hits);
+        if let Some(o) = decoded_open {
+            open_from = Some(open_from.map_or(o, |p: usize| p.min(o)));
+        }
         if !final_ && open_from.is_none() {
             // JWTs have no upper size bound worth a fixed window: hold while an
             // `eyJ...` token is still being written.
@@ -1188,6 +1321,12 @@ impl SecretScanner {
                         open_from = Some(rs + i);
                     }
                 }
+            }
+        }
+        if !final_ {
+            // an encoded or letter-spaced value may still be written
+            if let Some(o) = crate::decoded::hold_from(buf) {
+                open_from = Some(open_from.map_or(o, |p: usize| p.min(o)));
             }
         }
         if !final_ && self.entropy.is_some() {
@@ -1204,11 +1343,7 @@ impl SecretScanner {
 /// the opt-in high-entropy rule and without code-context adjustments (the
 /// caller decides the action). Overlapping hits are possible.
 pub(crate) fn find_all(text: &str) -> Vec<Hit> {
-    let mut s = SecretScanner {
-        action: DlpAction::Alert,
-        entropy: None,
-        cands: Vec::new(),
-    };
+    let mut s = SecretScanner::new(DlpAction::Alert, None);
     s.scan_impl(text, 0, true, true).hits
 }
 
@@ -1232,11 +1367,7 @@ pub fn factory_with(
     entropy: Option<HighEntropy>,
 ) -> ScanFactory<impl Fn(&InspectCtx) -> Option<Box<dyn Scanner>> + Send + Sync> {
     ScanFactory::new("dlp.secrets", holdback, move |_| {
-        Some(Box::new(SecretScanner {
-            action,
-            entropy,
-            cands: Vec::new(),
-        }))
+        Some(Box::new(SecretScanner::new(action, entropy)))
     })
 }
 
@@ -1319,11 +1450,7 @@ mod tests {
     ];
 
     fn scanner() -> SecretScanner {
-        SecretScanner {
-            action: DlpAction::Redact,
-            entropy: Some(HighEntropy::default()),
-            cands: Vec::new(),
-        }
+        SecretScanner::new(DlpAction::Redact, Some(HighEntropy::default()))
     }
 
     fn render(s: &Scan) -> String {

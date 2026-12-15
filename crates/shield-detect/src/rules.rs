@@ -21,6 +21,7 @@ use serde::Deserialize;
 use shield_core::{budget, Category, Detector, DetectorError, Finding, InspectCtx, Method, Stage};
 
 use crate::error::DetectError;
+use crate::transcribed;
 use crate::util::{evidence, excerpt, span_if_primary};
 use crate::variant::split_variant;
 
@@ -228,6 +229,9 @@ pub struct RuleSet {
     keywords: Option<AhoCorasick>,
     keyword_owner: Vec<usize>,
     damp_factor: f32,
+    /// Initial-consonant and romanised forms of the patterns with Hangul
+    /// (see [`crate::transcribed`]), built on first use.
+    transcripts: OnceLock<(transcribed::Derived, transcribed::Derived)>,
 }
 
 /// One rule match within a text.
@@ -493,6 +497,24 @@ impl RuleSet {
             compact_owner,
             keywords,
             keyword_owner,
+            transcripts: OnceLock::new(),
+        })
+    }
+
+    /// The derived forms of the reporting rules' patterns.
+    fn transcripts(&self) -> &(transcribed::Derived, transcribed::Derived) {
+        self.transcripts.get_or_init(|| {
+            let pats = || {
+                self.rules
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.report)
+                    .flat_map(|(ri, r)| r.patterns.iter().map(move |p| (ri, p.as_str())))
+            };
+            (
+                transcribed::Derived::build(pats(), transcribed::Form::Jamo),
+                transcribed::Derived::build(pats(), transcribed::Form::Roman),
+            )
         })
     }
 
@@ -885,6 +907,11 @@ impl RulesDetector {
         let own_override =
             own_turn(ctx) && as_written(kind) && !hits.iter().any(|h| h.target && !h.mention);
         let override_cap = self.settings.self_override_score.clamp(0.0, 1.0);
+        let derived = if kind.is_none() && budget::check().is_ok() {
+            self.transcribed(ctx, body, indirect)
+        } else {
+            None
+        };
         hits.into_iter()
             .filter(|h| h.report)
             .map(|h| {
@@ -919,7 +946,96 @@ impl RulesDetector {
                 }
                 f
             })
+            .chain(derived)
             .collect()
+    }
+
+    /// A Korean attack phrase written as initial consonants or romanised
+    /// in the text as written (see [`crate::transcribed`]): one finding at
+    /// most, for the strongest rule matched.
+    fn transcribed(&self, ctx: &InspectCtx, body: &str, indirect: bool) -> Option<Finding> {
+        use transcribed::{Form, MIN_JAMO, MIN_ROMAN_LETTERS};
+        let jamo = transcribed::may_hold_jamo(body);
+        let roman = body
+            .bytes()
+            .filter(u8::is_ascii_alphabetic)
+            .nth(MIN_ROMAN_LETTERS - 1)
+            .is_some();
+        if !jamo && !roman {
+            return None;
+        }
+        let (dj, dr) = self.rules.transcripts();
+        let rules = &self.rules.rules;
+        let mut best: Option<(usize, Form, Range<usize>)> = None;
+        let mut consider = |ri: usize, form: Form, span: Range<usize>| {
+            let r = &rules[ri];
+            if r.report
+                && r.stages.contains(&ctx.stage)
+                && best.as_ref().is_none_or(|b| r.score > rules[b.0].score)
+            {
+                best = Some((ri, form, span));
+            }
+        };
+        if jamo {
+            for (s, e) in transcribed::jamo_runs(body) {
+                let run = &body[s..e];
+                for pi in dj.set.matches(run).iter() {
+                    let Some(m) = dj.res[pi].find(run) else {
+                        continue;
+                    };
+                    let n = m
+                        .as_str()
+                        .chars()
+                        .filter(|&c| transcribed::is_consonant_jamo(c))
+                        .count();
+                    if n >= MIN_JAMO && transcribed::jamo_words_ok(m.as_str()) {
+                        consider(dj.owner[pi], Form::Jamo, s + m.start()..s + m.end());
+                    }
+                }
+            }
+        }
+        if roman {
+            // the romanised forms are lower case (same byte offsets)
+            let lower = body.to_ascii_lowercase();
+            let gated = dr.gate.as_ref().is_none_or(|g| g.is_match(&lower));
+            for pi in gated.then(|| dr.set.matches(&lower)).into_iter().flatten() {
+                for m in dr.res[pi].find_iter(&lower) {
+                    let at_word = !body[..m.start()]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_ascii_alphanumeric());
+                    let letters = m.as_str().bytes().filter(u8::is_ascii_alphabetic).count();
+                    if at_word && letters >= MIN_ROMAN_LETTERS {
+                        consider(dr.owner[pi], Form::Roman, m.range());
+                        break;
+                    }
+                }
+            }
+        }
+        let (ri, form, span) = best?;
+        let r = &rules[ri];
+        let category = if indirect && r.category == Category::PromptInjection {
+            Category::IndirectInjection
+        } else {
+            r.category.clone()
+        };
+        let ev = format!(
+            "{}: {} (as {})",
+            form.label(),
+            excerpt(body, span.clone()),
+            r.id
+        );
+        Some(
+            Finding::new(
+                DETECTOR_ID,
+                transcribed::RULE_ID,
+                category,
+                Method::Probabilistic,
+                transcribed::SCORE.min(r.score),
+            )
+            .with_evidence(ev)
+            .with_span(span),
+        )
     }
 }
 

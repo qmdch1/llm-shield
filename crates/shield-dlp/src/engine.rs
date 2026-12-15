@@ -152,6 +152,10 @@ pub trait Scanner: Send {
     fn on_final(&mut self, _hit: &mut Hit) -> Option<Vec<Finding>> {
         Some(Vec::new())
     }
+    /// Called with the text released after each scan, in stream order
+    /// (each char once), for scanners whose findings depend on text
+    /// before the look-behind context (a table header).
+    fn released(&mut self, _text: &str) {}
 }
 
 /// While more than this many bytes are held back (an open construct such as
@@ -348,6 +352,7 @@ impl<S: Scanner> Windowed<S> {
             cursor = h.end;
         }
         out.push_str(&self.buf[cursor..b]);
+        self.scanner.released(&self.buf[from..b]);
         if self.kind == TextKind::Markdown {
             self.code.feed(&self.buf[from..b]);
         }
@@ -467,6 +472,9 @@ impl Scanner for Boxed {
     }
     fn on_final(&mut self, hit: &mut Hit) -> Option<Vec<Finding>> {
         self.0.on_final(hit)
+    }
+    fn released(&mut self, text: &str) {
+        self.0.released(text)
     }
 }
 

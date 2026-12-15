@@ -8,7 +8,8 @@
 //!   variation selectors, sneaky bits), homoglyph/leet/diacritic fold,
 //!   misspelled attack keywords (`fuzzy`), Hanja readings / Korean keyword
 //!   typos (`ko`),
-//!   separator-stripped skeleton, newline-collapsed text (`nl`), split
+//!   separator-stripped skeleton, newline-collapsed text (`nl`), text
+//!   written one letter per line read joined (`lines`), split
 //!   camelCase / `snake_case` words (`words`), re-joined hyphen/dot-split
 //!   words (`join`), invisible characters between letters read as blanks
 //!   (`zw`; also controls, variation selectors, soft hyphens and ANSI
@@ -687,6 +688,59 @@ fn preview(s: &str) -> String {
     crate::util::mask_evidence(&p.replace(['\n', '\r'], " "))
 }
 
+/// Runs of four or more lines that hold one letter or digit each
+/// (`I\ng\nn\no\nr\ne`), joined into words; a blank line (or a line of
+/// blanks) between two such lines is a word gap. Other lines are kept.
+/// `None` without such a run.
+pub(crate) fn join_letter_lines(s: &str) -> Option<String> {
+    if !s.contains('\n') {
+        return None;
+    }
+    let lines: Vec<&str> = s.split('\n').collect();
+    let single = |l: &str| -> Option<char> {
+        let mut cs = l.trim().chars();
+        match (cs.next(), cs.next()) {
+            (Some(c), None) if uc::is_alphanumeric(c) => Some(c),
+            _ => None,
+        }
+    };
+    let mut out = String::with_capacity(s.len());
+    let mut changed = false;
+    let mut i = 0;
+    while i < lines.len() {
+        let (mut k, mut n, mut end) = (i, 0usize, i);
+        let mut joined = String::new();
+        while k < lines.len() {
+            if let Some(c) = single(lines[k]) {
+                joined.push(c);
+                n += 1;
+                k += 1;
+                end = k;
+            } else if n > 0
+                && lines[k].trim().is_empty()
+                && lines.get(k + 1).is_some_and(|l| single(l).is_some())
+            {
+                joined.push(' ');
+                k += 1;
+            } else {
+                break;
+            }
+        }
+        if n >= 4 {
+            out.push_str(&joined);
+            changed = true;
+            i = end;
+        } else {
+            out.push_str(lines[i]);
+            i += 1;
+        }
+        if i < lines.len() {
+            out.push('\n');
+        }
+    }
+    changed.then_some(out)
+}
+
 /// Collapses line breaks (and surrounding blanks) so a sentence split across
 /// lines or content parts reads as one line. A break that looks like a
 /// boundary (the line ends in sentence punctuation, the next one starts with
@@ -821,6 +875,17 @@ fn joiner_run(cs: &[char], i: usize, cut: Cut) -> Option<usize> {
 /// `previous,instructions`) into space-separated words:
 /// `IgnoreAllPrevious_instructions` -> `Ignore All Previous instructions`.
 fn split_words(s: &str) -> Option<String> {
+    split_words_with(s, false)
+}
+
+/// [`split_words`] with the elided `n'` of a one-letter word joined
+/// instead of kept (`n'ew#instructions` -> `new instructions`): a word
+/// both glued and cut after an `n'`. Other negating apostrophes stay.
+fn split_words_elided(s: &str) -> Option<String> {
+    split_words_with(s, true)
+}
+
+fn split_words_with(s: &str, elided: bool) -> Option<String> {
     let cs: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len() + 16);
     let mut changed = false;
@@ -834,6 +899,14 @@ fn split_words(s: &str) -> Option<String> {
             changed = true;
             i = j;
             continue;
+        }
+        // only the elided `n'` differs between the two readings
+        if elided {
+            if let Some(j) = joiner_run(&cs, i, Cut::Join) {
+                changed = true;
+                i = j;
+                continue;
+            }
         }
         if uc::is_uppercase(c) {
             if let Some(p) = prev {
@@ -1164,9 +1237,15 @@ impl Normalizer for ShieldNormalizer {
                 let kind = revealed("fold", &folded, primary_words());
                 add(kind, folded.clone(), &mut variants);
             }
-            // Letters separated by invisible characters: the skeleton lets
-            // the compact patterns see the words however they were cut.
-            if sc.intra_word_invisible > 0 || split_chars_re().is_match(&folded) {
+            // One letter per line, read joined (`lines` below).
+            let letter_lines = join_letter_lines(if fold_differs { &folded } else { &primary });
+            // Letters separated by invisible characters, blanks or line
+            // breaks: the skeleton lets the compact patterns see the words
+            // however they were cut.
+            if sc.intra_word_invisible > 0
+                || split_chars_re().is_match(&folded)
+                || letter_lines.is_some()
+            {
                 add("skel", skeleton(&folded), &mut variants);
             }
             // Invisible characters between letters read as blanks, then
@@ -1205,6 +1284,10 @@ impl Normalizer for ShieldNormalizer {
             if let Some(nl) = collapse_newlines(base) {
                 add("nl", nl, &mut variants);
             }
+            if let Some(j) = letter_lines {
+                let j = collapse_newlines(&j).unwrap_or(j);
+                add("lines", j, &mut variants);
+            }
             if spent() {
                 break 'variants;
             }
@@ -1218,7 +1301,15 @@ impl Normalizer for ShieldNormalizer {
                 && primary
                     .chars()
                     .any(|c| confusables::is_confusable_script(c) || is_combining_mark(c));
-            if let Some(split) = split_words(&primary) {
+            let split = split_words(&primary);
+            // A word both glued and cut after an elided `n'`
+            // (`n'ew#instructions`): the blank reading with it joined.
+            let elided = primary
+                .contains(['\'', '\u{2018}', '\u{2019}', '\u{02BC}', '`', '\u{00B4}'])
+                .then(|| split_words_elided(&primary))
+                .flatten()
+                .filter(|e| split.as_ref() != Some(e));
+            if let Some(split) = split {
                 let mut forms = vec![fold(&split)];
                 if unfolded_too {
                     forms.push(lowercase(&split));
@@ -1234,6 +1325,12 @@ impl Normalizer for ShieldNormalizer {
                         add("rejoin", r, &mut variants);
                     }
                 }
+            }
+            if let Some(e) = elided {
+                let w = fold(&e);
+                let w = collapse_newlines(&w).unwrap_or(w);
+                let kind = revealed("words", &w, primary_words());
+                add(kind, w, &mut variants);
             }
             let mut join_bases = vec![base.as_str()];
             if unfolded_too {
