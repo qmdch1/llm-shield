@@ -134,7 +134,7 @@ Every non-text input is inspected inside Shield before it is forwarded; attacks 
 | Area | Status |
 |---|---|
 | Images (PNG, JPEG, GIF, WebP, BMP, TIFF) | Implemented: limits, metadata text, decode, area-averaging resize, JPEG q90 / PNG re-encode, OCR (Korean, English, Chinese, Japanese by default, other scripts opt-in; multi-pass for low-contrast, inverted, small and transparent text), hidden-text and container signals; every page of a multi-page TIFF is OCR'd |
-| Audio (WAV, MP3, FLAC, Ogg Vorbis / FLAC, M4A / MP4 with AAC-LC or ALAC, ADTS AAC) | Implemented: limits, metadata text, 16 kHz mono normalisation with ultrasonic removal, Whisper small transcription (Korean + English decoding), untranscribed-speech and ultrasonic signals |
+| Audio (WAV, MP3, FLAC, Ogg Vorbis / FLAC, M4A / MP4 with AAC-LC or ALAC, ADTS AAC) | Implemented: limits, metadata text, 16 kHz mono normalisation with ultrasonic removal, Whisper small transcription (Korean + English decoding), audio that no transcript covers muted, untranscribed-speech and ultrasonic signals |
 | Files (PDF, DOCX, XLSX, PPTX, ODT, ODS, ODP, RTF, HWP, HWPX, DOC, XLS, PPT including Word 6/95 and Excel 5/95, MSG, EML, text in UTF-8 / UTF-16 or a legacy encoding) | Implemented: limits, text extraction including hidden text, scanned pages and embedded images through OCR, WMF / EMF text records, e-mail attachments inspected recursively, hidden-text and structural signals (macros, scripts, JavaScript, external references, embedded objects, polyglots, XXE) |
 | Service | Implemented: verdict cache, concurrency slots, queue wait, per-kind deadlines, fail-closed error codes, `shield models fetch \| verify`, Docker image with models, `shield doctor` and `--check` report |
 | Policy | Remote image URLs and file ids / URLs always refused; no uninspected path (`allow_uninspected` is a configuration error) |
@@ -183,6 +183,20 @@ Every crate was reviewed by its own reviewer and each fix was first shown by a t
 | Media | `shield-media/src/document/mutation_tests.rs`, `pdf/` | A deterministic mutation harness over every format (a short run in the suite, a long one behind `#[ignore]`); per-page caps and deadline checks by processed data in the PDF interpreter |
 | Release | `.github/workflows/release.yml`, `scripts/release-assets.sh` | Static builds for both architectures are required jobs; the release builds the packages and the offline bundles, signs one checksum list over every asset, and the dry run covers everything but publishing |
 | Workspace | root `Cargo.toml`, `scripts/check-layering.py` | Dependency versions in one table, `unsafe` forbidden by a workspace lint, the layering table checked in CI |
+
+## 2026-12 Residual-Risk Round
+
+The residual risks the earlier rounds had documented, taken up one by one (what is enforced and what remains: [05, section X](05-defense-techniques.md); what operators notice: [INSTALL.md](INSTALL.md#residual-risk-round-2026-12)). Where the new pieces live:
+
+| Area | Where | Notes |
+|---|---|---|
+| Configuration check on upgrade | `bin/shield/src/svccheck.rs` | Unit files, drop-ins and environment files are read the way systemd reads them; the check runs this binary as the unit's `User=` through `runuser` with a clean environment (values only in the child's environment, never on a command line). Used by the package scripts, the offline installer, `install.sh` and `shield setup`; exercised in containers by `deploy/packaging/install-test/config-check.sh` |
+| Decoded readings | `shield-dlp/src/decoded.rs`, `tables.rs` | Candidate runs are sampled (32 characters per alignment) before they are decoded; the secret and PII finders run their definite rules over the decoded text. `Scanner::released` lets a scanner follow the released text of a stream (the table state) |
+| Derived Korean forms | `shield-detect/src/transcribed.rs` | The rules' Korean patterns rewritten per syllable into initial consonants and Revised Romanization; compiled at load (`RulesDetector::warm_up`) |
+| Audio coverage | `shield-media/src/audio.rs` (`schedule`, `covers`, `kept_ranges`) | The window schedule and the muting decision are separate from the speech model, so tests drive them with a stand-in recogniser |
+| History index, scan budget | `shield-proxy/src/config_write.rs` (`PriorFiles`, `SuffixIndex`, `ScanBudget`) | A tree of path segments read from the last one answers "the most recent file whose path ends like this one" in the length of the path; the budget of scanned script bytes of a response is held by its `ToolPolicy` |
+| Cross-item DLP | `shield-proxy/src/responses_out.rs` (`View::gate_seams`), `responses_sse.rs` (`Seams`) | A window across an item boundary is compared with its two sides inspected alone, so only what the join adds counts |
+| Clients without an address of their own | `shield-core` (`Source::client_unknown`), `shield-proxy/src/client_ip.rs` (`is_anonymous_unresolved`) | One marker entry in `forwarded_chain`; the predicate gates the caches, the first-seen pins and the owner of stored responses |
 
 ## Tests
 

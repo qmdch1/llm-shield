@@ -73,6 +73,16 @@ Every crate was reviewed for ways past Shield, for input that crashes, hangs or 
 - **Background tasks**: the SIEM senders, the kernel-drop worker and the cluster's tasks are restarted after a panic and counted in the status; audit verification raises no false alarm while retention runs; a history database of a newer release is refused instead of written.
 - **Cluster, egress, notifications, kernel drop**: versions stamped far ahead of the clock are not adopted; forwarded bodies carry the proxy's own length and nothing is sent after a request ended; `SHIELD_NOTIFY_ALLOWED_NETS` follows the `allowed_nets` rules; `nft` is never taken from a relative `PATH` entry.
 
+A second pass took up the residual risks the audit had documented (what was closed and what remains: [docs/05, section X](docs/05-defense-techniques.md); what an installation can notice: [docs/INSTALL.md, "Residual-risk round (2026-12)"](docs/INSTALL.md#residual-risk-round-2026-12)):
+
+- **Encoded values**: secrets in base64, hex, letter-spaced or reversed form, registration and card numbers in base64 or hex, numbers in Korean digit syllables, spaced business registration numbers and names in table columns are found; the system-prompt leak check reads encoded, ROT13 and reversed responses.
+- **Detection**: text written one letter per line is read joined; Korean attack phrases written as initial consonants or romanised raise an alert-level finding (`ko.transcribed`).
+- **Media**: forwarded audio keeps only what was transcribed; document content that is not read is signalled or refused, more text locations are extracted, and PPTX text coloured like its background is hidden text; metafile text and OCR line merging are bounded.
+- **Tool calls**: tool classes no longer depend on how a tool's name is written (CamelCase, MCP namespaces); built-in Responses API calls count toward the per-response limit with function calls; the agent-config write guard follows deeper script chains, keeps older files, and judges commands fed from input and settings changed through a tool's own command; every tool definition is pinned; the integrity probe's baseline file is authenticated.
+- **The cost of checking a tool call** no longer grows with the files a conversation wrote: they are looked up through an index, and the calls of one response share a budget of scanned script bytes.
+- **Responses API**: a value split between a message and a built-in tool item does not pass whole; a retrieved response is judged with its conversation's tool context.
+- **Clients a trusted proxy does not name** are marked and share nothing Shield keeps per client; on a plain-HTTP listener without required authentication a web page cannot earn its visitor's address a probe strike; with `--url`, a `./shield.yaml` others can change names no certificate to trust.
+
 ### Upgrade notes
 
 - Back up the configuration and the data directory before upgrading (stop the service for a consistent copy of the database).
@@ -81,6 +91,8 @@ Every crate was reviewed for ways past Shield, for input that crashes, hangs or 
 - Monitoring that alerts on `/admin/status` `ok` or on `shield_degraded` now also fires when an optional component is not running.
 - After installing a new package or bundle: `shield setup --restart` (checks the configuration with the new binary as the service account, then restarts and runs the self-test). The new unit is `Type=notify`; an older unit keeps working.
 - The audit round refuses some configurations that used to load, see [docs/INSTALL.md, "Audit round (2026-12)"](docs/INSTALL.md#audit-round-2026-12). The packages and the installers of this version check the existing configuration with the new binary and say so when it is one of them; correct it before the service restarts (`shield --check --service` must end with exit status 0). With Docker, make the check yourself before `up -d` ([docs/INSTALL.md, section 6](docs/INSTALL.md#6-upgrading)).
+- With `integrity_probe.enabled`: the first start reports the earlier build's baseline file once (`integrity.state_rejected`, High), keeps it as `integrity-baseline.json.rejected.<time>` and learns the baseline again.
+- Responses API responses stored before the upgrade cannot be read back with `GET` while the tool guard is on (404); continuing them with `previous_response_id` works.
 - If the history database was created with `history.raw_encryption_key_file` already set (there is no `<db>.chain.key` file), the audit chain key is derived from that key: do not replace or remove it.
 - Existing admin tokens keep the `admin` role. Issue one token per person with the smallest role and an expiry.
 - All other new settings are off or neutral by default.

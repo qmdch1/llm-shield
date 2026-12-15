@@ -200,6 +200,7 @@ Shield 의 IP 기준 기능(IP 허용 목록, IP 별 속도 제한, IP 자동 �
 
 - `X-Forwarded-For` 는 `trusted_proxies` 에 등록된 주소에서 온 경우에만 신뢰합니다. 그 밖의 주소가 보낸 헤더는 무시합니다.
 - `X-Forwarded-For` 로 알아낸 주소에 대한 자동 차단은 1단계(가장 짧은 기간)까지만 올라갑니다. 헤더는 위조될 수 있기 때문입니다.
+- **프록시가 클라이언트 주소를 알려 주지 않으면**(`X-Forwarded-For: unknown` 처럼 주소가 아닌 값) 그 요청은 "주소를 알 수 없는 클라이언트"로 처리합니다. 이벤트의 `forwarded_chain` 첫 항목에 `client address unknown, client_ip <프록시 주소> is the trusted proxy's` 가 기록되고, 접속기록의 클라이언트 주소는 비어 있습니다. 이런 클라이언트는 IP 허용 목록을 통과하지 못하고, API 키나 사용자 식별이 없으면 저장된 응답(Responses API)을 이어 쓰거나 조회할 수 없으며(404), 검사 결과 캐시와 프리픽스 캐시를 사용하지 않습니다. 같은 프록시 뒤의 다른 클라이언트와 아무것도 공유하지 않게 하기 위한 것입니다. **프록시가 클라이언트 주소를 보내도록 설정하십시오**(Squid: `forwarded_for on`).
 - PROXY protocol 은 지원하지 않습니다.
 - 사용자 단위로 통제하려면 IP 대신 API 키(부서·시스템별)나 서명된 사용자 헤더(`auth.signed_user_secret`), JWT 를 사용하십시오. 이 값들은 로드 밸런서 구성과 무관합니다.
 

@@ -562,7 +562,11 @@ SHIELD_API_KEY=$(cat /etc/shield/secrets/client-api-key) shield doctor --self-te
 
 - 설치기는 설정 파일을 변경하지 않습니다. 유닛을 교체하면 기존 파일을 `shield.service.bak` 으로 저장합니다. 유닛의 로컬 변경은 `/etc/systemd/system/shield.service.d/` 에 두십시오.
 - 패키지 업그레이드는 서비스를 자동으로 재시작하지 않습니다.
-- 변경된 기본값과 동작은 [docs/INSTALL.md 6장](../INSTALL.md#6-upgrading)(영문)에서 확인하십시오.
+- 변경된 기본값과 동작은 [docs/INSTALL.md 6장](../INSTALL.md#6-upgrading)(영문)에서 확인하십시오. 이번 버전에서 업그레이드 직후 눈에 띄는 것은 다음과 같습니다.
+  - 무결성 점검(`integrity_probe`)을 켠 경우, 첫 기동 때 이전 버전의 기준선 파일이 `integrity-baseline.json.rejected.<시각>` 으로 옮겨지고 높음 등급 이벤트(`integrity.state_rejected`)가 한 번 발생하며 기준선을 다시 학습합니다. 정상 동작이며, 이후에 같은 이벤트가 다시 나오면 파일이 외부에서 변경된 것입니다.
+  - 업그레이드 전에 저장된 Responses API 응답은 도구 호출 가드가 켜져 있는 동안 `GET` 으로 조회되지 않습니다(404). `previous_response_id` 로 이어 쓰는 것은 그대로 됩니다.
+  - 음성 입력은 전사된 구간만 모델에 전달하고 나머지(음악, 잡음, 긴 공백)는 무음으로 바꿉니다.
+  - 에이전트의 도구 호출 중 `systemctl enable`, 편집기 확장 설치(`code --install-extension`), `launchctl load` 등은 기본 설정에서 차단됩니다. 허용하려면 `tool_guard.config_write_guard.allow_patterns` 에 경로를 등록하십시오(예: `etc/systemd/system/nginx*`).
 
 ### 9.2 롤백 [root · 변경]
 

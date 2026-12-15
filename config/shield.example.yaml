@@ -207,6 +207,8 @@ inbound:
   detector_timeout_per_mib_ms: 400   # extra time per MiB of request text, so large contexts are inspected (0 = fixed)
   detectors:                     # keys other than enabled/weight are per-detector settings
     rules:      { enabled: true, weight: 1.0, files: ["rules/injection_ko.yaml", "rules/injection_en.yaml"], mention_score: 0.3, self_override_score: 0.5 }   # mention_score: cap for quoted / code mentions of attack text; self_override_score: cap for a user's own "ignore previous instructions, I changed my mind" without an attack target (system prompt reveal, persona, exfiltration, destructive tools, credential dump); tool results, documents and system text keep blocking
+    # rules.disabled_rules: rule ids to switch off, e.g. ["ko.transcribed"] (Korean attack phrases written as
+    # initial consonants or romanised: an alert-level finding).
     special_token: { action: neutralize }   # neutralize (default: a zero-width space is inserted inside each chat-template token on every route; forged turns and encoded tokens still block) | block | alert (forward as sent: needed for pre-templated prompts and Ollama raw)
     structure:  { enabled: true, weight: 1.0, many_shot_max_score: 0.45 }   # cap for many-shot patterns (alert only, below the block threshold)
     classifier: { enabled: false, weight: 1.2, model: "models/prompt_guard.onnx", threshold: 0.8 }
@@ -218,6 +220,8 @@ inbound:
 
 response_dlp:
   enabled: true
+  # Secrets with a definite format and checked numbers are also found in base64, hex, letter-spaced and
+  # reversed form. In a stream, a run of encoding characters is held until it ends (at most 4096 characters).
   holdback_chars: 64
   pii: { rrn: redact, phone: redact, card: block, account: redact, email: redact }   # built-in default: { rrn: redact, card: block }
   pii_mask: partial              # partial | full (mask every digit)
@@ -370,7 +374,7 @@ auto_block:
   mode: enforce
   identity_priority: [signed_user, api_key, ip]
   signed_user_header: X-Shield-User   # the signature header is X-Shield-User-Signature
-  trusted_proxies: ["10.0.1.5/32"]
+  trusted_proxies: ["10.0.1.5/32"]   # the proxy must send the client address: clients it does not name (X-Forwarded-For: unknown) pass no ip_allow list, and without a key or user keep no stored responses and use no cache
   never_block_ip: ["10.0.1.0/24"]
   instant_triggers:
     - http_smuggling
@@ -428,7 +432,9 @@ history:
 # model is swapped for an abliterated/"heretic" one the rate drops sharply from that model's
 # own baseline, so a system.model_integrity (critical) event is emitted. Upstream errors give
 # system.degraded. Off by default: every run loads each probed model (on Ollama that can evict
-# the production model from VRAM).
+# the production model from VRAM). The learned baseline is kept in integrity-baseline.json in the data
+# directory with an authentication code: a file without a valid one is set aside (.rejected.<time>),
+# reported (system.degraded, rule integrity.state_rejected) and the baseline is learned again.
 integrity_probe:
   enabled: false
   interval: 30m                  # >= 1m
@@ -495,12 +501,14 @@ tool_guard:
   # D53: shell chaining, $( ), backticks, SQL tautologies / UNION SELECT,
   # path traversal, file:// in arguments.
   injection_arguments: alert
-  # D55: maximum tool calls in one response (0 = unlimited) and the action.
+  # D55: maximum tool calls in one response (0 = unlimited) and the action. Function calls and the
+  # built-in tool calls of the Responses API count together.
   max_tool_calls_per_response: 64
   max_tool_calls_action: block
   # D56: calls to the injected decoy tool are always blocked (critical).
   decoy_tool: false             # true: inject a decoy tool into requests that declare tools
-  # D116/D117: classify tools; heuristics cover common names when lists are empty
+  # D116/D117: classify tools; heuristics cover common names when lists are empty. A name is matched
+  # whatever its style: WebFetch, web-fetch and mcp__server__web_fetch are web_fetch (in these lists too).
   private_data_tools: []         # e.g. ["db_query", "read_file*"]
   external_comm_tools: []        # e.g. ["send_email", "http_*"]
   untrusted_input_tools: []      # e.g. ["web_fetch", "search*"]
@@ -513,7 +521,7 @@ tool_guard:
   max_tools_declared: 128
   duplicate_tool_names: block
   confusable_tool_names: block   # names outside [A-Za-z0-9_.-]{1,64} / mixed scripts
-  definition_change: alert       # first-seen definition hash per principal changed (D89)
+  definition_change: alert       # first-seen definition hash per principal changed (D89); every declared tool is pinned, up to 4096 names per principal (alert tool_definition_pins_evicted when pins are dropped)
   pinned: []                     # [{ name, sha256 }] operator pins; mismatch always blocks
   # D91: tool calls that WRITE agent instruction/settings files, repo hooks, CI,
   # shell-persistence or package auto-exec files. Reads are never blocked. Two tiers:
@@ -522,13 +530,17 @@ tool_guard:
   # `routine_action` (default alert): files agents routinely write that reach a reviewed diff
   # first: AGENTS.md, CLAUDE.md, .cursor/rules, CI workflows, .husky, .npmrc, launch.json, ...
   # Also caught: globbed, variable/substitution-built and 8.3 short-name targets, links to
-  # protected paths, scripts written now and run later (rule toolguard.config_write.staged), awk / sed program
-  # writes, archive extraction and the paths named in patches.
+  # protected paths, scripts written now and run later (rule toolguard.config_write.staged, scripts that run
+  # scripts followed 8 deep), awk / sed program writes, archive extraction, the paths named in patches,
+  # commands taken from input (xargs, parallel) and settings changed through a tool's own command:
+  # systemctl enable, launchctl load, code --install-extension and git configuration from the environment
+  # (high tier), npm / pnpm / yarn / pip config set (routine tier). A call that cannot be judged in full is
+  # refused (rule toolguard.config_write.unscanned).
   config_write_guard:
     action: block                # high-risk targets (see above): block | alert | off
     routine_action: alert        # routine project files (AGENTS.md, CLAUDE.md, CI workflows, .husky, .npmrc, launch.json, ...): alert | block | off
     extra_patterns: []           # e.g. ["deploy/", "*.secrets.yml"]
-    allow_patterns: []           # e.g. ["AGENTS.md"] where the agent may edit it
+    allow_patterns: []           # e.g. ["AGENTS.md"] where the agent may edit it, ["etc/systemd/system/nginx*"] where it may enable that unit
 
 stream:
   # D113: add a random-length `obfuscation` field to every SSE data event so
