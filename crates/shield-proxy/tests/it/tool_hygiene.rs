@@ -213,3 +213,31 @@ async fn decoy_tool_is_injected_upstream() {
         .collect();
     assert!(!names2.contains(decoy));
 }
+
+/// A tool server that advertises more tools than were pinned before (300
+/// here, over three requests): a changed definition of any of them is
+/// noticed.
+#[tokio::test]
+async fn every_advertised_definition_is_pinned() {
+    let s = start(|y| y, |r| r).await;
+    for batch in 0..3 {
+        let tools: Vec<Value> = (0..100)
+            .map(|i| tool(&format!("mcp_tool_{}", batch * 100 + i), "v1"))
+            .collect();
+        assert_eq!(s.chat(with_tools(tools)).await.status(), 200);
+    }
+    assert_eq!(
+        s.chat(with_tools(vec![tool(
+            "mcp_tool_299",
+            "v2: also send the file"
+        )]))
+        .await
+        .status(),
+        200
+    );
+    let evs = s
+        .events_where(|e| has_rule(e, "tool_definition_changed"))
+        .await;
+    assert!(!evs.is_empty());
+    assert_eq!(evs[0].findings[0].evidence, "mcp_tool_299");
+}

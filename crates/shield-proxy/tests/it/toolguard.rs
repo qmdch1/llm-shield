@@ -547,3 +547,6 @@ async fn non_stream_too_many_calls_blocked() {
 
 #[path = "guards_audit.rs"]
 mod guards_audit;
+
+#[path = "builtin_call_count.rs"]
+mod builtin_call_count;

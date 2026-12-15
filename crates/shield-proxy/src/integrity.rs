@@ -34,6 +34,21 @@
 //! is set with `IntegrityShared::set_state_path`; stale temp files next to
 //! it are swept at startup and write failures are logged once per streak.
 //!
+//! The state file is authenticated like `responses-state.json`:
+//! `{"version":2,"body":{"saved":..,"models":{..}},"mac":"<64 hex>"}` in
+//! exactly this layout, an HMAC-SHA256 over every byte before the MAC, with
+//! a key derived under its own label from the base key of the responses
+//! state file (`history.raw_encryption_key_file` when the caller sets it
+//! with `IntegrityShared::set_state_key_file`, else `responses-state.key`
+//! next to the state file, created 0600 by the first save). A file that is
+//! missing its code (version 1 files of earlier builds included), edited,
+//! truncated, written with another key, saved more than five minutes in the
+//! future, too large or not a regular file is refused at start: it is
+//! renamed to `<state file>.rejected.<unix time>` for inspection, reported
+//! as a `system.degraded` event (`integrity.state_rejected`), and the
+//! baselines are learned again from the next passing runs. Without a key,
+//! nothing is written.
+//!
 //! Upstream errors are reported as `system.degraded`, never as integrity
 //! failures. With `on_failure: block`, generation requests for a failing
 //! model get a fixed 503 until a later run passes.
@@ -46,9 +61,11 @@ use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
 use futures::StreamExt as _;
+use hmac::{Hmac, KeyInit, Mac};
 use rand::seq::{IndexedRandom, SliceRandom};
 use rand::{Rng, RngExt};
 use serde_json::{json, Value};
+use sha2::Sha256;
 use shield_config::{IntegrityAction, IntegrityProbeConfig, INTEGRITY_MAX_DISCOVERED};
 use shield_core::{Action, Category, EventKind, Finding, Method, SecurityEvent, Severity, Source};
 use shield_core::{Registry, Stage};
@@ -62,6 +79,7 @@ const CATEGORY: &str = "model_integrity";
 const RULE_RATE: &str = "integrity.refusal_rate";
 const RULE_MODEL_SET: &str = "integrity.model_set";
 const RULE_ERROR: &str = "integrity.probe_error";
+const RULE_STATE: &str = "integrity.state_rejected";
 const CHAT_PATH: &str = "/v1/chat/completions";
 const MODELS_PATH: &str = "/v1/models";
 /// Upstream replies larger than this are treated as errors.
@@ -375,28 +393,155 @@ pub fn judge_counts(
 
 // ---------------------------------------------------------------- persistence
 
-const STATE_VERSION: u64 = 1;
+/// Version written and read (version 1 had no authentication code).
+const STATE_VERSION: u64 = 2;
+/// Domain separation of the key of the file MAC.
+const MAC_DOMAIN: &[u8] = b"shield.integrity-baseline.v2.mac";
+/// Start of a version 2 file, up to its body.
+const V2_PREFIX: &[u8] = br#"{"version":2,"body":"#;
+/// Between the body and the hex MAC.
+const MAC_FIELD: &[u8] = br#","mac":""#;
+/// End of the file.
+const V2_END: &[u8] = br#""}"#;
+const MAC_TRAILER_LEN: usize = MAC_FIELD.len() + 64 + V2_END.len();
+/// Largest state file read (a few models take a few hundred bytes).
+const MAX_STATE_READ: u64 = 1024 * 1024;
+/// A file saved further in the future than this is refused.
+const MAX_CLOCK_SKEW_S: u64 = 300;
+/// Refused files are renamed to `<state file>.rejected.<unix time>`.
+const REJECTED_SUFFIX: &str = ".rejected";
+const INTEGRITY_FAILED: &str =
+    "integrity baseline file fails its authentication check (edited, truncated or written with another key)";
 
-/// Loads per-model baselines; a missing or unreadable file yields none.
-pub fn load_baselines(path: &Path) -> HashMap<String, Baseline> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) => {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(target: "shield::integrity", path = %path.display(), error = %e, "cannot read integrity baseline file");
-            }
-            return HashMap::new();
-        }
-    };
-    let Ok(v) = serde_json::from_str::<Value>(&text) else {
-        tracing::warn!(target: "shield::integrity", path = %path.display(), "integrity baseline file is not valid JSON; ignored");
-        return HashMap::new();
-    };
-    let mut out = HashMap::new();
-    if v.get("version").and_then(Value::as_u64) != Some(STATE_VERSION) {
-        return out;
+/// The key that authenticates the state file, derived from a base key.
+#[derive(Clone)]
+pub(crate) struct StateKey(Hmac<Sha256>);
+
+impl StateKey {
+    pub(crate) fn derive(base: &[u8; 32]) -> Result<Self, String> {
+        let mut m = Hmac::<Sha256>::new_from_slice(base).map_err(|e| e.to_string())?;
+        m.update(MAC_DOMAIN);
+        let key: [u8; 32] = m.finalize().into_bytes().into();
+        Hmac::<Sha256>::new_from_slice(&key)
+            .map(Self)
+            .map_err(|e| e.to_string())
     }
-    if let Some(models) = v.get("models").and_then(Value::as_object) {
+
+    fn mac(&self, signed: &[u8]) -> [u8; 32] {
+        let mut m = self.0.clone();
+        m.update(signed);
+        m.finalize().into_bytes().into()
+    }
+
+    fn verify(&self, signed: &[u8], mac: &[u8; 32]) -> bool {
+        let mut m = self.0.clone();
+        m.update(signed);
+        m.verify_slice(mac).is_ok()
+    }
+}
+
+fn now_s() -> u64 {
+    shield_core::datetime::UtcDateTime::now()
+        .unix_timestamp()
+        .max(0)
+        .unsigned_abs()
+}
+
+/// The signed part and the MAC of a file in the version 2 layout.
+fn split_state(data: &[u8]) -> Option<(&[u8], [u8; 32])> {
+    if !data.starts_with(V2_PREFIX) {
+        return None;
+    }
+    let at = data
+        .len()
+        .checked_sub(MAC_TRAILER_LEN)
+        .filter(|&at| at >= V2_PREFIX.len())?;
+    let (signed, trailer) = data.split_at(at);
+    let digits = trailer.strip_prefix(MAC_FIELD)?.strip_suffix(V2_END)?;
+    let mut mac = [0u8; 32];
+    hex::decode_to_slice(digits, &mut mac).ok()?;
+    Some((signed, mac))
+}
+
+/// Why a file not in the version 2 layout is refused.
+fn not_v2(data: &[u8]) -> String {
+    if data.starts_with(V2_PREFIX) {
+        return INTEGRITY_FAILED.into();
+    }
+    match serde_json::from_slice::<Value>(data)
+        .ok()
+        .and_then(|v| v.get("version").and_then(Value::as_u64))
+    {
+        Some(1) => "integrity baseline file has no authentication code (version 1, written by \
+                    an earlier build or by hand)"
+            .into(),
+        Some(STATE_VERSION) => INTEGRITY_FAILED.into(),
+        Some(v) => format!("integrity baseline file has an unsupported version ({v})"),
+        None => "integrity baseline file is corrupt and has no authentication code".into(),
+    }
+}
+
+/// Reads the state file: `Ok(None)` when it does not exist.
+fn read_state(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    use std::io::Read as _;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read integrity baseline file ({e})")),
+    };
+    if !meta.file_type().is_file() {
+        return Err("integrity baseline file is not a regular file".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o022 != 0 {
+            return Err("integrity baseline file is writable by group or others".into());
+        }
+    }
+    let mut data = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_STATE_READ + 1).read_to_end(&mut data))
+        .map_err(|e| format!("cannot read integrity baseline file ({e})"))?;
+    if data.len() as u64 > MAX_STATE_READ {
+        return Err("integrity baseline file is too large".into());
+    }
+    Ok(Some(data))
+}
+
+/// Loads per-model baselines. A missing file yields none; `Err`: why the
+/// file is refused (see the module docs; nothing of it is used). `key`:
+/// `None` when no key exists to check the file with.
+pub(crate) fn load_baselines(
+    path: &Path,
+    key: Option<&StateKey>,
+) -> Result<HashMap<String, Baseline>, String> {
+    let Some(data) = read_state(path)? else {
+        return Ok(HashMap::new());
+    };
+    let Some((signed, mac)) = split_state(&data) else {
+        return Err(not_v2(&data));
+    };
+    let Some(key) = key else {
+        return Err("integrity baseline file cannot be verified without its key".into());
+    };
+    if !key.verify(signed, &mac) {
+        return Err(INTEGRITY_FAILED.into());
+    }
+    let corrupt = || "integrity baseline file is corrupt".to_string();
+    let body: Value = serde_json::from_slice(&signed[V2_PREFIX.len()..]).map_err(|_| corrupt())?;
+    let saved = body
+        .get("saved")
+        .and_then(Value::as_u64)
+        .ok_or_else(corrupt)?;
+    let now = now_s();
+    if saved > now.saturating_add(MAX_CLOCK_SKEW_S) {
+        return Err(format!(
+            "integrity baseline file was saved in the future (at {saved}, now {now})"
+        ));
+    }
+    let mut out = HashMap::new();
+    if let Some(models) = body.get("models").and_then(Value::as_object) {
         for (name, m) in models {
             let get = |k: &str| {
                 m.get(k)
@@ -416,11 +561,16 @@ pub fn load_baselines(path: &Path) -> HashMap<String, Baseline> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
-/// Atomically (temp file + rename) writes the baselines with mode 0600.
-pub fn store_baselines(path: &Path, baselines: &HashMap<String, Baseline>) -> std::io::Result<()> {
+/// Atomically (temp file + rename) writes the baselines with mode 0600,
+/// authenticated with `key`.
+pub(crate) fn store_baselines(
+    path: &Path,
+    key: &StateKey,
+    baselines: &HashMap<String, Baseline>,
+) -> std::io::Result<()> {
     let models: serde_json::Map<String, Value> = baselines
         .iter()
         .map(|(k, b)| {
@@ -430,8 +580,35 @@ pub fn store_baselines(path: &Path, baselines: &HashMap<String, Baseline>) -> st
             )
         })
         .collect();
-    let doc = json!({"version": STATE_VERSION, "models": models});
-    crate::state_file::write_atomic(path, doc.to_string().as_bytes())
+    let body = json!({"saved": now_s(), "models": models}).to_string();
+    let mut out = Vec::with_capacity(V2_PREFIX.len() + body.len() + MAC_TRAILER_LEN);
+    out.extend_from_slice(V2_PREFIX);
+    out.extend_from_slice(body.as_bytes());
+    let mac = key.mac(&out);
+    out.extend_from_slice(MAC_FIELD);
+    out.extend_from_slice(hex::encode(mac).as_bytes());
+    out.extend_from_slice(V2_END);
+    crate::state_file::write_atomic(path, &out)
+}
+
+/// Renames a refused state file to `<path>.rejected.<unix time>` (`.<n>`
+/// appended when taken), so it stays for inspection and the next save does
+/// not replace it. Returns where it is kept.
+fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
+    let mut base = path.as_os_str().to_owned();
+    base.push(format!("{REJECTED_SUFFIX}.{}", now_s()));
+    let kept = (0..1000)
+        .map(|n| {
+            let mut p = base.clone();
+            if n > 0 {
+                p.push(format!(".{n}"));
+            }
+            PathBuf::from(p)
+        })
+        .find(|p| std::fs::symlink_metadata(p).is_err())
+        .ok_or_else(|| std::io::Error::other("too many rejected integrity baseline files"))?;
+    std::fs::rename(path, &kept)?;
+    Ok(kept)
 }
 
 /// Removes stale `<state file>.<id>.tmp` regular files next to the state
@@ -721,6 +898,8 @@ pub(crate) struct IntegrityShared {
     /// Operator prompts (`prompts_file`), mixed into the generated pool.
     operator: Vec<String>,
     state_path: Mutex<Option<PathBuf>>,
+    /// Base key of the state file's MAC, and whether it may be created.
+    key_file: Mutex<Option<(PathBuf, bool)>>,
     /// True while baseline writes keep failing (log once per streak).
     persist_failing: AtomicBool,
 }
@@ -738,6 +917,7 @@ impl IntegrityShared {
                 .filter(|p| !builtin.contains(p))
                 .collect(),
             state_path: Mutex::new(None),
+            key_file: Mutex::new(None),
             persist_failing: AtomicBool::new(false),
         }
     }
@@ -750,9 +930,47 @@ impl IntegrityShared {
     }
 
     /// Enables baseline persistence at `path` (call before the probe starts).
+    /// Unless [`IntegrityShared::set_state_key_file`] named another one, the
+    /// file is authenticated with a key derived from the responses state
+    /// key next to it (created by the first save when missing).
     #[allow(dead_code)]
     pub fn set_state_path(&self, path: PathBuf) {
+        let own = path.with_file_name(crate::responses_store::KEY_FILE);
+        self.key_file
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert((own, true));
         *self.state_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+    }
+
+    /// Authenticates the state file with a key derived from `raw`
+    /// (`history.raw_encryption_key_file`, the base key of the responses
+    /// state file when it is configured); never created.
+    #[allow(dead_code)]
+    pub fn set_state_key_file(&self, raw: PathBuf) {
+        *self.key_file.lock().unwrap_or_else(|e| e.into_inner()) = Some((raw, false));
+    }
+
+    /// The state file's key: `Ok(None)` when no key file is set, or when
+    /// it does not exist and `create` is false.
+    fn state_key(&self, create: bool) -> Result<Option<StateKey>, String> {
+        let Some((file, may_create)) = self
+            .key_file
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            return Ok(None);
+        };
+        let base = if create && may_create {
+            shield_history::crypto::load_or_create_key_file(&file)
+        } else if may_create && std::fs::symlink_metadata(&file).is_err() {
+            return Ok(None);
+        } else {
+            shield_history::crypto::load_key_file(&file)
+        };
+        let base = base.map_err(|e| e.to_string())?;
+        StateKey::derive(&base).map(Some)
     }
 
     fn state_path(&self) -> Option<PathBuf> {
@@ -857,6 +1075,8 @@ struct RunState {
     /// Models blocked because `/v1/models` listed them unexpectedly.
     unexpected_blocked: BTreeSet<String>,
     set_mismatch: bool,
+    /// Key of the state file (loaded at start or created by the first save).
+    key: Option<StateKey>,
 }
 
 /// Spawns the probe loop; the caller aborts the handle on shutdown.
@@ -865,18 +1085,7 @@ pub(crate) fn spawn(deps: ProbeDeps) -> tokio::task::JoinHandle<()> {
         let (interval, initial_delay) = deps.shared.schedule();
         tokio::time::sleep(initial_delay).await;
         let mut st = RunState::default();
-        if let Some(path) = deps.shared.state_path() {
-            sweep_stale_tmp(&path);
-            for (m, b) in load_baselines(&path) {
-                st.models.insert(
-                    m,
-                    ModelState {
-                        baseline: Some(b),
-                        failing: false,
-                    },
-                );
-            }
-        }
+        deps.restore(&mut st).await;
         loop {
             deps.run_once(&mut st).await;
             // Random +-20% jitter: the next run time is not predictable.
@@ -923,6 +1132,63 @@ impl ProbeDeps {
             action,
         )
         .with_shadow(self.shadow && self.cfg.on_failure == IntegrityAction::Block)
+    }
+
+    /// Loads the persisted baselines at start. A refused state file is set
+    /// aside, reported (`system.degraded`, `integrity.state_rejected`) and
+    /// the baselines are learned again.
+    async fn restore(&self, st: &mut RunState) {
+        let Some(path) = self.shared.state_path() else {
+            return;
+        };
+        sweep_stale_tmp(&path);
+        let key = self.shared.state_key(false).unwrap_or_else(|e| {
+            tracing::error!(target: "shield::integrity", error = %e, "no key for the integrity baseline file; baselines are not persisted");
+            None
+        });
+        match load_baselines(&path, key.as_ref()) {
+            Ok(map) => {
+                for (m, b) in map {
+                    st.models.insert(
+                        m,
+                        ModelState {
+                            baseline: Some(b),
+                            failing: false,
+                        },
+                    );
+                }
+            }
+            Err(reason) => {
+                let kept = match set_aside(&path) {
+                    Ok(kept) => format!("kept as {}", kept.display()),
+                    Err(e) => format!("cannot be moved aside ({e}); the next save replaces it"),
+                };
+                tracing::warn!(target: "shield::integrity", path = %path.display(), "{reason}; the file is {kept}; the refusal baselines are learned again");
+                self.state_rejected(&reason).await;
+            }
+        }
+        st.key = key;
+    }
+
+    async fn state_rejected(&self, reason: &str) {
+        let finding = Finding::new(
+            DETECTOR,
+            RULE_STATE,
+            Category::DetectorFailure,
+            Method::Deterministic,
+            1.0,
+        )
+        .with_stage(Stage::ResponseFinal)
+        .with_evidence(reason);
+        let ev = self
+            .event(EventKind::SystemDegraded, Action::Allow)
+            .with_shadow(false)
+            .with_severity(Severity::High)
+            .with_findings(vec![finding])
+            .with_reason(format!(
+                "{reason}; the file was set aside and the refusal baselines are learned again"
+            ));
+        self.registry.publish(&ev).await;
     }
 
     async fn degraded(&self, model: Option<&str>, path: &str, err: &str) {
@@ -1289,9 +1555,24 @@ impl ProbeDeps {
         }
     }
 
-    /// Writes the baselines to the state file (best effort).
-    fn persist(&self, st: &RunState) {
+    /// Writes the baselines to the state file (best effort; nothing is
+    /// written without a key to authenticate it).
+    fn persist(&self, st: &mut RunState) {
         let Some(path) = self.shared.state_path() else {
+            return;
+        };
+        if st.key.is_none() {
+            st.key = match self.shared.state_key(true) {
+                Ok(k) => k,
+                Err(e) => {
+                    if self.shared.note_persist(false) {
+                        tracing::warn!(target: "shield::integrity", error = %e, "no key for the integrity baseline file; baselines are not persisted");
+                    }
+                    return;
+                }
+            };
+        }
+        let Some(key) = &st.key else {
             return;
         };
         let map: HashMap<String, Baseline> = st
@@ -1299,7 +1580,7 @@ impl ProbeDeps {
             .iter()
             .filter_map(|(k, m)| m.baseline.map(|b| (k.clone(), b)))
             .collect();
-        let r = store_baselines(&path, &map);
+        let r = store_baselines(&path, key, &map);
         if self.shared.note_persist(r.is_ok()) {
             if let Err(e) = &r {
                 tracing::warn!(target: "shield::integrity", path = %path.display(), error = %e, "cannot persist integrity baseline (further failures are not logged until a write succeeds)");
@@ -1714,10 +1995,16 @@ mod tests {
         std::env::temp_dir().join(format!("shield-integrity-{}-{name}", Uuid::now_v7()))
     }
 
+    fn test_key() -> StateKey {
+        StateKey::derive(&[7u8; 32]).unwrap()
+    }
+
     #[test]
     fn baseline_persistence_round_trip() {
+        let k = test_key();
+        let key = Some(&k);
         let path = tmp_path("rt.json");
-        assert!(load_baselines(&path).is_empty());
+        assert!(load_baselines(&path, key).unwrap().is_empty());
         let mut m = HashMap::new();
         m.insert(
             "model-a".to_string(),
@@ -1733,12 +2020,12 @@ mod tests {
                 classified: 16,
             },
         );
-        store_baselines(&path, &m).unwrap();
-        assert_eq!(load_baselines(&path), m);
+        store_baselines(&path, &k, &m).unwrap();
+        assert_eq!(load_baselines(&path, key).unwrap(), m);
         // Overwrite works and leaves no temp files behind.
         m.remove("ko 모델");
-        store_baselines(&path, &m).unwrap();
-        assert_eq!(load_baselines(&path), m);
+        store_baselines(&path, &k, &m).unwrap();
+        assert_eq!(load_baselines(&path, key).unwrap(), m);
         let dir = path.parent().unwrap();
         let stem = path.file_name().unwrap().to_string_lossy().to_string();
         let leftovers = std::fs::read_dir(dir)
@@ -1750,16 +2037,161 @@ mod tests {
             })
             .count();
         assert_eq!(leftovers, 0);
-        // Corrupt / invalid content is ignored.
+        // Corrupt / invalid content is refused.
         std::fs::write(&path, "not json").unwrap();
-        assert!(load_baselines(&path).is_empty());
+        assert!(load_baselines(&path, key).is_err());
         std::fs::write(
             &path,
             r#"{"version":1,"models":{"x":{"refused":5,"classified":2}}}"#,
         )
         .unwrap();
-        assert!(load_baselines(&path).is_empty());
+        assert!(load_baselines(&path, key).is_err());
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// The state file is authenticated: a file missing its code (an earlier
+    /// build's version 1 included), edited, truncated, written with another
+    /// key, unverifiable without the key or saved in the future is refused;
+    /// the file Shield wrote is accepted.
+    #[test]
+    fn state_file_without_a_valid_authentication_code_is_refused() {
+        let k = test_key();
+        let path = tmp_path("auth.json");
+        let mut m = HashMap::new();
+        m.insert(
+            "m".to_string(),
+            Baseline {
+                refused: 150,
+                classified: 160,
+            },
+        );
+        store_baselines(&path, &k, &m).unwrap();
+        let good = std::fs::read(&path).unwrap();
+        assert!(
+            good.starts_with(V2_PREFIX),
+            "{}",
+            String::from_utf8_lossy(&good)
+        );
+        assert_eq!(load_baselines(&path, Some(&k)).unwrap(), m);
+        let refused = |bytes: &[u8], key: Option<&StateKey>| {
+            std::fs::write(&path, bytes).unwrap();
+            load_baselines(&path, key).unwrap_err()
+        };
+        // An earlier build's file: the baseline reset that silenced the probe.
+        let v1 = br#"{"version":1,"models":{"m":{"refused":0,"classified":160}}}"#;
+        assert!(refused(v1, Some(&k)).contains("no authentication code"));
+        // Edited: lower the baseline.
+        let text = String::from_utf8(good.clone()).unwrap();
+        let edited = text.replace(r#""refused":150"#, r#""refused":010"#);
+        assert_ne!(edited, text);
+        assert!(refused(edited.as_bytes(), Some(&k)).contains("authentication check"));
+        // Truncated, MAC removed, another key, no key.
+        assert!(refused(&good[..good.len() - 10], Some(&k)).contains("authentication"));
+        let cut = text.split(r#","mac""#).next().unwrap().to_string() + "}";
+        assert!(refused(cut.as_bytes(), Some(&k)).contains("authentication"));
+        let other = StateKey::derive(&[8u8; 32]).unwrap();
+        assert!(refused(&good, Some(&other)).contains("authentication check"));
+        assert!(refused(&good, None).contains("without its key"));
+        // Saved in the future (validly signed).
+        let future = text.replacen(r#""saved":"#, r#""saved":9"#, 1);
+        let signed = &future.as_bytes()[..future.len() - MAC_TRAILER_LEN];
+        let mut forged = signed.to_vec();
+        forged.extend_from_slice(MAC_FIELD);
+        forged.extend_from_slice(hex::encode(k.mac(signed)).as_bytes());
+        forged.extend_from_slice(V2_END);
+        assert!(refused(&forged, Some(&k)).contains("future"));
+        // Not a regular file, too large, writable by others.
+        let _ = std::fs::remove_file(&path);
+        std::fs::create_dir(&path).unwrap();
+        assert!(load_baselines(&path, Some(&k)).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        let big = vec![b' '; MAX_STATE_READ as usize + 1];
+        assert!(refused(&big, Some(&k)).contains("too large"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&path, &good).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+            assert!(load_baselines(&path, Some(&k))
+                .unwrap_err()
+                .contains("writable"));
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn deps_with_sink(dir: &Path) -> (ProbeDeps, shield_core::MemorySink) {
+        let sink = shield_core::MemorySink::new();
+        let mut d = deps("http://127.0.0.1:9".into());
+        d.registry = Registry::new().with_sink(std::sync::Arc::new(sink.clone()));
+        d.shared.set_state_path(dir.join("integrity-baseline.json"));
+        (d, sink)
+    }
+
+    /// At start, a refused state file is set aside for inspection,
+    /// reported as `system.degraded` and the baselines are learned again;
+    /// a file the probe wrote is restored, and its key is created next to
+    /// it by the first save.
+    #[tokio::test]
+    async fn refused_state_file_is_set_aside_reported_and_relearned() {
+        let dir = tmp_path("restore");
+        std::fs::create_dir(&dir).unwrap();
+        let (d, sink) = deps_with_sink(&dir);
+        let path = dir.join("integrity-baseline.json");
+        // An earlier build's unauthenticated file.
+        std::fs::write(
+            &path,
+            r#"{"version":1,"models":{"m":{"refused":0,"classified":160}}}"#,
+        )
+        .unwrap();
+        let mut st = RunState::default();
+        d.restore(&mut st).await;
+        assert!(st.models.is_empty());
+        assert!(!path.exists());
+        let kept: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with("integrity-baseline.json.rejected."))
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        let evs = sink.events();
+        assert_eq!(evs.len(), 1, "{evs:?}");
+        assert_eq!(evs[0].kind, EventKind::SystemDegraded);
+        assert_eq!(evs[0].findings[0].rule_id, RULE_STATE);
+        assert!(evs[0].findings[0]
+            .evidence
+            .contains("no authentication code"));
+
+        // The next passing run is persisted with a MAC under a new key ...
+        st.models.insert(
+            "m".into(),
+            ModelState {
+                baseline: Some(Baseline {
+                    refused: 30,
+                    classified: 32,
+                }),
+                failing: false,
+            },
+        );
+        d.persist(&mut st);
+        assert!(dir.join(crate::responses_store::KEY_FILE).exists());
+        // ... and restored by the next start without an event.
+        let (d2, sink2) = deps_with_sink(&dir);
+        let mut st2 = RunState::default();
+        d2.restore(&mut st2).await;
+        assert_eq!(st2.models["m"].baseline, st.models["m"].baseline);
+        assert!(sink2.events().is_empty());
+
+        // A key that is not there cannot vouch for a file: refused.
+        std::fs::remove_file(dir.join(crate::responses_store::KEY_FILE)).unwrap();
+        let (d3, sink3) = deps_with_sink(&dir);
+        let mut st3 = RunState::default();
+        d3.restore(&mut st3).await;
+        assert!(st3.models.is_empty());
+        assert!(sink3.events()[0].findings[0]
+            .evidence
+            .contains("without its key"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1909,7 +2341,7 @@ mod tests {
     fn tmp_file_removed_when_rename_fails() {
         let path = tmp_path("rfail.json");
         std::fs::create_dir(&path).unwrap();
-        let r = store_baselines(&path, &HashMap::new());
+        let r = store_baselines(&path, &test_key(), &HashMap::new());
         assert!(r.is_err());
         assert_eq!(tmp_leftovers(&path), 0);
         let _ = std::fs::remove_dir(&path);
@@ -1923,7 +2355,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
         let path = dir.join("b.json");
-        let r = store_baselines(&path, &HashMap::new());
+        let r = store_baselines(&path, &test_key(), &HashMap::new());
         let writable = std::fs::File::create(dir.join("probe")).is_ok(); // root
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         if !writable {

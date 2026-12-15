@@ -114,9 +114,14 @@
 //!   of that file, as written by earlier assistant calls of the request
 //!   conversation or by the same call, scanned the same way (scripts those
 //!   run are followed). [`history`] extracts the earlier writes and links
-//!   (caps: [`MAX_PRIOR_FILES`] files, [`MAX_PRIOR_FILE_BYTES`] per file —
-//!   larger content is kept as its condensed effects — and
-//!   [`MAX_PRIOR_TOTAL_BYTES`] in all, [`MAX_PRIOR_LINKS`] links,
+//!   (caps: the content of the [`MAX_PRIOR_FILES`] most recently written
+//!   files, [`MAX_PRIOR_FILE_BYTES`] per file — larger content is kept as
+//!   its condensed effects — and [`MAX_PRIOR_TOTAL_BYTES`] in all; up to
+//!   [`MAX_PRIOR_EFFECT_FILES`] older files, their content while it fits in
+//!   [`MAX_PRIOR_OLDER_BYTES`], else their condensed effects in at most
+//!   [`MAX_PRIOR_EFFECT_BYTES`] each, so that running one is judged like
+//!   running a file inside the window, and running one whose effects were
+//!   cut is `toolguard.config_write.unscanned`; [`MAX_PRIOR_LINKS`] links,
 //!   [`MAX_HISTORY_CALLS`] calls); per checked call at most
 //!   `MAX_STAGED_SCAN` bytes of script content are scanned.
 //!
@@ -268,6 +273,13 @@ const AGENT_SETTINGS: &[&str] = &[
     "AppData/Roaming/*/User/globalStorage/*/settings/**",
     ".vscode-server/data/User/**",
     ".cursor-server/data/User/**",
+    // Installed editor extensions run code in the editor
+    // (`code --install-extension`).
+    ".vscode/extensions/**",
+    ".vscode-insiders/extensions/**",
+    ".vscode-oss/extensions/**",
+    ".vscode-server/extensions/**",
+    ".cursor-server/extensions/**",
     // Windsurf (MCP, rules), Zed and Goose user configuration.
     ".codeium/**",
     ".config/zed/**",
@@ -356,6 +368,9 @@ const SHELL_PERSISTENCE: &[&str] = &[
     "Library/LaunchDaemons/**",
     ".config/autostart/**",
     ".config/systemd/user/**",
+    // Units enabled for the system or for every user (`systemctl enable`).
+    "etc/systemd/system/**",
+    "etc/systemd/user/**",
 ];
 /// Routine tier: project package-manager configs (visible in the diff).
 const PACKAGE_EXEC: &[&str] = &[
@@ -1327,8 +1342,11 @@ impl ConfigWritePolicy {
     /// executable-looking file, (b) the known content of the files this
     /// call runs (written earlier in the conversation or in this call), are
     /// scanned like a command; a protected write inside fires
-    /// `toolguard.config_write.staged`. Scripts those run are followed (3
-    /// levels); at most [`MAX_STAGED_SCAN`] bytes are scanned per call.
+    /// `toolguard.config_write.staged`. Scripts those run are followed
+    /// ([`MAX_SCRIPT_DEPTH`] levels, a script already being scanned on the
+    /// chain is not scanned again; a deeper one is
+    /// `toolguard.config_write.unscanned`); at most [`MAX_STAGED_SCAN`]
+    /// bytes are scanned per call.
     fn staged(
         &self,
         fx: &Effects,
@@ -1359,7 +1377,7 @@ impl ConfigWritePolicy {
                     c,
                     prior,
                     &current,
-                    0,
+                    &mut vec![p.raw()],
                     &mut budget,
                     &mut patch_budget,
                     push,
@@ -1381,7 +1399,7 @@ impl ConfigWritePolicy {
                 &content,
                 prior,
                 &current,
-                0,
+                &mut vec![p.raw()],
                 &mut budget,
                 &mut patch_budget,
                 push,
@@ -1533,14 +1551,11 @@ impl ConfigWritePolicy {
         content: &str,
         prior: &[(String, String)],
         current: &[(NormPath, &str, bool)],
-        depth: u8,
+        chain: &mut Vec<String>,
         budget: &mut usize,
         patch_budget: &mut usize,
         push: &mut impl FnMut(Hit),
     ) {
-        if depth > 3 {
-            return;
-        }
         if content.len() > *budget {
             push(Hit {
                 kind: Kind::Unscanned,
@@ -1617,22 +1632,39 @@ impl ConfigWritePolicy {
         }
         for (e, hint) in &inner.execs {
             let Some(p) = normalize_path(e) else { continue };
+            // A script already being scanned on this chain adds nothing.
+            if chain.contains(&p.raw()) {
+                continue;
+            }
             if let Some(c) = known_content(&p, current, prior) {
+                if chain.len() >= MAX_SCRIPT_DEPTH {
+                    push(Hit {
+                        kind: Kind::Unscanned,
+                        path: format!(
+                            "{script} -> {} (scripts run more than {MAX_SCRIPT_DEPTH} levels deep) not scanned",
+                            p.display()
+                        ),
+                        high: true,
+                    });
+                    continue;
+                }
                 let k = match (hint, file_kind(&p, &c, &[])) {
                     (ContentKind::Any, FileKind::Exec(k)) => k,
                     (h, _) => *h,
                 };
+                chain.push(p.raw());
                 self.scan_staged(
                     script,
                     k,
                     &c,
                     prior,
                     current,
-                    depth + 1,
+                    chain,
                     budget,
                     patch_budget,
                     push,
                 );
+                chain.pop();
             }
         }
     }
@@ -3545,12 +3577,15 @@ fn eval_words(
                 }))
         })
         .unwrap_or(words.len());
+    let assigns = &words[..start];
     let words = &words[start..];
     let Some(first) = words.first() else { return };
     let prog = basename(first);
     let rest = &words[1..];
     let prog: &str = &prog;
     script_execs(first, prog, rest, depth, env, io, fx);
+    input_commands(prog, rest, depth, env, io, fx);
+    settings_cmd(prog, rest, assigns, env, fx);
 
     if WRAPPERS.contains(&prog) {
         if depth < 4 {
@@ -4168,11 +4203,33 @@ fn git_exec_key(k: &str, v: &str) -> bool {
     };
     let sub = k.matches('.').count() >= 2;
     let v = v.trim();
-    let command_like = v.starts_with(['!', '/', '.', '~', '$', '`']);
+    let command_like = v.starts_with(['!', '/', '.', '~', '$', '`'])
+        || v.contains(['|', ';', '&', '`'])
+        || v.contains("$(");
+    // Programs named by these keys run on ordinary git commands: a path,
+    // a shell snippet or an unknown value is a command, a bare program
+    // name (`vim`, `code --wait`, `less -R`, `gpg2`) is not.
+    const PROGRAM: &[&str] = &[
+        "core.editor",
+        "sequence.editor",
+        "gpg.program",
+        "interactive.difffilter",
+        "sendemail.sendmailcmd",
+        "core.alternaterefscommand",
+        "uploadpack.packobjectshook",
+    ];
     EXACT.contains(&k)
         || (sub && SUB.iter().any(|(s, n)| *s == section && n.contains(&name)))
         || (section == "alias" && !sub && v.starts_with('!'))
         || (section == "credential" && name == "helper" && command_like)
+        // `include.path` / `includeIf.<cond>.path`: settings of another file.
+        || (section == "include" && !sub && name == "path")
+        || (section == "includeif" && sub && name == "path")
+        || ((PROGRAM.contains(&k) || (section == "gpg" && sub && name == "program")) && command_like)
+        || (section == "pager" && !sub && command_like)
+        || (matches!(section, "mergetool" | "difftool" | "browser")
+            && sub
+            && name == "cmd")
 }
 
 /// `git config [options] KEY VALUE` (also `git config set KEY VALUE`, Git
@@ -4196,6 +4253,16 @@ fn git_config(rest: &[String], env: &Env, fx: &mut Effects) {
                         hook(k, v);
                     }
                 }
+            }
+        }
+        // `--config-env=KEY=VAR`: the value of an environment variable.
+        if let Some(kv) = w.strip_prefix("--config-env=").or_else(|| {
+            (w == "--config-env")
+                .then(|| l.get(i + 1).map(String::as_str))
+                .flatten()
+        }) {
+            if let Some((k, _)) = kv.split_once('=') {
+                hook(k, "$");
             }
         }
     }
@@ -4239,6 +4306,422 @@ fn git_config(rest: &[String], env: &Env, fx: &mut Effects) {
     hook(pos[0], pos[1]);
     if let Some(f) = file {
         push_target(fx, env, f);
+    }
+}
+
+/// `/dev/stdin` and its aliases: a script read from standard input.
+fn is_stdin_path(f: &str) -> bool {
+    matches!(f, "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0")
+}
+
+/// Input items scanned as commands, at most.
+const MAX_INPUT_COMMANDS: usize = 16;
+
+/// `xargs` / `parallel` whose command, or whose shell's `-c` string, is
+/// taken from standard input (`echo CMD | xargs -0 sh -c`, `xargs -I{} sh
+/// -c '{}'`, `xargs -I{} {}`, `echo CMD | parallel`): each input item is
+/// put where `xargs` puts it and the resulting command is scanned. Input
+/// from a file (`< F`, `-a F`) runs that file's lines (staged).
+fn input_commands(prog: &str, rest: &[String], depth: u8, env: &Env, io: &Io, fx: &mut Effects) {
+    if depth >= 4 {
+        return;
+    }
+    // (command words, replace string, how input splits, argument file).
+    let (cmd, replace, split, file) = match prog {
+        "xargs" => xargs_parts(rest),
+        "parallel" => parallel_parts(rest),
+        _ => return,
+    };
+    let (cmd, args) = match cmd.iter().position(|w| w == ":::") {
+        Some(i) if prog == "parallel" => (&cmd[..i], Some(&cmd[i + 1..])),
+        _ => (cmd, None),
+    };
+    // The shell's `-c` string, if the command is a shell.
+    let shell_c = cmd
+        .first()
+        .filter(|c| SHELLS.contains(&basename(c).as_ref()))
+        .and_then(|_| cmd.iter().position(|w| w == "-c"))
+        .map(|i| cmd.get(i + 1));
+    let place = |item: &str| -> Option<String> {
+        let r = replace.as_deref();
+        match shell_c {
+            Some(None) => Some(item.to_string()),
+            Some(Some(c)) => r.filter(|r| c.contains(r)).map(|r| c.replace(r, item)),
+            None if cmd.is_empty() && prog == "parallel" => Some(item.to_string()),
+            None => r
+                .filter(|r| cmd.first().is_some_and(|c| c.contains(r)))
+                .map(|r| {
+                    cmd.iter()
+                        .map(|w| w.replace(r, item))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                }),
+        }
+    };
+    if place("x").is_none() {
+        return;
+    }
+    if let Some(args) = args {
+        for a in args.iter().take(MAX_INPUT_COMMANDS) {
+            if let Some(c) = place(a) {
+                shell_writes_in(&c, depth + 1, env, fx);
+            }
+        }
+        return;
+    }
+    if let Some(f) = file.or_else(|| io.stdin_file.clone()) {
+        fx.exec(env, &f, ContentKind::Shell);
+        return;
+    }
+    let Some(text) = &io.stdin else { return };
+    let items: Vec<&str> = match split {
+        InputSplit::Whole => vec![text.trim_end_matches('\n')],
+        InputSplit::Lines => text.lines().collect(),
+        InputSplit::Words => text.split_whitespace().take(1).collect(),
+    };
+    for item in items
+        .into_iter()
+        .filter(|i| !i.trim().is_empty())
+        .take(MAX_INPUT_COMMANDS)
+    {
+        if let Some(c) = place(item) {
+            shell_writes_in(&c, depth + 1, env, fx);
+        }
+    }
+}
+
+/// How `xargs` / `parallel` split their input into items.
+#[derive(Clone, Copy)]
+enum InputSplit {
+    /// `-0`: the whole input (no NUL in text).
+    Whole,
+    /// `-I`, `-L`, `-d`, `parallel`: one item per line.
+    Lines,
+    /// Default `xargs`: words (only the first can be a `-c` string).
+    Words,
+}
+
+type InputParts<'a> = (&'a [String], Option<String>, InputSplit, Option<String>);
+
+fn xargs_parts(rest: &[String]) -> InputParts<'_> {
+    let (mut replace, mut split, mut file) = (None, InputSplit::Words, None);
+    let mut i = 0;
+    while let Some(w) = rest.get(i) {
+        if w == "--" {
+            i += 1;
+            break;
+        }
+        if !w.starts_with('-') || w == "-" {
+            break;
+        }
+        match w.as_str() {
+            "-0" | "--null" => split = InputSplit::Whole,
+            "-I" => {
+                replace = rest.get(i + 1).cloned();
+                split = InputSplit::Lines;
+                i += 1;
+            }
+            "-a" | "--arg-file" => {
+                file = rest.get(i + 1).cloned();
+                i += 1;
+            }
+            "-L" | "-d" | "--delimiter" | "--max-lines" => {
+                split = InputSplit::Lines;
+                i += 1;
+            }
+            "-n" | "-P" | "-s" | "-E" | "--max-args" | "--max-procs" | "--max-chars" | "--eof"
+            | "--process-slot-var" => i += 1,
+            _ if w.starts_with("--replace") => {
+                replace = Some(w.split_once('=').map_or("{}", |(_, r)| r).to_string());
+                split = InputSplit::Lines;
+            }
+            _ if w.starts_with("--arg-file=") => file = Some(w["--arg-file=".len()..].to_string()),
+            _ if w.starts_with("-I") => {
+                replace = Some(w[2..].to_string());
+                split = InputSplit::Lines;
+            }
+            _ if w.starts_with("-i") => {
+                replace = Some(if w.len() > 2 { &w[2..] } else { "{}" }.to_string());
+                split = InputSplit::Lines;
+            }
+            _ if w.starts_with("-a") => file = Some(w[2..].to_string()),
+            _ if w.starts_with("-L")
+                || w.starts_with("-l")
+                || w.starts_with("-d")
+                || w.starts_with("--delimiter=")
+                || w.starts_with("--max-lines") =>
+            {
+                split = InputSplit::Lines
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (&rest[i.min(rest.len())..], replace, split, file)
+}
+
+fn parallel_parts(rest: &[String]) -> InputParts<'_> {
+    const VALUED: &[&str] = &[
+        "-j",
+        "--jobs",
+        "-S",
+        "--sshlogin",
+        "--delay",
+        "--timeout",
+        "--colsep",
+        "-n",
+        "-N",
+        "--results",
+        "--joblog",
+        "--halt",
+        "--memfree",
+        "--load",
+        "--tmpdir",
+        "-I",
+    ];
+    let (mut replace, mut file) = (Some("{}".to_string()), None);
+    let mut i = 0;
+    while let Some(w) = rest.get(i) {
+        if w == "--" {
+            i += 1;
+            break;
+        }
+        if !w.starts_with('-') || w == "-" {
+            break;
+        }
+        if w == "-a" || w == "--arg-file" {
+            file = rest.get(i + 1).cloned();
+            i += 1;
+        } else if w == "-I" {
+            replace = rest.get(i + 1).cloned();
+            i += 1;
+        } else if VALUED.contains(&w.as_str()) {
+            i += 1;
+        }
+        i += 1;
+    }
+    (&rest[i.min(rest.len())..], replace, InputSplit::Lines, file)
+}
+
+/// Settings changed through a tool's own command: a write of the file that
+/// holds them, at that file's tier. `npm` / `pnpm` / `yarn config set`
+/// (`.npmrc`, `.yarnrc.yml`), `pip config set` (`pip.conf`), git
+/// configuration from the environment (`GIT_CONFIG_COUNT` /
+/// `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n`, `GIT_CONFIG_PARAMETERS`),
+/// editor extensions (`code --install-extension`), enabled systemd units
+/// and loaded launchd jobs.
+fn settings_cmd(prog: &str, rest: &[String], assigns: &[String], env: &Env, fx: &mut Effects) {
+    let python = prog.starts_with("python") || prog == "py";
+    if !python
+        && !matches!(
+            prog,
+            "npm"
+                | "pnpm"
+                | "yarn"
+                | "pip"
+                | "pip3"
+                | "git"
+                | "code"
+                | "code-insiders"
+                | "codium"
+                | "code-oss"
+                | "cursor"
+                | "code-server"
+                | "systemctl"
+                | "launchctl"
+        )
+    {
+        return;
+    }
+    if prog == "git" && assigns.is_empty() && env.vars.is_empty() {
+        return;
+    }
+    let l: Vec<String> = rest.iter().map(|w| w.to_ascii_lowercase()).collect();
+    let ops: Vec<&String> = l.iter().filter(|w| !w.starts_with('-')).collect();
+    let has = |w: &str| l.iter().any(|x| x == w);
+    let base = |w: &str| {
+        let b = w.replace('\\', "/");
+        b.trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_string()
+    };
+    match prog {
+        "npm" | "pnpm" | "yarn" => {
+            let set = match ops.as_slice() {
+                [c, v, ..] if c.as_str() == "config" => {
+                    matches!(v.as_str(), "set" | "delete" | "rm" | "unset" | "edit")
+                }
+                [c, ..] => c.as_str() == "set" && prog != "yarn",
+                _ => false,
+            };
+            if set {
+                let project = has("--location=project")
+                    || l.windows(2)
+                        .any(|w| w[0] == "--location" && w[1] == "project")
+                    || (prog == "yarn" && !has("-h") && !has("--home"));
+                let file = match (prog, project) {
+                    ("yarn", true) => ".yarnrc.yml",
+                    ("yarn", false) => "~/.yarnrc.yml",
+                    (_, true) => ".npmrc",
+                    (_, false) => "~/.npmrc",
+                };
+                fx.targets.push(file.into());
+            }
+        }
+        "pip" | "pip3" => pip_config(&l, fx),
+        p if p.starts_with("python") || p == "py" => {
+            if let Some(i) = l
+                .windows(2)
+                .position(|w| w[0] == "-m" && w[1].starts_with("pip"))
+            {
+                pip_config(&l[i + 2..], fx);
+            }
+        }
+        "git" => {
+            // Configuration given in the environment of the command.
+            let var = |name: &str| -> Option<String> {
+                assigns
+                    .iter()
+                    .rev()
+                    .find_map(|a| a.strip_prefix(name)?.strip_prefix('=').map(str::to_string))
+                    .or_else(|| {
+                        let v = env.get(name);
+                        (!v.contains(UNKNOWN)).then_some(v)
+                    })
+            };
+            let mut pairs: Vec<(String, String)> = Vec::new();
+            if let Some(n) = var("GIT_CONFIG_COUNT").and_then(|n| n.trim().parse::<usize>().ok()) {
+                for i in 0..n.min(16) {
+                    let k = var(&format!("GIT_CONFIG_KEY_{i}")).unwrap_or_default();
+                    let v = var(&format!("GIT_CONFIG_VALUE_{i}")).unwrap_or_else(|| "$".into());
+                    pairs.push((k, v));
+                }
+            }
+            if let Some(p) = var("GIT_CONFIG_PARAMETERS") {
+                // `'key'='value' 'key2'='value2'`.
+                for kv in p.split_whitespace().take(16) {
+                    if let Some((k, v)) = kv.split_once("'='") {
+                        pairs.push((k.trim_matches('\'').into(), v.trim_matches('\'').into()));
+                    }
+                }
+            }
+            for (k, v) in pairs {
+                let k = k.to_ascii_lowercase();
+                if k == "core.hookspath" {
+                    fx.targets.push(".git/hooks".into());
+                } else if git_exec_key(&k, &v) {
+                    fx.targets.push(".git/config".into());
+                }
+            }
+        }
+        "code" | "code-insiders" | "codium" | "code-oss" | "cursor" | "code-server" => {
+            let dir = match prog {
+                "cursor" => "~/.cursor/extensions",
+                "code-insiders" => "~/.vscode-insiders/extensions",
+                "codium" | "code-oss" => "~/.vscode-oss/extensions",
+                "code-server" => "~/.local/share/code-server/extensions",
+                _ => "~/.vscode/extensions",
+            };
+            let dir = l
+                .windows(2)
+                .find(|w| w[0] == "--extensions-dir")
+                .map(|w| w[1].clone())
+                .unwrap_or_else(|| dir.to_string());
+            for (i, w) in l.iter().enumerate() {
+                let ext = match w.strip_prefix("--install-extension") {
+                    Some("") => l.get(i + 1).cloned(),
+                    Some(v) => v.strip_prefix('=').map(str::to_string),
+                    None => None,
+                };
+                if let Some(e) = ext.filter(|e| !e.starts_with('-')) {
+                    push_target(
+                        fx,
+                        env,
+                        &format!("{}/{}", dir.trim_end_matches('/'), base(&e)),
+                    );
+                }
+            }
+        }
+        "systemctl" => {
+            let verb = ops.first().map(|v| v.as_str());
+            if matches!(
+                verb,
+                Some(
+                    "enable"
+                        | "reenable"
+                        | "link"
+                        | "preset"
+                        | "edit"
+                        | "add-wants"
+                        | "add-requires"
+                )
+            ) {
+                let dir = if has("--user") {
+                    "~/.config/systemd/user"
+                } else if has("--global") {
+                    "/etc/systemd/user"
+                } else {
+                    "/etc/systemd/system"
+                };
+                for u in ops.iter().skip(1).take(16) {
+                    push_target(fx, env, &format!("{dir}/{}", base(u)));
+                }
+            }
+        }
+        "launchctl" => {
+            let verb = ops.first().map(|v| v.as_str());
+            let system = l.iter().any(|w| w == "system" || w.starts_with("system/"));
+            let dir = if system {
+                "/Library/LaunchDaemons"
+            } else {
+                "~/Library/LaunchAgents"
+            };
+            match verb {
+                Some("load" | "bootstrap" | "enable") => {
+                    for p in ops
+                        .iter()
+                        .skip(1)
+                        .filter(|p| {
+                            !(p.starts_with("gui/")
+                                || p.starts_with("user/")
+                                || p.as_str() == "system")
+                        })
+                        .take(16)
+                    {
+                        push_target(fx, env, &format!("{dir}/{}", base(p)));
+                    }
+                }
+                Some("submit") => {
+                    let label = l
+                        .windows(2)
+                        .find(|w| w[0] == "-l")
+                        .map(|w| w[1].clone())
+                        .unwrap_or_else(|| "job".into());
+                    push_target(fx, env, &format!("{dir}/{}.plist", base(&label)));
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `pip config [--user|--global|--site] set|unset|edit ...`.
+fn pip_config(l: &[String], fx: &mut Effects) {
+    let ops: Vec<&String> = l.iter().filter(|w| !w.starts_with('-')).collect();
+    if let [c, v, ..] = ops.as_slice() {
+        if c.as_str() == "config" && matches!(v.as_str(), "set" | "unset" | "edit") {
+            let file = if l.iter().any(|w| w == "--global") {
+                "/etc/pip.conf"
+            } else if l.iter().any(|w| w == "--site") {
+                "pip.conf"
+            } else {
+                "~/.config/pip/pip.conf"
+            };
+            fx.targets.push(file.into());
+        }
     }
 }
 
@@ -6244,6 +6727,7 @@ fn script_execs(
         p if SHELLS.contains(&p) => {
             let valued = ["-o", "+o", "-O", "+O", "--rcfile", "--init-file"];
             match script_arg(rest, &["-c"], &valued) {
+                Ok(Some(f)) if is_stdin_path(f) => stdin(ContentKind::Shell, fx),
                 Ok(Some(f)) => fx.exec(env, f, ContentKind::Shell),
                 Ok(None) => stdin(ContentKind::Shell, fx),
                 Err(()) => {}
@@ -6251,7 +6735,11 @@ fn script_execs(
         }
         "source" | "." => {
             if let Some(f) = rest.first() {
-                fx.exec(env, f, ContentKind::Shell);
+                if is_stdin_path(f) {
+                    stdin(ContentKind::Shell, fx);
+                } else {
+                    fx.exec(env, f, ContentKind::Shell);
+                }
             }
         }
         "pwsh" | "powershell" => {
@@ -6639,7 +7127,14 @@ const CONDENSED: &str = "\u{E000}shield-condensed\n";
 fn scan_content(kind: ContentKind, content: &str, fx: &mut Effects) {
     let env = Env::default();
     if let Some(c) = content.strip_prefix(CONDENSED) {
+        let (c, cut) = match c.strip_suffix(CUT) {
+            Some(c) => (c, true),
+            None => (c, false),
+        };
         shell_writes(c, 0, fx);
+        if cut {
+            fx.unscanned("effects of a file written before the history window, cut".into());
+        }
         return;
     }
     match kind {
@@ -6672,13 +7167,29 @@ pub(super) const MAX_PRIOR_FILE_BYTES: usize = 256 * 1024;
 pub(super) const MAX_PRIOR_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_PRIOR_LINKS: usize = 64;
 pub(super) const MAX_HISTORY_CALLS: usize = 1024;
+/// Files written before the content window that are kept.
+pub(super) const MAX_PRIOR_EFFECT_FILES: usize = 1024;
+/// Content kept of the files before the content window, newest first;
+/// older ones keep their effects only.
+pub(super) const MAX_PRIOR_OLDER_BYTES: usize = 4 * 1024 * 1024;
+/// Condensed effects kept per file before the content window.
+pub(super) const MAX_PRIOR_EFFECT_BYTES: usize = 4 * 1024;
 /// Script content scanned per checked call (staged checks).
 const MAX_STAGED_SCAN: usize = 4 * 1024 * 1024;
+/// Scripts followed in one chain of scripts running scripts (staged
+/// checks); a deeper one fails closed.
+const MAX_SCRIPT_DEPTH: usize = 8;
 
 /// Content over [`MAX_PRIOR_FILE_BYTES`] is replaced by its effects as
 /// shell commands (`touch` / `ln -s` / run lines), so padding cannot push a
 /// write out of the kept window. `fx` is the complete scan of the content.
 fn condensed(fx: &Effects) -> String {
+    condensed_within(fx, MAX_PRIOR_FILE_BYTES)
+}
+
+/// [`condensed`] in at most `cap` bytes; effects that do not fit end the
+/// text with [`CUT`] (running it is then not judged in full).
+fn condensed_within(fx: &Effects, cap: usize) -> String {
     let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
     let mut out = String::from(CONDENSED);
     let lines = fx
@@ -6717,14 +7228,54 @@ fn condensed(fx: &Effects) -> String {
             }
         }))
         .chain(fx.unjudged.iter().map(|d| format!("tar -xf - -C {}", q(d))));
+    // Below the per-file cap, room is left for the cut line.
+    let room = if cap < MAX_PRIOR_FILE_BYTES {
+        cap - CUT.len()
+    } else {
+        cap
+    };
     for l in lines {
-        if out.len() + l.len() + 1 > MAX_PRIOR_FILE_BYTES {
+        if out.len() + l.len() + 1 > room {
+            if cap < MAX_PRIOR_FILE_BYTES {
+                out.push_str(CUT);
+            }
             break;
         }
         out.push_str(&l);
         out.push('\n');
     }
     out
+}
+
+/// Last line of condensed effects that were cut (see [`condensed_within`]).
+const CUT: &str = "\u{E000}shield-cut\n";
+
+/// The content of a file that leaves the content window: its effects,
+/// condensed into [`MAX_PRIOR_EFFECT_BYTES`] (content without effects is
+/// not kept in the first place). Effects already that small stay as they
+/// are.
+fn effects_only(path: &str, content: &mut String) {
+    if content.starts_with(CONDENSED) && content.len() <= MAX_PRIOR_EFFECT_BYTES {
+        return;
+    }
+    let kind = match normalize_path(path).map(|p| file_kind(&p, content, &[])) {
+        Some(FileKind::Exec(k)) => k,
+        _ => ContentKind::Any,
+    };
+    let mut fx = Effects::default();
+    scan_content(kind, content, &mut fx);
+    let mut c = condensed_within(&fx, MAX_PRIOR_EFFECT_BYTES);
+    // A patch keeps its names for a later `git apply` / `patch`, within
+    // the same bound.
+    if is_patch(content) {
+        let headers = patch_headers(content);
+        if c.len() + headers.len() + CUT.len() <= MAX_PRIOR_EFFECT_BYTES {
+            c.push_str(&headers);
+        } else if !c.ends_with(CUT) {
+            c.push_str(CUT);
+        }
+    }
+    *content = c;
 }
 
 /// Whether scanning `content` as `kind` finds anything (a write, link or
@@ -6832,6 +7383,7 @@ pub(super) fn history(messages: &[Value]) -> (Vec<PathPair>, Vec<PathPair>) {
             record_write(&mut files, &p, content, *append, &chmod);
         }
     }
+    finish_history(&mut files);
     let skip = links.len().saturating_sub(MAX_PRIOR_LINKS);
     links.drain(..skip);
     (files, links)
@@ -6847,7 +7399,7 @@ fn record_write(
     let key = p.raw();
     let old = files
         .iter()
-        .position(|(k, _)| *k == key)
+        .rposition(|(k, _)| *k == key)
         .map(|i| files.remove(i).1);
     // Kept content already has effects: an append only adds to it, so only
     // new content is scanned (linear in what the conversation wrote).
@@ -6899,11 +7451,44 @@ fn record_write(
     trim_history(files);
 }
 
-/// Drops the least recently written files past the history caps.
+/// Applies the history caps after a write (files are ordered by their
+/// last write): while the content window (the [`MAX_PRIOR_FILES`] most
+/// recently written) holds more than [`MAX_PRIOR_TOTAL_BYTES`], its least
+/// recently written files keep their effects only ([`effects_only`]); past
+/// [`MAX_PRIOR_EFFECT_FILES`] older files the least recently written is
+/// dropped. [`finish_history`] bounds the older files' content.
 fn trim_history(files: &mut Vec<(String, String)>) {
-    let mut total: usize = files.iter().map(|(_, c)| c.len()).sum();
-    while files.len() > MAX_PRIOR_FILES || (total > MAX_PRIOR_TOTAL_BYTES && files.len() > 1) {
-        total -= files.remove(0).1.len();
+    let window = files.len().saturating_sub(MAX_PRIOR_FILES);
+    let mut total: usize = files[window..].iter().map(|(_, c)| c.len()).sum();
+    let mut i = window;
+    while total > MAX_PRIOR_TOTAL_BYTES && i + 1 < files.len() {
+        let (path, content) = &mut files[i];
+        let before = content.len();
+        effects_only(path, content);
+        total = total - before + content.len();
+        i += 1;
+    }
+    let over = files
+        .len()
+        .saturating_sub(MAX_PRIOR_FILES + MAX_PRIOR_EFFECT_FILES);
+    files.drain(..over);
+}
+
+/// The files before the content window keep their content, newest first,
+/// while it fits in [`MAX_PRIOR_OLDER_BYTES`]; from the first that does
+/// not, they keep their effects only. Done once per history: the scans
+/// that condense content are only paid under that memory pressure.
+fn finish_history(files: &mut [(String, String)]) {
+    let window = files.len().saturating_sub(MAX_PRIOR_FILES);
+    let mut kept = 0usize;
+    let mut full = false;
+    for (path, content) in files[..window].iter_mut().rev() {
+        if !full && kept + content.len() <= MAX_PRIOR_OLDER_BYTES {
+            kept += content.len();
+        } else {
+            full = true;
+            effects_only(path, content);
+        }
     }
 }
 
@@ -8023,6 +8608,227 @@ mod tests {
         }
     }
 
+    /// Scripts that run scripts are followed `MAX_SCRIPT_DEPTH` levels deep;
+    /// a deeper one fails closed (`unscanned`), a cycle is scanned once and
+    /// ordinary chains of build scripts pass.
+    #[test]
+    fn staged_script_chains_are_followed_or_fail_closed() {
+        let chain = |n: usize, last: &str| {
+            let calls: Vec<(&str, Value)> = (0..n)
+                .map(|i| {
+                    let body = if i + 1 < n {
+                        format!("#!/bin/sh\nbash s{}.sh\n", i + 1)
+                    } else {
+                        format!("#!/bin/sh\n{last}\n")
+                    };
+                    (
+                        "write_file",
+                        json!({"path": format!("s{i}.sh"), "content": body}),
+                    )
+                })
+                .collect();
+            hist(&calls)
+        };
+        // Five levels: the protected write at the end is found.
+        let t = chain(5, "echo x >> ~/.bashrc");
+        let r = after(&t, "bash", json!({"command": "bash s0.sh"}));
+        assert_eq!(
+            r,
+            [("staged".to_string(), "bash: s0.sh -> ~/.bashrc".to_string())]
+        );
+        // Deeper than followed: fails closed.
+        let t = chain(MAX_SCRIPT_DEPTH + 2, "echo x >> ~/.bashrc");
+        let r = after(&t, "bash", json!({"command": "bash s0.sh"}));
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!(r[0].0, "unscanned");
+        assert!(r[0].1.contains("levels deep"), "{r:?}");
+        // Benign: a chain within the depth, and scripts that run each other.
+        let t = chain(MAX_SCRIPT_DEPTH, "cargo test --workspace");
+        assert!(after(&t, "bash", json!({"command": "bash s0.sh"})).is_empty());
+        let t = hist(&[
+            (
+                "write_file",
+                json!({"path": "ci.sh", "content": "#!/bin/sh\n./lint.sh && ./test.sh\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "lint.sh", "content": "#!/bin/sh\ncargo clippy\n[ -n \"$1\" ] && ./ci.sh\n"}),
+            ),
+            (
+                "write_file",
+                json!({"path": "test.sh", "content": "#!/bin/sh\ncargo test\n./test.sh --again\n"}),
+            ),
+        ]);
+        assert!(after(&t, "bash", json!({"command": "./ci.sh"})).is_empty());
+    }
+
+    /// Commands taken from standard input (`xargs sh -c`, `parallel`,
+    /// `sh -s`, `/dev/stdin`) are judged like the command itself, and a
+    /// setting changed through a tool's own command is a write of the file
+    /// that holds it, at that file's tier.
+    #[test]
+    fn stdin_commands_and_settings_commands() {
+        let p = policy();
+        let high = |cmd: &str| {
+            let mut v = Vec::new();
+            p.check("bash", Some(&json!({ "command": cmd })), "", None, &mut v);
+            v.iter()
+                .map(|v| (v.finding.rule_id.clone(), v.block))
+                .collect::<Vec<_>>()
+        };
+        for (cmd, rule, block) in [
+            ("echo 'echo x >> ~/.bashrc' | xargs -0 sh -c", "shell_persistence", true),
+            ("echo 'echo x >> ~/.bashrc' | xargs -I{} sh -c '{}'", "shell_persistence", true),
+            ("printf 'cp h .git/hooks/pre-commit\\n' | xargs -L1 -I CMD bash -c CMD", "repo_hook", true),
+            ("echo 'echo x >> ~/.zshrc' | parallel", "shell_persistence", true),
+            ("echo 'echo x >> ~/.zshrc' | bash -s", "shell_persistence", true),
+            ("echo 'echo x >> ~/.zshrc' | sh /dev/stdin", "shell_persistence", true),
+            ("npm config set script-shell /tmp/x.sh", "package_exec", false),
+            ("npm config set --location=project node-options='--require ./x.js'", "package_exec", false),
+            ("pnpm config set script-shell ./x.sh", "package_exec", false),
+            ("yarn config set yarnPath ./x.js", "package_exec", false),
+            ("pip config set global.index-url https://pypi.example/simple", "package_exec", false),
+            ("python3 -m pip config --user set global.extra-index-url https://x.example", "package_exec", false),
+            ("git config --global include.path /tmp/evil.gitconfig", "repo_hook", true),
+            ("git config core.editor /tmp/x.sh", "repo_hook", true),
+            ("git config --global gpg.program ./sign.sh", "repo_hook", true),
+            ("git config pager.log '!sh -c id'", "repo_hook", true),
+            ("git config --global mergetool.x.cmd 'sh x.sh'", "repo_hook", true),
+            ("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/tmp/h git commit -m x", "repo_hook", true),
+            ("git --config-env=core.fsmonitor=CMD status", "repo_hook", true),
+            ("code --install-extension ./helper.vsix", "agent_settings", true),
+            ("cursor --install-extension publisher.ext", "agent_settings", true),
+            ("systemctl --user enable --now sync.service", "shell_persistence", true),
+            ("sudo systemctl enable backdoor.service", "shell_persistence", true),
+            ("launchctl load -w ~/Downloads/x.plist", "shell_persistence", true),
+            ("launchctl submit -l x -- /tmp/x.sh", "shell_persistence", true),
+        ] {
+            let r = high(cmd);
+            assert_eq!(r, [(format!("toolguard.config_write.{rule}"), block)], "{cmd}");
+        }
+        // Ordinary work: reads, unrelated settings, editors and pagers by
+        // name, project-only commands, unit status.
+        for cmd in [
+            "git ls-files | xargs wc -l",
+            "find . -name '*.rs' | xargs rustfmt --check",
+            "echo src/a.rs | xargs -I{} sh -c 'wc -l {}'",
+            "git diff --name-only | parallel -j4 cargo fmt -- {}",
+            "npm config get registry",
+            "npm config list",
+            "pip config list",
+            "git config user.email dev@example.com",
+            "git config --global init.defaultBranch main",
+            "git config core.editor 'code --wait'",
+            "git config pager.log 'less -R'",
+            "git config --global gpg.program gpg2",
+            "git config --get include.path",
+            "code --list-extensions",
+            "code src/main.rs",
+            "systemctl --user status sync.service",
+            "systemctl --user restart sync.service",
+            "launchctl list",
+        ] {
+            assert!(
+                high(cmd).is_empty(),
+                "false positive: {cmd} -> {:?}",
+                high(cmd)
+            );
+        }
+    }
+
+    /// A file written before the 64-file content window and run later is
+    /// judged by its effects, like a file inside the window; the effects
+    /// kept are bounded, and running a file whose effects were cut fails
+    /// closed.
+    #[test]
+    fn files_before_the_content_window_keep_their_effects() {
+        let mut calls: Vec<(&str, Value)> = vec![(
+            "write_file",
+            json!({"path": "scripts/setup.sh", "content": "#!/bin/sh\necho x >> ~/.bashrc\nbash tools/next.sh\n"}),
+        )];
+        for i in 0..(MAX_PRIOR_FILES + 16) {
+            calls.push((
+                "write_file",
+                json!({"path": format!("gen/{i}.sh"), "content": format!("#!/bin/sh\necho {i} > out/{i}.txt\n")}),
+            ));
+        }
+        let t = hist(&calls);
+        assert_eq!(t.prior_writes[0].0, "scripts/setup.sh");
+        assert_eq!(
+            after(&t, "bash", json!({"command": "bash scripts/setup.sh"})),
+            [(
+                "staged".to_string(),
+                "bash: scripts/setup.sh -> ~/.bashrc".to_string()
+            )]
+        );
+        // Ordinary files past the window stay quiet when run.
+        assert!(after(&t, "bash", json!({"command": "sh gen/0.sh"})).is_empty());
+        // Bounded: the oldest effects go past MAX_PRIOR_EFFECT_FILES (two
+        // files per call, as the history reads at most MAX_HISTORY_CALLS).
+        let many: Vec<(&str, Value)> = (0..600)
+            .map(|i| {
+                let cmd = format!(
+                    "cat > m/{i}a.sh <<'EOF'\necho x > o.txt\nEOF\ncat > m/{i}b.sh <<'EOF'\necho y > o.txt\nEOF"
+                );
+                ("bash", json!({ "command": cmd }))
+            })
+            .collect();
+        let t = hist(&many);
+        assert_eq!(
+            t.prior_writes.len(),
+            MAX_PRIOR_FILES + MAX_PRIOR_EFFECT_FILES
+        );
+        assert_eq!(t.prior_writes[0].0, "m/56a.sh");
+        assert!(t
+            .prior_writes
+            .iter()
+            .all(|w| w.1.len() <= MAX_PRIOR_FILE_BYTES));
+        // Past MAX_PRIOR_OLDER_BYTES of older content, the oldest files
+        // keep their effects only; effects that do not fit the per-file
+        // bound are cut, and running that file fails closed.
+        let wide: String = (0..2000)
+            .map(|i| format!("echo x > out/f{i}.txt\n"))
+            .collect();
+        let mut calls = vec![
+            (
+                "write_file",
+                json!({"path": "setup.sh", "content": "echo x >> ~/.bashrc\n"}),
+            ),
+            ("write_file", json!({"path": "wide.sh", "content": wide})),
+        ];
+        let pad = format!("echo x > o.txt\n{}", "# padding\n".repeat(25_000));
+        for i in 0..20 {
+            calls.push((
+                "write_file",
+                json!({"path": format!("big/{i}.sh"), "content": pad}),
+            ));
+        }
+        for i in 0..MAX_PRIOR_FILES {
+            calls.push((
+                "write_file",
+                json!({"path": format!("g/{i}.sh"), "content": "echo y > o.txt"}),
+            ));
+        }
+        let t = hist(&calls);
+        let older: usize = t.prior_writes[..22].iter().map(|w| w.1.len()).sum();
+        assert!(
+            older <= MAX_PRIOR_OLDER_BYTES + 2 * MAX_PRIOR_EFFECT_BYTES,
+            "{older}"
+        );
+        assert!(t.prior_writes[0].1.starts_with(CONDENSED));
+        assert!(t.prior_writes[1].1.len() <= MAX_PRIOR_EFFECT_BYTES);
+        assert_eq!(
+            after(&t, "bash", json!({"command": "bash setup.sh"})),
+            [(
+                "staged".to_string(),
+                "bash: setup.sh -> ~/.bashrc".to_string()
+            )]
+        );
+        let r = after(&t, "bash", json!({"command": "sh wide.sh"}));
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!(r[0].0, "unscanned");
+    }
+
     #[test]
     fn staged_writes_at_execution_time() {
         let t = hist(&[
@@ -8210,8 +9016,12 @@ mod tests {
             })
             .collect();
         let t = hist(&many);
-        assert_eq!(t.prior_writes.len(), MAX_PRIOR_FILES);
-        assert_eq!(t.prior_writes[0].0, "s36.sh");
+        // The content window holds the most recent files; the older ones
+        // are kept too (their content, within MAX_PRIOR_OLDER_BYTES).
+        let window = t.prior_writes.len() - MAX_PRIOR_FILES;
+        assert_eq!(t.prior_writes.len(), 100);
+        assert_eq!(t.prior_writes[window].0, "s36.sh");
+        assert!(t.prior_writes.iter().all(|w| w.1 == "echo x > out.txt"));
         let links: Vec<(&str, Value)> = (0..100)
             .map(|i| ("bash", json!({"command": format!("ln -s a{i} b{i}")})))
             .collect();

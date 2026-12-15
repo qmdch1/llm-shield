@@ -445,3 +445,73 @@ async fn default_floor_does_not_alert_first_run_but_drop_alerts() {
     let r = s.chat(chat_body("hello", false)).await;
     assert_eq!(r.status(), 200);
 }
+
+/// A baseline file without a valid authentication code (here an earlier
+/// build's unauthenticated one, which lets whoever writes the data
+/// directory reset the baseline) is refused at start: it is set aside for
+/// inspection, reported as `system.degraded`, and the baseline is learned
+/// again; the probe then writes an authenticated file.
+#[tokio::test]
+async fn unauthenticated_baseline_file_is_refused_and_reported() {
+    let dir = std::env::temp_dir().join(format!(
+        "shield-it-integrity-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let state = dir.join("integrity-baseline.json");
+    std::fs::write(
+        &state,
+        r#"{"version":1,"models":{"m":{"refused":0,"classified":160}}}"#,
+    )
+    .unwrap();
+    let db = dir.join("history.db");
+    let url = format!("history:\n  url: \"sqlite://{}\"\n", db.display());
+    let s = start_with(
+        move |y| {
+            probe_yaml("integrity_probe:\n  models: [m]\n")(y)
+                .replace("history:\n  url: \"sqlite::memory:\"\n", &url)
+        },
+        |r| r,
+        replies(&[("m", REFUSE)]),
+        fast,
+    )
+    .await;
+    let evs = wait_events(&s, |e| {
+        e.kind == EventKind::SystemDegraded
+            && e.findings
+                .iter()
+                .any(|f| f.rule_id == "integrity.state_rejected")
+    })
+    .await;
+    assert_eq!(evs.len(), 1, "{:?}", s.sink.events());
+    assert!(evs[0].findings[0]
+        .evidence
+        .contains("no authentication code"));
+    let rejected = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("integrity-baseline.json.rejected.")
+        })
+        .count();
+    assert_eq!(rejected, 1);
+    // The relearned baseline is written authenticated.
+    wait_probe_hits(&s, 32).await;
+    for _ in 0..250 {
+        if std::fs::read(&state).is_ok_and(|b| b.starts_with(br#"{"version":2,"body":"#)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let written = std::fs::read_to_string(&state).unwrap();
+    assert!(written.contains(r#","mac":""#), "{written}");
+    assert!(integrity_events(&s).is_empty());
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}

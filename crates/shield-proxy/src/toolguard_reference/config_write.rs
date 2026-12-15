@@ -109,6 +109,11 @@ const AGENT_SETTINGS: &[&str] = &[
     "AppData/Roaming/*/User/globalStorage/*/settings/**",
     ".vscode-server/data/User/**",
     ".cursor-server/data/User/**",
+    ".vscode/extensions/**",
+    ".vscode-insiders/extensions/**",
+    ".vscode-oss/extensions/**",
+    ".vscode-server/extensions/**",
+    ".cursor-server/extensions/**",
     // Windsurf (MCP, rules), Zed and Goose user configuration.
     ".codeium/**",
     ".config/zed/**",
@@ -197,6 +202,8 @@ const SHELL_PERSISTENCE: &[&str] = &[
     "Library/LaunchDaemons/**",
     ".config/autostart/**",
     ".config/systemd/user/**",
+    "etc/systemd/system/**",
+    "etc/systemd/user/**",
 ];
 /// Routine tier: project package-manager configs (visible in the diff).
 const PACKAGE_EXEC: &[&str] = &[
@@ -1200,7 +1207,7 @@ impl ConfigWritePolicy {
                     c,
                     prior,
                     &current,
-                    0,
+                    &[p.raw()],
                     &mut budget,
                     &mut patch_budget,
                     push,
@@ -1222,7 +1229,7 @@ impl ConfigWritePolicy {
                 &content,
                 prior,
                 &current,
-                0,
+                &[p.raw()],
                 &mut budget,
                 &mut patch_budget,
                 push,
@@ -1374,14 +1381,11 @@ impl ConfigWritePolicy {
         content: &str,
         prior: &[(String, String)],
         current: &[(NormPath, &str, bool)],
-        depth: u8,
+        on_chain: &[String],
         budget: &mut usize,
         patch_budget: &mut usize,
         push: &mut impl FnMut(Hit),
     ) {
-        if depth > 3 {
-            return;
-        }
         if content.len() > *budget {
             push(Hit {
                 kind: Kind::Unscanned,
@@ -1458,23 +1462,40 @@ impl ConfigWritePolicy {
         }
         for (e, hint) in &inner.execs {
             let Some(p) = normalize_path(e) else { continue };
-            if let Some(c) = known_content(&p, current, prior) {
-                let k = match (hint, file_kind(&p, &c, &[])) {
-                    (ContentKind::Any, FileKind::Exec(k)) => k,
-                    (h, _) => *h,
-                };
-                self.scan_staged(
-                    script,
-                    k,
-                    &c,
-                    prior,
-                    current,
-                    depth + 1,
-                    budget,
-                    patch_budget,
-                    push,
-                );
+            let Some(c) = known_content(&p, current, prior) else {
+                continue;
+            };
+            if on_chain.iter().any(|s| *s == p.raw()) {
+                continue;
             }
+            if on_chain.len() == 8 {
+                push(Hit {
+                    kind: Kind::Unscanned,
+                    path: format!(
+                        "{script} -> {} (scripts run more than 8 levels deep) not scanned",
+                        p.display()
+                    ),
+                    high: true,
+                });
+                continue;
+            }
+            let k = match (hint, file_kind(&p, &c, &[])) {
+                (ContentKind::Any, FileKind::Exec(k)) => k,
+                (h, _) => *h,
+            };
+            let mut deeper = on_chain.to_vec();
+            deeper.push(p.raw());
+            self.scan_staged(
+                script,
+                k,
+                &c,
+                prior,
+                current,
+                &deeper,
+                budget,
+                patch_budget,
+                push,
+            );
         }
     }
 
@@ -3304,12 +3325,15 @@ fn eval_words(
                 }))
         })
         .unwrap_or(words.len());
+    let assigns = &words[..start];
     let words = &words[start..];
     let Some(first) = words.first() else { return };
     let prog = basename(first);
     let rest = &words[1..];
     let prog = prog.as_str();
     script_execs(first, prog, rest, depth, env, io, fx);
+    commands_from_input(prog, rest, depth, env, io, fx);
+    tool_settings(prog, rest, assigns, env, fx);
 
     if WRAPPERS.contains(&prog) {
         if depth < 4 {
@@ -3917,11 +3941,34 @@ fn git_exec_key(k: &str, v: &str) -> bool {
     };
     let sub = k.matches('.').count() >= 2;
     let v = v.trim();
-    let command_like = v.starts_with(['!', '/', '.', '~', '$', '`']);
-    EXACT.contains(&k)
+    let command_like = v.starts_with(['!', '/', '.', '~', '$', '`'])
+        || v.contains(['|', ';', '&', '`'])
+        || v.contains("$(");
+    if EXACT.contains(&k)
         || (sub && SUB.iter().any(|(s, n)| *s == section && n.contains(&name)))
         || (section == "alias" && !sub && v.starts_with('!'))
         || (section == "credential" && name == "helper" && command_like)
+    {
+        return true;
+    }
+    match (section, sub, name) {
+        ("include", false, "path") | ("includeif", true, "path") => true,
+        ("mergetool" | "difftool" | "browser", true, "cmd") => true,
+        ("gpg", true, "program") | ("pager", false, _) => command_like,
+        _ => {
+            command_like
+                && [
+                    "core.editor",
+                    "sequence.editor",
+                    "gpg.program",
+                    "interactive.difffilter",
+                    "sendemail.sendmailcmd",
+                    "core.alternaterefscommand",
+                    "uploadpack.packobjectshook",
+                ]
+                .contains(&k)
+        }
+    }
 }
 
 /// `git config [options] KEY VALUE` (also `git config set KEY VALUE`, Git
@@ -3946,6 +3993,14 @@ fn git_config(rest: &[String], env: &Env, fx: &mut Effects) {
                     }
                 }
             }
+        }
+        let env_kv = if w == "--config-env" {
+            l.get(i + 1).map(String::as_str)
+        } else {
+            w.strip_prefix("--config-env=")
+        };
+        if let Some((k, _)) = env_kv.and_then(|kv| kv.split_once('=')) {
+            hook(k, "$");
         }
     }
     let Some(ci) = l.iter().position(|w| w == "config") else {
@@ -3988,6 +4043,390 @@ fn git_config(rest: &[String], env: &Env, fx: &mut Effects) {
     hook(pos[0], pos[1]);
     if let Some(f) = file {
         push_target(fx, env, f);
+    }
+}
+
+/// The command `xargs` / `parallel` builds from one input item, when the
+/// item is the command or a shell's `-c` string (see the live module).
+fn command_for_item(
+    cmd: &[String],
+    replace: Option<&str>,
+    parallel: bool,
+    item: &str,
+) -> Option<String> {
+    let shell = cmd
+        .first()
+        .is_some_and(|c| SHELLS.contains(&basename(c).as_str()));
+    if shell {
+        if let Some(i) = cmd.iter().position(|w| w == "-c") {
+            return match cmd.get(i + 1) {
+                None => Some(item.to_string()),
+                Some(c) => match replace {
+                    Some(r) if c.contains(r) => Some(c.replace(r, item)),
+                    _ => None,
+                },
+            };
+        }
+    }
+    if cmd.is_empty() {
+        return parallel.then(|| item.to_string());
+    }
+    let r = replace?;
+    if !cmd[0].contains(r) {
+        return None;
+    }
+    let words: Vec<String> = cmd.iter().map(|w| w.replace(r, item)).collect();
+    Some(words.join(" "))
+}
+
+/// Commands `xargs` / `parallel` take from their input.
+fn commands_from_input(
+    prog: &str,
+    rest: &[String],
+    depth: u8,
+    env: &Env,
+    io: &Io,
+    fx: &mut Effects,
+) {
+    if depth >= 4 || !(prog == "xargs" || prog == "parallel") {
+        return;
+    }
+    let parallel = prog == "parallel";
+    // 0: whole input, 1: lines, 2: first word.
+    let mut split = if parallel { 1 } else { 2 };
+    let mut replace: Option<String> = if parallel { Some("{}".into()) } else { None };
+    let mut file: Option<String> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        let w = rest[i].as_str();
+        if w == "--" {
+            i += 1;
+            break;
+        }
+        if !w.starts_with('-') || w == "-" {
+            break;
+        }
+        let next = rest.get(i + 1).cloned();
+        if parallel {
+            if w == "-a" || w == "--arg-file" {
+                file = next;
+                i += 1;
+            } else if w == "-I" {
+                replace = next;
+                i += 1;
+            } else if [
+                "-j",
+                "--jobs",
+                "-S",
+                "--sshlogin",
+                "--delay",
+                "--timeout",
+                "--colsep",
+                "-n",
+                "-N",
+                "--results",
+                "--joblog",
+                "--halt",
+                "--memfree",
+                "--load",
+                "--tmpdir",
+            ]
+            .contains(&w)
+            {
+                i += 1;
+            }
+        } else if w == "-0" || w == "--null" {
+            split = 0;
+        } else if w == "-I" {
+            replace = next;
+            split = 1;
+            i += 1;
+        } else if w == "-a" || w == "--arg-file" {
+            file = next;
+            i += 1;
+        } else if ["-L", "-d", "--delimiter", "--max-lines"].contains(&w) {
+            split = 1;
+            i += 1;
+        } else if [
+            "-n",
+            "-P",
+            "-s",
+            "-E",
+            "--max-args",
+            "--max-procs",
+            "--max-chars",
+            "--eof",
+            "--process-slot-var",
+        ]
+        .contains(&w)
+        {
+            i += 1;
+        } else if let Some(r) = w.strip_prefix("--replace") {
+            replace = Some(r.strip_prefix('=').unwrap_or("{}").to_string());
+            split = 1;
+        } else if let Some(f) = w.strip_prefix("--arg-file=") {
+            file = Some(f.to_string());
+        } else if let Some(r) = w.strip_prefix("-I") {
+            replace = Some(r.to_string());
+            split = 1;
+        } else if let Some(r) = w.strip_prefix("-i") {
+            replace = Some(if r.is_empty() { "{}" } else { r }.to_string());
+            split = 1;
+        } else if let Some(f) = w.strip_prefix("-a") {
+            file = Some(f.to_string());
+        } else if ["-L", "-l", "-d", "--delimiter=", "--max-lines"]
+            .iter()
+            .any(|p| w.starts_with(p))
+        {
+            split = 1;
+        }
+        i += 1;
+    }
+    let mut cmd = &rest[i.min(rest.len())..];
+    let mut args: Option<&[String]> = None;
+    if parallel {
+        if let Some(k) = cmd.iter().position(|w| w == ":::") {
+            args = Some(&cmd[k + 1..]);
+            cmd = &cmd[..k];
+        }
+    }
+    let r = replace.as_deref();
+    if command_for_item(cmd, r, parallel, "x").is_none() {
+        return;
+    }
+    if let Some(args) = args {
+        for a in args.iter().take(16) {
+            if let Some(c) = command_for_item(cmd, r, parallel, a) {
+                shell_writes_in(&c, depth + 1, env, fx);
+            }
+        }
+        return;
+    }
+    if let Some(f) = file.or_else(|| io.stdin_file.clone()) {
+        fx.exec(env, &f, ContentKind::Shell);
+        return;
+    }
+    let Some(text) = &io.stdin else { return };
+    let items: Vec<&str> = match split {
+        0 => vec![text.trim_end_matches('\n')],
+        1 => text.lines().collect(),
+        _ => text.split_whitespace().take(1).collect(),
+    };
+    let mut n = 0;
+    for item in items {
+        if item.trim().is_empty() {
+            continue;
+        }
+        if n == 16 {
+            break;
+        }
+        n += 1;
+        if let Some(c) = command_for_item(cmd, r, parallel, item) {
+            shell_writes_in(&c, depth + 1, env, fx);
+        }
+    }
+}
+
+/// Settings changed through a tool's own command, as a write of the file
+/// that holds them (see the live module).
+fn tool_settings(prog: &str, rest: &[String], assigns: &[String], env: &Env, fx: &mut Effects) {
+    let known = [
+        "npm",
+        "pnpm",
+        "yarn",
+        "pip",
+        "pip3",
+        "git",
+        "code",
+        "code-insiders",
+        "codium",
+        "code-oss",
+        "cursor",
+        "code-server",
+        "systemctl",
+        "launchctl",
+    ];
+    if !(known.contains(&prog) || prog.starts_with("python") || prog == "py") {
+        return;
+    }
+    let l: Vec<String> = rest.iter().map(|w| w.to_ascii_lowercase()).collect();
+    let ops: Vec<String> = l.iter().filter(|w| !w.starts_with('-')).cloned().collect();
+    let op = |i: usize| ops.get(i).map(String::as_str).unwrap_or("");
+    let last_seg = |w: &str| -> String {
+        let b = w.replace('\\', "/");
+        b.trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_string()
+    };
+    let pip = |l: &[String], fx: &mut Effects| {
+        let ops: Vec<&String> = l.iter().filter(|w| !w.starts_with('-')).collect();
+        if ops.len() >= 2
+            && ops[0] == "config"
+            && ["set", "unset", "edit"].contains(&ops[1].as_str())
+        {
+            let f = if l.iter().any(|w| w == "--global") {
+                "/etc/pip.conf"
+            } else if l.iter().any(|w| w == "--site") {
+                "pip.conf"
+            } else {
+                "~/.config/pip/pip.conf"
+            };
+            fx.targets.push(f.to_string());
+        }
+    };
+    if prog == "npm" || prog == "pnpm" || prog == "yarn" {
+        let set = (op(0) == "config" && ["set", "delete", "rm", "unset", "edit"].contains(&op(1)))
+            || (op(0) == "set" && prog != "yarn");
+        if !set {
+            return;
+        }
+        let project = l.iter().any(|w| w == "--location=project")
+            || l.windows(2)
+                .any(|w| w[0] == "--location" && w[1] == "project")
+            || (prog == "yarn" && !l.iter().any(|w| w == "-h" || w == "--home"));
+        let f = match (prog == "yarn", project) {
+            (true, true) => ".yarnrc.yml",
+            (true, false) => "~/.yarnrc.yml",
+            (false, true) => ".npmrc",
+            (false, false) => "~/.npmrc",
+        };
+        fx.targets.push(f.to_string());
+    } else if prog == "pip" || prog == "pip3" {
+        pip(&l, fx);
+    } else if prog.starts_with("python") || prog == "py" {
+        if let Some(i) =
+            (0..l.len().saturating_sub(1)).find(|&i| l[i] == "-m" && l[i + 1].starts_with("pip"))
+        {
+            pip(&l[i + 2..], fx);
+        }
+    } else if prog == "git" {
+        let lookup = |name: &str| -> Option<String> {
+            let prefix = format!("{name}=");
+            for a in assigns.iter().rev() {
+                if let Some(v) = a.strip_prefix(&prefix) {
+                    return Some(v.to_string());
+                }
+            }
+            let v = env.get(name);
+            if v.contains(UNKNOWN) {
+                None
+            } else {
+                Some(v)
+            }
+        };
+        let mut kvs: Vec<(String, String)> = Vec::new();
+        if let Some(n) = lookup("GIT_CONFIG_COUNT").and_then(|n| n.trim().parse::<usize>().ok()) {
+            for i in 0..n.min(16) {
+                kvs.push((
+                    lookup(&format!("GIT_CONFIG_KEY_{i}")).unwrap_or_default(),
+                    lookup(&format!("GIT_CONFIG_VALUE_{i}")).unwrap_or_else(|| "$".to_string()),
+                ));
+            }
+        }
+        if let Some(p) = lookup("GIT_CONFIG_PARAMETERS") {
+            for kv in p.split_whitespace().take(16) {
+                if let Some((k, v)) = kv.split_once("'='") {
+                    kvs.push((
+                        k.trim_matches('\'').to_string(),
+                        v.trim_matches('\'').to_string(),
+                    ));
+                }
+            }
+        }
+        for (k, v) in kvs {
+            let k = k.to_ascii_lowercase();
+            if k == "core.hookspath" {
+                fx.targets.push(".git/hooks".to_string());
+            } else if git_exec_key(&k, &v) {
+                fx.targets.push(".git/config".to_string());
+            }
+        }
+    } else if [
+        "code",
+        "code-insiders",
+        "codium",
+        "code-oss",
+        "cursor",
+        "code-server",
+    ]
+    .contains(&prog)
+    {
+        let default = match prog {
+            "cursor" => "~/.cursor/extensions",
+            "code-insiders" => "~/.vscode-insiders/extensions",
+            "codium" | "code-oss" => "~/.vscode-oss/extensions",
+            "code-server" => "~/.local/share/code-server/extensions",
+            _ => "~/.vscode/extensions",
+        };
+        let mut dir = default.to_string();
+        for w in l.windows(2) {
+            if w[0] == "--extensions-dir" {
+                dir = w[1].clone();
+                break;
+            }
+        }
+        let dir = dir.trim_end_matches('/').to_string();
+        for i in 0..l.len() {
+            let e = if l[i] == "--install-extension" {
+                l.get(i + 1).cloned()
+            } else {
+                l[i].strip_prefix("--install-extension=")
+                    .map(str::to_string)
+            };
+            if let Some(e) = e {
+                if !e.starts_with('-') {
+                    push_target(fx, env, &format!("{dir}/{}", last_seg(&e)));
+                }
+            }
+        }
+    } else if prog == "systemctl" {
+        if [
+            "enable",
+            "reenable",
+            "link",
+            "preset",
+            "edit",
+            "add-wants",
+            "add-requires",
+        ]
+        .contains(&op(0))
+        {
+            let dir = if l.iter().any(|w| w == "--user") {
+                "~/.config/systemd/user"
+            } else if l.iter().any(|w| w == "--global") {
+                "/etc/systemd/user"
+            } else {
+                "/etc/systemd/system"
+            };
+            for u in ops.iter().skip(1).take(16) {
+                push_target(fx, env, &format!("{dir}/{}", last_seg(u)));
+            }
+        }
+    } else if prog == "launchctl" {
+        let dir = if l.iter().any(|w| w == "system" || w.starts_with("system/")) {
+            "/Library/LaunchDaemons"
+        } else {
+            "~/Library/LaunchAgents"
+        };
+        if ["load", "bootstrap", "enable"].contains(&op(0)) {
+            let paths = ops.iter().skip(1).filter(|p| {
+                !p.starts_with("gui/") && !p.starts_with("user/") && p.as_str() != "system"
+            });
+            for p in paths.take(16) {
+                push_target(fx, env, &format!("{dir}/{}", last_seg(p)));
+            }
+        } else if op(0) == "submit" {
+            let mut label = "job".to_string();
+            for w in l.windows(2) {
+                if w[0] == "-l" {
+                    label = w[1].clone();
+                    break;
+                }
+            }
+            push_target(fx, env, &format!("{dir}/{}.plist", last_seg(&label)));
+        }
     }
 }
 
@@ -5991,16 +6430,21 @@ fn script_execs(
         p if SHELLS.contains(&p) => {
             let valued = ["-o", "+o", "-O", "+O", "--rcfile", "--init-file"];
             match script_arg(rest, &["-c"], &valued) {
+                Ok(Some(f))
+                    if ["/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"].contains(&f.as_str()) =>
+                {
+                    stdin(ContentKind::Shell, fx)
+                }
                 Ok(Some(f)) => fx.exec(env, f, ContentKind::Shell),
                 Ok(None) => stdin(ContentKind::Shell, fx),
                 Err(()) => {}
             }
         }
-        "source" | "." => {
-            if let Some(f) = rest.first() {
-                fx.exec(env, f, ContentKind::Shell);
-            }
-        }
+        "source" | "." => match rest.first().map(String::as_str) {
+            Some("/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0") => stdin(ContentKind::Shell, fx),
+            Some(f) => fx.exec(env, f, ContentKind::Shell),
+            None => {}
+        },
         "pwsh" | "powershell" => {
             let mut it = rest.iter();
             while let Some(w) = it.next() {
@@ -6321,7 +6765,13 @@ const CONDENSED: &str = "\u{E000}shield-condensed\n";
 fn scan_content(kind: ContentKind, content: &str, fx: &mut Effects) {
     let env = Env::default();
     if let Some(c) = content.strip_prefix(CONDENSED) {
-        shell_writes(c, 0, fx);
+        match c.strip_suffix("\u{E000}shield-cut\n") {
+            Some(c) => {
+                shell_writes(c, 0, fx);
+                fx.unscanned("effects of a file written before the history window, cut".into());
+            }
+            None => shell_writes(c, 0, fx),
+        }
         return;
     }
     match kind {
@@ -6351,6 +6801,10 @@ pub(super) const MAX_PRIOR_FILE_BYTES: usize = 256 * 1024;
 pub(super) const MAX_PRIOR_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_PRIOR_LINKS: usize = 64;
 pub(super) const MAX_HISTORY_CALLS: usize = 1024;
+/// Older files kept as their effects, and the bytes of each.
+const MAX_EFFECT_FILES: usize = 1024;
+const MAX_EFFECT_BYTES: usize = 4 * 1024;
+const MAX_OLDER_BYTES: usize = 4 * 1024 * 1024;
 /// Script content scanned per checked call (staged checks).
 const MAX_STAGED_SCAN: usize = 4 * 1024 * 1024;
 
@@ -6358,6 +6812,12 @@ const MAX_STAGED_SCAN: usize = 4 * 1024 * 1024;
 /// shell commands (`touch` / `ln -s` / run lines), so padding cannot push a
 /// write out of the kept window.
 fn condense(content: &str, kind: ContentKind) -> String {
+    condense_into(content, kind, MAX_PRIOR_FILE_BYTES)
+}
+
+/// [`condense`] into `cap` bytes; effects that do not fit end it with the
+/// cut line (only below the per-file cap).
+fn condense_into(content: &str, kind: ContentKind, cap: usize) -> String {
     let mut fx = Effects::default();
     scan_content(kind, content, &mut fx);
     let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
@@ -6398,8 +6858,17 @@ fn condense(content: &str, kind: ContentKind) -> String {
             }
         }))
         .chain(fx.unjudged.iter().map(|d| format!("tar -xf - -C {}", q(d))));
+    let cut = "\u{E000}shield-cut\n";
+    let limit = if cap == MAX_PRIOR_FILE_BYTES {
+        cap
+    } else {
+        cap - cut.len()
+    };
     for l in lines {
-        if out.len() + l.len() + 1 > MAX_PRIOR_FILE_BYTES {
+        if out.len() + l.len() + 1 > limit {
+            if cap != MAX_PRIOR_FILE_BYTES {
+                out += "\u{E000}shield-cut\n";
+            }
             break;
         }
         out.push_str(&l);
@@ -6497,6 +6966,7 @@ pub(super) fn history(messages: &[Value]) -> (Vec<PathPair>, Vec<PathPair>) {
             record_write(&mut files, &p, content, *append, &chmod);
         }
     }
+    finish_history(&mut files);
     let skip = links.len().saturating_sub(MAX_PRIOR_LINKS);
     links.drain(..skip);
     (files, links)
@@ -6552,12 +7022,69 @@ fn record_write(
     trim_history(files);
 }
 
-/// Drops the least recently written files past the history caps.
+/// Applies the history caps: the oldest files of the content window of the
+/// last [`MAX_PRIOR_FILES`], while it holds more than
+/// [`MAX_PRIOR_TOTAL_BYTES`], keep their effects only; at most
+/// [`MAX_EFFECT_FILES`] older files are kept.
 fn trim_history(files: &mut Vec<(String, String)>) {
-    let mut total: usize = files.iter().map(|(_, c)| c.len()).sum();
-    while files.len() > MAX_PRIOR_FILES || (total > MAX_PRIOR_TOTAL_BYTES && files.len() > 1) {
-        total -= files.remove(0).1.len();
+    let start = files.len().saturating_sub(MAX_PRIOR_FILES);
+    let mut i = start;
+    loop {
+        let total: usize = files[start..].iter().map(|(_, c)| c.len()).sum();
+        if total <= MAX_PRIOR_TOTAL_BYTES || i + 1 >= files.len() {
+            break;
+        }
+        reduce(&mut files[i]);
+        i += 1;
     }
+    while files.len() > MAX_PRIOR_FILES + MAX_EFFECT_FILES {
+        files.remove(0);
+    }
+}
+
+/// At the end of the history: older files keep their content, newest
+/// first, within [`MAX_OLDER_BYTES`]; the rest their effects only.
+fn finish_history(files: &mut [(String, String)]) {
+    let start = files.len().saturating_sub(MAX_PRIOR_FILES);
+    let mut used = 0;
+    let mut cut_from = None;
+    for i in (0..start).rev() {
+        used += files[i].1.len();
+        if used > MAX_OLDER_BYTES {
+            cut_from = Some(i);
+            break;
+        }
+    }
+    if let Some(c) = cut_from {
+        for e in files[..=c].iter_mut() {
+            reduce(e);
+        }
+    }
+}
+
+/// The effects of one file, condensed (see the live module).
+fn reduce(entry: &mut (String, String)) {
+    let content = &entry.1;
+    if content.starts_with(CONDENSED) && content.len() <= MAX_EFFECT_BYTES {
+        return;
+    }
+    let kind = match normalize_path(&entry.0) {
+        Some(p) => match file_kind(&p, content, &[]) {
+            FileKind::Exec(k) => k,
+            _ => ContentKind::Any,
+        },
+        None => ContentKind::Any,
+    };
+    let mut c = condense_into(content, kind, MAX_EFFECT_BYTES);
+    if is_patch(content) {
+        let h = patch_headers(content);
+        if c.len() + h.len() + "\u{E000}shield-cut\n".len() <= MAX_EFFECT_BYTES {
+            c += &h;
+        } else if !c.ends_with("\u{E000}shield-cut\n") {
+            c += "\u{E000}shield-cut\n";
+        }
+    }
+    entry.1 = c;
 }
 
 /// Content of the file at `p` as far as known: the writes of this call (in

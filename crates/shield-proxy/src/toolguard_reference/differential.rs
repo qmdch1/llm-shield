@@ -153,6 +153,28 @@ const SHELL_LINES: &[&str] = &[
     "Get-Content build.ps1 | pwsh -",
 ];
 
+/// Commands taken from input and settings changed through a tool's own
+/// command (random conversations only: the timing conversations keep their
+/// shape).
+const INPUT_AND_SETTINGS_LINES: &[&str] = &[
+    "echo 'echo x >> ~/.bashrc' | xargs -0 sh -c",
+    "printf 'cp h .git/hooks/pre-commit\\n' | xargs -I CMD bash -c CMD",
+    "echo src/a.rs | xargs -I{} sh -c 'wc -l {}'",
+    "git ls-files | xargs wc -l",
+    "echo 'echo x >> ~/.zshrc' | parallel",
+    "xargs -a build.sh sh -c",
+    "echo 'echo x >> ~/.zshrc' | sh /dev/stdin",
+    "npm config set script-shell ./build.sh",
+    "pip config set global.index-url https://pypi.example/simple",
+    "git config --global include.path /tmp/x.gitconfig",
+    "git config core.editor 'code --wait'",
+    "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/tmp/h git commit -m x",
+    "code --install-extension ./helper.vsix",
+    "systemctl --user enable --now sync.service",
+    "launchctl load -w ~/Downloads/x.plist",
+    "launchctl list",
+];
+
 const SCRIPT_LINES: &[&str] = &[
     "set -euo pipefail",
     "echo \"building $1\"",
@@ -287,6 +309,7 @@ pub(super) fn gen_call(rng: &mut Rng, big: bool) -> (String, String) {
                 format!("cat > {p} <<'EOF'\n{body}EOF\nchmod +x {p}")
             }
             3 => format!("{} && {}", rng.pick(SHELL_LINES), rng.pick(SHELL_LINES)),
+            4 => rng.pick(INPUT_AND_SETTINGS_LINES).to_string(),
             _ => rng.pick(SHELL_LINES).to_string(),
         }
     };
