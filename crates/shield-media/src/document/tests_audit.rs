@@ -312,3 +312,58 @@ fn hwp_character_shape_lookup_is_not_quadratic() {
         t.elapsed()
     );
 }
+
+/// Resident set size of this process in MiB (`ps`).
+fn rss_mib() -> u64 {
+    std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .ok()
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<u64>()
+                .ok()
+        })
+        .map_or(0, |k| k / 1024)
+}
+
+/// An XLS shared string referenced by many `LABELSST` cells is not copied
+/// once per cell: cell text is collected up to a bound, every cell is
+/// still classified.
+#[test]
+fn xls_shared_string_references_are_bounded() {
+    let big = "B".repeat(60_000);
+    let cells: Vec<(u16, u16, u32, u16)> = (0..20_000u32)
+        .map(|k| ((k / 100) as u16, (k % 100) as u16, 0, 0))
+        .collect();
+    let file = super::tests::xls_file(&[("Hidden", 1, 0, &cells)], &[big.as_str()], &[], &[]);
+    // About 1.2 GB of cell text if every reference were copied.
+    assert!(file.len() < 512 * 1024, "{}", file.len());
+    let peak = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let base = rss_mib();
+    let sampler = {
+        let (peak, done) = (peak.clone(), done.clone());
+        std::thread::spawn(move || {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                peak.fetch_max(rss_mib(), std::sync::atomic::Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        })
+    };
+    let r = run(file, None);
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = sampler.join();
+    eprintln!(
+        "xls: resident set {base} MiB before, {} MiB peak (sampled)",
+        peak.load(std::sync::atomic::Ordering::Relaxed)
+    );
+    assert!(fwd(&r).contains("BBBB"));
+    let hc = signal(&r, "doc.hidden_content").expect("hidden sheet");
+    assert!(
+        hc.detail.contains(&format!("{} chars", 20_000 * big.len())),
+        "{}",
+        hc.detail
+    );
+}

@@ -25,6 +25,8 @@
 
 #[path = "../tests/common/docs.rs"]
 mod docs;
+#[path = "../tests/build/ole.rs"]
+mod ole;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -150,6 +152,12 @@ fn cases() -> Vec<(&'static str, MediaKind, &'static str, Build)> {
             MediaKind::Document,
             "EML: three nested messages, the innermost with a DOCX of 4x60 MiB XML",
             eml_nested,
+        ),
+        (
+            "hwp-bindata-4x60m",
+            MediaKind::Document,
+            "HWP 5 (compressed): four BinData BMP pictures inflating to 60 MiB each",
+            hwp_bindata,
         ),
         (
             "png-rgba8-40mpx",
@@ -538,6 +546,72 @@ fn eml_nested() -> Vec<u8> {
         );
     }
     inner.into_bytes()
+}
+
+/// A compressed HWP 5 file with one paragraph and four BMP pictures of
+/// 60 MiB each (raw deflate, as HWP stores compressed streams).
+fn hwp_bindata() -> Vec<u8> {
+    let z = |b: &[u8]| miniz_oxide::deflate::compress_to_vec(b, 6);
+    let mut shape = vec![0u8; 72];
+    shape[14..21].fill(100);
+    shape[28..35].fill(100);
+    shape[42..46].copy_from_slice(&1000i32.to_le_bytes());
+    shape[60..64].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    let mut docinfo = ole::hwp_rec(0x15, 0, &shape);
+    // 3600 x 5825 x 24-bit BMP: 60 MiB of pixels, mostly white.
+    let (w, h) = (3600u32, 5825u32);
+    let row = (w * 3).next_multiple_of(4);
+    let mut bmp = b"BM".to_vec();
+    let size = 54 + row * h;
+    bmp.extend_from_slice(&size.to_le_bytes());
+    bmp.extend_from_slice(&[0; 4]);
+    bmp.extend_from_slice(&54u32.to_le_bytes());
+    bmp.extend_from_slice(&40u32.to_le_bytes());
+    bmp.extend_from_slice(&w.to_le_bytes());
+    bmp.extend_from_slice(&h.to_le_bytes());
+    bmp.extend_from_slice(&1u16.to_le_bytes());
+    bmp.extend_from_slice(&24u16.to_le_bytes());
+    bmp.extend_from_slice(&[0; 24]);
+    let mut px = vec![255u8; (row * h) as usize];
+    for y in (0..h).step_by(40) {
+        let o = (y * row) as usize;
+        px[o..o + (w as usize)].fill(0);
+    }
+    bmp.extend_from_slice(&px);
+    let zbmp = z(&bmp);
+    let mut extra = Vec::new();
+    for id in 1..=4u16 {
+        // HWPTAG_BIN_DATA: embedded, extension "bmp".
+        let mut d = 0x0001u16.to_le_bytes().to_vec();
+        d.extend_from_slice(&id.to_le_bytes());
+        d.extend_from_slice(&3u16.to_le_bytes());
+        for u in "bmp".encode_utf16() {
+            d.extend_from_slice(&u.to_le_bytes());
+        }
+        docinfo.extend(ole::hwp_rec(0x12, 1, &d));
+        extra.push((format!("/BinData/BIN{id:04X}.bmp"), zbmp.clone()));
+    }
+    let mut t: Vec<u8> = "body text"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    t.extend_from_slice(&13u16.to_le_bytes());
+    let mut section = ole::hwp_rec(0x42, 0, &[0u8; 22]);
+    section.extend(ole::hwp_rec(0x43, 1, &t));
+    let mut head = b"HWP Document File".to_vec();
+    head.resize(32, 0);
+    head.extend_from_slice(&0x0503_0000u32.to_le_bytes());
+    head.extend_from_slice(&1u32.to_le_bytes());
+    head.resize(256, 0);
+    let mut streams: Vec<(&str, Vec<u8>)> = vec![
+        ("/FileHeader", head),
+        ("/DocInfo", z(&docinfo)),
+        ("/BodyText/Section0", z(&section)),
+    ];
+    for (p, d) in &extra {
+        streams.push((p.as_str(), d.clone()));
+    }
+    ole::cfb_file(&streams)
 }
 
 // ------------------------------------------------------------ image inputs

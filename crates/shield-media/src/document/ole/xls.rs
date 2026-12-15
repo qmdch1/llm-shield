@@ -41,6 +41,37 @@ const IMDATA: u16 = 0x007F;
 const EOF: u16 = 0x000A;
 const CONTINUE: u16 = 0x003C;
 
+/// The cells of one sheet: (row, column, text, XF, visible characters).
+/// Text is kept while the workbook's collected text is under `cap`; later
+/// cells keep their position and character count only.
+struct Cells {
+    v: Vec<(u16, u16, String, u16, usize)>,
+    bytes: usize,
+    cap: usize,
+}
+
+impl Cells {
+    fn push(&mut self, rw: u16, col: u16, text: String, xf: u16) {
+        let n = text.chars().filter(|c| !c.is_whitespace()).count();
+        if self.bytes <= self.cap {
+            self.bytes += text.len() + 1;
+            self.v.push((rw, col, text, xf, n));
+        } else {
+            self.v.push((rw, col, String::new(), xf, n));
+        }
+    }
+
+    /// A cell showing `text` (a shared string): copied only while kept.
+    fn push_ref(&mut self, rw: u16, col: u16, text: &str, n: usize, xf: u16) {
+        if self.bytes <= self.cap {
+            self.bytes += text.len() + 1;
+            self.v.push((rw, col, text.to_string(), xf, n));
+        } else {
+            self.v.push((rw, col, String::new(), xf, n));
+        }
+    }
+}
+
 fn bad(why: &str) -> MediaError {
     MediaError::decode(MediaKind::Document, format!("XLS: {why}"))
 }
@@ -580,6 +611,12 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
     let mut header_footer = String::new();
     let mut formula_text = String::new();
     let mut text_bytes = 0usize;
+    // Visible characters of each shared string (a cell referencing one is
+    // classified without copying it).
+    let sst_chars: Vec<usize> = sst
+        .iter()
+        .map(|s| s.chars().filter(|c| !c.is_whitespace()).count())
+        .collect();
     for (sheet_no, (name, state, kind, pos)) in sheets.iter().enumerate() {
         cx.deadline.check("xls:sheets")?;
         let location = format!("sheet {}", crate::document::zip::short(name));
@@ -618,10 +655,16 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
                 ),
             );
         }
-        let mut cells: Vec<(u16, u16, String, u16)> = Vec::new();
         // Text beyond what can be forwarded is not collected (the
-        // forwarded text is cut at max_text_bytes anyway).
+        // forwarded text is cut at max_text_bytes anyway); cells past it
+        // are still classified (one shared string can be referenced by
+        // every cell of the workbook).
         let cap = cx.cfg.max_text_bytes.saturating_mul(4);
+        let mut cells = Cells {
+            v: Vec::new(),
+            bytes: text_bytes,
+            cap,
+        };
         let mut hidden_rows = std::collections::HashSet::new();
         let mut hidden_cols: Vec<(u16, u16)> = Vec::new();
         let mut depth = 0usize;
@@ -639,9 +682,6 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
                     u16_at(d, 4).unwrap_or(0),
                 )
             };
-            if text_bytes > cap {
-                break;
-            }
             match r.typ {
                 BOF => depth += 1,
                 EOF => {
@@ -653,26 +693,26 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
                 _ if depth > 1 => {}
                 0x00FD => {
                     let (rw, col, xf) = cell(d);
-                    if let Some(s) = u32_at(d, 6).and_then(|k| sst.get(k as usize)) {
-                        cells.push((rw, col, s.clone(), xf));
+                    if let Some(k) = u32_at(d, 6).map(|k| k as usize).filter(|&k| k < sst.len()) {
+                        cells.push_ref(rw, col, &sst[k], sst_chars[k], xf);
                     }
                 }
                 0x0204 | 0x00D6 => {
                     let (rw, col, xf) = cell(d);
                     if let Some((s, _)) = biff.string(d, 6, true) {
-                        cells.push((rw, col, s, xf));
+                        cells.push(rw, col, s, xf);
                     }
                 }
                 0x0203 => {
                     let (rw, col, xf) = cell(d);
                     if let Some(b) = d.get(6..14) {
                         let v = f64::from_le_bytes(b.try_into().unwrap_or([0; 8]));
-                        cells.push((rw, col, number(v), xf));
+                        cells.push(rw, col, number(v), xf);
                     }
                 }
                 0x027E => {
                     let (rw, col, xf) = cell(d);
-                    cells.push((rw, col, number(rk(u32_at(d, 6).unwrap_or(0))), xf));
+                    cells.push(rw, col, number(rk(u32_at(d, 6).unwrap_or(0))), xf);
                 }
                 0x00BD => {
                     let rw = u16_at(d, 0).unwrap_or(0);
@@ -681,7 +721,7 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
                     for k in 0..n {
                         let xf = u16_at(d, 4 + k * 6).unwrap_or(0);
                         let v = rk(u32_at(d, 6 + k * 6).unwrap_or(0));
-                        cells.push((rw, first.saturating_add(k as u16), number(v), xf));
+                        cells.push(rw, first.saturating_add(k as u16), number(v), xf);
                     }
                 }
                 0x0205 => {
@@ -692,7 +732,7 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
                         } else {
                             "FALSE"
                         };
-                        cells.push((rw, col, b.into(), xf));
+                        cells.push(rw, col, b.into(), xf);
                     }
                 }
                 0x0006 => {
@@ -702,17 +742,17 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
                     if val[6] == 0xFF && val[7] == 0xFF {
                         match val[0] {
                             0 => last_formula = Some((rw, col, xf)),
-                            1 => cells.push((
+                            1 => cells.push(
                                 rw,
                                 col,
                                 if val[2] != 0 { "TRUE" } else { "FALSE" }.into(),
                                 xf,
-                            )),
+                            ),
                             _ => {}
                         }
                     } else {
                         let v = f64::from_le_bytes(val.try_into().unwrap_or([0; 8]));
-                        cells.push((rw, col, number(v), xf));
+                        cells.push(rw, col, number(v), xf);
                     }
                     let cce = usize::from(u16_at(d, 20).unwrap_or(0));
                     formula_strings(d.get(22..22 + cce).unwrap_or(&[]), biff, &mut formula_text);
@@ -721,7 +761,7 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
                     if let (Some((rw, col, xf)), Some((s, _))) =
                         (last_formula.take(), biff.string(d, 0, true))
                     {
-                        cells.push((rw, col, s, xf));
+                        cells.push(rw, col, s, xf);
                     }
                 }
                 0x0208 => {
@@ -810,11 +850,12 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
                 _ => {}
             }
         }
-        text_bytes += cells.iter().map(|c| c.2.len() + 1).sum::<usize>();
+        text_bytes = cells.bytes;
+        let mut cells = cells.v;
         cells.sort_by_key(|c| (c.0, c.1));
         let mut out = String::new();
         let mut row: Option<u16> = None;
-        for (rw, col, text, xf) in cells {
+        for (rw, col, text, xf, n) in cells {
             if row != Some(rw) {
                 if row.is_some() {
                     out.push('\n');
@@ -823,7 +864,6 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
             } else {
                 out.push('\t');
             }
-            let n = text.chars().filter(|c| !c.is_whitespace()).count();
             let col_hidden = hidden_cols.iter().any(|&(a, b)| (a..=b).contains(&col));
             if *state == 2 {
                 cx.hidden.add("very hidden sheet", n, location.clone());

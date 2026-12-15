@@ -2511,11 +2511,11 @@ fn xl_str(s: &str, wide_len: bool) -> Vec<u8> {
 }
 
 /// Cells of a synthetic sheet: (row, col, SST index, XF).
-type Cells<'a> = &'a [(u16, u16, u32, u16)];
+pub(super) type Cells<'a> = &'a [(u16, u16, u32, u16)];
 
 /// A BIFF8 workbook: sheets of (name, state, kind, cells), the SST, extra
 /// globals and extra sheet-1 records.
-fn xls_file(
+pub(super) fn xls_file(
     sheets: &[(&str, u8, u8, Cells<'_>)],
     sst: &[&str],
     globals_extra: &[u8],
