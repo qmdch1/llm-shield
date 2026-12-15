@@ -14,6 +14,7 @@ mod breaker;
 mod cache;
 mod detector;
 mod error;
+mod frame;
 mod moderator;
 pub mod taxonomy;
 
