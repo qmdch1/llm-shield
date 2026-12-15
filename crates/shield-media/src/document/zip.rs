@@ -349,9 +349,21 @@ impl<'a> Archive<'a> {
             raw.to_vec()
         } else {
             let limit = usize::try_from(e.size).map_err(|_| bad("entry size"))?;
-            match miniz_oxide::inflate::decompress_to_vec_with_limit(raw, limit) {
-                Ok(v) => v,
-                Err(err) if err.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput => {
+            // Inflated into a buffer of the declared size (checked against
+            // the budget above): a growing vector would hold up to twice
+            // the entry while it doubles.
+            let mut v = vec![0u8; limit];
+            match miniz_oxide::inflate::decompress_slice_iter_to_slice(
+                &mut v,
+                std::iter::once(raw),
+                false,
+                true,
+            ) {
+                Ok(n) => {
+                    v.truncate(n);
+                    v
+                }
+                Err(miniz_oxide::inflate::TINFLStatus::HasMoreOutput) => {
                     return Err(bad(format!(
                         "entry {} inflates beyond its declared size",
                         short(&e.name)

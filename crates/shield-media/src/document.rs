@@ -407,6 +407,28 @@ impl Default for DocumentFormats {
 /// attached messages and their attachments).
 pub(crate) const MAX_NESTED_DEPTH: u32 = 3;
 
+/// Most memory, estimated, that the parsed structures of one document may
+/// hold at once (PDF objects of every revision and object stream, PDF
+/// fonts with their ToUnicode maps, ...). Decompressed bytes are bounded
+/// separately ([`DocumentConfig::max_decompressed_bytes`]); this bounds
+/// what parsing them builds, which can be 16-64 times their size (one
+/// byte of PDF object data can become a 32-byte object). Over it the
+/// document is refused ([`MediaError::TooLarge`] `parsed_bytes`).
+/// 100 000 ordinary objects (link annotations) hold under three quarters
+/// of it. Proposed configuration key:
+/// `inbound.media.inspect.document.max_parsed_mb`.
+pub(crate) const MAX_PARSED_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Text one document collects from its parts, as a multiple of
+/// [`DocumentConfig::max_text_bytes`]: the forwarded text is at most
+/// `max_text_bytes` (sections in document order), so text far beyond it
+/// could never be forwarded or inspected, and holding it (256 MiB of XML
+/// is 256 MiB of text) is what made one inspection need hundreds of
+/// megabytes. Text past the budget is still classified (hidden text,
+/// signals); it is not kept. Inspected-only text is bounded at
+/// `max_text_bytes` in [`Ctx::finish`].
+const COLLECTED_TEXT_FACTOR: usize = 4;
+
 /// Document inspection state.
 #[derive(Debug)]
 pub(crate) struct DocumentEngine {
@@ -719,6 +741,10 @@ pub(crate) struct Ctx<'a> {
     pub hidden_content: Tally,
     /// Bytes decompressed / decoded so far.
     inflated: u64,
+    /// Estimated bytes of parsed structures held ([`MAX_PARSED_BYTES`]).
+    parsed: u64,
+    /// Bytes of part text still collected ([`COLLECTED_TEXT_FACTOR`]).
+    text_left: usize,
     ocr: &'a OcrFn<'a>,
     ocr_time: Duration,
     ocr_passes: Vec<PassStat>,
@@ -759,6 +785,8 @@ impl<'a> Ctx<'a> {
             hidden: Tally::default(),
             hidden_content: Tally::default(),
             inflated: 0,
+            parsed: 0,
+            text_left: cfg.max_text_bytes.saturating_mul(COLLECTED_TEXT_FACTOR),
             ocr,
             ocr_time: Duration::ZERO,
             ocr_passes: Vec::new(),
@@ -791,6 +819,43 @@ impl<'a> Ctx<'a> {
             ));
         }
         Ok(())
+    }
+
+    /// Accounts `bytes` (estimated) of parsed structures that stay in
+    /// memory while the document is inspected; over [`MAX_PARSED_BYTES`]
+    /// the document is refused.
+    pub(crate) fn hold(&mut self, bytes: usize) -> Result<(), MediaError> {
+        self.parsed = self.parsed.saturating_add(bytes as u64);
+        if self.parsed > MAX_PARSED_BYTES {
+            return Err(MediaError::too_large(
+                "parsed_bytes",
+                MAX_PARSED_BYTES,
+                self.parsed,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Bytes of part text the document may still collect (see
+    /// [`COLLECTED_TEXT_FACTOR`]); extractors stop building text at it.
+    pub(crate) fn text_room(&self) -> usize {
+        self.text_left
+    }
+
+    /// Accounts `n` bytes of collected part text.
+    pub(crate) fn use_text(&mut self, n: usize) {
+        self.text_left = self.text_left.saturating_sub(n);
+    }
+
+    /// Estimated bytes of parsed structures held so far.
+    #[cfg(test)]
+    pub(crate) fn parsed_bytes(&self) -> u64 {
+        self.parsed
+    }
+
+    /// Estimated bytes of parsed structures still allowed.
+    pub(crate) fn parsed_left(&self) -> usize {
+        usize::try_from(MAX_PARSED_BYTES.saturating_sub(self.parsed)).unwrap_or(usize::MAX)
     }
 
     /// Bytes still allowed for one decoded stream / entry.
@@ -854,6 +919,40 @@ impl<'a> Ctx<'a> {
     fn optional_time_left(&self) -> bool {
         // remaining >= (elapsed + remaining) / 2
         self.deadline.remaining() >= self.t0.elapsed()
+    }
+
+    /// Whether an image would be OCR'd now, checked before it is decoded:
+    /// `Ok(Some(reason))` when it would be skipped, an error when a
+    /// `mandatory` image cannot be read (see [`Ctx::ocr_image`], which
+    /// checks the same).
+    pub(crate) fn ocr_precheck(&self, mandatory: bool) -> Result<Option<String>, MediaError> {
+        if !self.cfg.ocr_images {
+            if mandatory {
+                return Err(MediaError::Unsupported {
+                    kind: MediaKind::Document,
+                    reason:
+                        "a page consists only of an image and OCR of document images is disabled",
+                });
+            }
+            return Ok(Some("OCR of document images disabled".into()));
+        }
+        if self.images_ocrd >= self.cfg.max_images {
+            if mandatory {
+                return Err(MediaError::too_large(
+                    "images",
+                    u64::from(self.cfg.max_images),
+                    u64::from(self.images_ocrd) + 1,
+                ));
+            }
+            return Ok(Some(format!(
+                "more than max_images ({})",
+                self.cfg.max_images
+            )));
+        }
+        if !mandatory && !self.optional_time_left() {
+            return Ok(Some("time budget".into()));
+        }
+        Ok(None)
     }
 
     /// OCRs an embedded image. `mandatory`: the image is the only content
@@ -947,6 +1046,9 @@ impl<'a> Ctx<'a> {
         let mut child = Ctx::new(self.cfg, self.image_cfg, self.deadline, self.t0, self.ocr);
         child.depth = self.depth + 1;
         child.inflated = self.inflated;
+        // What this document holds stays held while the attachment is
+        // inspected; the attachment's own structures are freed with it.
+        child.parsed = self.parsed;
         child.images_ocrd = self.images_ocrd;
         child.ticks = self.ticks;
         let r = dispatch(&mut child, input);
@@ -982,6 +1084,8 @@ impl<'a> Ctx<'a> {
         let mut forward = header;
         let mut extracted = Vec::new();
         let mut inspected_only = Vec::new();
+        let mut inspected_only_bytes = 0usize;
+        let mut inspected_dropped = 0usize;
         let mut truncated_at: Option<usize> = None;
         let mut dropped = 0usize;
         let mut sections = 0usize;
@@ -990,7 +1094,21 @@ impl<'a> Ctx<'a> {
                 continue;
             }
             if !section.forward {
-                inspected_only.extend(section.chunks);
+                // Inspected, never forwarded: bounded like the forwarded
+                // text (the detectors read all of it).
+                for mut c in section.chunks {
+                    let room = max.saturating_sub(inspected_only_bytes);
+                    if c.text.len() > room {
+                        let cut = floor_char_boundary(&c.text, room);
+                        inspected_dropped += c.text.len() - cut;
+                        c.text.truncate(cut);
+                    }
+                    if c.text.trim().is_empty() {
+                        continue;
+                    }
+                    inspected_only_bytes += c.text.len();
+                    inspected_only.push(c);
+                }
                 continue;
             }
             sections += 1;
@@ -1035,6 +1153,16 @@ impl<'a> Ctx<'a> {
                 ),
             );
         }
+        if inspected_dropped > 0 {
+            self.signal(
+                "doc.text_truncated",
+                Severity::Low,
+                format!(
+                    "inspected-only text (never forwarded) cut at {max} bytes; {inspected_dropped} bytes dropped"
+                ),
+            );
+        }
+
         if !self.hidden.is_empty() {
             let d = self.hidden.detail();
             self.signal("doc.hidden_text", Severity::High, d);
@@ -1191,6 +1319,8 @@ pub(crate) fn test_ctx_deadline<R>(deadline: Deadline, f: impl FnOnce(&mut Ctx<'
 mod mutation_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_audit;
 #[cfg(test)]
 mod tests_legacy;
 #[cfg(test)]

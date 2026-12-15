@@ -89,11 +89,18 @@ struct OdfText<'a> {
     cells: usize,
     /// Open paragraphs / headings.
     paras: usize,
+    /// Text is kept up to this length (the document's collected-text
+    /// budget); past it runs are still classified.
+    max_out: usize,
 }
 
 impl OdfText<'_> {
     fn location(&self) -> String {
         short(&self.part)
+    }
+
+    fn room(&self) -> bool {
+        self.out.len() < self.max_out
     }
 }
 
@@ -102,7 +109,7 @@ impl Handler for OdfText<'_> {
         self.depth += 1;
         let d = self.depth;
         match (e.ns, e.local) {
-            (Ns::OdfText, "s") => {
+            (Ns::OdfText, "s") if self.room() => {
                 let n: usize = e.attr("c").and_then(|v| v.parse().ok()).unwrap_or(1);
                 self.out.push_str(&" ".repeat(n.min(64)));
             }
@@ -285,7 +292,9 @@ impl Handler for OdfText<'_> {
                 cx.hidden_content.add(why, n, self.location());
             }
         }
-        self.out.push_str(t);
+        if self.room() {
+            self.out.push_str(t);
+        }
     }
 
     fn comment(&mut self, t: &str, cx: &mut Ctx<'_>) {
@@ -294,6 +303,9 @@ impl Handler for OdfText<'_> {
         }
         let n = t.chars().filter(|c| !c.is_whitespace()).count();
         cx.hidden_content.add("XML comment", n, self.location());
+        if !self.room() {
+            return;
+        }
         self.out.push('\n');
         self.out.push_str(t.trim());
         self.out.push('\n');
@@ -389,8 +401,10 @@ pub(crate) fn extract(
             para_chars: 0,
             cells: 0,
             paras: 0,
+            max_out: cx.text_room(),
         };
         xml::walk(&data, &name, true, cx, &mut h)?;
+        cx.use_text(h.out.len());
         if l == "content.xml" {
             let n = match kind {
                 OdfKind::Spreadsheet => Some((h.sheets, "sheets")),

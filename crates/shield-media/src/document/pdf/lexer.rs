@@ -144,6 +144,13 @@ pub(crate) struct Lexer<'a> {
     pub pos: usize,
     /// Security-relevant names written with `#xx` escapes.
     pub obfuscated: Vec<String>,
+    /// Estimated bytes of the objects [`parse_obj`] built with this lexer
+    /// ([`node_cost`] per node).
+    pub cost: usize,
+    /// [`parse_obj`] stops adding to arrays and dictionaries once `cost`
+    /// is over this (the caller refuses what it got: see
+    /// [`Lexer::over_budget`]).
+    pub max_cost: usize,
 }
 
 impl<'a> Lexer<'a> {
@@ -152,7 +159,14 @@ impl<'a> Lexer<'a> {
             data,
             pos,
             obfuscated: Vec::new(),
+            cost: 0,
+            max_cost: usize::MAX,
         }
+    }
+
+    /// Whether [`parse_obj`] stopped early because of `max_cost`.
+    pub(crate) fn over_budget(&self) -> bool {
+        self.cost > self.max_cost
     }
 
     pub(crate) fn skip_ws(&mut self) {
@@ -398,10 +412,75 @@ fn parse_number(s: &[u8]) -> Option<Tok<'static>> {
     Some(Tok::Real(v))
 }
 
+/// Heap bytes of a byte vector as the allocator hands them out (at least
+/// 16, in 16-byte steps).
+fn heap(len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        len.max(16).next_multiple_of(16)
+    }
+}
+
+/// Estimated memory of one parsed node: its slot in the parent (or in the
+/// store) plus its own byte data. Arrays and dictionaries are trimmed to
+/// their length, so their element storage is the slots of their elements.
+fn node_cost(o: &Obj) -> usize {
+    std::mem::size_of::<Obj>()
+        + match o {
+            Obj::Str(s) | Obj::Name(s) => heap(s.len()),
+            _ => 0,
+        }
+}
+
+/// Estimated memory of a dictionary key (beside its value's node).
+fn key_cost(k: &[u8]) -> usize {
+    std::mem::size_of::<Vec<u8>>() + heap(k.len())
+}
+
+/// Estimated memory held by `o` and everything in it (what [`parse_obj`]
+/// counts while building it).
+pub(crate) fn obj_cost(o: &Obj) -> usize {
+    let mut total = 0usize;
+    let mut stack = vec![o];
+    while let Some(o) = stack.pop() {
+        total = total.saturating_add(node_cost(o));
+        match o {
+            Obj::Array(a) => stack.extend(a.iter()),
+            Obj::Dict(d) => {
+                for (k, v) in &d.0 {
+                    total = total.saturating_add(key_cost(k));
+                    stack.push(v);
+                }
+            }
+            _ => {}
+        }
+    }
+    total
+}
+
+/// Estimated memory held by a dictionary (see [`obj_cost`]).
+pub(crate) fn dict_cost(d: &Dict) -> usize {
+    std::mem::size_of::<Obj>()
+        + d.0
+            .iter()
+            .map(|(k, v)| key_cost(k).saturating_add(obj_cost(v)))
+            .fold(0usize, usize::saturating_add)
+}
+
 /// Parses one object at the lexer position. `None` at EOF or when the next
 /// token is a keyword that does not start an object (the lexer is then
-/// left before that keyword).
+/// left before that keyword). Adds the estimated memory of what it builds
+/// to `lx.cost` and stops filling arrays and dictionaries once that is
+/// over `lx.max_cost` (byte vectors and containers are trimmed to their
+/// length, so the estimate is what stays allocated).
 pub(crate) fn parse_obj(lx: &mut Lexer<'_>, depth: usize, max_depth: usize) -> Option<Obj> {
+    let o = parse_node(lx, depth, max_depth)?;
+    lx.cost = lx.cost.saturating_add(node_cost(&o));
+    Some(o)
+}
+
+fn parse_node(lx: &mut Lexer<'_>, depth: usize, max_depth: usize) -> Option<Obj> {
     let save = lx.pos;
     let tok = lx.next()?;
     Some(match tok {
@@ -419,11 +498,20 @@ pub(crate) fn parse_obj(lx: &mut Lexer<'_>, depth: usize, max_depth: usize) -> O
             Obj::Int(n)
         }
         Tok::Real(r) => Obj::Real(r),
-        Tok::Str(s) => Obj::Str(s),
-        Tok::Name(n) => Obj::Name(n),
+        Tok::Str(mut s) => {
+            s.shrink_to_fit();
+            Obj::Str(s)
+        }
+        Tok::Name(mut n) => {
+            n.shrink_to_fit();
+            Obj::Name(n)
+        }
         Tok::ArrOpen => {
             let mut v = Vec::new();
             loop {
+                if lx.over_budget() {
+                    break;
+                }
                 lx.skip_ws();
                 match lx.data.get(lx.pos) {
                     None => break,
@@ -452,20 +540,32 @@ pub(crate) fn parse_obj(lx: &mut Lexer<'_>, depth: usize, max_depth: usize) -> O
                     }
                 }
             }
+            v.shrink_to_fit();
             Obj::Array(v)
         }
         Tok::DictOpen => {
             let mut d = Vec::new();
             loop {
+                if lx.over_budget() {
+                    break;
+                }
                 let p = lx.pos;
                 match lx.next() {
                     None | Some(Tok::DictClose) => break,
-                    Some(Tok::Name(k)) => {
+                    Some(Tok::Name(mut k)) => {
                         if depth + 1 > max_depth {
                             skip_to_close(lx, b'>');
                             break;
                         }
-                        let v = parse_obj(lx, depth + 1, max_depth).unwrap_or(Obj::Null);
+                        k.shrink_to_fit();
+                        lx.cost = lx.cost.saturating_add(key_cost(&k));
+                        let v = match parse_obj(lx, depth + 1, max_depth) {
+                            Some(v) => v,
+                            None => {
+                                lx.cost = lx.cost.saturating_add(node_cost(&Obj::Null));
+                                Obj::Null
+                            }
+                        };
                         d.push((k, v));
                     }
                     Some(Tok::Kw(b"endobj" | b"stream" | b"endstream" | b"obj")) => {
@@ -475,6 +575,7 @@ pub(crate) fn parse_obj(lx: &mut Lexer<'_>, depth: usize, max_depth: usize) -> O
                     Some(_) => {}
                 }
             }
+            d.shrink_to_fit();
             Obj::Dict(Dict(d))
         }
         Tok::Kw(b"true") => Obj::Bool(true),
