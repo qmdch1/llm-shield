@@ -322,7 +322,8 @@ target/release/shield-bench --scenario context --context-bytes 131072 --context-
 |---|---|
 | 텍스트만 검사(유휴) | 약 140 MB |
 | 기본 설정(OCR 4개 언어 + 음성 모델, 유휴) | 약 1.5 GB |
-| 기본 설정, 부하 시 | 약 3.2 GB (추정치) |
+| 기본 설정, 일반적인 부하 | 약 3.2 GB (추정치) |
+| 기본 설정, 최악의 경우 | 약 4.5 GB. 검사 1건당 상한(실측): 이미지·스캔 페이지 약 410 MB(40 메가픽셀), 문서 파싱 약 200 MB, 음성 약 290 MB. 동시 검사 수는 `inbound.media.inspect.concurrency`(기본 최대 4)와 `inspect.audio.concurrency`(기본 1 ~ 2)로 제한됩니다. |
 | 검사 결과 캐시 | 최대 `inbound.inspect_cache_mb`(기본 64 MB) |
 | 처리 중인 요청 본문 | 최대 `inbound.max_buffered_request_mb`(기본 512 MB) |
 | 처리 중인 일반 응답 | 최대 `upstream.max_buffered_response_mb`(기본 512 MB) |

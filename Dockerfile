@@ -66,8 +66,9 @@ EXPOSE 8443
 # The start period covers verifying and loading the media inspection models (~1 GB with
 # whisper-small: about a second on a fast disk, longer on slow ones). Memory: ~1.5 GB
 # resident with the default models (~1.3 GB with languages: [korean, english]; also the
-# peak while they load), plus ~250 MB per concurrent image and 100-200 MB per audio
-# inspection: plan for ~3.2 GB under load.
+# peak while they load), plus ~250 MB per concurrent image (at most ~410 MB) and
+# 100-200 MB per audio inspection (at most ~290 MB): plan for ~3.2 GB under ordinary load
+# and ~4.5 GB for the worst case.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
     CMD ["shield", "--config", "/etc/shield/shield.yaml", "health"]
 ENTRYPOINT ["shield"]
