@@ -270,3 +270,94 @@ fn private_key_headers_in_any_case_and_spacing_are_found() {
         assert_eq!(r.text, text);
     }
 }
+
+// ------------------------------------------------------ written forms
+
+fn all_pii() -> DlpFactory {
+    factory(
+        "pii: { rrn: redact, phone: redact, card: redact, account: redact, brn: redact, passport: redact, driver_license: redact, email: redact }",
+    )
+}
+
+fn masked(f: &DlpFactory, text: &str, cat: &str, secret: &str) {
+    let r = run_all(f, text);
+    assert!(
+        has(&r, &Category::Pii(cat.into())),
+        "{text:?}: {:?}",
+        r.findings
+    );
+    assert!(!r.text.contains(secret), "{text:?} -> {:?}", r.text);
+}
+
+#[test]
+fn phone_numbers_with_a_parenthesised_area_code_are_masked() {
+    let f = all_pii();
+    for (t, secret) in [
+        ("연락처 (010)1234-5678", "1234"),
+        ("연락처 (02) 123-4567 입니다", "123-"),
+        ("대표번호 (031)234-5678", "234-"),
+        ("Tel +82 (0)10-1234-5678", "1234"),
+        ("Tel +82(0)2-123-4567", "123-"),
+    ] {
+        masked(&f, t, "phone", secret);
+    }
+    for t in [
+        "함수 f(010) 결과 1234-5678",
+        "(01) 1234-5678 항목",
+        "(02) 12-34 번",
+    ] {
+        let r = run_all(&f, t);
+        assert!(
+            !has(&r, &Category::Pii("phone".into())),
+            "{t:?}: {:?}",
+            r.text
+        );
+    }
+}
+
+#[test]
+fn numbers_separated_by_thin_or_narrow_spaces_are_masked() {
+    let f = all_pii();
+    masked(
+        &f,
+        "카드 4532\u{2009}0151\u{2009}1283\u{2009}0366",
+        "card",
+        "0151",
+    );
+    masked(
+        &f,
+        "카드 4532\u{202F}0151\u{202F}1283\u{202F}0366",
+        "card",
+        "0151",
+    );
+    masked(&f, "주민번호 900101\u{2009}1234568", "rrn", "234568");
+    masked(&f, "연락처 010\u{2002}1234\u{2002}5678", "phone", "1234");
+}
+
+#[test]
+fn driver_licence_and_passport_numbers_in_other_written_forms_are_masked() {
+    let f = all_pii();
+    for t in [
+        "면허번호 11 23 456789 01",
+        "면허번호 11.23.456789.01",
+        "운전면허 11-23-456789-01",
+        "운전면허번호: 112345678901",
+    ] {
+        masked(&f, t, "driver_license", "456789");
+    }
+    masked(&f, "여권번호 m12345678", "passport", "2345678");
+    masked(&f, "passport no. m123a4567", "passport", "4567");
+    for t in [
+        "버전 11 23 456789 01 빌드",
+        "주문 112345678901 건",
+        "여권 사진 규격은 3.5 x 4.5 cm, 파일명 m12345678.jpg",
+    ] {
+        let r = run_all(&f, t);
+        assert!(
+            !has(&r, &Category::Pii("driver_license".into()))
+                && !has(&r, &Category::Pii("passport".into())),
+            "{t:?}: {:?}",
+            r.text
+        );
+    }
+}

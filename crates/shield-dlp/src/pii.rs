@@ -136,6 +136,7 @@ struct Res {
     rrn: Regex,
     mobile: Regex,
     landline: Regex,
+    paren_phone: Regex,
     card: Regex,
     account_fmt: Regex,
     account_plain: Regex,
@@ -155,6 +156,11 @@ fn res() -> &'static Res {
             r"(?:\+82[- ]?0?|0)(?:2|3[1-3]|4[1-4]|5[1-5]|6[1-4]|70)[- .][0-9]{3,4}[- .][0-9]{4}",
         )
         .unwrap(),
+        // `(02) 123-4567`, `(010)1234-5678`, `+82 (0)10-1234-5678`
+        paren_phone: crate::util::new_regex(
+            r"(?:\+82[- ]?\(0\)[- ]?|\(0)(?:1[016789]|2|3[1-3]|4[1-4]|5[1-5]|6[1-4]|70)\)?[- ]?[0-9]{3,4}[- .][0-9]{4}|\(01[016789]\)[- ]?[0-9]{3,4}[- .]?[0-9]{4}",
+        )
+        .unwrap(),
         card: crate::util::new_regex(r"[0-9](?:[ -]?[0-9]){12,18}").unwrap(),
         account_fmt: crate::util::new_regex(r"[0-9]{2,6}(?:-[0-9]{2,7}){2,3}").unwrap(),
         account_plain: crate::util::new_regex(
@@ -163,7 +169,8 @@ fn res() -> &'static Res {
         .unwrap(),
         brn_dash: crate::util::new_regex(r"[0-9]{3}-[0-9]{2}-[0-9]{5}").unwrap(),
         brn_plain: crate::util::new_regex(r"(?i)사업자(?:등록)?(?:번호)?\s{0,3}[:：은는이가]?\s{0,3}([0-9]{10})").unwrap(),
-        passport: crate::util::new_regex(r"[MSROD][0-9]{8}|[MS][0-9]{3}[A-Z][0-9]{4}").unwrap(),
+        // letters in either case (`m12345678` typed in chat)
+        passport: crate::util::new_regex(r"(?i:[MSROD][0-9]{8}|[MS][0-9]{3}[A-Z][0-9]{4})").unwrap(),
         license: crate::util::new_regex(r"(?:1[1-9]|2[0-6]|28)-[0-9]{2}-[0-9]{6}-[0-9]{2}").unwrap(),
         email: crate::util::new_regex(
             r"[A-Za-z0-9._%+-]{1,64}[@＠][A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,6}\.[A-Za-z]{2,24}",
@@ -195,6 +202,7 @@ const ACCOUNT_KEYWORDS: &[&str] = &[
     "수협",
 ];
 const PASSPORT_KEYWORDS: &[&str] = &["여권", "passport"];
+const LICENSE_KEYWORDS: &[&str] = &["면허", "license", "licence"];
 
 /// Known hyphenated account layouts (digit group lengths).
 const ACCOUNT_FORMATS: &[&[usize]] = &[
@@ -329,7 +337,11 @@ fn digit_val(c: char) -> Option<u8> {
 fn is_sep(c: char) -> bool {
     matches!(
         c,
-        ' ' | '\t' | '.' | '-' | '_' | '/' | '\u{00A0}' | '\u{00B7}' | '\u{2022}' | '\u{2010}'
+        ' ' | '\t' | '.' | '-' | '_' | '/' | '\u{00A0}' | '\u{00B7}' | '\u{2022}' | '\u{2000}'
+            ..='\u{200A}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{2010}'
             ..='\u{2015}'
                 | '\u{2212}'
                 | '\u{3000}'
@@ -728,7 +740,8 @@ fn find_tolerant(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Vec<Cand> {
     let want_phone = kinds.contains(&Kind::Phone);
     let want_card = kinds.contains(&Kind::Card);
     let want_acct = kinds.contains(&Kind::Account);
-    if !(want_rrn || want_phone || want_card || want_acct) {
+    let want_lic = kinds.contains(&Kind::DriverLicense);
+    if !(want_rrn || want_phone || want_card || want_acct || want_lic) {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -787,20 +800,46 @@ fn find_tolerant(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Vec<Cand> {
                         u32::from(digits[4]) * 10 + u32::from(digits[5]),
                     );
                     let foreign = digits[6] >= 5;
-                    let ok = v::valid_birth_date(digits[6], yy, mm, dd)
+                    let date = v::valid_birth_date(digits[6], yy, mm, dd);
+                    let ok = date
                         && if foreign {
                             v::frn_checksum(&digits)
                         } else {
                             v::rrn_checksum(&digits)
                         };
+                    let rule = if foreign { RULE_FRN } else { RULE_RRN };
                     if ok {
                         out.push(mk(
                             Kind::Rrn,
-                            if foreign { RULE_FRN } else { RULE_RRN },
+                            rule,
                             1.0,
                             Method::Deterministic,
                             mask_any(text, 7, 0),
                             90,
+                        ));
+                    }
+                }
+                if want_lic && n == 12 {
+                    let region = u32::from(digits[0]) * 10 + u32::from(digits[1]);
+                    let region_ok = matches!(region, 11..=26 | 28);
+                    // hyphenated licence numbers are found without a label
+                    // (strict pattern); other written forms need one
+                    let laid_out = lens == [2, 2, 6, 2];
+                    if region_ok
+                        && (laid_out || lens == [12])
+                        && kw_before(buf, s, LICENSE_KEYWORDS, 30)
+                    {
+                        out.push(mk(
+                            Kind::DriverLicense,
+                            RULE_DRIVER_LICENSE,
+                            if laid_out { 0.85 } else { 0.7 },
+                            if laid_out {
+                                Method::Deterministic
+                            } else {
+                                Method::Probabilistic
+                            },
+                            mask_any(text, 2, 0),
+                            62,
                         ));
                     }
                 }
@@ -966,6 +1005,38 @@ fn find_strict(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Vec<Cand> {
                 &mut out,
             );
         }
+        drive(
+            &r.paren_phone,
+            buf,
+            from,
+            |c| {
+                let m = c.get(0)?;
+                let (s, e) = (m.start(), m.end());
+                if !not_digit_before(buf, s) || !not_digit_after(buf, e) {
+                    return None;
+                }
+                let canon = canon_phone(&digit_str(m.as_str()));
+                let mobile = canon.starts_with("01");
+                Some(Cand {
+                    kind: Kind::Phone,
+                    rule: if mobile {
+                        RULE_PHONE_MOBILE
+                    } else {
+                        RULE_PHONE_LANDLINE
+                    },
+                    start: s,
+                    end: e,
+                    reach: e,
+                    score: if mobile { 0.9 } else { 0.7 },
+                    method: Method::Deterministic,
+                    canon,
+                    masked: mask_digits(m.as_str(), 0, 4),
+                    prio: 80,
+                    low: false,
+                })
+            },
+            &mut out,
+        );
     }
 
     if kinds.contains(&Kind::Card) {
@@ -1160,6 +1231,11 @@ fn find_strict(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Vec<Cand> {
                 {
                     return None;
                 }
+                // a file name (`m12345678.jpg`) is not a passport number
+                let ext = buf[e..].strip_prefix('.').and_then(|r| r.chars().next());
+                if ext.is_some_and(|c| c.is_ascii_alphabetic()) {
+                    return None;
+                }
                 if !kw_before(buf, s, PASSPORT_KEYWORDS, 30) {
                     return None;
                 }
@@ -1172,7 +1248,7 @@ fn find_strict(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Vec<Cand> {
                     reach: e,
                     score: 0.7,
                     method: Method::Probabilistic,
-                    canon: t.to_string(),
+                    canon: t.to_ascii_uppercase(),
                     masked: format!("{}{}", &t[..1], "*".repeat(t.len() - 1)),
                     prio: 55,
                     low: false,
