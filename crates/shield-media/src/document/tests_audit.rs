@@ -3,7 +3,7 @@
 //! refused.
 
 use super::tests::docs::*;
-use super::tests::{fwd, run, run_cfg, signal};
+use super::tests::{fwd, high, run, run_cfg, signal};
 use super::DocumentConfig;
 use crate::MediaError;
 
@@ -189,4 +189,92 @@ fn inspected_only_text_is_bounded() {
     let t = signal(&r, "doc.text_truncated").expect("truncated");
     assert!(t.detail.contains("inspected-only"), "{}", t.detail);
     assert!(fwd(&r).contains("visible text"));
+}
+
+/// Sheet headers / footers and data-validation messages are shown by
+/// Excel (printed pages, the input message of a selected cell): they are
+/// extracted.
+#[test]
+fn xlsx_headers_footers_and_validation_messages_are_extracted() {
+    let after = r#"<dataValidations count="1"><dataValidation type="list" sqref="A1" promptTitle="Prompt title text" prompt="Prompt message text" errorTitle="Error title text" error="Error message text"><formula1>"first choice,second choice"</formula1></dataValidation></dataValidations><headerFooter><oddHeader>&amp;CHeader text on every page</oddHeader><oddFooter>&amp;LFooter text on every page</oddFooter><firstHeader>First page header text</firstHeader></headerFooter>"#;
+    let z = xlsx(
+        "<si><t>cell text</t></si>",
+        &[(r#"<row r="1"><c r="A1" t="s"><v>0</v></c></row>"#, after)],
+        &[],
+    );
+    let r = run(z, None);
+    let f = fwd(&r);
+    for t in [
+        "cell text",
+        "Header text on every page",
+        "Footer text on every page",
+        "First page header text",
+        "Prompt title text",
+        "Prompt message text",
+        "Error title text",
+        "Error message text",
+        "first choice,second choice",
+    ] {
+        assert!(f.contains(t), "{t} missing\n{f}");
+    }
+}
+
+/// A picture is OCR'd wherever the package stores it: an image part
+/// outside the `media` folder, referenced by an image relationship.
+#[test]
+fn ooxml_pictures_outside_media_are_ocrd() {
+    let pic = jpeg(64, 64);
+    let body = w_p("body text");
+    let ct = content_types(
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+        "word/document.xml",
+        "",
+    );
+    let doc = docx_body(&body);
+    let root = root_rels("word/document.xml");
+    let r = rels(&[("rId5", "image", "pics/photo.jpeg", false)]);
+    let z = zip(&[
+        ("[Content_Types].xml", ct.as_bytes()),
+        ("_rels/.rels", root.as_bytes()),
+        ("word/document.xml", doc.as_bytes()),
+        ("word/_rels/document.xml.rels", r.as_bytes()),
+        ("word/pics/photo.jpeg", &pic),
+    ]);
+    let r = run(z, None);
+    assert!(
+        fwd(&r).contains("OCR TEXT FROM IMAGE"),
+        "{}",
+        super::tests::dump(&r)
+    );
+}
+
+/// External data connections of a workbook (database queries, web
+/// queries, text imports) fetch data from elsewhere when refreshed: they
+/// are signalled and their details are extracted.
+#[test]
+fn xlsx_data_connections_are_signalled() {
+    let conns = format!(
+        r#"<?xml version="1.0"?><connections xmlns="{S_NS}"><connection id="1" name="Sales query" description="Connection description text" type="1"><dbPr connection="DSN=sales;UID=reader" command="SELECT secret FROM table"/></connection><connection id="2" name="Web" type="4"><webPr url="https://example.com/data"/></connection><connection id="3" name="Import" type="6"><textPr sourceFile="\\server\share\data.csv"/></connection></connections>"#
+    );
+    let z = xlsx(
+        "<si><t>cell</t></si>",
+        &[(r#"<row r="1"><c r="A1" t="s"><v>0</v></c></row>"#, "")],
+        &[("xl/connections.xml", conns.as_bytes())],
+    );
+    let r = run(z, None);
+    let s = signal(&r, "doc.external_reference").expect("signal");
+    assert!(s.detail.contains("data connection"), "{}", s.detail);
+    assert!(
+        high(&r, "doc.external_reference"),
+        "UNC source: {}",
+        s.detail
+    );
+    let f = fwd(&r);
+    for t in [
+        "Connection description text",
+        "SELECT secret FROM table",
+        "https://example.com/data",
+    ] {
+        assert!(f.contains(t), "{t} missing\n{f}");
+    }
 }

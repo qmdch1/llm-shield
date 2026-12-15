@@ -1278,6 +1278,9 @@ struct SheetText<'a> {
     left: usize,
     /// Non-whitespace characters of every cell, collected or not.
     chars: usize,
+    /// Page headers / footers and data-validation messages and lists.
+    extra: String,
+    in_extra: bool,
     styles: &'a XlStyles,
     location: String,
     part: String,
@@ -1310,6 +1313,18 @@ fn col_index(r: &str) -> u32 {
     n
 }
 
+impl SheetText<'_> {
+    /// Text of the sheet outside its cells (within the cell-text budget;
+    /// counted for the hidden-sheet classification).
+    fn add_extra(&mut self, t: &str) {
+        self.chars = self.chars.saturating_add(visible_chars(t));
+        if self.left > 0 {
+            self.left = self.left.saturating_sub(t.len());
+            self.extra.push_str(t);
+        }
+    }
+}
+
 impl Handler for SheetText<'_> {
     fn start(&mut self, e: &Start<'_>, _cx: &mut Ctx<'_>) {
         if e.ns != Ns::S {
@@ -1337,6 +1352,16 @@ impl Handler for SheetText<'_> {
             "v" => self.in_v = true,
             "f" => self.in_f = true,
             "t" => self.in_is_t = true,
+            "dataValidation" => {
+                for k in ["promptTitle", "prompt", "errorTitle", "error"] {
+                    if let Some(v) = e.attr(k).filter(|v| !v.trim().is_empty()) {
+                        self.add_extra(v.trim());
+                        self.add_extra("\n");
+                    }
+                }
+            }
+            "oddHeader" | "oddFooter" | "evenHeader" | "evenFooter" | "firstHeader"
+            | "firstFooter" | "formula1" | "formula2" => self.in_extra = true,
             _ => {}
         }
     }
@@ -1349,6 +1374,11 @@ impl Handler for SheetText<'_> {
             "v" => self.in_v = false,
             "f" => self.in_f = false,
             "t" => self.in_is_t = false,
+            "oddHeader" | "oddFooter" | "evenHeader" | "evenFooter" | "firstHeader"
+            | "firstFooter" | "formula1" | "formula2" => {
+                self.in_extra = false;
+                self.add_extra("\n");
+            }
             "c" => {
                 let shared = if self.cell_t == "s" {
                     self.v
@@ -1421,7 +1451,9 @@ impl Handler for SheetText<'_> {
     }
 
     fn text(&mut self, t: &str, _cx: &mut Ctx<'_>) {
-        if self.in_v {
+        if self.in_extra {
+            self.add_extra(t);
+        } else if self.in_v {
             self.v.push_str(t);
         } else if self.in_f {
             self.f.push_str(t);
@@ -1437,6 +1469,72 @@ impl Handler for SheetText<'_> {
         self.out.push_str(t.trim());
         self.out.push('\n');
     }
+}
+
+/// External data connections of a workbook (`xl/connections.xml`):
+/// database, web, OLAP and text-file sources that Excel queries when the
+/// data is refreshed. Each is `doc.external_reference` (High when a source
+/// is a local / network path); names, descriptions, connection strings,
+/// commands and sources are returned as text.
+fn data_connections(data: &[u8], part: &str, cx: &mut Ctx<'_>) -> Result<String, MediaError> {
+    struct H {
+        out: String,
+        /// (name, a source is a local / network path).
+        conns: Vec<(String, bool)>,
+        room: usize,
+    }
+    impl Handler for H {
+        fn start(&mut self, e: &Start<'_>, _cx: &mut Ctx<'_>) {
+            let keys: &[&str] = match e.local {
+                "connection" => &["name", "description", "odcFile", "sourceFile"],
+                "dbPr" => &["connection", "command"],
+                "webPr" => &["url", "post", "editPage"],
+                "textPr" => &["sourceFile"],
+                _ => return,
+            };
+            if e.local == "connection" {
+                self.conns
+                    .push((e.attr("name").unwrap_or("").to_string(), false));
+            }
+            for k in keys {
+                let Some(v) = e.attr(k).filter(|v| !v.trim().is_empty()) else {
+                    continue;
+                };
+                if matches!(*k, "odcFile" | "sourceFile" | "url" | "connection") {
+                    let path = super::ole::local_path(v)
+                        || v.to_ascii_lowercase().contains("data source=\\\\");
+                    if let Some(c) = self.conns.last_mut() {
+                        c.1 |= path;
+                    }
+                }
+                if self.out.len() < self.room {
+                    self.out.push_str(&format!("{k}: {}\n", v.trim()));
+                }
+            }
+        }
+        fn end(&mut self, _: Ns, _: &str, _: &mut Ctx<'_>) {}
+        fn text(&mut self, _: &str, _: &mut Ctx<'_>) {}
+    }
+    let mut h = H {
+        out: String::new(),
+        conns: Vec::new(),
+        room: cx.text_room(),
+    };
+    xml::walk(data, part, true, cx, &mut h)?;
+    for (name, path) in &h.conns {
+        let sev = if *path {
+            Severity::High
+        } else {
+            Severity::Medium
+        };
+        let name: String = name.chars().take(64).collect();
+        cx.signal(
+            "doc.external_reference",
+            sev,
+            format!("external data connection {name:?} ({})", short(part)),
+        );
+    }
+    Ok(h.out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1800,6 +1898,8 @@ pub(crate) fn extract(
                     shared_chars: &shared_chars,
                     left: sheet_left,
                     chars: 0,
+                    extra: String::new(),
+                    in_extra: false,
                     styles: &xl_styles,
                     location: location.clone(),
                     part: target.clone(),
@@ -1819,6 +1919,9 @@ pub(crate) fn extract(
                 };
                 xml::walk(&data, &target, true, cx, &mut h)?;
                 sheet_left = h.left;
+                if !h.extra.trim().is_empty() {
+                    h.out.push_str(&h.extra);
+                }
                 let chars = h.chars;
                 let label = match state.as_str() {
                     "veryHidden" => {
@@ -1976,6 +2079,17 @@ pub(crate) fn extract(
             meta.push_str(&h.out);
             continue;
         }
+        if lname.ends_with("/connections.xml") {
+            let data = archive.read(i, cx)?;
+            let text = data_connections(&data, &name, cx)?;
+            cx.use_text(text.len());
+            sections.push(Section::text(
+                "data connections",
+                text,
+                embedded(&name, None),
+            ));
+            continue;
+        }
         let profile = if lname.contains("slidemaster")
             || lname.contains("slidelayout")
             || lname.contains("notesmaster")
@@ -2029,13 +2143,22 @@ pub(crate) fn extract(
         .iter()
         .filter(|s| s.title != "metadata")
         .any(|s| !s.is_empty());
+    // Pictures: the media folders, and any part an image relationship
+    // points at (a package may store pictures anywhere).
+    let rel_images: HashSet<String> = all_rels
+        .values()
+        .flatten()
+        .filter(|r| !r.external && matches!(r.kind.as_str(), "image" | "hdphoto"))
+        .map(|r| r.target.to_ascii_lowercase())
+        .collect();
     let mut media: Vec<usize> = archive
         .entries
         .iter()
         .enumerate()
         .filter(|(_, e)| {
             let l = e.name.to_ascii_lowercase();
-            !e.is_dir() && (l.contains("/media/") || l.starts_with("media/"))
+            !e.is_dir()
+                && (l.contains("/media/") || l.starts_with("media/") || rel_images.contains(&l))
         })
         .map(|(i, _)| i)
         .collect();
