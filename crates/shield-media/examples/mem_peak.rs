@@ -195,10 +195,10 @@ fn cases() -> Vec<(&'static str, MediaKind, &'static str, Build)> {
             || pdf_scanned("CCITTFaxDecode", 16),
         ),
         (
-            "pdf-scanned-jpeg-16",
+            "pdf-scanned-jpeg-12",
             MediaKind::Document,
-            "PDF: 16 scanned pages, JPEG 8192 x 4882 each",
-            || pdf_scanned("DCTDecode", 16),
+            "PDF: 12 scanned pages, JPEG 8192 x 4882 each",
+            || pdf_scanned("DCTDecode", 12),
         ),
     ]
 }
@@ -545,7 +545,7 @@ fn eml_nested() -> Vec<u8> {
 /// White with black bars (some text-like structure for the detector).
 fn pattern(w: u32, h: u32, x: u32, y: u32) -> bool {
     let _ = (w, h);
-    (y / 24).is_multiple_of(3) && !(x / 9).is_multiple_of(4) && (x / 400).is_multiple_of(2)
+    (y / 24).is_multiple_of(12) && !(x / 9).is_multiple_of(4) && (x / 400).is_multiple_of(2)
 }
 
 fn png(w: u32, h: u32, alpha: bool, sixteen: bool) -> Vec<u8> {
@@ -931,6 +931,15 @@ fn run(file: &Path, models: Option<&Path>) {
         ..InspectConfig::default()
     };
     cfg.audio.enabled = kind == MediaKind::Audio;
+    // `MEM_PEAK_THREADS`: OCR and speech threads per inspection (default:
+    // the configuration defaults, 4).
+    if let Some(t) = std::env::var("MEM_PEAK_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        cfg.ocr.threads = t;
+        cfg.audio.threads = t;
+    }
     let inspector = MediaInspector::new(&cfg).expect("inspector");
     let _ = inspector.warm_up();
     let bytes = std::fs::read(file).expect("read");
@@ -960,8 +969,35 @@ fn all(dir: &Path, models: Option<&Path>, names: &[String]) {
     let exe = std::env::current_exe().expect("exe");
     println!("| case | input | outcome | before (MiB) | peak (MiB) | inspection (MiB) | ms |");
     println!("|---|---|---|---|---|---|---|");
-    for (name, kind, what, _) in selected(names) {
-        let path = dir.join(format!("{name}.{}", kind_name(kind)));
+    // The cases, then any other input in DIR (`<name>.<kind>`, made with
+    // other tools, e.g. audio encoded with afconvert).
+    let mut list: Vec<(String, PathBuf, String)> = selected(names)
+        .into_iter()
+        .map(|(name, kind, what, _)| {
+            (
+                name.to_string(),
+                dir.join(format!("{name}.{}", kind_name(kind))),
+                what.to_string(),
+            )
+        })
+        .collect();
+    let mut extra: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).collect())
+        .unwrap_or_default();
+    extra.sort();
+    for p in extra {
+        let stem = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let known = cases().iter().any(|c| c.0 == stem);
+        let wanted = names.is_empty() || names.iter().any(|n| stem.starts_with(n.as_str()));
+        if !known && wanted {
+            list.push((stem, p, "external input".to_string()));
+        }
+    }
+    for (name, path, what) in list {
         let mut cmd = if cfg!(target_os = "macos") {
             let mut c = std::process::Command::new("/usr/bin/time");
             c.arg("-l").arg(&exe);
