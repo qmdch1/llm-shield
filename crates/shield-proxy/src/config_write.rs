@@ -2081,6 +2081,11 @@ fn strip_ab(p: &str) -> &str {
 /// Content added by `apply_patch` / unified diffs in `text`: (path, the
 /// `+` lines, appended). `*** Add File:` replaces, updates add.
 fn diff_contents(text: &str, unified: bool, out: &mut Vec<(String, String, bool)>) {
+    // Content is only collected under a line that starts with `*** ` (or
+    // `+++ ` in a unified diff): none, nothing to collect.
+    if !text.contains("*** ") && !(unified && text.contains("+++ ")) {
+        return;
+    }
     let mut cur: Option<(String, String, bool)> = None;
     let mut flush = |cur: &mut Option<(String, String, bool)>| {
         if let Some(c) = cur.take() {
@@ -2266,8 +2271,10 @@ fn patch_header_paths(text: &str, out: &mut Vec<String>) {
 
 /// True when `text` has a patch header (`diff --git`, `+++ `).
 fn is_patch(text: &str) -> bool {
-    text.lines()
-        .any(|l| l.starts_with("+++ ") || l.starts_with("diff --git "))
+    (text.contains("+++ ") || text.contains("diff --git "))
+        && text
+            .lines()
+            .any(|l| l.starts_with("+++ ") || l.starts_with("diff --git "))
 }
 
 /// The names of a patch (what [`patch_targets`] reads) as distinct `+++
@@ -2533,8 +2540,10 @@ struct Lexer {
 
 impl Lexer {
     fn new(s: &str) -> Self {
+        let mut c = Vec::with_capacity(s.len());
+        c.extend(s.chars());
         Self {
-            c: s.chars().collect(),
+            c,
             i: 0,
             subs: Vec::new(),
             pending: Vec::new(),
@@ -4028,9 +4037,13 @@ const MAX_DOTNET_ARGS: usize = 64 * 1024;
 fn dotnet_file_calls(cmd: &str, env: &Env, fx: &mut Effects) {
     // `io.file]::`, ASCII case-insensitive (the pattern cannot overlap
     // itself, so every occurrence is a match).
+    let b = cmd.as_bytes();
     let mut n = 0;
-    for (j, _) in cmd.match_indices("]::") {
-        if !(j >= 7 && cmd.as_bytes()[j - 7..j].eq_ignore_ascii_case(b"io.file")) {
+    for (j, _) in cmd.match_indices(']') {
+        if !(j >= 7
+            && b[j + 1..].starts_with(b"::")
+            && b[j - 7..j].eq_ignore_ascii_case(b"io.file"))
+        {
             continue;
         }
         if n == MAX_DOTNET_CALLS {
@@ -5863,9 +5876,11 @@ const INTERP_WRITES: &[&str] = &[
 fn interpreter_code_in(code: &str, env: &Env, fx: &mut Effects) {
     let mut l = code.to_lowercase();
     for h in HOME_EXPRS {
-        for form in [h.to_string(), h.replace('\'', "\"")] {
-            if l.contains(&form) {
-                l = l.replace(&form, "'~'");
+        // The `'` and `"` forms (the same form twice when it has no quote).
+        let dq = h.contains('\'').then(|| h.replace('\'', "\""));
+        for form in [*h, dq.as_deref().unwrap_or(h)] {
+            if l.contains(form) {
+                l = l.replace(form, "'~'");
             }
         }
     }
@@ -6485,19 +6500,31 @@ const SHELL_CALLS: &[&str] = &[
 /// `~/.bashrc` is not flagged; string literals passed to `os.system` /
 /// `subprocess` / `exec` / `child_process` are scanned as shell commands.
 fn interpreter_file(content: &str, env: &Env, fx: &mut Effects) {
+    let mut ascii = String::new();
     for line in content.lines() {
         if fx.found() {
             return;
         }
-        let l = line.to_lowercase();
-        let home = (l.contains("home") || l.contains('~') || l.contains("userprofile"))
+        // `to_lowercase`, without an allocation per line when ASCII.
+        let owned;
+        let l: &str = if line.is_ascii() {
+            ascii.clear();
+            ascii.push_str(line);
+            ascii.make_ascii_lowercase();
+            &ascii
+        } else {
+            owned = line.to_lowercase();
+            &owned
+        };
+        let hits = gate_hits(l);
+        let home = hits & 1 != 0
             && HOME_EXPRS
                 .iter()
                 .any(|h| l.contains(h) || l.contains(&h.replace('\'', "\"")));
-        if home || INTERP_WRITES.iter().any(|w| l.contains(w)) {
+        if home || hits & 2 != 0 {
             interpreter_code_in(line, env, fx);
         }
-        if SHELL_CALLS.iter().any(|c| l.contains(c)) {
+        if hits & 4 != 0 {
             let lits = quoted_literals(line);
             for lit in &lits {
                 if lit.contains(char::is_whitespace) || lit.contains('>') {
@@ -6510,6 +6537,56 @@ fn interpreter_file(content: &str, env: &Env, fx: &mut Effects) {
             }
         }
     }
+}
+
+/// Words that make an interpreter line worth reading as a home path
+/// (then checked against [`HOME_EXPRS`]).
+const HOME_HINTS: &[&str] = &["home", "~", "userprofile"];
+
+/// Bit `k` of entry `b`: a pattern of the `k`-th list of
+/// [`interpreter_file`]'s gates ([`HOME_HINTS`], [`INTERP_WRITES`],
+/// [`SHELL_CALLS`]) starts with byte `b`.
+static GATE_FIRST: [u8; 256] = {
+    let lists: [&[&str]; 3] = [HOME_HINTS, INTERP_WRITES, SHELL_CALLS];
+    let mut t = [0u8; 256];
+    let mut k = 0;
+    while k < lists.len() {
+        let mut i = 0;
+        while i < lists[k].len() {
+            t[lists[k][i].as_bytes()[0] as usize] |= 1 << k;
+            i += 1;
+        }
+        k += 1;
+    }
+    t
+};
+
+/// Which of [`interpreter_file`]'s gate lists have a pattern contained in
+/// `l` (bit `k`: list `k` of [`GATE_FIRST`]): `list.iter().any(|p|
+/// l.contains(p))` for the three lists in one pass over `l`.
+fn gate_hits(l: &str) -> u8 {
+    let lists: [&[&str]; 3] = [HOME_HINTS, INTERP_WRITES, SHELL_CALLS];
+    let h = l.as_bytes();
+    let mut hits = 0u8;
+    for i in 0..h.len() {
+        let todo = GATE_FIRST[h[i] as usize] & !hits;
+        if todo == 0 {
+            continue;
+        }
+        for (k, list) in lists.iter().enumerate() {
+            if todo & (1 << k) != 0
+                && list
+                    .iter()
+                    .any(|p| p.as_bytes()[0] == h[i] && h[i..].starts_with(p.as_bytes()))
+            {
+                hits |= 1 << k;
+            }
+        }
+        if hits == 0b111 {
+            break;
+        }
+    }
+    hits
 }
 
 /// Quoted literals of one line (`'..'`, `".."`, `` `..` ``).
