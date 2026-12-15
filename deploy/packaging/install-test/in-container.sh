@@ -503,6 +503,23 @@ offline)
     # shellcheck disable=SC2086
     (cd /root/shield-install/shield-offline-* && sh install-offline.sh $require $mdir >/dev/null 2>&1) ||
         fail "install-offline.sh (again)"
+    # Who may own the bundle: the administrator who unpacked it and calls
+    # sudo, or root; never a third account.
+    cp -R /root/shield-install /srv/user-unpacked
+    chown -R 4242:4242 /srv/user-unpacked
+    # shellcheck disable=SC2086
+    (cd /srv/user-unpacked/shield-offline-* && SUDO_UID=4242 sh install-offline.sh $require $mdir >/dev/null 2>&1) ||
+        fail "a bundle unpacked by the account that calls sudo was refused"
+    # shellcheck disable=SC2086
+    if (cd /srv/user-unpacked/shield-offline-* && unset SUDO_UID && sh install-offline.sh $require $mdir >"$WORK/foreign.txt" 2>&1); then
+        fail "a bundle owned by another account was accepted without sudo"
+    fi
+    grep -q 'other users can change the bundle' "$WORK/foreign.txt" || fail "the refusal does not say why"
+    # shellcheck disable=SC2086
+    if (cd /srv/user-unpacked/shield-offline-* && SUDO_UID=4243 sh install-offline.sh $require $mdir >/dev/null 2>&1); then
+        fail "a bundle owned by a third account was accepted"
+    fi
+    rm -rf /srv/user-unpacked
     ;;
 binary)
     SHIELD_DOWNLOAD_BASE=file:///rel SHIELD_ALLOW_INSECURE_BASE=1 sh /install.sh --version v0.0.0 \

@@ -89,13 +89,18 @@ cd "$BUNDLE"
 [ -f SHA256SUMS ] && [ ! -L SHA256SUMS ] || die "no SHA256SUMS next to this script: not a complete bundle"
 
 # Root installs what it verified: a bundle that other users can change could
-# be changed between the check and the copy.
+# be changed between the check and the copy. The files belong to root, or
+# to the administrator who unpacked the bundle and called sudo (who can run
+# anything as root anyway); nobody else may own or be able to write one.
 if [ "$DRY" = 0 ]; then
     loose=$(find . \( -type l -o -perm -0020 -o -perm -0002 \) -print | head -n 1)
     if [ -z "$loose" ] && [ -z "$ROOT" ]; then
-        loose=$(find . ! -user 0 -print | head -n 1)
+        case "${SUDO_UID:-}" in
+            '' | *[!0-9]*) loose=$(find . ! -user 0 -print | head -n 1) ;;
+            *) loose=$(find . ! -user 0 ! -user "$SUDO_UID" -print | head -n 1) ;;
+        esac
     fi
-    [ -z "$loose" ] || die "other users can change the bundle ($BUNDLE/${loose#./} is a link, writable by group or others, or not owned by root): unpack it as root into a directory only root can write (tar -xzf ... -C /root), then run it from there; nothing was changed"
+    [ -z "$loose" ] || die "other users can change the bundle ($BUNDLE/${loose#./} is a link, writable by group or others, or owned by an account other than root and the one that called sudo): unpack it yourself, or as root, into a directory nobody else can write (tar -xzf ... -C /root), then run it from there; nothing was changed"
 fi
 
 # A private copy of the checksum list (and its signature): what is verified
