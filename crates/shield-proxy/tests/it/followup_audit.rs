@@ -598,3 +598,78 @@ async fn unreadable_forwarded_for_gains_no_allowance() {
     }
     assert_eq!(chat_from(&s, None).await, 200);
 }
+
+// ---------------------------------------------------------------- large released chunks
+
+/// Arguments of about 600 KB whose JSON form doubles in a stream event
+/// (every character escaped): the tool guard holds them until the call is
+/// complete and releases them in one chunk of more than 1 MiB.
+fn quoted_args() -> String {
+    format!("{{\"x\":\"{}\"}}", "\\\"".repeat(300_000))
+}
+
+/// What the inspectors release (a held tool-call argument of up to 1 MiB,
+/// escaped, in one chunk) reaches the client through the Responses API
+/// translation: its re-parsing accepts whatever the inspectors can
+/// release. The upstream events stay small (arguments in deltas, the
+/// terminal event without the output).
+#[tokio::test]
+async fn responses_stream_passes_large_released_arguments() {
+    let h = start("", |y| y, |r| r).await;
+    let args = quoted_args();
+    let mut ev = vec![
+        json!({"type":"response.created","response":{"id":"resp_up8","status":"in_progress","output":[]}}),
+        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call",
+            "id":"fc_1","call_id":"call_1","name":"lookup","arguments":"","status":"in_progress"}}),
+    ];
+    let chars: Vec<char> = args.chars().collect();
+    for piece in chars.chunks(4096) {
+        ev.push(
+            json!({"type":"response.function_call_arguments.delta","output_index":0,
+            "item_id":"fc_1","delta":piece.iter().collect::<String>()}),
+        );
+    }
+    ev.push(json!({"type":"response.completed","response":{"id":"resp_up8","status":"completed","output":[]}}));
+    h.up.set_events(ev);
+    let body = json!({"model":"m","input":"hi","tools":[{"type":"function","name":"lookup",
+        "parameters":{"type":"object","properties":{"x":{"type":"string"}}}}]});
+    let (status, ev, raw) = h.stream(CLIENT_KEY, body).await;
+    assert_eq!(status, 200);
+    let end = last(&ev);
+    assert_eq!(
+        end["type"],
+        "response.completed",
+        "{}",
+        &raw[raw.len().saturating_sub(600)..]
+    );
+    assert_eq!(end["response"]["output"][0]["arguments"], args.as_str());
+}
+
+/// The same through the native Ollama translation: a tool call whose
+/// escaped arguments make a released chunk of more than 1 MiB (its
+/// upstream NDJSON line is within the line bound) reaches the client whole.
+#[tokio::test]
+async fn ollama_stream_passes_large_released_arguments() {
+    let value = "\"".repeat(300_000);
+    let call = json!({"function":{"name":"lookup","arguments":{"x": value}}});
+    let s =
+        ollama_support::start(|y| y, |r| r, |m| *m.tool_call.lock().unwrap() = Some(call)).await;
+    let (status, text) = s
+        .send(
+            "/api/chat",
+            json!({"model":"m","messages":[{"role":"user","content":"hi"}],
+                "tools":[{"type":"function","function":{"name":"lookup",
+                    "parameters":{"type":"object","properties":{"x":{"type":"string"}}}}}]}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let lines = ollama_support::ndjson(&text);
+    let last = lines.last().unwrap();
+    assert_eq!(last["done"], true, "{last}");
+    assert!(last.get("error").is_none(), "{last}");
+    let args = lines
+        .iter()
+        .find_map(|l| l.pointer("/message/tool_calls/0/function/arguments/x"))
+        .expect("tool call");
+    assert_eq!(args.as_str().unwrap().len(), 300_000);
+}

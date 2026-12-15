@@ -1424,6 +1424,22 @@ mod tests {
         assert!(p.finish().is_none());
     }
 
+    /// The bound is on what an incomplete event keeps buffered, not on a
+    /// complete event: the translations that re-parse the inspector's
+    /// output (whole events, written by Shield) accept any released chunk,
+    /// while an upstream event that is still incomplete past the bound
+    /// fails.
+    #[test]
+    fn parser_bounds_incomplete_events_only() {
+        let big = format!("data: {}\n\n", "x".repeat(3 * MAX_EVENT_BYTES));
+        let mut p = SseParser::default();
+        let out = p.push(big.as_bytes()).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].len(), 3 * MAX_EVENT_BYTES);
+        let mut p = SseParser::default();
+        assert!(p.push(&big.as_bytes()[..MAX_EVENT_BYTES + 16]).is_err());
+    }
+
     #[test]
     fn parser_multiline_and_comments() {
         let mut p = SseParser::default();
