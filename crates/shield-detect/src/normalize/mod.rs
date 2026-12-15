@@ -57,7 +57,7 @@ use crate::variant;
 
 pub const DETECTOR_ID: &str = "normalizer";
 
-/// Tunables (`inbound.detectors.normalizer`).
+/// Tunables (`inbound.detectors.normalizer`; unknown keys are refused).
 ///
 /// The size limits are floors that grow with the text (see
 /// [`VARIANT_GROWTH`], [`TOTAL_GROWTH`]): every variant holds its whole
@@ -68,7 +68,7 @@ pub const DETECTOR_ID: &str = "normalizer";
 /// that blocks the request (fail closed) instead of passing the rest
 /// unscanned.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct NormalizerSettings {
     /// Maximum decode nesting (base64 inside hex inside URL ...).
     pub max_depth: usize,

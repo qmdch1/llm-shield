@@ -13,9 +13,9 @@ use crate::variant::split_variant;
 
 pub const DETECTOR_ID: &str = "rules.structure";
 
-/// Settings under `inbound.detectors.structure`.
+/// Settings under `inbound.detectors.structure` (unknown keys are refused).
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct StructureSettings {
     /// Fake dialogue turns in one message before `many_shot` fires.
     pub many_shot_min_turns: usize,

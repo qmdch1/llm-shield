@@ -54,9 +54,10 @@ const MATCHES_PER_CHECK: usize = 64;
 /// Keyword hits between two detection budget checks.
 const KEYWORD_HITS_PER_CHECK: usize = 256;
 
-/// Settings under `inbound.detectors.rules`.
+/// Settings under `inbound.detectors.rules`. Unknown keys are refused (a
+/// misspelled `disabled_rule` must not leave the rule silently enabled).
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct RulesSettings {
     /// Extra rule files. A path that does not exist but whose file name
     /// matches a built-in file falls back to the embedded copy.
