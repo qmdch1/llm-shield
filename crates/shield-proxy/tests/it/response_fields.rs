@@ -728,3 +728,61 @@ async fn non_stream_benign_tool_call_unchanged_and_unknown_fields_dropped() {
 fn lossy_utf8(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
+
+// ---------------------------------------------------------------- after finish_reason
+
+/// A choice gets no more content after its `finish_reason`: later deltas
+/// for it are dropped, not inspected and emitted. Other choices of the
+/// stream go on.
+#[tokio::test]
+async fn deltas_after_finish_reason_are_dropped() {
+    let h = start().await;
+    h.set_stream(vec![
+        chunk(json!({"role":"assistant","content":"Hello"}), Value::Null),
+        chunk(json!({}), json!("stop")),
+        chunk(json!({"content":"LATE-TEXT"}), Value::Null),
+        chunk(
+            json!({"tool_calls":[{"index":0,"id":"call_l","type":"function",
+                "function":{"name":"late","arguments":"{}"}}]}),
+            json!("tool_calls"),
+        ),
+    ]);
+    let (text, chunks, done) = h.stream().await;
+    assert!(done, "{text}");
+    assert!(!text.contains("LATE-TEXT"), "{text}");
+    assert!(!text.contains("call_l"), "{text}");
+    assert_eq!(field_text(&chunks, "content"), "Hello");
+    let finishes: Vec<&Value> = chunks
+        .iter()
+        .map(|c| &c["choices"][0]["finish_reason"])
+        .filter(|f| !f.is_null())
+        .collect();
+    assert_eq!(finishes, vec![&json!("stop")], "{text}");
+
+    // Late text alone.
+    h.set_stream(vec![
+        chunk(json!({"role":"assistant","content":"Hello"}), Value::Null),
+        chunk(json!({}), json!("stop")),
+        chunk(json!({"content":"LATE-TEXT"}), Value::Null),
+    ]);
+    let (text, chunks, done) = h.stream().await;
+    assert!(done, "{text}");
+    assert!(!text.contains("LATE-TEXT"), "{text}");
+    assert_eq!(field_text(&chunks, "content"), "Hello");
+
+    // Benign: two choices, the second goes on after the first finished.
+    h.set_stream(vec![
+        json!({"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[
+            {"index":0,"delta":{"content":"one"},"finish_reason":null},
+            {"index":1,"delta":{"content":"two"},"finish_reason":null}]}),
+        json!({"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[
+            {"index":0,"delta":{},"finish_reason":"stop"}]}),
+        json!({"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[
+            {"index":1,"delta":{"content":" more"},"finish_reason":null}]}),
+        json!({"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[
+            {"index":1,"delta":{},"finish_reason":"stop"}]}),
+    ]);
+    let (text, _, done) = h.stream().await;
+    assert!(done, "{text}");
+    assert!(text.contains(" more"), "{text}");
+}

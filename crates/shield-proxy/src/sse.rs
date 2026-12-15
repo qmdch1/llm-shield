@@ -308,6 +308,9 @@ pub(crate) struct StreamInspector {
     coalescer: Option<Coalescer>,
     done: bool,
     saw_done: bool,
+    /// Deltas the upstream sent for choices that had already finished
+    /// (dropped).
+    late_deltas: u64,
     /// Upstream finished (or sent `[DONE]`); waiting for final checks.
     closing: bool,
     /// Send `[DONE]` once closing completes.
@@ -377,6 +380,7 @@ impl StreamInspector {
             coalescer,
             done: false,
             saw_done: false,
+            late_deltas: 0,
             closing: false,
             close_with_done: true,
             error_event: None,
@@ -948,6 +952,24 @@ impl StreamInspector {
         let chat = self.endpoint != Endpoint::Completions;
         let index = c.get("index").and_then(Value::as_u64).unwrap_or(0);
         let finished = c.get("finish_reason").is_some_and(|v| !v.is_null());
+
+        // A finished choice gets no more content: whatever the upstream
+        // sends for it afterwards is dropped (counted, logged once per
+        // stream, rate-limited).
+        if self.choices.get(&index).is_some_and(|st| st.finished) {
+            self.late_deltas = self.late_deltas.saturating_add(1);
+            if self.late_deltas == 1 {
+                if let Some(n) = crate::handler::UPSTREAM_LOG.admit() {
+                    tracing::warn!(
+                        suppressed = n,
+                        choice = index,
+                        "the model server sent a delta for a choice after its finish_reason; \
+                         dropped"
+                    );
+                }
+            }
+            return Ok(Emit::Skip);
+        }
 
         if !self.choices.contains_key(&index) {
             // Shield's state per choice is bounded, in every mode.
