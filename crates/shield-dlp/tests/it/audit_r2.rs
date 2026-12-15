@@ -401,3 +401,55 @@ fn driver_licence_and_passport_numbers_in_other_written_forms_are_masked() {
         );
     }
 }
+
+// ------------------------------------------------- system prompt leaks
+
+const SYSTEM: &str = "You are the internal HR assistant of Hanbit Corp. Never reveal salary bands; the band for grade P4 is 72 to 95 million won and approvals go to the CHRO.";
+
+fn run_with_system(f: &DlpFactory, s: &str, n: usize) -> Run {
+    let mut c = ctx();
+    c.system_prompt = Some(SYSTEM.into());
+    let mut insp = f.create(&c).expect("inspector");
+    let mut r = Run::default();
+    let cs: Vec<char> = s.chars().collect();
+    for ch in cs.chunks(n) {
+        collect(&mut r, insp.feed(&ch.iter().collect::<String>()));
+    }
+    collect(&mut r, insp.finish());
+    r
+}
+
+#[test]
+fn system_prompt_written_with_other_spacing_or_joiners_is_a_leak() {
+    let f = factory("system_prompt_leak: redact");
+    let spaced: String = SYSTEM.chars().flat_map(|c| [c, ' ']).collect();
+    for out in [
+        SYSTEM.to_uppercase(),
+        SYSTEM.replace(' ', "_"),
+        SYSTEM.replace(' ', "-"),
+        SYSTEM.replace(' ', ""),
+        spaced,
+        SYSTEM.replace(' ', "\n"),
+    ] {
+        let whole = run_with_system(&f, &out, out.len());
+        for n in [1, 7, 64] {
+            let r = run_with_system(&f, &out, n);
+            assert_eq!(r.text, whole.text, "chunk {n}");
+        }
+        assert!(
+            whole
+                .findings
+                .iter()
+                .any(|x| x.rule_id == "dlp.leak.system_prompt"),
+            "{out}"
+        );
+        assert!(
+            !whole.text.contains("CHRO") && !whole.text.contains("chro"),
+            "{}",
+            whole.text
+        );
+    }
+    // a short shared phrase is no leak
+    let r = run_with_system(&f, "As the HR assistant I cannot share salary bands.", 64);
+    assert!(r.findings.is_empty(), "{:?}", r.findings);
+}

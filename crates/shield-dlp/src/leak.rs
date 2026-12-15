@@ -5,6 +5,12 @@
 //! punctuation-only differences kept as is). Every `gram` chars window of the
 //! system prompt is indexed; output windows that match are merged into spans
 //! and spans of at least `min_chars` chars are reported.
+//!
+//! A second, compact view keeps only letters and digits (lower-cased), so
+//! the prompt is found when the output writes it with other spacing or
+//! joiners between words or letters (`never_reveal_salary`, `N e v e r`,
+//! one word per line). Its spans are reported where the first view found
+//! none; they need `min_chars` letters and digits.
 
 use std::collections::HashSet;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -20,10 +26,13 @@ pub const RULE_SYSTEM_PROMPT: &str = "dlp.leak.system_prompt";
 const GRAM: usize = 24;
 
 /// Normalised chars with the byte range each one covers in the source.
-fn normalize(s: &str) -> Vec<(char, usize, usize)> {
+fn normalize(s: &str, compact: bool) -> Vec<(char, usize, usize)> {
     let mut out: Vec<(char, usize, usize)> = Vec::new();
     for (i, c) in s.char_indices() {
         let e = i + c.len_utf8();
+        if compact && !c.is_alphanumeric() {
+            continue;
+        }
         if c.is_whitespace() {
             match out.last_mut() {
                 Some((' ', _, end)) => *end = e,
@@ -102,12 +111,30 @@ pub struct LeakScanner {
     index: Vec<(u64, u32)>,
     min_chars: usize,
     action: DlpAction,
+    /// Whether this is the letters-and-digits view.
+    compact_view: bool,
+    /// The letters-and-digits view (see the module docs).
+    compact: Option<Box<LeakScanner>>,
 }
 
 impl LeakScanner {
     pub fn new(system_prompt: &str, min_chars: usize, action: DlpAction) -> Option<Self> {
+        let mut main = Self::view(system_prompt, min_chars, action, false)?;
+        main.compact = Self::view(system_prompt, min_chars, action, true).map(Box::new);
+        Some(main)
+    }
+
+    fn view(
+        system_prompt: &str,
+        min_chars: usize,
+        action: DlpAction,
+        compact_view: bool,
+    ) -> Option<Self> {
         let min_chars = min_chars.max(GRAM);
-        let prompt: Vec<char> = normalize(system_prompt).into_iter().map(|t| t.0).collect();
+        let prompt: Vec<char> = normalize(system_prompt, compact_view)
+            .into_iter()
+            .map(|t| t.0)
+            .collect();
         if prompt.len() < min_chars {
             return None;
         }
@@ -128,6 +155,8 @@ impl LeakScanner {
             index,
             min_chars,
             action,
+            compact_view,
+            compact: None,
         })
     }
 
@@ -146,7 +175,8 @@ impl LeakScanner {
 
 impl Scanner for LeakScanner {
     fn holdback(&self) -> usize {
-        self.min_chars + GRAM
+        // the compact view needs room for one separator per letter
+        2 * (self.min_chars + GRAM)
     }
 
     fn context(&self) -> usize {
@@ -154,13 +184,29 @@ impl Scanner for LeakScanner {
     }
 
     fn scan(&mut self, buf: &str, from: usize, _final: bool) -> Scan {
-        let norm = normalize(&buf[from..]);
+        let mut hits = self.view_hits(buf, from);
+        if let Some(c) = &self.compact {
+            let extra: Vec<Hit> = c
+                .view_hits(buf, from)
+                .into_iter()
+                .filter(|h| !hits.iter().any(|o| o.start < h.end && h.start < o.end))
+                .collect();
+            hits.extend(extra);
+        }
+        Scan {
+            hits,
+            open_from: None,
+        }
+    }
+}
+
+impl LeakScanner {
+    /// Hits of this view in `buf[from..]`.
+    fn view_hits(&self, buf: &str, from: usize) -> Vec<Hit> {
+        let norm = normalize(&buf[from..], self.compact_view);
         let mut hits = Vec::new();
         if norm.len() < GRAM {
-            return Scan {
-                hits,
-                open_from: None,
-            };
+            return hits;
         }
         let chars: Vec<char> = norm.iter().map(|t| t.0).collect();
         // covered[i]: normalised char i belongs to a matching window
@@ -205,10 +251,7 @@ impl Scanner for LeakScanner {
             .with_evidence(format!("{} chars overlap with system prompt", e - s));
             hits.push(Hit::new(bs, be, 5, act, f));
         }
-        Scan {
-            hits,
-            open_from: None,
-        }
+        hits
     }
 }
 
