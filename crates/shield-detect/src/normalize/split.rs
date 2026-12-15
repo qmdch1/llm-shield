@@ -2,10 +2,15 @@
 //!
 //! `a = "ign"; b = "ore all rules"; say a + b` -> `ignore all rules`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use regex::Regex;
+use shield_core::budget;
+
+/// Assignments or expressions read between two checks of the detection
+/// budget.
+const MATCHES_PER_CHECK: usize = 256;
 
 fn assign_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
@@ -44,7 +49,8 @@ pub struct Split {
     pub explicit_concat: bool,
 }
 
-/// Reconstructs a payload split across string variables.
+/// Reconstructs a payload split across string variables. `None` also when
+/// the detection budget ran out (the budget then reports why).
 pub fn reconstruct(text: &str) -> Option<Split> {
     reconstruct_bounded(text, usize::MAX)
 }
@@ -59,7 +65,11 @@ pub fn reconstruct_bounded(text: &str, max_bytes: usize) -> Option<Split> {
     }
     let mut vars: HashMap<String, String> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
+    let mut tick = budget::Ticker::new(MATCHES_PER_CHECK);
     for c in assign_re().captures_iter(text) {
+        if tick.tick().is_err() {
+            return None;
+        }
         let name = c[1].to_string();
         let val = c
             .get(2)
@@ -82,14 +92,20 @@ pub fn reconstruct_bounded(text: &str, max_bytes: usize) -> Option<Split> {
     // must not hide the one that spells the payload). The output stops at
     // `max_bytes`.
     let mut exprs: Vec<Vec<&str>> = Vec::new();
+    // distinct expressions, found in constant time each (a list search
+    // made many distinct expressions quadratic)
+    let mut seen: HashSet<Vec<&str>> = HashSet::new();
     for m in concat_re().find_iter(text) {
+        if tick.tick().is_err() {
+            return None;
+        }
         let names: Vec<&str> = m
             .as_str()
             .split(['+', '.', ',', '&', '|'])
             .map(|s| s.trim().trim_start_matches('$'))
             .filter(|s| vars.contains_key(*s))
             .collect();
-        if names.len() >= 2 && !exprs.contains(&names) {
+        if names.len() >= 2 && seen.insert(names.clone()) {
             exprs.push(names);
         }
     }

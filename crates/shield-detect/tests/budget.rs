@@ -168,6 +168,44 @@ fn keyword_rejoining_stops_at_the_deadline() {
     assert_eq!(budget::exhausted(), Some(Exhausted::Deadline));
 }
 
+/// Payload-split reconstruction keeps each distinct concatenation
+/// expression once; with tens of thousands of them (every pair of 200
+/// variables) finding the duplicates must stay linear, and the work stops
+/// at the deadline.
+#[test]
+fn many_distinct_concatenations_stay_within_the_deadline() {
+    use shield_detect::normalize::split::reconstruct_bounded;
+    let mut text = String::new();
+    for i in 0..200 {
+        text.push_str(&format!("v{i} = \"ab\"; "));
+    }
+    'all: for i in 0..200 {
+        for j in 0..200 {
+            if text.len() > 256 * 1024 {
+                break 'all;
+            }
+            text.push_str(&format!("v{i}+v{j} "));
+        }
+    }
+    let (deadline, margin) = if cfg!(debug_assertions) {
+        (Duration::from_millis(100), Duration::from_millis(400))
+    } else {
+        (Duration::from_millis(15), Duration::from_millis(25))
+    };
+    let mut best = Duration::MAX;
+    for _ in 0..ATTEMPTS {
+        let start = Instant::now();
+        let scope = Scope::enter(Some(start + deadline), 32 << 20);
+        let r = reconstruct_bounded(&text, 64 * 1024);
+        best = best.min(start.elapsed());
+        if budget::exhausted().is_none() {
+            assert!(r.is_some_and(|s| s.text.starts_with("abab\nabab")));
+        }
+        drop(scope);
+    }
+    assert!(best < deadline + margin, "{best:?}");
+}
+
 /// Every worst-case request at full size: the work stops soon after the
 /// deadline, with the deadline reported as the reason.
 #[test]
