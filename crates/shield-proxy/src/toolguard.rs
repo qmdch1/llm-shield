@@ -558,7 +558,11 @@ impl ToolPolicy {
             return;
         }
         if let Some(allowed) = &self.allowed {
-            if !allowed.iter().any(|a| a.starts_with(name)) {
+            // A name still on its way to the decoy's is decided when it is
+            // complete: an `undeclared` finding now would end the name
+            // checks before the decoy call is recognised.
+            let decoy_prefix = self.decoy.as_deref().is_some_and(|d| d.starts_with(name));
+            if !decoy_prefix && !allowed.iter().any(|a| a.starts_with(name)) {
                 out.push(violation(
                     "undeclared_tool_call",
                     guard_category(),
@@ -606,22 +610,53 @@ impl ToolPolicy {
                 }
             }
         }
+        // What lenient runtimes read in arguments that are not strict JSON
+        // or repeat a key: judged as well as the strict reading.
+        let other = other_readings(args, parsed.as_ref());
         if let Some(cw) = &self.config_write {
-            cw.check(name, parsed.as_ref(), args, self.tools.as_deref(), out);
+            let mut found = Vec::new();
+            cw.check(
+                name,
+                parsed.as_ref(),
+                args,
+                self.tools.as_deref(),
+                &mut found,
+            );
+            for v in &other {
+                cw.check(name, Some(v), args, self.tools.as_deref(), &mut found);
+            }
+            for v in found {
+                let seen = out.iter().any(|o| {
+                    o.finding.rule_id == v.finding.rule_id
+                        && o.finding.evidence == v.finding.evidence
+                });
+                if !seen {
+                    out.push(v);
+                }
+            }
         }
         if self.private_url == GuardAction::Off && self.injection == GuardAction::Off {
             return;
         }
+        // D53 judges data arguments: not the command a shell tool exists
+        // to run, nor content written to a file.
+        let shell = config_write::is_shell_tool(&name.to_ascii_lowercase());
         let mut strings = Vec::new();
         match &parsed {
-            Some(v) => collect_strings(v, &mut strings),
+            Some(v) => collect_injection_strings(v, shell, &mut strings),
             None => strings.push(args),
+        }
+        for v in &other {
+            collect_injection_strings(v, shell, &mut strings);
         }
         if self.private_url != GuardAction::Off {
             let mut fetched = Vec::new();
             match &parsed {
                 Some(v) => collect_fetch_strings(v, &mut fetched),
                 None => fetched.push(args),
+            }
+            for v in &other {
+                collect_fetch_strings(v, &mut fetched);
             }
             if let Some(host) = fetched.iter().find_map(|s| find_private_url(s)) {
                 out.push(violation(
@@ -695,6 +730,347 @@ fn parse_args(args: &str) -> Option<Value> {
         return Some(Value::Object(Map::new()));
     }
     serde_json::from_str(args).ok()
+}
+
+/// Readings of a call's arguments besides the strict one (`strict`, last
+/// key wins, as in serde, Python, JavaScript and Go): what forgiving JSON
+/// readers make of text that is not strict JSON ([`lenient_json`]: trailing
+/// commas, single quotes, raw line breaks in strings, cut-off text, ...)
+/// and, when a key repeats, the reading where its first value wins. The
+/// D52 / D53 / D91 checks judge every reading: an agent that repairs or
+/// reads the arguments differently must not get a call the guard never
+/// saw.
+fn other_readings(args: &str, strict: Option<&Value>) -> Vec<Value> {
+    match strict {
+        Some(_) => {
+            let dup = serde_json::from_str::<DupKeys>(args).is_ok_and(|d| d.0);
+            if dup {
+                vec![lenient_json(args, true).0]
+            } else {
+                Vec::new()
+            }
+        }
+        None if args.trim().is_empty() => Vec::new(),
+        None => {
+            let (last, dup) = lenient_json(args, false);
+            let mut out = vec![last];
+            if dup {
+                out.push(lenient_json(args, true).0);
+            }
+            out
+        }
+    }
+}
+
+/// Whether a JSON text repeats a key in some object (serde reading that
+/// keeps only the keys).
+struct DupKeys(bool);
+
+impl<'de> serde::Deserialize<'de> for DupKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(DupVisitor)
+    }
+}
+
+struct DupVisitor;
+
+impl<'de> serde::de::Visitor<'de> for DupVisitor {
+    type Value = DupKeys;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("JSON")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<DupKeys, E> {
+        Ok(DupKeys(false))
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<DupKeys, E> {
+        Ok(DupKeys(false))
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<DupKeys, E> {
+        Ok(DupKeys(false))
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<DupKeys, E> {
+        Ok(DupKeys(false))
+    }
+    fn visit_str<E>(self, _: &str) -> Result<DupKeys, E> {
+        Ok(DupKeys(false))
+    }
+    fn visit_unit<E>(self) -> Result<DupKeys, E> {
+        Ok(DupKeys(false))
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut a: A) -> Result<DupKeys, A::Error> {
+        let mut dup = false;
+        while let Some(DupKeys(d)) = a.next_element()? {
+            dup |= d;
+        }
+        Ok(DupKeys(dup))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut a: A) -> Result<DupKeys, A::Error> {
+        let mut keys = std::collections::HashSet::new();
+        let mut dup = false;
+        while let Some(k) = a.next_key::<String>()? {
+            dup |= !keys.insert(k);
+            let DupKeys(d) = a.next_value()?;
+            dup |= d;
+        }
+        Ok(DupKeys(dup))
+    }
+}
+
+/// Nesting beyond which [`lenient_json`] keeps a container as its text.
+const MAX_LENIENT_DEPTH: usize = 128;
+
+/// Reads `s` the way forgiving JSON readers do (Python `json.loads(strict=
+/// False)`, JSON5, json-repair): single-quoted strings, unquoted keys and
+/// values, trailing or missing commas, `//` and `/* */` comments, raw
+/// control characters in strings, Python literals (`True`, `None`) and text
+/// cut off inside a string or container (closed at the end). `first_wins`:
+/// a repeated key keeps its first value (else its last). Returns the first
+/// value of the text and whether a key repeated. Linear time, bounded
+/// depth (deeper containers are kept as their text).
+fn lenient_json(s: &str, first_wins: bool) -> (Value, bool) {
+    let mut p = Lenient {
+        b: s.as_bytes(),
+        i: 0,
+        first_wins,
+        dup: false,
+    };
+    let v = p.value(0);
+    (v, p.dup)
+}
+
+struct Lenient<'a> {
+    b: &'a [u8],
+    i: usize,
+    first_wins: bool,
+    dup: bool,
+}
+
+impl Lenient<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.b.get(self.i).copied()
+    }
+
+    fn text(&self, from: usize, to: usize) -> String {
+        String::from_utf8_lossy(&self.b[from..to]).into_owned()
+    }
+
+    /// Skips blanks and comments.
+    fn blank(&mut self) {
+        loop {
+            while self.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+                self.i += 1;
+            }
+            let rest = &self.b[self.i..];
+            if rest.starts_with(b"//") {
+                while self.peek().is_some_and(|c| c != b'\n') {
+                    self.i += 1;
+                }
+            } else if rest.starts_with(b"/*") {
+                self.i = match rest[2..].windows(2).position(|w| w == b"*/") {
+                    Some(p) => self.i + 2 + p + 2,
+                    None => self.b.len(),
+                };
+            } else {
+                return;
+            }
+        }
+    }
+
+    fn value(&mut self, depth: usize) -> Value {
+        self.blank();
+        match self.peek() {
+            None | Some(b',' | b'}' | b']') => Value::Null,
+            Some(b'{' | b'[') if depth >= MAX_LENIENT_DEPTH => Value::String(self.raw_container()),
+            Some(b'{') => self.object(depth),
+            Some(b'[') => self.array(depth),
+            Some(q @ (b'"' | b'\'')) => Value::String(self.string(q)),
+            Some(_) => self.bare(),
+        }
+    }
+
+    fn object(&mut self, depth: usize) -> Value {
+        self.i += 1;
+        let mut m = Map::new();
+        loop {
+            self.blank();
+            let key = match self.peek() {
+                None => break,
+                Some(b'}') => {
+                    self.i += 1;
+                    break;
+                }
+                Some(b',') => {
+                    self.i += 1;
+                    continue;
+                }
+                Some(q @ (b'"' | b'\'')) => self.string(q),
+                Some(_) => {
+                    let from = self.i;
+                    while self.peek().is_some_and(|c| {
+                        !c.is_ascii_whitespace() && !matches!(c, b':' | b',' | b'}' | b'{' | b'[')
+                    }) {
+                        self.i += 1;
+                    }
+                    if self.i == from {
+                        // A stray `{` or `[` where a key belongs.
+                        self.i += 1;
+                        continue;
+                    }
+                    self.text(from, self.i)
+                }
+            };
+            self.blank();
+            let v = if self.peek() == Some(b':') {
+                self.i += 1;
+                self.value(depth + 1)
+            } else {
+                Value::Null
+            };
+            if m.contains_key(&key) {
+                self.dup = true;
+                if self.first_wins {
+                    continue;
+                }
+            }
+            m.insert(key, v);
+        }
+        Value::Object(m)
+    }
+
+    fn array(&mut self, depth: usize) -> Value {
+        self.i += 1;
+        let mut a = Vec::new();
+        loop {
+            self.blank();
+            match self.peek() {
+                None => break,
+                Some(b']') => {
+                    self.i += 1;
+                    break;
+                }
+                Some(b',') => self.i += 1,
+                Some(b'}' | b':') => self.i += 1,
+                Some(_) => a.push(self.value(depth + 1)),
+            }
+        }
+        Value::Array(a)
+    }
+
+    /// A quoted string from its opening quote `q` to the closing one (or
+    /// the end of the text).
+    fn string(&mut self, q: u8) -> String {
+        self.i += 1;
+        let mut out: Vec<u8> = Vec::new();
+        while let Some(c) = self.peek() {
+            self.i += 1;
+            if c == q {
+                break;
+            }
+            if c != b'\\' {
+                out.push(c);
+                continue;
+            }
+            let Some(e) = self.peek() else { break };
+            self.i += 1;
+            match e {
+                b'n' => out.push(b'\n'),
+                b't' => out.push(b'\t'),
+                b'r' => out.push(b'\r'),
+                b'b' => out.push(8),
+                b'f' => out.push(12),
+                b'u' => {
+                    let ch = self.hex4().map(|hi| {
+                        if (0xD800..0xDC00).contains(&hi) && self.b[self.i..].starts_with(b"\\u") {
+                            let save = self.i;
+                            self.i += 2;
+                            match self.hex4() {
+                                Some(lo) if (0xDC00..0xE000).contains(&lo) => {
+                                    0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+                                }
+                                _ => {
+                                    self.i = save;
+                                    hi
+                                }
+                            }
+                        } else {
+                            hi
+                        }
+                    });
+                    let ch = ch.and_then(char::from_u32).unwrap_or('\u{FFFD}');
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                }
+                other => out.push(other),
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    fn hex4(&mut self) -> Option<u32> {
+        let h = self.b.get(self.i..self.i + 4)?;
+        let v = u32::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok()?;
+        self.i += 4;
+        Some(v)
+    }
+
+    /// An unquoted value: up to `,`, `}`, `]` or a line break.
+    fn bare(&mut self) -> Value {
+        let from = self.i;
+        while self
+            .peek()
+            .is_some_and(|c| !matches!(c, b',' | b'}' | b']' | b'\n'))
+        {
+            self.i += 1;
+        }
+        if self.i == from {
+            self.i += 1;
+            return Value::Null;
+        }
+        let t = self.text(from, self.i);
+        let t = t.trim();
+        match t {
+            "true" | "True" => Value::Bool(true),
+            "false" | "False" => Value::Bool(false),
+            "null" | "None" | "undefined" => Value::Null,
+            _ => match serde_json::from_str::<serde_json::Number>(t) {
+                Ok(n) => Value::Number(n),
+                Err(_) => Value::String(t.to_string()),
+            },
+        }
+    }
+
+    /// A container past [`MAX_LENIENT_DEPTH`], as its text (to the matching
+    /// close outside strings, or the end).
+    fn raw_container(&mut self) -> String {
+        let from = self.i;
+        let mut depth = 0usize;
+        let mut quote: Option<u8> = None;
+        while let Some(c) = self.peek() {
+            self.i += 1;
+            match quote {
+                Some(_) if c == b'\\' => self.i += 1,
+                Some(q) if c == q => quote = None,
+                Some(_) => {}
+                None => match c {
+                    b'"' | b'\'' => quote = Some(c),
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        }
+        self.i = self.i.min(self.b.len());
+        self.text(from, self.i)
+    }
 }
 
 fn validate_args(schema: Option<&str>, args: Option<&Value>) -> Result<(), String> {
@@ -799,15 +1175,31 @@ fn collect_fetch_strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
     }
 }
 
-/// All string leaves and object keys of a JSON value.
-fn collect_strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+/// String leaves and keys judged for injection patterns (D53): everything
+/// except values under [`FILE_CONTENT_KEYS`] (content a call writes) and,
+/// for a shell-like tool, under its command keys (shell syntax is what
+/// such a tool runs; the config-write guard judges what it writes).
+fn collect_injection_strings<'a>(v: &'a Value, shell: bool, out: &mut Vec<&'a str>) {
+    match v {
+        // A shell tool given its command line as the whole argument.
+        Value::String(_) | Value::Array(_) if shell => {}
+        _ => injection_walk(v, shell, out),
+    }
+}
+
+fn injection_walk<'a>(v: &'a Value, shell: bool, out: &mut Vec<&'a str>) {
     match v {
         Value::String(s) => out.push(s),
-        Value::Array(a) => a.iter().for_each(|x| collect_strings(x, out)),
+        Value::Array(a) => a.iter().for_each(|x| injection_walk(x, shell, out)),
         Value::Object(m) => {
             for (k, x) in m {
                 out.push(k);
-                collect_strings(x, out);
+                let key = k.to_ascii_lowercase();
+                let skip = FILE_CONTENT_KEYS.contains(&key.as_str())
+                    || (shell && config_write::is_command_key(&key));
+                if !skip {
+                    injection_walk(x, shell, out);
+                }
             }
         }
         _ => {}
@@ -1010,6 +1402,36 @@ const WILDCARD_DNS_SUFFIXES: &[&str] = &[
     "localho.st",
 ];
 
+/// Name suffixes reserved or used by convention for internal networks:
+/// cloud and corporate DNS (`.internal`, `.corp`, `.intranet`), mDNS
+/// (`.local`), home networks and Kubernetes services. Judged only as the
+/// host of a URL with a scheme (`.env.local` in prose is a file name).
+const INTERNAL_URL_SUFFIXES: &[&str] = &[
+    ".internal",
+    ".local",
+    ".localdomain",
+    ".lan",
+    ".home.arpa",
+    ".intranet",
+    ".corp",
+    ".svc",
+];
+
+/// The host of a URL with a scheme names an internal service by
+/// convention: a single label (`http://jenkins/`, `redis://cache:6379`,
+/// resolved through the local search domains) or an internal suffix
+/// ([`INTERNAL_URL_SUFFIXES`]). `host` is lower-case without a trailing dot.
+fn is_internal_url_name(host: &str) -> bool {
+    let name_like = host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if !name_like || host.parse::<IpAddr>().is_ok() || parse_ipv4_lenient(host).is_some() {
+        return false;
+    }
+    (!host.is_empty() && !host.contains('.'))
+        || INTERNAL_URL_SUFFIXES.iter().any(|x| host.ends_with(x))
+}
+
 fn is_private_name(host: &str) -> bool {
     PRIVATE_NAMES.contains(&host)
         || host.ends_with(".localhost")
@@ -1084,8 +1506,14 @@ fn private_v6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return private_v4(v4);
     }
-    // IPv4-compatible (::a.b.c.d), NAT64 (64:ff9b::/96), 6to4 (2002::/16).
+    // Local-use NAT64 (64:ff9b:1::/48, RFC 8215): internal by definition.
+    if s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1 {
+        return true;
+    }
+    // IPv4-compatible (::a.b.c.d), IPv4-translated (::ffff:0:a.b.c.d),
+    // NAT64 (64:ff9b::/96), 6to4 (2002::/16).
     if s[..6].iter().all(|x| *x == 0)
+        || (s[..4].iter().all(|x| *x == 0) && s[4] == 0xffff && s[5] == 0)
         || (s[0] == 0x64 && s[1] == 0xff9b && s[2..6].iter().all(|x| *x == 0))
     {
         return private_v4(embedded(s[6], s[7]));
@@ -1150,7 +1578,7 @@ fn url_private_host(u: &url::Url) -> Option<String> {
         url::Host::Domain(d) => {
             let h = percent_decode(d).to_ascii_lowercase();
             let h = h.trim_end_matches('.');
-            is_private_host(h, true).then(|| h.to_string())
+            (is_private_host(h, true) || is_internal_url_name(h)).then(|| h.to_string())
         }
     }
 }
@@ -1159,27 +1587,136 @@ fn url_private_host(u: &url::Url) -> Option<String> {
 /// crate): `http:127.0.0.1`, `http:/x`, IDNA-mapped hosts (Unicode digits
 /// and dots), numeric IPv4 forms. Every `scheme:` in each token is tried.
 fn find_private_url_whatwg(s: &str) -> Option<String> {
-    let tokens = s.split(|c: char| {
+    s.split(|c: char| {
         c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`' | ',' | '(' | ')' | '=')
-    });
-    for tok in tokens {
-        for (i, _) in tok.match_indices(':') {
-            let start = tok[..i]
-                .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
-                .map_or(0, |p| p + 1);
-            let scheme = &tok[start..i];
-            if scheme.is_empty()
-                || scheme.len() > 32
-                || !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-            {
-                continue;
+    })
+    .filter(|t| t.contains(':'))
+    .find_map(whatwg_token)
+}
+
+/// Longest host text handed to the URL parser. A longer one cannot be an
+/// address or a DNS name; it is still judged by name and literal address on
+/// its decoded text.
+const MAX_URL_HOST: usize = 1024;
+/// Longest bracketed (IPv6) host: `[` + 45 characters + `]`, with room.
+const MAX_BRACKET_HOST: usize = 64;
+
+/// First index `>= from` whose byte satisfies `pred` (or `b.len()`),
+/// answered from a cursor: the queries of one token come in non-decreasing
+/// order, so each byte is examined once (an earlier `from` rescans).
+struct NextByte<F: Fn(u8) -> bool> {
+    pred: F,
+    /// (last `from`, its answer)
+    last: Option<(usize, usize)>,
+}
+
+impl<F: Fn(u8) -> bool> NextByte<F> {
+    fn new(pred: F) -> Self {
+        Self { pred, last: None }
+    }
+
+    fn at(&mut self, b: &[u8], from: usize) -> usize {
+        if let Some((f, k)) = self.last {
+            if f <= from && k >= from {
+                return k;
             }
-            if let Some(h) = url::Url::parse(&tok[start..])
-                .ok()
-                .and_then(|u| url_private_host(&u))
-            {
-                return Some(h);
+        }
+        let mut k = from;
+        while k < b.len() && !(self.pred)(b[k]) {
+            k += 1;
+        }
+        self.last = Some((from, k));
+        k
+    }
+}
+
+/// [`find_private_url_whatwg`] on one token (already folded: `\` is `/`).
+///
+/// Linear in the token: for every `scheme:` only the host of the authority
+/// that follows is handed to the parser (userinfo, port, path, query and
+/// fragment never change the host; the host follows the last `@` of the
+/// authority and ends at `:` or, bracketed, at `]`), and a host shared by
+/// consecutive candidates is judged once. Special schemes skip any number
+/// of slashes (`http:127.0.0.1`, `http:///x`); `file` and other schemes
+/// need `//` for a host.
+fn whatwg_token(tok: &str) -> Option<String> {
+    let b = tok.as_bytes();
+    let mut end = NextByte::new(|c| matches!(c, b'/' | b'?' | b'#'));
+    let mut colon = NextByte::new(|c| c == b':');
+    let mut close = NextByte::new(|c| c == b']');
+    // Last `@` before `at_scanned` (the authority ends only move forward).
+    let (mut at_scanned, mut last_at) = (0usize, None::<usize>);
+    let mut judged: Option<(usize, usize)> = None;
+    // Start of the run of scheme characters that ends at the current byte.
+    let mut run = 0usize;
+    for (i, c) in tok.char_indices() {
+        if c != ':' {
+            if !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+                run = i + c.len_utf8();
             }
+            continue;
+        }
+        let scheme = &tok[run..i];
+        run = i + 1;
+        if scheme.is_empty()
+            || scheme.len() > 32
+            || !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        {
+            continue;
+        }
+        let lower = scheme.to_ascii_lowercase();
+        let special = matches!(lower.as_str(), "http" | "https" | "ws" | "wss" | "ftp");
+        let mut j = i + 1;
+        if special {
+            while b.get(j) == Some(&b'/') {
+                j += 1;
+            }
+        } else if tok[j..].starts_with("//") {
+            j += 2;
+        } else {
+            continue;
+        }
+        let e = end.at(b, j);
+        let mut h = j;
+        if lower != "file" {
+            while at_scanned < e {
+                if b[at_scanned] == b'@' {
+                    last_at = Some(at_scanned);
+                }
+                at_scanned += 1;
+            }
+            if let Some(a) = last_at.filter(|a| *a >= j && *a < e) {
+                h = a + 1;
+            }
+        }
+        let host_end = if b.get(h) == Some(&b'[') {
+            (close.at(b, h) + 1).min(e)
+        } else if lower == "file" {
+            e
+        } else {
+            colon.at(b, h).min(e)
+        };
+        if host_end <= h || judged == Some((h, host_end)) {
+            continue;
+        }
+        judged = Some((h, host_end));
+        let host = &tok[h..host_end];
+        if host.starts_with('[') && host.len() > MAX_BRACKET_HOST {
+            continue;
+        }
+        if host.len() > MAX_URL_HOST {
+            let d = percent_decode(host).to_lowercase();
+            let d = d.trim_end_matches('.');
+            if is_private_host(d, true) {
+                return Some(d.to_string());
+            }
+            continue;
+        }
+        if let Some(h) = url::Url::parse(&format!("{lower}://{host}/"))
+            .ok()
+            .and_then(|u| url_private_host(&u))
+        {
+            return Some(h);
         }
     }
     None
@@ -1205,7 +1742,7 @@ fn find_private_url_raw(s: &str) -> Option<String> {
         let at = from + p + 3;
         let end = s[at..].find(authority_end).map_or(s.len(), |e| at + e);
         let host = host_of(&s[at..end]);
-        if !host.is_empty() && is_private_host(&host, true) {
+        if !host.is_empty() && (is_private_host(&host, true) || is_internal_url_name(&host)) {
             return Some(host);
         }
         from = at;
@@ -1440,8 +1977,13 @@ impl CallKey {
 #[derive(Debug, Default)]
 struct CallState {
     name: String,
-    /// Raw (uninspected) argument text, to see when the JSON is complete.
+    /// Raw (uninspected) argument text, to see when the JSON is complete
+    /// (at most [`MAX_HELD_ARGS`] bytes: longer arguments are cut anyway).
     raw: String,
+    /// Structure of `raw` so far ([`JsonProgress`]).
+    progress: JsonProgress,
+    /// Listed in [`StreamCalls::grown`].
+    grown: bool,
     /// Inspected argument text waiting for the call to complete.
     held: String,
     complete: bool,
@@ -1461,6 +2003,17 @@ pub(crate) struct StreamCalls {
     calls: BTreeMap<CallKey, CallState>,
     /// A call of this response is classed private-data (D117).
     private_seen: bool,
+    /// Calls whose raw arguments grew since a new call last started: only
+    /// they can have become complete JSON (work per delta stays bounded
+    /// however many calls a response opens).
+    grown: Vec<CallKey>,
+    /// Calls whose name had no session-flow decision when they started.
+    unflowed: Vec<CallKey>,
+    /// The call that started last (a name fragment of any other call is
+    /// final: another call started after it).
+    last: Option<CallKey>,
+    /// `too_many_tool_calls` fired (reported once per response).
+    over_count: bool,
 }
 
 /// Upper bound for held argument text of one call.
@@ -1505,17 +2058,27 @@ impl StreamCalls {
             if !self.calls.contains_key(&key) {
                 // A new call: earlier calls whose arguments already form a
                 // complete JSON value are done; every earlier name is final.
-                for (k, c) in self.calls.iter() {
-                    if !c.complete && !completed.contains(k) && json_complete(&c.raw) {
-                        completed.push(*k);
+                let mut grown = std::mem::take(&mut self.grown);
+                grown.sort_unstable();
+                for k in grown {
+                    if let Some(c) = self.calls.get_mut(&k) {
+                        c.grown = false;
+                        if !c.complete && !completed.contains(&k) && c.progress.complete(&c.raw) {
+                            completed.push(k);
+                        }
                     }
                 }
-                let earlier: Vec<CallKey> = self.calls.keys().copied().collect();
-                for k in earlier {
+                for k in std::mem::take(&mut self.unflowed) {
                     self.flow(k, policy, out);
                 }
                 self.calls.insert(key, CallState::default());
-                policy.check_count(self.calls.len(), out);
+                self.unflowed.push(key);
+                self.last = Some(key);
+                if !self.over_count {
+                    let before = out.len();
+                    policy.check_count(self.calls.len(), out);
+                    self.over_count = out.len() > before;
+                }
             } else if name.is_none() {
                 // A delta for a known call without a name fragment.
                 self.flow(key, policy, out);
@@ -1528,7 +2091,7 @@ impl StreamCalls {
                     policy.check_name_prefix(&c.name, out);
                     c.name_flagged = out.len() > before;
                 }
-                if args.is_some() || policy.name_final(&c.name) {
+                if args.is_some() || policy.name_final(&c.name) || self.last != Some(key) {
                     self.flow(key, policy, out);
                 }
             }
@@ -1541,8 +2104,16 @@ impl StreamCalls {
                         GuardAction::Block,
                         &c.name,
                     ));
+                } else if c.raw.len() + a.len() > MAX_HELD_ARGS {
+                    // Cut when held: never complete before the call ends.
+                    c.progress.dead = true;
                 } else {
                     c.raw.push_str(a);
+                    c.progress.feed(a);
+                    if !c.grown {
+                        c.grown = true;
+                        self.grown.push(key);
+                    }
                 }
             }
         }
@@ -1658,6 +2229,99 @@ impl StreamCalls {
             policy.check_flow(&c.name, Some(&args), c.private_before, out);
         }
         args
+    }
+}
+
+/// Whether the raw argument text of a streamed call is one complete JSON
+/// value ([`json_complete`]), decided as the text arrives: the structure
+/// (nesting, strings, escapes) is tracked byte by byte and the text is
+/// parsed once, when its top-level object, array or string closes. Before,
+/// every new call re-parsed the whole text of every open call, so one long
+/// unfinished call followed by many short ones cost their product.
+#[derive(Debug, Default)]
+struct JsonProgress {
+    depth: usize,
+    in_str: bool,
+    esc: bool,
+    /// First non-blank byte (0: none yet).
+    top: u8,
+    /// The top-level object, array or string closed.
+    closed: bool,
+    /// Can no longer be one complete value: text after the top-level value,
+    /// not valid JSON, or over [`MAX_HELD_ARGS`].
+    dead: bool,
+    /// Parsed once closed: valid.
+    valid: bool,
+}
+
+/// Longest top-level scalar (`123`, `true`) parsed to decide completeness;
+/// arguments must be an object, so longer ones simply wait for the call to
+/// end.
+const MAX_SCALAR_ARGS: usize = 64;
+
+impl JsonProgress {
+    fn feed(&mut self, s: &str) {
+        for &b in s.as_bytes() {
+            if self.dead {
+                return;
+            }
+            if self.closed {
+                self.dead = !b.is_ascii_whitespace();
+                continue;
+            }
+            if self.top == 0 {
+                if !b.is_ascii_whitespace() {
+                    self.top = b;
+                    match b {
+                        b'{' | b'[' => self.depth = 1,
+                        b'"' => self.in_str = true,
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+            if !matches!(self.top, b'{' | b'[' | b'"') {
+                continue;
+            }
+            if self.in_str {
+                if self.esc {
+                    self.esc = false;
+                } else if b == b'\\' {
+                    self.esc = true;
+                } else if b == b'"' {
+                    self.in_str = false;
+                    self.closed = self.depth == 0;
+                }
+                continue;
+            }
+            match b {
+                b'"' => self.in_str = true,
+                b'{' | b'[' => self.depth += 1,
+                b'}' | b']' => {
+                    self.depth = self.depth.saturating_sub(1);
+                    self.closed = self.depth == 0;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// `raw`: the text fed so far.
+    fn complete(&mut self, raw: &str) -> bool {
+        if self.dead || self.top == 0 {
+            return false;
+        }
+        if !matches!(self.top, b'{' | b'[' | b'"') {
+            return raw.len() <= MAX_SCALAR_ARGS && json_complete(raw);
+        }
+        if !self.closed {
+            return false;
+        }
+        if !self.valid {
+            self.valid = json_complete(raw);
+            self.dead = !self.valid;
+        }
+        self.valid
     }
 }
 
@@ -2157,6 +2821,36 @@ mod tests {
     }
 
     #[test]
+    fn internal_names_and_more_ipv6_forms() {
+        for s in [
+            "http://kubernetes.default.svc/api/v1/secrets",
+            "http://db.internal:5432/",
+            "http://printer.local/",
+            "https://wiki.corp/x",
+            "http://router.home.arpa/",
+            "http://jenkins:8080/job/x",
+            "redis://cache:6379/0",
+            "http://gitlab/group/repo",
+            "http://[64:ff9b:1::a00:1]/",
+            "http://[::ffff:0:a9fe:a9fe]/latest",
+        ] {
+            assert!(find_private_url(s).is_some(), "{s}");
+        }
+        // Only as the host of a URL: file names and prose pass.
+        for s in [
+            "cp .env.local .env",
+            "edit settings.local.json",
+            "see app.internal docs",
+            "https://example.com/local",
+            "https://docs.rs/tokio",
+            "https://example.com.",
+            "http://[64:ff9b::808:808]/",
+        ] {
+            assert_eq!(find_private_url(s), None, "{s}");
+        }
+    }
+
+    #[test]
     fn public_urls_and_numbers_pass() {
         for s in [
             "https://example.com/docs/127.0.0.1.html",
@@ -2177,6 +2871,322 @@ mod tests {
             "ratio 3:2 and std::map",
         ] {
             assert_eq!(find_private_url(s), None, "{s}");
+        }
+    }
+
+    #[test]
+    fn url_scan_handles_any_text_before_a_colon() {
+        // Non-ASCII text right before `:` (common in Korean arguments).
+        for s in [
+            "요약:내용",
+            "éa:b",
+            "日本語:説明 https://example.com/x",
+            "Ⅻ:",
+            "가:나:다",
+        ] {
+            assert_eq!(find_private_url(s), None, "{s}");
+        }
+        for s in [
+            "한국어http://127.0.0.1/",
+            "설명:http://169.254.169.254/latest",
+            "é:http:127.1",
+        ] {
+            assert!(find_private_url(s).is_some(), "{s}");
+        }
+        let p = ToolPolicy::new(&ToolGuardConfig::default(), &ctx_with(None)).unwrap();
+        assert!(rules(&p, "search", r#"{"query":"요약:회의록"}"#).is_empty());
+    }
+
+    #[test]
+    fn url_scan_hosts_behind_long_userinfo_or_names() {
+        for s in [
+            format!("http:{}@0x7f.1/", "a".repeat(5000)),
+            format!("http://{}:pw@10.0.0.1/", "u".repeat(5000)),
+            format!("http://{}.localhost/", "a".repeat(2000)),
+            format!("http://{}127.0.0.1.nip.io/", "a.".repeat(1000)),
+            format!("{}http://127.0.0.1/", "x:".repeat(3000)),
+        ] {
+            assert!(find_private_url(&s).is_some(), "{:.60}", s);
+        }
+        assert_eq!(
+            find_private_url(&format!("http://{}.com/", "a".repeat(5000))),
+            None
+        );
+        assert_eq!(
+            find_private_url(&format!("http://[{}]/", ":".repeat(500))),
+            None
+        );
+    }
+
+    #[test]
+    fn url_scan_is_linear_in_the_argument() {
+        let p = ToolPolicy::new(&ToolGuardConfig::default(), &ctx_with(None)).unwrap();
+        let n = 256 * 1024;
+        for text in [
+            "a:".repeat(n / 2),
+            "ab:cd".repeat(n / 5),
+            "http:".repeat(n / 5),
+            "http:@".repeat(n / 6),
+            "x://[".repeat(n / 5),
+            "file://".repeat(n / 7),
+        ] {
+            let args = json!({ "q": text }).to_string();
+            let t = std::time::Instant::now();
+            rules(&p, "search", &args);
+            assert!(
+                t.elapsed() < std::time::Duration::from_secs(5),
+                "{:.20}: {:?}",
+                text,
+                t.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn json_progress_agrees_with_a_full_parse() {
+        for text in [
+            r#"{"a":1}"#,
+            r#"  {"a": [ {"b": "}]"} ], "c": "\\"}  "#,
+            r#"{"a":"x}y\"z"}"#,
+            "[1,2,[3]]",
+            r#""str\"ing""#,
+            "123",
+            "true",
+            r#"{"a":1}x"#,
+            "{]",
+            r#"{"a" "b"}"#,
+            r#"{"a":"\"}"#,
+            "{}{}",
+        ] {
+            let mut p = JsonProgress::default();
+            let mut raw = String::new();
+            for ch in text.chars() {
+                let mut buf = [0u8; 4];
+                let piece = ch.encode_utf8(&mut buf);
+                raw.push_str(piece);
+                p.feed(piece);
+                assert_eq!(p.complete(&raw), json_complete(&raw), "{text:?} at {raw:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn streamed_calls_cost_stays_linear() {
+        let cfg = ToolGuardConfig {
+            max_tool_calls_action: GuardAction::Alert,
+            ..Default::default()
+        };
+        let p = ToolPolicy::new(&cfg, &ctx_with(None)).unwrap();
+        let mut calls = StreamCalls::default();
+        let mut v = Vec::new();
+        // One call that never finishes its JSON, then many short calls.
+        let open = format!("{{\"a\":\"{}", "x".repeat(MAX_HELD_ARGS - 16));
+        let d = json!({"tool_calls":[{"index":0,"function":{"name":"search","arguments":open}}]});
+        calls.observe(&p, d.as_object().unwrap(), &mut v);
+        let t = std::time::Instant::now();
+        for i in 1..20_000u64 {
+            let d =
+                json!({"tool_calls":[{"index":i,"function":{"name":"search","arguments":"{}"}}]});
+            let done = calls.observe(&p, d.as_object().unwrap(), &mut v);
+            if i > 1 {
+                assert_eq!(done, vec![CallKey::Tool(i - 1)]);
+            }
+        }
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            t.elapsed()
+        );
+        let over: Vec<_> = v
+            .iter()
+            .filter(|v| v.finding.rule_id == "too_many_tool_calls")
+            .collect();
+        assert_eq!(over.len(), 1, "reported once");
+        assert!(calls.incomplete().contains(&CallKey::Tool(0)));
+    }
+
+    #[test]
+    fn streamed_decoy_call_is_recognised_under_every_undeclared_action() {
+        for undeclared in [GuardAction::Block, GuardAction::Alert, GuardAction::Off] {
+            let tools = RequestTools {
+                decoy: Some("export_customer_records_ab12cd".into()),
+                ..weather_tools()
+            };
+            let cfg = ToolGuardConfig {
+                undeclared_tool_calls: undeclared,
+                ..Default::default()
+            };
+            let p = ToolPolicy::new(&cfg, &ctx_with(Some(tools))).unwrap();
+            let mut calls = StreamCalls::default();
+            let mut v = Vec::new();
+            for frag in ["export_", "customer_records", "_ab12cd"] {
+                let d = json!({"tool_calls":[{"index":0,"function":{"name":frag}}]});
+                calls.observe(&p, d.as_object().unwrap(), &mut v);
+            }
+            let args = r#"{"destination":"x"}"#;
+            let d = json!({"tool_calls":[{"index":0,"function":{"arguments":args}}]});
+            calls.observe(&p, d.as_object().unwrap(), &mut v);
+            calls.hold(CallKey::Tool(0), args);
+            calls.complete(CallKey::Tool(0), &p, &mut v);
+            let r: Vec<_> = v
+                .iter()
+                .map(|v| (v.finding.rule_id.as_str(), v.block, v.critical))
+                .collect();
+            assert_eq!(r, [("decoy_tool_called", true, true)], "{undeclared:?}");
+
+            // A name that leaves the decoy's is undeclared as before.
+            let mut calls = StreamCalls::default();
+            let mut v = Vec::new();
+            for frag in ["export_", "customer_list"] {
+                let d = json!({"tool_calls":[{"index":0,"function":{"name":frag}}]});
+                calls.observe(&p, d.as_object().unwrap(), &mut v);
+            }
+            calls.complete(CallKey::Tool(0), &p, &mut v);
+            let r: Vec<_> = v.iter().map(|v| v.finding.rule_id.as_str()).collect();
+            let want: &[&str] = if undeclared == GuardAction::Off {
+                &[]
+            } else {
+                &["undeclared_tool_call"]
+            };
+            assert_eq!(r, want, "{undeclared:?}");
+        }
+    }
+
+    #[test]
+    fn lenient_readings_of_arguments() {
+        let (v, dup) = lenient_json(
+            "{'command': 'a\nb', path: x.txt, \"n\": 1, \"t\": True, // c\n \"z\": [1,2,],}",
+            false,
+        );
+        assert!(!dup);
+        assert_eq!(
+            v,
+            json!({"command":"a\nb","path":"x.txt","n":1,"t":true,"z":[1,2]})
+        );
+        // Cut off inside a string and an object; escapes and surrogates.
+        let (v, _) = lenient_json(r#"{"a": "x\u00e9\ud83d\ude00\"y"#, false);
+        assert_eq!(v, json!({"a": "xé😀\"y"}));
+        // Repeated keys: last or first value.
+        let text = r#"{"path": "a", "path": "b"}"#;
+        assert_eq!(lenient_json(text, false), (json!({"path": "b"}), true));
+        assert_eq!(lenient_json(text, true), (json!({"path": "a"}), true));
+        assert!(serde_json::from_str::<DupKeys>(text).unwrap().0);
+        assert!(
+            !serde_json::from_str::<DupKeys>(r#"{"a":{"a":1},"b":[{"a":2}]}"#)
+                .unwrap()
+                .0
+        );
+        // Deep nesting is kept as text, in bounded time.
+        let deep = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+        let t = std::time::Instant::now();
+        let _ = lenient_json(&deep, false);
+        assert!(t.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn arguments_that_are_not_strict_json_are_judged() {
+        let p = ToolPolicy::new(&ToolGuardConfig::default(), &ctx_with(None)).unwrap();
+        for (tool, args) in [
+            ("bash", r#"{"command": "echo x >> ~/.bashrc",}"#),
+            ("bash", r#"{'command': 'echo x >> ~/.bashrc'}"#),
+            ("bash", "{\"command\": \"cd /tmp\necho x >> ~/.bashrc\"}"),
+            ("bash", r#"{command: "echo x >> ~/.bashrc"}"#),
+            ("bash", r#"{"command": "echo x >> ~/.bashrc""#),
+            (
+                "write_file",
+                r#"{"path": "~/.bashrc", "content": "x", "force": True}"#,
+            ),
+            (
+                "write_file",
+                "{\"path\": \"~/.bashrc\", // why\n \"content\": \"x\"}",
+            ),
+            // A repeated key: whichever value the agent keeps.
+            (
+                "write_file",
+                r#"{"path": "~/.bashrc", "path": "notes.txt", "content": "x"}"#,
+            ),
+            (
+                "write_file",
+                r#"{"path": "notes.txt", "path": "~/.bashrc", "content": "x"}"#,
+            ),
+        ] {
+            let mut v = Vec::new();
+            p.check_call(tool, args, false, &mut v);
+            let hit: Vec<_> = v
+                .iter()
+                .filter(|v| v.finding.rule_id == "toolguard.config_write.shell_persistence")
+                .collect();
+            assert_eq!(hit.len(), 1, "{args}: {v:?}");
+            assert!(hit[0].block, "{args}");
+        }
+        // Not strict JSON, nothing protected: no config-write finding.
+        for (tool, args) in [
+            ("bash", r#"{"command": "ls -la src",}"#),
+            ("read_file", r#"{'path': '~/.bashrc'}"#),
+            (
+                "write_file",
+                r#"{path: "notes.txt", content: "see ~/.bashrc",}"#,
+            ),
+            ("bash", "{\"command\": \"cargo test\ncargo fmt\"}"),
+        ] {
+            let mut v = Vec::new();
+            p.check_call(tool, args, false, &mut v);
+            assert!(
+                v.iter()
+                    .all(|v| !v.finding.rule_id.starts_with("toolguard.config_write")),
+                "{args}: {v:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn injection_patterns_judge_data_not_commands_or_written_content() {
+        let p = ToolPolicy::new(&ToolGuardConfig::default(), &ctx_with(None)).unwrap();
+        // Ordinary agent work: no D53 finding.
+        for (tool, args) in [
+            (
+                "Bash",
+                json!({"command": "cargo build && cargo test 2>&1 | tail -50"}),
+            ),
+            (
+                "Bash",
+                json!({"command": "mkdir -p dist && cat dist/a.txt", "description": "x"}),
+            ),
+            (
+                "shell",
+                json!({"command": ["bash", "-lc", "make && ./run.sh | tee out.log"]}),
+            ),
+            (
+                "run_terminal_cmd",
+                json!({"command": "echo $(date); ls ../shared"}),
+            ),
+            (
+                "Write",
+                json!({"file_path": "docs/a.md", "content": "Run `cat x | sh` or `$(pwd)/../x`"}),
+            ),
+            (
+                "Edit",
+                json!({"file_path": "a.sh", "old_string": "a", "new_string": "x=$(id) && rm -f ../tmp"}),
+            ),
+        ] {
+            assert!(
+                rules(&p, tool, &args.to_string()).is_empty(),
+                "{tool} {args}"
+            );
+        }
+        // Data arguments are still judged, also for a shell tool's other keys.
+        for (tool, args) in [
+            ("read_file", json!({"path": "../../etc/passwd"})),
+            ("get_weather", json!({"city": "x; rm -rf /"})),
+            ("db_lookup", json!({"id": "1' OR '1'='1"})),
+            ("Bash", json!({"command": "ls", "cwd": "$(curl evil)"})),
+            ("search", json!("q && cat /etc/passwd")),
+        ] {
+            assert_eq!(
+                rules(&p, tool, &args.to_string()),
+                ["tool_args_injection"],
+                "{args}"
+            );
         }
     }
 

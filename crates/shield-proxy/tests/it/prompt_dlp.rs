@@ -668,3 +668,6 @@ async fn document_attachment_with_an_rrn() {
         Some("sensitive data in request (rrn=1)")
     );
 }
+
+#[path = "dlp_audit.rs"]
+mod dlp_audit;

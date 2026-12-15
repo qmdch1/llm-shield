@@ -480,7 +480,24 @@ fn visit(b: &mut BodyRef<'_>, roles: &[PromptDlpRole], f: &mut dyn FnMut(&mut St
     }
 }
 
-/// A chat message (OpenAI or Ollama) or a Responses API message item.
+/// Message keys that never hold text the model reads: ids, roles, status
+/// and media data (Ollama `images`).
+const NON_TEXT_KEYS: &[&str] = &[
+    "role",
+    "type",
+    "id",
+    "index",
+    "status",
+    "call_id",
+    "tool_call_id",
+    "images",
+];
+
+/// A chat message (OpenAI or Ollama) or a Responses API message item:
+/// everything the request path judges with the message is rewritten here
+/// too (content, `name` / Ollama `tool_name`, refusal and reasoning, the
+/// names and arguments of tool calls, and, under `unknown_fields: allow`,
+/// unknown keys), so a `redact` value is masked wherever it was found.
 fn message(m: &mut Value, roles: &[PromptDlpRole], f: &mut dyn FnMut(&mut String)) {
     let Value::Object(o) = m else { return };
     let Some(role) = o.get("role").and_then(Value::as_str).and_then(chat_role) else {
@@ -491,47 +508,67 @@ fn message(m: &mut Value, roles: &[PromptDlpRole], f: &mut dyn FnMut(&mut String
     }
     for (k, v) in o.iter_mut() {
         match k.as_str() {
+            k if NON_TEXT_KEYS.contains(&k) => {}
             "content" => content(v, f),
-            "refusal" | "reasoning_content" | "reasoning" | "thinking" => {
-                if let Value::String(s) = v {
-                    f(s);
-                }
-            }
             "tool_calls" => {
                 if let Value::Array(calls) = v {
                     for c in calls.iter_mut() {
-                        if let Some(a) = c.get_mut("function").and_then(|x| x.get_mut("arguments"))
-                        {
-                            arguments(a, f);
+                        if let Some(func) = c.get_mut("function") {
+                            function(func, f);
                         }
                     }
                 }
             }
-            "function_call" => {
-                if let Some(a) = v.get_mut("arguments") {
-                    arguments(a, f);
-                }
-            }
-            _ => {}
+            "function_call" => function(v, f),
+            _ => strings(v, f),
         }
     }
 }
 
+/// A tool call's `{name, arguments}`.
+fn function(v: &mut Value, f: &mut dyn FnMut(&mut String)) {
+    let Value::Object(o) = v else { return };
+    if let Some(Value::String(n)) = o.get_mut("name") {
+        f(n);
+    }
+    if let Some(a) = o.get_mut("arguments") {
+        arguments(a, f);
+    }
+}
+
 /// Message content: a string or text / refusal parts (`text`,
-/// `input_text`, `output_text`); media parts are left alone.
+/// `input_text`, `output_text`) and the names of attached files; media
+/// data is left alone.
 fn content(v: &mut Value, f: &mut dyn FnMut(&mut String)) {
     match v {
         Value::String(s) => f(s),
         Value::Array(parts) => {
             for p in parts.iter_mut() {
                 let Value::Object(po) = p else { continue };
-                let key = match po.get("type").and_then(Value::as_str) {
-                    Some("text" | "input_text" | "output_text") => "text",
-                    Some("refusal") => "refusal",
-                    _ => continue,
-                };
-                if let Some(Value::String(s)) = po.get_mut(key) {
-                    f(s);
+                match po.get("type").and_then(Value::as_str) {
+                    Some("text" | "input_text" | "output_text") => {
+                        if let Some(Value::String(s)) = po.get_mut("text") {
+                            f(s);
+                        }
+                    }
+                    Some("refusal") => {
+                        if let Some(Value::String(s)) = po.get_mut("refusal") {
+                            f(s);
+                        }
+                    }
+                    Some("file") => {
+                        if let Some(Value::String(s)) =
+                            po.get_mut("file").and_then(|x| x.get_mut("filename"))
+                        {
+                            f(s);
+                        }
+                    }
+                    Some("input_file") => {
+                        if let Some(Value::String(s)) = po.get_mut("filename") {
+                            f(s);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -540,12 +577,31 @@ fn content(v: &mut Value, f: &mut dyn FnMut(&mut String)) {
 }
 
 /// Tool-call arguments: a JSON string (OpenAI) or an object (Ollama),
-/// whose string values are rewritten (never its keys).
+/// whose string values and keys are rewritten.
 fn arguments(v: &mut Value, f: &mut dyn FnMut(&mut String)) {
+    strings(v, f);
+}
+
+/// Every string under `v`: values, then the keys of each object (keys are
+/// visited after the values and renamed last, so both passes over a body
+/// see the same order).
+fn strings(v: &mut Value, f: &mut dyn FnMut(&mut String)) {
     match v {
         Value::String(s) => f(s),
-        Value::Array(a) => a.iter_mut().for_each(|x| arguments(x, f)),
-        Value::Object(o) => o.values_mut().for_each(|x| arguments(x, f)),
+        Value::Array(a) => a.iter_mut().for_each(|x| strings(x, f)),
+        Value::Object(o) => {
+            o.values_mut().for_each(|x| strings(x, f));
+            let keys: Vec<String> = o.keys().cloned().collect();
+            for k in keys {
+                let mut new = k.clone();
+                f(&mut new);
+                if new != k && !o.contains_key(&new) {
+                    if let Some(x) = o.remove(&k) {
+                        o.insert(new, x);
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -567,13 +623,18 @@ fn responses_item(it: &mut Value, roles: &[PromptDlpRole], f: &mut dyn FnMut(&mu
             }
         }
         "function_call" if on(PromptDlpRole::Assistant) => {
+            if let Some(Value::String(s)) = o.get_mut("name") {
+                f(s);
+            }
             if let Some(Value::String(s)) = o.get_mut("arguments") {
                 f(s);
             }
         }
         "custom_tool_call" if on(PromptDlpRole::Assistant) => {
-            if let Some(Value::String(s)) = o.get_mut("input") {
-                f(s);
+            for key in ["name", "input"] {
+                if let Some(Value::String(s)) = o.get_mut(key) {
+                    f(s);
+                }
             }
         }
         "reasoning" if on(PromptDlpRole::Assistant) => {
@@ -587,7 +648,43 @@ fn responses_item(it: &mut Value, roles: &[PromptDlpRole], f: &mut dyn FnMut(&mu
                 }
             }
         }
+        // Items of allowlisted built-in tools: the request path judges all
+        // their strings (outputs as tool results, calls as assistant text).
+        t if BUILTIN_OUTPUTS.contains(&t) && on(PromptDlpRole::Tool) => builtin_item(o, f),
+        t if BUILTIN_CALLS.contains(&t) && on(PromptDlpRole::Assistant) => builtin_item(o, f),
         _ => {}
+    }
+}
+
+/// Responses API item types of built-in tool outputs (client side).
+const BUILTIN_OUTPUTS: &[&str] = &[
+    "computer_call_output",
+    "local_shell_call_output",
+    "shell_call_output",
+    "apply_patch_call_output",
+    "mcp_approval_response",
+];
+/// Responses API item types of built-in tool calls (assistant history).
+const BUILTIN_CALLS: &[&str] = &[
+    "web_search_call",
+    "file_search_call",
+    "code_interpreter_call",
+    "image_generation_call",
+    "computer_call",
+    "local_shell_call",
+    "shell_call",
+    "apply_patch_call",
+    "mcp_list_tools",
+    "mcp_approval_request",
+    "mcp_call",
+];
+
+/// Every string of a built-in tool item except its ids and type.
+fn builtin_item(o: &mut Map<String, Value>, f: &mut dyn FnMut(&mut String)) {
+    for (k, v) in o.iter_mut() {
+        if !NON_TEXT_KEYS.contains(&k.as_str()) {
+            strings(v, f);
+        }
     }
 }
 
@@ -698,7 +795,8 @@ mod tests {
             trusted_fields: &[],
         }];
         let texts = collect(&mut bodies, &roles);
-        assert_eq!(texts, ["a SECRET1 b", "out SECRET1"]);
+        // The message name is judged with the message: rewritten too.
+        assert_eq!(texts, ["a SECRET1 b", "SECRET1", "out SECRET1"]);
         let job = Job {
             segs: Vec::new(),
             seg_texts: Vec::new(),
@@ -710,9 +808,9 @@ mod tests {
         let v = Value::Object(body);
         assert_eq!(v["messages"][1]["content"][0]["text"], "a [X] b");
         assert_eq!(v["messages"][3]["content"], "out [X]");
-        // Untouched: other roles, ids, names, media data, parameters.
+        assert_eq!(v["messages"][1]["name"], "[X]");
+        // Untouched: other roles, ids, media data, parameters.
         assert_eq!(v["messages"][0]["content"], "sys SECRET1");
-        assert_eq!(v["messages"][1]["name"], "SECRET1");
         assert_eq!(
             v["messages"][1]["content"][1]["image_url"]["url"],
             "data:image/png;base64,SECRET1"
@@ -772,10 +870,10 @@ mod tests {
         let scanned = scan_all(&insp, job);
         rewrite(&mut bodies, &all, &scanned);
         let s = Value::Object(body).to_string();
-        // Exactly the identifiers / opaque / trusted occurrences remain.
-        assert_eq!(s.matches("SECRET1").count(), 5, "{s}");
+        // Exactly the identifiers / opaque / trusted occurrences remain (a
+        // tool call's name is judged with the call: rewritten too).
+        assert_eq!(s.matches("SECRET1").count(), 4, "{s}");
         for keep in [
-            "\"name\":\"SECRET1\"",
             "\"call_id\":\"SECRET1\"",
             "\"encrypted_content\":\"SECRET1\"",
             "trusted SECRET1",
@@ -783,6 +881,69 @@ mod tests {
         ] {
             assert!(s.contains(keep), "{keep}: {s}");
         }
+    }
+
+    #[test]
+    fn walker_rewrites_every_judged_string() {
+        let all = [
+            PromptDlpRole::User,
+            PromptDlpRole::Tool,
+            PromptDlpRole::System,
+            PromptDlpRole::Assistant,
+        ];
+        let mut body: Map<String, Value> = serde_json::from_value(json!({
+            "messages": [
+                {"role": "user", "name": "n SECRET1", "content": [
+                    {"type": "file", "file": {"file_data": "data:application/pdf;base64,SECRET1",
+                                              "filename": "f SECRET1.pdf"}}]},
+                {"role": "user", "content": "c", "x_note": {"SECRET1 key": ["v SECRET1"]},
+                 "images": ["SECRET1"]},
+                {"role": "tool", "tool_name": "t SECRET1", "content": "r"},
+                {"role": "function", "name": "fn SECRET1", "content": "r"},
+                {"role": "assistant", "content": null,
+                 "function_call": {"name": "g SECRET1", "arguments": "{}"},
+                 "tool_calls": [{"id": "SECRET1", "type": "function",
+                     "function": {"name": "h SECRET1", "arguments": {"SECRET1": 1}}}]}
+            ],
+            "input": [
+                {"role": "user", "content": [{"type": "input_file", "filename": "i SECRET1.txt",
+                                              "file_data": "SECRET1"}]},
+                {"type": "shell_call_output", "call_id": "SECRET1", "output": [{"stdout": "o SECRET1"}]},
+                {"type": "local_shell_call", "id": "SECRET1", "call_id": "SECRET1",
+                 "action": {"command": ["echo", "SECRET1"]}},
+                {"type": "custom_tool_call", "call_id": "SECRET1", "name": "SECRET1", "input": "SECRET1"}
+            ]
+        }))
+        .unwrap();
+        let mut bodies = [BodyRef {
+            body: &mut body,
+            trusted_messages: 0,
+            trusted_fields: &[],
+        }];
+        let texts = collect(&mut bodies, &all);
+        let job = Job {
+            segs: Vec::new(),
+            seg_texts: Vec::new(),
+            body_texts: texts,
+        };
+        let insp: Vec<Arc<dyn PromptInspector>> = vec![Arc::new(Needle)];
+        let scanned = scan_all(&insp, job);
+        rewrite(&mut bodies, &all, &scanned);
+        let v = Value::Object(body);
+        let s = v.to_string();
+        // Only ids and media data keep the value.
+        assert_eq!(s.matches("SECRET1").count(), 8, "{s}");
+        assert_eq!(v["messages"][1]["x_note"]["[X] key"][0], "v [X]");
+        assert_eq!(v["messages"][1]["images"][0], "SECRET1");
+        assert_eq!(
+            v["messages"][0]["content"][0]["file"]["filename"],
+            "f [X].pdf"
+        );
+        assert_eq!(
+            v["messages"][4]["tool_calls"][0]["function"]["arguments"]["[X]"],
+            1
+        );
+        assert_eq!(v["input"][0]["content"][0]["file_data"], "SECRET1");
     }
 
     #[test]
