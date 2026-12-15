@@ -133,7 +133,7 @@
 //! | `doc.image_not_inspected` | Low | picture skipped on a part that has text: codec, budget, disabled OCR, a WMF / EMF that only draws shapes (text as outlines) or glyph indices, DIBs with palette indices, PICT / SVM / unknown formats, metafile records cut at a limit |
 //! | `doc.unmapped_text` | Low | glyphs without a Unicode mapping (forwarded as U+FFFD) |
 //! | `doc.text_encoding` | Info / Low | text decoded from a legacy encoding (which one, declared or detected); Low: invalid UTF-8 sequences replaced with U+FFFD |
-//! | `doc.text_truncated` | Low | forwarded text cut at `max_text_bytes` |
+//! | `doc.text_truncated` | Low | forwarded text cut at `max_text_bytes`, or content not read (and so not forwarded): a PDF object stream that cannot be decoded or is damaged, PDF annotations / form fields / choice options / bookmarks / appearance states beyond their counts or nesting depth, an HWPX picture that is not a readable picture format |
 //! | `doc.email_body_not_inspected` | Low | an e-mail body representation (HTML, compressed RTF) could not be read while another one was (the unreadable one is not forwarded; with no readable body the message is refused) |
 //! | `doc.tracked_deletions` | Low | deleted text kept in tracked changes (extracted) |
 //! | `doc.filename_mismatch` | Low | file extension contradicts the content |
@@ -1061,6 +1061,18 @@ impl<'a> Ctx<'a> {
         Ok(child.finish(doc, input))
     }
 
+    /// Records document content that was not read (a part over a count
+    /// limit, a stream that cannot be decoded, a damaged structure): the
+    /// forwarded text is incomplete (`doc.text_truncated`, Low; what was
+    /// not read is not forwarded either).
+    pub(crate) fn content_not_read(&mut self, location: &str, what: &str) {
+        self.signal(
+            "doc.text_truncated",
+            Severity::Low,
+            format!("{location}: {what} not read"),
+        );
+    }
+
     /// Records an image that was not OCR'd on a part that has other text.
     pub(crate) fn image_skipped(&mut self, location: &str, reason: &str) {
         self.signal(
@@ -1325,3 +1337,5 @@ mod tests_audit;
 mod tests_legacy;
 #[cfg(test)]
 mod tests_pictures;
+#[cfg(test)]
+mod tests_residual;

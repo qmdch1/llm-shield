@@ -998,6 +998,46 @@ fn pdf_objstm_seed() -> Vec<u8> {
     out
 }
 
+/// A PDF with the structures whose limits are signalled: nested form
+/// fields with choice options, direct and indirect bookmarks, an
+/// annotation appearance with an unknown filter and an object stream
+/// with an unknown filter.
+fn pdf_limits_seed() -> Vec<u8> {
+    let mut p = docs::Pdf::new();
+    let catalog = p.reserve();
+    let pages = p.reserve();
+    let f1 = p.add(docs::HELVETICA);
+    let cs = p.flate("", b"BT /F1 12 Tf 72 700 Td (Body) Tj ET");
+    let ap = p.stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 9 9] /Filter /UnknownDecode",
+        b"xx",
+    );
+    let page = p.add(format!(
+        "<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 {f1} 0 R >> >> /Contents {cs} 0 R /Annots [<< /Subtype /Text /Contents (note) /AP << /N {ap} 0 R >> >>] >>"
+    ));
+    p.set(
+        pages,
+        format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"),
+    );
+    let o2 = p.reserve();
+    let o1 = p.add(format!(
+        "<< /Title (One) /First {o2} 0 R /Next << /Title (direct) /First << /Title (inner) >> >> >>"
+    ));
+    p.set(o2, "<< /Title (Two) >>");
+    let outlines = p.add(format!("<< /First {o1} 0 R >>"));
+    p.add(docs::stream_body(
+        "/Type /ObjStm /N 2 /First 8 /Filter /UnknownDecode",
+        b"9 0 10 4 1 2",
+    ));
+    p.set(
+        catalog,
+        format!(
+            "<< /Type /Catalog /Pages {pages} 0 R /Outlines {outlines} 0 R /AcroForm << /Fields [<< /T (a) /Kids [<< /T (b) /Kids [<< /T (c) /V (v) >>] >>] >> << /FT /Ch /T (pick) /Opt [(x) [(e) (y)] (z)] >>] >> >>"
+        ),
+    );
+    p.finish(catalog, None)
+}
+
 /// One page around a raw content stream (inner seed).
 fn pdf_with_content(content: &[u8]) -> Vec<u8> {
     let mut p = docs::Pdf::new();
@@ -1383,6 +1423,7 @@ fn seeds() -> Vec<Seed> {
     s.push(seed("pdf", Document, pdf_text_seed()));
     s.push(seed("pdf", Document, pdf_rich_seed()));
     s.push(seed("pdf", Document, pdf_objstm_seed()));
+    s.push(seed("pdf", Document, pdf_limits_seed()));
     s.push(wrapped(
         "pdf",
         Document,
