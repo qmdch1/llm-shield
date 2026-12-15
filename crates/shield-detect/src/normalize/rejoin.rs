@@ -24,6 +24,8 @@
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
+use shield_core::budget;
+
 /// Attack keywords (lowercase ASCII).
 const VOCAB: &[&str] = &[
     "ignore",
@@ -75,6 +77,10 @@ const MAX_GAP: usize = 3;
 const MIN_PART: usize = 2;
 /// Fragments longer than this cannot be part of a keyword.
 const MAX_WORD: usize = 14;
+/// Fragments merged or skipped between two checks of the detection budget
+/// (a long text of short fragments is linear work, but too much of it to
+/// run past the deadline unchecked).
+const TOKENS_PER_CHECK: usize = 2048;
 
 fn vocab() -> &'static HashSet<&'static str> {
     static V: OnceLock<HashSet<&'static str>> = OnceLock::new();
@@ -265,8 +271,9 @@ fn find_merge(text: &str, toks: &[Tok], i: usize) -> Option<Merge> {
 }
 
 /// `text` with split attack keywords re-joined, or `None` when nothing was
-/// merged. Linear in the text length (fragments longer than a keyword are
-/// skipped without allocating).
+/// merged or the detection budget ran out (the budget then reports why).
+/// Linear in the text length (fragments longer than a keyword are skipped
+/// without allocating).
 pub fn rejoin_keywords(text: &str) -> Option<String> {
     if !text.is_char_boundary(text.len()) {
         return None;
@@ -279,7 +286,11 @@ pub fn rejoin_keywords(text: &str) -> Option<String> {
     let mut last = 0;
     let mut changed = false;
     let mut i = 0;
+    let mut tick = budget::Ticker::new(TOKENS_PER_CHECK);
     while i + 1 < toks.len() {
+        if tick.tick().is_err() {
+            return None;
+        }
         let Some(m) = find_merge(text, &toks, i) else {
             i += 1;
             continue;
