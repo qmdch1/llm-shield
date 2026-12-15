@@ -202,24 +202,22 @@ runs_here() { "$1" --version >/dev/null 2>&1; }
 
 from_release() {
     target="$(detect_target)" || die "no prebuilt binary for $(uname -s)/$(uname -m); re-run with --from-source"
-    case "$target" in
-        aarch64-unknown-linux-musl)
-            die "no prebuilt binary for aarch64 musl (Alpine arm64): releases only ship x86_64 musl. Re-run with --from-source" ;;
-    esac
     fetch_verified "$target"
     if ! runs_here "$BIN"; then
-        # glibc release binaries are built on Ubuntu 22.04 (glibc 2.35): an older distro cannot load them.
-        # The x86_64 musl build is static and checksum-verified the same way.
+        # glibc release binaries are built on Ubuntu 22.04 (glibc 2.35): an older distro
+        # (RHEL 8 / 9) cannot load them. The static musl build of the same architecture
+        # runs everywhere and is checksum-verified the same way.
         case "$target" in
-            x86_64-unknown-linux-gnu)
-                log "the glibc binary does not run on this host (glibc older than 2.35?); trying the static musl build"
-                if fetch_verified x86_64-unknown-linux-musl 1 && runs_here "$BIN"; then
-                    log "using the static musl build"
+            *-unknown-linux-gnu)
+                static="${target%-gnu}-musl"
+                log "the glibc binary does not run on this host (glibc older than 2.35?); trying the static build ($static)"
+                if fetch_verified "$static" 1 && runs_here "$BIN"; then
+                    log "using the static build"
                 else
-                    die "neither the glibc nor the musl release binary runs on this host; the existing install (if any) was NOT changed. Use --from-source"
+                    die "neither the glibc nor the static release binary runs on this host; the existing install (if any) was NOT changed. Use --from-source"
                 fi ;;
             *)
-                die "the downloaded $target binary does not run on this host (glibc too old? this OS too old?); the existing install (if any) was NOT changed. Use --from-source" ;;
+                die "the downloaded $target binary does not run on this host (this OS too old?); the existing install (if any) was NOT changed. Use --from-source" ;;
         esac
     fi
     install_binary "$BIN"
@@ -259,10 +257,22 @@ esac
 log "installed version: $("$BINDIR/shield" --version 2>&1)" || true
 "$BINDIR/shield" --version >/dev/null || die "installed binary does not run"
 
-cat <<NEXT
+if [ "$(id -u)" = 0 ] && [ "$(uname -s)" = Linux ] && [ -d /run/systemd/system ]; then
+    cat <<NEXT
+
+Next step: configure, start and verify the systemd service in one command
+  $BINDIR/shield setup --upstream http://127.0.0.1:11434   # your model server, or --detect
+It creates the account 'shield', the unit and the configuration, checks them,
+starts the service and runs the self-test (shield setup --help). Step by step
+instead: docs/INSTALL.md, section 1 ("Running"). Without a service, as a normal
+user: shield start (foreground).
+NEXT
+else
+    cat <<NEXT
 
 Next steps:
   shield start                  # finds the local LLM, creates the config, serves on :8443
   shield status                 # settings and whether the LLM is reachable
   shield set alert <URL>        # send block alerts to a webhook (Slack URLs work as-is)
 NEXT
+fi
