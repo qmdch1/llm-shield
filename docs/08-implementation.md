@@ -165,6 +165,24 @@ What changed in the code for the enterprise release (operator view: [INSTALL.md]
 | Compliance | `bin/shield/src/compliance.rs`, `init.rs`, `hardening.rs` | 32 checks with English and Korean texts; `--profile enterprise`; core dumps disabled at start (`SHIELD_ALLOW_CORE_DUMPS=1` to keep them) |
 | Packaging | `deploy/packaging`, `deploy/offline`, `scripts/` | nfpm rpm / deb, offline bundle and installer, `THIRD-PARTY-LICENSES.md` generator with a CI check |
 
+## 2026-12 Audit Round
+
+Every crate was reviewed by its own reviewer and each fix was first shown by a test (what is enforced: [05, section W](05-defense-techniques.md); what operators notice: [INSTALL.md](INSTALL.md#audit-round-2026-12)). Where the new pieces live:
+
+| Area | Where | Notes |
+|---|---|---|
+| One-command installation | `bin/shield/src/provision.rs` (`shield setup`) | Steps behind a `Host` trait (run a command, look up an account, change an owner on a handle, probe a port, wait for health), faked in unit tests; the real sequence is exercised in systemd containers by `deploy/packaging/install-test/setup-flow.sh`. Reuses `init.rs`, `models.rs`, `doctor.rs`, `compliance.rs` |
+| Files in directories of another account | `bin/shield/src/fsafe.rs` | Paths are opened component by component (`openat`); a link is followed only in a directory owned by root or the caller and writable by nobody else, or on a read-only mount; type, size and link count are checked on the handle; writes go through a temporary file created in the same directory (0600 before the first byte, fsync, `renameat`). Used by every command root runs on the service account's files |
+| Service supervision | `bin/shield/src/service.rs`, `deploy/systemd/shield.service` | The systemd notification protocol without a dependency: `READY=1` with a status line once every listener is bound, `RELOADING=1` / `READY=1` around a reload, `STOPPING=1`, and `WATCHDOG=1` from a thread outside the runtime while a heartbeat task is fresh. A start the configuration refuses exits 78 (`RestartPreventExitStatus=78`). The unit text has one source (`include_str!` in the binary, `sed` of `ExecStart` in the packaging scripts; CI checks it) |
+| Background tasks | `shield-siem/src/sender.rs`, `shield-block/src/kernel.rs`, `shield-cluster/src/supervise.rs`, `shield_history::supervise` | Senders, the kernel-drop worker and the cluster's listener, senders and comparisons are restarted after a panic (back-off 1 s to 60 s) and counted (`restarts` in `/admin/status` and the Prometheus output) |
+| Configuration checks | `shield-config/src/validate.rs`, `nesting.rs`, `secret.rs`, `interpolate.rs` | Values that load but switch a protection off are errors or warnings; errors name the key and never repeat a secret; YAML depth and merge keys are checked before parsing. `shield --check` builds the detectors, the policy and the guard client (`bin/shield/src/preflight.rs`) |
+| Request bounds | `shield-proxy/src/strict_json.rs` (`parse_metered`), `media.rs` (`BodyBudget::admit` / `charge`), `request.rs` | JSON values and input items are counted, the parsed tree is charged to the request-body budget, and a declared length reserves nothing |
+| Tool calls | `shield-proxy/src/toolguard.rs` (`builtin_call`, `check_builtin`, lenient readings), `config_write.rs` (`unscanned`), `responses_store.rs` (`ToolContext`) | Built-in tool items of the Responses API are judged like function calls; the tool guard's context is kept per binding for continuations; what the config-write guard cannot judge in full fails closed |
+| Verification under retention | `shield-history/src/chain.rs` | A walk that meets a gap reads the signed retention anchor again; no lock or transaction is held across pages. A database of a newer schema version is refused in `db.rs` |
+| Media | `shield-media/src/document/mutation_tests.rs`, `pdf/` | A deterministic mutation harness over every format (a short run in the suite, a long one behind `#[ignore]`); per-page caps and deadline checks by processed data in the PDF interpreter |
+| Release | `.github/workflows/release.yml`, `scripts/release-assets.sh` | Static builds for both architectures are required jobs; the release builds the packages and the offline bundles, signs one checksum list over every asset, and the dry run covers everything but publishing |
+| Workspace | root `Cargo.toml`, `scripts/check-layering.py` | Dependency versions in one table, `unsafe` forbidden by a workspace lint, the layering table checked in CI |
+
 ## Tests
 
 `cargo test --workspace`. `crates/shield-proxy/tests/` starts a mock upstream (axum) and Shield on 127.0.0.1:0 and verifies pass-through (normal and streaming), authentication failure, rate limit, path blocking, body size, forbidden parameters, detector blocking, mid-stream blocking, response masking, shadow mode, and fail-closed/open. The test detector, inspector, and sink implementations (`tests/common/mod.rs`) also serve as usage examples of the extension points.
@@ -174,7 +192,8 @@ What changed in the code for the enterprise release (operator view: [INSTALL.md]
 - PostgreSQL history driver (`history.driver: postgres` is accepted but only SQLite is implemented)
 - Shared state beyond the block list (rate-limit counters, quotas, risk scores, history); see [INSTALL.md](INSTALL.md#high-availability-and-sizing)
 - Administrator sign-on beyond bearer tokens, TOTP and identity-provider JWTs (no SAML, LDAP, FIDO2, login page)
-- Installation tested on real RHEL / Ubuntu hosts
+- Installation tested on real RHEL / Ubuntu hosts (it is tested in systemd containers on arm64: both install paths, upgrades, the offline bundle), on x86_64, with SELinux enforcing, across a reboot and on RHEL 8's systemd 239
+- One shared implementation of private, atomic file writes: the binary has it (`fsafe.rs`), while the history store, the proxy's state files, the admin API's secret files and the model registry still carry their own
 - Reloading every setting: only the reloadable keys apply without a restart, see [INSTALL.md](INSTALL.md#reloading-the-configuration)
 - Accurate token counting (input tokens are estimated from character count; quotas are corrected using the upstream `usage`)
 - Media inspection gaps: video (frame-sampled OCR, audio track; D121), Opus, Speex and other audio codecs, HEIC / AVIF / ICO images (no acceptable pure-Rust decoder), encrypted / DRM HWP and encrypted documents, HWP 3, Word 2, Excel 4 and older, PowerPoint 95, Visio, pictures inside Word 6/95 files, WMF device-dependent bitmaps / PICT / SVM pictures, Vietnamese tone marks and OCR of scripts that have no model (the opt-in scripts of `inbound.media.inspect.languages` cover Latin, Cyrillic, Arabic, Devanagari, Thai, Greek, Tamil and Telugu), defenses against adversarial image and audio perturbation (only weakened by re-encoding and normalisation)
