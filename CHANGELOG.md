@@ -44,6 +44,7 @@ Changes that operators and integrators need to know about, newest first. Upgrade
 - A request-side DLP redaction is an event with action `redact` and an access record with verdict `redact`.
 - `shield init --profile enterprise` writes `messages: { language: ko, stream_notice: true }`.
 - Long conversations are inspected 1.6 to 1.8 times faster (8 KB to 128 KB of context), with identical detection results. Short requests are about 5% slower because of the access record (0.02 ms). The audit's added inspection work leaves every benchmark scenario within 4% of the build before it (less than the spread between runs).
+- Long coding-agent sessions: the tool guard rebuilds the conversation's tool history seven to eight times faster (about 1.5 ms per request with 200 earlier tool calls, 7.5 ms with 1000), with identical results (a differential test against the previous implementation).
 
 ### Fixed
 
