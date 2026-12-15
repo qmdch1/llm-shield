@@ -12,9 +12,6 @@
 //! one word per line). Its spans are reported where the first view found
 //! none; they need `min_chars` letters and digits.
 
-use std::collections::HashSet;
-use std::hash::{BuildHasherDefault, Hasher};
-
 use shield_config::DlpAction;
 use shield_core::{Category, Finding, InspectCtx, Method};
 
@@ -25,27 +22,93 @@ pub const RULE_SYSTEM_PROMPT: &str = "dlp.leak.system_prompt";
 
 const GRAM: usize = 24;
 
-/// Normalised chars with the byte range each one covers in the source.
-fn normalize(s: &str, compact: bool) -> Vec<(char, usize, usize)> {
-    let mut out: Vec<(char, usize, usize)> = Vec::new();
-    for (i, c) in s.char_indices() {
-        let e = i + c.len_utf8();
-        if compact && !c.is_alphanumeric() {
-            continue;
+/// A normalised text: its chars and the byte range each one covers in the
+/// source.
+#[derive(Default)]
+struct Norm {
+    chars: Vec<char>,
+    span: Vec<(usize, usize)>,
+}
+
+impl Norm {
+    fn with_capacity(n: usize) -> Self {
+        Self {
+            chars: Vec::with_capacity(n),
+            span: Vec::with_capacity(n),
         }
-        if c.is_whitespace() {
-            match out.last_mut() {
-                Some((' ', _, end)) => *end = e,
-                Some(_) => out.push((' ', i, e)),
+    }
+
+    /// Appends source char `c` at bytes `i..e`: whitespace collapses into
+    /// one blank (none at the start), everything else is lower-cased.
+    #[inline]
+    fn push(&mut self, c: char, ws: bool, i: usize, e: usize) {
+        if ws {
+            match self.chars.last() {
+                Some(' ') => {
+                    if let Some(last) = self.span.last_mut() {
+                        last.1 = e;
+                    }
+                }
+                Some(_) => {
+                    self.chars.push(' ');
+                    self.span.push((i, e));
+                }
                 None => {}
             }
+        } else if c.is_ascii() || is_hangul_syllable(c) {
+            // Both lower-case to one char: themselves (Hangul syllables
+            // have no case) or their ASCII lower case.
+            self.chars.push(c.to_ascii_lowercase());
+            self.span.push((i, e));
         } else {
             for l in c.to_lowercase() {
-                out.push((l, i, e));
+                self.chars.push(l);
+                self.span.push((i, e));
             }
         }
     }
-    out
+}
+
+#[inline]
+fn is_hangul_syllable(c: char) -> bool {
+    matches!(c, '\u{AC00}'..='\u{D7A3}')
+}
+
+/// `(c.is_whitespace(), c.is_alphanumeric())`, without the Unicode table
+/// lookups for Hangul syllables (letters, not blanks).
+#[inline]
+fn classify(c: char) -> (bool, bool) {
+    if is_hangul_syllable(c) {
+        (false, true)
+    } else {
+        (c.is_whitespace(), c.is_alphanumeric())
+    }
+}
+
+/// The normalised views of `s` in one pass: the first view, and the
+/// letters-and-digits view when `compact` (see the module docs).
+fn normalize_views(s: &str, first: bool, compact: bool) -> (Norm, Norm) {
+    let mut a = if first {
+        Norm::with_capacity(s.len())
+    } else {
+        Norm::default()
+    };
+    let mut b = if compact {
+        Norm::with_capacity(s.len())
+    } else {
+        Norm::default()
+    };
+    for (i, c) in s.char_indices() {
+        let e = i + c.len_utf8();
+        let (ws, alnum) = classify(c);
+        if first {
+            a.push(c, ws, i, e);
+        }
+        if compact && alnum {
+            b.push(c, ws, i, e);
+        }
+    }
+    (a, b)
 }
 
 /// Rolling (polynomial, mod 2^64) hash of `GRAM`-char windows: the next
@@ -83,93 +146,89 @@ impl Rolling {
     }
 }
 
-/// `Hasher` for keys that are already well-mixed hashes.
-#[derive(Default)]
-struct Identity(u64);
-
-impl Hasher for Identity {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0 << 8) | u64::from(b);
-        }
-    }
-    fn write_u64(&mut self, v: u64) {
-        self.0 = v;
-    }
-}
-
-pub struct LeakScanner {
+/// One normalised view of the system prompt, with every `GRAM`-char
+/// window indexed by its rolling-hash key.
+struct View {
     /// The normalised system prompt.
     prompt: Vec<char>,
-    /// Keys of every prompt window (fast rejection).
-    keys: HashSet<u64, BuildHasherDefault<Identity>>,
-    /// `(key, window start)` of every prompt window, sorted: the windows
-    /// to compare when a key matches (a key match alone is not proof).
-    index: Vec<(u64, u32)>,
-    min_chars: usize,
-    action: DlpAction,
-    /// Whether this is the letters-and-digits view.
-    compact_view: bool,
-    /// The letters-and-digits view (see the module docs).
-    compact: Option<Box<LeakScanner>>,
+    /// Chained hash table over the window keys: `heads[key & mask]` is the
+    /// first window (plus one; 0 = none) of that slot, `next[w]` the next
+    /// window (plus one) of the same slot. Built in one pass, no sort; an
+    /// empty slot rejects a window at once.
+    heads: Vec<u32>,
+    next: Vec<u32>,
+    /// Key of every window.
+    keys: Vec<u64>,
+    mask: usize,
 }
 
-impl LeakScanner {
-    pub fn new(system_prompt: &str, min_chars: usize, action: DlpAction) -> Option<Self> {
-        let mut main = Self::view(system_prompt, min_chars, action, false)?;
-        main.compact = Self::view(system_prompt, min_chars, action, true).map(Box::new);
-        Some(main)
-    }
-
-    fn view(
-        system_prompt: &str,
-        min_chars: usize,
-        action: DlpAction,
-        compact_view: bool,
-    ) -> Option<Self> {
-        let min_chars = min_chars.max(GRAM);
-        let prompt: Vec<char> = normalize(system_prompt, compact_view)
-            .into_iter()
-            .map(|t| t.0)
-            .collect();
+impl View {
+    fn new(prompt: Vec<char>, min_chars: usize) -> Option<Self> {
         if prompt.len() < min_chars {
             return None;
         }
         let n = prompt.len() - GRAM + 1;
-        let mut index = Vec::with_capacity(n);
+        let slots = (2 * n).next_power_of_two();
+        let mask = slots - 1;
+        let mut heads = vec![0u32; slots];
+        let mut next = Vec::with_capacity(n);
+        let mut keys = Vec::with_capacity(n);
         let mut r = Rolling::new(&prompt[..GRAM]);
         for i in 0..n {
             if i > 0 {
                 r.roll(prompt[i - 1], prompt[i + GRAM - 1]);
             }
-            index.push((r.key(), i as u32));
+            let key = r.key();
+            let slot = (key as usize) & mask;
+            keys.push(key);
+            next.push(heads[slot]);
+            heads[slot] = i as u32 + 1;
         }
-        index.sort_unstable();
-        let keys = index.iter().map(|&(k, _)| k).collect();
         Some(Self {
             prompt,
+            heads,
+            next,
             keys,
-            index,
-            min_chars,
-            action,
-            compact_view,
-            compact: None,
+            mask,
         })
     }
 
     /// Whether `w` (`GRAM` chars, key `key`) is a window of the prompt.
+    #[inline]
     fn contains(&self, key: u64, w: &[char]) -> bool {
-        if !self.keys.contains(&key) {
-            return false;
+        let mut at = self.heads[(key as usize) & self.mask];
+        while at != 0 {
+            let i = at as usize - 1;
+            if self.keys[i] == key && self.prompt[i..i + GRAM] == *w {
+                return true;
+            }
+            at = self.next[i];
         }
-        let at = self.index.partition_point(|&(k, _)| k < key);
-        self.index[at..]
-            .iter()
-            .take_while(|&&(k, _)| k == key)
-            .any(|&(_, i)| self.prompt[i as usize..i as usize + GRAM] == *w)
+        false
+    }
+}
+
+pub struct LeakScanner {
+    /// The first view (lower-cased, whitespace collapsed).
+    main: View,
+    /// The letters-and-digits view (see the module docs).
+    compact: Option<View>,
+    min_chars: usize,
+    action: DlpAction,
+}
+
+impl LeakScanner {
+    pub fn new(system_prompt: &str, min_chars: usize, action: DlpAction) -> Option<Self> {
+        let min_chars = min_chars.max(GRAM);
+        let (a, b) = normalize_views(system_prompt, true, true);
+        let main = View::new(a.chars, min_chars)?;
+        let compact = View::new(b.chars, min_chars);
+        Some(Self {
+            main,
+            compact,
+            min_chars,
+            action,
+        })
     }
 }
 
@@ -184,10 +243,11 @@ impl Scanner for LeakScanner {
     }
 
     fn scan(&mut self, buf: &str, from: usize, _final: bool) -> Scan {
-        let mut hits = self.view_hits(buf, from);
+        let (a, b) = normalize_views(&buf[from..], true, self.compact.is_some());
+        let mut hits = self.view_hits(&self.main, &a, from);
         if let Some(c) = &self.compact {
-            let extra: Vec<Hit> = c
-                .view_hits(buf, from)
+            let extra: Vec<Hit> = self
+                .view_hits(c, &b, from)
                 .into_iter()
                 .filter(|h| !hits.iter().any(|o| o.start < h.end && h.start < o.end))
                 .collect();
@@ -201,14 +261,13 @@ impl Scanner for LeakScanner {
 }
 
 impl LeakScanner {
-    /// Hits of this view in `buf[from..]`.
-    fn view_hits(&self, buf: &str, from: usize) -> Vec<Hit> {
-        let norm = normalize(&buf[from..], self.compact_view);
+    /// Hits of `view` in `buf[from..]` (normalised for that view: `norm`).
+    fn view_hits(&self, view: &View, norm: &Norm, from: usize) -> Vec<Hit> {
         let mut hits = Vec::new();
-        if norm.len() < GRAM {
+        let chars = &norm.chars;
+        if chars.len() < GRAM {
             return hits;
         }
-        let chars: Vec<char> = norm.iter().map(|t| t.0).collect();
         // covered[i]: normalised char i belongs to a matching window
         let mut run_start: Option<usize> = None;
         let mut run_end = 0usize;
@@ -218,7 +277,7 @@ impl LeakScanner {
             if i > 0 {
                 roll.roll(chars[i - 1], w[GRAM - 1]);
             }
-            if self.contains(roll.key(), w) {
+            if view.contains(roll.key(), w) {
                 if run_start.is_none() {
                     run_start = Some(i);
                 }
@@ -234,8 +293,8 @@ impl LeakScanner {
             if e - s < self.min_chars {
                 continue;
             }
-            let bs = from + norm[s].1;
-            let be = from + norm[e - 1].2;
+            let bs = from + norm.span[s].0;
+            let be = from + norm.span[e - 1].1;
             let act = match self.action {
                 DlpAction::Redact => Act::Replace("[REDACTED:system_prompt]".into()),
                 DlpAction::Block => Act::Block,
@@ -270,7 +329,81 @@ pub fn factory(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
+
+    /// The normalisation before the one-pass views (both views built
+    /// separately, every char through the Unicode tables).
+    fn reference(s: &str, compact: bool) -> Vec<(char, usize, usize)> {
+        let mut out: Vec<(char, usize, usize)> = Vec::new();
+        for (i, c) in s.char_indices() {
+            let e = i + c.len_utf8();
+            if compact && !c.is_alphanumeric() {
+                continue;
+            }
+            if c.is_whitespace() {
+                match out.last_mut() {
+                    Some((' ', _, end)) => *end = e,
+                    Some(_) => out.push((' ', i, e)),
+                    None => {}
+                }
+            } else {
+                for l in c.to_lowercase() {
+                    out.push((l, i, e));
+                }
+            }
+        }
+        out
+    }
+
+    fn flat(n: &Norm) -> Vec<(char, usize, usize)> {
+        n.chars
+            .iter()
+            .zip(&n.span)
+            .map(|(&c, &(i, e))| (c, i, e))
+            .collect()
+    }
+
+    /// The fast paths classify and lower-case exactly like the Unicode
+    /// tables, and the one-pass views equal the reference normalisation
+    /// (random text over blanks, ASCII, Hangul, other scripts and case
+    /// mappings that expand).
+    #[test]
+    fn views_match_reference() {
+        for c in ('\0'..='\u{7F}').chain('\u{AC00}'..='\u{D7A3}') {
+            assert_eq!(
+                classify(c),
+                (c.is_whitespace(), c.is_alphanumeric()),
+                "{c:?}"
+            );
+            if !c.is_whitespace() {
+                let mut n = Norm::default();
+                n.push(c, false, 0, c.len_utf8());
+                assert_eq!(n.chars, c.to_lowercase().collect::<Vec<_>>(), "{c:?}");
+            }
+        }
+        let alphabet: Vec<char> = "aZ 0_\t\n\u{3000}\u{85}가힣ㄱ\u{1100}İẞΣ\u{300}-.,é日\u{200B}"
+            .chars()
+            .collect();
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..2000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let len = (seed % 64) as usize;
+            let s: String = (0..len)
+                .map(|k| alphabet[((seed >> (k % 50)) as usize + k * 7) % alphabet.len()])
+                .collect();
+            let (a, b) = normalize_views(&s, true, true);
+            assert_eq!(flat(&a), reference(&s, false), "{s:?}");
+            assert_eq!(flat(&b), reference(&s, true), "{s:?}");
+            let (a1, _) = normalize_views(&s, true, false);
+            let (_, b1) = normalize_views(&s, false, true);
+            assert_eq!(flat(&a1), flat(&a));
+            assert_eq!(flat(&b1), flat(&b));
+        }
+    }
 
     /// The rolling-hash index finds exactly the windows a set of all
     /// prompt windows finds (randomised over small alphabets, so that
@@ -292,12 +425,13 @@ mod tests {
             let Some(sc) = LeakScanner::new(&prompt, 24, DlpAction::Alert) else {
                 continue;
             };
-            let set: HashSet<Vec<char>> = sc.prompt.windows(GRAM).map(<[char]>::to_vec).collect();
+            let set: HashSet<Vec<char>> =
+                sc.main.prompt.windows(GRAM).map(<[char]>::to_vec).collect();
             for _ in 0..20 {
                 // a piece of the prompt, sometimes with one char changed
-                let a = (next() as usize) % (sc.prompt.len() - GRAM + 1);
-                let b = (a + GRAM + (next() % 40) as usize).min(sc.prompt.len());
-                let mut out = sc.prompt[a..b].to_vec();
+                let a = (next() as usize) % (sc.main.prompt.len() - GRAM + 1);
+                let b = (a + GRAM + (next() % 40) as usize).min(sc.main.prompt.len());
+                let mut out = sc.main.prompt[a..b].to_vec();
                 if next() % 2 == 0 {
                     let i = (next() as usize) % out.len();
                     out[i] = alphabet[(next() % alphabet.len() as u64) as usize];
@@ -308,7 +442,7 @@ mod tests {
                         r.roll(out[i - 1], w[GRAM - 1]);
                     }
                     assert_eq!(Rolling::new(w).key(), r.key());
-                    assert_eq!(sc.contains(r.key(), w), set.contains(w));
+                    assert_eq!(sc.main.contains(r.key(), w), set.contains(w));
                     found[usize::from(set.contains(w))] += 1;
                 }
             }
