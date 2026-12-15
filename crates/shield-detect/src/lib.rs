@@ -100,7 +100,9 @@ impl RulesDetector {
     /// Reads `inbound.detectors.rules` and loads the rule files.
     pub fn load(cfg: &Config) -> Result<Self, DetectError> {
         let (_, s) = section::<RulesSettings>(cfg, "rules")?;
-        Self::new(s)
+        let d = Self::new(s)?;
+        d.warm_up();
+        Ok(d)
     }
 }
 
@@ -118,7 +120,9 @@ pub fn register(registry: Registry, cfg: &Config) -> Result<Registry, DetectErro
     let mut mine: Vec<Arc<dyn shield_core::Detector>> = Vec::new();
     let (rules_on, rules) = section::<RulesSettings>(cfg, "rules")?;
     if rules_on {
-        mine.push(Arc::new(RulesDetector::new(rules)?));
+        let d = RulesDetector::new(rules)?;
+        d.warm_up();
+        mine.push(Arc::new(d));
     }
     let (tokens_on, tokens) = section::<SpecialTokenSettings>(cfg, "special_token")?;
     if tokens_on {

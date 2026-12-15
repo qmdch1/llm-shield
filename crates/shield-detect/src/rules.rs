@@ -810,6 +810,14 @@ impl RulesDetector {
         Ok(Self::assemble(rules, settings))
     }
 
+    /// Compiles what is otherwise built on first use (the derived forms of
+    /// the Korean patterns, [`crate::transcribed`]). Called at load: built
+    /// inside the first request they would count against its detection
+    /// deadline, and a slow host would answer 503.
+    pub fn warm_up(&self) {
+        let _ = self.rules.transcripts();
+    }
+
     fn assemble(rules: RuleSet, settings: RulesSettings) -> Self {
         let builtin =
             |id: &str| settings.builtin && !settings.disabled_rules.iter().any(|r| r == id);
@@ -1086,6 +1094,24 @@ impl Detector for RulesDetector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The derived forms of the Korean patterns are compiled when the
+    /// detector is loaded from the configuration, not by the first request
+    /// (inside its detection deadline).
+    #[test]
+    fn derived_patterns_are_compiled_at_load() {
+        let d = RulesDetector::new(RulesSettings::default()).unwrap();
+        assert!(d.rules.transcripts.get().is_none());
+        d.warm_up();
+        assert!(d.rules.transcripts.get().is_some());
+        let cfg = shield_config::Config::from_yaml_str_with(
+            "upstream: { url: 'http://127.0.0.1:1' }\nauth: { keys: [ { id: a, key: secret } ] }\n",
+            |_| None,
+        )
+        .unwrap();
+        let d = RulesDetector::load(&cfg).unwrap();
+        assert!(d.rules.transcripts.get().is_some());
+    }
     use crate::variant::tag;
     use shield_core::Source;
 
