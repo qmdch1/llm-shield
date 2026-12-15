@@ -62,7 +62,9 @@ fn is_container(head: &[u8]) -> bool {
 
 fn rgb(v: &str) -> Option<Rgb> {
     let v = v.trim().trim_start_matches('#');
-    if v.len() != 6 {
+    // Byte slicing below: only ASCII (a value from the file may hold
+    // multi-byte characters).
+    if v.len() != 6 || !v.is_ascii() {
         return None;
     }
     let p = |i: usize| u8::from_str_radix(&v[i..i + 2], 16).ok();

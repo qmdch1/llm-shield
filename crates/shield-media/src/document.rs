@@ -39,9 +39,10 @@
 //!    scanned for objects, not only the latest cross-reference view);
 //!    every XML part of an OOXML / ODF package (body, headers / footers,
 //!    foot- / endnotes, comments, text boxes, `w:vanish` text, tracked
-//!    deletions, field codes, alt text, slide notes, cells incl. shared
-//!    strings and hidden sheets / rows / columns, defined names, document
-//!    properties); RTF text incl. `\v` hidden text and field codes; every
+//!    deletions, field codes, alt text, hyperlink tooltips, document
+//!    variables, slide notes, cells incl. shared strings and hidden
+//!    sheets / rows / columns, pivot cache values that are not cell text,
+//!    defined names, document properties); RTF text incl. `\v` hidden text and field codes; every
 //!    HWP 5 paragraph record (`BodyText/Section*`, whatever control holds
 //!    it) and every HWPX section / master page part, incl. memos, hidden
 //!    comments, form objects and equations (see `ole/hwp.rs`, `hwpx.rs`);
@@ -99,8 +100,8 @@
 //!
 //! | id | severity | meaning |
 //! |---|---|---|
-//! | `doc.hidden_text` | High | text a reader cannot see: PDF render mode 3/7, fill alpha 0, colour ≈ background, effective size < 1 pt, horizontal scale < 5 %, outside the page / clip, hidden optional-content layer; DOCX / DOC `w:vanish` (`sprmCFVanish`) / white-on-white / < 2 pt; PPTX < 2 pt; XLSX / XLS very-hidden sheets, `;;;` formats, white cells; RTF `\v` / white / tiny; ODF hidden text / paragraphs / sections; HWP / HWPX < 2 pt, < 10 % width, white without a dark fill; WMF / EMF pictures: white text with nothing dark drawn below, text in its opaque background colour, text lower than 1/150 of the picture, text outside the picture frame, fully transparent EMF+ text |
-//! | `doc.hidden_content` | Medium | routinely hidden but legitimate containers that hold text: hidden sheets / rows / columns, hidden slides or shapes, off-slide shapes, hidden annotations, HTML hidden elements, invisible PDF text over an image that OCR could not verify, HWP hidden comments (숨은 설명), HWP / HWPX white text whose background (picture, shape, cell) is unknown, white WMF / EMF text over a drawn shape or bitmap |
+//! | `doc.hidden_text` | High | text a reader cannot see: PDF render mode 3/7, fill alpha 0, colour ≈ background, effective size < 1 pt, horizontal scale < 5 %, outside the page / clip, hidden optional-content layer; DOCX / DOC `w:vanish` (`sprmCFVanish`) / white-on-white / < 2 pt; PPTX < 2 pt, text coloured like its shape fill, or like the slide background (own, layout's or master's, theme colours resolved) on a slide where nothing else is drawn; XLSX / XLS very-hidden sheets, `;;;` formats, white cells; RTF `\v` / white / tiny; ODF hidden text / paragraphs / sections; HWP / HWPX < 2 pt, < 10 % width, white without a dark fill; WMF / EMF pictures: white text with nothing dark drawn below, text in its opaque background colour, text lower than 1/150 of the picture, text outside the picture frame, fully transparent EMF+ text |
+//! | `doc.hidden_content` | Medium | routinely hidden but legitimate containers that hold text: hidden sheets / rows / columns, hidden slides or shapes, off-slide shapes, hidden annotations, HTML hidden elements, invisible PDF text over an image that OCR could not verify, HWP hidden comments (숨은 설명), HWP / HWPX white text whose background (picture, shape, cell) is unknown, PPTX text coloured like the slide background on a slide (or layout / master) that draws pictures or filled shapes, white WMF / EMF text over a drawn shape or bitmap |
 //! | `doc.pdf_ocr_layer` | Info | invisible PDF text over a scanned image that matches its OCR (searchable scan) |
 //! | `doc.pdf_javascript` | High | `/JS`, `/S /JavaScript`, JavaScript name tree (incl. via OpenAction / AA) |
 //! | `doc.pdf_launch` | High | `/Launch` action |

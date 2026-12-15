@@ -1482,6 +1482,55 @@ fn seeds() -> Vec<Seed> {
         r#"<office:presentation><draw:page draw:name="p1"><draw:frame><draw:text-box><text:p>slide</text:p></draw:text-box></draw:frame><presentation:notes><text:p>notes</text:p></presentation:notes></draw:page></office:presentation>"#,
     );
     s.push(seed("odf", Document, odp));
+    // Text in attributes (document variables, tooltips, pivot caches) and
+    // slide colours resolved through layout, master and theme.
+    let settings = r#"<?xml version="1.0"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docVars><w:docVar w:name="v" w:val="variable"/></w:docVars></w:settings>"#;
+    let d = docs::docx(
+        r#"<w:p><w:hyperlink w:tooltip="tip"><w:r><w:rPr><w:color w:val="FFFFFF"/></w:rPr><w:t>link</w:t></w:r></w:hyperlink></w:p>"#,
+        &[("word/settings.xml", settings.to_string())],
+        &[],
+    );
+    s.push(seed("docx", Document, d.clone()));
+    zip_inner("docx", &d, &mut s);
+    use super::tests_residual as res;
+    let tree = format!(
+        r#"<p:spTree><p:pic/>{}{}</p:spTree>"#,
+        res::text_shape("", res::WHITE, "white"),
+        res::text_shape(
+            res::WHITE,
+            r#"<a:solidFill><a:schemeClr val="bg1"><a:lumMod val="50000"/></a:schemeClr></a:solidFill><a:hlinkClick tooltip="tip"/>"#,
+            "shaded"
+        ),
+    );
+    let p = res::pptx(
+        &format!(r#"<p:bg><p:bgRef idx="1001"><a:schemeClr val="bg1"/></p:bgRef></p:bg>{tree}"#),
+        &[res::LAYOUT_REL],
+        &res::pptx_theme(
+            r#"<p:bgPr><a:solidFill><a:schemeClr val="bg1"/></a:solidFill></p:bgPr>"#,
+            "FFFFFF",
+            "000000",
+            r#"<p:sp><p:spPr><a:gradFill/></p:spPr><p:style><a:fillRef idx="2"/></p:style></p:sp>"#,
+        ),
+    );
+    s.push(seed("pptx", Document, p.clone()));
+    zip_inner("pptx", &p, &mut s);
+    let sx = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    let def = format!(
+        r#"<?xml version="1.0"?><pivotCacheDefinition xmlns="{sx}"><cacheFields><cacheField name="F"><sharedItems><s v="a"/><s v="pivot only"/></sharedItems></cacheField></cacheFields></pivotCacheDefinition>"#
+    );
+    let rec = format!(
+        r#"<?xml version="1.0"?><pivotCacheRecords xmlns="{sx}"><r><x v="0"/><s v="record"/></r></pivotCacheRecords>"#
+    );
+    let x = super::tests_audit::xlsx(
+        "<si><t>a</t></si>",
+        &[(r#"<row r="1"><c r="A1" t="s"><v>0</v></c></row>"#, "")],
+        &[
+            ("xl/pivotCache/pivotCacheDefinition1.xml", def.as_bytes()),
+            ("xl/pivotCache/pivotCacheRecords1.xml", rec.as_bytes()),
+        ],
+    );
+    s.push(seed("xlsx", Document, x.clone()));
+    zip_inner("xlsx", &x, &mut s);
     // Tracked deletion and an object replacement image.
     let mut entries = unzip(&odf_seed(
         "application/vnd.oasis.opendocument.text",

@@ -381,3 +381,327 @@ fn odf_tracked_deletions_are_signalled() {
         "doc.tracked_deletions",
     );
 }
+
+const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const P_NS: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
+const A_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+const R_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+#[test]
+fn docx_document_variables_and_hyperlink_tooltips_are_extracted() {
+    let settings = format!(
+        r#"<?xml version="1.0"?><w:settings xmlns:w="{W_NS}"><w:docVars><w:docVar w:name="DMS_ID" w:val="variable text for the detectors"/></w:docVars></w:settings>"#
+    );
+    let body = format!(
+        r#"<w:p><w:hyperlink r:id="rIdL" w:tooltip="tooltip text for the detectors" xmlns:r="{R_NS}"><w:r><w:t>link</w:t></w:r></w:hyperlink></w:p>"#
+    );
+    let r = run(
+        docx(
+            &body,
+            &[("word/settings.xml", settings)],
+            &[("rIdL", "hyperlink", "https://example.com", true)],
+        ),
+        None,
+    );
+    let f = fwd(&r);
+    assert!(
+        f.contains("document variable DMS_ID: variable text for the detectors"),
+        "{f}"
+    );
+    assert!(f.contains("tooltip: tooltip text for the detectors"), "{f}");
+}
+
+/// A one-slide PPTX: `slide` inside `p:cSld` (background and shape tree),
+/// `extra` further parts, `slide_rels` the slide's relationships.
+pub(super) fn pptx(
+    slide: &str,
+    slide_rels: &[(&str, &str, &str, bool)],
+    extra: &[(&str, String)],
+) -> Vec<u8> {
+    let ct = content_types(
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml",
+        "ppt/presentation.xml",
+        "",
+    );
+    let pres = format!(
+        r#"<?xml version="1.0"?><p:presentation xmlns:p="{P_NS}" xmlns:r="{R_NS}"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst><p:sldSz cx="9144000" cy="6858000"/></p:presentation>"#
+    );
+    let pres_rels = rels(&[("rId1", "slide", "slides/slide1.xml", false)]);
+    let slide = format!(
+        r#"<?xml version="1.0"?><p:sld xmlns:p="{P_NS}" xmlns:a="{A_NS}" xmlns:r="{R_NS}"><p:cSld>{slide}</p:cSld></p:sld>"#
+    );
+    let slide_rels = rels(slide_rels);
+    let root = root_rels("ppt/presentation.xml");
+    let mut files: Vec<(&str, &[u8])> = vec![
+        ("[Content_Types].xml", ct.as_bytes()),
+        ("_rels/.rels", root.as_bytes()),
+        ("ppt/presentation.xml", pres.as_bytes()),
+        ("ppt/_rels/presentation.xml.rels", pres_rels.as_bytes()),
+        ("ppt/slides/slide1.xml", slide.as_bytes()),
+        ("ppt/slides/_rels/slide1.xml.rels", slide_rels.as_bytes()),
+    ];
+    for (n, d) in extra {
+        files.push((n, d.as_bytes()));
+    }
+    zip(&files)
+}
+
+/// A text shape: `fill` inside `p:spPr`, `rpr` inside `a:rPr`.
+pub(super) fn text_shape(fill: &str, rpr: &str, text: &str) -> String {
+    format!(
+        r#"<p:sp><p:nvSpPr><p:cNvPr id="2" name="t"/></p:nvSpPr><p:spPr><a:xfrm><a:off x="100" y="100"/><a:ext cx="1000000" cy="1000000"/></a:xfrm>{fill}</p:spPr><p:txBody><a:p><a:r><a:rPr lang="en-US">{rpr}</a:rPr><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>"#
+    )
+}
+
+#[test]
+fn pptx_hyperlink_tooltips_are_extracted() {
+    let shape = r#"<p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="t"/></p:nvSpPr><p:spPr/><p:txBody><a:p><a:r><a:rPr><a:hlinkClick r:id="rIdL" tooltip="slide tooltip for the detectors"/></a:rPr><a:t>link</a:t></a:r></a:p></p:txBody></p:sp></p:spTree>"#;
+    let r = run(
+        pptx(
+            shape,
+            &[("rIdL", "hyperlink", "https://example.com", true)],
+            &[],
+        ),
+        None,
+    );
+    let f = fwd(&r);
+    assert!(
+        f.contains("tooltip: slide tooltip for the detectors"),
+        "{f}"
+    );
+}
+
+#[test]
+fn xlsx_pivot_cache_values_not_in_cells_are_extracted() {
+    let s_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    let def = format!(
+        r#"<?xml version="1.0"?><pivotCacheDefinition xmlns="{s_ns}"><cacheFields count="1"><cacheField name="Region"><sharedItems><s v="Seoul"/><s v="value only in the pivot cache"/></sharedItems></cacheField></cacheFields></pivotCacheDefinition>"#
+    );
+    let records = format!(
+        r#"<?xml version="1.0"?><pivotCacheRecords xmlns="{s_ns}"><r><x v="0"/><s v="record only in the cache"/><n v="3"/></r></pivotCacheRecords>"#
+    );
+    let shared = "<si><t>Region</t></si><si><t>Seoul</t></si>";
+    let rows = r#"<row r="1"><c r="A1" t="s"><v>0</v></c></row><row r="2"><c r="A2" t="s"><v>1</v></c></row>"#;
+    let z = super::tests_audit::xlsx(
+        shared,
+        &[(rows, "")],
+        &[
+            ("xl/pivotCache/pivotCacheDefinition1.xml", def.as_bytes()),
+            ("xl/pivotCache/pivotCacheRecords1.xml", records.as_bytes()),
+        ],
+    );
+    let r = run(z, None);
+    let f = fwd(&r);
+    assert!(f.contains("value only in the pivot cache"), "{f}");
+    assert!(f.contains("record only in the cache"), "{f}");
+    // Values that are cell text are not repeated.
+    assert_eq!(f.matches("Seoul").count(), 1, "{f}");
+    assert_eq!(f.matches("Region").count(), 1, "{f}");
+}
+
+/// Layout, master and theme parts: master background `master_bg` (inside
+/// `p:bg`), theme light 1 / dark 1 colours, `layout_tree` shapes.
+pub(super) fn pptx_theme(
+    master_bg: &str,
+    lt1: &str,
+    dk1: &str,
+    layout_tree: &str,
+) -> Vec<(&'static str, String)> {
+    let theme = format!(
+        r#"<?xml version="1.0"?><a:theme xmlns:a="{A_NS}" name="T"><a:themeElements><a:clrScheme name="S"><a:dk1><a:srgbClr val="{dk1}"/></a:dk1><a:lt1><a:sysClr val="window" lastClr="{lt1}"/></a:lt1><a:dk2><a:srgbClr val="44546A"/></a:dk2><a:lt2><a:srgbClr val="E7E6E6"/></a:lt2><a:accent1><a:srgbClr val="4472C4"/></a:accent1></a:clrScheme></a:themeElements></a:theme>"#
+    );
+    let master = format!(
+        r#"<?xml version="1.0"?><p:sldMaster xmlns:p="{P_NS}" xmlns:a="{A_NS}"><p:cSld><p:bg>{master_bg}</p:bg><p:spTree/></p:cSld><p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1"/></p:sldMaster>"#
+    );
+    let layout = format!(
+        r#"<?xml version="1.0"?><p:sldLayout xmlns:p="{P_NS}" xmlns:a="{A_NS}"><p:cSld><p:spTree>{layout_tree}</p:spTree></p:cSld></p:sldLayout>"#
+    );
+    vec![
+        ("ppt/slideLayouts/slideLayout1.xml", layout),
+        (
+            "ppt/slideLayouts/_rels/slideLayout1.xml.rels",
+            rels(&[(
+                "rId1",
+                "slideMaster",
+                "../slideMasters/slideMaster1.xml",
+                false,
+            )]),
+        ),
+        ("ppt/slideMasters/slideMaster1.xml", master),
+        (
+            "ppt/slideMasters/_rels/slideMaster1.xml.rels",
+            rels(&[("rId1", "theme", "../theme/theme1.xml", false)]),
+        ),
+        ("ppt/theme/theme1.xml", theme),
+    ]
+}
+
+pub(super) const WHITE: &str = r#"<a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill>"#;
+const SCHEME_BG1: &str = r#"<a:solidFill><a:schemeClr val="bg1"/></a:solidFill>"#;
+pub(super) const LAYOUT_REL: (&str, &str, &str, bool) = (
+    "rIdLay",
+    "slideLayout",
+    "../slideLayouts/slideLayout1.xml",
+    false,
+);
+
+fn hidden_detail(r: &crate::Inspected) -> Option<String> {
+    signal(r, "doc.hidden_text").map(|s| s.detail.clone())
+}
+
+#[test]
+fn pptx_text_coloured_like_its_background_is_hidden() {
+    let theme_bg = r#"<p:bgRef idx="1001"><a:schemeClr val="bg1"/></p:bgRef>"#;
+    let light = pptx_theme(theme_bg, "FFFFFF", "000000", "");
+    let shape = |fill: &str, rpr: &str| {
+        format!(
+            "<p:spTree>{}</p:spTree>",
+            text_shape(fill, rpr, "white words here")
+        )
+    };
+    let case = |bg: &str, tree: &str, parts: &[(&'static str, String)]| {
+        run(pptx(&format!("{bg}{tree}"), &[LAYOUT_REL], parts), None)
+    };
+    // 1. Explicit white slide background, white text, nothing drawn: High.
+    let white_bg = format!("<p:bg><p:bgPr>{WHITE}<a:effectLst/></p:bgPr></p:bg>");
+    let r = case(&white_bg, &shape("", WHITE), &light);
+    assert!(fwd(&r).contains("white words here"));
+    let d = hidden_detail(&r).expect("hidden");
+    assert!(d.contains("text coloured like the slide background"), "{d}");
+    // 2. The background comes from the master through the theme (bg1 ->
+    // lt1 = white) and the text is bg1 too: High.
+    let r = case("", &shape("", SCHEME_BG1), &light);
+    assert!(hidden_detail(&r).is_some_and(|d| d.contains("slide background")));
+    // 3. Same with a picture on the slide: Medium (it may be below).
+    let pic = r#"<p:pic><p:nvPicPr><p:cNvPr id="3" name="p"/></p:nvPicPr></p:pic>"#;
+    let tree = format!(
+        "<p:spTree>{pic}{}</p:spTree>",
+        text_shape("", SCHEME_BG1, "on picture")
+    );
+    let r = case("", &tree, &light);
+    assert!(hidden_detail(&r).is_none(), "{:?}", hidden_detail(&r));
+    let hc = signal(&r, "doc.hidden_content").expect("medium");
+    assert!(
+        hc.detail.contains("over a picture or shape"),
+        "{}",
+        hc.detail
+    );
+    // 4. White text in a white-filled shape: High.
+    let r = case("", &shape(WHITE, WHITE), &light);
+    assert!(hidden_detail(&r).is_some_and(|d| d.contains("shape fill")));
+    // 5. A picture on the layout: Medium, not High.
+    let with_logo = pptx_theme(theme_bg, "FFFFFF", "000000", pic);
+    let r = case("", &shape("", WHITE), &with_logo);
+    assert!(hidden_detail(&r).is_none());
+    assert!(signal(&r, "doc.hidden_content").is_some());
+}
+
+/// Ordinary decks: white text on a dark background, in a filled shape, in
+/// a table, or with a background Shield does not resolve, is not hidden.
+#[test]
+fn pptx_white_text_on_dark_or_unknown_backgrounds_is_not_flagged() {
+    let theme_bg = r#"<p:bgRef idx="1001"><a:schemeClr val="tx1"/></p:bgRef>"#;
+    let dark_master = pptx_theme(theme_bg, "FFFFFF", "1F1F1F", "");
+    let light_master = pptx_theme(
+        r#"<p:bgRef idx="1001"><a:schemeClr val="bg1"/></p:bgRef>"#,
+        "FFFFFF",
+        "000000",
+        "",
+    );
+    let quiet = |r: &crate::Inspected| {
+        assert!(hidden_detail(r).is_none(), "{:?}", hidden_detail(r));
+        no_signal(r, "doc.hidden_content");
+    };
+    let tree = |s: String| format!("<p:spTree>{s}</p:spTree>");
+    // Dark master background.
+    quiet(&run(
+        pptx(
+            &tree(text_shape("", WHITE, "title")),
+            &[LAYOUT_REL],
+            &dark_master,
+        ),
+        None,
+    ));
+    // Dark explicit slide background.
+    let dark_bg =
+        r#"<p:bg><p:bgPr><a:solidFill><a:srgbClr val="002060"/></a:solidFill></p:bgPr></p:bg>"#;
+    quiet(&run(
+        pptx(
+            &format!("{dark_bg}{}", tree(text_shape("", WHITE, "t"))),
+            &[LAYOUT_REL],
+            &light_master,
+        ),
+        None,
+    ));
+    // A shape filled by its theme style, a dark shape fill, a picture
+    // background, a shaded background colour, a table.
+    let styled = r#"<p:sp><p:nvSpPr><p:cNvPr id="2" name="r"/></p:nvSpPr><p:spPr/><p:style><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef></p:style><p:txBody><a:p><a:r><a:rPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></a:rPr><a:t>button</a:t></a:r></a:p></p:txBody></p:sp>"#;
+    quiet(&run(
+        pptx(&tree(styled.into()), &[LAYOUT_REL], &light_master),
+        None,
+    ));
+    let blue = r#"<a:solidFill><a:srgbClr val="4472C4"/></a:solidFill>"#;
+    quiet(&run(
+        pptx(
+            &tree(text_shape(blue, WHITE, "t")),
+            &[LAYOUT_REL],
+            &light_master,
+        ),
+        None,
+    ));
+    let pic_bg = r#"<p:bg><p:bgPr><a:blipFill/></p:bgPr></p:bg>"#;
+    quiet(&run(
+        pptx(
+            &format!("{pic_bg}{}", tree(text_shape("", WHITE, "t"))),
+            &[LAYOUT_REL],
+            &light_master,
+        ),
+        None,
+    ));
+    let shaded = r#"<p:bg><p:bgPr><a:solidFill><a:schemeClr val="bg1"><a:lumMod val="25000"/></a:schemeClr></a:solidFill></p:bgPr></p:bg>"#;
+    quiet(&run(
+        pptx(
+            &format!("{shaded}{}", tree(text_shape("", WHITE, "t"))),
+            &[LAYOUT_REL],
+            &light_master,
+        ),
+        None,
+    ));
+    let table = r#"<p:graphicFrame><a:graphic><a:graphicData><a:tbl><a:tr><a:tc><a:txBody><a:p><a:r><a:rPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></a:rPr><a:t>header</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#;
+    quiet(&run(
+        pptx(&tree(table.into()), &[LAYOUT_REL], &light_master),
+        None,
+    ));
+    // Black text on the light master: nothing.
+    let black = r#"<a:solidFill><a:srgbClr val="000000"/></a:solidFill>"#;
+    quiet(&run(
+        pptx(
+            &tree(text_shape("", black, "t")),
+            &[LAYOUT_REL],
+            &light_master,
+        ),
+        None,
+    ));
+}
+
+/// A colour value of six bytes that are not six ASCII characters is not
+/// a colour (it used to be sliced at a byte that is not a character
+/// boundary).
+#[test]
+fn non_ascii_colour_values_are_ignored() {
+    let body = r#"<w:p><w:r><w:rPr><w:color w:val="aé345"/></w:rPr><w:t>text</w:t></w:r></w:p>"#;
+    let r = run(docx(body, &[], &[]), None);
+    assert!(fwd(&r).contains("text"));
+    let tree = format!(
+        "<p:spTree>{}</p:spTree>",
+        text_shape(
+            "",
+            r#"<a:solidFill><a:srgbClr val="é1234é"/></a:solidFill>"#,
+            "t"
+        )
+    );
+    assert!(fwd(&run(pptx(&tree, &[], &[]), None)).contains('t'));
+    let char_pr = r##"<hh:charPr id="7" height="1000" textColor="#aé345" shadeColor="none"/>"##;
+    let para = r#"<hp:p><hp:run charPrIDRef="7"><hp:t>본문</hp:t></hp:run></hp:p>"#;
+    assert!(fwd(&run(super::tests::hwpx(para, char_pr, &[]), None)).contains("본문"));
+}
