@@ -15,9 +15,9 @@
 //! Other readings of the response, as for canary tokens:
 //!
 //! * reversed text and ROT13 (also reversed): the letters-and-digits view
-//!   of the prompt is also indexed reversed, in ROT13 and both; a response
-//!   window is looked up in every index with the same rolling hash, so
-//!   these readings cost one more lookup per window. The extra indexes
+//!   of the prompt is also indexed reversed, in ROT13 and both, in the
+//!   one index of that view, so a response window costs one lookup as
+//!   before (see [`LeakScanner`]). The extra readings
 //!   cover the first [`MAX_READING_CHARS`] letters and digits of the
 //!   prompt (ROT13 only when the prompt has Latin letters);
 //! * base64 / base64url / hex runs ([`crate::decoded`]: bounded, text only)
@@ -234,9 +234,11 @@ impl View {
 pub struct LeakScanner {
     /// The first view (lower-cased, whitespace collapsed).
     main: View,
-    /// The letters-and-digits view (see the module docs), then its
-    /// reversed, ROT13 and reversed ROT13 readings.
-    compact: Vec<View>,
+    /// The letters-and-digits view (see the module docs) followed by its
+    /// reversed, ROT13 and reversed ROT13 readings, each after a NUL (no
+    /// response window holds one, so no window spans two readings): one
+    /// index, one lookup per window.
+    compact: Option<View>,
     min_chars: usize,
     action: DlpAction,
 }
@@ -253,7 +255,6 @@ impl LeakScanner {
         let min_chars = min_chars.max(GRAM);
         let (a, b) = normalize_views(system_prompt, true, true);
         let main = View::new(a.chars, min_chars)?;
-        let mut compact = Vec::new();
         let head = &b.chars[..b.chars.len().min(MAX_READING_CHARS)];
         let rev: Vec<char> = head.iter().rev().copied().collect();
         let latin = head.iter().filter(|c| c.is_ascii_lowercase()).count() >= min_chars;
@@ -263,12 +264,18 @@ impl LeakScanner {
             Vec::new()
         };
         let rot_rev: Vec<char> = rot.iter().rev().copied().collect();
-        if let Some(v) = View::new(b.chars, min_chars) {
-            compact.push(v);
-            for r in [rev, rot, rot_rev] {
-                compact.extend(View::new(r, min_chars));
-            }
-        }
+        let compact = (b.chars.len() >= min_chars)
+            .then(|| {
+                let mut all = b.chars.clone();
+                for r in [rev, rot, rot_rev] {
+                    if !r.is_empty() {
+                        all.push('\0');
+                        all.extend(r);
+                    }
+                }
+                View::new(all, min_chars)
+            })
+            .flatten();
         Some(Self {
             main,
             compact,
@@ -281,12 +288,11 @@ impl LeakScanner {
     /// `from`: the first view, then the compact readings where it found
     /// none.
     fn plain_hits(&self, text: &str, from: usize) -> Vec<Hit> {
-        let (a, b) = normalize_views(text, true, !self.compact.is_empty());
-        let mut hits = self.view_hits(&[&self.main], &a, from);
-        if !self.compact.is_empty() {
-            let views: Vec<&View> = self.compact.iter().collect();
+        let (a, b) = normalize_views(text, true, self.compact.is_some());
+        let mut hits = self.view_hits(&self.main, &a, from);
+        if let Some(c) = &self.compact {
             let extra: Vec<Hit> = self
-                .view_hits(&views, &b, from)
+                .view_hits(c, &b, from)
                 .into_iter()
                 .filter(|h| !hits.iter().any(|o| o.start < h.end && h.start < o.end))
                 .collect();
@@ -336,27 +342,43 @@ impl LeakScanner {
 /// percent-escapes, decoded (UTF-8, invalid sequences replaced).
 fn percent_runs(buf: &str, from: usize, out: &mut Vec<(usize, usize, String, &'static str)>) {
     let b = buf.as_bytes();
-    let mut i = from;
-    while i < b.len() {
-        while i < b.len() && b[i].is_ascii_whitespace() {
-            i += 1;
+    let escape = |p: usize| {
+        b.get(p + 1).is_some_and(u8::is_ascii_hexdigit)
+            && b.get(p + 2).is_some_and(u8::is_ascii_hexdigit)
+    };
+    // escapes only: most text has none, or a few `%` signs
+    let escapes: Vec<usize> = buf[from..]
+        .match_indices('%')
+        .map(|(p, _)| from + p)
+        .filter(|&p| escape(p))
+        .collect();
+    if escapes.len() < MIN_ESCAPES {
+        return;
+    }
+    let mut last_end = from;
+    for &p in &escapes {
+        if p < last_end {
+            continue;
         }
-        let s = i;
-        while i < b.len() && !b[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let tok = &b[s..i];
-        let escapes = tok
-            .windows(3)
-            .filter(|w| w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit())
-            .count();
-        if escapes < MIN_ESCAPES || !buf.is_char_boundary(s) || !buf.is_char_boundary(i) {
+        // the run of non-blank chars around the escape
+        let s = b[from..p]
+            .iter()
+            .rposition(u8::is_ascii_whitespace)
+            .map_or(from, |k| from + k + 1);
+        let e = b[p..]
+            .iter()
+            .position(u8::is_ascii_whitespace)
+            .map_or(b.len(), |k| p + k);
+        last_end = e;
+        let tok = &b[s..e];
+        let n = escapes.iter().filter(|&&q| q >= s && q < e).count();
+        if n < MIN_ESCAPES || !buf.is_char_boundary(s) || !buf.is_char_boundary(e) {
             continue;
         }
         let mut bytes = Vec::with_capacity(tok.len());
         let mut k = 0;
         while k < tok.len() {
-            if tok[k] == b'%' && k + 2 < tok.len() {
+            if tok[k] == b'%' && escape(s + k) {
                 let hex = std::str::from_utf8(&tok[k + 1..k + 3]).ok();
                 if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
                     bytes.push(v);
@@ -369,7 +391,7 @@ fn percent_runs(buf: &str, from: usize, out: &mut Vec<(usize, usize, String, &'s
         }
         out.push((
             s,
-            i,
+            e,
             String::from_utf8_lossy(&bytes).into_owned(),
             "percent",
         ));
@@ -407,9 +429,8 @@ impl Scanner for LeakScanner {
 }
 
 impl LeakScanner {
-    /// Hits of `views` (a window matches when one of them holds it) in
-    /// `buf[from..]` (normalised for those views: `norm`).
-    fn view_hits(&self, views: &[&View], norm: &Norm, from: usize) -> Vec<Hit> {
+    /// Hits of `view` in `buf[from..]` (normalised for that view: `norm`).
+    fn view_hits(&self, view: &View, norm: &Norm, from: usize) -> Vec<Hit> {
         let mut hits = Vec::new();
         let chars = &norm.chars;
         if chars.len() < GRAM {
@@ -424,8 +445,7 @@ impl LeakScanner {
             if i > 0 {
                 roll.roll(chars[i - 1], w[GRAM - 1]);
             }
-            let key = roll.key();
-            if views.iter().any(|v| v.contains(key, w)) {
+            if view.contains(roll.key(), w) {
                 if run_start.is_none() {
                     run_start = Some(i);
                 }
