@@ -3085,8 +3085,15 @@ const BUDGET_UNIT: usize = 1024;
 /// How long a response waits for budget before getting 503.
 const BUDGET_WAIT: Duration = Duration::from_secs(10);
 
+/// How often a response waiting for budget looks for room.
+const BUDGET_POLL: Duration = Duration::from_millis(20);
+
 /// Grows `held` to cover `bytes` buffered bytes, waiting at most
-/// [`BUDGET_WAIT`].
+/// [`BUDGET_WAIT`]. The room is polled for, not queued for on the
+/// semaphore: a queued acquisition takes the free permits at once and
+/// keeps them while it waits for the rest, so a large response that cannot
+/// fit would hold the free room (and stall the smaller responses queued
+/// behind it) for the whole wait.
 async fn charge_budget(
     budget: &Arc<tokio::sync::Semaphore>,
     held: &mut Option<tokio::sync::OwnedSemaphorePermit>,
@@ -3098,15 +3105,27 @@ async fn charge_budget(
         return Ok(());
     }
     let more = u32::try_from(need - have).unwrap_or(u32::MAX);
-    match tokio::time::timeout(BUDGET_WAIT, budget.clone().acquire_many_owned(more)).await {
-        Ok(Ok(p)) => {
+    let deadline = tokio::time::Instant::now() + BUDGET_WAIT;
+    let got = loop {
+        match budget.clone().try_acquire_many_owned(more) {
+            Ok(p) => break Some(p),
+            Err(tokio::sync::TryAcquireError::Closed) => break None,
+            Err(tokio::sync::TryAcquireError::NoPermits) => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break None;
+        }
+        tokio::time::sleep(BUDGET_POLL).await;
+    };
+    match got {
+        Some(p) => {
             match held {
                 Some(h) => h.merge(p),
                 None => *held = Some(p),
             }
             Ok(())
         }
-        _ => {
+        None => {
             if let Some(n) = UPSTREAM_LOG.admit() {
                 tracing::warn!(
                     suppressed = n,
@@ -4334,6 +4353,31 @@ mod upstream_tests {
         drop(a);
         assert!(waiter.await.unwrap().unwrap().is_some());
         assert_eq!(sem.available_permits(), 4);
+    }
+
+    /// A response waiting for more room than is free takes none of it
+    /// while it waits: a smaller response that fits in the free room is
+    /// served at once, and the large one gets its room once it is free.
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_budget_holds_no_room() {
+        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut other = None;
+        charge_budget(&sem, &mut other, 2 * 1024).await.unwrap();
+        let sem2 = sem.clone();
+        let big = tokio::spawn(async move {
+            let mut a = None;
+            charge_budget(&sem2, &mut a, 3 * 1024).await.map(|()| a)
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(sem.available_permits(), 2);
+        let t0 = tokio::time::Instant::now();
+        let mut small = None;
+        charge_budget(&sem, &mut small, 1024).await.unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+        drop(small);
+        drop(other);
+        let a = big.await.unwrap().unwrap();
+        assert_eq!(a.as_ref().unwrap().num_permits(), 3);
     }
 }
 
