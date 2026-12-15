@@ -21,6 +21,7 @@ mod provision;
 mod reload;
 mod service;
 mod setup;
+mod svccheck;
 mod totp_cmd;
 
 use std::io::Read;
@@ -53,6 +54,20 @@ struct Cli {
     /// Validate the configuration and exit.
     #[arg(long)]
     check: bool,
+    /// With --check (Linux, as root): check the way the installed systemd
+    /// service would start, with this binary: as the unit's User=, with
+    /// the environment the unit gives the service (Environment=,
+    /// EnvironmentFile=, drop-ins included) and the configuration it names
+    /// (--config overrides it). Exit status 0: the service would start; 1:
+    /// it would refuse (the error: lines say why); 2: the check could not
+    /// be made that way.
+    #[arg(long, requires = "check")]
+    service: bool,
+    /// With --check --service: read this unit file instead of the
+    /// installed one (installers pass the unit they are about to install);
+    /// the installed drop-ins still apply.
+    #[arg(long, value_name = "FILE", requires = "service", hide = true)]
+    unit: Option<PathBuf>,
     /// Read an API key from stdin and print its SHA-256 (for `auth.keys[].sha256`).
     #[arg(long)]
     hash_key: bool,
@@ -756,6 +771,9 @@ fn exit_refused(e: &anyhow::Error) -> ! {
 
 fn cli_main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    if cli.service && cli.command.is_none() {
+        std::process::exit(svccheck::run(cli.config.as_deref(), cli.unit.as_deref()));
+    }
 
     let config_path = match cli.command {
         Some(Command::Init(args)) => return init::run(args),
