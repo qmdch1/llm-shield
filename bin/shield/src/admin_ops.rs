@@ -23,6 +23,11 @@
 //!   point `listen.admin` at their own server. An explicit `--config` /
 //!   `SHIELD_CONFIG`, `/etc/shield/shield.yaml`, `--url`, and a token from
 //!   `secrets/admin-token` (it sits next to that config) are not affected.
+//! - `--url` and that last-resort `./shield.yaml`: when the file fails the
+//!   same check, its `admin.tls` does not decide how the certificate of
+//!   the given URL is verified (whoever can change the file could name
+//!   their own certificate). The certificate must then chain to `--ca` or
+//!   to this system's certificate store; the failure says so.
 //! - One-time code: a token with a second factor
 //!   (`admin.tokens[].totp_secret_file`) also needs the current 6-digit
 //!   code from the authenticator app: `--otp <CODE>`, else
@@ -1431,6 +1436,9 @@ struct Admin {
     /// `expires_at` of the matching configured token when it has passed.
     token_expired: Option<String>,
     pin_path: Option<PathBuf>,
+    /// Why the `admin.tls.cert` of an implicit `./shield.yaml` was not
+    /// taken as the pin for `--url` (others can change that file).
+    unused_pin: Option<String>,
     has_identity: bool,
     /// The certificate is verified against `--ca`.
     verify_ca: bool,
@@ -1451,16 +1459,23 @@ impl Admin {
     fn connect(conn: &Conn, global_config: Option<&Path>) -> anyhow::Result<Self> {
         let flag = conn.config.as_deref().or(global_config);
         let config_path = crate::setup::resolve_config_path(flag);
-        // The env token goes to the config's `listen.admin`: a config found
-        // in the current directory must be one nobody else can change (see
-        // the module docs). Its text is read from the checked file.
-        let loaded = if conn.url.is_none()
-            && env_token().is_some()
-            && implicit_cwd_config(flag, &config_path)
+        // A config found in the current directory must be one nobody else
+        // can change (see the module docs) before the env token goes to
+        // its `listen.admin`, and before its `admin.tls` decides how the
+        // certificate of `--url` is verified. Its text is read from the
+        // checked file.
+        let mut untrusted = None;
+        let loaded = if implicit_cwd_config(flag, &config_path)
+            && (conn.url.is_some() || env_token().is_some())
         {
             match read_cwd_config(&config_path) {
-                Ok((_, Some(why))) => return Err(cwd_config_refusal(&config_path, &why)),
-                Ok((text, None)) => parse_config(&config_path, &text),
+                Ok((_, Some(why))) if conn.url.is_none() => {
+                    return Err(cwd_config_refusal(&config_path, &why))
+                }
+                Ok((text, why)) => {
+                    untrusted = why;
+                    parse_config(&config_path, &text)
+                }
                 Err(source) => Err(config_read_error(&config_path, source)),
             }
         } else {
@@ -1473,6 +1488,10 @@ impl Admin {
             Err(e) => return Err(e),
         };
         let (base, tls_cfg) = admin_url(conn, cfg.as_ref(), &config_path)?;
+        // `--url` with an implicit config others can change: the file names
+        // no certificate to trust (it still explains a refused token).
+        let unused_pin = untrusted.filter(|_| tls_cfg.is_some());
+        let tls_cfg = tls_cfg.filter(|_| unused_pin.is_none());
         let otp = otp_code(conn.otp.as_deref(), std::env::var(OTP_ENV).ok().as_deref())?;
         let (token, token_source) = read_token(&config_path)?;
         let matched = cfg.as_ref().map(|c| {
@@ -1533,6 +1552,7 @@ impl Admin {
             token_match,
             token_expired,
             pin_path,
+            unused_pin,
             has_identity: identity.is_some(),
             verify_ca: matches!(trust, Trust::Roots(_)),
             system_trust: matches!(trust, Trust::Public),
@@ -1802,10 +1822,22 @@ impl Admin {
                 );
             }
             Some(rustls::Error::InvalidCertificate(why)) if self.system_trust => {
+                let unused = self.unused_pin.as_ref().map_or_else(String::new, |reason| {
+                    format!(
+                        "\nThe admin.tls.cert named by ./{} was not used: that file was picked \
+                         up from the current directory (no --config, no {}, no \
+                         /etc/shield/shield.yaml), and {reason}. Whoever can change it could \
+                         name their own certificate. If it is your config, name it explicitly \
+                         (--config ./{})",
+                        self.config_path.display(),
+                        crate::setup::CONFIG_ENV,
+                        self.config_path.display()
+                    )
+                });
                 return anyhow!(
                     "the admin certificate at {url} is not trusted by this system's certificate \
                      store ({why}). Pass --ca <CA.pem> (the CA that issued it), or --config with \
-                     admin.tls set so the configured admin.tls.cert is pinned, or --insecure"
+                     admin.tls set so the configured admin.tls.cert is pinned, or --insecure{unused}"
                 );
             }
             _ => {}

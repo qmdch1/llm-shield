@@ -1,8 +1,9 @@
 //! Secrets from the environment and a `./shield.yaml` picked up from the
 //! current directory: the admin commands send `SHIELD_ADMIN_TOKEN` (and
 //! `shield doctor` sends `SHIELD_API_KEY` / `${VAR}` values) to an address
-//! taken from that file only when nobody else can change it. Mock servers
-//! record every request, so "refused" also means "nothing was sent".
+//! taken from that file only when nobody else can change it, and such a
+//! file names no certificate to trust for `--url`. Mock servers record
+//! every request, so "refused" also means "nothing was sent".
 #![cfg(unix)]
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -68,6 +69,37 @@ struct Mock {
     seen: Arc<Mutex<Vec<String>>>,
 }
 
+/// Reads one request from `s`, records it in `log` and answers `body`.
+fn answer<S: Read + Write>(s: S, log: &Mutex<Vec<String>>, body: &str) {
+    let mut r = BufReader::new(s);
+    let mut head = String::new();
+    let mut len = 0usize;
+    loop {
+        let mut line = String::new();
+        if r.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            len = v.trim().parse().unwrap_or(0);
+        }
+        head.push_str(&line);
+        if line == "\r\n" {
+            break;
+        }
+    }
+    let mut b = vec![0u8; len];
+    let _ = r.read_exact(&mut b);
+    head.push_str(&String::from_utf8_lossy(&b));
+    log.lock().unwrap().push(head);
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = r.get_mut().write_all(resp.as_bytes());
+    let _ = r.get_mut().flush();
+}
+
 impl Mock {
     fn new(body: &'static str) -> Self {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -77,33 +109,38 @@ impl Mock {
         std::thread::spawn(move || {
             for s in l.incoming().flatten() {
                 let log = log.clone();
+                std::thread::spawn(move || answer(s, &log, body));
+            }
+        });
+        Mock { port, seen }
+    }
+
+    /// The same server over TLS, presenting `cert` with `key` (PEM). A
+    /// client that does not accept the certificate sends no request.
+    fn tls(body: &'static str, cert: &str, key: &str) -> Self {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        let certs = CertificateDer::pem_slice_iter(cert.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap();
+        let cfg = rustls::ServerConfig::builder_with_provider(shield_tls::shared_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        let cfg = Arc::new(cfg);
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let (log, cfg) = (log.clone(), cfg.clone());
                 std::thread::spawn(move || {
-                    let mut r = BufReader::new(s);
-                    let mut head = String::new();
-                    let mut len = 0usize;
-                    loop {
-                        let mut line = String::new();
-                        if r.read_line(&mut line).unwrap_or(0) == 0 {
-                            return;
-                        }
-                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                            len = v.trim().parse().unwrap_or(0);
-                        }
-                        head.push_str(&line);
-                        if line == "\r\n" {
-                            break;
-                        }
-                    }
-                    let mut b = vec![0u8; len];
-                    let _ = r.read_exact(&mut b);
-                    head.push_str(&String::from_utf8_lossy(&b));
-                    log.lock().unwrap().push(head);
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
-                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = r.get_mut().write_all(resp.as_bytes());
+                    let conn = rustls::ServerConnection::new(cfg).unwrap();
+                    answer(rustls::StreamOwned::new(conn, s), &log, body);
                 });
             }
         });
@@ -306,6 +343,152 @@ fn explicit_config_url_and_token_file_are_unchanged() {
     assert_eq!(
         mock.carrying(&format!("Bearer {FILE_TOKEN}")),
         1,
+        "{:?}",
+        mock.requests()
+    );
+}
+
+/// A self-signed certificate for `127.0.0.1` and its key (PEM).
+fn self_signed() -> (String, String) {
+    use rcgen::{CertificateParams, DnType, KeyPair, SanType};
+    let key = KeyPair::generate().unwrap();
+    let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+    p.distinguished_name.push(DnType::CommonName, "127.0.0.1");
+    p.subject_alt_names = vec![SanType::IpAddress([127, 0, 0, 1].into())];
+    let cert = p.self_signed(&key).unwrap();
+    (cert.pem(), key.serialize_pem())
+}
+
+/// `--url https://..` with the implicit `./shield.yaml`: the certificate
+/// its `admin.tls` names is the pin only when nobody else can change the
+/// file. Otherwise the certificate of the URL must chain to `--ca` or to
+/// the system's certificate store, and the token (from the environment or
+/// from `secrets/admin-token`) is not sent to a listener that merely
+/// presents the certificate the file names.
+#[test]
+fn url_certificate_is_not_pinned_from_a_cwd_config_others_can_change() {
+    if !implicit_fallback_applies() {
+        return;
+    }
+    let (cert, key) = self_signed();
+    let write = |t: &Tmp, mode: u32| {
+        std::fs::write(t.0.join("admin.pem"), &cert).unwrap();
+        std::fs::write(
+            t.cfg(),
+            format!(
+                "upstream: {{ url: 'http://127.0.0.1:1' }}\n\
+                 auth: {{ required: false }}\n\
+                 history: {{ url: 'sqlite::memory:' }}\n\
+                 inbound: {{ media: {{ max_items: 0 }} }}\n\
+                 listen: {{ admin: '127.0.0.1:1' }}\n\
+                 admin: {{ tls: {{ cert: '{0}/admin.pem', key: '{0}/admin.key' }} }}\n",
+                t.0.display()
+            ),
+        )
+        .unwrap();
+        chmod(&t.cfg(), mode);
+    };
+    // (file mode, directory mode, the reason given)
+    let cases: [(u32, u32, &str); 3] = [
+        (
+            0o664,
+            0o755,
+            "it is writable by its group or by others (mode 0664)",
+        ),
+        (
+            0o606,
+            0o755,
+            "it is writable by its group or by others (mode 0606)",
+        ),
+        (0o600, 0o777, "is writable by all users (mode 0777)"),
+    ];
+    for (file, dir, why) in cases {
+        for from_file in [false, true] {
+            let mock = Mock::tls(BLOCKS, &cert, &key);
+            let t = Tmp::new();
+            write(&t, file);
+            let env: &[(&str, &str)] = if from_file {
+                std::fs::create_dir_all(t.0.join("secrets")).unwrap();
+                std::fs::write(t.0.join("secrets/admin-token"), format!("{FILE_TOKEN}\n")).unwrap();
+                &[]
+            } else {
+                &[("SHIELD_ADMIN_TOKEN", ENV_TOKEN)]
+            };
+            chmod(&t.0, dir);
+            let url = format!("https://127.0.0.1:{}", mock.port);
+            let o = shield_in(&t.0, &["blocks", "--json", "--url", &url], env);
+            let all = text(&o);
+            assert_eq!(o.status.code(), Some(1), "{file:o} {dir:o}: {all}");
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert!(
+                err.contains("is not trusted by this system's certificate store"),
+                "{all}"
+            );
+            assert!(
+                err.contains(
+                    "The admin.tls.cert named by ./shield.yaml was not used: that file was \
+                     picked up from the current directory (no --config, no SHIELD_CONFIG, no \
+                     /etc/shield/shield.yaml), and "
+                ),
+                "{all}"
+            );
+            assert!(err.contains(why), "{why}: {all}");
+            assert!(err.contains("(--config ./shield.yaml)"), "{all}");
+            assert!(
+                !err.contains(ENV_TOKEN) && !err.contains(FILE_TOKEN),
+                "{all}"
+            );
+            assert!(
+                mock.requests().is_empty(),
+                "{file:o} {dir:o}: something was sent: {:?}",
+                mock.requests()
+            );
+            // --ca decides instead of the file: the same listener is accepted.
+            let ca = t.0.join("admin.pem");
+            let o = shield_in(
+                &t.0,
+                &[
+                    "blocks",
+                    "--json",
+                    "--url",
+                    &url,
+                    "--ca",
+                    ca.to_str().unwrap(),
+                ],
+                env,
+            );
+            assert!(o.status.success(), "{file:o} {dir:o}: {}", text(&o));
+            assert_eq!(mock.requests().len(), 1, "{:?}", mock.requests());
+        }
+    }
+
+    // A file nobody else can change, and one named explicitly: its
+    // certificate is the pin, as before.
+    let mock = Mock::tls(BLOCKS, &cert, &key);
+    let url = format!("https://127.0.0.1:{}", mock.port);
+    let env = [("SHIELD_ADMIN_TOKEN", ENV_TOKEN)];
+    let t = Tmp::new();
+    write(&t, 0o600);
+    let o = shield_in(&t.0, &["blocks", "--json", "--url", &url], &env);
+    assert!(o.status.success(), "{}", text(&o));
+    let t = Tmp::new();
+    write(&t, 0o664);
+    let o = shield_in(
+        &t.0,
+        &[
+            "blocks",
+            "--json",
+            "--url",
+            &url,
+            "--config",
+            "./shield.yaml",
+        ],
+        &env,
+    );
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(
+        mock.carrying(&format!("Bearer {ENV_TOKEN}")),
+        2,
         "{:?}",
         mock.requests()
     );
