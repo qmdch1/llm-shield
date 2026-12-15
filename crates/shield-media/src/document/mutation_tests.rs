@@ -1482,6 +1482,32 @@ fn seeds() -> Vec<Seed> {
         r#"<office:presentation><draw:page draw:name="p1"><draw:frame><draw:text-box><text:p>slide</text:p></draw:text-box></draw:frame><presentation:notes><text:p>notes</text:p></presentation:notes></draw:page></office:presentation>"#,
     );
     s.push(seed("odf", Document, odp));
+    // Tracked deletion and an object replacement image.
+    let mut entries = unzip(&odf_seed(
+        "application/vnd.oasis.opendocument.text",
+        r#"<office:text><text:tracked-changes><text:changed-region text:id="c1"><text:deletion><office:change-info><dc:creator>A</dc:creator></office:change-info><text:p>deleted</text:p></text:deletion></text:changed-region></text:tracked-changes><text:p>kept</text:p></office:text>"#,
+    ));
+    entries.push((
+        "ObjectReplacements/Object 1".into(),
+        png_rgba(26, 26, |x, y| [x as u8, y as u8, 0, 255]),
+    ));
+    let odt = rezip(&entries);
+    s.push(seed("odf", Document, odt.clone()));
+    zip_inner("odf", &odt, &mut s);
+    // HWPX BinData recognised by content.
+    let hwpx = super::tests::hwpx(
+        "<hp:p><hp:run charPrIDRef=\"0\"><hp:t>본문</hp:t></hp:run></hp:p>",
+        "",
+        &[
+            (
+                "BinData/image1.dat",
+                &png_rgba(26, 26, |x, _| [x as u8, 0, 0, 255]),
+            ),
+            ("BinData/blob", b"\x00\x01 not a picture"),
+        ],
+    );
+    s.push(seed("hwpx", Document, hwpx.clone()));
+    zip_inner("hwpx", &hwpx, &mut s);
     for f in [
         "hwpx_change_track.hwpx",
         "hwpx_header_footer.hwpx",

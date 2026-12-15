@@ -130,10 +130,10 @@
 //! | `doc.alternate_content_differs` | Medium | `mc:Fallback` text differs from `mc:Choice` text |
 //! | `doc.ooxml_embedded_package` | Low | embedded OOXML package (chart data), not opened, not forwarded |
 //! | `doc.embedded_chart` | Low | embedded chart object (Hancom chart OLE object in HWP / HWPX), not opened, not forwarded |
-//! | `doc.image_not_inspected` | Low | picture skipped on a part that has text: codec, budget, disabled OCR, a WMF / EMF that only draws shapes (text as outlines) or glyph indices, DIBs with palette indices, PICT / SVM / unknown formats, metafile records cut at a limit |
+//! | `doc.image_not_inspected` | Low | picture skipped on a part that has text: codec, budget, disabled OCR, a WMF / EMF that only draws shapes (text as outlines) or glyph indices, DIBs with palette indices, PICT / SVM / unknown formats (also HWPX `BinData` and ODF `ObjectReplacements` entries, which are classified by content), metafile records cut at a limit |
 //! | `doc.unmapped_text` | Low | glyphs without a Unicode mapping (forwarded as U+FFFD) |
 //! | `doc.text_encoding` | Info / Low | text decoded from a legacy encoding (which one, declared or detected); Low: invalid UTF-8 sequences replaced with U+FFFD |
-//! | `doc.text_truncated` | Low | forwarded text cut at `max_text_bytes`, or content not read (and so not forwarded): a PDF object stream that cannot be decoded or is damaged, PDF annotations / form fields / choice options / bookmarks / appearance states beyond their counts or nesting depth, an HWPX picture that is not a readable picture format |
+//! | `doc.text_truncated` | Low | forwarded text cut at `max_text_bytes`, or content not read (and so not forwarded): a PDF object stream that cannot be decoded or is damaged, PDF annotations / form fields / choice options / bookmarks / appearance states beyond their counts or nesting depth |
 //! | `doc.email_body_not_inspected` | Low | an e-mail body representation (HTML, compressed RTF) could not be read while another one was (the unreadable one is not forwarded; with no readable body the message is refused) |
 //! | `doc.tracked_deletions` | Low | deleted text kept in tracked changes (extracted) |
 //! | `doc.filename_mismatch` | Low | file extension contradicts the content |

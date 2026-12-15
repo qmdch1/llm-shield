@@ -287,3 +287,97 @@ fn pdf_outlines(objs: &dyn Fn(u32) -> Vec<String>) -> Vec<u8> {
     let base = probe.get();
     pdf_objs("", &format!("/Outlines {base} 0 R"), objs)
 }
+
+/// HWPX BinData is classified by its content: a picture with another
+/// extension is OCR'd, other data is signalled.
+#[test]
+fn hwpx_bindata_pictures_are_recognised_by_content() {
+    let para =
+        |t: &str| format!("<hp:p><hp:run charPrIDRef=\"0\"><hp:t>{t}</hp:t></hp:run></hp:p>");
+    let pic = jpeg(64, 64);
+    let r = run(
+        super::tests::hwpx(
+            &para("본문"),
+            "",
+            &[
+                ("BinData/image1.dat", &pic[..]),
+                ("BinData/blob.bin", b"\x00\x01\x02 not a picture at all"),
+            ],
+        ),
+        None,
+    );
+    let f = fwd(&r);
+    assert!(f.contains("OCR TEXT FROM IMAGE"), "{f}");
+    let s = signal(&r, "doc.image_not_inspected").expect("blob signalled");
+    assert_eq!(s.severity, Severity::Low);
+    assert!(s.detail.contains("blob.bin"), "{}", s.detail);
+    // A picture only: read (the document has no other text).
+    let r = run(
+        super::tests::hwpx("", "", &[("BinData/image1", &pic[..])]),
+        None,
+    );
+    assert!(fwd(&r).contains("OCR TEXT FROM IMAGE"));
+    // An ordinary HWPX with a named PNG/JPEG: unchanged, no signal.
+    let r = run(
+        super::tests::hwpx(&para("본문"), "", &[("BinData/image1.jpg", &pic[..])]),
+        None,
+    );
+    assert!(fwd(&r).contains("OCR TEXT FROM IMAGE"));
+    no_signal(&r, "doc.image_not_inspected");
+}
+
+/// An ODT package around `body` (inside `office:body`) with `extra` files.
+fn odt(body: &str, extra: &[(&str, &[u8])]) -> Vec<u8> {
+    let content = format!(
+        r#"<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:xlink="http://www.w3.org/1999/xlink"><office:body><office:text>{body}</office:text></office:body></office:document-content>"#
+    );
+    let mut files: Vec<(&str, &[u8])> = vec![
+        ("mimetype", b"application/vnd.oasis.opendocument.text"),
+        ("content.xml", content.as_bytes()),
+    ];
+    files.extend_from_slice(extra);
+    zip(&files)
+}
+
+#[test]
+fn odf_object_replacement_images_are_read() {
+    let pic = jpeg(64, 64);
+    let body = r#"<text:p>Chart below</text:p><text:p><draw:frame><draw:object xlink:href="./Object 1"/><draw:image xlink:href="./ObjectReplacements/Object 1"/></draw:frame></text:p>"#;
+    let r = run(
+        odt(body, &[("ObjectReplacements/Object 1", &pic[..])]),
+        None,
+    );
+    let f = fwd(&r);
+    assert!(f.contains("OCR TEXT FROM IMAGE"), "{f}");
+    assert!(f.contains("ObjectReplacements"), "{f}");
+    // A replacement image Shield cannot read is signalled.
+    let r = run(
+        odt(
+            body,
+            &[("ObjectReplacements/Object 1", b"VCLMTF\x01\x00rest")],
+        ),
+        None,
+    );
+    let s = signal(&r, "doc.image_not_inspected").expect("svm signalled");
+    assert!(s.detail.contains("SVM"), "{}", s.detail);
+}
+
+#[test]
+fn odf_tracked_deletions_are_signalled() {
+    let body = r#"<text:tracked-changes><text:changed-region text:id="c1"><text:deletion><office:change-info><dc:creator>Kim</dc:creator></office:change-info><text:p>removed sentence</text:p></text:deletion></text:changed-region></text:tracked-changes><text:p>Visible <text:change text:change-id="c1"/>text</text:p>"#;
+    let r = run(odt(body, &[]), None);
+    let f = fwd(&r);
+    assert!(
+        f.contains("removed sentence") && f.contains("Visible"),
+        "{f}"
+    );
+    let s = signal(&r, "doc.tracked_deletions").expect("deletions");
+    assert_eq!(s.severity, Severity::Low);
+    // Characters of the deleted paragraph (not of its author).
+    assert!(s.detail.starts_with("15 characters"), "{}", s.detail);
+    // No tracked changes: no signal.
+    no_signal(
+        &run(odt("<text:p>plain</text:p>", &[]), None),
+        "doc.tracked_deletions",
+    );
+}
