@@ -19,7 +19,7 @@ use shield_core::RequestTools;
 
 use crate::responses_store::ToolContext;
 
-use super::super as cur;
+use crate::toolguard as cur;
 
 /// Deterministic generator (splitmix64).
 pub(super) struct Rng(u64);
