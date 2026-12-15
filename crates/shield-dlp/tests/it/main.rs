@@ -6,6 +6,7 @@ mod ctrl;
 mod detectors;
 mod encoded;
 mod hardening;
+mod numerals_tables;
 mod prompt_dlp;
 mod proxy_tool_args;
 mod snapshot;

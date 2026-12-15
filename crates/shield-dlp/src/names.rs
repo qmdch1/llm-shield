@@ -46,7 +46,7 @@ const LOOK_AHEAD: usize = 16;
 const MAX_WORD: usize = 10;
 
 #[rustfmt::skip]
-const LABELS: &[&str] = &[
+pub(crate) const LABELS: &[&str] = &[
     "담당자명", "대표자명", "성명", "이름", "성함", "고객명", "담당자", "수신인", "수령인",
     "신청인", "신청자", "환자명", "대표자", "예금주", "보호자", "작성자",
 ];
@@ -413,6 +413,13 @@ fn parse(buf: &str, start: usize, strong: bool) -> Option<Cand> {
         });
     }
     None
+}
+
+/// The name at the start of `value`, read as the value behind a label
+/// with `:` (a cell of a name column, see [`crate::tables`]); offsets are
+/// relative to `value`.
+pub(crate) fn parse_value(value: &str) -> Option<Cand> {
+    parse(value, 0, true)
 }
 
 /// Labelled names starting at or after byte `from` (the label may lie before

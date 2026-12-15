@@ -22,6 +22,7 @@ pub mod prompt;
 pub mod sanitize;
 pub mod secrets;
 pub mod smuggle;
+mod tables;
 pub mod util;
 pub mod validators;
 
