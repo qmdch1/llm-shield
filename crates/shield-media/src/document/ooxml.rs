@@ -542,6 +542,9 @@ struct OfficeText<'s> {
     shape_depth: Option<usize>,
     group_depth: usize,
     deleted_chars: usize,
+    /// Text is kept up to this length (the document's collected-text
+    /// budget); past it runs are still classified.
+    max_out: usize,
 }
 
 impl<'s> OfficeText<'s> {
@@ -571,6 +574,7 @@ impl<'s> OfficeText<'s> {
             shape_depth: None,
             group_depth: 0,
             deleted_chars: 0,
+            max_out: usize::MAX,
         }
     }
 
@@ -588,6 +592,10 @@ impl<'s> OfficeText<'s> {
         }
         p.merge_from(&self.styles.defaults);
         p
+    }
+
+    fn room(&self) -> bool {
+        self.out.len() < self.max_out
     }
 
     fn cell_end(&mut self) {
@@ -717,6 +725,8 @@ impl Handler for OfficeText<'_> {
             (Ns::W, "fldSimple") => {
                 if let Some(instr) = e.attr("instr") {
                     check_field(instr, &self.part, cx);
+                }
+                if let Some(instr) = e.attr("instr").filter(|_| self.room()) {
                     self.newline();
                     self.out.push_str(instr.trim());
                     self.out.push('\n');
@@ -777,14 +787,17 @@ impl Handler for OfficeText<'_> {
             }
             for k in ["descr", "title"] {
                 if let Some(v) = e.attr(k).filter(|v| !v.trim().is_empty()) {
-                    self.newline();
-                    self.out.push_str("alt: ");
-                    self.out.push_str(v.trim());
-                    self.out.push('\n');
                     let n = v.chars().filter(|c| !c.is_whitespace()).count();
                     if let Some((_, why, false)) = self.hidden_shape {
                         cx.hidden_content.add(why, n, self.location.clone());
                     }
+                    if !self.room() {
+                        continue;
+                    }
+                    self.newline();
+                    self.out.push_str("alt: ");
+                    self.out.push_str(v.trim());
+                    self.out.push('\n');
                 }
             }
         }
@@ -798,7 +811,7 @@ impl Handler for OfficeText<'_> {
                 }
             }
             for k in ["alt", "title"] {
-                if let Some(v) = e.attr(k).filter(|v| !v.trim().is_empty()) {
+                if let Some(v) = e.attr(k).filter(|v| !v.trim().is_empty() && self.room()) {
                     self.newline();
                     self.out.push_str("alt: ");
                     self.out.push_str(v.trim());
@@ -929,6 +942,9 @@ impl Handler for OfficeText<'_> {
             // unreachable: ph is empty; kept for clarity
         }
         self.classify(t, cx);
+        if !self.room() {
+            return;
+        }
         if run_text {
             self.out.push_str(t);
         } else {
@@ -946,6 +962,9 @@ impl Handler for OfficeText<'_> {
         let n = t.chars().filter(|c| !c.is_whitespace()).count();
         cx.hidden_content
             .add("XML comment", n, self.location.clone());
+        if !self.room() {
+            return;
+        }
         self.newline();
         self.out.push_str(t.trim());
         self.out.push('\n');
@@ -1041,7 +1060,9 @@ fn office_text(
     };
     let data = archive.read(i, cx)?;
     let mut h = OfficeText::new(part, location, profile, styles);
+    h.max_out = cx.text_room();
     xml::walk(&data, part, true, cx, &mut h)?;
+    cx.use_text(h.out.len());
     Ok((h.out, h.deleted_chars))
 }
 
@@ -1159,11 +1180,24 @@ fn read_shared_strings(
     part: &str,
     cx: &mut Ctx<'_>,
 ) -> Result<Vec<String>, MediaError> {
-    #[derive(Default)]
+    /// Collects the strings while their estimated memory stays within
+    /// `limit` (what is left of the document's parsed-memory budget).
     struct H {
         out: Vec<String>,
         cur: String,
         in_t: bool,
+        heap: usize,
+        limit: usize,
+        over: bool,
+    }
+    impl H {
+        fn held(&self) -> usize {
+            self.out
+                .capacity()
+                .saturating_mul(std::mem::size_of::<String>())
+                .saturating_add(self.heap)
+                .saturating_add(self.cur.capacity())
+        }
     }
     impl Handler for H {
         fn start(&mut self, e: &Start<'_>, _cx: &mut Ctx<'_>) {
@@ -1178,15 +1212,22 @@ fn read_shared_strings(
         fn end(&mut self, ns: Ns, local: &str, _cx: &mut Ctx<'_>) {
             if ns == Ns::S {
                 match local {
-                    "si" => self.out.push(std::mem::take(&mut self.cur)),
+                    "si" if !self.over => {
+                        let mut s = std::mem::take(&mut self.cur);
+                        s.shrink_to_fit();
+                        self.heap = self.heap.saturating_add(s.capacity());
+                        self.out.push(s);
+                        self.over = self.held() > self.limit;
+                    }
                     "t" => self.in_t = false,
                     _ => {}
                 }
             }
         }
         fn text(&mut self, t: &str, _cx: &mut Ctx<'_>) {
-            if self.in_t {
+            if self.in_t && !self.over {
                 self.cur.push_str(t);
+                self.over = self.held() > self.limit;
             }
         }
     }
@@ -1194,13 +1235,49 @@ fn read_shared_strings(
         return Ok(Vec::new());
     };
     let data = archive.read(i, cx)?;
-    let mut h = H::default();
+    let mut h = H {
+        out: Vec::new(),
+        cur: String::new(),
+        in_t: false,
+        heap: 0,
+        limit: cx.parsed_left(),
+        over: false,
+    };
     xml::walk(&data, part, true, cx, &mut h)?;
+    if h.over {
+        // Collection stopped at the budget: refuse (never a partial table).
+        return Err(MediaError::too_large(
+            "parsed_bytes",
+            crate::document::MAX_PARSED_BYTES,
+            crate::document::MAX_PARSED_BYTES.saturating_add(1),
+        ));
+    }
+    // Kept while every sheet is read: charged like other parsed data.
+    h.out.shrink_to_fit();
+    cx.hold(h.held())?;
     Ok(h.out)
+}
+
+/// Bytes of cell text collected for one workbook (all sheets): the
+/// forwarded text is at most `max_text_bytes`, and one shared string can
+/// be referenced by millions of cells. Beyond it cells are still classified
+/// (hidden rows, formats), their text is not built.
+fn sheet_text_budget(cx: &Ctx<'_>) -> usize {
+    cx.cfg.max_text_bytes.saturating_mul(4)
+}
+
+fn visible_chars(s: &str) -> usize {
+    s.chars().filter(|c| !c.is_whitespace()).count()
 }
 
 struct SheetText<'a> {
     shared: &'a [String],
+    /// Non-whitespace characters of each shared string.
+    shared_chars: &'a [usize],
+    /// Bytes of cell text still collected (see [`sheet_text_budget`]).
+    left: usize,
+    /// Non-whitespace characters of every cell, collected or not.
+    chars: usize,
     styles: &'a XlStyles,
     location: String,
     part: String,
@@ -1273,39 +1350,33 @@ impl Handler for SheetText<'_> {
             "f" => self.in_f = false,
             "t" => self.in_is_t = false,
             "c" => {
-                let mut value = match self.cell_t.as_str() {
-                    "s" => self
-                        .v
+                let shared = if self.cell_t == "s" {
+                    self.v
                         .trim()
                         .parse::<usize>()
                         .ok()
-                        .and_then(|i| self.shared.get(i))
-                        .cloned()
-                        .unwrap_or_default(),
-                    "inlineStr" => self.is_text.clone(),
-                    "b" => {
-                        if self.v.trim() == "1" {
-                            "TRUE".into()
-                        } else {
-                            "FALSE".into()
-                        }
-                    }
-                    _ => self.v.trim().to_string(),
+                        .filter(|&i| i < self.shared.len())
+                } else {
+                    None
                 };
-                if !self.f.trim().is_empty() {
-                    if formula_dde(&self.f) {
-                        cx.signal(
-                            "doc.dde",
-                            Severity::High,
-                            format!("DDE formula in {}", short(&self.part)),
-                        );
-                    }
-                    value.push_str(&format!(" [={}]", self.f.trim()));
+                let formula = self.f.trim();
+                if !formula.is_empty() && formula_dde(formula) {
+                    cx.signal(
+                        "doc.dde",
+                        Severity::High,
+                        format!("DDE formula in {}", short(&self.part)),
+                    );
                 }
-                if value.trim().is_empty() {
+                let n = match self.cell_t.as_str() {
+                    "s" => shared.map_or(0, |i| self.shared_chars[i]),
+                    "inlineStr" => visible_chars(&self.is_text),
+                    "b" => 4,
+                    _ => visible_chars(&self.v),
+                } + visible_chars(formula);
+                if n == 0 {
                     return;
                 }
-                let n = value.chars().filter(|c| !c.is_whitespace()).count();
+                self.chars = self.chars.saturating_add(n);
                 let col_hidden = self
                     .hidden_cols
                     .iter()
@@ -1317,6 +1388,25 @@ impl Handler for SheetText<'_> {
                 if let Some(Some(why)) = self.styles.hidden.get(self.cell_s) {
                     cx.hidden.add(why, n, self.location.clone());
                 }
+                if self.left == 0 {
+                    return;
+                }
+                let mut value = match self.cell_t.as_str() {
+                    "s" => shared.map(|i| self.shared[i].clone()).unwrap_or_default(),
+                    "inlineStr" => self.is_text.clone(),
+                    "b" => {
+                        if self.v.trim() == "1" {
+                            "TRUE".into()
+                        } else {
+                            "FALSE".into()
+                        }
+                    }
+                    _ => self.v.trim().to_string(),
+                };
+                if !formula.is_empty() {
+                    value.push_str(&format!(" [={formula}]"));
+                }
+                self.left = self.left.saturating_sub(value.len() + 1);
                 self.row_cells.push(value);
             }
             "row" => {
@@ -1621,6 +1711,8 @@ pub(crate) fn extract(
                 }
                 None => Vec::new(),
             };
+            let shared_chars: Vec<usize> = shared.iter().map(|s| visible_chars(s)).collect();
+            let mut sheet_left = sheet_text_budget(cx);
             let xl_styles = match find("styles") {
                 Some(p) => {
                     done.insert(p.to_ascii_lowercase());
@@ -1705,6 +1797,9 @@ pub(crate) fn extract(
                 let data = archive.read(i, cx)?;
                 let mut h = SheetText {
                     shared: &shared,
+                    shared_chars: &shared_chars,
+                    left: sheet_left,
+                    chars: 0,
                     styles: &xl_styles,
                     location: location.clone(),
                     part: target.clone(),
@@ -1723,7 +1818,8 @@ pub(crate) fn extract(
                     in_is_t: false,
                 };
                 xml::walk(&data, &target, true, cx, &mut h)?;
-                let chars = h.out.chars().filter(|c| !c.is_whitespace()).count();
+                sheet_left = h.left;
+                let chars = h.chars;
                 let label = match state.as_str() {
                     "veryHidden" => {
                         cx.hidden.add("very hidden sheet", chars, location.clone());
@@ -1893,7 +1989,9 @@ pub(crate) fn extract(
         let location = short(&name);
         let data = archive.read(i, cx)?;
         let mut h = OfficeText::new(&name, location, profile, &empty_styles);
+        h.max_out = cx.text_room();
         xml::walk(&data, &name, true, cx, &mut h)?;
+        cx.use_text(h.out.len());
         deleted += h.deleted_chars;
         let text = dedupe_lines(&h.out, &mut seen_lines);
         let _ = file;
@@ -1942,12 +2040,7 @@ pub(crate) fn extract(
         .map(|(i, _)| i)
         .collect();
     media.sort_by(|a, b| archive.entries[*a].name.cmp(&archive.entries[*b].name));
-    let context: String = sections
-        .iter()
-        .flat_map(|s| s.chunks.iter().map(|c| c.text.as_str()))
-        .collect::<Vec<_>>()
-        .join("\n");
-    ocr_package_images(archive, &media, !has_text, cx, &mut sections, &context)?;
+    ocr_package_images(archive, &media, !has_text, cx, &mut sections, "")?;
 
     Ok(Doc {
         label: kind.label().to_string(),

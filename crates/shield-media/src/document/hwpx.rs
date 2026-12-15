@@ -180,11 +180,18 @@ struct SectionText<'a> {
     deleting: bool,
     deleted: usize,
     cells: usize,
+    /// Text (`out` and `params`) is kept up to this length (the document's
+    /// collected-text budget); past it runs are still classified.
+    max_out: usize,
 }
 
 impl SectionText<'_> {
     fn location(&self) -> String {
         short(&self.part)
+    }
+
+    fn room(&self) -> bool {
+        self.out.len() + self.params.len() < self.max_out
     }
 }
 
@@ -217,7 +224,7 @@ impl Handler for SectionText<'_> {
             "rect" | "ellipse" | "polygon" | "arc" | "curve" | "container" | "pic" | "textart"
             | "connectLine" | "line" => {
                 self.backgrounds.push((d, None));
-                if e.local == "textart" {
+                if e.local == "textart" && self.room() {
                     if let Some(t) = e.attr("text") {
                         self.out.push_str(t);
                         self.out.push('\n');
@@ -255,13 +262,13 @@ impl Handler for SectionText<'_> {
             "parameters" => self.in_params = self.in_params.or(Some(d)),
             "stringParam" => self.param_name = e.attr("name").map(str::to_string),
 
-            "listItem" => {
+            "listItem" if self.room() => {
                 if let Some(t) = e.attr("displayText") {
                     self.out.push_str(t);
                     self.out.push('\n');
                 }
             }
-            "btn" | "checkBtn" | "radioBtn" => {
+            "btn" | "checkBtn" | "radioBtn" if self.room() => {
                 if let Some(t) = e.attr("caption") {
                     self.out.push_str(t);
                     self.out.push('\n');
@@ -347,8 +354,10 @@ impl Handler for SectionText<'_> {
                     );
                 }
             }
-            self.params.push_str(t.trim());
-            self.params.push('\n');
+            if self.room() {
+                self.params.push_str(t.trim());
+                self.params.push('\n');
+            }
             return;
         }
         let n = t.chars().filter(|c| !c.is_whitespace()).count();
@@ -377,7 +386,9 @@ impl Handler for SectionText<'_> {
         if self.deleting {
             self.deleted += n;
         }
-        self.out.push_str(t);
+        if self.room() {
+            self.out.push_str(t);
+        }
     }
 
     fn comment(&mut self, t: &str, cx: &mut Ctx<'_>) {
@@ -386,6 +397,9 @@ impl Handler for SectionText<'_> {
         }
         let n = t.chars().filter(|c| !c.is_whitespace()).count();
         cx.hidden_content.add("XML comment", n, self.location());
+        if !self.room() {
+            return;
+        }
         self.out.push('\n');
         self.out.push_str(t.trim());
         self.out.push('\n');
@@ -560,15 +574,19 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, archive: &Archive<'_>) -> Result<Doc, Me
             deleting: false,
             deleted: 0,
             cells: 0,
+            max_out: cx.text_room(),
         };
         let out = if rank < 2 {
             xml::walk(&data, &name, true, cx, &mut h)?;
+            cx.use_text(h.out.len() + h.params.len());
             params.push_str(&h.params);
             deleted += h.deleted;
             h.out
         } else {
             let mut a = AllText::default();
+            a.limit = Some(cx.text_room());
             xml::walk(&data, &name, true, cx, &mut a)?;
+            cx.use_text(a.out.len() + a.comments.len());
             format!("{}{}", a.out, a.comments)
         };
         let title = match rank {

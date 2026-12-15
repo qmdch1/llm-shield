@@ -1,0 +1,192 @@
+//! Tests of the second audit: what parsers hold in memory, and text
+//! locations of the office formats that must be extracted, signalled or
+//! refused.
+
+use super::tests::docs::*;
+use super::tests::{fwd, run, run_cfg, signal};
+use super::DocumentConfig;
+use crate::MediaError;
+
+const S_NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+const R_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+/// An XLSX package with one shared-string table and the given sheets
+/// (`sheetData` contents and extra worksheet elements after it).
+pub(super) fn xlsx(shared: &str, sheets: &[(&str, &str)], extra: &[(&str, &[u8])]) -> Vec<u8> {
+    let ct = content_types(
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+        "xl/workbook.xml",
+        "",
+    );
+    let mut list = String::new();
+    let mut rel_list = vec![(
+        "rIdS".to_string(),
+        "sharedStrings".to_string(),
+        "sharedStrings.xml".to_string(),
+    )];
+    for k in 0..sheets.len() {
+        list.push_str(&format!(
+            r#"<sheet name="S{k}" sheetId="{}" r:id="rId{k}"/>"#,
+            k + 1
+        ));
+        rel_list.push((
+            format!("rId{k}"),
+            "worksheet".into(),
+            format!("worksheets/sheet{k}.xml"),
+        ));
+    }
+    let wb = format!(
+        r#"<?xml version="1.0"?><workbook xmlns="{S_NS}" xmlns:r="{R_NS}"><sheets>{list}</sheets></workbook>"#
+    );
+    let rl: Vec<(&str, &str, &str, bool)> = rel_list
+        .iter()
+        .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str(), false))
+        .collect();
+    let wb_rels = rels(&rl);
+    let ss = format!(r#"<?xml version="1.0"?><sst xmlns="{S_NS}">{shared}</sst>"#);
+    let sheet_xml: Vec<(String, String)> = sheets
+        .iter()
+        .enumerate()
+        .map(|(k, (rows, after))| {
+            (
+                format!("xl/worksheets/sheet{k}.xml"),
+                format!(
+                    r#"<?xml version="1.0"?><worksheet xmlns="{S_NS}" xmlns:r="{R_NS}"><sheetData>{rows}</sheetData>{after}</worksheet>"#
+                ),
+            )
+        })
+        .collect();
+    let root = root_rels("xl/workbook.xml");
+    let mut files: Vec<(&str, &[u8])> = vec![
+        ("[Content_Types].xml", ct.as_bytes()),
+        ("_rels/.rels", root.as_bytes()),
+        ("xl/workbook.xml", wb.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
+        ("xl/sharedStrings.xml", ss.as_bytes()),
+    ];
+    for (n, x) in &sheet_xml {
+        files.push((n.as_str(), x.as_bytes()));
+    }
+    files.extend_from_slice(extra);
+    zip(&files)
+}
+
+/// `len` bytes of pseudo-random lowercase words (stays within the ZIP
+/// ratio limit).
+pub(super) fn noisy(len: usize, seed: u32) -> String {
+    let mut x = seed | 1;
+    let mut s = String::with_capacity(len + 16);
+    while s.len() < len {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        for k in 0..(3 + x % 6) {
+            s.push(char::from(b'a' + ((x >> (k * 4)) % 26) as u8));
+        }
+        s.push(' ');
+    }
+    s
+}
+
+/// A shared string referenced by many cells is not copied once per cell:
+/// cell text is collected up to a bound, the cells are still classified.
+#[test]
+fn xlsx_shared_string_references_are_bounded() {
+    let big = "A".repeat(256 * 1024);
+    let shared = format!("<si><t>{big}</t></si>");
+    let cells = r#"<c t="s"><v>0</v></c>"#.repeat(4000);
+    let rows = format!(r#"<row r="1" hidden="1">{cells}</row>"#);
+    let z = xlsx(&shared, &[(rows.as_str(), "")], &[]);
+    // About 1 GB of cell text if every reference were copied.
+    assert!(z.len() < 512 * 1024, "{}", z.len());
+    let r = run(z, None);
+    let f = fwd(&r);
+    assert!(f.contains("AAAA"), "{}", &f[..200.min(f.len())]);
+    // Every referencing cell is still counted as hidden content.
+    let hc = signal(&r, "doc.hidden_content").expect("hidden row");
+    assert!(
+        hc.detail.contains(&format!("{} chars", 4000 * big.len())),
+        "{}",
+        hc.detail
+    );
+}
+
+/// Shared strings are charged to the parsed-memory budget (a 64 MiB part of
+/// tiny strings holds 2.5 times its size).
+#[test]
+fn xlsx_shared_strings_are_charged() {
+    // Empty strings (24 bytes each), with a comment now and then so that
+    // the part stays within the ZIP ratio limit.
+    let mut shared = String::new();
+    let mut x = 0x2545_f491_u32;
+    for _ in 0..1_000_000 {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        shared.push_str(&format!(
+            "<si/><si/><si/><si/><si/><si/><si/><si/><!--{x:08x}-->"
+        ));
+    }
+    let z = xlsx(
+        &shared,
+        &[(r#"<row r="1"><c t="s"><v>0</v></c></row>"#, "")],
+        &[],
+    );
+    let e = run_cfg(z, None, None, &DocumentConfig::default()).unwrap_err();
+    assert!(
+        matches!(
+            e,
+            MediaError::TooLarge {
+                what: "parsed_bytes",
+                ..
+            }
+        ),
+        "{e}"
+    );
+}
+
+/// Text past the document's collected-text budget is not kept, but it is
+/// still classified: vanished text at the end of a long body is found.
+#[test]
+fn text_past_the_collected_budget_is_still_classified() {
+    let mut body = String::new();
+    let mut k = 0;
+    while body.len() < 5 * 1024 * 1024 {
+        k += 1;
+        body.push_str(&w_p(&noisy(1000, k)));
+    }
+    body.push_str(
+        r#"<w:p><w:r><w:rPr><w:vanish/></w:rPr><w:t>hidden at the very end</w:t></w:r></w:p>"#,
+    );
+    let r = run(docx(&body, &[], &[]), None);
+    assert!(fwd(&r).len() <= 1024 * 1024 + 1, "{}", fwd(&r).len());
+    let h = signal(&r, "doc.hidden_text").expect("hidden text");
+    assert!(h.detail.contains("vanished"), "{}", h.detail);
+    assert!(signal(&r, "doc.text_truncated").is_some());
+}
+
+/// Inspected-only text (never forwarded, read by the detectors) is
+/// bounded like the forwarded text.
+#[test]
+fn inspected_only_text_is_bounded() {
+    let param = noisy(3 * 1024 * 1024, 9);
+    let section = format!(
+        r#"<hp:p><hp:run charPrIDRef="0"><hp:ctrl><hp:fieldBegin type="HYPERLINK"><hp:parameters><hp:stringParam name="Command">{param}</hp:stringParam></hp:parameters></hp:fieldBegin></hp:ctrl><hp:t>visible text</hp:t></hp:run></hp:p>"#
+    );
+    let r = run(super::tests::hwpx(&section, "", &[]), None);
+    let inspected_only: usize = r
+        .extracted_text
+        .iter()
+        .filter(
+            |c| matches!(&c.source, crate::TextSource::Embedded { part, .. } if part == "fields"),
+        )
+        .map(|c| c.text.len())
+        .sum();
+    assert!(
+        (1..=1024 * 1024).contains(&inspected_only),
+        "{inspected_only}"
+    );
+    let t = signal(&r, "doc.text_truncated").expect("truncated");
+    assert!(t.detail.contains("inspected-only"), "{}", t.detail);
+    assert!(fwd(&r).contains("visible text"));
+}

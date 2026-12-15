@@ -103,7 +103,613 @@ fn cases() -> Vec<(&'static str, MediaKind, &'static str, Build)> {
             "ordinary: 500 pages of text, 40 link annotations each",
             pdf_ordinary,
         ),
+        (
+            "docx-4x60m-text",
+            MediaKind::Document,
+            "DOCX: body, header, footer, footnotes of 60 MiB XML text each",
+            docx_big,
+        ),
+        (
+            "xlsx-shared-amplify",
+            MediaKind::Document,
+            "XLSX: one 256 KiB shared string referenced by 4000 cells",
+            xlsx_amplify,
+        ),
+        (
+            "xlsx-60m-shared-tiny",
+            MediaKind::Document,
+            "XLSX: 60 MiB of tiny shared strings",
+            xlsx_tiny_shared,
+        ),
+        (
+            "pptx-500-slides",
+            MediaKind::Document,
+            "PPTX: 500 slides of 0.5 MiB XML text each",
+            pptx_big,
+        ),
+        (
+            "odt-4x60m-text",
+            MediaKind::Document,
+            "ODT: content, styles, meta, settings of 60 MiB XML text each",
+            odt_big,
+        ),
+        (
+            "hwpx-4x60m-text",
+            MediaKind::Document,
+            "HWPX: four sections of 60 MiB XML text each",
+            hwpx_big,
+        ),
+        (
+            "rtf-20m",
+            MediaKind::Document,
+            "RTF: 20 MiB of text and hex picture data in nested groups",
+            rtf_big,
+        ),
+        (
+            "eml-nested-3",
+            MediaKind::Document,
+            "EML: three nested messages, the innermost with a DOCX of 4x60 MiB XML",
+            eml_nested,
+        ),
+        (
+            "png-rgba8-40mpx",
+            MediaKind::Image,
+            "PNG RGBA 8-bit 8192 x 4882 (40 Mpx)",
+            || png(8192, 4882, true, false),
+        ),
+        (
+            "png-rgba16-32mpx",
+            MediaKind::Image,
+            "PNG RGBA 16-bit 8192 x 4096 (the 256 MiB allocation limit)",
+            || png(8192, 4096, true, true),
+        ),
+        ("jpeg-40mpx", MediaKind::Image, "JPEG 8192 x 4882", jpeg_big),
+        (
+            "gif-16-frames-40mpx",
+            MediaKind::Image,
+            "GIF: 16 frames of 8192 x 4882",
+            gif_big,
+        ),
+        (
+            "tiff-16-pages-40mpx",
+            MediaKind::Image,
+            "TIFF: 16 pages of 8192 x 4882 RGBA (Deflate)",
+            tiff_big,
+        ),
+        (
+            "webp-40mpx",
+            MediaKind::Image,
+            "WebP lossless 8192 x 4882 RGBA",
+            webp_big,
+        ),
+        (
+            "pdf-scanned-jbig2-16",
+            MediaKind::Document,
+            "PDF: 16 scanned pages, JBIG2 (MMR) 8192 x 4882 each",
+            || pdf_scanned("JBIG2Decode", 16),
+        ),
+        (
+            "pdf-scanned-ccitt-16",
+            MediaKind::Document,
+            "PDF: 16 scanned pages, CCITT G4 8192 x 4882 each",
+            || pdf_scanned("CCITTFaxDecode", 16),
+        ),
+        (
+            "pdf-scanned-jpeg-16",
+            MediaKind::Document,
+            "PDF: 16 scanned pages, JPEG 8192 x 4882 each",
+            || pdf_scanned("DCTDecode", 16),
+        ),
     ]
+}
+
+// ------------------------------------------------------------ text inputs
+
+/// Pseudo-random words (keeps XML parts within the ZIP ratio limit).
+fn words(len: usize, seed: u32) -> String {
+    const W: [&str; 16] = [
+        "revenue",
+        "보고서",
+        "quarter",
+        "notes",
+        "회의",
+        "budget",
+        "draft",
+        "계약",
+        "summary",
+        "plan",
+        "결과",
+        "figure",
+        "table",
+        "검토",
+        "review",
+        "data",
+    ];
+    let mut x = seed | 1;
+    let mut s = String::with_capacity(len + 16);
+    while s.len() < len {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        s.push_str(W[(x & 15) as usize]);
+        s.push_str(&format!("{} ", x % 997));
+    }
+    s
+}
+
+/// `n` bytes of XML elements `<open>words</close>`: a 16 KiB block
+/// repeated with one fresh element each time (compresses about 50:1,
+/// within the ZIP ratio limit).
+fn xml_text(n: usize, open: &str, close: &str, seed: u32) -> String {
+    let element = |k: u32| format!("{open}{}{close}", words(200, k));
+    let mut block = String::new();
+    let mut k = seed.wrapping_mul(7919);
+    while block.len() < 16 * 1024 {
+        k = k.wrapping_add(1);
+        block.push_str(&element(k));
+    }
+    let mut s = String::with_capacity(n + 2 * block.len());
+    while s.len() < n {
+        k = k.wrapping_add(1);
+        s.push_str(&block);
+        s.push_str(&element(k));
+    }
+    s
+}
+
+const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+
+fn docx_big() -> Vec<u8> {
+    let body = |seed| {
+        format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}"><w:body>{}</w:body></w:document>"#,
+            xml_text(60 * MIB, "<w:p><w:r><w:t>", "</w:t></w:r></w:p>", seed)
+        )
+    };
+    let hdr = |root: &str, seed| {
+        format!(
+            r#"<?xml version="1.0"?><w:{root} xmlns:w="{W_NS}">{}</w:{root}>"#,
+            xml_text(60 * MIB, "<w:p><w:r><w:t>", "</w:t></w:r></w:p>", seed)
+        )
+    };
+    let ct = docs::content_types(
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+        "word/document.xml",
+        "",
+    );
+    let rels = docs::rels(&[
+        ("rId1", "header", "header1.xml", false),
+        ("rId2", "footer", "footer1.xml", false),
+        ("rId3", "footnotes", "footnotes.xml", false),
+    ]);
+    let (b, h, f, n) = (body(1), hdr("hdr", 2), hdr("ftr", 3), hdr("footnotes", 4));
+    docs::zip(&[
+        ("[Content_Types].xml", ct.as_bytes()),
+        (
+            "_rels/.rels",
+            docs::root_rels("word/document.xml").as_bytes(),
+        ),
+        ("word/document.xml", b.as_bytes()),
+        ("word/_rels/document.xml.rels", rels.as_bytes()),
+        ("word/header1.xml", h.as_bytes()),
+        ("word/footer1.xml", f.as_bytes()),
+        ("word/footnotes.xml", n.as_bytes()),
+    ])
+}
+
+const S_NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+
+fn xlsx(shared: &str, sheets: &[String]) -> Vec<u8> {
+    let ct = docs::content_types(
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+        "xl/workbook.xml",
+        "",
+    );
+    let mut list = String::new();
+    let mut rels = vec![(
+        "rIdS".to_string(),
+        "sharedStrings".to_string(),
+        "sharedStrings.xml".to_string(),
+    )];
+    for k in 0..sheets.len() {
+        let _ = write!(
+            list,
+            r#"<sheet name="S{k}" sheetId="{}" r:id="rId{k}"/>"#,
+            k + 1
+        );
+        rels.push((
+            format!("rId{k}"),
+            "worksheet".into(),
+            format!("worksheets/sheet{k}.xml"),
+        ));
+    }
+    let wb = format!(
+        r#"<?xml version="1.0"?><workbook xmlns="{S_NS}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>{list}</sheets></workbook>"#
+    );
+    let rl: Vec<(&str, &str, &str, bool)> = rels
+        .iter()
+        .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str(), false))
+        .collect();
+    let wb_rels = docs::rels(&rl);
+    let ss = format!(r#"<?xml version="1.0"?><sst xmlns="{S_NS}">{shared}</sst>"#);
+    let xml: Vec<(String, String)> = sheets
+        .iter()
+        .enumerate()
+        .map(|(k, rows)| {
+            (
+                format!("xl/worksheets/sheet{k}.xml"),
+                format!(r#"<?xml version="1.0"?><worksheet xmlns="{S_NS}"><sheetData>{rows}</sheetData></worksheet>"#),
+            )
+        })
+        .collect();
+    let root = docs::root_rels("xl/workbook.xml");
+    let mut files: Vec<(&str, &[u8])> = vec![
+        ("[Content_Types].xml", ct.as_bytes()),
+        ("_rels/.rels", root.as_bytes()),
+        ("xl/workbook.xml", wb.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
+        ("xl/sharedStrings.xml", ss.as_bytes()),
+    ];
+    for (n, x) in &xml {
+        files.push((n.as_str(), x.as_bytes()));
+    }
+    docs::zip(&files)
+}
+
+fn xlsx_amplify() -> Vec<u8> {
+    let shared = format!("<si><t>{}</t></si>", words(256 * 1024, 7));
+    let cells = r#"<c t="s"><v>0</v></c>"#.repeat(4000);
+    xlsx(&shared, &[format!(r#"<row r="1">{cells}</row>"#)])
+}
+
+fn xlsx_tiny_shared() -> Vec<u8> {
+    let mut shared = String::new();
+    let mut x = 0x2545_f491_u32;
+    while shared.len() < 60 * MIB {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        let _ = write!(
+            shared,
+            "<si/><si/><si/><si/><si/><si/><si/><si/><!--{x:08x}-->"
+        );
+    }
+    xlsx(
+        &shared,
+        &[r#"<row r="1"><c t="s"><v>0</v></c></row>"#.to_string()],
+    )
+}
+
+fn pptx_big() -> Vec<u8> {
+    let ct = docs::content_types(
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml",
+        "ppt/presentation.xml",
+        "",
+    );
+    let a = "http://schemas.openxmlformats.org/drawingml/2006/main";
+    let pns = "http://schemas.openxmlformats.org/presentationml/2006/main";
+    let r = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let mut ids = String::new();
+    let mut rels = Vec::new();
+    let mut slides = Vec::new();
+    for k in 0..500 {
+        let _ = write!(ids, r#"<p:sldId id="{}" r:id="rId{k}"/>"#, 256 + k);
+        rels.push((format!("rId{k}"), format!("slides/slide{k}.xml")));
+        slides.push((
+            format!("ppt/slides/slide{k}.xml"),
+            format!(
+                r#"<?xml version="1.0"?><p:sld xmlns:p="{pns}" xmlns:a="{a}"><p:cSld><p:spTree><p:sp><p:txBody>{}</p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+                xml_text(MIB / 2, "<a:p><a:r><a:t>", "</a:t></a:r></a:p>", k)
+            ),
+        ));
+    }
+    let pres = format!(
+        r#"<?xml version="1.0"?><p:presentation xmlns:p="{pns}" xmlns:r="{r}"><p:sldIdLst>{ids}</p:sldIdLst></p:presentation>"#
+    );
+    let rl: Vec<(&str, &str, &str, bool)> = rels
+        .iter()
+        .map(|(a, b)| (a.as_str(), "slide", b.as_str(), false))
+        .collect();
+    let prels = docs::rels(&rl);
+    let root = docs::root_rels("ppt/presentation.xml");
+    let mut files: Vec<(&str, &[u8])> = vec![
+        ("[Content_Types].xml", ct.as_bytes()),
+        ("_rels/.rels", root.as_bytes()),
+        ("ppt/presentation.xml", pres.as_bytes()),
+        ("ppt/_rels/presentation.xml.rels", prels.as_bytes()),
+    ];
+    for (n, x) in &slides {
+        files.push((n.as_str(), x.as_bytes()));
+    }
+    docs::zip(&files)
+}
+
+fn odt_big() -> Vec<u8> {
+    let office = "urn:oasis:names:tc:opendocument:xmlns:office:1.0";
+    let text = "urn:oasis:names:tc:opendocument:xmlns:text:1.0";
+    let part = |root: &str, seed| {
+        format!(
+            r#"<?xml version="1.0"?><office:{root} xmlns:office="{office}" xmlns:text="{text}"><office:body><office:text>{}</office:text></office:body></office:{root}>"#,
+            xml_text(60 * MIB, "<text:p>", "</text:p>", seed)
+        )
+    };
+    let (c, s, m, g) = (
+        part("document-content", 1),
+        part("document-styles", 2),
+        part("document-meta", 3),
+        part("document-settings", 4),
+    );
+    docs::zip(&[
+        ("mimetype", b"application/vnd.oasis.opendocument.text"),
+        ("content.xml", c.as_bytes()),
+        ("styles.xml", s.as_bytes()),
+        ("meta.xml", m.as_bytes()),
+        ("settings.xml", g.as_bytes()),
+    ])
+}
+
+fn hwpx_big() -> Vec<u8> {
+    let hp = "xmlns:hp=\"http://www.hancom.co.kr/hwpml/2011/paragraph\" xmlns:hs=\"http://www.hancom.co.kr/hwpml/2011/section\" xmlns:hh=\"http://www.hancom.co.kr/hwpml/2011/head\"";
+    let header = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><hh:head {hp}><hh:refList><hh:charProperties><hh:charPr id=\"0\" height=\"1000\" textColor=\"#000000\"/></hh:charProperties></hh:refList></hh:head>");
+    let secs: Vec<(String, String)> = (0..4)
+        .map(|k| {
+            (
+                format!("Contents/section{k}.xml"),
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><hs:sec {hp}>{}</hs:sec>",
+                    xml_text(
+                        60 * MIB,
+                        "<hp:p><hp:run charPrIDRef=\"0\"><hp:t>",
+                        "</hp:t></hp:run></hp:p>",
+                        k
+                    )
+                ),
+            )
+        })
+        .collect();
+    let items: String = (0..4)
+        .map(|k| format!("<opf:item id=\"section{k}\" href=\"Contents/section{k}.xml\" media-type=\"application/xml\"/>"))
+        .collect();
+    let hpf = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><opf:package xmlns:opf=\"http://www.idpf.org/2007/opf/\"><opf:manifest>{items}</opf:manifest><opf:spine>{}</opf:spine></opf:package>", (0..4).map(|k| format!("<opf:itemref idref=\"section{k}\"/>")).collect::<String>());
+    let mut files: Vec<(&str, &[u8])> = vec![
+        ("mimetype", b"application/hwp+zip"),
+        ("Contents/header.xml", header.as_bytes()),
+        ("Contents/content.hpf", hpf.as_bytes()),
+    ];
+    for (n, x) in &secs {
+        files.push((n.as_str(), x.as_bytes()));
+    }
+    docs::zip(&files)
+}
+
+fn rtf_big() -> Vec<u8> {
+    let mut body = String::new();
+    let mut k = 0;
+    while body.len() < 19 * MIB {
+        k += 1;
+        let _ = write!(
+            body,
+            "{{\\par {} {{\\b {}}}}}",
+            words(2000, k),
+            words(200, k + 7)
+        );
+        if k % 50 == 0 {
+            body.push_str("{\\*\\shppict{\\pict\\pngblip ");
+            body.push_str(&"89504e47".repeat(4096));
+            body.push_str("}}");
+        }
+    }
+    docs::rtf(&body)
+}
+
+fn b64(b: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(b.len() * 4 / 3 + b.len() / 54 * 2 + 8);
+    for (i, c) in b.chunks(3).enumerate() {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for k in 0..4 {
+            if k <= c.len() {
+                s.push(A[(n >> (18 - 6 * k)) as usize & 63] as char);
+            } else {
+                s.push('=');
+            }
+        }
+        if i % 19 == 18 {
+            s.push_str("\r\n");
+        }
+    }
+    s
+}
+
+fn eml_nested() -> Vec<u8> {
+    let docx = docx_big();
+    let mut inner = format!(
+        "From: a@example.com\r\nSubject: level 3\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\n{}\r\n--b\r\nContent-Type: application/vnd.openxmlformats-officedocument.wordprocessingml.document; name=\"a.docx\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n--b--\r\n",
+        words(MIB, 1),
+        b64(&docx)
+    );
+    for level in (1..3).rev() {
+        inner = format!(
+            "From: a@example.com\r\nSubject: level {level}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b{level}\"\r\n\r\n--b{level}\r\nContent-Type: text/plain\r\n\r\n{}\r\n--b{level}\r\nContent-Type: message/rfc822\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n--b{level}--\r\n",
+            words(MIB, level),
+            b64(inner.as_bytes())
+        );
+    }
+    inner.into_bytes()
+}
+
+// ------------------------------------------------------------ image inputs
+
+/// White with black bars (some text-like structure for the detector).
+fn pattern(w: u32, h: u32, x: u32, y: u32) -> bool {
+    let _ = (w, h);
+    (y / 24).is_multiple_of(3) && !(x / 9).is_multiple_of(4) && (x / 400).is_multiple_of(2)
+}
+
+fn png(w: u32, h: u32, alpha: bool, sixteen: bool) -> Vec<u8> {
+    use image::ImageEncoder as _;
+    let ch = if alpha { 4 } else { 3 };
+    let bps = if sixteen { 2 } else { 1 };
+    let mut px = vec![255u8; (w * h) as usize * ch * bps];
+    for y in 0..h {
+        for x in 0..w {
+            if pattern(w, h, x, y) {
+                let o = ((y * w + x) as usize * ch) * bps;
+                px[o..o + 3 * bps].fill(0);
+            }
+        }
+    }
+    let ty = match (alpha, sixteen) {
+        (true, true) => image::ExtendedColorType::Rgba16,
+        (true, false) => image::ExtendedColorType::Rgba8,
+        (false, true) => image::ExtendedColorType::Rgb16,
+        (false, false) => image::ExtendedColorType::Rgb8,
+    };
+    let mut out = Vec::new();
+    image::codecs::png::PngEncoder::new_with_quality(
+        &mut out,
+        image::codecs::png::CompressionType::Best,
+        image::codecs::png::FilterType::Sub,
+    )
+    .write_image(&px, w, h, ty)
+    .expect("png");
+    out
+}
+
+fn rgb(w: u32, h: u32) -> Vec<u8> {
+    let mut px = vec![255u8; (w * h * 3) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            if pattern(w, h, x, y) {
+                let o = ((y * w + x) * 3) as usize;
+                px[o..o + 3].fill(0);
+            }
+        }
+    }
+    px
+}
+
+fn jpeg_big() -> Vec<u8> {
+    use image::ImageEncoder as _;
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 50)
+        .write_image(&rgb(8192, 4882), 8192, 4882, image::ExtendedColorType::Rgb8)
+        .expect("jpeg");
+    out
+}
+
+fn gif_big() -> Vec<u8> {
+    let (w, h) = (8192u16, 4882u16);
+    let mut out = Vec::new();
+    {
+        let mut e = image::codecs::gif::GifEncoder::new(&mut out);
+        let px = rgb(u32::from(w), u32::from(h));
+        let mut rgba = Vec::with_capacity(px.len() / 3 * 4);
+        for p in px.chunks(3) {
+            rgba.extend_from_slice(&[p[0], p[1], p[2], 255]);
+        }
+        let img = image::RgbaImage::from_raw(u32::from(w), u32::from(h), rgba).expect("img");
+        for k in 0..16u32 {
+            let mut f = img.clone();
+            f.put_pixel(k, 0, image::Rgba([k as u8, 0, 0, 255]));
+            e.encode_frame(image::Frame::new(f)).expect("frame");
+        }
+    }
+    out
+}
+
+fn tiff_big() -> Vec<u8> {
+    use tiff::encoder::{colortype, Compression, DeflateLevel, TiffEncoder};
+    let (w, h) = (8192u32, 4882u32);
+    let px = rgb(w, h);
+    let mut rgba = Vec::with_capacity(px.len() / 3 * 4);
+    for p in px.chunks(3) {
+        rgba.extend_from_slice(&[p[0], p[1], p[2], 255]);
+    }
+    let mut out = std::io::Cursor::new(Vec::new());
+    {
+        let mut enc = TiffEncoder::new(&mut out)
+            .expect("tiff")
+            .with_compression(Compression::Deflate(DeflateLevel::Best));
+        for _ in 0..16 {
+            enc.write_image::<colortype::RGBA8>(w, h, &rgba)
+                .expect("page");
+        }
+    }
+    out.into_inner()
+}
+
+fn webp_big() -> Vec<u8> {
+    use image::ImageEncoder as _;
+    let (w, h) = (8192u32, 4882u32);
+    let px = rgb(w, h);
+    let mut rgba = Vec::with_capacity(px.len() / 3 * 4);
+    for p in px.chunks(3) {
+        rgba.extend_from_slice(&[p[0], p[1], p[2], 255]);
+    }
+    let mut out = Vec::new();
+    image::codecs::webp::WebPEncoder::new_lossless(&mut out)
+        .write_image(&rgba, w, h, image::ExtendedColorType::Rgba8)
+        .expect("webp");
+    out
+}
+
+/// A PDF of `n` pages, each one image of 8192 x 4882 1-bit (JBIG2 MMR /
+/// CCITT G4: all white rows) or 8-bit RGB JPEG.
+fn pdf_scanned(filter: &str, n: usize) -> Vec<u8> {
+    let (w, h) = (8192u32, 4882u32);
+    let (dict, data) = match filter {
+        "DCTDecode" => (docs::jpeg_dict(w, h), jpeg_big()),
+        "CCITTFaxDecode" => (
+            format!("/Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns {w} /Rows {h} /BlackIs1 false >>"),
+            g4_white(h),
+        ),
+        _ => {
+            // Embedded JBIG2 page: page information + an immediate generic
+            // region coded with MMR (G4 rows).
+            let mut seg = Vec::new();
+            let mut pi = Vec::new();
+            pi.extend_from_slice(&w.to_be_bytes());
+            pi.extend_from_slice(&h.to_be_bytes());
+            pi.extend_from_slice(&[0; 8]);
+            pi.push(0);
+            pi.extend_from_slice(&[0, 0]);
+            seg.extend_from_slice(&0u32.to_be_bytes());
+            seg.extend_from_slice(&[48, 0, 1]);
+            seg.extend_from_slice(&(pi.len() as u32).to_be_bytes());
+            seg.extend_from_slice(&pi);
+            let g4 = g4_white(h);
+            let mut gr = Vec::new();
+            gr.extend_from_slice(&w.to_be_bytes());
+            gr.extend_from_slice(&h.to_be_bytes());
+            gr.extend_from_slice(&[0; 8]);
+            gr.push(0);
+            gr.push(1);
+            gr.extend_from_slice(&g4);
+            seg.extend_from_slice(&1u32.to_be_bytes());
+            seg.extend_from_slice(&[38, 0, 1]);
+            seg.extend_from_slice(&(gr.len() as u32).to_be_bytes());
+            seg.extend_from_slice(&gr);
+            (
+                format!("/Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode"),
+                seg,
+            )
+        }
+    };
+    let images: Vec<(String, Vec<u8>)> = (0..n).map(|_| (dict.clone(), data.clone())).collect();
+    docs::scanned_pdf(&images, "")
+}
+
+/// CCITT G4 rows that repeat the (white) reference line: one vertical-0
+/// code (`1`) per row.
+fn g4_white(rows: u32) -> Vec<u8> {
+    let bits = rows as usize;
+    let mut out = vec![0xFFu8; bits.div_ceil(8)];
+    // EOFB.
+    out.extend_from_slice(&[0x00, 0x10, 0x01]);
+    out
 }
 
 // ------------------------------------------------------------ PDF inputs

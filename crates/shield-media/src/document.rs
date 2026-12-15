@@ -419,6 +419,16 @@ pub(crate) const MAX_NESTED_DEPTH: u32 = 3;
 /// `inbound.media.inspect.document.max_parsed_mb`.
 pub(crate) const MAX_PARSED_BYTES: u64 = 128 * 1024 * 1024;
 
+/// Text one document collects from its parts, as a multiple of
+/// [`DocumentConfig::max_text_bytes`]: the forwarded text is at most
+/// `max_text_bytes` (sections in document order), so text far beyond it
+/// could never be forwarded or inspected, and holding it (256 MiB of XML
+/// is 256 MiB of text) is what made one inspection need hundreds of
+/// megabytes. Text past the budget is still classified (hidden text,
+/// signals); it is not kept. Inspected-only text is bounded at
+/// `max_text_bytes` in [`Ctx::finish`].
+const COLLECTED_TEXT_FACTOR: usize = 4;
+
 /// Document inspection state.
 #[derive(Debug)]
 pub(crate) struct DocumentEngine {
@@ -733,6 +743,8 @@ pub(crate) struct Ctx<'a> {
     inflated: u64,
     /// Estimated bytes of parsed structures held ([`MAX_PARSED_BYTES`]).
     parsed: u64,
+    /// Bytes of part text still collected ([`COLLECTED_TEXT_FACTOR`]).
+    text_left: usize,
     ocr: &'a OcrFn<'a>,
     ocr_time: Duration,
     ocr_passes: Vec<PassStat>,
@@ -774,6 +786,7 @@ impl<'a> Ctx<'a> {
             hidden_content: Tally::default(),
             inflated: 0,
             parsed: 0,
+            text_left: cfg.max_text_bytes.saturating_mul(COLLECTED_TEXT_FACTOR),
             ocr,
             ocr_time: Duration::ZERO,
             ocr_passes: Vec::new(),
@@ -821,6 +834,17 @@ impl<'a> Ctx<'a> {
             ));
         }
         Ok(())
+    }
+
+    /// Bytes of part text the document may still collect (see
+    /// [`COLLECTED_TEXT_FACTOR`]); extractors stop building text at it.
+    pub(crate) fn text_room(&self) -> usize {
+        self.text_left
+    }
+
+    /// Accounts `n` bytes of collected part text.
+    pub(crate) fn use_text(&mut self, n: usize) {
+        self.text_left = self.text_left.saturating_sub(n);
     }
 
     /// Estimated bytes of parsed structures held so far.
@@ -1026,6 +1050,8 @@ impl<'a> Ctx<'a> {
         let mut forward = header;
         let mut extracted = Vec::new();
         let mut inspected_only = Vec::new();
+        let mut inspected_only_bytes = 0usize;
+        let mut inspected_dropped = 0usize;
         let mut truncated_at: Option<usize> = None;
         let mut dropped = 0usize;
         let mut sections = 0usize;
@@ -1034,7 +1060,21 @@ impl<'a> Ctx<'a> {
                 continue;
             }
             if !section.forward {
-                inspected_only.extend(section.chunks);
+                // Inspected, never forwarded: bounded like the forwarded
+                // text (the detectors read all of it).
+                for mut c in section.chunks {
+                    let room = max.saturating_sub(inspected_only_bytes);
+                    if c.text.len() > room {
+                        let cut = floor_char_boundary(&c.text, room);
+                        inspected_dropped += c.text.len() - cut;
+                        c.text.truncate(cut);
+                    }
+                    if c.text.trim().is_empty() {
+                        continue;
+                    }
+                    inspected_only_bytes += c.text.len();
+                    inspected_only.push(c);
+                }
                 continue;
             }
             sections += 1;
@@ -1079,6 +1119,16 @@ impl<'a> Ctx<'a> {
                 ),
             );
         }
+        if inspected_dropped > 0 {
+            self.signal(
+                "doc.text_truncated",
+                Severity::Low,
+                format!(
+                    "inspected-only text (never forwarded) cut at {max} bytes; {inspected_dropped} bytes dropped"
+                ),
+            );
+        }
+
         if !self.hidden.is_empty() {
             let d = self.hidden.detail();
             self.signal("doc.hidden_text", Severity::High, d);
@@ -1235,6 +1285,8 @@ pub(crate) fn test_ctx_deadline<R>(deadline: Deadline, f: impl FnOnce(&mut Ctx<'
 mod mutation_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_audit;
 #[cfg(test)]
 mod tests_legacy;
 #[cfg(test)]

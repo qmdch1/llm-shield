@@ -231,6 +231,13 @@ pub(crate) fn walk(
     cx: &mut Ctx<'_>,
     h: &mut dyn Handler,
 ) -> Result<(), MediaError> {
+    // UTF-8 parts are read in place (a copy would double what a large
+    // part holds).
+    if !(xml.starts_with(b"\xFF\xFE") || xml.starts_with(b"\xFE\xFF")) {
+        let body = xml.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(xml);
+        let s = std::str::from_utf8(body).map_err(|_| bad(part, "not UTF-8"))?;
+        return walk_str(s, part, package, cx, h);
+    }
     let s = decode(xml, part)?;
     walk_str(&s, part, package, cx, h)
 }
@@ -373,6 +380,15 @@ pub(crate) struct AllText {
     pub out: String,
     pub comments: String,
     line_open: bool,
+    /// Most bytes kept in `out` and `comments` together (`None`: all).
+    pub limit: Option<usize>,
+}
+
+impl AllText {
+    fn room(&self) -> bool {
+        self.limit
+            .is_none_or(|l| self.out.len() + self.comments.len() < l)
+    }
 }
 
 impl Handler for AllText {
@@ -386,7 +402,7 @@ impl Handler for AllText {
     }
 
     fn text(&mut self, t: &str, _cx: &mut Ctx<'_>) {
-        if t.trim().is_empty() {
+        if t.trim().is_empty() || !self.room() {
             return;
         }
         self.out.push_str(t.trim());
@@ -394,7 +410,7 @@ impl Handler for AllText {
     }
 
     fn comment(&mut self, t: &str, _cx: &mut Ctx<'_>) {
-        if !t.trim().is_empty() {
+        if !t.trim().is_empty() && self.room() {
             self.comments.push_str(t.trim());
             self.comments.push('\n');
         }
