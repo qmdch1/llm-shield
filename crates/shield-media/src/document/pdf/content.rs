@@ -127,7 +127,9 @@ pub(crate) struct InvisibleRun {
 /// Interpreter environment shared across pages.
 pub(crate) struct Env<'s, 'a> {
     pub store: &'s Store<'a>,
-    pub fonts: RefCell<HashMap<usize, Rc<Font>>>,
+    /// Loaded fonts by (direct dictionary?, entry index or dictionary
+    /// address); each is charged to the parsed-memory budget once.
+    pub fonts: RefCell<HashMap<(bool, usize), Rc<Font>>>,
     pub ocg_off: HashSet<u32>,
     pub interpreted: RefCell<HashSet<usize>>,
     pub ops: Cell<u64>,
@@ -147,6 +149,11 @@ pub(crate) const MAX_IMAGE_USES: usize = 1024;
 pub(crate) const MAX_INVISIBLE_RUNS: usize = 16_384;
 /// Bytes of inline image data copied per page (each `BI` copies its data).
 const MAX_INLINE_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+/// Estimated bytes of the operands between two operators (arrays,
+/// dictionaries and strings; a `TJ` array of a whole page is a few
+/// kilobytes). More refuses the document (`parsed_bytes`): operands are
+/// kept until their operator runs.
+const MAX_OPERAND_BYTES: usize = 16 * 1024 * 1024;
 /// Bytes of operand data (shown strings, form content, inline images)
 /// processed between two deadline checks: one operator can carry megabytes,
 /// so counting operators alone leaves seconds between checks.
@@ -402,28 +409,39 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
         store.dict(res.get(cat)?)?.get(name).cloned()
     }
 
-    fn font(&self, res: &Dict, name: &[u8], cx: &mut Ctx<'_>) -> Rc<Font> {
+    fn font(&self, res: &Dict, name: &[u8], cx: &mut Ctx<'_>) -> Result<Rc<Font>, MediaError> {
         let store = self.env.store;
         let Some(fo) = store
             .dict(res.get(b"Font").unwrap_or(&Obj::Null))
             .and_then(|d| d.get(name))
         else {
-            return Rc::new(Font::fallback());
+            return Ok(Rc::new(Font::fallback()));
         };
-        let idx = store.ref_index(fo);
-        if let Some(i) = idx {
-            if let Some(f) = self.env.fonts.borrow().get(&i) {
-                return f.clone();
-            }
+        match store.dict(fo) {
+            Some(fd) => self.load_font(fd, store.ref_index(fo), cx),
+            None => Ok(Rc::new(Font::fallback())),
         }
-        let Some(fd) = store.dict(fo) else {
-            return Rc::new(Font::fallback());
+    }
+
+    /// The font of `fd` (entry `idx` when it is an indirect object), loaded
+    /// once per document and charged to the parsed-memory budget.
+    fn load_font(
+        &self,
+        fd: &Dict,
+        idx: Option<usize>,
+        cx: &mut Ctx<'_>,
+    ) -> Result<Rc<Font>, MediaError> {
+        let key = match idx {
+            Some(i) => (false, i),
+            None => (true, std::ptr::from_ref(fd) as usize),
         };
-        let f = Rc::new(Font::load(store, fd, cx));
-        if let Some(i) = idx {
-            self.env.fonts.borrow_mut().insert(i, f.clone());
+        if let Some(f) = self.env.fonts.borrow().get(&key) {
+            return Ok(f.clone());
         }
-        f
+        let f = Rc::new(Font::load(self.env.store, fd, cx));
+        cx.hold(f.cost())?;
+        self.env.fonts.borrow_mut().insert(key, f.clone());
+        Ok(f)
     }
 
     fn colour_space(&self, res: &Dict, name: &[u8]) -> Cs {
@@ -479,6 +497,7 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
         &mut self,
         gs: &GState,
         text: &str,
+        n: usize,
         bbox: Rect,
         size: f64,
         squeezed: bool,
@@ -488,7 +507,6 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
         if !self.check_hidden {
             return;
         }
-        let n = text.chars().filter(|c| !c.is_whitespace()).count();
         if n == 0 {
             return;
         }
@@ -561,16 +579,22 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
     #[allow(clippy::too_many_arguments)]
     fn show(&mut self, gs: &GState, tm: &mut Matrix, s: &[u8], cx: &mut Ctx<'_>) {
         let font = gs.font.clone().unwrap_or_else(|| Rc::new(Font::fallback()));
-        let glyphs = font.decode(s);
         let fs = gs.size;
         let th = gs.th;
+        // Text is laid out and kept while the page-text budget lasts; past
+        // it only positions and character counts are kept (what the
+        // hidden-text checks need).
+        let mut left = self.env.text_left.get();
+        let keep_text = left > 0;
         let mut run = String::new();
+        let mut chars = 0usize;
         let mut first: Option<(f64, f64)> = None;
         let mut last = (0.0, 0.0);
         let mut size_eff = 0.0;
         let mut squeezed = th.abs() < 0.05;
-        let collect = self.env.text_left.get() > 0;
-        for g in glyphs {
+        let mut unmapped = 0usize;
+        let vertical = font.vertical;
+        font.decode_each(s, &mut |g| {
             let trm = mul([fs * th, 0.0, 0.0, fs, 0.0, gs.rise], mul(*tm, gs.ctm));
             let start = apply(trm, 0.0, 0.0);
             let hlen = (trm[0] * trm[0] + trm[1] * trm[1]).sqrt();
@@ -584,7 +608,7 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
             } else {
                 (1.0, 0.0)
             };
-            let (tx, ty) = if font.vertical {
+            let (tx, ty) = if vertical {
                 (0.0, -(fs + gs.tc + if g.is_space { gs.tw } else { 0.0 }))
             } else {
                 (
@@ -596,25 +620,21 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
             let trm2 = mul([fs * th, 0.0, 0.0, fs, 0.0, gs.rise], mul(*tm, gs.ctm));
             let end = apply(trm2, 0.0, 0.0);
             if !g.mapped {
-                self.unmapped += 1;
+                unmapped += 1;
             }
-            if collect {
+            chars += g.text.chars().filter(|c| !c.is_whitespace()).count();
+            if left > 0 {
                 self.out.glyph(&g.text, start, end, dir, vlen);
+                run.push_str(&g.text);
+                left = left.saturating_sub(g.text.len());
             }
-            run.push_str(&g.text);
             if first.is_none() {
                 first = Some(start);
             }
             last = end;
-            // Height along the normal for the bbox.
-            let _ = (start, dir);
-        }
-        if collect {
-            let used = run.len();
-            self.env
-                .text_left
-                .set(self.env.text_left.get().saturating_sub(used));
-        }
+        });
+        self.unmapped += unmapped;
+        self.env.text_left.set(left);
         let Some(f) = first else { return };
         let trm = mul([fs * th, 0.0, 0.0, fs, 0.0, gs.rise], mul(*tm, gs.ctm));
         let up = apply([trm[0], trm[1], trm[2], trm[3], 0.0, 0.0], 0.0, 1.0);
@@ -625,7 +645,7 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
             (last.0 + up.0, last.1 + up.1),
         ];
         let bbox = bbox_of(&pts);
-        self.classify(gs, &run, bbox, size_eff, squeezed, collect, cx);
+        self.classify(gs, &run, chars, bbox, size_eff, squeezed, keep_text, cx);
     }
 
     /// Accounts `bytes` of operand data; checks the deadline every
@@ -663,11 +683,20 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
         let mut path: Vec<(f64, f64)> = Vec::new();
         let mut pending_clip = false;
         let mut lx = Lexer::new(data, 0);
+        // Estimated bytes of the operands read since the last operator.
+        let mut pending = 0usize;
         loop {
             // Operators read at most the last 64 operands: a run of operands
             // without an operator must not grow the stack with the stream.
             if ops.len() >= 128 {
                 ops.drain(..ops.len() - 64);
+            }
+            if pending > MAX_OPERAND_BYTES {
+                return Err(MediaError::too_large(
+                    "parsed_bytes",
+                    MAX_OPERAND_BYTES as u64,
+                    pending as u64,
+                ));
             }
             #[cfg(test)]
             {
@@ -698,19 +727,24 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
                     continue;
                 }
                 Tok::Str(s) => {
+                    pending = pending.saturating_add(s.len());
                     ops.push(Obj::Str(s));
                     continue;
                 }
                 Tok::Name(n) => {
+                    pending = pending.saturating_add(n.len());
                     ops.push(Obj::Name(n));
                     continue;
                 }
                 Tok::ArrOpen | Tok::DictOpen => {
                     lx.pos = save;
+                    lx.cost = 0;
+                    lx.max_cost = MAX_OPERAND_BYTES.saturating_sub(pending);
                     match parse_obj(&mut lx, 0, self.env.max_depth) {
                         Some(o) => ops.push(o),
                         None => lx.pos = save + 1,
                     }
+                    pending = pending.saturating_add(lx.cost);
                     continue;
                 }
                 _ => continue,
@@ -756,21 +790,7 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
                                     (f.first(), f.get(1).and_then(Obj::as_f64))
                                 {
                                     if let Some(fd) = store.dict(fr) {
-                                        let font = match store.ref_index(fr) {
-                                            Some(i) => {
-                                                let cached =
-                                                    self.env.fonts.borrow().get(&i).cloned();
-                                                cached.unwrap_or_else(|| {
-                                                    let f = Rc::new(Font::load(store, fd, cx));
-                                                    self.env
-                                                        .fonts
-                                                        .borrow_mut()
-                                                        .insert(i, f.clone());
-                                                    f
-                                                })
-                                            }
-                                            None => Rc::new(Font::load(store, fd, cx)),
-                                        };
+                                        let font = self.load_font(fd, store.ref_index(fr), cx)?;
                                         gs.font = Some(font);
                                         gs.size = sz;
                                     }
@@ -839,7 +859,7 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
                 b"Tf" => {
                     gs.size = last_num(&ops, 0);
                     if let Some(Obj::Name(n)) = ops.len().checked_sub(2).and_then(|i| ops.get(i)) {
-                        gs.font = Some(self.font(res, n, cx));
+                        gs.font = Some(self.font(res, n, cx)?);
                     }
                 }
                 b"Td" => {
@@ -875,8 +895,7 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
                 }
                 b"Tj" => {
                     if let Some(Obj::Str(s)) = ops.last() {
-                        let s = s.clone();
-                        self.show(&gs, &mut tm, &s, cx);
+                        self.show(&gs, &mut tm, s, cx);
                         self.spend(s.len(), cx)?;
                     }
                 }
@@ -888,15 +907,13 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
                     tlm = mul([1.0, 0.0, 0.0, 1.0, 0.0, -gs.tl], tlm);
                     tm = tlm;
                     if let Some(Obj::Str(s)) = ops.last() {
-                        let s = s.clone();
-                        self.show(&gs, &mut tm, &s, cx);
+                        self.show(&gs, &mut tm, s, cx);
                         self.spend(s.len(), cx)?;
                     }
                 }
                 b"TJ" => {
                     if let Some(Obj::Array(a)) = ops.last() {
-                        let a = a.clone();
-                        for el in &a {
+                        for el in a {
                             match el {
                                 Obj::Str(s) => {
                                     self.show(&gs, &mut tm, s, cx);
@@ -1054,6 +1071,7 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
                 _ => {}
             }
             ops.clear();
+            pending = 0;
         }
         Ok(())
     }
@@ -1126,13 +1144,12 @@ impl<'e, 's, 'a> Interp<'e, 's, 'a> {
                         g.oc_hidden = true;
                     }
                 }
-                let sub_res = store
+                let sub_res: &Dict = store
                     .dict(d.get(b"Resources").unwrap_or(&Obj::Null))
-                    .cloned();
-                let sub_res = sub_res.unwrap_or_else(|| res.clone());
+                    .unwrap_or(res);
                 self.forms.push(idx);
                 self.spend(data.len(), cx)?;
-                let r = self.run(&data, &sub_res, g, cx);
+                let r = self.run(&data, sub_res, g, cx);
                 self.forms.pop();
                 r?;
             }
@@ -1465,6 +1482,99 @@ mod tests {
             assert_eq!(chars + it.invisible_extra, 100 * big.len());
             assert_eq!(env.text_left.get(), 0);
         });
+    }
+
+    /// One shown string is laid out only while the page-text budget lasts
+    /// (the rest is counted for the hidden-text checks, not built).
+    #[test]
+    fn shown_text_stops_at_the_page_text_budget() {
+        let s = "A".repeat(3 * 1024 * 1024);
+        let pdf = pdf(&format!("BT /F1 12 Tf 72 700 Td ({s}) Tj ET"), "");
+        page(&pdf, |it, env| {
+            assert!(
+                it.out.out.len() <= 2 * 1024 * 1024 + 16,
+                "{}",
+                it.out.out.len()
+            );
+            assert_eq!(env.text_left.get(), 0);
+        });
+    }
+
+    /// Operands waiting for their operator are bounded by their estimated
+    /// memory (one `[()()...] TJ` array becomes a 32-byte object per two
+    /// bytes); over it the document is refused.
+    #[test]
+    fn pending_operands_are_bounded() {
+        let mut c = String::from("BT /F1 12 Tf 72 700 Td [");
+        c.push_str(&"()".repeat(1024 * 1024));
+        c.push_str("] TJ ET");
+        let hostile = pdf(&c, "");
+        let r = test_ctx(|cx| run_page(&hostile, cx, |r, _, _| r));
+        assert!(
+            matches!(
+                r,
+                Err(MediaError::TooLarge {
+                    what: "parsed_bytes",
+                    ..
+                })
+            ),
+            "{r:?}"
+        );
+        // An ordinary TJ array is read.
+        let ordinary = pdf("BT /F1 12 Tf 72 700 Td [(Hel) -20 (lo)] TJ ET", "");
+        page(&ordinary, |it, _| {
+            assert!(it.out.out.contains("Hel"), "{}", it.out.out)
+        });
+    }
+
+    /// Fonts are charged to the parsed-memory budget when they are loaded:
+    /// font objects that share one large ToUnicode map each hold their own
+    /// copy of it.
+    #[test]
+    fn fonts_are_charged_to_the_parsed_budget() {
+        let mut cmap = String::from("begincodespacerange <0000> <FFFF> endcodespacerange\n");
+        for chunk in 0..200u32 {
+            cmap.push_str("100 beginbfchar\n");
+            for k in 0..100u32 {
+                cmap.push_str(&format!("<{:04X}> <AC00>\n", chunk * 100 + k));
+            }
+            cmap.push_str("endbfchar\n");
+        }
+        let mut p = Pdf::new();
+        let catalog = p.reserve();
+        let pages = p.reserve();
+        let tu = p.flate("", cmap.as_bytes());
+        let mut fonts = String::new();
+        let mut content = String::from("BT ");
+        for k in 0..400 {
+            let f = p.add(format!(
+                "<< /Type /Font /Subtype /Type0 /BaseFont /F{k} /Encoding /Identity-H /ToUnicode {tu} 0 R >>"
+            ));
+            fonts.push_str(&format!("/F{k} {f} 0 R "));
+            content.push_str(&format!("/F{k} 12 Tf <0001> Tj "));
+        }
+        content.push_str("ET");
+        let cs = p.flate("", content.as_bytes());
+        let page_obj = p.add(format!(
+            "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << {fonts} >> >> /Contents {cs} 0 R >>"
+        ));
+        p.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{page_obj} 0 R] /Count 1 >>"),
+        );
+        p.set(catalog, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
+        let pdf = p.finish(catalog, None);
+        let r = test_ctx(|cx| run_page(&pdf, cx, |r, _, _| r));
+        assert!(
+            matches!(
+                r,
+                Err(MediaError::TooLarge {
+                    what: "parsed_bytes",
+                    ..
+                })
+            ),
+            "{r:?}"
+        );
     }
 
     /// The deadline is checked by the amount of operand data processed, not

@@ -568,6 +568,28 @@ impl CMap {
         m
     }
 
+    /// Estimated memory held by the map.
+    fn cost(&self) -> usize {
+        let chars: usize = self
+            .chars
+            .values()
+            .map(|v| 64 + v.capacity())
+            .fold(0, usize::saturating_add);
+        let ranges: usize = self
+            .ranges
+            .iter()
+            .map(|r| {
+                48 + match &r.3 {
+                    RangeDst::Base(u) => u.capacity() * 2,
+                    RangeDst::List(l) => l.iter().map(|s| 24 + s.capacity()).sum(),
+                }
+            })
+            .fold(0, usize::saturating_add);
+        chars
+            .saturating_add(ranges)
+            .saturating_add(self.codespace.capacity() * 12)
+    }
+
     fn lookup(&self, n: u8, code: u32) -> Option<String> {
         if let Some(s) = self.chars.get(&(n, code)) {
             return Some(s.clone());
@@ -674,6 +696,29 @@ impl Font {
             vertical: false,
             width_scale: 1.0,
         }
+    }
+
+    /// Estimated memory held by the font (charged to the document's
+    /// parsed-memory budget when it is kept).
+    pub(crate) fn cost(&self) -> usize {
+        let split = match &self.split {
+            Split::Codespace(c) => c.capacity() * 12,
+            _ => 0,
+        };
+        let simple = self.simple.as_ref().map_or(0, |v| {
+            v.iter()
+                .map(|s| 24 + s.as_ref().map_or(0, String::capacity))
+                .sum()
+        });
+        let widths = match &self.widths {
+            Widths::Simple { w, .. } => w.capacity() * 8,
+            Widths::Cid { ranges, .. } => ranges.capacity() * 16,
+        };
+        std::mem::size_of::<Self>()
+            + self.to_unicode.as_ref().map_or(0, CMap::cost)
+            + split
+            + simple
+            + widths
     }
 
     pub(crate) fn load(store: &Store<'_>, d: &Dict, cx: &mut Ctx<'_>) -> Self {
@@ -892,8 +937,9 @@ impl Font {
     }
 
     /// Splits `s` into codes and maps them to Unicode.
-    pub(crate) fn decode(&self, s: &[u8]) -> Vec<Glyph> {
-        let mut out = Vec::with_capacity(s.len());
+    /// Decodes `s` glyph by glyph (nothing is kept per string: a shown
+    /// string can be megabytes long).
+    pub(crate) fn decode_each(&self, s: &[u8], f: &mut dyn FnMut(Glyph)) {
         let mut i = 0;
         while i < s.len() {
             let n = match &self.split {
@@ -964,14 +1010,13 @@ impl Font {
                 }
             }
             let mapped = text.is_some();
-            out.push(Glyph {
+            f(Glyph {
                 text: text.unwrap_or_else(|| "\u{FFFD}".to_string()),
                 width: self.width(code),
                 is_space: nb == 1 && code == 32,
                 mapped,
             });
         }
-        out
     }
 }
 

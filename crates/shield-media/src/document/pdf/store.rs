@@ -16,7 +16,7 @@ use std::rc::Rc;
 use memchr::memmem;
 
 use super::filters::{self, Decoded, FilterError};
-use super::lexer::{parse_obj, Dict, Lexer, Obj, Tok};
+use super::lexer::{dict_cost, parse_obj, Dict, Lexer, Obj, Tok};
 use crate::document::Ctx;
 use crate::MediaError;
 
@@ -93,6 +93,42 @@ pub(crate) struct Store<'a> {
     pub trailing: Range<usize>,
     max_depth: usize,
     cache: RefCell<HashMap<usize, Result<Content, StreamError>>>,
+    /// Bytes of decoded data in `cache`.
+    cached: std::cell::Cell<usize>,
+}
+
+/// Estimated memory of an entry beside its object (the entry itself and
+/// its slot in the lookup tables).
+const ENTRY_OVERHEAD: usize = std::mem::size_of::<Entry>() + 32;
+
+/// Decoded streams kept for reuse (fonts, forms and images drawn several
+/// times) are at most this many bytes in total; others are decoded again
+/// when used again (and charged again to the decompression budget).
+const MAX_CACHED_BYTES: usize = 32 * 1024 * 1024;
+
+/// Parses one object at the lexer position with what is left of the
+/// document's parsed-memory budget, and charges it: a document whose
+/// objects need more is refused ([`Ctx::hold`]).
+fn parse_held(
+    lx: &mut Lexer<'_>,
+    max_depth: usize,
+    cx: &mut Ctx<'_>,
+) -> Result<Option<Obj>, MediaError> {
+    lx.cost = 0;
+    lx.max_cost = cx.parsed_left();
+    let o = parse_obj(lx, 0, max_depth);
+    cx.hold(lx.cost)?;
+    Ok(o)
+}
+
+/// Keeps the distinct security-relevant names written with `#xx` escapes
+/// (at most one per name, whatever the number of objects).
+fn keep_obfuscated(all: &mut Vec<String>, found: &mut Vec<String>) {
+    for n in found.drain(..) {
+        if !all.contains(&n) {
+            all.push(n);
+        }
+    }
 }
 
 fn bad(why: &str) -> MediaError {
@@ -168,14 +204,15 @@ impl<'a> Store<'a> {
                 continue;
             };
             let mut lx = Lexer::new(data, cand + 3);
-            let obj = match parse_obj(&mut lx, 0, max_depth) {
+            let obj = match parse_held(&mut lx, max_depth, cx)? {
                 Some(o) => o,
                 None => {
                     anomalies.unparsable += 1;
                     Obj::Null
                 }
             };
-            obfuscated.append(&mut lx.obfuscated);
+            cx.hold(ENTRY_OVERHEAD)?;
+            keep_obfuscated(&mut obfuscated, &mut lx.obfuscated);
             let after_obj = lx.pos;
             let mut stream = None;
             let mut end = after_obj;
@@ -259,13 +296,14 @@ impl<'a> Store<'a> {
             trailing,
             max_depth,
             cache: RefCell::new(HashMap::new()),
+            cached: std::cell::Cell::new(0),
         };
         store.build_last_in_file();
         store.fix_indirect_lengths();
         store.expand_object_streams(cx)?;
         store.build_last_in_file();
         store.read_xref(header_offset, cx)?;
-        store.collect_trailers();
+        store.collect_trailers(cx)?;
         Ok(store)
     }
 
@@ -382,10 +420,11 @@ impl<'a> Store<'a> {
                     Obj::Null
                 } else {
                     let mut lx = Lexer::new(&data[..end], at);
-                    let obj = parse_obj(&mut lx, 0, self.max_depth).unwrap_or(Obj::Null);
-                    self.obfuscated.append(&mut lx.obfuscated);
+                    let obj = parse_held(&mut lx, self.max_depth, cx)?.unwrap_or(Obj::Null);
+                    keep_obfuscated(&mut self.obfuscated, &mut lx.obfuscated);
                     obj
                 };
+                cx.hold(ENTRY_OVERHEAD)?;
                 self.entries.push(Entry {
                     num,
                     gen: 0,
@@ -447,6 +486,16 @@ impl<'a> Store<'a> {
             ok_sections += 1;
             for (num, k) in entries {
                 table.entry(num).or_insert(k);
+            }
+            // Every section may list up to twice max_objects entries; the
+            // merged view of all of them is bounded the same way.
+            let max_entries = cx.cfg.max_objects.saturating_mul(2);
+            if table.len() > max_entries {
+                return Err(MediaError::too_large(
+                    "pdf_objects",
+                    max_entries as u64,
+                    table.len() as u64,
+                ));
             }
             for (k, v) in &tdict.0 {
                 if !trailer.has(k) && k.as_slice() != b"Prev" && k.as_slice() != b"XRefStm" {
@@ -570,7 +619,13 @@ impl<'a> Store<'a> {
                             }
                         }
                         Some(Tok::Kw(b"trailer")) => {
+                            // Transient (merged into the trailer, which is
+                            // charged): bounded by what is left.
+                            lx.max_cost = cx.parsed_left();
                             let d = parse_obj(&mut lx, 0, self.max_depth)?;
+                            if lx.over_budget() {
+                                return None;
+                            }
                             return Some((out, d.as_dict()?.clone()));
                         }
                         _ => {
@@ -648,18 +703,22 @@ impl<'a> Store<'a> {
 
     /// All trailer dictionaries in the file (classic `trailer` keywords and
     /// xref streams), and a recovered trailer when the xref chain failed.
-    fn collect_trailers(&mut self) {
+    /// Charged to the parsed-memory budget (they are kept).
+    fn collect_trailers(&mut self, cx: &mut Ctx<'_>) -> Result<(), MediaError> {
         let data = self.data;
         let mut found = Vec::new();
         for p in memmem::find_iter(data, b"trailer") {
+            cx.tick("pdf:trailers")?;
             let mut lx = Lexer::new(data, p + 7);
-            if let Some(Obj::Dict(d)) = parse_obj(&mut lx, 0, self.max_depth) {
+            if let Some(Obj::Dict(d)) = parse_held(&mut lx, self.max_depth, cx)? {
                 found.push(d);
             }
         }
         for e in &self.entries {
             if let Some(d) = e.dict() {
                 if d.is_type(b"XRef") {
+                    cx.tick("pdf:trailers")?;
+                    cx.hold(dict_cost(d))?;
                     found.push(d.clone());
                 }
             }
@@ -692,8 +751,10 @@ impl<'a> Store<'a> {
                 }
             }
         }
+        cx.hold(dict_cost(&self.trailer).saturating_mul(2))?;
         found.push(self.trailer.clone());
         self.trailers = found;
+        Ok(())
     }
 
     /// The current definition of object `num`.
@@ -739,12 +800,15 @@ impl<'a> Store<'a> {
             return r.clone();
         }
         let r = self.decode_stream(i, cx);
-        // Large streams are not cached (memory).
-        let small = match &r {
-            Ok(Content::Data(d)) | Ok(Content::Image { data: d, .. }) => d.len() < 4 * 1024 * 1024,
-            Err(_) => true,
+        // Large streams are not cached, and the cache holds at most
+        // MAX_CACHED_BYTES (memory).
+        let len = match &r {
+            Ok(Content::Data(d)) | Ok(Content::Image { data: d, .. }) => d.len(),
+            Err(_) => 0,
         };
-        if small {
+        let total = self.cached.get().saturating_add(len);
+        if len < 4 * 1024 * 1024 && total <= MAX_CACHED_BYTES {
+            self.cached.set(total);
             self.cache.borrow_mut().insert(i, r.clone());
         }
         r
@@ -851,6 +915,101 @@ mod tests {
         out.extend(&z);
         out.extend(b"\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n");
         out
+    }
+
+    fn too_large(r: Result<Store<'_>, MediaError>, what: &str) -> bool {
+        matches!(r, Err(MediaError::TooLarge { what: w, .. }) if w == what)
+    }
+
+    /// The objects of a document are bounded by their estimated memory, not
+    /// only by the bytes decompressed: one byte of object data can become a
+    /// 32-byte object, so a small object stream could hold gigabytes.
+    #[test]
+    fn parsed_objects_are_bounded() {
+        let members = 5 * 1024 * 1024;
+        let mut head = format!("10 0 [{}]", "/".repeat(members));
+        let pdf = |stm: &str| {
+            let z = miniz_oxide::deflate::compress_to_vec_zlib(stm.as_bytes(), 9);
+            let mut out = b"%PDF-1.5\n".to_vec();
+            out.extend(
+                format!(
+                    "3 0 obj\n<< /Type /ObjStm /N 1 /First 5 /Filter /FlateDecode /Length {} >>\nstream\n",
+                    z.len()
+                )
+                .as_bytes(),
+            );
+            out.extend(&z);
+            out.extend(b"\nendstream\nendobj\n");
+            out
+        };
+        let hostile = pdf(&head);
+        assert!(hostile.len() < 64 * 1024, "{}", hostile.len());
+        test_ctx(|cx| {
+            assert!(too_large(Store::open(&hostile, 0, cx), "parsed_bytes"));
+            assert!(cx.parsed_bytes() <= crate::document::MAX_PARSED_BYTES + 1024);
+        });
+        // The same in an uncompressed object of the file.
+        let raw = format!("%PDF-1.4\n1 0 obj\n[{}]\nendobj\n", "/".repeat(members));
+        test_ctx(|cx| {
+            assert!(too_large(
+                Store::open(raw.as_bytes(), 0, cx),
+                "parsed_bytes"
+            ))
+        });
+        // A small array is kept.
+        head.truncate(1000);
+        head.push(']');
+        let small = pdf(&head);
+        test_ctx(|cx| {
+            let s = Store::open(&small, 0, cx).expect("store");
+            assert_eq!(
+                s.get(10).and_then(|e| e.obj.as_array()).map(<[Obj]>::len),
+                Some(994)
+            );
+        });
+    }
+
+    /// 100 000 ordinary objects (link annotations) stay well within the
+    /// parsed-memory budget, and the estimate follows what parsing keeps.
+    #[test]
+    fn ordinary_objects_fit_the_parsed_budget() {
+        let n = 100_000usize;
+        let mut head = String::new();
+        let mut body = String::new();
+        for k in 0..n {
+            head.push_str(&format!("{} {} ", 10 + k, body.len()));
+            body.push_str(&format!(
+                "<< /Type /Annot /Subtype /Link /Rect [72 {k} 300 710] /Border [0 0 0] /A << /S /URI /URI (https://example.com/report/{k}) >> >> "
+            ));
+        }
+        let stm = format!("{head}{body}");
+        let z = miniz_oxide::deflate::compress_to_vec_zlib(stm.as_bytes(), 6);
+        let mut pdf = b"%PDF-1.5\n".to_vec();
+        pdf.extend(
+            format!(
+                "3 0 obj\n<< /Type /ObjStm /N {n} /First {} /Filter /FlateDecode /Length {} >>\nstream\n",
+                head.len(),
+                z.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend(&z);
+        pdf.extend(b"\nendstream\nendobj\n");
+        test_ctx(|cx| {
+            let s = Store::open(&pdf, 0, cx).expect("store");
+            assert_eq!(s.entries.len(), n + 1);
+            let held = cx.parsed_bytes();
+            let objects: usize = s
+                .entries
+                .iter()
+                .map(|e| super::super::lexer::obj_cost(&e.obj))
+                .sum();
+            assert!(held >= objects as u64, "{held} < {objects}");
+            assert!(
+                held < crate::document::MAX_PARSED_BYTES * 3 / 4,
+                "{held} bytes for {n} objects"
+            );
+        });
     }
 
     /// Every byte of an object stream is parsed at most once, whatever

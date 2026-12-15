@@ -350,21 +350,26 @@ fn ocg_off(store: &Store<'_>, catalog: &Dict) -> HashSet<u32> {
     off
 }
 
-struct PageInfo {
+/// A page: its dictionary and resources stay in the store (shared
+/// resources are referenced, never copied per page).
+struct PageInfo<'s> {
     idx: Option<usize>,
-    dict: Dict,
-    resources: Dict,
+    dict: &'s Dict,
+    resources: &'s Dict,
     page_box: Rect,
 }
 
+/// Resources of a page tree without any.
+static NO_RESOURCES: Dict = Dict(Vec::new());
+
 #[allow(clippy::too_many_arguments)]
-fn walk_pages(
-    store: &Store<'_>,
-    node: &Obj,
-    res: &Dict,
+fn walk_pages<'s>(
+    store: &'s Store<'_>,
+    node: &'s Obj,
+    res: &'s Dict,
     media: Rect,
     crop: Option<Rect>,
-    out: &mut Vec<PageInfo>,
+    out: &mut Vec<PageInfo<'s>>,
     visited: &mut HashSet<usize>,
     depth: usize,
     cx: &mut Ctx<'_>,
@@ -384,8 +389,7 @@ fn walk_pages(
     };
     let res = store
         .dict(d.get(b"Resources").unwrap_or(&Obj::Null))
-        .cloned()
-        .unwrap_or_else(|| res.clone());
+        .unwrap_or(res);
     let media = d
         .get(b"MediaBox")
         .and_then(|o| rect_of(store, o))
@@ -394,7 +398,7 @@ fn walk_pages(
     let kids = store.get_in(d, b"Kids").as_array();
     if d.is_type(b"Pages") || (kids.is_some() && !d.is_type(b"Page")) {
         for k in kids.unwrap_or(&[]) {
-            walk_pages(store, k, &res, media, crop, out, visited, depth + 1, cx)?;
+            walk_pages(store, k, res, media, crop, out, visited, depth + 1, cx)?;
         }
         return Ok(());
     }
@@ -416,7 +420,7 @@ fn walk_pages(
     };
     out.push(PageInfo {
         idx,
-        dict: d.clone(),
+        dict: d,
         resources: res,
         page_box,
     });
@@ -548,14 +552,13 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, bytes: &[u8], offset: usize) -> Result<D
         );
     }
 
-    let catalog = store
+    let catalog: &Dict = store
         .dict(store.trailer.get(b"Root").unwrap_or(&Obj::Null))
-        .cloned()
-        .unwrap_or_default();
+        .unwrap_or(&NO_RESOURCES);
     let env = Env {
         store: &store,
         fonts: RefCell::new(HashMap::new()),
-        ocg_off: ocg_off(&store, &catalog),
+        ocg_off: ocg_off(&store, catalog),
         interpreted: RefCell::new(HashSet::new()),
         ops: Cell::new(0),
         text_left: Cell::new(cx.cfg.max_text_bytes.saturating_mul(2)),
@@ -563,13 +566,20 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, bytes: &[u8], offset: usize) -> Result<D
     };
     let max_ops = cx.cfg.max_content_ops;
 
-    // Pages.
+    // Pages (with every current page object when the tree is broken).
+    let mut page_objs: Vec<(u32, Obj)> = store
+        .effective
+        .iter()
+        .filter(|(_, &i)| store.entries[i].dict().is_some_and(|d| d.is_type(b"Page")))
+        .map(|(&n, &i)| (n, Obj::Ref(n, store.entries[i].gen)))
+        .collect();
+    page_objs.sort_unstable_by_key(|p| p.0);
     let mut pages = Vec::new();
     let mut visited = HashSet::new();
     walk_pages(
         &store,
         catalog.get(b"Pages").unwrap_or(&Obj::Null),
-        &Dict::default(),
+        &NO_RESOURCES,
         [0.0, 0.0, 612.0, 792.0],
         None,
         &mut pages,
@@ -579,18 +589,11 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, bytes: &[u8], offset: usize) -> Result<D
     )?;
     if pages.is_empty() {
         // Broken page tree: every current page object, in number order.
-        let mut nums: Vec<(u32, usize)> = store
-            .effective
-            .iter()
-            .filter(|(_, &i)| store.entries[i].dict().is_some_and(|d| d.is_type(b"Page")))
-            .map(|(&n, &i)| (n, i))
-            .collect();
-        nums.sort_unstable();
-        for (n, i) in nums {
+        for (_, page) in &page_objs {
             walk_pages(
                 &store,
-                &Obj::Ref(n, store.entries[i].gen),
-                &Dict::default(),
+                page,
+                &NO_RESOURCES,
                 [0.0, 0.0, 612.0, 792.0],
                 None,
                 &mut pages,
@@ -608,9 +611,9 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, bytes: &[u8], offset: usize) -> Result<D
         cx.deadline.check("pdf:page")?;
         let pno = pi + 1;
         let location = format!("page {pno}");
-        let data = page_content(&store, &page.dict, pno, cx, &env.interpreted)?;
+        let data = page_content(&store, page.dict, pno, cx, &env.interpreted)?;
         let mut it = Interp::new(&env, location.clone(), page.page_box, true, max_ops);
-        it.run_top(&data, &page.resources, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], cx)?;
+        it.run_top(&data, page.resources, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], cx)?;
         cx.unmapped += it.unmapped;
         let images = std::mem::take(&mut it.images);
         let invisible = std::mem::take(&mut it.invisible);
@@ -630,7 +633,7 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, bytes: &[u8], offset: usize) -> Result<D
         // Annotations.
         let mut annots = String::new();
         let list: Vec<Obj> = store
-            .get_in(&page.dict, b"Annots")
+            .get_in(page.dict, b"Annots")
             .as_array()
             .map(<[Obj]>::to_vec)
             .unwrap_or_default();
@@ -689,13 +692,12 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, bytes: &[u8], offset: usize) -> Result<D
                     let Ok(Content::Data(data)) = store.stream(i, cx) else {
                         continue;
                     };
-                    let res = store.entries[i]
+                    let res: &Dict = store.entries[i]
                         .dict()
                         .and_then(|d| store.dict(d.get(b"Resources").unwrap_or(&Obj::Null)))
-                        .cloned()
-                        .unwrap_or_else(|| page.resources.clone());
+                        .unwrap_or(page.resources);
                     let mut ai = Interp::new(&env, location.clone(), page.page_box, false, max_ops);
-                    ai.run_top(&data, &res, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], cx)?;
+                    ai.run_top(&data, res, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], cx)?;
                     cx.unmapped += ai.unmapped;
                     let t = ai.into_text();
                     let joined: String = texts.join(" ");
@@ -876,15 +878,18 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, bytes: &[u8], offset: usize) -> Result<D
 
     // Earlier revisions and unreferenced content.
     let mut fallback_fonts = Dict::default();
+    let mut font_names: HashSet<&[u8]> = HashSet::new();
     for p in &pages {
+        cx.tick("pdf:revisions")?;
         if let Some(fd) = store.dict(p.resources.get(b"Font").unwrap_or(&Obj::Null)) {
             for (k, v) in &fd.0 {
-                if !fallback_fonts.has(k) {
+                if font_names.insert(k) {
                     fallback_fonts.0.push((k.clone(), v.clone()));
                 }
             }
         }
     }
+    cx.hold(lexer::dict_cost(&fallback_fonts))?;
     let fallback_res = Dict(vec![(b"Font".to_vec(), Obj::Dict(fallback_fonts))]);
     let mut shadow = String::new();
     let mut shadow_objs = 0usize;
@@ -930,10 +935,9 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, bytes: &[u8], offset: usize) -> Result<D
             if !looks_like_text_content(&data) {
                 continue;
             }
-            let res = store
+            let res: &Dict = store
                 .dict(d.get(b"Resources").unwrap_or(&Obj::Null))
-                .cloned()
-                .unwrap_or_else(|| fallback_res.clone());
+                .unwrap_or(&fallback_res);
             let mut it = Interp::new(
                 &env,
                 format!("obj {}", e.num),
@@ -941,7 +945,7 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, bytes: &[u8], offset: usize) -> Result<D
                 false,
                 max_ops,
             );
-            it.run_top(&data, &res, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], cx)?;
+            it.run_top(&data, res, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], cx)?;
             let t = it.into_text();
             let nt = norm(&t);
             if nt.is_empty() || pages_norm.contains(&nt) {

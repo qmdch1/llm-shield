@@ -407,6 +407,18 @@ impl Default for DocumentFormats {
 /// attached messages and their attachments).
 pub(crate) const MAX_NESTED_DEPTH: u32 = 3;
 
+/// Most memory, estimated, that the parsed structures of one document may
+/// hold at once (PDF objects of every revision and object stream, PDF
+/// fonts with their ToUnicode maps, ...). Decompressed bytes are bounded
+/// separately ([`DocumentConfig::max_decompressed_bytes`]); this bounds
+/// what parsing them builds, which can be 16-64 times their size (one
+/// byte of PDF object data can become a 32-byte object). Over it the
+/// document is refused ([`MediaError::TooLarge`] `parsed_bytes`).
+/// 100 000 ordinary objects (link annotations) hold under three quarters
+/// of it. Proposed configuration key:
+/// `inbound.media.inspect.document.max_parsed_mb`.
+pub(crate) const MAX_PARSED_BYTES: u64 = 128 * 1024 * 1024;
+
 /// Document inspection state.
 #[derive(Debug)]
 pub(crate) struct DocumentEngine {
@@ -719,6 +731,8 @@ pub(crate) struct Ctx<'a> {
     pub hidden_content: Tally,
     /// Bytes decompressed / decoded so far.
     inflated: u64,
+    /// Estimated bytes of parsed structures held ([`MAX_PARSED_BYTES`]).
+    parsed: u64,
     ocr: &'a OcrFn<'a>,
     ocr_time: Duration,
     ocr_passes: Vec<PassStat>,
@@ -759,6 +773,7 @@ impl<'a> Ctx<'a> {
             hidden: Tally::default(),
             hidden_content: Tally::default(),
             inflated: 0,
+            parsed: 0,
             ocr,
             ocr_time: Duration::ZERO,
             ocr_passes: Vec::new(),
@@ -791,6 +806,32 @@ impl<'a> Ctx<'a> {
             ));
         }
         Ok(())
+    }
+
+    /// Accounts `bytes` (estimated) of parsed structures that stay in
+    /// memory while the document is inspected; over [`MAX_PARSED_BYTES`]
+    /// the document is refused.
+    pub(crate) fn hold(&mut self, bytes: usize) -> Result<(), MediaError> {
+        self.parsed = self.parsed.saturating_add(bytes as u64);
+        if self.parsed > MAX_PARSED_BYTES {
+            return Err(MediaError::too_large(
+                "parsed_bytes",
+                MAX_PARSED_BYTES,
+                self.parsed,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Estimated bytes of parsed structures held so far.
+    #[cfg(test)]
+    pub(crate) fn parsed_bytes(&self) -> u64 {
+        self.parsed
+    }
+
+    /// Estimated bytes of parsed structures still allowed.
+    pub(crate) fn parsed_left(&self) -> usize {
+        usize::try_from(MAX_PARSED_BYTES.saturating_sub(self.parsed)).unwrap_or(usize::MAX)
     }
 
     /// Bytes still allowed for one decoded stream / entry.
@@ -947,6 +988,9 @@ impl<'a> Ctx<'a> {
         let mut child = Ctx::new(self.cfg, self.image_cfg, self.deadline, self.t0, self.ocr);
         child.depth = self.depth + 1;
         child.inflated = self.inflated;
+        // What this document holds stays held while the attachment is
+        // inspected; the attachment's own structures are freed with it.
+        child.parsed = self.parsed;
         child.images_ocrd = self.images_ocrd;
         child.ticks = self.ticks;
         let r = dispatch(&mut child, input);
