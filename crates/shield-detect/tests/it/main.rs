@@ -4,6 +4,10 @@ mod bypass_w2;
 #[path = "../common/mod.rs"]
 mod common;
 mod corpus;
+mod decoded;
 mod fp_r5;
+mod korean_extraction;
 mod review_r3;
+mod separators;
 mod snapshot;
+mod templates;

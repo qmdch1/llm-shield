@@ -102,6 +102,38 @@ impl Default for PolicyOptions {
     }
 }
 
+impl PolicyOptions {
+    /// Checks that the options keep the aggregation meaningful:
+    /// `secondary_factor` and `min_score` in `0..=1`, stage weights finite
+    /// and `>= 0` (a negative secondary factor would subtract a finding
+    /// from its category, a NaN would turn every score into "allow").
+    pub fn validate(&self) -> Result<(), String> {
+        let unit = |v: f32| v.is_finite() && (0.0..=1.0).contains(&v);
+        if !unit(self.secondary_factor) {
+            return Err(format!(
+                "secondary_factor must be within 0..=1 (got {})",
+                self.secondary_factor
+            ));
+        }
+        if !unit(self.min_score) {
+            return Err(format!(
+                "min_score must be within 0..=1 (got {})",
+                self.min_score
+            ));
+        }
+        for (stage, sp) in &self.stages {
+            if !(sp.weight.is_finite() && sp.weight >= 0.0) {
+                return Err(format!(
+                    "stages.{}.weight must be a number >= 0 (got {})",
+                    stage.as_str(),
+                    sp.weight
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Result of scoring a set of findings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Assessment {
@@ -133,6 +165,7 @@ impl WeightedPolicy {
                 .map_err(|e| PolicyError::Options(e.to_string()))?,
             None => PolicyOptions::default(),
         };
+        options.validate().map_err(PolicyError::Options)?;
         let weights = cfg
             .inbound
             .detectors
@@ -219,7 +252,16 @@ impl WeightedPolicy {
                 e.2 |= blockable;
                 continue;
             }
-            let eff = (f.score * w * sp.weight).clamp(0.0, 1.0);
+            // A score that is not a number (a faulty detector, an infinite
+            // score in a stage weighted 0) counts as the strongest signal:
+            // left as NaN it would turn the aggregate into NaN, which no
+            // threshold comparison accepts (fail open).
+            let eff = f.score * w * sp.weight;
+            let eff = if eff.is_nan() {
+                1.0
+            } else {
+                eff.clamp(0.0, 1.0)
+            };
             if eff < self.options.min_score {
                 continue;
             }
@@ -235,6 +277,13 @@ impl WeightedPolicy {
             e.2 |= blockable;
         }
 
+        // Outside 0..=1 a secondary finding could lower its category
+        // (`with_options` takes options unchecked).
+        let secondary = if self.options.secondary_factor.is_nan() {
+            0.0
+        } else {
+            self.options.secondary_factor.clamp(0.0, 1.0)
+        };
         let combine = |only_blockable: bool| -> f32 {
             let mut per_cat: HashMap<&Category, Vec<f32>> = HashMap::new();
             for (cat, s, blockable) in best.values() {
@@ -248,11 +297,7 @@ impl WeightedPolicy {
                 scores.sort_by(|a, b| b.total_cmp(a));
                 let mut c = 0.0f32;
                 for (i, s) in scores.iter().enumerate() {
-                    let s = if i == 0 {
-                        *s
-                    } else {
-                        s * self.options.secondary_factor
-                    };
+                    let s = if i == 0 { *s } else { s * secondary };
                     c = 1.0 - (1.0 - c) * (1.0 - s);
                 }
                 miss *= 1.0 - c.clamp(0.0, 1.0);

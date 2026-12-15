@@ -23,7 +23,8 @@ use shield_config::{Config, GuardKind};
 use shield_core::Registry;
 
 pub use backend::{
-    parse_llama, parse_tei, windows, Backend, BREAKER_OPEN, BREAKER_OPENED, HARD_MAX_WINDOWS,
+    parse_llama, parse_tei, parse_tei_batch, windows, Backend, BREAKER_OPEN, BREAKER_OPENED,
+    HARD_MAX_WINDOWS,
 };
 pub use detector::GuardDetector;
 pub use error::GuardError;

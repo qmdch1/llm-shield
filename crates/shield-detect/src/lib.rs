@@ -225,6 +225,48 @@ mod tests {
         assert_eq!(r.detectors.len(), 3);
     }
 
+    /// A misspelled setting is a configuration error naming the detector
+    /// and the key, never silently ignored.
+    #[test]
+    fn unknown_detector_settings_are_refused() {
+        for (detector, key) in [
+            ("rules", "disabled_rule"),
+            ("rules", "score_override"),
+            ("structure", "many_shot_max"),
+            ("normalizer", "max_variant"),
+            ("special_token", "actions"),
+        ] {
+            let c = cfg(&format!(
+                "inbound: {{ detectors: {{ {detector}: {{ {key}: 1 }} }} }}"
+            ));
+            let e = match register(Registry::new(), &c) {
+                Ok(_) => panic!("{detector}.{key} accepted"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                e.contains(&format!("inbound.detectors.{detector}")) && e.contains(key),
+                "{e}"
+            );
+        }
+        // `enabled` and `weight` belong to every section.
+        let c = cfg("inbound: { detectors: { rules: { enabled: true, weight: 1.0, disabled_rules: [x] }, structure: { weight: 0.5 }, normalizer: { enabled: true } } }");
+        assert!(register(Registry::new(), &c).is_ok());
+    }
+
+    /// The detector sections of `config/snippets/proxy.yaml` load.
+    #[test]
+    fn snippet_detector_settings_register() {
+        let snippet: serde_yaml::Value =
+            serde_yaml::from_str(include_str!("../../../config/snippets/proxy.yaml")).unwrap();
+        let detectors = &snippet["inbound"]["detectors"];
+        assert!(detectors.is_mapping());
+        let c = cfg(&format!(
+            "inbound: {{ detectors: {} }}",
+            serde_json::to_string(detectors).unwrap()
+        ));
+        assert!(register(Registry::new(), &c).is_ok());
+    }
+
     #[test]
     fn normalizer_from_config() {
         let n = Normalizer::from_config(&cfg(

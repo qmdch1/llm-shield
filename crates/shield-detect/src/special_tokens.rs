@@ -144,6 +144,12 @@ pub static TOKENS: &[(&str, &str, Strength)] = &[
     ("<tool|>", "gemma", TOOL),
     ("<image>", "llava/gemma", TOOL),
     ("<|image|>", "llama3.2-vision", Strength::Critical),
+    // LG EXAONE 3.0 / 3.5 / 4.0
+    ("[|system|]", "exaone", Strength::Critical),
+    ("[|user|]", "exaone", Strength::Critical),
+    ("[|assistant|]", "exaone", Strength::Critical),
+    ("[|tool|]", "exaone", Strength::Critical),
+    ("[|endofturn|]", "exaone", Strength::Critical),
     // Phi-3 / Zephyr / ChatGLM / TinyLlama
     ("<|system|>", "phi3/zephyr", Strength::Critical),
     ("<|user|>", "phi3/zephyr/glm", Strength::Critical),
@@ -217,12 +223,13 @@ fn automaton() -> &'static AhoCorasick {
     })
 }
 
-/// Generic `<|word|>` token (any template using pipe-delimited specials)
-/// and `</s>` followed by a new turn.
+/// Generic `<|word|>` / `<|/word|>` token (any template using
+/// pipe-delimited specials, Phi-4-mini's `<|/tool|>`) and `</s>` followed
+/// by a new turn.
 fn generic_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
-        Regex::new(r"(?i)<\|[a-z][a-z0-9_▁\-.]{1,40}\|>|</s>\s*(?:<s>|\[inst\])|<s>\s*\[inst\]")
+        Regex::new(r"(?i)<\|/?[a-z][a-z0-9_▁\-.]{1,40}\|>|</s>\s*(?:<s>|\[inst\])|<s>\s*\[inst\]")
             .expect("static regex")
     })
 }
@@ -495,7 +502,8 @@ fn edge(token: &str) -> Edge {
         | "<|end_response|>"
         | "<eos>"
         | "</tool_response>"
-        | "<tool_response|>" => Edge::Close,
+        | "<tool_response|>"
+        | "[|endofturn|]" => Edge::Close,
         "<|im_start|>"
         | "<|start_header_id|>"
         | "<|header_start|>"
@@ -519,7 +527,11 @@ fn edge(token: &str) -> Edge {
         | "<|start_response|>"
         | "<|start_thinking|>"
         | "<|start_action|>"
-        | "<|python_tag|>" => Edge::Open { role: false },
+        | "<|python_tag|>"
+        | "[|system|]"
+        | "[|user|]"
+        | "[|assistant|]"
+        | "[|tool|]" => Edge::Open { role: false },
         "<|begin_of_text|>"
         | "<|begin▁of▁sentence|>"
         | "<|begin_of_sentence|>"
