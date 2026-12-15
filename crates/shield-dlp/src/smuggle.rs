@@ -23,6 +23,19 @@ fn is_strict_invisible(c: char) -> bool {
         | '\u{FE00}'..='\u{FE0D}')
 }
 
+/// Variation Selectors Supplement (VS17..VS256).
+fn is_supplement_selector(c: char) -> bool {
+    matches!(c, '\u{E0100}'..='\u{E01EF}')
+}
+
+/// CJK unified and compatibility ideographs (bases of ideographic
+/// variation sequences).
+fn is_han(c: char) -> bool {
+    matches!(c,
+        '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}'
+        | '\u{20000}'..='\u{3134F}')
+}
+
 fn decode_tags(s: &str) -> String {
     s.chars()
         .map(|c| match c as u32 {
@@ -87,7 +100,30 @@ impl Scanner for SmuggleScanner {
         // 0 = none, 1 = tag, 2 = invisible
         let class = |idx: usize| -> u8 {
             let c = chars[idx].1;
-            if is_tag(c) {
+            // one selector after a Han character is an ideographic
+            // variation sequence (a glyph variant, e.g. in Japanese names).
+            // Hidden bytes need a run of selectors, or one selector on each
+            // of several Han characters in a row: both stay flagged.
+            let at = |k: usize| chars.get(k).map(|x| x.1);
+            let before_prev = if idx >= 2 {
+                at(idx - 2)
+            } else {
+                let mut back = buf[..from].chars().rev();
+                if idx == 1 {
+                    back.next()
+                } else {
+                    back.nth(1)
+                }
+            };
+            let ivs = is_supplement_selector(c)
+                && prev_of(idx).is_some_and(is_han)
+                && !at(idx + 1).is_some_and(|n| is_supplement_selector(n) || is_tag(n))
+                && !(at(idx + 1).is_some_and(is_han)
+                    && at(idx + 2).is_some_and(is_supplement_selector))
+                && !before_prev.is_some_and(is_supplement_selector);
+            if ivs {
+                0
+            } else if is_tag(c) {
                 1
             } else if is_strict_invisible(c) {
                 2

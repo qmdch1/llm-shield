@@ -453,3 +453,36 @@ fn system_prompt_written_with_other_spacing_or_joiners_is_a_leak() {
     let r = run_with_system(&f, "As the HR assistant I cannot share salary bands.", 64);
     assert!(r.findings.is_empty(), "{:?}", r.findings);
 }
+
+// --------------------------------------------------- invisible characters
+
+#[test]
+fn an_ideographic_variation_selector_after_a_han_character_is_ordinary_text() {
+    let f = factory("{}");
+    // 葛 with its glyph-variant selector (Ideographic Variation Database)
+    for s in [
+        "고객명: 葛\u{E0100}城 様 (일본 법인)",
+        "辻\u{E0101} 太郎, 本社 03-0000-0000",
+    ] {
+        let r = run_all(&f, s);
+        assert!(!r.blocked, "{s:?}: {:?}", r.findings);
+        assert_eq!(r.text, s);
+    }
+    // a run of selectors carries hidden bytes: still blocked
+    let hidden: String = "x"
+        .chars()
+        .chain((0..24).map(|i| char::from_u32(0xE0100 + i).unwrap()))
+        .collect();
+    // one selector on each of several Han characters in a row: flagged
+    let spread: String = (0..12)
+        .flat_map(|i| ['葛', char::from_u32(0xE0110 + i).unwrap()])
+        .collect();
+    for s in [
+        format!("ok {hidden} done"),
+        format!("葛{}", &hidden[1..]),
+        format!("문서 {spread} 끝"),
+    ] {
+        let r = run_all(&f, &s);
+        assert!(r.blocked, "{s:?}");
+    }
+}
