@@ -5,7 +5,9 @@ name: release
 #  - workflow_dispatch with `tag`: checks out that EXISTING tag (never a branch
 #    head), only when dispatched from the default branch, and refuses to touch
 #    a release that already exists (no --clobber, assets are never overwritten).
-# Without `tag`, a dispatch is a build-only dry run.
+# Without `tag`, a dispatch is a build-only dry run: every job a release runs
+# except publishing (the release, the container image), with the packages,
+# the offline bundles and the checksum list signed by a throwaway key.
 # Third-party actions are pinned by full commit SHA (updated by Dependabot).
 # No caches are restored or saved: release artifacts are built from scratch.
 
@@ -99,8 +101,10 @@ jobs:
     name: build ${{ matrix.target }}
     needs: prepare
     runs-on: ${{ matrix.os }}
-    # The musl build is best effort; it must not block the release.
-    continue-on-error: ${{ matrix.musl == true }}
+    # Every build is required: the static (musl) builds carry the rpm, the deb
+    # and the offline bundle of their architecture, the glibc builds serve
+    # install.sh (which falls back to the static build where glibc is older
+    # than 2.35), the macOS builds install.sh on a Mac.
     strategy:
       fail-fast: false
       matrix:
@@ -108,6 +112,7 @@ jobs:
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
           - { target: x86_64-unknown-linux-musl, os: ubuntu-22.04, musl: true }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-22.04-arm, musl: true }
           - { target: aarch64-apple-darwin, os: macos-15 }
           # macos-13 is retired: cross-compile the Intel binary on an arm runner.
           - { target: x86_64-apple-darwin, os: macos-15, cross: true }
@@ -142,6 +147,17 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: ./target/"$TARGET"/release/shield --version
+      - name: The static build is static
+        if: matrix.musl
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          bin="target/$TARGET/release/shield"
+          file "$bin"
+          if readelf -l "$bin" | grep -q 'INTERP'; then
+            echo "::error::$bin needs a program interpreter: it is not static"; exit 1
+          fi
       - name: Check cross-compiled binary
         if: matrix.cross
         env:
@@ -170,15 +186,47 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # rpm and deb for Linux from the binaries built above. amd64 carries the static
-  # musl binary (the glibc one does not start on RHEL 8); arm64 has no static
-  # build in the matrix, so it carries the glibc binary and the packages require
-  # glibc 2.35 or later. Also runs in a build-only dry run.
-  # Releases are GPG-signed when the secrets PKG_SIGNING_KEY (ASCII-armored
-  # private key) and PKG_SIGNING_PASSPHRASE exist; see deploy/packaging/README.md.
-  packages:
-    name: rpm and deb packages
+  # The media inspection models of the offline bundles, fetched once with the
+  # static binary built above (pinned URLs, SHA-256 verified while they are
+  # downloaded and again afterwards): every registry file, so that an
+  # air-gapped site can turn on the other OCR scripts too.
+  models:
+    name: media inspection models
     needs: [prepare, build]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: shield-x86_64-unknown-linux-musl
+          path: bin
+      - name: Fetch and verify every model
+        run: |
+          set -euo pipefail
+          (cd bin && sha256sum -c shield-x86_64-unknown-linux-musl.tar.gz.sha256)
+          mkdir -p shield models
+          tar -xzf bin/shield-x86_64-unknown-linux-musl.tar.gz -C shield ./shield
+          ./shield/shield models fetch --all --dir models
+          ./shield/shield models verify --all --dir models
+          du -sh models
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: media-models
+          path: models/*
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+  # Everything a release publishes, from the outputs above, with
+  # scripts/release-assets.sh: the archives, the rpm, the deb and the offline
+  # bundle of amd64 and arm64 (static binary), the public key and one
+  # checksum list over every asset, signed. A release is signed with the key
+  # of the secrets PKG_SIGNING_KEY / PKG_SIGNING_PASSPHRASE
+  # (deploy/packaging/README.md); a build-only dry run signs with a throwaway
+  # key made here, so that it exercises the same steps. The secrets are
+  # visible to this job only, and only when it builds a release.
+  assets:
+    name: packages, offline bundles, signed checksums
+    needs: [prepare, build, models]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -186,6 +234,11 @@ jobs:
       NFPM_VERSION: "2.49.1"
       NFPM_SHA256: 381db5efc5b65219f14b91aae0493577191ac399d1108abd5d1387a6ff900dd6  # Linux_x86_64.tar.gz
     steps:
+      - name: Free disk space (two 1.4 GB bundles, built and unpacked once each)
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.ref }}
@@ -193,9 +246,13 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: bin
-          pattern: shield-*-linux-*
+          pattern: shield-*
           merge-multiple: true
-      - name: Install nfpm (pinned version, SHA-256 verified)
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: media-models
+          path: models
+      - name: Install nfpm (pinned version, SHA-256 verified) and rpm
         run: |
           set -euo pipefail
           tgz="nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
@@ -205,28 +262,39 @@ jobs:
           mkdir -p "$RUNNER_TEMP/nfpm"
           tar -xzf "$RUNNER_TEMP/$tgz" -C "$RUNNER_TEMP/nfpm" nfpm
           echo "$RUNNER_TEMP/nfpm" >> "$GITHUB_PATH"
-      - name: Build packages
+          command -v rpm >/dev/null || { sudo apt-get update && sudo apt-get install -y rpm; }
+      - name: Build, sign and check every asset
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
           PUBLISH: ${{ needs.prepare.outputs.publish }}
-          # Only releases are signed: a dry run can be started from any branch.
+          # Only releases get the real key: a dry run can be started from any branch.
           PKG_SIGNING_KEY: ${{ needs.prepare.outputs.publish == 'true' && secrets.PKG_SIGNING_KEY || '' }}
           PKG_SIGNING_PASSPHRASE: ${{ needs.prepare.outputs.publish == 'true' && secrets.PKG_SIGNING_PASSPHRASE || '' }}
         run: |
           set -euo pipefail
-          sign=()
+          keyfile="$RUNNER_TEMP/pkg-signing.asc"
+          trap 'rm -f "$keyfile"; rm -rf "$RUNNER_TEMP/throwaway-gnupg"' EXIT
           if [ -n "$PKG_SIGNING_KEY" ]; then
-            keyfile="$RUNNER_TEMP/pkg-signing.asc"
-            trap 'rm -f "$keyfile"' EXIT
             (umask 077; printf '%s\n' "$PKG_SIGNING_KEY" > "$keyfile")
-            export SHIELD_SIGN_PASSPHRASE="$PKG_SIGNING_PASSPHRASE"
-            sign=(--sign-key "$keyfile")
-            summary="Linux packages: signed with the key of the secret PKG_SIGNING_KEY."
+            pass="$PKG_SIGNING_PASSPHRASE"
+            summary="Signed with the key of the secret PKG_SIGNING_KEY."
+          elif [ "$PUBLISH" = "true" ]; then
+            keyfile=""
+            pass=""
+            echo "::warning::the release is NOT signed: the secret PKG_SIGNING_KEY is not set"
+            summary="**The release is NOT signed:** the secret PKG_SIGNING_KEY is not set (deploy/packaging/README.md)."
           else
-            reason="the secret PKG_SIGNING_KEY is not set"
-            [ "$PUBLISH" = "true" ] || reason="build-only dry runs are not signed"
-            echo "::warning::the rpm and deb are NOT signed: $reason"
-            summary="**Linux packages are NOT signed:** $reason (deploy/packaging/README.md)."
+            # A dry run: the same signing steps with a key that exists only here.
+            pass="$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')"
+            export GNUPGHOME="$RUNNER_TEMP/throwaway-gnupg"
+            mkdir -m 700 "$GNUPGHOME"
+            printf '%s\n' "$pass" | gpg --batch --no-tty --quiet --pinentry-mode loopback --passphrase-fd 0 \
+              --quick-generate-key "LLM Shield dry run (throwaway) <dry-run@example.invalid>" rsa3072 sign 1d
+            (umask 077; printf '%s\n' "$pass" | gpg --batch --no-tty --quiet --pinentry-mode loopback \
+              --passphrase-fd 0 --armor --export-secret-keys dry-run@example.invalid > "$keyfile")
+            gpgconf --kill all
+            unset GNUPGHOME
+            summary="Dry run: signed with a throwaway key made in this job (not the release key)."
           fi
           unset PKG_SIGNING_KEY PKG_SIGNING_PASSPHRASE
           if [ -n "$TAG" ]; then
@@ -234,47 +302,29 @@ jobs:
           else
             version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
           fi
-          mkdir -p dist
-          package() { # package TARGET ARCH
-            (cd bin && sha256sum -c "shield-$1.tar.gz.sha256")
-            mkdir -p "unpacked/$1"
-            tar -xzf "bin/shield-$1.tar.gz" -C "unpacked/$1" ./shield
-            sh scripts/build-packages.sh --binary "unpacked/$1/shield" \
-              --version "$version" --arch "$2" --out "out/$2" ${sign[@]+"${sign[@]}"}
-            cp "out/$2"/*.rpm "out/$2"/*.deb dist/
-            if [ -f "out/$2/SHA256SUMS.asc" ]; then
-              cp "out/$2/RPM-GPG-KEY-llm-shield" dist/
-              # Renamed with its signature: the content, and so the signature, is unchanged.
-              cp "out/$2/SHA256SUMS" "dist/SHA256SUMS-$2"
-              cp "out/$2/SHA256SUMS.asc" "dist/SHA256SUMS-$2.asc"
-            fi
-          }
-          # The musl build is best effort (see `build`): without it there is no amd64 package.
-          if [ -f bin/shield-x86_64-unknown-linux-musl.tar.gz ]; then
-            package x86_64-unknown-linux-musl amd64
-          else
-            echo "::warning::no musl binary: the amd64 rpm and deb are NOT part of this release"
-          fi
-          package aarch64-unknown-linux-gnu arm64
-          echo "$summary" >> "$GITHUB_STEP_SUMMARY"
-          cd dist
-          for f in *.rpm *.deb; do
-            # A pre-release has "~" in its file name; GitHub would rename such an
-            # asset and the checksum file would no longer match.
-            asset="${f//\~/-}"
-            [ "$asset" = "$f" ] || mv "$f" "$asset"
-            sha256sum "$asset" > "$asset.sha256"
-          done
-          cat ./*.sha256
+          set --
+          [ -z "$keyfile" ] || set -- --sign-key "$keyfile"
+          SHIELD_SIGN_PASSPHRASE="$pass" sh scripts/release-assets.sh --artifacts bin --models models \
+            --version "$version" --out dist --arches "amd64 arm64" "$@"
+          unset pass
+          {
+            echo "$summary"
+            echo
+            echo '```'
+            ls -l dist
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: shield-packages
+          name: release-assets
           path: dist/*
           if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
 
   release:
     name: publish GitHub release
-    needs: [prepare, build, packages]
+    needs: [prepare, assets]
     if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -284,9 +334,18 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          name: release-assets
           path: dist
-          pattern: shield-*
-          merge-multiple: true
+      - name: The assets are the ones the assets job checked
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c --quiet SHA256SUMS
+          # Nothing that the checksum list does not name.
+          for f in *; do
+            case "$f" in SHA256SUMS | SHA256SUMS.asc) continue ;; esac
+            grep -q "  $f\$" SHA256SUMS || { echo "::error::$f is not in SHA256SUMS"; exit 1; }
+          done
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -294,13 +353,14 @@ jobs:
             dist/*.tar.gz
             dist/*.rpm
             dist/*.deb
+            dist/SHA256SUMS
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
-          cat dist/*.sha256
+          cat dist/SHA256SUMS
           # Never overwrite: creating fails if the release already exists.
           # A dashed tag (v1.0.0-rc1) is a prerelease: it must not become the "latest" release.
           pre=""
@@ -311,7 +371,9 @@ jobs:
 
   image:
     name: container image
-    needs: [prepare, build]
+    # Not before the release assets were made and checked: a release that
+    # fails halfway pushes no image either.
+    needs: [prepare, assets]
     runs-on: ubuntu-latest
     if: needs.prepare.outputs.publish == 'true'
     permissions:
