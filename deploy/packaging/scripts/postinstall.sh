@@ -29,29 +29,33 @@ if [ -d /run/systemd/system ]; then
     systemctl daemon-reload || true
 fi
 
-if [ "$upgrade" = 1 ]; then
+if [ ! -e /etc/shield/shield.yaml ]; then
+    [ "$upgrade" = 0 ] || echo "llm-shield: upgraded (no configuration yet)."
+    cat <<'MSG'
+llm-shield: installed. Nothing is configured, enabled or started yet. To
+configure, start and verify the service in one command, as root:
+    shield setup --upstream http://127.0.0.1:11434     # your model server, or --detect
+For a security review add --profile enterprise --tls-cert FILE --tls-key FILE;
+on an air-gapped host --models DIR installs the media inspection models.
+Step by step instead: /usr/share/doc/llm-shield/docs/INSTALL.md, section 8
+(Korean: docs/ko/install.md, chapter 5; online:
+https://github.com/qmdch1/llm-shield/blob/main/docs/INSTALL.md#8-enterprise-deployment).
+MSG
+elif [ "$upgrade" = 1 ]; then
     cat <<'MSG'
 llm-shield: upgraded. A running service was NOT restarted and still runs the
-previous binary. Restart it in your maintenance window:
-    shield --check                  # read every "error:" line first
-    systemctl restart shield
-    SHIELD_API_KEY=$(cat /etc/shield/secrets/client-api-key) \
-        shield doctor --self-test    # without API keys: just the second line
+previous binary. In your maintenance window, as root:
+    shield setup --restart
+It checks the configuration with the new binary as the service account, then
+restarts the service and verifies it; if a check fails nothing is restarted.
+Step by step instead: /usr/share/doc/llm-shield/docs/INSTALL.md, section 6
+(https://github.com/qmdch1/llm-shield/blob/main/docs/INSTALL.md#6-upgrading).
 MSG
-fi
-
-if [ ! -e /etc/shield/shield.yaml ]; then
+else
     cat <<'MSG'
-llm-shield: installed. The service is neither enabled nor started. Next steps (as root):
-  1. shield init --upstream http://127.0.0.1:11434     # your LLM server; or --detect
-     (do not add --systemd: the package already installed the unit)
-  2. shield models fetch --from /path/to/models --dir /var/lib/shield/models
-     (media inspection models; without --from they are downloaded)
-  3. chown -R shield:shield /etc/shield /var/lib/shield
-  4. systemctl enable --now shield
-  5. SHIELD_API_KEY=$(cat /etc/shield/secrets/client-api-key) \
-         shield doctor --self-test
-Documentation: /usr/share/doc/llm-shield/
+llm-shield: installed; the configuration /etc/shield/shield.yaml was kept.
+To check it, start the service (if it is not running) and verify it, as root:
+    shield setup
 MSG
 fi
 

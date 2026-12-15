@@ -409,28 +409,28 @@ S="$PREFIX/bin/shield"
 if [ ! -f "$ROOT$CONFIG" ]; then
     cat <<NEXT
 
-Next steps (as root):
-  $S init --upstream http://127.0.0.1:11434    # your LLM server (or --detect); no --systemd
-                                                # for a security review add: --profile enterprise --tls-cert FILE --tls-key FILE
-  chown -R shield:shield /etc/shield /var/lib/shield
-  $S models verify --dir $MODELS_DIR
-  systemctl enable --now shield
-  SHIELD_API_KEY=\$(cat /etc/shield/secrets/client-api-key) $S doctor --self-test
-  $S doctor --compliance                        # the compliance self-check (--lang ko)
-Guides: docs/INSTALL.md (section 8) and docs/ko/ in this bundle.
+Next step, as root: configure, start and verify the service in one command
+  $S setup --upstream http://127.0.0.1:11434    # your model server, or --detect
+For a security review add --profile enterprise --tls-cert FILE --tls-key FILE.
+Step by step instead: docs/INSTALL.md (section 8) and docs/ko/install.md
+(chapter 5) in this bundle.
+NEXT
+elif [ "$running" = 1 ] && [ $((bin_changed + unit_changed + models_copied)) -gt 0 ]; then
+    say "shield is running and was NOT restarted: the changes take effect at the next restart."
+    cat <<NEXT
+
+The configuration $CONFIG was left as it is. In your maintenance window, as
+root (back up /etc/shield and /var/lib/shield first if you may need to roll
+back): check it with the new binary, restart and verify the service
+  $S setup --restart
+If a check fails nothing is restarted. Step by step instead: docs/INSTALL.md
+(section 6) and docs/ko/install.md (chapter 9) in this bundle.
 NEXT
 else
     cat <<NEXT
 
-The configuration $CONFIG was left as it is. Next steps (as root):
-  $S --check                                    # read every "error:" line
-  $S models verify --dir $MODELS_DIR
-  systemctl restart shield                      # or: systemctl enable --now shield
-  SHIELD_API_KEY=\$(cat /etc/shield/secrets/client-api-key) $S doctor --self-test
-                                                # (without API keys: leave out SHIELD_API_KEY=...)
+The configuration $CONFIG was left as it is. To check it, start the service
+(if it is not running) and verify it, as root
+  $S setup
 NEXT
-    if [ "$running" = 1 ] && [ $((bin_changed + unit_changed + models_copied)) -gt 0 ]; then
-        say "shield is running and was NOT restarted: the changes take effect at the next restart."
-        say "Back up /etc/shield and /var/lib/shield before that restart if you may need to roll back."
-    fi
 fi
