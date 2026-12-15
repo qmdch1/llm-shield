@@ -14,6 +14,7 @@
 mod access;
 pub mod auth;
 pub mod client_ip;
+pub(crate) mod clock;
 mod decode;
 pub mod error;
 mod event_gate;

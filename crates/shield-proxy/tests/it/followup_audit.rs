@@ -673,3 +673,63 @@ async fn ollama_stream_passes_large_released_arguments() {
         .expect("tool call");
     assert_eq!(args.as_str().unwrap().len(), 300_000);
 }
+
+// ---------------------------------------------------------------- extreme configured values
+
+/// Timeouts and counts at the limit of their types, passed to Shield
+/// without the configuration's own checks: no deadline or semaphore
+/// panics, at start or per request, and requests (streamed and not) are
+/// served; such values mean "no bound in practice".
+#[tokio::test]
+async fn extreme_timeouts_and_counts_do_not_panic() {
+    let (up, mock) = crate::common::start_mock().await;
+    mock.set_pieces(&["Hel", "lo"]);
+    let yaml = crate::common::base_yaml(up);
+    let mut config =
+        shield_config::Config::from_yaml_str_with(&yaml, |_| None).expect("test config");
+    let http = &mut config.inbound.http;
+    http.max_concurrent_requests = usize::MAX;
+    http.max_connections = usize::MAX;
+    http.body_read_timeout_s = u64::MAX;
+    http.max_connection_age_s = u64::MAX;
+    http.http2_idle_timeout_s = u64::MAX;
+    config.inbound.media.inspect.concurrency = usize::MAX;
+    config.inbound.media.inspect.audio.concurrency = usize::MAX;
+    let upc = &mut config.upstream;
+    upc.timeout_s = u64::MAX;
+    upc.idle_timeout_s = u64::MAX;
+    upc.max_stream_s = u64::MAX;
+    upc.max_response_s = u64::MAX;
+    config.stream.keepalive_s = u64::MAX;
+    config.stream.client_stall_s = u64::MAX;
+    config.stream.coalesce_ms = u64::MAX;
+    let state =
+        shield_proxy::AppState::new(Arc::new(config), shield_core::Registry::new()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        shield_proxy::serve(listener, state, None, async {
+            let _ = rx.await;
+        })
+        .await
+        .unwrap();
+    });
+    let client = shield_proxy::tls::http_client_builder()
+        .no_proxy()
+        .build()
+        .unwrap();
+    for stream in [false, true] {
+        let r = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .bearer_auth(CLIENT_KEY)
+            .json(&crate::common::chat_body("hi", stream))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "stream {stream}");
+        let text = r.text().await.unwrap();
+        assert!(text.contains("Hel"), "stream {stream}: {text}");
+    }
+    drop(tx);
+}

@@ -298,16 +298,7 @@ pub(crate) async fn forward(
     let up = &state.config().upstream;
     let started = tokio::time::Instant::now();
     let idle = h::secs(up.idle_timeout_s);
-    let (header_deadline, body_deadline) = if stream {
-        (
-            Some(started + Duration::from_secs(up.timeout_s)),
-            h::secs(up.max_stream_s).map(|d| started + d),
-        )
-    } else {
-        let total = h::secs(up.max_response_s).map(|d| d.max(Duration::from_secs(up.timeout_s)));
-        let deadline = total.map(|d| started + d);
-        (deadline, deadline)
-    };
+    let (header_deadline, body_deadline) = h::upstream_deadlines(up, started, stream);
     let path = route.path();
     let rb = h::upstream_request(state, Method::POST, path, ctx.request_id)
         .header(header::CONTENT_TYPE, "application/json")

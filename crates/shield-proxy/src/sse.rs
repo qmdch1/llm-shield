@@ -265,7 +265,9 @@ impl Stream for Watchdog {
                 if let Some((limit, timer, armed)) = this.idle.as_mut() {
                     if !*armed {
                         *armed = true;
-                        timer.as_mut().reset(tokio::time::Instant::now() + *limit);
+                        timer
+                            .as_mut()
+                            .reset(crate::clock::after(tokio::time::Instant::now(), *limit));
                     }
                     if timer.as_mut().poll(cx).is_ready() {
                         this.ended = true;
@@ -441,8 +443,9 @@ impl StreamInspector {
             // `last + keepalive`, so a keepalive still goes out exactly
             // when nothing was sent for `keepalive_s`.
             let idle = Duration::from_secs(365 * 24 * 3600);
-            let keepalive_timer = tokio::time::sleep_until(last + keepalive.unwrap_or(idle));
-            let stall_timer = tokio::time::sleep_until(last + idle);
+            let keepalive_timer =
+                tokio::time::sleep_until(crate::clock::after(last, keepalive.unwrap_or(idle)));
+            let stall_timer = tokio::time::sleep_until(crate::clock::after(last, idle));
             tokio::pin!(keepalive_timer, stall_timer);
             loop {
                 let item = tokio::select! {
@@ -454,7 +457,7 @@ impl StreamInspector {
                         None => return,
                     },
                     () = &mut keepalive_timer, if keepalive.is_some() => {
-                        let due = last + keepalive.unwrap_or(idle);
+                        let due = crate::clock::after(last, keepalive.unwrap_or(idle));
                         if due > tokio::time::Instant::now() {
                             keepalive_timer.as_mut().reset(due);
                             continue;
@@ -476,7 +479,7 @@ impl StreamInspector {
                     Some(limit) => {
                         stall_timer
                             .as_mut()
-                            .reset(tokio::time::Instant::now() + limit);
+                            .reset(crate::clock::after(tokio::time::Instant::now(), limit));
                         tokio::select! {
                             biased;
                             r = tx.send(item) => r.is_ok(),

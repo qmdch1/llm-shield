@@ -177,8 +177,11 @@ pub async fn serve_live(
         max_streams_per_sec: u64::from(limits.http2_max_streams_per_sec),
     };
     // Global open-connection cap (D4); `0` = none.
-    let slots =
-        (limits.max_connections > 0).then(|| Arc::new(Semaphore::new(limits.max_connections)));
+    let slots = (limits.max_connections > 0).then(|| {
+        Arc::new(Semaphore::new(crate::clock::permits(
+            limits.max_connections,
+        )))
+    });
     // Server-wide graceful shutdown: every connection task holds a
     // receiver; `closed()` resolves when the last one is gone.
     let (stop_tx, stop_rx) = watch::channel(());
@@ -294,7 +297,7 @@ pub async fn serve_live(
     drop(listener);
     drop(stop_rx);
     let _ = stop_tx.send(());
-    let drain_until = Instant::now() + drain;
+    let drain_until = crate::clock::after(Instant::now(), drain);
     tracing::info!(
         open_connections = stop_tx.receiver_count(),
         drain_s = drain.as_secs(),
@@ -693,7 +696,8 @@ struct IdleWatch {
 impl IdleWatch {
     fn new(timeout: Duration) -> Self {
         let period = (timeout / IDLE_CHECKS).max(Duration::from_millis(1));
-        let mut tick = tokio::time::interval_at(Instant::now() + period, period);
+        let mut tick =
+            tokio::time::interval_at(crate::clock::after(Instant::now(), period), period);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         Self {
             tick,
@@ -741,7 +745,7 @@ where
     tokio::pin!(conn);
     let age = async {
         match limits.max_age {
-            Some(a) => tokio::time::sleep_until(accepted + a).await,
+            Some(a) => tokio::time::sleep_until(crate::clock::after(accepted, a)).await,
             None => std::future::pending().await,
         }
     };

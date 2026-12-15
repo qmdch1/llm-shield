@@ -1511,7 +1511,7 @@ where
         futures::pin_mut!(body);
         let mut last = tokio::time::Instant::now();
         loop {
-            let next_keepalive = keepalive.map(|k| last + k);
+            let next_keepalive = keepalive.map(|k| crate::clock::after(last, k));
             let item = tokio::select! {
                 biased;
                 () = tx.closed() => return,

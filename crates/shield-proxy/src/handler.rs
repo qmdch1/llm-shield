@@ -2842,7 +2842,7 @@ async fn read_body(
     grace: Duration,
 ) -> Result<Bytes, BodyError> {
     let start = tokio::time::Instant::now();
-    let deadline = start + timeout;
+    let deadline = crate::clock::after(start, timeout);
     let mut stream = body.into_data_stream();
     let mut first: Option<Bytes> = None;
     let mut buf: Vec<u8> = Vec::new();
@@ -2853,7 +2853,7 @@ async fn read_body(
         // The instant at which `received` bytes fall below the floor.
         let slow_at = (min_rate_bps > 0).then(|| {
             let needed = Duration::from_millis(received.saturating_mul(1000) / min_rate_bps);
-            start + grace.max(needed)
+            crate::clock::after(start, grace.max(needed))
         });
         let rate_bound = slow_at.filter(|t| *t < deadline);
         sleep.as_mut().reset(rate_bound.unwrap_or(deadline));
@@ -3055,6 +3055,29 @@ pub(crate) fn secs(s: u64) -> Option<Duration> {
     (s > 0).then(|| Duration::from_secs(s))
 }
 
+/// The deadlines of an upstream request started at `started`: (response
+/// headers, body). A stream waits `upstream.timeout_s` for its headers and
+/// `max_stream_s` in all; a buffered answer `max_response_s` (at least
+/// `timeout_s`) for both. Configured values too large to add are "never"
+/// ([`crate::clock::after`]).
+pub(crate) fn upstream_deadlines(
+    up: &shield_config::UpstreamConfig,
+    started: tokio::time::Instant,
+    stream: bool,
+) -> (Option<tokio::time::Instant>, Option<tokio::time::Instant>) {
+    let at = |d: Duration| crate::clock::after(started, d);
+    if stream {
+        (
+            Some(at(Duration::from_secs(up.timeout_s))),
+            secs(up.max_stream_s).map(at),
+        )
+    } else {
+        let total = secs(up.max_response_s).map(|d| d.max(Duration::from_secs(up.timeout_s)));
+        let deadline = total.map(at);
+        (deadline, deadline)
+    }
+}
+
 /// Sends `rb`, waiting for the response headers until `deadline`.
 pub(crate) async fn send_until(
     rb: reqwest::RequestBuilder,
@@ -3212,8 +3235,8 @@ pub(crate) async fn read_limited(
     loop {
         let until = match (idle, deadline) {
             (None, d) => d,
-            (Some(i), None) => Some(tokio::time::Instant::now() + i),
-            (Some(i), Some(d)) => Some(d.min(tokio::time::Instant::now() + i)),
+            (Some(i), None) => Some(crate::clock::after(tokio::time::Instant::now(), i)),
+            (Some(i), Some(d)) => Some(d.min(crate::clock::after(tokio::time::Instant::now(), i))),
         };
         let item = match until {
             Some(u) => tokio::time::timeout_at(u, stream.next())
@@ -3703,16 +3726,7 @@ async fn forward_generation(
     let up = &state.config().upstream;
     let started = tokio::time::Instant::now();
     let idle = secs(up.idle_timeout_s);
-    let (header_deadline, body_deadline) = if stream {
-        (
-            Some(started + Duration::from_secs(up.timeout_s)),
-            secs(up.max_stream_s).map(|d| started + d),
-        )
-    } else {
-        let total = secs(up.max_response_s).map(|d| d.max(Duration::from_secs(up.timeout_s)));
-        let deadline = total.map(|d| started + d);
-        (deadline, deadline)
-    };
+    let (header_deadline, body_deadline) = upstream_deadlines(up, started, stream);
     let rb = upstream_request(state, Method::POST, path, ctx.request_id)
         .header(header::CONTENT_TYPE, "application/json")
         .header(
@@ -3952,16 +3966,7 @@ async fn forward_responses(
     let up = &state.config().upstream;
     let started = tokio::time::Instant::now();
     let idle = secs(up.idle_timeout_s);
-    let (header_deadline, body_deadline) = if stream {
-        (
-            Some(started + Duration::from_secs(up.timeout_s)),
-            secs(up.max_stream_s).map(|d| started + d),
-        )
-    } else {
-        let total = secs(up.max_response_s).map(|d| d.max(Duration::from_secs(up.timeout_s)));
-        let deadline = total.map(|d| started + d);
-        (deadline, deadline)
-    };
+    let (header_deadline, body_deadline) = upstream_deadlines(up, started, stream);
     let rb = upstream_request(state, Method::POST, path, ctx.request_id)
         .header(header::CONTENT_TYPE, "application/json")
         .header(
