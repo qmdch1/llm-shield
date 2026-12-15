@@ -2,7 +2,7 @@
 # Assembles the offline (air-gapped) installation bundle of LLM Shield.
 #
 #   sh scripts/make-offline-bundle.sh --binary PATH --models DIR --version X.Y.Z \
-#       --target TRIPLE --out DIR [--packages DIR] [--sign KEYID]
+#       --target TRIPLE --out DIR [--packages DIR] [--sign KEYID | --sign-key FILE]
 #
 # Writes DIR/shield-offline-<version>-<target>/, the same as a .tar.gz and its
 # .sha256. No network access. See deploy/offline/README.md.
@@ -13,6 +13,10 @@
 #               packages (build-packages.sh --sign-key), their public key
 #               RPM-GPG-KEY-llm-shield, SHA256SUMS and SHA256SUMS.asc
 #   --sign      add SHA256SUMS.asc, a detached GPG signature of SHA256SUMS
+#               made with KEYID of the caller's keyring
+#   --sign-key  the same with the ASCII-armored private key in FILE, in a
+#               temporary keyring (the key of build-packages.sh --sign-key);
+#               its passphrase is read from SHIELD_SIGN_PASSPHRASE
 #
 # SOURCE_DATE_EPOCH sets the file times (default: the time of the last commit).
 # SHIELD_BUNDLE_ALLOW_ANY_BINARY=1 skips the Linux binary check (tests only).
@@ -21,13 +25,17 @@ set -eu
 usage() {
     cat <<USAGE
 Usage: make-offline-bundle.sh --binary PATH --models DIR --version X.Y.Z --target TRIPLE --out DIR
-                              [--packages DIR] [--sign KEYID]
+                              [--packages DIR] [--sign KEYID | --sign-key FILE]
 USAGE
 }
 
 log() { printf '%s\n' "make-offline-bundle.sh: $*" >&2; }
 die() { log "error: $*"; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
+
+# Kept in a shell variable only: no child process inherits it unasked.
+passphrase=${SHIELD_SIGN_PASSPHRASE:-}
+unset SHIELD_SIGN_PASSPHRASE
 
 BINARY=""
 MODELS=""
@@ -36,10 +44,11 @@ TARGET=""
 OUT=""
 PACKAGES=""
 SIGN=""
+SIGN_KEY=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --binary | --models | --version | --target | --out | --packages | --sign)
+        --binary | --models | --version | --target | --out | --packages | --sign | --sign-key)
             [ $# -ge 2 ] || die "$1 needs a value"
             case "$1" in
                 --binary) BINARY=$2 ;;
@@ -49,6 +58,10 @@ while [ $# -gt 0 ]; do
                 --out) OUT=$2 ;;
                 --packages) PACKAGES=$2 ;;
                 --sign) SIGN=$2 ;;
+                --sign-key)
+                    # An empty value must not silently give an unsigned bundle.
+                    [ -n "$2" ] || die "--sign-key needs a file name"
+                    SIGN_KEY=$2 ;;
             esac
             shift 2 ;;
         -h | --help) usage; exit 0 ;;
@@ -75,8 +88,14 @@ if [ "${SHIELD_BUNDLE_ALLOW_ANY_BINARY:-0}" != 1 ]; then
     machine=$(od -An -tx1 -j18 -N2 "$BINARY" | tr -d ' \n')
     [ "$magic" = 7f454c46 ] && [ "$machine" = "$want_machine" ] || die "$BINARY is not a Linux binary for $TARGET"
 fi
-if [ -n "$SIGN" ]; then
-    have gpg || die "--sign needs gpg, which is not installed"
+[ -z "$SIGN" ] || [ -z "$SIGN_KEY" ] || die "--sign and --sign-key exclude each other"
+if [ -n "$SIGN" ] || [ -n "$SIGN_KEY" ]; then
+    have gpg || die "signing needs gpg, which is not installed"
+fi
+if [ -n "$SIGN_KEY" ]; then
+    [ -f "$SIGN_KEY" ] || die "no such key file: $SIGN_KEY"
+    grep -q -e '-----BEGIN PGP PRIVATE KEY BLOCK-----' "$SIGN_KEY" ||
+        die "$SIGN_KEY is not an ASCII-armored OpenPGP private key"
 fi
 
 sha256_file() {
@@ -105,13 +124,40 @@ B="$OUT/$NAME"
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/shield-bundle.XXXXXX")
 done_ok=0
+GPG_DIR=""
 cleanup() {
+    if [ -n "$GPG_DIR" ]; then
+        GNUPGHOME="$GPG_DIR" gpgconf --kill all >/dev/null 2>&1 || true
+        rm -rf "$GPG_DIR"
+    fi
     rm -rf "$WORK"
     # Never leave a half-made bundle that looks complete.
     [ "$done_ok" = 1 ] || rm -rf "$B" "$B.tar.gz" "$B.tar.gz.sha256"
 }
 trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
+
+# The signing key is tried before anything is built: a wrong passphrase or
+# an expired key must not cost a 1 GB bundle.
+gpg_tmp() { gpg --homedir "$GPG_DIR" --batch --no-tty --quiet "$@"; }
+sign_tmp() { # sign_tmp FILE SIGNATURE: passphrase through a pipe, never an argument
+    printf '%s\n' "$passphrase" | gpg_tmp --pinentry-mode loopback --passphrase-fd 0 \
+        --local-user "$SIGN_FPR!" --armor --output "$2" --detach-sign "$1"
+}
+SIGN_FPR=""
+if [ -n "$SIGN_KEY" ]; then
+    base=${TMPDIR:-/tmp}
+    [ ${#base} -le 60 ] || base=/tmp # gpg-agent's socket path is limited
+    GPG_DIR=$(mktemp -d "$base/shield-gpg.XXXXXX")
+    gpg_tmp --import "$SIGN_KEY" || die "gpg could not read the private key in $SIGN_KEY"
+    SIGN_FPR=$(gpg_tmp --with-colons --list-secret-keys | awk -F: '$1 == "fpr" { print $10; exit }')
+    [ -n "$SIGN_FPR" ] || die "$SIGN_KEY holds no private key"
+    : >"$WORK/probe"
+    sign_tmp "$WORK/probe" "$WORK/probe.asc" ||
+        die "gpg cannot sign with the key in $SIGN_KEY (wrong or missing SHIELD_SIGN_PASSPHRASE, or an expired or revoked key)"
+    gpg_tmp --verify "$WORK/probe.asc" "$WORK/probe" 2>/dev/null ||
+        die "the trial signature of the key in $SIGN_KEY does not verify"
+fi
 
 mkdir "$B" "$B/models" "$B/systemd" "$B/config" "$B/docs"
 cp "$BINARY" "$B/shield"
@@ -229,6 +275,13 @@ if [ -n "$SIGN" ]; then
         die "gpg could not sign SHA256SUMS with $SIGN"
     chmod 644 "$B/SHA256SUMS.asc"
     log "signed SHA256SUMS with $SIGN"
+elif [ -n "$SIGN_KEY" ]; then
+    sign_tmp "$B/SHA256SUMS" "$B/SHA256SUMS.asc" || die "gpg could not sign SHA256SUMS"
+    gpg_tmp --verify "$B/SHA256SUMS.asc" "$B/SHA256SUMS" 2>/dev/null || die "the signature of SHA256SUMS does not verify"
+    chmod 644 "$B/SHA256SUMS.asc"
+    log "signed SHA256SUMS with the key $SIGN_FPR"
+else
+    log "NOTE: the bundle is NOT signed (no --sign / --sign-key): install-offline.sh --require-signature refuses it"
 fi
 
 TZ=UTC0 find "$B" -exec touch -t "$stamp" {} +

@@ -155,3 +155,23 @@ done
 mkdir "$W/root"
 sh "$B/install-offline.sh" --dry-run --root "$W/root" >"$W/log" 2>&1 || { cat "$W/log" >&2; fail "install-offline.sh --dry-run"; }
 ok "offline bundle carries the public key; its checksums pass the installer"
+
+# ---- the offline bundle signed with the key file (the release workflow's way)
+
+SHIELD_SIGN_PASSPHRASE="$PASS" SHIELD_BUNDLE_ALLOW_ANY_BINARY=1 sh "$BUNDLE" --binary "$W/shield" \
+    --models "$W/models" --version 0.0.1 --target x86_64-unknown-linux-musl --out "$W/bundle-signed" \
+    --sign-key "$W/key.asc" >"$W/log" 2>&1 || { cat "$W/log" >&2; fail "signed offline bundle"; }
+B="$W/bundle-signed/shield-offline-0.0.1-x86_64-unknown-linux-musl"
+host --verify "$B/SHA256SUMS.asc" "$B/SHA256SUMS" 2>/dev/null || fail "the bundle signature does not verify"
+mkdir "$W/root2"
+GNUPGHOME="$W/host" sh "$B/install-offline.sh" --require-signature --root "$W/root2" >"$W/log" 2>&1 ||
+    { cat "$W/log" >&2; fail "install-offline.sh --require-signature"; }
+grep -q 'good signature from key' "$W/log" || fail "the installer did not check the signature"
+ok "offline bundle signed with --sign-key: the installer accepts it with --require-signature"
+if SHIELD_SIGN_PASSPHRASE=wrong SHIELD_BUNDLE_ALLOW_ANY_BINARY=1 sh "$BUNDLE" --binary "$W/shield" \
+    --models "$W/models" --version 0.0.1 --target x86_64-unknown-linux-musl --out "$W/bundle-bad" \
+    --sign-key "$W/key.asc" >"$W/log" 2>&1; then
+    fail "a wrong passphrase gave a bundle"
+fi
+[ -z "$(ls -A "$W/bundle-bad" 2>/dev/null)" ] || fail "a wrong passphrase left a bundle"
+ok "a wrong passphrase is refused before the bundle is made"

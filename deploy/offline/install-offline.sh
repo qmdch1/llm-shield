@@ -83,8 +83,35 @@ sha256_of() {
 
 # ---- 1. verify the bundle before anything else
 
+# Everything is read relative to the bundle directory from here on (a
+# renamed or replaced directory of the same name is not followed).
 cd "$BUNDLE"
-[ -f SHA256SUMS ] || die "no SHA256SUMS next to this script: not a complete bundle"
+[ -f SHA256SUMS ] && [ ! -L SHA256SUMS ] || die "no SHA256SUMS next to this script: not a complete bundle"
+
+# Root installs what it verified: a bundle that other users can change could
+# be changed between the check and the copy.
+if [ "$DRY" = 0 ]; then
+    loose=$(find . \( -type l -o -perm -0020 -o -perm -0002 \) -print | head -n 1)
+    if [ -z "$loose" ] && [ -z "$ROOT" ]; then
+        loose=$(find . ! -user 0 -print | head -n 1)
+    fi
+    [ -z "$loose" ] || die "other users can change the bundle ($BUNDLE/${loose#./} is a link, writable by group or others, or not owned by root): unpack it as root into a directory only root can write (tar -xzf ... -C /root), then run it from there; nothing was changed"
+fi
+
+# A private copy of the checksum list (and its signature): what is verified
+# is what is used, even if the bundle changes later.
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/shield-install.XXXXXX")
+NEWBIN=""
+cleanup() {
+    rm -rf "$TMP"
+    [ -z "$NEWBIN" ] || rm -f "$NEWBIN"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
+SUMS="$TMP/SHA256SUMS"
+cat SHA256SUMS >"$SUMS"
+if [ -f SHA256SUMS.asc ] && [ ! -L SHA256SUMS.asc ]; then cat SHA256SUMS.asc >"$TMP/SHA256SUMS.asc"; fi
+
 bad=0
 checked=0
 while IFS= read -r line; do
@@ -101,7 +128,7 @@ while IFS= read -r line; do
         bad=1
     fi
     checked=$((checked + 1))
-done <SHA256SUMS
+done <"$SUMS"
 [ "$bad" = 0 ] || die "the bundle does not match SHA256SUMS; nothing was changed. Copy it again and compare the archive checksum."
 [ "$checked" -gt 0 ] || die "SHA256SUMS is empty"
 
@@ -109,13 +136,20 @@ done <SHA256SUMS
 listed() {
     while IFS= read -r line; do
         [ "${line#*  }" = "$1" ] && return 0
-    done <"$BUNDLE/SHA256SUMS"
+    done <"$SUMS"
     return 1
 }
 sum_of() {
     while IFS= read -r line; do
         [ "${line#*  }" != "$1" ] || { printf '%s\n' "${line%%  *}"; return 0; }
-    done <"$BUNDLE/SHA256SUMS"
+    done <"$SUMS"
+}
+# staged FILE COPY: copies the bundle's FILE to COPY and checks the copy
+# against the verified checksum list (the bundle may have changed since).
+staged() {
+    cat "$1" >"$2" || die "cannot read $1 from the bundle"
+    [ "$(sha256_of "$2")" = "$(sum_of "$1")" ] ||
+        die "$1 changed after it was verified (a damaged medium, or another account changing the bundle); nothing more was changed"
 }
 for f in shield systemd/shield.service; do
     listed "$f" || die "SHA256SUMS does not cover $f"
@@ -126,12 +160,12 @@ unsigned() {
     [ "$REQUIRE_SIG" = 0 ] || die "$1 (--require-signature)"
     warn "$1"
 }
-if [ ! -f SHA256SUMS.asc ]; then
+if [ ! -f "$TMP/SHA256SUMS.asc" ]; then
     unsigned "the bundle is not signed: its checksums only detect accidental damage"
 elif ! have gpg; then
     unsigned "gpg is not installed, so the signature in SHA256SUMS.asc could NOT be verified"
 else
-    status=$(gpg --batch --status-fd 1 --verify SHA256SUMS.asc SHA256SUMS 2>/dev/null) || true
+    status=$(gpg --batch --status-fd 1 --verify "$TMP/SHA256SUMS.asc" "$SUMS" 2>/dev/null) || true
     case "$status" in
         *"[GNUPG:] BADSIG"* | *"[GNUPG:] EXPKEYSIG"* | *"[GNUPG:] REVKEYSIG"* | *"[GNUPG:] EXPSIG"*)
             die "bad, expired or revoked signature on SHA256SUMS; nothing was changed" ;;
@@ -191,21 +225,12 @@ if [ -z "$ROOT" ]; then
         aarch64) want_machine=b700 ;;
         *) want_machine=unknown ;;
     esac
-    machine=$(od -An -tx1 -j18 -N2 "$BUNDLE/shield" | tr -d ' \n')
+    machine=$(od -An -tx1 -j18 -N2 shield | tr -d ' \n')
     [ "$machine" = "$want_machine" ] || die "the bundled binary is not built for $(uname -m)"
 fi
 for f in "$ETC" "$DATA" "$M"; do
     [ ! -L "$f" ] || die "$f is a symbolic link; install into a real directory"
 done
-
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/shield-install.XXXXXX")
-NEWBIN=""
-cleanup() {
-    rm -rf "$TMP"
-    [ -z "$NEWBIN" ] || rm -f "$NEWBIN"
-}
-trap cleanup EXIT
-trap 'exit 1' INT TERM HUP
 
 # ---- 3. stage the binary and prove that it runs, before changing anything else
 
@@ -214,8 +239,9 @@ if [ -f "$BIN" ] && [ "$(sha256_of "$BIN")" = "$(sum_of shield)" ]; then
     bin_changed=0
 elif [ "$DRY" = 0 ]; then
     mkdir -p "$ROOT$PREFIX/bin"
-    NEWBIN="$ROOT$PREFIX/bin/.shield.new.$$"
-    install -m 0755 "$BUNDLE/shield" "$NEWBIN"
+    NEWBIN=$(mktemp "$ROOT$PREFIX/bin/.shield.new.XXXXXX")
+    staged shield "$NEWBIN"
+    chmod 0755 "$NEWBIN"
     if ! "$NEWBIN" --version >/dev/null 2>&1; then
         [ -n "$ROOT" ] || die "the bundled binary does not run on this host; the installed one was not changed"
         warn "the bundled binary does not run on this host (ignored with --root)"
@@ -281,27 +307,35 @@ if [ "$DRY" = 0 ]; then
 fi
 
 install_model() { # install_model NAME
-    src="$BUNDLE/models/$1"
+    src="models/$1"
     dest="$M/$1"
     want=$(sum_of "models/$1")
     [ ! -d "$dest" ] || die "$dest is a directory"
-    if [ -f "$dest" ] && [ ! -L "$dest" ] && [ "$(sha256_of "$dest" 2>/dev/null)" = "$want" ]; then
-        if [ "$DRY" = 0 ] && ! as_service test -r "$dest"; then own "$dest"; fi
+    # A file the service account cannot read is copied again (as that
+    # account), never handed over by root: root does not change the owner
+    # of anything inside a directory that account owns.
+    if [ -f "$dest" ] && [ ! -L "$dest" ] && [ "$(sha256_of "$dest" 2>/dev/null)" = "$want" ] &&
+        { [ "$DRY" = 1 ] || as_service test -r "$dest"; }; then
         models_kept=$((models_kept + 1))
         return 0
     fi
     if [ "$DRY" = 1 ]; then
         say "would copy models/$1 to $dest"
     else
+        # Written by the service account to a temporary name, checked by
+        # root, and only then put in place.
+        t=$(as_service mktemp "$M/.install.XXXXXX") || die "cannot write in $M"
         # shellcheck disable=SC2016
-        as_service sh -c 'set -eu
-umask 022
-t=$(mktemp "$1/.install.XXXXXX")
-trap "rm -f \"$t\"" EXIT
-cat >"$t"
-chmod 0644 "$t"
-mv -f "$t" "$2"' sh "$M" "$dest" <"$src" || die "could not write $dest (disk full?)"
-        [ "$(sha256_of "$dest")" = "$want" ] || die "$dest does not match the bundle after copying"
+        if ! as_service sh -c 'cat >"$1"' sh "$t" <"$src"; then
+            as_service rm -f "$t"
+            die "could not write $dest (disk full?)"
+        fi
+        if [ "$(sha256_of "$t")" != "$want" ]; then
+            as_service rm -f "$t"
+            die "models/$1 changed after it was verified (a damaged medium, or another account changing the bundle); $dest was not changed"
+        fi
+        as_service chmod 0644 "$t"
+        as_service mv -f "$t" "$dest" || die "could not replace $dest"
         say "installed model $dest"
     fi
     models_copied=$((models_copied + 1))
@@ -314,7 +348,7 @@ while IFS= read -r line; do
         models/*/*) die "unexpected subdirectory in models/: $file" ;;
         models/*) install_model "${file#models/}" ;;
     esac
-done <"$BUNDLE/SHA256SUMS"
+done <"$SUMS"
 say "models in $M: $models_copied new or changed, $models_kept unchanged"
 [ $((models_copied + models_kept)) -gt 0 ] || warn "the bundle has no models: images, audio and files will be refused"
 
@@ -330,7 +364,8 @@ else
     say "installed $BIN"
 fi
 
-sed "s|^ExecStart=/usr/local/bin/shield |ExecStart=$PREFIX/bin/shield |" "$BUNDLE/systemd/shield.service" >"$TMP/unit.0"
+staged systemd/shield.service "$TMP/unit.src"
+sed "s|^ExecStart=/usr/local/bin/shield |ExecStart=$PREFIX/bin/shield |" "$TMP/unit.src" >"$TMP/unit.0"
 grep -q "^ExecStart=$PREFIX/bin/shield " "$TMP/unit.0" || die "the bundled unit has no 'ExecStart=/usr/local/bin/shield' line"
 if [ "$MODELS_DIR" = /var/lib/shield/models ]; then
     cp "$TMP/unit.0" "$TMP/unit"
@@ -358,8 +393,15 @@ else
         grep -v -e '^#' -e '^$' "$TMP/unit" >"$TMP/new" || true
         lost=$(grep -vxF -f "$TMP/new" "$TMP/old" || true)
         if [ -n "$lost" ]; then
-            warn "settings of the previous unit that the new one does not have (re-apply local changes, preferably in $UNIT.d/*.conf):"
-            printf '%s\n' "$lost" | sed 's/^/    /' >&2
+            warn "lines of the previous unit that the new one does not have. Where this version sets the same key differently, it changed the shipped value; local changes (yours) must be re-applied, preferably in $UNIT.d/*.conf (systemctl edit shield):"
+            printf '%s\n' "$lost" | while IFS= read -r l; do
+                now=$(grep "^${l%%=*}=" "$TMP/new" 2>/dev/null | tr '\n' ' ' | sed 's/ $//')
+                if [ -n "$now" ]; then
+                    printf '    %s   (this version: %s)\n' "$l" "$now"
+                else
+                    printf '    %s   (not in the new unit)\n' "$l"
+                fi
+            done >&2
         fi
     fi
     install -m 0644 "$TMP/unit" "$UNIT"
@@ -409,28 +451,28 @@ S="$PREFIX/bin/shield"
 if [ ! -f "$ROOT$CONFIG" ]; then
     cat <<NEXT
 
-Next steps (as root):
-  $S init --upstream http://127.0.0.1:11434    # your LLM server (or --detect); no --systemd
-                                                # for a security review add: --profile enterprise --tls-cert FILE --tls-key FILE
-  chown -R shield:shield /etc/shield /var/lib/shield
-  $S models verify --dir $MODELS_DIR
-  systemctl enable --now shield
-  SHIELD_API_KEY=\$(cat /etc/shield/secrets/client-api-key) $S doctor --self-test
-  $S doctor --compliance                        # the compliance self-check (--lang ko)
-Guides: docs/INSTALL.md (section 8) and docs/ko/ in this bundle.
+Next step, as root: configure, start and verify the service in one command
+  $S setup --upstream http://127.0.0.1:11434    # your model server, or --detect
+For a security review add --profile enterprise --tls-cert FILE --tls-key FILE.
+Step by step instead: docs/INSTALL.md (section 8) and docs/ko/install.md
+(chapter 5) in this bundle.
+NEXT
+elif [ "$running" = 1 ] && [ $((bin_changed + unit_changed + models_copied)) -gt 0 ]; then
+    say "shield is running and was NOT restarted: the changes take effect at the next restart."
+    cat <<NEXT
+
+The configuration $CONFIG was left as it is. In your maintenance window, as
+root (back up /etc/shield and /var/lib/shield first if you may need to roll
+back): check it with the new binary, restart and verify the service
+  $S setup --restart
+If a check fails nothing is restarted. Step by step instead: docs/INSTALL.md
+(section 6) and docs/ko/install.md (chapter 9) in this bundle.
 NEXT
 else
     cat <<NEXT
 
-The configuration $CONFIG was left as it is. Next steps (as root):
-  $S --check                                    # read every "error:" line
-  $S models verify --dir $MODELS_DIR
-  systemctl restart shield                      # or: systemctl enable --now shield
-  SHIELD_API_KEY=\$(cat /etc/shield/secrets/client-api-key) $S doctor --self-test
-                                                # (without API keys: leave out SHIELD_API_KEY=...)
+The configuration $CONFIG was left as it is. To check it, start the service
+(if it is not running) and verify it, as root
+  $S setup
 NEXT
-    if [ "$running" = 1 ] && [ $((bin_changed + unit_changed + models_copied)) -gt 0 ]; then
-        say "shield is running and was NOT restarted: the changes take effect at the next restart."
-        say "Back up /etc/shield and /var/lib/shield before that restart if you may need to roll back."
-    fi
 fi

@@ -4,7 +4,12 @@
 # says (docs/ko/install.md 9.1) and checks what an operator relies on
 # afterwards. Started by run.sh; see README.md next to it.
 #
-#   sh upgrade.sh rpm|deb
+#   sh upgrade.sh rpm|deb [steps|setup]
+#
+# steps (default): stop, back up, install, shield --check, start, as the
+# guide says. setup: install over the running service (which keeps running
+# the previous binary), then `shield setup --restart`, the command the
+# package names after an upgrade.
 #
 # Mounted by run.sh:
 #   /t     this directory
@@ -21,10 +26,11 @@
 set -eu
 
 MODE=${1:-}
-case "$MODE" in
-rpm | deb) ;;
+FLOW=${2:-steps}
+case "$MODE:$FLOW" in
+rpm:steps | deb:steps | rpm:setup | deb:setup) ;;
 *)
-    echo "usage: upgrade.sh rpm|deb" >&2
+    echo "usage: upgrade.sh rpm|deb [steps|setup]" >&2
     exit 2
     ;;
 esac
@@ -164,6 +170,7 @@ OLD_EVENTS=$(count events)
 echo "$OLD_VERSION: $OLD_REQUESTS access records, $OLD_EVENTS events"
 [ "$OLD_REQUESTS" -ge 22 ] || fail "the previous build recorded too few access records"
 
+if [ "$FLOW" = steps ]; then
 step "9.1 upgrade: stop, back up, install, check, start"
 systemctl stop shield
 tar -czf /root/shield-backup.tar.gz -C / etc/shield var/lib/shield 2>/dev/null
@@ -176,6 +183,36 @@ grep -q '^configuration OK' "$WORK/check.txt" || fail "shield --check does not s
 systemctl start shield
 sleep 5
 systemctl is-active --quiet shield || fail "the new build did not start"
+else
+step "9.1 upgrade: install over the running service, then shield setup --restart"
+# The history database changes while Shield runs: GNU tar says so with exit
+# status 1 (a consistent copy needs the service stopped; the guide says so).
+rc=0
+tar -czf /root/shield-backup.tar.gz -C / etc/shield var/lib/shield 2>/dev/null || rc=$?
+[ "$rc" -le 1 ] || fail "the backup failed (tar exit status $rc)"
+before=$(sha256sum </etc/shield/shield.yaml)
+pid=$(systemctl show shield -p MainPID --value)
+if [ "$MODE" = rpm ]; then
+    rpm -Uvh --force /new/llm-shield-*.rpm >"$WORK/pkg.txt" 2>&1 || fail "rpm -Uvh /new"
+else
+    dpkg -i /new/llm-shield_*.deb >"$WORK/pkg.txt" 2>&1 || fail "dpkg -i /new"
+fi
+grep -q 'shield setup --restart' "$WORK/pkg.txt" || {
+    cat "$WORK/pkg.txt"
+    fail "the package does not name shield setup --restart after an upgrade"
+}
+[ "$pid" = "$(systemctl show shield -p MainPID --value)" ] || fail "the package restarted the service"
+[ "$before" = "$(sha256sum </etc/shield/shield.yaml)" ] || fail "the upgrade changed the configuration"
+echo "$OLD_VERSION -> $(shield --version); the running service was left alone"
+shield setup --restart >"$WORK/setup.txt" 2>&1 || {
+    cat "$WORK/setup.txt"
+    fail "shield setup --restart after the upgrade"
+}
+grep -E '^\[(ok|skip|FAIL)\] ' "$WORK/setup.txt" | cut -c1-150
+grep -q 'restarted shield.service (--restart)' "$WORK/setup.txt" || fail "not restarted"
+[ "$pid" != "$(systemctl show shield -p MainPID --value)" ] || fail "still the previous process"
+[ "$(systemctl show shield -p Type --value)" = notify ] || fail "the new unit is not in use"
+fi
 [ "$(systemctl show shield -p NRestarts --value)" = 0 ] || fail "the new build restarted"
 journalctl -u shield --no-pager -o cat | grep -o 'history schema migrated","version":[0-9]*' | sort -u | tr '\n' ' '
 echo
@@ -267,4 +304,4 @@ curl -sS -H "$(auditor)" "$ADMIN/admin/whoami" |
     python3 -c 'import json, sys; v = json.load(sys.stdin); assert v["previous_access"]["client_ip"] == "127.0.0.1", v; print("previous access:", v["previous_access"])' ||
     fail "whoami shows no previous access"
 
-printf '\n### PASSED upgrade %s\n' "$MODE"
+printf '\n### PASSED upgrade %s (%s)\n' "$MODE" "$FLOW"

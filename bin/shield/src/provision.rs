@@ -53,8 +53,10 @@ const UNIT: &str = "shield";
 /// Health checks after a start (one per second).
 const READY_TRIES: u32 = 60;
 
-pub const USAGE: &str = "shield setup [--profile default|enterprise] (--upstream URL | --detect)\n       \
-[--tls-cert FILE --tls-key FILE] [--listen ADDR] [--admin ADDR] [--models DIR] [--no-start] [--json]";
+pub const USAGE: &str =
+    "shield setup [--profile default|enterprise] [--upstream URL | --detect]\n       \
+[--tls-cert FILE --tls-key FILE] [--listen ADDR] [--admin ADDR] [--models DIR]\n       \
+[--no-start | --restart] [--json]";
 
 pub const LONG_ABOUT: &str =
     "Linux, as root: takes a host where the package or the offline bundle \
@@ -64,16 +66,23 @@ is kept unchanged), installs the media models from --models DIR, gives the confi
 directories to the service account, checks the configuration as that account (`shield --check`), \
 enables and starts the service, waits for it and runs the self-test (with --profile enterprise \
 also the compliance self-check).\n\n\
+--upstream URL (or --detect) is needed only while there is no configuration: once it exists, \
+`shield setup` alone checks and completes the installation again (the configuration is kept \
+byte for byte).\n\n\
 Each step prints one line on stderr: [ok], [skip] or [FAIL]. A failed step stops with the error \
 and the fix; what was done stays, and running the same command again continues. A running \
-service is not restarted. Secrets are written to 0600 files and never shown.";
+service is not restarted, unless --restart is given (after an upgrade: the new binary is checked \
+as the service account first, and restarted only when that passes). Secrets are written to 0600 \
+files and never shown.";
 
 pub const AFTER_HELP: &str = "Exit status: 0 everything passed (with --no-start: prepared and \
 checked), 1 a step failed, 2 usage error or unsupported platform. Not Linux, not root or no \
 systemd: run `shield start` in the foreground, or write a configuration with `shield init`.\n\n\
 Examples:\n  shield setup --upstream http://127.0.0.1:11434\n  shield setup --profile enterprise \
 --upstream http://10.0.0.7:8000 --tls-cert /etc/shield/tls/cert.pem --tls-key \
-/etc/shield/tls/key.pem --models /media/usb/models";
+/etc/shield/tls/key.pem --models /media/usb/models\n  shield setup              (again: \
+checks everything and starts the service if it is not running)\n  shield setup --restart    (after \
+an upgrade: checks the new binary, then restarts and verifies the service)";
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct SetupArgs {
@@ -81,8 +90,9 @@ pub struct SetupArgs {
     /// init --help`).
     #[arg(long, value_enum, default_value_t = Profile::Default)]
     pub profile: Profile,
-    /// Upstream LLM server base URL, e.g. http://127.0.0.1:11434.
-    #[arg(long, conflicts_with = "detect", required_unless_present = "detect")]
+    /// Upstream LLM server base URL, e.g. http://127.0.0.1:11434 (needed
+    /// while there is no configuration).
+    #[arg(long, conflicts_with = "detect")]
     pub upstream: Option<String>,
     /// Probe localhost for a known LLM server instead of --upstream.
     #[arg(long)]
@@ -110,6 +120,10 @@ pub struct SetupArgs {
     /// service (the commands are printed).
     #[arg(long)]
     pub no_start: bool,
+    /// Restart a running service once every check passed (after an
+    /// upgrade or a change that needs a restart); a stopped one is started.
+    #[arg(long, conflicts_with = "no_start")]
+    pub restart: bool,
     /// One JSON document on stdout at the end (the step lines stay on
     /// stderr).
     #[arg(long)]
@@ -206,6 +220,9 @@ pub struct Report {
     pub next: Vec<String>,
     /// The service runs and passed the checks.
     pub running: bool,
+    /// The exit status of a failed step when it is not 1 (2: a flag is
+    /// missing).
+    pub exit_override: Option<i32>,
 }
 
 impl Report {
@@ -548,6 +565,9 @@ pub struct UnitInfo {
     pub models_dir: Option<PathBuf>,
     /// `ReadWritePaths=`.
     pub rw_paths: Vec<PathBuf>,
+    /// `TimeoutStopSec=` (or `TimeoutSec=`) when set: `Some(None)` is no
+    /// limit (`infinity`, `0`).
+    pub timeout_stop: Option<Option<Duration>>,
 }
 
 impl UnitInfo {
@@ -600,6 +620,12 @@ impl UnitInfo {
                             }
                         }
                     }
+                    "TimeoutStopSec" | "TimeoutSec" if value.is_empty() => u.timeout_stop = None,
+                    "TimeoutStopSec" | "TimeoutSec" => {
+                        if let Some(t) = parse_timespan(value) {
+                            u.timeout_stop = Some(t);
+                        }
+                    }
                     "ReadWritePaths" if value.is_empty() => u.rw_paths.clear(),
                     "ReadWritePaths" => u.rw_paths.extend(
                         value
@@ -612,6 +638,139 @@ impl UnitInfo {
         }
         u
     }
+}
+
+/// A systemd time span (`45s`, `1min 30s`, `90`: seconds, `500ms`,
+/// `infinity`); `Some(None)` is no limit (`infinity`, `0`), `None` a value
+/// systemd would refuse.
+pub fn parse_timespan(value: &str) -> Option<Option<Duration>> {
+    let v = value.trim();
+    if v == "infinity" {
+        return Some(None);
+    }
+    let mut total = 0f64;
+    let mut rest = v;
+    let mut any = false;
+    while !rest.trim_start().is_empty() {
+        rest = rest.trim_start();
+        let num_end = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        let n: f64 = rest[..num_end].parse().ok()?;
+        rest = rest[num_end..].trim_start();
+        let unit_end = rest
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(rest.len());
+        let secs = match &rest[..unit_end] {
+            "" | "s" | "sec" | "second" | "seconds" => 1.0,
+            "us" | "usec" | "\u{b5}s" => 1e-6,
+            "ms" | "msec" => 1e-3,
+            "m" | "min" | "minute" | "minutes" => 60.0,
+            "h" | "hr" | "hour" | "hours" => 3600.0,
+            "d" | "day" | "days" => 86_400.0,
+            "w" | "week" | "weeks" => 604_800.0,
+            _ => return None,
+        };
+        rest = &rest[unit_end..];
+        total += n * secs;
+        any = true;
+    }
+    if !any {
+        return None;
+    }
+    Some((total > 0.0).then(|| Duration::from_secs_f64(total)))
+}
+
+/// systemd's stop timeout when the unit sets none (`DefaultTimeoutStopSec=`).
+const DEFAULT_TIMEOUT_STOP: Duration = Duration::from_secs(90);
+/// What a stop takes beyond `listen.shutdown_grace_s` (saving state, the
+/// last log lines, the runtime's own shutdown).
+const STOP_MARGIN: Duration = Duration::from_secs(5);
+
+/// The installed `shield.service` systemd uses (the first of
+/// [`Layout::units`]) with its drop-ins.
+#[cfg(unix)]
+pub fn installed_unit(layout: &Layout) -> Option<(PathBuf, UnitInfo)> {
+    let path = layout.units.iter().find(|p| p.is_file())?.clone();
+    let texts = unit_texts(&path, &layout.drop_ins).ok()?;
+    let info = UnitInfo::parse(texts.iter().map(String::as_str));
+    Some((path, info))
+}
+
+/// The unit's text and its drop-ins' (sorted by name).
+#[cfg(unix)]
+fn unit_texts(unit: &Path, drop_ins: &Path) -> std::io::Result<Vec<String>> {
+    let mut texts = vec![crate::fsafe::read_to_string_limited(unit, 1 << 20)?];
+    if let Ok(rd) = std::fs::read_dir(drop_ins) {
+        let mut files: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "conf"))
+            .collect();
+        files.sort();
+        for f in files {
+            texts.push(crate::fsafe::read_to_string_limited(&f, 1 << 20)?);
+        }
+    }
+    Ok(texts)
+}
+
+/// Why systemd would kill Shield in the middle of its shutdown: the unit
+/// that runs `config_path` stops it after less than
+/// `listen.shutdown_grace_s` plus [`STOP_MARGIN`]. `None` when it fits or
+/// no installed unit runs this configuration.
+#[cfg(unix)]
+pub fn stop_timeout_warning(
+    cfg: &shield_config::Config,
+    config_path: &Path,
+    layout: &Layout,
+) -> Option<String> {
+    let (unit, info) = installed_unit(layout)?;
+    let runs = info.config.clone().unwrap_or_else(|| layout.config.clone());
+    let same = match (std::fs::metadata(&runs), std::fs::metadata(config_path)) {
+        (Ok(a), Ok(b)) => {
+            use std::os::unix::fs::MetadataExt as _;
+            (a.dev(), a.ino()) == (b.dev(), b.ino())
+        }
+        _ => runs == config_path,
+    };
+    if !same {
+        return None;
+    }
+    stop_timeout_problem(cfg.listen.shutdown_grace_s, info.timeout_stop, &unit)
+}
+
+/// [`stop_timeout_warning`] for a grace and the unit's setting.
+fn stop_timeout_problem(
+    grace_s: u64,
+    timeout_stop: Option<Option<Duration>>,
+    unit: &Path,
+) -> Option<String> {
+    let (limit, how) = match timeout_stop {
+        Some(None) => return None,
+        Some(Some(t)) => (t, format!("TimeoutStopSec={}s", t.as_secs())),
+        None => (
+            DEFAULT_TIMEOUT_STOP,
+            format!(
+                "systemd's default stop timeout ({} s; the unit sets no TimeoutStopSec=)",
+                DEFAULT_TIMEOUT_STOP.as_secs()
+            ),
+        ),
+    };
+    let need = Duration::from_secs(grace_s) + STOP_MARGIN;
+    (need > limit).then(|| {
+        format!(
+            "listen.shutdown_grace_s is {grace_s} s, but {} stops Shield after {how}: Shield \
+             needs up to {} s to drain in-flight requests and save its state, so systemd would \
+             kill it in the middle of draining (SIGKILL). Lower listen.shutdown_grace_s to {} or \
+             less, or raise the stop timeout: systemctl edit shield, then [Service] \
+             TimeoutStopSec={}s",
+            unit.display(),
+            need.as_secs(),
+            limit.saturating_sub(STOP_MARGIN).as_secs(),
+            need.as_secs() + 10
+        )
+    })
 }
 
 // ----------------------------------------------------------------- steps
@@ -672,7 +831,7 @@ pub fn execute<H: Host>(
     }
     r.report.exit = match r.sequence() {
         Ok(()) => 0,
-        Err(Stop) => 1,
+        Err(Stop) => r.report.exit_override.unwrap_or(1),
     };
     r.report
 }
@@ -890,6 +1049,19 @@ impl<H: Host> Run<'_, H> {
             );
         }
         let existing = std::fs::symlink_metadata(&config).is_ok();
+        if !existing && self.args.upstream.is_none() && !self.args.detect {
+            self.report.exit_override = Some(2);
+            return self.fail(
+                STEP,
+                format!(
+                    "there is no configuration ({}) yet, so shield setup needs to know the model \
+                     server: add --upstream URL (for example --upstream http://127.0.0.1:11434), or \
+                     --detect to probe this host for a known one",
+                    config.display()
+                ),
+                vec!["nothing was changed".into()],
+            );
+        }
         let addrs: Vec<SocketAddr> = if existing {
             match crate::fsafe::load_config(&config) {
                 Ok(c) => [Some(c.listen.api), c.listen.admin]
@@ -969,19 +1141,7 @@ impl<H: Host> Run<'_, H> {
 
     /// The unit's text and its drop-ins' (sorted).
     fn unit_texts(&self, unit: &Path) -> std::io::Result<Vec<String>> {
-        let mut texts = vec![crate::fsafe::read_to_string_limited(unit, 1 << 20)?];
-        if let Ok(rd) = std::fs::read_dir(&self.layout.drop_ins) {
-            let mut files: Vec<PathBuf> = rd
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|x| x == "conf"))
-                .collect();
-            files.sort();
-            for f in files {
-                texts.push(crate::fsafe::read_to_string_limited(&f, 1 << 20)?);
-            }
-        }
-        Ok(texts)
+        unit_texts(unit, &self.layout.drop_ins)
     }
 
     fn service_active(&mut self) -> Flow<bool> {
@@ -1656,34 +1816,101 @@ impl<H: Host> Run<'_, H> {
                 );
             }
         }
-        if self
+        let running = self
             .run_cmd(STEP, "systemctl", &["is-active", "--quiet", UNIT])?
-            .success()
-        {
+            .success();
+        if running && !self.args.restart {
             self.ok(
                 STEP,
                 format!(
                     "enabled; already running, so it was NOT restarted: a new binary, a changed unit \
-                     or a setting that needs a restart takes effect with `systemctl restart {UNIT}`"
+                     or a setting that needs a restart takes effect with `shield setup --restart` \
+                     (or `systemctl restart {UNIT}`)"
                 ),
             );
             return Ok(());
         }
-        let o = self.run_cmd(STEP, "systemctl", &["start", UNIT])?;
+        let verb = if running { "restart" } else { "start" };
+        // With the shipped unit (Type=notify) this returns once Shield
+        // serves, or fails with the reason.
+        let o = self.run_cmd(STEP, "systemctl", &[verb, UNIT])?;
         if !o.success() {
             let mut more = o.tail(3);
-            more.extend(self.journal());
+            more.extend(self.failure_details());
             more.push(format!(
                 "fix: read `journalctl -u {UNIT}`, correct the cause, then run shield setup again"
             ));
-            return self.fail(STEP, format!("systemctl start {UNIT} failed"), more);
+            return self.fail(STEP, format!("systemctl {verb} {UNIT} failed"), more);
         }
         let _ = ctx;
         self.ok(
             STEP,
-            format!("enabled (starts at boot) and started {UNIT}.service"),
+            if running {
+                format!("enabled (starts at boot) and restarted {UNIT}.service (--restart)")
+            } else {
+                format!("enabled (starts at boot) and started {UNIT}.service")
+            },
         );
         Ok(())
+    }
+
+    /// Why the service is not running: systemd's result, the exit status
+    /// (78: refused by the configuration, not restarted), Shield's status
+    /// line and the last lines of its log.
+    fn failure_details(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Ok(o) = self.host.run(
+            "systemctl",
+            &[
+                "show",
+                UNIT,
+                "-p",
+                "ActiveState",
+                "-p",
+                "SubState",
+                "-p",
+                "Result",
+                "-p",
+                "ExecMainStatus",
+                "-p",
+                "StatusText",
+            ],
+        ) {
+            let get = |k: &str| {
+                o.stdout
+                    .lines()
+                    .find_map(|l| l.strip_prefix(k)?.strip_prefix('='))
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+            };
+            let state = [get("ActiveState"), get("SubState")]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("/");
+            let code = get("ExecMainStatus").filter(|c| c != "0");
+            let mut line = format!("systemd: {}", if state.is_empty() { "?" } else { &state });
+            if let Some(r) = get("Result").filter(|r| r != "success") {
+                line.push_str(&format!(", result {r}"));
+            }
+            match code.as_deref() {
+                Some(c) if c == crate::service::EX_CONFIG.to_string() => line.push_str(&format!(
+                    ", exit status {c}: the configuration was refused, so systemd does not restart \
+                     it"
+                )),
+                Some(c) => line.push_str(&format!(
+                    ", exit status {c} (systemd restarts it after RestartSec=)"
+                )),
+                None => {}
+            }
+            out.push(line);
+            if let Some(t) = get("StatusText") {
+                out.push(format!("status: {}", truncate(&t, 300)));
+            }
+        }
+        out.extend(self.journal());
+        out
     }
 
     /// The last lines of the service's log.
@@ -1716,7 +1943,7 @@ impl<H: Host> Run<'_, H> {
             let state = state.stdout.trim().to_string();
             if state == "failed" || waited >= READY_TRIES {
                 let mut more = vec![format!("last answer: {last}")];
-                more.extend(self.journal());
+                more.extend(self.failure_details());
                 more.push(format!("fix: read `journalctl -u {UNIT}`, correct the cause, then run shield setup again"));
                 let why = if state == "failed" {
                     format!("{UNIT}.service failed while starting")
@@ -2223,6 +2450,14 @@ mod tests {
                     self.active = true;
                     ok
                 }
+                ("systemctl", ["show", ..]) if !self.start_ok => Output {
+                    code: Some(0),
+                    stdout: "ActiveState=failed\nSubState=failed\nResult=exit-code\n\
+                             ExecMainStatus=78\nStatusText=refusing to start (exit status 78, no \
+                             automatic restart): tls: cannot read /etc/shield/tls/key.pem\n"
+                        .into(),
+                    ..Output::default()
+                },
                 ("journalctl", _) => Output {
                     code: Some(0),
                     stdout: "Error: refusing to start: tls: cannot read /etc/shield/tls/key.pem\n".into(),
@@ -2553,6 +2788,86 @@ mod tests {
         assert!(text.contains("held by the running Shield"), "{text}");
     }
 
+    /// `--restart` restarts a running service once the checks passed (the
+    /// upgrade path); without it a running service is left alone; with a
+    /// failed check nothing is restarted.
+    #[test]
+    fn restart_only_when_asked_and_after_the_checks() {
+        let sys = Sys::new();
+        sys.packaged_unit();
+        let mut host = Fake::new(sys.exe.clone()).with_account();
+        let (r, text) = sys.setup(&mut host, UPSTREAM);
+        assert_eq!(r.exit, 0, "{text}");
+        host.commands.clear();
+        let (r, text) = sys.setup(&mut host, &["--restart"]);
+        assert_eq!(r.exit, 0, "{text}");
+        assert!(
+            text.contains(
+                "[ok] service: enabled (starts at boot) and restarted shield.service (--restart)"
+            ),
+            "{text}"
+        );
+        assert!(host
+            .commands
+            .contains(&"systemctl restart shield".to_string()));
+        let check = host
+            .commands
+            .iter()
+            .position(|c| c.contains("--check"))
+            .unwrap();
+        let restart = host
+            .commands
+            .iter()
+            .position(|c| c == "systemctl restart shield")
+            .unwrap();
+        assert!(check < restart, "{:?}", host.commands);
+        // A failed check: nothing is restarted.
+        host.commands.clear();
+        host.check.code = Some(1);
+        let (r, text) = sys.setup(&mut host, &["--restart"]);
+        assert_eq!(r.exit, 1, "{text}");
+        assert!(!host.commands.iter().any(|c| c.contains("restart")));
+        // --restart and --no-start exclude each other.
+        let cli = Cli::try_parse_from(["setup", "--restart", "--no-start"]);
+        assert!(cli.is_err());
+    }
+
+    /// Without a configuration, --upstream or --detect is needed and the
+    /// message names them (exit status 2, nothing changed); with one, a
+    /// rerun needs neither and keeps it byte for byte.
+    #[test]
+    fn a_rerun_needs_no_flags_a_first_run_names_the_missing_one() {
+        let sys = Sys::new();
+        sys.packaged_unit();
+        let mut host = Fake::new(sys.exe.clone()).with_account();
+        let (r, text) = sys.setup(&mut host, &["--no-start"]);
+        assert_eq!(r.exit, 2, "{text}");
+        assert_eq!(names(&r), [("preflight", Status::Fail)], "{text}");
+        assert!(text.contains("add --upstream URL"), "{text}");
+        assert!(text.contains("--detect"), "{text}");
+        assert!(text.contains("nothing was changed"), "{text}");
+        assert!(!sys.root.join("etc/shield").exists());
+        assert!(host.commands.is_empty(), "{:?}", host.commands);
+        assert_eq!(r.to_json()["ok"], false);
+        // The first run with the flag, then the same command without it.
+        let (r, text) = sys.setup(&mut host, UPSTREAM);
+        assert_eq!(r.exit, 0, "{text}");
+        let config = sys.read("etc/shield/shield.yaml");
+        host.commands.clear();
+        let (r, text) = sys.setup(&mut host, &[]);
+        assert_eq!(r.exit, 0, "{text}");
+        assert!(
+            text.contains("[ok] config: kept T/etc/shield/shield.yaml unchanged\n"),
+            "{text}"
+        );
+        assert_eq!(sys.read("etc/shield/shield.yaml"), config);
+        assert!(
+            text.contains("already running, so it was NOT restarted"),
+            "{text}"
+        );
+        assert!(!host.commands.iter().any(|c| c == "systemctl start shield"));
+    }
+
     /// A unit in /etc that does not start this binary is refused before
     /// anything changes; a missing unit is installed.
     #[test]
@@ -2719,6 +3034,17 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("  | Error: refusing to start: tls"), "{text}");
+        assert!(
+            text.contains(
+                "    systemd: failed/failed, result exit-code, exit status 78: the configuration \
+                 was refused, so systemd does not restart it"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("    status: refusing to start (exit status 78"),
+            "{text}"
+        );
         host.start_ok = true;
         let (r, text) = sys.setup(&mut host, UPSTREAM);
         assert_eq!(r.exit, 0, "{text}");
@@ -2881,6 +3207,118 @@ mod tests {
         );
         assert_eq!(r.exit, 1);
         assert!(text.contains("[FAIL] preflight: --tls-cert"), "{text}");
+    }
+
+    #[test]
+    fn timespans_like_systemd() {
+        let s = |v: &str| parse_timespan(v);
+        assert_eq!(s("45s"), Some(Some(Duration::from_secs(45))));
+        assert_eq!(s("45"), Some(Some(Duration::from_secs(45))));
+        assert_eq!(s("1min 30s"), Some(Some(Duration::from_secs(90))));
+        assert_eq!(s("1m30s"), Some(Some(Duration::from_secs(90))));
+        assert_eq!(s("2min"), Some(Some(Duration::from_secs(120))));
+        assert_eq!(s("1h"), Some(Some(Duration::from_secs(3600))));
+        assert_eq!(s("500ms"), Some(Some(Duration::from_millis(500))));
+        assert_eq!(s("infinity"), Some(None));
+        assert_eq!(s("0"), Some(None));
+        for bad in ["", "abc", "5 parsecs", "-1s"] {
+            assert_eq!(s(bad), None, "{bad}");
+        }
+    }
+
+    /// `shield --check` and `shield doctor` warn when the unit that runs
+    /// the configuration stops Shield before it can drain.
+    #[test]
+    fn a_stop_timeout_shorter_than_the_grace_is_reported() {
+        let sys = Sys::new();
+        sys.packaged_unit();
+        std::fs::create_dir_all(sys.layout.config.parent().unwrap()).unwrap();
+        let load = |grace: u64| {
+            let text = format!(
+                "upstream: {{ url: 'http://127.0.0.1:1' }}\nauth: {{ required: false }}\nlisten: {{ shutdown_grace_s: {grace} }}\n"
+            );
+            std::fs::write(&sys.layout.config, &text).unwrap();
+            crate::fsafe::parse_config(&text).unwrap()
+        };
+        // The shipped unit (TimeoutStopSec=45s) and the default grace.
+        let cfg = load(25);
+        assert_eq!(
+            stop_timeout_warning(&cfg, &sys.layout.config, &sys.layout),
+            None
+        );
+        let cfg = load(60);
+        let w = stop_timeout_warning(&cfg, &sys.layout.config, &sys.layout).unwrap();
+        assert!(w.contains("listen.shutdown_grace_s is 60 s"), "{w}");
+        assert!(w.contains("TimeoutStopSec=45s"), "{w}");
+        assert!(w.contains("needs up to 65 s"), "{w}");
+        assert!(
+            w.contains("Lower listen.shutdown_grace_s to 40 or less"),
+            "{w}"
+        );
+        assert!(w.contains("TimeoutStopSec=75s"), "{w}");
+        // A drop-in raises it: fits.
+        std::fs::create_dir_all(&sys.layout.drop_ins).unwrap();
+        std::fs::write(
+            sys.layout.drop_ins.join("timeout.conf"),
+            "[Service]\nTimeoutStopSec=2min\n",
+        )
+        .unwrap();
+        assert_eq!(
+            stop_timeout_warning(&cfg, &sys.layout.config, &sys.layout),
+            None
+        );
+        // Another configuration than the unit's: not its business.
+        let other = sys.root.join("other.yaml");
+        std::fs::write(&other, "x").unwrap();
+        std::fs::remove_file(sys.layout.drop_ins.join("timeout.conf")).unwrap();
+        assert_eq!(stop_timeout_warning(&cfg, &other, &sys.layout), None);
+        assert!(stop_timeout_warning(&cfg, &sys.layout.config, &sys.layout).is_some());
+        // No limit, or systemd's default of 90 s.
+        let unit = Path::new("/u");
+        assert_eq!(stop_timeout_problem(600, Some(None), unit), None);
+        assert_eq!(stop_timeout_problem(80, None, unit), None);
+        let w = stop_timeout_problem(86, None, unit).unwrap();
+        assert!(w.contains("default stop timeout (90 s"), "{w}");
+    }
+
+    /// The shipped unit: readiness notification, no restart on a refused
+    /// configuration, a start timeout that covers loading the models, a
+    /// stop timeout that covers the default grace, the watchdog offered
+    /// but off.
+    #[test]
+    fn the_shipped_unit_supervises_the_service() {
+        let text = crate::init::unit_text(
+            Path::new("/usr/bin/shield"),
+            Path::new("/etc/shield/shield.yaml"),
+            Path::new("/var/lib/shield"),
+        )
+        .unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        for want in [
+            "Type=notify",
+            "NotifyAccess=main",
+            "Restart=on-failure",
+            "RestartPreventExitStatus=78",
+            "TimeoutStartSec=300s",
+            "TimeoutStopSec=45s",
+            "ExecReload=/bin/kill -HUP $MAINPID",
+            "#WatchdogSec=30s",
+            "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
+        ] {
+            assert!(lines.contains(&want), "missing {want:?}");
+        }
+        assert!(!lines.iter().any(|l| l.starts_with("WatchdogSec=")));
+        assert_eq!(
+            crate::service::EX_CONFIG.to_string(),
+            "78",
+            "RestartPreventExitStatus= of the unit"
+        );
+        let u = UnitInfo::parse(std::iter::once(text.as_str()));
+        assert_eq!(u.timeout_stop, Some(Some(Duration::from_secs(45))));
+        assert_eq!(
+            stop_timeout_problem(25, u.timeout_stop, Path::new("/u")),
+            None
+        );
     }
 
     #[test]

@@ -281,6 +281,16 @@ impl Preflight {
         if let Some(m) = doctor::config_file_foreign_owner(config_path) {
             self.warnings.push(m);
         }
+        // The unit that runs this configuration must leave Shield the
+        // time to drain (`listen.shutdown_grace_s`).
+        #[cfg(unix)]
+        if let Some(w) = crate::provision::stop_timeout_warning(
+            cfg,
+            config_path,
+            &crate::provision::Layout::system(),
+        ) {
+            self.warnings.push(w);
+        }
         let canary = cfg.response_dlp.canary.as_ref().map(|c| &c.tokens_file);
         for f in std::iter::once(config_path).chain(canary.map(|p| p.as_path())) {
             if let Some(m) = doctor::loose_mode(f) {

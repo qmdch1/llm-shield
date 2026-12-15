@@ -93,28 +93,66 @@ fn new_secret(a: &TotpNewArgs, out: &mut dyn Write) -> anyhow::Result<()> {
     }
     let secret = totp::generate_secret().map_err(|e| anyhow!(e))?;
     let b32 = totp::base32_encode(&secret);
-    write_secret_file(&a.out, &b32)?;
+    let owner = write_secret_file(&a.out, &b32)?;
     out.write_all(new_text(id, issuer, &a.out, &b32).as_bytes())?;
+    out.write_all(owner_note(&a.out, owner).as_bytes())?;
     Ok(())
+}
+
+/// Who can read the new file: given to the owner of its directory when
+/// root writes into another account's directory (the service's
+/// `secrets/`); otherwise, when that directory belongs to another account,
+/// the command that lets it read the file.
+fn owner_note(path: &Path, given: Option<(u32, u32)>) -> String {
+    if let Some((uid, gid)) = given {
+        return format!(
+            "The file belongs to uid {uid} (gid {gid}), the owner of its directory, so that \
+             account (the Shield service) can read it.\n"
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let me = rustix::process::geteuid().as_raw();
+        let dir = path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if let Ok(m) = std::fs::metadata(dir) {
+            if m.uid() != me {
+                return format!(
+                    "The file belongs to you (uid {me}), but its directory belongs to uid {}: if \
+                     Shield runs as that account it cannot read the file. As root: chown {}:{} {}\n",
+                    m.uid(),
+                    m.uid(),
+                    m.gid(),
+                    path.display()
+                );
+            }
+        }
+    }
+    String::new()
 }
 
 /// Writes a new secret file (base32 and a newline, the format
 /// `totp::load_secret_file` reads), mode 0600, never replacing anything:
-/// see [`crate::fsafe::create_new_private`] (a symbolic link on the way in
+/// see [`crate::fsafe::create_new_private_for_dir_owner`] (a symbolic link on the way in
 /// a directory another account controls is not followed, and a full disk
 /// leaves no partial file under the name).
-fn write_secret_file(path: &Path, b32: &str) -> anyhow::Result<()> {
-    crate::fsafe::create_new_private(path, format!("{b32}\n").as_bytes()).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::AlreadyExists {
-            anyhow!(
-                "{} already exists; it is not overwritten (remove it first, or choose another \
+fn write_secret_file(path: &Path, b32: &str) -> anyhow::Result<Option<(u32, u32)>> {
+    crate::fsafe::create_new_private_for_dir_owner(path, format!("{b32}\n").as_bytes()).map_err(
+        |e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                anyhow!(
+                    "{} already exists; it is not overwritten (remove it first, or choose another \
                  file)",
-                path.display()
-            )
-        } else {
-            anyhow!("cannot create {}: {e}", path.display())
-        }
-    })
+                    path.display()
+                )
+            } else {
+                anyhow!("cannot create {}: {e}", path.display())
+            }
+        },
+    )
 }
 
 /// What `shield totp new` prints.
@@ -166,6 +204,32 @@ mod tests {
         Cli::try_parse_from(std::iter::once("totp").chain(args.iter().copied()))
             .unwrap()
             .totp
+    }
+
+    /// Root writing into the service account's `secrets/` gives the new
+    /// file to that account (the service must read it); anyone else's
+    /// file stays theirs, and the output says what to run when the
+    /// directory belongs to another account.
+    #[test]
+    fn the_secret_file_is_readable_by_the_directory_owner() {
+        use crate::fsafe::new_file_owner;
+        assert_eq!(new_file_owner(0, (990, 991)), Some((990, 991)));
+        assert_eq!(new_file_owner(0, (0, 0)), None, "root's own directory");
+        assert_eq!(new_file_owner(1000, (990, 991)), None, "not root: cannot");
+        assert_eq!(new_file_owner(990, (990, 991)), None);
+        let n = owner_note(Path::new("/etc/shield/secrets/kim.totp"), Some((990, 991)));
+        assert!(n.contains("belongs to uid 990 (gid 991)"), "{n}");
+        assert!(n.contains("Shield service) can read it"), "{n}");
+        // Our own directory: nothing to say.
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(owner_note(&dir.path().join("x.totp"), None), "");
+        // Another account's directory, not root: what to run.
+        #[cfg(unix)]
+        if rustix::process::geteuid().as_raw() != 0 {
+            let n = owner_note(Path::new("/x.totp"), None);
+            assert!(n.contains("its directory belongs to uid 0"), "{n}");
+            assert!(n.contains("As root: chown 0:"), "{n}");
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@ For servers without internet access: RHEL / Rocky Linux 8 and 9, Ubuntu LTS.
 
 | Path | What it is |
 |---|---|
-| `shield` | the binary (x86_64: static build, runs on any distribution) |
+| `shield` | the binary (static build, runs on any distribution of its architecture) |
 | `models/` | media inspection models (about 1 GB) |
 | `packages/` | optional rpm / deb; for signed packages also their public key (`RPM-GPG-KEY-llm-shield`), `SHA256SUMS` and `SHA256SUMS.asc` |
 | `PACKAGES.md` | package signing: how to verify the rpm / deb |
@@ -92,6 +92,18 @@ service. Then, as root (`/usr/local/bin/shield` after the installer; RHEL's
 `sudo` does not search `/usr/local/bin`):
 
 ```sh
+shield setup --upstream http://127.0.0.1:11434    # your LLM server, or --detect
+# security review: add --profile enterprise --tls-cert FILE --tls-key FILE
+# with a package: add --models models (this bundle's directory)
+```
+
+`shield setup` writes the configuration (an existing one is kept), gives
+`/etc/shield` and `/var/lib/shield` to the account `shield`, checks the
+configuration as that account, enables and starts the service and runs the
+self-test, one line per step (`[ok]`, `[skip]`, `[FAIL]` with the fix); run it
+again after a fix, without flags. Step by step instead:
+
+```sh
 shield init --upstream http://127.0.0.1:11434     # your LLM server; no --systemd
 chown -R shield:shield /etc/shield /var/lib/shield
 shield models verify --dir /var/lib/shield/models
@@ -109,20 +121,28 @@ may log that it ignores some hardening settings of the unit (for example
 Unpack the new bundle, verify it as above, then:
 
 ```sh
+systemctl stop shield                             # in your maintenance window: a consistent backup
 tar -czf /root/shield-backup-$(date +%F).tar.gz -C / etc/shield var/lib/shield   # contains secrets
 sh install-offline.sh                             # or: rpm -Uvh / dpkg -i the new package
-shield --check                                    # read every "error:" line
-systemctl restart shield                          # in your maintenance window
-SHIELD_API_KEY=$(cat /etc/shield/secrets/client-api-key) shield doctor --self-test
+shield setup --restart
 ```
 
-With a package, also run
-`shield models fetch --from models --dir /var/lib/shield/models` and
-`chown -R shield:shield /var/lib/shield` before the restart.
+Installing does not touch a running service: it keeps running the previous
+binary. `shield setup --restart` checks the configuration with the new binary
+as the service account and (re)starts the service only when that passes, then
+runs the self-test; if a check fails, nothing is started: fix it and run it
+again, or restore the backup and the previous version. With a package, add `--models models` to install changed model
+files.
+
+Unpack the bundle as root (into a directory only root can write):
+`install-offline.sh` refuses a bundle that other users can change, and it
+installs only what it verified (a file that changes afterwards stops it).
 
 The installer replaces only the binary, the unit and changed model files. It
-saves a unit it replaces as `shield.service.bak` and lists the settings that
-the new one lacks; keep local changes in `/etc/systemd/system/shield.service.d/`.
+saves a unit it replaces as `shield.service.bak` and lists the lines of the old
+one that differ: where the new version sets the same key differently it shows
+the new value, other lines are local; keep local changes in
+`/etc/systemd/system/shield.service.d/` (`systemctl edit shield`).
 Nothing restarts by itself.
 
 For a consistent backup of the history database, stop the service first.

@@ -212,12 +212,15 @@ impl ConfigDoc {
                     path.display()
                 )
             })?;
+        // A leading byte-order mark is not part of the document (the
+        // configuration loader skips it too) and is not written back.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
         let header: String = text
             .lines()
             .take_while(|l| l.trim_start().starts_with('#'))
             .map(|l| format!("{l}\n"))
             .collect();
-        let root = match serde_yaml::from_str::<Value>(&text)
+        let root = match serde_yaml::from_str::<Value>(text)
             .with_context(|| format!("{}: invalid YAML", path.display()))?
         {
             Value::Mapping(m) => m,
@@ -1119,6 +1122,27 @@ mod tests {
         // defaults (rrn redact, card block) are mixed
         let cfg = Config::from_yaml_str_with(BASE, |_| None).unwrap();
         assert_eq!(output_setting(&cfg), "custom");
+    }
+
+    /// A file that starts with a UTF-8 byte-order mark (saved by an editor
+    /// on Windows) is read like the configuration loader reads it: the
+    /// header comment is kept, the mark is not written back.
+    #[test]
+    fn a_byte_order_mark_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shield.yaml");
+        std::fs::write(
+            &path,
+            "\u{feff}# head\nupstream: { url: 'http://127.0.0.1:1' }\nauth: { required: false }\n",
+        )
+        .unwrap();
+        let mut d = ConfigDoc::open(&path).unwrap();
+        d.set(&["upstream"], "url", lit("http://127.0.0.1:2"));
+        let text = d.render().unwrap();
+        assert!(text.starts_with("# head\n"), "{text:?}");
+        assert!(!text.contains('\u{feff}'));
+        let cfg = Config::from_yaml_str_with(&text, |_| None).unwrap();
+        assert_eq!(cfg.upstream.url, "http://127.0.0.1:2");
     }
 
     #[test]

@@ -232,8 +232,29 @@ pub use imp::Staged;
 /// to `path` (which fails if `path` exists) so a partial file never
 /// carries the name. `Err(AlreadyExists)` when `path` exists. Parent
 /// directories are not created.
+#[cfg(test)]
 pub fn create_new_private(path: &Path, contents: &[u8]) -> io::Result<()> {
-    imp::create_new_private(path, contents, Trust::process())
+    imp::create_new_private(path, contents, Trust::process(), false).map(|_| ())
+}
+
+/// [`create_new_private`], and when root writes into a directory that
+/// belongs to another account (the service account's `secrets/`), the new
+/// file belongs to that account too (set on the open file before it gets
+/// its name, never through a path). Returns the owner given, if any.
+/// The directory's owner can replace any file in it, so it gains nothing
+/// it could not have had.
+pub fn create_new_private_for_dir_owner(
+    path: &Path,
+    contents: &[u8],
+) -> io::Result<Option<(u32, u32)>> {
+    imp::create_new_private(path, contents, Trust::process(), true)
+}
+
+/// The owner a new file gets in a directory owned by `dir` when this
+/// process' effective user is `euid`: the directory's owner when root
+/// writes into another account's directory, otherwise none (the creator).
+pub fn new_file_owner(euid: u32, dir: (u32, u32)) -> Option<(u32, u32)> {
+    (euid == 0 && dir.0 != 0).then_some(dir)
 }
 
 /// Creates the directory `path` (and missing parents) or keeps it, and
@@ -723,7 +744,12 @@ mod imp {
         })
     }
 
-    pub(super) fn create_new_private(path: &Path, contents: &[u8], trust: Trust) -> io::Result<()> {
+    pub(super) fn create_new_private(
+        path: &Path,
+        contents: &[u8],
+        trust: Trust,
+        dir_owner: bool,
+    ) -> io::Result<Option<(u32, u32)>> {
         let r = resolve(path, trust, false, false)?;
         if r.name == "." {
             return Err(io::Error::new(
@@ -732,6 +758,11 @@ mod imp {
             ));
         }
         let (tmp, f) = write_tmp(&r.dir, contents)?;
+        let euid = rustix::process::geteuid().as_raw();
+        let owner = new_file_owner(euid, (r.dir_meta.uid, r.dir_meta.gid)).filter(|_| dir_owner);
+        if let Some((uid, gid)) = owner {
+            std::os::unix::fs::fchown(&f, Some(uid), Some(gid))?;
+        }
         drop(f);
         // Fails when anything (a file, a link, a directory) has the name.
         rustix::fs::linkat(
@@ -743,7 +774,7 @@ mod imp {
         )?;
         drop(tmp);
         let _ = rustix::fs::fsync(&r.dir);
-        Ok(())
+        Ok(owner)
     }
 
     pub(super) fn ensure_dir(path: &Path, mode: u32, trust: Trust) -> anyhow::Result<()> {
@@ -976,13 +1007,19 @@ mod imp {
         })
     }
 
-    pub(super) fn create_new_private(path: &Path, contents: &[u8], _: Trust) -> io::Result<()> {
+    pub(super) fn create_new_private(
+        path: &Path,
+        contents: &[u8],
+        _: Trust,
+        _: bool,
+    ) -> io::Result<Option<(u32, u32)>> {
         let mut f = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(path)?;
         f.write_all(contents)?;
-        f.sync_all()
+        f.sync_all()?;
+        Ok(None)
     }
 
     pub(super) fn ensure_dir(path: &Path, _: u32, _: Trust) -> anyhow::Result<()> {
