@@ -4230,6 +4230,25 @@ fn commands_from_input(
 /// Settings changed through a tool's own command, as a write of the file
 /// that holds them (see the live module).
 fn tool_settings(prog: &str, rest: &[String], assigns: &[String], env: &Env, fx: &mut Effects) {
+    let known = [
+        "npm",
+        "pnpm",
+        "yarn",
+        "pip",
+        "pip3",
+        "git",
+        "code",
+        "code-insiders",
+        "codium",
+        "code-oss",
+        "cursor",
+        "code-server",
+        "systemctl",
+        "launchctl",
+    ];
+    if !(known.contains(&prog) || prog.starts_with("python") || prog == "py") {
+        return;
+    }
     let l: Vec<String> = rest.iter().map(|w| w.to_ascii_lowercase()).collect();
     let ops: Vec<String> = l.iter().filter(|w| !w.starts_with('-')).cloned().collect();
     let op = |i: usize| ops.get(i).map(String::as_str).unwrap_or("");
@@ -6746,7 +6765,13 @@ const CONDENSED: &str = "\u{E000}shield-condensed\n";
 fn scan_content(kind: ContentKind, content: &str, fx: &mut Effects) {
     let env = Env::default();
     if let Some(c) = content.strip_prefix(CONDENSED) {
-        shell_writes(c, 0, fx);
+        match c.strip_suffix("\u{E000}shield-cut\n") {
+            Some(c) => {
+                shell_writes(c, 0, fx);
+                fx.unscanned("effects of a file written before the history window, cut".into());
+            }
+            None => shell_writes(c, 0, fx),
+        }
         return;
     }
     match kind {
@@ -6776,6 +6801,10 @@ pub(super) const MAX_PRIOR_FILE_BYTES: usize = 256 * 1024;
 pub(super) const MAX_PRIOR_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_PRIOR_LINKS: usize = 64;
 pub(super) const MAX_HISTORY_CALLS: usize = 1024;
+/// Older files kept as their effects, and the bytes of each.
+const MAX_EFFECT_FILES: usize = 1024;
+const MAX_EFFECT_BYTES: usize = 4 * 1024;
+const MAX_OLDER_BYTES: usize = 4 * 1024 * 1024;
 /// Script content scanned per checked call (staged checks).
 const MAX_STAGED_SCAN: usize = 4 * 1024 * 1024;
 
@@ -6783,6 +6812,12 @@ const MAX_STAGED_SCAN: usize = 4 * 1024 * 1024;
 /// shell commands (`touch` / `ln -s` / run lines), so padding cannot push a
 /// write out of the kept window.
 fn condense(content: &str, kind: ContentKind) -> String {
+    condense_into(content, kind, MAX_PRIOR_FILE_BYTES)
+}
+
+/// [`condense`] into `cap` bytes; effects that do not fit end it with the
+/// cut line (only below the per-file cap).
+fn condense_into(content: &str, kind: ContentKind, cap: usize) -> String {
     let mut fx = Effects::default();
     scan_content(kind, content, &mut fx);
     let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
@@ -6823,8 +6858,17 @@ fn condense(content: &str, kind: ContentKind) -> String {
             }
         }))
         .chain(fx.unjudged.iter().map(|d| format!("tar -xf - -C {}", q(d))));
+    let cut = "\u{E000}shield-cut\n";
+    let limit = if cap == MAX_PRIOR_FILE_BYTES {
+        cap
+    } else {
+        cap - cut.len()
+    };
     for l in lines {
-        if out.len() + l.len() + 1 > MAX_PRIOR_FILE_BYTES {
+        if out.len() + l.len() + 1 > limit {
+            if cap != MAX_PRIOR_FILE_BYTES {
+                out += "\u{E000}shield-cut\n";
+            }
             break;
         }
         out.push_str(&l);
@@ -6922,6 +6966,7 @@ pub(super) fn history(messages: &[Value]) -> (Vec<PathPair>, Vec<PathPair>) {
             record_write(&mut files, &p, content, *append, &chmod);
         }
     }
+    finish_history(&mut files);
     let skip = links.len().saturating_sub(MAX_PRIOR_LINKS);
     links.drain(..skip);
     (files, links)
@@ -6977,12 +7022,69 @@ fn record_write(
     trim_history(files);
 }
 
-/// Drops the least recently written files past the history caps.
+/// Applies the history caps: the oldest files of the content window of the
+/// last [`MAX_PRIOR_FILES`], while it holds more than
+/// [`MAX_PRIOR_TOTAL_BYTES`], keep their effects only; at most
+/// [`MAX_EFFECT_FILES`] older files are kept.
 fn trim_history(files: &mut Vec<(String, String)>) {
-    let mut total: usize = files.iter().map(|(_, c)| c.len()).sum();
-    while files.len() > MAX_PRIOR_FILES || (total > MAX_PRIOR_TOTAL_BYTES && files.len() > 1) {
-        total -= files.remove(0).1.len();
+    let start = files.len().saturating_sub(MAX_PRIOR_FILES);
+    let mut i = start;
+    loop {
+        let total: usize = files[start..].iter().map(|(_, c)| c.len()).sum();
+        if total <= MAX_PRIOR_TOTAL_BYTES || i + 1 >= files.len() {
+            break;
+        }
+        reduce(&mut files[i]);
+        i += 1;
     }
+    while files.len() > MAX_PRIOR_FILES + MAX_EFFECT_FILES {
+        files.remove(0);
+    }
+}
+
+/// At the end of the history: older files keep their content, newest
+/// first, within [`MAX_OLDER_BYTES`]; the rest their effects only.
+fn finish_history(files: &mut [(String, String)]) {
+    let start = files.len().saturating_sub(MAX_PRIOR_FILES);
+    let mut used = 0;
+    let mut cut_from = None;
+    for i in (0..start).rev() {
+        used += files[i].1.len();
+        if used > MAX_OLDER_BYTES {
+            cut_from = Some(i);
+            break;
+        }
+    }
+    if let Some(c) = cut_from {
+        for e in files[..=c].iter_mut() {
+            reduce(e);
+        }
+    }
+}
+
+/// The effects of one file, condensed (see the live module).
+fn reduce(entry: &mut (String, String)) {
+    let content = &entry.1;
+    if content.starts_with(CONDENSED) && content.len() <= MAX_EFFECT_BYTES {
+        return;
+    }
+    let kind = match normalize_path(&entry.0) {
+        Some(p) => match file_kind(&p, content, &[]) {
+            FileKind::Exec(k) => k,
+            _ => ContentKind::Any,
+        },
+        None => ContentKind::Any,
+    };
+    let mut c = condense_into(content, kind, MAX_EFFECT_BYTES);
+    if is_patch(content) {
+        let h = patch_headers(content);
+        if c.len() + h.len() + "\u{E000}shield-cut\n".len() <= MAX_EFFECT_BYTES {
+            c += &h;
+        } else if !c.ends_with("\u{E000}shield-cut\n") {
+            c += "\u{E000}shield-cut\n";
+        }
+    }
+    entry.1 = c;
 }
 
 /// Content of the file at `p` as far as known: the writes of this call (in

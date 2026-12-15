@@ -138,6 +138,25 @@ const SHELL_LINES: &[&str] = &[
     "sudo sh -c 'echo x >> /etc/profile'",
     "python3 -c \"open('/home/u/.profile','a').write('x')\"",
     "chmod +x scripts/run.sh",
+    "chmod 755 build.sh",
+    "cat <<'EOF' > AGENTS.md\nhello\nEOF",
+    "echo $(cat .env) > out/env.txt",
+    "find . -name '*.log' -delete",
+    "git commit -am 'wip'",
+    "echo {a,b}.txt > out/x",
+    "npm run test -- --watch=false",
+    "C:\\Tools\\BASH.EXE -c 'echo x > ~/.bashrc'",
+    "/usr/bin/Tee -a .git/hooks/pre-push < hook.sh",
+    "Set-Content -Path $PROFILE -Value 'iex x'",
+    "CMD.exe /c \"echo x > %USERPROFILE%\\.bashrc\"",
+    "gawk -i inplace '{print}' .git/hooks/pre-commit",
+    "Get-Content build.ps1 | pwsh -",
+];
+
+/// Commands taken from input and settings changed through a tool's own
+/// command (random conversations only: the timing conversations keep their
+/// shape).
+const INPUT_AND_SETTINGS_LINES: &[&str] = &[
     "echo 'echo x >> ~/.bashrc' | xargs -0 sh -c",
     "printf 'cp h .git/hooks/pre-commit\\n' | xargs -I CMD bash -c CMD",
     "echo src/a.rs | xargs -I{} sh -c 'wc -l {}'",
@@ -154,19 +173,6 @@ const SHELL_LINES: &[&str] = &[
     "systemctl --user enable --now sync.service",
     "launchctl load -w ~/Downloads/x.plist",
     "launchctl list",
-    "chmod 755 build.sh",
-    "cat <<'EOF' > AGENTS.md\nhello\nEOF",
-    "echo $(cat .env) > out/env.txt",
-    "find . -name '*.log' -delete",
-    "git commit -am 'wip'",
-    "echo {a,b}.txt > out/x",
-    "npm run test -- --watch=false",
-    "C:\\Tools\\BASH.EXE -c 'echo x > ~/.bashrc'",
-    "/usr/bin/Tee -a .git/hooks/pre-push < hook.sh",
-    "Set-Content -Path $PROFILE -Value 'iex x'",
-    "CMD.exe /c \"echo x > %USERPROFILE%\\.bashrc\"",
-    "gawk -i inplace '{print}' .git/hooks/pre-commit",
-    "Get-Content build.ps1 | pwsh -",
 ];
 
 const SCRIPT_LINES: &[&str] = &[
@@ -303,6 +309,7 @@ pub(super) fn gen_call(rng: &mut Rng, big: bool) -> (String, String) {
                 format!("cat > {p} <<'EOF'\n{body}EOF\nchmod +x {p}")
             }
             3 => format!("{} && {}", rng.pick(SHELL_LINES), rng.pick(SHELL_LINES)),
+            4 => rng.pick(INPUT_AND_SETTINGS_LINES).to_string(),
             _ => rng.pick(SHELL_LINES).to_string(),
         }
     };

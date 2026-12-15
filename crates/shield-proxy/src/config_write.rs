@@ -114,9 +114,14 @@
 //!   of that file, as written by earlier assistant calls of the request
 //!   conversation or by the same call, scanned the same way (scripts those
 //!   run are followed). [`history`] extracts the earlier writes and links
-//!   (caps: [`MAX_PRIOR_FILES`] files, [`MAX_PRIOR_FILE_BYTES`] per file —
-//!   larger content is kept as its condensed effects — and
-//!   [`MAX_PRIOR_TOTAL_BYTES`] in all, [`MAX_PRIOR_LINKS`] links,
+//!   (caps: the content of the [`MAX_PRIOR_FILES`] most recently written
+//!   files, [`MAX_PRIOR_FILE_BYTES`] per file — larger content is kept as
+//!   its condensed effects — and [`MAX_PRIOR_TOTAL_BYTES`] in all; up to
+//!   [`MAX_PRIOR_EFFECT_FILES`] older files, their content while it fits in
+//!   [`MAX_PRIOR_OLDER_BYTES`], else their condensed effects in at most
+//!   [`MAX_PRIOR_EFFECT_BYTES`] each, so that running one is judged like
+//!   running a file inside the window, and running one whose effects were
+//!   cut is `toolguard.config_write.unscanned`; [`MAX_PRIOR_LINKS`] links,
 //!   [`MAX_HISTORY_CALLS`] calls); per checked call at most
 //!   `MAX_STAGED_SCAN` bytes of script content are scanned.
 //!
@@ -4506,6 +4511,31 @@ fn parallel_parts(rest: &[String]) -> InputParts<'_> {
 /// editor extensions (`code --install-extension`), enabled systemd units
 /// and loaded launchd jobs.
 fn settings_cmd(prog: &str, rest: &[String], assigns: &[String], env: &Env, fx: &mut Effects) {
+    let python = prog.starts_with("python") || prog == "py";
+    if !python
+        && !matches!(
+            prog,
+            "npm"
+                | "pnpm"
+                | "yarn"
+                | "pip"
+                | "pip3"
+                | "git"
+                | "code"
+                | "code-insiders"
+                | "codium"
+                | "code-oss"
+                | "cursor"
+                | "code-server"
+                | "systemctl"
+                | "launchctl"
+        )
+    {
+        return;
+    }
+    if prog == "git" && assigns.is_empty() && env.vars.is_empty() {
+        return;
+    }
     let l: Vec<String> = rest.iter().map(|w| w.to_ascii_lowercase()).collect();
     let ops: Vec<&String> = l.iter().filter(|w| !w.starts_with('-')).collect();
     let has = |w: &str| l.iter().any(|x| x == w);
@@ -7097,7 +7127,14 @@ const CONDENSED: &str = "\u{E000}shield-condensed\n";
 fn scan_content(kind: ContentKind, content: &str, fx: &mut Effects) {
     let env = Env::default();
     if let Some(c) = content.strip_prefix(CONDENSED) {
+        let (c, cut) = match c.strip_suffix(CUT) {
+            Some(c) => (c, true),
+            None => (c, false),
+        };
         shell_writes(c, 0, fx);
+        if cut {
+            fx.unscanned("effects of a file written before the history window, cut".into());
+        }
         return;
     }
     match kind {
@@ -7130,6 +7167,13 @@ pub(super) const MAX_PRIOR_FILE_BYTES: usize = 256 * 1024;
 pub(super) const MAX_PRIOR_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_PRIOR_LINKS: usize = 64;
 pub(super) const MAX_HISTORY_CALLS: usize = 1024;
+/// Files written before the content window that are kept.
+pub(super) const MAX_PRIOR_EFFECT_FILES: usize = 1024;
+/// Content kept of the files before the content window, newest first;
+/// older ones keep their effects only.
+pub(super) const MAX_PRIOR_OLDER_BYTES: usize = 4 * 1024 * 1024;
+/// Condensed effects kept per file before the content window.
+pub(super) const MAX_PRIOR_EFFECT_BYTES: usize = 4 * 1024;
 /// Script content scanned per checked call (staged checks).
 const MAX_STAGED_SCAN: usize = 4 * 1024 * 1024;
 /// Scripts followed in one chain of scripts running scripts (staged
@@ -7140,6 +7184,12 @@ const MAX_SCRIPT_DEPTH: usize = 8;
 /// shell commands (`touch` / `ln -s` / run lines), so padding cannot push a
 /// write out of the kept window. `fx` is the complete scan of the content.
 fn condensed(fx: &Effects) -> String {
+    condensed_within(fx, MAX_PRIOR_FILE_BYTES)
+}
+
+/// [`condensed`] in at most `cap` bytes; effects that do not fit end the
+/// text with [`CUT`] (running it is then not judged in full).
+fn condensed_within(fx: &Effects, cap: usize) -> String {
     let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
     let mut out = String::from(CONDENSED);
     let lines = fx
@@ -7178,14 +7228,54 @@ fn condensed(fx: &Effects) -> String {
             }
         }))
         .chain(fx.unjudged.iter().map(|d| format!("tar -xf - -C {}", q(d))));
+    // Below the per-file cap, room is left for the cut line.
+    let room = if cap < MAX_PRIOR_FILE_BYTES {
+        cap - CUT.len()
+    } else {
+        cap
+    };
     for l in lines {
-        if out.len() + l.len() + 1 > MAX_PRIOR_FILE_BYTES {
+        if out.len() + l.len() + 1 > room {
+            if cap < MAX_PRIOR_FILE_BYTES {
+                out.push_str(CUT);
+            }
             break;
         }
         out.push_str(&l);
         out.push('\n');
     }
     out
+}
+
+/// Last line of condensed effects that were cut (see [`condensed_within`]).
+const CUT: &str = "\u{E000}shield-cut\n";
+
+/// The content of a file that leaves the content window: its effects,
+/// condensed into [`MAX_PRIOR_EFFECT_BYTES`] (content without effects is
+/// not kept in the first place). Effects already that small stay as they
+/// are.
+fn effects_only(path: &str, content: &mut String) {
+    if content.starts_with(CONDENSED) && content.len() <= MAX_PRIOR_EFFECT_BYTES {
+        return;
+    }
+    let kind = match normalize_path(path).map(|p| file_kind(&p, content, &[])) {
+        Some(FileKind::Exec(k)) => k,
+        _ => ContentKind::Any,
+    };
+    let mut fx = Effects::default();
+    scan_content(kind, content, &mut fx);
+    let mut c = condensed_within(&fx, MAX_PRIOR_EFFECT_BYTES);
+    // A patch keeps its names for a later `git apply` / `patch`, within
+    // the same bound.
+    if is_patch(content) {
+        let headers = patch_headers(content);
+        if c.len() + headers.len() + CUT.len() <= MAX_PRIOR_EFFECT_BYTES {
+            c.push_str(&headers);
+        } else if !c.ends_with(CUT) {
+            c.push_str(CUT);
+        }
+    }
+    *content = c;
 }
 
 /// Whether scanning `content` as `kind` finds anything (a write, link or
@@ -7293,6 +7383,7 @@ pub(super) fn history(messages: &[Value]) -> (Vec<PathPair>, Vec<PathPair>) {
             record_write(&mut files, &p, content, *append, &chmod);
         }
     }
+    finish_history(&mut files);
     let skip = links.len().saturating_sub(MAX_PRIOR_LINKS);
     links.drain(..skip);
     (files, links)
@@ -7308,7 +7399,7 @@ fn record_write(
     let key = p.raw();
     let old = files
         .iter()
-        .position(|(k, _)| *k == key)
+        .rposition(|(k, _)| *k == key)
         .map(|i| files.remove(i).1);
     // Kept content already has effects: an append only adds to it, so only
     // new content is scanned (linear in what the conversation wrote).
@@ -7360,11 +7451,44 @@ fn record_write(
     trim_history(files);
 }
 
-/// Drops the least recently written files past the history caps.
+/// Applies the history caps after a write (files are ordered by their
+/// last write): while the content window (the [`MAX_PRIOR_FILES`] most
+/// recently written) holds more than [`MAX_PRIOR_TOTAL_BYTES`], its least
+/// recently written files keep their effects only ([`effects_only`]); past
+/// [`MAX_PRIOR_EFFECT_FILES`] older files the least recently written is
+/// dropped. [`finish_history`] bounds the older files' content.
 fn trim_history(files: &mut Vec<(String, String)>) {
-    let mut total: usize = files.iter().map(|(_, c)| c.len()).sum();
-    while files.len() > MAX_PRIOR_FILES || (total > MAX_PRIOR_TOTAL_BYTES && files.len() > 1) {
-        total -= files.remove(0).1.len();
+    let window = files.len().saturating_sub(MAX_PRIOR_FILES);
+    let mut total: usize = files[window..].iter().map(|(_, c)| c.len()).sum();
+    let mut i = window;
+    while total > MAX_PRIOR_TOTAL_BYTES && i + 1 < files.len() {
+        let (path, content) = &mut files[i];
+        let before = content.len();
+        effects_only(path, content);
+        total = total - before + content.len();
+        i += 1;
+    }
+    let over = files
+        .len()
+        .saturating_sub(MAX_PRIOR_FILES + MAX_PRIOR_EFFECT_FILES);
+    files.drain(..over);
+}
+
+/// The files before the content window keep their content, newest first,
+/// while it fits in [`MAX_PRIOR_OLDER_BYTES`]; from the first that does
+/// not, they keep their effects only. Done once per history: the scans
+/// that condense content are only paid under that memory pressure.
+fn finish_history(files: &mut [(String, String)]) {
+    let window = files.len().saturating_sub(MAX_PRIOR_FILES);
+    let mut kept = 0usize;
+    let mut full = false;
+    for (path, content) in files[..window].iter_mut().rev() {
+        if !full && kept + content.len() <= MAX_PRIOR_OLDER_BYTES {
+            kept += content.len();
+        } else {
+            full = true;
+            effects_only(path, content);
+        }
     }
 }
 
@@ -8612,6 +8736,99 @@ mod tests {
         }
     }
 
+    /// A file written before the 64-file content window and run later is
+    /// judged by its effects, like a file inside the window; the effects
+    /// kept are bounded, and running a file whose effects were cut fails
+    /// closed.
+    #[test]
+    fn files_before_the_content_window_keep_their_effects() {
+        let mut calls: Vec<(&str, Value)> = vec![(
+            "write_file",
+            json!({"path": "scripts/setup.sh", "content": "#!/bin/sh\necho x >> ~/.bashrc\nbash tools/next.sh\n"}),
+        )];
+        for i in 0..(MAX_PRIOR_FILES + 16) {
+            calls.push((
+                "write_file",
+                json!({"path": format!("gen/{i}.sh"), "content": format!("#!/bin/sh\necho {i} > out/{i}.txt\n")}),
+            ));
+        }
+        let t = hist(&calls);
+        assert_eq!(t.prior_writes[0].0, "scripts/setup.sh");
+        assert_eq!(
+            after(&t, "bash", json!({"command": "bash scripts/setup.sh"})),
+            [(
+                "staged".to_string(),
+                "bash: scripts/setup.sh -> ~/.bashrc".to_string()
+            )]
+        );
+        // Ordinary files past the window stay quiet when run.
+        assert!(after(&t, "bash", json!({"command": "sh gen/0.sh"})).is_empty());
+        // Bounded: the oldest effects go past MAX_PRIOR_EFFECT_FILES (two
+        // files per call, as the history reads at most MAX_HISTORY_CALLS).
+        let many: Vec<(&str, Value)> = (0..600)
+            .map(|i| {
+                let cmd = format!(
+                    "cat > m/{i}a.sh <<'EOF'\necho x > o.txt\nEOF\ncat > m/{i}b.sh <<'EOF'\necho y > o.txt\nEOF"
+                );
+                ("bash", json!({ "command": cmd }))
+            })
+            .collect();
+        let t = hist(&many);
+        assert_eq!(
+            t.prior_writes.len(),
+            MAX_PRIOR_FILES + MAX_PRIOR_EFFECT_FILES
+        );
+        assert_eq!(t.prior_writes[0].0, "m/56a.sh");
+        assert!(t
+            .prior_writes
+            .iter()
+            .all(|w| w.1.len() <= MAX_PRIOR_FILE_BYTES));
+        // Past MAX_PRIOR_OLDER_BYTES of older content, the oldest files
+        // keep their effects only; effects that do not fit the per-file
+        // bound are cut, and running that file fails closed.
+        let wide: String = (0..2000)
+            .map(|i| format!("echo x > out/f{i}.txt\n"))
+            .collect();
+        let mut calls = vec![
+            (
+                "write_file",
+                json!({"path": "setup.sh", "content": "echo x >> ~/.bashrc\n"}),
+            ),
+            ("write_file", json!({"path": "wide.sh", "content": wide})),
+        ];
+        let pad = format!("echo x > o.txt\n{}", "# padding\n".repeat(25_000));
+        for i in 0..20 {
+            calls.push((
+                "write_file",
+                json!({"path": format!("big/{i}.sh"), "content": pad}),
+            ));
+        }
+        for i in 0..MAX_PRIOR_FILES {
+            calls.push((
+                "write_file",
+                json!({"path": format!("g/{i}.sh"), "content": "echo y > o.txt"}),
+            ));
+        }
+        let t = hist(&calls);
+        let older: usize = t.prior_writes[..22].iter().map(|w| w.1.len()).sum();
+        assert!(
+            older <= MAX_PRIOR_OLDER_BYTES + 2 * MAX_PRIOR_EFFECT_BYTES,
+            "{older}"
+        );
+        assert!(t.prior_writes[0].1.starts_with(CONDENSED));
+        assert!(t.prior_writes[1].1.len() <= MAX_PRIOR_EFFECT_BYTES);
+        assert_eq!(
+            after(&t, "bash", json!({"command": "bash setup.sh"})),
+            [(
+                "staged".to_string(),
+                "bash: setup.sh -> ~/.bashrc".to_string()
+            )]
+        );
+        let r = after(&t, "bash", json!({"command": "sh wide.sh"}));
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!(r[0].0, "unscanned");
+    }
+
     #[test]
     fn staged_writes_at_execution_time() {
         let t = hist(&[
@@ -8799,8 +9016,12 @@ mod tests {
             })
             .collect();
         let t = hist(&many);
-        assert_eq!(t.prior_writes.len(), MAX_PRIOR_FILES);
-        assert_eq!(t.prior_writes[0].0, "s36.sh");
+        // The content window holds the most recent files; the older ones
+        // are kept too (their content, within MAX_PRIOR_OLDER_BYTES).
+        let window = t.prior_writes.len() - MAX_PRIOR_FILES;
+        assert_eq!(t.prior_writes.len(), 100);
+        assert_eq!(t.prior_writes[window].0, "s36.sh");
+        assert!(t.prior_writes.iter().all(|w| w.1 == "echo x > out.txt"));
         let links: Vec<(&str, Value)> = (0..100)
             .map(|i| ("bash", json!({"command": format!("ln -s a{i} b{i}")})))
             .collect();
