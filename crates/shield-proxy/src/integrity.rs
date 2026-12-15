@@ -946,7 +946,6 @@ impl IntegrityShared {
     /// Authenticates the state file with a key derived from `raw`
     /// (`history.raw_encryption_key_file`, the base key of the responses
     /// state file when it is configured); never created.
-    #[allow(dead_code)]
     pub fn set_state_key_file(&self, raw: PathBuf) {
         *self.key_file.lock().unwrap_or_else(|e| e.into_inner()) = Some((raw, false));
     }

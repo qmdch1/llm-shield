@@ -157,6 +157,12 @@ impl AppState {
         // the original baseline.
         if let Some(dir) = sqlite_dir(&config.history.url) {
             integrity.set_state_path(dir.join("integrity-baseline.json"));
+            // The baseline file is authenticated with the base key of the
+            // responses state file: `history.raw_encryption_key_file` when
+            // it is configured, else `responses-state.key` next to it.
+            if let Some(raw) = &config.history.raw_encryption_key_file {
+                integrity.set_state_key_file(raw.clone());
+            }
         }
         let jwt = config
             .auth
