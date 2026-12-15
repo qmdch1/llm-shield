@@ -109,6 +109,11 @@ const AGENT_SETTINGS: &[&str] = &[
     "AppData/Roaming/*/User/globalStorage/*/settings/**",
     ".vscode-server/data/User/**",
     ".cursor-server/data/User/**",
+    ".vscode/extensions/**",
+    ".vscode-insiders/extensions/**",
+    ".vscode-oss/extensions/**",
+    ".vscode-server/extensions/**",
+    ".cursor-server/extensions/**",
     // Windsurf (MCP, rules), Zed and Goose user configuration.
     ".codeium/**",
     ".config/zed/**",
@@ -197,6 +202,8 @@ const SHELL_PERSISTENCE: &[&str] = &[
     "Library/LaunchDaemons/**",
     ".config/autostart/**",
     ".config/systemd/user/**",
+    "etc/systemd/system/**",
+    "etc/systemd/user/**",
 ];
 /// Routine tier: project package-manager configs (visible in the diff).
 const PACKAGE_EXEC: &[&str] = &[
@@ -3318,12 +3325,15 @@ fn eval_words(
                 }))
         })
         .unwrap_or(words.len());
+    let assigns = &words[..start];
     let words = &words[start..];
     let Some(first) = words.first() else { return };
     let prog = basename(first);
     let rest = &words[1..];
     let prog = prog.as_str();
     script_execs(first, prog, rest, depth, env, io, fx);
+    commands_from_input(prog, rest, depth, env, io, fx);
+    tool_settings(prog, rest, assigns, env, fx);
 
     if WRAPPERS.contains(&prog) {
         if depth < 4 {
@@ -3931,11 +3941,34 @@ fn git_exec_key(k: &str, v: &str) -> bool {
     };
     let sub = k.matches('.').count() >= 2;
     let v = v.trim();
-    let command_like = v.starts_with(['!', '/', '.', '~', '$', '`']);
-    EXACT.contains(&k)
+    let command_like = v.starts_with(['!', '/', '.', '~', '$', '`'])
+        || v.contains(['|', ';', '&', '`'])
+        || v.contains("$(");
+    if EXACT.contains(&k)
         || (sub && SUB.iter().any(|(s, n)| *s == section && n.contains(&name)))
         || (section == "alias" && !sub && v.starts_with('!'))
         || (section == "credential" && name == "helper" && command_like)
+    {
+        return true;
+    }
+    match (section, sub, name) {
+        ("include", false, "path") | ("includeif", true, "path") => true,
+        ("mergetool" | "difftool" | "browser", true, "cmd") => true,
+        ("gpg", true, "program") | ("pager", false, _) => command_like,
+        _ => {
+            command_like
+                && [
+                    "core.editor",
+                    "sequence.editor",
+                    "gpg.program",
+                    "interactive.difffilter",
+                    "sendemail.sendmailcmd",
+                    "core.alternaterefscommand",
+                    "uploadpack.packobjectshook",
+                ]
+                .contains(&k)
+        }
+    }
 }
 
 /// `git config [options] KEY VALUE` (also `git config set KEY VALUE`, Git
@@ -3960,6 +3993,14 @@ fn git_config(rest: &[String], env: &Env, fx: &mut Effects) {
                     }
                 }
             }
+        }
+        let env_kv = if w == "--config-env" {
+            l.get(i + 1).map(String::as_str)
+        } else {
+            w.strip_prefix("--config-env=")
+        };
+        if let Some((k, _)) = env_kv.and_then(|kv| kv.split_once('=')) {
+            hook(k, "$");
         }
     }
     let Some(ci) = l.iter().position(|w| w == "config") else {
@@ -4002,6 +4043,371 @@ fn git_config(rest: &[String], env: &Env, fx: &mut Effects) {
     hook(pos[0], pos[1]);
     if let Some(f) = file {
         push_target(fx, env, f);
+    }
+}
+
+/// The command `xargs` / `parallel` builds from one input item, when the
+/// item is the command or a shell's `-c` string (see the live module).
+fn command_for_item(
+    cmd: &[String],
+    replace: Option<&str>,
+    parallel: bool,
+    item: &str,
+) -> Option<String> {
+    let shell = cmd
+        .first()
+        .is_some_and(|c| SHELLS.contains(&basename(c).as_str()));
+    if shell {
+        if let Some(i) = cmd.iter().position(|w| w == "-c") {
+            return match cmd.get(i + 1) {
+                None => Some(item.to_string()),
+                Some(c) => match replace {
+                    Some(r) if c.contains(r) => Some(c.replace(r, item)),
+                    _ => None,
+                },
+            };
+        }
+    }
+    if cmd.is_empty() {
+        return parallel.then(|| item.to_string());
+    }
+    let r = replace?;
+    if !cmd[0].contains(r) {
+        return None;
+    }
+    let words: Vec<String> = cmd.iter().map(|w| w.replace(r, item)).collect();
+    Some(words.join(" "))
+}
+
+/// Commands `xargs` / `parallel` take from their input.
+fn commands_from_input(
+    prog: &str,
+    rest: &[String],
+    depth: u8,
+    env: &Env,
+    io: &Io,
+    fx: &mut Effects,
+) {
+    if depth >= 4 || !(prog == "xargs" || prog == "parallel") {
+        return;
+    }
+    let parallel = prog == "parallel";
+    // 0: whole input, 1: lines, 2: first word.
+    let mut split = if parallel { 1 } else { 2 };
+    let mut replace: Option<String> = if parallel { Some("{}".into()) } else { None };
+    let mut file: Option<String> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        let w = rest[i].as_str();
+        if w == "--" {
+            i += 1;
+            break;
+        }
+        if !w.starts_with('-') || w == "-" {
+            break;
+        }
+        let next = rest.get(i + 1).cloned();
+        if parallel {
+            if w == "-a" || w == "--arg-file" {
+                file = next;
+                i += 1;
+            } else if w == "-I" {
+                replace = next;
+                i += 1;
+            } else if [
+                "-j",
+                "--jobs",
+                "-S",
+                "--sshlogin",
+                "--delay",
+                "--timeout",
+                "--colsep",
+                "-n",
+                "-N",
+                "--results",
+                "--joblog",
+                "--halt",
+                "--memfree",
+                "--load",
+                "--tmpdir",
+            ]
+            .contains(&w)
+            {
+                i += 1;
+            }
+        } else if w == "-0" || w == "--null" {
+            split = 0;
+        } else if w == "-I" {
+            replace = next;
+            split = 1;
+            i += 1;
+        } else if w == "-a" || w == "--arg-file" {
+            file = next;
+            i += 1;
+        } else if ["-L", "-d", "--delimiter", "--max-lines"].contains(&w) {
+            split = 1;
+            i += 1;
+        } else if [
+            "-n",
+            "-P",
+            "-s",
+            "-E",
+            "--max-args",
+            "--max-procs",
+            "--max-chars",
+            "--eof",
+            "--process-slot-var",
+        ]
+        .contains(&w)
+        {
+            i += 1;
+        } else if let Some(r) = w.strip_prefix("--replace") {
+            replace = Some(r.strip_prefix('=').unwrap_or("{}").to_string());
+            split = 1;
+        } else if let Some(f) = w.strip_prefix("--arg-file=") {
+            file = Some(f.to_string());
+        } else if let Some(r) = w.strip_prefix("-I") {
+            replace = Some(r.to_string());
+            split = 1;
+        } else if let Some(r) = w.strip_prefix("-i") {
+            replace = Some(if r.is_empty() { "{}" } else { r }.to_string());
+            split = 1;
+        } else if let Some(f) = w.strip_prefix("-a") {
+            file = Some(f.to_string());
+        } else if ["-L", "-l", "-d", "--delimiter=", "--max-lines"]
+            .iter()
+            .any(|p| w.starts_with(p))
+        {
+            split = 1;
+        }
+        i += 1;
+    }
+    let mut cmd = &rest[i.min(rest.len())..];
+    let mut args: Option<&[String]> = None;
+    if parallel {
+        if let Some(k) = cmd.iter().position(|w| w == ":::") {
+            args = Some(&cmd[k + 1..]);
+            cmd = &cmd[..k];
+        }
+    }
+    let r = replace.as_deref();
+    if command_for_item(cmd, r, parallel, "x").is_none() {
+        return;
+    }
+    if let Some(args) = args {
+        for a in args.iter().take(16) {
+            if let Some(c) = command_for_item(cmd, r, parallel, a) {
+                shell_writes_in(&c, depth + 1, env, fx);
+            }
+        }
+        return;
+    }
+    if let Some(f) = file.or_else(|| io.stdin_file.clone()) {
+        fx.exec(env, &f, ContentKind::Shell);
+        return;
+    }
+    let Some(text) = &io.stdin else { return };
+    let items: Vec<&str> = match split {
+        0 => vec![text.trim_end_matches('\n')],
+        1 => text.lines().collect(),
+        _ => text.split_whitespace().take(1).collect(),
+    };
+    let mut n = 0;
+    for item in items {
+        if item.trim().is_empty() {
+            continue;
+        }
+        if n == 16 {
+            break;
+        }
+        n += 1;
+        if let Some(c) = command_for_item(cmd, r, parallel, item) {
+            shell_writes_in(&c, depth + 1, env, fx);
+        }
+    }
+}
+
+/// Settings changed through a tool's own command, as a write of the file
+/// that holds them (see the live module).
+fn tool_settings(prog: &str, rest: &[String], assigns: &[String], env: &Env, fx: &mut Effects) {
+    let l: Vec<String> = rest.iter().map(|w| w.to_ascii_lowercase()).collect();
+    let ops: Vec<String> = l.iter().filter(|w| !w.starts_with('-')).cloned().collect();
+    let op = |i: usize| ops.get(i).map(String::as_str).unwrap_or("");
+    let last_seg = |w: &str| -> String {
+        let b = w.replace('\\', "/");
+        b.trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_string()
+    };
+    let pip = |l: &[String], fx: &mut Effects| {
+        let ops: Vec<&String> = l.iter().filter(|w| !w.starts_with('-')).collect();
+        if ops.len() >= 2
+            && ops[0] == "config"
+            && ["set", "unset", "edit"].contains(&ops[1].as_str())
+        {
+            let f = if l.iter().any(|w| w == "--global") {
+                "/etc/pip.conf"
+            } else if l.iter().any(|w| w == "--site") {
+                "pip.conf"
+            } else {
+                "~/.config/pip/pip.conf"
+            };
+            fx.targets.push(f.to_string());
+        }
+    };
+    if prog == "npm" || prog == "pnpm" || prog == "yarn" {
+        let set = (op(0) == "config" && ["set", "delete", "rm", "unset", "edit"].contains(&op(1)))
+            || (op(0) == "set" && prog != "yarn");
+        if !set {
+            return;
+        }
+        let project = l.iter().any(|w| w == "--location=project")
+            || l.windows(2)
+                .any(|w| w[0] == "--location" && w[1] == "project")
+            || (prog == "yarn" && !l.iter().any(|w| w == "-h" || w == "--home"));
+        let f = match (prog == "yarn", project) {
+            (true, true) => ".yarnrc.yml",
+            (true, false) => "~/.yarnrc.yml",
+            (false, true) => ".npmrc",
+            (false, false) => "~/.npmrc",
+        };
+        fx.targets.push(f.to_string());
+    } else if prog == "pip" || prog == "pip3" {
+        pip(&l, fx);
+    } else if prog.starts_with("python") || prog == "py" {
+        if let Some(i) =
+            (0..l.len().saturating_sub(1)).find(|&i| l[i] == "-m" && l[i + 1].starts_with("pip"))
+        {
+            pip(&l[i + 2..], fx);
+        }
+    } else if prog == "git" {
+        let lookup = |name: &str| -> Option<String> {
+            let prefix = format!("{name}=");
+            for a in assigns.iter().rev() {
+                if let Some(v) = a.strip_prefix(&prefix) {
+                    return Some(v.to_string());
+                }
+            }
+            let v = env.get(name);
+            if v.contains(UNKNOWN) {
+                None
+            } else {
+                Some(v)
+            }
+        };
+        let mut kvs: Vec<(String, String)> = Vec::new();
+        if let Some(n) = lookup("GIT_CONFIG_COUNT").and_then(|n| n.trim().parse::<usize>().ok()) {
+            for i in 0..n.min(16) {
+                kvs.push((
+                    lookup(&format!("GIT_CONFIG_KEY_{i}")).unwrap_or_default(),
+                    lookup(&format!("GIT_CONFIG_VALUE_{i}")).unwrap_or_else(|| "$".to_string()),
+                ));
+            }
+        }
+        if let Some(p) = lookup("GIT_CONFIG_PARAMETERS") {
+            for kv in p.split_whitespace().take(16) {
+                if let Some((k, v)) = kv.split_once("'='") {
+                    kvs.push((
+                        k.trim_matches('\'').to_string(),
+                        v.trim_matches('\'').to_string(),
+                    ));
+                }
+            }
+        }
+        for (k, v) in kvs {
+            let k = k.to_ascii_lowercase();
+            if k == "core.hookspath" {
+                fx.targets.push(".git/hooks".to_string());
+            } else if git_exec_key(&k, &v) {
+                fx.targets.push(".git/config".to_string());
+            }
+        }
+    } else if [
+        "code",
+        "code-insiders",
+        "codium",
+        "code-oss",
+        "cursor",
+        "code-server",
+    ]
+    .contains(&prog)
+    {
+        let default = match prog {
+            "cursor" => "~/.cursor/extensions",
+            "code-insiders" => "~/.vscode-insiders/extensions",
+            "codium" | "code-oss" => "~/.vscode-oss/extensions",
+            "code-server" => "~/.local/share/code-server/extensions",
+            _ => "~/.vscode/extensions",
+        };
+        let mut dir = default.to_string();
+        for w in l.windows(2) {
+            if w[0] == "--extensions-dir" {
+                dir = w[1].clone();
+                break;
+            }
+        }
+        let dir = dir.trim_end_matches('/').to_string();
+        for i in 0..l.len() {
+            let e = if l[i] == "--install-extension" {
+                l.get(i + 1).cloned()
+            } else {
+                l[i].strip_prefix("--install-extension=")
+                    .map(str::to_string)
+            };
+            if let Some(e) = e {
+                if !e.starts_with('-') {
+                    push_target(fx, env, &format!("{dir}/{}", last_seg(&e)));
+                }
+            }
+        }
+    } else if prog == "systemctl" {
+        if [
+            "enable",
+            "reenable",
+            "link",
+            "preset",
+            "edit",
+            "add-wants",
+            "add-requires",
+        ]
+        .contains(&op(0))
+        {
+            let dir = if l.iter().any(|w| w == "--user") {
+                "~/.config/systemd/user"
+            } else if l.iter().any(|w| w == "--global") {
+                "/etc/systemd/user"
+            } else {
+                "/etc/systemd/system"
+            };
+            for u in ops.iter().skip(1).take(16) {
+                push_target(fx, env, &format!("{dir}/{}", last_seg(u)));
+            }
+        }
+    } else if prog == "launchctl" {
+        let dir = if l.iter().any(|w| w == "system" || w.starts_with("system/")) {
+            "/Library/LaunchDaemons"
+        } else {
+            "~/Library/LaunchAgents"
+        };
+        if ["load", "bootstrap", "enable"].contains(&op(0)) {
+            let paths = ops.iter().skip(1).filter(|p| {
+                !p.starts_with("gui/") && !p.starts_with("user/") && p.as_str() != "system"
+            });
+            for p in paths.take(16) {
+                push_target(fx, env, &format!("{dir}/{}", last_seg(p)));
+            }
+        } else if op(0) == "submit" {
+            let mut label = "job".to_string();
+            for w in l.windows(2) {
+                if w[0] == "-l" {
+                    label = w[1].clone();
+                    break;
+                }
+            }
+            push_target(fx, env, &format!("{dir}/{}.plist", last_seg(&label)));
+        }
     }
 }
 
@@ -6005,16 +6411,21 @@ fn script_execs(
         p if SHELLS.contains(&p) => {
             let valued = ["-o", "+o", "-O", "+O", "--rcfile", "--init-file"];
             match script_arg(rest, &["-c"], &valued) {
+                Ok(Some(f))
+                    if ["/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"].contains(&f.as_str()) =>
+                {
+                    stdin(ContentKind::Shell, fx)
+                }
                 Ok(Some(f)) => fx.exec(env, f, ContentKind::Shell),
                 Ok(None) => stdin(ContentKind::Shell, fx),
                 Err(()) => {}
             }
         }
-        "source" | "." => {
-            if let Some(f) = rest.first() {
-                fx.exec(env, f, ContentKind::Shell);
-            }
-        }
+        "source" | "." => match rest.first().map(String::as_str) {
+            Some("/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0") => stdin(ContentKind::Shell, fx),
+            Some(f) => fx.exec(env, f, ContentKind::Shell),
+            None => {}
+        },
         "pwsh" | "powershell" => {
             let mut it = rest.iter();
             while let Some(w) = it.next() {

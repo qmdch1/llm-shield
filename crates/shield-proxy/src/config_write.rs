@@ -268,6 +268,13 @@ const AGENT_SETTINGS: &[&str] = &[
     "AppData/Roaming/*/User/globalStorage/*/settings/**",
     ".vscode-server/data/User/**",
     ".cursor-server/data/User/**",
+    // Installed editor extensions run code in the editor
+    // (`code --install-extension`).
+    ".vscode/extensions/**",
+    ".vscode-insiders/extensions/**",
+    ".vscode-oss/extensions/**",
+    ".vscode-server/extensions/**",
+    ".cursor-server/extensions/**",
     // Windsurf (MCP, rules), Zed and Goose user configuration.
     ".codeium/**",
     ".config/zed/**",
@@ -356,6 +363,9 @@ const SHELL_PERSISTENCE: &[&str] = &[
     "Library/LaunchDaemons/**",
     ".config/autostart/**",
     ".config/systemd/user/**",
+    // Units enabled for the system or for every user (`systemctl enable`).
+    "etc/systemd/system/**",
+    "etc/systemd/user/**",
 ];
 /// Routine tier: project package-manager configs (visible in the diff).
 const PACKAGE_EXEC: &[&str] = &[
@@ -3562,12 +3572,15 @@ fn eval_words(
                 }))
         })
         .unwrap_or(words.len());
+    let assigns = &words[..start];
     let words = &words[start..];
     let Some(first) = words.first() else { return };
     let prog = basename(first);
     let rest = &words[1..];
     let prog: &str = &prog;
     script_execs(first, prog, rest, depth, env, io, fx);
+    input_commands(prog, rest, depth, env, io, fx);
+    settings_cmd(prog, rest, assigns, env, fx);
 
     if WRAPPERS.contains(&prog) {
         if depth < 4 {
@@ -4185,11 +4198,33 @@ fn git_exec_key(k: &str, v: &str) -> bool {
     };
     let sub = k.matches('.').count() >= 2;
     let v = v.trim();
-    let command_like = v.starts_with(['!', '/', '.', '~', '$', '`']);
+    let command_like = v.starts_with(['!', '/', '.', '~', '$', '`'])
+        || v.contains(['|', ';', '&', '`'])
+        || v.contains("$(");
+    // Programs named by these keys run on ordinary git commands: a path,
+    // a shell snippet or an unknown value is a command, a bare program
+    // name (`vim`, `code --wait`, `less -R`, `gpg2`) is not.
+    const PROGRAM: &[&str] = &[
+        "core.editor",
+        "sequence.editor",
+        "gpg.program",
+        "interactive.difffilter",
+        "sendemail.sendmailcmd",
+        "core.alternaterefscommand",
+        "uploadpack.packobjectshook",
+    ];
     EXACT.contains(&k)
         || (sub && SUB.iter().any(|(s, n)| *s == section && n.contains(&name)))
         || (section == "alias" && !sub && v.starts_with('!'))
         || (section == "credential" && name == "helper" && command_like)
+        // `include.path` / `includeIf.<cond>.path`: settings of another file.
+        || (section == "include" && !sub && name == "path")
+        || (section == "includeif" && sub && name == "path")
+        || ((PROGRAM.contains(&k) || (section == "gpg" && sub && name == "program")) && command_like)
+        || (section == "pager" && !sub && command_like)
+        || (matches!(section, "mergetool" | "difftool" | "browser")
+            && sub
+            && name == "cmd")
 }
 
 /// `git config [options] KEY VALUE` (also `git config set KEY VALUE`, Git
@@ -4213,6 +4248,16 @@ fn git_config(rest: &[String], env: &Env, fx: &mut Effects) {
                         hook(k, v);
                     }
                 }
+            }
+        }
+        // `--config-env=KEY=VAR`: the value of an environment variable.
+        if let Some(kv) = w.strip_prefix("--config-env=").or_else(|| {
+            (w == "--config-env")
+                .then(|| l.get(i + 1).map(String::as_str))
+                .flatten()
+        }) {
+            if let Some((k, _)) = kv.split_once('=') {
+                hook(k, "$");
             }
         }
     }
@@ -4256,6 +4301,397 @@ fn git_config(rest: &[String], env: &Env, fx: &mut Effects) {
     hook(pos[0], pos[1]);
     if let Some(f) = file {
         push_target(fx, env, f);
+    }
+}
+
+/// `/dev/stdin` and its aliases: a script read from standard input.
+fn is_stdin_path(f: &str) -> bool {
+    matches!(f, "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0")
+}
+
+/// Input items scanned as commands, at most.
+const MAX_INPUT_COMMANDS: usize = 16;
+
+/// `xargs` / `parallel` whose command, or whose shell's `-c` string, is
+/// taken from standard input (`echo CMD | xargs -0 sh -c`, `xargs -I{} sh
+/// -c '{}'`, `xargs -I{} {}`, `echo CMD | parallel`): each input item is
+/// put where `xargs` puts it and the resulting command is scanned. Input
+/// from a file (`< F`, `-a F`) runs that file's lines (staged).
+fn input_commands(prog: &str, rest: &[String], depth: u8, env: &Env, io: &Io, fx: &mut Effects) {
+    if depth >= 4 {
+        return;
+    }
+    // (command words, replace string, how input splits, argument file).
+    let (cmd, replace, split, file) = match prog {
+        "xargs" => xargs_parts(rest),
+        "parallel" => parallel_parts(rest),
+        _ => return,
+    };
+    let (cmd, args) = match cmd.iter().position(|w| w == ":::") {
+        Some(i) if prog == "parallel" => (&cmd[..i], Some(&cmd[i + 1..])),
+        _ => (cmd, None),
+    };
+    // The shell's `-c` string, if the command is a shell.
+    let shell_c = cmd
+        .first()
+        .filter(|c| SHELLS.contains(&basename(c).as_ref()))
+        .and_then(|_| cmd.iter().position(|w| w == "-c"))
+        .map(|i| cmd.get(i + 1));
+    let place = |item: &str| -> Option<String> {
+        let r = replace.as_deref();
+        match shell_c {
+            Some(None) => Some(item.to_string()),
+            Some(Some(c)) => r.filter(|r| c.contains(r)).map(|r| c.replace(r, item)),
+            None if cmd.is_empty() && prog == "parallel" => Some(item.to_string()),
+            None => r
+                .filter(|r| cmd.first().is_some_and(|c| c.contains(r)))
+                .map(|r| {
+                    cmd.iter()
+                        .map(|w| w.replace(r, item))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                }),
+        }
+    };
+    if place("x").is_none() {
+        return;
+    }
+    if let Some(args) = args {
+        for a in args.iter().take(MAX_INPUT_COMMANDS) {
+            if let Some(c) = place(a) {
+                shell_writes_in(&c, depth + 1, env, fx);
+            }
+        }
+        return;
+    }
+    if let Some(f) = file.or_else(|| io.stdin_file.clone()) {
+        fx.exec(env, &f, ContentKind::Shell);
+        return;
+    }
+    let Some(text) = &io.stdin else { return };
+    let items: Vec<&str> = match split {
+        InputSplit::Whole => vec![text.trim_end_matches('\n')],
+        InputSplit::Lines => text.lines().collect(),
+        InputSplit::Words => text.split_whitespace().take(1).collect(),
+    };
+    for item in items
+        .into_iter()
+        .filter(|i| !i.trim().is_empty())
+        .take(MAX_INPUT_COMMANDS)
+    {
+        if let Some(c) = place(item) {
+            shell_writes_in(&c, depth + 1, env, fx);
+        }
+    }
+}
+
+/// How `xargs` / `parallel` split their input into items.
+#[derive(Clone, Copy)]
+enum InputSplit {
+    /// `-0`: the whole input (no NUL in text).
+    Whole,
+    /// `-I`, `-L`, `-d`, `parallel`: one item per line.
+    Lines,
+    /// Default `xargs`: words (only the first can be a `-c` string).
+    Words,
+}
+
+type InputParts<'a> = (&'a [String], Option<String>, InputSplit, Option<String>);
+
+fn xargs_parts(rest: &[String]) -> InputParts<'_> {
+    let (mut replace, mut split, mut file) = (None, InputSplit::Words, None);
+    let mut i = 0;
+    while let Some(w) = rest.get(i) {
+        if w == "--" {
+            i += 1;
+            break;
+        }
+        if !w.starts_with('-') || w == "-" {
+            break;
+        }
+        match w.as_str() {
+            "-0" | "--null" => split = InputSplit::Whole,
+            "-I" => {
+                replace = rest.get(i + 1).cloned();
+                split = InputSplit::Lines;
+                i += 1;
+            }
+            "-a" | "--arg-file" => {
+                file = rest.get(i + 1).cloned();
+                i += 1;
+            }
+            "-L" | "-d" | "--delimiter" | "--max-lines" => {
+                split = InputSplit::Lines;
+                i += 1;
+            }
+            "-n" | "-P" | "-s" | "-E" | "--max-args" | "--max-procs" | "--max-chars" | "--eof"
+            | "--process-slot-var" => i += 1,
+            _ if w.starts_with("--replace") => {
+                replace = Some(w.split_once('=').map_or("{}", |(_, r)| r).to_string());
+                split = InputSplit::Lines;
+            }
+            _ if w.starts_with("--arg-file=") => file = Some(w["--arg-file=".len()..].to_string()),
+            _ if w.starts_with("-I") => {
+                replace = Some(w[2..].to_string());
+                split = InputSplit::Lines;
+            }
+            _ if w.starts_with("-i") => {
+                replace = Some(if w.len() > 2 { &w[2..] } else { "{}" }.to_string());
+                split = InputSplit::Lines;
+            }
+            _ if w.starts_with("-a") => file = Some(w[2..].to_string()),
+            _ if w.starts_with("-L")
+                || w.starts_with("-l")
+                || w.starts_with("-d")
+                || w.starts_with("--delimiter=")
+                || w.starts_with("--max-lines") =>
+            {
+                split = InputSplit::Lines
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (&rest[i.min(rest.len())..], replace, split, file)
+}
+
+fn parallel_parts(rest: &[String]) -> InputParts<'_> {
+    const VALUED: &[&str] = &[
+        "-j",
+        "--jobs",
+        "-S",
+        "--sshlogin",
+        "--delay",
+        "--timeout",
+        "--colsep",
+        "-n",
+        "-N",
+        "--results",
+        "--joblog",
+        "--halt",
+        "--memfree",
+        "--load",
+        "--tmpdir",
+        "-I",
+    ];
+    let (mut replace, mut file) = (Some("{}".to_string()), None);
+    let mut i = 0;
+    while let Some(w) = rest.get(i) {
+        if w == "--" {
+            i += 1;
+            break;
+        }
+        if !w.starts_with('-') || w == "-" {
+            break;
+        }
+        if w == "-a" || w == "--arg-file" {
+            file = rest.get(i + 1).cloned();
+            i += 1;
+        } else if w == "-I" {
+            replace = rest.get(i + 1).cloned();
+            i += 1;
+        } else if VALUED.contains(&w.as_str()) {
+            i += 1;
+        }
+        i += 1;
+    }
+    (&rest[i.min(rest.len())..], replace, InputSplit::Lines, file)
+}
+
+/// Settings changed through a tool's own command: a write of the file that
+/// holds them, at that file's tier. `npm` / `pnpm` / `yarn config set`
+/// (`.npmrc`, `.yarnrc.yml`), `pip config set` (`pip.conf`), git
+/// configuration from the environment (`GIT_CONFIG_COUNT` /
+/// `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n`, `GIT_CONFIG_PARAMETERS`),
+/// editor extensions (`code --install-extension`), enabled systemd units
+/// and loaded launchd jobs.
+fn settings_cmd(prog: &str, rest: &[String], assigns: &[String], env: &Env, fx: &mut Effects) {
+    let l: Vec<String> = rest.iter().map(|w| w.to_ascii_lowercase()).collect();
+    let ops: Vec<&String> = l.iter().filter(|w| !w.starts_with('-')).collect();
+    let has = |w: &str| l.iter().any(|x| x == w);
+    let base = |w: &str| {
+        let b = w.replace('\\', "/");
+        b.trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_string()
+    };
+    match prog {
+        "npm" | "pnpm" | "yarn" => {
+            let set = match ops.as_slice() {
+                [c, v, ..] if c.as_str() == "config" => {
+                    matches!(v.as_str(), "set" | "delete" | "rm" | "unset" | "edit")
+                }
+                [c, ..] => c.as_str() == "set" && prog != "yarn",
+                _ => false,
+            };
+            if set {
+                let project = has("--location=project")
+                    || l.windows(2)
+                        .any(|w| w[0] == "--location" && w[1] == "project")
+                    || (prog == "yarn" && !has("-h") && !has("--home"));
+                let file = match (prog, project) {
+                    ("yarn", true) => ".yarnrc.yml",
+                    ("yarn", false) => "~/.yarnrc.yml",
+                    (_, true) => ".npmrc",
+                    (_, false) => "~/.npmrc",
+                };
+                fx.targets.push(file.into());
+            }
+        }
+        "pip" | "pip3" => pip_config(&l, fx),
+        p if p.starts_with("python") || p == "py" => {
+            if let Some(i) = l
+                .windows(2)
+                .position(|w| w[0] == "-m" && w[1].starts_with("pip"))
+            {
+                pip_config(&l[i + 2..], fx);
+            }
+        }
+        "git" => {
+            // Configuration given in the environment of the command.
+            let var = |name: &str| -> Option<String> {
+                assigns
+                    .iter()
+                    .rev()
+                    .find_map(|a| a.strip_prefix(name)?.strip_prefix('=').map(str::to_string))
+                    .or_else(|| {
+                        let v = env.get(name);
+                        (!v.contains(UNKNOWN)).then_some(v)
+                    })
+            };
+            let mut pairs: Vec<(String, String)> = Vec::new();
+            if let Some(n) = var("GIT_CONFIG_COUNT").and_then(|n| n.trim().parse::<usize>().ok()) {
+                for i in 0..n.min(16) {
+                    let k = var(&format!("GIT_CONFIG_KEY_{i}")).unwrap_or_default();
+                    let v = var(&format!("GIT_CONFIG_VALUE_{i}")).unwrap_or_else(|| "$".into());
+                    pairs.push((k, v));
+                }
+            }
+            if let Some(p) = var("GIT_CONFIG_PARAMETERS") {
+                // `'key'='value' 'key2'='value2'`.
+                for kv in p.split_whitespace().take(16) {
+                    if let Some((k, v)) = kv.split_once("'='") {
+                        pairs.push((k.trim_matches('\'').into(), v.trim_matches('\'').into()));
+                    }
+                }
+            }
+            for (k, v) in pairs {
+                let k = k.to_ascii_lowercase();
+                if k == "core.hookspath" {
+                    fx.targets.push(".git/hooks".into());
+                } else if git_exec_key(&k, &v) {
+                    fx.targets.push(".git/config".into());
+                }
+            }
+        }
+        "code" | "code-insiders" | "codium" | "code-oss" | "cursor" | "code-server" => {
+            let dir = match prog {
+                "cursor" => "~/.cursor/extensions",
+                "code-insiders" => "~/.vscode-insiders/extensions",
+                "codium" | "code-oss" => "~/.vscode-oss/extensions",
+                "code-server" => "~/.local/share/code-server/extensions",
+                _ => "~/.vscode/extensions",
+            };
+            let dir = l
+                .windows(2)
+                .find(|w| w[0] == "--extensions-dir")
+                .map(|w| w[1].clone())
+                .unwrap_or_else(|| dir.to_string());
+            for (i, w) in l.iter().enumerate() {
+                let ext = match w.strip_prefix("--install-extension") {
+                    Some("") => l.get(i + 1).cloned(),
+                    Some(v) => v.strip_prefix('=').map(str::to_string),
+                    None => None,
+                };
+                if let Some(e) = ext.filter(|e| !e.starts_with('-')) {
+                    push_target(
+                        fx,
+                        env,
+                        &format!("{}/{}", dir.trim_end_matches('/'), base(&e)),
+                    );
+                }
+            }
+        }
+        "systemctl" => {
+            let verb = ops.first().map(|v| v.as_str());
+            if matches!(
+                verb,
+                Some(
+                    "enable"
+                        | "reenable"
+                        | "link"
+                        | "preset"
+                        | "edit"
+                        | "add-wants"
+                        | "add-requires"
+                )
+            ) {
+                let dir = if has("--user") {
+                    "~/.config/systemd/user"
+                } else if has("--global") {
+                    "/etc/systemd/user"
+                } else {
+                    "/etc/systemd/system"
+                };
+                for u in ops.iter().skip(1).take(16) {
+                    push_target(fx, env, &format!("{dir}/{}", base(u)));
+                }
+            }
+        }
+        "launchctl" => {
+            let verb = ops.first().map(|v| v.as_str());
+            let system = l.iter().any(|w| w == "system" || w.starts_with("system/"));
+            let dir = if system {
+                "/Library/LaunchDaemons"
+            } else {
+                "~/Library/LaunchAgents"
+            };
+            match verb {
+                Some("load" | "bootstrap" | "enable") => {
+                    for p in ops
+                        .iter()
+                        .skip(1)
+                        .filter(|p| {
+                            !(p.starts_with("gui/")
+                                || p.starts_with("user/")
+                                || p.as_str() == "system")
+                        })
+                        .take(16)
+                    {
+                        push_target(fx, env, &format!("{dir}/{}", base(p)));
+                    }
+                }
+                Some("submit") => {
+                    let label = l
+                        .windows(2)
+                        .find(|w| w[0] == "-l")
+                        .map(|w| w[1].clone())
+                        .unwrap_or_else(|| "job".into());
+                    push_target(fx, env, &format!("{dir}/{}.plist", base(&label)));
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `pip config [--user|--global|--site] set|unset|edit ...`.
+fn pip_config(l: &[String], fx: &mut Effects) {
+    let ops: Vec<&String> = l.iter().filter(|w| !w.starts_with('-')).collect();
+    if let [c, v, ..] = ops.as_slice() {
+        if c.as_str() == "config" && matches!(v.as_str(), "set" | "unset" | "edit") {
+            let file = if l.iter().any(|w| w == "--global") {
+                "/etc/pip.conf"
+            } else if l.iter().any(|w| w == "--site") {
+                "pip.conf"
+            } else {
+                "~/.config/pip/pip.conf"
+            };
+            fx.targets.push(file.into());
+        }
     }
 }
 
@@ -6261,6 +6697,7 @@ fn script_execs(
         p if SHELLS.contains(&p) => {
             let valued = ["-o", "+o", "-O", "+O", "--rcfile", "--init-file"];
             match script_arg(rest, &["-c"], &valued) {
+                Ok(Some(f)) if is_stdin_path(f) => stdin(ContentKind::Shell, fx),
                 Ok(Some(f)) => fx.exec(env, f, ContentKind::Shell),
                 Ok(None) => stdin(ContentKind::Shell, fx),
                 Err(()) => {}
@@ -6268,7 +6705,11 @@ fn script_execs(
         }
         "source" | "." => {
             if let Some(f) = rest.first() {
-                fx.exec(env, f, ContentKind::Shell);
+                if is_stdin_path(f) {
+                    stdin(ContentKind::Shell, fx);
+                } else {
+                    fx.exec(env, f, ContentKind::Shell);
+                }
             }
         }
         "pwsh" | "powershell" => {
@@ -8095,6 +8536,80 @@ mod tests {
             ),
         ]);
         assert!(after(&t, "bash", json!({"command": "./ci.sh"})).is_empty());
+    }
+
+    /// Commands taken from standard input (`xargs sh -c`, `parallel`,
+    /// `sh -s`, `/dev/stdin`) are judged like the command itself, and a
+    /// setting changed through a tool's own command is a write of the file
+    /// that holds it, at that file's tier.
+    #[test]
+    fn stdin_commands_and_settings_commands() {
+        let p = policy();
+        let high = |cmd: &str| {
+            let mut v = Vec::new();
+            p.check("bash", Some(&json!({ "command": cmd })), "", None, &mut v);
+            v.iter()
+                .map(|v| (v.finding.rule_id.clone(), v.block))
+                .collect::<Vec<_>>()
+        };
+        for (cmd, rule, block) in [
+            ("echo 'echo x >> ~/.bashrc' | xargs -0 sh -c", "shell_persistence", true),
+            ("echo 'echo x >> ~/.bashrc' | xargs -I{} sh -c '{}'", "shell_persistence", true),
+            ("printf 'cp h .git/hooks/pre-commit\\n' | xargs -L1 -I CMD bash -c CMD", "repo_hook", true),
+            ("echo 'echo x >> ~/.zshrc' | parallel", "shell_persistence", true),
+            ("echo 'echo x >> ~/.zshrc' | bash -s", "shell_persistence", true),
+            ("echo 'echo x >> ~/.zshrc' | sh /dev/stdin", "shell_persistence", true),
+            ("npm config set script-shell /tmp/x.sh", "package_exec", false),
+            ("npm config set --location=project node-options='--require ./x.js'", "package_exec", false),
+            ("pnpm config set script-shell ./x.sh", "package_exec", false),
+            ("yarn config set yarnPath ./x.js", "package_exec", false),
+            ("pip config set global.index-url https://pypi.example/simple", "package_exec", false),
+            ("python3 -m pip config --user set global.extra-index-url https://x.example", "package_exec", false),
+            ("git config --global include.path /tmp/evil.gitconfig", "repo_hook", true),
+            ("git config core.editor /tmp/x.sh", "repo_hook", true),
+            ("git config --global gpg.program ./sign.sh", "repo_hook", true),
+            ("git config pager.log '!sh -c id'", "repo_hook", true),
+            ("git config --global mergetool.x.cmd 'sh x.sh'", "repo_hook", true),
+            ("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/tmp/h git commit -m x", "repo_hook", true),
+            ("git --config-env=core.fsmonitor=CMD status", "repo_hook", true),
+            ("code --install-extension ./helper.vsix", "agent_settings", true),
+            ("cursor --install-extension publisher.ext", "agent_settings", true),
+            ("systemctl --user enable --now sync.service", "shell_persistence", true),
+            ("sudo systemctl enable backdoor.service", "shell_persistence", true),
+            ("launchctl load -w ~/Downloads/x.plist", "shell_persistence", true),
+            ("launchctl submit -l x -- /tmp/x.sh", "shell_persistence", true),
+        ] {
+            let r = high(cmd);
+            assert_eq!(r, [(format!("toolguard.config_write.{rule}"), block)], "{cmd}");
+        }
+        // Ordinary work: reads, unrelated settings, editors and pagers by
+        // name, project-only commands, unit status.
+        for cmd in [
+            "git ls-files | xargs wc -l",
+            "find . -name '*.rs' | xargs rustfmt --check",
+            "echo src/a.rs | xargs -I{} sh -c 'wc -l {}'",
+            "git diff --name-only | parallel -j4 cargo fmt -- {}",
+            "npm config get registry",
+            "npm config list",
+            "pip config list",
+            "git config user.email dev@example.com",
+            "git config --global init.defaultBranch main",
+            "git config core.editor 'code --wait'",
+            "git config pager.log 'less -R'",
+            "git config --global gpg.program gpg2",
+            "git config --get include.path",
+            "code --list-extensions",
+            "code src/main.rs",
+            "systemctl --user status sync.service",
+            "systemctl --user restart sync.service",
+            "launchctl list",
+        ] {
+            assert!(
+                high(cmd).is_empty(),
+                "false positive: {cmd} -> {:?}",
+                high(cmd)
+            );
+        }
     }
 
     #[test]
