@@ -579,6 +579,7 @@ fn differential_random_conversations() {
         }
     }
     assert!(cases as u64 > 3 * seeds, "{cases} cases");
+    println!("{seeds} conversations, {cases} requests compared");
 }
 
 /// The history caps reached and exceeded: more calls than are read, more
