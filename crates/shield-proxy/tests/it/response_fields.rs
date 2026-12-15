@@ -786,3 +786,88 @@ async fn deltas_after_finish_reason_are_dropped() {
     assert!(done, "{text}");
     assert!(text.contains(" more"), "{text}");
 }
+
+// ---------------------------------------------------------------- tool names held whole
+
+/// A tool-call name is inspected whole before any of it is sent: it is
+/// held until the call's first argument fragment, the next call or the
+/// end of the choice, so no fragment of a secret used as a name leaves
+/// before the block.
+#[tokio::test]
+async fn stream_tool_name_is_held_until_whole() {
+    let h = start().await;
+    h.set_stream(vec![
+        tool_start(0, "call_1", "CANARY-"),
+        chunk(
+            json!({"tool_calls":[{"index":0,"function":{"name":"7fq3z"}}]}),
+            Value::Null,
+        ),
+        tool_args(0, "{}"),
+        chunk(json!({}), json!("tool_calls")),
+    ]);
+    let (text, chunks, done) = h.stream().await;
+    assert_content_filter(&text, &chunks, done);
+    assert!(!text.contains("CANARY"), "{text}");
+
+    // A name without arguments is released with the next call, and at
+    // the end of the choice.
+    h.set_stream(vec![
+        tool_start(0, "call_a", "a"),
+        tool_start(1, "call_b", "b"),
+        chunk(json!({}), json!("tool_calls")),
+    ]);
+    let (text, chunks, done) = h.stream().await;
+    assert!(done, "{text}");
+    let calls = tool_calls(&chunks);
+    assert_eq!(calls[&0].name, "a", "{text}");
+    assert_eq!(calls[&1].name, "b", "{text}");
+}
+
+/// Clients that accumulate tool calls (OpenAI SDKs) or need the id and
+/// name in the first delta of a call (the Vercel AI SDK) see the same
+/// calls as before.
+#[tokio::test]
+async fn stream_tool_calls_keep_their_client_shape() {
+    let h = start().await;
+    h.set_stream(vec![
+        tool_start(0, "call_a", "get_weather"),
+        tool_args(0, "{\"city\":"),
+        tool_args(0, "\"Seoul\"}"),
+        tool_start(1, "call_b", "get_time"),
+        tool_args(1, "{}"),
+        chunk(json!({}), json!("tool_calls")),
+    ]);
+    let (text, chunks, done) = h.stream().await;
+    assert!(done, "{text}");
+    let calls = tool_calls(&chunks);
+    assert_eq!(calls[&0].id, "call_a");
+    assert_eq!(calls[&0].name, "get_weather");
+    assert_eq!(calls[&0].args, "{\"city\":\"Seoul\"}");
+    assert_eq!(calls[&1].id, "call_b");
+    assert_eq!(calls[&1].name, "get_time");
+    assert_eq!(calls[&1].args, "{}");
+    let mut seen = std::collections::BTreeSet::new();
+    for c in &chunks {
+        for tc in c["choices"][0]["delta"]["tool_calls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let i = tc["index"].as_u64().unwrap();
+            if seen.insert(i) {
+                assert!(tc["id"].is_string(), "first delta of {i}: {tc}");
+                assert_eq!(tc["type"], "function", "first delta of {i}: {tc}");
+                assert!(
+                    tc["function"]["name"].is_string(),
+                    "first delta of {i}: {tc}"
+                );
+                assert!(
+                    tc["function"]["arguments"].is_string(),
+                    "first delta of {i}: {tc}"
+                );
+            } else {
+                assert!(tc["function"].get("name").is_none(), "{tc}");
+            }
+        }
+    }
+}
