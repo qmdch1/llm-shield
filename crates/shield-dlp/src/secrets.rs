@@ -20,9 +20,7 @@ use shield_core::{Category, Finding, InspectCtx, Method};
 
 use crate::engine::{Act, CodeRule, Hit, Scan, ScanFactory, Scanner};
 use crate::examples;
-use crate::util::{
-    char_before, drive_regex, entropy, find_ci, trailing_run_start, word_end, word_start,
-};
+use crate::util::{char_before, drive_regex, entropy, trailing_run_start, word_end, word_start};
 
 pub const DETECTOR: &str = "dlp.secrets";
 
@@ -844,8 +842,19 @@ impl SecretScanner {
 fn pem_header() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
-        crate::util::new_regex(r"-----BEGIN (?:[A-Z0-9]{2,12} ){0,3}PRIVATE KEY(?: BLOCK)?-----")
-            .unwrap()
+        crate::util::new_regex(
+            r"(?i)-----[ \t]{0,4}BEGIN[ \t]{1,4}(?:[A-Z0-9]{2,12}[ \t]{1,4}){0,3}PRIVATE[ \t]{1,4}KEY(?:[ \t]{1,4}BLOCK)?[ \t]{0,4}-----",
+        )
+        .unwrap()
+    })
+}
+
+/// The footer line of a PEM block (`-----END ... -----`), in any case and
+/// spacing like the header.
+fn pem_footer() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        crate::util::new_regex(r"(?i)-----[ \t]{0,4}END[ \t][^\n-]{0,64}-----").unwrap()
     })
 }
 
@@ -1104,11 +1113,7 @@ impl SecretScanner {
                 .rev()
                 .find(|&i| tail.is_char_boundary(i))
                 .unwrap_or(0);
-            let footer = find_ci(&tail[..limit], "-----end ", 0).and_then(|i| {
-                tail[i + 9..limit]
-                    .find("-----")
-                    .map(|j| m.end() + i + 9 + j + 5)
-            });
+            let footer = pem_footer().find(&tail[..limit]).map(|f| m.end() + f.end());
             match footer {
                 Some(end) => {
                     hits.push(self.hit("dlp.secret.private_key", 95, s, end, end, "PRIVATE KEY"));

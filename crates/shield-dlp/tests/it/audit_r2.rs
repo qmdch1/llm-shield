@@ -165,3 +165,44 @@ fn connection_url_with_empty_user_name_is_a_credential() {
         assert_eq!(r.text, text);
     }
 }
+
+#[test]
+fn private_key_headers_in_any_case_and_spacing_are_found() {
+    let f = secrets();
+    for (head, foot) in [
+        (
+            "-----begin rsa private key-----",
+            "-----end rsa private key-----",
+        ),
+        (
+            "-----BEGIN  RSA  PRIVATE KEY-----",
+            "-----END  RSA  PRIVATE KEY-----",
+        ),
+        (
+            "----- BEGIN PRIVATE KEY -----",
+            "----- END PRIVATE KEY -----",
+        ),
+        (
+            "-----Begin Ec Private Key-----",
+            "-----End Ec Private Key-----",
+        ),
+        (
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "-----END OPENSSH PRIVATE KEY-----",
+        ),
+    ] {
+        let text = format!("키:\n{head}\nMIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo\n{foot}\n끝");
+        let r = run_all(&f, &text);
+        assert!(has(&r, &Category::Secret), "{head}");
+        assert!(!r.text.contains("MIIEow"), "{head}: {}", r.text);
+        assert!(r.text.ends_with("\n끝"), "{head}: {}", r.text);
+    }
+    // documentation that names the header without a key block
+    for text in [
+        "PEM files start with a line such as BEGIN RSA PRIVATE KEY.",
+        "Never commit files that contain a private key header.",
+    ] {
+        let r = run_all(&f, text);
+        assert_eq!(r.text, text);
+    }
+}
