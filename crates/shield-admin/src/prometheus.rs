@@ -320,6 +320,34 @@ const FAMILIES: &[Family] = &[
         },
     },
     Family {
+        name: "shield_cluster_peer_stale_total",
+        kind: "counter",
+        help: "Changes received from a cluster peer that were already known here (not newer).",
+        sample: Sample::PerItem {
+            pointer: "/cluster/peers",
+            id: "name",
+            label: "peer",
+            field: "stale",
+        },
+    },
+    Family {
+        name: "shield_cluster_peer_restarts_total",
+        kind: "counter",
+        help: "Restarts of a cluster peer's sender or comparison task after a panic.",
+        sample: Sample::PerItem {
+            pointer: "/cluster/peers",
+            id: "name",
+            label: "peer",
+            field: "restarts",
+        },
+    },
+    Family {
+        name: "shield_cluster_listener_restarts_total",
+        kind: "counter",
+        help: "Restarts of the cluster listener task after a panic.",
+        sample: Sample::Number("/cluster/listener_restarts"),
+    },
+    Family {
         name: "shield_cluster_rejected_total",
         kind: "counter",
         help: "Messages the cluster listener refused (signature, timestamp, replay, unknown sender, size, throttling).",
@@ -361,7 +389,7 @@ const FAMILIES: &[Family] = &[
     Family {
         name: "shield_siem_target_dropped_total",
         kind: "counter",
-        help: "Syslog messages dropped because a target's queue was full.",
+        help: "Syslog messages discarded without being sent: the target's queue was full, or a udp message was given up after 5 send errors.",
         sample: Sample::PerItem {
             pointer: "/siem",
             id: "name",
@@ -378,6 +406,17 @@ const FAMILIES: &[Family] = &[
             id: "name",
             label: "target",
             field: "failed",
+        },
+    },
+    Family {
+        name: "shield_siem_target_restarts_total",
+        kind: "counter",
+        help: "Restarts of a syslog target's sender task after a panic.",
+        sample: Sample::PerItem {
+            pointer: "/siem",
+            id: "name",
+            label: "target",
+            field: "restarts",
         },
     },
     Family {

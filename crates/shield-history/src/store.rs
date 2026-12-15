@@ -1703,8 +1703,8 @@ impl HistoryStore {
         // from another request (id, nonce and ciphertext) would decrypt as
         // this event's evidence.
         if !raw_ref_matches(raw_ref, &rid) {
-            return Err(HistoryError::Crypto(
-                "stored raw request does not belong to this reference (tampered)".into(),
+            return Err(HistoryError::Tampered(
+                "stored raw request does not belong to this reference".into(),
             ));
         }
         Ok(Some(c.decrypt(

@@ -442,6 +442,8 @@ fn cluster_status(s: &shield_cluster::ClusterStats) -> serde_json::Value {
         "tls": s.tls,
         "rejected": s.rejected,
         "last_rejection": s.last_rejection,
+        "listener_restarts": s.listener_restarts,
+        "listener_error": s.listener_error,
         "peers": s.peers.iter().map(|p| serde_json::json!({
             "name": p.name,
             "url": p.url,
@@ -453,6 +455,8 @@ fn cluster_status(s: &shield_cluster::ClusterStats) -> serde_json::Value {
             "last_error": p.last_error,
             "last_sync": p.last_sync.map(shield_core::datetime::format_rfc3339),
             "received": p.received,
+            "stale": p.stale,
+            "restarts": p.restarts,
             "adopted": p.adopted,
             "released": p.released,
         })).collect::<Vec<_>>(),
@@ -494,6 +498,7 @@ fn siem_status(stats: &[shield_siem::SiemTargetStats]) -> serde_json::Value {
                     "sent": t.sent,
                     "dropped": t.dropped,
                     "failed": t.failed,
+                    "restarts": t.restarts,
                     "last_error": t.last_error,
                 })
             })
@@ -516,12 +521,16 @@ fn kernel_drop(
     if find_nft().is_none() {
         tracing::warn!("auto_block.kernel_drop is enabled but the nft binary was not found; blocked IPs will not be dropped in the kernel (install nftables, see deploy/kernel-drop/README.md)");
     }
+    // The worker is supervised in the history's task registry, so a
+    // restart shows in `/admin/status` with the other background tasks.
+    let health = events.health().clone();
     let events: Arc<dyn shield_core::EventSink> = events.clone();
     let kd = KernelDrop::spawn(
         cfg,
         Arc::new(CommandRunner::system()),
         KernelDropOptions {
             events: Some(events),
+            health: Some(health),
             ..Default::default()
         },
     )

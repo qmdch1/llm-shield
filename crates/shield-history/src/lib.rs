@@ -73,6 +73,10 @@ pub enum HistoryError {
     Config(String),
     #[error("crypto error: {0}")]
     Crypto(String),
+    /// Stored data failed an integrity check that does not depend on the
+    /// key (it was changed outside Shield).
+    #[error("integrity error: {0}")]
+    Tampered(String),
     #[error("bad request: {0}")]
     BadRequest(String),
     #[error("internal error: {0}")]

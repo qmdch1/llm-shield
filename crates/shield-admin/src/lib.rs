@@ -2699,6 +2699,17 @@ async fn get_event_raw(State(st): State<AdminState>, Path(id): Path<String>) -> 
     let body = match store.read_raw(raw_ref).await {
         Ok(Some(b)) => b,
         Ok(None) => return Err(ApiError::NotFound),
+        Err(HistoryError::Tampered(e)) => {
+            tracing::error!(
+                target: "shield::audit",
+                error = %e,
+                event_id = %id,
+                "a stored raw request failed its integrity check"
+            );
+            return Err(ApiError::Unavailable(
+                "the stored raw request failed its integrity check: it does not belong to this event (the history database was changed outside Shield)",
+            ));
+        }
         Err(e) => {
             tracing::error!(error = %e, "cannot read a stored raw request");
             return Err(ApiError::Unavailable(
