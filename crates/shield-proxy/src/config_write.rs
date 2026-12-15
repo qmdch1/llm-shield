@@ -159,6 +159,8 @@
 //!   other scripts that look Latin (Cyrillic `а`) are not, as they name
 //!   different files on real filesystems.
 
+use std::borrow::Cow;
+
 use serde_json::Value;
 use shield_config::{tool_glob_match, ConfigWriteGuardConfig, GuardAction};
 use shield_core::{Category, Finding, Method, RequestTools};
@@ -1031,7 +1033,7 @@ fn fold(s: &str) -> String {
 /// `unicode-normalization` is no dependency of this crate; compatibility
 /// forms that do not fold to ASCII (CJK, Arabic presentation forms, ...)
 /// cannot hit an ASCII pattern and are left as they are.
-fn nfkc_ascii(s: &str) -> std::borrow::Cow<'_, str> {
+fn nfkc_ascii(s: &str) -> Cow<'_, str> {
     if s.is_ascii() {
         return s.into();
     }
@@ -1920,15 +1922,15 @@ fn is_path_key(k: &str) -> bool {
     PATH_KEY_EXACT.contains(&k.as_str()) || PATH_KEY_PARTS.iter().any(|p| k.contains(p))
 }
 
-struct Scan {
+struct Scan<'a> {
     shell_tool: bool,
     write_tool: bool,
     /// The tool appends / inserts rather than replacing.
     append_tool: bool,
     targets: Vec<String>,
     shell: Vec<String>,
-    /// (text, unified diffs allowed)
-    texts: Vec<(String, bool)>,
+    /// (text, unified diffs allowed): the argument strings, borrowed.
+    texts: Vec<(Cow<'a, str>, bool)>,
     /// Content written by a write tool: (path, content, appended).
     contents: Vec<(String, String, bool)>,
     /// The written path of the enclosing object (content pairs with it).
@@ -1950,7 +1952,7 @@ const WRITE_CONTENT_KEYS: &[&str] = &[
     "newtext",
 ];
 
-impl Scan {
+impl<'a> Scan<'a> {
     fn new(tool: &str) -> Self {
         let name = tool.to_ascii_lowercase();
         Self {
@@ -1966,15 +1968,17 @@ impl Scan {
     }
 
     /// `key`: the key this value sits under; `write`: paths here are written.
-    fn value(&mut self, v: &Value, key: Option<&str>, write: bool) {
+    fn value(&mut self, v: &'a Value, key: Option<&str>, write: bool) {
         let knorm = key.map(key_norm).unwrap_or_default();
         match v {
             Value::String(s) => {
                 let patchy =
                     self.write_tool || self.shell_tool || PATCH_KEYS.contains(&knorm.as_str());
-                self.texts.push((s.clone(), patchy));
-                let pathish =
-                    key.is_some_and(is_path_key) || s.to_ascii_lowercase().starts_with("file:");
+                self.texts.push((Cow::Borrowed(s), patchy));
+                let pathish = key.is_some_and(is_path_key)
+                    || s.as_bytes()
+                        .get(..5)
+                        .is_some_and(|p| p.eq_ignore_ascii_case(b"file:"));
                 // Any length: a tool may resolve `./` and `..` runs first.
                 if write && pathish && !s.trim().contains('\n') {
                     self.targets.push(s.clone());
@@ -2077,6 +2081,11 @@ fn strip_ab(p: &str) -> &str {
 /// Content added by `apply_patch` / unified diffs in `text`: (path, the
 /// `+` lines, appended). `*** Add File:` replaces, updates add.
 fn diff_contents(text: &str, unified: bool, out: &mut Vec<(String, String, bool)>) {
+    // Content is only collected under a line that starts with `*** ` (or
+    // `+++ ` in a unified diff): none, nothing to collect.
+    if !text.contains("*** ") && !(unified && text.contains("+++ ")) {
+        return;
+    }
     let mut cur: Option<(String, String, bool)> = None;
     let mut flush = |cur: &mut Option<(String, String, bool)>| {
         if let Some(c) = cur.take() {
@@ -2262,8 +2271,10 @@ fn patch_header_paths(text: &str, out: &mut Vec<String>) {
 
 /// True when `text` has a patch header (`diff --git`, `+++ `).
 fn is_patch(text: &str) -> bool {
-    text.lines()
-        .any(|l| l.starts_with("+++ ") || l.starts_with("diff --git "))
+    (text.contains("+++ ") || text.contains("diff --git "))
+        && text
+            .lines()
+            .any(|l| l.starts_with("+++ ") || l.starts_with("diff --git "))
 }
 
 /// The names of a patch (what [`patch_targets`] reads) as distinct `+++
@@ -2386,6 +2397,9 @@ struct Effects {
     seen: std::collections::HashSet<u64>,
     /// What could not be scanned (see [`Kind::Unscanned`]).
     unscanned: Vec<String>,
+    /// Only whether the content has any effect is asked ([`has_effects`]):
+    /// the scanners stop at the first one ([`Effects::found`]).
+    stop_at_effect: bool,
 }
 
 /// A patch file a command applies (see [`apply_patches`]).
@@ -2424,6 +2438,23 @@ struct Io {
 }
 
 impl Effects {
+    /// Whether anything was found that makes content worth keeping: a
+    /// written path, link, run file, applied patch or unjudged directory.
+    /// The scanners only ever add to these.
+    fn any_effect(&self) -> bool {
+        !(self.targets.is_empty()
+            && self.links.is_empty()
+            && self.execs.is_empty()
+            && self.patches.is_empty()
+            && self.unjudged.is_empty())
+    }
+
+    /// True when the scan may stop: only [`has_effects`] is asked and it is
+    /// already answered (effects are never removed, so the answer is final).
+    fn found(&self) -> bool {
+        self.stop_at_effect && self.any_effect()
+    }
+
     /// Records something the scanners could not judge.
     fn unscanned(&mut self, what: String) {
         if self.unscanned.len() < 8 && !self.unscanned.contains(&what) {
@@ -2503,14 +2534,19 @@ struct Lexer {
     i: usize,
     /// Bodies of `$(...)` / backtick substitutions (scanned as commands).
     subs: Vec<String>,
+    /// Heredoc delimiters of the current line, in order.
+    pending: Vec<String>,
 }
 
 impl Lexer {
     fn new(s: &str) -> Self {
+        let mut c = Vec::with_capacity(s.len());
+        c.extend(s.chars());
         Self {
-            c: s.chars().collect(),
+            c,
             i: 0,
             subs: Vec::new(),
+            pending: Vec::new(),
         }
     }
 
@@ -2640,129 +2676,165 @@ impl Lexer {
         any.then_some((w, quoted))
     }
 
-    /// Tokens, and the bodies of the command substitutions seen.
-    fn tokens(mut self) -> (Vec<Tok>, Vec<String>) {
-        let mut toks = Vec::new();
-        let mut pending: Vec<String> = Vec::new();
-        loop {
-            self.skip_blanks();
-            let Some(ch) = self.peek() else { break };
-            match ch {
-                '\n' => {
-                    self.i += 1;
-                    for delim in std::mem::take(&mut pending) {
-                        let mut body = String::new();
-                        while self.i < self.c.len() {
-                            let start = self.i;
-                            while self.peek().is_some_and(|c| c != '\n') {
-                                self.i += 1;
-                            }
-                            let line: String = self.c[start..self.i].iter().collect();
-                            self.i += 1;
-                            if line.trim() == delim {
-                                break;
-                            }
-                            body.push_str(&line);
-                            body.push('\n');
-                        }
-                        toks.push(Tok::Heredoc(body));
-                    }
-                    toks.push(Tok::Sep);
-                }
-                '|' => {
-                    self.i += 1;
-                    if self.peek() == Some('|') {
-                        self.i += 1;
-                        toks.push(Tok::Sep);
-                    } else {
-                        if self.peek() == Some('&') {
+    /// Reads the next item of the line: pushes its tokens (none for a
+    /// comment or a stray character) to `toks`; false at the end of the
+    /// text. Heredoc bodies are read at the end of their line.
+    fn step(&mut self, toks: &mut Vec<Tok>) -> bool {
+        self.skip_blanks();
+        let Some(ch) = self.peek() else {
+            return false;
+        };
+        match ch {
+            '\n' => {
+                self.i += 1;
+                for delim in std::mem::take(&mut self.pending) {
+                    let mut body = String::new();
+                    while self.i < self.c.len() {
+                        let start = self.i;
+                        while self.peek().is_some_and(|c| c != '\n') {
                             self.i += 1;
                         }
-                        toks.push(Tok::Pipe);
+                        let line: String = self.c[start..self.i].iter().collect();
+                        self.i += 1;
+                        if line.trim() == delim {
+                            break;
+                        }
+                        body.push_str(&line);
+                        body.push('\n');
                     }
+                    toks.push(Tok::Heredoc(body));
                 }
-                ';' | '(' | ')' => {
+                toks.push(Tok::Sep);
+            }
+            '|' => {
+                self.i += 1;
+                if self.peek() == Some('|') {
                     self.i += 1;
                     toks.push(Tok::Sep);
-                }
-                '&' => {
-                    self.i += 1;
-                    if self.peek() != Some('>') {
-                        toks.push(Tok::Sep);
-                    }
-                }
-                '<' => {
-                    self.i += 1;
-                    if self.peek() == Some('<') {
-                        self.i += 1;
-                        if self.peek() == Some('<') {
-                            self.i += 1; // here-string: `<<< word`
-                            self.skip_blanks();
-                            if let Some((w, _)) = self.word() {
-                                toks.push(Tok::Heredoc(w));
-                            }
-                        } else {
-                            if self.peek() == Some('-') {
-                                self.i += 1;
-                            }
-                            self.skip_blanks();
-                            if let Some((d, _)) = self.word() {
-                                pending.push(d);
-                            }
-                        }
-                    } else {
-                        self.skip_blanks();
-                        if let Some((w, _)) = self.word() {
-                            toks.push(Tok::Input(w));
-                        }
-                    }
-                }
-                '>' => {
-                    self.i += 1;
-                    let append = self.peek() == Some('>');
-                    if append {
-                        self.i += 1;
-                    }
-                    if matches!(self.peek(), Some('|')) {
-                        self.i += 1;
-                    }
+                } else {
                     if self.peek() == Some('&') {
                         self.i += 1;
-                        // `>&2` / `>&-`: fd duplication, no file.
-                        if matches!(self.peek(), Some(c) if c.is_ascii_digit() || c == '-') {
-                            self.word();
-                            continue;
-                        }
                     }
-                    self.skip_blanks();
-                    if let Some((t, _)) = self.word() {
-                        toks.push(Tok::Redir(t, append));
-                    }
-                }
-                // A comment runs to the end of the line.
-                '#' => {
-                    while self.peek().is_some_and(|c| c != '\n') {
-                        self.i += 1;
-                    }
-                }
-                _ => {
-                    let Some((w, quoted)) = self.word() else {
-                        self.i += 1;
-                        continue;
-                    };
-                    // `2>file`: the digits are a file descriptor.
-                    if !quoted
-                        && !w.is_empty()
-                        && w.chars().all(|c| c.is_ascii_digit())
-                        && self.peek() == Some('>')
-                    {
-                        continue;
-                    }
-                    toks.push(Tok::Word(w));
+                    toks.push(Tok::Pipe);
                 }
             }
+            ';' | '(' | ')' => {
+                self.i += 1;
+                toks.push(Tok::Sep);
+            }
+            '&' => {
+                self.i += 1;
+                if self.peek() != Some('>') {
+                    toks.push(Tok::Sep);
+                }
+            }
+            '<' => {
+                self.i += 1;
+                if self.peek() == Some('<') {
+                    self.i += 1;
+                    if self.peek() == Some('<') {
+                        self.i += 1; // here-string: `<<< word`
+                        self.skip_blanks();
+                        if let Some((w, _)) = self.word() {
+                            toks.push(Tok::Heredoc(w));
+                        }
+                    } else {
+                        if self.peek() == Some('-') {
+                            self.i += 1;
+                        }
+                        self.skip_blanks();
+                        if let Some((d, _)) = self.word() {
+                            self.pending.push(d);
+                        }
+                    }
+                } else {
+                    self.skip_blanks();
+                    if let Some((w, _)) = self.word() {
+                        toks.push(Tok::Input(w));
+                    }
+                }
+            }
+            '>' => {
+                self.i += 1;
+                let append = self.peek() == Some('>');
+                if append {
+                    self.i += 1;
+                }
+                if matches!(self.peek(), Some('|')) {
+                    self.i += 1;
+                }
+                if self.peek() == Some('&') {
+                    self.i += 1;
+                    // `>&2` / `>&-`: fd duplication, no file.
+                    if matches!(self.peek(), Some(c) if c.is_ascii_digit() || c == '-') {
+                        self.word();
+                        return true;
+                    }
+                }
+                self.skip_blanks();
+                if let Some((t, _)) = self.word() {
+                    toks.push(Tok::Redir(t, append));
+                }
+            }
+            // A comment runs to the end of the line.
+            '#' => {
+                while self.peek().is_some_and(|c| c != '\n') {
+                    self.i += 1;
+                }
+            }
+            _ => {
+                let Some((w, quoted)) = self.word() else {
+                    self.i += 1;
+                    return true;
+                };
+                // `2>file`: the digits are a file descriptor.
+                if !quoted
+                    && !w.is_empty()
+                    && w.chars().all(|c| c.is_ascii_digit())
+                    && self.peek() == Some('>')
+                {
+                    return true;
+                }
+                toks.push(Tok::Word(w));
+            }
         }
-        (toks, self.subs)
+        true
+    }
+}
+
+/// The tokens of a command line, read lazily (see [`Lexer::step`]): a scan
+/// that stops early (see [`Effects::found`]) never reads the rest.
+struct Tokens {
+    lex: Lexer,
+    buf: std::collections::VecDeque<Tok>,
+    end: bool,
+}
+
+impl Tokens {
+    fn new(s: &str) -> Self {
+        Self {
+            lex: Lexer::new(s),
+            buf: std::collections::VecDeque::new(),
+            end: false,
+        }
+    }
+}
+
+impl Iterator for Tokens {
+    type Item = Tok;
+
+    fn next(&mut self) -> Option<Tok> {
+        let mut v = Vec::new();
+        loop {
+            if let Some(t) = self.buf.pop_front() {
+                return Some(t);
+            }
+            if self.end {
+                return None;
+            }
+            self.end = !self.lex.step(&mut v);
+            self.buf.extend(v.drain(..));
+        }
     }
 }
 
@@ -3186,10 +3258,15 @@ const PS_WRITERS: &[&str] = &[
     "set-itemproperty",
 ];
 
-fn basename(p: &str) -> String {
-    let p = p.replace('\\', "/");
-    let b = p.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
-    b.strip_suffix(".exe").map(str::to_string).unwrap_or(b)
+/// Last `/` or `\\` segment of `p`, ASCII lower-cased, without `.exe`
+/// (borrowed when nothing changes).
+fn basename(p: &str) -> Cow<'_, str> {
+    let b = p.rsplit(['/', '\\']).next().unwrap_or("");
+    if !b.bytes().any(|c| c.is_ascii_uppercase()) {
+        return Cow::Borrowed(b.strip_suffix(".exe").unwrap_or(b));
+    }
+    let b = b.to_ascii_lowercase();
+    Cow::Owned(b.strip_suffix(".exe").map(str::to_string).unwrap_or(b))
 }
 
 fn non_flags(words: &[String]) -> Vec<&String> {
@@ -3256,8 +3333,15 @@ fn shell_writes_in(cmd: &str, depth: u8, parent: &Env, fx: &mut Effects) {
     let mut input: Option<String> = None;
     let mut piped = Io::default();
     dotnet_file_calls(cmd, &env, fx);
-    let (toks, subs) = Lexer::new(cmd).tokens();
-    for t in toks.into_iter().chain(std::iter::once(Tok::Sep)) {
+    let mut toks = Tokens::new(cmd);
+    loop {
+        if fx.found() {
+            return;
+        }
+        let (t, last) = match toks.next() {
+            Some(t) => (t, false),
+            None => (Tok::Sep, true),
+        };
         let pipe = matches!(t, Tok::Pipe);
         match t {
             Tok::Word(w) => words.push(w),
@@ -3293,8 +3377,11 @@ fn shell_writes_in(cmd: &str, depth: u8, parent: &Env, fx: &mut Effects) {
                 bodies.clear();
             }
         }
+        if last {
+            break;
+        }
     }
-    for b in &subs {
+    for b in &std::mem::take(&mut toks.lex.subs) {
         shell_writes_in(b, depth + 1, &env, fx);
     }
 }
@@ -3306,7 +3393,7 @@ fn cmd_output(words: &[String], io: &Io) -> Option<String> {
     let first = words.first()?;
     let rest = &words[1..];
     let unescape = |s: String| s.replace("\\n", "\n").replace("\\t", "\t");
-    match basename(first).as_str() {
+    match &*basename(first) {
         "echo" | "write-output" | "write-host" => {
             let args: Vec<&str> = rest
                 .iter()
@@ -3411,10 +3498,7 @@ fn decode_ps_encoded(s: &str) -> Option<String> {
 /// The one file a `cat f` / `Get-Content f` pipe stage prints.
 fn cat_file(words: &[String]) -> Option<String> {
     let first = words.first()?;
-    if !matches!(
-        basename(first).as_str(),
-        "cat" | "type" | "get-content" | "gc"
-    ) {
+    if !matches!(&*basename(first), "cat" | "type" | "get-content" | "gc") {
         return None;
     }
     match non_flags(&words[1..]).as_slice() {
@@ -3465,7 +3549,7 @@ fn eval_words(
     let Some(first) = words.first() else { return };
     let prog = basename(first);
     let rest = &words[1..];
-    let prog = prog.as_str();
+    let prog: &str = &prog;
     script_execs(first, prog, rest, depth, env, io, fx);
 
     if WRAPPERS.contains(&prog) {
@@ -3951,13 +4035,23 @@ const MAX_DOTNET_ARGS: usize = 64 * 1024;
 /// argument is written. Read from the text (the shell lexer takes `(` for a
 /// subshell).
 fn dotnet_file_calls(cmd: &str, env: &Env, fx: &mut Effects) {
-    let lower = cmd.to_ascii_lowercase();
-    for (n, (at, m)) in lower.match_indices("io.file]::").enumerate() {
+    // `io.file]::`, ASCII case-insensitive (the pattern cannot overlap
+    // itself, so every occurrence is a match).
+    let b = cmd.as_bytes();
+    let mut n = 0;
+    for (j, _) in cmd.match_indices(']') {
+        if !(j >= 7
+            && b[j + 1..].starts_with(b"::")
+            && b[j - 7..j].eq_ignore_ascii_case(b"io.file"))
+        {
+            continue;
+        }
         if n == MAX_DOTNET_CALLS {
             fx.unscanned(format!("more than {MAX_DOTNET_CALLS} .NET file calls"));
             return;
         }
-        let call = &cmd[at + m.len()..];
+        n += 1;
+        let call = &cmd[j + 3..];
         let Some(open) = call.find('(') else { continue };
         let method = call[..open].trim().to_ascii_lowercase();
         let which = match method.as_str() {
@@ -4488,7 +4582,7 @@ fn awk_redirect(
                 .next()
                 .map(basename)
                 .unwrap_or_default();
-            if let Some(l) = literal.as_ref().filter(|_| SHELLS.contains(&prog.as_str())) {
+            if let Some(l) = literal.as_ref().filter(|_| SHELLS.contains(&&*prog)) {
                 shell_writes_in(l, depth + 1, env, fx);
             }
         }
@@ -4625,7 +4719,7 @@ fn canon_long(w: &str, opts: &[&str]) -> String {
 
 /// gawk's in-place extension (`-i inplace`).
 fn is_inplace(name: &str) -> bool {
-    matches!(basename(name).as_str(), "inplace" | "inplace.awk")
+    matches!(&*basename(name), "inplace" | "inplace.awk")
 }
 
 /// `awk [-F FS] [-v A=B] [-f FILE | -e PROG | PROG] [A=B | FILE]...`: the
@@ -5782,9 +5876,11 @@ const INTERP_WRITES: &[&str] = &[
 fn interpreter_code_in(code: &str, env: &Env, fx: &mut Effects) {
     let mut l = code.to_lowercase();
     for h in HOME_EXPRS {
-        for form in [h.to_string(), h.replace('\'', "\"")] {
-            if l.contains(&form) {
-                l = l.replace(&form, "'~'");
+        // The `'` and `"` forms (the same form twice when it has no quote).
+        let dq = h.contains('\'').then(|| h.replace('\'', "\""));
+        for form in [*h, dq.as_deref().unwrap_or(h)] {
+            if l.contains(form) {
+                l = l.replace(form, "'~'");
             }
         }
     }
@@ -6404,16 +6500,31 @@ const SHELL_CALLS: &[&str] = &[
 /// `~/.bashrc` is not flagged; string literals passed to `os.system` /
 /// `subprocess` / `exec` / `child_process` are scanned as shell commands.
 fn interpreter_file(content: &str, env: &Env, fx: &mut Effects) {
+    let mut ascii = String::new();
     for line in content.lines() {
-        let l = line.to_lowercase();
-        let home = (l.contains("home") || l.contains('~') || l.contains("userprofile"))
+        if fx.found() {
+            return;
+        }
+        // `to_lowercase`, without an allocation per line when ASCII.
+        let owned;
+        let l: &str = if line.is_ascii() {
+            ascii.clear();
+            ascii.push_str(line);
+            ascii.make_ascii_lowercase();
+            &ascii
+        } else {
+            owned = line.to_lowercase();
+            &owned
+        };
+        let hits = gate_hits(l);
+        let home = hits & 1 != 0
             && HOME_EXPRS
                 .iter()
                 .any(|h| l.contains(h) || l.contains(&h.replace('\'', "\"")));
-        if home || INTERP_WRITES.iter().any(|w| l.contains(w)) {
+        if home || hits & 2 != 0 {
             interpreter_code_in(line, env, fx);
         }
-        if SHELL_CALLS.iter().any(|c| l.contains(c)) {
+        if hits & 4 != 0 {
             let lits = quoted_literals(line);
             for lit in &lits {
                 if lit.contains(char::is_whitespace) || lit.contains('>') {
@@ -6426,6 +6537,56 @@ fn interpreter_file(content: &str, env: &Env, fx: &mut Effects) {
             }
         }
     }
+}
+
+/// Words that make an interpreter line worth reading as a home path
+/// (then checked against [`HOME_EXPRS`]).
+const HOME_HINTS: &[&str] = &["home", "~", "userprofile"];
+
+/// Bit `k` of entry `b`: a pattern of the `k`-th list of
+/// [`interpreter_file`]'s gates ([`HOME_HINTS`], [`INTERP_WRITES`],
+/// [`SHELL_CALLS`]) starts with byte `b`.
+static GATE_FIRST: [u8; 256] = {
+    let lists: [&[&str]; 3] = [HOME_HINTS, INTERP_WRITES, SHELL_CALLS];
+    let mut t = [0u8; 256];
+    let mut k = 0;
+    while k < lists.len() {
+        let mut i = 0;
+        while i < lists[k].len() {
+            t[lists[k][i].as_bytes()[0] as usize] |= 1 << k;
+            i += 1;
+        }
+        k += 1;
+    }
+    t
+};
+
+/// Which of [`interpreter_file`]'s gate lists have a pattern contained in
+/// `l` (bit `k`: list `k` of [`GATE_FIRST`]): `list.iter().any(|p|
+/// l.contains(p))` for the three lists in one pass over `l`.
+fn gate_hits(l: &str) -> u8 {
+    let lists: [&[&str]; 3] = [HOME_HINTS, INTERP_WRITES, SHELL_CALLS];
+    let h = l.as_bytes();
+    let mut hits = 0u8;
+    for i in 0..h.len() {
+        let todo = GATE_FIRST[h[i] as usize] & !hits;
+        if todo == 0 {
+            continue;
+        }
+        for (k, list) in lists.iter().enumerate() {
+            if todo & (1 << k) != 0
+                && list
+                    .iter()
+                    .any(|p| p.as_bytes()[0] == h[i] && h[i..].starts_with(p.as_bytes()))
+            {
+                hits |= 1 << k;
+            }
+        }
+        if hits == 0b111 {
+            break;
+        }
+    }
+    hits
 }
 
 /// Quoted literals of one line (`'..'`, `".."`, `` `..` ``).
@@ -6471,7 +6632,7 @@ fn package_scripts(content: &str) -> Vec<String> {
     out
 }
 
-/// First line of condensed content (see [`condense`]).
+/// First line of condensed content (see [`condensed`]).
 const CONDENSED: &str = "\u{E000}shield-condensed\n";
 
 /// Scans `content` as `kind`.
@@ -6486,6 +6647,9 @@ fn scan_content(kind: ContentKind, content: &str, fx: &mut Effects) {
         ContentKind::Interp => interpreter_file(content, &env, fx),
         ContentKind::PackageJson => {
             for cmd in package_scripts(content).iter().take(256) {
+                if fx.found() {
+                    return;
+                }
                 shell_writes(cmd, 0, fx);
             }
         }
@@ -6513,10 +6677,8 @@ const MAX_STAGED_SCAN: usize = 4 * 1024 * 1024;
 
 /// Content over [`MAX_PRIOR_FILE_BYTES`] is replaced by its effects as
 /// shell commands (`touch` / `ln -s` / run lines), so padding cannot push a
-/// write out of the kept window.
-fn condense(content: &str, kind: ContentKind) -> String {
-    let mut fx = Effects::default();
-    scan_content(kind, content, &mut fx);
+/// write out of the kept window. `fx` is the complete scan of the content.
+fn condensed(fx: &Effects) -> String {
     let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
     let mut out = String::from(CONDENSED);
     let lines = fx
@@ -6568,25 +6730,39 @@ fn condense(content: &str, kind: ContentKind) -> String {
 /// Whether scanning `content` as `kind` finds anything (a write, link or
 /// run): content that cannot write anything is not kept.
 fn has_effects(content: &str, kind: ContentKind) -> bool {
-    let mut fx = Effects::default();
+    let mut fx = Effects {
+        stop_at_effect: true,
+        ..Default::default()
+    };
     scan_content(kind, content, &mut fx);
-    !(fx.targets.is_empty()
-        && fx.links.is_empty()
-        && fx.execs.is_empty()
-        && fx.patches.is_empty()
-        && fx.unjudged.is_empty())
+    fx.any_effect()
 }
 
 /// Effects of one complete call, and the argument texts (for diffs and the
 /// `package.json` install-script rule).
-fn call_effects(tool: &str, args: Option<&Value>, raw: &str) -> (Effects, Vec<(String, bool)>) {
+fn call_effects<'a>(
+    tool: &str,
+    args: Option<&'a Value>,
+    raw: &str,
+) -> (Effects, Vec<(Cow<'a, str>, bool)>) {
+    call_effects_with(tool, args, raw, true)
+}
+
+/// [`call_effects`]; `paths`: also the paths diffs in the arguments name
+/// (only checks need them: the history keeps contents and links).
+fn call_effects_with<'a>(
+    tool: &str,
+    args: Option<&'a Value>,
+    raw: &str,
+    paths: bool,
+) -> (Effects, Vec<(Cow<'a, str>, bool)>) {
     let mut scan = Scan::new(tool);
     match args {
         Some(v) => scan.value(v, None, scan.write_tool),
         None => {
             let raw = raw.replace("\\n", "\n");
             scan.shell.push(raw.clone());
-            scan.texts.push((raw, true));
+            scan.texts.push((Cow::Owned(raw), true));
         }
     }
     let mut fx = Effects {
@@ -6598,7 +6774,9 @@ fn call_effects(tool: &str, args: Option<&Value>, raw: &str) -> (Effects, Vec<(S
         shell_writes(&cmd, 0, &mut fx);
     }
     for (text, unified) in &scan.texts {
-        diff_paths(text, *unified, &mut fx.targets);
+        if paths {
+            diff_paths(text, *unified, &mut fx.targets);
+        }
         diff_contents(text, *unified, &mut fx.contents);
     }
     (fx, scan.texts)
@@ -6635,7 +6813,7 @@ pub(super) fn history(messages: &[Value]) -> (Vec<PathPair>, Vec<PathPair>) {
     let mut links: Vec<(String, String)> = Vec::new();
     for (name, args) in &calls[calls.len().saturating_sub(MAX_HISTORY_CALLS)..] {
         let parsed = serde_json::from_str::<Value>(args).ok();
-        let (fx, _) = call_effects(name, parsed.as_ref(), args);
+        let (fx, _) = call_effects_with(name, parsed.as_ref(), args, false);
         for (l, t) in &fx.links {
             if let (Some(l), Some(t)) = (normalize_path(l), normalize_path(t)) {
                 links.retain(|(x, _)| *x != l.raw());
@@ -6692,11 +6870,23 @@ fn record_write(
         FileKind::Exec(k) => k,
         FileKind::Plain | FileKind::Doc => ContentKind::Any,
     };
-    if !known && !has_effects(&new, kind) {
+    // Content over the per-file cap is scanned in full once: whether it has
+    // effects and its condensed form come from the same scan.
+    let big = (new.len() > MAX_PRIOR_FILE_BYTES).then(|| {
+        let mut fx = Effects::default();
+        scan_content(kind, &new, &mut fx);
+        fx
+    });
+    let effects = known
+        || match &big {
+            Some(fx) => fx.any_effect(),
+            None => has_effects(&new, kind),
+        };
+    if !known && !effects {
         return patch_only(&new, files);
     }
-    let new = if new.len() > MAX_PRIOR_FILE_BYTES {
-        let mut c = condense(&new, kind);
+    let new = if let Some(fx) = &big {
+        let mut c = condensed(fx);
         // A patch keeps its names for a later `git apply` / `patch`.
         if is_patch(&new) {
             c.push_str(&patch_headers(&new));
