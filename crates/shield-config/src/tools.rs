@@ -205,7 +205,16 @@ impl ToolCapabilities {
     }
 }
 
-/// Built-in name patterns for `capability_heuristics`.
+/// Built-in name patterns for `capability_heuristics`, in snake_case; a
+/// tool name in another naming style is matched through its snake_case form
+/// ([`tool_name_match`]).
+///
+/// Private data means a store of the organisation's records (databases,
+/// mailboxes, CRM, documents). A coding agent's generic file read (`Read`,
+/// `view`, `cat`) is not in the list: an agent reads the repository on
+/// every turn, and classing it would turn every documentation lookup after
+/// a web search into a lethal-trifecta finding. `read_file` and
+/// `get_file*` stay classed as they were.
 pub const HEURISTIC_PRIVATE_DATA_TOOLS: &[&str] = &[
     "db_*",
     "*_db",
@@ -294,8 +303,102 @@ pub fn tool_glob_match(pattern: &str, name: &str) -> bool {
     p[pi..].iter().all(|&c| c == '*')
 }
 
-fn any_match<S: AsRef<str>>(patterns: &[S], name: &str) -> bool {
-    patterns.iter().any(|p| tool_glob_match(p.as_ref(), name))
+/// `name` in snake_case, whatever its naming style: a camelCase or
+/// PascalCase word boundary (`WebFetch`, `getURL`, `HTTPGet`) and every run
+/// of characters other than letters, digits, `*` and `?` (`-`, `.`, `/`,
+/// `:`, `__`, spaces) become one `_`; letters are lower-cased; leading and
+/// trailing separators are dropped. The glob characters `*` and `?` are
+/// kept, so a pattern converts the same way as a name.
+pub fn snake_tool_name(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let mut out = String::with_capacity(name.len() + 4);
+    let mut sep = false;
+    for (i, &c) in chars.iter().enumerate() {
+        if !(c.is_alphanumeric() || c == '*' || c == '?') {
+            sep = true;
+            continue;
+        }
+        let prev = i.checked_sub(1).map(|j| chars[j]);
+        let boundary = c.is_uppercase()
+            && prev.is_some_and(|p| {
+                p.is_lowercase()
+                    || p.is_numeric()
+                    || (p.is_uppercase() && chars.get(i + 1).is_some_and(|n| n.is_lowercase()))
+            });
+        if (sep || boundary) && !out.is_empty() {
+            out.push('_');
+        }
+        sep = false;
+        out.extend(c.to_lowercase());
+    }
+    out
+}
+
+/// The tool's own name inside a namespaced name: the part after the last
+/// `__`, `.`, `/` or `:` (`mcp__github__get_file_contents`,
+/// `functions.read_file`, `server/tool`). `None` when the name has no
+/// namespace.
+fn namespace_leaf(name: &str) -> Option<&str> {
+    let cut = [
+        name.rfind("__").map(|i| i + 2),
+        name.rfind(['.', '/', ':']).map(|i| i + 1),
+    ]
+    .into_iter()
+    .flatten()
+    .max()?;
+    let leaf = name[cut..].trim_start_matches('_');
+    (!leaf.is_empty()).then_some(leaf)
+}
+
+/// The forms of a tool name that class patterns are matched against.
+struct NameForms<'a> {
+    raw: &'a str,
+    snake: String,
+    leaf: Option<String>,
+}
+
+impl<'a> NameForms<'a> {
+    fn new(raw: &'a str) -> Self {
+        Self {
+            raw,
+            snake: snake_tool_name(raw),
+            leaf: namespace_leaf(raw).map(snake_tool_name),
+        }
+    }
+
+    /// `pattern` matches the name as written, its snake_case form or the
+    /// snake_case form of its namespace leaf. `snake` is the snake_case
+    /// form of `pattern`.
+    fn matches(&self, pattern: &str, snake: &str) -> bool {
+        tool_glob_match(pattern, self.raw)
+            || tool_glob_match(snake, &self.snake)
+            || self
+                .leaf
+                .as_deref()
+                .is_some_and(|l| tool_glob_match(snake, l))
+    }
+}
+
+/// Matches a tool-name pattern independently of the naming style: `pattern`
+/// matches `name` when it matches the name as written
+/// ([`tool_glob_match`]), or its snake_case form matches the snake_case form
+/// of the name or of the name's namespace leaf ([`snake_tool_name`];
+/// `web_fetch` matches `WebFetch`, `web-fetch`, `web.fetch` and
+/// `mcp__web__web_fetch`).
+pub fn tool_name_match(pattern: &str, name: &str) -> bool {
+    NameForms::new(name).matches(pattern, &snake_tool_name(pattern))
+}
+
+/// Operator patterns, written in any naming style.
+fn any_match<S: AsRef<str>>(patterns: &[S], name: &NameForms) -> bool {
+    patterns
+        .iter()
+        .any(|p| name.matches(p.as_ref(), &snake_tool_name(p.as_ref())))
+}
+
+/// Built-in patterns: already in snake_case (a test checks it).
+fn any_builtin(patterns: &[&str], name: &NameForms) -> bool {
+    patterns.iter().any(|p| name.matches(p, p))
 }
 
 impl Default for ToolGuardConfig {
@@ -351,19 +454,24 @@ fn d_max_tools() -> u32 {
 impl ToolGuardConfig {
     /// Capability classes of `name`: from the operator lists when any of
     /// them names the tool, else from the built-in heuristics (if on).
+    ///
+    /// Names and patterns are compared independently of their naming style
+    /// ([`tool_name_match`]): `WebFetch`, `web-fetch`, `webFetch` and
+    /// `mcp__web__web_fetch` get the classes of `web_fetch`.
     pub fn tool_capabilities(&self, name: &str) -> ToolCapabilities {
+        let name = NameForms::new(name);
         let op = ToolCapabilities {
-            private_data: any_match(&self.private_data_tools, name),
-            external_comm: any_match(&self.external_comm_tools, name),
-            untrusted_input: any_match(&self.untrusted_input_tools, name),
+            private_data: any_match(&self.private_data_tools, &name),
+            external_comm: any_match(&self.external_comm_tools, &name),
+            untrusted_input: any_match(&self.untrusted_input_tools, &name),
         };
         if op.any() || !self.capability_heuristics {
             return op;
         }
         ToolCapabilities {
-            private_data: any_match(HEURISTIC_PRIVATE_DATA_TOOLS, name),
-            external_comm: any_match(HEURISTIC_EXTERNAL_COMM_TOOLS, name),
-            untrusted_input: any_match(HEURISTIC_UNTRUSTED_INPUT_TOOLS, name),
+            private_data: any_builtin(HEURISTIC_PRIVATE_DATA_TOOLS, &name),
+            external_comm: any_builtin(HEURISTIC_EXTERNAL_COMM_TOOLS, &name),
+            untrusted_input: any_builtin(HEURISTIC_UNTRUSTED_INPUT_TOOLS, &name),
         }
     }
 
@@ -478,6 +586,193 @@ mod tests {
         assert!(!tool_glob_match("send_*", "resend_email"));
         assert!(tool_glob_match("a*b*c", "axxbyyc"));
         assert!(!tool_glob_match("a*b*c", "axxbyy"));
+    }
+
+    #[test]
+    fn snake_case_forms_of_tool_names() {
+        for (name, snake) in [
+            ("WebFetch", "web_fetch"),
+            ("webFetch", "web_fetch"),
+            ("web-fetch", "web_fetch"),
+            ("web.fetch", "web_fetch"),
+            ("WEB_FETCH", "web_fetch"),
+            ("getURL", "get_url"),
+            ("HTTPGet", "http_get"),
+            ("NotebookEdit", "notebook_edit"),
+            ("S3Upload", "s3_upload"),
+            (
+                "mcp__github__get_file_contents",
+                "mcp_github_get_file_contents",
+            ),
+            ("_private__x_", "private_x"),
+            ("Send*", "send*"),
+            ("*_query", "*_query"),
+            ("db_?uery", "db_?uery"),
+        ] {
+            assert_eq!(snake_tool_name(name), snake, "{name}");
+        }
+        assert_eq!(
+            namespace_leaf("mcp__github__get_file_contents"),
+            Some("get_file_contents")
+        );
+        assert_eq!(namespace_leaf("functions.ReadFile"), Some("ReadFile"));
+        assert_eq!(namespace_leaf("server/tool"), Some("tool"));
+        assert_eq!(namespace_leaf("send_email"), None);
+        assert_eq!(namespace_leaf("x__"), None);
+        // The built-in patterns are written in their snake_case form.
+        for p in HEURISTIC_PRIVATE_DATA_TOOLS
+            .iter()
+            .chain(HEURISTIC_EXTERNAL_COMM_TOOLS)
+            .chain(HEURISTIC_UNTRUSTED_INPUT_TOOLS)
+        {
+            assert_eq!(snake_tool_name(p), *p);
+        }
+    }
+
+    /// `snake` written in other naming styles.
+    fn styles(snake: &str) -> Vec<String> {
+        let words: Vec<&str> = snake.split('_').collect();
+        let cap = |w: &str| {
+            let mut c = w.chars();
+            c.next()
+                .map(|f| f.to_ascii_uppercase().to_string() + c.as_str())
+                .unwrap_or_default()
+        };
+        let pascal: String = words.iter().map(|w| cap(w)).collect();
+        let camel = words[0].to_string() + &words[1..].iter().map(|w| cap(w)).collect::<String>();
+        vec![
+            pascal.clone(),
+            camel,
+            words.join("-"),
+            words.join("."),
+            snake.to_ascii_uppercase(),
+            format!("mcp__server__{snake}"),
+            format!("mcp__server__{pascal}"),
+            format!("functions.{pascal}"),
+            format!("tools/{}", words.join("-")),
+        ]
+    }
+
+    #[test]
+    fn classes_do_not_depend_on_the_naming_style() {
+        let c = ToolGuardConfig::default();
+        let names = [
+            "web_fetch",
+            "web_search",
+            "send_email",
+            "post_message",
+            "upload_file",
+            "http_request",
+            "fetch_url",
+            "open_url",
+            "browser_navigate",
+            "read_file",
+            "get_file_contents",
+            "db_query",
+            "run_query",
+            "read_email",
+            "list_emails",
+            "get_customer",
+            "crm_lookup",
+            "google_search",
+            "scrape_page",
+            "retrieve_documents",
+            "rag_search",
+            "slack_webhook",
+            "get_weather",
+            "edit_file",
+            "run_tests",
+        ];
+        for n in names {
+            let want = c.tool_capabilities(n);
+            for v in styles(n) {
+                assert_eq!(c.tool_capabilities(&v), want, "{v} vs {n}");
+            }
+        }
+        // Operator lists are matched the same way.
+        let op = ToolGuardConfig {
+            private_data_tools: vec!["crm_*".into()],
+            external_comm_tools: vec!["NotifyPartner".into()],
+            ..Default::default()
+        };
+        for v in styles("crm_lookup") {
+            assert_eq!(
+                op.tool_capabilities(&v),
+                ToolCapabilities {
+                    private_data: true,
+                    ..Default::default()
+                },
+                "{v}"
+            );
+        }
+        for v in styles("notify_partner") {
+            assert!(op.tool_capabilities(&v).external_comm, "{v}");
+        }
+        assert!(tool_name_match("web_fetch", "WebFetch"));
+        assert!(tool_name_match(
+            "browse*",
+            "mcp__playwright__BrowserNavigate"
+        ));
+        assert!(!tool_name_match("fetch", "Prefetch"));
+        assert!(!tool_name_match("send_*", "ResendEmail"));
+    }
+
+    #[test]
+    fn classes_of_common_agent_tool_names() {
+        let c = ToolGuardConfig::default();
+        let caps = |n: &str| {
+            let k = c.tool_capabilities(n);
+            (k.private_data, k.external_comm, k.untrusted_input)
+        };
+        // Claude Code.
+        assert_eq!(caps("WebFetch"), (false, true, true));
+        assert_eq!(caps("WebSearch"), (false, false, true));
+        // Local work: a generic file read is not classed private data (see
+        // HEURISTIC_PRIVATE_DATA_TOOLS); neither are edits, shells, tasks.
+        for n in [
+            "Read",
+            "Write",
+            "Edit",
+            "MultiEdit",
+            "NotebookEdit",
+            "Bash",
+            "BashOutput",
+            "Glob",
+            "Grep",
+            "LS",
+            "Task",
+            "TodoWrite",
+            "KillShell",
+        ] {
+            assert_eq!(caps(n), (false, false, false), "{n}");
+        }
+        // Codex CLI.
+        for n in [
+            "shell",
+            "exec_command",
+            "apply_patch",
+            "update_plan",
+            "view_image",
+        ] {
+            assert_eq!(caps(n), (false, false, false), "{n}");
+        }
+        assert_eq!(caps("web_search"), (false, false, true));
+        // OpenHands.
+        for n in [
+            "execute_bash",
+            "str_replace_editor",
+            "execute_ipython_cell",
+            "think",
+            "finish",
+        ] {
+            assert_eq!(caps(n), (false, false, false), "{n}");
+        }
+        assert_eq!(caps("browser"), (false, true, true));
+        // MCP servers in Claude Code / Codex / Cursor naming.
+        assert_eq!(caps("mcp__fetch__fetch"), (false, true, true));
+        assert_eq!(caps("mcp__postgres__query"), (true, false, false));
+        assert_eq!(caps("mcp__slack__SendMessage"), (false, true, false));
+        assert_eq!(caps("mcp__github__get_file_contents"), (true, false, false));
     }
 
     #[test]
