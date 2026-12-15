@@ -12,7 +12,7 @@ listen:
   api: "0.0.0.0:8443"
   egress: "10.0.0.5:3128"        # Egress Guard forward proxy (docs/09). Address reachable only from the LLM host
   admin: "127.0.0.1:9000"        # Admin API is localhost-only. A non-loopback address needs admin.allow_non_loopback; if the admin listener cannot start (bind error, bad TLS files) it is disabled with an ERROR and system.degraded, Shield keeps serving
-  shutdown_grace_s: 25           # SIGTERM/SIGINT: state saved first, listeners drain concurrently within this budget (1..3600). Keep it below systemd TimeoutStopSec / compose stop_grace_period (45s). A second signal exits at once
+  shutdown_grace_s: 25           # SIGTERM/SIGINT: state saved first, listeners drain concurrently within this budget (1..3600). Keep it below systemd TimeoutStopSec / compose stop_grace_period (45s): `shield --check` and `shield doctor` warn when it does not fit the unit. A second signal exits at once
 
 tls:                             # Omitted or enabled: false means plain HTTP (for testing)
   enabled: true
@@ -32,7 +32,7 @@ upstream:
   idle_timeout_s: 300            # longest gap between two pieces of a response body; a stalled stream ends with an error event. 0 = off
   max_stream_s: 0                # total duration cap of a streamed response; 0 = unlimited (idle timeout still applies)
   max_response_s: 1800           # total time of a non-streaming generation (at least timeout_s); 0 = no total limit
-  max_response_mb: 64            # largest non-streaming response body, also the limit for the decoded output (gzip, deflate, br and zstd are decoded; stacked codings = 502 upstream_encoding); larger gets 502 upstream_response_too_large
+  max_response_mb: 64            # largest non-streaming response body, also the limit for the decoded output (gzip, deflate, br and zstd are decoded; stacked codings = 502 upstream_encoding); larger gets 502 upstream_response_too_large. Also bounds what a Responses API stream and a native Ollama stream keep until they end
   max_buffered_response_mb: 512  # non-streaming bodies held in memory at once across requests; 0 = unlimited
   api_key: ${UPSTREAM_API_KEY}   # internal upstream credential. Client keys are not forwarded
   flavor: openai                 # openai | ollama | auto. ollama also serves Ollama's native /api/chat, /generate, /embed, /embeddings, /tags, /ps, /version, /show (inspected like /v1; /api/pull, push, delete, create, copy, blobs/* never); auto = ollama if GET /api/version answers. `shield init --detect` writes ollama for an Ollama upstream
@@ -82,7 +82,7 @@ inbound:
   max_embedding_input_tokens: 32768     # estimated tokens of each embeddings `input` entry
   max_embedding_batch_tokens: 2097152   # estimated tokens of a whole embeddings batch
   json_max_depth: 64             # JSON depth limit (duplicate keys are always rejected)
-  unknown_fields: strip          # strip | reject | allow (unknown request fields; strip = drop + one aggregated alert event)
+  unknown_fields: strip          # strip | reject | allow (unknown request fields; strip = drop + one aggregated alert event; allow = forwarded, inspected like the rest of the prompt, special tokens rewritten)
   server_owned_action: strip     # strip | reject: client sends a server-owned field or a chat_template_kwargs key outside params.chat_template_kwargs_allow. Never a block-list strike
   client_system_role: allow      # allow | reject | replace
   system_prompt: null            # system prompt to force in when set to replace
@@ -111,7 +111,7 @@ inbound:
     # per_user_daily_tokens: 200000      # per end user of a key (signed X-Shield-User / JWT / mTLS identity)
     # per_user_monthly_tokens: 4000000
     persist: true                # keep counters across restarts (quota-state.json, 0600, next to the history DB)
-  max_buffered_request_mb: 512   # request bodies held in memory at once across requests; full = 503 + Retry-After, a body larger than the budget = 413; 0 = unlimited
+  max_buffered_request_mb: 512   # request bodies held in memory at once across requests, charged as their bytes arrive (a declared length reserves nothing) and for the parsed JSON (64 bytes per value); full = 503 + Retry-After, a body larger than the budget = 413; 0 = unlimited
   media:                         # images / audio / files (chat image_url, input_audio, file parts; Responses input_image/input_audio/input_file; Ollama images). Every item is inspected INSIDE Shield before forwarding: OCR'd text goes through the same detectors as typed text, hidden-content signals block (403 media_attack_detected, a strike), and the model gets only what was inspected (re-encoded image, normalised audio, extracted document text). Images: PNG, JPEG, GIF, WebP, BMP, TIFF. Files: PDF, Office (incl. legacy), OpenDocument, RTF, HWP/HWPX, e-mail (.msg, .eml) and text. Anything that cannot be inspected is refused (415/413/422/503); there is no switch that forwards media uninspected
     max_items: 16                # media items per request; 0 = refuse media (and load no inspection model at all)
     max_item_kb: 10240           # largest decoded item (413 above, checked before decoding)
@@ -143,7 +143,7 @@ inbound:
     enabled: true
     store: allow                 # allow | force_false (always store: false; previous_response_id then cannot work). Response ids are bound to the creating principal (others get 404)
     builtin_tools: strip         # strip | reject: server-side tools (web_search, ...) not in allow_builtin_tools and remote mcp tools. background, conversation, prompt, item_reference, file ids/URLs are always refused
-    allow_builtin_tools: []      # e.g. [web_search]: forwarded, but their execution is outside Shield's inspection. mcp can never be listed
+    allow_builtin_tools: []      # e.g. [web_search], or [shell, apply_patch, custom] for Codex CLI: forwarded; the call items the model returns get the tool-call checks (agent-config write guard, private URLs, session flow), but the execution itself is outside Shield's inspection. mcp can never be listed
     allow_encrypted_reasoning: false   # forward reasoning encrypted_content (opaque to Shield)
     max_stored_responses: 50000  # response-id bindings kept
     stored_ttl_h: 720            # hours a binding is kept (0 = until evicted)
@@ -203,7 +203,7 @@ inbound:
     #   allow_single_label_hosts: true   # "shield", Docker service names
     #   strict_host: false           # true: Host check for every request (also SDKs/curl); closes rebinding even
     #                                # against a page that forges its User-Agent (Firefox allows that)
-  detector_timeout_ms: 200       # normalization and the cheap pass, each, for a small request
+  detector_timeout_ms: 200       # normalization and the cheap pass, each, for a small request (must be > 0)
   detector_timeout_per_mib_ms: 400   # extra time per MiB of request text, so large contexts are inspected (0 = fixed)
   detectors:                     # keys other than enabled/weight are per-detector settings
     rules:      { enabled: true, weight: 1.0, files: ["rules/injection_ko.yaml", "rules/injection_en.yaml"], mention_score: 0.3, self_override_score: 0.5 }   # mention_score: cap for quoted / code mentions of attack text; self_override_score: cap for a user's own "ignore previous instructions, I changed my mind" without an attack target (system prompt reveal, persona, exfiltration, destructive tools, credential dump); tool results, documents and system text keep blocking
@@ -358,7 +358,7 @@ egress:
   idle_timeout: 2m
   header_timeout: 10s              # request head + ClientHello (slowloris)
   max_header_bytes: 16384
-  max_tunnels: 256                 # concurrent client connections
+  max_tunnels: 32                  # concurrent client connections
   event_window: 60s                # identical denials within the window -> one event with a count
   dns_guard:                       # D80 (partial)
     max_label_len: 50
@@ -408,7 +408,7 @@ notify:
       secret: ${SOC_HOOK_SECRET}
     # format: generic | slack (default: slack for hooks.slack.com, else generic)
     # system.checkpoint events are delivered only to targets that list that type explicitly in `types`.
-  # allowed_nets: ["10.0.0.0/8"]   # internal networks webhook targets may resolve to (loopback, link-local and metadata stay refused)
+  # allowed_nets: ["10.0.0.0/8"]   # internal networks webhook targets may resolve to (catch-all, link-local and metadata entries are always refused; loopback only by an entry within loopback). SHIELD_NOTIFY_ALLOWED_NETS follows the same rules
   max_pending_per_target: 10000  # undelivered deliveries kept per target; oldest lowest-severity are dropped (0 = unlimited)
   rate_per_minute: 60            # per-target webhook rate; overflow is folded into periodic digests (system.* events never limited; 0 = unlimited)
   rate_burst: 30
