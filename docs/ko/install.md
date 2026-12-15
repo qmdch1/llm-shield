@@ -620,6 +620,17 @@ shield --check --config /etc/shield/shield.yaml
 | `error: siem will not be started: ...` | SIEM 설정 오류. 프록시는 동작하지만 syslog 는 전송하지 않습니다. 수정 후 재시작하십시오. |
 | `error: media_inspection is degraded: ...` | 검사 모델이 없거나 손상되었습니다. 5.5 를 수행하고 재시작하십시오. |
 | `refusing to overwrite existing file(s): ...` | `shield init` 이 이미 실행되었습니다. 기존 설정을 사용하거나, 의도한 경우에만 `--force` 를 사용하십시오. |
+| `[FAIL] <단계>: ...` (`shield setup`) | 그 단계에서 멈춘 것입니다. 함께 표시된 원인과 조치(`fix:`)를 수행한 뒤 `shield setup` 을 다시 실행하면 이어서 진행합니다. |
+| 서비스가 `failed` 상태이고 종료 코드가 78 | 설정 오류로 기동을 거부했습니다. 자동으로 재시작하지 않습니다. `systemctl status shield` 의 `Status:` 줄과 `shield --check` 로 원인을 확인해 고친 뒤 `systemctl restart shield` 를 실행하십시오. |
+| `auth.keys "A" and "B" have the same secret ...` | 두 API 키의 비밀 값이 같습니다. 뒤 항목만 적용되어 앞 항목의 접속 대역·모델 제한이 무시되므로 기동을 거부합니다. 키마다 다른 값을 발급하십시오. |
+| `admin.tokens "T" has the same secret as auth.keys "K" ...` | 관리자 토큰과 API 키의 값이 같습니다. 관리자 토큰을 새로 발급하십시오. |
+| `auth.signed_user_secret is empty ...` | 값이 비어 있습니다(빈 환경 변수 등). 긴 임의 값을 설정하거나, 사용자 헤더를 쓰지 않으면 키를 삭제하십시오. |
+| `... must be > 0 ...` (`auto_block.window`, `inbound.detector_timeout_ms` 등) | 이 항목에서 0 은 "사용 안 함"이 아니라 보호가 동작하지 않는 값입니다. 양수로 바꾸십시오. |
+| `inbound.detectors.rules: invalid settings: unknown field ...` | 탐지기 설정의 키 이름이 틀렸습니다(예: `disabled_rule` → `disabled_rules`). 이전 버전에서는 이 키가 조용히 무시되었습니다. |
+| `... is configured but ....enabled is false ...` (경고) | 설정 값은 있는데 `enabled: true` 가 없어 그 기능이 동작하지 않습니다. 의도한 것이라면 조치할 필요가 없습니다. |
+| `the history database ... was written by a newer release ...` | 더 새 버전이 기록한 이력 DB 입니다(이전 버전으로 되돌린 경우). 파일은 변경하지 않고 이력은 메모리로만 동작합니다. 그 버전을 다시 설치하거나 업그레이드 전 백업을 복원하십시오. |
+| `other users can change the bundle ...` (설치기) | 번들 안에 링크가 있거나, 그룹·다른 사용자가 쓸 수 있는 파일이 있거나, root 와 sudo 를 실행한 계정이 아닌 계정 소유의 파일이 있습니다. 본인 계정 또는 root 로, 다른 사용자가 쓸 수 없는 디렉터리에 다시 풀어 실행하십시오. |
+| `429` 와 `"reason": "otp_locked"` (관리 명령) | 한 토큰의 일회용 코드가 여러 번 틀려 그 토큰의 코드 확인이 잠겼습니다. 응답의 `Retry-After` 만큼 기다리십시오([admin-security.md 9장](admin-security.md#9-2단계-인증-일회용-코드)). |
 
 ### 10.3 클라이언트에서 보는 오류
 
