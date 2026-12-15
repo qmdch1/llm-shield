@@ -384,3 +384,67 @@ fn truncated_and_corrupt_metafiles_do_not_panic() {
         }
     }
 }
+
+/// One `EMR_POLYTEXTOUTW` whose `n` strings all point at the same
+/// `chars`-character string: reading it is bounded by the text budget and
+/// the deadline, not by `n` times the string.
+#[test]
+fn shared_polytext_strings_are_bounded() {
+    let (n, chars) = (4096usize, 512 * 1024usize);
+    let mut body = vec![0u8; 32];
+    body[28..32].copy_from_slice(&(n as u32).to_le_bytes());
+    let off = 8 + 32 + 40 * n;
+    for k in 0..n {
+        let mut t = vec![0u8; 40];
+        t[0..4].copy_from_slice(&(10 * k as i32).to_le_bytes());
+        t[8..12].copy_from_slice(&(chars as u32).to_le_bytes());
+        t[12..16].copy_from_slice(&(off as u32).to_le_bytes());
+        body.extend_from_slice(&t);
+    }
+    body.extend(
+        "abcdefgh"
+            .repeat(chars / 8)
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes),
+    );
+    let mut e = Emf::new(1000, 1000);
+    e.rec(97, &body);
+    let emf = e.finish();
+    let t0 = std::time::Instant::now();
+    let (m, left) = test_ctx(|cx| {
+        let m = read(cx, &emf, false, "picture 1").expect("read");
+        (m, cx.text_room())
+    });
+    let took = t0.elapsed();
+    assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+    assert!(m.text.contains("abcdefgh"));
+    assert!(
+        m.problems.iter().any(|p| p.contains("text budget")),
+        "{:?}",
+        m.problems
+    );
+    // The text read is charged to the document's text budget (here the
+    // limit: 4 MiB).
+    let full = test_ctx(|cx| cx.text_room());
+    assert!(left < 1024 && full >= 4 * 1024 * 1024, "{left} {full}");
+}
+
+/// Creating objects in a full WMF handle table costs no scan of the table.
+#[test]
+fn wmf_object_creation_is_not_quadratic() {
+    let mut w = Wmf::new(1000, 1000);
+    let brush = [0u8, 0, 0, 0, 0, 0, 0, 0];
+    for _ in 0..900_000 {
+        w.rec(0x02FC, &brush);
+    }
+    // A brush deleted and created again lands in the freed slot.
+    w.rec(0x01F0, &5u16.to_le_bytes());
+    w.rec(0x02FC, &brush);
+    let wmf = w.finish();
+    let t0 = std::time::Instant::now();
+    let (m, _, _) = read_with(&wmf, true, None);
+    let took = t0.elapsed();
+    // A scan of the full table per creation took ~10 s here.
+    assert!(took < std::time::Duration::from_secs(4), "{took:?}");
+    assert!(m.problems.is_empty(), "{:?}", m.problems);
+}

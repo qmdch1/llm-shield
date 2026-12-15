@@ -445,6 +445,11 @@ impl Styles {
 
 fn hex_color(v: &str) -> Option<(u8, u8, u8)> {
     let v = v.trim().trim_start_matches('#');
+    // Byte slicing below: only ASCII hex digits (a value from the file
+    // may hold multi-byte characters).
+    if !v.is_ascii() {
+        return None;
+    }
     let v = if v.len() == 8 { &v[2..] } else { v };
     if v.len() != 6 {
         return None;
@@ -490,6 +495,210 @@ fn norm(s: &str) -> String {
         .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)
         .collect()
+}
+
+/// A DrawingML fill as far as the text-colour check needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fill {
+    /// No fill: what is below shows through.
+    Clear,
+    Solid((u8, u8, u8)),
+    /// A gradient, picture or pattern, or a colour Shield does not resolve.
+    Unknown,
+}
+
+/// What a slide's text-colour check knows about the slide's surroundings:
+/// the background inherited from its layout / master and the theme
+/// colours (scheme names after the master's colour map).
+#[derive(Debug, Clone, Default)]
+struct SlideLook {
+    inherited_bg: Option<Fill>,
+    /// The layout or master draws pictures or filled shapes (below the
+    /// slide's own content).
+    drawn: bool,
+    scheme: HashMap<String, (u8, u8, u8)>,
+}
+
+/// Where a DrawingML fill applies.
+#[derive(Debug, Clone, Copy)]
+enum FillSlot {
+    Run,
+    Shape,
+    Background,
+}
+
+/// A colour as written in a layout / master / theme, before the theme is
+/// known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RawColor {
+    Rgb((u8, u8, u8)),
+    Scheme(String),
+    Unknown,
+}
+
+/// Background, colour map, theme colours and whether anything is drawn,
+/// of a slide layout, master or theme part.
+#[derive(Debug, Default)]
+struct LookScan {
+    bg: Option<RawColor>,
+    in_bg: bool,
+    /// `p:bgRef` names a fill style other than the first (solid) one.
+    bg_ref_plain: bool,
+    clr_map: HashMap<String, String>,
+    theme: HashMap<String, (u8, u8, u8)>,
+    in_scheme: Option<String>,
+    in_sppr: bool,
+    drawn: bool,
+}
+
+impl Handler for LookScan {
+    fn start(&mut self, e: &Start<'_>, _cx: &mut Ctx<'_>) {
+        match (e.ns, e.local) {
+            (Ns::P, "bg") => self.in_bg = true,
+            (Ns::P, "bgRef") if self.in_bg => {
+                self.bg_ref_plain = e.attr("idx") == Some("1001");
+                if !self.bg_ref_plain {
+                    self.bg = Some(RawColor::Unknown);
+                }
+            }
+            (Ns::P, "clrMap") => {
+                for k in [
+                    "bg1", "tx1", "bg2", "tx2", "accent1", "accent2", "accent3", "accent4",
+                    "accent5", "accent6", "hlink", "folHlink",
+                ] {
+                    if let Some(v) = e.attr(k) {
+                        self.clr_map.insert(k.to_string(), v.to_string());
+                    }
+                }
+            }
+            (Ns::P, "pic" | "graphicFrame") => self.drawn = true,
+            (Ns::P, "spPr") => self.in_sppr = true,
+            (Ns::A, "solidFill" | "gradFill" | "blipFill" | "pattFill") if self.in_sppr => {
+                self.drawn = true;
+            }
+            (Ns::A, "fillRef") if e.attr("idx").is_some_and(|v| v != "0") => self.drawn = true,
+            (Ns::A, "gradFill" | "blipFill" | "pattFill") if self.in_bg => {
+                self.bg = Some(RawColor::Unknown);
+            }
+            (
+                Ns::A,
+                "dk1" | "lt1" | "dk2" | "lt2" | "accent1" | "accent2" | "accent3" | "accent4"
+                | "accent5" | "accent6" | "hlink" | "folHlink",
+            ) => {
+                self.in_scheme = Some(e.local.to_string());
+            }
+            (Ns::A, "srgbClr" | "sysClr" | "schemeClr" | "prstClr" | "scrgbClr" | "hslClr") => {
+                let rgb = match e.local {
+                    "srgbClr" => e.attr("val").and_then(hex_color),
+                    "sysClr" => e.attr("lastClr").and_then(hex_color),
+                    _ => None,
+                };
+                if let Some(name) = self.in_scheme.take() {
+                    if let Some(c) = rgb {
+                        self.theme.insert(name, c);
+                    }
+                } else if self.in_bg && self.bg.is_none() {
+                    self.bg = Some(match (e.local, rgb) {
+                        (_, Some(c)) => RawColor::Rgb(c),
+                        ("schemeClr", None) => e
+                            .attr("val")
+                            .map_or(RawColor::Unknown, |v| RawColor::Scheme(v.to_string())),
+                        _ => RawColor::Unknown,
+                    });
+                }
+            }
+            // A colour transform on the background colour: not resolved.
+            (Ns::A, l)
+                if self.in_bg
+                    && l != "alpha"
+                    && matches!(self.bg, Some(RawColor::Rgb(_) | RawColor::Scheme(_)))
+                    && !matches!(l, "solidFill" | "noFill") =>
+            {
+                self.bg = Some(RawColor::Unknown);
+            }
+            _ => {}
+        }
+    }
+    fn end(&mut self, ns: Ns, local: &str, _cx: &mut Ctx<'_>) {
+        match (ns, local) {
+            (Ns::P, "bg") => self.in_bg = false,
+            (Ns::P, "spPr") => self.in_sppr = false,
+            _ => {}
+        }
+    }
+    fn text(&mut self, _: &str, _: &mut Ctx<'_>) {}
+}
+
+/// Reads the layout, master and theme of `slide` (cached per layout):
+/// the inherited background and the theme colours for the text-colour
+/// check. Missing parts give an empty look (nothing is classified).
+fn slide_look(
+    archive: &Archive<'_>,
+    all_rels: &BTreeMap<String, Vec<Rel>>,
+    slide: &str,
+    cache: &mut HashMap<String, SlideLook>,
+    cx: &mut Ctx<'_>,
+) -> Result<SlideLook, MediaError> {
+    let rel_of = |part: &str, kind: &str| -> Option<String> {
+        all_rels
+            .get(part)?
+            .iter()
+            .find(|r| r.kind == kind && !r.external)
+            .map(|r| r.target.clone())
+    };
+    let Some(layout) = rel_of(slide, "slideLayout") else {
+        return Ok(SlideLook::default());
+    };
+    if let Some(l) = cache.get(&layout) {
+        return Ok(l.clone());
+    }
+    let scan = |part: &str, cx: &mut Ctx<'_>| -> Result<LookScan, MediaError> {
+        let mut h = LookScan::default();
+        if let Some(i) = archive.find(part) {
+            let data = archive.read(i, cx)?;
+            xml::walk(&data, part, true, cx, &mut h)?;
+        }
+        Ok(h)
+    };
+    let lay = scan(&layout, cx)?;
+    let master = rel_of(&layout, "slideMaster");
+    let mas = match &master {
+        Some(m) => scan(m, cx)?,
+        None => LookScan::default(),
+    };
+    let theme = match master.as_deref().and_then(|m| rel_of(m, "theme")) {
+        Some(t) => scan(&t, cx)?.theme,
+        None => HashMap::new(),
+    };
+    let mut scheme = theme.clone();
+    let map = |k: &str, default: &str| -> Option<(u8, u8, u8)> {
+        let v = mas.clr_map.get(k).map_or(default, String::as_str);
+        theme.get(v).copied()
+    };
+    for (k, d) in [
+        ("bg1", "lt1"),
+        ("tx1", "dk1"),
+        ("bg2", "lt2"),
+        ("tx2", "dk2"),
+    ] {
+        if let Some(c) = map(k, d) {
+            scheme.insert(k.to_string(), c);
+        }
+    }
+    let resolve = |c: &RawColor| match c {
+        RawColor::Rgb(c) => Fill::Solid(*c),
+        RawColor::Scheme(n) => scheme.get(n).map_or(Fill::Unknown, |c| Fill::Solid(*c)),
+        RawColor::Unknown => Fill::Unknown,
+    };
+    let inherited_bg = lay.bg.as_ref().or(mas.bg.as_ref()).map(resolve);
+    let look = SlideLook {
+        inherited_bg,
+        drawn: lay.drawn || mas.drawn,
+        scheme,
+    };
+    cx.hold(64 * (look.scheme.len() + 1))?;
+    cache.insert(layout, look.clone());
+    Ok(look)
 }
 
 /// Profile of the part being read.
@@ -542,6 +751,25 @@ struct OfficeText<'s> {
     shape_depth: Option<usize>,
     group_depth: usize,
     deleted_chars: usize,
+    /// The part is an XLSX pivot cache (definition or records): its
+    /// values are attributes.
+    pivot_cache: bool,
+    // DrawingML text colour check (slides).
+    look: SlideLook,
+    /// Colour of the current `a:r` (from its `a:rPr`).
+    a_color: Option<Fill>,
+    /// Fill of each open `p:sp` (innermost last); `None`: not given.
+    shape_fill: Vec<Option<Fill>>,
+    /// The slide's own background.
+    slide_bg: Option<Fill>,
+    /// The slide's `p:bgRef` names a theme fill style that is not solid.
+    bg_ref_other: bool,
+    /// Pictures, charts and filled shapes on the slide (text over the
+    /// slide background may sit on one of them).
+    slide_drawn: bool,
+    /// Characters of text coloured like the slide background (decided at
+    /// the end of the part: High unless something is drawn on the slide).
+    like_bg: usize,
     /// Text is kept up to this length (the document's collected-text
     /// budget); past it runs are still classified.
     max_out: usize,
@@ -574,6 +802,14 @@ impl<'s> OfficeText<'s> {
             shape_depth: None,
             group_depth: 0,
             deleted_chars: 0,
+            pivot_cache: part.to_ascii_lowercase().contains("pivotcache/"),
+            look: SlideLook::default(),
+            a_color: None,
+            shape_fill: Vec::new(),
+            slide_bg: None,
+            bg_ref_other: false,
+            slide_drawn: false,
+            like_bg: 0,
             max_out: usize::MAX,
         }
     }
@@ -609,6 +845,31 @@ impl<'s> OfficeText<'s> {
         if !self.out.is_empty() && !self.out.ends_with('\n') {
             self.out.push('\n');
         }
+    }
+
+    /// One line of text held in an attribute (`prefix` then the value):
+    /// classified like run text of the enclosing scope, kept within the
+    /// text budget.
+    fn attr_line(&mut self, prefix: &str, v: &str, cx: &mut Ctx<'_>) {
+        let v = v.trim();
+        if v.is_empty() {
+            return;
+        }
+        let n = v.chars().filter(|c| !c.is_whitespace()).count();
+        if let Some((_, why, high)) = self.hidden_shape {
+            if high {
+                cx.hidden.add(why, n, self.location.clone());
+            } else {
+                cx.hidden_content.add(why, n, self.location.clone());
+            }
+        }
+        if !self.room() {
+            return;
+        }
+        self.newline();
+        self.out.push_str(prefix);
+        self.out.push_str(v);
+        self.out.push('\n');
     }
 
     /// Hidden-text accounting for a piece of run text.
@@ -654,7 +915,106 @@ impl<'s> OfficeText<'s> {
                 cx.hidden
                     .add("tiny text (< 2 pt)", n, self.location.clone());
             }
+            // Table cells take their fill from table styles (not read).
+            Some((Ns::A, "t"))
+                if matches!(self.profile, Profile::Slide { .. })
+                    && !self.in_elem(Ns::P, "graphicFrame") =>
+            {
+                let Some(Fill::Solid(c)) = self.a_color else {
+                    return;
+                };
+                let close = |bg| (luminance(c) - luminance(bg)).abs() < 0.12;
+                match self.shape_fill.last().copied().flatten() {
+                    // The text's own shape is filled: its background.
+                    Some(Fill::Solid(bg)) => {
+                        if close(bg) {
+                            cx.hidden.add(
+                                "text coloured like its shape fill",
+                                n,
+                                self.location.clone(),
+                            );
+                        }
+                    }
+                    Some(Fill::Unknown) => {}
+                    Some(Fill::Clear) | None => {
+                        let bg = self.slide_bg.or(self.look.inherited_bg);
+                        if let Some(Fill::Solid(bg)) = bg {
+                            if close(bg) {
+                                self.like_bg += n;
+                            }
+                        }
+                    }
+                }
+            }
             _ => {}
+        }
+    }
+
+    /// Ends a slide: text coloured like the slide background is hidden
+    /// (High) on a slide where nothing else is drawn, Medium where a
+    /// picture or filled shape may be below it.
+    fn finish_slide(&mut self, cx: &mut Ctx<'_>) {
+        if self.like_bg == 0 {
+            return;
+        }
+        if self.slide_drawn {
+            cx.hidden_content.add(
+                "text coloured like the slide background, over a picture or shape?",
+                self.like_bg,
+                self.location.clone(),
+            );
+        } else {
+            cx.hidden.add(
+                "text coloured like the slide background",
+                self.like_bg,
+                self.location.clone(),
+            );
+        }
+        self.like_bg = 0;
+    }
+
+    /// A DrawingML colour element: its colour, when it is plain.
+    fn drawing_color(&self, e: &Start<'_>) -> Fill {
+        let rgb = match e.local {
+            "srgbClr" => e.attr("val").and_then(hex_color),
+            "sysClr" => e.attr("lastClr").and_then(hex_color),
+            "schemeClr" => e.attr("val").and_then(|v| self.look.scheme.get(v).copied()),
+            "prstClr" => match e.attr("val") {
+                Some("white") => Some((255, 255, 255)),
+                Some("black") => Some((0, 0, 0)),
+                _ => None,
+            },
+            _ => None,
+        };
+        rgb.map_or(Fill::Unknown, Fill::Solid)
+    }
+
+    /// Where a fill or colour at the top of the stack (below `skip`
+    /// frames) applies.
+    fn fill_slot(&self, skip: usize) -> Option<FillSlot> {
+        let n = self.stack.len();
+        let parent = self.stack.get(n.checked_sub(1 + skip)?)?;
+        match (parent.ns, parent.local.as_str()) {
+            (Ns::A, "rPr") => Some(FillSlot::Run),
+            (Ns::P, "spPr") => Some(FillSlot::Shape),
+            (Ns::P, "bgPr" | "bgRef") => Some(FillSlot::Background),
+            _ => None,
+        }
+    }
+
+    fn set_fill(&mut self, slot: FillSlot, f: Fill) {
+        match slot {
+            FillSlot::Run => self.a_color = Some(f),
+            FillSlot::Shape => {
+                if let Some(top) = self.shape_fill.last_mut() {
+                    *top = Some(f);
+                }
+                if f != Fill::Clear {
+                    self.slide_drawn = true;
+                }
+            }
+            FillSlot::Background if !self.bg_ref_other => self.slide_bg = Some(f),
+            FillSlot::Background => {}
         }
     }
 }
@@ -735,6 +1095,49 @@ impl Handler for OfficeText<'_> {
             (Ns::A, "rPr" | "defRPr" | "endParaRPr") => {
                 if e.local == "rPr" {
                     self.a_sz = e.attr("sz").and_then(|v| v.parse().ok());
+                    self.a_color = None;
+                }
+            }
+            (Ns::A, "r") => self.a_color = None,
+            (Ns::A, "noFill") => {
+                if let Some(slot) = self.fill_slot(0) {
+                    self.set_fill(slot, Fill::Clear);
+                }
+            }
+            (Ns::A, "gradFill" | "blipFill" | "pattFill" | "grpFill") => {
+                if let Some(slot) = self.fill_slot(0) {
+                    self.set_fill(slot, Fill::Unknown);
+                }
+            }
+            (Ns::A, "srgbClr" | "sysClr" | "schemeClr" | "prstClr" | "scrgbClr" | "hslClr") => {
+                // Inside a:solidFill, or directly in p:bgRef.
+                let slot = match self.stack.last() {
+                    Some(f) if f.ns == Ns::A && f.local == "solidFill" => self.fill_slot(1),
+                    _ => self.fill_slot(0),
+                };
+                if let Some(slot) = slot {
+                    let f = self.drawing_color(e);
+                    self.set_fill(slot, f);
+                }
+            }
+            // A colour transform (shade, tint, luminance, ...) changes the
+            // colour: not resolved.
+            (Ns::A, _)
+                if self.stack.last().is_some_and(|f| {
+                    f.ns == Ns::A
+                        && matches!(
+                            f.local.as_str(),
+                            "srgbClr" | "sysClr" | "schemeClr" | "prstClr" | "scrgbClr" | "hslClr"
+                        )
+                }) && e.local != "alpha" =>
+            {
+                let n = self.stack.len();
+                let slot = match n.checked_sub(2).and_then(|i| self.stack.get(i)) {
+                    Some(f) if f.ns == Ns::A && f.local == "solidFill" => self.fill_slot(2),
+                    _ => self.fill_slot(1),
+                };
+                if let Some(slot) = slot {
+                    self.set_fill(slot, Fill::Unknown);
                 }
             }
             (Ns::A, "br") => self.out.push('\n'),
@@ -774,6 +1177,50 @@ impl Handler for OfficeText<'_> {
                 let len = self.out.len();
                 if let Some(top) = self.alt.last_mut() {
                     top.2 = Some(len);
+                }
+            }
+            _ => {}
+        }
+        // Slide drawing state for the text-colour check.
+        match (e.ns, e.local) {
+            (Ns::P, "sp") => self.shape_fill.push(None),
+            (Ns::P, "pic" | "graphicFrame") => self.slide_drawn = true,
+            // A theme fill style on a shape without its own fill.
+            (Ns::A, "fillRef") if self.in_elem(Ns::P, "style") => {
+                if e.attr("idx").is_some_and(|v| v != "0") {
+                    if let Some(top) = self.shape_fill.last_mut() {
+                        if top.is_none() {
+                            *top = Some(Fill::Unknown);
+                            self.slide_drawn = true;
+                        }
+                    }
+                }
+            }
+            // Only the first background fill style of a theme is solid.
+            (Ns::P, "bgRef") if e.attr("idx") != Some("1001") => {
+                self.slide_bg = Some(Fill::Unknown);
+                self.bg_ref_other = true;
+            }
+            _ => {}
+        }
+        // Text held in attributes: hyperlink tooltips (DOCX, DrawingML),
+        // document variables (DOCX settings), pivot cache values (XLSX).
+        match (e.ns, e.local) {
+            (Ns::W, "hyperlink") | (Ns::A, "hlinkClick" | "hlinkHover" | "hlinkMouseOver") => {
+                if let Some(v) = e.attr("tooltip") {
+                    self.attr_line("tooltip: ", v, cx);
+                }
+            }
+            (Ns::W, "docVar") => {
+                if let Some(v) = e.attr("val") {
+                    let name = e.attr("name").unwrap_or("");
+                    self.attr_line(&format!("document variable {}: ", name.trim()), v, cx);
+                }
+            }
+            (Ns::S, "s" | "cacheField") if self.pivot_cache => {
+                let k = if e.local == "s" { "v" } else { "name" };
+                if let Some(v) = e.attr(k) {
+                    self.attr_line("", v, cx);
                 }
             }
             _ => {}
@@ -862,6 +1309,9 @@ impl Handler for OfficeText<'_> {
                 self.out.push(' ');
             }
             (Ns::P, "grpSp") => self.group_depth = self.group_depth.saturating_sub(1),
+            (Ns::P, "sp") => {
+                self.shape_fill.pop();
+            }
             (Ns::Mc, "Choice") => {
                 if let Some(top) = self.alt.last_mut() {
                     let start = floor_char_boundary(&self.out, top.1);
@@ -1053,6 +1503,7 @@ fn office_text(
     location: String,
     profile: Profile,
     styles: &Styles,
+    look: SlideLook,
     cx: &mut Ctx<'_>,
 ) -> Result<(String, usize), MediaError> {
     let Some(i) = archive.find(part) else {
@@ -1061,7 +1512,10 @@ fn office_text(
     let data = archive.read(i, cx)?;
     let mut h = OfficeText::new(part, location, profile, styles);
     h.max_out = cx.text_room();
+    h.slide_drawn = look.drawn;
+    h.look = look;
     xml::walk(&data, part, true, cx, &mut h)?;
+    h.finish_slide(cx);
     cx.use_text(h.out.len());
     Ok((h.out, h.deleted_chars))
 }
@@ -1759,8 +2213,15 @@ pub(crate) fn extract(
                 Some(p) => read_styles(archive, p, cx)?,
                 None => Styles::default(),
             };
-            let (body, d) =
-                office_text(archive, &main, "body".into(), Profile::Generic, &styles, cx)?;
+            let (body, d) = office_text(
+                archive,
+                &main,
+                "body".into(),
+                Profile::Generic,
+                &styles,
+                SlideLook::default(),
+                cx,
+            )?;
             deleted += d;
             sections.push(Section::text("body", body, embedded(&main, None)));
             done.insert(main.to_ascii_lowercase());
@@ -1785,6 +2246,7 @@ pub(crate) fn extract(
                         file.clone(),
                         Profile::Generic,
                         &styles,
+                        SlideLook::default(),
                         cx,
                     )?;
                     deleted += d;
@@ -2002,6 +2464,7 @@ pub(crate) fn extract(
                 cx: pres.size.0,
                 cy: pres.size.1,
             };
+            let mut looks: HashMap<String, SlideLook> = HashMap::new();
             for (n, rid) in pres.ids.iter().enumerate() {
                 cx.deadline.check("document:slide")?;
                 let Some(target) = main_rels
@@ -2014,6 +2477,7 @@ pub(crate) fn extract(
                 if !done.insert(target.to_ascii_lowercase()) {
                     continue;
                 }
+                let look = slide_look(archive, &all_rels, &target, &mut looks, cx)?;
                 let page = Some(n as u32 + 1);
                 let (t, _) = office_text(
                     archive,
@@ -2021,6 +2485,7 @@ pub(crate) fn extract(
                     format!("slide {}", n + 1),
                     profile,
                     &empty_styles,
+                    look.clone(),
                     cx,
                 )?;
                 sections.push(Section::text(
@@ -2042,6 +2507,7 @@ pub(crate) fn extract(
                         format!("slide {} notes", n + 1),
                         Profile::Generic,
                         &empty_styles,
+                        SlideLook::default(),
                         cx,
                     )?;
                     sections.push(Section::text(
@@ -2057,6 +2523,7 @@ pub(crate) fn extract(
     // Every remaining XML part (incl. SVG), sorted by name; repeated lines
     // (template prompts) once.
     let mut seen_lines: HashSet<String> = HashSet::new();
+    let mut cell_values: Option<HashSet<String>> = None;
     let mut meta = String::new();
     let mut parts: Vec<(usize, String)> = archive
         .entries
@@ -2107,6 +2574,32 @@ pub(crate) fn extract(
         xml::walk(&data, &name, true, cx, &mut h)?;
         cx.use_text(h.out.len());
         deleted += h.deleted_chars;
+        if h.pivot_cache {
+            // Pivot cache values that are also cell text (or other text
+            // read so far) are not repeated.
+            let known = match cell_values.take() {
+                Some(k) => k,
+                None => {
+                    let set: HashSet<String> = sections
+                        .iter()
+                        .flat_map(|s| s.chunks.iter())
+                        .flat_map(|c| c.text.split(['\t', '\n']))
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                        .collect();
+                    // The set copies text already held: charged like it.
+                    cx.hold(set.iter().map(|v| v.len() + 48).sum())?;
+                    set
+                }
+            };
+            h.out = h
+                .out
+                .lines()
+                .filter(|l| !known.contains(l.trim()))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            cell_values = Some(known);
+        }
         let text = dedupe_lines(&h.out, &mut seen_lines);
         let _ = file;
         sections.push(Section::text(short(&name), text, embedded(&name, None)));

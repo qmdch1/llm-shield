@@ -9,7 +9,9 @@
 //!   it belongs to (body, tables, text boxes, headers / footers, foot- /
 //!   endnotes, memos, hidden comments), UTF-16 with the control characters
 //!   of the spec (char / inline / extended controls) mapped or skipped;
-//!   equation scripts and form-object strings.
+//!   equation scripts and form-object strings; the descriptions
+//!   (alternative text, 개체 설명문) of pictures, drawings, tables and
+//!   equations.
 //! * Hidden text: character shapes smaller than 2 pt (base size x relative
 //!   size), squeezed below 10 % width, or white without shading are
 //!   `doc.hidden_text`; hidden comments (숨은 설명) `doc.hidden_content`.
@@ -52,6 +54,14 @@ const CTRL_ENDNOTE: u32 = chid(b"en  ");
 const CTRL_HYPERLINK: u32 = chid(b"%hlk");
 const CTRL_TABLE: u32 = chid(b"tbl ");
 const CTRL_DRAWING: u32 = chid(b"gso ");
+const CTRL_EQUATION: u32 = chid(b"eqed");
+/// Offset of the description (개체 설명문, a WORD length and UTF-16 text)
+/// in the common object properties of a control header (spec table
+/// "개체 공통 속성": ctrl id, attributes, vertical / horizontal offset,
+/// width, height, z-order, four 16-bit margins, instance id, page-break
+/// prevention; 46 + 2 len bytes in all). Written from version 5.0.0.5.
+const OBJECT_DESCRIPTION_AT: usize = 44;
+const VERSION_WITH_DESCRIPTION: u32 = 0x0500_0005;
 
 /// One record.
 #[derive(Debug, Clone, Copy)]
@@ -560,6 +570,25 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
                 }
                 TAG_CTRL_HEADER => {
                     let id = u32_at(r.data, 0).unwrap_or(0);
+                    // The description (alternative text) of a picture,
+                    // drawing, table or equation.
+                    if matches!(id, CTRL_DRAWING | CTRL_TABLE | CTRL_EQUATION)
+                        && version >= VERSION_WITH_DESCRIPTION
+                    {
+                        if let Some((desc, _)) = wstr(r.data, OBJECT_DESCRIPTION_AT) {
+                            let desc = desc.trim();
+                            if !desc.is_empty() {
+                                flush(pending.take(), &runs, &shapes, &mut out, cx);
+                                let cap = cx.cfg.max_text_bytes.saturating_mul(4);
+                                let dst = out.get(bucket);
+                                if dst.len() <= cap {
+                                    dst.push_str("alt: ");
+                                    dst.push_str(desc);
+                                    dst.push('\n');
+                                }
+                            }
+                        }
+                    }
                     if id == CTRL_HYPERLINK {
                         if let Some((cmd, _)) = wstr(r.data, 9) {
                             let target = super::hwp_command_target(&cmd);

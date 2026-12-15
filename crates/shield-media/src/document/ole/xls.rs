@@ -30,7 +30,10 @@
 
 use std::collections::BTreeMap;
 
-use super::{blips, local_path, ocr_pictures, refuse, u16_at, u32_at, Ole};
+use super::{
+    blips, descriptions_section, local_path, ocr_pictures, refuse, shape_descriptions, u16_at,
+    u32_at, Ole,
+};
 use crate::document::{Ctx, Doc, Section};
 use crate::{MediaError, MediaKind, Severity, TextSource};
 
@@ -369,6 +372,7 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
     let mut palette: Vec<u32> = Vec::new();
     let mut names = String::new();
     let mut drawing_group: Vec<u8> = Vec::new();
+    let mut drawings: Vec<u8> = Vec::new();
     let mut imdata: Vec<Vec<u8>> = Vec::new();
     let mut i = 1usize;
     while i < recs.len() {
@@ -814,6 +818,18 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
                         comments.push_str(&format!("[{name}] comment by {author}:\n"));
                     }
                 }
+                // Sheet drawings (MsoDrawing): their shapes' descriptions.
+                0x00EC => {
+                    let mut f = Frags::new(&recs, j - 1);
+                    let before = drawings.len();
+                    while let Some(b) = f.u8() {
+                        if drawings.len() >= 64 << 20 {
+                            break;
+                        }
+                        drawings.push(b);
+                    }
+                    cx.hold(drawings.len() - before)?;
+                }
                 0x01B6 => {
                     // TXO: text in the first CONTINUE record(s).
                     let cch = usize::from(u16_at(d, 10).unwrap_or(0));
@@ -911,6 +927,9 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
     let mut f = Section::text("formula strings", formula_text, src("Workbook"));
     f.forward = false;
     sections.push(f);
+    let list = shape_descriptions(&drawings, "Workbook drawings", cx)?;
+    drop(drawings);
+    sections.push(descriptions_section(&list, "Workbook"));
     let has_text = sections.iter().filter(|s| s.forward).any(|s| !s.is_empty());
     let mut pictures = blips(&drawing_group, 64, cx)?;
     pictures.extend(imdata.into_iter().map(std::borrow::Cow::Owned));

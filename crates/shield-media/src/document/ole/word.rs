@@ -25,9 +25,14 @@
 //!   does not read, is Medium); deleted revision text is counted as
 //!   `doc.tracked_deletions`. Styles are not resolved.
 //! * Pictures: PNG / JPEG BLIPs in the `Data` and `WordDocument` streams
-//!   are OCR'd.
+//!   are OCR'd; the descriptions (alternative text) of pictures and
+//!   drawing objects (`DggInfo`) and the comment authors
+//!   (`GrpXstAtnOwners`) are extracted (Word 97 and later).
 
-use super::{blips, i32_at, local_path, ocr_pictures, refuse, u16_at, u32_at, Ole};
+use super::{
+    blips, descriptions_section, i32_at, local_path, ocr_pictures, refuse, shape_descriptions,
+    u16_at, u32_at, utf16le, Ole,
+};
 use crate::document::{rtf, Ctx, Doc, Section};
 use crate::{MediaError, MediaKind, Severity, TextSource};
 
@@ -641,6 +646,42 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
             units: None,
             sections,
         });
+    }
+    // Comment authors (GrpXstAtnOwners, FibRgFcLcb97 pair 36): Xsts, a
+    // 16-bit count and that many UTF-16 characters each.
+    let (fc_own, lcb_own) = pair(36);
+    if let Some(own) = table.get(fc_own..fc_own.saturating_add(lcb_own)) {
+        let mut names: Vec<String> = Vec::new();
+        let mut at = 0usize;
+        while let Some(n) = u16_at(own, at) {
+            cx.tick("doc:authors")?;
+            let Some(s) = own.get(at + 2..at + 2 + 2 * usize::from(n)) else {
+                break;
+            };
+            let name = utf16le(s).trim().to_string();
+            if !name.is_empty() && !names.contains(&name) && cx.text_room() > name.len() {
+                cx.use_text(name.len());
+                names.push(name);
+            }
+            at += 2 + 2 * usize::from(n);
+        }
+        if !names.is_empty() {
+            sections.push(Section::text(
+                "comment authors",
+                names.join("\n"),
+                TextSource::Embedded {
+                    page: None,
+                    part: "GrpXstAtnOwners".into(),
+                },
+            ));
+        }
+    }
+    // Shape descriptions (alternative text) in the drawing data
+    // (DggInfo, FibRgFcLcb97 pair 50).
+    let (fc_dgg, lcb_dgg) = pair(50);
+    if let Some(dgg) = table.get(fc_dgg..fc_dgg.saturating_add(lcb_dgg)) {
+        let list = shape_descriptions(dgg, "DggInfo", cx)?;
+        sections.push(descriptions_section(&list, "DggInfo"));
     }
     let data = ole.read_opt("Data", cx)?.unwrap_or_default();
     let mut pictures = blips(&data, 64, cx)?;

@@ -369,6 +369,118 @@ pub(crate) fn blips<'a>(
     Ok(out)
 }
 
+/// `wzDescription` (MS-ODRAW 2.3.4.2): a shape's alternative text.
+const PID_DESCRIPTION: u16 = 0x0381;
+/// Most shape descriptions read per stream.
+const MAX_DESCRIPTIONS: usize = 10_000;
+
+/// The alternative text of every shape in OfficeArt drawing data (DOC
+/// `DggInfo`, PPT drawings, XLS `MsoDrawing`): the `wzDescription`
+/// property of every property table (`OfficeArtFOPT` 0xF00B, secondary
+/// 0xF121, tertiary 0xF122; version 3, instance = property count, then
+/// 6-byte entries and the complex data of the complex ones in entry
+/// order), a null-terminated UTF-16 string. Records are found by their
+/// headers wherever they are nested; a table whose complex data does not
+/// fit its record is skipped. Text is charged to the document's text
+/// budget; more than [`MAX_DESCRIPTIONS`] are signalled.
+pub(crate) fn shape_descriptions(
+    b: &[u8],
+    what: &str,
+    cx: &mut Ctx<'_>,
+) -> Result<Vec<String>, MediaError> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 8 <= b.len() {
+        if i.is_multiple_of(4096) {
+            cx.tick("ole:shapes")?;
+        }
+        let ver_inst = u16_at(b, i).unwrap_or(0);
+        let typ = u16_at(b, i + 2).unwrap_or(0);
+        if ver_inst & 0x0F != 3 || !matches!(typ, 0xF00B | 0xF121 | 0xF122) {
+            i += 1;
+            continue;
+        }
+        let n = usize::from(ver_inst >> 4);
+        let len = u32_at(b, i + 4).unwrap_or(0) as usize;
+        let end = i.saturating_add(8).saturating_add(len);
+        let Some(body) = b.get(i + 8..end) else {
+            i += 1;
+            continue;
+        };
+        let Some(complex_at) = n.checked_mul(6).filter(|&c| c <= body.len()) else {
+            i += 1;
+            continue;
+        };
+        // Walk the entries; complex data follows them in entry order.
+        let mut at = complex_at;
+        let mut found: Option<(usize, usize)> = None;
+        let mut fits = true;
+        for k in 0..n {
+            let opid = u16_at(body, k * 6).unwrap_or(0);
+            let op = u32_at(body, k * 6 + 2).unwrap_or(0) as usize;
+            if opid & 0x8000 == 0 {
+                continue;
+            }
+            let Some(next) = at.checked_add(op).filter(|&e| e <= body.len()) else {
+                fits = false;
+                break;
+            };
+            if opid & 0x3FFF == PID_DESCRIPTION {
+                found = Some((at, next));
+            }
+            at = next;
+        }
+        if !fits {
+            i += 1;
+            continue;
+        }
+        if let Some((a, z)) = found {
+            let units = body[a..z].as_chunks::<2>().0;
+            let len = units
+                .iter()
+                .position(|c| c == &[0, 0])
+                .unwrap_or(units.len());
+            let text = utf16le(&body[a..a + 2 * len]);
+            let text = text.trim();
+            if !text.is_empty() {
+                if out.len() >= MAX_DESCRIPTIONS {
+                    cx.content_not_read(
+                        what,
+                        &format!("shape descriptions beyond the first {MAX_DESCRIPTIONS}"),
+                    );
+                    break;
+                }
+                if cx.text_room() < text.len() {
+                    cx.content_not_read(what, "shape descriptions beyond the text budget");
+                    break;
+                }
+                cx.use_text(text.len());
+                out.push(text.to_string());
+            }
+        }
+        i = end;
+    }
+    Ok(out)
+}
+
+/// A section of shape descriptions (`alt: ...` lines).
+pub(crate) fn descriptions_section(list: &[String], part: &str) -> Section {
+    let mut t = String::new();
+    for d in list {
+        t.push_str("alt: ");
+        t.push_str(d);
+        t.push('\n');
+    }
+    Section::text(
+        "picture and shape descriptions",
+        t,
+        TextSource::Embedded {
+            page: None,
+            part: part.to_string(),
+        },
+    )
+}
+
 /// The metafile of an EMF / WMF / PICT BLIP: UID(s), a 34-byte
 /// `OfficeArtMetafileHeader` (uncompressed size, bounds, size, saved size,
 /// compression 0 = deflate / 0xFE = none, filter), then the data.

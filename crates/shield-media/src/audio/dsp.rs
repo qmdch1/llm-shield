@@ -307,14 +307,32 @@ impl Vad {
         self.voiced[a..b].iter().filter(|&&v| v).count() as f32 * 0.02
     }
 
+    /// The sample range `[a - tol, b + tol)` widened outwards to whole
+    /// frames: what [`Vad::uncovered`] counts as covered by the span
+    /// `(a, b)`. Empty (`lo >= hi`) when `b + tol <= a - tol`.
+    pub fn frame_bounds(a: usize, b: usize, tol: usize) -> (usize, usize) {
+        let lo = a.saturating_sub(tol) / VAD_FRAME * VAD_FRAME;
+        let hi = b
+            .saturating_add(tol)
+            .div_ceil(VAD_FRAME)
+            .saturating_mul(VAD_FRAME);
+        (lo, hi)
+    }
+
+    /// A map of `frames` (true = voiced) for tests of the window logic.
+    #[cfg(test)]
+    pub fn from_frames(frames: Vec<bool>) -> Self {
+        Self { voiced: frames }
+    }
+
     /// Voiced seconds farther than `tol` samples from every `(start, end)`
     /// span, and up to four of those stretches (`"a-b s"`, >= 0.3 s).
     pub fn uncovered(&self, spans: &[(usize, usize)], tol: usize) -> (f32, Vec<String>) {
         let n = self.voiced.len();
         let mut covered = vec![false; n];
         for &(a, b) in spans {
-            let lo = a.saturating_sub(tol) / VAD_FRAME;
-            let hi = (b.saturating_add(tol)).div_ceil(VAD_FRAME).min(n);
+            let (lo, hi) = Self::frame_bounds(a, b, tol);
+            let (lo, hi) = (lo / VAD_FRAME, (hi / VAD_FRAME).min(n));
             if lo < hi {
                 covered[lo..hi].iter_mut().for_each(|c| *c = true);
             }

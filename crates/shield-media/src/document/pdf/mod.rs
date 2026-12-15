@@ -162,19 +162,32 @@ const TEXT_KEYS: &[&[u8]] = &[
     b"RC",
 ];
 
+/// Most annotations read per page; more are signalled
+/// (`doc.text_truncated`). Proposed configuration key:
+/// `inbound.media.inspect.document.max_pdf_annotations`.
+const MAX_ANNOTS_PER_PAGE: usize = 10_000;
+/// Most appearance states (normal appearance streams) read per annotation.
+const MAX_APPEARANCES: usize = 16;
+/// Most form field nodes read per document.
+const MAX_FIELDS: usize = 50_000;
+/// Most choice options read per form field.
+const MAX_OPTIONS: usize = 1000;
+/// Most bookmarks (outline items) read per document.
+const MAX_BOOKMARKS: usize = 10_000;
+/// Deepest form field / bookmark nesting read.
+const MAX_TREE_DEPTH: usize = 32;
+
 /// Structural risk scan over every object definition.
 fn scan_structure(store: &Store<'_>, cx: &mut Ctx<'_>) -> Result<(), MediaError> {
     let mut links = 0usize;
     for e in &store.entries {
         cx.tick("pdf:structure")?;
         let mut stack: Vec<&Obj> = vec![&e.obj];
-        let mut nodes = 0usize;
         let id = format!("obj {}", e.num);
+        // Every node is scanned: the parsed objects are bounded by the
+        // parsed-memory budget, the deadline bounds the time.
         while let Some(o) = stack.pop() {
-            nodes += 1;
-            if nodes > 100_000 {
-                break;
-            }
+            cx.tick("pdf:structure")?;
             match o {
                 Obj::Array(a) => stack.extend(a.iter()),
                 Obj::Dict(d) => {
@@ -637,7 +650,16 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, bytes: &[u8], offset: usize) -> Result<D
             .as_array()
             .map(<[Obj]>::to_vec)
             .unwrap_or_default();
-        for ao in list.iter().take(10_000) {
+        if list.len() > MAX_ANNOTS_PER_PAGE {
+            cx.content_not_read(
+                &location,
+                &format!(
+                    "{} annotations beyond the first {MAX_ANNOTS_PER_PAGE}",
+                    list.len() - MAX_ANNOTS_PER_PAGE
+                ),
+            );
+        }
+        for ao in list.iter().take(MAX_ANNOTS_PER_PAGE) {
             cx.tick("pdf:annots")?;
             if let Some(i) = store.ref_index(ao) {
                 if !visited_dicts.insert(i) {
@@ -684,13 +706,40 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, bytes: &[u8], offset: usize) -> Result<D
                         .map(|d| d.0.iter().filter_map(|(_, v)| store.ref_index(v)).collect())
                         .unwrap_or_default(),
                 };
-                for i in streams.into_iter().take(16) {
+                if streams.len() > MAX_APPEARANCES {
+                    cx.content_not_read(
+                        &location,
+                        &format!("annotation appearance states beyond the first {MAX_APPEARANCES}"),
+                    );
+                }
+                for i in streams.into_iter().take(MAX_APPEARANCES) {
                     if store.entries[i].stream.is_none() || !env.interpreted.borrow_mut().insert(i)
                     {
                         continue;
                     }
-                    let Ok(Content::Data(data)) = store.stream(i, cx) else {
-                        continue;
+                    let data = match store.stream(i, cx) {
+                        Ok(Content::Data(data)) => data,
+                        Ok(Content::Image { codec, .. }) => {
+                            cx.content_not_read(
+                                &location,
+                                &format!("an annotation appearance encoded with {codec}"),
+                            );
+                            continue;
+                        }
+                        Err(StreamError::Unsupported(f)) => {
+                            cx.content_not_read(
+                                &location,
+                                &format!("an annotation appearance with filter {f}"),
+                            );
+                            continue;
+                        }
+                        Err(StreamError::TooLarge) => {
+                            cx.content_not_read(
+                                &location,
+                                "an annotation appearance over the stream limit",
+                            );
+                            continue;
+                        }
                     };
                     let res: &Dict = store.entries[i]
                         .dict()
@@ -744,8 +793,19 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, bytes: &[u8], offset: usize) -> Result<D
         let mut count = 0usize;
         while let Some((o, depth)) = stack.pop() {
             count += 1;
-            if count > 50_000 || depth > 32 {
+            if count > MAX_FIELDS {
+                cx.content_not_read(
+                    "form fields",
+                    &format!("form fields beyond the first {MAX_FIELDS}"),
+                );
                 break;
+            }
+            if depth > MAX_TREE_DEPTH {
+                cx.content_not_read(
+                    "form fields",
+                    &format!("form fields nested deeper than {MAX_TREE_DEPTH}"),
+                );
+                continue;
             }
             cx.tick("pdf:fields")?;
             if let Some(i) = store.ref_index(&o) {
@@ -776,7 +836,16 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, bytes: &[u8], offset: usize) -> Result<D
                 }
             }
             if let Some(opt) = store.get_in(fd, b"Opt").as_array() {
-                for x in opt.iter().take(1000) {
+                if opt.len() > MAX_OPTIONS {
+                    cx.content_not_read(
+                        "form fields",
+                        &format!(
+                            "{} choice options beyond the first {MAX_OPTIONS} of a field",
+                            opt.len() - MAX_OPTIONS
+                        ),
+                    );
+                }
+                for x in opt.iter().take(MAX_OPTIONS) {
                     match store.deref(x) {
                         Obj::Str(s) => line.push(text_string(s)),
                         Obj::Array(pair) => {
@@ -810,17 +879,30 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, bytes: &[u8], offset: usize) -> Result<D
             .unwrap_or_default();
         let mut seen = HashSet::new();
         while let Some((o, depth)) = stack.pop() {
-            if seen.len() > 10_000 || depth > 32 {
-                break;
-            }
             cx.tick("pdf:outlines")?;
-            let Some(i) = store.ref_index(&o) else {
-                continue;
-            };
-            if !seen.insert(i) {
+            // Outline items are indirect objects; a direct one is read too
+            // (it cannot form a cycle: it is a tree inside its parent).
+            if let Some(i) = store.ref_index(&o) {
+                if seen.contains(&i) {
+                    continue;
+                }
+                if seen.len() >= MAX_BOOKMARKS {
+                    cx.content_not_read(
+                        "bookmarks",
+                        &format!("bookmarks beyond the first {MAX_BOOKMARKS}"),
+                    );
+                    break;
+                }
+                seen.insert(i);
+                visited_dicts.insert(i);
+            }
+            if depth > MAX_TREE_DEPTH {
+                cx.content_not_read(
+                    "bookmarks",
+                    &format!("bookmarks nested deeper than {MAX_TREE_DEPTH}"),
+                );
                 continue;
             }
-            visited_dicts.insert(i);
             let Some(item) = store.dict(&o) else { continue };
             if let Some(t) = store.get_in(item, b"Title").as_str() {
                 bookmarks.push_str(&"  ".repeat(depth.min(8)));

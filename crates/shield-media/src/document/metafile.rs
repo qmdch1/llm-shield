@@ -35,8 +35,11 @@
 //!
 //! Limits: [`MAX_RECORDS`] records per metafile (all nesting levels),
 //! [`MAX_RECORD_BYTES`] per record, [`MAX_NESTING`], at most
-//! [`MAX_BITMAPS`] bitmaps per metafile and [`MAX_TEXT`] bytes of text;
-//! the deadline is checked inside every record loop. Malformed records end
+//! [`MAX_BITMAPS`] bitmaps per metafile and [`MAX_TEXT`] bytes of text,
+//! charged to the document's text budget (a string is decoded only as far
+//! as that budget reaches, however many text records point at it); the
+//! deadline is checked inside every record loop, and per string of a
+//! multi-string text record. Handle-table slots are found without a scan. Malformed records end
 //! the walk (what was read so far is kept and the cut is reported).
 
 use encoding_rs::Encoding;
@@ -291,6 +294,32 @@ impl Reader<'_, '_> {
         }
     }
 
+    /// Whether no more text can be kept ([`MAX_TEXT`] per metafile, the
+    /// document's text budget): further text records are not decoded
+    /// (reported once).
+    fn text_full(&mut self) -> bool {
+        let full = self.room() == 0;
+        if full {
+            self.problem("text beyond the text budget not read".into());
+        }
+        full
+    }
+
+    /// Bytes of text that can still be kept.
+    fn room(&self) -> usize {
+        MAX_TEXT
+            .saturating_sub(self.out.text.len())
+            .min(self.cx.text_room())
+    }
+
+    /// The part of a string's bytes worth decoding: at most two bytes
+    /// per byte of text that can still be kept (a decoded character
+    /// takes at least one byte), so that a long string is never decoded
+    /// beyond the budget, however often it is referenced.
+    fn decodable<'b>(&self, raw: &'b [u8]) -> &'b [u8] {
+        &raw[..raw.len().min(self.room().saturating_mul(2))]
+    }
+
     /// Records a text run and classifies how it is drawn.
     fn text(&mut self, s: &str, look: Look, frame: Option<Rect>, painted: bool) {
         let s: String = s.chars().filter(|c| *c != '\0').collect();
@@ -298,8 +327,18 @@ impl Reader<'_, '_> {
         if n == 0 {
             return;
         }
-        if self.out.text.len() + s.len() < MAX_TEXT {
-            self.out.text.push_str(s.trim_end());
+        let kept = s.trim_end();
+        let room = self.room();
+        let cut = if kept.len() < room {
+            kept.len()
+        } else {
+            self.problem("text beyond the text budget not read".into());
+            super::floor_char_boundary(kept, room.saturating_sub(1))
+        };
+        if cut > 0 {
+            // Charged to the document's text budget like other parts.
+            self.cx.use_text(cut + 1);
+            self.out.text.push_str(&kept[..cut]);
             self.out.text.push('\n');
         }
         let loc = self.loc.clone();
@@ -696,7 +735,9 @@ impl Reader<'_, '_> {
                 let n = le32(rec, 36).unwrap_or(0) as usize;
                 for k in 0..n.min(4096) {
                     let at = 40 + k * 40;
-                    if at + 40 > rec.len() {
+                    // Every string may point at the same characters: each
+                    // counts as a record (deadline, record limit).
+                    if at + 40 > rec.len() || !self.tick()? {
                         break;
                     }
                     let look = self.emf_look(st, rec, at);
@@ -710,7 +751,11 @@ impl Reader<'_, '_> {
                 let at: usize = if opts & 0x100 != 0 { 36 } else { 52 };
                 let small = opts & 0x200 != 0;
                 let bytes = if small { n } else { n.saturating_mul(2) };
-                if let Some(raw) = rec.get(at..at.saturating_add(bytes)) {
+                if let Some(raw) = rec
+                    .get(at..at.saturating_add(bytes))
+                    .filter(|_| !self.text_full())
+                {
+                    let raw = self.decodable(raw);
                     let s = if small {
                         self.decode8(raw, st.dc.font_charset)
                     } else {
@@ -787,6 +832,10 @@ impl Reader<'_, '_> {
             self.out.glyph_indices += n;
             return;
         }
+        if self.text_full() {
+            return;
+        }
+        let raw = self.decodable(raw);
         let s = if wide {
             utf16(raw)
         } else {
@@ -910,7 +959,10 @@ impl Reader<'_, '_> {
                 let Some(raw) = d.get(28..28usize.saturating_add(n.saturating_mul(2))) else {
                     return Ok(());
                 };
-                let s = utf16(raw);
+                if self.text_full() {
+                    return Ok(());
+                }
+                let s = utf16(self.decodable(raw));
                 let look = self.plus_look(st, flags, brush);
                 self.text(&s, look, None, st.painted);
             }
@@ -926,7 +978,10 @@ impl Reader<'_, '_> {
                     self.out.glyph_indices += n;
                     return Ok(());
                 }
-                let s = utf16(raw);
+                if self.text_full() {
+                    return Ok(());
+                }
+                let s = utf16(self.decodable(raw));
                 let look = self.plus_look(st, flags, brush);
                 self.text(&s, look, None, st.painted);
             }
@@ -1081,6 +1136,8 @@ struct Wmf {
     dc: Dc,
     saved: Vec<Dc>,
     objects: Vec<Option<Obj>>,
+    /// Free slots of `objects` (a creation takes the lowest, as GDI does).
+    free: std::collections::BTreeSet<usize>,
     bbox: Option<Rect>,
     painted: bool,
     /// EMF carried in `META_ESCAPE` comments (Office writes both).
@@ -1099,10 +1156,20 @@ impl Wmf {
     }
 
     fn create(&mut self, o: Obj) {
-        if let Some(slot) = self.objects.iter_mut().find(|s| s.is_none()) {
-            *slot = Some(o);
+        if let Some(i) = self.free.pop_first() {
+            if let Some(slot) = self.objects.get_mut(i) {
+                *slot = Some(o);
+            }
         } else if self.objects.len() < 65_535 {
             self.objects.push(Some(o));
+        }
+    }
+
+    fn delete(&mut self, i: usize) {
+        if let Some(s) = self.objects.get_mut(i) {
+            if s.take().is_some() {
+                self.free.insert(i);
+            }
         }
     }
 }
@@ -1125,6 +1192,7 @@ impl Reader<'_, '_> {
             dc: Dc::default(),
             saved: Vec::new(),
             objects: vec![None; n_objects],
+            free: (0..n_objects).collect(),
             bbox,
             painted: false,
             emf: Vec::new(),
@@ -1239,12 +1307,7 @@ impl Reader<'_, '_> {
                     _ => {}
                 }
             }
-            0x01F0 => {
-                let i = usize::from(le16(rec, 6).unwrap_or(u16::MAX));
-                if let Some(s) = st.objects.get_mut(i) {
-                    *s = None;
-                }
-            }
+            0x01F0 => st.delete(usize::from(le16(rec, 6).unwrap_or(u16::MAX))),
             0x0521 => {
                 // META_TEXTOUT: length, string (padded), y, x.
                 let n = usize::from(le16(rec, 6).unwrap_or(0));
@@ -1253,7 +1316,10 @@ impl Reader<'_, '_> {
                     return Ok(());
                 };
                 let at = 8 + n.next_multiple_of(2);
-                let s = self.decode8(raw, st.dc.font_charset);
+                if self.text_full() {
+                    return Ok(());
+                }
+                let s = self.decode8(self.decodable(raw), st.dc.font_charset);
                 let look = self.wmf_look(st, pt(at), None);
                 self.text(&s, look, st.frame(), st.painted);
             }
@@ -1270,7 +1336,10 @@ impl Reader<'_, '_> {
                     self.out.glyph_indices += n / 2;
                     return Ok(());
                 }
-                let s = self.decode8(raw, st.dc.font_charset);
+                if self.text_full() {
+                    return Ok(());
+                }
+                let s = self.decode8(self.decodable(raw), st.dc.font_charset);
                 let opaque = (opts & 0x0002 != 0).then_some(st.dc.bk_color);
                 let look = self.wmf_look(st, pt(6), opaque);
                 self.text(&s, look, st.frame(), st.painted);
@@ -1304,6 +1373,8 @@ impl Reader<'_, '_> {
                     if let Some(c) = d.get(34..34usize.saturating_add(chunk)) {
                         let budget = self.cx.stream_budget().min(MAX_RECORD_BYTES as u64) as usize;
                         if st.emf.len() + c.len() <= budget {
+                            // A copy held until it is read: charged.
+                            self.cx.charge(c.len() as u64)?;
                             st.emf.extend_from_slice(c);
                         }
                     }

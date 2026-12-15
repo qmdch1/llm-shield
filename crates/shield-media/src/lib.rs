@@ -254,7 +254,7 @@ impl MediaInspector {
                 Ok(())
             },
         )?;
-        let (ocr_chunks, frame_signals) = ocr::passes::finish(frames, page);
+        let (ocr_chunks, frame_signals) = ocr::passes::finish(frames, page, deadline)?;
         let mut extracted_text = prepared.metadata_text;
         extracted_text.extend(ocr_chunks);
         let mut signals = prepared.signals;

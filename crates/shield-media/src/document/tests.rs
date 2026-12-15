@@ -1897,7 +1897,7 @@ pub(super) fn hwp_para(level: u16, runs: &[(&str, u32)]) -> Vec<u8> {
 }
 
 /// A control header (`id` as written, e.g. b"tcmt") with extra data.
-fn hwp_ctrl(level: u16, id: &[u8; 4], extra: &[u8]) -> Vec<u8> {
+pub(super) fn hwp_ctrl(level: u16, id: &[u8; 4], extra: &[u8]) -> Vec<u8> {
     let v = u32::from_be_bytes(*id);
     let mut d = v.to_le_bytes().to_vec();
     d.extend_from_slice(extra);
@@ -2395,7 +2395,7 @@ fn xls_from_workbook(b: &[u8]) -> Vec<u8> {
     cfb_file(&[("/Workbook", b.to_vec())])
 }
 
-fn ppt_from_stream(b: &[u8]) -> Vec<u8> {
+pub(super) fn ppt_from_stream(b: &[u8]) -> Vec<u8> {
     cfb_file(&[("/PowerPoint Document", b.to_vec())])
 }
 
@@ -2483,7 +2483,7 @@ fn doc_real_files() {
     }
 }
 
-fn biff(typ: u16, data: &[u8]) -> Vec<u8> {
+pub(super) fn biff(typ: u16, data: &[u8]) -> Vec<u8> {
     let mut v = typ.to_le_bytes().to_vec();
     v.extend_from_slice(&(data.len() as u16).to_le_bytes());
     v.extend_from_slice(data);

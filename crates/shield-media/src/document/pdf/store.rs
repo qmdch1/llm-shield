@@ -373,17 +373,39 @@ impl<'a> Store<'a> {
             .collect();
         for si in stms {
             cx.tick("pdf:objstm")?;
-            let Ok(Content::Data(data)) = self.stream(si, cx) else {
-                continue;
-            };
             let d = self.entries[si].dict().cloned().unwrap_or_default();
             let n = d
                 .get(b"N")
                 .and_then(Obj::as_int)
                 .unwrap_or(0)
                 .clamp(0, 1_000_000) as usize;
+            let loc = format!("object stream obj {}", self.entries[si].num);
+            let data = match self.stream(si, cx) {
+                Ok(Content::Data(data)) => data,
+                Ok(Content::Image { codec, .. }) => {
+                    cx.content_not_read(&loc, &format!("{codec}-encoded: its {n} objects were"));
+                    continue;
+                }
+                Err(StreamError::Unsupported(f)) => {
+                    cx.content_not_read(&loc, &format!("filter {f}: its {n} objects were"));
+                    continue;
+                }
+                // Readers decode it: objects Shield cannot see are refused,
+                // as page contents over the limit are.
+                Err(StreamError::TooLarge) => {
+                    return Err(MediaError::too_large(
+                        "decompressed_bytes",
+                        cx.stream_budget(),
+                        cx.stream_budget().saturating_add(1),
+                    ))
+                }
+            };
             let first = d.get(b"First").and_then(Obj::as_int).unwrap_or(0).max(0) as usize;
             if first > data.len() {
+                cx.content_not_read(
+                    &loc,
+                    &format!("/First beyond the data: its {n} objects were"),
+                );
                 continue;
             }
             let mut lx = Lexer::new(&data[..first], 0);
@@ -395,6 +417,14 @@ impl<'a> Store<'a> {
                     }
                     _ => break,
                 }
+            }
+            let outside = pairs
+                .iter()
+                .filter(|&&(_, off)| first.checked_add(off).is_none_or(|a| a >= data.len()))
+                .count();
+            let missing = n - pairs.len() + outside;
+            if missing > 0 {
+                cx.content_not_read(&loc, &format!("damaged: {missing} of its {n} objects were"));
             }
             let offset = self.entries[si].offset;
             // Each member is parsed only up to the next member's offset (the

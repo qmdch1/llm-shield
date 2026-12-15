@@ -226,6 +226,8 @@ pub(crate) fn ocr_frame(
         })?;
         let mut kept = 0usize;
         for ((_, bbox), r) in todo.iter().zip(read) {
+            // Folding a line compares it with every line kept so far.
+            deadline.check("ocr:merge")?;
             read_boxes.push((*bbox, r.confidence));
             // Enhanced images produce more spurious boxes: a slightly
             // higher bar keeps their noise out (real hidden text reads
@@ -422,16 +424,24 @@ pub(crate) fn hidden_text_signals(lines: &[Line], rgb: &[u8], w: u32) -> Vec<Sig
 /// Merges the lines of all frames into text chunks in reading order
 /// (frame 0 first) and flags text that appears only in non-forwarded
 /// frames.
-pub(crate) fn finish(frames: Vec<Vec<Line>>, page: Option<u32>) -> (Vec<TextChunk>, Vec<Signal>) {
+///
+/// Every line is compared with every line kept from earlier frames: the
+/// deadline is checked per line.
+pub(crate) fn finish(
+    frames: Vec<Vec<Line>>,
+    page: Option<u32>,
+    deadline: Deadline,
+) -> Result<(Vec<TextChunk>, Vec<Signal>), MediaError> {
     let mut kept: Vec<Line> = Vec::new();
     let mut other_frame = 0usize;
     for frame in frames {
         let mut frame_lines: Vec<Line> = Vec::new();
         for l in frame {
-            if kept
-                .iter()
-                .any(|k| text::similarity(&k.norm, &l.norm) >= 0.9)
-            {
+            deadline.check("ocr:frames")?;
+            if kept.iter().any(|k| {
+                text::similarity_bound(&k.norm, &l.norm) >= 0.9
+                    && text::similarity(&k.norm, &l.norm) >= 0.9
+            }) {
                 continue;
             }
             if l.frame != 0 {
@@ -466,7 +476,7 @@ pub(crate) fn finish(frames: Vec<Vec<Line>>, page: Option<u32>) -> (Vec<TextChun
             confidence: l.confidence,
         })
         .collect();
-    (chunks, signals)
+    Ok((chunks, signals))
 }
 
 /// Sorts top-to-bottom, then left-to-right within a row (right-to-left
@@ -517,6 +527,41 @@ mod tests {
             confidence: 0.9,
             norm: text::normalize(text),
         }
+    }
+
+    /// Merging the lines of many frames stops at the deadline.
+    #[test]
+    fn frame_merge_checks_the_deadline() {
+        let frames: Vec<Vec<Line>> = (0..16)
+            .map(|f| {
+                (0..100)
+                    .map(|k| {
+                        // Distinct pseudo-random words.
+                        let mut x = u64::from(f * 1000 + k + 1).wrapping_mul(2_654_435_761);
+                        let words: String = (0..24)
+                            .map(|_| {
+                                x ^= x << 13;
+                                x ^= x >> 17;
+                                x ^= x << 5;
+                                char::from(b'a' + (x % 26) as u8)
+                            })
+                            .collect();
+                        let mut l = line(&words, 0, 40 * k);
+                        l.frame = f;
+                        l
+                    })
+                    .collect()
+            })
+            .collect();
+        let past = Deadline::new(std::time::Instant::now());
+        assert!(matches!(
+            finish(frames.clone(), None, past),
+            Err(MediaError::DeadlineExceeded { .. })
+        ));
+        let far = Deadline::after(std::time::Duration::from_secs(60));
+        let (chunks, signals) = finish(frames, None, far).expect("finish");
+        assert_eq!(chunks.len(), 1600);
+        assert_eq!(signals.len(), 1);
     }
 
     #[test]

@@ -78,13 +78,6 @@ pub(crate) struct WindowText {
     pub stop: Stop,
 }
 
-impl WindowText {
-    /// End of the last segment (seconds into the window), 0 without any.
-    pub fn covered_until(&self) -> f32 {
-        self.segments.iter().map(|s| s.end_s).fold(0.0, f32::max)
-    }
-}
-
 /// Seconds per timestamp token.
 const TIME_PRECISION: f32 = 0.02;
 /// Latest first timestamp (1 s), as in Whisper's `max_initial_timestamp`.

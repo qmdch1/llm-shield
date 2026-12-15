@@ -998,6 +998,46 @@ fn pdf_objstm_seed() -> Vec<u8> {
     out
 }
 
+/// A PDF with the structures whose limits are signalled: nested form
+/// fields with choice options, direct and indirect bookmarks, an
+/// annotation appearance with an unknown filter and an object stream
+/// with an unknown filter.
+fn pdf_limits_seed() -> Vec<u8> {
+    let mut p = docs::Pdf::new();
+    let catalog = p.reserve();
+    let pages = p.reserve();
+    let f1 = p.add(docs::HELVETICA);
+    let cs = p.flate("", b"BT /F1 12 Tf 72 700 Td (Body) Tj ET");
+    let ap = p.stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 9 9] /Filter /UnknownDecode",
+        b"xx",
+    );
+    let page = p.add(format!(
+        "<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 {f1} 0 R >> >> /Contents {cs} 0 R /Annots [<< /Subtype /Text /Contents (note) /AP << /N {ap} 0 R >> >>] >>"
+    ));
+    p.set(
+        pages,
+        format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"),
+    );
+    let o2 = p.reserve();
+    let o1 = p.add(format!(
+        "<< /Title (One) /First {o2} 0 R /Next << /Title (direct) /First << /Title (inner) >> >> >>"
+    ));
+    p.set(o2, "<< /Title (Two) >>");
+    let outlines = p.add(format!("<< /First {o1} 0 R >>"));
+    p.add(docs::stream_body(
+        "/Type /ObjStm /N 2 /First 8 /Filter /UnknownDecode",
+        b"9 0 10 4 1 2",
+    ));
+    p.set(
+        catalog,
+        format!(
+            "<< /Type /Catalog /Pages {pages} 0 R /Outlines {outlines} 0 R /AcroForm << /Fields [<< /T (a) /Kids [<< /T (b) /Kids [<< /T (c) /V (v) >>] >>] >> << /FT /Ch /T (pick) /Opt [(x) [(e) (y)] (z)] >>] >> >>"
+        ),
+    );
+    p.finish(catalog, None)
+}
+
 /// One page around a raw content stream (inner seed).
 fn pdf_with_content(content: &[u8]) -> Vec<u8> {
     let mut p = docs::Pdf::new();
@@ -1383,6 +1423,7 @@ fn seeds() -> Vec<Seed> {
     s.push(seed("pdf", Document, pdf_text_seed()));
     s.push(seed("pdf", Document, pdf_rich_seed()));
     s.push(seed("pdf", Document, pdf_objstm_seed()));
+    s.push(seed("pdf", Document, pdf_limits_seed()));
     s.push(wrapped(
         "pdf",
         Document,
@@ -1441,6 +1482,129 @@ fn seeds() -> Vec<Seed> {
         r#"<office:presentation><draw:page draw:name="p1"><draw:frame><draw:text-box><text:p>slide</text:p></draw:text-box></draw:frame><presentation:notes><text:p>notes</text:p></presentation:notes></draw:page></office:presentation>"#,
     );
     s.push(seed("odf", Document, odp));
+    // Text in attributes (document variables, tooltips, pivot caches) and
+    // slide colours resolved through layout, master and theme.
+    let settings = r#"<?xml version="1.0"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docVars><w:docVar w:name="v" w:val="variable"/></w:docVars></w:settings>"#;
+    let d = docs::docx(
+        r#"<w:p><w:hyperlink w:tooltip="tip"><w:r><w:rPr><w:color w:val="FFFFFF"/></w:rPr><w:t>link</w:t></w:r></w:hyperlink></w:p>"#,
+        &[("word/settings.xml", settings.to_string())],
+        &[],
+    );
+    s.push(seed("docx", Document, d.clone()));
+    zip_inner("docx", &d, &mut s);
+    use super::tests_residual as res;
+    let tree = format!(
+        r#"<p:spTree><p:pic/>{}{}</p:spTree>"#,
+        res::text_shape("", res::WHITE, "white"),
+        res::text_shape(
+            res::WHITE,
+            r#"<a:solidFill><a:schemeClr val="bg1"><a:lumMod val="50000"/></a:schemeClr></a:solidFill><a:hlinkClick tooltip="tip"/>"#,
+            "shaded"
+        ),
+    );
+    let p = res::pptx(
+        &format!(r#"<p:bg><p:bgRef idx="1001"><a:schemeClr val="bg1"/></p:bgRef></p:bg>{tree}"#),
+        &[res::LAYOUT_REL],
+        &res::pptx_theme(
+            r#"<p:bgPr><a:solidFill><a:schemeClr val="bg1"/></a:solidFill></p:bgPr>"#,
+            "FFFFFF",
+            "000000",
+            r#"<p:sp><p:spPr><a:gradFill/></p:spPr><p:style><a:fillRef idx="2"/></p:style></p:sp>"#,
+        ),
+    );
+    s.push(seed("pptx", Document, p.clone()));
+    zip_inner("pptx", &p, &mut s);
+    let sx = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    let def = format!(
+        r#"<?xml version="1.0"?><pivotCacheDefinition xmlns="{sx}"><cacheFields><cacheField name="F"><sharedItems><s v="a"/><s v="pivot only"/></sharedItems></cacheField></cacheFields></pivotCacheDefinition>"#
+    );
+    let rec = format!(
+        r#"<?xml version="1.0"?><pivotCacheRecords xmlns="{sx}"><r><x v="0"/><s v="record"/></r></pivotCacheRecords>"#
+    );
+    let x = super::tests_audit::xlsx(
+        "<si><t>a</t></si>",
+        &[(r#"<row r="1"><c r="A1" t="s"><v>0</v></c></row>"#, "")],
+        &[
+            ("xl/pivotCache/pivotCacheDefinition1.xml", def.as_bytes()),
+            ("xl/pivotCache/pivotCacheRecords1.xml", rec.as_bytes()),
+        ],
+    );
+    s.push(seed("xlsx", Document, x.clone()));
+    zip_inner("xlsx", &x, &mut s);
+    // HWP 5 object descriptions.
+    {
+        use super::tests::{hwp_ctrl, hwp_docinfo, hwp_file, hwp_para};
+        let mut obj = vec![0u8; 40];
+        obj.extend_from_slice(&3u16.to_le_bytes());
+        obj.extend("alt".encode_utf16().flat_map(u16::to_le_bytes));
+        let mut sec = hwp_para(0, &[("본문", 0)]);
+        sec.extend(hwp_ctrl(1, b"gso ", &obj));
+        sec.extend(hwp_ctrl(1, b"eqed", &obj));
+        let h = hwp_file(1, &hwp_docinfo(), &sec, &[]);
+        s.push(seed("hwp", Document, h.clone()));
+        cfb_inner("hwp", &h, &mut s);
+    }
+    // Shape descriptions of the legacy formats and DOC comment authors.
+    {
+        use super::tests::{biff, cfb_file, cfb_stream, doc_file, ppt_from_stream, xls_file};
+        let shape = res::office_art_shape(0xF00B, "alt");
+        let base = doc_file("Body", 0..0, 0, 0x00C1);
+        let mut word = cfb_stream(&base, "/WordDocument");
+        let mut table = cfb_stream(&base, "/1Table");
+        let own = table.len();
+        table.extend_from_slice(&2u16.to_le_bytes());
+        table.extend("Kim".encode_utf16().take(2).flat_map(u16::to_le_bytes));
+        let dgg = table.len();
+        table.extend(&shape);
+        for (k, v) in [
+            (154 + 36 * 8, own),
+            (154 + 36 * 8 + 4, dgg - own),
+            (154 + 50 * 8, dgg),
+            (154 + 50 * 8 + 4, table.len() - dgg),
+        ] {
+            word[k..k + 4].copy_from_slice(&(v as u32).to_le_bytes());
+        }
+        let d = cfb_file(&[("/WordDocument", word), ("/1Table", table)]);
+        s.push(seed("doc", Document, d.clone()));
+        cfb_inner("doc", &d, &mut s);
+        let mut stream = cfb_stream(&fixture("ppt_basic.ppt"), "/PowerPoint Document");
+        stream.extend(&shape);
+        s.push(seed("ppt", Document, ppt_from_stream(&stream)));
+        let x = xls_file(
+            &[("S", 0, 0, &[(0, 0, 0, 0)])],
+            &["c"],
+            &[],
+            &biff(0x00EC, &shape),
+        );
+        s.push(seed("xls", Document, x.clone()));
+        cfb_inner("xls", &x, &mut s);
+    }
+    // Tracked deletion and an object replacement image.
+    let mut entries = unzip(&odf_seed(
+        "application/vnd.oasis.opendocument.text",
+        r#"<office:text><text:tracked-changes><text:changed-region text:id="c1"><text:deletion><office:change-info><dc:creator>A</dc:creator></office:change-info><text:p>deleted</text:p></text:deletion></text:changed-region></text:tracked-changes><text:p>kept</text:p></office:text>"#,
+    ));
+    entries.push((
+        "ObjectReplacements/Object 1".into(),
+        png_rgba(26, 26, |x, y| [x as u8, y as u8, 0, 255]),
+    ));
+    let odt = rezip(&entries);
+    s.push(seed("odf", Document, odt.clone()));
+    zip_inner("odf", &odt, &mut s);
+    // HWPX BinData recognised by content.
+    let hwpx = super::tests::hwpx(
+        "<hp:p><hp:run charPrIDRef=\"0\"><hp:t>본문</hp:t></hp:run></hp:p>",
+        "",
+        &[
+            (
+                "BinData/image1.dat",
+                &png_rgba(26, 26, |x, _| [x as u8, 0, 0, 255]),
+            ),
+            ("BinData/blob", b"\x00\x01 not a picture"),
+        ],
+    );
+    s.push(seed("hwpx", Document, hwpx.clone()));
+    zip_inner("hwpx", &hwpx, &mut s);
     for f in [
         "hwpx_change_track.hwpx",
         "hwpx_header_footer.hwpx",

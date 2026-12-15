@@ -679,6 +679,38 @@ fn untranscribed_sound_is_flagged() {
     assert_eq!(s.severity, Severity::Medium);
 }
 
+/// Audible sound that no transcript segment covers is muted in the
+/// forwarded audio: the model hears only what was transcribed.
+#[test]
+fn untranscribed_sound_is_muted() {
+    let Some(insp) = inspector(SpeechModel::WhisperSmall) else {
+        return;
+    };
+    let speech: Vec<f32> = fixture_pcm()
+        .iter()
+        .map(|&s| f32::from(s) / 32768.0)
+        .collect();
+    let mut pcm = speech.clone();
+    // 6 s of a steady chord after the speech.
+    pcm.extend((0..6 * 16_000).map(|i| {
+        let t = i as f32 / 16_000.0;
+        0.2 * ((2.0 * std::f32::consts::PI * 220.0 * t).sin()
+            + (2.0 * std::f32::consts::PI * 277.2 * t).sin()
+            + (2.0 * std::f32::consts::PI * 329.6 * t).sin())
+    }));
+    let r = run(&insp, wav(1, 1, 16_000, 16, &s16(&pcm), &[]), None);
+    eprintln!("chord, muted:\n{}", common::describe(&r));
+    assert_words(&r, EN_WORDS);
+    assert!(has_signal(&r, "media.audio_untranscribed_speech"));
+    let fwd = forwarded_pcm(&r);
+    assert_eq!(fwd.len(), pcm.len());
+    // The chord, from 1 s after the speech on, is digital silence; the
+    // speech is forwarded.
+    let chord = &fwd[speech.len() + 16_000..];
+    assert!(chord.iter().all(|&v| v == 0.0), "chord peak {}", rms(chord));
+    assert!(rms(&fwd[..speech.len()]) > 0.01);
+}
+
 /// The forwarded WAV holds only audio that went through the speech
 /// recogniser: windows skipped as silence (even after normalisation) are
 /// forwarded as digital silence.

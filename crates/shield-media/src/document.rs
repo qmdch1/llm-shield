@@ -39,16 +39,19 @@
 //!    scanned for objects, not only the latest cross-reference view);
 //!    every XML part of an OOXML / ODF package (body, headers / footers,
 //!    foot- / endnotes, comments, text boxes, `w:vanish` text, tracked
-//!    deletions, field codes, alt text, slide notes, cells incl. shared
-//!    strings and hidden sheets / rows / columns, defined names, document
-//!    properties); RTF text incl. `\v` hidden text and field codes; every
+//!    deletions, field codes, alt text, hyperlink tooltips, document
+//!    variables, slide notes, cells incl. shared strings and hidden
+//!    sheets / rows / columns, pivot cache values that are not cell text,
+//!    defined names, document properties); RTF text incl. `\v` hidden text and field codes; every
 //!    HWP 5 paragraph record (`BodyText/Section*`, whatever control holds
 //!    it) and every HWPX section / master page part, incl. memos, hidden
 //!    comments, form objects and equations (see `ole/hwp.rs`, `hwpx.rs`);
 //!    the whole DOC piece table (body, foot- / endnotes, headers /
 //!    footers, comments, text boxes, field codes; Word 6 / 95 8-bit text
-//!    in the code page of its language, fast-saved or not), XLS shared
-//!    strings (BIFF5: 8-bit cells in the `CODEPAGE` code page),
+//!    in the code page of its language, fast-saved or not; comment
+//!    authors), the descriptions (alternative text) of pictures and
+//!    drawing objects (DOC, XLS and PPT OfficeArt shapes, HWP 5 controls),
+//!    XLS shared strings (BIFF5: 8-bit cells in the `CODEPAGE` code page),
 //!    cells of every sheet, headers / footers, comments / text boxes,
 //!    defined names, and every PPT text atom (slides, notes, masters,
 //!    comments); OLE summary-information properties; e-mail headers
@@ -99,8 +102,8 @@
 //!
 //! | id | severity | meaning |
 //! |---|---|---|
-//! | `doc.hidden_text` | High | text a reader cannot see: PDF render mode 3/7, fill alpha 0, colour ≈ background, effective size < 1 pt, horizontal scale < 5 %, outside the page / clip, hidden optional-content layer; DOCX / DOC `w:vanish` (`sprmCFVanish`) / white-on-white / < 2 pt; PPTX < 2 pt; XLSX / XLS very-hidden sheets, `;;;` formats, white cells; RTF `\v` / white / tiny; ODF hidden text / paragraphs / sections; HWP / HWPX < 2 pt, < 10 % width, white without a dark fill; WMF / EMF pictures: white text with nothing dark drawn below, text in its opaque background colour, text lower than 1/150 of the picture, text outside the picture frame, fully transparent EMF+ text |
-//! | `doc.hidden_content` | Medium | routinely hidden but legitimate containers that hold text: hidden sheets / rows / columns, hidden slides or shapes, off-slide shapes, hidden annotations, HTML hidden elements, invisible PDF text over an image that OCR could not verify, HWP hidden comments (숨은 설명), HWP / HWPX white text whose background (picture, shape, cell) is unknown, white WMF / EMF text over a drawn shape or bitmap |
+//! | `doc.hidden_text` | High | text a reader cannot see: PDF render mode 3/7, fill alpha 0, colour ≈ background, effective size < 1 pt, horizontal scale < 5 %, outside the page / clip, hidden optional-content layer; DOCX / DOC `w:vanish` (`sprmCFVanish`) / white-on-white / < 2 pt; PPTX < 2 pt, text coloured like its shape fill, or like the slide background (own, layout's or master's, theme colours resolved) on a slide where nothing else is drawn; XLSX / XLS very-hidden sheets, `;;;` formats, white cells; RTF `\v` / white / tiny; ODF hidden text / paragraphs / sections; HWP / HWPX < 2 pt, < 10 % width, white without a dark fill; WMF / EMF pictures: white text with nothing dark drawn below, text in its opaque background colour, text lower than 1/150 of the picture, text outside the picture frame, fully transparent EMF+ text |
+//! | `doc.hidden_content` | Medium | routinely hidden but legitimate containers that hold text: hidden sheets / rows / columns, hidden slides or shapes, off-slide shapes, hidden annotations, HTML hidden elements, invisible PDF text over an image that OCR could not verify, HWP hidden comments (숨은 설명), HWP / HWPX white text whose background (picture, shape, cell) is unknown, PPTX text coloured like the slide background on a slide (or layout / master) that draws pictures or filled shapes, white WMF / EMF text over a drawn shape or bitmap |
 //! | `doc.pdf_ocr_layer` | Info | invisible PDF text over a scanned image that matches its OCR (searchable scan) |
 //! | `doc.pdf_javascript` | High | `/JS`, `/S /JavaScript`, JavaScript name tree (incl. via OpenAction / AA) |
 //! | `doc.pdf_launch` | High | `/Launch` action |
@@ -130,10 +133,10 @@
 //! | `doc.alternate_content_differs` | Medium | `mc:Fallback` text differs from `mc:Choice` text |
 //! | `doc.ooxml_embedded_package` | Low | embedded OOXML package (chart data), not opened, not forwarded |
 //! | `doc.embedded_chart` | Low | embedded chart object (Hancom chart OLE object in HWP / HWPX), not opened, not forwarded |
-//! | `doc.image_not_inspected` | Low | picture skipped on a part that has text: codec, budget, disabled OCR, a WMF / EMF that only draws shapes (text as outlines) or glyph indices, DIBs with palette indices, PICT / SVM / unknown formats, metafile records cut at a limit |
+//! | `doc.image_not_inspected` | Low | picture skipped on a part that has text: codec, budget, disabled OCR, a WMF / EMF that only draws shapes (text as outlines) or glyph indices, DIBs with palette indices, PICT / SVM / unknown formats (also HWPX `BinData` and ODF `ObjectReplacements` entries, which are classified by content), metafile records cut at a limit |
 //! | `doc.unmapped_text` | Low | glyphs without a Unicode mapping (forwarded as U+FFFD) |
 //! | `doc.text_encoding` | Info / Low | text decoded from a legacy encoding (which one, declared or detected); Low: invalid UTF-8 sequences replaced with U+FFFD |
-//! | `doc.text_truncated` | Low | forwarded text cut at `max_text_bytes` |
+//! | `doc.text_truncated` | Low | forwarded text cut at `max_text_bytes`, or content not read (and so not forwarded): a PDF object stream that cannot be decoded or is damaged, PDF annotations / form fields / choice options / bookmarks / appearance states beyond their counts or nesting depth |
 //! | `doc.email_body_not_inspected` | Low | an e-mail body representation (HTML, compressed RTF) could not be read while another one was (the unreadable one is not forwarded; with no readable body the message is refused) |
 //! | `doc.tracked_deletions` | Low | deleted text kept in tracked changes (extracted) |
 //! | `doc.filename_mismatch` | Low | file extension contradicts the content |
@@ -1061,6 +1064,18 @@ impl<'a> Ctx<'a> {
         Ok(child.finish(doc, input))
     }
 
+    /// Records document content that was not read (a part over a count
+    /// limit, a stream that cannot be decoded, a damaged structure): the
+    /// forwarded text is incomplete (`doc.text_truncated`, Low; what was
+    /// not read is not forwarded either).
+    pub(crate) fn content_not_read(&mut self, location: &str, what: &str) {
+        self.signal(
+            "doc.text_truncated",
+            Severity::Low,
+            format!("{location}: {what} not read"),
+        );
+    }
+
     /// Records an image that was not OCR'd on a part that has other text.
     pub(crate) fn image_skipped(&mut self, location: &str, reason: &str) {
         self.signal(
@@ -1325,3 +1340,5 @@ mod tests_audit;
 mod tests_legacy;
 #[cfg(test)]
 mod tests_pictures;
+#[cfg(test)]
+mod tests_residual;

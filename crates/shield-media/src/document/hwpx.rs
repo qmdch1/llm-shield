@@ -17,21 +17,54 @@
 //!   OLE objects, hyperlinks to local / network paths and external
 //!   manifest items `doc.external_reference`; encrypted packages are
 //!   refused.
-//! * `BinData` pictures are OCR'd.
+//! * `BinData` pictures are OCR'd, recognised by their content whatever
+//!   their name; BinData that is not a readable picture (and not an OLE
+//!   object, executable or archive, reported as such) is
+//!   `doc.image_not_inspected`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::ole::local_path;
-use super::ooxml::{check_entries, luminance, ocr_package_images};
+use super::ooxml::{check_entries, luminance};
 use super::sniff::HWPX_MIME;
 use super::xml::{self, AllText, Handler, Ns, Start};
 use super::zip::{short, Archive};
-use super::{Ctx, Doc, Section};
+use super::{picture, Ctx, Doc, Section};
 use crate::{MediaError, MediaKind, Severity, TextSource};
+
+/// BinData names read as pictures by their extension (the content still
+/// decides how: [`picture::inspect`]).
+const PICTURE_EXTENSIONS: [&str; 11] = [
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".dib", ".tif", ".tiff", ".wmf", ".emf",
+];
+
+/// Whether a BinData entry starting with `head` is an OLE object (bare or
+/// behind HWPX's 4-byte length), an executable or an archive: those are
+/// reported by `check_entries`.
+fn is_container(head: &[u8]) -> bool {
+    let ole = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
+    head.starts_with(ole)
+        || head.get(4..12) == Some(&ole[..])
+        || head.starts_with(b"MZ")
+        || head.starts_with(b"\x7FELF")
+        || [
+            &b"PK\x03\x04"[..],
+            b"7z\xBC\xAF\x27\x1C",
+            b"Rar!\x1A\x07",
+            b"\x1F\x8B",
+            b"BZh",
+            b"\xFD7zXZ\x00",
+            b"MSCF",
+        ]
+        .iter()
+        .any(|m| head.starts_with(m))
+}
 
 fn rgb(v: &str) -> Option<Rgb> {
     let v = v.trim().trim_start_matches('#');
-    if v.len() != 6 {
+    // Byte slicing below: only ASCII (a value from the file may hold
+    // multi-byte characters).
+    if v.len() != 6 || !v.is_ascii() {
         return None;
     }
     let p = |i: usize| u8::from_str_radix(&v[i..i + 2], 16).ok();
@@ -648,25 +681,46 @@ pub(crate) fn extract(cx: &mut Ctx<'_>, archive: &Archive<'_>) -> Result<Doc, Me
         .iter()
         .filter(|s| s.forward && s.title != "metadata")
         .any(|s| !s.is_empty());
-    let mut media: Vec<usize> = archive
-        .entries
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| {
-            let l = e.name.to_ascii_lowercase();
-            !e.is_dir()
-                && l.starts_with("bindata/")
-                && [
-                    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".dib", ".tif", ".tiff",
-                    ".wmf", ".emf",
-                ]
-                .iter()
-                .any(|x| l.ends_with(x))
-        })
-        .map(|(i, _)| i)
-        .collect();
+    // Every BinData entry is a candidate, whatever its name: what it is
+    // is decided by its content. OLE objects, executables and archives
+    // are reported by `check_entries`.
+    let mut media: Vec<usize> = Vec::new();
+    for (i, e) in archive.entries.iter().enumerate() {
+        cx.tick("hwpx:bindata")?;
+        let l = e.name.to_ascii_lowercase();
+        if e.is_dir() || e.size == 0 || !l.starts_with("bindata/") {
+            continue;
+        }
+        if PICTURE_EXTENSIONS.iter().any(|x| l.ends_with(x)) || !is_container(&archive.peek(i, cx)?)
+        {
+            media.push(i);
+        }
+    }
     media.sort_by(|a, b| archive.entries[*a].name.cmp(&archive.entries[*b].name));
-    ocr_package_images(archive, &media, !has_text, cx, &mut sections, "")?;
+    let mut seen: HashSet<[u8; 32]> = HashSet::new();
+    for i in media {
+        let name = &archive.entries[i].name;
+        let location = format!("image {}", short(name));
+        let named = PICTURE_EXTENSIONS
+            .iter()
+            .any(|x| name.to_ascii_lowercase().ends_with(x));
+        let data = archive.read(i, cx)?;
+        let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&data).into();
+        if !seen.insert(digest) {
+            continue;
+        }
+        match picture::classify(&data) {
+            // Named like something else and not a picture by its content:
+            // never forwarded, reported, not a reason to refuse.
+            picture::Kind::Other(what) if !named => cx.image_skipped(
+                &location,
+                &format!("binary data ({what}) that is not a readable picture"),
+            ),
+            _ => {
+                picture::inspect(cx, &data, &location, !has_text, &mut sections)?;
+            }
+        }
+    }
     Ok(Doc {
         label: "HWPX".into(),
         mime: HWPX_MIME,

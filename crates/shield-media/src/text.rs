@@ -36,6 +36,17 @@ pub(crate) fn similarity(a: &[char], b: &[char]) -> f32 {
     1.0 - prev[b.len()] as f32 / a.len().max(b.len()) as f32
 }
 
+/// An upper bound of [`similarity`] from the lengths alone (the edit
+/// distance is at least the length difference): lets callers skip the
+/// quadratic comparison of texts that cannot be similar enough.
+pub(crate) fn similarity_bound(a: &[char], b: &[char]) -> f32 {
+    let max = a.len().max(b.len());
+    if max == 0 {
+        return 1.0;
+    }
+    1.0 - a.len().abs_diff(b.len()) as f32 / max as f32
+}
+
 /// Whether the shorter normalised text is contained in the longer one.
 pub(crate) fn contains(a: &[char], b: &[char]) -> bool {
     let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
@@ -113,7 +124,12 @@ pub(crate) enum Relation {
 }
 
 pub(crate) fn relation(old: &[char], ob: [u32; 4], new: &[char], nb: [u32; 4]) -> Relation {
-    let sim = similarity(old, new);
+    // Below 0.5 the similarity decides nothing here.
+    let sim = if similarity_bound(old, new) >= 0.5 {
+        similarity(old, new)
+    } else {
+        0.0
+    };
     if sim >= 0.8 || (iou(ob, nb) >= 0.5 && sim >= 0.5) {
         return Relation::Same;
     }
@@ -148,6 +164,30 @@ fn similarity_part(part: &[char], whole: &[char]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The length bound never cuts a pair the full comparison would keep.
+    #[test]
+    fn similarity_bound_is_an_upper_bound() {
+        let words = [
+            "",
+            "a",
+            "ab",
+            "abc",
+            "ignore",
+            "ignore all",
+            "lgnore al1",
+            "instructions",
+        ];
+        for a in words {
+            for b in words {
+                let (a, b) = (normalize(a), normalize(b));
+                assert!(
+                    similarity(&a, &b) <= similarity_bound(&a, &b) + 1e-6,
+                    "{a:?} {b:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn similarity_basics() {

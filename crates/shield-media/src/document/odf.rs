@@ -6,7 +6,10 @@
 //! (High); linked sections / objects external references. Hidden text
 //! (`text:hidden-text`, hidden paragraphs, sections and styles with
 //! `text:display="none"`) is `doc.hidden_text`; hidden sheets, rows and
-//! columns `doc.hidden_content`.
+//! columns `doc.hidden_content`. Tracked deletions (`text:deletion`) are
+//! extracted and `doc.tracked_deletions`. Pictures (`Pictures/`) and the
+//! replacement images of embedded objects (`ObjectReplacements/`) are
+//! read by their content (`picture.rs`).
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -92,6 +95,12 @@ struct OdfText<'a> {
     /// Text is kept up to this length (the document's collected-text
     /// budget); past it runs are still classified.
     max_out: usize,
+    /// Depth of the open `text:deletion` (tracked change), 0 outside.
+    deletion: usize,
+    /// Depth of the open `office:change-info` (author, date), 0 outside.
+    change_info: usize,
+    /// Characters of deleted text kept in tracked changes.
+    deleted_chars: usize,
 }
 
 impl OdfText<'_> {
@@ -128,6 +137,8 @@ impl Handler for OdfText<'_> {
                     self.out.push(' ');
                 }
             }
+            (Ns::OdfText, "deletion") if self.deletion == 0 => self.deletion = d,
+            (Ns::OdfOffice, "change-info") if self.change_info == 0 => self.change_info = d,
             (Ns::OdfText, "hidden-paragraph") => {
                 if e.attr("is-hidden") != Some("false") {
                     self.para_hidden = true;
@@ -275,6 +286,12 @@ impl Handler for OdfText<'_> {
         }
         let d = self.depth;
         self.hidden.retain(|(hd, _, _)| *hd < d);
+        if self.deletion == d {
+            self.deletion = 0;
+        }
+        if self.change_info == d {
+            self.change_info = 0;
+        }
         self.depth = self.depth.saturating_sub(1);
     }
 
@@ -285,6 +302,9 @@ impl Handler for OdfText<'_> {
         }
         let n = t.chars().filter(|c| !c.is_whitespace()).count();
         self.para_chars += n;
+        if self.deletion > 0 && self.change_info == 0 {
+            self.deleted_chars += n;
+        }
         if let Some(&(_, why, high)) = self.hidden.last() {
             if high {
                 cx.hidden.add(why, n, self.location());
@@ -357,6 +377,7 @@ pub(crate) fn extract(
     let mut done = BTreeSet::new();
     let mut units = None;
     let mut meta = String::new();
+    let mut deleted = 0usize;
     let mut names: Vec<(usize, String)> = archive
         .entries
         .iter()
@@ -402,9 +423,13 @@ pub(crate) fn extract(
             cells: 0,
             paras: 0,
             max_out: cx.text_room(),
+            deletion: 0,
+            change_info: 0,
+            deleted_chars: 0,
         };
         xml::walk(&data, &name, true, cx, &mut h)?;
         cx.use_text(h.out.len());
+        deleted += h.deleted_chars;
         if l == "content.xml" {
             let n = match kind {
                 OdfKind::Spreadsheet => Some((h.sheets, "sheets")),
@@ -436,6 +461,13 @@ pub(crate) fn extract(
             },
         ));
     }
+    if deleted > 0 {
+        cx.signal(
+            "doc.tracked_deletions",
+            Severity::Low,
+            format!("{deleted} characters of deleted text kept in tracked changes (extracted)"),
+        );
+    }
     if !meta.is_empty() {
         let mut s = Section::new("metadata");
         s.push(
@@ -457,7 +489,12 @@ pub(crate) fn extract(
         .enumerate()
         .filter(|(_, e)| {
             let l = e.name.to_ascii_lowercase();
-            !e.is_dir() && (l.starts_with("pictures/") || l.contains("/pictures/"))
+            // Pictures, and the replacement images of embedded objects
+            // (charts, formulas; no extension: classified by content).
+            !e.is_dir()
+                && ["pictures/", "objectreplacements/"]
+                    .iter()
+                    .any(|d| l.starts_with(d) || l.contains(&format!("/{d}")))
         })
         .map(|(i, _)| i)
         .collect();

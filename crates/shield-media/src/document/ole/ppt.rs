@@ -14,7 +14,10 @@
 //!   network paths `doc.external_reference` (High), linked media Medium.
 //! * Pictures (`Pictures` stream BLIPs) are OCR'd.
 
-use super::{blips, local_path, ocr_pictures, refuse, u16_at, u32_at, utf16le, Ole};
+use super::{
+    blips, descriptions_section, local_path, ocr_pictures, refuse, shape_descriptions, u16_at,
+    u32_at, utf16le, Ole,
+};
 use crate::document::{Ctx, Doc, Section};
 use crate::{MediaError, MediaKind, Severity, TextSource};
 
@@ -352,6 +355,8 @@ pub(super) fn extract(cx: &mut Ctx<'_>, ole: &mut Ole<'_>) -> Result<Doc, MediaE
             part: "PowerPoint Document".into(),
         },
     ));
+    let list = shape_descriptions(&doc, "PowerPoint Document", cx)?;
+    sections.push(descriptions_section(&list, "PowerPoint Document"));
     let has_text = sections.iter().any(|s| !s.is_empty());
     let pics = ole.read_opt("Pictures", cx)?.unwrap_or_default();
     let pictures = blips(&pics, 64, cx)?;
