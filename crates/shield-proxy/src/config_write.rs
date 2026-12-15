@@ -2386,6 +2386,9 @@ struct Effects {
     seen: std::collections::HashSet<u64>,
     /// What could not be scanned (see [`Kind::Unscanned`]).
     unscanned: Vec<String>,
+    /// Only whether the content has any effect is asked ([`has_effects`]):
+    /// the scanners stop at the first one ([`Effects::found`]).
+    stop_at_effect: bool,
 }
 
 /// A patch file a command applies (see [`apply_patches`]).
@@ -2424,6 +2427,23 @@ struct Io {
 }
 
 impl Effects {
+    /// Whether anything was found that makes content worth keeping: a
+    /// written path, link, run file, applied patch or unjudged directory.
+    /// The scanners only ever add to these.
+    fn any_effect(&self) -> bool {
+        !(self.targets.is_empty()
+            && self.links.is_empty()
+            && self.execs.is_empty()
+            && self.patches.is_empty()
+            && self.unjudged.is_empty())
+    }
+
+    /// True when the scan may stop: only [`has_effects`] is asked and it is
+    /// already answered (effects are never removed, so the answer is final).
+    fn found(&self) -> bool {
+        self.stop_at_effect && self.any_effect()
+    }
+
     /// Records something the scanners could not judge.
     fn unscanned(&mut self, what: String) {
         if self.unscanned.len() < 8 && !self.unscanned.contains(&what) {
@@ -2503,6 +2523,8 @@ struct Lexer {
     i: usize,
     /// Bodies of `$(...)` / backtick substitutions (scanned as commands).
     subs: Vec<String>,
+    /// Heredoc delimiters of the current line, in order.
+    pending: Vec<String>,
 }
 
 impl Lexer {
@@ -2511,6 +2533,7 @@ impl Lexer {
             c: s.chars().collect(),
             i: 0,
             subs: Vec::new(),
+            pending: Vec::new(),
         }
     }
 
@@ -2640,129 +2663,165 @@ impl Lexer {
         any.then_some((w, quoted))
     }
 
-    /// Tokens, and the bodies of the command substitutions seen.
-    fn tokens(mut self) -> (Vec<Tok>, Vec<String>) {
-        let mut toks = Vec::new();
-        let mut pending: Vec<String> = Vec::new();
-        loop {
-            self.skip_blanks();
-            let Some(ch) = self.peek() else { break };
-            match ch {
-                '\n' => {
-                    self.i += 1;
-                    for delim in std::mem::take(&mut pending) {
-                        let mut body = String::new();
-                        while self.i < self.c.len() {
-                            let start = self.i;
-                            while self.peek().is_some_and(|c| c != '\n') {
-                                self.i += 1;
-                            }
-                            let line: String = self.c[start..self.i].iter().collect();
-                            self.i += 1;
-                            if line.trim() == delim {
-                                break;
-                            }
-                            body.push_str(&line);
-                            body.push('\n');
-                        }
-                        toks.push(Tok::Heredoc(body));
-                    }
-                    toks.push(Tok::Sep);
-                }
-                '|' => {
-                    self.i += 1;
-                    if self.peek() == Some('|') {
-                        self.i += 1;
-                        toks.push(Tok::Sep);
-                    } else {
-                        if self.peek() == Some('&') {
+    /// Reads the next item of the line: pushes its tokens (none for a
+    /// comment or a stray character) to `toks`; false at the end of the
+    /// text. Heredoc bodies are read at the end of their line.
+    fn step(&mut self, toks: &mut Vec<Tok>) -> bool {
+        self.skip_blanks();
+        let Some(ch) = self.peek() else {
+            return false;
+        };
+        match ch {
+            '\n' => {
+                self.i += 1;
+                for delim in std::mem::take(&mut self.pending) {
+                    let mut body = String::new();
+                    while self.i < self.c.len() {
+                        let start = self.i;
+                        while self.peek().is_some_and(|c| c != '\n') {
                             self.i += 1;
                         }
-                        toks.push(Tok::Pipe);
+                        let line: String = self.c[start..self.i].iter().collect();
+                        self.i += 1;
+                        if line.trim() == delim {
+                            break;
+                        }
+                        body.push_str(&line);
+                        body.push('\n');
                     }
+                    toks.push(Tok::Heredoc(body));
                 }
-                ';' | '(' | ')' => {
+                toks.push(Tok::Sep);
+            }
+            '|' => {
+                self.i += 1;
+                if self.peek() == Some('|') {
                     self.i += 1;
                     toks.push(Tok::Sep);
-                }
-                '&' => {
-                    self.i += 1;
-                    if self.peek() != Some('>') {
-                        toks.push(Tok::Sep);
-                    }
-                }
-                '<' => {
-                    self.i += 1;
-                    if self.peek() == Some('<') {
-                        self.i += 1;
-                        if self.peek() == Some('<') {
-                            self.i += 1; // here-string: `<<< word`
-                            self.skip_blanks();
-                            if let Some((w, _)) = self.word() {
-                                toks.push(Tok::Heredoc(w));
-                            }
-                        } else {
-                            if self.peek() == Some('-') {
-                                self.i += 1;
-                            }
-                            self.skip_blanks();
-                            if let Some((d, _)) = self.word() {
-                                pending.push(d);
-                            }
-                        }
-                    } else {
-                        self.skip_blanks();
-                        if let Some((w, _)) = self.word() {
-                            toks.push(Tok::Input(w));
-                        }
-                    }
-                }
-                '>' => {
-                    self.i += 1;
-                    let append = self.peek() == Some('>');
-                    if append {
-                        self.i += 1;
-                    }
-                    if matches!(self.peek(), Some('|')) {
-                        self.i += 1;
-                    }
+                } else {
                     if self.peek() == Some('&') {
                         self.i += 1;
-                        // `>&2` / `>&-`: fd duplication, no file.
-                        if matches!(self.peek(), Some(c) if c.is_ascii_digit() || c == '-') {
-                            self.word();
-                            continue;
-                        }
                     }
-                    self.skip_blanks();
-                    if let Some((t, _)) = self.word() {
-                        toks.push(Tok::Redir(t, append));
-                    }
-                }
-                // A comment runs to the end of the line.
-                '#' => {
-                    while self.peek().is_some_and(|c| c != '\n') {
-                        self.i += 1;
-                    }
-                }
-                _ => {
-                    let Some((w, quoted)) = self.word() else {
-                        self.i += 1;
-                        continue;
-                    };
-                    // `2>file`: the digits are a file descriptor.
-                    if !quoted
-                        && !w.is_empty()
-                        && w.chars().all(|c| c.is_ascii_digit())
-                        && self.peek() == Some('>')
-                    {
-                        continue;
-                    }
-                    toks.push(Tok::Word(w));
+                    toks.push(Tok::Pipe);
                 }
             }
+            ';' | '(' | ')' => {
+                self.i += 1;
+                toks.push(Tok::Sep);
+            }
+            '&' => {
+                self.i += 1;
+                if self.peek() != Some('>') {
+                    toks.push(Tok::Sep);
+                }
+            }
+            '<' => {
+                self.i += 1;
+                if self.peek() == Some('<') {
+                    self.i += 1;
+                    if self.peek() == Some('<') {
+                        self.i += 1; // here-string: `<<< word`
+                        self.skip_blanks();
+                        if let Some((w, _)) = self.word() {
+                            toks.push(Tok::Heredoc(w));
+                        }
+                    } else {
+                        if self.peek() == Some('-') {
+                            self.i += 1;
+                        }
+                        self.skip_blanks();
+                        if let Some((d, _)) = self.word() {
+                            self.pending.push(d);
+                        }
+                    }
+                } else {
+                    self.skip_blanks();
+                    if let Some((w, _)) = self.word() {
+                        toks.push(Tok::Input(w));
+                    }
+                }
+            }
+            '>' => {
+                self.i += 1;
+                let append = self.peek() == Some('>');
+                if append {
+                    self.i += 1;
+                }
+                if matches!(self.peek(), Some('|')) {
+                    self.i += 1;
+                }
+                if self.peek() == Some('&') {
+                    self.i += 1;
+                    // `>&2` / `>&-`: fd duplication, no file.
+                    if matches!(self.peek(), Some(c) if c.is_ascii_digit() || c == '-') {
+                        self.word();
+                        return true;
+                    }
+                }
+                self.skip_blanks();
+                if let Some((t, _)) = self.word() {
+                    toks.push(Tok::Redir(t, append));
+                }
+            }
+            // A comment runs to the end of the line.
+            '#' => {
+                while self.peek().is_some_and(|c| c != '\n') {
+                    self.i += 1;
+                }
+            }
+            _ => {
+                let Some((w, quoted)) = self.word() else {
+                    self.i += 1;
+                    return true;
+                };
+                // `2>file`: the digits are a file descriptor.
+                if !quoted
+                    && !w.is_empty()
+                    && w.chars().all(|c| c.is_ascii_digit())
+                    && self.peek() == Some('>')
+                {
+                    return true;
+                }
+                toks.push(Tok::Word(w));
+            }
         }
-        (toks, self.subs)
+        true
+    }
+}
+
+/// The tokens of a command line, read lazily (see [`Lexer::step`]): a scan
+/// that stops early (see [`Effects::found`]) never reads the rest.
+struct Tokens {
+    lex: Lexer,
+    buf: std::collections::VecDeque<Tok>,
+    end: bool,
+}
+
+impl Tokens {
+    fn new(s: &str) -> Self {
+        Self {
+            lex: Lexer::new(s),
+            buf: std::collections::VecDeque::new(),
+            end: false,
+        }
+    }
+}
+
+impl Iterator for Tokens {
+    type Item = Tok;
+
+    fn next(&mut self) -> Option<Tok> {
+        let mut v = Vec::new();
+        loop {
+            if let Some(t) = self.buf.pop_front() {
+                return Some(t);
+            }
+            if self.end {
+                return None;
+            }
+            self.end = !self.lex.step(&mut v);
+            self.buf.extend(v.drain(..));
+        }
     }
 }
 
@@ -3256,8 +3315,15 @@ fn shell_writes_in(cmd: &str, depth: u8, parent: &Env, fx: &mut Effects) {
     let mut input: Option<String> = None;
     let mut piped = Io::default();
     dotnet_file_calls(cmd, &env, fx);
-    let (toks, subs) = Lexer::new(cmd).tokens();
-    for t in toks.into_iter().chain(std::iter::once(Tok::Sep)) {
+    let mut toks = Tokens::new(cmd);
+    loop {
+        if fx.found() {
+            return;
+        }
+        let (t, last) = match toks.next() {
+            Some(t) => (t, false),
+            None => (Tok::Sep, true),
+        };
         let pipe = matches!(t, Tok::Pipe);
         match t {
             Tok::Word(w) => words.push(w),
@@ -3293,8 +3359,11 @@ fn shell_writes_in(cmd: &str, depth: u8, parent: &Env, fx: &mut Effects) {
                 bodies.clear();
             }
         }
+        if last {
+            break;
+        }
     }
-    for b in &subs {
+    for b in &std::mem::take(&mut toks.lex.subs) {
         shell_writes_in(b, depth + 1, &env, fx);
     }
 }
@@ -6405,6 +6474,9 @@ const SHELL_CALLS: &[&str] = &[
 /// `subprocess` / `exec` / `child_process` are scanned as shell commands.
 fn interpreter_file(content: &str, env: &Env, fx: &mut Effects) {
     for line in content.lines() {
+        if fx.found() {
+            return;
+        }
         let l = line.to_lowercase();
         let home = (l.contains("home") || l.contains('~') || l.contains("userprofile"))
             && HOME_EXPRS
@@ -6471,7 +6543,7 @@ fn package_scripts(content: &str) -> Vec<String> {
     out
 }
 
-/// First line of condensed content (see [`condense`]).
+/// First line of condensed content (see [`condensed`]).
 const CONDENSED: &str = "\u{E000}shield-condensed\n";
 
 /// Scans `content` as `kind`.
@@ -6486,6 +6558,9 @@ fn scan_content(kind: ContentKind, content: &str, fx: &mut Effects) {
         ContentKind::Interp => interpreter_file(content, &env, fx),
         ContentKind::PackageJson => {
             for cmd in package_scripts(content).iter().take(256) {
+                if fx.found() {
+                    return;
+                }
                 shell_writes(cmd, 0, fx);
             }
         }
@@ -6513,10 +6588,8 @@ const MAX_STAGED_SCAN: usize = 4 * 1024 * 1024;
 
 /// Content over [`MAX_PRIOR_FILE_BYTES`] is replaced by its effects as
 /// shell commands (`touch` / `ln -s` / run lines), so padding cannot push a
-/// write out of the kept window.
-fn condense(content: &str, kind: ContentKind) -> String {
-    let mut fx = Effects::default();
-    scan_content(kind, content, &mut fx);
+/// write out of the kept window. `fx` is the complete scan of the content.
+fn condensed(fx: &Effects) -> String {
     let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
     let mut out = String::from(CONDENSED);
     let lines = fx
@@ -6568,13 +6641,12 @@ fn condense(content: &str, kind: ContentKind) -> String {
 /// Whether scanning `content` as `kind` finds anything (a write, link or
 /// run): content that cannot write anything is not kept.
 fn has_effects(content: &str, kind: ContentKind) -> bool {
-    let mut fx = Effects::default();
+    let mut fx = Effects {
+        stop_at_effect: true,
+        ..Default::default()
+    };
     scan_content(kind, content, &mut fx);
-    !(fx.targets.is_empty()
-        && fx.links.is_empty()
-        && fx.execs.is_empty()
-        && fx.patches.is_empty()
-        && fx.unjudged.is_empty())
+    fx.any_effect()
 }
 
 /// Effects of one complete call, and the argument texts (for diffs and the
@@ -6692,11 +6764,23 @@ fn record_write(
         FileKind::Exec(k) => k,
         FileKind::Plain | FileKind::Doc => ContentKind::Any,
     };
-    if !known && !has_effects(&new, kind) {
+    // Content over the per-file cap is scanned in full once: whether it has
+    // effects and its condensed form come from the same scan.
+    let big = (new.len() > MAX_PRIOR_FILE_BYTES).then(|| {
+        let mut fx = Effects::default();
+        scan_content(kind, &new, &mut fx);
+        fx
+    });
+    let effects = known
+        || match &big {
+            Some(fx) => fx.any_effect(),
+            None => has_effects(&new, kind),
+        };
+    if !known && !effects {
         return patch_only(&new, files);
     }
-    let new = if new.len() > MAX_PRIOR_FILE_BYTES {
-        let mut c = condense(&new, kind);
+    let new = if let Some(fx) = &big {
+        let mut c = condensed(fx);
         // A patch keeps its names for a later `git apply` / `patch`.
         if is_patch(&new) {
             c.push_str(&patch_headers(&new));
