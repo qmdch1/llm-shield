@@ -1531,6 +1531,19 @@ fn seeds() -> Vec<Seed> {
     );
     s.push(seed("xlsx", Document, x.clone()));
     zip_inner("xlsx", &x, &mut s);
+    // HWP 5 object descriptions.
+    {
+        use super::tests::{hwp_ctrl, hwp_docinfo, hwp_file, hwp_para};
+        let mut obj = vec![0u8; 40];
+        obj.extend_from_slice(&3u16.to_le_bytes());
+        obj.extend("alt".encode_utf16().flat_map(u16::to_le_bytes));
+        let mut sec = hwp_para(0, &[("본문", 0)]);
+        sec.extend(hwp_ctrl(1, b"gso ", &obj));
+        sec.extend(hwp_ctrl(1, b"eqed", &obj));
+        let h = hwp_file(1, &hwp_docinfo(), &sec, &[]);
+        s.push(seed("hwp", Document, h.clone()));
+        cfb_inner("hwp", &h, &mut s);
+    }
     // Tracked deletion and an object replacement image.
     let mut entries = unzip(&odf_seed(
         "application/vnd.oasis.opendocument.text",

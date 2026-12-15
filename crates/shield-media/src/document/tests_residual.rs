@@ -705,3 +705,44 @@ fn non_ascii_colour_values_are_ignored() {
     let para = r#"<hp:p><hp:run charPrIDRef="7"><hp:t>본문</hp:t></hp:run></hp:p>"#;
     assert!(fwd(&run(super::tests::hwpx(para, char_pr, &[]), None)).contains("본문"));
 }
+
+/// Common object properties of an HWP control header (after the id) with
+/// the description `desc`.
+fn hwp_object(desc: &str) -> Vec<u8> {
+    let mut d = vec![0u8; 40];
+    let units: Vec<u16> = desc.encode_utf16().collect();
+    d.extend_from_slice(&(units.len() as u16).to_le_bytes());
+    for u in units {
+        d.extend_from_slice(&u.to_le_bytes());
+    }
+    d
+}
+
+#[test]
+fn hwp_object_descriptions_are_extracted() {
+    use super::tests::{hwp_ctrl, hwp_docinfo, hwp_file, hwp_para};
+    let mut sec = hwp_para(0, &[("본문", 0)]);
+    sec.extend(hwp_ctrl(
+        1,
+        b"gso ",
+        &hwp_object("picture description for the detectors"),
+    ));
+    sec.extend(hwp_ctrl(1, b"tbl ", &hwp_object("표 설명")));
+    // A control without common object properties: nothing read.
+    sec.extend(hwp_ctrl(1, b"%hlk", &hwp_object("not a description")));
+    // A truncated one: nothing read, no panic.
+    let mut short = hwp_object("cut");
+    short.truncate(43);
+    sec.extend(hwp_ctrl(1, b"gso ", &short));
+    let r = run(hwp_file(0, &hwp_docinfo(), &sec, &[]), None);
+    let f = fwd(&r);
+    assert!(
+        f.contains("alt: picture description for the detectors"),
+        "{f}"
+    );
+    assert!(f.contains("alt: 표 설명"), "{f}");
+    assert!(
+        !f.contains("not a description") && !f.contains("cut"),
+        "{f}"
+    );
+}

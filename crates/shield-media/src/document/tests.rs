@@ -1897,7 +1897,7 @@ pub(super) fn hwp_para(level: u16, runs: &[(&str, u32)]) -> Vec<u8> {
 }
 
 /// A control header (`id` as written, e.g. b"tcmt") with extra data.
-fn hwp_ctrl(level: u16, id: &[u8; 4], extra: &[u8]) -> Vec<u8> {
+pub(super) fn hwp_ctrl(level: u16, id: &[u8; 4], extra: &[u8]) -> Vec<u8> {
     let v = u32::from_be_bytes(*id);
     let mut d = v.to_le_bytes().to_vec();
     d.extend_from_slice(extra);
