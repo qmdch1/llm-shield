@@ -127,6 +127,17 @@ sh install-offline.sh                             # or: rpm -Uvh / dpkg -i the n
 shield setup --restart
 ```
 
+Before it changes anything, the installer has the new binary check the
+existing configuration the way the service will start (`shield --check
+--service`: as the unit's account, with the unit's `Environment=` and
+`EnvironmentFile=`; it reads and writes nothing). If the new version would
+refuse it, the installer stops with the `error:` lines and nothing is changed:
+correct the configuration and run it again, or install anyway with
+`--skip-config-check` and correct it before the service restarts (until then it
+would not start again). The rpm and the deb run the same check after they are
+installed and print the verdict (a refused configuration as a warning; the
+package is installed all the same).
+
 Installing does not touch a running service: it keeps running the previous
 binary. `shield setup --restart` checks the configuration with the new binary
 as the service account and (re)starts the service only when that passes, then
