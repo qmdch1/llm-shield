@@ -537,6 +537,13 @@ shield models fetch --from models --dir /var/lib/shield/models
 chown -R shield:shield /var/lib/shield
 ```
 
+설치할 때 **새 바이너리가 기존 설정을 자동으로 점검합니다**(`shield --check --service`). 새 바이너리를 유닛의 `User=` 계정으로, 유닛이 서비스에 주는 환경(`Environment=`, `EnvironmentFile=`, 드롭인 포함)으로 실행해 서비스가 기동하는 방식 그대로 설정을 확인하며, 파일은 읽기만 합니다.
+
+- 설치기(`install-offline.sh`)는 **아무것도 바꾸기 전에** 점검합니다. 새 버전이 설정을 거부하면 `error:` 줄을 출력하고 중단하며, 설치된 바이너리·유닛·모델은 그대로입니다. 설정을 고친 뒤 설치기를 다시 실행하십시오. `--skip-config-check` 로 그대로 설치할 수도 있지만, 이 경우 서비스를 재시작하기 전에 설정을 반드시 고쳐야 합니다.
+- 패키지(rpm, deb)는 설치를 마친 뒤 점검하고 결과를 출력합니다. 거부되면 `WARNING: this version REFUSES the existing configuration` 과 `error:` 줄이 출력됩니다. 패키지는 그대로 설치되고 실행 중인 서비스는 이전 바이너리로 계속 동작하지만, **설정을 고치기 전에는 재시작이나 재부팅 후 기동하지 않습니다.**
+- 점검을 할 수 없었던 경우(유닛 없음, `runuser` 없음, 300초 안에 끝나지 않음)에는 그 사실만 알리고 설치를 계속합니다. 재시작 전에 직접 점검하십시오.
+- 직접 점검하려면 root 로 `shield --check --service` 를 실행합니다. 종료 코드 0 은 기동 가능, 1 은 기동 거부(`error:` 줄에 사유), 2 는 그 방식으로 점검할 수 없음(사유 한 줄)입니다.
+
 4. 확인하고 기동합니다. 한 명령으로 하려면 다음을 실행합니다. 새 바이너리로 서비스 계정 권한에서 설정을 점검하고, 통과했을 때만 서비스를 (재)시작한 뒤 자체 시험을 수행합니다. 점검에 실패하면 아무것도 시작하지 않습니다.
 
 ```sh
@@ -546,7 +553,7 @@ shield setup --restart
 단계별로 하려면 다음과 같습니다.
 
 ```sh
-shield --check --config /etc/shield/shield.yaml     # "error:" 줄을 모두 읽으십시오
+shield --check --service                            # 서비스가 기동하는 방식 그대로 점검합니다. "error:" 줄을 모두 읽으십시오
 systemctl start shield
 SHIELD_API_KEY=$(cat /etc/shield/secrets/client-api-key) shield doctor --self-test
 ```
@@ -604,6 +611,8 @@ shield --check --config /etc/shield/shield.yaml
 | `Error: Shield would refuse to start ...` 또는 `Error: loading ...` | 시작하지 않음 | 1 |
 
 종료 코드 0 만으로 정상으로 판단하지 마십시오. `shield --check` 는 수신 포트가 이미 사용 중인지는 확인하지 않습니다.
+
+root 로 `shield --check --service` 를 실행하면 같은 점검을 **서비스가 기동하는 방식 그대로**(유닛의 `User=` 계정, 유닛의 환경 변수, 유닛이 지정한 설정 파일) 수행합니다. root 로 실행한 `shield --check --config ...` 는 서비스 계정이 읽지 못하는 파일이나 유닛에만 있는 환경 변수를 놓칠 수 있으므로, 서비스로 운영하는 장비에서는 이 형식을 사용하십시오. 첫 줄에 점검에 쓴 계정과 설정 파일이 표시되고 이어지는 출력은 위 표와 같으며, 종료 코드 2 는 그 방식으로 점검할 수 없었다는 뜻입니다(유닛 없음 등, 사유가 한 줄로 출력됩니다).
 
 ### 10.2 자주 나는 오류
 

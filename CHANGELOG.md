@@ -34,6 +34,8 @@ Changes that operators and integrators need to know about, newest first. Upgrade
 - **`shield setup`**: one command from an installed package, offline bundle or bare binary to a running, verified service (account, unit, configuration, models, ownership, check as the service account, start, self-test, compliance self-check). It can be run again without flags; `shield setup --restart` is the upgrade step. The packages and the installers end by naming it.
 - **Service supervision**: the systemd unit is `Type=notify` (readiness, reload and stop are reported; `systemctl status` shows Shield's status line), does not restart a start refused by the configuration (exit status 78), and offers a watchdog (`WatchdogSec=`, off by default).
 - **Release assets**: static binaries, rpm, deb and offline bundles for x86_64 and aarch64 as required jobs, one signed `SHA256SUMS` over every asset, and a dry run that covers everything but publishing.
+- **Upgrades check the configuration by themselves.** `shield --check --service` checks the configuration the way the installed service starts: this binary, as the unit's account, with the unit's `Environment=` and `EnvironmentFile=`, reading only (exit status 0 would start, 1 would refuse, 2 could not be checked). The rpm and the deb run it after they are installed over an existing configuration and print the verdict; `install-offline.sh` and `install.sh` run it before they change anything and stop when the new binary refuses the configuration (`--skip-config-check` installs anyway).
+- `shield setup` checks the configuration with the unit's environment, so a configuration that takes `${VAR}` values from `Environment=` or an `EnvironmentFile=` passes its check like it starts.
 
 ### Changed
 
@@ -78,7 +80,7 @@ Every crate was reviewed for ways past Shield, for input that crashes, hangs or 
 - Plan disk space for access records: about 185 bytes per request, kept for `history.retention.request_log_days` (default 90 days).
 - Monitoring that alerts on `/admin/status` `ok` or on `shield_degraded` now also fires when an optional component is not running.
 - After installing a new package or bundle: `shield setup --restart` (checks the configuration with the new binary as the service account, then restarts and runs the self-test). The new unit is `Type=notify`; an older unit keeps working.
-- `shield --check` before the restart: the audit round refuses some configurations that used to load, see [docs/INSTALL.md, "Audit round (2026-12)"](docs/INSTALL.md#audit-round-2026-12).
+- The audit round refuses some configurations that used to load, see [docs/INSTALL.md, "Audit round (2026-12)"](docs/INSTALL.md#audit-round-2026-12). The packages and the installers of this version check the existing configuration with the new binary and say so when it is one of them; correct it before the service restarts (`shield --check --service` must end with exit status 0). With Docker, make the check yourself before `up -d` ([docs/INSTALL.md, section 6](docs/INSTALL.md#6-upgrading)).
 - If the history database was created with `history.raw_encryption_key_file` already set (there is no `<db>.chain.key` file), the audit chain key is derived from that key: do not replace or remove it.
 - Existing admin tokens keep the `admin` role. Issue one token per person with the smallest role and an expiry.
 - All other new settings are off or neutral by default.

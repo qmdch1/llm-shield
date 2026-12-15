@@ -75,6 +75,8 @@ After a `shield set ...` change, apply it with `shield reload` (or `systemctl re
 
 The unit is `Type=notify`: `systemctl start shield` returns once Shield serves, or fails with the reason, and `systemctl status shield` shows Shield's status line (addresses, mode, components that are not running, the last reload). A configuration that does not load, or that `shield --check` says Shield would refuse, ends the start with exit status 78 and the unit is not restarted: fix it, then `systemctl restart shield`. Other failures are restarted every 5 s.
 
+An upgrade checks the existing configuration with the new binary by itself: the rpm and the deb after they are installed, `install-offline.sh` and `install.sh` before they change anything. The packages print a `WARNING: this version REFUSES the existing configuration` block (the package is installed all the same; the running service keeps the old binary but will not start again after a restart), `install-offline.sh` and `install.sh` stop with nothing changed. Report every `error:` line to the user; after a correction, `shield --check --service` must exit 0 before `shield setup --restart`. `shield --check --service` (root) checks the way the service starts: this binary, as the unit's `User=`, with the unit's environment, writing nothing; exit status 0 means it would start, 1 that it would refuse, 2 that it could not be checked (the line says why). Use `--skip-config-check` only with the user's agreement.
+
 ### Step 4: verify
 
 ```sh
