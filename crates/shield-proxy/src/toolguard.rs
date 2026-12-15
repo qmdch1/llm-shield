@@ -81,6 +81,7 @@ use shield_core::{
 };
 
 use crate::response::{Blocked, FieldKey, ResponseTracker};
+use crate::responses_store::ToolContext;
 
 #[path = "config_write.rs"]
 mod config_write;
@@ -142,6 +143,184 @@ pub(crate) fn request_tools(body: &Map<String, Value>) -> Option<Arc<RequestTool
         return None;
     }
     Some(Arc::new(tools))
+}
+
+/// Name of the synthetic calls that stand for the files a stored
+/// conversation wrote ([`request_tools_with`], [`add_output_calls`]): a
+/// write tool for the config-write history, never a tool name of the
+/// session.
+const PRIOR_WRITE_TOOL: &str = "shield_prior_write";
+/// Names, call ids and results a [`ToolContext`] keeps (most recent).
+const MAX_CONTEXT_NAMES: usize = 64;
+
+fn push_capped(v: &mut Vec<String>, s: &str) {
+    if s != PRIOR_WRITE_TOOL && !v.iter().any(|x| x == s) {
+        v.push(s.to_string());
+        let skip = v.len().saturating_sub(MAX_CONTEXT_NAMES);
+        v.drain(..skip);
+    }
+}
+
+/// An assistant message holding `calls` ((id, name, arguments)) and, in
+/// front, one synthetic write per file of `writes` (so the config-write
+/// history continues from them: appends and edits add to their content).
+fn calls_message(writes: &[(String, String)], calls: &[(String, String, String)]) -> Value {
+    let mut tc: Vec<Value> = writes
+        .iter()
+        .enumerate()
+        .map(|(i, (path, content))| {
+            serde_json::json!({"id": format!("shield_prior_{i}"), "type": "function",
+                "function": {"name": PRIOR_WRITE_TOOL,
+                    "arguments": serde_json::json!({"path": path, "content": content}).to_string()}})
+        })
+        .collect();
+    tc.extend(calls.iter().map(|(id, name, args)| {
+        serde_json::json!({"id": id, "type": "function",
+            "function": {"name": name, "arguments": args}})
+    }));
+    serde_json::json!({"role": "assistant", "content": null, "tool_calls": tc})
+}
+
+fn merge_links(links: &mut Vec<(String, String)>, new: Vec<(String, String)>) {
+    for (l, t) in new {
+        links.retain(|(x, _)| *x != l);
+        links.push((l, t));
+    }
+    let skip = links.len().saturating_sub(config_write::MAX_PRIOR_LINKS);
+    links.drain(..skip);
+}
+
+/// [`request_tools`] of a Responses API request that continues a stored
+/// conversation (`previous_response_id`): the model server holds the
+/// earlier turns, so their tool calls, results, document fields, written
+/// files and links come from `prior` (the context stored with the
+/// continued response), in front of what this request carries. Tool
+/// results of this request resolve to the stored calls by id, as in a
+/// conversation sent in full.
+pub(crate) fn request_tools_with(
+    body: &Map<String, Value>,
+    prior: Option<&ToolContext>,
+) -> Option<Arc<RequestTools>> {
+    let Some(prior) = prior else {
+        return request_tools(body);
+    };
+    let mut view = Map::new();
+    for k in ["tools", "functions", "tool_choice", "function_call"]
+        .iter()
+        .chain(RAG_BODY_FIELDS)
+    {
+        if let Some(v) = body.get(*k) {
+            view.insert((*k).to_string(), v.clone());
+        }
+    }
+    let calls: Vec<(String, String, String)> = prior
+        .calls
+        .iter()
+        .map(|(id, name)| (id.clone(), name.clone(), String::new()))
+        .collect();
+    let mut messages = vec![calls_message(&prior.writes, &calls)];
+    if let Some(Value::Array(m)) = body.get("messages") {
+        messages.extend(m.iter().cloned());
+    }
+    view.insert("messages".into(), Value::Array(messages));
+    let mut t = request_tools(&view)
+        .map(|t| (*t).clone())
+        .unwrap_or_default();
+    let mut called = Vec::new();
+    for n in prior.called.iter().chain(&t.called_tools) {
+        push_capped(&mut called, n);
+    }
+    t.called_tools = called;
+    let mut results = Vec::new();
+    for n in prior.results.iter().chain(&t.tool_results) {
+        push_capped(&mut results, n);
+    }
+    t.tool_results = results;
+    let mut untrusted = prior.untrusted.clone();
+    for f in std::mem::take(&mut t.untrusted_fields) {
+        push_capped(&mut untrusted, &f);
+    }
+    t.untrusted_fields = untrusted;
+    let mut links = prior.links.clone();
+    merge_links(&mut links, std::mem::take(&mut t.prior_links));
+    t.prior_links = links;
+    let history = !t.prior_writes.is_empty()
+        || !t.prior_links.is_empty()
+        || !t.called_tools.is_empty()
+        || !t.tool_results.is_empty()
+        || !t.untrusted_fields.is_empty();
+    if !declares_tools(&t) && !history {
+        return None;
+    }
+    Some(Arc::new(t))
+}
+
+/// The tool context to store with a response, after its request: the
+/// session facts, files and links of `tools` (the request's, earlier turns
+/// included: [`request_tools_with`]) and the call ids of `prior` and of
+/// the assistant calls in the request's `messages`, so that a later
+/// continuation resolves its tool results.
+pub(crate) fn context_after(
+    tools: Option<&RequestTools>,
+    body: &Map<String, Value>,
+    prior: Option<&ToolContext>,
+) -> ToolContext {
+    let mut ctx = ToolContext::default();
+    if let Some(t) = tools {
+        for n in &t.called_tools {
+            push_capped(&mut ctx.called, n);
+        }
+        for n in &t.tool_results {
+            push_capped(&mut ctx.results, n);
+        }
+        for f in &t.untrusted_fields {
+            push_capped(&mut ctx.untrusted, f);
+        }
+        ctx.writes = t.prior_writes.clone();
+        ctx.links = t.prior_links.clone();
+    }
+    let mut calls: Vec<(String, String)> = prior.map(|p| p.calls.clone()).unwrap_or_default();
+    if let Some(Value::Array(messages)) = body.get("messages") {
+        for m in messages {
+            if m.get("role").and_then(Value::as_str) != Some("assistant") {
+                continue;
+            }
+            if let Some(Value::Array(tc)) = m.get("tool_calls") {
+                for c in tc {
+                    let id = c.get("id").and_then(Value::as_str);
+                    let name = c.pointer("/function/name").and_then(Value::as_str);
+                    if let (Some(id), Some(name)) = (id, name) {
+                        calls.push((id.to_string(), name.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    let skip = calls.len().saturating_sub(MAX_CONTEXT_NAMES);
+    ctx.calls = calls.split_off(skip);
+    ctx
+}
+
+/// Adds the calls of a response's output ((call id, name, arguments), in
+/// output order: function calls and the built-in tool calls of
+/// [`builtin_call`]) to its stored tool context: names, ids, and the files
+/// and links they write, after the earlier ones (config-write history
+/// bounds).
+pub(crate) fn add_output_calls(ctx: &mut ToolContext, calls: &[(String, String, String)]) {
+    if calls.is_empty() {
+        return;
+    }
+    for (id, name, _) in calls {
+        push_capped(&mut ctx.called, name);
+        if !id.is_empty() {
+            ctx.calls.push((id.clone(), name.clone()));
+        }
+    }
+    let skip = ctx.calls.len().saturating_sub(MAX_CONTEXT_NAMES);
+    ctx.calls.drain(..skip);
+    let (writes, links) = config_write::history(&[calls_message(&ctx.writes, calls)]);
+    ctx.writes = writes;
+    merge_links(&mut ctx.links, links);
 }
 
 /// Whether the request declared tools (or a `tool_choice`): only then are

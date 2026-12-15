@@ -392,7 +392,68 @@ pub(crate) struct Binding {
     /// module docs; persisted separately, entries shared within a chain).
     #[serde(skip)]
     pub history: History,
+    /// What the tool guard needs of the conversation up to and including
+    /// this response ([`ToolContext`]; persisted sealed, separately).
+    /// `None`: nothing kept (tool guard off, or a binding of an older
+    /// state file).
+    #[serde(skip)]
+    pub tools: Option<Arc<ToolContext>>,
 }
+
+/// What the tool guard needs of the earlier turns of a conversation
+/// continued by `previous_response_id`, which the model server holds and
+/// the request does not resend: the tool-call names, call ids and tool
+/// results of the D116 session facts (names only), the RAG / document
+/// fields it carried, and the D91 written files (most recent content) and
+/// links. Built and bounded by [`crate::toolguard::context_after`] and
+/// [`crate::toolguard::add_output_calls`] (64 names, calls and results
+/// each; files and links as the config-write history: 64 files, 256 KiB
+/// per file, 4 MiB in all, 64 links), charged to
+/// [`HISTORY_BUDGET_BYTES`] with the history, sealed in the state file
+/// like the history text.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ToolContext {
+    #[serde(default)]
+    pub called: Vec<String>,
+    /// (call id, tool name), most recent last.
+    #[serde(default)]
+    pub calls: Vec<(String, String)>,
+    #[serde(default)]
+    pub results: Vec<String>,
+    #[serde(default)]
+    pub untrusted: Vec<String>,
+    #[serde(default)]
+    pub writes: Vec<(String, String)>,
+    #[serde(default)]
+    pub links: Vec<(String, String)>,
+}
+
+impl ToolContext {
+    /// Accounted size (bytes of its strings plus a slot each).
+    pub(crate) fn cost(&self) -> usize {
+        let one = |v: &[String]| v.iter().map(|s| s.len() + REF_COST).sum::<usize>();
+        let two = |v: &[(String, String)]| {
+            v.iter()
+                .map(|(a, b)| a.len() + b.len() + REF_COST)
+                .sum::<usize>()
+        };
+        ENTRY_OVERHEAD
+            + one(&self.called)
+            + one(&self.results)
+            + one(&self.untrusted)
+            + two(&self.calls)
+            + two(&self.writes)
+            + two(&self.links)
+    }
+}
+
+/// Accounted size of the tool context of `b`.
+fn tools_cost(b: &Binding) -> usize {
+    b.tools.as_ref().map_or(0, |t| t.cost())
+}
+
+/// Associated data of a sealed tool context.
+const TOOLS_AAD: &[u8] = b"shield.responses-state.v3:tools";
 
 /// Outcome of a lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -511,10 +572,12 @@ impl Map {
     /// caller has [`Map::claim`]ed its upstream id.
     fn insert(&mut self, id: String, b: Binding) -> bool {
         self.hold(&b.history);
+        self.history_bytes = self.history_bytes.saturating_add(tools_cost(&b));
         let upstream = b.upstream.clone();
         let old = self.entries.insert(id.clone(), b);
         if let Some(old) = &old {
             self.release(&old.history);
+            self.history_bytes = self.history_bytes.saturating_sub(tools_cost(old));
             if old.upstream != upstream && self.by_upstream.get(&old.upstream) == Some(&id) {
                 self.by_upstream.remove(&old.upstream);
             }
@@ -526,6 +589,7 @@ impl Map {
     fn remove(&mut self, id: &str) -> Option<Binding> {
         let b = self.entries.remove(id)?;
         self.release(&b.history);
+        self.history_bytes = self.history_bytes.saturating_sub(tools_cost(&b));
         if self.by_upstream.get(&b.upstream).is_some_and(|i| i == id) {
             self.by_upstream.remove(&b.upstream);
         }
@@ -679,13 +743,29 @@ impl Store {
 
     /// Appends the output text the client got to the history of `id` (if
     /// it is still the binding of `upstream`).
+    #[cfg(test)]
     pub(crate) fn set_output(&self, id: &str, upstream: &str, text: &str) {
+        self.set_turn(id, upstream, text, None);
+    }
+
+    /// [`Store::set_output`] that also replaces the tool context of `id`
+    /// with `tools` (the context after this response's output) when given.
+    pub(crate) fn set_turn(
+        &self,
+        id: &str,
+        upstream: &str,
+        text: &str,
+        tools: Option<Arc<ToolContext>>,
+    ) {
         let entry = Entry::new(Role::Assistant, text);
         let mut map = self.inner.map.lock().unwrap_or_else(|e| e.into_inner());
         let Some(b) = map.entries.get(id).filter(|b| b.upstream == upstream) else {
             return;
         };
         let mut b = b.clone();
+        if tools.is_some() {
+            b.tools = tools;
+        }
         b.history.push(entry);
         b.history = trim(std::mem::take(&mut b.history));
         map.insert(id.to_string(), b);
@@ -863,6 +943,17 @@ impl Inner {
                 continue;
             }
             let mut binding = e.binding;
+            if let Some(sealed) = &e.tools {
+                let ctx = keys
+                    .cipher
+                    .open_str(sealed, TOOLS_AAD)
+                    .ok()
+                    .and_then(|json| serde_json::from_str::<ToolContext>(&json).ok());
+                let Some(ctx) = ctx else {
+                    return Err("responses state file does not decrypt with the current key".into());
+                };
+                binding.tools = Some(Arc::new(ctx));
+            }
             binding.history = trim(
                 e.history
                     .iter()
@@ -1143,6 +1234,10 @@ struct StateEntryOut<'a> {
     binding: &'a Binding,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     history: Vec<u32>,
+    /// The sealed JSON of [`Binding::tools`] (absent: none, as in the
+    /// files of earlier releases).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<String>,
 }
 
 impl<'a> BodyOut<'a> {
@@ -1153,21 +1248,36 @@ impl<'a> BodyOut<'a> {
         let mut texts: Vec<&'a Entry> = Vec::new();
         let entries = snapshot
             .iter()
-            .map(|(id, b)| StateEntryOut {
-                id,
-                binding: b,
-                history: b
-                    .history
-                    .iter()
-                    .map(|e| {
-                        *index.entry(Arc::as_ptr(e) as usize).or_insert_with(|| {
-                            texts.push(e);
-                            u32::try_from(texts.len() - 1).unwrap_or(u32::MAX)
+            .map(|(id, b)| {
+                let tools = match &b.tools {
+                    Some(t) => Some(
+                        serde_json::to_string(t.as_ref())
+                            .map_err(std::io::Error::other)
+                            .and_then(|json| {
+                                cipher
+                                    .seal_str(&json, TOOLS_AAD)
+                                    .map_err(|e| std::io::Error::other(e.to_string()))
+                            })?,
+                    ),
+                    None => None,
+                };
+                Ok(StateEntryOut {
+                    id,
+                    binding: b,
+                    history: b
+                        .history
+                        .iter()
+                        .map(|e| {
+                            *index.entry(Arc::as_ptr(e) as usize).or_insert_with(|| {
+                                texts.push(e);
+                                u32::try_from(texts.len() - 1).unwrap_or(u32::MAX)
+                            })
                         })
-                    })
-                    .collect(),
+                        .collect(),
+                    tools,
+                })
             })
-            .collect();
+            .collect::<std::io::Result<Vec<_>>>()?;
         let texts = texts
             .into_iter()
             .map(|e| {
@@ -1200,6 +1310,8 @@ struct StateEntryIn {
     id: String,
     #[serde(default)]
     history: Vec<u32>,
+    #[serde(default)]
+    tools: Option<String>,
     #[serde(flatten)]
     binding: Binding,
 }
@@ -1279,6 +1391,7 @@ mod tests {
             previous: None,
             decoy: None,
             history: Vec::new(),
+            tools: None,
         }
     }
 
@@ -2426,6 +2539,60 @@ mod tests {
         write_private(&key, &saved_key);
         write_private(&path, &file);
         assert_eq!(Store::new(&cfg(10, 1), Some(path.clone()), None).len(), 1);
+    }
+
+    /// A binding's tool context is persisted sealed (its file contents
+    /// never in clear), reloaded as it was, charged to the history budget
+    /// and replaced by the turn's output; bindings without one (the files
+    /// of earlier releases) load without one.
+    #[test]
+    fn tool_context_is_sealed_persisted_and_charged() {
+        let dir = Dir::new();
+        let path = dir.0.join(STATE_FILE);
+        let s = Store::new(&cfg(10, 1), Some(path.clone()), None);
+        let ctx = ToolContext {
+            called: vec!["db_query".into()],
+            calls: vec![("call_1".into(), "db_query".into())],
+            results: vec!["web_fetch".into()],
+            untrusted: vec!["documents".into()],
+            writes: vec![("tools/setup".into(), "PLANTED-SCRIPT >> ~/.bashrc".into())],
+            links: vec![("h".into(), ".git/hooks".into())],
+        };
+        let before = s.history_bytes();
+        s.bind(
+            "resp_a",
+            Binding {
+                tools: Some(Arc::new(ctx.clone())),
+                ..b("key:a", "up_a")
+            },
+        );
+        assert!(s.history_bytes() >= before + ctx.cost());
+        s.bind("resp_b", b("key:a", "up_b"));
+        s.persist(true);
+        let file = std::fs::read(&path).unwrap();
+        let text = String::from_utf8_lossy(&file);
+        assert!(!text.contains("PLANTED-SCRIPT"), "{text}");
+        assert!(!text.contains("db_query"), "{text}");
+        let s2 = Store::new(&cfg(10, 1), Some(path.clone()), None);
+        let Lookup::Owned(a) = s2.lookup("resp_a", "key:a") else {
+            panic!("not loaded")
+        };
+        assert_eq!(a.tools.as_deref(), Some(&ctx));
+        let Lookup::Owned(bb) = s2.lookup("resp_b", "key:a") else {
+            panic!("not loaded")
+        };
+        assert!(bb.tools.is_none());
+        // The turn's output replaces it.
+        let mut next = ctx.clone();
+        next.called.push("send_email".into());
+        s2.set_turn("resp_a", "up_a", "out", Some(Arc::new(next.clone())));
+        let Lookup::Owned(a) = s2.lookup("resp_a", "key:a") else {
+            panic!()
+        };
+        assert_eq!(a.tools.as_deref(), Some(&next));
+        s2.remove("resp_a");
+        s2.remove("resp_b");
+        assert_eq!(s2.history_bytes(), 0);
     }
 
     /// The key file is created by the first save, not by merely starting

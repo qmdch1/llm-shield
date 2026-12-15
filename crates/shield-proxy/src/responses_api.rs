@@ -105,7 +105,9 @@ use crate::error::ApiError;
 use crate::request::{
     estimate_tokens, Limits, Prepared, Rejection, Segment, REQUEST_PARAM_ROLE, TOOL_DEFINITION_ROLE,
 };
-use crate::responses_store::{entries_of, valid_id, Binding, History, Lookup, Role, Store};
+use crate::responses_store::{
+    entries_of, valid_id, Binding, History, Lookup, Role, Store, ToolContext,
+};
 
 /// The creation route.
 pub(crate) const CREATE_PATH: &str = "/v1/responses";
@@ -451,6 +453,8 @@ pub(crate) struct Native {
     /// Stored history of the continued response (inspected in front of
     /// this turn).
     prior: History,
+    /// Stored tool context of the continued response.
+    prior_tools: Option<Arc<ToolContext>>,
     /// The view's message 0 is the client's `instructions` (never part of
     /// the stored history: the model server does not carry them over).
     instructions_msg: bool,
@@ -470,6 +474,11 @@ pub(crate) struct Fwd {
     /// output text is added once the client got it
     /// ([`crate::responses_store::Store::set_output`]).
     pub history: History,
+    /// The tool guard's context after this turn's input (the chain's plus
+    /// this request's; `None` with the guard off); the output's calls are
+    /// added once the client got them
+    /// ([`crate::toolguard::add_output_calls`]).
+    pub tools: Option<Arc<ToolContext>>,
 }
 
 impl Fwd {
@@ -486,6 +495,7 @@ impl Fwd {
             previous: self.previous.clone(),
             decoy: self.decoy.clone(),
             history: self.history.clone(),
+            tools: self.tools.clone(),
         }
     }
 }
@@ -1015,6 +1025,7 @@ pub(crate) fn translate(
         }
     };
     let mut prior = History::new();
+    let mut prior_tools = None;
     let previous = match body.get("previous_response_id") {
         None | Some(Value::Null) => None,
         Some(Value::String(id)) => {
@@ -1032,6 +1043,7 @@ pub(crate) fn translate(
                 Lookup::Owned(b) => {
                     let shield = id.clone();
                     prior = b.history;
+                    prior_tools = b.tools;
                     body.insert("previous_response_id".into(), Value::String(b.upstream));
                     Some(shield)
                 }
@@ -1440,6 +1452,7 @@ pub(crate) fn translate(
         stripped_owned: tx.owned,
         stripped_unknown: tx.unknown,
         prior,
+        prior_tools,
         instructions_msg,
         body,
     };
@@ -2221,6 +2234,12 @@ impl Native {
         }))
     }
 
+    /// The tool context of the continued response (`None`: no
+    /// continuation, or none kept).
+    pub(crate) fn prior_tools(&self) -> Option<&Arc<ToolContext>> {
+        self.prior_tools.as_ref()
+    }
+
     /// The bytes to forward: the native body plus what the pipeline added
     /// to the view (`cache_salt`, the decoy tool).
     pub(crate) fn finish(
@@ -2276,6 +2295,7 @@ impl Native {
                 decoy,
                 model,
                 history,
+                tools: None,
             },
         ))
     }
@@ -2612,6 +2632,7 @@ mod tests {
                 previous: None,
                 decoy: None,
                 history: Vec::new(),
+                tools: None,
             },
         );
         let limits = Limits::from_config(&cfg);
@@ -2710,6 +2731,7 @@ mod tests {
                 previous: None,
                 decoy: None,
                 history,
+                tools: None,
             },
         );
     }

@@ -55,7 +55,7 @@ use crate::responses_api::{builtin_item_allowed, Fwd};
 use crate::responses_out::{
     call_args, call_item, call_namespace, chat_usage, item_passes, message_item, message_texts,
     now_s, output_text, reasoning_item, reasoning_texts, responses_usage, spawn_withheld_event,
-    Kind, Shell, Terminal,
+    turn_tools, Kind, Shell, Terminal,
 };
 use crate::responses_store::{valid_id, Store};
 use crate::sse::{SseParser, StreamInspector, Upstream, UpstreamFailure, KEEPALIVE};
@@ -729,7 +729,7 @@ struct Back {
     /// Where the released output text goes (stored responses): recorded
     /// once, at the end of the stream, on failure or when the client goes
     /// away.
-    record: Option<(Store, String)>,
+    record: Option<(Store, Fwd)>,
     /// The tool guard's policy for built-in tool items that act like tool
     /// calls (`None`: the guard is off).
     policy: Option<ToolPolicy>,
@@ -798,14 +798,19 @@ impl Back {
     /// Adds the output text released to the client to the history of the
     /// stored response (once).
     fn record_output(&mut self) {
-        let Some((store, id)) = self.record.take() else {
+        let Some((store, fwd)) = self.record.take() else {
             return;
         };
         let Some(up) = lock(&self.shared).bound.clone() else {
             return;
         };
         let items: Vec<Value> = self.items.iter().map(|i| i.json(i.status)).collect();
-        store.set_output(&id, &up, &output_text(&items));
+        store.set_turn(
+            &fwd.shield_id,
+            &up,
+            &output_text(&items),
+            turn_tools(&fwd, &items),
+        );
     }
 
     fn emit(&mut self, ty: &str, mut fields: Map<String, Value>) {
@@ -1375,7 +1380,7 @@ pub(crate) fn stream_body<H: Send + 'static>(
         .then(|| (state.inner.responses.clone(), fwd.clone()));
     let record = fwd
         .store
-        .then(|| (state.inner.responses.clone(), fwd.shield_id.clone()));
+        .then(|| (state.inner.responses.clone(), fwd.clone()));
     let forward = Forward {
         inner: upstream,
         parser: SseParser::default(),

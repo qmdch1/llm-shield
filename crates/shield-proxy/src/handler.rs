@@ -2101,8 +2101,11 @@ async fn handle_inner(
     // 11. Forward.
     // Only the tool guard reads these (declared tools, session facts and
     // the D91 write history, which scans the whole conversation).
+    // A Responses API continuation brings the stored context of its
+    // earlier turns (the model server holds them, the request does not).
+    let prior_tools = resp_native.as_ref().and_then(|n| n.prior_tools().cloned());
     let mut request_tools = if tool_guard.enabled {
-        crate::toolguard::request_tools(&prepared.body)
+        crate::toolguard::request_tools_with(&prepared.body, prior_tools.as_deref())
     } else {
         None
     };
@@ -2127,7 +2130,14 @@ async fn handle_inner(
     // Responses API: the native body with the view's additions.
     let (body, responses_fwd) = match resp_native.take() {
         Some(n) => {
-            let (b, f) = n.finish(&prepared, request_tools.as_ref())?;
+            let (b, mut f) = n.finish(&prepared, request_tools.as_ref())?;
+            if tool_guard.enabled {
+                f.tools = Some(std::sync::Arc::new(crate::toolguard::context_after(
+                    request_tools.as_deref(),
+                    &prepared.body,
+                    prior_tools.as_deref(),
+                )));
+            }
             (b, Some(f))
         }
         None => (

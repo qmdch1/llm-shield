@@ -898,6 +898,45 @@ pub(crate) fn output_text(items: &[Value]) -> String {
     out
 }
 
+/// The tool calls of output items as the client got them, in order:
+/// (call id, name, arguments) of function calls and of the built-in tool
+/// items that act like calls ([`toolguard::builtin_call`]).
+pub(crate) fn output_calls(items: &[Value]) -> Vec<(String, String, String)> {
+    items
+        .iter()
+        .filter_map(Value::as_object)
+        .filter_map(|o| {
+            let id = o
+                .get("call_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            match o.get("type").and_then(Value::as_str) {
+                Some("function_call") => Some((
+                    id,
+                    o.get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    call_args(o),
+                )),
+                _ => toolguard::builtin_call(o).map(|(name, args)| (id, name, args)),
+            }
+        })
+        .collect()
+}
+
+/// The tool context to store after a turn: the request's
+/// ([`Fwd::tools`]) with the calls of the output the client got.
+pub(crate) fn turn_tools(
+    fwd: &Fwd,
+    items: &[Value],
+) -> Option<Arc<crate::responses_store::ToolContext>> {
+    let mut ctx = fwd.tools.as_deref()?.clone();
+    toolguard::add_output_calls(&mut ctx, &output_calls(items));
+    Some(Arc::new(ctx))
+}
+
 /// Output tokens estimated from a response object (~2 chars per token).
 pub(crate) fn estimate_output_tokens(v: &Value) -> u64 {
     let mut text = String::new();
@@ -932,16 +971,16 @@ pub(crate) async fn finish_created(
     if let Some(up) = &bound {
         store.bind(&fwd.shield_id, fwd.binding(up));
     }
-    let record = |text: &str| {
+    let record = |text: &str, items: &[Value]| {
         if let Some(up) = &bound {
-            store.set_output(&fwd.shield_id, up, text);
+            store.set_turn(&fwd.shield_id, up, text, turn_tools(fwd, items));
         }
     };
     if inspect_json_response(state, Endpoint::ChatCompletions, ctx, &mut view.chat)
         .await
         .is_err()
     {
-        record("");
+        record("", &[]);
         return Err(malformed());
     }
     let notice = state.config().messages.response_blocked();
@@ -956,11 +995,11 @@ pub(crate) async fn finish_created(
     };
     let error = view.error(state, ctx);
     let out = view.rebuild(&shell, error, &notice);
-    record(&output_text(
-        out.get("output")
-            .and_then(Value::as_array)
-            .map_or(&[][..], Vec::as_slice),
-    ));
+    let items = out
+        .get("output")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    record(&output_text(items), items);
     Ok(out)
 }
 
