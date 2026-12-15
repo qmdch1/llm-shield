@@ -48,6 +48,18 @@ Changes that operators and integrators need to know about, newest first. Upgrade
 - Components that disabled themselves at start-up did not show in `/admin/status`.
 - A warning about the egress guard was printed for configurations without an egress listener.
 
+### Security and robustness audit
+
+Every crate was reviewed for ways past Shield, for input that crashes, hangs or exhausts it, and for settings that do not do what they say; each fix has a regression test. The changes an installation can notice are listed, with what to do, in [docs/INSTALL.md, "Audit round (2026-12)"](docs/INSTALL.md#audit-round-2026-12). In short:
+
+- **Configuration**: entries that share a secret, an empty signed-user secret, auto-block and detector settings that can never act, revocation entries that can never match and values beyond what the runtime supports are refused; protections that are configured but not running, zeros that do not mean "off" and listener clashes are reported; errors name the key and never repeat a secret or a URL; `shield --check` predicts a start (it builds the detectors, the policy and the guard client).
+- **Requests**: bounded JSON values (1,048,576) and `prompt` / `input` items (2048) per request; the request-body budget charges only bytes that arrived; fields kept by `params.allow_extra` or `unknown_fields: allow` are inspected; the media verdict cache is per client identity.
+- **Responses**: a Responses API id is never shared between principals; call namespaces, error codes and echoed upstream fields are inspected; choices, tool calls, findings per event and what a stream retains are bounded.
+- **Media**: audio is forwarded only where it was transcribed; one PDF can no longer take hundreds of megabytes or minutes through object streams, repeated page content, predictor rows or operands without a deadline check; a mutation harness (1.6 million cases over 30 formats) is part of the tests.
+- **Administration**: wrong one-time codes are limited per token across addresses (429 `otp_locked`); commands run by root do not follow links planted in the service account's directories; `shield init` writes all files or none; admin commands refuse an answer that is not JSON.
+- **Audit trail**: rows inserted outside the chained writer and a re-sealed legacy head are reported; raw evidence decrypts only under its own event.
+- **Cluster, egress, notifications, kernel drop**: versions stamped far ahead of the clock are not adopted; forwarded bodies carry the proxy's own length and nothing is sent after a request ended; `SHIELD_NOTIFY_ALLOWED_NETS` follows the `allowed_nets` rules; `nft` is never taken from a relative `PATH` entry.
+
 ### Upgrade notes
 
 - Back up the configuration and the data directory before upgrading (stop the service for a consistent copy of the database).
