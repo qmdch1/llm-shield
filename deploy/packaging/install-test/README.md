@@ -30,6 +30,9 @@ sh deploy/packaging/install-test/run.sh --packages out/pkg --bundle out/bundle \
 | `setup-binary-ubuntu2404`, `setup-binary-rocky9` | `in-container.sh binary setup`: `install.sh` from release assets `run.sh` makes of `--binary` (a glibc archive whose binary does not run, then the static one), then `shield setup` on a host with no account and no unit |
 | `upgrade-rocky9`, `upgrade-ubuntu2404` | `upgrade.sh`: the previous build, then the new one: stop, back up, install, check, start (`--previous`; the previous build must know `shield init --profile enterprise`, 0.2.0 or later) |
 | `upgrade-setup-rocky9`, `upgrade-setup-ubuntu2404` | `upgrade.sh rpm|deb setup`: the new package over the running service (which keeps running), then `shield setup --restart` |
+| `check-rocky9`, `check-ubuntu2404` | `config-check.sh rpm|deb`: the configuration check of an upgrade from the previous build (`--previous`) with the package |
+| `check-offline-rocky9` | `config-check.sh offline`: the same with the offline installer (`--bundle`, `--previous-bundle`) |
+| `check-binary-ubuntu2404` | `config-check.sh binary`: the same with `install.sh` (`--binary`, `--previous-bundle`) |
 
 ## What is checked
 
@@ -53,6 +56,8 @@ The `shield setup` path (`setup-flow.sh`) instead of the init, models, ownership
 On both paths, with systemd: `systemctl restart` returns when Shield serves (`/healthz` answers at once), `systemctl reload` keeps the unit active with the reload on its status line, and with `WatchdogSec=` in a drop-in a process stopped with `kill -STOP` is restarted by the watchdog.
 
 `upgrade.sh` (install guide 9.1) adds: nothing lost by the upgrade and every chain verifying after it; an access record changed in the database file is detected (`history.integrity` turns bad) and its repair accepted; an access record inserted without chain columns is detected; an API key limited to other networks gets the same answer as a wrong key and an event with its id; `shield signout` and the previous access in `whoami`.
+
+`config-check.sh` (install guide 9.1, the check of the configuration when a new binary is put in place): the previous build runs as a service set up with `shield setup`; then three upgrades with the target's install path. A configuration both builds accept: no warning, the service keeps running, and `shield --check --service` run by hand creates or changes no file under `/etc/shield` and `/var/lib/shield`. One the previous build accepts and the new one refuses (two `auth.keys` with the same secret): the rpm and the deb print the warning with the `error:` line and install, the service keeps running the previous binary, `shield setup --restart` refuses to restart it and restarts it once the configuration is corrected; the offline installer and `install.sh` stop with the installed binary and unit byte-identical and no staged file left, and install with `--skip-config-check`. One that takes `${TEAM_KEY}` from an `EnvironmentFile=` in a drop-in: the installer's check and `shield setup --restart` pass, and the value appears in no output, no process listing taken meanwhile and not in the journal.
 
 `mock_llm.py` is a minimal OpenAI-compatible server that stands in for the model server.
 

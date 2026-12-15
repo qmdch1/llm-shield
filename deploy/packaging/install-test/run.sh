@@ -8,6 +8,9 @@
 #   --packages DIR    output of scripts/build-packages.sh for this machine's
 #                     architecture (rpm, deb; RPM-GPG-KEY-llm-shield when signed)
 #   --previous DIR    packages of the previous build: adds the upgrade tests
+#   --previous-bundle DIR  the previous build's offline bundle: with --bundle
+#                     adds the offline installer's configuration check, with
+#                     --binary install.sh's
 #   --bundle DIR      output of scripts/make-offline-bundle.sh: adds the
 #                     offline installer test (in a container without a network)
 #   --bundle-key FILE public key the bundle is signed with (default: the
@@ -28,8 +31,11 @@
 # rocky8, which needs systemd), upgrade-rocky9 upgrade-ubuntu2404 and
 # upgrade-setup-rocky9 upgrade-setup-ubuntu2404 (need --previous),
 # offline-rocky9 and setup-offline-rocky9 (need --bundle),
-# setup-binary-ubuntu2404 setup-binary-rocky9 (need --binary). Default:
-# every target the options allow.
+# setup-binary-ubuntu2404 setup-binary-rocky9 (need --binary),
+# check-rocky9 check-ubuntu2404 (the configuration check of an upgrade
+# with the rpm / deb; need --previous), check-offline-rocky9 (need --bundle
+# and --previous-bundle), check-binary-ubuntu2404 (install.sh; need --binary
+# and --previous-bundle). Default: every target the options allow.
 #
 # Needs a container engine that runs privileged containers with systemd as
 # PID 1. Containers run the machine's own architecture: the packages must
@@ -48,6 +54,7 @@ die() {
 HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 PACKAGES=""
 PREVIOUS=""
+PREVIOUS_BUNDLE=""
 BUNDLE=""
 BUNDLE_KEY=""
 BINARY=""
@@ -60,11 +67,12 @@ TARGETS=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
-    --packages | --previous | --bundle | --bundle-key | --binary | --models | --out | --docker | --dns)
+    --packages | --previous | --previous-bundle | --bundle | --bundle-key | --binary | --models | --out | --docker | --dns)
         [ $# -ge 2 ] || die "$1 needs a value"
         case "$1" in
         --packages) PACKAGES=$2 ;;
         --previous) PREVIOUS=$2 ;;
+        --previous-bundle) PREVIOUS_BUNDLE=$2 ;;
         --bundle) BUNDLE=$2 ;;
         --bundle-key) BUNDLE_KEY=$2 ;;
         --binary) BINARY=$2 ;;
@@ -98,10 +106,11 @@ abs() { (CDPATH='' cd -- "$1" && pwd); }
 }
 [ -d "$PACKAGES" ] || die "no such directory: $PACKAGES"
 PACKAGES=$(abs "$PACKAGES")
-for opt in "$PREVIOUS" "$BUNDLE" "$MODELS"; do
+for opt in "$PREVIOUS" "$PREVIOUS_BUNDLE" "$BUNDLE" "$MODELS"; do
     [ -z "$opt" ] || [ -d "$opt" ] || die "no such directory: $opt"
 done
 [ -z "$PREVIOUS" ] || PREVIOUS=$(abs "$PREVIOUS")
+[ -z "$PREVIOUS_BUNDLE" ] || PREVIOUS_BUNDLE=$(abs "$PREVIOUS_BUNDLE")
 [ -z "$BUNDLE" ] || BUNDLE=$(abs "$BUNDLE")
 [ -z "$MODELS" ] || MODELS=$(abs "$MODELS")
 if [ -n "$BUNDLE_KEY" ]; then
@@ -152,6 +161,12 @@ if [ -z "$TARGETS" ]; then
         if has "$PREVIOUS" 'llm-shield_*.deb'; then
             TARGETS="$TARGETS upgrade-ubuntu2404 upgrade-setup-ubuntu2404"
         fi
+        if has "$PREVIOUS" 'llm-shield-*.rpm'; then TARGETS="$TARGETS check-rocky9"; fi
+        if has "$PREVIOUS" 'llm-shield_*.deb'; then TARGETS="$TARGETS check-ubuntu2404"; fi
+    fi
+    if [ -n "$PREVIOUS_BUNDLE" ]; then
+        [ -z "$BUNDLE" ] || TARGETS="$TARGETS check-offline-rocky9"
+        [ -z "$BINARY" ] || TARGETS="$TARGETS check-binary-ubuntu2404"
     fi
     [ -z "$BUNDLE" ] || TARGETS="$TARGETS offline-rocky9 setup-offline-rocky9"
     [ -z "$BINARY" ] || TARGETS="$TARGETS setup-binary-ubuntu2404"
@@ -198,6 +213,24 @@ for target in $TARGETS; do
     esac
     t=${target#setup-}
     case "$t" in
+    check-offline-*)
+        [ -n "$BUNDLE" ] && [ -n "$PREVIOUS_BUNDLE" ] || die "$target needs --bundle and --previous-bundle"
+        dist=${t#check-offline-}
+        set -- -v "$PREVIOUS_BUNDLE:/oldbundle:ro" -v "$BUNDLE:/bundle:ro"
+        script="/t/config-check.sh offline"
+        ;;
+    check-binary-*)
+        [ -n "$BINARY" ] && [ -n "$PREVIOUS_BUNDLE" ] || die "$target needs --binary and --previous-bundle"
+        dist=${t#check-binary-}
+        set -- -v "$PREVIOUS_BUNDLE:/oldbundle:ro" -v "$OUT/rel:/rel:ro" -v "$SRC/install.sh:/install.sh:ro"
+        script="/t/config-check.sh binary"
+        ;;
+    check-*)
+        [ -n "$PREVIOUS" ] || die "$target needs --previous"
+        dist=${t#check-}
+        set -- -v "$PREVIOUS:/old:ro" -v "$PACKAGES:/new:ro"
+        script="/t/config-check.sh $(kind "$dist")"
+        ;;
     upgrade-*)
         [ -n "$PREVIOUS" ] || die "$target needs --previous"
         dist=${t#upgrade-}
@@ -227,7 +260,7 @@ for target in $TARGETS; do
     # The models are about 1.4 GB: installed once per package format and
     # path (the offline bundle brings its own).
     case "$t" in
-    upgrade-* | offline-*) ;;
+    upgrade-* | offline-* | check-*) ;;
     *)
         key="$(kind "$dist"):$flow"
         case " $models_used " in
