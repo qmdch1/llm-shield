@@ -1397,9 +1397,16 @@ fn malformed() -> ApiError {
     ApiError::upstream(axum::http::StatusCode::BAD_GATEWAY)
 }
 
-/// The tool context of a retrieved response (its declared tools and the
-/// decoy of the creating request), for the tool guard.
-fn retrieval_tools(v: &Value, decoy: Option<&str>) -> Option<Arc<RequestTools>> {
+/// The tool context of a retrieved response, for the tool guard: its
+/// declared tools, the decoy of the creating request and the
+/// conversation's context before the response (`before`:
+/// [`Binding::before`]: earlier calls and results, private-data state,
+/// written files and links), as when it was created.
+fn retrieval_tools(
+    v: &Value,
+    decoy: Option<&str>,
+    before: Option<&crate::responses_store::ToolContext>,
+) -> Option<Arc<RequestTools>> {
     let mut body = Map::new();
     if let Some(Value::Array(tools)) = v.get("tools") {
         let fns: Vec<Value> = tools
@@ -1433,7 +1440,7 @@ fn retrieval_tools(v: &Value, decoy: Option<&str>) -> Option<Arc<RequestTools>> 
         }
         _ => {}
     }
-    let tools = crate::toolguard::request_tools(&body);
+    let tools = crate::toolguard::request_tools_with(&body, before);
     match decoy {
         Some(d) => {
             let mut t = tools.map(|t| (*t).clone()).unwrap_or_default();
@@ -1508,7 +1515,9 @@ fn retrieval_echo(
 }
 
 /// A retrieved stored response (also the answer to a cancellation):
-/// inspected like a created one.
+/// inspected like a created one, with the tool context its conversation
+/// had before it ([`Binding::before`]; the caller refuses a retrieval
+/// without it while the tool guard is on).
 pub(crate) async fn finish_retrieved(
     state: &AppState,
     ctx: &InspectCtx,
@@ -1523,7 +1532,7 @@ pub(crate) async fn finish_retrieved(
         .model
         .clone()
         .or_else(|| clean(state, &ctx, view.model.as_deref()).map(str::to_string));
-    ctx.tools = retrieval_tools(&v, b.decoy.as_deref());
+    ctx.tools = retrieval_tools(&v, b.decoy.as_deref(), b.before.as_deref());
     let echo = retrieval_echo(state, &ctx, &v, b);
     drop(v);
     let raw = view.raw_slot_texts();

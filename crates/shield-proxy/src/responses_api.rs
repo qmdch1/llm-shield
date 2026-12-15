@@ -496,6 +496,7 @@ impl Fwd {
             decoy: self.decoy.clone(),
             history: self.history.clone(),
             tools: self.tools.clone(),
+            before: self.tools.clone(),
         }
     }
 }
@@ -2633,6 +2634,7 @@ mod tests {
                 decoy: None,
                 history: Vec::new(),
                 tools: None,
+                before: None,
             },
         );
         let limits = Limits::from_config(&cfg);
@@ -2732,6 +2734,7 @@ mod tests {
                 decoy: None,
                 history,
                 tools: None,
+                before: None,
             },
         );
     }

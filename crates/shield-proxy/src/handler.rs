@@ -4112,6 +4112,18 @@ async fn forward_responses_stored(
             return Err(crate::responses_api::not_found(&id, false));
         }
     };
+    // A stored response is judged with the tool context its conversation
+    // had before it. Without it (a binding of an older state file, or one
+    // created while the tool guard was off) the response is not shown
+    // judged without it: unknown, as an expired id (the client creates it
+    // again).
+    if matches!(route, Route::Get(_) | Route::Cancel(_))
+        && state.config().tool_guard.enabled
+        && binding.before.is_none()
+    {
+        response_not_found(cx, false).await;
+        return Err(crate::responses_api::not_found(&id, false));
+    }
     let up = &binding.upstream;
     let (method, upstream_path) = match &route {
         Route::Create => return Err(ApiError::internal()),
