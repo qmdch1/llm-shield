@@ -746,3 +746,99 @@ fn hwp_object_descriptions_are_extracted() {
         "{f}"
     );
 }
+
+/// An OfficeArt shape container whose property table (`typ`: 0xF00B,
+/// 0xF121 or 0xF122) holds a simple property, a name and the description
+/// `desc` (complex UTF-16 properties, null-terminated).
+pub(super) fn office_art_shape(typ: u16, desc: &str) -> Vec<u8> {
+    let w = |s: &str| -> Vec<u8> {
+        s.encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    };
+    let (name, d) = (w("Picture 1"), w(desc));
+    let mut body = Vec::new();
+    for (opid, op) in [
+        (0x007Fu16, 0x0001_0000u32),
+        (0x8380, name.len() as u32),
+        (0x8381, d.len() as u32),
+    ] {
+        body.extend_from_slice(&opid.to_le_bytes());
+        body.extend_from_slice(&op.to_le_bytes());
+    }
+    body.extend(name);
+    body.extend(d);
+    let mut fopt = vec![0x33, 0x00];
+    fopt.extend_from_slice(&typ.to_le_bytes());
+    fopt.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    fopt.extend(body);
+    let mut sp = vec![0x0F, 0x00, 0x04, 0xF0];
+    sp.extend_from_slice(&(fopt.len() as u32).to_le_bytes());
+    sp.extend(fopt);
+    sp
+}
+
+#[test]
+fn doc_shape_descriptions_and_comment_authors_are_extracted() {
+    use super::tests::{cfb_file, cfb_stream, doc_file};
+    let base = doc_file("Body text here", 0..0, 0, 0x00C1);
+    let mut word = cfb_stream(&base, "/WordDocument");
+    let mut table = cfb_stream(&base, "/1Table");
+    let put32 =
+        |b: &mut Vec<u8>, at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    // GrpXstAtnOwners (pair 36) and DggInfo (pair 50) after the table.
+    let owners_at = table.len();
+    for name in ["Reviewer Kim", "Reviewer Lee"] {
+        let u: Vec<u16> = name.encode_utf16().collect();
+        table.extend_from_slice(&(u.len() as u16).to_le_bytes());
+        table.extend(u.iter().flat_map(|c| c.to_le_bytes()));
+    }
+    let dgg_at = table.len();
+    table.extend(office_art_shape(0xF00B, "description for the detectors"));
+    table.extend(office_art_shape(0xF122, "tertiary alt text"));
+    put32(&mut word, 154 + 36 * 8, owners_at as u32);
+    put32(&mut word, 154 + 36 * 8 + 4, (dgg_at - owners_at) as u32);
+    put32(&mut word, 154 + 50 * 8, dgg_at as u32);
+    put32(&mut word, 154 + 50 * 8 + 4, (table.len() - dgg_at) as u32);
+    let doc = cfb_file(&[("/WordDocument", word.clone()), ("/1Table", table.clone())]);
+    let r = run(doc, None);
+    let f = fwd(&r);
+    assert!(f.contains("Body text here"), "{f}");
+    assert!(f.contains("Reviewer Kim\nReviewer Lee"), "{f}");
+    assert!(f.contains("alt: description for the detectors"), "{f}");
+    assert!(f.contains("alt: tertiary alt text"), "{f}");
+    // A property table whose complex data overruns its record is skipped.
+    let mut broken = office_art_shape(0xF00B, "never read");
+    let k = broken.len();
+    broken.truncate(k - 4);
+    let fopt_len = u32::from_le_bytes([broken[12], broken[13], broken[14], broken[15]]);
+    broken[12..16].copy_from_slice(&(fopt_len - 4).to_le_bytes());
+    let mut t2 = table[..dgg_at].to_vec();
+    t2.extend(&broken);
+    put32(&mut word, 154 + 50 * 8 + 4, (t2.len() - dgg_at) as u32);
+    let r = run(cfb_file(&[("/WordDocument", word), ("/1Table", t2)]), None);
+    assert!(!fwd(&r).contains("never read"), "{}", fwd(&r));
+}
+
+#[test]
+fn ppt_and_xls_shape_descriptions_are_extracted() {
+    use super::tests::{biff, cfb_stream, ppt_from_stream, xls_file};
+    let fixture = |f: &str| {
+        std::fs::read(format!("{}/tests/fixtures/{f}", env!("CARGO_MANIFEST_DIR")))
+            .expect("fixture")
+    };
+    let mut stream = cfb_stream(&fixture("ppt_basic.ppt"), "/PowerPoint Document");
+    stream.extend(office_art_shape(0xF00B, "slide picture alt text"));
+    let r = run(ppt_from_stream(&stream), None);
+    assert!(
+        fwd(&r).contains("alt: slide picture alt text"),
+        "{}",
+        fwd(&r)
+    );
+    let drawing = biff(0x00EC, &office_art_shape(0xF121, "sheet picture alt text"));
+    let x = xls_file(&[("Data", 0, 0, &[(0, 0, 0, 0)])], &["cell"], &[], &drawing);
+    let r = run(x, None);
+    let f = fwd(&r);
+    assert!(f.contains("alt: sheet picture alt text"), "{f}");
+}

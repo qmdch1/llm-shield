@@ -48,8 +48,10 @@
 //!    comments, form objects and equations (see `ole/hwp.rs`, `hwpx.rs`);
 //!    the whole DOC piece table (body, foot- / endnotes, headers /
 //!    footers, comments, text boxes, field codes; Word 6 / 95 8-bit text
-//!    in the code page of its language, fast-saved or not), XLS shared
-//!    strings (BIFF5: 8-bit cells in the `CODEPAGE` code page),
+//!    in the code page of its language, fast-saved or not; comment
+//!    authors), the descriptions (alternative text) of pictures and
+//!    drawing objects (DOC, XLS and PPT OfficeArt shapes, HWP 5 controls),
+//!    XLS shared strings (BIFF5: 8-bit cells in the `CODEPAGE` code page),
 //!    cells of every sheet, headers / footers, comments / text boxes,
 //!    defined names, and every PPT text atom (slides, notes, masters,
 //!    comments); OLE summary-information properties; e-mail headers

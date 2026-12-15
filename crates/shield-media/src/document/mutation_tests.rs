@@ -1544,6 +1544,41 @@ fn seeds() -> Vec<Seed> {
         s.push(seed("hwp", Document, h.clone()));
         cfb_inner("hwp", &h, &mut s);
     }
+    // Shape descriptions of the legacy formats and DOC comment authors.
+    {
+        use super::tests::{biff, cfb_file, cfb_stream, doc_file, ppt_from_stream, xls_file};
+        let shape = res::office_art_shape(0xF00B, "alt");
+        let base = doc_file("Body", 0..0, 0, 0x00C1);
+        let mut word = cfb_stream(&base, "/WordDocument");
+        let mut table = cfb_stream(&base, "/1Table");
+        let own = table.len();
+        table.extend_from_slice(&2u16.to_le_bytes());
+        table.extend("Kim".encode_utf16().take(2).flat_map(u16::to_le_bytes));
+        let dgg = table.len();
+        table.extend(&shape);
+        for (k, v) in [
+            (154 + 36 * 8, own),
+            (154 + 36 * 8 + 4, dgg - own),
+            (154 + 50 * 8, dgg),
+            (154 + 50 * 8 + 4, table.len() - dgg),
+        ] {
+            word[k..k + 4].copy_from_slice(&(v as u32).to_le_bytes());
+        }
+        let d = cfb_file(&[("/WordDocument", word), ("/1Table", table)]);
+        s.push(seed("doc", Document, d.clone()));
+        cfb_inner("doc", &d, &mut s);
+        let mut stream = cfb_stream(&fixture("ppt_basic.ppt"), "/PowerPoint Document");
+        stream.extend(&shape);
+        s.push(seed("ppt", Document, ppt_from_stream(&stream)));
+        let x = xls_file(
+            &[("S", 0, 0, &[(0, 0, 0, 0)])],
+            &["c"],
+            &[],
+            &biff(0x00EC, &shape),
+        );
+        s.push(seed("xls", Document, x.clone()));
+        cfb_inner("xls", &x, &mut s);
+    }
     // Tracked deletion and an object replacement image.
     let mut entries = unzip(&odf_seed(
         "application/vnd.oasis.opendocument.text",
