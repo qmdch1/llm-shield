@@ -126,9 +126,14 @@ trap 'rm -rf "$TMP"' EXIT INT TERM
 
 install_binary() { # install_binary SRC
     mkdir -p "$BINDIR" || die "cannot create $BINDIR (try --prefix or run as root)"
-    cp "$1" "$BINDIR/shield.new" || die "cannot write to $BINDIR"
-    chmod 755 "$BINDIR/shield.new"
-    mv -f "$BINDIR/shield.new" "$BINDIR/shield"
+    # A new file of its own (never a name someone else may have put a link
+    # at), renamed over the old binary: the old one is replaced, not written
+    # through.
+    new="$(mktemp "$BINDIR/.shield.XXXXXX")" || die "cannot write to $BINDIR"
+    if ! cat "$1" >"$new" || ! chmod 755 "$new" || ! mv -f "$new" "$BINDIR/shield"; then
+        rm -f "$new"
+        die "cannot write to $BINDIR"
+    fi
 }
 
 # Resolve the latest release tag (follows the /releases/latest redirect).
@@ -191,9 +196,11 @@ fetch_verified() {
     verify_provenance "$TMP/$asset"
     rm -rf "$TMP/x"
     mkdir -p "$TMP/x"
-    tar -xzf "$TMP/$asset" -C "$TMP/x" || die "cannot extract $asset"
-    BIN="$(find "$TMP/x" -type f -name shield | head -n 1)"
-    [ -n "$BIN" ] || die "archive does not contain a shield binary"
+    # Only the binary, and only as a regular file: nothing else of the
+    # archive is extracted or followed.
+    tar -xzf "$TMP/$asset" -C "$TMP/x" ./shield 2>/dev/null || die "$asset does not contain ./shield"
+    BIN="$TMP/x/shield"
+    [ -f "$BIN" ] && [ ! -L "$BIN" ] || die "./shield in $asset is not a regular file; refusing to install it"
     chmod 755 "$BIN"
 }
 
