@@ -151,6 +151,7 @@ fn rule_literals(id: &str) -> (&'static [&'static str], (usize, usize)) {
                 "private",
                 "client",
                 "비밀번호",
+                "비번",
                 "패스워드",
                 "암호",
                 "시크릿",
@@ -545,7 +546,7 @@ fn rules() -> &'static Vec<Rule> {
             ),
             rule(
                 "dlp.secret.generic_high_entropy",
-                r#"(?i)(?:secret|api[_-]?key|apikey|access[_-]?key|access[_-]?token|auth[_-]?token|bearer|token|password|passwd|pwd|passphrase|private[_-]?key|client[_-]?secret|비밀번호|패스워드|암호|시크릿|토큰)["']?(?:\s{0,3}[:=]\s{0,3}|\s{0,3}(?:는|은)\s{0,3}|\s{1,3}is\s{1,3})["']?([A-Za-z0-9_\-+/=.!@#$%^&*~]{8,128})"#,
+                r#"(?i)(?:secret|api[_-]?key|apikey|access[_-]?key|access[_-]?token|auth[_-]?token|bearer|token|password|passwd|pwd|passphrase|private[_-]?key|client[_-]?secret|비밀번호|비번|패스워드|암호|시크릿|토큰)["']?(?:\s{0,3}[:=]\s{0,3}|\s{0,3}(?:는|은)\s{0,3}|\s{1,3}is\s{1,3})["']?([A-Za-z0-9_\-+/=.!@#$%^&*~]{8,128})"#,
                 1,
                 false,
                 40,
@@ -860,8 +861,27 @@ fn pem_footer() -> &'static Regex {
 
 const PEM_CAP: usize = 16 * 1024;
 
+/// `비번` is short for 비밀번호 (password) and also means "off duty": after
+/// it only a value with letters and digits that is not a date, a time or a
+/// shift note counts (`비번: Qwer1234!`, not `비번: 2024-12-25T09:00`,
+/// `비번은 09:00am-06:00pm`, `비번: Night-shift`).
+fn off_duty_shape(val: &str) -> bool {
+    let lower = val.to_ascii_lowercase();
+    // letters a date or time may carry
+    let rest = lower.replace("am", "").replace("pm", "");
+    let letters = rest
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic() && !matches!(c, 't' | 'z'))
+        .count();
+    let digits = val.chars().filter(char::is_ascii_digit).count();
+    letters < 2 || digits == 0
+}
+
 fn generic_value_ok(val: &str, keyword: &str) -> bool {
     if examples::placeholder_value(val) {
+        return false;
+    }
+    if keyword.contains("비번") && !keyword.contains("비밀번호") && off_duty_shape(val) {
         return false;
     }
     let has_alpha = val.chars().any(|c| c.is_alphabetic());
@@ -873,6 +893,7 @@ fn generic_value_ok(val: &str, keyword: &str) -> bool {
     let is_pw = kw.contains("pass")
         || kw.contains("pwd")
         || kw.contains("비밀번호")
+        || kw.contains("비번")
         || kw.contains("패스워드")
         || kw.contains("암호");
     if n >= 20 && ent >= 3.5 {

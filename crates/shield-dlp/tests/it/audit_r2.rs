@@ -486,3 +486,46 @@ fn an_ideographic_variation_selector_after_a_han_character_is_ordinary_text() {
         assert!(r.blocked, "{s:?}");
     }
 }
+
+// ------------------------------------------------ 비번 (password / off duty)
+
+#[test]
+fn a_password_after_the_short_korean_password_word_is_a_credential() {
+    let f = secrets();
+    for t in [
+        "비번: Qwer1234!",
+        "서버 비번은 Corp2024!@ 입니다",
+        "wifi 비번=Abcd!9xz2Q",
+        "관리자 비번: s3cr3tPw77",
+    ] {
+        assert!(redacted(&f, t), "{t}");
+    }
+}
+
+#[test]
+fn off_duty_dates_times_and_shift_notes_are_not_credentials() {
+    let f = secrets();
+    for t in [
+        "비번: 12/25(수)",
+        "비번은 내일이에요",
+        "비번: 09:00-18:00",
+        "비번 일정: 2024-12-25",
+        "비번: 2024.12.24~2024.12.26",
+        "비번은 3조, 4조",
+        "비번: A조/B조 교대",
+        "오늘 비번이라 쉽니다",
+        "비번: 2024-12-25T09:00",
+        "비번: 2024-12-25T09:00:00Z",
+        "비번=OFF",
+        "비번: Day-off",
+        "비번은 09:00am-06:00pm",
+        "비번: Night-shift",
+        "비번: weekend-shift",
+        "근무표 - 주간: 김민수, 야간: 이영희, 비번: 박지훈",
+        "비번 is 12/25",
+    ] {
+        let r = run_all(&f, t);
+        assert_eq!(r.text, t, "{t}");
+        assert!(r.findings.is_empty(), "{t}: {:?}", r.findings);
+    }
+}
