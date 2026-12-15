@@ -153,22 +153,24 @@ Every block event is first written to the History DB (SHA-256 hash chain), then 
 
 ## Performance
 
-End-to-end results from the bundled `shield-bench` harness: full inspection pipeline (detection, policy, response DLP, history, one access record per request), mock OpenAI-compatible upstream with zero latency, 16 concurrent clients, release build with mimalloc, plain HTTP, Apple M4 Pro (14 cores); median of three 6-second runs. Latency is the whole round trip through Shield (0.1 to 0.3 ms without it).
+End-to-end results from the bundled `shield-bench` harness: full inspection pipeline (detection, policy, response DLP, history, one access record per request), mock OpenAI-compatible upstream with zero latency, 16 concurrent clients, release build with mimalloc, plain HTTP, Apple M4 Pro (14 cores); median of seven 6-second runs. Latency is the whole round trip through Shield (0.1 to 0.3 ms without it).
 
 | Scenario | Throughput | p50 | p99 |
 |---|---:|---:|---:|
-| Chat, short prompt (2 KB response) | 37,600 req/s | 0.42 ms | 0.69 ms |
-| Streaming (4-char deltas, 2 KB = 512 deltas) | 3,550 req/s | 4.5 ms | 5.4 ms |
-| Attack (blocked with 403) | 79,200 req/s | 0.19 ms | 0.37 ms |
-| Conversation of 8 KB in 8 messages | 6,260 req/s | 2.3 ms | 5.7 ms |
-| Conversation of 32 KB in 16 messages | 2,180 req/s | 7.0 ms | 12.5 ms |
-| Conversation of 128 KB in 40 messages | 605 req/s | 25.4 ms | 41.9 ms |
-| Growing conversations (2 KB per turn, 20 turns), inspection cache off | 1,670 req/s | 9.3 ms | 21.3 ms |
-| Growing conversations, inspection cache on (64 MiB, the default) | 2,470 req/s | 6.3 ms | 12.9 ms |
+| Chat, short prompt (2 KB response) | 38,900 req/s | 0.40 ms | 0.69 ms |
+| Streaming (4-char deltas, 2 KB = 512 deltas) | 3,590 req/s | 4.4 ms | 5.6 ms |
+| Attack (blocked with 403) | 84,300 req/s | 0.18 ms | 0.33 ms |
+| Conversation of 8 KB in 8 messages | 6,670 req/s | 2.1 ms | 5.4 ms |
+| Conversation of 32 KB in 16 messages | 2,200 req/s | 6.8 ms | 13.3 ms |
+| Conversation of 128 KB in 40 messages | 614 req/s | 24.9 ms | 41.5 ms |
+| Growing conversations (2 KB per turn, 20 turns), inspection cache off | 1,620 req/s | 9.3 ms | 29.4 ms |
+| Growing conversations, inspection cache on (64 MiB, the default) | 2,470 req/s | 6.3 ms | 13.6 ms |
 
 Every row but the last was measured with the inspection result cache off (`--inspect-cache-mb 0`), so every byte of every request is inspected: the harness re-sends identical prompts, which the cache would answer from memory. No scenario produced an error response (other than the intended 403s).
 
 Compared with the previous release on the same machine in the same session: long conversations are inspected 1.56x (8 KB), 1.77x (32 KB) and 1.83x (128 KB) faster with identical detection results; the cache adds 1.48x on growing conversations; short chat requests are about 5% slower (0.02 ms each) because every request now gets an access record; streaming is unchanged within noise.
+
+The security audit that followed added inspection work (more normaliser readings, a second view for system-prompt leaks, more DLP forms, a metered JSON parser, tool-call checks for more shapes). Measured against the build before the audit, seven runs each with the two builds alternating, every scenario is within 4% of it, which is less than the spread between runs; the one cost the audit had introduced (up to 12% on requests with a system prompt) was removed without changing a result. Input made of nested encodings is inspected about 40% more slowly than before: decoded text now gets the same readings as written text, and nesting beyond `max_depth` is refused instead of passed unscanned. Not in the table: a long coding-agent conversation pays for the tool guard's scan of its earlier tool calls on every request (about 3 ms with 50 earlier calls, 8 ms with 200, 39 ms with 1000), with or without the inspection cache.
 
 Streaming latency is the total for 512 deltas sent back to back by a zero-latency mock; against a real model generating tokens it adds only the per-delta inspection cost. These are numbers from a development laptop, not a server sizing: measure on the target hardware. Sizing notes (CPU, memory, disk per access record): [docs/ko/deployment-ha.md](docs/ko/deployment-ha.md).
 
