@@ -473,6 +473,41 @@ fn hsts_value(cfg: &shield_config::Config, conn: Option<&ConnInfo>) -> Option<He
     HeaderValue::from_str(&format!("max-age={max_age}")).ok()
 }
 
+/// A client a trusted proxy did not name ([`crate::client_ip::is_unresolved`])
+/// that has no API key or user of its own: its only identity, the proxy's
+/// address, is shared by every such client of that proxy.
+fn anonymous_unresolved(source: &Source) -> bool {
+    crate::client_ip::is_unresolved(source) && source.key_id.is_none() && source.user_id.is_none()
+}
+
+/// The owner of the Responses API state of a request (stored responses,
+/// `previous_response_id`): its principal. An [`anonymous_unresolved`]
+/// client gets an owner of this request alone, so no other client of the
+/// proxy can retrieve, cancel, delete or continue its responses (the
+/// client resends its history instead of continuing by id).
+fn responses_owner(source: &Source, request_id: Uuid) -> String {
+    let p = crate::tenant::principal(source);
+    if anonymous_unresolved(source) {
+        format!("{p}|unresolved:{request_id}")
+    } else {
+        p
+    }
+}
+
+/// The source the prefix-cache salt (D112) is derived from: an
+/// [`anonymous_unresolved`] client gets a salt of this request alone, so
+/// it shares no upstream prefix cache with the other clients of the proxy
+/// (cache hits are visible in response times).
+fn salt_source(source: &Source, request_id: Uuid) -> std::borrow::Cow<'_, Source> {
+    if anonymous_unresolved(source) {
+        let mut s = source.clone();
+        s.key_id = Some(format!("unresolved:{request_id}"));
+        std::borrow::Cow::Owned(s)
+    } else {
+        std::borrow::Cow::Borrowed(source)
+    }
+}
+
 /// The TCP peer, canonical (an IPv4-mapped peer of a dual-stack listener
 /// is its IPv4 address, so IPv4 lists match it).
 fn peer_of(req: &Request) -> IpAddr {
@@ -1648,7 +1683,7 @@ async fn handle_inner(
     // request; the native body is what gets forwarded.
     let (parsed, mut resp_native) = match &responses {
         Some(_) => {
-            let owner = crate::tenant::principal(&source);
+            let owner = responses_owner(&source, request_id);
             let store = &state.inner.responses;
             match crate::responses_api::translate(
                 store,
@@ -2140,7 +2175,11 @@ async fn handle_inner(
     // Prefix-cache isolation (D112): the salt always comes from Shield
     // (client values were rejected/stripped as a server-owned field).
     if endpoint.generates_text() {
-        if let Some(salt) = state.inner.cache_salt.salt(&source) {
+        if let Some(salt) = state
+            .inner
+            .cache_salt
+            .salt(&salt_source(&source, request_id))
+        {
             prepared.add_field(crate::tenant::CACHE_SALT_FIELD, Value::String(salt));
         }
     }
@@ -4103,7 +4142,7 @@ async fn forward_responses_stored(
     use crate::responses_store::Lookup;
     let state = cx.state;
     let id = route.id().unwrap_or_default().to_string();
-    let owner = crate::tenant::principal(&cx.source);
+    let owner = responses_owner(&cx.source, cx.request_id);
     let store = &state.inner.responses;
     let binding = match store.lookup(&id, &owner) {
         Lookup::Owned(b) => b,

@@ -33,6 +33,26 @@ pub const MAX_XFF_BYTES: usize = 8 * 1024;
 pub const MAX_XFF_HOPS: usize = 64;
 /// Rightmost entries kept in `Source::forwarded_chain` (for events).
 const KEPT_CHAIN: usize = 32;
+/// Start of the entry Shield puts first in `Source::forwarded_chain` when
+/// a trusted proxy did not name the client ([`resolve_source_checked`]).
+/// It holds a comma, which no `X-Forwarded-For` entry can (entries are
+/// split at commas), so a client cannot write it.
+pub const UNRESOLVED_MARK: &str = "client address unknown, ";
+
+/// The `forwarded_chain` entry that marks an unresolved client: the
+/// address shown as `client_ip` is the trusted proxy's.
+fn unresolved_entry(proxy: IpAddr) -> String {
+    format!("{UNRESOLVED_MARK}client_ip {proxy} is the trusted proxy's")
+}
+
+/// `source` is a client a trusted proxy did not name (marked by
+/// [`resolve_source_checked`]): its `client_ip` is the proxy's.
+pub fn is_unresolved(source: &Source) -> bool {
+    source
+        .forwarded_chain
+        .first()
+        .is_some_and(|e| e.starts_with(UNRESOLVED_MARK))
+}
 
 /// Folds an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) to IPv4.
 #[inline]
@@ -141,6 +161,11 @@ pub fn resolve_source(peer_ip: IpAddr, headers: &HeaderMap, trusted: &[IpNet]) -
 /// caller must not let it pass checks on the proxy's behalf (`ip_allow`,
 /// a key's networks). An absent header leaves the request the proxy's
 /// own (not unresolved).
+///
+/// An unresolved source says so where an operator looks: the first entry
+/// of its `forwarded_chain` (which every event and the access record of
+/// the request carry) is [`UNRESOLVED_MARK`] followed by the address
+/// `client_ip` holds ([`is_unresolved`]).
 pub fn resolve_source_checked(
     peer_ip: IpAddr,
     headers: &HeaderMap,
@@ -178,6 +203,9 @@ pub fn resolve_source_checked(
         .take(KEPT_CHAIN)
         .map(|e| e.chars().take(64).collect())
         .collect();
+    if unresolved {
+        forwarded_chain.push(unresolved_entry(client_ip));
+    }
     forwarded_chain.reverse();
 
     let user_agent = headers
@@ -226,6 +254,11 @@ mod tests {
             let (s, unresolved) = resolve_source_checked(peer, &h(xff), &trusted);
             assert!(unresolved, "{xff:?}");
             assert_eq!(s.client_ip.to_string(), client, "{xff:?}");
+            assert!(is_unresolved(&s), "{xff:?}");
+            assert_eq!(
+                s.forwarded_chain[0],
+                format!("client address unknown, client_ip {client} is the trusted proxy's")
+            );
         }
         for xff in [
             "203.0.113.7",
@@ -235,6 +268,7 @@ mod tests {
             let (s, unresolved) = resolve_source_checked(peer, &h(xff), &trusted);
             assert!(!unresolved, "{xff:?}");
             assert_eq!(s.client_ip.to_string(), "203.0.113.7", "{xff:?}");
+            assert!(!is_unresolved(&s), "{xff:?}");
         }
         let (s, unresolved) = resolve_source_checked(peer, &HeaderMap::new(), &trusted);
         assert!(!unresolved);
