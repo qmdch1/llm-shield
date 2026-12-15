@@ -65,8 +65,11 @@ with. It works with its own temporary keyring, not yours, and removes it.
 
 `sh scripts/make-offline-bundle.sh ... --packages dist/packages` puts the
 public key and the signed checksums into the bundle's `packages/` with the
-packages. (`--sign KEYID` of that script is separate: it signs the bundle's own
-`SHA256SUMS`.) Build each architecture into its own directory.
+packages. (`--sign KEYID` or `--sign-key FILE` of that script is separate: it
+signs the bundle's own `SHA256SUMS`, with a key of your keyring or, like
+`build-packages.sh`, with the key file and `SHIELD_SIGN_PASSPHRASE`.) Build each
+architecture into its own directory. `scripts/release-assets.sh` does all of it
+for both architectures, the way the release workflow does.
 
 `sh deploy/packaging/test-signing.sh` tests all of this with a throwaway key.
 
@@ -211,8 +214,8 @@ sha256sum -c SHA256SUMS                     # every file: OK
 grep 'llm-shield_X.Y.Z-1_amd64.deb' SHA256SUMS   # the file you install is listed
 ```
 
-In the offline bundle these files are in `packages/`. On a GitHub release they
-are named `SHA256SUMS-amd64` / `SHA256SUMS-arm64` (use
+In the offline bundle these files are in `packages/`. On a GitHub release one
+`SHA256SUMS` and `SHA256SUMS.asc` cover every asset of the release (use
 `sha256sum -c --ignore-missing` if you downloaded only some files). Release
 assets of a pre-release have `-` where the checksum file has `~` in the name:
 rename the download to the listed name.
@@ -227,6 +230,8 @@ guide, by the scripts in [install-test/](install-test/README.md): in
 containers of Rocky Linux 9 and 10, Ubuntu 22.04 and 24.04 and Debian 12
 with systemd as PID 1 (signature check, installation, service start with
 the unit's hardening, self-test, upgrade from the previous build, removal),
+each both step by step and with `shield setup`, the bare binary with
+install.sh and `shield setup`,
 on Rocky Linux 8 without systemd, and with the offline installer in a
 container that has no network. Run them before a release. They were last
 run on arm64 packages; they do not cover a real host's kernel (SELinux,
