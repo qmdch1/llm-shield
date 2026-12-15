@@ -1284,6 +1284,30 @@ async fn handle_inner(
         .or(responses.as_ref().map(|_| Endpoint::ChatCompletions));
     let Some(endpoint) = endpoint else {
         match crate::probe::classify(&path) {
+            // A request a web page can make a visitor's browser send (plain
+            // HTTP, no required authentication, a browser's own shape)
+            // earns its address no strike: the event is raised, marked.
+            crate::probe::ProbeClass::Probe
+                if crate::probe::strike_exempt(
+                    req.extensions().get::<ConnInfo>().map(|c| c.tls),
+                    cfg.auth.required,
+                    &method,
+                    req.headers(),
+                ) =>
+            {
+                cx.transport_event_full(
+                    DETECTOR,
+                    Category::AdminEndpointProbe,
+                    "admin_endpoint_probe",
+                    Severity::High,
+                    "admin endpoint probe (browser-shaped request on a plain-HTTP listener \
+                     without required authentication: no strike)",
+                    Some("(browser-shaped, no strike)"),
+                    false,
+                    false,
+                )
+                .await;
+            }
             crate::probe::ProbeClass::Probe => {
                 cx.transport_event(
                     Category::AdminEndpointProbe,
