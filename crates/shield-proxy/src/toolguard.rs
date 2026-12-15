@@ -86,6 +86,13 @@ use crate::responses_store::ToolContext;
 #[path = "config_write.rs"]
 mod config_write;
 
+/// Frozen reference of the request-side history work and the differential
+/// test against it (see `toolguard_reference/mod.rs`).
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "toolguard_reference/mod.rs"]
+mod reference;
+
 const DETECTOR: &str = "shield.tool_guard";
 
 /// Extracts the declared tools and `tool_choice` of a (validated) request
