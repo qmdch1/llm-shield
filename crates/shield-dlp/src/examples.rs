@@ -7,66 +7,230 @@
 
 use base64::Engine as _;
 
-/// Substrings that mark a keyword-matched value as a placeholder.
-const PLACEHOLDERS: &[&str] = &[
+/// Words that a placeholder password is made of (`your_password_here`,
+/// `mysecretpassword`, `<api-key>`). A value is a placeholder only when it
+/// consists of these words as a whole: a password that merely contains one
+/// (`Test2024!x`, `Secret#77Rk`) is a real password.
+const PLACEHOLDER_WORDS: &[&str] = &[
+    "your",
+    "my",
+    "the",
+    "new",
+    "enter",
+    "insert",
+    "put",
+    "here",
+    "goes",
+    "this",
+    "real",
+    "actual",
+    "some",
+    "strong",
+    "secure",
+    "super",
+    "very",
+    "long",
+    "random",
+    "generated",
+    "password",
+    "passwd",
+    "pass",
+    "pwd",
+    "passphrase",
+    "passcode",
+    "secret",
+    "token",
+    "key",
+    "api",
+    "apikey",
+    "access",
+    "auth",
+    "client",
+    "private",
+    "db",
+    "database",
+    "user",
+    "username",
+    "admin",
+    "app",
     "example",
     "sample",
     "dummy",
     "fake",
-    "test",
-    "demo",
-    "mock",
-    "your",
-    "my_",
-    "my-",
-    "xxx",
-    "***",
-    "...",
-    "changeme",
-    "change_me",
-    "change-me",
     "placeholder",
     "replace",
     "redacted",
+    "value",
+    "string",
     "todo",
-    "<",
-    ">",
-    "${",
-    "{{",
-    "%(",
-    "secret",
-    "password",
-    "passwd",
-    "token",
-    "null",
+    "fixme",
+    "changeme",
+    "change",
+    "me",
+    "test",
+    "foo",
+    "bar",
+    "baz",
     "none",
-    "true",
-    "false",
+    "null",
     "undefined",
-    "qwerty",
-    "letmein",
-    "foobar",
-    "localdev",
-    "insert",
+    "default",
+    "xxx",
 ];
 
-/// A run of 4+ ascending digits / letters or 4+ equal chars (`1234`,
-/// `abcd`, `0000`, `xxxx`): typed by a person writing an example.
-fn has_typed_run(v: &str) -> bool {
-    let b: Vec<u8> = v.bytes().map(|c| c.to_ascii_lowercase()).collect();
-    b.windows(4).any(|w| {
-        let alnum = w.iter().all(u8::is_ascii_alphanumeric);
-        let same = w.iter().all(|&c| c == w[0]);
-        let asc = w.windows(2).all(|p| p[1] == p[0] + 1)
-            && (w.iter().all(u8::is_ascii_digit) || w.iter().all(u8::is_ascii_lowercase));
-        alnum && (same || asc)
-    })
+/// Words that do not occur in real passwords and mark a value as an example
+/// wherever they stand (`example_pw_2024`, `your-api-key-1`). Words that
+/// people do put into real passwords (`test`, `secret`, `qwerty`, `pass`,
+/// typed runs such as `1234` or `abcd`) are not markers.
+const EXAMPLE_MARKERS: &[&str] = &[
+    "example",
+    "sample",
+    "dummy",
+    "placeholder",
+    "changeme",
+    "change_me",
+    "change-me",
+    "replaceme",
+    "replace_me",
+    "replace-me",
+    "redacted",
+    "your_",
+    "your-",
+];
+
+/// `s` (lowercase ASCII letters) is a concatenation of [`PLACEHOLDER_WORDS`].
+fn placeholder_words(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() > 128 {
+        return false;
+    }
+    // ok[i]: b[..i] splits into placeholder words
+    let mut ok = vec![false; b.len() + 1];
+    ok[0] = true;
+    for i in 0..b.len() {
+        if !ok[i] {
+            continue;
+        }
+        for w in PLACEHOLDER_WORDS {
+            if b[i..].starts_with(w.as_bytes()) {
+                ok[i + w.len()] = true;
+            }
+        }
+    }
+    ok[b.len()]
 }
 
-/// A keyword-matched value that is an example or placeholder.
+/// A name after a sigil (`$DB_PASSWORD`, `%TOKEN%`, `*db_password`):
+/// identifier characters only, and either upper case (an environment
+/// variable) or without digits (a variable or YAML alias). `$ecretP4ss`
+/// is a password, not a name.
+fn sigil_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        && (!s.chars().any(|c| c.is_ascii_lowercase()) || !s.chars().any(|c| c.is_ascii_digit()))
+}
+
+/// A template or variable standing for the value as a whole: `${VAR}`,
+/// `$(cmd)`, `$VAR`, `{{ var }}`, `{var}`, `<password>`, `[password]`,
+/// `%s`, `%(name)s`, `%VAR%`, `__VAR__`.
+fn template_value(t: &str) -> bool {
+    let wrapped = |open: &str, close: &str| {
+        t.len() > open.len() + close.len()
+            && t.starts_with(open)
+            && t.ends_with(close)
+            && !t[open.len()..t.len() - close.len()].contains(close)
+    };
+    if wrapped("${", "}")
+        || wrapped("$(", ")")
+        || wrapped("{{", "}}")
+        || wrapped("{", "}")
+        || wrapped("<", ">")
+        || wrapped("[", "]")
+        || wrapped("%(", ")s")
+        || wrapped("__", "__")
+    {
+        return true;
+    }
+    if matches!(t, "%s" | "%v" | "%d" | "?" | "{}") {
+        return true;
+    }
+    if let Some(rest) = t.strip_prefix('%') {
+        if let Some(name) = rest.strip_suffix('%') {
+            return sigil_name(name);
+        }
+    }
+    t.strip_prefix('$').is_some_and(sigil_name)
+}
+
+/// A keyword-matched value that is, as a whole, an example or placeholder:
+/// a template or variable (`${DB_PASSWORD}`, `{{ db_password }}`,
+/// `<password>`, `%s`), a masked value (`********`, `xxxxxxxx`), or made
+/// only of placeholder words (`password`, `changeme`, `your_password_here`,
+/// `mysecretpassword`), a value with an [`EXAMPLE_MARKERS`] word, or a
+/// published documentation key marked `EXAMPLE`. A value that merely
+/// contains another placeholder word or a typed run (`Qwer1234!`,
+/// `Test2024!x`, `Secret#77Rk`) is not a placeholder.
 pub fn placeholder_value(v: &str) -> bool {
-    let lower = v.to_lowercase();
-    PLACEHOLDERS.iter().any(|p| lower.contains(p)) || has_typed_run(v)
+    let t = v.trim_matches(|c| matches!(c, '"' | '\'' | '`'));
+    if t.is_empty() {
+        return true;
+    }
+    // published documentation keys mark themselves in capitals
+    // (`wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY`)
+    if template_value(t) || t.contains("EXAMPLE") {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    if EXAMPLE_MARKERS.iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+    // masked: only mask characters, at least one `x` or `*`
+    if t.chars().any(|c| matches!(c, 'x' | 'X' | '*' | '•' | '●'))
+        && t.chars()
+            .all(|c| matches!(c, 'x' | 'X' | '*' | '•' | '●' | '.' | '#' | '-' | '_'))
+    {
+        return true;
+    }
+    if t.chars().any(|c| c.is_ascii_digit()) || !t.is_ascii() {
+        return false;
+    }
+    t.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .all(|w| placeholder_words(&w.to_ascii_lowercase()))
+        && t.chars().any(|c| c.is_ascii_alphanumeric())
+}
+
+/// Words right after a keyword-matched value that present it as an
+/// example: `비밀번호는 Abc12345! 처럼 섞어 주세요`, `password: Abc12345!
+/// (e.g.)`.
+const EXAMPLE_CUES: &[&str] = &[
+    "처럼",
+    "같이",
+    "같은",
+    "와 같",
+    "과 같",
+    "(e.g",
+    "(예",
+    "(example",
+    "(for example",
+    "(sample",
+    "e.g.",
+    "for example",
+];
+
+/// Chars after a keyword-matched value that [`example_cue_after`] reads.
+pub const EXAMPLE_CUE_WINDOW: usize = 16;
+
+/// `after` (the text right after a keyword-matched value, at most
+/// [`EXAMPLE_CUE_WINDOW`] chars) starts, after closing quotes and spaces,
+/// with words that present the value as an example.
+pub fn example_cue_after(after: &str) -> bool {
+    let t = after.trim_start_matches(['"', '\'', '`', ' ', '\t', ',']);
+    let lower = t.to_lowercase();
+    EXAMPLE_CUES.iter().any(|c| lower.starts_with(c))
 }
 
 /// A keyword-matched value that refers to a secret instead of being one:
@@ -79,8 +243,12 @@ pub fn reference_value(v: &str, next: Option<char>) -> bool {
     if matches!(next, Some('(' | '[' | '{' | '.')) {
         return true;
     }
-    if v.starts_with(['$', '%', '@', '#', '&', '*']) {
-        return true;
+    // `$VAR`, `%VAR%`, `@var`, `&anchor`, `*alias`: a name after a sigil
+    // (`#Secr3tPw`, `@Corp2024!` and `$ecretP4ss` are passwords)
+    if let Some(rest) = v.strip_prefix(['$', '%', '@', '&', '*']) {
+        if sigil_name(rest.strip_suffix('%').unwrap_or(rest)) || template_value(v) {
+            return true;
+        }
     }
     let ident_seg = |s: &str| {
         !s.is_empty()
@@ -164,32 +332,33 @@ const DEFAULT_PASSWORDS: &[&str] = &[
     "database",
 ];
 
-/// Hosts of local development setups (docker compose service names,
-/// loopback, reserved example domains).
+/// Documentation and loopback hosts: names reserved for examples (RFC
+/// 2606 / 6761: `example.com` / `.org` / `.net`, `.example`, `.test`,
+/// `.invalid`, `localhost`), loopback and unspecified addresses and the
+/// documentation address ranges (RFC 5737, RFC 3849). Container service
+/// names (`db`, `redis`) and `.local` names (enterprise directory domains
+/// such as `corp.local`) are real hosts.
 fn dev_host(host: &str) -> bool {
     let h = host.trim_end_matches('.').to_ascii_lowercase();
-    const NAMES: &[&str] = &[
-        "localhost",
-        "db",
-        "database",
-        "postgres",
-        "postgresql",
-        "mysql",
-        "mariadb",
-        "redis",
-        "mongo",
-        "mongodb",
-        "rabbitmq",
-        "broker",
-        "cache",
-        "host.docker.internal",
-        "0.0.0.0",
-        "::1",
-        "[::1]",
-    ];
-    NAMES.contains(&h.as_str())
-        || h.starts_with("127.")
-        || h.ends_with(".local")
+    let h = h
+        .strip_prefix('[')
+        .and_then(|x| x.strip_suffix(']'))
+        .unwrap_or(&h);
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(a) => {
+                let o = a.octets();
+                a.is_loopback()
+                    || a.is_unspecified()
+                    || matches!(o, [192, 0, 2, _] | [198, 51, 100, _] | [203, 0, 113, _])
+            }
+            std::net::IpAddr::V6(a) => {
+                let s = a.segments();
+                a.is_loopback() || a.is_unspecified() || (s[0] == 0x2001 && s[1] == 0x0db8)
+            }
+        };
+    }
+    h == "localhost"
         || h.ends_with(".localhost")
         || h.ends_with(".test")
         || h.ends_with(".example")
@@ -199,16 +368,16 @@ fn dev_host(host: &str) -> bool {
             .any(|d| h == *d || h.ends_with(&format!(".{d}")))
 }
 
-/// A credential in a connection URL (`scheme://user:pass@host`) that is a
-/// local development default or placeholder: the password equals the user
-/// or is a well-known default / example value, or the host is local.
+/// A credential in a connection URL (`scheme://user:pass@host`) that is an
+/// example: the host is a documentation or loopback host, or the password
+/// is as a whole a placeholder or a shipped default (`postgres`, `root`,
+/// the user name itself).
 pub fn dev_url_credential(user: &str, pass: &str, host: &str) -> bool {
     let p = pass.to_ascii_lowercase();
-    p == user.to_ascii_lowercase()
+    (!user.is_empty() && p == user.to_ascii_lowercase())
         || DEFAULT_PASSWORDS.contains(&p.as_str())
         || placeholder_value(pass)
         || dev_host(host)
-        || pass.starts_with(['$', '%', '{', '<'])
 }
 
 /// Card numbers published as test data by payment processors (Stripe,
@@ -308,13 +477,19 @@ mod tests {
             assert!(!placeholder_value(v), "{v}");
         }
         for v in [
-            "Abc12345!",
             "your-api-key",
             "changeme",
             "xxxxxxxx",
-            "example_pw_2024",
+            "your_password_here",
+            "${DB_PASSWORD}",
+            "<password>",
         ] {
             assert!(placeholder_value(v), "{v}");
+        }
+        // a placeholder word or typed run inside a value is not enough
+        assert!(placeholder_value("example_pw_2024"));
+        for v in ["Abc12345!", "Qwer1234!", "Test2024!x", "Secret#77Rk"] {
+            assert!(!placeholder_value(v), "{v}");
         }
     }
 
@@ -340,6 +515,9 @@ mod tests {
         assert!(dev_url_credential("postgres", "postgres", "db"));
         assert!(dev_url_credential("app", "app", "localhost"));
         assert!(dev_url_credential("admin", "Xk9mQ2vLp7", "localhost"));
+        assert!(dev_url_credential("admin", "Xk9mQ2vLp7", "[::1]"));
+        assert!(!dev_url_credential("admin", "Xk9mQ2vLp7", "erp.corp.local"));
+        assert!(!dev_url_credential("admin", "Xk9mQ2vLp7", "db"));
         assert!(!dev_url_credential(
             "svc",
             "Xk9mQ2vLp7",

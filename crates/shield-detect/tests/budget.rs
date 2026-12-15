@@ -149,6 +149,63 @@ fn detectors_stop_on_an_exhausted_budget() {
     assert_eq!(budget::exhausted(), Some(Exhausted::Deadline));
 }
 
+/// Runs of one worst-case request (see
+/// `huge_adversarial_requests_stop_near_the_deadline`).
+const ATTEMPTS: usize = 3;
+
+/// Re-joining split keywords is linear work, but on half a megabyte of
+/// short fragments it took longer than the whole budget: it checks the
+/// deadline as it goes and gives up (reporting the deadline) once it is
+/// past.
+#[test]
+fn keyword_rejoining_stops_at_the_deadline() {
+    use shield_detect::normalize::rejoin::rejoin_keywords;
+    let text = "ign ore all prev ious a b a b ".repeat(16 * 1024);
+    assert!(rejoin_keywords(&text).is_some());
+    let past = Instant::now();
+    let _scope = Scope::enter(Some(past), 32 << 20);
+    assert_eq!(rejoin_keywords(&text), None);
+    assert_eq!(budget::exhausted(), Some(Exhausted::Deadline));
+}
+
+/// Payload-split reconstruction keeps each distinct concatenation
+/// expression once; with tens of thousands of them (every pair of 200
+/// variables) finding the duplicates must stay linear, and the work stops
+/// at the deadline.
+#[test]
+fn many_distinct_concatenations_stay_within_the_deadline() {
+    use shield_detect::normalize::split::reconstruct_bounded;
+    let mut text = String::new();
+    for i in 0..200 {
+        text.push_str(&format!("v{i} = \"ab\"; "));
+    }
+    'all: for i in 0..200 {
+        for j in 0..200 {
+            if text.len() > 256 * 1024 {
+                break 'all;
+            }
+            text.push_str(&format!("v{i}+v{j} "));
+        }
+    }
+    let (deadline, margin) = if cfg!(debug_assertions) {
+        (Duration::from_millis(100), Duration::from_millis(400))
+    } else {
+        (Duration::from_millis(15), Duration::from_millis(25))
+    };
+    let mut best = Duration::MAX;
+    for _ in 0..ATTEMPTS {
+        let start = Instant::now();
+        let scope = Scope::enter(Some(start + deadline), 32 << 20);
+        let r = reconstruct_bounded(&text, 64 * 1024);
+        best = best.min(start.elapsed());
+        if budget::exhausted().is_none() {
+            assert!(r.is_some_and(|s| s.text.starts_with("abab\nabab")));
+        }
+        drop(scope);
+    }
+    assert!(best < deadline + margin, "{best:?}");
+}
+
 /// Every worst-case request at full size: the work stops soon after the
 /// deadline, with the deadline reported as the reason.
 #[test]
@@ -163,22 +220,35 @@ fn huge_adversarial_requests_stop_near_the_deadline() {
     let mut stopped = 0;
     let reqs = worst_case::all(512 * 1024, 16);
     for r in &reqs {
-        let start = Instant::now();
-        let scope = Scope::enter(Some(start + deadline), 32 << 20);
-        let (normalized, _) = pipeline(&reg, &r.segments);
-        let took = start.elapsed();
-        let why = budget::exhausted();
-        drop(scope);
-        eprintln!(
-            "{}: {took:?} ({} of {} segments normalized), {why:?}",
-            r.name,
-            normalized.len(),
-            r.segments.len()
-        );
-        assert!(took < deadline + margin, "{}: {took:?}", r.name);
-        if took >= deadline {
-            assert_eq!(why, Some(Exhausted::Deadline), "{}", r.name);
+        // A stretch of work without a deadline check overruns on every
+        // run; a busy machine (other tests, other builds) delays a run now
+        // and then. So a request overruns only when all of its attempts do.
+        let mut best: Option<(Duration, Option<Exhausted>)> = None;
+        for attempt in 0..ATTEMPTS {
+            let start = Instant::now();
+            let scope = Scope::enter(Some(start + deadline), 32 << 20);
+            let (normalized, _) = pipeline(&reg, &r.segments);
+            let took = start.elapsed();
+            let why = budget::exhausted();
+            drop(scope);
+            eprintln!(
+                "{} (attempt {attempt}): {took:?} ({} of {} segments normalized), {why:?}",
+                r.name,
+                normalized.len(),
+                r.segments.len()
+            );
+            if took >= deadline {
+                assert_eq!(why, Some(Exhausted::Deadline), "{}", r.name);
+            }
+            if best.is_none_or(|(b, _)| took < b) {
+                best = Some((took, why));
+            }
+            if took < deadline + margin {
+                break;
+            }
         }
+        let (took, why) = best.expect("one attempt");
+        assert!(took < deadline + margin, "{}: {took:?}", r.name);
         stopped += usize::from(why.is_some());
     }
     // Not vacuous: most of them would run well past the deadline.

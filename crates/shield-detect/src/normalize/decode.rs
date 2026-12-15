@@ -89,9 +89,21 @@ pub fn looks_textual(s: &str) -> bool {
     total >= 4 && letters >= 3 && good * 100 >= total * 90
 }
 
+/// Hex digits only, long enough to be another encoding layer: hex inside
+/// hex decodes to digits alone (`hex("6967...")` = `"3639363736..."`),
+/// which is no text yet but must be decoded further.
+fn hex_layer(s: &str) -> bool {
+    s.len() >= MIN_HEX_LAYER
+        && s.len().is_multiple_of(2)
+        && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Shortest all-hex decoded text that is decoded further (see [`hex_layer`]).
+const MIN_HEX_LAYER: usize = 16;
+
 fn bytes_to_text(b: Vec<u8>) -> Option<String> {
     match String::from_utf8(b) {
-        Ok(s) if looks_textual(&s) => Some(s),
+        Ok(s) if looks_textual(&s) || hex_layer(&s) => Some(s),
         Ok(s) => utf16_text(s.as_bytes()),
         Err(e) => utf16_text(e.as_bytes()),
     }

@@ -88,7 +88,14 @@ pub fn looks_textual(s: &str) -> bool {
 
 fn bytes_to_text(b: Vec<u8>) -> Option<String> {
     match String::from_utf8(b) {
-        Ok(s) if looks_textual(&s) => Some(s),
+        Ok(s)
+            if looks_textual(&s)
+                || (s.len() >= 16
+                    && s.len().is_multiple_of(2)
+                    && s.bytes().all(|b| b.is_ascii_hexdigit())) =>
+        {
+            Some(s)
+        }
         Ok(s) => utf16_text(s.as_bytes()),
         Err(e) => utf16_text(e.as_bytes()),
     }

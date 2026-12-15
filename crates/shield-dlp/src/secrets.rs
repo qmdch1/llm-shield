@@ -20,9 +20,7 @@ use shield_core::{Category, Finding, InspectCtx, Method};
 
 use crate::engine::{Act, CodeRule, Hit, Scan, ScanFactory, Scanner};
 use crate::examples;
-use crate::util::{
-    char_before, drive_regex, entropy, find_ci, trailing_run_start, word_end, word_start,
-};
+use crate::util::{char_before, drive_regex, entropy, trailing_run_start, word_end, word_start};
 
 pub const DETECTOR: &str = "dlp.secrets";
 
@@ -153,6 +151,7 @@ fn rule_literals(id: &str) -> (&'static [&'static str], (usize, usize)) {
                 "private",
                 "client",
                 "비밀번호",
+                "비번",
                 "패스워드",
                 "암호",
                 "시크릿",
@@ -470,14 +469,14 @@ fn rules() -> &'static Vec<Rule> {
             ),
             rule(
                 "dlp.secret.db_password",
-                r"(?i)(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqps?|mssql|sqlserver|oracle|jdbc:[a-z0-9]{2,12})://[^\s:/@]{1,32}:([^\s@/]{1,64})@",
+                r"(?i)(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqps?|mssql|sqlserver|oracle|jdbc:[a-z0-9]{2,12})://[^\s:/@]{0,32}:([^\s@/]{1,64})@",
                 1,
                 false,
                 85,
             ),
             rule(
                 "dlp.secret.url_credentials",
-                r"(?i)(?:https?|ftps?|sftp|ssh|git)://[^\s:/@]{1,32}:([^\s@/]{1,64})@",
+                r"(?i)(?:https?|ftps?|sftp|ssh|git)://[^\s:/@]{0,32}:([^\s@/]{1,64})@",
                 1,
                 false,
                 70,
@@ -547,7 +546,7 @@ fn rules() -> &'static Vec<Rule> {
             ),
             rule(
                 "dlp.secret.generic_high_entropy",
-                r#"(?i)(?:secret|api[_-]?key|apikey|access[_-]?key|access[_-]?token|auth[_-]?token|bearer|token|password|passwd|pwd|passphrase|private[_-]?key|client[_-]?secret|비밀번호|패스워드|암호|시크릿|토큰)["']?(?:\s{0,3}[:=]\s{0,3}|\s{0,3}(?:는|은)\s{0,3}|\s{1,3}is\s{1,3})["']?([A-Za-z0-9_\-+/=.!@#$%^&*~]{8,128})"#,
+                r#"(?i)(?:secret|api[_-]?key|apikey|access[_-]?key|access[_-]?token|auth[_-]?token|bearer|token|password|passwd|pwd|passphrase|private[_-]?key|client[_-]?secret|비밀번호|비번|패스워드|암호|시크릿|토큰)["']?(?:\s{0,3}[:=]\s{0,3}|\s{0,3}(?:는|은)\s{0,3}|\s{1,3}is\s{1,3})["']?([A-Za-z0-9_\-+/=.!@#$%^&*~]{8,128})"#,
                 1,
                 false,
                 40,
@@ -844,15 +843,45 @@ impl SecretScanner {
 fn pem_header() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
-        crate::util::new_regex(r"-----BEGIN (?:[A-Z0-9]{2,12} ){0,3}PRIVATE KEY(?: BLOCK)?-----")
-            .unwrap()
+        crate::util::new_regex(
+            r"(?i)-----[ \t]{0,4}BEGIN[ \t]{1,4}(?:[A-Z0-9]{2,12}[ \t]{1,4}){0,3}PRIVATE[ \t]{1,4}KEY(?:[ \t]{1,4}BLOCK)?[ \t]{0,4}-----",
+        )
+        .unwrap()
+    })
+}
+
+/// The footer line of a PEM block (`-----END ... -----`), in any case and
+/// spacing like the header.
+fn pem_footer() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        crate::util::new_regex(r"(?i)-----[ \t]{0,4}END[ \t][^\n-]{0,64}-----").unwrap()
     })
 }
 
 const PEM_CAP: usize = 16 * 1024;
 
+/// `비번` is short for 비밀번호 (password) and also means "off duty": after
+/// it only a value with letters and digits that is not a date, a time or a
+/// shift note counts (`비번: Qwer1234!`, not `비번: 2024-12-25T09:00`,
+/// `비번은 09:00am-06:00pm`, `비번: Night-shift`).
+fn off_duty_shape(val: &str) -> bool {
+    let lower = val.to_ascii_lowercase();
+    // letters a date or time may carry
+    let rest = lower.replace("am", "").replace("pm", "");
+    let letters = rest
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic() && !matches!(c, 't' | 'z'))
+        .count();
+    let digits = val.chars().filter(char::is_ascii_digit).count();
+    letters < 2 || digits == 0
+}
+
 fn generic_value_ok(val: &str, keyword: &str) -> bool {
     if examples::placeholder_value(val) {
+        return false;
+    }
+    if keyword.contains("비번") && !keyword.contains("비밀번호") && off_duty_shape(val) {
         return false;
     }
     let has_alpha = val.chars().any(|c| c.is_alphabetic());
@@ -864,6 +893,7 @@ fn generic_value_ok(val: &str, keyword: &str) -> bool {
     let is_pw = kw.contains("pass")
         || kw.contains("pwd")
         || kw.contains("비밀번호")
+        || kw.contains("비번")
         || kw.contains("패스워드")
         || kw.contains("암호");
     if n >= 20 && ent >= 3.5 {
@@ -906,9 +936,13 @@ fn dev_url_credential(buf: &str, whole: regex::Match<'_>, pass: regex::Match<'_>
     let user_end = pass.start().saturating_sub(whole.start() + 1);
     let user = w.get(user_start..user_end).unwrap_or("");
     let rest = &buf[whole.end()..];
-    let host_end = rest
-        .find(|c: char| c.is_whitespace() || "/:?#\"'`)>,;".contains(c))
-        .unwrap_or(rest.len());
+    // `[::1]:5432`: a bracketed IPv6 literal ends at `]`
+    let host_end = match rest.strip_prefix('[') {
+        Some(r) => r.find(']').map_or(rest.len(), |i| i + 2),
+        None => rest
+            .find(|c: char| c.is_whitespace() || "/:?#\"'`)>,;".contains(c))
+            .unwrap_or(rest.len()),
+    };
     examples::dev_url_credential(user, pass.as_str(), &rest[..host_end])
 }
 
@@ -1025,6 +1059,7 @@ impl SecretScanner {
                     return None;
                 }
                 let mut val = g.as_str();
+                let mut reach = whole.end();
                 let keyword_rule = r.id == "dlp.secret.generic_high_entropy"
                     || r.id == "dlp.secret.password_phrase";
                 if keyword_rule {
@@ -1034,6 +1069,17 @@ impl SecretScanner {
                     e -= val.len() - trimmed.len();
                     val = trimmed;
                     if examples::reference_value(val, next) || !generic_value_ok(val, kw) {
+                        return None;
+                    }
+                    // the words after the value decide whether it is shown
+                    // as an example: keep the hit open until they are in
+                    let after = &buf[g.end()..];
+                    let window = after
+                        .char_indices()
+                        .nth(examples::EXAMPLE_CUE_WINDOW)
+                        .map_or(after.len(), |(i, _)| i);
+                    reach = reach.max(g.end() + window);
+                    if examples::example_cue_after(&after[..window]) {
                         return None;
                     }
                 } else if r.id == "dlp.secret.db_password" || r.id == "dlp.secret.url_credentials" {
@@ -1052,7 +1098,7 @@ impl SecretScanner {
                 if r.id == "dlp.secret.gcp_service_account" || r.id == "dlp.secret.putty_key" {
                     val = whole.as_str();
                 }
-                let h = self.hit(r.id, r.prio, s, e, whole.end(), val);
+                let h = self.hit(r.id, r.prio, s, e, reach, val);
                 Some((whole.end().max(e), h))
             };
             match rule_cands {
@@ -1104,11 +1150,7 @@ impl SecretScanner {
                 .rev()
                 .find(|&i| tail.is_char_boundary(i))
                 .unwrap_or(0);
-            let footer = find_ci(&tail[..limit], "-----end ", 0).and_then(|i| {
-                tail[i + 9..limit]
-                    .find("-----")
-                    .map(|j| m.end() + i + 9 + j + 5)
-            });
+            let footer = pem_footer().find(&tail[..limit]).map(|f| m.end() + f.end());
             match footer {
                 Some(end) => {
                     hits.push(self.hit("dlp.secret.private_key", 95, s, end, end, "PRIVATE KEY"));

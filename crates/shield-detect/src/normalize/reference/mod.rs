@@ -1268,6 +1268,10 @@ impl Normalizer for ShieldNormalizer {
                         format!("{path}>{kind}")
                     };
                     if add(&kp, scanned, &mut variants) {
+                        let folded = fold(&decoded);
+                        if split_chars_re().is_match(&folded) {
+                            add(&format!("{kp}>skel"), skeleton(&folded), &mut variants);
+                        }
                         queue.push((kp, decoded, depth + 1));
                     }
                 }
