@@ -1,6 +1,22 @@
 # 08. Implementation Structure (MVP)
 
-This is the result of turning [03. Rust Design](03-rust-design.md) into actual code. Feature crates do not reference each other directly; they only implement traits from `shield-core`. Assembly happens in one place, `build_registry` in `bin/shield`.
+This is the result of turning [03. Rust Design](03-rust-design.md) into actual code. The engines implement traits from `shield-core` and are assembled in one place, `build_registry` in `bin/shield`.
+
+## Layering
+
+Which workspace crate may depend on which is a table in `scripts/check-layering.py`; CI fails on a dependency that is not in it (tests and benches are not restricted).
+
+| Layer | Crates | May depend on |
+|---|---|---|
+| Foundations | `shield-core`, `shield-tls` | nothing in the workspace |
+| Configuration | `shield-config` | `shield-core` |
+| Engines | `shield-detect`, `shield-dlp`, `shield-policy`, `shield-guard`, `shield-media`, `shield-egress`, `shield-siem` | core, config, tls. Never the proxy, the history store or each other |
+| Storage | `shield-history` | core, config. The only crate that owns the database |
+| Recording and delivery | `shield-block`, `shield-notify`, `shield-cluster`, `shield-admin` | core, config, tls, the history store, and `shield-block` / `shield-notify` where the table says so |
+| Proxy | `shield-proxy` | core, config, tls, `shield-detect` (the request neutraliser), `shield-media` (the inspection service), `shield-history` (key files). The DLP, the policy, the block list and the notifier reach it only through the traits of `shield-core` |
+| Assembly | `bin/shield` | everything |
+
+Dependency versions are declared once, in `[workspace.dependencies]` of the root `Cargo.toml`; `[workspace.lints]` forbids `unsafe` in every target.
 
 ## Crates
 

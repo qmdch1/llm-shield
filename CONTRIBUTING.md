@@ -30,6 +30,7 @@ cargo deny check          # licences, bans, advisories, sources (cargo install c
 cargo audit               # RustSec advisories (cargo install cargo-audit)
 cargo +1.94 check --workspace --all-targets --locked   # MSRV
 python3 scripts/gen-third-party-licenses.py --check    # the shipped licence list matches Cargo.lock
+python3 scripts/check-layering.py                      # which workspace crate may depend on which
 ```
 
 When a change adds, removes or updates a dependency, regenerate the list (`python3 scripts/gen-third-party-licenses.py`) and commit it. CI fails when a crate or a licence differs from the list and only warns when versions alone differ, so that Dependabot updates pass; the release workflow requires the exact list.

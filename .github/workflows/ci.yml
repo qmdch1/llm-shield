@@ -54,6 +54,9 @@ jobs:
       # exact list.
       - name: THIRD-PARTY-LICENSES.md names the shipped crates and licences
         run: python3 scripts/gen-third-party-licenses.py --check --allow-version-drift
+      # Which workspace crate may depend on which (docs/08, "Layering").
+      - name: crate layering
+        run: python3 scripts/check-layering.py
 
   # The media inspection tests need every registry model file: the OCR models (~107 MB: the
   # detector, the Korean, Chinese/Japanese and English recognisers and the eight opt-in
