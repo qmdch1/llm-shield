@@ -15,7 +15,11 @@
 //!   call count, D117 session flow), arguments inspected with the
 //!   `tool_arguments` role;
 //! * output items of allowlisted built-in tools pass only when all their
-//!   strings pass the response DLP unchanged; any other item type is
+//!   strings pass the response DLP unchanged, alone and joined with the
+//!   output on either side of the item ([`SeamJudge`]: a value split
+//!   between a message and a built-in item, or two built-in items, is
+//!   judged whole; a block blocks the response, anything else withholds
+//!   the item, which cannot be masked in place); any other item type is
 //!   dropped.
 //!
 //! The response object is rebuilt from an allowlist: Shield's response and
@@ -639,6 +643,143 @@ impl View {
         }
     }
 
+    /// The output text of each slot as the upstream sent it, taken before
+    /// the chat view is inspected (`None`: no built-in item, nothing for
+    /// [`Self::gate_seams`] to judge). Built-in items are read when
+    /// judged.
+    fn raw_slot_texts(&self) -> Option<Vec<String>> {
+        if self.others.is_empty() {
+            return None;
+        }
+        let message = |i: u64| -> Option<&Map<String, Value>> {
+            self.chat
+                .get("choices")?
+                .as_array()?
+                .iter()
+                .find(|c| c.get("index").and_then(Value::as_u64) == Some(i))?
+                .get("message")?
+                .as_object()
+        };
+        let calls = self
+            .calls_choice
+            .and_then(message)
+            .and_then(|m| m.get("tool_calls"))
+            .and_then(Value::as_array);
+        Some(
+            self.slots
+                .iter()
+                .map(|slot| match *slot {
+                    Slot::Choice(i, _) => {
+                        let mut t = String::new();
+                        if let Some(m) = message(i) {
+                            // The cross-field scan's order.
+                            for k in ["reasoning_content", "reasoning", "content", "refusal"] {
+                                if let Some(s) = m.get(k).and_then(Value::as_str) {
+                                    t.push_str(s);
+                                }
+                            }
+                        }
+                        t
+                    }
+                    Slot::Call(k) => calls
+                        .and_then(|c| c.get(k))
+                        .and_then(|c| c.pointer("/function/arguments"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    Slot::Other(_) => String::new(),
+                })
+                .collect(),
+        )
+    }
+
+    /// The output is already the blocked notice.
+    fn is_blocked(&self, notice: &str) -> bool {
+        self.chat
+            .get("choices")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|c| {
+                c.get("finish_reason").and_then(Value::as_str) == Some("content_filter")
+                    && c.pointer("/message/content").and_then(Value::as_str) == Some(notice)
+            })
+    }
+
+    /// Judges the output across the boundaries of the built-in items that
+    /// passed ([`SeamJudge`]), with the raw text of the other items
+    /// (`raw`: [`Self::raw_slot_texts`]). A joined value that would be
+    /// blocked blocks the response (the blocked notice replaces the whole
+    /// output); one that would be masked or reported withholds the
+    /// built-in item, which cannot be masked in place.
+    async fn gate_seams(
+        &mut self,
+        state: &AppState,
+        ctx: &InspectCtx,
+        notice: &str,
+        raw: Option<Vec<String>>,
+    ) {
+        let Some(raw) = raw else { return };
+        if self.others.iter().all(Option::is_none) || self.is_blocked(notice) {
+            return;
+        }
+        let Some(mut judge) = SeamJudge::new(state, ctx) else {
+            return;
+        };
+        // (text, built-in item: its position in `others` and its strings)
+        type Builtin = Option<(usize, Vec<String>)>;
+        let mut texts: Vec<(String, Builtin)> = Vec::new();
+        for (slot, text) in self.slots.iter().zip(raw) {
+            match *slot {
+                Slot::Other(j) => {
+                    if let Some(Some(item)) = self.others.get(j) {
+                        let strings = builtin_strings(item);
+                        texts.push((strings.join("\n"), Some((j, strings))));
+                    }
+                }
+                _ => texts.push((text, None)),
+            }
+        }
+        // The first SEAM_BYTES of the output after each item.
+        let mut after = vec![String::new(); texts.len()];
+        let mut acc = String::new();
+        for k in (0..texts.len()).rev() {
+            after[k].clone_from(&acc);
+            let mut t = head(&texts[k].0, SEAM_BYTES).to_string();
+            t.push_str(&acc);
+            acc = head(&t, SEAM_BYTES).to_string();
+        }
+        let ctx = ctx.with_stage(Stage::ResponseFinal);
+        let mut tracker = ResponseTracker::default();
+        let mut withheld = false;
+        let mut before = String::new();
+        for (k, (text, builtin)) in texts.iter().enumerate() {
+            if let Some((j, strings)) = builtin {
+                let v = judge.item(&before, strings, &after[k]);
+                let withhold = matches!(v, Seam::Withhold(_));
+                let t = SeamJudge::tracker(v);
+                tracker.findings.extend(t.findings);
+                tracker.blocked |= t.blocked;
+                if withhold {
+                    self.others[*j] = None;
+                    withheld = true;
+                    continue;
+                }
+            }
+            push_tail(&mut before, text);
+        }
+        if tracker.blocked && !ctx.shadow {
+            if let Some(choices) = self.chat.get_mut("choices").and_then(Value::as_array_mut) {
+                choices.push(json!({"index": u64::from(u32::MAX),
+                    "message": {"role": "assistant", "content": notice},
+                    "finish_reason": "content_filter"}));
+            }
+        }
+        if let Some(ev) = tracker.take_event(&ctx, withheld) {
+            state.registry().publish(&ev).await;
+        }
+    }
+
     /// The response object from the inspected chat view. `notice` is the
     /// blocked-response text the chat view was given
     /// (`messages.response_blocked()` of the same configuration).
@@ -810,6 +951,253 @@ pub(crate) fn item_passes(state: &AppState, ctx: &InspectCtx, item: &Value) -> b
     passes_response_dlp(state, ctx, &text)
 }
 
+// ------------------------------------------------------- cross-item seams
+
+/// Bytes of the neighbouring output text, and of each string of a
+/// built-in item, that a seam window takes on each side of an item
+/// boundary.
+pub(crate) const SEAM_BYTES: usize = 512;
+/// Seam windows judged per response at most (each at most
+/// `2 * SEAM_BYTES`); a built-in item whose seams are not all judged is
+/// withheld.
+pub(crate) const MAX_SEAM_WINDOWS: usize = 4096;
+
+/// The strings and numbers of a built-in item the client gets, in JSON
+/// order (its `id` is Shield's own).
+pub(crate) fn builtin_strings(item: &Value) -> Vec<String> {
+    fn walk(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) if !s.is_empty() => out.push(s.clone()),
+            Value::Number(n) => out.push(n.to_string()),
+            Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            Value::Object(o) => o.values().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(o) = item.as_object() {
+        for (k, v) in o {
+            if k != "id" {
+                walk(v, &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// At most the first `n` bytes of `s` (on a character boundary).
+pub(crate) fn head(s: &str, n: usize) -> &str {
+    if s.len() <= n {
+        return s;
+    }
+    let mut i = n;
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    &s[..i]
+}
+
+/// At most the last `n` bytes of `s` (on a character boundary).
+pub(crate) fn tail(s: &str, n: usize) -> &str {
+    if s.len() <= n {
+        return s;
+    }
+    let mut i = s.len() - n;
+    while !s.is_char_boundary(i) {
+        i += 1;
+    }
+    &s[i..]
+}
+
+/// Keeps the last [`SEAM_BYTES`] of `buf` after appending `text`
+/// (trimmed in steps, so appending stays linear).
+pub(crate) fn push_tail(buf: &mut String, text: &str) {
+    buf.push_str(text);
+    if buf.len() > 2 * SEAM_BYTES {
+        let keep = tail(buf, SEAM_BYTES).len();
+        buf.drain(..buf.len() - keep);
+    }
+}
+
+/// The verdict on the seams of one built-in item, worst first.
+#[derive(Debug)]
+pub(crate) enum Seam {
+    /// A joined value would be blocked.
+    Block(Vec<Finding>),
+    /// Not judged within [`MAX_SEAM_WINDOWS`], or a joined value would be
+    /// masked or reported: the built-in item (which cannot be masked in
+    /// place) is withheld.
+    Withhold(Vec<Finding>),
+    Pass,
+}
+
+impl Seam {
+    fn rank(&self) -> u8 {
+        match self {
+            Seam::Block(_) => 2,
+            Seam::Withhold(_) => 1,
+            Seam::Pass => 0,
+        }
+    }
+
+    /// The worse of two verdicts (findings of both kept).
+    fn worst(self, other: Seam) -> Seam {
+        let (hi, lo) = if other.rank() > self.rank() {
+            (other, self)
+        } else {
+            (self, other)
+        };
+        match (hi, lo) {
+            (Seam::Block(mut a), Seam::Block(b) | Seam::Withhold(b)) => {
+                a.extend(b);
+                Seam::Block(a)
+            }
+            (Seam::Withhold(mut a), Seam::Withhold(b)) => {
+                a.extend(b);
+                Seam::Withhold(a)
+            }
+            (hi, _) => hi,
+        }
+    }
+}
+
+/// One inspection of a text with a fresh chain, finished.
+struct Scan {
+    emit: String,
+    findings: Vec<Finding>,
+    block: bool,
+}
+
+/// Judges the response output across item boundaries: a value whose parts
+/// lie on both sides of a boundary next to an allowlisted built-in item
+/// (in a message and a built-in item, in either order, or in two
+/// built-in items) is judged joined, the way the parts of one message are
+/// joined. Each string of a built-in item is joined with the text before
+/// the item (its start) and after it (its end): a client can take any of
+/// them. Text more than [`SEAM_BYTES`] away from the boundary is not part
+/// of a window. A window is compared with its two sides inspected alone,
+/// so only what the join adds counts.
+pub(crate) struct SeamJudge {
+    factories: Vec<Arc<dyn shield_core::ResponseInspectorFactory>>,
+    ctx: InspectCtx,
+    windows: usize,
+}
+
+impl SeamJudge {
+    /// `None` without response inspectors.
+    pub(crate) fn new(state: &AppState, ctx: &InspectCtx) -> Option<Self> {
+        let factories = state.registry().response_inspectors.clone();
+        let mut ctx = ctx.with_stage(Stage::ResponseFinal);
+        // Joined parts are never rendered as one document.
+        ctx.role = Some(crate::response::ROLE_COMBINED.into());
+        if shield_core::InspectorChain::from_factories(&factories, &ctx).is_empty() {
+            return None;
+        }
+        Some(Self {
+            factories,
+            ctx,
+            windows: 0,
+        })
+    }
+
+    fn scan(&self, text: &str) -> Scan {
+        let mut chain = shield_core::InspectorChain::from_factories(&self.factories, &self.ctx);
+        let o = chain.feed(text);
+        let mut s = Scan {
+            emit: o.emit_text,
+            findings: o.findings,
+            block: o.block,
+        };
+        if !s.block {
+            let f = chain.finish();
+            s.emit.push_str(&f.emit_text);
+            s.findings.extend(f.findings);
+            s.block = f.block;
+        }
+        s
+    }
+
+    /// `a + b` against `a` and `b` alone. `None`: the window budget is
+    /// used up.
+    fn pair(&mut self, a: &str, b: &str) -> Option<Seam> {
+        if a.is_empty() || b.is_empty() {
+            return Some(Seam::Pass);
+        }
+        if self.windows >= MAX_SEAM_WINDOWS {
+            return None;
+        }
+        self.windows += 1;
+        let joined = [a, b].concat();
+        let whole = self.scan(&joined);
+        if !whole.block && whole.findings.is_empty() && whole.emit == joined {
+            return Some(Seam::Pass);
+        }
+        let (sa, sb) = (self.scan(a), self.scan(b));
+        // Findings the join adds (by rule, beyond those of the sides).
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for f in sa.findings.iter().chain(&sb.findings) {
+            *counts.entry(f.rule_id.as_str()).or_default() += 1;
+        }
+        let mut extra = Vec::new();
+        for f in &whole.findings {
+            match counts.get_mut(f.rule_id.as_str()) {
+                Some(n) if *n > 0 => *n -= 1,
+                _ => extra.push(f.clone()),
+            }
+        }
+        let sides_block = sa.block || sb.block;
+        if whole.block && (!sides_block || !extra.is_empty()) {
+            return Some(Seam::Block(extra));
+        }
+        let rewritten = !whole.block && !sides_block && whole.emit != [sa.emit, sb.emit].concat();
+        if rewritten || !extra.is_empty() {
+            return Some(Seam::Withhold(extra));
+        }
+        Some(Seam::Pass)
+    }
+
+    /// Judges the strings of a built-in item against the output text
+    /// before it (`before`: its last [`SEAM_BYTES`]) and after it
+    /// (`after`: its first [`SEAM_BYTES`]).
+    pub(crate) fn item(&mut self, before: &str, strings: &[String], after: &str) -> Seam {
+        let (before, after) = (tail(before, SEAM_BYTES), head(after, SEAM_BYTES));
+        let mut verdict = Seam::Pass;
+        for s in strings {
+            for (a, b) in [(before, head(s, SEAM_BYTES)), (tail(s, SEAM_BYTES), after)] {
+                match self.pair(a, b) {
+                    Some(v) => verdict = verdict.worst(v),
+                    None => return verdict.worst(Seam::Withhold(Vec::new())),
+                }
+            }
+        }
+        verdict
+    }
+
+    /// The tracker of a verdict that is not [`Seam::Pass`]: its findings,
+    /// and `response_cross_field_leak` (a block) or
+    /// `responses_item_withheld`.
+    pub(crate) fn tracker(v: Seam) -> ResponseTracker {
+        let mut tracker = ResponseTracker::default();
+        match v {
+            Seam::Block(f) => {
+                tracker.findings.extend(f);
+                tracker.findings.push(Finding::deterministic(
+                    "shield.proxy",
+                    "response_cross_field_leak",
+                    Category::ProtocolViolation,
+                ));
+                tracker.blocked = true;
+            }
+            Seam::Withhold(f) => {
+                tracker.findings.extend(f);
+                tracker.findings.push(withheld_finding());
+            }
+            Seam::Pass => {}
+        }
+        tracker
+    }
+}
+
 /// Publishes the event for built-in items withheld from a stream.
 pub(crate) fn spawn_withheld_event(state: &AppState, ctx: &InspectCtx) {
     let mut tracker = ResponseTracker::default();
@@ -964,6 +1352,7 @@ pub(crate) async fn finish_created(
     let rcfg = &state.config().inbound.responses_api;
     let mut view = View::of(&v, rcfg).ok_or_else(malformed)?;
     drop(v);
+    let raw = view.raw_slot_texts();
     // Bound before the inspection (the client may go away meanwhile); the
     // output joins the chain's history once it is what the client gets.
     let store = &state.inner.responses;
@@ -987,6 +1376,7 @@ pub(crate) async fn finish_created(
     view.gate_namespaces(state, ctx, &notice).await;
     view.gate_others(state, ctx).await;
     view.gate_builtin_calls(state, ctx, &notice).await;
+    view.gate_seams(state, ctx, &notice, raw).await;
     let shell = Shell {
         id: fwd.shield_id.clone(),
         created_at: now_s(),
@@ -1136,6 +1526,7 @@ pub(crate) async fn finish_retrieved(
     ctx.tools = retrieval_tools(&v, b.decoy.as_deref());
     let echo = retrieval_echo(state, &ctx, &v, b);
     drop(v);
+    let raw = view.raw_slot_texts();
     inspect_json_response(state, Endpoint::ChatCompletions, &ctx, &mut view.chat)
         .await
         .map_err(|_| malformed())?;
@@ -1143,6 +1534,7 @@ pub(crate) async fn finish_retrieved(
     view.gate_namespaces(state, &ctx, &notice).await;
     view.gate_others(state, &ctx).await;
     view.gate_builtin_calls(state, &ctx, &notice).await;
+    view.gate_seams(state, &ctx, &notice, raw).await;
     let shell = Shell {
         id: id.to_string(),
         created_at: view.created_at.unwrap_or_else(now_s),

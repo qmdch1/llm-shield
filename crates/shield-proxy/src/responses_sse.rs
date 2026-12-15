@@ -26,6 +26,9 @@
 //!   (`incomplete_details.reason: content_filter`); an `error` event and
 //!   `response.failed` when the upstream failed or the stream ended before
 //!   the upstream's own terminal event (never a silent truncation).
+//! * A built-in tool item is judged with the output around it ([`Seams`]):
+//!   it is announced when complete and its strings follow once the output
+//!   after it was judged too; no text is held back for it.
 //! * Stream padding (`stream.padding`) applies to every event; keepalive
 //!   comments and the stalled-client abort work as on the chat route.
 //! * A stored response is bound when the upstream id is seen; the output
@@ -53,9 +56,10 @@ use crate::request::Endpoint;
 use crate::response::{inspect_identifier, ResponseTracker, MAX_STREAM_CHOICES, MAX_TOOL_CALLS};
 use crate::responses_api::{builtin_item_allowed, Fwd};
 use crate::responses_out::{
-    call_args, call_item, call_namespace, chat_usage, item_passes, message_item, message_texts,
-    now_s, output_text, reasoning_item, reasoning_texts, responses_usage, spawn_withheld_event,
-    turn_tools, Kind, Shell, Terminal,
+    builtin_strings, call_args, call_item, call_namespace, chat_usage, head, item_passes,
+    message_item, message_texts, now_s, output_text, push_tail, reasoning_item, reasoning_texts,
+    responses_usage, spawn_withheld_event, turn_tools, Kind, Seam, SeamJudge, Shell, Terminal,
+    SEAM_BYTES,
 };
 use crate::responses_store::{valid_id, Store};
 use crate::sse::{SseParser, StreamInspector, Upstream, UpstreamFailure, KEEPALIVE};
@@ -734,6 +738,37 @@ impl OutItem {
     }
 }
 
+/// Cross-item judging of a stream with allowlisted built-in items
+/// ([`SeamJudge`]). A built-in item is judged against the output released
+/// before it when it is complete, before any of it is sent; it is then
+/// announced (`response.output_item.added` with its type, id and status
+/// only) and its strings follow in `response.output_item.done` once the
+/// output after it was judged too: [`SEAM_BYTES`] of released text, the
+/// next built-in item or the end of the stream. Text is never held for
+/// this: what a built-in item could complete is in the item, which is
+/// withheld (an item without its strings, `incomplete`) when the join
+/// would be masked or reported, and a join that would be blocked ends the
+/// response like a block of the inspector.
+struct Seams {
+    judge: SeamJudge,
+    /// The last [`SEAM_BYTES`] of the output released so far.
+    recent: String,
+    pending: Option<Pending>,
+}
+
+/// A built-in item waiting for the output after it.
+struct Pending {
+    pos: usize,
+    item: Value,
+    strings: Vec<String>,
+    after: String,
+}
+
+/// The announced form of a built-in item (type, Shield's id, status).
+fn builtin_stub(item: &Value, id: &str, status: &str) -> Value {
+    json!({"type": item.get("type").cloned().unwrap_or(Value::Null), "id": id, "status": status})
+}
+
 /// Inspected chat chunks -> typed Responses events (see the module docs).
 struct Back {
     inner: Pin<Box<dyn Stream<Item = Result<Bytes, Infallible>> + Send>>,
@@ -764,6 +799,9 @@ struct Back {
     policy: Option<ToolPolicy>,
     /// A built-in tool item of this response was classed private-data.
     builtin_private: bool,
+    /// Cross-item judging (`None`: no built-in tool is allowlisted or no
+    /// response inspector runs).
+    seams: Option<Seams>,
 }
 
 impl Drop for Back {
@@ -1024,6 +1062,9 @@ impl Back {
     }
 
     fn text_delta(&mut self, pos: usize, t: &str) {
+        if self.final_sent {
+            return;
+        }
         let part = match self.items[pos].text_part {
             Some(i) => i,
             None => {
@@ -1046,9 +1087,13 @@ impl Back {
         f.insert("delta".into(), Value::from(t));
         f.insert("logprobs".into(), json!([]));
         self.emit("response.output_text.delta", f);
+        self.seam_text(t);
     }
 
     fn refusal_delta(&mut self, pos: usize, t: &str) {
+        if self.final_sent {
+            return;
+        }
         let part = match self.items[pos].refusal_part {
             Some(i) => i,
             None => {
@@ -1067,9 +1112,13 @@ impl Back {
         f.insert("content_index".into(), Value::from(part));
         f.insert("delta".into(), Value::from(t));
         self.emit("response.refusal.delta", f);
+        self.seam_text(t);
     }
 
     fn summary_delta(&mut self, pos: usize, t: &str) {
+        if self.final_sent {
+            return;
+        }
         if !self.items[pos].summary_open {
             self.items[pos].summary_open = true;
             let mut f = self.fields(pos);
@@ -1082,14 +1131,19 @@ impl Back {
         f.insert("summary_index".into(), Value::from(0));
         f.insert("delta".into(), Value::from(t));
         self.emit("response.reasoning_summary_text.delta", f);
+        self.seam_text(t);
     }
 
     fn rtext_delta(&mut self, pos: usize, t: &str) {
+        if self.final_sent {
+            return;
+        }
         self.items[pos].rtext.push_str(t);
         let mut f = self.fields(pos);
         f.insert("content_index".into(), Value::from(0));
         f.insert("delta".into(), Value::from(t));
         self.emit("response.reasoning_text.delta", f);
+        self.seam_text(t);
     }
 
     fn call_delta(&mut self, choice: u64, tc: &Value) {
@@ -1150,6 +1204,7 @@ impl Back {
             let mut f = self.fields(pos);
             f.insert("delta".into(), Value::from(a));
             self.emit("response.function_call_arguments.delta", f);
+            self.seam_text(a);
         }
     }
 
@@ -1262,21 +1317,64 @@ impl Back {
         self.emit("response.output_item.done", f);
     }
 
-    /// A finished built-in tool item: passed when it passes the DLP.
+    /// A finished built-in tool item: passed when it passes the DLP, alone
+    /// and joined with the output around it ([`Seams`]).
     fn other(&mut self, choice: u64) {
         let Some(mut item) = lock(&self.shared).others.remove(&choice) else {
             return;
         };
+        if self.final_sent {
+            return;
+        }
         if !item_passes(&self.state, &self.ctx, &item) {
             spawn_withheld_event(&self.state, &self.ctx);
             return;
+        }
+        let strings = self.seams.as_ref().map(|_| builtin_strings(&item));
+        if let Some(strings) = &strings {
+            // The item before it is judged with this one after it.
+            let joined = strings.join("\n");
+            if self.pending_after(&joined) || self.settle_pending() {
+                self.end_filtered();
+                return;
+            }
+            let seams = self.seams.as_mut().expect("checked");
+            let v = seams.judge.item(&seams.recent, strings, "");
+            let (block, withhold) = (matches!(v, Seam::Block(_)), matches!(v, Seam::Withhold(_)));
+            self.publish(SeamJudge::tracker(v), withhold);
+            if withhold {
+                return;
+            }
+            if block && !self.ctx.shadow {
+                self.end_filtered();
+                return;
+            }
         }
         if self.blocks_builtin_call(&item) {
             return;
         }
         let pos = self.items.len();
+        let id = self.shell.item_id("bt", pos);
         if let Some(o) = item.as_object_mut() {
-            o.insert("id".into(), Value::from(self.shell.item_id("bt", pos)));
+            o.insert("id".into(), Value::from(id.as_str()));
+        }
+        if let (Some(strings), Some(seams)) = (strings, self.seams.as_mut()) {
+            push_tail(&mut seams.recent, &strings.join("\n"));
+            let stub = builtin_stub(&item, &id, "in_progress");
+            seams.pending = Some(Pending {
+                pos,
+                item,
+                strings,
+                after: String::new(),
+            });
+            let mut out = OutItem::new(Kind::Other, choice, id);
+            out.raw = Some(stub.clone());
+            self.items.push(out);
+            let mut f = Map::new();
+            f.insert("output_index".into(), Value::from(pos));
+            f.insert("item".into(), stub);
+            self.emit("response.output_item.added", f);
+            return;
         }
         let mut out = OutItem::new(Kind::Other, choice, String::new());
         out.raw = Some(item.clone());
@@ -1291,6 +1389,82 @@ impl Back {
         f.insert("output_index".into(), Value::from(pos));
         f.insert("item".into(), item);
         self.emit("response.output_item.done", f);
+    }
+
+    /// Publishes a response event (in the background).
+    fn publish(&self, mut tracker: ResponseTracker, redacted: bool) {
+        if let Some(ev) = tracker.take_event(&self.ctx, redacted) {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let state = self.state.clone();
+                handle.spawn(async move { state.registry().publish(&ev).await });
+            }
+        }
+    }
+
+    /// Ends the response like a block of the inspector (`content_filter`);
+    /// nothing more is read from the upstream.
+    fn end_filtered(&mut self) {
+        self.filter = true;
+        self.finalize();
+        self.eof = true;
+    }
+
+    /// Released output text: the context of the next built-in item, and
+    /// the output after a pending one.
+    fn seam_text(&mut self, t: &str) {
+        let Some(seams) = self.seams.as_mut() else {
+            return;
+        };
+        push_tail(&mut seams.recent, t);
+        if self.pending_after(t) {
+            self.end_filtered();
+        }
+    }
+
+    /// Adds output after the pending built-in item; judges it once
+    /// [`SEAM_BYTES`] are there. `true`: the response must end blocked.
+    fn pending_after(&mut self, t: &str) -> bool {
+        let Some(p) = self.seams.as_mut().and_then(|s| s.pending.as_mut()) else {
+            return false;
+        };
+        let room = SEAM_BYTES.saturating_sub(p.after.len());
+        p.after.push_str(head(t, room));
+        t.len() >= room && self.settle_pending()
+    }
+
+    /// Judges the pending built-in item with the output after it and sends
+    /// its `done` event: the item, or (withheld) the item without its
+    /// strings. `true`: the response must end blocked.
+    fn settle_pending(&mut self) -> bool {
+        let Some(seams) = self.seams.as_mut() else {
+            return false;
+        };
+        let Some(p) = seams.pending.take() else {
+            return false;
+        };
+        let v = seams.judge.item("", &p.strings, &p.after);
+        let block = matches!(v, Seam::Block(_)) && !self.ctx.shadow;
+        let pass = match v {
+            Seam::Pass => true,
+            Seam::Block(_) => !block,
+            Seam::Withhold(_) => false,
+        };
+        self.publish(SeamJudge::tracker(v), !pass);
+        let item = if pass {
+            p.item
+        } else {
+            let id = self.items[p.pos].id.clone();
+            builtin_stub(&p.item, &id, "incomplete")
+        };
+        let out = &mut self.items[p.pos];
+        out.raw = Some(item.clone());
+        out.done = true;
+        out.status = if pass { "completed" } else { "incomplete" };
+        let mut f = Map::new();
+        f.insert("output_index".into(), Value::from(p.pos));
+        f.insert("item".into(), item);
+        self.emit("response.output_item.done", f);
+        block
     }
 
     /// The tool guard's per-call checks on a built-in tool item that acts
@@ -1332,6 +1506,9 @@ impl Back {
 
     /// End of the inspected stream (`[DONE]`).
     fn finalize(&mut self) {
+        if !self.final_sent && self.settle_pending() {
+            self.filter = true;
+        }
         let terminal = lock(&self.shared).terminal.clone();
         let outcome = if self.filter {
             Some(("response.incomplete", "incomplete", Some("content_filter")))
@@ -1375,6 +1552,7 @@ impl Back {
         if self.final_sent {
             return;
         }
+        self.settle_pending();
         self.final_sent = true;
         let mut f = Map::new();
         f.insert("code".into(), Value::from(code));
@@ -1473,6 +1651,19 @@ pub(crate) fn stream_body<H: Send + 'static>(
         record,
         policy,
         builtin_private: false,
+        seams: (!state
+            .config()
+            .inbound
+            .responses_api
+            .allow_builtin_tools
+            .is_empty())
+        .then(|| SeamJudge::new(state, &ctx))
+        .flatten()
+        .map(|judge| Seams {
+            judge,
+            recent: String::new(),
+            pending: None,
+        }),
     };
     client_body(state, request_id, back, hold)
 }
