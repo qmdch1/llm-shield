@@ -470,14 +470,14 @@ fn rules() -> &'static Vec<Rule> {
             ),
             rule(
                 "dlp.secret.db_password",
-                r"(?i)(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqps?|mssql|sqlserver|oracle|jdbc:[a-z0-9]{2,12})://[^\s:/@]{1,32}:([^\s@/]{1,64})@",
+                r"(?i)(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqps?|mssql|sqlserver|oracle|jdbc:[a-z0-9]{2,12})://[^\s:/@]{0,32}:([^\s@/]{1,64})@",
                 1,
                 false,
                 85,
             ),
             rule(
                 "dlp.secret.url_credentials",
-                r"(?i)(?:https?|ftps?|sftp|ssh|git)://[^\s:/@]{1,32}:([^\s@/]{1,64})@",
+                r"(?i)(?:https?|ftps?|sftp|ssh|git)://[^\s:/@]{0,32}:([^\s@/]{1,64})@",
                 1,
                 false,
                 70,

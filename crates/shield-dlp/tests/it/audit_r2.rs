@@ -133,3 +133,35 @@ fn numbers_on_separate_lines_are_not_joined_into_personal_data() {
         assert!(r.findings.is_empty(), "{s:?}: {:?}", r.findings);
     }
 }
+
+// ------------------------------------------------------------ credentials
+
+fn secrets() -> DlpFactory {
+    factory("secrets: redact")
+}
+
+fn redacted(f: &DlpFactory, text: &str) -> bool {
+    let r = run_all(f, text);
+    has(&r, &Category::Secret) && r.text.contains("[REDACTED:")
+}
+
+#[test]
+fn connection_url_with_empty_user_name_is_a_credential() {
+    let f = secrets();
+    for text in [
+        "REDIS_URL=redis://:Vq8rTz2mKp4w@cache-01.corp.internal:6379/0",
+        "rediss://:Vq8rTz2mKp4w@redis.prod.corp.co.kr:6380",
+        "amqp://:Vq8rTz2mKp4w@mq.corp.internal/",
+        "https://:Vq8rTz2mKp4w@git.corp.internal/repo.git",
+    ] {
+        assert!(redacted(&f, text), "{text}");
+    }
+    // a placeholder password stays an example
+    for text in [
+        "redis://:password@localhost:6379",
+        "redis://:${REDIS_PASSWORD}@cache:6379",
+    ] {
+        let r = run_all(&f, text);
+        assert_eq!(r.text, text);
+    }
+}
