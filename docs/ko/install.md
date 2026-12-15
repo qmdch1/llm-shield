@@ -79,6 +79,12 @@ CSR 은 5.6 단계에서 만듭니다.
 | 위 파일의 SHA-256 값(`.sha256`) | 매체와 **다른** 경로. 매체와 함께 온 체크섬은 손상만 확인할 수 있습니다. |
 | 서명 번들인 경우 GPG 공개키와 지문 | 매체와 **다른** 경로 |
 
+릴리스는 x86_64 와 aarch64 두 아키텍처의 번들과 패키지를 제공하며, 모두 정적 바이너리라 RHEL / Rocky Linux 8·9·10, Ubuntu, Debian 에서 그대로 실행됩니다. 릴리스에서 직접 내려받은 경우에는 전체 자산 목록인 `SHA256SUMS` 와 그 서명 `SHA256SUMS.asc` 로 확인합니다(공개키 `RPM-GPG-KEY-llm-shield` 의 지문은 다른 경로로 받은 값과 비교하십시오).
+
+```sh
+gpg --import RPM-GPG-KEY-llm-shield && gpg --verify SHA256SUMS.asc SHA256SUMS && sha256sum -c --ignore-missing SHA256SUMS
+```
+
 번들의 구성은 다음과 같습니다.
 
 | 경로 | 내용 |
@@ -197,6 +203,24 @@ shield models fetch --from models --dir /var/lib/shield/models   # 복사와 확
 
 패키지 설치 후 바이너리는 `/usr/bin/shield`, 문서는 `/usr/share/doc/llm-shield/` 에 있습니다. 최소 설치(minimized) Ubuntu 이미지는 dpkg 가 `/usr/share/doc` 아래 파일을 설치하지 않도록 설정되어 있어(`/etc/dpkg/dpkg.cfg.d/excludes`) 문서가 설치되지 않습니다. 이 경우 번들의 `docs/` 를 사용하십시오.
 
+### 5.4a 한 번에 설정·기동·점검: `shield setup` [root · 변경]
+
+5.3 또는 5.4 로 설치한 뒤, 아래 5.5 ~ 5.11, 5.13, 5.14 를 한 명령으로 수행합니다. 인증서 파일은 5.6 과 같이 먼저 배치하십시오.
+
+```sh
+shield setup --profile enterprise --upstream <LLM_URL> \
+  --tls-cert /etc/shield/tls/cert.pem --tls-key /etc/shield/tls/key.pem
+```
+
+- 서비스 계정과 유닛이 없으면 만들고, 설정을 생성하고(이미 있으면 한 바이트도 바꾸지 않습니다), 소유권을 맞추고(`shield:shield`, 디렉터리 0700, 파일 0600), 서비스 계정으로 `shield --check` 를 실행한 뒤 서비스를 등록·기동하고 자체 시험과 컴플라이언스 자체 점검까지 수행합니다.
+- 단계마다 `[ok]`, `[skip]`, `[FAIL]` 한 줄을 출력합니다. 실패하면 원인과 조치를 보여 주고 그 단계에서 멈춥니다. 조치한 뒤 같은 명령을 다시 실행하면 이어서 진행합니다. 두 번째 실행부터는 옵션 없이 `shield setup` 만으로 됩니다.
+- 실행 중인 서비스는 재시작하지 않습니다. 설정이나 바이너리를 바꾼 뒤 재시작까지 하려면 `shield setup --restart` 를 사용합니다.
+- 패키지(5.4)로 설치했고 모델을 번들의 `models/` 에서 가져오려면 `--models models` 를 추가합니다. 설치기(5.3)는 모델을 이미 설치했으므로 필요 없습니다.
+- 기동하지 않고 준비와 점검만 하려면 `--no-start`, 결과를 JSON 한 건으로 받으려면 `--json` 을 추가합니다. 비밀 값은 출력하지 않으며 파일 경로만 표시합니다.
+- 종료 코드: 0 전체 통과, 1 단계 실패, 2 지원하지 않는 환경(Linux 가 아니거나 root 가 아니거나 systemd 가 없음).
+
+각 단계가 무엇을 하는지 확인하면서 진행해야 하는 경우(보안성 검토 등)에는 이 절 대신 5.5 ~ 5.14 를 순서대로 수행하십시오. 5.8(설정 검토)과 5.12(방화벽)는 어느 쪽이든 직접 해야 합니다.
+
 ### 5.5 모델 파일 확인 [root]
 
 ```sh
@@ -307,6 +331,8 @@ journalctl -u shield -n 50 --no-pager
 ```
 
 RHEL 8 의 이전 버전 systemd 는 유닛의 일부 보안 설정(`ProtectClock`, `ProtectProc` 등)을 무시한다는 메시지를 남길 수 있습니다.
+
+유닛은 `Type=notify` 입니다. `systemctl start shield` 는 Shield 가 요청을 받을 준비가 된 뒤에 끝나고(모델 로딩을 포함해 최대 300초), 기동에 실패하면 그 자리에서 실패로 끝납니다. `systemctl status shield` 의 `Status:` 줄에 수신 주소, 모드, 시작하지 못한 선택 기능이 표시됩니다. 설정 오류로 기동을 거부한 경우에는 종료 코드 78 로 끝나며 자동으로 재시작하지 않습니다. 설정을 고친 뒤 `systemctl restart shield` 를 실행하십시오. 그 밖의 오류로 종료하면 5초 뒤 자동으로 재시작합니다.
 
 로그에서 `"level":"ERROR"` 를 확인하십시오. 선택 기능(관리 API, 이력, siem 등)이 시작하지 못하면 서비스는 계속 동작하지만 설정과 다르게 동작합니다.
 
@@ -511,13 +537,21 @@ shield models fetch --from models --dir /var/lib/shield/models
 chown -R shield:shield /var/lib/shield
 ```
 
-4. 확인하고 기동합니다.
+4. 확인하고 기동합니다. 한 명령으로 하려면 다음을 실행합니다. 새 바이너리로 서비스 계정 권한에서 설정을 점검하고, 통과했을 때만 서비스를 (재)시작한 뒤 자체 시험을 수행합니다. 점검에 실패하면 아무것도 시작하지 않습니다.
+
+```sh
+shield setup --restart
+```
+
+단계별로 하려면 다음과 같습니다.
 
 ```sh
 shield --check --config /etc/shield/shield.yaml     # "error:" 줄을 모두 읽으십시오
 systemctl start shield
 SHIELD_API_KEY=$(cat /etc/shield/secrets/client-api-key) shield doctor --self-test
 ```
+
+서비스를 정지하지 않고 설치한 경우(2 의 백업을 다른 방법으로 한 경우)에도 실행 중인 서비스는 이전 바이너리로 계속 동작하므로, 점검 시간에 `shield setup --restart` 를 실행하면 됩니다.
 
 - 설치기는 설정 파일을 변경하지 않습니다. 유닛을 교체하면 기존 파일을 `shield.service.bak` 으로 저장합니다. 유닛의 로컬 변경은 `/etc/systemd/system/shield.service.d/` 에 두십시오.
 - 패키지 업그레이드는 서비스를 자동으로 재시작하지 않습니다.

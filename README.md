@@ -58,6 +58,8 @@ shield set output mask                                                          
 shield start                                                                            # finds the LLM, creates the config, serves on :8443
 ```
 
+On a Linux server, as root: `shield setup --upstream http://127.0.0.1:11434` (or `--detect`) configures, starts and verifies the systemd service in one command, and can be run again.
+
 `shield status` shows the settings and whether the LLM is reachable; `shield test alert` sends a test alert. After changing a setting while Shield is running, apply it with `shield reload` (or `systemctl reload shield`, SIGHUP); the command lists any changed key that still needs a restart. `shield --check` runs the startup pre-flight and lists optional components that would disable themselves. If the LLM runs on another machine, point Shield at it once with `shield set upstream http://<host>:<port>`.
 
 To let an AI coding agent (Claude Code, Codex, Cursor) do this for you: `Install https://github.com/qmdch1/llm-shield in front of the LLM on my server. Follow AGENTS.md.`

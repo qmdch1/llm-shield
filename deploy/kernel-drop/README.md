@@ -47,7 +47,7 @@ With family `ip` only `<set>` is used, with `ip6` only `<set>6`.
 
    Make it persistent (e.g. include it from `/etc/nftables.conf` and `systemctl enable nftables`). Interval sets with timeouts need a reasonably recent kernel (5.x or later recommended).
 
-2. Give Shield `CAP_NET_ADMIN`. Shield runs `nft -f -` (commands on stdin, never through a shell; looked up in `/usr/sbin`, `/sbin`, `/usr/bin`, `/bin`, then `$PATH`) as the service user; `nft` needs `CAP_NET_ADMIN` and a netlink socket. In [deploy/systemd/shield.service](../systemd/shield.service) uncomment the three `kernel_drop` lines:
+2. Give Shield `CAP_NET_ADMIN`. Shield runs `nft -f -` (commands on stdin, never through a shell; looked up in `/usr/sbin`, `/sbin`, `/usr/bin`, `/bin`, then in the absolute entries of `$PATH`; never in a relative entry) as the service user; `nft` needs `CAP_NET_ADMIN` and a netlink socket. In [deploy/systemd/shield.service](../systemd/shield.service) uncomment the three `kernel_drop` lines:
 
    ```ini
    CapabilityBoundingSet=CAP_NET_ADMIN

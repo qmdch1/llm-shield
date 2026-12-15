@@ -149,7 +149,7 @@ scrape_configs:
 | `shield_history_dropped_total`, `shield_history_write_failures_total`, `shield_history_low_disk_dropped_total` | 증가하지 않아야 합니다. |
 | `shield_active_blocks` | 현재 차단 수 |
 | `shield_notify_deliveries{status="dead"}` | 전달 실패한 알림 |
-| `shield_siem_target_connected`, `shield_siem_target_dropped_total`, `shield_siem_target_failed_total` | SIEM 전송 상태 |
+| `shield_siem_target_connected`, `shield_siem_target_dropped_total`, `shield_siem_target_failed_total`, `shield_siem_target_restarts_total` | SIEM 전송 상태. `restarts` 는 전송 태스크가 오류로 다시 시작된 횟수입니다(0 이어야 정상) |
 | `shield_cluster_peer_connected`, `shield_cluster_peer_queued`, `shield_cluster_peer_dropped_total`, `shield_cluster_peer_failed_total`, `shield_cluster_rejected_total` | 차단 상태 공유의 상태(`cluster` 설정 시. 기준은 [deployment-ha.md 3.1](deployment-ha.md#31-차단-상태-공유-cluster)) |
 | `shield_config_last_reload_successful` | 마지막 리로드 성공 여부 |
 | `shield_history_request_log_rows`, `shield_history_request_log_dropped_total` | 접속기록 건수, 대기열 초과로 버린 건수(증가하지 않아야 합니다) |

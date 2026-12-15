@@ -31,6 +31,10 @@ Changes that operators and integrators need to know about, newest first. Upgrade
 - `/admin/status` lists optional components that are not running (`components`), the inspection cache counters, the suppressed access records and the cluster link; new Prometheus families `shield_siem_target_*`, `shield_cluster_peer_*`, `shield_cluster_rejected_total`, `shield_inspect_cache_*` and `shield_access_records_suppressed_total`.
 - Korean operator guides under `docs/ko/`.
 
+- **`shield setup`**: one command from an installed package, offline bundle or bare binary to a running, verified service (account, unit, configuration, models, ownership, check as the service account, start, self-test, compliance self-check). It can be run again without flags; `shield setup --restart` is the upgrade step. The packages and the installers end by naming it.
+- **Service supervision**: the systemd unit is `Type=notify` (readiness, reload and stop are reported; `systemctl status` shows Shield's status line), does not restart a start refused by the configuration (exit status 78), and offers a watchdog (`WatchdogSec=`, off by default).
+- **Release assets**: static binaries, rpm, deb and offline bundles for x86_64 and aarch64 as required jobs, one signed `SHA256SUMS` over every asset, and a dry run that covers everything but publishing.
+
 ### Changed
 
 - **The history database moves to schema 5** on the first start: the admin audit trail (`GET /admin/audit/access-log`) records the client address of every request (schema 4), and access records are chained (schema 5). Existing rows keep their hashes and still verify; access records written before the upgrade are kept and reported as `legacy_unchained`, not as damage. An older build must not run on an upgraded database: restore the backup to roll back.
@@ -69,6 +73,8 @@ Every crate was reviewed for ways past Shield, for input that crashes, hangs or 
 - **Rolling back:** an older build (schema 4 or lower) cannot verify audit rows written by this one and reports them as an integrity failure, and the access records it writes break the new chain. Restore the pre-upgrade backup instead of only replacing the binary.
 - Plan disk space for access records: about 185 bytes per request, kept for `history.retention.request_log_days` (default 90 days).
 - Monitoring that alerts on `/admin/status` `ok` or on `shield_degraded` now also fires when an optional component is not running.
+- After installing a new package or bundle: `shield setup --restart` (checks the configuration with the new binary as the service account, then restarts and runs the self-test). The new unit is `Type=notify`; an older unit keeps working.
+- `shield --check` before the restart: the audit round refuses some configurations that used to load, see [docs/INSTALL.md, "Audit round (2026-12)"](docs/INSTALL.md#audit-round-2026-12).
 - If the history database was created with `history.raw_encryption_key_file` already set (there is no `<db>.chain.key` file), the audit chain key is derived from that key: do not replace or remove it.
 - Existing admin tokens keep the `admin` role. Issue one token per person with the smallest role and an expiry.
 - All other new settings are off or neutral by default.

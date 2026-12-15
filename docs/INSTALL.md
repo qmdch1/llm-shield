@@ -15,6 +15,7 @@ shield --version
 
 - Installs to `/usr/local/bin` if run as root, otherwise to `~/.local/bin`. Release binaries are installed only after SHA-256 verification; if `gh` is installed the build-provenance attestation is verified too (the installer says when that was skipped).
 - If the download or a check fails, the installer **stops with an error**. It never falls back to building an unpinned branch.
+- When the glibc build does not run on the host (glibc older than 2.35: RHEL 8 and 9), the installer takes the static build of the same release, on arm64 as on x86_64. Run by root on a Linux host with systemd, it ends by naming `shield setup`.
 - **CA certificates.** Shield verifies HTTPS servers (an `https://` upstream, webhook hosts) against the operating system's trust store, not a bundled list. On a minimal Linux host install `ca-certificates` (or set `SSL_CERT_FILE` to a PEM bundle). The Docker image includes `ca-certificates`.
 - Options: `--version vX.Y.Z` (a specific version), `--prefix DIR` (install into `DIR/bin`), `--from-source` (build the same release tag with cargo; requires Rust 1.94 or later), `--rev SHA` (with `--from-source`: build an exact commit). Source builds are not checked against a published checksum.
 - Example: `... | sh -s -- --version v0.1.0 --prefix /opt/shield`
@@ -43,11 +44,15 @@ shield test alert                                        # test event to every a
 
 ### Running
 
-systemd (root): run `shield init --systemd` (see `shield init --help`), or copy `deploy/systemd/shield.service`. Use the shipped unit: it runs as the unprivileged `shield` user (`useradd --system --no-create-home --shell /usr/sbin/nologin shield`) with sandboxing. Do not write your own unit with `ExecStart=shield start`: without `User=` it runs as root. Then:
+systemd (root), one command:
 
 ```sh
-systemctl daemon-reload && systemctl enable --now shield
+shield setup --upstream http://127.0.0.1:11434      # or --detect; see `shield setup --help`
 ```
+
+It creates the account `shield` and the shipped unit when they are missing, writes the configuration like `shield init` (an existing one is kept byte for byte), installs the media models from `--models DIR`, gives the configuration and data directories to the service account, checks the configuration as that account, enables and starts the service, waits until it answers and runs the self-test (with `--profile enterprise` also the compliance self-check). Each step prints one line, `[ok]`, `[skip]` or `[FAIL]` with the error and the fix; a failed step stops, and running the command again continues. It can be run again at any time without flags and restarts nothing; `shield setup --restart` restarts a running service once the checks passed (after an upgrade). `--no-start` prepares and checks only; `--json` prints one document. Exit status: 0 everything passed, 1 a step failed, 2 not Linux, not root or no systemd.
+
+Step by step instead: `useradd --system --no-create-home --shell /usr/sbin/nologin shield`, `shield init --systemd` (see `shield init --help`; or copy `deploy/systemd/shield.service`), `systemctl daemon-reload && systemctl enable --now shield`. Use the shipped unit: it runs as the unprivileged `shield` user with sandboxing. Do not write your own unit with `ExecStart=shield start`: without `User=` it runs as root.
 
 Run directly: `shield start` (uses the config created on first run).
 
@@ -58,6 +63,7 @@ Run directly: `shield start` (uses the config created on first run).
 ### Stopping, signals and degraded mode
 
 - **Shutdown.** On the first SIGTERM or SIGINT Shield saves its risk and quota state, stops accepting connections and lets in-flight requests on all listeners (API, egress, admin) finish concurrently, within `listen.shutdown_grace_s` (default 25 seconds, 1..3600). The notifier and the history store get the last part of that budget. A second SIGTERM/SIGINT exits immediately. Keep the grace below the supervisor's stop timeout: the shipped systemd unit sets `TimeoutStopSec=45s` and the compose files `stop_grace_period: 45s`.
+- **systemd.** The shipped unit is `Type=notify`: Shield reports when it is ready (every listener bound), when it reloads and when it stops, and `systemctl status shield` shows its status line (addresses, TLS, mode, components that are not running, the last reload). A start refused by the configuration exits with status 78 (`EX_CONFIG`) and is not restarted (`RestartPreventExitStatus=78`): fix the configuration, then `systemctl restart shield`. Every other failure is restarted after 5 s, without limit. `shield --check` keeps its exit statuses. `TimeoutStartSec=300s` covers loading the media models on a slow disk. `shield --check` and `shield doctor` warn when `listen.shutdown_grace_s` plus about 5 s does not fit in the unit's `TimeoutStopSec=` (45 s). An optional watchdog (`WatchdogSec=30s`, commented out in the unit; enable it with `systemctl edit shield`) restarts Shield when its request-handling runtime stops running tasks; a busy Shield or an unreachable model server does not trigger it. Without systemd (a foreground run, Docker) nothing is sent.
 - **SIGHUP reloads the configuration** without a restart (`systemctl reload shield`), see "Reloading the configuration" below. A SIGHUP during shutdown is ignored.
 - **Degraded mode.** Optional components that cannot start disable themselves instead of stopping Shield: the admin listener (bind failure, unreadable `admin.tls` files, a non-loopback `listen.admin` without `admin.allow_non_loopback`), the egress listener, the integrity probe's `prompts_file`, `auto_block.kernel_drop` (configuration or start error), notify targets, the history store (it falls back to a bounded in-memory store) and the canary file. Each is logged as an ERROR and announced as a `system.degraded` event with rule `component_disabled`; `GET /admin/status` (when the admin API runs) shows the current state. Check the log after every start: a Shield that runs without its admin API or history is serving traffic, but not as configured. Failures of the API listener itself, the API TLS certificate, JWT keys and a world-writable config file still refuse to start.
 - **File descriptors.** At startup Shield raises its soft `RLIMIT_NOFILE` toward the hard limit. If it is still too low for `inbound.http.max_connections`, `max_connections` is clamped with a warning; raise `LimitNOFILE=` (systemd) or `--ulimit nofile=` (Docker) instead.
@@ -172,8 +178,8 @@ Use an IP address as the target, or add the host name to `admin.allowed_hosts`. 
 |---|---|
 | History | `shield_history_events`, `shield_history_request_log_rows`, `shield_history_queue_depth`, `shield_history_enqueued_total`, `shield_history_dropped_total`, `shield_history_write_failures_total`, `shield_history_request_log_dropped_total`, `shield_history_block_queue_depth`, `shield_history_block_dropped_total`, `shield_history_low_disk_dropped_total`, `shield_history_mode{mode}` |
 | Status | `shield_degraded` (1 while the history layer is degraded or an optional component is not running: see `components` in `/admin/status`), `shield_active_blocks` |
-| SIEM | `shield_siem_target_connected{target}`, `shield_siem_target_queued{target}`, `shield_siem_target_sent_total{target}`, `shield_siem_target_dropped_total{target}`, `shield_siem_target_failed_total{target}` |
-| Cluster | `shield_cluster_peer_connected{peer}`, `shield_cluster_peer_queued{peer}`, `shield_cluster_peer_sent_total{peer}`, `shield_cluster_peer_dropped_total{peer}`, `shield_cluster_peer_failed_total{peer}`, `shield_cluster_peer_received_total{peer}`, `shield_cluster_rejected_total` (with `cluster` configured) |
+| SIEM | `shield_siem_target_connected{target}`, `shield_siem_target_queued{target}`, `shield_siem_target_sent_total{target}`, `shield_siem_target_dropped_total{target}` (queue overflow, or a udp message given up after 5 send errors), `shield_siem_target_failed_total{target}`, `shield_siem_target_restarts_total{target}` |
+| Cluster | `shield_cluster_peer_connected{peer}`, `shield_cluster_peer_queued{peer}`, `shield_cluster_peer_sent_total{peer}`, `shield_cluster_peer_dropped_total{peer}`, `shield_cluster_peer_failed_total{peer}`, `shield_cluster_peer_received_total{peer}`, `shield_cluster_peer_stale_total{peer}`, `shield_cluster_peer_restarts_total{peer}`, `shield_cluster_listener_restarts_total`, `shield_cluster_rejected_total` (with `cluster` configured) |
 | Access records | `shield_access_records_suppressed_total` (records of cheap refusals beyond the per-client allowance) |
 | Inspection cache | `shield_inspect_cache_hits_total`, `shield_inspect_cache_misses_total`, `shield_inspect_cache_evictions_total`, `shield_inspect_cache_bytes`, `shield_inspect_cache_capacity_bytes` |
 | Notifications | `shield_notify_deliveries{status}`, `shield_notify_targets`, `shield_notify_target_consecutive_failures{target_id}`, `shield_notify_target_circuit_open_until_timestamp_seconds{target_id}`, `shield_notify_backlog_dropped_total`, `shield_notify_given_up_total`, `shield_notify_rate_limited_total`, `shield_notify_bookkeeping_failures_total`, `shield_notify_backoff_remaining_seconds` |
@@ -352,6 +358,7 @@ Browser requests are also checked against DNS rebinding. A browser that reaches 
 
 ## 6. Upgrading
 
+- rpm, deb or offline bundle: install the new version (the running service keeps running the old binary), then, in the maintenance window, `shield setup --restart`: it checks the configuration with the new binary as the service account, restarts the service only when that passes, and runs the self-test.
 - Binary: re-run `install.sh` (same options), then `systemctl restart shield`. The config and keys are kept (re-running `shield init` without `--force` refuses rather than overwriting).
 - Docker: `docker compose -f deploy/docker/compose.ollama.yml pull shield && docker compose -f deploy/docker/compose.ollama.yml up -d shield`
 - After upgrading, run `shield --check` (read its `error:` lines), restart, then verify with `shield doctor --self-test`.
@@ -418,6 +425,12 @@ Every crate was reviewed for ways past Shield, for input that crashes, hangs or 
 | A streamed call to the decoy tool is always `decoy_tool_called` (critical, blocked), whatever `undeclared_tool_calls` says. `too_many_tool_calls` is reported once per streamed response | Nothing |
 | Request-side DLP under `redact` masks every string it judges: a message's `name`, Ollama's `tool_name`, tool-call names and argument keys, file names, unknown keys kept under `unknown_fields: allow`, and Responses built-in tool items | Nothing |
 | A hold-back guard model releases only text one of its checks covered: text the upstream sends for a choice after its final check started is not released | Nothing |
+| **Service.** The systemd unit is `Type=notify`: `systemctl start shield` returns once Shield serves (up to `TimeoutStartSec=300s`) or fails with the reason, and `systemctl status shield` shows a status line. A start that the configuration refuses exits with status 78 (it was 1) and is not restarted (`RestartPreventExitStatus=78`); other failures are restarted as before. An optional watchdog is in the unit as a commented `WatchdogSec=` line | A unit you wrote yourself keeps working. A unit installed earlier by `shield init --systemd` or the offline installer is replaced when you install again (the old one is kept as `shield.service.bak`). Scripts that test for exit status 1 on a broken configuration need 78 |
+| `shield --check` and `shield doctor` warn (`service.stop_timeout`) when `listen.shutdown_grace_s` plus about 5 s does not fit the unit's `TimeoutStopSec=`: systemd would kill Shield while it drains | Raise `TimeoutStopSec=` in a drop-in, or lower the grace |
+| `shield doctor` run by root on the service account's configuration sends `upstream.api_key` unless the configured value takes a `${VAR}` from the environment (it then probes without the key and says so). `shield totp new` run by root gives the secret file to the owner of the directory it is written into, so the service can read it | Nothing |
+| `install-offline.sh` installs and runs only what it verified (a private copy of the checksum list; the binary, the unit and each model are checked again after copying) and refuses a bundle in which a file is a link, writable by group or others, or owned by an account other than root and the one that called sudo | Unpack the bundle yourself, or as root, in a directory nobody else can write |
+| `install.sh` installs only the archive's `./shield`, through a file of its own; on arm64 it falls back to the static build as on x86_64; run by root on a systemd host it ends by naming `shield setup` | Nothing |
+| Release assets: static packages and offline bundles for x86_64 and aarch64, and one `SHA256SUMS` with `SHA256SUMS.asc` over every asset (`SHA256SUMS-amd64` and `SHA256SUMS-arm64` are gone) | Verify downloads against the one list |
 | **Media.** Audio: recognition windows below the silence level (loudest 20 ms frame under -60 dBFS after normalisation) are forwarded as digital silence, so the forwarded audio holds only what was transcribed | Nothing |
 | PDF: at most 1,024 image uses per page are recorded (later ones are not recognised and raise `doc.image_not_inspected`); at most 16,384 invisible text runs per page keep their position (the characters of later runs count as hidden text, which can block); inline images are copied up to 32 MiB per page; replacement text counts toward the page-text budget; marked-content nesting is capped at 256; predictor output must fit the per-stream limit (64 MiB) before it is decoded; an object-stream member at an offset already taken is null | Nothing for ordinary documents |
 | **Administration.** One-time codes: 10 wrong or already used codes of one token within a minute, from any address, lock that token's codes for a minute (doubling up to 15 minutes, until a code is accepted): 429 with `Retry-After` and `"reason": "otp_locked"`, audited as `denied otp_locked`. Open sessions and requests without a code are not affected | Wait for the time in `Retry-After` |
@@ -597,19 +610,28 @@ No network access is needed on the target host.
 | Artifact | Made by | Installs |
 |---|---|---|
 | `shield-offline-<version>-<target>.tar.gz` (+ `.sha256`) | `scripts/make-offline-bundle.sh` | binary, media models, systemd unit, docs, licence notices, `install-offline.sh` |
-| `llm-shield-<version>.x86_64.rpm`, `llm-shield_<version>_amd64.deb` | `scripts/build-packages.sh` (needs `nfpm`) | `/usr/bin/shield`, `/usr/lib/systemd/system/shield.service`, user `shield` |
+| `llm-shield-<version>.x86_64.rpm`, `llm-shield_<version>_amd64.deb`, `llm-shield-<version>.aarch64.rpm`, `llm-shield_<version>_arm64.deb` | `scripts/build-packages.sh` (needs `nfpm`) | `/usr/bin/shield`, `/usr/lib/systemd/system/shield.service`, user `shield` |
+| `SHA256SUMS`, `SHA256SUMS.asc`, `RPM-GPG-KEY-llm-shield` | the release (`scripts/release-assets.sh`) | nothing: the signed list of every release asset and the public key |
 
 ```sh
 sha256sum -c shield-offline-<version>-<target>.tar.gz.sha256      # the value must come from a channel other than the media
 tar -xzf shield-offline-<version>-<target>.tar.gz && cd shield-offline-<version>-<target>
 sh install-offline.sh --require-signature                         # root; --dry-run prints what would be done
+shield setup --upstream http://127.0.0.1:11434                    # configure, start and verify (the installer's last lines say so)
 ```
 
-- The x86_64 binary is static (musl) and runs on RHEL 8 / 9 and Ubuntu LTS. The arm64 packages need glibc 2.35 or later.
+A release publishes the bundle and the packages for x86_64 and aarch64. Every asset of a release is listed in `SHA256SUMS`, signed in `SHA256SUMS.asc` with the key `RPM-GPG-KEY-llm-shield` (compare its fingerprint with one received by another channel):
+
+```sh
+gpg --import RPM-GPG-KEY-llm-shield && gpg --verify SHA256SUMS.asc SHA256SUMS && sha256sum -c --ignore-missing SHA256SUMS
+```
+
+- The packages and the offline bundles of both architectures carry the static (musl) binary: they run on RHEL / Rocky Linux 8, 9 and 10 and on Ubuntu and Debian, on either architecture.
+- `install-offline.sh` installs and runs only what it verified, and refuses a bundle in which a file is a link, writable by group or others, or owned by an account other than root and the one that called sudo: unpack it yourself, or as root, in a directory nobody else can write.
 - Neither the installer nor the packages write a configuration or a secret, enable the service or restart a running one. Use one of the two on a host, not both.
 - `THIRD-PARTY-LICENSES.md` lists every bundled crate with its licence (`scripts/gen-third-party-licenses.py`; CI fails when a crate or a licence differs from it, the release workflow when a version does).
 - Signing: `scripts/build-packages.sh --sign-key FILE` (passphrase in `SHIELD_SIGN_PASSPHRASE`) signs the rpm and the deb and writes the public key (`RPM-GPG-KEY-llm-shield`) and `SHA256SUMS.asc` next to them; the offline bundle carries them. On the target: `rpm --import RPM-GPG-KEY-llm-shield && rpm -K <rpm>` (expect `digests signatures OK`), or for the deb the `ar` + `gpg --verify _gpgorigin` steps in [deploy/packaging/README.md](../deploy/packaging/README.md). Compare the key's fingerprint with one received by another channel. Without `--sign-key` the packages are unsigned and the script says so.
-- Tested by installing them: `deploy/packaging/install-test/run.sh` follows this guide in containers of Rocky Linux 8, 9 and 10, Ubuntu 22.04 and 24.04 and Debian 12 (systemd as PID 1 except on Rocky Linux 8; the offline installer without a network; an upgrade from the previous build) and checks every step ([what it covers](../deploy/packaging/install-test/README.md)). Last run on arm64 packages. Not covered: a real host's kernel (SELinux, firewalld, the nftables kernel drop), a reboot, an x86_64 host.
+- Tested by installing them: `deploy/packaging/install-test/run.sh` follows this guide in containers of Rocky Linux 8, 9 and 10, Ubuntu 22.04 and 24.04 and Debian 12 (systemd as PID 1 except on Rocky Linux 8; the offline installer without a network; an upgrade from the previous build) and checks every step ([what it covers](../deploy/packaging/install-test/README.md)). Each target runs on two paths, this guide step by step and `shield setup`; a host that only has the binary (`install.sh`) is covered too, and so is the unit on real systemd (readiness, a refused configuration, the watchdog, a reload). Last run on arm64 packages. Not covered: a real host's kernel (SELinux, firewalld, the nftables kernel drop), a reboot, an x86_64 host, RHEL 8's systemd 239 as PID 1.
 
 ### The enterprise profile and the compliance self-check
 
