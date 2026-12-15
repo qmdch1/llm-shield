@@ -47,6 +47,15 @@
 //!   `max_stored_responses`: a continuation of a dropped binding is 404 and
 //!   the client resends its history, which is then inspected in full.
 //!
+//! # Tool context
+//!
+//! Each binding also keeps what the tool guard needs of its conversation
+//! ([`ToolContext`]): after the response ([`Binding::tools`], for a
+//! continuation) and before its output ([`Binding::before`], so a
+//! retrieval is judged as the response was when it was created; a
+//! retrieval without it while the tool guard is on is answered like an
+//! unknown id).
+//!
 //! Bounded ([`ResponsesApiConfig::max_stored_responses`], oldest dropped
 //! first) and aged out after `stored_ttl_h`. With `persist` and a
 //! file-backed history database the bindings and their history are
@@ -398,6 +407,14 @@ pub(crate) struct Binding {
     /// state file).
     #[serde(skip)]
     pub tools: Option<Arc<ToolContext>>,
+    /// The tool guard's context before this response's output (the
+    /// conversation up to and including its request): a retrieval of the
+    /// response is judged with it, as the response was when it was
+    /// created. Persisted sealed like [`Binding::tools`]. `None`: nothing
+    /// kept (tool guard off, or a binding of an older state file), and a
+    /// retrieval with the tool guard on is refused like an unknown id.
+    #[serde(skip)]
+    pub before: Option<Arc<ToolContext>>,
 }
 
 /// What the tool guard needs of the earlier turns of a conversation
@@ -447,13 +464,21 @@ impl ToolContext {
     }
 }
 
-/// Accounted size of the tool context of `b`.
+/// Accounted size of the tool contexts of `b`.
 fn tools_cost(b: &Binding) -> usize {
-    b.tools.as_ref().map_or(0, |t| t.cost())
+    let before = match (&b.before, &b.tools) {
+        // One context shared by both (before the output was added).
+        (Some(x), Some(y)) if Arc::ptr_eq(x, y) => 0,
+        (Some(x), _) => x.cost(),
+        (None, _) => 0,
+    };
+    b.tools.as_ref().map_or(0, |t| t.cost()) + before
 }
 
 /// Associated data of a sealed tool context.
 const TOOLS_AAD: &[u8] = b"shield.responses-state.v3:tools";
+/// Associated data of the sealed tool context before a response's output.
+const TOOLS_BEFORE_AAD: &[u8] = b"shield.responses-state.v3:tools-before";
 
 /// Outcome of a lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -943,16 +968,20 @@ impl Inner {
                 continue;
             }
             let mut binding = e.binding;
-            if let Some(sealed) = &e.tools {
+            for (sealed, aad, slot) in [
+                (&e.tools, TOOLS_AAD, &mut binding.tools),
+                (&e.before, TOOLS_BEFORE_AAD, &mut binding.before),
+            ] {
+                let Some(sealed) = sealed else { continue };
                 let ctx = keys
                     .cipher
-                    .open_str(sealed, TOOLS_AAD)
+                    .open_str(sealed, aad)
                     .ok()
                     .and_then(|json| serde_json::from_str::<ToolContext>(&json).ok());
                 let Some(ctx) = ctx else {
                     return Err("responses state file does not decrypt with the current key".into());
                 };
-                binding.tools = Some(Arc::new(ctx));
+                *slot = Some(Arc::new(ctx));
             }
             binding.history = trim(
                 e.history
@@ -1238,6 +1267,9 @@ struct StateEntryOut<'a> {
     /// files of earlier releases).
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<String>,
+    /// The sealed JSON of [`Binding::before`] (absent: none).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    before: Option<String>,
 }
 
 impl<'a> BodyOut<'a> {
@@ -1249,18 +1281,21 @@ impl<'a> BodyOut<'a> {
         let entries = snapshot
             .iter()
             .map(|(id, b)| {
-                let tools = match &b.tools {
-                    Some(t) => Some(
-                        serde_json::to_string(t.as_ref())
-                            .map_err(std::io::Error::other)
-                            .and_then(|json| {
-                                cipher
-                                    .seal_str(&json, TOOLS_AAD)
-                                    .map_err(|e| std::io::Error::other(e.to_string()))
-                            })?,
-                    ),
-                    None => None,
+                let seal = |t: &Option<Arc<ToolContext>>, aad: &[u8]| {
+                    t.as_ref()
+                        .map(|t| {
+                            serde_json::to_string(t.as_ref())
+                                .map_err(std::io::Error::other)
+                                .and_then(|json| {
+                                    cipher
+                                        .seal_str(&json, aad)
+                                        .map_err(|e| std::io::Error::other(e.to_string()))
+                                })
+                        })
+                        .transpose()
                 };
+                let tools = seal(&b.tools, TOOLS_AAD)?;
+                let before = seal(&b.before, TOOLS_BEFORE_AAD)?;
                 Ok(StateEntryOut {
                     id,
                     binding: b,
@@ -1275,6 +1310,7 @@ impl<'a> BodyOut<'a> {
                         })
                         .collect(),
                     tools,
+                    before,
                 })
             })
             .collect::<std::io::Result<Vec<_>>>()?;
@@ -1312,6 +1348,8 @@ struct StateEntryIn {
     history: Vec<u32>,
     #[serde(default)]
     tools: Option<String>,
+    #[serde(default)]
+    before: Option<String>,
     #[serde(flatten)]
     binding: Binding,
 }
@@ -1392,6 +1430,7 @@ mod tests {
             decoy: None,
             history: Vec::new(),
             tools: None,
+            before: None,
         }
     }
 
@@ -2563,10 +2602,11 @@ mod tests {
             "resp_a",
             Binding {
                 tools: Some(Arc::new(ctx.clone())),
+                before: Some(Arc::new(ctx.clone())),
                 ..b("key:a", "up_a")
             },
         );
-        assert!(s.history_bytes() >= before + ctx.cost());
+        assert!(s.history_bytes() >= before + 2 * ctx.cost());
         s.bind("resp_b", b("key:a", "up_b"));
         s.persist(true);
         let file = std::fs::read(&path).unwrap();
@@ -2578,10 +2618,11 @@ mod tests {
             panic!("not loaded")
         };
         assert_eq!(a.tools.as_deref(), Some(&ctx));
+        assert_eq!(a.before.as_deref(), Some(&ctx));
         let Lookup::Owned(bb) = s2.lookup("resp_b", "key:a") else {
             panic!("not loaded")
         };
-        assert!(bb.tools.is_none());
+        assert!(bb.tools.is_none() && bb.before.is_none());
         // The turn's output replaces it.
         let mut next = ctx.clone();
         next.called.push("send_email".into());
@@ -2590,6 +2631,8 @@ mod tests {
             panic!()
         };
         assert_eq!(a.tools.as_deref(), Some(&next));
+        // The context before the response stays.
+        assert_eq!(a.before.as_deref(), Some(&ctx));
         s2.remove("resp_a");
         s2.remove("resp_b");
         assert_eq!(s2.history_bytes(), 0);

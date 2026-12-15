@@ -473,6 +473,41 @@ fn hsts_value(cfg: &shield_config::Config, conn: Option<&ConnInfo>) -> Option<He
     HeaderValue::from_str(&format!("max-age={max_age}")).ok()
 }
 
+/// A client a trusted proxy did not name ([`crate::client_ip::is_unresolved`])
+/// that has no API key or user of its own: its only identity, the proxy's
+/// address, is shared by every such client of that proxy.
+fn anonymous_unresolved(source: &Source) -> bool {
+    crate::client_ip::is_unresolved(source) && source.key_id.is_none() && source.user_id.is_none()
+}
+
+/// The owner of the Responses API state of a request (stored responses,
+/// `previous_response_id`): its principal. An [`anonymous_unresolved`]
+/// client gets an owner of this request alone, so no other client of the
+/// proxy can retrieve, cancel, delete or continue its responses (the
+/// client resends its history instead of continuing by id).
+fn responses_owner(source: &Source, request_id: Uuid) -> String {
+    let p = crate::tenant::principal(source);
+    if anonymous_unresolved(source) {
+        format!("{p}|unresolved:{request_id}")
+    } else {
+        p
+    }
+}
+
+/// The source the prefix-cache salt (D112) is derived from: an
+/// [`anonymous_unresolved`] client gets a salt of this request alone, so
+/// it shares no upstream prefix cache with the other clients of the proxy
+/// (cache hits are visible in response times).
+fn salt_source(source: &Source, request_id: Uuid) -> std::borrow::Cow<'_, Source> {
+    if anonymous_unresolved(source) {
+        let mut s = source.clone();
+        s.key_id = Some(format!("unresolved:{request_id}"));
+        std::borrow::Cow::Owned(s)
+    } else {
+        std::borrow::Cow::Borrowed(source)
+    }
+}
+
 /// The TCP peer, canonical (an IPv4-mapped peer of a dual-stack listener
 /// is its IPv4 address, so IPv4 lists match it).
 fn peer_of(req: &Request) -> IpAddr {
@@ -1249,6 +1284,30 @@ async fn handle_inner(
         .or(responses.as_ref().map(|_| Endpoint::ChatCompletions));
     let Some(endpoint) = endpoint else {
         match crate::probe::classify(&path) {
+            // A request a web page can make a visitor's browser send (plain
+            // HTTP, no required authentication, a browser's own shape)
+            // earns its address no strike: the event is raised, marked.
+            crate::probe::ProbeClass::Probe
+                if crate::probe::strike_exempt(
+                    req.extensions().get::<ConnInfo>().map(|c| c.tls),
+                    cfg.auth.required,
+                    &method,
+                    req.headers(),
+                ) =>
+            {
+                cx.transport_event_full(
+                    DETECTOR,
+                    Category::AdminEndpointProbe,
+                    "admin_endpoint_probe",
+                    Severity::High,
+                    "admin endpoint probe (browser-shaped request on a plain-HTTP listener \
+                     without required authentication: no strike)",
+                    Some("(browser-shaped, no strike)"),
+                    false,
+                    false,
+                )
+                .await;
+            }
             crate::probe::ProbeClass::Probe => {
                 cx.transport_event(
                     Category::AdminEndpointProbe,
@@ -1648,7 +1707,7 @@ async fn handle_inner(
     // request; the native body is what gets forwarded.
     let (parsed, mut resp_native) = match &responses {
         Some(_) => {
-            let owner = crate::tenant::principal(&source);
+            let owner = responses_owner(&source, request_id);
             let store = &state.inner.responses;
             match crate::responses_api::translate(
                 store,
@@ -2140,7 +2199,11 @@ async fn handle_inner(
     // Prefix-cache isolation (D112): the salt always comes from Shield
     // (client values were rejected/stripped as a server-owned field).
     if endpoint.generates_text() {
-        if let Some(salt) = state.inner.cache_salt.salt(&source) {
+        if let Some(salt) = state
+            .inner
+            .cache_salt
+            .salt(&salt_source(&source, request_id))
+        {
             prepared.add_field(crate::tenant::CACHE_SALT_FIELD, Value::String(salt));
         }
     }
@@ -4103,7 +4166,7 @@ async fn forward_responses_stored(
     use crate::responses_store::Lookup;
     let state = cx.state;
     let id = route.id().unwrap_or_default().to_string();
-    let owner = crate::tenant::principal(&cx.source);
+    let owner = responses_owner(&cx.source, cx.request_id);
     let store = &state.inner.responses;
     let binding = match store.lookup(&id, &owner) {
         Lookup::Owned(b) => b,
@@ -4112,6 +4175,18 @@ async fn forward_responses_stored(
             return Err(crate::responses_api::not_found(&id, false));
         }
     };
+    // A stored response is judged with the tool context its conversation
+    // had before it. Without it (a binding of an older state file, or one
+    // created while the tool guard was off) the response is not shown
+    // judged without it: unknown, as an expired id (the client creates it
+    // again).
+    if matches!(route, Route::Get(_) | Route::Cancel(_))
+        && state.config().tool_guard.enabled
+        && binding.before.is_none()
+    {
+        response_not_found(cx, false).await;
+        return Err(crate::responses_api::not_found(&id, false));
+    }
     let up = &binding.upstream;
     let (method, upstream_path) = match &route {
         Route::Create => return Err(ApiError::internal()),
