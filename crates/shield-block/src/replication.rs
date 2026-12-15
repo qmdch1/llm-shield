@@ -37,7 +37,10 @@
 //!   bring the block back. A local block applied after a release is always
 //!   newer than the tombstone (its version is bumped past it), so it
 //!   replicates even when the release was stamped by a peer whose clock
-//!   runs ahead. Tombstones are kept for
+//!   runs ahead. A strike, failed authentication or second release
+//!   recorded after a release is stamped after it too, also within the
+//!   same millisecond, so peers that applied the release count it like
+//!   the origin. Tombstones are kept for
 //!   [`DEFAULT_TOMBSTONE_RETENTION`] ([`AutoBlock::with_tombstone_retention`])
 //!   and rebuilt from `block_history` by [`AutoBlock::restore_tombstones`].
 //!
@@ -452,6 +455,33 @@ impl AutoBlock {
         v
     }
 
+    /// The time a strike or failed authentication on `key`, recorded now,
+    /// is replicated with: after every release known here that covers
+    /// `key`. A peer drops such a change when it is not newer than a
+    /// release it applied, so one recorded after a release on this
+    /// instance within the same millisecond would be counted here and
+    /// dropped there. (The local counters keep `now`.)
+    pub(crate) fn event_stamp(st: &State, key: &Key, now: UtcDateTime) -> UtcDateTime {
+        let at = whole_ms(now);
+        match Self::tomb_covering(st, key) {
+            Some(t) if t >= at => t + one_ms(),
+            _ => at,
+        }
+    }
+
+    /// The time a release / forgive of `root` made now is replicated with:
+    /// newer than the previous release of `root` known here, so that a
+    /// second release within the same millisecond (which also clears what
+    /// was recorded after the first one) is not dropped by the peers as
+    /// "not newer".
+    pub(crate) fn release_stamp(st: &State, root: &Key, now: UtcDateTime) -> UtcDateTime {
+        let at = whole_ms(now);
+        match st.tombstones.get(root) {
+            Some(t) if *t >= at => *t + one_ms(),
+            _ => at,
+        }
+    }
+
     /// Records a tombstone (the later of the known and `at`), bounded.
     pub(crate) fn remember_tombstone(&self, st: &mut State, key: Key, at: UtcDateTime) {
         let e = st.tombstones.entry(key).or_insert(at);
@@ -550,14 +580,18 @@ impl AutoBlock {
         at: UtcDateTime,
         now: UtcDateTime,
     ) -> RemoteOutcome {
+        // Ordered against releases with the origin's own stamp (it stamps
+        // a strike after the releases it knew), before the clamp below: a
+        // receiver whose clock is behind must not take a strike made after
+        // a release for one made before it.
+        if Self::tomb_covering(st, &key).is_some_and(|t| t >= at) {
+            return RemoteOutcome::Stale;
+        }
         // A clock ahead of ours must not keep a strike longer.
         let at = at.min(now);
         let window_start = p.since(now);
         if rules.is_empty() || at < window_start {
             return RemoteOutcome::Ignored;
-        }
-        if Self::tomb_covering(st, &key).is_some_and(|t| t >= at) {
-            return RemoteOutcome::Stale;
         }
         let mut fresh = p.dedup_window <= SignedDuration::ZERO;
         if !fresh {
@@ -602,13 +636,14 @@ impl AutoBlock {
             return RemoteOutcome::Ignored;
         }
         let ip = self.ip_bucket(ip);
+        // Ordered against releases before the clamp (see `remote_strike`).
+        if Self::tomb_covering(st, &Key::Anon(ip)).is_some_and(|t| t >= at) {
+            return RemoteOutcome::Stale;
+        }
         let at = at.min(now);
         let window_start = p.since(now);
         if at < window_start {
             return RemoteOutcome::Ignored;
-        }
-        if Self::tomb_covering(st, &Key::Anon(ip)).is_some_and(|t| t >= at) {
-            return RemoteOutcome::Stale;
         }
         let q = st.auth_failures.entry(ip).or_default();
         prune(q, window_start);
