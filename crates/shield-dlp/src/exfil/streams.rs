@@ -400,10 +400,8 @@ fn held(f: &dyn ResponseInspectorFactory, text: &str, chunk: usize) -> usize {
     most
 }
 
-#[test]
-fn held_text_is_bounded() {
-    // Alerts only, so that what is sent is what was fed.
-    let f = alone(DlpAction::Alert);
+/// Texts that keep constructs open for long.
+fn open_texts() -> Vec<String> {
     let s = |n: usize| " ".repeat(n);
     let (w, a) = ("word ".repeat(2000), "a".repeat(9000));
     let t1500 = "t".repeat(1500);
@@ -436,10 +434,27 @@ fn held_text_is_bounded() {
         format!("[{t1500}]({DATA} \"{t1500} <b \"){a}"),
         format!("[{t1500}]({DATA} \"{t1500}\n[y\"){a}"),
         format!("[{t1500}]({DATA} \"{t1500}\n[y]: <\"){a}"),
+        // long tags
+        format!("<img alt=\"{w}\" src=\"{DATA}{a}"),
+        format!("<img alt=\"{w}\" src=\"images/{a}"),
+        format!("<img src=\"data:image/png;base64,{a}"),
+        format!("<img alt=\"{w}\" src{}=", s(9000)),
+        format!("<img alt=\"{w}\" srcset=\"{a}"),
+        format!("<img alt=\"{w}\" style=\"url&#40;{DATA}{a}"),
+        format!("<img alt=\"{w}\" srcdoc=\"{a}"),
+        format!("<a title=\"{w}\" onclick=\"{a}"),
+        format!("<a title=\"{w}\" href=\"javascript:{a}"),
+        format!("[{t1500}]({DATA} \"{t1500} <img alt=x src=\"){a}"),
+        "<i/src=".repeat(2000),
+        format!("> <b\n> {}", "> ".repeat(4000)),
+        format!("> <img alt=x\n>{}", s(9000)),
     ];
-    let (parts, rare) = (parts(), rare());
+    let (mut parts, rare) = (parts(), rare());
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
-    for _ in 0..150 {
+    for round in 0..200 {
+        if round == 150 {
+            parts = tag_parts();
+        }
         let mut text = String::new();
         for _ in 0..60 {
             if rng.pick(12) == 0 {
@@ -450,16 +465,33 @@ fn held_text_is_bounded() {
         }
         texts.push(text.replace("\n\n", "\n"));
     }
-    let mut most = 0;
-    for text in &texts {
-        for chunk in [1, 32] {
-            let h = held(&f, text, chunk);
-            let head: String = text.chars().take(80).collect();
-            assert!(h <= MAX_HELD + chunk, "{h} held: {head:?}");
-            most = most.max(h);
+    texts
+}
+
+#[test]
+fn held_text_is_bounded() {
+    // Alerts only, so that what is sent is what was fed.
+    let links = alone(DlpAction::Alert);
+    let scripts = sanitize::factory(DlpAction::Alert, 0);
+    // The script check waits for what starts inside a hit as long as for
+    // anything else, so there the bound holds for both together. (An open
+    // `<script>` is held for its own 16 KiB.)
+    let checks: [(&str, &dyn ResponseInspectorFactory, usize); 2] = [
+        ("links", &links, MAX_HELD),
+        ("scripts", &scripts, 2 * MAX_HELD),
+    ];
+    for (check, f, bound) in checks {
+        let mut most = 0;
+        for text in &open_texts() {
+            for chunk in [1, 32] {
+                let h = held(f, text, chunk);
+                let head: String = text.chars().take(80).collect();
+                assert!(h <= bound + chunk, "{check}: {h} held: {head:?}");
+                most = most.max(h);
+            }
         }
+        // The bound is reached, so it is the one to state.
+        assert!(most > HOLD, "{check}: {most}");
+        println!("{check}: most chars held {most}, bound {bound}");
     }
-    // The bound is reached, so it is the one to state.
-    assert!(most > HOLD, "{most}");
-    println!("most chars held: {most}, bound {MAX_HELD}");
 }

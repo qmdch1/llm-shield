@@ -6,7 +6,11 @@
 //! Markdown destinations are the ones the link check reads
 //! ([`Destinations`]). A scheme is read the way a renderer and a browser do:
 //! character references and backslash escapes are resolved, blanks, line
-//! breaks and control characters dropped. Pair with a
+//! breaks and control characters dropped.
+//!
+//! The attributes of a tag that does not close within the text held for it
+//! are judged one by one ([`crate::exfil::tags`]); of a value that is longer
+//! than what is held, the attribute's name is replaced. Pair with a
 //! Content-Security-Policy on the rendering client.
 
 use std::sync::OnceLock;
