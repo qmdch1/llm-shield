@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use super::drawing::{coloured_like, Fill, FillReader, FillSpec, Rgb, Scheme};
 use super::sniff::OoxmlKind;
 use super::xml::{self, Handler, Ns, Start};
 use super::zip::{short, Archive};
@@ -392,9 +393,9 @@ struct RunProps {
     vanish: Option<bool>,
     /// Half-points.
     sz: Option<u32>,
-    color: Option<(u8, u8, u8)>,
+    color: Option<Rgb>,
     /// Highlight / shading fill behind the run.
-    fill: Option<(u8, u8, u8)>,
+    fill: Option<Rgb>,
 }
 
 impl RunProps {
@@ -443,7 +444,7 @@ impl Styles {
     }
 }
 
-fn hex_color(v: &str) -> Option<(u8, u8, u8)> {
+pub(super) fn hex_color(v: &str) -> Option<Rgb> {
     let v = v.trim().trim_start_matches('#');
     // Byte slicing below: only ASCII hex digits (a value from the file
     // may hold multi-byte characters).
@@ -458,7 +459,7 @@ fn hex_color(v: &str) -> Option<(u8, u8, u8)> {
     Some((p(0)?, p(2)?, p(4)?))
 }
 
-fn highlight_color(v: &str) -> Option<(u8, u8, u8)> {
+fn highlight_color(v: &str) -> Option<Rgb> {
     Some(match v {
         "none" => return None,
         "white" => (255, 255, 255),
@@ -481,7 +482,7 @@ fn highlight_color(v: &str) -> Option<(u8, u8, u8)> {
     })
 }
 
-pub(crate) fn luminance((r, g, b): (u8, u8, u8)) -> f32 {
+pub(crate) fn luminance((r, g, b): Rgb) -> f32 {
     (0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b)) / 255.0
 }
 
@@ -497,16 +498,6 @@ fn norm(s: &str) -> String {
         .collect()
 }
 
-/// A DrawingML fill as far as the text-colour check needs it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Fill {
-    /// No fill: what is below shows through.
-    Clear,
-    Solid((u8, u8, u8)),
-    /// A gradient, picture or pattern, or a colour Shield does not resolve.
-    Unknown,
-}
-
 /// What a slide's text-colour check knows about the slide's surroundings:
 /// the background inherited from its layout / master and the theme
 /// colours (scheme names after the master's colour map).
@@ -516,7 +507,7 @@ struct SlideLook {
     /// The layout or master draws pictures or filled shapes (below the
     /// slide's own content).
     drawn: bool,
-    scheme: HashMap<String, (u8, u8, u8)>,
+    scheme: Scheme,
 }
 
 /// Where a DrawingML fill applies.
@@ -527,25 +518,16 @@ enum FillSlot {
     Background,
 }
 
-/// A colour as written in a layout / master / theme, before the theme is
-/// known.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum RawColor {
-    Rgb((u8, u8, u8)),
-    Scheme(String),
-    Unknown,
-}
-
 /// Background, colour map, theme colours and whether anything is drawn,
 /// of a slide layout, master or theme part.
 #[derive(Debug, Default)]
 struct LookScan {
-    bg: Option<RawColor>,
+    bg: Option<FillSpec>,
     in_bg: bool,
-    /// `p:bgRef` names a fill style other than the first (solid) one.
-    bg_ref_plain: bool,
+    /// The background fill being read.
+    bg_fill: Option<FillReader>,
     clr_map: HashMap<String, String>,
-    theme: HashMap<String, (u8, u8, u8)>,
+    theme: Scheme,
     in_scheme: Option<String>,
     in_sppr: bool,
     drawn: bool,
@@ -553,14 +535,19 @@ struct LookScan {
 
 impl Handler for LookScan {
     fn start(&mut self, e: &Start<'_>, _cx: &mut Ctx<'_>) {
+        if let Some(f) = &mut self.bg_fill {
+            f.start(e);
+        } else if self.in_bg && self.bg.is_none() {
+            self.bg_fill = FillReader::open(e);
+        }
         match (e.ns, e.local) {
             (Ns::P, "bg") => self.in_bg = true,
-            (Ns::P, "bgRef") if self.in_bg => {
-                self.bg_ref_plain = e.attr("idx") == Some("1001");
-                if !self.bg_ref_plain {
-                    self.bg = Some(RawColor::Unknown);
-                }
+            // A fill style other than the first (solid) one.
+            (Ns::P, "bgRef") if self.in_bg && e.attr("idx") != Some("1001") => {
+                self.bg = Some(FillSpec::Other);
             }
+            // Colours of an effect are not the background's.
+            (Ns::A, "effectLst" | "effectDag") => self.in_bg = false,
             (Ns::P, "clrMap") => {
                 for k in [
                     "bg1", "tx1", "bg2", "tx2", "accent1", "accent2", "accent3", "accent4",
@@ -577,9 +564,6 @@ impl Handler for LookScan {
                 self.drawn = true;
             }
             (Ns::A, "fillRef") if e.attr("idx").is_some_and(|v| v != "0") => self.drawn = true,
-            (Ns::A, "gradFill" | "blipFill" | "pattFill") if self.in_bg => {
-                self.bg = Some(RawColor::Unknown);
-            }
             (
                 Ns::A,
                 "dk1" | "lt1" | "dk2" | "lt2" | "accent1" | "accent2" | "accent3" | "accent4"
@@ -593,33 +577,22 @@ impl Handler for LookScan {
                     "sysClr" => e.attr("lastClr").and_then(hex_color),
                     _ => None,
                 };
-                if let Some(name) = self.in_scheme.take() {
-                    if let Some(c) = rgb {
-                        self.theme.insert(name, c);
-                    }
-                } else if self.in_bg && self.bg.is_none() {
-                    self.bg = Some(match (e.local, rgb) {
-                        (_, Some(c)) => RawColor::Rgb(c),
-                        ("schemeClr", None) => e
-                            .attr("val")
-                            .map_or(RawColor::Unknown, |v| RawColor::Scheme(v.to_string())),
-                        _ => RawColor::Unknown,
-                    });
+                if let (Some(name), Some(c)) = (self.in_scheme.take(), rgb) {
+                    self.theme.insert(name, c);
                 }
-            }
-            // A colour transform on the background colour: not resolved.
-            (Ns::A, l)
-                if self.in_bg
-                    && l != "alpha"
-                    && matches!(self.bg, Some(RawColor::Rgb(_) | RawColor::Scheme(_)))
-                    && !matches!(l, "solidFill" | "noFill") =>
-            {
-                self.bg = Some(RawColor::Unknown);
             }
             _ => {}
         }
     }
     fn end(&mut self, ns: Ns, local: &str, _cx: &mut Ctx<'_>) {
+        if self.bg_fill.as_mut().is_some_and(FillReader::end) {
+            // Without a fill the background is inherited.
+            self.bg = self
+                .bg_fill
+                .take()
+                .and_then(FillReader::finish)
+                .filter(|f| *f != FillSpec::Clear);
+        }
         match (ns, local) {
             (Ns::P, "bg") => self.in_bg = false,
             (Ns::P, "spPr") => self.in_sppr = false,
@@ -668,10 +641,10 @@ fn slide_look(
     };
     let theme = match master.as_deref().and_then(|m| rel_of(m, "theme")) {
         Some(t) => scan(&t, cx)?.theme,
-        None => HashMap::new(),
+        None => Scheme::new(),
     };
     let mut scheme = theme.clone();
-    let map = |k: &str, default: &str| -> Option<(u8, u8, u8)> {
+    let map = |k: &str, default: &str| -> Option<Rgb> {
         let v = mas.clr_map.get(k).map_or(default, String::as_str);
         theme.get(v).copied()
     };
@@ -685,12 +658,11 @@ fn slide_look(
             scheme.insert(k.to_string(), c);
         }
     }
-    let resolve = |c: &RawColor| match c {
-        RawColor::Rgb(c) => Fill::Solid(*c),
-        RawColor::Scheme(n) => scheme.get(n).map_or(Fill::Unknown, |c| Fill::Solid(*c)),
-        RawColor::Unknown => Fill::Unknown,
-    };
-    let inherited_bg = lay.bg.as_ref().or(mas.bg.as_ref()).map(resolve);
+    let inherited_bg = lay
+        .bg
+        .as_ref()
+        .or(mas.bg.as_ref())
+        .map(|f| f.resolve(&scheme));
     let look = SlideLook {
         inherited_bg,
         drawn: lay.drawn || mas.drawn,
@@ -725,7 +697,7 @@ struct OfficeText<'s> {
     location: String,
     profile: Profile,
     styles: &'s Styles,
-    page_bg: Option<(u8, u8, u8)>,
+    page_bg: Option<Rgb>,
     out: String,
     stack: Vec<Frame>,
     // Word run state.
@@ -735,8 +707,8 @@ struct OfficeText<'s> {
     run: RunProps,
     run_style: Option<String>,
     para_style: Option<String>,
-    para_fill: Option<(u8, u8, u8)>,
-    cell_fill: Vec<Option<(u8, u8, u8)>>,
+    para_fill: Option<Rgb>,
+    cell_fill: Vec<Option<Rgb>>,
     // DrawingML run size (hundredths of a point).
     a_sz: Option<u32>,
     // Hidden scopes (depth at which they started).
@@ -758,6 +730,8 @@ struct OfficeText<'s> {
     look: SlideLook,
     /// Colour of the current `a:r` (from its `a:rPr`).
     a_color: Option<Fill>,
+    /// The fill being read and where it applies.
+    fill: Option<(FillSlot, FillReader)>,
     /// Fill of each open `p:sp` (innermost last); `None`: not given.
     shape_fill: Vec<Option<Fill>>,
     /// The slide's own background.
@@ -805,6 +779,7 @@ impl<'s> OfficeText<'s> {
             pivot_cache: part.to_ascii_lowercase().contains("pivotcache/"),
             look: SlideLook::default(),
             a_color: None,
+            fill: None,
             shape_fill: Vec::new(),
             slide_bg: None,
             bg_ref_other: false,
@@ -920,28 +895,24 @@ impl<'s> OfficeText<'s> {
                 if matches!(self.profile, Profile::Slide { .. })
                     && !self.in_elem(Ns::P, "graphicFrame") =>
             {
-                let Some(Fill::Solid(c)) = self.a_color else {
+                let Some(c) = self.a_color else {
                     return;
                 };
-                let close = |bg| (luminance(c) - luminance(bg)).abs() < 0.12;
                 match self.shape_fill.last().copied().flatten() {
+                    Some(Fill::Clear) | None => {
+                        let bg = self.slide_bg.or(self.look.inherited_bg);
+                        if bg.is_some_and(|bg| coloured_like(c, bg)) {
+                            self.like_bg += n;
+                        }
+                    }
                     // The text's own shape is filled: its background.
-                    Some(Fill::Solid(bg)) => {
-                        if close(bg) {
+                    Some(bg) => {
+                        if coloured_like(c, bg) {
                             cx.hidden.add(
                                 "text coloured like its shape fill",
                                 n,
                                 self.location.clone(),
                             );
-                        }
-                    }
-                    Some(Fill::Unknown) => {}
-                    Some(Fill::Clear) | None => {
-                        let bg = self.slide_bg.or(self.look.inherited_bg);
-                        if let Some(Fill::Solid(bg)) = bg {
-                            if close(bg) {
-                                self.like_bg += n;
-                            }
                         }
                     }
                 }
@@ -973,27 +944,12 @@ impl<'s> OfficeText<'s> {
         self.like_bg = 0;
     }
 
-    /// A DrawingML colour element: its colour, when it is plain.
-    fn drawing_color(&self, e: &Start<'_>) -> Fill {
-        let rgb = match e.local {
-            "srgbClr" => e.attr("val").and_then(hex_color),
-            "sysClr" => e.attr("lastClr").and_then(hex_color),
-            "schemeClr" => e.attr("val").and_then(|v| self.look.scheme.get(v).copied()),
-            "prstClr" => match e.attr("val") {
-                Some("white") => Some((255, 255, 255)),
-                Some("black") => Some((0, 0, 0)),
-                _ => None,
-            },
-            _ => None,
-        };
-        rgb.map_or(Fill::Unknown, Fill::Solid)
-    }
-
-    /// Where a fill or colour at the top of the stack (below `skip`
-    /// frames) applies.
-    fn fill_slot(&self, skip: usize) -> Option<FillSlot> {
-        let n = self.stack.len();
-        let parent = self.stack.get(n.checked_sub(1 + skip)?)?;
+    /// Where a fill inside the element at the top of the stack applies.
+    fn fill_slot(&self) -> Option<FillSlot> {
+        if !matches!(self.profile, Profile::Slide { .. }) {
+            return None;
+        }
+        let parent = self.stack.last()?;
         match (parent.ns, parent.local.as_str()) {
             (Ns::A, "rPr") => Some(FillSlot::Run),
             (Ns::P, "spPr") => Some(FillSlot::Shape),
@@ -1022,6 +978,11 @@ impl<'s> OfficeText<'s> {
 impl Handler for OfficeText<'_> {
     fn start(&mut self, e: &Start<'_>, cx: &mut Ctx<'_>) {
         let depth = self.stack.len();
+        if let Some((_, f)) = &mut self.fill {
+            f.start(e);
+        } else if let Some(slot) = self.fill_slot() {
+            self.fill = FillReader::open(e).map(|f| (slot, f));
+        }
         match (e.ns, e.local) {
             (Ns::W, "r") => {
                 self.run = RunProps::default();
@@ -1098,48 +1059,8 @@ impl Handler for OfficeText<'_> {
                     self.a_color = None;
                 }
             }
-            (Ns::A, "r") => self.a_color = None,
-            (Ns::A, "noFill") => {
-                if let Some(slot) = self.fill_slot(0) {
-                    self.set_fill(slot, Fill::Clear);
-                }
-            }
-            (Ns::A, "gradFill" | "blipFill" | "pattFill" | "grpFill") => {
-                if let Some(slot) = self.fill_slot(0) {
-                    self.set_fill(slot, Fill::Unknown);
-                }
-            }
-            (Ns::A, "srgbClr" | "sysClr" | "schemeClr" | "prstClr" | "scrgbClr" | "hslClr") => {
-                // Inside a:solidFill, or directly in p:bgRef.
-                let slot = match self.stack.last() {
-                    Some(f) if f.ns == Ns::A && f.local == "solidFill" => self.fill_slot(1),
-                    _ => self.fill_slot(0),
-                };
-                if let Some(slot) = slot {
-                    let f = self.drawing_color(e);
-                    self.set_fill(slot, f);
-                }
-            }
-            // A colour transform (shade, tint, luminance, ...) changes the
-            // colour: not resolved.
-            (Ns::A, _)
-                if self.stack.last().is_some_and(|f| {
-                    f.ns == Ns::A
-                        && matches!(
-                            f.local.as_str(),
-                            "srgbClr" | "sysClr" | "schemeClr" | "prstClr" | "scrgbClr" | "hslClr"
-                        )
-                }) && e.local != "alpha" =>
-            {
-                let n = self.stack.len();
-                let slot = match n.checked_sub(2).and_then(|i| self.stack.get(i)) {
-                    Some(f) if f.ns == Ns::A && f.local == "solidFill" => self.fill_slot(2),
-                    _ => self.fill_slot(1),
-                };
-                if let Some(slot) = slot {
-                    self.set_fill(slot, Fill::Unknown);
-                }
-            }
+            // A field without run properties has no colour of its own.
+            (Ns::A, "r" | "fld") => self.a_color = None,
             (Ns::A, "br") => self.out.push('\n'),
             (Ns::A, "tab") => self.out.push('\t'),
             (Ns::P, "sp" | "pic" | "graphicFrame" | "cxnSp") => {
@@ -1279,6 +1200,13 @@ impl Handler for OfficeText<'_> {
     fn end(&mut self, ns: Ns, local: &str, cx: &mut Ctx<'_>) {
         let frame = self.stack.pop();
         let depth = self.stack.len();
+        if self.fill.as_mut().is_some_and(|(_, f)| f.end()) {
+            if let Some((slot, f)) = self.fill.take() {
+                if let Some(f) = f.finish() {
+                    self.set_fill(slot, f.resolve(&self.look.scheme));
+                }
+            }
+        }
         match (ns, local) {
             (Ns::W, "rPr") => self.in_rpr = false,
             (Ns::W, "pPr") => self.in_ppr = false,

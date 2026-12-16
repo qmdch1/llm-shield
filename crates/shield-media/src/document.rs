@@ -212,6 +212,7 @@
 //!   rectangles / paths and images painted earlier on the PDF page, and
 //!   from run / paragraph / cell shading in DOCX.
 
+mod drawing;
 mod email;
 mod encoding;
 mod hwpx;
@@ -1336,6 +1337,8 @@ mod mutation_tests;
 mod tests;
 #[cfg(test)]
 mod tests_audit;
+#[cfg(test)]
+mod tests_drawing;
 #[cfg(test)]
 mod tests_legacy;
 #[cfg(test)]
