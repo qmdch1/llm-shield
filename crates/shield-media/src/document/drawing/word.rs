@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use super::names::named;
 use super::table::{part_fill, Flags, Grid, Part, PartFills, Spot};
-use super::{Fill, Model, Rgb, Scheme, Theme};
+use super::{coverage, pattern, Fill, Model, Rgb, Scheme, Theme};
 use crate::document::ooxml::hex_color;
 use crate::document::xml::{Handler, Ns, Start};
 use crate::document::Ctx;
@@ -153,24 +153,35 @@ impl WordColors {
     }
 
     /// The fill of `w:shd`: its fill colour, or the colour of its pattern
-    /// where that is solid. Other patterns mix the two and stay unknown.
+    /// where that is solid, or what the pattern makes of the two.
     pub(in crate::document) fn shading(&self, e: &Start<'_>) -> Both<Fill> {
-        match e.attr("val") {
-            None | Some("clear") => {
-                let names = ["themeFill", "themeFillTint", "themeFillShade"];
-                let mut fill = self
-                    .color(e, "fill", names)
-                    .map_or([Fill::Clear; 2], |c| c.map(Fill::Solid));
-                if e.attr("fill").is_some_and(is_auto) {
-                    fill[STORED] = Fill::Clear;
-                }
-                fill
+        let paper = || {
+            let names = ["themeFill", "themeFillTint", "themeFillShade"];
+            let mut fill = self
+                .color(e, "fill", names)
+                .map_or([None; 2], |c| c.map(Some));
+            if e.attr("fill").is_some_and(is_auto) {
+                fill[STORED] = None;
             }
-            Some("nil") => [Fill::Clear; 2],
-            // The automatic pattern colour is black.
-            Some("solid") => self.page(e).unwrap_or([(0, 0, 0); 2]).map(Fill::Solid),
-            Some(_) => [Fill::Unknown; 2],
-        }
+            fill
+        };
+        // The automatic pattern colour is black.
+        let ink = || self.page(e).unwrap_or([(0, 0, 0); 2]);
+        let share = match e.attr("val") {
+            None | Some("clear") => return paper().map(|p| p.map_or(Fill::Clear, Fill::Solid)),
+            Some("nil") => return [Fill::Clear; 2],
+            Some("solid") => return ink().map(Fill::Solid),
+            Some(v) if v.ends_with("Stripe") || v.ends_with("Cross") => None,
+            Some(v) => match coverage(v) {
+                None => return [Fill::Unknown; 2],
+                share => share,
+            },
+        };
+        let (ink, paper) = (ink(), paper());
+        [DRAWN, STORED].map(|r| match paper[r] {
+            Some(p) => pattern(ink[r], p, share),
+            None => Fill::Lattice(ink[r], share),
+        })
     }
 }
 

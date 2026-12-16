@@ -54,7 +54,10 @@ pub(super) enum Fill {
     /// A gradient between similar colours: its darkest and lightest stop;
     /// or one of two colours, where it is not certain which is shown.
     Range(Rgb, Rgb),
-    /// Any other gradient, a picture or pattern, or a colour Shield does not resolve.
+    /// A pattern of this colour without a colour between: the share (of
+    /// 255) it covers, or `None` for lines and other shapes.
+    Lattice(Rgb, Option<u8>),
+    /// Any other gradient, a picture, or a colour Shield does not resolve.
     Unknown,
 }
 
@@ -78,6 +81,27 @@ impl Fill {
         }
     }
 
+    /// The darkest and lightest colour of both fills.
+    fn widest(self, other: Fill) -> Fill {
+        match (self.ends(), other.ends()) {
+            (Some((a, b)), Some((c, d))) => {
+                let low = if luminance(a) <= luminance(c) { a } else { c };
+                let high = if luminance(b) >= luminance(d) { b } else { d };
+                Fill::Solid(low).either(Fill::Solid(high))
+            }
+            _ => Fill::Unknown,
+        }
+    }
+
+    /// The darkest and lightest colour of an opaque fill.
+    fn ends(self) -> Option<(Rgb, Rgb)> {
+        match self {
+            Fill::Solid(c) => Some((c, c)),
+            Fill::Range(a, b) => Some((a, b)),
+            _ => None,
+        }
+    }
+
     /// `rgb` with opacity `alpha` (0 to 1).
     fn with_alpha(rgb: Rgb, alpha: f64) -> Self {
         // In 0..=255 by the clamp.
@@ -94,7 +118,12 @@ impl Fill {
             (Fill::Clear, _) => below,
             (Fill::Veil(c, a), Fill::Solid(b)) => Fill::Solid(blend(c, b, a)),
             (Fill::Veil(c, a), Fill::Range(x, y)) => Fill::Range(blend(c, x, a), blend(c, y, a)),
-            (Fill::Veil(..), _) => Fill::Unknown,
+            // Between a pattern an application paints white, or nothing.
+            (Fill::Lattice(c, share), Fill::Solid(b)) => {
+                pattern(c, (255, 255, 255), share).widest(pattern(c, b, share))
+            }
+            (Fill::Veil(..) | Fill::Lattice(..), Fill::Clear) => self,
+            (Fill::Veil(..) | Fill::Lattice(..), _) => Fill::Unknown,
             _ => self,
         }
     }
@@ -144,6 +173,28 @@ impl Ink {
             f => coloured_like(f.over(under), under),
         })
     }
+}
+
+/// A pattern of `ink` on `paper`: a fine one that covers a known share (of
+/// 255) is seen as the mixture, of any other text is like it only if it is
+/// like both colours.
+fn pattern(ink: Rgb, paper: Rgb, share: Option<u8>) -> Fill {
+    match share {
+        Some(a) => Fill::Solid(blend(ink, paper, a)),
+        None => Fill::Solid(ink).either(Fill::Solid(paper)),
+    }
+}
+
+/// The share of 255 a pattern `pct5` to `pct95` covers.
+fn coverage(name: &str) -> Option<u8> {
+    let tenths = match name.strip_prefix("pct")? {
+        "12" => 125,
+        "37" => 375,
+        "62" => 625,
+        "87" => 875,
+        n => n.parse::<u32>().ok().filter(|n| (5..=95).contains(n))? * 10,
+    };
+    u8::try_from(tenths * 255 / 1000).ok()
 }
 
 /// `c` with opacity `a` over `below`, in sRGB values (as Office and
@@ -611,7 +662,11 @@ pub(super) enum FillSpec {
     Clear,
     Color(ColorSpec),
     Gradient(Vec<ColorSpec>),
-    /// A picture, pattern or group fill.
+    /// Foreground and background, and the share the foreground covers.
+    Pattern(Box<[ColorSpec; 2]>, Option<u8>),
+    /// The fill of the group the shape is in.
+    Group,
+    /// A picture.
     Other,
 }
 
@@ -622,7 +677,14 @@ impl FillSpec {
             FillSpec::Clear => Fill::Clear,
             FillSpec::Color(c) => c.resolve(scheme, ph),
             FillSpec::Gradient(stops) => gradient(stops, scheme, ph),
-            FillSpec::Other => Fill::Unknown,
+            FillSpec::Pattern(colors, share) => {
+                let [ink, paper] = colors.each_ref().map(|c| c.resolve(scheme, ph).ends());
+                let (Some(ink), Some(paper)) = (ink, paper) else {
+                    return Fill::Unknown;
+                };
+                pattern(ink.0, paper.0, *share).widest(pattern(ink.1, paper.1, *share))
+            }
+            FillSpec::Group | FillSpec::Other => Fill::Unknown,
         }
     }
 
@@ -633,6 +695,9 @@ impl FillSpec {
             FillSpec::Gradient(s) if s.iter().any(|c| c.ops.len() > MAX_STYLE_OPS) => {
                 FillSpec::Other
             }
+            FillSpec::Pattern(c, _) if c.iter().any(|c| c.ops.len() > MAX_STYLE_OPS) => {
+                FillSpec::Other
+            }
             other => other,
         }
     }
@@ -641,6 +706,7 @@ impl FillSpec {
     pub(super) fn held(&self) -> usize {
         match self {
             FillSpec::Color(c) => c.held(),
+            FillSpec::Pattern(c, _) => 64 + c.iter().map(ColorSpec::held).sum::<usize>(),
             FillSpec::Gradient(s) => 64 + s.iter().map(ColorSpec::held).sum::<usize>(),
             _ => 64,
         }
@@ -678,6 +744,8 @@ enum FillKind {
     /// `a:solidFill`, or a colour element where a reference takes one.
     Color,
     Gradient,
+    Pattern,
+    Group,
     Other,
 }
 
@@ -693,6 +761,11 @@ pub(super) struct FillReader {
     /// The colours read: the last one of a solid fill, the stops of a
     /// gradient (one more than the limit at most).
     colors: Vec<ColorSpec>,
+    /// Foreground and background of a pattern, the one being read, and the
+    /// share the foreground covers.
+    pair: [Option<ColorSpec>; 2],
+    paper: bool,
+    share: Option<u8>,
 }
 
 impl FillReader {
@@ -702,7 +775,9 @@ impl FillReader {
             (Ns::A | Ns::W14, "noFill") => FillKind::Clear,
             (Ns::A | Ns::W14, "solidFill") => FillKind::Color,
             (Ns::A | Ns::W14, "gradFill") => FillKind::Gradient,
-            (Ns::A, "blipFill" | "pattFill" | "grpFill") => FillKind::Other,
+            (Ns::A, "pattFill") => FillKind::Pattern,
+            (Ns::A, "grpFill") => FillKind::Group,
+            (Ns::A, "blipFill") => FillKind::Other,
             _ if is_color(e) => FillKind::Color,
             _ => return None,
         };
@@ -711,6 +786,9 @@ impl FillReader {
             depth: 0,
             open: None,
             colors: Vec::new(),
+            pair: [None, None],
+            paper: false,
+            share: e.attr("prst").and_then(coverage),
         };
         r.start(e);
         Some(r)
@@ -719,8 +797,14 @@ impl FillReader {
     /// An element start inside the fill.
     pub(super) fn start(&mut self, e: &Start<'_>) {
         self.depth += 1;
-        if !matches!(self.kind, FillKind::Color | FillKind::Gradient) {
+        if matches!(
+            self.kind,
+            FillKind::Clear | FillKind::Group | FillKind::Other
+        ) {
             return;
+        }
+        if self.depth == 2 {
+            self.paper = e.local == "bgClr";
         }
         match &mut self.open {
             Some((d, c)) => {
@@ -737,6 +821,11 @@ impl FillReader {
     pub(super) fn end(&mut self) -> bool {
         if self.open.as_ref().is_some_and(|(d, _)| *d == self.depth) {
             let read = self.open.take().map(|(_, c)| c);
+            if self.kind == FillKind::Pattern {
+                self.pair[usize::from(self.paper)] = read;
+                self.depth -= 1;
+                return false;
+            }
             if self.kind == FillKind::Color {
                 self.colors.clear();
             }
@@ -755,6 +844,11 @@ impl FillReader {
             FillKind::Color => self.colors.pop().map(FillSpec::Color),
             FillKind::Gradient if self.colors.len() > MAX_STOPS => Some(FillSpec::Other),
             FillKind::Gradient => Some(FillSpec::Gradient(self.colors)),
+            FillKind::Pattern => Some(match self.pair {
+                [Some(ink), Some(paper)] => FillSpec::Pattern(Box::new([ink, paper]), self.share),
+                _ => FillSpec::Other,
+            }),
+            FillKind::Group => Some(FillSpec::Group),
             FillKind::Other => Some(FillSpec::Other),
         }
     }

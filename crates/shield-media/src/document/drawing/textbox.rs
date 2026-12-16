@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use super::names::named;
-use super::{style_index, Fill, FillReader, Rgb, Scheme, Theme};
+use super::{style_index, Fill, FillReader, FillSpec, Rgb, Scheme, Theme};
 use crate::document::ooxml::hex_color;
 use crate::document::xml::{Handler, Ns, Start};
 use crate::document::Ctx;
@@ -32,6 +32,9 @@ pub(in crate::document) struct TextBox {
 enum Tag {
     /// `wps:spPr`
     Props,
+    /// `wpg:wgp` and the groups in it, and `wpg:grpSpPr`
+    Group,
+    GroupProps,
     /// `wps:style`
     Style,
     /// `a:fillRef` and `a:fontRef` in it
@@ -145,6 +148,13 @@ fn fraction(v: &str) -> Option<f64> {
     n.is_finite().then_some(n / unit)
 }
 
+/// The fill of the innermost group, or the one `above` further out
+/// (`Fill::Unknown`: there is none).
+pub(in crate::document) fn group_fill(groups: &[Fill], above: usize) -> Fill {
+    let fill = groups.iter().rev().nth(above);
+    fill.copied().unwrap_or(Fill::Unknown)
+}
+
 /// A shape being read.
 #[derive(Debug, Default)]
 struct Open {
@@ -167,6 +177,8 @@ pub(in crate::document) struct TextBoxScan<'a> {
     theme: &'a Theme,
     stack: Vec<Tag>,
     shapes: Vec<Open>,
+    /// The fill of each group around, innermost last.
+    groups: Vec<Fill>,
     types: HashMap<String, VmlFill>,
     /// The fill being read and the element it is in.
     fill: Option<(Tag, FillReader)>,
@@ -189,6 +201,7 @@ impl<'a> TextBoxScan<'a> {
             theme,
             stack: Vec::new(),
             shapes: Vec::new(),
+            groups: Vec::new(),
             types: HashMap::new(),
             fill: None,
             boxes: Vec::new(),
@@ -225,6 +238,8 @@ impl<'a> TextBoxScan<'a> {
             (Ns::Wps, "wsp") => Tag::Wps,
             (Ns::Wps, "spPr") => Tag::Props,
             (Ns::Wps, "style") => Tag::Style,
+            (Ns::Other, "wgp" | "grpSp") => Tag::Group,
+            (Ns::Other, "grpSpPr") => Tag::GroupProps,
             (Ns::A, "fillRef") if self.stack.last() == Some(&Tag::Style) => Tag::FillRef,
             (Ns::A, "fontRef") if self.stack.last() == Some(&Tag::Style) => Tag::FontRef,
             (Ns::V, "shapetype") => Tag::VmlType,
@@ -283,7 +298,10 @@ impl Handler for TextBoxScan<'_> {
         }
         if let Some((_, f)) = &mut self.fill {
             f.start(e);
-        } else if matches!(parent, Tag::Props | Tag::FillRef | Tag::FontRef) {
+        } else if matches!(
+            parent,
+            Tag::Props | Tag::GroupProps | Tag::FillRef | Tag::FontRef
+        ) {
             self.fill = FillReader::open(e).map(|f| (parent, f));
         }
         match tag {
@@ -302,6 +320,8 @@ impl Handler for TextBoxScan<'_> {
                     s.style = e.attr("idx").map(style_index);
                 }
             }
+            // Without a fill of its own it has none.
+            Tag::Group => self.groups.push(Fill::Clear),
             Tag::Fallback => self.fallbacks += 1,
             _ => {}
         }
@@ -338,12 +358,20 @@ impl Handler for TextBoxScan<'_> {
         }
         if self.fill.as_mut().is_some_and(|(_, f)| f.end()) {
             let read = self.fill.take().and_then(|(t, f)| Some((t, f.finish()?)));
-            if let (Some((place, spec)), Some(s)) = (read, self.shapes.last_mut()) {
-                let fill = Some(spec.resolve(self.scheme, Fill::Unknown));
-                match place {
-                    Tag::Props => s.own = fill,
-                    Tag::FontRef => s.font = fill,
-                    _ => s.style_color = fill,
+            if let Some((place, spec)) = read {
+                let above = usize::from(place == Tag::GroupProps);
+                let fill = match (spec, place) {
+                    (FillSpec::Group, Tag::Props | Tag::GroupProps) => {
+                        group_fill(&self.groups, above)
+                    }
+                    (spec, _) => spec.resolve(self.scheme, Fill::Unknown),
+                };
+                match (place, self.groups.last_mut(), self.shapes.last_mut()) {
+                    (Tag::GroupProps, Some(g), _) => *g = fill,
+                    (Tag::Props, _, Some(s)) => s.own = Some(fill),
+                    (Tag::FontRef, _, Some(s)) => s.font = Some(fill),
+                    (Tag::FillRef, _, Some(s)) => s.style_color = Some(fill),
+                    _ => {}
                 }
             }
         }
@@ -356,6 +384,9 @@ impl Handler for TextBoxScan<'_> {
                         self.types.insert(id, s.vml);
                     }
                 }
+            }
+            Tag::Group => {
+                self.groups.pop();
             }
             Tag::Fallback => self.fallbacks -= 1,
             _ => {}

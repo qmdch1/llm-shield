@@ -16,7 +16,7 @@ use super::drawing::inherit::{
     TextScan,
 };
 use super::drawing::table::{SlideStyles, Table, TableStyleScan, TableStyles};
-use super::drawing::textbox::{TextBox, TextBoxScan};
+use super::drawing::textbox::{group_fill, TextBox, TextBoxScan};
 use super::drawing::word::{
     contradicts, Alike, Both, Hidden, MappingScan, WordColors, WordTableStyles, WordTables, DRAWN,
     STORED,
@@ -606,6 +606,8 @@ enum FillSlot {
     WordLine,
     WordHalo,
     Shape,
+    /// What shapes in a group with a group fill take.
+    Group,
     Background,
     /// A table cell, a whole table.
     Cell,
@@ -685,7 +687,9 @@ impl Handler for LookScan {
             }
             (Ns::P, "pic" | "graphicFrame") => self.drawn = true,
             (Ns::P, "spPr") => self.in_sppr = true,
-            (Ns::A, "solidFill" | "gradFill" | "blipFill" | "pattFill") if self.in_sppr => {
+            (Ns::A, "solidFill" | "gradFill" | "blipFill" | "pattFill" | "grpFill")
+                if self.in_sppr =>
+            {
                 self.drawn = true;
             }
             (Ns::A, "fillRef") if e.attr("idx").is_some_and(|v| v != "0") => self.drawn = true,
@@ -1055,6 +1059,8 @@ struct OfficeText<'s> {
     fill: Option<(FillSlot, FillReader)>,
     /// Each open `p:sp` (innermost last).
     shapes: Vec<Shape>,
+    /// The fill of each group around, innermost last.
+    groups: Vec<Fill>,
     /// The slide's own background.
     slide_bg: Option<Fill>,
     /// The colour given to the theme style being read (`p:bgRef`, or
@@ -1129,6 +1135,7 @@ impl<'s> OfficeText<'s> {
             letters: None,
             fill: None,
             shapes: Vec::new(),
+            groups: Vec::new(),
             slide_bg: None,
             style_color: None,
             shape_style: None,
@@ -1644,6 +1651,7 @@ impl<'s> OfficeText<'s> {
                 }
             }
             (Ns::P, "spPr") => Some(FillSlot::Shape),
+            (Ns::P, "grpSpPr") => Some(FillSlot::Group),
             (Ns::P, "bgPr") => Some(FillSlot::Background),
             (Ns::A, "tcPr") => Some(FillSlot::Cell),
             (Ns::A, "tblPr") => Some(FillSlot::Table),
@@ -1676,6 +1684,11 @@ impl<'s> OfficeText<'s> {
                 }
                 if f != Fill::Clear {
                     self.slide_drawn = true;
+                }
+            }
+            FillSlot::Group => {
+                if let Some(top) = self.groups.last_mut() {
+                    *top = f;
                 }
             }
             FillSlot::Background => self.slide_bg = Some(f),
@@ -1845,7 +1858,11 @@ impl Handler for OfficeText<'_> {
                     self.shape_off = None;
                 }
             }
-            (Ns::P, "grpSp") => self.group_depth += 1,
+            (Ns::P, "grpSp") => {
+                self.group_depth += 1;
+                // Without a fill of its own it has none.
+                self.groups.push(Fill::Clear);
+            }
             (Ns::A, "off") if self.shape_depth.is_some() && self.shape_off.is_none() => {
                 let x = e.attr("x").and_then(|v| v.parse().ok()).unwrap_or(0);
                 let y = e.attr("y").and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -2010,7 +2027,12 @@ impl Handler for OfficeText<'_> {
         } else if self.fill.as_mut().is_some_and(|(_, f)| f.end()) {
             if let Some((slot, f)) = self.fill.take() {
                 if let Some(f) = f.finish() {
-                    self.set_fill(slot, f.resolve(&self.look.scheme, Fill::Unknown));
+                    let f = match (f, slot) {
+                        (FillSpec::Group, FillSlot::Shape) => group_fill(&self.groups, 0),
+                        (FillSpec::Group, FillSlot::Group) => group_fill(&self.groups, 1),
+                        (f, _) => f.resolve(&self.look.scheme, Fill::Unknown),
+                    };
+                    self.set_fill(slot, f);
                 }
             }
         }
@@ -2066,7 +2088,10 @@ impl Handler for OfficeText<'_> {
                 self.in_instr = false;
                 self.out.push(' ');
             }
-            (Ns::P, "grpSp") => self.group_depth = self.group_depth.saturating_sub(1),
+            (Ns::P, "grpSp") => {
+                self.group_depth = self.group_depth.saturating_sub(1);
+                self.groups.pop();
+            }
             (Ns::P, "sp") => {
                 self.shapes.pop();
             }

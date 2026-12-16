@@ -2317,3 +2317,219 @@ fn docx_table_text_takes_the_colour_of_the_style() {
         );
     }
 }
+
+/// A group fill is the fill of the innermost group, which may itself be
+/// that of the group around it.
+#[test]
+fn pptx_group_fills_are_compared() {
+    const OF_GROUP: &str = "<a:grpFill/>";
+    let group = |fill: &str, shapes: &str| {
+        format!(
+            r#"<p:grpSp><p:nvGrpSpPr><p:cNvPr id="9" name="g"/></p:nvGrpSpPr><p:grpSpPr><a:xfrm/>{fill}</p:grpSpPr>{shapes}</p:grpSp>"#
+        )
+    };
+    let dark = srgb("1F3864");
+    let at = |shapes: &str| deck(&tree(shapes), &theme(BG1));
+    let white = text_shape(OF_GROUP, WHITE, "words");
+    let black = text_shape(OF_GROUP, &srgb("101010"), "words");
+    let same = scheme("accent1", "");
+    let stops = [
+        r#"<a:srgbClr val="FFFFFF"/>"#,
+        r#"<a:srgbClr val="F2F2F2"/>"#,
+    ];
+    for (fill, text) in [
+        (WHITE, &white),
+        (&gradient(&stops), &white),
+        (&same, &text_shape(OF_GROUP, &same, "words")),
+    ] {
+        hidden(&at(&group(fill, text)), LIKE_FILL);
+        // The group takes the fill of the one around it.
+        let inner = group(OF_GROUP, &group(OF_GROUP, text));
+        hidden(&at(&group(fill, &inner)), LIKE_FILL);
+        // Not of the one before it, or of the one it is not in.
+        let other = group(&dark, "");
+        hidden(&at(&group(fill, &format!("{other}{text}"))), LIKE_FILL);
+    }
+    // A group without a fill shows what is behind it.
+    for none in ["", "<a:noFill/>"] {
+        hidden(&at(&group(none, &white)), LIKE_SLIDE);
+        hidden(&at(&group(&dark, &group(none, &white))), LIKE_SLIDE);
+        quiet(&at(&group(none, &black)));
+    }
+    quiet(&at(&group(&dark, &white)));
+    quiet(&at(&group(&dark, &group(OF_GROUP, &white))));
+    quiet(&at(&group(WHITE, &group(&dark, &white))));
+    quiet(&at(&group(WHITE, &black)));
+    // The shape's own fill counts, not that of the group.
+    let own = text_shape(&dark, WHITE, "words");
+    quiet(&at(&group(WHITE, &own)));
+    // A picture, and a group fill outside any group.
+    quiet(&at(&group("<a:blipFill/>", &white)));
+    quiet(&at(&white));
+}
+
+/// `a:pattFill` with pattern `prst` of `ink` on `paper`.
+fn patterned(prst: &str, ink: &str, paper: &str) -> String {
+    format!(
+        r#"<a:pattFill prst="{prst}"><a:fgClr><a:srgbClr val="{ink}"/></a:fgClr><a:bgClr><a:srgbClr val="{paper}"/></a:bgClr></a:pattFill>"#
+    )
+}
+
+/// A percentage pattern is seen as the mixture of its colours; text on any
+/// other is hidden only if it is like both.
+#[test]
+fn pptx_pattern_fills_are_compared() {
+    let at = |fill: &str, color: &str| {
+        deck(&tree(&text_shape(fill, &srgb(color), "words")), &theme(BG1))
+    };
+    for (fill, color) in [
+        (patterned("pct5", "000000", "FFFFFF"), "FFFFFF"),
+        (patterned("pct50", "000000", "FFFFFF"), "808080"),
+        (patterned("pct90", "FFFFFF", "000000"), "FFFFFF"),
+        (patterned("pct75", "4472C4", "FFFFFF"), "7395D3"),
+        (patterned("wdUpDiag", "F2F2F2", "FFFFFF"), "FFFFFF"),
+        (patterned("dkHorz", "203864", "1F3763"), "203864"),
+    ] {
+        hidden(&at(&fill, color), LIKE_FILL);
+    }
+    for (fill, color) in [
+        (patterned("pct50", "000000", "FFFFFF"), "FFFFFF"),
+        (patterned("pct50", "000000", "FFFFFF"), "000000"),
+        (patterned("pct5", "000000", "FFFFFF"), "000000"),
+        (patterned("pct90", "203864", "FFFFFF"), "FFFFFF"),
+        // Like one of the two colours only.
+        (patterned("wdUpDiag", "000000", "FFFFFF"), "FFFFFF"),
+        (patterned("wdUpDiag", "000000", "FFFFFF"), "000000"),
+        (patterned("wdUpDiag", "000000", "FFFFFF"), "808080"),
+    ] {
+        quiet(&at(&fill, color));
+    }
+    // A colour that is translucent or not known.
+    for paper in [
+        r#"<a:srgbClr val="FFFFFF"><a:alpha val="50000"/></a:srgbClr>"#,
+        r#"<a:schemeClr val="nosuch"/>"#,
+    ] {
+        let fill = patterned("pct5", "FFFFFF", "FFFFFF").replace(
+            r#"<a:bgClr><a:srgbClr val="FFFFFF"/>"#,
+            &format!("<a:bgClr>{paper}"),
+        );
+        quiet(&at(&fill, "FFFFFF"));
+    }
+    // As the fill of a cell, and of the letters.
+    let light = patterned("pct10", "4472C4", "FFFFFF");
+    let on = |fill: &str| table("", "", &[vec![cell(WHITE, "words", fill)]]);
+    hidden(&table_deck(&on(&light), ""), "its table cell");
+    quiet(&table_deck(
+        &on(&patterned("pct80", "203864", "FFFFFF")),
+        "",
+    ));
+    let letters = |fill: &str| deck(&tree(&text_shape("", fill, "words")), &theme(BG1));
+    hidden(&letters(&light), LIKE_SLIDE);
+    quiet(&letters(&patterned("wdUpDiag", "000000", "FFFFFF")));
+}
+
+#[test]
+fn docx_group_fills_are_compared() {
+    const WPG: &str =
+        r#"xmlns:wpg="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup""#;
+    let shape = |color: &str| {
+        let text = word_run(&format!(r#"w:val="{color}""#), "words");
+        format!(
+            "<wps:wsp {WPS}><wps:spPr><a:grpFill/></wps:spPr><wps:txbx><w:txbxContent>{text}</w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp>"
+        )
+    };
+    let group = |name: &str, fill: &str, shapes: &str| {
+        format!("<wpg:{name}><wpg:grpSpPr>{fill}</wpg:grpSpPr>{shapes}</wpg:{name}>")
+    };
+    let at = |group: &str| {
+        let group = group.replacen("<wpg:wgp>", &format!("<wpg:wgp {WPG} {WPS}>"), 1);
+        let body = format!("<w:p><w:r><w:drawing>{group}</w:drawing></w:r></w:p>");
+        word(&body, "", "")
+    };
+    let (light, dark) = (srgb("F2F2F2"), srgb("1F3864"));
+    let white = shape("FFFFFF");
+    hidden(&at(&group("wgp", &light, &white)), LIKE_BOX);
+    let nested = group("grpSp", "<a:grpFill/>", &white);
+    hidden(&at(&group("wgp", &light, &nested)), LIKE_BOX);
+    let pattern = patterned("pct10", "4472C4", "FFFFFF");
+    hidden(&at(&group("wgp", &pattern, &white)), LIKE_BOX);
+    // Without a fill it shows the page.
+    hidden(&at(&group("wgp", "", &white)), LIKE_BG);
+    quiet(&at(&group("wgp", &dark, &white)));
+    quiet(&at(&group("wgp", &dark, &nested)));
+    let inner = group("grpSp", &dark, &white);
+    quiet(&at(&group("wgp", &light, &inner)));
+    quiet(&at(&group("wgp", &light, &shape("101010"))));
+    quiet(&at(&group("wgp", "<a:blipFill/>", &white)));
+}
+
+/// Shading patterns of Word: percentages mix the pattern colour with the
+/// fill, stripes and hatches leave both to be seen.
+#[test]
+fn docx_shading_patterns_are_compared() {
+    let shd = |val: &str, ink: &str, paper: &str| {
+        format!(r#"<w:shd w:val="{val}" w:color="{ink}" w:fill="{paper}"/>"#)
+    };
+    let para = |shd: &str, color: &str| {
+        format!(
+            r#"<w:p><w:pPr>{shd}</w:pPr><w:r><w:rPr><w:color w:val="{color}"/></w:rPr><w:t>words</w:t></w:r></w:p>"#
+        )
+    };
+    let run = |shd: &str, color: &str| {
+        format!(
+            r#"<w:p><w:r><w:rPr>{shd}<w:color w:val="{color}"/></w:rPr><w:t>words</w:t></w:r></w:p>"#
+        )
+    };
+    let in_cell = |shd: &str, color: &str| {
+        let text = run("", color);
+        format!("<w:tbl><w:tr><w:tc><w:tcPr>{shd}</w:tcPr>{text}</w:tc></w:tr></w:tbl>")
+    };
+    let each = |shd: &str, color: &str| {
+        [para(shd, color), run(shd, color), in_cell(shd, color)].map(|b| word(&b, "", ""))
+    };
+    for (pattern, color) in [
+        (shd("pct5", "000000", "FFFFFF"), "FFFFFF"),
+        (shd("pct25", "A02B93", "FFFFFF"), "E7CAE4"),
+        (shd("pct50", "auto", "FFFFFF"), "808080"),
+        (shd("pct62", "000000", "FFFFFF"), "606060"),
+        (shd("pct95", "FFFFFF", "000000"), "FFFFFF"),
+        (shd("diagStripe", "F2F2F2", "FFFFFF"), "FFFFFF"),
+        (shd("thinHorzCross", "1F3763", "203864"), "203864"),
+        // Without a fill the page shows between.
+        (shd("pct5", "auto", "auto"), "FFFFFF"),
+        (shd("pct50", "000000", "auto"), "808080"),
+        (shd("diagStripe", "F2F2F2", "auto"), "FFFFFF"),
+    ] {
+        for r in each(&pattern, color) {
+            hidden(&r, LIKE_BG);
+        }
+    }
+    for (pattern, color) in [
+        (shd("pct50", "000000", "FFFFFF"), "FFFFFF"),
+        (shd("pct50", "000000", "FFFFFF"), "000000"),
+        (shd("pct87", "203864", "FFFFFF"), "FFFFFF"),
+        (shd("pct5", "000000", "FFFFFF"), "000000"),
+        (shd("pct60", "auto", "auto"), "FFFFFF"),
+        (shd("diagStripe", "000000", "FFFFFF"), "FFFFFF"),
+        (shd("diagStripe", "000000", "auto"), "FFFFFF"),
+        (shd("horzCross", "000000", "FFFFFF"), "000000"),
+        // Not a pattern Word has.
+        (shd("pct99", "FFFFFF", "FFFFFF"), "FFFFFF"),
+        (shd("dots", "FFFFFF", "FFFFFF"), "FFFFFF"),
+    ] {
+        for r in each(&pattern, color) {
+            quiet(&r);
+        }
+    }
+    // Over a dark fill it is not certain what is between: nothing, or
+    // white.
+    let over_dark = |color: &str| {
+        let cell = shd("clear", "auto", "203864");
+        let text = para(&shd("pct10", "000000", "auto"), color);
+        let body =
+            format!("<w:tbl><w:tr><w:tc><w:tcPr>{cell}</w:tcPr>{text}</w:tc></w:tr></w:tbl>");
+        word(&body, "", "")
+    };
+    quiet(&over_dark("FFFFFF"));
+    quiet(&over_dark("203864"));
+}
