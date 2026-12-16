@@ -1511,6 +1511,28 @@ fn spaced_block(ch: &[u8; 8]) -> bool {
 /// for one-char tokens.
 const SPACED_MARGIN: usize = 64;
 
+/// Whether 8 bytes may lie among separated hex digits: ASCII without the
+/// letters `g` to `w` in either case (so nearly no block of a text), all
+/// eight tested at once.
+#[inline]
+fn pairs_block(ch: &[u8; 8]) -> bool {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let w = u64::from_le_bytes(*ch);
+    // (bytes below 0x80: no sum carries into the next one)
+    let x = (w & !HIGH) | 0x2020_2020_2020_2020;
+    let from_g = x + 0x1919_1919_1919_1919;
+    let from_x = x + 0x0808_0808_0808_0808;
+    (w | (from_g & !from_x)) & HIGH == 0
+}
+
+/// Result of [`classify`].
+struct Classes {
+    runs: Vec<usize>,
+    singles: Vec<usize>,
+    /// Blocks that [`pairs_block`] accepts.
+    pairs: Vec<usize>,
+}
+
 /// The start of every run of at least [`MIN_B64_DIGITS`] base64 chars in
 /// `buf[from..]`, and every one-char token (an ASCII graphic char between
 /// blanks, or at either end) when `want_spaced`.
@@ -1520,11 +1542,12 @@ const SPACED_MARGIN: usize = 64;
 /// tokens (29 bytes or more) holds a whole block that [`spaced_block`]
 /// accepts. The blocks are tested with comparisons only; the text around
 /// an accepted block is then read byte by byte.
-fn classify(buf: &str, from: usize, want_spaced: bool) -> (Vec<usize>, Vec<usize>) {
+fn classify(buf: &str, from: usize, want_spaced: bool) -> Classes {
     let bytes = &buf.as_bytes()[from..];
     let n = bytes.len();
     let (chunks, _) = bytes.as_chunks::<8>();
     let mut runs = Vec::new();
+    let mut pairs = Vec::new();
     let mut covered = 0usize;
     let mut regions: Vec<(usize, usize)> = Vec::new();
     for (ci, ch) in chunks.iter().enumerate() {
@@ -1543,6 +1566,9 @@ fn classify(buf: &str, from: usize, want_spaced: bool) -> (Vec<usize>, Vec<usize
             if e - s >= MIN_B64_DIGITS {
                 runs.push(from + s);
             }
+        }
+        if pairs_block(ch) {
+            pairs.push(from + p);
         }
         if want_spaced && spaced_block(ch) {
             let (rs, re) = (
@@ -1566,7 +1592,11 @@ fn classify(buf: &str, from: usize, want_spaced: bool) -> (Vec<usize>, Vec<usize
             }
         }
     }
-    (runs, singles)
+    Classes {
+        runs,
+        singles,
+        pairs,
+    }
 }
 
 /// Runs of one-character tokens (`singles`, ascending) separated by one
@@ -2189,8 +2219,9 @@ impl Pairs {
 }
 
 /// Separated hex digits in `b[lb..]`: every run of enough pairs. It holds a
-/// whole aligned block of 8 digits and separators.
-fn find_pairs(buf: &str, lb: usize, from: usize, depth: u8, out: &mut Found) {
+/// whole aligned block of 8 digits and separators (`blocks`, from
+/// [`classify`]).
+fn find_pairs(buf: &str, blocks: &[usize], lb: usize, from: usize, depth: u8, out: &mut Found) {
     let b = buf.as_bytes();
     let of = |c: u8| class(c) & (C_HEX | C_HEX_SEP) != 0;
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
@@ -2198,10 +2229,10 @@ fn find_pairs(buf: &str, lb: usize, from: usize, depth: u8, out: &mut Found) {
     let mut scratch = Vec::new();
     let mut covered = lb;
     let mut n = 0usize;
-    for (k, ch) in b[lb..].as_chunks::<8>().0.iter().enumerate() {
-        let p = lb + 8 * k;
+    for &p in blocks {
+        let ch = &b[p..p + 8];
         if p < covered
-            || !(of(ch[0]) && of(ch[3]) && of(ch[6]) && ch.iter().all(|&c| of(c)))
+            || !ch.iter().all(|&c| of(c))
             || !ch.iter().any(|&c| class(c) & C_HEX_SEP != 0)
             || !ch.iter().any(|&c| class(c) & C_HEX != 0)
         {
@@ -2415,8 +2446,12 @@ pub(crate) fn find(buf: &str, from: usize, final_: bool, forms: Forms, marks: &M
         return out;
     }
     let bytes = buf.as_bytes();
-    let lb = run_behind(bytes, from);
-    let (runs, mut singles) = classify(buf, lb, forms.spaced);
+    let lb = run_behind(bytes, from).min(pairs_behind(bytes, from));
+    let Classes {
+        runs,
+        mut singles,
+        pairs,
+    } = classify(buf, lb, forms.spaced);
     singles.retain(|&p| p >= from);
     let mut spans: Vec<(usize, usize)> = runs
         .iter()
@@ -2430,7 +2465,7 @@ pub(crate) fn find(buf: &str, from: usize, final_: bool, forms: Forms, marks: &M
         .collect();
     if forms.encoded {
         find_encoded(buf, from, forms.depth, &spans, &mut out);
-        find_pairs(buf, pairs_behind(bytes, from), from, forms.depth, &mut out);
+        find_pairs(buf, &pairs, lb, from, forms.depth, &mut out);
         find_ascii85(buf, from, &mut out);
         find_percent(buf, from, &mut out);
     }
@@ -2728,6 +2763,18 @@ mod tests {
             "q83vEjRWeJq8sR9wE0zGq3n1oVt6pXl2",
         ] {
             assert!(texts(s).is_empty(), "{s}");
+        }
+    }
+
+    #[test]
+    fn blocks_of_separated_hex_are_told_by_their_letters() {
+        for c in 0..=255u8 {
+            let want = c < 0x80 && !matches!(c, b'g'..=b'w' | b'G'..=b'W');
+            for k in 0..8 {
+                let mut ch = *b"4a 6f,xX";
+                ch[k] = c;
+                assert_eq!(pairs_block(&ch), want, "{c} at {k}");
+            }
         }
     }
 
