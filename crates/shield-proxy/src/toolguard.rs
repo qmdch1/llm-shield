@@ -884,7 +884,7 @@ impl ToolPolicy {
     /// The lethal trifecta of an external call `name` that was judged
     /// before private-data access was known ([`ToolPolicy::flow_decision`]
     /// returned `carries`): `itself` named a credentials file, or an
-    /// earlier call of the response did.
+    /// earlier call of the response is such access.
     fn flow_escalate(&self, name: &str, carries: bool, itself: bool, out: &mut Vec<Violation>) {
         let Some(f) = self
             .flow
@@ -899,6 +899,28 @@ impl ToolPolicy {
             "(this response)".to_string()
         };
         out.push(f.trifecta_violation(name, &[source], carries));
+    }
+
+    /// D117 for a function call that follows a built-in call of the same
+    /// response which is private-data access. The chat view judges the
+    /// function calls without the built-in ones; when that left the
+    /// decision open ([`ToolPolicy::flow_decision`]), the call is a lethal
+    /// trifecta now. `call_before`: an earlier function call is
+    /// private-data access, which the chat view knows.
+    pub(crate) fn check_flow_after_builtin(
+        &self,
+        name: &str,
+        args: &str,
+        call_before: bool,
+        out: &mut Vec<Violation>,
+    ) {
+        let credentials = self.flow_credentials(name, args);
+        // Found by the chat view too, where it was reported.
+        let mut reported = Vec::new();
+        let open = self.flow_decision(name, Some(args), call_before, credentials, &mut reported);
+        if let Some(carries) = open {
+            self.flow_escalate(name, carries, false, out);
+        }
     }
 
     fn decoy_violation(&self, name: &str) -> Option<Violation> {
@@ -4651,6 +4673,39 @@ mod tests {
             "{}",
             ctx.writes.len()
         );
+    }
+
+    /// A function call after a private built-in call: only a decision the
+    /// chat view left open changes.
+    #[test]
+    fn a_function_call_after_a_private_builtin_call() {
+        let cfg = ToolGuardConfig::default();
+        let body = session_body(
+            &["web_fetch"],
+            &[&[("web_fetch", r#"{"url":"https://example.org/a"}"#, "A page.")]],
+        );
+        let p = agent_policy(&cfg, &body);
+        let rules = |name: &str, args: &str, call_before: bool| {
+            let mut v = Vec::new();
+            p.check_flow_after_builtin(name, args, call_before, &mut v);
+            v.iter()
+                .map(|v| (v.finding.rule_id.clone(), v.block))
+                .collect::<Vec<_>>()
+        };
+        let trifecta = |block| vec![("lethal_trifecta".to_string(), block)];
+        assert_eq!(rules("send_email", "", false), trifecta(true));
+        let page = r#"{"url":"https://example.org/docs"}"#;
+        assert_eq!(rules("web_fetch", page, false), trifecta(false));
+        // Reported by the chat view already.
+        assert!(rules("send_email", "", true).is_empty());
+        assert!(rules(
+            "send_email",
+            r#"{"attachment_path":"~/.ssh/id_ed25519"}"#,
+            false
+        )
+        .is_empty());
+        // Not an outbound call.
+        assert!(rules("calc", "{}", false).is_empty());
     }
 
     #[test]

@@ -35,7 +35,7 @@
 //!   text released to the client joins the binding's history when the
 //!   stream ends, fails or the client goes away (`crate::responses_store`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,7 +77,13 @@ struct Shared {
     others: BTreeMap<u64, Value>,
     /// The built-in tool items (output index) that follow a function call
     /// which is private-data access ([`Forward::private_call_before`]).
-    after_private: std::collections::BTreeSet<u64>,
+    after_private: BTreeSet<u64>,
+    /// The built-in tool items (output index) that are private-data access
+    /// themselves, from the moment the model server completed them; one
+    /// the client does not get is taken out again.
+    private_builtins: BTreeSet<u64>,
+    /// Output index of each function call, by call index.
+    call_items: BTreeMap<u64, u64>,
     /// `namespace` of function calls, by call index.
     call_ns: BTreeMap<u64, String>,
     /// Upstream id the response was bound to (its output text is added
@@ -516,6 +522,7 @@ impl Forward {
                 let k = self.next_call;
                 self.next_call += 1;
                 track.call = Some(k);
+                lock(&self.shared).call_items.insert(k, idx);
                 if let Some(ns) = call_namespace(item) {
                     lock(&self.shared).call_ns.insert(k, ns);
                 }
@@ -606,10 +613,17 @@ impl Forward {
             Kind::Message | Kind::Reasoning => self.chunk(idx, json!({}), Some(finish)),
             Kind::Other => {
                 let after_private = self.private_call_before(idx);
+                let private = self.policy.as_ref().is_some_and(|p| {
+                    toolguard::builtin_call(item)
+                        .is_some_and(|(name, args)| p.flow_private_call(&name, &args))
+                });
                 {
                     let mut sh = lock(&self.shared);
                     if after_private {
                         sh.after_private.insert(idx);
+                    }
+                    if private {
+                        sh.private_builtins.insert(idx);
                     }
                     sh.others.insert(idx, Value::Object(item.clone()));
                 }
@@ -721,6 +735,8 @@ struct OutItem {
     namespace: Option<String>,
     raw: Option<Value>,
     done: bool,
+    /// A function call: whether it is private-data access, once read.
+    private: Option<bool>,
 }
 
 impl OutItem {
@@ -745,6 +761,7 @@ impl OutItem {
             namespace: None,
             raw: None,
             done: false,
+            private: None,
         }
     }
 
@@ -847,6 +864,9 @@ struct Back {
     policy: Option<ToolPolicy>,
     /// A built-in tool item of this response was classed private-data.
     builtin_private: bool,
+    /// Function calls (call index) judged after a private built-in call
+    /// ([`Back::blocks_call_after_builtin`]).
+    judged_after_builtin: BTreeSet<u64>,
     /// Cross-item judging (`None`: no built-in tool is allowlisted or no
     /// response inspector runs).
     seams: Option<Seams>,
@@ -1232,6 +1252,9 @@ impl Back {
                     .to_string();
                 item.name = name.unwrap_or_default().to_string();
                 item.namespace = namespace;
+                if self.blocks_call_after_builtin(k, &item.name, "") {
+                    return;
+                }
                 self.items.push(item);
                 self.calls.insert(k, pos);
                 self.added(pos);
@@ -1249,6 +1272,10 @@ impl Back {
             .filter(|a| !a.is_empty())
         {
             if self.items[pos].done {
+                return;
+            }
+            let name = self.items[pos].name.clone();
+            if self.blocks_call_after_builtin(k, &name, a) {
                 return;
             }
             self.items[pos].args.push_str(a);
@@ -1382,6 +1409,7 @@ impl Back {
             return;
         }
         if !item_passes(&self.state, &self.ctx, &item) {
+            lock(&self.shared).private_builtins.remove(&choice);
             spawn_withheld_event(&self.state, &self.ctx);
             return;
         }
@@ -1398,6 +1426,7 @@ impl Back {
             let (block, withhold) = (matches!(v, Seam::Block(_)), matches!(v, Seam::Withhold(_)));
             self.publish(SeamJudge::tracker(v), withhold);
             if withhold {
+                lock(&self.shared).private_builtins.remove(&choice);
                 return;
             }
             if block && !self.ctx.shadow {
@@ -1407,6 +1436,15 @@ impl Back {
         }
         if self.blocks_builtin_call(&item, after_private) {
             return;
+        }
+        // Function calls after it in the output that the model server
+        // started, and Shield showed, before it was complete.
+        let shown: Vec<(u64, usize)> = self.calls.iter().map(|(k, p)| (*k, *p)).collect();
+        for (k, p) in shown {
+            let (name, args) = (self.items[p].name.clone(), self.items[p].args.clone());
+            if self.blocks_call_after_builtin(k, &name, &args) {
+                return;
+            }
         }
         let pos = self.items.len();
         let id = self.shell.item_id("bt", pos);
@@ -1547,20 +1585,71 @@ impl Back {
         let mut v = Vec::new();
         policy.check_builtin(&name, &args, &mut v);
         self.builtin_private |= policy.check_flow(&name, Some(&args), private, &mut v);
+        self.blocks(v)
+    }
+
+    /// Reports what a tool-guard check found (`true`: it blocks, and the
+    /// response ended like a block of the inspector).
+    fn blocks(&mut self, v: Vec<toolguard::Violation>) -> bool {
+        if v.is_empty() {
+            return false;
+        }
         let mut tracker = ResponseTracker::default();
         let blocked = toolguard::apply(v, self.ctx.shadow, &mut tracker).is_err();
-        if let Some(ev) = tracker.take_event(&self.ctx, false) {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let state = self.state.clone();
-                handle.spawn(async move { state.registry().publish(&ev).await });
-            }
-        }
+        self.publish(tracker, false);
         if blocked {
-            self.filter = true;
-            self.finalize();
-            self.eof = true;
+            self.end_filtered();
         }
         blocked
+    }
+
+    /// The session-flow check of function call `k`, when it follows a
+    /// built-in call which is private-data access in the output
+    /// ([`ToolPolicy::check_flow_after_builtin`]): the inspector judged it
+    /// in the chat view, without the built-in calls. Decided once: on the
+    /// name before the call is shown, or, when the arguments decide
+    /// ([`ToolPolicy::flow_needs_args`]), on them before any is sent
+    /// (`args`, which the inspector releases whole). A block ends the
+    /// response.
+    fn blocks_call_after_builtin(&mut self, k: u64, name: &str, args: &str) -> bool {
+        let Some(policy) = self.policy.clone() else {
+            return false;
+        };
+        if self.judged_after_builtin.contains(&k)
+            || (args.is_empty() && policy.flow_needs_args(name))
+        {
+            return false;
+        }
+        let follows = {
+            let sh = lock(&self.shared);
+            sh.call_items
+                .get(&k)
+                .is_some_and(|at| sh.private_builtins.range(..at).next().is_some())
+        };
+        if !follows {
+            return false;
+        }
+        self.judged_after_builtin.insert(k);
+        let before = self.private_call_shown(k, &policy);
+        let mut v = Vec::new();
+        policy.check_flow_after_builtin(name, args, before, &mut v);
+        self.blocks(v)
+    }
+
+    /// Whether a function call shown before call `k` is private-data
+    /// access: the inspector judged call `k` with it.
+    fn private_call_shown(&mut self, k: u64, policy: &ToolPolicy) -> bool {
+        let before: Vec<usize> = self.calls.range(..k).map(|(_, p)| *p).collect();
+        before.into_iter().any(|p| {
+            let i = &mut self.items[p];
+            let private = i
+                .private
+                .unwrap_or_else(|| policy.flow_private_call(&i.name, &i.args));
+            if private || i.done {
+                i.private = Some(private);
+            }
+            private
+        })
     }
 
     /// One more function call of the response: function calls and built-in
@@ -1573,23 +1662,7 @@ impl Back {
         };
         let mut v = Vec::new();
         policy.count_function_call(&mut v);
-        if v.is_empty() {
-            return false;
-        }
-        let mut tracker = ResponseTracker::default();
-        let blocked = toolguard::apply(v, self.ctx.shadow, &mut tracker).is_err();
-        if let Some(ev) = tracker.take_event(&self.ctx, false) {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let state = self.state.clone();
-                handle.spawn(async move { state.registry().publish(&ev).await });
-            }
-        }
-        if blocked {
-            self.filter = true;
-            self.finalize();
-            self.eof = true;
-        }
-        blocked
+        self.blocks(v)
     }
 
     /// End of the inspected stream (`[DONE]`).
@@ -1740,6 +1813,7 @@ pub(crate) fn stream_body<H: Send + 'static>(
         record,
         policy,
         builtin_private: false,
+        judged_after_builtin: BTreeSet::new(),
         seams: (!state
             .config()
             .inbound

