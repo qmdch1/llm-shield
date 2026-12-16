@@ -29,7 +29,12 @@
 //! words ([`roman_gate`]), so a romanised phrase made of one-syllable
 //! words alone is not read. A rule's `unless` patterns are not derived.
 
-use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
+use std::sync::OnceLock;
+
+use regex::RegexBuilder;
+use shield_core::budget;
+
+use crate::matcher::{Pattern, PatternSet};
 
 /// Rule id of a match of a derived form.
 pub const RULE_ID: &str = "ko.transcribed";
@@ -190,16 +195,16 @@ pub fn derive(pattern: &str, form: Form) -> Option<String> {
 
 /// The derived forms of a rule set: per pattern, its owner rule.
 pub struct Derived {
-    pub set: RegexSet,
-    pub res: Vec<Regex>,
-    pub owner: Vec<usize>,
+    pub(crate) set: PatternSet,
+    res: Vec<OnceLock<Option<Pattern>>>,
+    pub(crate) owner: Vec<usize>,
     /// [`roman_gate`] literals (romanised form only).
-    pub gate: Option<aho_corasick::AhoCorasick>,
+    pub(crate) gate: Option<aho_corasick::AhoCorasick>,
 }
 
 impl Derived {
     /// Derived forms of `patterns` (`(rule index, source)`); patterns that
-    /// do not derive or compile are left out.
+    /// do not derive are left out.
     pub fn build<'a>(patterns: impl Iterator<Item = (usize, &'a str)> + Clone, form: Form) -> Self {
         let gate = (form == Form::Roman)
             .then(|| roman_gate(patterns.clone().map(|(_, p)| p)))
@@ -210,32 +215,41 @@ impl Derived {
                     .ok()
             });
         let mut pats = Vec::new();
-        let mut res = Vec::new();
         let mut owner = Vec::new();
         for (ri, p) in patterns {
             let Some(d) = derive(p, form) else { continue };
-            let Ok(re) = RegexBuilder::new(&d).size_limit(SIZE_LIMIT).build() else {
-                continue;
-            };
             pats.push(d);
-            res.push(re);
             owner.push(ri);
         }
-        let set = RegexSetBuilder::new(&pats)
-            .size_limit(SIZE_LIMIT * 8)
-            .build()
-            .unwrap_or_else(|_| RegexSet::empty());
+        let set = PatternSet::new(pats, false).unwrap_or_else(|_| PatternSet::empty());
+        set.warm_up();
         Self {
+            res: owner.iter().map(|_| OnceLock::new()).collect(),
             set,
-            res,
             owner,
             gate,
         }
     }
+
+    /// Derived pattern `i`, one the set reported: compiled when it is first
+    /// reported (a fraction of a millisecond; all of them would be a good
+    /// part of the load time). `None` when it is too large.
+    pub(crate) fn pattern(&self, i: usize) -> Option<&Pattern> {
+        self.res[i]
+            .get_or_init(|| {
+                let source = self.set.source(i);
+                let re = RegexBuilder::new(source).size_limit(SIZE_LIMIT).build();
+                re.ok().map(|re| Pattern::new(re, false))
+            })
+            .as_ref()
+    }
 }
 
+/// Characters between two detection budget checks.
+const CHARS_PER_CHECK: usize = 64 * 1024;
+
 /// Runs of consonant jamo and blanks in `text` holding [`MIN_JAMO`] or
-/// more consonants.
+/// more consonants (the first ones once the detection budget is exhausted).
 pub fn jamo_runs(text: &str) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut start: Option<usize> = None;
@@ -249,7 +263,11 @@ pub fn jamo_runs(text: &str) -> Vec<(usize, usize)> {
         }
         *n = 0;
     };
+    let mut tick = budget::Ticker::new(CHARS_PER_CHECK);
     for (i, c) in text.char_indices() {
+        if tick.tick().is_err() {
+            break;
+        }
         if is_consonant_jamo(c) {
             if start.is_none() {
                 start = Some(i);
@@ -308,10 +326,12 @@ pub const MIN_UNSPACED: usize = 8;
 /// Whether `text` may hold a run for [`jamo_runs`] (the consonant jamo
 /// are E3 84 B1 .. E3 85 8E in UTF-8).
 pub fn may_hold_jamo(text: &str) -> bool {
+    let mut tick = budget::Ticker::new(CHARS_PER_CHECK);
     !text.is_ascii()
         && text.as_bytes().contains(&0xE3)
         && text
             .chars()
+            .take_while(|_| tick.tick().is_ok())
             .filter(|&c| is_consonant_jamo(c))
             .nth(MIN_JAMO - 1)
             .is_some()
@@ -320,6 +340,7 @@ pub fn may_hold_jamo(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use regex::Regex;
 
     #[test]
     fn derives_both_forms() {

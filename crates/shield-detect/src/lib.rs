@@ -29,6 +29,7 @@
 
 pub mod error;
 pub mod exfil;
+mod matcher;
 pub mod mention;
 pub mod neutralize;
 pub mod normalize;

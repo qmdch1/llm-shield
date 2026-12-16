@@ -41,7 +41,7 @@ pub mod split;
 #[path = "../../benches/worst_case.rs"]
 mod bench_worst_case;
 #[cfg(test)]
-mod differential_tests;
+pub(crate) mod differential_tests;
 #[cfg(test)]
 mod reference;
 

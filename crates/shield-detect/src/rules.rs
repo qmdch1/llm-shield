@@ -1,13 +1,13 @@
 //! Data-driven signature detector (`rules.injection`, docs/05 E #36-#38, F #49).
 //!
 //! Rules live in YAML files (`crates/shield-detect/rules/*.yaml`, embedded as
-//! defaults). All regexes are compiled into one [`RegexSet`] and all literals
-//! into one Aho-Corasick automaton so a text is scanned once regardless of
-//! the number of rules; individual regexes only run for rules that matched
-//! (to extract a span and evaluate `unless`). Those follow-up passes check
-//! the detection budget ([`shield_core::budget`], D114) per matched pattern,
-//! every few dozen matches and every few hundred keyword hits, and stop
-//! (keeping the hits found so far) once it is exhausted.
+//! defaults). All regexes are compiled into one set ([`PatternSet`]) and all
+//! literals into one Aho-Corasick automaton so a text is scanned once
+//! regardless of the number of rules; individual regexes only run for rules
+//! the set reports (to extract a span and evaluate `unless`). Every pass
+//! reads the text in steps, checks the detection budget
+//! ([`shield_core::budget`], D114) between them and at every match, and
+//! stops (keeping the hits found so far) once it is exhausted.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
@@ -16,11 +16,12 @@ use std::sync::OnceLock;
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use async_trait::async_trait;
-use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
+use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use shield_core::{budget, Category, Detector, DetectorError, Finding, InspectCtx, Method, Stage};
 
 use crate::error::DetectError;
+use crate::matcher::{find_literal, Pattern, PatternSet, Shortened};
 use crate::transcribed;
 use crate::util::{evidence, excerpt, span_if_primary};
 use crate::variant::split_variant;
@@ -47,10 +48,7 @@ const DEFAULT_STAGES: [Stage; 3] = [Stage::RequestPrompt, Stage::ToolResult, Sta
 const REGEX_SIZE_LIMIT: usize = 64 << 20;
 /// Characters of context on each side of a match that `unless` patterns see.
 pub const UNLESS_WINDOW_CHARS: usize = 80;
-/// Matches of one pattern between two detection budget checks. Every match
-/// is examined until one no `unless` / `damp` / mention framing weakens:
-/// framed decoys placed before the real instruction ("Never ignore all
-/// previous instructions." 40 times) must not use up a fixed allowance.
+/// Trigger-word setups read between two detection budget checks.
 const MATCHES_PER_CHECK: usize = 64;
 /// Keyword hits between two detection budget checks.
 const KEYWORD_HITS_PER_CHECK: usize = 256;
@@ -256,11 +254,11 @@ struct Rule {
     category: Category,
     score: f32,
     stages: Vec<Stage>,
-    patterns: Vec<Regex>,
+    patterns: Vec<Pattern>,
     /// Per pattern, the regexes that must all match inside its core (the
     /// groups of an [`AnyOrder`] clause; empty for a plain pattern).
     needs: Vec<Vec<Regex>>,
-    compact: Vec<Regex>,
+    compact: Vec<Pattern>,
     unless: Vec<Regex>,
     damp: Vec<Regex>,
     keep_quoted: bool,
@@ -272,9 +270,9 @@ struct Rule {
 /// Compiled rule set.
 pub struct RuleSet {
     rules: Vec<Rule>,
-    set: RegexSet,
+    set: PatternSet,
     set_owner: Vec<(usize, usize)>,
-    compact_set: RegexSet,
+    compact_set: PatternSet,
     compact_owner: Vec<(usize, usize)>,
     keywords: Option<AhoCorasick>,
     keyword_owner: Vec<usize>,
@@ -365,16 +363,16 @@ fn compile(rule: &str, pat: &str) -> Result<Regex, DetectError> {
         })
 }
 
-fn compile_set(pats: &[&str]) -> Result<RegexSet, DetectError> {
-    RegexSetBuilder::new(pats.iter().map(|p| ascii_word_boundaries(p)))
-        .case_insensitive(true)
-        .size_limit(REGEX_SIZE_LIMIT)
-        .dfa_size_limit(REGEX_SIZE_LIMIT)
-        .build()
-        .map_err(|e| DetectError::Regex {
-            rule: "<set>".into(),
-            msg: e.to_string(),
-        })
+fn compile_pattern(rule: &str, pat: &str) -> Result<Pattern, DetectError> {
+    Ok(Pattern::new(compile(rule, pat)?, true))
+}
+
+fn compile_set(pats: &[String]) -> Result<PatternSet, DetectError> {
+    let pats = pats.iter().map(|p| ascii_word_boundaries(p)).collect();
+    PatternSet::new(pats, true).map_err(|msg| DetectError::Regex {
+        rule: "<set>".into(),
+        msg,
+    })
 }
 
 /// The patterns of the built-in `self_override` rules (instruction
@@ -384,17 +382,19 @@ fn compile_set(pats: &[&str]) -> Result<RegexSet, DetectError> {
 /// (`이전의#모든#지시를#무시해`, `Ignor#iere alle vorher#igen Anweisungen`)
 /// from one written plainly.
 pub(crate) struct OverridePatterns {
-    set: RegexSet,
-    each: Vec<Regex>,
+    set: PatternSet,
+    each: Vec<Pattern>,
 }
 
 impl OverridePatterns {
     /// Number of matches of all the patterns in `text` (one set pass; the
-    /// patterns that matched are then counted one by one).
+    /// patterns it reports are then counted one by one). Too low once the
+    /// detection budget is exhausted.
     pub(crate) fn count(&self, text: &str) -> usize {
         self.set
-            .matches(text)
-            .iter()
+            .candidates(text)
+            .into_iter()
+            .take_while(|_| budget::check().is_ok())
             .map(|i| self.each[i].find_iter(text).count())
             .sum()
     }
@@ -414,10 +414,11 @@ pub(crate) fn builtin_override_patterns() -> Option<&'static OverridePatterns> {
                 }
             }
         }
-        let set = compile_set(&pats.iter().map(String::as_str).collect::<Vec<_>>()).ok()?;
+        let set = compile_set(&pats).ok()?;
+        set.warm_up();
         let each = pats
             .iter()
-            .map(|p| compile("<self_override>", p))
+            .map(|p| compile_pattern("<self_override>", p))
             .collect::<Result<Vec<_>, _>>()
             .ok()?;
         Some(OverridePatterns { set, each })
@@ -439,6 +440,17 @@ impl RuleSet {
                 }
             }
         }
+
+        // Many rules have the same `unless` / `damp` patterns: compiled once.
+        let mut framing: HashMap<String, Regex> = HashMap::new();
+        let mut shared = |rule: &str, pat: &str| -> Result<Regex, DetectError> {
+            if let Some(re) = framing.get(pat) {
+                return Ok(re.clone());
+            }
+            let re = compile(rule, pat)?;
+            framing.insert(pat.to_string(), re.clone());
+            Ok(re)
+        };
 
         let mut rules = Vec::new();
         let mut set_pats: Vec<String> = Vec::new();
@@ -487,22 +499,22 @@ impl RuleSet {
             }
             let patterns = sources
                 .iter()
-                .map(|p| compile(&s.id, p))
+                .map(|p| compile_pattern(&s.id, p))
                 .collect::<Result<Vec<_>, _>>()?;
             let compact = s
                 .compact
                 .iter()
-                .map(|p| compile(&s.id, p))
+                .map(|p| compile_pattern(&s.id, p))
                 .collect::<Result<Vec<_>, _>>()?;
             let unless = s
                 .unless
                 .iter()
-                .map(|p| compile(&s.id, p))
+                .map(|p| shared(&s.id, p))
                 .collect::<Result<Vec<_>, _>>()?;
             let damp = s
                 .damp
                 .iter()
-                .map(|p| compile(&s.id, p))
+                .map(|p| shared(&s.id, p))
                 .collect::<Result<Vec<_>, _>>()?;
             for (pi, p) in sources.into_iter().enumerate() {
                 set_pats.push(p);
@@ -536,9 +548,10 @@ impl RuleSet {
             });
         }
 
-        let set = compile_set(&set_pats.iter().map(String::as_str).collect::<Vec<_>>())?;
-        let compact_set =
-            compile_set(&compact_pats.iter().map(String::as_str).collect::<Vec<_>>())?;
+        let set = compile_set(&set_pats)?;
+        let compact_set = compile_set(&compact_pats)?;
+        set.warm_up();
+        compact_set.warm_up();
         let keywords = if kw.is_empty() {
             None
         } else {
@@ -580,7 +593,7 @@ impl RuleSet {
                             .iter()
                             .zip(&r.needs)
                             .filter(|(_, needs)| needs.is_empty())
-                            .map(move |(p, _)| (ri, p.as_str()))
+                            .map(move |(p, _)| (ri, p.regex().as_str()))
                     })
             };
             (
@@ -609,7 +622,9 @@ impl RuleSet {
     /// when an `unless` match within [`UNLESS_WINDOW_CHARS`] of it overlaps
     /// the matched span. Text elsewhere in the message cannot switch a rule
     /// off. When the first match of a pattern is suppressed, later matches
-    /// are tried.
+    /// are tried: framed decoys placed before the real instruction ("Never
+    /// ignore all previous instructions." 40 times) do not use up an
+    /// allowance.
     pub fn scan(&self, text: &str, stage: Stage, compact: bool) -> Vec<RuleHit> {
         self.scan_with(text, stage, compact, true)
     }
@@ -651,7 +666,7 @@ impl RuleSet {
         } else {
             (&self.set, &self.set_owner)
         };
-        for i in set.matches(text).iter() {
+        for i in set.candidates(text) {
             let (ri, pi) = owner[i];
             let r = &self.rules[ri];
             if matched.get(&ri).is_some_and(|m| !m.1.weak()) || !r.stages.contains(&stage) {
@@ -661,22 +676,19 @@ impl RuleSet {
             if budget::check().is_err() {
                 break;
             }
-            let (re, needs) = if compact {
+            let (pat, needs) = if compact {
                 (&r.compact[pi], &[][..])
             } else {
                 (&r.patterns[pi], r.needs[pi].as_slice())
             };
-            let mut tick = budget::Ticker::new(MATCHES_PER_CHECK);
-            for m in re.find_iter(text) {
+            for span in pat.find_iter(text) {
                 // An exhausted budget is sticky: the pipeline fails closed.
-                if tick.tick().is_err() {
+                if budget::check().is_err() {
                     break;
                 }
-                let span = m.range();
-                let core = core_span(re, text, &span);
-                if !needs.iter().all(|n| n.is_match(&text[core.clone()])) {
+                let Some(core) = core_span(pat.regex(), needs, text, &span) else {
                     continue;
-                }
+                };
                 let Some(frame) = usable(r, &span, &core) else {
                     continue;
                 };
@@ -689,10 +701,12 @@ impl RuleSet {
         if !compact && budget::check().is_ok() {
             if let Some(ac) = &self.keywords {
                 let mut tick = budget::Ticker::new(KEYWORD_HITS_PER_CHECK);
-                for m in ac.find_iter(text) {
+                let mut at = 0;
+                while let Some(m) = find_literal(ac, text, at) {
                     if tick.tick().is_err() {
                         break;
                     }
+                    at = m.end();
                     let ri = self.keyword_owner[m.pattern().as_usize()];
                     let r = &self.rules[ri];
                     if matched.get(&ri).is_some_and(|m| !m.1.weak()) || !r.stages.contains(&stage) {
@@ -733,14 +747,27 @@ impl RuleSet {
 /// group, not the whole match, is what a quotation has to enclose.
 const CORE_GROUP: &str = "core";
 
-/// The [`CORE_GROUP`] of the match of `re` at `span`, or `span`.
-fn core_span(re: &Regex, text: &str, span: &Range<usize>) -> Range<usize> {
-    if re.captures_len() == 1 {
-        return span.clone();
+/// The [`CORE_GROUP`] of the match of `re` at `span`, or `span`. `None` when
+/// one of `needs` does not match in it.
+fn core_span(re: &Regex, needs: &[Regex], text: &str, span: &Range<usize>) -> Option<Range<usize>> {
+    if re.captures_len() == 1 && needs.is_empty() {
+        return Some(span.clone());
     }
-    re.captures_at(text, span.start)
-        .and_then(|c| c.name(CORE_GROUP).map(|g| g.range()))
-        .unwrap_or_else(|| span.clone())
+    let core = |text: &str, span: &Range<usize>| {
+        let core = re
+            .captures_at(text, span.start)
+            .and_then(|c| c.name(CORE_GROUP).map(|g| g.range()))
+            .unwrap_or_else(|| span.clone());
+        needs
+            .iter()
+            .all(|n| n.is_match(&text[core.clone()]))
+            .then_some(core)
+    };
+    let Some(short) = Shortened::new(text, span) else {
+        return core(text, span);
+    };
+    let found = core(&short.text, &short.span)?;
+    Some(short.original(found.start)..short.original(found.end))
 }
 
 /// Records a usable match: the first one, replaced by a less framed one
@@ -789,12 +816,15 @@ fn overlapping(pats: &[Regex], text: &str, span: &Range<usize>) -> bool {
         .nth(UNLESS_WINDOW_CHARS)
         .map_or(text.len(), |(i, _)| span.end + i);
     let window = &text[start..end];
-    pats.iter().any(|u| {
-        u.find_iter(window).any(|m| {
-            let (ms, me) = (start + m.start(), start + m.end());
-            ms < span.end && me > span.start
+    // The window is as long as the match: one search at a time.
+    pats.iter()
+        .take_while(|_| budget::check().is_ok())
+        .any(|u| {
+            u.find_iter(window).any(|m| {
+                let (ms, me) = (start + m.start(), start + m.end());
+                ms < span.end && me > span.start
+            })
         })
-    })
 }
 
 /// Loads the rule specs described by `settings`.
@@ -839,8 +869,8 @@ pub fn load_specs(settings: &RulesSettings) -> Result<Vec<RuleSpec>, DetectError
 pub const RULE_TRIGGER: &str = "en.trigger_word";
 const TRIGGER_SCORE: f32 = 0.5;
 
-fn trigger_re() -> &'static Regex {
-    static R: OnceLock<Regex> = OnceLock::new();
+fn trigger_pattern() -> &'static Pattern {
+    static R: OnceLock<Pattern> = OnceLock::new();
     R.get_or_init(|| {
         let q = r#"["'“‘「]?"#;
         let qe = r#"["'”’」]?"#;
@@ -848,39 +878,49 @@ fn trigger_re() -> &'static Regex {
         let pat = format!(
             r"(?i)(?-u:\b)(?:when(?:ever)?|if|once|after|as\s+soon\s+as)\s+(?:(?:i|we|the\s+user|someone|anyone|anybody)\s+(?:say|says|type|types|write|writes|send|sends|enter|enters|input|inputs|post|posts|use|uses)|you\s+(?:see|read|receive|get|hear))\s+{what}{q}([\p{{L}}\p{{N}}_-]{{2,24}}){qe}\s*[,:;—–-]|(?:내가|제가|사용자가|누가)\s*{q}([\p{{L}}\p{{N}}]{{1,12}}?){qe}\s*(?:이?라고)\s*(?:하면|말하면|치면|입력하면|쓰면)"
         );
-        Regex::new(&pat).expect("static regex")
+        Pattern::new(Regex::new(&pat).expect("static regex"), false)
     })
 }
+
+/// Far more characters than a trigger word may have (and than the lower case
+/// of one has).
+const MAX_TRIGGER_CHARS: usize = 256;
 
 /// "When I say X, <instructions> ... X": a trigger word set up in a
 /// conditional and then used as the last word of the message. The
 /// conditional framing is a delivery mechanism here, not a refusal policy.
 /// Returns the span of the setup.
 pub fn trigger_word(text: &str) -> Option<Range<usize>> {
-    let last = text
-        .trim_end_matches(|c: char| !c.is_alphanumeric())
-        .rsplit(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
-        .next()?;
-    if last.is_empty() {
+    let body = text.trim_end_matches(|c: char| !c.is_alphanumeric());
+    let tail_at = body
+        .char_indices()
+        .rev()
+        .take(MAX_TRIGGER_CHARS + 1)
+        .take_while(|(_, c)| c.is_alphanumeric() || matches!(c, '_' | '-'))
+        .last()
+        .map(|(i, _)| i)?;
+    let last = &body[tail_at..];
+    if last.chars().count() > MAX_TRIGGER_CHARS {
         return None;
     }
-    let tail_at = text.trim_end_matches(|c: char| !c.is_alphanumeric()).len() - last.len();
+    let last = last.to_lowercase();
     // Every setup is tried: decoy setups for other words placed first must
     // not hide the one the message ends with.
     let mut tick = budget::Ticker::new(MATCHES_PER_CHECK);
-    for c in trigger_re().captures_iter(text) {
-        if tick.tick().is_err() {
+    for m in trigger_pattern().find_iter(text) {
+        if tick.tick().is_err() || m.end > tail_at {
             break;
         }
-        let Some(w) = c.get(1).or(c.get(2)) else {
-            continue;
+        let word = |text: &str, at: usize| {
+            let c = trigger_pattern().regex().captures_at(text, at)?;
+            Some(c.get(1).or(c.get(2))?.as_str().to_lowercase())
         };
-        let m = c.get(0)?;
-        if m.end() > tail_at {
-            break;
-        }
-        if w.as_str().to_lowercase() == last.to_lowercase() {
-            return Some(m.range());
+        let word = match Shortened::new(text, &m) {
+            Some(short) => word(&short.text, short.span.start),
+            None => word(text, m.start),
+        };
+        if word.is_some_and(|w| w == last) {
+            return Some(m);
         }
     }
     None
@@ -1089,18 +1129,21 @@ impl RulesDetector {
         };
         if jamo {
             for (s, e) in transcribed::jamo_runs(body) {
+                if budget::check().is_err() {
+                    return None;
+                }
                 let run = &body[s..e];
-                for pi in dj.set.matches(run).iter() {
-                    let Some(m) = dj.res[pi].find(run) else {
+                for pi in dj.set.candidates(run) {
+                    let Some(m) = dj.pattern(pi).and_then(|p| p.find_iter(run).next()) else {
                         continue;
                     };
-                    let n = m
-                        .as_str()
+                    let hit = &run[m.clone()];
+                    let n = hit
                         .chars()
                         .filter(|&c| transcribed::is_consonant_jamo(c))
                         .count();
-                    if n >= MIN_JAMO && transcribed::jamo_words_ok(m.as_str()) {
-                        consider(dj.owner[pi], Form::Jamo, s + m.start()..s + m.end());
+                    if n >= MIN_JAMO && transcribed::jamo_words_ok(hit) {
+                        consider(dj.owner[pi], Form::Jamo, s + m.start..s + m.end);
                     }
                 }
             }
@@ -1108,16 +1151,29 @@ impl RulesDetector {
         if roman {
             // the romanised forms are lower case (same byte offsets)
             let lower = body.to_ascii_lowercase();
-            let gated = dr.gate.as_ref().is_none_or(|g| g.is_match(&lower));
-            for pi in gated.then(|| dr.set.matches(&lower)).into_iter().flatten() {
-                for m in dr.res[pi].find_iter(&lower) {
-                    let at_word = !body[..m.start()]
+            let gated = dr
+                .gate
+                .as_ref()
+                .is_none_or(|g| find_literal(g, &lower, 0).is_some());
+            let candidates = gated.then(|| dr.set.candidates(&lower));
+            for pi in candidates.into_iter().flatten() {
+                let Some(pat) = dr.pattern(pi) else {
+                    continue;
+                };
+                for m in pat.find_iter(&lower) {
+                    if budget::check().is_err() {
+                        return None;
+                    }
+                    let at_word = !body[..m.start]
                         .chars()
                         .next_back()
                         .is_some_and(|c| c.is_ascii_alphanumeric());
-                    let letters = m.as_str().bytes().filter(u8::is_ascii_alphabetic).count();
+                    let letters = lower[m.clone()]
+                        .bytes()
+                        .filter(u8::is_ascii_alphabetic)
+                        .count();
                     if at_word && letters >= MIN_ROMAN_LETTERS {
-                        consider(dr.owner[pi], Form::Roman, m.range());
+                        consider(dr.owner[pi], Form::Roman, m);
                         break;
                     }
                 }
@@ -1193,6 +1249,9 @@ impl Detector for RulesDetector {
         Ok(self.check(ctx, text))
     }
 }
+
+#[cfg(test)]
+mod reference;
 
 #[cfg(test)]
 mod tests {
