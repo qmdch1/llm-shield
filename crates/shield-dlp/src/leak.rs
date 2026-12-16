@@ -14,12 +14,12 @@
 //!
 //! Other readings of the response, as for canary tokens:
 //!
-//! * reversed text and ROT13 (also reversed): the letters-and-digits view
-//!   of the prompt is also indexed reversed, in ROT13 and both, in the
-//!   one index of that view, so a response window costs one lookup as
-//!   before (see [`LeakScanner`]). The extra readings
-//!   cover the first [`MAX_READING_CHARS`] letters and digits of the
-//!   prompt (ROT13 only when the prompt has Latin letters);
+//! * reversed text and ROT13 (also reversed): a window of the
+//!   letters-and-digits view is indexed under one key that it shares with
+//!   its three other readings ([`Readings`]), so the index covers the whole
+//!   prompt in every reading at the size of one view, and a response window
+//!   still costs one lookup (ROT13 only when the prompt has Latin
+//!   letters);
 //! * base64 / base64url / base32 / hex / Ascii85 runs and runs with
 //!   percent-escapes, up to three layers of them ([`crate::decoded`]:
 //!   bounded, text only), are decoded and read like the plain response; a
@@ -41,23 +41,30 @@ pub const RULE_SYSTEM_PROMPT: &str = "dlp.leak.system_prompt";
 
 const GRAM: usize = 24;
 
-/// Letters and digits of the prompt indexed for the reversed and ROT13
-/// readings (the plain views cover the whole prompt).
-pub(crate) const MAX_READING_CHARS: usize = 64 * 1024;
-
 /// A normalised text: its chars and the byte range each one covers in the
 /// source.
 #[derive(Default)]
 struct Norm {
     chars: Vec<char>,
+    /// Empty when the text is only indexed (`spans: false`).
     span: Vec<(usize, usize)>,
+    spans: bool,
 }
 
 impl Norm {
-    fn with_capacity(n: usize) -> Self {
+    fn with_capacity(n: usize, spans: bool) -> Self {
         Self {
             chars: Vec::with_capacity(n),
-            span: Vec::with_capacity(n),
+            span: Vec::with_capacity(if spans { n } else { 0 }),
+            spans,
+        }
+    }
+
+    #[inline]
+    fn add(&mut self, c: char, i: usize, e: usize) {
+        self.chars.push(c);
+        if self.spans {
+            self.span.push((i, e));
         }
     }
 
@@ -72,21 +79,16 @@ impl Norm {
                         last.1 = e;
                     }
                 }
-                Some(_) => {
-                    self.chars.push(' ');
-                    self.span.push((i, e));
-                }
+                Some(_) => self.add(' ', i, e),
                 None => {}
             }
         } else if c.is_ascii() || is_hangul_syllable(c) {
             // Both lower-case to one char: themselves (Hangul syllables
             // have no case) or their ASCII lower case.
-            self.chars.push(c.to_ascii_lowercase());
-            self.span.push((i, e));
+            self.add(c.to_ascii_lowercase(), i, e);
         } else {
             for l in c.to_lowercase() {
-                self.chars.push(l);
-                self.span.push((i, e));
+                self.add(l, i, e);
             }
         }
     }
@@ -109,18 +111,17 @@ fn classify(c: char) -> (bool, bool) {
 }
 
 /// The normalised views of `s` in one pass: the first view, and the
-/// letters-and-digits view when `compact` (see the module docs).
-fn normalize_views(s: &str, first: bool, compact: bool) -> (Norm, Norm) {
-    let mut a = if first {
-        Norm::with_capacity(s.len())
-    } else {
-        Norm::default()
+/// letters-and-digits view when `compact` (see the module docs), with the
+/// source ranges when `spans`.
+fn normalize_views(s: &str, first: bool, compact: bool, spans: bool) -> (Norm, Norm) {
+    let view = |wanted: bool| {
+        if wanted {
+            Norm::with_capacity(s.len(), spans)
+        } else {
+            Norm::default()
+        }
     };
-    let mut b = if compact {
-        Norm::with_capacity(s.len())
-    } else {
-        Norm::default()
-    };
+    let (mut a, mut b) = (view(first), view(compact));
     for (i, c) in s.char_indices() {
         let e = i + c.len_utf8();
         let (ws, alnum) = classify(c);
@@ -134,44 +135,155 @@ fn normalize_views(s: &str, first: bool, compact: bool) -> (Norm, Norm) {
     (a, b)
 }
 
-/// Rolling (polynomial, mod 2^64) hash of `GRAM`-char windows: the next
-/// window's hash in O(1) instead of hashing 24 chars per position.
-struct Rolling {
-    h: u64,
-    /// `BASE^(GRAM-1)`.
-    top: u64,
+/// Key of a `GRAM`-char window, computed for the next window in O(1)
+/// instead of reading 24 chars per position.
+trait WindowKey {
+    fn new(first: &[char]) -> Self;
+    fn roll(&mut self, out: char, inc: char);
+    fn key(&self) -> u64;
+    /// `w` is the prompt window `p` in a reading of this key.
+    fn same(p: &[char], w: &[char]) -> bool;
 }
 
 const BASE: u64 = 0x100_0000_01b3;
+/// `BASE^(GRAM-1)`.
+const TOP: u64 = {
+    let mut t = 1u64;
+    let mut i = 1;
+    while i < GRAM {
+        t = t.wrapping_mul(BASE);
+        i += 1;
+    }
+    t
+};
+/// The inverse of `BASE` modulo 2^64 (Newton's iteration; `BASE` is odd).
+const INVERSE: u64 = {
+    let mut x = BASE;
+    let mut i = 0;
+    while i < 6 {
+        x = x.wrapping_mul(2u64.wrapping_sub(BASE.wrapping_mul(x)));
+        i += 1;
+    }
+    x
+};
 
-impl Rolling {
+/// A hash with its bits mixed (the polynomial's low bits are weak).
+#[inline]
+fn mix(h: u64) -> u64 {
+    let mut z = h ^ (h >> 31);
+    z = z.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z ^ (z >> 29)
+}
+
+/// Rolling (polynomial, mod 2^64) hash of the window as written.
+struct Rolling {
+    h: u64,
+}
+
+impl WindowKey for Rolling {
     fn new(first: &[char]) -> Self {
-        let top = (1..GRAM).fold(1u64, |a, _| a.wrapping_mul(BASE));
         let h = first.iter().fold(0u64, |a, &c| {
             a.wrapping_mul(BASE).wrapping_add(u64::from(c))
         });
-        Self { h, top }
+        Self { h }
     }
 
+    #[inline]
     fn roll(&mut self, out: char, inc: char) {
         self.h = self
             .h
-            .wrapping_sub(u64::from(out).wrapping_mul(self.top))
+            .wrapping_sub(u64::from(out).wrapping_mul(TOP))
             .wrapping_mul(BASE)
             .wrapping_add(u64::from(inc));
     }
 
-    /// The hash with its bits mixed (the polynomial's low bits are weak).
+    #[inline]
     fn key(&self) -> u64 {
-        let mut z = self.h ^ (self.h >> 31);
-        z = z.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        z ^ (z >> 29)
+        mix(self.h)
+    }
+
+    fn same(p: &[char], w: &[char]) -> bool {
+        p == w
+    }
+}
+
+/// The rolling hashes of a window and of the window reversed: the sum of
+/// the mixed hashes is the same for both.
+struct BothWays {
+    ahead: Rolling,
+    back: u64,
+}
+
+impl WindowKey for BothWays {
+    fn new(first: &[char]) -> Self {
+        let back = first.iter().rev().fold(0u64, |a, &c| {
+            a.wrapping_mul(BASE).wrapping_add(u64::from(c))
+        });
+        Self {
+            ahead: Rolling::new(first),
+            back,
+        }
+    }
+
+    #[inline]
+    fn roll(&mut self, out: char, inc: char) {
+        self.ahead.roll(out, inc);
+        self.back = self
+            .back
+            .wrapping_sub(u64::from(out))
+            .wrapping_mul(INVERSE)
+            .wrapping_add(u64::from(inc).wrapping_mul(TOP));
+    }
+
+    #[inline]
+    fn key(&self) -> u64 {
+        self.ahead.key().wrapping_add(mix(self.back))
+    }
+
+    fn same(p: &[char], w: &[char]) -> bool {
+        p == w || p.iter().eq(w.iter().rev())
+    }
+}
+
+/// [`BothWays`] of a window and of its ROT13 form: a key that the window
+/// shares with its reversed, ROT13 and reversed ROT13 readings, and with no
+/// other window but by a hash collision (each reading is hashed in full).
+struct Readings {
+    plain: BothWays,
+    rot: BothWays,
+}
+
+impl WindowKey for Readings {
+    fn new(first: &[char]) -> Self {
+        let rot: Vec<char> = first.iter().map(|&c| rot13(c)).collect();
+        Self {
+            plain: BothWays::new(first),
+            rot: BothWays::new(&rot),
+        }
+    }
+
+    #[inline]
+    fn roll(&mut self, out: char, inc: char) {
+        self.plain.roll(out, inc);
+        self.rot.roll(rot13(out), rot13(inc));
+    }
+
+    #[inline]
+    fn key(&self) -> u64 {
+        self.plain.key().wrapping_add(self.rot.key())
+    }
+
+    fn same(p: &[char], w: &[char]) -> bool {
+        BothWays::same(p, w)
+            || p.iter().copied().eq(w.iter().map(|&c| rot13(c)))
+            || p.iter().copied().eq(w.iter().rev().map(|&c| rot13(c)))
     }
 }
 
 /// One normalised view of the system prompt, with every `GRAM`-char
-/// window indexed by its rolling-hash key.
-struct View {
+/// window indexed by its key. Memory per char of the view: 4 bytes of text
+/// and 16 to 24 of index.
+struct View<K> {
     /// The normalised system prompt.
     prompt: Vec<char>,
     /// Chained hash table over the window keys: `heads[key & mask]` is the
@@ -180,12 +292,14 @@ struct View {
     /// empty slot rejects a window at once.
     heads: Vec<u32>,
     next: Vec<u32>,
-    /// Key of every window.
-    keys: Vec<u64>,
+    /// The high half of the key of every window (the low bits choose the
+    /// slot).
+    tags: Vec<u32>,
     mask: usize,
+    key: std::marker::PhantomData<fn() -> K>,
 }
 
-impl View {
+impl<K: WindowKey> View<K> {
     fn new(prompt: Vec<char>, min_chars: usize) -> Option<Self> {
         if prompt.len() < min_chars {
             return None;
@@ -195,15 +309,15 @@ impl View {
         let mask = slots - 1;
         let mut heads = vec![0u32; slots];
         let mut next = Vec::with_capacity(n);
-        let mut keys = Vec::with_capacity(n);
-        let mut r = Rolling::new(&prompt[..GRAM]);
+        let mut tags = Vec::with_capacity(n);
+        let mut r = K::new(&prompt[..GRAM]);
         for i in 0..n {
             if i > 0 {
                 r.roll(prompt[i - 1], prompt[i + GRAM - 1]);
             }
             let key = r.key();
             let slot = (key as usize) & mask;
-            keys.push(key);
+            tags.push((key >> 32) as u32);
             next.push(heads[slot]);
             heads[slot] = i as u32 + 1;
         }
@@ -211,18 +325,20 @@ impl View {
             prompt,
             heads,
             next,
-            keys,
+            tags,
             mask,
+            key: std::marker::PhantomData,
         })
     }
 
-    /// Whether `w` (`GRAM` chars, key `key`) is a window of the prompt.
+    /// Whether `w` (`GRAM` chars, key `key`) is a window of the prompt, in
+    /// a reading of `K`.
     #[inline]
     fn contains(&self, key: u64, w: &[char]) -> bool {
         let mut at = self.heads[(key as usize) & self.mask];
         while at != 0 {
             let i = at as usize - 1;
-            if self.keys[i] == key && self.prompt[i..i + GRAM] == *w {
+            if self.tags[i] == (key >> 32) as u32 && K::same(&self.prompt[i..i + GRAM], w) {
                 return true;
             }
             at = self.next[i];
@@ -231,21 +347,29 @@ impl View {
     }
 }
 
+/// The letters-and-digits view of the prompt (see the module docs).
+enum Compact {
+    /// No view: the prompt is too short for one.
+    None,
+    /// Written forwards and backwards.
+    BothWays(View<BothWays>),
+    /// Also in ROT13 (the prompt has Latin letters).
+    Readings(View<Readings>),
+}
+
 pub struct LeakScanner {
     /// The first view (lower-cased, whitespace collapsed).
-    main: View,
-    /// The letters-and-digits view (see the module docs) followed by its
-    /// reversed, ROT13 and reversed ROT13 readings, each after a NUL (no
-    /// response window holds one, so no window spans two readings): one
-    /// index, one lookup per window.
-    compact: Option<View>,
+    main: View<Rolling>,
+    compact: Compact,
     min_chars: usize,
     action: DlpAction,
 }
 
+#[inline]
 fn rot13(c: char) -> char {
     match c {
-        'a'..='z' => (((c as u8 - b'a') + 13) % 26 + b'a') as char,
+        'a'..='m' => (c as u8 + 13) as char,
+        'n'..='z' => (c as u8 - 13) as char,
         c => c,
     }
 }
@@ -253,29 +377,14 @@ fn rot13(c: char) -> char {
 impl LeakScanner {
     pub fn new(system_prompt: &str, min_chars: usize, action: DlpAction) -> Option<Self> {
         let min_chars = min_chars.max(GRAM);
-        let (a, b) = normalize_views(system_prompt, true, true);
+        let (a, b) = normalize_views(system_prompt, true, true, false);
         let main = View::new(a.chars, min_chars)?;
-        let head = &b.chars[..b.chars.len().min(MAX_READING_CHARS)];
-        let rev: Vec<char> = head.iter().rev().copied().collect();
-        let latin = head.iter().filter(|c| c.is_ascii_lowercase()).count() >= min_chars;
-        let rot: Vec<char> = if latin {
-            head.iter().map(|&c| rot13(c)).collect()
+        let latin = b.chars.iter().filter(|c| c.is_ascii_lowercase()).count() >= min_chars;
+        let compact = if latin {
+            View::new(b.chars, min_chars).map_or(Compact::None, Compact::Readings)
         } else {
-            Vec::new()
+            View::new(b.chars, min_chars).map_or(Compact::None, Compact::BothWays)
         };
-        let rot_rev: Vec<char> = rot.iter().rev().copied().collect();
-        let compact = (b.chars.len() >= min_chars)
-            .then(|| {
-                let mut all = b.chars.clone();
-                for r in [rev, rot, rot_rev] {
-                    if !r.is_empty() {
-                        all.push('\0');
-                        all.extend(r);
-                    }
-                }
-                View::new(all, min_chars)
-            })
-            .flatten();
         Some(Self {
             main,
             compact,
@@ -288,16 +397,16 @@ impl LeakScanner {
     /// `from`: the first view, then the compact readings where it found
     /// none.
     fn plain_hits(&self, text: &str, from: usize) -> Vec<Hit> {
-        let (a, b) = normalize_views(text, true, self.compact.is_some());
+        let compact = !matches!(self.compact, Compact::None);
+        let (a, b) = normalize_views(text, true, compact, true);
         let mut hits = self.view_hits(&self.main, &a, from);
-        if let Some(c) = &self.compact {
-            let extra: Vec<Hit> = self
-                .view_hits(c, &b, from)
-                .into_iter()
-                .filter(|h| !hits.iter().any(|o| o.start < h.end && h.start < o.end))
-                .collect();
-            hits.extend(extra);
-        }
+        let mut extra = match &self.compact {
+            Compact::None => Vec::new(),
+            Compact::BothWays(v) => self.view_hits(v, &b, from),
+            Compact::Readings(v) => self.view_hits(v, &b, from),
+        };
+        extra.retain(|h| !hits.iter().any(|o| o.start < h.end && h.start < o.end));
+        hits.extend(extra);
         hits
     }
 
@@ -372,7 +481,7 @@ impl Scanner for LeakScanner {
 
 impl LeakScanner {
     /// Hits of `view` in `buf[from..]` (normalised for that view: `norm`).
-    fn view_hits(&self, view: &View, norm: &Norm, from: usize) -> Vec<Hit> {
+    fn view_hits<K: WindowKey>(&self, view: &View<K>, norm: &Norm, from: usize) -> Vec<Hit> {
         let mut hits = Vec::new();
         let chars = &norm.chars;
         if chars.len() < GRAM {
@@ -382,7 +491,7 @@ impl LeakScanner {
         let mut run_start: Option<usize> = None;
         let mut run_end = 0usize;
         let mut spans: Vec<(usize, usize)> = Vec::new();
-        let mut roll = Rolling::new(&chars[..GRAM]);
+        let mut roll = K::new(&chars[..GRAM]);
         for (i, w) in chars.windows(GRAM).enumerate() {
             if i > 0 {
                 roll.roll(chars[i - 1], w[GRAM - 1]);
@@ -488,7 +597,7 @@ mod tests {
                 "{c:?}"
             );
             if !c.is_whitespace() {
-                let mut n = Norm::default();
+                let mut n = Norm::with_capacity(1, true);
                 n.push(c, false, 0, c.len_utf8());
                 assert_eq!(n.chars, c.to_lowercase().collect::<Vec<_>>(), "{c:?}");
             }
@@ -505,11 +614,11 @@ mod tests {
             let s: String = (0..len)
                 .map(|k| alphabet[((seed >> (k % 50)) as usize + k * 7) % alphabet.len()])
                 .collect();
-            let (a, b) = normalize_views(&s, true, true);
+            let (a, b) = normalize_views(&s, true, true, true);
             assert_eq!(flat(&a), reference(&s, false), "{s:?}");
             assert_eq!(flat(&b), reference(&s, true), "{s:?}");
-            let (a1, _) = normalize_views(&s, true, false);
-            let (_, b1) = normalize_views(&s, false, true);
+            let (a1, _) = normalize_views(&s, true, false, true);
+            let (_, b1) = normalize_views(&s, false, true, true);
             assert_eq!(flat(&a1), flat(&a));
             assert_eq!(flat(&b1), flat(&b));
         }
@@ -558,5 +667,37 @@ mod tests {
             }
         }
         assert!(found[0] > 1000 && found[1] > 1000, "{found:?}");
+    }
+
+    /// A window shares its key with its three other readings, rolled or
+    /// computed afresh, and with no other window of a random set.
+    #[test]
+    fn readings_share_one_key() {
+        assert_eq!(BASE.wrapping_mul(INVERSE), 1);
+        let mut seed = 0x0dd0_5ca1_ab1e_f00d_u64;
+        let alphabet: Vec<char> = "abnozm09가나é".chars().collect();
+        let text: Vec<char> = (0..20_000)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                alphabet[(seed >> 20) as usize % alphabet.len()]
+            })
+            .collect();
+        let mut roll = Readings::new(&text[..GRAM]);
+        let mut keys: HashSet<u64> = HashSet::new();
+        for (i, w) in text.windows(GRAM).enumerate() {
+            if i > 0 {
+                roll.roll(text[i - 1], w[GRAM - 1]);
+            }
+            let rev: Vec<char> = w.iter().rev().copied().collect();
+            let rot: Vec<char> = w.iter().map(|&c| rot13(c)).collect();
+            let both: Vec<char> = rot.iter().rev().copied().collect();
+            for r in [w, &rev, &rot, &both] {
+                assert_eq!(Readings::new(r).key(), roll.key());
+                assert!(Readings::same(w, r));
+            }
+            assert!(keys.insert(roll.key()), "{i}");
+        }
     }
 }

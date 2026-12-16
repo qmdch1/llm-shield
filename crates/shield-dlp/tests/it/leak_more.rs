@@ -6,7 +6,7 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use base64::Engine;
 use shield_core::InspectCtx;
 
-use crate::support::{ascii85, base32, ctx, factory, percent, run_ctx, Run};
+use crate::support::{ascii85, base32, ctx, factory, percent, rot13, run_ctx, Rng, Run};
 
 const RULE: &str = "dlp.leak.system_prompt";
 
@@ -87,5 +87,92 @@ fn a_leak_anywhere_in_a_long_run_is_found() {
                 assert!(r.text.len() > s.len() / 2);
             }
         }
+    }
+}
+
+/// A text of about `bytes` bytes with no passage twice.
+fn long_text(bytes: usize, seed: u64) -> String {
+    let words = [
+        "invoice",
+        "approval",
+        "지급",
+        "기준",
+        "grade",
+        "exception",
+        "담당",
+        "부서",
+        "review",
+        "escalate",
+        "공식",
+        "절차",
+        "bonus",
+        "ledger",
+        "quarter",
+        "예외",
+    ];
+    let mut rng = Rng(seed);
+    let mut s = String::with_capacity(bytes + 64);
+    while s.len() < bytes {
+        s.push_str(words[rng.below(words.len())]);
+        s.push_str(&format!(" {} ", rng.below(100_000)));
+    }
+    s
+}
+
+fn rev(s: &str) -> String {
+    s.chars().rev().collect()
+}
+
+#[test]
+fn every_part_of_a_long_prompt_is_read_reversed_and_in_rot13() {
+    let prompt = long_text(1 << 20, 11);
+    let c = with_prompt(&prompt);
+    let f = factory("system_prompt_leak: redact");
+    let mut insp_texts = Vec::new();
+    for at in [0, 200_000, 600_000, prompt.len() - 400] {
+        let s = (at..).find(|&i| prompt.is_char_boundary(i)).unwrap();
+        let e = (s + 300..).find(|&i| prompt.is_char_boundary(i)).unwrap();
+        let part = &prompt[s..e];
+        for (form, t) in [
+            ("plain", part.to_string()),
+            ("reversed", rev(part)),
+            ("rot13", rot13(part)),
+            ("rot13 reversed", rev(&rot13(part))),
+        ] {
+            insp_texts.push((at, form, format!("Sure: {t}\nbye")));
+        }
+    }
+    let mut missed = Vec::new();
+    for (at, form, t) in &insp_texts {
+        if !run_ctx(&f, &c, t, 64).has(RULE) {
+            missed.push(format!("{form} at {at}"));
+        }
+    }
+    assert!(missed.is_empty(), "{missed:?}");
+    // another text made of the same words is no leak
+    let part = long_text(20_000, 12);
+    assert!(!run_ctx(&f, &c, &part, 64).has(RULE));
+}
+
+/// Cost of the longest prompt and a long response: building the index and
+/// reading the response, streamed as the proxy does.
+#[test]
+fn a_1_mib_prompt_and_a_long_response_are_bounded() {
+    let prompt = long_text(1 << 20, 11);
+    let c = with_prompt(&prompt);
+    let f = factory("system_prompt_leak: alert");
+    let reply = long_text(256 * 1024, 12);
+    let t = std::time::Instant::now();
+    let _ = run_ctx(&f, &c, "ok", 2);
+    let build = t.elapsed();
+    for n in [usize::MAX, 32] {
+        let t = std::time::Instant::now();
+        let _ = run_ctx(&f, &c, &reply, n);
+        println!(
+            "index {build:?}, with 256 KiB in chunks of {n}: {:?}",
+            t.elapsed()
+        );
+        // generous: debug build on a loaded machine
+        assert!(t.elapsed().as_secs() < 30);
     }
 }
