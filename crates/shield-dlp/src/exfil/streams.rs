@@ -217,6 +217,48 @@ fn a_link_is_judged_once() {
     }
 }
 
+/// A link that is too long, after an open tag that is not sent on yet.
+#[test]
+fn a_refused_link_after_held_text_is_refused() {
+    let text = format!("[a <b title=\"]({DATA}{} end", "A".repeat(2500));
+    let f = alone(DlpAction::Block);
+    let whole = feed(&f, &text, 0);
+    assert_eq!(whole.rules(), [super::RULE_OVERSIZED]);
+    for chunk in [1, 7, 64, 257] {
+        assert_eq!(feed(&f, &text, chunk).findings, whole.findings, "{chunk}");
+    }
+}
+
+/// What starts inside a hit does not count on its own, and does not hide
+/// what comes after that hit either.
+#[test]
+fn a_hit_after_an_overlap_is_found() {
+    let mut texts = Vec::new();
+    for (inner, rest) in [
+        ("<https://", ""),
+        ("<img src=https://", ""),
+        ("url(https://", ")"),
+        ("url('https://", ")"),
+    ] {
+        texts.push(format!(
+            "[a]: {DATA}{inner}evil.example{rest}\n\nword <{DATA}> end\n"
+        ));
+        texts.push(format!(
+            "![a]({DATA}{inner}evil.example{rest}) word <{DATA}> url({DATA}) end\n"
+        ));
+    }
+    let f = alone(DlpAction::Redact);
+    for text in &texts {
+        let whole = feed(&f, text, 0);
+        assert!(whole.findings.len() > 1, "{text}");
+        for chunk in [1, 7, 64, 257] {
+            let streamed = feed(&f, text, chunk);
+            assert_eq!(streamed.findings, whole.findings, "{chunk} {text}");
+            assert_eq!(streamed.text, whole.text, "{chunk} {text}");
+        }
+    }
+}
+
 /// Most chars fed and not sent on: [`HOLD`], and what the engine lets
 /// arrive before it scans a held text again (1/8 of it).
 const MAX_HELD: usize = HOLD + HOLD / 8 + 1;

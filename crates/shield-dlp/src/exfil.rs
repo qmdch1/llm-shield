@@ -64,7 +64,7 @@ use shield_config::DlpAction;
 use shield_core::{Category, Finding, InspectCtx, Method};
 
 use crate::engine::{Act, CodeRule, Hit, Scan, ScanFactory, Scanner, TextKind};
-use crate::util::{drive_regex, entropy, TagFinder};
+use crate::util::{entropy, Tag, TagFinder};
 
 pub const DETECTOR: &str = "dlp.exfil";
 pub const RULE_MD_IMAGE: &str = "dlp.exfil.md_image";
@@ -656,17 +656,9 @@ impl ExfilScanner {
         Hit::new(s, e, 70, act, f).with_code(CodeRule::Rendered)
     }
 
-    fn scan_tag(
-        &self,
-        tag_start: usize,
-        tag_end: usize,
-        name: &str,
-        attrs: &str,
-        out: &mut Vec<Hit>,
-    ) {
-        if let Some((rule, j)) = self.judge_tag(name, attrs, 0) {
-            out.push(self.hit(rule, tag_start, tag_end, &j, ""));
-        }
+    fn tag_hit(&self, buf: &str, t: &Tag) -> Option<Hit> {
+        let (rule, j) = self.judge_tag(&buf[t.name.clone()], &buf[t.attrs.clone()], 0)?;
+        Some(self.hit(rule, t.start, t.end, &j, ""))
     }
 
     /// The rule and verdict of one HTML tag (the most severe URL decides).
@@ -1885,6 +1877,102 @@ impl Cover {
     }
 }
 
+/// The hits of HTML tags, CSS `url()` / `@import` and mermaid `click`, in
+/// order for each of the three, found when they are asked for.
+struct Others<'a> {
+    buf: &'a str,
+    tags: TagFinder<'a>,
+    /// Start and end of the CSS and mermaid matches seen, hits or not.
+    urls: Vec<(usize, usize)>,
+    /// The next hit of each kind.
+    next: [Option<Hit>; 3],
+}
+
+impl<'a> Others<'a> {
+    fn new(scanner: &ExfilScanner, buf: &'a str, from: usize) -> Self {
+        let mut o = Self {
+            buf,
+            tags: TagFinder::new(buf),
+            urls: Vec::new(),
+            next: [None, None, None],
+        };
+        for kind in 0..3 {
+            o.next[kind] = o.find(scanner, kind, from);
+        }
+        o
+    }
+
+    /// The kind whose next hit starts first.
+    fn first(&self) -> Option<(usize, usize)> {
+        let starts = self.next.iter().enumerate();
+        let starts = starts.filter_map(|(kind, h)| h.as_ref().map(|h| (h.start, kind)));
+        starts.min()
+    }
+
+    /// Takes the next hit of `kind`. What is inside a hit is not looked for;
+    /// a hit that starts inside another one, up to `covered`, does not count
+    /// after that.
+    fn take(&mut self, scanner: &ExfilScanner, kind: usize, covered: usize) -> Option<Hit> {
+        let h = self.next[kind].take()?;
+        let pos = if h.start < covered {
+            h.end.min(covered)
+        } else {
+            h.end
+        };
+        self.next[kind] = self.find(scanner, kind, pos);
+        Some(h)
+    }
+
+    fn find(&mut self, scanner: &ExfilScanner, kind: usize, pos: usize) -> Option<Hit> {
+        match kind {
+            0 => self.find_tag(scanner, pos),
+            1 => self.find_url(scanner, &res().css, RULE_CSS_URL, pos),
+            _ => self.find_url(scanner, &res().mermaid, RULE_MERMAID, pos),
+        }
+    }
+
+    fn find_tag(&mut self, scanner: &ExfilScanner, mut pos: usize) -> Option<Hit> {
+        let buf = self.buf;
+        if !buf[pos..].contains('>') {
+            return None;
+        }
+        while let Some(t) = self.tags.next_from(pos) {
+            if let Some(h) = scanner.tag_hit(buf, &t) {
+                return Some(h);
+            }
+            pos = t.start + 1;
+        }
+        None
+    }
+
+    fn find_url(
+        &mut self,
+        scanner: &ExfilScanner,
+        re: &Regex,
+        rule: &'static str,
+        mut pos: usize,
+    ) -> Option<Hit> {
+        while let Some(c) = re.captures_at(self.buf, pos) {
+            let m = c.get(0)?;
+            self.urls.push((m.start(), m.end()));
+            let raw = c.get(1)?.as_str();
+            let judged = if rule == RULE_CSS_URL {
+                // CSS escapes are decoded before the fetch.
+                let url = decode_css_escapes(raw);
+                scanner.judge(url.as_deref().unwrap_or(raw), Mode::AutoLoad)
+            } else {
+                scanner.judge(raw, Mode::Link)
+            };
+            if let Some(j) = judged {
+                return Some(scanner.hit(rule, m.start(), m.end(), &j, ""));
+            }
+            let first = self.buf[m.start()..].chars().next();
+            pos = m.start() + first.map_or(1, char::len_utf8);
+        }
+        None
+    }
+}
+
 impl ExfilScanner {
     /// The verdict on the destination of a Markdown link or definition
     /// (`raw` as written), read with and without its backslash escapes.
@@ -1925,15 +2013,17 @@ impl ExfilScanner {
         Some(self.hit(rule, l.start, end, &judged, repl))
     }
 
-    /// Inline links and images. `others` are the hits of the other checks;
-    /// the result is theirs and those of the links, the covers they make,
-    /// and the starts of the links still open.
-    fn scan_links(
+    /// Reads the hits of all checks in the order of the text: `defs` (those
+    /// of the reference definitions), `others` and the inline links and
+    /// images. The result is the hits, the covers they make, and the starts
+    /// of the links still open.
+    fn sweep(
         &mut self,
         buf: &str,
         from: usize,
         ix: &Index,
-        others: Vec<Hit>,
+        defs: Vec<Hit>,
+        others: &mut Others,
         last: bool,
     ) -> (Vec<Hit>, Vec<Cover>, Vec<usize>) {
         enum Item {
@@ -1946,7 +2036,7 @@ impl ExfilScanner {
             decided.binary_search_by_key(&q, |d| d.paren).is_err()
         });
         let links = links.map(|&l| (l.start, Item::Link(l)));
-        let mut items: Vec<(usize, Item)> = others
+        let mut items: Vec<(usize, Item)> = defs
             .into_iter()
             .map(|h| (h.start, Item::Hit(h)))
             .chain(links)
@@ -1959,9 +2049,11 @@ impl ExfilScanner {
         let mut covers: Vec<Cover> = Vec::new();
         let mut open = Vec::new();
         loop {
-            let next = items.peek().map(|(s, _)| *s);
+            let cover = covers.last().copied();
+            let next = items.peek().map_or(usize::MAX, |(s, _)| *s);
+            let other = others.first().unwrap_or((usize::MAX, 0));
             let item = match moved.peek() {
-                Some(Reverse((s, paren))) if next.is_none_or(|n| *s < n) => {
+                Some(Reverse((s, paren))) if *s < next.min(other.0) => {
                     let (start, paren) = (*s, *paren);
                     moved.pop();
                     Item::Link(Link {
@@ -1972,12 +2064,18 @@ impl ExfilScanner {
                         image: true,
                     })
                 }
+                _ if other.0 < next => {
+                    let covered = cover.map_or(0, |c| c.end);
+                    match others.take(self, other.1, covered) {
+                        Some(h) => Item::Hit(h),
+                        None => break,
+                    }
+                }
                 _ => match items.next() {
                     Some((_, item)) => item,
                     None => break,
                 },
             };
-            let cover = covers.last().copied();
             let hit = match item {
                 Item::Hit(h) => Some(h),
                 Item::Link(l) => {
@@ -1992,9 +2090,15 @@ impl ExfilScanner {
                     }
                     let dest = ix.parse(buf, &l, limit, last);
                     let q = ix.parens[l.paren].at;
+                    // The hit of a link that is too long starts at its `]`.
+                    let start = if dest == Dest::TooLong {
+                        l.close
+                    } else {
+                        l.start
+                    };
                     if dest != Dest::Open {
                         decided.push(Decided {
-                            start: l.start.checked_sub(from),
+                            start: start.checked_sub(from),
                             paren: q - from,
                         });
                     }
@@ -2039,14 +2143,8 @@ impl ExfilScanner {
 
     /// Tags, definitions and CSS values that start inside the hit of
     /// `cover` and are not decided at its deadline.
-    fn undecided(
-        &self,
-        cover: &Cover,
-        buf: &str,
-        ix: &Index,
-        tags: &mut TagFinder,
-        css: &[(usize, usize)],
-    ) -> Option<Hit> {
+    fn undecided(&self, cover: &Cover, ix: &Index, others: &mut Others) -> Option<Hit> {
+        let buf = others.buf;
         let b = buf.as_bytes();
         let d = cover.deadline();
         if d > b.len() || cover.blocks {
@@ -2066,15 +2164,16 @@ impl ExfilScanner {
         let tag = (cover.start + 1..cover.end)
             .filter(|&s| b[s] == b'<' && d - s <= tag_cap(b, s, eq(s)))
             .filter(|&s| b.get(s + 1).is_some_and(u8::is_ascii_alphabetic))
-            .find(|&s| tags.at(s).is_none_or(|t| t.end > d));
+            .find(|&s| others.tags.at(s).is_none_or(|t| t.end > d));
         let defs = inside(&ix.defs)
             .into_iter()
             .find(|&s| def(refdef_at(buf, s, false)));
         let long = inside(&ix.long_labels)
             .into_iter()
             .find(|&p| def(refdef_dest(buf, p, false)));
-        let css = css.iter().find(|(s, e)| cover.holds(*s) && *e > d);
-        let first = [tag, defs, long, css.map(|c| c.0)]
+        let urls = others.urls.iter();
+        let url = urls.filter(|(s, e)| cover.holds(*s) && *e > d);
+        let first = [tag, defs, long, url.map(|u| u.0).min()]
             .into_iter()
             .flatten()
             .min()?;
@@ -2119,7 +2218,6 @@ impl Scanner for ExfilScanner {
     }
 
     fn scan(&mut self, buf: &str, from: usize, final_: bool) -> Scan {
-        let r = res();
         let mut hits: Vec<Hit> = Vec::new();
         let ix = Index::new(buf, from, self.carry);
         self.defs = ix.defs.iter().map(|s| s - from).collect();
@@ -2158,63 +2256,11 @@ impl Scanner for ExfilScanner {
             }
         }
 
-        // HTML tags
-        let mut tags = TagFinder::new(buf);
-        let mut pos = match buf[from..].contains('>') {
-            true => from,
-            false => buf.len(),
-        };
-        while let Some(t) = tags.next_from(pos) {
-            let mut tmp = Vec::new();
-            self.scan_tag(
-                t.start,
-                t.end,
-                &buf[t.name.clone()],
-                &buf[t.attrs.clone()],
-                &mut tmp,
-            );
-            match tmp.pop() {
-                Some(h) => {
-                    hits.push(h);
-                    pos = t.end;
-                }
-                None => pos = t.start + 1,
-            }
-        }
-
-        // CSS url()/@import, mermaid click
-        let mut css = Vec::new();
-        for (re, rule) in [(&r.css, RULE_CSS_URL), (&r.mermaid, RULE_MERMAID)] {
-            let mut found = Vec::new();
-            drive_regex(
-                re,
-                buf,
-                from,
-                |c| {
-                    let m = c.get(0)?;
-                    css.push((m.start(), m.end()));
-                    let raw = c.get(1)?.as_str();
-                    let (mode, url) = if rule == RULE_CSS_URL {
-                        // CSS escapes are decoded before the fetch.
-                        let url = decode_css_escapes(raw);
-                        (Mode::AutoLoad, url.unwrap_or_else(|| raw.to_string()))
-                    } else {
-                        (Mode::Link, raw.to_string())
-                    };
-                    let judged = self.judge(&url, mode)?;
-                    Some((m.end(), self.hit(rule, m.start(), m.end(), &judged, "")))
-                },
-                &mut found,
-            );
-            hits.extend(found);
-        }
-
-        let (mut hits, covers, mut open) = self.scan_links(buf, from, &ix, hits, final_);
-        hits.extend(
-            covers
-                .iter()
-                .filter_map(|c| self.undecided(c, buf, &ix, &mut tags, &css)),
-        );
+        let mut others = Others::new(self, buf, from);
+        let (mut hits, covers, mut open) = self.sweep(buf, from, &ix, hits, &mut others, final_);
+        let undecided = covers.iter();
+        let undecided = undecided.filter_map(|c| self.undecided(c, &ix, &mut others));
+        hits.extend(undecided);
         if final_ {
             return Scan {
                 hits,
@@ -2223,7 +2269,8 @@ impl Scanner for ExfilScanner {
         }
         open.extend(open_tags(buf));
         open.extend(open_brackets(buf, &ix));
-        open.extend(css.iter().filter(|m| m.1 >= buf.len()).map(|m| m.0));
+        let urls = others.urls.iter();
+        open.extend(urls.filter(|m| m.1 >= buf.len()).map(|m| m.0));
         // What starts inside a hit is not waited for past its deadline, nor
         // when the hit stops the response anyway.
         open.retain(|&s| {
