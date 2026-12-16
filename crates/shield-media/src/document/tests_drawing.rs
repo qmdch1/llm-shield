@@ -4,7 +4,7 @@
 //! must stay quiet.
 
 use super::tests::{fwd, run, signal};
-use super::tests_residual::{pptx, pptx_theme, text_shape, LAYOUT_REL, WHITE};
+use super::tests_residual::{pptx, pptx_theme, text_shape, A_NS, LAYOUT_REL, WHITE};
 
 type Parts = Vec<(&'static str, String)>;
 
@@ -166,6 +166,192 @@ fn pptx_many_transforms_are_bounded() {
         &tree(&text_shape(WHITE, &scheme("bg1", &many), "t")),
         &parts,
     );
+    assert!(t.elapsed() < std::time::Duration::from_secs(10));
+    quiet(&r);
+}
+
+/// A shape with theme style `fill_ref` (the default of a drawn shape),
+/// its own fill `fill`, and a run formatted by `rpr`.
+fn styled_shape(fill: &str, fill_ref: &str, rpr: &str, text: &str) -> String {
+    format!(
+        r#"<p:sp><p:nvSpPr><p:cNvPr id="4" name="s"/></p:nvSpPr><p:spPr>{fill}</p:spPr><p:style><a:lnRef idx="2"><a:schemeClr val="accent1"><a:shade val="50000"/></a:schemeClr></a:lnRef>{fill_ref}<a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></p:style><p:txBody><a:p><a:r><a:rPr lang="en-US">{rpr}</a:rPr><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>"#
+    )
+}
+
+fn fill_ref(idx: &str, color: &str) -> String {
+    format!(r#"<a:fillRef idx="{idx}"><a:schemeClr val="{color}"/></a:fillRef>"#)
+}
+
+#[test]
+fn pptx_theme_styled_shape_fills_are_compared() {
+    let parts = theme(BG1);
+    let blue = srgb("4472C4");
+    for (own, style, rpr) in [
+        // The default shape: style 1 with accent 1.
+        ("", fill_ref("1", "accent1"), blue.clone()),
+        ("", fill_ref("1", "lt1"), WHITE.to_string()),
+        // Style 2 tints the colour; background style 1.
+        ("", fill_ref("2", "accent1"), WHITE.to_string()),
+        ("", fill_ref("1001", "bg1"), WHITE.to_string()),
+        // The colour given to the style carries a transform itself.
+        (
+            "",
+            r#"<a:fillRef idx="1"><a:schemeClr val="dk1"><a:tint val="3000"/></a:schemeClr></a:fillRef>"#
+                .to_string(),
+            WHITE.to_string(),
+        ),
+        // The shape's own fill wins over the style.
+        (WHITE, fill_ref("1", "accent1"), WHITE.to_string()),
+    ] {
+        let r = deck(&tree(&styled_shape(own, &style, &rpr, "hidden")), &parts);
+        assert!(fwd(&r).contains("hidden"));
+        hidden(&r, "text coloured like its shape fill");
+    }
+    // No fill of its own, over the white background.
+    let r = deck(
+        &tree(&styled_shape(
+            "<a:noFill/>",
+            &fill_ref("1", "accent1"),
+            WHITE,
+            "t",
+        )),
+        &parts,
+    );
+    hidden(&r, "text coloured like the slide background");
+}
+
+#[test]
+fn pptx_default_shapes_are_not_flagged() {
+    let parts = theme(BG1);
+    let blue = srgb("4472C4");
+    let black = scheme("tx1", "");
+    for (own, style, rpr) in [
+        // The default look: light text on the accent colour, inherited
+        // or given.
+        ("", fill_ref("1", "accent1"), String::new()),
+        ("", fill_ref("1", "accent1"), WHITE.to_string()),
+        ("", fill_ref("1", "lt1"), black.clone()),
+        ("", fill_ref("2", "accent1"), black.clone()),
+        // Own fills win.
+        (blue.as_str(), fill_ref("1", "lt1"), WHITE.to_string()),
+        ("<a:grpFill/>", fill_ref("1", "lt1"), WHITE.to_string()),
+        ("<a:blipFill/>", fill_ref("1", "lt1"), WHITE.to_string()),
+        ("<a:noFill/>", fill_ref("1", "tx1"), black.clone()),
+        // A gradient and a picture style, a style the theme lacks.
+        ("", fill_ref("3", "accent1"), blue.clone()),
+        ("", fill_ref("4", "lt1"), WHITE.to_string()),
+        ("", fill_ref("9", "lt1"), WHITE.to_string()),
+        ("", fill_ref("1009", "lt1"), WHITE.to_string()),
+        ("", r#"<a:fillRef idx="1"/>"#.to_string(), WHITE.to_string()),
+    ] {
+        quiet(&deck(
+            &tree(&styled_shape(own, &style, &rpr, "readable")),
+            &parts,
+        ));
+    }
+}
+
+#[test]
+fn pptx_background_styles_are_resolved() {
+    let light = theme(BG1);
+    let on = |bg: &str, rpr: &str, parts: &Parts| {
+        deck(
+            &format!("{bg}{}", tree(&text_shape("", rpr, "words"))),
+            parts,
+        )
+    };
+    let black = scheme("tx1", "");
+    // Background style 2 of the theme shades the colour to near black.
+    let shaded = r#"<p:bgRef idx="1002"><a:schemeClr val="bg1"/></p:bgRef>"#;
+    let own = format!("<p:bg>{shaded}</p:bg>");
+    hidden(
+        &on(&own, &srgb("303030"), &light),
+        "text coloured like the slide background",
+    );
+    quiet(&on(&own, WHITE, &light));
+    let master = theme(shaded);
+    hidden(
+        &on("", &srgb("303030"), &master),
+        "text coloured like the slide background",
+    );
+    quiet(&on("", WHITE, &master));
+    // A gradient background is not judged.
+    let gradient = r#"<p:bgRef idx="1003"><a:schemeClr val="bg1"/></p:bgRef>"#;
+    for rpr in [WHITE, black.as_str()] {
+        quiet(&on(&format!("<p:bg>{gradient}</p:bg>"), rpr, &light));
+        quiet(&on("", rpr, &theme(gradient)));
+    }
+}
+
+/// The slide's own colour map and theme override decide what `bg1` and
+/// `tx1` are on it.
+#[test]
+fn pptx_slide_colour_map_override_is_applied() {
+    let parts = theme(BG1);
+    let swap = |shapes: &str| {
+        let bytes = format!(
+            r#"{}</p:cSld><p:clrMapOvr><a:overrideClrMapping bg1="dk1" tx1="lt1" bg2="dk2" tx2="lt2" accent1="accent1" accent2="accent2"/></p:clrMapOvr><p:cSld>"#,
+            tree(shapes)
+        );
+        deck(&bytes, &parts)
+    };
+    // The background is black there: white text is readable, black is not.
+    quiet(&swap(&text_shape("", WHITE, "t")));
+    quiet(&swap(&text_shape("", &scheme("tx1", ""), "t")));
+    hidden(
+        &swap(&text_shape("", &srgb("000000"), "t")),
+        "text coloured like the slide background",
+    );
+}
+
+/// A theme override of the slide replaces the colours of the master's
+/// theme.
+#[test]
+fn pptx_slide_theme_override_is_applied() {
+    let mut parts = theme(BG1);
+    parts.push((
+        "ppt/theme/themeOverride1.xml",
+        format!(
+            r#"<?xml version="1.0"?><a:themeOverride xmlns:a="{A_NS}"><a:clrScheme name="O"><a:dk1><a:srgbClr val="000000"/></a:dk1><a:lt1><a:srgbClr val="202020"/></a:lt1></a:clrScheme></a:themeOverride>"#
+        ),
+    ));
+    let over = (
+        "rIdOv",
+        "themeOverride",
+        "../theme/themeOverride1.xml",
+        false,
+    );
+    let deck = |rpr: &str| {
+        let t = tree(&text_shape("", rpr, "words"));
+        run(pptx(&t, &[LAYOUT_REL, over], &parts), None)
+    };
+    quiet(&deck(WHITE));
+    hidden(
+        &deck(&srgb("101010")),
+        "text coloured like the slide background",
+    );
+}
+
+/// A theme with more fill styles than any editor writes.
+#[test]
+fn pptx_large_theme_is_bounded() {
+    let mut parts = theme(BG1);
+    let style: String = noise(20_000)
+        .map(|v| format!(r#"<a:solidFill><a:schemeClr val="phClr"><a:tint val="90000" n="{v:x}{v:x}"/></a:schemeClr></a:solidFill>"#))
+        .collect();
+    for (name, d) in &mut parts {
+        if *name == "ppt/theme/theme1.xml" {
+            *d = d.replace("</a:fillStyleLst>", &format!("{style}</a:fillStyleLst>"));
+        }
+    }
+    let shapes: String = noise(2_000)
+        .map(|v| {
+            let words = format!("{v:x} ").repeat(5);
+            styled_shape("", &fill_ref("19000", "lt1"), WHITE, &words)
+        })
+        .collect();
+    let t = std::time::Instant::now();
+    let r = deck(&tree(&shapes), &parts);
     assert!(t.elapsed() < std::time::Duration::from_secs(10));
     quiet(&r);
 }

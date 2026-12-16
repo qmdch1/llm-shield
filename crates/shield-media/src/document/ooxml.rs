@@ -9,8 +9,11 @@
 //! OLE / ActiveX objects and nested archives, field codes for DDE.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
-use super::drawing::{coloured_like, Fill, FillReader, FillSpec, Rgb, Scheme};
+use super::drawing::{
+    coloured_like, style_index, Fill, FillReader, FillSpec, Rgb, Scheme, Theme, ThemeScan,
+};
 use super::sniff::OoxmlKind;
 use super::xml::{self, Handler, Ns, Start};
 use super::zip::{short, Archive};
@@ -508,6 +511,8 @@ struct SlideLook {
     /// slide's own content).
     drawn: bool,
     scheme: Scheme,
+    /// The theme's fill styles.
+    theme: Rc<Theme>,
 }
 
 /// Where a DrawingML fill applies.
@@ -516,19 +521,48 @@ enum FillSlot {
     Run,
     Shape,
     Background,
+    /// The colour a reference to a theme style (`p:bgRef`, `a:fillRef`)
+    /// gives it.
+    StyleColor,
 }
 
-/// Background, colour map, theme colours and whether anything is drawn,
-/// of a slide layout, master or theme part.
+/// A background as a layout or master writes it.
+#[derive(Debug)]
+struct Background {
+    /// Theme fill style; `None`: `fill` is the background itself.
+    style: Option<u32>,
+    /// The fill, or the colour given to the style.
+    fill: FillSpec,
+}
+
+/// Names a colour map gives a meaning to, and the theme colour each has
+/// without one.
+const MAPPED: [(&str, &str); 12] = [
+    ("bg1", "lt1"),
+    ("tx1", "dk1"),
+    ("bg2", "lt2"),
+    ("tx2", "dk2"),
+    ("accent1", "accent1"),
+    ("accent2", "accent2"),
+    ("accent3", "accent3"),
+    ("accent4", "accent4"),
+    ("accent5", "accent5"),
+    ("accent6", "accent6"),
+    ("hlink", "hlink"),
+    ("folHlink", "folHlink"),
+];
+
+/// Background, colour map and whether anything is drawn, of a slide
+/// layout or master (and the colour map override of a slide).
 #[derive(Debug, Default)]
 struct LookScan {
-    bg: Option<FillSpec>,
+    bg: Option<Background>,
     in_bg: bool,
+    /// `p:bgRef` being read: its theme style.
+    bg_ref: Option<u32>,
     /// The background fill being read.
     bg_fill: Option<FillReader>,
     clr_map: HashMap<String, String>,
-    theme: Scheme,
-    in_scheme: Option<String>,
     in_sppr: bool,
     drawn: bool,
 }
@@ -542,18 +576,14 @@ impl Handler for LookScan {
         }
         match (e.ns, e.local) {
             (Ns::P, "bg") => self.in_bg = true,
-            // A fill style other than the first (solid) one.
-            (Ns::P, "bgRef") if self.in_bg && e.attr("idx") != Some("1001") => {
-                self.bg = Some(FillSpec::Other);
+            (Ns::P, "bgRef") if self.in_bg => {
+                self.bg_ref = Some(e.attr("idx").map_or(u32::MAX, style_index));
             }
             // Colours of an effect are not the background's.
             (Ns::A, "effectLst" | "effectDag") => self.in_bg = false,
-            (Ns::P, "clrMap") => {
-                for k in [
-                    "bg1", "tx1", "bg2", "tx2", "accent1", "accent2", "accent3", "accent4",
-                    "accent5", "accent6", "hlink", "folHlink",
-                ] {
-                    if let Some(v) = e.attr(k) {
+            (Ns::P, "clrMap") | (Ns::A, "overrideClrMapping") => {
+                for (k, _) in MAPPED {
+                    if let Some(v) = e.attr(k).filter(|v| v.len() <= 16) {
                         self.clr_map.insert(k.to_string(), v.to_string());
                     }
                 }
@@ -564,23 +594,6 @@ impl Handler for LookScan {
                 self.drawn = true;
             }
             (Ns::A, "fillRef") if e.attr("idx").is_some_and(|v| v != "0") => self.drawn = true,
-            (
-                Ns::A,
-                "dk1" | "lt1" | "dk2" | "lt2" | "accent1" | "accent2" | "accent3" | "accent4"
-                | "accent5" | "accent6" | "hlink" | "folHlink",
-            ) => {
-                self.in_scheme = Some(e.local.to_string());
-            }
-            (Ns::A, "srgbClr" | "sysClr" | "schemeClr" | "prstClr" | "scrgbClr" | "hslClr") => {
-                let rgb = match e.local {
-                    "srgbClr" => e.attr("val").and_then(hex_color),
-                    "sysClr" => e.attr("lastClr").and_then(hex_color),
-                    _ => None,
-                };
-                if let (Some(name), Some(c)) = (self.in_scheme.take(), rgb) {
-                    self.theme.insert(name, c);
-                }
-            }
             _ => {}
         }
     }
@@ -591,10 +604,24 @@ impl Handler for LookScan {
                 .bg_fill
                 .take()
                 .and_then(FillReader::finish)
-                .filter(|f| *f != FillSpec::Clear);
+                .filter(|f| *f != FillSpec::Clear)
+                .map(|fill| Background {
+                    style: self.bg_ref,
+                    fill,
+                });
         }
         match (ns, local) {
             (Ns::P, "bg") => self.in_bg = false,
+            (Ns::P, "bgRef") => {
+                // A style without a colour.
+                if self.bg.is_none() && self.bg_ref.is_some_and(|i| i != 1001) {
+                    self.bg = Some(Background {
+                        style: self.bg_ref,
+                        fill: FillSpec::Other,
+                    });
+                }
+                self.bg_ref = None;
+            }
             (Ns::P, "spPr") => self.in_sppr = false,
             _ => {}
         }
@@ -602,75 +629,180 @@ impl Handler for LookScan {
     fn text(&mut self, _: &str, _: &mut Ctx<'_>) {}
 }
 
-/// Reads the layout, master and theme of `slide` (cached per layout):
-/// the inherited background and the theme colours for the text-colour
-/// check. Missing parts give an empty look (nothing is classified).
-fn slide_look(
-    archive: &Archive<'_>,
-    all_rels: &BTreeMap<String, Vec<Rel>>,
-    slide: &str,
-    cache: &mut HashMap<String, SlideLook>,
-    cx: &mut Ctx<'_>,
-) -> Result<SlideLook, MediaError> {
-    let rel_of = |part: &str, kind: &str| -> Option<String> {
-        all_rels
-            .get(part)?
-            .iter()
-            .find(|r| r.kind == kind && !r.external)
-            .map(|r| r.target.clone())
-    };
-    let Some(layout) = rel_of(slide, "slideLayout") else {
-        return Ok(SlideLook::default());
-    };
-    if let Some(l) = cache.get(&layout) {
-        return Ok(l.clone());
+/// The parts a slide takes its look from.
+#[derive(Debug, Clone)]
+struct LookParts {
+    layout: Rc<LookScan>,
+    master: Rc<LookScan>,
+    theme: Rc<Theme>,
+}
+
+impl LookParts {
+    /// The look of a slide on this layout; `map` is the slide's own
+    /// colour map.
+    fn look(&self, map: Option<&HashMap<String, String>>) -> SlideLook {
+        let scheme_of = |map: &HashMap<String, String>| {
+            let colors = &self.theme.colors;
+            let mut scheme = colors.clone();
+            for (k, d) in MAPPED {
+                let v = map.get(k).map_or(d, String::as_str);
+                match colors.get(v) {
+                    Some(c) => scheme.insert(k.to_string(), *c),
+                    None => scheme.remove(k),
+                };
+            }
+            scheme
+        };
+        let scheme = scheme_of(map.unwrap_or(&self.master.clr_map));
+        let resolve = |b: &Background, scheme: &Scheme| {
+            let f = b.fill.resolve(scheme, Fill::Unknown);
+            match b.style {
+                Some(i) => match self.theme.style_fill(i, f, scheme) {
+                    Fill::Clear => Fill::Unknown,
+                    f => f,
+                },
+                None => f,
+            }
+        };
+        let inherited_bg = match (&self.layout.bg, &self.master.bg) {
+            // A layout may map the colours of its own drawing.
+            (Some(b), _) if map.is_none() && !self.layout.clr_map.is_empty() => {
+                Some(resolve(b, &scheme_of(&self.layout.clr_map)))
+            }
+            (Some(b), _) | (None, Some(b)) => Some(resolve(b, &scheme)),
+            (None, None) => None,
+        };
+        SlideLook {
+            inherited_bg,
+            drawn: self.layout.drawn || self.master.drawn,
+            scheme,
+            theme: self.theme.clone(),
+        }
     }
-    let scan = |part: &str, cx: &mut Ctx<'_>| -> Result<LookScan, MediaError> {
-        let mut h = LookScan::default();
+}
+
+/// Layouts, masters and themes read so far, by part name: each part is
+/// read once, however many slides and layouts share it.
+#[derive(Debug, Default)]
+struct Looks {
+    layouts: HashMap<String, (LookParts, SlideLook)>,
+    masters: HashMap<String, Rc<LookScan>>,
+    themes: HashMap<String, Rc<Theme>>,
+}
+
+fn look_scan(
+    archive: &Archive<'_>,
+    part: &str,
+    cx: &mut Ctx<'_>,
+) -> Result<Rc<LookScan>, MediaError> {
+    let mut h = LookScan::default();
+    if let Some(i) = archive.find(part) {
+        let data = archive.read(i, cx)?;
+        xml::walk(&data, part, true, cx, &mut h)?;
+    }
+    let bg = h.bg.as_ref().map_or(0, |b| b.fill.held());
+    cx.hold(512 + 96 * h.clr_map.len() + bg)?;
+    Ok(Rc::new(h))
+}
+
+impl Looks {
+    fn theme(
+        &mut self,
+        archive: &Archive<'_>,
+        part: &str,
+        cx: &mut Ctx<'_>,
+    ) -> Result<Rc<Theme>, MediaError> {
+        if let Some(t) = self.themes.get(part) {
+            return Ok(t.clone());
+        }
+        let mut h = ThemeScan::default();
         if let Some(i) = archive.find(part) {
             let data = archive.read(i, cx)?;
             xml::walk(&data, part, true, cx, &mut h)?;
         }
-        Ok(h)
-    };
-    let lay = scan(&layout, cx)?;
-    let master = rel_of(&layout, "slideMaster");
-    let mas = match &master {
-        Some(m) => scan(m, cx)?,
-        None => LookScan::default(),
-    };
-    let theme = match master.as_deref().and_then(|m| rel_of(m, "theme")) {
-        Some(t) => scan(&t, cx)?.theme,
-        None => Scheme::new(),
-    };
-    let mut scheme = theme.clone();
-    let map = |k: &str, default: &str| -> Option<Rgb> {
-        let v = mas.clr_map.get(k).map_or(default, String::as_str);
-        theme.get(v).copied()
-    };
-    for (k, d) in [
-        ("bg1", "lt1"),
-        ("tx1", "dk1"),
-        ("bg2", "lt2"),
-        ("tx2", "dk2"),
-    ] {
-        if let Some(c) = map(k, d) {
-            scheme.insert(k.to_string(), c);
-        }
+        cx.hold(h.theme.held())?;
+        let t = Rc::new(h.theme);
+        self.themes.insert(part.to_string(), t.clone());
+        Ok(t)
     }
-    let inherited_bg = lay
-        .bg
-        .as_ref()
-        .or(mas.bg.as_ref())
-        .map(|f| f.resolve(&scheme));
-    let look = SlideLook {
-        inherited_bg,
-        drawn: lay.drawn || mas.drawn,
-        scheme,
-    };
-    cx.hold(64 * (look.scheme.len() + 1))?;
-    cache.insert(layout, look.clone());
-    Ok(look)
+
+    /// The look of `slide` (its part `data`): the inherited background,
+    /// the theme colours and the theme's fill styles for the text-colour
+    /// check. Missing parts give an empty look (nothing is classified).
+    fn slide(
+        &mut self,
+        archive: &Archive<'_>,
+        all_rels: &BTreeMap<String, Vec<Rel>>,
+        slide: &str,
+        data: &[u8],
+        cx: &mut Ctx<'_>,
+    ) -> Result<SlideLook, MediaError> {
+        let rel_of = |part: &str, kind: &str| -> Option<String> {
+            all_rels
+                .get(part)?
+                .iter()
+                .find(|r| r.kind == kind && !r.external)
+                .map(|r| r.target.clone())
+        };
+        let Some(layout) = rel_of(slide, "slideLayout") else {
+            return Ok(SlideLook::default());
+        };
+        if !self.layouts.contains_key(&layout) {
+            let lay = look_scan(archive, &layout, cx)?;
+            let master = rel_of(&layout, "slideMaster");
+            let mas = match &master {
+                Some(m) => match self.masters.get(m) {
+                    Some(m) => m.clone(),
+                    None => {
+                        let s = look_scan(archive, m, cx)?;
+                        self.masters.insert(m.clone(), s.clone());
+                        s
+                    }
+                },
+                None => Rc::default(),
+            };
+            let theme = match master.as_deref().and_then(|m| rel_of(m, "theme")) {
+                Some(t) => self.theme(archive, &t, cx)?,
+                None => Rc::default(),
+            };
+            let parts = LookParts {
+                layout: lay,
+                master: mas,
+                theme,
+            };
+            let look = parts.look(None);
+            cx.hold(64 * (look.scheme.len() + 1))?;
+            self.layouts.insert(layout.clone(), (parts, look));
+        }
+        let Some((parts, look)) = self.layouts.get(&layout).cloned() else {
+            return Ok(SlideLook::default());
+        };
+        // Colours of the slide's own. The map is written after the
+        // content it applies to, so a slide that has one is read twice.
+        let utf16 = data.starts_with(b"\xFF\xFE") || data.starts_with(b"\xFE\xFF");
+        let map = if utf16 || memchr::memmem::find(data, b"overrideClrMapping").is_some() {
+            let mut h = LookScan::default();
+            xml::walk(data, slide, true, cx, &mut h)?;
+            Some(h.clr_map).filter(|m| !m.is_empty())
+        } else {
+            None
+        };
+        let over = match rel_of(slide, "themeOverride") {
+            Some(t) => Some(self.theme(archive, &t, cx)?),
+            None => None,
+        };
+        if map.is_none() && over.is_none() {
+            return Ok(look);
+        }
+        let parts = LookParts {
+            theme: match over {
+                Some(o) => Rc::new(parts.theme.overridden(&o)),
+                None => parts.theme,
+            },
+            ..parts
+        };
+        Ok(parts.look(map.as_ref()))
+    }
 }
 
 /// Profile of the part being read.
@@ -736,8 +868,11 @@ struct OfficeText<'s> {
     shape_fill: Vec<Option<Fill>>,
     /// The slide's own background.
     slide_bg: Option<Fill>,
-    /// The slide's `p:bgRef` names a theme fill style that is not solid.
-    bg_ref_other: bool,
+    /// The colour given to the theme style being read (`p:bgRef`, or
+    /// `a:fillRef` of a shape) and the number of the latter.
+    style_color: Option<Fill>,
+    shape_style: Option<u32>,
+    bg_style: Option<u32>,
     /// Pictures, charts and filled shapes on the slide (text over the
     /// slide background may sit on one of them).
     slide_drawn: bool,
@@ -782,7 +917,9 @@ impl<'s> OfficeText<'s> {
             fill: None,
             shape_fill: Vec::new(),
             slide_bg: None,
-            bg_ref_other: false,
+            style_color: None,
+            shape_style: None,
+            bg_style: None,
             slide_drawn: false,
             like_bg: 0,
             max_out: usize::MAX,
@@ -944,6 +1081,41 @@ impl<'s> OfficeText<'s> {
         self.like_bg = 0;
     }
 
+    /// The fill of theme style `idx` with the colour just read.
+    fn style_fill(&mut self, idx: u32) -> Fill {
+        let color = self.style_color.take().unwrap_or(Fill::Unknown);
+        self.look.theme.style_fill(idx, color, &self.look.scheme)
+    }
+
+    /// End of a shape's `a:fillRef`: the theme style fills a shape that
+    /// has no fill of its own.
+    fn end_shape_style(&mut self) {
+        let Some(idx) = self.shape_style.take() else {
+            return;
+        };
+        if self.shape_fill.last().is_some_and(Option::is_none) {
+            let f = self.style_fill(idx).computed();
+            if f != Fill::Clear {
+                self.set_fill(FillSlot::Shape, f);
+            }
+        }
+    }
+
+    /// End of the slide's `p:bgRef`.
+    fn end_bg_style(&mut self) {
+        let Some(idx) = self.bg_style.take() else {
+            return;
+        };
+        // The plain colour style without a colour: as inherited.
+        if idx == 1001 && self.style_color.is_none() {
+            return;
+        }
+        self.slide_bg = Some(match self.style_fill(idx) {
+            Fill::Clear => Fill::Unknown,
+            f => f,
+        });
+    }
+
     /// Where a fill inside the element at the top of the stack applies.
     fn fill_slot(&self) -> Option<FillSlot> {
         if !matches!(self.profile, Profile::Slide { .. }) {
@@ -953,7 +1125,9 @@ impl<'s> OfficeText<'s> {
         match (parent.ns, parent.local.as_str()) {
             (Ns::A, "rPr") => Some(FillSlot::Run),
             (Ns::P, "spPr") => Some(FillSlot::Shape),
-            (Ns::P, "bgPr" | "bgRef") => Some(FillSlot::Background),
+            (Ns::P, "bgPr") => Some(FillSlot::Background),
+            (Ns::P, "bgRef") => Some(FillSlot::StyleColor),
+            (Ns::A, "fillRef") if self.shape_style.is_some() => Some(FillSlot::StyleColor),
             _ => None,
         }
     }
@@ -969,8 +1143,8 @@ impl<'s> OfficeText<'s> {
                     self.slide_drawn = true;
                 }
             }
-            FillSlot::Background if !self.bg_ref_other => self.slide_bg = Some(f),
-            FillSlot::Background => {}
+            FillSlot::Background => self.slide_bg = Some(f),
+            FillSlot::StyleColor => self.style_color = Some(f),
         }
     }
 }
@@ -1106,21 +1280,18 @@ impl Handler for OfficeText<'_> {
         match (e.ns, e.local) {
             (Ns::P, "sp") => self.shape_fill.push(None),
             (Ns::P, "pic" | "graphicFrame") => self.slide_drawn = true,
-            // A theme fill style on a shape without its own fill.
-            (Ns::A, "fillRef") if self.in_elem(Ns::P, "style") => {
-                if e.attr("idx").is_some_and(|v| v != "0") {
-                    if let Some(top) = self.shape_fill.last_mut() {
-                        if top.is_none() {
-                            *top = Some(Fill::Unknown);
-                            self.slide_drawn = true;
-                        }
-                    }
-                }
+            (Ns::A, "fillRef")
+                if self
+                    .stack
+                    .last()
+                    .is_some_and(|f| f.ns == Ns::P && f.local == "style") =>
+            {
+                self.shape_style = e.attr("idx").map(style_index);
+                self.style_color = None;
             }
-            // Only the first background fill style of a theme is solid.
-            (Ns::P, "bgRef") if e.attr("idx") != Some("1001") => {
-                self.slide_bg = Some(Fill::Unknown);
-                self.bg_ref_other = true;
+            (Ns::P, "bgRef") => {
+                self.bg_style = Some(e.attr("idx").map_or(u32::MAX, style_index));
+                self.style_color = None;
             }
             _ => {}
         }
@@ -1203,11 +1374,13 @@ impl Handler for OfficeText<'_> {
         if self.fill.as_mut().is_some_and(|(_, f)| f.end()) {
             if let Some((slot, f)) = self.fill.take() {
                 if let Some(f) = f.finish() {
-                    self.set_fill(slot, f.resolve(&self.look.scheme));
+                    self.set_fill(slot, f.resolve(&self.look.scheme, Fill::Unknown));
                 }
             }
         }
         match (ns, local) {
+            (Ns::A, "fillRef") => self.end_shape_style(),
+            (Ns::P, "bgRef") => self.end_bg_style(),
             (Ns::W, "rPr") => self.in_rpr = false,
             (Ns::W, "pPr") => self.in_ppr = false,
             (Ns::W, "tcPr") => self.in_tcpr = false,
@@ -1438,11 +1611,24 @@ fn office_text(
         return Ok((String::new(), 0));
     };
     let data = archive.read(i, cx)?;
+    part_text(&data, part, location, profile, styles, look, cx)
+}
+
+/// [`office_text`] of a part already read.
+fn part_text(
+    data: &[u8],
+    part: &str,
+    location: String,
+    profile: Profile,
+    styles: &Styles,
+    look: SlideLook,
+    cx: &mut Ctx<'_>,
+) -> Result<(String, usize), MediaError> {
     let mut h = OfficeText::new(part, location, profile, styles);
     h.max_out = cx.text_room();
     h.slide_drawn = look.drawn;
     h.look = look;
-    xml::walk(&data, part, true, cx, &mut h)?;
+    xml::walk(data, part, true, cx, &mut h)?;
     h.finish_slide(cx);
     cx.use_text(h.out.len());
     Ok((h.out, h.deleted_chars))
@@ -2392,7 +2578,7 @@ pub(crate) fn extract(
                 cx: pres.size.0,
                 cy: pres.size.1,
             };
-            let mut looks: HashMap<String, SlideLook> = HashMap::new();
+            let mut looks = Looks::default();
             for (n, rid) in pres.ids.iter().enumerate() {
                 cx.deadline.check("document:slide")?;
                 let Some(target) = main_rels
@@ -2405,17 +2591,24 @@ pub(crate) fn extract(
                 if !done.insert(target.to_ascii_lowercase()) {
                     continue;
                 }
-                let look = slide_look(archive, &all_rels, &target, &mut looks, cx)?;
                 let page = Some(n as u32 + 1);
-                let (t, _) = office_text(
-                    archive,
-                    &target,
-                    format!("slide {}", n + 1),
-                    profile,
-                    &empty_styles,
-                    look.clone(),
-                    cx,
-                )?;
+                let t = match archive.find(&target) {
+                    Some(i) => {
+                        let data = archive.read(i, cx)?;
+                        let look = looks.slide(archive, &all_rels, &target, &data, cx)?;
+                        part_text(
+                            &data,
+                            &target,
+                            format!("slide {}", n + 1),
+                            profile,
+                            &empty_styles,
+                            look,
+                            cx,
+                        )?
+                        .0
+                    }
+                    None => String::new(),
+                };
                 sections.push(Section::text(
                     format!("slide {}", n + 1),
                     t,

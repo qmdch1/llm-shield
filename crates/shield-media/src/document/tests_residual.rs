@@ -384,7 +384,7 @@ fn odf_tracked_deletions_are_signalled() {
 
 const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const P_NS: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
-const A_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+pub(super) const A_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 const R_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
 #[test]

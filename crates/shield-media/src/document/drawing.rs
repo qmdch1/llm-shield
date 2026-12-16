@@ -7,7 +7,8 @@
 use std::collections::HashMap;
 
 use super::ooxml::{hex_color, luminance};
-use super::xml::{Ns, Start};
+use super::xml::{Handler, Ns, Start};
+use super::Ctx;
 
 pub(super) type Rgb = (u8, u8, u8);
 /// Theme colours by scheme name (after the colour map).
@@ -15,6 +16,11 @@ pub(super) type Scheme = HashMap<String, Rgb>;
 
 /// Colour transforms read on one colour. Editors write at most a handful.
 const MAX_OPS: usize = 64;
+/// Transforms on one colour of a theme style. The style is resolved again
+/// for every shape that names it, so the bound is lower.
+const MAX_STYLE_OPS: usize = 8;
+/// Fill styles read from each list of a theme (Office writes three).
+const MAX_STYLES: usize = 64;
 
 /// A DrawingML fill as far as the text-colour check needs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -27,6 +33,16 @@ pub(super) enum Fill {
     Derived(Rgb),
     /// A gradient, picture or pattern, or a colour Shield does not resolve.
     Unknown,
+}
+
+impl Fill {
+    /// The same fill as a computed one (see [`coloured_like`]).
+    pub(super) fn computed(self) -> Self {
+        match self {
+            Fill::Solid(c) => Fill::Derived(c),
+            other => other,
+        }
+    }
 }
 
 /// Whether text of colour `text` disappears on `under`: the two differ by
@@ -355,10 +371,17 @@ impl ColorSpec {
         }
     }
 
-    pub(super) fn resolve(&self, scheme: &Scheme) -> Fill {
+    /// The colour with theme colours `scheme`; `ph` stands for the
+    /// placeholder colour of a theme style ([`Fill::Unknown`] elsewhere).
+    fn resolve(&self, scheme: &Scheme, ph: Fill) -> Fill {
         let (rgb, computed) = match &self.base {
             Base::Rgb(c) => (*c, false),
             Base::Computed(c) => (*c, true),
+            Base::Scheme(n) if n == "phClr" => match ph {
+                Fill::Solid(c) => (c, false),
+                Fill::Derived(c) => (c, true),
+                Fill::Clear | Fill::Unknown => return Fill::Unknown,
+            },
             Base::Scheme(n) => match scheme.get(n) {
                 Some(c) => (*c, false),
                 None => return Fill::Unknown,
@@ -389,11 +412,28 @@ pub(super) enum FillSpec {
 }
 
 impl FillSpec {
-    pub(super) fn resolve(&self, scheme: &Scheme) -> Fill {
+    /// See [`ColorSpec::resolve`].
+    pub(super) fn resolve(&self, scheme: &Scheme, ph: Fill) -> Fill {
         match self {
             FillSpec::Clear => Fill::Clear,
-            FillSpec::Color(c) => c.resolve(scheme),
+            FillSpec::Color(c) => c.resolve(scheme, ph),
             FillSpec::Other => Fill::Unknown,
+        }
+    }
+
+    /// The fill as part of a style that is resolved once per use.
+    fn bounded(self) -> Self {
+        match self {
+            FillSpec::Color(c) if c.ops.len() > MAX_STYLE_OPS => FillSpec::Other,
+            other => other,
+        }
+    }
+
+    /// Estimated bytes held.
+    pub(super) fn held(&self) -> usize {
+        match self {
+            FillSpec::Color(c) => 128 + c.ops.len() * size_of::<Op>(),
+            _ => 64,
         }
     }
 }
@@ -474,6 +514,150 @@ impl FillReader {
     }
 }
 
+/// What the colour check needs of a theme part (or theme override): its
+/// colours by name and its fill styles.
+#[derive(Debug, Default)]
+pub(super) struct Theme {
+    pub colors: Scheme,
+    /// `a:fillStyleLst`: styles 1 and up.
+    fills: Vec<FillSpec>,
+    /// `a:bgFillStyleLst`: styles 1001 and up.
+    bg_fills: Vec<FillSpec>,
+}
+
+impl Theme {
+    /// The fill of style `idx` (an `idx` attribute of `a:fillRef` or
+    /// `p:bgRef`) with placeholder colour `ph`.
+    pub(super) fn style_fill(&self, idx: u32, ph: Fill, scheme: &Scheme) -> Fill {
+        let spec = match idx {
+            0 | 1000 => return Fill::Clear,
+            1..=999 => self.fills.get(idx as usize - 1),
+            // The first background style of every Office theme is the
+            // plain colour.
+            1001 if self.bg_fills.is_empty() => return ph,
+            _ => self.bg_fills.get(idx as usize - 1001),
+        };
+        spec.map_or(Fill::Unknown, |s| s.resolve(scheme, ph))
+    }
+
+    /// This theme with what `over` (a theme override) defines in its place.
+    pub(super) fn overridden(&self, over: &Theme) -> Theme {
+        let pick = |a: &Vec<FillSpec>, b: &Vec<FillSpec>| if b.is_empty() { a } else { b }.clone();
+        Theme {
+            colors: if over.colors.is_empty() {
+                &self.colors
+            } else {
+                &over.colors
+            }
+            .clone(),
+            fills: pick(&self.fills, &over.fills),
+            bg_fills: pick(&self.bg_fills, &over.bg_fills),
+        }
+    }
+
+    /// Estimated bytes held.
+    pub(super) fn held(&self) -> usize {
+        self.colors.len() * 64
+            + self
+                .fills
+                .iter()
+                .chain(&self.bg_fills)
+                .map(FillSpec::held)
+                .sum::<usize>()
+    }
+}
+
+/// The number of an `idx` attribute; one that is none names no style.
+pub(super) fn style_index(v: &str) -> u32 {
+    v.trim().parse().unwrap_or(u32::MAX)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StyleList {
+    Fills,
+    BgFills,
+}
+
+/// Reads a theme part into a [`Theme`].
+#[derive(Debug, Default)]
+pub(super) struct ThemeScan {
+    pub theme: Theme,
+    /// Scheme colour being read.
+    color: Option<String>,
+    list: Option<StyleList>,
+    /// The list holds something that is no fill: the numbers of its
+    /// styles are not certain.
+    broken: bool,
+    /// The fill or colour being read.
+    reader: Option<FillReader>,
+}
+
+impl Handler for ThemeScan {
+    fn start(&mut self, e: &Start<'_>, _cx: &mut Ctx<'_>) {
+        if let Some(r) = &mut self.reader {
+            r.start(e);
+            return;
+        }
+        match (e.ns, e.local) {
+            (Ns::A, "fillStyleLst") => self.list = Some(StyleList::Fills),
+            (Ns::A, "bgFillStyleLst") => self.list = Some(StyleList::BgFills),
+            (
+                Ns::A,
+                "dk1" | "lt1" | "dk2" | "lt2" | "accent1" | "accent2" | "accent3" | "accent4"
+                | "accent5" | "accent6" | "hlink" | "folHlink",
+            ) if self.list.is_none() => self.color = Some(e.local.to_string()),
+            _ if self.list.is_some() || self.color.is_some() => {
+                self.reader = FillReader::open(e);
+                self.broken |= self.list.is_some() && self.reader.is_none();
+            }
+            _ => {}
+        }
+    }
+
+    fn end(&mut self, ns: Ns, local: &str, _cx: &mut Ctx<'_>) {
+        if let Some(r) = &mut self.reader {
+            if !r.end() {
+                return;
+            }
+            let spec = self.reader.take().and_then(FillReader::finish);
+            if let Some(list) = self.list {
+                let list = match list {
+                    StyleList::Fills => &mut self.theme.fills,
+                    StyleList::BgFills => &mut self.theme.bg_fills,
+                };
+                if list.len() < MAX_STYLES {
+                    list.push(spec.map_or(FillSpec::Other, FillSpec::bounded));
+                }
+            } else if let (Some(name), Some(spec)) = (self.color.take(), spec) {
+                // The first colour scheme is the theme's; others are
+                // alternatives it carries along.
+                if let Fill::Solid(c) | Fill::Derived(c) =
+                    spec.resolve(&Scheme::new(), Fill::Unknown)
+                {
+                    self.theme.colors.entry(name).or_insert(c);
+                }
+            }
+            return;
+        }
+        match (ns, local) {
+            (Ns::A, "fillStyleLst" | "bgFillStyleLst") => {
+                let list = match self.list.take() {
+                    Some(StyleList::Fills) => &mut self.theme.fills,
+                    Some(StyleList::BgFills) => &mut self.theme.bg_fills,
+                    None => return,
+                };
+                if std::mem::take(&mut self.broken) {
+                    *list = vec![FillSpec::Other];
+                }
+            }
+            (Ns::A, l) if self.color.as_deref() == Some(l) => self.color = None,
+            _ => {}
+        }
+    }
+
+    fn text(&mut self, _: &str, _: &mut Ctx<'_>) {}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,7 +667,7 @@ mod tests {
             base: Base::Rgb(hex_color(base).expect("hex")),
             ops: ops.iter().map(|&(kind, v)| Op { kind, v }).collect(),
         };
-        spec.resolve(&Scheme::new())
+        spec.resolve(&Scheme::new(), Fill::Unknown)
     }
 
     fn near(base: &str, ops: &[(OpKind, f64)], want: &str) {
