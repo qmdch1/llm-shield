@@ -3163,6 +3163,11 @@ fn shell_writes_in(cmd: &str, depth: u8, parent: &Env, fx: &mut Effects) {
             }
         }
     }
+    if env.vars != parent.vars {
+        let mut assigned = parent.clone();
+        assigned.vars = env.vars.clone();
+        dotnet_file_calls(cmd, &assigned, fx);
+    }
     for b in &subs {
         shell_writes_in(b, depth + 1, &env, fx);
     }
@@ -3497,6 +3502,9 @@ fn eval_words(
         "7z" | "7za" | "7zr" | "7zz" | "7zzs" => sevenzip_cmd(rest, env, fx),
         "cpio" => cpio_cmd(rest, env, io, fx),
         "expand-archive" => expand_archive(rest, env, fx),
+        "jar" | "fastjar" => jar_cmd(rest, env, fx),
+        "pax" => pax_cmd(rest, env, io, fx),
+        p if p == "ar" || p == "gar" || p.ends_with("-ar") => ar_cmd(rest, env, fx),
         p if DECOMPRESSORS.contains(&p) => decompress_cmd(p, rest, env, fx),
         "dd" => rest
             .iter()
@@ -3824,41 +3832,90 @@ const MAX_DOTNET_ARGS: usize = 64 * 1024;
 /// subshell).
 fn dotnet_file_calls(cmd: &str, env: &Env, fx: &mut Effects) {
     let lower = cmd.to_ascii_lowercase();
-    for (n, (at, m)) in lower.match_indices("io.file]::").enumerate() {
+    let mut calls: Vec<(usize, bool)> = Vec::new();
+    for (class, archive) in [
+        ("io.file]::", false),
+        ("zipfile]::", true),
+        ("zipfileextensions]::", true),
+        ("tarfile]::", true),
+    ] {
+        for (at, m) in lower.match_indices(class) {
+            calls.push((at + m.len(), archive));
+        }
+    }
+    calls.sort();
+    for (n, (at, archive)) in calls.into_iter().enumerate() {
         if n == MAX_DOTNET_CALLS {
             fx.unscanned(format!("more than {MAX_DOTNET_CALLS} .NET file calls"));
             return;
         }
-        let call = &cmd[at + m.len()..];
+        let call = &cmd[at..];
         let Some(open) = call.find('(') else { continue };
         let method = call[..open].trim().to_ascii_lowercase();
-        let which = match method.as_str() {
-            "writealltext" | "writealllines" | "writeallbytes" | "appendalltext"
-            | "appendalllines" | "create" | "createtext" | "appendtext" | "openwrite"
-            | "createsymboliclink" => 0,
-            "copy" | "move" | "replace" => 1,
+        // The argument that names what is written, and whether it is a
+        // directory that receives unknown files.
+        let (which, into) = match (archive, method.trim_end_matches("async")) {
+            (
+                false,
+                "writealltext" | "writealllines" | "writeallbytes" | "appendalltext"
+                | "appendalllines" | "create" | "createtext" | "appendtext" | "openwrite"
+                | "createsymboliclink",
+            ) => (0, false),
+            (false, "copy" | "move" | "replace") => (1, false),
+            (true, "extracttodirectory") => (1, true),
+            (true, "extracttofile" | "createfromdirectory") => (1, false),
             _ => continue,
         };
-        // Arguments up to the closing `)`, split at commas outside quotes.
+        // Arguments up to the closing `)`, split at commas outside quotes
+        // and inner parentheses.
         let mut args = vec![String::new()];
         let mut quote: Option<char> = None;
+        let mut inner = 0usize;
         for c in call[open + 1..].chars().take(MAX_DOTNET_ARGS) {
             match (quote, c) {
                 (Some(q), c) if c == q => quote = None,
                 (Some(_), c) => args.last_mut().expect("one").push(c),
                 (None, '\'' | '"') => quote = Some(c),
-                (None, ')') => break,
-                (None, ',') => args.push(String::new()),
+                (None, ')') if inner == 0 => break,
+                (None, ',') if inner == 0 => args.push(String::new()),
+                (None, '(' | ')') => {
+                    inner = if c == '(' { inner + 1 } else { inner - 1 };
+                    args.last_mut().expect("one").push(c);
+                }
                 (None, c) => args.last_mut().expect("one").push(c),
             }
             if args.len() > which + 1 {
                 break;
             }
         }
-        if let Some(p) = args.get(which).map(|a| a.trim()).filter(|p| !p.is_empty()) {
-            push_target(fx, env, p);
+        let Some(p) = args.get(which).map(|a| a.trim()).filter(|p| !p.is_empty()) else {
+            continue;
+        };
+        let p = dotnet_path(p, env);
+        if into {
+            unknown_into(fx, env, &p);
+        } else {
+            push_expanded(fx, env, &p);
         }
     }
+}
+
+/// A path argument of a .NET call (quotes removed), expanded: text, `(Join-Path
+/// A B)` or `[IO.Path]::Combine(A, B)`.
+fn dotnet_path(p: &str, env: &Env) -> String {
+    if let Some(v) = p.strip_prefix('(') {
+        let v = v.split(')').next().unwrap_or(v);
+        let words: Vec<String> = v.split_whitespace().map(str::to_string).collect();
+        return ps_value(&words, env);
+    }
+    let l = p.to_ascii_lowercase();
+    if let Some(i) = l.find("]::combine(") {
+        let v = &p[i + "]::combine(".len()..];
+        let v = v.split(')').next().unwrap_or(v);
+        let parts: Vec<String> = v.split(',').map(|a| expand(a.trim(), env)).collect();
+        return parts.join("/");
+    }
+    expand(p, env)
 }
 
 /// A PowerShell parameter: the word after one of `names` (lower-case; also
@@ -5636,6 +5693,7 @@ fn tar_cmd(rest: &[String], depth: u8, env: &Env, fx: &mut Effects) {
     let mut archive: Option<String> = None;
     let mut members: Vec<String> = Vec::new();
     let mut cmds: Vec<String> = Vec::new();
+    let mut renames: Vec<String> = Vec::new();
     let mut ends = false;
     let mut it = rest.iter();
     let mut first = true;
@@ -5671,7 +5729,7 @@ fn tar_cmd(rest: &[String], depth: u8, env: &Env, fx: &mut Effects) {
                 "file" => archive = value(),
                 "transform" | "xform" => {
                     renamed = true;
-                    value();
+                    renames.extend(value().iter().flat_map(|v| renamed_members(v)));
                 }
                 "to-command" | "use-compress-program" | "rsh-command" => cmds.extend(value()),
                 "checkpoint-action" => {
@@ -5734,6 +5792,9 @@ fn tar_cmd(rest: &[String], depth: u8, env: &Env, fx: &mut Effects) {
     }
     if extract && !stdout {
         extract_into(fx, env, &dirs, &members, renamed);
+        if !renames.is_empty() {
+            extract_into(fx, env, &dirs, &renames, false);
+        }
         if absolute && (members.is_empty() || renamed) {
             unknown_into(fx, env, "/");
         }
@@ -5905,6 +5966,231 @@ fn cpio_cmd(rest: &[String], env: &Env, io: &Io, fx: &mut Effects) {
             }
             None => extract_into(fx, env, std::slice::from_ref(dest), &[], true),
         }
+    }
+}
+
+/// The names a rename expression gives to extracted files (`pax -s
+/// ,OLD,NEW,`, `tar --transform 's,OLD,NEW,'`): the replacement, also with
+/// an unknown rest when it ends as a directory. Matched text (`&`, `\1`) is
+/// unknown.
+fn renamed_members(expr: &str) -> Vec<String> {
+    let c: Vec<char> = expr.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while out.len() < 16 {
+        while c.get(i).is_some_and(|x| *x == ';' || x.is_whitespace()) {
+            i += 1;
+        }
+        if c.get(i) == Some(&'s') {
+            i += 1;
+        }
+        let Some(&d) = c.get(i).filter(|d| !d.is_alphanumeric()) else {
+            break;
+        };
+        i += 1;
+        while i < c.len() && c[i] != d {
+            i += if c[i] == '\\' { 2 } else { 1 };
+        }
+        i += 1;
+        let mut new = String::new();
+        while i < c.len() && c[i] != d {
+            match c[i] {
+                '&' => new.push(UNKNOWN),
+                '\\' => {
+                    i += 1;
+                    match c.get(i) {
+                        Some(x) if x.is_ascii_digit() => new.push(UNKNOWN),
+                        Some(x) if !x.is_alphabetic() => new.push(*x),
+                        _ => {}
+                    }
+                }
+                x => new.push(x),
+            }
+            i += 1;
+        }
+        if new.ends_with('/') {
+            out.push(format!("{new}{UNKNOWN}"));
+        }
+        if !new.is_empty() {
+            out.push(new);
+        }
+        // Flags, up to the next expression.
+        while i < c.len() && c[i] != ';' {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// `jar x` (`xf`, `-xf`, `--extract`) extracts into the `cd` directory or
+/// `-C DIR` / `--dir DIR`; `c` / `u` write the `f` archive.
+fn jar_cmd(rest: &[String], env: &Env, fx: &mut Effects) {
+    let (mut extract, mut create) = (false, false);
+    let mut dirs: Vec<String> = Vec::new();
+    let mut archive: Option<String> = None;
+    let mut members: Vec<String> = Vec::new();
+    let mut it = rest.iter();
+    let mut first = true;
+    while let Some(w) = it.next() {
+        let first = std::mem::take(&mut first);
+        if let Some(l) = w.strip_prefix("--") {
+            let (name, val) = match l.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (l, None),
+            };
+            match name {
+                "extract" => extract = true,
+                "create" | "update" => create = true,
+                "file" => archive = val.or_else(|| it.next().cloned()),
+                "dir" => dirs.extend(val.or_else(|| it.next().cloned())),
+                "manifest" | "main-class" | "module-version" | "hash-modules" | "module-path"
+                | "release" | "date"
+                    if val.is_none() =>
+                {
+                    it.next();
+                }
+                _ => {}
+            }
+        } else if w == "-C" {
+            dirs.extend(it.next().cloned());
+        } else if first || (w.starts_with('-') && w.len() > 1) {
+            // The values follow in the order of their letters.
+            for c in w.chars() {
+                match c {
+                    'x' => extract = true,
+                    'c' | 'u' => create = true,
+                    'f' => archive = it.next().cloned(),
+                    'm' | 'e' => {
+                        it.next();
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            members.push(w.clone());
+        }
+    }
+    if create {
+        if let Some(a) = &archive {
+            push_target(fx, env, a);
+        }
+    } else if extract {
+        let listed = members.iter().any(|m| m.starts_with('@'));
+        extract_into(fx, env, &dirs, &members, listed);
+    }
+}
+
+/// `ar x ARCHIVE [MEMBER...]` extracts into the `cd` directory or
+/// `--output DIR`; `ar r` / `ar q` write ARCHIVE.
+fn ar_cmd(rest: &[String], env: &Env, fx: &mut Effects) {
+    let mut op = String::new();
+    let mut dirs: Vec<String> = Vec::new();
+    let mut ops: Vec<String> = Vec::new();
+    let mut it = rest.iter();
+    while let Some(w) = it.next() {
+        if let Some(d) = w.strip_prefix("--output=") {
+            dirs.push(d.to_string());
+        } else if w == "--output" {
+            dirs.extend(it.next().cloned());
+        } else if w == "--plugin" || w == "--target" {
+            it.next();
+        } else if w.starts_with("--") {
+        } else if let Some(o) = w.strip_prefix('-') {
+            op.push_str(o);
+        } else if op.is_empty() {
+            op = w.clone();
+        } else {
+            ops.push(w.clone());
+        }
+    }
+    // Before the archive: the member a position refers to, a count.
+    let skip = usize::from(op.contains(['a', 'b', 'i'])) + usize::from(op.contains('N'));
+    let Some((archive, members)) = ops.get(skip..).and_then(<[String]>::split_first) else {
+        return;
+    };
+    if op.contains('x') {
+        extract_into(fx, env, &dirs, members, false);
+    } else if op.contains(['r', 'q']) {
+        push_target(fx, env, archive);
+    }
+}
+
+/// `pax -r [PATTERN...]` extracts into the `cd` directory the members
+/// matching the patterns (`-c`: the others; `-s` renames them, `-o path=`
+/// names them); `pax -rw [FILE...] DIR` copies the files, or those named on
+/// its input, into DIR; `pax -w -f FILE` writes FILE.
+fn pax_cmd(rest: &[String], env: &Env, io: &Io, fx: &mut Effects) {
+    let (mut read, mut write, mut others) = (false, false, false);
+    let mut archive: Option<String> = None;
+    let mut renames: Vec<String> = Vec::new();
+    let mut ops: Vec<String> = Vec::new();
+    let mut ends = false;
+    let mut it = rest.iter();
+    while let Some(w) = it.next() {
+        if ends || !w.starts_with('-') || w.len() < 2 {
+            ops.push(w.clone());
+            continue;
+        }
+        if w == "--" {
+            ends = true;
+            continue;
+        }
+        let letters: Vec<char> = w.chars().skip(1).collect();
+        for (k, &c) in letters.iter().enumerate() {
+            match c {
+                'r' => read = true,
+                'w' => write = true,
+                'c' => others = true,
+                'b' | 'f' | 'o' | 'p' | 's' | 'x' | 'B' | 'E' | 'G' | 'N' | 'T' | 'U' => {
+                    let glued: String = letters[k + 1..].iter().collect();
+                    let v = if glued.is_empty() {
+                        it.next().cloned()
+                    } else {
+                        Some(glued)
+                    };
+                    match (c, v) {
+                        ('f', v) => archive = v,
+                        ('s', Some(v)) => renames.extend(renamed_members(&v)),
+                        ('o', Some(v)) => renames.extend(
+                            v.split(',')
+                                .filter_map(|o| o.trim().strip_prefix("path"))
+                                .filter_map(|o| o.trim_start_matches(':').strip_prefix('='))
+                                .map(str::to_string),
+                        ),
+                        _ => {}
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    match (read, write) {
+        (true, false) => {
+            let named = if others { &[][..] } else { &ops[..] };
+            let unknown = named.is_empty() || !renames.is_empty();
+            renames.extend_from_slice(named);
+            extract_into(fx, env, &[], &renames, unknown);
+        }
+        (true, true) => {
+            let Some((dir, files)) = ops.split_last() else {
+                return;
+            };
+            let unknown = !renames.is_empty();
+            if !files.is_empty() {
+                renames.extend_from_slice(files);
+            } else if let Some(names) = &io.stdin {
+                let names = names.lines().map(str::trim).filter(|l| !l.is_empty());
+                renames.extend(names.map(str::to_string));
+            }
+            extract_into(fx, env, std::slice::from_ref(dir), &renames, unknown);
+        }
+        (false, true) => {
+            if let Some(a) = &archive {
+                push_target(fx, env, a);
+            }
+        }
+        (false, false) => {}
     }
 }
 
