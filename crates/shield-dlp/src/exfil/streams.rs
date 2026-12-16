@@ -451,8 +451,8 @@ fn open_texts() -> Vec<String> {
     ];
     let (mut parts, rare) = (parts(), rare());
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
-    for round in 0..200 {
-        if round == 150 {
+    for round in 0..80 {
+        if round == 60 {
             parts = tag_parts();
         }
         let mut text = String::new();

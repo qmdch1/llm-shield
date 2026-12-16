@@ -141,6 +141,13 @@ pub struct SanitizeScanner {
     /// link; `None`: released). The text released can end between the two:
     /// the hit stands.
     decided: Vec<(Option<usize>, Hit)>,
+    /// The tags of the last scan that were read: start, end, and whether
+    /// there was a hit. What starts inside one that ends in the same place,
+    /// or that had a hit, is not read again.
+    read: Vec<(usize, usize, bool)>,
+    /// The same of the tags that start in released text: no tag is read
+    /// before the first offset, nor one that ends at the second.
+    done: (usize, usize),
 }
 
 /// The end of a `javascript:`-like scheme at the start of `s` (its `:`
@@ -210,6 +217,15 @@ impl Scanner for SanitizeScanner {
             }
             keep
         });
+        for &(_, end, hit) in self.read.iter().filter(|t| t.0 < n) {
+            if hit {
+                self.done.0 = self.done.0.max(end);
+            } else {
+                self.done.1 = end;
+            }
+        }
+        self.read.clear();
+        self.done = (self.done.0.saturating_sub(n), self.done.1.saturating_sub(n));
     }
 
     fn scan(&mut self, buf: &str, from: usize, final_: bool) -> Scan {
@@ -264,8 +280,9 @@ impl Scanner for SanitizeScanner {
         // at the same `>`: their attributes are a suffix of its own.
         let markers = QuoteMarkers::new(buf, from, self.lines, final_);
         let mut tags = TagFinder::with_markers(buf, &markers);
-        let mut clean_to: Option<usize> = None;
-        let mut pos = from;
+        self.read.clear();
+        let mut clean_to = Some(self.done.1).filter(|&e| e > 0).map(|e| from + e);
+        let mut pos = from + self.done.0;
         while let Some(t) = tags.next_from(pos) {
             if clean_to == Some(t.end) || !tag_closes_in_time(buf, &t) {
                 pos = t.start + 1;
@@ -306,9 +323,11 @@ impl Scanner for SanitizeScanner {
                 &mut local,
             );
             if local.is_empty() {
+                self.read.push((t.start - from, t.end - from, false));
                 clean_to = Some(t.end);
                 pos = t.start + 1;
             } else {
+                self.read.push((t.start - from, t.end - from, true));
                 inner.extend(local.into_iter().map(|h| (t.start, h)));
                 pos = t.end;
             }
@@ -408,6 +427,8 @@ pub fn factory(
             links: Destinations::default(),
             tags: OpenTags::new(Want::Scripts),
             decided: Vec::new(),
+            read: Vec::new(),
+            done: (0, 0),
         }))
     })
 }
@@ -557,6 +578,16 @@ mod tests {
             assert_eq!(v.findings.len(), n, "{text}");
             assert!(!v.text.contains("run(1)"), "{}", v.text);
         }
+    }
+
+    /// Tags inside a tag with a hit are not read on their own, also when its
+    /// start is sent before its end.
+    #[test]
+    fn tags_inside_a_flagged_tag() {
+        let words = "word ".repeat(40);
+        // (the inner tag would end later)
+        let text = format!("<p title=\"{words}<i onclick=\")run(1)\n> <b title=\"x> {words}");
+        assert_eq!(sanitized(&text).findings.len(), 1);
     }
 
     /// An attribute that holds the start of another one.
