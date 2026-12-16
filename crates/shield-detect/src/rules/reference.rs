@@ -72,11 +72,11 @@ impl<'a> Reference<'a> {
         };
         // `core`: the phrase itself, where the match also holds what ends it.
         let usable = |r: &Rule, s: &Range<usize>, core: &Range<usize>| -> Option<Frame> {
-            if r.suppressed(text, s) {
+            if r.suppressed(text, s)? {
                 return None;
             }
             Some(Frame {
-                damped: allow_damp && r.damped(text, s),
+                damped: allow_damp && r.damped(text, s)?,
                 mention: !r.keep_quoted && quotes.is_mention(core),
             })
         };

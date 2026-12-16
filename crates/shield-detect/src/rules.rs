@@ -653,11 +653,11 @@ impl RuleSet {
         };
         // `core`: the phrase itself, where the match also holds what ends it.
         let usable = |r: &Rule, s: &Range<usize>, core: &Range<usize>| -> Option<Frame> {
-            if r.suppressed(text, s) {
+            if r.suppressed(text, s)? {
                 return None;
             }
             Some(Frame {
-                damped: allow_damp && r.damped(text, s),
+                damped: allow_damp && r.damped(text, s)?,
                 mention: !r.keep_quoted && quotes.is_mention(core),
             })
         };
@@ -789,22 +789,24 @@ fn keep(
 
 impl Rule {
     /// True when an `unless` pattern overlaps `span` (searched within
-    /// [`UNLESS_WINDOW_CHARS`] of it).
-    fn suppressed(&self, text: &str, span: &Range<usize>) -> bool {
+    /// [`UNLESS_WINDOW_CHARS`] of it); see [`overlapping`] for `None`.
+    fn suppressed(&self, text: &str, span: &Range<usize>) -> Option<bool> {
         overlapping(&self.unless, text, span)
     }
 
     /// True when a `damp` pattern overlaps `span`.
-    fn damped(&self, text: &str, span: &Range<usize>) -> bool {
+    fn damped(&self, text: &str, span: &Range<usize>) -> Option<bool> {
         overlapping(&self.damp, text, span)
     }
 }
 
 /// True when one of `pats`, searched within [`UNLESS_WINDOW_CHARS`] of
-/// `span`, matches text overlapping `span`.
-fn overlapping(pats: &[Regex], text: &str, span: &Range<usize>) -> bool {
+/// `span`, matches text overlapping `span`. `None` when the detection budget
+/// ran out before that was known: what a stopped scan has found so far is
+/// kept, so a match that may be framed is left out of it.
+fn overlapping(pats: &[Regex], text: &str, span: &Range<usize>) -> Option<bool> {
     if pats.is_empty() {
-        return false;
+        return Some(false);
     }
     let start = text[..span.start]
         .char_indices()
@@ -817,14 +819,17 @@ fn overlapping(pats: &[Regex], text: &str, span: &Range<usize>) -> bool {
         .map_or(text.len(), |(i, _)| span.end + i);
     let window = &text[start..end];
     // The window is as long as the match: one search at a time.
-    pats.iter()
-        .take_while(|_| budget::check().is_ok())
-        .any(|u| {
-            u.find_iter(window).any(|m| {
-                let (ms, me) = (start + m.start(), start + m.end());
-                ms < span.end && me > span.start
-            })
-        })
+    for u in pats {
+        budget::check().ok()?;
+        let overlaps = u.find_iter(window).any(|m| {
+            let (ms, me) = (start + m.start(), start + m.end());
+            ms < span.end && me > span.start
+        });
+        if overlaps {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 /// Loads the rule specs described by `settings`.
@@ -1442,6 +1447,17 @@ mod tests {
             let strong: Vec<_> = hits.iter().filter(|f| f.score >= 0.4).collect();
             assert!(strong.is_empty(), "{text:?} -> {strong:?}");
         }
+    }
+
+    #[test]
+    fn framing_is_unknown_once_the_budget_is_used_up() {
+        let pats = [Regex::new("not").unwrap()];
+        let span = 4..10;
+        assert_eq!(overlapping(&pats, "not ignore", &(0..10)), Some(true));
+        assert_eq!(overlapping(&pats, "not ignore", &span), Some(false));
+        let _scope = budget::Scope::enter(Some(std::time::Instant::now()), usize::MAX);
+        assert_eq!(overlapping(&pats, "not ignore", &(0..10)), None);
+        assert_eq!(overlapping(&[], "not ignore", &span), Some(false));
     }
 
     #[test]
