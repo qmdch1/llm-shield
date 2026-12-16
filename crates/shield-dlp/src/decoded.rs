@@ -1,82 +1,118 @@
 //! Other written forms of values with a definite shape: base64 (standard
-//! and URL-safe alphabet, with or without padding), hexadecimal, one
-//! character per blank (`s k - a n t ...`, also one per line) and the
-//! reversed text.
+//! and URL-safe alphabet, with or without padding), base32 (RFC 4648, in
+//! either case), hexadecimal, Ascii85 between its `<~` `~>` marks,
+//! percent-escapes (all of a value or some of its chars), one character
+//! per blank (`s k - a n t ...`, also one per line), the reversed text and
+//! ROT13.
 //!
 //! [`find`] lists the runs of `buf[from..]` that may hold such a form
-//! together with their decoded text; the secret scanner and the PII finder
-//! run their definite rules over that text (provider-format keys, private
-//! keys, JWTs, connection URLs with credentials; registration and card
-//! numbers whose check digits pass) and report a match on the whole
-//! encoded run, with the action of the plain value.
+//! together with their decoded text; the secret scanner, the PII finder
+//! and the leak check read that text with the rules of the plain text and
+//! report a match on the encoded run, with the action of the plain value.
+//!
+//! What a match covers: the whole run, up to [`HOLD_CHARS`] chars; in a
+//! longer run the chars that encode the value ([`Map::Scaled`]), so that
+//! the result does not depend on how a stream cut the run. Percent-escapes
+//! and the one-to-one readings always map back to the chars of the value.
 //!
 //! Bounded work:
 //!
-//! * base64 runs need [`MIN_B64`] chars, hex runs [`MIN_HEX`]; a run is
-//!   first decoded over its first [`SAMPLE`] chars at each of its four (two
-//!   for hex) alignments, and only an alignment whose sample is text
-//!   (UTF-8 without control characters) is decoded fully, up to
-//!   [`MAX_RUN`] chars (longer runs are taken in pieces of that size).
-//!   Images, digests, UUIDs, ids and random base64 decode to bytes that
-//!   are not text and are dropped after the sample;
-//! * decoded text is searched again for one more encoded layer at most
-//!   ([`MAX_DEPTH`]); the joined and reversed readings are made of the
-//!   original text only;
+//! * base64 and base32 runs need [`MIN_B64`] chars, hex runs [`MIN_HEX`]; a
+//!   run is first decoded over [`SAMPLE`] chars at each of its alignments
+//!   (four for base64, two for hex, eight for base32), and only an
+//!   alignment whose sample is text (UTF-8 without control characters) is
+//!   decoded to the end of the run. Images, digests, UUIDs, ids and random
+//!   base64 decode to bytes that are not text and are dropped after the
+//!   sample (one more is taken every [`MAX_RUN`] chars);
+//! * decoded text is searched again for two more encoded layers at most
+//!   ([`MAX_DEPTH`]), at the first alignment that gives text there; the
+//!   joined, reversed and ROT13 readings are made of the original text
+//!   only;
 //! * reversed text is read only on lines that hold the reversed form of a
 //!   key prefix or of `://` / `PRIVATE KEY` ([`REVERSED_MARKS`]), and only
-//!   [`MAX_LINE`] chars of such a line;
+//!   [`MAX_LINE`] chars of such a line; ROT13 likewise on tokens that start
+//!   with the ROT13 form of a key prefix or of a URL scheme;
 //! * every [`CHECK_EVERY`] candidates the job budget is checked
 //!   ([`shield_core::budget`]); once it is spent the remaining runs are
 //!   not decoded (the caller reports the spent budget).
 //!
 //! Streaming: a text that ends in a run of encoding characters, or in a
 //! run of one-character tokens, is held until the run ends, for at most
-//! [`HOLD_CHARS`] chars ([`hold_from`]); a reversed private key is held
-//! from its reversed footer until its reversed header, like a plain one.
+//! [`HOLD_CHARS`] chars ([`hold_from`]). Of a longer run the last
+//! [`HOLD_CHARS`] chars stay held, so consecutive windows overlap by that
+//! much and a value of up to [`HOLD_CHARS`] encoded chars is whole in at
+//! least one of them; every window is decoded at each alignment, so the
+//! place of the cut does not matter. A private key written in an encoded
+//! or reversed form is held from its header until its footer, like a plain
+//! one.
 
 use std::sync::OnceLock;
 
 use aho_corasick::{AhoCorasick, MatchKind};
 
-/// Shortest base64 run decoded (16 chars = 12 bytes).
+/// Shortest base64 or base32 run decoded (16 chars = 12 / 10 bytes).
 pub(crate) const MIN_B64: usize = 16;
-/// Shortest hexadecimal run decoded (24 digits = 12 bytes).
+/// Shortest hexadecimal run decoded (24 digits = 12 bytes). Shorter runs
+/// hold no value but a 10- or 11-digit number: `MIN_HEX_DIGITS`.
 pub(crate) const MIN_HEX: usize = 24;
+/// Shortest hexadecimal run decoded when every byte of it is an ASCII
+/// digit or a hyphen (a phone or business number: 10 bytes).
+const MIN_HEX_DIGITS: usize = 20;
+/// Shortest base64 run that is decoded when its text is a number (digits
+/// and hyphens): 11 digits, a mobile phone number.
+const MIN_B64_DIGITS: usize = 15;
 /// Fewest one-character tokens read as one joined value.
 pub(crate) const MIN_SPACED: usize = 16;
-/// Chars of a run decoded at once; longer runs are decoded in pieces.
+/// Chars between two samples of a run that did not start with text.
 pub(crate) const MAX_RUN: usize = 16 * 1024;
 /// Chars of a line read reversed.
 pub(crate) const MAX_LINE: usize = 4096;
 /// Chars decoded per alignment before deciding whether a run is text.
 pub(crate) const SAMPLE: usize = 32;
 /// Encoded layers read (a base64 value inside base64 is the second).
-pub(crate) const MAX_DEPTH: u8 = 2;
+pub(crate) const MAX_DEPTH: u8 = 3;
 /// Longest run of encoding characters (or one-character tokens) at the
-/// end of a stream that is held until it ends (see the module docs).
+/// end of a stream that is held until it ends, and the chars of a longer
+/// run that stay held (see the module docs).
 pub(crate) const HOLD_CHARS: usize = 4096;
 /// Candidates decoded between two budget checks.
 const CHECK_EVERY: usize = 64;
 /// Longest reversed private key block (reversed footer to header).
 const PEM_CAP: usize = 16 * 1024;
+/// Chars of a run before the scanned part that are decoded with it, so
+/// that a keyword or a digit before a value is seen (the scanners keep 64
+/// chars of released text).
+const LOOK_BEHIND: usize = 64;
+/// Plain chars before an encoded run that are read with its text: a label
+/// (`password: `, `계좌번호 `) counts as it does for the plain value.
+const CONTEXT: usize = 48;
 
 /// How a candidate was written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Form {
     Base64,
+    Base32,
     Hex,
+    Ascii85,
+    /// Percent-escapes, all or some chars.
+    Percent,
     /// One character per blank or per line.
     Spaced,
     Reversed,
+    Rot13,
 }
 
 impl Form {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Form::Base64 => "base64",
+            Form::Base32 => "base32",
             Form::Hex => "hex",
+            Form::Ascii85 => "ascii85",
+            Form::Percent => "percent",
             Form::Spaced => "letter-spaced",
             Form::Reversed => "reversed",
+            Form::Rot13 => "rot13",
         }
     }
 }
@@ -84,10 +120,25 @@ impl Form {
 /// Which forms to look for.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Forms {
-    /// base64 and hexadecimal.
+    /// base64, base32, hexadecimal, Ascii85 and percent-escapes.
     pub encoded: bool,
     pub spaced: bool,
+    /// Reversed and ROT13 text.
     pub reversed: bool,
+    /// Encoded layers above this text (0: the original text).
+    pub depth: u8,
+}
+
+/// How the decoded text maps back to the source.
+#[derive(Debug, Clone)]
+pub(crate) enum Map {
+    /// A match is reported on the whole run.
+    Run,
+    /// Every char from source byte `first` on holds `bits` bits of the
+    /// text: a match is reported on the chars that encode it.
+    Scaled { first: usize, bits: usize },
+    /// The source byte range of every byte of the text.
+    Bytes(Vec<(usize, usize)>),
 }
 
 /// One candidate: the run `start..end` of the scanned text and its
@@ -98,22 +149,72 @@ pub(crate) struct Decoded {
     pub end: usize,
     pub form: Form,
     pub text: String,
-    /// For [`Form::Spaced`] and [`Form::Reversed`]: the source byte range
-    /// of every byte of `text` (a match maps back to its own chars). The
-    /// encoded forms are reported on the whole run.
-    pub map: Option<Vec<(usize, usize)>>,
+    /// The run is text as a whole (no byte of it was left out).
+    pub whole: bool,
+    pub map: Map,
+    /// The run starts before the scanned part (no label before it).
+    cut: bool,
 }
 
 impl Decoded {
     /// The source range of `text[s..e]` (`s < e`).
     pub(crate) fn source(&self, s: usize, e: usize) -> (usize, usize) {
         match &self.map {
-            None => (self.start, self.end),
-            Some(m) => {
+            Map::Run => (self.start, self.end),
+            Map::Scaled { first, bits } => (
+                first + s * 8 / bits,
+                (first + (e * 8).div_ceil(*bits)).min(self.end),
+            ),
+            Map::Bytes(m) => {
                 let (a, b) = (m[s], m[e - 1]);
                 (a.0.min(b.0), a.1.max(b.1))
             }
         }
+    }
+
+    /// Whether every match is reported on the whole run.
+    pub(crate) fn on_run(&self) -> bool {
+        matches!(self.map, Map::Run)
+    }
+
+    /// Whether the run was decoded (and is not a one-to-one reading of the
+    /// original text).
+    pub(crate) fn encoded(&self) -> bool {
+        !matches!(self.form, Form::Spaced | Form::Reversed | Form::Rot13)
+    }
+
+    /// End of the source text that the match `s..e` (reach `reach`, in
+    /// `text`) depended on: the end of the buffer (`len`) while the run is
+    /// still being written and the match may grow with it.
+    pub(crate) fn reach(&self, e: usize, reach: usize, len: usize) -> usize {
+        match self.map {
+            Map::Scaled { .. } if self.end < len || reach + 4 < self.text.len() => e,
+            Map::Bytes(_)
+                if self.form == Form::Percent
+                    && (self.end < len || reach + 4 < self.text.len()) =>
+            {
+                e
+            }
+            _ => self.end.max(e),
+        }
+    }
+
+    /// The decoded text after the plain text before its run (at most
+    /// [`CONTEXT`] chars), and where it starts: a label there counts as it
+    /// does for a plain value.
+    pub(crate) fn with_context(&self, buf: &str) -> (String, usize) {
+        if self.cut {
+            return (self.text.clone(), 0);
+        }
+        let before = crate::util::look_back(buf, self.start, CONTEXT);
+        let mut s = String::with_capacity(before.len() + 1 + self.text.len());
+        s.push_str(before);
+        if before.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '+' | '/')) {
+            s.push(' ');
+        }
+        let at = s.len();
+        s.push_str(&self.text);
+        (s, at)
     }
 }
 
@@ -210,60 +311,171 @@ fn hex_decode(s: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-/// The longest prefix of `bytes` that is text: valid UTF-8 (a sequence cut
-/// at the end is dropped) without control characters other than tab, line
-/// feed and carriage return. `None` when the prefix is shorter than `min`
-/// bytes.
-fn text_prefix(bytes: &[u8], min: usize) -> Option<&str> {
-    let s = match std::str::from_utf8(bytes) {
-        Ok(s) => s,
-        Err(e) => {
-            let ok = e.valid_up_to();
-            // valid by construction up to `ok`
-            std::str::from_utf8(&bytes[..ok]).ok()?
+/// Base32 (RFC 4648) value of a char, in either case.
+#[inline]
+fn b32_val(b: u8) -> Option<u8> {
+    Some(match b {
+        b'A'..=b'Z' => b - b'A',
+        b'a'..=b'z' => b - b'a',
+        b'2'..=b'7' => b - b'2' + 26,
+        _ => return None,
+    })
+}
+
+/// Lenient base32 (a trailing partial group is ignored).
+fn b32_decode(s: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    let mut acc: u32 = 0;
+    let mut bits = 0u32;
+    for &b in s {
+        let Some(v) = b32_val(b) else { break };
+        acc = (acc << 5) | u32::from(v);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
         }
-    };
-    let end = s
-        .char_indices()
-        .find(|&(_, c)| (c.is_control() && !matches!(c, '\t' | '\n' | '\r')) || c == '\u{FFFD}')
-        .map_or(s.len(), |(i, _)| i);
-    (end >= min).then(|| &s[..end])
+    }
+}
+
+/// Ascii85 without its marks: groups of five chars (`z` is four zero
+/// bytes), blanks ignored. `false` when a char is not of the alphabet.
+fn a85_decode(s: &[u8], out: &mut Vec<u8>) -> bool {
+    out.clear();
+    let mut acc: u64 = 0;
+    let mut n = 0u32;
+    for &b in s {
+        match b {
+            b' ' | b'\t' | b'\n' | b'\r' => {}
+            b'z' if n == 0 => out.extend_from_slice(&[0; 4]),
+            b'!'..=b'u' => {
+                acc = acc * 85 + u64::from(b - b'!');
+                n += 1;
+                if n == 5 {
+                    let Ok(v) = u32::try_from(acc) else {
+                        return false;
+                    };
+                    out.extend_from_slice(&v.to_be_bytes());
+                    (acc, n) = (0, 0);
+                }
+            }
+            _ => return false,
+        }
+    }
+    if n > 1 {
+        let v = (n..5).fold(acc, |a, _| a * 85 + 84);
+        let Ok(v) = u32::try_from(v) else {
+            return false;
+        };
+        out.extend_from_slice(&v.to_be_bytes()[..n as usize - 1]);
+    }
+    n != 1
+}
+
+fn control(c: char) -> bool {
+    c.is_control() && !matches!(c, '\t' | '\n' | '\r')
+}
+
+/// Most bytes of a UTF-8 sequence that a cut can leave at either end.
+const CUT_BYTES: usize = 3;
+
+/// Leading continuation bytes of a run cut inside a char (by a stream, or
+/// by the replacement of a value before it).
+fn cut_prefix(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .take(CUT_BYTES)
+        .take_while(|&&b| b & 0xC0 == 0x80)
+        .count()
 }
 
 /// Whether a sample decoded from the start of a run is text all the way
-/// (a run of text gives text from its first byte on).
+/// (a run of text gives text from its first byte on, or from the first
+/// whole char of a run that starts inside one).
 fn sample_is_text(bytes: &[u8]) -> bool {
-    let n = bytes.len();
-    // up to three bytes of a multi-byte char may be cut at the end
-    text_prefix(bytes, n.saturating_sub(3).max(1)).is_some()
+    let bytes = &bytes[cut_prefix(bytes)..];
+    let s = match std::str::from_utf8(bytes) {
+        Ok(s) => s,
+        // up to three bytes of a multi-byte char may be cut at the end
+        Err(e) if bytes.len() - e.valid_up_to() <= CUT_BYTES && e.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or("")
+        }
+        Err(_) => return false,
+    };
+    !s.is_empty() && !s.chars().any(control)
 }
 
-/// The decoded text of `run` (encoding chars only) in `form`, at every
-/// alignment whose sample is text.
-fn decode_run(run: &[u8], form: Form, scratch: &mut Vec<u8>, out: &mut Vec<String>) {
-    let (aligns, min_bytes) = match form {
-        Form::Hex => (2, MIN_HEX / 2),
-        _ => (4, MIN_B64 * 3 / 4),
+/// `bytes` as text of the same length: every byte that is not part of a
+/// valid UTF-8 char, and every control character, becomes a blank, so a
+/// byte offset of the text is the offset of the decoded byte. Also whether
+/// the bytes were text as a whole (a char cut at either end aside).
+fn text_of(bytes: &[u8]) -> (String, bool) {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        if !s.chars().any(control) {
+            return (s.to_string(), true);
+        }
+    }
+    let lead = cut_prefix(bytes);
+    let mut out = String::with_capacity(bytes.len());
+    let mut whole = true;
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if control(c) {
+                out.extend(std::iter::repeat_n(' ', c.len_utf8()));
+                whole = false;
+            } else {
+                out.push(c);
+            }
+        }
+        let at = out.len();
+        let bad = chunk.invalid().len();
+        out.extend(std::iter::repeat_n(' ', bad));
+        if bad > 0 && at >= lead && at + CUT_BYTES < bytes.len() {
+            whole = false;
+        }
+    }
+    (out, whole)
+}
+
+/// An encoded run to decode: `run` holds encoding chars only.
+struct Run<'a> {
+    run: &'a [u8],
+    form: Form,
+    /// Encoded layers above the text of the run.
+    depth: u8,
+}
+
+/// The decoded texts of a run: (chars before the first one decoded, text,
+/// whether the rest of the run is text as a whole), one per alignment
+/// whose sample is text (below the original text: the first such
+/// alignment, which bounds nested runs that are text at every alignment).
+fn decode_run(r: &Run<'_>, scratch: &mut Vec<u8>, out: &mut Vec<(usize, String, bool)>) {
+    let decode: fn(&[u8], &mut Vec<u8>) = match r.form {
+        Form::Hex => hex_decode,
+        Form::Base32 => b32_decode,
+        _ => b64_decode,
+    };
+    let aligns = match r.form {
+        Form::Hex => 2,
+        Form::Base32 => 8,
+        _ => 4,
     };
     for k in 0..aligns {
-        if run.len() < k + 2 {
-            break;
-        }
-        let r = &run[k..];
-        let sample = &r[..r.len().min(SAMPLE)];
-        match form {
-            Form::Hex => hex_decode(sample, scratch),
-            _ => b64_decode(sample, scratch),
-        }
-        if scratch.is_empty() || !sample_is_text(scratch) {
-            continue;
-        }
-        match form {
-            Form::Hex => hex_decode(r, scratch),
-            _ => b64_decode(r, scratch),
-        }
-        if let Some(t) = text_prefix(scratch, min_bytes.min(scratch.len()).max(1)) {
-            out.push(t.to_string());
+        let mut at = k;
+        while at + 2 <= r.run.len() {
+            let rest = &r.run[at..];
+            decode(&rest[..rest.len().min(SAMPLE)], scratch);
+            if sample_is_text(scratch) {
+                decode(rest, scratch);
+                let (text, whole) = text_of(scratch);
+                out.push((at, text, whole));
+                if r.depth > 0 && whole {
+                    return;
+                }
+                break;
+            }
+            at += MAX_RUN;
         }
     }
 }
@@ -335,14 +547,105 @@ const REVERSED_AFTER: &[&str] = &[
 /// on its literal prefilter.
 pub(crate) const REVERSED_MARKS: &[&str] = &["//:", "YEK ETAVIRP", "yek etavirp"];
 
-fn reversed_ac() -> &'static AhoCorasick {
+/// ROT13 of the ASCII letters of `s`.
+pub(crate) fn rot13(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'a'..='z' => (((c as u8 - b'a') + 13) % 26 + b'a') as char,
+            'A'..='Z' => (((c as u8 - b'A') + 13) % 26 + b'A') as char,
+            c => c,
+        })
+        .collect()
+}
+
+/// Schemes of the connection URL rules: a `://` after the ROT13 form of
+/// one marks a ROT13 value.
+const URL_SCHEMES: &[&str] = &[
+    "postgres",
+    "postgresql",
+    "mysql",
+    "mariadb",
+    "mongodb",
+    "mongodb+srv",
+    "redis",
+    "rediss",
+    "amqp",
+    "amqps",
+    "mssql",
+    "sqlserver",
+    "oracle",
+    "http",
+    "https",
+    "ftp",
+    "ftps",
+    "sftp",
+];
+
+/// Prefixes of values that hold a char outside the base64 alphabet, so
+/// that the run of the value starts after them.
+const PREFIXES_BEFORE: &[&str] = &[
+    "ya29.",
+    "hvs.",
+    "hvb.",
+    "SG.",
+    "AccountKey=",
+    "?sig=",
+    "&sig=",
+    "8Q~",
+];
+
+fn rot13_list(of: &[&str]) -> Vec<String> {
+    of.iter().map(|s| rot13(s)).collect()
+}
+
+/// ROT13 forms of [`URL_SCHEMES`].
+fn rot13_schemes() -> &'static [String] {
+    static H: OnceLock<Vec<String>> = OnceLock::new();
+    H.get_or_init(|| rot13_list(URL_SCHEMES))
+}
+
+/// ROT13 forms of [`PREFIXES_BEFORE`].
+fn rot13_before() -> &'static [String] {
+    static H: OnceLock<Vec<String>> = OnceLock::new();
+    H.get_or_init(|| rot13_list(PREFIXES_BEFORE))
+}
+
+/// The ROT13 forms of the key prefixes of [`REVERSED_TAILS`].
+fn rot13_heads() -> &'static [String] {
+    static H: OnceLock<Vec<String>> = OnceLock::new();
+    H.get_or_init(|| {
+        REVERSED_TAILS
+            .iter()
+            .map(|t| rot13(&t.chars().rev().collect::<String>()))
+            // digits only: the plain rule reads it
+            .filter(|t| t.bytes().any(|b| b.is_ascii_alphabetic()))
+            .collect()
+    })
+}
+
+/// Patterns of the marks automaton: the reversed marks, `://` and the
+/// ROT13 forms of `PRIVATE KEY`. Few and distinctive, so the search runs on
+/// its literal prefilter.
+fn marks_ac() -> &'static AhoCorasick {
     static A: OnceLock<AhoCorasick> = OnceLock::new();
     A.get_or_init(|| {
+        let mut pats: Vec<String> = REVERSED_MARKS.iter().map(|s| s.to_string()).collect();
+        pats.push("://".into());
+        pats.push(rot13("PRIVATE KEY"));
+        pats.push(rot13("private key"));
         AhoCorasick::builder()
-            .match_kind(MatchKind::Standard)
-            .build(REVERSED_MARKS)
-            .expect("reversed marks")
+            .match_kind(MatchKind::LeftmostFirst)
+            .build(pats)
+            .expect("marks")
     })
+}
+
+/// Marks of the one-to-one readings found in a text ([`marks`]): (start,
+/// end) of each occurrence.
+#[derive(Debug, Default)]
+pub(crate) struct Marks {
+    reversed: Vec<(usize, usize)>,
+    rot13: Vec<(usize, usize)>,
 }
 
 /// Start of the line holding `pos` (not before `floor`, at most
@@ -381,17 +684,104 @@ fn reversed(buf: &str, s: usize, e: usize) -> Decoded {
         end: e,
         form: Form::Reversed,
         text,
-        map: Some(map),
+        whole: true,
+        map: Map::Bytes(map),
+        cut: false,
     }
 }
 
-/// Every [`REVERSED_MARKS`] occurrence in `buf[from..]`: (start, end).
-/// The reversed key prefixes are found by [`find`] on its runs.
-pub(crate) fn reversed_marks(buf: &str, from: usize) -> Vec<(usize, usize)> {
-    reversed_ac()
-        .find_iter(&buf[from..])
-        .map(|m| (from + m.start(), from + m.end()))
-        .collect()
+/// Every mark of a one-to-one reading in `buf[from..]`. The key prefixes
+/// are found by [`find`] on its runs.
+pub(crate) fn marks(buf: &str, from: usize) -> Marks {
+    let mut out = Marks::default();
+    for m in marks_ac().find_iter(&buf[from..]) {
+        let (s, e) = (from + m.start(), from + m.end());
+        match m.pattern().as_usize() {
+            i if i < REVERSED_MARKS.len() => out.reversed.push((s, e)),
+            i if i == REVERSED_MARKS.len() => {
+                // `://:` holds `//:` too (a reversed URL without a user)
+                if buf[e..].starts_with(':') {
+                    out.reversed.push((s + 1, e + 1));
+                }
+                let head = &buf[from..s];
+                if rot13_schemes().iter().any(|h| ends_with_ci(head, h)) {
+                    out.rot13.push((s, e));
+                }
+            }
+            _ => out.rot13.push((s, e)),
+        }
+    }
+    out
+}
+
+/// `s` ends with `lower` in any ASCII case.
+fn ends_with_ci(s: &str, lower: &str) -> bool {
+    let (s, l) = (s.as_bytes(), lower.as_bytes());
+    s.len() >= l.len() && s[s.len() - l.len()..].eq_ignore_ascii_case(l)
+}
+
+/// The token of non-blank chars around `pos`, at most [`MAX_LINE`] bytes
+/// to either side and not before `floor`.
+fn token_around(buf: &str, pos: usize, floor: usize) -> (usize, usize) {
+    let b = buf.as_bytes();
+    let lo = pos.saturating_sub(MAX_LINE).max(floor);
+    let hi = (pos + MAX_LINE).min(b.len());
+    let mut s = b[lo..pos]
+        .iter()
+        .rposition(u8::is_ascii_whitespace)
+        .map_or(lo, |k| lo + k + 1);
+    let mut e = b[pos..hi]
+        .iter()
+        .position(u8::is_ascii_whitespace)
+        .map_or(hi, |k| pos + k);
+    while !buf.is_char_boundary(s) {
+        s += 1;
+    }
+    while !buf.is_char_boundary(e) {
+        e -= 1;
+    }
+    (s, e)
+}
+
+/// ROT13 readings of the tokens around `marks`; a private key is read from
+/// the line of its header to the line of its footer.
+fn find_rot13(buf: &str, from: usize, final_: bool, marks: &[(usize, usize)], out: &mut Found) {
+    let pem = rot13("private key");
+    let mut last_end = from;
+    for &(pos, mend) in marks {
+        if pos < last_end {
+            continue;
+        }
+        let (s, mut e) = token_around(buf, pos, last_end);
+        let mut s = s;
+        if buf[pos..mend].eq_ignore_ascii_case(&pem) {
+            (s, e) = line_around(buf, pos, last_end);
+            let mut cap = (mend + PEM_CAP).min(buf.len());
+            while !buf.is_char_boundary(cap) {
+                cap -= 1;
+            }
+            match crate::util::find_ci(&buf[..cap], &pem, mend) {
+                Some(p) => e = line_around(buf, p, from).1,
+                None if !final_ && buf.len() - s < PEM_CAP => {
+                    out.open_from = Some(out.open_from.map_or(s, |o| o.min(s)));
+                }
+                None => {}
+            }
+        }
+        if e <= s {
+            continue;
+        }
+        last_end = e;
+        out.list.push(Decoded {
+            start: s,
+            end: e,
+            form: Form::Rot13,
+            text: rot13(&buf[s..e]),
+            whole: true,
+            map: Map::Scaled { first: s, bits: 8 },
+            cut: false,
+        });
+    }
 }
 
 /// Reversed lines of `buf[from..]` around the [`REVERSED_MARKS`]
@@ -479,11 +869,11 @@ fn spaced_block(ch: &[u8; 8]) -> bool {
 /// for one-char tokens.
 const SPACED_MARGIN: usize = 64;
 
-/// The start of every run of at least [`MIN_B64`] base64 chars in
+/// The start of every run of at least [`MIN_B64_DIGITS`] base64 chars in
 /// `buf[from..]`, and every one-char token (an ASCII graphic char between
 /// blanks, or at either end) when `want_spaced`.
 ///
-/// Both are found from aligned 8-byte blocks: a run of 16 or more base64
+/// Both are found from aligned 8-byte blocks: a run of 15 or more base64
 /// chars holds a whole block of them, and a run of 15 or more one-char
 /// tokens (29 bytes or more) holds a whole block that [`spaced_block`]
 /// accepts. The blocks are tested with comparisons only; the text around
@@ -508,7 +898,7 @@ fn classify(buf: &str, from: usize, want_spaced: bool) -> (Vec<usize>, Vec<usize
                 e += 1;
             }
             covered = e;
-            if e - s >= MIN_B64 {
+            if e - s >= MIN_B64_DIGITS {
                 runs.push(from + s);
             }
         }
@@ -588,16 +978,51 @@ fn find_spaced(buf: &str, from: usize, singles: &[usize], out: &mut Found) {
                 end: toks[toks.len() - 1] + 1,
                 form: Form::Spaced,
                 text,
-                map: Some(map),
+                whole: true,
+                map: Map::Bytes(map),
+                cut: false,
             });
         }
         i = j;
     }
 }
 
-/// Runs of base64 / hex chars `spans` (from [`classify`]; a run touching
-/// `from` is cut there: the text before it was released).
-fn find_encoded(buf: &str, spans: &[(usize, usize)], out: &mut Found) {
+/// The parts of `bytes[s..e]` (a run of base64 chars) between `+`, `/`,
+/// `-` and `_` that are hexadecimal or base32 as a whole.
+fn plain_parts(bytes: &[u8], s: usize, e: usize) -> Vec<(usize, usize, Form)> {
+    let mut out = Vec::new();
+    let mut ps = s;
+    while ps < e {
+        let pe = bytes[ps..e]
+            .iter()
+            .position(|b| !b.is_ascii_alphanumeric())
+            .map_or(e, |k| ps + k);
+        if pe - ps >= MIN_B64 {
+            let part = &bytes[ps..pe];
+            let digits = part
+                .strip_prefix(b"0x")
+                .or_else(|| part.strip_prefix(b"0X"))
+                .unwrap_or(part);
+            if digits.len() >= MIN_HEX_DIGITS && digits.iter().all(u8::is_ascii_hexdigit) {
+                let number = |p: &[u8; 2]| matches!(p, [b'3', b'0'..=b'9'] | [b'2', b'd' | b'D']);
+                if digits.len() >= MIN_HEX || digits.as_chunks::<2>().0.iter().all(number) {
+                    out.push((pe - digits.len(), pe, Form::Hex));
+                }
+            }
+            let upper = |b: &u8| b.is_ascii_uppercase() || matches!(b, b'2'..=b'7');
+            let lower = |b: &u8| b.is_ascii_lowercase() || matches!(b, b'2'..=b'7');
+            if part.iter().all(upper) || part.iter().all(lower) {
+                out.push((ps, pe, Form::Base32));
+            }
+        }
+        ps = pe + 1;
+    }
+    out
+}
+
+/// Runs of base64 / base32 / hex chars `spans` (from [`classify`]). A run
+/// that starts before `from` was cut by a stream: part of it was released.
+fn find_encoded(buf: &str, from: usize, depth: u8, spans: &[(usize, usize)], out: &mut Found) {
     let bytes = buf.as_bytes();
     let mut scratch = Vec::new();
     let mut texts = Vec::new();
@@ -605,56 +1030,204 @@ fn find_encoded(buf: &str, spans: &[(usize, usize)], out: &mut Found) {
         if n % CHECK_EVERY == CHECK_EVERY - 1 && shield_core::budget::check().is_err() {
             return;
         }
-        let mut e = run_end;
-        while e < bytes.len() && e - run_end < 2 && bytes[e] == b'=' {
-            e += 1;
-        }
-        let mut ps = s;
-        while ps < run_end {
-            let pe = (ps + MAX_RUN).min(run_end);
-            let piece = &bytes[ps..pe];
-            let end = if pe == run_end { e } else { pe };
-            let hex = {
-                let h = piece
-                    .strip_prefix(b"0x")
-                    .or_else(|| piece.strip_prefix(b"0X"))
-                    .unwrap_or(piece);
-                (h.len() >= MIN_HEX && h.iter().all(u8::is_ascii_hexdigit)).then_some(h)
+        let mut parts = plain_parts(bytes, s, run_end);
+        parts.push((s, run_end, Form::Base64));
+        for (ps, pe, form) in parts {
+            // `0x` before hex digits is part of the run
+            let start = if form == Form::Hex && ps >= s + 2 && matches!(bytes[ps - 1], b'x' | b'X')
+            {
+                ps - 2
+            } else {
+                ps
             };
-            for (form, input) in [(Form::Hex, hex), (Form::Base64, Some(piece))] {
-                let Some(input) = input else { continue };
-                decode_run(input, form, &mut scratch, &mut texts);
-                for t in texts.drain(..) {
-                    out.list.push(Decoded {
-                        start: ps,
-                        end,
-                        form,
-                        text: t,
-                        map: None,
-                    });
-                }
+            let pad = match form {
+                Form::Base64 => 2,
+                Form::Base32 => 6,
+                _ => 0,
+            };
+            let mut end = pe;
+            while end < bytes.len() && end - pe < pad && bytes[end] == b'=' {
+                end += 1;
             }
-            ps = pe;
+            let cut = start < from;
+            let long = cut || pe - ps > HOLD_CHARS;
+            let run = Run {
+                run: &bytes[ps..pe],
+                form,
+                depth,
+            };
+            decode_run(&run, &mut scratch, &mut texts);
+            for (at, text, whole) in texts.drain(..) {
+                let number = |b: u8| b.is_ascii_digit() || b == b'-';
+                if form == Form::Base64 && pe - ps < MIN_B64 && !text.bytes().all(number) {
+                    continue;
+                }
+                let map = if long {
+                    Map::Scaled {
+                        first: ps + at,
+                        bits: match form {
+                            Form::Hex => 4,
+                            Form::Base32 => 5,
+                            _ => 6,
+                        },
+                    }
+                } else {
+                    Map::Run
+                };
+                out.list.push(Decoded {
+                    start,
+                    end,
+                    form,
+                    text,
+                    whole,
+                    map,
+                    cut,
+                });
+            }
         }
     }
 }
 
-/// Candidates in `buf[from..]` (see the module docs). `marks`: the
-/// [`REVERSED_MARKS`] occurrences when `forms.reversed` (see
-/// [`reversed_marks`]).
-pub(crate) fn find(
-    buf: &str,
-    from: usize,
-    final_: bool,
-    forms: Forms,
-    marks: &[(usize, usize)],
-) -> Found {
+/// Ascii85 between `<~` and `~>` (at most [`HOLD_CHARS`] chars). Without
+/// the marks its alphabet is most of printable ASCII, so nothing tells
+/// where a run starts: not read.
+fn find_ascii85(buf: &str, from: usize, out: &mut Found) {
+    if !crate::util::any_byte(&buf.as_bytes()[from..], |b| b == b'~') {
+        return;
+    }
+    let mut scratch = Vec::new();
+    let mut pos = from;
+    while let Some(s) = buf[pos..].find("<~").map(|k| pos + k) {
+        pos = s + 2;
+        let body = s + 2;
+        let b = buf.as_bytes();
+        let cap = (s + HOLD_CHARS).min(b.len());
+        // the run ends at its closing mark; `~` is not of the alphabet
+        let Some(e) = b[body..cap].iter().position(|&c| c == b'~') else {
+            continue;
+        };
+        let e = body + e;
+        if b.get(e + 1) != Some(&b'>') || !a85_decode(&b[body..e], &mut scratch) {
+            continue;
+        }
+        pos = e + 2;
+        if !sample_is_text(&scratch[..scratch.len().min(SAMPLE)]) {
+            continue;
+        }
+        let (text, whole) = text_of(&scratch);
+        out.list.push(Decoded {
+            start: s,
+            end: e + 2,
+            form: Form::Ascii85,
+            text,
+            whole,
+            map: Map::Run,
+            cut: false,
+        });
+    }
+}
+
+/// Two hex digits follow the `%` at `p`.
+fn escape_at(b: &[u8], p: usize) -> bool {
+    b.get(p + 1).is_some_and(u8::is_ascii_hexdigit)
+        && b.get(p + 2).is_some_and(u8::is_ascii_hexdigit)
+}
+
+/// Runs of non-blank chars in `buf[from..]` that hold a percent-escape,
+/// decoded char by char (a run cut by the stream with the
+/// [`LOOK_BEHIND`] bytes before it).
+fn find_percent(buf: &str, from: usize, out: &mut Found) {
+    let b = buf.as_bytes();
+    let mut pos = from;
+    let mut n = 0usize;
+    while let Some(p) = buf[pos..].find('%').map(|k| pos + k) {
+        pos = p + 1;
+        if !escape_at(b, p) {
+            continue;
+        }
+        n += 1;
+        if n.is_multiple_of(CHECK_EVERY) && shield_core::budget::check().is_err() {
+            return;
+        }
+        let floor = from.saturating_sub(LOOK_BEHIND);
+        let mut s = b[floor..p]
+            .iter()
+            .rposition(u8::is_ascii_whitespace)
+            .map_or(floor, |k| floor + k + 1);
+        while !buf.is_char_boundary(s) {
+            s += 1;
+        }
+        let end = b[p..]
+            .iter()
+            .position(u8::is_ascii_whitespace)
+            .map_or(b.len(), |k| p + k);
+        pos = end;
+        // an escape cut at either end of the window is not text
+        if s < from {
+            let digits = b[s..].iter().take(2).take_while(|c| c.is_ascii_hexdigit());
+            let k = digits.count();
+            if b.get(s + k) == Some(&b'%') {
+                s += k;
+            }
+        }
+        let e = if end == b.len() {
+            (1..3)
+                .find(|&k| b[end - k] == b'%')
+                .map_or(end, |k| end - k)
+                .max(s)
+        } else {
+            end
+        };
+        let mut bytes = Vec::with_capacity(e - s);
+        let mut map = Vec::with_capacity(e - s);
+        let mut k = s;
+        while k < e {
+            if b[k] == b'%' && k + 3 <= e && escape_at(b, k) {
+                let v = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
+                bytes.push(v(b[k + 1]) * 16 + v(b[k + 2]));
+                map.push((k, k + 3));
+                k += 3;
+            } else {
+                // a whole char, so that a match never ends inside one
+                let len = buf[k..].chars().next().map_or(1, char::len_utf8);
+                for &c in &b[k..k + len] {
+                    bytes.push(c);
+                    map.push((k, k + len));
+                }
+                k += len;
+            }
+        }
+        let (text, whole) = text_of(&bytes);
+        out.list.push(Decoded {
+            start: s,
+            end,
+            form: Form::Percent,
+            text,
+            whole,
+            map: Map::Bytes(map),
+            cut: s < from,
+        });
+    }
+}
+
+/// Candidates in `buf[from..]` (see the module docs). `marks`: the marks
+/// of the one-to-one readings when `forms.reversed` (see [`marks`]). A run
+/// that a stream cut at `from` is decoded with up to [`LOOK_BEHIND`] of its
+/// chars before `from`: the caller drops matches that start before `from`.
+pub(crate) fn find(buf: &str, from: usize, final_: bool, forms: Forms, marks: &Marks) -> Found {
     let mut out = Found::default();
     if from >= buf.len() {
         return out;
     }
-    let (runs, singles) = classify(buf, from, forms.spaced);
     let bytes = buf.as_bytes();
+    let mut lb = from;
+    if is_b64(bytes[from]) {
+        while lb > 0 && from - lb < LOOK_BEHIND && is_b64(bytes[lb - 1]) {
+            lb -= 1;
+        }
+    }
+    let (runs, mut singles) = classify(buf, lb, forms.spaced);
+    singles.retain(|&p| p >= from);
     let spans: Vec<(usize, usize)> = runs
         .iter()
         .map(|&s| {
@@ -666,7 +1239,9 @@ pub(crate) fn find(
         })
         .collect();
     if forms.encoded {
-        find_encoded(buf, &spans, &mut out);
+        find_encoded(buf, from, forms.depth, &spans, &mut out);
+        find_ascii85(buf, from, &mut out);
+        find_percent(buf, from, &mut out);
     }
     if forms.spaced {
         find_spaced(buf, from, &singles, &mut out);
@@ -682,26 +1257,88 @@ pub(crate) fn find(
             })
             .map(|&(_, e)| (e - 1, e))
             .collect();
-        at.extend_from_slice(marks);
+        at.extend_from_slice(&marks.reversed);
         at.sort_unstable();
         if !at.is_empty() {
             find_reversed(buf, from, final_, &at, &mut out);
+        }
+        // runs with a ROT13 key prefix at a word start, then the markers
+        let mut at: Vec<(usize, usize)> = Vec::new();
+        for &(s, e) in &spans {
+            let s = s.max(from);
+            if rot13_before()
+                .iter()
+                .any(|h| buf[..s].ends_with(h.as_str()))
+            {
+                at.push((s, s + 1));
+                continue;
+            }
+            let starts = |p: &usize| {
+                (*p == s || !bytes[*p - 1].is_ascii_alphanumeric())
+                    && rot13_heads()
+                        .iter()
+                        .any(|h| buf[*p..e].starts_with(h.as_str()))
+            };
+            if let Some(p) = (s..e.saturating_sub(MIN_B64 - 1)).find(starts) {
+                at.push((p, p + 1));
+            }
+        }
+        at.extend_from_slice(&marks.rot13);
+        at.sort_unstable();
+        if !at.is_empty() {
+            find_rot13(buf, from, final_, &at, &mut out);
         }
     }
     out
 }
 
-/// Where a stream that may still be writing an encoded run starts it: a
-/// trailing run of encoding chars ([`MIN_B64`] or more) or of
-/// one-character tokens (four or more), up to [`HOLD_CHARS`] chars.
-pub(crate) fn hold_from(buf: &str) -> Option<usize> {
-    let run = crate::util::trailing_run_start(buf, HOLD_CHARS, is_run_char)
-        .filter(|&s| buf.len() - s >= MIN_B64);
-    let spaced = spaced_tail(buf);
-    match (run, spaced) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
+/// Start of the trailing run of chars satisfying `pred`; of a run longer
+/// than [`HOLD_CHARS`] the last [`HOLD_CHARS`] chars.
+fn tail_window(buf: &str, pred: impl Fn(char) -> bool) -> Option<usize> {
+    let mut start = None;
+    for (n, (i, c)) in buf.char_indices().rev().enumerate() {
+        if n >= HOLD_CHARS || !pred(c) {
+            break;
+        }
+        start = Some(i);
     }
+    start
+}
+
+/// Where a stream that may still be writing an encoded run starts it: a
+/// trailing run of encoding chars ([`MIN_B64`] or more), of non-blank chars
+/// with a percent-escape, of one-character tokens (four or more) or an open
+/// Ascii85 block. Of a longer run the last [`HOLD_CHARS`] chars (see the
+/// module docs).
+pub(crate) fn hold_from(buf: &str) -> Option<usize> {
+    let run = tail_window(buf, is_run_char).filter(|&s| buf.len() - s >= MIN_B64);
+    let percent = || {
+        let s = tail_window(buf, |c| !c.is_whitespace())?;
+        let b = buf.as_bytes();
+        // an escape may itself still be written
+        buf[s..]
+            .match_indices('%')
+            .any(|(k, _)| s + k + 3 > b.len() || escape_at(b, s + k))
+            .then_some(s)
+    };
+    let ascii85 = || {
+        let mut lo = buf.len().saturating_sub(HOLD_CHARS);
+        while !buf.is_char_boundary(lo) {
+            lo += 1;
+        }
+        if !crate::util::any_byte(&buf.as_bytes()[lo..], |b| b == b'~') {
+            return None;
+        }
+        let s = lo + buf[lo..].rfind("<~")?;
+        buf.as_bytes()[s + 2..]
+            .iter()
+            .all(|&c| matches!(c, b'!'..=b'u' | b'z' | b' ' | b'\n' | b'\r' | b'\t'))
+            .then_some(s)
+    };
+    [run, spaced_tail(buf), percent(), ascii85()]
+        .into_iter()
+        .flatten()
+        .min()
 }
 
 /// Start of a trailing run of at least four one-character tokens.
@@ -757,8 +1394,9 @@ mod tests {
                 encoded: true,
                 spaced: true,
                 reversed: true,
+                depth: 0,
             },
-            &reversed_marks(s, 0),
+            &marks(s, 0),
         )
         .list
         .into_iter()

@@ -27,6 +27,7 @@ use shield_core::{
 
 use crate::codectx::CodeTracker;
 pub use crate::codectx::{CodePolicy, CodeRule, TextKind};
+use crate::util::Taken;
 
 /// What to do with a hit.
 #[derive(Debug, Clone, PartialEq)]
@@ -403,10 +404,6 @@ impl<S: Scanner> ResponseInspector for Windowed<S> {
     }
 }
 
-fn overlaps(chosen: &[Hit], h: &Hit) -> bool {
-    chosen.iter().any(|c| c.start < h.end && h.start < c.end)
-}
-
 /// Blocks win over everything, then leftmost / highest priority / longest.
 fn select(mut hits: Vec<Hit>) -> Vec<Hit> {
     hits.sort_by(|a, b| {
@@ -415,19 +412,22 @@ fn select(mut hits: Vec<Hit>) -> Vec<Hit> {
             .then(b.prio.cmp(&a.prio))
             .then(b.end.cmp(&a.end))
     });
-    let mut chosen: Vec<Hit> = Vec::new();
-    for h in hits.iter().filter(|h| h.act == Act::Block) {
-        if !overlaps(&chosen, h) {
-            chosen.push(h.clone());
+    if hits.len() < 2 {
+        return hits;
+    }
+    let mut taken = Taken::default();
+    let mut keep = vec![false; hits.len()];
+    for blocks in [true, false] {
+        for (h, keep) in hits.iter().zip(&mut keep) {
+            if (h.act == Act::Block) == blocks {
+                *keep = taken.claim(h.start, h.end);
+            }
         }
     }
-    for h in hits.iter().filter(|h| h.act != Act::Block) {
-        if !overlaps(&chosen, h) {
-            chosen.push(h.clone());
-        }
-    }
-    chosen.sort_by_key(|h| h.start);
-    chosen
+    // (still ordered by start)
+    let mut keep = keep.into_iter();
+    hits.retain(|_| keep.next().unwrap_or(false));
+    hits
 }
 
 /// Factory building a [`Windowed`] inspector from a per-request scanner.
@@ -506,4 +506,70 @@ pub fn finding(
     evidence: &str,
 ) -> Finding {
     Finding::new(detector, rule_id, category, method, score).with_evidence(evidence)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shield_core::{Category, Method};
+
+    /// The definition of the choice, comparing every hit with every chosen
+    /// one.
+    fn select_by_comparing(mut hits: Vec<Hit>) -> Vec<Hit> {
+        hits.sort_by(|a, b| {
+            a.start
+                .cmp(&b.start)
+                .then(b.prio.cmp(&a.prio))
+                .then(b.end.cmp(&a.end))
+        });
+        let mut chosen: Vec<Hit> = Vec::new();
+        for blocks in [true, false] {
+            for h in hits.iter().filter(|h| (h.act == Act::Block) == blocks) {
+                if !chosen.iter().any(|c| c.start < h.end && h.start < c.end) {
+                    chosen.push(h.clone());
+                }
+            }
+        }
+        chosen.sort_by_key(|h| h.start);
+        chosen
+    }
+
+    #[test]
+    fn select_agrees_with_comparing_every_hit() {
+        let mut x = 3u64;
+        let mut below = |n: usize| {
+            x = x
+                .wrapping_mul(0x5851_F42D_4C95_7F2D)
+                .wrapping_add(0x1405_7B7E);
+            (x >> 33) as usize % n
+        };
+        for round in 0..4000 {
+            let len = [10, 80, 600][round % 3];
+            let hits: Vec<Hit> = (0..below(50))
+                .map(|i| {
+                    let s = below(len);
+                    let act = match below(4) {
+                        0 => Act::Block,
+                        1 => Act::Alert,
+                        _ => Act::Replace("x".into()),
+                    };
+                    // (the number tells hits with the same span apart)
+                    let f = Finding::new("t", "t", Category::Canary, Method::Deterministic, 1.0)
+                        .with_evidence(i.to_string());
+                    let prio = [10, 50, 50, 90][below(4)];
+                    Hit::new(s, s + 1 + below(len / 5), prio, act, f)
+                })
+                .collect();
+            let show = |v: Vec<Hit>| -> Vec<_> {
+                v.into_iter()
+                    .map(|h| (h.start, h.end, h.prio, h.finding.evidence))
+                    .collect()
+            };
+            assert_eq!(
+                show(select(hits.clone())),
+                show(select_by_comparing(hits.clone())),
+                "round {round}"
+            );
+        }
+    }
 }

@@ -1,5 +1,56 @@
 //! Small text helpers.
 
+/// The parts of a text that chosen hits cover. Adding a span and asking
+/// whether one overlaps take O(log n), so choosing among n hits takes
+/// O(n log n).
+#[derive(Default)]
+pub struct Taken {
+    /// Start and end of each part. Parts do not overlap (overlapping spans
+    /// are merged), so their ends ascend with their starts.
+    parts: std::collections::BTreeMap<usize, usize>,
+}
+
+impl Taken {
+    pub fn new(spans: impl IntoIterator<Item = (usize, usize)>) -> Self {
+        let mut t = Self::default();
+        spans.into_iter().for_each(|(s, e)| t.add(s, e));
+        t
+    }
+
+    /// Whether a span added before has a char in `start..end`.
+    pub fn overlaps(&self, start: usize, end: usize) -> bool {
+        self.parts
+            .range(..end)
+            .next_back()
+            .is_some_and(|(_, &e)| start < e)
+    }
+
+    pub fn add(&mut self, mut start: usize, mut end: usize) {
+        if start >= end {
+            return;
+        }
+        // each part is removed once at most
+        while let Some((&s, &e)) = self.parts.range(..end).next_back() {
+            if e <= start {
+                break;
+            }
+            self.parts.remove(&s);
+            start = start.min(s);
+            end = end.max(e);
+        }
+        self.parts.insert(start, end);
+    }
+
+    /// Adds `start..end` unless it overlaps; whether it was added.
+    pub fn claim(&mut self, start: usize, end: usize) -> bool {
+        let free = !self.overlaps(start, end);
+        if free {
+            self.add(start, end);
+        }
+        free
+    }
+}
+
 /// Last `n` chars of `s[..pos]`.
 pub fn look_back(s: &str, pos: usize, n: usize) -> &str {
     let head = &s[..pos];
@@ -426,6 +477,36 @@ impl<'a> TagFinder<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`Taken`] answers what a comparison with every span does.
+    #[test]
+    fn taken_agrees_with_a_list_of_spans() {
+        let mut x = 7u64;
+        let mut below = |n: usize| {
+            x = x
+                .wrapping_mul(0x5851_F42D_4C95_7F2D)
+                .wrapping_add(0x1405_7B7E);
+            (x >> 33) as usize % n
+        };
+        for round in 0..3000 {
+            let len = [12, 60, 400][round % 3];
+            let (mut taken, mut list) = (Taken::default(), Vec::new());
+            for _ in 0..40 {
+                let s = below(len);
+                let e = s + 1 + below(len / 6);
+                let hit = list.iter().any(|&(a, b)| a < e && s < b);
+                assert_eq!(taken.overlaps(s, e), hit, "{list:?} {s}..{e}");
+                // (overlapping spans are added too)
+                if below(3) == 0 {
+                    taken.add(s, e);
+                    list.push((s, e));
+                } else if taken.claim(s, e) {
+                    assert!(!hit);
+                    list.push((s, e));
+                }
+            }
+        }
+    }
 
     #[test]
     fn masks() {
