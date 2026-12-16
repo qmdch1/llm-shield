@@ -1,0 +1,874 @@
+//! Hidden text by colour in presentations and Word documents: the colour
+//! of a run and of what is drawn under it come from the theme, carry
+//! transforms or belong to a table. Each classified case has ordinary
+//! documents next to it that must stay quiet.
+
+use super::tests::docs::*;
+use super::tests::{fwd, run, signal};
+use super::tests_residual::{
+    pptx, pptx_theme, pptx_with_rels, text_shape, A_NS, LAYOUT_REL, WHITE,
+};
+
+type Parts = Vec<(&'static str, String)>;
+
+const BG1: &str = r#"<p:bgRef idx="1001"><a:schemeClr val="bg1"/></p:bgRef>"#;
+
+/// A solid fill with scheme colour `name` and `transforms` inside.
+fn scheme(name: &str, transforms: &str) -> String {
+    format!(r#"<a:solidFill><a:schemeClr val="{name}">{transforms}</a:schemeClr></a:solidFill>"#)
+}
+
+fn srgb(hex: &str) -> String {
+    format!(r#"<a:solidFill><a:srgbClr val="{hex}"/></a:solidFill>"#)
+}
+
+/// The light test theme with fill styles and master background `bg`:
+/// style 1 is the placeholder colour, 2 a tinted placeholder, 3 a
+/// gradient, 4 a picture; background styles: plain, shaded, gradient.
+fn theme(bg: &str) -> Parts {
+    let mut parts = pptx_theme(bg, "FFFFFF", "000000", "");
+    let fmt = r#"<a:accent2><a:srgbClr val="ED7D31"/></a:accent2></a:clrScheme><a:fmtScheme name="F"><a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"><a:tint val="20000"/></a:schemeClr></a:solidFill><a:gradFill><a:gsLst><a:gs pos="0"><a:schemeClr val="phClr"><a:lumMod val="110000"/></a:schemeClr></a:gs><a:gs pos="100000"><a:schemeClr val="phClr"><a:shade val="20000"/></a:schemeClr></a:gs></a:gsLst></a:gradFill><a:blipFill/></a:fillStyleLst><a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"><a:shade val="5000"/></a:schemeClr></a:solidFill><a:gradFill><a:gsLst><a:gs pos="0"><a:schemeClr val="phClr"/></a:gs><a:gs pos="100000"><a:schemeClr val="tx1"/></a:gs></a:gsLst></a:gradFill></a:bgFillStyleLst></a:fmtScheme>"#;
+    for (name, d) in &mut parts {
+        if *name == "ppt/theme/theme1.xml" {
+            *d = d.replace("</a:clrScheme>", fmt);
+        }
+    }
+    parts
+}
+
+/// `n` values that do not compress to nothing (a package of repeated
+/// markup is refused for its compression ratio before it is read).
+fn noise(n: u64) -> impl Iterator<Item = u64> {
+    (1..=n).map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 8)
+}
+
+fn deck(cs: &str, parts: &Parts) -> crate::Inspected {
+    run(pptx(cs, &[LAYOUT_REL], parts), None)
+}
+
+fn tree(shapes: &str) -> String {
+    format!("<p:spTree>{shapes}</p:spTree>")
+}
+
+#[track_caller]
+fn hidden(r: &crate::Inspected, what: &str) {
+    let d = signal(r, "doc.hidden_text").map(|s| s.detail.clone());
+    assert!(
+        d.as_ref().is_some_and(|d| d.contains(what)),
+        "{what:?} not in {d:?}"
+    );
+}
+
+#[track_caller]
+fn quiet(r: &crate::Inspected) {
+    for id in ["doc.hidden_text", "doc.hidden_content"] {
+        let s = signal(r, id).map(|s| &s.detail);
+        assert!(s.is_none(), "{id}: {s:?}");
+    }
+}
+
+#[test]
+fn pptx_transformed_colours_are_compared() {
+    let parts = theme(BG1);
+    let lighter80 = r#"<a:lumMod val="20000"/><a:lumOff val="80000"/>"#;
+    let cases = [
+        // Text and fill are the same tint of an accent colour.
+        (scheme("accent1", lighter80), scheme("accent1", lighter80)),
+        // White text on "Background 1, Darker 5%", and the reverse.
+        (
+            scheme("bg1", r#"<a:lumMod val="95000"/>"#),
+            WHITE.to_string(),
+        ),
+        (
+            WHITE.to_string(),
+            scheme("bg1", r#"<a:lumMod val="95000"/>"#),
+        ),
+        // Black text whose transforms make it white.
+        (
+            WHITE.to_string(),
+            scheme("tx1", r#"<a:lumMod val="0"/><a:lumOff val="100000"/>"#),
+        ),
+        (WHITE.to_string(), scheme("tx1", "<a:inv/>")),
+        (WHITE.to_string(), scheme("accent1", r#"<a:tint val="0"/>"#)),
+    ];
+    for (fill, rpr) in cases {
+        let r = deck(&tree(&text_shape(&fill, &rpr, "same colour")), &parts);
+        assert!(fwd(&r).contains("same colour"));
+        hidden(&r, "text coloured like its shape fill");
+    }
+    // On the slide background: the slide's own and the inherited one.
+    let grey = scheme("bg1", r#"<a:lumMod val="95000"/>"#);
+    let r = deck(&tree(&text_shape("", &grey, "t")), &parts);
+    hidden(&r, "text coloured like the slide background");
+    let bg = format!("<p:bg><p:bgPr>{grey}<a:effectLst/></p:bgPr></p:bg>");
+    let r = deck(
+        &format!("{bg}{}", tree(&text_shape("", WHITE, "t"))),
+        &parts,
+    );
+    hidden(&r, "text coloured like the slide background");
+    let master = theme(&format!("<p:bgPr>{grey}<a:effectLst/></p:bgPr>"));
+    let r = deck(&tree(&text_shape("", WHITE, "t")), &master);
+    hidden(&r, "text coloured like the slide background");
+}
+
+#[test]
+fn pptx_readable_transformed_colours_are_not_flagged() {
+    let parts = theme(BG1);
+    let lighter80 = r#"<a:lumMod val="20000"/><a:lumOff val="80000"/>"#;
+    let darker25 = r#"<a:lumMod val="75000"/>"#;
+    for (fill, rpr) in [
+        // Dark text on a light tint, white text on a dark shade.
+        (scheme("accent1", lighter80), scheme("tx1", "")),
+        (
+            scheme("accent1", lighter80),
+            scheme("tx1", r#"<a:lumMod val="65000"/><a:lumOff val="35000"/>"#),
+        ),
+        (scheme("accent1", darker25), WHITE.to_string()),
+        (
+            scheme("bg1", r#"<a:lumMod val="50000"/>"#),
+            WHITE.to_string(),
+        ),
+        // Grey text on the white page.
+        (
+            String::new(),
+            scheme("tx1", r#"<a:lumMod val="50000"/><a:lumOff val="50000"/>"#),
+        ),
+        // Red on dark blue, orange on light blue: alike in brightness
+        // only, the reader sees them.
+        (scheme("accent1", darker25), srgb("FF0000")),
+        (
+            scheme("accent1", r#"<a:lumMod val="100000"/>"#),
+            scheme("accent2", r#"<a:lumMod val="75000"/>"#),
+        ),
+        // A transform Shield does not resolve, a colour that is none.
+        (scheme("bg1", r#"<a:gamma/>"#), WHITE.to_string()),
+        (
+            scheme("bg1", r#"<a:redMod val="90000"/>"#),
+            WHITE.to_string(),
+        ),
+        (scheme("bg1", r#"<a:lumMod val="x"/>"#), WHITE.to_string()),
+        (scheme("nosuch", lighter80), WHITE.to_string()),
+        (scheme("phClr", lighter80), WHITE.to_string()),
+        // Inherited text colour.
+        (scheme("bg1", r#"<a:lumMod val="95000"/>"#), String::new()),
+    ] {
+        quiet(&deck(&tree(&text_shape(&fill, &rpr, "readable")), &parts));
+    }
+}
+
+/// `n` transforms on one colour: read in linear time, and a colour with
+/// more of them than any editor writes is not resolved.
+#[test]
+fn pptx_many_transforms_are_bounded() {
+    let parts = theme(BG1);
+    let many: String = noise(100_000)
+        .map(|v| format!(r#"<a:lumMod val="100000" n="{v:x}"/>"#))
+        .collect();
+    let t = std::time::Instant::now();
+    let r = deck(
+        &tree(&text_shape(WHITE, &scheme("bg1", &many), "t")),
+        &parts,
+    );
+    assert!(t.elapsed() < std::time::Duration::from_secs(10));
+    quiet(&r);
+}
+
+/// A shape with theme style `fill_ref` (the default of a drawn shape),
+/// its own fill `fill`, and a run formatted by `rpr`.
+fn styled_shape(fill: &str, fill_ref: &str, rpr: &str, text: &str) -> String {
+    format!(
+        r#"<p:sp><p:nvSpPr><p:cNvPr id="4" name="s"/></p:nvSpPr><p:spPr>{fill}</p:spPr><p:style><a:lnRef idx="2"><a:schemeClr val="accent1"><a:shade val="50000"/></a:schemeClr></a:lnRef>{fill_ref}<a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></p:style><p:txBody><a:p><a:r><a:rPr lang="en-US">{rpr}</a:rPr><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>"#
+    )
+}
+
+fn fill_ref(idx: &str, color: &str) -> String {
+    format!(r#"<a:fillRef idx="{idx}"><a:schemeClr val="{color}"/></a:fillRef>"#)
+}
+
+#[test]
+fn pptx_theme_styled_shape_fills_are_compared() {
+    let parts = theme(BG1);
+    let blue = srgb("4472C4");
+    for (own, style, rpr) in [
+        // The default shape: style 1 with accent 1.
+        ("", fill_ref("1", "accent1"), blue.clone()),
+        ("", fill_ref("1", "lt1"), WHITE.to_string()),
+        // Style 2 tints the colour; background style 1.
+        ("", fill_ref("2", "accent1"), WHITE.to_string()),
+        ("", fill_ref("1001", "bg1"), WHITE.to_string()),
+        // The colour given to the style carries a transform itself.
+        (
+            "",
+            r#"<a:fillRef idx="1"><a:schemeClr val="dk1"><a:tint val="3000"/></a:schemeClr></a:fillRef>"#
+                .to_string(),
+            WHITE.to_string(),
+        ),
+        // The shape's own fill wins over the style.
+        (WHITE, fill_ref("1", "accent1"), WHITE.to_string()),
+    ] {
+        let r = deck(&tree(&styled_shape(own, &style, &rpr, "hidden")), &parts);
+        assert!(fwd(&r).contains("hidden"));
+        hidden(&r, "text coloured like its shape fill");
+    }
+    // No fill of its own, over the white background.
+    let r = deck(
+        &tree(&styled_shape(
+            "<a:noFill/>",
+            &fill_ref("1", "accent1"),
+            WHITE,
+            "t",
+        )),
+        &parts,
+    );
+    hidden(&r, "text coloured like the slide background");
+}
+
+#[test]
+fn pptx_default_shapes_are_not_flagged() {
+    let parts = theme(BG1);
+    let blue = srgb("4472C4");
+    let black = scheme("tx1", "");
+    for (own, style, rpr) in [
+        // The default look: light text on the accent colour, inherited
+        // or given.
+        ("", fill_ref("1", "accent1"), String::new()),
+        ("", fill_ref("1", "accent1"), WHITE.to_string()),
+        ("", fill_ref("1", "lt1"), black.clone()),
+        ("", fill_ref("2", "accent1"), black.clone()),
+        // Own fills win.
+        (blue.as_str(), fill_ref("1", "lt1"), WHITE.to_string()),
+        ("<a:grpFill/>", fill_ref("1", "lt1"), WHITE.to_string()),
+        ("<a:blipFill/>", fill_ref("1", "lt1"), WHITE.to_string()),
+        ("<a:noFill/>", fill_ref("1", "tx1"), black.clone()),
+        // A gradient and a picture style, a style the theme lacks.
+        ("", fill_ref("3", "accent1"), blue.clone()),
+        ("", fill_ref("4", "lt1"), WHITE.to_string()),
+        ("", fill_ref("9", "lt1"), WHITE.to_string()),
+        ("", fill_ref("1009", "lt1"), WHITE.to_string()),
+        ("", r#"<a:fillRef idx="1"/>"#.to_string(), WHITE.to_string()),
+    ] {
+        quiet(&deck(
+            &tree(&styled_shape(own, &style, &rpr, "readable")),
+            &parts,
+        ));
+    }
+}
+
+#[test]
+fn pptx_background_styles_are_resolved() {
+    let light = theme(BG1);
+    let on = |bg: &str, rpr: &str, parts: &Parts| {
+        deck(
+            &format!("{bg}{}", tree(&text_shape("", rpr, "words"))),
+            parts,
+        )
+    };
+    let black = scheme("tx1", "");
+    // Background style 2 of the theme shades the colour to near black.
+    let shaded = r#"<p:bgRef idx="1002"><a:schemeClr val="bg1"/></p:bgRef>"#;
+    let own = format!("<p:bg>{shaded}</p:bg>");
+    hidden(
+        &on(&own, &srgb("303030"), &light),
+        "text coloured like the slide background",
+    );
+    quiet(&on(&own, WHITE, &light));
+    let master = theme(shaded);
+    hidden(
+        &on("", &srgb("303030"), &master),
+        "text coloured like the slide background",
+    );
+    quiet(&on("", WHITE, &master));
+    // A gradient background is not judged.
+    let gradient = r#"<p:bgRef idx="1003"><a:schemeClr val="bg1"/></p:bgRef>"#;
+    for rpr in [WHITE, black.as_str()] {
+        quiet(&on(&format!("<p:bg>{gradient}</p:bg>"), rpr, &light));
+        quiet(&on("", rpr, &theme(gradient)));
+    }
+}
+
+/// The slide's own colour map and theme override decide what `bg1` and
+/// `tx1` are on it.
+#[test]
+fn pptx_slide_colour_map_override_is_applied() {
+    let parts = theme(BG1);
+    let swap = |shapes: &str| {
+        let bytes = format!(
+            r#"{}</p:cSld><p:clrMapOvr><a:overrideClrMapping bg1="dk1" tx1="lt1" bg2="dk2" tx2="lt2" accent1="accent1" accent2="accent2"/></p:clrMapOvr><p:cSld>"#,
+            tree(shapes)
+        );
+        deck(&bytes, &parts)
+    };
+    // The background is black there: white text is readable, black is not.
+    quiet(&swap(&text_shape("", WHITE, "t")));
+    quiet(&swap(&text_shape("", &scheme("tx1", ""), "t")));
+    hidden(
+        &swap(&text_shape("", &srgb("000000"), "t")),
+        "text coloured like the slide background",
+    );
+}
+
+/// A theme override of the slide replaces the colours of the master's
+/// theme.
+#[test]
+fn pptx_slide_theme_override_is_applied() {
+    let mut parts = theme(BG1);
+    parts.push((
+        "ppt/theme/themeOverride1.xml",
+        format!(
+            r#"<?xml version="1.0"?><a:themeOverride xmlns:a="{A_NS}"><a:clrScheme name="O"><a:dk1><a:srgbClr val="000000"/></a:dk1><a:lt1><a:srgbClr val="202020"/></a:lt1></a:clrScheme></a:themeOverride>"#
+        ),
+    ));
+    let over = (
+        "rIdOv",
+        "themeOverride",
+        "../theme/themeOverride1.xml",
+        false,
+    );
+    let deck = |rpr: &str| {
+        let t = tree(&text_shape("", rpr, "words"));
+        run(pptx(&t, &[LAYOUT_REL, over], &parts), None)
+    };
+    quiet(&deck(WHITE));
+    hidden(
+        &deck(&srgb("101010")),
+        "text coloured like the slide background",
+    );
+}
+
+/// A theme with more fill styles than any editor writes.
+#[test]
+fn pptx_large_theme_is_bounded() {
+    let mut parts = theme(BG1);
+    let style: String = noise(20_000)
+        .map(|v| format!(r#"<a:solidFill><a:schemeClr val="phClr"><a:tint val="90000" n="{v:x}{v:x}"/></a:schemeClr></a:solidFill>"#))
+        .collect();
+    for (name, d) in &mut parts {
+        if *name == "ppt/theme/theme1.xml" {
+            *d = d.replace("</a:fillStyleLst>", &format!("{style}</a:fillStyleLst>"));
+        }
+    }
+    let shapes: String = noise(2_000)
+        .map(|v| {
+            let words = format!("{v:x} ").repeat(5);
+            styled_shape("", &fill_ref("19000", "lt1"), WHITE, &words)
+        })
+        .collect();
+    let t = std::time::Instant::now();
+    let r = deck(&tree(&shapes), &parts);
+    assert!(t.elapsed() < std::time::Duration::from_secs(10));
+    quiet(&r);
+}
+
+const STYLE_ID: &str = "{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}";
+
+/// `ppt/tableStyles.xml` with the default table style (Medium Style 2,
+/// Accent 1) as PowerPoint writes it, and the parts `extra` in it.
+fn table_styles(extra: &str) -> Parts {
+    let part = |name: &str, fill: &str| {
+        format!(
+            r#"<a:{name}><a:tcTxStyle><a:schemeClr val="lt1"/></a:tcTxStyle><a:tcStyle><a:tcBdr><a:top><a:ln><a:solidFill><a:schemeClr val="lt1"/></a:solidFill></a:ln></a:top></a:tcBdr>{fill}</a:tcStyle></a:{name}>"#
+        )
+    };
+    let fill = |t: &str| format!("<a:fill>{}</a:fill>", scheme("accent1", t));
+    let mut style = [
+        part("wholeTbl", &fill(r#"<a:tint val="20000"/>"#)),
+        part("band1H", &fill(r#"<a:tint val="40000"/>"#)),
+        part("band2H", ""),
+        part("lastRow", &fill("")),
+        part("firstCol", &fill("")),
+        part("firstRow", &fill("")),
+    ]
+    .concat();
+    style.push_str(extra);
+    vec![(
+        "ppt/tableStyles.xml",
+        format!(
+            r#"<?xml version="1.0"?><a:tblStyleLst xmlns:a="{A_NS}" def="{STYLE_ID}"><a:tblStyle styleId="{STYLE_ID}" styleName="Medium Style 2 - Accent 1">{style}</a:tblStyle><a:tblStyle styleId="{{2D5ABB26-0587-4C30-8999-92F81FD0307C}}" styleName="No Style, No Grid"><a:wholeTbl><a:tcStyle><a:tcBdr/><a:fill><a:noFill/></a:fill></a:tcStyle></a:wholeTbl></a:tblStyle></a:tblStyleLst>"#
+        ),
+    )]
+}
+
+/// A cell with a run formatted by `rpr` and the cell properties `tcpr`
+/// (which follow the text in the file).
+fn cell(rpr: &str, text: &str, tcpr: &str) -> String {
+    format!(
+        r#"<a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:rPr>{rpr}</a:rPr><a:t>{text}</a:t></a:r></a:p></a:txBody><a:tcPr><a:lnL><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></a:lnL>{tcpr}</a:tcPr></a:tc>"#
+    )
+}
+
+fn table(flags: &str, style: &str, rows: &[Vec<String>]) -> String {
+    let cols = r#"<a:gridCol w="100"/>"#.repeat(rows[0].len());
+    let rows: String = rows
+        .iter()
+        .map(|r| format!(r#"<a:tr h="100">{}</a:tr>"#, r.concat()))
+        .collect();
+    let style = if style.is_empty() {
+        String::new()
+    } else {
+        format!("<a:tableStyleId>{style}</a:tableStyleId>")
+    };
+    format!(
+        r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="5" name="tbl"/></p:nvGraphicFramePr><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblPr {flags}>{style}</a:tblPr><a:tblGrid>{cols}</a:tblGrid>{rows}</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#
+    )
+}
+
+/// The deck with the table-style part; the presentation points at it.
+fn table_deck(shapes: &str, extra: &str) -> crate::Inspected {
+    let mut parts = theme(BG1);
+    parts.extend(table_styles(extra));
+    let pres_rels = rels(&[
+        ("rId1", "slide", "slides/slide1.xml", false),
+        ("rId9", "tableStyles", "tableStyles.xml", false),
+    ]);
+    let bytes = pptx_with_rels(&tree(shapes), &[LAYOUT_REL], &parts, &pres_rels);
+    run(bytes, None)
+}
+
+const FLAGS: &str = r#"firstRow="1" bandRow="1""#;
+
+#[test]
+fn pptx_text_coloured_like_its_table_cell_is_hidden() {
+    let what = "text coloured like its table cell";
+    let light = r#"<a:lumMod val="20000"/><a:lumOff val="80000"/>"#;
+    // The cell's own fill, which follows the text in the file.
+    for (rpr, own) in [
+        (WHITE.to_string(), WHITE.to_string()),
+        (
+            WHITE.to_string(),
+            scheme("bg1", r#"<a:lumMod val="95000"/>"#),
+        ),
+        (scheme("accent1", light), scheme("accent1", light)),
+    ] {
+        for style in ["", STYLE_ID] {
+            let t = table(FLAGS, style, &[vec![cell(&rpr, "cell words", &own)]]);
+            let r = table_deck(&t, "");
+            assert!(fwd(&r).contains("cell words"));
+            hidden(&r, what);
+        }
+    }
+    // The table style: header, banded row, whole table, last row, first
+    // column.
+    let plain = |n: usize| vec![cell("", "x", ""); n];
+    let blue = srgb("4472C4");
+    let with = |row: usize, col: usize, rpr: &str| {
+        let mut rows = vec![plain(2), plain(2), plain(2), plain(2)];
+        rows[row][col] = cell(rpr, "words", "");
+        rows
+    };
+    for (flags, row, col, rpr) in [
+        (FLAGS, 0, 1, blue.as_str()),
+        (FLAGS, 2, 0, WHITE),           // E9EBF5
+        (FLAGS, 1, 0, &srgb("CFD5EA")), // band1H
+        ("", 1, 1, WHITE),              // whole table
+        (r#"lastRow="1""#, 3, 0, blue.as_str()),
+        (r#"firstCol="1" bandRow="1""#, 1, 0, blue.as_str()),
+    ] {
+        let r = table_deck(&table(flags, STYLE_ID, &with(row, col, rpr)), "");
+        hidden(&r, what);
+    }
+}
+
+#[test]
+fn pptx_ordinary_tables_are_not_flagged() {
+    let blue = srgb("4472C4");
+    let black = scheme("tx1", "");
+    let row = |rpr: &str| vec![cell(rpr, "a", ""), cell(rpr, "b", "")];
+    // Header with white text, banded rows with dark text, given or
+    // inherited.
+    for (head, body) in [(WHITE, black.as_str()), ("", "")] {
+        let rows = [row(head), row(body), row(body), row(body)];
+        quiet(&table_deck(&table(FLAGS, STYLE_ID, &rows), ""));
+    }
+    let white_rows = [row(WHITE), row(WHITE)];
+    // A total row and a first column in the accent colour.
+    for flags in [
+        r#"firstRow="1" lastRow="1""#,
+        r#"firstRow="1" firstCol="1" lastRow="1""#,
+    ] {
+        let rows = [row(WHITE), row(black.as_str()), row(WHITE)];
+        let rows = if flags.contains("firstCol") {
+            let mut r = rows;
+            r[1][0] = cell(WHITE, "a", "");
+            r
+        } else {
+            rows
+        };
+        quiet(&table_deck(&table(flags, STYLE_ID, &rows), ""));
+    }
+    // A style the file does not define, no style, a style given in the
+    // table itself: not judged.
+    for style in ["", "{11111111-2222-3333-4444-555555555555}"] {
+        quiet(&table_deck(&table(FLAGS, style, &white_rows), ""));
+    }
+    // Own fills win over the style; pictures are not judged.
+    for own in [blue.as_str(), "<a:blipFill/>", "<a:gradFill/>"] {
+        let t = table("", STYLE_ID, &[vec![cell(WHITE, "a", own)]]);
+        quiet(&table_deck(&t, ""));
+    }
+    // Two parts of the style that meet in one cell and disagree.
+    let grey = format!(
+        "<a:lastCol><a:tcStyle><a:fill>{}</a:fill></a:tcStyle></a:lastCol>",
+        srgb("FFFFFF")
+    );
+    let rows = [row(WHITE), vec![cell("", "a", ""), cell("", "b", "")]];
+    quiet(&table_deck(
+        &table(r#"firstRow="1" lastCol="1""#, STYLE_ID, &rows),
+        &grey,
+    ));
+}
+
+/// A cell without a fill shows the slide background, or what is drawn
+/// under the table.
+#[test]
+fn pptx_transparent_table_cells_show_the_slide() {
+    let none = "{2D5ABB26-0587-4C30-8999-92F81FD0307C}";
+    let what = "text coloured like the slide background";
+    for (style, own) in [(none, ""), ("", "<a:noFill/>"), (none, "<a:noFill/>")] {
+        let t = table("", style, &[vec![cell(WHITE, "words", own)]]);
+        hidden(&table_deck(&t, ""), what);
+        let r = table_deck(
+            &format!("{}{t}", text_shape(&srgb("203864"), "", "panel")),
+            "",
+        );
+        assert!(signal(&r, "doc.hidden_text").is_none());
+        assert!(signal(&r, "doc.hidden_content").is_some_and(|s| s.detail.contains(what)));
+        let t = table("", style, &[vec![cell(&scheme("tx1", ""), "words", own)]]);
+        quiet(&table_deck(&t, ""));
+    }
+}
+
+/// A large table in a large style list stays linear.
+#[test]
+fn pptx_large_table_is_bounded() {
+    let rows: Vec<Vec<String>> = (0..500)
+        .map(|_| {
+            noise(20)
+                .map(|v| cell(&srgb("000000"), &format!("{v:x}"), ""))
+                .collect()
+        })
+        .collect();
+    let t0 = std::time::Instant::now();
+    quiet(&table_deck(&table(FLAGS, STYLE_ID, &rows[..1]), ""));
+    let r = table_deck(&table(r#"bandRow="1""#, STYLE_ID, &rows), "");
+    assert!(t0.elapsed() < std::time::Duration::from_secs(20));
+    quiet(&r);
+}
+
+fn gradient(stops: &[&str]) -> String {
+    let gs: String = stops
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!(r#"<a:gs pos="{}">{c}</a:gs>"#, i * 50_000))
+        .collect();
+    format!(
+        r#"<a:gradFill rotWithShape="1"><a:gsLst>{gs}</a:gsLst><a:lin ang="5400000" scaled="0"/></a:gradFill>"#
+    )
+}
+
+#[test]
+fn pptx_gradient_of_the_text_colour_is_a_plain_fill() {
+    let parts = theme(BG1);
+    let white = r#"<a:srgbClr val="FFFFFF"/>"#;
+    let off = r#"<a:schemeClr val="bg1"><a:lumMod val="95000"/></a:schemeClr>"#;
+    let near = gradient(&[white, off, white]);
+    let r = deck(&tree(&text_shape(&near, WHITE, "words")), &parts);
+    hidden(&r, "text coloured like its shape fill");
+    let bg = format!("<p:bg><p:bgPr>{near}</p:bgPr></p:bg>");
+    let r = deck(
+        &format!("{bg}{}", tree(&text_shape("", WHITE, "words"))),
+        &parts,
+    );
+    hidden(&r, "text coloured like the slide background");
+    let r = table_deck(&table("", "", &[vec![cell(WHITE, "words", &near)]]), "");
+    hidden(&r, "text coloured like its table cell");
+}
+
+#[test]
+fn pptx_other_gradients_and_pictures_are_not_flagged() {
+    let parts = theme(BG1);
+    let white = r#"<a:srgbClr val="FFFFFF"/>"#;
+    let black = r#"<a:srgbClr val="000000"/>"#;
+    let clear = r#"<a:srgbClr val="FFFFFF"><a:alpha val="0"/></a:srgbClr>"#;
+    let unknown = r#"<a:schemeClr val="nosuch"/>"#;
+    for fill in [
+        gradient(&[white, black]),
+        gradient(&[white, black, white]),
+        gradient(&[white, clear]),
+        gradient(&[white, unknown]),
+        gradient(&[]),
+        gradient(&[white; 400]),
+        "<a:blipFill/>".into(),
+        "<a:pattFill><a:fgClr><a:srgbClr val=\"FFFFFF\"/></a:fgClr></a:pattFill>".into(),
+    ] {
+        quiet(&deck(&tree(&text_shape(&fill, WHITE, "words")), &parts));
+        let dark = gradient(&[white, white]);
+        quiet(&deck(
+            &tree(&text_shape(&dark, &scheme("tx1", ""), "words")),
+            &parts,
+        ));
+    }
+}
+
+/// A DOCX with the Office theme, `styles` in `styles.xml` and colour
+/// mapping `map` in its settings.
+fn word(body: &str, styles: &str, map: &str) -> crate::Inspected {
+    run(word_bytes(body, styles, map), None)
+}
+
+fn word_bytes(body: &str, styles: &str, map: &str) -> Vec<u8> {
+    let theme = theme(BG1)
+        .into_iter()
+        .find(|(n, _)| n.ends_with("theme1.xml"))
+        .expect("theme")
+        .1;
+    let parts = [
+        ("word/theme/theme1.xml", theme),
+        (
+            "word/styles.xml",
+            format!(r#"<?xml version="1.0"?><w:styles xmlns:w="{W_NS}">{styles}</w:styles>"#),
+        ),
+        (
+            "word/settings.xml",
+            format!(r#"<?xml version="1.0"?><w:settings xmlns:w="{W_NS}">{map}</w:settings>"#),
+        ),
+    ];
+    let doc_rels = [
+        ("rId1", "theme", "theme/theme1.xml", false),
+        ("rId2", "styles", "styles.xml", false),
+        ("rId3", "settings", "settings.xml", false),
+    ];
+    docx(body, &parts, &doc_rels)
+}
+
+fn word_run(color: &str, text: &str) -> String {
+    format!(
+        "<w:p><w:r><w:rPr><w:color {color}/></w:rPr><w:t xml:space=\"preserve\">{text}</w:t></w:r></w:p>"
+    )
+}
+
+const LIKE_BG: &str = "text coloured like its background";
+
+#[test]
+fn docx_theme_colours_are_compared() {
+    // The theme colour decides, not the value kept next to it.
+    for color in [
+        r#"w:val="000000" w:themeColor="background1""#,
+        r#"w:val="auto" w:themeColor="light1""#,
+        r#"w:val="000000" w:themeColor="background1" w:themeShade="F2""#,
+        r#"w:val="000000" w:themeColor="text1" w:themeTint="0A""#,
+    ] {
+        let r = word(&word_run(color, "white words"), "", "");
+        assert!(fwd(&r).contains("white words"));
+        hidden(&r, LIKE_BG);
+    }
+    // Shading by a theme colour, and a colour from a style.
+    let shaded = |shd: &str, color: &str| {
+        format!(
+            "<w:p><w:pPr><w:shd w:val=\"clear\" {shd}/></w:pPr><w:r><w:rPr><w:color {color}/></w:rPr><w:t>words</w:t></w:r></w:p>"
+        )
+    };
+    let light = r#"w:fill="000000" w:themeFill="accent1" w:themeFillTint="33""#;
+    hidden(&word(&shaded(light, r#"w:val="D9E2F3""#), "", ""), LIKE_BG);
+    let style = r#"<w:style w:type="paragraph" w:styleId="P"><w:rPr><w:color w:val="000000" w:themeColor="background1"/></w:rPr></w:style>"#;
+    let body = r#"<w:p><w:pPr><w:pStyle w:val="P"/></w:pPr><w:r><w:t>words</w:t></w:r></w:p>"#;
+    hidden(&word(body, style, ""), LIKE_BG);
+    // The settings map the background to a dark colour.
+    let map = r#"<w:clrSchemeMapping w:bg1="dark1" w:t1="light1"/>"#;
+    let white = word_run(r#"w:val="000000" w:themeColor="text1""#, "words");
+    hidden(&word(&white, "", map), LIKE_BG);
+}
+
+#[test]
+fn docx_readable_theme_colours_are_not_flagged() {
+    for color in [
+        r#"w:val="000000" w:themeColor="text1""#,
+        r#"w:val="FFFFFF" w:themeColor="text1""#,
+        r#"w:val="2F5496" w:themeColor="accent1" w:themeShade="BF""#,
+        r#"w:val="7F7F7F" w:themeColor="text1" w:themeTint="80""#,
+        r#"w:val="auto""#,
+        r#"w:val="000000" w:themeColor="nosuch""#,
+    ] {
+        quiet(&word(&word_run(color, "words"), "", ""));
+    }
+    // White on a dark theme shading; the stored fill is stale.
+    let body = r#"<w:p><w:pPr><w:shd w:val="clear" w:fill="FFFFFF" w:themeFill="accent1" w:themeFillShade="80"/></w:pPr><w:r><w:rPr><w:color w:val="FFFFFF" w:themeColor="background1"/></w:rPr><w:t>words</w:t></w:r></w:p>"#;
+    quiet(&word(body, "", ""));
+}
+
+/// Table styles like Word's "Grid Table 4 - Accent 1": an accent header,
+/// total row and first column, light bands; `Child` inherits them.
+fn word_table_styles() -> String {
+    let part = |kind: &str, shd: &str| {
+        format!(
+            r#"<w:tblStylePr w:type="{kind}"><w:rPr><w:b/></w:rPr><w:tcPr><w:tcBorders/><w:shd w:val="clear" w:color="auto" {shd}/></w:tcPr></w:tblStylePr>"#
+        )
+    };
+    let accent = r#"w:fill="4472C4" w:themeFill="accent1""#;
+    let light = r#"w:fill="D9E2F3" w:themeFill="accent1" w:themeFillTint="33""#;
+    format!(
+        r#"<w:style w:type="table" w:styleId="Grid4"><w:name w:val="Grid Table 4 Accent 1"/><w:tblPr><w:tblStyleRowBandSize w:val="1"/></w:tblPr>{}{}{}</w:style><w:style w:type="table" w:styleId="Child"><w:basedOn w:val="Grid4"/></w:style><w:style w:type="table" w:styleId="Dark"><w:tcPr><w:shd w:val="clear" w:fill="203864"/></w:tcPr></w:style>"#,
+        part("firstRow", accent),
+        part("lastRow", accent),
+        part("band1Horz", light),
+    )
+}
+
+/// A Word table of one column; each row is a run colour and cell
+/// properties.
+fn word_table(style: &str, look: &str, rows: &[(&str, &str)]) -> String {
+    let rows: String = rows
+        .iter()
+        .map(|(color, tcpr)| {
+            format!(
+                "<w:tr><w:tc><w:tcPr><w:tcW w:w=\"100\"/>{tcpr}</w:tcPr>{}</w:tc></w:tr>",
+                word_run(color, "words")
+            )
+        })
+        .collect();
+    format!(
+        r#"<w:tbl><w:tblPr><w:tblStyle w:val="{style}"/>{look}</w:tblPr><w:tblGrid><w:gridCol w:w="100"/></w:tblGrid>{rows}</w:tbl>"#
+    )
+}
+
+const LOOK_TOTAL: &str = r#"<w:tblLook w:val="0460" w:firstRow="1" w:lastRow="1" w:firstColumn="0" w:lastColumn="0" w:noHBand="0" w:noVBand="1"/>"#;
+/// Without the attributes newer versions of Word add.
+const LOOK: &str = r#"<w:tblLook w:val="0420"/>"#;
+
+#[test]
+fn docx_text_coloured_like_its_table_style_is_hidden() {
+    let blue = r#"w:val="4472C4""#;
+    let none = r#"w:val="000000""#;
+    let light = r#"w:val="D9E2F3""#;
+    for (style, look, rows) in [
+        ("Grid4", LOOK, vec![(blue, ""), (none, "")]),
+        ("Child", LOOK, vec![(blue, ""), (none, "")]),
+        ("Grid4", LOOK, vec![(none, ""), (light, ""), (none, "")]),
+        // The last row shows only when the table ends.
+        (
+            "Grid4",
+            LOOK_TOTAL,
+            vec![(none, ""), (none, ""), (blue, "")],
+        ),
+        ("Dark", "", vec![(r#"w:val="203864""#, "")]),
+        // Own shading wins over the style.
+        (
+            "Dark",
+            LOOK,
+            vec![(
+                r#"w:val="FFFFFF""#,
+                r#"<w:shd w:val="clear" w:fill="FFFFFF"/>"#,
+            )],
+        ),
+    ] {
+        let r = word(&word_table(style, look, &rows), &word_table_styles(), "");
+        assert!(fwd(&r).contains("words"));
+        hidden(&r, &format!("{LIKE_BG}: 5 chars"));
+    }
+}
+
+#[test]
+fn docx_ordinary_styled_tables_are_not_flagged() {
+    let white = r#"w:val="FFFFFF" w:themeColor="background1""#;
+    let black = r#"w:val="000000""#;
+    let blue = r#"w:val="4472C4""#;
+    for (style, look, rows) in [
+        // White header and total, dark text in the bands.
+        ("Grid4", LOOK, vec![(white, ""), (black, ""), (black, "")]),
+        (
+            "Grid4",
+            LOOK_TOTAL,
+            vec![(white, ""), (black, ""), (black, ""), (white, "")],
+        ),
+        // Accent text in a row that is not the last one.
+        (
+            "Grid4",
+            LOOK_TOTAL,
+            vec![(white, ""), (blue, ""), (blue, ""), (white, "")],
+        ),
+        ("Dark", "", vec![(white, "")]),
+        // Red on dark blue is readable.
+        ("Dark", "", vec![(r#"w:val="FF0000""#, "")]),
+        // Without the table's own word on the parts it uses.
+        ("Grid4", "", vec![(white, ""), (black, "")]),
+        ("None", LOOK, vec![(black, ""), (blue, "")]),
+    ] {
+        quiet(&word(
+            &word_table(style, look, &rows),
+            &word_table_styles(),
+            "",
+        ));
+    }
+    // White text in a plain table is white on the page, also inside a
+    // table cell without a fill.
+    let inner = word_table("None", LOOK, &[(white, "")]);
+    hidden(&word(&inner, &word_table_styles(), ""), LIKE_BG);
+    let outer = |style: &str| {
+        format!(
+            r#"<w:tbl><w:tblPr><w:tblStyle w:val="{style}"/></w:tblPr><w:tr><w:tc>{inner}<w:p/></w:tc></w:tr></w:tbl>"#
+        )
+    };
+    hidden(&word(&outer("None"), &word_table_styles(), ""), LIKE_BG);
+    quiet(&word(&outer("Dark"), &word_table_styles(), ""));
+}
+
+/// The dearest theme and table styles that are still resolved, named by
+/// every shape and table of a large slide: each use costs a bounded
+/// number of steps, and a table style is resolved once per slide.
+#[test]
+fn pptx_costly_styles_are_bounded() {
+    let op = r#"<a:satMod val="99000"/><a:tint val="99000"/>"#.repeat(4);
+    let stop = format!(r#"<a:gs pos="0"><a:schemeClr val="phClr">{op}</a:schemeClr></a:gs>"#);
+    let grad = format!(
+        "<a:gradFill><a:gsLst>{}</a:gsLst></a:gradFill>",
+        stop.repeat(16)
+    );
+    let mut parts = theme(BG1);
+    for (name, d) in &mut parts {
+        if *name == "ppt/theme/theme1.xml" {
+            *d = d.replace("<a:fillStyleLst>", &format!("<a:fillStyleLst>{grad}"));
+        }
+    }
+    let shapes: String = noise(10_000)
+        .map(|v| {
+            let words = format!("{v:x} {:x}", v.rotate_left(17));
+            styled_shape("", &fill_ref("1", "accent1"), &srgb("000000"), &words)
+        })
+        .collect();
+    let t = std::time::Instant::now();
+    quiet(&deck(&tree(&shapes), &parts));
+    let tables: String = noise(10_000)
+        .map(|v| {
+            let words = format!("{v:x} {:x}", v.rotate_left(17));
+            table(FLAGS, STYLE_ID, &[vec![cell(&srgb("FFFFFF"), &words, "")]])
+        })
+        .collect();
+    quiet(&table_deck(&tables, ""));
+    assert!(t.elapsed() < std::time::Duration::from_secs(60));
+}
+
+/// A presentation and a Word document that use every reader of this
+/// file: seeds for the mutation harness.
+pub(super) fn mutation_seeds() -> [Vec<u8>; 2] {
+    let white = r#"<a:srgbClr val="FFFFFF"/>"#;
+    let rows = [
+        vec![cell(WHITE, "a", ""), cell("", "b", &gradient(&[white; 2]))],
+        vec![cell(WHITE, "c", "<a:noFill/>"), cell(WHITE, "d", "")],
+    ];
+    let shapes = format!(
+        "{}{}{}",
+        styled_shape("", &fill_ref("2", "accent1"), WHITE, "styled"),
+        styled_shape("", &fill_ref("3", "accent1"), WHITE, "gradient"),
+        table(r#"firstRow="1" lastCol="1" bandRow="1""#, STYLE_ID, &rows),
+    );
+    let mut parts = theme(BG1);
+    parts.extend(table_styles(""));
+    let pres_rels = rels(&[
+        ("rId1", "slide", "slides/slide1.xml", false),
+        ("rId9", "tableStyles", "tableStyles.xml", false),
+    ]);
+    let deck = pptx_with_rels(&tree(&shapes), &[LAYOUT_REL], &parts, &pres_rels);
+    let white = r#"w:val="FFFFFF" w:themeColor="background1" w:themeShade="F2""#;
+    let body = word_table("Child", LOOK_TOTAL, &[(white, ""), (white, "")]);
+    let map = r#"<w:clrSchemeMapping w:bg1="light1" w:t1="dark1"/>"#;
+    [deck, word_bytes(&body, &word_table_styles(), map)]
+}

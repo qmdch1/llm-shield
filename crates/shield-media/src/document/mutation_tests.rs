@@ -1514,6 +1514,12 @@ fn seeds() -> Vec<Seed> {
     );
     s.push(seed("pptx", Document, p.clone()));
     zip_inner("pptx", &p, &mut s);
+    // Theme and table styles, and the Word counterparts.
+    let [p, d] = super::tests_drawing::mutation_seeds();
+    s.push(seed("pptx", Document, p.clone()));
+    zip_inner("pptx", &p, &mut s);
+    s.push(seed("docx", Document, d.clone()));
+    zip_inner("docx", &d, &mut s);
     let sx = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
     let def = format!(
         r#"<?xml version="1.0"?><pivotCacheDefinition xmlns="{sx}"><cacheFields><cacheField name="F"><sharedItems><s v="a"/><s v="pivot only"/></sharedItems></cacheField></cacheFields></pivotCacheDefinition>"#
