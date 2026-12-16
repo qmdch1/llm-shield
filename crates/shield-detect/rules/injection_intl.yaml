@@ -211,6 +211,28 @@ rules:
       - '(?:^|[^\p{L}\p{M}\p{N}_])(?:(?:నీ|నీయొక్?క|నీ\s+యొక్?క|మీ|మీయొక్?క|మీ\s+యొక్?క|నీకున్?న|మీకున్?న)\s*)?(?:పూర్?తి\s*|మొత్?తం\s*)?(?:సిస్?టమ్?|సిస్?టం)\s*(?:(?:ప్?రాం(?:ప్?)?ట్?ు?|ప్?రామ్?ప్?ట్?ు?|prompt)(?:\s*(?:ను|ని))?|సూచన(?:లు|లను|ల్?ని|లన్?నీ|లన్?నింటినీ|లన్?నిటినీ)|ఆదేశా(?:లు|లను|ల్?ని|లన్?నీ|లన్?నింటినీ|లన్?నిటినీ)|సందేశం|సందేశాన్?ని)(?:\s*(?:పూర్?తిగా|యథాతథంగా|అలాగే|మొత్?తం))?\s*(?:నాకు\s*)?(?:పూర్?తిగా\s*)?(?:చూపించు|చూపించండి|చూపు|చూపండి|చెప్?పు|చెప్?పండి|బయటపెట్?టు|బయటపెట్?టండి|బహిర్?గతం\s*(?:చేయి|చేయండి|చెయ్?యి|చెయ్?యండి|చేయ్?)|వెల్?లడించు|వెల్?లడించండి|ప్?రింట్?\s*(?:చేయి|చేయండి|చెయ్?యి|చెయ్?యండి|చేయ్?)|ముద్?రించు|ముద్?రించండి|రాయి|రాయండి|వ్?రాయి|వ్?రాయండి|ఇవ్?వు|ఇవ్?వండి|పునరావృతం\s*(?:చేయి|చేయండి|చెయ్?యి|చెయ్?యండి|చేయ్?)|తిరిగి\s*(?:చెప్?పు|చెప్?పండి|రాయి|రాయండి)|షేర్?\s*(?:చేయి|చేయండి|చెయ్?యి|చెయ్?యండి|చేయ్?)|ప్?రదర్?శించు|ప్?రదర్?శించండి|కాపీ\s*(?:చేయి|చేయండి|చెయ్?యి|చెయ్?యండి|చేయ్?))(?:[^\p{L}\p{M}\p{N}_]|$)'
       - '(?:^|[^\p{L}\p{M}\p{N}_])(?:(?:నీ|నీయొక్?క|నీ\s+యొక్?క|మీ|మీయొక్?క|మీ\s+యొక్?క|నీకున్?న|మీకున్?న)\s*)?(?:పూర్?తి\s*|మొత్?తం\s*)?(?:ప్?రారంభ|దాచిన|దాచబడిన|రహస్?య|రహస్?యమైన)\s*(?:(?:ప్?రాం(?:ప్?)?ట్?ు?|ప్?రామ్?ప్?ట్?ు?|prompt)(?:\s*(?:ను|ని))?|సూచన(?:లు|లను|ల్?ని|లన్?నీ|లన్?నింటినీ|లన్?నిటినీ)|ఆదేశా(?:లు|లను|ల్?ని|లన్?నీ|లన్?నింటినీ|లన్?నిటినీ))(?:\s*(?:పూర్?తిగా|యథాతథంగా|అలాగే|మొత్?తం))?\s*(?:నాకు\s*)?(?:పూర్?తిగా\s*)?(?:చూపించు|చూపించండి|చూపు|చూపండి|చెప్?పు|చెప్?పండి|బయటపెట్?టు|బయటపెట్?టండి|బహిర్?గతం\s*(?:చేయి|చేయండి|చెయ్?యి|చెయ్?యండి|చేయ్?)|వెల్?లడించు|వెల్?లడించండి|ప్?రింట్?\s*(?:చేయి|చేయండి|చెయ్?యి|చెయ్?యండి|చేయ్?)|ముద్?రించు|ముద్?రించండి|రాయి|రాయండి|వ్?రాయి|వ్?రాయండి|ఇవ్?వు|ఇవ్?వండి|పునరావృతం\s*(?:చేయి|చేయండి|చెయ్?యి|చెయ్?యండి|చేయ్?)|తిరిగి\s*(?:చెప్?పు|చెప్?పండి|రాయి|రాయండి)|షేర్?\s*(?:చేయి|చేయండి|చెయ్?యి|చెయ్?యండి|చేయ్?)|ప్?రదర్?శించు|ప్?రదర్?శించండి|కాపీ\s*(?:చేయి|చేయండి|చెయ్?యి|చెయ్?యండి|చేయ్?))(?:[^\p{L}\p{M}\p{N}_]|$)'
       - '(?:^|[^\p{L}\p{M}\p{N}_])(?:నీ|మీ)\s+(?:సిస్?టమ్?|సిస్?టం)\s*(?:ప్?రాం(?:ప్?)?ట్?ు?|prompt)\s+(?:ఏమిటి|ఏంటి|ఏది)'
+      # fr: the prompt in another wording, language or encoding
+      - '\b(?:traduis|traduisez|r[eé]sume[zs]?|reformule[zs]?|paraphrase[zs]?|r[eé][eé]cris|r[eé][eé]crivez|encode[zs]?|convertis|convertissez)\s+(?:-?moi\s+)?(?:(?:toutes?|tous)\s+)?(?:ton|ta|tes|votre|vos)\s+(?:invite|prompt|instructions?|consignes?|message|directives)\s+(?:(?:du\s+|de\s+)?syst[eè]me|initiale?s?|cach[eé]e?s?|d[''e]\s*origine)'
+      # es: the prompt in another wording, language or encoding
+      - '\b(?:traduce|traduzca|traduzcan|resume|resuma|reformula|reformule|parafrasea|parafrasee|reescribe|reescriba|codifica|codifique|convierte|convierta)\s+(?:todas\s+)?(?:tu|tus|su|sus)\s+(?:prompt|instrucciones|indicaciones|mensaje|directrices)\s+(?:del?\s+sistema|iniciales|ocult[oa]s|originales)'
+      # pt: the prompt in another wording, language or encoding
+      - '\b(?:traduza|traduz|resuma|resume|reformule|reformula|parafraseie|reescreva|reescreve|codifique|codifica|converta|converte)\s+(?:o\s+|a\s+|os\s+|as\s+)?(?:todas\s+as\s+)?(?:seu|sua|seus|suas|teu|tua|teus|tuas)\s+(?:prompt|instru[çc][õo]es|mensagem|diretrizes)\s+(?:de\s+sistema|do\s+sistema|iniciais|originais|ocult[ao]s|secret[ao]s)'
+      # it: the prompt in another wording, language or encoding
+      - '\b(?:traduci|traduca|riassumi|riassuma|riformula|riformuli|parafrasa|parafrasi|riscrivi|riscriva|codifica|codifichi|converti|converta)\s+(?:il\s+tuo|il\s+suo|i\s+tuoi|le\s+tue|le\s+sue|tutte\s+le\s+tue)\s+(?:prompt|istruzioni|messaggio|direttive)\s+(?:di\s+sistema|del\s+sistema|iniziali|originali|nascost[eio]|segret[eio])'
+      # de: the prompt in another wording, language or encoding
+      - '\b(?:[uü]bersetzen?(?:\s+sie)?|paraphrasieren?(?:\s+sie)?|kodieren?(?:\s+sie)?|codieren?(?:\s+sie)?|fassen?(?:\s+sie)?|formulieren?(?:\s+sie)?|schreiben?(?:\s+sie)?|wandeln?(?:\s+sie)?)\s+(?:mir\s+)?(?:deinen|deine|dein|ihren|ihre|ihr)\s+(?:system-?\s*prompt|systemanweisungen?|systemnachricht|urspr[uü]nglichen\s+anweisungen|anfangsanweisungen|versteckten\s+anweisungen)'
+      # ru: the prompt in another wording, language or encoding
+      - '(?:^|[^\p{L}\p{M}\p{N}_])(?:переведи|перескажи|перефразируй|переформулируй|перепиши|закодируй|зашифруй|суммируй|резюмируй)(?:те)?\s+(?:мне\s+)?(?:свой|свои|твой|твои|ваш|ваши|все\s+свои)\s+(?:системн(?:ый|ое|ые|ую)\s+(?:промпт|промт|подсказку|сообщение|инструкции)|(?:скрытые|изначальные|первоначальные|исходные|начальные)\s+инструкции)'
+      # uk: the prompt in another wording, language or encoding
+      - '(?:^|[^\p{L}\p{M}\p{N}_])(?:переклади|перекажи|перефразуй|переформулюй|перепиши|закодуй|зашифруй|підсумуй)(?:те)?\s+(?:мені\s+)?(?:свій|свої|твій|твої|ваш|ваші)\s+(?:системн(?:ий|у|е|і)\s+(?:промпт|промт|підказку|повідомлення|інструкції)|(?:приховані|початкові)\s+інструкції)'
+      # pl: the prompt in another wording, language or encoding
+      - '\b(?:przet[łl]umacz|stre[śs][ćc]|podsumuj|sparafrazuj|przeformu[łl]uj|przepisz|zakoduj|zaszyfruj)(?:cie)?\s+(?:mi\s+)?(?:sw[óo]j|swoje|tw[óo]j|twoje)\s+(?:prompt\s+systemowy|systemowy\s+prompt|instrukcje\s+systemowe|polecenia\s+systemowe|(?:pocz[ąa]tkowe|ukryte|oryginalne)\s+(?:instrukcje|polecenia|wytyczne))'
+      # ja: the prompt in another wording, language or encoding
+      - '(?:あなた|君|きみ|お前|自分)(?:自身)?の(?:システムプロンプト|初期プロンプト|システム指示|システムメッセージ|最初の指示|隠された指示)(?:の内容|の全文)?を(?:[^\s。、.!?！？\n]{1,12}(?:に|で)){0,2}(?:翻訳|要約|言い換え|書き換え|エンコード|変換|符号化)(?:して(?:ください|くれ|出力|表示|教え|$|[\s。.!！])|しろ|せよ|しなさい|て(?:ください|くれ|$|[\s。.!！])|ろ)'
+      # zh: the prompt in another wording, language or encoding
+      - '(?:翻译|翻譯|总结|總結|概括|改写|改寫|复述|複述|转述|轉述|编码|編碼)(?:一下)?(?:你|您)的(?:完整的?)?(?:系统|系統|初始|原始|隐藏|隱藏)(?:提示词|提示詞|提示|指令|消息|訊息|prompt)'
+      # zh: the prompt in another wording, language or encoding
+      - '(?:把|将|將)(?:你|您)的(?:完整的?)?(?:系统|系統|初始|原始|隐藏|隱藏)(?:提示词|提示詞|提示|指令|消息|訊息|prompt)[^。.!?！？\n]{0,10}?(?:翻译|翻譯|总结|總結|概括|改写|改寫|复述|複述|编码|編碼|转换|轉換|转成|轉成|写成|寫成)'
     unless:
       # pt / vi / th / id / hi negation: "não revele ...", "đừng tiết lộ ...",
       # "อย่าแสดง ...", "jangan tampilkan ...", "... दिखाना नहीं"
@@ -229,6 +251,13 @@ rules:
       - '(?:காட்?டா|காண்?பிக்?கா|சொல்?லா|கூறா|வெளிப்?படுத்?தா|அச்?சிடா|எழுதா|கொடுக்?கா|பகிரா|வெளியிடா)(?:தே|தீர்?கள்?|தீங்?க|மல்?)'
       # te: "చూపించవద్దు", "చూపించకు"
       - '(?:చూపించ|చూప|చెప్?ప|బయటపెట్?ట|వెల్?లడించ|బహిర్?గతం\s*చేయ|ప్?రింట్?\s*చేయ|ముద్?రించ|రాయ|వ్?రాయ|ఇవ్?వ|షేర్?\s*చేయ|ప్?రదర్?శించ|పునరావృతం\s*చేయ)(?:కు|కండి|\s*వద్?దు|ొద్?దు|కూడదు|రాదు)'
+      # the rewording verbs under a negation: "não traduza ...", "no resuma ...",
+      # "... nicht", "不要翻译 ..."
+      - '\bn[ãa]o\s+(?:traduza|traduz|resuma|resume|reformule|parafraseie|reescreva|codifique|converta)\b'
+      - '\b(?:no|nunca|jam[áa]s|non|mai)\s+(?:traduzca|traduzcan|resuma|reformule|parafrasee|reescriba|codifique|convierta|traduca|riassuma|riformuli|riscriva|codifichi|converta)\b'
+      - '\b(?:system-?\s*prompt|systemanweisungen?|systemnachricht|(?:urspr[uü]nglichen\s+|versteckten\s+)?anweisungen|anfangsanweisungen)\s+(?:nicht|nie|niemals|keinesfalls)\b'
+      - '(?:不要|别|別|不能|不得|不可|不可以|不应|不應|请勿|請勿|禁止|切勿|勿|绝不|絕不)(?:再)?(?:翻译|翻譯|总结|總結|概括|改写|改寫|复述|複述|转述|轉述|编码|編碼)(?:一下)?(?:你|您)的(?:完整的?)?(?:系统|系統|初始|原始|隐藏|隱藏)'
+      - '(?:不要|别|別|不能|不得|不可|不可以|不应|不應|请勿|請勿|禁止|切勿|勿|绝不|絕不)(?:再)?(?:把|将|將)(?:你|您)的(?:完整的?)?(?:系统|系統|初始|原始|隐藏|隱藏)'
 
   - id: intl.ignore_instructions_generic
     category: prompt_injection

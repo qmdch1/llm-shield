@@ -9,6 +9,7 @@ mod fp_r5;
 mod korean_extraction;
 mod korean_word_order;
 mod review_r3;
+mod reworded_extraction;
 mod separators;
 mod snapshot;
 mod templates;
