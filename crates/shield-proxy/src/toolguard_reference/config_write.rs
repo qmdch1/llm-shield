@@ -580,21 +580,22 @@ fn seg_compat(p: &[Vec<GTok>], ptext: &str, t: &[Vec<GTok>], ttext: &str, short:
 /// target segment, flags): O(len(p) * len(t)).
 fn path_could_match(p: &[GSeg], t: &[GSeg]) -> bool {
     // Flags: anchored, anchored by a strong segment, a target `**` covered
-    // a literal pattern segment.
+    // a literal pattern segment, a `*` pattern segment matched a name.
     const ANCHOR: u8 = 1;
     const STRONG: u8 = 2;
     const ATE: u8 = 4;
+    const WILD: u8 = 8;
     let m = t.len() + 1;
-    let mut seen = vec![false; (p.len() + 1) * m * 8];
+    let mut seen = vec![false; (p.len() + 1) * m * 16];
     let mut stack = vec![(0usize, 0usize, 0u8)];
     while let Some((i, j, f)) = stack.pop() {
-        let idx = (i * m + j) * 8 + f as usize;
+        let idx = (i * m + j) * 16 + f as usize;
         if seen[idx] {
             continue;
         }
         seen[idx] = true;
         if i == p.len() && j == t.len() {
-            if f & STRONG != 0 || (f & ANCHOR != 0 && f & ATE == 0) {
+            if f & STRONG != 0 || (f & ANCHOR != 0 && (f & ATE == 0 || f & WILD != 0)) {
                 return true;
             }
             continue;
@@ -628,7 +629,9 @@ fn path_could_match(p: &[GSeg], t: &[GSeg]) -> bool {
                 }),
             ) if seg_compat(pa, pt, ta, tt, *short) => {
                 let mut nf = f;
-                if *lit {
+                if *lit && pt == "*" {
+                    nf |= WILD;
+                } else if *lit {
                     nf |= ANCHOR;
                     if !*weak {
                         nf |= STRONG;

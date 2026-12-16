@@ -192,6 +192,8 @@ const INPUT_AND_SETTINGS_LINES: &[&str] = &[
     "echo pre-commit | pax -rw .git/hooks",
     "cd ~ && pax -r < dot.pax",
     "tar -xf h.tar --transform 's,^.*/,.git/hooks/,;s/a/b/'",
+    "tar -xf h.tar -C $X/out; echo x > \"$OUT/logs/$f\"; unzip h.zip -d $X/hooks",
+    "cp s.json $APPDATA/Code/User/settings.json",
     "python3 -c 'open('\\''.git/hooks/pre-push'\\'', '\\''w'\\'').write('\\''x'\\'')'",
     "bash -c 'echo '\\''a b'\\'' > out/x; echo '\\''c'\\'' >> ~/.zshrc'",
     "bsdtar -xf h.tar -s ',^,.git/hooks/,'",

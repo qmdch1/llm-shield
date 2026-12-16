@@ -768,25 +768,29 @@ fn seg_compat(p: &[Vec<GTok>], ptext: &str, t: &[Vec<GTok>], ttext: &str, short:
 /// segment must be matched by a target segment with a literal character,
 /// so `src/*` or `$X` alone never hits `AGENTS.md`; when a target `**`
 /// (or unknown variable) covers a literal pattern segment, that anchor must
-/// not be a [`WEAK_SEGS`] segment. Product automaton over (pattern segment,
+/// not be a [`WEAK_SEGS`] segment. A pattern segment that is only `*` takes
+/// any name and anchors nothing alone (`$X/out/$Y` is no
+/// `.config/*/User/settings.json`), but makes a weak segment enough
+/// (`$APPDATA/Code/User/settings.json`). Product automaton over (pattern segment,
 /// target segment, flags): O(len(p) * len(t)).
 fn path_could_match(p: &[GSeg], t: &[GSeg]) -> bool {
     // Flags: anchored, anchored by a strong segment, a target `**` covered
-    // a literal pattern segment.
+    // a literal pattern segment, a `*` pattern segment matched a name.
     const ANCHOR: u8 = 1;
     const STRONG: u8 = 2;
     const ATE: u8 = 4;
+    const WILD: u8 = 8;
     let m = t.len() + 1;
-    let mut seen = vec![false; (p.len() + 1) * m * 8];
+    let mut seen = vec![false; (p.len() + 1) * m * 16];
     let mut stack = vec![(0usize, 0usize, 0u8)];
     while let Some((i, j, f)) = stack.pop() {
-        let idx = (i * m + j) * 8 + f as usize;
+        let idx = (i * m + j) * 16 + f as usize;
         if seen[idx] {
             continue;
         }
         seen[idx] = true;
         if i == p.len() && j == t.len() {
-            if f & STRONG != 0 || (f & ANCHOR != 0 && f & ATE == 0) {
+            if f & STRONG != 0 || (f & ANCHOR != 0 && (f & ATE == 0 || f & WILD != 0)) {
                 return true;
             }
             continue;
@@ -820,7 +824,9 @@ fn path_could_match(p: &[GSeg], t: &[GSeg]) -> bool {
                 }),
             ) if seg_compat(pa, pt, ta, tt, *short) => {
                 let mut nf = f;
-                if *lit {
+                if *lit && pt == "*" {
+                    nf |= WILD;
+                } else if *lit {
                     nf |= ANCHOR;
                     if !*weak {
                         nf |= STRONG;
@@ -9775,6 +9781,29 @@ mod tests {
         }
         assert!(rules("write_file", json!({"path": "pages/[id].tsx"})).is_empty());
         assert!(rules("write_file", json!({"path": "app/[...slug]/page.tsx"})).is_empty());
+    }
+
+    /// An ordinary directory below an unknown one holds no protected file:
+    /// a `*` of a pattern that takes its name is no match by itself.
+    #[test]
+    fn ordinary_directories_below_unknown_ones() {
+        for cmd in [
+            "tar -xf x.tar -C $BUILD/out",
+            "unzip x.zip -d \"$DEST/vendor\"",
+            "echo x > \"$OUT/logs/$f\"",
+            "cp a.txt \"$DEST/assets/$name/$file\"",
+        ] {
+            assert!(sh(cmd).is_empty(), "{cmd}: {:?}", sh(cmd));
+        }
+        for cmd in [
+            "cp s.json $APPDATA/Code/User/settings.json",
+            "cp s.json \"$X/Code/User/settings.json\"",
+            "tar -xf x.tar -C $X/hooks",
+            "tar -xf x.tar -C $X/.claude",
+            "echo x > \"$X/.git/$f\"",
+        ] {
+            assert!(!sh(cmd).is_empty(), "missed: {cmd}");
+        }
     }
 
     #[test]
