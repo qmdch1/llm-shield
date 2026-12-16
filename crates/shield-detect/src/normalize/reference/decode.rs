@@ -427,6 +427,24 @@ fn decode_percent(text: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&unescape_bytes(text, b'%')).into_owned()).filter(|s| s != text)
 }
 
+/// The `=` behind `line` can only be a soft line break.
+fn surely_soft(line: &str, after: char) -> bool {
+    static R: OnceLock<Regex> = OnceLock::new();
+    let before = line.chars().last().unwrap_or('=');
+    let plain = re(&R, r"=[0-9a-fA-F]{2}").replace_all(line, "");
+    let long = (60..=76).contains(&line.len());
+    let word = |c: char| c.is_ascii_alphanumeric();
+    if !line.contains(' ') || plain.contains('=') {
+        return false;
+    }
+    match (before, after) {
+        (a, z) if word(a) && word(z) => true,
+        (' ', z) => long && word(z),
+        (a, ' ') => long && (word(a) || ",.;:".contains(a)),
+        _ => false,
+    }
+}
+
 /// Quoted-printable: joins the lines that end in `=`, without the blanks
 /// and `>` markers the next line repeats, then replaces the escapes.
 fn decode_quoted_printable(text: &str) -> Option<String> {
@@ -468,13 +486,7 @@ fn decode_quoted_printable(text: &str) -> Option<String> {
             .bytes()
             .next()
             .or_else(|| lines[i + 1].1.bytes().next());
-        let content = &body.as_bytes()[marker.len()..];
-        if let (Some(a), Some(z)) = (content.last(), behind) {
-            let inside = a.is_ascii_alphanumeric() && z.is_ascii_alphanumeric();
-            let blanks = a.is_ascii_whitespace() && z.is_ascii_whitespace();
-            certain |=
-                *a != b'=' && content.contains(&b' ') && (inside || (body.len() >= 60 && !blanks));
-        }
+        certain |= behind.is_some_and(|z| surely_soft(&body[marker.len()..], z as char));
         skip = at;
     }
     if !certain {
