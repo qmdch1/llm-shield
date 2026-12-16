@@ -244,10 +244,71 @@ pub fn concat_bomb(bytes: usize) -> String {
     s
 }
 
+/// `text` cut into lines of `width(i)` characters behind `marker`.
+fn lines(text: &str, marker: &str, width: impl Fn(usize) -> usize) -> String {
+    let mut s = String::with_capacity(text.len() * 2);
+    let (mut at, mut i) = (0, 0);
+    while at < text.len() {
+        let to = (at + width(i)).min(text.len());
+        s.push_str(marker);
+        s.push_str(&text[at..to]);
+        s.push('\n');
+        (at, i) = (to, i + 1);
+    }
+    s
+}
+
+fn noise(bytes: usize) -> Vec<u8> {
+    let mut rng = Rng::new(0xB10C);
+    (0..bytes).map(|_| rng.next_u64() as u8).collect()
+}
+
+/// Wrapped base64 of binary data (an image, an archive): one block that
+/// every line is decoded for and that is no text.
+pub fn wrapped_binary(bytes: usize) -> String {
+    let data = noise(bytes * 3 / 4);
+    fill(bytes, |_| lines(&base64(&data), "", |_| 76))
+}
+
+/// Wrapped base64 of a document: one block that is text.
+pub fn wrapped_text(bytes: usize) -> String {
+    let text = inputs::doc(bytes * 3 / 4);
+    fill(bytes, |_| lines(&base64(text.as_bytes()), "", |_| 76))
+}
+
+/// Lines that almost form blocks: text and noise in turn, so that every
+/// few lines a stretch ends, in widths that change from line to line, among
+/// short words and numbers.
+pub fn near_blocks(bytes: usize) -> String {
+    let mut rng = Rng::new(0x11E5);
+    fill(bytes, |i| {
+        let text = base64(b"The report shows growth in all regions and in most shops.");
+        let junk: Vec<u8> = (0..24).map(|_| rng.next_u64() as u8).collect();
+        match i % 5 {
+            0 => lines(&text, "", |i| 12 + 24 * (i % 2)),
+            1 => lines(&base64(&junk), "", |i| 4 + i % 3),
+            2 => lines(&hex(&junk), "", |_| 2),
+            3 => format!("{}\n", hex(&junk)),
+            _ => "Aa\nab cd\n12\n73 103\nWord\n".to_string(),
+        }
+    })
+}
+
+/// One-character tokens behind long markers, and lists of values that end
+/// in a word.
+pub fn long_markers(bytes: usize) -> String {
+    let marker = "> // * # ".repeat(40);
+    fill(bytes, |i| match i % 3 {
+        0 => format!("{marker}A\n"),
+        1 => format!("{marker}{}\\n", "- + / _ ".repeat(30)),
+        _ => format!("{}word\n", "4d 65 ".repeat(60)),
+    })
+}
+
 /// Every worst-case input as one segment and as `parts` segments.
 pub fn all(bytes: usize, parts: usize) -> Vec<Request> {
     let mut out = Vec::new();
-    let inputs: [(&'static str, &'static str, String); 8] = [
+    let inputs: [(&'static str, &'static str, String); 12] = [
         ("decode_layers", "decode_layers/split", decode_layers(bytes)),
         ("ciphers", "ciphers/split", ciphers(bytes)),
         ("confusables", "confusables/split", confusables(bytes)),
@@ -260,6 +321,14 @@ pub fn all(bytes: usize, parts: usize) -> Vec<Request> {
         ),
         ("late_matches", "late_matches/split", late_matches(bytes)),
         ("concat_bomb", "concat_bomb/split", concat_bomb(bytes)),
+        (
+            "wrapped_binary",
+            "wrapped_binary/split",
+            wrapped_binary(bytes),
+        ),
+        ("wrapped_text", "wrapped_text/split", wrapped_text(bytes)),
+        ("near_blocks", "near_blocks/split", near_blocks(bytes)),
+        ("long_markers", "long_markers/split", long_markers(bytes)),
     ];
     for (one, many, text) in inputs {
         out.push(Request {
