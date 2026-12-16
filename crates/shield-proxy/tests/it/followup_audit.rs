@@ -572,6 +572,25 @@ async fn unreadable_forwarded_for_gains_no_allowance() {
     for x in unreadable {
         assert_eq!(chat_from(&s, Some(x)).await, 403, "{x:?}");
     }
+    // A list that allows every address refuses exactly the clients the
+    // proxy did not name.
+    let s = crate::common::start(
+        |y| {
+            y.replace(
+                "inbound:\n",
+                "inbound:\n  ip_allow: [\"0.0.0.0/0\", \"::/0\"]\n",
+            ) + TRUST_LOCAL_PROXY
+        },
+        |r| r,
+    )
+    .await;
+    assert_eq!(chat_from(&s, None).await, 200);
+    for named in ["127.0.0.1", "203.0.113.7", "2001:db8::7"] {
+        assert_eq!(chat_from(&s, Some(named)).await, 200, "{named}");
+    }
+    for x in unreadable {
+        assert_eq!(chat_from(&s, Some(x)).await, 403, "{x:?}");
+    }
     // A key restricted to the proxy's network.
     let s = crate::common::start(
         |y| {
