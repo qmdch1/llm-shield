@@ -6,6 +6,14 @@
 #             indirect_injection | markdown_exfil | resource_abuse | ...
 #   score     0.0..=1.0 (thresholds: alert 0.4, block 0.7, quarantine 0.9)
 #   patterns  regexes (case-insensitive), matched on primary text and variants
+#             A pattern whose match also takes the character around the phrase
+#             (a quote, a full stop) names the phrase itself `(?P<core>...)`:
+#             that group is what a quotation has to enclose to be a mention.
+#   any_order clauses found whatever the order of their words: `groups` (one
+#             regex per word class that must be present), `filler` (words that
+#             may stand between them) and `next` (words that may follow the
+#             clause without punctuation). The clause holds listed words only,
+#             at most 10.
 #   keywords  case-insensitive literals (aho-corasick)
 #   compact   regexes matched only on the "skel" variant (letters/digits only,
 #             produced when a text is spaced out: "i g n o r e")
